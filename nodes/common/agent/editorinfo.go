@@ -15,6 +15,60 @@ import (
 // upgrade, and report versions for.
 var SupportedEditors = []string{"claude", "codex", "gemini", "opencode"}
 
+// HostTools are non-editor CLIs the node probes and reports as capability
+// labels (git / node / npm / agent-compose-runtime / ocr). Each entry maps the
+// capability suffix to the probe command. A missing binary is reported as an
+// absent label (not an error) so a node without OCR still registers and can
+// run ordinary tasks — Review capability gating happens server-side.
+var hostTools = []struct {
+	suffix string
+	cmd    string
+	args   []string
+}{
+	{"git", "git", []string{"--version"}},
+	{"node", "node", []string{"--version"}},
+	{"npm", "npm", []string{"--version"}},
+	{"runtime", "agent-compose-runtime", []string{"--version"}},
+	{"ocr", "ocr", []string{"--version"}},
+}
+
+// HostToolLabels probes each host tool and returns labels like
+// “git_version“/“node_version“/“ocr_version“. Best-effort: a tool that
+// is not on PATH or fails to report a version is simply omitted.
+func HostToolLabels(ctx context.Context) map[string]string {
+	labels := map[string]string{}
+	for _, tool := range hostTools {
+		if tool.suffix == "runtime" {
+			if version := ManagedRuntimeVersion(ctx); version != "" {
+				labels["runtime_version"] = version
+				continue
+			}
+		}
+		if _, err := LookPath(tool.cmd); err != nil {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, err := exec.CommandContext(cctx, tool.cmd, tool.args...).CombinedOutput()
+		cancel()
+		if err != nil {
+			continue
+		}
+		raw := strings.TrimSpace(string(out))
+		if raw == "" {
+			continue
+		}
+		if match := versionNumberRe.FindString(raw); match != "" {
+			labels[tool.suffix+"_version"] = match
+			continue
+		}
+		if idx := strings.IndexAny(raw, "\r\n"); idx >= 0 {
+			raw = raw[:idx]
+		}
+		labels[tool.suffix+"_version"] = strings.TrimSpace(raw)
+	}
+	return labels
+}
+
 var editorVersionArgs = map[string][]string{
 	"claude": {"--version"}, "codex": {"--version"},
 	"gemini": {"--version"}, "opencode": {"--version"},

@@ -13,6 +13,9 @@ from model_catalog import current_snapshot
 CONFIG_STORE = RedisConfigStore(PostgresConfigStore())
 _api_key_request_config: ContextVar[dict | None] = ContextVar("api_key_request_config", default=None)
 
+# 异常输出拦截编译后的正则缓存：键是规则集的 JSON 序列化，配置 reload 后键变化、旧缓存自然失效。
+_OUTPUT_INTERCEPTION_CACHE: tuple[str, list] | None = None
+
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
 # 可配置的「不可重试上游错误」默认值。上下文/token 超限已从这里抽走，改由 retry_policy
@@ -32,6 +35,19 @@ DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
 # 并给下游返回归一后的标准 context_length_exceeded 报错（供 Claude Code 等自动压缩重发）。
 # 关闭时：既不做超限判定、也不做归一返回，退回普通错误流程（能重试则重试，否则原样透传）。
 DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED = True
+
+# 「异常输出拦截」默认规则。上游返回 HTTP 200 但响应内容是无意义占位文本（如
+# "No response requested."）时，按这些规则匹配；命中即视为本次候选响应无效，
+# 走外层换候选重试（与 IncompleteStreamError / EmptyNonStreamResponseError 同语义）。
+# 每条规则的 match_type：'regex' 按 Python 正则 search 匹配；'text' 按大小写敏感
+# 子串匹配（pattern in content），不对正则元字符做解析。整体开关 enabled 默认关——
+# 需管理员在「渠道配置」里显式开启后才生效，避免误伤。
+DEFAULT_OUTPUT_INTERCEPTION_RULES = {
+    "enabled": False,
+    "rules": [
+        {"name": "No response requested", "enabled": True, "match_type": "regex", "pattern": r"No response requested\.?"},
+    ],
+}
 
 # ==================== 账号测试类型默认值 ====================
 # 账号测试的「测试类型」现在可由管理员在渠道配置弹框里维护。每个类型的粒度：
@@ -223,7 +239,7 @@ class Config:
 
     @classmethod
     async def get_api_key_provider_filter(cls, api_key: str | None) -> tuple[set[str], set[str]]:
-        """返回 (whitelist, blacklist)，空集合表示不限制。匿名/未知 key 返回 (set(), set())。"""
+        """返回 (渠道标签白名单, 渠道标签黑名单)，空集合表示不限制。"""
         if not api_key:
             return set(), set()
         key_config = await cls.get_api_key_config(api_key)
@@ -236,9 +252,14 @@ class Config:
     @classmethod
     async def api_key_allows_provider(cls, api_key: str | None, provider: str) -> bool:
         whitelist, blacklist = await cls.get_api_key_provider_filter(api_key)
-        if whitelist and provider not in whitelist:
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        tags = {
+            tag.strip() for tag in (provider_config.get("tags") or [])
+            if isinstance(tag, str) and tag.strip()
+        }
+        if whitelist and not tags.intersection(whitelist):
             return False
-        if blacklist and provider in blacklist:
+        if blacklist and tags.intersection(blacklist):
             return False
         return True
 
@@ -369,7 +390,7 @@ class Config:
     async def get_model_group_provider_filter(
         cls, model: str, *, snapshot: Any = None
     ) -> tuple[set[str], set[str]]:
-        """返回 (whitelist, blacklist) 集合；空集合表示该方向不限制。"""
+        """返回 (渠道标签白名单, 渠道标签黑名单)；空集合表示不限制。"""
         group = await cls._resolve_model_group_compatible(model, snapshot) or {}
         whitelist = {p for p in (group.get("provider_whitelist") or []) if isinstance(p, str) and p}
         blacklist = {p for p in (group.get("provider_blacklist") or []) if isinstance(p, str) and p}
@@ -387,9 +408,14 @@ class Config:
             if "unexpected keyword argument 'snapshot'" not in str(exc):
                 raise
             whitelist, blacklist = await cls.get_model_group_provider_filter(model)
-        if whitelist and provider not in whitelist:
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        tags = {
+            tag.strip() for tag in (provider_config.get("tags") or [])
+            if isinstance(tag, str) and tag.strip()
+        }
+        if whitelist and not tags.intersection(whitelist):
             return False
-        if blacklist and provider in blacklist:
+        if blacklist and tags.intersection(blacklist):
             return False
         return True
 
@@ -444,6 +470,89 @@ class Config:
             "params": raw.get("params", defaults["params"]),
             "markers": raw.get("markers", defaults["markers"]),
         }
+
+    @classmethod
+    def get_output_interception_rules(cls) -> dict:
+        """异常输出拦截规则（全局，所有渠道共用一份）。
+
+        返回 {"enabled": bool, "rules": [{"name","enabled","match_type","pattern"}, ...]}。
+        配置缺失/非法时回退 DEFAULT_OUTPUT_INTERCEPTION_RULES；逐条校验 name/pattern，
+        仅 regex 规则编译失败时跳过并告警，text 规则按字面量保留。
+        """
+        import logging
+        import re
+        logger = logging.getLogger(__name__)
+        retry = cls._load().get("retry", {}) or {}
+        raw = retry.get("output_interception_rules")
+        if not isinstance(raw, dict):
+            defaults = DEFAULT_OUTPUT_INTERCEPTION_RULES
+            return {"enabled": defaults["enabled"], "rules": [dict(r) for r in defaults["rules"]]}
+        enabled = raw.get("enabled", DEFAULT_OUTPUT_INTERCEPTION_RULES["enabled"])
+        if not isinstance(enabled, bool):
+            enabled = DEFAULT_OUTPUT_INTERCEPTION_RULES["enabled"]
+        rules_raw = raw.get("rules")
+        if not isinstance(rules_raw, list):
+            rules_raw = DEFAULT_OUTPUT_INTERCEPTION_RULES["rules"]
+        rules: list[dict] = []
+        for item in rules_raw:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            pattern = str(item.get("pattern") or "").strip()
+            if not name or not pattern:
+                continue
+            item_enabled = item.get("enabled", True)
+            if not isinstance(item_enabled, bool):
+                item_enabled = True
+            match_type = item.get("match_type", "regex")
+            if match_type not in {"regex", "text"}:
+                match_type = "regex"
+            if match_type == "regex":
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    logger.warning(f"异常输出拦截规则「{name}」正则无效，已跳过: {pattern} ({exc})")
+                    continue
+            rules.append({
+                "name": name,
+                "enabled": item_enabled,
+                "match_type": match_type,
+                "pattern": pattern,
+            })
+        return {"enabled": enabled, "rules": rules}
+
+    @classmethod
+    def get_compiled_output_interception_patterns(cls) -> list[tuple[str, str, "re.Pattern | str"]]:
+        """准备并缓存启用的拦截规则，返回 (name, match_type, matcher) 列表。
+
+        regex 的 matcher 是编译后的 ``re.Pattern``；text 的 matcher 是原始字面量，
+        由调用方以大小写敏感子串匹配。缓存键用规则集的 JSON 序列化——配置写入后
+        reload 会产生新键，旧缓存自然失效。整体开关关闭或无启用规则时返回空列表，
+        调用方据此零成本跳过匹配。
+        """
+        global _OUTPUT_INTERCEPTION_CACHE
+        import json
+        import re
+        rules = cls.get_output_interception_rules()
+        cache_key = json.dumps(rules, sort_keys=True, ensure_ascii=False)
+        cached = _OUTPUT_INTERCEPTION_CACHE
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        compiled: list[tuple[str, str, "re.Pattern | str"]] = []
+        if rules.get("enabled"):
+            for item in rules.get("rules") or []:
+                if not item.get("enabled"):
+                    continue
+                match_type = item.get("match_type", "regex")
+                if match_type == "text":
+                    compiled.append((item["name"], "text", item["pattern"]))
+                    continue
+                try:
+                    compiled.append((item["name"], "regex", re.compile(item["pattern"])))
+                except re.error:
+                    continue
+        _OUTPUT_INTERCEPTION_CACHE = (cache_key, compiled)
+        return compiled
 
     @classmethod
     def context_overflow_not_retryable_enabled(cls) -> bool:
@@ -609,18 +718,49 @@ class Config:
         return stream.get("incomplete_error_enabled", True) is not False
 
     @classmethod
-    def get_provider_retry_count(cls, provider: str) -> int:
-        """返回渠道级瞬态请求重试次数；未设置时回退全局默认值。"""
-        provider_config = cls.get_providers_snapshot().get(provider) or {}
-        if "retry_count" in provider_config and provider_config.get("retry_count") is not None:
-            per_channel = provider_config.get("retry_count")
-        else:
-            retry_config = cls._load().get("retry", {}) or {}
-            per_channel = retry_config.get("max_retries", 3)
+    def get_global_retry_count(cls) -> int:
+        """返回外层换路重试次数；与渠道内层原地重试次数相互独立。"""
         try:
-            return max(0, min(10, int(per_channel or 0)))
+            retry_config = cls._load().get("retry", {}) or {}
+        except Exception:
+            retry_config = {}
+        try:
+            return max(0, min(10, int(retry_config.get("max_retries", 3) or 0)))
+        except (TypeError, ValueError):
+            return 3
+
+    @classmethod
+    def get_provider_retry_count(cls, provider: str) -> int:
+        """返回渠道内层同账号原地重试次数；未设置时不做内层重试。"""
+        provider_config = cls.get_providers_snapshot().get(provider) or {}
+        raw = provider_config.get("retry_count")
+        if raw is None:
+            return 0
+        try:
+            return max(0, min(10, int(raw or 0)))
         except (TypeError, ValueError):
             return 0
+
+    @classmethod
+    def get_provider_extra_retry_status_codes(cls, provider: str) -> set[int]:
+        """返回渠道额外 HTTP 重试状态码；默认 429/5xx 不在此集合中重复表达。"""
+        provider_config = cls.get_providers_snapshot().get(provider) or {}
+        raw = provider_config.get("extra_retry_status_codes")
+        if isinstance(raw, (int, str)):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return set()
+        codes: set[int] = set()
+        for item in raw:
+            if isinstance(item, bool):
+                continue
+            try:
+                code = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 100 <= code <= 599:
+                codes.add(code)
+        return codes
 
     @classmethod
     async def get_provider_check_interval(cls, provider: str) -> int:

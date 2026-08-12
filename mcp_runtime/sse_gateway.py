@@ -93,6 +93,18 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     ctx = plugin.ctx
     if not ctx.enabled:
         raise HTTPException(503, "该 MCP 服务已停用")
+    if service_name == "marketplace-status":
+        # 市场工具永远要求本次 Agent 对话签发的用户身份 token；不能被服务配置里的
+        # auth_enabled=false 放宽成匿名访问。
+        if not token:
+            raise HTTPException(401, "市场管理 MCP 需要管理员身份 token")
+        import builtin_tool_store
+        resolved = await builtin_tool_store.resolve_token(token)
+        if not resolved or resolved.get("kind") != "identity":
+            raise HTTPException(403, "token 未被授权访问市场管理 MCP")
+        if (resolved.get("token") or {}).get("target_type") == "user":
+            return
+        raise HTTPException(403, "市场管理 MCP 需要用户身份 token")
     if not ctx.auth_enabled:
         return  # 未开启鉴权，放行（保持向后兼容）
     if not token:
@@ -103,7 +115,14 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     if not resolved:
         raise HTTPException(403, "token 未被授权访问该 MCP 服务")
     kind = resolved["kind"]
-    if kind == "service":
+    if kind == "principal":
+        import mcp_plugin_store
+
+        principal_id = (resolved.get("target") or {}).get("id")
+        scope = await mcp_plugin_store.get_mcp_principal_grant_scope(int(principal_id), service_name)
+        if scope is not None:
+            return
+    elif kind == "service":
         if resolved["target"].get("name") == service_name:
             return
     elif kind == "instance":
@@ -111,14 +130,29 @@ async def _check_service_auth(service_name: str, token: str) -> None:
         if want_kind and resolved["target"].get("tool_kind") == want_kind:
             return
     elif kind == "identity":
+        # Agent identity token is not itself a resource grant. Resolve the Agent's
+        # explicitly bound MCP principal, then authorize through that principal.
+        token_meta = resolved.get("token") or {}
+        target_type = token_meta.get("target_type")
+        target_id = token_meta.get("target_id")
+        if target_type == "agent" and target_id and str(target_id).isdigit():
+            import mcp_plugin_store
+
+            principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
+            if principal_id is not None:
+                scope = await mcp_plugin_store.get_mcp_principal_grant_scope(principal_id, service_name)
+                if scope is not None:
+                    return
         # Session-scoped internal tools (e.g. issue-workflow) use an identity
         # token. The plugin itself narrows target_type/target_id to one task and
         # derives the issue from that task, so the gateway only verifies that
         # this is an authenticated identity and leaves object-level authorization
         # to the adapter.
-        if service_name == "issue-workflow":
+        if service_name in {"issue-workflow", "marketplace-status"}:
             target_type = (resolved.get("token") or {}).get("target_type")
-            if target_type in ("agent", "node"):
+            if service_name == "issue-workflow" and target_type in ("agent", "node"):
+                return
+            if service_name == "marketplace-status" and target_type == "user":
                 return
     raise HTTPException(403, "token 未被授权访问该 MCP 服务")
 
@@ -178,6 +212,61 @@ async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | No
         return _jsonrpc_result(req_id, {"content": content})
 
     return _jsonrpc_error(req_id, -32601, f"method not found: {method}")
+
+
+# ── 形态 C：节点托管 stdio MCP 的代理端点 ──────────────────────────────────────
+#
+# 路径比 /mcp/{service_name}/sse 多一段，不与之冲突。这里**不经 registry**：托管进程
+# 在节点上，本进程没有它的插件对象，只做纯 I/O 转发（服务端连不到节点内网端口，必须
+# 由节点代发）。对 agent/编辑器而言这就是一个普通 remote SSE 端点。
+
+
+@router.get("/node-hosted/{service_id}/sse")
+async def node_hosted_sse(service_id: int, request: Request):
+    """把节点上托管进程的 SSE 流原样代理出来。"""
+    return await _proxy_node_hosted(service_id, request, method="GET", path="/sse")
+
+
+@router.post("/node-hosted/{service_id}/messages")
+async def node_hosted_messages(service_id: int, request: Request):
+    """转发 JSON-RPC 消息到节点上的托管进程。"""
+    query = request.url.query
+    path = "/messages" + (f"?{query}" if query else "")
+    return await _proxy_node_hosted(
+        service_id, request, method="POST", path=path, body=await request.body()
+    )
+
+
+async def _proxy_node_hosted(
+    service_id: int, request: Request, *, method: str, path: str, body: bytes = b""
+) -> StreamingResponse:
+    import mcp_plugin_store
+    from mcp_runtime.node_hosted import NodeHostedError, proxy_request
+
+    service = await mcp_plugin_store.get_service(service_id)
+    if not service:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    if (service.get("deploy_scope") or "") != "node_hosted":
+        raise HTTPException(400, f"service {service_id} is not node-hosted")
+    # 鉴权沿用服务级开关：托管 MCP 与其他服务同一套访问控制，不因为多了一跳就放宽。
+    token = _extract_token(request)
+    await _check_service_auth(service.get("name") or "", token)
+
+    try:
+        resp = await proxy_request(service, method=method, path=path, body=body)
+    except NodeHostedError as e:
+        raise HTTPException(502, str(e))
+
+    async def relay():
+        try:
+            async for chunk in resp.iter_chunks():
+                yield chunk
+        finally:
+            await resp.close()
+
+    # 保留上游 content-type（SSE 必须是 text/event-stream，否则客户端不会按流处理）
+    media = resp.headers.get("Content-Type") or resp.headers.get("content-type") or "text/event-stream"
+    return StreamingResponse(relay(), status_code=resp.status or 200, media_type=media)
 
 
 @router.get("/{service_name}/sse")

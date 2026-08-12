@@ -109,17 +109,44 @@ def test_apply_defaults_empty_is_noop():
     assert ab.apply_model_defaults(kwargs, {}) == {"x": 1}
 
 
-# ── effective_max_tokens ────────────────────────────────────────
+# ── apply_extra_config_overrides：强制覆盖出站字段 ───────────────
 
-def test_max_tokens_route_override_wins():
-    assert ab.effective_max_tokens({"max_tokens": 512}, 100, 4096) == 512
+def test_extra_config_overrides_force_overwrites_existing():
+    # 与 apply_model_defaults 相反：强制覆盖，无论原值是否存在
+    kwargs = {"max_tokens": 1000, "model": "m"}
+    out = ab.apply_extra_config_overrides(kwargs, {"max_tokens": 100})
+    assert out["max_tokens"] == 100
+    assert out["model"] == "m"  # 未在 extra_config 中的字段不动
 
 
-def test_max_tokens_client_explicit_returns_zero():
-    # 客户端显式带了 → 返回 0（不改写）
-    assert ab.effective_max_tokens({}, 100, 4096) == 0
+def test_extra_config_overrides_adds_new_fields():
+    kwargs = {"model": "m"}
+    out = ab.apply_extra_config_overrides(kwargs, {"reasoning_effort": "high"})
+    assert out["reasoning_effort"] == "high"
 
 
-def test_max_tokens_falls_back_to_default():
-    assert ab.effective_max_tokens({}, 0, 4096) == 4096
-    assert ab.effective_max_tokens({}, None, 4096) == 4096
+def test_extra_config_overrides_skips_none_and_internal_and_reserved():
+    kwargs = {"model": "m"}
+    out = ab.apply_extra_config_overrides(
+        kwargs,
+        {
+            "max_tokens": None,                 # None 跳过
+            "_internal": "x",                   # 下划线内部键跳过
+            "client_preset": "p",               # 保留键跳过（由 custom.py 链路消费）
+            "enable_1m_context": True,           # 保留键跳过（由 route_info 消费）
+            "output_modalities": ["text"],      # 保留键跳过（由操作筛选消费）
+            "thinking": {"type": "enabled"},    # 正常覆盖
+        },
+    )
+    assert "max_tokens" not in out
+    assert "_internal" not in out
+    assert "client_preset" not in out
+    assert "enable_1m_context" not in out
+    assert "output_modalities" not in out
+    assert out["thinking"] == {"type": "enabled"}
+
+
+def test_extra_config_overrides_empty_or_non_dict_is_noop():
+    assert ab.apply_extra_config_overrides({"model": "m"}, None) == {"model": "m"}
+    assert ab.apply_extra_config_overrides({"model": "m"}, {}) == {"model": "m"}
+    assert ab.apply_extra_config_overrides({"model": "m"}, "not-a-dict") == {"model": "m"}

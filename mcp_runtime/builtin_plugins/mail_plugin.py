@@ -160,6 +160,39 @@ def _configured_account(ctx: PluginContext, config_id: Any, *, instance_key: str
     )
 
 
+async def _resolve_account_scope(token: str) -> tuple[str | None, set[int] | None]:
+    """解析邮箱 token 的实例/账户范围；principal 返回显式允许的 mail_account ids。"""
+    if not token:
+        return None, None
+    try:
+        import builtin_tool_store
+        import mcp_plugin_store
+
+        resolved = await builtin_tool_store.resolve_token(token)
+    except Exception:
+        return None, None
+    if not resolved:
+        return None, None
+    if resolved.get("kind") == "instance":
+        target = resolved.get("target") or {}
+        inst_id = target.get("id")
+        return (str(inst_id) if inst_id is not None else None), None
+    if resolved.get("kind") in ("principal", "identity"):
+        principal_id: int | None = None
+        if resolved.get("kind") == "principal":
+            principal_id = int((resolved.get("target") or {}).get("id"))
+        else:
+            meta = resolved.get("token") or {}
+            target_id = meta.get("target_id")
+            if meta.get("target_type") == "agent" and target_id and str(target_id).isdigit():
+                principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
+        if principal_id is None:
+            return None, None
+        scope = await mcp_plugin_store.get_mcp_principal_grant_scope(principal_id, "mail")
+        return None, {int(value) for value in ((scope or {}).get("child_ids") or [])}
+    return None, None
+
+
 async def _resolve_instance_key(token: str) -> str | None:
     """外部 MCP token（绑定单个邮箱实例）→ instance_key，用于隔离账户范围。
 
@@ -182,24 +215,35 @@ async def _resolve_instance_key(token: str) -> str | None:
 
 async def _query_messages(
     args: dict, ctx: PluginContext, *, require_address: bool, instance_key: str | None = None,
+    allowed_account_ids: set[int] | None = None,
 ) -> dict:
     args = args or {}
+    account_ids = allowed_account_ids
+
+    def account_allowed(item: dict) -> bool:
+        return account_ids is None or int(item.get("id") or -1) in account_ids
+
     address = str(args.get("address") or "").strip().lower()
     config_id = args.get("config_id")
     resolved = _configured_address(ctx, address, instance_key=instance_key) if address else None
+    if resolved and not account_allowed(resolved["config"]):
+        resolved = None
     if require_address and not address:
         raise ValueError("address 为必填项")
     if config_id is not None:
         config = _configured_account(ctx, config_id, instance_key=instance_key)
-        if not config:
-            raise ValueError(f"邮件配置 {config_id} 不存在或已禁用")
+        if not config or not account_allowed(config):
+            raise ValueError(f"邮件配置 {config_id} 不存在、已禁用或未授权")
         if address and (not resolved or resolved["config"] is not config):
             raise ValueError(f"该邮箱地址不属于所选邮箱配置: {address}")
     elif resolved:
         config = resolved["config"]
     elif not address:
         # 无地址、无 config_id：取本实例（或全部）已启用的第一个账户，查全部邮件。
-        accounts = [a for a in _accounts(ctx, instance_key=instance_key) if a.get("enabled", True)]
+        accounts = [
+            a for a in _accounts(ctx, instance_key=instance_key)
+            if a.get("enabled", True) and account_allowed(a)
+        ]
         if not accounts:
             raise ValueError("未找到已启用的邮箱配置")
         config = accounts[0]
@@ -241,8 +285,11 @@ async def _mail_list(args: dict, ctx: PluginContext) -> dict:
     # MCP 工具调用：从每请求 token 解析绑定的邮箱实例，只允许查该实例的账户/别名。
     from mcp_runtime.plugin_loader import current_request_token
 
-    instance_key = await _resolve_instance_key(current_request_token.get(""))
-    result = await _query_messages(args, ctx, require_address=True, instance_key=instance_key)
+    instance_key, account_ids = await _resolve_account_scope(current_request_token.get(""))
+    result = await _query_messages(
+        args, ctx, require_address=True, instance_key=instance_key,
+        allowed_account_ids=account_ids,
+    )
     return _project_result(result)
 
 

@@ -72,14 +72,16 @@ const (
 // separate steps so the server can apply split config before the editor starts
 // and hot-change it afterwards (with an explicit restart to make it effective).
 type nodeSession struct {
-	id              string
-	editorID        string
-	editorSessionID string
-	projectID       string
-	provider        string
-	workDir         string
-	runtimeDir      string
-	workspaceOwned  bool
+	id                  string
+	taskID              string
+	editorID            string
+	editorSessionID     string
+	projectID           string
+	provider            string
+	workDir             string
+	runtimeDir          string
+	workspaceOwned      bool
+	persistentWorkspace bool
 	// skillsDir/pluginsDir hold synced skills/plugins.
 	stateRoot  string
 	home       string
@@ -169,7 +171,14 @@ func (m *sessionManager) create(ctx context.Context, spec *agentcomposev2.NodeCr
 
 	workDir := filepath.Join(m.opts.workRoot, sanitizeSessionDir(sessionID))
 	workspaceOwned := true
-	if shared := strings.TrimSpace(spec.GetTags()["editor_workdir"]); shared != "" {
+	persistentWorkspace := false
+	if taskID := strings.TrimSpace(spec.GetTaskId()); taskID != "" {
+		workDir = filepath.Join(m.opts.workRoot, "tasks", sanitizeSessionDir(taskID))
+		// Runtime deletion must not remove the Task-owned workspace. Explicit Task
+		// deletion gets a separate workspace operation in the control plane.
+		workspaceOwned = false
+		persistentWorkspace = true
+	} else if shared := strings.TrimSpace(spec.GetTags()["editor_workdir"]); shared != "" {
 		workDir = filepath.Join(m.opts.workRoot, sanitizeSessionDir(shared))
 		workspaceOwned = false
 	}
@@ -204,26 +213,28 @@ func (m *sessionManager) create(ctx context.Context, spec *agentcomposev2.NodeCr
 	// not kill the session; the stream lifecycle is managed via stopAll/delete.
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	session := &nodeSession{
-		id:              sessionID,
-		editorID:        strings.TrimSpace(spec.GetEditorId()),
-		editorSessionID: strings.TrimSpace(spec.GetEditorSessionId()),
-		projectID:       strings.TrimSpace(spec.GetProjectId()),
-		provider:        provider,
-		workDir:         workDir,
-		runtimeDir:      runtimeDir,
-		workspaceOwned:  workspaceOwned,
-		stateRoot:       stateRoot,
-		home:            home,
-		skillsDir:       skillsDir,
-		pluginsDir:      pluginsDir,
-		spec:            spec,
-		queue:           newOutputQueue(sessionID, m.emitOutput, m.logger),
-		baseCtx:         sessionCtx,
-		sessionCancel:   sessionCancel,
-		state:           sessionProvisioned,
-		llm:             spec.GetLlm(),
-		mode:            strings.TrimSpace(spec.GetMode()),
-		interactive:     spec.GetInteractive(),
+		id:                  sessionID,
+		taskID:              strings.TrimSpace(spec.GetTaskId()),
+		editorID:            strings.TrimSpace(spec.GetEditorId()),
+		editorSessionID:     strings.TrimSpace(spec.GetEditorSessionId()),
+		projectID:           strings.TrimSpace(spec.GetProjectId()),
+		provider:            provider,
+		workDir:             workDir,
+		runtimeDir:          runtimeDir,
+		workspaceOwned:      workspaceOwned,
+		persistentWorkspace: persistentWorkspace,
+		stateRoot:           stateRoot,
+		home:                home,
+		skillsDir:           skillsDir,
+		pluginsDir:          pluginsDir,
+		spec:                spec,
+		queue:               newOutputQueue(sessionID, m.emitOutput, m.logger),
+		baseCtx:             sessionCtx,
+		sessionCancel:       sessionCancel,
+		state:               sessionProvisioned,
+		llm:                 spec.GetLlm(),
+		mode:                strings.TrimSpace(spec.GetMode()),
+		interactive:         spec.GetInteractive(),
 	}
 
 	// Start the built-in file service so the server can reverse-proxy file
@@ -284,16 +295,10 @@ type execution struct {
 // executor starts a session's provider run and returns a handle to its output
 // and completion. localExecutor runs the provider CLI as a host process;
 // dockerExecutor runs it inside a container. Selection is per-session, driven by
-// spec.driver and node capability.
-// executor is the common lifecycle contract. Interactive stream executors may
-// additionally implement hotConfigurer; one-shot/docker executors deliberately
-// do not, so config changes correctly report restart-required.
+// spec.driver and node capability. Interactive sessions (any provider) use
+// streamExecutor; one-shot sessions use localExecutor/dockerExecutor.
 type executor interface {
 	start(ctx context.Context, session *nodeSession) (*execution, error)
-}
-
-type hotConfigurer interface {
-	hotConfigure(kind, value string) (hotConfigureResult, error)
 }
 
 // startRuntime starts (or restarts) the editor for a provisioned session. It
@@ -326,7 +331,8 @@ func (m *sessionManager) startRuntime(sessionID string) error {
 	session.runCancel = runCancel
 	session.runDone = runDone
 	session.state = sessionRunning
-	// The editor now loads whatever config revision is on disk.
+	// The editor loads whatever config is current; per-turn snapshots keep it in
+	// sync with later changes, so the on-disk revision is immediately effective.
 	session.effectiveRevision = session.appliedRevision
 	session.mu.Unlock()
 
@@ -335,10 +341,11 @@ func (m *sessionManager) startRuntime(sessionID string) error {
 	return nil
 }
 
-// restartRuntime stops the current editor process (keeping workDir/git/state and
-// all applied config) and starts it again against the latest applied config
-// revision. Used after a hot config change that needs the editor reloaded.
-func (m *sessionManager) restartRuntime(sessionID string) error {
+// restartRuntime stops the current editor process and starts it again against
+// the latest applied config revision. A fresh restart clears only the runtime's
+// conversation state: the Task workspace, provider HOME, synced skills/plugins,
+// and the runtime MCP config remain intact.
+func (m *sessionManager) restartRuntime(sessionID string, fresh bool) error {
 	sessionID = strings.TrimSpace(sessionID)
 	m.mu.Lock()
 	session, ok := m.sessions[sessionID]
@@ -356,10 +363,42 @@ func (m *sessionManager) restartRuntime(sessionID string) error {
 	if done != nil {
 		<-done
 	}
+	if fresh {
+		if err := resetRuntimeState(session.stateRoot); err != nil {
+			return fmt.Errorf("restart session %s fresh state: %w", sessionID, err)
+		}
+	}
 	session.mu.Lock()
 	session.state = sessionProvisioned
 	session.mu.Unlock()
 	return m.startRuntime(sessionID)
+}
+
+// resetRuntimeState clears provider conversation state while retaining the MCP
+// file consumed by agent-compose-runtime. Other persisted Task configuration is
+// outside stateRoot (HOME, skills, plugins), and the workspace is never touched.
+func resetRuntimeState(stateRoot string) error {
+	mcpPath := runtimeMCPConfigPath(stateRoot)
+	mcpConfig, err := os.ReadFile(mcpPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read mcp config: %w", err)
+	}
+	if err := os.RemoveAll(stateRoot); err != nil {
+		return fmt.Errorf("clear state root: %w", err)
+	}
+	if err := os.MkdirAll(stateRoot, 0o755); err != nil {
+		return fmt.Errorf("recreate state root: %w", err)
+	}
+	if len(mcpConfig) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		return fmt.Errorf("recreate mcp config dir: %w", err)
+	}
+	if err := os.WriteFile(mcpPath, mcpConfig, 0o644); err != nil {
+		return fmt.Errorf("restore mcp config: %w", err)
+	}
+	return nil
 }
 
 // run executes the provider for a session via the selected executor, streams its
@@ -421,9 +460,10 @@ func (m *sessionManager) markStopped(session *nodeSession) {
 	session.mu.Unlock()
 }
 
-// configResult is what a config-apply command reports back in the NodeCommandAck:
-// the revision now on disk, the revision the running editor actually loaded, and
-// whether a restart is needed to make the on-disk revision effective.
+// configResult is what a config-apply command reports back in the NodeCommandAck.
+// Config writes are pure disk writes now (the runtime re-prepares the provider
+// from the per-turn snapshot on the next human_message), so there is no
+// restart-required verdict: appliedRevision always equals effectiveRevision.
 type configResult struct {
 	appliedRevision   uint64
 	effectiveRevision uint64
@@ -443,18 +483,19 @@ func (m *sessionManager) lookupSession(sessionID string) (*nodeSession, error) {
 }
 
 // recordRevision bumps the applied revision to the incoming one (config commands
-// carry a monotonic revision) and computes whether a restart is required — i.e.
-// the editor is running an older revision than what is now on disk. Call under
+// carry a monotonic revision). Config writes take effect on the next turn (the
+// runtime re-prepares from the per-turn snapshot), so the on-disk revision is
+// always immediately effective — no restart-required verdict. Call under
 // session.mu.
 func (s *nodeSession) recordRevisionLocked(revision uint64) configResult {
 	if revision > s.appliedRevision {
 		s.appliedRevision = revision
 	}
-	restart := s.state == sessionRunning && s.appliedRevision > s.effectiveRevision
+	s.effectiveRevision = s.appliedRevision
 	return configResult{
 		appliedRevision:   s.appliedRevision,
-		effectiveRevision: s.effectiveRevision,
-		restartRequired:   restart,
+		effectiveRevision: s.appliedRevision,
+		restartRequired:   false,
 	}
 }
 
@@ -488,26 +529,21 @@ func (m *sessionManager) applyInitialConfig(session *nodeSession, spec *agentcom
 }
 
 // configureLLM writes the session's LLM config to point the editor DIRECTLY at
-// the given service (no server-side proxy), records the revision, and tries to
-// apply it to a live editor process. Interactive sessions switch via the
-// provider's stdio control; only when unavailable or refused is restart-required.
+// the given service (no server-side proxy) and records the revision. The change
+// takes effect on the next human_message (the runtime re-prepares the provider
+// from the per-turn snapshot); there is no live-switch protocol and no restart.
 func (m *sessionManager) configureLLM(sessionID string, revision uint64, llm *agentcomposev2.NodeLLMConfig) (configResult, error) {
 	session, err := m.lookupSession(sessionID)
 	if err != nil {
 		return configResult{}, err
 	}
 	session.mu.Lock()
+	defer session.mu.Unlock()
 	session.llm = llm
 	if err := m.writeLLMConfig(session, llm); err != nil {
-		session.mu.Unlock()
 		return configResult{}, err
 	}
-	result := session.recordRevisionLocked(revision)
-	model := strings.TrimSpace(llm.GetModel())
-	session.mu.Unlock()
-	// Try hot-switch of the model knob; the LLM config's other fields (endpoint/key)
-	// are env vars the process inherited at start and cannot be switched in place.
-	return m.tryHotConfigure(session, "model", model, result), nil
+	return session.recordRevisionLocked(revision), nil
 }
 
 // applyMCPs rewrites the session's editor MCP config to exactly the given set.
@@ -552,65 +588,19 @@ func (m *sessionManager) applyPlugins(sessionID string, revision uint64, plugins
 	return session.recordRevisionLocked(revision), nil
 }
 
-// configureMode records the editor mode for a session and tries to apply it to
-// the live editor process. A running interactive session switches in place via
-// the provider's own stdio control protocol; only when that is unavailable or
-// fails does the ack report restart-required.
+// configureMode records the editor mode for a session and writes it to the
+// session mirror. The change takes effect on the next human_message (the runtime
+// re-prepares the provider from the per-turn snapshot); there is no live-switch
+// protocol and no restart.
 func (m *sessionManager) configureMode(sessionID string, revision uint64, mode string) (configResult, error) {
 	session, err := m.lookupSession(sessionID)
 	if err != nil {
 		return configResult{}, err
 	}
 	session.mu.Lock()
+	defer session.mu.Unlock()
 	session.mode = strings.TrimSpace(mode)
-	result := session.recordRevisionLocked(revision)
-	value := session.mode
-	session.mu.Unlock()
-	return m.tryHotConfigure(session, "mode", value, result), nil
-}
-
-// tryHotConfigure attempts a live switch of one knob on a running session. On a
-// confirmed immediate apply it marks the revision effective (clearing
-// restart-required); otherwise it leaves the restart-required verdict untouched.
-//
-// It must be called WITHOUT session.mu held: hotConfigure blocks waiting for the
-// runtime's configure_ack, and that ack is routed back by pumpParsedStdout, which
-// itself takes session.mu to read the executor. Holding the lock across the wait
-// would deadlock the two against each other.
-func (m *sessionManager) tryHotConfigure(session *nodeSession, kind, value string, result configResult) configResult {
-	if !result.restartRequired || value == "" {
-		return result
-	}
-	session.mu.Lock()
-	exectr := session.executor
-	session.mu.Unlock()
-	configurer, ok := exectr.(hotConfigurer)
-	if !ok {
-		return result
-	}
-	outcome, err := configurer.hotConfigure(kind, value)
-	if err != nil {
-		m.logger.Info("live config switch unavailable; restart required",
-			"session_id", session.id, "knob", kind, "error", err)
-		return result
-	}
-	if !outcome.appliedImmediately {
-		m.logger.Info("provider could not switch in place; restart required",
-			"session_id", session.id, "knob", kind)
-		return result
-	}
-	// The running editor now reflects the on-disk revision.
-	session.mu.Lock()
-	session.effectiveRevision = session.appliedRevision
-	applied := session.appliedRevision
-	session.mu.Unlock()
-	m.logger.Info("live config switch applied",
-		"session_id", session.id, "knob", kind, "model", outcome.model, "mode", outcome.mode)
-	return configResult{
-		appliedRevision:   applied,
-		effectiveRevision: applied,
-		restartRequired:   false,
-	}
+	return session.recordRevisionLocked(revision), nil
 }
 
 // markArtifactsCollectable confirms the session exists and its file service (the
@@ -649,11 +639,16 @@ func promptArgs(provider, model, mode, stateRoot, workspace, home string) []stri
 }
 
 // buildEnv layers the node process env, the session's declared env vars, and the
-// pass-through LLM config (endpoint/key/model → provider-recognized vars).
+// pass-through LLM config (endpoint/key/model → provider-recognized vars). It
+// also pins HOME/USERPROFILE to the session home so provider CLIs that read
+// per-session config files (codex's ~/.codex/config.toml) see the session's
+// own config rather than the node operator's.
 func (m *sessionManager) buildEnv(session *nodeSession) []string {
 	env := os.Environ()
 	env = append(env,
 		"WORKSPACE="+session.workDir,
+		"HOME="+session.home,
+		"USERPROFILE="+session.home,
 	)
 	for _, item := range session.spec.GetEnv() {
 		name := strings.TrimSpace(item.GetName())
@@ -793,6 +788,10 @@ func (m *sessionManager) reportResult(session *nodeSession, exitCode int32, succ
 // deliverInput relays a caller input frame (a new turn / eof / cancel) to an
 // interactive session's running stream process. Non-interactive sessions have
 // no stream executor, so input is a no-op logged for observability.
+//
+// For human_message, if the caller did not supply a config snapshot the node
+// stamps the session's current model/mode/llm onto the frame so the runtime
+// re-prepares the provider with the latest config for this turn.
 func (m *sessionManager) deliverInput(input *agentcomposev2.NodeSessionInput) {
 	sessionID := strings.TrimSpace(input.GetSessionId())
 	m.mu.Lock()
@@ -804,7 +803,34 @@ func (m *sessionManager) deliverInput(input *agentcomposev2.NodeSessionInput) {
 	}
 	session.mu.Lock()
 	exectr := session.executor
+	mode := session.mode
+	llm := session.llm
+	// Prefer the live LLM config's model (updated by ConfigureSessionLLM); fall
+	// back to the create-time spec model when no LLM config has been pushed.
+	model := ""
+	if llm != nil {
+		model = strings.TrimSpace(llm.GetModel())
+	}
+	if model == "" {
+		model = strings.TrimSpace(session.spec.GetModel())
+	}
 	session.mu.Unlock()
+	// Stamp the session's current config onto a human_message that arrived
+	// without a snapshot, so the runtime re-prepares the provider for this turn.
+	// This runs before the stream cast: even a not-yet-started (deferred) session
+	// gets the snapshot filled, and a non-interactive session still benefits from
+	// the caller seeing the resolved config.
+	if strings.TrimSpace(input.GetKind()) == "human_message" || input.GetKind() == "" {
+		if strings.TrimSpace(input.GetModel()) == "" && model != "" {
+			input.Model = model
+		}
+		if strings.TrimSpace(input.GetMode()) == "" && mode != "" {
+			input.Mode = mode
+		}
+		if input.GetLlm() == nil && llm != nil {
+			input.Llm = llm
+		}
+	}
 	stream, ok := exectr.(*streamExecutor)
 	if !ok {
 		m.logger.Warn("session input dropped: session is not interactive", "session_id", sessionID)
@@ -838,8 +864,10 @@ func (m *sessionManager) delete(sessionID string) error {
 	if session.fileService != nil {
 		session.fileService.stop()
 	}
+	// Runtime deletion removes only runtime state for Task-owned workspaces. The
+	// durable checkout remains until an explicit Task workspace delete operation.
 	removeDir := session.runtimeDir
-	if session.workspaceOwned {
+	if session.workspaceOwned && !session.persistentWorkspace {
 		removeDir = session.workDir
 	}
 	if err := os.RemoveAll(removeDir); err != nil {

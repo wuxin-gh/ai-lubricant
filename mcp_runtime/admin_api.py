@@ -44,9 +44,21 @@ async def start_service(service_id: int, request: Request):
     - custom：active version 热加载（要求 security_status=passed）。
     """
     await _require_admin(request)
+    result = await start_service_core(service_id)
+    if not result["ok"]:
+        raise HTTPException(result.get("code", 400), result.get("error", "启动失败"))
+    return result
+
+
+async def start_service_core(service_id: int) -> dict:
+    """启动内核：router 与安装编排器共用，无鉴权、用结构化结果而非 HTTPException。
+
+    返回 {"ok", "status", "tools", "error", "code"}。失败时 ok=False，error 是人话、
+    code 是建议 HTTP 状态（供 router 抛）。编排器据此决定走 error 还是下一步。
+    """
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
-        raise HTTPException(404, "service not found")
+        return {"ok": False, "error": "service not found", "code": 404, "status": "error", "tools": 0}
     name = service["name"]
     kind = service.get("kind") or "stdio"
     is_builtin = bool(service.get("builtin")) or kind == "builtin"
@@ -92,7 +104,7 @@ async def start_service(service_id: int, request: Request):
         elif is_sse:
             url = service.get("url")
             if not url:
-                raise HTTPException(400, "sse 服务缺少 url")
+                return {"ok": False, "error": "sse 服务缺少 url", "code": 400, "status": "error", "tools": 0}
             plugin = await registry.activate_sse(
                 name, url,
                 headers=service.get("headers") or {},
@@ -102,11 +114,11 @@ async def start_service(service_id: int, request: Request):
         else:
             version = await mcp_plugin_store.get_active_version(service_id)
             if not version:
-                raise HTTPException(409, "服务没有可用的已发布版本，先创建并激活版本")
+                return {"ok": False, "error": "服务没有可用的已发布版本，先创建并激活版本", "code": 409, "status": "error", "tools": 0}
             if version.get("security_status") != "passed":
-                raise HTTPException(409, f"安全检查未通过（当前: {version.get('security_status')}），不能启动")
+                return {"ok": False, "error": f"安全检查未通过（当前: {version.get('security_status')}），不能启动", "code": 409, "status": "error", "tools": 0}
             if not version.get("code", "").strip():
-                raise HTTPException(400, "版本没有插件代码")
+                return {"ok": False, "error": "版本没有插件代码", "code": 400, "status": "error", "tools": 0}
             plugin = await registry.activate_custom(
                 name, version["code"], env=env,
                 auth_enabled=auth["auth_enabled"],
@@ -114,12 +126,10 @@ async def start_service(service_id: int, request: Request):
             )
     except PluginLoadError as e:
         await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
-        raise HTTPException(400, f"插件加载失败: {e}")
-    except HTTPException:
-        raise
+        return {"ok": False, "error": f"插件加载失败: {e}", "code": 400, "status": "error", "tools": 0}
     except Exception as e:
         await mcp_plugin_store.mark_runtime_error(service["id"], str(e))
-        raise HTTPException(500, f"启动失败: {e}")
+        return {"ok": False, "error": f"启动失败: {e}", "code": 500, "status": "error", "tools": 0}
 
     tools_cache = [
         {"name": t.name, "description": t.description, "input_schema": t.params, "service_name": name}
@@ -132,7 +142,8 @@ async def start_service(service_id: int, request: Request):
         await mcp_plugin_store.activate_version(int(version_id), tools_cache=tools_cache)
     else:
         await mcp_plugin_store.mark_runtime_status(service_id, "loaded", tools_cache=tools_cache)
-    return {"ok": True, "status": "loaded", "tools": len(plugin.tools)}
+    return {"ok": True, "status": "loaded", "tools": len(plugin.tools), "tools_cache": tools_cache}
+
 
 
 @router.post("/services/{service_id}/stop")

@@ -27,6 +27,7 @@
 ### 技术与运维
 
 - `users-api.html`：OpenAI / Anthropic 兼容 API、SDK、流式、错误与重试
+- `architecture.html`：技术白皮书——同协议直通、客户端模板、选路与熔断、用量口径、CDP 工具、请求级观测
 - `governance.html`：凭据、API Key、Agent、节点、MCP、日志、私有化与事件响应
 - `deploy.html`：Docker Compose、源码/裸机、前端 nginx、控制服务与生产清单
 - `local-debug.html`：本地依赖、启动、探针、日志和故障排查

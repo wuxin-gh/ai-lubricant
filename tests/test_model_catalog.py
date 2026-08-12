@@ -197,6 +197,7 @@ class FakeConnection:
         self.group_rows = [
             {
                 "name": "first",
+                "kind": "custom",
                 "enabled": True,
                 "remark": "",
                 "models": json.dumps(["m1"]),
@@ -207,10 +208,30 @@ class FakeConnection:
                 "backup_group": "",
                 "response_model": "",
                 "metadata_model": "",
+                "metadata": None,
+                "schemes": None,
+                "active_scheme": "",
                 "created_at": datetime(2024, 1, 1, tzinfo=timezone.utc),
-            }
+            },
+            {
+                "name": "m1",
+                "kind": "real",
+                "enabled": True,
+                "remark": "",
+                "models": json.dumps([]),
+                "aliases": json.dumps([]),
+                "provider_whitelist": json.dumps([]),
+                "provider_blacklist": json.dumps([]),
+                "selection_strategy": "intelligent",
+                "backup_group": "",
+                "response_model": "",
+                "metadata_model": "",
+                "metadata": json.dumps({"max_tokens": 100}),
+                "schemes": None,
+                "active_scheme": "",
+                "created_at": datetime(2024, 1, 1, tzinfo=timezone.utc),
+            },
         ]
-        self.metadata_rows = [{"model_id": "m1", "data": json.dumps({"max_tokens": 100})}]
 
     def transaction(self, **options):
         self.events.append(("transaction", options))
@@ -221,8 +242,6 @@ class FakeConnection:
         self.events.append(("fetch", query, args))
         if "FROM model_groups" in query:
             return self.group_rows
-        if "FROM model_metadata" in query:
-            return self.metadata_rows
         raise AssertionError(query)
 
     async def fetchrow(self, query, *args):
@@ -232,7 +251,7 @@ class FakeConnection:
             return {"data": json.dumps({"max_tokens": 4096})}
         if "INSERT INTO model_groups" in query:
             name = args[0]
-            return {**self.group_rows[0], "name": name, "models": args[3], "aliases": args[4]}
+            return {**self.group_rows[0], "name": name, "models": args[4], "aliases": args[5]}
         raise AssertionError(query)
 
     async def execute(self, query, *args):
@@ -265,7 +284,9 @@ async def test_db_source_loader_uses_one_readonly_repeatable_read_transaction(mo
     assert "ORDER BY created_at ASC, name" in next(
         event[1] for event in connection.events if event[0] == "fetch" and "model_groups" in event[1]
     )
-    assert list(source["groups"]) == ["first"]
+    assert list(source["groups"]) == ["first", "m1"]
+    assert source["groups"]["m1"]["kind"] == "real"
+    assert source["groups"]["first"]["kind"] == "custom"
     assert source["metadata"] == [{"model_id": "m1", "max_tokens": 100}]
     assert source["default"] == {"max_tokens": 4096}
 
@@ -292,7 +313,7 @@ async def test_replace_model_groups_is_one_transaction_and_refreshes_once(monkey
     assert list(result) == ["one", "two"]
     assert sum(event[0] == "transaction" for event in connection.events) == 1
     statements = [event for event in connection.events if event[0] in ("execute", "fetchrow")]
-    assert statements[0][0:2] == ("execute", "DELETE FROM model_groups")
+    assert statements[0][0:2] == ("execute", "DELETE FROM model_groups WHERE kind <> 'real'")
     assert sum(event[0] == "fetchrow" and "INSERT INTO model_groups" in event[1] for event in statements) == 2
     assert refreshes == 1
 

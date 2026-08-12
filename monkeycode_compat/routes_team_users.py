@@ -10,11 +10,17 @@ Go ``web.Resp`` envelope. Timestamps are unix seconds.
 """
 from __future__ import annotations
 
+from collections import Counter
+from datetime import datetime, time, timedelta, timezone
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from .deps import client_meta as _client_meta, get_current_team_id, get_current_user
-from .models import User
+from .models import TeamGroup, TeamGroupMember, TeamMember, User
+from .models_project import Project
+from .models_task import Task, TaskUsageStat
 from .session import USER_SESSION_COOKIE, session_store
 from .team_users_service import team_users_service
 
@@ -67,6 +73,221 @@ class CreateUserReq(BaseModel):
 class UpdateUserReq(BaseModel):
     name: str | None = None
     is_blocked: bool | None = None
+
+
+
+def _as_utc(dt: Any) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _unix(dt: Any) -> int | None:
+    dt = _as_utc(dt)
+    if dt is None:
+        return None
+    return int(dt.timestamp())
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _day_start(dt: datetime) -> datetime:
+    return datetime.combine(dt.date(), time.min, tzinfo=timezone.utc)
+
+
+def _range_start(range_key: str, now: datetime) -> datetime:
+    if range_key == "today":
+        return _day_start(now)
+    if range_key == "30d":
+        return _day_start(now) - timedelta(days=29)
+    return _day_start(now) - timedelta(days=6)
+
+
+def _trend_points(rows: list[Any], start: datetime, end: datetime, attr: str = "created_at") -> list[dict]:
+    counts: Counter[str] = Counter()
+    for row in rows:
+        dt = _as_utc(getattr(row, attr, None))
+        if dt is None or dt < start or dt > end:
+            continue
+        counts[dt.date().isoformat()] += 1
+    days = (end.date() - start.date()).days + 1
+    return [
+        {"date": (start.date() + timedelta(days=i)).isoformat(), "value": counts[(start.date() + timedelta(days=i)).isoformat()]}
+        for i in range(max(days, 1))
+    ]
+
+
+async def _team_user_map(team_id: str) -> tuple[list[TeamMember], dict[str, User]]:
+    members = await TeamMember.filter(team_id=team_id)
+    user_ids = [m.user_id for m in members]
+    users = await User.filter(id__in=user_ids, is_deleted=False) if user_ids else []
+    return members, {str(u.id): u for u in users}
+
+
+# ── dashboard ─────────────────────────────────────────────────────────────────
+
+
+@router.get("/dashboard")
+async def dashboard(
+    range: str = Query(default="7d"),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """Team manager dashboard summary for ``/manager/overview``.
+
+    The frontend expects the MonkeyCode ``TeamDashboardResp`` shape. Keep this
+    endpoint storage-only: aggregate existing team/project/task/usage rows, and
+    return empty arrays rather than failing when optional usage data is absent.
+    """
+    range_key = range if range in {"today", "7d", "30d"} else "7d"
+    now = _utc_now()
+    end = now
+    start = _range_start(range_key, now)
+    today_start = _day_start(now)
+    last_7d_start = today_start - timedelta(days=6)
+
+    members, users_by_id = await _team_user_map(team_id)
+    user_ids = [m.user_id for m in members if str(m.user_id) in users_by_id]
+    user_id_set = {str(uid) for uid in user_ids}
+
+    projects = await Project.filter(user_id__in=user_ids) if user_ids else []
+    tasks = await Task.filter(user_id__in=user_ids) if user_ids else []
+    usage_rows = await TaskUsageStat.filter(user_id__in=user_ids) if user_ids else []
+
+    project_total = len(projects)
+    task_total = len(tasks)
+    project_stats = {
+        "total": project_total,
+        "active_today": sum(1 for p in projects if _as_utc(p.updated_at) and _as_utc(p.updated_at) >= today_start),
+        "active_7d": sum(1 for p in projects if _as_utc(p.updated_at) and _as_utc(p.updated_at) >= last_7d_start),
+        "daily_created": _trend_points(projects, start, end),
+    }
+    task_stats = {
+        "total": task_total,
+        "active_today": sum(1 for t in tasks if _as_utc(t.last_active_at) and _as_utc(t.last_active_at) >= today_start),
+        "active_7d": sum(1 for t in tasks if _as_utc(t.last_active_at) and _as_utc(t.last_active_at) >= last_7d_start),
+        "daily_created": _trend_points(tasks, start, end),
+    }
+    conversation_stats = {
+        "total": task_total,
+        "count_today": sum(1 for t in tasks if _as_utc(t.created_at) and _as_utc(t.created_at) >= today_start),
+        "count_7d": sum(1 for t in tasks if _as_utc(t.created_at) and _as_utc(t.created_at) >= last_7d_start),
+        "daily_created": _trend_points(tasks, start, end),
+    }
+
+    total_tokens = sum(int(u.total_tokens or 0) for u in usage_rows)
+    input_tokens = sum(int(u.input_tokens or 0) for u in usage_rows)
+    output_tokens = sum(int(u.output_tokens or 0) for u in usage_rows)
+    running_tasks = [t for t in tasks if t.status in {"pending", "processing"}]
+    finished_tasks = [t for t in tasks if t.status == "finished"]
+    durations = [
+        (_as_utc(t.completed_at) - _as_utc(t.created_at)).total_seconds()
+        for t in finished_tasks
+        if _as_utc(t.completed_at) is not None and _as_utc(t.created_at) is not None and _as_utc(t.completed_at) >= _as_utc(t.created_at)
+    ]
+    active_members = sum(1 for m in members if _as_utc(m.last_active_at) is not None and _as_utc(m.last_active_at) >= last_7d_start)
+    total_members = len(user_id_set)
+
+    task_count_by_user: Counter[str] = Counter(str(t.user_id) for t in tasks)
+    token_by_user: Counter[str] = Counter()
+    requests_by_user: Counter[str] = Counter()
+    for row in usage_rows:
+        uid = str(row.user_id)
+        token_by_user[uid] += int(row.total_tokens or 0)
+        requests_by_user[uid] += 1
+
+    groups = await TeamGroup.filter(team_id=team_id, is_deleted=False)
+    group_name_by_user: dict[str, str] = {}
+    if groups:
+        group_by_id = {str(g.id): g.name for g in groups}
+        links = await TeamGroupMember.filter(group_id__in=[g.id for g in groups])
+        for link in links:
+            uid = str(link.user_id)
+            if uid in user_id_set and uid not in group_name_by_user:
+                group_name_by_user[uid] = group_by_id.get(str(link.group_id), "")
+
+    active_member_rows = sorted(
+        (
+            {
+                "user_id": uid,
+                "name": users_by_id[uid].name,
+                "email": users_by_id[uid].email,
+                "group_name": group_name_by_user.get(uid),
+                "task_count": task_count_by_user[uid],
+                "last_active_at": _unix(next((m.last_active_at for m in members if str(m.user_id) == uid), None)),
+            }
+            for uid in user_id_set
+        ),
+        key=lambda item: (item["task_count"], item["last_active_at"] or 0),
+        reverse=True,
+    )[:5]
+
+    high_consumption = [
+        {
+            "id": uid,
+            "name": users_by_id[uid].name or users_by_id[uid].email or uid,
+            "type": "member",
+            "total_tokens": tokens,
+            "llm_requests": requests_by_user[uid],
+            "percent": round(tokens / total_tokens * 100, 2) if total_tokens > 0 else 0,
+        }
+        for uid, tokens in token_by_user.most_common(5)
+        if uid in users_by_id and tokens > 0
+    ]
+    long_running_tasks = sorted(
+        (
+            {
+                "task_id": str(t.id),
+                "title": t.title or t.content,
+                "status": t.status,
+                "creator": (users_by_id.get(str(t.user_id)).name if users_by_id.get(str(t.user_id)) else None),
+                "host_name": None,
+                "created_at": _unix(t.created_at),
+                "duration": int(((_as_utc(t.completed_at) or now) - _as_utc(t.created_at)).total_seconds()) if _as_utc(t.created_at) else 0,
+            }
+            for t in tasks
+            if t.created_at is not None and t.status in {"pending", "processing"}
+        ),
+        key=lambda item: item["duration"],
+        reverse=True,
+    )[:5]
+
+    return {
+        "range": range_key,
+        "start_at": int(start.timestamp()),
+        "end_at": int(end.timestamp()),
+        "metrics": {
+            "total_members": total_members,
+            "active_members": active_members,
+            "active_rate": round(active_members / total_members * 100, 2) if total_members else 0,
+            "task_count": task_total,
+            "running_task_count": len(running_tasks),
+            "finished_task_count": len(finished_tasks),
+            "average_duration": int(sum(durations) / len(durations)) if durations else 0,
+            "llm_requests": len(usage_rows),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0,
+        },
+        "project_stats": project_stats,
+        "task_stats": task_stats,
+        "conversation_stats": conversation_stats,
+        "trends": {
+            "task_counts": task_stats["daily_created"],
+            "token_usage": _trend_points(usage_rows, start, end),
+            "active_members": [],
+        },
+        "insights": {
+            "active_members": active_member_rows,
+            "high_consumption": high_consumption,
+            "long_running_tasks": long_running_tasks,
+        },
+    }
 
 
 # ── users ─────────────────────────────────────────────────────────────────────

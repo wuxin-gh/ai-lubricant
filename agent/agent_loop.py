@@ -213,6 +213,7 @@ async def agent_runner_loop(
     on_event: Callable[[dict], Awaitable[None]] | None = None,
     initial_messages: list[dict] | None = None,
     context_window: int = 90000,
+    on_tool_batch: Callable[[list[dict]], Awaitable[None]] | None = None,
 ):
     """Core agent loop: LLM → tools → repeat.
 
@@ -227,6 +228,9 @@ async def agent_runner_loop(
         on_event: SSE event callback
         initial_messages: Pre-existing message history
         context_window: Character budget for context management
+        on_tool_batch: Called with the turn's whole tool_calls list before any
+            of them run. Lets a tool family (node_shell_exec) resolve one
+            all-or-nothing approval for the set instead of prompting per call.
     """
     del verbose
 
@@ -471,7 +475,7 @@ async def agent_runner_loop(
             handler.history_info.append(f"[Agent] {summary}")
 
             if on_event:
-                await on_event({"type": "done", "usage": dict(total_usage)})
+                await on_event({"type": "done", "usage": dict(total_usage), "model": getattr(client, "model", "") or ""})
             yield {"result": "CURRENT_TASK_DONE", "data": content}
             return
 
@@ -480,6 +484,12 @@ async def agent_runner_loop(
         tool_results = []
         should_exit = False
         next_prompt = None
+
+        # Give the batch coordinator the whole set first: a turn that asks for
+        # several node commands gets one all-or-nothing approval, and the tools
+        # below then execute in order against that single decision.
+        if on_tool_batch is not None:
+            await on_tool_batch(tool_calls)
 
         for index, tool_call in enumerate(tool_calls):
             function = tool_call.get("function", {})
@@ -550,7 +560,7 @@ async def agent_runner_loop(
         # Force exit at 75 turns
         if turn >= 75:
             if on_event:
-                await on_event({"type": "done", "usage": dict(total_usage)})
+                await on_event({"type": "done", "usage": dict(total_usage), "model": getattr(client, "model", "") or ""})
             yield {"result": "MAX_TURNS_EXCEEDED", "data": "75 turn limit reached"}
             return
 
@@ -578,7 +588,7 @@ async def agent_runner_loop(
             if on_event:
                 if is_question:
                     await on_event({"type": "question", "data": last_data})
-                await on_event({"type": "done", "usage": dict(total_usage)})
+                await on_event({"type": "done", "usage": dict(total_usage), "model": getattr(client, "model", "") or ""})
             yield {"result": "EXITED", "data": last_data}
             return
 
@@ -616,5 +626,5 @@ async def agent_runner_loop(
         })
 
     if on_event:
-        await on_event({"type": "done", "usage": dict(total_usage)})
+        await on_event({"type": "done", "usage": dict(total_usage), "model": getattr(client, "model", "") or ""})
     yield {"result": "MAX_TURNS_EXCEEDED", "data": last_data}

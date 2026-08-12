@@ -20,6 +20,7 @@ from providers.gemini_proto import (
     normalize_gemini_models,
     gemini_stream_url,
     gemini_nonstream_url,
+    gemini_chat_url,
     gemini_models_url,
     gemini_model_name,
     _tool_message_to_part,
@@ -33,7 +34,7 @@ def test_model_name_normalization():
 
 
 def test_url_builders():
-    base = "https://openapi.qoder.sh"
+    base = "https://generativelanguage.googleapis.com"
     assert gemini_models_url(base) == f"{base}/v1beta/models"
     assert gemini_stream_url(base, "gemini-2.5-pro") == f"{base}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     assert gemini_nonstream_url(base, "gemini-2.5-pro") == f"{base}/v1beta/models/gemini-2.5-pro:generateContent"
@@ -41,6 +42,46 @@ def test_url_builders():
     assert gemini_stream_url(base, "models/gemini-2.5-pro") == f"{base}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
     # absolute models_path passthrough
     assert gemini_models_url(base, "https://other.example/models").startswith("https://other.example/models")
+
+
+def test_chat_url_falls_back_to_official_form_when_path_empty():
+    """path 留空（含仅空白）时行为与官方形态完全一致，老渠道不受影响。"""
+    base = "https://generativelanguage.googleapis.com"
+    for empty in (None, "", "   "):
+        assert gemini_chat_url(base, "gemini-2.5-pro", True, "v1beta", empty) == gemini_stream_url(base, "gemini-2.5-pro")
+        assert gemini_chat_url(base, "gemini-2.5-pro", False, "v1beta", empty) == gemini_nonstream_url(base, "gemini-2.5-pro")
+
+
+def test_chat_url_template_placeholders():
+    """通用/自建上游：{model} 与 {method} 占位符按流式与否替换。"""
+    base = "https://relay.example.com"
+    tpl = "/gemini/v1beta/models/{model}:{method}"
+    assert gemini_chat_url(base, "gemini-2.5-pro", False, "v1beta", tpl) == \
+        f"{base}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+    assert gemini_chat_url(base, "gemini-2.5-pro", True, "v1beta", tpl) == \
+        f"{base}/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    # 模板自带 models/ 前缀时，入参的 models/ 前缀不重复拼接
+    assert gemini_chat_url(base, "models/gemini-2.5-pro", False, "v1beta", tpl) == \
+        f"{base}/gemini/v1beta/models/gemini-2.5-pro:generateContent"
+    # 缺省前导斜杠也能拼
+    assert gemini_chat_url(base, "gemini-2.5-pro", False, "v1beta", "gemini/v1/models/{model}:{method}") == \
+        f"{base}/gemini/v1/models/gemini-2.5-pro:generateContent"
+
+
+def test_chat_url_template_without_placeholders_appends_model_and_method():
+    """只写到模型前缀（无占位符）时补 /{model}:{method}。"""
+    base = "https://relay.example.com"
+    assert gemini_chat_url(base, "gemini-2.5-pro", False, "v1beta", "/proxy/v1beta/models") == \
+        f"{base}/proxy/v1beta/models/gemini-2.5-pro:generateContent"
+    assert gemini_chat_url(base, "gemini-2.5-pro", True, "v1beta", "/proxy/v1beta/models/") == \
+        f"{base}/proxy/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+
+
+def test_chat_url_absolute_template_passthrough():
+    """模板写绝对 URL 时忽略 base_url，直连该地址。"""
+    assert gemini_chat_url("https://ignored.example", "gemini-2.5-pro", False, "v1beta",
+                           "https://other.example/v1/models/{model}:{method}") == \
+        "https://other.example/v1/models/gemini-2.5-pro:generateContent"
 
 
 def test_messages_system_instruction():
@@ -172,11 +213,11 @@ def test_normalize_gemini_models():
         {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro"},
         {"name": "models/gemini-2.5-flash"},
     ]}
-    models = normalize_gemini_models(data, owner="qoder")
+    models = normalize_gemini_models(data, owner="gemini")
     assert len(models) == 2
     assert models[0]["id"] == "gemini-2.5-pro"
     assert models[0]["name"] == "Gemini 2.5 Pro"
-    assert models[0]["owned_by"] == "qoder"
+    assert models[0]["owned_by"] == "gemini"
     assert models[1]["id"] == "gemini-2.5-flash"
 
 

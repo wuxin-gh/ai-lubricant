@@ -1,5 +1,6 @@
 import asyncio
 import time
+from pathlib import Path
 
 import admin
 
@@ -82,3 +83,30 @@ def test_poll_one_auth_task_keeps_timeout_retryable(monkeypatch):
     assert admin._auth_scanner_instances[instance_key] is provider
 
     admin._auth_scanner_instances.pop(instance_key, None)
+
+
+def test_list_pending_reads_postgres_index_without_global_scan():
+    """扫描器捞任务改走 Postgres 复合索引查询，不再对 Redis 做全库 SCAN。"""
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    body = source[source.index("async def _list_pending_device_code_tasks"):source.index("def _build_scanner_instance")]
+
+    # 不再依赖 Redis 全库 SCAN / 内存兜底 dict
+    assert "scan_iter" not in body
+    assert "_account_auth_states_mem" not in body
+    # 改为查 account_auth_states 表的 pending device_code 复合索引
+    assert "list_pending_device_code_states" in body
+    # Redis 扫描降级相关的死常量已移除
+    assert not hasattr(admin, "ACCOUNT_AUTH_STATE_PREFIX")
+    assert not hasattr(admin, "_account_auth_states_mem")
+
+
+def test_list_pending_device_code_tasks_delegates_to_postgres(monkeypatch):
+    """_list_pending_device_code_tasks 直接返回 PostgresClient 查询结果。"""
+    expected = [("s1", {"task_type": "device_code", "status": "pending"})]
+
+    async def fake_list():
+        return expected
+
+    monkeypatch.setattr(admin.PostgresClient, "list_pending_device_code_states", fake_list)
+    result = asyncio.run(admin._list_pending_device_code_tasks())
+    assert result == expected

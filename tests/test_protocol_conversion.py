@@ -998,6 +998,68 @@ def test_apply_system_type_end_to_end_str_via_build_payload():
     assert "be nice" in payload["system"]
 
 
+# ==================== openai 协议行 send_reasoning_content ====================
+
+
+def _openai_provider_with_send_reasoning(send_reasoning_content):
+    return CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            {"id": "openai-chat", "protocol": "openai", "path": "/v1/chat/completions",
+             "upstream_stream": True, "send_reasoning_content": send_reasoning_content},
+        ],
+    )
+
+
+def test_openai_send_reasoning_content_default_passes_through():
+    """默认（true/缺省）：assistant.reasoning_content 原样透传给上游。"""
+    from message_utils import strip_assistant_reasoning_content
+    provider = _openai_provider_with_send_reasoning(True)
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    messages = [
+        {"role": "assistant", "content": "ok", "reasoning_content": "think"},
+        {"role": "user", "content": "hi"},
+    ]
+    payload = provider._build_openai_payload(
+        "m", messages, False, _endpoint_config=endpoint,
+    )
+    assert payload["messages"][0].get("reasoning_content") == "think"
+    # 助手函数：无 assistant.reasoning_content 可剥时原样返回同一列表
+    clean_msgs = [{"role": "user", "content": "hi"}]
+    assert strip_assistant_reasoning_content(clean_msgs) is clean_msgs
+
+
+def test_openai_send_reasoning_content_false_strips_assistant_field():
+    """send_reasoning_content=false：出口剥离 assistant.reasoning_content，且不改原列表。"""
+    from message_utils import strip_assistant_reasoning_content
+    provider = _openai_provider_with_send_reasoning(False)
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    messages = [
+        {"role": "assistant", "content": "ok", "reasoning_content": "secret-thought"},
+        {"role": "user", "content": "hi"},
+    ]
+    snapshot = [dict(m) for m in messages]
+    payload = provider._build_openai_payload(
+        "m", messages, False, _endpoint_config=endpoint,
+    )
+    out = payload["messages"]
+    assert "reasoning_content" not in out[0]
+    assert out[0].get("content") == "ok"
+    # 非 assistant 消息不受影响
+    assert out[1].get("content") == "hi"
+    # 原列表与消息对象未被原地修改（跨重试复用安全）
+    assert messages == snapshot
+    assert messages[0].get("reasoning_content") == "secret-thought"
+    # 助手函数直接验证：返回新列表，原列表不变
+    stripped = strip_assistant_reasoning_content(messages)
+    assert stripped is not messages
+    assert "reasoning_content" not in stripped[0]
+    assert messages[0].get("reasoning_content") == "secret-thought"
+
+
 # ==================== Responses call_id / tool fallback ====================
 
 

@@ -341,7 +341,7 @@ def _token_is_valid(row) -> bool:
 
 
 async def resolve_token(token: str) -> dict | None:
-    """统一鉴权入口：明文 token → 授权目标（内置工具实例 或 外部 MCP 服务）。
+    """统一鉴权入口：明文 token → principal、内置工具实例、外部服务或身份。
 
     按 sha256(token) 精确定位 token 行，校验 status=active 且未过期，再按目标类型取：
     - 身份 token（instance_id / service_id 都空）：调用方身份凭证（agent/node 启动时下发），
@@ -358,6 +358,31 @@ async def resolve_token(token: str) -> dict | None:
         return None
     token_hash = hash_runtime_token(token)
     async with PostgresClient.pool.acquire() as conn:
+        principal_row = await conn.fetchrow(
+            "SELECT id, name, owner_user_id, token_hint, token_status, expires_at, enabled "
+            "FROM mcp_users WHERE token_hash=$1",
+            token_hash,
+        )
+        if principal_row is not None:
+            status = (principal_row["token_status"] or "").lower()
+            expires_at = principal_row["expires_at"]
+            if not principal_row["enabled"] or status != "active":
+                return None
+            if expires_at is not None:
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) > expires_at:
+                    return None
+            return {
+                "kind": "principal",
+                "target": {
+                    "id": int(principal_row["id"]),
+                    "name": principal_row["name"],
+                    "owner_user_id": principal_row["owner_user_id"],
+                    "token_hint": principal_row["token_hint"] or "",
+                },
+                "token": None,
+            }
         token_row = await conn.fetchrow(
             "SELECT * FROM builtin_tool_tokens WHERE token_hash=$1", token_hash
         )

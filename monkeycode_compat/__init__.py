@@ -37,6 +37,9 @@ async def init() -> bool:
         from .user_adapter import seed_bootstrap_admin
 
         await seed_bootstrap_admin()
+        from .webhook_review_worker import webhook_review_worker
+
+        await webhook_review_worker.start()
         _initialized = True
         logger.info("[monkeycode-compat] initialized")
         return True
@@ -51,6 +54,9 @@ async def close() -> None:
     if not _initialized:
         return
     try:
+        from .webhook_review_worker import webhook_review_worker
+
+        await webhook_review_worker.stop()
         from .database import close_database
 
         await close_database()
@@ -72,11 +78,15 @@ def mount_routes(app) -> bool:
     try:
         from .routes import router as user_router
         from .routes_task import router as task_router
+        from .routes_task_workspace import router as task_workspace_router
         from .routes_editors import router as editors_router, admin_router as editor_admin_router
         from .routes_editors_workspace import router as editors_workspace_router
         from .routes_project import router as project_router
+        from .routes_webhook import router as project_webhook_router
+        from .routes_webhook_receive import router as webhook_receive_router
         from .routes_git import identity_router as git_identity_router, bot_router as git_bot_router
         from .routes_mcp import router as mcp_router
+        from .routes_mcp_principals import router as mcp_principals_router
         from .routes_skill import skill_router, plugin_router
         from .routes_notify import router as notify_router
         from .routes_server import router as server_router
@@ -93,18 +103,24 @@ def mount_routes(app) -> bool:
             admin_router as project_prompts_admin_router,
             user_router as project_prompts_user_router,
         )
+        from .routes_resources import router as resource_references_router
+        from .routes_shell_approval import router as shell_approval_router
         app.include_router(server_router)
         app.include_router(captcha_router)
         app.include_router(user_models_router)
         app.include_router(user_router)
         app.include_router(task_router)
+        app.include_router(task_workspace_router)
         app.include_router(editors_router)
         app.include_router(editors_workspace_router)
         app.include_router(editor_admin_router)
         app.include_router(project_router)
+        app.include_router(project_webhook_router)
+        app.include_router(webhook_receive_router)
         app.include_router(git_identity_router)
         app.include_router(git_bot_router)
         app.include_router(mcp_router)
+        app.include_router(mcp_principals_router)
         app.include_router(skill_router)
         app.include_router(plugin_router)
         app.include_router(notify_router)
@@ -118,6 +134,27 @@ def mount_routes(app) -> bool:
         app.include_router(builtin_tools_router)
         app.include_router(project_prompts_admin_router)
         app.include_router(project_prompts_user_router)
+        app.include_router(resource_references_router)
+        app.include_router(shell_approval_router)
+
+        # 市场。两级挂载，对应「看市场」与「管市场」：
+        # - 配了 owner/repo（enabled）：挂公开 /status，前端据此直读 GitHub raw 看市场。
+        # - 再配了 github_token（writable）：追加挂 /admin/*，复用平台管理员登录代管写入。
+        # 读公开仓库 raw 不需要凭据，所以普通部署只填仓库地址即可；token 只有市场管理员需要。
+        try:
+            from .marketplace import config as marketplace_config
+            from .marketplace import admin_router as marketplace_admin_router
+            from .marketplace import router as marketplace_router
+
+            if marketplace_config.settings.enabled:
+                app.include_router(marketplace_router)
+                if marketplace_config.settings.writable:
+                    app.include_router(marketplace_admin_router)
+                    logger.info("[marketplace] enabled with admin write access")
+                else:
+                    logger.info("[marketplace] enabled read-only (no github_token)")
+        except Exception:
+            logger.exception("[marketplace] route mount skipped")
 
         # Provider node mode is remote: control owns Registry/NodeConnect; data
         # receives an equivalent streaming response facade over HTTP.

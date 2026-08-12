@@ -625,6 +625,9 @@ export interface RequestLog {
   time: number;
   api_key_name: string;
   provider_name: string;
+  // 后端按 provider_name 从渠道配置快照补的备注/显示名；渠道已删除时为空，
+  // 前端回落显示 provider_name（即渠道 id）。请求日志页因此不再查渠道列表。
+  provider_remark?: string;
   account_username: string;
   model: string;
   requested_model: string;
@@ -709,6 +712,7 @@ export interface RequestLogAttempt {
   attempt_no: number;
   time: number;
   provider_name: string;
+  provider_remark?: string;
   account_username: string;
   model: string;
   actual_model: string | null;

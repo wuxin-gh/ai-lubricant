@@ -1,5 +1,5 @@
 /**
- * 响应重映射表（镜像 web 端 `web/user-frontend/src/api/endpointMap.ts` 的思路）。
+ * 响应重映射表（镜像 web 端 `user-frontend/src/api/endpointMap.ts` 的思路）。
  *
  * 后端 FastAPI 把 C 端列表接口返回成裸 REST 形状 ``{total, page, page_size, rows}``，
  * 而移动端各 wrapper 仍按旧 Go 信封里的键读取（``resp.data?.tasks`` / ``resp.data?.projects`` 等）。
@@ -23,23 +23,6 @@ function rowsUnder(key: string): Transform {
   };
 }
 
-/** 任务列表：对齐移动端 ListTaskResp { tasks, page_info{total,total_count,page,size} }。 */
-function tasksTransform(data: any): any {
-  const rows = Array.isArray(data) ? data : (data?.rows ?? data?.tasks ?? []);
-  const total = data?.total;
-  const page = data?.page;
-  const size = data?.page_size;
-  return {
-    tasks: rows,
-    page_info: {
-      total,
-      total_count: total,
-      page,
-      size,
-    },
-  };
-}
-
 /** 项目列表：对齐移动端 ListProjectResp { projects, page{has_more} }（游标降级为分页）。 */
 function projectsTransform(data: any): any {
   const rows = Array.isArray(data) ? data : (data?.rows ?? data?.projects ?? []);
@@ -53,7 +36,6 @@ function projectsTransform(data: any): any {
 }
 
 export const TRANSFORMS: Record<string, Transform> = {
-  'GET /api/v1/users/tasks': tasksTransform,
   'GET /api/v1/users/projects': projectsTransform,
 };
 

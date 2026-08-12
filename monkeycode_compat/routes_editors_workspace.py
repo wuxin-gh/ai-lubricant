@@ -106,6 +106,37 @@ async def _ensure_editor_workspace(editor: dict) -> str:
     return str(result.get("sessionId") or result.get("session_id") or session_id)
 
 
+_PROMPT_START = '<!-- model-api:project-prompt:start -->'
+_PROMPT_END = '<!-- model-api:project-prompt:end -->'
+
+
+def merge_managed_prompt(existing: str, prompt_content: str) -> str:
+    """Replace only our managed block and preserve user-authored instructions."""
+    block = f"{_PROMPT_START}\n{prompt_content.rstrip()}\n{_PROMPT_END}"
+    start = existing.find(_PROMPT_START)
+    end = existing.find(_PROMPT_END, start + len(_PROMPT_START)) if start >= 0 else -1
+    if start >= 0 and end >= 0:
+        end += len(_PROMPT_END)
+        return existing[:start] + block + existing[end:]
+    prefix = existing.rstrip()
+    return f"{prefix}\n\n{block}\n" if prefix else block + "\n"
+
+
+async def _read_workspace_text(node_session_id: str, filename: str) -> str:
+    response = await request_session_tunnel(
+        session_id=node_session_id,
+        service="files",
+        method="GET",
+        path=f"/{filename}",
+        body_limit=_FILE_READ_LIMIT,
+    )
+    if response.status == 404:
+        return ""
+    if response.status >= 400:
+        raise HTTPException(response.status, response.body.decode("utf-8", "replace") or "提示词文件读取失败")
+    return response.body.decode("utf-8", "replace")
+
+
 async def write_editor_prompt_file(editor: dict, prompt_content: str) -> str:
     """Write the selected project prompt into this editor's workspace.
 
@@ -114,7 +145,8 @@ async def write_editor_prompt_file(editor: dict, prompt_content: str) -> str:
     """
     node_session_id = await _ensure_editor_workspace(editor)
     filename = "CLAUDE.md" if editor.get("provider") == "claude" else "AGENTS.md"
-    body = prompt_content.encode("utf-8")
+    existing = await _read_workspace_text(node_session_id, filename)
+    body = merge_managed_prompt(existing, prompt_content).encode("utf-8")
     try:
         response = await request_session_tunnel(
             session_id=node_session_id,
@@ -130,6 +162,31 @@ async def write_editor_prompt_file(editor: dict, prompt_content: str) -> str:
     status_code, payload = response.status, response.body
     if status_code >= 400:
         raise HTTPException(status_code=status_code, detail=payload.decode("utf-8", "replace") or "提示词文件写入失败")
+    return filename
+
+
+async def remove_editor_prompt_file(editor: dict) -> str:
+    """Remove only the managed prompt block, preserving user-authored content."""
+    node_session_id = await _ensure_editor_workspace(editor)
+    filename = "CLAUDE.md" if editor.get("provider") == "claude" else "AGENTS.md"
+    existing = await _read_workspace_text(node_session_id, filename)
+    start = existing.find(_PROMPT_START)
+    end = existing.find(_PROMPT_END, start + len(_PROMPT_START)) if start >= 0 else -1
+    if start < 0 or end < 0:
+        return filename
+    end += len(_PROMPT_END)
+    next_content = (existing[:start] + existing[end:]).strip()
+    response = await request_session_tunnel(
+        session_id=node_session_id,
+        service="files",
+        method="PUT",
+        path=f"/{filename}",
+        headers={"content-type": "text/markdown; charset=utf-8"},
+        body=((next_content + "\n") if next_content else "").encode("utf-8"),
+        body_limit=_FILE_READ_LIMIT,
+    )
+    if response.status >= 400:
+        raise HTTPException(response.status, response.body.decode("utf-8", "replace") or "提示词文件清理失败")
     return filename
 
 
@@ -166,7 +223,10 @@ async def list_editor_files(
     except NodeServerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     status_code, payload = response.status, response.body
-    content_type = response.headers.get("content-type", "")
+    content_type = next(
+        (value for key, value in response.headers.items() if key.lower() == "content-type"),
+        "",
+    )
     if status_code >= 400:
         raise HTTPException(status_code=status_code, detail=payload.decode("utf-8", "replace") or "文件服务错误")
     if "application/json" in content_type:
@@ -268,6 +328,50 @@ async def _resolve_editor_workspace_ws(editor_id: str, user: User) -> tuple[dict
     except HTTPException:
         return None
 
+@router.get("/{editor_id}/terminals")
+async def list_editor_terminals(
+    editor_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    _, node_session_id = await _resolve_editor_workspace(editor_id, str(user.id))
+    from . import config
+    from .node_client.terminal import request_terminals
+
+    base = (config.settings.agent_compose_base_url or "").rstrip("/")
+    token = (config.settings.node_control_token or "").strip()
+    if not base or not token:
+        raise HTTPException(status_code=503, detail="控制面未配置")
+    return await request_terminals(
+        base, token, f"/internal/session-terminals/{node_session_id}"
+    )
+
+
+@router.delete("/{editor_id}/terminals/{terminal_id}")
+async def delete_editor_terminal(
+    editor_id: str,
+    terminal_id: str,
+    user: User = Depends(get_current_user),
+) -> dict:
+    _, node_session_id = await _resolve_editor_workspace(editor_id, str(user.id))
+    from . import config
+    from .node_client.terminal import request_terminals
+
+    base = (config.settings.agent_compose_base_url or "").rstrip("/")
+    token = (config.settings.node_control_token or "").strip()
+    if not base or not token:
+        raise HTTPException(status_code=503, detail="控制面未配置")
+    return await request_terminals(
+        base,
+        token,
+        f"/internal/session-terminals/{node_session_id}/{terminal_id}",
+        method="DELETE",
+    )
+
+
+@router.websocket("/{editor_id}/terminals/connect")
+async def connect_editor_terminal(websocket: WebSocket, editor_id: str) -> None:
+    await editor_terminal(websocket, editor_id)
+
+
 @router.websocket("/{editor_id}/terminal")
 async def editor_terminal(websocket: WebSocket, editor_id: str) -> None:
     """Interactive shell in the editor's workspace directory (owner only).
@@ -295,6 +399,11 @@ async def editor_terminal(websocket: WebSocket, editor_id: str) -> None:
         await _reject_ws(websocket, _CLOSE_UNAVAILABLE, "控制面未配置")
         return
     from .node_client.terminal import proxy_terminal
+
+    terminal_id = (websocket.query_params.get("terminal_id") or "").strip()
+    if not terminal_id or len(terminal_id) > 128:
+        await _reject_ws(websocket, 4400, "终端 ID 无效")
+        return
 
     # The data service authorized the editor owner above; the control process
     # owns the live Registry/PTY. Bridge the browser frames through the internal

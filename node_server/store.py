@@ -25,9 +25,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 from tortoise import fields
 from tortoise.models import Model
+from tortoise.transactions import in_transaction
 
 # ── Domain constants (mirror pkg/model/node_model.go) ──────────────────────────
 
@@ -44,7 +46,60 @@ NODE_STARTUP_SYSTEMD = "systemd"
 NODE_STARTUP_DOCKER = "docker"
 NODE_STARTUP_DOCKER_COMPOSE = "docker-compose"
 
+# Global public-IP lookup configuration. The node control ledger owns a single
+# revisioned row so every execution/management client receives the same ordered
+# IPv4/IPv6 URL lists.
+PUBLIC_IP_LOOKUP_KEY = "default"
+PUBLIC_IP_LOOKUP_MAX_URLS = 64
+PUBLIC_IP_LOOKUP_MAX_URL_LEN = 512
+PUBLIC_IP_LOOKUP_MIN_URLS = 3
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _normalize_lookup_urls(raw) -> list[str]:
+    """Normalize a free-form IPv4/IPv6 URL list into ordered, deduped HTTP(S) URLs.
+
+    Accepts a list/tuple or a JSON string. Trims entries, drops blanks, removes
+    duplicates while preserving first-seen order, and requires each value to be
+    an absolute HTTP or HTTPS URL. Raises ValueError on any invalid entry.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except (ValueError, TypeError):
+            raise ValueError("public ip url list must be a JSON array")
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("public ip url list must be a JSON array")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("public ip url must be a string")
+        url = item.strip()
+        if not url:
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"public ip url must be an absolute HTTP or HTTPS URL: {url!r}")
+        if len(url) > PUBLIC_IP_LOOKUP_MAX_URL_LEN:
+            raise ValueError(f"public ip url too long: {url[:64]!r}")
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+    if len(out) > PUBLIC_IP_LOOKUP_MAX_URLS:
+        raise ValueError(
+            f"public ip url list too long: max {PUBLIC_IP_LOOKUP_MAX_URLS} entries"
+        )
+    if 0 < len(out) < PUBLIC_IP_LOOKUP_MIN_URLS:
+        raise ValueError(
+            f"public ip url list must be empty or at least {PUBLIC_IP_LOOKUP_MIN_URLS} unique URLs"
+        )
+    return out
 
 
 def _now() -> datetime:
@@ -145,12 +200,27 @@ class ACNode(Model):
         indexes = (("status",), ("manager_node_id",))
 
 
+class ACPublicIPLookupConfig(Model):
+    """Singleton global public-IP lookup URL snapshot."""
+
+    key = fields.CharField(max_length=32, pk=True, default=PUBLIC_IP_LOOKUP_KEY)
+    revision = fields.BigIntField(default=0)
+    ipv4_urls_json = fields.TextField(default="[]")
+    ipv6_urls_json = fields.TextField(default="[]")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_ac_public_ip_lookup_config"
+
+
 class ACNodeSession(Model):
     """Session→node placement binding (Go ``node_session`` → ``mc_ac_node_sessions``)."""
 
     session_id = fields.CharField(max_length=128, pk=True)
     node_id = fields.CharField(max_length=128)
     project_id = fields.CharField(max_length=128, default="")
+    task_id = fields.CharField(max_length=128, default="")
     editor_id = fields.CharField(max_length=128, default="")
     editor_session_id = fields.CharField(max_length=128, default="")
     provider = fields.CharField(max_length=64, default="")
@@ -164,7 +234,7 @@ class ACNodeSession(Model):
 
     class Meta:
         table = "mc_ac_node_sessions"
-        indexes = (("node_id",), ("project_id",))
+        indexes = (("node_id",), ("project_id",), ("task_id",))
 
 
 # ── Plain-data views (decoupled from the ORM row, mirror the Go structs) ────────
@@ -212,10 +282,40 @@ class NodeRecord:
 
 
 @dataclass
+class PublicIPLookupConfig:
+    revision: int = 0
+    ipv4_urls: list[str] = field(default_factory=list)
+    ipv6_urls: list[str] = field(default_factory=list)
+    updated_at: datetime | None = None
+
+    @classmethod
+    def from_row(cls, row: ACPublicIPLookupConfig | None) -> "PublicIPLookupConfig":
+        if row is None:
+            return cls()
+
+        def _load(value: str) -> list[str]:
+            try:
+                parsed = json.loads(value or "[]")
+            except (ValueError, TypeError):
+                return []
+            if not isinstance(parsed, list):
+                return []
+            return [str(item) for item in parsed if isinstance(item, str)]
+
+        return cls(
+            revision=int(row.revision or 0),
+            ipv4_urls=_load(row.ipv4_urls_json),
+            ipv6_urls=_load(row.ipv6_urls_json),
+            updated_at=row.updated_at,
+        )
+
+
+@dataclass
 class NodeSessionBinding:
     session_id: str = ""
     node_id: str = ""
     project_id: str = ""
+    task_id: str = ""
     editor_id: str = ""
     editor_session_id: str = ""
     provider: str = ""
@@ -233,6 +333,7 @@ class NodeSessionBinding:
             session_id=row.session_id,
             node_id=row.node_id,
             project_id=row.project_id,
+            task_id=row.task_id,
             editor_id=row.editor_id,
             editor_session_id=row.editor_session_id,
             provider=row.provider,
@@ -256,6 +357,84 @@ class NodeStore:
     fine. Method names mirror the Go ``nodeStore`` so the service layer reads
     like the original.
     """
+
+    async def get_public_ip_lookup_config(self) -> PublicIPLookupConfig:
+        row = await ACPublicIPLookupConfig.get_or_none(key=PUBLIC_IP_LOOKUP_KEY)
+        return PublicIPLookupConfig.from_row(row)
+
+    async def update_public_ip_lookup_config(
+        self, ipv4_urls, ipv6_urls
+    ) -> PublicIPLookupConfig:
+        ipv4 = _normalize_lookup_urls(ipv4_urls)
+        ipv6 = _normalize_lookup_urls(ipv6_urls)
+        async with in_transaction() as conn:
+            row = (
+                await ACPublicIPLookupConfig.filter(key=PUBLIC_IP_LOOKUP_KEY)
+                .using_db(conn)
+                .select_for_update()
+                .first()
+            )
+            if row is None:
+                row = await ACPublicIPLookupConfig.create(
+                    key=PUBLIC_IP_LOOKUP_KEY,
+                    revision=1,
+                    ipv4_urls_json=json.dumps(ipv4),
+                    ipv6_urls_json=json.dumps(ipv6),
+                    using_db=conn,
+                )
+            else:
+                row.revision = int(row.revision or 0) + 1
+                row.ipv4_urls_json = json.dumps(ipv4)
+                row.ipv6_urls_json = json.dumps(ipv6)
+                await row.save(
+                    update_fields=["revision", "ipv4_urls_json", "ipv6_urls_json", "updated_at"],
+                    using_db=conn,
+                )
+        return await self.get_public_ip_lookup_config()
+
+    async def patch_node_public_ip_report(
+        self,
+        node_id: str,
+        *,
+        ipv4: str | None = None,
+        ipv6: str | None = None,
+        clear_ipv4: bool = False,
+        clear_ipv6: bool = False,
+        config_revision: int = 0,
+        ipv4_resolved_at: str = "",
+        ipv6_resolved_at: str = "",
+    ) -> None:
+        row = await ACNode.get_or_none(id=(node_id or "").strip())
+        if row is None:
+            raise NodeNotFound((node_id or "").strip())
+        try:
+            caps = json.loads(row.capabilities_json or "{}")
+            if not isinstance(caps, dict):
+                caps = {}
+        except (ValueError, TypeError):
+            caps = {}
+        if clear_ipv4:
+            caps.pop("public_ip", None)
+            caps.pop("public_ip_resolved_at", None)
+        elif ipv4:
+            caps["public_ip"] = ipv4
+            if ipv4_resolved_at:
+                caps["public_ip_resolved_at"] = ipv4_resolved_at
+        if clear_ipv6:
+            caps.pop("public_ipv6", None)
+            caps.pop("public_ipv6_resolved_at", None)
+        elif ipv6:
+            caps["public_ipv6"] = ipv6
+            if ipv6_resolved_at:
+                caps["public_ipv6_resolved_at"] = ipv6_resolved_at
+        if config_revision:
+            caps["public_ip_config_revision"] = str(config_revision)
+        now = _now()
+        await ACNode.filter(id=row.id).update(
+            capabilities_json=json.dumps({str(k): str(v) for k, v in caps.items()}, sort_keys=True),
+            last_seen_at=now,
+            updated_at=now,
+        )
 
     # -- node registrations --------------------------------------------------
 
@@ -471,6 +650,7 @@ class NodeStore:
                 session_id=session_id,
                 node_id=node_id,
                 project_id=(binding.project_id or "").strip(),
+                task_id=(binding.task_id or "").strip(),
                 editor_id=(binding.editor_id or "").strip(),
                 editor_session_id=(binding.editor_session_id or "").strip(),
                 provider=provider,
@@ -485,6 +665,7 @@ class NodeStore:
         # rebind omits them (empty), matching the Go ON CONFLICT CASE.
         existing.node_id = node_id
         existing.project_id = (binding.project_id or "").strip()
+        existing.task_id = (binding.task_id or "").strip()
         existing.editor_id = (binding.editor_id or "").strip()
         existing.editor_session_id = (binding.editor_session_id or "").strip()
         if provider:
@@ -499,6 +680,7 @@ class NodeStore:
             update_fields=[
                 "node_id",
                 "project_id",
+                "task_id",
                 "editor_id",
                 "editor_session_id",
                 "provider",

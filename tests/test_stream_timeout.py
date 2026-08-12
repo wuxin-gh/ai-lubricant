@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import aiohttp
 
 import providers.proxy_manager as pm
+from channel import Channel
 from providers.base import BaseProvider
+from providers.custom import CustomProvider
 
 
 class DummyProvider(BaseProvider):
@@ -105,6 +107,19 @@ async def _collect_events(provider: BaseProvider):
     ):
         events.append(event)
     return events
+
+
+def test_channel_request_timeout_defaults_to_120_seconds():
+    channel = Channel("custom", {})
+    provider = CustomProvider("u", "p", provider_name="custom")
+    provider.attach_channel(channel)
+
+    assert channel.timeout_seconds == 120
+    assert provider.timeout_seconds == 120
+    timeout = provider._stream_request_timeout()
+    assert timeout is not None
+    assert timeout.total is None
+    assert timeout.sock_read == 120
 
 
 def test_send_sse_request_applies_stream_timeout(monkeypatch):

@@ -183,14 +183,19 @@ async def _on_cooldown_event(name: str | None, payload: dict) -> None:
     if not provider or not username:
         return
     model_id = extra.get("model_id")
+    cleared = bool(extra.get("cleared"))
     try:
         from limits.backend import RedisLimitBackend
         from rate_limiter import ModelClientPool
 
         if model_id:
+            # 模型级：显式解冻事件（cleared）才清镜像；否则以 Redis 为权威——读到就设镜像，
+            # 读不到（SET 尚未落地/竞态、Redis 抖动）不清，避免误清导致月底冻结被选号重新选中。
+            if cleared:
+                ModelClientPool.clear_cooldown_event(provider, username, model_id)
+                return
             info = await RedisLimitBackend.get_account_model_cooldown_info(provider, username, model_id)
             if info is None:
-                ModelClientPool.clear_cooldown_event(provider, username, model_id)
                 return
             ModelClientPool.apply_cooldown_event(
                 provider, username, model_id, float(info.get("until") or 0), str(info.get("reason") or "")
@@ -221,15 +226,11 @@ async def _refresh_proxy_runtime() -> None:
         # 同步共享 ProxyManager：provider 出站按 proxy_config_id 路由，其配置源就是
         # 代理池。update_proxy_config 内容变自动递增 version、触发旧实例重建，故改
         # 代理 url/密码/模式在这里即时生效（事件 + 60s 对账都过此路径，幂等）。
+        # 已删除的代理条目也会在此被剪掉并关闭残留实例。
         try:
-            from providers.proxy_manager import get_proxy_manager
-            from proxy_utils import to_manager_config
+            from proxy_utils import sync_proxy_manager_configs
             main_cfg = config.Config._load()
-            manager = get_proxy_manager()
-            for proxy in main_cfg.get("proxies", []) or []:
-                cfg = to_manager_config(proxy)
-                if cfg.get("id"):
-                    manager.update_proxy_config(cfg)
+            await sync_proxy_manager_configs(main_cfg.get("proxies", []) or [])
         except Exception as exc:
             logger.warning(f"[runtime_handlers] ProxyManager 代理配置同步失败: {exc}")
     except Exception as exc:
@@ -239,6 +240,20 @@ async def _refresh_proxy_runtime() -> None:
 async def _on_proxy_event(name: str | None, payload: dict) -> None:
     """代理池变更：重读主配置 + 原地刷新运行中账号代理。"""
     await _refresh_proxy_runtime()
+
+
+async def _on_main_config_event(name: str | None, payload: dict) -> None:
+    """主配置变更：从权威存储重读并替换本实例内存缓存。
+
+    output_interception_rules 等请求热路径配置均由 Config._load() 读取 _main_cache；
+    编译后的拦截正则使用规则内容作为缓存键，因此主配置刷新后下一请求会自然重编译。
+    """
+    try:
+        import config
+
+        await config.CONFIG_STORE.read_main_async()
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] 主配置事件处理失败: {exc}")
 
 
 async def _on_header_templates_event(name: str | None, payload: dict) -> None:
@@ -308,9 +323,23 @@ async def _reconcile_providers() -> None:
     await _refresh_proxy_runtime()
 
 
+async def _reconcile_main_config() -> None:
+    """60s 对账：强制重读主配置，兜底 PubSub 丢消息或 Redis 不可用。"""
+    await _on_main_config_event("__default__", {})
+
+
 async def _reconcile_header_templates() -> None:
     """60s 对账：重读 Header 模板列表，兜底 PubSub 丢消息。"""
     await _on_header_templates_event("__default__", {})
+
+
+async def _on_channel_catalog_event(_name: str | None, _payload: dict) -> None:
+    from monkeycode_compat.marketplace.channel_catalog import reload_from_db
+    await reload_from_db()
+
+
+async def _reconcile_channel_catalog() -> None:
+    await _on_channel_catalog_event("__all__", {})
 
 
 def register_all() -> None:
@@ -324,13 +353,15 @@ def register_all() -> None:
         (runtime_sync.EVENT_APIKEY, _on_apikey_event),
         (runtime_sync.EVENT_COOLDOWN, _on_cooldown_event),
         (runtime_sync.EVENT_PROXY, _on_proxy_event),
+        (runtime_sync.EVENT_MAIN_CONFIG, _on_main_config_event),
         (runtime_sync.EVENT_HEADER_TEMPLATES, _on_header_templates_event),
+        (runtime_sync.EVENT_CHANNEL_CATALOG, _on_channel_catalog_event),
     )
     for event_type, handler in registrations:
         handlers = runtime_sync._handlers.get(event_type, [])
         if handler not in handlers:
             runtime_sync.register_handler(event_type, handler)
-    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_header_templates):
+    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_main_config, _reconcile_header_templates, _reconcile_channel_catalog):
         if reconciler not in runtime_sync._reconcilers:
             runtime_sync.register_reconciler(reconciler)
     logger.info("[runtime_handlers] 已注册全部同步 handler 与对账回调")

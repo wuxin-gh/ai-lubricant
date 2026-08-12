@@ -250,14 +250,18 @@ def test_workbuddy_preset_headers_match_captured_client():
     assert headers["x-domain"] == "www.codebuddy.cn"
     assert headers["x-product"] == "SaaS"
     assert headers["x-agent-intent"] == "craft"
-    assert headers["x-agent-purpose"] == "conversation"
+    assert headers["x-agent-purpose"] == "conversation_topic"
     assert headers["x-stainless-os"] == "Windows"
+    assert headers["x-stainless-arch"] == "x64"
     assert headers["x-stainless-lang"] == "js"
     assert headers["x-stainless-runtime"] == "node"
+    assert headers["x-stainless-runtime-version"] == "v22.21.1"
     assert headers["x-stainless-package-version"] == "6.25.0"
-    # authorization/x-api-key/x-user-id 不在静态 preset 里（走账号运行态）。
-    assert "authorization" not in headers
-    assert "x-api-key" not in headers
+    assert headers["x-stainless-retry-count"] == "0"
+    # WorkBuddy 使用同一个账号密钥同时发送 Bearer 与 x-api-key。
+    assert headers["Authorization"] == "Bearer key"
+    assert headers["x-api-key"] == "key"
+    # CustomProvider 没有独立 WorkBuddy user id，需由 Header 模板按需提供。
     assert "x-user-id" not in headers
 
 
@@ -275,8 +279,16 @@ def test_workbuddy_preset_generates_per_request_trace_headers():
         assert h2.get(key), key
         assert h1[key] != h2[key], f"{key} should differ per request"
 
-    # b3 / traceparent 格式与 trace_id/span_id 一致。
-    assert h1["b3"] == f"{h1['x-b3-traceid']}-{h1['x-b3-spanid']}-1-{h1['x-b3-parentspanid']}"
+    # ID 格式和字段关联与 WorkBuddy 5.2.5 抓包一致。
+    assert len(h1["x-trace-id"]) == 32
+    assert len(h1["x-request-id"]) == 32
+    assert len(h1["x-conversation-request-id"]) == 32
+    int(h1["x-trace-id"], 16)
+    int(h1["x-request-id"], 16)
+    int(h1["x-conversation-request-id"], 16)
+    assert h1["x-request-id"] == h1["x-conversation-message-id"]
+    assert h1["x-conversation-request-id"] != h1["x-request-id"]
+    assert h1["b3"] == f"{h1['x-b3-traceid']}-{h1['x-b3-spanid']}-1"
     assert h1["traceparent"] == f"00-{h1['x-trace-id']}-{h1['x-b3-spanid']}-01"
     assert h1["x-trace-id"] == h1["x-b3-traceid"]
     assert h1["x-b3-sampled"] == "1"
@@ -286,10 +298,42 @@ def test_workbuddy_preset_passes_through_inbound_session_context():
     provider = _provider("workbuddy")
     headers = provider._headers({"client_session_id": "conv-from-client", "client_request_id": "req-from-client"})
 
-    # 同协议直通：入站透传的会话/请求 id 覆盖对应头，不另造新值。
+    # 同协议直通：入站会话/请求 id 覆盖 conversation id 与共享消息 id。
     assert headers["x-conversation-id"] == "conv-from-client"
-    assert headers["x-request-id"] != "req-from-client"
-    assert headers["x-conversation-request-id"] == "req-from-client"
-    # 其余会话头仍每请求新生成。
-    assert headers["x-conversation-message-id"]
-    assert headers["x-conversation-message-id"] != "req-from-client"
+    assert headers["x-request-id"] == "req-from-client"
+    assert headers["x-conversation-message-id"] == "req-from-client"
+    # conversation request id 仍按真实客户端格式独立生成。
+    assert len(headers["x-conversation-request-id"]) == 32
+    int(headers["x-conversation-request-id"], 16)
+    assert headers["x-conversation-request-id"] != "req-from-client"
+
+
+def test_workbuddy_header_template_can_override_auth_and_add_user_id(monkeypatch):
+    provider = CustomProvider(
+        "user",
+        "key",
+        provider_name="test",
+        base_url="https://example.test",
+        chat_protocols=[{
+            "id": "test-workbuddy",
+            "protocol": "openai",
+            "path": "",
+            "client_preset": "workbuddy",
+            "header_template": "workbuddy-account",
+        }],
+    )
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "workbuddy-account": {
+            "x-api-key": "template-key",
+            "x-user-id": "user-from-template",
+        },
+    })
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+
+    headers = provider._headers("openai", kwargs={"_endpoint_config": endpoint})
+
+    assert headers["Authorization"] == "Bearer key"
+    assert headers["x-api-key"] == "template-key"
+    assert headers["x-user-id"] == "user-from-template"
+

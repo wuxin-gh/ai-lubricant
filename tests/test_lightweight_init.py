@@ -31,6 +31,8 @@ _HEAVY_STEPS = [
     "migrate_provider_configs_from_app_config",
     "migrate_provider_models_from_legacy_columns",
     "migrate_model_routing_from_app_config",
+    "migrate_provider_filters_to_tags",
+    "migrate_model_metadata_into_model_groups",
     "migrate_limit_policies_from_provider_configs",
     "migrate_freeze_policy_data",
 ]

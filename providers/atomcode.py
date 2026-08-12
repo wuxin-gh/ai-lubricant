@@ -65,7 +65,7 @@ def default_atomcode_config() -> dict:
         "models_path": ATOMCODE_MODELS_PATH,
         "supports_stream": True,
         "auto_update_models": False,
-        "timeout": 600,
+        "timeout": 120,
         "client_preset": "none",
         "rate_limit": {
             "rpm_per_account": 20,

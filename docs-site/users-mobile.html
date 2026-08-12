@@ -13,7 +13,7 @@
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav><a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a></nav>
   <div class="nav-group">操作手册</div><nav><a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a></nav>
-  <div class="nav-group">技术与运维</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
+  <div class="nav-group">技术与运维</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
@@ -54,6 +54,15 @@
 <li>确认提示词不包含密码、Token、客户个人数据或不必要源码。</li>
 <li>提交后进入任务详情跟踪执行。</li>
 </ol>
+<h3 id="input">手机上更快地把目标说清楚</h3>
+<p>在手机上打字描述一个开发任务很费劲，所以新建任务和任务会话页支持语音与附件输入。</p>
+<div class="table-wrap"><table><thead><tr><th>输入方式</th><th>怎么用</th><th>限制</th></tr></thead><tbody>
+<tr><td><strong>实时语音转写</strong></td><td>按住麦克风说话，文字边说边出现（流式返回中间结果与最终结果），可继续手动修改后提交。</td><td>需要麦克风权限。依赖原生模块，<strong>Expo Go 里不可用</strong>，须使用 Dev Client 或正式构建；不支持时界面不显示该入口。</td></tr>
+<tr><td><strong>图片附件</strong></td><td>从相册或拍照选择截图/设计图，随任务描述一起提交，供模型作为视觉上下文。</td><td>单张 ≤ 2&nbsp;MB，最多 3 张；超限会在客户端压缩或提示。</td></tr>
+<tr><td><strong>zip 文件</strong></td><td>选择打包好的代码或资料一起上传。</td><td>单个 ≤ 10&nbsp;MB。</td></tr>
+</tbody></table></div>
+<p>附件走<strong>预签名直传</strong>：客户端先向平台申请一次性上传地址，再把文件字节直接 PUT 到该地址，提交任务时只带回可访问 URL 和文件名。限制与 Web 端一致，两端行为不会分叉。</p>
+<div class="note"><strong>iOS 首次会请求 AI 数据处理同意</strong>为满足 App Store 审核要求，iOS 上首次进入「即将把内容发给 AI」的页面（新建任务、任务会话）会弹出同意确认；点「同意并继续」后才发起 AI 交互，选择结果保存在本机，之后不再询问。选「暂不使用」则退出该页，不进行任何 AI 交互。Android 不弹此确认。</div>
 <div class="shot-grid">
 <figure class="shot device" data-shot="mobile-tasks.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-tasks.png" alt="Ai Lubricant 移动端任务列表" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>任务列表与状态<br><code>mobile-tasks.png</code></div></div><figcaption><b>任务随时可见：</b>在手机上掌握执行状态和异常。</figcaption></figure>
 <figure class="shot device" data-shot="mobile-new-task.png"><div class="frame"><button class="shot-open" type="button"><img src="assets/screenshots/mobile-new-task.png" alt="Ai Lubricant 移动端新建任务" loading="lazy"></button><div class="pending"><span class="tag">移动实机截图待补</span><br>选择项目、模型与节点创建任务<br><code>mobile-new-task.png</code></div></div><figcaption><b>移动发起：</b>不在电脑前也可描述目标并选择执行资源。</figcaption></figure>

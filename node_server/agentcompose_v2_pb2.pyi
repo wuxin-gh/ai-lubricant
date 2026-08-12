@@ -1975,7 +1975,7 @@ class SkillSpec(_message.Message):
     def __init__(self, name: _Optional[str] = ..., source: _Optional[str] = ..., url: _Optional[str] = ..., path: _Optional[str] = ..., ref: _Optional[str] = ..., username: _Optional[str] = ..., password: _Optional[str] = ..., token: _Optional[str] = ...) -> None: ...
 
 class NodeUpstreamFrame(_message.Message):
-    __slots__ = ("client_frame_id", "register", "heartbeat", "session_output", "session_result", "command_ack", "error", "tunnel_response", "session_event", "terminal_output", "terminal_exit", "host_exec_result")
+    __slots__ = ("client_frame_id", "register", "heartbeat", "session_output", "session_result", "command_ack", "error", "tunnel_response", "session_event", "terminal_output", "terminal_exit", "host_exec_result", "file_upload_result", "terminal_list_result")
     CLIENT_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
     REGISTER_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
@@ -1988,6 +1988,8 @@ class NodeUpstreamFrame(_message.Message):
     TERMINAL_OUTPUT_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_EXIT_FIELD_NUMBER: _ClassVar[int]
     HOST_EXEC_RESULT_FIELD_NUMBER: _ClassVar[int]
+    FILE_UPLOAD_RESULT_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_LIST_RESULT_FIELD_NUMBER: _ClassVar[int]
     client_frame_id: str
     register: NodeRegister
     heartbeat: NodeHeartbeat
@@ -2000,10 +2002,12 @@ class NodeUpstreamFrame(_message.Message):
     terminal_output: NodeTerminalOutput
     terminal_exit: NodeTerminalExit
     host_exec_result: NodeHostExecResult
-    def __init__(self, client_frame_id: _Optional[str] = ..., register: _Optional[_Union[NodeRegister, _Mapping]] = ..., heartbeat: _Optional[_Union[NodeHeartbeat, _Mapping]] = ..., session_output: _Optional[_Union[NodeSessionOutput, _Mapping]] = ..., session_result: _Optional[_Union[NodeSessionResult, _Mapping]] = ..., command_ack: _Optional[_Union[NodeCommandAck, _Mapping]] = ..., error: _Optional[_Union[NodeError, _Mapping]] = ..., tunnel_response: _Optional[_Union[NodeTunnelResponse, _Mapping]] = ..., session_event: _Optional[_Union[NodeSessionEventStructured, _Mapping]] = ..., terminal_output: _Optional[_Union[NodeTerminalOutput, _Mapping]] = ..., terminal_exit: _Optional[_Union[NodeTerminalExit, _Mapping]] = ..., host_exec_result: _Optional[_Union[NodeHostExecResult, _Mapping]] = ...) -> None: ...
+    file_upload_result: NodeFileUploadResult
+    terminal_list_result: NodeTerminalListResult
+    def __init__(self, client_frame_id: _Optional[str] = ..., register: _Optional[_Union[NodeRegister, _Mapping]] = ..., heartbeat: _Optional[_Union[NodeHeartbeat, _Mapping]] = ..., session_output: _Optional[_Union[NodeSessionOutput, _Mapping]] = ..., session_result: _Optional[_Union[NodeSessionResult, _Mapping]] = ..., command_ack: _Optional[_Union[NodeCommandAck, _Mapping]] = ..., error: _Optional[_Union[NodeError, _Mapping]] = ..., tunnel_response: _Optional[_Union[NodeTunnelResponse, _Mapping]] = ..., session_event: _Optional[_Union[NodeSessionEventStructured, _Mapping]] = ..., terminal_output: _Optional[_Union[NodeTerminalOutput, _Mapping]] = ..., terminal_exit: _Optional[_Union[NodeTerminalExit, _Mapping]] = ..., host_exec_result: _Optional[_Union[NodeHostExecResult, _Mapping]] = ..., file_upload_result: _Optional[_Union[NodeFileUploadResult, _Mapping]] = ..., terminal_list_result: _Optional[_Union[NodeTerminalListResult, _Mapping]] = ...) -> None: ...
 
 class NodeDownstreamFrame(_message.Message):
-    __slots__ = ("server_frame_id", "created_at", "registered", "create_session", "delete_session", "list_sessions", "error", "tunnel_request", "session_input", "create_execution_node", "delete_execution_node", "server_hello", "configure_session_llm", "apply_session_mcps", "apply_session_skills", "apply_session_plugins", "start_session_runtime", "restart_session_runtime", "configure_session_mode", "collect_session_artifacts", "proxy_request", "manage_editor", "self_upgrade", "terminal_open", "terminal_input", "terminal_resize", "terminal_close", "host_exec")
+    __slots__ = ("server_frame_id", "created_at", "registered", "create_session", "delete_session", "list_sessions", "error", "tunnel_request", "session_input", "create_execution_node", "delete_execution_node", "server_hello", "configure_session_llm", "apply_session_mcps", "apply_session_skills", "apply_session_plugins", "start_session_runtime", "restart_session_runtime", "configure_session_mode", "collect_session_artifacts", "proxy_request", "manage_editor", "self_upgrade", "runtime_upgrade", "terminal_open", "terminal_input", "terminal_resize", "terminal_close", "terminal_attach", "terminal_list", "terminal_interrupt", "host_exec", "file_upload", "public_ip_lookup_config")
     SERVER_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     REGISTERED_FIELD_NUMBER: _ClassVar[int]
@@ -2027,11 +2031,17 @@ class NodeDownstreamFrame(_message.Message):
     PROXY_REQUEST_FIELD_NUMBER: _ClassVar[int]
     MANAGE_EDITOR_FIELD_NUMBER: _ClassVar[int]
     SELF_UPGRADE_FIELD_NUMBER: _ClassVar[int]
+    RUNTIME_UPGRADE_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_OPEN_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_INPUT_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_RESIZE_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_CLOSE_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_ATTACH_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_LIST_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_INTERRUPT_FIELD_NUMBER: _ClassVar[int]
     HOST_EXEC_FIELD_NUMBER: _ClassVar[int]
+    FILE_UPLOAD_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_IP_LOOKUP_CONFIG_FIELD_NUMBER: _ClassVar[int]
     server_frame_id: str
     created_at: str
     registered: NodeRegistered
@@ -2055,12 +2065,18 @@ class NodeDownstreamFrame(_message.Message):
     proxy_request: NodeProxyRequest
     manage_editor: NodeManageEditor
     self_upgrade: NodeSelfUpgrade
+    runtime_upgrade: NodeRuntimeUpgrade
     terminal_open: NodeTerminalOpen
     terminal_input: NodeTerminalInput
     terminal_resize: NodeTerminalResize
     terminal_close: NodeTerminalClose
+    terminal_attach: NodeTerminalAttach
+    terminal_list: NodeTerminalListRequest
+    terminal_interrupt: NodeTerminalInterrupt
     host_exec: NodeHostExecRequest
-    def __init__(self, server_frame_id: _Optional[str] = ..., created_at: _Optional[str] = ..., registered: _Optional[_Union[NodeRegistered, _Mapping]] = ..., create_session: _Optional[_Union[NodeCreateSession, _Mapping]] = ..., delete_session: _Optional[_Union[NodeDeleteSession, _Mapping]] = ..., list_sessions: _Optional[_Union[NodeListSessions, _Mapping]] = ..., error: _Optional[_Union[NodeError, _Mapping]] = ..., tunnel_request: _Optional[_Union[NodeTunnelRequest, _Mapping]] = ..., session_input: _Optional[_Union[NodeSessionInput, _Mapping]] = ..., create_execution_node: _Optional[_Union[NodeCreateExecutionNode, _Mapping]] = ..., delete_execution_node: _Optional[_Union[NodeDeleteExecutionNode, _Mapping]] = ..., server_hello: _Optional[_Union[NodeServerHello, _Mapping]] = ..., configure_session_llm: _Optional[_Union[ConfigureSessionLLM, _Mapping]] = ..., apply_session_mcps: _Optional[_Union[ApplySessionMCPs, _Mapping]] = ..., apply_session_skills: _Optional[_Union[ApplySessionSkills, _Mapping]] = ..., apply_session_plugins: _Optional[_Union[ApplySessionPlugins, _Mapping]] = ..., start_session_runtime: _Optional[_Union[StartSessionRuntime, _Mapping]] = ..., restart_session_runtime: _Optional[_Union[RestartSessionRuntime, _Mapping]] = ..., configure_session_mode: _Optional[_Union[ConfigureSessionMode, _Mapping]] = ..., collect_session_artifacts: _Optional[_Union[CollectSessionArtifacts, _Mapping]] = ..., proxy_request: _Optional[_Union[NodeProxyRequest, _Mapping]] = ..., manage_editor: _Optional[_Union[NodeManageEditor, _Mapping]] = ..., self_upgrade: _Optional[_Union[NodeSelfUpgrade, _Mapping]] = ..., terminal_open: _Optional[_Union[NodeTerminalOpen, _Mapping]] = ..., terminal_input: _Optional[_Union[NodeTerminalInput, _Mapping]] = ..., terminal_resize: _Optional[_Union[NodeTerminalResize, _Mapping]] = ..., terminal_close: _Optional[_Union[NodeTerminalClose, _Mapping]] = ..., host_exec: _Optional[_Union[NodeHostExecRequest, _Mapping]] = ...) -> None: ...
+    file_upload: NodeFileUploadRequest
+    public_ip_lookup_config: NodePublicIPLookupConfig
+    def __init__(self, server_frame_id: _Optional[str] = ..., created_at: _Optional[str] = ..., registered: _Optional[_Union[NodeRegistered, _Mapping]] = ..., create_session: _Optional[_Union[NodeCreateSession, _Mapping]] = ..., delete_session: _Optional[_Union[NodeDeleteSession, _Mapping]] = ..., list_sessions: _Optional[_Union[NodeListSessions, _Mapping]] = ..., error: _Optional[_Union[NodeError, _Mapping]] = ..., tunnel_request: _Optional[_Union[NodeTunnelRequest, _Mapping]] = ..., session_input: _Optional[_Union[NodeSessionInput, _Mapping]] = ..., create_execution_node: _Optional[_Union[NodeCreateExecutionNode, _Mapping]] = ..., delete_execution_node: _Optional[_Union[NodeDeleteExecutionNode, _Mapping]] = ..., server_hello: _Optional[_Union[NodeServerHello, _Mapping]] = ..., configure_session_llm: _Optional[_Union[ConfigureSessionLLM, _Mapping]] = ..., apply_session_mcps: _Optional[_Union[ApplySessionMCPs, _Mapping]] = ..., apply_session_skills: _Optional[_Union[ApplySessionSkills, _Mapping]] = ..., apply_session_plugins: _Optional[_Union[ApplySessionPlugins, _Mapping]] = ..., start_session_runtime: _Optional[_Union[StartSessionRuntime, _Mapping]] = ..., restart_session_runtime: _Optional[_Union[RestartSessionRuntime, _Mapping]] = ..., configure_session_mode: _Optional[_Union[ConfigureSessionMode, _Mapping]] = ..., collect_session_artifacts: _Optional[_Union[CollectSessionArtifacts, _Mapping]] = ..., proxy_request: _Optional[_Union[NodeProxyRequest, _Mapping]] = ..., manage_editor: _Optional[_Union[NodeManageEditor, _Mapping]] = ..., self_upgrade: _Optional[_Union[NodeSelfUpgrade, _Mapping]] = ..., runtime_upgrade: _Optional[_Union[NodeRuntimeUpgrade, _Mapping]] = ..., terminal_open: _Optional[_Union[NodeTerminalOpen, _Mapping]] = ..., terminal_input: _Optional[_Union[NodeTerminalInput, _Mapping]] = ..., terminal_resize: _Optional[_Union[NodeTerminalResize, _Mapping]] = ..., terminal_close: _Optional[_Union[NodeTerminalClose, _Mapping]] = ..., terminal_attach: _Optional[_Union[NodeTerminalAttach, _Mapping]] = ..., terminal_list: _Optional[_Union[NodeTerminalListRequest, _Mapping]] = ..., terminal_interrupt: _Optional[_Union[NodeTerminalInterrupt, _Mapping]] = ..., host_exec: _Optional[_Union[NodeHostExecRequest, _Mapping]] = ..., file_upload: _Optional[_Union[NodeFileUploadRequest, _Mapping]] = ..., public_ip_lookup_config: _Optional[_Union[NodePublicIPLookupConfig, _Mapping]] = ...) -> None: ...
 
 class NodeManageEditor(_message.Message):
     __slots__ = ("editor", "action")
@@ -2071,14 +2087,36 @@ class NodeManageEditor(_message.Message):
     def __init__(self, editor: _Optional[str] = ..., action: _Optional[_Union[EditorAction, str]] = ...) -> None: ...
 
 class NodeSelfUpgrade(_message.Message):
-    __slots__ = ("target_version", "download_url", "sha256")
+    __slots__ = ("target_version", "download_url", "sha256", "proxy_mode", "proxy_url", "proxy_url_prefix")
     TARGET_VERSION_FIELD_NUMBER: _ClassVar[int]
     DOWNLOAD_URL_FIELD_NUMBER: _ClassVar[int]
     SHA256_FIELD_NUMBER: _ClassVar[int]
+    PROXY_MODE_FIELD_NUMBER: _ClassVar[int]
+    PROXY_URL_FIELD_NUMBER: _ClassVar[int]
+    PROXY_URL_PREFIX_FIELD_NUMBER: _ClassVar[int]
     target_version: str
     download_url: str
     sha256: str
-    def __init__(self, target_version: _Optional[str] = ..., download_url: _Optional[str] = ..., sha256: _Optional[str] = ...) -> None: ...
+    proxy_mode: str
+    proxy_url: str
+    proxy_url_prefix: str
+    def __init__(self, target_version: _Optional[str] = ..., download_url: _Optional[str] = ..., sha256: _Optional[str] = ..., proxy_mode: _Optional[str] = ..., proxy_url: _Optional[str] = ..., proxy_url_prefix: _Optional[str] = ...) -> None: ...
+
+class NodeRuntimeUpgrade(_message.Message):
+    __slots__ = ("target_version", "download_url", "sha256", "proxy_mode", "proxy_url", "proxy_url_prefix")
+    TARGET_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DOWNLOAD_URL_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    PROXY_MODE_FIELD_NUMBER: _ClassVar[int]
+    PROXY_URL_FIELD_NUMBER: _ClassVar[int]
+    PROXY_URL_PREFIX_FIELD_NUMBER: _ClassVar[int]
+    target_version: str
+    download_url: str
+    sha256: str
+    proxy_mode: str
+    proxy_url: str
+    proxy_url_prefix: str
+    def __init__(self, target_version: _Optional[str] = ..., download_url: _Optional[str] = ..., sha256: _Optional[str] = ..., proxy_mode: _Optional[str] = ..., proxy_url: _Optional[str] = ..., proxy_url_prefix: _Optional[str] = ...) -> None: ...
 
 class NodeTerminalOpen(_message.Message):
     __slots__ = ("terminal_id", "shell", "cwd", "terminal_size", "session_id")
@@ -2116,13 +2154,63 @@ class NodeTerminalClose(_message.Message):
     terminal_id: str
     def __init__(self, terminal_id: _Optional[str] = ...) -> None: ...
 
+class NodeTerminalAttach(_message.Message):
+    __slots__ = ("terminal_id", "after_sequence")
+    TERMINAL_ID_FIELD_NUMBER: _ClassVar[int]
+    AFTER_SEQUENCE_FIELD_NUMBER: _ClassVar[int]
+    terminal_id: str
+    after_sequence: int
+    def __init__(self, terminal_id: _Optional[str] = ..., after_sequence: _Optional[int] = ...) -> None: ...
+
+class NodeTerminalListRequest(_message.Message):
+    __slots__ = ("request_id",)
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    def __init__(self, request_id: _Optional[str] = ...) -> None: ...
+
+class NodeTerminalStatus(_message.Message):
+    __slots__ = ("terminal_id", "current_command", "running", "source", "started_at", "created_at", "attached")
+    TERMINAL_ID_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_COMMAND_FIELD_NUMBER: _ClassVar[int]
+    RUNNING_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    STARTED_AT_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    ATTACHED_FIELD_NUMBER: _ClassVar[int]
+    terminal_id: str
+    current_command: str
+    running: bool
+    source: str
+    started_at: str
+    created_at: str
+    attached: bool
+    def __init__(self, terminal_id: _Optional[str] = ..., current_command: _Optional[str] = ..., running: _Optional[bool] = ..., source: _Optional[str] = ..., started_at: _Optional[str] = ..., created_at: _Optional[str] = ..., attached: _Optional[bool] = ...) -> None: ...
+
+class NodeTerminalListResult(_message.Message):
+    __slots__ = ("request_id", "terminals")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    TERMINALS_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    terminals: _containers.RepeatedCompositeFieldContainer[NodeTerminalStatus]
+    def __init__(self, request_id: _Optional[str] = ..., terminals: _Optional[_Iterable[_Union[NodeTerminalStatus, _Mapping]]] = ...) -> None: ...
+
+class NodeTerminalInterrupt(_message.Message):
+    __slots__ = ("terminal_id",)
+    TERMINAL_ID_FIELD_NUMBER: _ClassVar[int]
+    terminal_id: str
+    def __init__(self, terminal_id: _Optional[str] = ...) -> None: ...
+
 class NodeTerminalOutput(_message.Message):
-    __slots__ = ("terminal_id", "data")
+    __slots__ = ("terminal_id", "data", "sequence", "replay_truncated")
     TERMINAL_ID_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    SEQUENCE_FIELD_NUMBER: _ClassVar[int]
+    REPLAY_TRUNCATED_FIELD_NUMBER: _ClassVar[int]
     terminal_id: str
     data: bytes
-    def __init__(self, terminal_id: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
+    sequence: int
+    replay_truncated: bool
+    def __init__(self, terminal_id: _Optional[str] = ..., data: _Optional[bytes] = ..., sequence: _Optional[int] = ..., replay_truncated: _Optional[bool] = ...) -> None: ...
 
 class NodeTerminalExit(_message.Message):
     __slots__ = ("terminal_id", "exit_code", "error")
@@ -2169,6 +2257,40 @@ class NodeHostExecResult(_message.Message):
     stderr_truncated: bool
     error: str
     def __init__(self, request_id: _Optional[str] = ..., exit_code: _Optional[int] = ..., success: _Optional[bool] = ..., stdout: _Optional[str] = ..., stderr: _Optional[str] = ..., stdout_truncated: _Optional[bool] = ..., stderr_truncated: _Optional[bool] = ..., error: _Optional[str] = ...) -> None: ...
+
+class NodeFileUploadRequest(_message.Message):
+    __slots__ = ("upload_id", "path", "offset", "data", "total_size", "sha256", "overwrite", "final")
+    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_SIZE_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    OVERWRITE_FIELD_NUMBER: _ClassVar[int]
+    FINAL_FIELD_NUMBER: _ClassVar[int]
+    upload_id: str
+    path: str
+    offset: int
+    data: bytes
+    total_size: int
+    sha256: str
+    overwrite: bool
+    final: bool
+    def __init__(self, upload_id: _Optional[str] = ..., path: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., total_size: _Optional[int] = ..., sha256: _Optional[str] = ..., overwrite: _Optional[bool] = ..., final: _Optional[bool] = ...) -> None: ...
+
+class NodeFileUploadResult(_message.Message):
+    __slots__ = ("upload_id", "ok", "bytes_written", "path", "error")
+    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
+    OK_FIELD_NUMBER: _ClassVar[int]
+    BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    upload_id: str
+    ok: bool
+    bytes_written: int
+    path: str
+    error: str
+    def __init__(self, upload_id: _Optional[str] = ..., ok: _Optional[bool] = ..., bytes_written: _Optional[int] = ..., path: _Optional[str] = ..., error: _Optional[str] = ...) -> None: ...
 
 class NodeRegister(_message.Message):
     __slots__ = ("node_id", "totp_code", "node_name", "capabilities", "role")
@@ -2268,13 +2390,57 @@ class NodeCapabilities(_message.Message):
     editors: _containers.RepeatedCompositeFieldContainer[EditorCapability]
     def __init__(self, os: _Optional[str] = ..., arch: _Optional[str] = ..., docker: _Optional[bool] = ..., providers: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., editors: _Optional[_Iterable[_Union[EditorCapability, _Mapping]]] = ...) -> None: ...
 
+class NodePublicIPReport(_message.Message):
+    __slots__ = ("config_revision", "ipv4", "ipv6", "ipv4_resolved_at", "ipv6_resolved_at", "ipv4_disabled", "ipv6_disabled")
+    CONFIG_REVISION_FIELD_NUMBER: _ClassVar[int]
+    IPV4_FIELD_NUMBER: _ClassVar[int]
+    IPV6_FIELD_NUMBER: _ClassVar[int]
+    IPV4_RESOLVED_AT_FIELD_NUMBER: _ClassVar[int]
+    IPV6_RESOLVED_AT_FIELD_NUMBER: _ClassVar[int]
+    IPV4_DISABLED_FIELD_NUMBER: _ClassVar[int]
+    IPV6_DISABLED_FIELD_NUMBER: _ClassVar[int]
+    config_revision: int
+    ipv4: str
+    ipv6: str
+    ipv4_resolved_at: str
+    ipv6_resolved_at: str
+    ipv4_disabled: bool
+    ipv6_disabled: bool
+    def __init__(self, config_revision: _Optional[int] = ..., ipv4: _Optional[str] = ..., ipv6: _Optional[str] = ..., ipv4_resolved_at: _Optional[str] = ..., ipv6_resolved_at: _Optional[str] = ..., ipv4_disabled: _Optional[bool] = ..., ipv6_disabled: _Optional[bool] = ...) -> None: ...
+
 class NodeHeartbeat(_message.Message):
-    __slots__ = ("node_id", "active_session_ids")
+    __slots__ = ("node_id", "active_session_ids", "public_ip_report", "active_terminal_ids")
     NODE_ID_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_SESSION_IDS_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_IP_REPORT_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_TERMINAL_IDS_FIELD_NUMBER: _ClassVar[int]
     node_id: str
     active_session_ids: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, node_id: _Optional[str] = ..., active_session_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+    public_ip_report: NodePublicIPReport
+    active_terminal_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, node_id: _Optional[str] = ..., active_session_ids: _Optional[_Iterable[str]] = ..., public_ip_report: _Optional[_Union[NodePublicIPReport, _Mapping]] = ..., active_terminal_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class NodePublicIPLookupConfig(_message.Message):
+    __slots__ = ("revision", "ipv4_urls", "ipv6_urls")
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    IPV4_URLS_FIELD_NUMBER: _ClassVar[int]
+    IPV6_URLS_FIELD_NUMBER: _ClassVar[int]
+    revision: int
+    ipv4_urls: _containers.RepeatedScalarFieldContainer[str]
+    ipv6_urls: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, revision: _Optional[int] = ..., ipv4_urls: _Optional[_Iterable[str]] = ..., ipv6_urls: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class GetPublicIPLookupConfigRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class UpdatePublicIPLookupConfigRequest(_message.Message):
+    __slots__ = ("ipv4_urls", "ipv6_urls")
+    IPV4_URLS_FIELD_NUMBER: _ClassVar[int]
+    IPV6_URLS_FIELD_NUMBER: _ClassVar[int]
+    ipv4_urls: _containers.RepeatedScalarFieldContainer[str]
+    ipv6_urls: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, ipv4_urls: _Optional[_Iterable[str]] = ..., ipv6_urls: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class NodeRegistered(_message.Message):
     __slots__ = ("node_id", "status", "server_time", "online")
@@ -2289,7 +2455,7 @@ class NodeRegistered(_message.Message):
     def __init__(self, node_id: _Optional[str] = ..., status: _Optional[_Union[NodeStatus, str]] = ..., server_time: _Optional[str] = ..., online: _Optional[bool] = ...) -> None: ...
 
 class NodeCreateSession(_message.Message):
-    __slots__ = ("session_id", "project_id", "provider", "model", "git", "llm", "mcps", "skills", "plugins", "env", "volumes", "tags", "driver", "guest_image", "interactive", "mode", "defer_start", "editor_id", "editor_session_id")
+    __slots__ = ("session_id", "project_id", "provider", "model", "git", "llm", "mcps", "skills", "plugins", "env", "volumes", "tags", "driver", "guest_image", "interactive", "mode", "defer_start", "editor_id", "editor_session_id", "task_id")
     class TagsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -2316,6 +2482,7 @@ class NodeCreateSession(_message.Message):
     DEFER_START_FIELD_NUMBER: _ClassVar[int]
     EDITOR_ID_FIELD_NUMBER: _ClassVar[int]
     EDITOR_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TASK_ID_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     project_id: str
     provider: str
@@ -2335,7 +2502,8 @@ class NodeCreateSession(_message.Message):
     defer_start: bool
     editor_id: str
     editor_session_id: str
-    def __init__(self, session_id: _Optional[str] = ..., project_id: _Optional[str] = ..., provider: _Optional[str] = ..., model: _Optional[str] = ..., git: _Optional[_Union[NodeGitSpec, _Mapping]] = ..., llm: _Optional[_Union[NodeLLMConfig, _Mapping]] = ..., mcps: _Optional[_Iterable[_Union[MCPServerSpec, _Mapping]]] = ..., skills: _Optional[_Iterable[_Union[SkillSpec, _Mapping]]] = ..., plugins: _Optional[_Iterable[_Union[NodePluginSpec, _Mapping]]] = ..., env: _Optional[_Iterable[_Union[EnvVarSpec, _Mapping]]] = ..., volumes: _Optional[_Iterable[_Union[VolumeMountSpec, _Mapping]]] = ..., tags: _Optional[_Mapping[str, str]] = ..., driver: _Optional[str] = ..., guest_image: _Optional[str] = ..., interactive: _Optional[bool] = ..., mode: _Optional[str] = ..., defer_start: _Optional[bool] = ..., editor_id: _Optional[str] = ..., editor_session_id: _Optional[str] = ...) -> None: ...
+    task_id: str
+    def __init__(self, session_id: _Optional[str] = ..., project_id: _Optional[str] = ..., provider: _Optional[str] = ..., model: _Optional[str] = ..., git: _Optional[_Union[NodeGitSpec, _Mapping]] = ..., llm: _Optional[_Union[NodeLLMConfig, _Mapping]] = ..., mcps: _Optional[_Iterable[_Union[MCPServerSpec, _Mapping]]] = ..., skills: _Optional[_Iterable[_Union[SkillSpec, _Mapping]]] = ..., plugins: _Optional[_Iterable[_Union[NodePluginSpec, _Mapping]]] = ..., env: _Optional[_Iterable[_Union[EnvVarSpec, _Mapping]]] = ..., volumes: _Optional[_Iterable[_Union[VolumeMountSpec, _Mapping]]] = ..., tags: _Optional[_Mapping[str, str]] = ..., driver: _Optional[str] = ..., guest_image: _Optional[str] = ..., interactive: _Optional[bool] = ..., mode: _Optional[str] = ..., defer_start: _Optional[bool] = ..., editor_id: _Optional[str] = ..., editor_session_id: _Optional[str] = ..., task_id: _Optional[str] = ...) -> None: ...
 
 class NodeGitSpec(_message.Message):
     __slots__ = ("url", "branch", "commit", "create_branch", "new_branch", "username", "password", "token")
@@ -2454,10 +2622,12 @@ class StartSessionRuntime(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class RestartSessionRuntime(_message.Message):
-    __slots__ = ("session_id",)
+    __slots__ = ("session_id", "fresh")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FRESH_FIELD_NUMBER: _ClassVar[int]
     session_id: str
-    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+    fresh: bool
+    def __init__(self, session_id: _Optional[str] = ..., fresh: _Optional[bool] = ...) -> None: ...
 
 class CollectSessionArtifacts(_message.Message):
     __slots__ = ("session_id", "path")
@@ -2480,14 +2650,20 @@ class NodeListSessions(_message.Message):
     def __init__(self, request_id: _Optional[str] = ...) -> None: ...
 
 class NodeSessionInput(_message.Message):
-    __slots__ = ("session_id", "kind", "text")
+    __slots__ = ("session_id", "kind", "text", "model", "mode", "llm")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     KIND_FIELD_NUMBER: _ClassVar[int]
     TEXT_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    LLM_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     kind: str
     text: str
-    def __init__(self, session_id: _Optional[str] = ..., kind: _Optional[str] = ..., text: _Optional[str] = ...) -> None: ...
+    model: str
+    mode: str
+    llm: NodeLLMConfig
+    def __init__(self, session_id: _Optional[str] = ..., kind: _Optional[str] = ..., text: _Optional[str] = ..., model: _Optional[str] = ..., mode: _Optional[str] = ..., llm: _Optional[_Union[NodeLLMConfig, _Mapping]] = ...) -> None: ...
 
 class NodeCreateExecutionNode(_message.Message):
     __slots__ = ("launch_id", "server_url", "node_id", "secret", "startup_method", "node_name", "guest_image", "env", "labels")
@@ -2525,14 +2701,20 @@ class NodeDeleteExecutionNode(_message.Message):
     def __init__(self, launch_id: _Optional[str] = ...) -> None: ...
 
 class SendSessionInputRequest(_message.Message):
-    __slots__ = ("session_id", "kind", "text")
+    __slots__ = ("session_id", "kind", "text", "model", "mode", "llm")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     KIND_FIELD_NUMBER: _ClassVar[int]
     TEXT_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    LLM_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     kind: str
     text: str
-    def __init__(self, session_id: _Optional[str] = ..., kind: _Optional[str] = ..., text: _Optional[str] = ...) -> None: ...
+    model: str
+    mode: str
+    llm: NodeLLMConfig
+    def __init__(self, session_id: _Optional[str] = ..., kind: _Optional[str] = ..., text: _Optional[str] = ..., model: _Optional[str] = ..., mode: _Optional[str] = ..., llm: _Optional[_Union[NodeLLMConfig, _Mapping]] = ...) -> None: ...
 
 class SendSessionInputResponse(_message.Message):
     __slots__ = ("accepted", "error")
@@ -2782,6 +2964,24 @@ class SelfUpgradeNodeResponse(_message.Message):
     sha256: str
     def __init__(self, node_id: _Optional[str] = ..., target_version: _Optional[str] = ..., download_url: _Optional[str] = ..., sha256: _Optional[str] = ...) -> None: ...
 
+class RuntimeUpgradeNodeRequest(_message.Message):
+    __slots__ = ("node_id",)
+    NODE_ID_FIELD_NUMBER: _ClassVar[int]
+    node_id: str
+    def __init__(self, node_id: _Optional[str] = ...) -> None: ...
+
+class RuntimeUpgradeNodeResponse(_message.Message):
+    __slots__ = ("node_id", "target_version", "download_url", "sha256")
+    NODE_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DOWNLOAD_URL_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    node_id: str
+    target_version: str
+    download_url: str
+    sha256: str
+    def __init__(self, node_id: _Optional[str] = ..., target_version: _Optional[str] = ..., download_url: _Optional[str] = ..., sha256: _Optional[str] = ...) -> None: ...
+
 class HostExecRequest(_message.Message):
     __slots__ = ("node_id", "command", "cwd", "timeout_ms", "max_output_bytes")
     NODE_ID_FIELD_NUMBER: _ClassVar[int]
@@ -2815,6 +3015,42 @@ class HostExecResponse(_message.Message):
     stderr_truncated: bool
     error: str
     def __init__(self, request_id: _Optional[str] = ..., exit_code: _Optional[int] = ..., success: _Optional[bool] = ..., stdout: _Optional[str] = ..., stderr: _Optional[str] = ..., stdout_truncated: _Optional[bool] = ..., stderr_truncated: _Optional[bool] = ..., error: _Optional[str] = ...) -> None: ...
+
+class HostFileUploadRequest(_message.Message):
+    __slots__ = ("node_id", "upload_id", "path", "offset", "data", "total_size", "sha256", "overwrite", "final")
+    NODE_ID_FIELD_NUMBER: _ClassVar[int]
+    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_SIZE_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    OVERWRITE_FIELD_NUMBER: _ClassVar[int]
+    FINAL_FIELD_NUMBER: _ClassVar[int]
+    node_id: str
+    upload_id: str
+    path: str
+    offset: int
+    data: bytes
+    total_size: int
+    sha256: str
+    overwrite: bool
+    final: bool
+    def __init__(self, node_id: _Optional[str] = ..., upload_id: _Optional[str] = ..., path: _Optional[str] = ..., offset: _Optional[int] = ..., data: _Optional[bytes] = ..., total_size: _Optional[int] = ..., sha256: _Optional[str] = ..., overwrite: _Optional[bool] = ..., final: _Optional[bool] = ...) -> None: ...
+
+class HostFileUploadResponse(_message.Message):
+    __slots__ = ("upload_id", "ok", "bytes_written", "path", "error")
+    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
+    OK_FIELD_NUMBER: _ClassVar[int]
+    BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    upload_id: str
+    ok: bool
+    bytes_written: int
+    path: str
+    error: str
+    def __init__(self, upload_id: _Optional[str] = ..., ok: _Optional[bool] = ..., bytes_written: _Optional[int] = ..., path: _Optional[str] = ..., error: _Optional[str] = ...) -> None: ...
 
 class ApproveNodeRequest(_message.Message):
     __slots__ = ("node_id",)
@@ -2976,10 +3212,12 @@ class StartNodeSessionRuntimeRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class RestartNodeSessionRuntimeRequest(_message.Message):
-    __slots__ = ("session_id",)
+    __slots__ = ("session_id", "fresh")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FRESH_FIELD_NUMBER: _ClassVar[int]
     session_id: str
-    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+    fresh: bool
+    def __init__(self, session_id: _Optional[str] = ..., fresh: _Optional[bool] = ...) -> None: ...
 
 class CollectNodeSessionArtifactsRequest(_message.Message):
     __slots__ = ("session_id", "path")

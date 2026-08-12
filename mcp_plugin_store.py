@@ -14,7 +14,11 @@ from typing import Any
 
 
 _VERSION_KEYS = ("created_at", "security_checked_at")
-_SERVICE_TIME_KEYS = ("created_at", "updated_at", "tools_cached_at", "runtime_last_ping")
+_SERVICE_TIME_KEYS = (
+    "created_at", "updated_at", "tools_cached_at", "runtime_last_ping",
+    # 安装编排时间戳（Phase 2）：created->configuring->starting->testing->ready
+    "configured_at", "started_at", "tested_at", "ready_at",
+)
 
 
 def _json_value(value: Any, default: Any) -> Any:
@@ -65,15 +69,23 @@ async def list_services(include_templates: bool = False) -> list[dict]:
 
 
 async def list_services_for_group(group_id: str) -> list[dict]:
-    """List internal MCP services with binding state for one group."""
+    """List internal MCP services with binding state for one group.
+    Excludes built-in services (cdp-bridge, mail) which are user-owned, not group-level.
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
         return []
+
     gid = str(group_id).strip()
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT * FROM mcp_services WHERE template=FALSE ORDER BY builtin DESC, id ASC"
+            """
+            SELECT * FROM mcp_services
+            WHERE template=FALSE
+              AND builtin = FALSE
+            ORDER BY builtin DESC, id ASC
+        """
         )
     result = []
     for row in rows:
@@ -86,7 +98,10 @@ async def list_services_for_group(group_id: str) -> list[dict]:
 
 
 async def set_group_services(group_id: str, service_ids: list[int]) -> None:
-    """Grant exactly ``service_ids`` to one group without touching other groups."""
+    """Grant exactly ``service_ids`` to one group without touching other groups.
+
+    Built-in services are user-owned resources and cannot be group-authorized.
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -102,8 +117,14 @@ async def set_group_services(group_id: str, service_ids: list[int]) -> None:
                     gid, selected,
                 )
                 await conn.execute(
-                    "UPDATE mcp_services SET group_ids = group_ids || to_jsonb($1::text), updated_at=now() "
-                    "WHERE id = ANY($2::int[]) AND NOT (group_ids ? $1)",
+                    """
+                    UPDATE mcp_services
+                    SET group_ids = group_ids || to_jsonb($1::text), updated_at=now()
+                    WHERE id = ANY($2::int[])
+                      AND builtin = FALSE
+                      AND template = FALSE
+                      AND NOT (group_ids ? $1)
+                    """,
                     gid, selected,
                 )
             else:
@@ -111,6 +132,12 @@ async def set_group_services(group_id: str, service_ids: list[int]) -> None:
                     "UPDATE mcp_services SET group_ids = group_ids - $1, updated_at=now() WHERE group_ids ? $1",
                     gid,
                 )
+            # Clean up bindings created before built-ins were excluded.
+            await conn.execute(
+                "UPDATE mcp_services SET group_ids = group_ids - $1, updated_at=now() "
+                "WHERE group_ids ? $1 AND builtin = TRUE",
+                gid,
+            )
 
 
 async def list_services_by_user(user_id: str | None) -> list[dict]:
@@ -373,6 +400,138 @@ async def mark_runtime_status(
                 status,
                 error,
             )
+    return service_row_to_dict(row) if row else None
+
+
+# ── 安装编排状态（Phase 2）──
+#
+# install_state 与 runtime_status 语义不同，不要混：
+#   install_state：安装进度 created->configuring->starting->testing->ready|error
+#   runtime_status：运行态 stopped|loaded|error|restarting
+# session 形态（stdio 会话内）不走安装流程，直接标 ready。
+
+# 进入某状态时一并打的时间戳，缺失的保持原样
+_INSTALL_STATE_STAMPS = {
+    "configuring": "configured_at",
+    "starting": "started_at",
+    "testing": "tested_at",
+    "ready": "ready_at",
+}
+
+
+async def mark_install_state(
+    service_id: int,
+    state: str,
+    *,
+    step: str = "",
+    error: str = "",
+) -> dict | None:
+    """更新 install_state，并按状态打对应时间戳。error 时写 install_error。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    stamp_col = _INSTALL_STATE_STAMPS.get(state)
+    sets = ["install_state=$2", "install_step=$3", "install_error=$4", "updated_at=now()"]
+    params: list[Any] = [service_id, state, step[:200], error[:4000]]
+    if stamp_col:
+        sets.append(f"{stamp_col}=now()")
+    sql = f"UPDATE mcp_services SET {', '.join(sets)} WHERE id=$1 RETURNING *"
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(sql, *params)
+    return service_row_to_dict(row) if row else None
+
+
+async def mark_host_state(
+    service_id: int,
+    *,
+    node_id: str | None = None,
+    port: int | None = None,
+    pid: int | None = None,
+    status: str | None = None,
+) -> dict | None:
+    """更新 node_hosted 形态的托管信息（哪个节点、哪个端口、进程存活）。
+
+    只更新显式传入的字段：节点掉线时只改 host_status，不能把 node_id/port 一并清掉，
+    否则节点回来后无法对账重拉（要靠 node_id+port 找回那个进程）。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    sets: list[str] = ["updated_at=now()"]
+    params: list[Any] = [service_id]
+    idx = 2
+    for col, value in (
+        ("host_node_id", node_id),
+        ("host_port", port),
+        ("host_pid", pid),
+        ("host_status", status),
+    ):
+        if value is not None:
+            sets.append(f"{col}=${idx}")
+            params.append(value)
+            idx += 1
+    if len(sets) == 1:
+        return await get_service(service_id)
+    sql = f"UPDATE mcp_services SET {', '.join(sets)} WHERE id=$1 RETURNING *"
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(sql, *params)
+    return service_row_to_dict(row) if row else None
+
+
+async def list_node_hosted(node_id: str = "") -> list[dict]:
+    """列出 node_hosted 形态的服务（可按节点过滤）。节点掉线对账 / 重启重拉用。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        if node_id:
+            rows = await conn.fetch(
+                "SELECT * FROM mcp_services WHERE deploy_scope='node_hosted' AND host_node_id=$1",
+                node_id,
+            )
+        else:
+            rows = await conn.fetch("SELECT * FROM mcp_services WHERE deploy_scope='node_hosted'")
+    return [service_row_to_dict(r) for r in rows]
+
+
+async def allocate_host_port(node_id: str, *, start: int = 47000, end: int = 47999) -> int:
+    """给节点上的新托管进程分配一个未被本节点其他托管服务占用的端口。
+
+    只避开我们自己记账的端口——节点上其他进程占用无法从服务端看到，那种冲突由节点侧
+    启动失败上报（install_state=error），比在服务端猜更诚实。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return start
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT host_port FROM mcp_services WHERE host_node_id=$1 AND host_port IS NOT NULL",
+            node_id,
+        )
+    used = {int(r["host_port"]) for r in rows if r["host_port"]}
+    for port in range(start, end + 1):
+        if port not in used:
+            return port
+    raise RuntimeError(f"节点 {node_id} 上没有可用的托管端口（{start}-{end} 已用尽）")
+
+
+async def get_install_state(service_id: int) -> dict | None:
+    """读单个服务的安装状态字段（前端轮询用）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, deploy_scope, install_state, install_step, install_error, "
+            "configured_at, started_at, tested_at, ready_at, "
+            "host_node_id, host_port, host_status FROM mcp_services WHERE id=$1",
+            service_id,
+        )
     return service_row_to_dict(row) if row else None
 
 
@@ -692,13 +851,429 @@ def _mask_token(token: str) -> str:
 
 def _mcp_user_to_dict(row, *, mask_token: bool = True) -> dict:
     d = dict(row)
-    for key in ("created_at", "updated_at"):
+    for key in ("created_at", "updated_at", "expires_at"):
         if d.get(key) is not None:
             d[key] = d[key].isoformat()
     raw = d.get("token") or ""
-    d["token"] = _mask_token(raw) if mask_token else raw
+    hint = d.get("token_hint") or (_mask_token(raw) if raw else "")
+    d["token"] = hint if mask_token else raw
+    d.pop("token_hash", None)
     d["masked"] = mask_token
     return d
+
+
+def _principal_row_to_dict(row) -> dict:
+    d = dict(row)
+    for key in ("created_at", "updated_at", "expires_at"):
+        if d.get(key) is not None:
+            d[key] = d[key].isoformat()
+    d.pop("token", None)
+    d.pop("token_hash", None)
+    d["token"] = d.get("token_hint") or ""
+    d["masked"] = True
+    return d
+
+
+async def list_owned_mcp_principals(owner_user_id: str) -> list[dict]:
+    """列出平台用户拥有的 MCP principals；永不返回明文或 token hash。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, name, enabled, chat_enabled, description, token_hint, token_status, "
+            "expires_at, owner_user_id, created_at, updated_at FROM mcp_users "
+            "WHERE owner_user_id=$1 ORDER BY id",
+            str(owner_user_id),
+        )
+    return [_principal_row_to_dict(row) for row in rows]
+
+
+async def get_owned_mcp_principal(principal_id: int, owner_user_id: str) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, name, enabled, chat_enabled, description, token_hint, token_status, "
+            "expires_at, owner_user_id, created_at, updated_at FROM mcp_users "
+            "WHERE id=$1 AND owner_user_id=$2",
+            int(principal_id), str(owner_user_id),
+        )
+    return _principal_row_to_dict(row) if row else None
+
+
+async def create_owned_mcp_principal(
+    owner_user_id: str, name: str, *, description: str = "", enabled: bool = True,
+) -> dict:
+    """创建用户自有 principal；明文 token 只注入本次返回值，不落库。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    token = _gen_token()
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO mcp_users(
+                name, token, token_hash, token_hint, token_status,
+                owner_user_id, description, enabled, chat_enabled
+            ) VALUES($1, NULL, $2, $3, 'active', $4, $5, $6, FALSE)
+            RETURNING id, name, enabled, chat_enabled, description, token_hint, token_status,
+                      expires_at, owner_user_id, created_at, updated_at
+            """,
+            name.strip(), hash_runtime_token(token), runtime_token_hint(token),
+            str(owner_user_id), description or "", bool(enabled),
+        )
+    result = _principal_row_to_dict(row)
+    result["token"] = token
+    result["masked"] = False
+    return result
+
+
+async def update_owned_mcp_principal(
+    principal_id: int, owner_user_id: str, *, name: str | None = None,
+    description: str | None = None, enabled: bool | None = None,
+) -> dict | None:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    sets: list[str] = []
+    params: list[Any] = []
+    for field, value in (("name", name.strip() if name is not None else None),
+                         ("description", description), ("enabled", enabled)):
+        if value is not None:
+            params.append(value)
+            sets.append(f"{field}=${len(params)}")
+    if not sets:
+        return await get_owned_mcp_principal(principal_id, owner_user_id)
+    sets.append("updated_at=now()")
+    params.extend((int(principal_id), str(owner_user_id)))
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"UPDATE mcp_users SET {', '.join(sets)} "
+            f"WHERE id=${len(params)-1} AND owner_user_id=${len(params)} "
+            "RETURNING id, name, enabled, chat_enabled, description, token_hint, token_status, "
+            "expires_at, owner_user_id, created_at, updated_at",
+            *params,
+        )
+    return _principal_row_to_dict(row) if row else None
+
+
+async def rotate_owned_mcp_principal_token(principal_id: int, owner_user_id: str) -> dict | None:
+    """轮换 principal token；旧 hash 原子失效，明文只返回一次。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    token = _gen_token()
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE mcp_users
+            SET token=NULL, token_hash=$3, token_hint=$4, token_status='active', updated_at=now()
+            WHERE id=$1 AND owner_user_id=$2
+            RETURNING id, name, enabled, chat_enabled, description, token_hint, token_status,
+                      expires_at, owner_user_id, created_at, updated_at
+            """,
+            int(principal_id), str(owner_user_id), hash_runtime_token(token), runtime_token_hint(token),
+        )
+    if not row:
+        return None
+    result = _principal_row_to_dict(row)
+    result["token"] = token
+    result["masked"] = False
+    return result
+
+
+async def set_owned_mcp_principal_token_status(
+    principal_id: int, owner_user_id: str, status: str,
+) -> dict | None:
+    from db import PostgresClient
+
+    if status not in ("active", "disabled"):
+        raise ValueError("unsupported principal token status")
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE mcp_users SET token_status=$3, updated_at=now()
+            WHERE id=$1 AND owner_user_id=$2
+            RETURNING id, name, enabled, chat_enabled, description, token_hint, token_status,
+                      expires_at, owner_user_id, created_at, updated_at
+            """,
+            int(principal_id), str(owner_user_id), status,
+        )
+    return _principal_row_to_dict(row) if row else None
+
+
+async def delete_owned_mcp_principal(principal_id: int, owner_user_id: str) -> bool:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute(
+            "DELETE FROM mcp_users WHERE id=$1 AND owner_user_id=$2",
+            int(principal_id), str(owner_user_id),
+        )
+    return result.endswith(" 1")
+
+
+def _grant_row_to_dict(row, children: list[dict]) -> dict:
+    d = dict(row)
+    for key in ("created_at", "updated_at"):
+        if d.get(key) is not None:
+            d[key] = d[key].isoformat()
+    d["children"] = children
+    return d
+
+
+async def list_owned_instance_principal_grants(owner_user_id: str) -> dict[int, list[dict]]:
+    """资源页只读概览：当前 owner 的工具实例分别授权给了哪些 principals。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {}
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT g.resource_id AS instance_id, g.child_mode, u.id AS principal_id, u.name
+            FROM mcp_principal_grants g
+            JOIN mcp_users u ON u.id=g.principal_id
+            JOIN builtin_tool_instances i ON i.id=g.resource_id
+            WHERE g.resource_kind='builtin_instance' AND g.enabled=TRUE
+              AND g.child_mode<>'none' AND u.enabled=TRUE AND u.owner_user_id=$1
+              AND i.owner_user_id=$1
+            ORDER BY u.name, u.id
+            """,
+            str(owner_user_id),
+        )
+    result: dict[int, list[dict]] = {}
+    for row in rows:
+        result.setdefault(int(row["instance_id"]), []).append({
+            "principal_id": int(row["principal_id"]), "name": row["name"],
+            "child_mode": row["child_mode"],
+        })
+    return result
+
+
+async def get_agent_mcp_principal_id(agent_id: int) -> int | None:
+    """把 Agent 身份映射到其绑定的运行 principal；Agent 与 MCP 仍是独立实体。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT mcp_user_id FROM agents WHERE id=$1 AND enabled=TRUE",
+            int(agent_id),
+        )
+    return int(value) if value is not None else None
+
+
+async def get_mcp_principal_grant_scope(principal_id: int, service_name: str) -> dict | None:
+    """返回 principal 对服务的有效授权范围；内置服务聚合其全部实例 grants。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    builtin_kind = {"cdp-bridge": ("cdp", "cdp_client"), "mail": ("mail", "mail_account")}.get(service_name)
+    async with PostgresClient.pool.acquire() as conn:
+        if builtin_kind:
+            tool_kind, child_kind = builtin_kind
+            rows = await conn.fetch(
+                """
+                SELECT g.id, g.resource_id, g.child_mode
+                FROM mcp_principal_grants g
+                JOIN builtin_tool_instances i ON i.id=g.resource_id
+                WHERE g.principal_id=$1 AND g.resource_kind='builtin_instance'
+                  AND g.enabled=TRUE AND g.child_mode<>'none'
+                  AND i.tool_kind=$2 AND i.enabled=TRUE
+                ORDER BY g.id
+                """,
+                int(principal_id), tool_kind,
+            )
+            if not rows:
+                return None
+            selected_ids: set[int] = set()
+            all_instance_ids: list[int] = []
+            for row in rows:
+                instance_id = int(row["resource_id"])
+                if row["child_mode"] == "all":
+                    all_instance_ids.append(instance_id)
+                else:
+                    child_rows = await conn.fetch(
+                        "SELECT child_id FROM mcp_principal_grant_children "
+                        "WHERE grant_id=$1 AND child_kind=$2",
+                        row["id"], child_kind,
+                    )
+                    selected_ids.update(int(child["child_id"]) for child in child_rows)
+            if all_instance_ids:
+                child_rows = await conn.fetch(
+                    "SELECT id FROM builtin_tool_details WHERE instance_id=ANY($1::bigint[]) "
+                    "AND detail_type=$2 AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE",
+                    all_instance_ids, child_kind,
+                )
+                selected_ids.update(int(child["id"]) for child in child_rows)
+            return {
+                "principal_id": int(principal_id), "service_name": service_name,
+                "resource_kind": "builtin_instance", "child_kind": child_kind,
+                "child_ids": sorted(selected_ids),
+            }
+
+        row = await conn.fetchrow(
+            """
+            SELECT g.id, g.resource_id, g.child_mode
+            FROM mcp_principal_grants g
+            JOIN mcp_services s ON s.id=g.resource_id
+            WHERE g.principal_id=$1 AND g.resource_kind='service'
+              AND g.enabled=TRUE AND g.child_mode<>'none'
+              AND s.name=$2 AND s.enabled=TRUE
+            LIMIT 1
+            """,
+            int(principal_id), service_name,
+        )
+    if not row:
+        return None
+    return {
+        "principal_id": int(principal_id), "service_name": service_name,
+        "resource_kind": "service", "resource_id": int(row["resource_id"]),
+        "child_mode": row["child_mode"], "child_ids": [],
+    }
+
+
+async def list_mcp_principal_grants(principal_id: int) -> list[dict]:
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        grants = await conn.fetch(
+            "SELECT * FROM mcp_principal_grants WHERE principal_id=$1 ORDER BY id",
+            int(principal_id),
+        )
+        if not grants:
+            return []
+        children = await conn.fetch(
+            "SELECT grant_id, child_kind, child_id, child_name FROM mcp_principal_grant_children "
+            "WHERE grant_id=ANY($1::bigint[]) ORDER BY id",
+            [row["id"] for row in grants],
+        )
+    by_grant: dict[int, list[dict]] = {}
+    for child in children:
+        by_grant.setdefault(int(child["grant_id"]), []).append({
+            "child_kind": child["child_kind"], "child_id": int(child["child_id"]),
+            "child_name": child["child_name"],
+        })
+    return [_grant_row_to_dict(row, by_grant.get(int(row["id"]), [])) for row in grants]
+
+
+async def replace_owned_mcp_principal_grants(
+    principal_id: int, owner_user_id: str, grants: list[dict],
+) -> list[dict]:
+    """校验资源归属及子项边界后，原子替换一个 principal 的全部 grants。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    normalized: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for raw in grants:
+        resource_kind = str(raw.get("resource_kind") or "")
+        resource_id = int(raw.get("resource_id") or 0)
+        child_mode = str(raw.get("child_mode") or "all")
+        if resource_kind not in ("service", "builtin_instance") or resource_id <= 0:
+            raise ValueError("invalid MCP grant resource")
+        if child_mode not in ("all", "selected", "none"):
+            raise ValueError("invalid MCP grant child_mode")
+        key = (resource_kind, resource_id)
+        if key in seen:
+            raise ValueError("duplicate MCP grant resource")
+        seen.add(key)
+        children = raw.get("children") or []
+        if child_mode != "selected" and children:
+            raise ValueError("children are only valid in selected mode")
+        normalized.append({**raw, "resource_kind": resource_kind, "resource_id": resource_id,
+                           "child_mode": child_mode, "children": children})
+
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            exists = await conn.fetchval(
+                "SELECT 1 FROM mcp_users WHERE id=$1 AND owner_user_id=$2",
+                int(principal_id), str(owner_user_id),
+            )
+            if not exists:
+                raise LookupError("MCP principal not found")
+            for grant in normalized:
+                if grant["resource_kind"] == "service":
+                    owned = await conn.fetchval(
+                        "SELECT 1 FROM mcp_services WHERE id=$1 AND template=FALSE "
+                        "AND (user_id=$2 OR user_id IS NULL)",
+                        grant["resource_id"], str(owner_user_id),
+                    )
+                    if not owned:
+                        raise ValueError("MCP service not found or not available")
+                    if grant["child_mode"] == "selected" and grant["children"]:
+                        raise ValueError("service child permissions are not supported yet")
+                else:
+                    instance = await conn.fetchrow(
+                        "SELECT tool_kind FROM builtin_tool_instances "
+                        "WHERE id=$1 AND owner_user_id=$2",
+                        grant["resource_id"], str(owner_user_id),
+                    )
+                    if not instance:
+                        raise ValueError("builtin tool instance not found")
+                    expected_kind = "cdp_client" if instance["tool_kind"] == "cdp" else "mail_account"
+                    if grant["child_mode"] == "selected" and not grant["children"]:
+                        raise ValueError("selected mode requires at least one child")
+                    for child in grant["children"]:
+                        child_kind = str(child.get("child_kind") or "")
+                        child_id = int(child.get("child_id") or 0)
+                        if child_kind != expected_kind or child_id <= 0:
+                            raise ValueError("invalid builtin tool child permission")
+                        child_exists = await conn.fetchval(
+                            "SELECT 1 FROM builtin_tool_details WHERE id=$1 AND instance_id=$2 "
+                            "AND detail_type=$3",
+                            child_id, grant["resource_id"], child_kind,
+                        )
+                        if not child_exists:
+                            raise ValueError("builtin tool child not found")
+            await conn.execute("DELETE FROM mcp_principal_grants WHERE principal_id=$1", int(principal_id))
+            for grant in normalized:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO mcp_principal_grants(
+                        principal_id, resource_kind, resource_id, child_mode, enabled
+                    ) VALUES($1,$2,$3,$4,$5) RETURNING id
+                    """,
+                    int(principal_id), grant["resource_kind"], grant["resource_id"],
+                    grant["child_mode"], bool(grant.get("enabled", True)),
+                )
+                for child in grant["children"]:
+                    await conn.execute(
+                        """
+                        INSERT INTO mcp_principal_grant_children(
+                            grant_id, child_kind, child_id, child_name
+                        ) VALUES($1,$2,$3,$4)
+                        """,
+                        row["id"], child["child_kind"], int(child["child_id"]),
+                        child.get("child_name"),
+                    )
+            # 旧表仅作兼容缓存：service grants 可无损投影，内置实例 grants 不写入。
+            await conn.execute("DELETE FROM mcp_service_users WHERE user_id=$1", int(principal_id))
+            for grant in normalized:
+                if grant["resource_kind"] == "service" and grant.get("enabled", True) and grant["child_mode"] != "none":
+                    await conn.execute(
+                        "INSERT INTO mcp_service_users(service_id, user_id) VALUES($1,$2) "
+                        "ON CONFLICT DO NOTHING",
+                        grant["resource_id"], int(principal_id),
+                    )
+    return await list_mcp_principal_grants(principal_id)
 
 
 async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
@@ -708,7 +1283,7 @@ async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
         return []
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users ORDER BY id"
+            "SELECT id, name, token, token_hint, token_status, expires_at, owner_user_id, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users ORDER BY id"
         )
     return [_mcp_user_to_dict(r, mask_token=mask_token) for r in rows]
 
@@ -720,7 +1295,7 @@ async def get_mcp_user(user_id: int, *, mask_token: bool = True) -> dict | None:
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users WHERE id=$1",
+            "SELECT id, name, token, token_hint, token_status, expires_at, owner_user_id, enabled, chat_enabled, description, created_at, updated_at FROM mcp_users WHERE id=$1",
             user_id,
         )
     return _mcp_user_to_dict(row, mask_token=mask_token) if row else None
@@ -742,12 +1317,15 @@ async def create_mcp_user(
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            INSERT INTO mcp_users(name, token, description, enabled, chat_enabled)
-            VALUES($1, $2, $3, $4, $5)
-            RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at
+            INSERT INTO mcp_users(name, token, token_hash, token_hint, description, enabled, chat_enabled)
+            VALUES($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, name, token, token_hint, token_status, expires_at, owner_user_id,
+                      enabled, chat_enabled, description, created_at, updated_at
             """,
             name.strip(),
             token,
+            hash_runtime_token(token),
+            runtime_token_hint(token),
             description or "",
             enabled,
             chat_enabled,
@@ -776,7 +1354,10 @@ async def update_mcp_user(
     if name is not None:
         sets.append(f"name=${idx}"); params.append(name.strip()); idx += 1
     if token:
-        sets.append(f"token=${idx}"); params.append(token.strip()); idx += 1
+        cleaned_token = token.strip()
+        sets.extend((f"token=${idx}", f"token_hash=${idx + 1}", f"token_hint=${idx + 2}"))
+        params.extend((cleaned_token, hash_runtime_token(cleaned_token), runtime_token_hint(cleaned_token)))
+        idx += 3
     if description is not None:
         sets.append(f"description=${idx}"); params.append(description); idx += 1
     if enabled is not None:
@@ -793,7 +1374,7 @@ async def update_mcp_user(
                 await _strip_user_from_instances(conn, user_id)
             row = await conn.fetchrow(
                 f"UPDATE mcp_users SET {', '.join(sets)} WHERE id=${idx} "
-                "RETURNING id, name, token, enabled, chat_enabled, description, group_ids, created_at, updated_at",
+                "RETURNING id, name, token, token_hint, token_status, expires_at, owner_user_id, enabled, chat_enabled, description, created_at, updated_at",
                 *params,
             )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
@@ -805,14 +1386,20 @@ async def rotate_mcp_user_token(user_id: int) -> dict | None:
 
     if not PostgresClient.pool:
         return None
+    token = _gen_token()
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            UPDATE mcp_users SET token=$2, updated_at=now() WHERE id=$1
-            RETURNING id, name, token, enabled, chat_enabled, description, created_at, updated_at
+            UPDATE mcp_users
+            SET token=$2, token_hash=$3, token_hint=$4, token_status='active', updated_at=now()
+            WHERE id=$1
+            RETURNING id, name, token, token_hint, token_status, expires_at, owner_user_id,
+                      enabled, chat_enabled, description, created_at, updated_at
             """,
             user_id,
-            _gen_token(),
+            token,
+            hash_runtime_token(token),
+            runtime_token_hint(token),
         )
     return _mcp_user_to_dict(row, mask_token=False) if row else None
 
@@ -830,8 +1417,10 @@ async def get_mcp_user_by_token(token: str) -> dict | None:
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT id, name, token, enabled, chat_enabled, description, created_at, updated_at "
-            "FROM mcp_users WHERE token=$1",
+            "SELECT id, name, token, token_hint, token_status, expires_at, owner_user_id, enabled, "
+            "chat_enabled, description, created_at, updated_at FROM mcp_users "
+            "WHERE token_hash=$1 OR (token_hash IS NULL AND token=$2)",
+            hash_runtime_token(token),
             token,
         )
     return _mcp_user_to_dict(row, mask_token=False) if row else None

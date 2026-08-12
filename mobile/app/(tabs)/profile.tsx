@@ -149,7 +149,7 @@ export default function ProfileScreen() {
   const t = useTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user, logout, refreshUser } = useAuth();
+  const { user, isAdmin, logout, refreshUser, setMode } = useAuth();
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -231,7 +231,7 @@ export default function ProfileScreen() {
           <Card style={{ paddingTop: 14, paddingBottom: 2 }}>
             <Text style={{ fontSize: 12, fontWeight: '700', color: t.tx3, letterSpacing: 0.5, paddingHorizontal: 16, marginBottom: 2 }}>集成</Text>
             <Row icon="git" label="Git 账号" value="绑定代码仓库凭证" onPress={() => router.push('/git-identities')} />
-            <Row icon="brain" label="自定义模型" value="接入自己的大模型" divider onPress={() => router.push('/models')} />
+            <Row icon="cube" label="工具与配置" value="内置工具与个人 MCP 服务" divider onPress={() => router.push('/resources' as never)} />
           </Card>
 
           {/* 外观：主题 + 点缀色 */}
@@ -239,6 +239,17 @@ export default function ProfileScreen() {
 
           {/* 关于：产品信息 + 官网/文档/开源仓库 */}
           <About t={t} />
+
+          {/* 管理入口只对 role=admin 显示；后端仍会对每个管理接口做最终权限校验。 */}
+          {isAdmin ? (
+            <Pressable
+              onPress={() => { setMode('admin'); router.replace('/management' as never); }}
+              style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9, paddingVertical: 15, borderRadius: 18, backgroundColor: t.ac }, t.shCard, pressed && { opacity: 0.7 }]}
+            >
+              <Icons.crown size={19} color={t.acTx} sw={1.9} />
+              <Text style={{ color: t.acTx, fontSize: 15.5, fontWeight: '700' }}>切换到管理端</Text>
+            </Pressable>
+          ) : null}
 
           {/* logout */}
           <Pressable onPress={onLogout} disabled={busy} style={({ pressed }) => [{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9, paddingVertical: 15, borderRadius: 18, backgroundColor: t.bg2 }, t.shCard, pressed && { opacity: 0.7 }]}>

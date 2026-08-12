@@ -137,6 +137,12 @@ const (
 	NodeServiceNodeConnectProcedure = "/agentcompose.v2.NodeService/NodeConnect"
 	// NodeServiceListNodesProcedure is the fully-qualified name of the NodeService's ListNodes RPC.
 	NodeServiceListNodesProcedure = "/agentcompose.v2.NodeService/ListNodes"
+	// NodeServiceGetPublicIPLookupConfigProcedure is the fully-qualified name of the NodeService's
+	// GetPublicIPLookupConfig RPC.
+	NodeServiceGetPublicIPLookupConfigProcedure = "/agentcompose.v2.NodeService/GetPublicIPLookupConfig"
+	// NodeServiceUpdatePublicIPLookupConfigProcedure is the fully-qualified name of the NodeService's
+	// UpdatePublicIPLookupConfig RPC.
+	NodeServiceUpdatePublicIPLookupConfigProcedure = "/agentcompose.v2.NodeService/UpdatePublicIPLookupConfig"
 	// NodeServiceSetNodeCapacityProcedure is the fully-qualified name of the NodeService's
 	// SetNodeCapacity RPC.
 	NodeServiceSetNodeCapacityProcedure = "/agentcompose.v2.NodeService/SetNodeCapacity"
@@ -148,8 +154,14 @@ const (
 	// NodeServiceSelfUpgradeNodeProcedure is the fully-qualified name of the NodeService's
 	// SelfUpgradeNode RPC.
 	NodeServiceSelfUpgradeNodeProcedure = "/agentcompose.v2.NodeService/SelfUpgradeNode"
+	// NodeServiceRuntimeUpgradeNodeProcedure is the fully-qualified name of the NodeService's
+	// RuntimeUpgradeNode RPC.
+	NodeServiceRuntimeUpgradeNodeProcedure = "/agentcompose.v2.NodeService/RuntimeUpgradeNode"
 	// NodeServiceHostExecProcedure is the fully-qualified name of the NodeService's HostExec RPC.
 	NodeServiceHostExecProcedure = "/agentcompose.v2.NodeService/HostExec"
+	// NodeServiceHostFileUploadProcedure is the fully-qualified name of the NodeService's
+	// HostFileUpload RPC.
+	NodeServiceHostFileUploadProcedure = "/agentcompose.v2.NodeService/HostFileUpload"
 	// NodeServiceApproveNodeProcedure is the fully-qualified name of the NodeService's ApproveNode RPC.
 	NodeServiceApproveNodeProcedure = "/agentcompose.v2.NodeService/ApproveNode"
 	// NodeServiceRevokeNodeProcedure is the fully-qualified name of the NodeService's RevokeNode RPC.
@@ -1383,11 +1395,19 @@ type NodeServiceClient interface {
 	// the dialer; the server reverse-dispatches session commands over it.
 	NodeConnect(context.Context) *connect.BidiStreamForClient[v2.NodeUpstreamFrame, v2.NodeDownstreamFrame]
 	ListNodes(context.Context, *connect.Request[v2.ListNodesRequest]) (*connect.Response[v2.ListNodesResponse], error)
+	GetPublicIPLookupConfig(context.Context, *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
+	UpdatePublicIPLookupConfig(context.Context, *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
 	SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error)
 	MoveNode(context.Context, *connect.Request[v2.MoveNodeRequest]) (*connect.Response[v2.MoveNodeResponse], error)
 	ManageEditor(context.Context, *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error)
 	SelfUpgradeNode(context.Context, *connect.Request[v2.SelfUpgradeNodeRequest]) (*connect.Response[v2.SelfUpgradeNodeResponse], error)
+	RuntimeUpgradeNode(context.Context, *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error)
 	HostExec(context.Context, *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error)
+	// HostFileUpload streams one chunk of a file upload to a node host. The
+	// caller splits the file into bounded chunks and sends one unary request per
+	// chunk (upload_id correlates them); the node appends to a temp file and
+	// atomically renames on the final chunk after verifying size+sha256.
+	HostFileUpload(context.Context, *connect.Request[v2.HostFileUploadRequest]) (*connect.Response[v2.HostFileUploadResponse], error)
 	ApproveNode(context.Context, *connect.Request[v2.ApproveNodeRequest]) (*connect.Response[v2.ApproveNodeResponse], error)
 	RevokeNode(context.Context, *connect.Request[v2.RevokeNodeRequest]) (*connect.Response[v2.RevokeNodeResponse], error)
 	// DeleteNode permanently removes a node record (any status) and drops its live
@@ -1473,6 +1493,18 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(nodeServiceMethods.ByName("ListNodes")),
 			connect.WithClientOptions(opts...),
 		),
+		getPublicIPLookupConfig: connect.NewClient[v2.GetPublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig](
+			httpClient,
+			baseURL+NodeServiceGetPublicIPLookupConfigProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("GetPublicIPLookupConfig")),
+			connect.WithClientOptions(opts...),
+		),
+		updatePublicIPLookupConfig: connect.NewClient[v2.UpdatePublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig](
+			httpClient,
+			baseURL+NodeServiceUpdatePublicIPLookupConfigProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("UpdatePublicIPLookupConfig")),
+			connect.WithClientOptions(opts...),
+		),
 		setNodeCapacity: connect.NewClient[v2.SetNodeCapacityRequest, v2.SetNodeCapacityResponse](
 			httpClient,
 			baseURL+NodeServiceSetNodeCapacityProcedure,
@@ -1497,10 +1529,22 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(nodeServiceMethods.ByName("SelfUpgradeNode")),
 			connect.WithClientOptions(opts...),
 		),
+		runtimeUpgradeNode: connect.NewClient[v2.RuntimeUpgradeNodeRequest, v2.RuntimeUpgradeNodeResponse](
+			httpClient,
+			baseURL+NodeServiceRuntimeUpgradeNodeProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("RuntimeUpgradeNode")),
+			connect.WithClientOptions(opts...),
+		),
 		hostExec: connect.NewClient[v2.HostExecRequest, v2.HostExecResponse](
 			httpClient,
 			baseURL+NodeServiceHostExecProcedure,
 			connect.WithSchema(nodeServiceMethods.ByName("HostExec")),
+			connect.WithClientOptions(opts...),
+		),
+		hostFileUpload: connect.NewClient[v2.HostFileUploadRequest, v2.HostFileUploadResponse](
+			httpClient,
+			baseURL+NodeServiceHostFileUploadProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("HostFileUpload")),
 			connect.WithClientOptions(opts...),
 		),
 		approveNode: connect.NewClient[v2.ApproveNodeRequest, v2.ApproveNodeResponse](
@@ -1612,11 +1656,15 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 type nodeServiceClient struct {
 	nodeConnect                 *connect.Client[v2.NodeUpstreamFrame, v2.NodeDownstreamFrame]
 	listNodes                   *connect.Client[v2.ListNodesRequest, v2.ListNodesResponse]
+	getPublicIPLookupConfig     *connect.Client[v2.GetPublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig]
+	updatePublicIPLookupConfig  *connect.Client[v2.UpdatePublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig]
 	setNodeCapacity             *connect.Client[v2.SetNodeCapacityRequest, v2.SetNodeCapacityResponse]
 	moveNode                    *connect.Client[v2.MoveNodeRequest, v2.MoveNodeResponse]
 	manageEditor                *connect.Client[v2.ManageEditorRequest, v2.ManageEditorResponse]
 	selfUpgradeNode             *connect.Client[v2.SelfUpgradeNodeRequest, v2.SelfUpgradeNodeResponse]
+	runtimeUpgradeNode          *connect.Client[v2.RuntimeUpgradeNodeRequest, v2.RuntimeUpgradeNodeResponse]
 	hostExec                    *connect.Client[v2.HostExecRequest, v2.HostExecResponse]
+	hostFileUpload              *connect.Client[v2.HostFileUploadRequest, v2.HostFileUploadResponse]
 	approveNode                 *connect.Client[v2.ApproveNodeRequest, v2.ApproveNodeResponse]
 	revokeNode                  *connect.Client[v2.RevokeNodeRequest, v2.RevokeNodeResponse]
 	deleteNode                  *connect.Client[v2.DeleteNodeRequest, v2.DeleteNodeResponse]
@@ -1646,6 +1694,16 @@ func (c *nodeServiceClient) ListNodes(ctx context.Context, req *connect.Request[
 	return c.listNodes.CallUnary(ctx, req)
 }
 
+// GetPublicIPLookupConfig calls agentcompose.v2.NodeService.GetPublicIPLookupConfig.
+func (c *nodeServiceClient) GetPublicIPLookupConfig(ctx context.Context, req *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error) {
+	return c.getPublicIPLookupConfig.CallUnary(ctx, req)
+}
+
+// UpdatePublicIPLookupConfig calls agentcompose.v2.NodeService.UpdatePublicIPLookupConfig.
+func (c *nodeServiceClient) UpdatePublicIPLookupConfig(ctx context.Context, req *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error) {
+	return c.updatePublicIPLookupConfig.CallUnary(ctx, req)
+}
+
 // SetNodeCapacity calls agentcompose.v2.NodeService.SetNodeCapacity.
 func (c *nodeServiceClient) SetNodeCapacity(ctx context.Context, req *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error) {
 	return c.setNodeCapacity.CallUnary(ctx, req)
@@ -1666,9 +1724,19 @@ func (c *nodeServiceClient) SelfUpgradeNode(ctx context.Context, req *connect.Re
 	return c.selfUpgradeNode.CallUnary(ctx, req)
 }
 
+// RuntimeUpgradeNode calls agentcompose.v2.NodeService.RuntimeUpgradeNode.
+func (c *nodeServiceClient) RuntimeUpgradeNode(ctx context.Context, req *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error) {
+	return c.runtimeUpgradeNode.CallUnary(ctx, req)
+}
+
 // HostExec calls agentcompose.v2.NodeService.HostExec.
 func (c *nodeServiceClient) HostExec(ctx context.Context, req *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error) {
 	return c.hostExec.CallUnary(ctx, req)
+}
+
+// HostFileUpload calls agentcompose.v2.NodeService.HostFileUpload.
+func (c *nodeServiceClient) HostFileUpload(ctx context.Context, req *connect.Request[v2.HostFileUploadRequest]) (*connect.Response[v2.HostFileUploadResponse], error) {
+	return c.hostFileUpload.CallUnary(ctx, req)
 }
 
 // ApproveNode calls agentcompose.v2.NodeService.ApproveNode.
@@ -1762,11 +1830,19 @@ type NodeServiceHandler interface {
 	// the dialer; the server reverse-dispatches session commands over it.
 	NodeConnect(context.Context, *connect.BidiStream[v2.NodeUpstreamFrame, v2.NodeDownstreamFrame]) error
 	ListNodes(context.Context, *connect.Request[v2.ListNodesRequest]) (*connect.Response[v2.ListNodesResponse], error)
+	GetPublicIPLookupConfig(context.Context, *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
+	UpdatePublicIPLookupConfig(context.Context, *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
 	SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error)
 	MoveNode(context.Context, *connect.Request[v2.MoveNodeRequest]) (*connect.Response[v2.MoveNodeResponse], error)
 	ManageEditor(context.Context, *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error)
 	SelfUpgradeNode(context.Context, *connect.Request[v2.SelfUpgradeNodeRequest]) (*connect.Response[v2.SelfUpgradeNodeResponse], error)
+	RuntimeUpgradeNode(context.Context, *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error)
 	HostExec(context.Context, *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error)
+	// HostFileUpload streams one chunk of a file upload to a node host. The
+	// caller splits the file into bounded chunks and sends one unary request per
+	// chunk (upload_id correlates them); the node appends to a temp file and
+	// atomically renames on the final chunk after verifying size+sha256.
+	HostFileUpload(context.Context, *connect.Request[v2.HostFileUploadRequest]) (*connect.Response[v2.HostFileUploadResponse], error)
 	ApproveNode(context.Context, *connect.Request[v2.ApproveNodeRequest]) (*connect.Response[v2.ApproveNodeResponse], error)
 	RevokeNode(context.Context, *connect.Request[v2.RevokeNodeRequest]) (*connect.Response[v2.RevokeNodeResponse], error)
 	// DeleteNode permanently removes a node record (any status) and drops its live
@@ -1848,6 +1924,18 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(nodeServiceMethods.ByName("ListNodes")),
 		connect.WithHandlerOptions(opts...),
 	)
+	nodeServiceGetPublicIPLookupConfigHandler := connect.NewUnaryHandler(
+		NodeServiceGetPublicIPLookupConfigProcedure,
+		svc.GetPublicIPLookupConfig,
+		connect.WithSchema(nodeServiceMethods.ByName("GetPublicIPLookupConfig")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceUpdatePublicIPLookupConfigHandler := connect.NewUnaryHandler(
+		NodeServiceUpdatePublicIPLookupConfigProcedure,
+		svc.UpdatePublicIPLookupConfig,
+		connect.WithSchema(nodeServiceMethods.ByName("UpdatePublicIPLookupConfig")),
+		connect.WithHandlerOptions(opts...),
+	)
 	nodeServiceSetNodeCapacityHandler := connect.NewUnaryHandler(
 		NodeServiceSetNodeCapacityProcedure,
 		svc.SetNodeCapacity,
@@ -1872,10 +1960,22 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(nodeServiceMethods.ByName("SelfUpgradeNode")),
 		connect.WithHandlerOptions(opts...),
 	)
+	nodeServiceRuntimeUpgradeNodeHandler := connect.NewUnaryHandler(
+		NodeServiceRuntimeUpgradeNodeProcedure,
+		svc.RuntimeUpgradeNode,
+		connect.WithSchema(nodeServiceMethods.ByName("RuntimeUpgradeNode")),
+		connect.WithHandlerOptions(opts...),
+	)
 	nodeServiceHostExecHandler := connect.NewUnaryHandler(
 		NodeServiceHostExecProcedure,
 		svc.HostExec,
 		connect.WithSchema(nodeServiceMethods.ByName("HostExec")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceHostFileUploadHandler := connect.NewUnaryHandler(
+		NodeServiceHostFileUploadProcedure,
+		svc.HostFileUpload,
+		connect.WithSchema(nodeServiceMethods.ByName("HostFileUpload")),
 		connect.WithHandlerOptions(opts...),
 	)
 	nodeServiceApproveNodeHandler := connect.NewUnaryHandler(
@@ -1986,6 +2086,10 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 			nodeServiceNodeConnectHandler.ServeHTTP(w, r)
 		case NodeServiceListNodesProcedure:
 			nodeServiceListNodesHandler.ServeHTTP(w, r)
+		case NodeServiceGetPublicIPLookupConfigProcedure:
+			nodeServiceGetPublicIPLookupConfigHandler.ServeHTTP(w, r)
+		case NodeServiceUpdatePublicIPLookupConfigProcedure:
+			nodeServiceUpdatePublicIPLookupConfigHandler.ServeHTTP(w, r)
 		case NodeServiceSetNodeCapacityProcedure:
 			nodeServiceSetNodeCapacityHandler.ServeHTTP(w, r)
 		case NodeServiceMoveNodeProcedure:
@@ -1994,8 +2098,12 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 			nodeServiceManageEditorHandler.ServeHTTP(w, r)
 		case NodeServiceSelfUpgradeNodeProcedure:
 			nodeServiceSelfUpgradeNodeHandler.ServeHTTP(w, r)
+		case NodeServiceRuntimeUpgradeNodeProcedure:
+			nodeServiceRuntimeUpgradeNodeHandler.ServeHTTP(w, r)
 		case NodeServiceHostExecProcedure:
 			nodeServiceHostExecHandler.ServeHTTP(w, r)
+		case NodeServiceHostFileUploadProcedure:
+			nodeServiceHostFileUploadHandler.ServeHTTP(w, r)
 		case NodeServiceApproveNodeProcedure:
 			nodeServiceApproveNodeHandler.ServeHTTP(w, r)
 		case NodeServiceRevokeNodeProcedure:
@@ -2047,6 +2155,14 @@ func (UnimplementedNodeServiceHandler) ListNodes(context.Context, *connect.Reque
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.ListNodes is not implemented"))
 }
 
+func (UnimplementedNodeServiceHandler) GetPublicIPLookupConfig(context.Context, *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.GetPublicIPLookupConfig is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) UpdatePublicIPLookupConfig(context.Context, *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.UpdatePublicIPLookupConfig is not implemented"))
+}
+
 func (UnimplementedNodeServiceHandler) SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.SetNodeCapacity is not implemented"))
 }
@@ -2063,8 +2179,16 @@ func (UnimplementedNodeServiceHandler) SelfUpgradeNode(context.Context, *connect
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.SelfUpgradeNode is not implemented"))
 }
 
+func (UnimplementedNodeServiceHandler) RuntimeUpgradeNode(context.Context, *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.RuntimeUpgradeNode is not implemented"))
+}
+
 func (UnimplementedNodeServiceHandler) HostExec(context.Context, *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.HostExec is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) HostFileUpload(context.Context, *connect.Request[v2.HostFileUploadRequest]) (*connect.Response[v2.HostFileUploadResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.HostFileUpload is not implemented"))
 }
 
 func (UnimplementedNodeServiceHandler) ApproveNode(context.Context, *connect.Request[v2.ApproveNodeRequest]) (*connect.Response[v2.ApproveNodeResponse], error) {

@@ -104,10 +104,15 @@ class MonkeyCodeCompatSettings:
     # ``../agent-compose/dist`` (dev convenience).
     agent_compose_node_bin_dir: str
     # Container image the bootstrap install script runs for docker/docker-compose
-    # startup methods (and, once the daemon can sign a real management node, that
-    # node too). Empty → the script falls back to a placeholder the operator must
-    # replace. Reserved: real management-node onboarding is not wired yet.
+    # startup methods, and that a management node reuses when launching its child
+    # execution nodes. Defaults to ``ai-lubricant-node:local``: the install script
+    # BUILDS this image locally on the node host (from the two role binaries plus
+    # the Dockerfile served at /api/v1/public/nodes/docker/*), so nothing is
+    # pulled from a public registry. Override to use a registry image instead.
     agent_compose_agent_image: str
+    # Optional full execution image for Review-capable Docker nodes. Ordinary
+    # nodes keep using agent_compose_agent_image; the Review config page opts in.
+    node_review_image: str
     # In-process NodeService server (the Python reimplementation of the
     # agent-compose daemon's node control plane). Enabled by default when the
     # compatibility layer is enabled; the env switch remains an emergency
@@ -138,6 +143,14 @@ class MonkeyCodeCompatSettings:
     # as a secure context, so it also works for local http backends).
     session_cookie_samesite: str
     session_cookie_secure: bool
+    # Public origin baked into the webhook callback URL we register on Git
+    # platforms (e.g. https://console.example.com). Empty → derive from the
+    # request origin at call time so single-host deploys need no extra config.
+    webhook_public_origin: str
+    # Max concurrent reviews per project (each project gets its own queue).
+    # Env-driven global default so it can be tuned for the host without a
+    # per-webhook knob; the worker drains the rest of the queue past this.
+    review_project_max_concurrency: int
 
 
 def _resolve_float(env_name: str, ini_section: dict[str, str], ini_key: str, default: float) -> float:
@@ -202,7 +215,11 @@ def load_settings() -> MonkeyCodeCompatSettings:
         ),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", mc, "agent_compose_timeout", 30),
         agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", mc, "agent_compose_node_bin_dir", ""),
-        agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", mc, "agent_compose_agent_image", ""),
+        agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", mc, "agent_compose_agent_image", "ai-lubricant-node:local"),
+        node_review_image=_resolve(
+            "MONKEYCODE_NODE_REVIEW_IMAGE", mc, "node_review_image",
+            "ai-lubricant-node-review:local",
+        ),
         node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", mc, "node_server_enabled", default=True),
         node_credential_encryption_key=_resolve_first(
             ("NODE_CREDENTIAL_ENCRYPTION_KEY", "AGENT_COMPOSE_NODE_MASTER_KEY"),
@@ -219,6 +236,18 @@ def load_settings() -> MonkeyCodeCompatSettings:
         node_default_session_memory=max(0, _resolve_int("NODE_DEFAULT_SESSION_MEMORY", mc, "node_default_session_memory", 1024 * 1024 * 1024)),
         session_cookie_samesite=_resolve("MONKEYCODE_SESSION_SAMESITE", mc, "session_cookie_samesite", "lax").lower(),
         session_cookie_secure=_resolve_bool("MONKEYCODE_SESSION_SECURE", mc, "session_cookie_secure", False),
+        webhook_public_origin=_resolve(
+            "MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN", mc, "webhook_public_origin", ""
+        ),
+        review_project_max_concurrency=max(
+            1,
+            _resolve_int(
+                "MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY",
+                mc,
+                "review_project_max_concurrency",
+                2,
+            ),
+        ),
     )
 
 

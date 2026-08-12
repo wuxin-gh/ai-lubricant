@@ -17,7 +17,15 @@ async def init_database() -> None:
         "apps": {APP_LABEL: {"models": ["node_server.store"], "default_connection": APP_LABEL}},
     }
     await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
+    # Existing tables may predate fields that are also used by newly declared
+    # indexes. PostgreSQL evaluates CREATE INDEX IF NOT EXISTS even when the table
+    # already exists, so generate_schemas would fail before the old post-generate
+    # reconciliation got a chance to add the column (for example task_id on
+    # mc_ac_node_sessions). Reconcile existing tables first; missing tables are
+    # skipped and then created normally by generate_schemas.
+    await _ensure_additive_columns()
     await Tortoise.generate_schemas(safe=True)
+    # Keep the post-pass for a newly created table/race and as an idempotent guard.
     await _ensure_additive_columns()
     logger.info("[node-server] node ledger database ready")
 

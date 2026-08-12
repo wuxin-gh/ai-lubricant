@@ -37,15 +37,16 @@ class ApiKeyReservation:
     committed: bool = False
 
     @classmethod
-    async def acquire(cls, api_key: str | None, *, enabled: bool) -> "ApiKeyReservation":
+    async def acquire(cls, api_key: str | None, *, enabled: bool, client_ip: str | None = None) -> "ApiKeyReservation":
         """请求入口调用一次。``enabled`` 由调用方传入（api_keys_enabled）。
 
         超限时 ``RateLimiter.acquire`` 抛 HTTPException(429)，向上传播即可。
+        ``client_ip`` 用于 IP 个数限制（未配置时由 RateLimiter 自行跳过）。
         """
         if not api_key or not enabled:
             return cls(api_key=None)
         from rate_limiter import RateLimiter
-        lease = await RateLimiter.acquire(api_key)
+        lease = await RateLimiter.acquire(api_key, client_ip=client_ip)
         return cls(api_key=api_key, lease=lease)
 
     async def commit(self) -> None:

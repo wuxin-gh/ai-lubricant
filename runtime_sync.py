@@ -11,7 +11,7 @@
 - 启动空窗：调用方负责"先订阅、再全量加载"（见 main.py lifespan）。
 - Redis 不可用：publish/订阅均降级为 no-op，单实例靠直接内存更新照常工作。
 
-事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / header_templates。
+事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / main_config / header_templates。
 """
 
 from __future__ import annotations
@@ -37,7 +37,10 @@ EVENT_GROUP = "group"
 EVENT_APIKEY = "apikey"
 EVENT_COOLDOWN = "cooldown"
 EVENT_PROXY = "proxy"
+EVENT_MAIN_CONFIG = "main_config"
 EVENT_HEADER_TEMPLATES = "header_templates"
+EVENT_CHANNEL_CATALOG = "channel_catalog"
+EVENT_NODE_RELEASE = "node_release"
 
 # type -> handler(name: str | None, payload: dict)；name 可为实体名或 __all__/__default__ 哨兵
 Handler = Callable[[str | None, dict], Awaitable[None]]

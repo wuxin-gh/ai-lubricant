@@ -168,3 +168,33 @@ def runtime_accounts(accounts: list[dict], proxies: list[dict]) -> list[dict]:
         item["proxy_config_id"] = resolve_account_proxy_config_id(item, proxies)
         result.append(item)
     return result
+
+
+async def sync_proxy_manager_configs(proxies: list[dict]) -> None:
+    """把代理池全量喂给共享 ProxyManager：provider 出站按 proxy_config_id 路由，
+    这些配置就是路由依据。update_proxy_config 内容变自动递增 version、触发旧实例
+    重建，故热更新（改代理 url/密码/模式）直接再调本函数即可及时生效。
+
+    本函数幂等、无副作用地收敛本实例的 ProxyManager 配置缓存：
+    - 全量列表中的条目：upsert（update_proxy_config 兜底 version）。
+    - 不在全量列表中的旧 id：从缓存剪掉，并 on_proxy_config_changed 关掉其残留
+      RequestInstance（改/删代理后旧连接立即失效，不等空闲超时）。
+
+    调用点：启动全量加载（main.py）、代理池事件 + 60s 对账
+    （runtime_handlers._refresh_proxy_runtime）、管理端改代理池（admin.update_proxies）。
+    """
+    from providers.proxy_manager import get_proxy_manager  # 局部导入避开循环依赖
+
+    manager = get_proxy_manager()
+    keep_ids: set[str] = set()
+    for proxy in proxies or []:
+        cfg = to_manager_config(proxy)
+        if cfg.get("id"):
+            keep_ids.add(cfg["id"])
+            manager.update_proxy_config(cfg)
+    # 剪掉已被删除的代理条目：否则账号解绑后其旧 id 仍留在 _proxy_configs 里，
+    # _current_config 会命中旧配置而非降级直连，导致「删了代理但出站仍走旧代理」。
+    stale_ids = [pid for pid in list(manager._proxy_configs.keys()) if pid not in keep_ids]
+    for pid in stale_ids:
+        manager._proxy_configs.pop(pid, None)
+        await manager.on_proxy_config_changed(pid)

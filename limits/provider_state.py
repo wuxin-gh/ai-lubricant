@@ -116,7 +116,7 @@ class ProviderLimitState:
                 from limit_policy_store import get_effective_provider_policy_sync, match_freeze_rules
                 policy = get_effective_provider_policy_sync(provider_name)
                 matched = match_freeze_rules(policy.get("freeze_policy"), status_code=None, headers=headers)
-            if not matched:
+            if not matched or matched["freeze_mode"] == "no_freeze":
                 return
         except Exception:
             return

@@ -1,5 +1,6 @@
 """Regression tests for the built-in mail MCP client and adapter."""
 import asyncio
+import base64
 import os
 import sys
 
@@ -75,7 +76,6 @@ def test_normalize_mail_repairs_mojibake_and_derives_text_from_html():
 
 def test_normalize_mail_decodes_encoded_subject_and_gb18030_body():
     body = "中文正文".encode("gb18030")
-    import base64
     raw = (
         "Subject: =?UTF-8?B?5Lit5paH5Li76aKY?=\n"
         "Content-Type: text/plain; charset=gb18030\n"
@@ -86,6 +86,58 @@ def test_normalize_mail_decodes_encoded_subject_and_gb18030_body():
     assert normalized["subject"] == "中文主题"
     assert normalized["text_content"].strip() == "中文正文"
 
+
+def _forwarded_raw(content_type: str, body: str) -> str:
+    encoded = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    return (
+        "Received: from forwarder.example.com\n"
+        "To: alias@example.com\n"
+        "X-Forwarded-By: qq\n\n"
+        "From: Cancri <auth@nexusvai.xyz>\n"
+        "To: target@qq.com\n"
+        "Subject: =?UTF-8?B?5Lit5paH5Li76aKY?=\n"
+        f"Content-Type: {content_type}; charset=utf-8\n"
+        "Content-Transfer-Encoding: base64\n\n"
+        f"{encoded}"
+    )
+
+
+def test_normalize_mail_decodes_forwarded_serialized_text_message():
+    raw = _forwarded_raw("text/plain", "你的登录验证码是：932092")
+
+    normalized = normalize_mail({"raw": raw})
+
+    assert normalized["text_content"].strip() == "你的登录验证码是：932092"
+    assert "Content-Transfer-Encoding" not in normalized["text_content"]
+
+
+def test_normalize_mail_decodes_forwarded_serialized_html_message():
+    raw = _forwarded_raw("text/html", "<div>你的验证码<br>246810</div>")
+
+    normalized = normalize_mail({"raw": raw})
+
+    assert normalized["html_content"].strip() == "<div>你的验证码<br>246810</div>"
+    assert "你的验证码" in normalized["text_content"]
+    assert "246810" in normalized["text_content"]
+
+
+def test_parse_mail_body_does_not_treat_header_words_as_forwarded_message():
+    raw = "Content-Type: text/plain; charset=utf-8\n\nSubject: quoted example\nordinary body"
+
+    text, html = parse_mail_body(raw)
+
+    assert text == "Subject: quoted example\nordinary body"
+    assert html == ""
+
+
+def test_parse_mail_body_decodes_only_one_forwarded_level():
+    nested = _forwarded_raw("text/plain", "deep body")
+    raw = _forwarded_raw("text/plain", nested)
+
+    text, html = parse_mail_body(raw)
+
+    assert text == nested
+    assert html == ""
 
 
 def test_mail_plugin_registers_dynamic_address_schema():
@@ -236,7 +288,54 @@ def test_mail_query_instance_key_rejects_other_instance_address(monkeypatch):
             {"address": "alias@x.com"}, ctx, require_address=True, instance_key="2"))
 
 
-def _projection_ctx(monkeypatch, messages):
+
+def test_mail_query_selected_account_rejects_ungranted_account(monkeypatch):
+    """principal selected 模式下，即使账户在全量快照里也不能跨子权限读取。"""
+    async def fake_list_mail(self, session, **kwargs):
+        raise AssertionError("ungranted account must not reach upstream")
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [
+        {"id": 1, "instance_key": "1", "enabled": True, "username": "a@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "",
+         "addresses": [{"address": "a@x.com", "source_address": "a@x.com"}]},
+        {"id": 2, "instance_key": "2", "enabled": True, "username": "b@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "",
+         "addresses": [{"address": "b@x.com", "source_address": "b@x.com"}]},
+    ]})
+
+    with pytest.raises(ValueError):
+        asyncio.run(mail_plugin._query_messages(
+            {"address": "a@x.com"}, ctx, require_address=True,
+            allowed_account_ids={2},
+        ))
+
+
+def test_mail_query_selected_account_uses_granted_account(monkeypatch):
+    called = {}
+
+    class FakeSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return False
+
+    async def fake_list_mail(self, session, **kwargs):
+        called["username"] = self.username
+        return []
+
+    monkeypatch.setattr(mail_plugin.MailClient, "list_mail", fake_list_mail)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [
+        {"id": 1, "instance_key": "1", "enabled": True, "username": "a@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "", "addresses": []},
+        {"id": 2, "instance_key": "2", "enabled": True, "username": "b@x.com",
+         "password": "p", "base_url": "https://m.x.com", "secret_key": "", "addresses": []},
+    ]})
+    ctx.http_session = lambda: FakeSession()  # type: ignore[method-assign]
+
+    asyncio.run(mail_plugin._query_messages(
+        {"address": ""}, ctx, require_address=False, allowed_account_ids={2},
+    ))
+    assert called["username"] == "b@x.com"
+
     class FakeSession:
         async def __aenter__(self): return self
         async def __aexit__(self, *_args): return False
@@ -276,6 +375,20 @@ def test_mail_list_projection_drops_raw_html_and_unknown_fields(monkeypatch):
     assert msg["text_content"].strip() == "Plain body"
     assert msg["received_address"] == "target@example.com"
     assert result["returned_count"] == 1
+
+
+def test_mail_list_projection_forwarded_message_returns_decoded_text(monkeypatch):
+    raw = _forwarded_raw("text/plain", "你的登录验证码是：932092")
+    normalized = normalize_mail({"raw": raw, "address": "source@example.com"})
+    ctx = _projection_ctx(monkeypatch, [normalized])
+
+    result = asyncio.run(mail_plugin._mail_list({"address": "target@cc.com"}, ctx))
+    msg = result["messages"][0]
+
+    assert msg["text_content"].strip() == "你的登录验证码是：932092"
+    assert "raw" not in msg
+    assert "raw_content" not in msg
+    assert "html_content" not in msg
 
 
 def test_mail_list_projection_truncates_long_body_with_marker(monkeypatch):

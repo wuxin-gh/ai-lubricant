@@ -1,0 +1,30 @@
+# Review-capable execution-node image.
+# Build context must contain the regular node binaries/entrypoint plus the
+# JavaScript agent-compose runtime bundle. This image is opt-in; management and
+# ordinary execution nodes continue to use nodes/docker/Dockerfile.
+FROM alpine:3.22
+
+RUN apk add --no-cache \
+    ca-certificates \
+    docker-cli \
+    git \
+    nodejs \
+    npm \
+    tini
+
+COPY node-execution /usr/local/bin/node-execution
+COPY agent-compose-node-management /usr/local/bin/node-management
+COPY entrypoint.sh /usr/local/bin/node-entrypoint
+COPY agent-compose-runtime /usr/local/bin/agent-compose-runtime
+
+RUN chmod +x \
+    /usr/local/bin/node-execution \
+    /usr/local/bin/node-management \
+    /usr/local/bin/node-entrypoint \
+    /usr/local/bin/agent-compose-runtime \
+ && npm install -g \
+    @anthropic-ai/claude-code \
+    @alibaba-group/open-code-review \
+ && npm cache clean --force
+
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/node-entrypoint"]

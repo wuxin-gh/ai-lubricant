@@ -29,6 +29,7 @@ from message_utils import (
 from usage_utils import merge_usage, normalize_usage, estimate_usage
 from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
 from limits import ProviderLimitState
+from channel import resolve_upstream_stream
 
 
 def _usage_has_nonzero_completion(usage: dict | None) -> bool:
@@ -384,13 +385,16 @@ class BaseProvider(ABC):
         url_prefix / network / node 全在 ProxyManager 内按配置分叉；连接池、复用、
         清理由 ProxyManager 的实例池统一管理。
 
+        proxy_config_id 传 callable 而非字符串快照：provider 长期缓存本 facade（见
+        _get_session），账号换绑代理时 _apply_account_update_in_place 只改 self.proxy_config_id，
+        callable 形式让下一次请求立即按新 id 路由，无需任何入口手动清 self._session。
         timeout 承载原 session 级默认超时（不带 timeout 的调用点靠它兜底）。
         测试普遍 monkeypatch 本方法整体替换成假 session，故 facade 在测试中被绕过。"""
         # 局部导入避开循环：proxy_manager 在模块顶层从 base 导入若干工具函数。
         from providers.proxy_manager import get_proxy_manager
         return get_proxy_manager().session(
             account_id=self.proxy_account_key,
-            proxy_config_id=getattr(self, "proxy_config_id", "") or "",
+            proxy_config_id=lambda: getattr(self, "proxy_config_id", "") or "",
             default_timeout=timeout,
         )
 
@@ -824,9 +828,12 @@ class BaseProvider(ABC):
 
                     chunk = self.format_channel_stream_chunk(chunk)
                     if isinstance(chunk, dict):
-                        thinking = chunk.get("thinking", "")
-                        content = chunk.get("content", "")
-                        tool_calls = chunk.get("tool_calls", [])
+                        # 上游可能把 content/thinking 显式置为 null（如仅带 usage 的收尾帧、
+                        # reasoning_content: null）。累加前必须归一成 str，否则
+                        # `full_thinking += thinking` 会抛 TypeError 并被误判成渠道异常冻结账号。
+                        thinking = chunk.get("thinking") or ""
+                        content = chunk.get("content") or ""
+                        tool_calls = chunk.get("tool_calls") or []
                         usage = chunk.get("usage")  # 获取 usage 信息
                         chunk_finish_reason = chunk.get("finish_reason")
                         if chunk_finish_reason:
@@ -1034,7 +1041,8 @@ class BaseProvider(ABC):
         raw_body = kwargs.get("_raw_anthropic_body")
         same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
 
-        upstream_stream = bool(getattr(self, "upstream_stream", stream))
+        # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
+        upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)
 
         if same_protocol and stream == upstream_stream:
             passthrough_stream = getattr(self, "_anthropic_passthrough_stream", None)
@@ -1117,7 +1125,8 @@ class BaseProvider(ABC):
         raw_body = kwargs.get("_raw_responses_body")
         same_protocol = self.same_channel_protocol("responses", raw_body, "input")
 
-        upstream_stream = bool(getattr(self, "upstream_stream", stream))
+        # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
+        upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)
 
         if same_protocol and stream == upstream_stream:
             passthrough_stream = getattr(self, "_responses_passthrough_stream", None)
@@ -1307,12 +1316,12 @@ class BaseProvider(ABC):
                 # Qwen 格式
                 if "data" in event and isinstance(event["data"], dict):
                     d = event["data"]
-                    thinking += d.get("thinking", "") or d.get("reasoning", "") or d.get("reasoning_content", "")
-                    content += d.get("text", "") or d.get("content", "")
+                    thinking += d.get("thinking") or d.get("reasoning") or d.get("reasoning_content") or ""
+                    content += d.get("text") or d.get("content") or ""
                     if d.get("tool_calls"):
                         tool_calls.extend(d["tool_calls"])
 
-                thinking += event.get("reasoning_content", "") or event.get("reasoning", "") or event.get("thinking", "")
+                thinking += event.get("reasoning_content") or event.get("reasoning") or event.get("thinking") or ""
 
                 # OpenAI 格式
                 # 部分上游会发送 "choices": null 的帧（例如仅带 usage 的结束帧），
@@ -1331,11 +1340,12 @@ class BaseProvider(ABC):
                             message = {}
                         content += delta.get("content") or ""
                         thinking += (
-                            delta.get("reasoning_content", "")
-                            or delta.get("reasoning", "")
-                            or delta.get("thinking", "")
-                            or message.get("reasoning_content", "")
-                            or message.get("thinking", "")
+                            delta.get("reasoning_content")
+                            or delta.get("reasoning")
+                            or delta.get("thinking")
+                            or message.get("reasoning_content")
+                            or message.get("thinking")
+                            or ""
                         )
                         if delta.get("tool_calls"):
                             tool_calls.extend(delta["tool_calls"])

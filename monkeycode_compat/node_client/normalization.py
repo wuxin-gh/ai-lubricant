@@ -36,12 +36,18 @@ NODE_STATUS_TO_PROTO = {
 PROTO_TO_NODE_STATUS = {v: k for k, v in NODE_STATUS_TO_PROTO.items()}
 
 
-def flatten_capabilities(caps: Any) -> dict[str, str]:
-    """Flatten Connect's structured ``NodeCapabilities`` JSON for API consumers."""
+def flatten_capabilities(caps: Any) -> dict[str, Any]:
+    """Flatten Connect's structured ``NodeCapabilities`` JSON for API consumers.
+
+    String labels stay flat (back-compat). The structured ``editors`` array
+    (per-provider permission/approval modes the node probed at register time) is
+    passed through as-is so the frontend can drive the task "权限方式" picker
+    from what the node actually supports instead of a hardcoded fallback.
+    """
     if not isinstance(caps, dict):
         return {}
 
-    flat = {
+    flat: dict[str, Any] = {
         str(key): str(value)
         for key, value in (caps.get("labels") or {}).items()
         if value is not None
@@ -58,6 +64,10 @@ def flatten_capabilities(caps: Any) -> dict[str, str]:
             flat["providers"] = ",".join(values)
     elif providers is not None and str(providers).strip():
         flat["providers"] = str(providers).strip()
+
+    editors = caps.get("editors")
+    if isinstance(editors, list) and editors:
+        flat["editors"] = editors
     return flat
 
 
@@ -79,7 +89,10 @@ def normalize_node_info(info: dict[str, Any]) -> dict[str, Any]:
         "startup_method": PROTO_TO_NODE_STARTUP.get(startup_proto, startup_proto.lower()) if startup_proto else "",
         "manager_node_id": info.get("managerNodeId") or info.get("manager_node_id") or "",
         "connected": bool(info.get("connected")),
-        "last_heartbeat_at": info.get("lastHeartbeatAt") or info.get("connectedAt") or "",
+        # ``connected`` only means a stream is still registered; ``online`` is
+        # the server's heartbeat-freshness verdict and is the placement truth.
+        "online": bool(info.get("online")),
+        "last_heartbeat_at": info.get("lastHeartbeatAt") or "",
         "active_session_ids": list(info.get("activeSessionIds") or []),
         "capabilities": flat_caps,
     }

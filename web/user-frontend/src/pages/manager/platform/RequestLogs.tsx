@@ -63,12 +63,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils'
 import { getRequestLogDetail, getRequestLogs } from '@/@admin-port/api/logs'
 import type { RequestLogQuery } from '@/@admin-port/api/logs'
-import { getProviders } from '@/@admin-port/api/providers'
 import { getApiKeys } from '@/@admin-port/api/apiKeys'
 import { UnifiedProviderModal } from './Channels'
 import type {
   ApiKey,
-  ProviderLite,
   RequestLog,
   RequestLogAttempt,
   RequestLogDetail,
@@ -999,7 +997,7 @@ function AttemptsView({
                 )}
                 <ColorTag color={ok ? 'success' : 'error'}>{status}</ColorTag>
                 <ColorTag>
-                  {attempt.provider_name || '-'} / {attempt.account_username || '-'} /{' '}
+                  {attempt.provider_remark || attempt.provider_name || '-'} / {attempt.account_username || '-'} /{' '}
                   {attempt.model || '-'}
                 </ColorTag>
                 {attempt.archived && (
@@ -1164,7 +1162,7 @@ function DetailModal({
         {
           key: 'provider',
           label: '渠道',
-          children: <ColorTag color="processing">{detail.provider_name || '-'}</ColorTag>,
+          children: <ColorTag color="processing">{detail.provider_remark || detail.provider_name || '-'}</ColorTag>,
         },
         { key: 'account', label: '账号', children: <ColorTag>{detail.account_username || '-'}</ColorTag> },
         { key: 'client', label: '客户端', children: <ColorTag>{clientTypeLabel(detail.client_type)}</ColorTag> },
@@ -1602,7 +1600,6 @@ export function RequestLogs() {
     status: '',
   })
 
-  const [providers, setProviders] = useState<ProviderLite[]>([])
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -1612,19 +1609,6 @@ export function RequestLogs() {
   const [detailId, setDetailId] = useState<number | null>(null)
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [retentionOpen, setRetentionOpen] = useState(false)
-
-  const refreshProviders = useCallback(async () => {
-    try {
-      const value = await getProviders({ lite: true })
-      setProviders(value)
-    } catch {
-      // 渠道刷新失败不应阻断请求日志页面；下次打开页面会再次加载。
-    }
-  }, [])
-
-  useEffect(() => {
-    void refreshProviders()
-  }, [refreshProviders])
 
   useEffect(() => {
     let cancelled = false
@@ -1637,23 +1621,6 @@ export function RequestLogs() {
       cancelled = true
     }
   }, [])
-
-  const providerNameMap = useMemo(() => {
-    const map = new Map<string, string>()
-    providers.forEach((p) => {
-      const label = (p.remark && p.remark.trim()) || (p as { name?: string }).name || p.id
-      if (p.id) map.set(p.id, label)
-    })
-    return map
-  }, [providers])
-
-  const allModels = useMemo(() => {
-    const modelSet = new Set<string>()
-    providers.forEach((provider) => {
-      ;(provider.models || []).forEach((model) => modelSet.add(model))
-    })
-    return Array.from(modelSet).sort()
-  }, [providers])
 
   const buildQuery = useCallback(
     (targetPage: number, targetPageSize: number): RequestLogQuery => {
@@ -1788,25 +1755,26 @@ export function RequestLogs() {
           </FilterField>
 
           <FilterField label="渠道">
-            <SearchSelect
+            <Input
+              placeholder="渠道 ID 精确匹配"
+              className="h-9 w-[160px]"
               value={providerFilter}
-              onChange={setProviderFilter}
-              placeholder="输入或选择渠道"
-              width={160}
-              options={providers.map((p) => ({
-                label: p.remark || p.name || p.id,
-                value: p.id,
-              }))}
+              onChange={(e) => setProviderFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleQuery()
+              }}
             />
           </FilterField>
 
           <FilterField label="模型">
-            <SearchSelect
+            <Input
+              placeholder="模型名精确匹配"
+              className="h-9 w-[180px]"
               value={modelFilter}
-              onChange={setModelFilter}
-              placeholder="输入或选择模型"
-              width={180}
-              options={allModels.map((m) => ({ label: m, value: m }))}
+              onChange={(e) => setModelFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleQuery()
+              }}
             />
           </FilterField>
 
@@ -1947,8 +1915,9 @@ export function RequestLogs() {
                 </TableRow>
               ) : (
                 rows.map((record) => {
-                  const providerId = record.provider_name || ''
-                  const providerDisplay = providerNameMap.get(providerId) || providerId || '-'
+                  // 后端按 provider_name 补了 provider_remark（渠道备注/显示名）；
+                  // 渠道已删除时 remark 为空，回落到 provider_name（即渠道 id）。
+                  const providerDisplay = record.provider_remark || record.provider_name || '-'
                   const requestedModel = record.requested_model || record.model || '-'
                   const actualModel = record.actual_model || record.model || ''
                   const hasDiff = !!actualModel && actualModel !== requestedModel
@@ -2170,7 +2139,7 @@ export function RequestLogs() {
           open
           providerId={editingProviderId}
           onClose={() => setEditingProviderId(null)}
-          onChanged={() => { void refreshProviders() }}
+          onChanged={() => { void fetchData(page, pageSize) }}
         />
       )}
 

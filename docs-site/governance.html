@@ -18,7 +18,7 @@
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -35,6 +35,7 @@
 <li>账号凭据变更时平台会重认证；现有账号就地更新，保留限流/冷却等运行态。</li>
 <li>请求日志应脱敏认证头；开启 payload 捕获前完成隐私、访问控制与保留期评估。</li>
 </ul>
+<div class="danger"><strong>上游凭据当前为明文存储</strong>渠道账号的 Cookie、refresh token、账号密码等上游凭据当前以明文 JSONB 存储在数据库中，保护依赖<strong>数据库访问控制、磁盘/备份加密与 API 层脱敏</strong>，而非应用层加密。请据此收紧数据库权限、开启存储加密并限制备份访问。（对外 API Key 与节点 TOTP 凭据另有保护，见下文。）</div>
 <div class="danger"><strong>禁止把真实凭据用于演示截图</strong>渠道详情、API Key、请求头、CDP/Mail token、节点安装命令与 env.ini 一律不得出现在对外图片中。</div>
 
 <h2 id="keys">2. API Key 权限与生命周期</h2>

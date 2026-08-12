@@ -96,6 +96,14 @@ class RequestPayloadWriter:
             self._drop_oldest()
         self._wake.set()
 
+    def status(self) -> dict[str, int | float | bool]:
+        return {
+            **self._metrics,
+            "accepting": self._accepting,
+            "worker_running": bool(self._task and not self._task.done()),
+            "queued_events": len(self._events),
+        }
+
     def _drop_oldest(self) -> None:
         if not self._events:
             return
@@ -171,15 +179,19 @@ class RequestPayloadWriter:
         await self._client.insert_events(events)
 
     def _sanitize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        sanitized = {}
-        for key, value in payload.items():
-            if key in _SENSITIVE_KEYS:
-                sanitized[key] = "***"
-            elif isinstance(value, dict):
-                sanitized[key] = self._sanitize_dict(value)
-            else:
-                sanitized[key] = value
-        return sanitized
+        return {key: self._sanitize_value(key, value) for key, value in payload.items()}
+
+    def _sanitize_value(self, key: str, value: Any) -> Any:
+        if "authorization" in key.lower():
+            from security import sanitize_header_value
+            return sanitize_header_value(key, value)
+        if key.lower() in _SENSITIVE_KEYS:
+            return "***"
+        if isinstance(value, dict):
+            return {k: self._sanitize_value(k, v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._sanitize_value(key, item) for item in value]
+        return value
 
     def _sanitize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
         from security import sanitize_header_value

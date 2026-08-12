@@ -603,9 +603,25 @@ class UpdateConversationRequest(BaseModel):
     llm_model_id: int | None = None
 
 
+class TerminalContext(BaseModel):
+    """Per-turn terminal snapshot from the node terminal page.
+
+    ``cwd`` is the directory the operator is currently looking at — it is also
+    the working directory agent commands run in, so the model never picks it.
+    ``terminal_id`` binds this turn to the PTY the browser is attached to, so an
+    approved command runs in the terminal the operator can actually see.
+    ``recent_lines`` is a tail of the xterm scrollback. All are transient
+    context for this turn only — never persisted into the system_prompt.
+    """
+    cwd: str = ""
+    terminal_id: str = ""
+    recent_lines: list[str] = Field(default_factory=list)
+
+
 class SendMessageRequest(BaseModel):
     content: str = Field(..., min_length=1)
     max_turns: int | None = Field(default=None, ge=1)
+    terminal_context: TerminalContext | None = None
 
 
 class CreateScheduledTaskRequest(BaseModel):
@@ -658,6 +674,8 @@ async def create_conversation(request: CreateConversationRequest, caller: str | 
             raise HTTPException(status_code=404, detail="agent not found")
 
     if request.node_id:
+        if not await _caller_authorized_for_node(caller, request.node_id):
+            raise HTTPException(status_code=403, detail="无权操作该节点")
         agent_row = await PostgresClient.get_agent(request.agent_id) if request.agent_id else None
         if not agent_row or not agent_row.get("enabled", True):
             raise HTTPException(status_code=400, detail="所选 Agent 不可用")
@@ -673,12 +691,18 @@ async def create_conversation(request: CreateConversationRequest, caller: str | 
             model = model or agent.get("main_model") or ""
             title = title or agent.get("display_name") or agent.get("name") or "新对话"
 
-    if request.node_id and not system_prompt:
-        system_prompt = (
-            "你是当前节点的管理员操作助手。目标节点由服务端绑定，不要要求用户重复提供节点 ID。"
+    if request.node_id:
+        # 节点提示追加到 Agent 系统提示之后（而非仅空提示时注入），让配置了
+        # 自定义提示的 Agent 也能感知节点绑定、使用 node_shell_exec、且不得绕过
+        # confirmation_required 审批。提示一次性写进对话 system_prompt，后续轮次
+        # 复用，避免每轮重复追加。
+        node_prompt = (
+            "\n\n[节点操作上下文] 目标节点由服务端绑定，不要要求用户重复提供节点 ID。"
             "需要读取或修改节点宿主机时，使用 node_shell_exec 工具；没有工具结果时不要声称操作成功。"
-            "如果工具返回 confirmation_required，明确告诉管理员需要确认，不要尝试绕过确认。"
+            "如果工具返回 confirmation_required 或 denied，明确告诉管理员需要确认或已被拒绝，"
+            "不要尝试改写命令绕过确认。"
         )
+        system_prompt = (system_prompt or "") + node_prompt
 
     conv = await conversation_store.create_conversation(
         title=title,
@@ -747,6 +771,9 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
     conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
         raise HTTPException(status_code=404, detail="conversation not found")
+    node_id = ((conv.get("chat_settings") or {}).get("node_id") or "").strip()
+    if node_id and not await _caller_authorized_for_node(caller, node_id):
+        raise HTTPException(status_code=403, detail="无权操作该节点")
 
     # 检查是否已有运行中的任务
     existing = _CONV_TASKS.get(conv_id)
@@ -828,13 +855,54 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
                     entry["tool_results"] = msg["tool_results"]
                 initial_messages.append(entry)
 
+            # 终端上下文作为本轮 system 上下文注入（不污染持久 system_prompt）：
+            # 让 AI 感知管理员当前所在目录与最近终端输出，回答更贴合现场。仅本轮生效，
+            # 不写入消息表，刷新或下一轮不带 terminal_context 时自然消失。
+            tc = request.terminal_context
+            if tc and (tc.cwd or tc.recent_lines):
+                ctx_lines = ["[当前终端上下文]"]
+                if tc.cwd:
+                    ctx_lines.append(f"当前目录：{tc.cwd}")
+                if tc.recent_lines:
+                    shown = tc.recent_lines[-20:]
+                    ctx_lines.append("最近终端输出：")
+                    ctx_lines.extend(shown)
+                initial_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
+
             # run_as_caller=caller：网关 key 权限按当前发起用户校验（无权 → 发送失败），
             # 而非按 Agent owner。平台 Agent 对所有用户可见但各自用自己的身份跑。
             agent = GenericAgent(agent_id=agent_id, tools=_build_tool_registry(), run_as_caller=caller)
             node_id = ((conv.get("chat_settings") or {}).get("node_id") or "").strip()
+            node_shell_batch = None
             if node_id:
                 from monkeycode_compat.node_client.tools import register_node_shell_exec
-                register_node_shell_exec(agent._tools, node_id, caller, conv_id)
+
+                # 终端绑定：命令注入浏览器当前连着的那个 PTY，工作目录用页面正在看的
+                # 目录（模型不自己选 cwd）。没有 terminal_id 时工具直接报错，不退回
+                # 独立 host_exec —— 否则用户看不到命令与输出，违背「像用户输入一样」。
+                tctx = request.terminal_context
+                shell_flavor = await _node_shell_flavor(node_id)
+                # Persistent authorization is owned by this execution node and is
+                # shared by every caller. A lookup failure is fail-closed: use no
+                # allow-list and keep the normal one-time confirmation flow.
+                auto_allow_keys: set[str] | None = None
+                try:
+                    from monkeycode_compat.shell_approval_service import list_node_auto_allow_keys
+
+                    auto_allow_keys = await list_node_auto_allow_keys(node_id, shell_flavor)
+                except Exception:  # noqa: BLE001 — policy must never break sending
+                    auto_allow_keys = None
+                node_shell_batch = register_node_shell_exec(
+                    agent._tools,
+                    node_id,
+                    caller,
+                    conv_id,
+                    emit=on_event,
+                    terminal_id=(tctx.terminal_id if tctx else "") or "",
+                    cwd=(tctx.cwd if tctx else "") or "",
+                    shell_flavor=shell_flavor,
+                    auto_allow_keys=auto_allow_keys,
+                )
             # 注入事件出口：子 agent spawn 时把 subagent_* 事件透传回主对话 SSE 流。
             agent.set_event_sink(on_event)
             config = await agent._ensure_config()
@@ -844,6 +912,8 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
             conv_model = conv.get("model")
             if conv_model and conv_model != getattr(llm, "model", None):
                 llm = llm.fork(model=conv_model)
+            # 本轮实际生效的模型，随 assistant 消息落库供历史回放标注
+            effective_model = getattr(llm, "model", "") or ""
             tools = await agent._ensure_tools()
             handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns or agent_max_turns)
 
@@ -857,6 +927,7 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
                 max_turns=request.max_turns or config.max_turns,
                 on_event=on_event,
                 initial_messages=initial_messages if initial_messages else None,
+                on_tool_batch=node_shell_batch.prepare if node_shell_batch else None,
             ):
                 final_content = item.get("data", final_content)
 
@@ -867,6 +938,7 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
                 tool_calls=collected_tool_calls or None,
                 tool_results=collected_tool_results or None,
                 status="done",
+                model=effective_model,
             )
             await queue.put({"type": "end"})
         except asyncio.CancelledError:
@@ -892,6 +964,119 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
             _CONV_TASKS.pop(conv_id, None)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=_stream_headers())
+
+
+# ── 节点命令审批 ────────────────────────────────────────────────────────
+# node_shell_exec 命中需确认命令时，工具在 approval_registry 上挂起 future；
+# 这两个端点让管理员批准/拒绝，并支持断线重连后查 pending。
+
+
+async def _caller_authorized_for_node(caller: str | None, node_id: str) -> bool:
+    """管理员（caller=None）可用任意节点；用户模式必须持有该节点绑定。"""
+    if not node_id:
+        return False
+    if caller is None:
+        return True  # 管理员
+    try:
+        from monkeycode_compat.nodes_service import nodes_service
+        binding = await nodes_service.user_can_use_node(str(caller), node_id)
+        return binding is not None
+    except Exception:  # noqa: BLE001 — 授权失败按拒绝处理
+        return False
+
+
+async def _node_shell_flavor(node_id: str) -> str:
+    """Derive the terminal shell from trusted node telemetry, failing closed."""
+    try:
+        from monkeycode_compat.node_client.client import get_local_node_client
+        from monkeycode_compat.shell_approval_service import infer_node_shell_flavor
+
+        rows = await get_local_node_client().list_nodes()
+        node = next((row for row in rows if row.get("node_id") == node_id), None)
+        return infer_node_shell_flavor(node)
+    except Exception:  # noqa: BLE001 — unknown shell must use the conservative policy
+        return "unknown"
+
+
+async def _node_available_for_host_exec(node_id: str) -> bool:
+    """Re-check approval, liveness and terminal capability before approval.
+
+    Agent commands now run inside the browser-attached PTY, so the relevant
+    capability is ``terminal`` (interactive shell), not ``host_exec``.
+    """
+    try:
+        from monkeycode_compat.node_client.client import get_local_node_client
+
+        rows = await get_local_node_client().list_nodes()
+        node = next((row for row in rows if row.get("node_id") == node_id), None)
+        if not node or node.get("status") != "approved" or not node.get("online"):
+            return False
+        return str((node.get("capabilities") or {}).get("terminal", "")).lower() == "true"
+    except Exception:  # noqa: BLE001 — control-plane failure must fail closed
+        return False
+
+
+class ApprovalRequest(BaseModel):
+    result: str  # "allow" | "deny"
+    command_hash: str = ""
+
+
+@router.post("/conversations/{conv_id}/approvals/{confirmation_id}")
+async def resolve_approval(
+    conv_id: str,
+    confirmation_id: str,
+    body: ApprovalRequest,
+    caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    _require_ch()
+    from monkeycode_compat.node_client.approvals import approval_registry
+
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+
+    action = approval_registry.get(confirmation_id)
+    if action is None or action.conversation_id != conv_id:
+        raise HTTPException(status_code=404, detail="confirmation not found")
+    if action.resolved is not None:
+        raise HTTPException(status_code=409, detail=f"confirmation already {action.resolved}")
+
+    # Re-validate the caller is still authorized for this node (a binding may
+    # have been revoked since the conversation started) and that the command the
+    # admin is approving is the one that produced the prompt (hash match).
+    if not await _caller_authorized_for_node(caller, action.node_id):
+        raise HTTPException(status_code=403, detail="无权操作该节点")
+    if not await _node_available_for_host_exec(action.node_id):
+        raise HTTPException(status_code=409, detail="节点已离线、未批准或不支持宿主机命令")
+    if not body.command_hash or body.command_hash != action.command_hash:
+        raise HTTPException(status_code=409, detail="command hash mismatch")
+
+    result = (body.result or "").strip().lower()
+    if result not in {"allow", "deny"}:
+        raise HTTPException(status_code=400, detail="result must be allow or deny")
+
+    resolved = approval_registry.resolve(confirmation_id, result)
+    if resolved is None:
+        # Lost a race with a concurrent resolve / timeout between the get() and
+        # resolve() above.
+        raise HTTPException(status_code=409, detail="confirmation already resolved")
+    return {"ok": True, "confirmation_id": confirmation_id, "result": result}
+
+
+@router.get("/conversations/{conv_id}/approvals")
+async def list_approvals(
+    conv_id: str, caller: str | None = Depends(get_agent_caller)
+) -> dict:
+    """Pending confirmations for a conversation (reconnect recovery)."""
+    _require_ch()
+    from monkeycode_compat.node_client.approvals import approval_registry
+
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    approval_registry.reap_expired()
+    pending = [a.to_dict() for a in approval_registry.list_pending(conv_id)]
+    return {"approvals": pending}
 
 
 @router.post("/conversations/{conv_id}/abort")
@@ -930,6 +1115,7 @@ class AppendChatMessageRequest(BaseModel):
     status: str = "done"
     error: str | None = None
     media: list | None = None
+    model: str = ""
 
 
 async def _get_chat_conversation_or_404(conv_id: str, caller: str | None) -> dict:
@@ -995,7 +1181,7 @@ async def append_chat_message(conv_id: str, request: AppendChatMessageRequest, c
     conv = await _get_chat_conversation_or_404(conv_id, caller)
     msg = await conversation_store.add_message(
         conv_id, request.role, request.content, status=request.status, error=request.error,
-        media=request.media,
+        media=request.media, model=request.model,
     )
     await conversation_store.touch_conversation(conv_id)
     # 首条用户消息自动取标题
@@ -1542,4 +1728,3 @@ async def autonomous_status(agent_id: int) -> dict:
     from agent.guardian import Guardian
     guardian = Guardian(agent_id=agent_id)
     return await guardian.get_autonomous_status()
-

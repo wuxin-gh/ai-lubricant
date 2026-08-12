@@ -205,10 +205,60 @@ def test_request_log_insert_params_includes_key_lineage_snapshot():
         }
     )
 
-    assert params[14] == 3
-    assert params[15] == "editor-key"
-    assert params[16] == 41
-    assert params[17] == 7
+    # editor_id=12, editor_session_id=13, task_id=14, api_key_version=15,
+    # api_key_name_snapshot=16, api_key_id=17, api_key_parent_id=18.
+    assert params[14] is None  # task_id not provided in this row
+    assert params[15] == 3
+    assert params[16] == "editor-key"
+    assert params[17] == 41
+    assert params[18] == 7
+
+
+def test_request_log_insert_params_writes_task_id_snapshot():
+    from db import PostgresClient
+
+    params = PostgresClient._request_log_insert_params(
+        {
+            "request_id": "req-2",
+            "attempt_key": "attempt-2",
+            "task_id": "00000000-0000-0000-0000-000000000abc",
+            "editor_id": "ed_1",
+            "editor_session_id": "es_1",
+            "success": True,
+        }
+    )
+
+    assert params[12] == "ed_1"
+    assert params[13] == "es_1"
+    assert params[14] == "00000000-0000-0000-0000-000000000abc"
+
+
+def test_channel_attempt_log_preserves_task_id_snapshot():
+    log = main._build_channel_attempt_log(
+        request_id="req-3",
+        route_info={
+            "provider": "codex",
+            "account": "account-1",
+            "attempt_key": "attempt-3",
+            "attempt_no": 1,
+            "task_id": "00000000-0000-0000-0000-000000000abc",
+        },
+        model="gpt-test",
+        messages=[],
+        stream=False,
+        api_key="sk-test",
+        api_key_name="task-key",
+        request_headers={},
+        start_time=0,
+        duration_ms=1,
+        success=True,
+        status="ok",
+        response_body={},
+        error="",
+    )
+
+    assert log["task_id"] == "00000000-0000-0000-0000-000000000abc"
+
 
 
 @pytest.mark.asyncio
@@ -327,5 +377,7 @@ async def test_switch_editor_session_model_pushes_llm_then_persists(monkeypatch)
             "protocol": "responses",
         },
     )
-    assert calls[1] == ("restart", "node-session-1", None)
-    assert calls[2] == ("persist", "es_active", "new-model")
+    # No restart: the model change is a pure disk write that takes effect on the
+    # next turn (the node stamps the new model onto the next human_message frame).
+    assert calls[1] == ("persist", "es_active", "new-model")
+    assert not any(call[0] == "restart" for call in calls)

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any
 
 
 @dataclass(slots=True)
@@ -85,27 +84,36 @@ def apply_model_defaults(kwargs: dict, defaults: dict | None) -> dict:
     return kwargs
 
 
-def effective_max_tokens(
-    route_info: dict,
-    requested_max_tokens: Any,
-    default_max_tokens: int,
-) -> int:
-    """计算本次 attempt 生效的 max_tokens。语义对齐旧 _effective_route_max_tokens：
+# extra_config 中已被其它机制消费、不应作为出站请求字段覆盖的保留键。
+# - client_preset: 由 providers/custom.py 链路消费（渠道级客户端模板）
+# - enable_1m_context: 由 rate_limiter.py route_info 消费（1M 上下文开关）
+# - output_modalities / modalities: 由 _route_supports_operation 消费（媒体操作筛选）
+_EXTRA_CONFIG_RESERVED_KEYS = frozenset({
+    "client_preset",
+    "enable_1m_context",
+    "output_modalities",
+    "modalities",
+})
 
-    - 渠道路由配了 max_tokens → 用它（覆盖）
-    - 否则客户端显式带了 max_tokens → 返回 0（表示不改写，用客户端的）
-    - 否则用全局默认
+
+def apply_extra_config_overrides(kwargs: dict, extra_config: dict | None) -> dict:
+    """用 extra_config 顶层字段强制覆盖出站请求 kwargs。
+
+    与 ``apply_model_defaults`` 语义相反：defaults 只填 None key（客户端显式值优先），
+    extra_config 是渠道管理员显式覆盖——强制改写出站字段，无论客户端是否带值。
+
+    跳过：None 值、下划线开头的内部键、已被其它机制消费的保留键（见
+    ``_EXTRA_CONFIG_RESERVED_KEYS``）。原地修改并返回同一 dict。
+
+    典型用法（extra_config JSON）：
+        {"max_tokens": 8192}                              # 钳制/覆盖出站 max_tokens
+        {"reasoning_effort": "high"}                      # openai 强制 thinking
+        {"thinking": {"type": "enabled", "budget_tokens": 4096}}  # anthropic 强制 thinking
     """
-    try:
-        route_max = int(route_info.get("max_tokens") or 0)
-    except (TypeError, ValueError):
-        route_max = 0
-    if route_max > 0:
-        return route_max
-    try:
-        requested = int(requested_max_tokens or 0)
-    except (TypeError, ValueError):
-        requested = 0
-    if requested > 0:
-        return 0
-    return default_max_tokens
+    if not isinstance(extra_config, dict) or not extra_config:
+        return kwargs
+    for key, value in extra_config.items():
+        if value is None or str(key).startswith("_") or key in _EXTRA_CONFIG_RESERVED_KEYS:
+            continue
+        kwargs[key] = value
+    return kwargs

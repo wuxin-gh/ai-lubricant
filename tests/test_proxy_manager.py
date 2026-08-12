@@ -13,6 +13,7 @@ from providers.proxy_manager import (
     ProxyManager,
     RequestInstance,
 )
+from providers.base import BaseProvider
 
 
 def _make_proxy_config(mode="network", **overrides):
@@ -659,4 +660,193 @@ async def test_request_records_proxy_decision(manager):
     assert info["target_host"] == "api.example.com"
     # 密码脱敏（_make_proxy_config 的 proxy_url 含 user:pass）
     assert info["proxy_url"] == "http://user:***@proxy-host:7890"
+
+
+# ─── facade 动态 proxy_config_id（账号换绑代理立即生效） ────────────────────────
+# 回归：facade 曾在 __init__ 里把 proxy_config_id 冻结成字符串快照，而 provider
+# 长期缓存 facade（BaseProvider._get_session）。账号从直连换绑代理后，热更新只改了
+# provider.proxy_config_id，facade 仍用旧空串 -> ProxyManager 隐式直连 ->
+# 「改了代理不生效，请求日志显示直连」。现改为 callable 每次出站实时求值。
+
+def _dual_proxy_manager():
+    """一个同时装了 direct 与 url_prefix 两条配置的 manager。"""
+    mgr = ProxyManager()
+    mgr.update_proxy_config(_make_proxy_config(mode="direct", id="proxy-direct"))
+    mgr.update_proxy_config(_make_proxy_config(
+        mode="url_prefix", id="proxy-prefix", url_prefix="https://prefix.example.com",
+    ))
+    return mgr
+
+
+@pytest.mark.asyncio
+async def test_facade_callable_proxy_config_id_reflects_rebinding():
+    """同一个 facade 实例：callable 返回值从 "" 改成代理 id 后，下一次请求即按新 id 路由。
+
+    这条直接锁住本次 bug——旧实现（字符串快照）会恒为 direct。
+    """
+    from providers.proxy_manager import reset_outbound_proxy, take_outbound_proxy
+
+    mgr = _dual_proxy_manager()
+    bound = {"id": ""}  # 模拟 provider.proxy_config_id，初始为直连
+    session = mgr.session(account_id="acc-1", proxy_config_id=lambda: bound["id"])
+
+    with patch.object(RequestInstance, "_request_via_session", new_callable=AsyncMock) as mock_req:
+        mock_req.return_value = _fake_response()
+
+        reset_outbound_proxy()
+        r1 = await session.get("https://api.example.com/v1/chat")
+        await r1.__aexit__(None, None, None)
+        assert take_outbound_proxy()["mode"] == "direct"
+
+        # 账号换绑前缀代理（等价于 _apply_account_update_in_place 改 provider.proxy_config_id）
+        bound["id"] = "proxy-prefix"
+
+        mock_req.return_value = _fake_response()
+        reset_outbound_proxy()
+        r2 = await session.get("https://api.example.com/v1/chat")
+        await r2.__aexit__(None, None, None)
+        info = take_outbound_proxy()
+        assert info["mode"] == "url_prefix"
+        assert info["proxy_config_id"] == "proxy-prefix"
+        assert info["url_prefix"] == "https://prefix.example.com"
+
+    await mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_facade_callable_unbinding_falls_back_to_direct():
+    """反向：从代理 id 改回 "" （解绑代理）后，下一次请求回到直连。"""
+    from providers.proxy_manager import reset_outbound_proxy, take_outbound_proxy
+
+    mgr = _dual_proxy_manager()
+    bound = {"id": "proxy-prefix"}
+    session = mgr.session(account_id="acc-1", proxy_config_id=lambda: bound["id"])
+
+    with patch.object(RequestInstance, "_request_via_session", new_callable=AsyncMock) as mock_req:
+        mock_req.return_value = _fake_response()
+
+        reset_outbound_proxy()
+        r1 = await session.get("https://api.example.com/v1/chat")
+        await r1.__aexit__(None, None, None)
+        assert take_outbound_proxy()["mode"] == "url_prefix"
+
+        bound["id"] = ""  # 解绑
+
+        mock_req.return_value = _fake_response()
+        reset_outbound_proxy()
+        r2 = await session.get("https://api.example.com/v1/chat")
+        await r2.__aexit__(None, None, None)
+        info = take_outbound_proxy()
+        assert info["mode"] == "direct"
+        assert info["proxy_config_id"] == ""
+
+    await mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_facade_callable_raising_falls_back_to_direct():
+    """解析器抛异常时回退隐式直连，绝不因路由解析失败阻断出站。"""
+    from providers.proxy_manager import reset_outbound_proxy, take_outbound_proxy
+
+    mgr = _dual_proxy_manager()
+
+    def _boom() -> str:
+        raise RuntimeError("resolver exploded")
+
+    session = mgr.session(account_id="acc-1", proxy_config_id=_boom)
+
+    with patch.object(RequestInstance, "_request_via_session", new_callable=AsyncMock) as mock_req:
+        mock_req.return_value = _fake_response()
+        reset_outbound_proxy()
+        r = await session.get("https://api.example.com/v1/chat")
+        await r.__aexit__(None, None, None)
+
+    info = take_outbound_proxy()
+    assert info["mode"] == "direct"
+    assert info["proxy_config_id"] == ""
+
+    await mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_base_provider_session_follows_rebinding(monkeypatch):
+    """provider 层端到端：改 provider.proxy_config_id 后，缓存的 _session 也按新值路由
+    （不需要任何入口手动清 provider._session）。"""
+    import providers.proxy_manager as pm
+    from providers.proxy_manager import reset_outbound_proxy, take_outbound_proxy
+
+    mgr = _dual_proxy_manager()
+    monkeypatch.setattr(pm, "_shared_manager", mgr)
+
+    class _FakeProvider:
+        PROVIDER_NAME = "fake"
+        proxy_account_key = "fake:u1"
+        _make_session = BaseProvider._make_session
+        _get_session = BaseProvider._get_session
+        _stream_client_timeout = BaseProvider._stream_client_timeout
+        _stream_request_timeout = BaseProvider._stream_request_timeout
+
+        def __init__(self):
+            self.proxy_config_id = ""
+            self.timeout_seconds = 0
+            self._session = None
+
+    provider = _FakeProvider()
+
+    with patch.object(RequestInstance, "_request_via_session", new_callable=AsyncMock) as mock_req:
+        mock_req.return_value = _fake_response()
+
+        session = provider._get_session()
+        reset_outbound_proxy()
+        r1 = await session.get("https://api.example.com/v1/chat")
+        await r1.__aexit__(None, None, None)
+        assert take_outbound_proxy()["mode"] == "direct"
+
+        # 账号换绑：只改 provider 字段，不碰 provider._session
+        provider.proxy_config_id = "proxy-prefix"
+        assert provider._get_session() is session  # 仍是同一个缓存 facade
+
+        mock_req.return_value = _fake_response()
+        reset_outbound_proxy()
+        r2 = await session.get("https://api.example.com/v1/chat")
+        await r2.__aexit__(None, None, None)
+        assert take_outbound_proxy()["proxy_config_id"] == "proxy-prefix"
+
+    await mgr.close_all()
+
+
+# ─── sync_proxy_manager_configs：全量收敛 + 剪掉已删条目 ───────────────────────
+
+@pytest.mark.asyncio
+async def test_sync_proxy_manager_configs_prunes_deleted(monkeypatch):
+    """全量列表里没有的旧 id 要从 _proxy_configs 剪掉，并关掉其残留实例，
+    否则「删了代理但出站仍走旧代理」。"""
+    import providers.proxy_manager as pm
+    from proxy_utils import sync_proxy_manager_configs
+
+    mgr = ProxyManager()
+    monkeypatch.setattr(pm, "_shared_manager", mgr)
+
+    proxies = [
+        {"id": "px-keep", "name": "keep", "mode": "direct", "url": ""},
+        {"id": "px-drop", "name": "drop", "mode": "url_prefix", "url": "https://drop.example.com"},
+    ]
+    await sync_proxy_manager_configs(proxies)
+    assert set(mgr._proxy_configs) == {"px-keep", "px-drop"}
+    assert mgr._proxy_configs["px-drop"]["url_prefix"] == "https://drop.example.com"
+
+    # 让 px-drop 上有一个活着的实例，验证剪掉时会被标记关闭
+    with patch.object(RequestInstance, "_request_via_session", new_callable=AsyncMock) as mock_req:
+        mock_req.return_value = _fake_response()
+        r = await mgr.request(url="https://api.example.com/v1/chat", proxy_config_id="px-drop")
+        await r.__aexit__(None, None, None)
+    dropped_instance = next(inst for key, inst in mgr._instances.items() if key[1] == "px-drop")
+
+    # 全量 PUT 删掉 px-drop
+    await sync_proxy_manager_configs([proxies[0]])
+    assert set(mgr._proxy_configs) == {"px-keep"}
+    assert dropped_instance._closing is True
+    assert not [key for key in mgr._instances if key[1] == "px-drop"]
+
+    await mgr.close_all()
 

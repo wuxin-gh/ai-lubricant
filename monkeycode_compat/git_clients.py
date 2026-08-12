@@ -38,7 +38,7 @@ _PER_PAGE = 100
 _HTTP_TIMEOUT = 30
 
 # File-entry mode codes, matching the frontend FileMode enum
-# (web/user-frontend/src/components/console/project/files.tsx). The tree UI keys
+# (user-frontend/src/components/console/project/files.tsx). The tree UI keys
 # folder/file/symlink/submodule rendering off these numbers.
 _MODE_UNKNOWN = 0
 _MODE_REGULAR = 1
@@ -163,6 +163,36 @@ async def _post_json(
                     return {}
     except aiohttp.ClientError as exc:  # network/DNS/TLS failures
         raise GitClientError(f"POST {url} failed: {exc}") from exc
+
+
+async def _put_json(
+    url: str, *, headers: dict[str, str], json_body: dict[str, Any] | None = None
+) -> Any:
+    """PUT a JSON body and return the parsed JSON response.
+
+    Used by the marketplace module for GitHub Contents API writes (create/update
+    file with ``sha``). Mirrors :func:`_post_json`: non-2xx raises
+    :class:`GitClientError` with upstream's body prefix; the token in ``headers``
+    is never included in the raised message.
+    """
+    timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.put(url, headers=headers, json=json_body) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    detail = text[:300]
+                    raise GitClientError(
+                        f"PUT {url} returned HTTP {resp.status}: {detail}"
+                    )
+                if not text:
+                    return {}
+                try:
+                    return await resp.json(content_type=None)
+                except Exception:
+                    return {}
+    except aiohttp.ClientError as exc:  # network/DNS/TLS failures
+        raise GitClientError(f"PUT {url} failed: {exc}") from exc
 
 
 # ── GitHub ──────────────────────────────────────────────────────────────────
@@ -1433,3 +1463,482 @@ async def fetch_blob(
     if fn is None or not full_name or not path:
         return None
     return await fn(full_name, opts, path, ref)
+
+
+# ── Webhook management ───────────────────────────────────────────────────────
+#
+# Register/list/update/delete repository webhooks on the supported platforms so
+# the platform can later call us back (e.g. for automatic review). The caller
+# supplies the callback URL and a verification secret; these functions never
+# store anything — persistence is the service layer's job. Tokens are taken from
+# ``RepositoryOptions`` and used only to authorize the upstream call.
+
+@dataclass
+class Webhook:
+    """Unified view of a platform-side repository webhook."""
+
+    hook_id: str
+    url: str
+    events: list[str]
+    active: bool
+    raw: dict = None  # full platform response, for debugging/diagnostics
+
+    def to_dict(self) -> dict:
+        return {
+            "hook_id": self.hook_id,
+            "url": self.url,
+            "events": list(self.events),
+            "active": self.active,
+        }
+
+
+async def _patch_json(
+    url: str, *, headers: dict[str, str], json_body: dict[str, Any] | None = None
+) -> Any:
+    """PATCH a JSON body; mirrors :func:`_post_json` (no token in errors)."""
+    timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.patch(url, headers=headers, json=json_body) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    raise GitClientError(
+                        f"PATCH {url} returned HTTP {resp.status}: {text[:300]}"
+                    )
+                if not text:
+                    return {}
+                try:
+                    return await resp.json(content_type=None)
+                except Exception:
+                    return {}
+    except aiohttp.ClientError as exc:
+        raise GitClientError(f"PATCH {url} failed: {exc}") from exc
+
+
+async def _delete_json(
+    url: str, *, headers: dict[str, str], params: dict[str, Any] | None = None
+) -> int:
+    """DELETE a resource; returns the HTTP status (204/200 on success).
+
+    Raises :class:`GitClientError` on transport failure; a 404 is surfaced as a
+    normal status (caller treats 404 as "already deleted") rather than raised.
+    """
+    timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.delete(url, headers=headers, params=params) as resp:
+                if resp.status >= 400 and resp.status != 404:
+                    text = await resp.text()
+                    raise GitClientError(
+                        f"DELETE {url} returned HTTP {resp.status}: {text[:300]}"
+                    )
+                return resp.status
+    except aiohttp.ClientError as exc:
+        raise GitClientError(f"DELETE {url} failed: {exc}") from exc
+
+
+# ── GitHub webhooks ──────────────────────────────────────────────────────────
+def _github_hook_url(full_name: str) -> str:
+    return f"https://api.github.com/repos/{full_name}/hooks"
+
+
+def _github_hook_from_raw(raw: dict) -> Webhook:
+    config = raw.get("config") if isinstance(raw, dict) else None
+    url = (config or {}).get("url") or ""
+    return Webhook(
+        hook_id=str(raw.get("id") or ""),
+        url=url,
+        events=list(raw.get("events") or []),
+        active=bool(raw.get("active")),
+        raw=raw if isinstance(raw, dict) else {},
+    )
+
+
+async def _github_list_webhooks(full_name: str, opts: RepositoryOptions) -> list[Webhook]:
+    body, _ = await _get_json(
+        _github_hook_url(full_name),
+        headers=_github_headers(opts.token),
+        params={"per_page": _PER_PAGE},
+    )
+    rows = body if isinstance(body, list) else []
+    return [_github_hook_from_raw(r) for r in rows if isinstance(r, dict)]
+
+
+async def _github_create_webhook(
+    full_name: str, opts: RepositoryOptions, *, url: str, secret: str, events: list[str], active: bool
+) -> Webhook:
+    body = await _post_json(
+        _github_hook_url(full_name),
+        headers=_github_headers(opts.token),
+        json_body={
+            "name": "web",
+            "active": active,
+            "events": events or ["push"],
+            "config": {
+                "url": url,
+                "content_type": "json",
+                "secret": secret,
+                "insecure_ssl": "0",
+            },
+        },
+    )
+    return _github_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _github_update_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str, url: str, secret: str | None, events: list[str], active: bool
+) -> Webhook:
+    config: dict[str, Any] = {"url": url, "content_type": "json", "insecure_ssl": "0"}
+    if secret:
+        config["secret"] = secret
+    body = await _patch_json(
+        f"{_github_hook_url(full_name)}/{_urlquote(hook_id, safe='')}",
+        headers=_github_headers(opts.token),
+        json_body={"active": active, "events": events or ["push"], "config": config},
+    )
+    return _github_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _github_delete_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str
+) -> int:
+    return await _delete_json(
+        f"{_github_hook_url(full_name)}/{_urlquote(hook_id, safe='')}",
+        headers=_github_headers(opts.token),
+    )
+
+
+# ── GitLab webhooks ──────────────────────────────────────────────────────────
+def _gitlab_project_path(full_name: str) -> str:
+    return _urlquote(full_name, safe="")
+
+
+def _gitlab_hook_url(full_name: str, base_url: str) -> str:
+    scheme, host = _normalize_base(base_url, "gitlab.com")
+    return f"{scheme}://{host}/api/v4/projects/{_gitlab_project_path(full_name)}/hooks"
+
+
+def _gitlab_hook_from_raw(raw: dict) -> Webhook:
+    events: list[str] = []
+    if isinstance(raw, dict):
+        if raw.get("push_events"):
+            events.append("push")
+        if raw.get("merge_requests_events"):
+            events.append("merge_request")
+        if raw.get("issues_events"):
+            events.append("issue")
+    return Webhook(
+        hook_id=str(raw.get("id") or ""),
+        url=(raw.get("url") or "") if isinstance(raw, dict) else "",
+        events=events,
+        active=bool(raw.get("active", True)) if isinstance(raw, dict) else False,
+        raw=raw if isinstance(raw, dict) else {},
+    )
+
+
+def _gitlab_events_to_flags(events: list[str]) -> dict[str, Any]:
+    return {
+        "push_events": "push" in events,
+        "merge_requests_events": "merge_request" in events,
+        "issues_events": "issue" in events,
+    }
+
+
+async def _gitlab_list_webhooks(full_name: str, opts: RepositoryOptions) -> list[Webhook]:
+    body, _ = await _get_json(
+        _gitlab_hook_url(full_name, opts.base_url),
+        headers=_gitlab_headers(opts.token, opts.is_oauth),
+        params={"per_page": _PER_PAGE},
+    )
+    rows = body if isinstance(body, list) else []
+    return [_gitlab_hook_from_raw(r) for r in rows if isinstance(r, dict)]
+
+
+async def _gitlab_create_webhook(
+    full_name: str, opts: RepositoryOptions, *, url: str, secret: str, events: list[str], active: bool
+) -> Webhook:
+    body = await _post_json(
+        _gitlab_hook_url(full_name, opts.base_url),
+        headers=_gitlab_headers(opts.token, opts.is_oauth),
+        json_body={
+            "url": url,
+            "token": secret,
+            "enable_ssl_verification": True,
+            "active": active,
+            **_gitlab_events_to_flags(events or ["push"]),
+        },
+    )
+    return _gitlab_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitlab_update_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str, url: str, secret: str | None, events: list[str], active: bool
+) -> Webhook:
+    payload: dict[str, Any] = {
+        "url": url,
+        "enable_ssl_verification": True,
+        "active": active,
+        **_gitlab_events_to_flags(events or ["push"]),
+    }
+    if secret:
+        payload["token"] = secret
+    body = await _post_json(  # GitLab uses PUT to update a project hook
+        f"{_gitlab_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers=_gitlab_headers(opts.token, opts.is_oauth),
+        json_body=payload,
+    )
+    return _gitlab_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitlab_delete_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str
+) -> int:
+    return await _delete_json(
+        f"{_gitlab_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers=_gitlab_headers(opts.token, opts.is_oauth),
+    )
+
+
+# ── Gitea webhooks ──────────────────────────────────────────────────────────
+def _gitea_hook_url(full_name: str, base_url: str) -> str:
+    return f"{_gitea_base(base_url)}/api/v1/repos/{full_name}/hooks"
+
+
+def _gitea_hook_from_raw(raw: dict) -> Webhook:
+    config = raw.get("config") if isinstance(raw, dict) else None
+    url = (config or {}).get("url") or ""
+    return Webhook(
+        hook_id=str(raw.get("id") or ""),
+        url=url,
+        events=list(raw.get("events") or []),
+        active=bool(raw.get("active")),
+        raw=raw if isinstance(raw, dict) else {},
+    )
+
+
+async def _gitea_list_webhooks(full_name: str, opts: RepositoryOptions) -> list[Webhook]:
+    body, _ = await _get_json(
+        _gitea_hook_url(full_name, opts.base_url),
+        headers={"Accept": "application/json", "Authorization": f"token {opts.token}"},
+        params={"limit": _PER_PAGE, "page": 1},
+    )
+    rows = body if isinstance(body, list) else []
+    return [_gitea_hook_from_raw(r) for r in rows if isinstance(r, dict)]
+
+
+async def _gitea_create_webhook(
+    full_name: str, opts: RepositoryOptions, *, url: str, secret: str, events: list[str], active: bool
+) -> Webhook:
+    body = await _post_json(
+        _gitea_hook_url(full_name, opts.base_url),
+        headers={"Accept": "application/json", "Authorization": f"token {opts.token}"},
+        json_body={
+            "type": "gitea",
+            "active": active,
+            "events": events or ["push"],
+            "config": {"url": url, "content_type": "json", "secret": secret},
+        },
+    )
+    return _gitea_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitea_update_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str, url: str, secret: str | None, events: list[str], active: bool
+) -> Webhook:
+    config: dict[str, Any] = {"url": url, "content_type": "json"}
+    if secret:
+        config["secret"] = secret
+    body = await _patch_json(
+        f"{_gitea_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers={"Accept": "application/json", "Authorization": f"token {opts.token}"},
+        json_body={"active": active, "events": events or ["push"], "config": config},
+    )
+    return _gitea_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitea_delete_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str
+) -> int:
+    return await _delete_json(
+        f"{_gitea_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers={"Accept": "application/json", "Authorization": f"token {opts.token}"},
+    )
+
+
+# ── Gitee webhooks ──────────────────────────────────────────────────────────
+def _gitee_hook_url(full_name: str, base_url: str) -> str:
+    base = (base_url or "https://gitee.com").rstrip("/")
+    return f"{base}/api/v5/repos/{full_name}/hooks"
+
+
+def _gitee_hook_from_raw(raw: dict) -> Webhook:
+    events: list[str] = []
+    if isinstance(raw, dict):
+        # Gitee returns explicit per-event booleans.
+        if raw.get("push_events"):
+            events.append("push")
+        if raw.get("tag_push_events"):
+            events.append("tag_push")
+        if raw.get("merge_requests_events"):
+            events.append("merge_request")
+        if raw.get("issues_events"):
+            events.append("issue")
+    return Webhook(
+        hook_id=str(raw.get("id") or ""),
+        url=(raw.get("url") or "") if isinstance(raw, dict) else "",
+        events=events,
+        active=bool(raw.get("active", True)) if isinstance(raw, dict) else False,
+        raw=raw if isinstance(raw, dict) else {},
+    )
+
+
+def _gitee_events_to_flags(events: list[str]) -> dict[str, Any]:
+    return {
+        "push_events": "push" in events,
+        "tag_push_events": "tag_push" in events,
+        "merge_requests_events": "merge_request" in events,
+        "issues_events": "issue" in events,
+    }
+
+
+async def _gitee_list_webhooks(full_name: str, opts: RepositoryOptions) -> list[Webhook]:
+    body, _ = await _get_json(
+        _gitee_hook_url(full_name, opts.base_url),
+        headers={"Accept": "application/json"},
+        params={"access_token": opts.token, "page": 1, "per_page": _PER_PAGE},
+    )
+    rows = body if isinstance(body, list) else []
+    return [_gitee_hook_from_raw(r) for r in rows if isinstance(r, dict)]
+
+
+async def _gitee_create_webhook(
+    full_name: str, opts: RepositoryOptions, *, url: str, secret: str, events: list[str], active: bool
+) -> Webhook:
+    body = await _post_json(
+        _gitee_hook_url(full_name, opts.base_url),
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        json_body={
+            "access_token": opts.token,
+            "url": url,
+            "password": secret,
+            "active": active,
+            **_gitee_events_to_flags(events or ["push"]),
+        },
+    )
+    return _gitee_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitee_update_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str, url: str, secret: str | None, events: list[str], active: bool
+) -> Webhook:
+    payload: dict[str, Any] = {
+        "access_token": opts.token,
+        "url": url,
+        "active": active,
+        **_gitee_events_to_flags(events or ["push"]),
+    }
+    if secret:
+        payload["password"] = secret
+    body = await _patch_json(
+        f"{_gitee_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        json_body=payload,
+    )
+    return _gitee_hook_from_raw(body if isinstance(body, dict) else {})
+
+
+async def _gitee_delete_webhook(
+    full_name: str, opts: RepositoryOptions, *, hook_id: str
+) -> int:
+    return await _delete_json(
+        f"{_gitee_hook_url(full_name, opts.base_url)}/{_urlquote(hook_id, safe='')}",
+        headers={"Accept": "application/json"},
+        params={"access_token": opts.token},
+    )
+
+
+_WEBHOOK_LIST_DISPATCH = {
+    "github": _github_list_webhooks,
+    "gitlab": _gitlab_list_webhooks,
+    "gitea": _gitea_list_webhooks,
+    "gitee": _gitee_list_webhooks,
+}
+_WEBHOOK_CREATE_DISPATCH = {
+    "github": _github_create_webhook,
+    "gitlab": _gitlab_create_webhook,
+    "gitea": _gitea_create_webhook,
+    "gitee": _gitee_create_webhook,
+}
+_WEBHOOK_UPDATE_DISPATCH = {
+    "github": _github_update_webhook,
+    "gitlab": _gitlab_update_webhook,
+    "gitea": _gitea_update_webhook,
+    "gitee": _gitee_update_webhook,
+}
+_WEBHOOK_DELETE_DISPATCH = {
+    "github": _github_delete_webhook,
+    "gitlab": _gitlab_delete_webhook,
+    "gitea": _gitea_delete_webhook,
+    "gitee": _gitee_delete_webhook,
+}
+
+# Platforms whose repository-webhook API is implemented here. Others (codeup /
+# cnb / atomgit) raise early so the caller can prompt the user to configure the
+# webhook manually.
+WEBHOOK_CAPABLE_PLATFORMS = set(_WEBHOOK_LIST_DISPATCH.keys())
+
+
+async def list_webhooks(
+    platform: str, full_name: str, opts: RepositoryOptions
+) -> list[Webhook]:
+    """List repository webhooks. Raises :class:`GitClientError` on upstream failure."""
+    fn = _WEBHOOK_LIST_DISPATCH.get((platform or "").lower())
+    if fn is None:
+        raise GitClientError(f"platform '{platform}' does not support webhook management")
+    return await fn(full_name, opts)
+
+
+async def create_webhook(
+    platform: str,
+    full_name: str,
+    opts: RepositoryOptions,
+    *,
+    url: str,
+    secret: str,
+    events: list[str],
+    active: bool = True,
+) -> Webhook:
+    """Create a repository webhook. Raises :class:`GitClientError` on failure."""
+    fn = _WEBHOOK_CREATE_DISPATCH.get((platform or "").lower())
+    if fn is None:
+        raise GitClientError(f"platform '{platform}' does not support webhook management")
+    return await fn(full_name, opts, url=url, secret=secret, events=events, active=active)
+
+
+async def update_webhook(
+    platform: str,
+    full_name: str,
+    opts: RepositoryOptions,
+    *,
+    hook_id: str,
+    url: str,
+    secret: str | None,
+    events: list[str],
+    active: bool = True,
+) -> Webhook:
+    """Update a repository webhook. Raises :class:`GitClientError` on failure."""
+    fn = _WEBHOOK_UPDATE_DISPATCH.get((platform or "").lower())
+    if fn is None:
+        raise GitClientError(f"platform '{platform}' does not support webhook management")
+    return await fn(full_name, opts, hook_id=hook_id, url=url, secret=secret, events=events, active=active)
+
+
+async def delete_webhook(
+    platform: str, full_name: str, opts: RepositoryOptions, *, hook_id: str
+) -> int:
+    """Delete a repository webhook. Returns the HTTP status; 404 is treated as
+    success (already deleted). Raises :class:`GitClientError` on other failures."""
+    fn = _WEBHOOK_DELETE_DISPATCH.get((platform or "").lower())
+    if fn is None:
+        raise GitClientError(f"platform '{platform}' does not support webhook management")
+    return await fn(full_name, opts, hook_id=hook_id)

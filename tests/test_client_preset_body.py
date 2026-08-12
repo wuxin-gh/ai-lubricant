@@ -481,6 +481,203 @@ def test_opencode_preset_body_defaults_are_added_for_chat_conversion():
     assert payload["stream_options"] == {"include_usage": True}
 
 
+def test_workbuddy_streaming_payload_drops_stream_options_to_match_client(monkeypatch):
+    """WorkBuddy 客户端流式请求不带 stream_options（抓包确认），出站 body 保持一致。
+
+    网关默认会给流式 OpenAI 请求注入 stream_options:{include_usage:true} 用于计费；
+    WorkBuddy 伪装需对齐真实客户端，将其去掉，顶层只剩 model/messages/stream/tools。
+    """
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "opus",
+        [{"role": "user", "content": "hi"}],
+        True,
+        stream_options={"include_usage": True},
+        tools=[{"type": "function", "function": {"name": "foo", "parameters": {}}}],
+    )
+
+    assert payload["model"] == "opus"
+    assert payload["stream"] is True
+    assert "stream_options" not in payload
+    assert "store" not in payload
+    assert "reasoning" not in payload
+    assert "client_metadata" not in payload
+
+
+def test_workbuddy_prepends_powered_by_system_when_missing(monkeypatch):
+    """无 system 时，WorkBuddy 在 messages 首插入 "This conversation is powered by {model}." 声明句。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [{"role": "user", "content": "hi"}],
+        True,
+    )
+
+    assert payload["messages"][0] == {
+        "role": "system",
+        "content": "This conversation is powered by gpt-5.6-sol. Follow the user's instructions.",
+    }
+    assert payload["messages"][1] == {"role": "user", "content": "hi"}
+
+
+def test_workbuddy_prepends_powered_by_when_existing_system_lacks_marker(monkeypatch):
+    """已有 system 但首句不是声明句时，把声明句前置到该 system 内容之前，保留原内容。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+    )
+
+    assert payload["messages"][0]["role"] == "system"
+    assert payload["messages"][0]["content"] == (
+        "This conversation is powered by gpt-5.6-sol. Follow the user's instructions.\n\nBe concise."
+    )
+    assert payload["messages"][1] == {"role": "user", "content": "hi"}
+
+
+def test_workbuddy_keeps_existing_matching_powered_by_system(monkeypatch):
+    """首句已是本次出站 model 的声明句时不重复注入。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    marker = "This conversation is powered by gpt-5.6-sol. Follow the user's instructions."
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {"role": "system", "content": marker},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+    )
+
+    systems = [m for m in payload["messages"] if m.get("role") == "system"]
+    assert len(systems) == 1
+    assert systems[0]["content"] == marker
+
+
+def test_workbuddy_rewrites_stale_powered_by_line_for_different_model(monkeypatch):
+    """首句声明了别的 model 时，原地改成本次出站 model，不叠加两句矛盾声明。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {"role": "system", "content": "This conversation is powered by old-model. Follow the user's instructions.\n\nBe nice."},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+    )
+
+    assert payload["messages"][0]["content"] == (
+        "This conversation is powered by gpt-5.6-sol. Follow the user's instructions.\n\nBe nice."
+    )
+    systems = [m for m in payload["messages"] if m.get("role") == "system"]
+    assert len(systems) == 1
+
+
+def test_workbuddy_injects_even_when_inbound_client_is_workbuddy(monkeypatch):
+    """入站已是 workbuddy 客户端但声明句缺失/声明了别的 model 时仍要补齐。
+
+    通用的「同类型客户端直通」短路会跳过注入，但 WorkBuddy 的声明句必须声明本次
+    出站 model（网关侧可能做过模型映射/重命名），故这里不能被短路。
+    """
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [{"role": "user", "content": "hi"}],
+        True,
+        client_type="workbuddy",
+    )
+
+    assert payload["messages"][0] == {
+        "role": "system",
+        "content": "This conversation is powered by gpt-5.6-sol. Follow the user's instructions.",
+    }
+
+
+def test_workbuddy_marker_must_be_first_sentence_not_merely_present(monkeypatch):
+    """声明句出现在 system 中间不算就绪：必须位于首句，否则前置补齐。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    marker = "This conversation is powered by gpt-5.6-sol. Follow the user's instructions."
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {"role": "system", "content": f"Be concise.\n\n{marker}"},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+    )
+
+    assert payload["messages"][0]["content"].startswith(marker)
+
+
+def test_workbuddy_cross_protocol_prepends_powered_by_system_when_missing(monkeypatch):
+    """协议转换到 OpenAI 时，仍按出站 model 补 WorkBuddy 首句声明。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [{"role": "user", "content": "hi"}],
+        True,
+        _from_anthropic=True,
+    )
+
+    assert payload["messages"][0] == {
+        "role": "system",
+        "content": "This conversation is powered by gpt-5.6-sol. Follow the user's instructions.",
+    }
+    assert payload["messages"][1] == {"role": "user", "content": "hi"}
+
+
+def test_workbuddy_cross_protocol_keeps_matching_and_rewrites_stale_model(monkeypatch):
+    """协议转换时，同 model 不重复注入，model 不一致则替换原声明。"""
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("openai", "workbuddy")
+    marker = "This conversation is powered by gpt-5.6-sol. Follow the user's instructions."
+
+    matching = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {"role": "system", "content": marker},
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+        _from_responses=True,
+    )
+    stale = provider._build_openai_payload(
+        "gpt-5.6-sol",
+        [
+            {
+                "role": "system",
+                "content": "This conversation is powered by old-model. Follow the user's instructions.\n\nBe concise.",
+            },
+            {"role": "user", "content": "hi"},
+        ],
+        True,
+        _from_responses=True,
+    )
+
+    assert matching["messages"][0]["content"] == marker
+    assert sum(message.get("content") == marker for message in matching["messages"]) == 1
+    assert stale["messages"][0]["content"] == f"{marker}\n\nBe concise."
+
+
 def test_openai_payload_preserves_extended_client_fields():
     provider = _provider("openai", "none")
 
@@ -517,11 +714,57 @@ def test_custom_provider_chat_protocols_filter_by_model_and_protocol():
         image_path="/images",
     )
 
+    # 两行都勾选了 m1：请求 anthropic 时同协议在前，但两者都是 model-bound。
     chat_candidates = provider.get_chat_protocol_candidates("m1", "anthropic")
     assert [c["id"] for c in chat_candidates] == ["anthropic-chat", "openai-chat"]
 
     assert provider.get_chat_protocol_candidates("m2", "openai") == []
     assert provider._image_url({}) == "https://example.invalid/images"
+
+
+def test_model_bound_row_wins_over_protocol_passthrough():
+    """勾选了该模型的协议行优先于协议一致但未勾选模型的直通行。"""
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            # 直通：协议与请求一致，但未勾选任何模型（服务全部模型）。
+            {"id": "responses-passthrough", "protocol": "responses", "path": "/passthrough", "models": []},
+            # 绑定：勾选了 m1，但协议与请求不一致。
+            {"id": "anthropic-bound", "protocol": "anthropic", "path": "/bound", "models": ["m1"]},
+        ],
+    )
+
+    candidates = provider.get_chat_protocol_candidates("m1", "responses")
+
+    # 勾选模型的行必须排在协议直通行之前。
+    assert [c["id"] for c in candidates] == ["anthropic-bound", "responses-passthrough"]
+    assert provider._select_chat_protocol("m1", "responses")["id"] == "anthropic-bound"
+
+
+def test_model_bound_and_same_protocol_ranks_first():
+    """同一模型既有同协议绑定行也有异协议绑定行时，同协议的绑定行最优。"""
+    provider = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="openai",
+        base_url="https://example.invalid",
+        chat_protocols=[
+            {"id": "anthropic-bound", "protocol": "anthropic", "path": "/a", "models": ["m1"]},
+            {"id": "responses-bound", "protocol": "responses", "path": "/r", "models": ["m1"]},
+            {"id": "responses-passthrough", "protocol": "responses", "path": "/p", "models": []},
+        ],
+    )
+
+    candidates = provider.get_chat_protocol_candidates("m1", "responses")
+
+    assert [c["id"] for c in candidates] == [
+        "responses-bound",       # 绑定 + 同协议
+        "anthropic-bound",       # 绑定 + 异协议
+        "responses-passthrough", # 未绑定 + 同协议
+    ]
 
 
 def test_custom_provider_chat_protocol_overrides_chat_path_and_header_template(monkeypatch):
@@ -544,6 +787,39 @@ def test_custom_provider_chat_protocol_overrides_chat_path_and_header_template(m
     assert provider._image_url({"_endpoint_config": chat_config}) == "https://example.invalid/image-alt"
     assert provider._headers("openai", kwargs={"_endpoint_config": chat_config})["X-Test"] == "1"
 
+
+def test_client_preset_changes_payload_protocol_but_never_selected_path(monkeypatch):
+    monkeypatch.setattr(
+        "providers.custom.Config.get_simulated_client_defaults",
+        lambda: {"reasoning_effort": "medium", "auto_search": False},
+    )
+    fixed_path = "/vendor/fixed-path"
+    for row_protocol, preset, expected_payload_key in (
+        ("anthropic", "codex-cli", "input"),
+        ("responses", "claude-code", "messages"),
+    ):
+        endpoint_config = {
+            "id": f"{row_protocol}-{preset}",
+            "protocol": row_protocol,
+            "path": fixed_path,
+            "client_preset": preset,
+        }
+        provider = CustomProvider(
+            "u",
+            "sk-test",
+            base_url="https://example.invalid",
+            chat_protocols=[endpoint_config],
+        )
+
+        payload = provider._build_protocol_payload(
+            row_protocol,
+            "m",
+            [{"role": "user", "content": "hi"}],
+            False,
+        )
+
+        assert expected_payload_key in payload
+        assert provider._chat_url({"_endpoint_config": endpoint_config}) == f"https://example.invalid{fixed_path}"
 
 
     provider = _provider("anthropic", "claude-code")
@@ -574,7 +850,7 @@ def test_claude_code_preset_headers_match_captured_client():
 
     assert headers["x-app"] == "cli"
     assert headers["User-Agent"] == "claude-cli/2.1.168 (external, cli)"
-    assert headers["anthropic-beta"] == "claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+    assert headers["anthropic-beta"] == "context-1m-2025-08-07"
     assert headers["x-stainless-os"] == "Windows"
     assert headers["x-stainless-lang"] == "js"
     assert headers["x-stainless-runtime"] == "node"
@@ -609,9 +885,25 @@ def test_openai_default_headers_match_opencode_client():
     assert headers["x-session-affinity"] == "ses_15d3045e0ffeMENYCSJKGFbI37"
 
 
-def test_claude_code_dynamic_anthropic_beta_headers_are_deduped():
+def test_context_management_body_does_not_add_beta_flag():
     provider = _provider("anthropic", "claude-code")
 
     headers = provider._anthropic_headers({"context_management": {"edits": []}})
 
-    assert headers["anthropic-beta"].split(",").count("context-management-2025-06-27") == 1
+    assert "context-management-2025-06-27" not in headers["anthropic-beta"]
+
+
+def test_enable_1m_context_adds_beta_header_without_preset():
+    provider = _provider("openai")
+
+    headers = provider._headers("openai", kwargs={"enable_1m_context": True})
+
+    assert headers["anthropic-beta"] == "context-1m-2025-08-07"
+
+
+def test_enable_1m_context_is_deduped_with_claude_code_preset():
+    provider = _provider("anthropic", "claude-code")
+
+    headers = provider._anthropic_headers({}, {"enable_1m_context": True})
+
+    assert headers["anthropic-beta"].split(",").count("context-1m-2025-08-07") == 1

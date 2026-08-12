@@ -6,12 +6,16 @@ import model_metadata
 from db import PostgresClient
 
 
+async def _async_return(value):
+    return value
+
+
 def _snapshot(*, max_tokens: int, group_model: str = "model-a"):
     group = {
         "name": "group-a",
         "aliases": ("alias-a",),
         "models": (group_model,),
-        "provider_whitelist": ("provider-a",),
+        "provider_whitelist": ("stable",),
     }
     return SimpleNamespace(
         groups={"group-a": group},
@@ -50,6 +54,9 @@ def test_runtime_facades_use_snapshot_without_database(monkeypatch):
     monkeypatch.setattr(config, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(model_metadata, "current_snapshot", lambda: snapshot)
 
+    monkeypatch.setattr(config.Config, "get_providers", classmethod(
+        lambda cls: _async_return({"provider-a": {"tags": ["stable"]}})
+    ))
     groups = asyncio.run(config.Config.get_model_groups())
     groups["group-a"]["models"].append("mutated")
     assert asyncio.run(config.Config.get_model_group_models("alias-a")) == ["model-a"]

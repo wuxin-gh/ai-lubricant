@@ -81,6 +81,18 @@ type DownstreamHandler interface {
 	StopAll()
 }
 
+type publicIPState struct {
+	configRevision uint64
+	ipv4URLs       []string
+	ipv6URLs       []string
+	ipv4           string
+	ipv6           string
+	ipv4ResolvedAt string
+	ipv6ResolvedAt string
+	ipv4Disabled   bool
+	ipv6Disabled   bool
+}
+
 // Client owns one node's connection lifetime across reconnects: the Connect
 // client, the live stream, and the node identity assigned at registration.
 type Client struct {
@@ -92,15 +104,18 @@ type Client struct {
 	mu            sync.Mutex
 	nodeID        string
 	currentStream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]
+	publicIP      publicIPState
+	publicIPWake  chan struct{}
 }
 
 // NewClient builds a client for the given options. Call SetHandler before Run.
 func NewClient(opts Options, logger *slog.Logger) *Client {
 	httpClient := newNodeHTTPClient(opts)
 	return &Client{
-		opts:   opts,
-		logger: logger,
-		client: agentcomposev2connect.NewNodeServiceClient(httpClient, opts.Server),
+		opts:         opts,
+		logger:       logger,
+		client:       agentcomposev2connect.NewNodeServiceClient(httpClient, opts.Server),
+		publicIPWake: make(chan struct{}, 1),
 	}
 }
 
@@ -233,13 +248,17 @@ func (c *Client) serve(ctx context.Context) error {
 		return fmt.Errorf("node is revoked by the server")
 	}
 
-	// Heartbeat loop runs alongside the receive loop; both share streamCtx so
-	// either failing tears down the whole connection.
+	// Heartbeat and public-IP resolver loops run alongside downstream dispatch.
+	// The resolver never blocks registration, command handling, or heartbeats.
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		c.heartbeatLoop(streamCtx, stream)
+	}()
+	go func() {
+		defer wg.Done()
+		c.publicIPLoop(streamCtx)
 	}()
 
 	dispatchErr := c.dispatchLoop(streamCtx, stream)
@@ -275,19 +294,18 @@ func (c *Client) register(ctx context.Context, stream *connect.BidiStreamForClie
 	})
 }
 
-// capabilityLabels merges the operator-supplied labels with the auto-probed
-// host specs (cpu / cpu_cores / memory_total, from SystemLabels), the node's
-// internal/public IP (from NetworkLabels), each supported editor CLI's
-// installed version (from EditorLabels), and the client build version.
-// Operator labels win on conflict so an explicit override always takes
-// precedence over a probe. The server stores these through
-// NodeCapabilities.labels, which the console renders as the node's machine info.
+// capabilityLabels merges operator labels with local, non-blocking host probes.
+// Public IP discovery runs only in the background after the server supplies its
+// global lookup configuration; registration never waits on external websites.
 func (c *Client) capabilityLabels(ctx context.Context) map[string]string {
 	labels := SystemLabels()
-	for k, v := range NetworkLabels(ctx) {
+	for k, v := range internalNetworkLabels() {
 		labels[k] = v
 	}
 	for k, v := range EditorLabels(ctx) {
+		labels[k] = v
+	}
+	for k, v := range HostToolLabels(ctx) {
 		labels[k] = v
 	}
 	if v := strings.TrimSpace(c.opts.Version); v != "" {
@@ -302,6 +320,9 @@ func (c *Client) capabilityLabels(ctx context.Context) map[string]string {
 	// Structured host-exec frame: server pushes a NodeHostExecRequest and the
 	// node returns separated stdout/stderr/exit. Same override rule as terminal.
 	labels["host_exec"] = "true"
+	// Chunked binary file uploads use dedicated protocol frames so they remain
+	// binary-safe and do not inherit host shell command-line size limits.
+	labels["file_upload"] = "true"
 	return labels
 }
 
@@ -313,13 +334,21 @@ func (c *Client) heartbeatLoop(ctx context.Context, stream *connect.BidiStreamFo
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			heartbeat := &agentcomposev2.NodeHeartbeat{
+				NodeId:           c.nodeIDValue(),
+				ActiveSessionIds: c.handler.ActiveSessionIDs(),
+			}
+			if report := c.publicIPReport(); report != nil {
+				heartbeat.PublicIpReport = report
+			}
+			// Host terminals survive a dropped NodeConnect. Advertising their IDs
+			// lets the server reconcile and issue NodeTerminalAttach after a
+			// reconnect instead of assuming every PTY died with the stream.
+			if terminalProvider, ok := c.handler.(interface{ ActiveTerminalIDs() []string }); ok {
+				heartbeat.ActiveTerminalIds = terminalProvider.ActiveTerminalIDs()
+			}
 			frame := &agentcomposev2.NodeUpstreamFrame{
-				Frame: &agentcomposev2.NodeUpstreamFrame_Heartbeat{
-					Heartbeat: &agentcomposev2.NodeHeartbeat{
-						NodeId:           c.nodeIDValue(),
-						ActiveSessionIds: c.handler.ActiveSessionIDs(),
-					},
-				},
+				Frame: &agentcomposev2.NodeUpstreamFrame_Heartbeat{Heartbeat: heartbeat},
 			}
 			if err := stream.Send(frame); err != nil {
 				c.logger.Warn("heartbeat send failed", "error", err)
@@ -341,6 +370,10 @@ func (c *Client) dispatchLoop(ctx context.Context, stream *connect.BidiStreamFor
 		if err != nil {
 			return err
 		}
+		if config := frame.GetPublicIpLookupConfig(); config != nil {
+			c.applyPublicIPConfig(config)
+			continue
+		}
 		if errFrame := frame.GetError(); errFrame != nil {
 			c.logger.Warn("server error frame", "code", errFrame.GetCode(), "message", errFrame.GetMessage())
 			if errFrame.GetTerminal() {
@@ -349,6 +382,127 @@ func (c *Client) dispatchLoop(ctx context.Context, stream *connect.BidiStreamFor
 			continue
 		}
 		c.handler.HandleFrame(ctx, c, frame)
+	}
+}
+
+func (c *Client) applyPublicIPConfig(config *agentcomposev2.NodePublicIPLookupConfig) {
+	if config == nil {
+		return
+	}
+	c.mu.Lock()
+	if config.GetRevision() <= c.publicIP.configRevision {
+		c.mu.Unlock()
+		return
+	}
+	c.publicIP.configRevision = config.GetRevision()
+	c.publicIP.ipv4URLs = append([]string(nil), config.GetIpv4Urls()...)
+	c.publicIP.ipv6URLs = append([]string(nil), config.GetIpv6Urls()...)
+	c.publicIP.ipv4Disabled = len(c.publicIP.ipv4URLs) == 0
+	c.publicIP.ipv6Disabled = len(c.publicIP.ipv6URLs) == 0
+	if c.publicIP.ipv4Disabled {
+		c.publicIP.ipv4 = ""
+		c.publicIP.ipv4ResolvedAt = ""
+	}
+	if c.publicIP.ipv6Disabled {
+		c.publicIP.ipv6 = ""
+		c.publicIP.ipv6ResolvedAt = ""
+	}
+	c.mu.Unlock()
+	c.logger.Info("public IP lookup configuration applied", "revision", config.GetRevision(), "ipv4_sources", len(config.GetIpv4Urls()), "ipv6_sources", len(config.GetIpv6Urls()))
+	select {
+	case c.publicIPWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) publicIPLoop(ctx context.Context) {
+	ticker := time.NewTicker(publicIPRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.publicIPWake:
+			c.refreshPublicIPs(ctx)
+		case <-ticker.C:
+			c.refreshPublicIPs(ctx)
+		}
+	}
+}
+
+func (c *Client) refreshPublicIPs(ctx context.Context) {
+	c.mu.Lock()
+	revision := c.publicIP.configRevision
+	ipv4URLs := append([]string(nil), c.publicIP.ipv4URLs...)
+	ipv6URLs := append([]string(nil), c.publicIP.ipv6URLs...)
+	c.mu.Unlock()
+	if revision == 0 {
+		return
+	}
+
+	// IPv4 与 IPv6 两个地址族同时解析；每个族内部仍按配置顺序串行请求。
+	// 一族失败不影响另一族：各自独立计票，先完成的先更新共享状态。
+	var wg sync.WaitGroup
+	resolveFamily := func(urls []string, family int, label string) {
+		defer wg.Done()
+		ip, err := resolvePublicIP(ctx, urls, family)
+		if err != nil {
+			c.logger.Warn("public IP verification failed", "family", label, "revision", revision, "error", err)
+			return
+		}
+		c.updatePublicIPResult(revision, family, ip)
+	}
+	if len(ipv4URLs) > 0 {
+		wg.Add(1)
+		go resolveFamily(ipv4URLs, 4, "IPv4")
+	}
+	if len(ipv6URLs) > 0 {
+		wg.Add(1)
+		go resolveFamily(ipv6URLs, 6, "IPv6")
+	}
+	wg.Wait()
+}
+
+func (c *Client) updatePublicIPResult(revision uint64, family int, ip string) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	c.mu.Lock()
+	if revision != c.publicIP.configRevision {
+		c.mu.Unlock()
+		return
+	}
+	changed := false
+	if family == 4 {
+		changed = c.publicIP.ipv4 != ip
+		c.publicIP.ipv4 = ip
+		c.publicIP.ipv4ResolvedAt = now
+		c.publicIP.ipv4Disabled = false
+	} else {
+		changed = c.publicIP.ipv6 != ip
+		c.publicIP.ipv6 = ip
+		c.publicIP.ipv6ResolvedAt = now
+		c.publicIP.ipv6Disabled = false
+	}
+	c.mu.Unlock()
+	if changed {
+		c.logger.Info("public IP changed", "family", family, "address", ip, "revision", revision)
+	}
+}
+
+func (c *Client) publicIPReport() *agentcomposev2.NodePublicIPReport {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.publicIP
+	if state.configRevision == 0 {
+		return nil
+	}
+	return &agentcomposev2.NodePublicIPReport{
+		ConfigRevision: state.configRevision,
+		Ipv4:           state.ipv4,
+		Ipv6:           state.ipv6,
+		Ipv4ResolvedAt: state.ipv4ResolvedAt,
+		Ipv6ResolvedAt: state.ipv6ResolvedAt,
+		Ipv4Disabled:   state.ipv4Disabled,
+		Ipv6Disabled:   state.ipv6Disabled,
 	}
 }
 

@@ -86,20 +86,12 @@ CREATE TABLE IF NOT EXISTS request_logs (
     total_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    retry_path JSONB NOT NULL DEFAULT '[]'::jsonb,
-    request_body JSONB,
-    router_request_body JSONB,
-    router_response_body JSONB,
-    response_body JSONB,
-    request_headers JSONB,
-    router_request_headers JSONB,
-    response_headers JSONB,
     upstream_status TEXT,
     error TEXT
 );
 
-ALTER TABLE request_logs
-    ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0;
+-- Legacy payload columns are intentionally absent: bodies/headers live in ClickHouse.
+
 
 ALTER TABLE request_logs
     ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0;

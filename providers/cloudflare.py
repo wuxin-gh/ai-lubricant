@@ -115,8 +115,66 @@ class CloudflareProvider(CustomProvider):
             self._last_fetch_models_error = f"GET {models_url} 未返回可识别模型列表"
             logger.warning(f"[Cloudflare] fetch models empty: username={self.username} {self._last_fetch_models_error}")
             return []
+        # 只对标记为 require_workers_paid 的模型探测当前账号是否真有权限（付费账号能调则保留，
+        # 免费账号被 403 则剔除）。免费模型上游搜索结果本身就不带该标记，直接保留，不探测。
+        models = await self._filter_models_by_account_access(models)
         self._last_fetch_models_error = ""
         return models
+
+    async def _filter_models_by_account_access(self, models: list[dict]) -> list[dict]:
+        """剔除标记为付费、但当前账号实测无权访问的模型。
+
+        Cloudflare 对 require_workers_paid=true 的模型按账号 Workers 套餐放行：付费账号可调，
+        免费账号返回 403 code 5035。这里只探测带该标记的模型（通常很少），用一个 max_tokens=1
+        的极小请求确认权限；非 403-5035 的失败（网络/超时/限流）不剔除，保留模型以免误删。
+        """
+        kept: list[dict] = []
+        to_probe: list[dict] = []
+        for model in models:
+            if model.get("require_workers_paid"):
+                to_probe.append(model)
+            else:
+                kept.append(model)
+        if not to_probe:
+            return models
+        async with self._make_session() as session:
+            for model in to_probe:
+                upstream_id = model["id"]
+                allowed, reason = await self._probe_model_access(session, upstream_id)
+                if allowed:
+                    kept.append(model)
+                else:
+                    logger.info(
+                        f"[Cloudflare] 账号 {self.username} 无权访问 {upstream_id}，已从模型列表剔除: {reason}"
+                    )
+        return kept
+
+    async def _probe_model_access(self, session, upstream_model_id: str) -> tuple[bool, str]:
+        """用一个 max_tokens=1 的 chat 请求探测当前账号对该模型是否有权限。
+
+        - 2xx：有权限
+        - 403 且错误码 5035（Workers Free plan 不可用）：无权限
+        - 其它（4xx 非 5035 / 5xx / 网络/超时）：判为"不确定"，保留模型以免误删
+        """
+        url = f"{self.base_url}/chat/completions"
+        body = {
+            "model": upstream_model_id,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+        }
+        try:
+            async with session.post(url, headers=self._headers(), json=body, proxy=self.proxy) as response:
+                if 200 <= response.status < 300:
+                    return True, ""
+                if response.status == 403:
+                    text = await response.text()
+                    if '"code":5035' in text or "not available on the Workers Free plan" in text:
+                        return False, "Workers Free plan 不可用 (403 / code 5035)"
+                    return True, f"403 但非套餐门禁，保留: {text[:200]}"
+                return True, f"HTTP {response.status}，非套餐门禁，保留"
+        except Exception as e:
+            return True, f"探测异常，保留: {e}"
+
 
     @staticmethod
     def _extract_raw_models(data) -> list:
@@ -150,6 +208,10 @@ class CloudflareProvider(CustomProvider):
                     model["cloudflare_id"] = item.get("id")
                 model["id"] = model_id
                 model["name"] = model_id
+                # 标记 require_workers_paid：这类模型能否用取决于账号 Workers 套餐，
+                # 由 fetch_upstream_model_list 的探测决定是否保留，normalize 阶段只打标不剔除。
+                if self._is_paid_model(item):
+                    model["require_workers_paid"] = True
             else:
                 continue
             model.setdefault("owned_by", "cloudflare")
@@ -159,6 +221,18 @@ class CloudflareProvider(CustomProvider):
                 model["channel_remark"] = self.channel_remark
             models.append(model)
         return models
+
+
+    @staticmethod
+    def _is_paid_model(item: dict) -> bool:
+        """Cloudflare models/search 的 properties 里带 require_workers_paid=true 即付费专享。"""
+        for prop in item.get("properties") or []:
+            if not isinstance(prop, dict):
+                continue
+            if prop.get("property_id") == "require_workers_paid" and str(prop.get("value")).lower() == "true":
+                return True
+        return False
+
 
     @staticmethod
     def _model_id_from_item(item: dict) -> str:

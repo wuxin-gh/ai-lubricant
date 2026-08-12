@@ -39,6 +39,36 @@ class _FakeAccountClient:
         self.released = True
 
 
+def _make_sequence_provider(outcomes):
+    class _P:
+        PROVIDER_NAME = "fake"
+        username = "u1"
+        supports_image_generation = True
+        supports_video_generation = True
+        supports_tts = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def _next(self):
+            self.calls += 1
+            outcome = outcomes[min(self.calls - 1, len(outcomes) - 1)]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        async def generate_image(self, model_id, prompt, **kwargs):
+            return await self._next()
+
+        async def generate_video(self, model_id, prompt, **kwargs):
+            return await self._next()
+
+        async def generate_speech(self, model_id, text, **kwargs):
+            return await self._next()
+
+    return _P()
+
+
 def _make_provider(exc):
     class _P:
         PROVIDER_NAME = "fake"
@@ -65,7 +95,9 @@ def _patch_common(monkeypatch, provider, *, retry_count=1):
     async def acquire(*args, **kwargs):
         return provider, "fake", account
 
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: retry_count)
     monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda p: retry_count)
+    monkeypatch.setattr(main.config.Config, "get_provider_extra_retry_status_codes", lambda p: set())
     monkeypatch.setattr(main.config.Config, "context_overflow_not_retryable_enabled", lambda: True)
     monkeypatch.setattr(main.config.Config, "get_non_retryable_parameter_errors", lambda: {})
     monkeypatch.setattr(ModelClientPool, "get_model_providers", lambda model: ["fake"])
@@ -107,38 +139,82 @@ def test_media_5xx_exhausts_to_unified_429(monkeypatch):
     assert account.released is True
 
 
-def test_media_403_retries_and_exhausts_to_429(monkeypatch):
-    """媒体 403 与聊天主链路判定一致：普通上游 4xx 不再直接透传给客户端。
+def test_media_inner_retry_reuses_same_account_before_outer_route(monkeypatch):
+    provider = _make_sequence_provider([
+        HTTPException(status_code=502, detail="first failed"),
+        {"created": 1, "data": [{"url": "ok"}]},
+    ])
+    _patch_common(monkeypatch, provider, retry_count=1)
+    acquire_calls = 0
 
-    「无权访问 GPT PRO 分组」这类账号/分组侧 403 不是客户端请求本身的问题，
-    统一决策（retry_policy.classify_failure）判为可切候选重试，耗尽后封装成 429，
-    绝不把上游 403 原文暴露给客户端。冻结策略仍由 _handle_attempt_failure 统一执行。
-    """
-    detail = '{"error":{"code":"","message":"无权访问 GPT PRO 分组","type":"new_api_error"}}'
-    provider = _make_provider(HTTPException(status_code=403, detail=detail))
-    account = _patch_common(monkeypatch, provider, retry_count=1)
+    async def acquire(*args, **kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return provider, "fake", _FakeAccountClient(provider)
 
-    with pytest.raises(HTTPException) as exc:
-        _run(main._media_generation_with_retry(
-            kind="image", model="m", prompt="p", body={"model": "m", "prompt": "p"},
-            api_key=None, api_key_name=None, request_headers={}, client_request_path="/v1/images/generations",
-            client_type="openai",
-        ))
+    monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)
 
-    # 普通 4xx 不透传：重试耗尽后统一 429，真实 upstream_status 只在诊断字段里。
-    assert exc.value.status_code == 429
-    assert exc.value.detail["kind"] == "upstream_exception"
-    assert exc.value.detail["upstream_status"] == 403
-    assert "无权访问" not in str(exc.value.detail)
-    # 与聊天链路同一决策来源：普通 4xx（无 override）→ RETRY。
+    result = _run(main._media_generation_with_retry(
+        kind="image", model="m", prompt="p", body={"model": "m", "prompt": "p"},
+        api_key=None, api_key_name=None, request_headers={}, client_request_path="/v1/images/generations",
+        client_type="openai",
+    ))
+
+    assert result["data"][0]["url"] == "ok"
+    assert provider.calls == 2
+    assert acquire_calls == 1
+
+
+def test_media_extra_retry_status_retries_same_account(monkeypatch):
+    provider = _make_sequence_provider([
+        HTTPException(status_code=408, detail="timeout response"),
+        {"created": 1, "data": [{"url": "ok"}]},
+    ])
+    _patch_common(monkeypatch, provider, retry_count=1)
+    monkeypatch.setattr(main.config.Config, "get_provider_extra_retry_status_codes", lambda p: {408})
+
+    result = _run(main._media_generation_with_retry(
+        kind="image", model="m", prompt="p", body={"model": "m", "prompt": "p"},
+        api_key=None, api_key_name=None, request_headers={}, client_request_path="/v1/images/generations",
+        client_type="openai",
+    ))
+
+    assert result["data"][0]["url"] == "ok"
+    assert provider.calls == 2
+
+
+def test_media_unconfigured_404_switches_outer_candidate(monkeypatch):
+    """普通 404 不做同账号内层重试，但外层会重新 acquire 候选。"""
+    provider = _make_sequence_provider([
+        HTTPException(status_code=404, detail="upstream route not found"),
+        {"created": 1, "data": [{"url": "ok"}]},
+    ])
+    _patch_common(monkeypatch, provider, retry_count=1)
+    acquire_calls = 0
+
+    async def acquire(*args, **kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return provider, "fake", _FakeAccountClient(provider)
+
+    monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)
+
+    result = _run(main._media_generation_with_retry(
+        kind="image", model="m", prompt="p", body={"model": "m", "prompt": "p"},
+        api_key=None, api_key_name=None, request_headers={}, client_request_path="/v1/images/generations",
+        client_type="openai",
+    ))
+
+    assert result["data"][0]["url"] == "ok"
+    assert acquire_calls == 2
+    assert provider.calls == 2
     decision = rp.classify_failure(rp.FailureInput(
-        is_http_exception=True, status_code=403, detail=detail,
+        is_http_exception=True, status_code=404, detail="upstream route not found",
         downstream_started=False, stream=False, cancelled=False,
         candidates_remaining=True, upstream_started=True,
         non_retryable_override=False, transient_exception=False,
     ))
     assert decision.action == rp.FailureAction.RETRY
-    assert account.released is True
 
 
 def test_media_context_overflow_canonicalized(monkeypatch):
@@ -176,6 +252,32 @@ def test_tts_5xx_exhausts_to_unified_429(monkeypatch):
     assert exc.value.status_code == 429
     assert exc.value.detail["kind"] == "upstream_exception"
     assert account.released is True
+
+
+def test_tts_unconfigured_404_switches_outer_candidate(monkeypatch):
+    provider = _make_sequence_provider([
+        HTTPException(status_code=404, detail="voice route not found"),
+        b"audio",
+    ])
+    _patch_common(monkeypatch, provider, retry_count=1)
+    acquire_calls = 0
+
+    async def acquire(*args, **kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return provider, "fake", _FakeAccountClient(provider)
+
+    monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)
+
+    result = _run(main._tts_generation_with_retry(
+        model="m", text="hi", body={"model": "m", "input": "hi"},
+        api_key=None, api_key_name=None, request_headers={}, client_request_path="/v1/audio/speech",
+        client_type="openai",
+    ))
+
+    assert result == b"audio"
+    assert acquire_calls == 2
+    assert provider.calls == 2
 
 
 def test_no_available_account_bubbles_without_retry(monkeypatch):

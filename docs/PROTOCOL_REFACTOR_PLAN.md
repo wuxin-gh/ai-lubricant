@@ -657,7 +657,7 @@ if route_thinking_mode:
 | `providers/gemini_proto.py` | ~10 行 | 删除 `build_gemini_generation_config` 中 `thinking_enabled`/`thinking_budget` 处理 |
 | `config.py` | ~10 行 | 删除 MINIMAL_MODEL_PARAMS_STRIP_FIELDS、get_provider_minimal_model_params |
 | `admin.py` | ~20 行 | provider CRUD 支持 `supported_protocols` 字段读写 |
-| `web/admin-frontend/` | ~50 行 | 渠道编辑页新增 `supported_protocols` 多选 |
+| `user-frontend/` | ~50 行 | 渠道编辑页新增 `supported_protocols` 多选 |
 | `message_utils.py` | 0 行 | 保留旧函数 |
 | `tests/` | 多 | 更新测试用例 |
 

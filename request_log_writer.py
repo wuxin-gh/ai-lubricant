@@ -19,12 +19,11 @@ from loguru import logger
 from db import PostgresClient
 
 
-_LOG_BODY_FIELDS = (
+_PAYLOAD_FIELDS = (
     "request_body",
     "request_headers",
     "router_request_body",
     "router_request_headers",
-    "router_request_path",
     "router_response_body",
     "response_body",
     "response_headers",
@@ -60,11 +59,11 @@ class RequestLogWriter:
 
     The writer deliberately trades observability fidelity for application availability
     during a prolonged database outage. Admission never awaits and never performs DB
-    work. Queue pressure is handled in FIFO batches:
+    work. Large bodies/headers never enter this queue (they are fanned out to
+    ClickHouse first), so queue pressure only sheds whole attempts:
 
-    1. strip large payload fields from oldest buffered attempts;
-    2. drop oldest failed attempts;
-    3. at the hard cap, drop oldest remaining attempts.
+    1. drop oldest failed attempts;
+    2. at the hard cap, drop oldest remaining attempts.
     """
 
     def __init__(
@@ -103,8 +102,6 @@ class RequestLogWriter:
             "finals_coalesced": 0,
             "retries": 0,
             "permanent_failures": 0,
-            "payloads_stripped": 0,
-            "payload_bytes_reclaimed": 0,
             "failed_attempts_dropped": 0,
             "hard_cap_attempts_dropped": 0,
             "starts_dropped": 0,
@@ -139,8 +136,9 @@ class RequestLogWriter:
         if not self._accepting:
             self._count_drop(event, "writer_stopped")
             return
-        self._events.append(event)
         self._fanout_payload(event)
+        event.payload = self._metadata_only(event.payload)
+        self._events.append(event)
         self._metrics["events_enqueued"] += 1
         self._metrics["high_water_events"] = max(
             int(self._metrics["high_water_events"]), self._buffered_event_count()
@@ -152,13 +150,18 @@ class RequestLogWriter:
         return len(self._events) + len(self._states)
 
     @staticmethod
+    def _metadata_only(payload: dict) -> dict:
+        """Keep large request/response payloads exclusively in ClickHouse."""
+        return {key: value for key, value in payload.items() if key not in _PAYLOAD_FIELDS}
+
+    @staticmethod
     def _fanout_payload(event: RequestLogEvent) -> None:
-        """Best-effort payload fan-out; the main PG writer remains authoritative."""
+        """Best-effort payload fan-out to the authoritative payload store."""
         try:
             from clickhouse_config import get_settings
 
             ch = get_settings()
-            if not (ch.enabled and ch.capture_enabled):
+            if not ch.enabled:
                 return
             from request_payload_writer import PayloadEvent, payload_writer
 
@@ -176,65 +179,13 @@ class RequestLogWriter:
             # Logging fan-out must never affect queue admission or routing.
             return
 
-    @staticmethod
-    def _payload_bytes(payload: dict | None) -> int:
-        if not payload:
-            return 0
-        try:
-            return len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
-        except Exception:
-            return 0
-
-    def _strip_payload(self, payload: dict | None) -> int:
-        if not payload or payload.get("payload_truncated"):
-            return 0
-        before = self._payload_bytes(payload)
-        changed = False
-        for key in _LOG_BODY_FIELDS:
-            if key in payload and payload.get(key) not in (None, "", {}, []):
-                payload[key] = {} if key != "router_request_path" else ""
-                changed = True
-        if not changed:
-            return 0
-        payload["payload_truncated"] = True
-        payload["payload_truncation_reason"] = "queue_pressure"
-        return max(0, before - self._payload_bytes(payload))
-
     def _apply_pressure(self) -> None:
-        count = self._buffered_event_count()
-        if count >= self.level1_events:
-            reclaimed = self._strip_oldest_payloads()
-            if reclaimed:
-                self._metrics["payload_bytes_reclaimed"] += reclaimed
+        # Payloads are stripped to metadata before admission (bodies live in
+        # ClickHouse), so there is no large-field stripping stage anymore.
         if self._buffered_event_count() >= self.level2_events:
             self._drop_oldest_failed_attempts()
         if self._buffered_event_count() >= self.max_events:
             self._drop_oldest_attempts()
-
-    def _strip_oldest_payloads(self) -> int:
-        remaining = self.pressure_batch_size
-        reclaimed = 0
-        for event in self._events:
-            if remaining <= 0:
-                break
-            released = self._strip_payload(event.payload)
-            if released:
-                remaining -= 1
-                reclaimed += released
-                self._metrics["payloads_stripped"] += 1
-        if remaining > 0:
-            for state in self._states.values():
-                if remaining <= 0:
-                    break
-                for payload in (state.started_payload, state.final_payload):
-                    released = self._strip_payload(payload)
-                    if released:
-                        remaining -= 1
-                        reclaimed += released
-                        self._metrics["payloads_stripped"] += 1
-                    if remaining <= 0:
-                        break
-        return reclaimed
 
     @staticmethod
     def _state_failed(state: AttemptWriteState) -> bool:

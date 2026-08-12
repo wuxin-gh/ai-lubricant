@@ -93,6 +93,10 @@ async def test_onboard_passive_container_then_list_normalizes(db):
         # passive container is distinguished by the explicit is_passive flag.
         assert norm["role"] == "management"
         assert norm["is_passive"] is True
+        assert norm["connected"] is False
+        assert norm["online"] is True
+        # Passive nodes have no heartbeat; do not disguise connected_at as one.
+        assert norm["last_heartbeat_at"] == ""
 
 
 @pytest.mark.asyncio
@@ -183,6 +187,30 @@ async def test_dispatch_no_node_unavailable(db):
     async with _make_client(_build_app()) as client:
         # No connected node → the server returns Connect "unavailable" (HTTP 503).
         resp = await _post(client, "DispatchSession", {"session": {"provider": "claude"}})
+        assert resp.status_code == 503
+        assert resp.json()["code"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_normalizes_null_repeated_session_fields(db):
+    """Empty config lists sent as null must parse as [] instead of failing 400."""
+    async with _make_client(_build_app()) as client:
+        resp = await _post(
+            client,
+            "DispatchSession",
+            {
+                "session": {
+                    "provider": "claude",
+                    "skills": "[]",
+                    "plugins": "[]",
+                    "mcps": "[]",
+                    "env": "[]",
+                }
+            },
+        )
+        # Parsing succeeded and reached node selection; there is simply no live
+        # node in this test. Before normalization this returned HTTP 400 with
+        # "repeated field skills must be in []".
         assert resp.status_code == 503
         assert resp.json()["code"] == "unavailable"
 

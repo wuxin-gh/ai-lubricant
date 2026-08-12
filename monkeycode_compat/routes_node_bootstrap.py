@@ -5,24 +5,30 @@ flow must run there:
 
     curl -fsSL http://<server>/api/v1/public/nodes/<node_id>/install.sh | bash
 
-So these two endpoints are intentionally **public**, gated only on the opaque
-``node_id`` minted at onboard:
+So these endpoints are intentionally **public**:
 
 * ``GET /{node_id}/install.sh`` — a self-contained bash installer whose
   server/node_id/secret/role are filled from a short-TTL Redis bootstrap record
   (written at onboard by the admin surface). The secret only ever appears in the
   response *body*, never in a URL or log. An unknown/expired node_id returns a
   plain-text 404 so ``curl | bash`` fails cleanly.
-* ``GET /binaries/{name}`` — a public mirror of the ``agent-compose-agent``
-  builds so the install script can download the matching platform binary. The
+* ``GET /binaries/{name}`` — a public mirror of the role-specific node builds so
+  the install script can download the matching platform binaries. The
   admin-authenticated ``/api/v1/admin/nodes/binaries*`` surface stays for the
-  in-console manual download; this one exists purely for the unattended script.
+  in-console manual download; this one exists purely for unattended bootstrap.
+* ``GET /docker/{file}`` — a strict two-file whitelist (Dockerfile +
+  entrypoint.sh) used with the binaries above to build the shared node image
+  locally on the host. It contains no credential and requires no registry.
 
-Security note: gating on node_id alone is the necessary trade-off for
-"install from a zero-state machine with no login". The record is short-lived
-(``_NODE_BOOTSTRAP_TTL_SECONDS``) and carries no administrator capability.
+Security note: the install endpoint is gated only on the opaque node id — the
+necessary trade-off for "install from a zero-state machine with no login". The
+record is short-lived (``_NODE_BOOTSTRAP_TTL_SECONDS``) and carries no
+administrator capability. Binary/docker artifacts are public static build
+inputs with basename whitelists and contain no credential.
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -37,6 +43,12 @@ from .nodes_service import (
 
 router = APIRouter(prefix="/api/v1/public/nodes", tags=["monkeycode-nodes-public"])
 
+# Node image build artifacts served to the docker/docker-compose one-click
+# installer so it can `docker build` the shared agent image locally (no registry
+# push). Whitelisted filenames only; the directory is fixed.
+_DOCKER_DIR = Path(__file__).resolve().parent.parent / "nodes" / "docker"
+_DOCKER_FILES = {"Dockerfile", "entrypoint.sh"}
+
 
 def _public_base_url(request: Request) -> str:
     """The origin the node machine should hit to download the binary.
@@ -50,14 +62,26 @@ def _public_base_url(request: Request) -> str:
 
 
 @router.get("/{node_id}/install.sh")
-async def install_script(node_id: str, request: Request):
-    """Return a self-contained bash installer for a node, gated on node_id."""
+async def install_script(node_id: str, request: Request, method: str | None = None):
+    """Return a self-contained bash installer for a node, gated on node_id.
+
+    ``method`` is an optional, tightly-whitelisted presentation override used by
+    the Docker tab. Execution nodes are onboarded as ``standalone`` by default,
+    but an operator may install that same credential as a container instead. The
+    override changes only the rendered deployment shape; it does not mutate the
+    authoritative node record or bootstrap credential.
+    """
     bootstrap = await get_node_bootstrap(node_id)
     if not bootstrap:
         return PlainTextResponse(
             "# node bootstrap not found or expired; re-onboard the node to get a fresh install command\n",
             status_code=404,
         )
+    if method is not None:
+        resolved_method = method.strip().lower()
+        if resolved_method not in {"standalone", "docker", "docker-compose"}:
+            return PlainTextResponse("# unsupported node install method\n", status_code=400)
+        bootstrap = {**bootstrap, "startup_method": resolved_method}
     script = render_install_script(
         bootstrap,
         public_base_url=_public_base_url(request),
@@ -94,6 +118,33 @@ async def public_download_node_binary(name: str):
     path = resolve_node_binary(name)
     if path is None:
         return PlainTextResponse("node binary not found\n", status_code=404)
+    return FileResponse(
+        path,
+        filename=path.name,
+        media_type="application/octet-stream",
+        content_disposition_type="attachment",
+    )
+
+
+@router.get("/docker/{file}")
+async def public_download_node_docker_file(file: str):
+    """Public mirror of one node-image build artifact (Dockerfile / entrypoint.sh).
+
+    The docker one-click installer curls these alongside the two role binaries
+    and `docker build`s the shared agent image locally on the host — no registry
+    push. Whitelisted filenames only, served from a fixed directory, so a crafted
+    path cannot traverse elsewhere.
+    """
+    name = (file or "").strip()
+    if name not in _DOCKER_FILES:
+        return PlainTextResponse("node docker artifact not found\n", status_code=404)
+    path = (_DOCKER_DIR / name).resolve()
+    try:
+        path.relative_to(_DOCKER_DIR.resolve())
+    except ValueError:
+        return PlainTextResponse("node docker artifact not found\n", status_code=404)
+    if not path.is_file():
+        return PlainTextResponse("node docker artifact not found\n", status_code=404)
     return FileResponse(
         path,
         filename=path.name,

@@ -1,9 +1,10 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, RefreshControl, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, FlatList, Pressable, RefreshControl, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ApiError, getProjectDetail, getTaskCount, listTasks } from '@/api/client';
-import type { Project, ProjectTask } from '@/api/types';
+import { ApiError, getProjectDetail, listIssues } from '@/api/client';
+import { listUserTasks, type UserTaskSummary } from '@/api/task';
+import type { Project } from '@/api/types';
 import { Icons } from '@/components/Icons';
 import { ProjIcon } from '@/components/ProjectCard';
 import { Card, EmptyView, GlassNav, LoadingView, PrimaryButton, StatusBadge } from '@/components/ui';
@@ -21,7 +22,7 @@ function Stat({ label, value, accent, t }: { label: string; value: React.ReactNo
   );
 }
 
-function MiniTask({ task, onPress, t }: { task: ProjectTask; onPress: () => void; t: Theme }) {
+function MiniTask({ task, onPress, t }: { task: UserTaskSummary; onPress: () => void; t: Theme }) {
   return (
     <Card onPress={onPress} style={{ paddingHorizontal: 15, paddingVertical: 13 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -47,7 +48,7 @@ export default function ProjectDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const [project, setProject] = useState<Project | null>(null);
-  const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const [tasks, setTasks] = useState<UserTaskSummary[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -64,9 +65,9 @@ export default function ProjectDetailScreen() {
     loadingRef.current = true;
     if (append) setLoadingMore(true);
     try {
-      const list = await listTasks({ project_id: id, page: pageNum, page_size: PAGE_SIZE });
-      setTasks((prev) => (append ? [...prev, ...list] : list));
-      setHasMore(list.length >= PAGE_SIZE);
+      const result = await listUserTasks({ project_id: id, page: pageNum, page_size: PAGE_SIZE });
+      setTasks((prev) => (append ? [...prev, ...result.rows] : result.rows));
+      setHasMore(result.rows.length >= PAGE_SIZE && (pageNum * PAGE_SIZE) < (result.total || result.rows.length));
       setPage(pageNum);
     } catch (e) {
       if (!append) setError(e instanceof ApiError ? e.message : '加载失败');
@@ -82,15 +83,17 @@ export default function ProjectDetailScreen() {
     try {
       const d = await getProjectDetail(id);
       setProject(d);
-      setIssueCount(d?.issues?.length ?? 0);
     } catch (e) { setError(e instanceof ApiError ? e.message : '加载失败'); }
-    // 该项目下的任务计数：总数 + 进行中（走 project_id 过滤的任务列表 page_info.total）
+    listIssues(id)
+      .then((rows) => setIssueCount(rows.length))
+      .catch(() => undefined);
+    // 该项目下的任务计数：总数 + 进行中（status 过滤后 total 为该状态真实计数）。
     Promise.allSettled([
-      getTaskCount({ project_id: id }),
-      getTaskCount({ project_id: id, status: 'pending,processing' }),
+      listUserTasks({ project_id: id, page: 1, page_size: 1 }),
+      listUserTasks({ project_id: id, page: 1, page_size: 1, status: 'pending,processing' }),
     ]).then(([tot, run]) => {
-      if (tot.status === 'fulfilled') setTotalCount(tot.value);
-      if (run.status === 'fulfilled') setRunningCount(run.value);
+      if (tot.status === 'fulfilled') setTotalCount(tot.value.total || tot.value.rows.length);
+      if (run.status === 'fulfilled') setRunningCount(run.value.total || run.value.rows.length);
     });
     await fetchTasksPage(1, false);
     setLoading(false);
@@ -120,14 +123,21 @@ export default function ProjectDetailScreen() {
         </View>
       </View>
 
-      <View style={{ flexDirection: 'row', gap: 10, marginTop: 16 }}>
+      <View style={{ flexDirection: 'row', gap: 8, marginTop: 16 }}>
         <Stat label="任务" t={t} value={
           <Text>
             <Text style={{ color: t.acTx }}>{runningCount}</Text>
             <Text style={{ color: t.tx3, fontWeight: '700' }}> / {totalCount}</Text>
           </Text>
         } />
-        <Stat label="需求" value={issueCount} accent={issueCount > 0} t={t} />
+        <Pressable
+          style={{ flex: 1 }}
+          onPress={() => router.push({ pathname: '/project/issues', params: { id: project.id || id, name: project.name || '需求与 Bug' } })}
+        >
+          <View pointerEvents="none">
+            <Stat label="需求 / Bug" value={issueCount} accent={issueCount > 0} t={t} />
+          </View>
+        </Pressable>
       </View>
 
       <Text style={{ paddingTop: 18, paddingBottom: 8, fontSize: 12, fontWeight: '700', color: t.tx3, letterSpacing: 0.6 }}>任务</Text>
@@ -161,7 +171,7 @@ export default function ProjectDetailScreen() {
       {project ? (
         <View style={{ position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: spacing.pad, paddingTop: 12, paddingBottom: insets.bottom + 12, backgroundColor: t.bg }}>
           <PrimaryButton block icon="plus" label="在此仓库发起任务"
-            onPress={() => router.push({ pathname: '/new-task', params: { repo: project.repo_url || '', repoName: project.name || '', projectId: project.id || '' } })} />
+            onPress={() => router.push({ pathname: '/new-task', params: { projectId: project.id || id } })} />
         </View>
       ) : null}
     </View>

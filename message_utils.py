@@ -278,6 +278,36 @@ def coerce_anthropic_system(system, system_type: str):
     return system
 
 
+def strip_assistant_reasoning_content(messages: list[dict]) -> list[dict]:
+    """剥离 messages 中 assistant 角色的 reasoning_content 字段。
+
+    用于 openai 协议行 ``send_reasoning_content=false`` 配置：不把思考内容
+    透传给上游。返回新列表，仅对含 reasoning_content 的 assistant 消息做浅拷贝，
+    其余消息原样保留引用（调用方传入的列表与消息对象不会被原地修改，避免跨重试复用）。
+    无需剥离时原样返回同一列表。
+    """
+    if not isinstance(messages, list):
+        return messages
+    if not any(
+        isinstance(m, dict) and m.get("role") == "assistant" and "reasoning_content" in m
+        for m in messages
+    ):
+        return messages
+    result: list[dict] = []
+    for msg in messages:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "assistant"
+            and "reasoning_content" in msg
+        ):
+            new_msg = dict(msg)
+            new_msg.pop("reasoning_content", None)
+            result.append(new_msg)
+        else:
+            result.append(msg)
+    return result
+
+
 def sanitize_anthropic_request_body(body: dict) -> dict:
     """清洗发往 Anthropic Messages API 的请求体。
 
@@ -1009,7 +1039,7 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
                 input_dict = {}
         content_blocks.append({
             "type": "tool_use",
-            "id": tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}"),
+            "id": sanitize_anthropic_tool_id(tc.get("id")),
             "name": func.get("name", ""),
             "input": input_dict
         })
@@ -1020,7 +1050,7 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
     stop_reason_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
 
     return {
-        "id": generate_anthropic_message_id(),
+        "id": openai_resp.get("id") or generate_anthropic_message_id(),
         "type": "message",
         "role": "assistant",
         "content": content_blocks,
@@ -1457,18 +1487,36 @@ def make_responses_sse_event(event_type: str, data: dict) -> str:
 
 
 async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerator[str, None]:
-    response_id = f"resp_{uuid.uuid4().hex[:24]}"
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
     created_at = int(time.time())
-    response_base = {"id": response_id, "object": "response", "created_at": created_at, "status": "in_progress", "model": model, "output": []}
-    yield make_responses_sse_event("response.created", {"type": "response.created", "response": {**response_base, "status": "in_progress"}})
-    yield make_responses_sse_event("response.in_progress", {"type": "response.in_progress", "response": response_base})
+    # response_id 取上游首帧 id（跨协议直通链路是上游真实 id，dict 重建链路是统一 completion_id），
+    # 上游没给才回退 resp_<uuid>。为此 response.created/in_progress 惰性发出——先读到首帧拿 id 再发。
+    response_id: str | None = None
+    response_started = False
+
+    def _response_created_events() -> list[str]:
+        nonlocal response_started, response_id
+        if response_started:
+            return []
+        if not response_id:
+            response_id = f"resp_{uuid.uuid4().hex[:24]}"
+        response_started = True
+        base = {
+            "id": response_id, "object": "response",
+            "created_at": created_at, "status": "in_progress", "model": model, "output": [],
+        }
+        return [
+            make_responses_sse_event("response.created", {"type": "response.created", "response": {**base, "status": "in_progress"}}),
+            make_responses_sse_event("response.in_progress", {"type": "response.in_progress", "response": base}),
+        ]
 
     item_started = False
     part_started = False
     output_text = ""
-    usage = {}
+    usage: dict = {}
     finish_reason = None
+    buffered_tool_calls: list = []
+
     async for chunk_str in openai_stream:
         if isinstance(chunk_str, dict):
             continue
@@ -1484,14 +1532,22 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
                 chunk = json.loads(line_data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
+            if not response_id and chunk.get("id"):
+                response_id = chunk["id"]
             if chunk.get("usage"):
                 usage = chunk.get("usage") or usage
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 if choice.get("finish_reason"):
                     finish_reason = choice.get("finish_reason")
+                if delta.get("tool_calls"):
+                    buffered_tool_calls.extend(delta["tool_calls"])
                 text_delta = delta.get("content") or ""
                 if text_delta:
+                    for ev in _response_created_events():
+                        yield ev
                     if not item_started:
                         item_started = True
                         yield make_responses_sse_event("response.output_item.added", {
@@ -1508,7 +1564,13 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
                     yield make_responses_sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": message_id, "output_index": 0, "content_index": 0, "delta": text_delta,
                     })
-    if not item_started:
+
+    merged_tc = _merge_tool_calls(buffered_tool_calls)
+
+    # 无文本且无工具时补一个空 message item，保留原有行为；有工具且无文本时不发空 message。
+    if not item_started and not merged_tc:
+        for ev in _response_created_events():
+            yield ev
         item_started = True
         part_started = True
         yield make_responses_sse_event("response.output_item.added", {
@@ -1519,26 +1581,75 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
             "type": "response.content_part.added", "item_id": message_id, "output_index": 0, "content_index": 0,
             "part": {"type": "output_text", "text": "", "annotations": []},
         })
-    yield make_responses_sse_event("response.output_text.done", {
-        "type": "response.output_text.done", "item_id": message_id, "output_index": 0, "content_index": 0, "text": output_text,
-    })
-    yield make_responses_sse_event("response.content_part.done", {
-        "type": "response.content_part.done", "item_id": message_id, "output_index": 0, "content_index": 0,
-        "part": {"type": "output_text", "text": output_text, "annotations": []},
-    })
-    output_item = {
-        "type": "message", "id": message_id, "status": "completed", "role": "assistant",
-        "content": [{"type": "output_text", "text": output_text, "annotations": []}],
-    }
-    yield make_responses_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": output_item})
+
+    output_items: list = []
+    # 收尾 message item（仅当有文本或空 message 占位）
+    if item_started:
+        yield make_responses_sse_event("response.output_text.done", {
+            "type": "response.output_text.done", "item_id": message_id, "output_index": 0, "content_index": 0, "text": output_text,
+        })
+        yield make_responses_sse_event("response.content_part.done", {
+            "type": "response.content_part.done", "item_id": message_id, "output_index": 0, "content_index": 0,
+            "part": {"type": "output_text", "text": output_text, "annotations": []},
+        })
+        output_item = {
+            "type": "message", "id": message_id, "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": output_text, "annotations": []}],
+        }
+        yield make_responses_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": output_item})
+        output_items.append(output_item)
+
+    # 发送 function_call 项（之前流式跨协议完全丢失工具调用，这里补全，口径对齐非流式
+    # openai_to_responses_response 的 output 结构：type/id/call_id/name/arguments/status）
+    fc_index = 0
+    for tc in merged_tc:
+        func = tc.get("function") or {}
+        if not isinstance(func, dict):
+            func = {}
+        raw_id = tc.get("id")
+        call_id = raw_id or f"call_{uuid.uuid4().hex[:24]}"
+        if raw_id:
+            fc_item_id = raw_id
+        else:
+            fc_item_id = f"fc_{call_id[5:] if str(call_id).startswith('call_') else call_id}"
+        fc_name = func.get("name") or "tool"
+        fc_args = func.get("arguments") or "{}"
+        output_index = (1 if item_started else 0) + fc_index
+        for ev in _response_created_events():
+            yield ev
+        yield make_responses_sse_event("response.output_item.added", {
+            "type": "response.output_item.added", "output_index": output_index,
+            "item": {"type": "function_call", "id": fc_item_id, "call_id": call_id, "name": fc_name, "arguments": "", "status": "in_progress"},
+        })
+        yield make_responses_sse_event("response.function_call_arguments.delta", {
+            "type": "response.function_call_arguments.delta", "item_id": fc_item_id, "output_index": output_index, "delta": fc_args,
+        })
+        yield make_responses_sse_event("response.function_call_arguments.done", {
+            "type": "response.function_call_arguments.done", "item_id": fc_item_id, "output_index": output_index, "arguments": fc_args,
+        })
+        fc_item = {
+            "type": "function_call", "id": fc_item_id, "call_id": call_id, "name": fc_name,
+            "arguments": fc_args, "status": "completed",
+        }
+        yield make_responses_sse_event("response.output_item.done", {
+            "type": "response.output_item.done", "output_index": output_index, "item": fc_item,
+        })
+        output_items.append(fc_item)
+        fc_index += 1
+
+    for ev in _response_created_events():
+        yield ev
     completed = {
-        "id": response_id, "object": "response", "created_at": created_at, "status": "completed", "model": model,
-        "output": [output_item], "output_text": output_text, "usage": openai_usage_to_responses_usage(usage),
+        "id": response_id, "object": "response",
+        "created_at": created_at, "status": "completed", "model": model,
+        "output": output_items, "output_text": output_text,
+        "usage": openai_usage_to_responses_usage(usage),
     }
     if finish_reason:
         completed["finish_reason"] = finish_reason
     yield make_responses_sse_event("response.completed", {"type": "response.completed", "response": completed})
     yield "data: [DONE]\n\n"
+
 
 
 def _merge_tool_calls(partial_tool_calls: list) -> list:
@@ -1581,7 +1692,12 @@ async def convert_stream_to_anthropic(
     request_messages（OpenAI 格式）仅用于上游不返回 usage 时兜底估算 input_tokens；
     若上游返回了 usage，则优先用上游值。
     """
-    message_id = generate_anthropic_message_id()
+    # message_id 取上游首帧的 id（跨协议直通时是上游真实 chatcmpl-*，dict 重建链路是统一
+    # completion_id），保证客户端看到的 id 与上游/日志一致；上游没给才回退生成。
+    # 为此 message_start 必须惰性发出——先读到首帧拿 id，再发；Anthropic 要求它恒为首事件，
+    # 所以任何 content_block / message_delta 之前都要先 _ensure_message_start()。
+    message_id: str | None = None
+    message_started = False
 
     block_index = 0
     thinking_block_open = False
@@ -1606,22 +1722,28 @@ async def convert_stream_to_anthropic(
         estimated_input_tokens = estimate_tokens_from_text(prompt_text)
         total_input_tokens = estimated_input_tokens
 
-    # message_start
-    yield make_anthropic_sse_event("message_start", {
-        "type": "message_start",
-        "message": {
-            "id": message_id,
-            "type": "message",
-            "role": "assistant",
-            "content": [],
-            "model": model,
-            "stop_reason": None,
-            "stop_sequence": None,
-            "usage": {"input_tokens": total_input_tokens, "output_tokens": 0}
-        }
-    })
-
-    yield make_anthropic_sse_event("ping", {"type": "ping"})
+    def _message_start_events() -> list[str]:
+        """生成 message_start + ping；已发过则返回空列表。"""
+        nonlocal message_started
+        if message_started:
+            return []
+        message_started = True
+        return [
+            make_anthropic_sse_event("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": message_id or generate_anthropic_message_id(),
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": model,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": total_input_tokens, "output_tokens": 0}
+                }
+            }),
+            make_anthropic_sse_event("ping", {"type": "ping"}),
+        ]
 
     async for chunk_str in openai_stream:
         if isinstance(chunk_str, dict) and "_retry_path" in chunk_str:
@@ -1651,6 +1773,9 @@ async def convert_stream_to_anthropic(
             if not choices:
                 continue
 
+            if not message_id and chunk_data.get("id"):
+                message_id = chunk_data["id"]
+
             delta = choices[0].get("delta")
             if not isinstance(delta, dict):
                 # 部分上游在结束帧会回 "delta": [] 之类的非法形态，兜底成空 dict，
@@ -1676,6 +1801,8 @@ async def convert_stream_to_anthropic(
             # reasoning_content → thinking block
             reasoning = delta.get("reasoning_content", "")
             if reasoning:
+                for start_event in _message_start_events():
+                    yield start_event
                 reasoning_text += reasoning
                 if not thinking_block_open:
                     thinking_block_open = True
@@ -1693,6 +1820,8 @@ async def convert_stream_to_anthropic(
             # content → text block
             content = delta.get("content", "")
             if content:
+                for start_event in _message_start_events():
+                    yield start_event
                 output_text += content
                 if thinking_block_open:
                     thinking_block_open = False
@@ -1718,6 +1847,10 @@ async def convert_stream_to_anthropic(
             # tool_calls → buffer
             if delta.get("tool_calls"):
                 buffered_tool_calls.extend(delta["tool_calls"])
+
+    # 循环结束：无论有无内容都要保证 message_start 已发（tool-only / 空流 / 纯 usage 场景）。
+    for start_event in _message_start_events():
+        yield start_event
 
     # 关闭未关闭的 block
     if thinking_block_open:

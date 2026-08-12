@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from typing import Any
 
@@ -306,22 +307,72 @@ class GenericAgent:
                 user = None
             if user and user.get("enabled") and user.get("token"):
                 bound_token = user["token"]
+            elif user and user.get("enabled") and user.get("token_hash"):
+                logger.warning(
+                    "[mcp] bound principal user_id=%s has no recoverable plaintext token; "
+                    "rotate it or provision the token to this Agent runtime",
+                    bound_user_id,
+                )
+
+        # principal 的明文 token 不落库。Agent 调用时签发短生命周期 identity token，
+        # 网关再由 agent_id → agents.mcp_user_id → principal grants 判权。
+        identity_token = ""
+        if bound_user_id is not None:
+            try:
+                import builtin_tool_store
+
+                _row, identity_token = await builtin_tool_store.issue_token(
+                    "agent", str(config.id), display_token=False,
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=6),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[mcp] issue agent identity token failed agent_id=%s: %s", config.id, exc)
 
         tokens: dict[str, str] = {}
+        # 市场 MCP 以本次对话发起者身份调用。token 只存在于本次 Agent
+        # runtime，不返回前端；adapter 会再次核验用户仍为平台管理员。
+        marketplace_services = [svc for svc in services if svc.get("name") == "marketplace-status"]
+        if marketplace_services:
+            try:
+                import builtin_tool_store
+
+                target_id = self._run_as_caller if self._run_as_caller is not None else "__admin__"
+                _row, marketplace_token = await builtin_tool_store.issue_token(
+                    "user", str(target_id), display_token=False,
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=6),
+                )
+                tokens["marketplace-status"] = marketplace_token
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[mcp] issue marketplace identity token failed: %s", exc)
+
         for svc in services:
+            if svc.get("name") == "marketplace-status":
+                continue
             if not svc.get("auth_enabled"):
                 continue
             name = svc.get("name")
             svc_id = svc.get("id")
             if not name or svc_id is None:
                 continue
+            # 新 principal：Agent identity token 由网关映射到绑定 principal 后按 grant 判权。
+            if identity_token:
+                try:
+                    scope = await mcp_plugin_store.get_mcp_principal_grant_scope(
+                        int(bound_user_id), str(name),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[mcp] resolve principal grant failed service=%s: %s", name, exc)
+                    scope = None
+                if scope is not None:
+                    tokens[name] = identity_token
+                    continue
+            # 兼容旧 principal plaintext token + mcp_service_users 授权。
             try:
                 auth = await mcp_plugin_store.get_service_auth(int(svc_id))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[mcp] get_service_auth failed service=%s: %s", name, exc)
                 continue
             allowed = auth.get("allowed_tokens") or set()
-            # 绑定用户 token 已获该服务授权 → 固定用它（保证同一 MCP 用户身份）。
             if bound_token and bound_token in allowed:
                 tokens[name] = bound_token
                 continue

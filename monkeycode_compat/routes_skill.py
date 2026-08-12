@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from .deps import get_current_user
+from .deps import get_current_team_id, get_current_user
 from .models import User
 from .skill_service import skill_service
 
@@ -22,10 +22,16 @@ plugin_router = APIRouter(prefix="/api/v1/plugins", tags=["monkeycode-plugins"])
 
 
 @skill_router.get("")
-async def list_skills(user: User = Depends(get_current_user)) -> list[dict]:
-    return await skill_service.list_skills(str(user.id), role=user.role)
+async def list_skills(
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> list[dict]:
+    return await skill_service.list_skills(str(user.id), team_id=team_id, role=user.role)
 
 
 @plugin_router.get("")
-async def list_plugins(user: User = Depends(get_current_user)) -> list[dict]:
-    return await skill_service.list_plugins(str(user.id), role=user.role)
+async def list_plugins(
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> list[dict]:
+    return await skill_service.list_plugins(str(user.id), team_id=team_id, role=user.role)

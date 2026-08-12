@@ -308,7 +308,38 @@ def parse_mail_recipients(raw: str) -> list[str]:
     return addresses
 
 
-def parse_mail_body(raw: str) -> tuple[str, str]:
+_FORWARDED_HEADER_START_RE = re.compile(r"(?im)^From:[ \t]+")
+
+
+def _extract_forwarded_bodies(text: str, html: str, *, is_multipart: bool) -> tuple[str, str]:
+    """Decode one serialized message that a forwarding service placed in a text body."""
+    if not text or html or is_multipart:
+        return text, html
+
+    for match in _FORWARDED_HEADER_START_RE.finditer(text):
+        candidate = text[match.start():]
+        header_end = re.search(r"\r?\n\r?\n", candidate)
+        if not header_end:
+            continue
+        try:
+            forwarded = email.message_from_string(candidate, policy=policy.default)
+        except Exception:
+            continue
+        if not all(forwarded.get(name) for name in (
+            "From", "To", "Subject", "Content-Type", "Content-Transfer-Encoding"
+        )):
+            continue
+        if forwarded.is_multipart() or forwarded.get_content_type() not in ("text/plain", "text/html"):
+            continue
+
+        forwarded_text, forwarded_html = parse_mail_body(candidate, _decode_forwarded=False)
+        decoded = forwarded_html if forwarded.get_content_type() == "text/html" else forwarded_text
+        if decoded and decoded.strip() and decoded != text:
+            return forwarded_text, forwarded_html
+    return text, html
+
+
+def parse_mail_body(raw: str, *, _decode_forwarded: bool = True) -> tuple[str, str]:
     """Return decoded text and HTML bodies without executing either one."""
     if not raw:
         return "", ""
@@ -328,6 +359,8 @@ def parse_mail_body(raw: str) -> tuple[str, str]:
             html = _part_content(part)
     if not text and not html:
         text = raw
+    if _decode_forwarded:
+        text, html = _extract_forwarded_bodies(text, html, is_multipart=message.is_multipart())
     return text, html
 
 

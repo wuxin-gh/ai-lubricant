@@ -8,7 +8,9 @@
 import type {
   AddGitIdentityReq,
   ApiEnvelope,
+  AssignIssueReq,
   CheckModelResp,
+  CreateIssueReq,
   CreateModelReq,
   CreateProjectReq,
   CreateTaskReq,
@@ -18,6 +20,7 @@ import type {
   Model,
   Node,
   Project,
+  ProjectIssue,
   ProjectTask,
   ProviderModelItem,
   Skill,
@@ -26,6 +29,7 @@ import type {
   UserStatus,
 } from './types';
 import { base64Encode } from '@/messages/base64';
+import type { UserTaskSummary } from './task';
 import { normalizeData } from './endpointMap';
 
 export const DEFAULT_BASE_URL = 'https://monkeycode-ai.com';
@@ -110,7 +114,7 @@ function buildQuery(query?: Query): string {
 }
 
 interface RequestOpts {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   query?: Query;
   body?: unknown;
 }
@@ -219,6 +223,45 @@ export async function getProjectDetail(id: string): Promise<Project | null> {
   return resp.data ?? null;
 }
 
+/** 项目下需求/bug 列表。筛选参数直接透传后端双状态线接口。 */
+export async function listIssues(projectId: string, filters: {
+  type?: 'requirement' | 'bug';
+  status?: string;
+  priority?: number;
+} = {}): Promise<ProjectIssue[]> {
+  const resp = await request<ProjectIssue[]>(`/api/v1/users/projects/${projectId}/issues`, { query: filters });
+  return Array.isArray(resp.data) ? resp.data : [];
+}
+
+/** 创建需求或 bug。服务端统一将初始状态设为 unassigned。 */
+export async function createIssue(projectId: string, req: CreateIssueReq): Promise<ProjectIssue | null> {
+  const resp = await request<ProjectIssue>(`/api/v1/users/projects/${projectId}/issues`, { method: 'POST', body: req });
+  return resp.data ?? null;
+}
+
+/** 更新 issue 字段（包括人工状态变更）。 */
+export function updateIssue(projectId: string, issueId: string, fields: Partial<ProjectIssue>) {
+  return request(`/api/v1/users/projects/${projectId}/issues/${issueId}`, { method: 'PUT', body: fields });
+}
+
+/** 分配 issue 并创建对应 coding task。 */
+export async function assignIssue(projectId: string, issueId: string, req: AssignIssueReq) {
+  const resp = await request<{ issue?: ProjectIssue; task?: UserTaskSummary }>(
+    `/api/v1/users/projects/${projectId}/issues/${issueId}/assign`,
+    { method: 'POST', body: req },
+  );
+  return resp.data;
+}
+
+/** 人工确认/退回设计文档或 bug 根因。 */
+export async function confirmIssue(projectId: string, issueId: string, confirmed: boolean, comment?: string) {
+  const resp = await request<{ issue?: ProjectIssue; task?: UserTaskSummary }>(
+    `/api/v1/users/projects/${projectId}/issues/${issueId}/confirm`,
+    { method: 'POST', body: { approve: confirmed, note: comment } },
+  );
+  return resp.data;
+}
+
 /** 创建项目（关联一个已绑定的 Git 身份 + 仓库）。对齐 Web add-project。 */
 export async function createProject(req: CreateProjectReq): Promise<Project | null> {
   const resp = await request<Project>('/api/v1/users/projects', { method: 'POST', body: req });
@@ -263,6 +306,43 @@ export async function getTaskDetail(id: string): Promise<ProjectTask | null> {
 export async function listModels(): Promise<Model[]> {
   const resp = await request<{ models?: Model[] }>('/api/v1/users/models');
   return resp.data?.models ?? [];
+}
+
+// ── 编辑器（只读）──────────────────────────────────────────────────────
+// 后端 /api/v1/users/editors 返回当前用户拥有的编辑器工作区列表（裸数组），
+// /{id}/files?path= 读目录（is_dir:true 返回 entries）或文件内容（utf-8/base64）。
+
+export interface EditorEntry {
+  id: string;
+  name?: string;
+  project_id?: string;
+  provider?: string;
+  branch?: string;
+  workdir?: string;
+  node_id?: string;
+  status?: string;
+  created_at?: string;
+}
+
+/** 当前用户拥有的编辑器工作区列表。 */
+export async function listEditors(): Promise<EditorEntry[]> {
+  const resp = await request<EditorEntry[]>('/api/v1/users/editors');
+  return Array.isArray(resp.data) ? resp.data : [];
+}
+
+export interface EditorFileListResp {
+  path: string;
+  is_dir: boolean;
+  entries?: { name: string; size: number; is_dir: boolean }[];
+  content?: string;
+  encoding?: 'utf-8' | 'base64';
+  truncated?: boolean;
+}
+
+/** 读编辑器工作区内的目录或小文件（4MiB 上限，只读）。 */
+export async function readEditorFiles(editorId: string, path = '/'): Promise<EditorFileListResp> {
+  const resp = await request<EditorFileListResp>(`/api/v1/users/editors/${editorId}/files`, { query: { path } });
+  return (resp.data as EditorFileListResp) ?? { path, is_dir: true, entries: [] };
 }
 
 /** 创建当前用户的自有模型配置。 */

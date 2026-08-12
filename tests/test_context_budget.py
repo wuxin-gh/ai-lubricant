@@ -32,6 +32,41 @@ def patch_model_dependencies(monkeypatch):
     monkeypatch.setattr(main, "ModelClientPool", _FakeModelClientPool)
 
 
+def test_prepare_client_request_body_rejects_internal_scheme_model_before_config_lookup(monkeypatch):
+    async def unexpected_lookup(api_key):
+        raise AssertionError("internal model must be rejected before API key config lookup")
+
+    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_key", unexpected_lookup)
+    internal_id = f"opus{main.model_catalog.SCHEME_GROUP_SEP}1"
+
+    for protocol, endpoint in (
+        ("openai", "/v1/chat/completions"),
+        ("responses", "/v1/responses"),
+        ("anthropic", "/v1/messages"),
+        ("openai", "/v1/images/generations"),
+        ("openai", "/v1/audio/speech"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(main._prepare_client_request_body(
+                {"model": internal_id},
+                "sk-test",
+                {},
+                endpoint,
+                protocol,
+            ))
+
+        assert exc.value.status_code == 400
+        assert exc.value.detail == {
+            "error": {
+                "message": "The requested model is not available.",
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+                "param": "model",
+            }
+        }
+        assert internal_id not in str(exc.value.detail)
+
+
 def test_prepare_client_request_body_applies_matching_api_key_thinking(monkeypatch):
     async def fake_get_api_key_by_key(api_key):
         assert api_key == "sk-test"

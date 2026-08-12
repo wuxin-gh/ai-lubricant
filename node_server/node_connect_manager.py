@@ -28,6 +28,19 @@ from .registry import Connection, Registry
 # proxy tunnel before giving up — reset on every chunk (idle timeout).
 PROXY_RESPONSE_TIMEOUT = 120.0
 
+# 长连接流（SSE）的空闲上限。SSE 合法地可以长时间无数据（MCP 会话空闲时不发事件），
+# 用 120s 会把节点托管 MCP 的连接切断，所以流式响应改用这个更宽的空闲上限；仍保留
+# 上限而非无限等待，避免节点静默死亡后隧道队列永久挂住。
+STREAM_RESPONSE_TIMEOUT = 3600.0
+
+
+def _is_streaming(headers: dict) -> bool:
+    """响应是否为开放式流（SSE）。据此选空闲超时，见 STREAM_RESPONSE_TIMEOUT。"""
+    for key, value in (headers or {}).items():
+        if key.lower() == "content-type" and "text/event-stream" in str(value).lower():
+            return True
+    return False
+
 
 class NodeProxyTunnel:
     """One forward-HTTP-proxy request/response exchange over a node.
@@ -109,6 +122,10 @@ class NodeProxyResponse:
         self.status: int = int(first.status) or 200
         self.headers: dict = {k: v for k, v in first.headers.items()}
         self._first = first
+        # SSE 等流式响应用更宽的空闲上限，否则空闲的 MCP 会话会被 120s 切断
+        self._idle_timeout = (
+            STREAM_RESPONSE_TIMEOUT if _is_streaming(self.headers) else PROXY_RESPONSE_TIMEOUT
+        )
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         """Yield body chunks until the response is done."""
@@ -118,7 +135,7 @@ class NodeProxyResponse:
             if self._first.done:
                 return
             while True:
-                chunk = await _await_next(self._tunnel._recv_queue)
+                chunk = await _await_next(self._tunnel._recv_queue, self._idle_timeout)
                 if chunk is None:
                     return
                 if (chunk.error or "").strip():
@@ -145,9 +162,11 @@ async def _await_first(queue: asyncio.Queue) -> Optional["pb.NodeTunnelResponse"
         return None
 
 
-async def _await_next(queue: asyncio.Queue) -> Optional["pb.NodeTunnelResponse"]:
+async def _await_next(
+    queue: asyncio.Queue, timeout: float = PROXY_RESPONSE_TIMEOUT
+) -> Optional["pb.NodeTunnelResponse"]:
     try:
-        return await asyncio.wait_for(queue.get(), timeout=PROXY_RESPONSE_TIMEOUT)
+        return await asyncio.wait_for(queue.get(), timeout=timeout)
     except asyncio.TimeoutError:
         return None
     except Exception as exc:  # noqa: BLE001

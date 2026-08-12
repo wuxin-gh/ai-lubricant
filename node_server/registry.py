@@ -87,6 +87,7 @@ class Connection:
         self._closed = False
         self._last_heartbeat_at: Optional[datetime] = None
         self._active_session_ids: list[str] = []
+        self._active_terminal_ids: list[str] = []
         self._last_error_code = ""
         self._last_error_message = ""
 
@@ -96,6 +97,10 @@ class Connection:
         self._acks: dict[str, asyncio.Future] = {}
         # request_id -> Future[NodeHostExecResult]
         self._host_execs: dict[str, asyncio.Future] = {}
+        # upload_id -> Future[NodeFileUploadResult]. One waiter per in-flight
+        # chunk: the uploader awaits each chunk's ack before sending the next, so
+        # a single upload never has two outstanding futures under the same id.
+        self._file_uploads: dict[str, asyncio.Future] = {}
         # tunnel_id -> asyncio.Queue[NodeTunnelResponse]. Shared by the
         # reverse-proxy tunnel (session-local service) and the forward HTTP
         # proxy (node mode); both deliver the node's streamed HTTP response
@@ -106,6 +111,10 @@ class Connection:
         # by terminal_id; the websocket bridge consumes them. A None sentinel is
         # enqueued on close() to wake a blocked consumer.
         self._terminals: dict[str, asyncio.Queue] = {}
+        # request_id -> Future[NodeTerminalListResult]. The management console
+        # asks for the node's open host terminals; the node's reply is correlated
+        # by request_id and delivered here.
+        self._terminal_lists: dict[str, asyncio.Future] = {}
 
     # ── downstream channel ────────────────────────────────────────────────
     async def downstream_get(self) -> Optional["pb.NodeDownstreamFrame"]:
@@ -130,6 +139,18 @@ class Connection:
     def note_heartbeat(self, active_session_ids: Optional[list[str]]) -> None:
         self._last_heartbeat_at = _utcnow()
         self._active_session_ids = list(active_session_ids or [])
+
+    def note_active_terminal_ids(self, terminal_ids: list[str]) -> None:
+        """Record the host terminals the node reports as still alive.
+
+        A host PTY outlives the control stream, so after a reconnect (or a server
+        restart) this is how the server learns which terminals it can reattach to
+        instead of assuming they died with the old connection.
+        """
+        self._active_terminal_ids = list(terminal_ids or [])
+
+    def active_terminal_ids(self) -> list[str]:
+        return list(self._active_terminal_ids)
 
     def note_error(self, code: str, message: str) -> None:
         self._last_error_code = code
@@ -204,6 +225,22 @@ class Connection:
         if fut is not None and not fut.done():
             fut.set_result(result)
 
+    # ── chunked host file uploads ─────────────────────────────────────────
+    def await_file_upload(self, upload_id: str) -> asyncio.Future:
+        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        self._file_uploads[upload_id] = fut
+        return fut
+
+    def cancel_file_upload(self, upload_id: str) -> None:
+        self._file_uploads.pop(upload_id, None)
+
+    def deliver_file_upload(self, result: Optional["pb.NodeFileUploadResult"]) -> None:
+        if result is None:
+            return
+        fut = self._file_uploads.pop(result.upload_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(result)
+
     # ── reverse-proxy tunnels ─────────────────────────────────────────────
     def open_tunnel(self, tunnel_id: str) -> asyncio.Queue:
         ch: asyncio.Queue = asyncio.Queue(maxsize=TUNNEL_RESPONSE_BUFFER)
@@ -258,6 +295,23 @@ class Connection:
         except asyncio.QueueFull:
             pass
 
+    # ── terminal-list queries (management console) ─────────────────────────
+    def await_terminal_list(self, request_id: str) -> asyncio.Future:
+        """Register a one-shot waiter for a NodeTerminalListResult."""
+        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        self._terminal_lists[request_id] = fut
+        return fut
+
+    def cancel_terminal_list(self, request_id: str) -> None:
+        self._terminal_lists.pop(request_id, None)
+
+    def deliver_terminal_list(self, result: Optional["pb.NodeTerminalListResult"]) -> None:
+        if result is None:
+            return
+        fut = self._terminal_lists.pop(result.request_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(result)
+
     # ── teardown ──────────────────────────────────────────────────────────
     def close(self) -> None:
         if self._closed:
@@ -277,6 +331,19 @@ class Connection:
             if not fut.done():
                 fut.set_exception(ConnectionError(f"node {self.node_id} disconnected"))
         self._host_execs.clear()
+        # A console waiting on a terminal list must fail fast rather than block
+        # for the dispatch timeout: the node that would have answered is gone.
+        for fut in self._terminal_lists.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError(f"node {self.node_id} disconnected"))
+        self._terminal_lists.clear()
+        # An upload waiting on a chunk ack must fail immediately rather than
+        # blocking for the dispatch timeout; the node drops its temp file when
+        # the connection goes away, so the upload cannot be resumed anyway.
+        for fut in self._file_uploads.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError(f"node {self.node_id} disconnected"))
+        self._file_uploads.clear()
         # Wake any tunnel consumers (reverse-proxy + node-mode forward proxy)
         # blocked on their queue with a None sentinel — both treat None as
         # "stream ended". Without this a request streaming a response when the
@@ -295,6 +362,12 @@ class Connection:
             except asyncio.QueueFull:
                 pass
         self._terminals.clear()
+        # Fail any pending terminal-list queries so the management console's
+        # refetch doesn't block past the dispatch timeout.
+        for fut in self._terminal_lists.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError(f"node {self.node_id} disconnected"))
+        self._terminal_lists.clear()
 
     @property
     def closed(self) -> bool:

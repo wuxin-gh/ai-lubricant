@@ -10571,6 +10571,8 @@ type NodeUpstreamFrame struct {
 	//	*NodeUpstreamFrame_TerminalOutput
 	//	*NodeUpstreamFrame_TerminalExit
 	//	*NodeUpstreamFrame_HostExecResult
+	//	*NodeUpstreamFrame_FileUploadResult
+	//	*NodeUpstreamFrame_TerminalListResult
 	Frame         isNodeUpstreamFrame_Frame `protobuf_oneof:"frame"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -10719,6 +10721,24 @@ func (x *NodeUpstreamFrame) GetHostExecResult() *NodeHostExecResult {
 	return nil
 }
 
+func (x *NodeUpstreamFrame) GetFileUploadResult() *NodeFileUploadResult {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeUpstreamFrame_FileUploadResult); ok {
+			return x.FileUploadResult
+		}
+	}
+	return nil
+}
+
+func (x *NodeUpstreamFrame) GetTerminalListResult() *NodeTerminalListResult {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeUpstreamFrame_TerminalListResult); ok {
+			return x.TerminalListResult
+		}
+	}
+	return nil
+}
+
 type isNodeUpstreamFrame_Frame interface {
 	isNodeUpstreamFrame_Frame()
 }
@@ -10779,6 +10799,17 @@ type NodeUpstreamFrame_HostExecResult struct {
 	HostExecResult *NodeHostExecResult `protobuf:"bytes,11,opt,name=host_exec_result,json=hostExecResult,proto3,oneof"`
 }
 
+type NodeUpstreamFrame_FileUploadResult struct {
+	// Host file upload: per-chunk result correlated by upload_id.
+	FileUploadResult *NodeFileUploadResult `protobuf:"bytes,12,opt,name=file_upload_result,json=fileUploadResult,proto3,oneof"`
+}
+
+type NodeUpstreamFrame_TerminalListResult struct {
+	// Host terminals still open on this node, with the command each most recently
+	// submitted. Reply to NodeTerminalListRequest, correlated by request_id.
+	TerminalListResult *NodeTerminalListResult `protobuf:"bytes,13,opt,name=terminal_list_result,json=terminalListResult,proto3,oneof"`
+}
+
 func (*NodeUpstreamFrame_Register) isNodeUpstreamFrame_Frame() {}
 
 func (*NodeUpstreamFrame_Heartbeat) isNodeUpstreamFrame_Frame() {}
@@ -10800,6 +10831,10 @@ func (*NodeUpstreamFrame_TerminalOutput) isNodeUpstreamFrame_Frame() {}
 func (*NodeUpstreamFrame_TerminalExit) isNodeUpstreamFrame_Frame() {}
 
 func (*NodeUpstreamFrame_HostExecResult) isNodeUpstreamFrame_Frame() {}
+
+func (*NodeUpstreamFrame_FileUploadResult) isNodeUpstreamFrame_Frame() {}
+
+func (*NodeUpstreamFrame_TerminalListResult) isNodeUpstreamFrame_Frame() {}
 
 // NodeDownstreamFrame: server → node. Session lifecycle commands pushed over
 // the node's already-established outbound stream.
@@ -10830,11 +10865,17 @@ type NodeDownstreamFrame struct {
 	//	*NodeDownstreamFrame_ProxyRequest
 	//	*NodeDownstreamFrame_ManageEditor
 	//	*NodeDownstreamFrame_SelfUpgrade
+	//	*NodeDownstreamFrame_RuntimeUpgrade
 	//	*NodeDownstreamFrame_TerminalOpen
 	//	*NodeDownstreamFrame_TerminalInput
 	//	*NodeDownstreamFrame_TerminalResize
 	//	*NodeDownstreamFrame_TerminalClose
+	//	*NodeDownstreamFrame_TerminalAttach
+	//	*NodeDownstreamFrame_TerminalList
+	//	*NodeDownstreamFrame_TerminalInterrupt
 	//	*NodeDownstreamFrame_HostExec
+	//	*NodeDownstreamFrame_FileUpload
+	//	*NodeDownstreamFrame_PublicIpLookupConfig
 	Frame         isNodeDownstreamFrame_Frame `protobuf_oneof:"frame"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -11080,6 +11121,15 @@ func (x *NodeDownstreamFrame) GetSelfUpgrade() *NodeSelfUpgrade {
 	return nil
 }
 
+func (x *NodeDownstreamFrame) GetRuntimeUpgrade() *NodeRuntimeUpgrade {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_RuntimeUpgrade); ok {
+			return x.RuntimeUpgrade
+		}
+	}
+	return nil
+}
+
 func (x *NodeDownstreamFrame) GetTerminalOpen() *NodeTerminalOpen {
 	if x != nil {
 		if x, ok := x.Frame.(*NodeDownstreamFrame_TerminalOpen); ok {
@@ -11116,10 +11166,55 @@ func (x *NodeDownstreamFrame) GetTerminalClose() *NodeTerminalClose {
 	return nil
 }
 
+func (x *NodeDownstreamFrame) GetTerminalAttach() *NodeTerminalAttach {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_TerminalAttach); ok {
+			return x.TerminalAttach
+		}
+	}
+	return nil
+}
+
+func (x *NodeDownstreamFrame) GetTerminalList() *NodeTerminalListRequest {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_TerminalList); ok {
+			return x.TerminalList
+		}
+	}
+	return nil
+}
+
+func (x *NodeDownstreamFrame) GetTerminalInterrupt() *NodeTerminalInterrupt {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_TerminalInterrupt); ok {
+			return x.TerminalInterrupt
+		}
+	}
+	return nil
+}
+
 func (x *NodeDownstreamFrame) GetHostExec() *NodeHostExecRequest {
 	if x != nil {
 		if x, ok := x.Frame.(*NodeDownstreamFrame_HostExec); ok {
 			return x.HostExec
+		}
+	}
+	return nil
+}
+
+func (x *NodeDownstreamFrame) GetFileUpload() *NodeFileUploadRequest {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_FileUpload); ok {
+			return x.FileUpload
+		}
+	}
+	return nil
+}
+
+func (x *NodeDownstreamFrame) GetPublicIpLookupConfig() *NodePublicIPLookupConfig {
+	if x != nil {
+		if x, ok := x.Frame.(*NodeDownstreamFrame_PublicIpLookupConfig); ok {
+			return x.PublicIpLookupConfig
 		}
 	}
 	return nil
@@ -11260,6 +11355,13 @@ type NodeDownstreamFrame_SelfUpgrade struct {
 	SelfUpgrade *NodeSelfUpgrade `protobuf:"bytes,23,opt,name=self_upgrade,json=selfUpgrade,proto3,oneof"`
 }
 
+type NodeDownstreamFrame_RuntimeUpgrade struct {
+	// Ask a node to update its separately packaged JavaScript runtime. Unlike
+	// self_upgrade this does not restart the Go process; newly started editor
+	// sessions use the replacement runtime after the node acks completion.
+	RuntimeUpgrade *NodeRuntimeUpgrade `protobuf:"bytes,34,opt,name=runtime_upgrade,json=runtimeUpgrade,proto3,oneof"`
+}
+
 type NodeDownstreamFrame_TerminalOpen struct {
 	// ─── Host terminal (management console shell) ───────────────────────────
 	// Server -> node: open an interactive PTY shell on the node's HOST (not a
@@ -11285,9 +11387,45 @@ type NodeDownstreamFrame_TerminalClose struct {
 	TerminalClose *NodeTerminalClose `protobuf:"bytes,27,opt,name=terminal_close,json=terminalClose,proto3,oneof"`
 }
 
+type NodeDownstreamFrame_TerminalAttach struct {
+	// Server -> node: reattach to a terminal that already exists on the node,
+	// resuming its output stream after `after_sequence`. Sent on a NodeConnect
+	// reconnect: the PTY (and its foreground processes) survived the dropped
+	// stream, so the server asks the node to resume streaming rather than opening
+	// a fresh shell. The node replies with buffered NodeTerminalOutput frames, or
+	// a NodeTerminalExit carrying error="terminal_not_found" if it is really gone.
+	TerminalAttach *NodeTerminalAttach `protobuf:"bytes,31,opt,name=terminal_attach,json=terminalAttach,proto3,oneof"`
+}
+
+type NodeDownstreamFrame_TerminalList struct {
+	// Server -> node: report every host terminal this node still has open, with
+	// the command each one most recently submitted. This is what the management
+	// console's terminal tab renders — the node is the source of truth for which
+	// PTYs exist, so the server asks rather than trusting its own bookkeeping.
+	TerminalList *NodeTerminalListRequest `protobuf:"bytes,32,opt,name=terminal_list,json=terminalList,proto3,oneof"`
+}
+
+type NodeDownstreamFrame_TerminalInterrupt struct {
+	// Server -> node: interrupt whatever the terminal is currently running by
+	// writing the interrupt character into its PTY. This ends the running command
+	// and hands the prompt back; it does NOT close the terminal.
+	TerminalInterrupt *NodeTerminalInterrupt `protobuf:"bytes,33,opt,name=terminal_interrupt,json=terminalInterrupt,proto3,oneof"`
+}
+
 type NodeDownstreamFrame_HostExec struct {
 	// Server -> node: execute one host-shell command and return structured output.
 	HostExec *NodeHostExecRequest `protobuf:"bytes,28,opt,name=host_exec,json=hostExec,proto3,oneof"`
+}
+
+type NodeDownstreamFrame_FileUpload struct {
+	// Server -> node: one chunk of a host file upload, correlated by upload_id.
+	FileUpload *NodeFileUploadRequest `protobuf:"bytes,30,opt,name=file_upload,json=fileUpload,proto3,oneof"`
+}
+
+type NodeDownstreamFrame_PublicIpLookupConfig struct {
+	// Global public-IP lookup configuration. The common node client consumes
+	// this snapshot; role-specific handlers never see it.
+	PublicIpLookupConfig *NodePublicIPLookupConfig `protobuf:"bytes,29,opt,name=public_ip_lookup_config,json=publicIpLookupConfig,proto3,oneof"`
 }
 
 func (*NodeDownstreamFrame_Registered) isNodeDownstreamFrame_Frame() {}
@@ -11332,6 +11470,8 @@ func (*NodeDownstreamFrame_ManageEditor) isNodeDownstreamFrame_Frame() {}
 
 func (*NodeDownstreamFrame_SelfUpgrade) isNodeDownstreamFrame_Frame() {}
 
+func (*NodeDownstreamFrame_RuntimeUpgrade) isNodeDownstreamFrame_Frame() {}
+
 func (*NodeDownstreamFrame_TerminalOpen) isNodeDownstreamFrame_Frame() {}
 
 func (*NodeDownstreamFrame_TerminalInput) isNodeDownstreamFrame_Frame() {}
@@ -11340,7 +11480,17 @@ func (*NodeDownstreamFrame_TerminalResize) isNodeDownstreamFrame_Frame() {}
 
 func (*NodeDownstreamFrame_TerminalClose) isNodeDownstreamFrame_Frame() {}
 
+func (*NodeDownstreamFrame_TerminalAttach) isNodeDownstreamFrame_Frame() {}
+
+func (*NodeDownstreamFrame_TerminalList) isNodeDownstreamFrame_Frame() {}
+
+func (*NodeDownstreamFrame_TerminalInterrupt) isNodeDownstreamFrame_Frame() {}
+
 func (*NodeDownstreamFrame_HostExec) isNodeDownstreamFrame_Frame() {}
+
+func (*NodeDownstreamFrame_FileUpload) isNodeDownstreamFrame_Frame() {}
+
+func (*NodeDownstreamFrame_PublicIpLookupConfig) isNodeDownstreamFrame_Frame() {}
 
 // Server -> node: install or upgrade one editor CLI. editor is one of
 // claude/codex/gemini/opencode (case-insensitive); unknown values fail the ack.
@@ -11397,17 +11547,28 @@ func (x *NodeManageEditor) GetAction() EditorAction {
 }
 
 // Server -> node: self-upgrade the node binary. download_url is the full address
-// of the platform build for this node's os/arch (served by the public binaries
-// mirror so the node needs no admin session). sha256, when non-empty, is checked
+// of the release asset for this node's os/arch (a public GitHub release direct
+// link; the node needs no admin session). sha256, when non-empty, is checked
 // before the binary is swapped in. target_version is informational (the version
 // the server expects after restart).
+//
+// The proxy_* fields let the server hand the node an egress route for the
+// download, since a node behind a restricted network may not reach GitHub
+// directly. Empty proxy_mode means download directly.
 type NodeSelfUpgrade struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TargetVersion string                 `protobuf:"bytes,1,opt,name=target_version,json=targetVersion,proto3" json:"target_version,omitempty"`
 	DownloadUrl   string                 `protobuf:"bytes,2,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
 	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// "" | "network" | "url_prefix"
+	ProxyMode string `protobuf:"bytes,4,opt,name=proxy_mode,json=proxyMode,proto3" json:"proxy_mode,omitempty"`
+	// network mode: full proxy URL (http/https/socks5, credentials pre-injected).
+	ProxyUrl string `protobuf:"bytes,5,opt,name=proxy_url,json=proxyUrl,proto3" json:"proxy_url,omitempty"`
+	// url_prefix mode: reverse-proxy prefix (Cloudflare Worker style) the node
+	// prepends to download_url.
+	ProxyUrlPrefix string `protobuf:"bytes,6,opt,name=proxy_url_prefix,json=proxyUrlPrefix,proto3" json:"proxy_url_prefix,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *NodeSelfUpgrade) Reset() {
@@ -11461,6 +11622,115 @@ func (x *NodeSelfUpgrade) GetSha256() string {
 	return ""
 }
 
+func (x *NodeSelfUpgrade) GetProxyMode() string {
+	if x != nil {
+		return x.ProxyMode
+	}
+	return ""
+}
+
+func (x *NodeSelfUpgrade) GetProxyUrl() string {
+	if x != nil {
+		return x.ProxyUrl
+	}
+	return ""
+}
+
+func (x *NodeSelfUpgrade) GetProxyUrlPrefix() string {
+	if x != nil {
+		return x.ProxyUrlPrefix
+	}
+	return ""
+}
+
+// Server -> node: update the separately packaged JavaScript runtime. The node
+// downloads a platform-specific tar.gz, verifies sha256, extracts into a staged
+// directory, and atomically switches the managed runtime directory. No Go
+// process restart is required. proxy_* mirrors NodeSelfUpgrade.
+type NodeRuntimeUpgrade struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	TargetVersion  string                 `protobuf:"bytes,1,opt,name=target_version,json=targetVersion,proto3" json:"target_version,omitempty"`
+	DownloadUrl    string                 `protobuf:"bytes,2,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
+	Sha256         string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	ProxyMode      string                 `protobuf:"bytes,4,opt,name=proxy_mode,json=proxyMode,proto3" json:"proxy_mode,omitempty"`
+	ProxyUrl       string                 `protobuf:"bytes,5,opt,name=proxy_url,json=proxyUrl,proto3" json:"proxy_url,omitempty"`
+	ProxyUrlPrefix string                 `protobuf:"bytes,6,opt,name=proxy_url_prefix,json=proxyUrlPrefix,proto3" json:"proxy_url_prefix,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *NodeRuntimeUpgrade) Reset() {
+	*x = NodeRuntimeUpgrade{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[130]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeRuntimeUpgrade) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeRuntimeUpgrade) ProtoMessage() {}
+
+func (x *NodeRuntimeUpgrade) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[130]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeRuntimeUpgrade.ProtoReflect.Descriptor instead.
+func (*NodeRuntimeUpgrade) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{130}
+}
+
+func (x *NodeRuntimeUpgrade) GetTargetVersion() string {
+	if x != nil {
+		return x.TargetVersion
+	}
+	return ""
+}
+
+func (x *NodeRuntimeUpgrade) GetDownloadUrl() string {
+	if x != nil {
+		return x.DownloadUrl
+	}
+	return ""
+}
+
+func (x *NodeRuntimeUpgrade) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *NodeRuntimeUpgrade) GetProxyMode() string {
+	if x != nil {
+		return x.ProxyMode
+	}
+	return ""
+}
+
+func (x *NodeRuntimeUpgrade) GetProxyUrl() string {
+	if x != nil {
+		return x.ProxyUrl
+	}
+	return ""
+}
+
+func (x *NodeRuntimeUpgrade) GetProxyUrlPrefix() string {
+	if x != nil {
+		return x.ProxyUrlPrefix
+	}
+	return ""
+}
+
 // Server -> node: open a host-shell terminal. cwd empty means the node's own
 // user home directory (os.UserHomeDir()); shell empty means the node's
 // platform default ($SHELL / bash / sh on unix, powershell.exe / cmd.exe on
@@ -11483,7 +11753,7 @@ type NodeTerminalOpen struct {
 
 func (x *NodeTerminalOpen) Reset() {
 	*x = NodeTerminalOpen{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[130]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11495,7 +11765,7 @@ func (x *NodeTerminalOpen) String() string {
 func (*NodeTerminalOpen) ProtoMessage() {}
 
 func (x *NodeTerminalOpen) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[130]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11508,7 +11778,7 @@ func (x *NodeTerminalOpen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalOpen.ProtoReflect.Descriptor instead.
 func (*NodeTerminalOpen) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{130}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *NodeTerminalOpen) GetTerminalId() string {
@@ -11557,7 +11827,7 @@ type NodeTerminalInput struct {
 
 func (x *NodeTerminalInput) Reset() {
 	*x = NodeTerminalInput{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[131]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11569,7 +11839,7 @@ func (x *NodeTerminalInput) String() string {
 func (*NodeTerminalInput) ProtoMessage() {}
 
 func (x *NodeTerminalInput) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[131]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11582,7 +11852,7 @@ func (x *NodeTerminalInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalInput.ProtoReflect.Descriptor instead.
 func (*NodeTerminalInput) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{131}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *NodeTerminalInput) GetTerminalId() string {
@@ -11610,7 +11880,7 @@ type NodeTerminalResize struct {
 
 func (x *NodeTerminalResize) Reset() {
 	*x = NodeTerminalResize{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[132]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11622,7 +11892,7 @@ func (x *NodeTerminalResize) String() string {
 func (*NodeTerminalResize) ProtoMessage() {}
 
 func (x *NodeTerminalResize) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[132]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11635,7 +11905,7 @@ func (x *NodeTerminalResize) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalResize.ProtoReflect.Descriptor instead.
 func (*NodeTerminalResize) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{132}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *NodeTerminalResize) GetTerminalId() string {
@@ -11662,7 +11932,7 @@ type NodeTerminalClose struct {
 
 func (x *NodeTerminalClose) Reset() {
 	*x = NodeTerminalClose{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[133]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11674,7 +11944,7 @@ func (x *NodeTerminalClose) String() string {
 func (*NodeTerminalClose) ProtoMessage() {}
 
 func (x *NodeTerminalClose) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[133]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11687,7 +11957,7 @@ func (x *NodeTerminalClose) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalClose.ProtoReflect.Descriptor instead.
 func (*NodeTerminalClose) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{133}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *NodeTerminalClose) GetTerminalId() string {
@@ -11697,19 +11967,345 @@ func (x *NodeTerminalClose) GetTerminalId() string {
 	return ""
 }
 
-// Node -> server: PTY output bytes (stdout+stderr interleaved, as the PTY
-// itself interleaves them).
-type NodeTerminalOutput struct {
+// Server -> node: resume streaming an EXISTING terminal after a NodeConnect
+// reconnect. The node keeps its PTYs alive across a dropped control stream, so a
+// reconnect must reattach rather than open a new shell (which would lose cwd and
+// any running foreground process).
+//
+// after_sequence is the sequence number of the last NodeTerminalOutput the server
+// successfully handed to a browser. The node replays whatever it still holds in
+// its bounded per-terminal buffer beyond that point, then resumes live streaming.
+// If the requested point has already been evicted from the buffer, the node sets
+// replay_truncated on the first frame so the UI can say output was dropped
+// instead of silently presenting a gap as continuous.
+type NodeTerminalAttach struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TerminalId    string                 `protobuf:"bytes,1,opt,name=terminal_id,json=terminalId,proto3" json:"terminal_id,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	AfterSequence uint64                 `protobuf:"varint,2,opt,name=after_sequence,json=afterSequence,proto3" json:"after_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
+func (x *NodeTerminalAttach) Reset() {
+	*x = NodeTerminalAttach{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[135]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeTerminalAttach) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeTerminalAttach) ProtoMessage() {}
+
+func (x *NodeTerminalAttach) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[135]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeTerminalAttach.ProtoReflect.Descriptor instead.
+func (*NodeTerminalAttach) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{135}
+}
+
+func (x *NodeTerminalAttach) GetTerminalId() string {
+	if x != nil {
+		return x.TerminalId
+	}
+	return ""
+}
+
+func (x *NodeTerminalAttach) GetAfterSequence() uint64 {
+	if x != nil {
+		return x.AfterSequence
+	}
+	return 0
+}
+
+// Server -> node: list the host terminals this node still has open.
+// Correlated by request_id; the node replies with NodeTerminalListResult.
+type NodeTerminalListRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeTerminalListRequest) Reset() {
+	*x = NodeTerminalListRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[136]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeTerminalListRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeTerminalListRequest) ProtoMessage() {}
+
+func (x *NodeTerminalListRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[136]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeTerminalListRequest.ProtoReflect.Descriptor instead.
+func (*NodeTerminalListRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{136}
+}
+
+func (x *NodeTerminalListRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+// Node -> server: one open host terminal and what it is currently running.
+//
+// `current_command` is the last command line the terminal SUBMITTED — the node
+// records it when it sees a carriage return in the PTY input stream, whether the
+// bytes came from an operator's keystrokes or from an agent command. `running`
+// says whether that command has produced its shell prompt back yet; when false
+// the terminal is idle at a prompt and current_command is merely the last thing
+// that ran. The node does not inspect OS process tables: this is a record of
+// what was typed, which is exactly what the console needs to decide whether
+// interrupting the terminal would kill work someone cares about.
+type NodeTerminalStatus struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	TerminalId string                 `protobuf:"bytes,1,opt,name=terminal_id,json=terminalId,proto3" json:"terminal_id,omitempty"`
+	// Last submitted command line ("" when nothing has been submitted yet).
+	CurrentCommand string `protobuf:"bytes,2,opt,name=current_command,json=currentCommand,proto3" json:"current_command,omitempty"`
+	// True while that command is still running (no prompt back yet).
+	Running bool `protobuf:"varint,3,opt,name=running,proto3" json:"running,omitempty"`
+	// Where the command came from: "agent" when the server injected it through the
+	// agent-command path, "personal" when an operator typed it.
+	Source string `protobuf:"bytes,4,opt,name=source,proto3" json:"source,omitempty"`
+	// RFC3339Nano when the command was submitted; empty when nothing has run.
+	StartedAt string `protobuf:"bytes,5,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	// RFC3339Nano when the PTY was opened.
+	CreatedAt string `protobuf:"bytes,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// True while the control stream is relaying this terminal to a browser.
+	Attached      bool `protobuf:"varint,7,opt,name=attached,proto3" json:"attached,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeTerminalStatus) Reset() {
+	*x = NodeTerminalStatus{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[137]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeTerminalStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeTerminalStatus) ProtoMessage() {}
+
+func (x *NodeTerminalStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[137]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeTerminalStatus.ProtoReflect.Descriptor instead.
+func (*NodeTerminalStatus) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{137}
+}
+
+func (x *NodeTerminalStatus) GetTerminalId() string {
+	if x != nil {
+		return x.TerminalId
+	}
+	return ""
+}
+
+func (x *NodeTerminalStatus) GetCurrentCommand() string {
+	if x != nil {
+		return x.CurrentCommand
+	}
+	return ""
+}
+
+func (x *NodeTerminalStatus) GetRunning() bool {
+	if x != nil {
+		return x.Running
+	}
+	return false
+}
+
+func (x *NodeTerminalStatus) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *NodeTerminalStatus) GetStartedAt() string {
+	if x != nil {
+		return x.StartedAt
+	}
+	return ""
+}
+
+func (x *NodeTerminalStatus) GetCreatedAt() string {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return ""
+}
+
+func (x *NodeTerminalStatus) GetAttached() bool {
+	if x != nil {
+		return x.Attached
+	}
+	return false
+}
+
+type NodeTerminalListResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Terminals     []*NodeTerminalStatus  `protobuf:"bytes,2,rep,name=terminals,proto3" json:"terminals,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeTerminalListResult) Reset() {
+	*x = NodeTerminalListResult{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[138]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeTerminalListResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeTerminalListResult) ProtoMessage() {}
+
+func (x *NodeTerminalListResult) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[138]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeTerminalListResult.ProtoReflect.Descriptor instead.
+func (*NodeTerminalListResult) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{138}
+}
+
+func (x *NodeTerminalListResult) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *NodeTerminalListResult) GetTerminals() []*NodeTerminalStatus {
+	if x != nil {
+		return x.Terminals
+	}
+	return nil
+}
+
+// Server -> node: interrupt the command the terminal is currently running by
+// writing the interrupt character into its PTY, then hand the prompt back. The
+// terminal itself stays open — this is "stop what it is doing", not "close it".
+type NodeTerminalInterrupt struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TerminalId    string                 `protobuf:"bytes,1,opt,name=terminal_id,json=terminalId,proto3" json:"terminal_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeTerminalInterrupt) Reset() {
+	*x = NodeTerminalInterrupt{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[139]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeTerminalInterrupt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeTerminalInterrupt) ProtoMessage() {}
+
+func (x *NodeTerminalInterrupt) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[139]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeTerminalInterrupt.ProtoReflect.Descriptor instead.
+func (*NodeTerminalInterrupt) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{139}
+}
+
+func (x *NodeTerminalInterrupt) GetTerminalId() string {
+	if x != nil {
+		return x.TerminalId
+	}
+	return ""
+}
+
+// Node -> server: PTY output bytes (stdout+stderr interleaved, as the PTY
+// itself interleaves them).
+//
+// sequence is monotonic per terminal, starting at 1. It lets the server resume a
+// terminal after a NodeConnect reconnect (see NodeTerminalAttach.after_sequence)
+// and dedupe a frame that was replayed after being delivered. replay_truncated is
+// set on the first frame of a reattach whose requested resume point had already
+// been evicted from the node's bounded buffer: some output is genuinely lost and
+// the UI must say so rather than imply a continuous stream.
+type NodeTerminalOutput struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	TerminalId      string                 `protobuf:"bytes,1,opt,name=terminal_id,json=terminalId,proto3" json:"terminal_id,omitempty"`
+	Data            []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Sequence        uint64                 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	ReplayTruncated bool                   `protobuf:"varint,4,opt,name=replay_truncated,json=replayTruncated,proto3" json:"replay_truncated,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
 func (x *NodeTerminalOutput) Reset() {
 	*x = NodeTerminalOutput{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[134]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11721,7 +12317,7 @@ func (x *NodeTerminalOutput) String() string {
 func (*NodeTerminalOutput) ProtoMessage() {}
 
 func (x *NodeTerminalOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[134]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11734,7 +12330,7 @@ func (x *NodeTerminalOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalOutput.ProtoReflect.Descriptor instead.
 func (*NodeTerminalOutput) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{134}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *NodeTerminalOutput) GetTerminalId() string {
@@ -11751,6 +12347,20 @@ func (x *NodeTerminalOutput) GetData() []byte {
 	return nil
 }
 
+func (x *NodeTerminalOutput) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *NodeTerminalOutput) GetReplayTruncated() bool {
+	if x != nil {
+		return x.ReplayTruncated
+	}
+	return false
+}
+
 // Node -> server: the shell process exited, or the terminal failed to start
 // (error non-empty in that case). The node drops its PTY state after sending
 // this; the server should treat the terminal as gone.
@@ -11765,7 +12375,7 @@ type NodeTerminalExit struct {
 
 func (x *NodeTerminalExit) Reset() {
 	*x = NodeTerminalExit{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[135]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11777,7 +12387,7 @@ func (x *NodeTerminalExit) String() string {
 func (*NodeTerminalExit) ProtoMessage() {}
 
 func (x *NodeTerminalExit) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[135]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11790,7 +12400,7 @@ func (x *NodeTerminalExit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTerminalExit.ProtoReflect.Descriptor instead.
 func (*NodeTerminalExit) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{135}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *NodeTerminalExit) GetTerminalId() string {
@@ -11841,7 +12451,7 @@ type NodeHostExecRequest struct {
 
 func (x *NodeHostExecRequest) Reset() {
 	*x = NodeHostExecRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[136]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11853,7 +12463,7 @@ func (x *NodeHostExecRequest) String() string {
 func (*NodeHostExecRequest) ProtoMessage() {}
 
 func (x *NodeHostExecRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[136]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11866,7 +12476,7 @@ func (x *NodeHostExecRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHostExecRequest.ProtoReflect.Descriptor instead.
 func (*NodeHostExecRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{136}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *NodeHostExecRequest) GetRequestId() string {
@@ -11932,7 +12542,7 @@ type NodeHostExecResult struct {
 
 func (x *NodeHostExecResult) Reset() {
 	*x = NodeHostExecResult{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[137]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11944,7 +12554,7 @@ func (x *NodeHostExecResult) String() string {
 func (*NodeHostExecResult) ProtoMessage() {}
 
 func (x *NodeHostExecResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[137]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11957,7 +12567,7 @@ func (x *NodeHostExecResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHostExecResult.ProtoReflect.Descriptor instead.
 func (*NodeHostExecResult) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{137}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *NodeHostExecResult) GetRequestId() string {
@@ -12016,6 +12626,193 @@ func (x *NodeHostExecResult) GetError() string {
 	return ""
 }
 
+// Server -> node: one chunk of a host file upload. The node appends `data` to a
+// temp file at `{path}.upload-{upload_id}.tmp` starting at `offset`; on the
+// chunk with final=true it verifies total_size + sha256 and atomically renames
+// to `path`. overwrite=false rejects an existing destination. Correlated by
+// upload_id; the node cleans the temp file on failure or when a final never
+// arrives within the host exec timeout window.
+type NodeFileUploadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UploadId      string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Offset        uint64                 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data          []byte                 `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
+	TotalSize     uint64                 `protobuf:"varint,5,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
+	Sha256        string                 `protobuf:"bytes,6,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Overwrite     bool                   `protobuf:"varint,7,opt,name=overwrite,proto3" json:"overwrite,omitempty"`
+	Final         bool                   `protobuf:"varint,8,opt,name=final,proto3" json:"final,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeFileUploadRequest) Reset() {
+	*x = NodeFileUploadRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[144]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeFileUploadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeFileUploadRequest) ProtoMessage() {}
+
+func (x *NodeFileUploadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[144]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeFileUploadRequest.ProtoReflect.Descriptor instead.
+func (*NodeFileUploadRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{144}
+}
+
+func (x *NodeFileUploadRequest) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *NodeFileUploadRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *NodeFileUploadRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *NodeFileUploadRequest) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *NodeFileUploadRequest) GetTotalSize() uint64 {
+	if x != nil {
+		return x.TotalSize
+	}
+	return 0
+}
+
+func (x *NodeFileUploadRequest) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *NodeFileUploadRequest) GetOverwrite() bool {
+	if x != nil {
+		return x.Overwrite
+	}
+	return false
+}
+
+func (x *NodeFileUploadRequest) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+// Node -> server: per-chunk ack, correlated by upload_id. bytes_written is the
+// cumulative bytes persisted to the temp file after this chunk. error is
+// non-empty on any failure (path rejected, offset mismatch, checksum/size
+// mismatch, atomic rename failed); the node drops the temp file and the caller
+// must restart the upload with a fresh upload_id.
+type NodeFileUploadResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UploadId      string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	Ok            bool                   `protobuf:"varint,2,opt,name=ok,proto3" json:"ok,omitempty"`
+	BytesWritten  uint64                 `protobuf:"varint,3,opt,name=bytes_written,json=bytesWritten,proto3" json:"bytes_written,omitempty"`
+	Path          string                 `protobuf:"bytes,4,opt,name=path,proto3" json:"path,omitempty"`
+	Error         string                 `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeFileUploadResult) Reset() {
+	*x = NodeFileUploadResult{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[145]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeFileUploadResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeFileUploadResult) ProtoMessage() {}
+
+func (x *NodeFileUploadResult) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[145]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeFileUploadResult.ProtoReflect.Descriptor instead.
+func (*NodeFileUploadResult) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{145}
+}
+
+func (x *NodeFileUploadResult) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *NodeFileUploadResult) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *NodeFileUploadResult) GetBytesWritten() uint64 {
+	if x != nil {
+		return x.BytesWritten
+	}
+	return 0
+}
+
+func (x *NodeFileUploadResult) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *NodeFileUploadResult) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 // First upstream frame the node sends after dialing — BUT only after it has
 // received the server's NodeServerHello (which carries the authoritative time
 // the TOTP code is derived from). The node authenticates with a TOTP code
@@ -12037,7 +12834,7 @@ type NodeRegister struct {
 
 func (x *NodeRegister) Reset() {
 	*x = NodeRegister{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[138]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12049,7 +12846,7 @@ func (x *NodeRegister) String() string {
 func (*NodeRegister) ProtoMessage() {}
 
 func (x *NodeRegister) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[138]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12062,7 +12859,7 @@ func (x *NodeRegister) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeRegister.ProtoReflect.Descriptor instead.
 func (*NodeRegister) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{138}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *NodeRegister) GetNodeId() string {
@@ -12115,7 +12912,7 @@ type NodeServerHello struct {
 
 func (x *NodeServerHello) Reset() {
 	*x = NodeServerHello{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[139]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12127,7 +12924,7 @@ func (x *NodeServerHello) String() string {
 func (*NodeServerHello) ProtoMessage() {}
 
 func (x *NodeServerHello) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[139]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12140,7 +12937,7 @@ func (x *NodeServerHello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeServerHello.ProtoReflect.Descriptor instead.
 func (*NodeServerHello) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{139}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *NodeServerHello) GetServerTime() string {
@@ -12163,7 +12960,7 @@ type EditorModeSemantics struct {
 
 func (x *EditorModeSemantics) Reset() {
 	*x = EditorModeSemantics{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[140]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12175,7 +12972,7 @@ func (x *EditorModeSemantics) String() string {
 func (*EditorModeSemantics) ProtoMessage() {}
 
 func (x *EditorModeSemantics) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[140]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12188,7 +12985,7 @@ func (x *EditorModeSemantics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditorModeSemantics.ProtoReflect.Descriptor instead.
 func (*EditorModeSemantics) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{140}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *EditorModeSemantics) GetCanRead() bool {
@@ -12239,7 +13036,7 @@ type EditorModeSpec struct {
 
 func (x *EditorModeSpec) Reset() {
 	*x = EditorModeSpec{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[141]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12251,7 +13048,7 @@ func (x *EditorModeSpec) String() string {
 func (*EditorModeSpec) ProtoMessage() {}
 
 func (x *EditorModeSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[141]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12264,7 +13061,7 @@ func (x *EditorModeSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditorModeSpec.ProtoReflect.Descriptor instead.
 func (*EditorModeSpec) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{141}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *EditorModeSpec) GetId() string {
@@ -12318,7 +13115,7 @@ type EditorCapability struct {
 
 func (x *EditorCapability) Reset() {
 	*x = EditorCapability{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[142]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12330,7 +13127,7 @@ func (x *EditorCapability) String() string {
 func (*EditorCapability) ProtoMessage() {}
 
 func (x *EditorCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[142]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12343,7 +13140,7 @@ func (x *EditorCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EditorCapability.ProtoReflect.Descriptor instead.
 func (*EditorCapability) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{142}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *EditorCapability) GetProvider() string {
@@ -12416,7 +13213,7 @@ type NodeCapabilities struct {
 
 func (x *NodeCapabilities) Reset() {
 	*x = NodeCapabilities{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[143]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12428,7 +13225,7 @@ func (x *NodeCapabilities) String() string {
 func (*NodeCapabilities) ProtoMessage() {}
 
 func (x *NodeCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[143]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12441,7 +13238,7 @@ func (x *NodeCapabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCapabilities.ProtoReflect.Descriptor instead.
 func (*NodeCapabilities) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{143}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *NodeCapabilities) GetOs() string {
@@ -12486,17 +13283,114 @@ func (x *NodeCapabilities) GetEditors() []*EditorCapability {
 	return nil
 }
 
+type NodePublicIPReport struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ConfigRevision uint64                 `protobuf:"varint,1,opt,name=config_revision,json=configRevision,proto3" json:"config_revision,omitempty"`
+	Ipv4           string                 `protobuf:"bytes,2,opt,name=ipv4,proto3" json:"ipv4,omitempty"`
+	Ipv6           string                 `protobuf:"bytes,3,opt,name=ipv6,proto3" json:"ipv6,omitempty"`
+	Ipv4ResolvedAt string                 `protobuf:"bytes,4,opt,name=ipv4_resolved_at,json=ipv4ResolvedAt,proto3" json:"ipv4_resolved_at,omitempty"`
+	Ipv6ResolvedAt string                 `protobuf:"bytes,5,opt,name=ipv6_resolved_at,json=ipv6ResolvedAt,proto3" json:"ipv6_resolved_at,omitempty"`
+	Ipv4Disabled   bool                   `protobuf:"varint,6,opt,name=ipv4_disabled,json=ipv4Disabled,proto3" json:"ipv4_disabled,omitempty"`
+	Ipv6Disabled   bool                   `protobuf:"varint,7,opt,name=ipv6_disabled,json=ipv6Disabled,proto3" json:"ipv6_disabled,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *NodePublicIPReport) Reset() {
+	*x = NodePublicIPReport{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[152]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodePublicIPReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodePublicIPReport) ProtoMessage() {}
+
+func (x *NodePublicIPReport) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[152]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodePublicIPReport.ProtoReflect.Descriptor instead.
+func (*NodePublicIPReport) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{152}
+}
+
+func (x *NodePublicIPReport) GetConfigRevision() uint64 {
+	if x != nil {
+		return x.ConfigRevision
+	}
+	return 0
+}
+
+func (x *NodePublicIPReport) GetIpv4() string {
+	if x != nil {
+		return x.Ipv4
+	}
+	return ""
+}
+
+func (x *NodePublicIPReport) GetIpv6() string {
+	if x != nil {
+		return x.Ipv6
+	}
+	return ""
+}
+
+func (x *NodePublicIPReport) GetIpv4ResolvedAt() string {
+	if x != nil {
+		return x.Ipv4ResolvedAt
+	}
+	return ""
+}
+
+func (x *NodePublicIPReport) GetIpv6ResolvedAt() string {
+	if x != nil {
+		return x.Ipv6ResolvedAt
+	}
+	return ""
+}
+
+func (x *NodePublicIPReport) GetIpv4Disabled() bool {
+	if x != nil {
+		return x.Ipv4Disabled
+	}
+	return false
+}
+
+func (x *NodePublicIPReport) GetIpv6Disabled() bool {
+	if x != nil {
+		return x.Ipv6Disabled
+	}
+	return false
+}
+
 type NodeHeartbeat struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	NodeId           string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	ActiveSessionIds []string               `protobuf:"bytes,2,rep,name=active_session_ids,json=activeSessionIds,proto3" json:"active_session_ids,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	PublicIpReport   *NodePublicIPReport    `protobuf:"bytes,3,opt,name=public_ip_report,json=publicIpReport,proto3" json:"public_ip_report,omitempty"`
+	// Terminals still alive on this node. A host PTY outlives the control stream,
+	// so after a reconnect (or a server restart) this is how the server learns
+	// which terminals it can still reattach to instead of assuming they died.
+	ActiveTerminalIds []string `protobuf:"bytes,4,rep,name=active_terminal_ids,json=activeTerminalIds,proto3" json:"active_terminal_ids,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *NodeHeartbeat) Reset() {
 	*x = NodeHeartbeat{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[144]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12508,7 +13402,7 @@ func (x *NodeHeartbeat) String() string {
 func (*NodeHeartbeat) ProtoMessage() {}
 
 func (x *NodeHeartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[144]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12521,7 +13415,7 @@ func (x *NodeHeartbeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHeartbeat.ProtoReflect.Descriptor instead.
 func (*NodeHeartbeat) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{144}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *NodeHeartbeat) GetNodeId() string {
@@ -12534,6 +13428,168 @@ func (x *NodeHeartbeat) GetNodeId() string {
 func (x *NodeHeartbeat) GetActiveSessionIds() []string {
 	if x != nil {
 		return x.ActiveSessionIds
+	}
+	return nil
+}
+
+func (x *NodeHeartbeat) GetPublicIpReport() *NodePublicIPReport {
+	if x != nil {
+		return x.PublicIpReport
+	}
+	return nil
+}
+
+func (x *NodeHeartbeat) GetActiveTerminalIds() []string {
+	if x != nil {
+		return x.ActiveTerminalIds
+	}
+	return nil
+}
+
+type NodePublicIPLookupConfig struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Revision      uint64                 `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"`
+	Ipv4Urls      []string               `protobuf:"bytes,2,rep,name=ipv4_urls,json=ipv4Urls,proto3" json:"ipv4_urls,omitempty"`
+	Ipv6Urls      []string               `protobuf:"bytes,3,rep,name=ipv6_urls,json=ipv6Urls,proto3" json:"ipv6_urls,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodePublicIPLookupConfig) Reset() {
+	*x = NodePublicIPLookupConfig{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[154]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodePublicIPLookupConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodePublicIPLookupConfig) ProtoMessage() {}
+
+func (x *NodePublicIPLookupConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[154]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodePublicIPLookupConfig.ProtoReflect.Descriptor instead.
+func (*NodePublicIPLookupConfig) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{154}
+}
+
+func (x *NodePublicIPLookupConfig) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *NodePublicIPLookupConfig) GetIpv4Urls() []string {
+	if x != nil {
+		return x.Ipv4Urls
+	}
+	return nil
+}
+
+func (x *NodePublicIPLookupConfig) GetIpv6Urls() []string {
+	if x != nil {
+		return x.Ipv6Urls
+	}
+	return nil
+}
+
+type GetPublicIPLookupConfigRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetPublicIPLookupConfigRequest) Reset() {
+	*x = GetPublicIPLookupConfigRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[155]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetPublicIPLookupConfigRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetPublicIPLookupConfigRequest) ProtoMessage() {}
+
+func (x *GetPublicIPLookupConfigRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[155]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetPublicIPLookupConfigRequest.ProtoReflect.Descriptor instead.
+func (*GetPublicIPLookupConfigRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{155}
+}
+
+type UpdatePublicIPLookupConfigRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ipv4Urls      []string               `protobuf:"bytes,1,rep,name=ipv4_urls,json=ipv4Urls,proto3" json:"ipv4_urls,omitempty"`
+	Ipv6Urls      []string               `protobuf:"bytes,2,rep,name=ipv6_urls,json=ipv6Urls,proto3" json:"ipv6_urls,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdatePublicIPLookupConfigRequest) Reset() {
+	*x = UpdatePublicIPLookupConfigRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[156]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdatePublicIPLookupConfigRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdatePublicIPLookupConfigRequest) ProtoMessage() {}
+
+func (x *UpdatePublicIPLookupConfigRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[156]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdatePublicIPLookupConfigRequest.ProtoReflect.Descriptor instead.
+func (*UpdatePublicIPLookupConfigRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{156}
+}
+
+func (x *UpdatePublicIPLookupConfigRequest) GetIpv4Urls() []string {
+	if x != nil {
+		return x.Ipv4Urls
+	}
+	return nil
+}
+
+func (x *UpdatePublicIPLookupConfigRequest) GetIpv6Urls() []string {
+	if x != nil {
+		return x.Ipv6Urls
 	}
 	return nil
 }
@@ -12555,7 +13611,7 @@ type NodeRegistered struct {
 
 func (x *NodeRegistered) Reset() {
 	*x = NodeRegistered{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[145]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12567,7 +13623,7 @@ func (x *NodeRegistered) String() string {
 func (*NodeRegistered) ProtoMessage() {}
 
 func (x *NodeRegistered) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[145]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12580,7 +13636,7 @@ func (x *NodeRegistered) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeRegistered.ProtoReflect.Descriptor instead.
 func (*NodeRegistered) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{145}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *NodeRegistered) GetNodeId() string {
@@ -12645,16 +13701,19 @@ type NodeCreateSession struct {
 	// session stays provisioned until a StartSessionRuntime frame arrives, so the
 	// server can apply split config (LLM/MCP/skills/plugins/mode) first.
 	DeferStart bool `protobuf:"varint,17,opt,name=defer_start,json=deferStart,proto3" json:"defer_start,omitempty"`
-	// Editor/session attribution is additive; old dispatch callers leave these empty.
+	// Editor/session attribution is retained for mixed-version compatibility.
 	EditorId        string `protobuf:"bytes,18,opt,name=editor_id,json=editorId,proto3" json:"editor_id,omitempty"`
 	EditorSessionId string `protobuf:"bytes,19,opt,name=editor_session_id,json=editorSessionId,proto3" json:"editor_session_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Stable product work-unit identity. Runtime session_id may be recreated while
+	// this task_id continues to own the persistent workspace and audit history.
+	TaskId        string `protobuf:"bytes,20,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeCreateSession) Reset() {
 	*x = NodeCreateSession{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[146]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12666,7 +13725,7 @@ func (x *NodeCreateSession) String() string {
 func (*NodeCreateSession) ProtoMessage() {}
 
 func (x *NodeCreateSession) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[146]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12679,7 +13738,7 @@ func (x *NodeCreateSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCreateSession.ProtoReflect.Descriptor instead.
 func (*NodeCreateSession) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{146}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *NodeCreateSession) GetSessionId() string {
@@ -12815,6 +13874,13 @@ func (x *NodeCreateSession) GetEditorSessionId() string {
 	return ""
 }
 
+func (x *NodeCreateSession) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
 // Git provisioning: the node clones locally. Supports creating a fresh working
 // branch after clone (maps to GitWorkspaceConfig.CreateBranch/NewBranch).
 type NodeGitSpec struct {
@@ -12833,7 +13899,7 @@ type NodeGitSpec struct {
 
 func (x *NodeGitSpec) Reset() {
 	*x = NodeGitSpec{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[147]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12845,7 +13911,7 @@ func (x *NodeGitSpec) String() string {
 func (*NodeGitSpec) ProtoMessage() {}
 
 func (x *NodeGitSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[147]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12858,7 +13924,7 @@ func (x *NodeGitSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeGitSpec.ProtoReflect.Descriptor instead.
 func (*NodeGitSpec) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{147}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *NodeGitSpec) GetUrl() string {
@@ -12934,7 +14000,7 @@ type NodeLLMConfig struct {
 
 func (x *NodeLLMConfig) Reset() {
 	*x = NodeLLMConfig{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[148]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12946,7 +14012,7 @@ func (x *NodeLLMConfig) String() string {
 func (*NodeLLMConfig) ProtoMessage() {}
 
 func (x *NodeLLMConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[148]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12959,7 +14025,7 @@ func (x *NodeLLMConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeLLMConfig.ProtoReflect.Descriptor instead.
 func (*NodeLLMConfig) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{148}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *NodeLLMConfig) GetEndpoint() string {
@@ -13015,7 +14081,7 @@ type NodePluginSpec struct {
 
 func (x *NodePluginSpec) Reset() {
 	*x = NodePluginSpec{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[149]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13027,7 +14093,7 @@ func (x *NodePluginSpec) String() string {
 func (*NodePluginSpec) ProtoMessage() {}
 
 func (x *NodePluginSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[149]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13040,7 +14106,7 @@ func (x *NodePluginSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodePluginSpec.ProtoReflect.Descriptor instead.
 func (*NodePluginSpec) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{149}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *NodePluginSpec) GetName() string {
@@ -13079,7 +14145,7 @@ type ConfigureSessionLLM struct {
 
 func (x *ConfigureSessionLLM) Reset() {
 	*x = ConfigureSessionLLM{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[150]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13091,7 +14157,7 @@ func (x *ConfigureSessionLLM) String() string {
 func (*ConfigureSessionLLM) ProtoMessage() {}
 
 func (x *ConfigureSessionLLM) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[150]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13104,7 +14170,7 @@ func (x *ConfigureSessionLLM) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureSessionLLM.ProtoReflect.Descriptor instead.
 func (*ConfigureSessionLLM) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{150}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *ConfigureSessionLLM) GetSessionId() string {
@@ -13142,7 +14208,7 @@ type ApplySessionMCPs struct {
 
 func (x *ApplySessionMCPs) Reset() {
 	*x = ApplySessionMCPs{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[151]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13154,7 +14220,7 @@ func (x *ApplySessionMCPs) String() string {
 func (*ApplySessionMCPs) ProtoMessage() {}
 
 func (x *ApplySessionMCPs) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[151]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13167,7 +14233,7 @@ func (x *ApplySessionMCPs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplySessionMCPs.ProtoReflect.Descriptor instead.
 func (*ApplySessionMCPs) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{151}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *ApplySessionMCPs) GetSessionId() string {
@@ -13204,7 +14270,7 @@ type ApplySessionSkills struct {
 
 func (x *ApplySessionSkills) Reset() {
 	*x = ApplySessionSkills{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[152]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13216,7 +14282,7 @@ func (x *ApplySessionSkills) String() string {
 func (*ApplySessionSkills) ProtoMessage() {}
 
 func (x *ApplySessionSkills) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[152]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13229,7 +14295,7 @@ func (x *ApplySessionSkills) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplySessionSkills.ProtoReflect.Descriptor instead.
 func (*ApplySessionSkills) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{152}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *ApplySessionSkills) GetSessionId() string {
@@ -13266,7 +14332,7 @@ type ApplySessionPlugins struct {
 
 func (x *ApplySessionPlugins) Reset() {
 	*x = ApplySessionPlugins{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[153]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13278,7 +14344,7 @@ func (x *ApplySessionPlugins) String() string {
 func (*ApplySessionPlugins) ProtoMessage() {}
 
 func (x *ApplySessionPlugins) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[153]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13291,7 +14357,7 @@ func (x *ApplySessionPlugins) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplySessionPlugins.ProtoReflect.Descriptor instead.
 func (*ApplySessionPlugins) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{153}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *ApplySessionPlugins) GetSessionId() string {
@@ -13329,7 +14395,7 @@ type ConfigureSessionMode struct {
 
 func (x *ConfigureSessionMode) Reset() {
 	*x = ConfigureSessionMode{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[154]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13341,7 +14407,7 @@ func (x *ConfigureSessionMode) String() string {
 func (*ConfigureSessionMode) ProtoMessage() {}
 
 func (x *ConfigureSessionMode) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[154]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13354,7 +14420,7 @@ func (x *ConfigureSessionMode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureSessionMode.ProtoReflect.Descriptor instead.
 func (*ConfigureSessionMode) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{154}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *ConfigureSessionMode) GetSessionId() string {
@@ -13389,7 +14455,7 @@ type StartSessionRuntime struct {
 
 func (x *StartSessionRuntime) Reset() {
 	*x = StartSessionRuntime{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[155]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13401,7 +14467,7 @@ func (x *StartSessionRuntime) String() string {
 func (*StartSessionRuntime) ProtoMessage() {}
 
 func (x *StartSessionRuntime) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[155]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13414,7 +14480,7 @@ func (x *StartSessionRuntime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionRuntime.ProtoReflect.Descriptor instead.
 func (*StartSessionRuntime) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{155}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{167}
 }
 
 func (x *StartSessionRuntime) GetSessionId() string {
@@ -13424,19 +14490,21 @@ func (x *StartSessionRuntime) GetSessionId() string {
 	return ""
 }
 
-// RestartSessionRuntime stops the current editor process (keeping
-// workDir/git/state/config) and starts it again against the latest applied
-// config revision.
+// RestartSessionRuntime stops the current editor process and starts it again
+// against the latest applied config. fresh=false keeps provider state/context;
+// fresh=true resets runtime conversation state while preserving workspace,
+// HOME/provider config, skills/plugins, and MCP config.
 type RestartSessionRuntime struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Fresh         bool                   `protobuf:"varint,2,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RestartSessionRuntime) Reset() {
 	*x = RestartSessionRuntime{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[156]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13448,7 +14516,7 @@ func (x *RestartSessionRuntime) String() string {
 func (*RestartSessionRuntime) ProtoMessage() {}
 
 func (x *RestartSessionRuntime) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[156]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13461,7 +14529,7 @@ func (x *RestartSessionRuntime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartSessionRuntime.ProtoReflect.Descriptor instead.
 func (*RestartSessionRuntime) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{156}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{168}
 }
 
 func (x *RestartSessionRuntime) GetSessionId() string {
@@ -13469,6 +14537,13 @@ func (x *RestartSessionRuntime) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *RestartSessionRuntime) GetFresh() bool {
+	if x != nil {
+		return x.Fresh
+	}
+	return false
 }
 
 // CollectSessionArtifacts asks the node to package the session working tree and
@@ -13484,7 +14559,7 @@ type CollectSessionArtifacts struct {
 
 func (x *CollectSessionArtifacts) Reset() {
 	*x = CollectSessionArtifacts{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[157]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[169]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13496,7 +14571,7 @@ func (x *CollectSessionArtifacts) String() string {
 func (*CollectSessionArtifacts) ProtoMessage() {}
 
 func (x *CollectSessionArtifacts) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[157]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[169]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13509,7 +14584,7 @@ func (x *CollectSessionArtifacts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectSessionArtifacts.ProtoReflect.Descriptor instead.
 func (*CollectSessionArtifacts) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{157}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{169}
 }
 
 func (x *CollectSessionArtifacts) GetSessionId() string {
@@ -13535,7 +14610,7 @@ type NodeDeleteSession struct {
 
 func (x *NodeDeleteSession) Reset() {
 	*x = NodeDeleteSession{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[158]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13547,7 +14622,7 @@ func (x *NodeDeleteSession) String() string {
 func (*NodeDeleteSession) ProtoMessage() {}
 
 func (x *NodeDeleteSession) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[158]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13560,7 +14635,7 @@ func (x *NodeDeleteSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeDeleteSession.ProtoReflect.Descriptor instead.
 func (*NodeDeleteSession) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{158}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *NodeDeleteSession) GetSessionId() string {
@@ -13579,7 +14654,7 @@ type NodeListSessions struct {
 
 func (x *NodeListSessions) Reset() {
 	*x = NodeListSessions{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[159]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13591,7 +14666,7 @@ func (x *NodeListSessions) String() string {
 func (*NodeListSessions) ProtoMessage() {}
 
 func (x *NodeListSessions) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[159]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13604,7 +14679,7 @@ func (x *NodeListSessions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeListSessions.ProtoReflect.Descriptor instead.
 func (*NodeListSessions) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{159}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{171}
 }
 
 func (x *NodeListSessions) GetRequestId() string {
@@ -13620,18 +14695,28 @@ func (x *NodeListSessions) GetRequestId() string {
 // agent-compose-runtime stream process's stdin. kind selects the frame:
 // "human_message" delivers text as the next turn; "eof" ends the conversation;
 // "cancel" aborts the current turn.
+//
+// For "human_message" the frame also carries a snapshot of the session's
+// current runtime config (model/mode/llm). The node stamps this on the frame
+// before writing it to the runtime's stdin, so the runtime re-prepares the
+// provider with the latest config on every turn instead of relying on a
+// separate hot-update protocol. This is what makes config changes
+// (model/mode/MCP/skill/plugin) take effect on the next turn with no restart.
 type NodeSessionInput struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"` // human_message | eof | cancel
-	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"` // message body for human_message
+	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`   // human_message | eof | cancel
+	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`   // message body for human_message
+	Model         string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"` // per-turn model snapshot
+	Mode          string                 `protobuf:"bytes,5,opt,name=mode,proto3" json:"mode,omitempty"`   // per-turn permission/approval mode snapshot
+	Llm           *NodeLLMConfig         `protobuf:"bytes,6,opt,name=llm,proto3" json:"llm,omitempty"`     // per-turn LLM endpoint/key/protocol snapshot
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeSessionInput) Reset() {
 	*x = NodeSessionInput{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[160]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13643,7 +14728,7 @@ func (x *NodeSessionInput) String() string {
 func (*NodeSessionInput) ProtoMessage() {}
 
 func (x *NodeSessionInput) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[160]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13656,7 +14741,7 @@ func (x *NodeSessionInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionInput.ProtoReflect.Descriptor instead.
 func (*NodeSessionInput) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{160}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{172}
 }
 
 func (x *NodeSessionInput) GetSessionId() string {
@@ -13678,6 +14763,27 @@ func (x *NodeSessionInput) GetText() string {
 		return x.Text
 	}
 	return ""
+}
+
+func (x *NodeSessionInput) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *NodeSessionInput) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *NodeSessionInput) GetLlm() *NodeLLMConfig {
+	if x != nil {
+		return x.Llm
+	}
+	return nil
 }
 
 // NodeCreateExecutionNode: server → management node. Tells the management node
@@ -13703,7 +14809,7 @@ type NodeCreateExecutionNode struct {
 
 func (x *NodeCreateExecutionNode) Reset() {
 	*x = NodeCreateExecutionNode{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[161]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13715,7 +14821,7 @@ func (x *NodeCreateExecutionNode) String() string {
 func (*NodeCreateExecutionNode) ProtoMessage() {}
 
 func (x *NodeCreateExecutionNode) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[161]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13728,7 +14834,7 @@ func (x *NodeCreateExecutionNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCreateExecutionNode.ProtoReflect.Descriptor instead.
 func (*NodeCreateExecutionNode) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{161}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *NodeCreateExecutionNode) GetLaunchId() string {
@@ -13803,7 +14909,7 @@ type NodeDeleteExecutionNode struct {
 
 func (x *NodeDeleteExecutionNode) Reset() {
 	*x = NodeDeleteExecutionNode{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[162]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13815,7 +14921,7 @@ func (x *NodeDeleteExecutionNode) String() string {
 func (*NodeDeleteExecutionNode) ProtoMessage() {}
 
 func (x *NodeDeleteExecutionNode) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[162]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13828,7 +14934,7 @@ func (x *NodeDeleteExecutionNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeDeleteExecutionNode.ProtoReflect.Descriptor instead.
 func (*NodeDeleteExecutionNode) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{162}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *NodeDeleteExecutionNode) GetLaunchId() string {
@@ -13838,18 +14944,25 @@ func (x *NodeDeleteExecutionNode) GetLaunchId() string {
 	return ""
 }
 
+// SendSessionInputRequest is the server-side unary API for relaying a turn into
+// an interactive session. The model/mode/llm fields let the caller pass the
+// session's latest config snapshot so the turn executes under current config;
+// when left empty the node fills them from its own session mirror.
 type SendSessionInputRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
 	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
+	Model         string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
+	Mode          string                 `protobuf:"bytes,5,opt,name=mode,proto3" json:"mode,omitempty"`
+	Llm           *NodeLLMConfig         `protobuf:"bytes,6,opt,name=llm,proto3" json:"llm,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SendSessionInputRequest) Reset() {
 	*x = SendSessionInputRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[163]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13861,7 +14974,7 @@ func (x *SendSessionInputRequest) String() string {
 func (*SendSessionInputRequest) ProtoMessage() {}
 
 func (x *SendSessionInputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[163]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13874,7 +14987,7 @@ func (x *SendSessionInputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendSessionInputRequest.ProtoReflect.Descriptor instead.
 func (*SendSessionInputRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{163}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{175}
 }
 
 func (x *SendSessionInputRequest) GetSessionId() string {
@@ -13898,6 +15011,27 @@ func (x *SendSessionInputRequest) GetText() string {
 	return ""
 }
 
+func (x *SendSessionInputRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *SendSessionInputRequest) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *SendSessionInputRequest) GetLlm() *NodeLLMConfig {
+	if x != nil {
+		return x.Llm
+	}
+	return nil
+}
+
 type SendSessionInputResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
@@ -13908,7 +15042,7 @@ type SendSessionInputResponse struct {
 
 func (x *SendSessionInputResponse) Reset() {
 	*x = SendSessionInputResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[164]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13920,7 +15054,7 @@ func (x *SendSessionInputResponse) String() string {
 func (*SendSessionInputResponse) ProtoMessage() {}
 
 func (x *SendSessionInputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[164]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13933,7 +15067,7 @@ func (x *SendSessionInputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendSessionInputResponse.ProtoReflect.Descriptor instead.
 func (*SendSessionInputResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{164}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *SendSessionInputResponse) GetAccepted() bool {
@@ -13968,7 +15102,7 @@ type NodeTunnelRequest struct {
 
 func (x *NodeTunnelRequest) Reset() {
 	*x = NodeTunnelRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[165]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13980,7 +15114,7 @@ func (x *NodeTunnelRequest) String() string {
 func (*NodeTunnelRequest) ProtoMessage() {}
 
 func (x *NodeTunnelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[165]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13993,7 +15127,7 @@ func (x *NodeTunnelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTunnelRequest.ProtoReflect.Descriptor instead.
 func (*NodeTunnelRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{165}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *NodeTunnelRequest) GetTunnelId() string {
@@ -14068,7 +15202,7 @@ type NodeTunnelResponse struct {
 
 func (x *NodeTunnelResponse) Reset() {
 	*x = NodeTunnelResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[166]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14080,7 +15214,7 @@ func (x *NodeTunnelResponse) String() string {
 func (*NodeTunnelResponse) ProtoMessage() {}
 
 func (x *NodeTunnelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[166]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14093,7 +15227,7 @@ func (x *NodeTunnelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeTunnelResponse.ProtoReflect.Descriptor instead.
 func (*NodeTunnelResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{166}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *NodeTunnelResponse) GetTunnelId() string {
@@ -14154,7 +15288,7 @@ type NodeSessionOutput struct {
 
 func (x *NodeSessionOutput) Reset() {
 	*x = NodeSessionOutput{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[167]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14166,7 +15300,7 @@ func (x *NodeSessionOutput) String() string {
 func (*NodeSessionOutput) ProtoMessage() {}
 
 func (x *NodeSessionOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[167]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14179,7 +15313,7 @@ func (x *NodeSessionOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionOutput.ProtoReflect.Descriptor instead.
 func (*NodeSessionOutput) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{167}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *NodeSessionOutput) GetSessionId() string {
@@ -14230,7 +15364,7 @@ type NodeSessionResult struct {
 
 func (x *NodeSessionResult) Reset() {
 	*x = NodeSessionResult{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[168]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14242,7 +15376,7 @@ func (x *NodeSessionResult) String() string {
 func (*NodeSessionResult) ProtoMessage() {}
 
 func (x *NodeSessionResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[168]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14255,7 +15389,7 @@ func (x *NodeSessionResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionResult.ProtoReflect.Descriptor instead.
 func (*NodeSessionResult) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{168}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{180}
 }
 
 func (x *NodeSessionResult) GetSessionId() string {
@@ -14321,7 +15455,7 @@ type NodeCommandAck struct {
 
 func (x *NodeCommandAck) Reset() {
 	*x = NodeCommandAck{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[169]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14333,7 +15467,7 @@ func (x *NodeCommandAck) String() string {
 func (*NodeCommandAck) ProtoMessage() {}
 
 func (x *NodeCommandAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[169]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14346,7 +15480,7 @@ func (x *NodeCommandAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCommandAck.ProtoReflect.Descriptor instead.
 func (*NodeCommandAck) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{169}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *NodeCommandAck) GetServerFrameId() string {
@@ -14416,7 +15550,7 @@ type NodeSessionSummary struct {
 
 func (x *NodeSessionSummary) Reset() {
 	*x = NodeSessionSummary{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[170]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14428,7 +15562,7 @@ func (x *NodeSessionSummary) String() string {
 func (*NodeSessionSummary) ProtoMessage() {}
 
 func (x *NodeSessionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[170]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14441,7 +15575,7 @@ func (x *NodeSessionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionSummary.ProtoReflect.Descriptor instead.
 func (*NodeSessionSummary) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{170}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{182}
 }
 
 func (x *NodeSessionSummary) GetSessionId() string {
@@ -14476,7 +15610,7 @@ type NodeError struct {
 
 func (x *NodeError) Reset() {
 	*x = NodeError{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[171]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14488,7 +15622,7 @@ func (x *NodeError) String() string {
 func (*NodeError) ProtoMessage() {}
 
 func (x *NodeError) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[171]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14501,7 +15635,7 @@ func (x *NodeError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeError.ProtoReflect.Descriptor instead.
 func (*NodeError) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{171}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *NodeError) GetCode() string {
@@ -14534,7 +15668,7 @@ type ListNodesRequest struct {
 
 func (x *ListNodesRequest) Reset() {
 	*x = ListNodesRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[172]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14546,7 +15680,7 @@ func (x *ListNodesRequest) String() string {
 func (*ListNodesRequest) ProtoMessage() {}
 
 func (x *ListNodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[172]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14559,7 +15693,7 @@ func (x *ListNodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodesRequest.ProtoReflect.Descriptor instead.
 func (*ListNodesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{172}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{184}
 }
 
 func (x *ListNodesRequest) GetStatus() NodeStatus {
@@ -14578,7 +15712,7 @@ type ListNodesResponse struct {
 
 func (x *ListNodesResponse) Reset() {
 	*x = ListNodesResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[173]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14590,7 +15724,7 @@ func (x *ListNodesResponse) String() string {
 func (*ListNodesResponse) ProtoMessage() {}
 
 func (x *ListNodesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[173]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14603,7 +15737,7 @@ func (x *ListNodesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodesResponse.ProtoReflect.Descriptor instead.
 func (*ListNodesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{173}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{185}
 }
 
 func (x *ListNodesResponse) GetNodes() []*NodeInfo {
@@ -14637,7 +15771,7 @@ type NodeInfo struct {
 
 func (x *NodeInfo) Reset() {
 	*x = NodeInfo{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[174]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[186]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14649,7 +15783,7 @@ func (x *NodeInfo) String() string {
 func (*NodeInfo) ProtoMessage() {}
 
 func (x *NodeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[174]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[186]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14662,7 +15796,7 @@ func (x *NodeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeInfo.ProtoReflect.Descriptor instead.
 func (*NodeInfo) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{174}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{186}
 }
 
 func (x *NodeInfo) GetNodeId() string {
@@ -14767,7 +15901,7 @@ type NodeCapacity struct {
 
 func (x *NodeCapacity) Reset() {
 	*x = NodeCapacity{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[175]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[187]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14779,7 +15913,7 @@ func (x *NodeCapacity) String() string {
 func (*NodeCapacity) ProtoMessage() {}
 
 func (x *NodeCapacity) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[175]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[187]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14792,7 +15926,7 @@ func (x *NodeCapacity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCapacity.ProtoReflect.Descriptor instead.
 func (*NodeCapacity) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{175}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{187}
 }
 
 func (x *NodeCapacity) GetMaxSessions() int32 {
@@ -14826,7 +15960,7 @@ type SetNodeCapacityRequest struct {
 
 func (x *SetNodeCapacityRequest) Reset() {
 	*x = SetNodeCapacityRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[176]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[188]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14838,7 +15972,7 @@ func (x *SetNodeCapacityRequest) String() string {
 func (*SetNodeCapacityRequest) ProtoMessage() {}
 
 func (x *SetNodeCapacityRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[176]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[188]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14851,7 +15985,7 @@ func (x *SetNodeCapacityRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetNodeCapacityRequest.ProtoReflect.Descriptor instead.
 func (*SetNodeCapacityRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{176}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{188}
 }
 
 func (x *SetNodeCapacityRequest) GetNodeId() string {
@@ -14878,7 +16012,7 @@ type SetNodeCapacityResponse struct {
 
 func (x *SetNodeCapacityResponse) Reset() {
 	*x = SetNodeCapacityResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[177]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[189]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14890,7 +16024,7 @@ func (x *SetNodeCapacityResponse) String() string {
 func (*SetNodeCapacityResponse) ProtoMessage() {}
 
 func (x *SetNodeCapacityResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[177]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[189]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14903,7 +16037,7 @@ func (x *SetNodeCapacityResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetNodeCapacityResponse.ProtoReflect.Descriptor instead.
 func (*SetNodeCapacityResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{177}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{189}
 }
 
 func (x *SetNodeCapacityResponse) GetNodeId() string {
@@ -14930,7 +16064,7 @@ type MoveNodeRequest struct {
 
 func (x *MoveNodeRequest) Reset() {
 	*x = MoveNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[178]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[190]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14942,7 +16076,7 @@ func (x *MoveNodeRequest) String() string {
 func (*MoveNodeRequest) ProtoMessage() {}
 
 func (x *MoveNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[178]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[190]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14955,7 +16089,7 @@ func (x *MoveNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveNodeRequest.ProtoReflect.Descriptor instead.
 func (*MoveNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{178}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{190}
 }
 
 func (x *MoveNodeRequest) GetNodeId() string {
@@ -14981,7 +16115,7 @@ type MoveNodeResponse struct {
 
 func (x *MoveNodeResponse) Reset() {
 	*x = MoveNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[179]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14993,7 +16127,7 @@ func (x *MoveNodeResponse) String() string {
 func (*MoveNodeResponse) ProtoMessage() {}
 
 func (x *MoveNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[179]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15006,7 +16140,7 @@ func (x *MoveNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MoveNodeResponse.ProtoReflect.Descriptor instead.
 func (*MoveNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{179}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{191}
 }
 
 func (x *MoveNodeResponse) GetNode() *NodeInfo {
@@ -15027,7 +16161,7 @@ type ManageEditorRequest struct {
 
 func (x *ManageEditorRequest) Reset() {
 	*x = ManageEditorRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[180]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15039,7 +16173,7 @@ func (x *ManageEditorRequest) String() string {
 func (*ManageEditorRequest) ProtoMessage() {}
 
 func (x *ManageEditorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[180]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15052,7 +16186,7 @@ func (x *ManageEditorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ManageEditorRequest.ProtoReflect.Descriptor instead.
 func (*ManageEditorRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{180}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{192}
 }
 
 func (x *ManageEditorRequest) GetNodeId() string {
@@ -15088,7 +16222,7 @@ type ManageEditorResponse struct {
 
 func (x *ManageEditorResponse) Reset() {
 	*x = ManageEditorResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[181]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[193]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15100,7 +16234,7 @@ func (x *ManageEditorResponse) String() string {
 func (*ManageEditorResponse) ProtoMessage() {}
 
 func (x *ManageEditorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[181]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[193]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15113,7 +16247,7 @@ func (x *ManageEditorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ManageEditorResponse.ProtoReflect.Descriptor instead.
 func (*ManageEditorResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{181}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{193}
 }
 
 func (x *ManageEditorResponse) GetNodeId() string {
@@ -15153,7 +16287,7 @@ type SelfUpgradeNodeRequest struct {
 
 func (x *SelfUpgradeNodeRequest) Reset() {
 	*x = SelfUpgradeNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[182]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[194]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15165,7 +16299,7 @@ func (x *SelfUpgradeNodeRequest) String() string {
 func (*SelfUpgradeNodeRequest) ProtoMessage() {}
 
 func (x *SelfUpgradeNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[182]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[194]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15178,7 +16312,7 @@ func (x *SelfUpgradeNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelfUpgradeNodeRequest.ProtoReflect.Descriptor instead.
 func (*SelfUpgradeNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{182}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{194}
 }
 
 func (x *SelfUpgradeNodeRequest) GetNodeId() string {
@@ -15200,7 +16334,7 @@ type SelfUpgradeNodeResponse struct {
 
 func (x *SelfUpgradeNodeResponse) Reset() {
 	*x = SelfUpgradeNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[183]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[195]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15212,7 +16346,7 @@ func (x *SelfUpgradeNodeResponse) String() string {
 func (*SelfUpgradeNodeResponse) ProtoMessage() {}
 
 func (x *SelfUpgradeNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[183]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[195]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15225,7 +16359,7 @@ func (x *SelfUpgradeNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelfUpgradeNodeResponse.ProtoReflect.Descriptor instead.
 func (*SelfUpgradeNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{183}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{195}
 }
 
 func (x *SelfUpgradeNodeResponse) GetNodeId() string {
@@ -15256,6 +16390,118 @@ func (x *SelfUpgradeNodeResponse) GetSha256() string {
 	return ""
 }
 
+type RuntimeUpgradeNodeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RuntimeUpgradeNodeRequest) Reset() {
+	*x = RuntimeUpgradeNodeRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[196]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeUpgradeNodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeUpgradeNodeRequest) ProtoMessage() {}
+
+func (x *RuntimeUpgradeNodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[196]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeUpgradeNodeRequest.ProtoReflect.Descriptor instead.
+func (*RuntimeUpgradeNodeRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{196}
+}
+
+func (x *RuntimeUpgradeNodeRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+type RuntimeUpgradeNodeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	TargetVersion string                 `protobuf:"bytes,2,opt,name=target_version,json=targetVersion,proto3" json:"target_version,omitempty"`
+	DownloadUrl   string                 `protobuf:"bytes,3,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
+	Sha256        string                 `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RuntimeUpgradeNodeResponse) Reset() {
+	*x = RuntimeUpgradeNodeResponse{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[197]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeUpgradeNodeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeUpgradeNodeResponse) ProtoMessage() {}
+
+func (x *RuntimeUpgradeNodeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[197]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeUpgradeNodeResponse.ProtoReflect.Descriptor instead.
+func (*RuntimeUpgradeNodeResponse) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{197}
+}
+
+func (x *RuntimeUpgradeNodeResponse) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *RuntimeUpgradeNodeResponse) GetTargetVersion() string {
+	if x != nil {
+		return x.TargetVersion
+	}
+	return ""
+}
+
+func (x *RuntimeUpgradeNodeResponse) GetDownloadUrl() string {
+	if x != nil {
+		return x.DownloadUrl
+	}
+	return ""
+}
+
+func (x *RuntimeUpgradeNodeResponse) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
 type HostExecRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	NodeId         string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -15269,7 +16515,7 @@ type HostExecRequest struct {
 
 func (x *HostExecRequest) Reset() {
 	*x = HostExecRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[184]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[198]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15281,7 +16527,7 @@ func (x *HostExecRequest) String() string {
 func (*HostExecRequest) ProtoMessage() {}
 
 func (x *HostExecRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[184]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[198]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15294,7 +16540,7 @@ func (x *HostExecRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostExecRequest.ProtoReflect.Descriptor instead.
 func (*HostExecRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{184}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{198}
 }
 
 func (x *HostExecRequest) GetNodeId() string {
@@ -15348,7 +16594,7 @@ type HostExecResponse struct {
 
 func (x *HostExecResponse) Reset() {
 	*x = HostExecResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[185]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[199]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15360,7 +16606,7 @@ func (x *HostExecResponse) String() string {
 func (*HostExecResponse) ProtoMessage() {}
 
 func (x *HostExecResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[185]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[199]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15373,7 +16619,7 @@ func (x *HostExecResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostExecResponse.ProtoReflect.Descriptor instead.
 func (*HostExecResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{185}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{199}
 }
 
 func (x *HostExecResponse) GetRequestId() string {
@@ -15432,6 +16678,194 @@ func (x *HostExecResponse) GetError() string {
 	return ""
 }
 
+// Client -> NodeService: one chunk of a host file upload. The server forwards
+// the chunk to the target node's daemon over the node protocol; node_id selects
+// the approved, online node advertising host_exec capability.
+type HostFileUploadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	UploadId      string                 `protobuf:"bytes,2,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	Path          string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	Offset        uint64                 `protobuf:"varint,4,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data          []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
+	TotalSize     uint64                 `protobuf:"varint,6,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
+	Sha256        string                 `protobuf:"bytes,7,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Overwrite     bool                   `protobuf:"varint,8,opt,name=overwrite,proto3" json:"overwrite,omitempty"`
+	Final         bool                   `protobuf:"varint,9,opt,name=final,proto3" json:"final,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostFileUploadRequest) Reset() {
+	*x = HostFileUploadRequest{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[200]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostFileUploadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostFileUploadRequest) ProtoMessage() {}
+
+func (x *HostFileUploadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[200]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostFileUploadRequest.ProtoReflect.Descriptor instead.
+func (*HostFileUploadRequest) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{200}
+}
+
+func (x *HostFileUploadRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *HostFileUploadRequest) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *HostFileUploadRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *HostFileUploadRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *HostFileUploadRequest) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *HostFileUploadRequest) GetTotalSize() uint64 {
+	if x != nil {
+		return x.TotalSize
+	}
+	return 0
+}
+
+func (x *HostFileUploadRequest) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *HostFileUploadRequest) GetOverwrite() bool {
+	if x != nil {
+		return x.Overwrite
+	}
+	return false
+}
+
+func (x *HostFileUploadRequest) GetFinal() bool {
+	if x != nil {
+		return x.Final
+	}
+	return false
+}
+
+// NodeService -> client: per-chunk ack forwarded from the node daemon.
+type HostFileUploadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	UploadId      string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	Ok            bool                   `protobuf:"varint,2,opt,name=ok,proto3" json:"ok,omitempty"`
+	BytesWritten  uint64                 `protobuf:"varint,3,opt,name=bytes_written,json=bytesWritten,proto3" json:"bytes_written,omitempty"`
+	Path          string                 `protobuf:"bytes,4,opt,name=path,proto3" json:"path,omitempty"`
+	Error         string                 `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostFileUploadResponse) Reset() {
+	*x = HostFileUploadResponse{}
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[201]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostFileUploadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostFileUploadResponse) ProtoMessage() {}
+
+func (x *HostFileUploadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[201]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostFileUploadResponse.ProtoReflect.Descriptor instead.
+func (*HostFileUploadResponse) Descriptor() ([]byte, []int) {
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{201}
+}
+
+func (x *HostFileUploadResponse) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *HostFileUploadResponse) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *HostFileUploadResponse) GetBytesWritten() uint64 {
+	if x != nil {
+		return x.BytesWritten
+	}
+	return 0
+}
+
+func (x *HostFileUploadResponse) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *HostFileUploadResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 type ApproveNodeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -15441,7 +16875,7 @@ type ApproveNodeRequest struct {
 
 func (x *ApproveNodeRequest) Reset() {
 	*x = ApproveNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[186]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[202]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15453,7 +16887,7 @@ func (x *ApproveNodeRequest) String() string {
 func (*ApproveNodeRequest) ProtoMessage() {}
 
 func (x *ApproveNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[186]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[202]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15466,7 +16900,7 @@ func (x *ApproveNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveNodeRequest.ProtoReflect.Descriptor instead.
 func (*ApproveNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{186}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{202}
 }
 
 func (x *ApproveNodeRequest) GetNodeId() string {
@@ -15485,7 +16919,7 @@ type ApproveNodeResponse struct {
 
 func (x *ApproveNodeResponse) Reset() {
 	*x = ApproveNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[187]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[203]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15497,7 +16931,7 @@ func (x *ApproveNodeResponse) String() string {
 func (*ApproveNodeResponse) ProtoMessage() {}
 
 func (x *ApproveNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[187]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[203]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15510,7 +16944,7 @@ func (x *ApproveNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveNodeResponse.ProtoReflect.Descriptor instead.
 func (*ApproveNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{187}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{203}
 }
 
 func (x *ApproveNodeResponse) GetNode() *NodeInfo {
@@ -15529,7 +16963,7 @@ type RevokeNodeRequest struct {
 
 func (x *RevokeNodeRequest) Reset() {
 	*x = RevokeNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[188]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[204]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15541,7 +16975,7 @@ func (x *RevokeNodeRequest) String() string {
 func (*RevokeNodeRequest) ProtoMessage() {}
 
 func (x *RevokeNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[188]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[204]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15554,7 +16988,7 @@ func (x *RevokeNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeNodeRequest.ProtoReflect.Descriptor instead.
 func (*RevokeNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{188}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{204}
 }
 
 func (x *RevokeNodeRequest) GetNodeId() string {
@@ -15573,7 +17007,7 @@ type RevokeNodeResponse struct {
 
 func (x *RevokeNodeResponse) Reset() {
 	*x = RevokeNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[189]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[205]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15585,7 +17019,7 @@ func (x *RevokeNodeResponse) String() string {
 func (*RevokeNodeResponse) ProtoMessage() {}
 
 func (x *RevokeNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[189]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[205]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15598,7 +17032,7 @@ func (x *RevokeNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeNodeResponse.ProtoReflect.Descriptor instead.
 func (*RevokeNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{189}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{205}
 }
 
 func (x *RevokeNodeResponse) GetNode() *NodeInfo {
@@ -15622,7 +17056,7 @@ type DeleteNodeRequest struct {
 
 func (x *DeleteNodeRequest) Reset() {
 	*x = DeleteNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[190]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[206]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15634,7 +17068,7 @@ func (x *DeleteNodeRequest) String() string {
 func (*DeleteNodeRequest) ProtoMessage() {}
 
 func (x *DeleteNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[190]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[206]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15647,7 +17081,7 @@ func (x *DeleteNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeRequest.ProtoReflect.Descriptor instead.
 func (*DeleteNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{190}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{206}
 }
 
 func (x *DeleteNodeRequest) GetNodeId() string {
@@ -15673,7 +17107,7 @@ type DeleteNodeResponse struct {
 
 func (x *DeleteNodeResponse) Reset() {
 	*x = DeleteNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[191]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[207]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15685,7 +17119,7 @@ func (x *DeleteNodeResponse) String() string {
 func (*DeleteNodeResponse) ProtoMessage() {}
 
 func (x *DeleteNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[191]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[207]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15698,7 +17132,7 @@ func (x *DeleteNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeResponse.ProtoReflect.Descriptor instead.
 func (*DeleteNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{191}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{207}
 }
 
 func (x *DeleteNodeResponse) GetDeleted() bool {
@@ -15728,7 +17162,7 @@ type OnboardNodeRequest struct {
 
 func (x *OnboardNodeRequest) Reset() {
 	*x = OnboardNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[192]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[208]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15740,7 +17174,7 @@ func (x *OnboardNodeRequest) String() string {
 func (*OnboardNodeRequest) ProtoMessage() {}
 
 func (x *OnboardNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[192]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[208]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15753,7 +17187,7 @@ func (x *OnboardNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnboardNodeRequest.ProtoReflect.Descriptor instead.
 func (*OnboardNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{192}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{208}
 }
 
 func (x *OnboardNodeRequest) GetRole() NodeRole {
@@ -15818,7 +17252,7 @@ type OnboardNodeResponse struct {
 
 func (x *OnboardNodeResponse) Reset() {
 	*x = OnboardNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[193]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[209]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15830,7 +17264,7 @@ func (x *OnboardNodeResponse) String() string {
 func (*OnboardNodeResponse) ProtoMessage() {}
 
 func (x *OnboardNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[193]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[209]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15843,7 +17277,7 @@ func (x *OnboardNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OnboardNodeResponse.ProtoReflect.Descriptor instead.
 func (*OnboardNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{193}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{209}
 }
 
 func (x *OnboardNodeResponse) GetNodeId() string {
@@ -15904,7 +17338,7 @@ type RevokeOnboardNodeRequest struct {
 
 func (x *RevokeOnboardNodeRequest) Reset() {
 	*x = RevokeOnboardNodeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[194]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[210]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15916,7 +17350,7 @@ func (x *RevokeOnboardNodeRequest) String() string {
 func (*RevokeOnboardNodeRequest) ProtoMessage() {}
 
 func (x *RevokeOnboardNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[194]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[210]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15929,7 +17363,7 @@ func (x *RevokeOnboardNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeOnboardNodeRequest.ProtoReflect.Descriptor instead.
 func (*RevokeOnboardNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{194}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{210}
 }
 
 func (x *RevokeOnboardNodeRequest) GetNodeId() string {
@@ -15950,7 +17384,7 @@ type RevokeOnboardNodeResponse struct {
 
 func (x *RevokeOnboardNodeResponse) Reset() {
 	*x = RevokeOnboardNodeResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[195]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[211]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15962,7 +17396,7 @@ func (x *RevokeOnboardNodeResponse) String() string {
 func (*RevokeOnboardNodeResponse) ProtoMessage() {}
 
 func (x *RevokeOnboardNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[195]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[211]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15975,7 +17409,7 @@ func (x *RevokeOnboardNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeOnboardNodeResponse.ProtoReflect.Descriptor instead.
 func (*RevokeOnboardNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{195}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{211}
 }
 
 func (x *RevokeOnboardNodeResponse) GetDeleted() bool {
@@ -16013,7 +17447,7 @@ type DispatchSessionRequest struct {
 
 func (x *DispatchSessionRequest) Reset() {
 	*x = DispatchSessionRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[196]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[212]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16025,7 +17459,7 @@ func (x *DispatchSessionRequest) String() string {
 func (*DispatchSessionRequest) ProtoMessage() {}
 
 func (x *DispatchSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[196]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[212]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16038,7 +17472,7 @@ func (x *DispatchSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DispatchSessionRequest.ProtoReflect.Descriptor instead.
 func (*DispatchSessionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{196}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{212}
 }
 
 func (x *DispatchSessionRequest) GetNodeId() string {
@@ -16067,7 +17501,7 @@ type DispatchSessionResponse struct {
 
 func (x *DispatchSessionResponse) Reset() {
 	*x = DispatchSessionResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[197]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[213]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16079,7 +17513,7 @@ func (x *DispatchSessionResponse) String() string {
 func (*DispatchSessionResponse) ProtoMessage() {}
 
 func (x *DispatchSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[197]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[213]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16092,7 +17526,7 @@ func (x *DispatchSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DispatchSessionResponse.ProtoReflect.Descriptor instead.
 func (*DispatchSessionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{197}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{213}
 }
 
 func (x *DispatchSessionResponse) GetSessionId() string {
@@ -16133,7 +17567,7 @@ type ConfigureNodeSessionLLMRequest struct {
 
 func (x *ConfigureNodeSessionLLMRequest) Reset() {
 	*x = ConfigureNodeSessionLLMRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[198]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[214]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16145,7 +17579,7 @@ func (x *ConfigureNodeSessionLLMRequest) String() string {
 func (*ConfigureNodeSessionLLMRequest) ProtoMessage() {}
 
 func (x *ConfigureNodeSessionLLMRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[198]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[214]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16158,7 +17592,7 @@ func (x *ConfigureNodeSessionLLMRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureNodeSessionLLMRequest.ProtoReflect.Descriptor instead.
 func (*ConfigureNodeSessionLLMRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{198}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{214}
 }
 
 func (x *ConfigureNodeSessionLLMRequest) GetSessionId() string {
@@ -16185,7 +17619,7 @@ type ApplyNodeSessionMCPsRequest struct {
 
 func (x *ApplyNodeSessionMCPsRequest) Reset() {
 	*x = ApplyNodeSessionMCPsRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[199]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[215]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16197,7 +17631,7 @@ func (x *ApplyNodeSessionMCPsRequest) String() string {
 func (*ApplyNodeSessionMCPsRequest) ProtoMessage() {}
 
 func (x *ApplyNodeSessionMCPsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[199]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[215]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16210,7 +17644,7 @@ func (x *ApplyNodeSessionMCPsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyNodeSessionMCPsRequest.ProtoReflect.Descriptor instead.
 func (*ApplyNodeSessionMCPsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{199}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{215}
 }
 
 func (x *ApplyNodeSessionMCPsRequest) GetSessionId() string {
@@ -16237,7 +17671,7 @@ type ApplyNodeSessionSkillsRequest struct {
 
 func (x *ApplyNodeSessionSkillsRequest) Reset() {
 	*x = ApplyNodeSessionSkillsRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[200]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[216]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16249,7 +17683,7 @@ func (x *ApplyNodeSessionSkillsRequest) String() string {
 func (*ApplyNodeSessionSkillsRequest) ProtoMessage() {}
 
 func (x *ApplyNodeSessionSkillsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[200]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[216]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16262,7 +17696,7 @@ func (x *ApplyNodeSessionSkillsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyNodeSessionSkillsRequest.ProtoReflect.Descriptor instead.
 func (*ApplyNodeSessionSkillsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{200}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{216}
 }
 
 func (x *ApplyNodeSessionSkillsRequest) GetSessionId() string {
@@ -16289,7 +17723,7 @@ type ApplyNodeSessionPluginsRequest struct {
 
 func (x *ApplyNodeSessionPluginsRequest) Reset() {
 	*x = ApplyNodeSessionPluginsRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[201]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[217]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16301,7 +17735,7 @@ func (x *ApplyNodeSessionPluginsRequest) String() string {
 func (*ApplyNodeSessionPluginsRequest) ProtoMessage() {}
 
 func (x *ApplyNodeSessionPluginsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[201]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[217]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16314,7 +17748,7 @@ func (x *ApplyNodeSessionPluginsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyNodeSessionPluginsRequest.ProtoReflect.Descriptor instead.
 func (*ApplyNodeSessionPluginsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{201}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{217}
 }
 
 func (x *ApplyNodeSessionPluginsRequest) GetSessionId() string {
@@ -16341,7 +17775,7 @@ type ConfigureNodeSessionModeRequest struct {
 
 func (x *ConfigureNodeSessionModeRequest) Reset() {
 	*x = ConfigureNodeSessionModeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[202]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[218]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16353,7 +17787,7 @@ func (x *ConfigureNodeSessionModeRequest) String() string {
 func (*ConfigureNodeSessionModeRequest) ProtoMessage() {}
 
 func (x *ConfigureNodeSessionModeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[202]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[218]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16366,7 +17800,7 @@ func (x *ConfigureNodeSessionModeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigureNodeSessionModeRequest.ProtoReflect.Descriptor instead.
 func (*ConfigureNodeSessionModeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{202}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{218}
 }
 
 func (x *ConfigureNodeSessionModeRequest) GetSessionId() string {
@@ -16392,7 +17826,7 @@ type StartNodeSessionRuntimeRequest struct {
 
 func (x *StartNodeSessionRuntimeRequest) Reset() {
 	*x = StartNodeSessionRuntimeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[203]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[219]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16404,7 +17838,7 @@ func (x *StartNodeSessionRuntimeRequest) String() string {
 func (*StartNodeSessionRuntimeRequest) ProtoMessage() {}
 
 func (x *StartNodeSessionRuntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[203]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[219]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16417,7 +17851,7 @@ func (x *StartNodeSessionRuntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartNodeSessionRuntimeRequest.ProtoReflect.Descriptor instead.
 func (*StartNodeSessionRuntimeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{203}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{219}
 }
 
 func (x *StartNodeSessionRuntimeRequest) GetSessionId() string {
@@ -16430,13 +17864,14 @@ func (x *StartNodeSessionRuntimeRequest) GetSessionId() string {
 type RestartNodeSessionRuntimeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Fresh         bool                   `protobuf:"varint,2,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RestartNodeSessionRuntimeRequest) Reset() {
 	*x = RestartNodeSessionRuntimeRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[204]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[220]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16448,7 +17883,7 @@ func (x *RestartNodeSessionRuntimeRequest) String() string {
 func (*RestartNodeSessionRuntimeRequest) ProtoMessage() {}
 
 func (x *RestartNodeSessionRuntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[204]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[220]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16461,7 +17896,7 @@ func (x *RestartNodeSessionRuntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartNodeSessionRuntimeRequest.ProtoReflect.Descriptor instead.
 func (*RestartNodeSessionRuntimeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{204}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{220}
 }
 
 func (x *RestartNodeSessionRuntimeRequest) GetSessionId() string {
@@ -16469,6 +17904,13 @@ func (x *RestartNodeSessionRuntimeRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *RestartNodeSessionRuntimeRequest) GetFresh() bool {
+	if x != nil {
+		return x.Fresh
+	}
+	return false
 }
 
 type CollectNodeSessionArtifactsRequest struct {
@@ -16481,7 +17923,7 @@ type CollectNodeSessionArtifactsRequest struct {
 
 func (x *CollectNodeSessionArtifactsRequest) Reset() {
 	*x = CollectNodeSessionArtifactsRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[205]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[221]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16493,7 +17935,7 @@ func (x *CollectNodeSessionArtifactsRequest) String() string {
 func (*CollectNodeSessionArtifactsRequest) ProtoMessage() {}
 
 func (x *CollectNodeSessionArtifactsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[205]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[221]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16506,7 +17948,7 @@ func (x *CollectNodeSessionArtifactsRequest) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use CollectNodeSessionArtifactsRequest.ProtoReflect.Descriptor instead.
 func (*CollectNodeSessionArtifactsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{205}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{221}
 }
 
 func (x *CollectNodeSessionArtifactsRequest) GetSessionId() string {
@@ -16540,7 +17982,7 @@ type NodeSessionConfigAck struct {
 
 func (x *NodeSessionConfigAck) Reset() {
 	*x = NodeSessionConfigAck{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[206]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[222]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16552,7 +17994,7 @@ func (x *NodeSessionConfigAck) String() string {
 func (*NodeSessionConfigAck) ProtoMessage() {}
 
 func (x *NodeSessionConfigAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[206]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[222]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16565,7 +18007,7 @@ func (x *NodeSessionConfigAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionConfigAck.ProtoReflect.Descriptor instead.
 func (*NodeSessionConfigAck) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{206}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{222}
 }
 
 func (x *NodeSessionConfigAck) GetOk() bool {
@@ -16612,7 +18054,7 @@ type DeleteNodeSessionRequest struct {
 
 func (x *DeleteNodeSessionRequest) Reset() {
 	*x = DeleteNodeSessionRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[207]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[223]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16624,7 +18066,7 @@ func (x *DeleteNodeSessionRequest) String() string {
 func (*DeleteNodeSessionRequest) ProtoMessage() {}
 
 func (x *DeleteNodeSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[207]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[223]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16637,7 +18079,7 @@ func (x *DeleteNodeSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeSessionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteNodeSessionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{207}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{223}
 }
 
 func (x *DeleteNodeSessionRequest) GetSessionId() string {
@@ -16657,7 +18099,7 @@ type DeleteNodeSessionResponse struct {
 
 func (x *DeleteNodeSessionResponse) Reset() {
 	*x = DeleteNodeSessionResponse{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[208]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[224]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16669,7 +18111,7 @@ func (x *DeleteNodeSessionResponse) String() string {
 func (*DeleteNodeSessionResponse) ProtoMessage() {}
 
 func (x *DeleteNodeSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[208]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[224]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16682,7 +18124,7 @@ func (x *DeleteNodeSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeSessionResponse.ProtoReflect.Descriptor instead.
 func (*DeleteNodeSessionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{208}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{224}
 }
 
 func (x *DeleteNodeSessionResponse) GetDeleted() bool {
@@ -16708,7 +18150,7 @@ type FollowNodeSessionRequest struct {
 
 func (x *FollowNodeSessionRequest) Reset() {
 	*x = FollowNodeSessionRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[209]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[225]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16720,7 +18162,7 @@ func (x *FollowNodeSessionRequest) String() string {
 func (*FollowNodeSessionRequest) ProtoMessage() {}
 
 func (x *FollowNodeSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[209]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[225]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16733,7 +18175,7 @@ func (x *FollowNodeSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowNodeSessionRequest.ProtoReflect.Descriptor instead.
 func (*FollowNodeSessionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{209}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{225}
 }
 
 func (x *FollowNodeSessionRequest) GetSessionId() string {
@@ -16760,7 +18202,7 @@ type NodeSessionEvent struct {
 
 func (x *NodeSessionEvent) Reset() {
 	*x = NodeSessionEvent{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[210]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[226]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16772,7 +18214,7 @@ func (x *NodeSessionEvent) String() string {
 func (*NodeSessionEvent) ProtoMessage() {}
 
 func (x *NodeSessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[210]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[226]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16785,7 +18227,7 @@ func (x *NodeSessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionEvent.ProtoReflect.Descriptor instead.
 func (*NodeSessionEvent) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{210}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{226}
 }
 
 func (x *NodeSessionEvent) GetEvent() isNodeSessionEvent_Event {
@@ -16870,7 +18312,7 @@ type NodeSessionEventStructured struct {
 
 func (x *NodeSessionEventStructured) Reset() {
 	*x = NodeSessionEventStructured{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[211]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[227]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16882,7 +18324,7 @@ func (x *NodeSessionEventStructured) String() string {
 func (*NodeSessionEventStructured) ProtoMessage() {}
 
 func (x *NodeSessionEventStructured) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[211]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[227]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16895,7 +18337,7 @@ func (x *NodeSessionEventStructured) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeSessionEventStructured.ProtoReflect.Descriptor instead.
 func (*NodeSessionEventStructured) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{211}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{227}
 }
 
 func (x *NodeSessionEventStructured) GetSessionId() string {
@@ -16962,7 +18404,7 @@ type NodeProxyRequest struct {
 
 func (x *NodeProxyRequest) Reset() {
 	*x = NodeProxyRequest{}
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[212]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[228]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16974,7 +18416,7 @@ func (x *NodeProxyRequest) String() string {
 func (*NodeProxyRequest) ProtoMessage() {}
 
 func (x *NodeProxyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[212]
+	mi := &file_proto_agentcompose_v2_agentcompose_proto_msgTypes[228]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16987,7 +18429,7 @@ func (x *NodeProxyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeProxyRequest.ProtoReflect.Descriptor instead.
 func (*NodeProxyRequest) Descriptor() ([]byte, []int) {
-	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{212}
+	return file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP(), []int{228}
 }
 
 func (x *NodeProxyRequest) GetTunnelId() string {
@@ -17905,7 +19347,7 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x03ref\x18\x05 \x01(\tR\x03ref\x12\x1a\n" +
 	"\busername\x18\x06 \x01(\tR\busername\x12\x1a\n" +
 	"\bpassword\x18\a \x01(\tR\bpassword\x12\x14\n" +
-	"\x05token\x18\b \x01(\tR\x05token\"\xe2\x06\n" +
+	"\x05token\x18\b \x01(\tR\x05token\"\x96\b\n" +
 	"\x11NodeUpstreamFrame\x12&\n" +
 	"\x0fclient_frame_id\x18\x0f \x01(\tR\rclientFrameId\x12;\n" +
 	"\bregister\x18\x01 \x01(\v2\x1d.agentcompose.v2.NodeRegisterH\x00R\bregister\x12>\n" +
@@ -17920,8 +19362,10 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x0fterminal_output\x18\t \x01(\v2#.agentcompose.v2.NodeTerminalOutputH\x00R\x0eterminalOutput\x12H\n" +
 	"\rterminal_exit\x18\n" +
 	" \x01(\v2!.agentcompose.v2.NodeTerminalExitH\x00R\fterminalExit\x12O\n" +
-	"\x10host_exec_result\x18\v \x01(\v2#.agentcompose.v2.NodeHostExecResultH\x00R\x0ehostExecResultB\a\n" +
-	"\x05frame\"\x9b\x11\n" +
+	"\x10host_exec_result\x18\v \x01(\v2#.agentcompose.v2.NodeHostExecResultH\x00R\x0ehostExecResult\x12U\n" +
+	"\x12file_upload_result\x18\f \x01(\v2%.agentcompose.v2.NodeFileUploadResultH\x00R\x10fileUploadResult\x12[\n" +
+	"\x14terminal_list_result\x18\r \x01(\v2'.agentcompose.v2.NodeTerminalListResultH\x00R\x12terminalListResultB\a\n" +
+	"\x05frame\"\x94\x15\n" +
 	"\x13NodeDownstreamFrame\x12&\n" +
 	"\x0fserver_frame_id\x18\x0f \x01(\tR\rserverFrameId\x12\x1d\n" +
 	"\n" +
@@ -17949,20 +19393,39 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x19collect_session_artifacts\x18\x14 \x01(\v2(.agentcompose.v2.CollectSessionArtifactsH\x00R\x17collectSessionArtifacts\x12H\n" +
 	"\rproxy_request\x18\x15 \x01(\v2!.agentcompose.v2.NodeProxyRequestH\x00R\fproxyRequest\x12H\n" +
 	"\rmanage_editor\x18\x16 \x01(\v2!.agentcompose.v2.NodeManageEditorH\x00R\fmanageEditor\x12E\n" +
-	"\fself_upgrade\x18\x17 \x01(\v2 .agentcompose.v2.NodeSelfUpgradeH\x00R\vselfUpgrade\x12H\n" +
+	"\fself_upgrade\x18\x17 \x01(\v2 .agentcompose.v2.NodeSelfUpgradeH\x00R\vselfUpgrade\x12N\n" +
+	"\x0fruntime_upgrade\x18\" \x01(\v2#.agentcompose.v2.NodeRuntimeUpgradeH\x00R\x0eruntimeUpgrade\x12H\n" +
 	"\rterminal_open\x18\x18 \x01(\v2!.agentcompose.v2.NodeTerminalOpenH\x00R\fterminalOpen\x12K\n" +
 	"\x0eterminal_input\x18\x19 \x01(\v2\".agentcompose.v2.NodeTerminalInputH\x00R\rterminalInput\x12N\n" +
 	"\x0fterminal_resize\x18\x1a \x01(\v2#.agentcompose.v2.NodeTerminalResizeH\x00R\x0eterminalResize\x12K\n" +
-	"\x0eterminal_close\x18\x1b \x01(\v2\".agentcompose.v2.NodeTerminalCloseH\x00R\rterminalClose\x12C\n" +
-	"\thost_exec\x18\x1c \x01(\v2$.agentcompose.v2.NodeHostExecRequestH\x00R\bhostExecB\a\n" +
+	"\x0eterminal_close\x18\x1b \x01(\v2\".agentcompose.v2.NodeTerminalCloseH\x00R\rterminalClose\x12N\n" +
+	"\x0fterminal_attach\x18\x1f \x01(\v2#.agentcompose.v2.NodeTerminalAttachH\x00R\x0eterminalAttach\x12O\n" +
+	"\rterminal_list\x18  \x01(\v2(.agentcompose.v2.NodeTerminalListRequestH\x00R\fterminalList\x12W\n" +
+	"\x12terminal_interrupt\x18! \x01(\v2&.agentcompose.v2.NodeTerminalInterruptH\x00R\x11terminalInterrupt\x12C\n" +
+	"\thost_exec\x18\x1c \x01(\v2$.agentcompose.v2.NodeHostExecRequestH\x00R\bhostExec\x12I\n" +
+	"\vfile_upload\x18\x1e \x01(\v2&.agentcompose.v2.NodeFileUploadRequestH\x00R\n" +
+	"fileUpload\x12b\n" +
+	"\x17public_ip_lookup_config\x18\x1d \x01(\v2).agentcompose.v2.NodePublicIPLookupConfigH\x00R\x14publicIpLookupConfigB\a\n" +
 	"\x05frame\"a\n" +
 	"\x10NodeManageEditor\x12\x16\n" +
 	"\x06editor\x18\x01 \x01(\tR\x06editor\x125\n" +
-	"\x06action\x18\x02 \x01(\x0e2\x1d.agentcompose.v2.EditorActionR\x06action\"s\n" +
+	"\x06action\x18\x02 \x01(\x0e2\x1d.agentcompose.v2.EditorActionR\x06action\"\xd9\x01\n" +
 	"\x0fNodeSelfUpgrade\x12%\n" +
 	"\x0etarget_version\x18\x01 \x01(\tR\rtargetVersion\x12!\n" +
 	"\fdownload_url\x18\x02 \x01(\tR\vdownloadUrl\x12\x16\n" +
-	"\x06sha256\x18\x03 \x01(\tR\x06sha256\"\xc4\x01\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x1d\n" +
+	"\n" +
+	"proxy_mode\x18\x04 \x01(\tR\tproxyMode\x12\x1b\n" +
+	"\tproxy_url\x18\x05 \x01(\tR\bproxyUrl\x12(\n" +
+	"\x10proxy_url_prefix\x18\x06 \x01(\tR\x0eproxyUrlPrefix\"\xdc\x01\n" +
+	"\x12NodeRuntimeUpgrade\x12%\n" +
+	"\x0etarget_version\x18\x01 \x01(\tR\rtargetVersion\x12!\n" +
+	"\fdownload_url\x18\x02 \x01(\tR\vdownloadUrl\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x1d\n" +
+	"\n" +
+	"proxy_mode\x18\x04 \x01(\tR\tproxyMode\x12\x1b\n" +
+	"\tproxy_url\x18\x05 \x01(\tR\bproxyUrl\x12(\n" +
+	"\x10proxy_url_prefix\x18\x06 \x01(\tR\x0eproxyUrlPrefix\"\xc4\x01\n" +
 	"\x10NodeTerminalOpen\x12\x1f\n" +
 	"\vterminal_id\x18\x01 \x01(\tR\n" +
 	"terminalId\x12\x14\n" +
@@ -17981,11 +19444,38 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\rterminal_size\x18\x02 \x01(\v2#.agentcompose.v2.AttachTerminalSizeR\fterminalSize\"4\n" +
 	"\x11NodeTerminalClose\x12\x1f\n" +
 	"\vterminal_id\x18\x01 \x01(\tR\n" +
-	"terminalId\"I\n" +
+	"terminalId\"\\\n" +
+	"\x12NodeTerminalAttach\x12\x1f\n" +
+	"\vterminal_id\x18\x01 \x01(\tR\n" +
+	"terminalId\x12%\n" +
+	"\x0eafter_sequence\x18\x02 \x01(\x04R\rafterSequence\"8\n" +
+	"\x17NodeTerminalListRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\"\xea\x01\n" +
+	"\x12NodeTerminalStatus\x12\x1f\n" +
+	"\vterminal_id\x18\x01 \x01(\tR\n" +
+	"terminalId\x12'\n" +
+	"\x0fcurrent_command\x18\x02 \x01(\tR\x0ecurrentCommand\x12\x18\n" +
+	"\arunning\x18\x03 \x01(\bR\arunning\x12\x16\n" +
+	"\x06source\x18\x04 \x01(\tR\x06source\x12\x1d\n" +
+	"\n" +
+	"started_at\x18\x05 \x01(\tR\tstartedAt\x12\x1d\n" +
+	"\n" +
+	"created_at\x18\x06 \x01(\tR\tcreatedAt\x12\x1a\n" +
+	"\battached\x18\a \x01(\bR\battached\"z\n" +
+	"\x16NodeTerminalListResult\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12A\n" +
+	"\tterminals\x18\x02 \x03(\v2#.agentcompose.v2.NodeTerminalStatusR\tterminals\"8\n" +
+	"\x15NodeTerminalInterrupt\x12\x1f\n" +
+	"\vterminal_id\x18\x01 \x01(\tR\n" +
+	"terminalId\"\x90\x01\n" +
 	"\x12NodeTerminalOutput\x12\x1f\n" +
 	"\vterminal_id\x18\x01 \x01(\tR\n" +
 	"terminalId\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"f\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x1a\n" +
+	"\bsequence\x18\x03 \x01(\x04R\bsequence\x12)\n" +
+	"\x10replay_truncated\x18\x04 \x01(\bR\x0freplayTruncated\"f\n" +
 	"\x10NodeTerminalExit\x12\x1f\n" +
 	"\vterminal_id\x18\x01 \x01(\tR\n" +
 	"terminalId\x12\x1b\n" +
@@ -18009,7 +19499,23 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x06stderr\x18\x05 \x01(\tR\x06stderr\x12)\n" +
 	"\x10stdout_truncated\x18\x06 \x01(\bR\x0fstdoutTruncated\x12)\n" +
 	"\x10stderr_truncated\x18\a \x01(\bR\x0fstderrTruncated\x12\x14\n" +
-	"\x05error\x18\b \x01(\tR\x05error\"\xd7\x01\n" +
+	"\x05error\x18\b \x01(\tR\x05error\"\xdf\x01\n" +
+	"\x15NodeFileUploadRequest\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x04 \x01(\fR\x04data\x12\x1d\n" +
+	"\n" +
+	"total_size\x18\x05 \x01(\x04R\ttotalSize\x12\x16\n" +
+	"\x06sha256\x18\x06 \x01(\tR\x06sha256\x12\x1c\n" +
+	"\toverwrite\x18\a \x01(\bR\toverwrite\x12\x14\n" +
+	"\x05final\x18\b \x01(\bR\x05final\"\x92\x01\n" +
+	"\x14NodeFileUploadResult\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12\x0e\n" +
+	"\x02ok\x18\x02 \x01(\bR\x02ok\x12#\n" +
+	"\rbytes_written\x18\x03 \x01(\x04R\fbytesWritten\x12\x12\n" +
+	"\x04path\x18\x04 \x01(\tR\x04path\x12\x14\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"\xd7\x01\n" +
 	"\fNodeRegister\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1b\n" +
 	"\ttotp_code\x18\x02 \x01(\tR\btotpCode\x12\x1b\n" +
@@ -18053,16 +19559,34 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\aeditors\x18\x06 \x03(\v2!.agentcompose.v2.EditorCapabilityR\aeditors\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x83\x02\n" +
+	"\x12NodePublicIPReport\x12'\n" +
+	"\x0fconfig_revision\x18\x01 \x01(\x04R\x0econfigRevision\x12\x12\n" +
+	"\x04ipv4\x18\x02 \x01(\tR\x04ipv4\x12\x12\n" +
+	"\x04ipv6\x18\x03 \x01(\tR\x04ipv6\x12(\n" +
+	"\x10ipv4_resolved_at\x18\x04 \x01(\tR\x0eipv4ResolvedAt\x12(\n" +
+	"\x10ipv6_resolved_at\x18\x05 \x01(\tR\x0eipv6ResolvedAt\x12#\n" +
+	"\ripv4_disabled\x18\x06 \x01(\bR\fipv4Disabled\x12#\n" +
+	"\ripv6_disabled\x18\a \x01(\bR\fipv6Disabled\"\xd5\x01\n" +
 	"\rNodeHeartbeat\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12,\n" +
-	"\x12active_session_ids\x18\x02 \x03(\tR\x10activeSessionIds\"\x97\x01\n" +
+	"\x12active_session_ids\x18\x02 \x03(\tR\x10activeSessionIds\x12M\n" +
+	"\x10public_ip_report\x18\x03 \x01(\v2#.agentcompose.v2.NodePublicIPReportR\x0epublicIpReport\x12.\n" +
+	"\x13active_terminal_ids\x18\x04 \x03(\tR\x11activeTerminalIds\"p\n" +
+	"\x18NodePublicIPLookupConfig\x12\x1a\n" +
+	"\brevision\x18\x01 \x01(\x04R\brevision\x12\x1b\n" +
+	"\tipv4_urls\x18\x02 \x03(\tR\bipv4Urls\x12\x1b\n" +
+	"\tipv6_urls\x18\x03 \x03(\tR\bipv6Urls\" \n" +
+	"\x1eGetPublicIPLookupConfigRequest\"]\n" +
+	"!UpdatePublicIPLookupConfigRequest\x12\x1b\n" +
+	"\tipv4_urls\x18\x01 \x03(\tR\bipv4Urls\x12\x1b\n" +
+	"\tipv6_urls\x18\x02 \x03(\tR\bipv6Urls\"\x97\x01\n" +
 	"\x0eNodeRegistered\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x123\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x1b.agentcompose.v2.NodeStatusR\x06status\x12\x1f\n" +
 	"\vserver_time\x18\x03 \x01(\tR\n" +
 	"serverTime\x12\x16\n" +
-	"\x06online\x18\x04 \x01(\bR\x06online\"\xc7\x06\n" +
+	"\x06online\x18\x04 \x01(\bR\x06online\"\xe0\x06\n" +
 	"\x11NodeCreateSession\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -18087,7 +19611,8 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\vdefer_start\x18\x11 \x01(\bR\n" +
 	"deferStart\x12\x1b\n" +
 	"\teditor_id\x18\x12 \x01(\tR\beditorId\x12*\n" +
-	"\x11editor_session_id\x18\x13 \x01(\tR\x0feditorSessionId\x1a7\n" +
+	"\x11editor_session_id\x18\x13 \x01(\tR\x0feditorSessionId\x12\x17\n" +
+	"\atask_id\x18\x14 \x01(\tR\x06taskId\x1a7\n" +
 	"\tTagsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe1\x01\n" +
@@ -18146,10 +19671,11 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x04mode\x18\x03 \x01(\tR\x04mode\"4\n" +
 	"\x13StartSessionRuntime\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"6\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"L\n" +
 	"\x15RestartSessionRuntime\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"L\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
+	"\x05fresh\x18\x02 \x01(\bR\x05fresh\"L\n" +
 	"\x17CollectSessionArtifacts\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -18159,12 +19685,15 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"1\n" +
 	"\x10NodeListSessions\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x01 \x01(\tR\trequestId\"Y\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\"\xb5\x01\n" +
 	"\x10NodeSessionInput\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x12\n" +
-	"\x04text\x18\x03 \x01(\tR\x04text\"\xc7\x03\n" +
+	"\x04text\x18\x03 \x01(\tR\x04text\x12\x14\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x12\x12\n" +
+	"\x04mode\x18\x05 \x01(\tR\x04mode\x120\n" +
+	"\x03llm\x18\x06 \x01(\v2\x1e.agentcompose.v2.NodeLLMConfigR\x03llm\"\xc7\x03\n" +
 	"\x17NodeCreateExecutionNode\x12\x1b\n" +
 	"\tlaunch_id\x18\x01 \x01(\tR\blaunchId\x12\x1d\n" +
 	"\n" +
@@ -18181,12 +19710,15 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"6\n" +
 	"\x17NodeDeleteExecutionNode\x12\x1b\n" +
-	"\tlaunch_id\x18\x01 \x01(\tR\blaunchId\"`\n" +
+	"\tlaunch_id\x18\x01 \x01(\tR\blaunchId\"\xbc\x01\n" +
 	"\x17SendSessionInputRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x12\n" +
-	"\x04text\x18\x03 \x01(\tR\x04text\"L\n" +
+	"\x04text\x18\x03 \x01(\tR\x04text\x12\x14\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x12\x12\n" +
+	"\x04mode\x18\x05 \x01(\tR\x04mode\x120\n" +
+	"\x03llm\x18\x06 \x01(\v2\x1e.agentcompose.v2.NodeLLMConfigR\x03llm\"L\n" +
 	"\x18SendSessionInputResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\"\xd5\x02\n" +
@@ -18297,6 +19829,13 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12%\n" +
 	"\x0etarget_version\x18\x02 \x01(\tR\rtargetVersion\x12!\n" +
 	"\fdownload_url\x18\x03 \x01(\tR\vdownloadUrl\x12\x16\n" +
+	"\x06sha256\x18\x04 \x01(\tR\x06sha256\"4\n" +
+	"\x19RuntimeUpgradeNodeRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"\x97\x01\n" +
+	"\x1aRuntimeUpgradeNodeResponse\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12%\n" +
+	"\x0etarget_version\x18\x02 \x01(\tR\rtargetVersion\x12!\n" +
+	"\fdownload_url\x18\x03 \x01(\tR\vdownloadUrl\x12\x16\n" +
 	"\x06sha256\x18\x04 \x01(\tR\x06sha256\"\x9f\x01\n" +
 	"\x0fHostExecRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
@@ -18314,7 +19853,24 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x06stderr\x18\x05 \x01(\tR\x06stderr\x12)\n" +
 	"\x10stdout_truncated\x18\x06 \x01(\bR\x0fstdoutTruncated\x12)\n" +
 	"\x10stderr_truncated\x18\a \x01(\bR\x0fstderrTruncated\x12\x14\n" +
-	"\x05error\x18\b \x01(\tR\x05error\"-\n" +
+	"\x05error\x18\b \x01(\tR\x05error\"\xf8\x01\n" +
+	"\x15HostFileUploadRequest\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1b\n" +
+	"\tupload_id\x18\x02 \x01(\tR\buploadId\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\x12\x16\n" +
+	"\x06offset\x18\x04 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\x12\x1d\n" +
+	"\n" +
+	"total_size\x18\x06 \x01(\x04R\ttotalSize\x12\x16\n" +
+	"\x06sha256\x18\a \x01(\tR\x06sha256\x12\x1c\n" +
+	"\toverwrite\x18\b \x01(\bR\toverwrite\x12\x14\n" +
+	"\x05final\x18\t \x01(\bR\x05final\"\x94\x01\n" +
+	"\x16HostFileUploadResponse\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12\x0e\n" +
+	"\x02ok\x18\x02 \x01(\bR\x02ok\x12#\n" +
+	"\rbytes_written\x18\x03 \x01(\x04R\fbytesWritten\x12\x12\n" +
+	"\x04path\x18\x04 \x01(\tR\x04path\x12\x14\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"-\n" +
 	"\x12ApproveNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"D\n" +
 	"\x13ApproveNodeResponse\x12-\n" +
@@ -18384,10 +19940,11 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\x04mode\x18\x02 \x01(\tR\x04mode\"?\n" +
 	"\x1eStartNodeSessionRuntimeRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"A\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"W\n" +
 	" RestartNodeSessionRuntimeRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"W\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
+	"\x05fresh\x18\x02 \x01(\bR\x05fresh\"W\n" +
 	"\"CollectNodeSessionArtifactsRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -18586,15 +20143,19 @@ const file_proto_agentcompose_v2_agentcompose_proto_rawDesc = "" +
 	"\fPruneVolumes\x12$.agentcompose.v2.PruneVolumesRequest\x1a%.agentcompose.v2.PruneVolumesResponse2\xd6\x01\n" +
 	"\x0eSandboxService\x12^\n" +
 	"\rRemoveSandbox\x12%.agentcompose.v2.RemoveSandboxRequest\x1a&.agentcompose.v2.RemoveSandboxResponse\x12d\n" +
-	"\x0fGetSandboxStats\x12'.agentcompose.v2.GetSandboxStatsRequest\x1a(.agentcompose.v2.GetSandboxStatsResponse2\x95\x13\n" +
+	"\x0fGetSandboxStats\x12'.agentcompose.v2.GetSandboxStatsRequest\x1a(.agentcompose.v2.GetSandboxStatsResponse2\xdb\x16\n" +
 	"\vNodeService\x12[\n" +
 	"\vNodeConnect\x12\".agentcompose.v2.NodeUpstreamFrame\x1a$.agentcompose.v2.NodeDownstreamFrame(\x010\x01\x12R\n" +
-	"\tListNodes\x12!.agentcompose.v2.ListNodesRequest\x1a\".agentcompose.v2.ListNodesResponse\x12d\n" +
+	"\tListNodes\x12!.agentcompose.v2.ListNodesRequest\x1a\".agentcompose.v2.ListNodesResponse\x12u\n" +
+	"\x17GetPublicIPLookupConfig\x12/.agentcompose.v2.GetPublicIPLookupConfigRequest\x1a).agentcompose.v2.NodePublicIPLookupConfig\x12{\n" +
+	"\x1aUpdatePublicIPLookupConfig\x122.agentcompose.v2.UpdatePublicIPLookupConfigRequest\x1a).agentcompose.v2.NodePublicIPLookupConfig\x12d\n" +
 	"\x0fSetNodeCapacity\x12'.agentcompose.v2.SetNodeCapacityRequest\x1a(.agentcompose.v2.SetNodeCapacityResponse\x12O\n" +
 	"\bMoveNode\x12 .agentcompose.v2.MoveNodeRequest\x1a!.agentcompose.v2.MoveNodeResponse\x12[\n" +
 	"\fManageEditor\x12$.agentcompose.v2.ManageEditorRequest\x1a%.agentcompose.v2.ManageEditorResponse\x12d\n" +
-	"\x0fSelfUpgradeNode\x12'.agentcompose.v2.SelfUpgradeNodeRequest\x1a(.agentcompose.v2.SelfUpgradeNodeResponse\x12O\n" +
-	"\bHostExec\x12 .agentcompose.v2.HostExecRequest\x1a!.agentcompose.v2.HostExecResponse\x12X\n" +
+	"\x0fSelfUpgradeNode\x12'.agentcompose.v2.SelfUpgradeNodeRequest\x1a(.agentcompose.v2.SelfUpgradeNodeResponse\x12m\n" +
+	"\x12RuntimeUpgradeNode\x12*.agentcompose.v2.RuntimeUpgradeNodeRequest\x1a+.agentcompose.v2.RuntimeUpgradeNodeResponse\x12O\n" +
+	"\bHostExec\x12 .agentcompose.v2.HostExecRequest\x1a!.agentcompose.v2.HostExecResponse\x12a\n" +
+	"\x0eHostFileUpload\x12&.agentcompose.v2.HostFileUploadRequest\x1a'.agentcompose.v2.HostFileUploadResponse\x12X\n" +
 	"\vApproveNode\x12#.agentcompose.v2.ApproveNodeRequest\x1a$.agentcompose.v2.ApproveNodeResponse\x12U\n" +
 	"\n" +
 	"RevokeNode\x12\".agentcompose.v2.RevokeNodeRequest\x1a#.agentcompose.v2.RevokeNodeResponse\x12U\n" +
@@ -18628,7 +20189,7 @@ func file_proto_agentcompose_v2_agentcompose_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_agentcompose_v2_agentcompose_proto_enumTypes = make([]protoimpl.EnumInfo, 20)
-var file_proto_agentcompose_v2_agentcompose_proto_msgTypes = make([]protoimpl.MessageInfo, 234)
+var file_proto_agentcompose_v2_agentcompose_proto_msgTypes = make([]protoimpl.MessageInfo, 250)
 var file_proto_agentcompose_v2_agentcompose_proto_goTypes = []any{
 	(ProjectValidationSeverity)(0),             // 0: agentcompose.v2.ProjectValidationSeverity
 	(ProjectChangeAction)(0),                   // 1: agentcompose.v2.ProjectChangeAction
@@ -18780,110 +20341,126 @@ var file_proto_agentcompose_v2_agentcompose_proto_goTypes = []any{
 	(*NodeDownstreamFrame)(nil),                // 147: agentcompose.v2.NodeDownstreamFrame
 	(*NodeManageEditor)(nil),                   // 148: agentcompose.v2.NodeManageEditor
 	(*NodeSelfUpgrade)(nil),                    // 149: agentcompose.v2.NodeSelfUpgrade
-	(*NodeTerminalOpen)(nil),                   // 150: agentcompose.v2.NodeTerminalOpen
-	(*NodeTerminalInput)(nil),                  // 151: agentcompose.v2.NodeTerminalInput
-	(*NodeTerminalResize)(nil),                 // 152: agentcompose.v2.NodeTerminalResize
-	(*NodeTerminalClose)(nil),                  // 153: agentcompose.v2.NodeTerminalClose
-	(*NodeTerminalOutput)(nil),                 // 154: agentcompose.v2.NodeTerminalOutput
-	(*NodeTerminalExit)(nil),                   // 155: agentcompose.v2.NodeTerminalExit
-	(*NodeHostExecRequest)(nil),                // 156: agentcompose.v2.NodeHostExecRequest
-	(*NodeHostExecResult)(nil),                 // 157: agentcompose.v2.NodeHostExecResult
-	(*NodeRegister)(nil),                       // 158: agentcompose.v2.NodeRegister
-	(*NodeServerHello)(nil),                    // 159: agentcompose.v2.NodeServerHello
-	(*EditorModeSemantics)(nil),                // 160: agentcompose.v2.EditorModeSemantics
-	(*EditorModeSpec)(nil),                     // 161: agentcompose.v2.EditorModeSpec
-	(*EditorCapability)(nil),                   // 162: agentcompose.v2.EditorCapability
-	(*NodeCapabilities)(nil),                   // 163: agentcompose.v2.NodeCapabilities
-	(*NodeHeartbeat)(nil),                      // 164: agentcompose.v2.NodeHeartbeat
-	(*NodeRegistered)(nil),                     // 165: agentcompose.v2.NodeRegistered
-	(*NodeCreateSession)(nil),                  // 166: agentcompose.v2.NodeCreateSession
-	(*NodeGitSpec)(nil),                        // 167: agentcompose.v2.NodeGitSpec
-	(*NodeLLMConfig)(nil),                      // 168: agentcompose.v2.NodeLLMConfig
-	(*NodePluginSpec)(nil),                     // 169: agentcompose.v2.NodePluginSpec
-	(*ConfigureSessionLLM)(nil),                // 170: agentcompose.v2.ConfigureSessionLLM
-	(*ApplySessionMCPs)(nil),                   // 171: agentcompose.v2.ApplySessionMCPs
-	(*ApplySessionSkills)(nil),                 // 172: agentcompose.v2.ApplySessionSkills
-	(*ApplySessionPlugins)(nil),                // 173: agentcompose.v2.ApplySessionPlugins
-	(*ConfigureSessionMode)(nil),               // 174: agentcompose.v2.ConfigureSessionMode
-	(*StartSessionRuntime)(nil),                // 175: agentcompose.v2.StartSessionRuntime
-	(*RestartSessionRuntime)(nil),              // 176: agentcompose.v2.RestartSessionRuntime
-	(*CollectSessionArtifacts)(nil),            // 177: agentcompose.v2.CollectSessionArtifacts
-	(*NodeDeleteSession)(nil),                  // 178: agentcompose.v2.NodeDeleteSession
-	(*NodeListSessions)(nil),                   // 179: agentcompose.v2.NodeListSessions
-	(*NodeSessionInput)(nil),                   // 180: agentcompose.v2.NodeSessionInput
-	(*NodeCreateExecutionNode)(nil),            // 181: agentcompose.v2.NodeCreateExecutionNode
-	(*NodeDeleteExecutionNode)(nil),            // 182: agentcompose.v2.NodeDeleteExecutionNode
-	(*SendSessionInputRequest)(nil),            // 183: agentcompose.v2.SendSessionInputRequest
-	(*SendSessionInputResponse)(nil),           // 184: agentcompose.v2.SendSessionInputResponse
-	(*NodeTunnelRequest)(nil),                  // 185: agentcompose.v2.NodeTunnelRequest
-	(*NodeTunnelResponse)(nil),                 // 186: agentcompose.v2.NodeTunnelResponse
-	(*NodeSessionOutput)(nil),                  // 187: agentcompose.v2.NodeSessionOutput
-	(*NodeSessionResult)(nil),                  // 188: agentcompose.v2.NodeSessionResult
-	(*NodeCommandAck)(nil),                     // 189: agentcompose.v2.NodeCommandAck
-	(*NodeSessionSummary)(nil),                 // 190: agentcompose.v2.NodeSessionSummary
-	(*NodeError)(nil),                          // 191: agentcompose.v2.NodeError
-	(*ListNodesRequest)(nil),                   // 192: agentcompose.v2.ListNodesRequest
-	(*ListNodesResponse)(nil),                  // 193: agentcompose.v2.ListNodesResponse
-	(*NodeInfo)(nil),                           // 194: agentcompose.v2.NodeInfo
-	(*NodeCapacity)(nil),                       // 195: agentcompose.v2.NodeCapacity
-	(*SetNodeCapacityRequest)(nil),             // 196: agentcompose.v2.SetNodeCapacityRequest
-	(*SetNodeCapacityResponse)(nil),            // 197: agentcompose.v2.SetNodeCapacityResponse
-	(*MoveNodeRequest)(nil),                    // 198: agentcompose.v2.MoveNodeRequest
-	(*MoveNodeResponse)(nil),                   // 199: agentcompose.v2.MoveNodeResponse
-	(*ManageEditorRequest)(nil),                // 200: agentcompose.v2.ManageEditorRequest
-	(*ManageEditorResponse)(nil),               // 201: agentcompose.v2.ManageEditorResponse
-	(*SelfUpgradeNodeRequest)(nil),             // 202: agentcompose.v2.SelfUpgradeNodeRequest
-	(*SelfUpgradeNodeResponse)(nil),            // 203: agentcompose.v2.SelfUpgradeNodeResponse
-	(*HostExecRequest)(nil),                    // 204: agentcompose.v2.HostExecRequest
-	(*HostExecResponse)(nil),                   // 205: agentcompose.v2.HostExecResponse
-	(*ApproveNodeRequest)(nil),                 // 206: agentcompose.v2.ApproveNodeRequest
-	(*ApproveNodeResponse)(nil),                // 207: agentcompose.v2.ApproveNodeResponse
-	(*RevokeNodeRequest)(nil),                  // 208: agentcompose.v2.RevokeNodeRequest
-	(*RevokeNodeResponse)(nil),                 // 209: agentcompose.v2.RevokeNodeResponse
-	(*DeleteNodeRequest)(nil),                  // 210: agentcompose.v2.DeleteNodeRequest
-	(*DeleteNodeResponse)(nil),                 // 211: agentcompose.v2.DeleteNodeResponse
-	(*OnboardNodeRequest)(nil),                 // 212: agentcompose.v2.OnboardNodeRequest
-	(*OnboardNodeResponse)(nil),                // 213: agentcompose.v2.OnboardNodeResponse
-	(*RevokeOnboardNodeRequest)(nil),           // 214: agentcompose.v2.RevokeOnboardNodeRequest
-	(*RevokeOnboardNodeResponse)(nil),          // 215: agentcompose.v2.RevokeOnboardNodeResponse
-	(*DispatchSessionRequest)(nil),             // 216: agentcompose.v2.DispatchSessionRequest
-	(*DispatchSessionResponse)(nil),            // 217: agentcompose.v2.DispatchSessionResponse
-	(*ConfigureNodeSessionLLMRequest)(nil),     // 218: agentcompose.v2.ConfigureNodeSessionLLMRequest
-	(*ApplyNodeSessionMCPsRequest)(nil),        // 219: agentcompose.v2.ApplyNodeSessionMCPsRequest
-	(*ApplyNodeSessionSkillsRequest)(nil),      // 220: agentcompose.v2.ApplyNodeSessionSkillsRequest
-	(*ApplyNodeSessionPluginsRequest)(nil),     // 221: agentcompose.v2.ApplyNodeSessionPluginsRequest
-	(*ConfigureNodeSessionModeRequest)(nil),    // 222: agentcompose.v2.ConfigureNodeSessionModeRequest
-	(*StartNodeSessionRuntimeRequest)(nil),     // 223: agentcompose.v2.StartNodeSessionRuntimeRequest
-	(*RestartNodeSessionRuntimeRequest)(nil),   // 224: agentcompose.v2.RestartNodeSessionRuntimeRequest
-	(*CollectNodeSessionArtifactsRequest)(nil), // 225: agentcompose.v2.CollectNodeSessionArtifactsRequest
-	(*NodeSessionConfigAck)(nil),               // 226: agentcompose.v2.NodeSessionConfigAck
-	(*DeleteNodeSessionRequest)(nil),           // 227: agentcompose.v2.DeleteNodeSessionRequest
-	(*DeleteNodeSessionResponse)(nil),          // 228: agentcompose.v2.DeleteNodeSessionResponse
-	(*FollowNodeSessionRequest)(nil),           // 229: agentcompose.v2.FollowNodeSessionRequest
-	(*NodeSessionEvent)(nil),                   // 230: agentcompose.v2.NodeSessionEvent
-	(*NodeSessionEventStructured)(nil),         // 231: agentcompose.v2.NodeSessionEventStructured
-	(*NodeProxyRequest)(nil),                   // 232: agentcompose.v2.NodeProxyRequest
-	nil,                                        // 233: agentcompose.v2.ProjectVolumeSpec.LabelsEntry
-	nil,                                        // 234: agentcompose.v2.ProjectVolumeSpec.OptionsEntry
-	nil,                                        // 235: agentcompose.v2.BuildSpec.ArgsEntry
-	nil,                                        // 236: agentcompose.v2.AttachHumanMessage.MetadataEntry
-	nil,                                        // 237: agentcompose.v2.AttachError.DetailsEntry
-	nil,                                        // 238: agentcompose.v2.BuildImageRequest.BuildArgsEntry
-	nil,                                        // 239: agentcompose.v2.CreateVolumeRequest.LabelsEntry
-	nil,                                        // 240: agentcompose.v2.CreateVolumeRequest.OptionsEntry
-	nil,                                        // 241: agentcompose.v2.Volume.LabelsEntry
-	nil,                                        // 242: agentcompose.v2.Volume.OptionsEntry
-	nil,                                        // 243: agentcompose.v2.Image.LabelsEntry
-	nil,                                        // 244: agentcompose.v2.EditorModeSpec.NativeEntry
-	nil,                                        // 245: agentcompose.v2.NodeCapabilities.LabelsEntry
-	nil,                                        // 246: agentcompose.v2.NodeCreateSession.TagsEntry
-	nil,                                        // 247: agentcompose.v2.NodeLLMConfig.HeadersEntry
-	nil,                                        // 248: agentcompose.v2.NodeLLMConfig.ExtraEntry
-	nil,                                        // 249: agentcompose.v2.NodeCreateExecutionNode.LabelsEntry
-	nil,                                        // 250: agentcompose.v2.NodeTunnelRequest.HeadersEntry
-	nil,                                        // 251: agentcompose.v2.NodeTunnelResponse.HeadersEntry
-	nil,                                        // 252: agentcompose.v2.OnboardNodeRequest.LabelsEntry
-	nil,                                        // 253: agentcompose.v2.NodeProxyRequest.HeadersEntry
+	(*NodeRuntimeUpgrade)(nil),                 // 150: agentcompose.v2.NodeRuntimeUpgrade
+	(*NodeTerminalOpen)(nil),                   // 151: agentcompose.v2.NodeTerminalOpen
+	(*NodeTerminalInput)(nil),                  // 152: agentcompose.v2.NodeTerminalInput
+	(*NodeTerminalResize)(nil),                 // 153: agentcompose.v2.NodeTerminalResize
+	(*NodeTerminalClose)(nil),                  // 154: agentcompose.v2.NodeTerminalClose
+	(*NodeTerminalAttach)(nil),                 // 155: agentcompose.v2.NodeTerminalAttach
+	(*NodeTerminalListRequest)(nil),            // 156: agentcompose.v2.NodeTerminalListRequest
+	(*NodeTerminalStatus)(nil),                 // 157: agentcompose.v2.NodeTerminalStatus
+	(*NodeTerminalListResult)(nil),             // 158: agentcompose.v2.NodeTerminalListResult
+	(*NodeTerminalInterrupt)(nil),              // 159: agentcompose.v2.NodeTerminalInterrupt
+	(*NodeTerminalOutput)(nil),                 // 160: agentcompose.v2.NodeTerminalOutput
+	(*NodeTerminalExit)(nil),                   // 161: agentcompose.v2.NodeTerminalExit
+	(*NodeHostExecRequest)(nil),                // 162: agentcompose.v2.NodeHostExecRequest
+	(*NodeHostExecResult)(nil),                 // 163: agentcompose.v2.NodeHostExecResult
+	(*NodeFileUploadRequest)(nil),              // 164: agentcompose.v2.NodeFileUploadRequest
+	(*NodeFileUploadResult)(nil),               // 165: agentcompose.v2.NodeFileUploadResult
+	(*NodeRegister)(nil),                       // 166: agentcompose.v2.NodeRegister
+	(*NodeServerHello)(nil),                    // 167: agentcompose.v2.NodeServerHello
+	(*EditorModeSemantics)(nil),                // 168: agentcompose.v2.EditorModeSemantics
+	(*EditorModeSpec)(nil),                     // 169: agentcompose.v2.EditorModeSpec
+	(*EditorCapability)(nil),                   // 170: agentcompose.v2.EditorCapability
+	(*NodeCapabilities)(nil),                   // 171: agentcompose.v2.NodeCapabilities
+	(*NodePublicIPReport)(nil),                 // 172: agentcompose.v2.NodePublicIPReport
+	(*NodeHeartbeat)(nil),                      // 173: agentcompose.v2.NodeHeartbeat
+	(*NodePublicIPLookupConfig)(nil),           // 174: agentcompose.v2.NodePublicIPLookupConfig
+	(*GetPublicIPLookupConfigRequest)(nil),     // 175: agentcompose.v2.GetPublicIPLookupConfigRequest
+	(*UpdatePublicIPLookupConfigRequest)(nil),  // 176: agentcompose.v2.UpdatePublicIPLookupConfigRequest
+	(*NodeRegistered)(nil),                     // 177: agentcompose.v2.NodeRegistered
+	(*NodeCreateSession)(nil),                  // 178: agentcompose.v2.NodeCreateSession
+	(*NodeGitSpec)(nil),                        // 179: agentcompose.v2.NodeGitSpec
+	(*NodeLLMConfig)(nil),                      // 180: agentcompose.v2.NodeLLMConfig
+	(*NodePluginSpec)(nil),                     // 181: agentcompose.v2.NodePluginSpec
+	(*ConfigureSessionLLM)(nil),                // 182: agentcompose.v2.ConfigureSessionLLM
+	(*ApplySessionMCPs)(nil),                   // 183: agentcompose.v2.ApplySessionMCPs
+	(*ApplySessionSkills)(nil),                 // 184: agentcompose.v2.ApplySessionSkills
+	(*ApplySessionPlugins)(nil),                // 185: agentcompose.v2.ApplySessionPlugins
+	(*ConfigureSessionMode)(nil),               // 186: agentcompose.v2.ConfigureSessionMode
+	(*StartSessionRuntime)(nil),                // 187: agentcompose.v2.StartSessionRuntime
+	(*RestartSessionRuntime)(nil),              // 188: agentcompose.v2.RestartSessionRuntime
+	(*CollectSessionArtifacts)(nil),            // 189: agentcompose.v2.CollectSessionArtifacts
+	(*NodeDeleteSession)(nil),                  // 190: agentcompose.v2.NodeDeleteSession
+	(*NodeListSessions)(nil),                   // 191: agentcompose.v2.NodeListSessions
+	(*NodeSessionInput)(nil),                   // 192: agentcompose.v2.NodeSessionInput
+	(*NodeCreateExecutionNode)(nil),            // 193: agentcompose.v2.NodeCreateExecutionNode
+	(*NodeDeleteExecutionNode)(nil),            // 194: agentcompose.v2.NodeDeleteExecutionNode
+	(*SendSessionInputRequest)(nil),            // 195: agentcompose.v2.SendSessionInputRequest
+	(*SendSessionInputResponse)(nil),           // 196: agentcompose.v2.SendSessionInputResponse
+	(*NodeTunnelRequest)(nil),                  // 197: agentcompose.v2.NodeTunnelRequest
+	(*NodeTunnelResponse)(nil),                 // 198: agentcompose.v2.NodeTunnelResponse
+	(*NodeSessionOutput)(nil),                  // 199: agentcompose.v2.NodeSessionOutput
+	(*NodeSessionResult)(nil),                  // 200: agentcompose.v2.NodeSessionResult
+	(*NodeCommandAck)(nil),                     // 201: agentcompose.v2.NodeCommandAck
+	(*NodeSessionSummary)(nil),                 // 202: agentcompose.v2.NodeSessionSummary
+	(*NodeError)(nil),                          // 203: agentcompose.v2.NodeError
+	(*ListNodesRequest)(nil),                   // 204: agentcompose.v2.ListNodesRequest
+	(*ListNodesResponse)(nil),                  // 205: agentcompose.v2.ListNodesResponse
+	(*NodeInfo)(nil),                           // 206: agentcompose.v2.NodeInfo
+	(*NodeCapacity)(nil),                       // 207: agentcompose.v2.NodeCapacity
+	(*SetNodeCapacityRequest)(nil),             // 208: agentcompose.v2.SetNodeCapacityRequest
+	(*SetNodeCapacityResponse)(nil),            // 209: agentcompose.v2.SetNodeCapacityResponse
+	(*MoveNodeRequest)(nil),                    // 210: agentcompose.v2.MoveNodeRequest
+	(*MoveNodeResponse)(nil),                   // 211: agentcompose.v2.MoveNodeResponse
+	(*ManageEditorRequest)(nil),                // 212: agentcompose.v2.ManageEditorRequest
+	(*ManageEditorResponse)(nil),               // 213: agentcompose.v2.ManageEditorResponse
+	(*SelfUpgradeNodeRequest)(nil),             // 214: agentcompose.v2.SelfUpgradeNodeRequest
+	(*SelfUpgradeNodeResponse)(nil),            // 215: agentcompose.v2.SelfUpgradeNodeResponse
+	(*RuntimeUpgradeNodeRequest)(nil),          // 216: agentcompose.v2.RuntimeUpgradeNodeRequest
+	(*RuntimeUpgradeNodeResponse)(nil),         // 217: agentcompose.v2.RuntimeUpgradeNodeResponse
+	(*HostExecRequest)(nil),                    // 218: agentcompose.v2.HostExecRequest
+	(*HostExecResponse)(nil),                   // 219: agentcompose.v2.HostExecResponse
+	(*HostFileUploadRequest)(nil),              // 220: agentcompose.v2.HostFileUploadRequest
+	(*HostFileUploadResponse)(nil),             // 221: agentcompose.v2.HostFileUploadResponse
+	(*ApproveNodeRequest)(nil),                 // 222: agentcompose.v2.ApproveNodeRequest
+	(*ApproveNodeResponse)(nil),                // 223: agentcompose.v2.ApproveNodeResponse
+	(*RevokeNodeRequest)(nil),                  // 224: agentcompose.v2.RevokeNodeRequest
+	(*RevokeNodeResponse)(nil),                 // 225: agentcompose.v2.RevokeNodeResponse
+	(*DeleteNodeRequest)(nil),                  // 226: agentcompose.v2.DeleteNodeRequest
+	(*DeleteNodeResponse)(nil),                 // 227: agentcompose.v2.DeleteNodeResponse
+	(*OnboardNodeRequest)(nil),                 // 228: agentcompose.v2.OnboardNodeRequest
+	(*OnboardNodeResponse)(nil),                // 229: agentcompose.v2.OnboardNodeResponse
+	(*RevokeOnboardNodeRequest)(nil),           // 230: agentcompose.v2.RevokeOnboardNodeRequest
+	(*RevokeOnboardNodeResponse)(nil),          // 231: agentcompose.v2.RevokeOnboardNodeResponse
+	(*DispatchSessionRequest)(nil),             // 232: agentcompose.v2.DispatchSessionRequest
+	(*DispatchSessionResponse)(nil),            // 233: agentcompose.v2.DispatchSessionResponse
+	(*ConfigureNodeSessionLLMRequest)(nil),     // 234: agentcompose.v2.ConfigureNodeSessionLLMRequest
+	(*ApplyNodeSessionMCPsRequest)(nil),        // 235: agentcompose.v2.ApplyNodeSessionMCPsRequest
+	(*ApplyNodeSessionSkillsRequest)(nil),      // 236: agentcompose.v2.ApplyNodeSessionSkillsRequest
+	(*ApplyNodeSessionPluginsRequest)(nil),     // 237: agentcompose.v2.ApplyNodeSessionPluginsRequest
+	(*ConfigureNodeSessionModeRequest)(nil),    // 238: agentcompose.v2.ConfigureNodeSessionModeRequest
+	(*StartNodeSessionRuntimeRequest)(nil),     // 239: agentcompose.v2.StartNodeSessionRuntimeRequest
+	(*RestartNodeSessionRuntimeRequest)(nil),   // 240: agentcompose.v2.RestartNodeSessionRuntimeRequest
+	(*CollectNodeSessionArtifactsRequest)(nil), // 241: agentcompose.v2.CollectNodeSessionArtifactsRequest
+	(*NodeSessionConfigAck)(nil),               // 242: agentcompose.v2.NodeSessionConfigAck
+	(*DeleteNodeSessionRequest)(nil),           // 243: agentcompose.v2.DeleteNodeSessionRequest
+	(*DeleteNodeSessionResponse)(nil),          // 244: agentcompose.v2.DeleteNodeSessionResponse
+	(*FollowNodeSessionRequest)(nil),           // 245: agentcompose.v2.FollowNodeSessionRequest
+	(*NodeSessionEvent)(nil),                   // 246: agentcompose.v2.NodeSessionEvent
+	(*NodeSessionEventStructured)(nil),         // 247: agentcompose.v2.NodeSessionEventStructured
+	(*NodeProxyRequest)(nil),                   // 248: agentcompose.v2.NodeProxyRequest
+	nil,                                        // 249: agentcompose.v2.ProjectVolumeSpec.LabelsEntry
+	nil,                                        // 250: agentcompose.v2.ProjectVolumeSpec.OptionsEntry
+	nil,                                        // 251: agentcompose.v2.BuildSpec.ArgsEntry
+	nil,                                        // 252: agentcompose.v2.AttachHumanMessage.MetadataEntry
+	nil,                                        // 253: agentcompose.v2.AttachError.DetailsEntry
+	nil,                                        // 254: agentcompose.v2.BuildImageRequest.BuildArgsEntry
+	nil,                                        // 255: agentcompose.v2.CreateVolumeRequest.LabelsEntry
+	nil,                                        // 256: agentcompose.v2.CreateVolumeRequest.OptionsEntry
+	nil,                                        // 257: agentcompose.v2.Volume.LabelsEntry
+	nil,                                        // 258: agentcompose.v2.Volume.OptionsEntry
+	nil,                                        // 259: agentcompose.v2.Image.LabelsEntry
+	nil,                                        // 260: agentcompose.v2.EditorModeSpec.NativeEntry
+	nil,                                        // 261: agentcompose.v2.NodeCapabilities.LabelsEntry
+	nil,                                        // 262: agentcompose.v2.NodeCreateSession.TagsEntry
+	nil,                                        // 263: agentcompose.v2.NodeLLMConfig.HeadersEntry
+	nil,                                        // 264: agentcompose.v2.NodeLLMConfig.ExtraEntry
+	nil,                                        // 265: agentcompose.v2.NodeCreateExecutionNode.LabelsEntry
+	nil,                                        // 266: agentcompose.v2.NodeTunnelRequest.HeadersEntry
+	nil,                                        // 267: agentcompose.v2.NodeTunnelResponse.HeadersEntry
+	nil,                                        // 268: agentcompose.v2.OnboardNodeRequest.LabelsEntry
+	nil,                                        // 269: agentcompose.v2.NodeProxyRequest.HeadersEntry
 }
 var file_proto_agentcompose_v2_agentcompose_proto_depIdxs = []int32{
 	41,  // 0: agentcompose.v2.ValidateProjectRequest.spec:type_name -> agentcompose.v2.ProjectSpec
@@ -18931,9 +20508,9 @@ var file_proto_agentcompose_v2_agentcompose_proto_depIdxs = []int32{
 	145, // 42: agentcompose.v2.AgentSpec.skills:type_name -> agentcompose.v2.SkillSpec
 	48,  // 43: agentcompose.v2.MCPServerSpec.env:type_name -> agentcompose.v2.EnvVarSpec
 	48,  // 44: agentcompose.v2.MCPServerSpec.headers:type_name -> agentcompose.v2.EnvVarSpec
-	233, // 45: agentcompose.v2.ProjectVolumeSpec.labels:type_name -> agentcompose.v2.ProjectVolumeSpec.LabelsEntry
-	234, // 46: agentcompose.v2.ProjectVolumeSpec.options:type_name -> agentcompose.v2.ProjectVolumeSpec.OptionsEntry
-	235, // 47: agentcompose.v2.BuildSpec.args:type_name -> agentcompose.v2.BuildSpec.ArgsEntry
+	249, // 45: agentcompose.v2.ProjectVolumeSpec.labels:type_name -> agentcompose.v2.ProjectVolumeSpec.LabelsEntry
+	250, // 46: agentcompose.v2.ProjectVolumeSpec.options:type_name -> agentcompose.v2.ProjectVolumeSpec.OptionsEntry
+	251, // 47: agentcompose.v2.BuildSpec.args:type_name -> agentcompose.v2.BuildSpec.ArgsEntry
 	52,  // 48: agentcompose.v2.SchedulerSpec.triggers:type_name -> agentcompose.v2.TriggerSpec
 	53,  // 49: agentcompose.v2.TriggerSpec.event:type_name -> agentcompose.v2.EventTriggerSpec
 	55,  // 50: agentcompose.v2.DriverSpec.boxlite:type_name -> agentcompose.v2.BoxliteDriverSpec
@@ -19011,13 +20588,13 @@ var file_proto_agentcompose_v2_agentcompose_proto_depIdxs = []int32{
 	89,  // 122: agentcompose.v2.ExecAttachStart.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
 	8,   // 123: agentcompose.v2.ExecAttachStart.mode:type_name -> agentcompose.v2.AttachRunMode
 	89,  // 124: agentcompose.v2.AttachResize.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
-	236, // 125: agentcompose.v2.AttachHumanMessage.metadata:type_name -> agentcompose.v2.AttachHumanMessage.MetadataEntry
+	252, // 125: agentcompose.v2.AttachHumanMessage.metadata:type_name -> agentcompose.v2.AttachHumanMessage.MetadataEntry
 	79,  // 126: agentcompose.v2.AttachStarted.run:type_name -> agentcompose.v2.RunSummary
 	9,   // 127: agentcompose.v2.AttachOutput.stream:type_name -> agentcompose.v2.StdioStream
 	64,  // 128: agentcompose.v2.AttachOutput.transcript:type_name -> agentcompose.v2.TranscriptEvent
 	102, // 129: agentcompose.v2.AttachResult.exec_result:type_name -> agentcompose.v2.ExecResult
 	79,  // 130: agentcompose.v2.AttachResult.run:type_name -> agentcompose.v2.RunSummary
-	237, // 131: agentcompose.v2.AttachError.details:type_name -> agentcompose.v2.AttachError.DetailsEntry
+	253, // 131: agentcompose.v2.AttachError.details:type_name -> agentcompose.v2.AttachError.DetailsEntry
 	83,  // 132: agentcompose.v2.ExecResult.command:type_name -> agentcompose.v2.ExecCommand
 	10,  // 133: agentcompose.v2.ListImagesRequest.store:type_name -> agentcompose.v2.ImageStoreKind
 	135, // 134: agentcompose.v2.ListImagesResponse.images:type_name -> agentcompose.v2.Image
@@ -19031,7 +20608,7 @@ var file_proto_agentcompose_v2_agentcompose_proto_depIdxs = []int32{
 	135, // 142: agentcompose.v2.InspectImageResponse.image:type_name -> agentcompose.v2.Image
 	137, // 143: agentcompose.v2.InspectImageResponse.store_status:type_name -> agentcompose.v2.ImageStoreStatus
 	10,  // 144: agentcompose.v2.RemoveImageRequest.store:type_name -> agentcompose.v2.ImageStoreKind
-	238, // 145: agentcompose.v2.BuildImageRequest.build_args:type_name -> agentcompose.v2.BuildImageRequest.BuildArgsEntry
+	254, // 145: agentcompose.v2.BuildImageRequest.build_args:type_name -> agentcompose.v2.BuildImageRequest.BuildArgsEntry
 	10,  // 146: agentcompose.v2.BuildImageRequest.store:type_name -> agentcompose.v2.ImageStoreKind
 	136, // 147: agentcompose.v2.BuildImageRequest.platform:type_name -> agentcompose.v2.ImagePlatform
 	12,  // 148: agentcompose.v2.BuildImageEvent.status:type_name -> agentcompose.v2.ImageOperationStatus
@@ -19050,239 +20627,259 @@ var file_proto_agentcompose_v2_agentcompose_proto_depIdxs = []int32{
 	15,  // 161: agentcompose.v2.CacheItem.status:type_name -> agentcompose.v2.CacheStatus
 	123, // 162: agentcompose.v2.CacheItem.references:type_name -> agentcompose.v2.CacheReference
 	134, // 163: agentcompose.v2.ListVolumesResponse.volumes:type_name -> agentcompose.v2.Volume
-	239, // 164: agentcompose.v2.CreateVolumeRequest.labels:type_name -> agentcompose.v2.CreateVolumeRequest.LabelsEntry
-	240, // 165: agentcompose.v2.CreateVolumeRequest.options:type_name -> agentcompose.v2.CreateVolumeRequest.OptionsEntry
+	255, // 164: agentcompose.v2.CreateVolumeRequest.labels:type_name -> agentcompose.v2.CreateVolumeRequest.LabelsEntry
+	256, // 165: agentcompose.v2.CreateVolumeRequest.options:type_name -> agentcompose.v2.CreateVolumeRequest.OptionsEntry
 	134, // 166: agentcompose.v2.CreateVolumeResponse.volume:type_name -> agentcompose.v2.Volume
 	134, // 167: agentcompose.v2.InspectVolumeResponse.volume:type_name -> agentcompose.v2.Volume
 	134, // 168: agentcompose.v2.PruneVolumesResponse.matched:type_name -> agentcompose.v2.Volume
 	134, // 169: agentcompose.v2.PruneVolumesResponse.removed:type_name -> agentcompose.v2.Volume
 	134, // 170: agentcompose.v2.PruneVolumesResponse.skipped:type_name -> agentcompose.v2.Volume
-	241, // 171: agentcompose.v2.Volume.labels:type_name -> agentcompose.v2.Volume.LabelsEntry
-	242, // 172: agentcompose.v2.Volume.options:type_name -> agentcompose.v2.Volume.OptionsEntry
+	257, // 171: agentcompose.v2.Volume.labels:type_name -> agentcompose.v2.Volume.LabelsEntry
+	258, // 172: agentcompose.v2.Volume.options:type_name -> agentcompose.v2.Volume.OptionsEntry
 	10,  // 173: agentcompose.v2.Image.store:type_name -> agentcompose.v2.ImageStoreKind
 	11,  // 174: agentcompose.v2.Image.availability_status:type_name -> agentcompose.v2.ImageAvailabilityStatus
 	136, // 175: agentcompose.v2.Image.platform:type_name -> agentcompose.v2.ImagePlatform
 	138, // 176: agentcompose.v2.Image.docker:type_name -> agentcompose.v2.DockerImageStatus
 	139, // 177: agentcompose.v2.Image.oci:type_name -> agentcompose.v2.OCIImageStatus
-	243, // 178: agentcompose.v2.Image.labels:type_name -> agentcompose.v2.Image.LabelsEntry
+	259, // 178: agentcompose.v2.Image.labels:type_name -> agentcompose.v2.Image.LabelsEntry
 	10,  // 179: agentcompose.v2.ImageStoreStatus.store:type_name -> agentcompose.v2.ImageStoreKind
 	58,  // 180: agentcompose.v2.StartRunRequest.run:type_name -> agentcompose.v2.RunAgentRequest
 	79,  // 181: agentcompose.v2.StartRunResponse.run:type_name -> agentcompose.v2.RunSummary
-	158, // 182: agentcompose.v2.NodeUpstreamFrame.register:type_name -> agentcompose.v2.NodeRegister
-	164, // 183: agentcompose.v2.NodeUpstreamFrame.heartbeat:type_name -> agentcompose.v2.NodeHeartbeat
-	187, // 184: agentcompose.v2.NodeUpstreamFrame.session_output:type_name -> agentcompose.v2.NodeSessionOutput
-	188, // 185: agentcompose.v2.NodeUpstreamFrame.session_result:type_name -> agentcompose.v2.NodeSessionResult
-	189, // 186: agentcompose.v2.NodeUpstreamFrame.command_ack:type_name -> agentcompose.v2.NodeCommandAck
-	191, // 187: agentcompose.v2.NodeUpstreamFrame.error:type_name -> agentcompose.v2.NodeError
-	186, // 188: agentcompose.v2.NodeUpstreamFrame.tunnel_response:type_name -> agentcompose.v2.NodeTunnelResponse
-	231, // 189: agentcompose.v2.NodeUpstreamFrame.session_event:type_name -> agentcompose.v2.NodeSessionEventStructured
-	154, // 190: agentcompose.v2.NodeUpstreamFrame.terminal_output:type_name -> agentcompose.v2.NodeTerminalOutput
-	155, // 191: agentcompose.v2.NodeUpstreamFrame.terminal_exit:type_name -> agentcompose.v2.NodeTerminalExit
-	157, // 192: agentcompose.v2.NodeUpstreamFrame.host_exec_result:type_name -> agentcompose.v2.NodeHostExecResult
-	165, // 193: agentcompose.v2.NodeDownstreamFrame.registered:type_name -> agentcompose.v2.NodeRegistered
-	166, // 194: agentcompose.v2.NodeDownstreamFrame.create_session:type_name -> agentcompose.v2.NodeCreateSession
-	178, // 195: agentcompose.v2.NodeDownstreamFrame.delete_session:type_name -> agentcompose.v2.NodeDeleteSession
-	179, // 196: agentcompose.v2.NodeDownstreamFrame.list_sessions:type_name -> agentcompose.v2.NodeListSessions
-	191, // 197: agentcompose.v2.NodeDownstreamFrame.error:type_name -> agentcompose.v2.NodeError
-	185, // 198: agentcompose.v2.NodeDownstreamFrame.tunnel_request:type_name -> agentcompose.v2.NodeTunnelRequest
-	180, // 199: agentcompose.v2.NodeDownstreamFrame.session_input:type_name -> agentcompose.v2.NodeSessionInput
-	181, // 200: agentcompose.v2.NodeDownstreamFrame.create_execution_node:type_name -> agentcompose.v2.NodeCreateExecutionNode
-	182, // 201: agentcompose.v2.NodeDownstreamFrame.delete_execution_node:type_name -> agentcompose.v2.NodeDeleteExecutionNode
-	159, // 202: agentcompose.v2.NodeDownstreamFrame.server_hello:type_name -> agentcompose.v2.NodeServerHello
-	170, // 203: agentcompose.v2.NodeDownstreamFrame.configure_session_llm:type_name -> agentcompose.v2.ConfigureSessionLLM
-	171, // 204: agentcompose.v2.NodeDownstreamFrame.apply_session_mcps:type_name -> agentcompose.v2.ApplySessionMCPs
-	172, // 205: agentcompose.v2.NodeDownstreamFrame.apply_session_skills:type_name -> agentcompose.v2.ApplySessionSkills
-	173, // 206: agentcompose.v2.NodeDownstreamFrame.apply_session_plugins:type_name -> agentcompose.v2.ApplySessionPlugins
-	175, // 207: agentcompose.v2.NodeDownstreamFrame.start_session_runtime:type_name -> agentcompose.v2.StartSessionRuntime
-	176, // 208: agentcompose.v2.NodeDownstreamFrame.restart_session_runtime:type_name -> agentcompose.v2.RestartSessionRuntime
-	174, // 209: agentcompose.v2.NodeDownstreamFrame.configure_session_mode:type_name -> agentcompose.v2.ConfigureSessionMode
-	177, // 210: agentcompose.v2.NodeDownstreamFrame.collect_session_artifacts:type_name -> agentcompose.v2.CollectSessionArtifacts
-	232, // 211: agentcompose.v2.NodeDownstreamFrame.proxy_request:type_name -> agentcompose.v2.NodeProxyRequest
-	148, // 212: agentcompose.v2.NodeDownstreamFrame.manage_editor:type_name -> agentcompose.v2.NodeManageEditor
-	149, // 213: agentcompose.v2.NodeDownstreamFrame.self_upgrade:type_name -> agentcompose.v2.NodeSelfUpgrade
-	150, // 214: agentcompose.v2.NodeDownstreamFrame.terminal_open:type_name -> agentcompose.v2.NodeTerminalOpen
-	151, // 215: agentcompose.v2.NodeDownstreamFrame.terminal_input:type_name -> agentcompose.v2.NodeTerminalInput
-	152, // 216: agentcompose.v2.NodeDownstreamFrame.terminal_resize:type_name -> agentcompose.v2.NodeTerminalResize
-	153, // 217: agentcompose.v2.NodeDownstreamFrame.terminal_close:type_name -> agentcompose.v2.NodeTerminalClose
-	156, // 218: agentcompose.v2.NodeDownstreamFrame.host_exec:type_name -> agentcompose.v2.NodeHostExecRequest
-	19,  // 219: agentcompose.v2.NodeManageEditor.action:type_name -> agentcompose.v2.EditorAction
-	89,  // 220: agentcompose.v2.NodeTerminalOpen.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
-	89,  // 221: agentcompose.v2.NodeTerminalResize.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
-	163, // 222: agentcompose.v2.NodeRegister.capabilities:type_name -> agentcompose.v2.NodeCapabilities
-	17,  // 223: agentcompose.v2.NodeRegister.role:type_name -> agentcompose.v2.NodeRole
-	244, // 224: agentcompose.v2.EditorModeSpec.native:type_name -> agentcompose.v2.EditorModeSpec.NativeEntry
-	160, // 225: agentcompose.v2.EditorModeSpec.semantics:type_name -> agentcompose.v2.EditorModeSemantics
-	161, // 226: agentcompose.v2.EditorCapability.modes:type_name -> agentcompose.v2.EditorModeSpec
-	245, // 227: agentcompose.v2.NodeCapabilities.labels:type_name -> agentcompose.v2.NodeCapabilities.LabelsEntry
-	162, // 228: agentcompose.v2.NodeCapabilities.editors:type_name -> agentcompose.v2.EditorCapability
-	16,  // 229: agentcompose.v2.NodeRegistered.status:type_name -> agentcompose.v2.NodeStatus
-	167, // 230: agentcompose.v2.NodeCreateSession.git:type_name -> agentcompose.v2.NodeGitSpec
-	168, // 231: agentcompose.v2.NodeCreateSession.llm:type_name -> agentcompose.v2.NodeLLMConfig
-	44,  // 232: agentcompose.v2.NodeCreateSession.mcps:type_name -> agentcompose.v2.MCPServerSpec
-	145, // 233: agentcompose.v2.NodeCreateSession.skills:type_name -> agentcompose.v2.SkillSpec
-	169, // 234: agentcompose.v2.NodeCreateSession.plugins:type_name -> agentcompose.v2.NodePluginSpec
-	48,  // 235: agentcompose.v2.NodeCreateSession.env:type_name -> agentcompose.v2.EnvVarSpec
-	46,  // 236: agentcompose.v2.NodeCreateSession.volumes:type_name -> agentcompose.v2.VolumeMountSpec
-	246, // 237: agentcompose.v2.NodeCreateSession.tags:type_name -> agentcompose.v2.NodeCreateSession.TagsEntry
-	247, // 238: agentcompose.v2.NodeLLMConfig.headers:type_name -> agentcompose.v2.NodeLLMConfig.HeadersEntry
-	248, // 239: agentcompose.v2.NodeLLMConfig.extra:type_name -> agentcompose.v2.NodeLLMConfig.ExtraEntry
-	168, // 240: agentcompose.v2.ConfigureSessionLLM.llm:type_name -> agentcompose.v2.NodeLLMConfig
-	44,  // 241: agentcompose.v2.ApplySessionMCPs.mcps:type_name -> agentcompose.v2.MCPServerSpec
-	145, // 242: agentcompose.v2.ApplySessionSkills.skills:type_name -> agentcompose.v2.SkillSpec
-	169, // 243: agentcompose.v2.ApplySessionPlugins.plugins:type_name -> agentcompose.v2.NodePluginSpec
-	18,  // 244: agentcompose.v2.NodeCreateExecutionNode.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
-	48,  // 245: agentcompose.v2.NodeCreateExecutionNode.env:type_name -> agentcompose.v2.EnvVarSpec
-	249, // 246: agentcompose.v2.NodeCreateExecutionNode.labels:type_name -> agentcompose.v2.NodeCreateExecutionNode.LabelsEntry
-	250, // 247: agentcompose.v2.NodeTunnelRequest.headers:type_name -> agentcompose.v2.NodeTunnelRequest.HeadersEntry
-	251, // 248: agentcompose.v2.NodeTunnelResponse.headers:type_name -> agentcompose.v2.NodeTunnelResponse.HeadersEntry
-	9,   // 249: agentcompose.v2.NodeSessionOutput.stream:type_name -> agentcompose.v2.StdioStream
-	190, // 250: agentcompose.v2.NodeCommandAck.sessions:type_name -> agentcompose.v2.NodeSessionSummary
-	16,  // 251: agentcompose.v2.ListNodesRequest.status:type_name -> agentcompose.v2.NodeStatus
-	194, // 252: agentcompose.v2.ListNodesResponse.nodes:type_name -> agentcompose.v2.NodeInfo
-	16,  // 253: agentcompose.v2.NodeInfo.status:type_name -> agentcompose.v2.NodeStatus
-	163, // 254: agentcompose.v2.NodeInfo.capabilities:type_name -> agentcompose.v2.NodeCapabilities
-	17,  // 255: agentcompose.v2.NodeInfo.role:type_name -> agentcompose.v2.NodeRole
-	18,  // 256: agentcompose.v2.NodeInfo.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
-	195, // 257: agentcompose.v2.NodeInfo.capacity:type_name -> agentcompose.v2.NodeCapacity
-	195, // 258: agentcompose.v2.SetNodeCapacityRequest.capacity:type_name -> agentcompose.v2.NodeCapacity
-	195, // 259: agentcompose.v2.SetNodeCapacityResponse.capacity:type_name -> agentcompose.v2.NodeCapacity
-	194, // 260: agentcompose.v2.MoveNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
-	19,  // 261: agentcompose.v2.ManageEditorRequest.action:type_name -> agentcompose.v2.EditorAction
-	194, // 262: agentcompose.v2.ApproveNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
-	194, // 263: agentcompose.v2.RevokeNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
-	17,  // 264: agentcompose.v2.OnboardNodeRequest.role:type_name -> agentcompose.v2.NodeRole
-	18,  // 265: agentcompose.v2.OnboardNodeRequest.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
-	252, // 266: agentcompose.v2.OnboardNodeRequest.labels:type_name -> agentcompose.v2.OnboardNodeRequest.LabelsEntry
-	194, // 267: agentcompose.v2.OnboardNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
-	194, // 268: agentcompose.v2.RevokeOnboardNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
-	166, // 269: agentcompose.v2.DispatchSessionRequest.session:type_name -> agentcompose.v2.NodeCreateSession
-	168, // 270: agentcompose.v2.ConfigureNodeSessionLLMRequest.llm:type_name -> agentcompose.v2.NodeLLMConfig
-	44,  // 271: agentcompose.v2.ApplyNodeSessionMCPsRequest.mcps:type_name -> agentcompose.v2.MCPServerSpec
-	145, // 272: agentcompose.v2.ApplyNodeSessionSkillsRequest.skills:type_name -> agentcompose.v2.SkillSpec
-	169, // 273: agentcompose.v2.ApplyNodeSessionPluginsRequest.plugins:type_name -> agentcompose.v2.NodePluginSpec
-	187, // 274: agentcompose.v2.NodeSessionEvent.output:type_name -> agentcompose.v2.NodeSessionOutput
-	188, // 275: agentcompose.v2.NodeSessionEvent.result:type_name -> agentcompose.v2.NodeSessionResult
-	231, // 276: agentcompose.v2.NodeSessionEvent.structured:type_name -> agentcompose.v2.NodeSessionEventStructured
-	253, // 277: agentcompose.v2.NodeProxyRequest.headers:type_name -> agentcompose.v2.NodeProxyRequest.HeadersEntry
-	20,  // 278: agentcompose.v2.ProjectService.ValidateProject:input_type -> agentcompose.v2.ValidateProjectRequest
-	22,  // 279: agentcompose.v2.ProjectService.ApplyProject:input_type -> agentcompose.v2.ApplyProjectRequest
-	24,  // 280: agentcompose.v2.ProjectService.GetProject:input_type -> agentcompose.v2.GetProjectRequest
-	26,  // 281: agentcompose.v2.ProjectService.ListProjects:input_type -> agentcompose.v2.ListProjectsRequest
-	28,  // 282: agentcompose.v2.ProjectService.RemoveProject:input_type -> agentcompose.v2.RemoveProjectRequest
-	30,  // 283: agentcompose.v2.ProjectService.WatchProject:input_type -> agentcompose.v2.WatchProjectRequest
-	58,  // 284: agentcompose.v2.RunService.RunAgent:input_type -> agentcompose.v2.RunAgentRequest
-	143, // 285: agentcompose.v2.RunService.StartRun:input_type -> agentcompose.v2.StartRunRequest
-	58,  // 286: agentcompose.v2.RunService.RunAgentStream:input_type -> agentcompose.v2.RunAgentRequest
-	61,  // 287: agentcompose.v2.RunService.RunAttach:input_type -> agentcompose.v2.RunAttachRequest
-	65,  // 288: agentcompose.v2.RunService.GetRun:input_type -> agentcompose.v2.GetRunRequest
-	67,  // 289: agentcompose.v2.RunService.ListRuns:input_type -> agentcompose.v2.ListRunsRequest
-	69,  // 290: agentcompose.v2.RunService.FollowRunLogs:input_type -> agentcompose.v2.FollowRunLogsRequest
-	71,  // 291: agentcompose.v2.RunService.StopRun:input_type -> agentcompose.v2.StopRunRequest
-	81,  // 292: agentcompose.v2.ExecService.Exec:input_type -> agentcompose.v2.ExecRequest
-	81,  // 293: agentcompose.v2.ExecService.ExecStream:input_type -> agentcompose.v2.ExecRequest
-	86,  // 294: agentcompose.v2.ExecService.ExecAttach:input_type -> agentcompose.v2.ExecAttachRequest
-	103, // 295: agentcompose.v2.ImageService.ListImages:input_type -> agentcompose.v2.ListImagesRequest
-	105, // 296: agentcompose.v2.ImageService.PullImage:input_type -> agentcompose.v2.PullImageRequest
-	107, // 297: agentcompose.v2.ImageService.InspectImage:input_type -> agentcompose.v2.InspectImageRequest
-	109, // 298: agentcompose.v2.ImageService.RemoveImage:input_type -> agentcompose.v2.RemoveImageRequest
-	111, // 299: agentcompose.v2.ImageService.BuildImage:input_type -> agentcompose.v2.BuildImageRequest
-	114, // 300: agentcompose.v2.CacheService.ListCaches:input_type -> agentcompose.v2.ListCachesRequest
-	116, // 301: agentcompose.v2.CacheService.InspectCache:input_type -> agentcompose.v2.InspectCacheRequest
-	118, // 302: agentcompose.v2.CacheService.PruneCaches:input_type -> agentcompose.v2.PruneCachesRequest
-	120, // 303: agentcompose.v2.CacheService.RemoveCache:input_type -> agentcompose.v2.RemoveCacheRequest
-	124, // 304: agentcompose.v2.VolumeService.ListVolumes:input_type -> agentcompose.v2.ListVolumesRequest
-	126, // 305: agentcompose.v2.VolumeService.CreateVolume:input_type -> agentcompose.v2.CreateVolumeRequest
-	128, // 306: agentcompose.v2.VolumeService.InspectVolume:input_type -> agentcompose.v2.InspectVolumeRequest
-	130, // 307: agentcompose.v2.VolumeService.RemoveVolume:input_type -> agentcompose.v2.RemoveVolumeRequest
-	132, // 308: agentcompose.v2.VolumeService.PruneVolumes:input_type -> agentcompose.v2.PruneVolumesRequest
-	73,  // 309: agentcompose.v2.SandboxService.RemoveSandbox:input_type -> agentcompose.v2.RemoveSandboxRequest
-	75,  // 310: agentcompose.v2.SandboxService.GetSandboxStats:input_type -> agentcompose.v2.GetSandboxStatsRequest
-	146, // 311: agentcompose.v2.NodeService.NodeConnect:input_type -> agentcompose.v2.NodeUpstreamFrame
-	192, // 312: agentcompose.v2.NodeService.ListNodes:input_type -> agentcompose.v2.ListNodesRequest
-	196, // 313: agentcompose.v2.NodeService.SetNodeCapacity:input_type -> agentcompose.v2.SetNodeCapacityRequest
-	198, // 314: agentcompose.v2.NodeService.MoveNode:input_type -> agentcompose.v2.MoveNodeRequest
-	200, // 315: agentcompose.v2.NodeService.ManageEditor:input_type -> agentcompose.v2.ManageEditorRequest
-	202, // 316: agentcompose.v2.NodeService.SelfUpgradeNode:input_type -> agentcompose.v2.SelfUpgradeNodeRequest
-	204, // 317: agentcompose.v2.NodeService.HostExec:input_type -> agentcompose.v2.HostExecRequest
-	206, // 318: agentcompose.v2.NodeService.ApproveNode:input_type -> agentcompose.v2.ApproveNodeRequest
-	208, // 319: agentcompose.v2.NodeService.RevokeNode:input_type -> agentcompose.v2.RevokeNodeRequest
-	210, // 320: agentcompose.v2.NodeService.DeleteNode:input_type -> agentcompose.v2.DeleteNodeRequest
-	212, // 321: agentcompose.v2.NodeService.OnboardNode:input_type -> agentcompose.v2.OnboardNodeRequest
-	214, // 322: agentcompose.v2.NodeService.RevokeOnboardNode:input_type -> agentcompose.v2.RevokeOnboardNodeRequest
-	216, // 323: agentcompose.v2.NodeService.DispatchSession:input_type -> agentcompose.v2.DispatchSessionRequest
-	227, // 324: agentcompose.v2.NodeService.DeleteNodeSession:input_type -> agentcompose.v2.DeleteNodeSessionRequest
-	229, // 325: agentcompose.v2.NodeService.FollowNodeSession:input_type -> agentcompose.v2.FollowNodeSessionRequest
-	183, // 326: agentcompose.v2.NodeService.SendSessionInput:input_type -> agentcompose.v2.SendSessionInputRequest
-	218, // 327: agentcompose.v2.NodeService.ConfigureNodeSessionLLM:input_type -> agentcompose.v2.ConfigureNodeSessionLLMRequest
-	219, // 328: agentcompose.v2.NodeService.ApplyNodeSessionMCPs:input_type -> agentcompose.v2.ApplyNodeSessionMCPsRequest
-	220, // 329: agentcompose.v2.NodeService.ApplyNodeSessionSkills:input_type -> agentcompose.v2.ApplyNodeSessionSkillsRequest
-	221, // 330: agentcompose.v2.NodeService.ApplyNodeSessionPlugins:input_type -> agentcompose.v2.ApplyNodeSessionPluginsRequest
-	222, // 331: agentcompose.v2.NodeService.ConfigureNodeSessionMode:input_type -> agentcompose.v2.ConfigureNodeSessionModeRequest
-	223, // 332: agentcompose.v2.NodeService.StartNodeSessionRuntime:input_type -> agentcompose.v2.StartNodeSessionRuntimeRequest
-	224, // 333: agentcompose.v2.NodeService.RestartNodeSessionRuntime:input_type -> agentcompose.v2.RestartNodeSessionRuntimeRequest
-	225, // 334: agentcompose.v2.NodeService.CollectNodeSessionArtifacts:input_type -> agentcompose.v2.CollectNodeSessionArtifactsRequest
-	21,  // 335: agentcompose.v2.ProjectService.ValidateProject:output_type -> agentcompose.v2.ValidateProjectResponse
-	23,  // 336: agentcompose.v2.ProjectService.ApplyProject:output_type -> agentcompose.v2.ApplyProjectResponse
-	25,  // 337: agentcompose.v2.ProjectService.GetProject:output_type -> agentcompose.v2.GetProjectResponse
-	27,  // 338: agentcompose.v2.ProjectService.ListProjects:output_type -> agentcompose.v2.ListProjectsResponse
-	29,  // 339: agentcompose.v2.ProjectService.RemoveProject:output_type -> agentcompose.v2.RemoveProjectResponse
-	31,  // 340: agentcompose.v2.ProjectService.WatchProject:output_type -> agentcompose.v2.WatchProjectResponse
-	59,  // 341: agentcompose.v2.RunService.RunAgent:output_type -> agentcompose.v2.RunAgentResponse
-	144, // 342: agentcompose.v2.RunService.StartRun:output_type -> agentcompose.v2.StartRunResponse
-	60,  // 343: agentcompose.v2.RunService.RunAgentStream:output_type -> agentcompose.v2.RunAgentStreamResponse
-	62,  // 344: agentcompose.v2.RunService.RunAttach:output_type -> agentcompose.v2.RunAttachResponse
-	66,  // 345: agentcompose.v2.RunService.GetRun:output_type -> agentcompose.v2.GetRunResponse
-	68,  // 346: agentcompose.v2.RunService.ListRuns:output_type -> agentcompose.v2.ListRunsResponse
-	70,  // 347: agentcompose.v2.RunService.FollowRunLogs:output_type -> agentcompose.v2.RunLogChunk
-	72,  // 348: agentcompose.v2.RunService.StopRun:output_type -> agentcompose.v2.StopRunResponse
-	84,  // 349: agentcompose.v2.ExecService.Exec:output_type -> agentcompose.v2.ExecResponse
-	85,  // 350: agentcompose.v2.ExecService.ExecStream:output_type -> agentcompose.v2.ExecStreamResponse
-	87,  // 351: agentcompose.v2.ExecService.ExecAttach:output_type -> agentcompose.v2.ExecAttachResponse
-	104, // 352: agentcompose.v2.ImageService.ListImages:output_type -> agentcompose.v2.ListImagesResponse
-	106, // 353: agentcompose.v2.ImageService.PullImage:output_type -> agentcompose.v2.PullImageResponse
-	108, // 354: agentcompose.v2.ImageService.InspectImage:output_type -> agentcompose.v2.InspectImageResponse
-	110, // 355: agentcompose.v2.ImageService.RemoveImage:output_type -> agentcompose.v2.RemoveImageResponse
-	112, // 356: agentcompose.v2.ImageService.BuildImage:output_type -> agentcompose.v2.BuildImageEvent
-	115, // 357: agentcompose.v2.CacheService.ListCaches:output_type -> agentcompose.v2.ListCachesResponse
-	117, // 358: agentcompose.v2.CacheService.InspectCache:output_type -> agentcompose.v2.InspectCacheResponse
-	119, // 359: agentcompose.v2.CacheService.PruneCaches:output_type -> agentcompose.v2.PruneCachesResponse
-	121, // 360: agentcompose.v2.CacheService.RemoveCache:output_type -> agentcompose.v2.RemoveCacheResponse
-	125, // 361: agentcompose.v2.VolumeService.ListVolumes:output_type -> agentcompose.v2.ListVolumesResponse
-	127, // 362: agentcompose.v2.VolumeService.CreateVolume:output_type -> agentcompose.v2.CreateVolumeResponse
-	129, // 363: agentcompose.v2.VolumeService.InspectVolume:output_type -> agentcompose.v2.InspectVolumeResponse
-	131, // 364: agentcompose.v2.VolumeService.RemoveVolume:output_type -> agentcompose.v2.RemoveVolumeResponse
-	133, // 365: agentcompose.v2.VolumeService.PruneVolumes:output_type -> agentcompose.v2.PruneVolumesResponse
-	74,  // 366: agentcompose.v2.SandboxService.RemoveSandbox:output_type -> agentcompose.v2.RemoveSandboxResponse
-	76,  // 367: agentcompose.v2.SandboxService.GetSandboxStats:output_type -> agentcompose.v2.GetSandboxStatsResponse
-	147, // 368: agentcompose.v2.NodeService.NodeConnect:output_type -> agentcompose.v2.NodeDownstreamFrame
-	193, // 369: agentcompose.v2.NodeService.ListNodes:output_type -> agentcompose.v2.ListNodesResponse
-	197, // 370: agentcompose.v2.NodeService.SetNodeCapacity:output_type -> agentcompose.v2.SetNodeCapacityResponse
-	199, // 371: agentcompose.v2.NodeService.MoveNode:output_type -> agentcompose.v2.MoveNodeResponse
-	201, // 372: agentcompose.v2.NodeService.ManageEditor:output_type -> agentcompose.v2.ManageEditorResponse
-	203, // 373: agentcompose.v2.NodeService.SelfUpgradeNode:output_type -> agentcompose.v2.SelfUpgradeNodeResponse
-	205, // 374: agentcompose.v2.NodeService.HostExec:output_type -> agentcompose.v2.HostExecResponse
-	207, // 375: agentcompose.v2.NodeService.ApproveNode:output_type -> agentcompose.v2.ApproveNodeResponse
-	209, // 376: agentcompose.v2.NodeService.RevokeNode:output_type -> agentcompose.v2.RevokeNodeResponse
-	211, // 377: agentcompose.v2.NodeService.DeleteNode:output_type -> agentcompose.v2.DeleteNodeResponse
-	213, // 378: agentcompose.v2.NodeService.OnboardNode:output_type -> agentcompose.v2.OnboardNodeResponse
-	215, // 379: agentcompose.v2.NodeService.RevokeOnboardNode:output_type -> agentcompose.v2.RevokeOnboardNodeResponse
-	217, // 380: agentcompose.v2.NodeService.DispatchSession:output_type -> agentcompose.v2.DispatchSessionResponse
-	228, // 381: agentcompose.v2.NodeService.DeleteNodeSession:output_type -> agentcompose.v2.DeleteNodeSessionResponse
-	230, // 382: agentcompose.v2.NodeService.FollowNodeSession:output_type -> agentcompose.v2.NodeSessionEvent
-	184, // 383: agentcompose.v2.NodeService.SendSessionInput:output_type -> agentcompose.v2.SendSessionInputResponse
-	226, // 384: agentcompose.v2.NodeService.ConfigureNodeSessionLLM:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 385: agentcompose.v2.NodeService.ApplyNodeSessionMCPs:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 386: agentcompose.v2.NodeService.ApplyNodeSessionSkills:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 387: agentcompose.v2.NodeService.ApplyNodeSessionPlugins:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 388: agentcompose.v2.NodeService.ConfigureNodeSessionMode:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 389: agentcompose.v2.NodeService.StartNodeSessionRuntime:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 390: agentcompose.v2.NodeService.RestartNodeSessionRuntime:output_type -> agentcompose.v2.NodeSessionConfigAck
-	226, // 391: agentcompose.v2.NodeService.CollectNodeSessionArtifacts:output_type -> agentcompose.v2.NodeSessionConfigAck
-	335, // [335:392] is the sub-list for method output_type
-	278, // [278:335] is the sub-list for method input_type
-	278, // [278:278] is the sub-list for extension type_name
-	278, // [278:278] is the sub-list for extension extendee
-	0,   // [0:278] is the sub-list for field type_name
+	166, // 182: agentcompose.v2.NodeUpstreamFrame.register:type_name -> agentcompose.v2.NodeRegister
+	173, // 183: agentcompose.v2.NodeUpstreamFrame.heartbeat:type_name -> agentcompose.v2.NodeHeartbeat
+	199, // 184: agentcompose.v2.NodeUpstreamFrame.session_output:type_name -> agentcompose.v2.NodeSessionOutput
+	200, // 185: agentcompose.v2.NodeUpstreamFrame.session_result:type_name -> agentcompose.v2.NodeSessionResult
+	201, // 186: agentcompose.v2.NodeUpstreamFrame.command_ack:type_name -> agentcompose.v2.NodeCommandAck
+	203, // 187: agentcompose.v2.NodeUpstreamFrame.error:type_name -> agentcompose.v2.NodeError
+	198, // 188: agentcompose.v2.NodeUpstreamFrame.tunnel_response:type_name -> agentcompose.v2.NodeTunnelResponse
+	247, // 189: agentcompose.v2.NodeUpstreamFrame.session_event:type_name -> agentcompose.v2.NodeSessionEventStructured
+	160, // 190: agentcompose.v2.NodeUpstreamFrame.terminal_output:type_name -> agentcompose.v2.NodeTerminalOutput
+	161, // 191: agentcompose.v2.NodeUpstreamFrame.terminal_exit:type_name -> agentcompose.v2.NodeTerminalExit
+	163, // 192: agentcompose.v2.NodeUpstreamFrame.host_exec_result:type_name -> agentcompose.v2.NodeHostExecResult
+	165, // 193: agentcompose.v2.NodeUpstreamFrame.file_upload_result:type_name -> agentcompose.v2.NodeFileUploadResult
+	158, // 194: agentcompose.v2.NodeUpstreamFrame.terminal_list_result:type_name -> agentcompose.v2.NodeTerminalListResult
+	177, // 195: agentcompose.v2.NodeDownstreamFrame.registered:type_name -> agentcompose.v2.NodeRegistered
+	178, // 196: agentcompose.v2.NodeDownstreamFrame.create_session:type_name -> agentcompose.v2.NodeCreateSession
+	190, // 197: agentcompose.v2.NodeDownstreamFrame.delete_session:type_name -> agentcompose.v2.NodeDeleteSession
+	191, // 198: agentcompose.v2.NodeDownstreamFrame.list_sessions:type_name -> agentcompose.v2.NodeListSessions
+	203, // 199: agentcompose.v2.NodeDownstreamFrame.error:type_name -> agentcompose.v2.NodeError
+	197, // 200: agentcompose.v2.NodeDownstreamFrame.tunnel_request:type_name -> agentcompose.v2.NodeTunnelRequest
+	192, // 201: agentcompose.v2.NodeDownstreamFrame.session_input:type_name -> agentcompose.v2.NodeSessionInput
+	193, // 202: agentcompose.v2.NodeDownstreamFrame.create_execution_node:type_name -> agentcompose.v2.NodeCreateExecutionNode
+	194, // 203: agentcompose.v2.NodeDownstreamFrame.delete_execution_node:type_name -> agentcompose.v2.NodeDeleteExecutionNode
+	167, // 204: agentcompose.v2.NodeDownstreamFrame.server_hello:type_name -> agentcompose.v2.NodeServerHello
+	182, // 205: agentcompose.v2.NodeDownstreamFrame.configure_session_llm:type_name -> agentcompose.v2.ConfigureSessionLLM
+	183, // 206: agentcompose.v2.NodeDownstreamFrame.apply_session_mcps:type_name -> agentcompose.v2.ApplySessionMCPs
+	184, // 207: agentcompose.v2.NodeDownstreamFrame.apply_session_skills:type_name -> agentcompose.v2.ApplySessionSkills
+	185, // 208: agentcompose.v2.NodeDownstreamFrame.apply_session_plugins:type_name -> agentcompose.v2.ApplySessionPlugins
+	187, // 209: agentcompose.v2.NodeDownstreamFrame.start_session_runtime:type_name -> agentcompose.v2.StartSessionRuntime
+	188, // 210: agentcompose.v2.NodeDownstreamFrame.restart_session_runtime:type_name -> agentcompose.v2.RestartSessionRuntime
+	186, // 211: agentcompose.v2.NodeDownstreamFrame.configure_session_mode:type_name -> agentcompose.v2.ConfigureSessionMode
+	189, // 212: agentcompose.v2.NodeDownstreamFrame.collect_session_artifacts:type_name -> agentcompose.v2.CollectSessionArtifacts
+	248, // 213: agentcompose.v2.NodeDownstreamFrame.proxy_request:type_name -> agentcompose.v2.NodeProxyRequest
+	148, // 214: agentcompose.v2.NodeDownstreamFrame.manage_editor:type_name -> agentcompose.v2.NodeManageEditor
+	149, // 215: agentcompose.v2.NodeDownstreamFrame.self_upgrade:type_name -> agentcompose.v2.NodeSelfUpgrade
+	150, // 216: agentcompose.v2.NodeDownstreamFrame.runtime_upgrade:type_name -> agentcompose.v2.NodeRuntimeUpgrade
+	151, // 217: agentcompose.v2.NodeDownstreamFrame.terminal_open:type_name -> agentcompose.v2.NodeTerminalOpen
+	152, // 218: agentcompose.v2.NodeDownstreamFrame.terminal_input:type_name -> agentcompose.v2.NodeTerminalInput
+	153, // 219: agentcompose.v2.NodeDownstreamFrame.terminal_resize:type_name -> agentcompose.v2.NodeTerminalResize
+	154, // 220: agentcompose.v2.NodeDownstreamFrame.terminal_close:type_name -> agentcompose.v2.NodeTerminalClose
+	155, // 221: agentcompose.v2.NodeDownstreamFrame.terminal_attach:type_name -> agentcompose.v2.NodeTerminalAttach
+	156, // 222: agentcompose.v2.NodeDownstreamFrame.terminal_list:type_name -> agentcompose.v2.NodeTerminalListRequest
+	159, // 223: agentcompose.v2.NodeDownstreamFrame.terminal_interrupt:type_name -> agentcompose.v2.NodeTerminalInterrupt
+	162, // 224: agentcompose.v2.NodeDownstreamFrame.host_exec:type_name -> agentcompose.v2.NodeHostExecRequest
+	164, // 225: agentcompose.v2.NodeDownstreamFrame.file_upload:type_name -> agentcompose.v2.NodeFileUploadRequest
+	174, // 226: agentcompose.v2.NodeDownstreamFrame.public_ip_lookup_config:type_name -> agentcompose.v2.NodePublicIPLookupConfig
+	19,  // 227: agentcompose.v2.NodeManageEditor.action:type_name -> agentcompose.v2.EditorAction
+	89,  // 228: agentcompose.v2.NodeTerminalOpen.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
+	89,  // 229: agentcompose.v2.NodeTerminalResize.terminal_size:type_name -> agentcompose.v2.AttachTerminalSize
+	157, // 230: agentcompose.v2.NodeTerminalListResult.terminals:type_name -> agentcompose.v2.NodeTerminalStatus
+	171, // 231: agentcompose.v2.NodeRegister.capabilities:type_name -> agentcompose.v2.NodeCapabilities
+	17,  // 232: agentcompose.v2.NodeRegister.role:type_name -> agentcompose.v2.NodeRole
+	260, // 233: agentcompose.v2.EditorModeSpec.native:type_name -> agentcompose.v2.EditorModeSpec.NativeEntry
+	168, // 234: agentcompose.v2.EditorModeSpec.semantics:type_name -> agentcompose.v2.EditorModeSemantics
+	169, // 235: agentcompose.v2.EditorCapability.modes:type_name -> agentcompose.v2.EditorModeSpec
+	261, // 236: agentcompose.v2.NodeCapabilities.labels:type_name -> agentcompose.v2.NodeCapabilities.LabelsEntry
+	170, // 237: agentcompose.v2.NodeCapabilities.editors:type_name -> agentcompose.v2.EditorCapability
+	172, // 238: agentcompose.v2.NodeHeartbeat.public_ip_report:type_name -> agentcompose.v2.NodePublicIPReport
+	16,  // 239: agentcompose.v2.NodeRegistered.status:type_name -> agentcompose.v2.NodeStatus
+	179, // 240: agentcompose.v2.NodeCreateSession.git:type_name -> agentcompose.v2.NodeGitSpec
+	180, // 241: agentcompose.v2.NodeCreateSession.llm:type_name -> agentcompose.v2.NodeLLMConfig
+	44,  // 242: agentcompose.v2.NodeCreateSession.mcps:type_name -> agentcompose.v2.MCPServerSpec
+	145, // 243: agentcompose.v2.NodeCreateSession.skills:type_name -> agentcompose.v2.SkillSpec
+	181, // 244: agentcompose.v2.NodeCreateSession.plugins:type_name -> agentcompose.v2.NodePluginSpec
+	48,  // 245: agentcompose.v2.NodeCreateSession.env:type_name -> agentcompose.v2.EnvVarSpec
+	46,  // 246: agentcompose.v2.NodeCreateSession.volumes:type_name -> agentcompose.v2.VolumeMountSpec
+	262, // 247: agentcompose.v2.NodeCreateSession.tags:type_name -> agentcompose.v2.NodeCreateSession.TagsEntry
+	263, // 248: agentcompose.v2.NodeLLMConfig.headers:type_name -> agentcompose.v2.NodeLLMConfig.HeadersEntry
+	264, // 249: agentcompose.v2.NodeLLMConfig.extra:type_name -> agentcompose.v2.NodeLLMConfig.ExtraEntry
+	180, // 250: agentcompose.v2.ConfigureSessionLLM.llm:type_name -> agentcompose.v2.NodeLLMConfig
+	44,  // 251: agentcompose.v2.ApplySessionMCPs.mcps:type_name -> agentcompose.v2.MCPServerSpec
+	145, // 252: agentcompose.v2.ApplySessionSkills.skills:type_name -> agentcompose.v2.SkillSpec
+	181, // 253: agentcompose.v2.ApplySessionPlugins.plugins:type_name -> agentcompose.v2.NodePluginSpec
+	180, // 254: agentcompose.v2.NodeSessionInput.llm:type_name -> agentcompose.v2.NodeLLMConfig
+	18,  // 255: agentcompose.v2.NodeCreateExecutionNode.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
+	48,  // 256: agentcompose.v2.NodeCreateExecutionNode.env:type_name -> agentcompose.v2.EnvVarSpec
+	265, // 257: agentcompose.v2.NodeCreateExecutionNode.labels:type_name -> agentcompose.v2.NodeCreateExecutionNode.LabelsEntry
+	180, // 258: agentcompose.v2.SendSessionInputRequest.llm:type_name -> agentcompose.v2.NodeLLMConfig
+	266, // 259: agentcompose.v2.NodeTunnelRequest.headers:type_name -> agentcompose.v2.NodeTunnelRequest.HeadersEntry
+	267, // 260: agentcompose.v2.NodeTunnelResponse.headers:type_name -> agentcompose.v2.NodeTunnelResponse.HeadersEntry
+	9,   // 261: agentcompose.v2.NodeSessionOutput.stream:type_name -> agentcompose.v2.StdioStream
+	202, // 262: agentcompose.v2.NodeCommandAck.sessions:type_name -> agentcompose.v2.NodeSessionSummary
+	16,  // 263: agentcompose.v2.ListNodesRequest.status:type_name -> agentcompose.v2.NodeStatus
+	206, // 264: agentcompose.v2.ListNodesResponse.nodes:type_name -> agentcompose.v2.NodeInfo
+	16,  // 265: agentcompose.v2.NodeInfo.status:type_name -> agentcompose.v2.NodeStatus
+	171, // 266: agentcompose.v2.NodeInfo.capabilities:type_name -> agentcompose.v2.NodeCapabilities
+	17,  // 267: agentcompose.v2.NodeInfo.role:type_name -> agentcompose.v2.NodeRole
+	18,  // 268: agentcompose.v2.NodeInfo.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
+	207, // 269: agentcompose.v2.NodeInfo.capacity:type_name -> agentcompose.v2.NodeCapacity
+	207, // 270: agentcompose.v2.SetNodeCapacityRequest.capacity:type_name -> agentcompose.v2.NodeCapacity
+	207, // 271: agentcompose.v2.SetNodeCapacityResponse.capacity:type_name -> agentcompose.v2.NodeCapacity
+	206, // 272: agentcompose.v2.MoveNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
+	19,  // 273: agentcompose.v2.ManageEditorRequest.action:type_name -> agentcompose.v2.EditorAction
+	206, // 274: agentcompose.v2.ApproveNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
+	206, // 275: agentcompose.v2.RevokeNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
+	17,  // 276: agentcompose.v2.OnboardNodeRequest.role:type_name -> agentcompose.v2.NodeRole
+	18,  // 277: agentcompose.v2.OnboardNodeRequest.startup_method:type_name -> agentcompose.v2.NodeStartupMethod
+	268, // 278: agentcompose.v2.OnboardNodeRequest.labels:type_name -> agentcompose.v2.OnboardNodeRequest.LabelsEntry
+	206, // 279: agentcompose.v2.OnboardNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
+	206, // 280: agentcompose.v2.RevokeOnboardNodeResponse.node:type_name -> agentcompose.v2.NodeInfo
+	178, // 281: agentcompose.v2.DispatchSessionRequest.session:type_name -> agentcompose.v2.NodeCreateSession
+	180, // 282: agentcompose.v2.ConfigureNodeSessionLLMRequest.llm:type_name -> agentcompose.v2.NodeLLMConfig
+	44,  // 283: agentcompose.v2.ApplyNodeSessionMCPsRequest.mcps:type_name -> agentcompose.v2.MCPServerSpec
+	145, // 284: agentcompose.v2.ApplyNodeSessionSkillsRequest.skills:type_name -> agentcompose.v2.SkillSpec
+	181, // 285: agentcompose.v2.ApplyNodeSessionPluginsRequest.plugins:type_name -> agentcompose.v2.NodePluginSpec
+	199, // 286: agentcompose.v2.NodeSessionEvent.output:type_name -> agentcompose.v2.NodeSessionOutput
+	200, // 287: agentcompose.v2.NodeSessionEvent.result:type_name -> agentcompose.v2.NodeSessionResult
+	247, // 288: agentcompose.v2.NodeSessionEvent.structured:type_name -> agentcompose.v2.NodeSessionEventStructured
+	269, // 289: agentcompose.v2.NodeProxyRequest.headers:type_name -> agentcompose.v2.NodeProxyRequest.HeadersEntry
+	20,  // 290: agentcompose.v2.ProjectService.ValidateProject:input_type -> agentcompose.v2.ValidateProjectRequest
+	22,  // 291: agentcompose.v2.ProjectService.ApplyProject:input_type -> agentcompose.v2.ApplyProjectRequest
+	24,  // 292: agentcompose.v2.ProjectService.GetProject:input_type -> agentcompose.v2.GetProjectRequest
+	26,  // 293: agentcompose.v2.ProjectService.ListProjects:input_type -> agentcompose.v2.ListProjectsRequest
+	28,  // 294: agentcompose.v2.ProjectService.RemoveProject:input_type -> agentcompose.v2.RemoveProjectRequest
+	30,  // 295: agentcompose.v2.ProjectService.WatchProject:input_type -> agentcompose.v2.WatchProjectRequest
+	58,  // 296: agentcompose.v2.RunService.RunAgent:input_type -> agentcompose.v2.RunAgentRequest
+	143, // 297: agentcompose.v2.RunService.StartRun:input_type -> agentcompose.v2.StartRunRequest
+	58,  // 298: agentcompose.v2.RunService.RunAgentStream:input_type -> agentcompose.v2.RunAgentRequest
+	61,  // 299: agentcompose.v2.RunService.RunAttach:input_type -> agentcompose.v2.RunAttachRequest
+	65,  // 300: agentcompose.v2.RunService.GetRun:input_type -> agentcompose.v2.GetRunRequest
+	67,  // 301: agentcompose.v2.RunService.ListRuns:input_type -> agentcompose.v2.ListRunsRequest
+	69,  // 302: agentcompose.v2.RunService.FollowRunLogs:input_type -> agentcompose.v2.FollowRunLogsRequest
+	71,  // 303: agentcompose.v2.RunService.StopRun:input_type -> agentcompose.v2.StopRunRequest
+	81,  // 304: agentcompose.v2.ExecService.Exec:input_type -> agentcompose.v2.ExecRequest
+	81,  // 305: agentcompose.v2.ExecService.ExecStream:input_type -> agentcompose.v2.ExecRequest
+	86,  // 306: agentcompose.v2.ExecService.ExecAttach:input_type -> agentcompose.v2.ExecAttachRequest
+	103, // 307: agentcompose.v2.ImageService.ListImages:input_type -> agentcompose.v2.ListImagesRequest
+	105, // 308: agentcompose.v2.ImageService.PullImage:input_type -> agentcompose.v2.PullImageRequest
+	107, // 309: agentcompose.v2.ImageService.InspectImage:input_type -> agentcompose.v2.InspectImageRequest
+	109, // 310: agentcompose.v2.ImageService.RemoveImage:input_type -> agentcompose.v2.RemoveImageRequest
+	111, // 311: agentcompose.v2.ImageService.BuildImage:input_type -> agentcompose.v2.BuildImageRequest
+	114, // 312: agentcompose.v2.CacheService.ListCaches:input_type -> agentcompose.v2.ListCachesRequest
+	116, // 313: agentcompose.v2.CacheService.InspectCache:input_type -> agentcompose.v2.InspectCacheRequest
+	118, // 314: agentcompose.v2.CacheService.PruneCaches:input_type -> agentcompose.v2.PruneCachesRequest
+	120, // 315: agentcompose.v2.CacheService.RemoveCache:input_type -> agentcompose.v2.RemoveCacheRequest
+	124, // 316: agentcompose.v2.VolumeService.ListVolumes:input_type -> agentcompose.v2.ListVolumesRequest
+	126, // 317: agentcompose.v2.VolumeService.CreateVolume:input_type -> agentcompose.v2.CreateVolumeRequest
+	128, // 318: agentcompose.v2.VolumeService.InspectVolume:input_type -> agentcompose.v2.InspectVolumeRequest
+	130, // 319: agentcompose.v2.VolumeService.RemoveVolume:input_type -> agentcompose.v2.RemoveVolumeRequest
+	132, // 320: agentcompose.v2.VolumeService.PruneVolumes:input_type -> agentcompose.v2.PruneVolumesRequest
+	73,  // 321: agentcompose.v2.SandboxService.RemoveSandbox:input_type -> agentcompose.v2.RemoveSandboxRequest
+	75,  // 322: agentcompose.v2.SandboxService.GetSandboxStats:input_type -> agentcompose.v2.GetSandboxStatsRequest
+	146, // 323: agentcompose.v2.NodeService.NodeConnect:input_type -> agentcompose.v2.NodeUpstreamFrame
+	204, // 324: agentcompose.v2.NodeService.ListNodes:input_type -> agentcompose.v2.ListNodesRequest
+	175, // 325: agentcompose.v2.NodeService.GetPublicIPLookupConfig:input_type -> agentcompose.v2.GetPublicIPLookupConfigRequest
+	176, // 326: agentcompose.v2.NodeService.UpdatePublicIPLookupConfig:input_type -> agentcompose.v2.UpdatePublicIPLookupConfigRequest
+	208, // 327: agentcompose.v2.NodeService.SetNodeCapacity:input_type -> agentcompose.v2.SetNodeCapacityRequest
+	210, // 328: agentcompose.v2.NodeService.MoveNode:input_type -> agentcompose.v2.MoveNodeRequest
+	212, // 329: agentcompose.v2.NodeService.ManageEditor:input_type -> agentcompose.v2.ManageEditorRequest
+	214, // 330: agentcompose.v2.NodeService.SelfUpgradeNode:input_type -> agentcompose.v2.SelfUpgradeNodeRequest
+	216, // 331: agentcompose.v2.NodeService.RuntimeUpgradeNode:input_type -> agentcompose.v2.RuntimeUpgradeNodeRequest
+	218, // 332: agentcompose.v2.NodeService.HostExec:input_type -> agentcompose.v2.HostExecRequest
+	220, // 333: agentcompose.v2.NodeService.HostFileUpload:input_type -> agentcompose.v2.HostFileUploadRequest
+	222, // 334: agentcompose.v2.NodeService.ApproveNode:input_type -> agentcompose.v2.ApproveNodeRequest
+	224, // 335: agentcompose.v2.NodeService.RevokeNode:input_type -> agentcompose.v2.RevokeNodeRequest
+	226, // 336: agentcompose.v2.NodeService.DeleteNode:input_type -> agentcompose.v2.DeleteNodeRequest
+	228, // 337: agentcompose.v2.NodeService.OnboardNode:input_type -> agentcompose.v2.OnboardNodeRequest
+	230, // 338: agentcompose.v2.NodeService.RevokeOnboardNode:input_type -> agentcompose.v2.RevokeOnboardNodeRequest
+	232, // 339: agentcompose.v2.NodeService.DispatchSession:input_type -> agentcompose.v2.DispatchSessionRequest
+	243, // 340: agentcompose.v2.NodeService.DeleteNodeSession:input_type -> agentcompose.v2.DeleteNodeSessionRequest
+	245, // 341: agentcompose.v2.NodeService.FollowNodeSession:input_type -> agentcompose.v2.FollowNodeSessionRequest
+	195, // 342: agentcompose.v2.NodeService.SendSessionInput:input_type -> agentcompose.v2.SendSessionInputRequest
+	234, // 343: agentcompose.v2.NodeService.ConfigureNodeSessionLLM:input_type -> agentcompose.v2.ConfigureNodeSessionLLMRequest
+	235, // 344: agentcompose.v2.NodeService.ApplyNodeSessionMCPs:input_type -> agentcompose.v2.ApplyNodeSessionMCPsRequest
+	236, // 345: agentcompose.v2.NodeService.ApplyNodeSessionSkills:input_type -> agentcompose.v2.ApplyNodeSessionSkillsRequest
+	237, // 346: agentcompose.v2.NodeService.ApplyNodeSessionPlugins:input_type -> agentcompose.v2.ApplyNodeSessionPluginsRequest
+	238, // 347: agentcompose.v2.NodeService.ConfigureNodeSessionMode:input_type -> agentcompose.v2.ConfigureNodeSessionModeRequest
+	239, // 348: agentcompose.v2.NodeService.StartNodeSessionRuntime:input_type -> agentcompose.v2.StartNodeSessionRuntimeRequest
+	240, // 349: agentcompose.v2.NodeService.RestartNodeSessionRuntime:input_type -> agentcompose.v2.RestartNodeSessionRuntimeRequest
+	241, // 350: agentcompose.v2.NodeService.CollectNodeSessionArtifacts:input_type -> agentcompose.v2.CollectNodeSessionArtifactsRequest
+	21,  // 351: agentcompose.v2.ProjectService.ValidateProject:output_type -> agentcompose.v2.ValidateProjectResponse
+	23,  // 352: agentcompose.v2.ProjectService.ApplyProject:output_type -> agentcompose.v2.ApplyProjectResponse
+	25,  // 353: agentcompose.v2.ProjectService.GetProject:output_type -> agentcompose.v2.GetProjectResponse
+	27,  // 354: agentcompose.v2.ProjectService.ListProjects:output_type -> agentcompose.v2.ListProjectsResponse
+	29,  // 355: agentcompose.v2.ProjectService.RemoveProject:output_type -> agentcompose.v2.RemoveProjectResponse
+	31,  // 356: agentcompose.v2.ProjectService.WatchProject:output_type -> agentcompose.v2.WatchProjectResponse
+	59,  // 357: agentcompose.v2.RunService.RunAgent:output_type -> agentcompose.v2.RunAgentResponse
+	144, // 358: agentcompose.v2.RunService.StartRun:output_type -> agentcompose.v2.StartRunResponse
+	60,  // 359: agentcompose.v2.RunService.RunAgentStream:output_type -> agentcompose.v2.RunAgentStreamResponse
+	62,  // 360: agentcompose.v2.RunService.RunAttach:output_type -> agentcompose.v2.RunAttachResponse
+	66,  // 361: agentcompose.v2.RunService.GetRun:output_type -> agentcompose.v2.GetRunResponse
+	68,  // 362: agentcompose.v2.RunService.ListRuns:output_type -> agentcompose.v2.ListRunsResponse
+	70,  // 363: agentcompose.v2.RunService.FollowRunLogs:output_type -> agentcompose.v2.RunLogChunk
+	72,  // 364: agentcompose.v2.RunService.StopRun:output_type -> agentcompose.v2.StopRunResponse
+	84,  // 365: agentcompose.v2.ExecService.Exec:output_type -> agentcompose.v2.ExecResponse
+	85,  // 366: agentcompose.v2.ExecService.ExecStream:output_type -> agentcompose.v2.ExecStreamResponse
+	87,  // 367: agentcompose.v2.ExecService.ExecAttach:output_type -> agentcompose.v2.ExecAttachResponse
+	104, // 368: agentcompose.v2.ImageService.ListImages:output_type -> agentcompose.v2.ListImagesResponse
+	106, // 369: agentcompose.v2.ImageService.PullImage:output_type -> agentcompose.v2.PullImageResponse
+	108, // 370: agentcompose.v2.ImageService.InspectImage:output_type -> agentcompose.v2.InspectImageResponse
+	110, // 371: agentcompose.v2.ImageService.RemoveImage:output_type -> agentcompose.v2.RemoveImageResponse
+	112, // 372: agentcompose.v2.ImageService.BuildImage:output_type -> agentcompose.v2.BuildImageEvent
+	115, // 373: agentcompose.v2.CacheService.ListCaches:output_type -> agentcompose.v2.ListCachesResponse
+	117, // 374: agentcompose.v2.CacheService.InspectCache:output_type -> agentcompose.v2.InspectCacheResponse
+	119, // 375: agentcompose.v2.CacheService.PruneCaches:output_type -> agentcompose.v2.PruneCachesResponse
+	121, // 376: agentcompose.v2.CacheService.RemoveCache:output_type -> agentcompose.v2.RemoveCacheResponse
+	125, // 377: agentcompose.v2.VolumeService.ListVolumes:output_type -> agentcompose.v2.ListVolumesResponse
+	127, // 378: agentcompose.v2.VolumeService.CreateVolume:output_type -> agentcompose.v2.CreateVolumeResponse
+	129, // 379: agentcompose.v2.VolumeService.InspectVolume:output_type -> agentcompose.v2.InspectVolumeResponse
+	131, // 380: agentcompose.v2.VolumeService.RemoveVolume:output_type -> agentcompose.v2.RemoveVolumeResponse
+	133, // 381: agentcompose.v2.VolumeService.PruneVolumes:output_type -> agentcompose.v2.PruneVolumesResponse
+	74,  // 382: agentcompose.v2.SandboxService.RemoveSandbox:output_type -> agentcompose.v2.RemoveSandboxResponse
+	76,  // 383: agentcompose.v2.SandboxService.GetSandboxStats:output_type -> agentcompose.v2.GetSandboxStatsResponse
+	147, // 384: agentcompose.v2.NodeService.NodeConnect:output_type -> agentcompose.v2.NodeDownstreamFrame
+	205, // 385: agentcompose.v2.NodeService.ListNodes:output_type -> agentcompose.v2.ListNodesResponse
+	174, // 386: agentcompose.v2.NodeService.GetPublicIPLookupConfig:output_type -> agentcompose.v2.NodePublicIPLookupConfig
+	174, // 387: agentcompose.v2.NodeService.UpdatePublicIPLookupConfig:output_type -> agentcompose.v2.NodePublicIPLookupConfig
+	209, // 388: agentcompose.v2.NodeService.SetNodeCapacity:output_type -> agentcompose.v2.SetNodeCapacityResponse
+	211, // 389: agentcompose.v2.NodeService.MoveNode:output_type -> agentcompose.v2.MoveNodeResponse
+	213, // 390: agentcompose.v2.NodeService.ManageEditor:output_type -> agentcompose.v2.ManageEditorResponse
+	215, // 391: agentcompose.v2.NodeService.SelfUpgradeNode:output_type -> agentcompose.v2.SelfUpgradeNodeResponse
+	217, // 392: agentcompose.v2.NodeService.RuntimeUpgradeNode:output_type -> agentcompose.v2.RuntimeUpgradeNodeResponse
+	219, // 393: agentcompose.v2.NodeService.HostExec:output_type -> agentcompose.v2.HostExecResponse
+	221, // 394: agentcompose.v2.NodeService.HostFileUpload:output_type -> agentcompose.v2.HostFileUploadResponse
+	223, // 395: agentcompose.v2.NodeService.ApproveNode:output_type -> agentcompose.v2.ApproveNodeResponse
+	225, // 396: agentcompose.v2.NodeService.RevokeNode:output_type -> agentcompose.v2.RevokeNodeResponse
+	227, // 397: agentcompose.v2.NodeService.DeleteNode:output_type -> agentcompose.v2.DeleteNodeResponse
+	229, // 398: agentcompose.v2.NodeService.OnboardNode:output_type -> agentcompose.v2.OnboardNodeResponse
+	231, // 399: agentcompose.v2.NodeService.RevokeOnboardNode:output_type -> agentcompose.v2.RevokeOnboardNodeResponse
+	233, // 400: agentcompose.v2.NodeService.DispatchSession:output_type -> agentcompose.v2.DispatchSessionResponse
+	244, // 401: agentcompose.v2.NodeService.DeleteNodeSession:output_type -> agentcompose.v2.DeleteNodeSessionResponse
+	246, // 402: agentcompose.v2.NodeService.FollowNodeSession:output_type -> agentcompose.v2.NodeSessionEvent
+	196, // 403: agentcompose.v2.NodeService.SendSessionInput:output_type -> agentcompose.v2.SendSessionInputResponse
+	242, // 404: agentcompose.v2.NodeService.ConfigureNodeSessionLLM:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 405: agentcompose.v2.NodeService.ApplyNodeSessionMCPs:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 406: agentcompose.v2.NodeService.ApplyNodeSessionSkills:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 407: agentcompose.v2.NodeService.ApplyNodeSessionPlugins:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 408: agentcompose.v2.NodeService.ConfigureNodeSessionMode:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 409: agentcompose.v2.NodeService.StartNodeSessionRuntime:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 410: agentcompose.v2.NodeService.RestartNodeSessionRuntime:output_type -> agentcompose.v2.NodeSessionConfigAck
+	242, // 411: agentcompose.v2.NodeService.CollectNodeSessionArtifacts:output_type -> agentcompose.v2.NodeSessionConfigAck
+	351, // [351:412] is the sub-list for method output_type
+	290, // [290:351] is the sub-list for method input_type
+	290, // [290:290] is the sub-list for extension type_name
+	290, // [290:290] is the sub-list for extension extendee
+	0,   // [0:290] is the sub-list for field type_name
 }
 
 func init() { file_proto_agentcompose_v2_agentcompose_proto_init() }
@@ -19342,6 +20939,8 @@ func file_proto_agentcompose_v2_agentcompose_proto_init() {
 		(*NodeUpstreamFrame_TerminalOutput)(nil),
 		(*NodeUpstreamFrame_TerminalExit)(nil),
 		(*NodeUpstreamFrame_HostExecResult)(nil),
+		(*NodeUpstreamFrame_FileUploadResult)(nil),
+		(*NodeUpstreamFrame_TerminalListResult)(nil),
 	}
 	file_proto_agentcompose_v2_agentcompose_proto_msgTypes[127].OneofWrappers = []any{
 		(*NodeDownstreamFrame_Registered)(nil),
@@ -19365,13 +20964,19 @@ func file_proto_agentcompose_v2_agentcompose_proto_init() {
 		(*NodeDownstreamFrame_ProxyRequest)(nil),
 		(*NodeDownstreamFrame_ManageEditor)(nil),
 		(*NodeDownstreamFrame_SelfUpgrade)(nil),
+		(*NodeDownstreamFrame_RuntimeUpgrade)(nil),
 		(*NodeDownstreamFrame_TerminalOpen)(nil),
 		(*NodeDownstreamFrame_TerminalInput)(nil),
 		(*NodeDownstreamFrame_TerminalResize)(nil),
 		(*NodeDownstreamFrame_TerminalClose)(nil),
+		(*NodeDownstreamFrame_TerminalAttach)(nil),
+		(*NodeDownstreamFrame_TerminalList)(nil),
+		(*NodeDownstreamFrame_TerminalInterrupt)(nil),
 		(*NodeDownstreamFrame_HostExec)(nil),
+		(*NodeDownstreamFrame_FileUpload)(nil),
+		(*NodeDownstreamFrame_PublicIpLookupConfig)(nil),
 	}
-	file_proto_agentcompose_v2_agentcompose_proto_msgTypes[210].OneofWrappers = []any{
+	file_proto_agentcompose_v2_agentcompose_proto_msgTypes[226].OneofWrappers = []any{
 		(*NodeSessionEvent_Output)(nil),
 		(*NodeSessionEvent_Result)(nil),
 		(*NodeSessionEvent_Structured)(nil),
@@ -19382,7 +20987,7 @@ func file_proto_agentcompose_v2_agentcompose_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_agentcompose_v2_agentcompose_proto_rawDesc), len(file_proto_agentcompose_v2_agentcompose_proto_rawDesc)),
 			NumEnums:      20,
-			NumMessages:   234,
+			NumMessages:   250,
 			NumExtensions: 0,
 			NumServices:   8,
 		},

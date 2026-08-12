@@ -20,6 +20,7 @@ from loguru import logger
 
 from . import git_clients
 from .git_service import git_service
+from .models import User
 from .models_project import (
     Project,
     ProjectCollaborator,
@@ -28,6 +29,70 @@ from .models_project import (
 )
 from .models_task import ProjectTask, Task
 from .task_service import task_service
+
+
+def _domain_user(user: User) -> dict:
+    """DomainUser shape for project creators (mirrors team_users_service).
+
+    Kept local to avoid a cross-module dependency on a private helper in the
+    team admin service; the field layout matches ``DomainUser`` so the manager
+    project list renders creator name/email consistently.
+    """
+    return {
+        "id": str(user.id),
+        "name": user.name,
+        "email": user.email,
+        "avatar_url": user.avatar_url,
+        "role": user.role,
+        "status": user.status,
+        "has_password": bool(user.password),
+        "is_blocked": bool(user.is_blocked),
+        "team": None,
+        "identities": [],
+    }
+
+
+async def _enrich_project_rows(rows: list[dict]) -> list[dict]:
+    """Attach creator + requirement/task counts to a page of project rows.
+
+    Runs a fixed number of bulk queries over the current page's ids only (no
+    N+1). Counts default to 0 when no rows match; creator is ``None`` when the
+    owner is missing or soft-deleted. Mutates and returns the input list.
+    """
+    if not rows:
+        return rows
+
+    project_ids = [uuid.UUID(r["id"]) for r in rows if r.get("id")]
+    owner_ids = [uuid.UUID(r["user_id"]) for r in rows if r.get("user_id")]
+
+    creators: dict[str, dict] = {}
+    if owner_ids:
+        owner_rows = await User.filter(id__in=owner_ids, is_deleted=False)
+        creators = {str(u.id): _domain_user(u) for u in owner_rows}
+
+    # Requirement-only count: the manager "需求" column must not include bugs.
+    requirement_counts: dict[str, int] = {}
+    if project_ids:
+        req_rows = await ProjectIssue.filter(
+            project_id__in=project_ids, issue_type="requirement"
+        ).values_list("project_id", flat=True)
+        for pid in req_rows:
+            requirement_counts[str(pid)] = requirement_counts.get(str(pid), 0) + 1
+
+    # Task count via ProjectTask bindings (one row per task↔project link).
+    task_counts: dict[str, int] = {}
+    if project_ids:
+        task_rows = await ProjectTask.filter(
+            project_id__in=project_ids
+        ).values_list("project_id", flat=True)
+        for pid in task_rows:
+            task_counts[str(pid)] = task_counts.get(str(pid), 0) + 1
+
+    for row in rows:
+        row["creator"] = creators.get(str(row["user_id"])) if row.get("user_id") else None
+        row["issue_count"] = requirement_counts.get(str(row["id"]), 0)
+        row["task_count"] = task_counts.get(str(row["id"]), 0)
+    return rows
 
 _PRIVILEGED_ROLES = {"admin", "enterprise"}
 _WRITE_ROLES = {"read_write"}
@@ -43,7 +108,7 @@ _CLOSING_STATES = {"completed", "fixed", "closed"}
 # the MCP tool layer restricts agents from performing them (see plan §6).
 ISSUE_TRANSITIONS: dict[str, dict[str, set[str]]] = {
     "requirement": {
-        "unassigned": {"designing", "closed"},
+        "unassigned": {"designing", "developing", "closed"},
         "designing": {"design_pending_confirmation", "closed"},
         "design_pending_confirmation": {"design_confirmed", "designing", "closed"},
         "design_confirmed": {"developing", "closed"},
@@ -52,7 +117,7 @@ ISSUE_TRANSITIONS: dict[str, dict[str, set[str]]] = {
         "closed": set(),
     },
     "bug": {
-        "unassigned": {"diagnosing", "closed"},
+        "unassigned": {"diagnosing", "fixing", "closed"},
         "diagnosing": {"reason_pending_confirmation", "closed"},
         "reason_pending_confirmation": {"reason_confirmed", "diagnosing", "closed"},
         "reason_confirmed": {"fixing", "closed"},
@@ -85,18 +150,34 @@ class IssueTransitionError(ValueError):
 # When a human clicks 分配 on an unassigned issue, we create a task and move the
 # issue into its first active state. Keyed by issue type -> the (task_role,
 # task_type, sub_type, active status) tuple to apply.
-_ASSIGN_PLAN: dict[str, dict[str, str]] = {
+_ASSIGN_PLANS: dict[str, dict[str, dict[str, str]]] = {
     "requirement": {
-        "task_role": "design",
-        "task_type": "design",
-        "sub_type": "generate_design",
-        "status": "designing",
+        "analysis": {
+            "task_role": "design",
+            "task_type": "design",
+            "sub_type": "generate_design",
+            "status": "designing",
+        },
+        "fix": {
+            "task_role": "develop",
+            "task_type": "develop",
+            "sub_type": "execute_task",
+            "status": "developing",
+        },
     },
     "bug": {
-        "task_role": "diagnose",
-        "task_type": "develop",
-        "sub_type": "diagnose_bug",
-        "status": "diagnosing",
+        "analysis": {
+            "task_role": "diagnose",
+            "task_type": "develop",
+            "sub_type": "diagnose_bug",
+            "status": "diagnosing",
+        },
+        "fix": {
+            "task_role": "fix",
+            "task_type": "develop",
+            "sub_type": "fix_bug",
+            "status": "fixing",
+        },
     },
 }
 
@@ -454,7 +535,10 @@ class ProjectService:
         total = await query.count()
         rows = await query.order_by("-created_at").offset((page - 1) * page_size).limit(page_size)
         return PageResult(
-            total=total, page=page, page_size=page_size, rows=[_project_dict(r) for r in rows]
+            total=total,
+            page=page,
+            page_size=page_size,
+            rows=await _enrich_project_rows([_project_dict(r) for r in rows]),
         )
 
     async def get_project(self, user_id: str, project_id: str, *, role: str | None = None) -> dict | None:
@@ -463,6 +547,13 @@ class ProjectService:
             return None
         data = _project_dict(project)
         data["access_role"] = access
+        try:
+            from .models_webhook import ProjectWebhook
+
+            webhook = await ProjectWebhook.get_or_none(project_id=project.id)
+            data["auto_review_enabled"] = bool(webhook and webhook.review_enabled)
+        except Exception:
+            data["auto_review_enabled"] = False
         return data
 
     async def create_project(self, user_id: str, req: dict) -> dict:
@@ -723,20 +814,32 @@ class ProjectService:
         documents so the agent starts with the full context.
         """
         payload: dict[str, Any] = {
-            "content": _issue_prompt(issue, plan["task_role"]),
+            "content": str(req.get("content") or "").strip() or _issue_prompt(issue, plan["task_role"]),
             "task_type": plan["task_type"],
             "sub_type": plan["sub_type"],
             "task_role": plan["task_role"],
-            "extra": {"project_id": str(project.id), "issue_id": str(issue.id)},
+            "extra": {
+                "project_id": str(project.id),
+                "issue_id": str(issue.id),
+                **({"skill_ids": req["skill_ids"]} if req.get("skill_ids") else {}),
+            },
         }
         # Caller-selected runtime knobs pass straight through; mode validity is
         # checked against the node's advertised editor capabilities at dispatch.
-        for key in ("mode", "mode_label", "mode_capability_snapshot",
-                    "model_id", "node_id", "cli_name", "git_identity_id"):
+        for key in (
+            "mode", "mode_label", "mode_capability_snapshot",
+            "model_id", "node_id", "cli_name", "git_identity_id",
+            "parent_api_key_id", "usage_limit", "expires_at",
+            "expected_client_id", "bootstrap_content",
+            "skill_config", "mcp_config", "plugin_config",
+        ):
             if req.get(key) is not None:
                 payload[key] = req[key]
         if project.repo_url:
-            payload["repo"] = {"repo_url": project.repo_url, "branch": project.branch or ""}
+            payload["repo"] = {
+                "repo_url": project.repo_url,
+                "branch": req.get("branch") if req.get("branch") is not None else (project.branch or ""),
+            }
         return await task_service.create_task(user_id, payload)
 
     async def assign_issue(
@@ -758,9 +861,20 @@ class ProjectService:
         issue = await ProjectIssue.get_or_none(id=iid, project_id=project.id)
         if issue is None:
             return None
-        plan = _ASSIGN_PLAN.get(issue.issue_type)
+        requested_role = str(req.get("task_role") or "").strip()
+        intent = "fix" if requested_role in ("develop", "fix") else "analysis"
+        plan = _ASSIGN_PLANS.get(issue.issue_type, {}).get(intent)
         if plan is None:
             raise IssueTransitionError(f"未知类型「{issue.issue_type}」无法分配")
+        requested_plan = {
+            "task_role": str(req.get("task_role") or "").strip(),
+            "task_type": str(req.get("task_type") or "").strip(),
+            "sub_type": str(req.get("sub_type") or "").strip(),
+        }
+        if any(requested_plan.values()) and requested_plan != {
+            key: plan[key] for key in ("task_role", "task_type", "sub_type")
+        }:
+            raise IssueTransitionError("任务类型与需求/bug 类型不匹配")
         if issue.status != "unassigned":
             raise IssueTransitionError(
                 f"当前状态「{_STATUS_LABELS.get(issue.status, issue.status)}」不可分配"

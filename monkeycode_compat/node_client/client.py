@@ -15,7 +15,8 @@ plane itself.
 """
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Optional
 
 from .errors import NodeServerUnavailable, RPCError
 from .normalization import (
@@ -24,6 +25,59 @@ from .normalization import (
     NODE_STATUS_TO_PROTO,
     normalize_node_info,
 )
+
+# Binary upload limits, kept in lockstep with the node (host_file_upload.go) and
+# the control service (node_server/service.py). 1 MiB per chunk keeps each
+# Connect frame small; 10 MiB total matches the browser-side cap.
+_MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024
+
+
+def _decode_session_event(evt) -> Optional[dict]:
+    """Project one protobuf ``NodeSessionEvent`` onto a JSON-safe dict.
+
+    ``payload_json`` is parsed here so the browser gets a real object instead of
+    a JSON-string-inside-JSON; an unparseable payload degrades to raw text.
+    """
+    which = evt.WhichOneof("event")
+    if which == "output":
+        out = evt.output
+        return {
+            "kind": "output",
+            "session_id": out.session_id,
+            "stream": "stderr" if out.stream == 2 else "stdout",
+            "offset": out.offset,
+            "text": out.data.decode("utf-8", "replace"),
+            "created_at": out.created_at,
+        }
+    if which == "structured":
+        item = evt.structured
+        payload: Any = None
+        if item.payload_json:
+            try:
+                payload = json.loads(item.payload_json)
+            except (ValueError, TypeError):
+                payload = {"raw": item.payload_json}
+        return {
+            "kind": "structured",
+            "session_id": item.session_id,
+            "seq": item.seq,
+            "event_type": item.event_type,
+            "item_type": item.item_type,
+            "agent_id": item.agent_id,
+            "payload": payload,
+            "created_at": item.created_at,
+        }
+    if which == "result":
+        res = evt.result
+        return {
+            "kind": "result",
+            "session_id": res.session_id,
+            "exit_code": res.exit_code,
+            "success": res.success,
+            "error": res.error,
+        }
+    return None
 
 
 class NodeClient:
@@ -118,6 +172,17 @@ class NodeClient:
             row["capacity"] = dict(wire.get("capacity") or {})
         return rows
 
+    async def get_public_ip_lookup_config(self) -> dict[str, Any]:
+        return await self._rpc("GetPublicIPLookupConfig")
+
+    async def update_public_ip_lookup_config(
+        self, ipv4_urls: list[str], ipv6_urls: list[str]
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "UpdatePublicIPLookupConfig",
+            {"ipv4Urls": list(ipv4_urls or []), "ipv6Urls": list(ipv6_urls or [])},
+        )
+
     async def set_node_capacity(self, node_id: str, capacity: dict | None) -> dict[str, Any]:
         return await self._rpc("SetNodeCapacity", {"nodeId": node_id, "capacity": capacity or {}})
 
@@ -180,12 +245,39 @@ class NodeClient:
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
         return await self._rpc("ManageEditor", {"nodeId": node_id, "editor": editor, "action": action})
 
-    async def self_upgrade_node(self, node_id: str) -> dict[str, Any]:
-        return await self._rpc("SelfUpgradeNode", {"nodeId": node_id})
+    async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
+        return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
+
+    async def runtime_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
+        return await self._rpc("RuntimeUpgradeNode", {"nodeId": node_id, "target": target})
 
     # ── dispatch plane ──────────────────────────────────────────────────────
+    # Protobuf JSON requires real arrays for repeated fields. Normalize at the
+    # sending boundary as well as the control-server parser so mixed-version
+    # deployments never emit `skills: null` or JSON-encoded strings like
+    # `skills: "[]"` (JSONB/legacy rows can surface in that form).
+    _SESSION_REPEATED_FIELDS = ("mcps", "skills", "plugins", "env", "volumes")
+
+    @staticmethod
+    def _normalize_session_repeated(value: Any) -> list:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str):
+            try:
+                decoded = json.loads(value)
+            except json.JSONDecodeError:
+                return []
+            return decoded if isinstance(decoded, list) else []
+        return []
+
     async def dispatch_session(self, node_id: str | None, session: dict) -> dict[str, Any]:
-        msg: dict[str, Any] = {"session": session}
+        normalized = dict(session or {})
+        for field in self._SESSION_REPEATED_FIELDS:
+            if field in normalized:
+                normalized[field] = self._normalize_session_repeated(normalized[field])
+        msg: dict[str, Any] = {"session": normalized}
         if node_id:
             msg["nodeId"] = node_id
         return await self._rpc("DispatchSession", msg)
@@ -202,17 +294,95 @@ class NodeClient:
     async def apply_node_session_plugins(self, session_id: str, plugins: list[dict]) -> dict[str, Any]:
         return await self._rpc("ApplyNodeSessionPlugins", {"sessionId": session_id, "plugins": plugins or []})
 
-    async def restart_node_session_runtime(self, session_id: str) -> dict[str, Any]:
-        return await self._rpc("RestartNodeSessionRuntime", {"sessionId": session_id})
+    async def restart_node_session_runtime(self, session_id: str, *, fresh: bool = False) -> dict[str, Any]:
+        return await self._rpc("RestartNodeSessionRuntime", {"sessionId": session_id, "fresh": fresh})
 
     async def configure_node_session_llm(self, session_id: str, llm: dict) -> dict[str, Any]:
         return await self._rpc("ConfigureNodeSessionLLM", {"sessionId": session_id, "llm": llm or {}})
 
+    async def configure_node_session_mode(self, session_id: str, mode: str) -> dict[str, Any]:
+        return await self._rpc("ConfigureNodeSessionMode", {"sessionId": session_id, "mode": mode or ""})
+
     async def delete_node_session(self, session_id: str) -> dict[str, Any]:
         return await self._rpc("DeleteNodeSession", {"sessionId": session_id})
 
-    async def send_session_input(self, session_id: str, kind: str, text: str = "") -> dict[str, Any]:
-        return await self._rpc("SendSessionInput", {"sessionId": session_id, "kind": kind, "text": text})
+    async def send_session_input(
+        self,
+        session_id: str,
+        kind: str,
+        text: str = "",
+        *,
+        model: str = "",
+        mode: str = "",
+        llm: dict | None = None,
+    ) -> dict[str, Any]:
+        """Send one turn (or eof/cancel) into an interactive session's stdin.
+
+        model/mode/llm carry the session's current config snapshot so the node
+        re-prepares the provider for THIS turn. Left empty, the node fills them
+        from its own session mirror — so existing callers that pass only text
+        keep working and still pick up the latest config.
+        """
+        msg: dict[str, Any] = {"sessionId": session_id, "kind": kind, "text": text}
+        if model:
+            msg["model"] = model
+        if mode:
+            msg["mode"] = mode
+        if llm is not None:
+            msg["llm"] = llm
+        return await self._rpc("SendSessionInput", msg)
+
+    async def follow_session_events(self, session_id: str):
+        """Stream a session's live events as decoded JSON dicts.
+
+        Consumes the control plane's ``FollowNodeSession`` Connect server-stream
+        (5-byte envelope + protobuf ``NodeSessionEvent``) and yields one dict per
+        event so callers (the browser SSE bridge) never see protobuf. Each dict
+        has a ``kind`` of ``output`` / ``structured`` / ``result``. The generator
+        ends after a ``result`` event or when the upstream stream closes.
+        """
+        self._require_remote()
+        import aiohttp
+
+        from node_server import agentcompose_v2_pb2 as pb
+        from node_server import envelope
+
+        url = f"{self._base_url}/agentcompose.v2.NodeService/FollowNodeSession"
+        headers = {
+            "Content-Type": envelope.CONTENT_TYPE,
+            "Connect-Protocol-Version": "1",
+            "Authorization": f"Bearer {self._token}",
+        }
+        req = pb.FollowNodeSessionRequest(session_id=session_id)
+        body = envelope.encode_message(req)
+        timeout = aiohttp.ClientTimeout(total=None)
+        decoder = envelope.FrameDecoder()
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.post(url, data=body, headers=headers) as response:
+                if response.status >= 400:
+                    detail = await response.text()
+                    raise NodeServerUnavailable(
+                        f"follow session {session_id} HTTP {response.status}: {detail}"
+                    )
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    decoder.feed(chunk)
+                    while True:
+                        frame = decoder.next_frame()
+                        if frame is None:
+                            break
+                        flags, payload = frame
+                        if flags & envelope.FLAG_END_STREAM:
+                            return
+                        evt = pb.NodeSessionEvent()
+                        try:
+                            evt.ParseFromString(payload)
+                        except Exception:  # noqa: BLE001 - skip an undecodable frame
+                            continue
+                        decoded = _decode_session_event(evt)
+                        if decoded is not None:
+                            yield decoded
+                            if decoded.get("kind") == "result":
+                                return
 
     async def host_exec(
         self,
@@ -228,6 +398,66 @@ class NodeClient:
             "timeoutMs": max(int(timeout_ms or 0), 0),
             "maxOutputBytes": max(int(max_output_bytes or 0), 0),
         })
+
+    async def upload_file(
+        self,
+        node_id: str,
+        path: str,
+        data: bytes,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Upload a whole file to a node host by streaming ≤1 MiB chunks.
+
+        Each chunk is a ``HostFileUpload`` call; the node appends to a temp file
+        and, on the ``final`` chunk, verifies size + sha256 and atomically
+        renames into place. We drive chunk ordering (offset advances by the
+        acked ``bytesWritten``) and stop on the first non-ok chunk so a failure
+        surfaces immediately with the node's error text.
+        """
+        import base64
+        import hashlib
+        import uuid
+
+        total = len(data)
+        if total > _MAX_UPLOAD_TOTAL_BYTES:
+            raise RPCError(
+                "invalid_argument",
+                f"文件超过 {_MAX_UPLOAD_TOTAL_BYTES} 字节上限",
+            )
+        upload_id = uuid.uuid4().hex
+        sha256 = hashlib.sha256(data).hexdigest()
+
+        offset = 0
+        last: dict[str, Any] = {}
+        # An empty file still needs one final chunk to create + rename it.
+        while True:
+            chunk = data[offset : offset + _MAX_UPLOAD_CHUNK_BYTES]
+            is_final = offset + len(chunk) >= total
+            last = await self._rpc("HostFileUpload", {
+                "nodeId": node_id,
+                "uploadId": upload_id,
+                "path": path,
+                "offset": offset,
+                "data": base64.b64encode(chunk).decode("ascii"),
+                "totalSize": total,
+                "sha256": sha256 if is_final else "",
+                "overwrite": bool(overwrite),
+                "final": is_final,
+            })
+            if not last.get("ok"):
+                # The node aborts and drops the temp file on any failure; stop
+                # rather than sending further chunks against a closed session.
+                break
+            offset += len(chunk)
+            if is_final:
+                break
+        return {
+            "ok": bool(last.get("ok")),
+            "bytes_written": int(last.get("bytesWritten") or 0),
+            "path": last.get("path") or path,
+            "error": last.get("error") or "",
+        }
 
 
 _node_client = NodeClient()

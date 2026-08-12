@@ -57,7 +57,7 @@ def test_api_key_reservation_release_idempotent(monkeypatch):
 
     class FakeRL:
         @staticmethod
-        async def acquire(api_key):
+        async def acquire(api_key, client_ip=None):
             return {"lease": api_key}
 
         @staticmethod
@@ -72,3 +72,23 @@ def test_api_key_reservation_release_idempotent(monkeypatch):
     asyncio.run(res.release())
     asyncio.run(res.release())
     assert released == [{"lease": "sk-x"}]
+
+
+def test_api_key_reservation_forwards_client_ip(monkeypatch):
+    acquired = []
+
+    class FakeRL:
+        @staticmethod
+        async def acquire(api_key, client_ip=None):
+            acquired.append((api_key, client_ip))
+            return {"lease": api_key}
+
+        @staticmethod
+        async def release(_lease):
+            return None
+
+    import rate_limiter
+    monkeypatch.setattr(rate_limiter, "RateLimiter", FakeRL)
+
+    asyncio.run(rr.ApiKeyReservation.acquire("sk-x", enabled=True, client_ip="10.0.0.1"))
+    assert acquired == [("sk-x", "10.0.0.1")]

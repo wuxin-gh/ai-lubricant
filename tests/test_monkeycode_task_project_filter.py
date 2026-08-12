@@ -48,7 +48,7 @@ async def _seed(user_id: uuid.UUID, project_id: uuid.UUID, other_project_id: uui
     )
     in_other = await Task.create(
         id=uuid.uuid4(), user_id=user_id, kind="develop", content="other project",
-        status="pending",
+        status="finished",
     )
     unlinked = await Task.create(
         id=uuid.uuid4(), user_id=user_id, kind="develop", content="unlinked",
@@ -128,3 +128,27 @@ async def test_list_tasks_invalid_project_id_returns_empty(db):
     )
     assert result.total == 0
     assert result.rows == []
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_filters_statuses_and_paginates(db):
+    user_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    other_id = uuid.uuid4()
+    await _seed(user_id, project_id, other_id)
+
+    from monkeycode_compat.task_service import task_service
+
+    result = await task_service.list_tasks(
+        str(user_id), role="individual", page=1, page_size=50,
+        project_id=str(project_id), statuses=["finished"],
+    )
+    assert result.total == 0
+    assert result.rows == []
+
+    result = await task_service.list_tasks(
+        str(user_id), role="individual", page=1, page_size=50,
+        project_id=str(project_id), statuses=["pending"],
+    )
+    assert result.total == 1
+    assert [row["status"] for row in result.rows] == ["pending"]

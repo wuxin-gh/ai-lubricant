@@ -200,6 +200,21 @@ async def node_connect_asgi(scope: dict, receive, send, service: NodeService) ->
     caps = first.register.capabilities if first.register.HasField("capabilities") else None
     conn = service.registry.register(record.id, caps, peer_address)
     conn.note_heartbeat(None)  # bootstrap liveness: a just-registered node is fresh
+    # Configuration is a durable authoritative snapshot. Enqueue it after the
+    # mandatory registration ack so every reconnect catches up even if it missed
+    # an earlier live broadcast.
+    try:
+        conn.send(await service.public_ip_lookup_config_frame())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[nodeserver] enqueue public-ip config for {} failed: {}", record.id, exc)
+
+    # Host terminals outlive the NodeConnect stream. Reattach any that the node
+    # still has alive so a reconnect keeps cwd and foreground processes instead
+    # of opening a fresh shell.
+    try:
+        await service.fire_node_connected(record.id, conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[nodeserver] reattach host terminals for {} failed: {}", record.id, exc)
 
     # 4. Downstream pump + upstream loop until either ends.
     stop = asyncio.Event()

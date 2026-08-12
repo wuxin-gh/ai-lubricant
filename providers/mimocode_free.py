@@ -50,7 +50,7 @@ def default_mimocode_free_config() -> dict:
         "models_path": "",
         "supports_stream": True,
         "auto_update_models": False,
-        "timeout": 600,
+        "timeout": 120,
         "client_preset": "none",
         "rate_limit": {
             "rpm_per_account": 0,

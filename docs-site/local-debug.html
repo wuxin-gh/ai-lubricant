@@ -17,14 +17,14 @@
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
 <header class="hero"><h1>本地调试与启动</h1><p class="desc">从零在开发机上启动数据服务、节点控制服务和 Web 前端，并学会用日志与接口探针定位问题。</p></header>
 
-<div class="toc"><strong>本页目录</strong><a href="#prereq">环境准备</a><a href="#db">启动 PostgreSQL/Redis</a><a href="#init">初始化数据库</a><a href="#backend">启动数据服务</a><a href="#node">启动节点控制服务</a><a href="#frontend">启动 Web 前端</a><a href="#probe">接口探针</a><a href="#logs">日志</a><a href="#troubleshoot">故障排查</a></div>
+<div class="toc"><strong>本页目录</strong><a href="#prereq">环境准备</a><a href="#db">启动 PostgreSQL/Redis</a><a href="#init">初始化数据库</a><a href="#backend">启动数据服务</a><a href="#node">启动节点控制服务</a><a href="#frontend">启动 Web 前端</a><a href="#mobile">移动端本地调试</a><a href="#probe">接口探针</a><a href="#logs">日志</a><a href="#troubleshoot">故障排查</a></div>
 
 <h2 id="prereq">1. 环境准备</h2>
 <ul>
@@ -89,7 +89,7 @@ uvicorn main:app --host 127.0.0.1 --port 8001</code></pre>
 <div class="warn"><strong>控制面切换铁律</strong>先停旧控制进程再启新进程，绝不让两个 Registry 对同一批节点下发命令。本地调试多次重启无妨，但不要在两台机器上同时运行控制服务管理同一节点集。</div>
 
 <h2 id="frontend">6. 启动 Web 前端</h2>
-<pre><code>cd web/user-frontend
+<pre><code>cd user-frontend
 npm install
 
 # 离线/私有化版（默认首页跳到登录），开发端口 11180
@@ -101,7 +101,33 @@ npm run dev:offline
 <div class="note"><strong>/admin 双用途</strong>Vite 对 <code>/admin</code> 做了按 Accept 头分流：浏览器 HTML 导航回到 SPA 的 index.html，XHR/fetch 才转发后端。调试管理页面登录时若只见 HTML 不见接口响应，先确认数据服务是否在 TARGET 上运行。</div>
 <p>管理端在 <code>http://localhost:11180/manager</code>，用户门户在 <code>http://localhost:11180/console</code>。</p>
 
-<h2 id="probe">7. 接口探针</h2>
+<h2 id="mobile">7. 移动端本地调试</h2>
+<p>移动端位于 <code>mobile/</code>，使用 Expo Router + React Native。它通过 Cookie 会话或 Basic Auth 访问同一套数据服务接口；本地调试时通常先按上文启动数据服务（8001），再让 App 指向该后端。</p>
+<pre><code>cd mobile
+npm install
+
+# 启动 Metro / Expo 开发服务
+npm start
+
+# 真机或模拟器调试
+npm run android
+npm run ios</code></pre>
+<p>启动后在登录页填写后端地址（例如 <code>http://127.0.0.1:8001</code> 或局域网 IP）。Android 模拟器访问宿主机后端时，部分环境需要用 <code>http://10.0.2.2:8001</code> 代替 <code>127.0.0.1</code>。</p>
+
+<h3>本地校验</h3>
+<pre><code>cd mobile
+
+# TypeScript 类型检查（当前仓库必须通过）
+npx tsc --noEmit
+
+# ESLint（expo 配置）
+npx eslint . --no-cache
+
+# Jest（当前 mobile/ 下暂无 *.test.ts(x) 用例，命令可用但通常没有测试可跑）
+npm test -- --runInBand --silent</code></pre>
+<div class="note"><strong>当前校验基线</strong>移动端改动至少应通过 <code>npx tsc --noEmit</code>。仓库目前未在 <code>mobile/</code> 内置 Jest 用例，因此“测试通过”主要依赖类型检查、ESLint 和真机/模拟器手测。</div>
+
+<h2 id="probe">8. 接口探针</h2>
 <h3>数据服务</h3>
 <pre><code># 存活
 curl -s http://127.0.0.1:8001/ | head -20
@@ -120,7 +146,7 @@ curl -s http://127.0.0.1:11180/v1/models | head -c 200; echo
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:11180/manager</code></pre>
 <div class="ok"><strong>期望结果</strong><code>GET /</code> 返回 HTML 首页；<code>GET /v1/models</code> 返回包含 <code>data</code> 的 JSON；<code>/mcp/health</code> 返回 <code>{"ok": true, ...}</code>；<code>/manager</code> 返回 200（SPA 页面）。</div>
 
-<h2 id="logs">8. 日志</h2>
+<h2 id="logs">9. 日志</h2>
 <ul>
   <li>数据服务文件日志：项目根 <code>logs/model-api-YYYY-MM-DD.log</code>，按天轮转、保留 30 天并压缩。首次启动时自动创建。</li>
   <li>标准输出：启动时 loguru 也会输出到控制台。</li>
@@ -133,7 +159,7 @@ tail -f logs/model-api-$(date +%F).log
 # 只看最近错误
 grep -iE 'error|traceback|exception' logs/model-api-$(date +%F).log | tail -30</code></pre>
 
-<h2 id="troubleshoot">9. 常见故障排查</h2>
+<h2 id="troubleshoot">10. 常见故障排查</h2>
 <div class="table-wrap"><table><thead><tr><th>现象</th><th>原因</th><th>排查/解决</th></tr></thead><tbody>
 <tr><td>启动即失败，提示连接 PostgreSQL 失败</td><td>host/port/凭据错误或服务未启动</td><td>核对 env.ini 或环境变量；确认 Compose 依赖已 up；从应用容器或宿主机测试端口连通。</td></tr>
 <tr><td>启动失败，提示 Redis ping 失败</td><td>Redis 未启动/地址错误/前缀错误</td><td><code>redis-cli ping</code> 验证；检查 prefix_key、db 和 max_connections。</td></tr>

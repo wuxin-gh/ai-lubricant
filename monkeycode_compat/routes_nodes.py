@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .node_client import NodeServerUnavailable, RPCError
 from .deps import client_meta, get_current_team_id, get_current_user
@@ -31,6 +31,9 @@ from .nodes_service import (
     resolve_node_binary,
 )
 from .team_users_service import team_users_service
+from . import shell_approval_service
+from .node_client.tools import PRESET_APPROVAL_CATALOG
+from .routes_shell_approval import _normalize_shell, _validate_command_key
 
 
 async def _group_team_id(group_id: str) -> str | None:
@@ -72,6 +75,12 @@ class BindNodeReq(BaseModel):
 class CreateExecutionNodeReq(BaseModel):
     startup_method: str = "docker"
     node_name: str | None = None
+    image: str | None = None
+
+
+class PutNodeShellApprovalReq(BaseModel):
+    shell_flavor: str = Field(..., description="posix / powershell / cmd / unknown")
+    note: str | None = None
 
 
 # ── auth ──────────────────────────────────────────────────────────────────
@@ -115,6 +124,43 @@ _RPC_CODE_STATUS = {
 def _raise_domain(exc: NodesServiceError) -> None:
     status = _REASON_STATUS.get(exc.reason, 400)
     raise HTTPException(status_code=status, detail=str(exc))
+
+
+async def _require_execution_node(node_id: str) -> dict:
+    row = await _guard(nodes_service.get_node_if_exists(node_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail="节点不存在")
+    role = str(row.get("role") or "").strip()
+    is_passive = bool(row.get("is_passive"))
+    if role != "execution" or is_passive:
+        raise HTTPException(status_code=422, detail="仅执行节点支持授权配置")
+    return row
+
+
+async def _audit_node_shell_approval(
+    request: Request,
+    user: User,
+    operation: str,
+    node_id: str,
+    request_payload: dict,
+    response_payload: dict | None,
+) -> None:
+    """配置治理是 best-effort：审计失败不能让一次已完成的配置变更报错。"""
+    try:
+        from .deps import resolve_team_id
+
+        ip, ua = client_meta(request)
+        await team_users_service.record_audit(
+            await resolve_team_id(str(user.id)),
+            str(user.id),
+            operation,
+            request={"node_id": node_id, **request_payload},
+            response=response_payload,
+            source_ip=ip,
+            user_agent=ua,
+        )
+    except Exception:  # noqa: BLE001
+        return
 
 
 async def _guard(coro):
@@ -202,6 +248,95 @@ async def admin_revoke_node(node_id: str, _: User = Depends(_require_admin)) -> 
     return await _guard(nodes_service.revoke_node(node_id))
 
 
+@admin_router.get("/nodes/{node_id}/shell-approval/catalog")
+async def admin_node_shell_approval_catalog(
+    node_id: str, _: User = Depends(_require_admin)
+) -> dict:
+    node = await _require_execution_node(node_id)
+    grouped = {flavor: [] for flavor in ("posix", "powershell", "cmd", "unknown")}
+    for item in PRESET_APPROVAL_CATALOG:
+        grouped.setdefault(item["shell"], []).append(item)
+    return {
+        "node_id": node_id,
+        "actual_shell_flavor": shell_approval_service.infer_node_shell_flavor(node),
+        "catalog": grouped,
+    }
+
+
+@admin_router.get("/nodes/{node_id}/shell-approval")
+async def admin_list_node_shell_approval(
+    node_id: str, _: User = Depends(_require_admin)
+) -> dict:
+    node = await _require_execution_node(node_id)
+    return {
+        "node_id": node_id,
+        "actual_shell_flavor": shell_approval_service.infer_node_shell_flavor(node),
+        "policies": await shell_approval_service.list_node_policy(node_id),
+    }
+
+
+@admin_router.put("/nodes/{node_id}/shell-approval/{command_key}")
+async def admin_put_node_shell_approval(
+    node_id: str,
+    command_key: str,
+    body: PutNodeShellApprovalReq,
+    request: Request,
+    user: User = Depends(_require_admin),
+) -> dict:
+    await _require_execution_node(node_id)
+    shell = _normalize_shell(body.shell_flavor)
+    if len(body.note or "") > 255:
+        raise HTTPException(status_code=422, detail="note 过长")
+    note = (body.note or "").strip() or None
+    key = _validate_command_key(command_key, shell)
+    result = await shell_approval_service.upsert_node_policy(node_id, key, shell, note)
+    await _audit_node_shell_approval(
+        request, user, "node.shell_approval.upsert", node_id,
+        {"command_key": key, "shell_flavor": shell, "note": note}, result,
+    )
+    return result
+
+
+@admin_router.delete("/nodes/{node_id}/shell-approval/{command_key}")
+async def admin_delete_node_shell_approval(
+    node_id: str,
+    command_key: str,
+    shell_flavor: str,
+    request: Request,
+    user: User = Depends(_require_admin),
+) -> dict:
+    await _require_execution_node(node_id)
+    shell = _normalize_shell(shell_flavor)
+    key = (command_key or "").strip().lower()
+    if not key:
+        raise HTTPException(status_code=422, detail="command_key 不能为空")
+    deleted = await shell_approval_service.delete_node_policy(node_id, key, shell)
+    result = {"deleted": deleted}
+    await _audit_node_shell_approval(
+        request, user, "node.shell_approval.delete", node_id,
+        {"command_key": key, "shell_flavor": shell}, result,
+    )
+    return result
+
+
+@admin_router.delete("/nodes/{node_id}/shell-approval")
+async def admin_clear_node_shell_approval(
+    node_id: str,
+    request: Request,
+    shell_flavor: str | None = None,
+    user: User = Depends(_require_admin),
+) -> dict:
+    await _require_execution_node(node_id)
+    shell = _normalize_shell(shell_flavor) if shell_flavor is not None else None
+    deleted = await shell_approval_service.clear_node_policy(node_id, shell)
+    result = {"deleted": deleted}
+    await _audit_node_shell_approval(
+        request, user, "node.shell_approval.clear", node_id,
+        {"shell_flavor": shell}, result,
+    )
+    return result
+
+
 @admin_router.delete("/nodes/{node_id}")
 async def admin_delete_node(node_id: str, _: User = Depends(_require_admin)) -> dict:
     """Hard-delete a node record (any status) so it disappears from listings.
@@ -219,7 +354,43 @@ async def admin_revoke_onboard_node(node_id: str, _: User = Depends(_require_adm
     return await _guard(nodes_service.revoke_onboard_node(node_id))
 
 
-class MoveNodeReq(BaseModel):
+class PublicIPLookupConfigReq(BaseModel):
+    ipv4_urls: list[str] = Field(default_factory=list)
+    ipv6_urls: list[str] = Field(default_factory=list)
+
+
+@admin_router.get("/nodes/public-ip-lookup-config")
+async def admin_get_public_ip_lookup_config(_: User = Depends(_require_admin)) -> dict:
+    """读取所有真实节点共享的公网 IP 探测地址列表。"""
+    return await _guard(nodes_service.get_public_ip_lookup_config())
+
+
+@admin_router.put("/nodes/public-ip-lookup-config")
+async def admin_update_public_ip_lookup_config(
+    body: PublicIPLookupConfigReq, _: User = Depends(_require_admin)
+) -> dict:
+    """更新全局 IPv4/IPv6 探测地址并实时下发到在线节点。"""
+    return await _guard(
+        nodes_service.update_public_ip_lookup_config(body.ipv4_urls, body.ipv6_urls)
+    )
+
+
+@admin_router.get("/global-config/node-global")
+async def admin_get_node_global_config(_: User = Depends(_require_admin)) -> dict:
+    """读取节点全局公网 IP 探测配置。"""
+    return await _guard(nodes_service.get_public_ip_lookup_config())
+
+
+@admin_router.put("/global-config/node-global")
+async def admin_update_node_global_config(
+    body: PublicIPLookupConfigReq, _: User = Depends(_require_admin)
+) -> dict:
+    """更新节点全局公网 IP 探测配置并实时下发。"""
+    return await _guard(
+        nodes_service.update_public_ip_lookup_config(body.ipv4_urls, body.ipv6_urls)
+    )
+
+
     manager_node_id: str
 
 
@@ -279,14 +450,59 @@ async def admin_latest_node_version(_: User = Depends(_require_admin)) -> dict:
 async def admin_self_upgrade_node(
     node_id: str, request: Request, _: User = Depends(_require_admin)
 ) -> dict:
-    """下发自升级：节点下载对应平台最新二进制、校验、原子替换并重启。
+    """下发自升级。
 
-    仅对在线的 standalone/systemd 节点有效；docker 部署会由节点侧回报明确错误。
-
-    下载地址由控制服务自身的 ``node_server_public_url`` 决定（节点要能直连控制
-    服务），数据服务不再改写控制面的 server_url —— 那是另一个进程的内存状态。
+    - 不带 body：节点从服务端托管镜像下载（兼容旧路径）。
+    - 带 ``{version_id, proxy_config_id}``：服务端从消费侧市场解析 GitHub 直链、
+      校验和与代理，节点直接从 GitHub 下载；下发前服务端先探测可达性，
+      失败则返回明确错误让管理员换代理。
     """
-    return await _guard(nodes_service.self_upgrade_node(node_id))
+    body = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.self_upgrade_node(
+            node_id,
+            version_id=str(body.get("version_id") or ""),
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
+@admin_router.post("/nodes/{node_id}/runtime-upgrade")
+async def admin_runtime_upgrade_node(
+    node_id: str, request: Request, _: User = Depends(_require_admin)
+) -> dict:
+    """下载并激活该节点的 JavaScript runtime；Go 节点无需重启。
+
+    与 self-upgrade 同样支持 ``{version_id, proxy_config_id}`` 直链 + 代理下发。
+    """
+    body = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.runtime_upgrade_node(
+            node_id,
+            version_id=str(body.get("version_id") or ""),
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
+@admin_router.get("/nodes/upgrade-defaults")
+async def admin_node_upgrade_defaults(_: User = Depends(_require_admin)) -> dict:
+    """返回上次升级用的代理 id，供下次弹窗预选。"""
+    from node_upgrade_targets import get_last_proxy_id
+
+    return {"last_proxy_id": await get_last_proxy_id()}
 
 
 # ── admin: node agent binaries (served by model-api, not agent-compose) ────
@@ -413,6 +629,42 @@ async def team_unbind_group_node(
     return {"deleted": True}
 
 
+@team_router.post("/nodes/{node_id}/editors/{editor}/install")
+async def team_install_node_editor(
+    node_id: str, editor: str, user: User = Depends(get_current_user)
+) -> dict:
+    if editor not in {"claude", "codex", "gemini", "opencode"}:
+        raise HTTPException(status_code=400, detail="不支持该编辑器")
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.manage_editor(node_id, editor, "install"))
+
+
+@team_router.post("/nodes/{node_id}/tools/{tool}/install")
+async def team_install_node_tool(
+    node_id: str, tool: str, user: User = Depends(get_current_user)
+) -> dict:
+    if tool != "ocr":
+        raise HTTPException(status_code=400, detail="不支持该工具")
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    # npm availability is visible in the node labels; fail with a structured
+    # guide before dispatching an npm command that cannot work.
+    review_nodes = await nodes_service.list_my_nodes(str(user.id))
+    node = next(
+        (item for item in review_nodes.get("nodes", []) if item.get("node_id") == node_id),
+        None,
+    )
+    caps = (node or {}).get("capabilities") or {}
+    if not str(caps.get("npm_version") or "").strip():
+        guide = "docker" if (node or {}).get("startup_method") in {"docker", "docker-compose"} else "standalone"
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "missing_runtime", "missing": "npm", "guide": guide},
+        )
+    return await _guard(nodes_service.manage_editor(node_id, "ocr", "install"))
+
+
 @team_router.post("/groups/{group_id}/execution-nodes")
 async def team_create_execution_node(
     group_id: str,
@@ -421,7 +673,10 @@ async def team_create_execution_node(
 ) -> dict:
     return await _guard(
         nodes_service.create_group_execution_node(
-            team_id, group_id, startup_method=body.startup_method, node_name=body.node_name
+            team_id, group_id,
+            startup_method=body.startup_method,
+            node_name=body.node_name,
+            image=body.image,
         )
     )
 

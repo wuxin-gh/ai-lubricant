@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 from urllib.parse import urlparse, urlunparse
 
 import aiohttp
@@ -548,10 +548,15 @@ class ProxyManager:
             await inst.mark_closing()
         self._instances.clear()
 
-    def session(self, *, account_id: str = "", proxy_config_id: Optional[str] = None,
+    def session(self, *, account_id: str = "",
+                proxy_config_id: "str | Callable[[], str] | None" = None,
                 default_timeout: Optional[aiohttp.ClientTimeout] = None) -> "ProxyManagerSession":
         """返回一个 quack 得像 aiohttp.ClientSession 的 facade，绑定到指定账号 +
         代理配置。provider 的 _make_session 交出它，出站即统一收口到本管理器。
+
+        proxy_config_id 可传字符串（快照，向后兼容）或一个无参 callable（每次出站
+        实时求值）。Provider 长期缓存本 facade，账号换绑代理后，callable 形式能让
+        下一次请求立即按新 id 路由，无需任何入口手动清 provider._session。
 
         default_timeout：承载原 session 级默认超时——很多调用点 session.get(url) 不带
         timeout，靠的就是建 session 时设的默认值；facade 每请求独立，必须把它兜上，
@@ -601,19 +606,40 @@ class ProxyManagerSession:
       `proxy=self.proxy` 自动变惰性参数，调用点一行不用动。
     - 底层真实 aiohttp session 由 ProxyManager 的实例池持有/复用；facade 自身
       无连接，close()/__aexit__ 是 no-op（绝不能关掉池里的复用 session）。
+    - proxy_config_id 支持传 callable：provider 长期缓存本 facade，账号换绑代理后
+      下一次请求实时读新值，无需任何入口手动清 provider._session（详见 _resolve_proxy_config_id）。
     """
 
     def __init__(self, manager: "ProxyManager", *, account_id: str,
-                 proxy_config_id: Optional[str],
+                 proxy_config_id: "str | Callable[[], str] | None",
                  default_timeout: Optional[aiohttp.ClientTimeout] = None):
         self._manager = manager
         self._account_id = account_id
+        # 字符串：快照语义（向后兼容，测试/直连场景一行不用改）。
+        # callable：每次出站实时求值，是账号换绑代理立即生效的关键——provider.proxy_config_id
+        # 为账号运行态出站绑定的唯一真相，facade 每请求读它，热更新后下一请求即按新 id 路由。
         self._proxy_config_id = proxy_config_id
         # session 级默认超时：很多调用点 session.get(url) 不带 timeout，靠 _make_session
         # 建 session 时设的默认。facade 每请求独立，须把它补上，否则这些请求丢超时
         # （尤其 CustomProvider 的 total 上限）。调用点显式传 timeout 时以显式为准。
         self._default_timeout = default_timeout
         self.closed = False
+
+    def _resolve_proxy_config_id(self) -> str:
+        """解析本次出站应使用的 proxy_config_id。
+
+        callable 形式实时读账号当前绑定（provider.proxy_config_id）；解析失败/None
+        一律回退空串——空串 = 隐式直连，与 _current_config 的降级语义一致，绝不因
+        解析失败阻断出站。这与 RequestInstance.url_prefix 「每次出站实时读 owner」
+        是同一类问题的同一种解法。
+        """
+        pid = self._proxy_config_id
+        if callable(pid):
+            try:
+                return pid() or ""
+            except Exception:
+                return ""
+        return pid or ""
 
     def request(self, method: str, url: str, **kwargs) -> _OutboundRequestContext:
         kwargs.pop("proxy", None)  # 路由由配置决定，吞掉历史 proxy= 参数
@@ -626,7 +652,7 @@ class ProxyManagerSession:
                 url=str(url),
                 method=method_up,
                 account_id=self._account_id,
-                proxy_config_id=self._proxy_config_id,
+                proxy_config_id=self._resolve_proxy_config_id(),
                 **kwargs,
             )
 

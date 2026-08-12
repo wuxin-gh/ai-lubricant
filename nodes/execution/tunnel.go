@@ -141,8 +141,14 @@ func (m *sessionManager) resolveTunnelTarget(sessionID, service, path string) (s
 func (m *sessionManager) handleProxy(ctx context.Context, req *agentcomposev2.NodeProxyRequest, emit emitFunc) {
 	tunnelID := req.GetTunnelId()
 
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	// 超时策略：普通请求 5 分钟封顶；但长连接流（SSE，如节点托管 MCP 的
+	// mcp-proxy 端点）本就应该一直挂着，硬套 5 分钟会把它切断。所以先用可取消的
+	// ctx + 定时器兜底，一旦确认响应是流式就停掉定时器，改由上层 ctx（会话/连接）
+	// 决定生命周期。
+	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	deadline := time.AfterFunc(5*time.Minute, cancel)
+	defer deadline.Stop()
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, strings.ToUpper(strings.TrimSpace(req.GetMethod())), req.GetUrl(), bytes.NewReader(req.GetBody()))
 	if err != nil {
@@ -159,6 +165,10 @@ func (m *sessionManager) handleProxy(ctx context.Context, req *agentcomposev2.No
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if isStreamingResponse(resp) {
+		deadline.Stop()
+	}
 
 	headers := map[string]string{}
 	for k := range resp.Header {
@@ -213,6 +223,19 @@ func (m *sessionManager) handleProxy(ctx context.Context, req *agentcomposev2.No
 			return
 		}
 	}
+}
+
+// isStreamingResponse reports whether a proxied response is an open-ended stream
+// rather than a bounded body. SSE (text/event-stream) is the case that matters:
+// node-hosted stdio MCP is exposed through an mcp-proxy SSE endpoint, and such a
+// stream legitimately stays open for the life of the MCP session. A chunked
+// response with no content length is treated the same way.
+func isStreamingResponse(resp *http.Response) bool {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		return true
+	}
+	return resp.ContentLength < 0 && resp.Header.Get("Content-Length") == ""
 }
 
 // emitTunnelError sends a single terminal tunnel-response frame carrying an

@@ -43,6 +43,12 @@ var editorInstallSpecs = map[string]editorInstallSpec{
 	// codex / gemini have no self-updater: reinstall the latest npm package.
 	"codex":  {npmPackage: "@openai/codex"},
 	"gemini": {npmPackage: "@google/gemini-cli"},
+	// OpenCodeReview is not an editor (it has no provider/modes), but it ships
+	// as an npm global and installs the same way. Exposed through the same
+	// ManageEditor command so the Review config page can install it via npm
+	// without a second protocol path. ``normalizeEditor`` admits it even
+	// though it is not in SupportedEditors.
+	"ocr": {npmPackage: "@alibaba-group/open-code-review"},
 }
 
 // editorManageTimeout bounds one install/upgrade. A global npm install of these
@@ -58,13 +64,17 @@ func npmBinary() string {
 }
 
 // normalizeEditor maps an incoming editor name onto a supported key, reusing the
-// provider alias table so "claude-code"/"gemini-cli" also resolve.
+// provider alias table so "claude-code"/"gemini-cli" also resolve. “ocr“ is
+// admitted as an installable npm tool even though it is not an editor.
 func normalizeEditor(name string) (string, bool) {
 	key := normalizeProvider(name)
-	if _, ok := editorInstallSpecs[key]; !ok {
-		return "", false
+	if _, ok := editorInstallSpecs[key]; ok {
+		return key, true
 	}
-	return key, true
+	if key == "ocr" {
+		return "ocr", true
+	}
+	return "", false
 }
 
 // manageEditor installs or upgrades one editor CLI and returns the version
@@ -127,9 +137,12 @@ func editorCommand(editor string, spec editorInstallSpec, upgrade, installed boo
 	return npm, []string{"install", "-g", spec.npmPackage + "@latest"}, nil
 }
 
-// probeVersion re-reads the editor's version after a successful command. An
+// probeVersion re-reads the editor/tool's version after a successful command. An
 // empty result is not an error: the command succeeded, only the probe is unsure.
 func probeVersion(ctx context.Context, editor string) string {
+	if editor == "ocr" {
+		return agent.HostToolLabels(ctx)["ocr_version"]
+	}
 	return agent.EditorLabels(ctx)["editor_version_"+editor]
 }
 

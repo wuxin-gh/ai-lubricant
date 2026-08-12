@@ -79,6 +79,12 @@ class NodeServerSettings:
     node_default_session_memory: int
     host: str
     port: int
+    # Host-terminal lifecycle. A browser websocket is only an observer: closing
+    # the tab detaches it, it does NOT kill the node PTY. These bound how long a
+    # detached (no-browser) terminal survives, and how many terminals one node may
+    # keep alive across ALL entry points (admin / user) at once.
+    node_terminal_max_active_per_node: int
+    node_terminal_detached_ttl_seconds: float
 
 
 def load_settings() -> NodeServerSettings:
@@ -110,12 +116,18 @@ def load_settings() -> NodeServerSettings:
             "",
         ),
         node_server_public_url=_value("AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL", mc, "node_server_public_url", ""),
-        agent_compose_agent_image=_value("AGENT_COMPOSE_AGENT_IMAGE", mc, "agent_compose_agent_image", ""),
+        agent_compose_agent_image=_value("AGENT_COMPOSE_AGENT_IMAGE", mc, "agent_compose_agent_image", "ai-lubricant-node:local"),
         agent_compose_node_bin_dir=_value("AGENT_COMPOSE_NODE_BIN_DIR", mc, "agent_compose_node_bin_dir", ""),
         node_default_session_cpu=max(0.0, _floating("NODE_DEFAULT_SESSION_CPU", mc, "node_default_session_cpu", 1.0)),
         node_default_session_memory=max(0, _integer("NODE_DEFAULT_SESSION_MEMORY", mc, "node_default_session_memory", 1 << 30)),
         host=_value("NODE_CONTROL_HOST", mc, "node_control_host", "0.0.0.0"),
         port=_integer("NODE_CONTROL_PORT", mc, "node_control_port", 8003),
+        node_terminal_max_active_per_node=max(
+            1, _integer("NODE_TERMINAL_MAX_ACTIVE_PER_NODE", mc, "node_terminal_max_active_per_node", 10)
+        ),
+        node_terminal_detached_ttl_seconds=max(
+            60.0, _floating("NODE_TERMINAL_DETACHED_TTL_SECONDS", mc, "node_terminal_detached_ttl_seconds", 1800.0)
+        ),
     )
 
 

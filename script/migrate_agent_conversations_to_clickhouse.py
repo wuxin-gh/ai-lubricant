@@ -147,6 +147,7 @@ async def migrate(dry_run: bool) -> None:
                 d.get("status") or "done",
                 d.get("error"),
                 json.dumps(d["media"], ensure_ascii=False) if d.get("media") else "",
+                d.get("model") or "",
                 _parse_pg_dt(d.get("created_at")),
                 ver,
             ]

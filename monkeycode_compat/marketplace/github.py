@@ -1,0 +1,166 @@
+"""GitHub Contents API 客户端（市场写侧）。
+
+GitHub 仓库是市场数据的唯一真相源。本模块用服务端保存的 token 调 Contents API：
+读 index.json / items/*.json、带 sha 写文件、删除文件。token 只在服务端，
+前端与消费侧都不接触；错误统一走 GitClientError，异常信息里绝不含 token。
+
+布局与消费侧（user-frontend/src/api/marketplaceRaw.ts）约定一致：
+  modules/<module>/index.json
+  modules/<module>/items/<id>.json
+"""
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+from urllib.parse import quote
+
+import aiohttp
+
+from ..git_clients import GitClientError, _get_json, _put_json, _HTTP_TIMEOUT
+from .config import MarketplaceSettings
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ai-lubricant-marketplace",
+    }
+
+
+def _contents_url(settings: MarketplaceSettings, path: str) -> str:
+    owner = settings.github_owner
+    repo = settings.github_repo
+    return f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='/')}"
+
+
+def _decode_content(raw: str) -> str:
+    return base64.b64decode(raw.replace("\n", "")).decode("utf-8")
+
+
+def _encode_content(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+class MarketplaceGitHub:
+    """薄封装：读/写/删 GitHub 上的市场 JSON 文件。"""
+
+    def __init__(self, settings: MarketplaceSettings) -> None:
+        self._settings = settings
+
+    @property
+    def _ref(self) -> str:
+        return self._settings.github_branch or "main"
+
+    async def read_json(self, path: str) -> tuple[Any, str]:
+        """读文件，返回 ``(data, sha)``。404 抛 GitClientError（调用方决定是否当空）。"""
+        url = f"{_contents_url(self._settings, path)}?ref={quote(self._ref, safe='')}"
+        body, _ = await _get_json(url, headers=_headers(self._settings.github_token))
+        if not isinstance(body, dict) or body.get("type") != "file":
+            raise GitClientError(f"{path} 不是文件")
+        content = _decode_content(body.get("content") or "") if body.get("encoding") == "base64" else ""
+        return json.loads(content), str(body.get("sha") or "")
+
+    async def read_json_or_none(self, path: str) -> tuple[Any, str] | None:
+        """读文件；文件不存在（404）返回 None，其余错误照抛。"""
+        try:
+            return await self.read_json(path)
+        except GitClientError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+
+    async def write_json(self, path: str, data: Any, message: str) -> None:
+        """带 sha 创建/更新文件。若已存在先取 sha 再 PUT。"""
+        sha = ""
+        existing = await self.read_json_or_none(path)
+        if existing is not None:
+            sha = existing[1]
+        payload: dict[str, Any] = {
+            "message": message,
+            "branch": self._ref,
+            "content": _encode_content(json.dumps(data, ensure_ascii=False, indent=2) + "\n"),
+        }
+        if sha:
+            payload["sha"] = sha
+        await _put_json(
+            _contents_url(self._settings, path),
+            headers=_headers(self._settings.github_token),
+            json_body=payload,
+        )
+
+    async def get_or_create_release(self, tag: str, name: str, body: str, *, prerelease: bool = False, draft: bool = False) -> dict:
+        headers = _headers(self._settings.github_token)
+        api = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}"
+        try:
+            release, _ = await _get_json(f"{api}/releases/tags/{quote(tag, safe='')}", headers=headers)
+            if isinstance(release, dict):
+                return release
+        except GitClientError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+        timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+        payload = {"tag_name": tag, "target_commitish": self._ref, "name": name, "body": body, "prerelease": prerelease, "draft": draft}
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{api}/releases", headers=headers, json=payload) as response:
+                text = await response.text()
+                if response.status >= 400:
+                    raise GitClientError(f"create release returned HTTP {response.status}: {text[:300]}")
+                return json.loads(text)
+
+    async def upload_release_asset(self, release: dict, name: str, data: bytes, content_type: str) -> dict:
+        headers = _headers(self._settings.github_token)
+        api = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}"
+        for asset in release.get("assets") or []:
+            if asset.get("name") == name and asset.get("id"):
+                await self.delete_release_asset(int(asset["id"]))
+        upload_url = str(release.get("upload_url") or "").split("{", 1)[0]
+        if not upload_url:
+            raise GitClientError("release upload_url missing")
+        timeout = aiohttp.ClientTimeout(total=max(_HTTP_TIMEOUT, 300))
+        upload_headers = {**headers, "Content-Type": content_type or "application/octet-stream", "Content-Length": str(len(data))}
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{upload_url}?name={quote(name, safe='')}", headers=upload_headers, data=data) as response:
+                text = await response.text()
+                if response.status >= 400:
+                    raise GitClientError(f"upload release asset returned HTTP {response.status}: {text[:300]}")
+                return json.loads(text)
+
+    async def delete_release_asset(self, asset_id: int) -> bool:
+        url = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}/releases/assets/{asset_id}"
+        timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.delete(url, headers=_headers(self._settings.github_token)) as response:
+                if response.status not in (204, 404):
+                    text = await response.text()
+                    raise GitClientError(f"delete release asset returned HTTP {response.status}: {text[:300]}")
+                return response.status == 204
+
+    async def delete_file(self, path: str, message: str) -> bool:
+        """删除文件；文件不存在返回 False，删除成功返回 True。
+
+        GitHub Contents API 的 DELETE 需要 JSON body（message/sha/branch），
+        因此在此就地用 aiohttp，而不走 git_clients._delete_json（那用的是 params）。
+        """
+        existing = await self.read_json_or_none(path)
+        if existing is None:
+            return False
+        sha = existing[1]
+        body = {"message": message, "branch": self._ref, "sha": sha}
+        timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+        url = _contents_url(self._settings, path)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.delete(
+                    url, headers=_headers(self._settings.github_token), json=body
+                ) as resp:
+                    if resp.status >= 400 and resp.status != 404:
+                        text = await resp.text()
+                        raise GitClientError(
+                            f"DELETE {path} returned HTTP {resp.status}: {text[:300]}"
+                        )
+                    return resp.status < 400
+        except aiohttp.ClientError as exc:
+            raise GitClientError(f"DELETE {path} failed: {exc}") from exc

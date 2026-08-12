@@ -13,6 +13,7 @@ import pytest
 from monkeycode_compat.project_service import (
     ISSUE_TRANSITIONS,
     IssueTransitionError,
+    _ASSIGN_PLANS,
     _initial_status,
     _normalize_issue_type,
     _normalize_pending_items,
@@ -40,6 +41,28 @@ def test_normalize_issue_type(raw, expected):
 def test_initial_status_is_always_unassigned():
     assert _initial_status("requirement") == "unassigned"
     assert _initial_status("bug") == "unassigned"
+
+
+def test_assign_task_intent_mappings():
+    assert _ASSIGN_PLANS["requirement"]["analysis"] == {
+        "task_role": "design",
+        "task_type": "design",
+        "sub_type": "generate_design",
+        "status": "designing",
+    }
+    assert _ASSIGN_PLANS["requirement"]["fix"]["task_role"] == "develop"
+    assert _ASSIGN_PLANS["requirement"]["fix"]["sub_type"] == "execute_task"
+    assert _ASSIGN_PLANS["bug"]["analysis"]["task_role"] == "diagnose"
+    assert _ASSIGN_PLANS["bug"]["analysis"]["sub_type"] == "diagnose_bug"
+    assert _ASSIGN_PLANS["bug"]["fix"]["task_role"] == "fix"
+    assert _ASSIGN_PLANS["bug"]["fix"]["sub_type"] == "fix_bug"
+
+
+def test_unassigned_issue_can_start_analysis_or_fix():
+    _validate_transition("requirement", "unassigned", "designing")
+    _validate_transition("requirement", "unassigned", "developing")
+    _validate_transition("bug", "unassigned", "diagnosing")
+    _validate_transition("bug", "unassigned", "fixing")
 
 
 # ---- requirement flow -----------------------------------------------------

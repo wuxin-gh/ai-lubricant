@@ -10,17 +10,21 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// archivePath is the reserved file-service route that streams a gzipped tar of
-// the session workspace. The server pulls it through the reverse-proxy tunnel to
-// collect artifacts back (CollectSessionArtifacts). A "path" query scopes the
-// archive to a subdirectory of the workspace (empty = whole tree).
-const archivePath = "/__archive__"
+// Reserved file-service routes. These preserve the historical Task control
+// contract while using the canonical Task -> node-session tunnel.
+const (
+	archivePath    = "/__archive__"
+	gitChangesPath = "/__git_changes__"
+	gitDiffPath    = "/__git_diff__"
+)
 
 // fileService is a per-session HTTP endpoint that browses, downloads, and
 // uploads files under the session's working directory. It is the node-local
@@ -77,7 +81,16 @@ func (fs *fileService) stop() {
 // resolve maps a request path to an absolute path under root, rejecting any
 // path that escapes the root (path traversal guard).
 func (fs *fileService) resolve(reqPath string) (string, error) {
-	clean := filepath.Clean("/" + strings.TrimPrefix(reqPath, "/"))
+	// Reject traversal syntax before cleaning. filepath.Clean("/../x") becomes
+	// "/x", which would otherwise hide the escape attempt and resolve it inside
+	// the workspace instead of rejecting the caller-controlled path.
+	normalized := strings.ReplaceAll(reqPath, "\\", "/")
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == ".." {
+			return "", fmt.Errorf("path %q escapes the session workspace", reqPath)
+		}
+	}
+	clean := filepath.Clean("/" + strings.TrimPrefix(normalized, "/"))
 	abs := filepath.Join(fs.root, filepath.FromSlash(clean))
 	rel, err := filepath.Rel(fs.root, abs)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -87,13 +100,29 @@ func (fs *fileService) resolve(reqPath string) (string, error) {
 }
 
 func (fs *fileService) handle(w http.ResponseWriter, r *http.Request) {
-	// Reserved archive route: stream the workspace (or a subdir) as tar.gz.
-	if r.URL.Path == archivePath {
+	// Reserved workspace operations. They never accept a caller-controlled cwd;
+	// every git command is pinned to fs.root and file paths pass resolve().
+	switch r.URL.Path {
+	case archivePath:
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		fs.handleArchive(w, r)
+		return
+	case gitChangesPath:
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		fs.handleGitChanges(w, r)
+		return
+	case gitDiffPath:
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		fs.handleGitDiff(w, r)
 		return
 	}
 	abs, err := fs.resolve(r.URL.Path)
@@ -189,6 +218,156 @@ func (fs *fileService) handleDelete(w http.ResponseWriter, abs string) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type repoFileChange struct {
+	Path      string `json:"path"`
+	Status    string `json:"status,omitempty"`
+	Additions int    `json:"additions,omitempty"`
+	Deletions int    `json:"deletions,omitempty"`
+	OldPath   string `json:"old_path,omitempty"`
+}
+
+type repoFileChangesResponse struct {
+	Changes    []repoFileChange `json:"changes"`
+	Branch     string           `json:"branch,omitempty"`
+	CommitHash string           `json:"commit_hash,omitempty"`
+	Success    bool             `json:"success"`
+	Error      string           `json:"error,omitempty"`
+}
+
+type repoFileDiffResponse struct {
+	Path    string `json:"path,omitempty"`
+	Diff    string `json:"diff,omitempty"`
+	Success bool   `json:"success"`
+	Error   string `json:"error,omitempty"`
+}
+
+func (fs *fileService) git(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = fs.root
+	return cmd.CombinedOutput()
+}
+
+func (fs *fileService) handleGitChanges(w http.ResponseWriter, _ *http.Request) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	statusOut, err := fs.git(ctx, "status", "--porcelain=v1", "--untracked-files=all")
+	if err != nil {
+		writeJSON(w, http.StatusConflict, repoFileChangesResponse{Success: false, Error: strings.TrimSpace(string(statusOut))})
+		return
+	}
+	stats := fs.gitNumstat(ctx)
+	changes := make([]repoFileChange, 0)
+	for _, raw := range strings.Split(strings.TrimRight(string(statusOut), "\r\n"), "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if len(line) < 3 {
+			continue
+		}
+		status := strings.TrimSpace(line[:2])
+		if status == "" {
+			continue
+		}
+		pathPart := strings.TrimSpace(line[3:])
+		path := pathPart
+		oldPath := ""
+		if arrow := strings.Index(pathPart, " -> "); arrow >= 0 {
+			oldPath = strings.Trim(pathPart[:arrow], `"`)
+			path = strings.Trim(pathPart[arrow+4:], `"`)
+		}
+		path = strings.Trim(path, `"`)
+		additions, deletions := 0, 0
+		if pair, ok := stats[path]; ok {
+			additions, deletions = pair[0], pair[1]
+		}
+		changes = append(changes, repoFileChange{
+			Path: filepath.ToSlash(path), Status: status,
+			Additions: additions, Deletions: deletions,
+			OldPath: filepath.ToSlash(oldPath),
+		})
+	}
+	branch := strings.TrimSpace(string(mustGit(fs, ctx, "rev-parse", "--abbrev-ref", "HEAD")))
+	commit := strings.TrimSpace(string(mustGit(fs, ctx, "rev-parse", "--verify", "HEAD")))
+	writeJSON(w, http.StatusOK, repoFileChangesResponse{
+		Changes: changes, Branch: branch, CommitHash: commit, Success: true,
+	})
+}
+
+func (fs *fileService) gitNumstat(ctx context.Context) map[string][2]int {
+	out, err := fs.git(ctx, "diff", "--numstat", "HEAD", "--")
+	if err != nil {
+		return map[string][2]int{}
+	}
+	stats := make(map[string][2]int)
+	for _, raw := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.SplitN(strings.TrimSuffix(raw, "\r"), "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		additions, _ := strconv.Atoi(parts[0]) // binary '-' intentionally becomes 0
+		deletions, _ := strconv.Atoi(parts[1])
+		stats[filepath.ToSlash(parts[2])] = [2]int{additions, deletions}
+	}
+	return stats
+}
+
+func mustGit(fs *fileService, ctx context.Context, args ...string) []byte {
+	out, _ := fs.git(ctx, args...)
+	return out
+}
+
+func (fs *fileService) handleGitDiff(w http.ResponseWriter, r *http.Request) {
+	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if reqPath == "" {
+		writeJSON(w, http.StatusBadRequest, repoFileDiffResponse{Success: false, Error: "path is required"})
+		return
+	}
+	abs, err := fs.resolve(reqPath)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, repoFileDiffResponse{Success: false, Error: err.Error()})
+		return
+	}
+	rel, err := filepath.Rel(fs.root, abs)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, repoFileDiffResponse{Success: false, Error: err.Error()})
+		return
+	}
+	rel = filepath.ToSlash(rel)
+	contextLines := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("context_lines")); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil {
+			if parsed < 0 {
+				parsed = 0
+			}
+			if parsed > 100 {
+				parsed = 100
+			}
+			contextLines = parsed
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := fs.git(ctx, "diff", "--no-ext-diff", fmt.Sprintf("--unified=%d", contextLines), "HEAD", "--", rel)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, repoFileDiffResponse{Path: rel, Success: false, Error: strings.TrimSpace(string(out))})
+		return
+	}
+	if len(out) == 0 {
+		// git diff omits untracked files. Preserve the historical viewer contract
+		// by generating a normal no-index unified diff for an untracked path.
+		if _, statErr := os.Stat(abs); statErr == nil {
+			if tracked, _ := fs.git(ctx, "ls-files", "--error-unmatch", "--", rel); len(tracked) == 0 {
+				out, _ = fs.git(ctx, "diff", "--no-index", "--no-ext-diff", fmt.Sprintf("--unified=%d", contextLines), "--", os.DevNull, rel)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, repoFileDiffResponse{Path: rel, Diff: string(out), Success: true})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
 }
 
 // handleArchive streams the workspace (or the subdir named by ?path=) as a

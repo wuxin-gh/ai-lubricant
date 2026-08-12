@@ -111,6 +111,11 @@ def _is_builtin(service: dict) -> bool:
     return bool(service.get("builtin")) or service.get("kind") == "builtin"
 
 
+# 就绪门的黑名单：这些状态说明服务正在装或装失败了，不该给 agent。
+# 'created' 不在其中——存量服务的 DB 默认值是 created，挡它会让现有可用服务消失。
+_INSTALL_NOT_READY_STATES = frozenset({"configuring", "starting", "testing", "error"})
+
+
 async def resolve_effective_services(agent_mcp_servers: list[dict] | None) -> list[dict]:
     """解析 agent 的有效 MCP 服务集。
 
@@ -164,11 +169,39 @@ async def resolve_effective_services(agent_mcp_servers: list[dict] | None) -> li
     for svc in enabled_services:
         pref = _agent_preference(svc)
         if _is_builtin(svc):
+            # 市场管理包含 GitHub 写能力，绝不随内置服务默认注入；只有 Agent
+            # 配置中显式启用才可见。其他历史内置保持默认挂载兼容性。
+            if svc.get("name") == "marketplace-status":
+                if pref is True:
+                    effective.append(svc)
+                continue
             if pref is False:
                 continue  # 用户对该 agent 显式停用了内置服务
             effective.append(svc)
         else:
             if pref is True:
+                # 就绪门：挡住「明确处于安装中或安装失败」的全局服务，避免 agent 拿到装了
+                # 一半的 MCP 在 registry.call_tool 抛 KeyError("plugin not loaded")。
+                #
+                # 注意是黑名单而非白名单：存量服务（本功能上线前建的）没有 install_state，
+                # DB 默认 'created'，若要求必须等于 ready 会让现有可用服务突然对 agent 消失。
+                # session 形态不经服务端 registry（编辑器 CLI 自己在节点拉起），不受此门约束。
+                scope = svc.get("deploy_scope") or "server"
+                state = svc.get("install_state")
+                if scope != "session" and state in _INSTALL_NOT_READY_STATES:
+                    logger.info(
+                        "[mcp] service %s install_state=%s, not ready for agent",
+                        svc.get("name"), state,
+                    )
+                    continue
+                # node_hosted（形态 C）多一道门：进程在节点上，节点掉线后 install_state
+                # 可能还停在 ready，但隧道已经不通。host_status 是那个真相源。
+                if scope == "node_hosted" and svc.get("host_status") == "dead":
+                    logger.info(
+                        "[mcp] node-hosted service %s host is dead, not ready for agent",
+                        svc.get("name"),
+                    )
+                    continue
                 effective.append(svc)
     return effective
 

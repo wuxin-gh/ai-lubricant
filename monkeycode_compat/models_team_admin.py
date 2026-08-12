@@ -142,3 +142,48 @@ class GroupNode(Model):
         table = "mc_group_nodes"
         unique_together = (("group_id", "node_id"),)
         indexes = (("group_id",), ("node_id",))
+
+
+class NodeShellApprovalPolicy(Model):
+    """Administrator-managed auto-allow list scoped to one execution node.
+
+    The command classifier still rejects dangerous shell structures regardless
+    of these rows. ``node_id`` deliberately is not a database foreign key: the
+    node ledger belongs to the control plane and hard deletion cleans policies
+    explicitly.
+    """
+
+    id = fields.UUIDField(pk=True)
+    node_id = fields.CharField(max_length=128)
+    command_key = fields.CharField(max_length=64)
+    shell_flavor = fields.CharField(max_length=16)
+    note = fields.CharField(max_length=255, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_node_shell_approval_policies"
+        unique_together = (("node_id", "command_key", "shell_flavor"),)
+        indexes = (("node_id",), ("node_id", "shell_flavor"))
+
+
+class UserShellApprovalPolicy(Model):
+    """Legacy per-user auto-allow list for ``node_shell_exec`` command approval.
+
+    Legacy compatibility routes still manage these rows for one release, but
+    the Agent runtime no longer reads them. New persistent authorization is
+    stored in :class:`NodeShellApprovalPolicy` and shared by node.
+    """
+
+    id = fields.UUIDField(pk=True)
+    user_id = fields.UUIDField()
+    command_key = fields.CharField(max_length=64)
+    shell_flavor = fields.CharField(max_length=16, default="unknown")
+    note = fields.CharField(max_length=255, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_user_shell_approval_policies"
+        unique_together = (("user_id", "command_key", "shell_flavor"),)
+        indexes = (("user_id",),)

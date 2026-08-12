@@ -84,6 +84,74 @@ def test_backup_logs_primary_rejection_detail(monkeypatch):
     assert any("reservation_denied x2" in message and "group='opus'" in message for message in warnings)
 
 
+def test_retry_exhaustion_advances_to_backup_group(monkeypatch):
+    snapshot = type("Snapshot", (), {"generation": 9})()
+    attempted = []
+
+    async def resolve(cls, model, snapshot=None):
+        groups = {
+            "primary": {"name": "primary", "backup_group": "backup"},
+            "backup": {"name": "backup", "backup_group": ""},
+        }
+        return groups.get(model)
+
+    async def response_model(cls, model, snapshot=None):
+        return "stable-public"
+
+    async def run_group(model, *args, **kwargs):
+        attempted.append(model)
+        if model == "primary":
+            raise main.ModelGroupExhaustedError(
+                status_code=429,
+                detail={"message": "服务端异常，请重试", "upstream_status": 404},
+            )
+        yield {"choices": [{"message": {"content": "backup ok"}}]}
+
+    monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
+    monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(response_model))
+    monkeypatch.setattr(main, "_chat_with_retry_for_model", run_group)
+
+    async def collect():
+        return [chunk async for chunk in main._chat_with_retry("primary", [], False)]
+
+    chunks = asyncio.run(collect())
+    assert attempted == ["primary", "backup"]
+    assert chunks == [{"choices": [{"message": {"content": "backup ok"}}]}]
+
+
+def test_explicit_client_error_does_not_advance_to_backup_group(monkeypatch):
+    snapshot = type("Snapshot", (), {"generation": 10})()
+    attempted = []
+
+    async def resolve(cls, model, snapshot=None):
+        groups = {
+            "primary": {"name": "primary", "backup_group": "backup"},
+            "backup": {"name": "backup", "backup_group": ""},
+        }
+        return groups.get(model)
+
+    async def run_group(model, *args, **kwargs):
+        attempted.append(model)
+        raise HTTPException(status_code=400, detail="bad client parameter")
+        yield
+
+    monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
+    monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(lambda cls, model, snapshot=None: _async_return("")))
+    monkeypatch.setattr(main, "_chat_with_retry_for_model", run_group)
+
+    async def collect():
+        with pytest.raises(HTTPException) as exc:
+            async for _ in main._chat_with_retry("primary", [], False):
+                pass
+        return exc.value
+
+    exc = asyncio.run(collect())
+    assert exc.status_code == 400
+    assert attempted == ["primary"]
+
+
 def _async_return(value):
     async def _coro():
         return value

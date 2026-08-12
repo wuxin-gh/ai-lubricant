@@ -1,4 +1,4 @@
-"""生成 Ai Lubricant 品牌图标（对齐 web/user-frontend/public/ai-lubricant.svg）。
+"""生成 Ai Lubricant 品牌图标（对齐 user-frontend/public/ai-lubricant.svg）。
 
 移动端不方便直接用 SVG 当 app 图标/启动图，这里用 Pillow 把同一套品牌图形
 （深绿圆角底 + 亮绿油滴 + 镂空 A）渲染成 Expo 需要的各尺寸 PNG。

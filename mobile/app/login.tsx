@@ -6,8 +6,9 @@
  * 「填域名 + 账号密码」即可登录。
  */
 import { StatusBar } from 'expo-status-bar';
+import { useRouter } from 'expo-router';
 import React, { useState } from 'react';
-import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Defs, LinearGradient as SvgLinearGradient, Rect, Stop } from 'react-native-svg';
 import { ApiError, DEFAULT_BASE_URL } from '@/api/client';
@@ -20,17 +21,26 @@ const norm = (u: string) => u.trim().replace(/\/+$/, '');
 
 export default function LoginScreen() {
   const t = useTheme();
-  const { login, savedEmail, savedPassword, baseUrl, updateBaseUrl } = useAuth();
+  const { login, savedEmail, savedPassword, baseUrl, updateBaseUrl, setMode, needsPortalChoice } = useAuth();
   const insets = useSafeAreaInsets();
+  const router = useRouter();
 
   const [server, setServer] = useState(baseUrl || DEFAULT_BASE_URL);
   const [email, setEmail] = useState(savedEmail);
   const [password, setPassword] = useState(savedPassword);
   const [showPwd, setShowPwd] = useState(false);
+  // 新安装默认不保存密码；已有 SecureStore 密码表示旧用户此前已选择/迁移保存。
+  const [rememberPassword, setRememberPassword] = useState(!!savedPassword);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState('');
   const [error, setError] = useState('');
   const [focused, setFocused] = useState<string | null>(null);
+  // 管理员登录后选门户：由 AuthContext.needsPortalChoice 驱动，选中后 setMode() 同时清掉该标记。
+
+  const pickMode = (m: 'user' | 'admin') => {
+    setMode(m);
+    router.replace((m === 'admin' ? '/management' : '/(tabs)/tasks') as never);
+  };
 
   // 视觉常量（与原设计一致，仅精简结构）
   const pageBg = '#F6F7F3';
@@ -70,8 +80,8 @@ export default function LoginScreen() {
     try {
       // 先切换后端地址，再用它登录（login 内部会用 targetBaseUrl 取验证码）
       if (target !== norm(baseUrl)) await updateBaseUrl(target);
-      await login(email, password, target);
-      // 导航交给根布局的鉴权守卫：清栈进入主界面
+      await login(email, password, target, rememberPassword);
+      // 普通用户由根布局清栈；管理员的 needsPortalChoice 会暂停导航并弹出门户选择。
     } catch (e) {
       setError(e instanceof ApiError ? e.message : (e as Error)?.message || '登录失败，请重试');
     } finally {
@@ -142,6 +152,11 @@ export default function LoginScreen() {
             </Pressable>
           </View>
 
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 2 }}>
+            <Text style={{ color: '#747B75', fontSize: 13, fontWeight: '600' }}>记住密码</Text>
+            <Switch value={rememberPassword} onValueChange={setRememberPassword} disabled={busy} trackColor={{ false: '#DCDDDA', true: heroGreen }} />
+          </View>
+
           {error ? <Text style={{ color: t.red, fontSize: 13 }}>{error}</Text> : null}
 
           <Pressable onPress={onSubmit} disabled={busy} style={({ pressed }) => [{ height: 54, backgroundColor: heroGreen2, borderRadius: 15, alignItems: 'center', justifyContent: 'center', marginTop: 4 }, primaryShadow, (busy || pressed) && { opacity: busy ? 0.55 : 0.86 }]}>
@@ -154,6 +169,45 @@ export default function LoginScreen() {
           </Pressable>
         </View>
       </ScrollView>
+
+      <Modal visible={needsPortalChoice} transparent animationType="fade" onRequestClose={() => undefined}>
+        <View style={styles.modeBackdrop}>
+          <View style={[styles.modeCard, { backgroundColor: sheetBg }]}>
+            <View style={styles.modeIcon}>
+              <Icons.sparkle size={25} color={heroGreen2} sw={2} />
+            </View>
+            <Text style={styles.modeTitle}>选择进入的门户</Text>
+            <Text style={styles.modeSubtitle}>此账号具有管理权限，之后可在“我的”中随时切换。</Text>
+            <Pressable onPress={() => pickMode('user')} style={({ pressed }) => [styles.modeChoice, { borderColor: fieldBorder, backgroundColor: fieldBg }, pressed && { opacity: 0.72 }]}>
+              <Icons.user size={21} color={inputText} sw={1.9} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modeChoiceTitle}>用户端</Text>
+                <Text style={styles.modeChoiceSub}>任务、项目、聊天与 Agent</Text>
+              </View>
+              <Icons.chevron size={17} color={iconIdle} sw={2} />
+            </Pressable>
+            <Pressable onPress={() => pickMode('admin')} style={({ pressed }) => [styles.modeChoice, { borderColor: heroGreen, backgroundColor: '#EFFAF3' }, pressed && { opacity: 0.72 }]}>
+              <Icons.crown size={21} color={heroGreen2} sw={1.9} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.modeChoiceTitle, { color: heroGreen2 }]}>管理端</Text>
+                <Text style={styles.modeChoiceSub}>平台配置、成员、渠道与日志</Text>
+              </View>
+              <Icons.chevron size={17} color={heroGreen2} sw={2} />
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
+
+const styles = StyleSheet.create({
+  modeBackdrop: { flex: 1, paddingHorizontal: 28, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,18,13,0.48)' },
+  modeCard: { width: '100%', borderRadius: 25, padding: 22, gap: 12 },
+  modeIcon: { width: 48, height: 48, borderRadius: 15, alignItems: 'center', justifyContent: 'center', backgroundColor: '#E5F7EB', marginBottom: 2 },
+  modeTitle: { color: '#17181A', fontSize: 20, fontWeight: '800' },
+  modeSubtitle: { color: '#747B75', fontSize: 13.5, lineHeight: 20, marginBottom: 4 },
+  modeChoice: { minHeight: 68, borderRadius: 16, borderWidth: 1.5, paddingHorizontal: 15, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  modeChoiceTitle: { color: '#262A27', fontSize: 15, fontWeight: '800' },
+  modeChoiceSub: { color: '#8A918A', fontSize: 12, marginTop: 3 },
+});

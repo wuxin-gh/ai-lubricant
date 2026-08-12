@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 场景方案：统一企业模型入口、AI 项目交付、自有节点执行、工具自动化与私有化治理。">
+  <meta name="description" content="Ai Lubricant 场景方案：统一模型入口、AI 项目交付、自有机器执行、工具自动化与私有化。个人、团队、组织同一套平台。">
   <title>场景方案 · Ai Lubricant</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -18,14 +18,14 @@
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>场景方案</h1><p class="desc">将六层能力组合为可落地的生产方案，每个方案明确问题、路径、部署前提与责任边界。</p></header>
+<header class="hero"><h1>场景方案</h1><p class="desc">同一套平台适用于个人、团队和组织。下面每个方案都说明：你原本要自己准备什么、平台替你准备了什么、怎么用、以及边界。</p></header>
 
-<h2 id="gateway">统一企业模型入口</h2>
+<h2 id="gateway">一个稳定的模型入口</h2>
 <div class="scenario">
 <h3>问题</h3>
 <dl>
@@ -64,12 +64,12 @@
 <dt>项目工作区</dt><dd>项目、任务、编辑器、文件、终端与 Git identity 在同一上下文中协作；Agent 不是孤立对话，而是项目持续工作的一部分。</dd>
 <dt>Agent 与工具</dt><dd>Agent 加载项目提示词、技能、插件与 MCP，使用统一授权的模型 Token；工具调用结果回到同一任务流。</dd>
 <dt>远程执行</dt><dd>任务可派发到平台工作区或自有节点；终端、文件与工作区输出实时回传。</dd>
-<dt>状态与产物</dt><dd>任务状态、Agent 事件、终端输出与 Token 用量都记录在项目内，团队成员可查看进度和结果。</dd>
+<dt>状态与产物</dt><dd>任务状态、Agent 事件、终端输出与 Token 用量都记录在项目内，随时可以回看进度和结果。</dd>
 </dl>
 <h3>用户路径</h3>
 <dl>
-<dt>开发者</dt><dd>在 <code>/console/projects</code> 创建项目并关联仓库；在项目内创建任务并描述目标；Agent 在工作区中完成代码修改、测试运行并回传结果。</dd>
-<dt>团队</dt><dd>成员通过项目看到任务进度、执行日志和产物；移动端可跟踪任务状态与 Token 统计。</dd>
+<dt>自己用</dt><dd>在 <code>/console/projects</code> 创建项目并关联仓库；在项目内创建任务并描述目标；Agent 在工作区中完成代码修改、测试运行并回传结果。</dd>
+<dt>多人协作</dt><dd>如果不止一个人用，成员通过同一项目看到任务进度、执行日志和产物；移动端可跟踪任务状态与 Token 统计。</dd>
 </dl>
 <h3>业务结果</h3>
 <p>AI 不只回答问题，而是在明确项目和工作区中持续完成开发任务。</p>
@@ -134,34 +134,34 @@
 </div>
 <p><a href="users-admin.html#mcp">查看 MCP 管理手册 →</a></p>
 
-<h2 id="private">私有化 AI 开发平台</h2>
+<h2 id="private">放进自己的环境</h2>
 <div class="scenario">
 <h3>问题</h3>
 <dl>
-<dt>现状</dt><dd>公有云 AI 服务适合快速接入，但数据、执行环境与治理边界由供应商控制；企业需要数据不出域、执行可审计的方案。</dd>
+<dt>现状</dt><dd>公有云 AI 服务适合快速接入，但数据、执行环境与运维边界由供应商控制；很多人或场景需要数据不出域、执行可审计。</dd>
 <dt>挑战</dt><dd>自建平台需要把模型网关、Agent、工作区、节点、工具与治理能力全部组装；维护成本高且能力分散。</dd>
 </dl>
 <h3>Ai Lubricant 组合</h3>
 <dl>
-<dt>完整私有化部署</dt><dd>数据服务、前端、控制服务、PostgreSQL、Redis 与可选 ClickHouse 均可部署在客户自有环境；支持 Docker Compose 与源码/裸机部署。</dd>
-<dt>执行留在客户节点</dt><dd>execution 节点运行在客户自有机器与网络；终端、文件与 Agent 执行不经过平台中心，数据不离开客户控制范围。</dd>
-<dt>统一治理</dt><dd>API Key、权限、用户、节点、请求日志与 Token 用量在平台内统一管理；请求正文捕获、保留期与备份按企业合规要求配置。</dd>
-<dt>模型凭据客户自持</dt><dd>平台不绑定任何 Provider；模型 Token/凭据由企业管理，平台只负责路由与调度。</dd>
+<dt>完整可自托管部署</dt><dd>数据服务、前端、控制服务、PostgreSQL、Redis 与可选 ClickHouse 都能部署在你自己的环境；支持 Docker Compose 与源码/裸机部署。</dd>
+<dt>执行留在你的节点</dt><dd>execution 节点运行在你自己的机器与网络；终端、文件与 Agent 执行不经过平台中心，数据不离开你控制的范围。</dd>
+<dt>统一治理</dt><dd>API Key、权限、用户、节点、请求日志与 Token 用量在平台内统一管理；请求正文捕获、保留期与备份按你的需要配置。</dd>
+<dt>模型凭据你自己持有</dt><dd>平台不绑定任何 Provider；模型 Token 由你管理，平台只负责路由与调度。</dd>
 </dl>
 <h3>用户路径</h3>
 <dl>
 <dt>运维</dt><dd>按 <code>deploy.html</code> 部署数据服务、前端、控制服务与依赖；配置 <code>env.ini</code>，初始化数据库，启动服务并配置反向代理。</dd>
 <dt>管理员</dt><dd>首次访问 <code>/manager/login</code> 设置管理员密码；配置渠道、账号、模型路由、API Key 与节点。</dd>
-<dt>用户</dt><dd>通过 Web <code>/console</code> 或移动端使用项目、任务、Agent、终端与文件；私有化部署的体验与公有云一致。</dd>
+<dt>日常使用</dt><dd>通过 Web <code>/console</code> 或移动端用项目、任务、Agent、终端与文件；自托管的体验和在线版一致。</dd>
 </dl>
 <h3>业务结果</h3>
-<p>企业获得完整 AI 开发能力，同时数据、执行节点、模型凭据与运维边界由企业控制。</p>
+<p>你获得完整的 AI 开发能力，同时数据、执行节点、模型凭据与运维边界都在自己手里。</p>
 <h3>部署前提与责任边界</h3>
 <ul>
-<li>客户负责部署 PostgreSQL/Redis/反向代理，管理 TLS、备份、升级与 Secret。</li>
-<li>客户负责提供合法可用的模型 Token/凭据，管理其供应商额度与合规。</li>
-<li>使用自有节点时，客户负责安装节点、允许其主动出站、加固操作系统和网络。</li>
-<li>私有化不等于数据自动满足所有合规要求；日志、请求正文、备份与保留策略仍需客户按要求配置。</li>
+<li>你负责部署 PostgreSQL/Redis/反向代理，管理 TLS、备份、升级与 Secret。</li>
+<li>你负责提供合法可用的模型 Token/凭据，并遵守其供应商条款与额度。</li>
+<li>使用自有节点时，你负责安装节点、允许其主动出站、加固操作系统和网络。</li>
+<li>自托管不等于数据自动满足所有合规要求；日志、请求正文、备份与保留策略仍需按你的要求配置。</li>
 <li>生产环境必须启用 HTTPS、API Key 鉴权、最小权限与凭据轮换。</li>
 </ul>
 </div>

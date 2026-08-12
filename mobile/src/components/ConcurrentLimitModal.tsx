@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { listTasks, stopTask } from '@/api/client';
-import type { ProjectTask } from '@/api/types';
+import { stopTask } from '@/api/client';
+import { listUserTasks, type UserTaskSummary } from '@/api/task';
 import { Icons } from '@/components/Icons';
 import { Scrim } from '@/components/ui';
 import { taskDisplayName } from '@/utils/format';
@@ -15,15 +15,15 @@ import { useTheme } from '@/theme';
 export function ConcurrentLimitModal({ visible, onClose, onStopped }: { visible: boolean; onClose: () => void; onStopped: () => void }) {
   const t = useTheme();
   const insets = useSafeAreaInsets();
-  const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const [tasks, setTasks] = useState<UserTaskSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!visible) return;
     setLoading(true);
-    listTasks({ page: 1, page_size: 10, status: 'pending,processing' as any })
-      .then((list) => setTasks(list.filter((x) => x.status === 'pending' || x.status === 'processing')))
+    listUserTasks({ page: 1, page_size: 10, status: 'pending,processing' })
+      .then((result) => setTasks(result.rows.filter((x) => x.status === 'pending' || x.status === 'processing')))
       .catch(() => undefined)
       .finally(() => setLoading(false));
   }, [visible]);

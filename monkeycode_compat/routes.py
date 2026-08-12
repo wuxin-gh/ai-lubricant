@@ -346,6 +346,8 @@ class SystemKeyItem(BaseModel):
 
 class ParentKeyItem(SystemKeyItem):
     source: str
+    editor_provider_whitelist: list[str] = []
+    editor_provider_blacklist: list[str] = []
 
 
 @router.get("/model-gateway/system-keys", response_model=list[SystemKeyItem])
@@ -391,6 +393,8 @@ async def list_parent_keys(user: User = Depends(get_current_user)) -> list[Paren
             name=row.get("name") or "",
             source="self",
             disabled=bool(row.get("disabled")),
+            editor_provider_whitelist=list(row.get("editor_provider_whitelist") or []),
+            editor_provider_blacklist=list(row.get("editor_provider_blacklist") or []),
         ))
     system_rows = await resolve_system_api_key_for_user(str(user.id))
     for row in system_rows:
@@ -404,5 +408,7 @@ async def list_parent_keys(user: User = Depends(get_current_user)) -> list[Paren
             name=row.get("name") or "",
             source="platform",
             disabled=bool(row.get("disabled")),
+            editor_provider_whitelist=list(row.get("editor_provider_whitelist") or []),
+            editor_provider_blacklist=list(row.get("editor_provider_blacklist") or []),
         ))
     return out

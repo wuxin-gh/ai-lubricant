@@ -121,6 +121,15 @@ func (h *Handler) launchExecutionNodeDocker(ctx context.Context, spec *agentcomp
 		"-e", "AGENT_COMPOSE_NODE_ID=" + nodeID,
 		"-e", "AGENT_COMPOSE_NODE_SECRET=" + secret,
 		"-e", "AGENT_COMPOSE_NODE_MANAGED=1",
+		// The shared node image's entrypoint dispatches on AGENT_COMPOSE_NODE_ROLE.
+		// Pin execution explicitly rather than relying on the default, so a future
+		// change to the default cannot silently turn launched children into managers.
+		"-e", "AGENT_COMPOSE_NODE_ROLE=execution",
+		// Forward the manager's image tag so a manually-built local image (e.g.
+		// ai-lubricant-node:local) is reused for children instead of pulling from a
+		// registry. h.opts.agentImage already defaults to this; mirror it for the
+		// case where the spec overrides guest_image but should still propagate.
+		"-e", "AGENT_COMPOSE_AGENT_IMAGE=" + image,
 	}
 	if name != "" {
 		args = append(args, "-e", "AGENT_COMPOSE_NODE_NAME="+name)

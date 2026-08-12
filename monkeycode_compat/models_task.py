@@ -36,16 +36,48 @@ class Task(Model):
     user_id = fields.UUIDField()
     kind = fields.CharField(max_length=32)  # TaskType
     sub_type = fields.CharField(max_length=32, null=True)  # TaskSubType
-    # Provider-defined editor mode id. Empty means the editor's own default;
-    # unlike TaskType this is deliberately not an enum (custom editor agents are
-    # discoverable at runtime and may introduce arbitrary ids).
+    # Canonical task-owned execution identity. The task is the product work unit;
+    # provider/runtime capabilities may still use "editor" terminology internally.
+    provider = fields.CharField(max_length=32, default="claude")
+    node_id = fields.CharField(max_length=128, null=True)
+    node_session_id = fields.CharField(max_length=128, null=True)
+    provider_thread_id = fields.CharField(max_length=512, null=True)
+    workspace_key = fields.CharField(max_length=255, null=True, unique=True)
+    workspace_state = fields.CharField(max_length=32, default="pending")
+    workspace_source_task_id = fields.CharField(max_length=255, null=True)
+    workspace_metadata = fields.JSONField(null=True)
+    models_snapshot = fields.JSONField(null=True)
+    config_snapshot = fields.JSONField(null=True)
+    # Task-owned resource snapshots. These are the authoritative base config
+    # for create, restart, and runtime hot-resync; secrets are never rendered
+    # back through task DTOs.
+    mcp_config = fields.JSONField(default=list)
+    skill_config = fields.JSONField(default=list)
+    plugin_config = fields.JSONField(default=list)
+    # Per-task overlays (currently issue-workflow MCP) survive base updates.
+    mcp_overlay_json = fields.JSONField(default=list)
+    environment_snapshot = fields.JSONField(null=True)
+    api_key_id = fields.IntField(null=True)
+    parent_api_key_id = fields.IntField(null=True)
+    usage_limit = fields.JSONField(null=True)
+    expires_at = fields.DatetimeField(null=True)
+    expected_client_id = fields.CharField(max_length=512, null=True)
+    bootstrap_content_hash = fields.CharField(max_length=128, null=True)
+    first_request_seen = fields.BooleanField(default=False)
+    first_request_id = fields.TextField(null=True)
+    bootstrap_consumed = fields.BooleanField(default=False)
+    last_request_at = fields.DatetimeField(null=True)
+    deleted_at = fields.DatetimeField(null=True)
+    source_editor_id = fields.CharField(max_length=255, null=True)
+    source_editor_session_id = fields.CharField(max_length=255, null=True)
+    # Provider-defined permission/approval mode.
     mode = fields.CharField(max_length=128, null=True)
     mode_label = fields.CharField(max_length=255, null=True)
     mode_capability_snapshot = fields.JSONField(null=True)
     content = fields.TextField()
     title = fields.TextField(null=True)
     summary = fields.TextField(null=True)
-    status = fields.CharField(max_length=32, default="pending")  # TaskStatus
+    status = fields.CharField(max_length=32, default="pending")
     log_store = fields.CharField(max_length=32, null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     last_active_at = fields.DatetimeField(auto_now_add=True)
@@ -117,6 +149,28 @@ class TaskUsageStat(Model):
     class Meta:
         table = "mc_task_usage_stats"
         indexes = (("task_id",), ("user_id",))
+
+
+class TaskEvent(Model):
+    """Persisted agent event for a task (conversation replay).
+
+    The live SSE stream is fire-and-forget; this row is the durable record so a
+    client can paginate history on reconnect. Only ``structured``/``result``/
+    ``error`` and a bounded ``output`` are stored — raw stdout deltas are not,
+    to keep the table from growing without bound.
+    """
+
+    id = fields.UUIDField(pk=True)
+    task_id = fields.UUIDField()
+    seq = fields.BigIntField()  # monotonic per-task sequence for cursor paging
+    kind = fields.CharField(max_length=32)  # output | structured | result | error
+    event_type = fields.CharField(max_length=64, default="")
+    payload = fields.JSONField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_task_events"
+        indexes = (("task_id", "seq"),)
 
 
 class TaskVirtualMachine(Model):

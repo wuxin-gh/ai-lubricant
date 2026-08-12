@@ -62,37 +62,46 @@ func (m *sessionManager) pumpParsedStdout(session *nodeSession, r io.Reader) str
 			// result payload (finalText/transcript/stopReason live inside it).
 			resultJSON = trimmed
 		}
-		if frameType == "configure_ack" {
-			// Hand the ack to whichever hotConfigure call is waiting on it, so a
-			// live model/mode switch can confirm instead of assuming a restart.
-			session.mu.Lock()
-			exectr := session.executor
-			session.mu.Unlock()
-			if stream, ok := exectr.(*streamExecutor); ok {
-				stream.deliverConfigureAck(frame)
-			}
-		}
 		m.emitStructuredEvent(session, frameType, frame, trimmed)
 	}
 	return resultJSON
 }
 
 // emitStructuredEvent converts one parsed runtime frame into an upstream
-// NodeSessionEventStructured. For "agent_event" frames it digs out the item.type
-// so the server can distinguish agent_message/reasoning/command_execution/… .
+// NodeSessionEventStructured. For "agent_event" frames it digs out the
+// item.type so the server can distinguish agent_message/reasoning/command_execution/…,
+// and the agent_id so sub-agent items are attributed (empty = root agent).
 func (m *sessionManager) emitStructuredEvent(session *nodeSession, frameType string, frame map[string]json.RawMessage, rawLine string) {
 	if m.emitStructured == nil {
 		return
 	}
 	itemType := ""
+	agentID := ""
 	if frameType == "agent_event" {
-		if evtRaw, ok := frame["event"]; ok {
-			var evt map[string]json.RawMessage
-			if json.Unmarshal(evtRaw, &evt) == nil {
-				if itemRaw, ok := evt["item"]; ok {
-					var item map[string]json.RawMessage
-					if json.Unmarshal(itemRaw, &item) == nil {
-						itemType = jsonStringUnmarshal(item["type"])
+		// The runtime lifts agent_id to the frame top level (empty = root agent,
+		// non-empty = the sub-agent spawned by that Task tool_use) so we can index
+		// without decoding the payload.
+		agentID = jsonStringField(frame, "agent_id")
+
+		// Providers that forward their SDK message verbatim put it under
+		// "message"; item_type then comes from the SDK message type (Claude:
+		// stream_event/assistant/result/…). Providers that emit Codex-shaped
+		// items keep using event.item.type.
+		if msgRaw, ok := frame["message"]; ok {
+			var msg map[string]json.RawMessage
+			if json.Unmarshal(msgRaw, &msg) == nil {
+				itemType = jsonStringField(msg, "type")
+			}
+		}
+		if itemType == "" {
+			if evtRaw, ok := frame["event"]; ok {
+				var evt map[string]json.RawMessage
+				if json.Unmarshal(evtRaw, &evt) == nil {
+					if itemRaw, ok := evt["item"]; ok {
+						var item map[string]json.RawMessage
+						if json.Unmarshal(itemRaw, &item) == nil {
+							itemType = jsonStringField(item, "type")
+						}
 					}
 				}
 			}
@@ -109,6 +118,7 @@ func (m *sessionManager) emitStructuredEvent(session *nodeSession, frameType str
 		Seq:         seq,
 		EventType:   frameType,
 		ItemType:    itemType,
+		AgentId:     agentID,
 		PayloadJson: rawLine,
 		CreatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
 	}

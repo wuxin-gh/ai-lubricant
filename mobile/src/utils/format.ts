@@ -1,4 +1,5 @@
 import type { ProjectTask } from '@/api/types';
+import type { UserTaskSummary } from '@/api/task';
 import { modelLabel } from '@/config';
 
 /** token 数格式化：1234 -> 1.2k */
@@ -10,13 +11,13 @@ export function formatTokens(n?: number): string {
 }
 
 /** 任务展示名：优先总结标题(summary)，其次 title，再次 content 首行。 */
-export function taskDisplayName(task?: ProjectTask | null, fallback = '未命名任务'): string {
+export function taskDisplayName(task?: ProjectTask | UserTaskSummary | null, fallback = '未命名任务'): string {
   if (!task) return fallback;
-  const summary = task.summary?.trim();
+  const summary = (task as { summary?: string }).summary?.trim();
   if (summary) return summary;
-  const title = task.title?.trim();
+  const title = (task as { title?: string }).title?.trim();
   if (title) return title;
-  const content = task.content?.trim();
+  const content = (task as { content?: string }).content?.trim();
   if (content) return content.split('\n')[0].slice(0, 60);
   return fallback;
 }
@@ -47,9 +48,18 @@ export function modelDisplayName(model?: { model?: string; remark?: string }): s
   return modelLabel(model);
 }
 
-/** 任务卡片时间：已完成用 completed_at（>0 时），否则用创建时间。 */
-export function taskTime(task?: ProjectTask | null): string {
+/** 把 canonical Task 的 ISO 字符串/Unix 秒时间归一成 Unix 秒。 */
+function toUnixSeconds(value?: string | number | null): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number') return value > 0 ? value : undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed / 1000 : undefined;
+}
+
+/** 任务卡片时间：canonical Task 用 completed_at/created_at（ISO 或 Unix 秒）。 */
+export function taskTime(task?: ProjectTask | UserTaskSummary | null): string {
   if (!task) return '';
-  const done = task.completed_at;
-  return fromNow(done && done > 0 ? done : task.created_at);
+  const completed = toUnixSeconds((task as { completed_at?: string | number | null }).completed_at);
+  const created = toUnixSeconds((task as { created_at?: string | number | null }).created_at);
+  return fromNow(completed ?? created);
 }

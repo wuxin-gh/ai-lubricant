@@ -185,3 +185,45 @@ def test_models_response_build_uses_memory_snapshot_only(monkeypatch):
     result = asyncio.run(ModelClientPool.get_models_response())
     assert result["data"][0]["id"] == "m"
     assert ModelClientPool._models_built_generation == 31
+
+
+def test_public_models_response_hides_scheme_fallback_nodes_but_keeps_internal_cache(monkeypatch):
+    derived_id = f"public-group{model_catalog.SCHEME_GROUP_SEP}1"
+    groups = {
+        "public-group": {
+            "name": "public-group",
+            "models": ("m",),
+            "aliases": ("public-alias",),
+            "enabled": True,
+        },
+        derived_id: {
+            "name": derived_id,
+            "models": ("m",),
+            "aliases": (),
+            "enabled": True,
+        },
+    }
+    snapshot = _snapshot(
+        32,
+        groups=groups,
+        metadata={"m": MappingProxyType({"model_id": "m", "max_tokens": 10})},
+    )
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: {"m"}))
+    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, model: model == "m"))
+    ModelClientPool._models = []
+    ModelClientPool._models_by_id = {}
+    ModelClientPool._models_dirty = True
+    ModelClientPool._models_requested_generation = 32
+    ModelClientPool._models_built_generation = -1
+
+    result = asyncio.run(ModelClientPool.get_models_response())
+    public_ids = {item["id"] for item in result["data"]}
+
+    assert {"m", "public-group", "public-alias"} <= public_ids
+    assert derived_id not in public_ids
+    assert derived_id in ModelClientPool._models_by_id
+
+    result["data"][0]["id"] = "mutated"
+    second = asyncio.run(ModelClientPool.get_models_response())
+    assert "mutated" not in {item["id"] for item in second["data"]}

@@ -7,7 +7,11 @@ model request pipeline.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import base64
+import binascii
+import mimetypes
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from .deps import audit_user_action, get_current_user
@@ -19,6 +23,7 @@ from .routes_editors import (
     _create_editor_session_core,
     _redact_editor,
     _redact_sessions,
+    _validated_editor_create_payload,
 )
 from db import PostgresClient
 
@@ -92,6 +97,21 @@ class AssignIssueReq(BaseModel):
     mode_capability_snapshot: dict | None = None
     git_identity_id: str | None = None
     assignee_id: str | None = None
+    # 创建任务弹框里的可编辑内容和任务类型；服务端仍按 issue 类型校验角色映射。
+    content: str | None = None
+    task_role: str | None = None
+    sub_type: str | None = None
+    task_type: str | None = None
+    branch: str | None = None
+    skill_ids: list[str] | None = None
+    parent_api_key_id: int | None = None
+    usage_limit: dict | None = None
+    expires_at: float | None = None
+    expected_client_id: str | None = None
+    bootstrap_content: str | None = None
+    skill_config: list[dict] | None = None
+    mcp_config: list[dict] | None = None
+    plugin_config: list[dict] | None = None
 
 
 class ConfirmIssueReq(BaseModel):
@@ -105,6 +125,11 @@ class ConfirmIssueReq(BaseModel):
     mode_label: str | None = None
     mode_capability_snapshot: dict | None = None
     git_identity_id: str | None = None
+    parent_api_key_id: int | None = None
+    usage_limit: dict | None = None
+    expires_at: float | None = None
+    expected_client_id: str | None = None
+    bootstrap_content: str | None = None
 
 
 # ---- Projects -------------------------------------------------------------
@@ -117,19 +142,11 @@ async def list_projects(
     result = await project_service.list_projects(
         str(user.id), role=user.role, page=page, page_size=page_size
     )
-    editor_map = await PostgresClient.list_editor_summaries_for_projects(
-        [str(row.get("id") or "") for row in result.rows]
-    )
-    rows = []
-    for row in result.rows:
-        item = dict(row)
-        item["editors"] = editor_map.get(str(item.get("id") or ""), [])
-        rows.append(item)
     return {
         "total": result.total,
         "page": result.page,
         "page_size": result.page_size,
-        "rows": rows,
+        "rows": result.rows,
     }
 
 
@@ -196,7 +213,10 @@ async def list_project_editors(project_id: str, user: User = Depends(get_current
     project = await project_service.get_project(str(user.id), project_id, role=user.role)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在或无权访问")
-    return [_redact_editor(row) for row in await PostgresClient.list_project_editors(project_id)]
+    rows = await PostgresClient.list_project_editors(project_id)
+    for row in rows:
+        row["sessions"] = _redact_sessions(await PostgresClient.list_editor_sessions(row["id"]))
+    return [_redact_editor(row) for row in rows]
 
 
 @router.post("/{project_id}/editors")
@@ -290,13 +310,12 @@ async def create_project_editor(
     if body.project_id and body.project_id != project_id:
         raise HTTPException(status_code=400, detail="编辑器项目归属不一致")
     try:
-        payload = body.model_dump(exclude_none=True)
-        payload.pop("parent_api_key_id", None)  # Key 反转：编辑器不再持有 Key，父 Key 在建 session 时选。
+        payload = _validated_editor_create_payload(body)
         result = await PostgresClient.create_editor_only(
             {"owner_user_id": str(user.id), **payload, "project_id": project_id}
         )
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 创建时若选了提示词，尽力写入工作目录的 CLAUDE.md / AGENTS.md；workspace 可能尚未就绪，
     # 写失败不阻断创建（保存配置时仍会按 resync 流程写并上报）。
@@ -389,6 +408,47 @@ async def create_project_editor_session(
     if not editor:
         raise HTTPException(status_code=404, detail="项目尚未配置编辑器")
     return await _create_editor_session_core(editor["id"], body, request, user, editor)
+
+
+@router.get("/{project_id}/tree/blob/raw")
+async def get_tree_blob_raw(
+    project_id: str,
+    path: str = Query(..., description="图片文件路径"),
+    ref: str = Query("", description="分支/引用"),
+    user: User = Depends(get_current_user),
+) -> Response:
+    """Return a repository image as bytes for README-relative ``img`` sources."""
+    media_type = (mimetypes.guess_type(path)[0] or "").lower()
+    allowed_types = {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/avif",
+        "image/x-icon",
+        "image/vnd.microsoft.icon",
+    }
+    if media_type not in allowed_types:
+        raise HTTPException(status_code=415, detail="仅支持安全的栅格图片格式")
+    blob = await project_service.get_blob(
+        str(user.id), project_id, role=user.role, path=path, ref=ref
+    )
+    content = str((blob or {}).get("content") or "")
+    if not content:
+        raise HTTPException(status_code=404, detail="图片不存在或无权访问")
+    try:
+        raw = base64.b64decode(content, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="仓库图片内容无效") from exc
+    return Response(
+        content=raw,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/{project_id}/tree/blob")

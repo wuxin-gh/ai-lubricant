@@ -21,9 +21,9 @@ from loguru import logger
 
 import config
 import runtime_sync
-from channel import default_config_with_chat_protocols
+from channel import default_config_with_chat_protocols, normalize_upstream_stream
 from limit_policy_store import clear_policy_cache, get_effective_provider_policy, get_effective_provider_policy_sync, validate_cooldown_policy, validate_freeze_policy
-from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, AtomcodeProvider, TabbitProvider, QoderProvider, CopilotProvider, CodexProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider
+from providers import CustomProvider, KimiAiProvider, EdgeOneAIProvider, AtomcodeProvider, TabbitProvider, CopilotProvider, CodexProvider, QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider
 from providers.atomcode import default_atomcode_config
 from providers.codex import default_codex_config
 from providers.copilot import default_copilot_config
@@ -60,10 +60,10 @@ _SCHEME_GROUP_SEP = "#scheme:"
 # admin 登录 session 使用 Redis 缓存，key: admin:session:{token}
 ADMIN_SESSION_PREFIX = "admin:session"
 ADMIN_SESSION_TTL = 86400 * 7  # 7 天
-ACCOUNT_AUTH_STATE_PREFIX = "admin:account-auth"
+# 账号授权任务默认存活时长（callback 型未显式带 expires_at 时用）。device_code 型的
+# expires_at 由 provider 的 expires_in 决定。事实源是 Postgres account_auth_states 表。
 ACCOUNT_AUTH_STATE_TTL = 900
 _admin_sessions_mem: dict[str, dict] = {}
-_account_auth_states_mem: dict[str, dict] = {}
 
 # 当前请求的 C 端 session cookie（由 main.py 的 middleware 填充）。
 # _require_admin 从这里读 cookie 做「C 端 session + role==admin」主鉴权，
@@ -124,39 +124,15 @@ async def _set_account_auth_state(state: str, data: dict):
     data = data or {}
     expires_at = float(data.get("expires_at") or 0) or (time.time() + ACCOUNT_AUTH_STATE_TTL)
     payload = {**data, "expires_at": expires_at}
-    _account_auth_states_mem[state] = payload
-    redis = _get_redis()
-    if redis is not None:
-        ttl = max(int(expires_at - time.time()), 1)
-        key = f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}"
-        await redis.set(key, json.dumps(payload, ensure_ascii=False), ex=ttl)
+    await PostgresClient.upsert_account_auth_state(state, payload)
 
 
 async def _get_account_auth_state(state: str) -> dict | None:
-    redis = _get_redis()
-    if redis is not None:
-        key = f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}"
-        raw = await redis.get(key)
-        if raw:
-            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-            try:
-                payload = json.loads(text)
-            except json.JSONDecodeError:
-                payload = None
-            if isinstance(payload, dict) and time.time() < float(payload.get("expires_at") or 0):
-                return payload
-    payload = _account_auth_states_mem.get(state)
-    if payload and time.time() < float(payload.get("expires_at") or 0):
-        return payload
-    _account_auth_states_mem.pop(state, None)
-    return None
+    return await PostgresClient.get_account_auth_state(state)
 
 
 async def _del_account_auth_state(state: str):
-    _account_auth_states_mem.pop(state, None)
-    redis = _get_redis()
-    if redis is not None:
-        await redis.delete(f"{ACCOUNT_AUTH_STATE_PREFIX}:{state}")
+    await PostgresClient.delete_account_auth_state(state)
 
 
 _AUTH_SECRET_KEYS = {
@@ -181,16 +157,10 @@ def _mask_auth_dict(data: dict) -> dict:
 
 
 # ==================== Device Code 授权中央扫描器 ====================
-# 单一常驻 task，轮询所有 device_code 类型的授权任务（Redis 为唯一事实源）。
-# 重启后从 Redis 恢复 pending 任务继续轮询；TTL 过期 = 自动取消。
+# 单一常驻 task，轮询所有 device_code 类型的授权任务（Postgres 为唯一事实源）。
+# 重启后从 account_auth_states 表恢复 pending 任务继续轮询；expires_at 过期 = 自动取消。
 
 _auth_scanner_task: "asyncio.Task | None" = None
-# SCAN 是后台可降级操作：单轮最多处理固定数量 key，并设硬截止；失败后指数退避，
-# 避免 Redis/事件循环已拥塞时每秒重新发起全库扫描、继续争抢核心连接。
-_AUTH_SCAN_MAX_KEYS = 500
-_AUTH_SCAN_TIMEOUT_SECONDS = 0.5
-_AUTH_SCAN_BACKOFF_MAX_SECONDS = 30.0
-_auth_scan_backoff_seconds = 1.0
 # 扫描器复用的 provider 实例（按渠道名缓存，poll_device_flow 只读 proxy/user_agent）
 _auth_scanner_instances: dict[str, Any] = {}
 
@@ -198,57 +168,15 @@ _auth_scanner_instances: dict[str, Any] = {}
 async def _list_pending_device_code_tasks() -> list[tuple[str, dict]]:
     """枚举 pending 的 device_code 授权任务 → ``[(state, record)]``。
 
-    Redis 模式的 SCAN 设单轮 key 预算和硬截止。任务 TTL 最长 15 分钟、扫描器每秒运行，
-    因此超预算时下一轮继续从头 SCAN 也可接受；目标是宁可晚一轮发现任务，也不让后台
-    扫描在拥塞时长期占用共享 Redis 池。内存任务始终作为兜底合并。
+    走 ``account_auth_states`` 的 (task_type, status, expires_at) 复合索引，成本只跟
+    进行中的授权数（通常 0~几个）相关。历史实现用 Redis ``SCAN MATCH`` 全库遍历，开销
+    随 keyspace 线性恶化，并发一高就撞 0.5s 硬截止刷 device_auth_scan 降级告警。
     """
-    global _auth_scan_backoff_seconds
-    now = time.time()
-    out: list[tuple[str, dict]] = []
-    seen: set[str] = set()
-    redis = _get_redis()
-    if redis is not None:
-        async def _scan_budgeted() -> None:
-            scanned = 0
-            async for raw_key in redis.scan_iter(match=f"{ACCOUNT_AUTH_STATE_PREFIX}:*", count=200):
-                key = raw_key.decode() if isinstance(raw_key, bytes) else str(raw_key)
-                state = key.rsplit(":", 1)[-1]
-                if state in seen:
-                    continue
-                seen.add(state)
-                scanned += 1
-                record = await _get_account_auth_state(state)
-                if record and record.get("task_type") == "device_code" and record.get("status") == "pending":
-                    out.append((state, record))
-                if scanned >= _AUTH_SCAN_MAX_KEYS:
-                    break
-
-        try:
-            from limits.manager import aux_redis_call
-            completed = await aux_redis_call(
-                _scan_budgeted(), stage="device_auth_scan",
-                timeout=_AUTH_SCAN_TIMEOUT_SECONDS, default=False,
-            )
-            # coroutine 无返回值时成功结果为 None；False 专指 bulkhead/超时降级。
-            if completed is not False:
-                _auth_scan_backoff_seconds = 1.0
-        except Exception as e:
-            logger.error(f"[auth-scanner] scan redis failed: {e}")
-            _auth_scan_backoff_seconds = min(
-                _AUTH_SCAN_BACKOFF_MAX_SECONDS, _auth_scan_backoff_seconds * 2
-            )
-    # 内存兜底（Redis 不可用，或部分只在内存里）
-    for state, record in list(_account_auth_states_mem.items()):
-        if state in seen:
-            continue
-        if not isinstance(record, dict):
-            continue
-        if record.get("task_type") != "device_code" or record.get("status") != "pending":
-            continue
-        if now >= float(record.get("expires_at") or 0):
-            continue
-        out.append((state, record))
-    return out
+    try:
+        return await PostgresClient.list_pending_device_code_states()
+    except Exception as e:
+        logger.error(f"[auth-scanner] list pending tasks failed: {e}")
+        return []
 
 
 def _build_scanner_instance(provider_name: str, cfg: dict, account: dict | None = None, cache_key: str | None = None):
@@ -328,8 +256,9 @@ async def _poll_one_auth_task(state: str, record: dict):
 
 
 async def _auth_scanner_loop():
-    """常驻扫描循环：每秒检查到期的 device_code 任务并轮询。"""
+    """常驻扫描循环：每秒检查到期的 device_code 任务并轮询，收尾清扫过期行。"""
     logger.info("[auth-scanner] loop started")
+    _sweep_tick = 0
     while True:
         try:
             await asyncio.sleep(1)
@@ -338,6 +267,17 @@ async def _auth_scanner_loop():
             due = [(s, r) for s, r in tasks if now >= float(r.get("next_poll_at") or 0)]
             if due:
                 await asyncio.gather(*[_poll_one_auth_task(s, r) for s, r in due], return_exceptions=True)
+            # 每轮扫完清扫过期任务（含 callback 型）。任务量小，但每秒 DELETE 无谓占连接，
+            # 故限频到每 30 轮（约 30s）一次——授权 TTL 15 分钟，延迟清理完全可接受。
+            _sweep_tick += 1
+            if _sweep_tick >= 30:
+                _sweep_tick = 0
+                try:
+                    removed = await PostgresClient.delete_expired_account_auth_states()
+                    if removed:
+                        logger.info(f"[auth-scanner] swept {removed} expired auth states")
+                except Exception as e:
+                    logger.error(f"[auth-scanner] sweep expired failed: {e}")
         except asyncio.CancelledError:
             logger.info("[auth-scanner] loop cancelled")
             raise
@@ -729,6 +669,7 @@ async def _write_json_async(path: Path, data: dict):
         _write_json(path, data)
         return
     await config.Config.reload_async()
+    await runtime_sync.publish(runtime_sync.EVENT_MAIN_CONFIG, "__default__")
 
 
 def _builtin_provider_default_config(name: str) -> dict | None:
@@ -743,7 +684,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "upstream_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "kimi-k2-instruct-0905"},
@@ -761,7 +702,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": True,
-            "timeout": 600,
+            "timeout": 120,
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "@cf/meta/llama-3.1-8b-instruct"},
@@ -779,28 +720,10 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "account_priority": 0,
             "account_weight": 1,
             "health_check": {"enabled": False, "interval_minutes": 30, "test_model": "deepseek-v4-flash"},
-            "client_preset": "none",
-            "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
-            "accounts": [],
-        },
-        "qoder": {
-            "enabled": True,
-            "type": "builtin",
-            "remark": "Qoder AI",
-            "protocol": "openai",
-            "base_url": "https://openapi.qoder.sh",
-            "chat_path": "",
-            "models_path": "/v1beta/models",
-            "upstream_stream": True,
-            "auto_update_models": True,
-            "timeout": 600,
-            "account_priority": 0,
-            "account_weight": 1,
-            "health_check": {"enabled": True, "interval_minutes": 30, "test_model": "gemini-2.5-flash"},
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -820,7 +743,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "/api/models",
             "supports_stream": True,
             "auto_update_models": True,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -835,7 +758,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "/open-apis/bot/config",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -850,7 +773,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -869,7 +792,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -884,7 +807,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "/puterai/chat/models/details",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -899,7 +822,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -914,7 +837,7 @@ def _builtin_provider_default_config(name: str) -> dict | None:
             "models_path": "/proxy/v1/model_config/models",
             "supports_stream": True,
             "auto_update_models": False,
-            "timeout": 600,
+            "timeout": 120,
             "client_preset": "none",
             "rate_limit": {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0, "concurrent_per_account": 0},
             "accounts": [],
@@ -1625,7 +1548,6 @@ def _get_provider_class(name: str, cfg: dict | None = None):
         "kimi-ai": KimiAiProvider,
         "cloudflare": CloudflareProvider,
         "edgeone-ai": EdgeOneAIProvider,
-        "qoder": QoderProvider,
         "tabbit": TabbitProvider,
         "copilot": CopilotProvider,
         "codex": CodexProvider,
@@ -1978,9 +1900,10 @@ async def check_auth(token: str = Header(None, alias="Authorization")):
 
 
 # ==================== 页面 ====================
-# 旧的静态 admin.html 已废弃并移除；管理后台统一由 React SPA (web/admin-frontend/dist) 提供。
-# 此处仅保留 SPA 兜底，确保历史书签 / 子路径刷新仍能进入后台。
-_ADMIN_INDEX_FILE = Path(__file__).parent / "web" / "admin-frontend" / "dist" / "index.html"
+# 旧的静态 admin.html 已废弃并移除；用户门户(/console)与管理后台(/manager)
+# 统一由 user-frontend 构建的 React SPA 提供。此处仅保留 SPA 兜底，
+# 确保历史书签 / 子路径刷新仍能进入后台。
+_ADMIN_INDEX_FILE = Path(__file__).parent / "user-frontend" / "dist" / "index.html"
 
 
 @router.get("")
@@ -2185,7 +2108,7 @@ async def update_thinking_global_config(data: dict, token: str = Header(None, al
 async def get_owned_by_list(token: str = Header(None, alias="Authorization")):
     """获取所有模型元数据的 owned_by 列表（去重）"""
     await _require_admin(token)
-    models = await PostgresClient.list_model_metadata()
+    models = (await _mm.list_metadata_async()).get("models") or []
     owned_by_set = set()
     for m in models:
         owned_by = (m.get("owned_by") or "").strip()
@@ -2322,6 +2245,49 @@ def _clean_non_retryable_rules(raw) -> dict:
         "params": clean_str_list("params"),
         "markers": clean_str_list("markers"),
     }
+
+
+def _clean_output_interception_rules(raw) -> dict:
+    """归一异常输出拦截规则，并按 match_type 校验 pattern。
+
+    regex 规则的 pattern 必须能编译；text 规则按字面量匹配，不解析正则元字符。
+    与 Config.get_output_interception_rules 的口径保持一致，确保写存与读取一致。
+    """
+    import re
+    defaults = config.DEFAULT_OUTPUT_INTERCEPTION_RULES
+    raw = raw if isinstance(raw, dict) else {}
+    enabled = raw.get("enabled", defaults["enabled"])
+    if not isinstance(enabled, bool):
+        enabled = defaults["enabled"]
+    rules_raw = raw.get("rules")
+    if not isinstance(rules_raw, list):
+        rules_raw = defaults["rules"]
+    rules: list[dict] = []
+    for item in rules_raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        pattern = str(item.get("pattern") or "").strip()
+        if not name or not pattern:
+            continue
+        item_enabled = item.get("enabled", True)
+        if not isinstance(item_enabled, bool):
+            item_enabled = True
+        match_type = item.get("match_type", "regex")
+        if match_type not in {"regex", "text"}:
+            match_type = "regex"
+        if match_type == "regex":
+            try:
+                re.compile(pattern)
+            except re.error:
+                continue
+        rules.append({
+            "name": name,
+            "enabled": item_enabled,
+            "match_type": match_type,
+            "pattern": pattern,
+        })
+    return {"enabled": enabled, "rules": rules}
 
 
 @router.put("/config/main/retry")
@@ -2594,29 +2560,38 @@ def _api_key_label(k: dict) -> str:
     return f"{key[:8]}...{key[-4:]}" if len(key) > 12 else key
 
 
-def _sanitize_model_group_provider_filters(group: dict, provider_names: set[str], group_name: str):
+def _sanitize_model_group_provider_filters(group: dict, group_name: str):
+    """校验模型组/方案的渠道标签白/黑名单格式：只去空白 + 去重，**不按存在性丢弃**。
+
+    标签是运行时筛选维度——名单存的是"意图"，选路时按渠道当前 tags 现取现判
+    （rate_limiter._select_and_reserve_candidates 与 Config.model_group_allows_provider）。
+    故先建组、后给渠道打同义标签也能在运行时命中，无需重存组；反之先建组、后删
+    渠道的某标签，选路时也会自然失效。
+    """
     for fld in ("provider_whitelist", "provider_blacklist"):
         raw = group.get(fld)
         if raw is None:
             continue
         if not isinstance(raw, list):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 必须是数组")
-        values = []
-        for p in raw:
-            if not isinstance(p, str) or not p.strip():
+        values: list[str] = []
+        seen: set[str] = set()
+        for value in raw:
+            if not isinstance(value, str) or not value.strip():
                 raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' {fld} 包含非法值")
-            provider = p.strip()
-            if provider in provider_names:
-                values.append(provider)
+            tag = value.strip()
+            if tag not in seen:
+                seen.add(tag)
+                values.append(tag)
         group[fld] = values
 
 
-def _validate_model_group_schemes(group: dict, provider_names: set[str], group_name: str):
+def _validate_model_group_schemes(group: dict, group_name: str):
     """校验并清洗自定义模型的多套方案（schemes）。
 
     方案的**身份是 id**（不是 name）：id 必填、组内唯一——重复直接拒绝。name 只是展示标签，
     允许为空、允许重复、允许改名，都不影响 active_scheme 指向。每套方案 models 至少一个；
-    白/黑名单走与顶层一致的 provider 存在性清洗。active_scheme 若给出必须命中某方案 id。
+    白/黑名单走与顶层一致的标签格式校验（不按存在性丢弃）。active_scheme 若给出必须命中某方案 id。
     schemes 缺省（旧组）时不处理，由 normalize_model_group 用顶层字段合成。
     """
     raw = group.get("schemes")
@@ -2641,7 +2616,7 @@ def _validate_model_group_schemes(group: dict, provider_names: set[str], group_n
         if not isinstance(models, list) or not [m for m in models if isinstance(m, str) and m.strip()]:
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 方案 '{scheme_label}' 至少需要一个模型")
         scheme["id"] = scheme_id
-        _sanitize_model_group_provider_filters(scheme, provider_names, f"{group_name}/{scheme_label}")
+        _sanitize_model_group_provider_filters(scheme, f"{group_name}/{scheme_label}")
     active_scheme = group.get("active_scheme")
     if active_scheme is not None:
         if not isinstance(active_scheme, str):
@@ -2661,8 +2636,6 @@ async def _validate_model_groups(groups: dict):
     if not isinstance(groups, dict):
         raise HTTPException(status_code=400, detail="model_groups.groups 必须是对象")
 
-    provider_configs = await config.Config.get_providers()
-    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
     real_model_ids: set[str] | None = None  # 惰性加载：仅当有组指定 metadata_model 时才拉取
     group_names = set(groups.keys())
     normalized_group_names = set()
@@ -2680,6 +2653,8 @@ async def _validate_model_groups(groups: dict):
         normalized_group_names.add(normalized_group_name)
         if not isinstance(group, dict):
             raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' 配置必须是对象")
+        if str(group.get("kind") or "custom") == "real":
+            continue
         members = group.get("models", [])
         has_top_models = isinstance(members, list) and [m for m in members if isinstance(m, str) and m.strip()]
         # 允许仅提供 schemes（不带顶层 models）：顶层字段由 normalize_model_group 从激活方案投影。
@@ -2738,8 +2713,8 @@ async def _validate_model_groups(groups: dict):
                 if metadata_model not in real_model_ids:
                     raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_model '{metadata_model}' 不是有效的真实模型")
             group["metadata_model"] = metadata_model
-        _sanitize_model_group_provider_filters(group, provider_names, group_name)
-        _validate_model_group_schemes(group, provider_names, group_name)
+        _sanitize_model_group_provider_filters(group, group_name)
+        _validate_model_group_schemes(group, group_name)
 
 
 @router.get("/model-routing")
@@ -2750,12 +2725,19 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         PostgresClient.list_api_keys(),
         PostgresClient.list_model_groups(),
     )
+    # /model-routing 只展示自定义路由组（kind=custom）；real 元数据行由 /model-metadata
+    # 管理，不进路由页。list_model_groups 已为每行带上 kind+metadata，供前端区分。
+    groups = {
+        name: group for name, group in (groups or {}).items()
+        if isinstance(group, dict) and str(group.get("kind") or "custom") != "real"
+    }
     providers = []
     for name in _provider_names(provider_configs):
         pcfg = provider_configs.get(name, {})
         providers.append({
             "name": name,
             "remark": pcfg.get("remark") or "",
+            "tags": _normalize_provider_tags(pcfg.get("tags")),
             "enabled": pcfg.get("enabled", True),
             "accounts": [acc.get("username") for acc in pcfg.get("accounts", []) if acc.get("username")],
             "models": _provider_models(name),
@@ -2771,29 +2753,6 @@ async def get_model_routing(token: str = Header(None, alias="Authorization")):
         "models": models,
         "api_keys": [{"id": k.get("id"), "name": k.get("name"), "label": _api_key_label(k), "disabled": k.get("disabled", False)} for k in api_keys],
     }
-
-
-@router.get("/model-routing/preview")
-async def preview_model_routing(
-    model: str = "",
-    strategy: str = "",
-    token: str = Header(None, alias="Authorization"),
-):
-    """只读「路由预演」：按模型（真实模型或模型组）+ 所选策略预演选路排名。
-
-    跑真实的候选收集 + 评分但**不 reserve**（零副作用），返回候选排名 +
-    评分依据 + 被淘汰原因，方便定位"接下来会走哪个渠道+账号、为什么、怎么调"。
-
-    预演口径：不绑定具体 API Key（volume/session 亲和不参与），结果 preview_context 里注明。
-    """
-    await _require_admin(token)
-    model_id = (model or "").strip()
-    if not model_id:
-        raise HTTPException(status_code=400, detail="model 参数必填（真实模型名或模型组名）")
-    strategy = (strategy or "").strip() or config.DEFAULT_SELECTION_STRATEGY
-    if strategy not in config.SELECTION_STRATEGIES:
-        strategy = config.DEFAULT_SELECTION_STRATEGY
-    return await ModelClientPool.preview_routing(model_id, strategy)
 
 
 async def _after_metadata_write(name: str):
@@ -2840,10 +2799,20 @@ async def _after_model_routing_write(name: str, *, old_name: str | None = None):
 
 
 async def _validate_model_group_write(name: str, group: dict) -> dict:
-    groups = dict(await PostgresClient.list_model_groups())
+    # 这里只校验自定义路由组之间的关系。model_groups 表里还有 kind='real' 的真实模型
+    # 元数据行，不能拿来套「至少一个模型 / 备用组链」等 custom 规则。
+    groups = {
+        group_name: item
+        for group_name, item in (await PostgresClient.list_model_groups()).items()
+        if isinstance(item, dict) and str(item.get("kind") or "custom") != "real"
+    }
     groups.pop(name, None)
     candidate = dict(group or {})
     candidate["name"] = candidate.get("name") or name
+    # /model-groups 只管自定义路由组（kind=custom）；real 元数据行由 /model-metadata
+    # 专用入口管理。这里强制 custom 并丢弃 metadata，避免路由写入误改 real 行。
+    candidate["kind"] = "custom"
+    candidate.pop("metadata", None)
     groups[candidate["name"]] = candidate
     await _validate_model_groups(groups)
     return candidate
@@ -2856,7 +2825,13 @@ async def create_model_group(data: dict, token: str = Header(None, alias="Author
     if not isinstance(name, str) or not name.strip():
         raise HTTPException(status_code=400, detail="model group name required")
     name = name.strip()
-    if await PostgresClient.get_model_group(name):
+    existing = await PostgresClient.get_model_group(name)
+    if existing:
+        if str(existing.get("kind") or "custom") == "real":
+            raise HTTPException(
+                status_code=400,
+                detail=f"真实模型 '{name}' 不是自定义模型组；请在模型元数据页管理它",
+            )
         raise HTTPException(status_code=409, detail="model group already exists")
     try:
         payload = await _validate_model_group_write(name, data)
@@ -2874,6 +2849,9 @@ async def update_model_group(name: str, data: dict, token: str = Header(None, al
     old_group = await PostgresClient.get_model_group(name)
     if not old_group:
         raise HTTPException(status_code=404, detail="model group not found")
+    if str(old_group.get("kind") or "custom") == "real":
+        # real 元数据行不是自定义路由组；对它做整组 PUT 应走 /model-metadata，拒绝以免覆盖元数据。
+        raise HTTPException(status_code=400, detail="真实模型元数据行请通过模型元数据接口编辑")
     new_name = (data or {}).get("name", name)
     if not isinstance(new_name, str) or not new_name.strip():
         raise HTTPException(status_code=400, detail="model group name required")
@@ -2904,6 +2882,8 @@ async def delete_model_group(name: str, token: str = Header(None, alias="Authori
     old_group = await PostgresClient.get_model_group(name)
     if not old_group:
         raise HTTPException(status_code=404, detail="model group not found")
+    if str(old_group.get("kind") or "custom") == "real":
+        raise HTTPException(status_code=400, detail="真实模型元数据行请通过模型元数据接口删除")
     deleted = await PostgresClient.delete_model_group(name)
     if not deleted:
         raise HTTPException(status_code=404, detail="model group not found")
@@ -2919,13 +2899,14 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
     await _validate_model_groups(groups)
 
     existing_groups = await PostgresClient.list_model_groups()
-    provider_configs = await config.Config.get_providers()
-    provider_names = set(provider_configs.keys()) | set(ModelClientPool.get_provider_names())
     existing_group_names = set(existing_groups.keys())
 
     normalized_groups = {}
     for name, group in groups.items():
-        _sanitize_model_group_provider_filters(group, provider_names, name)
+        # 只做标签名格式规范化（去空白/去重），不按渠道存在性丢弃：标签是运行时筛选维度，
+        # 选路时按渠道当前 tags 现取现判。_validate_model_groups 已对 kind=custom 组做过
+        # 同样的清洗，这里幂等重跑一次以覆盖它跳过的 kind=real 行。
+        _sanitize_model_group_provider_filters(group, name)
         whitelist = group.get("provider_whitelist") or []
         blacklist = group.get("provider_blacklist") or []
         existing_group = existing_groups.get(name.strip(), {})
@@ -3001,8 +2982,10 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "name": name,
         "enabled": cfg.get("enabled", True),
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
+        "billing_mode": cfg.get("billing_mode", "token"),
         "clear_conversation": cfg.get("clear_conversation", {}),
         "remark": cfg.get("remark", ""),
+        "tags": _normalize_provider_tags(cfg.get("tags")),
         "price_remark": cfg.get("price_remark", ""),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
@@ -3021,8 +3004,9 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
         "auto_update_models": cfg.get("auto_update_models", False),
-        "timeout": cfg.get("timeout", 600),
+        "timeout": cfg.get("timeout", 120),
         "retry_count": cfg.get("retry_count"),
+        "extra_retry_status_codes": _coerce_extra_retry_status_codes(cfg.get("extra_retry_status_codes")),
         "health_check": cfg.get("health_check", {}),
         "models": _provider_models(name),
         "model_rows": ModelClientPool.get_provider_routes(name),
@@ -3372,6 +3356,7 @@ def _provider_lite_response(name: str, cfg: dict, models: list[str]) -> dict:
         "id": name,
         "name": name,
         "remark": cfg.get("remark", ""),
+        "tags": _normalize_provider_tags(cfg.get("tags")),
         "enabled": cfg.get("enabled", True),
         "custom_channel": _is_custom_provider_config(cfg),
         "builtin_type": cfg.get("builtin_type", ""),
@@ -3408,6 +3393,7 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
         "name": name,
         "enabled": cfg.get("enabled", True),
         "remark": cfg.get("remark", ""),
+        "tags": _normalize_provider_tags(cfg.get("tags")),
         "type": cfg.get("type", "custom" if _is_custom_provider_config(cfg) else "builtin"),
         "custom_channel": _is_custom_provider_config(cfg),
         "builtin_type": cfg.get("builtin_type", ""),
@@ -3423,6 +3409,7 @@ def _provider_summary_response(name: str, cfg: dict, models: list[str] | None = 
         "cooldown_account_count": cooldown_account_count,
         "disabled_account_count": len(accounts_cfg) - len(enabled_accounts),
         "retry_count": cfg.get("retry_count"),
+        "extra_retry_status_codes": _coerce_extra_retry_status_codes(cfg.get("extra_retry_status_codes")),
         "updated_at_ts": _provider_updated_at_ts(cfg),
         "models": models if models is not None else _provider_models(name),
     }
@@ -3755,8 +3742,8 @@ async def account_auth_callback(name: str, request: Request):
 async def get_provider_account_auth_status(name: str, state: str, token: str = Header(None, alias="Authorization")):
     """查询账号授权状态（统一 callback 和 device-code）。
 
-    所有状态从 Redis/内存 state_data 读取，不再读 provider 类/实例属性。
-    404 = state 不存在（TTL 过期或被 cancel 删）= 前端应显示"已过期/取消"。
+    所有状态从 Postgres account_auth_states 的 state_data 读取，不再读 provider 类/实例属性。
+    404 = state 不存在（过期或被 cancel 删）= 前端应显示"已过期/取消"。
     """
     await _require_admin(token)
     state_data = await _get_account_auth_state(state)
@@ -3818,13 +3805,13 @@ async def get_provider_account_auth_status(name: str, state: str, token: str = H
                 logger.error(f"[admin] device-code auth 落库失败 provider={name} state={state}: {e}")
                 account = account_data
 
-            # 标记完成，清理 state
+            # 标记完成：写回 Postgres，扫描器据 status!=pending 自然停止轮询。
+            # 旧实现只改内存 dict（依赖 Redis TTL 过期），多实例下别的实例读不到 completed。
             state_data["status"] = "completed"
             state_data["completed"] = True
             state_data["account"] = account
             state_data["message"] = "设备码授权成功，已写入账号列表"
-            # 不再写 Redis（TTL 自然过期），只更新内存中的标记
-            _account_auth_states_mem[state] = state_data
+            await _set_account_auth_state(state, state_data)
 
             result["status"] = "completed"
             result["account"] = account
@@ -3844,7 +3831,7 @@ async def get_provider_account_auth_status(name: str, state: str, token: str = H
 
 @router.post("/providers/{name}/accounts/auth/cancel")
 async def cancel_provider_account_auth(name: str, state: str, token: str = Header(None, alias="Authorization")):
-    """取消进行中的账号授权：删除 state（Redis + 内存）。
+    """取消进行中的账号授权：删除 account_auth_states 里的 state 行。
 
     state 删除后扫描器自然不再轮询，前端下次查 /auth/status 得 404 = 已取消。
     """
@@ -3988,8 +3975,11 @@ async def update_provider_limit_policy(name: str, data: dict, token: str = Heade
     old_data = await get_effective_provider_policy(name, refresh=True)
     payload = dict(data or {})
     payload["name"] = payload.get("name") or "default"
-    payload["cooldown_policy"] = validate_cooldown_policy(payload.get("cooldown_policy") or {})
-    payload["freeze_policy"] = validate_freeze_policy(payload.get("freeze_policy") or {})
+    try:
+        payload["cooldown_policy"] = validate_cooldown_policy(payload.get("cooldown_policy") or {})
+        payload["freeze_policy"] = validate_freeze_policy(payload.get("freeze_policy") or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     policy = await PostgresClient.upsert_provider_limit_policy(name, payload)
     normalized_policy = dict(policy)
     normalized_policy["cooldown_policy"] = validate_cooldown_policy(normalized_policy.get("cooldown_policy") or {})
@@ -4066,10 +4056,11 @@ def _normalize_chat_protocols(data: dict) -> list[dict]:
             "enabled": bool(item.get("enabled", True)),
             "protocol": p,
             "path": path,
-            "upstream_stream": item.get("upstream_stream", True) is not False,
+            "upstream_stream": normalize_upstream_stream(item.get("upstream_stream")),
             "client_preset": str(item.get("client_preset") or "none").lower(),
             "header_template": str(item.get("header_template") or "").strip(),
             "system_type": str(item.get("system_type") or "auto").lower(),
+            "send_reasoning_content": item.get("send_reasoning_content") is not False,
             "models": models,
         })
     return result
@@ -4078,6 +4069,82 @@ def _normalize_chat_protocols(data: dict) -> list[dict]:
 def _chat_path_from_protocols(chat_protocols: list[dict]) -> dict:
     """deprecated：顶层兜底字段已废弃，保留空实现以兼容旧调用点。"""
     return {}
+
+
+def _normalize_provider_tags(value, *, strict: bool = False) -> list[str]:
+    """规范化渠道展示标签：去空、精确去重并保留用户输入顺序。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        if strict:
+            raise HTTPException(status_code=400, detail="tags 必须是字符串数组")
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            if strict:
+                raise HTTPException(status_code=400, detail="tags 只能包含字符串")
+            continue
+        tag = item.strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+    return result
+
+
+def _normalize_extra_retry_status_codes(value) -> list[int]:
+    """规范化渠道额外重试状态码：仅整数 HTTP 状态码 100-599，去重并稳定排序。"""
+    if value is None:
+        return []
+    if isinstance(value, (int, str)):
+        value = [value]
+    if not isinstance(value, list):
+        raise HTTPException(status_code=400, detail="extra_retry_status_codes 必须是数组")
+    seen: set[int] = set()
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            raise HTTPException(status_code=400, detail="extra_retry_status_codes 不能包含布尔值")
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"extra_retry_status_codes 含非法状态码: {item!r}")
+        if not (100 <= code <= 599):
+            raise HTTPException(status_code=400, detail=f"extra_retry_status_codes 状态码需在 100-599 之间: {code}")
+        if code not in seen:
+            seen.add(code)
+            result.append(code)
+    return sorted(result)
+
+
+def _coerce_extra_retry_status_codes(value) -> list[int]:
+    """读取路径用的宽松规范化：静默丢弃非法/越界/布尔值，去重并稳定排序。
+
+    写入路径用 _normalize_extra_retry_status_codes 严格报错；读取路径（详情/列表响应）
+    用本函数防御性收窄，避免历史脏数据导致 GET 500。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (int, str)):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    seen: set[int] = set()
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool):
+            continue
+        try:
+            code = int(item)
+        except (TypeError, ValueError):
+            continue
+        if not (100 <= code <= 599):
+            continue
+        if code not in seen:
+            seen.add(code)
+            result.append(code)
+    return sorted(result)
 
 
 def _custom_provider_config_from_payload(data: dict) -> dict:
@@ -4089,6 +4156,7 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "type": "custom",
         "custom_channel": True,
         "remark": data.get("remark", ""),
+        "tags": _normalize_provider_tags(data.get("tags"), strict=True),
         "base_url": data.get("base_url", ""),
         "models_path": data.get("models_path", "/v1/models"),
         "image_path": data.get("image_path", "/v1/images/generations"),
@@ -4098,13 +4166,15 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "supports_video_generation": bool(data.get("supports_video_generation", False)),
         "supports_tts": bool(data.get("supports_tts", False)),
         "auto_update_models": data.get("auto_update_models", False),
-        "timeout": data.get("timeout", 600),
+        "timeout": data.get("timeout", 120),
         "retry_count": data.get("retry_count"),
+        "extra_retry_status_codes": _normalize_extra_retry_status_codes(data.get("extra_retry_status_codes")),
         "account_priority": data.get("account_priority", 0),
         "account_weight": data.get("account_weight", 0),
         "health_check": data.get("health_check", {"enabled": False, "interval_minutes": 30, "test_model": ""}),
         "chat_protocols": chat_protocols,
         "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
+        "billing_mode": (str(data.get("billing_mode") or "token").lower()) if str(data.get("billing_mode") or "").lower() in ("token", "request") else "token",
         "accounts": [_normalize_account_proxy_ref(a, _read_proxies()) for a in data.get("accounts", []) if isinstance(a, dict)],
     }
     return cfg
@@ -4159,10 +4229,20 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         cfg = dict(default_cfg)
         cfg["remark"] = remark
         cfg["builtin_type"] = builtin_type  # 记录模板类型，供运行时匹配 Provider 类
-        # 允许用户覆盖部分字段（protocol 已归入 chat_protocols，不再作为顶层覆盖项）
-        for field in ("accounts", "enabled", "base_url"):
+        # 允许用户覆盖目录定义中的可编辑字段；builtin_type 仍决定 Provider 类与认证方式。
+        for field in (
+            "accounts", "enabled", "base_url", "models_path", "image_path", "video_path",
+            "speech_path", "timeout", "retry_count", "extra_retry_status_codes", "rate_limit",
+            "billing_mode", "auto_update_models", "account_priority", "account_weight",
+        ):
             if field in data:
                 cfg[field] = data[field]
+        if "chat_protocols" in data:
+            rows = _normalize_chat_protocols(data)
+            if not rows:
+                raise HTTPException(status_code=400, detail="chat_protocols 不能为空：至少配置一条对话协议行")
+            cfg["chat_protocols"] = rows
+        cfg["tags"] = _normalize_provider_tags(data.get("tags"), strict=True)
     else:
         # 自定义渠道创建
         name = (data.get("name") or "").strip()
@@ -4222,9 +4302,158 @@ _BUILTIN_PROVIDER_TYPES: dict[str, dict] = {
     "puter": {"remark": "Puter AI", "description": "Puter AI"},
     "gemini": {"remark": "Google Gemini", "description": "Google Gemini (gemini_webapi)"},
     "tabbit": {"remark": "Tabbit AI", "description": "Tabbit AI"},
-    "qoder": {"remark": "Qoder AI", "description": "Qoder AI (Gemini 协议, PAT 鉴权)"},
     "codebuddy": {"remark": "CodeBuddy (Tencent)", "description": "腾讯 CodeBuddy Code (OpenAI 协议, Bearer + X-User-Id 鉴权)"},
 }
+
+
+def _channel_catalog_builtin_entries() -> list[dict]:
+    """Build system channel entries for the unified add-channel catalog."""
+    entries: list[dict] = []
+    from monkeycode_compat.marketplace.channel_catalog import _preset_from_config
+    for name, info in _BUILTIN_PROVIDER_TYPES.items():
+        cfg = _builtin_provider_default_config(name) or {}
+        entries.append({
+            "id": name,
+            "name": str(info.get("remark") or name),
+            "description": str(info.get("description") or ""),
+            "category": "模型服务",
+            "tags": [],
+            "builtin_type": name,
+            "preset": _preset_from_config(cfg),
+        })
+    return entries
+
+
+@router.get("/channel-catalog")
+async def get_channel_catalog(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    from monkeycode_compat.marketplace.channel_catalog import get_catalog
+    return await get_catalog()
+
+
+@router.post("/channel-catalog/refresh")
+async def refresh_channel_catalog(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    from monkeycode_compat.marketplace.channel_catalog import refresh
+    return await refresh()
+
+
+@router.post("/providers/{name}/apply-template")
+async def apply_provider_channel_template(
+    name: str,
+    data: dict,
+    token: str = Header(None, alias="Authorization"),
+):
+    """Apply a marketplace channel template without reading or writing accounts."""
+    operator = await _require_admin(token)
+    template_id = str((data or {}).get("template_id") or "").strip()
+    if not template_id:
+        raise HTTPException(status_code=400, detail="template_id 必填")
+
+    from channel_template_service import apply_channel_template
+    from monkeycode_compat.marketplace import config as marketplace_config
+    from monkeycode_compat.marketplace.validator import safe_item_id
+
+    settings = marketplace_config.consumer_settings
+    if not settings.enabled or "channels" not in settings.modules:
+        raise HTTPException(status_code=503, detail="消费侧渠道模板仓库未启用")
+    safe_id = safe_item_id(template_id.replace("/", "."))
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="template_id 非法")
+    raw_url = (
+        f"https://raw.githubusercontent.com/{settings.github_owner}/"
+        f"{settings.github_repo}/{settings.github_branch}/modules/channels/items/{safe_id}.json"
+    )
+    try:
+        import aiohttp
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(raw_url) as response:
+                if response.status != 200:
+                    raise HTTPException(status_code=404, detail=f"渠道模板下载失败: HTTP {response.status}")
+                manifest = await response.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"渠道模板下载失败: {exc}") from exc
+
+    current = await _read_provider_base_config(name)
+    old_config = dict(current)
+    try:
+        next_config, template_freeze_policy = apply_channel_template(current, manifest)
+        normalized_freeze_policy = validate_freeze_policy(template_freeze_policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 基础配置窄写明确不触碰 provider_accounts；账号数量只通过 COUNT 获取。
+    await _write_provider_base(name, next_config)
+    old_policy = await get_effective_provider_policy(name, refresh=True)
+    policy_payload = dict(old_policy)
+    policy_payload["name"] = policy_payload.get("name") or "default"
+    policy_payload["freeze_policy"] = normalized_freeze_policy
+    policy = await PostgresClient.upsert_provider_limit_policy(name, policy_payload)
+    clear_policy_cache(name)
+    await get_effective_provider_policy(name, refresh=True)
+    _apply_policy_to_runtime(name, policy)
+
+    pool = ModelClientPool.get_provider_pool(name)
+    if pool and pool.channel is not None:
+        pool.channel.update(_provider_extra(name, next_config))
+
+    accounts_count = await PostgresClient.count_provider_accounts(name)
+    await _log_operation(
+        operator,
+        "apply_channel_template",
+        "provider",
+        name,
+        old_config,
+        {
+            "template_id": next_config.get("channel_template_id"),
+            "template_version": next_config.get("channel_template_version"),
+            "channel_config_revision": next_config.get("channel_config_revision"),
+            "accounts_preserved": True,
+            "accounts_count": accounts_count,
+        },
+    )
+    return {
+        "ok": True,
+        "provider": name,
+        "channel_template": {
+            "id": next_config.get("channel_template_id"),
+            "version": next_config.get("channel_template_version"),
+            "applied_at": next_config.get("channel_template_applied_at"),
+        },
+        "channel_config_revision": next_config.get("channel_config_revision"),
+        "accounts_preserved": True,
+        "accounts_count": accounts_count,
+    }
+
+
+@router.get("/config/versions")
+async def get_configuration_versions(token: str = Header(None, alias="Authorization")):
+    """Aggregate channel configuration versions without returning account data."""
+    await _require_admin(token)
+    providers = await config.Config.get_providers()
+    items = []
+    for name in sorted(providers):
+        try:
+            base = await _read_provider_base_config(name)
+        except HTTPException:
+            continue
+        items.append({
+            "provider": name,
+            "display_name": base.get("remark") or name,
+            "channel_template": {
+                "id": base.get("channel_template_id") or "",
+                "version": base.get("channel_template_version") or "",
+                "applied_at": base.get("channel_template_applied_at") or "",
+            },
+            "channel_config_revision": int(base.get("channel_config_revision") or 0),
+            "config_updated_at": base.get("updated_at") or "",
+            "models_count": await PostgresClient.count_provider_models(name),
+            "accounts_count": await PostgresClient.count_provider_accounts(name),
+        })
+    return {"providers": items}
 
 
 @router.get("/builtin-providers")
@@ -4352,10 +4581,7 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
         rows.append({
             "upstream_model_id": upstream_id,
             "model_id": model_id,
-            "max_tokens": item.get("max_tokens"),
             "account_tpm": item.get("account_tpm"),
-            "thinking_mode": item.get("thinking_mode"),
-            "thinking_max_tokens": item.get("thinking_max_tokens"),
             "extra_config": item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {},
         })
     await PostgresClient.bulk_replace_provider_models(name, rows)
@@ -4377,10 +4603,7 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
         name,
         upstream_id,
         model_id,
-        max_tokens=data.get("max_tokens"),
         account_tpm=data.get("account_tpm"),
-        thinking_mode=data.get("thinking_mode"),
-        thinking_max_tokens=data.get("thinking_max_tokens"),
         extra_config=data.get("extra_config") if isinstance(data.get("extra_config"), dict) else {},
     )
     await _reload_provider_models_local(name)
@@ -4495,11 +4718,15 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
                 if v < 0 or v > 10:
                     raise HTTPException(status_code=400, detail="retry_count 需在 0-10 之间")
                 data["retry_count"] = v
+        if "extra_retry_status_codes" in data:
+            data["extra_retry_status_codes"] = _normalize_extra_retry_status_codes(data.get("extra_retry_status_codes"))
+        if "tags" in data:
+            data["tags"] = _normalize_provider_tags(data.get("tags"), strict=True)
         for key in (
-            "remark", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
+            "remark", "tags", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
             "supports_image_generation", "supports_video_generation", "supports_tts",
             "account_priority", "account_weight", "auto_update_models",
-            "timeout", "retry_count", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
+            "timeout", "retry_count", "extra_retry_status_codes", "health_check", "chat_protocols", "rate_limit", "billing_mode", "balance"
         ):
             if key in data:
                 cfg[key] = data[key]
@@ -4515,12 +4742,16 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
             ModelClientPool._provider_billing_mode[name] = cfg.get("billing_mode", "token")
 
         # 热更新：只更新现有 provider/AccountClient 字段，不重建账号池
-        # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态
-        if ModelClientPool.get_provider_pool(name):
-            _hot_update_custom_provider(name, cfg, changed_keys)
-        else:
-            # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
-            await _load_provider_runtime(name, cfg)
+        # 保留 RPM/TPM 窗口、冷却、in_flight、auth 缓存等运行时状态。
+        # 标签是运行时选路的筛选维度（rate_limiter 按 channel.tags 现取现判），
+        # 改标签必须刷新本机 pool.channel 快照，否则本机要等 60s 对账才生效——
+        # 故不再把 tags 排除在热更新之外。
+        if changed_keys:
+            if ModelClientPool.get_provider_pool(name):
+                _hot_update_custom_provider(name, cfg, changed_keys)
+            else:
+                # 渠道还没初始化（极少见，比如刚 create 完立刻改）— 走完整加载
+                await _load_provider_runtime(name, cfg)
         await _log_operation(token, "update_custom_provider", "provider", name, old_cfg, _scrub_relay_secret(dict(cfg)))
         return {"ok": True}
     except HTTPException as e:
@@ -4739,14 +4970,62 @@ _CONTEXT_LIMIT_PATTERNS = [
 ]
 
 
-# 降级探测目标 token 数枚举：超大探测未拿到上下文上限时，用「确定能处理」的绝对小尺寸验证模型连通性。
-# 不采用声称上下文的相对比例：声称值可能虚标，降级目的就是绕开虚标。
-_FALLBACK_SIZES: dict[str, int] = {
+# 窗口真实大小测试：用户选择/输入的「测试窗口大小」即本次实际请求的目标 token 数。
+# 不再用声称上下文的相对比例（声称值可能虚标），直接按指定窗口发送请求验证模型能否处理。
+# 保留 4k/8k/16k/32k 旧键以向前兼容老客户端，同时扩展更大窗口预设。
+WINDOW_SIZES: dict[str, int] = {
     "4k": 4000,
     "8k": 8000,
     "16k": 16000,
     "32k": 32000,
+    "64k": 64000,
+    "128k": 128000,
+    "200k": 200000,
+    "256k": 256000,
+    "512k": 512000,
+    "1m": 1_000_000,
 }
+
+# 窗口测试 token 数的安全边界：低于下限没意义，高于上限会拼出过大请求体拖垮上游/数据库。
+_WINDOW_MIN_TOKENS = 1000
+_WINDOW_MAX_TOKENS = 1_000_000
+
+
+def _parse_window_tokens(raw) -> tuple[int | None, str | None]:
+    """解析窗口大小输入为正整数 token 数。
+
+    接受预设键（4k/8k/.../1m，大小写不敏感）、纯数字字符串/整数（如 32768）、
+    以及带 k/m 后缀的写法（如 256k、1.5m 暂不支持小数，仅整数倍）。
+    返回 (tokens, error)：成功时 error=None；失败时 tokens=None、error 为中文原因。
+    """
+    if raw is None:
+        return None, "未提供测试窗口大小"
+    text = str(raw).strip().lower()
+    if not text:
+        return None, "未提供测试窗口大小"
+
+    # 预设键优先
+    if text in WINDOW_SIZES:
+        return WINDOW_SIZES[text], None
+
+    # 带后缀：256k / 1m
+    if text.endswith("k") or text.endswith("m"):
+        suffix = text[-1]
+        digits = text[:-1].replace(",", "").strip()
+        if not digits.isdigit():
+            return None, "窗口大小格式无法识别"
+        base = int(digits)
+        tokens = base * (1000 if suffix == "k" else 1_000_000)
+    elif text.replace(",", "").isdigit():
+        tokens = int(text.replace(",", ""))
+    else:
+        return None, "窗口大小必须是数字或预设键（如 8k、128k、1m）"
+
+    if tokens < _WINDOW_MIN_TOKENS:
+        return None, f"窗口大小不能小于 {_WINDOW_MIN_TOKENS} tokens"
+    if tokens > _WINDOW_MAX_TOKENS:
+        return None, f"窗口大小不能超过 {_WINDOW_MAX_TOKENS:,} tokens"
+    return tokens, None
 
 
 def _extract_context_limit(error_text) -> int | None:
@@ -4794,7 +5073,7 @@ def _collect_text_parts(value, parts: list[str], max_parts: int = 80) -> None:
 
 
 async def _build_context_probe_messages(target_tokens: int) -> list[dict]:
-    """用历史请求内容拼接自然的大消息，避免单行重复字符看起来像探测流量。"""
+    """按约 2 字符/token 拼接自然的大消息；这是跨模型 tokenizer 的近似目标值。"""
     target_chars = max(12000, target_tokens * 2)
     snippets: list[str] = []
     if PostgresClient.pool:
@@ -4851,20 +5130,36 @@ async def _build_context_probe_messages(target_tokens: int) -> list[dict]:
     return messages
 
 
-async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallback_size: str):
+async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallback_size: str, provider_name: str, username: str):
     """降级探测：用「确定能处理」的正常大小请求验证模型连通性。
 
-    超大探测未能解析出上下文上限时调用。max_tokens 固定 1024、非流式，
-    chat 循环正常结束即视为「模型能处理该大小」。返回降级结果字典与用于日志的
-    上下游快照。
+    超大探测未能解析出上下文上限时调用。流式、max_tokens 1024，chat 循环正常
+    结束即视为「模型能处理该大小」。返回降级结果字典。
+
+    日志与主探测同口径：先插入 requesting 行、结束后 update，api_key_name 统一为
+    admin-detect-model（不做区分），与普通请求日志一致。
     """
     fb_messages = await _build_context_probe_messages(target_tokens)
     fb_request_body = {
         "model": model_id,
         "messages": fb_messages,
         "max_tokens": 1024,
-        "stream": False,
+        "stream": True,
     }
+    fb_log_data = {
+        "request_id": f"req_{uuid.uuid4().hex[:12]}",
+        "api_key_name": "admin-detect-model",
+        "provider_name": provider_name,
+        "account_username": username,
+        "model": model_id,
+        "actual_model": model_id,
+        "endpoint": f"/admin/providers/{provider_name}/accounts/detect-model",
+        "success": False,
+        "status": "requesting",
+        "stream": True,
+        "request_body": fb_request_body,
+    }
+    fb_log_id = await PostgresClient.insert_request_log(fb_log_data)
 
     fb_upstream_headers: dict = {}
     fb_router_request_headers: dict = {}
@@ -4875,6 +5170,9 @@ async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallbac
         fb_upstream_headers.clear()
         if isinstance(headers, dict):
             fb_upstream_headers.update(headers)
+        status = (headers or {}).get(":status") if isinstance(headers, dict) else None
+        if status:
+            fb_log_data["upstream_status"] = str(status)
 
     def _fb_req_headers(headers):
         from security import sanitize_header_value
@@ -4905,19 +5203,21 @@ async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallbac
     fb_sample = ""
     try:
         async for chunk in client.provider.chat(
-            model_id, fb_messages, stream=False,
+            model_id, fb_messages, stream=True,
             response_headers_callback=_fb_resp_headers,
             router_request_headers_callback=_fb_req_headers,
             router_request_body_callback=_fb_req_body,
             router_response_body_callback=_fb_resp_body,
         ):
             if isinstance(chunk, dict):
-                # 提取少量返回文本作为成功佐证
                 if not fb_sample:
                     fb_sample = _extract_sample_text(chunk)
                 fb_router_response_body = chunk
             elif isinstance(chunk, str):
-                fb_err += chunk[:500]
+                # 流式 chunk 是 SSE 文本，作为成功佐证保留，不当作错误
+                if not fb_sample:
+                    fb_sample = chunk[:500]
+                fb_router_response_body = chunk
         # 循环正常结束：模型能处理该大小
         fb_ok = True
     except HTTPException as e:
@@ -4937,17 +5237,30 @@ async def _run_fallback_probe(client, model_id: str, target_tokens: int, fallbac
     if fb_sample:
         fallback["sample"] = fb_sample[:500]
 
-    log_snapshot = {
-        "request_body": fb_request_body,
-        "upstream_headers": dict(fb_upstream_headers) if fb_upstream_headers else None,
-        "router_request_headers": dict(fb_router_request_headers) if fb_router_request_headers else None,
-        "router_request_body": fb_router_request_body,
-        "router_response_body": fb_router_response_body,
+    fb_final: dict = {
+        "success": fb_ok,
+        "status": "ok" if fb_ok else "error",
         "duration_ms": fb_duration,
-        "ok": fb_ok,
-        "error": fb_err if not fb_ok else "",
+        "actual_model": model_id,
     }
-    return fallback, log_snapshot
+    if fb_ok:
+        fb_final["response_body"] = {"size": fallback_size, "target_tokens": target_tokens, "ok": True, "sample": fallback.get("sample")}
+    else:
+        fb_final["error"] = fb_err
+        fb_final["response_body"] = {"size": fallback_size, "target_tokens": target_tokens, "ok": False, "error": fb_err}
+    if fb_upstream_headers:
+        fb_final["response_headers"] = dict(fb_upstream_headers)
+    if fb_router_request_headers:
+        fb_final["router_request_headers"] = dict(fb_router_request_headers)
+    if fb_router_request_body is not None:
+        fb_final["router_request_body"] = fb_router_request_body
+    if fb_router_response_body is not None:
+        fb_final["router_response_body"] = fb_router_response_body
+    if fb_log_data.get("upstream_status"):
+        fb_final["upstream_status"] = fb_log_data["upstream_status"]
+    await PostgresClient.update_request_log(fb_log_id, fb_final)
+
+    return fallback
 
 
 def _extract_sample_text(chunk) -> str:
@@ -5116,6 +5429,19 @@ def _is_default_test_type(entry: dict | None) -> bool:
             and entry.get("body") == default.get("body")
         )
     return False
+
+
+def _select_test_endpoint_config(provider_cfg: dict, requested_protocol: str) -> dict | None:
+    """测试协议只选择已配置的协议行；返回原行以锁定其 path。"""
+    if not requested_protocol:
+        return None
+    raw_chat_protocols = provider_cfg.get("chat_protocols")
+    rows = [c for c in (raw_chat_protocols if isinstance(raw_chat_protocols, list) else []) if isinstance(c, dict)]
+    return next((
+        row for row in rows
+        if row.get("enabled", True)
+        and str(row.get("protocol") or "").lower() == requested_protocol
+    ), None)
 
 
 def _build_test_dispatch_input(
@@ -5447,6 +5773,8 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     # 保证「测试请求 == 真实客户端请求」闭环（不再写死 admin-test）。
     from main import dispatch_entry, _detect_client_type
 
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     pool = ModelClientPool.get_provider_pool(name)
     if not pool:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
@@ -5457,20 +5785,13 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
     if client_type not in _TEST_CLIENT_TYPES:
         client_type = "none"
     provider_cfg = await _read_provider_config(name)
-    # 前端可选指定 protocol 覆盖：按该协议选 chat_protocols 协议行下发 _endpoint_config，
-    # 让上游真的走那条协议线（path/preset/header/payload 形态都跟着切）。未指定时沿用渠道主协议。
+    # 测试选择协议只决定使用哪条已配置的 chat_protocols 行；该行的 path 必须原样下发，
+    # 客户端模拟随后即便改变 request_protocol/body 形态，也绝不能改变这条 path。
     requested_protocol = (data.get("protocol") or "").strip().lower()
     if requested_protocol and requested_protocol not in ("openai", "chat", "anthropic", "responses", "gemini"):
         requested_protocol = ""
     channel_protocol = (provider_cfg.get("protocol") or "openai").lower()
-    # 自定义渠道按所选 protocol 选一条匹配的 chat_protocols 协议行；同协议优先、否则取第一条。
-    # 仅当该行 protocol 与渠道主协议不同时才需要下发 _endpoint_config（否则 custom.py 会自动用主协议）。
-    selected_endpoint_config: dict | None = None
-    if requested_protocol and requested_protocol != channel_protocol:
-        raw_chat_protocols = provider_cfg.get("chat_protocols")
-        cps = [c for c in (raw_chat_protocols if isinstance(raw_chat_protocols, list) else []) if isinstance(c, dict)]
-        same = [c for c in cps if str(c.get("protocol") or "").lower() == requested_protocol and c.get("enabled", True)]
-        selected_endpoint_config = same[0] if same else None
+    selected_endpoint_config = _select_test_endpoint_config(provider_cfg, requested_protocol)
     endpoint = f"/admin/providers/{name}/accounts/test"
     results = []
 
@@ -5637,15 +5958,11 @@ async def test_provider_accounts(name: str, data: dict, token: str = Header(None
 
 @router.post("/providers/{name}/accounts/detect-model")
 async def detect_provider_model(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    """渠道实际模型探测。
+    """测试指定渠道模型能否真实处理用户选择/输入的上下文窗口大小。
 
-    入参只需渠道名 + 渠道模型 id（可选 username）。后端用该模型在 model_metadata
-    中查到的声称上下文长度 max_context_tokens 作为基准，构造一个略大于它的超大
-    消息体故意触发「上下文长度超限」错误，从报错文本中解析出实际支持的最大 token
-    数，再反查 model_metadata 中 context_length 与之接近的模型，推断底层真实模型。
-
-    若该模型在 metadata 中没有 max_context_tokens，则用一个兜底值（256000，覆盖
-    绝大多数模型）作为基准。
+    window_tokens（兼容旧字段 fallback_size）就是本次实际请求的目标 token 数；后端不会
+    再按 metadata 自动放大，也不会在失败后追加第二次降级请求。metadata 声明窗口仅作
+    结果对照展示。消息体按约 2 字符/token 构造，因此 token 数是跨模型 tokenizer 的近似值。
     """
     await _require_admin(token)
     pool = ModelClientPool.get_provider_pool(name)
@@ -5664,27 +5981,36 @@ async def detect_provider_model(name: str, data: dict, token: str = Header(None,
     upstream_model_id = (data.get("upstream_model_id") or data.get("model") or "").strip()
     if not upstream_model_id:
         raise HTTPException(status_code=400, detail="必须提供 upstream_model_id（渠道模型 id）")
-    stream = bool(data.get("stream", False))
+    # 探测强制流式：超大请求体走流式不会被 SDK/HTTP 超时 guard 拦截，
+    # 也无需为探测单独设置超时（上游对超大请求通常会立即拒绝）。
+    stream = True
 
-    # 降级探测大小（超大探测未拿到上限时用，验证模型连通性）。默认 8k。
-    fallback_size = (data.get("fallback_size") or "8k").strip().lower()
-    if fallback_size not in _FALLBACK_SIZES:
-        fallback_size = "8k"
-    fallback_tokens = _FALLBACK_SIZES[fallback_size]
+    # 窗口真实大小测试：用户选择/输入的窗口 token 数即本次请求目标，只做这一次，
+    # 不叠加降级请求、不依赖 metadata 自动扩容。
+    window_raw = data.get("window_tokens", data.get("fallback_size", "8k"))
+    target_tokens, size_err = _parse_window_tokens(window_raw)
+    if size_err:
+        raise HTTPException(status_code=400, detail=f"窗口大小无效：{size_err}")
+    target_size = str(window_raw).strip().lower() or "8k"  # 保留原始输入展示
 
-    # 1) 去模型数据库查这个模型声称的上下文长度
-    declared_limit = await PostgresClient.get_model_max_context_tokens(upstream_model_id)
-    # 兜底：metadata 没有记录时，用 256000（覆盖 200K 级模型）
-    base_limit = declared_limit if declared_limit and declared_limit > 0 else 256000
-    # 2) 探测目标 = 声称值 + 一个保证超限的 buffer（额外 50% 或至少 +64000）
-    probe_tokens = int(base_limit * 1.5) + 64000
+    # 声明窗口仅作结果对照展示，不参与探测目标计算；用 model_metadata 当前真相源而非旧表。
+    declared_limit: int | None = None
+    try:
+        from model_metadata import get_model_metadata
+        model_metadata, _ = await get_model_metadata(upstream_model_id)
+        declared_limit = model_metadata.get("max_context_tokens")
+        if not isinstance(declared_limit, int) or declared_limit <= 0:
+            declared_limit = None
+    except Exception:
+        declared_limit = None
 
-    # 3) 从历史请求数据库拼接自然的大消息体，避免单行重复字符像探测流量
-    probe_messages = await _build_context_probe_messages(probe_tokens)
+    # 构造探测消息体；固定输出预算让误差收敛到窗口大小本身。
+    probe_messages = await _build_context_probe_messages(target_tokens)
+    max_tokens = 1024
     probe_request_body = {
         "model": upstream_model_id,
         "messages": probe_messages,
-        "max_tokens": 64000,
+        "max_tokens": max_tokens,
         "stream": stream,
     }
 
@@ -5702,10 +6028,12 @@ async def detect_provider_model(name: str, data: dict, token: str = Header(None,
             "actual_model": upstream_model_id,
             "endpoint": f"/admin/providers/{name}/accounts/detect-model",
             "success": False,
-            "status": "error",
+            "status": "requesting",
             "stream": stream,
             "request_body": probe_request_body,
         }
+        # 与普通请求一致：先插入 requesting 行，探测结束后再 update 结果。
+        log_id = await PostgresClient.insert_request_log(log_data)
         upstream_headers: dict = {}
         upstream_request_headers: dict = {}
         router_request_body: dict | None = None
@@ -5750,99 +6078,64 @@ async def detect_provider_model(name: str, data: dict, token: str = Header(None,
         }
 
         raw_error = ""
-        detected = False
-        actual_limit: int | None = None
-        matched_models: list[str] = []
+        response_sample = ""
+        succeeded = False
         try:
-            async for chunk in c.provider.chat(upstream_model_id, probe_messages, stream=stream, **chat_kwargs):
-                # 对于超大请求，正常情况不应该成功（应触发超限错误）；
-                # 若真的成功返回了，收集 response body 以便排查。
+            async for chunk in c.provider.chat(
+                upstream_model_id, probe_messages,
+                stream=True, max_tokens=max_tokens, **chat_kwargs,
+            ):
+                # 直接窗口测试：正常走完即视为该窗口可处理；异常才落入 except 分支记录错误。
                 if isinstance(chunk, dict):
                     router_response_body = chunk
                 elif isinstance(chunk, str):
-                    raw_error += chunk[:2000]
-            # 循环正常结束（没抛异常）：上游没有拦截，可能实际上下文比探测量还大
-            raw_error = raw_error or f"上游未报错：请求体（约 {probe_tokens} tokens）未触发上下文长度限制，实际模型可能支持更大上下文"
+                    if not response_sample:
+                        response_sample = chunk[:2000]
+                    router_response_body = chunk
+            succeeded = True
         except HTTPException as e:
             raw_error = _format_admin_error(getattr(e, "detail", str(e)) or str(e))
-            actual_limit = _extract_context_limit(raw_error)
-            detected = actual_limit is not None
         except Exception as e:
             raw_error = _format_admin_error(getattr(e, "message", str(e)) or str(e))
-            actual_limit = _extract_context_limit(raw_error)
-            detected = actual_limit is not None
-
-        if detected and actual_limit:
-            matched_models = await PostgresClient.find_models_by_context_length(actual_limit, tolerance=0.02)
-
-        # 降级探测：超大探测未拿到上下文上限时，用「确定能处理」的正常大小再发一次，验证模型连通性。
-        fallback_result = None
-        if not detected:
-            fallback_result, fb_log = await _run_fallback_probe(c, upstream_model_id, fallback_tokens, fallback_size)
-            # 降级探测单独记一条 request_log，与主探测区分（渠道请求逐条记录）
-            fb_log_data = {
-                "request_id": f"req_{uuid.uuid4().hex[:12]}",
-                "api_key_name": "admin-detect-model-fallback",
-                "provider_name": name,
-                "account_username": c.username,
-                "model": upstream_model_id,
-                "actual_model": upstream_model_id,
-                "endpoint": f"/admin/providers/{name}/accounts/detect-model",
-                "success": bool(fb_log["ok"]),
-                "status": "ok" if fb_log["ok"] else "error",
-                "stream": False,
-                "request_body": fb_log["request_body"],
-                "duration_ms": fb_log["duration_ms"],
-            }
-            if fb_log["ok"]:
-                fb_log_data["response_body"] = {"fallback": True, "size": fallback_size, "target_tokens": fallback_tokens, "sample": fallback_result.get("sample")}
-            else:
-                fb_log_data["error"] = fb_log["error"]
-                fb_log_data["response_body"] = {"fallback": True, "size": fallback_size, "target_tokens": fallback_tokens, "error": fb_log["error"]}
-            if fb_log["upstream_headers"]:
-                fb_log_data["response_headers"] = fb_log["upstream_headers"]
-            if fb_log["router_request_headers"]:
-                fb_log_data["router_request_headers"] = fb_log["router_request_headers"]
-            if fb_log["router_request_body"] is not None:
-                fb_log_data["router_request_body"] = fb_log["router_request_body"]
-            if fb_log["router_response_body"] is not None:
-                fb_log_data["router_response_body"] = fb_log["router_response_body"]
-            await PostgresClient.insert_request_log(fb_log_data)
 
         duration_ms = int((time.time() - start_time) * 1000)
         result: dict = {
             "username": c.username,
-            "ok": detected,
-            "detected": detected,
-            "declared_limit": declared_limit,
-            "probe_tokens": probe_tokens,
+            "ok": succeeded,
+            "target_tokens": target_tokens,
+            "target_size": target_size,
             "duration_ms": duration_ms,
         }
-        if actual_limit is not None:
-            result["actual_limit"] = actual_limit
-        if matched_models:
-            result["matched_models"] = matched_models
+        if declared_limit is not None:
+            result["declared_limit"] = declared_limit
+        if succeeded:
+            result["verified_tokens"] = target_tokens
+        if response_sample:
+            result["sample"] = response_sample[:500]
         if raw_error:
             result["error_message"] = raw_error
-        if fallback_result is not None:
-            result["fallback"] = fallback_result
-        if detected:
-            log_data["status"] = "ok"
-            log_data["success"] = True
-            log_data["response_body"] = {"detected": True, "actual_limit": actual_limit, "matched_models": matched_models, "declared_limit": declared_limit, "probe_tokens": probe_tokens}
+        final_log: dict = {
+            "success": succeeded,
+            "status": "ok" if succeeded else "error",
+            "duration_ms": duration_ms,
+            "actual_model": upstream_model_id,
+        }
+        if succeeded:
+            final_log["response_body"] = {"verified": True, "verified_tokens": target_tokens, "target_tokens": target_tokens, "target_size": target_size, "declared_limit": declared_limit, "sample": response_sample[:500] if response_sample else None}
         else:
-            log_data["error"] = raw_error
-            log_data["response_body"] = {"detected": False, "error": raw_error, "declared_limit": declared_limit, "probe_tokens": probe_tokens}
+            final_log["error"] = raw_error
+            final_log["response_body"] = {"verified": False, "error": raw_error, "target_tokens": target_tokens, "target_size": target_size, "declared_limit": declared_limit}
         if upstream_headers:
-            log_data["response_headers"] = dict(upstream_headers)
+            final_log["response_headers"] = dict(upstream_headers)
         if upstream_request_headers:
-            log_data["router_request_headers"] = dict(upstream_request_headers)
+            final_log["router_request_headers"] = dict(upstream_request_headers)
         if router_request_body is not None:
-            log_data["router_request_body"] = router_request_body
+            final_log["router_request_body"] = router_request_body
         if router_response_body is not None:
-            log_data["router_response_body"] = router_response_body
-        log_data["duration_ms"] = duration_ms
-        await PostgresClient.insert_request_log(log_data)
+            final_log["router_response_body"] = router_response_body
+        if log_data.get("upstream_status"):
+            final_log["upstream_status"] = log_data["upstream_status"]
+        await PostgresClient.update_request_log(log_id, final_log)
         results.append(result)
     return {"ok": True, "results": results}
 
@@ -5994,6 +6287,151 @@ async def batch_set_account_switch(name: str, data: dict, token: str = Header(No
     return {"ok": True, "changed": len(changed)}
 
 
+@router.post("/providers/{name}/accounts/batch-add")
+async def batch_add_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """批量新增账号。所有行先校验，任一行失败时不写入账号。"""
+    await _require_admin(token)
+    rows = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=400, detail="accounts 必须为非空数组")
+
+    cfg = await _read_provider_config(name)
+    existing = {str(a.get("username")) for a in cfg.get("accounts", []) if a.get("username")}
+    seen: set[str] = set()
+    proxies = _read_proxies()
+    prepared: list[dict] = []
+    for index, raw in enumerate(rows, 1):
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail=f"第 {index} 行必须为对象")
+        account = dict(raw)
+        username = str(account.get("username") or "").strip()
+        if not username:
+            raise HTTPException(status_code=400, detail=f"第 {index} 行缺少用户名")
+        if username in existing or username in seen:
+            raise HTTPException(status_code=400, detail=f"第 {index} 行账号 '{username}' 已存在或重复")
+        account["username"] = username
+        account.setdefault("switch", True)
+        prepared.append(_normalize_account_proxy_ref(account, proxies))
+        seen.add(username)
+
+    persisted: list[str] = []
+    try:
+        for account in prepared:
+            await _persist_account(name, account)
+            persisted.append(account["username"])
+    except Exception as exc:
+        for username in persisted:
+            try:
+                await _remove_account_row(name, username)
+            except Exception:
+                logger.exception("batch account add rollback failed: %s", username)
+        raise HTTPException(status_code=500, detail=f"批量新增失败: {exc}") from exc
+
+    rpm = _provider_rpm(cfg)
+    extra = _provider_extra(name, cfg)
+    if ModelClientPool.get_provider_pool(name):
+        for account in prepared:
+            _reload_account_into_pool(name, account, rpm, extra, proxies)
+    else:
+        # 批量写入后重读，避免用写入前的 cfg 启动缺少新账号的运行池。
+        await _load_provider_runtime(name, await _read_provider_config(name))
+    await _log_operation(token, "batch_add_account", "account", name, None, {"provider": name, "accounts": _scrub_relay_secret(prepared)})
+    await _publish_channel_event(name)
+    return {"ok": True, "added": persisted, "count": len(persisted)}
+
+
+@router.post("/providers/{name}/accounts/batch-delete")
+async def batch_delete_accounts(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """批量删除账号，返回逐项结果并为每个成功删除项保留备份。"""
+    await _require_admin(token)
+    usernames = data.get("usernames") if isinstance(data, dict) else None
+    if not isinstance(usernames, list) or not usernames:
+        raise HTTPException(status_code=400, detail="usernames 必须为非空数组")
+    cfg = await _read_provider_config(name)
+    accounts = cfg.get("accounts", [])
+    results: list[dict] = []
+    deleted: list[str] = []
+    for raw_username in usernames:
+        username = str(raw_username or "").strip()
+        account = next((a for a in accounts if a.get("username") == username), None)
+        if not username or account is None:
+            results.append({"username": username, "ok": False, "error": "账号不存在"})
+            continue
+        try:
+            _write_delete_backup("account", f"{name}-{username}", {
+                "provider": name,
+                "username": username,
+                "account": account,
+                "provider_config": cfg,
+            })
+            removed = await _remove_account_row(name, username)
+            if not removed:
+                raise RuntimeError("账号未被删除")
+            _remove_account_from_pool(name, username)
+            await _cleanup_account_routes(name, username)
+            deleted.append(username)
+            results.append({"username": username, "ok": True})
+        except Exception as exc:
+            results.append({"username": username, "ok": False, "error": str(exc)})
+    if deleted:
+        await _log_operation(token, "batch_delete_account", "account", name, {"provider": name, "usernames": deleted}, None)
+        await _publish_channel_event(name)
+    failed = [item for item in results if not item["ok"]]
+    return {"ok": not failed, "deleted": deleted, "failed": failed, "results": results, "count": len(deleted)}
+
+
+@router.post("/providers/{name}/accounts/batch-proxy")
+async def batch_update_account_proxy(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """批量修改账号代理；proxy 为空表示清除代理。"""
+    await _require_admin(token)
+    usernames = data.get("usernames") if isinstance(data, dict) else None
+    if not isinstance(usernames, list) or not usernames:
+        raise HTTPException(status_code=400, detail="usernames 必须为非空数组")
+    proxy_value = data.get("proxy")
+    if proxy_value is not None and not isinstance(proxy_value, str):
+        raise HTTPException(status_code=400, detail="proxy 必须为字符串或 null")
+    cfg = await _read_provider_config(name)
+    accounts = cfg.get("accounts", [])
+    by_username = {a.get("username"): a for a in accounts}
+    normalized_usernames = list(dict.fromkeys(str(u or "").strip() for u in usernames))
+    missing = [u for u in normalized_usernames if not u or u not in by_username]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"账号不存在: {', '.join(missing)}")
+
+    proxies = _read_proxies()
+    proxy_ref = (proxy_value or "").strip()
+    if proxy_ref and not _find_proxy(proxies, proxy_ref):
+        raise HTTPException(status_code=400, detail="代理不存在或已从代理池移除")
+    old_accounts = {u: dict(by_username[u]) for u in normalized_usernames}
+    updated: list[str] = []
+    try:
+        for username in normalized_usernames:
+            merged = dict(by_username[username])
+            if proxy_ref:
+                merged["proxy"] = proxy_ref
+            else:
+                merged.pop("proxy", None)
+                merged.pop("proxy_id", None)
+            merged = _normalize_account_proxy_ref(merged, proxies)
+            await _persist_account(name, merged)
+            by_username[username].clear()
+            by_username[username].update(merged)
+            _reload_account_into_pool(name, merged, _provider_rpm(cfg), _provider_extra(name, cfg), proxies)
+            updated.append(username)
+    except Exception as exc:
+        for username in updated:
+            try:
+                await _persist_account(name, old_accounts[username])
+                _reload_account_into_pool(name, old_accounts[username], _provider_rpm(cfg), _provider_extra(name, cfg), proxies)
+            except Exception:
+                logger.exception("batch proxy rollback failed: %s", username)
+        raise HTTPException(status_code=500, detail=f"批量修改代理失败: {exc}") from exc
+
+    await _log_operation(token, "batch_update_account_proxy", "account", name, None, {"provider": name, "usernames": updated, "proxy": proxy_ref or None})
+    await _publish_channel_event(name)
+    return {"ok": True, "updated": updated, "count": len(updated)}
+
+
 # ==================== OAuth Device Flow (已废弃) ====================
 # 旧的基于运行池实例 + provider._pending_device_auth 的 device flow 已移除，
 # 统一走 /providers/{name}/accounts/auth/{start,status,cancel}（Redis + 中央扫描器）。
@@ -6020,6 +6458,9 @@ async def cancel_oauth_device_flow(name: str, token: str = Header(None, alias="A
 
 
 # ==================== 代理池管理 ====================
+# 节点 Release 下载源（release_owner/repo/tag + github_proxy_id）已整体作废：
+# 节点程序版本改由市场 node-versions 模块发布与下载，市场仓库地址在
+# /api/v1/marketplace/admin/source-config（资源中心「配置」Tab）统一管理。
 
 @router.get("/config/proxies")
 async def get_proxies(token: str = Header(None, alias="Authorization")):
@@ -6038,12 +6479,136 @@ async def update_proxies(data: list[dict], token: str = Header(None, alias="Auth
     # 异步等待持久化 + 配置缓存刷新完成，再原地刷新运行态代理并广播跨实例事件。
     await _write_json_async(CONFIG_FILE, cfg)
     update_result = _hot_update_proxy_pool(proxies)
+    # 同步本实例共享 ProxyManager 的配置缓存（含剪掉已删除条目 + 关闭残留实例），
+    # 否则改代理 url/密码/模式在本实例要等 Redis 自收 EVENT_PROXY 或 60s 对账才生效；
+    # Redis 不可用时会最长滞后 60s。其它实例仍由 _publish_proxy_event 兜底。
+    try:
+        from proxy_utils import sync_proxy_manager_configs
+        await sync_proxy_manager_configs(proxies)
+    except Exception as exc:
+        logger.warning(f"[admin] ProxyManager 代理配置同步失败: {exc}")
     await _publish_proxy_event()
     await _log_operation(token, "update_proxies", "proxy", "proxies", _scrub_relay_secret(old_proxies), _scrub_relay_secret(proxies))
     return {"ok": True, "count": len(proxies), "hot_reloaded": update_result["changed"]}
 
 
-# ==================== 通知中心 ====================
+# ==================== 全局配置聚合（各 Tab 独立读写） ====================
+# 市场仓库源配置不属于这里：由 monkeycode marketplace 的
+# /api/v1/marketplace/admin/source-config 统一管理。
+
+@router.get("/global-config/run-mode")
+async def get_global_run_mode_config(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _read_json(CONFIG_FILE)
+    return {"debug": bool((cfg.get("system") or {}).get("debug", False))}
+
+
+@router.put("/global-config/run-mode")
+async def update_global_run_mode_config(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    if not isinstance(data, dict) or not isinstance(data.get("debug"), bool):
+        raise HTTPException(status_code=400, detail="debug 必须是 boolean")
+    result = await update_system_config(debug=data["debug"], token=token)
+    return result
+
+
+@router.get("/global-config/proxy-pool")
+async def get_global_proxy_pool_config(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    return {"proxies": _normalize_proxies(_read_json(CONFIG_FILE).get("proxies", []))}
+
+
+@router.put("/global-config/proxy-pool")
+async def update_global_proxy_pool_config(data: list[dict], token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    result = await update_proxies(data, token=token)
+    return {"ok": result.get("ok", True), "count": result.get("count", 0)}
+
+
+@router.get("/global-config/channels")
+async def get_global_channels_config(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    cfg = _strip_bootstrap_config(_read_json(CONFIG_FILE))
+    retry = dict(cfg.get("retry") or {})
+    if "context_overflow_not_retryable_enabled" not in retry:
+        retry["context_overflow_not_retryable_enabled"] = config.DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED
+    if "output_interception_rules" not in retry:
+        retry["output_interception_rules"] = config.DEFAULT_OUTPUT_INTERCEPTION_RULES
+    if "output_interception_rules" in retry:
+        retry["output_interception_rules"] = _clean_output_interception_rules(retry["output_interception_rules"])
+    account_test = dict(cfg.get("account_test") or {})
+    account_test["types"] = _clean_test_types(account_test.get("types"))
+    return {
+        "scheduled": {"model_refresh": dict(cfg.get("model_refresh") or {}), "message_delete": dict(cfg.get("message_delete") or {})},
+        "retry": retry,
+        "stream": dict(cfg.get("stream") or {}),
+        "rate_limit": dict(cfg.get("rate_limit") or {}),
+        "account_test": account_test,
+        "header_templates": await PostgresClient.get_header_templates(),
+    }
+
+
+@router.put("/global-config/channels")
+async def update_global_channels_config(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="渠道配置必须是对象")
+    cfg = await _read_json_async(CONFIG_FILE)
+    if isinstance(data.get("scheduled"), dict):
+        scheduled = data["scheduled"]
+        for key in ("model_refresh", "message_delete"):
+            if isinstance(scheduled.get(key), dict):
+                cfg[key] = dict(cfg.get(key) or {}) | scheduled[key]
+    for key in ("retry", "stream", "rate_limit"):
+        if isinstance(data.get(key), dict):
+            if key == "retry":
+                patch = dict(data[key])
+                if "non_retryable_parameter_errors" in patch:
+                    patch["non_retryable_parameter_errors"] = _clean_non_retryable_rules(patch["non_retryable_parameter_errors"])
+                if "output_interception_rules" in patch:
+                    patch["output_interception_rules"] = _clean_output_interception_rules(patch["output_interception_rules"])
+                cfg[key] = dict(cfg.get(key) or {}) | patch
+            elif key == "rate_limit":
+                # Reuse the existing normalizer and preserve the isolated Tab semantics.
+                raw = data[key]
+                codes = raw.get("status_codes", (cfg.get(key) or {}).get("status_codes", [429]))
+                if isinstance(codes, (int, str)): codes = [codes]
+                codes = [int(x) for x in codes if str(x).lstrip("-").isdigit() and 100 <= int(x) <= 599]
+                cfg[key] = {"status_codes": list(dict.fromkeys(codes)) or [429], "cooldown_seconds": max(0, int(raw.get("cooldown_seconds", 60))), "exception_cooldown_seconds": max(0, int(raw.get("exception_cooldown_seconds", 30)))}
+            else:
+                cfg[key] = dict(cfg.get(key) or {}) | data[key]
+    if isinstance(data.get("account_test"), dict) and "types" in data["account_test"]:
+        cfg.setdefault("account_test", {})["types"] = _clean_test_types(data["account_test"]["types"])
+    await _write_json_async(CONFIG_FILE, cfg)
+    if isinstance(data.get("header_templates"), list):
+        saved = await PostgresClient.set_header_templates(_normalize_header_templates(data["header_templates"]))
+        ModelClientPool.set_header_template_cache(saved)
+        await runtime_sync.publish(runtime_sync.EVENT_HEADER_TEMPLATES, "__default__")
+    await _log_operation(token, "update_global_channels_config", "global_config", "channels", None, {k: data[k] for k in data if k != "header_templates"})
+    return {"ok": True}
+
+
+@router.get("/global-config/models")
+async def get_global_models_config(token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    tokenizer = _read_json(CONFIG_FILE).get("tokenizer") or {}
+    thinking = await get_thinking_global_config(token=token)
+    metadata = await _mm.list_metadata_from_db_async()
+    return {"tokenizer_rules": tokenizer.get("rules") if isinstance(tokenizer.get("rules"), list) else [], "thinking": thinking, "owned_by_options": (await get_owned_by_list(token=token)).get("owned_by", []), "default_metadata": metadata.get("default")}
+
+
+@router.put("/global-config/models")
+async def update_global_models_config(data: dict, token: str = Header(None, alias="Authorization")):
+    await _require_admin(token)
+    if "tokenizer_rules" in data:
+        await update_tokenizer_rules({"rules": data["tokenizer_rules"]}, token=token)
+    if isinstance(data.get("thinking"), dict):
+        await update_thinking_global_config(data["thinking"], token=token)
+    if isinstance(data.get("default_metadata"), dict):
+        await update_model_metadata_default(data["default_metadata"], token=token)
+    return {"ok": True}
+
+
 
 @router.get("/notifications")
 async def query_notifications(
@@ -6182,6 +6747,28 @@ async def get_recent_logs(limit: int = 50, token: str = Header(None, alias="Auth
     return logs
 
 
+async def _attach_provider_remark(rows: list[dict]) -> None:
+    """给请求日志行附带 provider_remark（渠道备注/显示名）。
+
+    请求日志页只展示渠道名，不再前端拉全量渠道列表做 id→remark 反查；remark 由这里
+    从配置内存快照补到每行。渠道已删除（快照里没有）时留空，前端回落到 provider_name
+    （即渠道 id）。一次调用只读一次 get_providers()，列表/详情均 O(行数)。
+    """
+    if not rows:
+        return
+    try:
+        provider_configs = await config.Config.get_providers() or {}
+    except Exception:
+        provider_configs = {}
+    for row in rows:
+        name = row.get("provider_name")
+        if not name:
+            continue
+        cfg = provider_configs.get(name) if isinstance(provider_configs, dict) else None
+        remark = ((cfg or {}).get("remark") or "")
+        row["provider_remark"] = remark.strip() if isinstance(remark, str) else ""
+
+
 @router.get("/request-logs")
 async def query_request_logs(
     provider_name: str = "",
@@ -6220,7 +6807,9 @@ async def query_request_logs(
         # 日志归档已下线，source 只查实时主表；保留字段向后兼容前端默认值。
         "source": "live",
     }
-    return await PostgresClient.query_request_logs(filters, min(limit, 500), offset)
+    result = await PostgresClient.query_request_logs(filters, min(limit, 500), offset)
+    await _attach_provider_remark(result.get("rows", []))
+    return result
 
 
 @router.get("/request-logs/{log_id}")
@@ -6229,6 +6818,9 @@ async def get_request_log_detail(log_id: int, token: str = Header(None, alias="A
     row = await PostgresClient.get_request_log_detail(log_id)
     if not row:
         raise HTTPException(status_code=404, detail="日志不存在")
+    # 顶部行 + 同 request_id 的兄弟 attempts 一次性补 remark，详情弹窗的渠道列与
+    # AttemptsView 都能直接显示备注名，无需前端再查渠道列表。
+    await _attach_provider_remark([row, *(row.get("attempts") or [])])
     return row
 
 
@@ -6571,7 +7163,10 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
     if not model_id:
         raise HTTPException(status_code=400, detail="model_id 必填")
     cleaned = _clean_metadata_payload(data)
-    merged = await _mm.upsert_metadata_async(model_id, cleaned)
+    try:
+        merged = await _mm.upsert_metadata_async(model_id, cleaned)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     await _after_metadata_write(model_id)
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}

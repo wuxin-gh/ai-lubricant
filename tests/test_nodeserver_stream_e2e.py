@@ -30,7 +30,7 @@ from node_server import agentcompose_v2_pb2 as pb
 from node_server import crypto, envelope
 from node_server.connect_stream import node_connect_asgi
 from node_server.registry import OutputSink, Registry
-from node_server.service import NodeService
+from node_server.service import Code, NodeService, RPCError
 from node_server.store import node_store
 
 _MASTER_KEY_HEX = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -182,6 +182,11 @@ async def test_full_handshake_dispatch_and_follow(db, service):
     online = {n.node_id: n.online for n in listed.nodes}
     assert online.get(node_id) is True
 
+    # The authoritative global public-IP lookup snapshot follows registration.
+    kind, public_ip_config = await ch.next_downstream()
+    assert kind == "frame"
+    assert public_ip_config.WhichOneof("frame") == "public_ip_lookup_config"
+
     # 5. Bind a follow sink, then dispatch a session; the CreateSession command
     #    must arrive on the node downstream, and our ack unblocks dispatch.
     got_output: list[bytes] = []
@@ -223,6 +228,51 @@ async def test_full_handshake_dispatch_and_follow(db, service):
     ch.disconnect()
     await asyncio.wait_for(handler, timeout=2.0)
     assert service.registry.lookup(node_id) is None
+
+
+@pytest.mark.asyncio
+async def test_dispatch_rejects_registered_connection_with_stale_heartbeat(db, service):
+    node_id, secret_b32 = await _onboard_approved_execution(service)
+    ch = FakeNodeChannel()
+    scope = {"type": "http", "method": "POST", "path": "/agentcompose.v2.NodeService/NodeConnect"}
+    handler = asyncio.create_task(node_connect_asgi(scope, ch.receive, ch.send, service))
+
+    _kind, _hello = await ch.next_downstream()
+    secret = crypto.decode_secret(secret_b32)
+    reg = pb.NodeUpstreamFrame()
+    reg.register.CopyFrom(
+        pb.NodeRegister(
+            node_id=node_id,
+            totp_code=crypto.generate(secret, crypto.utc_now()),
+            capabilities=pb.NodeCapabilities(os="linux", arch="amd64", providers=["claude"]),
+        )
+    )
+    ch.feed_upstream(reg)
+    _kind, registered = await ch.next_downstream()
+    assert registered.WhichOneof("frame") == "registered"
+
+    for _ in range(50):
+        if service.registry.lookup(node_id) is not None:
+            break
+        await asyncio.sleep(0.01)
+    conn = service.registry.lookup(node_id)
+    assert conn is not None
+
+    # Keep the stream registered but move both liveness timestamps beyond the
+    # timeout. This is the exact window in which connected=true yet online=false.
+    from datetime import timedelta
+
+    conn.connected_at = crypto.utc_now() - timedelta(minutes=2)
+    conn._last_heartbeat_at = crypto.utc_now() - timedelta(minutes=2)
+    req = pb.DispatchSessionRequest(node_id=node_id)
+    req.session.provider = "claude"
+    with pytest.raises(RPCError) as exc_info:
+        await service.dispatch_session(req)
+    assert exc_info.value.code == Code.UNAVAILABLE
+    assert "heartbeat stale" in str(exc_info.value)
+
+    ch.disconnect()
+    await asyncio.wait_for(handler, timeout=2.0)
 
 
 @pytest.mark.asyncio

@@ -17,49 +17,93 @@
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>部署文档</h1><p class="desc">覆盖 Docker Compose、源码/裸机、独立前端 nginx、节点控制服务和生产运维。文档站自身不进入这些应用部署，单独作为静态网站发布。</p></header>
+<header class="hero"><h1>部署文档</h1><p class="desc">覆盖 Docker Compose、源码/裸机、独立前端 nginx、节点控制服务、市场与外部资源平台和生产运维。文档站自身不进入这些应用部署，单独作为静态网站发布。</p></header>
 
-<div class="toc"><strong>本页目录</strong><a href="#choose">部署方式</a><a href="#prepare">部署前准备</a><a href="#compose">Docker Compose</a><a href="#source">源码部署</a><a href="#frontend">前端部署</a><a href="#node">节点控制服务</a><a href="#mobile">移动端发布</a><a href="#ops">生产运维</a></div>
+<div class="toc"><strong>本页目录</strong><a href="#choose">部署方式</a><a href="#prepare">部署前准备</a><a href="#compose">Docker Compose</a><a href="#source">源码部署</a><a href="#frontend">前端部署</a><a href="#market">市场与资源平台</a><a href="#node">节点控制服务</a><a href="#mobile">移动端发布</a><a href="#ops">生产运维</a></div>
 
 <h2 id="choose">1. 选择部署方式</h2>
 <div class="table-wrap"><table><thead><tr><th>方式</th><th>适用场景</th><th>当前仓库提供</th><th>你还需要准备</th></tr></thead><tbody>
 <tr><td>Docker Compose</td><td>快速搭建数据服务与依赖</td><td>PostgreSQL、Redis、model-api；ClickHouse 可选</td><td>前端、node_server、TLS 入口需另行部署</td></tr>
 <tr><td>源码/裸机</td><td>生产环境、调试和定制</td><td>Python 入口与 requirements</td><td>PG/Redis、进程守护、反向代理、备份</td></tr>
-<tr><td>完整 Web 平台</td><td>提供 /console 与 /manager</td><td>web/user-frontend 源码与 nginx 静态镜像模板</td><td>构建 dist；在外层 nginx 配置 API 反代</td></tr>
+<tr><td>完整 Web 平台</td><td>提供 /console 与 /manager</td><td>user-frontend 源码与 nginx 静态镜像模板</td><td>构建 dist；在外层 nginx 配置 API 反代</td></tr>
 <tr><td>Agent 节点系统</td><td>远程任务、编辑器、终端、文件和节点出口</td><td>Python 控制服务与 Go 节点源码/产物</td><td>8003 可达地址、持久化密钥、节点安装</td></tr>
+<tr><td>市场与资源平台（可选）</td><td>MCP / Skill / 插件外部市场，服务端代管写入 + 前端直接消费</td><td>model-api 内置 <code>[marketplace]</code> 配置 + <code>/manager/marketplace-admin</code> 管理页</td><td>一个公开 GitHub 仓库（市场数据真相源）。只看市场只需填一行仓库地址；要管市场再加 fine-grained token。前端零配置</td></tr>
 </tbody></table></div>
 
 <h2 id="prepare">2. 部署前准备</h2>
 <h3 id="requirements">2.1 基础要求</h3>
 <ul>
   <li>数据服务：Python 3.11（Dockerfile 基线）、可访问的 PostgreSQL 和 Redis。</li>
-  <li>前端构建：Node.js 与 npm/pnpm；项目实际依赖由 <code>web/user-frontend/package.json</code> 和锁文件定义。</li>
+  <li>前端构建：Node.js 与 npm/pnpm；项目实际依赖由 <code>user-frontend/package.json</code> 和锁文件定义。</li>
   <li>节点客户端构建：Go 工具链；如使用仓库已有 <code>nodes/dist/</code>，先核对平台、架构、版本和校验和。</li>
   <li>公网生产入口：域名、TLS 证书、支持 WebSocket 与长连接/SSE 的反向代理。</li>
 </ul>
 
-<h3 id="env">2.2 创建 env.ini</h3>
+<h3 id="env">2.2 创建 env.ini 与配置优先级</h3>
 <pre><code>cp env.ini.example env.ini
 # 编辑 env.ini，至少填写 [postgres] 和 [redis]</code></pre>
-<div class="danger"><strong>不要提交 env.ini</strong>其中包含数据库密码、内部 token 和节点主密钥。生产环境应限制文件权限，并通过 Secret 管理系统或环境变量注入敏感值。</div>
+<div class="danger"><strong>不要提交 env.ini</strong>其中包含数据库密码、内部 token、引导管理员密码和节点凭据加密密钥。生产环境应限制文件权限，并通过 Secret 管理系统或环境变量注入敏感值。</div>
+<p>启动依赖统一按“<strong>环境变量优先 → env.ini → 内置默认值</strong>”解析。渠道、模型、API Key、重试和治理策略等业务配置存放在 PostgreSQL/Redis，不属于 env.ini。布尔值建议使用 <code>true</code>/<code>false</code>；环境变量还接受 <code>1/0</code>、<code>yes/no</code>、<code>on/off</code>。</p>
 
-<p>关键启动配置：</p>
-<div class="table-wrap"><table><thead><tr><th>INI 字段</th><th>环境变量</th><th>说明</th></tr></thead><tbody>
-<tr><td><code>[postgres] host/port/user/password/database</code></td><td><code>POSTGRES_HOST</code> 等</td><td>必需；环境变量优先。database 也兼容 POSTGRES_DB。</td></tr>
-<tr><td><code>[postgres] pool_min_size/pool_max_size</code></td><td><code>POSTGRES_POOL_MIN_SIZE/MAX_SIZE</code></td><td>连接池范围，最小值不能大于最大值。</td></tr>
-<tr><td><code>[redis] host/port/db/max_connections</code></td><td><code>REDIS_HOST/PORT/DB/MAX_CONNECTIONS</code></td><td>必需。prefix_key 和 decode_responses 由 INI 提供。</td></tr>
-<tr><td><code>[monkeycode] compat_enabled</code></td><td><code>MONKEYCODE_COMPAT_ENABLED</code></td><td>启用用户门户、多用户和节点适配 API。</td></tr>
-<tr><td><code>agent_compose_base_url</code></td><td><code>AGENT_COMPOSE_BASE_URL</code></td><td>数据服务访问节点控制服务，例如 http://127.0.0.1:8003。</td></tr>
-<tr><td><code>node_control_token</code></td><td><code>NODE_CONTROL_TOKEN</code></td><td>数据服务与控制服务共享的内部 Bearer token。</td></tr>
-<tr><td><code>node_server_public_url</code></td><td><code>AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL</code></td><td>Go 节点实际拨号到的控制服务公开地址。</td></tr>
-<tr><td><code>[clickhouse] request_payload_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_ENABLED</code></td><td>可选。主 API 不依赖 ClickHouse payload 双写。</td></tr>
+<h3 id="core-fields">2.3 数据服务必需字段</h3>
+<div class="table-wrap"><table><thead><tr><th>INI 字段</th><th>环境变量</th><th>必需/默认</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>[postgres] host</code></td><td><code>POSTGRES_HOST</code></td><td>必需</td><td>PostgreSQL 主机。</td></tr>
+<tr><td><code>[postgres] port</code></td><td><code>POSTGRES_PORT</code></td><td>必需，1–65535</td><td>PostgreSQL 端口。</td></tr>
+<tr><td><code>[postgres] user</code></td><td><code>POSTGRES_USER</code></td><td>必需</td><td>数据库用户。</td></tr>
+<tr><td><code>[postgres] password</code></td><td><code>POSTGRES_PASSWORD</code></td><td>必需</td><td>数据库密码。</td></tr>
+<tr><td><code>[postgres] database</code></td><td><code>POSTGRES_DATABASE</code>，兼容 <code>POSTGRES_DB</code></td><td>必需</td><td>主数据库名。</td></tr>
+<tr><td><code>[postgres] pool_min_size</code></td><td><code>POSTGRES_POOL_MIN_SIZE</code></td><td>默认 1</td><td>单进程连接池最小连接数，至少为 1。</td></tr>
+<tr><td><code>[postgres] pool_max_size</code></td><td><code>POSTGRES_POOL_MAX_SIZE</code></td><td>默认 10</td><td>单进程连接池上限，不能小于 pool_min_size。</td></tr>
+<tr><td><code>[redis] host/port/db</code></td><td><code>REDIS_HOST/PORT/DB</code></td><td>必需</td><td>Redis 地址和逻辑库；端口 1–65535，db 不小于 0。</td></tr>
+<tr><td><code>[redis] prefix_key</code></td><td>无</td><td>必需</td><td>Redis key 命名空间；多套环境共用 Redis 时必须互不相同。</td></tr>
+<tr><td><code>[redis] decode_responses</code></td><td>无</td><td>必需</td><td>必须是布尔值；示例配置为 <code>true</code>。</td></tr>
+<tr><td><code>[redis] max_connections</code></td><td><code>REDIS_MAX_CONNECTIONS</code></td><td>必需，示例 500</td><td>单进程连接池上限；按进程数、Redis maxclients 和文件描述符容量规划。</td></tr>
+<tr><td><code>[redis] stream_timeout</code></td><td><code>REDIS_STREAM_TIMEOUT</code></td><td>默认 10 秒</td><td>已取得连接后等待单条命令回包的最长时间。</td></tr>
+<tr><td><code>[redis] pool_timeout</code></td><td><code>REDIS_POOL_TIMEOUT</code></td><td>默认 10 秒</td><td>从连接池等待可用连接的最长时间。</td></tr>
 </tbody></table></div>
-<div class="warn"><strong>[server] host/port 当前不控制数据服务监听</strong><code>python main.py</code> 在当前源码中固定使用 <code>0.0.0.0:8001</code>。需要其他端口时，用 <code>uvicorn main:app --host ... --port ...</code> 启动，不要只修改 env.ini 的 [server]。</div>
+<div class="warn"><strong>[server] host/port 当前不控制数据服务监听</strong><code>python main.py</code> 固定监听 <code>0.0.0.0:8001</code>。需要其他地址或端口时，用 <code>uvicorn main:app --host ... --port ...</code> 启动，不要只修改 env.ini 的 <code>[server]</code>。</div>
+
+<h3 id="platform-fields">2.4 Web 平台与节点适配字段</h3>
+<div class="table-wrap"><table><thead><tr><th><code>[monkeycode]</code> 字段</th><th>环境变量</th><th>默认</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>compat_enabled</code></td><td><code>MONKEYCODE_COMPAT_ENABLED</code></td><td>false</td><td>启用用户门户、多用户、项目、编辑器与节点适配 API；完整 Web 平台必须开启。</td></tr>
+<tr><td><code>database_url</code></td><td><code>MONKEYCODE_DATABASE_URL</code></td><td>复用主 PostgreSQL</td><td>可选独立 asyncpg DSN；留空时 mc_* 表写入主库。</td></tr>
+<tr><td><code>user_adapter_enabled</code></td><td><code>MONKEYCODE_USER_ADAPTER_ENABLED</code></td><td>false</td><td>启用系统用户适配；开启时使用下面三个 system_user_* 字段。</td></tr>
+<tr><td><code>system_user_id/name/email</code></td><td><code>MONKEYCODE_SYSTEM_USER_ID/NAME/EMAIL</code></td><td>见 env.ini.example</td><td>系统用户身份；不要随意更换已经投入使用的 ID。</td></tr>
+<tr><td><code>bootstrap_admin_email/password/name</code></td><td><code>MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL/PASSWORD/NAME</code></td><td>空</td><td>首次启动幂等创建平台管理员；email 为空时不创建。创建成功后应从 Secret 注入中移除明文密码。</td></tr>
+<tr><td><code>captcha_required</code></td><td><code>MONKEYCODE_CAPTCHA_REQUIRED</code></td><td>true</td><td>登录/注册是否强制 cap.js 验证；关闭仅应作为 CAPTCHA/Redis 故障逃生开关。</td></tr>
+<tr><td><code>session_cookie_samesite</code></td><td><code>MONKEYCODE_SESSION_SAMESITE</code></td><td>lax</td><td>同源部署保持 lax；跨站浏览器前端需设 none。</td></tr>
+<tr><td><code>session_cookie_secure</code></td><td><code>MONKEYCODE_SESSION_SECURE</code></td><td>false</td><td>HTTPS 生产环境建议 true；SameSite=None 时必须 true。</td></tr>
+<tr><td><code>agent_compose_base_url</code></td><td><code>AGENT_COMPOSE_BASE_URL</code></td><td>空</td><td>数据服务访问独立节点控制服务的内部地址，例如 <code>http://127.0.0.1:8003</code>。</td></tr>
+<tr><td><code>node_control_token</code></td><td><code>NODE_CONTROL_TOKEN</code></td><td>缺失时控制服务生成</td><td>两个服务共享的内部 Bearer token；旧字段/变量仅兼容读取，新部署使用此名称。</td></tr>
+<tr><td><code>agent_compose_timeout</code></td><td><code>AGENT_COMPOSE_TIMEOUT</code></td><td>30 秒</td><td>数据服务调用节点控制服务的超时。</td></tr>
+<tr><td><code>node_server_public_url</code></td><td><code>AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL</code></td><td>空</td><td>节点实际拨号地址；留空时部分引导链接会从当前请求 origin 推导。</td></tr>
+<tr><td><code>node_server_enabled</code></td><td><code>AGENT_COMPOSE_NODE_SERVER_ENABLED</code></td><td>true</td><td>节点功能紧急停用开关；不等于进程角色选择。</td></tr>
+<tr><td><code>node_credential_encryption_key</code></td><td><code>NODE_CREDENTIAL_ENCRYPTION_KEY</code></td><td>缺失时控制服务生成</td><td>AES-256 凭据加密密钥，接受 64 位 hex 或解码后 32 字节的 Base64。</td></tr>
+<tr><td><code>agent_compose_node_bin_dir</code></td><td><code>AGENT_COMPOSE_NODE_BIN_DIR</code></td><td>自动探测 nodes/dist</td><td>提供节点安装包下载的二进制目录。</td></tr>
+<tr><td><code>agent_compose_agent_image</code></td><td><code>AGENT_COMPOSE_AGENT_IMAGE</code></td><td>空</td><td>docker/docker-compose 节点引导脚本使用的镜像。</td></tr>
+<tr><td><code>node_default_session_cpu</code></td><td><code>NODE_DEFAULT_SESSION_CPU</code></td><td>1.0 核</td><td>每个节点会话的全局 CPU 计费量；0 表示不按该维度准入。</td></tr>
+<tr><td><code>node_default_session_memory</code></td><td><code>NODE_DEFAULT_SESSION_MEMORY</code></td><td>1073741824 字节</td><td>每个节点会话的全局内存计费量；0 表示不按该维度准入。</td></tr>
+</tbody></table></div>
+
+<h3 id="clickhouse-fields">2.5 可选 ClickHouse 与进程环境变量</h3>
+<div class="table-wrap"><table><thead><tr><th>字段</th><th>环境变量</th><th>默认/用途</th></tr></thead><tbody>
+<tr><td><code>[clickhouse] request_payload_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_ENABLED</code></td><td>false；启用 ClickHouse 数据源、payload 双写和对话存储。</td></tr>
+<tr><td><code>request_payload_capture_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED</code></td><td>false；是否捕获请求正文，开启前必须完成隐私评估。</td></tr>
+<tr><td><code>addr/database/username/password</code></td><td><code>CLICKHOUSE_ADDR/DATABASE/USERNAME/PASSWORD</code></td><td>连接参数；database 默认 model_api_logs。</td></tr>
+<tr><td><code>request_payload_ttl_days</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS</code></td><td>默认 30 天。</td></tr>
+<tr><td><code>max_payload_bytes</code></td><td><code>CLICKHOUSE_MAX_PAYLOAD_BYTES</code></td><td>默认 262144 字节。</td></tr>
+<tr><td>—</td><td><code>DEBUG</code></td><td>进程调试标志；生产显式设为 false。</td></tr>
+<tr><td>—</td><td><code>APP_VERSION</code></td><td>用户门户公开的当前版本号，默认 dev。</td></tr>
+<tr><td>—</td><td><code>EDITOR_SESSION_REAPER_INTERVAL</code></td><td>编辑器会话回收扫描间隔，默认 300 秒，最小 60 秒。</td></tr>
+<tr><td>—</td><td><code>EDITOR_SESSION_PENDING_TIMEOUT</code></td><td>pending 会话超时，默认 1800 秒，最小 60 秒。</td></tr>
+<tr><td>—</td><td><code>EDITOR_SESSION_IDLE_TIMEOUT</code></td><td>空闲会话超时，默认 86400 秒，最小 300 秒。</td></tr>
+<tr><td>—</td><td><code>NODE_BINDING_RECONCILE_INTERVAL</code></td><td>节点授权关系对账间隔，默认 300 秒，最小 60 秒。</td></tr>
+</tbody></table></div>
 
 <h2 id="compose">3. Docker Compose 部署</h2>
 <h3 id="compose-start">3.1 启动默认栈</h3>
@@ -72,7 +116,8 @@ docker compose up -d --build
 docker compose ps
 docker compose logs -f model-api</code></pre>
 
-<div class="info"><strong>Compose 当前实际启动范围</strong>默认包含 PostgreSQL、Redis 和数据服务。宿主机访问数据服务使用 <code>http://127.0.0.1:3006</code>（容器内 8001）；PostgreSQL 默认映射宿主 15432，Redis 默认映射宿主 6479。它<strong>不会</strong>启动 web/user-frontend 或 node_server。</div>
+<div class="info"><strong>Compose 当前实际启动范围</strong>默认包含 PostgreSQL、Redis 和数据服务。宿主机访问数据服务使用 <code>http://127.0.0.1:3006</code>（容器内 8001）；PostgreSQL 默认映射宿主 15432，Redis 默认映射宿主 6479。它<strong>不会</strong>启动 <code>user-frontend</code> 或 <code>node_server</code>。</div>
+<div class="danger"><strong>Compose 不会把本机 env.ini 放进镜像</strong><code>.dockerignore</code> 明确排除了 env.ini，而当前 compose 只注入 PG、Redis、ClickHouse 和 DEBUG 变量。因此默认栈可启动模型 API，但不会自动开启完整 Web 平台；如需平台能力，应在 compose 中显式注入 <code>MONKEYCODE_COMPAT_ENABLED=true</code> 等字段，或只读挂载持久化配置：<code>./env.ini:/app/env.ini:ro</code>。若同一配置还供 node_server 自动生成 token/密钥，则节点控制服务侧必须使用<strong>可写</strong>的持久化挂载。</div>
 
 <h3 id="compose-init">3.2 初始化数据库</h3>
 <pre><code># 容器运行后，在应用容器内执行初始化脚本
@@ -143,10 +188,10 @@ sudo systemctl enable --now model-api
 sudo journalctl -u model-api -f</code></pre>
 
 <h2 id="frontend">5. 独立部署 Web 前端</h2>
-<div class="ok"><strong>唯一活跃前端</strong>用户门户和管理后台都在 <code>web/user-frontend</code>。用户路由是 <code>/console</code>，管理路由是 <code>/manager</code>。不要将 <code>web/admin-react</code> 或代码中残留的 <code>web/admin-frontend/dist</code> 当成当前前端。</div>
+<div class="ok"><strong>唯一活跃前端</strong>用户门户和管理后台都在仓库根的 <code>user-frontend</code>。用户路由是 <code>/console</code>，管理路由是 <code>/manager</code>。不要把已删除的 <code>web/admin-react</code>、<code>web/admin-frontend</code> 当成当前前端。</div>
 
 <h3 id="frontend-build">5.1 构建</h3>
-<pre><code>cd web/user-frontend
+<pre><code>cd user-frontend
 npm install
 
 # 私有化/离线版（首页默认去登录）
@@ -155,7 +200,7 @@ npm run build:offline
 # 在线版（包含公开欢迎页）
 # npm run build:online
 
-# 输出目录：web/user-frontend/dist/</code></pre>
+# 输出目录：user-frontend/dist/</code></pre>
 <p><code>VITE_APP_EDITION</code> 必须为 <code>online</code> 或 <code>offline</code>；仓库的 <code>.env.online</code> / <code>.env.offline</code> 已为对应 mode 设置。生产 API 使用同源相对路径，不应把内网后端地址编入浏览器脚本。</p>
 
 <h3 id="nginx">5.2 nginx 静态与 API 反向代理</h3>
@@ -196,24 +241,205 @@ npm run build:offline
 <div class="note"><strong>nginx map 配置</strong>上例的 <code>$connection_upgrade</code> 应在 <code>http {}</code> 级定义：<code>map $http_upgrade $connection_upgrade { default upgrade; '' close; }</code>。如果使用托管网关，请分别验证 WebSocket、SSE 和大响应流，不要只测试普通 GET。</div>
 <div class="warn"><strong>/admin 是 API 前缀，不是前端管理页前缀</strong>React 管理端页面使用 <code>/manager</code>，因此可以安全地把所有 <code>/admin/*</code> 转到后端。SPA fallback 处理 <code>/manager/*</code> 和 <code>/console/*</code>。</div>
 
-<h2 id="node">6. 部署节点控制服务</h2>
-<h3 id="node-config">6.1 配置</h3>
+<h2 id="market">6. 市场与资源平台（GitHub + 服务端代管）</h2>
+<p>市场管理已并入 model-api 服务端，不再使用 Cloudflare Worker。一个 GitHub 仓库即数据真相源，配置只有 <code>env.ini</code> 的 <code>[marketplace]</code> 一处。</p>
+<div class="info"><strong>按需只配一级</strong>「看市场」和「管市场」是两件事，对应两级开关：<br>
+<strong>1. 只看市场</strong> —— 只填一行 <code>repo_url</code>（仓库地址）。读公开仓库的 raw 不需要任何凭据，前端会在运行时调公开的 <code>GET /api/v1/marketplace/status</code> 拿仓库坐标后直读 GitHub。<strong>前端零配置，无需重新构建。</strong><br>
+<strong>2. 还要管市场</strong> —— 再填 <code>github_token</code>。此时才出现 <code>/manager/marketplace-admin</code> 管理页与导航项，由服务端用该 token 代管写入。<strong>只有市场管理员需要这一项。</strong></div>
+<p>多数私有化部署只消费别人维护的市场仓库，停在第 1 级即可。只有自己要维护市场内容时才需要第 2 级。</p>
+<div class="table-wrap"><table><thead><tr><th>只填 repo_url</th><th>再填 github_token</th></tr></thead><tbody>
+<tr><td>消费侧市场页可浏览、下载、安装</td><td>同左，并额外获得管理能力</td></tr>
+<tr><td>导航<strong>没有</strong>「市场管理」项</td><td>导航出现「市场管理」项</td></tr>
+<tr><td><code>/admin/*</code> 写接口不挂载（404）</td><td><code>/admin/*</code> 可用，复用平台管理员登录</td></tr>
+</tbody></table></div>
+<div class="info"><strong>数据流</strong>管理员在 <code>/manager/marketplace-admin</code> 保存资源 → model-api 服务端用 GitHub token 修改仓库文件 → 前端从 <code>raw.githubusercontent.com</code> 读取最新索引。token 只存在服务端，从不下发给浏览器；<code>/status</code> 也不返回它。</div>
+
+<h3 id="market-prerequisites">6.1 需要提前准备什么</h3>
+<div class="table-wrap"><table><thead><tr><th>准备项</th><th>在哪里获取</th><th>用途</th></tr></thead><tbody>
+<tr><td>GitHub 账号</td><td>在 <code>https://github.com/signup</code> 注册</td><td>创建保存市场文件的仓库。</td></tr>
+<tr><td>GitHub 市场仓库</td><td>GitHub 首页右上角 <strong>+</strong> → <strong>New repository</strong></td><td>市场数据的唯一存储位置。前端直读 raw 时必须是 <strong>Public</strong> 仓库。<strong>只看市场的话，有这个就够了</strong>（消费别人的仓库时连创建都不用，填对方地址即可）。</td></tr>
+<tr><td>GitHub Token<br><span class="muted">（仅管市场需要）</span></td><td>GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens</td><td>填入 <code>env.ini</code>，服务端用来修改市场仓库文件。<strong>只浏览市场不需要这一项。</strong></td></tr>
+</tbody></table></div>
+<div class="warn"><strong>仓库可见性</strong>消费侧直接访问 <code>raw.githubusercontent.com</code> 且请求不带 GitHub token，因此市场仓库必须公开。若使用私有仓库，不能采用本文的前端直读方案，需要另外增加带鉴权的读取代理。</div>
+
+<h3 id="market-repo">6.2 创建 GitHub 市场仓库</h3>
+<ol>
+  <li>登录 GitHub，点击右上角 <strong>+</strong>，选择 <strong>New repository</strong>。</li>
+  <li><strong>Repository name</strong> 可填写 <code>ai-lubricant-marketplace</code>；选择 <strong>Public</strong>；勾选 <strong>Add a README file</strong>，然后创建。</li>
+  <li>打开仓库首页，记录浏览器地址。例如：<code>https://github.com/acme/ai-lubricant-marketplace</code>。</li>
+</ol>
+<p>不需要手工创建 <code>modules/</code> 目录。第一次在管理页保存资源时，服务端会通过 GitHub Contents API 创建对应的 <code>index.json</code> 和 <code>items/*.json</code> 文件。最终目录类似：</p>
+<pre><code>modules/
+  mcp/                  # 平台 MCP 与个人 MCP 共用；目标由操作所在页面决定
+    index.json
+    items/official.browser-tools.json
+  plugins/              # 编辑器插件管理与插件选择器
+    index.json
+    items/official.claude-helper.json
+  skills/               # Skill 市场与编辑器/任务 Skill 选择器
+    index.json
+    items/official.code-review.json</code></pre>
+<p>这里没有名为 <code>lists</code> 的模块，也没有独立的 <code>personal-mcp</code> 模块。市场文件只描述资源，不声明安装范围：平台 MCP 与个人 MCP 都显示 <code>modules/mcp</code>，在哪个页面执行安装就写入哪个作用域；个人页面仅接受远程 SSE/HTTP MCP。Skill 与插件在编辑器资源选择器中勾选后写入对应配置并由节点下载。</p>
+
+<h3 id="market-github-token">6.3 创建 GitHub Token（仅「管市场」需要）</h3>
+<p>只需要浏览和安装市场资源的话，<strong>跳过本节</strong>，直接到 6.4 填一行仓库地址即可。只有要在本平台维护市场内容（新建、导入、删除资源）时才需要 token。</p>
+<ol>
+  <li>GitHub 右上角头像 → <strong>Settings</strong>。</li>
+  <li>左侧最下方 <strong>Developer settings</strong> → <strong>Personal access tokens</strong> → <strong>Fine-grained tokens</strong>。</li>
+  <li>点击 <strong>Generate new token</strong>。Token name 可填 <code>ai-lubricant-marketplace</code>。</li>
+  <li><strong>Expiration</strong> 按你的安全策略选择，并在到期前轮换。</li>
+  <li><strong>Repository access</strong> 选择 <strong>Only select repositories</strong>，只勾选刚创建的市场仓库。</li>
+  <li><strong>Repository permissions</strong> → <strong>Contents</strong> 选择 <strong>Read and write</strong>；其他权限保持最小值。</li>
+  <li>生成后立即复制 Token。GitHub 通常只完整显示一次。</li>
+</ol>
+<div class="danger"><strong>不要把 GitHub token 写入 git 提交</strong>把 token 填入 <code>env.ini</code> 的 <code>[marketplace]</code> 段；<code>env.ini</code> 已被 <code>.gitignore</code> 排除，含明文密码不入库。如果泄漏，应立即在 GitHub 删除并重新生成，再更新 <code>env.ini</code> 重启服务。</div>
+
+<h3 id="market-config">6.4 配置 env.ini</h3>
+<p>在 <code>env.ini</code>（从 <code>env.ini.example</code> 复制）中找到 <code>[marketplace]</code> 段。<strong>只看市场</strong>时，把仓库地址粘进去，<strong>一行就够</strong>：</p>
+<pre><code>[marketplace]
+repo_url = https://github.com/wuxin-gh/ai-lubricant-marketplace</code></pre>
+<p>直接复制浏览器地址栏里的仓库地址即可，owner、repo、分支都由服务端解析，不用自己拆字段。重启服务后，消费侧的 MCP 市场、个人 MCP、插件、Skill 市场、编辑器/任务选择器就能读到市场内容了。前端不需要任何配置，也不用重新构建。</p>
+<div class="note"><strong>地址怎么写都认</strong>以下写法等价：结尾带 <code>/</code> 或 <code>.git</code>、分支页地址 <code>.../tree/main</code>（会顺带识别分支）、文件页地址 <code>.../blob/main/README.md</code>、SSH 形态 <code>git@github.com:owner/repo.git</code>、省略协议 <code>github.com/owner/repo</code>，甚至裸写 <code>owner/repo</code>。</div>
+<p><strong>还要在本平台管理市场</strong>时，再补上 token：</p>
+<pre><code>[marketplace]
+repo_url = https://github.com/wuxin-gh/ai-lubricant-marketplace
+# 补上这一项后，/manager 才会出现「市场管理」入口
+github_token = github_pat_xxx...</code></pre>
+<div class="table-wrap"><table><thead><tr><th>字段</th><th>环境变量（优先）</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>repo_url</code><br><span class="muted">（唯一必填）</span></td><td><code>MARKETPLACE_REPO_URL</code></td><td>市场仓库地址，例如 <code>https://github.com/wuxin-gh/ai-lubricant-marketplace</code>。owner/repo 由它解析。</td></tr>
+<tr><td><code>github_branch</code></td><td><code>MARKETPLACE_GITHUB_BRANCH</code></td><td>可选。留空用 <code>main</code>；地址里带 <code>/tree/&lt;分支&gt;</code> 时取那个分支。仓库若用 <code>master</code> 就填 <code>master</code>。</td></tr>
+<tr><td><code>github_token</code><br><span class="muted">（仅管市场需要）</span></td><td><code>MARKETPLACE_GITHUB_TOKEN</code></td><td>上一节创建的 fine-grained token。留空则市场只可看不可管。仅服务端内存使用，从不传输给前端。</td></tr>
+<tr><td><code>modules</code></td><td><code>MARKETPLACE_MODULES</code></td><td>一般不用改。模块白名单，逗号分隔，默认 <code>mcp,plugins,skills</code>；改名会导致消费侧找不到文件。</td></tr>
+<tr><td><code>index_name</code></td><td><code>MARKETPLACE_INDEX_NAME</code></td><td>一般不用改。每个模块的索引文件名，默认 <code>index.json</code>。</td></tr>
+</tbody></table></div>
+<div class="note"><strong>兼容旧写法</strong>早期版本要求分别填 <code>github_owner</code> 和 <code>github_repo</code>，这两个字段仍然可用：填了 <code>repo_url</code> 以它为准，没填才回落到拆字段写法，已有部署升级后无需改配置。</div>
+<p><strong>两级启用条件</strong>（<code>GET /api/v1/marketplace/status</code> 会返回这两个布尔值）：</p>
+<div class="table-wrap"><table><thead><tr><th>字段</th><th>为真的条件</th><th>影响</th></tr></thead><tbody>
+<tr><td><code>enabled</code></td><td><code>repo_url</code> 能解析出 owner 与 repo</td><td>消费侧市场可读。为假时 <code>/api/v1/marketplace/*</code> 全部不挂载，市场页显示「市场未启用」。</td></tr>
+<tr><td><code>writable</code></td><td>在 <code>enabled</code> 之上，<code>github_token</code> 也非空</td><td><code>/admin/*</code> 写接口挂载，<code>/manager</code> 导航出现「市场管理」。为假时市场照常可看，只是不可管。</td></tr>
+</tbody></table></div>
+<p>改完配置需重启 model-api 服务生效。</p>
+<div class="note"><strong>无需单独的管理 token</strong>管理页复用 <code>/manager</code> 的平台管理员登录（<code>_require_admin</code>），不再需要 <code>MARKET_ADMIN_TOKEN</code>。会话 cookie 即凭据，管理接口走同源 <code>/api/v1/marketplace/admin/*</code>。</div>
+
+<h3 id="market-first-item">6.5 创建第一条市场数据</h3>
+<ol>
+  <li>以管理员身份登录后访问 <code>/manager/marketplace-admin</code>（未配置 <code>[marketplace]</code> 时导航不显示该项，直访也会提示未启用）。</li>
+  <li>选择 <code>mcp</code> 标签，点击 <strong>新建</strong>。</li>
+  <li><code>id</code> 填 <code>official.browser-tools</code>。只使用字母、数字、点、下划线和连字符；不要使用斜杠。</li>
+  <li><code>kind</code> 填 <code>mcp</code>；<code>name</code> 填 <code>browser-tools</code>；<code>display_name</code> 填用户可见名称。</li>
+  <li><code>version</code> 建议使用语义版本，如 <code>1.0.0</code>；<code>status</code> 选择 <code>published</code>。</li>
+  <li>在 MCP 专属表单中选择远程或 stdio 类型，填写连接地址/命令。真实用户密钥不要填入公开 manifest。</li>
+</ol>
+<p>远程 MCP 示例：</p>
+<pre><code>{
+  "schema": "ai-lubricant.market.item.v1",
+  "id": "official.browser-tools",
+  "kind": "mcp",
+  "name": "browser-tools",
+  "display_name": "Browser Tools MCP",
+  "summary": "浏览器自动化 MCP",
+  "publisher": "official",
+  "category": "browser",
+  "version": "1.0.0",
+  "status": "published",
+  "resource": {
+    "type": "remote_mcp",
+    "transport": "sse",
+    "url": "https://mcp.example.com/sse"
+  }
+}</code></pre>
+<div class="warn"><strong>不要把真实用户密钥写进 manifest</strong>资源仓库是公开的，manifest 里的内容任何人都能看到。需要鉴权的远程 MCP 只在安装到具体作用域时由用户填写凭据，不在市场文件中声明。</div>
+<p>保存成功后，打开 GitHub 仓库检查：</p>
+<pre><code>modules/mcp/index.json
+modules/mcp/items/official.browser-tools.json</code></pre>
+<p>如果文件没有出现，先检查管理页错误提示，再核对 GitHub token 是否选中了正确仓库、Contents 权限是否为 Read and write。</p>
+
+<h3 id="market-import">6.6 批量导入种子数据</h3>
+<p>仓库根目录提供 <code>docs/marketplace-seed.json</code>（约 37 条预置资源，含 MCP / Skill / 插件，含 oh-my-openagent 系列）。首次部署可用管理页「导入」一次性写入：</p>
+<ol>
+  <li>在 <code>/manager/marketplace-admin</code> 点击右上角 <strong>导入</strong>。</li>
+  <li>把 <code>docs/marketplace-seed.json</code> 内容粘贴进文本框（支持单条 manifest、数组、或完整 export 包）。</li>
+  <li>选择 <strong>Merge 导入</strong>（按 id 覆盖同名，不删除其他项）或 <strong>Replace 替换</strong>（删除旧索引中不再引用的 manifest）。</li>
+  <li>结果弹框会显示 <code>written / deleted / failed</code>；失败项可看到字段级 errors。</li>
+</ol>
+
+<h3 id="market-frontend">6.7 消费侧前端（无需额外配置）</h3>
+<p><strong>前端不需要配任何东西。</strong>只要 <code>env.ini</code> 里填了 <code>repo_url</code> 并重启了服务，消费侧页面（MCP 市场、个人 MCP、插件、Skill 市场、编辑器/任务选择器）就会在运行时调 <code>GET /api/v1/marketplace/status</code> 拿到 owner/repo/branch，然后直读 GitHub raw。换仓库地址也只改服务端配置并重启，前端不用重新构建。</p>
+<div class="info"><strong>只配一处</strong>整套市场只有 <code>env.ini</code> 的 <code>[marketplace]</code> 一个配置源。<code>/status</code> 是公开接口且不返回 token，因此前端能安全地拿到仓库坐标；写入仍然只在服务端用 token 完成。</div>
+<p>验证时可以直接在浏览器打开索引的 raw 地址：</p>
+<pre><code>https://raw.githubusercontent.com/acme/ai-lubricant-marketplace/main/modules/mcp/index.json</code></pre>
+<p>如果返回 JSON，说明 GitHub 仓库、分支和目录都正确；如果返回 404，请逐段核对 owner、repo、branch、<code>modules</code> 目录和文件名大小写。</p>
+<h4>可选：前端脱离后端单独部署</h4>
+<p>仅当把 Web 前端部署在拿不到 <code>/api/v1/marketplace/status</code> 的环境（例如纯静态托管、前后端不同域且未反代该接口）时，才需要用构建期变量兜底。模板见 <code>user-frontend/.env.marketplace.example</code>：</p>
+<pre><code>VITE_MARKETPLACE_GITHUB_OWNER=acme
+VITE_MARKETPLACE_GITHUB_REPO=ai-lubricant-marketplace
+VITE_MARKETPLACE_GITHUB_BRANCH=main
+# 可选，默认 modules
+VITE_MARKETPLACE_GITHUB_PATH_PREFIX=modules</code></pre>
+<div class="note"><strong>覆盖优先级与构建时机</strong>填了这些变量就以它们为准，前端不再问服务端。Vite 只在构建时读取环境变量，因此修改后必须重新执行 <code>npm run build</code>，不能只重启 nginx。这些变量只含公开的 owner/repo/branch，不含任何秘密。</div>
+
+<h3 id="market-consumer">6.8 页面与模块对应关系</h3>
+<div class="table-wrap"><table><thead><tr><th>GitHub 模块</th><th>Ai Lubricant 使用位置</th><th>选择后的行为</th></tr></thead><tbody>
+<tr><td><code>modules/mcp</code></td><td>管理端与用户侧 MCP 页的“市场”</td><td>平台页选择后创建平台 MCP；个人页选择远程 MCP 后创建当前用户服务。</td></tr>
+<tr><td><code>modules/plugins</code></td><td>插件页的本地/市场视图、编辑器插件选择器</td><td>市场页可查看或下载；在编辑器中勾选后映射为 <code>NodePluginSpec</code> 并由节点下载。</td></tr>
+<tr><td><code>modules/skills</code></td><td>Skill 页的本地/市场视图、编辑器与任务选择器</td><td>市场页可查看或下载；在编辑器中勾选后映射为 <code>SkillSpec</code> 并由节点下载。</td></tr>
+</tbody></table></div>
+
+<h3 id="market-verify">6.9 完整验证与常见问题</h3>
+<ol>
+  <li><strong>完全未配置</strong>：<code>GET /api/v1/marketplace/status</code> 返回 404（路由未挂载）；消费侧市场页显示「市场未启用」；<code>/manager</code> 导航无「市场管理」。</li>
+  <li><strong>只填 repo_url 重启</strong>：<code>/status</code> 返回 <code>enabled:true, writable:false</code>；MCP 市场、个人 MCP、插件、Skill 市场能列出仓库里的资源；导航<strong>仍无</strong>「市场管理」，直访 <code>/manager/marketplace-admin</code> 提示需要补 token。<strong>前端未做任何改动，无需重新构建。</strong></li>
+  <li><strong>再补 github_token 重启</strong>：<code>/status</code> 返回 <code>writable:true</code>；导航出现「市场管理」；页内能列出各模块索引（空仓库显示空状态，不报 500）。</li>
+  <li>新建/导入一条后，在 GitHub 仓库确认 <code>modules/&lt;module&gt;/index.json</code> 与 <code>items/*.json</code> 已出现。</li>
+  <li>浏览器直接打开 raw URL，确认返回 JSON，而不是 404 或登录页。</li>
+  <li>刷新消费侧市场页（页面有 5 分钟缓存，可用刷新按钮强制拉取），确认新写入的条目出现。</li>
+</ol>
+<div class="table-wrap"><table><thead><tr><th>现象</th><th>常见原因</th><th>处理方式</th></tr></thead><tbody>
+<tr><td>管理页返回 401/403</td><td>未以管理员身份登录，或会话过期</td><td>重新登录 <code>/manager</code>；管理接口走会话 cookie，不再用 <code>MARKET_ADMIN_TOKEN</code>。</td></tr>
+<tr><td>保存返回 GitHub 401/403</td><td>GitHub token 错误、过期，或 Contents 没有 Read and write</td><td>重新创建 fine-grained token，只授权目标仓库及 Contents 读写，更新 <code>env.ini</code> 重启。</td></tr>
+<tr><td>保存返回 GitHub 404</td><td>owner、repo 或 branch 写错，或 token 未授权该仓库</td><td>对照仓库 URL 和分支下拉框逐项核对。</td></tr>
+<tr><td>市场能看，但导航没有「市场管理」</td><td>这是预期行为：只配了 <code>repo_url</code>，没配 <code>github_token</code></td><td>要管理市场就补上 <code>github_token</code> 并重启；<code>GET /status</code> 看 <code>writable</code> 是否为 true。只消费市场则无需处理。</td></tr>
+<tr><td>前端市场页显示「市场未启用」</td><td>服务端 <code>[marketplace]</code> 未配齐，或前端拿不到 <code>/api/v1/marketplace/status</code>（跨域/未反代）</td><td>先在浏览器直接访问 <code>/api/v1/marketplace/status</code> 确认返回 <code>enabled:true</code>；前后端不同域时确保该路径已反代，或改用可选的 <code>VITE_MARKETPLACE_*</code> 兜底。</td></tr>
+<tr><td>raw URL 返回 404</td><td>仓库私有、分支/路径错误，或尚未创建任何项</td><td>使用公开仓库；检查 GitHub 文件路径；先在管理页保存一项。</td></tr>
+<tr><td>写入正常但前端暂时还是旧列表</td><td>前端有 5 分钟内存缓存或 GitHub raw/CDN 缓存</td><td>使用页面刷新按钮、重新加载页面，必要时等待缓存过期。</td></tr>
+</tbody></table></div>
+<div class="info"><strong>安全边界</strong>GitHub token 只存在服务端内存与 <code>env.ini</code>（已被 gitignore），且只有「管市场」才需要它——只消费市场的部署完全不必持有任何 GitHub 凭据。<code>/api/v1/marketplace/status</code> 只返回公开的 owner/repo/branch 与两个布尔开关，不返回 token。管理页复用平台管理员登录，无独立管理 token。市场包应使用 HTTPS 下载地址并填写 <code>sha256</code> digest，用户凭据不能写进公开 manifest。</div>
+
+<h2 id="node">7. 部署节点控制服务</h2>
+<h3 id="node-config">7.1 配置</h3>
+<p>节点控制服务与数据服务是两个独立进程，共用 PostgreSQL 和同一份配置约定。数据服务需要平台兼容层和远程控制地址；控制服务自身还读取监听地址、凭据密钥、节点二进制目录及容量默认值。</p>
 <pre><code>[monkeycode]
 compat_enabled = true
 agent_compose_base_url = http://127.0.0.1:8003
 node_control_token = 请生成高强度随机值
 node_server_public_url = https://nodes.example.com
-node_server_master_key = 请持久化自动生成值或预先安全生成
-</code></pre>
+node_credential_encryption_key = 请填 64 位 hex 或 32 字节 Base64
+node_server_enabled = true
+agent_compose_timeout = 30
+agent_compose_node_bin_dir = /opt/model-api/nodes/dist
+agent_compose_agent_image = registry.example.com/ai-lubricant-node:版本
+node_default_session_cpu = 1.0
+node_default_session_memory = 1073741824</code></pre>
 <ul>
-  <li><code>agent_compose_base_url</code>：数据服务访问控制服务的内部地址。</li>
-  <li><code>node_server_public_url</code>：Go 节点从各自机器实际拨号的地址；必须可达并与 TLS 配置一致。</li>
-  <li><code>node_control_token</code>：数据服务调用控制服务内部接口的共享 Bearer token。</li>
-  <li><code>node_server_master_key</code>：加密节点 TOTP 凭据的 AES-256 主密钥；丢失或更换后，既有节点凭据将无法解密。</li>
+  <li><code>agent_compose_base_url</code>：仅供数据服务访问控制服务，通常使用内网地址。</li>
+  <li><code>node_server_public_url</code>：Go 节点从各自机器实际拨号的地址；必须可达并与 TLS/端口配置一致。</li>
+  <li><code>node_control_token</code>：数据服务调用控制服务内部接口的共享 Bearer token；两个进程必须完全一致。</li>
+  <li><code>node_credential_encryption_key</code>：加密节点 TOTP 凭据的 AES-256 密钥；丢失或更换后，既有节点凭据将无法解密。旧名 <code>node_server_master_key</code> 仅为兼容读取，新部署不要继续使用。</li>
+  <li><code>node_server_enabled</code>：紧急停用节点控制能力的逃生开关，默认 true；启动哪个入口仍由进程命令决定。</li>
+  <li><code>agent_compose_node_bin_dir</code>：节点下载目录；若不设置，服务会尝试自动探测仓库内 <code>nodes/dist</code>。</li>
+  <li><code>agent_compose_agent_image</code>：选择 docker/docker-compose 启动方式时写入引导脚本的节点镜像。</li>
 </ul>
-<div class="danger"><strong>env.ini 必须可写且持久化</strong>控制服务在缺少 token 或主密钥时会生成并回写 env.ini；写入失败会拒绝启动。在容器中必须挂载持久化配置，不能只把 env.ini 烘焙进一次性镜像。</div>
+<div class="danger"><strong>env.ini 必须可写且持久化</strong>控制服务在缺少 token 或凭据加密密钥时会生成并回写 env.ini；写入失败会拒绝启动。在容器中必须挂载持久化配置，不能只把 env.ini 烘焙进一次性镜像。多副本控制服务也不能依赖各副本各自生成密钥。</div>
 
-<h3 id="node-start">6.2 启动</h3>
+<h3 id="node-listen">7.2 控制服务专用监听字段</h3>
+<div class="table-wrap"><table><thead><tr><th><code>[monkeycode]</code> 字段</th><th>环境变量</th><th>默认</th><th>说明</th></tr></thead><tbody>
+<tr><td><code>node_control_host</code></td><td><code>NODE_CONTROL_HOST</code></td><td>0.0.0.0</td><td>Hypercorn 监听地址。</td></tr>
+<tr><td><code>node_control_port</code></td><td><code>NODE_CONTROL_PORT</code></td><td>8003</td><td>Hypercorn 监听端口。</td></tr>
+<tr><td><code>database_url</code></td><td><code>MONKEYCODE_DATABASE_URL</code></td><td>由 [postgres] 拼接</td><td>控制服务数据库 DSN；通常与数据服务平台表共库。</td></tr>
+</tbody></table></div>
+<div class="note"><strong>建议同步 env.ini.example</strong>当前示例文件未列出 <code>node_control_host</code>、<code>node_control_port</code>、<code>node_server_enabled</code>、容量、cookie/CAPTCHA 和节点产物字段，但服务端均支持；可直接按本页表格补入 <code>[monkeycode]</code>。</div>
+
+<h3 id="node-start">7.3 启动</h3>
 <pre><code># 与数据服务分开启动
 python -m node_server
 
@@ -222,15 +448,15 @@ python -m node_server
 # NODE_CONTROL_PORT=8003</code></pre>
 <p>控制服务由 Hypercorn 提供 h2c（明文 HTTP/2）和 HTTP/1.1 fallback；Go 节点的 NodeConnect 双向流需要 h2/h2c。不要用 uvicorn 替代控制服务入口。</p>
 
-<h3 id="node-topology">6.3 节点角色与切换</h3>
+<h3 id="node-topology">7.4 节点角色与切换</h3>
 <div class="table-wrap"><table><thead><tr><th>角色</th><th>是否运行客户端</th><th>用途</th></tr></thead><tbody>
 <tr><td><code>execution</code></td><td>是</td><td>执行 provider CLI 会话、工作区任务、终端和节点出口请求。</td></tr>
 <tr><td><code>management</code></td><td>是</td><td>管理 execution 节点，并可在宿主机创建/删除执行节点。</td></tr>
 <tr><td><code>passive_management</code></td><td>否</td><td>纯分组和授权容器，无节点凭据、不会拨号。</td></tr>
 </tbody></table></div>
-<div class="danger"><strong>控制面切换铁律</strong>先停止旧控制服务，再启动新控制服务。绝不能让两个 Registry 同时对同一批节点下发命令。迁移时同步数据库、<code>node_control_token</code>、<code>node_server_master_key</code> 和公开 URL 配置。</div>
+<div class="danger"><strong>控制面切换铁律</strong>先停止旧控制服务，再启动新控制服务。绝不能让两个 Registry 同时对同一批节点下发命令。迁移时同步数据库、<code>node_control_token</code>、<code>node_credential_encryption_key</code> 和公开 URL 配置。</div>
 
-<h2 id="mobile">7. 移动端发布</h2>
+<h2 id="mobile">8. 移动端发布</h2>
 <p>移动端位于 <code>mobile/</code>，使用 Expo/EAS。原生 App 和 OTA 更新服务独立于 Web 前端与本文档站。</p>
 <pre><code>cd mobile
 npm install
@@ -243,9 +469,9 @@ npm run ios
 # EAS（需先安装并登录 EAS CLI）
 eas build --profile preview --platform android
 eas build --profile production --platform android</code></pre>
-<p>用户可在登录页填写私有化后端域名。生产发布前核对 <code>mobile/app.json</code> 中 scheme、bundle id、updates URL、runtimeVersion 和商店隐私声明。OTA 只能更新与 runtime 兼容的 JS/资源，原生依赖变化必须重新发原生包。更多参见 <a href="users-mobile.html">移动端与节点指南</a>。</p>
+<p>用户可在登录页填写私有化后端域名。生产发布前核对 <code>mobile/app.json</code> 中 scheme、bundle id、updates URL、runtimeVersion 和商店隐私声明。OTA 只能更新与 runtime 兼容的 JS/资源，原生依赖变化必须重新发原生包。更多参见 <a href="users-mobile.html">移动端与节点指南</a>。本地开发、真机调试和 TypeScript/ESLint 校验命令见 <a href="local-debug.html#mobile">本地调试：移动端本地调试</a>。</p>
 
-<h2 id="ops">8. 生产运维清单</h2>
+<h2 id="ops">9. 生产运维清单</h2>
 <ul>
   <li>只公开 HTTPS 入口；PG、Redis、ClickHouse 和 8003 放内网或限制来源。</li>
   <li>启用 API Key 鉴权，创建最小权限 key，并定期轮换。</li>

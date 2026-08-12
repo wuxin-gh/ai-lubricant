@@ -45,6 +45,7 @@ class _FakeAdapter:
 def fake_registry(monkeypatch):
     adapter = _FakeAdapter()
     monkeypatch.setattr(registry_mod, "_BUILTIN_ADAPTERS", {"fake-builtin": adapter})
+    monkeypatch.setattr(registry_mod, "_INTERNAL_BUILTIN_ADAPTERS", {})
     return MCPRegistry(), adapter
 
 
@@ -91,4 +92,57 @@ def test_update_builtin_config_falls_back_to_register(fake_registry):
     plugin = asyncio.run(reg.update_builtin_config("fake-builtin", auth_enabled=True, allowed_tokens={"t"}))
     assert plugin is not None
     assert reg.get("fake-builtin") is plugin
+    assert plugin.ctx.auth_enabled is True
+
+
+def test_configured_only_skips_builtin_without_snapshot(fake_registry):
+    reg, _adapter = fake_registry
+    assert asyncio.run(reg.register_builtins(configured_only=True)) == {}
+    assert reg.get("fake-builtin") is None
+
+
+def test_issue_workflow_is_internal_and_requires_no_snapshot():
+    reg = MCPRegistry()
+
+    out = asyncio.run(reg.register_internal_builtins())
+
+    plugin = out["issue-workflow"]
+    assert plugin.tool_names() == [
+        "get_issue_context",
+        "update_issue_content",
+        "update_issue_status",
+        "add_issue_note",
+    ]
+    assert plugin.ctx.enabled is True
+    assert plugin.ctx.auth_enabled is True
+
+
+def test_register_internal_builtin_without_snapshot(monkeypatch):
+    adapter = _FakeAdapter()
+    monkeypatch.setattr(registry_mod, "_BUILTIN_ADAPTERS", {})
+    monkeypatch.setattr(registry_mod, "_INTERNAL_BUILTIN_ADAPTERS", {"internal": adapter})
+    reg = MCPRegistry()
+
+    out = asyncio.run(reg.register_internal_builtins())
+
+    plugin = out["internal"]
+    assert reg.get("internal") is plugin
+    assert plugin.ctx.enabled is True
+    assert plugin.ctx.auth_enabled is True
+    assert plugin.ctx.allowed_tokens == set()
+    assert reg.is_internal_builtin("internal") is True
+
+
+def test_internal_builtin_is_not_configurable(monkeypatch):
+    adapter = _FakeAdapter()
+    monkeypatch.setattr(registry_mod, "_BUILTIN_ADAPTERS", {})
+    monkeypatch.setattr(registry_mod, "_INTERNAL_BUILTIN_ADAPTERS", {"internal": adapter})
+    reg = MCPRegistry()
+    asyncio.run(reg.register_internal_builtins())
+
+    with pytest.raises(registry_mod.PluginLoadError, match="has no configurable snapshot"):
+        asyncio.run(reg.update_builtin_config("internal", enabled=False, auth_enabled=False))
+
+    plugin = reg.get("internal")
+    assert plugin.ctx.enabled is True
     assert plugin.ctx.auth_enabled is True

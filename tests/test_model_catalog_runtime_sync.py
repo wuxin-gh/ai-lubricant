@@ -64,6 +64,8 @@ def test_register_all_is_idempotent(monkeypatch):
     assert reconcilers == [
         runtime_handlers._reconcile_catalog,
         runtime_handlers._reconcile_providers,
+        runtime_handlers._reconcile_main_config,
+        runtime_handlers._reconcile_header_templates,
     ]
 
 

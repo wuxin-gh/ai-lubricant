@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import admin
 import config
+import pytest
 from config_store import RedisConfigCache
 
 
@@ -123,6 +124,31 @@ def test_provider_retry_count_endpoint_is_not_registered():
     assert "/admin/providers/{name}/retry-count" not in routes
 
 
+def test_provider_tags_normalize_and_serialize_defensively():
+    assert admin._normalize_provider_tags([" 国内 ", "推荐", "国内", "", "GPU", "gpu"]) == [
+        "国内",
+        "推荐",
+        "GPU",
+        "gpu",
+    ]
+    assert admin._normalize_provider_tags("invalid") == []
+    assert admin._normalize_provider_tags(["valid", 1, None]) == ["valid"]
+
+    assert admin._provider_base_response("example", {})["tags"] == []
+    assert admin._provider_summary_response("example", {"tags": "invalid"})["tags"] == []
+    assert admin._provider_lite_response("example", {"tags": [" A ", "A"]}, [])["tags"] == ["A"]
+
+
+def test_provider_tags_strict_writes_reject_invalid_values():
+    import pytest
+    from fastapi import HTTPException
+
+    for value in ("tag", {"tag": True}, ["valid", 1]):
+        with pytest.raises(HTTPException) as exc_info:
+            admin._normalize_provider_tags(value, strict=True)
+        assert exc_info.value.status_code == 400
+
+
 def test_provider_summary_response_does_expose_channel_retry_count():
     response = admin._provider_summary_response("example", {"retry_count": 9})
 
@@ -214,6 +240,84 @@ def test_read_builtin_provider_config_merges_cloudflare_defaults(monkeypatch):
     assert cfg["enabled"] is False
     assert cfg["auto_update_models"] is True
     assert cfg["chat_path"] == "/chat/completions"
+
+
+def test_provider_base_response_exposes_billing_mode():
+    response = admin._provider_base_response("example", {"billing_mode": "request"})
+
+    assert response["billing_mode"] == "request"
+    assert admin._provider_base_response("example", {})["billing_mode"] == "token"
+
+
+def test_custom_provider_config_persists_billing_mode():
+    base = {"chat_protocols": [{"protocol": "openai", "path": "/v1/chat/completions"}]}
+
+    assert admin._custom_provider_config_from_payload({**base, "billing_mode": "request"})["billing_mode"] == "request"
+    assert admin._custom_provider_config_from_payload(base)["billing_mode"] == "token"
+    assert admin._custom_provider_config_from_payload({**base, "billing_mode": "unknown"})["billing_mode"] == "token"
+
+
+def test_custom_provider_config_persists_normalized_tags():
+    cfg = admin._custom_provider_config_from_payload({
+        "chat_protocols": [{"protocol": "openai", "path": "/v1/chat/completions"}],
+        "tags": [" 国内 ", "推荐", "国内"],
+    })
+
+    assert cfg["tags"] == ["国内", "推荐"]
+
+
+def test_update_custom_provider_does_accept_tags_and_hot_updates_runtime():
+    """标签是运行时选路的筛选维度，不能被排除在热更新之外。
+
+    rate_limiter 选路按 channel.tags 现取现判；若改标签不刷新本机 pool.channel 快照，
+    本机要等 60s 对账才生效（而其它实例经 EVENT_CHANNEL 立即生效），造成实例间漂移。
+    """
+    source = Path(admin.__file__).read_text(encoding="utf-8")
+    start = source.index("async def update_custom_provider_config")
+    end = source.index("# ==================== 账号操作", start)
+    body = source[start:end]
+
+    assert '"remark", "tags", "price_remark"' in body
+    assert 'changed_keys - {"tags"}' not in body
+    assert "if changed_keys:" in body
+
+
+def test_tags_only_update_hot_updates_channel_snapshot(monkeypatch):
+    """只改标签也要热更新本机 Channel 快照，让选路立刻按新标签筛选。"""
+    writes = []
+    hot_updates = []
+    runtime_loads = []
+
+    async def fake_require_admin(token):
+        return None
+
+    async def fake_read_provider_config(name):
+        return {"remark": "Example", "tags": ["old"]}
+
+    async def fake_write_provider_base(name, cfg):
+        writes.append((name, dict(cfg)))
+
+    async def fake_load_provider_runtime(name, cfg):
+        runtime_loads.append((name, cfg))
+
+    async def fake_log_operation(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin, "_read_provider_config", fake_read_provider_config)
+    monkeypatch.setattr(admin, "_write_provider_base", fake_write_provider_base)
+    monkeypatch.setattr(admin, "_load_provider_runtime", fake_load_provider_runtime)
+    monkeypatch.setattr(admin, "_log_operation", fake_log_operation)
+    monkeypatch.setattr(admin, "_hot_update_custom_provider", lambda *args: hot_updates.append(args))
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: object())
+
+    result = asyncio.run(admin.update_custom_provider_config("example", {"tags": [" new ", "new"]}))
+
+    assert result == {"ok": True}
+    assert writes == [("example", {"remark": "Example", "tags": ["new"]})]
+    # tags 变更命中热更新：本机 pool.channel 快照被刷新（changed_keys 含 "tags"）。
+    assert hot_updates == [("example", {"remark": "Example", "tags": ["new"]}, {"tags"})]
+    assert runtime_loads == []
 
 
 def test_create_custom_provider_does_write_retry_count():
@@ -733,6 +837,54 @@ def test_model_test_media_parameter_settings_are_collapsible_labels():
     assert 'form-hint' not in render_body[render_body.index('id="tmMediaOptions"'):render_body.index('class="tm-composer-actions"')]
 
 
+def test_provider_account_test_restores_missing_runtime_before_lookup(monkeypatch):
+    calls = []
+    pool = SimpleNamespace(clients=[])
+
+    async def fake_require_admin(token):
+        return None
+
+    async def fake_ensure_provider_runtime(name):
+        calls.append(name)
+        return True
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin, "_ensure_provider_runtime", fake_ensure_provider_runtime)
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool if calls else None)
+    monkeypatch.setattr(admin, "_read_provider_config", lambda name: asyncio.sleep(0, result={"protocol": "openai"}))
+
+    result = asyncio.run(admin.test_provider_accounts(
+        "cloudflare",
+        {"username": "account", "model": "model", "test_type": "chat"},
+        token="t",
+    ))
+
+    assert calls == ["cloudflare"]
+    assert result == {"ok": True, "results": []}
+
+
+def test_provider_account_test_keeps_not_found_when_runtime_cannot_be_restored(monkeypatch):
+    async def fake_require_admin(token):
+        return None
+
+    async def fake_ensure_provider_runtime(name):
+        assert name == "missing"
+        return False
+
+    monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+    monkeypatch.setattr(admin, "_ensure_provider_runtime", fake_ensure_provider_runtime)
+
+    with pytest.raises(admin.HTTPException) as exc_info:
+        asyncio.run(admin.test_provider_accounts(
+            "missing",
+            {"username": "account", "model": "model", "test_type": "chat"},
+            token="t",
+        ))
+
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "渠道 'missing' 不存在"
+
+
 def test_provider_account_test_keeps_internal_model_for_logs_and_uses_upstream_for_call():
     source = Path(admin.__file__).read_text(encoding="utf-8")
     body = source[source.index("async def test_provider_accounts"):source.index("@router.get(\"/accounts/{username}/daily-usage\")")]
@@ -1124,6 +1276,24 @@ def test_refresh_route_channel_body_preserves_current_enabled_entries():
     assert "bindRouteChannelSwitches()" in body
 
 
+def test_provider_base_response_exposes_extra_retry_status_codes():
+    response = admin._provider_base_response(
+        "example",
+        {"extra_retry_status_codes": [408, "409", 408, 700]},
+    )
+    assert response["extra_retry_status_codes"] == [408, 409]
+
+
+def test_normalize_extra_retry_status_codes_rejects_invalid_values():
+    assert admin._normalize_extra_retry_status_codes([409, "408", 409]) == [408, 409]
+    for bad in ([99], [True], ["abc"], [700]):
+        try:
+            admin._normalize_extra_retry_status_codes(bad)
+            assert False, f"expected HTTPException for {bad}"
+        except admin.HTTPException:
+            pass
+
+
 def test_get_provider_retry_count_uses_channel_override(monkeypatch):
     cache = {"chan": {"retry_count": 4}}
 
@@ -1138,7 +1308,7 @@ def test_get_provider_retry_count_uses_channel_override(monkeypatch):
     assert config.Config.get_provider_retry_count("chan") == 4
 
 
-def test_get_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
+def test_get_provider_retry_count_defaults_to_zero_when_unset(monkeypatch):
     cache = {"chan": {"timeout": 600}}
 
     class FakeStore:
@@ -1149,8 +1319,9 @@ def test_get_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
 
     monkeypatch.setattr(config, "CONFIG_STORE", FakeStore())
 
-    assert config.Config.get_provider_retry_count("chan") == 3
-    assert config.Config.get_provider_retry_count("missing") == 3
+    assert config.Config.get_provider_retry_count("chan") == 0
+    assert config.Config.get_provider_retry_count("missing") == 0
+    assert config.Config.get_global_retry_count() == 3
 
 
 def test_get_provider_retry_count_bounds_and_disable(monkeypatch):

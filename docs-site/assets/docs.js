@@ -88,8 +88,475 @@
       heading.appendChild(link);
     });
 
+    initCapabilityGraph();
+    initJumpNav();
     initShots();
   });
+
+  // ---- 首页能力节点图（中心 → 一级枢纽 → 二级能力） --------------------------
+  // 关键约定：二级能力的连线起点是它所属的枢纽，而不是中心。
+  // 中心只发出 7 条线到枢纽，因此层次在视觉上是真正的两级。
+
+  function initCapabilityGraph() {
+    var graph = document.querySelector('.cap-orbit');
+    if (!graph) return;
+
+    var stage = graph.querySelector('.orbit-stage') || graph;
+    var svg = graph.querySelector('.orbit-links');
+    var column = graph.closest('.cap-graph-column') || graph.parentNode;
+    var reset = column.querySelector('.orbit-reset');
+    var zoomIn = column.querySelector('.orbit-zoom-in');
+    var zoomOut = column.querySelector('.orbit-zoom-out');
+    var scaleOut = column.querySelector('.orbit-scale');
+    var reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var namespace = 'http://www.w3.org/2000/svg';
+    var MIN_SCALE = 0.7;
+    var MAX_SCALE = 1.6;
+
+    var hubs = [];
+    var leaves = [];
+    var width = 0;
+    var height = 0;
+    var scale = 1;
+    var frame = 0;
+    var visible = !document.hidden;
+
+    function makeLine(className) {
+      var line = document.createElementNS(namespace, 'line');
+      line.setAttribute('class', className);
+      svg.appendChild(line);
+      return line;
+    }
+
+    function baseState(el, extra) {
+      var state = {
+        el: el,
+        x: 0, y: 0, homeX: 0, homeY: 0,
+        moved: false, dragging: false, pointerId: null
+      };
+      for (var key in extra) state[key] = extra[key];
+      return state;
+    }
+
+    // 枢纽先建，叶子要引用它。
+    graph.querySelectorAll('.orbit-hub').forEach(function (el, index) {
+      var hub = baseState(el, {
+        hub: Number(el.getAttribute('data-hub')),
+        angle: Number(el.getAttribute('data-angle')) * Math.PI / 180,
+        line: makeLine('orbit-line hub-line hub-' + el.getAttribute('data-hub')),
+        children: [],
+        collapsed: false,
+        phase: index * 0.9
+      });
+      el.setAttribute('role', 'button');
+      el.setAttribute('aria-expanded', 'true');
+      hubs.push(hub);
+    });
+
+    graph.querySelectorAll('.orbit-spoke').forEach(function (spoke, index) {
+      var node = spoke.querySelector('.orbit-node');
+      var hubIndex = Number(spoke.getAttribute('data-hub'));
+      var hub = hubs[hubIndex];
+      if (!hub) return;
+      var label = (node.querySelector('.orbit-name') || node).textContent.trim();
+      var leaf = baseState(node, {
+        spoke: spoke,
+        parent: hub,
+        indexInHub: Number(spoke.getAttribute('data-i')),
+        line: makeLine('orbit-line leaf-line hub-' + hubIndex),
+        phase: index * 0.73
+      });
+      node.setAttribute('role', 'button');
+      node.setAttribute('aria-label', label + '，属于' + hub.el.querySelector('strong').textContent.trim() + '；可拖动，方向键移动，Home 复位');
+      hub.children.push(leaf);
+      leaves.push(leaf);
+    });
+
+    function all() { return hubs.concat(leaves); }
+
+    function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+
+    function measure(preserve) {
+      var rect = graph.getBoundingClientRect();
+      var oldW = width;
+      var oldH = height;
+      width = rect.width;
+      height = rect.height;
+      if (!width || !height) return;
+      svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+      stage.style.width = width + 'px';
+      stage.style.height = height + 'px';
+
+      var cx = width / 2;
+      var cy = height / 2;
+      var base = Math.min(width, height);
+      var narrow = width <= 900;
+      var hubRadius = base * (narrow ? 0.19 : 0.20);
+      var leafRadius = base * (narrow ? 0.38 : 0.40);
+      // 叶子在自己枢纽的方位角两侧展开，不越界到相邻象限。
+      // 7 枢纽间隔约 51.4°，图中每个枢纽最多展示 4 个叶子；spread 取 42/43，优先避免同一枢纽内节点重叠。
+      var spread = narrow ? 43 : 42;
+
+      hubs.forEach(function (hub) {
+        hub.homeX = cx + Math.cos(hub.angle) * hubRadius;
+        hub.homeY = cy + Math.sin(hub.angle) * hubRadius;
+        var count = hub.children.length;
+        hub.children.forEach(function (leaf, i) {
+          var offset = count > 1 ? (i / (count - 1) - 0.5) * spread : 0;
+          var angle = hub.angle + offset * Math.PI / 180;
+          leaf.angle = angle;
+          // 相邻叶子在径向上也错开：奇数索引用近半径、偶数用远半径，
+          // 避免同枢纽叶子全挤在同一条外圈圆弧上，节点更易区分。
+          var r = leafRadius * (count > 1 && i % 2 === 1 ? 0.82 : 1);
+          leaf.homeX = cx + Math.cos(angle) * r;
+          leaf.homeY = cy + Math.sin(angle) * r;
+        });
+      });
+
+      // 把 home 坐标夹进画布安全区，避免靠近水平/垂直方向的节点探出边界。
+      var marginX = 58;
+      var marginY = 30;
+      all().forEach(function (state) {
+        state.homeX = clamp(state.homeX, marginX, width - marginX);
+        state.homeY = clamp(state.homeY, marginY, height - marginY);
+      });
+
+      all().forEach(function (state) {
+        if (preserve && state.moved && oldW && oldH) {
+          state.x = clamp(state.x / oldW * width, 30, width - 30);
+          state.y = clamp(state.y / oldH * height, 24, height - 24);
+        } else {
+          state.x = state.homeX;
+          state.y = state.homeY;
+        }
+      });
+      render(0);
+    }
+
+    function place(state, time) {
+      // 枢纽保持静止，作为可稳定点击/折叠的锚点；只有二级能力轻微漂浮。
+      var drift = reducedMotion || state.children || state.dragging || state.moved
+        ? 0
+        : Math.sin(time / 1500 + state.phase) * 2.5;
+      var angle = (state.angle || 0) + Math.PI / 2;
+      state.el.style.transform = 'translate(' + (state.x + Math.cos(angle) * drift) + 'px,' +
+        (state.y + Math.sin(angle) * drift) + 'px) translate(-50%,-50%)';
+      return { x: state.x + Math.cos(angle) * drift, y: state.y + Math.sin(angle) * drift };
+    }
+
+    function render(time) {
+      var cx = width / 2;
+      var cy = height / 2;
+      hubs.forEach(function (hub) {
+        var at = place(hub, time);
+        hub.line.setAttribute('x1', cx);
+        hub.line.setAttribute('y1', cy);
+        hub.line.setAttribute('x2', at.x);
+        hub.line.setAttribute('y2', at.y);
+        hub.children.forEach(function (leaf) {
+          if (hub.collapsed) return;
+          var lp = place(leaf, time);
+          // 起点是枢纽，不是中心——这就是二级层次。
+          leaf.line.setAttribute('x1', at.x);
+          leaf.line.setAttribute('y1', at.y);
+          leaf.line.setAttribute('x2', lp.x);
+          leaf.line.setAttribute('y2', lp.y);
+        });
+      });
+    }
+
+    function loop(time) {
+      if (visible) render(time);
+      frame = window.requestAnimationFrame(loop);
+    }
+
+    function applyScale() {
+      stage.style.transform = 'scale(' + scale + ')';
+      graph.classList.toggle('is-zoomed', scale > 1.001);
+      if (scaleOut) scaleOut.textContent = Math.round(scale * 100) + '%';
+    }
+
+    function setScale(next) {
+      scale = clamp(Number(next.toFixed(3)), MIN_SCALE, MAX_SCALE);
+      applyScale();
+    }
+
+    // 指针坐标要按当前缩放还原回未缩放的舞台坐标系。
+    function point(event) {
+      var rect = stage.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) / scale,
+        y: (event.clientY - rect.top) / scale
+      };
+    }
+
+    function setCollapsed(hub, collapsed) {
+      hub.collapsed = collapsed;
+      hub.el.setAttribute('aria-expanded', String(!collapsed));
+      hub.el.classList.toggle('is-collapsed', collapsed);
+      hub.children.forEach(function (leaf) {
+        leaf.spoke.hidden = collapsed;
+        leaf.line.style.display = collapsed ? 'none' : '';
+      });
+      render(performance.now());
+    }
+
+    function bindDrag(state) {
+      var el = state.el;
+      el.addEventListener('pointerdown', function (event) {
+        if (event.button !== undefined && event.button !== 0) return;
+        event.preventDefault();
+        state.dragging = true;
+        state.movedDuringDrag = false;
+        state.pointerId = event.pointerId;
+        el.setPointerCapture(event.pointerId);
+        el.classList.add('is-dragging');
+        state.line.classList.add('is-active');
+      });
+
+      el.addEventListener('pointermove', function (event) {
+        if (!state.dragging || event.pointerId !== state.pointerId) return;
+        var p = point(event);
+        state.x = clamp(p.x, el.offsetWidth / 2, width - el.offsetWidth / 2);
+        state.y = clamp(p.y, el.offsetHeight / 2, height - el.offsetHeight / 2);
+        state.moved = true;
+        state.movedDuringDrag = true;
+        render(performance.now());
+      });
+
+      var release = function (event) {
+        if (!state.dragging || event.pointerId !== state.pointerId) return;
+        state.dragging = false;
+        state.pointerId = null;
+        el.classList.remove('is-dragging');
+        state.line.classList.remove('is-active');
+      };
+      el.addEventListener('pointerup', release);
+      el.addEventListener('pointercancel', release);
+
+      el.addEventListener('mouseenter', function () { state.line.classList.add('is-active'); });
+      el.addEventListener('mouseleave', function () { if (!state.dragging) state.line.classList.remove('is-active'); });
+      el.addEventListener('focus', function () { state.line.classList.add('is-active'); });
+      el.addEventListener('blur', function () { state.line.classList.remove('is-active'); });
+
+      el.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+          if (state.children) {
+            event.preventDefault();
+            setCollapsed(state, !state.collapsed);
+          }
+          return;
+        }
+        var step = event.shiftKey ? 20 : 6;
+        var dx = 0;
+        var dy = 0;
+        if (event.key === 'ArrowLeft') dx = -step;
+        else if (event.key === 'ArrowRight') dx = step;
+        else if (event.key === 'ArrowUp') dy = -step;
+        else if (event.key === 'ArrowDown') dy = step;
+        else if (event.key === 'Home') {
+          state.x = state.homeX;
+          state.y = state.homeY;
+          state.moved = false;
+          event.preventDefault();
+          render(performance.now());
+          return;
+        } else return;
+        event.preventDefault();
+        state.x = clamp(state.x + dx, el.offsetWidth / 2, width - el.offsetWidth / 2);
+        state.y = clamp(state.y + dy, el.offsetHeight / 2, height - el.offsetHeight / 2);
+        state.moved = true;
+        render(performance.now());
+      });
+    }
+
+    all().forEach(bindDrag);
+
+    // 点击枢纽折叠/展开其二级能力；拖动过的一次点击不触发折叠。
+    hubs.forEach(function (hub) {
+      hub.el.addEventListener('click', function () {
+        if (hub.movedDuringDrag) { hub.movedDuringDrag = false; return; }
+        setCollapsed(hub, !hub.collapsed);
+      });
+    });
+
+    if (reset) {
+      reset.addEventListener('click', function () {
+        all().forEach(function (state) {
+          state.x = state.homeX;
+          state.y = state.homeY;
+          state.moved = false;
+        });
+        hubs.forEach(function (hub) { if (hub.collapsed) setCollapsed(hub, false); });
+        setScale(1);
+        render(performance.now());
+      });
+    }
+
+    if (zoomIn) zoomIn.addEventListener('click', function () { setScale(scale + 0.15); });
+    if (zoomOut) zoomOut.addEventListener('click', function () { setScale(scale - 0.15); });
+
+    // Ctrl/⌘ + 滚轮缩放；不按修饰键时保持页面正常滚动。
+    graph.addEventListener('wheel', function (event) {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      setScale(scale + (event.deltaY < 0 ? 0.1 : -0.1));
+    }, { passive: false });
+
+    document.addEventListener('visibilitychange', function () { visible = !document.hidden; });
+    graph.classList.add('is-interactive');
+    applyScale();
+    measure(false);
+    if (window.ResizeObserver) {
+      new ResizeObserver(function () { measure(true); }).observe(graph);
+    } else {
+      window.addEventListener('resize', function () { measure(true); });
+    }
+    frame = window.requestAnimationFrame(loop);
+    window.addEventListener('pagehide', function () { window.cancelAnimationFrame(frame); }, { once: true });
+  }
+
+  // ---- 右侧悬浮章节菜单（fixed；一级直接展开可见，二级 h3 作为子菜单弹出）----
+  // 一级为 h2，常驻显示；每个 h2 下的 h3 收进子菜单，悬停/聚焦或点箭头时向左弹出。
+  // 菜单按当前页标题自动生成，因此每个页面都有，无需逐页写 HTML。
+
+  function initJumpNav() {
+    var content = document.querySelector('article.content') || document.body;
+    var nodes = Array.prototype.slice.call(content.querySelectorAll('h2[id], h3[id]'));
+    var sections = [];
+    nodes.forEach(function (node) {
+      if (node.tagName === 'H2') {
+        sections.push({ heading: node, children: [] });
+      } else if (sections.length) {
+        sections[sections.length - 1].children.push(node);
+      }
+    });
+    if (sections.length < 2) return;
+
+    function headingText(heading) {
+      // 标题里已被插入 .anchor（"#"），取文本时要排除它。
+      var clone = heading.cloneNode(true);
+      var anchor = clone.querySelector('.anchor');
+      if (anchor) anchor.remove();
+      return clone.textContent.trim();
+    }
+
+    var nav = document.createElement('nav');
+    nav.className = 'jump-nav';
+    nav.setAttribute('aria-label', '本页章节目录');
+
+    var head = document.createElement('div');
+    head.className = 'jump-head';
+    head.textContent = '本页目录';
+    nav.appendChild(head);
+
+    var list = document.createElement('div');
+    list.className = 'jump-list';
+    nav.appendChild(list);
+
+    var links = [];
+    var rows = [];
+
+    sections.forEach(function (section) {
+      var row = document.createElement('div');
+      row.className = 'jump-item';
+
+      var link = document.createElement('a');
+      link.className = 'jump-l1';
+      link.href = '#' + section.heading.id;
+      link.textContent = headingText(section.heading);
+      row.appendChild(link);
+      links.push(link);
+
+      if (section.children.length) {
+        // 有二级标题：h3 收进子菜单，悬停/聚焦弹出；箭头只作为可点的等价入口。
+        row.classList.add('has-sub');
+
+        var caret = document.createElement('button');
+        caret.type = 'button';
+        caret.className = 'jump-caret';
+        caret.setAttribute('aria-expanded', 'false');
+        caret.setAttribute('aria-label', '展开 ' + link.textContent + ' 的子菜单');
+        caret.textContent = '‹';
+        row.appendChild(caret);
+
+        var sub = document.createElement('div');
+        sub.className = 'jump-sub';
+        section.children.forEach(function (child) {
+          var clink = document.createElement('a');
+          clink.className = 'jump-l2';
+          clink.href = '#' + child.id;
+          clink.textContent = headingText(child);
+          sub.appendChild(clink);
+          links.push(clink);
+        });
+        row.appendChild(sub);
+
+        // 悬停由 CSS 负责；这里只处理点击/键盘打开，便于触屏与无鼠标操作。
+        caret.addEventListener('click', function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          var open = row.classList.toggle('is-open');
+          caret.setAttribute('aria-expanded', String(open));
+          if (open) closeOthers(row);
+        });
+        rows.push({ row: row, caret: caret });
+      }
+
+      list.appendChild(row);
+    });
+
+    function closeOthers(keep) {
+      rows.forEach(function (entry) {
+        if (entry.row === keep) return;
+        entry.row.classList.remove('is-open');
+        entry.caret.setAttribute('aria-expanded', 'false');
+      });
+    }
+
+    // 点菜单外部或按 Esc，收起所有已点开的子菜单。
+    document.addEventListener('click', function (event) {
+      if (!nav.contains(event.target)) closeOthers(null);
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') closeOthers(null);
+    });
+
+    // 悬浮：fixed 挂在 body，不占布局、不随内容滚走。
+    document.body.appendChild(nav);
+    // 内联 .toc 与悬浮菜单重复，脚本可用时隐藏它；无 JS 时它仍是兜底目录。
+    document.body.classList.add('has-jump-nav');
+
+    function sync() {
+      var probe = window.scrollY + 130;
+      var best = null;
+      var bestTop = -Infinity;
+      links.forEach(function (link) {
+        var target = document.getElementById((link.getAttribute('href') || '').slice(1));
+        if (!target) return;
+        var top = target.getBoundingClientRect().top + window.scrollY;
+        if (top <= probe && top > bestTop) { bestTop = top; best = link; }
+      });
+      // 命中的二级项若正处于折叠状态，把高亮上提到它所属的一级项，
+      // 否则高亮会落在看不见的元素上，等于没有高亮。
+      if (best && best.classList.contains('jump-l2')) {
+        var sub = best.parentNode;
+        if (sub && sub.hidden) {
+          var owner = sub.parentNode ? sub.parentNode.querySelector('.jump-l1') : null;
+          if (owner) best = owner;
+        }
+      }
+      links.forEach(function (link) { link.classList.toggle('active', link === best); });
+    }
+
+    var ticking = false;
+    window.addEventListener('scroll', function () {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(function () { sync(); ticking = false; });
+    }, { passive: true });
+    sync();
+  }
 
   // ---- 截图占位与 lightbox -------------------------------------------------
   // 每个 .shot 同时含 <img> 与 .pending 占位。图片能加载 → 移除占位；

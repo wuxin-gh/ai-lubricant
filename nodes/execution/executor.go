@@ -25,7 +25,8 @@ func (m *sessionManager) selectExecutor(spec *agentcomposev2.NodeCreateSession) 
 			return nil, fmt.Errorf("provider %q is not available on this node (local driver)", provider)
 		}
 		// Interactive sessions run the long-lived stream mode so turns can be fed
-		// over time; one-shot sessions run prompt-and-exit.
+		// over time; one-shot sessions run prompt-and-exit. Every provider
+		// (claude/codex/opencode/gemini) supports the stream mode.
 		if spec.GetInteractive() {
 			return &streamExecutor{mgr: m}, nil
 		}
@@ -52,10 +53,6 @@ type localExecutor struct {
 }
 
 func (e *localExecutor) start(ctx context.Context, session *nodeSession) (*execution, error) {
-	runtimeBin, err := agent.LookPath("agent-compose-runtime")
-	if err != nil {
-		return nil, fmt.Errorf("agent-compose-runtime not found on node: %w", err)
-	}
 	stateRoot := session.stateRoot
 	home := session.home
 	for _, dir := range []string{stateRoot, home} {
@@ -68,7 +65,10 @@ func (e *localExecutor) start(ctx context.Context, session *nodeSession) (*execu
 	mode := session.mode
 	session.mu.Unlock()
 	args := promptArgs(session.provider, session.spec.GetModel(), mode, stateRoot, session.workDir, home)
-	cmd := exec.CommandContext(ctx, runtimeBin, args...)
+	cmd, err := agent.RuntimeCommand(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = session.workDir
 	cmd.Env = e.mgr.buildEnv(session)
 

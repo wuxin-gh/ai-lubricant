@@ -37,9 +37,11 @@ type Handler struct {
 func NewHandler(c *agent.Client, workRoot string, providers []string, docker bool) *Handler {
 	opts := sessionOptions{workRoot: workRoot, providers: providers, docker: docker}
 	sessions := newSessionManager(opts, c.Logger(), c.EmitUpstream, c.EmitUpstream, c.EmitUpstream)
+	terminals := agent.NewTerminalManager(c.EmitUpstream, c.Logger())
+	terminals.StartReaper()
 	return &Handler{
 		sessions:  sessions,
-		terminals: agent.NewTerminalManager(c.EmitUpstream, c.Logger()),
+		terminals: terminals,
 	}
 }
 
@@ -48,11 +50,12 @@ func (h *Handler) ActiveSessionIDs() []string { return h.sessions.activeIDs() }
 
 // StopAll implements agent.DownstreamHandler: on a connection drop, stop the
 // running editor processes but keep the sessions and their working dirs so a
-// reconnect can resume. Host terminals are host-shell processes with no resume
-// semantics, so they are killed outright.
+// reconnect can resume. Host terminals are detached from the old stream but
+// keep their PTYs and foreground processes until an explicit close or the node
+// terminal reaper expires them.
 func (h *Handler) StopAll() {
 	h.sessions.stopAll()
-	h.terminals.CloseAll()
+	h.terminals.DetachAll()
 }
 
 // HandleFrame implements agent.DownstreamHandler: it routes one downstream
@@ -104,7 +107,8 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 	case *agentcomposev2.NodeDownstreamFrame_StartSessionRuntime:
 		c.SendAck(frameID, h.sessions.startRuntime(payload.StartSessionRuntime.GetSessionId()), nil)
 	case *agentcomposev2.NodeDownstreamFrame_RestartSessionRuntime:
-		c.SendAck(frameID, h.sessions.restartRuntime(payload.RestartSessionRuntime.GetSessionId()), nil)
+		cfg := payload.RestartSessionRuntime
+		c.SendAck(frameID, h.sessions.restartRuntime(cfg.GetSessionId(), cfg.GetFresh()), nil)
 	case *agentcomposev2.NodeDownstreamFrame_CollectSessionArtifacts:
 		// Artifact collection is served through the file-service tunnel; the node
 		// just confirms the session exists and the archive endpoint is up.
@@ -135,6 +139,14 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 				c.Logger().Error("self-upgrade failed", "error", err)
 			}
 		}(payload.SelfUpgrade)
+	case *agentcomposev2.NodeDownstreamFrame_RuntimeUpgrade:
+		// Runtime replacement does not restart the Go node. Ack only after the
+		// archive has been verified and activated so the service can refresh its
+		// runtime_version label immediately.
+		go func(spec *agentcomposev2.NodeRuntimeUpgrade) {
+			err := agent.RuntimeUpgrade(ctx, spec, c.Logger())
+			c.SendAck(frameID, err, nil)
+		}(payload.RuntimeUpgrade)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalOpen:
 		// Host-shell terminal for the management console. The manager runs its
 		// own output pump goroutine, so this returns immediately and never
@@ -157,6 +169,18 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 		h.terminals.Resize(payload.TerminalResize)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalClose:
 		h.terminals.Close(payload.TerminalClose)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalAttach:
+		// Resume streaming an existing terminal after a NodeConnect reconnect.
+		// The node keeps its PTYs alive across a dropped control stream, so a
+		// reconnect reattaches rather than opening a fresh shell (which would
+		// lose cwd and any running foreground process).
+		h.terminals.Attach(payload.TerminalAttach)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalList:
+		// Management console: report every host terminal and what it is running.
+		h.terminals.List(payload.TerminalList)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalInterrupt:
+		// Management console: interrupt the running command, keep the terminal.
+		h.terminals.Interrupt(payload.TerminalInterrupt)
 	case *agentcomposev2.NodeDownstreamFrame_HostExec:
 		// Host commands run outside the dispatch loop and return a structured
 		// result correlated by request_id (a slow command must not stall heartbeats).
@@ -166,6 +190,15 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 				Frame: &agentcomposev2.NodeUpstreamFrame_HostExecResult{HostExecResult: result},
 			})
 		}(payload.HostExec)
+	case *agentcomposev2.NodeDownstreamFrame_FileUpload:
+		// Upload chunks write to a temp file off the dispatch loop; the ack is
+		// correlated by upload_id so the server can pipeline the next chunk.
+		go func(req *agentcomposev2.NodeFileUploadRequest) {
+			result := agent.RunFileUpload(ctx, req)
+			_ = c.EmitUpstream(&agentcomposev2.NodeUpstreamFrame{
+				Frame: &agentcomposev2.NodeUpstreamFrame_FileUploadResult{FileUploadResult: result},
+			})
+		}(payload.FileUpload)
 	default:
 		c.Logger().Warn("unexpected downstream frame for execution node", "type", fmt.Sprintf("%T", frame.GetFrame()))
 	}

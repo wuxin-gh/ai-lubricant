@@ -52,6 +52,7 @@ export interface ProjectTask {
   repo_filename?: string;
   branch?: string;
   full_name?: string;
+  project_id?: string;
   model?: ModelBrief;
   stats?: TaskStats;
   virtualmachine?: { id?: string; conditions?: Condition[] };
@@ -267,4 +268,84 @@ export interface CreateTaskReq {
   resource: { core: number; memory: number; life: number };
   extra?: { skill_ids?: string[]; project_id?: string; issue_id?: string };
   git_identity_id?: string;
+}
+
+/** Issue 类型：需求 / bug */
+export type IssueType = 'requirement' | 'bug';
+
+/** Issue 状态（对齐后端 ISSUE_TRANSITIONS 双状态线）。 */
+export type IssueStatus =
+  | 'unassigned'
+  | 'designing' | 'design_pending_confirmation' | 'design_confirmed'
+  | 'developing'
+  | 'diagnosing' | 'reason_pending_confirmation' | 'reason_confirmed'
+  | 'fixing'
+  | 'completed' | 'fixed' | 'closed';
+
+/** Issue 优先级：1=低 / 2=中 / 3=高 */
+export type IssuePriority = 1 | 2 | 3;
+
+/** 需求/bug（对齐后端 _issue_dict 输出）。 */
+export interface ProjectIssue {
+  id?: string;
+  user_id?: string;
+  project_id?: string;
+  /** 后端 JSON 字段名为 ``type``（值 requirement | bug）。 */
+  type?: IssueType;
+  status?: IssueStatus;
+  title?: string;
+  /** 需求文档 / bug 描述 */
+  requirement_document?: string;
+  design_document?: string;
+  bug_reason?: string;
+  resolution_note?: string;
+  summary?: string;
+  /** 待定项数组（后端 JSONField，默认 []）。 */
+  pending_items?: Array<{ id?: string; content?: string; status?: string }>;
+  priority?: IssuePriority;
+  assignee_id?: string;
+  created_at?: number;
+  updated_at?: number;
+  closed_at?: number;
+}
+
+/** 创建 Issue 请求体（对齐后端 CreateProjectIssueReq）。 */
+export interface CreateIssueReq {
+  type: IssueType;
+  title: string;
+  requirement_document: string;
+  priority: IssuePriority;
+}
+
+/** Issue 列表响应（对齐后端 project_service.list_project_issues）。 */
+export interface ListIssuesResp {
+  issues?: ProjectIssue[];
+}
+
+/** Issue 分配请求体（对齐后端 canonical Task runtime 字段）。 */
+export interface AssignIssueReq {
+  cli_name: 'claude' | 'codex' | 'opencode';
+  model_id: string;
+  node_id: string;
+  parent_api_key_id: number;
+  content?: string;
+  task_role?: string;
+  task_type?: string;
+  sub_type?: string;
+  mode?: string;
+  git_identity_id?: string;
+  branch?: string;
+  usage_limit?: { max_requests?: number; max_total_tokens?: number };
+  expires_at?: number;
+  expected_client_id?: string;
+  bootstrap_content?: string;
+  skill_config?: Record<string, unknown>[];
+  mcp_config?: Record<string, unknown>[];
+  plugin_config?: Record<string, unknown>[];
+}
+
+/** Issue 确认请求体（task 完成后人工确认/打回）。 */
+export interface ConfirmIssueReq {
+  approve: boolean;
+  note?: string;
 }

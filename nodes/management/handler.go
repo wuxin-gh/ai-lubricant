@@ -41,10 +41,14 @@ type Handler struct {
 // execution-node binary path standalone launches exec.
 func NewHandler(c *agent.Client, server, agentImage, executionBin string) *Handler {
 	return &Handler{
-		opts:      launchOptions{server: server, agentImage: agentImage, executionBin: executionBin},
-		logger:    c.Logger(),
-		launches:  newLaunchRegistry(),
-		terminals: agent.NewTerminalManager(c.EmitUpstream, c.Logger()),
+		opts:     launchOptions{server: server, agentImage: agentImage, executionBin: executionBin},
+		logger:   c.Logger(),
+		launches: newLaunchRegistry(),
+		terminals: func() *agent.TerminalManager {
+			t := agent.NewTerminalManager(c.EmitUpstream, c.Logger())
+			t.StartReaper()
+			return t
+		}(),
 	}
 }
 
@@ -54,9 +58,10 @@ func (h *Handler) ActiveSessionIDs() []string { return nil }
 
 // StopAll implements agent.DownstreamHandler: launched execution nodes have their
 // own lifecycle and reconnect independently, so a management-node connection drop
-// does not tear them down. Host terminals, however, are host-shell processes on
-// THIS node with no resume semantics, so they are killed.
-func (h *Handler) StopAll() { h.terminals.CloseAll() }
+// does not tear them down. Host terminals are detached from the old stream but
+// keep their PTYs and foreground processes until an explicit close or the node
+// terminal reaper expires them.
+func (h *Handler) StopAll() { h.terminals.DetachAll() }
 
 // HandleFrame implements agent.DownstreamHandler: it routes one downstream
 // launch command onto the launch registry and acks through the client.
@@ -87,6 +92,11 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 				c.Logger().Error("self-upgrade failed", "error", err)
 			}
 		}(payload.SelfUpgrade)
+	case *agentcomposev2.NodeDownstreamFrame_RuntimeUpgrade:
+		go func(spec *agentcomposev2.NodeRuntimeUpgrade) {
+			err := agent.RuntimeUpgrade(ctx, spec, c.Logger())
+			c.SendAck(frameID, err, nil)
+		}(payload.RuntimeUpgrade)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalOpen:
 		// A management node with a client can also host a console shell (the
 		// admin operates its host machine directly).
@@ -97,6 +107,12 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 		h.terminals.Resize(payload.TerminalResize)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalClose:
 		h.terminals.Close(payload.TerminalClose)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalAttach:
+		h.terminals.Attach(payload.TerminalAttach)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalList:
+		h.terminals.List(payload.TerminalList)
+	case *agentcomposev2.NodeDownstreamFrame_TerminalInterrupt:
+		h.terminals.Interrupt(payload.TerminalInterrupt)
 	case *agentcomposev2.NodeDownstreamFrame_HostExec:
 		go func(req *agentcomposev2.NodeHostExecRequest) {
 			result := agent.RunHostExec(ctx, req)
@@ -104,6 +120,13 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 				Frame: &agentcomposev2.NodeUpstreamFrame_HostExecResult{HostExecResult: result},
 			})
 		}(payload.HostExec)
+	case *agentcomposev2.NodeDownstreamFrame_FileUpload:
+		go func(req *agentcomposev2.NodeFileUploadRequest) {
+			result := agent.RunFileUpload(ctx, req)
+			_ = c.EmitUpstream(&agentcomposev2.NodeUpstreamFrame{
+				Frame: &agentcomposev2.NodeUpstreamFrame_FileUploadResult{FileUploadResult: result},
+			})
+		}(payload.FileUpload)
 	default:
 		c.Logger().Warn("unexpected downstream frame for management node", "frame_id", frameID)
 	}

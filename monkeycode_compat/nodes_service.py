@@ -46,6 +46,12 @@ _NODE_BIN_NAME_RE = re.compile(
     r")$"
 )
 
+# Default tag for the locally-built node image (docker / docker-compose methods).
+# The one-click installer builds this on the host from the two role binaries +
+# the Dockerfile served at /api/v1/public/nodes/docker/* — no registry push.
+# A non-empty ``agent_compose_agent_image`` config overrides it.
+_DEFAULT_NODE_IMAGE = "ai-lubricant-node:local"
+
 
 def _default_node_bin_candidates() -> list[Path]:
     """Dev-friendly search paths when no explicit bin dir is configured.
@@ -325,7 +331,15 @@ def render_install_script(bootstrap: dict, *, public_base_url: str, agent_image:
     q_image = _sh_squote(image)
 
     if method in ("docker", "docker-compose"):
-        # Container form: server/id/secret injected as env; image is required.
+        # Container form: server/id/secret injected as env. Both docker and
+        # docker-compose methods run the same single host-wide container here
+        # (unchanged from before); only the image sourcing differs now.
+        #
+        # The image is built LOCALLY on the host from the two role binaries +
+        # the Dockerfile served by this service — nothing is pulled from a public
+        # registry. The same image is reused for the child execution nodes a
+        # management node launches (AGENT_COMPOSE_AGENT_IMAGE below), so the host
+        # builds once and every child container shares those layers.
         return f"""#!/usr/bin/env bash
 # agent-compose node one-click installer ({role} · {method}).
 set -euo pipefail
@@ -334,15 +348,44 @@ SERVER={q_server}
 NODE_ID={q_node}
 NODE_SECRET={q_secret}
 NODE_ROLE={q_role}
+BASE={q_base}
 IMAGE={q_image}
+: "${{IMAGE:={_DEFAULT_NODE_IMAGE}}}"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is required for the {method} method" >&2
   exit 1
 fi
-if [ -z "$IMAGE" ]; then
-  echo "error: node agent image is not configured on the server" >&2
-  exit 1
+
+# ── build the node image locally (once per host) ──────────────────────────────
+# Both role binaries go into one image; the entrypoint picks which to run from
+# AGENT_COMPOSE_NODE_ROLE. Management and its child execution containers then
+# share this single local image instead of each pulling one.
+if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64) arch="amd64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *) echo "error: unsupported arch '$arch' for the node image" >&2; exit 1 ;;
+  esac
+
+  build_dir="$(mktemp -d)"
+  trap 'rm -rf "$build_dir"' EXIT
+
+  echo "downloading node binaries (linux/$arch) ..."
+  curl -fsSL "$BASE/api/v1/public/nodes/binaries/node-execution-linux-$arch" \\
+    -o "$build_dir/node-execution"
+  curl -fsSL "$BASE/api/v1/public/nodes/binaries/agent-compose-node-management-linux-$arch" \\
+    -o "$build_dir/agent-compose-node-management"
+  curl -fsSL "$BASE/api/v1/public/nodes/docker/Dockerfile" -o "$build_dir/Dockerfile"
+  curl -fsSL "$BASE/api/v1/public/nodes/docker/entrypoint.sh" -o "$build_dir/entrypoint.sh"
+
+  echo "building node image $IMAGE ..."
+  docker build -t "$IMAGE" "$build_dir"
+  rm -rf "$build_dir"
+  trap - EXIT
+else
+  echo "node image $IMAGE already present; skipping build (AGENT_COMPOSE_NODE_REBUILD=1 to force)"
 fi
 
 CONTAINER="agent-compose-node"
@@ -367,6 +410,7 @@ docker run -d \\
   -e AGENT_COMPOSE_NODE_ID="$NODE_ID" \\
   -e AGENT_COMPOSE_NODE_SECRET="$NODE_SECRET" \\
   -e AGENT_COMPOSE_NODE_ROLE="$NODE_ROLE" \\
+  -e AGENT_COMPOSE_AGENT_IMAGE="$IMAGE" \\
   "$IMAGE"
 echo "agent-compose node container '$CONTAINER' started (docker logs -f $CONTAINER)"
 """
@@ -625,6 +669,13 @@ class NodesService:
         nodes = await client.list_nodes(status)
         return {"nodes": nodes}
 
+    async def get_node_if_exists(self, node_id: str) -> dict | None:
+        """Look up one node in the authoritative control-plane ledger."""
+        client = get_local_node_client()
+        nodes = await client.list_nodes()
+        wanted = (node_id or "").strip()
+        return next((node for node in nodes if node.get("node_id") == wanted), None)
+
     async def onboard_node(
         self,
         role: str = "execution",
@@ -651,27 +702,54 @@ class NodesService:
         client = get_local_node_client()
         return await client.revoke_node(node_id)
 
-    async def delete_node(self, node_id: str) -> dict:
-        """Hard-delete a node record (any status) and drop its live connection.
+    async def _delete_bindings_for_node(self, node_id: str) -> int:
+        """Delete every local group grant for a control-plane node that is gone."""
+        try:
+            deleted = await GroupNode.filter(node_id=(node_id or "").strip()).delete()
+        except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
+            logger.warning("[nodes] cleanup bindings for {} failed: {}", node_id, exc)
+            return 0
+        if deleted:
+            logger.info("[nodes] removed {} binding(s) for deleted node {}", deleted, node_id)
+        return int(deleted or 0)
 
-        Unlike ``revoke_node`` (which keeps the record in a REVOKED state for
-        audit), this removes the row entirely so the node disappears from
-        listings. The underlying ``delete_node`` is called with ``force`` so an
-        online node can still be removed; the management-node-still-owning-
-        execution guard still applies (delete or reassign its execution nodes
-        first). Returns ``{deleted}``.
-        """
+    async def delete_node(self, node_id: str) -> dict:
+        """Hard-delete a node and remove every local group binding to it."""
         client = get_local_node_client()
-        return await client.delete_node(node_id)
+        result = await client.delete_node(node_id)
+        if result.get("deleted"):
+            await self._delete_bindings_for_node(node_id)
+            try:
+                from .shell_approval_service import clear_node_policy
+
+                await clear_node_policy(node_id)
+            except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
+                logger.warning("[nodes] cleanup shell approval for {} failed: {}", node_id, exc)
+        return result
 
     async def revoke_onboard_node(self, node_id: str) -> dict:
         client = get_local_node_client()
-        return await client.revoke_onboard_node(node_id)
+        result = await client.revoke_onboard_node(node_id)
+        # Unregistered onboard rows are physically deleted; registered rows are
+        # merely revoked and must stay bound so users can see the revoked state.
+        if result.get("deleted"):
+            await self._delete_bindings_for_node(node_id)
+        return result
 
     async def move_node(self, node_id: str, manager_node_id: str) -> dict:
         """把执行节点挪到另一个管理节点下。返回归一化节点信息。"""
         client = get_local_node_client()
         return await client.move_node(node_id, manager_node_id)
+
+    async def get_public_ip_lookup_config(self) -> dict:
+        client = get_local_node_client()
+        return await client.get_public_ip_lookup_config()
+
+    async def update_public_ip_lookup_config(
+        self, ipv4_urls: list[str], ipv6_urls: list[str]
+    ) -> dict:
+        client = get_local_node_client()
+        return await client.update_public_ip_lookup_config(ipv4_urls, ipv6_urls)
 
     async def set_node_capacity(self, node_id: str, capacity: dict | None) -> dict:
         """Set a node's operator-configured capacity limits (count/CPU/memory)."""
@@ -683,10 +761,86 @@ class NodesService:
         client = get_local_node_client()
         return await client.manage_editor(node_id, editor, action)
 
-    async def self_upgrade_node(self, node_id: str) -> dict:
-        """让某个在线节点下载最新平台二进制并重启（自升级）。"""
+    async def self_upgrade_node(
+        self, node_id: str, *, version_id: str = "", proxy_config_id: str = ""
+    ) -> dict:
+        """让某个在线节点下载并安装节点程序。
+
+        ``version_id`` 指定市场版本时，服务端解析出 GitHub 直链、校验和与代理，
+        节点直接从 GitHub 下载（不再经服务端镜像）；为空则回退到本机托管产物。
+        """
+        target = await self._resolve_upgrade_target(
+            node_id, kind="node", version_id=version_id, proxy_config_id=proxy_config_id
+        )
         client = get_local_node_client()
-        return await client.self_upgrade_node(node_id)
+        result = await client.self_upgrade_node(node_id, target=target)
+        if target:
+            from node_upgrade_targets import set_last_proxy_id
+            await set_last_proxy_id(proxy_config_id)
+        return result
+
+    async def runtime_upgrade_node(
+        self, node_id: str, *, version_id: str = "", proxy_config_id: str = ""
+    ) -> dict:
+        """让在线节点下载并激活 agent-compose Runtime（无需重启 Go 节点）。"""
+        target = await self._resolve_upgrade_target(
+            node_id, kind="runtime", version_id=version_id, proxy_config_id=proxy_config_id
+        )
+        client = get_local_node_client()
+        result = await client.runtime_upgrade_node(node_id, target=target)
+        if target:
+            from node_upgrade_targets import set_last_proxy_id
+            await set_last_proxy_id(proxy_config_id)
+        return result
+
+    async def _resolve_upgrade_target(
+        self, node_id: str, *, kind: str, version_id: str, proxy_config_id: str
+    ) -> dict | None:
+        """把市场版本 id 解析成可下发的目标；version_id 为空返回 None（走旧镜像路径）。
+
+        浏览器只提交 version_id / proxy_config_id，下载地址一律由服务端解析，
+        并在下发前经同一条代理链路探测可达性。
+        """
+        wanted_version = (version_id or "").strip()
+        if not wanted_version:
+            return None
+        from node_upgrade_targets import (
+            UpgradeTargetError,
+            fetch_version_manifest,
+            probe_asset,
+            resolve_proxy,
+            select_asset,
+        )
+
+        node = await self.get_node_if_exists(node_id)
+        if node is None:
+            raise NodesServiceError("not_found", f"节点 {node_id} 不存在")
+        caps = node.get("capabilities") or {}
+        os_name = str(caps.get("os") or "").strip()
+        arch = str(caps.get("arch") or "").strip()
+        if not os_name or not arch:
+            raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择升级资产")
+        try:
+            manifest = await fetch_version_manifest(wanted_version)
+            asset = select_asset(
+                manifest,
+                kind=kind,
+                node_role=str(node.get("role") or node.get("node_role") or ""),
+                os_name=os_name,
+                arch=arch,
+            )
+            proxy_fields = await resolve_proxy(proxy_config_id)
+            await probe_asset(str(asset.get("download_url") or ""), proxy_fields)
+        except UpgradeTargetError as exc:
+            raise NodesServiceError("invalid_argument", str(exc)) from exc
+        digest = str(asset.get("digest") or "")
+        return {
+            "target_version": str(manifest.get("version") or ""),
+            "download_url": str(asset.get("download_url") or ""),
+            # 协议里的 sha256 是裸 hex，manifest 存的是 sha256: 前缀形式。
+            "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
+            **proxy_fields,
+        }
 
     # ── node ↔ group bindings ───────────────────────────────────────────────
 
@@ -703,6 +857,52 @@ class NodesService:
             logger.warning("[nodes] live node lookup failed; degrading: {}", exc)
             return {}
         return {n.get("node_id"): n for n in nodes if n.get("node_id")}
+
+    async def reconcile_bindings(self) -> dict[str, int | bool]:
+        """Reconcile local grants against the authoritative control-plane ledger.
+
+        Transport failures and a transient empty ledger are deliberately non-
+        destructive: neither may be interpreted as "delete every grant".
+        """
+        try:
+            live_nodes = await get_local_node_client().list_nodes()
+        except (NodeServerUnavailable, RPCError) as exc:
+            logger.warning("[nodes] binding reconciliation skipped: {}", exc)
+            return {"skipped": True, "deleted": 0, "updated": 0}
+
+        live_map = {n.get("node_id"): n for n in live_nodes if n.get("node_id")}
+        if not live_map:
+            logger.warning("[nodes] binding reconciliation skipped: control plane returned no nodes")
+            return {"skipped": True, "deleted": 0, "updated": 0}
+
+        links = list(await GroupNode.all())
+        deleted = 0
+        updated = 0
+        for link in links:
+            live = live_map.get(link.node_id)
+            if live is None:
+                deleted += int(await GroupNode.filter(id=link.id).delete() or 0)
+                continue
+            next_role = live.get("role") or link.node_role
+            next_name = live.get("node_name") or link.node_name
+            changed: list[str] = []
+            if next_role != link.node_role:
+                link.node_role = next_role
+                changed.append("node_role")
+            if next_name != link.node_name:
+                link.node_name = next_name
+                changed.append("node_name")
+            if changed:
+                await link.save(update_fields=changed)
+                updated += 1
+
+        if deleted or updated:
+            logger.info(
+                "[nodes] binding reconciliation completed: deleted={}, updated={}",
+                deleted,
+                updated,
+            )
+        return {"skipped": False, "deleted": deleted, "updated": updated}
 
     async def _attach_editor_occupancy(self, live_map: dict[str, dict]) -> None:
         """Join static non-deleted editor assignments into live node rows."""
@@ -730,12 +930,19 @@ class NodesService:
             "group_id": str(link.group_id),
             "node_id": link.node_id,
             "node_name": (live or {}).get("node_name") or link.node_name or link.node_id,
+            # Keep the common live-node projection aligned with admin /nodes.
+            # ``node_role`` remains as the C-side compatibility alias.
+            "role": (live or {}).get("role") or link.node_role,
             "node_role": (live or {}).get("role") or link.node_role,
             "is_passive": bool((live or {}).get("is_passive")),
+            "startup_method": (live or {}).get("startup_method") or "",
             "status": (live or {}).get("status") or "unknown",
             "connected": bool((live or {}).get("connected")),
+            # Heartbeat freshness is distinct from a registered connection.
+            "online": bool((live or {}).get("online")),
             "manager_node_id": (live or {}).get("manager_node_id") or "",
             "last_heartbeat_at": (live or {}).get("last_heartbeat_at") or "",
+            "active_session_ids": list((live or {}).get("active_session_ids") or []),
             "capabilities": (live or {}).get("capabilities") or {},
             # Capacity (operator-configured limits) + live occupancy so the
             # C-side node views mirror the manager execution-node display.
@@ -829,11 +1036,19 @@ class NodesService:
             "node_id": node_id,
             "node_name": live.get("node_name") or node_id,
             "node_role": live.get("role") or "management",
+            "role": live.get("role") or "management",
+            "is_passive": bool(live.get("is_passive")),
+            "startup_method": live.get("startup_method") or "",
             "status": "",
             "connected": False,
+            "online": False,
             "manager_node_id": "",
             "last_heartbeat_at": "",
+            "active_session_ids": [],
             "capabilities": {},
+            "capacity": {},
+            "active_sessions": 0,
+            "editor_occupancy": 0,
             "bound_at": 0,
             "display_only": True,
         }
@@ -943,6 +1158,7 @@ class NodesService:
         group_id: str,
         startup_method: str = "docker",
         node_name: str | None = None,
+        image: str | None = None,
     ) -> dict:
         """Launch a new execution node owned by the group's management node.
 
@@ -965,6 +1181,7 @@ class NodesService:
             startup_method=startup_method,
             node_name=node_name,
             manager_node_id=manager_node_id,
+            labels={"guest_image": image} if image else None,
         )
         new_node_id = result.get("node_id")
         if new_node_id:

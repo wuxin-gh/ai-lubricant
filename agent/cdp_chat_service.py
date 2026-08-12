@@ -253,6 +253,7 @@ async def client_send_message(
 
             ga.set_event_sink(on_event)
             llm = await ga._ensure_llm()
+            effective_model = getattr(llm, "model", "") or ""
             tools = await ga._ensure_tools()
             handler = _BH(tools_registry=tools, max_turns=request.max_turns or config.max_turns)
 
@@ -275,6 +276,7 @@ async def client_send_message(
                 tool_calls=collected_tool_calls or None,
                 tool_results=collected_tool_results or None,
                 status="done",
+                model=effective_model,
             )
             await queue.put({"type": "end"})
         except asyncio.CancelledError:

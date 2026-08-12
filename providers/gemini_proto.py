@@ -1,6 +1,6 @@
 """Gemini-compatible upstream protocol helpers.
 
-Shared by :class:`providers.qoder.QoderProvider` and the ``gemini`` protocol
+Shared by the ``gemini`` protocol
 branch of :class:`providers.custom.CustomProvider`. All functions are pure so
 they can be unit-tested without a live upstream.
 """
@@ -41,6 +41,49 @@ def gemini_stream_url(base_url: str, model_id: str, api_version: str = "v1beta")
 def gemini_nonstream_url(base_url: str, model_id: str, api_version: str = "v1beta") -> str:
     model = quote(gemini_model_name(model_id), safe="/")
     return f"{_base_url(base_url)}/{api_version}/{model}:generateContent"
+
+
+# 通用 Gemini 上游（自建代理 / 中转）路径模板占位符：
+#   {model}  → 当前请求模型 id（原样，可含 models/ 前缀）
+#   {method} → 非流式 generateContent / 流式 streamGenerateContent?alt=sse
+_GEMINI_METHOD_STREAM = "streamGenerateContent?alt=sse"
+_GEMINI_METHOD_NONSTREAM = "generateContent"
+
+
+def gemini_chat_url(
+    base_url: str,
+    model_id: str,
+    stream: bool,
+    api_version: str = "v1beta",
+    chat_path: str | None = None,
+) -> str:
+    """构造 Gemini 聊天地址。
+
+    chat_path 为空 → 回退官方形态 {api_version}/models/{model}:{method}。
+    chat_path 提供时按模板拼接：支持 {model}/{method} 占位符；无占位符时把 :method
+    追加到末尾（兼容只写到 models/{model} 前缀的写法）。绝对 URL(http/https) 原样透传。
+    """
+    template = str(chat_path or "").strip()
+    if not template:
+        return (
+            gemini_stream_url(base_url, model_id, api_version)
+            if stream
+            else gemini_nonstream_url(base_url, model_id, api_version)
+        )
+    method = _GEMINI_METHOD_STREAM if stream else _GEMINI_METHOD_NONSTREAM
+    # 模板自己写 models/ 前缀，故 {model} 只填裸模型名，避免 models/models/xxx。
+    raw_model = str(model_id or "").strip()
+    if raw_model.startswith("models/"):
+        raw_model = raw_model[len("models/"):]
+    model = quote(raw_model, safe="/")
+    if "{model}" in template or "{method}" in template:
+        path = template.replace("{model}", model).replace("{method}", method)
+    else:
+        # 只给了到模型的前缀（如 /v1beta/models）：补 /{model}:{method}
+        path = f"{template.rstrip('/')}/{model}:{method}"
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    return f"{_base_url(base_url)}/{path.lstrip('/')}"
 
 
 def openai_messages_to_gemini(messages: list[dict]) -> tuple[list[dict], dict | None]:

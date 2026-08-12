@@ -24,6 +24,7 @@ unset). When set, every unary call must carry ``Authorization: Bearer <token>``.
 from __future__ import annotations
 
 import hmac
+import json
 from typing import Awaitable, Callable
 
 from fastapi import APIRouter, Request
@@ -58,10 +59,53 @@ def _parse_request(body: bytes, msg):
     if not text:
         return msg
     try:
-        json_format.Parse(text, msg, ignore_unknown_fields=True)
-    except json_format.ParseError as exc:
+        payload = json.loads(text)
+        payload = _normalize_repeated_nulls(payload)
+        json_format.ParseDict(payload, msg, ignore_unknown_fields=True)
+    except (json.JSONDecodeError, TypeError, json_format.ParseError) as exc:
         raise RPCError(Code.INVALID_ARGUMENT, f"invalid request body: {exc}")
     return msg
+
+
+_REPEATED_FIELDS = {
+    # NodeCreateSession repeated fields. Some web/API callers send `null` for
+    # empty lists; protobuf JSON requires [] for repeated fields and rejects null
+    # before the request reaches NodeService.dispatch_session. Normalize at the
+    # unary boundary so every caller gets the same tolerant behaviour.
+    "mcps",
+    "skills",
+    "plugins",
+    "env",
+    "additional_mounts",
+    "additionalMounts",
+    "models",
+}
+
+
+def _normalize_repeated_nulls(value):
+    if isinstance(value, list):
+        return [_normalize_repeated_nulls(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    normalized = {}
+    for key, item in value.items():
+        if key in _REPEATED_FIELDS:
+            if item is None:
+                normalized[key] = []
+                continue
+            if isinstance(item, str):
+                try:
+                    decoded = json.loads(item)
+                except json.JSONDecodeError:
+                    decoded = []
+                normalized[key] = (
+                    [_normalize_repeated_nulls(entry) for entry in decoded]
+                    if isinstance(decoded, list)
+                    else []
+                )
+                continue
+        normalized[key] = _normalize_repeated_nulls(item)
+    return normalized
 
 
 def _json_response(msg) -> JSONResponse:
@@ -106,6 +150,14 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
     # Each entry: RPC method name → (request message class, service coroutine).
     handlers: dict[str, tuple[type | None, Callable[[object], Awaitable]]] = {
         "ListNodes": (pb.ListNodesRequest, service.list_nodes),
+        "GetPublicIPLookupConfig": (
+            pb.GetPublicIPLookupConfigRequest,
+            service.get_public_ip_lookup_config,
+        ),
+        "UpdatePublicIPLookupConfig": (
+            pb.UpdatePublicIPLookupConfigRequest,
+            service.update_public_ip_lookup_config,
+        ),
         "ApproveNode": (pb.ApproveNodeRequest, service.approve_node),
         "RevokeNode": (pb.RevokeNodeRequest, service.revoke_node),
         "DeleteNode": (pb.DeleteNodeRequest, service.delete_node),
@@ -134,7 +186,7 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
             # the node stream, but no standalone unary request messages. Keep
             # their Connect JSON shape explicit until the proto service surface
             # is regenerated with dedicated request/response messages.
-            if method in {"MoveNode", "ManageEditor", "SelfUpgradeNode", "HostExec"}:
+            if method in {"MoveNode", "ManageEditor", "SelfUpgradeNode", "RuntimeUpgradeNode", "HostExec"}:
                 import json
 
                 payload = json.loads((body or b"{}").decode("utf-8") or "{}")
@@ -146,7 +198,13 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
                 elif method == "ManageEditor":
                     data = await service.manage_editor(payload.get("nodeId", ""), payload.get("editor", ""), payload.get("action", ""))
                 elif method == "SelfUpgradeNode":
-                    data = await service.self_upgrade_node(payload.get("nodeId", ""))
+                    data = await service.self_upgrade_node(
+                        payload.get("nodeId", ""), target=payload.get("target") or None
+                    )
+                elif method == "RuntimeUpgradeNode":
+                    data = await service.runtime_upgrade_node(
+                        payload.get("nodeId", ""), target=payload.get("target") or None
+                    )
                 else:
                     req = pb.NodeHostExecRequest(
                         node_id=payload.get("nodeId", ""),
@@ -165,6 +223,22 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
                     raise RPCError(Code.INVALID_ARGUMENT, "request body must be an object")
                 record = await service.store.set_node_capacity(payload.get("nodeId", ""), payload.get("capacity") or {})
                 return JSONResponse(content={"nodeId": record.id, "capacity": dict(record.capacity or {})})
+            if method == "HostFileUpload":
+                # The upload chunk carries a `bytes data` field; Connect JSON
+                # base64-encodes it. json_format.ParseDict decodes base64 into
+                # the proto bytes field, so we round-trip through it rather than
+                # hand-building the message like the plain-string commands above.
+                import json
+
+                payload = json.loads((body or b"{}").decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise RPCError(Code.INVALID_ARGUMENT, "request body must be an object")
+                req = pb.HostFileUploadRequest()
+                json_format.ParseDict(payload, req, ignore_unknown_fields=True)
+                data = json_format.MessageToDict(
+                    await service.host_file_upload(req), preserving_proto_field_name=False
+                )
+                return JSONResponse(content=data)
             if entry is None:
                 return _connect_error(RPCError(Code.NOT_FOUND, f"unknown method {method}"))
             req_cls, handler = entry

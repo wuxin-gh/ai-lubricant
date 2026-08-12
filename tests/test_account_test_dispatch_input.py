@@ -80,6 +80,32 @@ def test_endpoint_config_carried_only_when_set():
     assert built["extra_kwargs"] == {"_endpoint_config": endpoint_cfg}
 
 
+def test_account_test_selects_configured_row_even_for_primary_protocol():
+    primary = {"id": "primary", "protocol": "anthropic", "path": "/fixed/messages", "enabled": True}
+    secondary = {"id": "secondary", "protocol": "responses", "path": "/fixed/responses", "enabled": True}
+    cfg = {"chat_protocols": [primary, secondary]}
+
+    assert admin._select_test_endpoint_config(cfg, "anthropic") is primary
+    assert admin._select_test_endpoint_config(cfg, "responses") is secondary
+
+
+def test_simulated_client_changes_body_protocol_but_not_selected_path():
+    endpoint_cfg = {
+        "id": "anthropic-custom",
+        "protocol": "anthropic",
+        "path": "/fixed/messages",
+        "enabled": True,
+        "client_preset": "codex-cli",
+    }
+
+    built = _build(client_type="codex-cli", selected_endpoint_config=endpoint_cfg)
+
+    assert built["request_protocol"] == "responses"
+    assert built["chat_method"] == "chat_responses"
+    assert built["extra_kwargs"]["_endpoint_config"] is endpoint_cfg
+    assert built["extra_kwargs"]["_endpoint_config"]["path"] == "/fixed/messages"
+
+
 def test_no_client_preset_override_in_extra_kwargs_for_any_branch():
     """与真实链路一致：从不下发 client_preset。模拟与否由渠道 client_preset 配置决定。"""
     for client_type in ("none", "claude-code", "codex-cli", "codex-openai", "opencode", "workbuddy"):

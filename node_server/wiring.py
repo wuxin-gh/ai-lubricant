@@ -100,12 +100,18 @@ def mount(app) -> bool:
     ))
 
     from .scripts import build_scripts_router
+    from .binaries import build_public_binaries_router
     from .tunnel import build_tunnel_router
     from .terminal_gateway import build_control_terminal_router
     from .node_proxy_gateway import build_node_proxy_router
     from .unary_api import build_unary_router
 
     app.include_router(build_scripts_router(service))
+    # Public binary/docker mirror. The node self-upgrades and one-click install
+    # scripts fetch from THIS origin (the control service they connect to), so
+    # the /api/v1/public/nodes/* download routes must live here, not only on the
+    # data service.
+    app.include_router(build_public_binaries_router())
     app.include_router(build_tunnel_router(get_service, api_token=api_token))
     app.include_router(build_control_terminal_router(service, api_token))
     app.include_router(build_node_proxy_router(get_service, api_token))

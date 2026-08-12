@@ -64,6 +64,7 @@ export const Icons: Record<string, IconFn> = {
   mic: (p) => <Ic {...p}><Path d="M12 3a3 3 0 0 0-3 3v4a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z" /><Path d="M6 11a6 6 0 0 0 12 0M12 17v3M9 20.5h6" /></Ic>,
   refresh: (p) => <Ic {...p}><Path d="M20 11A8 8 0 0 0 6 6.5L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14 4.5l2-2M20 20v-4.5h-4.5" /></Ic>,
   more: (p) => <Ic {...p}><Circle cx={5} cy={12} r={1.6} fill={p.color} stroke="none" /><Circle cx={12} cy={12} r={1.6} fill={p.color} stroke="none" /><Circle cx={19} cy={12} r={1.6} fill={p.color} stroke="none" /></Ic>,
+  settings: (p) => <Ic {...p}><Circle cx={12} cy={12} r={3} /><Path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6L18 18M18 6l-1.4 1.4M7.4 16.6L6 18" /></Ic>,
   arrowRight: (p) => <Ic {...p}><Path d="M5 12h14m0 0l-6-6m6 6l-6 6" /></Ic>,
   brain: (p) => <Ic {...p}><Path d="M9.5 4.5A2.5 2.5 0 0 0 7 7a2.5 2.5 0 0 0-1.5 4.5A2.5 2.5 0 0 0 7 16a2.5 2.5 0 0 0 2.5 2.5c.8 0 1.5-.4 2-1V5.5c-.5-.6-1.2-1-2-1zM14.5 4.5A2.5 2.5 0 0 1 17 7a2.5 2.5 0 0 1 1.5 4.5A2.5 2.5 0 0 1 17 16a2.5 2.5 0 0 1-2.5 2.5c-.8 0-1.5-.4-2-1V5.5c.5-.6 1.2-1 2-1z" /></Ic>,
   eye: (p) => <Ic {...p}><Path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" /><Circle cx={12} cy={12} r={3} /></Ic>,

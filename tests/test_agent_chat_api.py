@@ -11,6 +11,7 @@ if _proj not in sys.path:
 
 import agent.api as agent_api
 import db
+import model_catalog
 from agent import conversation_store as _real_conversation_store
 
 
@@ -138,7 +139,7 @@ class FakeConversationStore:
         return dict(row)
 
     @classmethod
-    async def add_message(cls, conversation_id, role, content='', tool_calls=None, tool_results=None, turn_number=0, status='done', error=None, media=None):
+    async def add_message(cls, conversation_id, role, content='', tool_calls=None, tool_results=None, turn_number=0, status='done', error=None, media=None, model=''):
         cls.msg_counter += 1
         msg = {
             "id": cls.msg_counter,
@@ -151,6 +152,7 @@ class FakeConversationStore:
             "status": status,
             "error": error,
             "media": media,
+            "model": model,
             "created_at": cls._now(),
         }
         cls.messages.setdefault(conversation_id, []).append(msg)
@@ -185,6 +187,47 @@ def install_fake(monkeypatch):
         "update_message", "touch_conversation", "is_ready",
     ):
         monkeypatch.setattr(_real_conversation_store, _fn, getattr(FakeConversationStore, _fn))
+
+
+def test_chat_models_excludes_internal_scheme_nodes_and_keeps_key_filtering(monkeypatch):
+    from rate_limiter import ModelClientPool
+    import config
+
+    derived_id = f"opus{model_catalog.SCHEME_GROUP_SEP}1"
+
+    async def resolve_key(api_key_id, caller):
+        assert api_key_id == 7
+        assert caller is None
+        return {"key": "sk-chat"}
+
+    async def ensure_models_fresh(cls):
+        return None
+
+    async def allows_model(cls, api_key, model):
+        assert api_key == "sk-chat"
+        return model != "blocked-model"
+
+    monkeypatch.setattr(agent_api, "_resolve_caller_api_key", resolve_key)
+    monkeypatch.setattr(ModelClientPool, "_ensure_models_fresh", classmethod(ensure_models_fresh))
+    monkeypatch.setattr(ModelClientPool, "_models", [
+        {"id": "real-model", "object": "model", "max_context_tokens": 1000},
+        {"id": "public-group", "object": "model", "type": "model_group"},
+        {"id": "blocked-model", "object": "model"},
+        {"id": derived_id, "object": "model", "type": "model_group"},
+    ])
+    monkeypatch.setattr(config.Config, "api_key_allows_model", classmethod(allows_model))
+
+    with make_client() as client:
+        response = client.get("/agent/chat/models?api_key_id=7")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["object"] == "list"
+    by_id = {item["id"]: item for item in body["data"]}
+    assert set(by_id) == {"real-model", "public-group"}
+    assert by_id["real-model"]["description"] == "1K 上下文"
+    assert by_id["public-group"]["description"] == "自定义模型组"
+    assert all(model_catalog.SCHEME_GROUP_SEP not in model_id for model_id in by_id)
 
 
 def test_chat_conversation_crud_and_message_append(monkeypatch):
@@ -286,4 +329,20 @@ def test_chat_append_message_persists_media(monkeypatch):
 
         detail = client.get(f"/agent/chat/conversations/{conv['id']}").json()
         assert detail["messages"][-1]["media"] == media
+
+
+def test_chat_append_message_persists_model(monkeypatch):
+    install_fake(monkeypatch)
+    with make_client() as client:
+        conv = client.post("/agent/chat/conversations", json={"model": "img-model"}).json()
+        msg = client.post(f"/agent/chat/conversations/{conv['id']}/messages", json={
+            "role": "assistant",
+            "content": "回复",
+            "status": "done",
+            "model": "gpt-4o-mini",
+        }).json()
+        assert msg["model"] == "gpt-4o-mini"
+
+        detail = client.get(f"/agent/chat/conversations/{conv['id']}").json()
+        assert detail["messages"][-1]["model"] == "gpt-4o-mini"
 

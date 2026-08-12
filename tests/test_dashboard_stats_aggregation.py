@@ -34,9 +34,9 @@ def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
     db = load_source("db.py")
     body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
     assert "ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING" in body
-    # 计费口径：统计带 usage 的渠道尝试，不再看 parent_log_id 父子关系。
+    # 运营看板统计所有已有终态的渠道尝试，不再用 token 是否大于 0 判断请求是否有效。
     assert "parent_log_id" not in body
-    assert "total_tokens > 0" in body
+    assert "status IS NOT NULL AND status <> 'requesting'" in body
 
 
 def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
@@ -93,8 +93,8 @@ def test_dashboard_stats_raw_queries_use_main_table_only():
     assert "request_logs_archive" not in raw_source
     for query in (raw_range, fallback):
         assert "FROM ({raw_source}) src" in query
-        assert "total_tokens > 0" in query
-        # 看板统计的是带 usage 的渠道尝试，不能误改成仅统计顶层请求。
+        assert "status IS NOT NULL AND status <> 'requesting'" in query
+        # 看板统计所有已有终态的渠道尝试，不能误改成仅统计顶层请求。
         assert "parent_log_id IS NULL" not in query
 
 
@@ -134,12 +134,26 @@ def test_hourly_stats_schema_contains_reasoning_columns():
     assert "ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_requests" in db
 
 
-def test_dashboard_stats_filters_to_effective_token_requests():
+def test_dashboard_stats_filters_to_finalized_channel_attempts():
     db = load_source("db.py")
     aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
     dashboard_body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
-    assert aggregate_body.count("total_tokens > 0") >= 2
-    assert dashboard_body.count("total_tokens > 0") >= 2
+    finalized_filter = "status IS NOT NULL AND status <> 'requesting'"
+    assert aggregate_body.count(finalized_filter) >= 2
+    assert dashboard_body.count(finalized_filter) >= 2
+    assert "total_tokens > 0" not in aggregate_body
+    assert "total_tokens > 0" not in dashboard_body
+
+
+def test_dashboard_stats_duration_uses_successful_requests_only():
+    db = load_source("db.py")
+    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    dashboard_body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
+    success_duration = "CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END"
+    success_average = "coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors))"
+    assert aggregate_body.count(success_duration) >= 2
+    assert dashboard_body.count(success_duration) >= 2
+    assert dashboard_body.count(success_average) >= 5
 
 
 def test_dashboard_stats_returns_reasoning_summary_and_rankings():
@@ -158,6 +172,9 @@ def test_dashboard_stats_returns_reasoning_summary_and_rankings():
         "provider_speed_top",
         "model_cache_hit_top",
         "provider_cache_hit_top",
+        # 账号维度占比榜：按 account_username 聚合，过滤空账号；provider 参数可限定到单渠道。
+        "account_usage_top",
+        "account_requests_top",
     ):
         assert key in body
     assert "cache_hit_rate" in body

@@ -6,16 +6,52 @@ that editor and are not interchangeable with task/node session bindings.
 from __future__ import annotations
 
 import hashlib
+import uuid
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 
 from db import PostgresClient
-from .deps import audit_user_action, get_current_user
+from .deps import audit_user_action, get_current_user, resolve_team_id
 from .models import User
 from .node_client import get_local_node_client
 
 router = APIRouter(prefix="/api/v1/users/editors", tags=["monkeycode-editors"])
 admin_router = APIRouter(prefix="/api/v1/teams/editors", tags=["monkeycode-editor-admin"])
+
+
+def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> list[dict]:
+    """Merge editor base MCP config with session overlay by name.
+
+    Session overlay wins and is always preserved on hot resync. This prevents an
+    editor-level MCP update from wiping per-task servers such as issue-workflow.
+    """
+    merged: dict[str, dict] = {}
+    unnamed: list[dict] = []
+    for item in list(base or []) + list(overlay or []):
+        if not isinstance(item, dict):
+            continue
+        copy = dict(item)
+        name = str(copy.get("name") or "").strip()
+        if name:
+            merged[name] = copy
+        else:
+            unnamed.append(copy)
+    return unnamed + list(merged.values())
+
+
+def _issue_workflow_mcp_entry(token: str) -> dict:
+    from .config import settings
+
+    base = (settings.server_url or "").rstrip("/")
+    if not base:
+        raise RuntimeError("未配置 issue-workflow MCP 服务地址")
+    return {
+        "name": "issue-workflow",
+        "type": "sse",
+        "url": f"{base}/mcp/issue-workflow/sse?token={token}",
+    }
 
 
 async def _require_admin(user: User = Depends(get_current_user)) -> User:
@@ -52,10 +88,17 @@ def _redact_sessions(sessions: list[dict]) -> list[dict]:
     return [_redact_session(s) for s in sessions]
 
 
+EditorBranchMode = Literal["default", "existing", "auto"]
+_EDITOR_BRANCH_MODES = {"default", "existing", "auto"}
+
+
 class CreateEditorReq(BaseModel):
     provider: str
     project_id: str | None = None
     branch: str | None = None
+    # default=跟随仓库默认分支(existing 主分支语义); existing=checkout 已有分支(branch 必填);
+    # auto=首次初始化时从默认分支确定性创建 editor/<editor_id>。老数据按 branch 非空回填为 existing。
+    branch_mode: EditorBranchMode = "default"
     workdir: str | None = None
     node_id: str | None = None
     name: str | None = None
@@ -66,6 +109,41 @@ class CreateEditorReq(BaseModel):
     mcp_config: list[dict] = Field(default_factory=list)
     skill_config: list[dict] = Field(default_factory=list)
     plugin_config: list[dict] = Field(default_factory=list)
+
+
+def _validated_editor_create_payload(body: CreateEditorReq) -> dict:
+    payload = body.model_dump(exclude_none=True)
+    payload.pop("parent_api_key_id", None)
+    mode = payload.get("branch_mode") or "default"
+    branch = str(payload.get("branch") or "").strip()
+    if mode not in _EDITOR_BRANCH_MODES:
+        raise ValueError("unsupported editor branch mode")
+    if mode == "existing" and not branch:
+        raise ValueError("existing branch mode requires branch")
+    if mode != "existing":
+        payload.pop("branch", None)
+    else:
+        payload["branch"] = branch
+    return payload
+
+
+def _editor_git_payload(editor: dict) -> dict:
+    """Build the NodeGitSpec git dict from the editor's branch mode.
+
+    default/existing pass an explicit branch (empty → repo HEAD); auto asks the
+    node to create ``editor/<editor_id>`` off the default branch on first init.
+    """
+    mode = (editor.get("branch_mode") or "default").strip()
+    if mode == "auto":
+        # editor id is server-generated (ed_<uuid>); sanitize to a git-ref-safe
+        # name defensively even though the format is already safe.
+        editor_id = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in (editor.get("id") or "")).strip("-_")
+        if not editor_id:
+            editor_id = "editor"
+        return {"branch": "", "createBranch": True, "newBranch": f"editor/{editor_id}"}
+    branch = (editor.get("branch") or "").strip()
+    return {"branch": branch}
+
 
 
 def _redact_editor(editor: dict | None) -> dict | None:
@@ -102,11 +180,29 @@ class CreateSessionReq(BaseModel):
     expected_client_id: str | None = None
     first_content: str | None = None
     first_content_hash: str | None = None
+    task_name: str | None = None
+    # 任务意图沿用 issue 工作流角色，不扩展 TaskType 枚举。
+    task_type: str | None = None
+    task_role: str | None = None
+    sub_type: str | None = None
+    # 仅「分配任务」携带；服务端校验 issue 属于 editor 的项目，并自动注入 MCP。
+    issue_id: str | None = None
+    # provider 原生权限/审批模式（codex read-only/…，claude default/plan/…）。
+    mode: str | None = None
+
+
+class SendSessionMessageReq(BaseModel):
+    content: str
 
 
 class UpdateSessionReq(BaseModel):
-    model: str
-
+    model: str | None = None
+    models: list[str] | None = None
+    task_name: str | None = None
+    usage_limit: dict | None = None
+    expires_at: float | None = None
+    # 切换 provider 权限/审批模式；只落盘，下一轮 human_message 生效，不重启。
+    mode: str | None = None
 
 def _editor_gateway_endpoint(request: Request) -> str:
     """Return the gateway origin used by an editor runtime.
@@ -228,8 +324,7 @@ async def create_editor(
     body: CreateEditorReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     try:
-        payload = body.model_dump(exclude_none=True)
-        payload.pop("parent_api_key_id", None)  # 兼容老客户端：字段已废弃，编辑器不再持有 Key。
+        payload = _validated_editor_create_payload(body)
         result = await PostgresClient.create_editor_only(
             {"owner_user_id": str(user.id), **payload}
         )
@@ -243,6 +338,17 @@ async def create_editor(
         response={"id": result["id"], "provider": result["provider"]},
     )
     return _redact_editor(result)
+
+
+@router.get("/sessions")
+async def list_user_editor_sessions(
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user: User = Depends(get_current_user),
+) -> dict:
+    # 注意：必须声明在 `/{editor_id}` 之前，否则 `/sessions` 会被当作 editor_id 命中 404。
+    result = await PostgresClient.list_editor_sessions_for_user(str(user.id), limit=limit, offset=offset)
+    return {"total": result["total"], "rows": _redact_sessions(result["rows"]), "limit": limit, "offset": offset}
 
 
 @router.get("/{editor_id}")
@@ -268,6 +374,32 @@ async def update_editor(
     if existing.get("provider") and "provider" in patch:
         # provider 属于编辑器身份，切换 provider 必须新建编辑器，不能就地改。
         raise HTTPException(status_code=400, detail="provider 不可修改，请新建编辑器")
+    # 通过服务端 resolver 校验并解析新引用；持久化前先拒绝未授权的 resource_id。
+    team_id = await resolve_team_id(str(user.id))
+    try:
+        from .resource_reference_service import resolve_prompt_for_user, resolve_reference_specs
+
+        base_url = str(request.base_url).rstrip("/")
+        if "skill_config" in patch:
+            patch["skill_config"] = await resolve_reference_specs(
+                str(user.id), team_id, "skill", patch["skill_config"], request_base_url=base_url,
+            )
+        if "plugin_config" in patch:
+            patch["plugin_config"] = await resolve_reference_specs(
+                str(user.id), team_id, "plugin", patch["plugin_config"], request_base_url=base_url,
+            )
+        if "mcp_config" in patch:
+            patch["mcp_config"] = await resolve_reference_specs(
+                str(user.id), team_id, "mcp", patch["mcp_config"], request_base_url=base_url,
+            )
+        if "prompt_id" in patch and (patch.get("prompt_id") or "").strip():
+            prompt = await resolve_prompt_for_user(
+                str(user.id), team_id, str(patch["prompt_id"]), existing.get("provider") or "",
+            )
+            if prompt is None:
+                raise ValueError("prompt_not_granted")
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=f"资源未授权或配置无效: {exc}") from exc
     updated = await PostgresClient.update_editor_for_user(editor_id, str(user.id), patch)
     if not updated:
         raise HTTPException(status_code=409, detail="编辑器当前不可修改")
@@ -281,7 +413,7 @@ async def update_editor(
         if prompt_id:
             try:
                 from . import project_prompt_store
-                from .routes_editors_workspace import write_editor_prompt_file
+                from .routes_editors_workspace import remove_editor_prompt_file, write_editor_prompt_file
 
                 prompt = await project_prompt_store.get_prompt(prompt_id)
                 if not prompt:
@@ -291,6 +423,12 @@ async def update_editor(
                     resync["applied"].append(f"prompt:{filename}")
             except Exception as exc:  # noqa: BLE001 - 写文件失败要如实上报，不遮掩
                 resync["failed"].append(f"prompt {prompt_id}: {exc}")
+        else:
+            try:
+                from .routes_editors_workspace import remove_editor_prompt_file
+                resync["applied"].append(f"prompt:{await remove_editor_prompt_file(updated)}")
+            except Exception as exc:
+                resync["failed"].append(f"prompt: {exc}")
 
     config_changed = any(k in patch for k in ("mcp_config", "skill_config", "plugin_config"))
     if config_changed:
@@ -304,12 +442,18 @@ async def update_editor(
                 continue
             try:
                 if "mcp_config" in patch:
-                    await client.apply_node_session_mcps(node_session_id, updated.get("mcp_config") or [])
+                    await client.apply_node_session_mcps(
+                        node_session_id,
+                        _merge_mcp_config(updated.get("mcp_config") or [], sess.get("mcp_overlay_json") or []),
+                    )
                 if "skill_config" in patch:
                     await client.apply_node_session_skills(node_session_id, updated.get("skill_config") or [])
                 if "plugin_config" in patch:
                     await client.apply_node_session_plugins(node_session_id, updated.get("plugin_config") or [])
-                await client.restart_node_session_runtime(node_session_id)
+                # No restart: these are pure disk writes. The next human_message
+                # carries the session's current config snapshot, so the runtime
+                # re-prepares the provider with the new MCP/skill/plugin set on
+                # the next turn.
                 resync["applied"].append(sess["id"])
             except Exception as exc:  # noqa: BLE001 - 下发失败要如实上报，不遮掩
                 resync["failed"].append(f"{sess['id']}: {exc}")
@@ -355,6 +499,36 @@ async def _create_editor_session_core(
     user: User,
     editor: dict,
 ) -> dict:
+    issue = None
+    target_status: str | None = None
+    if body.issue_id:
+        from .models_project import ProjectIssue
+        from .project_service import ISSUE_TRANSITIONS, _STATUS_LABELS
+
+        try:
+            issue_uuid = uuid.UUID(str(body.issue_id))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="需求/bug ID 无效") from exc
+        issue = await ProjectIssue.get_or_none(id=issue_uuid, project_id=editor.get("project_id"))
+        if issue is None:
+            raise HTTPException(status_code=404, detail="需求/bug 不存在或不属于当前项目")
+        allowed_roles = {"requirement": {"design", "develop"}, "bug": {"diagnose", "fix"}}
+        if body.task_role not in allowed_roles.get(issue.issue_type, set()):
+            raise HTTPException(status_code=422, detail="任务类型与需求/bug 类型不匹配")
+        target_status = {
+            "design": "designing",
+            "develop": "developing",
+            "diagnose": "diagnosing",
+            "fix": "fixing",
+        }[body.task_role]
+        if issue.status != "unassigned" or target_status not in ISSUE_TRANSITIONS[issue.issue_type][issue.status]:
+            current_label = _STATUS_LABELS.get(issue.status, issue.status)
+            raise HTTPException(status_code=409, detail=f"当前状态「{current_label}」不可分配")
+        duplicate = await PostgresClient.get_active_editor_session_for_issue(
+            str(issue.id), body.task_role
+        )
+        if duplicate:
+            raise HTTPException(status_code=409, detail="该需求/bug 已有同类型任务正在运行")
     if editor["provider"] == "codex" and (not body.expected_client_id or not (body.first_content or body.first_content_hash)):
         raise HTTPException(status_code=422, detail="Codex 会话必须预注册 installation_id 和首条消息内容")
     if not body.parent_api_key_id:
@@ -370,6 +544,9 @@ async def _create_editor_session_core(
             raise HTTPException(status_code=403, detail="无权使用该运行节点")
     models = [m for m in (body.models or []) if str(m).strip()]
     active_model = body.model or (models[0] if models else None)
+    task_name = (body.task_name or "").strip()
+    if not task_name:
+        task_name = " ".join((body.first_content or "").split())[:40] or "未命名任务"
     try:
         session = await PostgresClient.create_editor_session(
             editor_id,
@@ -383,13 +560,33 @@ async def _create_editor_session_core(
             usage_limit=body.usage_limit,
             expires_at=body.expires_at,
             models=models,
+            task_name=task_name,
+            task_type=body.task_type,
+            task_role=body.task_role,
+            sub_type=body.sub_type,
+            issue_id=body.issue_id,
+            mode=(body.mode or "").strip() or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not session:
         raise HTTPException(status_code=409, detail="编辑器当前不可创建会话")
+    mcp_overlay: list[dict] = []
+    if issue is not None:
+        try:
+            import builtin_tool_store
+
+            _token_row, issue_workflow_token = await builtin_tool_store.issue_token(
+                "agent", session["id"], display_token=False
+            )
+            mcp_overlay = [_issue_workflow_mcp_entry(issue_workflow_token)]
+            await PostgresClient.set_editor_session_mcp_overlay(editor_id, session["id"], mcp_overlay)
+        except Exception as exc:
+            await PostgresClient.set_editor_session_status(editor_id, session["id"], "error")
+            raise HTTPException(status_code=503, detail=f"需求/bug MCP 权限签发失败: {exc}") from exc
     try:
         llm_config = await _editor_llm_config(editor, request, active_model, session)
+        mcps = _merge_mcp_config(editor.get("mcp_config") or [], mcp_overlay)
         dispatch = await get_local_node_client().dispatch_session(
             editor.get("node_id"),
             {
@@ -399,12 +596,13 @@ async def _create_editor_session_core(
                 "projectId": editor.get("project_id") or "",
                 "provider": editor["provider"],
                 "model": active_model or "",
+                "mode": (body.mode or "").strip(),
                 "llm": llm_config,
                 "interactive": True,
                 "deferStart": True,
                 "tags": {"editor_workdir": editor.get("workdir") or f"editors/{editor_id}"},
-                "git": {"branch": editor.get("branch") or ""},
-                "mcps": editor.get("mcp_config") or [],
+                "git": _editor_git_payload(editor),
+                "mcps": mcps,
                 "skills": editor.get("skill_config") or [],
                 "plugins": editor.get("plugin_config") or [],
             },
@@ -425,6 +623,9 @@ async def _create_editor_session_core(
             if key_copy:
                 session["api_key_copy"] = key_copy
         await get_local_node_client().start_node_session_runtime(node_session_id)
+        if issue is not None and target_status:
+            issue.status = target_status
+            await issue.save(update_fields=["status", "updated_at"])
     except Exception as exc:
         await PostgresClient.set_editor_session_status(editor_id, session["id"], "error")
         raise HTTPException(status_code=503, detail=f"节点会话创建失败: {exc}") from exc
@@ -436,6 +637,11 @@ async def _create_editor_session_core(
             "editor_id": editor_id,
             "model": active_model,
             "models": models,
+            "task_name": task_name,
+            "task_type": body.task_type,
+            "task_role": body.task_role,
+            "sub_type": body.sub_type,
+            "issue_id": body.issue_id,
             "parent_api_key_id": body.parent_api_key_id,
             "expected_client_id_present": bool(body.expected_client_id),
             "first_content_present": bool(body.first_content or body.first_content_hash),
@@ -593,6 +799,159 @@ async def get_editor_request_log(
     return log
 
 
+async def _live_editor_session_runtime(editor_id: str, session_id: str, user: User) -> str:
+    """Resolve the node runtime handle for a session the user owns.
+
+    Raises 404 when the session is missing and 409 when it has no live runtime
+    bound (stopped/closed sessions have no node session to drive).
+    """
+    editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
+    session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.get("status") not in ("active", "pending_first_request"):
+        raise HTTPException(status_code=409, detail="会话当前不可操作")
+    node_session_id = (session.get("node_session_id") or "").strip()
+    if not node_session_id:
+        raise HTTPException(status_code=409, detail="会话尚未绑定运行时")
+    return node_session_id
+
+
+@router.post("/{editor_id}/sessions/{session_id}/messages")
+async def send_editor_session_message(
+    editor_id: str,
+    session_id: str,
+    body: SendSessionMessageReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
+    session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
+    content = (body.content or "").strip()
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not content:
+        raise HTTPException(status_code=422, detail="消息不能为空")
+    if session.get("status") not in ("active", "pending_first_request"):
+        raise HTTPException(status_code=409, detail="会话当前不可发送消息")
+    node_session_id = (session.get("node_session_id") or "").strip()
+    if not node_session_id:
+        raise HTTPException(status_code=409, detail="会话尚未绑定运行时")
+    result = await get_local_node_client().send_session_input(
+        node_session_id,
+        "human_message",
+        content,
+        model=session.get("model") or "",
+        mode=session.get("mode") or "",
+    )
+    await audit_user_action(
+        request,
+        user,
+        "editor.session.message",
+        request_body={"editor_id": editor_id, "session_id": session_id, "content_length": len(content)},
+        response={"accepted": result.get("accepted", True)},
+    )
+    return {"accepted": result.get("accepted", True), "session_id": session_id}
+
+
+@router.post("/{editor_id}/sessions/{session_id}/cancel")
+async def cancel_editor_session_turn(
+    editor_id: str,
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Interrupt the turn currently running in the session's runtime.
+
+    Maps onto the same NodeSessionInput channel the message endpoint uses, with
+    kind ``cancel`` — the node writes a ``cancel`` frame to the runtime's stdin.
+    The session stays alive and accepts the next message.
+    """
+    node_session_id = await _live_editor_session_runtime(editor_id, session_id, user)
+    result = await get_local_node_client().send_session_input(node_session_id, "cancel")
+    await audit_user_action(
+        request,
+        user,
+        "editor.session.cancel",
+        request_body={"editor_id": editor_id, "session_id": session_id},
+        response={"accepted": result.get("accepted", True)},
+    )
+    return {"accepted": result.get("accepted", True), "session_id": session_id}
+
+
+@router.post("/{editor_id}/sessions/{session_id}/restart")
+async def restart_editor_session_runtime(
+    editor_id: str,
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Restart the session's runtime process (clears in-process context).
+
+    The session row, its API key and its request history are untouched; only the
+    editor runtime on the node is recycled.
+    """
+    node_session_id = await _live_editor_session_runtime(editor_id, session_id, user)
+    result = await get_local_node_client().restart_node_session_runtime(node_session_id)
+    await audit_user_action(
+        request,
+        user,
+        "editor.session.restart",
+        request_body={"editor_id": editor_id, "session_id": session_id},
+        response={"restarted": True},
+    )
+    return {"restarted": True, "session_id": session_id, "detail": result}
+
+
+@router.get("/{editor_id}/sessions/{session_id}/events")
+async def stream_editor_session_events(
+    editor_id: str,
+    session_id: str,
+    user: User = Depends(get_current_user),
+):
+    """Server-Sent Events stream of a session's live runtime events.
+
+    Bridges the control plane's ``FollowNodeSession`` Connect server-stream
+    (protobuf) into browser-friendly JSON SSE. The browser never sees protobuf:
+    each ``NodeSessionEvent`` becomes one SSE ``event:``/``data:`` pair
+    (``output`` / ``agent_event`` / ``result``). A ``result`` event ends the
+    stream.
+    """
+    import json as _json
+
+    from fastapi.responses import StreamingResponse
+
+    editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
+    session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    node_session_id = (session.get("node_session_id") or "").strip()
+    if not node_session_id:
+        raise HTTPException(status_code=409, detail="会话尚未绑定运行时")
+
+    client = get_local_node_client()
+
+    async def event_generator():
+        # A leading comment line opens the stream promptly so the browser's
+        # EventSource flips to "connected" without waiting for the first event.
+        yield ": ok\n\n"
+        try:
+            async for event in client.follow_session_events(node_session_id):
+                kind = event.get("kind")
+                sse_event = "agent_event" if kind == "structured" else kind or "message"
+                yield f"event: {sse_event}\ndata: {_json.dumps(event, ensure_ascii=False)}\n\n"
+                if kind == "result":
+                    break
+        except Exception as exc:  # noqa: BLE001 - surface the failure to the client, don't 500 mid-stream
+            yield f"event: error\ndata: {_json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=_stream_headers(),
+    )
+
+
 @router.patch("/{editor_id}/sessions/{session_id}")
 async def switch_editor_session_model(
     editor_id: str,
@@ -601,47 +960,150 @@ async def switch_editor_session_model(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
-    """Switch a session's model without recreating the editor.
+    """Switch a session's model / mode without recreating the editor.
 
-    Mirrors the restart-with-new-config pattern: push the new LLM config
-    (session-scoped key + gateway endpoint + new model) to the running runtime,
-    restart it so the change is live, then persist the model. The DB is written
-    last so a runtime failure does not leave a phantom model the runtime never
-    actually loaded.
+    Both knobs are pure disk writes on the node: the change takes effect on the
+    next turn because the node stamps the session's current model/mode/llm onto
+    the next human_message frame and the runtime re-prepares the provider from
+    that snapshot. No restart, no live-switch protocol.
+
+    The DB is written last so a runtime failure does not leave a phantom value
+    the runtime never actually loaded.
     """
-    model = (body.model or "").strip()
-    if not model:
-        raise HTTPException(status_code=422, detail="model 不能为空")
     editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
     session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
+
+    model = (body.model or "").strip()
+    mode = (body.mode or "").strip() if body.mode is not None else ""
+    mode_requested = body.mode is not None
+
+    # Metadata-only updates are allowed for stopped sessions. Model/mode changes
+    # use the runtime-aware paths below and require a live session.
+    if not model and not mode_requested:
+        if not any(value is not None for value in (body.task_name, body.models, body.usage_limit, body.expires_at)):
+            raise HTTPException(status_code=422, detail="至少提供一个可修改字段")
+        updated = await PostgresClient.update_editor_session_metadata(
+            editor_id,
+            session_id,
+            task_name=body.task_name,
+            models=body.models,
+            usage_limit=body.usage_limit,
+            expires_at=body.expires_at,
+        )
+        return {**_redact_session(updated), "provider": editor["provider"]}
+
     if session.get("status") not in ("active", "pending_first_request"):
-        raise HTTPException(status_code=409, detail="会话当前不可切换模型")
+        raise HTTPException(status_code=409, detail="会话当前不可切换模型或模式")
     node_session_id = (session.get("node_session_id") or "").strip()
     if not node_session_id:
         raise HTTPException(status_code=409, detail="会话尚未绑定运行时")
-    llm_config = await _editor_llm_config(editor, request, model, session)
     client = get_local_node_client()
-    try:
-        await client.configure_node_session_llm(node_session_id, llm_config)
-        await client.restart_node_session_runtime(node_session_id)
-    except Exception as exc:  # noqa: BLE001 - 下发失败要如实上报，不写库
-        raise HTTPException(status_code=503, detail=f"模型切换下发失败: {exc}") from exc
-    updated = await PostgresClient.set_editor_session_model(editor_id, session_id, model)
-    if not updated:
-        raise HTTPException(status_code=409, detail="会话当前不可切换模型")
-    await audit_user_action(
-        request,
-        user,
-        "editor.session.switch_model",
-        request_body={"editor_id": editor_id, "session_id": session_id, "model": model},
-        response={"session_id": session_id, "model": model},
-    )
+    updated = None
+
+    if mode_requested:
+        # Push the mode to the node so its session mirror updates; the node then
+        # stamps it onto the next human_message snapshot (pure disk write on the
+        # node, effective next turn — no restart).
+        try:
+            await client.configure_node_session_mode(node_session_id, mode)
+        except Exception as exc:  # noqa: BLE001 - 下发失败要如实上报，不写库
+            raise HTTPException(status_code=503, detail=f"模式切换下发失败: {exc}") from exc
+        updated = await PostgresClient.set_editor_session_mode(editor_id, session_id, mode)
+        if not updated:
+            raise HTTPException(status_code=409, detail="会话当前不可切换模式")
+        await audit_user_action(
+            request,
+            user,
+            "editor.session.switch_mode",
+            request_body={"editor_id": editor_id, "session_id": session_id, "mode": mode},
+            response={"session_id": session_id, "mode": mode},
+        )
+
+    if model:
+        llm_config = await _editor_llm_config(editor, request, model, session)
+        try:
+            await client.configure_node_session_llm(node_session_id, llm_config)
+        except Exception as exc:  # noqa: BLE001 - 下发失败要如实上报，不写库
+            raise HTTPException(status_code=503, detail=f"模型切换下发失败: {exc}") from exc
+        updated = await PostgresClient.set_editor_session_model(editor_id, session_id, model)
+        if not updated:
+            raise HTTPException(status_code=409, detail="会话当前不可切换模型")
+        await audit_user_action(
+            request,
+            user,
+            "editor.session.switch_model",
+            request_body={"editor_id": editor_id, "session_id": session_id, "model": model},
+            response={"session_id": session_id, "model": model},
+        )
+
     return {
         **_redact_session(updated),
         "provider": editor["provider"],
     }
+
+
+async def _stop_editor_session_runtime(editor_id: str, session: dict) -> None:
+    node_session_id = (session.get("node_session_id") or "").strip()
+    async with PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE editor_sessions SET status='closed', closed_at=COALESCE(closed_at, now()), updated_at=now() WHERE editor_id=$1 AND id=$2",
+            editor_id,
+            session["id"],
+        )
+    if node_session_id:
+        try:
+            await get_local_node_client().delete_node_session(node_session_id)
+        except Exception:
+            pass
+
+
+@router.post("/{editor_id}/sessions/{session_id}/stop")
+async def stop_editor_session(
+    editor_id: str,
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
+    session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    await _stop_editor_session_runtime(editor_id, session)
+    await audit_user_action(
+        request,
+        user,
+        "editor.session.stop",
+        request_body={"editor_id": editor_id, "session_id": session_id},
+        response={"stopped": True},
+    )
+    return {"stopped": True, "session_id": session_id}
+
+
+@router.delete("/{editor_id}/sessions/{session_id}/data")
+async def delete_editor_session_data(
+    editor_id: str,
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    editor = await PostgresClient.get_editor_for_user(editor_id, str(user.id))
+    session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.get("status") != "closed":
+        await _stop_editor_session_runtime(editor_id, session)
+    if not await PostgresClient.delete_editor_session(editor_id, session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    await audit_user_action(
+        request,
+        user,
+        "editor.session.delete",
+        request_body={"editor_id": editor_id, "session_id": session_id},
+        response={"deleted": True, "request_logs_retained": True},
+    )
+    return {"deleted": True, "session_id": session_id, "request_logs_retained": True}
 
 
 @router.delete("/{editor_id}/sessions/{session_id}")
@@ -655,22 +1117,8 @@ async def close_editor_session(
     session = await PostgresClient.get_editor_session(editor_id, session_id) if editor else None
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
-    # DB state is closed first so no new gateway request can pass while release
-    # is in flight; node runtime release is best-effort afterwards.
-    node_session_id = (session.get("node_session_id") or "").strip()
-    async with PostgresClient.pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE editor_sessions SET status='closed', closed_at=COALESCE(closed_at, now()), updated_at=now() WHERE editor_id=$1 AND id=$2",
-            editor_id,
-            session_id,
-        )
-    if node_session_id:
-        try:
-            await get_local_node_client().delete_node_session(node_session_id)
-        except Exception:
-            # Node release is best-effort; the session is already closed in the
-            # ledger and will be reaped by idle cleanup. Do not fail the API.
-            pass
+    # Legacy DELETE keeps its historical stop-and-retain semantics.
+    await _stop_editor_session_runtime(editor_id, session)
     await audit_user_action(
         request,
         user,

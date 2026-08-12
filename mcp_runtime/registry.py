@@ -22,13 +22,31 @@ from .plugin_loader import (
 # enable/start/stop gating (that lifecycle belongs to stdio/custom plugins).
 # The adapter module's top level only depends on plugin_loader; heavy/optional
 # deps are imported lazily inside register(), so importing it here is safe.
-from mcp_runtime.builtin_plugins import cdp_bridge_plugin, issue_workflow_plugin, mail_plugin
+from mcp_runtime.builtin_plugins import (
+    cdp_bridge_plugin,
+    issue_workflow_plugin,
+    mail_plugin,
+    marketplace_plugin,
+    review_result_plugin,
+)
 
 _BUILTIN_ADAPTERS: dict[str, Any] = {
     "cdp-bridge": cdp_bridge_plugin,
     "mail": mail_plugin,
-    "issue-workflow": issue_workflow_plugin,
+    "marketplace-status": marketplace_plugin,
 }
+
+# Internal session services are runtime infrastructure rather than persisted,
+# administrator-configurable MCP services. Their authorization context comes
+# from each request, so startup must not depend on an mcp_services row.
+_INTERNAL_BUILTIN_ADAPTERS: dict[str, Any] = {
+    "issue-workflow": issue_workflow_plugin,
+    "review-result": review_result_plugin,
+}
+
+
+def _builtin_adapter(name: str) -> Any | None:
+    return _BUILTIN_ADAPTERS.get(name) or _INTERNAL_BUILTIN_ADAPTERS.get(name)
 
 
 class LoadedPlugin:
@@ -225,10 +243,10 @@ class MCPRegistry:
         与 activate_custom 不同：不走 exec，直接 import adapter 的 register(reg)。
         env / 鉴权快照通过 PluginRegistrar 透传给 adapter.register；CDP
         客户端身份仅由 runtime materialized client hashes 配置。
-        内置服务由 register_builtins() 在 boot 时注册一次；配置变更走
-        update_builtin_config()（原地下发，不重建）。本方法仅作首次注册的实现体。
+        内置服务由 register_builtins() 或 register_internal_builtins() 在 boot 时注册一次；
+        配置变更走 update_builtin_config()（原地下发，不重建）。本方法仅作首次注册的实现体。
         """
-        adapter = _BUILTIN_ADAPTERS.get(name)
+        adapter = _builtin_adapter(name)
         if adapter is None:
             raise PluginLoadError(f"no built-in adapter registered for service '{name}'")
         async with self._lock:
@@ -265,6 +283,24 @@ class MCPRegistry:
             self._notify(name, "activated")
             logger.info(f"[mcp-registry] activated builtin plugin '{name}' tools={new_plugin.tool_names()}")
             return new_plugin
+
+    async def register_internal_builtins(self) -> dict[str, LoadedPlugin]:
+        """Register runtime-owned session services without persisted config."""
+        out: dict[str, LoadedPlugin] = {}
+        for name in _INTERNAL_BUILTIN_ADAPTERS:
+            try:
+                out[name] = await self.activate_builtin(
+                    name,
+                    enabled=True,
+                    auth_enabled=True,
+                )
+            except Exception as e:
+                logger.error(f"[mcp-registry] register internal builtin '{name}' failed: {e}")
+        return out
+
+    @staticmethod
+    def is_internal_builtin(name: str) -> bool:
+        return name in _INTERNAL_BUILTIN_ADAPTERS
 
     async def register_builtins(
         self, config_by_name: dict[str, dict] | None = None, *, configured_only: bool = False,
@@ -311,7 +347,12 @@ class MCPRegistry:
         materialized 配置推给活着的 driver。不重建工具、不替换 LoadedPlugin，
 
         若该内置尚未注册（异常路径），退化为首次注册。
+
+        内部会话服务（issue-workflow）没有可配置面：授权按请求 identity token 判定，
+        不接受管理端/DB 下发的 enabled / token 快照，这里直接拒绝。
         """
+        if name in _INTERNAL_BUILTIN_ADAPTERS:
+            raise PluginLoadError(f"internal builtin '{name}' has no configurable snapshot")
         plugin = self._plugins.get(name)
         if plugin is None:
             return await self.activate_builtin(

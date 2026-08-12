@@ -603,12 +603,19 @@ async function isServerAlive() {
   try {
     const config = await loadBridgeConfig();
     if (!isLocalBridge(config.bridgeUrl)) return true;
-    // 本地探测：用 http:// 同地址的 host:port 探活。
-    const httpUrl = config.bridgeUrl.replace(/^ws:\/\//i, 'http://').replace(/^wss:\/\//i, 'https://');
+    // 本地探测：探主服务的 HTTP 健康端点（同 host:port）。
+    // 注意：/mcp/cdp-bridge/session 是 WebSocket-only 路由，对它发 HTTP GET 会得到
+    // 404（见服务端日志噪音），因此探活必须打一个真实返回 200 的 HTTP 路径。
+    // /mcp/health 无鉴权、纯内存、稳定 200，且正是本插件要连接的 MCP Runtime 服务。
+    const healthUrl = config.bridgeUrl
+      .replace(/^ws:\/\//i, 'http://')
+      .replace(/^wss:\/\//i, 'https://')
+      .replace(/\/+$/, '')
+      .replace(/\/mcp\/cdp-bridge\/session$/, '/mcp/health');
     const ctrl = new AbortController();
     setTimeout(() => ctrl.abort(), 2000);
-    await fetch(httpUrl, { signal: ctrl.signal });
-    return true; // Got HTTP response → port is listening
+    const resp = await fetch(healthUrl, { signal: ctrl.signal });
+    return resp.ok; // 2xx → MCP Runtime alive；否则视为不可用
   } catch (e) {
     return false; // Network error (connection refused) or timeout → server not alive
   }

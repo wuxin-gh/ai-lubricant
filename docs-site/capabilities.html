@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 六层产品能力：模型网关、Agent、项目工作区、远程节点、工具生态与治理观测。">
+  <meta name="description" content="Ai Lubricant 七大类产品能力：LLM 中转、Agent（多形态）、开发编辑器、开发周期管理、安全防控、资源管理与移动端 App。">
   <title>能力中心 · Ai Lubricant</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -18,26 +18,160 @@
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>能力中心</h1><p class="desc">从一个 LLM Token 出发，将模型调用、Agent、开发工作区、远程执行、工具接入与生产治理连接成一条完整链路。</p></header>
-<div class="toc"><strong>本页目录</strong><a href="#gateway">统一模型网关</a><a href="#agent">Agent</a><a href="#workspace">项目工作区</a><a href="#node">远程节点</a><a href="#tools">工具生态</a><a href="#governance">治理观测</a></div>
+<header class="hero"><h1>能力中心</h1><p class="desc">除了一个可用的 LLM Token，模型中转、Agent（多种形态）、开发编辑器、开发周期、工具资源接入、生产治理与移动端，都由 Ai Lubricant 按七大类连接起来。</p></header>
+<div class="toc"><strong>本页目录</strong><a href="#llm">一、LLM 中转</a><a href="#agent">二、Agent</a><a href="#editor">三、开发编辑器</a><a href="#lifecycle">四、开发周期管理</a><a href="#security">五、安全防控</a><a href="#resources">六、资源管理</a><a href="#mobile">七、移动端 App</a></div>
 
-<h2 id="gateway">1. 一个稳定入口，连接多模型与多渠道</h2>
-<p>业务面对的是平台模型名和统一接口，而不是某一个供应商账号。Ai Lubricant 在请求背后完成协议适配、渠道选择、账号调度与异常切换。</p>
+<h2 id="llm">一、LLM 中转</h2>
+<p class="desc">业务面对的是平台模型名和统一接口，而不是某一个供应商账号。Ai Lubricant 在请求背后完成协议适配、渠道选择、账号调度与异常切换。</p>
+
+<h3 id="llm-advantage">与一般 LLM 中转不一样的地方</h3>
+<p>多数中转只做协议转换加轮询，把请求转出去就完事。Ai Lubricant 在“转”之外，把字段保真、选路质量、韧性和可观测当成核心能力，逐条解决真实接入里踩过的坑：</p>
+<div class="cards">
+  <div class="card"><h3>同协议直通，不丢字段</h3><p>客户端协议与上游一致时原样转发，保住 thinking 签名、cache_control、块顺序与引用字段，避免中转层丢字段导致缓存命中和思考连续性失效。</p></div>
+  <div class="card"><h3>多因子实时评分选路</h3><p>不轮询、不权重随机。8 个维度实时打分：额度与限流余量、连续失败指数降权、窗口熔断、会话亲和/反亲和、上游模型亲和、计费模式滑动偏好、连续成功让权、短期成功率与延迟。</p></div>
+  <div class="card"><h3>六种策略按 Key 指定</h3><p>顺序 / 成员随机 / 按模型随机 / 全局随机 / 智能 / 快速智能。同一套渠道池可同时服务“要最稳”和“要最快”两类业务。</p></div>
+  <div class="card"><h3>客户端模板</h3><p>Claude Code、Codex、Cursor、Cline 等编码工具只改 base URL 指向你的渠道，平台按目标客户端补齐协议、headers 和默认字段，只补不覆盖。</p></div>
+  <div class="card"><h3>多协议链路 chat_protocols</h3><p>同一个渠道可配多条协议行，各自协议、路径、流式形态与客户端模板，按请求协议同协议优先选行，共享同一账号池与路由，不必拆成三个渠道。</p></div>
+  <div class="card"><h3>九种冻结模式</h3><p>账号/账号+模型/渠道/渠道+模型 × 固定时长/当天/按周/按月/永久，可由响应头或错误码触发；不可重试的 4xx 也参与冻结，不是每次撞一次。</p></div>
+  <div class="card"><h3>双层限流重试</h3><p>重试与冷却全局默认也可按渠道覆盖；参数错误透传不浪费候选，限流与 5xx 才切账号，已输出内容的流式不重推；账号级重试 + 模型组回退管线。</p></div>
+  <div class="card"><h3>用量口径归一</h3><p>total = 输入 + 输出，缓存读写是输入明细子集不重复计入，不采信上游 total；零 completion 但有内容时删 usage 走估算兜底；管理端与主链路同一套口径。</p></div>
+  <div class="card"><h3>代理四模式含节点出口</h3><p>network / url_prefix / direct / node。node 模式直接用你自己的执行节点出网，需要特定地区 IP 时装个节点即可，不必额外采购代理。</p></div>
+  <div class="card"><h3>可控模型元数据</h3><p>不依赖上游自报能力，管理员维护上下文长度、最大输出、输入输出模态、函数调用/联网/自动思考等，运行时据此判媒体能力、路由与配额。</p></div>
+  <div class="card"><h3>八类测活场景</h3><p>对话/流式/工具调用/思考/多轮/图片/视频/语音，类型可自定义，可指定模拟哪种客户端、走哪条协议链路，与真实流量同源；通过自动解冻运行时冻结。</p></div>
+  <div class="card"><h3>评分全零直接回退</h3><p>所有候选被冻结/熔断/额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429，不把请求打到已知失效账号上放大失败、更省上游配额。</p></div>
+</div>
+<p class="boundary">下面各节展开这些能力的实现细节与边界。通用网关能力见 <a href="architecture.html#gateway">技术白皮书</a>。</p>
+
+<h3 id="gateway">1. 一个稳定入口，连接多模型与多渠道</h3>
 <div class="cards">
   <div class="card"><h3>协议统一</h3><p>兼容 OpenAI Chat Completions、Responses、Anthropic Messages，并提供模型列表、图片、视频与语音接口。</p></div>
   <div class="card"><h3>渠道与账号池</h3><p>内置多类 Provider，也支持自定义兼容渠道；每个渠道可维护多个账号、优先级、权重和模型白名单。</p></div>
   <div class="card"><h3>智能路由</h3><p>通过模型路由与模型组，把一个外部模型名映射到多个实际模型、渠道和账号，综合可用性与运行状态选择。</p></div>
   <div class="card"><h3>韧性与配额</h3><p>统一处理 RPM、TPM、并发、上游配额、重试、限频冷却、连续失败降权和熔断。</p></div>
 </div>
+<h4>同协议直通：不该翻译的请求不翻译</h4>
+<p>很多网关把所有请求都归一成内部格式再转出去，代价是丢字段。Ai Lubricant 先判断客户端协议与上游渠道协议是否一致：<strong>一致就原样转发</strong>，SSE 帧、块顺序、签名、缓存标记与引用字段都不改；只有跨协议时才做字段映射。</p>
+<div class="table-wrap"><table><thead><tr><th>客户端请求</th><th>上游渠道协议</th><th>平台行为</th></tr></thead><tbody>
+  <tr><td>Anthropic Messages</td><td>Anthropic</td><td>原样直通，保留 thinking 签名与 cache_control</td></tr>
+  <tr><td>Anthropic Messages</td><td>OpenAI</td><td>转换为 OpenAI 请求，响应再转回 Anthropic 语义</td></tr>
+  <tr><td>OpenAI Responses</td><td>Responses</td><td>原样直通，保留 reasoning 与加密推理内容</td></tr>
+  <tr><td>OpenAI Chat</td><td>Anthropic / Responses</td><td>按目标协议构造，再把响应与流式帧转回 OpenAI 形态</td></tr>
+</tbody></table></div>
+<div class="info"><strong>为什么这点值钱</strong>推理签名、缓存标记这类字段一旦在中转层被丢弃，上游的缓存命中和思考连续性就会失效——账单和效果同时变差。直通路径避免了这类隐性损耗。</div>
+<h4>渠道来源不锁定</h4>
+<p>平台内置多种官方 API 渠道类型，也支持把任何 OpenAI / Anthropic / Responses 兼容服务作为自定义渠道接入：</p>
+<div class="table-wrap"><table><thead><tr><th>接入方式</th><th>说明</th></tr></thead><tbody>
+  <tr><td>官方 API Key 渠道</td><td>Cloudflare Workers AI 等以 API Key + base URL 直接调用的服务。</td></tr>
+  <tr><td>OAuth 授权渠道</td><td>OpenAI Codex、GitHub Copilot、AtomGit Atomcode、腾讯 CodeBuddy 等通过 OAuth / 设备码授权，平台负责令牌刷新。</td></tr>
+  <tr><td>自定义兼容渠道</td><td>自建推理服务、聚合服务或任何兼容接口，配置 base URL、协议路径与认证即可纳入同一账号池与路由。</td></tr>
+</tbody></table></div>
+<p class="boundary">模型订阅与授权始终由你自己持有，平台不代持凭据、不绑定任何单一供应商。具体可用渠道类型以你部署版本的管理端渠道列表为准。</p>
 <figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/model-routing</span></div><button class="shot-open" type="button" aria-label="放大模型路由截图"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由管理页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>外部模型、模型组、渠道与账号的统一路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>购买价值：</b>业务系统不再绑定单一 Provider；渠道故障、额度变化和模型迁移由平台承接。</figcaption></figure>
-<p><a href="users-api.html">查看 API 接入方式 →</a> · <a href="users-admin.html#channel-workflow">查看管理员渠道配置 →</a></p>
+<h4 id="clients">客户端模板：把编码工具接上你自己的渠道</h4>
+<p>Claude Code、Codex、Cursor、Cline、opencode 这类编码工具对上游有各自的请求约定：特定请求头、特定默认字段、特定协议形态。渠道可以指定<strong>客户端模板</strong>，由平台按目标客户端补齐这些约定，让原本只认官方端点的工具指向你自己的渠道。</p>
+<ul>
+  <li><strong>协议按模板对齐：</strong>模板决定上游请求形态（如 Codex 走 Responses、Claude Code 走 Anthropic），可与渠道自身协议不同。</li>
+  <li><strong>默认字段只补不覆盖：</strong>仅当客户端未显式提供时才填入默认值，不污染调用方已表达的意图。</li>
+  <li><strong>思考参数按协议表达：</strong>关闭推理时省略参数而非传空值，避免上游因非标准字段报错。</li>
+</ul>
+<p><a href="architecture.html#preset">技术白皮书：协议直通与客户端模板实现 →</a> · <a href="users-api.html">查看 API 接入方式 →</a> · <a href="users-admin.html#channel-workflow">查看管理员渠道配置 →</a></p>
 
-<h2 id="agent">2. Agent 不只是对话，而是持续完成任务</h2>
+<h4 id="protocol-flow">协议转换流程：一条请求怎么走完</h4>
+<p>一次请求进来，平台按固定顺序处理，每一步都可观测、可干预：</p>
+<div class="chain">
+<div class="chain-step"><span class="num">1</span><div class="body"><h4>入口与鉴权</h4><p>识别客户端协议、校验 API Key、加载 Key 的模型/渠道范围与限流。</p></div></div>
+<div class="chain-step"><span class="num">2</span><div class="body"><h4>协议判定</h4><p>客户端协议与上游渠道协议一致 → 原样直通；不一致 → 转成上游协议请求体。</p></div></div>
+<div class="chain-step"><span class="num">3</span><div class="body"><h4>选路与预占</h4><p>按模型路由/模型组展开候选，用独创评分选渠道账号，原子预占并发槽位。</p></div></div>
+<div class="chain-step"><span class="num">4</span><div class="body"><h4>上游请求</h4><p>按客户端模板补默认字段、注入认证头、走代理出站；流式/非流式分别处理。</p></div></div>
+<div class="chain-step"><span class="num">5</span><div class="body"><h4>实时记录</h4><p>每次渠道尝试逐条落库，含路径、状态、耗时、首 Token、用量与错误。</p></div></div>
+<div class="chain-step"><span class="num">6</span><div class="body"><h4>异常与重试</h4><p>命中冻结规则就冻结该账号；可重试则切候选；耗尽后模型组回退或 429。</p></div></div>
+</div>
+<p>所有协议入口都走同一条链路，区别只在第 2 步是否转换、第 4 步按哪种协议出站。</p>
+
+<h4 id="realtime-record">数据实时记录：不是事后补的日志</h4>
+<p>请求开始与结束都在同一次尝试里实时落库，而不是跑完批量补写。一次客户端调用对应一个请求 ID，其下<strong>每次渠道尝试单独成行</strong>并按顺序编号：哪个账号试过、走的什么路径、成功还是失败、首 Token 多久、各类 Token 各多少，都能在管理端按请求 ID 追到完整序列。PostgreSQL 是权威存储；可选的 ClickHouse 只做大字段 payload 旁路双写，失败只丢批、绝不影响主链路。</p>
+<p><a href="architecture.html#observability">看请求日志字段与双写机制 →</a></p>
+
+<h4 id="metadata">可控的模型元数据</h4>
+<p>平台不依赖上游自报能力。管理员可为每个模型维护元数据：上下文长度、最大输出、输入/输出模态、是否支持函数调用、是否支持联网搜索与自动思考等。运行时据此判定媒体能力、路由候选和配额计算；缺元数据的模型回退到保守默认值并给出提示，不会误判能力。</p>
+<div class="info"><strong>为什么需要可控元数据</strong>上游返回的模型信息经常不全或不准；把元数据握在平台手里，路由、限流和媒体能力判断才稳定，不随上游抖动。</div>
+
+<h4 id="compat">不管上游怎么返回，都做了兼容</h4>
+<p>不同供应商返回格式差异很大：usage 字段名各异、有的不报 total、有的把缓存从 input 里扣掉、有的流式帧带心跳、有的工具调用 JSON 转义不同。平台在统一出口层做归一：用量按输入+输出重算不采信上游 total；缓存读写作为输入明细不重复计入；零 completion 但有内容时删 usage 走估算兜底；流式过滤心跳并检测完整结束；工具输入一律 JSON 解析不 raw 字符串匹配。上游怎么返回都不需要调用方自己适配。</p>
+<p><a href="architecture.html#usage">看计费与用量口径实现 →</a></p>
+
+<h3 id="selection">2. 独创的渠道选择方案</h3>
+<p>多数网关只做轮询或权重随机——故障账号会被反复试到、贵的账号和便宜的账号一样对待、同一会话来回跳导致缓存全部失效。Ai Lubricant 的选路是<strong>多因子实时评分</strong>：每个候选账号算出一个分值，按分值择优，而不是按顺序轮转。</p>
+<div class="table-wrap"><table><thead><tr><th>评分维度</th><th>解决的实际问题</th></tr></thead><tbody>
+  <tr><td>额度余量与限流余量</td><td>RPM/TPM/并发用尽的账号直接零分，不浪费一次尝试</td></tr>
+  <tr><td>连续失败指数降权</td><td>失败越多权重越低，一次成功立即清零，不必等人工介入</td></tr>
+  <tr><td>窗口失败熔断</td><td>短时间内多次失败直接进冷却，冷却时长逐次递增并设上限</td></tr>
+  <tr><td>会话亲和 / 反亲和</td><td>同一会话优先回到上次成功的账号以命中缓存；失败过的账号降权、连续失败直接排除</td></tr>
+  <tr><td>上游模型亲和</td><td>复用同一上游模型以保住 prompt cache，与会话亲和取较大值而非叠乘</td></tr>
+  <tr><td>计费模式滑动偏好</td><td>按次计费的账号在短请求上更划算、长请求上更亏，平台按 Token 量滑动调整偏好</td></tr>
+  <tr><td>连续成功让权</td><td>避免单账号被打爆，成功若干次后适度让位给池中其他账号</td></tr>
+  <tr><td>短期成功率与延迟</td><td>把最近真实表现纳入评分，快且稳的账号自然胜出</td></tr>
+</tbody></table></div>
+<h4>六种策略，按 API Key 分别指定</h4>
+<p>每个 API Key 可独立选择选路策略：顺序、成员随机、按模型随机、全局随机、<strong>智能</strong>（默认，多因子评分）、<strong>快速智能</strong>（速度主导并保留少量探索）。同一套渠道池可以同时服务"要最稳"和"要最快"两类业务。</p>
+<div class="info"><strong>评分全零就不再试探</strong>当所有候选都被冻结、熔断或额度耗尽时，平台不做恢复性探测，直接交给模型组回退或返回 429。这比"轮着试一遍全部失败"更快返回、也更省上游配额。</div>
+
+<h4 id="limits">更优的限流与重试</h4>
+<ul>
+  <li><strong>双层配置：</strong>重试次数、限流状态码、冷却时长、异常冷却既有全局默认，也可按渠道单独覆盖。</li>
+  <li><strong>失败分类而非一律重试：</strong>参数错误原样透传给调用方，不浪费候选；限流与 5xx 才切换账号；已经向客户端输出过内容的流式请求不会重复推送。</li>
+  <li><strong>九种冻结模式：</strong>按账号/账号+模型/渠道/渠道+模型维度，支持固定时长、当天、按周、按月与永久，可由上游响应头或错误码触发。</li>
+  <li><strong>不可重试的 4xx 也参与冻结：</strong>例如 403 当天不可用会被冻结，而不是每次请求都撞一次。</li>
+  <li><strong>上下文超限归一：</strong>各家不同的超限报错统一成一个标准 400，不当作可重试错误反复消耗候选。</li>
+</ul>
+<p><a href="architecture.html#routing">看选路评分与熔断实现 →</a> · <a href="architecture.html#retry">看限流冻结与重试实现 →</a></p>
+
+<h4 id="testing">更灵活的测活方案</h4>
+<p>测活不是只发一句 "hi" 看通不通。平台提供八类测试场景——对话、流式、工具调用、思考、多轮、图片、视频、语音——且测试类型列表本身可由管理员自定义（自定 key、标签、消息与请求体）。测试还能指定<strong>模拟哪种客户端</strong>、走渠道的<strong>哪条协议链路</strong>，与真实流量同源；测试通过会自动解除该账号的运行时冻结。</p>
+<ul>
+  <li><strong>手动测活：</strong>按渠道或单账号触发，构造真实客户端形态的请求打到上游。</li>
+  <li><strong>定时巡检：</strong>按渠道配置的间隔自动检查登录态；支持自动刷新令牌的渠道会主动续期，失效账号写入通知中心。</li>
+  <li><strong>模型列表刷新与余额探测：</strong>随时拉取上游可用模型、校验白名单，可配置余额检查。</li>
+</ul>
+
+<h3 id="custom">3. 灵活的自定义模型，解决复杂场景</h3>
+<p>遇到"上游接口有点怪"的情况，通常要么改中转代码，要么放弃接入。Ai Lubricant 把这些差异都做成渠道上的配置项，不需要改代码：</p>
+<div class="table-wrap"><table><thead><tr><th>可配置项</th><th>用途</th></tr></thead><tbody>
+  <tr><td>base URL、对话/模型列表路径</td><td>接入任何路径约定不同的兼容服务</td></tr>
+  <tr><td>认证头风格</td><td>Bearer、x-api-key、自定义头三种风格自由选择</td></tr>
+  <tr><td>多协议链路（chat_protocols）</td><td><strong>同一个渠道可配多条协议行</strong>，各自有协议、路径、流式形态与客户端模板；按请求协议同协议优先选行</td></tr>
+  <tr><td>客户端模板（可按模型覆盖）</td><td>整体模拟某个客户端，个别模型还能单独覆盖</td></tr>
+  <tr><td>图片/视频/语音路径与开关</td><td>媒体能力按实际上游情况分别启用</td></tr>
+  <tr><td>模型别名与白名单</td><td>把上游模型名映射成你想暴露的名字，并限制可用范围</td></tr>
+  <tr><td>超时、重试次数、计费模式</td><td>按渠道特性单独调整，不受全局默认牵制</td></tr>
+  <tr><td>响应兼容模式、余额检查</td><td>处理返回格式差异，配置额度探测</td></tr>
+</tbody></table></div>
+<div class="info"><strong>一个渠道多条协议链路意味着什么</strong>同一个上游服务可能 Chat 走一个路径、Responses 走另一个路径、Anthropic 又是第三个。不必拆成三个渠道各自维护账号——一个渠道内配三条协议行，共享同一个账号池、同一套限流和路由。</div>
+
+<h3 id="proxy">4. 更灵活的代理方案</h3>
+<p>出站网络往往比模型接入更难处理：某些上游要求特定地区 IP、某些网络环境需要转发、有些账号必须固定出口。平台提供代理池，四种模式按账号绑定：</p>
+<div class="table-wrap"><table><thead><tr><th>模式</th><th>行为</th><th>典型场景</th></tr></thead><tbody>
+  <tr><td><code>network</code></td><td>标准 HTTP/HTTPS 代理，支持用户名密码认证注入</td><td>常规代理服务器</td></tr>
+  <tr><td><code>url_prefix</code></td><td>把上游完整 URL 拼到前缀之后转发</td><td>Cloudflare Workers 之类的反代</td></tr>
+  <tr><td><code>direct</code></td><td>显式强制直连，不走任何代理</td><td>明确要求本机出网的账号</td></tr>
+  <tr><td><code>node</code></td><td><strong>通过你自己的执行节点出网</strong>，用那台机器的 IP 与网络</td><td>需要特定地区/内网出口，又不想另买代理</td></tr>
+</tbody></table></div>
+<ul>
+  <li><strong>按账号绑定：</strong>每个渠道账号引用代理池条目，不同账号可以走不同出口。</li>
+  <li><strong>热更新不丢运行态：</strong>修改代理池后原地刷新运行中的账号，限流计数、认证状态与冷却记录都保留，不需要重建账号池。</li>
+  <li><strong>有登录态的渠道独占连接：</strong>避免多账号共用出站连接导致会话串台。</li>
+</ul>
+<div class="note"><strong>node 模式的价值</strong>你已经接进来的节点，除了跑任务，还能直接当出口用。需要某地区 IP 时，在那台机器上装个节点即可，不必额外采购代理。</div>
+
+<h2 id="agent">二、Agent</h2>
+<p class="desc">Agent 通过网关绑定获授权的 API Key 与模型，可以加载项目上下文、项目提示词、技能、插件和 MCP 工具，并将复杂目标委派给 Sub-agent。它不只是对话，而是持续完成任务。</p>
+
+<h3 id="agent-loop">Agent 不只是对话，而是持续完成任务</h3>
 <p>Agent 运行时通过网关绑定获授权的 API Key 与模型。它可以加载项目上下文、项目提示词、技能、插件和 MCP 工具，并将复杂目标委派给 Sub-agent。</p>
 <ul>
   <li><strong>主/子 Agent 分工：</strong>主 Agent 负责目标与上下文，Sub-agent 可使用独立模型或复用主模型完成并行子任务。</li>
@@ -45,27 +179,145 @@
   <li><strong>工具执行闭环：</strong>Agent 工具调用进入同一个任务流，终端、文件、浏览器和外部 MCP 返回的结果继续作为上下文。</li>
   <li><strong>使用者身份隔离：</strong>平台 Agent 可以被多人看到，但运行时按当前发起用户校验 API Key 与资源权限。</li>
 </ul>
+
+<h3 id="agent-forms">Agent 的五种形态</h3>
+<p>Agent 不止是“一个会聊天的循环”。平台把同一个 Agent 内核放到不同载体和通道里，形成多种可独立使用的形态——它们共享网关、权限与资源授权，但各管一类场景：</p>
+<div class="cards">
+<div class="card"><h3>Sub-agent 派发</h3><p>主 Agent 负责目标与上下文，把子目标委派给 Sub-agent；Sub-agent 可使用独立模型或复用主模型完成并行子任务，结果回到主上下文。</p></div>
+<div class="card"><h3>终端 Agent</h3><p>浏览器 WebSocket → 数据服务 → 控制服务 → 节点本机 PTY，在受控连接内操作远程终端，断开时关闭残留 shell。详见<a href="architecture.html#terminal-agent">终端与节点 Agent</a>。</p></div>
+<div class="card"><h3>浏览器 Agent（CDP 操控）</h3><p>MV3 扩展把已登录的真实 Chrome 接到平台，Agent 实时读页、执行 JS、跨标签操作、截图、抓网络；12 个浏览器工具按 client 隔离。详见<a href="architecture.html#cdp">CDP 浏览器工具</a>。</p></div>
+<div class="card"><h3>网页内 Agent</h3><p>一套 <code>chat_*</code> 帧协议复用扩展 WebSocket，让你在受控页面里直接和 Agent 对话、管理会话，Agent 就地读取和操作当前页。详见<a href="architecture.html#browser-agent">浏览器内 Agent</a>。</p></div>
+<div class="card"><h3>邮箱服务 Agent</h3><p>调用按邮箱实例隔离的只读邮件查询工具，消息正文有长度控制、附件默认返回元数据；Mail token 绑定到指定邮箱实例，不能跨实例使用。</p></div>
+</div>
+<div class="info"><strong>这些形态的共同点</strong>无论跑在哪——终端、浏览器、网页内还是邮箱——Agent 的模型调用都走平台统一网关与权限校验，资源（技能、插件、MCP）显式授权后才加载，不会无条件注入。</div>
+
 <div class="shot-grid">
 <figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/agent-chat</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-chat.png" alt="Agent 对话与运行页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent 对话、模型与会话<br><code>console-agent-chat.png</code></div></div><figcaption><b>持续 Agent 会话：</b>围绕项目目标组织上下文、模型和工具，而不是一次性问答。</figcaption></figure>
 <figure class="shot" data-shot="console-agent-config.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 配置</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-config.png" alt="Agent 模型、技能与 MCP 配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>模型、技能、插件、MCP 与 Sub-agent<br><code>console-agent-config.png</code></div></div><figcaption><b>能力组合：</b>将模型 Token 与被授权的技能、插件、MCP 组合为可复用 Agent。</figcaption></figure>
 </div>
 
-<h2 id="workspace">3. 项目、任务与工作区在一个上下文中</h2>
+<h2 id="editor">三、开发编辑器</h2>
+<p class="desc">开发不止是聊天。平台为每个项目提供可持续的工作环境：浏览器内的编辑器、终端、文件管理，以及实时操控你已登录浏览器的 CDP 桥接。这些都在同一个项目上下文里，而不是各自孤立的工具。</p>
+
+<h3 id="editor-workspace">编辑器、终端与文件管理</h3>
 <p>平台用项目组织任务、Git、编辑器与会话。Agent 不需要在人手粘贴的零散代码片段上工作，而是在明确项目和工作区中读写文件、运行命令并留下结果。</p>
 <div class="table-wrap"><table><thead><tr><th>能力</th><th>解决的问题</th></tr></thead><tbody>
-<tr><td>项目</td><td>统一承载仓库、任务、编辑器、提示词和成员协作边界。</td></tr>
-<tr><td>任务</td><td>记录目标、执行状态、Agent 事件、结果和 Token 用量。</td></tr>
 <tr><td>编辑器</td><td>为项目提供可持续的工作环境与会话入口，关联项目而非成为孤立 IDE。</td></tr>
 <tr><td>文件管理</td><td>通过平台浏览、创建、编辑、移动和获取工作区文件，无需单独 SCP/SFTP。</td></tr>
 <tr><td>终端</td><td>在浏览器内操作工作区或节点 PTY，命令输出实时回传。</td></tr>
+</tbody></table></div>
+<div class="shot-grid">
+<figure class="shot" data-shot="console-editor.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目编辑器</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-editor.png" alt="Ai Lubricant 项目编辑器页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>代码、文件、会话与终端协同<br><code>console-editor.png</code></div></div><figcaption><b>统一工作上下文：</b>编辑、文件和执行结果在同一项目内衔接。</figcaption></figure>
+</div>
+<p>项目与任务的完整生命周期见<a href="#lifecycle">下一大类：开发周期管理</a>。</p>
+
+<h3 id="tools">让 Agent 操作真实工具与系统</h3>
+<h4>从无状态浏览器脚本，到实时操控你打开的浏览器</h4>
+<p>常见的浏览器自动化（如 Playwright）每次启动一个<strong>无头、无登录态</strong>的临时实例，跑完即丢——要处理登录、验证码、已有会话就很别扭。Ai Lubricant 的 CDP 桥接反过来：一个 MV3 扩展把<strong>你已经打开、已经登录的真实 Chrome</strong>接到平台，Agent 实时在这个会话里操作。</p>
+<div class="table-wrap"><table><thead><tr><th></th><th>无头脚本（Playwright 等）</th><th>Ai Lubricant CDP 桥接</th></tr></thead><tbody>
+  <tr><td>浏览器实例</td><td>每次新起一个临时实例</td><td>复用你正在用的真实 Chrome</td></tr>
+  <tr><td>登录态 / Cookie</td><td>默认没有，需自己注入</td><td>沿用你已登录的会话</td></tr>
+  <tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent 随时接管当前标签</td></tr>
+  <tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图、抓网络</td></tr>
+</tbody></table></div>
+<div class="cards">
+<div class="card"><h3>CDP 浏览器桥接</h3><p>12 个浏览器工具覆盖标签页、页面扫描、JavaScript 执行、导航、切换/聚焦标签、截图、等待条件、批量命令与网络请求抓取；外部 token 绑定具体 Chrome client，避免浏览器串台。</p></div>
+<div class="card"><h3>网页内直接对话</h3><p>不止把浏览器当工具——一套 chat_* 帧协议复用同一条扩展连接，让你在网页里直接和 Agent 对话、管理会话，Agent 就地读取和操作当前页。</p></div>
+<div class="card"><h3>Mail</h3><p>按邮箱实例隔离的只读邮件查询，消息正文有长度控制，附件默认返回元数据。</p></div>
+<div class="card"><h3>外部 MCP</h3><p>用户和平台可接入远程 SSE MCP，工具按用户/团队/平台作用域管理，并记录调用状态。</p></div>
+<div class="card"><h3>技能与插件</h3><p>从仓库或包来源管理版本和激活状态，按 scope 提供给 Agent；消费侧显式选择。</p></div>
+</div>
+<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置资源与工具实例" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP、Mail 与外部开放 Token<br><code>console-resources.png</code></div></div><figcaption><b>工具供给与隔离：</b>用户看到的是被授权的具体资源实例，而不是共享的无限制工具。</figcaption></figure>
+<p><a href="architecture.html#cdp">看 12 个 CDP 工具与两类 token 隔离 →</a> · <a href="architecture.html#browser-agent">看网页内 Agent 对话帧协议 →</a></p>
+
+<h2 id="lifecycle">四、开发周期管理</h2>
+<p class="desc">平台用项目组织任务、Git、编辑器与会话。Agent 不需要在人手粘贴的零散代码片段上工作，而是在明确项目和工作区中读写文件、运行命令并留下结果。本节聚焦项目和任务的完整生命周期；编辑器、终端与文件管理的细节见上一大类<a href="#editor">开发编辑器</a>。</p>
+
+<h3 id="workspace">项目、任务与工作区在一个上下文中</h3>
+<p>平台用项目组织任务、Git、编辑器与会话。Agent 不需要在人手粘贴的零散代码片段上工作，而是在明确项目和工作区中读写文件、运行命令并留下结果。</p>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>解决的问题</th></tr></thead><tbody>
+<tr><td>项目</td><td>统一承载仓库、任务、编辑器、提示词，以及多人协作时的边界。</td></tr>
+<tr><td>任务</td><td>记录目标、执行状态、Agent 事件、结果和 Token 用量。</td></tr>
 <tr><td>Git identity</td><td>将提交身份与用户/项目关联，避免 Agent 使用不明确的全局身份。</td></tr>
 </tbody></table></div>
 <div class="shot-grid">
 <figure class="shot" data-shot="console-project.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目工作区</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-project.png" alt="Ai Lubricant 项目详情页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>项目、任务、编辑器与资源<br><code>console-project.png</code></div></div><figcaption><b>项目容器：</b>任务与执行环境围绕同一个项目持续积累，而不是每次从空白聊天开始。</figcaption></figure>
-<figure class="shot" data-shot="console-editor.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目编辑器</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-editor.png" alt="Ai Lubricant 项目编辑器页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>代码、文件、会话与终端协同<br><code>console-editor.png</code></div></div><figcaption><b>统一工作上下文：</b>编辑、文件和执行结果在同一项目内衔接。</figcaption></figure>
 </div>
 
-<h2 id="node">4. 把执行能力延伸到客户机器，无需 SSH</h2>
+<h2 id="security">五、安全防控</h2>
+<p class="desc">把 Token 交给平台，前提是平台能管住它。防护不是一个开关，而是分布在凭据、Key、工具和节点四个层面，并让 AI 能力真正进入生产而非停留在演示。</p>
+
+<h3 id="protection">更强的防护手段</h3>
+<p>把 Token 交给平台，前提是平台能管住它。防护不是一个开关，而是分布在凭据、Key、工具和节点四个层面。</p>
+<h4>API Key 可以真正失效</h4>
+<div class="table-wrap"><table><thead><tr><th>手段</th><th>行为</th></tr></thead><tbody>
+  <tr><td>禁用</td><td>置为 disabled 后请求立即被拒，无需等过期或删除。</td></tr>
+  <tr><td>过期</td><td>设置到期时间，到点自动失效。</td></tr>
+  <tr><td>累计用量上限</td><td>达到 Token 或用量阈值后停止服务，不只是限速。</td></tr>
+  <tr><td>子 Key 受父约束</td><td>父 Key 被禁用、过期或用满额度时，其下所有子 Key 一并失效。</td></tr>
+  <tr><td>子 Key 不得越权</td><td>创建时校验：子 Key 的额度与有效期不能超出父 Key 的范围。</td></tr>
+  <tr><td>用量归并</td><td>子 Key 的消耗计入父 Key 的累计用量，避免用子 Key 绕过总额度。</td></tr>
+</tbody></table></div>
+<p>Key 比对使用常量时间比较，避免通过响应时间差逐字节猜测密钥。</p>
+<h4>工具凭据与节点身份</h4>
+<ul>
+  <li><strong>MCP 访问 token 只存哈希：</strong>明文仅在创建时显示一次，数据库保存 sha256 摘要，泄库也无法还原可用 token。</li>
+  <li><strong>token 绑定具体实例：</strong>CDP 的外部 token 绑定到指定浏览器 client，Mail token 绑定到指定邮箱实例，不能跨实例使用。</li>
+  <li><strong>节点身份加密封存：</strong>节点的 TOTP 凭据以 AES-256-GCM 在服务端封存；认证使用服务端时钟并带重放缓存，同一验证码不能复用。</li>
+  <li><strong>节点必须审批：</strong>未 approved 的节点即使连上也不参与调度，可随时撤销。</li>
+</ul>
+<h4>请求侧的防护边界</h4>
+<ul>
+  <li>请求日志中的认证头默认脱敏；管理操作日志在写入前就完成敏感字段剥离。</li>
+  <li>渠道账号凭据热更新时就地生效，不需要重启，也不会因重建账号池而丢失冷却/限流状态。</li>
+</ul>
+<div class="danger"><strong>两条必须知道的边界</strong>其一：全局 API Key 校验存在总开关，一旦关闭，模型接口将接受无鉴权请求——只能用于隔离的调试环境，绝不可用于公网。其二：<strong>上游渠道凭据（Cookie、refresh token、账号密码）当前以明文存储在数据库中</strong>，保护依赖数据库访问控制、磁盘加密与 API 层脱敏，而非应用层加密。请据此设置数据库权限与备份加密策略。</div>
+
+<h3 id="governance">让 AI 能力进入生产，而不是停留在演示</h3>
+<ul>
+<li><strong>API Key 治理：</strong>模型/渠道范围、RPM/RPD、并发、Token 与累计用量约束，支持禁用与轮换。</li>
+<li><strong>请求级观测：</strong>一次客户端调用记录为一个请求 ID，其下<strong>每次渠道尝试单独成行</strong>并按顺序编号；模型、实际路由模型、Provider、账号、请求路径、状态、错误、耗时、首 Token 与各类 Token 都逐次落库。排障看的是完整尝试序列，不是只有最后一个错误。</li>
+<li><strong>渠道运行态：</strong>连续失败降权、失败窗口熔断冷却、按规则冻结，账号凭据热更新时保留运行状态。</li>
+<li><strong>用量口径一致：</strong>总量按输入加输出计算，不采信上游自报总数；缓存读写作为输入明细不重复计入，避免账单与统计对不上。</li>
+<li><strong>节点治理：</strong>onboard、approve、revoke、分组、容量、在线和会话绑定。</li>
+<li><strong>自托管边界：</strong>平台、数据库、节点与执行网络由你自己控制；日志正文捕获、保留期与备份按你的要求配置。</li>
+</ul>
+<p><a href="architecture.html#observability">查看请求日志字段与双写机制 →</a></p>
+<div class="shot-grid">
+<figure class="shot" data-shot="manager-dashboard.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/data-dashboard</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-dashboard.png" alt="Ai Lubricant 数据仪表盘" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、Token、成功率和趋势<br><code>manager-dashboard.png</code></div></div><figcaption><b>整体态势：</b>管理员了解模型调用规模、趋势与异常。</figcaption></figure>
+<figure class="shot" data-shot="manager-request-log-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-log-detail.png" alt="模型请求路由与渠道尝试详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、渠道尝试、路径、错误与用量<br><code>manager-request-log-detail.png</code></div></div><figcaption><b>请求级证据：</b>一次调用如何路由、在哪个账号失败/成功、实际消耗多少都可追溯。</figcaption></figure>
+</div>
+<p><a href="governance.html">查看安全与治理边界 →</a></p>
+
+<h2 id="resources">六、资源管理</h2>
+<p class="desc">Agent 能动多少事，取决于被授权了哪些资源。平台把 MCP、技能、插件与节点作为可管理的资源统一供给：谁能用、用哪个实例、版本与激活状态、凭据与审计都在平台内治理，消费侧显式选择而非无条件注入。</p>
+
+<h3 id="resources-mcp">MCP：内置与外部两类</h3>
+<div class="cards">
+<div class="card"><h3>内置 MCP（CDP 桥接）</h3><p>平台把一个真实 Chrome 会话的能力包装成 12 个 MCP 工具，供平台 Agent 或外部 MCP 客户端调用；外部访问走 <code>/mcp/cdp-bridge/sse</code>，token 绑定具体 client。</p></div>
+<div class="card"><h3>外部 MCP 接入</h3><p>用户与平台可接入远程 SSE MCP。用户级在 <code>/console/mcp</code> 配置，服务与工具按用户 scope 隔离；平台级由管理员在 <code>/manager/mcp-market</code> 提供。</p></div>
+<div class="card"><h3>三层作用域</h3><p>工具按用户 / 团队 / 平台作用域管理并记录调用状态，避免把一个人的业务凭据暴露给所有 Agent。</p></div>
+<div class="card"><h3>token 只存哈希且绑实例</h3><p>MCP 访问 token 明文仅创建时显示一次，库里存 sha256 摘要；CDP token 绑定浏览器 client、Mail token 绑定邮箱实例，不能跨实例使用。</p></div>
+</div>
+<div class="danger"><strong>两种 token 不能混用</strong>CDP 扩展的<strong>连接 token</strong>只用于扩展↔平台的 WebSocket 握手；外部 MCP 客户端访问 SSE 端点用的是单独签发、<strong>绑定具体 client</strong> 的 MCP 访问 token。未绑定会被拒绝操作任何 CDP client。</div>
+
+<h3 id="resources-skill">技能与插件</h3>
+<ul>
+  <li><strong>来源与版本：</strong>技能（Skill）与插件（Plugin）从仓库或包来源管理版本和激活状态，不是散落在各人本地的脚本。</li>
+  <li><strong>按 scope 供给：</strong>由用户或管理员授权后按作用域提供给 Agent，消费侧在 Agent 配置里显式选择需要的部分。</li>
+  <li><strong>资源系统只管供给与治理：</strong>负责授权、凭据与审计，不替消费侧决定注入什么——Agent 拿到的始终是被明确选择过的资源。</li>
+</ul>
+<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置资源与工具实例" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP、Mail 与对外开放 Token<br><code>console-resources.png</code></div></div><figcaption><b>资源实例化：</b>用户看到的是被授权的具体资源实例，而不是共享的无限制工具。</figcaption></figure>
+
+<h3 id="resources-node">节点能力：三种角色与五类用途</h3>
+<div class="table-wrap"><table><thead><tr><th>角色</th><th>是否运行客户端</th><th>职责</th></tr></thead><tbody>
+<tr><td><code>execution</code></td><td>是（独立 Go 二进制）</td><td>执行 provider CLI 会话、任务、工作区、终端、文件与节点代理；只有它参与会话调度。</td></tr>
+<tr><td><code>management</code></td><td>是（独立 Go 二进制）</td><td>管理 execution 节点并在宿主机创建/删除它们；自身也支持 host terminal 与 exec。</td></tr>
+<tr><td><code>passive_management</code></td><td>否</td><td>纯分组与授权容器，创建后直接 approved，不连接、不执行、不提供终端。</td></tr>
+</tbody></table></div>
+<p>一台接进来的机器可以同时是五类用途：<strong>浏览器 PTY 终端</strong>、<strong>跑 provider CLI 的编程子端</strong>、<strong>host exec 单条命令执行</strong>、<strong>工作区与文件读写</strong>、<strong>HTTP 代理出口</strong>。治理侧覆盖 onboard、approve、revoke、分组、容量、在线状态与会话绑定；TOTP 凭据以 AES-256-GCM 在服务端封存，同一验证码不能复用。</p>
+
+<h3 id="node">把执行能力延伸到客户机器，无需 SSH</h3>
 <p>execution 或 management 节点在目标机器运行 Go 客户端，并<strong>主动</strong>建立 NodeConnect 长连接。浏览器终端、host exec、文件与节点 HTTP 代理都复用这条受控连接，不需要中心平台开放 SSH 或持有 SSH Key。</p>
 <div class="chain">
 <div class="chain-step"><span class="num">1</span><div class="body"><h4>节点主动拨号</h4><p>节点使用自身 ID 与 TOTP 凭据连接控制服务；断线后指数退避重连。</p></div></div>
@@ -78,30 +330,22 @@
 <figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/nodes</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-nodes.png" alt="Ai Lubricant 节点列表与拓扑" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点角色、分组、在线与审批状态<br><code>manager-nodes.png</code></div></div><figcaption><b>节点治理：</b>execution、management 与 passive_management 角色分工清晰，连接和容量可见。</figcaption></figure>
 <figure class="shot" data-shot="manager-node-terminal.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点终端</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-terminal.png" alt="浏览器节点 PTY 终端" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>浏览器直接使用节点 PTY<br><code>manager-node-terminal.png</code></div></div><figcaption><b>无需 SSH：</b>浏览器 WebSocket 与节点主动连接桥接到本机 PTY。</figcaption></figure>
 </div>
-<p><a href="guide-node.html">查看节点角色、接入和操作手册 →</a></p>
+<p><a href="guide-node.html">查看节点角色、接入和操作手册 →</a> · <a href="architecture.html#terminal-agent">查看 TOTP 认证、帧协议与代理实现 →</a></p>
 
-<h2 id="tools">5. 让 Agent 操作真实工具与系统</h2>
+<h3 id="resources-proxy">节点 HTTP 代理出口</h3>
+<p>接进来的节点除了跑任务，还能直接当出口用：<a href="#proxy">代理方案</a>里的 <code>node</code> 模式通过你自己的 execution 节点出网，用那台机器的 IP、NAT 后网络或内网资源访问上游，响应通过隧道帧回传。需要特定地区 IP 时装个节点即可，不必额外采购代理。</p>
+
+<h2 id="mobile">七、移动端 App</h2>
+<p class="desc">移动端不是缩小版网页，而是面向发起、跟踪与复核开发任务的独立客户端。它与 Web 门户使用同一账号和后端 API，让你不在电脑前时也能把任务推进下去。</p>
 <div class="cards">
-<div class="card"><h3>CDP 浏览器桥接</h3><p>通过隔离的 Chrome client 提供标签页、DOM、JavaScript、截图和网络能力；外部 token 绑定具体 client，避免浏览器串台。</p></div>
-<div class="card"><h3>Mail</h3><p>按邮箱实例隔离的只读邮件查询，消息正文有长度控制，附件默认返回元数据。</p></div>
-<div class="card"><h3>外部 MCP</h3><p>用户和平台可接入远程 SSE MCP，工具按用户/团队/平台作用域管理，并记录调用状态。</p></div>
-<div class="card"><h3>技能与插件</h3><p>从仓库或包来源管理版本和激活状态，按 scope 提供给 Agent；消费侧显式选择。</p></div>
+<div class="card"><h3>任务与项目跟踪</h3><p>查看任务列表、状态、执行详情、Agent 输出与 Token 统计；查看项目概况与相关任务，随时掌握工作进度。</p></div>
+<div class="card"><h3>新建任务与远程操控</h3><p>手机上选择项目、模型与节点发起 AI 开发任务；模型来自平台授权 API Key，移动端不保存上游 Token，节点只显示 approved 且可用的 execution 节点。</p></div>
+<div class="card"><h3>语音与附件输入</h3><p>按住麦克风流式转写，支持中间结果和最终结果编辑；支持相册/拍照图片（单张 ≤2 MB、最多 3 张）与 zip（单个 ≤10 MB）附件。</p></div>
+<div class="card"><h3>预签名直传</h3><p>客户端先申请一次性上传地址，再 PUT 文件字节，提交任务时只带回 URL 与文件名；上传限制与 Web 一致。</p></div>
+<div class="card"><h3>隐私与边界</h3><p>iOS 在新建任务/任务会话首次使用时弹 AI 数据处理同意确认，结果保本机；移动端适合发起、跟踪、复核，不替代桌面编辑器、完整终端与高风险管理操作。</p></div>
+<div class="card"><h3>发布与 OTA</h3><p>基于 Expo SDK、React Native 与 Expo Router；支持 development/preview/production 三种 EAS 构建 profile，以及自建 Expo Updates v1 OTA 服务。</p></div>
 </div>
-<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置资源与工具实例" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP、Mail 与外部开放 Token<br><code>console-resources.png</code></div></div><figcaption><b>工具供给与隔离：</b>用户看到的是被授权的具体资源实例，而不是共享的无限制工具。</figcaption></figure>
-
-<h2 id="governance">6. 让 AI 能力进入生产，而不是停留在演示</h2>
-<ul>
-<li><strong>API Key 治理：</strong>模型/渠道范围、RPM/RPD、并发、Token 与累计用量约束，支持禁用与轮换。</li>
-<li><strong>请求级观测：</strong>请求 ID 关联每次渠道尝试，记录模型、Provider、账号、路径、状态、耗时、首 Token 与用量。</li>
-<li><strong>渠道运行态：</strong>连续失败降权、冷却与熔断，账号凭据热更新时保留运行状态。</li>
-<li><strong>节点治理：</strong>onboard、approve、revoke、分组、容量、在线和会话绑定。</li>
-<li><strong>私有化边界：</strong>平台、数据库、节点与执行网络由企业控制；日志正文捕获、保留期与备份按合规要求配置。</li>
-</ul>
-<div class="shot-grid">
-<figure class="shot" data-shot="manager-dashboard.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/data-dashboard</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-dashboard.png" alt="Ai Lubricant 数据仪表盘" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、Token、成功率和趋势<br><code>manager-dashboard.png</code></div></div><figcaption><b>整体态势：</b>管理员了解模型调用规模、趋势与异常。</figcaption></figure>
-<figure class="shot" data-shot="manager-request-log-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-log-detail.png" alt="模型请求路由与渠道尝试详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、渠道尝试、路径、错误与用量<br><code>manager-request-log-detail.png</code></div></div><figcaption><b>请求级证据：</b>一次调用如何路由、在哪个账号失败/成功、实际消耗多少都可追溯。</figcaption></figure>
-</div>
-<p><a href="governance.html">查看安全与治理边界 →</a></p>
+<p><a href="users-mobile.html">查看移动端安装、输入、模型与发布手册 →</a></p>
 
 <footer class="footer"><span><a href="index.html">← 产品首页</a></span><span><a href="solutions.html">下一篇：场景方案 →</a></span></footer>
 </article></main></div>

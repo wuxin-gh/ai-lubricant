@@ -74,7 +74,7 @@ def default_codebuddy_config() -> dict:
         "models_path": CODEBUDDY_MODELS_PATH,
         "supports_stream": True,
         "auto_update_models": True,
-        "timeout": 600,
+        "timeout": 120,
         "client_preset": "none",
         "rate_limit": {
             "rpm_per_account": 20,

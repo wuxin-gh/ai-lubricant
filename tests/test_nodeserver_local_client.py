@@ -134,6 +134,34 @@ async def test_remote_dispatch_session_request_shape(remote_client):
 
 
 @pytest.mark.asyncio
+async def test_remote_dispatch_normalizes_null_repeated_session_fields(remote_client):
+    client, sess = remote_client
+    sess.queue(200, {"sessionId": "sess-1", "nodeId": "node-1"})
+
+    await client.dispatch_session(
+        "node-1",
+        {
+            "provider": "claude",
+            "mcps": "[]",
+            "skills": "[]",
+            "plugins": "[]",
+            "env": "[]",
+            "volumes": "[]",
+        },
+    )
+
+    _url, payload, _headers = sess.calls[0]
+    assert payload["session"] == {
+        "provider": "claude",
+        "mcps": [],
+        "skills": [],
+        "plugins": [],
+        "env": [],
+        "volumes": [],
+    }
+
+
+@pytest.mark.asyncio
 async def test_remote_delete_node_request_shape(remote_client):
     client, sess = remote_client
     sess.queue(200, {"deleted": True})
@@ -156,6 +184,32 @@ async def test_remote_send_session_input_request_shape(remote_client):
     url, payload, _ = sess.calls[0]
     assert url == "http://control.local/agentcompose.v2.NodeService/SendSessionInput"
     assert payload == {"sessionId": "sess-1", "kind": "user", "text": "hello"}
+    assert out == {"ack": True}
+
+
+@pytest.mark.asyncio
+async def test_remote_send_session_input_carries_snapshot(remote_client):
+    """Explicit model/mode/llm snapshot fields are forwarded to the node."""
+    client, sess = remote_client
+    sess.queue(200, {"ack": True})
+
+    out = await client.send_session_input(
+        "sess-1",
+        "human_message",
+        "continue",
+        model="gpt-5",
+        mode="workspace-write",
+        llm={"endpoint": "https://gw.example.com/v1", "apiKey": "sk-snap", "model": "gpt-5"},
+    )
+
+    url, payload, _ = sess.calls[0]
+    assert url == "http://control.local/agentcompose.v2.NodeService/SendSessionInput"
+    assert payload["sessionId"] == "sess-1"
+    assert payload["kind"] == "human_message"
+    assert payload["text"] == "continue"
+    assert payload["model"] == "gpt-5"
+    assert payload["mode"] == "workspace-write"
+    assert payload["llm"] == {"endpoint": "https://gw.example.com/v1", "apiKey": "sk-snap", "model": "gpt-5"}
     assert out == {"ack": True}
 
 
@@ -212,9 +266,9 @@ async def test_remote_control_methods_use_unary_json(remote_client):
 @pytest.mark.asyncio
 async def test_remote_host_exec_uses_unary_json(remote_client):
     client, sess = remote_client
-    sess.queue(200, {"success": True, "exitCode": 0, "stdout": "ok"})
+    sess.queue(200, {"success": True, "stdout": "ok"})
     result = await client.host_exec("n1", "ls", cwd="/tmp", timeout_ms=1000)
-    assert result["success"] is True
+    assert result == {"success": True, "stdout": "ok"}
     assert sess.calls[-1][0].endswith("/HostExec")
     assert sess.calls[-1][1] == {
         "nodeId": "n1", "command": "ls", "cwd": "/tmp",

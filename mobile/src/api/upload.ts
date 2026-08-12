@@ -11,7 +11,7 @@ import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
 import { Platform } from 'react-native';
-import { request } from './client';
+import { authHeaders, getBaseUrl, request } from './client';
 
 export const MAX_ATTACHMENTS = 3;
 export const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2MB（与 Web MAX_UPLOAD_FILE_SIZE 一致）
@@ -224,6 +224,32 @@ export async function uploadFileWithPresignedUrl(file: PickedFile): Promise<Uplo
 export async function uploadImage(img: PickedImage): Promise<UploadedAttachment> {
   const { uri, name } = await ensureUnderLimit(img);
   return uploadFileWithPresignedUrl({ uri, name, mimeType: 'image/jpeg' });
+}
+
+/** Canonical Task attachment upload: compress locally, then write the bytes
+ * directly into the task-owned workspace through the authenticated Task route.
+ * The returned workspace:// URL is only meaningful inside that Task runtime. */
+export async function uploadTaskImage(taskId: string, img: PickedImage): Promise<UploadedAttachment> {
+  const { uri, name } = await ensureUnderLimit(img);
+  const body = await readLocalArrayBuffer(uri);
+  const response = await fetch(
+    `${getBaseUrl()}/api/v1/users/tasks/${encodeURIComponent(taskId)}/attachments?filename=${encodeURIComponent(name)}`,
+    {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { ...authHeaders(), 'Content-Type': 'image/jpeg' },
+      body,
+    },
+  );
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    let detail = text || `HTTP ${response.status}`;
+    try { detail = (JSON.parse(text) as { detail?: string }).detail || detail; } catch { /* keep text */ }
+    throw new Error(`附件上传失败：${detail}`);
+  }
+  const result = await response.json() as { url?: string; filename?: string };
+  if (!result.url) throw new Error('附件上传失败：响应缺少 workspace URL');
+  return { url: result.url, filename: result.filename || name };
 }
 
 async function downloadToCache(url: string): Promise<string> {

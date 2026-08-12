@@ -63,6 +63,15 @@ class ClickHousePayloadClient:
         self.username = username
         self.password = password
         self._client = None
+        # clickhouse-connect 的同步 Client 带 session，同一个实例不允许并发查询。
+        # 本 facade 会被多个 FastAPI 请求同时 await；所有 to_thread 调用必须按 client
+        # 实例串行化，否则会抛 "Attempt to execute concurrent queries within the same session"。
+        self._operation_lock = asyncio.Lock()
+
+    async def _call(self, func, /, *args, **kwargs):
+        """在线程池中串行调用当前 clickhouse-connect 客户端。"""
+        async with self._operation_lock:
+            return await asyncio.to_thread(func, *args, **kwargs)
 
     async def connect(self) -> None:
         if not self.addr:
@@ -107,7 +116,7 @@ class ClickHousePayloadClient:
                     json.dumps(event.payload, ensure_ascii=False, separators=(",", ":")),
                 ]
             )
-        await asyncio.to_thread(
+        await self._call(
             self._client.insert,
             "request_log_payloads",
             rows,
@@ -142,9 +151,42 @@ class ClickHousePayloadClient:
         ENGINE = MergeTree
         PARTITION BY toYYYYMM(created_at)
         ORDER BY (request_id, attempt_key, version)
-        TTL created_at + INTERVAL {ttl_days} DAY
+        TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY
         """
-        await asyncio.to_thread(self._client.command, query)
+        await self._call(self._client.command, query)
+        try:
+            await self._call(
+                self._client.command,
+                f"ALTER TABLE request_log_payloads MODIFY TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY",
+            )
+        except Exception:
+            logger.warning("[clickhouse] request_log_payloads TTL update skipped (existing table may keep prior TTL)")
+
+    async def fetch_request_payloads(self, attempt_keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Load and merge started/finalized payload snapshots by attempt key."""
+        keys = [str(key) for key in dict.fromkeys(attempt_keys) if key]
+        if not keys:
+            return {}
+        rows = await self.query(
+            """
+            SELECT attempt_key, version, event_kind, payload_json
+            FROM request_log_payloads
+            WHERE attempt_key IN {attempt_keys:Array(String)}
+            ORDER BY attempt_key, version ASC, event_kind ASC
+            """,
+            {"attempt_keys": keys},
+        )
+        merged: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = str(row["attempt_key"])
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, ValueError):
+                logger.warning("invalid request payload JSON for attempt_key={}", key)
+                continue
+            if isinstance(payload, dict):
+                merged.setdefault(key, {}).update(payload)
+        return merged
 
     # ── Agent / 聊天对话存储 ──────────────────────────────────────────
     # agent_conversations / agent_messages 用 ReplacingMergeTree + 版本列：
@@ -192,6 +234,7 @@ class ClickHousePayloadClient:
             status String,
             error Nullable(String),
             media String,
+            model String DEFAULT '',
             created_at DateTime64(3),
             version UInt64
         )
@@ -199,14 +242,16 @@ class ClickHousePayloadClient:
         ORDER BY (conversation_id, id)
         TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY
         """
-        await asyncio.to_thread(self._client.command, conv)
-        await asyncio.to_thread(self._client.command, msgs)
+        await self._call(self._client.command, conv)
+        await self._call(self._client.command, msgs)
+        # 幂等 ALTER 覆盖已存在的表（CREATE IF NOT EXISTS 不加列）
+        await self._call(self._client.command, "ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS model String DEFAULT ''")
 
     async def insert_conversation_row(self, row: list) -> None:
         """单行追加 agent_conversations（列顺序见 column_names）。"""
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
-        await asyncio.to_thread(
+        await self._call(
             self._client.insert,
             "agent_conversations",
             [row],
@@ -221,14 +266,14 @@ class ClickHousePayloadClient:
         """单行追加 agent_messages（列顺序见 column_names）。"""
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
-        await asyncio.to_thread(
+        await self._call(
             self._client.insert,
             "agent_messages",
             [row],
             column_names=[
                 "id", "conversation_id", "role", "content", "tool_calls",
                 "tool_results", "turn_number", "status", "error", "media",
-                "created_at", "version",
+                "model", "created_at", "version",
             ],
         )
 
@@ -237,17 +282,17 @@ class ClickHousePayloadClient:
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
         if parameters:
-            return await asyncio.to_thread(self._client.command, query, parameters)
-        return await asyncio.to_thread(self._client.command, query)
+            return await self._call(self._client.command, query, parameters)
+        return await self._call(self._client.command, query)
 
     async def query(self, query: str, parameters: dict | None = None) -> list[dict]:
         """执行 SELECT，返回 dict 行列表。"""
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
         if parameters:
-            rows = await asyncio.to_thread(self._client.query, query, parameters)
+            rows = await self._call(self._client.query, query, parameters)
         else:
-            rows = await asyncio.to_thread(self._client.query, query)
+            rows = await self._call(self._client.query, query)
         cols = rows.column_names
         out = []
         for r in rows.result_rows:

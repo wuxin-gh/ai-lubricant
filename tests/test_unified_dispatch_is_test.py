@@ -64,9 +64,10 @@ class _StubAccountClient:
         return None
 
 
-def _channel_stub(enabled):
+def _channel_stub(enabled, tags=()):
     ch = type("Ch", (), {})()
     ch.enabled = enabled
+    ch.tags = frozenset(tags)
     # 空协议候选 → _collect_candidates 回退到 [None]（走 provider 默认协议）
     ch.get_chat_protocol_candidates = lambda model, protocol: []
     return ch
@@ -76,7 +77,7 @@ def _patch_pool(monkeypatch, clients, *, channel=None, provider="p1"):
     """装一个最小 pool + 必要的类方法桩，让 _collect_candidates 能跑完。"""
     pool = type("Pool", (), {})()
     pool.clients = clients
-    pool.channel = channel
+    pool.channel = channel or _channel_stub(True)
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {provider: pool})
     # 渠道=内存对象后走 iter_model_candidates 内存扫描（不再有全局 _model_routes）。
     routes = {"m1": [{"provider": provider, "upstream_model_id": "m1"}]}
@@ -93,7 +94,7 @@ def _patch_pool(monkeypatch, clients, *, channel=None, provider="p1"):
     monkeypatch.setattr(ModelClientPool, "_provider_supports_operation", classmethod(lambda cls, provider, name, op: True))
 
 
-def _candidates(*, key_whitelist=None, key_blacklist=None, **kwargs):
+def _candidates(*, key_whitelist=None, key_blacklist=None, group_whitelist=None, group_blacklist=None, **kwargs):
     """跑一次 _collect_candidates，返回 (用户名列表, skip_reasons)。
 
     位置参数按 _collect_candidates 契约固定：model_id, candidate_models,
@@ -101,7 +102,7 @@ def _candidates(*, key_whitelist=None, key_blacklist=None, **kwargs):
     key_whitelist, key_blacklist（route 及其后一律走关键字）。
     """
     candidates, _, skip = asyncio.run(ModelClientPool._collect_candidates(
-        "m1", ["m1"], [], [], None, set(), set(),
+        "m1", ["m1"], [], [], None, group_whitelist or set(), group_blacklist or set(),
         key_whitelist or set(), key_blacklist or set(), **kwargs
     ))
     return [c["account_client"].username for c in candidates], skip
@@ -174,29 +175,63 @@ def test_is_test_bypasses_channel_disabled(monkeypatch):
     assert "provider_disabled" not in skip
 
 
-def test_provider_whitelist_filters_provider(monkeypatch):
-    """显式 provider_whitelist 不命中时，候选被过滤。"""
+def test_provider_tag_whitelist_filters_provider(monkeypatch):
+    """正常请求的 provider_whitelist 按渠道标签匹配。"""
     a1 = _StubAccountClient("u1", provider_name="p1")
-    _patch_pool(monkeypatch, [a1], provider="p1")
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable"}))
     names, skip = _candidates(key_whitelist={"other"})
     assert names == []
     assert skip.get("api_key_provider_filtered") == 1
 
 
-def test_provider_blacklist_filters_provider(monkeypatch):
-    """显式 provider_blacklist 命中时，候选被过滤。"""
+def test_provider_tag_blacklist_filters_provider(monkeypatch):
+    """正常请求命中任意黑名单标签即排除。"""
     a1 = _StubAccountClient("u1", provider_name="p1")
-    _patch_pool(monkeypatch, [a1], provider="p1")
-    names, skip = _candidates(key_blacklist={"p1"})
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable", "costly"}))
+    names, skip = _candidates(key_blacklist={"costly"})
     assert names == []
     assert skip.get("api_key_provider_filtered") == 1
 
 
-def test_provider_whitelist_match_passes(monkeypatch):
-    """显式 provider_whitelist 命中时，候选通过（无回退、不查 api_key）。"""
+def test_provider_tag_whitelist_any_match_passes(monkeypatch):
+    """白名单多个标签采用 OR，任意命中即可通过。"""
     a1 = _StubAccountClient("u1", provider_name="p1")
-    _patch_pool(monkeypatch, [a1], provider="p1")
-    names, skip = _candidates(key_whitelist={"p1"})
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable"}))
+    names, skip = _candidates(key_whitelist={"other", "stable"})
+    assert names == ["u1"]
+    assert "api_key_provider_filtered" not in skip
+
+
+def test_provider_tag_blacklist_wins_over_whitelist(monkeypatch):
+    a1 = _StubAccountClient("u1", provider_name="p1")
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable", "costly"}))
+    names, skip = _candidates(key_whitelist={"stable"}, key_blacklist={"costly"})
+    assert names == []
+    assert skip.get("api_key_provider_filtered") == 1
+
+
+def test_provider_tag_whitelist_excludes_untagged_channel(monkeypatch):
+    a1 = _StubAccountClient("u1", provider_name="p1")
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True))
+    names, _ = _candidates(key_whitelist={"stable"})
+    assert names == []
+
+
+def test_api_key_and_model_group_tag_filters_are_both_required(monkeypatch):
+    a1 = _StubAccountClient("u1", provider_name="p1")
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable", "cn"}))
+    names, _ = _candidates(key_whitelist={"stable"}, group_whitelist={"cn"})
+    assert names == ["u1"]
+    names, skip = _candidates(key_whitelist={"stable"}, group_whitelist={"overseas"})
+    assert names == []
+    assert skip.get("group_provider_filtered") == 1
+
+
+def test_test_mode_provider_whitelist_remains_exact_name(monkeypatch):
+    """渠道测试的显式名单仍按 provider name，不解释成标签。"""
+    a1 = _StubAccountClient("u1", provider_name="p1")
+    _patch_pool(monkeypatch, [a1], provider="p1", channel=_channel_stub(True, {"stable"}))
+    names, skip = _candidates(key_whitelist={"p1"}, is_test=True)
     assert names == ["u1"]
     assert "api_key_provider_filtered" not in skip
 

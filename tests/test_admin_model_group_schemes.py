@@ -1,8 +1,8 @@
 """管理端多套方案（schemes）校验：_validate_model_groups / _validate_model_group_schemes。
 
 方案身份是 id（不是 name）：id 必填、组内唯一——重复拒绝；name 只是展示标签，允许为空、
-允许重复、允许改名。每套方案 models 至少一个、白/黑名单按 provider 存在性清洗；active_scheme
-若给出须命中某方案 id。
+允许重复、允许改名。每套方案 models 至少一个；白/黑名单只做标签名格式规范化（不按渠道存在性
+丢弃，标签是运行时筛选维度）；active_scheme 若给出须命中某方案 id。
 """
 import asyncio
 import sys
@@ -20,7 +20,7 @@ from rate_limiter import ModelClientPool
 @pytest.fixture(autouse=True)
 def _stub_providers(monkeypatch):
     async def get_providers(cls=None):
-        return {"chan-a": {}, "chan-b": {}}
+        return {"chan-a": {"tags": ["stable", "cn"]}, "chan-b": {"tags": ["cheap"]}}
 
     monkeypatch.setattr(admin.config.Config, "get_providers", classmethod(lambda cls: get_providers()))
     monkeypatch.setattr(ModelClientPool, "get_provider_names", classmethod(lambda cls: ["chan-a", "chan-b"]))
@@ -30,22 +30,23 @@ def _validate(groups):
     asyncio.run(admin._validate_model_groups(groups))
 
 
-def test_valid_schemes_pass_and_prune_unknown_providers():
+def test_valid_schemes_pass_and_keep_unknown_tags():
     groups = {
         "opus": {
             "models": ["m1"],
             "schemes": [
-                {"id": "s1", "name": "高配", "models": ["m1"], "provider_whitelist": ["chan-a", "ghost"]},
-                {"id": "s2", "name": "省配", "models": ["m2"], "provider_blacklist": ["chan-b"]},
+                {"id": "s1", "name": "高配", "models": ["m1"], "provider_whitelist": ["stable", "ghost"]},
+                {"id": "s2", "name": "省配", "models": ["m2"], "provider_blacklist": ["cheap"]},
             ],
             "active_scheme": "s1",
         }
     }
     _validate(groups)
     schemes = groups["opus"]["schemes"]
-    # 未知 provider 被清洗掉
-    assert schemes[0]["provider_whitelist"] == ["chan-a"]
-    assert schemes[1]["provider_blacklist"] == ["chan-b"]
+    # 标签是运行时筛选维度：当下没有渠道挂 "ghost" 也要原样保留，
+    # 供后续给渠道打上同义标签后在选路时命中，无需重存组。
+    assert schemes[0]["provider_whitelist"] == ["stable", "ghost"]
+    assert schemes[1]["provider_blacklist"] == ["cheap"]
     assert groups["opus"]["active_scheme"] == "s1"
 
 

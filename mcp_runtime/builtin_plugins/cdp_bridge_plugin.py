@@ -97,7 +97,27 @@ def _driver_config(resources: dict | None, auth_enabled: bool, allowed_tokens) -
     return {"clients": clients}
 
 
-async def _resolve_cdp_client_id(token: str, driver) -> str:
+async def _principal_scope_for_token(token: str) -> dict | None:
+    import builtin_tool_store
+    import mcp_plugin_store
+
+    resolved = await builtin_tool_store.resolve_token(token)
+    if not resolved:
+        return None
+    principal_id: int | None = None
+    if resolved.get("kind") == "principal":
+        principal_id = int((resolved.get("target") or {}).get("id"))
+    elif resolved.get("kind") == "identity":
+        meta = resolved.get("token") or {}
+        target_id = meta.get("target_id")
+        if meta.get("target_type") == "agent" and target_id and str(target_id).isdigit():
+            principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
+    if principal_id is None:
+        return None
+    return await mcp_plugin_store.get_mcp_principal_grant_scope(principal_id, "cdp-bridge")
+
+
+async def _resolve_cdp_client_id(token: str, driver, requested_client_id: Any = None) -> str:
     """把每请求 token 解析成要驱动的 CDP 客户端 client_id（会话池隔离键）。
 
     支持两类 token（见 [[project-external-mcp-token-instance-binding]]）：
@@ -116,7 +136,26 @@ async def _resolve_cdp_client_id(token: str, driver) -> str:
     # 不是 CDP 连接 token：尝试当外部 MCP 访问 token 解析其绑定的客户端。
     try:
         import builtin_tool_store
+
+        scope = await _principal_scope_for_token(token)
+        if scope is not None:
+            allowed = {str(value) for value in (scope.get("child_ids") or [])}
+            requested = str(requested_client_id or "").strip()
+            if requested:
+                if requested not in allowed:
+                    raise ValueError(f"CDP client {requested} is not authorized for this MCP principal")
+                return requested
+            if len(allowed) == 1:
+                return next(iter(allowed))
+            if not allowed:
+                raise ValueError("MCP principal is not authorized to operate any CDP client")
+            raise ValueError(
+                "Multiple CDP clients are authorized; specify client_id. Available client_id: "
+                + ", ".join(sorted(allowed))
+            )
         client_id = await builtin_tool_store.resolve_external_cdp_client(token)
+    except ValueError:
+        raise
     except Exception:
         client_id = None
     if client_id is None:
@@ -145,7 +184,7 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     async def handler(args: dict, ctx: PluginContext) -> Any:
         token = current_request_token.get("")
         driver = cdp_server.driver
-        client_id = await _resolve_cdp_client_id(token, driver)
+        client_id = await _resolve_cdp_client_id(token, driver, (args or {}).get("client_id"))
         tok = cdp_current_token.set(str(client_id))
         try:
             result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
@@ -311,6 +350,11 @@ def register(reg: PluginRegistrar) -> None:
     )
 
     for name, fn_key, description, params in _TOOLS:
+        props = params.setdefault("properties", {})
+        props["client_id"] = {
+            "type": "string",
+            "description": "Browser client ID. Required when this MCP principal can access multiple clients.",
+        }
         reg.tool(name=name, description=description, params=params)(_wrap(tools[fn_key]))
     reg.view(name="sessions", description="Runtime browser session snapshot")(_sessions_view)
 

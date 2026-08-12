@@ -21,6 +21,10 @@ MODEL_MODULES = [
     "monkeycode_compat.models_skill",
     "monkeycode_compat.models_notify",
     "monkeycode_compat.models_team_admin",
+    "monkeycode_compat.models_resources",
+    "monkeycode_compat.models_webhook",
+    "monkeycode_compat.models_webhook_event",
+    "monkeycode_compat.models_review",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
@@ -61,6 +65,7 @@ async def init_database() -> None:
     # time. Patch any such additive columns idempotently.
     await _ensure_additive_columns()
     await _migrate_project_issue_workflow()
+    await _migrate_task_bootstrap()
     logger.debug("[monkeycode-compat] tortoise schemas ready")
 
 
@@ -162,6 +167,36 @@ async def _migrate_project_issue_workflow() -> None:
         """
     )
     logger.debug("[monkeycode-compat] project issue workflow migration ready")
+
+
+async def _migrate_task_bootstrap() -> None:
+    """Normalize additive Task bootstrap fields and enforce thread uniqueness.
+
+    ``_ensure_additive_columns`` intentionally adds fields nullable on populated
+    tables. The gateway treats NULL booleans as false during rollout; this step
+    materializes the defaults and adds the partial unique index that makes a
+    provider-native thread belong to exactly one canonical Task.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'mc_tasks'"
+    )
+    columns = {row["column_name"] for row in rows}
+    required = {"provider_thread_id", "first_request_seen", "bootstrap_consumed"}
+    if not required.issubset(columns):
+        return
+    await conn.execute_script(
+        """
+        UPDATE mc_tasks SET first_request_seen = false WHERE first_request_seen IS NULL;
+        UPDATE mc_tasks SET bootstrap_consumed = false WHERE bootstrap_consumed IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_mc_tasks_provider_thread
+            ON mc_tasks(provider_thread_id)
+            WHERE provider_thread_id IS NOT NULL;
+        """
+    )
+    logger.debug("[monkeycode-compat] task bootstrap migration ready")
 
 
 async def close_database() -> None:

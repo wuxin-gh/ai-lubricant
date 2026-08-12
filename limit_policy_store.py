@@ -1,6 +1,7 @@
 """Provider limit policy helpers."""
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -140,11 +141,13 @@ def seconds_until_month_end() -> int:
 
 
 # 冻结条件类型
-FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type")
+FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type", "body")
 # 比较运算符
 #   in       "包括"：value 为逗号分隔的多值列表，actual 命中其中任意一个即为真（默认运算符，状态码可填 501,502 等）
-FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists")
+#   contains "包含"：actual 字符串包含 expected 子串（用于 error.message 文本匹配）
+FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists", "contains")
 # 冻结方式：
+#   no_freeze             不冻结（命中规则后跳过冻结）
 #   account_daily          账号当天不可用（到当天结束）
 #   account_model_daily    账号对应模型当天不可用（到当天结束）
 #   account_permanent      账号永久不可用（需人工解冻）
@@ -155,6 +158,7 @@ FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists")
 #   channel_fixed          渠道固定时长：冻结渠道内所有账号（freeze_seconds 秒）
 #   channel_model_fixed    渠道-模型固定时长：冻结渠道内所有账号对应模型（不冻结账号本身，freeze_seconds 秒）
 FREEZE_MODES = (
+    "no_freeze",
     "account_daily",
     "account_model_daily",
     "account_permanent",
@@ -206,6 +210,9 @@ def _compare(actual, operator: str, expected) -> bool:
         return actual is not None
     if actual is None:
         return False
+
+    if op == "contains":
+        return str(expected or "") in str(actual)
 
     if op == "in":
         actual_num = _to_number(actual)
@@ -261,8 +268,9 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
         return None
 
     key = str(rule.get("key") or "").strip()
-    # status_code / error_type 条件不需要 key（默认比较状态码/错误码本身）；headers 条件必须有 key。
-    if condition == "headers" and not key:
+    # status_code / error_type 条件不需要 key（默认比较状态码/错误码本身）；
+    # headers / body 条件必须有 key（headers 是响应头名，body 是响应体点分路径如 error.code）。
+    if condition in ("headers", "body") and not key:
         return None
     if condition in ("status_code", "exception", "error_type"):
         key = ""
@@ -293,6 +301,8 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
         value = ""
 
     freeze_seconds = _int_value(rule.get("freeze_seconds"), 0)
+    if freeze_mode == "no_freeze":
+        freeze_seconds = 0
     if freeze_mode in ("fixed_duration", "account_model_fixed", "channel_fixed", "channel_model_fixed") and freeze_seconds <= 0:
         return None
     if freeze_seconds < 0:
@@ -345,8 +355,8 @@ def validate_freeze_policy(policy: dict | None) -> dict:
             operator = str(rule.get("operator") or "").strip()
             if operator not in FREEZE_OPERATORS:
                 raise ValueError(f"第 {idx + 1} 条冻结规则 operator 非法")
-            if condition == "headers" and not str(rule.get("key") or "").strip():
-                raise ValueError(f"第 {idx + 1} 条冻结规则 headers 条件必须填写 key")
+            if condition in ("headers", "body") and not str(rule.get("key") or "").strip():
+                raise ValueError(f"第 {idx + 1} 条冻结规则 {condition} 条件必须填写 key")
             if operator != "exists" and (rule.get("value") is None or str(rule.get("value")).strip() == ""):
                 raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
             if operator == "in" and not [p for p in str(rule.get("value") or "").split(",") if p.strip()]:
@@ -365,6 +375,8 @@ def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
       permanent: 是否为人工解冻的永久冻结
     """
     mode = str(freeze_mode or "").strip().lower()
+    if mode == "no_freeze":
+        return {"scope": "account", "seconds": 0, "permanent": False}
     if mode == "account_daily":
         return {"scope": "account", "seconds": seconds_until_today_end(), "permanent": False}
     if mode == "account_model_daily":
@@ -386,6 +398,30 @@ def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
     return {"scope": "account", "seconds": 0, "permanent": False}
 
 
+def _resolve_body_field(body, key: str):
+    """从上游响应体按点分路径取字段值。
+
+    body 支持已解析的 dict 或 JSON 字符串（上游错误响应体文本）；
+    key 为点分路径，如 ``error.code`` / ``error.message`` / ``request_id``。
+    解析失败或路径不存在时返回 None。
+    """
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+    cur = body
+    for part in str(key or "").split("."):
+        part = part.strip()
+        if not part:
+            return None
+        if isinstance(cur, dict):
+            cur = cur.get(part)
+        else:
+            return None
+    return cur
+
+
 def match_freeze_rules(
     policy: dict | None,
     *,
@@ -393,6 +429,7 @@ def match_freeze_rules(
     headers: dict | None = None,
     exception: bool = False,
     error_code: str | None = None,
+    body=None,
 ) -> dict | None:
     """根据响应上下文匹配冻结规则，返回第一条命中的冻结动作。
 
@@ -427,6 +464,10 @@ def match_freeze_rules(
             actual = status_code
         elif condition == "headers":
             actual = header_map.get(rule["key"].strip().lower())
+        elif condition == "body":
+            actual = _resolve_body_field(body, rule["key"])
+            if actual is None and operator != "exists":
+                continue
         elif condition == "error_type":
             if not error_code:
                 continue

@@ -121,7 +121,7 @@ def test_auto_refresh_classification_on_classes():
         cls = getattr(importlib.import_module(mod_name), cls_name)
         assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is True, f"{dotted} 应标记为可自动刷新"
 
-    # 人工凭据渠道：jiekou / xiaomi / puter / qoder / cloudflare / edgeone
+    # 人工凭据渠道：jiekou / xiaomi / puter / cloudflare / edgeone
     for cls in [JiekouProvider, XiaomiProvider]:
         assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is False, f"{cls.__name__} 应为人工凭据"
 

@@ -1,5 +1,6 @@
 """PostgreSQL 后端：配置、请求日志和看板数据。"""
 import asyncio
+import hashlib
 import json
 import secrets
 import os
@@ -13,6 +14,7 @@ from bootstrap_config import get_postgres_config, get_postgres_pool_limits
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
+EDITOR_PROVIDERS = {"claude", "codex", "opencode"}
 
 
 def get_db_config() -> dict:
@@ -61,6 +63,8 @@ class PostgresClient:
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
+        await cls.migrate_provider_filters_to_tags()
+        await cls.migrate_model_metadata_into_model_groups()
         await cls.migrate_limit_policies_from_provider_configs()
         await cls.migrate_freeze_policy_data()
         logger.info("postgres 连接成功")
@@ -87,6 +91,12 @@ class PostgresClient:
                     key TEXT PRIMARY KEY,
                     data JSONB NOT NULL,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    migration_key TEXT PRIMARY KEY,
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
             await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'token'")
@@ -147,14 +157,7 @@ class PostgresClient:
                     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                     client_type TEXT,
                     session_id TEXT,
-                    request_body JSONB,
-                    router_request_body JSONB,
-                    router_response_body JSONB,
-                    response_body JSONB,
-                    request_headers JSONB,
-                    router_request_headers JSONB,
                     router_request_path TEXT,
-                    response_headers JSONB,
                     upstream_status TEXT,
                     error TEXT,
                     payload_truncated BOOLEAN NOT NULL DEFAULT false,
@@ -164,15 +167,14 @@ class PostgresClient:
                     account_reserve_ms INTEGER NOT NULL DEFAULT 0,
                     routing_redis_degraded BOOLEAN NOT NULL DEFAULT false,
                     routing_detail JSONB,
-                    proxy_info JSONB
+                    proxy_info JSONB,
+                    channel_retry_attempts JSONB NOT NULL DEFAULT '[]'::jsonb
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cache_creation_tokens INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS reasoning_tokens INTEGER NOT NULL DEFAULT 0")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS request_headers JSONB")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS payload_truncated BOOLEAN NOT NULL DEFAULT false")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS route_duration_ms INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS candidate_collect_ms INTEGER NOT NULL DEFAULT 0")
@@ -181,11 +183,9 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS routing_redis_degraded BOOLEAN NOT NULL DEFAULT false")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS routing_detail JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS proxy_info JSONB")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS channel_retry_attempts JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_path TEXT")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS response_headers JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_status TEXT")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_request_body JSONB")
-            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS router_response_body JSONB")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS actual_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS upstream_returned_model TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS attempt_key TEXT")
@@ -194,6 +194,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS session_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS editor_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS editor_session_id TEXT")
+            await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS task_id TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS api_key_version INTEGER")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS api_key_name_snapshot TEXT")
             await conn.execute("ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS api_key_id INTEGER")
@@ -227,6 +228,7 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_api_key ON request_logs(api_key)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_editor ON request_logs(editor_id) WHERE editor_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_editor_session ON request_logs(editor_session_id) WHERE editor_session_id IS NOT NULL")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_task ON request_logs(task_id) WHERE task_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_success ON request_logs(success)")
             await conn.execute("""
@@ -331,6 +333,8 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key)")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS editor_provider_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS editor_provider_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS thinking_config JSONB NOT NULL DEFAULT '{}'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
@@ -375,6 +379,10 @@ class PostgresClient:
             await conn.execute("DROP INDEX IF EXISTS uq_editors_active_project")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editors_project_status ON editors(project_id, status) WHERE project_id IS NOT NULL")
             await conn.execute("ALTER TABLE editors ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE editors ADD COLUMN IF NOT EXISTS branch_mode TEXT NOT NULL DEFAULT 'default'")
+            # Existing editors used a non-empty branch as an explicit checkout.
+            # Preserve that behavior while empty branches continue to follow HEAD.
+            await conn.execute("UPDATE editors SET branch_mode='existing' WHERE branch IS NOT NULL AND btrim(branch) <> '' AND branch_mode='default'")
             # 项目提示词：管理端维护一份提示词库，编辑器绑定 prompt_id，切换后写入工作目录
             # 的 CLAUDE.md / AGENTS.md。空/NULL 表示不注入。
             await conn.execute("ALTER TABLE editors ADD COLUMN IF NOT EXISTS prompt_id TEXT")
@@ -391,6 +399,10 @@ class PostgresClient:
                 )
             """)
             await conn.execute("ALTER TABLE project_prompts ADD COLUMN IF NOT EXISTS owner_user_id TEXT")
+            # 市场提示词落地后保留稳定来源与版本，资源引用表以此解析本地实体。
+            await conn.execute("ALTER TABLE project_prompts ADD COLUMN IF NOT EXISTS market_id TEXT")
+            await conn.execute("ALTER TABLE project_prompts ADD COLUMN IF NOT EXISTS market_version TEXT NOT NULL DEFAULT ''")
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_project_prompts_market ON project_prompts(market_id) WHERE market_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_project_prompts_enabled ON project_prompts(enabled)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_project_prompts_owner ON project_prompts(owner_user_id) WHERE owner_user_id IS NOT NULL")
             await conn.execute("""
@@ -418,6 +430,20 @@ class PostgresClient:
             await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS api_key_id INTEGER REFERENCES api_keys(id) ON DELETE SET NULL")
             # 一个 session 携带一组可用模型；model 列仍是"当前激活模型"。
             await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS models_json JSONB NOT NULL DEFAULT '[]'::jsonb")
+            # 普通创建任务的意图快照；沿用 issue workflow 的 role/sub_type 语义。
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS task_name TEXT")
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS task_type TEXT")
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS task_role TEXT")
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS sub_type TEXT")
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS issue_id UUID")
+            # Provider-native permission/approval mode for this session (codex
+            # read-only/workspace-write/…, claude default/plan/acceptEdits/…).
+            # Empty = the provider's own default. Applied per turn, never a restart.
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS mode TEXT")
+            # Session-scoped MCP overlay (e.g. issue-workflow identity URL). This is
+            # added to the editor's base mcp_config on every runtime resync so
+            # editor-level hot updates do not wipe per-task authorization.
+            await conn.execute("ALTER TABLE editor_sessions ADD COLUMN IF NOT EXISTS mcp_overlay_json JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editor_sessions_api_key ON editor_sessions(api_key_id) WHERE api_key_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editor_sessions_editor ON editor_sessions(editor_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editor_sessions_status ON editor_sessions(status)")
@@ -439,6 +465,24 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_created_at ON operation_logs(created_at DESC)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_action ON operation_logs(action)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_operation_logs_target ON operation_logs(target_type, target_name)")
+            # 账号授权任务（device_code 型需轮询，callback 型不需）。两类同表，靠 task_type 区分。
+            # 明细 data 存全量 JSONB；expires_at 提为列供扫描器按时间过滤 + 过期清扫。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS account_auth_states (
+                    state TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    task_type TEXT,
+                    status TEXT,
+                    next_poll_at DOUBLE PRECISION,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    data JSONB NOT NULL DEFAULT '{}'::jsonb
+                )
+            """)
+            # 扫描器每秒查 pending device_code 且未过期；用复合索引一步定位。
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_account_auth_states_scan ON account_auth_states(task_type, status, expires_at)")
+            # 每轮扫完按 expires_at 清扫过期行（含 callback 型）。
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_account_auth_states_expires ON account_auth_states(expires_at)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_metadata (
                     model_id TEXT PRIMARY KEY,
@@ -484,23 +528,19 @@ class PostgresClient:
                     provider TEXT NOT NULL,
                     upstream_model_id TEXT NOT NULL,
                     model_id TEXT NOT NULL,
-                    max_tokens INTEGER,
                     account_tpm INTEGER,
-                    thinking_mode TEXT,
-                    thinking_max_tokens INTEGER,
                     extra_config JSONB NOT NULL DEFAULT '{}'::jsonb,
                     PRIMARY KEY (provider, upstream_model_id)
                 )
             """)
-            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS max_tokens INTEGER")
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS account_tpm INTEGER")
-            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS thinking_mode TEXT")
-            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS thinking_max_tokens INTEGER")
-            await conn.execute("ALTER TABLE provider_models ALTER COLUMN max_tokens DROP NOT NULL")
             await conn.execute("ALTER TABLE provider_models ALTER COLUMN account_tpm DROP NOT NULL")
-            await conn.execute("ALTER TABLE provider_models ALTER COLUMN thinking_mode DROP NOT NULL")
-            await conn.execute("ALTER TABLE provider_models ALTER COLUMN thinking_max_tokens DROP NOT NULL")
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS extra_config JSONB NOT NULL DEFAULT '{}'::jsonb")
+            # 旧版渠道模型表上的 max_tokens / thinking_mode / thinking_max_tokens 字段已废弃：
+            # 能力下沉到 extra_config（通用覆盖出站请求），不再用专用列。删除遗留列。
+            await conn.execute("ALTER TABLE provider_models DROP COLUMN IF EXISTS max_tokens")
+            await conn.execute("ALTER TABLE provider_models DROP COLUMN IF EXISTS thinking_mode")
+            await conn.execute("ALTER TABLE provider_models DROP COLUMN IF EXISTS thinking_max_tokens")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_models_model_id ON provider_models(model_id)")
 
             # 专线（model_routes）已收敛到自定义模型 + API Key，整表废弃。
@@ -508,6 +548,7 @@ class PostgresClient:
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_groups (
                     name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT 'custom',
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     remark TEXT NOT NULL DEFAULT '',
                     models JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -518,6 +559,7 @@ class PostgresClient:
                     backup_group TEXT NOT NULL DEFAULT '',
                     response_model TEXT NOT NULL DEFAULT '',
                     metadata_model TEXT NOT NULL DEFAULT '',
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
                     schemes JSONB NOT NULL DEFAULT '[]'::jsonb,
                     active_scheme TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -525,6 +567,7 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_model_groups_enabled ON model_groups(enabled)")
+            await conn.execute("ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'custom'")
             await conn.execute("ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS aliases JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'intelligent'"
@@ -537,6 +580,9 @@ class PostgresClient:
             )
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata_model TEXT NOT NULL DEFAULT ''"
+            )
+            await conn.execute(
+                "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb"
             )
             # 多套方案：每个自定义模型可保存多套 {name, models, provider_whitelist,
             # provider_blacklist}，同一时刻仅 active_scheme 一套生效；激活方案的三字段
@@ -736,6 +782,31 @@ class PostgresClient:
                   AND se.request_id <> ''
             """)
 
+    @staticmethod
+    async def _migrate_mcp_user_token_hashes(conn) -> None:
+        """Hash legacy MCP principal tokens without requiring pgcrypto."""
+        async with conn.transaction():
+            rows = await conn.fetch("""
+                SELECT id, token
+                FROM mcp_users
+                WHERE token_hash IS NULL AND token IS NOT NULL AND token <> ''
+            """)
+            if rows:
+                await conn.executemany(
+                    "UPDATE mcp_users SET token_hash=$1, token_hint=$2 WHERE id=$3",
+                    [
+                        (
+                            hashlib.sha256(row["token"].encode("utf-8")).hexdigest(),
+                            f"{row['token'][:8]}...{row['token'][-4:]}",
+                            row["id"],
+                        )
+                        for row in rows
+                    ],
+                )
+            await conn.execute(
+                "INSERT INTO _mcp_migration_flags(key) VALUES('mcp_users_token_hashed') ON CONFLICT DO NOTHING"
+            )
+
     @classmethod
     async def create_multi_agent_tables(cls):
         """Create multi-agent tables and migrate existing data for agent isolation."""
@@ -817,6 +888,9 @@ class PostgresClient:
             # 向后兼容：旧库可能没有 template/source/归属列，用 ALTER TABLE 兜底
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS template BOOLEAN DEFAULT FALSE")
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS source VARCHAR(50)")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS market_id TEXT")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS market_version TEXT NOT NULL DEFAULT ''")
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_services_market ON mcp_services(market_id) WHERE market_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_category ON mcp_services(category)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_template ON mcp_services(template)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_source ON mcp_services(source)")
@@ -834,6 +908,56 @@ class PostgresClient:
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_restarts INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_last_ping TIMESTAMPTZ")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_kind ON mcp_services(kind)")
+
+            # ── 部署形态与安装编排（Phase 2）──
+            # deploy_scope 是「这个 MCP 的进程在哪里跑、谁能连它」，由 transport 客观推导，
+            # 不让用户选（stdio 放服务端会操作错机器；remote 放会话是重复连同一端点）：
+            #   server      = 全局远程（remote_mcp）。服务端接一次，agent + 所有编辑器共用。
+            #   session     = 会话内 stdio。编辑器 CLI 自己在节点上拉起，仅该会话可见。
+            #                 这类「安装」不是安装，只是让使用者的 MCP 选项里多一个可选项。
+            #   node_hosted = 节点托管 stdio，再经节点隧道代理成 remote，从而全局可用。
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS deploy_scope VARCHAR(20) DEFAULT 'server'")
+            # install_state 是「安装进度」，与 runtime_status（运行态）语义分开，不要混：
+            # created→configuring→starting→testing→ready|error。session 形态不走此流程。
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS install_state VARCHAR(20) DEFAULT 'created'")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS install_error TEXT DEFAULT ''")
+            # install_step：当前步骤的人话描述，前端直接显示（如「需补充环境变量: API_KEY」）
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS install_step VARCHAR(200) DEFAULT ''")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS configured_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS tested_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS ready_at TIMESTAMPTZ")
+            # node_hosted 形态：托管该 stdio 的执行节点 + 节点本机端口（服务端分配，避免冲突）
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS host_node_id VARCHAR(100)")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS host_port INTEGER")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS host_pid INTEGER")
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS host_status VARCHAR(20) DEFAULT ''")  # starting|running|dead
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_deploy_scope ON mcp_services(deploy_scope)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_install_state ON mcp_services(install_state)")
+
+            # 回填既有行：加列时默认值是 'server'，但 stdio 服务的进程本就在节点上由编辑器
+            # CLI 拉起，落在 server 区会让资源页把它显示成「全局服务」并配一个永不推进的
+            # 安装进度条。deploy_scope 是 transport 的客观属性，按 transport 回填一次即可。
+            # host_node_id 非空的是 node_hosted，不要被覆盖回 session。
+            await conn.execute(
+                """
+                UPDATE mcp_services SET deploy_scope='session'
+                 WHERE transport='stdio'
+                   AND COALESCE(host_node_id,'')=''
+                   AND COALESCE(deploy_scope,'server')='server'
+                """
+            )
+            # 同理回填安装态：session 形态没有安装过程，一律 ready；既有可用的 server 行
+            # 停在 'created' 会被就绪门与前端当成「待安装」，也一并标 ready（它们在本次
+            # 变更前就已在跑，安装状态机是新引入的概念，不能追溯判它们没装）。
+            await conn.execute(
+                """
+                UPDATE mcp_services
+                   SET install_state='ready',
+                       install_step=CASE WHEN deploy_scope='session' THEN '随会话在节点启动' ELSE '' END
+                 WHERE COALESCE(install_state,'created')='created'
+                """
+            )
 
             # ── mcp_plugin_versions 表：每次代码/配置变更 = 一个不可变版本 ──
             # custom 类存 Python 源码；sse/stdio 类把连接配置存到 config_json。
@@ -885,6 +1009,39 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_runtime_configs_type ON mcp_runtime_configs(service_id, config_type, id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_runtime_configs_token_hash ON mcp_runtime_configs(token_hash) WHERE token_hash IS NOT NULL")
+
+            # ── resource_mirrors：市场 skill/插件的服务端镜像（Phase 2）──
+            #
+            # 为什么要镜像：节点原本在会话启动时才 git clone 市场 skill（每次 RemoveAll
+            # 后重拉、写 per-session 目录、无共享缓存、强依赖外网）。镜像后，下发给节点的
+            # SkillSpec.url 指向我们服务端的 archive，于是同时拿到：预下载、跨会话共享缓存、
+            # 不依赖外网、可鉴权。节点侧只需加一个 archive 下载分支。
+            #
+            # digest 既是变更检测依据，也是节点侧缓存键（<cache>/{module}/{id}@{digest}/）。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS resource_mirrors (
+                    id BIGSERIAL PRIMARY KEY,
+                    module VARCHAR(20) NOT NULL,          -- skills | plugins
+                    market_id VARCHAR(200) NOT NULL,      -- 市场 item id，如 obra.superpowers
+                    name VARCHAR(200) NOT NULL DEFAULT '',
+                    version VARCHAR(50) NOT NULL DEFAULT '',
+                    source_url TEXT NOT NULL DEFAULT '',  -- 原始来源（git 仓库）
+                    source_ref VARCHAR(100) NOT NULL DEFAULT '',
+                    source_path TEXT NOT NULL DEFAULT '', -- 仓库内子路径（resource.path）
+                    digest VARCHAR(128) NOT NULL DEFAULT '',
+                    archive_path TEXT NOT NULL DEFAULT '',
+                    size_bytes BIGINT NOT NULL DEFAULT 0,
+                    status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending|downloading|ready|error
+                    error TEXT NOT NULL DEFAULT '',
+                    fetch_token VARCHAR(128) NOT NULL DEFAULT '',   -- 节点拉取凭据（走 SkillSpec.token）
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    last_fetched_at TIMESTAMPTZ,
+                    UNIQUE(module, market_id, version)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_mirrors_module ON resource_mirrors(module, status)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_mirrors_token ON resource_mirrors(fetch_token) WHERE fetch_token <> ''")
 
             # ── migration-only legacy tables ──
             # Retained during the observation period solely as idempotent migration
@@ -998,6 +1155,8 @@ class PostgresClient:
                 )
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_users_token ON mcp_users(token)")
+            # principal 明文只在创建/轮换时返回一次；旧 token 列仅作迁移兼容，允许为空。
+            await conn.execute("ALTER TABLE mcp_users ALTER COLUMN token DROP NOT NULL")
             # agents 在 mcp_users 之前建表，故外键在此处补建；DO 块保证重启幂等。
             await conn.execute("""
                 DO $$ BEGIN
@@ -1088,6 +1247,101 @@ class PostgresClient:
             if not _auth_backfilled:
                 await conn.execute("UPDATE mcp_services SET auth_enabled=TRUE WHERE auth_enabled=FALSE")
                 await conn.execute("INSERT INTO _mcp_migration_flags(key) VALUES('auth_default_enabled')")
+
+            # ── MCP principal（mcp_users）token 哈希化与归属 ──
+            # mcp_users 升级为 canonical MCP principal：保留 plaintext token 做过渡，
+            # 运行时以 token_hash 为准；owner_user_id 标识所属平台用户（C 端用户 UUID）。
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS token_hash TEXT")
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS token_hint TEXT")
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS token_status VARCHAR(16) NOT NULL DEFAULT 'active'")
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ")
+            await conn.execute("ALTER TABLE mcp_users ADD COLUMN IF NOT EXISTS owner_user_id TEXT")
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_users_token_hash "
+                "ON mcp_users(token_hash) WHERE token_hash IS NOT NULL"
+            )
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_users_owner ON mcp_users(owner_user_id)")
+            # 旧管理端 principals 仍全局唯一；用户自有 principals 只需在 owner 内唯一。
+            await conn.execute("ALTER TABLE mcp_users DROP CONSTRAINT IF EXISTS mcp_users_name_key")
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_users_legacy_name "
+                "ON mcp_users(name) WHERE owner_user_id IS NULL"
+            )
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_users_owner_name "
+                "ON mcp_users(owner_user_id, name) WHERE owner_user_id IS NOT NULL"
+            )
+
+            # 一次性把存量 plaintext token 转 hash（sha256），token_hint 存前 8 位 + 后 4 位。
+            # 在应用层计算，避免启动迁移依赖 PostgreSQL 可选的 pgcrypto 扩展。
+            # 过渡期 token 列仍保留，运行时 resolve 优先查 hash；flag 保证只跑一次。
+            _principal_hashed = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='mcp_users_token_hashed'"
+            )
+            if not _principal_hashed:
+                await cls._migrate_mcp_user_token_hashes(conn)
+
+            # ── MCP principal 授权（grant）表 ──
+            # 一个 principal（mcp_users）→ 多个资源（service / builtin_instance）。
+            # 每个资源一个 grant；child_mode 显式表达子权限模式（all = 整项，
+            # selected = 仅 children 表里的子项，none = 显式拒绝）。
+            # child_mode 不用空数组隐式「全部」，避免与空选择语义冲突。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_principal_grants (
+                    id BIGSERIAL PRIMARY KEY,
+                    principal_id INTEGER NOT NULL REFERENCES mcp_users(id) ON DELETE CASCADE,
+                    resource_kind VARCHAR(32) NOT NULL,
+                    resource_id BIGINT NOT NULL,
+                    child_mode VARCHAR(12) NOT NULL DEFAULT 'all',
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    CHECK (resource_kind IN ('service', 'builtin_instance')),
+                    CHECK (child_mode IN ('all', 'selected', 'none')),
+                    UNIQUE (principal_id, resource_kind, resource_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_principal_grants_principal ON mcp_principal_grants(principal_id, enabled)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_principal_grants_resource ON mcp_principal_grants(resource_kind, resource_id, enabled)")
+
+            # ── MCP principal 授权子项表 ──
+            # 一个 grant 下的子项选择：CDP 浏览器 / 邮箱账户（将来扩 mail_address / tool_method）。
+            # child_kind 明确类型，child_id 指向 builtin_tool_details.id；tool_method 用 child_name。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_principal_grant_children (
+                    id BIGSERIAL PRIMARY KEY,
+                    grant_id BIGINT NOT NULL REFERENCES mcp_principal_grants(id) ON DELETE CASCADE,
+                    child_kind VARCHAR(32) NOT NULL,
+                    child_id BIGINT NOT NULL DEFAULT 0,
+                    child_name VARCHAR(128),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    CHECK (child_kind IN ('cdp_client', 'mail_account', 'mail_address', 'tool_method')),
+                    UNIQUE (grant_id, child_kind, child_id, child_name)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_grant_children_grant ON mcp_principal_grant_children(grant_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_grant_children_child ON mcp_principal_grant_children(child_kind, child_id)")
+
+            # 旧 mcp_service_users → canonical service grants。只迁服务级授权；CDP/邮箱
+            # 子权限没有可靠旧来源，继续由用户显式配置，避免迁移时意外放大权限。
+            _principal_grants_v1 = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='mcp_principal_grants_v1'"
+            )
+            if not _principal_grants_v1:
+                await conn.execute("""
+                    INSERT INTO mcp_principal_grants(
+                        principal_id, resource_kind, resource_id, child_mode, enabled
+                    )
+                    SELECT su.user_id, 'service', su.service_id, 'all', TRUE
+                    FROM mcp_service_users su
+                    JOIN mcp_users u ON u.id=su.user_id
+                    JOIN mcp_services s ON s.id=su.service_id
+                    WHERE s.name NOT IN ('cdp-bridge', 'mail')
+                    ON CONFLICT(principal_id, resource_kind, resource_id) DO NOTHING
+                """)
+                await conn.execute(
+                    "INSERT INTO _mcp_migration_flags(key) VALUES('mcp_principal_grants_v1') ON CONFLICT DO NOTHING"
+                )
 
             # ── agent_goal_states 表 ──
             await conn.execute("""
@@ -1319,6 +1573,7 @@ class PostgresClient:
             builtin_services = [
                 ('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', '0.1.19', 'Unagi-cq', 'https://github.com/unagi-cq/cdp-bridge'),
                 ('mail', '邮件读取', 'Read configured upstream mailboxes by their primary address or configured forwarding alias.', 'media', '1.0.0', 'model-api', ''),
+                ('marketplace-status', '市场资源管理', 'Manage MCP, plugin, and Skill marketplace manifests: list, get, validate, upsert, import, hide, delete. Must be explicitly enabled per Agent.', 'code', '1.0.0', 'model-api', ''),
             ]
             for name, display_name, description, category, version, author, docs_url in builtin_services:
                 await conn.execute("""
@@ -2179,22 +2434,16 @@ class PostgresClient:
             data.get("request_id") or f"legacy:{attempt_key}", attempt_key, attempt_no, created_at,
             data.get("api_key"), data.get("api_key_name"), data.get("provider_name"), data.get("account_username"),
             data.get("model"), data.get("actual_model"), data.get("upstream_returned_model"), data.get("endpoint"),
-            data.get("editor_id"), data.get("editor_session_id"), data.get("api_key_version"), data.get("api_key_name_snapshot"),
+            data.get("editor_id"), data.get("editor_session_id"), data.get("task_id"),
+            data.get("api_key_version"), data.get("api_key_name_snapshot"),
             data.get("api_key_id"), data.get("api_key_parent_id"),
             bool(data.get("success")), data.get("status"), bool(data.get("stream")), int(data.get("duration_ms") or 0),
             data.get("first_token_ms"), data.get("client_type"), data.get("session_id") or data.get("client_session_id"),
             int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0),
             int(data.get("total_tokens") or 0), int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0),
             int(data.get("reasoning_tokens") or 0),
-            cls._dumps(data.get("request_body")) if data.get("request_body") is not None else None,
-            cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
-            cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
-            cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
-            cls._dumps(data.get("request_headers")) if data.get("request_headers") is not None else None,
-            cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
             cls._clean_text(data.get("router_request_path")),
             cls._dumps(data.get("upstream_status")) if isinstance(data.get("upstream_status"), (dict, list)) else cls._clean_text(data.get("upstream_status")),
-            cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
             cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
             bool(data.get("payload_truncated")),
             int(data.get("route_duration_ms") or 0),
@@ -2203,21 +2452,21 @@ class PostgresClient:
             int(data.get("account_reserve_ms") or 0),
             bool(data.get("routing_redis_degraded")),
             cls._dumps(data.get("routing_detail")) if data.get("routing_detail") is not None else None,
+            cls._dumps(data.get("channel_retry_attempts") or []),
         )
 
     _REQUEST_LOG_INSERT_SQL = """
         INSERT INTO request_logs(
             request_id, attempt_key, attempt_no, created_at, api_key, api_key_name, provider_name, account_username,
-            model, actual_model, upstream_returned_model, endpoint, editor_id, editor_session_id,
+            model, actual_model, upstream_returned_model, endpoint, editor_id, editor_session_id, task_id,
             api_key_version, api_key_name_snapshot, api_key_id, api_key_parent_id,
             success, status, stream, duration_ms, first_token_ms, client_type, session_id,
             prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens,
-            request_body, router_request_body, router_response_body, response_body,
-            request_headers, router_request_headers, router_request_path, upstream_status, response_headers, error, payload_truncated,
+            router_request_path, upstream_status, error, payload_truncated,
             route_duration_ms, candidate_collect_ms, strategy_select_ms, account_reserve_ms, routing_redis_degraded,
-            routing_detail
+            routing_detail, channel_retry_attempts
         ) VALUES(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32::jsonb,$33::jsonb,$34::jsonb,$35::jsonb,$36::jsonb,$37::jsonb,$38,$39,$40::jsonb,$41,$42,$43,$44,$45,$46,$47,$48::jsonb
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42::jsonb,$43::jsonb
         ) ON CONFLICT (attempt_key) DO NOTHING
     """
 
@@ -2243,12 +2492,7 @@ class PostgresClient:
                 data.get("upstream_returned_model"), int(data.get("duration_ms") or 0), data.get("first_token_ms"),
                 int(data.get("prompt_tokens") or 0), int(data.get("completion_tokens") or 0), int(data.get("total_tokens") or 0),
                 int(data.get("cached_tokens") or 0), int(data.get("cache_creation_tokens") or 0), int(data.get("reasoning_tokens") or 0),
-                cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
-                cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
-                cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
-                cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
                 cls._clean_text(data.get("router_request_path")),
-                cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
                 cls._clean_text(data.get("upstream_status")), data.get("client_type"),
                 cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
                 bool(data.get("payload_truncated")),
@@ -2259,6 +2503,7 @@ class PostgresClient:
                 bool(data.get("routing_redis_degraded")),
                 cls._dumps(data.get("routing_detail")) if data.get("routing_detail") is not None else None,
                 cls._dumps(data.get("proxy_info")) if data.get("proxy_info") is not None else None,
+                cls._dumps(data.get("channel_retry_attempts") or []),
             ))
         if not params:
             return []
@@ -2268,12 +2513,10 @@ class PostgresClient:
                     success=$2, status=$3, actual_model=$4, upstream_returned_model=$5,
                     duration_ms=$6, first_token_ms=$7, prompt_tokens=$8, completion_tokens=$9,
                     total_tokens=$10, cached_tokens=$11, cache_creation_tokens=$12, reasoning_tokens=$13,
-                    router_request_body=$14::jsonb, router_response_body=$15::jsonb, response_body=$16::jsonb,
-                    router_request_headers=$17::jsonb, router_request_path=$18, response_headers=$19::jsonb,
-                    upstream_status=$20, client_type=$21, error=$22, payload_truncated=$23,
-                    route_duration_ms=$24, candidate_collect_ms=$25, strategy_select_ms=$26,
-                    account_reserve_ms=$27, routing_redis_degraded=$28, routing_detail=$29::jsonb,
-                    proxy_info=$30::jsonb
+                    router_request_path=$14, upstream_status=$15, client_type=$16, error=$17, payload_truncated=$18,
+                    route_duration_ms=$19, candidate_collect_ms=$20, strategy_select_ms=$21,
+                    account_reserve_ms=$22, routing_redis_degraded=$23, routing_detail=$24::jsonb,
+                    proxy_info=$25::jsonb, channel_retry_attempts=$26::jsonb
                 WHERE attempt_key=$1
             """, params)
         return [str(row.get("attempt_key")) for row in rows if row.get("attempt_key")]
@@ -2314,15 +2557,10 @@ class PostgresClient:
                     cached_tokens=$11,
                     cache_creation_tokens=$12,
                     reasoning_tokens=$13,
-                    router_request_body=$14::jsonb,
-                    router_response_body=$15::jsonb,
-                    response_body=$16::jsonb,
-                    router_request_headers=$17::jsonb,
-                    router_request_path=$18,
-                    response_headers=$19::jsonb,
-                    upstream_status=$20,
-                    client_type=$21,
-                    error=$22
+                    router_request_path=$14,
+                    upstream_status=$15,
+                    client_type=$16,
+                    error=$17
                 WHERE id=$1
                 """,
                 log_id,
@@ -2338,12 +2576,7 @@ class PostgresClient:
                 int(data.get("cached_tokens") or 0),
                 int(data.get("cache_creation_tokens") or 0),
                 int(data.get("reasoning_tokens") or 0),
-                cls._dumps(data.get("router_request_body")) if data.get("router_request_body") is not None else None,
-                cls._dumps(data.get("router_response_body")) if data.get("router_response_body") is not None else None,
-                cls._dumps(data.get("response_body")) if data.get("response_body") is not None else None,
-                cls._dumps(data.get("router_request_headers")) if data.get("router_request_headers") is not None else None,
                 cls._clean_text(data.get("router_request_path")),
-                cls._dumps(data.get("response_headers")) if data.get("response_headers") is not None else None,
                 cls._clean_text(data.get("upstream_status")),
                 data.get("client_type"),
                 cls._dumps(data.get("error")) if isinstance(data.get("error"), (dict, list)) else cls._clean_text(data.get("error")),
@@ -2503,6 +2736,35 @@ class PostgresClient:
         if not isinstance(group, dict):
             return None
         group_name = str(group.get("name") or name or "").strip()
+        kind = str(group.get("kind") or "custom").strip().lower()
+        if kind not in {"custom", "real"} or not group_name:
+            return None
+        metadata = group.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            return None
+        metadata = {
+            str(key): value
+            for key, value in metadata.items()
+            if str(key) not in {"model_id", "system_id", "id"}
+        }
+        if kind == "real":
+            return {
+                "name": group_name,
+                "kind": kind,
+                "enabled": cls._to_bool(group.get("enabled"), True),
+                "remark": str(group.get("remark") or "").strip(),
+                "models": [],
+                "aliases": [],
+                "provider_whitelist": [],
+                "provider_blacklist": [],
+                "selection_strategy": DEFAULT_SELECTION_STRATEGY,
+                "backup_model_group": "",
+                "response_model": "",
+                "metadata_model": "",
+                "metadata": metadata,
+                "schemes": [],
+                "active_scheme": "",
+            }
         # 方案：优先取 schemes；旧组（无 schemes）用顶层三字段合成一条默认方案。
         schemes = cls._normalize_schemes(group.get("schemes"))
         if not schemes:
@@ -2533,6 +2795,7 @@ class PostgresClient:
         aliases = [a for a in cls._clean_string_list(group.get("aliases", [])) if a != group_name]
         return {
             "name": group_name,
+            "kind": "custom",
             "enabled": cls._to_bool(group.get("enabled"), True),
             "remark": str(group.get("remark") or "").strip(),
             "models": models,
@@ -2543,6 +2806,7 @@ class PostgresClient:
             "backup_model_group": str(group.get("backup_model_group") or group.get("backup_group") or "").strip(),
             "response_model": str(group.get("response_model") or "").strip(),
             "metadata_model": str(group.get("metadata_model") or "").strip(),
+            "metadata": metadata,
             "schemes": schemes,
             "active_scheme": active_scheme,
         }
@@ -2561,6 +2825,12 @@ class PostgresClient:
         d["backup_group"] = str(d.get("backup_group") or "").strip()
         d["response_model"] = str(d.get("response_model") or "").strip()
         d["metadata_model"] = str(d.get("metadata_model") or "").strip()
+        d["kind"] = str(d.get("kind") or "custom").strip().lower()
+        if d["kind"] not in {"custom", "real"}:
+            d["kind"] = "custom"
+        d["metadata"] = cls._loads_json(d.get("metadata"), {}) or {}
+        if not isinstance(d["metadata"], dict):
+            d["metadata"] = {}
         # 方案：解析 schemes（身份是 id）；旧行无该列时用顶层三字段合成默认方案。
         schemes = cls._normalize_schemes(cls._loads_json(d.get("schemes"), []))
         if not schemes and d.get("models"):
@@ -2585,7 +2855,7 @@ class PostgresClient:
         d["active_scheme"] = active_scheme
         created = d.get("created_at")
         d["created_at"] = created.timestamp() if isinstance(created, datetime) else (created or 0)
-        return {k: d.get(k) for k in ("name", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "metadata_model", "schemes", "active_scheme", "created_at")}
+        return {k: d.get(k) for k in ("name", "kind", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "metadata_model", "metadata", "schemes", "active_scheme", "created_at")}
 
     @classmethod
     async def _refresh_model_routing_cache(cls):
@@ -2600,9 +2870,10 @@ class PostgresClient:
     async def _upsert_model_group_on_connection(cls, conn, normalized: dict):
         return await conn.fetchrow(
             """
-            INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, schemes, active_scheme, created_at, updated_at)
-            VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13, clock_timestamp(), now())
+            INSERT INTO model_groups(name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at, updated_at)
+            VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15, clock_timestamp(), now())
             ON CONFLICT(name) DO UPDATE SET
+                kind=EXCLUDED.kind,
                 enabled=EXCLUDED.enabled,
                 remark=EXCLUDED.remark,
                 models=EXCLUDED.models,
@@ -2613,12 +2884,14 @@ class PostgresClient:
                 backup_group=EXCLUDED.backup_group,
                 response_model=EXCLUDED.response_model,
                 metadata_model=EXCLUDED.metadata_model,
+                metadata=EXCLUDED.metadata,
                 schemes=EXCLUDED.schemes,
                 active_scheme=EXCLUDED.active_scheme,
                 updated_at=now()
-            RETURNING name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, schemes, active_scheme, created_at
+            RETURNING name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at
             """,
             normalized["name"],
+            normalized["kind"],
             normalized["enabled"],
             normalized["remark"],
             cls._dumps(normalized["models"]),
@@ -2629,6 +2902,7 @@ class PostgresClient:
             normalized["backup_model_group"],
             normalized["response_model"],
             normalized["metadata_model"],
+            cls._dumps(normalized["metadata"]),
             cls._dumps(normalized["schemes"]),
             normalized["active_scheme"],
         )
@@ -2636,13 +2910,13 @@ class PostgresClient:
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, schemes, active_scheme, created_at FROM model_groups ORDER BY created_at ASC, name")
+            rows = await conn.fetch("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at FROM model_groups ORDER BY created_at ASC, name")
         return {row["name"]: cls._model_group_row(row) for row in rows}
 
     @classmethod
     async def get_model_group(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, schemes, active_scheme, created_at FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at FROM model_groups WHERE name=$1", name)
         return cls._model_group_row(row)
 
     @classmethod
@@ -2661,7 +2935,11 @@ class PostgresClient:
 
     @classmethod
     async def replace_model_groups(cls, groups: dict[str, dict]) -> dict[str, dict]:
-        """Atomically replace all model groups while preserving input order."""
+        """Atomically replace all **custom** model groups while preserving input order.
+
+        real 行（kind='real'，真实模型元数据）不参与路由组替换——它们由元数据接口管理，
+        全量替换路由组时必须保留，否则一次 PUT /model-routing 会清空所有真实模型元数据。
+        """
         if not isinstance(groups, dict):
             raise ValueError("model groups must be a mapping")
         normalized_groups: list[dict] = []
@@ -2678,7 +2956,7 @@ class PostgresClient:
         rows = []
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("DELETE FROM model_groups")
+                await conn.execute("DELETE FROM model_groups WHERE kind <> 'real'")
                 for normalized in normalized_groups:
                     rows.append(await cls._upsert_model_group_on_connection(conn, normalized))
         result = {row["name"]: cls._model_group_row(row) for row in rows}
@@ -2725,11 +3003,12 @@ class PostgresClient:
                     continue
                 await conn.execute(
                     """
-                    INSERT INTO model_groups(name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, updated_at)
-                    VALUES($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9, $10, now())
+                    INSERT INTO model_groups(name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, updated_at)
+                    VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13::jsonb, now())
                     ON CONFLICT(name) DO NOTHING
                     """,
                     group["name"],
+                    group.get("kind", "custom"),
                     group["enabled"],
                     group["remark"],
                     cls._dumps(group["models"]),
@@ -2739,12 +3018,124 @@ class PostgresClient:
                     group["selection_strategy"],
                     group["backup_model_group"],
                     group["response_model"],
+                    group["metadata_model"],
+                    cls._dumps(group.get("metadata") or {}),
                 )
                 migrated_groups += 1
 
         if migrated_groups:
             logger.info(f"已迁移 {migrated_groups} 个模型组到新表")
         return {"groups": migrated_groups}
+
+    @classmethod
+    async def migrate_provider_filters_to_tags(cls) -> dict:
+        """一次性清空历史渠道名过滤，为渠道标签过滤语义重新配置留出干净状态。"""
+        migration_key = "20260807_provider_filters_to_tags_v1"
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", migration_key)
+                applied = await conn.fetchval(
+                    "SELECT 1 FROM schema_migrations WHERE migration_key=$1", migration_key
+                )
+                if applied:
+                    return {"applied": False, "api_keys": 0, "model_groups": 0}
+
+                api_result = await conn.execute("""
+                    UPDATE api_keys
+                    SET provider_whitelist='[]'::jsonb,
+                        provider_blacklist='[]'::jsonb
+                    WHERE provider_whitelist <> '[]'::jsonb
+                       OR provider_blacklist <> '[]'::jsonb
+                """)
+                group_result = await conn.execute("""
+                    UPDATE model_groups
+                    SET provider_whitelist='[]'::jsonb,
+                        provider_blacklist='[]'::jsonb,
+                        schemes=COALESCE((
+                            SELECT jsonb_agg(
+                                CASE WHEN jsonb_typeof(item)='object'
+                                     THEN item || jsonb_build_object(
+                                         'provider_whitelist', '[]'::jsonb,
+                                         'provider_blacklist', '[]'::jsonb
+                                     )
+                                     ELSE item
+                                END
+                                ORDER BY ordinality
+                            )
+                            FROM jsonb_array_elements(
+                                CASE WHEN jsonb_typeof(schemes)='array' THEN schemes ELSE '[]'::jsonb END
+                            ) WITH ORDINALITY AS entries(item, ordinality)
+                        ), '[]'::jsonb),
+                        updated_at=now()
+                    WHERE provider_whitelist <> '[]'::jsonb
+                       OR provider_blacklist <> '[]'::jsonb
+                       OR EXISTS (
+                           SELECT 1
+                           FROM jsonb_array_elements(
+                               CASE WHEN jsonb_typeof(schemes)='array' THEN schemes ELSE '[]'::jsonb END
+                           ) AS entry
+                           WHERE COALESCE(entry->'provider_whitelist', '[]'::jsonb) <> '[]'::jsonb
+                              OR COALESCE(entry->'provider_blacklist', '[]'::jsonb) <> '[]'::jsonb
+                       )
+                """)
+                await conn.execute(
+                    "INSERT INTO schema_migrations(migration_key) VALUES($1)", migration_key
+                )
+
+        api_count = int(api_result.split()[-1])
+        group_count = int(group_result.split()[-1])
+        logger.info(
+            "渠道过滤已迁移为标签语义：清空 {} 个 API Key、{} 个模型组的历史渠道名单",
+            api_count, group_count,
+        )
+        return {"applied": True, "api_keys": api_count, "model_groups": group_count}
+
+    @classmethod
+    async def migrate_model_metadata_into_model_groups(cls) -> dict:
+        """把 model_metadata 表的元数据合并进 model_groups（kind='real'）。
+
+        每条 model_metadata(model_id, data) → model_groups(name=model_id, kind='real',
+        metadata=data)。已存在同名 real 行则刷新 metadata；已存在同名 custom 行则跳过
+        （保留用户自定义组，不覆盖其路由定义）。幂等：可重复执行，real 行只更新 metadata。
+        迁移后 model_groups 同时承载「自定义模型（路由组）」与「真实模型元数据」两类行，
+        由 kind 区分；消费层按 kind 过滤即可。
+        """
+        if not cls.pool:
+            return {"migrated": 0}
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT model_id, data FROM model_metadata")
+            migrated = 0
+            for row in rows:
+                model_id = row["model_id"]
+                if not model_id:
+                    continue
+                existing_kind = await conn.fetchval(
+                    "SELECT kind FROM model_groups WHERE name=$1", model_id
+                )
+                # 旧表只作为一次性迁移来源：既有 real 行可能已由管理端在新表中更新，
+                # 重启时绝不能再被旧表的陈旧副本覆盖；同名 custom 行同样保留不动。
+                if existing_kind is not None:
+                    continue
+                payload = cls._loads_json(row["data"], {}) or {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                await conn.execute(
+                    """
+                    INSERT INTO model_groups(name, kind, enabled, remark, models, aliases,
+                        provider_whitelist, provider_blacklist, selection_strategy,
+                        backup_group, response_model, metadata_model, metadata, schemes,
+                        active_scheme, updated_at)
+                    VALUES($1, 'real', true, '', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                        '[]'::jsonb, 'intelligent', '', '', '', $2::jsonb, '[]'::jsonb, '', now())
+                    ON CONFLICT(name) DO NOTHING
+                    """,
+                    model_id,
+                    cls._dumps(payload),
+                )
+                migrated += 1
+        if migrated:
+            logger.info(f"已迁移 {migrated} 条 model_metadata 到 model_groups(kind=real)")
+        return {"migrated": migrated}
 
     @classmethod
     async def query_editor_request_logs(
@@ -2810,13 +3201,66 @@ class PostgresClient:
         if not row:
             return None
         data = dict(row)
-        for field in (
-            "routing_detail", "proxy_info", "request_body", "router_request_body",
-            "router_response_body", "response_body", "request_headers",
-            "router_request_headers", "response_headers",
-        ):
+        for field in ("routing_detail", "proxy_info"):
             data[field] = cls._loads_json(data.get(field), {})
-        return data
+        from request_payload_store import fetch_payloads, hydrate
+
+        payloads, status = await fetch_payloads([str(data.get("attempt_key") or "")])
+        return hydrate(data, payloads.get(str(data.get("attempt_key") or "")), status)
+
+    @classmethod
+    async def query_task_request_logs(
+        cls, task_id: str, *, limit: int = 100, offset: int = 0
+    ) -> dict:
+        """List request history written against a Task. Ownership is verified by the
+        caller (the Task joins live on the monkeycode_compat connection, not here)."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        async with cls.pool.acquire() as conn:
+            total = await conn.fetchval(
+                "SELECT count(*) FROM request_logs l WHERE l.task_id=$1", task_id
+            )
+            rows = await conn.fetch(
+                """SELECT l.id, l.request_id, l.attempt_key, l.attempt_no,
+                    extract(epoch from l.created_at)::float AS time,
+                    l.api_key_name, l.provider_name, l.model, l.actual_model,
+                    l.endpoint, l.success, l.status, l.stream, l.duration_ms,
+                    l.first_token_ms, l.client_type, l.session_id,
+                    l.editor_id, l.editor_session_id, l.task_id, l.api_key_version,
+                    l.upstream_status, l.total_tokens, l.error IS NOT NULL
+                    AND l.error <> '' AS has_error,
+                    CASE WHEN l.error IS NULL THEN '' ELSE left(l.error, 300) END
+                    AS error_preview
+                FROM request_logs l
+                WHERE l.task_id=$1
+                ORDER BY l.created_at DESC, l.id DESC
+                LIMIT $2 OFFSET $3""",
+                task_id,
+                limit,
+                offset,
+            )
+        return {"total": int(total or 0), "rows": [dict(row) for row in rows]}
+
+    @classmethod
+    async def get_task_request_log_detail(
+        cls, log_id: int, task_id: str
+    ) -> dict | None:
+        """Return one full request log only when it belongs to the task."""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT l.* FROM request_logs l WHERE l.id=$1 AND l.task_id=$2",
+                log_id,
+                task_id,
+            )
+        if not row:
+            return None
+        data = dict(row)
+        for field in ("routing_detail", "proxy_info"):
+            data[field] = cls._loads_json(data.get(field), {})
+        from request_payload_store import fetch_payloads, hydrate
+
+        payloads, status = await fetch_payloads([str(data.get("attempt_key") or "")])
+        return hydrate(data, payloads.get(str(data.get("attempt_key") or "")), status)
 
     @classmethod
     async def get_request_log_detail(cls, log_id: int) -> dict | None:
@@ -2830,13 +3274,7 @@ class PostgresClient:
             data["proxy_info"] = cls._loads_json(data.get("proxy_info"), {})
             data["archived"] = False
             data["source"] = "live"
-            data["request_body"] = cls._loads_json(data.get("request_body"), {})
-            data["router_request_body"] = cls._loads_json(data.get("router_request_body"), {})
-            data["router_response_body"] = cls._loads_json(data.get("router_response_body"), {})
-            data["response_body"] = cls._loads_json(data.get("response_body"), {})
-            data["request_headers"] = cls._loads_json(data.get("request_headers"), {})
-            data["router_request_headers"] = cls._loads_json(data.get("router_request_headers"), {})
-            data["response_headers"] = cls._loads_json(data.get("response_headers"), {})
+            data["channel_retry_attempts"] = cls._loads_json(data.get("channel_retry_attempts"), []) or []
 
             # 流程聚合：同一 request_id 的全部 attempt 视为一次客户端请求的完整流程。
             # 旧 parent_log_id 已删除；空/异常 request_id 回退为单行（不合并到其他组）。
@@ -2850,8 +3288,8 @@ class PostgresClient:
                            prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
                            payload_truncated, route_duration_ms, candidate_collect_ms, strategy_select_ms,
                            account_reserve_ms, routing_redis_degraded, routing_detail, proxy_info,
-                           request_body, router_request_body, router_response_body, response_body,
-                           router_request_headers, router_request_path, response_headers,
+                           router_request_path,
+                           channel_retry_attempts,
                            error IS NOT NULL AND error <> '' AS has_error,
                            CASE WHEN error IS NULL THEN '' ELSE left(error, 300) END AS error_preview,
                            'live' AS source
@@ -2890,14 +3328,25 @@ class PostgresClient:
             item = dict(r)
             item["routing_detail"] = cls._loads_json(item.get("routing_detail"), {})
             item["proxy_info"] = cls._loads_json(item.get("proxy_info"), {})
-            item["request_body"] = cls._loads_json(item.get("request_body"), {})
-            item["router_request_body"] = cls._loads_json(item.get("router_request_body"), {})
-            item["router_response_body"] = cls._loads_json(item.get("router_response_body"), {})
-            item["response_body"] = cls._loads_json(item.get("response_body"), {})
-            item["router_request_headers"] = cls._loads_json(item.get("router_request_headers"), {})
-            item["response_headers"] = cls._loads_json(item.get("response_headers"), {})
+            item["channel_retry_attempts"] = cls._loads_json(item.get("channel_retry_attempts"), []) or []
             attempts.append(item)
+
+        from request_payload_store import fetch_payloads, hydrate
+
+        all_rows = [data, *attempts]
+        attempt_keys = [str(item.get("attempt_key") or "") for item in all_rows]
+        payloads, payload_status = await fetch_payloads(attempt_keys)
+        for item, attempt_key in zip(all_rows, attempt_keys):
+            hydrate(item, payloads.get(attempt_key), payload_status)
         data["attempts"] = attempts
+        # 同一 request_id 的所有真实上游请求（当前行 + 兄弟 attempts）分别保留 per-call
+        # duration_ms，同时提供一次客户端请求视角的合计。内层渠道重试也是独立行，因此
+        # 这里会自然把每次同账号重发的耗时相加；不包含日志写入/前端渲染耗时。
+        all_attempt_durations = [data.get("duration_ms"), *(item.get("duration_ms") for item in attempts)]
+        data["total_duration_ms"] = sum(
+            int(value) for value in all_attempt_durations if value is not None
+        )
+        data["actual_attempt_count"] = 1 + len(attempts)
         data["requested_model"] = data.get("model")
         actual_model = data.get("actual_model") or data.get("model")
         if attempts:
@@ -2947,14 +3396,14 @@ class PostgresClient:
                     coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                     coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
-                    coalesce(sum(duration_ms), 0) AS total_duration_ms
+                    coalesce(sum(CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END), 0) AS total_duration_ms
                 FROM (
                     SELECT created_at, provider_name, model, actual_model, prompt_tokens, completion_tokens,
                            total_tokens, cached_tokens, cache_creation_tokens, reasoning_tokens, success, error, status, duration_ms
                     FROM request_logs
                     WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
                 ) src
-                WHERE total_tokens > 0
+                WHERE status IS NOT NULL AND status <> 'requesting'
                 GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING
                 """,
@@ -2985,7 +3434,7 @@ class PostgresClient:
                     coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                     coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                     coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
-                    coalesce(sum(duration_ms), 0) AS total_duration_ms
+                    coalesce(sum(CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END), 0) AS total_duration_ms
                 FROM (
                     SELECT created_at, provider_name, account_username, api_key_name, model, actual_model,
                            prompt_tokens, completion_tokens, total_tokens, cached_tokens, cache_creation_tokens,
@@ -2993,7 +3442,7 @@ class PostgresClient:
                     FROM request_logs
                     WHERE created_at >= $1::timestamptz AND created_at < $2::timestamptz
                 ) src
-                WHERE total_tokens > 0
+                WHERE status IS NOT NULL AND status <> 'requesting'
                 GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
                 ON CONFLICT (hour, provider_name, account_username, api_key_name, model, actual_model) DO UPDATE SET
                     requests = EXCLUDED.requests,
@@ -3225,7 +3674,7 @@ class PostgresClient:
                     raw_where.append("api_key_name = " + arg(api_key_filter))
                 if model_filter:
                     raw_where.append("coalesce(nullif(actual_model, ''), model) = " + arg(model_filter))
-                raw_where.extend(["total_tokens > 0"])
+                raw_where.extend(["status IS NOT NULL AND status <> 'requesting'"])
                 parts.append("""
                     SELECT date_trunc('hour', created_at) AS bucket_at,
                            coalesce(provider_name, 'unknown') AS provider_name,
@@ -3242,7 +3691,7 @@ class PostgresClient:
                            coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                            coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
-                           coalesce(sum(duration_ms), 0) AS total_duration_ms
+                           coalesce(sum(CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END), 0) AS total_duration_ms
                     FROM ({raw_source}) src
                     WHERE {where}
                     GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
@@ -3260,7 +3709,7 @@ class PostgresClient:
                 add_raw_range(live_start, end_dt)
 
             if not parts:
-                fallback_where: list[str] = ["total_tokens > 0"]
+                fallback_where: list[str] = ["status IS NOT NULL AND status <> 'requesting'"]
                 if start_dt:
                     fallback_where.append("created_at >= " + arg(start_dt))
                 if end_dt:
@@ -3289,7 +3738,7 @@ class PostgresClient:
                            coalesce(sum(reasoning_tokens), 0) AS reasoning_tokens,
                            coalesce(sum(CASE WHEN reasoning_tokens > 0 THEN 1 ELSE 0 END), 0) AS reasoning_requests,
                            coalesce(sum(CASE WHEN success=false OR (error IS NOT NULL AND error <> '') OR status NOT IN ('ok','success','200') THEN 1 ELSE 0 END), 0) AS errors,
-                           coalesce(sum(duration_ms), 0) AS total_duration_ms
+                           coalesce(sum(CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END), 0) AS total_duration_ms
                     FROM ({raw_source}) src
                     WHERE {where}
                     GROUP BY date_trunc('hour', created_at), coalesce(provider_name, 'unknown'), coalesce(account_username, ''), coalesce(api_key_name, ''), coalesce(model, 'unknown'), coalesce(nullif(actual_model, ''), model, 'unknown')
@@ -3309,7 +3758,7 @@ class PostgresClient:
                            coalesce(sum(cache_creation_tokens),0) AS cache_creation_tokens,
                            coalesce(sum(reasoning_tokens),0) AS reasoning_tokens,
                            coalesce(sum(reasoning_requests),0) AS reasoning_requests,
-                           CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS avg_duration_ms,
+                           CASE WHEN coalesce(sum(requests) - sum(errors), 0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors)) END AS avg_duration_ms,
                            CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(reasoning_requests),0)::float / sum(requests) END AS reasoning_request_rate,
                            coalesce(sum(prompt_tokens),0) AS prompt_tokens,
                            coalesce(sum(completion_tokens),0) AS completion_tokens,
@@ -3408,6 +3857,18 @@ class PostgresClient:
                         "provider_name",
                         ", coalesce(sum(cached_tokens),0) AS cached_tokens, coalesce(sum(prompt_tokens),0) AS prompt_tokens, CASE WHEN coalesce(sum(prompt_tokens),0) = 0 THEN 0 ELSE sum(cached_tokens)::float / sum(prompt_tokens) END AS cache_hit_rate"
                     ) + " HAVING sum(prompt_tokens) > 0 ORDER BY cache_hit_rate DESC, cached_tokens DESC LIMIT 10"),
+                    # 账号维度占比榜：按 account_username 聚合，过滤空账号（失败请求/安全事件直插日志无账号）。
+                    # 传 provider 参数时天然限定到单渠道下各账号占比；不传则为全平台账号占比。
+                    "account_usage_top": await rank_rows(rank_select(
+                        "account_username",
+                        extra=usage_top_extra,
+                        where="WHERE account_username <> ''",
+                    ) + " ORDER BY tokens DESC, requests DESC LIMIT 10"),
+                    "account_requests_top": await rank_rows(rank_select(
+                        "account_username",
+                        ", coalesce(sum(requests) - sum(errors), 0) AS success_requests",
+                        where="WHERE account_username <> ''",
+                    ) + " HAVING sum(requests) - sum(errors) > 0 ORDER BY success_requests DESC, tokens DESC LIMIT 10"),
                     # 自定义模型（客户端请求名/模型组别名）占用榜：只统计请求名与真实路由模型不同的流量。
                     "custom_model_usage_top": await rank_rows(rank_select(
                         "model",
@@ -3454,7 +3915,7 @@ class PostgresClient:
                 "model_response_average": (f"""
                     {combined_cte}
                     SELECT extract(epoch from date_trunc('{grain}', bucket_at)) AS bucket, actual_model AS name,
-                           CASE WHEN coalesce(sum(requests),0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / sum(requests) END AS value
+                           CASE WHEN coalesce(sum(requests) - sum(errors), 0) = 0 THEN 0 ELSE coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors)) END AS value
                     FROM combined GROUP BY bucket, name ORDER BY bucket, name
                 """, float),
             }
@@ -3593,7 +4054,8 @@ class PostgresClient:
     async def list_api_keys(cls) -> list[dict]:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch("""SELECT k.id, k.key, k.name, k.rate_limit, k.provider_whitelist,
-                    k.provider_blacklist, k.model_whitelist, k.model_blacklist, k.selection_strategy,
+                    k.provider_blacklist, k.editor_provider_whitelist, k.editor_provider_blacklist,
+                    k.model_whitelist, k.model_blacklist, k.selection_strategy,
                     k.thinking_config, k.disabled, k.user_id, k.vm_id, k.group_ids, k.parent_id,
                     extract(epoch from k.expires_at) AS expires_at, k.usage_limit, k.version,
                     k.label, k.scope, extract(epoch from k.created_at) AS created_at,
@@ -3624,7 +4086,7 @@ class PostgresClient:
         for fld in ("rate_limit", "thinking_config", "usage_limit"):
             value = decode_json(d.get(fld), {})
             d[fld] = dict(value) if isinstance(value, dict) else {}
-        for fld in ("provider_whitelist", "provider_blacklist", "model_whitelist", "model_blacklist"):
+        for fld in ("provider_whitelist", "provider_blacklist", "model_whitelist", "model_blacklist", "editor_provider_whitelist", "editor_provider_blacklist"):
             value = decode_json(d.get(fld), [])
             d[fld] = list(value) if isinstance(value, (list, tuple)) else []
         # group_ids 可能不在部分 SELECT 列里（老查询未取该列）；缺失时按空数组处理。
@@ -3634,6 +4096,30 @@ class PostgresClient:
         strategy = d.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY
         d["selection_strategy"] = strategy if strategy in SELECTION_STRATEGIES else DEFAULT_SELECTION_STRATEGY
         return d
+
+    @staticmethod
+    def _normalize_editor_providers(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parsed = PostgresClient._loads_json(value, None)
+            if isinstance(parsed, (list, tuple, set)):
+                items = [str(p).strip() for p in parsed]
+            else:
+                items = [p.strip() for p in value.split(",")]
+        elif isinstance(value, (list, tuple, set)):
+            items = [str(p).strip() for p in value]
+        else:
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in items:
+            provider = item.lower()
+            if provider not in EDITOR_PROVIDERS or provider in seen:
+                continue
+            seen.add(provider)
+            result.append(provider)
+        return result
 
     @staticmethod
     def _normalize_group_ids(value: Any) -> list[str]:
@@ -3703,6 +4189,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, "
+                "editor_provider_whitelist, editor_provider_blacklist, "
                 "model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, "
                 "user_id, vm_id, group_ids, extract(epoch from created_at) AS created_at "
                 "FROM api_keys WHERE disabled = false AND group_ids ?| $1::text[] ORDER BY id",
@@ -3774,7 +4261,7 @@ class PostgresClient:
     @classmethod
     async def get_api_key_by_key(cls, key: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, group_ids, parent_id, extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope FROM api_keys WHERE key=$1", key)
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, group_ids, parent_id, extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope FROM api_keys WHERE key=$1", key)
         return cls._api_key_row(row) if row else None
 
     @classmethod
@@ -3782,6 +4269,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                    editor_provider_whitelist, editor_provider_blacklist,
                     model_whitelist, model_blacklist, selection_strategy, thinking_config,
                     disabled, user_id, vm_id, group_ids, parent_id,
                     extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope
@@ -3849,7 +4337,13 @@ class PostgresClient:
     @classmethod
     async def get_editor_session_by_id(cls, session_id: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT s.*, e.provider, e.id AS owner_editor_id FROM editor_sessions s JOIN editors e ON e.id=s.editor_id WHERE s.id=$1", session_id)
+            row = await conn.fetchrow(
+                """SELECT s.*, e.provider, e.id AS owner_editor_id,
+                    e.owner_user_id
+                FROM editor_sessions s JOIN editors e ON e.id=s.editor_id
+                WHERE s.id=$1""",
+                session_id,
+            )
         return dict(row) if row else None
 
     @classmethod
@@ -3872,12 +4366,12 @@ class PostgresClient:
                 project_id = str(editor.get("project_id") or "").strip()
                 if project_id:
                     await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"editor-project:{project_id}")
-                parent_provider_whitelist = list(parent["provider_whitelist"] or [])
-                parent_provider_blacklist = list(parent["provider_blacklist"] or [])
-                if parent_provider_whitelist and provider not in parent_provider_whitelist:
-                    raise ValueError("parent api key does not allow editor provider")
-                if provider in parent_provider_blacklist:
-                    raise ValueError("parent api key blocks editor provider")
+                parent_editor_whitelist = cls._normalize_editor_providers(parent["editor_provider_whitelist"])
+                parent_editor_blacklist = cls._normalize_editor_providers(parent["editor_provider_blacklist"])
+                if parent_editor_whitelist and provider not in parent_editor_whitelist:
+                    raise ValueError("父 API Key 不允许用于该编辑器客户端")
+                if provider in parent_editor_blacklist:
+                    raise ValueError("父 API Key 禁止用于该编辑器客户端")
                 parent_usage_limit = parent["usage_limit"] or {}
                 child_usage_limit = editor.get("usage_limit")
                 if child_usage_limit is None:
@@ -3886,17 +4380,20 @@ class PostgresClient:
                 child = await conn.fetchrow(
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy,
                         thinking_config, user_id, parent_id, expires_at, usage_limit,
                         version, label, scope
-                    ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13::jsonb,1,$14,'editor')
+                    ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12,$13,$14,$15::jsonb,1,$16,'editor')
                     RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy, thinking_config,
                         disabled, user_id, vm_id, group_ids, parent_id,
                         extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope""",
                     key_value,
                     editor.get("name") or f"editor-{editor_id}",
                     cls._dumps(parent["rate_limit"]), cls._dumps(parent["provider_whitelist"]), cls._dumps(parent["provider_blacklist"]),
+                    cls._dumps(parent_editor_whitelist), cls._dumps(parent_editor_blacklist),
                     cls._dumps(parent["model_whitelist"]), cls._dumps(parent["model_blacklist"]), parent["selection_strategy"],
                     cls._dumps(parent["thinking_config"]), parent["user_id"], parent_key_id,
                     child_expires_at, cls._dumps(child_usage_limit),
@@ -3985,15 +4482,16 @@ class PostgresClient:
             rows = await conn.fetch(
                 """SELECT e.id, e.project_id, e.name, e.provider, e.status,
                     (SELECT count(*) FROM editor_sessions s
-                     WHERE s.editor_id=e.id AND s.status <> 'closed') AS session_count,
+                     WHERE s.editor_id=e.id) AS session_count,
                     COALESCE((SELECT jsonb_agg(jsonb_build_object(
                         'id', active.id,
                         'status', active.status,
                         'model', active.model,
+                        'task_name', active.task_name,
                         'created_at', active.created_at
                     ) ORDER BY active.created_at DESC)
                     FROM editor_sessions active
-                    WHERE active.editor_id=e.id AND active.status <> 'closed'), '[]'::jsonb) AS sessions
+                    WHERE active.editor_id=e.id), '[]'::jsonb) AS sessions
                 FROM editors e
                 WHERE e.project_id=ANY($1::text[])
                     AND e.status <> 'deleted'
@@ -4262,12 +4760,13 @@ class PostgresClient:
                     await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"editor-project:{project_id}")
                 row = await conn.fetchrow(
                     """INSERT INTO editors(
-                        id, owner_user_id, name, provider, project_id, branch, workdir, node_id,
+                        id, owner_user_id, name, provider, project_id, branch, branch_mode, workdir, node_id,
                         api_key_id, mcp_config, skill_config, plugin_config, prompt_id
-                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9::jsonb,$10::jsonb,$11::jsonb,$12)
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10::jsonb,$11::jsonb,$12::jsonb,$13)
                     RETURNING *""",
                     editor_id, str(editor["owner_user_id"]), editor.get("name") or editor_id, provider,
-                    editor.get("project_id"), editor.get("branch"), editor.get("workdir"), editor.get("node_id"),
+                    editor.get("project_id"), editor.get("branch"), editor.get("branch_mode") or "default",
+                    editor.get("workdir"), editor.get("node_id"),
                     cls._dumps(editor.get("mcp_config") or []), cls._dumps(editor.get("skill_config") or []),
                     cls._dumps(editor.get("plugin_config") or []), editor.get("prompt_id"),
                 )
@@ -4276,19 +4775,43 @@ class PostgresClient:
     @classmethod
     async def _create_child_api_key(
         cls, conn, parent_key_id: int, *, name: str, usage_limit: dict | None = None,
-        expires_at=None, provider: str | None = None,
+        expires_at=None, provider: str | None = None, scope: str = "editor",
+        rate_limit: dict | None = None,
     ) -> dict:
-        """Clone a parent key for an editor session and return its plaintext once."""
+        """Clone a parent key for a scoped child and return its plaintext once.
+
+        ``scope='editor'`` keeps the historical editor-session behavior: provider
+        is validated against the parent's editor_provider_*list. ``scope='task'``
+        validates provider against the parent's regular provider_*list instead.
+        The scope literal is written to ``api_keys.scope`` so each validator can
+        recognize its own children without a polymorphic attribution column.
+
+        ``rate_limit`` overrides the inherited parent throttle. It is deliberately
+        NOT narrowed against the parent: rate_limit counts per key in Redis and
+        never rolls up, so it is this key's own throttle (quota semantics live in
+        ``usage_limit``, which does roll up and is capped).
+        """
+        scope = (scope or "editor").strip().lower()
+        if scope not in ("editor", "task"):
+            raise ValueError(f"unsupported child key scope: {scope}")
         parent = await conn.fetchrow("SELECT * FROM api_keys WHERE id=$1 AND disabled=false", parent_key_id)
         if not parent:
             raise ValueError("parent api key not found")
         provider = str(provider or "").strip().lower()
-        whitelist = list(parent["provider_whitelist"] or [])
-        blacklist = list(parent["provider_blacklist"] or [])
-        if provider and whitelist and provider not in whitelist:
-            raise ValueError("parent api key does not allow editor provider")
-        if provider and provider in blacklist:
-            raise ValueError("parent api key blocks editor provider")
+        if scope == "editor":
+            whitelist = cls._normalize_editor_providers(parent["editor_provider_whitelist"])
+            blacklist = cls._normalize_editor_providers(parent["editor_provider_blacklist"])
+            if provider and whitelist and provider not in whitelist:
+                raise ValueError("父 API Key 不允许用于该编辑器客户端")
+            if provider and provider in blacklist:
+                raise ValueError("父 API Key 禁止用于该编辑器客户端")
+        else:
+            whitelist = cls._normalize_editor_providers(parent["provider_whitelist"])
+            blacklist = cls._normalize_editor_providers(parent["provider_blacklist"])
+            if provider and whitelist and provider not in whitelist:
+                raise ValueError("父 API Key 不允许用于该任务 provider")
+            if provider and provider in blacklist:
+                raise ValueError("父 API Key 禁止用于该任务 provider")
         child_usage_limit = parent["usage_limit"] or {} if usage_limit is None else cls._normalize_usage_limit(usage_limit)
         # 入参 expires_at 可能是 epoch 秒（会话额度）或父 Key 的 datetime；统一成 datetime 写 TIMESTAMPTZ。
         supplied_expires = cls._epoch_to_seconds(expires_at) if not hasattr(expires_at, "timestamp") else expires_at
@@ -4299,24 +4822,79 @@ class PostgresClient:
         else:
             child_expires_at = datetime.fromtimestamp(float(supplied_expires), tz=timezone.utc)
         key_value = f"sk-{secrets.token_urlsafe(32)}"
+        # A supplied rate_limit replaces the inherited parent throttle wholesale;
+        # None keeps the parent's so existing callers are unaffected.
+        child_rate_limit = parent["rate_limit"] if rate_limit is None else dict(rate_limit)
         child = await conn.fetchrow(
             """INSERT INTO api_keys(
                 key, name, rate_limit, provider_whitelist, provider_blacklist,
+                editor_provider_whitelist, editor_provider_blacklist,
                 model_whitelist, model_blacklist, selection_strategy,
                 thinking_config, user_id, parent_id, expires_at, usage_limit,
                 version, label, scope
-            ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10,$11,$12,$13::jsonb,1,$14,'editor')
+            ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12,$13,$14,$15::jsonb,1,$16,$17)
             RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                editor_provider_whitelist, editor_provider_blacklist,
                 model_whitelist, model_blacklist, selection_strategy, thinking_config,
                 disabled, user_id, vm_id, group_ids, parent_id,
                 extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope""",
-            key_value, name, cls._dumps(parent["rate_limit"]), cls._dumps(parent["provider_whitelist"]),
-            cls._dumps(parent["provider_blacklist"]), cls._dumps(parent["model_whitelist"]),
-            cls._dumps(parent["model_blacklist"]), parent["selection_strategy"], cls._dumps(parent["thinking_config"]),
+            key_value, name, cls._dumps(child_rate_limit), cls._dumps(parent["provider_whitelist"]),
+            cls._dumps(parent["provider_blacklist"]), cls._dumps(parent["editor_provider_whitelist"]),
+            cls._dumps(parent["editor_provider_blacklist"]),
+            cls._dumps(parent["model_whitelist"]), cls._dumps(parent["model_blacklist"]), parent["selection_strategy"], cls._dumps(parent["thinking_config"]),
             parent["user_id"], parent_key_id, child_expires_at, cls._dumps(child_usage_limit),
-            name,
+            name, scope,
         )
         return dict(child)
+
+    @classmethod
+    async def create_task_child_api_key(
+        cls,
+        parent_key_id: int,
+        *,
+        task_id: str,
+        usage_limit: dict | None = None,
+        expires_at=None,
+        provider: str | None = None,
+        rate_limit: dict | None = None,
+    ) -> dict:
+        """Mint a ``scope='task'`` child key for a canonical Task.
+
+        Returns the child row with the plaintext ``key`` included once so the
+        caller (task_service) can hand it to the node LLM config without ever
+        persisting it.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                return await cls._create_child_api_key(
+                    conn, int(parent_key_id), name=f"task:{task_id}",
+                    usage_limit=usage_limit, expires_at=expires_at,
+                    provider=provider, scope="task", rate_limit=rate_limit,
+                )
+
+
+    @classmethod
+    async def create_review_child_api_key(
+        cls,
+        parent_key_id: int,
+        *,
+        event_id: str,
+        usage_limit: dict | None = None,
+        provider: str | None = None,
+    ) -> dict:
+        """Mint a one-off child key for a webhook review run.
+
+        Reuses the same derivation as an editor session (``_create_child_api_key``),
+        so the ``usage_limit`` is a server-side hard cap and ``request_logs`` stay
+        attributable to the parent key. Returns the child row (plaintext ``key``
+        included once) for planting in the node session's LLM config.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                return await cls._create_child_api_key(
+                    conn, int(parent_key_id), name=f"review:{event_id}",
+                    usage_limit=usage_limit, provider=provider,
+                )
 
     @classmethod
     async def create_editor_session(
@@ -4330,6 +4908,12 @@ class PostgresClient:
         usage_limit: dict | None = None,
         expires_at=None,
         models: list[str] | None = None,
+        task_name: str | None = None,
+        task_type: str | None = None,
+        task_role: str | None = None,
+        sub_type: str | None = None,
+        issue_id: str | None = None,
+        mode: str | None = None,
     ) -> dict | None:
         session_id = f"es_{uuid.uuid4().hex[:20]}"
         selected_models = [str(item).strip() for item in (models or []) if str(item).strip()]
@@ -4360,10 +4944,14 @@ class PostgresClient:
                 row = await conn.fetchrow(
                     """INSERT INTO editor_sessions(
                         id, editor_id, model, models_json, api_key_id, status,
-                        expected_client_id, bootstrap_content_hash
-                    ) VALUES($1,$2,$3,$4::jsonb,$5,'provisioning',$6,$7) RETURNING *""",
+                        expected_client_id, bootstrap_content_hash,
+                        task_name, task_type, task_role, sub_type, issue_id, mode
+                    ) VALUES($1,$2,$3,$4::jsonb,$5,'provisioning',$6,$7,$8,$9,$10,$11,$12::uuid,$13) RETURNING *""",
                     session_id, editor_id, active_model, cls._dumps(selected_models), key_id,
                     (expected_client_id or "").strip() or None, (bootstrap_content_hash or "").strip() or None,
+                    (task_name or "").strip() or None, (task_type or "").strip() or None,
+                    (task_role or "").strip() or None, (sub_type or "").strip() or None,
+                    (issue_id or "").strip() or None, (mode or "").strip() or None,
                 )
         result = dict(row) if row else None
         if result and key_copy:
@@ -4375,6 +4963,8 @@ class PostgresClient:
         session = dict(row)
         models = cls._loads_json(session.get("models_json"), [])
         session["models_json"] = models if isinstance(models, list) else []
+        overlay = cls._loads_json(session.get("mcp_overlay_json"), [])
+        session["mcp_overlay_json"] = overlay if isinstance(overlay, list) else []
         key_id = session.get("api_key_id")
         if key_id:
             key_value = str(session.pop("api_key_value", "") or "")
@@ -4396,12 +4986,41 @@ class PostgresClient:
         return session
 
     @classmethod
+    async def list_editor_sessions_for_user(
+        cls, owner_user_id: str, *, limit: int = 100, offset: int = 0
+    ) -> dict:
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        async with cls.pool.acquire() as conn:
+            total = await conn.fetchval(
+                """SELECT count(*) FROM editor_sessions s
+                JOIN editors e ON e.id=s.editor_id
+                WHERE e.owner_user_id=$1 AND e.status <> 'deleted'""",
+                str(owner_user_id),
+            )
+            rows = await conn.fetch(
+                """SELECT s.*, e.name AS editor_name, e.provider AS editor_provider,
+                    e.project_id AS editor_project_id,
+                    k.key AS api_key_value, k.name AS api_key_name,
+                    k.version AS api_key_version, extract(epoch from k.expires_at) AS api_key_expires_at,
+                    k.usage_limit AS api_key_usage_limit, k.disabled AS api_key_disabled,
+                    COALESCE((SELECT sum(l.total_tokens) FROM request_logs l WHERE l.editor_session_id=s.id), 0)::bigint AS total_tokens
+                FROM editor_sessions s JOIN editors e ON e.id=s.editor_id
+                LEFT JOIN api_keys k ON k.id=s.api_key_id
+                WHERE e.owner_user_id=$1 AND e.status <> 'deleted'
+                ORDER BY s.created_at DESC LIMIT $2 OFFSET $3""",
+                str(owner_user_id), limit, offset,
+            )
+        return {"total": int(total or 0), "rows": [cls._editor_session_row(row) for row in rows]}
+
+    @classmethod
     async def list_editor_sessions(cls, editor_id: str) -> list[dict]:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT s.*, k.key AS api_key_value, k.name AS api_key_name,
                     k.version AS api_key_version, extract(epoch from k.expires_at) AS api_key_expires_at,
-                    k.usage_limit AS api_key_usage_limit, k.disabled AS api_key_disabled
+                    k.usage_limit AS api_key_usage_limit, k.disabled AS api_key_disabled,
+                    COALESCE((SELECT sum(l.total_tokens) FROM request_logs l WHERE l.editor_session_id=s.id), 0)::bigint AS total_tokens
                 FROM editor_sessions s LEFT JOIN api_keys k ON k.id=s.api_key_id
                 WHERE s.editor_id=$1 ORDER BY s.created_at DESC""",
                 editor_id,
@@ -4414,12 +5033,50 @@ class PostgresClient:
             row = await conn.fetchrow(
                 """SELECT s.*, k.key AS api_key_value, k.name AS api_key_name,
                     k.version AS api_key_version, extract(epoch from k.expires_at) AS api_key_expires_at,
-                    k.usage_limit AS api_key_usage_limit, k.disabled AS api_key_disabled
+                    k.usage_limit AS api_key_usage_limit, k.disabled AS api_key_disabled,
+                    COALESCE((SELECT sum(l.total_tokens) FROM request_logs l WHERE l.editor_session_id=s.id), 0)::bigint AS total_tokens
                 FROM editor_sessions s LEFT JOIN api_keys k ON k.id=s.api_key_id
                 WHERE s.editor_id=$1 AND s.id=$2""",
                 editor_id, session_id,
             )
         return cls._editor_session_row(row) if row else None
+
+    @classmethod
+    async def delete_editor_session(cls, editor_id: str, session_id: str) -> bool:
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT api_key_id FROM editor_sessions WHERE editor_id=$1 AND id=$2 FOR UPDATE",
+                    editor_id,
+                    session_id,
+                )
+                if not row:
+                    return False
+                # Request logs intentionally remain as immutable audit snapshots.
+                # Their editor_session_id is not a foreign key, so deleting the
+                # mutable session record does not erase request history.
+                await conn.execute(
+                    "DELETE FROM editor_sessions WHERE editor_id=$1 AND id=$2",
+                    editor_id,
+                    session_id,
+                )
+                if row["api_key_id"]:
+                    await conn.execute("DELETE FROM api_keys WHERE id=$1", row["api_key_id"])
+        return True
+
+    @classmethod
+    async def get_active_editor_session_for_issue(
+        cls, issue_id: str, task_role: str
+    ) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT * FROM editor_sessions
+                WHERE issue_id=$1::uuid AND task_role=$2
+                  AND status NOT IN ('closed', 'error')
+                ORDER BY created_at DESC LIMIT 1""",
+                issue_id, task_role,
+            )
+        return dict(row) if row else None
 
     @classmethod
     async def close_editor(cls, editor_id: str, owner_user_id: str) -> bool:
@@ -4442,6 +5099,20 @@ class PostgresClient:
         return True
 
     @classmethod
+    async def set_editor_session_mcp_overlay(
+        cls, editor_id: str, session_id: str, overlay: list[dict] | None
+    ) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE editor_sessions
+                SET mcp_overlay_json=$1::jsonb, updated_at=now()
+                WHERE editor_id=$2 AND id=$3
+                RETURNING *""",
+                cls._dumps(overlay or []), editor_id, session_id,
+            )
+        return dict(row) if row else None
+
+    @classmethod
     async def bind_editor_session_node(cls, editor_id: str, session_id: str, node_session_id: str, expected_client_id: str | None = None) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow("""UPDATE editor_sessions SET node_session_id=$1, expected_client_id=$2, status='pending_first_request', updated_at=now() WHERE editor_id=$3 AND id=$4 AND status='provisioning' RETURNING *""", node_session_id, expected_client_id, editor_id, session_id)
@@ -4459,6 +5130,161 @@ class PostgresClient:
                     session_id,
                 )
         return dict(row) if row else None
+
+    @classmethod
+    async def get_task_by_api_key_id(cls, api_key_id: int) -> dict | None:
+        """Resolve the canonical Task that currently owns a ``scope='task'`` key.
+
+        Ownership is external (``mc_tasks.api_key_id -> api_keys.id``); a disabled
+        key row is still resolved so the validator can surface the right reason
+        (disabled / expired) instead of a bare 403.
+        """
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT t.id, t.user_id, t.provider, t.api_key_id, t.parent_api_key_id,
+                          t.provider_thread_id, t.expected_client_id, t.bootstrap_content_hash,
+                          COALESCE(t.first_request_seen, false) AS first_request_seen,
+                          COALESCE(t.bootstrap_consumed, false) AS bootstrap_consumed,
+                          t.status, t.deleted_at
+                   FROM mc_tasks t
+                   WHERE t.api_key_id=$1 AND t.deleted_at IS NULL""",
+                api_key_id,
+            )
+        return dict(row) if row else None
+
+    @classmethod
+    async def bind_task_provider_thread(
+        cls, task_id: str, provider_thread_id: str, request_id: str
+    ) -> dict | None:
+        """Atomically bind a provider-native thread to a canonical Task.
+
+        Mirrors ``bind_provider_thread`` for editor sessions: advisory lock on
+        the thread id, conditional UPDATE requiring a pending bootstrap, no
+        prior binding, and no other Task owning the same thread. Returns the
+        updated row on success, ``None`` on a lost race.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", provider_thread_id)
+                row = await conn.fetchrow(
+                    """UPDATE mc_tasks
+                       SET provider_thread_id=$1,
+                           first_request_id=$2,
+                           first_request_seen=true,
+                           bootstrap_consumed=true,
+                           status='processing',
+                           last_request_at=now(),
+                           updated_at=now()
+                       WHERE id=$3::uuid
+                         AND COALESCE(first_request_seen, false) = false
+                         AND COALESCE(bootstrap_consumed, false) = false
+                         AND provider_thread_id IS NULL
+                         AND deleted_at IS NULL
+                         AND NOT EXISTS (
+                             SELECT 1 FROM mc_tasks WHERE provider_thread_id=$1
+                         )
+                       RETURNING *""",
+                    provider_thread_id,
+                    request_id,
+                    str(task_id),
+                )
+        return dict(row) if row else None
+
+    @classmethod
+    async def disable_task_api_key(cls, task_id: str, owner_user_id: str) -> dict | None:
+        """Disable the current ``scope='task'`` child key of an owned Task.
+
+        The key row is retained (disabled) so historical request-log lineage
+        remains resolvable; only ``Task.api_key_id`` is cleared.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """UPDATE mc_tasks SET api_key_id=NULL, updated_at=now()
+                       WHERE id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL
+                       RETURNING api_key_id""",
+                    str(task_id), str(owner_user_id),
+                )
+                if not row or not row["api_key_id"]:
+                    return None
+                await conn.execute(
+                    "UPDATE api_keys SET disabled=true WHERE id=$1",
+                    row["api_key_id"],
+                )
+        return {"task_id": str(task_id), "key_id": row["api_key_id"], "disabled": True}
+
+    @classmethod
+    async def rotate_task_api_key(
+        cls,
+        task_id: str,
+        owner_user_id: str,
+        *,
+        usage_limit: dict | None = None,
+        expires_at=None,
+    ) -> dict | None:
+        """Stage a replacement ``scope='task'`` key for an owned Task.
+
+        Creates the new child (same parent/filter/provider), atomically moves
+        ``Task.api_key_id`` to it, and leaves the old key enabled. The caller is
+        responsible for pushing the new LLM config to the live node session and
+        only then disabling the old key via ``disable_api_key_by_id``; on
+        node-config failure the caller disables the new key and restores the
+        old pointer (see ``restore_task_api_key_id``).
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                task = await conn.fetchrow(
+                    """SELECT api_key_id, parent_api_key_id, provider
+                       FROM mc_tasks
+                       WHERE id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL
+                       FOR UPDATE""",
+                    str(task_id), str(owner_user_id),
+                )
+                if not task or not task["parent_api_key_id"]:
+                    return None
+                old_key_id = task["api_key_id"]
+                replacement = await cls._create_child_api_key(
+                    conn, int(task["parent_api_key_id"]),
+                    name=f"task:{task_id}",
+                    usage_limit=usage_limit, expires_at=expires_at,
+                    provider=task["provider"], scope="task",
+                )
+                await conn.execute(
+                    "UPDATE mc_tasks SET api_key_id=$1, updated_at=now() WHERE id=$2::uuid",
+                    replacement["id"], str(task_id),
+                )
+                return {
+                    "task_id": str(task_id),
+                    "old_key_id": old_key_id,
+                    "new_key_id": replacement["id"],
+                    "key": replacement["key"],
+                    "version": replacement["version"],
+                    "key_masked": f"{replacement['key'][:7]}...{replacement['key'][-4:]}",
+                    "expires_at": replacement.get("expires_at"),
+                    "usage_limit": cls._loads_json(replacement.get("usage_limit"), {}) or {},
+                }
+
+    @classmethod
+    async def disable_api_key_by_id(cls, key_id: int) -> bool:
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE api_keys SET disabled=true WHERE id=$1 AND disabled=false",
+                key_id,
+            )
+        return result == "UPDATE 1"
+
+    @classmethod
+    async def restore_task_api_key_id(
+        cls, task_id: str, owner_user_id: str, key_id: int
+    ) -> bool:
+        """Point a Task back at a prior key after a staged rotation failed."""
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                """UPDATE mc_tasks SET api_key_id=$1, updated_at=now()
+                   WHERE id=$2::uuid AND user_id=$3::uuid AND deleted_at IS NULL""",
+                key_id, str(task_id), str(owner_user_id),
+            )
+        return result == "UPDATE 1"
 
     @classmethod
     async def reap_stale_editor_sessions(
@@ -4486,6 +5312,39 @@ class PostgresClient:
             )
         return [dict(row) for row in rows]
 
+    async def update_editor_session_metadata(
+        cls,
+        editor_id: str,
+        session_id: str,
+        *,
+        task_name: str | None = None,
+        models: list[str] | None = None,
+        usage_limit: dict | None = None,
+        expires_at=None,
+    ) -> dict | None:
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow("SELECT api_key_id FROM editor_sessions WHERE editor_id=$1 AND id=$2 FOR UPDATE", editor_id, session_id)
+                if not row:
+                    return None
+                updated = await conn.fetchrow(
+                    """UPDATE editor_sessions SET
+                        task_name=COALESCE($1, task_name),
+                        models_json=COALESCE($2::jsonb, models_json),
+                        updated_at=now()
+                    WHERE editor_id=$3 AND id=$4 RETURNING *""",
+                    task_name.strip() if task_name is not None else None,
+                    cls._dumps([str(item).strip() for item in (models or []) if str(item).strip()]) if models is not None else None,
+                    editor_id,
+                    session_id,
+                )
+                if row["api_key_id"] and (usage_limit is not None or expires_at is not None):
+                    await cls.update_api_key(row["api_key_id"], {
+                        "usage_limit": usage_limit or {},
+                        "expires_at": expires_at,
+                    })
+        return dict(updated) if updated else None
+
     @classmethod
     async def set_editor_session_model(
         cls, editor_id: str, session_id: str, model: str
@@ -4509,6 +5368,23 @@ class PostgresClient:
         return dict(row) if row else None
 
     @classmethod
+    async def set_editor_session_mode(
+        cls, editor_id: str, session_id: str, mode: str
+    ) -> dict | None:
+        """Persist the provider-native mode; the node applies it on next turn."""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE editor_sessions SET mode=$1, updated_at=now()
+                WHERE editor_id=$2 AND id=$3
+                    AND status IN ('pending_first_request', 'active')
+                RETURNING *""",
+                mode,
+                editor_id,
+                session_id,
+            )
+        return dict(row) if row else None
+
+    @classmethod
     async def set_editor_session_status(cls, editor_id: str, session_id: str, status: str) -> dict | None:
         allowed = {"provisioning", "pending_first_request", "active", "closed", "error"}
         if status not in allowed:
@@ -4526,11 +5402,13 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist,
+                    editor_provider_whitelist, editor_provider_blacklist,
                     model_whitelist, model_blacklist, selection_strategy, thinking_config, group_ids,
                     usage_limit, expires_at)
-                VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9::jsonb, $10::jsonb,
-                    $11::jsonb, CASE WHEN $12::double precision IS NULL THEN NULL ELSE to_timestamp($12::double precision) END)
-                RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist,
+                VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12::jsonb,
+                    $13::jsonb, CASE WHEN $14::double precision IS NULL THEN NULL ELSE to_timestamp($14::double precision) END)
+                RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                    editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
                     model_blacklist, selection_strategy, thinking_config, disabled, group_ids, usage_limit,
                     extract(epoch from expires_at) AS expires_at""",
                 f"sk-{secrets.token_urlsafe(32)}",
@@ -4538,6 +5416,8 @@ class PostgresClient:
                 cls._dumps(data.get("rate_limit", {})),
                 cls._dumps(data.get("provider_whitelist", [])),
                 cls._dumps(data.get("provider_blacklist", [])),
+                cls._dumps(cls._normalize_editor_providers(data.get("editor_provider_whitelist", []))),
+                cls._dumps(cls._normalize_editor_providers(data.get("editor_provider_blacklist", []))),
                 cls._dumps(data.get("model_whitelist", [])),
                 cls._dumps(data.get("model_blacklist", [])),
                 strategy,
@@ -4572,7 +5452,7 @@ class PostgresClient:
             return [str(v).strip() for v in value if str(v).strip()]
 
         for field, label in (
-            ("provider_whitelist", "渠道白名单"),
+            ("provider_whitelist", "渠道标签白名单"),
             ("model_whitelist", "模型白名单"),
         ):
             parent_values = clean_list(parent.get(field))
@@ -4589,7 +5469,23 @@ class PostgresClient:
             result[field] = child_values
 
         for field, label in (
-            ("provider_blacklist", "渠道黑名单"),
+            ("editor_provider_whitelist", "编辑器客户端白名单"),
+        ):
+            parent_values = cls._normalize_editor_providers(parent.get(field))
+            child_values = cls._normalize_editor_providers(data.get(field)) if data.get(field) is not None else []
+            if not child_values:
+                result[field] = parent_values
+                continue
+            if parent_values:
+                extra = [v for v in child_values if v not in set(parent_values)]
+                if extra:
+                    raise ValueError(
+                        f"子 Key 的{label}不能超出父 Key 范围，越权项：{', '.join(sorted(extra))}"
+                    )
+            result[field] = child_values
+
+        for field, label in (
+            ("provider_blacklist", "渠道标签黑名单"),
             ("model_blacklist", "模型黑名单"),
         ):
             parent_values = clean_list(parent.get(field))
@@ -4598,6 +5494,13 @@ class PostgresClient:
             merged = list(dict.fromkeys(child_values + parent_values))
             result[field] = merged
             del label
+
+        parent_editor_blacklist = cls._normalize_editor_providers(parent.get("editor_provider_blacklist"))
+        child_editor_blacklist = (
+            cls._normalize_editor_providers(data.get("editor_provider_blacklist"))
+            if data.get("editor_provider_blacklist") is not None else []
+        )
+        result["editor_provider_blacklist"] = list(dict.fromkeys(child_editor_blacklist + parent_editor_blacklist))
 
         parent_usage = parent.get("usage_limit") if isinstance(parent.get("usage_limit"), dict) else {}
         child_usage_raw = data.get("usage_limit")
@@ -4681,6 +5584,7 @@ class PostgresClient:
                     for fld, default in (
                         ("rate_limit", {}), ("thinking_config", {}), ("usage_limit", {}),
                         ("provider_whitelist", []), ("provider_blacklist", []),
+                        ("editor_provider_whitelist", []), ("editor_provider_blacklist", []),
                         ("model_whitelist", []), ("model_blacklist", []), ("group_ids", []),
                     )
                 }
@@ -4700,13 +5604,15 @@ class PostgresClient:
                 row = await conn.fetchrow(
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy, thinking_config,
                         user_id, vm_id, group_ids, parent_id, expires_at, usage_limit, version, label, scope
-                    ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9::jsonb,
-                        $10,$11,$12::jsonb,$13,
-                        CASE WHEN $14::double precision IS NULL THEN NULL ELSE to_timestamp($14::double precision) END,
-                        $15::jsonb,1,$16,'copy')
+                    ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,
+                        $12,$13,$14::jsonb,$15,
+                        CASE WHEN $16::double precision IS NULL THEN NULL ELSE to_timestamp($16::double precision) END,
+                        $17::jsonb,1,$18,'copy')
                     RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy, thinking_config,
                         disabled, user_id, vm_id, group_ids, parent_id,
                         extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope,
@@ -4716,6 +5622,8 @@ class PostgresClient:
                     cls._dumps(rate_limit),
                     cls._dumps(narrowed["provider_whitelist"]),
                     cls._dumps(narrowed["provider_blacklist"]),
+                    cls._dumps(narrowed["editor_provider_whitelist"]),
+                    cls._dumps(narrowed["editor_provider_blacklist"]),
                     cls._dumps(narrowed["model_whitelist"]),
                     cls._dumps(narrowed["model_blacklist"]),
                     strategy,
@@ -4754,6 +5662,7 @@ class PostgresClient:
                             for fld, default in (
                                 ("usage_limit", {}),
                                 ("provider_whitelist", []), ("provider_blacklist", []),
+                                ("editor_provider_whitelist", []), ("editor_provider_blacklist", []),
                                 ("model_whitelist", []), ("model_blacklist", []),
                             )
                         }
@@ -4762,6 +5671,8 @@ class PostgresClient:
                         )
                         provider_whitelist = narrowed["provider_whitelist"]
                         provider_blacklist = narrowed["provider_blacklist"]
+                        editor_provider_whitelist = narrowed["editor_provider_whitelist"]
+                        editor_provider_blacklist = narrowed["editor_provider_blacklist"]
                         model_whitelist = narrowed["model_whitelist"]
                         model_blacklist = narrowed["model_blacklist"]
                         usage_limit = narrowed["usage_limit"]
@@ -4774,6 +5685,8 @@ class PostgresClient:
                         # 父已被删（parent_id 置 NULL 前的竞态）——按普通 Key 处理。
                         provider_whitelist = data.get("provider_whitelist", [])
                         provider_blacklist = data.get("provider_blacklist", [])
+                        editor_provider_whitelist = cls._normalize_editor_providers(data.get("editor_provider_whitelist", []))
+                        editor_provider_blacklist = cls._normalize_editor_providers(data.get("editor_provider_blacklist", []))
                         model_whitelist = data.get("model_whitelist", [])
                         model_blacklist = data.get("model_blacklist", [])
                         usage_limit = cls._normalize_usage_limit(data.get("usage_limit"))
@@ -4781,24 +5694,30 @@ class PostgresClient:
                 else:
                     provider_whitelist = data.get("provider_whitelist", [])
                     provider_blacklist = data.get("provider_blacklist", [])
+                    editor_provider_whitelist = cls._normalize_editor_providers(data.get("editor_provider_whitelist", []))
+                    editor_provider_blacklist = cls._normalize_editor_providers(data.get("editor_provider_blacklist", []))
                     model_whitelist = data.get("model_whitelist", [])
                     model_blacklist = data.get("model_blacklist", [])
                     usage_limit = cls._normalize_usage_limit(data.get("usage_limit"))
                     expires_at = cls._epoch_to_seconds(data.get("expires_at"))
                 row = await conn.fetchrow(
                     """UPDATE api_keys SET name=$1, rate_limit=$2::jsonb, provider_whitelist=$3::jsonb,
-                        provider_blacklist=$4::jsonb, model_whitelist=$5::jsonb, model_blacklist=$6::jsonb,
-                        selection_strategy=$7, thinking_config=$8::jsonb, group_ids=$9::jsonb,
-                        usage_limit=$10::jsonb,
-                        expires_at=CASE WHEN $11::double precision IS NULL THEN NULL ELSE to_timestamp($11::double precision) END
-                    WHERE id=$12
-                    RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist,
+                        provider_blacklist=$4::jsonb, editor_provider_whitelist=$5::jsonb,
+                        editor_provider_blacklist=$6::jsonb, model_whitelist=$7::jsonb, model_blacklist=$8::jsonb,
+                        selection_strategy=$9, thinking_config=$10::jsonb, group_ids=$11::jsonb,
+                        usage_limit=$12::jsonb,
+                        expires_at=CASE WHEN $13::double precision IS NULL THEN NULL ELSE to_timestamp($13::double precision) END
+                    WHERE id=$14
+                    RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
                         model_blacklist, selection_strategy, thinking_config, disabled, group_ids, parent_id,
                         usage_limit, extract(epoch from expires_at) AS expires_at, scope""",
                     data.get("name", ""),
                     cls._dumps(data.get("rate_limit", {})),
                     cls._dumps(provider_whitelist),
                     cls._dumps(provider_blacklist),
+                    cls._dumps(editor_provider_whitelist),
+                    cls._dumps(editor_provider_blacklist),
                     cls._dumps(model_whitelist),
                     cls._dumps(model_blacklist),
                     strategy,
@@ -4829,12 +5748,14 @@ class PostgresClient:
             strategy = DEFAULT_SELECTION_STRATEGY
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, user_id, vm_id) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, $9::jsonb, $10, $11) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id",
+                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, user_id, vm_id) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12, $13) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id",
                 f"sk-{secrets.token_urlsafe(32)}",
                 data.get("name", ""),
                 cls._dumps(data.get("rate_limit", {})),
                 cls._dumps(data.get("provider_whitelist", [])),
                 cls._dumps(data.get("provider_blacklist", [])),
+                cls._dumps(cls._normalize_editor_providers(data.get("editor_provider_whitelist", []))),
+                cls._dumps(cls._normalize_editor_providers(data.get("editor_provider_blacklist", []))),
                 cls._dumps(data.get("model_whitelist", [])),
                 cls._dumps(data.get("model_blacklist", [])),
                 strategy,
@@ -4848,7 +5769,7 @@ class PostgresClient:
     async def list_api_keys_by_user(cls, user_id: str) -> list[dict]:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys WHERE user_id=$1 ORDER BY id",
+                "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys WHERE user_id=$1 ORDER BY id",
                 str(user_id),
             )
         return [cls._api_key_row(r) for r in rows]
@@ -4862,7 +5783,7 @@ class PostgresClient:
         """
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys WHERE id=$1 AND user_id=$2",
+                "SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, extract(epoch from created_at) AS created_at FROM api_keys WHERE id=$1 AND user_id=$2",
                 key_id, str(user_id),
             )
         return cls._api_key_row(row) if row else None
@@ -4890,6 +5811,8 @@ class PostgresClient:
                 "rate_limit": key.get("rate_limit", {}),
                 "provider_whitelist": whitelist,
                 "provider_blacklist": blacklist,
+                "editor_provider_whitelist": key.get("editor_provider_whitelist", []),
+                "editor_provider_blacklist": key.get("editor_provider_blacklist", []),
                 "model_whitelist": key.get("model_whitelist", []),
                 "model_blacklist": key.get("model_blacklist", []),
                 "selection_strategy": key.get("selection_strategy", DEFAULT_SELECTION_STRATEGY),
@@ -4928,15 +5851,16 @@ class PostgresClient:
                 child = await conn.fetchrow(
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy,
                         thinking_config, user_id, vm_id, group_ids, parent_id,
                         expires_at, usage_limit, version, label, scope
-                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                     RETURNING id, key, name, disabled, parent_id, expires_at, usage_limit,
                         version, label, scope""",
                     key_value, old["name"], old["rate_limit"], old["provider_whitelist"],
-                    old["provider_blacklist"], old["model_whitelist"], old["model_blacklist"],
-                    old["selection_strategy"], old["thinking_config"], old["user_id"], old["vm_id"],
+                    old["provider_blacklist"], old["editor_provider_whitelist"], old["editor_provider_blacklist"],
+                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"], old["thinking_config"], old["user_id"], old["vm_id"],
                     old["group_ids"], old["parent_id"], old["expires_at"], old["usage_limit"],
                     int(old["version"] or 1) + 1, old["label"], old["scope"],
                 )
@@ -4982,15 +5906,16 @@ class PostgresClient:
                 child = await conn.fetchrow(
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist,
                         model_whitelist, model_blacklist, selection_strategy,
                         thinking_config, user_id, vm_id, group_ids, parent_id,
                         expires_at, usage_limit, version, label, scope
-                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                     RETURNING id, key, name, disabled, parent_id, expires_at, usage_limit,
                         version, label, scope""",
                     key_value, old["name"], old["rate_limit"], old["provider_whitelist"],
-                    old["provider_blacklist"], old["model_whitelist"], old["model_blacklist"],
-                    old["selection_strategy"], old["thinking_config"], old["user_id"], old["vm_id"],
+                    old["provider_blacklist"], old["editor_provider_whitelist"], old["editor_provider_blacklist"],
+                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"], old["thinking_config"], old["user_id"], old["vm_id"],
                     old["group_ids"], old["parent_id"], old["expires_at"], old["usage_limit"],
                     int(old["version"] or 1) + 1, old["label"], old["scope"],
                 )
@@ -5005,7 +5930,7 @@ class PostgresClient:
     async def toggle_api_key_disabled(cls, key_id: int, disabled: bool) -> dict | None:
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled",
+                "UPDATE api_keys SET disabled=$1 WHERE id=$2 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled",
                 disabled, key_id,
             )
         return cls._api_key_row(row) if row else None
@@ -5305,8 +6230,93 @@ class PostgresClient:
             )
         return result
 
+    # ==================== Account Auth States ====================
+    # device_code 型授权需扫描器每秒轮询；callback 型只等浏览器回调。两类同表，
+    # 靠 task_type 区分。expires_at 是列，扫描按时间过滤 + 每轮清扫过期行——
+    # 取代旧的 Redis 全库 SCAN（成本随 keyspace 线性恶化）。
+
+    @classmethod
+    async def upsert_account_auth_state(cls, state: str, data: dict) -> None:
+        """写入/更新一条授权任务。data 是全量 payload，含 expires_at（unix 秒）。"""
+        if not cls.pool or not state:
+            return
+        data = data or {}
+        expires_at = float(data.get("expires_at") or 0) or (time.time() + 900)
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO account_auth_states
+                    (state, provider, task_type, status, next_poll_at, created_at, expires_at, data)
+                VALUES ($1, $2, $3, $4, $5, to_timestamp($6), to_timestamp($7), $8::jsonb)
+                ON CONFLICT (state) DO UPDATE SET
+                    provider = EXCLUDED.provider,
+                    task_type = EXCLUDED.task_type,
+                    status = EXCLUDED.status,
+                    next_poll_at = EXCLUDED.next_poll_at,
+                    expires_at = EXCLUDED.expires_at,
+                    data = EXCLUDED.data
+                """,
+                state,
+                str(data.get("provider") or ""),
+                data.get("task_type"),
+                data.get("status"),
+                (float(data["next_poll_at"]) if data.get("next_poll_at") is not None else None),
+                float(data.get("created_at") or time.time()),
+                expires_at,
+                cls._dumps(data),
+            )
+
+    @classmethod
+    async def get_account_auth_state(cls, state: str) -> dict | None:
+        """按 state 读一条未过期的授权任务；过期或不存在返回 None。"""
+        if not cls.pool or not state:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT data FROM account_auth_states WHERE state = $1 AND expires_at > now()",
+                state,
+            )
+        if not row:
+            return None
+        return cls._loads_json(row["data"], {})
+
+    @classmethod
+    async def delete_account_auth_state(cls, state: str) -> None:
+        if not cls.pool or not state:
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute("DELETE FROM account_auth_states WHERE state = $1", state)
+
+    @classmethod
+    async def list_pending_device_code_states(cls) -> list[tuple[str, dict]]:
+        """列出未过期的 pending device_code 任务 → [(state, data)]。走复合索引，不扫全表。"""
+        if not cls.pool:
+            return []
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT state, data FROM account_auth_states
+                WHERE task_type = 'device_code' AND status = 'pending' AND expires_at > now()
+                """
+            )
+        return [(r["state"], cls._loads_json(r["data"], {})) for r in rows]
+
+    @classmethod
+    async def delete_expired_account_auth_states(cls) -> int:
+        """清扫所有过期授权任务（含 callback 型），返回删除行数。扫描器每轮调用。"""
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM account_auth_states WHERE expires_at <= now()")
+        try:
+            return int(result.split()[-1])
+        except (ValueError, IndexError):
+            return 0
+
     # ==================== Model Metadata ====================
     MODEL_METADATA_DEFAULT_KEY = "model_metadata_default"
+
+
 
     @classmethod
     async def find_models_by_context_length(cls, limit: int, tolerance: float = 0.02) -> list[str]:
@@ -5383,7 +6393,12 @@ class PostgresClient:
 
     @classmethod
     async def load_model_catalog_source(cls) -> dict:
-        """Read the complete model catalog from one consistent DB snapshot."""
+        """Read the complete model catalog from one consistent DB snapshot.
+
+        model_groups 现在是唯一真相源：custom 行（kind='custom'）是路由组，real 行
+        （kind='real'）承载真实模型元数据（metadata 列）。二者同表，由 kind 区分。
+        default 元数据仍存 app_config（全局默认，不属于任何具体模型）。
+        """
         if not cls.pool:
             return {"groups": {}, "metadata": [], "default": {}}
         async with cls.pool.acquire() as conn:
@@ -5392,27 +6407,28 @@ class PostgresClient:
                 readonly=True,
             ):
                 group_rows = await conn.fetch(
-                    "SELECT name, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, schemes, active_scheme, created_at "
+                    "SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at "
                     "FROM model_groups ORDER BY created_at ASC, name"
-                )
-                metadata_rows = await conn.fetch(
-                    "SELECT model_id, data FROM model_metadata ORDER BY model_id"
                 )
                 default_row = await conn.fetchrow(
                     "SELECT data FROM app_config WHERE key=$1",
                     cls.MODEL_METADATA_DEFAULT_KEY,
                 )
 
-        groups = {
-            row["name"]: cls._model_group_row(row)
-            for row in group_rows
-        }
-        metadata = []
-        for row in metadata_rows:
-            data = cls._loads_json(row["data"], {})
-            data = dict(data) if isinstance(data, dict) else {}
-            data["model_id"] = row["model_id"]
-            metadata.append(data)
+        groups: dict[str, dict] = {}
+        metadata: list[dict] = []
+        for row in group_rows:
+            parsed = cls._model_group_row(row)
+            if parsed is None:
+                continue
+            name = parsed["name"]
+            groups[name] = parsed
+            # real 行：把 metadata 列展开成「以 model_id 为键的元数据记录」，
+            # 与旧 model_metadata 表的产出形状一致，供 snapshot 的 _metadata_by_id 消费。
+            if parsed.get("kind") == "real":
+                record = dict(parsed.get("metadata") or {})
+                record["model_id"] = name
+                metadata.append(record)
         default = cls._loads_json(default_row["data"], {}) if default_row else {}
         return {
             "groups": groups,
@@ -5504,6 +6520,98 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             return await conn.fetchval("SELECT COUNT(*) FROM model_metadata")
 
+    # ==================== Real-model metadata (model_groups kind='real') ====================
+    # 真实模型元数据现在落在 model_groups 的 kind='real' 行（metadata 列承载元数据 dict）。
+    # 下列方法是对这类行的读写入口；custom 路由组不得被这些入口改写——同名 custom 行受保护。
+
+    @classmethod
+    def _real_metadata_normalized(cls, model_id: str, metadata: dict) -> dict:
+        payload = {
+            str(k): v for k, v in (metadata or {}).items()
+            if str(k) not in {"model_id", "system_id", "id"}
+        }
+        return {
+            "name": model_id,
+            "kind": "real",
+            "enabled": True,
+            "remark": "",
+            "models": [],
+            "aliases": [],
+            "provider_whitelist": [],
+            "provider_blacklist": [],
+            "selection_strategy": DEFAULT_SELECTION_STRATEGY,
+            "backup_model_group": "",
+            "response_model": "",
+            "metadata_model": "",
+            "metadata": payload,
+            "schemes": [],
+            "active_scheme": "",
+        }
+
+    @classmethod
+    async def upsert_real_model_metadata(cls, model_id: str, metadata: dict) -> dict:
+        """Upsert a kind='real' metadata row. Refuses to clobber a custom group."""
+        model_id = (model_id or "").strip()
+        if not model_id:
+            raise ValueError("model_id 必填")
+        normalized = cls._real_metadata_normalized(model_id, metadata)
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                existing_kind = await conn.fetchval(
+                    "SELECT kind FROM model_groups WHERE name=$1", model_id
+                )
+                if existing_kind is not None and existing_kind != "real":
+                    raise ValueError(
+                        f"模型 {model_id!r} 已是自定义模型组，不能直接覆盖其元数据"
+                    )
+                row = await cls._upsert_model_group_on_connection(conn, normalized)
+        return cls._model_group_row(row)
+
+    @classmethod
+    async def delete_real_model_metadata(cls, model_id: str) -> bool:
+        """Delete a real-model metadata row; never touches custom groups."""
+        if not cls.pool:
+            return False
+        async with cls.pool.acquire() as conn:
+            kind = await conn.fetchval(
+                "SELECT kind FROM model_groups WHERE name=$1 AND kind='real'", model_id
+            )
+            if kind is None:
+                return False
+            result = await conn.execute(
+                "DELETE FROM model_groups WHERE name=$1 AND kind='real'", model_id
+            )
+        return result.endswith("1")
+
+    @classmethod
+    async def bulk_upsert_real_model_metadata(cls, items: list[dict]) -> int:
+        """批量 upsert real 元数据行。同名 custom 组的条目跳过（不覆盖）。"""
+        if not cls.pool or not items:
+            return 0
+        written = 0
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                for item in items:
+                    model_id = (item.get("model_id") or item.get("id") or "").strip()
+                    if not model_id:
+                        continue
+                    existing_kind = await conn.fetchval(
+                        "SELECT kind FROM model_groups WHERE name=$1", model_id
+                    )
+                    if existing_kind is not None and existing_kind != "real":
+                        continue
+                    normalized = cls._real_metadata_normalized(model_id, item)
+                    await cls._upsert_model_group_on_connection(conn, normalized)
+                    written += 1
+        return written
+
+    @classmethod
+    async def count_real_model_metadata(cls) -> int:
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchval("SELECT COUNT(*) FROM model_groups WHERE kind='real'")
+
     # ==================== Provider Models ====================
 
     @classmethod
@@ -5515,10 +6623,7 @@ class PostgresClient:
             return {
                 "upstream_model_id": upstream_id,
                 "model_id": model_id or upstream_id,
-                "max_tokens": cls._optional_int(item.get("max_tokens")),
                 "account_tpm": cls._optional_int(item.get("account_tpm")),
-                "thinking_mode": (str(item.get("thinking_mode") or "").strip() or None),
-                "thinking_max_tokens": cls._optional_int(item.get("thinking_max_tokens")),
                 "extra_config": extra_config,
             }
         upstream_id = str(item[0] if len(item) > 0 else "").strip()
@@ -5526,10 +6631,7 @@ class PostgresClient:
         return {
             "upstream_model_id": upstream_id,
             "model_id": model_id,
-            "max_tokens": None,
             "account_tpm": None,
-            "thinking_mode": None,
-            "thinking_max_tokens": None,
             "extra_config": {},
         }
 
@@ -5547,7 +6649,7 @@ class PostgresClient:
     async def list_provider_models(cls, provider: str | None = None, lite: bool = False) -> list[dict]:
         if not cls.pool:
             return []
-        fields = "upstream_model_id, model_id" if lite else "provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config"
+        fields = "upstream_model_id, model_id" if lite else "provider, upstream_model_id, model_id, account_tpm, extra_config"
         async with cls.pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
@@ -5558,7 +6660,16 @@ class PostgresClient:
                     f"SELECT {fields} FROM provider_models WHERE provider=$1 ORDER BY upstream_model_id",
                     provider,
                 )
-        return [dict(r) for r in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            # asyncpg 默认将 json/jsonb 返回为 JSON 文本；在 DB 边界统一还原，
+            # 否则下游的 isinstance(..., dict) 会把 extra_config 静默当成空配置。
+            item["extra_config"] = cls._loads_json(item.get("extra_config"), {})
+            if not isinstance(item["extra_config"], dict):
+                item["extra_config"] = {}
+            result.append(item)
+        return result
 
     @classmethod
     async def upsert_provider_model(
@@ -5567,10 +6678,7 @@ class PostgresClient:
         upstream_model_id: str,
         model_id: str,
         *,
-        max_tokens: int | None = None,
         account_tpm: int | None = None,
-        thinking_mode: str | None = None,
-        thinking_max_tokens: int | None = None,
         extra_config: dict | None = None,
     ) -> None:
         if not cls.pool:
@@ -5578,23 +6686,17 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config)
-                VALUES($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                INSERT INTO provider_models(provider, upstream_model_id, model_id, account_tpm, extra_config)
+                VALUES($1, $2, $3, $4, $5::jsonb)
                 ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
                     model_id=EXCLUDED.model_id,
-                    max_tokens=EXCLUDED.max_tokens,
                     account_tpm=EXCLUDED.account_tpm,
-                    thinking_mode=EXCLUDED.thinking_mode,
-                    thinking_max_tokens=EXCLUDED.thinking_max_tokens,
                     extra_config=EXCLUDED.extra_config
                 """,
                 provider,
                 upstream_model_id,
                 model_id,
-                cls._optional_int(max_tokens),
                 cls._optional_int(account_tpm),
-                (str(thinking_mode or "").strip() or None),
-                cls._optional_int(thinking_max_tokens),
                 cls._dumps(extra_config or {}),
             )
 
@@ -5629,23 +6731,17 @@ class PostgresClient:
                 for payload in payloads:
                     await conn.execute(
                         """
-                        INSERT INTO provider_models(provider, upstream_model_id, model_id, max_tokens, account_tpm, thinking_mode, thinking_max_tokens, extra_config)
-                        VALUES($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+                        INSERT INTO provider_models(provider, upstream_model_id, model_id, account_tpm, extra_config)
+                        VALUES($1, $2, $3, $4, $5::jsonb)
                         ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
                             model_id=EXCLUDED.model_id,
-                            max_tokens=EXCLUDED.max_tokens,
                             account_tpm=EXCLUDED.account_tpm,
-                            thinking_mode=EXCLUDED.thinking_mode,
-                            thinking_max_tokens=EXCLUDED.thinking_max_tokens,
                             extra_config=EXCLUDED.extra_config
                         """,
                         provider,
                         payload["upstream_model_id"],
                         payload["model_id"],
-                        payload["max_tokens"],
                         payload["account_tpm"],
-                        payload["thinking_mode"],
-                        payload["thinking_max_tokens"],
                         cls._dumps(payload["extra_config"]),
                     )
         return len(payloads)
@@ -5657,6 +6753,16 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             return await conn.fetchval(
                 "SELECT COUNT(*) FROM provider_models WHERE provider=$1", provider
+            )
+
+    @classmethod
+    async def count_provider_accounts(cls, provider: str) -> int:
+        """Count account rows without loading any credential payload."""
+        if not cls.pool:
+            return 0
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT COUNT(*) FROM provider_accounts WHERE provider_name=$1", provider
             )
 
     @classmethod
@@ -5688,6 +6794,72 @@ class PostgresClient:
             )
 
     # ==================== Data Cleanup ====================
+    @classmethod
+    async def reconcile_stale_request_logs(
+        cls,
+        max_age_minutes: int = 10,
+        batch_size: int = 1000,
+    ) -> int:
+        """Close started request logs that never received a terminal snapshot.
+
+        Client disconnects, process termination, or writer queue loss can leave a
+        metadata row in ``requesting`` forever. Only rows older than the safety
+        window are touched; batches use SKIP LOCKED to avoid contending with live
+        finalization.
+        """
+        if not cls.pool:
+            return 0
+        max_age_minutes = max(1, int(max_age_minutes))
+        batch_size = max(1, min(int(batch_size), 10_000))
+        reconciled = 0
+        async with cls.pool.acquire() as conn:
+            while True:
+                rows = await conn.fetch(
+                    """
+                    WITH stale AS (
+                        SELECT id
+                        FROM request_logs
+                        WHERE status = 'requesting'
+                          AND created_at < now() - make_interval(mins => $1)
+                        ORDER BY id
+                        LIMIT $2
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE request_logs AS logs
+                    SET success = false,
+                        status = 'cancelled',
+                        duration_ms = GREATEST(
+                            logs.duration_ms,
+                            LEAST(
+                                2147483647::bigint,
+                                floor(extract(epoch FROM (now() - logs.created_at)) * 1000)::bigint
+                            )::integer,
+                            1
+                        ),
+                        error = CASE
+                            WHEN coalesce(logs.error, '') = ''
+                            THEN 'request cancelled or connection lost before finalization'
+                            ELSE logs.error
+                        END
+                    FROM stale
+                    WHERE logs.id = stale.id
+                    RETURNING logs.id
+                    """,
+                    max_age_minutes,
+                    batch_size,
+                )
+                batch = len(rows)
+                reconciled += batch
+                if batch < batch_size:
+                    break
+        if reconciled:
+            logger.warning(
+                "修复遗留 requesting 请求日志: {} 行（超过 {} 分钟）",
+                reconciled,
+                max_age_minutes,
+            )
+        return reconciled
+
     @classmethod
     async def clean_response_bodies(cls, keep_hours: int = 24):
         """已停用：改由归档动作整行 DELETE 处理 body。

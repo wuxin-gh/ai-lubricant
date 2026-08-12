@@ -54,7 +54,7 @@ async def request_session_tunnel(
                 payload = await response.content.read(body_limit + 1)
                 return TunnelResponse(
                     status=response.status,
-                    headers={k: v for k, v in response.headers.items()},
+                    headers={k.lower(): v for k, v in response.headers.items()},
                     body=payload,
                 )
     except aiohttp.ClientError as exc:

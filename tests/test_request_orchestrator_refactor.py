@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 
 import aiohttp
+import pytest
 from fastapi import HTTPException
 
 import main
@@ -33,7 +34,9 @@ def _patch_common(monkeypatch, *, retries=1):
     snapshot = SimpleNamespace(generation=1)
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(_false_group))
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: retries)
     monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: retries)
+    monkeypatch.setattr(main.config.Config, "get_provider_extra_retry_status_codes", lambda provider: set())
     monkeypatch.setattr(main.config.Config, "stream_incomplete_error_enabled", lambda: False)
     monkeypatch.setattr(main.config.Config, "get_rate_limit_status_codes", lambda provider: asyncio.sleep(0, result=[]))
     monkeypatch.setattr(main.config.Config, "get_non_retryable_parameter_errors", lambda: {})
@@ -111,12 +114,61 @@ def test_attempt_defaults_use_selected_routed_model_and_fresh_snapshot(monkeypat
         return [x async for x in main._chat_with_retry_for_model("requested", [], False)]
 
     asyncio.run(collect())
-    assert seen_defaults == [("routed", 1), ("routed", 1)]
+    assert seen_defaults == [("routed", 1)]
     assert acquired == [("routed", 0.7), ("routed", 0.7)]
-    assert [a.release_calls for a in accounts] == [1, 1]
+    # 网络异常先由渠道内层用同一个账号重试，不重新选路。
+    assert [a.release_calls for a in accounts] == [1]
 
 
-def test_empty_non_stream_response_does_not_retry(monkeypatch):
+def test_attempt_preserves_explicit_endpoint_path_over_routed_protocol_row(monkeypatch):
+    _patch_common(monkeypatch, retries=0)
+    explicit_endpoint = {
+        "id": "selected-by-test",
+        "protocol": "anthropic",
+        "path": "/fixed/messages",
+    }
+    routed_endpoint = {
+        "id": "selected-by-request-protocol",
+        "protocol": "responses",
+        "path": "/v1/responses",
+    }
+    captured_kwargs = {}
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            captured_kwargs.update(kwargs)
+            yield {"choices": [{"message": {"content": "ok"}}]}
+
+    account = _Account({
+        "provider": "p",
+        "account": "acct",
+        "routed_model": "m",
+        "endpoint_config": routed_endpoint,
+    })
+
+    async def acquire(**kwargs):
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [chunk async for chunk in main._chat_with_retry_for_model(
+            "m",
+            [],
+            False,
+            request_protocol="responses",
+            _endpoint_config=explicit_endpoint,
+        )]
+
+    asyncio.run(collect())
+
+    assert captured_kwargs["_endpoint_config"] == explicit_endpoint
+    assert captured_kwargs["_endpoint_config"]["path"] == "/fixed/messages"
+
+
+def test_empty_non_stream_response_retries_same_account(monkeypatch):
     _patch_common(monkeypatch, retries=2)
     acquire_calls = 0
 
@@ -143,7 +195,8 @@ def test_empty_non_stream_response_does_not_retry(monkeypatch):
         asyncio.run(collect())
     except main.HTTPException as exc:
         assert exc.status_code == 429
-    assert acquire_calls == 1
+    # 渠道内层 2 次重试均复用同一账号，不重新进入 acquire。
+    assert acquire_calls == 3
 
 
 def test_response_model_reloads_with_attempt_snapshot(monkeypatch):
@@ -202,8 +255,8 @@ def test_response_model_reloads_with_attempt_snapshot(monkeypatch):
         )]
 
     asyncio.run(collect())
-    # 第一次 attempt 使用 generation=1 但失败无输出；第二次使用 generation=2 并输出。
-    assert rewritten == [("public-2", True)]
+    # 网络异常由渠道内层在同一个已选路上下文中重试，因此响应模型保持首次选路快照。
+    assert rewritten == [("public-1", True)]
 
 
 def test_stream_error_after_downstream_started_does_not_retry(monkeypatch):
@@ -357,3 +410,198 @@ def test_non_retryable_4xx_passthrough_without_retry(monkeypatch):
     assert asyncio.run(collect()) == 400
     assert acquire_calls == 1
     assert account.release_calls == 1
+
+
+def test_unknown_404_switches_outer_candidate_without_inner_retry(monkeypatch):
+    """未配置的 404 不在同账号原地重试，但必须交给全局外层重新选路。"""
+    _patch_common(monkeypatch, retries=1)
+    acquire_calls = 0
+    chat_calls = 0
+    accounts = []
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal chat_calls
+            chat_calls += 1
+            if chat_calls == 1:
+                raise HTTPException(status_code=404, detail="upstream route not found")
+            yield {"choices": [{"message": {"content": "ok"}}]}
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        account = _Account({"provider": "p", "account": f"acct-{acquire_calls}", "routed_model": "m"})
+        accounts.append(account)
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [x async for x in main._chat_with_retry_for_model("m", [], False)]
+
+    chunks = asyncio.run(collect())
+    assert acquire_calls == 2, "404 应由外层重新选路"
+    assert chat_calls == 2, "404 不应触发同账号内层重复请求"
+    assert any(isinstance(c, dict) and c.get("choices") for c in chunks)
+    assert [account.release_calls for account in accounts] == [1, 1]
+
+
+def test_repeated_404_uses_exact_global_attempt_budget_then_returns_429(monkeypatch):
+    _patch_common(monkeypatch, retries=0)
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: 2)
+    acquire_calls = 0
+    chat_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal chat_calls
+            chat_calls += 1
+            raise HTTPException(status_code=404, detail="upstream route not found")
+            yield
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        account = _Account({"provider": "p", "account": f"acct-{acquire_calls}", "routed_model": "m"})
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        try:
+            async for _ in main._chat_with_retry_for_model("m", [], False):
+                pass
+        except HTTPException as exc:
+            return exc
+        return None
+
+    exc = asyncio.run(collect())
+    assert exc is not None
+    assert exc.status_code == 429
+    assert exc.detail["upstream_status"] == 404
+    assert exc.detail["retries"] == 2
+    assert acquire_calls == 3
+    assert chat_calls == 3
+
+
+def test_channel_retry_count_four_retries_same_account_before_outer(monkeypatch):
+    """retry_count=4：首次失败后同账号再请求 4 次，全部失败后才进入外层选路。"""
+    _patch_common(monkeypatch, retries=4)
+    # 只给一个外层候选预算，便于精确断言一个候选内：首次 + 4 次重试 = 5 次请求。
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: 0)
+    chat_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal chat_calls
+            chat_calls += 1
+            raise HTTPException(status_code=502, detail=f"failed-{chat_calls}")
+            yield
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+    acquire_calls = 0
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [x async for x in main._chat_with_retry_for_model("m", [], False)]
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(collect())
+    assert exc.value.status_code == 429
+    assert acquire_calls == 1, "渠道内层 4 次重试期间不得重新选路"
+    assert chat_calls == 5, "首次请求失败后应在同账号原地再请求 4 次"
+    assert account.release_calls == 1, "同一候选的并发预占只释放一次"
+
+
+def test_configured_extra_status_code_retries_same_account(monkeypatch):
+    """配置为额外重试状态码的 408：内层同账号原地重试，不重新选路。"""
+    _patch_common(monkeypatch, retries=2)
+    monkeypatch.setattr(
+        main.config.Config,
+        "get_provider_extra_retry_status_codes",
+        lambda provider: {408},
+    )
+    chat_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal chat_calls
+            chat_calls += 1
+            if chat_calls == 1:
+                raise HTTPException(status_code=408, detail="timeout")
+            yield {"choices": [{"message": {"content": "ok"}}]}
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+    acquire_calls = 0
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        return [x async for x in main._chat_with_retry_for_model("m", [], False)]
+
+    chunks = asyncio.run(collect())
+    assert acquire_calls == 1, "408 内层同账号重试，不重新选路"
+    assert chat_calls == 2, "首次 408 后同账号再发一次成功"
+    assert any(isinstance(c, dict) and c.get("choices") for c in chunks)
+    assert account.release_calls == 1
+
+
+def test_global_retry_count_drives_outer_loop_not_channel(monkeypatch):
+    """外层选路次数由全局重试次数决定，不被渠道内层次数覆盖。"""
+    _patch_common(monkeypatch, retries=0)
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: 2)
+    # 渠道内层 0 次：网络异常不内层重试，直接交外层换路。
+
+    chat_calls = 0
+
+    class Client:
+        username = "acct"
+
+        async def chat(self, model, messages, **kwargs):
+            nonlocal chat_calls
+            chat_calls += 1
+            raise aiohttp.ClientConnectionError("network")
+            yield
+
+    account = _Account({"provider": "p", "account": "acct", "routed_model": "m"})
+    acquire_calls = 0
+
+    async def acquire(**kwargs):
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return (Client(), "p", account), {}
+
+    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+
+    async def collect():
+        try:
+            async for _ in main._chat_with_retry_for_model("m", [], False):
+                pass
+        except main.HTTPException as exc:
+            return exc.status_code
+        return None
+
+    assert asyncio.run(collect()) == 429
+    # 全局 2 → 外层 3 次选路；渠道内层 0 → 每次外层只发 1 个请求。
+    # 若渠道次数覆盖全局，total_attempts 会是 1，acquire/chat 只各 1 次。
+    assert acquire_calls == 3
+    assert chat_calls == 3

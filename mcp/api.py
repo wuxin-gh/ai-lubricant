@@ -112,6 +112,40 @@ def _mask_token(t: str) -> str:
     return f"****{tail}"
 
 
+# ── 部署形态推导 ──
+#
+# MCP 生态里混着两类东西，区分它们是「这个进程在哪里跑」的客观事实，不是策略选择：
+#
+#   进程型（stdio）：npx -y @playwright/mcp、filesystem、git MCP。价值就在于操作本地
+#     环境（读工作区、控本机浏览器、跑本地 git）。放服务端则操作的是服务端文件系统，
+#     功能直接失效 —— 所以它天生属于节点，由编辑器 CLI 自己拉起（deploy_scope=session）。
+#   服务型（remote http/sse）：无状态、无本地依赖，放哪都一样。因此服务端统一接一次，
+#     agent 与所有编辑器共用一份配置/token/审计（deploy_scope=server）。
+#
+# 因此不给使用者「部署到哪」的选择题：stdio 选服务端会操作错机器，remote 选会话是
+# 重复连同一端点，两个错误组合都没有正当用途。想让 stdio 全局可用，走 node_hosted
+# （节点上托管 + 经节点隧道代理成 remote），而不是在服务端造 stdio 沙箱。
+
+DEPLOY_SCOPE_SERVER = "server"
+DEPLOY_SCOPE_SESSION = "session"
+DEPLOY_SCOPE_NODE_HOSTED = "node_hosted"
+
+_REMOTE_TRANSPORTS = {"sse", "streamable-http", "http", "websocket", "ws"}
+
+
+def derive_deploy_scope(transport: str | None, url: str | None = None) -> str:
+    """按 transport 客观推导部署形态。remote 类 → server；stdio 类 → session。
+
+    url 只作兜底：有 url 却没写明 transport 的，按远程处理（历史数据里存在这种行）。
+    """
+    t = (transport or "").strip().lower()
+    if t in _REMOTE_TRANSPORTS:
+        return DEPLOY_SCOPE_SERVER
+    if t == "stdio":
+        return DEPLOY_SCOPE_SESSION
+    return DEPLOY_SCOPE_SERVER if (url or "").strip() else DEPLOY_SCOPE_SESSION
+
+
 # ── Request/Response models ──
 
 class CreateMCPServiceRequest(BaseModel):
@@ -130,6 +164,8 @@ class CreateMCPServiceRequest(BaseModel):
     docs_url: str | None = None
     install_command: str | None = None
     source: str | None = None
+    market_id: str | None = None
+    market_version: str = ""
     template: bool = False
     enabled: bool = True
 
@@ -912,14 +948,23 @@ async def create_service(request: CreateMCPServiceRequest, authorization: str | 
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
+    scope = derive_deploy_scope(request.transport, request.url)
+    # session 形态（stdio）没有「安装」动作：它只是让使用者的 MCP 选项里多一个可选项，
+    # 进程由编辑器 CLI 在节点上自己拉起。所以直接以 ready 落库，避免前端显示一个永远
+    # 不会推进的假进度条。install_state 随 INSERT 一起写，不能在持有本连接时再去
+    # mark_install_state——那会二次 acquire，池大小为 1 时自锁。
+    session_ready = scope == DEPLOY_SCOPE_SESSION and not request.template
+    install_state = "ready" if session_ready else "created"
+    install_step = "随会话在节点启动" if session_ready else ""
     async with PostgresClient.pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
                 """
                 INSERT INTO mcp_services(
                     name, display_name, description, category, transport, command, args, env_template,
-                    url, icon, version, author, docs_url, install_command, source, template, enabled
-                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                    url, icon, version, author, docs_url, install_command, source, market_id, market_version, template, enabled,
+                    deploy_scope, install_state, install_step
+                ) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
                 RETURNING *
                 """,
                 request.name,
@@ -937,14 +982,27 @@ async def create_service(request: CreateMCPServiceRequest, authorization: str | 
                 request.docs_url,
                 request.install_command,
                 request.source,
+                request.market_id,
+                request.market_version,
                 request.template,
                 request.enabled,
+                scope,
+                install_state,
+                install_step,
             )
-            return _service_row_to_dict(row)
+            service = _service_row_to_dict(row)
         except Exception as e:
             if "unique" in str(e).lower() or "duplicate" in str(e).lower():
                 raise HTTPException(409, f"MCP service name '{request.name}' already exists")
             raise HTTPException(500, str(e))
+
+    # 连接已归还后再拉起编排：installer 自己要取连接写状态。
+    if scope == DEPLOY_SCOPE_SERVER and not request.template:
+        # 全局远程形态：后台拉起安装编排（configuring->starting->testing->ready）。
+        # 不阻塞 create 请求；前端轮询 install/status。
+        from mcp_runtime.installer import kick_off_install
+        kick_off_install(service["id"])
+    return service
 
 
 @router.patch("/services/{service_id}")
@@ -1047,6 +1105,82 @@ async def toggle_service(service_id: int, authorization: str | None = Header(Non
         raise HTTPException(404, f"MCP service {service_id} not found")
     apply = await _reload_service(service_id, authorization)
     return {"id": row["id"], "enabled": row["enabled"], "apply": {**apply, "state": "applied" if apply.get("ok") else "pending"}}
+
+
+@router.post("/services/{service_id}/install/retry")
+async def retry_install(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """重跑安装编排（从当前失败步推进）。session 形态无安装流程，直接返回 ready。"""
+    await _require_admin(authorization)
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT deploy_scope FROM mcp_services WHERE id=$1", service_id)
+    if not row:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    if (row.get("deploy_scope") or "server") == DEPLOY_SCOPE_SESSION:
+        await mcp_plugin_store.mark_install_state(service_id, "ready", step="随会话在节点启动")
+        return {"service_id": service_id, "install_state": "ready"}
+    from mcp_runtime.installer import kick_off_install
+    kick_off_install(service_id)
+    return {"service_id": service_id, "install_state": "starting"}
+
+
+class DeployToNodeRequest(BaseModel):
+    node_id: str = Field(..., min_length=1, max_length=100)
+
+
+@router.post("/services/{service_id}/deploy-to-node")
+async def deploy_service_to_node(
+    service_id: int, req: DeployToNodeRequest, authorization: str | None = Header(None)
+) -> dict:
+    """形态 C：把一个 stdio MCP 部署到执行节点上常驻，并代理成全局可用的 remote。
+
+    部署成功后 deploy_scope 变为 node_hosted，随即走形态 A 的安装状态机
+    （starting->testing->ready）——testing 会经隧道真列一次工具，顺带验证隧道通。
+    """
+    await _require_admin(authorization)
+    from mcp_runtime.node_hosted import NodeHostedError, deploy_to_node
+
+    try:
+        result = await deploy_to_node(service_id, req.node_id.strip())
+    except NodeHostedError as e:
+        raise HTTPException(400, str(e))
+    from mcp_runtime.installer import kick_off_install
+    kick_off_install(service_id)
+    # 裸 dict，与同级 install/status、start、stop 等路由一致（这些走 request.get/post
+    # 直取 data，不是 monkeycode 的 {code,message,data} 信封链路）
+    return result
+
+
+@router.post("/services/{service_id}/undeploy-from-node")
+async def undeploy_service_from_node(
+    service_id: int, authorization: str | None = Header(None)
+) -> dict:
+    """杀掉节点上的托管进程并把服务打回 session 形态。"""
+    await _require_admin(authorization)
+    from mcp_runtime.node_hosted import stop_on_node
+
+    stopped = await stop_on_node(service_id)
+    from db import PostgresClient
+    if PostgresClient.pool:
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mcp_services SET deploy_scope=$2, install_state='ready', "
+                "install_step='随会话在节点启动', updated_at=now() WHERE id=$1",
+                service_id, DEPLOY_SCOPE_SESSION,
+            )
+    return {"stopped": stopped}
+
+
+@router.get("/services/{service_id}/install/status")
+async def get_install_status(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """前端轮询安装进度用。"""
+    await _require_admin(authorization)
+    state = await mcp_plugin_store.get_install_state(service_id)
+    if not state:
+        raise HTTPException(404, f"MCP service {service_id} not found")
+    return state
 
 
 @router.post("/services/{service_id}/test")

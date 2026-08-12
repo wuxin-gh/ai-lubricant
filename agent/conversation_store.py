@@ -367,6 +367,7 @@ async def add_message(
     status: str = "done",
     error: str | None = None,
     media=None,
+    model: str = "",
 ) -> dict:
     await _require()
     global _msg_counter
@@ -380,7 +381,7 @@ async def add_message(
     md = json.dumps(media, ensure_ascii=False) if media else ""
     await _client.insert_message_row([
         msg_id, conversation_id, role, content, tc, tr, turn_number,
-        status, error, md, now, ver,
+        status, error, md, model, now, ver,
     ])
     return {
         "id": msg_id,
@@ -393,6 +394,7 @@ async def add_message(
         "status": status,
         "error": error,
         "media": media,
+        "model": model,
         "created_at": now,
     }
 
@@ -402,7 +404,7 @@ async def get_messages(conversation_id: str) -> list[dict]:
     rows = await _client.query(
         """
         SELECT id, conversation_id, role, content, tool_calls, tool_results,
-               turn_number, status, error, media, created_at
+               turn_number, status, error, media, model, created_at
         FROM agent_messages FINAL
         WHERE conversation_id = %(cid)s
         ORDER BY id ASC
@@ -415,14 +417,14 @@ async def get_messages(conversation_id: str) -> list[dict]:
 async def update_message(message_id: int, **fields) -> None:
     """更新消息 = 读旧行 + 写新 version 副本（带新字段）。"""
     await _require()
-    allowed = {"content", "tool_calls", "tool_results", "status", "error", "turn_number", "media"}
+    allowed = {"content", "tool_calls", "tool_results", "status", "error", "turn_number", "media", "model"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return
     rows = await _client.query(
         """
         SELECT id, conversation_id, role, content, tool_calls, tool_results,
-               turn_number, status, error, media, created_at
+               turn_number, status, error, media, model, created_at
         FROM agent_messages FINAL
         WHERE id = %(id)s
         LIMIT 1
@@ -441,7 +443,7 @@ async def update_message(message_id: int, **fields) -> None:
     await _client.insert_message_row([
         int(msg["id"]), msg["conversation_id"], msg["role"], msg.get("content", ""),
         tc, tr, msg.get("turn_number", 0), msg.get("status", "done"),
-        msg.get("error"), md, msg.get("created_at", _now_ch()), ver,
+        msg.get("error"), md, msg.get("model", ""), msg.get("created_at", _now_ch()), ver,
     ])
 
 

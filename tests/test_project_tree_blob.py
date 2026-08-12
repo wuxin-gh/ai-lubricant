@@ -386,6 +386,66 @@ async def test_get_blob_ownership_denied(tortoise_db):
     assert result is None
 
 
+def test_route_raw_blob_returns_image_bytes(monkeypatch):
+    import base64
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import monkeycode_compat.routes_project as routes_project
+    from monkeycode_compat.deps import get_current_user
+
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    captured: dict = {}
+
+    async def fake_get_blob(user_id, project_id, *, role=None, path, ref=""):
+        captured.update(user_id=user_id, project_id=project_id, role=role, path=path, ref=ref)
+        return {"content": base64.b64encode(png).decode(), "is_binary": True}
+
+    monkeypatch.setattr(routes_project.project_service, "get_blob", fake_get_blob)
+
+    class _User:
+        id = uuid.uuid4()
+        role = "user"
+
+    app = FastAPI()
+    app.include_router(routes_project.router)
+    app.dependency_overrides[get_current_user] = lambda: _User()
+    response = TestClient(app).get(
+        "/api/v1/users/projects/project-1/tree/blob/raw",
+        params={"path": "frontend/public/logo-dark.png", "ref": "main"},
+    )
+
+    assert response.status_code == 200
+    assert response.content == png
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert captured["path"] == "frontend/public/logo-dark.png"
+    assert captured["ref"] == "main"
+
+
+def test_route_raw_blob_rejects_active_content(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import monkeycode_compat.routes_project as routes_project
+    from monkeycode_compat.deps import get_current_user
+
+    class _User:
+        id = uuid.uuid4()
+        role = "user"
+
+    app = FastAPI()
+    app.include_router(routes_project.router)
+    app.dependency_overrides[get_current_user] = lambda: _User()
+    response = TestClient(app).get(
+        "/api/v1/users/projects/project-1/tree/blob/raw",
+        params={"path": "logo.svg", "ref": "main"},
+    )
+
+    assert response.status_code == 415
+
+
 def test_route_branches_unquotes_double_encoded_repo(monkeypatch):
     """Route layer: the frontend encodes ``owner/repo`` once and the request
     layer encodes again, so the path segment arrives double-encoded. The route

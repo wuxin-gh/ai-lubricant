@@ -17,13 +17,14 @@ layer maps that to the Connect error envelope + HTTP status.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 
 from google.protobuf import json_format
 
 import uuid
 from datetime import timedelta
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from loguru import logger
 
@@ -43,6 +44,7 @@ from .store import (
     NodeRecord,
     NodeSessionBinding,
     NodeStore,
+    PublicIPLookupConfig,
     SessionNotBound,
     normalize_node_role,
     normalize_node_status,
@@ -54,6 +56,11 @@ NODE_HEARTBEAT_TIMEOUT = timedelta(seconds=60)
 
 # How long DispatchSession / config commands wait for the node's ack.
 DISPATCH_ACK_TIMEOUT = 30.0  # seconds
+
+# Binary file upload limits are enforced at every layer. Keeping them here too
+# prevents a direct Connect caller from sending an oversized frame to the node.
+MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024
 
 # Editor install/upgrade runs a global npm install (or the editor's own updater)
 # on the node, which routinely takes minutes on a cold cache — far longer than a
@@ -67,6 +74,7 @@ SELF_UPGRADE_ACK_TIMEOUT = 60.0  # seconds
 # Editor CLIs this system can install/upgrade and report versions for. Must stay
 # in sync with agent.SupportedEditors on the Go node side.
 SUPPORTED_EDITORS = ("claude", "codex", "gemini", "opencode")
+SUPPORTED_MANAGED_TOOLS = SUPPORTED_EDITORS + ("ocr",)
 
 
 # ── Connect status codes (subset we emit) ──────────────────────────────────────
@@ -153,6 +161,27 @@ def startup_from_proto(method: int) -> str:
     return _PROTO_TO_STARTUP.get(method, "")
 
 
+def _public_ip_config_proto(config: PublicIPLookupConfig) -> "pb.NodePublicIPLookupConfig":
+    return pb.NodePublicIPLookupConfig(
+        revision=max(int(config.revision or 0), 0),
+        ipv4_urls=list(config.ipv4_urls or []),
+        ipv6_urls=list(config.ipv6_urls or []),
+    )
+
+
+def _validated_report_ip(value: str, *, version: int) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    if parsed.version != version:
+        return ""
+    return parsed.compressed
+
+
 # ── capability helpers (mirror node.go capabilityLabels/Platform) ───────────────
 
 def _capability_labels(caps: Optional["pb.NodeCapabilities"]) -> dict[str, str]:
@@ -236,7 +265,127 @@ class NodeService:
         # immediately. A second concurrent process reusing the code is still
         # rejected while the first holds the connection. (See crypto.ReplayCache
         # and Registry.on_disconnect.)
-        self.registry.on_disconnect = self.replay.release
+        # node_hosted MCP（形态 C）的进程跑在节点上，节点掉线即该 MCP 不可用。把
+        # host_status 打成 dead，agent 侧的就绪门据此挡住它，避免拿到一个连不上的
+        # MCP 才在 call_tool 处炸。链式挂在 replay.release 之后而非覆盖它——覆盖会
+        # 破坏节点重连时的 TOTP 释放。
+        self.registry.on_disconnect = self._on_node_disconnect
+
+    def _on_node_disconnect(self, node_id: str) -> None:
+        self.replay.release(node_id)
+        try:
+            import asyncio
+
+            from mcp_runtime.node_hosted import reconcile_node
+
+            asyncio.get_running_loop().create_task(reconcile_node(node_id, online=False))
+        except RuntimeError:
+            pass  # 没有运行中的 loop（测试/同步路径），跳过对账
+        except Exception as exc:  # noqa: BLE001 — 对账失败不该阻断连接拆除
+            logger.debug("[nodeserver] node-hosted reconcile failed for {}: {}", node_id, exc)
+        # Fired after a node's NodeConnect stream is (re)established. Host
+        # terminals outlive the stream, so the terminal registry hooks this to
+        # reattach its live terminals to the fresh connection instead of letting
+        # them strand on the dead one. Set by the terminal gateway at wiring time.
+        self.on_node_connected: "Optional[Callable[[str, Connection], Awaitable[None]]]" = None
+
+    async def fire_node_connected(self, node_id: str, conn: Connection) -> None:
+        """Best-effort notify that ``node_id`` has a fresh live connection."""
+        hook = self.on_node_connected
+        if hook is None:
+            return
+        try:
+            await hook(node_id, conn)
+        except Exception as exc:  # noqa: BLE001 — a hook error must not break the stream
+            logger.debug("[nodeserver] on_node_connected hook failed for {}: {}", node_id, exc)
+
+    async def rebind_host_terminals(self, node_id: str, conn: Connection) -> None:
+        """Rebind host terminals for a node that just reconnected.
+
+        Host PTYs survive a dropped NodeConnect stream, so a reconnect must
+        reattach to the existing PTY rather than opening a fresh shell (which
+        would lose cwd and any running foreground process).
+        """
+        hook = self.on_node_connected
+        if hook is None:
+            return
+        # The hook is the terminal registry's rebind handler.
+        try:
+            await hook(node_id, conn)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[nodeserver] rebind_host_terminals for {} failed: {}", node_id, exc)
+
+    # ── host terminal management console (batch-3) ─────────────────────────────
+    async def query_terminals(self, node_id: str) -> "pb.NodeTerminalListResult":
+        """List every open host terminal on a node and the command it last ran.
+
+        The node is the source of truth for its PTYs; this sends a
+        ``NodeTerminalListRequest`` (correlated by ``request_id``) and awaits
+        the reply. The management console renders the result so an operator can
+        see what each terminal is doing before interrupting or closing it.
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if record.status != NODE_STATUS_APPROVED:
+            raise RPCError(Code.PERMISSION_DENIED, f"node {node_id} is not approved")
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+
+        request_id = str(uuid.uuid4())
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=str(uuid.uuid4()),
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.terminal_list.CopyFrom(pb.NodeTerminalListRequest(request_id=request_id))
+        result_future = conn.await_terminal_list(request_id)
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_terminal_list(request_id)
+            raise RPCError(Code.UNAVAILABLE, f"dispatch terminal list to node {node_id}: {exc}")
+        try:
+            return await asyncio.wait_for(result_future, timeout=DISPATCH_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            conn.cancel_terminal_list(request_id)
+            raise RPCError(Code.DEADLINE_EXCEEDED, f"node {node_id} did not return terminal list in time")
+        except ConnectionError:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} disconnected during terminal list")
+
+    async def interrupt_terminal(self, node_id: str, terminal_id: str) -> None:
+        """Interrupt the command currently running on a host terminal.
+
+        Sends a Ctrl-C byte into the PTY; the terminal stays open. This is
+        ``stop what it is doing``, not ``close it`` — the management console
+        uses it to end a runaway command without losing the shell.
+        """
+        node_id = (node_id or "").strip()
+        terminal_id = (terminal_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        if not terminal_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "terminal_id is required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if record.status != NODE_STATUS_APPROVED:
+            raise RPCError(Code.PERMISSION_DENIED, f"node {node_id} is not approved")
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=str(uuid.uuid4()),
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.terminal_interrupt.CopyFrom(pb.NodeTerminalInterrupt(terminal_id=terminal_id))
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            raise RPCError(Code.UNAVAILABLE, f"dispatch interrupt to node {node_id}: {exc}")
 
     # ── script URLs (mirror node_onboard.go scriptURL/ScriptFilename) ──────────
     def script_filename(self, role: str, method: str) -> str:
@@ -247,6 +396,39 @@ class NodeService:
     def script_url(self, role: str, method: str) -> str:
         path = "/api/nodes/scripts/" + self.script_filename(role, method)
         return (self.server_url + path) if self.server_url else path
+
+    async def public_ip_lookup_config_frame(self) -> "pb.NodeDownstreamFrame":
+        config = await self.store.get_public_ip_lookup_config()
+        frame = pb.NodeDownstreamFrame(created_at=crypto.rfc3339nano(crypto.utc_now()))
+        frame.public_ip_lookup_config.CopyFrom(_public_ip_config_proto(config))
+        return frame
+
+    async def get_public_ip_lookup_config(
+        self, _req: "pb.GetPublicIPLookupConfigRequest"
+    ) -> "pb.NodePublicIPLookupConfig":
+        return _public_ip_config_proto(await self.store.get_public_ip_lookup_config())
+
+    async def update_public_ip_lookup_config(
+        self, req: "pb.UpdatePublicIPLookupConfigRequest"
+    ) -> "pb.NodePublicIPLookupConfig":
+        try:
+            config = await self.store.update_public_ip_lookup_config(
+                list(req.ipv4_urls), list(req.ipv6_urls)
+            )
+        except ValueError as exc:
+            raise RPCError(Code.INVALID_ARGUMENT, str(exc)) from exc
+        snapshot = _public_ip_config_proto(config)
+        for node_id in self.registry.list():
+            conn = self.registry.lookup(node_id)
+            if conn is None:
+                continue
+            frame = pb.NodeDownstreamFrame(created_at=crypto.rfc3339nano(crypto.utc_now()))
+            frame.public_ip_lookup_config.CopyFrom(snapshot)
+            try:
+                conn.send(frame)
+            except ConnectionError as exc:
+                logger.debug("[nodeserver] public-ip config broadcast to {} failed: {}", node_id, exc)
+        return snapshot
 
     # ── NodeInfo projection (mirror node.go nodeInfo) ──────────────────────────
     def node_info(self, record: NodeRecord) -> "pb.NodeInfo":
@@ -384,11 +566,28 @@ class NodeService:
         """Route one upstream frame from the node (mirror node.go handleUpstream)."""
         which = frame.WhichOneof("frame")
         if which == "heartbeat":
+            heartbeat = frame.heartbeat
             try:
-                await self.store.touch_node_last_seen(node_id)
+                if heartbeat.HasField("public_ip_report"):
+                    report = heartbeat.public_ip_report
+                    ipv4 = _validated_report_ip(report.ipv4, version=4)
+                    ipv6 = _validated_report_ip(report.ipv6, version=6)
+                    await self.store.patch_node_public_ip_report(
+                        node_id,
+                        ipv4=ipv4 or None,
+                        ipv6=ipv6 or None,
+                        clear_ipv4=bool(report.ipv4_disabled),
+                        clear_ipv6=bool(report.ipv6_disabled),
+                        config_revision=int(report.config_revision or 0),
+                        ipv4_resolved_at=(report.ipv4_resolved_at or "").strip(),
+                        ipv6_resolved_at=(report.ipv6_resolved_at or "").strip(),
+                    )
+                else:
+                    await self.store.touch_node_last_seen(node_id)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[nodeserver] touch last-seen {} failed: {}", node_id, exc)
-            conn.note_heartbeat(list(frame.heartbeat.active_session_ids))
+                logger.debug("[nodeserver] update heartbeat {} failed: {}", node_id, exc)
+            conn.note_heartbeat(list(heartbeat.active_session_ids))
+            conn.note_active_terminal_ids(list(heartbeat.active_terminal_ids))
         elif which == "session_output":
             conn.deliver_output(frame.session_output)
         elif which == "session_result":
@@ -399,12 +598,16 @@ class NodeService:
             conn.deliver_ack(frame.command_ack)
         elif which == "host_exec_result":
             conn.deliver_host_exec(frame.host_exec_result)
+        elif which == "file_upload_result":
+            conn.deliver_file_upload(frame.file_upload_result)
         elif which == "tunnel_response":
             conn.deliver_tunnel_response(frame.tunnel_response)
         elif which == "terminal_output":
             conn.deliver_terminal_frame(frame.terminal_output.terminal_id, frame.terminal_output)
         elif which == "terminal_exit":
             conn.deliver_terminal_frame(frame.terminal_exit.terminal_id, frame.terminal_exit)
+        elif which == "terminal_list_result":
+            conn.deliver_terminal_list(frame.terminal_list_result)
         elif which == "error":
             conn.note_error(frame.error.code, frame.error.message)
 
@@ -419,6 +622,25 @@ class NodeService:
 
     async def approve_node(self, req: "pb.ApproveNodeRequest") -> "pb.ApproveNodeResponse":
         node_id = (req.node_id or "").strip()
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if not _is_passive_manager(record):
+            caps = record.capabilities or {}
+            missing: list[str] = []
+            if not (caps.get("node_version") or "").strip():
+                missing.append("Node.js")
+            if not (caps.get("npm_version") or "").strip():
+                missing.append("npm")
+            if not (caps.get("runtime_version") or "").strip():
+                missing.append("agent-compose runtime")
+            if not (caps.get("providers") or "").strip():
+                missing.append("至少一个编辑器客户端")
+            if missing:
+                raise RPCError(
+                    Code.FAILED_PRECONDITION,
+                    "节点基础环境未完成：" + "、".join(missing),
+                )
         try:
             await self.store.set_node_status(node_id, NODE_STATUS_APPROVED)
         except NodeNotFound as exc:
@@ -639,6 +861,7 @@ class NodeService:
                 secret=secret_b32,
                 startup_method=startup_to_proto(method),
                 node_name=record.name,
+                guest_image=str((record.capabilities or {}).get("guest_image") or ""),
             )
         )
         try:
@@ -667,10 +890,10 @@ class NodeService:
         verb = (action or "").strip().lower()
         if not node_id:
             raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
-        if name not in SUPPORTED_EDITORS:
+        if name not in SUPPORTED_MANAGED_TOOLS:
             raise RPCError(
                 Code.INVALID_ARGUMENT,
-                f"unsupported editor {editor!r}; supported: {', '.join(SUPPORTED_EDITORS)}",
+                f"unsupported managed tool {editor!r}; supported: {', '.join(SUPPORTED_MANAGED_TOOLS)}",
             )
         if verb not in ("install", "upgrade"):
             raise RPCError(Code.INVALID_ARGUMENT, "action must be install or upgrade")
@@ -732,22 +955,135 @@ class NodeService:
         if record is None:
             return
         labels = dict(record.capabilities or {})
-        labels[f"editor_version_{editor}"] = version
+        key = "ocr_version" if editor == "ocr" else f"editor_version_{editor}"
+        labels[key] = version
         record.capabilities = labels
         try:
             await self.store.upsert_node(record)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[nodeserver] persist editor version failed {}: {}", node_id, exc)
 
-    # ── SelfUpgrade (download a new node binary + restart) ──────────────────────
-    async def self_upgrade_node(self, node_id: str) -> dict:
-        """Ask a connected node to download the latest binary for its platform and
-        restart. The node acks "accepted" immediately then restarts asynchronously;
-        the new ``client_version`` on reconnect is the real confirmation.
+    # ── RuntimeUpgrade (download JS runtime archive; no Go restart) ───────────────
+    async def runtime_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict:
+        """Ask the node to download and activate its JavaScript runtime.
 
-        The download URL is the *public* binary mirror (the node has no admin
-        session), named for the node's role × self-reported os/arch. The optional
-        sha256 comes from the ``checksums-sha256.txt`` shipped beside the binary.
+        ``target`` carries a server-resolved marketplace asset (GitHub direct
+        link, sha256, proxy fields); without it the method falls back to serving
+        the locally cached runtime through the public mirror.
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if _is_passive_manager(record):
+            raise RPCError(
+                Code.FAILED_PRECONDITION,
+                f"node {node_id} is a grouping container with no runtime to upgrade",
+            )
+        conn = self.registry.lookup(node_id)
+        if conn is None:
+            raise RPCError(Code.FAILED_PRECONDITION, f"node {node_id} is offline")
+
+        caps = record.capabilities or {}
+        os_name = (caps.get("os") or "").strip()
+        arch = (caps.get("arch") or "").strip()
+        if not os_name or not arch:
+            raise RPCError(
+                Code.FAILED_PRECONDITION,
+                f"node {node_id} has not reported its os/arch yet; cannot pick a runtime archive",
+            )
+        proxy_fields: dict = {}
+        if target:
+            target_version = str(target.get("target_version") or "").strip()
+            download_url = str(target.get("download_url") or "").strip()
+            sha256 = str(target.get("sha256") or "").strip()
+            proxy_fields = {
+                "proxy_mode": str(target.get("proxy_mode") or ""),
+                "proxy_url": str(target.get("proxy_url") or ""),
+                "proxy_url_prefix": str(target.get("proxy_url_prefix") or ""),
+            }
+            if not download_url:
+                raise RPCError(Code.INVALID_ARGUMENT, "target.download_url is required")
+        else:
+            from .binaries import (
+                latest_runtime_version,
+                runtime_binary_name,
+                runtime_binary_sha256,
+            )
+            from .github_release import ensure_runtime_artifact
+
+            try:
+                bin_name = runtime_binary_name(os_name, arch)
+                await ensure_runtime_artifact(os_name, arch)
+            except (RuntimeError, ValueError) as exc:
+                raise RPCError(Code.FAILED_PRECONDITION, str(exc)) from exc
+            if not self.server_url:
+                raise RPCError(
+                    Code.FAILED_PRECONDITION,
+                    "server_url is not configured; cannot build a runtime download URL",
+                )
+            download_url = f"{self.server_url}/api/v1/public/nodes/binaries/{bin_name}"
+            target_version = latest_runtime_version()
+            sha256 = runtime_binary_sha256(bin_name)
+
+        frame_id = str(uuid.uuid4())
+        ack_future = conn.await_ack(frame_id)
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=frame_id,
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.runtime_upgrade.CopyFrom(
+            pb.NodeRuntimeUpgrade(
+                target_version=target_version,
+                download_url=download_url,
+                sha256=sha256,
+                proxy_mode=proxy_fields.get("proxy_mode", ""),
+                proxy_url=proxy_fields.get("proxy_url", ""),
+                proxy_url_prefix=proxy_fields.get("proxy_url_prefix", ""),
+            )
+        )
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_ack(frame_id)
+            raise RPCError(Code.UNAVAILABLE, f"send to node {node_id} failed: {exc}")
+        try:
+            ack = await asyncio.wait_for(ack_future, timeout=SELF_UPGRADE_ACK_TIMEOUT)
+        except TimeoutError as exc:
+            conn.cancel_ack(frame_id)
+            raise RPCError(Code.DEADLINE_EXCEEDED, "runtime upgrade ack timed out") from exc
+        if not ack.ok:
+            raise RPCError(Code.INTERNAL, ack.error or "runtime upgrade failed")
+        await self._store_runtime_version(node_id, target_version)
+        return {
+            "node_id": node_id,
+            "target_version": target_version,
+            "download_url": download_url,
+            "sha256": sha256,
+        }
+
+    async def _store_runtime_version(self, node_id: str, version: str) -> None:
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None or not version:
+            return
+        labels = dict(record.capabilities or {})
+        labels["runtime_version"] = version
+        record.capabilities = labels
+        await self.store.upsert_node(record)
+
+    # ── SelfUpgrade (download a new node binary + restart) ──────────────────────
+    async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict:
+        """Ask a connected node to download and install the latest binary.
+
+        When ``target`` is provided it carries a server-resolved marketplace asset
+        (GitHub direct link, sha256, and proxy fields) — the node downloads
+        straight from GitHub and no server-side mirror is involved. Without it
+        the method falls back to the locally hosted binary mirror.
+
+        The node acks "accepted" immediately then restarts asynchronously; the new
+        ``client_version`` on reconnect is the real confirmation.
         """
         node_id = (node_id or "").strip()
         if not node_id:
@@ -764,13 +1100,6 @@ class NodeService:
         if conn is None:
             raise RPCError(Code.FAILED_PRECONDITION, f"node {node_id} is offline")
 
-        # Resolve the platform binary name from the node's self-reported os/arch.
-        from .binaries import (
-            binary_name_for,
-            latest_node_version,
-            node_binary_sha256,
-        )
-
         caps = record.capabilities or {}
         os_name = (caps.get("os") or "").strip()
         arch = (caps.get("arch") or "").strip()
@@ -779,18 +1108,38 @@ class NodeService:
                 Code.FAILED_PRECONDITION,
                 f"node {node_id} has not reported its os/arch yet; cannot pick a binary",
             )
-        try:
-            bin_name = binary_name_for(record.role, os_name, arch)
-        except ValueError as exc:
-            raise RPCError(Code.FAILED_PRECONDITION, str(exc))
-        if not self.server_url:
-            raise RPCError(
-                Code.FAILED_PRECONDITION,
-                "server_url is not configured; cannot build a download URL for the node",
+
+        proxy_fields: dict = {}
+        if target:
+            target_version = str(target.get("target_version") or "").strip()
+            download_url = str(target.get("download_url") or "").strip()
+            sha256 = str(target.get("sha256") or "").strip()
+            proxy_fields = {
+                "proxy_mode": str(target.get("proxy_mode") or ""),
+                "proxy_url": str(target.get("proxy_url") or ""),
+                "proxy_url_prefix": str(target.get("proxy_url_prefix") or ""),
+            }
+            if not download_url:
+                raise RPCError(Code.INVALID_ARGUMENT, "target.download_url is required")
+        else:
+            # Legacy path: serve the locally hosted build through our own mirror.
+            from .binaries import (
+                binary_name_for,
+                latest_node_version,
+                node_binary_sha256,
             )
-        download_url = f"{self.server_url}/api/v1/public/nodes/binaries/{bin_name}"
-        target_version = latest_node_version()
-        sha256 = node_binary_sha256(bin_name)
+            try:
+                bin_name = binary_name_for(record.role, os_name, arch)
+            except ValueError as exc:
+                raise RPCError(Code.FAILED_PRECONDITION, str(exc))
+            if not self.server_url:
+                raise RPCError(
+                    Code.FAILED_PRECONDITION,
+                    "server_url is not configured; cannot build a download URL for the node",
+                )
+            download_url = f"{self.server_url}/api/v1/public/nodes/binaries/{bin_name}"
+            target_version = latest_node_version()
+            sha256 = node_binary_sha256(bin_name)
 
         frame_id = str(uuid.uuid4())
         ack_future = conn.await_ack(frame_id)
@@ -803,6 +1152,9 @@ class NodeService:
                 target_version=target_version,
                 download_url=download_url,
                 sha256=sha256,
+                proxy_mode=proxy_fields.get("proxy_mode", ""),
+                proxy_url=proxy_fields.get("proxy_url", ""),
+                proxy_url_prefix=proxy_fields.get("proxy_url_prefix", ""),
             )
         )
         try:
@@ -908,6 +1260,7 @@ class NodeService:
                 session_id=session_id,
                 node_id=node_id,
                 project_id=(spec.project_id or "").strip(),
+                task_id=(spec.task_id or "").strip(),
                 editor_id=(spec.editor_id or "").strip(),
                 editor_session_id=(spec.editor_session_id or "").strip(),
                 provider=(spec.provider or "").strip(),
@@ -959,9 +1312,16 @@ class NodeService:
             server_frame_id=str(uuid.uuid4()),
             created_at=crypto.rfc3339nano(crypto.utc_now()),
         )
-        frame.session_input.CopyFrom(
-            pb.NodeSessionInput(session_id=session_id, kind=kind, text=req.text)
+        session_input = pb.NodeSessionInput(
+            session_id=session_id,
+            kind=kind,
+            text=req.text,
+            model=(getattr(req, "model", "") or ""),
+            mode=(getattr(req, "mode", "") or ""),
         )
+        if req.HasField("llm"):
+            session_input.llm.CopyFrom(req.llm)
+        frame.session_input.CopyFrom(session_input)
         try:
             conn.send(frame)
         except Exception as exc:  # noqa: BLE001
@@ -1015,6 +1375,84 @@ class NodeService:
         except ConnectionError:
             raise RPCError(Code.UNAVAILABLE, f"node {node_id} disconnected during host command")
 
+    async def host_file_upload(self, req: "pb.HostFileUploadRequest") -> "pb.HostFileUploadResponse":
+        """Push one chunk of a binary file upload to an approved live node.
+
+        The caller drives chunking and awaits each chunk's result before sending
+        the next, so ordering is enforced by the request sequence rather than by
+        buffering here. Guards mirror :meth:`host_exec` (exists → approved →
+        online → capability) because both write to the node's host filesystem.
+        """
+        node_id = (req.node_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "host file upload: node_id is required")
+        upload_id = (req.upload_id or "").strip()
+        if not upload_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "host file upload: upload_id is required")
+        path = (req.path or "").strip()
+        if not path:
+            raise RPCError(Code.INVALID_ARGUMENT, "host file upload: path is required")
+        if len(req.data) > MAX_UPLOAD_CHUNK_BYTES:
+            raise RPCError(
+                Code.INVALID_ARGUMENT,
+                f"host file upload: chunk exceeds {MAX_UPLOAD_CHUNK_BYTES} bytes",
+            )
+        if int(req.total_size or 0) > MAX_UPLOAD_TOTAL_BYTES:
+            raise RPCError(
+                Code.INVALID_ARGUMENT,
+                f"host file upload: total size exceeds {MAX_UPLOAD_TOTAL_BYTES} bytes",
+            )
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if record.status != NODE_STATUS_APPROVED:
+            raise RPCError(Code.PERMISSION_DENIED, f"node {node_id} is not approved")
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+        labels = getattr(record, "capabilities", None) or {}
+        if labels.get("file_upload") != "true":
+            raise RPCError(
+                Code.FAILED_PRECONDITION, f"node {node_id} does not support file upload"
+            )
+
+        payload = pb.NodeFileUploadRequest(
+            upload_id=upload_id,
+            path=path,
+            offset=max(int(req.offset or 0), 0),
+            data=bytes(req.data),
+            total_size=max(int(req.total_size or 0), 0),
+            sha256=(req.sha256 or "").strip(),
+            overwrite=bool(req.overwrite),
+            final=bool(req.final),
+        )
+        result_future = conn.await_file_upload(upload_id)
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=str(uuid.uuid4()),
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.file_upload.CopyFrom(payload)
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_file_upload(upload_id)
+            raise RPCError(Code.UNAVAILABLE, f"dispatch file chunk to node {node_id}: {exc}")
+        try:
+            result = await asyncio.wait_for(result_future, timeout=DISPATCH_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            conn.cancel_file_upload(upload_id)
+            raise RPCError(
+                Code.DEADLINE_EXCEEDED, f"node {node_id} did not ack the file chunk in time"
+            )
+        except ConnectionError:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} disconnected during file upload")
+        return pb.HostFileUploadResponse(
+            ok=bool(result.ok),
+            bytes_written=int(result.bytes_written or 0),
+            path=result.path or path,
+            error=result.error or "",
+        )
+
     async def _node_satisfies_spec(
         self, record: NodeRecord, conn: Connection, spec: "pb.NodeCreateSession"
     ) -> tuple[str, bool]:
@@ -1058,6 +1496,14 @@ class NodeService:
             conn = self.registry.lookup(explicit_node_id)
             if conn is None:
                 raise RPCError(Code.UNAVAILABLE, f"node {explicit_node_id} is offline")
+            # A registered stream whose heartbeat has gone silent is not
+            # dispatchable: the reaper has a 60 s grace window, but dispatching
+            # into a dead peer just stalls. Treat stale heartbeat as offline.
+            if not _connection_live(conn):
+                raise RPCError(
+                    Code.UNAVAILABLE,
+                    f"node {explicit_node_id} heartbeat stale",
+                )
             reason, ok = await self._node_satisfies_spec(record, conn, spec)
             if not ok:
                 raise RPCError(
@@ -1065,13 +1511,13 @@ class NodeService:
                     f"node {explicit_node_id} cannot run this session: {reason}",
                 )
             return explicit_node_id, conn
-        # Auto-select: first approved + connected + capable node.
+        # Auto-select: first approved + online (heartbeat fresh) + capable node.
         for node_id in self.registry.list():
             record = await self.store.get_node_if_exists(node_id)
             if record is None or record.status != NODE_STATUS_APPROVED:
                 continue
             conn = self.registry.lookup(node_id)
-            if conn is None:
+            if conn is None or not _connection_live(conn):
                 continue
             _, ok = await self._node_satisfies_spec(record, conn, spec)
             if not ok:
@@ -1210,7 +1656,9 @@ class NodeService:
 
     async def restart_session_runtime(self, req: "pb.RestartNodeSessionRuntimeRequest") -> "pb.NodeSessionConfigAck":
         def build(frame: "pb.NodeDownstreamFrame") -> None:
-            frame.restart_session_runtime.CopyFrom(pb.RestartSessionRuntime(session_id=req.session_id))
+            frame.restart_session_runtime.CopyFrom(
+                pb.RestartSessionRuntime(session_id=req.session_id, fresh=req.fresh)
+            )
 
         return await self._dispatch_config_command(req.session_id, build, revision=0)
 

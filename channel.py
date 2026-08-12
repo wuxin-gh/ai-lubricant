@@ -11,6 +11,48 @@ from types import SimpleNamespace
 from typing import Any
 
 
+# upstream_stream 三态枚举：发给上游的 stream 模式。
+# 存储形态是 provider_configs.config 这个 JSONB 里 chat_protocols 行的一个 key，
+# 故用 JSON 原生的布尔 + 字面量 "auto"，保持库里裸读可懂、存量布尔零迁移。
+UPSTREAM_STREAM_ON = True       # 固定开：无论客户端，上游一律流式
+UPSTREAM_STREAM_OFF = False     # 固定关：无论客户端，上游一律非流式
+UPSTREAM_STREAM_AUTO = "auto"   # 随客户端：上游 stream 跟随客户端请求
+
+UPSTREAM_STREAM_CHOICES = (UPSTREAM_STREAM_ON, UPSTREAM_STREAM_OFF, UPSTREAM_STREAM_AUTO)
+
+
+def is_upstream_stream_auto(value) -> bool:
+    """value 是否为「随客户端」。大小写与两端空白不敏感。"""
+    return isinstance(value, str) and value.strip().lower() == UPSTREAM_STREAM_AUTO
+
+
+def normalize_upstream_stream(value):
+    """规范化 upstream_stream 为三态枚举之一。
+
+    - "auto"（大小写不敏感）→ UPSTREAM_STREAM_AUTO
+    - 缺省/None → UPSTREAM_STREAM_ON（沿用既有默认，存量行为不变）
+    - 显式假值 → UPSTREAM_STREAM_OFF；其余真值 → UPSTREAM_STREAM_ON
+    """
+    if is_upstream_stream_auto(value):
+        return UPSTREAM_STREAM_AUTO
+    if value is None:
+        return UPSTREAM_STREAM_ON
+    return value is not False
+
+
+def resolve_upstream_stream(value, client_stream: bool) -> bool:
+    """按客户端请求的 stream 把三态解析成最终发给上游的布尔 stream。
+
+    auto 时跟随 client_stream；固定开/关直接返回对应布尔。
+    这是所有运行时判定的唯一入口——不要在调用点自己比对 "auto" 字面量。
+    """
+    if is_upstream_stream_auto(value):
+        return bool(client_stream)
+    if value is None:
+        return True
+    return value is not False
+
+
 def normalize_chat_protocols(raw) -> list[dict]:
     """规范化 chat_protocols 列表。"""
     if not isinstance(raw, list):
@@ -35,9 +77,14 @@ def normalize_chat_protocols(raw) -> list[dict]:
             models = [str(m) for m in models if isinstance(m, str) and str(m).strip()]
         client_preset = str(item.get("client_preset") or "none").lower()
         header_template = str(item.get("header_template") or "").strip()
-        upstream_stream = item.get("upstream_stream")
-        if upstream_stream is None:
-            upstream_stream = True
+        upstream_stream = normalize_upstream_stream(item.get("upstream_stream"))
+        # openai 协议行专用：是否把 assistant.reasoning_content 透传给上游。
+        # 默认 true（沿用既有直通行为）；显式假值（含 "false" 字符串）才剥离。
+        send_reasoning_content = item.get("send_reasoning_content")
+        if isinstance(send_reasoning_content, str):
+            send_reasoning_content = send_reasoning_content.strip().lower() not in ("false", "0", "no", "off")
+        else:
+            send_reasoning_content = send_reasoning_content is not False
         result.append({
             "id": cp_id,
             "enabled": bool(item.get("enabled", True)),
@@ -47,6 +94,7 @@ def normalize_chat_protocols(raw) -> list[dict]:
             "client_preset": client_preset,
             "header_template": header_template,
             "system_type": str(item.get("system_type") or "auto").lower(),
+            "send_reasoning_content": send_reasoning_content,
             "models": models,
         })
     return result
@@ -65,6 +113,7 @@ def synth_chat_protocol_row(
     models=None,
     cp_id: str | None = None,
     system_type: str = "auto",
+    send_reasoning_content=True,
 ) -> dict:
     """按 chat_protocols 行 schema 合成单行。"""
     protocol = str(protocol or "openai").lower()
@@ -73,10 +122,11 @@ def synth_chat_protocol_row(
         "enabled": True,
         "protocol": protocol,
         "path": str(path or ""),
-        "upstream_stream": upstream_stream is not False,
+        "upstream_stream": normalize_upstream_stream(upstream_stream),
         "client_preset": str(client_preset or "none").lower(),
         "header_template": str(header_template or ""),
         "system_type": str(system_type or "auto").lower(),
+        "send_reasoning_content": send_reasoning_content is not False,
         "models": [str(m) for m in (models or []) if isinstance(m, str) and str(m).strip()],
     }
 
@@ -184,8 +234,8 @@ _PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     "copilot": {"base_url": "https://api.githubcopilot.com", "models_path": "/models"},
     "kimi-ai": {"base_url": "https://kimi-ai.chat", "auto_update_models": False},
     "edgeone-ai": {"models_path": "", "auto_update_models": False},
-    "codebuddy": {"models_path": "/plugin/v1/models", "auto_update_models": True, "timeout": 600},
-    "atomcode": {"models_path": "/models", "auto_update_models": True, "timeout": 600},
+    "codebuddy": {"models_path": "/plugin/v1/models", "auto_update_models": True, "timeout": 120},
+    "atomcode": {"models_path": "/models", "auto_update_models": True, "timeout": 120},
     "cloudflare": {"auto_update_models": True},
 }
 
@@ -270,6 +320,7 @@ class Channel:
                     "upstream_stream": True,
                     "client_preset": "none",
                     "header_template": "",
+                    "send_reasoning_content": True,
                     "models": [],
                 }]
             merged.setdefault("models_path", legacy_models)
@@ -293,6 +344,7 @@ class Channel:
                     "upstream_stream": True,
                     "client_preset": "none",
                     "header_template": "",
+                    "send_reasoning_content": True,
                     "models": [],
                 }]
             merged.setdefault("models_path", legacy_models)
@@ -315,7 +367,9 @@ class Channel:
         # protocol/chat_path/upstream_stream/client_preset 均为协议行派生视图；不再读取顶层旧字段。
         protocol = str((primary_chat or {}).get("protocol") or "openai").lower()
         chat_path = (primary_chat or {}).get("path") or ""
-        upstream_stream = (primary_chat or {}).get("upstream_stream", True) is not False
+        upstream_stream = (primary_chat or {}).get("upstream_stream", True)
+        if upstream_stream is None:
+            upstream_stream = True
         client_preset = str((primary_chat or {}).get("client_preset") or "none").lower()
         base_url = (merged.get("base_url") or "").rstrip("/")
         models_path = merged.get("models_path") or ("/v1beta/models" if protocol == "gemini" else "/v1/models")
@@ -324,12 +378,31 @@ class Channel:
         if not supported_protocols:
             supported_protocols = [protocol] if protocol else ["openai"]
         try:
-            timeout_seconds = int(merged.get("timeout") or 600)
+            timeout_seconds = int(merged.get("timeout") or 120)
         except (TypeError, ValueError):
-            timeout_seconds = 600
+            timeout_seconds = 120
         if timeout_seconds <= 0:
-            timeout_seconds = 600
+            timeout_seconds = 120
         health_check = merged.get("health_check") or {}
+        raw_tags = merged.get("tags")
+        tags = frozenset(
+            tag.strip() for tag in raw_tags
+            if isinstance(tag, str) and tag.strip()
+        ) if isinstance(raw_tags, list) else frozenset()
+        raw_extra_retry_codes = merged.get("extra_retry_status_codes")
+        if isinstance(raw_extra_retry_codes, (int, str)):
+            raw_extra_retry_codes = [raw_extra_retry_codes]
+        extra_retry_status_codes: set[int] = set()
+        if isinstance(raw_extra_retry_codes, list):
+            for item in raw_extra_retry_codes:
+                if isinstance(item, bool):
+                    continue
+                try:
+                    code = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if 100 <= code <= 599:
+                    extra_retry_status_codes.add(code)
         return SimpleNamespace(
             raw=merged,
             enabled=merged.get("enabled", True) is not False,
@@ -349,12 +422,14 @@ class Channel:
             upstream_stream=upstream_stream,
             auto_update_models=merged.get("auto_update_models", True),
             channel_remark=merged.get("remark", ""),
+            tags=tags,
             price_remark=merged.get("price_remark", ""),
             test_model=merged.get("test_model") or health_check.get("test_model"),
             client_preset=client_preset,
             has_chat_protocols=bool(chat_protocols),
             balance_config=merged.get("balance") or {},
             timeout_seconds=timeout_seconds,
+            extra_retry_status_codes=frozenset(extra_retry_status_codes),
             response_compat_mode=bool(merged.get("response_compat_mode", False)),
             chat_protocols=chat_protocols,
             supported_protocols=supported_protocols,
@@ -392,11 +467,13 @@ class Channel:
         return f"{base_url}/{path.lstrip('/')}"
 
     def chat_url(self, kwargs: dict | None = None, account_id: str | None = None) -> str:
+        """按已选择/配置的 path 构造 URL；protocol 只在旧配置无 path 时兜底。"""
         active = self.active_chat_protocol(kwargs)
         if active and active.get("path"):
             return self._url(active["path"], account_id)
         if self.chat_path:
             return self._url(self.chat_path, account_id)
+        # 仅兼容没有任何 path 的旧配置。调用方不得因请求协议或客户端模拟进入此分支。
         if self.protocol == "anthropic":
             return self._url("/v1/messages", account_id)
         if self.protocol == "responses":
@@ -417,6 +494,19 @@ class Channel:
         raw = self.chat_protocols
         return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
 
+    @staticmethod
+    def _chat_protocol_rank(cp: dict, model_id: str | None, request_protocol: str | None) -> int:
+        """协议行优先级：显式勾选模型 > 通用行；同一档内同协议优先。
+
+        勾选模型代表"该模型就要走这条链路"，是管理员的显式绑定，
+        优先级高于协议直通；协议只在同一档内做次级排序。
+        """
+        bound = bool(model_id and (cp.get("models") or []))
+        same_protocol = bool(request_protocol and cp.get("protocol") == request_protocol)
+        if bound:
+            return 0 if same_protocol else 1
+        return 2 if same_protocol else 3
+
     def chat_protocols_for(self, model_id: str | None = None, protocol: str | None = None) -> list[dict]:
         result: list[dict] = []
         for cp in self.all_chat_protocols():
@@ -431,20 +521,13 @@ class Channel:
         return result
 
     def select_chat_protocol(self, model_id: str | None = None, request_protocol: str | None = None) -> dict | None:
-        if request_protocol:
-            same = self.chat_protocols_for(model_id, request_protocol)
-            if same:
-                return same[0]
-        rest = self.chat_protocols_for(model_id)
-        return rest[0] if rest else None
+        candidates = self.get_chat_protocol_candidates(model_id, request_protocol)
+        return candidates[0] if candidates else None
 
     def get_chat_protocol_candidates(self, model_id: str | None = None, request_protocol: str | None = None) -> list[dict]:
+        """按「勾选模型优先 → 同协议优先」排序，保持同档内的配置原顺序。"""
         configs = self.chat_protocols_for(model_id)
-        if request_protocol:
-            same = [c for c in configs if c.get("protocol") == request_protocol]
-            other = [c for c in configs if c.get("protocol") != request_protocol]
-            return same + other
-        return configs
+        return sorted(configs, key=lambda cp: self._chat_protocol_rank(cp, model_id, request_protocol))
 
     @staticmethod
     def active_chat_protocol(kwargs: dict | None = None) -> dict | None:

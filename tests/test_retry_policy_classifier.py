@@ -1,7 +1,7 @@
 """retry_policy 纯函数分类器的离线单测（不依赖 PG/Redis）。"""
 
 import retry_policy as rp
-from retry_policy import FailureAction, FailureInput, classify_failure
+from retry_policy import FailureAction, FailureInput, classify_failure, classify_inner_retry
 
 
 # ── parse_error_detail ──────────────────────────────────────────
@@ -94,13 +94,9 @@ def test_canonicalize_context_overflow_from_plain_string():
     assert result.status_code == 400
 
 
-def test_canonicalize_context_overflow_by_status_413():
-    # 413 本身是兜底识别条件；下游统一封装为 400。
-    result = rp.canonicalize_upstream_error(413, "")
-    assert result is not None
-    assert result.category == "context_length_exceeded"
-    assert result.code == "context_length_exceeded"
-    assert result.status_code == 400
+def test_plain_413_without_structured_detail_is_not_canonicalized():
+    # 裸文本/空 413 可能来自 nginx 等网关请求体限制，不能误判为模型上下文超限。
+    assert rp.canonicalize_upstream_error(413, "") is None
 
 
 def test_canonicalize_input_token_limit_as_input_too_long():
@@ -178,13 +174,31 @@ def _mk(**kw) -> FailureInput:
         candidates_remaining=True,
         upstream_started=True,
         non_retryable_rules=None,
-        rate_limit_status_codes=set(),
+        extra_retry_status_codes=set(),
     )
     base.update(kw)
     return FailureInput(**base)
 
 
-def test_cancel_takes_priority():
+def test_inner_retry_default_status_and_network_eligibility():
+    assert classify_inner_retry(_mk(status_code=429)) is True
+    assert classify_inner_retry(_mk(status_code=502)) is True
+    assert classify_inner_retry(_mk(status_code=None, is_http_exception=False, transient_exception=True)) is True
+
+
+def test_inner_retry_extra_status_and_exclusions():
+    assert classify_inner_retry(_mk(status_code=408, extra_retry_status_codes={408})) is True
+    assert classify_inner_retry(_mk(status_code=404, extra_retry_status_codes=set())) is False
+    assert classify_inner_retry(_mk(status_code=502, downstream_started=True)) is False
+    assert classify_inner_retry(_mk(status_code=400, non_retryable_override=True)) is False
+    assert classify_inner_retry(_mk(
+        status_code=None,
+        is_http_exception=False,
+        retryable_incomplete_response=True,
+    )) is False
+
+
+
     d = classify_failure(_mk(cancelled=True, downstream_started=True))
     assert d.action == FailureAction.CANCEL_AND_STOP
 
@@ -204,25 +218,22 @@ def test_non_retryable_client_error_passthrough():
     assert d.client_detail == detail
 
 
-def test_business_parameter_error_without_rules_retries():
-    # 未配置任何 non_retryable 规则、也不是 canonical 归一的超限错误时，参数类 4xx
-    # 不再被无条件透传：切候选重试，耗尽后统一 429。要让某类参数错直接透传，
-    # 需通过 config 的 non_retryable_parameter_errors 或 canonical 归一（override）显式声明。
+def test_business_parameter_error_without_rules_retries_another_candidate():
+    # 参数形状本身不等于已确认的客户端错误；未命中规则时按当前候选失败处理。
     detail = {"error": {"type": "invalid_request_error", "param": "metadata", "message": "bad"}}
     d = classify_failure(_mk(status_code=400, detail=detail))
     assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
 
 
-def test_unknown_client_4xx_retries_when_candidates_remain():
-    # 普通 4xx（如 404 provider rejected）不是客户端请求本身不可继续，
-    # 应切候选重试，耗尽后由主编排器统一封装 429。
+def test_unknown_client_4xx_retries_another_candidate():
     d = classify_failure(_mk(status_code=404, detail="provider rejected request"))
     assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
 
 
 def test_rate_limit_429_retries_when_candidates_remain():
-    # 429 不是限流状态码（rate_limit_status_codes 为空），按普通 4xx 处理：
-    # 切候选重试，耗尽后统一 429；真正的限流由 upstream rate-limit 逻辑处理。
+    # 429 在默认重试集合内，切候选重试，耗尽后统一 429。
     d = classify_failure(_mk(status_code=429, candidates_remaining=True))
     assert d.action == FailureAction.RETRY
 
@@ -233,9 +244,8 @@ def test_upstream_5xx_retries_when_candidates_remain():
     assert d.exclusion_scope == "candidate"
 
 
-def test_non_retryable_override_disabled_allows_retry():
-    # 出口层若注入 non_retryable_override=False（明确判为可重试），即使 4xx 也应重试，
-    # 不再被「4xx 一律透传」吞掉。这是新联动模型：override 比 status_code 范围更权威。
+def test_non_retryable_override_false_allows_outer_candidate_retry():
+    # override=False 明确表示不是客户端请求错误；即使 400 未配置为内层重试码，外层仍换候选。
     detail = {"error": {"type": "invalid_request_error", "param": "metadata", "message": "bad"}}
     d = classify_failure(_mk(
         status_code=400,
@@ -244,6 +254,7 @@ def test_non_retryable_override_disabled_allows_retry():
         non_retryable_rules={"params": ["metadata"]},
     ))
     assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
 
 
 def test_non_retryable_override_true_still_passthrough():
@@ -253,10 +264,29 @@ def test_non_retryable_override_true_still_passthrough():
     assert d.action == FailureAction.RETURN_CLIENT_ERROR
 
 
-def test_configured_rate_code_does_not_change_5xx_business_boundary():
-    # 529 is a 5xx; the legacy status-code list is ignored by retry classification.
-    d = classify_failure(_mk(status_code=529, rate_limit_status_codes={529}, candidates_remaining=True))
+def test_5xx_retries_regardless_of_extra_codes():
+    # 529 是 5xx，默认就重试；额外状态码集合不影响 5xx 的判定。
+    d = classify_failure(_mk(status_code=529, extra_retry_status_codes={529}, candidates_remaining=True))
     assert d.action == FailureAction.RETRY
+
+
+def test_configured_extra_4xx_retries():
+    # 渠道配置的额外重试状态码让普通 4xx 也切候选重试。
+    d = classify_failure(_mk(status_code=408, extra_retry_status_codes={408}, candidates_remaining=True))
+    assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
+
+
+def test_unconfigured_extra_4xx_still_retries_outer_candidate():
+    # extra 状态码只控制同账号内层重试；未配置的 403 仍由外层换候选。
+    d = classify_failure(_mk(status_code=403, extra_retry_status_codes=set(), candidates_remaining=True))
+    assert d.action == FailureAction.RETRY
+    assert d.exclusion_scope == "candidate"
+
+
+def test_unknown_4xx_exhausted_candidates_final_429():
+    d = classify_failure(_mk(status_code=404, candidates_remaining=False))
+    assert d.action == FailureAction.NO_RESOURCE_429
 
 
 def test_exhausted_candidates_final_429():

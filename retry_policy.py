@@ -282,6 +282,26 @@ _ERROR_CANONICAL_RULES: tuple[_CanonicalRule, ...] = (
 )
 
 
+def _is_structured_error_detail(detail: Any) -> bool:
+    """detail 是否为结构化错误体（dict 或可解析为 JSON 对象），而非裸 HTML/纯文本。
+
+    用于区分模型上游的结构化 413（带 error.code/type/message 的 JSON）与网关层
+    nginx/cloudflare 的 HTML 413 页面：后者不应被当成模型上下文超限。
+    """
+    if isinstance(detail, dict):
+        return True
+    if isinstance(detail, str):
+        s = detail.lstrip()
+        if not s or s[0] != "{":
+            return False
+        try:
+            data = json.loads(detail)
+        except (json.JSONDecodeError, ValueError):
+            return False
+        return isinstance(data, dict)
+    return False
+
+
 def canonicalize_upstream_error(status_code: int | None, detail: Any) -> CanonicalError | None:
     """把**可识别**的上游超限错误归一为统一出口字段；识别不出时返回 ``None``。
 
@@ -291,6 +311,10 @@ def canonicalize_upstream_error(status_code: int | None, detail: Any) -> Canonic
       3. 上游状态码命中任一规则 trigger_status_codes（如纯 413）→ 归该类（兜底）。
     顺序保证"更具体的类别"优先于"通用兜底"：一个 413 带 prompt_too_long code 会先被
     prompt_too_long 命中，而不是落到 context_length_exceeded 的 413 兜底。
+
+    第三趟要求 detail 是结构化错误体（dict / JSON 对象）：网关层 nginx/cloudflare 的
+    HTML 413（请求体超过 client_max_body_size，与模型上下文无关）不再被归一为超限，
+    落回普通可重试分类，交由 classify_failure 切候选。
 
     非超限错误（鉴权/限流/普通参数错/5xx）一律返回 None，交回原透传/配置规则逻辑。
     """
@@ -303,7 +327,7 @@ def canonicalize_upstream_error(status_code: int | None, detail: Any) -> Canonic
     for rule in _ERROR_CANONICAL_RULES:
         if any(marker in haystack for marker in rule.markers):
             return rule.result()
-    if status_code is not None:
+    if status_code is not None and _is_structured_error_detail(detail):
         for rule in _ERROR_CANONICAL_RULES:
             if status_code in rule.trigger_status_codes:
                 return rule.result()
@@ -360,7 +384,7 @@ class FailureInput:
     # 上游流在向客户端输出前被判定为不完整（空流、零 completion、缺终止帧等）。
     # 这属于候选渠道响应质量问题，应切换候选；已输出时仍由 downstream_started 优先阻止重试。
     retryable_incomplete_response: bool = False
-    rate_limit_status_codes: set[int] = field(default_factory=set)
+    extra_retry_status_codes: set[int] = field(default_factory=set)
 
 
 def classify_failure(inp: FailureInput) -> FailureDecision:
@@ -388,8 +412,7 @@ def classify_failure(inp: FailureInput) -> FailureDecision:
             reason="downstream_already_started",
         )
 
-    # 3) 只有明确判定为客户端请求本身不可继续时才透传；普通上游 4xx（如账号/分组
-    # 无权访问）不能因为状态码落在 4xx 就直接暴露给客户端，应切候选重试，耗尽后统一 429。
+    # 3) 只有明确判定为客户端请求本身不可继续（参数错/模型不支持/上下文超限归一）时才透传。
     if inp.is_http_exception and inp.status_code is not None:
         non_retryable = inp.non_retryable_override
         if non_retryable is None:
@@ -405,19 +428,21 @@ def classify_failure(inp: FailureInput) -> FailureDecision:
                 reason="non_retryable_client_error",
             )
 
-    # 4) 走到这里的失败都不是「客户端请求本身不可继续」：
-    #    - 任何 HTTP 错误（上游 5xx、普通 4xx 如账号/分组无权访问、429 等）都切候选重试；
+    # 4) 外层换候选资格：
+    #    - 走到这里的 HTTP 错误已排除「客户端请求本身不可继续」，因此都视为当前候选失败。
+    #      渠道 ``extra_retry_status_codes`` 只控制同账号内层原地重试，不得阻断外层换账号/
+    #      换渠道；否则未配置的 401/403/404 会在第一次失败时直接穿透全部重试循环。
     #    - 非 HTTP 异常只有明确的瞬态故障（网络/传输/超时），或上游流在未向客户端输出前
     #      被判定为不完整（空流/零 completion），才重试；其余（如内部逻辑错误）不重试，
     #      避免把非瞬态 bug 放大成多次上游请求。
-    #    不完整流是候选渠道的响应质量问题，换个账号/渠道通常就能拿到正常响应，
-    #    直接 429 会让「上游没吐内容」这种可恢复故障变成对客户端的硬失败。
-    #    切候选耗尽后统一 429，绝不把上游错误直接暴露给客户端。
+    #    不完整流是候选渠道的响应质量问题，换个账号/渠道通常就能拿到正常响应；
+    #    切候选耗尽后统一 429。
     retryable = (
         inp.is_http_exception
-        or (not inp.is_http_exception and inp.transient_exception)
-        or (not inp.is_http_exception and inp.retryable_incomplete_response)
+        or inp.transient_exception
+        or inp.retryable_incomplete_response
     )
+
     if retryable and inp.candidates_remaining:
         return FailureDecision(
             action=FailureAction.RETRY,
@@ -433,3 +458,57 @@ def classify_failure(inp: FailureInput) -> FailureDecision:
         rollback_reservation=True,
         reason="candidates_exhausted",
     )
+
+
+def classify_inner_retry(inp: FailureInput) -> bool:
+    """本次失败是否**够资格在同一账号上原地重发**（渠道内层重试）。
+
+    与 ``classify_failure`` 的分工：本函数只回答「能不能不换账号再发一次」，次数预算
+    由调用方按渠道 ``retry_count`` 控制；``classify_failure`` 仍然独立决定内层耗尽后
+    外层换候选/透传/收尾。两者互不覆盖——内层不够资格并不代表外层不能换候选。
+
+    够资格（上游或链路的瞬时故障，换账号也是一样的错，先原地重试更省候选）：
+
+    - 429：上游限流，同账号退避后常能过。
+    - 5xx：上游服务端错误。
+    - 命中渠道配置的 ``extra_retry_status_codes``（如 408 超时）。
+    - 明确的网络/传输/超时瞬态异常。
+
+    不够资格（原地重发只会放大同一个确定性失败）：
+
+    - 已向客户端输出过内容：重发会损坏已发出的 SSE，必须收尾。
+    - 客户端请求本身不可继续（参数错/模型不支持/上下文超限）：换几次都一样。
+    - 非瞬态的内部异常：属于本进程 bug，不放大成多次上游请求。
+    - 未配置为额外重试码的普通 4xx（401/403/404 等）：同账号重发无意义，交外层换候选。
+    - 不完整/空响应（``retryable_incomplete_response``）：这是**候选渠道的响应质量问题**，
+      换个账号/渠道通常就能拿到正常响应，所以走外层换候选，不在同账号上原地重发。
+    """
+    # 已输出给客户端，或客户端已取消：一律不再原地重发。
+    if inp.cancelled or inp.downstream_started:
+        return False
+
+    # 客户端请求本身不可继续：与 classify_failure 第 3) 步同源判定，避免两处口径漂移。
+    if inp.is_http_exception and inp.status_code is not None:
+        non_retryable = inp.non_retryable_override
+        if non_retryable is None:
+            non_retryable = is_non_retryable_upstream_error(
+                inp.status_code, inp.detail, inp.non_retryable_rules
+            )
+        if non_retryable:
+            return False
+
+    # 不完整/空响应属于候选质量问题，交外层换候选，不在同账号原地重发。
+    if inp.retryable_incomplete_response:
+        return False
+
+    # 网络/传输/超时瞬态故障。
+    if inp.transient_exception:
+        return True
+
+    if inp.is_http_exception and inp.status_code is not None:
+        if inp.status_code == 429 or inp.status_code >= 500:
+            return True
+        return inp.status_code in (inp.extra_retry_status_codes or set())
+
+    # 其余非 HTTP 异常（非瞬态）：视为本进程逻辑错误，不原地重发。
+    return False

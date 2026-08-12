@@ -1,4 +1,7 @@
 fastapi==0.115.0
+# FastAPI's UploadFile/Form parsing (node host file upload) needs this; without
+# it the multipart route raises at import time.
+python-multipart==0.0.20
 # uvicorn serves the data service (main.py): HTTP/1.1 + WebSockets + SSE.
 uvicorn[standard]==0.32.0
 # Hypercorn serves the node control service (python -m node_server) only: it

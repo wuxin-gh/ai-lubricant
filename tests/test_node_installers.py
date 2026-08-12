@@ -83,6 +83,15 @@ def test_one_click_docker_uses_fixed_container_name():
     assert 'CONTAINER="agent-compose-node"' in body
     assert 'agent-compose-${NODE_ROLE}-node' not in body
     assert "--restart always" in body
+    # The one-click docker script BUILDS the image locally from the two role
+    # binaries plus the Dockerfile, and reuses it for the child execution nodes.
+    assert "docker build" in body
+    assert "/api/v1/public/nodes/binaries/node-execution-linux-" in body
+    assert "/api/v1/public/nodes/binaries/agent-compose-node-management-linux-" in body
+    assert "/api/v1/public/nodes/docker/Dockerfile" in body
+    assert "/api/v1/public/nodes/docker/entrypoint.sh" in body
+    # Management nodes forward the image tag to children so the locally-built image is reused.
+    assert "AGENT_COMPOSE_AGENT_IMAGE=" in body
 
 
 def test_server_templates_use_fixed_persisted_entries():
@@ -115,6 +124,11 @@ def test_server_templates_use_fixed_persisted_entries():
     )
     assert 'CONTAINER_NAME="${AGENT_COMPOSE_NODE_CONTAINER:-agent-compose-node}"' in docker
     assert "AGENT_COMPOSE_NODE_REPLACE" in docker
+    assert "docker build" in docker
+    assert "/api/v1/public/nodes/binaries/node-execution-linux-" in docker
+    assert "/api/v1/public/nodes/binaries/agent-compose-node-management-linux-" in docker
+    assert "/api/v1/public/nodes/docker/Dockerfile" in docker
+    assert '-e AGENT_COMPOSE_AGENT_IMAGE="$IMAGE"' in docker
 
     compose = scripts.render(
         "docker-compose",
@@ -126,6 +140,9 @@ def test_server_templates_use_fixed_persisted_entries():
     assert "container_name: agent-compose-node" in compose
     assert "$HOME/.agent-compose/compose" in compose
     assert "agent-compose-management-node" not in compose
+    assert "docker build" in compose
+    assert "AGENT_COMPOSE_AGENT_IMAGE=$IMAGE" in compose
+    assert "/api/v1/public/nodes/docker/entrypoint.sh" in compose
 
 
 def test_rendered_windows_has_no_per_node_task_assignment():

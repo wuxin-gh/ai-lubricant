@@ -16,7 +16,7 @@ import uuid
 from typing import Any
 
 _TIME_KEYS = ("created_at", "updated_at")
-_UPDATABLE = {"name", "content", "providers", "enabled"}
+_UPDATABLE = {"name", "content", "providers", "enabled", "market_id", "market_version"}
 
 
 def _row_to_dict(row) -> dict:
@@ -79,7 +79,8 @@ async def get_prompt(prompt_id: str) -> dict | None:
 
 async def create_prompt(
     *, name: str, content: str, providers: list[str], enabled: bool = True,
-    owner_user_id: str | None = None,
+    owner_user_id: str | None = None, market_id: str | None = None,
+    market_version: str = "",
 ) -> dict:
     from db import PostgresClient
 
@@ -88,10 +89,11 @@ async def create_prompt(
     prompt_id = f"pp_{uuid.uuid4().hex[:20]}"
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            """INSERT INTO project_prompts(id, name, content, providers, enabled, owner_user_id)
-            VALUES($1,$2,$3,$4::jsonb,$5,$6) RETURNING *""",
+            """INSERT INTO project_prompts(
+                id, name, content, providers, enabled, owner_user_id, market_id, market_version
+            ) VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8) RETURNING *""",
             prompt_id, name, content, json.dumps(providers or []), enabled,
-            str(owner_user_id) if owner_user_id else None,
+            str(owner_user_id) if owner_user_id else None, market_id, market_version,
         )
     return _row_to_dict(row)
 
@@ -110,6 +112,9 @@ async def update_prompt(prompt_id: str, patch: dict, *, owner_user_id: str | Non
             if key == "providers":
                 sets.append(f"providers=${idx}::jsonb")
                 params.append(json.dumps(patch[key] or []))
+            elif key in ("market_id", "market_version"):
+                sets.append(f"{key}=${idx}")
+                params.append(patch[key] or (None if key == "market_id" else ""))
             else:
                 sets.append(f"{key}=${idx}")
                 params.append(patch[key])

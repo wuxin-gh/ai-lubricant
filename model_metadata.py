@@ -1,7 +1,8 @@
 """模型基础信息配置。
 
-DB 是真相源；运行时读取由 model_catalog 发布的进程内不可变快照。
-管理接口仍直接读写 DB，并通过既有失效机制触发 catalog 重载。
+真相源是 model_groups 表的 kind='real' 行（metadata 列承载元数据 dict）；运行时读取由
+model_catalog 发布的进程内不可变快照。管理接口写 model_groups real 行，并通过既有失效
+机制（catalog reload）触发快照重载。旧的 model_metadata 表仅作迁移来源/备份，不再读写。
 """
 import asyncio
 import json
@@ -29,9 +30,6 @@ FALLBACK_DEFAULT_MODEL_METADATA = {
     "capabilities": {},
 }
 
-_REDIS_KEY = "model-api:model_metadata"
-_REDIS_TTL = 300  # 5 分钟
-
 
 def _snapshot_field(snapshot: Any, *names: str) -> Mapping:
     for name in names:
@@ -51,14 +49,6 @@ def _mutable(value: Any) -> Any:
     return value
 
 
-def _redis():
-    try:
-        from rd import JdbcClient
-        return JdbcClient.redis
-    except Exception:
-        return None
-
-
 def clear_request_cache() -> None:
     """Compatibility no-op: catalog snapshots need no request cache."""
     return None
@@ -75,18 +65,23 @@ async def _load_combined_indices(*, snapshot: Any = None) -> tuple[dict, dict, d
 
 
 async def init_cache() -> None:
-    """应用启动时调用：迁移 JSON → DB（仅当 DB 空）。"""
+    """应用启动时调用：JSON → model_groups(kind=real)（仅当无 real 行时）。
+
+    DB init 阶段的 migrate_model_metadata_into_model_groups 已把旧 model_metadata 表搬进
+    model_groups；这里只负责全新库的 JSON 种子导入，直接落 model_groups real 行，避免再
+    经过已废弃的 model_metadata 表中转。
+    """
     try:
-        count = await PostgresClient.count_model_metadata()
+        count = await PostgresClient.count_real_model_metadata()
     except Exception as e:
         logger.warning(f"model_metadata 计数失败，跳过迁移: {e}")
-        count = -1
+        return
     if count == 0 and CONFIG_PATH.exists():
         await _migrate_from_json()
 
 
 async def _migrate_from_json() -> None:
-    """把 model_metadata.json 灌进数据库（仅在 DB 空时由 init_cache 调用）。"""
+    """把 model_metadata.json 灌进 model_groups（kind=real），仅在无 real 行时调用。"""
     try:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:
             file_cfg = json.load(f)
@@ -105,18 +100,8 @@ async def _migrate_from_json() -> None:
         item["model_id"] = key
         items.append(item)
     if items:
-        n = await PostgresClient.bulk_upsert_model_metadata(items)
-        logger.info(f"已从 model_metadata.json 迁移 {n} 个模型元数据到数据库")
-
-
-async def invalidate_cache() -> None:
-    """清掉 Redis 缓存。进程内不再有持久缓存。"""
-    redis = _redis()
-    if redis is not None:
-        try:
-            await redis.delete(_REDIS_KEY)
-        except Exception:
-            pass
+        n = await PostgresClient.bulk_upsert_real_model_metadata(items)
+        logger.info(f"已从 model_metadata.json 迁移 {n} 个模型元数据到 model_groups(kind=real)")
 
 
 # ==================== 对外接口 ====================
@@ -202,7 +187,15 @@ async def reapply_to_models(models: list[dict], *, snapshot: Any = None) -> int:
 # ==================== 管理接口（异步） ====================
 
 async def list_metadata_from_db_async() -> dict:
-    return {"default": await PostgresClient.get_model_metadata_default() or {}, "models": await PostgresClient.list_model_metadata()}
+    """纯内存返回：从当前 catalog 快照读 default + 全部 real 元数据行。
+
+    快照由 load_model_catalog_source 从 model_groups(kind=real) 构建；管理端列表不再查库。
+    """
+    snap = current_snapshot()
+    by_id = _snapshot_field(snap, "metadata_by_id", "metadata")
+    models = [dict(record) for record in by_id.values()]
+    default = _snapshot_field(snap, "default_metadata", "default")
+    return {"default": _mutable(default), "models": models}
 
 
 async def list_metadata_async() -> dict:
@@ -213,29 +206,26 @@ async def upsert_metadata_async(model_id: str, data: dict) -> dict:
     model_id = (model_id or "").strip()
     if not model_id:
         raise ValueError("model_id 必填")
-    data = dict(data or {})
-    data["model_id"] = model_id
-    await PostgresClient.upsert_model_metadata(model_id, data)
-    await invalidate_cache()
-    return data
+    async with _WRITE_LOCK:
+        saved = await PostgresClient.upsert_real_model_metadata(model_id, data or {})
+    merged = dict(saved.get("metadata") or {})
+    merged["model_id"] = model_id
+    return merged
 
 
 async def delete_metadata_async(model_id: str) -> bool:
-    ok = await PostgresClient.delete_model_metadata(model_id)
-    await invalidate_cache()
+    ok = await PostgresClient.delete_real_model_metadata(model_id)
     return ok
 
 
 async def update_default_async(default: dict) -> dict:
     cleaned = {**FALLBACK_DEFAULT_MODEL_METADATA, **(default or {})}
     await PostgresClient.set_model_metadata_default(cleaned)
-    await invalidate_cache()
     return cleaned
 
 
 async def bulk_import_async(items: list[dict]) -> int:
-    n = await PostgresClient.bulk_upsert_model_metadata(items)
-    await invalidate_cache()
+    n = await PostgresClient.bulk_upsert_real_model_metadata(items)
     return n
 
 

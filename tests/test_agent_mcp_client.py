@@ -8,6 +8,8 @@ import json
 import os
 import sys
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +48,38 @@ async def test_resolve_builtin_default_on_even_without_agent_entry(monkeypatch):
     ]))
     services = await resolve_effective_services(None)
     assert [s["name"] for s in services] == ["cdp-bridge"]
+
+
+@pytest.mark.asyncio
+async def test_marketplace_builtin_requires_explicit_selection(monkeypatch):
+    monkeypatch.setattr("mcp_plugin_store.list_services", AsyncMock(return_value=[
+        _svc("cdp-bridge", builtin=True, svc_id=1),
+        _svc("marketplace-status", builtin=True, svc_id=2),
+    ]))
+
+    default_services = await resolve_effective_services(None)
+    assert [service["name"] for service in default_services] == ["cdp-bridge"]
+
+    selected_services = await resolve_effective_services([
+        {"service_id": 2, "enabled": True},
+    ])
+    assert [service["name"] for service in selected_services] == ["cdp-bridge", "marketplace-status"]
+
+
+@pytest.mark.asyncio
+async def test_marketplace_mcp_exposes_management_tools_only(monkeypatch):
+    from mcp_runtime.builtin_plugins import marketplace_plugin
+    from mcp_runtime.plugin_loader import PluginRegistrar
+
+    registrar = PluginRegistrar("marketplace-status")
+    marketplace_plugin.register(registrar)
+    names = {tool.name for tool in registrar.tools}
+    assert "marketplace_inspect_repository" not in names
+    assert names == {
+        "marketplace_get_status", "marketplace_list_items", "marketplace_get_item",
+        "marketplace_validate_manifest", "marketplace_upsert_item",
+        "marketplace_import_items", "marketplace_hide_item", "marketplace_delete_item",
+    }
 
 
 @pytest.mark.asyncio

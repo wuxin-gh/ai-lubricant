@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 智能开发平台：带上 LLM Token，即可获得模型网关、Agent、项目工作区、远程节点、浏览器终端和完整治理能力。">
+  <meta name="description" content="Ai Lubricant 智能开发平台：除了 Token，其他的都交给我们。模型中转、Agent、开发环境、远程节点、终端与工具全部内置。">
   <title>Ai Lubricant 智能开发平台 · 产品文档</title>
   <link rel="stylesheet" href="assets/docs.css">
   <script src="assets/docs.js" defer></script>
@@ -19,6 +19,7 @@
         <a href="capabilities.html"><span class="ic">✦</span>能力中心</a>
         <a href="solutions.html"><span class="ic">◎</span>场景方案</a>
         <a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+        <a href="wheel.html"><span class="ic">◉</span>幸运转盘</a>
       </nav>
       <div class="nav-group">操作手册</div>
       <nav>
@@ -30,6 +31,7 @@
       <div class="nav-group">技术与运维</div>
       <nav>
         <a href="users-api.html"><span class="ic">↔</span>API 接入</a>
+        <a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a>
         <a href="governance.html"><span class="ic">◈</span>安全与治理</a>
         <a href="deploy.html"><span class="ic">⇩</span>生产部署</a>
         <a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
@@ -37,128 +39,208 @@
     </aside>
     <main class="main">
       <div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
-      <article class="content">
+      <article class="content home-content">
         <header class="product-hero">
-          <span class="eyebrow">AI-native development platform</span>
-          <h1>带上 LLM Token，<br>直接开始完成开发任务</h1>
-          <p class="claim"><strong>Ai Lubricant</strong> 为团队准备好模型网关、Agent、项目工作区、远程节点、工具接入与治理能力。节点主动连接平台，日常使用无需开放 SSH，也无需维护 SSH Key。</p>
-          <p class="boundary">私有化场景仍需部署平台服务；使用自有机器执行时需安装节点并允许其主动连接控制服务。Git、外部 MCP 与第三方业务系统仍使用各自的授权凭据。</p>
+          <span class="eyebrow">Ai Lubricant 智能开发平台</span>
+          <h1>除了 Token，<br>其他的都交给我们</h1>
+          <p class="claim">你只需要一份可用的 <strong>LLM Token</strong>。模型中转、Agent、开发环境、远程节点、浏览器终端、文件管理、浏览器与邮箱工具、用量与权限——全部内置。</p>
           <div class="cta-row">
-            <a class="cta primary" href="capabilities.html">查看完整能力</a>
-            <a class="cta" href="solutions.html">了解场景方案</a>
-            <a class="cta" href="screenshots.html">浏览实机界面</a>
-            <a class="cta" href="deploy.html">评估私有化部署</a>
+            <a class="cta primary" href="capabilities.html">看平台替你准备了什么</a>
+            <a class="cta" href="architecture.html">技术白皮书</a>
+            <a class="cta" href="screenshots.html">实机界面</a>
+            <a class="cta" href="users-api.html">直接接入 API</a>
           </div>
         </header>
 
-        <figure class="shot" data-shot="console-task-agent-trace.png">
-          <div class="frame">
-            <div class="chrome"><i></i><i></i><i></i><span class="addr">Ai Lubricant · Agent 任务执行</span></div>
-            <button class="shot-open" type="button" aria-label="放大 Agent 任务执行截图">
-              <img src="assets/screenshots/console-task-agent-trace.png" alt="Ai Lubricant Agent 任务执行轨迹" loading="eager">
-            </button>
-            <div class="pending"><span class="tag">实机截图待补</span><br>Agent 任务详情：计划、工具调用、终端执行与结果回传<br><code>console-task-agent-trace.png</code></div>
+        <div class="cap-section is-wide">
+          <h2 id="everything">一个平台，接好 AI 的全工具链</h2>
+          <p>最大的价值不是“多一个模型网关”，而是<strong>把 AI 真正用起来所需的全套工具一次接好</strong>。从 LLM 中转、Agent 与其多种形态、开发编辑器，到开发周期管理、安全防控、资源管理（MCP/技能/插件/节点）与移动端——都在同一个平台上，不需要你自己拼。</p>
+          <div class="cap-visual-grid">
+            <div class="cap-graph-column">
+              <div class="cap-orbit" aria-label="Ai Lubricant 二级能力图：中心连接七个一级能力枢纽，每个枢纽连接所属的二级能力">
+                <div class="orbit-stage">
+                  <svg class="orbit-links" aria-hidden="true"></svg>
+
+                  <div class="orbit-hub" data-hub="0" data-angle="-180" tabindex="0"><strong>一、LLM 中转</strong><small>4 项能力</small></div>
+                  <div class="orbit-hub" data-hub="1" data-angle="-129" tabindex="0"><strong>二、Agent</strong><small>4 种形态</small></div>
+                  <div class="orbit-hub" data-hub="2" data-angle="-77" tabindex="0"><strong>三、开发编辑器</strong><small>3 项能力</small></div>
+                  <div class="orbit-hub" data-hub="3" data-angle="-26" tabindex="0"><strong>四、开发周期管理</strong><small>4 项能力</small></div>
+                  <div class="orbit-hub" data-hub="4" data-angle="26" tabindex="0"><strong>五、安全防控</strong><small>4 项能力</small></div>
+                  <div class="orbit-hub" data-hub="5" data-angle="77" tabindex="0"><strong>六、资源管理</strong><small>4 项资源</small></div>
+                  <div class="orbit-hub" data-hub="6" data-angle="129" tabindex="0"><strong>七、移动端 App</strong><small>3 项能力</small></div>
+
+                  <div class="orbit-spoke" data-hub="0" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇄</span><span class="orbit-name">同协议直通</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎯</span><span class="orbit-name">多因子评分选路</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">客户端模板与多协议链路</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">九种冻结与双层重试</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="1" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⌘</span><span class="orbit-name">Sub-agent 派发</span></div></div>
+                  <div class="orbit-spoke" data-hub="1" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">终端 Agent</span></div></div>
+                  <div class="orbit-spoke" data-hub="1" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">浏览器与网页内 Agent</span></div></div>
+                  <div class="orbit-spoke" data-hub="1" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✉</span><span class="orbit-name">邮箱服务 Agent</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="2" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">▣</span><span class="orbit-name">编辑器与工作区</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">浏览器终端</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">📁</span><span class="orbit-name">文件管理</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="3" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">◎</span><span class="orbit-name">项目规划与上下文</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">任务执行与状态</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎇</span><span class="orbit-name">Git identity 与版本协作</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">↻</span><span class="orbit-name">执行轨迹与结果</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="4" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">安全中心与请求扫描</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">凭据与密钥保护</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">♙</span><span class="orbit-name">权限、额度与 API Key</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点审批与撤销</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="5" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔌</span><span class="orbit-name">MCP（内置与外部）</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⚡</span><span class="orbit-name">Skill 技能</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">Plugin 插件</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">节点能力</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="6" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">📋</span><span class="orbit-name">任务与项目跟踪</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">📱</span><span class="orbit-name">新建任务与远程操控</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎙</span><span class="orbit-name">语音转写与附件输入</span></div></div>
+
+                  <div class="orbit-core"><strong>Ai Lubricant</strong><span>智能开发平台</span></div>
+                </div>
+              </div>
+              <div class="orbit-controls">
+                <span>默认展开二级能力；点击一级枢纽可收起</span>
+                <div class="orbit-zoom" role="group" aria-label="能力图缩放">
+                  <button class="orbit-zoom-out" type="button" aria-label="缩小能力图">−</button>
+                  <output class="orbit-scale" aria-live="polite">100%</output>
+                  <button class="orbit-zoom-in" type="button" aria-label="放大能力图">＋</button>
+                </div>
+                <button class="orbit-reset" type="button">复位布局</button>
+              </div>
+              <p class="orbit-legend"><span class="lg lg-core"></span>平台中心 · <span class="lg lg-hub"></span>一级能力枢纽 · <span class="lg lg-leaf"></span>二级具体能力</p>
+            </div>
           </div>
-          <figcaption><b>不是只会回答问题的聊天窗口。</b> Agent 在项目上下文中调用模型、工具、终端与文件，持续推进任务并回传结果。</figcaption>
-        </figure>
-
-        <h2 id="why">从“准备环境”变成“直接做事”</h2>
-        <div class="value-layer">
-          <span class="tier">体验层</span>
-          <h3>开发者从目标开始，而不是从工具链开始</h3>
-          <div class="who">面向开发者与研发团队</div>
-          <ul>
-            <li>不再先拼模型网关、Agent 循环、执行环境、SSH、终端和文件系统。</li>
-            <li>从项目、任务或聊天发起目标，平台提供工作区、模型、Agent 与工具。</li>
-            <li>Web 与移动端统一查看项目、任务、执行进度和产物。</li>
-          </ul>
-        </div>
-        <div class="value-layer">
-          <span class="tier">能力层</span>
-          <h3>从一次模型请求，到一次真实的软件交付动作</h3>
-          <div class="who">面向技术负责人和平台架构师</div>
-          <ul>
-            <li>统一 LLM 网关把多协议、多渠道和账号池收敛为稳定模型入口。</li>
-            <li>Agent 将项目上下文、技能、插件、MCP 与 Sub-agent 组织成执行计划。</li>
-            <li>远程节点把终端、文件、工作区、Provider CLI 和网络出口延伸到自有机器。</li>
-          </ul>
-        </div>
-        <div class="value-layer">
-          <span class="tier">治理层</span>
-          <h3>把零散 Token 与机器，变成团队可治理的生产能力</h3>
-          <div class="who">面向管理者、安全团队与平台运维</div>
-          <ul>
-            <li>API Key 权限、额度、模型/渠道范围与生命周期统一管理。</li>
-            <li>请求、路由、渠道账号、Token 用量、节点和任务都有可追踪证据。</li>
-            <li>支持私有化部署，执行可保留在客户控制的节点与网络中。</li>
-          </ul>
         </div>
 
-        <h2 id="loop">一条任务，贯穿六层能力</h2>
-        <p>Ai Lubricant 不是功能菜单的集合，而是一条从用户目标到真实执行、再到治理审计的闭环。</p>
+        <h2 id="you-dont-need">过去你得自己拼，现在开箱即用</h2>
+        <div class="table-wrap"><table><thead><tr><th>过去你得自己搞</th><th>这里已经接好</th></tr></thead><tbody>
+          <tr><td>为每个供应商写一套 SDK 和错误处理</td><td>一个入口兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口，同协议直通不丢字段</td></tr>
+          <tr><td>手动切账号、算配额、处理限流和重试</td><td>渠道账号池 + 独创多因子选路 + 九种冻结模式 + 双层限流重试</td></tr>
+          <tr><td>自己写 Agent 循环、工具调度和子任务</td><td>Agent 与 Sub-agent、技能、插件、项目提示词、MCP 一并可用</td></tr>
+          <tr><td>准备执行环境、工作目录和代码沙箱</td><td>项目、任务、编辑器、工作区与 Git identity，随时切换环境</td></tr>
+          <tr><td>写 Playwright 脚本跑无头浏览器，跑完即丢</td><td>实时操控你已打开、已登录的真实 Chrome，Cookie 和标签都在</td></tr>
+          <tr><td>为邮件处理和浏览器自动化各写一套集成</td><td>内置 Mail 工具 + CDP 桥接 + 外部 MCP，按实例隔离</td></tr>
+          <tr><td>自己做用量统计、调用日志和权限控制</td><td>API Key 权限额度、请求级实时日志、Token 用量与审计</td></tr>
+        </tbody></table></div>
+
+        <h2 id="proof">这些是它真正牛的地方</h2>
+        <div class="proof-grid">
+          <div class="proof"><span class="proof-ic">⚡</span><div class="proof-body"><strong>同协议直通，不丢字段</strong><p>Anthropic 打 Anthropic 渠道时原样转发，保留 thinking 签名、缓存标记和引用——不归一成内部格式再转出去。</p></div></div>
+          <div class="proof"><span class="proof-ic">🎯</span><div class="proof-body"><strong>独创多因子选路</strong><p>不是轮询或权重随机：连续失败指数降权、窗口熔断、会话亲和、计费滑动偏好、评分全零直接回退——8 个维度实时打分。</p></div></div>
+          <div class="proof"><span class="proof-ic">🔄</span><div class="proof-body"><strong>不管上游怎么返回都做了兼容</strong><p>usage 字段名各异、不报 total、缓存从 input 扣掉、流式带心跳、工具 JSON 转义不同——出口层统一归一，调用方不用自己适配。</p></div></div>
+          <div class="proof"><span class="proof-ic">🧩</span><div class="proof-body"><strong>客户端模板</strong><p>Claude Code、Codex、Cursor、Cline 等编码工具只需改 base URL 指向你的渠道，平台按目标客户端补齐协议、headers 和默认字段。</p></div></div>
+          <div class="proof"><span class="proof-ic">🌐</span><div class="proof-body"><strong>四种代理模式，含节点出口</strong><p>network / url_prefix / direct / node——最后一種直接用你自己的执行节点出网，需要特定地区 IP 时装个节点就行。</p></div></div>
+          <div class="proof"><span class="proof-ic">🖥️</span><div class="proof-body"><strong>实时操控你打开的浏览器</strong><p>不是起一个无头实例跑完就退出——MV3 扩展把已登录的真实 Chrome 接进来，Agent 实时读页、执行 JS、跨标签操作。</p></div></div>
+          <div class="proof"><span class="proof-ic">🔑</span><div class="proof-body"><strong>API Key 真正能失效</strong><p>禁用、过期、用量上限、子 Key 受父约束——不是只有限速，而是可以真正停下来。token 只存哈希，泄库也无法还原。</p></div></div>
+          <div class="proof"><span class="proof-ic">💻</span><div class="proof-body"><strong>闲置机器变算力</strong><p>旧笔记本、办公室台式机装个节点程序就加入——NAT 后面也行，当终端、当编程子端、当代理出口，统一审批撤销。</p></div></div>
+        </div>
+        <p><a href="capabilities.html">逐层看平台准备了什么 →</a> · <a href="architecture.html">看实现取舍（技术白皮书）→</a></p>
+
+<h2 id="value">这套“都交给我们”具体意味着什么</h2>
+        <div class="value-layer">
+          <span class="tier">上手</span>
+          <h3>从目标开始，不从搭环境开始</h3>
+          <ul>
+            <li>不用先选网关、拼 Agent 框架、配沙箱、装终端和文件工具。</li>
+            <li>填一个 Token，创建项目或任务，直接描述你要做什么。</li>
+            <li>Web 与移动端看同一份项目、任务和执行结果。</li>
+          </ul>
+        </div>
+        <div class="value-layer">
+          <span class="tier">干活</span>
+          <h3>模型请求能一路走到真实执行</h3>
+          <ul>
+            <li>模型调用、Agent 规划、工具调用、命令执行和文件改动在同一条链路里。</li>
+            <li>Agent 带着项目上下文工作，而不是每次从空白对话重新开始。</li>
+            <li>需要用自己的机器时，把节点接进来即可，环境留在你自己的机器和网络里。</li>
+          </ul>
+        </div>
+        <div class="value-layer">
+          <span class="tier">放心</span>
+          <h3>零散的 Token 和机器变成能长期用的能力</h3>
+          <ul>
+            <li>API Key 可限制模型、渠道、速率和额度，随时禁用或轮换。</li>
+            <li>每次请求的路由、渠道账号、耗时和 Token 消耗都能查到。</li>
+            <li>可私有化部署，执行留在你自己的节点和网络里。</li>
+          </ul>
+        </div>
+
+        <h2 id="loop">一条任务，平台替你串起六层</h2>
         <div class="chain">
-          <div class="chain-step"><span class="num">1</span><div class="body"><h4>统一模型网关</h4><p>兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口；路由到多渠道账号池，并处理限流、重试、冷却与故障切换。</p></div></div>
-          <div class="chain-step"><span class="num">2</span><div class="body"><h4>Agent 与 Sub-agent</h4><p>将目标拆解为步骤，加载项目提示词、技能、插件与 MCP，并按需委派子 Agent。</p></div></div>
-          <div class="chain-step"><span class="num">3</span><div class="body"><h4>项目工作区</h4><p>项目、任务、编辑器、Git identity、文件与终端共享同一执行上下文。</p></div></div>
-          <div class="chain-step"><span class="num">4</span><div class="body"><h4>远程节点</h4><p>execution / management 节点主动连接控制面，提供 PTY、host exec、文件、工作区和节点 HTTP 代理。</p></div></div>
-          <div class="chain-step"><span class="num">5</span><div class="body"><h4>工具与外部系统</h4><p>内置 CDP 浏览器桥接、Mail，支持外部 MCP、技能与插件，让 Agent 在授权范围内操作真实系统。</p></div></div>
-          <div class="chain-step"><span class="num">6</span><div class="body"><h4>治理与观测</h4><p>API Key、用户权限、节点审批、请求日志、Token 用量与状态信息回到平台统一治理。</p></div></div>
+          <div class="chain-step"><span class="num">1</span><div class="body"><h4>统一模型中转</h4><p>兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口；路由到渠道账号池，处理限流、重试、冷却与故障切换。</p></div></div>
+          <div class="chain-step"><span class="num">2</span><div class="body"><h4>Agent 与 Sub-agent</h4><p>拆解目标，加载项目提示词、技能、插件与 MCP，必要时派子 Agent 并行。</p></div></div>
+          <div class="chain-step"><span class="num">3</span><div class="body"><h4>项目与工作区</h4><p>项目、任务、编辑器、Git identity、文件与终端共享同一执行上下文。</p></div></div>
+          <div class="chain-step"><span class="num">4</span><div class="body"><h4>远程节点</h4><p>节点主动连上平台，提供 PTY 终端、host exec、文件、工作区与节点 HTTP 代理。</p></div></div>
+          <div class="chain-step"><span class="num">5</span><div class="body"><h4>工具与外部系统</h4><p>内置 CDP 浏览器桥接、Mail，支持外部 MCP、技能与插件，让 Agent 能动真实系统。</p></div></div>
+          <div class="chain-step"><span class="num">6</span><div class="body"><h4>日志与配额</h4><p>API Key 权限、请求日志、Token 用量、节点状态与审计一并给你。</p></div></div>
         </div>
-        <p><a href="capabilities.html">深入了解六层能力与实现边界 →</a></p>
+        <p><a href="capabilities.html">逐层看平台准备了什么 →</a></p>
 
-        <h2 id="no-ssh">无需 SSH，不是托管 SSH，而是绕过 SSH 依赖</h2>
+        <h2 id="idle-machines">把闲置机器组装成你的算力</h2>
+        <p>手边的旧笔记本、办公室的台式机、家里那台闲置的工作站——只要能联网，都能装上节点程序变成平台的执行子端。不需要给它们公网 IP，不需要在路由器上开端口，机器在 NAT 或家庭宽带后面也行。</p>
         <div class="cards">
-          <div class="card"><h3>节点主动连接</h3><p>Go 节点从客户机器主动拨向控制服务，支持断线退避重连。位于 NAT 或受控内网后也无需平台反向拨入。</p></div>
-          <div class="card"><h3>浏览器直达 PTY</h3><p>浏览器终端经 WebSocket 与 NodeConnect 帧桥接到本机 PTY，输入、输出、窗口缩放均在同一受控链路中。</p></div>
-          <div class="card"><h3>不分发 SSH Key</h3><p>日常终端、host exec、文件和节点代理不依赖 22 端口与 SSH Key，节点可以统一审批、撤销和观察状态。</p></div>
+        <div class="card"><h3>装上节点程序即可加入</h3><p>Go 节点客户端从机器主动拨向平台，连上就在节点列表里出现，等管理员批准后参与调度。</p></div>
+        <div class="card"><h3>当终端、当编程子端、当代理出口</h3><p>同一台机器既是浏览器里随时打开的远程终端，也是跑 Agent 编程任务的工作区，还能作为出站代理用它的 IP 访问资源。</p></div>
+        <div class="card"><h3>统一审批、撤销和限容</h3><p>机器不再用了就 revoke，凭据立刻失效；按需设容量，避免单台机器被压满。</p></div>
         </div>
-        <figure class="shot" data-shot="manager-node-terminal.png">
-          <div class="frame">
-            <div class="chrome"><i></i><i></i><i></i><span class="addr">Ai Lubricant · 节点终端</span></div>
-            <button class="shot-open" type="button" aria-label="放大节点终端截图">
-              <img src="assets/screenshots/manager-node-terminal.png" alt="浏览器中的 Ai Lubricant 节点终端" loading="lazy">
-            </button>
-            <div class="pending"><span class="tag">实机截图待补</span><br>浏览器直接操作远程节点 PTY，无需 SSH 登录<br><code>manager-node-terminal.png</code></div>
-          </div>
-          <figcaption><b>核心体验证据：</b>管理员或获授权用户直接在浏览器中使用节点终端。节点必须预先安装并能主动访问控制服务，但无需开放 SSH 端口。</figcaption>
-        </figure>
-        <p><a href="guide-node.html">查看节点接入、角色与安全边界 →</a></p>
+        <div class="info"><strong>为什么这值得单独说</strong>云上算力要按小时付钱，而你手边那些闲置机器已经是沉没成本。把它们接进来当执行子端，等于把零散的硬件变成可调度、可审计、可撤销的生产能力——而且执行留在你自己的机器和网络里。</div>
+        <p><a href="solutions.html#node">看自有节点远程执行方案 →</a> · <a href="guide-node.html">看节点接入手册 →</a></p>
 
-        <h2 id="scenes">从统一模型入口，到真实研发工作</h2>
+        <h2 id="scenes">典型用法</h2>
         <div class="cards">
-          <div class="card"><h3>统一企业模型入口</h3><p>把不同供应商、账号和协议收敛为稳定 API；业务只面向平台模型名，不绑定单一 Provider。</p><a href="solutions.html#gateway">查看方案 →</a></div>
-          <div class="card"><h3>AI 项目与任务交付</h3><p>Agent 持有项目上下文，使用工作区、终端、文件和工具持续完成开发任务。</p><a href="solutions.html#delivery">查看方案 →</a></div>
-          <div class="card"><h3>自有机器远程执行</h3><p>把 Agent 执行安全延伸到客户自己的 Linux、macOS 或 Windows 节点与网络出口。</p><a href="solutions.html#node">查看方案 →</a></div>
-          <div class="card"><h3>浏览器与邮箱自动化</h3><p>通过作用域隔离的 CDP、Mail 与外部 MCP，让 Agent 接入真实业务工具。</p><a href="solutions.html#tools">查看方案 →</a></div>
-          <div class="card"><h3>私有化与统一治理</h3><p>数据、执行节点、模型凭据和运维边界由企业控制；平台提供权限、额度、日志与审计。</p><a href="solutions.html#private">查看方案 →</a></div>
+          <div class="card"><h3>一个稳定的模型入口</h3><p>把不同供应商、账号和协议收成一个 API；换模型、换渠道不用改业务代码。</p><a href="solutions.html#gateway">查看 →</a></div>
+          <div class="card"><h3>让 AI 真的把活干完</h3><p>Agent 带着项目上下文改代码、跑命令、看结果，而不只是给建议。</p><a href="solutions.html#delivery">查看 →</a></div>
+          <div class="card"><h3>用自己的机器跑</h3><p>把自己的 Linux、macOS、Windows 机器接成节点，用它的环境和网络出口。</p><a href="solutions.html#node">查看 →</a></div>
+          <div class="card"><h3>操作浏览器和邮箱</h3><p>用作用域隔离的 CDP、Mail 和外部 MCP，让 Agent 接上真实工具。</p><a href="solutions.html#tools">查看 →</a></div>
+          <div class="card"><h3>放进自己的环境</h3><p>私有化部署，数据、节点、模型凭据和运维边界都在你手里。</p><a href="solutions.html#private">查看 →</a></div>
         </div>
 
-        <h2 id="screens">用实机界面证明能力</h2>
-        <p>产品截图将来自当前运行版本，统一脱敏后离线收录。截图未采集前显示明确占位，不用旧版 UI 或设计稿冒充现状。</p>
+        <h2 id="remote">远程编程、远程聊天、远程操控 Agent</h2>
+        <p>常见的"远程开发"是把命令行会话搬到浏览器里。这里更进一步：<strong>模型、Agent、终端、文件、浏览器全部远程可用</strong>，而你只需要一个浏览器或一部手机。</p>
+        <div class="table-wrap"><table><thead><tr><th>你想做的事</th><th>在平台上怎么做</th></tr></thead><tbody>
+        <tr><td>远程聊天</td><td>网页或移动端选择被授权的模型直接对话，模型凭据留在平台侧，客户端不接触</td></tr>
+        <tr><td>远程编程</td><td>项目工作区里打开编辑器和终端，Agent 在节点上改代码、跑测试、看结果</td></tr>
+        <tr><td>远程操控 Agent</td><td>创建任务或进入 Agent 对话，随时查看执行轨迹、工具调用与产物，中途可介入</td></tr>
+        <tr><td>远程操控浏览器</td><td>Agent 通过 CDP 桥接操作你已登录的真实 Chrome，也可在网页里直接和 Agent 对话</td></tr>
+        <tr><td>随时换环境</td><td>同一个任务派发到不同节点，用哪台机器的环境和网络出口由你选</td></tr>
+        <tr><td>随时换提示词</td><td>项目提示词、Agent 系统提示词、技能与插件可随时调整，下次运行即生效</td></tr>
+        </tbody></table></div>
+        <div class="note"><strong>移动端不是缩小版网页</strong>手机上可以查看任务与项目、创建新任务、选模型和节点，并支持语音转写和图片/zip 附件输入——在路上把想法说清楚，回到电脑前看结果。详见<a href="users-mobile.html">移动端手册</a>。</div>
+        <p><a href="guide-developer.html">看开发者完整操作路径 →</a></p>
+
+        <h2 id="screens">实机界面</h2>
+        <p>截图取自当前运行版本，统一脱敏后离线收录。未采集的位置会显示明确占位，不用旧版界面或设计稿充当现状。</p>
         <div class="shot-grid">
-          <figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">模型路由</span></div><button class="shot-open" type="button" aria-label="放大模型路由截图"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>多模型、多渠道与账号池路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>统一网关：</b>对外模型名可映射到多个渠道与账号，由平台完成选择和故障切换。</figcaption></figure>
-          <figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 对话</span></div><button class="shot-open" type="button" aria-label="放大 Agent 对话截图"><img src="assets/screenshots/console-agent-chat.png" alt="Ai Lubricant Agent 对话页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent、模型、技能与 MCP 协同<br><code>console-agent-chat.png</code></div></div><figcaption><b>Agent 工作层：</b>模型只是 Agent 的一部分，项目上下文、工具和执行环境共同组成工作能力。</figcaption></figure>
-          <figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点管理</span></div><button class="shot-open" type="button" aria-label="放大节点管理截图"><img src="assets/screenshots/manager-nodes.png" alt="Ai Lubricant 节点管理页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>execution / management 节点、状态与审批<br><code>manager-nodes.png</code></div></div><figcaption><b>执行基础设施：</b>节点角色、连接、容量和审批在平台统一管理。</figcaption></figure>
-          <figure class="shot" data-shot="manager-request-logs.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求日志</span></div><button class="shot-open" type="button" aria-label="放大请求日志截图"><img src="assets/screenshots/manager-request-logs.png" alt="Ai Lubricant 请求日志页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、路由、渠道、耗时与 Token<br><code>manager-request-logs.png</code></div></div><figcaption><b>生产观测：</b>每次模型请求都能追踪到模型、渠道账号、状态、耗时与用量。</figcaption></figure>
+          <figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">模型路由</span></div><button class="shot-open" type="button" aria-label="放大模型路由截图"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>多模型、多渠道与账号池路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>模型中转：</b>一个对外模型名背后可以是多个渠道和账号，选谁由平台决定。</figcaption></figure>
+          <figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 对话</span></div><button class="shot-open" type="button" aria-label="放大 Agent 对话截图"><img src="assets/screenshots/console-agent-chat.png" alt="Ai Lubricant Agent 对话页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent、模型、技能与 MCP 协同<br><code>console-agent-chat.png</code></div></div><figcaption><b>Agent：</b>模型只是其中一环，上下文、工具和执行环境也一并备好。</figcaption></figure>
+          <figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点管理</span></div><button class="shot-open" type="button" aria-label="放大节点管理截图"><img src="assets/screenshots/manager-nodes.png" alt="Ai Lubricant 节点管理页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点角色、状态与审批<br><code>manager-nodes.png</code></div></div><figcaption><b>节点：</b>接进来的机器可以统一查看、审批、限容量和撤销。</figcaption></figure>
+          <figure class="shot" data-shot="manager-request-logs.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求日志</span></div><button class="shot-open" type="button" aria-label="放大请求日志截图"><img src="assets/screenshots/manager-request-logs.png" alt="Ai Lubricant 请求日志页面" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>请求、路由、渠道、耗时与 Token<br><code>manager-request-logs.png</code></div></div><figcaption><b>用量与排查：</b>每次调用走了哪个渠道账号、花了多少 Token 都查得到。</figcaption></figure>
         </div>
-        <p><a href="screenshots.html">进入完整实机界面画廊 →</a></p>
+        <p><a href="screenshots.html">看完整实机界面 →</a></p>
 
-        <h2 id="roles">按你的角色开始</h2>
+        <h2 id="roles">按你的用法开始</h2>
         <div class="roles">
-          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我是开发者</strong><span>项目、任务、聊天、Agent、编辑器、终端与文件。</span></a>
-          <a class="role" href="users-admin.html"><span class="ico">♙</span><strong>我是平台管理员</strong><span>渠道、路由、API Key、日志、MCP 与节点治理。</span></a>
-          <a class="role" href="guide-node.html"><span class="ico">◇</span><strong>我是节点管理员</strong><span>节点 onboard、审批、主动连接、终端、文件和代理。</span></a>
-          <a class="role" href="users-api.html"><span class="ico">↔</span><strong>我要接入 API</strong><span>OpenAI / Anthropic 兼容接口、SDK 与生产错误处理。</span></a>
-          <a class="role" href="deploy.html"><span class="ico">⇩</span><strong>我要私有化部署</strong><span>数据服务、前端、控制服务、依赖、备份与升级边界。</span></a>
-          <a class="role" href="governance.html"><span class="ico">◈</span><strong>我负责安全治理</strong><span>权限、凭据、节点、日志、数据保留与审计。</span></a>
+          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我要写代码 / 跑任务</strong><span>项目、任务、聊天、Agent、编辑器、终端与文件。</span></a>
+          <a class="role" href="users-api.html"><span class="ico">↔</span><strong>我只想调 API</strong><span>OpenAI / Anthropic 兼容接口、SDK 与错误处理。</span></a>
+          <a class="role" href="guide-node.html"><span class="ico">◇</span><strong>我要接自己的机器</strong><span>节点接入、审批、终端、文件与节点代理。</span></a>
+          <a class="role" href="users-admin.html"><span class="ico">♙</span><strong>我管这套平台</strong><span>渠道、路由、API Key、日志、MCP 与节点。</span></a>
+          <a class="role" href="deploy.html"><span class="ico">⇩</span><strong>我要自己部署</strong><span>数据服务、前端、控制服务、依赖与升级。</span></a>
+          <a class="role" href="governance.html"><span class="ico">◈</span><strong>我关心安全</strong><span>权限、凭据、节点、日志、数据保留与审计。</span></a>
         </div>
 
-        <h2 id="responsibility">产品承诺与责任边界</h2>
-        <div class="table-wrap"><table><thead><tr><th>Ai Lubricant 提供</th><th>私有化客户负责</th></tr></thead><tbody>
-          <tr><td>统一模型网关、路由、账号池、限流、重试与观测</td><td>提供合法可用的模型 Token/凭据，管理其供应商额度与合规</td></tr>
-          <tr><td>Agent、项目工作区、技能、插件、MCP 与任务管理</td><td>配置组织权限、项目数据和外部系统授权</td></tr>
-          <tr><td>节点主动连接协议、浏览器终端、文件、host exec 与节点代理</td><td>安装节点、允许其主动出站、加固节点操作系统和网络</td></tr>
-          <tr><td>私有化部署组件与运维接口</td><td>部署 PostgreSQL/Redis/反向代理，管理 TLS、备份、升级和 Secret</td></tr>
+        <h2 id="responsibility">分工说明</h2>
+        <div class="table-wrap"><table><thead><tr><th>平台负责</th><th>你负责</th></tr></thead><tbody>
+          <tr><td>模型中转、路由、账号池、限流、重试与用量观测</td><td>提供可用的模型 Token，并遵守其供应商条款与额度</td></tr>
+          <tr><td>Agent、项目工作区、技能、插件、MCP 与任务管理</td><td>决定授权范围，以及外部系统（Git 等）的访问凭据</td></tr>
+          <tr><td>节点连接协议、浏览器终端、文件、命令执行与节点代理</td><td>在要用的机器上安装并运行节点，允许它访问平台</td></tr>
+          <tr><td>可私有化部署的各个组件与运维接口</td><td>自建时负责数据库、反向代理、TLS、备份与密钥保管</td></tr>
         </tbody></table></div>
 
         <footer class="footer"><span>Ai Lubricant 智能开发平台 · 独立产品文档</span><span><a href="capabilities.html">下一篇：能力中心 →</a></span></footer>

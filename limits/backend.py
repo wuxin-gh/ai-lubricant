@@ -247,6 +247,57 @@ class RedisLimitBackend:
         return await cls.incr_window(key, ttl_seconds, amount)
 
     @classmethod
+    async def check_and_add_ip(
+        cls,
+        key: str,
+        ip: str,
+        limit: int,
+        ttl_seconds: int,
+    ) -> tuple[bool, int] | None:
+        """原子判定并记录客户端 IP，返回 ``(是否放行, 当前去重 IP 数)``。
+
+        IP 已存在时直接放行；新 IP 未达上限时加入集合，首个 IP 启动固定窗口；
+        已达上限时拒绝且不修改集合。Redis 不可用或执行失败时返回 ``None``，
+        由调用方按现有限流策略 fail-open。
+        """
+        redis = cls.redis()
+        if redis is None or not ip or limit <= 0:
+            return None
+        redis_key = cls._key(f"limit:ipset:{key}")
+        script = """
+        if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+          return {1, redis.call('SCARD', KEYS[1])}
+        end
+        local count = redis.call('SCARD', KEYS[1])
+        if count >= tonumber(ARGV[2]) then
+          return {0, count}
+        end
+        redis.call('SADD', KEYS[1], ARGV[1])
+        if count == 0 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+        return {1, redis.call('SCARD', KEYS[1])}
+        """
+        try:
+            result = await redis.eval(
+                script,
+                keys=[redis_key],
+                args=[ip, limit, max(1, ttl_seconds)],
+            )
+            return bool(int(result[0])), int(result[1])
+        except Exception:
+            return None
+
+    @classmethod
+    async def set_cardinality(cls, key: str) -> int | None:
+        """读取固定窗口 IP 集合当前去重数（展示用）。"""
+        redis = cls.redis()
+        if redis is None:
+            return None
+        try:
+            return int(await redis.scard(cls._key(f"limit:ipset:{key}")))
+        except Exception:
+            return None
+
+    @classmethod
     async def record_tpm_and_freeze(
         cls,
         *,

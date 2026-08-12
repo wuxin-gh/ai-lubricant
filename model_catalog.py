@@ -105,6 +105,11 @@ def _metadata_by_id(raw_metadata: Any) -> dict[str, dict[str, Any]]:
 SCHEME_GROUP_SEP = "#scheme:"
 
 
+def is_internal_model_id(model_id: Any) -> bool:
+    """Return whether a model ID names a runtime-only scheme fallback node."""
+    return isinstance(model_id, str) and SCHEME_GROUP_SEP in model_id
+
+
 def _expand_scheme_fallback_groups(
     groups: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Mapping[str, Any]]:
@@ -155,6 +160,9 @@ def _expand_scheme_fallback_groups(
             next_backup = derived_names[i + 1] if i + 1 < len(derived_names) else original_backup
             derived[derived_names[i]] = {
                 "name": derived_names[i],
+                # 派生条目是方案降级用的路由组，身份随主组（custom）；继承主组 metadata
+                # 以保证降级后元数据视图不变。real 行无 schemes，不会走到这里。
+                "kind": group.get("kind", "custom"),
                 "enabled": True,
                 "remark": group.get("remark", ""),
                 "models": list(scheme.get("models") or []),
@@ -165,6 +173,7 @@ def _expand_scheme_fallback_groups(
                 "backup_group": next_backup,
                 "response_model": group.get("response_model", ""),
                 "metadata_model": group.get("metadata_model", ""),
+                "metadata": dict(group.get("metadata") or {}),
                 "schemes": [],
                 "active_scheme": "",
                 "created_at": group.get("created_at", 0),
@@ -177,6 +186,10 @@ def _group_index(groups: Mapping[str, Mapping[str, Any]]) -> dict[str, Mapping[s
     index: dict[str, Mapping[str, Any]] = {}
     for key, group in groups.items():
         if not isinstance(group, Mapping):
+            continue
+        # real 行是真实模型元数据载体，不参与路由选路（无 models/schemes），
+        # 显式按 kind 排除，避免任何 real 行意外带 models 时污染选路索引。
+        if str(group.get("kind") or "custom") == "real":
             continue
         if not group.get("enabled", True) or not group.get("models"):
             continue

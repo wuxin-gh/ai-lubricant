@@ -2,8 +2,8 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, RefreshControl, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ApiError, deleteTask, listTasks, stopTask } from '@/api/client';
-import type { ProjectTask } from '@/api/types';
+import { ApiError, deleteTask, stopTask } from '@/api/client';
+import { listUserTasks, type UserTaskSummary } from '@/api/task';
 import { SwipeableRow } from '@/components/SwipeableRow';
 import { TaskCard } from '@/components/TaskCard';
 import { BigTitle, EmptyView, GlassTop, LoadingView } from '@/components/ui';
@@ -22,10 +22,10 @@ export default function TasksScreen() {
   const t = useTheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const [tasks, setTasks] = useState<UserTaskSummary[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
-  const [fetching, setFetching] = useState(true); // 首屏/切换筛选时的拉取中
+  const [fetching, setFetching] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
@@ -40,9 +40,9 @@ export default function TasksScreen() {
     else if (mode === 'first') setFetching(true);
     setError('');
     try {
-      const list = await listTasks({ page: pageNum, page_size: PAGE_SIZE, status });
-      setTasks((prev) => (mode === 'more' ? [...prev, ...list] : list));
-      setHasMore(list.length >= PAGE_SIZE);
+      const result = await listUserTasks({ page: pageNum, page_size: PAGE_SIZE, status });
+      setTasks((prev) => (mode === 'more' ? [...prev, ...result.rows] : result.rows));
+      setHasMore(result.rows.length >= PAGE_SIZE && (pageNum * PAGE_SIZE) < (result.total || result.rows.length));
       setPage(pageNum);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : '加载失败');
@@ -55,14 +55,12 @@ export default function TasksScreen() {
     }
   }, []);
 
-  // 首屏 + 切换筛选：清空并按该状态重新拉取（status 交给后端筛选，分页才正确）
   useEffect(() => {
     setTasks([]);
     setHasMore(true);
     fetchPage(1, 'first', statusFor(filter));
   }, [filter, fetchPage]);
 
-  // 从新建任务等页面返回时静默刷新当前筛选
   const didMountRef = useRef(false);
   useFocusEffect(
     useCallback(() => {
@@ -78,7 +76,7 @@ export default function TasksScreen() {
 
   const removeTask = useCallback((id: string) => setTasks((prev) => prev.filter((x) => x.id !== id)), []);
 
-  const confirmStop = useCallback((task: ProjectTask) => {
+  const confirmStop = useCallback((task: UserTaskSummary) => {
     Alert.alert('终止任务', `确定终止「${taskDisplayName(task)}」？`, [
       { text: '取消', style: 'cancel' },
       { text: '终止', style: 'destructive', onPress: async () => {
@@ -88,7 +86,7 @@ export default function TasksScreen() {
     ]);
   }, [removeTask]);
 
-  const confirmDelete = useCallback((task: ProjectTask) => {
+  const confirmDelete = useCallback((task: UserTaskSummary) => {
     Alert.alert('删除任务', `删除「${taskDisplayName(task)}」？此操作不可恢复。`, [
       { text: '取消', style: 'cancel' },
       { text: '删除', style: 'destructive', onPress: async () => {

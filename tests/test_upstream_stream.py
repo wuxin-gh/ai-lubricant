@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 from message_utils import make_openai_response
 from providers.custom import CustomProvider
+from channel import normalize_chat_protocols
 
 
 class StreamCollectProvider(CustomProvider):
@@ -444,6 +445,62 @@ def test_client_stream_matches_channel_stream():
 
     bodies_nonstream = _run_chat(client_stream=False, provider_stream=False)
     assert all(b.get("stream") is False for b in bodies_nonstream), bodies_nonstream
+
+
+def _run_chat_with_protocols(client_stream: bool, upstream_stream):
+    """用显式 chat_protocols 行（含三态 upstream_stream）驱动 provider。"""
+    provider = UpstreamCaptureProvider(
+        "user",
+        "key",
+        provider_name="test-provider",
+        base_url="https://example.test",
+        protocol="openai",
+        chat_protocols=[{
+            "id": "openai-chat-0",
+            "enabled": True,
+            "protocol": "openai",
+            "path": "/v1/chat/completions",
+            "upstream_stream": upstream_stream,
+            "client_preset": "none",
+            "header_template": "",
+            "models": [],
+        }],
+    )
+
+    async def go():
+        async for _ in provider.chat("test-model", [{"role": "user", "content": "hi"}], stream=client_stream):
+            pass
+
+    asyncio.run(go())
+    return provider.captured_bodies
+
+
+def test_auto_follows_client_stream_true():
+    """auto（随客户端）：客户端流式 → 上游 stream 必须为 true。"""
+    bodies = _run_chat_with_protocols(client_stream=True, upstream_stream="auto")
+    assert bodies, "no upstream body captured"
+    assert all(b.get("stream") is True for b in bodies), bodies
+
+
+def test_auto_follows_client_stream_false():
+    """auto（随客户端）：客户端非流式 → 上游 stream 必须为 false。"""
+    bodies = _run_chat_with_protocols(client_stream=False, upstream_stream="auto")
+    assert bodies, "no upstream body captured"
+    assert all(b.get("stream") is False for b in bodies), bodies
+
+
+def test_explicit_true_via_protocols_overrides_client():
+    """协议行固定开：客户端非流式也强制上游 stream=true。"""
+    bodies = _run_chat_with_protocols(client_stream=False, upstream_stream=True)
+    assert bodies, "no upstream body captured"
+    assert all(b.get("stream") is True for b in bodies), bodies
+
+
+def test_explicit_false_via_protocols_overrides_client():
+    """协议行固定关：客户端流式也强制上游 stream=false。"""
+    bodies = _run_chat_with_protocols(client_stream=True, upstream_stream=False)
+    assert bodies, "no upstream body captured"
+    assert all(b.get("stream") is False for b in bodies), bodies
 
 
 # ---------------------------------------------------------------------------
@@ -931,3 +988,77 @@ def test_chunk_has_stream_content_on_user_reported_trace_frames():
     assert not _chunk_has_stream_content("data: null\n\n")
     # [DONE] 不算内容
     assert not _chunk_has_stream_content("data: [DONE]\n\n")
+
+
+# ---------------------------------------------------------------------------
+# normalize_chat_protocols 三态：auto / true / false / 缺省
+# ---------------------------------------------------------------------------
+
+def test_normalize_upstream_stream_three_state():
+    rows = normalize_chat_protocols([
+        {"protocol": "openai", "path": "/a", "upstream_stream": "auto"},
+        {"protocol": "openai", "path": "/b", "upstream_stream": False},
+        {"protocol": "openai", "path": "/c", "upstream_stream": True},
+        {"protocol": "openai", "path": "/d"},
+    ])
+    assert rows[0]["upstream_stream"] == "auto"
+    assert rows[1]["upstream_stream"] is False
+    assert rows[2]["upstream_stream"] is True
+    # 缺省沿用既有默认 = 固定开
+    assert rows[3]["upstream_stream"] is True
+
+
+def test_normalize_upstream_stream_auto_case_insensitive():
+    rows = normalize_chat_protocols([
+        {"protocol": "openai", "path": "/a", "upstream_stream": "AUTO"},
+    ])
+    assert rows[0]["upstream_stream"] == "auto"
+
+
+def test_upstream_stream_enum_constants():
+    """三态枚举的存储形态锁定：JSON 原生布尔 + 字面量 "auto"。
+
+    存量数据是 JSON 布尔，故 ON/OFF 必须保持 True/False —— 换成 int 会要求
+    迁移所有 provider_configs.config 里的 chat_protocols 行。
+    """
+    from channel import (
+        UPSTREAM_STREAM_ON,
+        UPSTREAM_STREAM_OFF,
+        UPSTREAM_STREAM_AUTO,
+        UPSTREAM_STREAM_CHOICES,
+    )
+
+    assert UPSTREAM_STREAM_ON is True
+    assert UPSTREAM_STREAM_OFF is False
+    assert UPSTREAM_STREAM_AUTO == "auto"
+    assert set(UPSTREAM_STREAM_CHOICES) == {True, False, "auto"}
+
+
+def test_resolve_upstream_stream_only_auto_follows_client():
+    """只有 auto 跟随客户端；固定开/关与缺省都无视客户端。"""
+    from channel import resolve_upstream_stream
+
+    # auto：完全跟随
+    assert resolve_upstream_stream("auto", True) is True
+    assert resolve_upstream_stream("auto", False) is False
+
+    # 固定开/关：无视客户端
+    assert resolve_upstream_stream(True, False) is True
+    assert resolve_upstream_stream(False, True) is False
+
+    # 缺省沿用固定开
+    assert resolve_upstream_stream(None, False) is True
+
+    # 非法字符串不得被当成 auto（否则会静默变成跟随客户端）
+    assert resolve_upstream_stream("nonsense", False) is True
+
+
+def test_normalize_upstream_stream_rejects_non_auto_strings():
+    """只有 "auto" 是特殊值；其他字符串按普通真值 → 固定开。"""
+    from channel import normalize_upstream_stream
+
+    assert normalize_upstream_stream("auto") == "auto"
+    assert normalize_upstream_stream("  Auto ") == "auto"
+    assert normalize_upstream_stream("true") is True
+    assert normalize_upstream_stream("stream") is True
+    assert normalize_upstream_stream("") is True

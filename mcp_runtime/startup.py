@@ -1,8 +1,8 @@
 """Runtime startup recovery.
 
 MCP Runtime 重启后恢复活动插件：
-- builtin（vendored in-tree，runtime 的一体部分）：register_builtins() 无条件常驻注册，
-  不看 DB enabled，不走启停生命周期。
+- internal builtin（runtime 内部会话能力）：不依赖 DB，启动即注册。
+- configurable builtin（vendored in-tree）：只从持久化快照恢复，不走启停生命周期。
 - custom（用户源码）：要求 enabled 且有 active_version_id，走 activate_custom（exec）。
 失败的插件只标记 runtime_status=error，不阻断 Runtime 启动。
 """
@@ -17,9 +17,12 @@ from .configuration import build_builtin_snapshot
 
 
 async def restore_active_plugins() -> None:
-    # ── 1) 内置服务：runtime 的一体部分，启动即在 ──
-    # 内置不看 DB enabled、不可启停。这里收集每个内置服务的配置（env/auth/grants），
-    # 一次性 register_builtins()，再写 tools_cache + 标记 loaded。
+    # ── 1) 内部服务：runtime 会话基础设施，不依赖持久化服务配置 ──
+    internal_registered = await registry.register_internal_builtins()
+
+    # ── 2) 可配置内置服务：从 DB 恢复 env/auth/resources 快照 ──
+    # 这些服务不看 DB enabled、不可启停；但必须有持久化配置才能安全加载。
+    # 遗留的内部服务行不参与配置和状态生命周期。
     builtin_config: dict[str, dict] = {}
     builtin_service_ids: dict[str, int] = {}
     for service in await mcp_plugin_store.list_services():
@@ -27,6 +30,8 @@ async def restore_active_plugins() -> None:
             continue
         sid = service["id"]
         name = service["name"]
+        if registry.is_internal_builtin(name):
+            continue
         try:
             snapshot = await build_builtin_snapshot(service)
         except Exception as exc:
@@ -174,5 +179,6 @@ async def restore_active_plugins() -> None:
             logger.error(f"[mcp-runtime] restore sse unexpected error service={name}: {e}")
 
     logger.info(
-        f"[mcp-runtime] restored: builtins={len(registered)} custom={restored} stdio={stdio_restored} sse={sse_restored}"
+        f"[mcp-runtime] restored: internal_builtins={len(internal_registered)} "
+        f"builtins={len(registered)} custom={restored} stdio={stdio_restored} sse={sse_restored}"
     )

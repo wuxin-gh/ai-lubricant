@@ -54,7 +54,12 @@ func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log 
 	}
 	url := strings.TrimSpace(spec.GetDownloadUrl())
 	targetVersion := strings.TrimSpace(spec.GetTargetVersion())
-	log = log.With("target_version", targetVersion, "download_url", url)
+	pspec := proxySpec{
+		mode:      strings.TrimSpace(spec.GetProxyMode()),
+		url:       strings.TrimSpace(spec.GetProxyUrl()),
+		urlPrefix: strings.TrimSpace(spec.GetProxyUrlPrefix()),
+	}
+	log = log.With("target_version", targetVersion, "download_url", url, "proxy_mode", pspec.mode)
 	log.Info("self-upgrade: received upgrade command, starting")
 	if url == "" {
 		log.Error("self-upgrade: download_url is required")
@@ -79,7 +84,7 @@ func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log 
 
 	newPath := exe + ".new"
 	log.Info("self-upgrade: downloading new binary", "dest", newPath)
-	if err := downloadTo(ctx, url, newPath); err != nil {
+	if err := downloadTo(ctx, url, newPath, pspec); err != nil {
 		log.Error("self-upgrade: download failed", "error", err)
 		_ = os.Remove(newPath)
 		return err
@@ -113,21 +118,28 @@ func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log 
 }
 
 // downloadTo fetches url into dest (truncating any existing file). A generous
-// timeout covers slow links; the binaries are ~15MB.
-func downloadTo(ctx context.Context, url, dest string) error {
+// timeout covers slow links; the binaries are ~15MB. When spec selects a
+// proxy, the client honors it (http/https via Transport.Proxy, socks5 via a
+// dialer, url_prefix by rewriting the URL onto a default client).
+func downloadTo(ctx context.Context, url, dest string, spec proxySpec) error {
+	finalURL := resolveDownloadURL(spec, url)
+	client, err := httpClientForProxy(spec)
+	if err != nil {
+		return fmt.Errorf("self-upgrade: build http client: %w", err)
+	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, finalURL, nil)
 	if err != nil {
 		return fmt.Errorf("self-upgrade: build request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("self-upgrade: download %s: %w", url, err)
+		return fmt.Errorf("self-upgrade: download %s: %w", finalURL, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("self-upgrade: download %s: status %d", url, resp.StatusCode)
+		return fmt.Errorf("self-upgrade: download %s: status %d", finalURL, resp.StatusCode)
 	}
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {

@@ -80,11 +80,19 @@ service NodeService {
   rpc NodeConnect(stream NodeUpstreamFrame) returns (stream NodeDownstreamFrame);
 
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc GetPublicIPLookupConfig(GetPublicIPLookupConfigRequest) returns (NodePublicIPLookupConfig);
+  rpc UpdatePublicIPLookupConfig(UpdatePublicIPLookupConfigRequest) returns (NodePublicIPLookupConfig);
   rpc SetNodeCapacity(SetNodeCapacityRequest) returns (SetNodeCapacityResponse);
   rpc MoveNode(MoveNodeRequest) returns (MoveNodeResponse);
   rpc ManageEditor(ManageEditorRequest) returns (ManageEditorResponse);
   rpc SelfUpgradeNode(SelfUpgradeNodeRequest) returns (SelfUpgradeNodeResponse);
+  rpc RuntimeUpgradeNode(RuntimeUpgradeNodeRequest) returns (RuntimeUpgradeNodeResponse);
   rpc HostExec(HostExecRequest) returns (HostExecResponse);
+  // HostFileUpload streams one chunk of a file upload to a node host. The
+  // caller splits the file into bounded chunks and sends one unary request per
+  // chunk (upload_id correlates them); the node appends to a temp file and
+  // atomically renames on the final chunk after verifying size+sha256.
+  rpc HostFileUpload(HostFileUploadRequest) returns (HostFileUploadResponse);
   rpc ApproveNode(ApproveNodeRequest) returns (ApproveNodeResponse);
   rpc RevokeNode(RevokeNodeRequest) returns (RevokeNodeResponse);
   // DeleteNode permanently removes a node record (any status) and drops its live
@@ -1329,6 +1337,11 @@ message NodeUpstreamFrame {
     NodeTerminalExit terminal_exit = 10;
     // Host command result: one-shot command output correlated by request_id.
     NodeHostExecResult host_exec_result = 11;
+    // Host file upload: per-chunk result correlated by upload_id.
+    NodeFileUploadResult file_upload_result = 12;
+    // Host terminals still open on this node, with the command each most recently
+    // submitted. Reply to NodeTerminalListRequest, correlated by request_id.
+    NodeTerminalListResult terminal_list_result = 13;
   }
 }
 
@@ -1407,6 +1420,10 @@ message NodeDownstreamFrame {
     // started); the upgrade truly takes effect when the node reconnects with the
     // new client_version. docker-deployed nodes reject it (re-pull the image).
     NodeSelfUpgrade self_upgrade = 23;
+    // Ask a node to update its separately packaged JavaScript runtime. Unlike
+    // self_upgrade this does not restart the Go process; newly started editor
+    // sessions use the replacement runtime after the node acks completion.
+    NodeRuntimeUpgrade runtime_upgrade = 34;
     // ─── Host terminal (management console shell) ───────────────────────────
     // Server -> node: open an interactive PTY shell on the node's HOST (not a
     // session sandbox), keyed by terminal_id. The node spawns the shell in a
@@ -1420,8 +1437,29 @@ message NodeDownstreamFrame {
     NodeTerminalResize terminal_resize = 26;
     // Server -> node: close an open terminal (kill the shell, release the PTY).
     NodeTerminalClose terminal_close = 27;
+    // Server -> node: reattach to a terminal that already exists on the node,
+    // resuming its output stream after `after_sequence`. Sent on a NodeConnect
+    // reconnect: the PTY (and its foreground processes) survived the dropped
+    // stream, so the server asks the node to resume streaming rather than opening
+    // a fresh shell. The node replies with buffered NodeTerminalOutput frames, or
+    // a NodeTerminalExit carrying error="terminal_not_found" if it is really gone.
+    NodeTerminalAttach terminal_attach = 31;
+    // Server -> node: report every host terminal this node still has open, with
+    // the command each one most recently submitted. This is what the management
+    // console's terminal tab renders — the node is the source of truth for which
+    // PTYs exist, so the server asks rather than trusting its own bookkeeping.
+    NodeTerminalListRequest terminal_list = 32;
+    // Server -> node: interrupt whatever the terminal is currently running by
+    // writing the interrupt character into its PTY. This ends the running command
+    // and hands the prompt back; it does NOT close the terminal.
+    NodeTerminalInterrupt terminal_interrupt = 33;
     // Server -> node: execute one host-shell command and return structured output.
     NodeHostExecRequest host_exec = 28;
+    // Server -> node: one chunk of a host file upload, correlated by upload_id.
+    NodeFileUploadRequest file_upload = 30;
+    // Global public-IP lookup configuration. The common node client consumes
+    // this snapshot; role-specific handlers never see it.
+    NodePublicIPLookupConfig public_ip_lookup_config = 29;
   }
 }
 
@@ -1440,14 +1478,38 @@ message NodeManageEditor {
 }
 
 // Server -> node: self-upgrade the node binary. download_url is the full address
-// of the platform build for this node's os/arch (served by the public binaries
-// mirror so the node needs no admin session). sha256, when non-empty, is checked
+// of the release asset for this node's os/arch (a public GitHub release direct
+// link; the node needs no admin session). sha256, when non-empty, is checked
 // before the binary is swapped in. target_version is informational (the version
 // the server expects after restart).
+//
+// The proxy_* fields let the server hand the node an egress route for the
+// download, since a node behind a restricted network may not reach GitHub
+// directly. Empty proxy_mode means download directly.
 message NodeSelfUpgrade {
   string target_version = 1;
   string download_url = 2;
   string sha256 = 3;
+  // "" | "network" | "url_prefix"
+  string proxy_mode = 4;
+  // network mode: full proxy URL (http/https/socks5, credentials pre-injected).
+  string proxy_url = 5;
+  // url_prefix mode: reverse-proxy prefix (Cloudflare Worker style) the node
+  // prepends to download_url.
+  string proxy_url_prefix = 6;
+}
+
+// Server -> node: update the separately packaged JavaScript runtime. The node
+// downloads a platform-specific tar.gz, verifies sha256, extracts into a staged
+// directory, and atomically switches the managed runtime directory. No Go
+// process restart is required. proxy_* mirrors NodeSelfUpgrade.
+message NodeRuntimeUpgrade {
+  string target_version = 1;
+  string download_url = 2;
+  string sha256 = 3;
+  string proxy_mode = 4;
+  string proxy_url = 5;
+  string proxy_url_prefix = 6;
 }
 
 // Server -> node: open a host-shell terminal. cwd empty means the node's own
@@ -1484,11 +1546,81 @@ message NodeTerminalClose {
   string terminal_id = 1;
 }
 
+// Server -> node: resume streaming an EXISTING terminal after a NodeConnect
+// reconnect. The node keeps its PTYs alive across a dropped control stream, so a
+// reconnect must reattach rather than open a new shell (which would lose cwd and
+// any running foreground process).
+//
+// after_sequence is the sequence number of the last NodeTerminalOutput the server
+// successfully handed to a browser. The node replays whatever it still holds in
+// its bounded per-terminal buffer beyond that point, then resumes live streaming.
+// If the requested point has already been evicted from the buffer, the node sets
+// replay_truncated on the first frame so the UI can say output was dropped
+// instead of silently presenting a gap as continuous.
+message NodeTerminalAttach {
+  string terminal_id = 1;
+  uint64 after_sequence = 2;
+}
+
+// Server -> node: list the host terminals this node still has open.
+// Correlated by request_id; the node replies with NodeTerminalListResult.
+message NodeTerminalListRequest {
+  string request_id = 1;
+}
+
+// Node -> server: one open host terminal and what it is currently running.
+//
+// `current_command` is the last command line the terminal SUBMITTED — the node
+// records it when it sees a carriage return in the PTY input stream, whether the
+// bytes came from an operator's keystrokes or from an agent command. `running`
+// says whether that command has produced its shell prompt back yet; when false
+// the terminal is idle at a prompt and current_command is merely the last thing
+// that ran. The node does not inspect OS process tables: this is a record of
+// what was typed, which is exactly what the console needs to decide whether
+// interrupting the terminal would kill work someone cares about.
+message NodeTerminalStatus {
+  string terminal_id = 1;
+  // Last submitted command line ("" when nothing has been submitted yet).
+  string current_command = 2;
+  // True while that command is still running (no prompt back yet).
+  bool running = 3;
+  // Where the command came from: "agent" when the server injected it through the
+  // agent-command path, "personal" when an operator typed it.
+  string source = 4;
+  // RFC3339Nano when the command was submitted; empty when nothing has run.
+  string started_at = 5;
+  // RFC3339Nano when the PTY was opened.
+  string created_at = 6;
+  // True while the control stream is relaying this terminal to a browser.
+  bool attached = 7;
+}
+
+message NodeTerminalListResult {
+  string request_id = 1;
+  repeated NodeTerminalStatus terminals = 2;
+}
+
+// Server -> node: interrupt the command the terminal is currently running by
+// writing the interrupt character into its PTY, then hand the prompt back. The
+// terminal itself stays open — this is "stop what it is doing", not "close it".
+message NodeTerminalInterrupt {
+  string terminal_id = 1;
+}
+
 // Node -> server: PTY output bytes (stdout+stderr interleaved, as the PTY
 // itself interleaves them).
+//
+// sequence is monotonic per terminal, starting at 1. It lets the server resume a
+// terminal after a NodeConnect reconnect (see NodeTerminalAttach.after_sequence)
+// and dedupe a frame that was replayed after being delivered. replay_truncated is
+// set on the first frame of a reattach whose requested resume point had already
+// been evicted from the node's bounded buffer: some output is genuinely lost and
+// the UI must say so rather than imply a continuous stream.
 message NodeTerminalOutput {
   string terminal_id = 1;
   bytes data = 2;
+  uint64 sequence = 3;
+  bool replay_truncated = 4;
 }
 
 // Node -> server: the shell process exited, or the terminal failed to start
@@ -1536,6 +1668,36 @@ message NodeHostExecResult {
   // cwd missing, timeout killed the process). A non-zero exit_code from a
   // command that DID run is NOT an error here.
   string error = 8;
+}
+
+// Server -> node: one chunk of a host file upload. The node appends `data` to a
+// temp file at `{path}.upload-{upload_id}.tmp` starting at `offset`; on the
+// chunk with final=true it verifies total_size + sha256 and atomically renames
+// to `path`. overwrite=false rejects an existing destination. Correlated by
+// upload_id; the node cleans the temp file on failure or when a final never
+// arrives within the host exec timeout window.
+message NodeFileUploadRequest {
+  string upload_id = 1;
+  string path = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  uint64 total_size = 5;
+  string sha256 = 6;
+  bool overwrite = 7;
+  bool final = 8;
+}
+
+// Node -> server: per-chunk ack, correlated by upload_id. bytes_written is the
+// cumulative bytes persisted to the temp file after this chunk. error is
+// non-empty on any failure (path rejected, offset mismatch, checksum/size
+// mismatch, atomic rename failed); the node drops the temp file and the caller
+// must restart the upload with a fresh upload_id.
+message NodeFileUploadResult {
+  string upload_id = 1;
+  bool ok = 2;
+  uint64 bytes_written = 3;
+  string path = 4;
+  string error = 5;
 }
 
 // First upstream frame the node sends after dialing — BUT only after it has
@@ -1600,9 +1762,37 @@ message NodeCapabilities {
   repeated EditorCapability editors = 6;
 }
 
+message NodePublicIPReport {
+  uint64 config_revision = 1;
+  string ipv4 = 2;
+  string ipv6 = 3;
+  string ipv4_resolved_at = 4;
+  string ipv6_resolved_at = 5;
+  bool ipv4_disabled = 6;
+  bool ipv6_disabled = 7;
+}
+
 message NodeHeartbeat {
   string node_id = 1;
   repeated string active_session_ids = 2;
+  NodePublicIPReport public_ip_report = 3;
+  // Terminals still alive on this node. A host PTY outlives the control stream,
+  // so after a reconnect (or a server restart) this is how the server learns
+  // which terminals it can still reattach to instead of assuming they died.
+  repeated string active_terminal_ids = 4;
+}
+
+message NodePublicIPLookupConfig {
+  uint64 revision = 1;
+  repeated string ipv4_urls = 2;
+  repeated string ipv6_urls = 3;
+}
+
+message GetPublicIPLookupConfigRequest {}
+
+message UpdatePublicIPLookupConfigRequest {
+  repeated string ipv4_urls = 1;
+  repeated string ipv6_urls = 2;
 }
 
 // Server's reply to a successful NodeRegister. node_id is the durable identity
@@ -1650,9 +1840,12 @@ message NodeCreateSession {
   // session stays provisioned until a StartSessionRuntime frame arrives, so the
   // server can apply split config (LLM/MCP/skills/plugins/mode) first.
   bool defer_start = 17;
-  // Editor/session attribution is additive; old dispatch callers leave these empty.
+  // Editor/session attribution is retained for mixed-version compatibility.
   string editor_id = 18;
   string editor_session_id = 19;
+  // Stable product work-unit identity. Runtime session_id may be recreated while
+  // this task_id continues to own the persistent workspace and audit history.
+  string task_id = 20;
 }
 
 // Git provisioning: the node clones locally. Supports creating a fresh working
@@ -1741,11 +1934,13 @@ message StartSessionRuntime {
   string session_id = 1;
 }
 
-// RestartSessionRuntime stops the current editor process (keeping
-// workDir/git/state/config) and starts it again against the latest applied
-// config revision.
+// RestartSessionRuntime stops the current editor process and starts it again
+// against the latest applied config. fresh=false keeps provider state/context;
+// fresh=true resets runtime conversation state while preserving workspace,
+// HOME/provider config, skills/plugins, and MCP config.
 message RestartSessionRuntime {
   string session_id = 1;
+  bool fresh = 2;
 }
 
 // CollectSessionArtifacts asks the node to package the session working tree and
@@ -1770,10 +1965,20 @@ message NodeListSessions {
 // agent-compose-runtime stream process's stdin. kind selects the frame:
 // "human_message" delivers text as the next turn; "eof" ends the conversation;
 // "cancel" aborts the current turn.
+//
+// For "human_message" the frame also carries a snapshot of the session's
+// current runtime config (model/mode/llm). The node stamps this on the frame
+// before writing it to the runtime's stdin, so the runtime re-prepares the
+// provider with the latest config on every turn instead of relying on a
+// separate hot-update protocol. This is what makes config changes
+// (model/mode/MCP/skill/plugin) take effect on the next turn with no restart.
 message NodeSessionInput {
   string session_id = 1;
   string kind = 2; // human_message | eof | cancel
   string text = 3; // message body for human_message
+  string model = 4; // per-turn model snapshot
+  string mode = 5; // per-turn permission/approval mode snapshot
+  NodeLLMConfig llm = 6; // per-turn LLM endpoint/key/protocol snapshot
 }
 
 // NodeCreateExecutionNode: server → management node. Tells the management node
@@ -1798,10 +2003,17 @@ message NodeDeleteExecutionNode {
   string launch_id = 1;
 }
 
+// SendSessionInputRequest is the server-side unary API for relaying a turn into
+// an interactive session. The model/mode/llm fields let the caller pass the
+// session's latest config snapshot so the turn executes under current config;
+// when left empty the node fills them from its own session mirror.
 message SendSessionInputRequest {
   string session_id = 1;
   string kind = 2;
   string text = 3;
+  string model = 4;
+  string mode = 5;
+  NodeLLMConfig llm = 6;
 }
 
 message SendSessionInputResponse {
@@ -1973,6 +2185,17 @@ message SelfUpgradeNodeResponse {
   string sha256 = 4;
 }
 
+message RuntimeUpgradeNodeRequest {
+  string node_id = 1;
+}
+
+message RuntimeUpgradeNodeResponse {
+  string node_id = 1;
+  string target_version = 2;
+  string download_url = 3;
+  string sha256 = 4;
+}
+
 message HostExecRequest {
   string node_id = 1;
   string command = 2;
@@ -1990,6 +2213,30 @@ message HostExecResponse {
   bool stdout_truncated = 6;
   bool stderr_truncated = 7;
   string error = 8;
+}
+
+// Client -> NodeService: one chunk of a host file upload. The server forwards
+// the chunk to the target node's daemon over the node protocol; node_id selects
+// the approved, online node advertising host_exec capability.
+message HostFileUploadRequest {
+  string node_id = 1;
+  string upload_id = 2;
+  string path = 3;
+  uint64 offset = 4;
+  bytes data = 5;
+  uint64 total_size = 6;
+  string sha256 = 7;
+  bool overwrite = 8;
+  bool final = 9;
+}
+
+// NodeService -> client: per-chunk ack forwarded from the node daemon.
+message HostFileUploadResponse {
+  string upload_id = 1;
+  bool ok = 2;
+  uint64 bytes_written = 3;
+  string path = 4;
+  string error = 5;
 }
 
 message ApproveNodeRequest {
@@ -2119,6 +2366,7 @@ message StartNodeSessionRuntimeRequest {
 
 message RestartNodeSessionRuntimeRequest {
   string session_id = 1;
+  bool fresh = 2;
 }
 
 message CollectNodeSessionArtifactsRequest {

@@ -1,8 +1,9 @@
 """Session-scoped requirement/bug workflow MCP built-in.
 
-The caller never supplies project_id/issue_id/task_id. The session identity token
-is resolved to a task, then ProjectTask.issue_id is used as the only authority.
-This prevents an agent from changing another issue by editing tool arguments.
+The caller never supplies project_id/issue_id. The session identity token is
+resolved to either a legacy task or an editor session; the server-side binding
+is the only authority. This prevents an agent from changing another issue by
+editing tool arguments.
 """
 from __future__ import annotations
 
@@ -34,42 +35,51 @@ _ROLE_FIELDS = {
 }
 
 
-async def _scope() -> tuple[Task, ProjectTask, ProjectIssue, str]:
+async def _scope() -> tuple[Any, Any, ProjectIssue, str]:
     token = current_request_token.get().strip()
     resolved = await builtin_tool_store.resolve_token(token)
     if not resolved or resolved.get("kind") != "identity":
         raise PermissionError("issue-workflow requires a session identity token")
     token_row = resolved.get("token") or {}
-    task_id = str(token_row.get("target_id") or "").strip()
-    if not task_id:
-        raise PermissionError("identity token is not bound to a task")
+    target_id = str(token_row.get("target_id") or "").strip()
+    if not target_id:
+        raise PermissionError("identity token is not bound to a task or editor session")
+
+    # Current task flow: the identity token targets a Task UUID and the issue
+    # binding lives in ProjectTask.
     try:
-        tid = uuid.UUID(task_id)
-    except (ValueError, TypeError) as exc:
-        raise PermissionError("identity token target is not a task UUID") from exc
-    task = await Task.get_or_none(id=tid)
-    binding = await ProjectTask.get_or_none(task_id=tid)
-    if task is None or binding is None or binding.issue_id is None:
-        raise PermissionError("task is not linked to an issue")
-    issue = await ProjectIssue.get_or_none(id=binding.issue_id)
+        tid = uuid.UUID(target_id)
+    except (ValueError, TypeError):
+        tid = None
+    if tid is not None:
+        task = await Task.get_or_none(id=tid)
+        binding = await ProjectTask.get_or_none(task_id=tid)
+        if task is not None and binding is not None and binding.issue_id is not None:
+            issue = await ProjectIssue.get_or_none(id=binding.issue_id)
+            if issue is not None:
+                return task, binding, issue, (binding.task_role or "manual")
+
+    # Unified editor-session flow: only sessions created from「分配任务」carry
+    # issue_id and receive this token/MCP. The session row is authoritative.
+    from db import PostgresClient
+
+    session = await PostgresClient.get_editor_session_by_id(target_id)
+    if not session or not session.get("issue_id"):
+        raise PermissionError("identity token target is not linked to an issue")
+    issue = await ProjectIssue.get_or_none(id=session["issue_id"])
     if issue is None:
         raise PermissionError("linked issue no longer exists")
-    return task, binding, issue, (binding.task_role or "manual")
+    actor = type("EditorSessionActor", (), {
+        "id": target_id,
+        "user_id": uuid.UUID(str(session["owner_user_id"])),
+        "status": session.get("status"),
+    })()
+    return actor, session, issue, str(session.get("task_role") or "manual")
 
 
 async def _context(_args: dict, _ctx: PluginContext) -> dict:
     task, binding, issue, role = await _scope()
     comments = await ProjectIssueComment.filter(issue_id=issue.id).order_by("created_at")
-    tasks = await ProjectTask.filter(issue_id=issue.id)
-    related: list[dict[str, Any]] = []
-    for link in tasks:
-        row = await Task.get_or_none(id=link.task_id)
-        if row is not None:
-            related.append({
-                "id": str(row.id), "status": row.status, "type": row.kind,
-                "sub_type": row.sub_type, "task_role": link.task_role,
-                "mode": row.mode,
-            })
     result = _issue_dict(issue)
     result.update({
         "current_task_id": str(task.id),
@@ -79,7 +89,7 @@ async def _context(_args: dict, _ctx: PluginContext) -> dict:
              "created_at": c.created_at.isoformat() if c.created_at else None}
             for c in comments
         ],
-        "related_tasks": related,
+        "related_tasks": [],
     })
     return result
 

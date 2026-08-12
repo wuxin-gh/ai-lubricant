@@ -984,15 +984,28 @@ def test_startup_hook_repairs_legacy_prompt_and_total_tokens():
     assert "prompt_tokens <= cached_tokens + cache_creation_tokens" in body
 
 
-def test_dashboard_stats_filters_by_positive_total_tokens_only():
+def test_dashboard_stats_filters_to_finalized_channel_attempts():
     db_source = open("db.py", encoding="utf-8").read()
     start = db_source.index("async def dashboard_stats")
     end = db_source.index("    @classmethod", start + 1)
     body = db_source[start:end]
-    assert "total_tokens > 0" in body
+    assert "status IS NOT NULL AND status <> 'requesting'" in body
+    assert "total_tokens > 0" not in body
     assert "parent_log_id IS NULL" not in body
     assert "parent_request_id" not in body
     assert "retry_path" not in body
+
+
+def test_admin_probes_use_canonical_requesting_status():
+    admin_source = open("admin.py", encoding="utf-8").read()
+    fallback_start = admin_source.index("async def _run_fallback_probe")
+    probe_start = admin_source.index("async def detect_provider_model")
+    fallback_body = admin_source[fallback_start:probe_start]
+    probe_body = admin_source[probe_start:]
+    assert '"status": "requesting"' in fallback_body
+    assert '"status": "running"' not in fallback_body
+    assert '"status": "requesting"' in probe_body
+    assert '"status": "running"' not in probe_body
 
 
 def test_usage_endpoints_use_successful_positive_token_usage():
@@ -1479,11 +1492,15 @@ def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_se
             self.policy_calls = []
             self.freeze_status_codes = set()
 
-        def apply_freeze_policy(self, username, status_code=None, headers=None, model_id=None, reason=None, exception=False, error_code=None):
+        def apply_freeze_policy(self, username, status_code=None, headers=None, model_id=None, reason=None, exception=False, error_code=None, body=None):
             self.policy_calls.append((username, status_code, reason, model_id))
             if status_code in self.freeze_status_codes:
                 self.cooldown_until = 1
                 return "freeze"
+            return ""
+
+        def mark_account_exception(self, username, cooldown_seconds=None, reason="", error_code=None, model_id=None, body=None):
+            self.policy_calls.append((username, None, reason, model_id))
             return ""
 
         def handle_response_error(self, username, status_code, detail, model_id=None):
@@ -1513,7 +1530,8 @@ def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_se
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_group))
     monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: 0)
-    monkeypatch.setattr(main.config.Config, "get_rate_limit_status_codes", rate_codes)
+    monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: 0)
+    monkeypatch.setattr(main.config.Config, "get_provider_extra_retry_status_codes", lambda provider: set())
     monkeypatch.setattr(main.config.Config, "stream_incomplete_error_enabled", lambda: False)
     monkeypatch.setattr(main.ModelClientPool, "get_model_providers", lambda model: ["p"])
     monkeypatch.setattr(main.ModelClientPool, "get_provider_pool", lambda provider: pool)
@@ -1657,20 +1675,6 @@ def test_http_exception_handler_maps_status_to_protocol_error_type():
     assert asyncio.run(check("/v1/responses", 403, "permission_error")) == "permission_error"
 
 
-def test_effective_route_max_tokens_falls_back_to_global_when_request_and_route_missing(monkeypatch):
-    monkeypatch.setitem(main.model_metadata.FALLBACK_DEFAULT_MODEL_METADATA, "max_tokens", 1234)
-
-    assert main._effective_route_max_tokens({}, None) == 1234
-    assert main._effective_route_max_tokens({"max_tokens": None}, "") == 1234
-
-
-def test_effective_route_max_tokens_keeps_request_and_route_precedence(monkeypatch):
-    monkeypatch.setitem(main.model_metadata.FALLBACK_DEFAULT_MODEL_METADATA, "max_tokens", 1234)
-
-    assert main._effective_route_max_tokens({"max_tokens": 99}, None) == 99
-    assert main._effective_route_max_tokens({}, 8) == 0
-
-
 def test_openai_to_responses_conversion_preserves_metadata():
     payload = openai_messages_to_responses_payload(
         "test-model",
@@ -1697,7 +1701,7 @@ def test_provider_retry_count_uses_explicit_channel_value(monkeypatch):
     assert main.config.Config.get_provider_retry_count("p1") == 9
 
 
-def test_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
+def test_provider_retry_count_defaults_to_zero_when_unset(monkeypatch):
     monkeypatch.setattr(
         main.config.Config,
         "get_providers_snapshot",
@@ -1709,10 +1713,11 @@ def test_provider_retry_count_defaults_to_global_when_unset(monkeypatch):
         classmethod(lambda cls: {"retry": {"max_retries": 2}}),
     )
 
-    assert main.config.Config.get_provider_retry_count("p1") == 2
+    assert main.config.Config.get_provider_retry_count("p1") == 0
+    assert main.config.Config.get_global_retry_count() == 2
 
 
-def test_provider_retry_count_defaults_to_three_when_global_retry_missing(monkeypatch):
+def test_global_retry_count_defaults_to_three_when_missing(monkeypatch):
     monkeypatch.setattr(
         main.config.Config,
         "get_providers_snapshot",
@@ -1720,7 +1725,8 @@ def test_provider_retry_count_defaults_to_three_when_global_retry_missing(monkey
     )
     monkeypatch.setattr(main.config.Config, "_load", classmethod(lambda cls: {}))
 
-    assert main.config.Config.get_provider_retry_count("p1") == 3
+    assert main.config.Config.get_provider_retry_count("p1") == 0
+    assert main.config.Config.get_global_retry_count() == 3
 
 
 def test_get_request_log_detail_returns_attempts_list(monkeypatch):
@@ -1738,6 +1744,7 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
                         "attempt_key": "k_1",
                         "attempt_no": 1,
                         "model": "m1",
+                        "duration_ms": 120,
                     }
 
                 async def fetch(self, query, *args):
@@ -1751,7 +1758,8 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
                     assert args[1] == 1
                     return [
                         {"id": 9, "request_id": "req_group", "attempt_key": "k_2",
-                         "attempt_no": 2, "model": "m1", "time": 1.0, "source": "live"},
+                         "attempt_no": 2, "model": "m1", "time": 1.0, "duration_ms": 80,
+                         "source": "live"},
                     ]
 
             return FakeConn()
@@ -1776,3 +1784,5 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
     assert attempt["time"] == 1.0
     assert detail["requested_model"] == "m1"
     assert detail["actual_model"] == "m1"
+    assert detail["total_duration_ms"] == 200
+    assert detail["actual_attempt_count"] == 2

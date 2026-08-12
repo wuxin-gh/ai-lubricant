@@ -17,25 +17,32 @@ import {
   setBasicAuth,
   setUnauthorizedHandler,
 } from '@/api/client';
-import { clearPassword, loadBasicAuth, loadPassword, migrateLegacy, saveBasicAuth, savePassword } from '@/auth/secrets';
+import { loadBasicAuth, loadPassword, migrateLegacy, saveBasicAuth, savePassword } from '@/auth/secrets';
 import type { UserStatus } from '@/api/types';
 
 // 非敏感配置留在 AsyncStorage；敏感凭据（密码、Basic Auth）走 SecureStore（见 secrets.ts）。
 const STORAGE_BASE_URL = 'mc.baseUrl';
 const STORAGE_EMAIL = 'mc.email';
 const STORAGE_LOGGED_IN = 'mc.loggedIn';
+const STORAGE_MODE = 'mc.mode'; // 'user' | 'admin'：仅前端视图切换，权限最终由后端按 role 判定
+
+export type PortalMode = 'user' | 'admin';
 
 interface AuthState {
   ready: boolean; // 启动恢复完成
   authenticated: boolean;
   user: UserStatus | null;
+  isAdmin: boolean; // user.role === 'admin'
+  mode: PortalMode; // 当前所在门户（管理端仅 isAdmin 时可进）
+  needsPortalChoice: boolean; // 管理员刚完成账号密码登录时暂停根导航，等待选择门户
   baseUrl: string;
   basicAuth: string; // 测试环境的 HTTP Basic Auth（"user:pass"），可选
   savedEmail: string;
   savedPassword: string; // 上次登录成功的密码，用于自动填充
   refreshUser: () => Promise<UserStatus>;
-  login: (email: string, password: string, targetBaseUrl?: string) => Promise<void>;
+  login: (email: string, password: string, targetBaseUrl?: string, rememberPassword?: boolean) => Promise<UserStatus>;
   logout: () => Promise<void>;
+  setMode: (m: PortalMode) => void;
   updateBaseUrl: (url: string) => Promise<void>;
   updateBasicAuth: (v: string) => Promise<void>;
 }
@@ -46,6 +53,10 @@ function hasUserIdentity(u: UserStatus | null | undefined): u is UserStatus {
   return !!u && !!(u.id || u.email || u.username);
 }
 
+function isAdminUser(u: UserStatus | null): boolean {
+  return (u?.role || '').toLowerCase() === 'admin';
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -54,14 +65,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [basicAuth, setBasicAuthState] = useState('');
   const [savedEmail, setSavedEmail] = useState('');
   const [savedPassword, setSavedPassword] = useState('');
+  const [mode, setModeState] = useState<PortalMode>('user');
+  const [needsPortalChoice, setNeedsPortalChoice] = useState(false);
 
   const doLogout = useCallback(async () => {
     // 先清掉本地登录态与用户信息，再让后端失效会话；
     // 否则残留的会话 Cookie 会被下一次登录沿用，导致用户信息串号。
     setAuthenticated(false);
     setUser(null);
-    await AsyncStorage.setItem(STORAGE_LOGGED_IN, '0');
+    setModeState('user');
+    setNeedsPortalChoice(false);
+    await AsyncStorage.multiSet([[STORAGE_LOGGED_IN, '0'], [STORAGE_MODE, 'user']]);
     await apiLogout();
+  }, []);
+
+  const setMode = useCallback((m: PortalMode) => {
+    setModeState(m);
+    setNeedsPortalChoice(false);
+    AsyncStorage.setItem(STORAGE_MODE, m).catch(() => undefined);
   }, []);
 
   // 401 时自动退出登录态
@@ -70,20 +91,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       AsyncStorage.setItem(STORAGE_LOGGED_IN, '0').catch(() => undefined);
       setAuthenticated(false);
       setUser(null);
+      setModeState('user');
+      setNeedsPortalChoice(false);
     });
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // 启动恢复：读取 baseUrl / 自动填充信息，并尝试用现有 Cookie 验证会话
+  // 启动恢复：先把旧版本留在 AsyncStorage 的明文凭据迁到 SecureStore（幂等），
+  // 再读取非敏感配置 + 敏感凭据，并尝试用现有 Cookie 验证会话。
   useEffect(() => {
     (async () => {
       try {
-        const [storedBase, storedBasic, storedEmail, storedPassword, loggedIn] = await Promise.all([
+        await migrateLegacy();
+        const [storedBase, storedEmail, loggedIn, storedMode, storedBasic, storedPassword] = await Promise.all([
           AsyncStorage.getItem(STORAGE_BASE_URL),
-          AsyncStorage.getItem(STORAGE_BASIC_AUTH),
           AsyncStorage.getItem(STORAGE_EMAIL),
-          AsyncStorage.getItem(STORAGE_PASSWORD),
           AsyncStorage.getItem(STORAGE_LOGGED_IN),
+          AsyncStorage.getItem(STORAGE_MODE),
+          loadBasicAuth(),
+          loadPassword(),
         ]);
         const url = storedBase || DEFAULT_BASE_URL;
         setBaseUrl(url);
@@ -93,6 +119,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setBasicAuthState(storedBasic || '');
         if (storedEmail) setSavedEmail(storedEmail);
         if (storedPassword) setSavedPassword(storedPassword);
+        setModeState(storedMode === 'admin' ? 'admin' : 'user');
 
         if (loggedIn === '1') {
           try {
@@ -121,7 +148,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const login = useCallback(
-    async (email: string, password: string, targetBaseUrl?: string) => {
+    async (email: string, password: string, targetBaseUrl?: string, rememberPassword = false) => {
       const cleanEmail = email.trim();
       const captchaToken = await obtainCaptchaToken(targetBaseUrl || baseUrl);
       await apiLogin(cleanEmail, password, captchaToken);
@@ -132,15 +159,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* 忽略，仍视为已登录 */
       }
+      // 非敏感配置走 AsyncStorage；密码走 SecureStore（不可用时不持久化，但不影响会话 Cookie）。
       await AsyncStorage.multiSet([
         [STORAGE_LOGGED_IN, '1'],
         [STORAGE_EMAIL, cleanEmail],
-        [STORAGE_PASSWORD, password],
       ]);
+      await savePassword(rememberPassword ? password : '');
       setSavedEmail(cleanEmail);
-      setSavedPassword(password);
+      setSavedPassword(rememberPassword ? password : '');
       setUser(u);
+      setNeedsPortalChoice(isAdminUser(u));
       setAuthenticated(true);
+      return u;
     },
     [baseUrl],
   );
@@ -156,7 +186,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const clean = (v || '').trim();
     setBasicAuth(clean);
     setBasicAuthState(clean);
-    await AsyncStorage.setItem(STORAGE_BASIC_AUTH, clean);
+    await saveBasicAuth(clean);
   }, []);
 
   const value = useMemo<AuthState>(
@@ -164,6 +194,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ready,
       authenticated,
       user,
+      isAdmin: isAdminUser(user),
+      mode,
+      needsPortalChoice,
       baseUrl,
       basicAuth,
       savedEmail,
@@ -171,10 +204,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshUser,
       login,
       logout: doLogout,
+      setMode,
       updateBaseUrl,
       updateBasicAuth,
     }),
-    [ready, authenticated, user, baseUrl, basicAuth, savedEmail, savedPassword, refreshUser, login, doLogout, updateBaseUrl, updateBasicAuth],
+    [ready, authenticated, user, mode, needsPortalChoice, baseUrl, basicAuth, savedEmail, savedPassword, refreshUser, login, doLogout, setMode, updateBaseUrl, updateBasicAuth],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

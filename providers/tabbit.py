@@ -371,8 +371,8 @@ class TabbitProvider(BaseProvider):
         full_thinking = ""
         async for chunk in self._do_stream_chat(model_id, messages, **kwargs):
             if isinstance(chunk, dict) and chunk:
-                full_thinking += chunk.get("thinking", "")
-                full_content += chunk.get("content", "")
+                full_thinking += chunk.get("thinking") or ""
+                full_content += chunk.get("content") or ""
         cleaned_content, parsed_tool_calls = self.parse_tool_calls(full_content)
         return self.build_openai_response(
             generate_completion_id(), model_id, cleaned_content,
