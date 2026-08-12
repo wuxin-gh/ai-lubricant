@@ -921,6 +921,10 @@ export interface DashboardRankings {
   provider_speed_top?: DashboardRankingItem[];
   model_cache_hit_top?: DashboardRankingItem[];
   provider_cache_hit_top?: DashboardRankingItem[];
+  // 账号维度占比榜：按 account_username 聚合，过滤空账号。
+  // 传 provider 过滤时即该渠道下各账号占比；不传为全平台账号占比。
+  account_usage_top?: DashboardRankingItem[];
+  account_requests_top?: DashboardRankingItem[];
   // 自定义模型（客户端请求名/模型组别名）占用榜，次要指标，可选展示。
   custom_model_usage_top?: DashboardRankingItem[];
 }
