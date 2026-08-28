@@ -1,10 +1,10 @@
-"""市场配置（DB 全局配置优先 / env.ini 回退 / 内置默认）。
+"""市场配置（DB 全局配置优先 / 环境变量兜底 / 内置默认）。
 
 市场仓库地址同时决定市场展示、渠道目录同步、节点程序版本下载 —— 这三件事共用
 同一个 GitHub 仓库，所以只有这一份配置。优先级：
 
 1. **DB 主配置 ``marketplace`` key**（管理端「资源中心 → 配置」写，热更新，无需重启）
-2. 环境变量 / ``env.ini [marketplace]`` 段（首次部署或运维兜底）
+2. 环境变量 / ``.env`` 段（首次部署或运维兜底）
 3. 内置默认仓库 ``https://github.com/wuxin-gh/ai-lubricant-marketplace``
 
 因此全新部署不配任何东西也能看市场；只有要代管写入才需要额外配 token。
@@ -22,10 +22,10 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from ..config import _ini, _resolve, _resolve_first
+from ..config import _resolve, _resolve_first
 from .source_config import DEFAULT_REPO_URL, get_source_config
 
-_DEFAULT_MODULES = ("mcp", "plugins", "skills", "channels", "prompts", "node-versions")
+_DEFAULT_MODULES = ("mcp", "plugins", "skills", "channels", "prompts", "node-versions", "mobile-versions")
 
 # 仓库名允许的字符（GitHub 规则），顺带剥掉结尾的 .git
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -95,6 +95,8 @@ class MarketplaceSettings:
     github_token: str
     modules: tuple[str, ...]
     index_name: str
+    # 资源中心配置的代理池条目 id；空=直连。读写两侧共用这一条（proxy_manager 隐式直连）。
+    proxy_id: str
 
     @property
     def enabled(self) -> bool:
@@ -116,13 +118,8 @@ class MarketplaceSettings:
 
 
 def load_settings() -> MarketplaceSettings:
-    """DB 全局配置优先；env/ini 兜底；内置默认仓库兜底。
-
-    管理端在「资源中心 → 配置」改的值会写进主配置 ``marketplace`` key，这里同步读
-    到即可生效；env.ini 的 ``[marketplace]`` 仍保留是为了首次部署或运维兜底。
-    """
-    mp = _ini("marketplace")
-    modules_raw = _resolve("MARKETPLACE_MODULES", mp, "modules", "")
+    """DB 全局配置优先；环境变量与内置默认兜底。"""
+    modules_raw = _resolve("MARKETPLACE_MODULES", "")
     modules = tuple(m.strip() for m in modules_raw.split(",") if m.strip()) or _DEFAULT_MODULES
 
     # DB 全局配置（已归一；未配字符串项为空串，下面回落到 env/ini/默认）。
@@ -131,36 +128,33 @@ def load_settings() -> MarketplaceSettings:
     # 主配置项：整条仓库地址。repo_url / url / github_repo_url 都认，容忍手写差异。
     repo_url = source.get("repo_url") or _resolve_first(
         ("MARKETPLACE_REPO_URL", "MARKETPLACE_GITHUB_REPO_URL"),
-        mp,
-        ("repo_url", "url", "github_repo_url"),
         DEFAULT_REPO_URL,
     )
     owner, repo, url_branch = parse_repo_url(repo_url)
 
     # 兼容旧的拆字段写法：填了 repo_url 就以它为准，否则回落到 owner/repo。
     if not (owner and repo):
-        owner = _resolve("MARKETPLACE_GITHUB_OWNER", mp, "github_owner", "")
-        repo = _resolve("MARKETPLACE_GITHUB_REPO", mp, "github_repo", "")
+        owner = _resolve("MARKETPLACE_GITHUB_OWNER", "")
+        repo = _resolve("MARKETPLACE_GITHUB_REPO", "")
 
     # 分支优先级：DB 配置 > env/ini > 地址里的 /tree/<branch> > main
     branch = (
         source.get("github_branch")
-        or _resolve("MARKETPLACE_GITHUB_BRANCH", mp, "github_branch", "")
+        or _resolve("MARKETPLACE_GITHUB_BRANCH", "")
         or url_branch
         or "main"
     )
 
     # token 优先级：DB > env/ini。空串表示未配（不可写，但仍可看）。
-    token = source.get("github_token") or _resolve(
-        "MARKETPLACE_GITHUB_TOKEN", mp, "github_token", ""
-    )
+    token = source.get("github_token") or _resolve("MARKETPLACE_GITHUB_TOKEN", "")
 
     # modules / index_name 同样允许 DB 覆盖。
     if source.get("modules"):
         modules = tuple(m.strip() for m in str(source["modules"]).split(",") if m.strip()) or _DEFAULT_MODULES
-    index_name = source.get("index_name") or _resolve(
-        "MARKETPLACE_INDEX_NAME", mp, "index_name", "index.json"
-    )
+    index_name = source.get("index_name") or _resolve("MARKETPLACE_INDEX_NAME", "index.json")
+
+    # 资源中心配置的代理池 id（DB > env > 空）。读写两侧共用，空=直连。
+    proxy_id = source.get("proxy_id") or _resolve("MARKETPLACE_PROXY_ID", "")
 
     return MarketplaceSettings(
         repo_url=repo_url,
@@ -170,6 +164,7 @@ def load_settings() -> MarketplaceSettings:
         github_token=token,
         modules=modules,
         index_name=index_name,
+        proxy_id=proxy_id,
     )
 
 
@@ -191,21 +186,15 @@ class MarketplaceConsumerSettings:
 
 def load_consumer_settings(producer: MarketplaceSettings | None = None) -> MarketplaceConsumerSettings:
     producer = producer or load_settings()
-    section = _ini("marketplace.consumer")
-    repo_url = _resolve_first(
-        ("MARKETPLACE_CONSUMER_REPO_URL",),
-        section,
-        ("repo_url", "url", "github_repo_url"),
-        "",
-    )
+    repo_url = _resolve_first(("MARKETPLACE_CONSUMER_REPO_URL",), "")
     owner, repo, url_branch = parse_repo_url(repo_url)
     if not (owner and repo):
-        owner = _resolve("MARKETPLACE_CONSUMER_GITHUB_OWNER", section, "github_owner", "") or producer.github_owner
-        repo = _resolve("MARKETPLACE_CONSUMER_GITHUB_REPO", section, "github_repo", "") or producer.github_repo
-    branch = _resolve("MARKETPLACE_CONSUMER_GITHUB_BRANCH", section, "github_branch", "") or url_branch or producer.github_branch or "main"
-    modules_raw = _resolve("MARKETPLACE_CONSUMER_MODULES", section, "modules", "")
+        owner = _resolve("MARKETPLACE_CONSUMER_GITHUB_OWNER", "") or producer.github_owner
+        repo = _resolve("MARKETPLACE_CONSUMER_GITHUB_REPO", "") or producer.github_repo
+    branch = _resolve("MARKETPLACE_CONSUMER_GITHUB_BRANCH", "") or url_branch or producer.github_branch or "main"
+    modules_raw = _resolve("MARKETPLACE_CONSUMER_MODULES", "")
     modules = tuple(m.strip() for m in modules_raw.split(",") if m.strip()) or producer.modules or _DEFAULT_MODULES
-    index_name = _resolve("MARKETPLACE_CONSUMER_INDEX_NAME", section, "index_name", producer.index_name)
+    index_name = _resolve("MARKETPLACE_CONSUMER_INDEX_NAME", producer.index_name)
     return MarketplaceConsumerSettings(repo_url, owner, repo, branch, modules, index_name)
 
 

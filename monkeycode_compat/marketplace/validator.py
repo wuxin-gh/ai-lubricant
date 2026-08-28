@@ -25,6 +25,10 @@ _NODE_COMPONENTS = ("node", "agent-compose")
 _NODE_ASSET_ROLES = ("execution", "management", "runtime")
 _NODE_VERSION_SCHEMA = "model-api.node-version/v1"
 _NODE_RELEASE_SCHEMA = "model-api.node-release/v1"
+# 移动端（控制 App）发行：与节点走同一套仓库/上传/缓存骨架，但独立管线。
+# version.json 是「最新正式发行版本」的指针，Android 走下载安装，iOS 只给商店链接。
+_MOBILE_VERSION_SCHEMA = "model-api.mobile-version/v1"
+_MOBILE_RELEASE_SCHEMA = "model-api.mobile-release/v1"
 _CHANNEL_TEMPLATE_SCHEMA = "model-api.channel-template/v1"
 _CHANNEL_ICON_KEYS = {
     "bot", "brain", "cloud", "code", "cpu", "database", "flame", "globe",
@@ -81,16 +85,42 @@ def is_https_url(value: Any) -> bool:
         return False
 
 
+def is_http_url(value: Any) -> bool:
+    """完整 HTTP/HTTPS URL，用于本地渠道 website_url/icon（marketplace 仍要求 HTTPS）。"""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        return urlparse(value).scheme in {"http", "https"} and bool(urlparse(value).hostname)
+    except Exception:
+        return False
+
+
 _SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-(?:[0-9A-Za-z-]+)(?:\.[0-9A-Za-z-]+)*)?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 
+# 节点发行版本号：日期 + 后缀，每次打包都是新版本。
+# 形如 20260813-1430、20260813-1430-5（同分钟多次可再加序号）。
+# 也兼容旧的 semver，避免历史已发布版本被新校验拒掉。
+_NODE_VERSION_RE = re.compile(r"^\d{8}-\d{2,4}(?:-\d+)?$")
+
 
 def _is_semver(value: str) -> bool:
     """宽松 semver：要求 ``MAJOR.MINOR.PATCH``，允许预发布号与 build metadata。"""
     return bool(_SEMVER_RE.match(value.strip()))
+
+
+def _is_node_version(value: str) -> bool:
+    """节点发行版本号：接受 ``YYYYMMDD-HHMM[-序号]`` 日期后缀格式，或宽松 semver。
+
+    日期后缀格式保证每次打包都是新版本（同一天多次打靠时分区分），同时兼容
+    历史 semver 版本号，不破坏已发布的版本。
+    """
+    v = value.strip()
+    return bool(_NODE_VERSION_RE.match(v) or _is_semver(v))
+
 
 
 def _url_query(value: Any) -> list[str]:
@@ -107,7 +137,7 @@ def _url_query(value: Any) -> list[str]:
 
 
 _NODE_ASSET_RE = re.compile(
-    r"^(node-execution|agent-compose-node-management)-"
+    r"^(node-execution|agent-compose-node-management|node-ios)-"
     r"(linux|darwin|windows)-(amd64|arm64)(\.exe)?"
     r"|agent-compose-runtime-(linux|darwin|windows)-(amd64|arm64)\.tar\.gz$"
 )
@@ -122,7 +152,12 @@ def identify_node_asset(filename: str) -> dict:
     groups = match.groups()
     # 节点程序分支
     if groups[0]:
-        role = "execution" if groups[0] == "node-execution" else "management"
+        if groups[0] == "node-execution":
+            role = "execution"
+        elif groups[0] == "node-ios":
+            role = "ios_host"
+        else:
+            role = "management"
         platform, arch, exe = groups[1], groups[2], groups[3]
         if platform == "windows" and not exe:
             return {}
@@ -165,6 +200,12 @@ def validate_node_assets(assets: Any) -> list[str]:
         size = asset.get("size_bytes")
         if not isinstance(size, int) or size <= 0:
             errors.append(f"assets[{index}].size_bytes 必须是正整数")
+        # version.json 合并了多个版本的资产，每条 asset 带它来源版本的 version；
+        # 单版本 manifest 里该字段不存在也允许，存在时必须合法。
+        asset_version = asset.get("version")
+        if asset_version is not None and str(asset_version) != "":
+            if not _is_node_version(str(asset_version)):
+                errors.append(f"assets[{index}].version 不是合法的节点发行版本号")
         key = (ident["role"], ident["platform"], ident["arch"])
         if key in seen:
             errors.append(f"assets[{index}] 与其他资产重复（role/platform/arch）")
@@ -187,11 +228,121 @@ def validate_node_release(data: Any) -> list[str]:
     version = _text(data.get("version"))
     if not version:
         errors.append("version 必填")
-    elif not _is_semver(version):
-        errors.append("version 必须是 semver 形如 1.2.3")
+    elif not _is_node_version(version):
+        errors.append("version 必须是日期后缀格式（YYYYMMDD-HHMM）或 semver（1.2.3）")
     if not _text(data.get("version_notes")):
         errors.append("version_notes 必填")
     errors.extend(validate_node_assets(data.get("assets")))
+    forbidden = _find_forbidden_key(data)
+    if forbidden:
+        errors.append(f"version.json 禁止携带敏感或本地字段: {forbidden}")
+    return errors
+
+
+# ── 移动端（控制 App）发行 ────────────────────────────────────────────────────
+#
+# 与节点发行同构：一个 version.json 指针 + 每版本 manifest。命名契约只认 Android
+# 的 APK（iOS 走 App Store，不入 assets）。版本号沿用移动端 app.json 的可比较
+# 数字/日期串（如 260608），不引入 semver。
+
+# ai-lubricant-<version>-android.apk —— version 为数字/日期串（≥1 位数字，可含 - 分隔）
+_MOBILE_ASSET_RE = re.compile(r"^ai-lubricant-(\d[\w.-]*)-android\.apk$")
+# 移动端版本号：纯数字或数字加日期后缀（与 app.json version 一致，字符串可比较）。
+_MOBILE_VERSION_RE = re.compile(r"^\d{4,}(?:-\d+)?$")
+
+
+def _is_mobile_version(value: str) -> bool:
+    """移动端发行版本号：接受纯数字/日期串（如 260608、26070603），或宽松 semver。"""
+    v = (value or "").strip()
+    return bool(_MOBILE_VERSION_RE.match(v) or _is_semver(v))
+
+
+def identify_mobile_asset(filename: str) -> dict:
+    """按命名规范识别移动端发行资产，识别失败返回空 dict。
+
+    只认 Android APK：``ai-lubricant-<version>-android.apk``。iOS 不产出可下载资产
+    （走 App Store），因此不在此识别，改由 version.json 顶层 ``ios.store_url`` 承载。
+    """
+    match = _MOBILE_ASSET_RE.match((filename or "").strip())
+    if not match:
+        return {}
+    return {"platform": "android", "version": match.group(1), "format": "apk"}
+
+
+def validate_mobile_assets(assets: Any) -> list[str]:
+    """校验移动端 version.json / manifest 的 assets 数组（当前只有 Android APK）。"""
+    errors: list[str] = []
+    if not isinstance(assets, list) or not assets:
+        errors.append("assets 必须是非空数组")
+        return errors
+    seen: set[str] = set()
+    for index, asset in enumerate(assets):
+        if not isinstance(asset, dict):
+            errors.append(f"assets[{index}] 必须是对象")
+            continue
+        ident = identify_mobile_asset(asset.get("filename"))
+        if not ident:
+            errors.append(f"assets[{index}].filename 不符合移动端发行产物命名规范（应为 ai-lubricant-<版本>-android.apk）")
+            continue
+        if asset.get("platform") != ident["platform"]:
+            errors.append(f"assets[{index}].platform 与文件名不一致（应为 {ident['platform']}）")
+        if asset.get("format") != ident["format"]:
+            errors.append(f"assets[{index}].format 与文件名不一致（应为 {ident['format']}）")
+        if not is_https_url(asset.get("download_url")):
+            errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
+        else:
+            query = _url_query(asset.get("download_url"))
+            if query:
+                leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
+                if leaked:
+                    errors.append(f"assets[{index}].download_url 不得携带可能含 token 的 query 字段: {sorted(set(leaked))}")
+        digest = asset.get("digest")
+        if not digest or not _DIGEST_RE.match(str(digest)):
+            errors.append(f"assets[{index}].digest 必须是 sha256: 加 64 位十六进制")
+        size = asset.get("size_bytes")
+        if not isinstance(size, int) or size <= 0:
+            errors.append(f"assets[{index}].size_bytes 必须是正整数")
+        asset_version = asset.get("version")
+        if asset_version is not None and str(asset_version) != "":
+            if not _is_mobile_version(str(asset_version)):
+                errors.append(f"assets[{index}].version 不是合法的移动端发行版本号")
+        if ident["platform"] in seen:
+            errors.append(f"assets[{index}] 与其他资产重复（platform）")
+        seen.add(ident["platform"])
+    return errors
+
+
+def validate_mobile_release(data: Any) -> list[str]:
+    """校验 ``mobile-releases/version.json`` —— 移动端升级链路的唯一真相源。
+
+    结构镜像 node-releases：顶层 version/version_notes 指向最新正式版本，assets 为
+    可下载的 Android APK。iOS 无可下载资产，最新版本与商店链接放顶层可选 ``ios`` 块
+    （``{version, store_url}``），仅供 App 展示与跳转，不参与自检。
+    """
+    if not isinstance(data, dict):
+        return ["version.json 必须是一个对象"]
+    errors: list[str] = []
+    if data.get("schema") != _MOBILE_RELEASE_SCHEMA:
+        errors.append(f'schema 必须为 "{_MOBILE_RELEASE_SCHEMA}"')
+    version = _text(data.get("version"))
+    if not version:
+        errors.append("version 必填")
+    elif not _is_mobile_version(version):
+        errors.append("version 必须是数字/日期串（如 260608）或 semver（1.2.3）")
+    if not _text(data.get("version_notes")):
+        errors.append("version_notes 必填")
+    errors.extend(validate_mobile_assets(data.get("assets")))
+    ios = data.get("ios")
+    if ios is not None:
+        if not isinstance(ios, dict):
+            errors.append("ios 必须是对象")
+        else:
+            ios_version = _text(ios.get("version"))
+            if ios_version and not _is_mobile_version(ios_version):
+                errors.append("ios.version 不是合法的移动端发行版本号")
+            store_url = ios.get("store_url")
+            if store_url and not is_https_url(store_url):
+                errors.append("ios.store_url 必须是 HTTPS URL")
     forbidden = _find_forbidden_key(data)
     if forbidden:
         errors.append(f"version.json 禁止携带敏感或本地字段: {forbidden}")
@@ -217,8 +368,8 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         errors.append("display_name 必填")
     if not _text(manifest.get("version")):
         errors.append("version 必填")
-    # node-versions 用 version_notes 作为唯一版本说明，不再要求 summary。
-    if module != "node-versions" and not _text(manifest.get("summary")):
+    # node-versions / mobile-versions 用 version_notes 作为唯一版本说明，不再要求 summary。
+    if module not in ("node-versions", "mobile-versions") and not _text(manifest.get("summary")):
         errors.append("summary 必填")
 
     resource = manifest.get("resource")
@@ -260,6 +411,11 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
             errors.append('resource.type 必须为 "skill_package"')
         if not _text(resource.get("entry")):
             errors.append("resource.entry 必填")
+        # 下载方式：显式声明节点怎么拿这个包。缺省（空）= 服务端自动（有镜像走服务端，
+        # 否则直连 GitHub clone），旧条目不带此字段以兼容口径处理。
+        install_method = _text(manifest.get("install_method"))
+        if install_method and install_method not in ("github_clone", "server_mirror"):
+            errors.append('install_method 只能是 github_clone 或 server_mirror')
 
     elif module == "channels":
         if manifest.get("kind") != "channel_template":
@@ -267,8 +423,8 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         if manifest.get("schema") != _CHANNEL_TEMPLATE_SCHEMA:
             errors.append(f'schema 必须为 "{_CHANNEL_TEMPLATE_SCHEMA}"')
         icon = _text(manifest.get("icon"))
-        if manifest.get("icon") is not None and icon not in _CHANNEL_ICON_KEYS:
-            errors.append(f"icon 只能是 {sorted(_CHANNEL_ICON_KEYS)} 之一")
+        if icon and icon not in _CHANNEL_ICON_KEYS and not is_https_url(icon):
+            errors.append("icon 只能是内置图标键或 HTTPS 图片 URL")
         if resource.get("type") != "channel_template":
             errors.append('resource.type 必须为 "channel_template"')
         channel = resource.get("channel")
@@ -287,6 +443,9 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
             builtin_type = channel.get("builtin_type")
             if builtin_type is not None and not _text(builtin_type):
                 errors.append("resource.channel.builtin_type 必须是非空字符串")
+            website_url = _text(channel.get("website_url"))
+            if channel.get("website_url") is not None and website_url and not is_https_url(website_url):
+                errors.append("resource.channel.website_url 必须是 HTTPS URL")
             if channel.get("billing_mode") not in ("token", "request"):
                 errors.append("resource.channel.billing_mode 必须为 token 或 request")
             protocols = channel.get("chat_protocols")
@@ -354,8 +513,8 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         version = _text(manifest.get("version"))
         if not version:
             errors.append("version 必填")
-        elif not _is_semver(version):
-            errors.append("version 必须是 semver 形如 1.2.3（可带预发布号）")
+        elif not _is_node_version(version):
+            errors.append("version 必须是日期后缀格式（YYYYMMDD-HHMM）或 semver（1.2.3，可带预发布号）")
         if manifest.get("status") not in ("draft", "published"):
             errors.append('status 必须为 "draft" 或 "published"')
         if not isinstance(manifest.get("test_version"), bool):
@@ -367,7 +526,29 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         if forbidden:
             errors.append(f"节点版本禁止携带敏感或本地字段: {forbidden}")
 
-    if module != "node-versions":
+    elif module == "mobile-versions":
+        if manifest.get("kind") != "mobile_app_version":
+            errors.append('mobile-versions 模块的 kind 必须为 "mobile_app_version"')
+        if manifest.get("schema") != _MOBILE_VERSION_SCHEMA:
+            errors.append(f'schema 必须为 "{_MOBILE_VERSION_SCHEMA}"')
+        version = _text(manifest.get("version"))
+        if not version:
+            errors.append("version 必填")
+        elif not _is_mobile_version(version):
+            errors.append("version 必须是数字/日期串（如 260608）或 semver（1.2.3）")
+        if manifest.get("status") not in ("draft", "published"):
+            errors.append('status 必须为 "draft" 或 "published"')
+        if not _text(manifest.get("version_notes")):
+            errors.append("version_notes 必填")
+        errors.extend(validate_mobile_assets(manifest.get("assets")))
+        ios_store_url = manifest.get("ios_store_url")
+        if ios_store_url and not is_https_url(ios_store_url):
+            errors.append("ios_store_url 必须是 HTTPS URL")
+        forbidden = _find_forbidden_key(manifest)
+        if forbidden:
+            errors.append(f"移动端版本禁止携带敏感或本地字段: {forbidden}")
+
+    if module not in ("node-versions", "mobile-versions"):
         digest = manifest.get("digest")
         if digest and not _DIGEST_RE.match(str(digest)):
             errors.append("digest 必须是 sha256: 加 64 位十六进制")
@@ -395,7 +576,7 @@ def index_summary(module: str, manifest: dict) -> dict:
     raw_id = str(manifest.get("id") or "")
     publisher = manifest.get("publisher") or raw_id.split(".")[0]
     summary = manifest.get("summary")
-    if module == "node-versions" and not summary:
+    if module in ("node-versions", "mobile-versions") and not summary:
         notes = manifest.get("version_notes") or ""
         summary = (notes.strip().splitlines()[0] if notes.strip() else "")[:120]
     assets = manifest.get("assets") if module == "node-versions" else None

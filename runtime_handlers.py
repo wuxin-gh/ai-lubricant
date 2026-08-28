@@ -34,7 +34,7 @@ async def _on_channel_event(name: str | None, payload: dict) -> None:
         if pool is not None and pool.channel is not None:
             provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "rate_limit")}
             provider_extra.update({"provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
-            pool.channel.update(provider_extra)
+            pool.channel.apply(provider_extra)
     except Exception as exc:
         logger.warning(f"[runtime_handlers] channel 事件 {name} 处理失败: {exc}")
 
@@ -127,13 +127,25 @@ async def _on_group_event(name: str | None, payload: dict) -> None:
 
 
 async def _on_apikey_event(name: str | None, payload: dict) -> None:
-    """API Key blocked 状态变更：按 subject 回查 Redis 权威 until，落到本实例内存。
+    """API Key 事件：两类语义，按 extra 区分。
 
-    广播只作为触发信号；blocked_until 的权威值在 Redis 计数窗口的 TTL 里。
-    不直接采用 payload.extra.until，避免广播体失真时内存与权威存储脱离。
+    - ``extra.snapshot``：Key 增删改。鉴权走内存快照，本实例必须重读 DB 才能看到
+      其它进程的写入，否则新建的 Key 在这里一直 401、被删的 Key 一直可用。
+      重灌时不再广播，避免与发起方互相激发。
+    - ``extra.blocked_field``：限流 block 状态变更。广播只作为触发信号；
+      blocked_until 的权威值在 Redis 计数窗口的 TTL 里。不直接采用
+      payload.extra.until，避免广播体失真时内存与权威存储脱离。
     """
     subject = name
     extra = payload.get("extra") or {}
+    if extra.get("snapshot"):
+        try:
+            import config
+
+            await config.Config.refresh_api_keys_cache(broadcast=False)
+        except Exception as exc:
+            logger.warning(f"[runtime_handlers] apikey 快照事件处理失败: {exc}")
+        return
     field = extra.get("blocked_field")
     if not subject or not field:
         return
@@ -197,16 +209,19 @@ async def _on_cooldown_event(name: str | None, payload: dict) -> None:
             info = await RedisLimitBackend.get_account_model_cooldown_info(provider, username, model_id)
             if info is None:
                 return
+            # permanent → until=None；临时 → until 为到期点。
+            until = None if info.get("permanent") else float(info.get("until") or 0)
             ModelClientPool.apply_cooldown_event(
-                provider, username, model_id, float(info.get("until") or 0), str(info.get("reason") or "")
+                provider, username, model_id, until, str(info.get("reason") or "")
             )
             return
         info = await RedisLimitBackend.get_account_cooldown_info(provider, username)
         if info is None:
             ModelClientPool.clear_cooldown_event(provider, username, None)
             return
+        until = None if info.get("permanent") else float(info.get("until") or 0)
         ModelClientPool.apply_cooldown_event(
-            provider, username, None, float(info.get("until") or 0), str(info.get("reason") or "")
+            provider, username, None, until, str(info.get("reason") or "")
         )
     except Exception as exc:
         logger.warning(f"[runtime_handlers] cooldown 事件 {name} 处理失败: {exc}")
@@ -266,6 +281,21 @@ async def _on_header_templates_event(name: str | None, payload: dict) -> None:
         ModelClientPool.set_header_template_cache(templates)
     except Exception as exc:
         logger.warning(f"[runtime_handlers] Header 模板事件处理失败: {exc}")
+
+
+async def _on_model_rule_templates_event(name: str | None, payload: dict) -> None:
+    """全局模型规则模版变更：从 DB 重读列表并替换本机模版缓存。
+
+    模版引用是活引用——改模版不改任何渠道配置，靠这里回灌让下一轮模型同步生效。
+    """
+    try:
+        import channel
+        from db import PostgresClient
+
+        templates = await PostgresClient.get_model_rule_templates()
+        channel.set_model_rule_template_cache(templates)
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] 模型规则模版事件处理失败: {exc}")
 
 
 async def _reconcile_catalog() -> None:
@@ -333,6 +363,26 @@ async def _reconcile_header_templates() -> None:
     await _on_header_templates_event("__default__", {})
 
 
+async def _reconcile_model_rule_templates() -> None:
+    """60s 对账：重读模型规则模版列表，兜底 PubSub 丢消息。"""
+    await _on_model_rule_templates_event("__default__", {})
+
+
+async def _reconcile_api_keys() -> None:
+    """60s 对账：重灌 API Key 内存快照，兜底 pubsub 丢消息。
+
+    鉴权直接读这份快照，漏一条事件的后果是「新建 Key 一直 401 / 已删 Key 一直可用」，
+    必须有对账兜底。另外快照事件全部共用同一个 name 哨兵，_dispatch 的按 (type,name)
+    版本去重在多实例时钟偏斜下会丢掉本该处理的一条——这里同样是那种情况的兜底。
+    """
+    try:
+        import config
+
+        await config.Config.refresh_api_keys_cache(broadcast=False)
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] API Key 快照对账失败: {exc}")
+
+
 async def _on_channel_catalog_event(_name: str | None, _payload: dict) -> None:
     from monkeycode_compat.marketplace.channel_catalog import reload_from_db
     await reload_from_db()
@@ -340,6 +390,69 @@ async def _on_channel_catalog_event(_name: str | None, _payload: dict) -> None:
 
 async def _reconcile_channel_catalog() -> None:
     await _on_channel_catalog_event("__all__", {})
+
+
+async def _on_node_release_event(_name: str | None, _payload: dict) -> None:
+    """节点发行版本广播：从 PG 重载快照，让其他实例无需等 sync_loop 即时生效。"""
+    try:
+        import node_release_catalog
+        await node_release_catalog.reload_from_db()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 节点发行快照重载失败: {exc}")
+
+
+async def _reconcile_node_release() -> None:
+    await _on_node_release_event("__all__", {})
+
+
+async def _on_mobile_release_event(_name: str | None, _payload: dict) -> None:
+    """移动端发行版本广播：从 PG 重载快照（与节点同构）。"""
+    try:
+        import mobile_release_catalog
+        await mobile_release_catalog.reload_from_db()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 移动端发行快照重载失败: {exc}")
+
+
+async def _reconcile_mobile_release() -> None:
+    await _on_mobile_release_event("__all__", {})
+
+
+async def _on_tokenizer_vocab_event(repo: str | None, _payload: dict) -> None:
+    """词表更新广播：失效本实例缓存并从 PG 重载该 repo，保证估算口径一致。"""
+    if not repo:
+        return
+    try:
+        import usage_utils
+        usage_utils.invalidate_hf_tokenizer_cache(repo)
+        await usage_utils.load_hf_tokenizer_from_pg(repo)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 词表重载失败 repo={repo}: {exc}")
+
+
+async def _reconcile_tokenizer_vocabs() -> None:
+    """60s 对账：PG 词表更新晚于本实例内存 seen 时，重载该 repo。
+
+    兜底 pubsub 丢消息（Redis 不可用 / 订阅重连空窗）。词表更新很罕见，
+    每轮只比对 updated_at 版本号，不读 content，开销可忽略。
+    """
+    try:
+        import usage_utils
+        from db import PostgresClient
+        if not PostgresClient.pool:
+            return
+        versions = await PostgresClient.get_tokenizer_vocab_versions()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 词表对账读 PG 失败: {exc}")
+        return
+    for repo, updated_at in versions:
+        seen = (usage_utils._HF_VOCAB_META.get(repo) or {}).get("updated_at") or 0
+        if updated_at and updated_at > seen:
+            try:
+                usage_utils.invalidate_hf_tokenizer_cache(repo)
+                await usage_utils.load_hf_tokenizer_from_pg(repo)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[runtime_handlers] 词表对账重载失败 repo={repo}: {exc}")
 
 
 def register_all() -> None:
@@ -355,13 +468,17 @@ def register_all() -> None:
         (runtime_sync.EVENT_PROXY, _on_proxy_event),
         (runtime_sync.EVENT_MAIN_CONFIG, _on_main_config_event),
         (runtime_sync.EVENT_HEADER_TEMPLATES, _on_header_templates_event),
+        (runtime_sync.EVENT_MODEL_RULE_TEMPLATES, _on_model_rule_templates_event),
         (runtime_sync.EVENT_CHANNEL_CATALOG, _on_channel_catalog_event),
+        (runtime_sync.EVENT_NODE_RELEASE, _on_node_release_event),
+        (runtime_sync.EVENT_MOBILE_RELEASE, _on_mobile_release_event),
+        (runtime_sync.EVENT_TOKENIZER_VOCAB, _on_tokenizer_vocab_event),
     )
     for event_type, handler in registrations:
         handlers = runtime_sync._handlers.get(event_type, [])
         if handler not in handlers:
             runtime_sync.register_handler(event_type, handler)
-    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_main_config, _reconcile_header_templates, _reconcile_channel_catalog):
+    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_api_keys, _reconcile_main_config, _reconcile_header_templates, _reconcile_model_rule_templates, _reconcile_channel_catalog, _reconcile_node_release, _reconcile_mobile_release, _reconcile_tokenizer_vocabs):
         if reconciler not in runtime_sync._reconcilers:
             runtime_sync.register_reconciler(reconciler)
     logger.info("[runtime_handlers] 已注册全部同步 handler 与对账回调")

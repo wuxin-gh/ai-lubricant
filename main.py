@@ -10,6 +10,10 @@ import uuid
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from pathlib import Path
+from dotenv_loader import load_project_env
+
+load_project_env()
+
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +26,7 @@ import model_catalog
 import model_metadata
 from channel import chat_protocols_from_legacy, _LEGACY_CHAT_KEYS
 from admin import router as admin_router
-from providers import QwenProvider, XiaomiProvider, EaiChatProvider, JiekouProvider, PuterProvider, GeminiProvider, TabbitProvider, CustomProvider, KimiAiProvider, EdgeOneAIProvider, MimoCodeFreeProvider, CopilotProvider, CodexProvider, AtomcodeProvider, CodeBuddyProvider
+from providers import CustomProvider, EdgeOneAIProvider
 from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError, normalize_upstream_error_message
 from proxy_utils import runtime_accounts, to_manager_config
@@ -38,7 +42,7 @@ from rate_limiter import (
     begin_routing_timing,
     end_routing_timing,
 )
-from limits.manager import begin_routing_redis_scope, end_routing_redis_scope, routing_redis_state
+from limits.manager import LimitManager, begin_routing_redis_scope, end_routing_redis_scope, routing_redis_state
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
 from db import PostgresClient
@@ -66,7 +70,7 @@ def _configure_file_logging() -> None:
         backtrace=True,
         diagnose=False,
     )
-from usage_utils import normalize_usage, usage_value, estimate_usage, set_tokenizer_rules_getter, estimate_request_part_tokens, estimate_request_part_tokens as _estimate_request_part_tokens
+from usage_utils import normalize_usage, usage_value, estimate_usage, set_tokenizer_rules_getter, estimate_request_part_tokens, estimate_request_part_tokens as _estimate_request_part_tokens, estimate_input_tokens, estimate_input_token_parts, request_input_parts, estimate_request_tokens
 from shared_init import init_shared_services
 from agent.config import AgentConfig
 from agent.runner import AgentTaskRunner
@@ -189,6 +193,34 @@ def update_token_stats(api_key: str, prompt_tokens: int, completion_tokens: int,
     stats["requests"] += 1
 
 
+async def _migrate_deprecated_builtin_channels(provider_configs: dict) -> None:
+    """把已下架的 CLI 逆向渠道旧行迁移成空代码渠道。
+
+    规范行有两种形态：codebuddy 等模板派生行靠 builtin_type 认领；旧的 canonical
+    copilot/atomcode/eaichat 行靠渠道名认领且没有 builtin_type。两者都要覆盖。
+    """
+    deprecated = {"copilot", "codebuddy", "atomcode", "eaichat", "qoder"}
+    for provider_name, provider_config in list(provider_configs.items()):
+        if not isinstance(provider_config, dict):
+            continue
+        builtin_type = provider_config.get("builtin_type") or ""
+        legacy_key = builtin_type or provider_name
+        if legacy_key not in deprecated:
+            continue
+        migrated = dict(provider_config)
+        migrated["builtin_type"] = "code"
+        migrated["code"] = ""
+        provider_configs[provider_name] = migrated
+        try:
+            await config.CONFIG_STORE.write_provider_async(provider_name, migrated)
+            logger.warning(
+                f"渠道 {provider_name} 的 builtin_type={builtin_type!r} 已下架，"
+                f"已迁移为代码渠道（code 为空）。请在管理端「源码」Tab 贴上对应 spec 后保存。"
+            )
+        except Exception as exc:
+            logger.error(f"渠道 {provider_name} 下架迁移写回失败: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """应用生命周期"""
@@ -196,6 +228,13 @@ async def lifespan(_app: FastAPI):
     _configure_file_logging()
     logger.info(f"文件日志已启用: {_LOG_DIR}")
     logger.debug(f"Starting lifespan")
+
+    # 附件签名 URL 的 HMAC 密钥：缺失即生成随机值并写回 .env，不静默降级。
+    try:
+        import attachment_signing
+        attachment_signing.ensure_signing_key()
+    except Exception:
+        logger.exception("[attachment] signing key bootstrap failed; signed URLs will fall back to login-state")
 
     await init_shared_services()
     try:
@@ -211,6 +250,34 @@ async def lifespan(_app: FastAPI):
             payload_writer.start()
     except Exception:
         logger.exception("[request-payload-writer] startup failed; main service continues")
+    # 撤销/异常请求的 API Key token 计费：成功请求的计费已由端点 _finalize_request_success_stats
+    # 同步完成；worker 写完 finalized 行后，对 success=false 且有产出（completion_tokens>0）
+    # 的行补记 API Key 账本。不调渠道 token——渠道已在 keep_served_usage 结算，避免双计。
+    async def _on_request_log_finalized(payload: dict) -> None:
+        if payload.get("success"):
+            return
+        api_key = payload.get("api_key")
+        if not api_key:
+            return
+        completion = int(payload.get("completion_tokens") or 0)
+        if completion <= 0:
+            return  # 无产出（撤销/失败且未服务）不误记
+        prompt = int(payload.get("prompt_tokens") or 0)
+        cached = int(payload.get("cached_tokens") or 0)
+        cache_creation = int(payload.get("cache_creation_tokens") or 0)
+        total = int(payload.get("total_tokens") or 0) or (prompt + completion)
+        await _record_api_key_usage(api_key, {
+            "total_tokens": total, "prompt_tokens": prompt, "completion_tokens": completion,
+        })
+        update_token_stats(api_key, prompt, completion, cached, cache_creation, total)
+
+    # 预占恢复：先声明本进程存活，再回滚心跳失效进程遗留的 Redis ledger。
+    # 请求日志的 requesting 对账已在上方完成；两类启动恢复都结束后才启动请求日志队列。
+    # 先等一个完整心跳 TTL，避免多实例同时滚动启动时把刚停旧实例的在途请求误判为孤儿。
+    # 后台 reaper 会在 TTL 后自动接管；显式恢复动作仍发生在进入长期 queue wait 之前。
+    await LimitManager.start_heartbeat()
+
+    request_log_writer.set_on_finalized(_on_request_log_finalized)
     request_log_writer.start()
 
     # Agent/聊天对话存储（ClickHouse）。与 payload 双写独立：用单独的客户端实例
@@ -230,6 +297,15 @@ async def lifespan(_app: FastAPI):
             conversation_store.attach_client(_conv_client)
             await conversation_store.seed_message_id()
             logger.info("[conversation_store] ClickHouse ready, schema ensured")
+            try:
+                reaped = await conversation_store.reap_stale_streaming_messages()
+                if reaped:
+                    logger.info(
+                        "[conversation_store] reaped {} stale streaming message(s) left by prior restart",
+                        reaped,
+                    )
+            except Exception:
+                logger.exception("[conversation_store] stale streaming reap failed")
         else:
             logger.warning("[conversation_store] ClickHouse not enabled; agent/chat conversations unavailable")
     except Exception:
@@ -243,6 +319,22 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception("[monkeycode-compat] init failed; main service continues")
 
+    # 通知出站 worker：回灌未推送 outbox → set Event → 消费循环。独立于 compat 开关，
+    # 用 db pool 原生 SQL（node-server 进程也能 emit，主进程统一消费推送）。
+    try:
+        from monkeycode_compat import notify_core
+        await notify_core.start()
+    except Exception:
+        logger.exception("[notify] outbox worker start failed; outbound notifications unavailable")
+
+    # Agent MCP principal 启动对账：保证每个 Agent 绑定 usage_type='agent' 的 principal，
+    # 含历史 Agent 改绑到正确类型。在 mcp_users 表就绪后执行；失败只 log 不阻断启动。
+    try:
+        from agent.api import reconcile_agent_mcp_principals
+        await reconcile_agent_mcp_principals()
+    except Exception:
+        logger.exception("[agent] startup principal reconcile failed; agents without bound principal will lack MCP")
+
     # 先订阅、再全量加载：注册 pubsub handler + 启动订阅/对账，避免加载空窗期漏消息。
     import runtime_sync
     import runtime_handlers
@@ -253,8 +345,22 @@ async def lifespan(_app: FastAPI):
     # 元数据迁移完成后发布首个一致目录快照；provider 注册/初始化只能看到该版本。
     await model_catalog.reload_from_db(reason="startup")
 
+    # 模型规则模版缓存要在渠道配置之前灌好：渠道的 model_id 改写条目可能引用模版，
+    # 缓存为空时引用会被当成「模版不存在」跳过。对账循环是先 sleep 再跑，指望它
+    # 兜底会留下 60s 空窗——启动时首轮拉模型正好落在这个窗口里。
+    import channel as channel_module
+    try:
+        channel_module.set_model_rule_template_cache(await PostgresClient.get_model_rule_templates())
+    except Exception:
+        logger.exception("[startup] 预载模型规则模版失败；模版引用将在首次对账后生效")
+
     # 灌渠道配置内存快照（get_providers 之后全部读内存，不再查库）。
     await config.Config.reload_from_db()
+
+    # 灌 API Key 内存快照：鉴权是每请求必经路径，校验走内存不查库。必须在
+    # runtime_sync 已订阅 EVENT_APIKEY 之后灌，后续写路径广播与 60s 对账才能
+    # 增量维护这份快照；否则首轮对账前的请求会拿到空快照、把合法 Key 误判 401。
+    await config.Config.refresh_api_keys_cache()
 
     # 渠道目录先加载数据库最后成功快照，再由后台任务预同步 GitHub；添加渠道只读本地目录。
     from monkeycode_compat.marketplace import channel_catalog
@@ -269,21 +375,41 @@ async def lifespan(_app: FastAPI):
     await node_release_catalog.load_snapshot()
     node_release_task = asyncio.create_task(node_release_catalog.sync_loop(), name="node-release-sync")
 
-    # 注册内置提供商
-    ModelClientPool.register_provider("qwen", QwenProvider)
-    ModelClientPool.register_provider("xiaomi", XiaomiProvider)
-    ModelClientPool.register_provider("eaichat", EaiChatProvider)
-    ModelClientPool.register_provider("jiekou", JiekouProvider)
-    ModelClientPool.register_provider("puter", PuterProvider)
-    ModelClientPool.register_provider("gemini", GeminiProvider)
-    ModelClientPool.register_provider("tabbit", TabbitProvider)
-    ModelClientPool.register_provider("kimi-ai", KimiAiProvider)
+    # 移动端（控制 App）发行版本快照：与节点同构，先加载 DB 上次快照，再后台预同步
+    # GitHub mobile-releases/version.json；App「检查更新」据此判断是否需要升级。
+    import mobile_release_catalog
+    await mobile_release_catalog.load_snapshot()
+    mobile_release_task = asyncio.create_task(mobile_release_catalog.sync_loop(), name="mobile-release-sync")
+
+    # 外部榜单候选池：默认关闭的 opt-in 同步。循环内部先查开关，未配置市场管理或
+    # 未打开 leaderboard_sync_enabled 的部署只是空转复查配置，不抓取、不写库。
+    from monkeycode_compat.marketplace import leaderboard_sync
+    leaderboard_sync_task = asyncio.create_task(
+        leaderboard_sync.sync_loop(), name="leaderboard-sync"
+    )
+
+    # Tokenizer 词表版本检查：只发 HEAD 比对 ETag 并记录状态，绝不自动下载。
+    # 词表可达数十 MB，而估算函数在请求热路径上，下载必须由管理员手动触发。
+    import tokenizer_vocab_check
+    tokenizer_vocab_task = asyncio.create_task(
+        tokenizer_vocab_check.check_loop(), name="tokenizer-vocab-check"
+    )
+
+    # 启动时从 PG 预载所有内置 HF 词表到进程内存，避免首次估算时联网或读文件。
+    # 这是一个 await 调用，但只在启动时执行一次，词表数量有限（<20）。
+    import usage_utils
+    try:
+        # 一次性迁移：本地磁盘已有词表先导入 PG（幂等），再从 PG 预载。
+        await usage_utils.migrate_local_vocabs_to_pg()
+        await usage_utils.load_hf_tokenizers_from_pg()
+    except Exception as e:
+        logger.warning(f"[startup] 预载 HF 词表失败，估算将降级: {type(e).__name__}: {e}")
+
+    # 注册内置提供商：只保留走官方公开 API 的 Cloudflare / EdgeOne。
+    # copilot/codebuddy/atomcode/eaichat/qoder 已下架为「代码渠道」形态——
+    # 见下方 _DEPRECATED_BUILTIN_TYPES 迁移，spec 源码由使用者自行粘贴。
+    ModelClientPool.register_provider("cloudflare", CloudflareProvider)
     ModelClientPool.register_provider("edgeone-ai", EdgeOneAIProvider)
-    ModelClientPool.register_provider("mimocode-free", MimoCodeFreeProvider)
-    ModelClientPool.register_provider("copilot", CopilotProvider)
-    ModelClientPool.register_provider("codex", CodexProvider)
-    ModelClientPool.register_provider("atomcode", AtomcodeProvider)
-    ModelClientPool.register_provider("codebuddy", CodeBuddyProvider)
 
     provider_configs = await config.Config.get_providers()
 
@@ -312,25 +438,20 @@ async def lifespan(_app: FastAPI):
         except Exception as exc:
             logger.warning(f"渠道 {provider_name} 协议字段迁移写回失败: {exc}")
 
+    # 一次性迁移：CLI 逆向内置渠道（copilot/codebuddy/atomcode/eaichat/qoder）
+    # 已下架为「代码渠道」形态——产品只发框架能力，spec 源码由使用者自行粘贴与分发。
+    # 旧行的 builtin_type 改写成 "code"、code 留空：渠道进入代码渠道编辑器形态，
+    # 用户贴上 spec 后保存即恢复。code 为空时下面加载分支会跳过并记一条 error。
+    await _migrate_deprecated_builtin_channels(provider_configs)
+
     # 注册自定义渠道 / 基于内置模板创建的派生渠道（排除已内置的固定名称）
-    BUILTIN_PROVIDERS = {"qwen", "xiaomi", "eaichat", "jiekou", "puter", "gemini", "tabbit", "kimi-ai", "cloudflare", "edgeone-ai", "mimocode-free", "copilot", "codex", "atomcode", "codebuddy"}
+    BUILTIN_PROVIDERS = {"cloudflare", "edgeone-ai"}
     BUILTIN_PROVIDER_CLASSES = {
-        "qwen": QwenProvider,
-        "xiaomi": XiaomiProvider,
-        "eaichat": EaiChatProvider,
-        "jiekou": JiekouProvider,
-        "puter": PuterProvider,
-        "gemini": GeminiProvider,
-        "tabbit": TabbitProvider,
-        "kimi-ai": KimiAiProvider,
         "cloudflare": CloudflareProvider,
         "edgeone-ai": EdgeOneAIProvider,
-        "mimocode-free": MimoCodeFreeProvider,
-        "copilot": CopilotProvider,
-        "codex": CodexProvider,
-        "atomcode": AtomcodeProvider,
-        "codebuddy": CodeBuddyProvider,
     }
+    # builtin_type 已删除但旧行仍在的渠道只 warn 一次，按 builtin_type 记名去重
+    _warned_deprecated_builtin_types = set()
     for provider_name, provider_config in provider_configs.items():
         if provider_name in BUILTIN_PROVIDERS:
             continue
@@ -338,6 +459,28 @@ async def lifespan(_app: FastAPI):
         builtin_class = BUILTIN_PROVIDER_CLASSES.get(builtin_type)
         if builtin_class:
             ModelClientPool.register_provider(provider_name, builtin_class)
+            continue
+        # 代码渠道：贴的 Python 源码 exec 出 spec 类，包成 CustomProvider 子类适配器。
+        # 启动加载即跑，后续 CRUD 热更新走 admin._get_provider_class 同一 loader。
+        if builtin_type == "code" and provider_config.get("code"):
+            from providers.code_loader import load_code_provider_class, CodeChannelError
+            try:
+                code_cls = load_code_provider_class(provider_name, provider_config["code"])
+            except CodeChannelError as exc:
+                logger.error(f"代码渠道 {provider_name} 加载失败，跳过: {exc}")
+                continue
+            ModelClientPool.register_provider(provider_name, code_cls)
+            continue
+        # builtin_type 非空但对应类已删除（如用户尚未清理的 qwen/gemini 旧行）：
+        # 兜底走 CustomProvider，用 base_url/chat_protocols 继续服务，避免启动即崩。
+        if builtin_type:
+            if builtin_type not in _warned_deprecated_builtin_types:
+                _warned_deprecated_builtin_types.add(builtin_type)
+                logger.warning(
+                    f"渠道 {provider_name} 的 builtin_type={builtin_type!r} 已下线，"
+                    f"回退为通用自定义渠道；请在管理端删除或重新保存该行。"
+                )
+            ModelClientPool.register_provider(provider_name, CustomProvider)
             continue
         if provider_config.get("type") == "custom" or provider_config.get("custom_channel"):
             ModelClientPool.register_provider(provider_name, CustomProvider)
@@ -365,11 +508,20 @@ async def lifespan(_app: FastAPI):
         agent_cfg = AgentConfig()
     AgentTaskRunner.start(config=agent_cfg)
 
+    # GA chapter6.1/6.3 后台 worker：reflect 脚本热重载 + 自主 TODO 闲置触发。
+    # 每个 enabled Agent 一个 ReflectWorker（无脚本即空转），autonomous_enabled 的
+    # Agent 额外挂一个 AutonomousWorker。扫描周期 60s，dispatch 走新建 GenericAgent。
+    try:
+        from agent.background_workers import AgentBackgroundOrchestrator
+        await AgentBackgroundOrchestrator.start(poll_interval=60.0)
+    except Exception:
+        logger.exception("[agent-bg] orchestrator start failed; reflect/autonomous unavailable")
+
     # 启动 device_code 授权中央扫描器
-    from admin import start_auth_scanner, stop_auth_scanner, start_atomcode_daily_refresh, stop_atomcode_daily_refresh
+    from admin import start_auth_scanner, stop_auth_scanner, start_daily_auth_refresh, stop_daily_auth_refresh
     await start_auth_scanner()
-    # 启动 atomcode 每日 10:00 token 定时刷新
-    await start_atomcode_daily_refresh()
+    # 启动每日 10:00 授权定时刷新（SCHEDULED_REFRESH=True 的渠道，如 atomcode / 声明了 refresh_auth 的代码渠道）
+    await start_daily_auth_refresh()
 
     # MCP Runtime 已合并进主程序：进程内恢复活动插件（builtin 常驻 + custom 热加载），
     # 注册进 registry 内存单例。不再拉起独立子进程/回环。失败不阻断主服务启动。
@@ -439,8 +591,85 @@ async def lifespan(_app: FastAPI):
         _reconcile_group_node_bindings(), name="node-binding-reconciler"
     )
 
+    # Agent 附件生命周期：active 过期 → expired（留续期窗口，不删文件）；
+    # expired 超过宽限期 → purged + 删 object_store 物理文件（workspace_ref 不删，
+    # 那是 agent 自己的工作区文件）。幂等，见 attachment_store.sweep_expired。
+    attachment_sweeper: asyncio.Task | None = None
+
+    async def _sweep_attachments() -> None:
+        interval = max(300, int(os.environ.get("ATTACHMENT_SWEEP_INTERVAL", "3600")))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                import attachment_store
+                await attachment_store.sweep_expired()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[attachment-sweeper] cycle failed: {}", exc)
+
+    attachment_sweeper = asyncio.create_task(_sweep_attachments(), name="attachment-sweeper")
+
+    orphan_reservation_reaper: asyncio.Task | None = None
+
+    async def _reap_orphan_reservations_loop() -> None:
+        interval = max(60, int(os.environ.get("ORPHAN_RESERVATION_REAP_INTERVAL", "60")))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await LimitManager.reap_orphan_reservations()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[limit-reservation] orphan reap cycle failed: {}", exc)
+
+    orphan_reservation_reaper = asyncio.create_task(
+        _reap_orphan_reservations_loop(), name="orphan-reservation-reaper",
+    )
+
+    loop_lag_probe: asyncio.Task | None = None
+
+    async def _loop_lag_probe() -> None:
+        # 事件循环阻塞探针：单进程单事件循环下，任何同步阻塞（同步 IO、CPU 密集、
+        # 大 json.dumps、time.sleep）会拖住整个循环，毫秒级接口偶发超时就是签名
+        # （[req] 平时 7ms 偶尔几百 ms）。每秒心跳一次，实际唤醒晚于预期即说明循环
+        # 被占。阈值 LOOP_LAG_THRESHOLD_MS（默认 200ms）。
+        threshold_ms = max(50, int(os.environ.get("LOOP_LAG_THRESHOLD_MS", "200")))
+        while True:
+            t = time.perf_counter()
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise
+            lag_ms = (time.perf_counter() - t - 1.0) * 1000
+            if lag_ms > threshold_ms:
+                logger.warning(
+                    "[loop-lag] event loop blocked {:.0f}ms (threshold {}ms)",
+                    lag_ms, threshold_ms,
+                )
+
+    loop_lag_probe = asyncio.create_task(_loop_lag_probe(), name="loop-lag-probe")
+
     yield
 
+    if orphan_reservation_reaper:
+        orphan_reservation_reaper.cancel()
+        try:
+            await orphan_reservation_reaper
+        except asyncio.CancelledError:
+            pass
+    if loop_lag_probe:
+        loop_lag_probe.cancel()
+        try:
+            await loop_lag_probe
+        except asyncio.CancelledError:
+            pass
+    if attachment_sweeper:
+        attachment_sweeper.cancel()
+        try:
+            await attachment_sweeper
+        except asyncio.CancelledError:
+            pass
     if channel_catalog_task:
         channel_catalog_task.cancel()
         try:
@@ -451,6 +680,24 @@ async def lifespan(_app: FastAPI):
         node_release_task.cancel()
         try:
             await node_release_task
+        except asyncio.CancelledError:
+            pass
+    if mobile_release_task:
+        mobile_release_task.cancel()
+        try:
+            await mobile_release_task
+        except asyncio.CancelledError:
+            pass
+    if leaderboard_sync_task:
+        leaderboard_sync_task.cancel()
+        try:
+            await leaderboard_sync_task
+        except asyncio.CancelledError:
+            pass
+    if tokenizer_vocab_task:
+        tokenizer_vocab_task.cancel()
+        try:
+            await tokenizer_vocab_task
         except asyncio.CancelledError:
             pass
     if node_binding_reconciler:
@@ -478,8 +725,13 @@ async def lifespan(_app: FastAPI):
     import runtime_sync
     await _shutdown_step("runtime_sync", runtime_sync.stop())
     await _shutdown_step("auth_scanner", stop_auth_scanner())
-    await _shutdown_step("atomcode_daily_refresh", stop_atomcode_daily_refresh())
+    await _shutdown_step("daily_auth_refresh", stop_daily_auth_refresh())
     await _shutdown_step("agent_task_runner", AgentTaskRunner.stop())
+    try:
+        from agent.background_workers import AgentBackgroundOrchestrator
+        await _shutdown_step("agent_bg_orchestrator", AgentBackgroundOrchestrator.stop())
+    except Exception:
+        logger.exception("[agent-bg] orchestrator stop failed")
     await _shutdown_step("model_client_pool", ModelClientPool.stop())
     await _shutdown_step("request_log_writer", request_log_writer.stop(), timeout=10.0)
     try:
@@ -500,6 +752,11 @@ async def lifespan(_app: FastAPI):
         await _shutdown_step("monkeycode_compat", monkeycode_compat.close())
     except Exception:
         logger.exception("[monkeycode-compat] shutdown failed")
+    try:
+        from monkeycode_compat import notify_core
+        await _shutdown_step("notify_worker", notify_core.stop())
+    except Exception:
+        logger.exception("[notify] outbox worker shutdown failed")
     await _shutdown_step("postgres", PostgresClient.close())
     from rd import JdbcClient as _JdbcClient
     await _shutdown_step("redis_pool", _JdbcClient.close(), timeout=5.0)
@@ -515,14 +772,31 @@ app = FastAPI(
 @app.middleware("http")
 async def _capture_user_session_cookie(request, call_next):
     """把当前请求的 C 端 session cookie 存入 contextvar，供 admin._require_admin
-    做「C 端 session + role==admin」主鉴权（141 处调用点无需改签名）。"""
+    做「C 端 session + role==admin」主鉴权（141 处调用点无需改签名）。
+
+    同时记录每个请求的总耗时（method path status dur_ms），用于排查
+    「大量接口都 300+ms」这类公共慢点：admin 与 C 端接口都不进 request_logs
+    （那套只覆盖模型请求），这里补一条 loguru 行，控制台直接可见分布。
+    """
+    import time as _time
+    _start = _time.perf_counter()
     try:
         from admin import set_current_user_cookie
         from monkeycode_compat.session import USER_SESSION_COOKIE
         set_current_user_cookie(request.cookies.get(USER_SESSION_COOKIE))
     except Exception:
         pass
-    return await call_next(request)
+    response = await call_next(request)
+    _dur_ms = (_time.perf_counter() - _start) * 1000
+    try:
+        from loguru import logger
+        logger.info(
+            "[req] {} {} {} {:.0f}ms",
+            request.method, request.url.path, response.status_code, _dur_ms,
+        )
+    except Exception:
+        pass
+    return response
 
 
 # CORS：/api/v1/users/* 等 C 端接口挂在主 app 上。原生客户端不受 CORS 限制，
@@ -552,6 +826,15 @@ app.include_router(admin_router)
 @app.get("/", include_in_schema=False)
 async def home():
     return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
+
+
+# FastAPI's APIRoute, unlike Starlette's Route, does not auto-add HEAD to a
+# GET route — so a HEAD probe (health check / browser preconnect / port probe)
+# on "/" returned 405 and littered the logs. Answer HEAD explicitly: no body,
+# same headers a GET would send.
+@app.head("/", include_in_schema=False)
+async def home_head() -> None:
+    return None
 
 
 @app.get("/_debug/tasks", include_in_schema=False)
@@ -705,10 +988,11 @@ async def _recheck_api_key_state(api_key: str | None, is_test: bool = False) -> 
     blocked（内存 pubsub 实时）与 disabled/expires_at（入口快照）。usage_limit 属 DB
     聚合型，仅入口检查，不在每个 attempt 重查。
 
-    ``is_test``：管理端测试/探测链路的鉴权边界是 admin session（入口 _require_admin
-    已校验），传入的 api_key 是 admin-test 这类占位值、本就不在 api_keys 表里。
-    再走一遍面向外部调用方的 Key 校验属于口径错配，会在选账号前直接 401
-    「Invalid API key.」且早于日志写入 —— 与「测试只跳过筛选层」一致，这里直接放行。
+    ``is_test``：管理端测试/探测链路（手动测试 is_test、定时检测 is_probe）的鉴权边界是
+    admin session（入口 _require_admin 已校验），传入的 api_key 是 admin-test / admin-check
+    这类占位值、本就不在 api_keys 表里。再走一遍面向外部调用方的 Key 校验属于口径错配，
+    会在选账号前直接 401「Invalid API key.」且早于日志写入 —— 与「测试只跳过筛选层」一致，
+    这里直接放行；两者的差异只在失败后是否记健康度/冻结。
     """
     if is_test:
         return None
@@ -849,68 +1133,39 @@ async def openai_validation_exception_handler(_request: Request, exc: RequestVal
     )
 
 
-def _chat_context_parts(body: dict) -> list[tuple[str, object]]:
-    return [
-        ("system", body.get("system")),
-        ("messages", body.get("messages")),
-        ("tools", body.get("tools")),
-        ("functions", body.get("functions")),
-        ("tool_choice", body.get("tool_choice")),
-        ("function_call", body.get("function_call")),
-        ("response_format", body.get("response_format")),
-        ("prediction", body.get("prediction")),
-    ]
+# 各协议的输入字段口径统一收敛到 usage_utils.request_input_parts：
+# 上下文超限拦截与渠道 token 预占必须用同一份字段与同一个模型感知估算器，
+# 否则两处对同一请求算出的输入量不一致（历史上预占丢了模型名，拿不到模型级 tokenizer 规则）。
+def _context_parts(body: dict, endpoint: str = "chat") -> list[tuple[str, object]]:
+    return request_input_parts(body, endpoint)
 
 
-def _responses_context_parts(body: dict) -> list[tuple[str, object]]:
-    return [
-        ("instructions", body.get("instructions")),
-        ("input", body.get("input")),
-        ("tools", body.get("tools")),
-        ("tool_choice", body.get("tool_choice")),
-        ("text", body.get("text")),
-        ("response_format", body.get("response_format")),
-    ]
+def _build_reservation_body(messages: list | None, kwargs: dict) -> dict:
+    """构造 token 预占估算用的请求体。
+
+    anthropic 客户端路径下 system 会被 anthropic_to_openai_messages 展开成 messages[0]，
+    而 _build_protocol_kwargs(source_protocol="anthropic") 又把原始 system 放进 kwargs。
+    两处都收会把 system 算两遍——长系统提示下预占虚高约一倍。messages 里已有 system
+    时就不再从 kwargs 叠加。
+    """
+    body: dict = {"messages": messages}
+    messages_have_system = any(
+        isinstance(message, dict) and message.get("role") == "system"
+        for message in (messages or [])
+    )
+    for key in ("system", "tools"):
+        if kwargs.get(key) is None:
+            continue
+        if key == "system" and messages_have_system:
+            continue
+        body[key] = kwargs[key]
+    return body
 
 
-def _anthropic_context_parts(body: dict) -> list[tuple[str, object]]:
-    return [
-        ("system", body.get("system")),
-        ("messages", body.get("messages")),
-        ("tools", body.get("tools")),
-        ("tool_choice", body.get("tool_choice")),
-        ("thinking", body.get("thinking")),
-        ("metadata", body.get("metadata")),
-        ("stop_sequences", body.get("stop_sequences")),
-    ]
-
-
-def _upstream_context_parts(body: dict) -> list[tuple[str, object]]:
-    return [
-        ("system", body.get("system")),
-        ("messages", body.get("messages")),
-        ("input", body.get("input")),
-        ("instructions", body.get("instructions")),
-        ("tools", body.get("tools")),
-        ("functions", body.get("functions")),
-        ("tool_choice", body.get("tool_choice")),
-        ("function_call", body.get("function_call")),
-        ("thinking", body.get("thinking")),
-        ("text", body.get("text")),
-        ("response_format", body.get("response_format")),
-        ("prediction", body.get("prediction")),
-    ]
-
-
-def _requested_output_tokens(body: dict, model_info: dict) -> int:
-    for key in ("max_tokens", "max_completion_tokens"):
-        value = body.get(key)
-        if value is not None:
-            try:
-                return max(0, int(value))
-            except (TypeError, ValueError):
-                return 0
-    return 0
+def _requested_output_tokens(body: dict, model_info: dict | None = None) -> int:
+    # model_info 入参保留以兼容旧调用；实际只读 body（见 usage_utils._requested_output_tokens）。
+    from usage_utils import _requested_output_tokens as _impl
+    return _impl(body)
 
 
 async def _maybe_await(value):
@@ -933,29 +1188,25 @@ def validate_upstream_context_budget(model: str, payload: dict, model_info: dict
 
 
 def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict, endpoint: str = "chat") -> None:
+
     try:
         context_limit = int(model_info.get("max_context_tokens") or 0)
     except (TypeError, ValueError):
         context_limit = 0
     if context_limit <= 0:
         return
+    if not config.Config.context_token_detection_enabled():
+        return
 
-    if endpoint == "responses":
-        parts = _responses_context_parts(body)
-    elif endpoint == "anthropic":
-        parts = _anthropic_context_parts(body)
-    elif endpoint == "upstream":
-        parts = _upstream_context_parts(body)
-    else:
-        parts = _chat_context_parts(body)
-
-    part_tokens = {name: estimate_request_part_tokens(model, value) for name, value in parts if value is not None}
-    input_tokens = sum(part_tokens.values())
-    output_tokens = _requested_output_tokens(body, model_info)
-    total_tokens = input_tokens + output_tokens
+    # 复用公共计算层（estimate_request_tokens），入口校验用 total_tokens 跟窗口比。
+    tokens = estimate_request_tokens(model, body, endpoint)
+    total_tokens = tokens["total_tokens"]
     if total_tokens <= context_limit:
         return
 
+    part_tokens = tokens["part_tokens"]
+    input_tokens = tokens["input_tokens"]
+    output_tokens = tokens["output_tokens"]
     largest_parts = ", ".join(
         name for name, _ in sorted(part_tokens.items(), key=lambda item: item[1], reverse=True)[:3]
     ) or "request"
@@ -1000,12 +1251,16 @@ async def _finalize_request_success_stats(
         usage.get("total_tokens", 0),
     )
     routed_model = _last_route_field(last_route_info, "routed_model", requested_model)
-    await ModelClientPool.record_token_usage(
-        routed_model,
-        _last_route_field(last_route_info, "provider"),
-        _last_route_field(last_route_info, "account"),
-        usage.get("total_tokens", 0),
-    )
+    # 新候选 reservation 已在 _chat_with_retry_for_model 成功/已服务收口处用真实 usage
+    # reconcile；这里保留 API Key 计量与业务统计，但不能再把渠道 token 二次 INCR。
+    # 未迁移的兼容调用没有该标记，仍走旧响应后写路径。
+    if not (last_route_info or {}).get("channel_usage_reconciled"):
+        await ModelClientPool.record_token_usage(
+            routed_model,
+            _last_route_field(last_route_info, "provider"),
+            _last_route_field(last_route_info, "account"),
+            usage.get("total_tokens", 0),
+        )
     _add_recent_log(
         api_key, requested_model, endpoint, "ok",
         usage.get("prompt_tokens", 0),
@@ -1416,9 +1671,35 @@ async def _enforce_api_key_usage_limit(apikey: dict, *, include_children: bool, 
         return
     totals = await PostgresClient.api_key_usage_totals(int(apikey["id"]), include_children)
     if max_requests and totals["requests"] >= max_requests:
+        _notify_usage_threshold(apikey, "requests", totals["requests"], max_requests)
         raise HTTPException(status_code=403, detail=f"{label} 请求额度已用尽")
     if max_total_tokens and totals["total_tokens"] >= max_total_tokens:
+        _notify_usage_threshold(apikey, "total_tokens", totals["total_tokens"], max_total_tokens)
         raise HTTPException(status_code=403, detail=f"{label} Token 额度已用尽")
+
+
+def _notify_usage_threshold(apikey: dict, dimension: str, used: int, limit: int) -> None:
+    """密钥用量达阈值 → 通知（best-effort）。dedupe 1h，避免额度打满后每次请求刷屏。"""
+    try:
+        from monkeycode_compat.notify_core import emit_notification_background
+        key_id = str(apikey.get("id"))
+        emit_notification_background(
+            "api_key.usage_threshold",
+            params={
+                "api_key_id": key_id,
+                "name": apikey.get("name") or "",
+                "dimension": dimension,
+                "used": used,
+                "limit": limit,
+            },
+            owner_type="platform",
+            severity="warn",
+            message=f"密钥 {apikey.get('name') or key_id} 的 {dimension} 用量已达上限（{used}/{limit}）",
+            dedupe_key=f"api_key.usage_threshold:{key_id}:{dimension}",
+            dedupe_window_seconds=3600,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("[notify] usage threshold emit skipped")
 
 
 async def _enforce_parent_constraints(apikey: dict) -> None:
@@ -1434,7 +1715,7 @@ async def _enforce_parent_constraints(apikey: dict) -> None:
     parent_id = apikey.get("parent_id")
     if not parent_id or apikey.get("scope") in ("editor", "task"):
         return
-    parent = await PostgresClient.get_api_key_by_id(int(parent_id))
+    parent = await config.Config.get_api_key_by_id(int(parent_id))
     if not parent:
         return
     if parent.get("disabled"):
@@ -1479,7 +1760,7 @@ async def _validate_editor_request_context(api_key: str | None, headers, body: d
     await _enforce_api_key_usage_limit(apikey, include_children=False, label="Editor API Key")
     parent_id = apikey.get("parent_id")
     if parent_id:
-        parent = await PostgresClient.get_api_key_by_id(int(parent_id))
+        parent = await config.Config.get_api_key_by_id(int(parent_id))
         if not parent or parent.get("disabled"):
             raise HTTPException(status_code=403, detail="Editor 父 API Key 不可用")
         if parent.get("expires_at") and float(parent["expires_at"]) <= time.time():
@@ -1614,7 +1895,7 @@ async def _validate_task_request_context(api_key: str | None, headers, body: dic
     await _enforce_api_key_usage_limit(apikey, include_children=False, label="Task API Key")
     parent_id = apikey.get("parent_id")
     if parent_id:
-        parent = await PostgresClient.get_api_key_by_id(int(parent_id))
+        parent = await config.Config.get_api_key_by_id(int(parent_id))
         if not parent or parent.get("disabled"):
             raise HTTPException(status_code=403, detail="Task 父 API Key 不可用")
         if parent.get("expires_at") and float(parent["expires_at"]) <= time.time():
@@ -1743,6 +2024,7 @@ def _build_channel_attempt_log(
         "status": status,
         "stream": stream,
         "duration_ms": duration_ms,
+        "estimated_prompt_tokens": int(route_info.get("estimated_prompt_tokens") or 0),
         "first_token_ms": route_info.get("ttft_ms"),
         "request_body": request_body,
         "router_request_body": route_info.get("router_request_body"),
@@ -1802,19 +2084,20 @@ async def _ensure_route_log_id(route_info: dict) -> int | None:
 async def _acquire_client_with_routing_timing(
     *, model, tried_accounts, messages, route, api_key, session_id,
     request_protocol, provider_whitelist, provider_blacklist,
-    account_whitelist, is_test, catalog_snapshot,
+    account_whitelist, is_test, is_probe: bool = False, catalog_snapshot,
+    token_estimate: int = 0, input_token_estimate: int = 0,
 ) -> tuple:
     routing_timing: dict = {}
     route_started = time.monotonic()
     timing_token = begin_routing_timing(routing_timing)
-    redis_token = begin_routing_redis_scope(routing_timing)
+    redis_token = begin_routing_redis_scope(routing_timing, token_estimate=token_estimate)
     try:
         result = await ModelClientPool.acquire_client_with_provider(
             model, tried_accounts, messages, route, api_key,
             session_id=session_id, request_protocol=request_protocol,
             provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
-            account_whitelist=account_whitelist, is_test=is_test,
-            snapshot=catalog_snapshot,
+            account_whitelist=account_whitelist, is_test=is_test, is_probe=is_probe,
+            snapshot=catalog_snapshot, input_token_estimate=input_token_estimate,
         )
         routing_timing["route_duration_ms"] = max(0, int((time.monotonic() - route_started) * 1000))
         redis_state = routing_redis_state()
@@ -1826,6 +2109,22 @@ async def _acquire_client_with_routing_timing(
     finally:
         end_routing_redis_scope(redis_token)
         end_routing_timing(timing_token)
+
+
+def _enqueue_started_log(
+    *, request_id: str, route_info: dict, pending_log: dict,
+) -> None:
+    """入队 started 事件。route_info["_is_save_log"]=False 时直接跳过——定时检测
+    关闭保留日志后成功失败都不写，started 不入队就不会留下永久 requesting 行。
+    """
+    if not route_info.get("_is_save_log", True):
+        return
+    request_log_writer.enqueue_started(
+        request_id=request_id,
+        attempt_key=pending_log["attempt_key"],
+        attempt_no=pending_log["attempt_no"],
+        payload=pending_log,
+    )
 
 
 async def _finalize_channel_attempt_log(
@@ -1848,6 +2147,10 @@ async def _finalize_channel_attempt_log(
     client_request_path: str | None = None,
     client_request_body: dict | None = None,
 ) -> None:
+    # 私有写入控制绝不能进入 route 诊断/admin 响应。
+    # 定时检测关闭保留日志：is_save_log=False 时 started 都没写，finalized 也不写。
+    if not route_info.get("_is_save_log", True):
+        return
     if not request_id or not route_info.get("provider"):
         return
     log_data = _build_channel_attempt_log(
@@ -1904,6 +2207,7 @@ async def _finalize_failed_attempt(
     client_request_body: dict | None,
     attempt_start: float,
     attempt_stream_summary: dict | None = None,
+    response_body: dict | None = None,
     status: str = "error",
 ) -> dict:
     """统一完成一次失败/取消 attempt 的路由信息与渠道日志。"""
@@ -1936,11 +2240,15 @@ async def _finalize_failed_attempt(
         attempt_start=attempt_start,
         success=False,
         status=status,
-        # 失败 attempt 不保存合成/占位的响应体：错误与状态已由 error/status 字段表达，
-        # 保存 partial summary 合成的 chat completion 会污染日志（模型名泄漏内部 scheme）。
-        response_body=None,
+        # 普通失败不保存合成/占位的响应体；客户端取消时保留已经实际下发的部分流，
+        # 让 finalized payload 能覆盖 started 事件，详情页可看到断开前的真实内容。
+        response_body=response_body,
         error=error_text,
-        usage=_usage(usage_body, {"messages": messages}, estimate=False) if usage_body else None,
+        usage=_usage(
+            usage_body,
+            {"messages": messages, "tools": route_info.get("tools")},
+            estimate=(status == "cancelled"),
+        ) if usage_body else None,
     )
     return dict(route_info)
 
@@ -1983,15 +2291,15 @@ def _is_transient_request_exception(error: Exception) -> bool:
     return isinstance(error, (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ConnectionError))
 
 
-def _inner_retry_limit(provider_name: str | None, *, is_test: bool = False) -> int:
+def _inner_retry_limit(provider_name: str | None, *, is_test: bool = False, is_probe: bool = False) -> int:
     """单个候选上最多发几次上游请求（同账号原地重发，不重新选路）。
 
     管理端 ``retry_count`` 是「首次之外的额外重试次数」：配 1 → 首次失败后同账号再发
     1 次（本候选最多 2 次）；配 4 → 最多 5 次。内层次数**不消耗也不受外层全局预算
     截断**：本候选的这些请求全部失败后，才交 ``retry.max_retries`` 的外层选路换候选。
-    测试模式不放大上游请求。
+    测试/探测模式不放大上游请求（探测只发一次，避免对已知异常账号反复打）。
     """
-    if is_test or not provider_name:
+    if is_test or is_probe or not provider_name:
         return 1
     try:
         return max(1, config.Config.get_provider_retry_count(provider_name) + 1)
@@ -2069,6 +2377,7 @@ async def _handle_attempt_failure(
     client,
     session_id: str | None,
     is_test: bool,
+    is_probe: bool = False,
     tried_accounts: list[tuple[str, str]],
     inner_retry_pending: bool = False,
     finalize_log: bool = True,
@@ -2080,6 +2389,15 @@ async def _handle_attempt_failure(
     而跳过候选级收尾：不追加 ``tried_accounts``、不做冻结/cooldown。否则内层重试会把
     自己用的账号排除掉，导致内层耗尽后外层反而选不到它，也会让一次瞬时 429 被当成多次
     独立失败去冻结账号。
+
+    失败收口口径随请求模式分流：
+    - ``is_test``（手动测试）：不记健康度、不冻结——测试只验证连通性，不改账号态。
+    - ``is_probe``（定时检测）：与正常请求完全一致地记健康度 + 冻结，不再有独立开关。
+    - 默认（正常请求）：完整健康度 + 冻结。
+
+    「失败刷新冻结周期」不再是请求级开关：已冻结对象是否按新周期重设 TTL，由失败对象
+    所属渠道的 ``freeze_policy.refresh_freeze_on_failure`` 在 ProviderPool 冻结写入点判定，
+    对正常请求、定时检测、响应头规则一视同仁。
     """
     error_text = _error_message_from_detail(error.detail) if isinstance(error, HTTPException) else str(error)
     retryable_status = (
@@ -2087,9 +2405,12 @@ async def _handle_attempt_failure(
         or error.status_code == 429
         or error.status_code >= 500
     )
+    # 是否执行健康度/冻结收口：手动测试永不执行；定时检测与正常请求一致执行。
+    # 「已冻结是否刷新 TTL」下沉到渠道配置判定，不在此按请求模式分流。
+    apply_failure_handling = not is_test
 
     if provider_name:
-        if not is_test:
+        if apply_failure_handling:
             ModelClientPool.record_channel_failure(provider_name, username, error_text)
             if retryable_status:
                 ModelClientPool.record_account_failure(
@@ -2121,7 +2442,7 @@ async def _handle_attempt_failure(
             route_info["error"] = error_text
             if isinstance(error, HTTPException):
                 route_info["upstream_status"] = str(error.status_code)
-        if client is not None and not is_test and not inner_retry_pending:
+        if client is not None and apply_failure_handling and not inner_retry_pending:
             tried_accounts.append((provider_name, username))
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
@@ -2627,7 +2948,9 @@ def _append_limited_router_response(route_info: dict, body) -> None:
 
 
 
-set_tokenizer_rules_getter(config.Config.get_tokenizer_rules)
+# tokenizer 规则由 usage_utils 内置模型族策略维护，不从用户主配置读取。
+# set_tokenizer_rules_getter 仍保留给兼容测试/内部校准，不在生产启动时安装配置 getter。
+
 
 
 def _normalize_usage(usage: dict | None) -> dict:
@@ -2638,11 +2961,11 @@ def _usage_value(usage: dict, *keys: str) -> int:
     return usage_value(usage, *keys)
 
 
-def _usage(result: dict, request_body: dict | None = None, estimate: bool = True) -> dict:
+def _usage(result: dict, request_body: dict | None = None, estimate: bool = True, model: str = "") -> dict:
     usage = result.get("usage") or {}
     normalized = normalize_usage(usage)
     if normalized["prompt_tokens"] + normalized["completion_tokens"] + normalized["cached_tokens"] + normalized["cache_creation_tokens"] + normalized["reasoning_tokens"] <= 0 and estimate and request_body is not None:
-        return estimate_usage(request_body, result)
+        return estimate_usage(request_body, result, model=model)
     return normalized
 
 
@@ -3056,9 +3379,16 @@ async def _collect_non_stream_result(stream_gen):
 
 @app.get("/v1/models")
 @app.get("/models")
-async def list_models():
-    """获取模型列表 —— 直接返回内存里聚合好的 _models，id 即 provider_models.model_id。"""
-    return await ModelClientPool.get_models_response()
+async def list_models(request: Request, authorization: Optional[str] = Header(None)):
+    """获取模型列表 —— 返回内存里聚合好的 _models 中该 Key 有权调用的部分。
+
+    鉴权与 /v1/chat/completions、/v1/messages 同源：_extract_api_key 校验 Key
+    （api_keys 启用时缺失/无效 401、禁用/过期 403）。目录再按这把 Key 的白/黑
+    名单裁剪，列出来的每一个 id 都是它当下真能调通的模型，客户端不会先看到再
+    被 403。
+    """
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
+    return await ModelClientPool.get_models_response(api_key=api_key)
 
 
 # "关闭思考"的等价 effort 取值（跨协议均视为 disabled）
@@ -3340,6 +3670,8 @@ async def dispatch_entry(
     provider_blacklist: set[str] | None = None,
     account_whitelist: set[str] | None = None,
     is_test: bool = False,
+    is_probe: bool = False,
+    is_save_log: bool = True,
     request_protocol: str = "openai",
     chat_method: str = "chat",
     operation: str | None = None,
@@ -3418,6 +3750,8 @@ async def dispatch_entry(
             provider_blacklist=provider_blacklist,
             account_whitelist=account_whitelist,
             is_test=is_test,
+            is_probe=is_probe,
+            is_save_log=is_save_log,
         )
         return {"kind": kind, "result": result, "model": model, "start_time": start_time}
 
@@ -3441,6 +3775,8 @@ async def dispatch_entry(
             provider_blacklist=provider_blacklist,
             account_whitelist=account_whitelist,
             is_test=is_test,
+            is_probe=is_probe,
+            is_save_log=is_save_log,
         )
         return {"kind": "tts_generation", "result": result, "model": model, "start_time": start_time}
 
@@ -3500,6 +3836,8 @@ async def dispatch_entry(
     full_kwargs["provider_blacklist"] = provider_blacklist
     full_kwargs["account_whitelist"] = account_whitelist
     full_kwargs["is_test"] = is_test
+    full_kwargs["is_probe"] = is_probe
+    full_kwargs["is_save_log"] = is_save_log
     # 测试注入 client_preset / _endpoint_config 等
     for k, v in extra_kwargs.items():
         full_kwargs[k] = v
@@ -3522,6 +3860,7 @@ async def dispatch_entry(
         request_headers=request_headers,
         client_request_path=endpoint,
         is_test=is_test,
+        is_probe=is_probe,
         base_kwargs=full_kwargs,
     )
     generator = _run_request_orchestrator(context)
@@ -3961,6 +4300,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     provider_blacklist = kwargs.pop("provider_blacklist", None) or set()
     account_whitelist = kwargs.pop("account_whitelist", None)
     is_test = bool(kwargs.pop("is_test", False))
+    is_probe = bool(kwargs.pop("is_probe", False))
+    # 定时检测保留日志开关：is_save_log 由 admin.py 按「is_probe 时取配置开关、
+    # 手动测试/正常请求恒 True」算好透传；此处只读不判 is_probe，False 时两条闸口都不写。
+    is_save_log = bool(kwargs.pop("is_save_log", True))
     stable_response_model = kwargs.pop("_stable_response_model", None)
     response_model_source = kwargs.pop("_response_model_source", None)
     group_request_identity = kwargs.pop("_group_request_identity", None)
@@ -3987,7 +4330,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     #   渠道 provider.retry_count → 每个候选首次失败后，同账号原地重发几次。
     # 只有内层全部失败才进入下一次外层选路，绝不能用全局预算提前截断渠道内层次数。
     max_retries = max(0, config.Config.get_global_retry_count())
-    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
+    total_attempts = 1 if (is_test or is_probe) else max_retries + 1  # 测试/探测模式不重试
     tried_accounts = []
     last_error = None
     request_id = kwargs.get("request_id")
@@ -4021,6 +4364,24 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     channel_attempts: list[dict] = []  # 当前候选内部的实际上游请求明细
     candidate_attempt_key = ""          # 当前候选唯一主日志键；内层重试复用
     candidate_started_at = 0.0          # 主日志起点（首次渠道请求开始）
+    # 渠道账号 token 预占估算：输入 prompt + 有界预期输出。只算一次，内层重试/换候选复用，
+    # 避免每个候选按不同默认值重复估算，也避免直接按超大的 max_tokens 虚占额度。
+    reservation_body = _build_reservation_body(messages, kwargs)
+    # 复用公共计算层：input_tokens 用于选路过滤（候选按 max_context_tokens 跳过），
+    # total_tokens 用于 token 预占估算口径。只算一次，内层重试/换候选复用。
+    _reservation_token_est = estimate_request_tokens(model, reservation_body)
+    estimated_prompt_tokens = int(_reservation_token_est["input_tokens"] or 0)
+    try:
+        explicit_output_tokens = int(
+            kwargs.get("max_completion_tokens", kwargs.get("max_tokens")) or 0
+        )
+    except (TypeError, ValueError):
+        explicit_output_tokens = 0
+    output_cap = 1024
+    expected_output_tokens = max(128, min(output_cap, max(1, estimated_prompt_tokens // 4)))
+    if explicit_output_tokens > 0:
+        expected_output_tokens = min(expected_output_tokens, explicit_output_tokens)
+    token_reservation_estimate = estimated_prompt_tokens + expected_output_tokens
     # 候选级快照：内层同账号重试复用，换候选时重算（见下方 reuse_candidate 分支）。
     candidate_identity = None        # (ModelIdentity, is_group_request)
     candidate_model_defaults = None  # 该候选 public_model_id 的模型默认参数
@@ -4032,16 +4393,18 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
         if not reuse_candidate:
             provider_name = None
             username = None
-        route_info = {}
+        route_info = {"estimated_prompt_tokens": estimated_prompt_tokens}
         attempt_start = time.time()
         attempt_logged = False
         attempt_stream_summary = None
+        accumulated_usage = {}
+        attempt_kwargs: dict = {}
         # 供日志/诊断使用的兼容量：外层候选序号（旧 retry 字段语义不变）。
         retry_count = outer_index
         # 出站代理决策由 ProxyManager 在真正发请求处写入；每个 attempt 起点清空，
         # 避免上一 attempt 的残留被当成本次的实际代理。
         reset_outbound_proxy()
-        key_error = await _recheck_api_key_state(api_key, is_test=is_test)
+        key_error = await _recheck_api_key_state(api_key, is_test=(is_test or is_probe))
         if key_error is not None:
             raise _attach_last_route(key_error, last_route_info)
         try:
@@ -4062,7 +4425,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     provider_blacklist=provider_blacklist,
                     account_whitelist=account_whitelist,
                     is_test=is_test,
+                    is_probe=is_probe,
                     catalog_snapshot=catalog_snapshot,
+                    token_estimate=token_reservation_estimate,
+                    input_token_estimate=estimated_prompt_tokens,
                 )
                 username = getattr(client, 'username', None)
                 candidate_reservation = CandidateReservation(
@@ -4072,7 +4438,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 )
                 # 新候选：按渠道 retry_count 决定这一候选上最多发几次请求，并丢弃上一个
                 # 候选的身份/默认参数快照（不同候选的 routed_model 与元数据可能不同）。
-                inner_limit = _inner_retry_limit(provider_name, is_test=is_test)
+                inner_limit = _inner_retry_limit(provider_name, is_test=is_test, is_probe=is_probe)
                 inner_index = 0
                 channel_attempts = []
                 candidate_attempt_key = uuid.uuid4().hex
@@ -4087,11 +4453,16 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             reuse_candidate = False
             route_info = dict(getattr(account_client, "last_route_info", {}) or {})
             route_info.update(routing_timing)
+            # 上一行从 account_client.last_route_info 重建 route_info，会丢掉循环外算好的
+            # estimated_prompt_tokens（last_route_info / routing_timing 都不含它），这里补回；
+            # 否则 request_logs.estimated_prompt_tokens 恒为 0，前端「预测入」永不显示。
+            route_info["estimated_prompt_tokens"] = estimated_prompt_tokens
             route_info.setdefault("provider", provider_name)
             route_info.setdefault("account", username)
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
             route_info.setdefault("catalog_generation", catalog_snapshot.generation)
+            route_info["_is_save_log"] = is_save_log
             route_info["client_type"] = client_type
             route_info["session_id"] = session_id
             route_info["editor_id"] = editor_id
@@ -4213,17 +4584,20 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     public_model_id, snapshot=catalog_snapshot
                 )
                 _apply_request_defaults(attempt_kwargs, candidate_model_defaults)
-            # extra_config 通用覆盖：渠道管理员在 extra_config 里显式设置的字段，
-            # 强制覆盖出站请求对应字段（max_tokens 钳制、reasoning_effort/thinking 强制
-            # thinking 等）。语义与 _apply_global_request_defaults 相反——后者只填 None key
-            # （客户端优先），extra_config 是强制改写。保留键（client_preset/
-            # enable_1m_context/output_modalities）由各自机制消费，不在此覆盖。
+            # extra_config 两段语义，顺序不能反：
+            # 1) 默认值段（apply_extra_config_defaults）：max_tokens / reasoning_effort /
+            #    thinking 只在客户端未传时用渠道配置兜底，客户端显式值永远优先。
+            # 2) 强制覆盖段（apply_extra_config_overrides）：其余字段无条件改写出站请求。
+            #    保留键（client_preset / enable_1m_context / output_modalities 及上面三个
+            #    默认值键）由各自机制消费，不在此覆盖。
             extra_config = route_info.get("extra_config") or {}
+            attempt_kwargs = attempt_builder.apply_extra_config_defaults(attempt_kwargs, extra_config)
             attempt_kwargs = attempt_builder.apply_extra_config_overrides(attempt_kwargs, extra_config)
             for _raw_key in ("_raw_responses_body", "_raw_anthropic_body"):
                 _raw = attempt_kwargs.get(_raw_key)
                 if isinstance(_raw, dict):
-                    attempt_kwargs[_raw_key] = attempt_builder.apply_extra_config_overrides(dict(_raw), extra_config)
+                    _raw = attempt_builder.apply_extra_config_defaults(dict(_raw), extra_config)
+                    attempt_kwargs[_raw_key] = attempt_builder.apply_extra_config_overrides(_raw, extra_config)
             if route_info.get("enable_1m_context"):
                 attempt_kwargs["enable_1m_context"] = True
             attempt_kwargs["response_headers_callback"] = response_headers_callback
@@ -4233,6 +4607,8 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["stream_incomplete_error_enabled"] = config.Config.stream_incomplete_error_enabled()
             attempt_kwargs["client_type"] = client_type
+            # 账号运行态注入：供 header 模板 {{account.username}} / {{account.metadata.*}} 取值。
+            attempt_kwargs["account_client"] = account_client
             # 请求入口显式携带的协议行（账号测试选择）锁定本次 path；路由候选只在
             # 没有显式行时提供默认协议行。协议/preset 可改变 body/header/parser，不能覆盖 path。
             if route_info.get("endpoint_config") and not isinstance(attempt_kwargs.get("_endpoint_config"), dict):
@@ -4264,11 +4640,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     client_request_path=client_request_path,
                     client_request_body=client_request_body,
                 )
-                request_log_writer.enqueue_started(
+                _enqueue_started_log(
                     request_id=request_id,
-                    attempt_key=pending_log["attempt_key"],
-                    attempt_no=pending_log["attempt_no"],
-                    payload=pending_log,
+                    route_info=route_info,
+                    pending_log=pending_log,
                 )
             attempt_kwargs["public_model_id"] = public_model_id
             accumulated_usage = {}
@@ -4369,7 +4744,15 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 )
             last_route_info = dict(route_info)
             attempt_logged = True
-            finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
+            # 非流式 + 上游不回 usage 的渠道（duckai 等）：_validate_upstream_usage_payload
+            # 会把零 completion 的 usage 原地删掉，导致 attempt_usage_body 不被赋值；
+            # 非流式又没有 attempt_stream_summary 兜底，finalize_usage_body 会变成 None，
+            # _usage 拿不到 result 也就没法按内容估算 → usage 记 0。这里兜底用
+            # attempt_response_body（持有带 content 的响应体），让 _usage(estimate=True)
+            # 能按 content 估出非 0 usage。流式侧有 summary 兜底，不会走到这里。
+            finalize_usage_body = (attempt_usage_body
+                or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)
+                or attempt_response_body)
             await _finalize_channel_attempt_log(
                 request_id=request_id,
                 route_info=route_info,
@@ -4390,11 +4773,23 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 usage=_usage(
                     finalize_usage_body,
                     {"messages": messages, "tools": attempt_kwargs.get("tools")},
+                    model=model,
                 ) if finalize_usage_body else None,
             )
+            # 与日志使用同一 usage 口径，供 reservation 成功补差；保留上面 source-slice 锚点，
+            # 现有重试测试依赖该源码形态来防止空 summary 覆盖 provider usage 回归。
+            final_usage = _usage(
+                finalize_usage_body,
+                {"messages": messages, "tools": attempt_kwargs.get("tools")},
+                model=model,
+            ) if finalize_usage_body else None
             if candidate_reservation is not None:
-                await candidate_reservation.commit()
+                # 成功：用真实 usage 结算 token 预占（多退少补）；请求计数保留 1。
+                await candidate_reservation.commit(final_usage)
                 attempt.reservation = candidate_reservation
+                # 渠道计量已在候选级结算，endpoint 侧不要再写一次渠道 token（避免双计）。
+                route_info["channel_usage_reconciled"] = True
+                last_route_info = dict(route_info)
             attempt.finalized = True
             yield {"_last_route_info": last_route_info}
             logger.info(f"[重试调度._chat_with_retry] <<渠道返回 model={model}, provider={provider_name}, completed successfully")
@@ -4435,7 +4830,8 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 request_headers=request_headers, client_request_path=client_request_path,
                 client_request_body=client_request_body, attempt_start=attempt_start,
                 attempt_stream_summary=attempt_stream_summary, client=client,
-                session_id=session_id, is_test=is_test, tried_accounts=tried_accounts,
+                session_id=session_id, is_test=is_test, is_probe=is_probe,
+                tried_accounts=tried_accounts,
                 inner_retry_pending=inner_retry_pending,
                 finalize_log=False,
             )
@@ -4452,6 +4848,16 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             if decision.action == retry_policy.FailureAction.STREAM_ERROR_AND_STOP:
                 # 已向客户端输出后绝不做内层/外层重试；把当前失败收进同一主日志后再收尾。
                 route_info["channel_retry_attempts"] = channel_attempts
+                # 已服务：保留请求计数，按已产出的 usage 结算 token 预占，绝不回滚。
+                # usage 取上游已上报的累计值，缺失时按已输出内容估算，口径与 downstream_started 同源。
+                if candidate_reservation is not None:
+                    served_usage = _usage(
+                        (_stream_summary_to_openai_response(model, attempt_stream_summary)
+                         if attempt_stream_summary is not None else None) or {"usage": accumulated_usage},
+                        {"messages": messages, "tools": attempt_kwargs.get("tools")},
+                    )
+                    await candidate_reservation.keep_served_usage(served_usage)
+                    route_info["channel_usage_reconciled"] = True
                 await _finalize_channel_attempt_log(
                     request_id=request_id, route_info=route_info, model=model, messages=messages,
                     stream=stream, api_key=api_key, api_key_name=api_key_name,
@@ -4526,6 +4932,21 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 outer_index += 1
                 reuse_candidate = False
                 continue
+            # _handle_attempt_failure deliberately skips finalization above so each
+            # terminal branch can decide its own status.  The fall-through branch
+            # is also terminal (for example an unclassified upstream exception),
+            # therefore it must close the started log before the test-mode error is
+            # re-raised below; otherwise the row remains permanently "requesting".
+            route_info["channel_retry_attempts"] = channel_attempts
+            await _finalize_channel_attempt_log(
+                request_id=request_id, route_info=route_info, model=model, messages=messages,
+                stream=stream, api_key=api_key, api_key_name=api_key_name,
+                request_headers=request_headers, client_request_path=client_request_path,
+                client_request_body=client_request_body, attempt_start=candidate_started_at,
+                duration_ms_override=_channel_retry_total_duration(channel_attempts),
+                success=False, status="error", response_body=None,
+                error=route_info.get("error") or str(e), usage=None,
+            )
             break
         except (asyncio.CancelledError, GeneratorExit) as e:
             if provider_name and not attempt_logged:
@@ -4536,33 +4957,43 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                         stream=stream, api_key=api_key, api_key_name=api_key_name,
                         request_headers=request_headers, client_request_path=client_request_path,
                         client_request_body=client_request_body, attempt_start=attempt_start,
-                        attempt_stream_summary=attempt_stream_summary, status="cancelled",
+                        attempt_stream_summary=attempt_stream_summary,
+                        response_body=attempt_client_response_body,
+                        status="cancelled",
                     )
                     attempt_logged = True
                 except Exception:
                     # Logging must never mask cancellation/generator shutdown.
                     logger.exception("[request-log] failed to finalize cancelled attempt")
+            if candidate_reservation is not None and downstream_started:
+                # 客户端在已收到流式内容后断开：上游已经真实服务，保留请求计数并按已产出量结算。
+                served_usage = _usage(
+                    (_stream_summary_to_openai_response(model, attempt_stream_summary)
+                     if attempt_stream_summary is not None else None) or {"usage": accumulated_usage},
+                    {"messages": messages, "tools": attempt_kwargs.get("tools")},
+                )
+                await candidate_reservation.keep_served_usage(served_usage)
             raise
         finally:
             # 预占是**候选级**资源：内层同账号重试期间必须继续持有，否则下一次内层请求
             # 就没有并发 lease 了，而且 account_client.release() 会被多调一次。
-            # 只有本候选彻底结束（成功 return / 换候选 / 收尾退出）才释放，且 release
-            # 幂等，保证一个候选恰好释放一次。
+            # 本候选结束时：已成功/已服务结算只释放并发；其它（4xx/5xx/网络异常/未产出取消）
+            # 回滚本次 request+token ledger 后再释放。CandidateReservation 内部保证幂等。
             if candidate_reservation is not None and not reuse_candidate:
-                if not candidate_reservation.committed:
-                    await candidate_reservation.rollback()
-                else:
+                if candidate_reservation.settled:
                     await candidate_reservation.release()
+                else:
+                    await candidate_reservation.rollback()
                 candidate_reservation = None
                 account_client = None
                 client = None
 
     yield {"_last_route_info": last_route_info}
-    # 测试模式（管理员内部诊断）：绝不做「统一 429 + RETRYABLE_CLIENT_MESSAGE」归一。
-    # 归一策略是给外部客户端隐藏上游错误的，测试 tab 恰恰要看真实报错（认证失败/上游 5xx/
-    # 超时原文）。此处原样抛出真实 last_error（HTTPException 保留其 status_code + detail，
-    # 其它异常转 HTTPException 但保留原始文案），并挂上 last_route_info 供诊断。
-    if is_test and last_error is not None:
+    # 测试/探测模式（管理员内部诊断）：绝不做「统一 429 + RETRYABLE_CLIENT_MESSAGE」归一。
+    # 归一策略是给外部客户端隐藏上游错误的，测试 tab / 定时检测恰恰要看真实报错（认证失败/
+    # 上游 5xx/超时原文）。此处原样抛出真实 last_error（HTTPException 保留其 status_code +
+    # detail，其它异常转 HTTPException 但保留原始文案），并挂上 last_route_info 供诊断。
+    if (is_test or is_probe) and last_error is not None:
         if isinstance(last_error, HTTPException):
             raise _attach_last_route(last_error, last_route_info)
         raise _attach_last_route(
@@ -5020,7 +5451,7 @@ async def _model_output_modalities(model: str) -> list[str]:
         modalities = metadata.get("output_modalities")
     if isinstance(modalities, str):
         modalities = [modalities]
-    if not isinstance(modalities, list):
+    if not isinstance(modalities, (list, tuple)):
         return ["text"]
     return [str(item).lower() for item in modalities if item]
 
@@ -5104,6 +5535,8 @@ async def _media_generation_with_retry(
     provider_blacklist: set[str] | None = None,
     account_whitelist: set[str] | None = None,
     is_test: bool = False,
+    is_probe: bool = False,
+    is_save_log: bool = True,
 ) -> dict:
     operation = "image_generation" if kind == "image" else "video_generation"
     method_name = "generate_image" if kind == "image" else "generate_video"
@@ -5112,7 +5545,7 @@ async def _media_generation_with_retry(
     provider_blacklist = provider_blacklist or set()
     model_providers = ModelClientPool.get_model_providers(model)
     max_retries = max(0, config.Config.get_global_retry_count())
-    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
+    total_attempts = 1 if (is_test or is_probe) else max_retries + 1  # 测试/探测模式不重试
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
@@ -5130,6 +5563,9 @@ async def _media_generation_with_retry(
     username = None
     client = None
     account_client = None
+    # 媒体生成没有 token usage（成功日志用 _zero_usage），因此只预占请求数（RPM/RPH/RPD），
+    # token 预占量为 0；失败同样按 reservation 精确回退，不让失败请求占额度。
+    candidate_reservation = None
     while outer_index < total_attempts:
         catalog_snapshot = model_catalog.current_snapshot()
         if not reuse_candidate:
@@ -5141,7 +5577,7 @@ async def _media_generation_with_retry(
         attempt_start = time.time()
         retry_count = outer_index
         reset_outbound_proxy()
-        key_error = await _recheck_api_key_state(api_key, is_test=is_test)
+        key_error = await _recheck_api_key_state(api_key, is_test=(is_test or is_probe))
         if key_error is not None:
             raise key_error
         try:
@@ -5158,10 +5594,17 @@ async def _media_generation_with_retry(
                     provider_blacklist=provider_blacklist,
                     account_whitelist=account_whitelist,
                     is_test=is_test,
+                    is_probe=is_probe,
                     snapshot=catalog_snapshot,
                 )
                 username = getattr(client, "username", None)
-                inner_limit = _inner_retry_limit(provider_name, is_test=is_test)
+                candidate_reservation = CandidateReservation(
+                    provider_name=provider_name,
+                    account_client=account_client,
+                    provider=client,
+                )
+                candidate_reservation._capture_lease()
+                inner_limit = _inner_retry_limit(provider_name, is_test=is_test, is_probe=is_probe)
                 inner_index = 0
             is_inner_attempt = reuse_candidate
             reuse_candidate = False
@@ -5171,6 +5614,7 @@ async def _media_generation_with_retry(
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
             route_info.setdefault("catalog_generation", catalog_snapshot.generation)
+            route_info["_is_save_log"] = is_save_log
             route_info["client_type"] = client_type
             route_info["retry"] = retry_count
             # attempt_no = 同一 request_id 内真实上游请求的单调序号（含内层重试）。
@@ -5211,6 +5655,7 @@ async def _media_generation_with_retry(
             attempt_kwargs["router_request_path_callback"] = router_request_path_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["client_type"] = client_type
+            attempt_kwargs["account_client"] = account_client
 
             pending_log = _build_channel_attempt_log(
                 request_id=request_id,
@@ -5230,11 +5675,10 @@ async def _media_generation_with_retry(
                 client_request_path=client_request_path,
                 client_request_body=body,
             )
-            request_log_writer.enqueue_started(
+            _enqueue_started_log(
                 request_id=request_id,
-                attempt_key=pending_log["attempt_key"],
-                attempt_no=pending_log["attempt_no"],
-                payload=pending_log,
+                route_info=route_info,
+                pending_log=pending_log,
             )
 
             result = await getattr(client, method_name)(upstream_model_id, prompt, **attempt_kwargs)
@@ -5261,6 +5705,9 @@ async def _media_generation_with_retry(
                 error="",
                 usage=_zero_usage(),
             )
+            if candidate_reservation is not None:
+                # 媒体成功：无 token usage，仅结算请求数预占（token amount 已为 0）。
+                await candidate_reservation.commit(_zero_usage())
             return result
         except NoAvailableAccountError:
             # 选择/预占阶段已经确认没有可用 (渠道,账号,模型)，不写请求日志、不做失败收口，
@@ -5308,7 +5755,8 @@ async def _media_generation_with_retry(
                 request_headers=request_headers, client_request_path=client_request_path,
                 client_request_body=body, attempt_start=attempt_start,
                 attempt_stream_summary=None, client=client,
-                session_id=session_id, is_test=is_test, tried_accounts=tried_accounts,
+                session_id=session_id, is_test=is_test, is_probe=is_probe,
+                tried_accounts=tried_accounts,
                 inner_retry_pending=inner_retry_pending,
             )
             if isinstance(e, HTTPException):
@@ -5336,7 +5784,16 @@ async def _media_generation_with_retry(
             break
         finally:
             # 账号并发 lease 是候选级资源：内层重试期间继续持有，只在本候选结束时释放。
-            if account_client is not None and not reuse_candidate:
+            # 成功已结算 → 只释放并发；失败（4xx/5xx/网络异常/取消）→ 先按 reservation 精确
+            # 回退请求数预占，再释放并发。CandidateReservation 内部幂等。
+            if candidate_reservation is not None and not reuse_candidate:
+                if candidate_reservation.settled:
+                    await candidate_reservation.release()
+                else:
+                    await candidate_reservation.rollback()
+                candidate_reservation = None
+                account_client = None
+            elif account_client is not None and not reuse_candidate:
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
@@ -5358,6 +5815,8 @@ async def _tts_generation_with_retry(
     provider_blacklist: set[str] | None = None,
     account_whitelist: set[str] | None = None,
     is_test: bool = False,
+    is_probe: bool = False,
+    is_save_log: bool = True,
 ) -> dict | bytes:
     operation = "tts_generation"
     route = None
@@ -5365,7 +5824,7 @@ async def _tts_generation_with_retry(
     provider_blacklist = provider_blacklist or set()
     model_providers = ModelClientPool.get_model_providers(model)
     max_retries = max(0, config.Config.get_global_retry_count())
-    total_attempts = 1 if is_test else max_retries + 1  # 测试模式不重试
+    total_attempts = 1 if (is_test or is_probe) else max_retries + 1  # 测试/探测模式不重试
     tried_accounts = []
     last_error = None
     request_id = _new_request_id()
@@ -5383,6 +5842,8 @@ async def _tts_generation_with_retry(
     username = None
     client = None
     account_client = None
+    # TTS 无 token usage（成功用 _zero_usage）：只预占请求数，token 预占量为 0，失败精确回退。
+    candidate_reservation = None
     while outer_index < total_attempts:
         catalog_snapshot = model_catalog.current_snapshot()
         if not reuse_candidate:
@@ -5394,7 +5855,7 @@ async def _tts_generation_with_retry(
         attempt_start = time.time()
         retry_count = outer_index
         reset_outbound_proxy()
-        key_error = await _recheck_api_key_state(api_key, is_test=is_test)
+        key_error = await _recheck_api_key_state(api_key, is_test=(is_test or is_probe))
         if key_error is not None:
             raise key_error
         try:
@@ -5411,10 +5872,17 @@ async def _tts_generation_with_retry(
                     provider_blacklist=provider_blacklist,
                     account_whitelist=account_whitelist,
                     is_test=is_test,
+                    is_probe=is_probe,
                     snapshot=catalog_snapshot,
                 )
                 username = getattr(client, "username", None)
-                inner_limit = _inner_retry_limit(provider_name, is_test=is_test)
+                candidate_reservation = CandidateReservation(
+                    provider_name=provider_name,
+                    account_client=account_client,
+                    provider=client,
+                )
+                candidate_reservation._capture_lease()
+                inner_limit = _inner_retry_limit(provider_name, is_test=is_test, is_probe=is_probe)
                 inner_index = 0
             is_inner_attempt = reuse_candidate
             reuse_candidate = False
@@ -5424,6 +5892,7 @@ async def _tts_generation_with_retry(
             route_info.setdefault("requested_model", model)
             route_info.setdefault("routed_model", model)
             route_info.setdefault("catalog_generation", catalog_snapshot.generation)
+            route_info["_is_save_log"] = is_save_log
             route_info["client_type"] = client_type
             route_info["retry"] = retry_count
             # attempt_no = 同一 request_id 内真实上游请求的单调序号（含内层重试）。
@@ -5464,6 +5933,7 @@ async def _tts_generation_with_retry(
             attempt_kwargs["router_request_path_callback"] = router_request_path_callback
             attempt_kwargs["router_response_body_callback"] = router_response_body_callback
             attempt_kwargs["client_type"] = client_type
+            attempt_kwargs["account_client"] = account_client
 
             pending_log = _build_channel_attempt_log(
                 request_id=request_id,
@@ -5483,11 +5953,10 @@ async def _tts_generation_with_retry(
                 client_request_path=client_request_path,
                 client_request_body=body,
             )
-            request_log_writer.enqueue_started(
+            _enqueue_started_log(
                 request_id=request_id,
-                attempt_key=pending_log["attempt_key"],
-                attempt_no=pending_log["attempt_no"],
-                payload=pending_log,
+                route_info=route_info,
+                pending_log=pending_log,
             )
 
             result = await client.generate_speech(upstream_model_id, text, **attempt_kwargs)
@@ -5514,6 +5983,9 @@ async def _tts_generation_with_retry(
                 error="",
                 usage=_zero_usage(),
             )
+            if candidate_reservation is not None:
+                # TTS 成功：无 token usage，仅结算请求数预占（token amount 已为 0）。
+                await candidate_reservation.commit(_zero_usage())
             return result
         except NoAvailableAccountError:
             # 选择/预占阶段已经确认没有可用 (渠道,账号,模型)，不写请求日志、不做失败收口，
@@ -5561,7 +6033,8 @@ async def _tts_generation_with_retry(
                 request_headers=request_headers, client_request_path=client_request_path,
                 client_request_body=body, attempt_start=attempt_start,
                 attempt_stream_summary=None, client=client,
-                session_id=session_id, is_test=is_test, tried_accounts=tried_accounts,
+                session_id=session_id, is_test=is_test, is_probe=is_probe,
+                tried_accounts=tried_accounts,
                 inner_retry_pending=inner_retry_pending,
             )
             if isinstance(e, HTTPException):
@@ -5589,7 +6062,16 @@ async def _tts_generation_with_retry(
             break
         finally:
             # 账号并发 lease 是候选级资源：内层重试期间继续持有，只在本候选结束时释放。
-            if account_client is not None and not reuse_candidate:
+            # 成功已结算 → 只释放并发；失败（4xx/5xx/网络异常/取消）→ 先按 reservation 精确
+            # 回退请求数预占，再释放并发。CandidateReservation 内部幂等。
+            if candidate_reservation is not None and not reuse_candidate:
+                if candidate_reservation.settled:
+                    await candidate_reservation.release()
+                else:
+                    await candidate_reservation.rollback()
+                candidate_reservation = None
+                account_client = None
+            elif account_client is not None and not reuse_candidate:
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)

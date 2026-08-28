@@ -11,7 +11,7 @@
 - 启动空窗：调用方负责"先订阅、再全量加载"（见 main.py lifespan）。
 - Redis 不可用：publish/订阅均降级为 no-op，单实例靠直接内存更新照常工作。
 
-事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / main_config / header_templates。
+事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / main_config / header_templates / tokenizer_vocab。
 """
 
 from __future__ import annotations
@@ -39,8 +39,11 @@ EVENT_COOLDOWN = "cooldown"
 EVENT_PROXY = "proxy"
 EVENT_MAIN_CONFIG = "main_config"
 EVENT_HEADER_TEMPLATES = "header_templates"
+EVENT_MODEL_RULE_TEMPLATES = "model_rule_templates"
 EVENT_CHANNEL_CATALOG = "channel_catalog"
 EVENT_NODE_RELEASE = "node_release"
+EVENT_MOBILE_RELEASE = "mobile_release"
+EVENT_TOKENIZER_VOCAB = "tokenizer_vocab"
 
 # type -> handler(name: str | None, payload: dict)；name 可为实体名或 __all__/__default__ 哨兵
 Handler = Callable[[str | None, dict], Awaitable[None]]
@@ -140,10 +143,19 @@ async def _subscribe_loop() -> None:
     channel = _channel()
     while True:
         try:
-            async with redis.pubsub(channels=[channel], ignore_subscribe_messages=True) as ps:
+            ps = redis.pubsub(ignore_subscribe_messages=True)
+            try:
+                await ps.subscribe(channel)
+                # Pub/Sub is intentionally idle while no event is published.  The
+                # shared command client has a finite socket_timeout for ordinary
+                # requests; inheriting it here would turn a quiet subscription into
+                # a reconnect every stream_timeout seconds.  This connection is
+                # dedicated to Pub/Sub, so disable only its response timeout.
+                if ps.connection is not None:
+                    ps.connection.socket_timeout = None
                 _subscribed.set()
                 logger.info(f"[runtime_sync] 已订阅同步频道 {channel}")
-                async for message in ps:
+                async for message in ps.listen():
                     if message is None:
                         continue
                     if message.get("type") != "message":
@@ -156,6 +168,8 @@ async def _subscribe_loop() -> None:
                     except Exception:
                         continue
                     await _dispatch(payload)
+            finally:
+                await ps.aclose()
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
