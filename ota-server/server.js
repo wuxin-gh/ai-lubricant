@@ -9,8 +9,8 @@
  *   GET /assets?p=…  下发 bundle / 静态资源（从 dist/ 读，带防目录穿越）
  *
  * 用法：
- *   cd mobile-expo && npx expo export --platform android --platform ios   # 先产出 dist/
- *   node ota-server/server.js                                             # 默认 :4747，读 ../dist
+ *   cd mobile && npx expo export --platform android --platform ios   # 先产出 dist/（mobile 现为 submodule）
+ *   OTA_DIST=mobile/dist node ota-server/server.js                    # 默认 :4747（ota-server 现在主仓根，默认 ../dist 不再命中，需 OTA_DIST）
  *   OTA_PORT=4747 OTA_DIST=/abs/path/to/dist node ota-server/server.js
  *
  * 注意（demo 简化）：本服务把客户端请求头里的 runtimeVersion 原样回填进 manifest，
@@ -53,7 +53,7 @@ function uuidFrom(seed) {
 
 function readMetadata() {
   const p = path.join(DIST, 'metadata.json');
-  if (!fs.existsSync(p)) throw new Error(`找不到 ${p}，先在 mobile-expo 里跑 npx expo export`);
+  if (!fs.existsSync(p)) throw new Error(`找不到 ${p}，先在 mobile/ 里跑 npx expo export，再用 OTA_DIST=mobile/dist 启动本服务`);
   return JSON.parse(fs.readFileSync(p, 'utf8'));
 }
 

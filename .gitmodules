@@ -1,0 +1,3 @@
+[submodule "mobile"]
+	path = mobile
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-mobile.git

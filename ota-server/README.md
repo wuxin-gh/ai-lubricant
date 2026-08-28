@@ -6,12 +6,15 @@
 ## 一、发布一次 OTA 更新
 
 ```bash
-cd mobile-expo
-npx expo export --platform android --platform ios   # 产出 dist/
-node ota-server/server.js                           # 默认 :4747，读 ../dist
+cd mobile                    # mobile 现在是 submodule：git submodule update --init 拉到
+npx expo export --platform android --platform ios   # 产出 mobile/dist/
+cd ..                        # 回到 model-api 根（ota-server 现在主仓根目录）
+OTA_DIST=mobile/dist node ota-server/server.js       # 默认 :4747
 ```
 
-服务端口/目录可配：`OTA_PORT=4747 OTA_DIST=/abs/dist node ota-server/server.js`
+> `ota-server/` 原在 `mobile/ota-server/`，随 mobile 拆仓迁到主仓根目录，方便后续把 OTA 收进主系统。
+> 默认 `OTA_DIST` 因此从 `../dist` 变成 `mobile/dist`（expo export 的产物在 submodule 里）。
+> 服务端口/目录可配：`OTA_PORT=4747 OTA_DIST=/abs/dist node ota-server/server.js`
 
 ## 二、客户端 URL 怎么填（app.json → expo.updates.url）
 
