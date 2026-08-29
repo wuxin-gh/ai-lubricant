@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+
+# 业务模块收在 server/ 目录下（根目录只保留入口与本文件绑定的配置）。
+import sys as _sys
+
+_sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 
 from dotenv_loader import load_project_env
 

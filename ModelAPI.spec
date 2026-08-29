@@ -136,7 +136,7 @@ excludes = [
 
 a = Analysis(
     ["desktop/main_window.py"],
-    pathex=[str(PROJECT_ROOT)],
+    pathex=[str(PROJECT_ROOT), str(PROJECT_ROOT / "server")],
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,

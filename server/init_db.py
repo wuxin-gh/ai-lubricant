@@ -1,6 +1,10 @@
 """执行 PostgreSQL 初始化 SQL。"""
 import asyncio
 from pathlib import Path
+import sys as _sys
+
+# 自身在 server/ 目录，注入 server/ 路径让 `from db import` 可用。
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import asyncpg
 from loguru import logger

@@ -10,6 +10,14 @@ import uuid
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from pathlib import Path
+
+# 业务模块收在 server/ 目录下（根目录只保留入口与本文件绑定的配置）。
+# 任何子进程入口(main/init_db/tunnel_server)都必须在最早处把 server/ 注入 sys.path，
+# 这样原有的 `import channel` / `from db import ...` 等平铺 import 无需改动。
+import sys as _sys
+
+_sys.path.insert(0, str(Path(__file__).resolve().parent / "server"))
+
 from dotenv_loader import load_project_env
 
 load_project_env()
