@@ -48,7 +48,7 @@ router = APIRouter(prefix="/api/v1/public/nodes", tags=["monkeycode-nodes-public
 # Node image build artifacts served to the docker/docker-compose one-click
 # installer so it can `docker build` the shared agent image locally (no registry
 # push). Whitelisted filenames only; the directory is fixed.
-_DOCKER_DIR = Path(__file__).resolve().parent.parent / "nodes" / "docker"
+_DOCKER_DIR = Path(__file__).resolve().parent.parent / "agpl" / "nodes" / "docker"
 _DOCKER_FILES = {"Dockerfile", "entrypoint.sh"}
 
 

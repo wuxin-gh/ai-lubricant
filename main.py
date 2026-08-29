@@ -6247,11 +6247,12 @@ except Exception:
 
 
 # ── 前端 SPA 静态资源与路由回退 ──────────────────────────────────────────
-# 生产环境：将 user-frontend/dist 作为 SPA 资产目录暴露，并对未匹配的
+# 生产环境：将用户端前端构建产物作为 SPA 资产目录暴露，并对未匹配的
 # 浏览器路径回退到 index.html，避免刷新 /console、/manager 等子路由时 404。
-# 用户门户(/console)与管理后台(/manager)共用同一套 React SPA 源码
-# (user-frontend)，构建产物输出到 user-frontend/dist。
-_ADMIN_DIST_DIR = BASE_DIR / "user-frontend" / "dist"
+# 用户门户(/console)与管理后台(/manager)共用同一套 React SPA 源码，
+# 仓库在 agpl/ submodule（MonkeyCode 前端 vendored 副本，AGPL），
+# 构建产物输出到 agpl/user-frontend/dist。
+_ADMIN_DIST_DIR = BASE_DIR / "agpl" / "user-frontend" / "dist"
 _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
