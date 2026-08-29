@@ -7,3 +7,6 @@
 [submodule "user-frontend"]
 	path = user-frontend
 	url = http://10.31.2.56:3081/wuxin/ai-lubricant-user-frontend.git
+[submodule "mobile"]
+	path = mobile
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-mobile.git
