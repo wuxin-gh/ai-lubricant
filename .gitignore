@@ -34,3 +34,5 @@ _real_shot.png
 # 代码渠道 spec 源料：粘贴进管理端「源码」Tab 的 CLI 逆向渠道实现。
 # 刻意不进 git、不进镜像——产品只发框架能力，spec 由使用者自行持有与分发。
 specs/
+.claude/
+node_modules/
