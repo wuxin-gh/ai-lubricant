@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/table"
 import { cn } from "@/lib/utils"
 import { apiRequest } from "@/utils/requestUtils"
+import { getTaskDisplayName } from "@/utils/common"
 import { useTranslation } from "react-i18next"
 
 type Translate = (key: string) => string
@@ -28,10 +29,6 @@ function formatTime(value: number | undefined, language: string) {
   if (!value) return "-"
   const locale = language === "cn" ? "zh-CN" : "en-US"
   return new Date(value * 1000).toLocaleString(locale, { hour12: false }).replace(/\//g, "-")
-}
-
-function taskTitle(task: DomainTeamTaskItem, t: Translate) {
-  return task.title || task.content || t("managerTasks.fallback.unnamedTask")
 }
 
 function creatorName(task: DomainTeamTaskItem) {
@@ -205,7 +202,7 @@ export default function TeamManagerTasks() {
             <TableRow key={task.id}>
               <TableCell className="px-6">
                 <div className="max-w-[520px] space-y-1">
-                  <div className="truncate font-medium">{taskTitle(task, t)}</div>
+                  <div className="truncate font-medium">{getTaskDisplayName(task)}</div>
                   <div className="truncate text-xs leading-4 text-muted-foreground">
                     {task.project_name || t("managerTasks.fallback.unlinkedProject")}
                   </div>

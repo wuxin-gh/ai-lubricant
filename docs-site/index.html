@@ -21,6 +21,18 @@
         <a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
         <a href="wheel.html"><span class="ic">◉</span>幸运转盘</a>
       </nav>
+      <div class="nav-group">能力详解</div>
+      <nav>
+        <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a>
+        <a href="cap-agent.html"><span class="ic">⌘</span>Agent</a>
+        <a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a>
+        <a href="cap-node.html"><span class="ic">◇</span>节点</a>
+        <a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a>
+        <a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a>
+        <a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a>
+        <a href="cap-mail.html"><span class="ic">✉</span>邮箱</a>
+        <a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+      </nav>
       <div class="nav-group">操作手册</div>
       <nav>
         <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a>
@@ -33,7 +45,8 @@
         <a href="users-api.html"><span class="ic">↔</span>API 接入</a>
         <a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a>
         <a href="governance.html"><span class="ic">◈</span>安全与治理</a>
-        <a href="deploy.html"><span class="ic">⇩</span>生产部署</a>
+        <a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a>
+        <a href="env-vars.html"><span class="ic">⊧</span>环境变量</a>
         <a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
       </nav>
     </aside>
@@ -53,60 +66,76 @@
         </header>
 
         <div class="cap-section is-wide">
-          <h2 id="everything">一个平台，接好 AI 的全工具链</h2>
-          <p>最大的价值不是“多一个模型网关”，而是<strong>把 AI 真正用起来所需的全套工具一次接好</strong>。从 LLM 中转、Agent 与其多种形态、开发编辑器，到开发周期管理、安全防控、资源管理（MCP/技能/插件/节点）与移动端——都在同一个平台上，不需要你自己拼。</p>
+          <h2 id="everything">一个平台，接好 AI 的全套系统集成</h2>
+          <p>最大的价值不是“多一个模型网关”，而是<strong>把 AI 真正用起来所需的整套系统一次集成好</strong>。不再按一二级能力分类，而是按九大系统集成组织：LLM Server、Agent、连接编辑器、节点、手机客户端、浏览器插件、Android/iOS 控制、邮箱与安全防护——都在同一个平台上，不需要你自己拼。</p>
           <div class="cap-visual-grid">
             <div class="cap-graph-column">
-              <div class="cap-orbit" aria-label="Ai Lubricant 二级能力图：中心连接七个一级能力枢纽，每个枢纽连接所属的二级能力">
+              <div class="cap-orbit" aria-label="Ai Lubricant 能力图：中心连接九大系统集成枢纽，每个枢纽连接它的特色能力">
                 <div class="orbit-stage">
                   <svg class="orbit-links" aria-hidden="true"></svg>
 
-                  <div class="orbit-hub" data-hub="0" data-angle="-180" tabindex="0"><strong>一、LLM 中转</strong><small>4 项能力</small></div>
-                  <div class="orbit-hub" data-hub="1" data-angle="-129" tabindex="0"><strong>二、Agent</strong><small>4 种形态</small></div>
-                  <div class="orbit-hub" data-hub="2" data-angle="-77" tabindex="0"><strong>三、开发编辑器</strong><small>3 项能力</small></div>
-                  <div class="orbit-hub" data-hub="3" data-angle="-26" tabindex="0"><strong>四、开发周期管理</strong><small>4 项能力</small></div>
-                  <div class="orbit-hub" data-hub="4" data-angle="26" tabindex="0"><strong>五、安全防控</strong><small>4 项能力</small></div>
-                  <div class="orbit-hub" data-hub="5" data-angle="77" tabindex="0"><strong>六、资源管理</strong><small>4 项资源</small></div>
-                  <div class="orbit-hub" data-hub="6" data-angle="129" tabindex="0"><strong>七、移动端 App</strong><small>3 项能力</small></div>
+                  <div class="orbit-hub" data-hub="0" data-angle="-90" tabindex="0"><strong>LLM Server</strong></div>
+                  <div class="orbit-hub" data-hub="1" data-angle="-50" tabindex="0"><strong>Agent</strong></div>
+                  <div class="orbit-hub" data-hub="2" data-angle="-10" tabindex="0"><strong>连接编辑器</strong></div>
+                  <div class="orbit-hub" data-hub="3" data-angle="30" tabindex="0"><strong>节点</strong></div>
+                  <div class="orbit-hub" data-hub="4" data-angle="70" tabindex="0"><strong>手机客户端</strong></div>
+                  <div class="orbit-hub" data-hub="5" data-angle="110" tabindex="0"><strong>浏览器插件</strong></div>
+                  <div class="orbit-hub" data-hub="6" data-angle="150" tabindex="0"><strong>Android/iOS 控制</strong></div>
+                  <div class="orbit-hub" data-hub="7" data-angle="190" tabindex="0"><strong>邮箱</strong></div>
+                  <div class="orbit-hub" data-hub="8" data-angle="230" tabindex="0"><strong>安全防护</strong></div>
 
-                  <div class="orbit-spoke" data-hub="0" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇄</span><span class="orbit-name">同协议直通</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇄</span><span class="orbit-name">同协议直通不丢字段</span></div></div>
                   <div class="orbit-spoke" data-hub="0" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎯</span><span class="orbit-name">多因子评分选路</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">客户端模板与多协议链路</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">九种冻结与双层重试</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">九种冻结模式</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">↻</span><span class="orbit-name">双层限流重试</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">四模式代理含节点出口</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="5"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">客户端模板</span></div></div>
 
                   <div class="orbit-spoke" data-hub="1" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⌘</span><span class="orbit-name">Sub-agent 派发</span></div></div>
                   <div class="orbit-spoke" data-hub="1" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">终端 Agent</span></div></div>
                   <div class="orbit-spoke" data-hub="1" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">浏览器与网页内 Agent</span></div></div>
                   <div class="orbit-spoke" data-hub="1" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✉</span><span class="orbit-name">邮箱服务 Agent</span></div></div>
+                  <div class="orbit-spoke" data-hub="1" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧠</span><span class="orbit-name">记忆增强</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="2" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">▣</span><span class="orbit-name">编辑器与工作区</span></div></div>
-                  <div class="orbit-spoke" data-hub="2" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">浏览器终端</span></div></div>
-                  <div class="orbit-spoke" data-hub="2" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">📁</span><span class="orbit-name">文件管理</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">▣</span><span class="orbit-name">接住 Claude Code/Codex/OpenCode</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">多 task 隔离环境</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">◎</span><span class="orbit-name">项目/任务/Git identity</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">空闲节点接入</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="3" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">◎</span><span class="orbit-name">项目规划与上下文</span></div></div>
-                  <div class="orbit-spoke" data-hub="3" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">任务执行与状态</span></div></div>
-                  <div class="orbit-spoke" data-hub="3" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎇</span><span class="orbit-name">Git identity 与版本协作</span></div></div>
-                  <div class="orbit-spoke" data-hub="3" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">↻</span><span class="orbit-name">执行轨迹与结果</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">三种角色</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔒</span><span class="orbit-name">无需 SSH 主动连接</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">PTY / host exec / 文件</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">HTTP 代理出口</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="4" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">安全中心与请求扫描</span></div></div>
-                  <div class="orbit-spoke" data-hub="4" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">凭据与密钥保护</span></div></div>
-                  <div class="orbit-spoke" data-hub="4" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">♙</span><span class="orbit-name">权限、额度与 API Key</span></div></div>
-                  <div class="orbit-spoke" data-hub="4" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点审批与撤销</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">任务与项目跟踪</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎙</span><span class="orbit-name">语音转写</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">📎</span><span class="orbit-name">附件预签名直传</span></div></div>
+                  <div class="orbit-spoke" data-hub="4" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇩</span><span class="orbit-name">下载升级 / EAS 发布</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="5" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔌</span><span class="orbit-name">MCP（内置与外部）</span></div></div>
-                  <div class="orbit-spoke" data-hub="5" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⚡</span><span class="orbit-name">Skill 技能</span></div></div>
-                  <div class="orbit-spoke" data-hub="5" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">Plugin 插件</span></div></div>
-                  <div class="orbit-spoke" data-hub="5" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">节点能力</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">MV3 扩展接真实 Chrome</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛠</span><span class="orbit-name">12 个 CDP 工具</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">💬</span><span class="orbit-name">网页内 Agent 对话</span></div></div>
+                  <div class="orbit-spoke" data-hub="5" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔑</span><span class="orbit-name">两类 token 隔离</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="6" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">📋</span><span class="orbit-name">任务与项目跟踪</span></div></div>
-                  <div class="orbit-spoke" data-hub="6" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">📱</span><span class="orbit-name">新建任务与远程操控</span></div></div>
-                  <div class="orbit-spoke" data-hub="6" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎙</span><span class="orbit-name">语音转写与附件输入</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🤝</span><span class="orbit-name">配对码换 token</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">👆</span><span class="orbit-name">15 个操控命令</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔌</span><span class="orbit-name">WebSocket v0 协议</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🍎</span><span class="orbit-name">iOS 走 node-ios + WDA</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="7" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">📥</span><span class="orbit-name">按实例隔离只读</span></div></div>
+                  <div class="orbit-spoke" data-hub="7" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🏷</span><span class="orbit-name">真实邮箱与别名标注</span></div></div>
+                  <div class="orbit-spoke" data-hub="7" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">📎</span><span class="orbit-name">附件默认元数据</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="8" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔑</span><span class="orbit-name">API Key 真正失效</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧬</span><span class="orbit-name">子 Key 归并不越权</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">token 只存哈希绑实例</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点 TOTP 与审批</span></div></div>
 
                   <div class="orbit-core"><strong>Ai Lubricant</strong><span>智能开发平台</span></div>
                 </div>
               </div>
               <div class="orbit-controls">
-                <span>默认展开二级能力；点击一级枢纽可收起</span>
+                <span>默认展开各集成的特色能力；点击枢纽可收起</span>
                 <div class="orbit-zoom" role="group" aria-label="能力图缩放">
                   <button class="orbit-zoom-out" type="button" aria-label="缩小能力图">−</button>
                   <output class="orbit-scale" aria-live="polite">100%</output>
@@ -114,7 +143,7 @@
                 </div>
                 <button class="orbit-reset" type="button">复位布局</button>
               </div>
-              <p class="orbit-legend"><span class="lg lg-core"></span>平台中心 · <span class="lg lg-hub"></span>一级能力枢纽 · <span class="lg lg-leaf"></span>二级具体能力</p>
+              <p class="orbit-legend"><span class="lg lg-core"></span>平台中心 · <span class="lg lg-hub"></span>系统集成枢纽 · <span class="lg lg-leaf"></span>特色能力</p>
             </div>
           </div>
         </div>

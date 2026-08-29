@@ -38,6 +38,7 @@ class CreateProjectReq(BaseModel):
     branch: str | None = None
     git_identity_id: str | None = None
     env_variables: dict | None = None
+    is_team_shared: bool = False
 
 
 class UpdateProjectReq(BaseModel):
@@ -47,6 +48,7 @@ class UpdateProjectReq(BaseModel):
     repo_url: str | None = None
     branch: str | None = None
     env_variables: dict | None = None
+    is_team_shared: bool | None = None
 
 
 class AddCollaboratorReq(BaseModel):
@@ -64,8 +66,9 @@ class CreateIssueReq(BaseModel):
     pending_items: list | None = None
     resolution_note: str | None = None
     summary: str | None = None
-    assignee_id: str | None = None
+    assignee_id: str
     priority: int | None = None
+    tags: list[str] | None = None
 
 
 class UpdateIssueReq(BaseModel):
@@ -79,6 +82,7 @@ class UpdateIssueReq(BaseModel):
     summary: str | None = None
     assignee_id: str | None = None
     priority: int | None = None
+    tags: list[str] | None = None
 
 
 class AddCommentReq(BaseModel):
@@ -142,11 +146,20 @@ async def list_projects(
     result = await project_service.list_projects(
         str(user.id), role=user.role, page=page, page_size=page_size
     )
+    rows = list(result.rows)
+    # 编辑器明细走一次批量查询覆盖当前页，避免每行一次 N+1。
+    project_ids = [str(row["id"]) for row in rows if row.get("id")]
+    if project_ids:
+        summaries = await PostgresClient.list_editor_summaries_for_projects(project_ids)
+        for row in rows:
+            editors = summaries.get(str(row.get("id"))) or []
+            row["editors"] = editors
+            row["editor_count"] = len(editors)
     return {
         "total": result.total,
         "page": result.page,
         "page_size": result.page_size,
-        "rows": result.rows,
+        "rows": rows,
     }
 
 
@@ -536,11 +549,13 @@ async def list_issues(
     type: str | None = Query(None),
     status: str | None = Query(None),
     priority: int | None = Query(None),
+    assigned_to_me: bool = Query(False),
 ) -> list[dict]:
     try:
         rows = await project_service.list_issues(
             str(user.id), project_id, role=user.role,
             issue_type=type, status=status, priority=priority,
+            only_assigned_to_me=assigned_to_me,
         )
     except ValueError as exc:
         detail = {
@@ -562,7 +577,11 @@ async def create_issue(
             str(user.id), project_id, body.model_dump(exclude_none=True), role=user.role
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="缺少 Issue 标题") from exc
+        detail = {
+            "title_required": "缺少 Issue 标题",
+            "assignee_required": "请选择分配者",
+        }.get(str(exc), str(exc))
+        raise HTTPException(status_code=400, detail=detail) from exc
     if issue is None:
         raise HTTPException(status_code=404, detail="项目不存在或无写权限")
     await audit_user_action(
@@ -622,6 +641,36 @@ async def assign_issue(
         request, user, "issue.assign",
         request_body={"project_id": project_id, "issue_id": issue_id,
                       **body.model_dump(exclude_none=True)},
+        response=result,
+    )
+    return result
+
+
+class ReassignIssueReq(BaseModel):
+    assignee_id: str
+
+
+@router.post("/{project_id}/issues/{issue_id}/reassign")
+async def reassign_issue(
+    project_id: str,
+    issue_id: str,
+    body: ReassignIssueReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """改派需求：只换 assignee，不 spawn task、不推状态（区别于 assign）。"""
+    try:
+        result = await project_service.reassign_issue(
+            str(user.id), project_id, issue_id, body.assignee_id, role=user.role,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="目标用户不合法") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Issue 不存在或无写权限")
+    await audit_user_action(
+        request, user, "issue.reassign",
+        request_body={"project_id": project_id, "issue_id": issue_id,
+                      "assignee_id": body.assignee_id},
         response=result,
     )
     return result

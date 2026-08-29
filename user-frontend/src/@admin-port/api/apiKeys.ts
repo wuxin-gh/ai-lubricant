@@ -11,10 +11,25 @@ import type {
 /**
  * 获取所有 API Key 列表
  * GET /admin/config/api-keys
+ *
+ * 列表已裁字段：只含 id/name/disabled/parent_id/expires_at/key 等展示列，
+ * rate_limit / 各类 whitelist / thinking_config / usage_limit / group_ids 为空占位。
+ * 编辑弹窗需要全字段时调 getApiKeyDetail(id)。
  */
 export async function getApiKeys(): Promise<ApiKeyConfig> {
   const response = await request.get<ApiKeyConfig>("/admin/config/api-keys");
   return response.data;
+}
+
+/**
+ * 获取单个 API Key 全字段详情（编辑弹窗按需拉取）
+ * GET /admin/config/api-keys/{keyId}
+ */
+export async function getApiKeyDetail(keyId: number): Promise<ApiKey> {
+  const response = await request.get<{ ok: boolean; key: ApiKey }>(
+    `/admin/config/api-keys/${keyId}`,
+  );
+  return response.data.key;
 }
 
 /**

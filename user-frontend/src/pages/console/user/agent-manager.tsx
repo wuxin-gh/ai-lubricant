@@ -3,23 +3,25 @@
  *
  * 页面与详情弹框共用同一套 Agent 列表、配置表单和 CRUD 行为，宿主只负责外层容器。
  */
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   listAgents,
   createAgent,
   updateAgent,
   deleteAgent,
   toggleAgent,
+  getAgentMcpDiagnostics,
   listUsableKeys,
   listChatModels,
-  listAvailableMcp,
+  getAgentSops,
+  fetchBuiltinToolsSchema,
+  FALLBACK_BUILTIN_TOOLS,
   type AgentInstance,
+  type ManagedAgentSop,
+  type BuiltinToolSchema,
   type CreateAgentPayload,
   type RuntimeKeyItem,
   type AvailableModel,
-  type AvailableMcpItem,
-  type AvailableMcpResponse,
-  type AvailableMcpSource,
 } from "@/api/agentClient"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -63,19 +65,23 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { cn } from "@/lib/utils"
 import { Bot, Plus, RefreshCw, Trash2, Check, ChevronsUpDown } from "lucide-react"
 import { toast } from "sonner"
+import {
+  listMcpAuthorizationOptions,
+  listMcpPrincipalParams,
+  replaceMcpPrincipalParams,
+  updateMcpPrincipal,
+  type McpPrincipal,
+} from "@/api/mcpClient"
+import { McpUserPermissionEditor, type PermissionEditorApi, type PermissionEditorHandle } from "@/components/console/mcp/McpUserPermissionEditor"
 
 const REASONING_EFFORTS = ["low", "medium", "high", "xhigh"]
 const DEFAULT_DENIED_PATTERNS = ["/etc/", "/var/", ".env", ".git/", "node_modules/"]
 const DEFAULT_ALLOWED_ROOTS = ["agent/workspace", "agent/temp"]
 
-// 内置工具（只读展示，随 Agent 固定挂载）。与管理端 AgentEditorForm 对齐。
-const BUILTIN_TOOLS = [
-  "code_run", "file_read", "file_write", "file_patch",
-  "bbs_post", "bbs_read", "bbs_reply", "bbs_claim_task", "bbs_get_unread",
-  "memory_update", "memory_query",
-  "scheduler_create", "scheduler_list", "scheduler_cancel", "scheduler_run_now",
-  "ask_user", "update_working_checkpoint",
-]
+// 一级工具集来源单一：优先 GET /agent/tools/schema（agent/tools.py
+// ToolRegistry.get_schema）。FALLBACK_BUILTIN_TOOLS 仅在后端不可用时回退，
+// 与后端固定一级工具集 + tests/test_agent_tools.py 一致。capability_call 是
+// 二级能力（MCP 方法 / scheduler）的入口，不在此处把二级方法伪装成一级工具。
 
 interface EditorState {
   displayName: string
@@ -91,15 +97,27 @@ interface EditorState {
   mainModel: string
   subagentApiKeyId: number | null
   subagentModel: string
+  // 定时任务默认绑定：到点无人值守跑批用它，空=跟随主 Agent。
+  scheduledApiKeyId: number | null
+  scheduledModel: string
   thinkingEnabled: boolean
   reasoningEffort: string
+  // agent 层 429 自动重试次数（仅瞬时限流类；0=关闭）
+  llmRetry429: number
   deniedPatterns: string
+  // 需确认工具（code_run / 节点命令）挂起等人裁决的上限，单位秒；0=不过期。
+  approvalTimeoutSeconds: number
+  // 浏览器（CDP 网页对话）能否执行 code_run。默认关；开启后网页对话弹审批卡。
+  browserCodeRunEnabled: boolean
   guardianEnabled: boolean
   guardianInterval: number
   autonomousEnabled: boolean
-  // MCP 服务挂载：勾选项 = 服务 id + enabled。builtin 默认挂（enabled 即生效），
-  // 其余按勾选保存；后端 resolve_effective_services 据此解析实际挂载集。
-  mcpServers: Array<{ service_id: number; enabled: boolean }>
+  // 团队共享：true 时同 team 成员可见可用。
+  isTeamShared: boolean
+  // Agent 绑定的 MCP 用户（principal）。普通 user-owned principal，usage_type=agent；
+  // token 全程隐藏。Agent 挂哪些 MCP 完全由该 principal 的授权/参数推导，Agent 自身
+  // 不再保存服务清单。
+  mcpUserId: number | null
 }
 
 const DEFAULT_EDITOR: EditorState = {
@@ -115,31 +133,22 @@ const DEFAULT_EDITOR: EditorState = {
   mainModel: "",
   subagentApiKeyId: null,
   subagentModel: "",
+  scheduledApiKeyId: null,
+  scheduledModel: "",
   thinkingEnabled: false,
   reasoningEffort: "medium",
+  llmRetry429: 2,
   deniedPatterns: DEFAULT_DENIED_PATTERNS.join(", "),
+  approvalTimeoutSeconds: 24 * 60 * 60,
+  browserCodeRunEnabled: false,
   guardianEnabled: false,
   guardianInterval: 300,
   autonomousEnabled: false,
-  mcpServers: [],
+  isTeamShared: false,
+  mcpUserId: null,
 }
 
 function agentToEditor(agent: AgentInstance): EditorState {
-  // mcp_servers 来自 JSONB，结构 [{name, enabled?, ...}]；这里只保留 service_id+enabled。
-  // 老数据只存了 name（没 service_id）——这种 agent 在保存时会被新结构覆盖，先按 name 去匹配可用列表。
-  const rawMcp = (agent as AgentInstance & { mcp_servers?: unknown }).mcp_servers
-  const mcpServers: Array<{ service_id: number; enabled: boolean }> = []
-  if (Array.isArray(rawMcp)) {
-    for (const item of rawMcp) {
-      if (item && typeof item === "object") {
-        const obj = item as Record<string, unknown>
-        const sid = obj.service_id ?? obj.id
-        if (typeof sid === "number") {
-          mcpServers.push({ service_id: sid, enabled: obj.enabled !== false })
-        }
-      }
-    }
-  }
   return {
     displayName: agent.display_name || agent.name || "",
     description: agent.description || "",
@@ -153,149 +162,129 @@ function agentToEditor(agent: AgentInstance): EditorState {
     mainModel: agent.main_model || "",
     subagentApiKeyId: agent.subagent_api_key_id ?? null,
     subagentModel: agent.subagent_model || "",
+    scheduledApiKeyId: agent.scheduled_api_key_id ?? null,
+    scheduledModel: agent.scheduled_model || "",
     thinkingEnabled: !!agent.thinking_enabled,
     reasoningEffort: agent.reasoning_effort || "medium",
+    llmRetry429: typeof agent.llm_retry_429 === "number" ? agent.llm_retry_429 : 2,
     deniedPatterns: (agent.denied_patterns || DEFAULT_DENIED_PATTERNS).join(", "),
+    approvalTimeoutSeconds: typeof agent.approval_timeout_seconds === "number"
+      ? agent.approval_timeout_seconds
+      : 24 * 60 * 60,
+    browserCodeRunEnabled: !!agent.browser_code_run_enabled,
     guardianEnabled: agent.guardian_enabled ?? false,
     guardianInterval: agent.guardian_interval || 300,
     autonomousEnabled: agent.autonomous_enabled ?? false,
-    mcpServers,
+    isTeamShared: agent.is_team_shared ?? false,
+    mcpUserId: agent.mcp_user_id ?? null,
   }
 }
 
-// ── MCP 服务挂载区 ────────────────────────────────────────────────────
-// 在「工具」标签页展示当前用户可挂载的 MCP 服务，按 builtin/admin/upstream 分组，
-// 每项 Switch 控制 enabled。builtin 默认挂（无显式条目时后端自动挂），勾选状态
-// 只在用户显式关闭时写 enabled=false。勾选项随 mcp_servers 保存。
-const MCP_SOURCE_LABELS: Record<AvailableMcpSource, string> = {
-  builtin: "内置",
-  admin: "管理端",
-  upstream: "个人",
-}
-
-function McpServiceSection({
-  available,
-  loading,
-  onLoad,
-  selected,
-  onChange,
+// ── Agent MCP 权限管理区 ──────────────────────────────────────────────
+// 建 Agent 时后端自动建一个 usage_type=agent 的 principal 并写 agents.mcp_user_id；
+// 历史 Agent（含错绑 external principal 的）由服务启动对账补建/改绑，本区域只读展示
+// 已绑定的 principal 并内联渲染权限编辑器，不再在打开页面时创建数据。
+// token 全程隐藏（连 hint 都不展示）。principal 生命周期跟随 Agent。
+function AgentPrincipalSection({
+  agentId,
+  boundId,
+  editorRef,
 }: {
-  available: AvailableMcpResponse | null
-  loading: boolean
-  onLoad: () => Promise<AvailableMcpResponse | null>
-  selected: Array<{ service_id: number; enabled: boolean }>
-  onChange: (next: Array<{ service_id: number; enabled: boolean }>) => void
+  agentId: number | null
+  boundId: number | null
+  editorRef: React.RefObject<PermissionEditorHandle | null>
 }) {
-  // 首次进入工具页时懒拉一次；已加载或加载中跳过。
-  useEffect(() => {
-    if (!available && !loading) void onLoad()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [available, loading])
+  const [principal, setPrincipal] = useState<McpPrincipal | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [toggling, setToggling] = useState(false)
 
-  const enabledMap = useMemo(() => {
-    const m = new Map<number, boolean>()
-    for (const item of selected) m.set(item.service_id, item.enabled)
-    return m
-  }, [selected])
+  const load = useCallback(async () => {
+    if (!agentId || !boundId) { setPrincipal(null); return }
+    setLoading(true)
+    try {
+      const diag = await getAgentMcpDiagnostics(agentId)
+      setPrincipal((diag.principal as unknown as McpPrincipal | null))
+    } catch (e) {
+      setPrincipal(null)
+      toast.error(e instanceof Error ? e.message : "加载 Agent MCP 配置失败")
+    } finally {
+      setLoading(false)
+    }
+  }, [agentId, boundId])
 
-  const toggle = (serviceId: number, enabled: boolean) => {
-    const others = selected.filter((s) => s.service_id !== serviceId)
-    onChange([...others, { service_id: serviceId, enabled }])
+  useEffect(() => { void load() }, [load])
+
+  const toggleEnabled = async () => {
+    if (!principal) return
+    setToggling(true)
+    try {
+      const updated = await updateMcpPrincipal(principal.id, { enabled: !principal.enabled })
+      setPrincipal(updated)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "操作失败")
+    } finally {
+      setToggling(false)
+    }
   }
 
-  if (loading && !available) {
+  /** 通用权限编辑器注入的用户侧 API 适配器（agent principal 同走 principal 契约）。 */
+  const permissionApi: PermissionEditorApi = {
+    loadResources: async () => (await listMcpAuthorizationOptions()).resources,
+    loadParams: async (id: number) => (await listMcpPrincipalParams(id)).params,
+    saveParams: async (id: number, params) => (await replaceMcpPrincipalParams(id, params)).params,
+  }
+
+  if (loading) {
     return (
-      <div className="border-t pt-4 space-y-2">
-        <Label>MCP 服务</Label>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Spinner className="size-3" /> 加载中...
-        </div>
+      <div className="flex items-center gap-2 text-sm text-muted-foreground">
+        <Spinner className="size-4" /> 加载 MCP 配置…
       </div>
     )
   }
 
-  const groups: Array<[AvailableMcpSource, AvailableMcpItem[]]> = available
-    ? [
-        ["builtin", available.builtin],
-        ["admin", available.admin],
-        ["upstream", available.upstream],
-      ]
-    : []
+  if (!agentId) {
+    return (
+      <div className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
+        请先选择或保存当前 Agent。
+      </div>
+    )
+  }
 
-  const isEmpty = groups.every(([, items]) => items.length === 0)
+  if (!boundId) {
+    return (
+      <div className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
+        该 Agent 尚未绑定 MCP 用户，重启服务完成启动对账后重试。
+      </div>
+    )
+  }
+
+  if (!principal) {
+    return (
+      <div className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
+        已绑定 MCP 用户（id={boundId}），但详情加载失败，请检查服务是否正常。
+      </div>
+    )
+  }
 
   return (
-    <div className="border-t pt-4 space-y-3">
-      <div className="flex items-center justify-between">
-        <div>
-          <Label>MCP 服务</Label>
-          <p className="text-xs text-muted-foreground">
-            勾选要挂载到该 Agent 的 MCP 服务；普通内置默认挂载，具备管理写权限的内置服务需显式勾选。
-          </p>
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-3">
+      <div className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-2 text-sm">
+        <div className="min-w-0">
+          <div className="truncate font-medium">{principal.name}</div>
+          <div className="text-xs text-muted-foreground">Principal {principal.id}</div>
         </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-7 gap-1"
-          onClick={() => void onLoad()}
-          disabled={loading}
-        >
-          <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          刷新
-        </Button>
+        <div className="flex items-center gap-2">
+          <Label className="text-xs text-muted-foreground">启用</Label>
+          <Switch checked={principal.enabled} onCheckedChange={() => void toggleEnabled()} disabled={toggling} />
+        </div>
       </div>
-      {isEmpty ? (
-        <p className="text-xs text-muted-foreground">暂无可挂载的 MCP 服务。</p>
-      ) : (
-        groups.map(([source, items]) =>
-          items.length === 0 ? null : (
-            <div key={source} className="space-y-1.5">
-              <div className="text-xs font-medium text-muted-foreground">
-                {MCP_SOURCE_LABELS[source]}
-              </div>
-              <div className="space-y-1">
-                {items.map((svc) => {
-                  const isEnabled = enabledMap.has(svc.id)
-                    ? enabledMap.get(svc.id)!
-                    : source === "builtin" && svc.name !== "marketplace-status"
-                  return (
-                    <div
-                      key={svc.id}
-                      className="flex items-center justify-between rounded-md border px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate text-sm font-medium">
-                            {svc.display_name || svc.name}
-                          </span>
-                          <Badge variant="outline" className="font-mono text-[10px]">
-                            {svc.tool_count} 工具
-                          </Badge>
-                          {!svc.enabled && (
-                            <Badge variant="secondary" className="text-[10px]">
-                              已停用
-                            </Badge>
-                          )}
-                        </div>
-                        {svc.description && (
-                          <p className="truncate text-xs text-muted-foreground">
-                            {svc.description}
-                          </p>
-                        )}
-                      </div>
-                      <Switch
-                        checked={isEnabled}
-                        onCheckedChange={(v) => toggle(svc.id, v)}
-                      />
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          ),
-        )
-      )}
+      {/* 只渲染 MCP 编辑器本身：保存由 Agent 配置的「保存」按钮统一触发。 */}
+      <McpUserPermissionEditor
+        ref={editorRef}
+        principalId={principal.id}
+        api={permissionApi}
+        title={`配置「${principal.name}」可使用的 MCP`}
+      />
     </div>
   )
 }
@@ -425,17 +414,21 @@ export default function AgentManagerWorkspace({
   const [runtimeKeys, setRuntimeKeys] = useState<RuntimeKeyItem[]>([])
   const [mainModels, setMainModels] = useState<AvailableModel[]>([])
   const [subagentModels, setSubagentModels] = useState<AvailableModel[]>([])
-  // Agent 可挂载的 MCP 服务（按来源分组：builtin / admin / upstream）。
-  const [availableMcp, setAvailableMcp] = useState<AvailableMcpResponse | null>(null)
-  const [mcpLoading, setMcpLoading] = useState(false)
+  const [scheduledModels, setScheduledModels] = useState<AvailableModel[]>([])
   const [loading, setLoading] = useState(false)
   // 当前选中的 Agent：id 为编辑现有；null 为新建草稿。
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [isNew, setIsNew] = useState(false)
   const [form, setForm] = useState<EditorState>(DEFAULT_EDITOR)
   const [saving, setSaving] = useState(false)
+  const [availableSops, setAvailableSops] = useState<ManagedAgentSop[]>([])
+  const [sopsLoading, setSopsLoading] = useState(false)
+  const [builtinTools, setBuiltinTools] = useState<BuiltinToolSchema[]>(FALLBACK_BUILTIN_TOOLS)
+  const [toolsLoading, setToolsLoading] = useState(false)
   const [toDelete, setToDelete] = useState<AgentInstance | null>(null)
   const [deleting, setDeleting] = useState(false)
+  /** Agent 配置保存时顺带保存 MCP 授权（编辑器挂载后才有值）。 */
+  const mcpEditorRef = useRef<PermissionEditorHandle | null>(null)
 
   const editing = useMemo(
     () => (isNew ? null : agents.find((a) => a.id === selectedId) || null),
@@ -456,22 +449,6 @@ export default function AgentManagerWorkspace({
       setLoading(false)
     }
   }, [])
-
-  // 懒加载可用 MCP 列表：只在打开后首次需要时拉一次，关闭后保留缓存。
-  const ensureAvailableMcp = useCallback(async () => {
-    if (availableMcp || mcpLoading) return availableMcp
-    setMcpLoading(true)
-    try {
-      const resp = await listAvailableMcp()
-      setAvailableMcp(resp)
-      return resp
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "MCP 列表加载失败")
-      return null
-    } finally {
-      setMcpLoading(false)
-    }
-  }, [availableMcp, mcpLoading])
 
   // 宿主挂载时加载；页面与弹框都复用相同的初始化逻辑。
   useEffect(() => {
@@ -497,6 +474,36 @@ export default function AgentManagerWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload, initialAgentId, initialCreate, showAgentList])
 
+  useEffect(() => {
+    if (!editing?.id) {
+      setAvailableSops([])
+      return
+    }
+    let cancelled = false
+    setSopsLoading(true)
+    getAgentSops(editing.id)
+      .then((data) => {
+        if (cancelled) return
+        setAvailableSops(data.available || [])
+      })
+      .catch((error) => {
+        if (!cancelled) toast.error(error instanceof Error ? error.message : "加载 SOP 失败")
+      })
+      .finally(() => { if (!cancelled) setSopsLoading(false) })
+    return () => { cancelled = true }
+  }, [editing?.id])
+
+  // 一级工具集动态加载：来源单一，GET /agent/tools/schema 不可用时回退到固定集。
+  useEffect(() => {
+    setToolsLoading(true)
+    let cancelled = false
+    fetchBuiltinToolsSchema()
+      .then((tools) => { if (!cancelled) setBuiltinTools(tools) })
+      .catch(() => { if (!cancelled) setBuiltinTools(FALLBACK_BUILTIN_TOOLS) })
+      .finally(() => { if (!cancelled) setToolsLoading(false) })
+    return () => { cancelled = true }
+  }, [])
+
   // 主 Agent Key 变化 → 拉该 Key 白名单下可用模型（供主模型选择器）。
   useEffect(() => {
     if (!form.mainApiKeyId) {
@@ -518,6 +525,17 @@ export default function AgentManagerWorkspace({
       .then(setSubagentModels)
       .catch(() => setSubagentModels([]))
   }, [form.subagentApiKeyId])
+
+  // 定时任务 Key 变化 → 拉该 Key 下可用模型（为空则不拉，定时回退主 Agent）。
+  useEffect(() => {
+    if (!form.scheduledApiKeyId) {
+      setScheduledModels([])
+      return
+    }
+    listChatModels(form.scheduledApiKeyId)
+      .then(setScheduledModels)
+      .catch(() => setScheduledModels([]))
+  }, [form.scheduledApiKeyId])
 
   const selectAgent = (agent: AgentInstance) => {
     setIsNew(false)
@@ -570,18 +588,31 @@ export default function AgentManagerWorkspace({
         main_model: form.mainModel,
         subagent_api_key_id: form.subagentApiKeyId,
         subagent_model: form.subagentModel,
+        scheduled_api_key_id: form.scheduledApiKeyId,
+        scheduled_model: form.scheduledModel,
         thinking_enabled: form.thinkingEnabled,
         reasoning_effort: form.reasoningEffort,
+        llm_retry_429: form.llmRetry429,
         denied_patterns: denied,
+        approval_timeout_seconds: form.approvalTimeoutSeconds,
+        browser_code_run_enabled: form.browserCodeRunEnabled,
         guardian_enabled: form.guardianEnabled,
         guardian_interval: form.guardianInterval,
         autonomous_enabled: form.autonomousEnabled,
-        mcp_servers: form.mcpServers,
+        is_team_shared: form.isTeamShared,
+        // mcp_user_id 由建 Agent 时后端自动绑定，update 不改绑，故不回传。
       }
       if (editing) {
         const { name, ...rest } = payload
         void name
         await updateAgent(editing.id, rest)
+        // 先保存 MCP 授权草稿（此时 principal 已存在，编辑器仍挂载在旧 agent 上，
+        // draft 未被 reload 覆盖），再 reload/selectAgent 切换。
+        try {
+          await mcpEditorRef.current?.save()
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "MCP 授权保存失败")
+        }
         toast.success("已保存")
         const ags = await reload()
         const updated = ags.find((a) => a.id === editing.id)
@@ -768,12 +799,16 @@ export default function AgentManagerWorkspace({
                         <TabsTrigger value="basic">基础</TabsTrigger>
                         <TabsTrigger value="model">模型</TabsTrigger>
                         <TabsTrigger value="tools">工具</TabsTrigger>
+                        <TabsTrigger value="mcp-user">MCP</TabsTrigger>
+                        <TabsTrigger value="sops">SOP</TabsTrigger>
                         <TabsTrigger value="memory">记忆</TabsTrigger>
                         <TabsTrigger value="security">安全</TabsTrigger>
                         <TabsTrigger value="guardian">守护</TabsTrigger>
                       </TabsList>
                     </div>
-                    <div className="min-h-0 flex-1 overflow-auto px-6 py-4">
+                    {/* tab 正文可能比容器高（模型/工具/守护几个 tab 尤其长），这里必须
+                        能滚动，否则在弹框里下半截字段连同保存按钮一起被裁掉。 */}
+                    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4">
                       {/* 基础 */}
                       <TabsContent value="basic" className="space-y-4">
                         <div className="space-y-2">
@@ -815,6 +850,19 @@ export default function AgentManagerWorkspace({
                           <Switch
                             checked={form.enabled}
                             onCheckedChange={(v) => setField("enabled", v)}
+                          />
+                        </div>
+                        <div className="flex items-start justify-between gap-4">
+                          <div className="space-y-1">
+                            <Label>团队共享</Label>
+                            <p className="text-xs text-muted-foreground">
+                              开启后同团队成员可见并可用此 Agent（仍只有你能改配置、删除）。
+                              关闭则仅自己可见。
+                            </p>
+                          </div>
+                          <Switch
+                            checked={form.isTeamShared}
+                            onCheckedChange={(v) => setField("isTeamShared", v)}
                           />
                         </div>
                       </TabsContent>
@@ -888,6 +936,44 @@ export default function AgentManagerWorkspace({
                         <p className="text-xs text-muted-foreground">
                           子 Agent 用于并行子任务；留空则与主 Agent 用同一 Key 和模型。
                         </p>
+                        {/* 定时任务：网关 Key + 模型（可留空 = 跟随主） */}
+                        <div className="space-y-2 border-t pt-4">
+                          <Label>定时任务 API Key</Label>
+                          <SearchableSelect
+                            value={form.scheduledApiKeyId ? String(form.scheduledApiKeyId) : ""}
+                            placeholder="跟随主 Agent"
+                            searchPlaceholder="搜索 Key..."
+                            emptyText="无匹配的 Key"
+                            options={[
+                              { value: "0", label: "跟随主 Agent" },
+                              ...keyOptions,
+                            ]}
+                            onChange={(v) =>
+                              setForm((f) => ({
+                                ...f,
+                                scheduledApiKeyId: v === "0" ? null : Number(v),
+                                scheduledModel: "",
+                              }))
+                            }
+                          />
+                        </div>
+                        {form.scheduledApiKeyId ? (
+                          <div className="space-y-2">
+                            <Label>定时任务模型</Label>
+                            <SearchableSelect
+                              value={form.scheduledModel}
+                              placeholder="选择模型"
+                              searchPlaceholder="搜索模型..."
+                              emptyText="无可用模型"
+                              options={modelOptions(scheduledModels)}
+                              onChange={(v) => setField("scheduledModel", v)}
+                            />
+                          </div>
+                        ) : null}
+                        <p className="text-xs text-muted-foreground">
+                          定时任务到点无人值守执行，通常适合选一个更便宜、更稳的模型；留空则与主
+                          Agent 用同一 Key 和模型。单个定时任务还可以在任务里单独指定模型，优先于这里。
+                        </p>
                         <div className="flex items-center justify-between">
                           <Label>思考模式</Label>
                           <Switch
@@ -915,21 +1001,59 @@ export default function AgentManagerWorkspace({
                             </Select>
                           </div>
                         )}
+                        <div className="space-y-2">
+                          <Label>限流自动重试次数</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            max={10}
+                            value={form.llmRetry429}
+                            onChange={(e) => setField("llmRetry429", Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
+                          />
+                          <p className="text-xs text-muted-foreground">
+                            上游临时限流（429）时 Agent 自动带退避重试的次数；0 = 关闭。
+                            白名单/渠道禁用等配置类失败不会自动重试，需在页面手动重试。
+                          </p>
+                        </div>
                       </TabsContent>
 
                       {/* 工具 */}
                       <TabsContent value="tools" className="space-y-4">
                         <div className="space-y-2">
-                          <Label>内置工具</Label>
+                          <Label>一级工具（随 Agent 固定挂载）</Label>
                           <p className="text-xs text-muted-foreground">
-                            以下工具随 Agent 固定挂载，无需配置。
+                            来源：GET /agent/tools/schema。{toolsLoading ? "加载中…" : "已加载"}。
+                            MCP 方法与 scheduler 走 <code>capability_call</code>，不作为独立一级工具展示。
                           </p>
-                          <div className="flex flex-wrap gap-1.5">
-                            {BUILTIN_TOOLS.map((t) => (
-                              <Badge key={t} variant="secondary" className="font-mono text-[11px]">
-                                {t}
-                              </Badge>
-                            ))}
+                          <div className="grid gap-2 md:grid-cols-2">
+                            {builtinTools.map((t) => {
+                              const isCapabilityCall = t.name === "capability_call"
+                              return (
+                                <div
+                                  key={t.name}
+                                  className="rounded-lg border p-3"
+                                  title={t.description}
+                                >
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-[12px] font-medium">{t.name}</span>
+                                    {isCapabilityCall && (
+                                      <Badge variant="outline" className="text-[10px]" title="二级能力入口">
+                                        二级能力入口
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
+                                    {t.description}
+                                  </p>
+                                  {isCapabilityCall && (
+                                    <p className="mt-1 text-[10px] text-muted-foreground">
+                                      通过 <code>capability_call(name="service.method")</code> 调用 MCP 方法 / scheduler；
+                                      具体可用方法见会话系统提示词的 [Available Capabilities]。
+                                    </p>
+                                  )}
+                                </div>
+                              )
+                            })}
                           </div>
                         </div>
                         <div className="flex items-center justify-between border-t pt-4">
@@ -942,13 +1066,58 @@ export default function AgentManagerWorkspace({
                             onCheckedChange={(v) => setField("schedulerEnabled", v)}
                           />
                         </div>
-                        <McpServiceSection
-                          available={availableMcp}
-                          loading={mcpLoading}
-                          onLoad={ensureAvailableMcp}
-                          selected={form.mcpServers}
-                          onChange={(next) => setField("mcpServers", next)}
+                      </TabsContent>
+
+                      {/* MCP：管理该 Agent 可使用的 MCP 及子项（增删改 + 临时启停） */}
+                      <TabsContent value="mcp-user" className="h-full min-h-0 !space-y-0">
+                        <AgentPrincipalSection
+                          agentId={isNew ? null : selectedId}
+                          boundId={form.mcpUserId}
+                          editorRef={mcpEditorRef}
                         />
+                      </TabsContent>
+
+                      {/* SOP：只读展示当前 Agent 生效的 SOP；安装/绑定在资源管理页统一规划。 */}
+                      <TabsContent value="sops" className="space-y-3">
+                        {isNew ? (
+                          <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                            请先创建 Agent。
+                          </div>
+                        ) : sopsLoading ? (
+                          <div className="flex justify-center py-8"><Spinner className="size-5" /></div>
+                        ) : availableSops.length === 0 ? (
+                          <div className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                            当前 Agent 暂无生效的 SOP。
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <div>
+                              <Label>当前 Agent 生效的 SOP</Label>
+                              <p className="text-xs text-muted-foreground">
+                                只读视图：内置 SOP 自动生效，自定义 SOP 经 per-Agent 绑定后生效，
+                                私有蒸馏 SOP 为 Agent 自身沉淀。安装/绑定交互在「资源管理 → SOP」统一规划。
+                              </p>
+                            </div>
+                            {/* 外层 tab 容器已可滚动，这里不再自带滚动条，避免嵌套两条。 */}
+                            <div className="space-y-2">
+                              {availableSops.map((sop) => (
+                                <div key={sop.id} className="flex items-start gap-3 rounded-lg border p-3">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-medium">{sop.name}</span>
+                                      {sop.is_builtin && <Badge variant="secondary" title="系统内置，自动生效">内置</Badge>}
+                                      {sop.filename?.startsWith("private/") && <Badge variant="outline">私有蒸馏</Badge>}
+                                      {!sop.is_builtin && !sop.filename?.startsWith("private/") && (
+                                        <Badge variant="outline" title="自定义 SOP，经绑定生效">自定义</Badge>
+                                      )}
+                                    </div>
+                                    <p className="mt-1 text-xs text-muted-foreground">{sop.description || sop.filename}</p>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </TabsContent>
 
                       {/* 记忆 */}
@@ -1004,6 +1173,33 @@ export default function AgentManagerWorkspace({
                           <p className="text-xs text-muted-foreground">
                             逗号分隔。Agent 的文件工具不会触碰匹配这些模式的路径。
                           </p>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>审批等待上限（秒）</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            max={604800}
+                            value={form.approvalTimeoutSeconds}
+                            onChange={(e) => setField("approvalTimeoutSeconds", Math.max(0, Number(e.target.value) || 0))}
+                          />
+                          <p className="text-xs text-muted-foreground">
+                            code_run / 节点命令这类需确认的工具，等你裁决的最长时间。0 = 不过期，一直等到有人处理；
+                            其余取值范围 60 秒到 7 天（默认 86400，即 1 天）。超时会中止本轮，而不是当作拒绝后继续调用模型。
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-between border-t pt-4">
+                          <div>
+                            <Label>允许浏览器执行 code_run</Label>
+                            <p className="text-xs text-muted-foreground">
+                              浏览器插件对话面板里能否运行 code_run。默认关闭：Agent 会拒绝执行并提示开启。
+                              开启后仍需逐次审批——面板会展示完整代码，由用户点「允许」后执行一次。
+                            </p>
+                          </div>
+                          <Switch
+                            checked={form.browserCodeRunEnabled}
+                            onCheckedChange={(v) => setField("browserCodeRunEnabled", v)}
+                          />
                         </div>
                         <div className="space-y-1 border-t pt-4 text-xs text-muted-foreground">
                           <div>

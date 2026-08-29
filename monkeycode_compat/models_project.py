@@ -28,12 +28,15 @@ class Project(Model):
     branch = fields.CharField(max_length=255, null=True)
     git_identity_id = fields.UUIDField(null=True)
     env_variables = fields.JSONField(null=True)
+    # 团队共享：true 时同 team 成员可访问（read_write）；false 仅 owner + 显式协作者。
+    is_team_shared = fields.BooleanField(default=False)
+    team_id = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
         table = "mc_projects"
-        indexes = (("user_id",),)
+        indexes = (("user_id",), ("team_id",))
 
 
 class ProjectIssue(Model):
@@ -53,6 +56,8 @@ class ProjectIssue(Model):
     summary = fields.TextField(null=True)
     assignee_id = fields.UUIDField(null=True)
     priority = fields.IntField(default=2)  # ProjectIssuePriority
+    # 自由字符串标签列表（对标 TeamSkill.tags 的 free-form 形态，不做独立标签表）
+    tags = fields.JSONField(default=list)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
     closed_at = fields.DatetimeField(null=True)

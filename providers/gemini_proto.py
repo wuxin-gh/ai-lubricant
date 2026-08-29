@@ -11,6 +11,8 @@ import time
 import uuid
 from urllib.parse import quote
 
+from loguru import logger
+
 
 def gemini_model_name(model_id: str) -> str:
     """Normalize a model id to the ``models/<name>`` form used in URL paths."""
@@ -166,6 +168,15 @@ def _tool_calls_to_parts(tool_calls: list[dict]) -> list[dict]:
         name = fn.get("name") or call.get("name")
         if not name:
             continue
+        # fn.name missing → fell back to the non-standard call["name"]. This
+        # recovers the tool name but call["args"] (display shape) is not probed,
+        # so arguments are lost. Surface it: the caller should send wire shape.
+        if not fn.get("name") and call.get("name"):
+            logger.warning(
+                "_tool_calls_to_parts: tool_call has no function.name — recovered "
+                "name from non-standard call.name but arguments may be lost. "
+                "Caller must send wire shape {id, type, function: {name, arguments}}."
+            )
         args = fn.get("arguments") or call.get("arguments") or {}
         if isinstance(args, str):
             try:

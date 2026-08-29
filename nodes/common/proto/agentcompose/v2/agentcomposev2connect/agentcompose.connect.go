@@ -143,6 +143,15 @@ const (
 	// NodeServiceUpdatePublicIPLookupConfigProcedure is the fully-qualified name of the NodeService's
 	// UpdatePublicIPLookupConfig RPC.
 	NodeServiceUpdatePublicIPLookupConfigProcedure = "/agentcompose.v2.NodeService/UpdatePublicIPLookupConfig"
+	// NodeServiceGetNodeProxyConfigProcedure is the fully-qualified name of the NodeService's
+	// GetNodeProxyConfig RPC.
+	NodeServiceGetNodeProxyConfigProcedure = "/agentcompose.v2.NodeService/GetNodeProxyConfig"
+	// NodeServiceUpdateNodeProxyConfigProcedure is the fully-qualified name of the NodeService's
+	// UpdateNodeProxyConfig RPC.
+	NodeServiceUpdateNodeProxyConfigProcedure = "/agentcompose.v2.NodeService/UpdateNodeProxyConfig"
+	// NodeServiceSetNodeLastProxyProcedure is the fully-qualified name of the NodeService's
+	// SetNodeLastProxy RPC.
+	NodeServiceSetNodeLastProxyProcedure = "/agentcompose.v2.NodeService/SetNodeLastProxy"
 	// NodeServiceSetNodeCapacityProcedure is the fully-qualified name of the NodeService's
 	// SetNodeCapacity RPC.
 	NodeServiceSetNodeCapacityProcedure = "/agentcompose.v2.NodeService/SetNodeCapacity"
@@ -151,6 +160,15 @@ const (
 	// NodeServiceManageEditorProcedure is the fully-qualified name of the NodeService's ManageEditor
 	// RPC.
 	NodeServiceManageEditorProcedure = "/agentcompose.v2.NodeService/ManageEditor"
+	// NodeServiceManageNodeEnvironmentProcedure is the fully-qualified name of the NodeService's
+	// ManageNodeEnvironment RPC.
+	NodeServiceManageNodeEnvironmentProcedure = "/agentcompose.v2.NodeService/ManageNodeEnvironment"
+	// NodeServiceSyncNodeEnvironmentProcedure is the fully-qualified name of the NodeService's
+	// SyncNodeEnvironment RPC.
+	NodeServiceSyncNodeEnvironmentProcedure = "/agentcompose.v2.NodeService/SyncNodeEnvironment"
+	// NodeServiceInspectNodeEnvironmentProcedure is the fully-qualified name of the NodeService's
+	// InspectNodeEnvironment RPC.
+	NodeServiceInspectNodeEnvironmentProcedure = "/agentcompose.v2.NodeService/InspectNodeEnvironment"
 	// NodeServiceSelfUpgradeNodeProcedure is the fully-qualified name of the NodeService's
 	// SelfUpgradeNode RPC.
 	NodeServiceSelfUpgradeNodeProcedure = "/agentcompose.v2.NodeService/SelfUpgradeNode"
@@ -1397,9 +1415,24 @@ type NodeServiceClient interface {
 	ListNodes(context.Context, *connect.Request[v2.ListNodesRequest]) (*connect.Response[v2.ListNodesResponse], error)
 	GetPublicIPLookupConfig(context.Context, *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
 	UpdatePublicIPLookupConfig(context.Context, *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
+	GetNodeProxyConfig(context.Context, *connect.Request[v2.GetNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error)
+	UpdateNodeProxyConfig(context.Context, *connect.Request[v2.UpdateNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error)
+	SetNodeLastProxy(context.Context, *connect.Request[v2.SetNodeLastProxyRequest]) (*connect.Response[v2.SetNodeLastProxyResponse], error)
 	SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error)
 	MoveNode(context.Context, *connect.Request[v2.MoveNodeRequest]) (*connect.Response[v2.MoveNodeResponse], error)
 	ManageEditor(context.Context, *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error)
+	// ManageNodeEnvironment creates or removes one named shared environment on a
+	// node host. The environment is a persistent HOME a session can run against
+	// (env_mode="shared"), so installed dependencies and CLI login state outlive
+	// any single task. The node owns the on-disk layout; this call carries only
+	// the id. Create is idempotent.
+	ManageNodeEnvironment(context.Context, *connect.Request[v2.ManageNodeEnvironmentRequest]) (*connect.Response[v2.ManageNodeEnvironmentResponse], error)
+	// SyncNodeEnvironment installs the exact desired skill/plugin set into a shared
+	// environment's HOME (environment maintenance — the real install/uninstall).
+	SyncNodeEnvironment(context.Context, *connect.Request[v2.SyncNodeEnvironmentRequest]) (*connect.Response[v2.SyncNodeEnvironmentResponse], error)
+	// InspectNodeEnvironment reports what is physically installed in an
+	// environment HOME so the caller can diff it against the configured set.
+	InspectNodeEnvironment(context.Context, *connect.Request[v2.InspectNodeEnvironmentRequest]) (*connect.Response[v2.InspectNodeEnvironmentResponse], error)
 	SelfUpgradeNode(context.Context, *connect.Request[v2.SelfUpgradeNodeRequest]) (*connect.Response[v2.SelfUpgradeNodeResponse], error)
 	RuntimeUpgradeNode(context.Context, *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error)
 	HostExec(context.Context, *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error)
@@ -1505,6 +1538,24 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(nodeServiceMethods.ByName("UpdatePublicIPLookupConfig")),
 			connect.WithClientOptions(opts...),
 		),
+		getNodeProxyConfig: connect.NewClient[v2.GetNodeProxyConfigRequest, v2.NodeProxyConfig](
+			httpClient,
+			baseURL+NodeServiceGetNodeProxyConfigProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("GetNodeProxyConfig")),
+			connect.WithClientOptions(opts...),
+		),
+		updateNodeProxyConfig: connect.NewClient[v2.UpdateNodeProxyConfigRequest, v2.NodeProxyConfig](
+			httpClient,
+			baseURL+NodeServiceUpdateNodeProxyConfigProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("UpdateNodeProxyConfig")),
+			connect.WithClientOptions(opts...),
+		),
+		setNodeLastProxy: connect.NewClient[v2.SetNodeLastProxyRequest, v2.SetNodeLastProxyResponse](
+			httpClient,
+			baseURL+NodeServiceSetNodeLastProxyProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("SetNodeLastProxy")),
+			connect.WithClientOptions(opts...),
+		),
 		setNodeCapacity: connect.NewClient[v2.SetNodeCapacityRequest, v2.SetNodeCapacityResponse](
 			httpClient,
 			baseURL+NodeServiceSetNodeCapacityProcedure,
@@ -1521,6 +1572,24 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			httpClient,
 			baseURL+NodeServiceManageEditorProcedure,
 			connect.WithSchema(nodeServiceMethods.ByName("ManageEditor")),
+			connect.WithClientOptions(opts...),
+		),
+		manageNodeEnvironment: connect.NewClient[v2.ManageNodeEnvironmentRequest, v2.ManageNodeEnvironmentResponse](
+			httpClient,
+			baseURL+NodeServiceManageNodeEnvironmentProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("ManageNodeEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		syncNodeEnvironment: connect.NewClient[v2.SyncNodeEnvironmentRequest, v2.SyncNodeEnvironmentResponse](
+			httpClient,
+			baseURL+NodeServiceSyncNodeEnvironmentProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("SyncNodeEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		inspectNodeEnvironment: connect.NewClient[v2.InspectNodeEnvironmentRequest, v2.InspectNodeEnvironmentResponse](
+			httpClient,
+			baseURL+NodeServiceInspectNodeEnvironmentProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("InspectNodeEnvironment")),
 			connect.WithClientOptions(opts...),
 		),
 		selfUpgradeNode: connect.NewClient[v2.SelfUpgradeNodeRequest, v2.SelfUpgradeNodeResponse](
@@ -1658,9 +1727,15 @@ type nodeServiceClient struct {
 	listNodes                   *connect.Client[v2.ListNodesRequest, v2.ListNodesResponse]
 	getPublicIPLookupConfig     *connect.Client[v2.GetPublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig]
 	updatePublicIPLookupConfig  *connect.Client[v2.UpdatePublicIPLookupConfigRequest, v2.NodePublicIPLookupConfig]
+	getNodeProxyConfig          *connect.Client[v2.GetNodeProxyConfigRequest, v2.NodeProxyConfig]
+	updateNodeProxyConfig       *connect.Client[v2.UpdateNodeProxyConfigRequest, v2.NodeProxyConfig]
+	setNodeLastProxy            *connect.Client[v2.SetNodeLastProxyRequest, v2.SetNodeLastProxyResponse]
 	setNodeCapacity             *connect.Client[v2.SetNodeCapacityRequest, v2.SetNodeCapacityResponse]
 	moveNode                    *connect.Client[v2.MoveNodeRequest, v2.MoveNodeResponse]
 	manageEditor                *connect.Client[v2.ManageEditorRequest, v2.ManageEditorResponse]
+	manageNodeEnvironment       *connect.Client[v2.ManageNodeEnvironmentRequest, v2.ManageNodeEnvironmentResponse]
+	syncNodeEnvironment         *connect.Client[v2.SyncNodeEnvironmentRequest, v2.SyncNodeEnvironmentResponse]
+	inspectNodeEnvironment      *connect.Client[v2.InspectNodeEnvironmentRequest, v2.InspectNodeEnvironmentResponse]
 	selfUpgradeNode             *connect.Client[v2.SelfUpgradeNodeRequest, v2.SelfUpgradeNodeResponse]
 	runtimeUpgradeNode          *connect.Client[v2.RuntimeUpgradeNodeRequest, v2.RuntimeUpgradeNodeResponse]
 	hostExec                    *connect.Client[v2.HostExecRequest, v2.HostExecResponse]
@@ -1704,6 +1779,21 @@ func (c *nodeServiceClient) UpdatePublicIPLookupConfig(ctx context.Context, req 
 	return c.updatePublicIPLookupConfig.CallUnary(ctx, req)
 }
 
+// GetNodeProxyConfig calls agentcompose.v2.NodeService.GetNodeProxyConfig.
+func (c *nodeServiceClient) GetNodeProxyConfig(ctx context.Context, req *connect.Request[v2.GetNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error) {
+	return c.getNodeProxyConfig.CallUnary(ctx, req)
+}
+
+// UpdateNodeProxyConfig calls agentcompose.v2.NodeService.UpdateNodeProxyConfig.
+func (c *nodeServiceClient) UpdateNodeProxyConfig(ctx context.Context, req *connect.Request[v2.UpdateNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error) {
+	return c.updateNodeProxyConfig.CallUnary(ctx, req)
+}
+
+// SetNodeLastProxy calls agentcompose.v2.NodeService.SetNodeLastProxy.
+func (c *nodeServiceClient) SetNodeLastProxy(ctx context.Context, req *connect.Request[v2.SetNodeLastProxyRequest]) (*connect.Response[v2.SetNodeLastProxyResponse], error) {
+	return c.setNodeLastProxy.CallUnary(ctx, req)
+}
+
 // SetNodeCapacity calls agentcompose.v2.NodeService.SetNodeCapacity.
 func (c *nodeServiceClient) SetNodeCapacity(ctx context.Context, req *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error) {
 	return c.setNodeCapacity.CallUnary(ctx, req)
@@ -1717,6 +1807,21 @@ func (c *nodeServiceClient) MoveNode(ctx context.Context, req *connect.Request[v
 // ManageEditor calls agentcompose.v2.NodeService.ManageEditor.
 func (c *nodeServiceClient) ManageEditor(ctx context.Context, req *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error) {
 	return c.manageEditor.CallUnary(ctx, req)
+}
+
+// ManageNodeEnvironment calls agentcompose.v2.NodeService.ManageNodeEnvironment.
+func (c *nodeServiceClient) ManageNodeEnvironment(ctx context.Context, req *connect.Request[v2.ManageNodeEnvironmentRequest]) (*connect.Response[v2.ManageNodeEnvironmentResponse], error) {
+	return c.manageNodeEnvironment.CallUnary(ctx, req)
+}
+
+// SyncNodeEnvironment calls agentcompose.v2.NodeService.SyncNodeEnvironment.
+func (c *nodeServiceClient) SyncNodeEnvironment(ctx context.Context, req *connect.Request[v2.SyncNodeEnvironmentRequest]) (*connect.Response[v2.SyncNodeEnvironmentResponse], error) {
+	return c.syncNodeEnvironment.CallUnary(ctx, req)
+}
+
+// InspectNodeEnvironment calls agentcompose.v2.NodeService.InspectNodeEnvironment.
+func (c *nodeServiceClient) InspectNodeEnvironment(ctx context.Context, req *connect.Request[v2.InspectNodeEnvironmentRequest]) (*connect.Response[v2.InspectNodeEnvironmentResponse], error) {
+	return c.inspectNodeEnvironment.CallUnary(ctx, req)
 }
 
 // SelfUpgradeNode calls agentcompose.v2.NodeService.SelfUpgradeNode.
@@ -1832,9 +1937,24 @@ type NodeServiceHandler interface {
 	ListNodes(context.Context, *connect.Request[v2.ListNodesRequest]) (*connect.Response[v2.ListNodesResponse], error)
 	GetPublicIPLookupConfig(context.Context, *connect.Request[v2.GetPublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
 	UpdatePublicIPLookupConfig(context.Context, *connect.Request[v2.UpdatePublicIPLookupConfigRequest]) (*connect.Response[v2.NodePublicIPLookupConfig], error)
+	GetNodeProxyConfig(context.Context, *connect.Request[v2.GetNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error)
+	UpdateNodeProxyConfig(context.Context, *connect.Request[v2.UpdateNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error)
+	SetNodeLastProxy(context.Context, *connect.Request[v2.SetNodeLastProxyRequest]) (*connect.Response[v2.SetNodeLastProxyResponse], error)
 	SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error)
 	MoveNode(context.Context, *connect.Request[v2.MoveNodeRequest]) (*connect.Response[v2.MoveNodeResponse], error)
 	ManageEditor(context.Context, *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error)
+	// ManageNodeEnvironment creates or removes one named shared environment on a
+	// node host. The environment is a persistent HOME a session can run against
+	// (env_mode="shared"), so installed dependencies and CLI login state outlive
+	// any single task. The node owns the on-disk layout; this call carries only
+	// the id. Create is idempotent.
+	ManageNodeEnvironment(context.Context, *connect.Request[v2.ManageNodeEnvironmentRequest]) (*connect.Response[v2.ManageNodeEnvironmentResponse], error)
+	// SyncNodeEnvironment installs the exact desired skill/plugin set into a shared
+	// environment's HOME (environment maintenance — the real install/uninstall).
+	SyncNodeEnvironment(context.Context, *connect.Request[v2.SyncNodeEnvironmentRequest]) (*connect.Response[v2.SyncNodeEnvironmentResponse], error)
+	// InspectNodeEnvironment reports what is physically installed in an
+	// environment HOME so the caller can diff it against the configured set.
+	InspectNodeEnvironment(context.Context, *connect.Request[v2.InspectNodeEnvironmentRequest]) (*connect.Response[v2.InspectNodeEnvironmentResponse], error)
 	SelfUpgradeNode(context.Context, *connect.Request[v2.SelfUpgradeNodeRequest]) (*connect.Response[v2.SelfUpgradeNodeResponse], error)
 	RuntimeUpgradeNode(context.Context, *connect.Request[v2.RuntimeUpgradeNodeRequest]) (*connect.Response[v2.RuntimeUpgradeNodeResponse], error)
 	HostExec(context.Context, *connect.Request[v2.HostExecRequest]) (*connect.Response[v2.HostExecResponse], error)
@@ -1936,6 +2056,24 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(nodeServiceMethods.ByName("UpdatePublicIPLookupConfig")),
 		connect.WithHandlerOptions(opts...),
 	)
+	nodeServiceGetNodeProxyConfigHandler := connect.NewUnaryHandler(
+		NodeServiceGetNodeProxyConfigProcedure,
+		svc.GetNodeProxyConfig,
+		connect.WithSchema(nodeServiceMethods.ByName("GetNodeProxyConfig")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceUpdateNodeProxyConfigHandler := connect.NewUnaryHandler(
+		NodeServiceUpdateNodeProxyConfigProcedure,
+		svc.UpdateNodeProxyConfig,
+		connect.WithSchema(nodeServiceMethods.ByName("UpdateNodeProxyConfig")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceSetNodeLastProxyHandler := connect.NewUnaryHandler(
+		NodeServiceSetNodeLastProxyProcedure,
+		svc.SetNodeLastProxy,
+		connect.WithSchema(nodeServiceMethods.ByName("SetNodeLastProxy")),
+		connect.WithHandlerOptions(opts...),
+	)
 	nodeServiceSetNodeCapacityHandler := connect.NewUnaryHandler(
 		NodeServiceSetNodeCapacityProcedure,
 		svc.SetNodeCapacity,
@@ -1952,6 +2090,24 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 		NodeServiceManageEditorProcedure,
 		svc.ManageEditor,
 		connect.WithSchema(nodeServiceMethods.ByName("ManageEditor")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceManageNodeEnvironmentHandler := connect.NewUnaryHandler(
+		NodeServiceManageNodeEnvironmentProcedure,
+		svc.ManageNodeEnvironment,
+		connect.WithSchema(nodeServiceMethods.ByName("ManageNodeEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceSyncNodeEnvironmentHandler := connect.NewUnaryHandler(
+		NodeServiceSyncNodeEnvironmentProcedure,
+		svc.SyncNodeEnvironment,
+		connect.WithSchema(nodeServiceMethods.ByName("SyncNodeEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	nodeServiceInspectNodeEnvironmentHandler := connect.NewUnaryHandler(
+		NodeServiceInspectNodeEnvironmentProcedure,
+		svc.InspectNodeEnvironment,
+		connect.WithSchema(nodeServiceMethods.ByName("InspectNodeEnvironment")),
 		connect.WithHandlerOptions(opts...),
 	)
 	nodeServiceSelfUpgradeNodeHandler := connect.NewUnaryHandler(
@@ -2090,12 +2246,24 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 			nodeServiceGetPublicIPLookupConfigHandler.ServeHTTP(w, r)
 		case NodeServiceUpdatePublicIPLookupConfigProcedure:
 			nodeServiceUpdatePublicIPLookupConfigHandler.ServeHTTP(w, r)
+		case NodeServiceGetNodeProxyConfigProcedure:
+			nodeServiceGetNodeProxyConfigHandler.ServeHTTP(w, r)
+		case NodeServiceUpdateNodeProxyConfigProcedure:
+			nodeServiceUpdateNodeProxyConfigHandler.ServeHTTP(w, r)
+		case NodeServiceSetNodeLastProxyProcedure:
+			nodeServiceSetNodeLastProxyHandler.ServeHTTP(w, r)
 		case NodeServiceSetNodeCapacityProcedure:
 			nodeServiceSetNodeCapacityHandler.ServeHTTP(w, r)
 		case NodeServiceMoveNodeProcedure:
 			nodeServiceMoveNodeHandler.ServeHTTP(w, r)
 		case NodeServiceManageEditorProcedure:
 			nodeServiceManageEditorHandler.ServeHTTP(w, r)
+		case NodeServiceManageNodeEnvironmentProcedure:
+			nodeServiceManageNodeEnvironmentHandler.ServeHTTP(w, r)
+		case NodeServiceSyncNodeEnvironmentProcedure:
+			nodeServiceSyncNodeEnvironmentHandler.ServeHTTP(w, r)
+		case NodeServiceInspectNodeEnvironmentProcedure:
+			nodeServiceInspectNodeEnvironmentHandler.ServeHTTP(w, r)
 		case NodeServiceSelfUpgradeNodeProcedure:
 			nodeServiceSelfUpgradeNodeHandler.ServeHTTP(w, r)
 		case NodeServiceRuntimeUpgradeNodeProcedure:
@@ -2163,6 +2331,18 @@ func (UnimplementedNodeServiceHandler) UpdatePublicIPLookupConfig(context.Contex
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.UpdatePublicIPLookupConfig is not implemented"))
 }
 
+func (UnimplementedNodeServiceHandler) GetNodeProxyConfig(context.Context, *connect.Request[v2.GetNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.GetNodeProxyConfig is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) UpdateNodeProxyConfig(context.Context, *connect.Request[v2.UpdateNodeProxyConfigRequest]) (*connect.Response[v2.NodeProxyConfig], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.UpdateNodeProxyConfig is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) SetNodeLastProxy(context.Context, *connect.Request[v2.SetNodeLastProxyRequest]) (*connect.Response[v2.SetNodeLastProxyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.SetNodeLastProxy is not implemented"))
+}
+
 func (UnimplementedNodeServiceHandler) SetNodeCapacity(context.Context, *connect.Request[v2.SetNodeCapacityRequest]) (*connect.Response[v2.SetNodeCapacityResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.SetNodeCapacity is not implemented"))
 }
@@ -2173,6 +2353,18 @@ func (UnimplementedNodeServiceHandler) MoveNode(context.Context, *connect.Reques
 
 func (UnimplementedNodeServiceHandler) ManageEditor(context.Context, *connect.Request[v2.ManageEditorRequest]) (*connect.Response[v2.ManageEditorResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.ManageEditor is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) ManageNodeEnvironment(context.Context, *connect.Request[v2.ManageNodeEnvironmentRequest]) (*connect.Response[v2.ManageNodeEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.ManageNodeEnvironment is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) SyncNodeEnvironment(context.Context, *connect.Request[v2.SyncNodeEnvironmentRequest]) (*connect.Response[v2.SyncNodeEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.SyncNodeEnvironment is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) InspectNodeEnvironment(context.Context, *connect.Request[v2.InspectNodeEnvironmentRequest]) (*connect.Response[v2.InspectNodeEnvironmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("agentcompose.v2.NodeService.InspectNodeEnvironment is not implemented"))
 }
 
 func (UnimplementedNodeServiceHandler) SelfUpgradeNode(context.Context, *connect.Request[v2.SelfUpgradeNodeRequest]) (*connect.Response[v2.SelfUpgradeNodeResponse], error) {

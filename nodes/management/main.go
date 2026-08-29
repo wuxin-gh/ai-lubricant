@@ -56,7 +56,10 @@ func main() {
 	}
 	defer instance.Close()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// Same as the execution binary: log to stderr plus a rotating file under the
+	// install dir. The file name carries the binary, so the two roles sharing one
+	// install dir never write to the same file.
+	logger := agent.SetupLogger("info")
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

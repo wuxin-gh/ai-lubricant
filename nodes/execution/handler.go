@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"model-api/nodes/common/agent"
 	agentcomposev2 "model-api/nodes/common/proto/agentcompose/v2"
@@ -21,6 +22,12 @@ type sessionOptions struct {
 	workRoot  string
 	providers []string
 	docker    bool
+	// systemEnvAllowed opts this node into env_mode="system", where a session's
+	// editor runs against the node operator's real HOME (installed toolchain and
+	// CLI login state) instead of an isolated one. That hands the whole home —
+	// ssh keys, provider credentials — to the agent, so it stays off unless the
+	// operator asks for it and the node refuses the mode otherwise.
+	systemEnvAllowed bool
 }
 
 // Handler is the execution node's downstream command handler. It owns the
@@ -29,30 +36,37 @@ type sessionOptions struct {
 type Handler struct {
 	sessions  *sessionManager
 	terminals *agent.TerminalManager
+	toolruns  *agent.ToolRunManager
 }
 
 // NewHandler builds an execution handler bound to the given client. The session
 // manager's upstream callbacks send on the client's live stream, so output and
 // results survive reconnects (the client re-points the stream underneath).
-func NewHandler(c *agent.Client, workRoot string, providers []string, docker bool) *Handler {
-	opts := sessionOptions{workRoot: workRoot, providers: providers, docker: docker}
-	sessions := newSessionManager(opts, c.Logger(), c.EmitUpstream, c.EmitUpstream, c.EmitUpstream)
+func NewHandler(c *agent.Client, workRoot string, providers []string, docker bool, systemEnvAllowed bool) *Handler {
+	opts := sessionOptions{workRoot: workRoot, providers: providers, docker: docker, systemEnvAllowed: systemEnvAllowed}
+	sessions := newSessionManager(opts, c.Logger(), c.EmitUpstream, c.EmitUpstream, c.EmitUpstream, c.EmitUpstream)
 	terminals := agent.NewTerminalManager(c.EmitUpstream, c.Logger())
 	terminals.StartReaper()
+	toolruns := agent.NewToolRunManager(c.EmitUpstream, c.Logger())
 	return &Handler{
 		sessions:  sessions,
 		terminals: terminals,
+		toolruns:  toolruns,
 	}
 }
 
 // ActiveSessionIDs implements agent.DownstreamHandler.
 func (h *Handler) ActiveSessionIDs() []string { return h.sessions.activeIDs() }
 
+// ActiveToolRuns reports tunnel daemons that survived a control-stream drop.
+func (h *Handler) ActiveToolRuns() []*agentcomposev2.NodeActiveToolRun {
+	return h.toolruns.ActiveRuns()
+}
+
 // StopAll implements agent.DownstreamHandler: on a connection drop, stop the
 // running editor processes but keep the sessions and their working dirs so a
-// reconnect can resume. Host terminals are detached from the old stream but
-// keep their PTYs and foreground processes until an explicit close or the node
-// terminal reaper expires them.
+// reconnect can resume. Host terminals and tunnel daemons survive: the next
+// heartbeat advertises them for server-side reconciliation.
 func (h *Handler) StopAll() {
 	h.sessions.stopAll()
 	h.terminals.DetachAll()
@@ -121,6 +135,29 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 			version, err := manageEditor(ctx, spec)
 			c.SendEditorAck(frameID, err, version)
 		}(payload.ManageEditor)
+	case *agentcomposev2.NodeDownstreamFrame_ManageEnvironment:
+		// Create/remove a named shared environment directory on this host. Disk
+		// work only (mkdir/remove), so it is cheap, but run it off the dispatch
+		// loop anyway so a slow filesystem cannot stall heartbeats.
+		go func(spec *agentcomposev2.NodeManageEnvironment) {
+			err := h.sessions.manageEnvironment(ctx, spec)
+			c.SendAck(frameID, err, nil)
+		}(payload.ManageEnvironment)
+	case *agentcomposev2.NodeDownstreamFrame_SyncEnvironment:
+		// Environment maintenance: download/lay out the desired skill+plugin set
+		// in the env HOME. These are real downloads (same path as session resource
+		// sync), so it must run off the dispatch loop.
+		go func(spec *agentcomposev2.NodeSyncEnvironment) {
+			err := h.sessions.syncEnvironment(ctx, spec)
+			c.SendAck(frameID, err, nil)
+		}(payload.SyncEnvironment)
+	case *agentcomposev2.NodeDownstreamFrame_InspectEnvironment:
+		// Report what is physically installed in the env HOME so the server can
+		// diff it against the configured set. Directory listing only.
+		go func(spec *agentcomposev2.NodeInspectEnvironment) {
+			inventory, err := h.sessions.inspectEnvironment(spec)
+			c.SendEnvironmentInventoryAck(frameID, err, inventory)
+		}(payload.InspectEnvironment)
 	case *agentcomposev2.NodeDownstreamFrame_SelfUpgrade:
 		// Download a replacement binary and restart. Ack "accepted" first (the
 		// connection drops when we restart, so a post-restart ack is impossible);
@@ -131,7 +168,7 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 			"download_url", payload.SelfUpgrade.GetDownloadUrl())
 		c.SendAck(frameID, nil, nil)
 		go func(spec *agentcomposev2.NodeSelfUpgrade) {
-			if err := agent.SelfUpgrade(ctx, spec, c.Logger()); err != nil {
+			if err := agent.SelfUpgrade(ctx, spec, c.Logger(), c.DownloadProxy()); err != nil {
 				if agent.IsRestartExit(err) {
 					c.Logger().Info("self-upgrade: restarting into new binary")
 					os.Exit(0)
@@ -144,7 +181,7 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 		// archive has been verified and activated so the service can refresh its
 		// runtime_version label immediately.
 		go func(spec *agentcomposev2.NodeRuntimeUpgrade) {
-			err := agent.RuntimeUpgrade(ctx, spec, c.Logger())
+			err := agent.RuntimeUpgrade(ctx, spec, c.Logger(), c.DownloadProxy())
 			c.SendAck(frameID, err, nil)
 		}(payload.RuntimeUpgrade)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalOpen:
@@ -156,13 +193,28 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 		// dir on the node and open the shell there — the server never learns (or
 		// dictates) the node-local absolute path. An unknown session falls back
 		// to the frame's explicit cwd (else node home) rather than failing.
+		//
+		// An env_id instead opens a MAINTENANCE shell inside a shared
+		// environment: the node resolves the env dir and points the shell's HOME
+		// at it, so installing deps or logging a CLI in lands in the environment
+		// rather than the operator's own home. env_id wins over session_id — a
+		// maintenance shell targets the environment, not a session.
 		spec := payload.TerminalOpen
-		if sid := spec.GetSessionId(); sid != "" {
+		var extraEnv []string
+		if envID := strings.TrimSpace(spec.GetEnvId()); envID != "" {
+			dir := h.sessions.envDir(envID)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				c.Logger().Error("environment terminal: prepare dir failed", "env_id", envID, "error", err)
+			} else {
+				spec.Cwd = dir
+				extraEnv = []string{"HOME=" + dir, "USERPROFILE=" + dir}
+			}
+		} else if sid := spec.GetSessionId(); sid != "" {
 			if dir := h.sessions.workspaceDir(sid); dir != "" {
 				spec.Cwd = dir
 			}
 		}
-		h.terminals.Open(spec)
+		h.terminals.Open(spec, extraEnv...)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalInput:
 		h.terminals.Input(payload.TerminalInput)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalResize:
@@ -199,6 +251,12 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 				Frame: &agentcomposev2.NodeUpstreamFrame_FileUploadResult{FileUploadResult: result},
 			})
 		}(payload.FileUpload)
+	case *agentcomposev2.NodeDownstreamFrame_ToolRunRequest:
+		// Long-running external CLI (tunnel manager). Start is non-blocking;
+		// output + exit are streamed as NodeToolRunEvent frames by run_id.
+		h.toolruns.Start(payload.ToolRunRequest)
+	case *agentcomposev2.NodeDownstreamFrame_ToolRunStop:
+		h.toolruns.Stop(payload.ToolRunStop)
 	default:
 		c.Logger().Warn("unexpected downstream frame for execution node", "type", fmt.Sprintf("%T", frame.GetFrame()))
 	}

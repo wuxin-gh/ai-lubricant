@@ -73,6 +73,9 @@ def test_mail_manifest_uses_uniform_resources_and_query_action():
     assert resources["upstream_accounts"]["binding"] == "shared"
     assert resources["upstream_accounts"]["storage"]["handler"] == "mail-account"
     assert resources["upstream_accounts"]["storage"]["configType"] == "mail_account"
+    suffix_schema = resources["upstream_accounts"]["schema"]["properties"]["mail_suffix"]
+    assert suffix_schema["type"] == "string"
+    assert "mail_suffix" in resources["upstream_accounts"]["ui"]["order"]
     assert resources["address_mappings"]["binding"] == "shared"
     assert resources["address_mappings"]["relation"]["parentResource"] == "upstream_accounts"
     assert m["config"]["actions"]["query_messages"]["binding"] == "mail.query_messages"

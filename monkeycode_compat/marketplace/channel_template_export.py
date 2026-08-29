@@ -6,9 +6,10 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from channel import normalize_model_id_rewrite_rules
+
 SCHEMA = "model-api.channel-template/v1"
 _SAFE_RE = re.compile(r"[^a-z0-9._-]+")
-_BUILTIN_BASE_URLS = {"xiaomi": "https://aistudio.xiaomimimo.com"}
 
 
 def _safe_base_url(value: Any) -> str:
@@ -70,32 +71,70 @@ def _protocol_rows(cfg: dict) -> list[dict]:
     return rows
 
 
+_FREEZE_MODE_MAP = {
+    "no_freeze": ("account", "none", 0),
+    "account_daily": ("account", "today", 0),
+    "account_model_daily": ("account_model", "today", 0),
+    "account_permanent": ("account", "disabled", 0),
+    "fixed_duration": ("account", "seconds", None),
+    "account_model_fixed": ("account_model", "seconds", None),
+    "account_model_weekly": ("account_model", "week", 0),
+    "account_model_monthly": ("account_model", "month", 0),
+    "channel_fixed": ("channel", "seconds", None),
+    "channel_model_fixed": ("channel_model", "seconds", None),
+}
+
+
+def _freeze_rule(item: dict) -> dict:
+    """归一化单条冻结规则到 object/period/value 三字段口径。
+
+    优先用新字段（freeze_object/freeze_period/freeze_value）；只有旧 freeze_mode/
+    freeze_seconds 时按映射转换，保证导出的模板与平台冻结规则口径一致。
+    """
+    base = {
+        "condition": str(item.get("condition") or "status_code"),
+        "key": str(item.get("key") or ""),
+        "operator": str(item.get("operator") or "=="),
+        "value": str(item.get("value") or ""),
+        # 规则开关随模板走；缺省为开，导入端才不会把老模板的规则当停用。
+        "enabled": item.get("enabled", True) is not False,
+    }
+    if item.get("freeze_object") or item.get("freeze_period"):
+        base["freeze_object"] = str(item.get("freeze_object") or "account")
+        base["freeze_period"] = str(item.get("freeze_period") or "seconds")
+        base["freeze_value"] = max(0, int(item.get("freeze_value") or 0))
+        return base
+    mode = str(item.get("freeze_mode") or "fixed_duration").strip().lower()
+    obj, period, fixed = _FREEZE_MODE_MAP.get(mode, ("account", "seconds", None))
+    try:
+        value = int(item.get("freeze_seconds") or 0) if fixed is None else fixed
+    except (TypeError, ValueError):
+        value = 0
+    base["freeze_object"] = obj
+    base["freeze_period"] = period
+    base["freeze_value"] = max(0, value)
+    return base
+
+
 def _freeze_policy(policy: dict) -> dict:
     raw = policy.get("freeze_policy") if isinstance(policy, dict) else {}
     raw = raw if isinstance(raw, dict) else {}
-    rules = []
-    for item in raw.get("rules") or []:
-        if not isinstance(item, dict):
-            continue
-        rules.append({
-            "condition": str(item.get("condition") or "status_code"),
-            "key": str(item.get("key") or ""),
-            "operator": str(item.get("operator") or "=="),
-            "value": str(item.get("value") or ""),
-            "freeze_mode": str(item.get("freeze_mode") or "fixed_duration"),
-            "freeze_seconds": max(0, int(item.get("freeze_seconds") or 60)),
-        })
+    rules = [_freeze_rule(item) for item in (raw.get("rules") or []) if isinstance(item, dict)]
     return {"enabled": raw.get("enabled") is not False, "rules": rules}
 
 
 def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
     display_name = str(cfg.get("remark") or name).strip() or name
+    # marketplace 不入库 base64 data URL（体积大且不可移植）：导出时清空，
+    # 保留内置符号键与 HTTP/HTTPS 图片 URL。
+    raw_icon = str(cfg.get("icon") or "").strip()
+    manifest_icon = "" if raw_icon.lower().startswith("data:") else raw_icon
     channel: dict[str, Any] = {
         "name": display_name,
         "enabled": cfg.get("enabled") is not False,
-        "base_url": _safe_base_url(cfg.get("base_url") or _BUILTIN_BASE_URLS.get(name, "")),
+        "base_url": _safe_base_url(cfg.get("base_url") or ""),
         "billing_mode": "request" if cfg.get("billing_mode") == "request" else "token",
-        "timeout": max(1, min(3600, int(cfg.get("timeout") or 600))),
+        "timeout": max(1, min(3600, int(cfg.get("timeout") or 120))),
         "retry_count": cfg.get("retry_count"),
         "extra_retry_status_codes": [int(code) for code in (cfg.get("extra_retry_status_codes") or []) if isinstance(code, int) and 100 <= code <= 599],
         "chat_protocols": _protocol_rows(cfg),
@@ -103,8 +142,10 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
         "image_path": str(cfg.get("image_path") or ""),
         "video_path": str(cfg.get("video_path") or ""),
         "speech_path": str(cfg.get("speech_path") or ""),
+        "website_url": str(cfg.get("website_url") or ""),
         "rate_limit": dict(cfg.get("rate_limit") or {}),
         "auto_update_models": bool(cfg.get("auto_update_models", False)),
+        "model_id_rewrite_rules": normalize_model_id_rewrite_rules(cfg.get("model_id_rewrite_rules")),
     }
     if channel["retry_count"] is not None:
         channel["retry_count"] = max(0, min(10, int(channel["retry_count"])))
@@ -114,6 +155,8 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
         "display_name": display_name,
         "summary": f"由当前 model-api 渠道“{display_name}”导出的可移植配置模板",
         "publisher": "local-model-api", "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
-        "tags": _string_list(cfg.get("tags")), "version": "1.0.0", "status": "published",
+        "tags": _string_list(cfg.get("tags")),
+        "icon": manifest_icon,
+        "version": "1.0.0", "status": "published",
         "resource": {"type": "channel_template", "channel": channel, "freeze_policy": _freeze_policy(policy)},
     }

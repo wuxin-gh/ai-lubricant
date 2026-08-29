@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -37,10 +38,16 @@ type GitWorkspaceConfig struct {
 
 // HostWorkspaceInitialized reports whether workspaceRoot already holds a checkout
 // (any entry other than the node's own runtime/scratch dirs), so a reconnect or
-// recreate skips re-cloning.
+// recreate skips re-cloning. A missing directory is reported as "not initialized"
+// (false, nil) rather than an error: a fresh session has no workDir yet, and the
+// caller (provisionGit) will let `git clone` create it. Any other read failure is
+// a genuine error the caller must surface.
 func HostWorkspaceInitialized(workspaceRoot string) (bool, error) {
 	entries, err := os.ReadDir(workspaceRoot)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
 		return false, fmt.Errorf("read workspace root: %w", err)
 	}
 	for _, entry := range entries {
@@ -51,6 +58,25 @@ func HostWorkspaceInitialized(workspaceRoot string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// ResetStaleWorkspace removes a workDir that holds no real checkout so a shallow
+// clone has a clean target. It is the complement to HostWorkspaceInitialized: the
+// caller has already confirmed the dir is NOT initialized, so the only content
+// here is scratch (``.agent-compose`` / ``.agent-compose-git-clone``) or a partial
+// clone left by a failed prior provision — never a real checkout. A missing dir is
+// a no-op (git clone will create it).
+func ResetStaleWorkspace(workspaceRoot string) error {
+	if _, err := os.Stat(workspaceRoot); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat workspace root: %w", err)
+	}
+	if err := os.RemoveAll(workspaceRoot); err != nil {
+		return fmt.Errorf("reset stale workspace %s: %w", workspaceRoot, err)
+	}
+	return nil
 }
 
 // GitCloneArgs builds the `git clone` argument vector for a shallow clone of
@@ -98,4 +124,18 @@ func ApplyGitCredentials(cloneURL string, cfg GitWorkspaceConfig) string {
 		}
 	}
 	return trimmedURL
+}
+
+// redactURLUserInfo matches an http(s) URL's authority userinfo (everything
+// between "scheme://" and the first "@" before the path/query/fragment) so it
+// can be blanked without touching the rest of the URL or non-credential URLs.
+var redactURLUserInfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)([^/?#]*)@`)
+
+// RedactGitURL strips the userinfo (credentials) from every http(s) URL
+// appearing in s, replacing the segment before the first "@" in the authority
+// with "***". URLs without embedded credentials are returned unchanged. The
+// node formats git errors through this so a clone URL carrying a proxy token
+// (or any embedded PAT) never leaks into ack/error/log surfaces.
+func RedactGitURL(s string) string {
+	return redactURLUserInfo.ReplaceAllString(s, "${1}***@")
 }

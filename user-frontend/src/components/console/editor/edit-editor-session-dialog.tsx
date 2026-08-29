@@ -30,6 +30,12 @@ export default function EditEditorSessionDialog({
   const [expiresAt, setExpiresAt] = useState("")
   const [saving, setSaving] = useState(false)
 
+  // 可勾选的模型 = 按执行 Key 过滤的目录 ∪ 会话已有模型（后者保证历史值仍可见/保留）。
+  const modelChoices = Array.from(new Set([
+    ...(session?.models || []),
+    ...gatewayModels.map((item) => item.value),
+  ].filter(Boolean)))
+
   useEffect(() => {
     if (!open || !session) return
     setName(session.task_name || "")
@@ -74,11 +80,34 @@ export default function EditEditorSessionDialog({
             <Label>当前模型</Label>
             <select className="h-9 rounded-md border bg-background px-3 text-sm" disabled={session?.status === "closed"} value={session?.model || models[0] || ""} onChange={(event) => setModels((current) => [event.target.value, ...current.filter((item) => item !== event.target.value)])}>
               <option value="">默认模型</option>
-              {(session?.models?.length ? session.models : gatewayModels.map((item) => item.value)).map((model) => <option key={model} value={model}>{model}</option>)}
+              {modelChoices.map((model) => <option key={model} value={model}>{model}</option>)}
             </select>
             {session?.status === "closed" && <p className="text-xs text-muted-foreground">任务停止后不能切换运行模型。</p>}
           </div>
-          <div className="grid gap-2"><Label>可用模型（逗号分隔）</Label><Input value={models.join(", ")} onChange={(event) => setModels(event.target.value.split(",").map((item) => item.trim()).filter(Boolean))} placeholder="model-a, model-b" /></div>
+          <div className="grid gap-2">
+            <Label>可用模型</Label>
+            {/* 只能从按执行 Key 过滤的目录里勾选：手工输入的自由文本会绕过 Key
+                白/黑名单，把不可执行的模型名写进 models_snapshot。目录为空时
+                （Key 失效/无授权模型）保留会话现有模型，避免误清空。 */}
+            {modelChoices.length === 0 ? (
+              <p className="text-xs text-muted-foreground">没有可选模型：该会话的执行 Key 当前无授权可用模型。</p>
+            ) : (
+              <div className="grid max-h-40 gap-1 overflow-y-auto rounded-md border p-2">
+                {modelChoices.map((choice) => (
+                  <label key={choice} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={models.includes(choice)}
+                      onChange={(event) => setModels((current) => event.target.checked
+                        ? [...current, choice]
+                        : current.filter((item) => item !== choice))}
+                    />
+                    <span className="truncate">{choice}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
           <div className="grid gap-2 sm:grid-cols-2"><div className="grid gap-2"><Label>最大请求数</Label><Input type="number" min="0" value={maxRequests} onChange={(event) => setMaxRequests(event.target.value)} /></div><div className="grid gap-2"><Label>最大总 Token</Label><Input type="number" min="0" value={maxTokens} onChange={(event) => setMaxTokens(event.target.value)} /></div></div>
           <div className="grid gap-2"><Label>过期时间</Label><Input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} /></div>
         </div>

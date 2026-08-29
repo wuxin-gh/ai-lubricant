@@ -1,0 +1,14 @@
+{
+  "model": "ec-4.5",
+  "max_tokens": 1024,
+  "messages": [{"role": "user", "content": "帮我查一下北京今天天气"}],
+  "tools": [{
+    "name": "get_weather",
+    "description": "查询指定城市的天气",
+    "input_schema": {
+      "type": "object",
+      "properties": {"city": {"type": "string", "description": "城市名"}},
+      "required": ["city"]
+    }
+  }]
+}

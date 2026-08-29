@@ -74,6 +74,11 @@
               "title": "服务器地址",
               "format": "uri"
             },
+            "mail_suffix": {
+              "type": "string",
+              "title": "邮箱后缀",
+              "description": "该邮箱服务生成地址时使用的域名后缀，如 example.com；供 mail_info 工具返回给模型。"
+            },
             "username": {
               "type": "string",
               "title": "用户名",
@@ -120,6 +125,7 @@
             "enabled",
             "mailbox_type",
             "base_url",
+            "mail_suffix",
             "username",
             "password",
             "secret_key"

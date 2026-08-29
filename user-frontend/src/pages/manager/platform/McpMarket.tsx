@@ -42,6 +42,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { McpUserPermissionEditor, type PermissionEditorApi } from '@/components/console/mcp/McpUserPermissionEditor'
+import { McpUserManagerDialog, type McpUserManagerApi } from '@/components/console/mcp/McpUserManagerDialog'
 import { Empty } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -74,13 +76,14 @@ import {
 import { cn } from '@/lib/utils'
 import { McpServiceDialog } from './McpServiceDialog'
 import {
-  listMcpServices, listMcpCatalog, deleteMcpService,
+  listMcpServices, deleteMcpService,
   testMcpService, getMcpServiceTools, listMcpEnvVars, saveMcpEnvVars, getMcpClientConfig,
   listMcpUsers, createMcpUser, updateMcpUser, deleteMcpUser, rotateMcpUserToken,
+  getAgentByMcpUser,
+  getMcpUserParams, setMcpUserParams, listMcpUserAuthorizationOptions,
   getServiceUsers, setServiceUsers,
   getMcpMarketSettings,
   listMcpServiceManifests, reloadMcpService,
-  getMcpRuntimeSettings, updateMcpRuntimeSettings,
   getMcpInstallStatus,
   getMcpServiceConfiguration, listMcpResource, createMcpResource, updateMcpResource, deleteMcpResource,
   rotateMcpResourceToken, revokeMcpResourceToken,
@@ -92,10 +95,10 @@ import {
   type McpConfigField,
   type McpSopFile,
   type McpMarketSettings,
-  type McpRuntimeSettings, type McpConfigurationContract, type McpResourceDefinition, type McpApplyResult,
+  type McpConfigurationContract, type McpResourceDefinition, type McpApplyResult,
   type McpViewDefinition, type McpActionDefinition, type McpReferenceOptions,
 } from '@/@admin-port/api/mcp'
-import { fetchMarketIndex, manifestToMcpService, MARKET_SOURCE, type MarketManifest } from '@/api/marketplaceRaw'
+import { fetchMarketIndex, isMarketplaceEnabled, manifestToMcpService, MARKET_SOURCE, type MarketManifest } from '@/api/marketplaceRaw'
 
 const CATEGORIES = ['全部', 'browser', 'search', 'file', 'code', 'media', 'custom'] as const
 
@@ -331,6 +334,7 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
   const [catalog, setCatalog] = useState<McpService[]>([])
   const [manifests, setManifests] = useState<Record<string, McpServiceManifest>>({})
   const [loading, setLoading] = useState(true)
+  const [marketConfigured, setMarketConfigured] = useState<boolean | null>(null)
   const [filter, setFilter] = useState<string>('全部')
   const [sourceFilter, setSourceFilter] = useState<string>('全部')
 
@@ -341,6 +345,11 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
   const [manage, setManage] = useState<McpService | null>(null)
   const [managePanel, setManagePanel] = useState<string>('')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsPrincipalId, setSettingsPrincipalId] = useState<number | null>(null)
+  const openUserDetail = (principalId: number) => {
+    setSettingsPrincipalId(principalId)
+    setSettingsOpen(true)
+  }
   // 形态 C：部署 stdio 到执行节点的选择弹窗
   const [deployTarget, setDeployTarget] = useState<McpService | null>(null)
   const [deployNodes, setDeployNodes] = useState<any[]>([])
@@ -352,22 +361,24 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [svc, cat, mans, marketItems] = await Promise.all([
+      const [svc, mans, marketItems, marketEnabled] = await Promise.all([
         listMcpServices().catch(() => []),
-        listMcpCatalog().catch(() => []),
         listMcpServiceManifests().catch(() => [] as McpServiceManifestEntry[]),
-        // GitHub 市场（modules/mcp）：前端直读 raw，失败/未配置返回 []，不影响本地目录。
+        // GitHub 市场（modules/mcp）：服务端代理读取已验证 marketplace 配置；未配置/失败返回 []。
         fetchMarketIndex('mcp').catch(() => []),
+        // 同步判断市场是否已配置且验证通过：决定市场 tab 是显示条目还是「市场未配置」。
+        isMarketplaceEnabled().catch(() => false),
       ])
       // 内置工具（CDP / 邮箱等）不在「MCP 市场」展示，改为用户侧「内置工具」独立管理
       //（用户拥有实例 + token 分享，见 /console 内置工具页）。市场只留外部第三方 MCP。
       setServices(svc.filter((s) => !s.builtin && !BUILTIN_TOOLS_MOVED_OUT.has(s.name || "")))
-      // 系统内置模板（source='system'，如 CDP / 邮箱）不在「市场可安装」展示，只留外部第三方 MCP。
-      const localCatalog = cat.filter((s) => s.source !== 'system' && !BUILTIN_TOOLS_MOVED_OUT.has(s.name || ""))
-      // GitHub 市场项映射成 catalog 行；安装作用域由当前平台页面决定。
-      const localNames = new Set(localCatalog.map((s) => s.name))
+      // 市场不再合并旧本地 catalog 残留：只展示已验证 marketplace index 的条目；
+      // 未配置市场时 catalog 为空，UI 显示「市场未配置」。已安装状态仍由本地 services 映射。
+      setMarketConfigured(!!marketEnabled)
+      const installedNames = new Set(
+        svc.filter((s) => !s.builtin && !BUILTIN_TOOLS_MOVED_OUT.has(s.name || "")).map((s) => s.name),
+      )
       const marketCatalog = marketItems
-        .filter((it) => !localNames.has(it.name || it.id))
         .map((it) => ({
           id: `market:${it.id}`,
           name: it.name || it.id,
@@ -392,8 +403,9 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
           created_at: '',
           updated_at: '',
           __market_id: it.id,
+          __installed: installedNames.has(it.name || it.id),
         })) as unknown as McpService[]
-      setCatalog([...localCatalog, ...marketCatalog])
+      setCatalog(marketCatalog)
       const map: Record<string, McpServiceManifest> = {}
       mans.forEach((m) => { if (m?.service?.name && m?.manifest) map[m.service.name] = m.manifest })
       setManifests(map)
@@ -451,25 +463,47 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
   const handleCreate = () => { setEditing(null); setInstalling(null); setDialogOpen(true) }
 
   const handleInstallFromCatalog = async (svc: McpService) => {
-    setEditing(null)
-    // GitHub 市场项：索引只有摘要，安装前拉 manifest 拿到 transport/url/command 再预填。
-    const marketId = (svc as unknown as { __market_id?: string }).__market_id
-    if (marketId) {
-      const { fetchMarketManifest } = await import('@/api/marketplaceRaw')
-      const manifest = await fetchMarketManifest('mcp', marketId)
-      if (!manifest) {
-        toast.error('拉取市场 manifest 失败，请稍后重试')
-        return
+    // 市场只负责下载：从 manifest/catalog 直接创建本地服务。连接参数、运行设置、
+    // MCP 用户授权统一在「MCP」管理 Tab 操作，不能在市场打开编辑弹框。
+    try {
+      const marketId = (svc as unknown as { __market_id?: string }).__market_id
+      if (marketId) {
+        const { fetchMarketManifest } = await import('@/api/marketplaceRaw')
+        const manifest = await fetchMarketManifest('mcp', marketId)
+        if (!manifest) {
+          toast.error('拉取市场 manifest 失败，请稍后重试')
+          return
+        }
+        const mapped = manifestToMcpService(manifest as MarketManifest)
+        await (await import('@/@admin-port/api/mcp')).createMcpService({
+          ...mapped,
+          template: false,
+          market_id: marketId,
+          market_version: svc.version || '',
+        })
+      } else {
+        await (await import('@/@admin-port/api/mcp')).createMcpService({
+          name: svc.name,
+          display_name: svc.display_name,
+          description: svc.description,
+          category: svc.category,
+          transport: svc.transport,
+          command: svc.command,
+          args: svc.args,
+          env_template: svc.env_template,
+          url: svc.url,
+          version: svc.version || undefined,
+          author: svc.author || undefined,
+          docs_url: svc.docs_url || undefined,
+          source: svc.source || undefined,
+          template: false,
+        })
       }
-      const mapped = manifestToMcpService(manifest as MarketManifest)
-      // stdio 类走 stdio，远程类走 streamable-http（对话框只支持这两种 transport）。
-      const transport = mapped.transport === 'stdio' ? 'stdio' : 'streamable-http'
-      setInstalling({ ...svc, ...mapped, transport } as unknown as McpService)
-      setDialogOpen(true)
-      return
+      toast.success('已下载。请到「MCP」Tab 完成连接与权限管理。')
+      await load()
+    } catch (e: any) {
+      toast.error(`下载失败: ${e?.message || '未知错误'}`)
     }
-    setInstalling(svc)
-    setDialogOpen(true)
   }
   const handleEdit = (svc: McpService) => { setEditing(svc); setInstalling(null); setDialogOpen(true) }
 
@@ -643,7 +677,9 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
           onUndeployFromNode={handleUndeployFromNode}
         />
       ) : (
-        filteredCatalog.length === 0 ? (
+        marketConfigured === false ? (
+          <Empty>市场未配置：资源中心仅展示已验证的 GitHub marketplace 源；在「配置」中接入 marketplace 后才会显示可下载的 MCP。</Empty>
+        ) : filteredCatalog.length === 0 ? (
           <Empty>该来源/分类下没有可选模板</Empty>
         ) : (
           <CatalogGrid
@@ -663,7 +699,7 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
         onSave={handleSave}
       />
 
-      <McpMarketSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} onChanged={load} />
+      <McpMarketSettings open={settingsOpen} initialPrincipalId={settingsPrincipalId} onClose={() => { setSettingsOpen(false); setSettingsPrincipalId(null) }} onChanged={load} />
 
       {/* MCP 管理 dialog（manifest 驱动） */}
       <McpManageDialog
@@ -672,6 +708,7 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
         initialPanel={managePanel}
         onClose={() => { setManage(null); setManagePanel('') }}
         onChanged={load}
+        onOpenUser={openUserDetail}
       />
 
       {/* 形态 C：选执行节点部署 stdio MCP */}
@@ -718,8 +755,10 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
   if (bare) {
     return (
       <div className="flex flex-col gap-4">
+      {bare && tab === 'installed' && (
         <div className="flex flex-wrap items-center gap-2">{headerActions}</div>
-        {body}
+      )}
+      {body}
       </div>
     )
   }
@@ -739,173 +778,53 @@ export function McpMarket({ initialTab = "installed", lockTab = false, bare = fa
 // 子组件：MCP 设置弹层（Runtime 设置 + MCP 用户管理）
 // =============================================================================
 
-function McpMarketSettings({ open, onClose, onChanged }: {
+function McpMarketSettings({ open, initialPrincipalId, onClose, onChanged }: {
   open: boolean
+  initialPrincipalId?: number | null
   onClose: () => void
   onChanged: () => void
 }) {
-  const [settings, setSettings] = useState<McpMarketSettings | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [editing, setEditing] = useState<McpUser | null | undefined>(undefined)
-  const [runtimeSettings, setRuntimeSettings] = useState<McpRuntimeSettings>({ port: 8001, display_host: '127.0.0.1' })
-  const [runtimeBusy, setRuntimeBusy] = useState(false)
-  const [userForm, setUserForm] = useState<{ name: string; description: string; enabled: boolean }>({ name: '', description: '', enabled: true })
-  const { confirm, confirmNode } = useConfirm()
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [market, runtime] = await Promise.all([getMcpMarketSettings(), getMcpRuntimeSettings()])
-      setSettings(market)
-      setRuntimeSettings(runtime)
-    } catch (e: any) { toast.error(e?.message || '加载 MCP 设置失败') }
-    finally { setLoading(false) }
-  }, [])
-
-  useEffect(() => { if (open) load() }, [open, load])
-
-  // 打开用户编辑弹层时以最新记录初始化受控表单
-  useEffect(() => {
-    if (editing === undefined) return
-    setUserForm(editing ? { name: editing.name || '', description: editing.description || '', enabled: editing.enabled } : { name: '', description: '', enabled: true })
-  }, [editing])
-
-  const saveRuntimeSettings = async () => {
-    setRuntimeBusy(true)
-    try {
-      const saved = await updateMcpRuntimeSettings({ port: runtimeSettings.port, display_host: runtimeSettings.display_host })
-      setRuntimeSettings(saved)
-      toast.success('连接设置已保存；即时用于拼接对外连接地址')
-    } catch (e: any) {
-      toast.error(e?.message || '保存 MCP Runtime 设置失败')
-    } finally { setRuntimeBusy(false) }
+  /** 通用权限编辑器注入的管理端 API 适配器（平台级 principal 走 /mcp/users 契约）。 */
+  const permissionApi: PermissionEditorApi = {
+    loadResources: async () => (await listMcpUserAuthorizationOptions()),
+    loadParams: async (id: number) => (await getMcpUserParams(id)),
+    saveParams: async (id, params) => (await setMcpUserParams(id, params)),
   }
 
-  const saveUser = async () => {
-    const name = userForm.name.trim()
-    if (!name) { toast.error('请填写用户名称'); return }
-    setBusy(true)
-    try {
-      const payload = { name, description: userForm.description, enabled: userForm.enabled }
-      if (editing) {
-        await updateMcpUser(editing.id, payload)
-      } else {
-        const created = await createMcpUser(payload)
-        if (created.token && !created.masked) await navigator.clipboard.writeText(created.token)
-        toast.success('MCP 用户已创建，完整 token 已复制到剪贴板')
-      }
-      setEditing(undefined); await load(); await onChanged()
-    } catch (e: any) { toast.error(e?.message || '保存 MCP 用户失败') }
-    finally { setBusy(false) }
-  }
-
-  const rotateToken = (user: McpUser) => confirm({
-    title: `重置 ${user.name} 的 token？`, description: '旧 token 会立即失效，相关服务会自动热重载。', destructive: true, confirmText: '重置',
-    onConfirm: async () => {
-      const updated = await rotateMcpUserToken(user.id)
-      await navigator.clipboard.writeText(updated.token)
-      toast.success('新 token 已复制到剪贴板'); await load(); await onChanged()
+  /** MCP 用户管理弹框注入的管理端 API 适配器。 */
+  const userManagerApi: McpUserManagerApi = {
+    list: async () => (await listMcpUsers()),
+    create: async (payload) => {
+      const created = await createMcpUser({ name: payload.name, description: payload.description, enabled: payload.enabled, usage_type: payload.usage_type })
+      await onChanged()
+      return created
     },
-  })
-  const removeUser = (user: McpUser) => confirm({
-    title: `删除 MCP 用户 ${user.name}？`, description: '其所有服务授权和 CDP 客户端配置也会移除。', destructive: true, confirmText: '删除',
-    onConfirm: async () => { await deleteMcpUser(user.id); await load(); await onChanged() },
-  })
-
-  const connectionBase = runtimeSettings.connection_base || `http://${runtimeSettings.display_host || '127.0.0.1'}:${runtimeSettings.port || 8001}`
+    update: async (id, payload) => {
+      const updated = await updateMcpUser(id, payload)
+      await onChanged()
+      return updated
+    },
+    remove: async (id) => {
+      await deleteMcpUser(id)
+      await onChanged()
+    },
+    rotate: (id) => rotateMcpUserToken(id),
+    permission: permissionApi,
+  }
 
   return (
-    <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="max-h-[85vh] gap-4 overflow-y-auto sm:max-w-[920px]">
-        <DialogHeader>
-          <DialogTitle>MCP 设置</DialogTitle>
-        </DialogHeader>
-
-        <Card size="sm" className="shadow-none">
-          <CardHeader>
-            <CardTitle className="text-sm">MCP 对外连接地址</CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <p className="text-sm text-muted-foreground">MCP Runtime 已合并进主程序，随主服务启动、配置变更即时生效，无需单独重启。下面两项仅用于拼接连接配置里展示给外部 MCP 客户端的 SSE / WebSocket 地址（外部经反向代理接入时的对外端口与 IP，可与内部监听端口不同）。</p>
-            <div className="flex flex-wrap items-end gap-3">
-              <div>
-                <span className="mb-1 block text-xs text-muted-foreground">对外连接端口</span>
-                <Input type="number" min={1} max={65535} value={runtimeSettings.port} onChange={e => setRuntimeSettings(v => ({ ...v, port: Number(e.target.value) || 8001 }))} className="w-[140px]" />
-              </div>
-              <div>
-                <span className="mb-1 block text-xs text-muted-foreground">连接显示 IP</span>
-                <Input value={runtimeSettings.display_host} onChange={e => setRuntimeSettings(v => ({ ...v, display_host: e.target.value }))} placeholder="127.0.0.1" className="w-[240px]" />
-              </div>
-              <Button disabled={runtimeBusy} onClick={saveRuntimeSettings}>保存连接设置</Button>
-            </div>
-            <code className="mt-1 block text-xs" style={{ fontFamily: 'var(--fontM)' }}>{connectionBase}</code>
-          </CardContent>
-        </Card>
-
-        <p className="text-sm text-muted-foreground">MCP 用户在所有服务间共享。在此创建用户、管理 token。服务授权已改由各 MCP 侧配置「可操作用户」：CDP/邮件在各自配置卡片里选，普通服务在「服务管理」弹层里选。</p>
-        <div>
-          <Button size="sm" onClick={() => setEditing(null)} className="mb-3">+ 创建 MCP 用户</Button>
-        </div>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>用户</TableHead>
-              <TableHead className="w-[90px]">状态</TableHead>
-              <TableHead className="w-[220px]">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {(settings?.users || []).length === 0 ? (
-              <TableRow><TableCell colSpan={3} className="h-20 text-center text-muted-foreground">{loading ? '加载中...' : '暂无 MCP 用户'}</TableCell></TableRow>
-            ) : (settings?.users || []).map((user) => (
-              <TableRow key={user.id}>
-                <TableCell>
-                  <span className="font-medium">{user.name}</span>
-                  <span className="block text-[11px] text-muted-foreground">{user.description || '-'}</span>
-                </TableCell>
-                <TableCell>
-                  <Badge variant={user.enabled ? 'default' : 'outline'}>{user.enabled ? '启用' : '停用'}</Badge>
-                </TableCell>
-                <TableCell>
-                  <div className="flex gap-1">
-                    <Button size="sm" variant="outline" onClick={() => setEditing(user)}>编辑</Button>
-                    <Button size="sm" variant="outline" onClick={() => rotateToken(user)}>重置 token</Button>
-                    <Button size="sm" variant="destructive" onClick={() => removeUser(user)}>删除</Button>
-                  </div>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-
-        <Dialog open={editing !== undefined} onOpenChange={(o) => { if (!o) setEditing(undefined) }}>
-          <DialogContent className="sm:max-w-[480px]">
-            <DialogHeader>
-              <DialogTitle>{editing ? `编辑 ${editing.name}` : '创建 MCP 用户'}</DialogTitle>
-            </DialogHeader>
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-1.5">
-                <Label>用户名称</Label>
-                <Input value={userForm.name} onChange={e => setUserForm(v => ({ ...v, name: e.target.value }))} />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label>说明</Label>
-                <Input value={userForm.description} onChange={e => setUserForm(v => ({ ...v, description: e.target.value }))} />
-              </div>
-              <div className="flex items-center gap-2">
-                <Switch checked={userForm.enabled} onCheckedChange={c => setUserForm(v => ({ ...v, enabled: c }))} />
-                <Label>启用</Label>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button disabled={busy} onClick={saveUser}>保存</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-        {confirmNode}
-      </DialogContent>
-    </Dialog>
+    <McpUserManagerDialog
+      open={open}
+      initialPrincipalId={initialPrincipalId}
+      onClose={onClose}
+      api={userManagerApi}
+      onOpenAgent={(principalId) => {
+        void getAgentByMcpUser(principalId).then((r) => {
+          if (r.agent_id != null) window.location.href = `/console/agents?agentId=${r.agent_id}`
+          else toast.error('该 principal 未绑定 Agent')
+        }).catch((e: any) => toast.error(e?.message || '反查 Agent 失败'))
+      }}
+    />
   )
 }
 
@@ -1168,7 +1087,7 @@ function CatalogGrid({ items, installedNames, onInstall }: {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-sm font-medium">{svc.display_name || svc.name}</span>
-                            {installed && <Badge variant="default">已安装</Badge>}
+                            {installed && <Badge variant="default">已下载</Badge>}
                             {src === MARKET_SOURCE && <Badge variant="outline" className="text-[10px]" style={{ color: '#22c55e', borderColor: '#22c55e' }}>GitHub</Badge>}
                           </div>
                           <span className="text-[11px] text-muted-foreground">{svc.version && <span>v{svc.version}</span>}{svc.author && <span> · {svc.author}</span>}</span>
@@ -1187,7 +1106,7 @@ function CatalogGrid({ items, installedNames, onInstall }: {
 
                       <div className="mt-auto">
                         <Button size="sm" disabled={installed} onClick={() => !installed && onInstall(svc)}>
-                          {installed ? '已安装' : '一键安装'}
+                          {installed ? '已下载' : '下载'}
                         </Button>
                       </div>
                     </CardContent>
@@ -1267,12 +1186,13 @@ function ServiceUsersPanel({ service, onChanged }: { service: McpService; onChan
   )
 }
 
-function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }: {
+function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged, onOpenUser }: {
   service: McpService | null
   manifest: McpServiceManifest | undefined
   initialPanel?: string
   onClose: () => void
   onChanged: () => void
+  onOpenUser?: (principalId: number) => void
 }) {
   const panels = manifest?.panels || DEFAULT_PANELS
   const actions = manifest?.home_actions || DEFAULT_HOME_ACTIONS
@@ -1334,6 +1254,7 @@ function McpManageDialog({ service, manifest, initialPanel, onClose, onChanged }
           title={action.label || action.panel}
           contract={contract}
           onChanged={onChanged}
+          onOpenUser={onOpenUser}
         />
       ),
     })
@@ -1437,18 +1358,19 @@ function AgentConfigFieldsPanel({ fields }: { fields: McpConfigField[] }) {
 // 子组件：按 panel.kind 渲染只读/可编辑面板
 // =============================================================================
 
-function ManifestPanel({ service, panelId, panel, title, contract, onChanged }: {
+function ManifestPanel({ service, panelId, panel, title, contract, onChanged, onOpenUser }: {
   service: McpService
   panelId: string
   panel: NonNullable<McpServiceManifest['panels']>[string]
   title: string
   contract: McpConfigurationContract | null
   onChanged: () => void
+  onOpenUser?: (principalId: number) => void
 }) {
   if (panel.kind === 'info') return <InfoPanel service={service} />
   if (panel.kind === 'env') return <EnvPanel service={service} onChanged={onChanged} />
   if (panel.kind === 'tools') return <ToolsPanel service={service} />
-  if (panel.kind === 'config') return <ConfigPanel service={service} copyable={panel.copyable} />
+  if (panel.kind === 'config') return <ConfigPanel service={service} copyable={panel.copyable} onOpenUser={onOpenUser} />
   if (panel.kind === 'resource') return <ResourcePanel service={service} resources={panel.resources || []} contract={contract} onChanged={onChanged} />
   if (panel.kind === 'view') return <ConfigurationViewPanel service={service} viewKey={panel.view || ''} definition={contract?.views[panel.view || '']} renderer={panel.ui?.renderer} />
   if (panel.kind === 'action') return <ConfigurationActionPanel service={service} actionKey={panel.action || ''} definition={contract?.actions[panel.action || '']} renderer={panel.ui?.renderer} />
@@ -1868,6 +1790,7 @@ function MailAccountsCollection({ service, resourceKey, definition, addressesRes
                       <InfoRow label="可操作用户">{rowUserIds.length ? <span className="flex flex-wrap gap-1">{rowUserIds.map(id => <Badge key={id} variant="outline">{userName(id)}</Badge>)}</span> : '-'}</InfoRow>
                       <InfoRow label="状态"><Badge variant={row.enabled ? 'secondary' : 'outline'}>{row.enabled ? '启用' : '停用'}</Badge></InfoRow>
                       <InfoRow label="服务器地址">{String(row.base_url || '-')}</InfoRow>
+                      <InfoRow label="邮箱后缀">{String(row.mail_suffix || '-')}</InfoRow>
                       <InfoRow label="用户名">{String(row.username || '-')}</InfoRow>
                     </div>
                     {addressesResource && addressesDefinition && (
@@ -2106,7 +2029,7 @@ function CopyableText({ text, children, className }: { text: string; children: R
 
 function ConfigurationViewPanel({ service, viewKey, definition, renderer }: { service: McpService; viewKey: string; definition?: McpViewDefinition; renderer?: string }) {
   return viewKey && renderer === 'cdp_sessions'
-    ? <ClientsPanel service={service} viewKey={viewKey} refreshSeconds={definition?.refresh?.interval_seconds} />
+    ? <ClientsPanel service={service} viewKey={viewKey} />
     : viewKey
       ? <GenericViewPanel service={service} viewKey={viewKey} definition={definition} />
       : <Empty>视图配置缺少 view key</Empty>
@@ -2595,7 +2518,7 @@ function ToolsPanel({ service }: { service: McpService }) {
   )
 }
 
-function ConfigPanel({ service, copyable }: { service: McpService; copyable?: boolean }) {
+function ConfigPanel({ service, copyable, onOpenUser }: { service: McpService; copyable?: boolean; onOpenUser?: (principalId: number) => void }) {
   const [config, setConfig] = useState<McpClientConfig | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -2663,14 +2586,26 @@ function ConfigPanel({ service, copyable }: { service: McpService; copyable?: bo
       {authEnabled && (
         <SectionCardLike title="已授权用户" className="mt-3.5">
           <p className="mb-2 text-muted-foreground">为避免管理页面泄露凭据，这里仅显示可连接用户身份；完整 MCP 用户 token 不会出现在连接配置中。</p>
-          {(config?.users || []).length === 0 ? <Empty>暂无已授权用户。请到右上角「MCP 设置」分配服务。</Empty> : <span className="flex flex-wrap gap-1">{(config?.users || []).map(user => <Badge key={user.user_id} variant="outline">{user.name}</Badge>)}</span>}
+          {(config?.users || []).length === 0 ? <Empty>暂无已授权用户。请到右上角「MCP 设置」分配服务。</Empty> : <span className="flex flex-wrap gap-1">{(config?.users || []).map(user => (
+            onOpenUser ? (
+              <button
+                key={user.user_id}
+                type="button"
+                className="inline-flex"
+                title="点击查看该 MCP 用户详情"
+                onClick={() => onOpenUser(Number(user.user_id))}
+              >
+                <Badge variant="outline" className="cursor-pointer hover:bg-accent">{user.name}</Badge>
+              </button>
+            ) : <Badge key={user.user_id} variant="outline">{user.name}</Badge>
+          ))}</span>}
         </SectionCardLike>
       )}
     </div>
   )
 }
 
-function ClientsPanel({ service, viewKey, refreshSeconds = 5 }: { service: McpService; viewKey: string; refreshSeconds?: number }) {
+function ClientsPanel({ service, viewKey }: { service: McpService; viewKey: string }) {
   type Page = { id: string; session_key?: string; page_id?: string; title?: string; url?: string; active?: boolean; status?: string; connected_at?: number; connect_at?: number; disconnect_at?: number }
   type Client = { client_id: string; name?: string; connected?: boolean; pages?: Page[]; active_count?: number }
   type Context = { user_id: number; clients?: Client[]; active_count?: number }
@@ -2686,7 +2621,7 @@ function ClientsPanel({ service, viewKey, refreshSeconds = 5 }: { service: McpSe
       .catch(e => setError(e?.message || '加载客户端列表失败'))
       .finally(() => setLoading(false))
   }, [service.id, viewKey])
-  useEffect(() => { reload(); const timer = setInterval(reload, Math.max(1, refreshSeconds) * 1000); return () => clearInterval(timer) }, [reload, refreshSeconds])
+  useEffect(() => { reload() }, [reload])
   useEffect(() => { listMcpUsers().then(setUsers).catch(() => setUsers([])) }, [])
 
   const contexts = data?.contexts || []
@@ -2699,7 +2634,7 @@ function ClientsPanel({ service, viewKey, refreshSeconds = 5 }: { service: McpSe
   return (
     <div>
       <div className="mb-2.5 flex items-center justify-between">
-        <span className="text-xs text-muted-foreground">CDP 客户端 {clients.length} 个 · 每 {refreshSeconds} 秒自动刷新</span>
+        <span className="text-xs text-muted-foreground">CDP 客户端 {clients.length} 个</span>
         <Button variant="outline" size="sm" disabled={loading} onClick={reload}>手动刷新</Button>
       </div>
       {clients.length === 0 ? <Empty>{data?.note || '当前没有已连接或历史客户端。请先创建客户端并连接 Chrome 扩展。'}</Empty> : (

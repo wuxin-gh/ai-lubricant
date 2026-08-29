@@ -11,7 +11,6 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -55,8 +54,6 @@ import { IconPencil, IconTrash } from "@tabler/icons-react"
 import {
   Api,
   ConstsNotifyChannelKind,
-  type ConstsNotifyEventType,
-  type ConstsNotifyEventTypeInfo,
   type DomainNotifyChannel,
 } from "@/api/Api"
 import Icon from "@/components/common/Icon"
@@ -119,9 +116,7 @@ function getReceiverTypeIcon(type: ReceiverType): React.ReactNode {
 export default function TeamNotifications() {
   const { t } = useTranslation()
   const [channels, setChannels] = useState<DomainNotifyChannel[]>([])
-  const [eventTypes, setEventTypes] = useState<ConstsNotifyEventTypeInfo[]>([])
   const [loadingChannels, setLoadingChannels] = useState(true)
-  const [loadingEventTypes, setLoadingEventTypes] = useState(true)
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [editingChannel, setEditingChannel] = useState<DomainNotifyChannel | null>(null)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
@@ -134,8 +129,6 @@ export default function TeamNotifications() {
   const [formName, setFormName] = useState("")
   const [formWebhookUrl, setFormWebhookUrl] = useState("")
   const [formSecret, setFormSecret] = useState("")
-  const [formEventTypes, setFormEventTypes] = useState<ConstsNotifyEventType[]>([])
-
   const api = new Api()
 
   const loadChannels = async () => {
@@ -152,23 +145,8 @@ export default function TeamNotifications() {
     }
   }
 
-  const loadEventTypes = async () => {
-    setLoadingEventTypes(true)
-    try {
-      const res = await api.api.v1TeamsNotifyEventTypesList()
-      if (res.data?.code === 0 && res.data?.data) {
-        setEventTypes(res.data.data)
-      }
-    } catch {
-      toast.error(t("managerNotifications.toast.loadEventTypesFailed"))
-    } finally {
-      setLoadingEventTypes(false)
-    }
-  }
-
   useEffect(() => {
     loadChannels()
-    loadEventTypes()
   }, [])
 
   const resetForm = () => {
@@ -176,7 +154,6 @@ export default function TeamNotifications() {
     setFormName("")
     setFormWebhookUrl("")
     setFormSecret("")
-    setFormEventTypes([])
     setEditingChannel(null)
   }
 
@@ -191,7 +168,6 @@ export default function TeamNotifications() {
     setFormName(ch.name ?? "")
     setFormWebhookUrl(ch.webhook_url ?? "")
     setFormSecret("")
-    setFormEventTypes(ch.event_types ?? [])
     setAddDialogOpen(true)
   }
 
@@ -202,10 +178,6 @@ export default function TeamNotifications() {
     }
     if (!formWebhookUrl.trim()) return
     const name = formName.trim()
-    if (formEventTypes.length === 0) {
-      toast.error(t("managerNotifications.toast.eventRequired"))
-      return
-    }
 
     setSaving(true)
     try {
@@ -215,7 +187,6 @@ export default function TeamNotifications() {
           {
             name,
             webhook_url: formWebhookUrl.trim(),
-            event_types: formEventTypes,
             ...(formSecret.trim() && { secret: formSecret.trim() }),
           }
         )
@@ -232,7 +203,6 @@ export default function TeamNotifications() {
           kind: toApiKind(formType),
           name,
           webhook_url: formWebhookUrl.trim(),
-          event_types: formEventTypes,
           ...(formSecret.trim() && { secret: formSecret.trim() }),
         })
         if (res.data?.code === 0) {
@@ -293,39 +263,28 @@ export default function TeamNotifications() {
     }
   }
 
-  const toggleEventType = (et: ConstsNotifyEventType) => {
-    setFormEventTypes((prev) =>
-      prev.includes(et) ? prev.filter((e) => e !== et) : [...prev, et]
-    )
-  }
-
-  const getEventTypeLabel = (type: ConstsNotifyEventType) => {
-    return eventTypes.find((e) => e.type === type)?.name ?? type
-  }
-
   const listChannels = () => (
     <ItemGroup className="flex flex-col gap-4">
       {channels.map((ch) => {
-        const receiver = getReceiverTypeLabel(fromApiKind(ch.kind), t)
-        const eventNames = (ch.event_types ?? [])
-          .map((eventType) => getEventTypeLabel(eventType))
-          .join(t("managerNotifications.eventSeparator"))
+        // 通知中心是服务端自动配置的内置渠道：没有 webhook/secret 可填，
+        // 也不允许改名或删除，只能在事件里勾选是否推给它。
+        const builtin = ch.kind === ConstsNotifyChannelKind.NotifyChannelNotifyCenter
         return (
           <Item key={ch.id} variant="outline" className="hover:border-primary/50" size="sm">
             <ItemMedia className="hidden sm:flex">
               <div className="flex size-9 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                {getReceiverTypeIcon(fromApiKind(ch.kind))}
+                {builtin ? <Bell className="size-4" /> : getReceiverTypeIcon(fromApiKind(ch.kind))}
               </div>
             </ItemMedia>
             <ItemContent>
               <ItemTitle>{ch.name ?? t("managerNotifications.fallback.unnamed")}</ItemTitle>
               <ItemDescription className="break-all">
-                {t("managerNotifications.subscriptionSummary", {
-                  receiver,
-                  events: eventNames || t("managerNotifications.none"),
-                })}
+                {builtin
+                  ? t("managerNotifications.notifyCenter.description")
+                  : ch.webhook_url || getReceiverTypeLabel(fromApiKind(ch.kind), t)}
               </ItemDescription>
             </ItemContent>
+            {builtin ? null : (
             <ItemActions>
               <Button
                 variant="ghost"
@@ -360,6 +319,7 @@ export default function TeamNotifications() {
                 </DropdownMenuContent>
               </DropdownMenu>
             </ItemActions>
+            )}
           </Item>
         )
       })}
@@ -394,7 +354,6 @@ export default function TeamNotifications() {
             variant="outline"
             size="sm"
             onClick={openAddDialog}
-            disabled={loadingEventTypes || eventTypes.length === 0}
           >
             <CirclePlus className="size-4" />
             {t("managerNotifications.actions.addReceiver")}
@@ -476,39 +435,6 @@ export default function TeamNotifications() {
                 {t("managerNotifications.hints.secret")}
               </p>
             </div>
-            <div className="space-y-2">
-              <Label>{t("managerNotifications.fields.subscribedMessages")}</Label>
-              <div className="flex flex-col gap-2 rounded-lg border p-3">
-                {eventTypes.length === 0 ? (
-                  <span className="text-sm text-muted-foreground">
-                    {t("managerNotifications.hints.noEventTypes")}
-                  </span>
-                ) : (
-                  eventTypes.map((et) => (
-                    <div
-                      key={et.type}
-                      className="flex cursor-pointer items-start gap-2 text-sm"
-                      onClick={() => toggleEventType(et.type!)}
-                    >
-                      <Checkbox
-                        checked={formEventTypes.includes(et.type!)}
-                        onCheckedChange={() => toggleEventType(et.type!)}
-                        className="mt-0.5 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                      <span className="flex flex-col gap-0.5">
-                        <span>{et.name ?? et.type}</span>
-                        {et.description && (
-                          <span className="text-xs text-muted-foreground">
-                            {et.description}
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddDialogOpen(false)}>
@@ -519,7 +445,6 @@ export default function TeamNotifications() {
               disabled={
                 !formName.trim() ||
                 !formWebhookUrl.trim() ||
-                formEventTypes.length === 0 ||
                 saving
               }
             >

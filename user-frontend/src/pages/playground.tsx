@@ -8,6 +8,7 @@ import { ConstsPostKind, type DomainPlaygroundPost } from "@/api/Api";
 import { Separator } from "@/components/ui/separator";
 import { IconEye, IconMoodEmpty } from "@tabler/icons-react";
 import { UserAvatar } from "@/components/common/user-avatar";
+import { publicUrl } from "@/utils/public-url";
 import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -77,7 +78,7 @@ const PlaygroundContent = () => {
             <Item key={index} variant="outline" className="group hover:border-primary/50 pb-2">
               <ItemHeader className="bg-muted/50">
                 <ItemMedia className="w-full">
-                  <img src={post.task_post?.images?.[0] || post.normal_post?.images?.[0] || "/logo-light.png"} className="max-w-full h-[140px]" />
+                  <img src={post.task_post?.images?.[0] || post.normal_post?.images?.[0] || publicUrl("/logo-light.png")} className="max-w-full h-[140px]" />
                 </ItemMedia>
               </ItemHeader>
               <ItemContent>

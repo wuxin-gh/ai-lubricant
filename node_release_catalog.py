@@ -49,6 +49,34 @@ async def get_latest_release() -> dict[str, Any]:
     return copy.deepcopy(_snapshot)
 
 
+async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dict[str, Any]:
+    """立即应用市场写侧刚生成的 ``version.json``，避免等待 raw 定时同步。
+
+    市场上传与消费缓存通常在同一个服务进程：上传完成后已经拿到权威 payload，
+    直接写 PG + 内存比再走 GitHub raw 更快，也避开 raw/CDN 短暂传播延迟。多实例
+    通过 runtime_sync 广播后由其他实例从 DB 重载。
+    """
+    global _snapshot
+    errors = validate_node_release(release)
+    if errors:
+        raise ValueError("version.json invalid: " + "; ".join(errors))
+    now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    next_snapshot = {
+        **copy.deepcopy(release),
+        "updated_at": release.get("updated_at") or now,
+        "stale": False,
+        "fetched_at": now,
+    }
+    async with _lock:
+        await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
+        _snapshot = copy.deepcopy(next_snapshot)
+    if publish:
+        import runtime_sync
+        await runtime_sync.publish(runtime_sync.EVENT_NODE_RELEASE, "__all__")
+    logger.info("[node-release] applied market release version={}", _snapshot.get("version") or "(empty)")
+    return copy.deepcopy(_snapshot)
+
+
 def _raw_url() -> str:
     settings = mp_config.consumer_settings
     return (
@@ -58,15 +86,27 @@ def _raw_url() -> str:
     )
 
 
+def _asset_version(asset: dict, fallback: str) -> str:
+    """一条 asset 的来源版本号；合并后的 version.json 每条 asset 自带 version，
+    旧的单版本 version.json 没有 per-asset version，回退到顶层 version。"""
+    return str(asset.get("version") or fallback or "")
+
+
 def select_upgrade_assets(latest: dict[str, Any], *, node_role: str, os_name: str, arch: str) -> dict[str, Any]:
     """从 version.json 选出该节点升级所需的 runtime 资产与节点程序资产。
 
     返回 ``{version, version_notes, release_tag, runtime, node}``；缺资产的位为 None。
     调用方据此判断"是否可升级"以及"缺哪一项"。
+
+    version.json 现在按 ``(component, role, platform, arch)`` 各自取最新版本合并，
+    因此 runtime/node 两条资产可能来自不同版本。``target_version`` 取该平台资产自带
+    的 version（回退到顶层 version），而不是全局单一 version——这样只缺某一平台
+    的新版本时，老平台仍能按它自己的最新版本升级。
     """
     assets = [a for a in (latest.get("assets") or []) if isinstance(a, dict)]
     role = (node_role or "").strip()
     wanted_node_role = "management" if role in ("management", "passive_management") else "execution"
+    top_version = str(latest.get("version") or "")
 
     runtime_asset = None
     node_asset = None
@@ -77,12 +117,101 @@ def select_upgrade_assets(latest: dict[str, Any], *, node_role: str, os_name: st
             node_asset = asset
 
     return {
-        "version": str(latest.get("version") or ""),
+        "version": top_version,
         "version_notes": str(latest.get("version_notes") or ""),
         "release_tag": str(latest.get("release_tag") or ""),
         "runtime": runtime_asset,
         "node": node_asset,
     }
+
+
+def _clean_version(value: Any) -> str:
+    """归一版本号：去前导 v/V、空白，统一成裸串用于比较。"""
+    return str(value or "").strip().lstrip("vV").strip()
+
+
+def node_upgrade_status(
+    latest: dict[str, Any], *, node_role: str, os_name: str, arch: str,
+    current_node_version: str, current_runtime_version: str,
+) -> dict[str, Any]:
+    """计算该节点「节点程序」与「runtime」两条线各自的当前/最新/是否可升级。
+
+    version.json 按 (role, platform, arch) 分平台各自取最新版本合并，runtime 与节点
+    程序是**两条独立版本线**——runtime 的最新版不一定等于节点程序的最新版。因此判定
+    必须分开比，而不是拿一个 latest 同时要求两者相等（旧逻辑据此恒判可升级）。
+
+    版本号统一在服务端去 v 前缀后再比较与返回，前端直接消费。
+
+    版本空间兜底：market 版本号是发布号（``YYYYMMDD-HHMM``）；存量节点未升级过时上报的
+    runtime_version 可能是 runtime 自带的 semver（如 ``0.6.0``），跟发布号不在一个空间，
+    无法比较。此时 runtime 线的 needs_upgrade 跟随节点程序线——两者同源发布，节点程序
+    需要升级就一起升；节点程序已最新则 runtime 也视为最新，避免 semver↔发布号恒判可升。
+    服务端驱动的 RuntimeUpgrade 成功后会写发布号 marker，之后 runtime 上报发布号、
+    进入可比空间，本兜底就不再生效。
+    """
+    # 复用市场校验器对发布号格式的判定，避免本模块重复正则。
+    from monkeycode_compat.marketplace.validator import _NODE_VERSION_RE
+
+    def _is_release_tag(v: str) -> bool:
+        return bool(_NODE_VERSION_RE.match((v or "").strip()))
+
+    selected = select_upgrade_assets(
+        latest, node_role=node_role, os_name=os_name, arch=arch,
+    )
+    runtime_asset = selected.get("runtime") or {}
+    node_asset = selected.get("node") or {}
+
+    node_latest = _clean_version(node_asset.get("version") or selected.get("version") or "")
+    runtime_latest = _clean_version(runtime_asset.get("version") or "")
+    node_current = _clean_version(current_node_version)
+    runtime_current = _clean_version(current_runtime_version)
+
+    node_needs = bool(node_latest) and node_current != node_latest
+    # runtime 与 latest 都在发布号空间才直接比；存量节点上报 semver（0.6.0）时跟随
+    # 节点程序线（同源发布）——节点已最新就不报 runtime 升级，节点要升就一起升。
+    if _is_release_tag(runtime_current) and _is_release_tag(runtime_latest):
+        runtime_needs = bool(runtime_latest) and runtime_current != runtime_latest
+    else:
+        runtime_needs = node_needs
+
+    return {
+        "stale": bool(latest.get("stale")),
+        "node_program": {
+            "current": node_current,
+            "latest": node_latest,
+            "installed": bool(node_current),
+            "needs_upgrade": node_needs,
+        },
+        "runtime": {
+            "current": runtime_current,
+            "latest": runtime_latest,
+            "installed": bool(runtime_current),
+            "needs_upgrade": runtime_needs,
+        },
+        "can_upgrade": bool(node_needs or runtime_needs),
+    }
+
+
+def coverage(latest: dict[str, Any]) -> list[dict[str, Any]]:
+    """把 version.json 的 assets 投影成每个 (role, platform, arch) 的最新版本矩阵。
+
+    前端据此按节点环境判断"能否升级/部署"，而不是只看顶层单一 version。每条带
+    version/download_url/digest/size_bytes，消费侧无需再读 raw。
+    """
+    out: list[dict[str, Any]] = []
+    for asset in (latest.get("assets") or []):
+        if not isinstance(asset, dict):
+            continue
+        out.append({
+            "role": str(asset.get("role") or ""),
+            "platform": str(asset.get("platform") or ""),
+            "arch": str(asset.get("arch") or ""),
+            "version": _asset_version(asset, str(latest.get("version") or "")),
+            "download_url": str(asset.get("download_url") or ""),
+            "digest": str(asset.get("digest") or ""),
+            "size_bytes": int(asset.get("size_bytes") or 0),
+        })
+    return out
 
 
 async def refresh(*, publish: bool = True) -> dict[str, Any]:
@@ -92,25 +221,55 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "节点版本源未启用", **await get_latest_release()}
     async with _lock:
         try:
-            timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS)
-            async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "model-api-node-release"}) as session:
-                async with session.get(_raw_url()) as response:
-                    if response.status != 200:
-                        raise RuntimeError(f"version.json returned HTTP {response.status}")
-                    raw = await response.content.read(MAX_FILE_BYTES + 1)
-                    if len(raw) > MAX_FILE_BYTES:
-                        raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
-                    data = json.loads(raw.decode("utf-8"))
+            from providers.proxy_manager import get_proxy_manager
+
+            resp = await get_proxy_manager().request(
+                url=_raw_url(),
+                method="GET",
+                headers={"User-Agent": "model-api-node-release"},
+                timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
+                proxy_config_id=mp_config.settings.proxy_id or None,
+            )
+            if resp.status != 200:
+                raise RuntimeError(f"version.json returned HTTP {resp.status}")
+            raw = await resp.read()
+            if len(raw) > MAX_FILE_BYTES:
+                raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
+            data = json.loads(raw.decode("utf-8"))
             errors = validate_node_release(data)
             if errors:
                 raise RuntimeError("version.json invalid: " + "; ".join(errors))
+            previous_version = str(_snapshot.get("version") or "")
+            next_version = str(data.get("version") or "")
             now = _dt.datetime.now(_dt.timezone.utc).isoformat()
             next_snapshot = {**data, "updated_at": data.get("updated_at") or now, "stale": False, "fetched_at": now}
-            await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
+            # 先更新内存快照：即使 PG 写失败（本地无 DB / 连接池未初始化），消费侧
+            # 仍能拿到本次拉到的数据。DB 落库是持久化 + 跨实例共享，失败只降级不丢数据。
             _snapshot = copy.deepcopy(next_snapshot)
+            try:
+                await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
+            except Exception as exc:
+                logger.debug("[node-release] set_config failed (in-memory snapshot still updated): {}", exc)
             if publish:
                 import runtime_sync
                 await runtime_sync.publish(runtime_sync.EVENT_NODE_RELEASE, "__all__")
+            if next_version and previous_version and next_version != previous_version:
+                # 只在已知旧版本后发现一个不同的新版本时触发；首次启动加载不制造假通知。
+                from monkeycode_compat.notify_core import emit_notification_background
+                emit_notification_background(
+                    "node.new_version",
+                    params={
+                        "version": next_version,
+                        "previous_version": previous_version,
+                        "version_notes": str(data.get("version_notes") or ""),
+                    },
+                    owner_type="platform",
+                    severity="info",
+                    source="node_release_catalog",
+                    message=f"节点版本已从 {previous_version} 更新为 {next_version}",
+                    dedupe_key=f"node.new_version:{next_version}",
+                    dedupe_window_seconds=86400,
+                )
             logger.info("[node-release] synced version={}", _snapshot.get("version") or "(empty)")
             return {"ok": True, **copy.deepcopy(_snapshot)}
         except Exception as exc:

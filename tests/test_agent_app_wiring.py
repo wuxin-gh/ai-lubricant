@@ -35,6 +35,7 @@ def test_main_app_includes_cdp_chat_routes():
     assert ("/agent/client/conversations", ("POST",)) in routes
     assert ("/agent/client/conversations/{conv_id}", ("GET",)) in routes
     assert ("/agent/client/conversations/{conv_id}/abort", ("POST",)) in routes
+    assert ("/agent/client/conversations/{conv_id}/approvals/{confirmation_id}", ("POST",)) in routes
 
 
 def test_agent_package_exports_phase1_public_symbols():

@@ -6,16 +6,18 @@ import request from "./client";
  * agent-compose 节点角色（列表投影后的顶层角色）。
  *
  * 后端把 passive_management 和 management 都投影成 "management"，两类管理节点
- * 靠 {@link NodeInfo.is_passive} 区分，所以列表里只会出现 execution / management。
+ * 靠 {@link NodeInfo.is_passive} 区分，所以列表里只会出现 execution / management /
+ * ios_host。ios_host 是 iOS 设备主机：拨号上报身份/心跳/版本/自升级，手机指令走
+ * 独立的 device-control WebSocket，不跑会话、不派发。
  */
-export type NodeRole = "execution" | "management" | "";
+export type NodeRole = "execution" | "management" | "ios_host" | "";
 
 /**
  * onboard 时发给后端的角色线值。比 {@link NodeRole} 多一个 passive_management：
  * 「新建分组容器」发 passive_management、「新建管理节点」发 management、
- * 「添加执行节点」发 execution。
+ * 「添加执行节点」发 execution。「添加 iOS 设备主机」发 ios_host。
  */
-export type OnboardRole = "execution" | "management" | "passive_management";
+export type OnboardRole = "execution" | "management" | "passive_management" | "ios_host";
 /** agent-compose 节点状态 */
 export type NodeStatus = "pending" | "approved" | "revoked" | "unknown" | "";
 /** 节点安装方式 */
@@ -46,6 +48,10 @@ export interface NodeInfo {
   last_heartbeat_at: string;
   active_session_ids: string[];
   capabilities: Record<string, string>;
+  /** 该节点绑定的出口代理池条目 id（空=直连）。节点详情「环境」tab 预选。 */
+  proxy_config_id?: string;
+  /** 上次成功升级用的代理 id（空=直连），升级弹窗预选用。 */
+  last_proxy_config_id?: string;
 }
 
 /** OnboardNode 返回：节点 TOTP secret + 安装命令（secret 仅此一次可见） */
@@ -89,6 +95,8 @@ export interface OnboardNodePayload {
   node_name?: string;
   manager_node_id?: string;
   labels?: Record<string, string>;
+  /** 该节点绑定的出口代理池条目 id；空=直连。onboard 时选。 */
+  proxy_config_id?: string;
 }
 
 /** 团队分组精简信息（用于「分配给分组」下拉） */
@@ -106,6 +114,37 @@ export async function listNodes(status?: NodeStatus): Promise<NodeInfo[]> {
     { params: status ? { status } : undefined },
   );
   return response.data.nodes ?? [];
+}
+
+/** 节点程序 / runtime 任一条线的当前版本、最新版本与升级判定。后端已去 v 前缀并
+ *  分线比较，前端直接消费，不再自己用全局 version.json 比较。 */
+export interface NodeVersionLine {
+  current: string
+  latest: string
+  installed: boolean
+  needs_upgrade: boolean
+}
+
+/** 单节点详情接口返回的版本判定块。runtime 与节点程序是两条独立版本线。 */
+export interface NodeUpgradeStatus {
+  stale: boolean
+  node_program: NodeVersionLine
+  runtime: NodeVersionLine
+  can_upgrade: boolean
+}
+
+/** GET /api/v1/admin/nodes/{nodeId} —— 单节点详情 + 版本判定。 */
+export interface NodeDetailResponse {
+  node: NodeInfo
+  upgrade: NodeUpgradeStatus
+}
+
+/** GET /api/v1/admin/nodes/{nodeId} */
+export async function getNode(nodeId: string): Promise<NodeDetailResponse> {
+  const response = await request.get<NodeDetailResponse>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}`,
+  )
+  return response.data
 }
 
 export interface PublicIPLookupConfig {
@@ -133,6 +172,38 @@ export async function updatePublicIPLookupConfig(
   )
   return response.data
 }
+
+/** 节点出口代理（按节点绑定）：节点用它从 GitHub 下载 self-upgrade/runtime/install 二进制。
+ *  proxy_mode 空 = 直连；network = HTTP/HTTPS/SOCKS5 代理；url_prefix = 反代前缀。
+ *  proxy_config_id 是该节点绑定的代理池条目 id，前端仅用于回显/预选。 */
+export interface NodeProxyConfig {
+  revision: string | number
+  proxy_mode: string
+  proxy_url: string
+  proxy_url_prefix: string
+  proxy_config_id: string
+}
+
+/** GET /api/v1/admin/nodes/{nodeId}/proxy-config —— 读取节点绑定的出口代理。 */
+export async function getNodeProxyConfig(nodeId: string): Promise<NodeProxyConfig> {
+  const response = await request.get<NodeProxyConfig>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/proxy-config`,
+  )
+  return response.data
+}
+
+/** PUT /api/v1/admin/nodes/{nodeId}/proxy-config —— 设置节点绑定的出口代理并推送给该在线节点；空 id = 直连。 */
+export async function updateNodeProxyConfig(
+  nodeId: string,
+  proxyConfigId: string,
+): Promise<NodeProxyConfig> {
+  const response = await request.put<NodeProxyConfig>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/proxy-config`,
+    { proxy_config_id: proxyConfigId || "" },
+  )
+  return response.data
+}
+
 
 /** POST /api/v1/admin/nodes/onboard */
 export async function onboardNode(
@@ -227,6 +298,8 @@ export async function upgradeNodeEditor(
   return response.data
 }
 
+
+
 /** 节点自升级结果：服务端下发升级命令后节点回报「已接受」。 */
 export interface SelfUpgradeResult {
   node_id: string
@@ -235,32 +308,105 @@ export interface SelfUpgradeResult {
   accepted: boolean
 }
 
-/** GET /api/v1/admin/nodes/latest-version —— 当前服务端托管的节点二进制版本 */
-export async function getLatestNodeVersion(): Promise<string> {
-  const response = await request.get<{ version: string }>(
-    "/api/v1/admin/nodes/latest-version",
+/** version.json 里的一条发行资产（runtime 或节点程序），已由服务端过滤敏感字段。
+ *
+ *  version.json 按 (role,platform,arch) 各自取最新合并，因此每条 asset 带它来源
+ *  版本号；旧快照没有 per-asset version 时回退到顶层 version。 */
+export interface NodeReleaseAsset {
+  role: string
+  platform: string
+  arch: string
+  filename: string
+  version?: string
+  download_url: string
+  digest: string
+  size_bytes: number
+}
+
+/** coverage 矩阵的一行：某 (role,platform,arch) 各自的最新版本。 */
+export interface NodeReleaseCoverage {
+  role: string
+  platform: string
+  arch: string
+  version: string
+  download_url: string
+  digest: string
+  size_bytes: number
+}
+
+/**
+ * 服务端缓存的 ``node-releases/version.json`` 摘要（升级的唯一真相源）。
+ * ``stale`` 表示最近一次远端拉取失败、返回的是上次成功快照。
+ * ``coverage`` 按 (role,platform,arch) 给出每个平台各自的最新版本——不同平台
+ * 可能对应不同版本号，按本节点 os/arch/role 取对应行判断能否升级/部署。
+ */
+export interface NodeLatestRelease {
+  version: string
+  version_notes: string
+  release_tag: string
+  updated_at: string
+  stale: boolean
+  assets: NodeReleaseAsset[]
+  coverage: NodeReleaseCoverage[]
+}
+
+/** GET /api/v1/admin/nodes/latest-release —— 服务端缓存的最新节点发行版本。 */
+export async function getLatestNodeRelease(): Promise<NodeLatestRelease> {
+  const response = await request.get<NodeLatestRelease>("/api/v1/admin/nodes/latest-release")
+  const data = response.data || ({} as NodeLatestRelease)
+  const assets = Array.isArray(data.assets) ? data.assets : []
+  // coverage 与 assets 同源（后端 coverage 即 assets 投影）；旧后端没返回 coverage
+  // 时现场用 assets 投影，保证前端判定不丢。
+  const coverage = Array.isArray(data.coverage) && data.coverage.length > 0
+    ? data.coverage
+    : assets.map((a) => ({
+        role: a.role,
+        platform: a.platform,
+        arch: a.arch,
+        version: a.version || data.version || "",
+        download_url: a.download_url,
+        digest: a.digest,
+        size_bytes: a.size_bytes,
+      }))
+  return {
+    version: data.version || "",
+    version_notes: data.version_notes || "",
+    release_tag: data.release_tag || "",
+    updated_at: data.updated_at || "",
+    stale: Boolean(data.stale),
+    assets,
+    coverage,
+  }
+}
+
+/** 从 coverage 里取本节点 (role,os,arch) 对应的最新版本号；无对应资产则空串。 */
+export function nodeCoverageVersion(
+  release: NodeLatestRelease | null,
+  node: { role?: string; capabilities?: Record<string, string> } | null,
+): string {
+  if (!release || !node) return ""
+  const os = node.capabilities?.os
+  const arch = node.capabilities?.arch
+  const wanted = (node.role || "").trim() === "management" ? "management" : "execution"
+  const row = release.coverage.find(
+    (c) => c.role === wanted && c.platform === os && c.arch === arch,
   )
-  return response.data.version ?? ""
+  return row?.version || ""
 }
 
-/** 升级下发参数。versionId 来自消费侧市场 manifest，代理只在本次升级使用。 */
-export interface NodeUpgradeRequest {
-  versionId?: string
-  proxyConfigId?: string
+
+/** 统一升级下发结果：runtime 与节点程序两步各自回报（缺资产则为 null）。 */
+export interface UpgradeNodeResult {
+  node_id: string
+  runtime: RuntimeUpgradeResult | null
+  node: SelfUpgradeResult | null
+  accepted: boolean
 }
 
-/** GET /api/v1/admin/nodes/upgrade-defaults —— 上次成功下发时的代理预选。 */
-export async function getNodeUpgradeDefaults(): Promise<{ last_proxy_id: string }> {
-  const response = await request.get<{ last_proxy_id: string }>("/api/v1/admin/nodes/upgrade-defaults")
-  return response.data
-}
-
-/** POST /api/v1/admin/nodes/{nodeId}/self-upgrade —— 令节点下载节点程序并重启 */
-export async function selfUpgradeNode(nodeId: string, options: NodeUpgradeRequest = {}): Promise<SelfUpgradeResult> {
-  const response = await request.post<SelfUpgradeResult>(
-    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/self-upgrade`,
-    { version_id: options.versionId || "", proxy_config_id: options.proxyConfigId || "" },
-    { timeout: 90000 },
+/** GET /api/v1/admin/nodes/{nodeId}/upgrade-defaults —— 该节点上次成功升级用的代理预选。 */
+export async function getNodeUpgradeDefaults(nodeId: string): Promise<{ last_proxy_id: string }> {
+  const response = await request.get<{ last_proxy_id: string }>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/upgrade-defaults`,
   )
   return response.data
 }
@@ -273,11 +419,19 @@ export interface RuntimeUpgradeResult {
   sha256: string
 }
 
-/** POST /api/v1/admin/nodes/{nodeId}/runtime-upgrade —— 安装或更新托管 runtime。 */
-export async function runtimeUpgradeNode(nodeId: string, options: NodeUpgradeRequest = {}): Promise<RuntimeUpgradeResult> {
-  const response = await request.post<RuntimeUpgradeResult>(
-    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/runtime-upgrade`,
-    { version_id: options.versionId || "", proxy_config_id: options.proxyConfigId || "" },
+/**
+ * POST /api/v1/admin/nodes/{nodeId}/upgrade —— 统一升级节点。
+ *
+ * 只提交 ``proxy_config_id``：下载地址与校验和一律由服务端从 version.json 解析，
+ * 先探测可达再下发。服务端顺序下发 RuntimeUpgrade（热切换）与 SelfUpgrade（重启）帧。
+ */
+export async function upgradeNode(
+  nodeId: string,
+  options: { proxyConfigId?: string } = {},
+): Promise<UpgradeNodeResult> {
+  const response = await request.post<UpgradeNodeResult>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/upgrade`,
+    { proxy_config_id: options.proxyConfigId || "" },
     { timeout: 620000 },
   )
   return response.data

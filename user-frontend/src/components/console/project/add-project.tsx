@@ -66,15 +66,21 @@ interface AddProjectDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   onSuccess?: () => void
+  /** 打开时预选的 Git 身份（来自「管理项目」弹框里某个身份块的「添加项目」）。 */
+  initialIdentityId?: string
 }
 
 export default function AddProjectDialog({
   open,
   onOpenChange,
   onSuccess,
+  initialIdentityId,
 }: AddProjectDialogProps) {
   const [name, setName] = useState("")
   const [nameAutoFilled, setNameAutoFilled] = useState(true)
+  // 团队共享：开启后同团队成员可访问该项目（除删除/授权外可操作）；
+  // 默认关闭 = 仅自己 + 显式协作者可见。
+  const [isTeamShared, setIsTeamShared] = useState(false)
   const [selectedSource, setSelectedSource] = useState<string>("")
   const [selectedRepoValue, setSelectedRepoValue] = useState("")
   // 持久化已选仓库，避免分页/搜索后当前页不含它时标签丢失
@@ -100,6 +106,13 @@ export default function AddProjectDialog({
       setAddIdentityOpen(true)
     }
   }, [open, identities.length])
+
+  // 从「管理项目」弹框某身份块打开时预选该身份；仅在打开瞬间应用一次。
+  useEffect(() => {
+    if (open && initialIdentityId) {
+      setSelectedSource(initialIdentityId)
+    }
+  }, [open, initialIdentityId])
 
   const selectedIdentityId = selectedSource
 
@@ -197,10 +210,12 @@ export default function AddProjectDialog({
       platform?: ConstsGitPlatform
       git_identity_id?: string
       repo_url?: string
+      is_team_shared?: boolean
     } = {
       name: name.trim(),
       platform: selectedIdentity?.platform as ConstsGitPlatform,
       git_identity_id: selectedIdentityId,
+      is_team_shared: isTeamShared,
     }
 
     if (repoMode === "new") {
@@ -295,6 +310,7 @@ export default function AddProjectDialog({
     setNewRepoDescription("")
     setNewRepoOwner("")
     setNewRepoPrivate(true)
+    setIsTeamShared(false)
   }
 
   const handleCancel = () => {
@@ -586,6 +602,18 @@ export default function AddProjectDialog({
                 )}
               </div>
             ) : null}
+          </div>
+
+          {/* 团队共享：开启后同团队成员可访问本项目（可读写，但不能删项目/管协作者）。
+              关闭时仍可事后单独把项目共享给某个人（项目详情的协作者管理）。 */}
+          <div className="flex items-center justify-between rounded-md border bg-background p-3">
+            <div>
+              <Label>团队共享</Label>
+              <p className="text-xs text-muted-foreground">
+                开启后同团队成员可访问本项目；删除项目与协作者管理仍仅限创建者。
+              </p>
+            </div>
+            <Switch checked={isTeamShared} onCheckedChange={setIsTeamShared} disabled={loading} />
           </div>
         </div>
 

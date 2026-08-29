@@ -14,3 +14,7 @@ build
 .vscode
 README.md
 script/
+.env
+
+# 代码渠道 spec 源料：只作为「贴进管理端源码 Tab」的素材，不随镜像发布。
+specs/

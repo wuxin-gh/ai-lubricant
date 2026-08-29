@@ -1,6 +1,6 @@
 import React from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -9,16 +9,24 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Spinner } from '@/components/ui/spinner'
 import { apiRequest } from '@/utils/requestUtils'
 
+type PublicMethod = {
+  method_id?: string
+  type?: string
+  display_name?: string
+  login_url?: string
+}
+
 type PublicConfig = {
   team_id?: string
   enabled?: boolean
-  display_name?: string
-  login_url?: string
+  methods?: PublicMethod[]
 }
 
 export default function TeamOIDCLoginPage() {
   const { t } = useTranslation()
   const { teamId } = useParams()
+  const [params] = useSearchParams()
+  const errorMessage = params.get('error')
   const [config, setConfig] = React.useState<PublicConfig | null>(null)
   const [loading, setLoading] = React.useState(true)
 
@@ -37,6 +45,8 @@ export default function TeamOIDCLoginPage() {
       toast.error(t("auth.teamOidc.fetchFailed"))
     })
   }, [teamId, t])
+
+  const methods = config?.methods || []
 
   return (
     <div className="flex min-h-svh w-full items-center justify-center p-6 md:p-10">
@@ -57,12 +67,21 @@ export default function TeamOIDCLoginPage() {
                 <Spinner />
                 {t("auth.teamOidc.loading")}
               </div>
-            ) : config?.enabled ? (
-              <Button size="lg" className="w-full" asChild>
-                <a href={config.login_url || `/api/v1/users/oidc/login?team_id=${teamId}`}>
-                  {config.display_name || t("auth.teamOidc.title")}
-                </a>
-              </Button>
+            ) : methods.length > 0 ? (
+              <div className="flex flex-col gap-3">
+                {errorMessage && (
+                  <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">
+                    {errorMessage}
+                  </div>
+                )}
+                {methods.map((m) => (
+                  <Button key={m.method_id} size="lg" className="w-full" asChild>
+                    <a href={m.login_url || `/api/v1/users/oidc/login?method_id=${m.method_id}`}>
+                      {m.display_name || t("auth.teamOidc.title")}
+                    </a>
+                  </Button>
+                ))}
+              </div>
             ) : (
               <div className="text-sm text-muted-foreground">{t("auth.teamOidc.disabled")}</div>
             )}

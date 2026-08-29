@@ -53,7 +53,9 @@ def _install(monkeypatch, *, session, api_key=SESSION_KEY):
     monkeypatch.setattr(main.PostgresClient, "get_editor_by_api_key_id", get_editor_by_api_key_id)
     monkeypatch.setattr(main.PostgresClient, "get_editor_session", get_editor_session)
     monkeypatch.setattr(main.PostgresClient, "get_editor_session_by_thread", get_editor_session_by_thread)
-    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_id", get_api_key_by_id)
+    # Parent-key lookup resolves from the in-memory snapshot, not the DB: it sits
+    # on every request path, so Config.get_api_key_by_id is the real call site.
+    monkeypatch.setattr(main.config.Config, "get_api_key_by_id", get_api_key_by_id)
 
 
 @pytest.mark.asyncio

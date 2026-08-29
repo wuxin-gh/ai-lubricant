@@ -46,6 +46,26 @@ class Task(Model):
     workspace_state = fields.CharField(max_length=32, default="pending")
     workspace_source_task_id = fields.CharField(max_length=255, null=True)
     workspace_metadata = fields.JSONField(null=True)
+    # Which bring-up step the node last reported for this task, e.g.
+    # ``workspace_prepare`` / ``git_clone`` / ``runtime_preflight`` /
+    # ``runtime_start`` / ``running``. Empty until the first stage frame arrives.
+    #
+    # This is a *column*, not a config_snapshot key, because it is queried and
+    # rendered on its own: the task list and detail page both need "is this task
+    # still preparing, and where is it?" without loading and parsing a JSON blob,
+    # and preparation must be distinguishable from a task that is genuinely
+    # running a turn. ``status`` cannot carry it — status is the product-level
+    # lifecycle (pending/processing/finished/error) and is what filters and the
+    # recovery worker key on; overloading it with setup phases would change the
+    # meaning of every existing query.
+    runtime_stage = fields.CharField(max_length=32, default="")
+    # Human-readable detail for the stage above (branch being cloned, or the
+    # reason the step failed). Rendered verbatim, so the node redacts credentials
+    # before sending it.
+    runtime_stage_detail = fields.TextField(null=True)
+    # False once a stage reports ok=false, so the UI can show the failing step
+    # without re-deriving it from status + snapshot.
+    runtime_stage_ok = fields.BooleanField(default=True)
     models_snapshot = fields.JSONField(null=True)
     config_snapshot = fields.JSONField(null=True)
     # Task-owned resource snapshots. These are the authoritative base config
@@ -57,6 +77,9 @@ class Task(Model):
     # Per-task overlays (currently issue-workflow MCP) survive base updates.
     mcp_overlay_json = fields.JSONField(default=list)
     environment_snapshot = fields.JSONField(null=True)
+    # Task-owned MCP principal. The principal itself remains a normal mcp_users row;
+    # this foreign key is owned by the task side, not the MCP module.
+    mcp_user_id = fields.IntField(null=True)
     api_key_id = fields.IntField(null=True)
     parent_api_key_id = fields.IntField(null=True)
     usage_limit = fields.JSONField(null=True)

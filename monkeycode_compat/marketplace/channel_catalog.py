@@ -9,7 +9,6 @@ import asyncio
 import copy
 import datetime as dt
 import json
-import os
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -62,7 +61,9 @@ def _preset_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
             "models": [],
         }]
     return {
-        "remark": str(cfg.get("remark") or ""),
+        # manifest 的 channel 用 name 存展示名（build_manifest 里 channel.name = remark），
+        # 渠道基础配置用 remark。两侧同义，这里都认，否则选模板预填时渠道名会丢、回退成「自定义」。
+        "remark": str(cfg.get("remark") or cfg.get("name") or ""),
         "tags": list(cfg.get("tags") or []),
         "enabled": cfg.get("enabled", True) is not False,
         "base_url": str(cfg.get("base_url") or ""),
@@ -70,7 +71,9 @@ def _preset_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "image_path": str(cfg.get("image_path") or "/v1/images/generations"),
         "video_path": str(cfg.get("video_path") or "/v1/videos/generations"),
         "speech_path": str(cfg.get("speech_path") or "/v1/audio/speech"),
-        "timeout": int(cfg.get("timeout") or 600),
+        "website_url": str(cfg.get("website_url") or ""),
+        "icon": str(cfg.get("icon") or ""),
+        "timeout": int(cfg.get("timeout") or 120),
         "retry_count": cfg.get("retry_count"),
         "extra_retry_status_codes": list(cfg.get("extra_retry_status_codes") or []),
         "billing_mode": str(cfg.get("billing_mode") or "token"),
@@ -79,6 +82,7 @@ def _preset_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "account_priority": int(cfg.get("account_priority") or 0),
         "account_weight": int(cfg.get("account_weight") or 1),
         "auto_update_models": bool(cfg.get("auto_update_models", False)),
+        "model_id_rewrite_rules": copy.deepcopy(cfg.get("model_id_rewrite_rules") or []),
         "freeze_policy": copy.deepcopy(cfg.get("freeze_policy") or {"enabled": True, "rules": []}),
     }
 
@@ -86,7 +90,7 @@ def _preset_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
 def _generic_entry() -> dict[str, Any]:
     return {
         "id": "custom",
-        "name": "自定义渠道",
+        "name": "通用渠道",
         "description": "配置任意 OpenAI、Anthropic、Responses 或 Gemini 兼容服务",
         "category": "通用",
         "tags": ["兼容接口"],
@@ -96,7 +100,7 @@ def _generic_entry() -> dict[str, Any]:
             "enabled": True,
             "billing_mode": "token",
             "base_url": "",
-            "timeout": 600,
+            "timeout": 120,
             "chat_protocols": [{
                 "enabled": True,
                 "protocol": "openai",
@@ -111,6 +115,74 @@ def _generic_entry() -> dict[str, Any]:
             "image_path": "/v1/images/generations",
             "video_path": "/v1/videos/generations",
             "speech_path": "/v1/audio/speech",
+        },
+    }
+
+
+def _code_entry() -> dict[str, Any]:
+    """代码渠道：贴一个 spec 类（普通类 + @staticmethod 钩子）即造一个完整渠道。
+
+    preset.code 是默认模板，建渠道时回填到编辑器，作者改写或替换。
+    没写的钩子回落 CustomProvider 配置驱动实现；账号体系（池/冻结/冷却/重试/登录态存
+    redis）与授权能力（account_schema 声明字段、设备码/回调授权、定时刷新）全复用现有机制。
+    """
+    # 代码渠道最小样例（EchoChannel）。完整方法 / 字段 / 参数说明在前端「源码」Tab
+    # 点「使用说明」弹框查看，或见 docs/providers/code-channel.md。
+    # - 写一个普通类（不继承任何基类），方法用 @staticmethod、首参 p = 渠道实例。
+    # - 只写想改的钩子；没写的回落 CustomProvider 配置驱动实现。
+    # - 不要写 PROVIDER_NAME：loader 强制覆盖为渠道 id（对齐 redis_prefix / 日志）。
+    # 与前端 Channels.tsx::CODE_CHANNEL_SAMPLE 保持一致，改一处记得同步另一处。
+    sample_code = (
+        'class EchoChannel:\n'
+        '    """最小样例：把用户最后一条消息原样回吐。完整说明点「使用说明」。"""\n'
+        '\n'
+        '    # 本样例不打外网，所以豁免「渠道地址」必填校验。真实渠道删掉这行：\n'
+        '    # 渠道地址由用户在渠道配置里填，spec 用 p.base_url 读取，别写死域名。\n'
+        '    REQUIRES_BASE_URL = False\n'
+        '\n'
+        '    @staticmethod\n'
+        '    async def init_auth(p, is_check=False):\n'
+        '        return True\n'
+        '\n'
+        '    @staticmethod\n'
+        '    async def fetch_models(p):\n'
+        '        return [{"id": "echo", "name": "Echo"}]\n'
+        '\n'
+        '    @staticmethod\n'
+        '    async def stream_chat(p, model_id, messages, **kwargs):\n'
+        '        msg = messages[-1].get("content", "") if messages else ""\n'
+        '        yield {}\n'
+        '        yield {"content": msg, "thinking": "", "tool_calls": []}\n'
+        '\n'
+        '    # 不写 non_stream_chat：框架自动把流式帧聚合成非流式响应。\n'
+        '    # 不写 usage：框架按内容自动估算；要自定义就 yield {"usage": {...}}。\n'
+    )
+    return {
+        "id": "code",
+        "name": "自定义渠道",
+        "description": "贴一个 spec 类（普通类 + @staticmethod 钩子）即造一个完整渠道，支持自定义登录/请求/解析/授权。仅授权管理员，可执行任意代码。",
+        "category": "通用",
+        "tags": ["自定义", "代码"],
+        "builtin_type": "code",
+        "preset": {
+            "remark": "",
+            "enabled": True,
+            "billing_mode": "token",
+            "base_url": "",
+            "timeout": 120,
+            "builtin_type": "code",
+            "code": sample_code,
+            "chat_protocols": [{
+                "enabled": True,
+                "protocol": "openai",
+                "path": "/v1/chat/completions",
+                "upstream_stream": "auto",
+                "client_preset": "none",
+                "system_type": "auto",
+                "send_reasoning_content": True,
+                "models": [],
+            }],
+            "models_path": "/v1/models",
         },
     }
 
@@ -153,7 +225,10 @@ def _resolve_header_names(items: list[dict[str, Any]], templates: list[dict[str,
 
 async def get_catalog() -> dict[str, Any]:
     remote = copy.deepcopy(_snapshot.get("remote_items") or [])
-    merged: dict[str, dict[str, Any]] = {"custom": _generic_entry()}
+    merged: dict[str, dict[str, Any]] = {
+        "custom": _generic_entry(),
+        "code": _code_entry(),
+    }
     for item in _system_entries():
         merged[str(item.get("id") or item.get("builtin_type"))] = item
     for item in remote:
@@ -196,14 +271,28 @@ def _raw_url(path: str) -> str:
     )
 
 
-async def _fetch_json(session: aiohttp.ClientSession, path: str) -> Any:
-    async with session.get(_raw_url(path)) as response:
-        if response.status != 200:
-            raise RuntimeError(f"{path} returned HTTP {response.status}")
-        raw = await response.content.read(MAX_FILE_BYTES + 1)
-        if len(raw) > MAX_FILE_BYTES:
-            raise RuntimeError(f"{path} exceeds {MAX_FILE_BYTES} bytes")
-        return json.loads(raw.decode("utf-8"))
+async def _fetch_json(path: str) -> Any:
+    """经 proxy_manager 拉 raw JSON（用资源中心配置的 proxy_id，空=直连）。
+
+    不再用裸 aiohttp session：浏览器/前端都收口到服务端代理后，后台同步也走同一条
+    出口，避免「配了代理但只有部分链路生效」。proxy_manager 内部已做连接复用，
+    并发拉取仍高效。
+    """
+    from providers.proxy_manager import get_proxy_manager
+
+    resp = await get_proxy_manager().request(
+        url=_raw_url(path),
+        method="GET",
+        headers={"User-Agent": "model-api-channel-catalog"},
+        timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
+        proxy_config_id=mp_config.settings.proxy_id or None,
+    )
+    if resp.status != 200:
+        raise RuntimeError(f"{path} returned HTTP {resp.status}")
+    raw = await resp.read()
+    if len(raw) > MAX_FILE_BYTES:
+        raise RuntimeError(f"{path} exceeds {MAX_FILE_BYTES} bytes")
+    return json.loads(raw.decode("utf-8"))
 
 
 def _manifest_entry(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -211,6 +300,17 @@ def _manifest_entry(manifest: dict[str, Any]) -> dict[str, Any]:
     channel = copy.deepcopy(resource.get("channel") or {})
     builtin_type = str(channel.pop("builtin_type", "") or "").strip()
     channel["freeze_policy"] = copy.deepcopy(resource.get("freeze_policy") or {"enabled": True, "rules": []})
+    # manifest 的 tags 在顶层，渠道基础配置读 preset.tags；不补进来选模板时标签就丢了。
+    if not channel.get("tags"):
+        channel["tags"] = list(manifest.get("tags") or [])
+    # manifest 顶层 icon 是模板图标真相源，预填到创建弹窗；website_url 在 resource.channel 层，
+    # 已随 channel 透传，无需再补。
+    if not channel.get("icon"):
+        channel["icon"] = str(manifest.get("icon") or "")
+    # channel 用 name 存展示名，渠道基础配置读 preset.remark；不补 remark 选模板预填时
+    # 渠道名会空、回退成「自定义」。优先用 channel.name，没有则用 manifest 展示名。
+    if not channel.get("remark"):
+        channel["remark"] = str(channel.get("name") or manifest.get("display_name") or manifest.get("name") or "")
     return {
         "id": str(manifest.get("id") or ""),
         "name": str(manifest.get("display_name") or manifest.get("name") or manifest.get("id") or ""),
@@ -230,26 +330,24 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "渠道目录源未启用", **await get_catalog()}
     async with _lock:
         try:
-            timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS)
-            async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "model-api-channel-catalog"}) as session:
-                index = await _fetch_json(session, f"modules/channels/{settings.index_name}")
-                rows = index.get("items") if isinstance(index, dict) else None
-                if not isinstance(rows, list):
-                    raise RuntimeError("channels index.items must be an array")
-                visible = [row for row in rows if isinstance(row, dict) and row.get("status") not in ("hidden", "deleted", "draft")]
-                semaphore = asyncio.Semaphore(6)
+            index = await _fetch_json(f"modules/channels/{settings.index_name}")
+            rows = index.get("items") if isinstance(index, dict) else None
+            if not isinstance(rows, list):
+                raise RuntimeError("channels index.items must be an array")
+            visible = [row for row in rows if isinstance(row, dict) and row.get("status") not in ("hidden", "deleted", "draft")]
+            semaphore = asyncio.Semaphore(6)
 
-                async def load(row: dict[str, Any]) -> dict[str, Any]:
-                    raw_id = str(row.get("id") or "")
-                    path = str(row.get("item_path") or f"modules/channels/items/{raw_id.replace('/', '.')}.json")
-                    async with semaphore:
-                        manifest = await _fetch_json(session, path)
-                    errors = validate_manifest("channels", manifest)
-                    if errors:
-                        raise RuntimeError(f"{raw_id}: {'; '.join(errors)}")
-                    return _manifest_entry(manifest)
+            async def load(row: dict[str, Any]) -> dict[str, Any]:
+                raw_id = str(row.get("id") or "")
+                path = str(row.get("item_path") or f"modules/channels/items/{raw_id.replace('/', '.')}.json")
+                async with semaphore:
+                    manifest = await _fetch_json(path)
+                errors = validate_manifest("channels", manifest)
+                if errors:
+                    raise RuntimeError(f"{raw_id}: {'; '.join(errors)}")
+                return _manifest_entry(manifest)
 
-                remote_items = await asyncio.gather(*(load(row) for row in visible))
+            remote_items = await asyncio.gather(*(load(row) for row in visible))
             now = dt.datetime.now(dt.timezone.utc).isoformat()
             next_snapshot = {"remote_items": remote_items, "updated_at": now, "stale": False}
             await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
@@ -270,23 +368,16 @@ async def reload_from_db() -> None:
 
 
 async def sync_loop() -> None:
-    """按市场源配置的自动同步开关与周期跑；配置改了下一轮即生效。
+    """渠道目录每小时同步一次，不受开关影响。
 
-    环境变量 ``CHANNEL_CATALOG_SYNC_INTERVAL``（秒）仍作为兜底下限，管理端配的分钟数
-    优先。关掉自动同步后循环不退出，只是不再拉取（管理端随时能再打开）。
+    渠道模板属于固定仓库布局的一部分，统一每小时拉取一次；管理端不再暴露开关与周期，
+    也不再读取 ``auto_sync_enabled`` / ``sync_interval_minutes``。
     """
-    from .source_config import DEFAULT_SYNC_INTERVAL_MINUTES, get_source_config_async
-
-    env_interval = max(60, int(os.getenv("CHANNEL_CATALOG_SYNC_INTERVAL", str(DEFAULT_SYNC_SECONDS))))
     while True:
-        interval = env_interval
         try:
-            source = await get_source_config_async()
-            interval = max(60, int(source.get("sync_interval_minutes") or DEFAULT_SYNC_INTERVAL_MINUTES) * 60)
-            if source.get("auto_sync_enabled", True) is not False:
-                await refresh()
+            await refresh()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("[channel-catalog] sync cycle failed: {}", exc)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(3600)

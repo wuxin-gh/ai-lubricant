@@ -14,6 +14,7 @@ from message_utils import (
     sanitize_anthropic_request_body,
     sanitize_anthropic_tool_id,
     sanitize_anthropic_tool_ids_in_body,
+    sanitize_anthropic_tool_name,
     coerce_anthropic_system,
 )
 from providers.base import BaseProvider, IncompleteStreamError
@@ -826,6 +827,161 @@ def test_responses_to_openai_messages_tool_result_carries_tool_name():
     assert tool_msg["name"] != tool_msg["tool_call_id"]
 
 
+# ==================== tool name sanitization (兼容缺口) ====================
+# 复现线上报错：
+#   ① Responses 渠道："Invalid 'input[5].name': string too long. Expected a
+#      string with maximum length 128, but got a string with length 24505 instead."
+#   ② Anthropic 原生壳/OpenAI 渠道："Invalid tool use format."
+# 根因：Anthropic→OpenAI 转换链路对 tool_use.name 原样透传，超长 / 含非法字符
+# 的 name 穿到上游被拒。出站前统一 sanitize_anthropic_tool_name 归一化。
+
+
+def test_sanitize_anthropic_tool_name_truncates_and_cleans():
+    """name 满足 ^[a-zA-Z0-9_-]{1,64}$:超长截断、非法字符→_、空→tool。"""
+    assert sanitize_anthropic_tool_name("get_weather") == "get_weather"
+    assert sanitize_anthropic_tool_name("") == "tool"
+    assert sanitize_anthropic_tool_name(None) == "tool"
+    assert sanitize_anthropic_tool_name("   ") == "tool"
+    # 超长全合法字符:截到 64
+    assert sanitize_anthropic_tool_name("a" * 300) == "a" * 64
+    assert len(sanitize_anthropic_tool_name("a" * 65)) == 64
+    assert len(sanitize_anthropic_tool_name("a" * 64)) == 64
+    # 非法字符(冒号/点)→_
+    assert sanitize_anthropic_tool_name("foo.bar:baz") == "foo_bar_baz"
+    # 超长 + 非法:先清洗再截断
+    big = "a.b" * 100  # 300 字符
+    out = sanitize_anthropic_tool_name(big)
+    assert len(out) == 64 and out == ("a_b" * 22)[:64]
+
+
+def test_anthropic_to_openai_messages_sanitizes_oversized_tool_name():
+    """客户端历史里带超长/非法 tool_use.name 时,转 OpenAI 时归一化,不再原样穿到上游。
+
+    复现 ① / ②:24505 字符的 name 原样透传会被 Anthropic 原生壳 / Responses 上游拒。
+    """
+    huge_name = "x" * 24505  # 模拟畸形 name
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_a", "name": huge_name, "input": {"q": "hi"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_a", "content": "ok"},
+                ],
+            },
+        ],
+    }
+    messages, kwargs = anthropic_to_openai_messages(body)
+
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    fn_name = assistant_msg["tool_calls"][0]["function"]["name"]
+    assert len(fn_name) == 64, f"function.name 应被截到 64, 实际 {len(fn_name)}"
+    assert fn_name == "x" * 64
+
+    # role=tool.name 从 tool_use 回带,与 function.name 同源同值(配对一致)
+    tool_msg = next(m for m in messages if m.get("role") == "tool")
+    assert tool_msg["name"] == fn_name
+
+
+def test_anthropic_to_openai_messages_sanitizes_illegal_tool_name():
+    """tool_use.name 含非法字符(:. 等)时转 OpenAI 清洗为 _。"""
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_a", "name": "mcp__foo.bar:read", "input": {}},
+                ],
+            },
+        ],
+    }
+    messages, _ = anthropic_to_openai_messages(body)
+    assistant_msg = next(m for m in messages if m.get("role") == "assistant")
+    assert assistant_msg["tool_calls"][0]["function"]["name"] == "mcp__foo_bar_read"
+
+
+def test_openai_messages_to_responses_payload_sanitizes_function_call_name():
+    """Responses 出站 input[].name = function.name,必须归一化(① 的直接现场)。
+
+    24505 字符的 name 走 OpenAI→Responses 转换后必须被截到 64,否则 Responses
+    上游回 "input[N].name too long"。
+    """
+    huge_name = "y" * 24505
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_a",
+                "type": "function",
+                "function": {"name": huge_name, "arguments": "{}"},
+            }],
+        },
+        {"role": "user", "content": "ok"},
+    ]
+    payload = openai_messages_to_responses_payload("m", messages, False, {})
+    fc_items = [i for i in payload["input"] if i.get("type") == "function_call"]
+    assert fc_items and len(fc_items[0]["name"]) == 64
+    assert fc_items[0]["name"] == "y" * 64
+
+
+def test_sanitize_anthropic_tool_ids_in_body_now_cleans_tool_use_name():
+    """Anthropic 直通场景(passthrough / _build_anthropic_payload)走 body 清洗,
+    tool_use.name 也要归一,否则 Anthropic 原生上游回 "Invalid tool use format"。
+    """
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "z" * 300, "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "ok"},
+                ],
+            },
+        ],
+    }
+    sanitized = sanitize_anthropic_tool_ids_in_body(body)
+    block = sanitized["messages"][0]["content"][0]
+    assert len(block["name"]) == 64
+    assert block["name"] == "z" * 64
+    # id 清洗仍生效,pairing 不断裂
+    assert sanitized["messages"][1]["content"][0]["tool_use_id"] == "toolu_a"
+
+
+def test_sanitize_anthropic_request_body_cleans_tool_use_name():
+    """sanitize_anthropic_request_body (所有 anthropic 出站路径入口) 也清洗 name。"""
+    body = {
+        "model": "claude-opus-4-8",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "bad.name:here", "input": {}},
+                ],
+            },
+        ],
+    }
+    sanitized = sanitize_anthropic_request_body(body)
+    assert sanitized["messages"][0]["content"][0]["name"] == "bad_name_here"
+
+
 def test_combine_messages_tool_no_name_uses_tool_not_id():
     """combine_messages 对仅含 tool_call_id 的 role=tool 用 "tool" 兜底，
     不再把 id 截断当名字（旧行为 tool_<id前缀>）。"""
@@ -910,6 +1066,36 @@ def test_sanitize_anthropic_request_body_strips_missing_signature_thinking():
     content = sanitized["messages"][0]["content"]
     assert not any(b.get("type") == "thinking" for b in content)
     assert any(b.get("type") == "text" for b in content)
+
+
+def test_sanitize_anthropic_request_body_strips_synthetic_signature_thinking():
+    """跨协议转换补的合成 signature 不是上游签名，回传给真 Anthropic 会被拒，必须剔除。
+
+    OpenAI 上游只给 reasoning_content，没有签名；convert_stream_to_anthropic 为了让
+    带 interleaved-thinking 的客户端认这个 thinking 块，补了
+    PROXY_SYNTHETIC_THINKING_SIGNATURE。会话中途切到 anthropic 协议渠道时这个块会
+    直通触达真实 Anthropic，语义同「空 signature」——无法验证的 thinking 块一律不发。
+    """
+    from message_utils import PROXY_SYNTHETIC_THINKING_SIGNATURE
+
+    body = {
+        "model": "claude-opus-4-8",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "proxy reasoning",
+                     "signature": PROXY_SYNTHETIC_THINKING_SIGNATURE},
+                    {"type": "tool_use", "id": "toolu_01ABC", "name": "my_tool", "input": {}},
+                ],
+            },
+        ],
+    }
+
+    sanitized = sanitize_anthropic_request_body(body)
+    content = sanitized["messages"][0]["content"]
+    assert not any(b.get("type") == "thinking" for b in content), "合成 signature thinking 未被剔除"
+    assert any(b.get("type") == "tool_use" for b in content), "tool_use 被误删"
 
 
 # ==================== coerce_anthropic_system ====================

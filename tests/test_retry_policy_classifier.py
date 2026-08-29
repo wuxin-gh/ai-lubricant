@@ -153,6 +153,34 @@ def test_canonicalize_specific_category_wins_over_413_fallback():
     assert result.status_code == 400
 
 
+def test_canonicalize_thinking_budget_ignores_server_error_code():
+    # 上游把参数冲突标成 server_error；判定只看 message，不看 code。
+    result = rp.canonicalize_upstream_error(
+        400,
+        {"error": {"code": "server_error", "message": "thinking.budget_tokens must be less than max_tokens"}},
+    )
+    assert result is not None
+    assert result.category == "thinking_budget_invalid"
+    assert result.type == "invalid_request_error"
+    assert result.code == "invalid_request_error"
+    assert result.status_code == 400
+    assert result.message == "thinking.budget_tokens must be less than max_tokens"
+
+
+def test_canonicalize_thinking_budget_from_json_string():
+    result = rp.canonicalize_upstream_error(
+        500,
+        '{"error":{"code":"server_error","message":"thinking.budget_tokens must be less than max_tokens"}}',
+    )
+    assert result is not None
+    assert result.category == "thinking_budget_invalid"
+
+
+def test_generic_server_error_still_not_canonicalized():
+    # 同样的 server_error code，没有 budget_tokens 文案 → 不归一，仍走普通重试。
+    assert rp.canonicalize_upstream_error(500, {"error": {"code": "server_error", "message": "boom"}}) is None
+
+
 def test_canonicalize_returns_none_for_unrelated_errors():
     assert rp.canonicalize_upstream_error(401, "invalid api key") is None
     assert rp.canonicalize_upstream_error(429, {"error": {"message": "rate limited", "code": "rate_limit"}}) is None

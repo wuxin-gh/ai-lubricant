@@ -83,25 +83,62 @@ class AuthService:
             raise ValueError("user_disabled")
         if not verify_password(password, user.password):
             raise ValueError("invalid_credentials")
-        cookie = await self._store.save(
-            USER_SESSION_COOKIE,
-            str(user.id),
-            {"uid": str(user.id), "role": user.role},
-        )
+        cookie = await self.issue_session(user)
         return _to_authed(user), cookie
 
+    async def issue_session(self, user: User) -> str:
+        """Create a session for a user, returning the generated cookie value.
+
+        Shared by password login and OIDC callback so session attributes stay
+        consistent. Never touches the model request pipeline.
+
+        The payload snapshots the fields ``resolve_session`` needs to authorize
+        without re-querying PG on every request — role/status/blocked/deleted
+        are the authoritative gate at request time. They are invalidated by
+        ``delete_user_sessions`` when an admin changes them, so a stale payload
+        cannot survive a role/block/delete change past the next request.
+        """
+        return await self._store.save(
+            USER_SESSION_COOKIE,
+            str(user.id),
+            {
+                "uid": str(user.id),
+                "name": user.name,
+                "email": user.email,
+                "role": user.role,
+                "status": user.status,
+                "is_blocked": bool(user.is_blocked),
+                "is_deleted": bool(user.is_deleted),
+            },
+        )
+
     async def resolve_session(self, cookie: str) -> AuthedUser | None:
-        """Resolve the current user from a session cookie, or None."""
+        """Resolve the current user from a session cookie, or None.
+
+        Authoritative source is the Redis session payload (snapshot at login),
+        not a per-request PG lookup. The payload carries role/status/blocked/
+        deleted; an admin mutating any of those calls ``delete_user_sessions``
+        so the old cookie stops authorizing immediately — the user re-logs in
+        to mint a payload with the new state. No PG trip on the hot path.
+        """
         data = await self._store.get(USER_SESSION_COOKIE, cookie)
         if data is None:
             return None
+        payload = data.payload or {}
+        if not payload:
+            return None
+        if payload.get("is_deleted") or payload.get("is_blocked") or payload.get("status") != "active":
+            return None
         try:
-            user = await User.filter(id=uuid.UUID(data.uid), is_deleted=False).first()
-        except (ValueError, TypeError):
+            return AuthedUser(
+                id=str(data.uid),
+                name=payload.get("name") or "",
+                email=payload.get("email"),
+                role=str(payload.get("role") or "individual"),
+                status=str(payload.get("status") or "active"),
+            )
+        except (TypeError, ValueError):
             return None
-        if user is None or user.is_blocked or user.status != "active":
-            return None
-        return _to_authed(user)
 
     async def logout(self, uid: str, cookie: str) -> None:
         await self._store.delete(USER_SESSION_COOKIE, uid, cookie)

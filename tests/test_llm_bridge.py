@@ -76,7 +76,12 @@ def test_fork_inherits_config_and_overrides_model():
     assert inherited.base_url == "https://example.com/v1"
     assert inherited.api_key == "sk-test"
     assert overridden.model == "model-b"
-    assert overridden.llm_config is bridge.llm_config
+    # fork 拷贝 llm_config（而非共享同一 dict）：thinking_enabled/reasoning_effort
+    # 覆盖只作用于派生桥，绝不回写父桥的配置。
+    assert overridden.llm_config == bridge.llm_config
+    assert overridden.llm_config is not bridge.llm_config
+    bridge.fork(thinking_enabled=True, reasoning_effort="high")
+    assert "thinking_enabled" not in bridge.llm_config or bridge.llm_config["thinking_enabled"] is not True
 
 
 def test_endpoint_joins_base_url_and_path():
@@ -348,6 +353,100 @@ async def test_stream_chat_does_not_retry_after_first_yield(monkeypatch):
     assert len(chunks) == 1
     assert chunks[0].content == "partial"
     assert retried == []  # 已吐内容，不重试
+
+
+# ── 思考(reasoning)增量解析 ────────────────────────────────────────────────
+# 上游把思考放在 delta.reasoning_content / reasoning / thinking（各家不统一）。
+# 桥必须把它解析进 LLMResponse.reasoning，且不混进 content —— 否则 agent_loop
+# 拿不到思考，前端就只能看到最终答案。
+
+
+def _stream_bridge_chunks(monkeypatch, payloads: list[dict]) -> list[LLMResponse]:
+    """让 LLMBridge.stream_chat 读一组预设 SSE payload，返回它 yield 的 chunk。"""
+    lines = [f"data: {json.dumps(p)}\n\n".encode() for p in payloads]
+
+    class _Content:
+        def __aiter__(self):
+            return self
+
+        def __init__(self):
+            self._i = 0
+
+        async def __anext__(self):
+            if self._i >= len(lines):
+                raise StopAsyncIteration
+            value = lines[self._i]
+            self._i += 1
+            return value
+
+    resp = MagicMock()
+    resp.status = 200
+    resp.text = AsyncMock(return_value="")
+    resp.content = _Content()
+    _patch_aiohttp_post(monkeypatch, resp)
+
+    bridge = LLMBridge(_llm_config(), "m")
+
+    async def run():
+        out = []
+        async for chunk in bridge.stream_chat([{"role": "user", "content": "x"}]):
+            out.append(chunk)
+        return out
+
+    return _run(run())
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
+def test_stream_chat_parses_reasoning_delta(monkeypatch, field):
+    chunks = _stream_bridge_chunks(monkeypatch, [
+        {"choices": [{"delta": {field: "думаю"}}]},
+        {"choices": [{"delta": {"content": "answer"}}]},
+    ])
+    assert "".join(c.reasoning for c in chunks) == "думаю"
+    assert "".join(c.content for c in chunks) == "answer"
+    # 思考绝不能混进正文
+    assert "думаю" not in "".join(c.content for c in chunks)
+
+
+def test_stream_chat_yields_reasoning_only_chunk(monkeypatch):
+    """只有思考、没有正文的 chunk 也必须 yield，否则思考会被整段吞掉。"""
+    chunks = _stream_bridge_chunks(monkeypatch, [
+        {"choices": [{"delta": {"reasoning_content": "step 1"}}]},
+        {"choices": [{"delta": {"reasoning_content": " step 2"}}]},
+    ])
+    assert "".join(c.reasoning for c in chunks) == "step 1 step 2"
+    assert "".join(c.content for c in chunks) == ""
+
+
+def test_chat_non_stream_parses_reasoning(monkeypatch):
+    payload = {
+        "choices": [{"message": {"role": "assistant", "content": "hi", "reasoning_content": "because"}}],
+    }
+    _patch_aiohttp_post(monkeypatch, _make_response(200, payload))
+    result = _run(LLMBridge(_llm_config(), "m").chat([{"role": "user", "content": "hi"}]))
+    assert result.content == "hi"
+    assert result.reasoning == "because"
+
+
+def test_gateway_bridge_stream_parses_reasoning(monkeypatch):
+    from agent.llm_bridge import GatewayLLMBridge
+
+    async def gen():
+        yield f"data: {json.dumps({'choices': [{'delta': {'reasoning_content': 'why'}}]})}\n\n"
+        yield f"data: {json.dumps({'choices': [{'delta': {'content': 'so'}}]})}\n\n"
+
+    _install_fake_main(monkeypatch, generator=gen, stream=True)
+    bridge = GatewayLLMBridge(api_key="sk-gw", api_key_name="k", model="gpt-x")
+
+    async def run():
+        out = []
+        async for chunk in bridge.stream_chat([{"role": "user", "content": "hi"}]):
+            out.append(chunk)
+        return out
+
+    chunks = _run(run())
+    assert "".join(c.reasoning for c in chunks) == "why"
+    assert "".join(c.content for c in chunks) == "so"
 
 
 # ── 思考模式（agent 级 reasoning_effort 注入）──────────────────────────────

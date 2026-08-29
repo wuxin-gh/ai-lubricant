@@ -158,6 +158,18 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
             pb.UpdatePublicIPLookupConfigRequest,
             service.update_public_ip_lookup_config,
         ),
+        "GetNodeProxyConfig": (
+            pb.GetNodeProxyConfigRequest,
+            service.get_node_proxy_config,
+        ),
+        "UpdateNodeProxyConfig": (
+            pb.UpdateNodeProxyConfigRequest,
+            service.update_node_proxy_config,
+        ),
+        "SetNodeLastProxy": (
+            pb.SetNodeLastProxyRequest,
+            service.set_node_last_proxy,
+        ),
         "ApproveNode": (pb.ApproveNodeRequest, service.approve_node),
         "RevokeNode": (pb.RevokeNodeRequest, service.revoke_node),
         "DeleteNode": (pb.DeleteNodeRequest, service.delete_node),
@@ -186,7 +198,7 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
             # the node stream, but no standalone unary request messages. Keep
             # their Connect JSON shape explicit until the proto service surface
             # is regenerated with dedicated request/response messages.
-            if method in {"MoveNode", "ManageEditor", "SelfUpgradeNode", "RuntimeUpgradeNode", "HostExec"}:
+            if method in {"MoveNode", "ManageEditor", "SelfUpgradeNode", "RuntimeUpgradeNode", "UpgradeNode", "HostExec", "StartToolRun", "StopToolRun", "ListActiveToolRuns", "ManageNodeEnvironment", "SyncNodeEnvironment", "InspectNodeEnvironment"}:
                 import json
 
                 payload = json.loads((body or b"{}").decode("utf-8") or "{}")
@@ -204,6 +216,52 @@ def build_unary_router(service: NodeService, *, api_token: str = "") -> APIRoute
                 elif method == "RuntimeUpgradeNode":
                     data = await service.runtime_upgrade_node(
                         payload.get("nodeId", ""), target=payload.get("target") or None
+                    )
+                elif method == "UpgradeNode":
+                    data = await service.upgrade_node(
+                        payload.get("nodeId", ""),
+                        runtime_target=payload.get("runtimeTarget") or None,
+                        node_target=payload.get("nodeTarget") or None,
+                    )
+                elif method == "StartToolRun":
+                    await service.start_tool_run(
+                        payload.get("nodeId", ""),
+                        payload.get("runId", ""),
+                        payload.get("binaryPath", ""),
+                        list(payload.get("args", []) or []),
+                        env=dict(payload.get("env", {}) or {}),
+                        cwd=payload.get("cwd", ""),
+                        revision=max(int(payload.get("revision", 0) or 0), 0),
+                    )
+                    data = {"runId": payload.get("runId", "")}
+                elif method == "StopToolRun":
+                    await service.stop_tool_run(
+                        payload.get("nodeId", ""),
+                        payload.get("runId", ""),
+                        grace_ms=max(int(payload.get("graceMs", 0) or 0), 0),
+                    )
+                    data = {"runId": payload.get("runId", ""), "stopped": True}
+                elif method == "ListActiveToolRuns":
+                    from .toolrun_inventory import node_tool_runs
+
+                    data = {"toolRuns": node_tool_runs(service, payload.get("nodeId", ""))}
+                elif method == "ManageNodeEnvironment":
+                    data = await service.manage_environment(
+                        payload.get("nodeId", ""),
+                        payload.get("envId", ""),
+                        payload.get("action", ""),
+                    )
+                elif method == "SyncNodeEnvironment":
+                    data = await service.sync_environment(
+                        payload.get("nodeId", ""),
+                        payload.get("envId", ""),
+                        list(payload.get("skills", []) or []),
+                        list(payload.get("plugins", []) or []),
+                    )
+                elif method == "InspectNodeEnvironment":
+                    data = await service.inspect_environment(
+                        payload.get("nodeId", ""),
+                        payload.get("envId", ""),
                     )
                 else:
                     req = pb.NodeHostExecRequest(

@@ -139,7 +139,7 @@ class FakeConversationStore:
         return dict(row)
 
     @classmethod
-    async def add_message(cls, conversation_id, role, content='', tool_calls=None, tool_results=None, turn_number=0, status='done', error=None, media=None, model=''):
+    async def add_message(cls, conversation_id, role, content='', tool_calls=None, tool_results=None, turn_number=0, status='done', error=None, media=None, model='', usage=None, reasoning=''):
         cls.msg_counter += 1
         msg = {
             "id": cls.msg_counter,
@@ -153,6 +153,8 @@ class FakeConversationStore:
             "error": error,
             "media": media,
             "model": model,
+            "usage": usage,
+            "reasoning": reasoning,
             "created_at": cls._now(),
         }
         cls.messages.setdefault(conversation_id, []).append(msg)
@@ -211,10 +213,16 @@ def test_chat_models_excludes_internal_scheme_nodes_and_keeps_key_filtering(monk
     monkeypatch.setattr(ModelClientPool, "_ensure_models_fresh", classmethod(ensure_models_fresh))
     monkeypatch.setattr(ModelClientPool, "_models", [
         {"id": "real-model", "object": "model", "max_context_tokens": 1000},
-        {"id": "public-group", "object": "model", "type": "model_group"},
+        {"id": "public-group", "object": "model", "type": "model_group", "models": ["real-model"]},
         {"id": "blocked-model", "object": "model"},
-        {"id": derived_id, "object": "model", "type": "model_group"},
+        {"id": derived_id, "object": "model", "type": "model_group", "models": ["real-model"]},
     ])
+    # 目录过滤已收口到 get_models_response：除 Key 名单外还要过「当前可供给」，
+    # 所以可供给集合必须显式给出，否则一条都不返回。
+    monkeypatch.setattr(
+        ModelClientPool, "available_model_ids",
+        classmethod(lambda cls: {"real-model", "blocked-model"}),
+    )
     monkeypatch.setattr(config.Config, "api_key_allows_model", classmethod(allows_model))
 
     with make_client() as client:

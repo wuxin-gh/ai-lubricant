@@ -314,6 +314,10 @@ async def _reconcile_providers() -> None:
     EVENT_ACCOUNT 时，本机快照已含新值但运行对象仍持旧值——选路读的是运行对象。
     所以刷完快照再遍历渠道账号调 _reload_account_into_pool，就地对齐运行对象字段
     （保留 _in_flight/冷却/统计/auth 缓存）。就地更新已确保每 60s 跑一次无副作用。
+
+    遍历 DB 账号只能修正「存在但字段漂移」，修不了「DB 已删、运行池还留着」——丢一条
+    EVENT_ACCOUNT 删除事件的实例会无限期拿已删账号继续发请求。故本函数还要反向对账：
+    DB 账号名集合之外的运行对象一律移出池。
     """
     try:
         import config
@@ -340,13 +344,49 @@ async def _reconcile_providers() -> None:
                 continue  # 渠道未入池（禁用/未初始化），跳过；入池由 channel 事件负责
             rpm = admin._provider_rpm(cfg)
             extra = admin._provider_extra(provider_name, cfg)
-            for account in cfg.get("accounts", []):
+            accounts = cfg.get("accounts", [])
+            for account in accounts:
                 try:
                     admin._reload_account_into_pool(
                         provider_name, account, rpm, extra, proxies=proxies
                     )
                 except Exception as exc:
                     logger.warning(f"[runtime_handlers] 账号对账 provider={provider_name} account={account.get('username')} 失败: {exc}")
+            # 反向对账：清理 DB 已不存在的运行对象（丢删除事件的兜底）。
+            # 空账号列表也照常执行——渠道账号被清空同样要清池；但只在快照确实读到该渠道
+            # 配置时才走（外层已按 providers 遍历，cfg 来自 DB 快照，不会是缺失态）。
+            db_usernames = {a.get("username") for a in accounts if isinstance(a, dict)}
+            stale = [c.username for c in pool.clients if c.username not in db_usernames]
+            if stale:
+                # 移除前用一次直连 PG 读复核。上面的快照取自本轮开头的 reload_from_db，
+                # 而 add_account 是「先写 DB 再入池」：若某账号的写入刚好在快照之后、入池
+                # 又在这里之前，它就会被误判成已删而遭误删（虽然下一轮对账会补回，但中间
+                # 60s 该账号不可用）。复核只在确实要删时发生，无 stale 的常态零额外开销。
+                # 不走 CONFIG_STORE.read_provider_async——那层有 Redis 缓存，复核要读权威源。
+                try:
+                    from db import PostgresClient
+                    fresh = await PostgresClient.get_provider_config(provider_name)
+                except Exception as exc:  # noqa: BLE001
+                    fresh, exc_hint = None, exc
+                    logger.warning(f"[runtime_handlers] 账号对账复核 provider={provider_name} 读 DB 失败，跳过本轮移除: {exc_hint}")
+                    stale = []
+                else:
+                    if fresh is None:
+                        # 渠道行已不存在：整渠道退场由 channel 事件负责，这里不越权清池。
+                        stale = []
+                    else:
+                        confirmed = {
+                            a.get("username")
+                            for a in (fresh.get("accounts") or [])
+                            if isinstance(a, dict)
+                        }
+                        stale = [u for u in stale if u not in confirmed]
+            for username in stale:
+                try:
+                    admin._remove_account_from_pool(provider_name, username)
+                    logger.info(f"[runtime_handlers] 账号对账移除已删账号 provider={provider_name} account={username}")
+                except Exception as exc:
+                    logger.warning(f"[runtime_handlers] 账号对账移除 provider={provider_name} account={username} 失败: {exc}")
     except Exception as exc:
         logger.warning(f"[runtime_handlers] 账号运行态对账失败: {exc}")
     # 代理池对账：兜底代理池 pubsub 丢消息/Redis 不可用/订阅重连期间的遗漏。

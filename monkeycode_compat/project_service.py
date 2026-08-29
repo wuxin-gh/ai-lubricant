@@ -2,7 +2,7 @@
 
 Storage + access control for the project surface. Multi-user isolation is
 enforced by ``user_id``: a project is accessible to its owner, to collaborators
-(``mc_project_collaborators``), and to privileged (admin/enterprise) callers.
+(``mc_project_collaborators``), and to privileged (admin) callers.
 Write access on issues/comments additionally requires owner or read_write
 collaborator role, mirroring the MonkeyCode contract.
 
@@ -29,6 +29,10 @@ from .models_project import (
 )
 from .models_task import ProjectTask, Task
 from .task_service import task_service
+
+# Sidebar/project menus render a bounded newest-first slice per project. The
+# full task list lives on the project page; this only populates the submenu.
+_PROJECT_TASKS_LIMIT = 10
 
 
 def _domain_user(user: User) -> dict:
@@ -81,20 +85,47 @@ async def _enrich_project_rows(rows: list[dict]) -> list[dict]:
 
     # Task count via ProjectTask bindings (one row per task↔project link).
     task_counts: dict[str, int] = {}
+    # Sidebar/project menus render ``project.tasks`` as children, so each row
+    # carries a bounded, newest-first slice of its tasks. Two bulk queries only
+    # (bindings, then the tasks themselves) — never N+1 per project.
+    task_lists: dict[str, list[dict]] = {}
     if project_ids:
-        task_rows = await ProjectTask.filter(
+        binding_rows = await ProjectTask.filter(
             project_id__in=project_ids
-        ).values_list("project_id", flat=True)
-        for pid in task_rows:
-            task_counts[str(pid)] = task_counts.get(str(pid), 0) + 1
+        ).values("task_id", "project_id")
+        project_of_task: dict[uuid.UUID, str] = {}
+        for binding in binding_rows:
+            pid = str(binding["project_id"])
+            task_counts[pid] = task_counts.get(pid, 0) + 1
+            project_of_task[binding["task_id"]] = pid
+        if project_of_task:
+            task_rows = (
+                await Task.filter(id__in=list(project_of_task.keys()), deleted_at=None)
+                .order_by("-created_at")
+                .values("id", "title", "content", "status", "created_at")
+            )
+            for task_row in task_rows:
+                pid = project_of_task.get(task_row["id"])
+                if pid is None:
+                    continue
+                bucket = task_lists.setdefault(pid, [])
+                if len(bucket) >= _PROJECT_TASKS_LIMIT:
+                    continue
+                bucket.append({
+                    "id": str(task_row["id"]),
+                    "title": task_row["title"] or task_row["content"] or "",
+                    "status": task_row["status"],
+                    "created_at": _unix(task_row["created_at"]),
+                })
 
     for row in rows:
         row["creator"] = creators.get(str(row["user_id"])) if row.get("user_id") else None
         row["issue_count"] = requirement_counts.get(str(row["id"]), 0)
         row["task_count"] = task_counts.get(str(row["id"]), 0)
+        row["tasks"] = task_lists.get(str(row["id"]), [])
     return rows
 
-_PRIVILEGED_ROLES = {"admin", "enterprise"}
+_PRIVILEGED_ROLES = {"admin"}
 _WRITE_ROLES = {"read_write"}
 
 ISSUE_TYPES = ("requirement", "bug")
@@ -330,6 +361,8 @@ def _project_dict(p: Project) -> dict:
         "branch": p.branch,
         "git_identity_id": str(p.git_identity_id) if p.git_identity_id else None,
         "env_variables": p.env_variables,
+        "is_team_shared": bool(p.is_team_shared),
+        "team_id": str(p.team_id) if p.team_id else None,
         "created_at": _unix(p.created_at),
         "updated_at": _unix(p.updated_at),
     }
@@ -351,6 +384,7 @@ def _issue_dict(i: ProjectIssue) -> dict:
         "summary": i.summary,
         "assignee_id": str(i.assignee_id) if i.assignee_id else None,
         "priority": i.priority,
+        "tags": i.tags or [],
         "created_at": _unix(i.created_at),
         "updated_at": _unix(i.updated_at),
         "closed_at": _unix(i.closed_at),
@@ -398,6 +432,15 @@ class ProjectService:
         """Return effective access: 'owner' | 'read_write' | 'read_only' | None."""
         if self._is_privileged(role) or str(project.user_id) == str(user_id):
             return "owner"
+        # 团队共享：同 team 成员视作 read_write（仍不可删除/管授权，那些仅 owner）。
+        if project.is_team_shared and project.team_id:
+            from .deps import resolve_team_id
+            try:
+                caller_team = await resolve_team_id(user_id)
+            except Exception:
+                caller_team = None
+            if caller_team and str(caller_team) == str(project.team_id):
+                return "read_write"
         collab = await ProjectCollaborator.get_or_none(
             project_id=project.id, user_id=uuid.UUID(user_id)
         )
@@ -523,12 +566,25 @@ class ProjectService:
         if self._is_privileged(role):
             query = Project.all()
         else:
-            # Owned projects + projects where the user is a collaborator.
+            # Owned + collaborator + team-shared（同 team 成员可见）
             collab_rows = await ProjectCollaborator.filter(
                 user_id=uuid.UUID(user_id)
             ).values_list("project_id", flat=True)
             owned = await Project.filter(user_id=uuid.UUID(user_id)).values_list("id", flat=True)
             ids = set(collab_rows) | set(owned)
+            team_id = None
+            try:
+                from .deps import resolve_team_id
+                team_id = await resolve_team_id(user_id)
+            except Exception:
+                team_id = None
+            team_shared_ids: list = []
+            if team_id:
+                team_shared_rows = await Project.filter(
+                    is_team_shared=True, team_id=uuid.UUID(team_id)
+                ).values_list("id", flat=True)
+                team_shared_ids = list(team_shared_rows)
+            ids = ids | set(team_shared_ids)
             if not ids:
                 return PageResult(total=0, page=page, page_size=page_size, rows=[])
             query = Project.filter(id__in=list(ids))
@@ -545,7 +601,7 @@ class ProjectService:
         project, access = await self._get_accessible_project(project_id, user_id, role)
         if project is None:
             return None
-        data = _project_dict(project)
+        data = (await _enrich_project_rows([_project_dict(project)]))[0]
         data["access_role"] = access
         try:
             from .models_webhook import ProjectWebhook
@@ -560,6 +616,13 @@ class ProjectService:
         name = (req.get("name") or "").strip()
         if not name:
             raise ValueError("name_required")
+        # 团队归属：建项目时从 owner 解析 team，供团队共享可见性使用。
+        team_id = None
+        try:
+            from .deps import resolve_team_id
+            team_id = _maybe_uuid(await resolve_team_id(user_id))
+        except Exception:
+            team_id = None
         project = await Project.create(
             id=uuid.uuid4(),
             user_id=uuid.UUID(user_id),
@@ -570,6 +633,8 @@ class ProjectService:
             branch=req.get("branch") or None,
             git_identity_id=_maybe_uuid(req.get("git_identity_id")),
             env_variables=req.get("env_variables") or None,
+            is_team_shared=bool(req.get("is_team_shared")),
+            team_id=team_id,
         )
         return _project_dict(project)
 
@@ -587,6 +652,10 @@ class ProjectService:
         if "env_variables" in req:
             project.env_variables = req["env_variables"]
             changed.append("env_variables")
+        # 团队共享开关：仅 owner 可改（access 已校验为 owner/read_write；这里再收紧到 owner）
+        if "is_team_shared" in req and access == "owner":
+            project.is_team_shared = bool(req["is_team_shared"])
+            changed.append("is_team_shared")
         if not changed:
             return True
         changed.append("updated_at")
@@ -657,6 +726,7 @@ class ProjectService:
         issue_type: str | None = None,
         status: str | None = None,
         priority: int | None = None,
+        only_assigned_to_me: bool = False,
     ) -> list[dict] | None:
         project, access = await self._get_accessible_project(project_id, user_id, role)
         if project is None:
@@ -672,6 +742,11 @@ class ProjectService:
             if priority not in (1, 2, 3):
                 raise ValueError("invalid_priority")
             query = query.filter(priority=priority)
+        # 可见性：owner/admin/创建者看全部；其他协作者/团队成员只看分配给自己的。
+        # only_assigned_to_me 显式收窄（前端"分配给我"开关）。
+        is_owner_or_privileged = access == "owner" or self._is_privileged(role)
+        if only_assigned_to_me or not is_owner_or_privileged:
+            query = query.filter(assignee_id=uuid.UUID(user_id))
         rows = await query.order_by("-created_at")
         return [_issue_dict(r) for r in rows]
 
@@ -684,11 +759,17 @@ class ProjectService:
         title = (req.get("title") or "").strip()
         if not title:
             raise ValueError("title_required")
+        # 分配者必填：非 owner/创建者只看分配给自己的需求，缺 assignee 会让需求对这些人不可见。
+        assignee = _maybe_uuid(req.get("assignee_id"))
+        if assignee is None:
+            raise ValueError("assignee_required")
         priority = req.get("priority")
         priority = priority if priority in (1, 2, 3) else 2
         issue_type = _normalize_issue_type(req.get("type"))
         # New issues always start at the flow's initial state; callers cannot
         # jump straight to a mid-flow status.
+        tags_raw = req.get("tags")
+        tags = [str(t).strip() for t in tags_raw if str(t).strip()] if isinstance(tags_raw, list) else []
         issue = await ProjectIssue.create(
             id=uuid.uuid4(),
             user_id=uuid.UUID(user_id),
@@ -702,8 +783,9 @@ class ProjectService:
             pending_items=_normalize_pending_items(req.get("pending_items")),
             resolution_note=req.get("resolution_note") or None,
             summary=req.get("summary") or None,
-            assignee_id=_maybe_uuid(req.get("assignee_id")),
+            assignee_id=assignee,
             priority=priority,
+            tags=tags,
         )
         return _issue_dict(issue)
 
@@ -744,6 +826,10 @@ class ProjectService:
         if "assignee_id" in req:
             issue.assignee_id = _maybe_uuid(req["assignee_id"])
             changed.append("assignee_id")
+        if "tags" in req:
+            tags_raw = req["tags"]
+            issue.tags = [str(t).strip() for t in tags_raw if str(t).strip()] if isinstance(tags_raw, list) else []
+            changed.append("tags")
         if not changed:
             return True
         changed.append("updated_at")
@@ -760,6 +846,9 @@ class ProjectService:
         iid = _maybe_uuid(issue_id)
         if iid is None:
             return None
+        # IDOR 防护：校验 issue 属于该 project，否则传别项目的 issue_id 能读到其评论。
+        if await ProjectIssue.get_or_none(id=iid, project_id=project.id) is None:
+            return None
         rows = await ProjectIssueComment.filter(issue_id=iid).order_by("created_at")
         return [_comment_dict(r) for r in rows]
 
@@ -771,6 +860,9 @@ class ProjectService:
             return None
         iid = _maybe_uuid(issue_id)
         if iid is None:
+            return None
+        # IDOR 防护：评论只能挂在属于该 project 的 issue 上。
+        if await ProjectIssue.get_or_none(id=iid, project_id=project.id) is None:
             return None
         text = (req.get("comment") or "").strip()
         if not text:
@@ -784,6 +876,31 @@ class ProjectService:
         )
         return _comment_dict(comment)
 
+    # ---- Reassign (改派) ----------------------------------------------------
+    async def reassign_issue(
+        self, user_id: str, project_id: str, issue_id: str, target_user_id: str, *, role: str | None = None
+    ) -> dict | None:
+        """把需求改派给另一个人。区别于 assign_issue：不 spawn task、不推状态，只换 assignee。
+
+        需 owner 或 read_write 权限；不校验目标用户是否在团队内（前端从成员列表选）。
+        """
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None or access not in ("owner", "read_write"):
+            return None
+        iid = _maybe_uuid(issue_id)
+        if iid is None:
+            return None
+        target = _maybe_uuid(target_user_id)
+        if target is None:
+            raise ValueError("invalid_user_id")
+        issue = await ProjectIssue.get_or_none(id=iid, project_id=project.id)
+        if issue is None:
+            return None
+        issue.assignee_id = target
+        issue.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)  # type: ignore[assignment]
+        await issue.save(update_fields=["assignee_id", "updated_at"])
+        return _issue_dict(issue)
+
     # ---- Issue assignment / confirmation -----------------------------------
     async def _existing_role_task(self, issue_id: uuid.UUID, task_role: str) -> dict | None:
         """Return the live task already filling this slot, if any.
@@ -793,9 +910,14 @@ class ProjectService:
         count — once a task finished or errored the slot is free to be retried.
         """
         bindings = await ProjectTask.filter(issue_id=issue_id, task_role=task_role)
-        for binding in bindings:
-            task = await Task.get_or_none(id=binding.task_id)
-            if task is not None and task.status in ("pending", "processing"):
+        if not bindings:
+            return None
+        # 一次取回所有候选 task，避免在循环里逐条 get_or_none 产生 N+1。
+        tasks = await Task.filter(
+            id__in=[b.task_id for b in bindings]
+        ).only("id", "status")
+        for task in tasks:
+            if task.status in ("pending", "processing"):
                 return {"id": str(task.id), "status": task.status}
         return None
 

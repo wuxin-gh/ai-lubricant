@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import dayjs, { type Dayjs } from 'dayjs'
 import {
+  Activity,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -10,6 +12,8 @@ import {
   Clock,
   Copy,
   Eraser,
+  FlaskConical,
+  KeyRound,
   RefreshCw,
   Search,
   X,
@@ -17,7 +21,6 @@ import {
 import { toast } from 'sonner'
 import { AdminPage } from '@/components/manager/platform-page'
 import { ManagerRefreshButton } from '@/components/manager/manager-header-actions'
-import { ConfigSettingsModal } from './ConfigSettingsModal'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Accordion,
@@ -65,6 +68,7 @@ import { cn } from '@/lib/utils'
 import { getRequestLogDetail, getRequestLogs } from '@/@admin-port/api/logs'
 import type { RequestLogQuery } from '@/@admin-port/api/logs'
 import { getApiKeys } from '@/@admin-port/api/apiKeys'
+import { getProviders } from '@/@admin-port/api/providers'
 import { UnifiedProviderModal } from './Channels'
 import type {
   ApiKey,
@@ -112,6 +116,15 @@ const STATUS_OPTIONS: { value: string; label: string }[] = [
   { value: 'security_blocked', label: '安全拦截' },
   { value: 'empty_non_stream', label: '空响应' },
 ]
+
+// 检测/测试日志的 api_key_name 由定时检测(is_probe)/手动测试(is_test)链路写入，
+// 不在 keys 列表里，固定补进 API Key 下拉头部便于直接查询。
+// 来源：admin.py 探测链路 api_key_name = is_probe ? 'admin-check' : 'admin-test'。
+// 渠道「定时检测」关闭「保留检测日志」后，该渠道的 admin-check 记录不再出现。
+const SYSTEM_KEY_OPTIONS = [
+  { value: 'admin-check', label: '检测日志', hint: '定时检测', Icon: Activity },
+  { value: 'admin-test', label: '测试日志', hint: '手动测试', Icon: FlaskConical },
+] as const
 
 // ==================== 工具函数 ====================
 
@@ -418,10 +431,10 @@ function SearchSelect({
           </span>
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="p-0" style={{ width }} align="start">
+      <PopoverContent className="p-0" align="start" style={{ minWidth: Math.max(width ?? 160, 220) }}>
         <Command>
           <CommandInput placeholder={placeholder} />
-          <CommandList>
+          <CommandList className="max-h-80">
             <CommandEmpty>无匹配</CommandEmpty>
             <CommandGroup>
               {options.map((o) => (
@@ -433,16 +446,239 @@ function SearchSelect({
                     setOpen(false)
                   }}
                 >
+                  <span className="flex-1 truncate">{o.label}</span>
                   <Check
                     className={cn(
-                      'mr-2 size-4',
+                      'ml-auto size-4 shrink-0',
                       value === o.value ? 'opacity-100' : 'opacity-0',
                     )}
                   />
-                  <span className="truncate">{o.label}</span>
                 </CommandItem>
               ))}
             </CommandGroup>
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/**
+ * API Key 下拉：父 Key 可展开看子 Key（二级折叠），头部固定补「检测日志/测试日志」入口。
+ * 选中项回传的是单个 key 的 name（后端按 api_key_name 精确匹配）；
+ * 父子只是导航分组——选父 Key 只查父 Key 自己的日志，不聚合子 Key。
+ */
+function ApiKeyTreeSelect({
+  value,
+  onChange,
+  apiKeys,
+}: {
+  value: string
+  onChange: (v: string) => void
+  apiKeys: ApiKey[]
+}) {
+  const [open, setOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const [expanded, setExpanded] = useState<Set<number>>(() => new Set())
+
+  // 父子分组：有子 Key 的父 → 折叠组；无子 Key 的父 + 父已删除的孤儿子 Key → 扁平项。
+  const { groups, flatKeys } = useMemo(() => {
+    const byId = new Map(apiKeys.map((k) => [k.id, k]))
+    const childrenOf = new Map<number, ApiKey[]>()
+    const parents: ApiKey[] = []
+    const orphans: ApiKey[] = []
+    for (const k of apiKeys) {
+      if (k.parent_id && byId.has(k.parent_id)) {
+        const arr = childrenOf.get(k.parent_id) ?? []
+        arr.push(k)
+        childrenOf.set(k.parent_id, arr)
+      } else if (k.parent_id) {
+        orphans.push(k)
+      } else {
+        parents.push(k)
+      }
+    }
+    const byName = (a: ApiKey, b: ApiKey) => a.name.localeCompare(b.name, 'zh-Hans-CN')
+    parents.sort(byName)
+    orphans.sort(byName)
+    for (const arr of childrenOf.values()) arr.sort(byName)
+    const groups = parents
+      .filter((p) => (childrenOf.get(p.id)?.length ?? 0) > 0)
+      .map((p) => ({ parent: p, children: childrenOf.get(p.id) ?? [] }))
+    const flatKeys = [...parents.filter((p) => !childrenOf.has(p.id)), ...orphans]
+    return { groups, flatKeys }
+  }, [apiKeys])
+
+  const q = search.trim().toLowerCase()
+  const nameMatch = (name: string) => !q || name.toLowerCase().includes(q)
+  const sysVisible = SYSTEM_KEY_OPTIONS.filter(
+    (o) => !q || o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q),
+  )
+  const groupsVisible = groups.filter(
+    (g) => nameMatch(g.parent.name) || g.children.some((c) => nameMatch(c.name)),
+  )
+  const flatVisible = flatKeys.filter((k) => nameMatch(k.name))
+
+  // 当前选中项若是子 Key，其父组始终展开，保证选中项可见。
+  const selectedParentId = apiKeys.find((k) => k.name === value && k.parent_id)?.parent_id ?? null
+  const isGroupExpanded = (g: { parent: ApiKey; children: ApiKey[] }) => {
+    if (q) return g.children.some((c) => nameMatch(c.name))
+    return expanded.has(g.parent.id) || g.parent.id === selectedParentId
+  }
+  const toggleExpand = (id: number) =>
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  const selectedSys = SYSTEM_KEY_OPTIONS.find((o) => o.value === value)
+  const selectedKey = apiKeys.find((k) => k.name === value)
+  const triggerLabel = selectedSys?.label ?? selectedKey?.name ?? value
+
+  const commit = (v: string) => {
+    onChange(v)
+    setOpen(false)
+    setSearch('')
+  }
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o)
+        if (!o) setSearch('')
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button
+          variant="outline"
+          role="combobox"
+          className="h-9 justify-between font-normal"
+          style={{ width: 160 }}
+        >
+          <span
+            className={cn('flex items-center gap-1.5 truncate', !triggerLabel && 'text-muted-foreground')}
+          >
+            {selectedSys ? (
+              <selectedSys.Icon className="size-3.5" />
+            ) : value ? (
+              <KeyRound className="size-3.5 opacity-60" />
+            ) : null}
+            <span className="truncate">{triggerLabel || '选择或搜索 Key'}</span>
+          </span>
+          <span className="ml-1 flex items-center gap-1">
+            {value ? (
+              <span
+                role="button"
+                tabIndex={-1}
+                aria-label="清除"
+                className="opacity-60 hover:opacity-100"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onChange('')
+                }}
+              >
+                <X className="size-3.5" />
+              </span>
+            ) : null}
+            <ChevronsUpDown className="size-3.5 opacity-50" />
+          </span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent className="p-0" align="start" style={{ minWidth: 260 }}>
+        <Command shouldFilter={false}>
+          <CommandInput placeholder="搜索 Key 名称" value={search} onValueChange={setSearch} />
+          <CommandList className="max-h-80">
+            {sysVisible.length === 0 && groupsVisible.length === 0 && flatVisible.length === 0 ? (
+              <div className="py-6 text-center text-sm text-muted-foreground">无匹配</div>
+            ) : null}
+
+            {sysVisible.length > 0 ? (
+              <CommandGroup heading="系统日志">
+                {sysVisible.map((o) => (
+                  <CommandItem key={o.value} value={o.value} onSelect={() => commit(o.value)}>
+                    <o.Icon className="size-3.5 opacity-70" />
+                    <span className="flex-1 truncate">{o.label}</span>
+                    <Muted className="text-xs">{o.hint}</Muted>
+                    <Check
+                      className={cn('ml-1 size-4 shrink-0', value === o.value ? 'opacity-100' : 'opacity-0')}
+                    />
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ) : null}
+
+            {groupsVisible.map((g) => {
+              const expandedNow = isGroupExpanded(g)
+              const parentActive = value === g.parent.name
+              return (
+                <CommandGroup key={g.parent.id}>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={expandedNow ? '收起子 Key' : '展开子 Key'}
+                      className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-accent"
+                      onClick={() => toggleExpand(g.parent.id)}
+                    >
+                      {expandedNow ? (
+                        <ChevronDown className="size-3.5" />
+                      ) : (
+                        <ChevronRight className="size-3.5" />
+                      )}
+                    </button>
+                    <CommandItem
+                      value={g.parent.name}
+                      onSelect={() => commit(g.parent.name)}
+                      className="flex-1"
+                    >
+                      <KeyRound className="size-3.5 shrink-0 opacity-60" />
+                      <span className="flex-1 truncate">{g.parent.name}</span>
+                      <Muted className="text-xs">{g.children.length}</Muted>
+                      <Check
+                        className={cn('ml-1 size-4 shrink-0', parentActive ? 'opacity-100' : 'opacity-0')}
+                      />
+                    </CommandItem>
+                  </div>
+                  {expandedNow
+                    ? g.children
+                        .filter((c) => nameMatch(c.name))
+                        .map((c) => (
+                          <CommandItem
+                            key={c.id}
+                            value={c.name}
+                            onSelect={() => commit(c.name)}
+                            className="pl-9"
+                          >
+                            <span className="flex-1 truncate">{c.name}</span>
+                            <Check
+                              className={cn(
+                                'ml-1 size-4 shrink-0',
+                                value === c.name ? 'opacity-100' : 'opacity-0',
+                              )}
+                            />
+                          </CommandItem>
+                        ))
+                    : null}
+                </CommandGroup>
+              )
+            })}
+
+            {flatVisible.length > 0 ? (
+              <CommandGroup heading={groupsVisible.length > 0 ? '其他 Key' : 'API Key'}>
+                {flatVisible.map((k) => (
+                  <CommandItem key={k.id} value={k.name} onSelect={() => commit(k.name)}>
+                    <KeyRound className="size-3.5 shrink-0 opacity-60" />
+                    <span className="flex-1 truncate">{k.name}</span>
+                    <Check
+                      className={cn('ml-1 size-4 shrink-0', value === k.name ? 'opacity-100' : 'opacity-0')}
+                    />
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            ) : null}
           </CommandList>
         </Command>
       </PopoverContent>
@@ -1084,6 +1320,9 @@ function AttemptsView({
                   · Token {totalTokens}（入 {attempt.prompt_tokens || 0} / 出{' '}
                   {attempt.completion_tokens || 0}）
                 </Muted>
+                {(attempt.estimated_prompt_tokens || 0) > 0 && (
+                  <Muted>· 预测输入 {attempt.estimated_prompt_tokens}</Muted>
+                )}
                 {(attempt.cached_tokens || 0) > 0 && <ColorTag>缓存读 {attempt.cached_tokens}</ColorTag>}
                 {(attempt.cache_creation_tokens || 0) > 0 && (
                   <ColorTag color="warning">缓存写 {attempt.cache_creation_tokens}</ColorTag>
@@ -1152,22 +1391,24 @@ function DetailModal({
   const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
-    let cancelled = false
+    const controller = new AbortController()
     setLoading(true)
     setError(null)
     setDetail(null)
-    getRequestLogDetail(logId)
+    getRequestLogDetail(logId, controller.signal)
       .then((value) => {
-        if (!cancelled) setDetail(value)
+        if (controller.signal.aborted) return
+        setDetail(value)
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '加载详情失败')
+        if (controller.signal.aborted) return
+        setError(err instanceof Error ? err.message : '加载详情失败')
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!controller.signal.aborted) setLoading(false)
       })
     return () => {
-      cancelled = true
+      controller.abort()
     }
   }, [logId, reloadKey])
 
@@ -1358,6 +1599,9 @@ function DetailModal({
           label: 'Token',
           children: (
             <span className="flex flex-wrap items-center gap-1">
+              {(detail.estimated_prompt_tokens || 0) > 0 && (
+                <ColorTag>预测输入 {detail.estimated_prompt_tokens}</ColorTag>
+              )}
               <ColorTag color="processing">输入 {detail.prompt_tokens || 0}</ColorTag>
               <ColorTag color="processing">输出 {detail.completion_tokens || 0}</ColorTag>
               {(detail.cached_tokens || 0) > 0 && <ColorTag>缓存读 {detail.cached_tokens}</ColorTag>}
@@ -1673,6 +1917,11 @@ export function RequestLogs() {
   })
 
   const [apiKeys, setApiKeys] = useState<ApiKey[]>([])
+  const [providers, setProviders] = useState<{ name: string; remark?: string; models?: string[] }[]>([])
+  const modelOptions = useMemo(() => {
+    const sourceProviders = providerFilter ? providers.filter((p) => p.name === providerFilter) : providers
+    return [...new Set(sourceProviders.flatMap((p) => p.models ?? []))].filter(Boolean).sort()
+  }, [providers, providerFilter])
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
@@ -1680,13 +1929,17 @@ export function RequestLogs() {
   const [data, setData] = useState<{ total: number; rows: RequestLog[] } | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
-  const [retentionOpen, setRetentionOpen] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     getApiKeys()
       .then((value) => {
         if (!cancelled) setApiKeys(value.keys || [])
+      })
+      .catch(() => {})
+    getProviders({ lite: true })
+      .then((value) => {
+        if (!cancelled) setProviders(value)
       })
       .catch(() => {})
     return () => {
@@ -1723,11 +1976,12 @@ export function RequestLogs() {
   )
 
   const fetchData = useCallback(
-    async (targetPage: number, targetPageSize: number) => {
+    async (targetPage: number, targetPageSize: number, signal?: AbortSignal) => {
       setLoading(true)
       setError(null)
       try {
-        const result = await getRequestLogs(buildQuery(targetPage, targetPageSize))
+        const result = await getRequestLogs(buildQuery(targetPage, targetPageSize), signal)
+        if (signal?.aborted) return
         const raw = result as unknown as {
           total?: number
           rows?: RequestLog[]
@@ -1736,16 +1990,19 @@ export function RequestLogs() {
         const rows = raw.rows ?? raw.items ?? []
         setData({ total: raw.total ?? rows.length, rows })
       } catch (err) {
+        if (signal?.aborted) return
         setError(err instanceof Error ? err.message : '加载数据失败')
       } finally {
-        setLoading(false)
+        if (!signal?.aborted) setLoading(false)
       }
     },
     [buildQuery],
   )
 
   useEffect(() => {
-    void fetchData(page, pageSize)
+    const controller = new AbortController()
+    void fetchData(page, pageSize, controller.signal)
+    return () => controller.abort()
   }, [fetchData, page, pageSize])
 
   const handleQuery = () => {
@@ -1807,11 +2064,6 @@ export function RequestLogs() {
       title="请求日志"
       description="查看所有 API 请求的详细记录和状态"
       contentStyle={{ gap: 16 }}
-      overflowActions={
-        <Button variant="outline" size="sm" onClick={() => setRetentionOpen(true)}>
-          日志保留配置
-        </Button>
-      }
       primaryActions={
         <ManagerRefreshButton loading={loading} onClick={() => void fetchData(page, pageSize)} />
       }
@@ -1824,26 +2076,25 @@ export function RequestLogs() {
           </FilterField>
 
           <FilterField label="渠道">
-            <Input
-              placeholder="渠道 ID 精确匹配"
-              className="h-9 w-[160px]"
+            <SearchSelect
               value={providerFilter}
-              onChange={(e) => setProviderFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleQuery()
-              }}
+              onChange={(v) => { setProviderFilter(v); setModelFilter('') }}
+              placeholder="全部"
+              width={180}
+              options={providers
+                .map((p) => ({ label: p.remark || p.name, value: p.name }))
+                .filter((item) => item.value)
+                .sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))}
             />
           </FilterField>
 
           <FilterField label="模型">
-            <Input
-              placeholder="模型名精确匹配"
-              className="h-9 w-[180px]"
+            <SearchSelect
               value={modelFilter}
-              onChange={(e) => setModelFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleQuery()
-              }}
+              onChange={setModelFilter}
+              placeholder="全部"
+              width={180}
+              options={modelOptions.map((m) => ({ label: m, value: m }))}
             />
           </FilterField>
 
@@ -1858,12 +2109,10 @@ export function RequestLogs() {
           </FilterField>
 
           <FilterField label="API Key">
-            <SearchSelect
+            <ApiKeyTreeSelect
               value={apiKeyFilter}
               onChange={setApiKeyFilter}
-              placeholder="输入或选择 Key"
-              width={150}
-              options={apiKeys.map((k) => ({ label: k.name, value: k.name }))}
+              apiKeys={apiKeys}
             />
           </FilterField>
 
@@ -2117,7 +2366,11 @@ export function RequestLogs() {
                       </TableCell>
                       <TableCell className="text-center">
                         {!totalTokens ? (
-                          <Muted>-</Muted>
+                          (record.estimated_prompt_tokens || 0) > 0 ? (
+                            <Muted>预测入 {record.estimated_prompt_tokens}</Muted>
+                          ) : (
+                            <Muted>-</Muted>
+                          )
                         ) : (
                           <div className="flex flex-col items-center gap-0.5">
                             <div className="flex flex-wrap items-center justify-center gap-1">
@@ -2125,6 +2378,9 @@ export function RequestLogs() {
                               <ColorTag color="processing">出 {record.completion_tokens || 0}</ColorTag>
                             </div>
                             <div className="flex flex-wrap items-center justify-center gap-1">
+                              {(record.estimated_prompt_tokens || 0) > 0 && (
+                                <ColorTag>预测入 {record.estimated_prompt_tokens}</ColorTag>
+                              )}
                               {(record.cached_tokens || 0) > 0 && <ColorTag>缓存读 {record.cached_tokens}</ColorTag>}
                               {(record.cache_creation_tokens || 0) > 0 && (
                                 <ColorTag color="warning">写 {record.cache_creation_tokens}</ColorTag>
@@ -2220,13 +2476,6 @@ export function RequestLogs() {
         />
       )}
 
-      {/* 日志保留配置 */}
-      <ConfigSettingsModal
-        open={retentionOpen}
-        onClose={() => setRetentionOpen(false)}
-        sections={['retention']}
-        title="日志保留配置"
-      />
     </AdminPage>
   )
 }

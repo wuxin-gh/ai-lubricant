@@ -35,6 +35,10 @@ import (
 const (
 	RoleExecution  = "execution"
 	RoleManagement = "management"
+	// RoleIosHost is the iOS device host: it dials in for identity/heartbeat/
+	// version-report/self-upgrade only and drives its paired iPhones over a
+	// separate device-control WebSocket. It runs no sessions and launches nothing.
+	RoleIosHost = "ios_host"
 )
 
 // LookPath is indirected for testability; it also backs DockerAvailable and is
@@ -45,19 +49,23 @@ var LookPath = exec.LookPath
 // role packages hold their own extra options (work root, agent image) and build
 // this from them.
 type Options struct {
-	Server      string
-	NodeID      string
-	Secret      string
-	NodeName    string
-	Role        string
-	Version     string
-	Providers   []string
-	Labels      map[string]string
-	Docker      bool
-	TLSInsecure bool
-	MinBackoff  time.Duration
-	MaxBackoff  time.Duration
-	Heartbeat   time.Duration
+	Server    string
+	NodeID    string
+	Secret    string
+	NodeName  string
+	Role      string
+	Version   string
+	Providers []string
+	Labels    map[string]string
+	Docker    bool
+	// SystemEnvAllowed advertises the system_env capability: the node accepts
+	// env_mode=system sessions (editor runs against the operator's real HOME).
+	// Set from --allow-system-env; off by default.
+	SystemEnvAllowed bool
+	TLSInsecure      bool
+	MinBackoff       time.Duration
+	MaxBackoff       time.Duration
+	Heartbeat        time.Duration
 }
 
 // EmitFunc sends an upstream frame on whatever stream is currently live. It
@@ -77,6 +85,9 @@ type DownstreamHandler interface {
 	HandleFrame(ctx context.Context, c *Client, frame *agentcomposev2.NodeDownstreamFrame)
 	// ActiveSessionIDs is reported in each heartbeat.
 	ActiveSessionIDs() []string
+	// ActiveToolRuns lets the server reconcile long-lived tunnel clients after a
+	// control-stream reconnect.
+	ActiveToolRuns() []*agentcomposev2.NodeActiveToolRun
 	// StopAll is called once the connection drops so the handler can quiesce.
 	StopAll()
 }
@@ -93,6 +104,17 @@ type publicIPState struct {
 	ipv6Disabled   bool
 }
 
+// proxyState is the persisted node-egress-proxy snapshot pushed by the server.
+// Empty proxyMode means direct download. self-upgrade/runtime-upgrade use the
+// per-frame proxy when the frame carries one (admin override for that single
+// upgrade); otherwise they fall back to this persisted snapshot.
+type proxyState struct {
+	revision       uint64
+	proxyMode      string
+	proxyURL       string
+	proxyURLPrefix string
+}
+
 // Client owns one node's connection lifetime across reconnects: the Connect
 // client, the live stream, and the node identity assigned at registration.
 type Client struct {
@@ -106,6 +128,7 @@ type Client struct {
 	currentStream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]
 	publicIP      publicIPState
 	publicIPWake  chan struct{}
+	proxy         proxyState
 }
 
 // NewClient builds a client for the given options. Call SetHandler before Run.
@@ -254,7 +277,11 @@ func (c *Client) serve(ctx context.Context) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		c.heartbeatLoop(streamCtx, stream)
+		// A failed heartbeat send means the stream is gone. The heartbeat loop
+		// cancels streamCtx so the blocked dispatchLoop Receive returns and
+		// serve() unwinds into Run()'s reconnect — otherwise the node would
+		// stay silently offline until the process restarts.
+		c.heartbeatLoop(streamCtx, cancel, stream)
 	}()
 	go func() {
 		defer wg.Done()
@@ -323,10 +350,21 @@ func (c *Client) capabilityLabels(ctx context.Context) map[string]string {
 	// Chunked binary file uploads use dedicated protocol frames so they remain
 	// binary-safe and do not inherit host shell command-line size limits.
 	labels["file_upload"] = "true"
+	// Long-running external tool runs (tunnel manager: frpc/cloudflared/npc).
+	// The node streams stdout/stderr + exit as NodeToolRunEvent frames by run_id.
+	labels["tool_run"] = "true"
+	labels["tool_run_runtime_v2"] = "true"
+	// system_env advertises that this node accepts env_mode=system sessions
+	// (editor runs against the operator's real HOME). Off unless the operator
+	// started the node with --allow-system-env; the server surfaces it so the
+	// task form can enable the system tier only where the node allows it.
+	if c.opts.SystemEnvAllowed {
+		labels["system_env"] = "true"
+	}
 	return labels
 }
 
-func (c *Client) heartbeatLoop(ctx context.Context, stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) {
+func (c *Client) heartbeatLoop(ctx context.Context, cancel context.CancelFunc, stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) {
 	ticker := time.NewTicker(c.opts.Heartbeat)
 	defer ticker.Stop()
 	for {
@@ -337,6 +375,7 @@ func (c *Client) heartbeatLoop(ctx context.Context, stream *connect.BidiStreamFo
 			heartbeat := &agentcomposev2.NodeHeartbeat{
 				NodeId:           c.nodeIDValue(),
 				ActiveSessionIds: c.handler.ActiveSessionIDs(),
+				ActiveToolRuns:   c.handler.ActiveToolRuns(),
 			}
 			if report := c.publicIPReport(); report != nil {
 				heartbeat.PublicIpReport = report
@@ -352,6 +391,11 @@ func (c *Client) heartbeatLoop(ctx context.Context, stream *connect.BidiStreamFo
 			}
 			if err := stream.Send(frame); err != nil {
 				c.logger.Warn("heartbeat send failed", "error", err)
+				// The stream is dead. Cancel it so dispatchLoop's blocked
+				// Receive returns and serve() falls through to reconnect;
+				// returning alone would leave the receiver hung until the
+				// process dies, and the node would never come back online.
+				cancel()
 				return
 			}
 		}
@@ -374,6 +418,10 @@ func (c *Client) dispatchLoop(ctx context.Context, stream *connect.BidiStreamFor
 			c.applyPublicIPConfig(config)
 			continue
 		}
+		if proxyCfg := frame.GetNodeProxyConfig(); proxyCfg != nil {
+			c.applyNodeProxyConfig(proxyCfg)
+			continue
+		}
 		if errFrame := frame.GetError(); errFrame != nil {
 			c.logger.Warn("server error frame", "code", errFrame.GetCode(), "message", errFrame.GetMessage())
 			if errFrame.GetTerminal() {
@@ -385,7 +433,42 @@ func (c *Client) dispatchLoop(ctx context.Context, stream *connect.BidiStreamFor
 	}
 }
 
+// applyNodeProxyConfig stores the server-pushed egress-proxy snapshot,
+// revision-gated so an older replay (reconnect after a newer update) is ignored.
+func (c *Client) applyNodeProxyConfig(config *agentcomposev2.NodeProxyConfig) {
+	if config == nil {
+		return
+	}
+	c.mu.Lock()
+	if config.GetRevision() <= c.proxy.revision && c.proxy.revision != 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.proxy = proxyState{
+		revision:       config.GetRevision(),
+		proxyMode:      config.GetProxyMode(),
+		proxyURL:       config.GetProxyUrl(),
+		proxyURLPrefix: config.GetProxyUrlPrefix(),
+	}
+	c.mu.Unlock()
+	c.logger.Info("node egress proxy applied", "revision", config.GetRevision(), "mode", config.GetProxyMode())
+}
+
+// downloadProxy returns the persisted egress-proxy snapshot as a proxySpec.
+// self-upgrade / runtime-upgrade use the per-frame proxy when the frame carries
+// one (admin override for that single upgrade); otherwise they fall back here.
+func (c *Client) DownloadProxy() proxySpec {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return proxySpec{
+		mode:      c.proxy.proxyMode,
+		url:       c.proxy.proxyURL,
+		urlPrefix: c.proxy.proxyURLPrefix,
+	}
+}
+
 func (c *Client) applyPublicIPConfig(config *agentcomposev2.NodePublicIPLookupConfig) {
+
 	if config == nil {
 		return
 	}
@@ -578,6 +661,27 @@ func (c *Client) SendEditorAck(frameID string, cmdErr error, editorVersion strin
 	}
 }
 
+// SendEnvironmentInventoryAck acks an InspectEnvironment command, carrying the
+// list of resources the node observed physically installed in the environment
+// HOME. On error the ack is not-ok with the reason; the inventory is nil.
+func (c *Client) SendEnvironmentInventoryAck(frameID string, cmdErr error, inventory []*agentcomposev2.NodeEnvironmentEntry) {
+	ack := &agentcomposev2.NodeCommandAck{
+		ServerFrameId: frameID,
+		Ok:            cmdErr == nil,
+	}
+	if cmdErr != nil {
+		ack.Error = cmdErr.Error()
+	} else {
+		ack.EnvironmentInventory = inventory
+	}
+	frame := &agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_CommandAck{CommandAck: ack},
+	}
+	if err := c.EmitUpstream(frame); err != nil {
+		c.logger.Warn("environment inventory ack send failed", "error", err)
+	}
+}
+
 func (c *Client) setCurrentStream(stream *connect.BidiStreamForClient[agentcomposev2.NodeUpstreamFrame, agentcomposev2.NodeDownstreamFrame]) {
 	c.mu.Lock()
 	c.currentStream = stream
@@ -601,6 +705,8 @@ func nodeRoleToProto(role string) agentcomposev2.NodeRole {
 	switch role {
 	case RoleManagement:
 		return agentcomposev2.NodeRole_NODE_ROLE_MANAGEMENT
+	case RoleIosHost:
+		return agentcomposev2.NodeRole_NODE_ROLE_IOS_HOST
 	default:
 		return agentcomposev2.NodeRole_NODE_ROLE_EXECUTION
 	}

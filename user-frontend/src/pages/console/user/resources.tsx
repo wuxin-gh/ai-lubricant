@@ -26,11 +26,15 @@ import {
   rotateToken,
   setTokenStatus,
   deleteToken,
+  mintPairingCode,
+  listInstanceDevices,
+  revokeDevice,
   type BuiltinToolInstance,
   type BuiltinToolToken,
   type CdpClient,
   type CdpConnectionInfo,
   type CdpSessionContext,
+  type DeviceListRow,
   type MailAccount,
   type MailAddress,
   type MailMessage,
@@ -110,6 +114,7 @@ import {
   ArrowLeft,
   Search,
   Inbox,
+  Smartphone,
 } from "lucide-react"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
@@ -117,6 +122,7 @@ import { cn } from "@/lib/utils"
 const TOOL_KINDS: { value: ToolKind; label: string; icon: typeof Globe }[] = [
   { value: "cdp", label: "浏览器", icon: Globe },
   { value: "mail", label: "邮箱", icon: Mail },
+  { value: "device", label: "设备控制", icon: Smartphone },
 ]
 
 function kindMeta(kind: ToolKind) {
@@ -187,8 +193,11 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
   const [newName, setNewName] = useState("")
   const [creating, setCreating] = useState(false)
   const [toDelete, setToDelete] = useState<BuiltinToolInstance | null>(null)
-  const [externalOpen, setExternalOpen] = useState(false)
   const [mailCreateOpen, setMailCreateOpen] = useState(false)
+  // 设备配对由页面级发起（不经「新建实例」弹窗），容器实例按需创建后再打开配对框。
+  const [devicePairOpen, setDevicePairOpen] = useState(false)
+  const [devicePairInstance, setDevicePairInstance] = useState<BuiltinToolInstance | null>(null)
+  const [preparingPair, setPreparingPair] = useState(false)
   // 连接信息是全局的（CDP 桥接地址 + 扩展下载地址），不属于某个实例。
   // 在页面级取一次下发给各 CdpInstanceCard，避免每张卡片各自拉一遍造成 N 次重复请求。
   const [connInfo, setConnInfo] = useState<CdpConnectionInfo | null>(null)
@@ -234,6 +243,25 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
     }
   }
 
+  // 设备控制的入口动作是「配对设备」，不是「新建实例」——用户心里的对象是手机，
+  // 容器实例只是归属载体，没有就顺手建一个，不让用户先理解一层它不关心的概念。
+  const startDevicePairing = async () => {
+    setPreparingPair(true)
+    try {
+      let target = instances[0] ?? null
+      if (!target) {
+        target = await createInstance({ tool_kind: "device", name: "我的设备" })
+        await reload()
+      }
+      setDevicePairInstance(target)
+      setDevicePairOpen(true)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "无法开始配对")
+    } finally {
+      setPreparingPair(false)
+    }
+  }
+
   const handleDelete = async () => {
     if (!toDelete) return
     try {
@@ -246,6 +274,15 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
     }
   }
 
+  const primaryAction = () => {
+    if (activeKind === "device") return void startDevicePairing()
+    if (activeKind === "mail") return setMailCreateOpen(true)
+    setCreateOpen(true)
+  }
+
+  const primaryLabel =
+    activeKind === "device" ? "配对设备" : `新建${kindMeta(activeKind).label}${activeKind === "mail" ? "服务" : ""}`
+
   const meta = kindMeta(activeKind)
   const Icon = meta.icon
 
@@ -257,33 +294,26 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
           <h1 className="text-lg font-semibold">我的工具</h1>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setExternalOpen(true)}>
-            <Share2 className="size-4" />
-            外部 MCP 使用设置
-          </Button>
           <Button variant="outline" size="sm" onClick={() => void reload()} disabled={loading}>
             <RefreshCw className="size-4" />
             刷新
           </Button>
-          <Button
-            size="sm"
-            onClick={() => (activeKind === "mail" ? setMailCreateOpen(true) : setCreateOpen(true))}
-          >
-            <Plus className="size-4" />
-            新建{meta.label}{activeKind === "mail" ? "服务" : ""}
+          <Button size="sm" onClick={primaryAction} disabled={preparingPair}>
+            {preparingPair ? <Spinner className="size-4" /> : <Plus className="size-4" />}
+            {primaryLabel}
           </Button>
         </div>
       </div>}
 
-      {embedded && <div className="flex flex-wrap items-center justify-between gap-3"><div><div className="text-sm font-medium">CDP 浏览器与邮箱工具</div><p className="text-xs text-muted-foreground">在这里直接管理实例、浏览器客户端、邮箱账户和外部接入。</p></div><div className="flex gap-2"><Button variant="outline" size="sm" onClick={() => setExternalOpen(true)}><Share2 className="size-4" />外部 MCP 使用设置</Button><Button variant="outline" size="sm" onClick={() => void reload()} disabled={loading}><RefreshCw className="size-4" />刷新</Button><Button size="sm" onClick={() => (activeKind === "mail" ? setMailCreateOpen(true) : setCreateOpen(true))}><Plus className="size-4" />新建{meta.label}{activeKind === "mail" ? "服务" : ""}</Button></div></div>}
+      {embedded && <div className="flex flex-wrap items-center justify-between gap-3"><div><div className="text-sm font-medium">浏览器、邮箱与设备工具</div><p className="text-xs text-muted-foreground">在这里直接管理实例、浏览器客户端、邮箱账户、已配对手机；对外 MCP 授权在 MCP 用户管理中配置。</p></div><div className="flex gap-2"><Button variant="outline" size="sm" onClick={() => void reload()} disabled={loading}><RefreshCw className="size-4" />刷新</Button><Button size="sm" onClick={primaryAction} disabled={preparingPair}>{preparingPair ? <Spinner className="size-4" /> : <Plus className="size-4" />}{primaryLabel}</Button></div></div>}
 
       <p className="text-sm text-muted-foreground">
         内置工具是你自己拥有的实例。浏览器实例是一个容器，下面挂多个浏览器客户端，每个客户端连一个
-        Chrome 扩展；邮箱实例配一个账户 + 若干转发别名。要把某个工具开放给外部mcp平台使用，点右上角「外部 MCP 使用设置」。
+        Chrome 扩展；邮箱实例配一个账户 + 若干转发别名。若要授权给外部客户端或 Agent，请在 MCP 页面打开「管理 MCP 用户」，再添加对应实例及子项。
       </p>
 
-      <Tabs value={activeKind} onValueChange={(v) => setActiveKind(v as ToolKind)}>
-        <TabsList>
+      <Tabs orientation="horizontal" value={activeKind} onValueChange={(v) => setActiveKind(v as ToolKind)}>
+        <TabsList className="flex-row flex-nowrap">
           {TOOL_KINDS.map((k) => {
             const KIcon = k.icon
             return (
@@ -303,23 +333,46 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
       ) : instances.length === 0 ? (
         <Card className="flex flex-col items-center gap-2 py-12 text-center">
           <Icon className="size-8 text-muted-foreground" />
-          <p className="text-sm text-muted-foreground">
-            还没有{meta.label}实例，点右上角新建一个。
-          </p>
+          {activeKind === "device" ? (
+            <>
+              <p className="text-sm text-muted-foreground">
+                还没有配对手机。点下面的按钮生成配对码，在手机 App 里填地址与配对码即可。
+              </p>
+              <Button size="sm" className="mt-1" onClick={() => void startDevicePairing()} disabled={preparingPair}>
+                {preparingPair ? <Spinner className="size-4" /> : <Smartphone className="size-4" />}
+                配对设备
+              </Button>
+            </>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              还没有{meta.label}实例，点右上角新建一个。
+            </p>
+          )}
         </Card>
       ) : (
         <div className="flex flex-col gap-3">
-          {instances.map((inst) =>
-            activeKind === "cdp" ? (
-              <CdpInstanceCard
-                key={inst.id}
-                instance={inst}
-                connInfo={connInfo}
-                principalAuthorizations={principalAuth[String(inst.id)] || []}
-                onDelete={() => setToDelete(inst)}
-                onRenamed={() => void reload()}
-              />
-            ) : (
+          {instances.map((inst) => {
+            if (activeKind === "cdp")
+              return (
+                <CdpInstanceCard
+                  key={inst.id}
+                  instance={inst}
+                  connInfo={connInfo}
+                  principalAuthorizations={principalAuth[String(inst.id)] || []}
+                  onDelete={() => setToDelete(inst)}
+                  onRenamed={() => void reload()}
+                />
+              )
+            if (activeKind === "device")
+              return (
+                <DeviceInstanceCard
+                  key={inst.id}
+                  instance={inst}
+                  onDelete={() => setToDelete(inst)}
+                  onRenamed={() => void reload()}
+                />
+              )
+            return (
               <MailInstanceCard
                 key={inst.id}
                 instance={inst}
@@ -327,9 +380,18 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
                 onDelete={() => setToDelete(inst)}
                 onRenamed={() => void reload()}
               />
-            ),
-          )}
+            )
+          })}
         </div>
+      )}
+
+      {devicePairInstance && (
+        <DevicePairingDialog
+          instance={devicePairInstance}
+          open={devicePairOpen}
+          onOpenChange={setDevicePairOpen}
+          onPaired={() => void reload()}
+        />
       )}
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
@@ -372,8 +434,6 @@ export function UserToolsPage({ embedded = false }: { embedded?: boolean } = {})
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-
-      <ExternalOpeningDialog open={externalOpen} onOpenChange={setExternalOpen} />
 
       <MailCreateDialog
         open={mailCreateOpen}
@@ -442,11 +502,9 @@ function CdpInstanceCard({
     void loadClients()
   }, [loadClients])
 
-  // 实时会话 5s 轮询（对齐 admin ClientsPanel 的刷新节奏）。
+  // 实时会话只在挂载时拉一次，需要最新数据用列表上的刷新按钮。
   useEffect(() => {
     void loadSessions()
-    const timer = setInterval(() => void loadSessions(), 5000)
-    return () => clearInterval(timer)
   }, [loadSessions])
 
   // client_id → 实时 client 状态。
@@ -548,7 +606,6 @@ function CdpInstanceCard({
               <span>{connectedClientCount} 个在线</span>
               <span>{openPageCount} 个网页</span>
             </div>
-            {principalAuthorizations.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{principalAuthorizations.map((auth) => <Badge key={auth.principal_id} variant="outline" className="text-[10px]">MCP 用户：{auth.name}{auth.child_mode === "selected" ? "（部分）" : ""}</Badge>)}</div>}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -732,7 +789,7 @@ function CdpClientDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[88vh] w-[95vw] max-w-4xl overflow-x-hidden overflow-y-auto">
+      <DialogContent className="max-h-[90vh] w-[96vw] max-w-6xl overflow-x-hidden overflow-y-auto sm:max-w-6xl">
         <DialogHeader className="gap-3">
           <div className="flex items-start gap-3">
             <div className="flex size-11 shrink-0 items-center justify-center rounded-full bg-muted">
@@ -795,7 +852,6 @@ function CdpClientDetailDialog({
         <div className="rounded-lg border">
           <div className="flex items-center justify-between border-b px-3 py-2">
             <span className="text-sm font-medium">实时网页</span>
-            <span className="text-[11px] text-muted-foreground">每 5 秒刷新</span>
           </div>
           {pages.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-muted-foreground">
@@ -919,6 +975,398 @@ function CdpClientCreateDialog({
           <Button onClick={onCreate} disabled={creating || !name.trim()}>
             {creating && <Spinner className="mr-2 size-4" />}
             创建并显示 token
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+// =============================================================================
+// 设备控制实例卡片：配对码 + 在线设备列表 + 解除配对
+// =============================================================================
+
+function DeviceInstanceCard({
+  instance,
+  onDelete,
+  onRenamed,
+}: {
+  instance: BuiltinToolInstance
+  onDelete: () => void
+  onRenamed: () => void
+}) {
+  const [devices, setDevices] = useState<DeviceListRow[]>([])
+  const [loading, setLoading] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [pairOpen, setPairOpen] = useState(false)
+  const [revokeTarget, setRevokeTarget] = useState<DeviceListRow | null>(null)
+
+  const loadDevices = useCallback(async () => {
+    setLoading(true)
+    try {
+      const { devices: rows } = await listInstanceDevices(instance.id)
+      setDevices(rows)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "加载设备失败")
+    } finally {
+      setLoading(false)
+    }
+  }, [instance.id])
+
+  useEffect(() => {
+    void loadDevices()
+  }, [loadDevices])
+
+  const handleRevoke = async () => {
+    if (!revokeTarget) return
+    try {
+      await revokeDevice(revokeTarget.detail_id)
+      toast.success("已解除配对，在线设备将收到断连")
+      setRevokeTarget(null)
+      await loadDevices()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "解除配对失败")
+    }
+  }
+
+  const onlineCount = devices.filter((d) => d.online).length
+
+  return (
+    <Card className="gap-4 p-4 shadow-none">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-muted">
+            <Smartphone className="size-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate font-medium">{instance.name}</span>
+              <Badge variant={instance.enabled ? "default" : "secondary"}>
+                {instance.enabled ? "启用" : "停用"}
+              </Badge>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span>#{instance.id}</span>
+              <span>{devices.length} 台设备</span>
+              <span>{onlineCount} 台在线</span>
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setPairOpen(true)}>
+            <Plus className="size-4" />
+            配对新设备
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setSettingsOpen(true)}>
+            <Settings className="size-4" />
+            设置
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3 border-t pt-3">
+        <div>
+          <div className="text-sm font-medium">已配对设备</div>
+          <div className="text-xs text-muted-foreground">每台设备配对后拿到独立 token，App 落盘后拨号连接。</div>
+        </div>
+
+        {loading ? (
+          <div className="flex justify-center rounded-md border border-dashed py-8">
+            <Spinner className="size-5" />
+          </div>
+        ) : devices.length === 0 ? (
+          <div className="rounded-md border border-dashed px-4 py-8 text-center">
+            <Smartphone className="mx-auto mb-2 size-7 text-muted-foreground" />
+            <p className="text-sm font-medium">尚未配对设备</p>
+            <p className="mt-1 text-xs text-muted-foreground">点击「配对新设备」生成一次性配对码。</p>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {devices.map((d) => (
+              <div
+                key={d.detail_id}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2",
+                  !d.enabled && "border-dashed border-muted-foreground/40",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      d.enabled
+                        ? d.online
+                          ? "bg-primary shadow-[0_0_0_3px_rgba(var(--primary-rgb,99,102,241),0.12)]"
+                          : "bg-muted-foreground/40"
+                        : "bg-muted-foreground/40",
+                    )}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-sm font-medium">{d.name || `设备 ${d.device_id.slice(0, 8)}`}</span>
+                      <Badge variant={d.online ? "default" : "secondary"} className="px-1.5 py-0 text-[10px]">
+                        {d.online ? "在线" : "离线"}
+                      </Badge>
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                      {d.device_info && typeof d.device_info.model === "string" ? d.device_info.model : d.device_id}
+                      {d.capabilities.length > 0 && ` · ${d.capabilities.length} 项能力`}
+                      {d.node && (
+                        <span className="ml-1">
+                          <span className="text-muted-foreground/60"> · </span>
+                          <span className="text-muted-foreground">节点 {d.node.name}</span>
+                          {d.node.client_version && (
+                            <span className="text-muted-foreground/70"> v{d.node.client_version}</span>
+                          )}
+                          {d.node.can_upgrade && (
+                            <Badge variant="secondary" className="ml-1.5 px-1 py-0 text-[10px] text-amber-600 dark:text-amber-400">
+                              可升级
+                            </Badge>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground hover:text-destructive"
+                  onClick={() => setRevokeTarget(d)}
+                >
+                  <Trash2 className="size-4" />
+                  解除配对
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <InstanceSettingsDialog
+        instance={instance}
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        onRenamed={onRenamed}
+        onDelete={onDelete}
+      />
+
+      <DevicePairingDialog
+        instance={instance}
+        open={pairOpen}
+        onOpenChange={setPairOpen}
+        onPaired={() => void loadDevices()}
+      />
+
+      <AlertDialog open={!!revokeTarget} onOpenChange={(v) => !v && setRevokeTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>解除该设备的配对？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将清除服务端 token 并停用该设备，在线设备会立即收到断连（close 4003）。
+              App 需重新配对才能恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void handleRevoke()}>确认解除</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  )
+}
+
+// =============================================================================
+// 设备配对弹框：生成配对码 + 复制服务器地址 + 三步引导
+// =============================================================================
+
+function DevicePairingDialog({
+  instance,
+  open,
+  onOpenChange,
+  onPaired,
+}: {
+  instance: BuiltinToolInstance | null
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  onPaired: () => void
+}) {
+  const [code, setCode] = useState<string | null>(null)
+  const [ttl, setTtl] = useState(0)
+  const [label, setLabel] = useState("")
+  const [generating, setGenerating] = useState(false)
+  // 配对码发出后轮询设备列表，等 App 兑换成功；已知 device_id 快照用来识别「新来的那台」。
+  const [knownIds, setKnownIds] = useState<Set<string>>(new Set())
+  const [pairedDevice, setPairedDevice] = useState<DeviceListRow | null>(null)
+
+  const origin = typeof window !== "undefined" ? window.location.origin : ""
+  const serverAddr = `${origin}/mcp/device-control`
+  // localhost / 127.0.0.1 是本机回环：填进手机后指向手机自己，必然连不上。
+  // 这是配对失败最常见的原因，直接在这里拦住而不是让用户自己排查。
+  const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1)(:|$)/.test(origin)
+
+  const generate = async () => {
+    if (!instance) return
+    setGenerating(true)
+    try {
+      // 先记下当前已有设备，之后出现的新 device_id 就是这次配对上来的。
+      try {
+        const { devices } = await listInstanceDevices(instance.id)
+        setKnownIds(new Set(devices.map((d) => d.device_id)))
+      } catch {
+        setKnownIds(new Set())
+      }
+      const { code, ttl } = await mintPairingCode(instance.id, label.trim())
+      setCode(code)
+      setTtl(ttl)
+      setPairedDevice(null)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "生成配对码失败")
+    } finally {
+      setGenerating(false)
+    }
+  }
+
+  // 码在有效期内就轮询，配对成功当场显示出来——不用用户自己去刷新页面找。
+  useEffect(() => {
+    if (!open || !code || !instance || pairedDevice) return
+    let stop = false
+    const tick = async () => {
+      try {
+        const { devices } = await listInstanceDevices(instance.id)
+        const fresh = devices.find((d) => !knownIds.has(d.device_id))
+        if (fresh && !stop) {
+          setPairedDevice(fresh)
+          onPaired()
+          toast.success(`已配对：${fresh.name || fresh.device_id.slice(0, 12)}`)
+        }
+      } catch {
+        // 轮询失败不打扰用户，下一轮再试。
+      }
+    }
+    const timer = setInterval(() => void tick(), 2000)
+    return () => {
+      stop = true
+      clearInterval(timer)
+    }
+  }, [open, code, instance, knownIds, pairedDevice, onPaired])
+
+  const copy = (text: string, msg: string) => {
+    void navigator.clipboard.writeText(text).then(() => toast.success(msg))
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => {
+        onOpenChange(v)
+        if (!v) {
+          setCode(null)
+          setLabel("")
+          setPairedDevice(null)
+        }
+      }}
+    >
+      <DialogContent className="max-h-[88vh] w-[92vw] max-w-lg overflow-x-hidden overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>配对新设备</DialogTitle>
+          <DialogDescription>在 Android App 中填写服务器地址与配对码即可。</DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-4">
+          {!code ? (
+            <>
+              <div className="flex flex-col gap-1.5">
+                <Label>设备名称（可选）</Label>
+                <Input
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  placeholder="如 我的手机"
+                />
+                <p className="text-xs text-muted-foreground">留空则用手机上报的型号命名。</p>
+              </div>
+              <Button onClick={() => void generate()} disabled={generating || !instance}>
+                {generating ? <Spinner className="size-4" /> : <Plus className="size-4" />}
+                生成配对码
+              </Button>
+            </>
+          ) : (
+            <div className="flex flex-col gap-4">
+              {pairedDevice ? (
+                <div className="flex items-start gap-3 rounded-md border border-primary/40 bg-primary/5 p-3">
+                  <Smartphone className="mt-0.5 size-5 shrink-0 text-primary" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium">配对成功</div>
+                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                      {pairedDevice.name || pairedDevice.device_id}
+                      {pairedDevice.online ? " · 已在线" : " · 正在连接"}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 rounded-md border border-dashed p-3 text-xs text-muted-foreground">
+                  <Spinner className="size-3.5" />
+                  等待手机输入配对码
+                </div>
+              )}
+
+              <div className="flex flex-col gap-1.5">
+                <Label>配对码（{Math.ceil(ttl / 60)} 分钟内有效，只能用一次）</Label>
+                <div className="flex items-center gap-2">
+                  <code className="min-w-0 flex-1 truncate rounded-md border bg-muted px-3 py-2 text-base font-bold tracking-[0.15em]">
+                    {code}
+                  </code>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => copy(code, "已复制配对码")}
+                  >
+                    <Copy className="size-4" />
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <Label>服务器地址</Label>
+                <div className="flex items-center gap-2">
+                  <code className="min-w-0 flex-1 truncate rounded-md border bg-muted px-3 py-2 text-xs">
+                    {serverAddr}
+                  </code>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => copy(serverAddr, "已复制地址")}
+                  >
+                    <Copy className="size-4" />
+                  </Button>
+                </div>
+                {isLoopback ? (
+                  <p className="text-xs text-destructive">
+                    这是本机回环地址，手机连不上。请把 localhost 换成电脑的局域网 IP，
+                    例如 <code className="rounded bg-muted px-1">http://192.168.1.10:{origin.split(":")[2] || "8001"}/mcp/device-control</code>，
+                    并确保手机与电脑在同一网络。
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    App 填域名或完整路径都行；旧版本 App 请填上面的完整路径。
+                  </p>
+                )}
+              </div>
+
+              <Button variant="outline" onClick={() => void generate()} disabled={generating}>
+                {generating ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
+                重新生成
+              </Button>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            完成
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1324,7 +1772,6 @@ function MailInstanceCard({
               )}
             </div>
             <span className="text-xs text-muted-foreground">#{instance.id}</span>
-            {principalAuthorizations.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{principalAuthorizations.map((auth) => <Badge key={auth.principal_id} variant="outline" className="text-[10px]">MCP 用户：{auth.name}{auth.child_mode === "selected" ? "（部分）" : ""}</Badge>)}</div>}
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -1409,6 +1856,7 @@ function MailAccountDialog({
     mailbox_type: "TempMail",
     base_url: "",
     username: "",
+    mail_suffix: "",
     password: "",
     secret_key: "",
   })
@@ -1422,6 +1870,7 @@ function MailAccountDialog({
         mailbox_type: account?.mailbox_type ?? "TempMail",
         base_url: account?.base_url ?? "",
         username: account?.username ?? "",
+        mail_suffix: account?.mail_suffix ?? "",
         password: "",
         secret_key: "",
       })
@@ -1442,6 +1891,7 @@ function MailAccountDialog({
           mailbox_type: form.mailbox_type,
           base_url: form.base_url.trim(),
           username: form.username.trim(),
+          mail_suffix: form.mail_suffix.trim(),
         }
         if (form.password) data.password = form.password
         if (form.secret_key) data.secret_key = form.secret_key
@@ -1452,6 +1902,7 @@ function MailAccountDialog({
           mailbox_type: form.mailbox_type,
           base_url: form.base_url.trim() || undefined,
           username: form.username.trim() || undefined,
+          mail_suffix: form.mail_suffix.trim() || undefined,
           password: form.password || undefined,
           secret_key: form.secret_key || undefined,
         })
@@ -1519,6 +1970,14 @@ function MailAccountDialog({
               placeholder="user@example.com"
             />
           </div>
+          <div className="flex flex-col gap-1.5">
+            <Label>邮箱后缀</Label>
+            <Input
+              value={form.mail_suffix}
+              onChange={(e) => setForm((f) => ({ ...f, mail_suffix: e.target.value }))}
+              placeholder="example.com"
+            />
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label>
@@ -1549,15 +2008,15 @@ function MailAccountDialog({
               />
             </div>
           </div>
+        </div>
+
+        <DialogFooter>
           <Button onClick={() => void saveAccount()} disabled={saving}>
             {saving && <Spinner className="mr-2 size-4" />}
             保存账户
           </Button>
-        </div>
-
-        <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            关闭
+            取消
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1625,7 +2084,7 @@ function MailAddressDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
+      <DialogContent className="max-h-[85vh] max-w-4xl sm:max-w-4xl overflow-hidden">
         <DialogHeader>
           <DialogTitle>{instance.name} · 转发别名</DialogTitle>
           <DialogDescription>
@@ -1637,7 +2096,7 @@ function MailAddressDialog({
           {addresses.length === 0 ? (
             <p className="text-xs text-muted-foreground">还没有转发别名。</p>
           ) : (
-            <div className="flex flex-col gap-1">
+            <div className="flex max-h-[55vh] flex-col gap-1 overflow-y-auto">
               {addresses.map((a) => (
                 <div
                   key={a.id}
@@ -2040,6 +2499,7 @@ function MailCreateDialog({
     mailbox_type: "TempMail",
     base_url: "",
     username: "",
+    mail_suffix: "",
     password: "",
     secret_key: "",
   })
@@ -2052,6 +2512,7 @@ function MailCreateDialog({
         mailbox_type: "TempMail",
         base_url: "",
         username: "",
+        mail_suffix: "",
         password: "",
         secret_key: "",
       })
@@ -2072,6 +2533,7 @@ function MailCreateDialog({
         mailbox_type: form.mailbox_type,
         base_url: form.base_url.trim() || undefined,
         username: form.username.trim() || undefined,
+        mail_suffix: form.mail_suffix.trim() || undefined,
         password: form.password || undefined,
         secret_key: form.secret_key || undefined,
       })
@@ -2136,6 +2598,14 @@ function MailCreateDialog({
               value={form.username}
               onChange={(e) => setForm((f) => ({ ...f, username: e.target.value }))}
               placeholder="user@example.com"
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label>邮箱后缀</Label>
+            <Input
+              value={form.mail_suffix}
+              onChange={(e) => setForm((f) => ({ ...f, mail_suffix: e.target.value }))}
+              placeholder="example.com"
             />
           </div>
           <div className="grid grid-cols-2 gap-3">

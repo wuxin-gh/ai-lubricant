@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import asyncio
 
+from dotenv_loader import load_project_env
+
+load_project_env()
+
 from .config import settings
 
 

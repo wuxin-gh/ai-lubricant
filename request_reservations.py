@@ -73,6 +73,15 @@ class CandidateReservation:
     成功元组由 ``_try_reserve`` 产生：``(provider, provider_name, account_client)``。
     这里额外持有 account_client 以便统一释放，并保证 release 幂等（原链路在多个
     finally/except 里各释一次，极易重复或漏释）。
+
+    计量结算按候选生命周期收口：
+    - ``commit(usage)`` —— 请求成功：用真实 token usage 对预占多退少补（reconcile），再由
+      finally 释放并发。
+    - ``keep_served_usage(usage)`` —— 流式已向客户端产出后中断（已服务）：同 commit，保留
+      请求计数、按已产出 usage 结算，绝不回滚。
+    - ``rollback()`` —— 失败（4xx/5xx/网络异常/取消未产出）：按 reservation_id 精确回退本次
+      请求数与 token 预占，再释放并发。
+    全部幂等；``settled``（已结算）与 ``rolled_back`` 互斥，先到者赢。
     """
 
     provider_name: str
@@ -81,16 +90,64 @@ class CandidateReservation:
     committed: bool = False
     rolled_back: bool = False
     released: bool = False
+    settled: bool = False
+    _lease: Any = None
 
-    async def commit(self) -> None:
-        """attempt 成功：保留计量结果（TPM/usage 由上层记账），仅标记。幂等。"""
+    def _capture_lease(self) -> Any:
+        """抓取本候选当前任务的 lease（成功元组产生后立即调用一次）。"""
+        if self._lease is not None:
+            return self._lease
+        account_client = self.account_client
+        getter = getattr(account_client, "current_limit_lease", None) if account_client else None
+        if getter is not None:
+            try:
+                self._lease = getter()
+            except Exception:
+                self._lease = None
+        return self._lease
+
+    async def commit(self, usage: Any = None) -> None:
+        """attempt 成功：用真实 usage 结算 token 预占（多退少补）。幂等。
+
+        并发不在此释放——由主编排 finally 统一 release，保证一个候选恰好释放一次。
+        """
         self.committed = True
+        await self._settle(usage)
+
+    async def keep_served_usage(self, usage: Any = None) -> None:
+        """已服务中断（STREAM_ERROR_AND_STOP，rollback_reservation=False）：保留计数并按已产出
+        usage 结算，语义等同成功结算，绝不回滚。幂等。"""
+        self.committed = True
+        await self._settle(usage)
+
+    async def _settle(self, usage: Any) -> None:
+        if self.settled or self.rolled_back:
+            return
+        lease = self._capture_lease()
+        actual_tokens = _usage_total_tokens(usage)
+        if lease is not None:
+            from limits.manager import LimitManager
+            try:
+                await LimitManager.reconcile_account_reservation(lease, actual_tokens)
+            except Exception:
+                pass
+        self.settled = True
 
     async def rollback(self) -> None:
-        """attempt 失败：回滚本次预占。当前实现回滚等同释放并发 lease。幂等。"""
-        if self.rolled_back:
+        """attempt 失败：按 reservation 精确回退请求数与 token 预占，再释放并发。幂等。"""
+        if self.rolled_back or self.settled:
+            # 已结算（成功/已服务）不回滚；已回滚不重复。
+            if not self.released:
+                await self._release_concurrency()
             return
         self.rolled_back = True
+        lease = self._capture_lease()
+        if lease is not None:
+            from limits.manager import LimitManager
+            try:
+                await LimitManager.rollback_account_reservation(lease)
+            except Exception:
+                pass
         await self._release_concurrency()
 
     async def release(self) -> None:
@@ -109,3 +166,17 @@ class CandidateReservation:
         if release is None:
             return
         await release()
+
+
+def _usage_total_tokens(usage: Any) -> int:
+    """从 usage dict 提取 total_tokens；非 dict / 缺失按 0。"""
+    if not isinstance(usage, dict):
+        return 0
+    for key in ("total_tokens", "tokens", "total"):
+        value = usage.get(key)
+        if value:
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+    return 0

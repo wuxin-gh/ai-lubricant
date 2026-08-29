@@ -14,10 +14,8 @@ import asyncio
 import admin
 import rate_limiter
 from providers.base import BaseProvider
+from providers.cloudflare import CloudflareProvider
 from providers.custom import CustomProvider
-from providers.jiekou import JiekouProvider
-from providers.qwen import QwenProvider
-from providers.xiaomi import XiaomiProvider
 from rate_limiter import AccountClient, ProviderPool
 
 
@@ -29,40 +27,44 @@ def _make_client(provider: BaseProvider, auth_ok, disabled=False) -> AccountClie
 
 def test_summary_auth_counts_use_real_auth_ok_not_is_init(monkeypatch):
     """auth_account_count 应统计 auth_ok is True，而非 is_init()。
-    jiekou API Key 仍存在（is_init=True）但 auth_ok=False（已过期）时，
+    人工凭据渠道 API Key 仍存在（is_init=True）但 auth_ok=False（已过期）时，
     徽章不能再误报为"正常"。"""
-    # jiekou 账号：API Key + base_url 存在 → is_init()=True，但体检失败 auth_ok=False
-    jiekou = JiekouProvider(username="u1", password="dead-token", base_url="https://api-server.highwayapi.ai")
-    assert jiekou.is_init() is True  # 凭据存在
-    client = _make_client(jiekou, auth_ok=False)
+    # 人工凭据账号：API Key + base_url 存在 → is_init()=True，但体检失败 auth_ok=False
+    manual = CustomProvider(username="u1", password="dead-token", base_url="https://api.example.com")
+    assert manual.is_init() is True  # 凭据存在
+    client = _make_client(manual, auth_ok=False)
 
-    pool = ProviderPool("jiekou", JiekouProvider)
+    pool = ProviderPool("manual", CustomProvider)
     pool.clients = [client]
 
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
 
     summary = admin._provider_summary_response(
-        "jiekou",
-        {"enabled": True, "base_url": "https://api-server.highwayapi.ai", "accounts": [{"username": "u1", "password": "dead-token"}]},
+        "manual",
+        {"enabled": True, "base_url": "https://api.example.com", "accounts": [{"username": "u1", "password": "dead-token"}]},
     )
 
     assert summary["auth_account_count"] == 0          # 真实认证通过数
     assert summary["auth_failed_account_count"] == 1   # 过期账号
     assert summary["checking_account_count"] == 0
-    assert summary["supports_token_auto_refresh"] is False  # jiekou 人工
+    assert summary["supports_token_auto_refresh"] is False  # 自定义人工
     # 关键：不再因为 is_init()=True 就把过期账号计入 auth_account_count
     assert summary["auth_account_count"] != 1
 
 
-def test_summary_exposes_auto_refresh_flag_for_qwen(monkeypatch):
-    """qwen 可自动重新登录，supports_token_auto_refresh 应为 True。"""
-    qwen = QwenProvider(username="u", password="p")
-    client = _make_client(qwen, auth_ok=True)
-    pool = ProviderPool("qwen", QwenProvider)
+def test_summary_exposes_auto_refresh_flag_for_auto_provider(monkeypatch):
+    """可自动重新登录的渠道，supports_token_auto_refresh 应为 True。"""
+    class AutoRefreshProvider(CustomProvider):
+        PROVIDER_NAME = "auto"
+        SUPPORTS_TOKEN_AUTO_REFRESH = True
+
+    auto = AutoRefreshProvider(username="u", password="p")
+    client = _make_client(auto, auth_ok=True)
+    pool = ProviderPool("auto", AutoRefreshProvider)
     pool.clients = [client]
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
 
-    summary = admin._provider_summary_response("qwen", {"enabled": True, "accounts": [{"username": "u"}]})
+    summary = admin._provider_summary_response("auto", {"enabled": True, "accounts": [{"username": "u"}]})
 
     assert summary["supports_token_auto_refresh"] is True
     assert summary["auth_account_count"] == 1
@@ -70,13 +72,13 @@ def test_summary_exposes_auto_refresh_flag_for_qwen(monkeypatch):
 
 def test_summary_checking_state_when_auth_ok_none(monkeypatch):
     """刚启动尚未体检（auth_ok=None）：不算过期，计入 checking。"""
-    jiekou = JiekouProvider(username="u", password="t", base_url="https://api-server.highwayapi.ai")
-    client = _make_client(jiekou, auth_ok=None)
-    pool = ProviderPool("jiekou", JiekouProvider)
+    manual = CustomProvider(username="u", password="t", base_url="https://api.example.com")
+    client = _make_client(manual, auth_ok=None)
+    pool = ProviderPool("manual", CustomProvider)
     pool.clients = [client]
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
 
-    summary = admin._provider_summary_response("jiekou", {"enabled": True, "accounts": [{"username": "u"}]})
+    summary = admin._provider_summary_response("manual", {"enabled": True, "accounts": [{"username": "u"}]})
 
     assert summary["auth_account_count"] == 0
     assert summary["auth_failed_account_count"] == 0
@@ -85,15 +87,15 @@ def test_summary_checking_state_when_auth_ok_none(monkeypatch):
 
 def test_summary_does_not_count_disabled_accounts(monkeypatch):
     """switch off 的禁用账号不污染徽章认证计数。"""
-    jiekou = JiekouProvider(username="u", password="t", base_url="https://api-server.highwayapi.ai")
-    ok_client = _make_client(jiekou, auth_ok=True)
-    disabled_client = _make_client(jiekou, auth_ok=False, disabled=True)
-    pool = ProviderPool("jiekou", JiekouProvider)
+    manual = CustomProvider(username="u", password="t", base_url="https://api.example.com")
+    ok_client = _make_client(manual, auth_ok=True)
+    disabled_client = _make_client(manual, auth_ok=False, disabled=True)
+    pool = ProviderPool("manual", CustomProvider)
     pool.clients = [ok_client, disabled_client]
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
 
     summary = admin._provider_summary_response(
-        "jiekou",
+        "manual",
         {"enabled": True, "accounts": [{"username": "a"}, {"username": "b", "switch": False}]},
     )
 
@@ -102,27 +104,21 @@ def test_summary_does_not_count_disabled_accounts(monkeypatch):
 
 
 def test_auto_refresh_classification_on_classes():
-    """自动刷新 vs 人工凭据 的分类标记。"""
-    auto_providers = [
-        "providers.qwen.QwenProvider",
-        "providers.eaichat.EaiChatProvider",
-        "providers.gemini.GeminiProvider",
-        "providers.tabbit.TabbitProvider",
-        "providers.atomcode.AtomcodeProvider",
-        "providers.codebuddy.CodeBuddyProvider",
-        "providers.codex.CodexProvider",
-        "providers.copilot.CopilotProvider",
-        "providers.mimocode_free.MimoCodeFreeProvider",
-        "providers.kimi_ai.KimiAiProvider",
-    ]
-    import importlib
-    for dotted in auto_providers:
-        mod_name, cls_name = dotted.rsplit(".", 1)
-        cls = getattr(importlib.import_module(mod_name), cls_name)
-        assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is True, f"{dotted} 应标记为可自动刷新"
+    """自动刷新 vs 人工凭据 的分类标记。
 
-    # 人工凭据渠道：jiekou / xiaomi / puter / cloudflare / edgeone
-    for cls in [JiekouProvider, XiaomiProvider]:
+    CLI 逆向渠道（copilot/codebuddy/atomcode/eaichat）已下架为「代码渠道」spec，
+    它们的 SUPPORTS_TOKEN_AUTO_REFRESH 由 spec 自己声明、在 loader 加载后生效，
+    不再是这里静态枚举的类。这里只锁住剩余内置渠道的人工凭据口径。
+    """
+
+    class AutoRefreshProvider(CustomProvider):
+        PROVIDER_NAME = "auto"
+        SUPPORTS_TOKEN_AUTO_REFRESH = True
+
+    assert AutoRefreshProvider.SUPPORTS_TOKEN_AUTO_REFRESH is True
+
+    # 人工凭据渠道：custom / cloudflare
+    for cls in [CustomProvider, CloudflareProvider]:
         assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is False, f"{cls.__name__} 应为人工凭据"
 
 

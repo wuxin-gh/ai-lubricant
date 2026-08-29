@@ -24,6 +24,15 @@ func (m *sessionManager) selectExecutor(spec *agentcomposev2.NodeCreateSession) 
 		if !m.hasProvider(provider) {
 			return nil, fmt.Errorf("provider %q is not available on this node (local driver)", provider)
 		}
+		// Pre-flight the agent runtime here rather than discovering it missing in
+		// the spawned process: RuntimeCommand failing inside run() only surfaces
+		// as a NodeSessionResult{exit_code:1} *after* the create ack already said
+		// accepted=true, which reads as a mysterious instant-exit session. Failing
+		// here makes the ack carry the real reason (dispatch_error), so the task
+		// shows "runtime not installed" instead of an unexplained exit 1.
+		if err := agent.RuntimeInstalled(); err != nil {
+			return nil, fmt.Errorf("node agent runtime is not usable: %w", err)
+		}
 		// Interactive sessions run the long-lived stream mode so turns can be fed
 		// over time; one-shot sessions run prompt-and-exit. Every provider
 		// (claude/codex/opencode/gemini) supports the stream mode.
@@ -64,7 +73,7 @@ func (e *localExecutor) start(ctx context.Context, session *nodeSession) (*execu
 	session.mu.Lock()
 	mode := session.mode
 	session.mu.Unlock()
-	args := promptArgs(session.provider, session.spec.GetModel(), mode, stateRoot, session.workDir, home)
+	args := promptArgs(session.provider, session.spec.GetModel(), mode, stateRoot, session.workDir, home, e.mgr.activeSkillNames(session.spec))
 	cmd, err := agent.RuntimeCommand(ctx, args...)
 	if err != nil {
 		return nil, err

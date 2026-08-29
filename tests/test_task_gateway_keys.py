@@ -62,7 +62,9 @@ def install_task_key_stubs(monkeypatch, *, api_key=make_api_key(), task=make_tas
         return {"requests": 0, "total_tokens": 0}
 
     monkeypatch.setattr(main.config.Config, "get_api_key_config", get_api_key_config)
-    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_id", get_api_key_by_id)
+    # Parent-key lookup resolves from the in-memory snapshot, not the DB: it sits
+    # on every request path, so Config.get_api_key_by_id is the real call site.
+    monkeypatch.setattr(main.config.Config, "get_api_key_by_id", get_api_key_by_id)
     monkeypatch.setattr(main.PostgresClient, "get_task_by_api_key_id", get_task_by_api_key_id)
     monkeypatch.setattr(main.PostgresClient, "api_key_usage_totals", usage_totals)
 

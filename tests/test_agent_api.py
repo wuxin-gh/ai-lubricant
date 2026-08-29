@@ -2,7 +2,9 @@ import asyncio
 import os
 import sys
 import time
+from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -187,8 +189,10 @@ def test_skills_and_memory_use_safe_empty_no_pool(monkeypatch):
         assert skills_response.status_code == 200
         assert skills_response.json() == {"skills": []}
         assert memory_response.status_code == 200
-        assert memory_response.json() == {"l1_insights": [], "l2_facts": [], "l4_archive": []}
-        assert calls == {"skills": 1, "insights": 1, "facts": 1, "archives": 1}
+        assert memory_response.json()["l4_archive"] == []
+        assert memory_response.json()["l1_insights"]
+        assert memory_response.json()["l2_facts"]
+        assert calls == {"skills": 0, "insights": 0, "facts": 0, "archives": 1}
 
 
 def test_config_get_and_post_use_in_memory_config():

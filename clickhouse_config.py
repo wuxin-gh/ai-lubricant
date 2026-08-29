@@ -1,9 +1,9 @@
 """ClickHouse 请求 payload 双写的运行期配置（缓存一次，供热路径复用）。
 
 ClickHouse 是与 postgres/redis 并列的主链路数据源，配置统一由
-``bootstrap_config.get_clickhouse_config()`` 解析（环境变量优先→env.ini→默认）。
+``bootstrap_config.get_clickhouse_config()`` 解析（环境变量优先→.env→默认）。
 本模块把解析结果缓存成一个只读对象，避免逐请求热路径
-(``request_log_writer._fanout_payload``) 重复解析 env.ini。
+(``request_log_writer._fanout_payload``) 重复解析 .env。
 """
 from __future__ import annotations
 

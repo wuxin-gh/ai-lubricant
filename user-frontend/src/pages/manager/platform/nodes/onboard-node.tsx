@@ -24,14 +24,18 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
 import {
   listNodes,
   type NodeInfo,
   type OnboardResult,
 } from "@/@admin-port/api/nodes"
+import { getProxies, type ProxyEntry } from "@/@admin-port/api/proxyPool"
 import { NodeInstallGuide } from "./install-guide"
 import { NodeInfoPanel } from "./approve-node"
+
+const DIRECT_ONBOARD = "__direct__"
 
 /** 弹窗要入驻的节点种类（execution 从父行进入；management 从顶部进入）。 */
 export type OnboardKind = "execution" | "management"
@@ -64,8 +68,10 @@ export function OnboardNodeModal({
   submitting: boolean
   result: OnboardResult | null
   serverUrl?: string
-  /** management 入口带上「可管理/不可管理」的选择；execution 入口传不管。 */
-  onSubmit: (nodeName: string, manage: ManageChoice) => void
+  /** management 入口带上「可管理/不可管理」的选择；execution 入口传不管。
+   *  有凭证的节点（execution / 可管理 management）带上选定的下载代理 id
+   *  （空=直连）；纯分组容器不需要，因为不安装、不下发。 */
+  onSubmit: (nodeName: string, manage: ManageChoice, proxyConfigId: string) => void
   onClose: () => void
   /** 首次注册未上线时，用「吊销节点」替代关闭。 */
   onRevoke?: (nodeId: string) => void
@@ -77,12 +83,23 @@ export function OnboardNodeModal({
   const [nodeName, setNodeName] = useState("")
   // 仅 management 入口用：默认「可管理」（有客户端）。
   const [manage, setManage] = useState<ManageChoice>("manageable")
+  // 下载代理：有凭证的节点（execution / 可管理 management）下发升级/安装二进制用它。
+  const [proxies, setProxies] = useState<ProxyEntry[]>([])
+  const [proxyId, setProxyId] = useState<string>(DIRECT_ONBOARD)
 
   useEffect(() => {
     if (open && !result) {
       setNodeName("")
       setManage("manageable")
+      setProxyId(DIRECT_ONBOARD)
     }
+  }, [open, result])
+
+  useEffect(() => {
+    if (!open || result) return
+    void getProxies()
+      .then((list) => setProxies((list || []).filter((p) => p.mode !== "node")))
+      .catch(() => setProxies([]))
   }, [open, result])
 
   // 纯分组容器（不可管理）无凭证、不安装——提交后不进入结果态，直接由父层关闭刷新。
@@ -156,13 +173,13 @@ export function OnboardNodeModal({
       open={open}
       onOpenChange={(o) => (o ? undefined : awaitingFirstRegister ? undefined : onClose())}
     >
-      <DialogContent showCloseButton={false} className="max-h-[85vh] overflow-y-auto sm:max-w-[720px]">
-        <DialogHeader>
+      <DialogContent showCloseButton={false} className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]">
+        <DialogHeader className="border-b p-6 pb-4">
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
 
         {result ? (
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4 overflow-y-auto p-6">
             <Alert variant={online ? "default" : "destructive"}>
               <AlertDescription>
                 {online
@@ -174,7 +191,20 @@ export function OnboardNodeModal({
             </Alert>
 
             {online ? (
-              <NodeInfoPanel node={liveNode || result.node} />
+              <>
+                <NodeInfoPanel node={liveNode || result.node} />
+                {/* 连回后仍保留安装引导：一键命令含的一次性 secret 此时已失效，
+                    但「高级：手动下载运行程序」仍需可用——离线/自定义部署时管理员
+                    可能要在审批期间手动取二进制，不能因连回就丢掉这个入口。 */}
+                <NodeInstallGuide
+                  nodeId={result.node_id}
+                  secret={result.secret}
+                  otpauthUri={result.otpauth_uri}
+                  role={result.node?.role || (isManagement ? "management" : "execution")}
+                  launched={result.launched}
+                  serverUrl={serverUrl}
+                />
+              </>
             ) : (
               <NodeInstallGuide
                 nodeId={result.node_id}
@@ -185,35 +215,9 @@ export function OnboardNodeModal({
                 serverUrl={serverUrl}
               />
             )}
-
-            <div className="flex items-center justify-end gap-2">
-              {awaitingFirstRegister ? (
-                <>
-                  <span className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
-                    <Spinner className="size-3.5" />
-                    等待节点上线…
-                  </span>
-                  <Button
-                    variant="destructive"
-                    disabled={revoking}
-                    onClick={() => onRevoke?.(result.node_id)}
-                  >
-                    {revoking ? <Spinner /> : null}
-                    撤回并退出
-                  </Button>
-                </>
-              ) : online && liveNode?.status === "pending" ? (
-                <span className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
-                  <Spinner className="size-3.5" />
-                  正在打开审批窗口…
-                </span>
-              ) : (
-                <Button onClick={onClose}>完成</Button>
-              )}
-            </div>
           </div>
         ) : (
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4 overflow-y-auto p-6">
             {isManagement ? (
               <Alert>
                 <AlertDescription>
@@ -267,17 +271,68 @@ export function OnboardNodeModal({
               />
             </div>
 
-            <div className="flex justify-end gap-2">
+            {/* 有凭证的节点（execution / 可管理 management）才需要下载代理；
+                纯分组容器不安装、不下载，不展示。 */}
+            {!isGroupingManagement ? (
+              <div className="flex flex-col gap-1.5">
+                <Label>下载代理</Label>
+                <Select value={proxyId} onValueChange={setProxyId} disabled={submitting}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={DIRECT_ONBOARD}>直连（不使用代理）</SelectItem>
+                    {proxies.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>{p.name || p.id}（{p.mode}）</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  节点从 GitHub 下载升级/安装二进制时使用的代理，与节点绑定，可随后在节点详情修改。
+                </p>
+              </div>
+            ) : null}
+          </div>
+        )}
+
+        <div className="mt-auto flex shrink-0 items-center justify-end gap-2 border-t p-6 pt-4">
+          {result ? (
+            awaitingFirstRegister ? (
+              <>
+                <span className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
+                  <Spinner className="size-3.5" />
+                  等待节点上线…
+                </span>
+                <Button
+                  variant="destructive"
+                  disabled={revoking}
+                  onClick={() => onRevoke?.(result.node_id)}
+                >
+                  {revoking ? <Spinner /> : null}
+                  撤回并退出
+                </Button>
+              </>
+            ) : online && liveNode?.status === "pending" ? (
+              <span className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
+                <Spinner className="size-3.5" />
+                正在打开审批窗口…
+              </span>
+            ) : result ? (
+              <Button onClick={onClose}>完成</Button>
+            ) : null
+          ) : (
+            <>
               <Button variant="outline" onClick={onClose} disabled={submitting}>
                 取消
               </Button>
-              <Button onClick={() => onSubmit(nodeName, manage)} disabled={submitting}>
+              <Button
+                onClick={() => onSubmit(nodeName, manage, proxyId === DIRECT_ONBOARD ? "" : proxyId)}
+                disabled={submitting}
+              >
                 {submitting ? <Spinner /> : null}
                 {isGroupingManagement ? "创建" : "生成凭证"}
               </Button>
-            </div>
-          </div>
-        )}
+            </>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   )

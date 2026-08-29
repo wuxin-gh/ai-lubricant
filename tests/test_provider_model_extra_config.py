@@ -14,7 +14,6 @@ class _FakeConnection:
             "provider": "p",
             "upstream_model_id": "upstream-m",
             "model_id": "public-m",
-            "account_tpm": None,
             "extra_config": json.dumps({"enable_1m_context": True}),
         }]
 

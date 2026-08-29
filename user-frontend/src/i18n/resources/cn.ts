@@ -19,6 +19,11 @@ const cn = {
       copySuccess: "代码已复制到剪贴板",
       copyFailed: "复制代码失败",
     },
+    imagePreview: {
+      defaultAlt: "图片",
+      open: "预览图片：{{name}}",
+      loadFailed: "图片加载失败",
+    },
     markdownEditor: {
       uploadSuccess: "图片上传成功",
       uploadFailedWithMessage: "图片上传失败：{{message}}",
@@ -76,6 +81,9 @@ const cn = {
     status: {
       offline: "离线",
       unknown: "未知",
+    },
+    fallback: {
+      newTask: "新任务",
     },
     model: {
       basic: "基础模型",
@@ -1295,6 +1303,9 @@ const cn = {
         unbound: "未绑定",
         description: "订阅任务通知，避免任务自动终止后丢失工作文件。",
       },
+      notifyCenter: {
+        description: "站内通知中心（铃铛 + App 推送），订阅了此渠道的事件才会进入通知中心",
+      },
       dialog: {
         addTitle: "添加接收端",
         editTitle: "编辑接收端",
@@ -1901,6 +1912,7 @@ const cn = {
       title: "全平台客户端",
       description: "Web、桌面端和移动端统一接入同一套 AI 研发能力。需要切换设备时，不用重新适配工作流。",
       action: "下载",
+      fallback: "国内下载慢？点这里走 GitHub 备用源",
       clients: {
         windows: "Windows 客户端",
         macos: "macOS 客户端",
@@ -2502,7 +2514,7 @@ const cn = {
       projects: "项目",
       tasks: "任务",
       conversations: "对话",
-      members: "成员与权限",
+      members: "用户",
       skills: "Skills",
       mcp: "MCP",
       settings: "设置",
@@ -3227,7 +3239,6 @@ const cn = {
       update_custom_provider: "修改渠道",
       delete_provider: "删除渠道",
       toggle_provider: "启用/停用渠道",
-      update_clear_conversation: "更新渠道会话清理",
       update_limit_policy: "更新限流策略",
       replace_provider_models: "替换渠道模型",
       upsert_provider_model: "新增/更新渠道模型",
@@ -3322,7 +3333,6 @@ const cn = {
       description: "团队成员创建任务后，这里会显示任务状态和活动时间。",
     },
     fallback: {
-      unnamedTask: "未命名任务",
       unlinkedProject: "未关联项目",
     },
     createdAt: "创建于 {{time}}",
@@ -3391,9 +3401,27 @@ const cn = {
       fetchEditorsFailed: "获取编辑器列表失败",
     },
   },
+  loginMethods: {
+    title: "登录方式",
+    add: "新增登录方式",
+    edit: "编辑登录方式",
+    created: "登录方式已创建",
+    deleted: "登录方式已删除",
+    deleteFailed: "删除失败",
+    empty: "暂无登录方式，点击「新增登录方式」添加。",
+    builtin: "内置",
+    alwaysAvailable: "始终可用",
+    loading: "加载中…",
+    type: "类型",
+    types: {
+      oidc: "OIDC",
+      oauth_github: "GitHub",
+      oauth_google: "Google",
+      password: "账号密码",
+    },
+  },
   managerOidc: {
-    title: "企业登录",
-    actions: {
+    title: "企业登录",    actions: {
       configure: "配置",
       save: "保存",
       saving: "保存中...",
@@ -3420,17 +3448,27 @@ const cn = {
       title: "企业登录配置",
       description: "配置团队成员使用企业 OIDC 身份源登录。",
     },
+    sections: {
+      identity: "身份源",
+      access: "成员准入",
+      endpoints: "对接信息",
+    },
     fields: {
       enabled: "启用企业登录",
+      enabledHint: "开启后登录页显示企业登录入口，关闭则仅允许账号密码登录。",
       autoCreateMember: "允许自动创建成员",
+      autoCreateMemberHint: "首次企业登录时自动创建平台账号并加入本团队；关闭时未绑定的身份将被拒绝登录。",
       passwordLogin: "允许账号密码登录",
+      passwordLoginHint: "关闭后已绑定的成员只能用企业登录，不能用密码登录。",
       displayName: "登录按钮名称",
       clientSecret: "Client Secret",
       emailDomain: "邮箱域名限制",
       teamLoginUrl: "团队登录链接",
+      endpointsHint: "以下两项需在身份源后台填入，复制后配置到对方系统。",
     },
     placeholders: {
       keepSecret: "留空表示不修改",
+      displayName: "如：企业账号",
     },
     toast: {
       copied: "已复制",
@@ -3481,6 +3519,9 @@ const cn = {
     },
     fallback: {
       unnamed: "未命名",
+    },
+    notifyCenter: {
+      description: "站内通知中心（铃铛 + App 推送），订阅了此渠道的事件才会进入通知中心",
     },
     namePlaceholder: "如：{{receiver}}-1",
     secretPlaceholder: "用于签名验证，钉钉/飞书/企业微信机器人可选填",
@@ -3755,7 +3796,6 @@ const cn = {
       title: "并发任务数已达上限",
       description: "当前并发已达上限，请终止以下任务后再试。",
       empty: "暂无运行中的任务",
-      unnamedTask: "未命名任务",
       stop: "终止",
     },
     voice: {
@@ -4073,6 +4113,13 @@ const cn = {
       continueTask: "继续执行刚才的任务",
       repairing: "正在修复",
       repair: "尝试修复",
+      // 手动重试：把失败那一轮的原文重新发一次。与「尝试修复」不同——不重载
+      // 运行时、也不改写成新 prompt，因为多数失败（429 无可用账号、上游瞬时
+      // 错误）重发原文即可，重写 prompt 会丢掉用户真正想说的话。
+      retryTip: "重新发送刚才这条消息",
+      retry: "重试",
+      retrying: "正在重试",
+      retryFailed: "重试失败",
     },
     askUser: {
       queued: "等待重连后发送",

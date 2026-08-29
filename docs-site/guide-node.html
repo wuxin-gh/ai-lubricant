@@ -14,11 +14,14 @@
   <div class="nav-group">产品</div><nav>
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -63,7 +66,7 @@ curl http://127.0.0.1:8003/health</code></pre>
 <li><code>node_control_token</code>：数据服务调用控制服务内部 API 的共享 Bearer token。</li>
 <li><code>node_server_master_key</code>：加密所有节点 TOTP secret；丢失或更换会使既有凭据不可解密。</li>
 </ul>
-<div class="danger"><strong>env.ini 必须可写且持久化</strong>控制服务在缺少 token/主密钥时会自动生成并写回 env.ini；写入失败会拒绝启动。容器场景必须挂载持久化文件或 Secret，不能只烘焙进一次性镜像。</div>
+<div class="danger"><strong>.env 必须可写且持久化</strong>控制服务在缺少 token/主密钥时会自动生成并写回 .env；写入失败会拒绝启动。容器场景必须挂载持久化文件或 Secret，不能只烘焙进一次性镜像。</div>
 
 <h2 id="onboard">4. Onboard 节点</h2>
 <h3>4.1 创建管理分组</h3>
@@ -149,7 +152,7 @@ curl http://127.0.0.1:8003/health</code></pre>
 <tr><td>在线但不参与调度</td><td>是否 approved、角色是否 execution、容量、能力标签</td><td>Approve 节点；释放会话/调整容量；检查 provider 能力。</td></tr>
 <tr><td>终端打开失败</td><td>节点在线、terminal 能力、shell/cwd、WebSocket 代理</td><td>先看节点状态，再看控制服务日志和前端 WS；验证反向代理支持 Upgrade。</td></tr>
 <tr><td>终端有窗口但无输出</td><td>PTY 是否创建、窗口是否 0×0、输出帧</td><td>当前实现会把 0×0 clamp 到 80×24；检查节点日志与 terminal output 帧。</td></tr>
-<tr><td>控制服务启动失败</td><td>env.ini 是否可写、主密钥/token 是否有效</td><td>修复持久化权限；从备份恢复原主密钥，不要随意生成新值。</td></tr>
+<tr><td>控制服务启动失败</td><td>.env 是否可写、主密钥/token 是否有效</td><td>修复持久化权限；从备份恢复原主密钥，不要随意生成新值。</td></tr>
 <tr><td>重连后命令混乱</td><td>是否同时运行两个控制 Registry</td><td>立即停掉旧控制面，只保留一个；检查节点连接到哪个公开地址。</td></tr>
 </tbody></table></div>
 

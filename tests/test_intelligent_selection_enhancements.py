@@ -77,7 +77,7 @@ async def test_model_group_records_candidate_collection_before_selection(monkeyp
     async def _select(cls, candidates, messages, session_id=None):
         return candidates[0]
 
-    async def _reserve(cls, candidate, messages, *, is_test=False):
+    async def _reserve(cls, candidate, messages, *, is_test=False, is_probe=False, token_estimate=0):
         from limits.rules import LimitDecision
         return (object(), "custom", object()), LimitDecision(True)
 
@@ -298,33 +298,159 @@ def test_quota_factor_token_mode_no_protection():
 
 # ── 三、session 亲和 + 反亲和 ────────────────────────────────────
 
-def test_session_anti_affinity_downweights():
-    """同一 session 在某账号连续失败 2 次，该账号 session_factor = 0.3**2。"""
-    client = _make_client()
-    sid = "sess-1"
-    ModelClientPool.record_session_failure(sid, "custom", "acct1")
-    ModelClientPool.record_session_failure(sid, "custom", "acct1")
-    factor = ModelClientPool._session_factor(sid, "custom", client)
-    assert factor == pytest.approx(0.3 ** 2)
+def _set_channel(provider: str, error_rate: float, requests: int = 20):
+    """给渠道种下近期成功率样本，供全局避险模式按成功率加权。"""
+    ModelClientPool._channel_scores[provider] = {
+        "provider": provider,
+        "recent_requests": requests,
+        "recent_failures": int(requests * error_rate),
+        "error_rate": error_rate,
+        "updated_at": time.time(),
+    }
 
 
-def test_session_anti_affinity_excludes_after_threshold():
-    """连续失败 >=4 次，session 直接排除该账号（factor=0）。"""
+def test_global_counter_neutral_below_trigger():
+    """全局失败 1 次（< 阈值 2）不避险，仍为中性 1.0。"""
     client = _make_client()
-    sid = "sess-1"
-    for _ in range(4):
-        ModelClientPool.record_session_failure(sid, "custom", "acct1")
-    factor = ModelClientPool._session_factor(sid, "custom", client)
-    assert factor == 0.0
+    _set_channel("custom", error_rate=0.5)
+    ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    assert ModelClientPool._session_anti_affinity_factor("sess-1", "custom", client) == 1.0
+
+
+def test_global_counter_shared_across_everything():
+    """单一全局计数器：不同 session、不同渠道、不同账号、无 session 的报错全累加到一起。"""
+    client = _make_client()
+    ModelClientPool.record_session_failure("sess-X", "custom", "acct1")
+    ModelClientPool.record_session_failure("sess-Y", "openai", "acct2")  # 另一渠道+另一账号+另一 session
+    bucket = ModelClientPool._session_failures[ModelClientPool._GLOBAL_FAILURE_BUCKET]
+    # 计数器只有一个 key，累计 2 次
+    assert list(bucket.keys()) == [ModelClientPool._GLOBAL_FAILURE_BUCKET]
+    assert bucket[ModelClientPool._GLOBAL_FAILURE_BUCKET]["count"] == 2
+
+
+def test_channel_and_account_failure_layers_count_once(monkeypatch):
+    """同一次上游报错依次经过渠道层+账号层时，全局计数只加 1；渠道层是唯一入口。"""
+    client = _make_client()
+    pool = SimpleNamespace(
+        channel=None,
+        clients=[client],
+        client_class=SimpleNamespace(__name__="CustomProvider"),
+    )
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"custom": pool})
+    monkeypatch.setattr(ModelClientPool, "_incr_daily_outcome", classmethod(lambda *a, **k: None))
+
+    ModelClientPool.record_channel_failure("custom", "acct1", "upstream 500")
+    ModelClientPool.record_account_failure("custom", "acct1", "upstream 500")
+
+    bucket = ModelClientPool._session_failures[ModelClientPool._GLOBAL_FAILURE_BUCKET]
+    assert bucket[ModelClientPool._GLOBAL_FAILURE_BUCKET]["count"] == 1
+
+
+def test_global_stress_prefers_high_success_channel():
+    """避险后：高成功率渠道分数高于低成功率渠道（把流量导向成功率高的）。"""
+    client = _make_client()
+    _set_channel("good", error_rate=0.0)   # 100% 成功
+    _set_channel("bad", error_rate=0.8)    # 20% 成功
+    for _ in range(2):
+        ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    good = ModelClientPool._session_anti_affinity_factor("sess-1", "good", client)
+    bad = ModelClientPool._session_anti_affinity_factor("sess-1", "bad", client)
+    assert good > bad
+    assert good == pytest.approx(1.0)          # 成功率 100% 不被压
+    assert bad == pytest.approx(ModelClientPool.GLOBAL_STRESS_FLOOR)  # 0.2**2=0.04，命中 0.05 地板
+
+
+def test_global_stress_changes_both_selection_scores():
+    """避险因子真正进入 intelligent / fast_intelligent 总分，不是只记录不生效。"""
+    client = _make_client()
+    _set_channel("good", error_rate=0.0)
+    _set_channel("bad", error_rate=0.8)
+    for _ in range(2):
+        ModelClientPool.record_session_failure("sess-X", "whatever", "acct1")
+
+    intelligent_good = ModelClientPool._intelligent_score("good", client, "m1")
+    intelligent_bad = ModelClientPool._intelligent_score("bad", client, "m1")
+    fast_good = ModelClientPool._fast_intelligent_score("good", client, "m1")
+    fast_bad = ModelClientPool._fast_intelligent_score("bad", client, "m1")
+
+    assert intelligent_good["global_stress_score"] > intelligent_bad["global_stress_score"]
+    assert intelligent_good["score"] > intelligent_bad["score"]
+    assert fast_good["global_stress_score"] > fast_bad["global_stress_score"]
+    assert fast_good["score"] > fast_bad["score"]
+
+
+def test_global_stress_deepens_with_more_failures():
+    """全局失败次数越多，避险越狠（低成功率渠道被压得更低）。"""
+    client = _make_client()
+    _set_channel("bad", error_rate=0.5)
+    for _ in range(2):
+        ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    at2 = ModelClientPool._session_anti_affinity_factor("sess-1", "bad", client)
+    ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    at3 = ModelClientPool._session_anti_affinity_factor("sess-1", "bad", client)
+    assert at3 < at2
+
+
+def test_global_stress_floor_not_starved():
+    """极低成功率渠道被压到地板但不为 0（不完全饿死）。"""
+    client = _make_client()
+    _set_channel("terrible", error_rate=1.0)  # 0% 成功
+    for _ in range(2):
+        ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    factor = ModelClientPool._session_anti_affinity_factor("sess-1", "terrible", client)
+    assert factor == pytest.approx(ModelClientPool.GLOBAL_STRESS_FLOOR)
+    assert factor > 0
+
+
+def test_global_stress_no_channel_data_uses_neutral_baseline():
+    """无样本渠道不按 100% 成功算，用中性基线（避免冷渠道凭零错误碾压）。"""
+    client = _make_client()
+    _set_channel("proven", error_rate=0.0)
+    for _ in range(2):
+        ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    cold = ModelClientPool._session_anti_affinity_factor("sess-1", "never-used", client)
+    proven = ModelClientPool._session_anti_affinity_factor("sess-1", "proven", client)
+    assert cold == pytest.approx(ModelClientPool.GLOBAL_STRESS_NO_DATA_SUCCESS ** 2)
+    assert cold < proven
+
+
+def test_any_success_clears_global_counter():
+    """任一请求成功（任意渠道/账号/session）清零全局计数，避险解除。"""
+    client = _make_client()
+    _set_channel("bad", error_rate=0.8)
+    for _ in range(3):
+        ModelClientPool.record_session_failure("sess-X", "custom", "acct1")
+    assert ModelClientPool._session_anti_affinity_factor("sess-X", "bad", client) < 1.0
+    # 另一个 session、另一个渠道的成功也清零
+    ModelClientPool.record_session_success("sess-Y", "openai", "acct9", "m1")
+    assert ModelClientPool._session_anti_affinity_factor("sess-X", "bad", client) == 1.0
+
+
+def test_global_counter_expires_after_ttl():
+    """全局计数超过 TTL 后失效，恢复中性。"""
+    client = _make_client()
+    _set_channel("bad", error_rate=0.8)
+    for _ in range(3):
+        ModelClientPool.record_session_failure("sess-1", "custom", "acct1")
+    bucket = ModelClientPool._session_failures[ModelClientPool._GLOBAL_FAILURE_BUCKET]
+    bucket[ModelClientPool._GLOBAL_FAILURE_BUCKET]["last_ts"] = time.time() - ModelClientPool.SESSION_FAILURE_TTL - 1
+    assert ModelClientPool._session_anti_affinity_factor("sess-1", "bad", client) == 1.0
 
 
 def test_session_affinity_upweights():
-    """session 上次成功在此账号，权重 ×1.3。"""
+    """session 上次成功在此账号，权重 ×1.3（亲和仍按 session 隔离，未改）。"""
     client = _make_client()
     sid = "sess-1"
     ModelClientPool.record_session_success(sid, "custom", "acct1", "m1")
     factor = ModelClientPool._session_factor(sid, "custom", client)
     assert factor == pytest.approx(1.3)
+
+
+def test_session_affinity_isolated_between_sessions():
+    """亲和仍按 session 隔离：sess-1 的成功不给 sess-2 升权。"""
+    client = _make_client()
+    ModelClientPool.record_session_success("sess-1", "custom", "acct1", "m1")
+    assert ModelClientPool._session_affinity_factor("sess-2", "custom", client) == 1.0
 
 
 def test_session_affinity_expires():
@@ -338,42 +464,36 @@ def test_session_affinity_expires():
     assert factor == 1.0
 
 
-def test_session_isolation_between_sessions():
-    """session X 在账号 A 失败，不影响 session Y 选 A。"""
-    client = _make_client()
-    for _ in range(3):
-        ModelClientPool.record_session_failure("sess-X", "custom", "acct1")
-    factor_y = ModelClientPool._session_factor("sess-Y", "custom", client)
-    assert factor_y == 1.0
-
-
-def test_session_success_clears_failures():
-    """成功记录亲和时，清除该 session 对该账号的失败记录。"""
-    client = _make_client()
-    sid = "sess-1"
-    ModelClientPool.record_session_failure(sid, "custom", "acct1")
-    ModelClientPool.record_session_success(sid, "custom", "acct1", "m1")
-    assert "custom:acct1" not in ModelClientPool._session_failures.get(sid, {})
-
-
 def test_no_session_returns_neutral():
-    """无 session_id 时 session_factor 恒为 1.0。"""
+    """无 session_id 且无全局失败记录时 session_factor 恒为 1.0。"""
     client = _make_client()
     assert ModelClientPool._session_factor(None, "custom", client) == 1.0
 
 
+def test_failure_counts_without_session_header():
+    """无 session 头的请求也计入全局计数（不再早退跳过）。"""
+    client = _make_client()
+    _set_channel("bad", error_rate=0.8)
+    for _ in range(2):
+        ModelClientPool.record_session_failure(None, "custom", "acct1")
+    assert ModelClientPool._session_anti_affinity_factor(None, "bad", client) < 1.0
+    ModelClientPool.record_session_success(None, "custom", "acct1", "m1")
+    assert ModelClientPool._session_anti_affinity_factor(None, "bad", client) == 1.0
+
+
 def test_cleanup_session_state_removes_expired():
-    """cleanup_session_state 清理过期亲和与反亲和记录。"""
+    """cleanup_session_state 清理过期亲和与过期全局失败计数。"""
     sid = "sess-1"
     ModelClientPool.record_session_success(sid, "custom", "acct1", "m1")
     ModelClientPool._session_affinity[sid]["last_success_ts"] = time.time() - ModelClientPool.SESSION_AFFINITY_TTL - 1
     ModelClientPool.record_session_failure(sid, "custom", "acct2")
-    ModelClientPool._session_failures[sid]["custom:acct2"]["last_ts"] = time.time() - ModelClientPool.SESSION_FAILURE_TTL - 1
+    bucket = ModelClientPool._session_failures[ModelClientPool._GLOBAL_FAILURE_BUCKET]
+    bucket[ModelClientPool._GLOBAL_FAILURE_BUCKET]["last_ts"] = time.time() - ModelClientPool.SESSION_FAILURE_TTL - 1
 
     ModelClientPool.cleanup_session_state()
 
     assert sid not in ModelClientPool._session_affinity
-    assert sid not in ModelClientPool._session_failures
+    assert ModelClientPool._GLOBAL_FAILURE_BUCKET not in ModelClientPool._session_failures
 
 
 # ── 四、窗口式短冷却（1-2 次失败即降权，间歇失败也触发） ───────────

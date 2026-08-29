@@ -157,3 +157,15 @@ export function installNodeEditor(nodeId: string, editor: string): Promise<unkno
 export function installNodeTool(nodeId: string, tool: string): Promise<unknown> {
   return reviewFetch(`/api/v1/teams/nodes/${encodeURIComponent(nodeId)}/tools/${encodeURIComponent(tool)}/install`, { method: "POST" })
 }
+
+/** 节点上一个命名共享环境（用户侧只读视图，归属该节点）。 */
+export interface MyNodeEnvironment {
+  env_id: string
+  name: string
+}
+
+/** 列出某节点上已命名的共享环境，供任务表单在 shared 档选择。 */
+export function listMyNodeEnvironments(nodeId: string): Promise<MyNodeEnvironment[]> {
+  return reviewFetch<{ environments: MyNodeEnvironment[] }>(`/api/v1/teams/nodes/${encodeURIComponent(nodeId)}/environments`)
+    .then((res) => res.environments ?? [])
+}

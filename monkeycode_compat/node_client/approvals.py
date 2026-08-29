@@ -23,10 +23,46 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 
-# How long a confirmation stays actionable before auto-deny. Generous enough for
-# an admin to context-switch, short enough that a forgotten prompt does not pin
-# the agent turn (and the node) indefinitely.
-CONFIRMATION_TIMEOUT_SECONDS = 5 * 60
+# How long a confirmation stays actionable before the turn is aborted. Long
+# enough for an operator to context-switch (they may be away from the screen for
+# a while); the per-Agent ``approval_timeout_seconds`` config overrides it, and a
+# value of 0 there means "never expire". Kept short of literally-infinite because
+# a pending approval pins an asyncio task + an SSE connection + the bound node
+# PTY, and the in-memory registry is lost on restart anyway.
+CONFIRMATION_TIMEOUT_SECONDS = 24 * 60 * 60
+
+
+class ApprovalTimeout(Exception):
+    """Raised into the agent turn when a confirmation is not answered in time.
+
+    Unlike an auto-deny (which flows back to the model as a normal tool result
+    and lets the loop keep going), this propagates up to the runner so the turn
+    ends and waits for the human — the model is not called again on a timeout.
+    """
+
+    def __init__(self, confirmation_id: str, tool_name: str) -> None:
+        self.confirmation_id = confirmation_id
+        self.tool_name = tool_name
+        super().__init__(f"审批超时未处理，已中止本轮（{tool_name}）")
+
+
+class ApprovalDenied(Exception):
+    """Raised into the agent turn when the admin explicitly denies a confirmation.
+
+    Symmetric with :class:`ApprovalTimeout`: an explicit "拒绝" must not flow back
+    to the model as a normal ``{"status": "denied"}`` tool result — that lets the
+    loop keep calling the model on a turn the human already cancelled. Propagates
+    up to the runner so the turn ends cleanly.
+
+    Only a genuine user rejection raises this. The other "deny" outcomes (no UI
+    configured, no coordinator, single-command fallback, tamper-detection) still
+    return a ``denied`` tool result, because they are not a human saying no.
+    """
+
+    def __init__(self, confirmation_id: str, tool_name: str) -> None:
+        self.confirmation_id = confirmation_id
+        self.tool_name = tool_name
+        super().__init__(f"用户已拒绝执行，已中止本轮（{tool_name}）")
 
 
 @dataclass
@@ -43,11 +79,17 @@ class PendingAction:
     expires_at: float
     future: asyncio.Future = field(repr=False)
     resolved: Optional[str] = None  # "allow" | "deny" | "timeout" | "interrupted"
+    # Optional metadata for non-shell tools (for example code_run language,
+    # timeout and Skill provenance). The approval hash still covers ``command``.
+    metadata: dict = field(default_factory=dict)
     # For a multi-command turn the whole set is approved or denied together, so
     # one action fronts several commands. Single commands keep this at length 1.
     commands: list[str] = field(default_factory=list)
 
     def is_expired(self, now: float | None = None) -> bool:
+        # expires_at==0 是「不过期」哨兵（见 ApprovalRegistry.create）。
+        if not self.expires_at:
+            return False
         return (now or time.time()) >= self.expires_at
 
     def to_dict(self) -> dict:
@@ -64,6 +106,7 @@ class PendingAction:
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "resolved": self.resolved,
+            "metadata": self.metadata,
         }
 
 
@@ -89,6 +132,7 @@ class ApprovalRegistry:
         shell_flavor: str = "unknown",
         timeout_seconds: int = CONFIRMATION_TIMEOUT_SECONDS,
         commands: list[str] | None = None,
+        metadata: dict | None = None,
     ) -> PendingAction:
         confirmation_id = uuid.uuid4().hex
         now = time.time()
@@ -96,6 +140,11 @@ class ApprovalRegistry:
         future: asyncio.Future = loop.create_future()
         batch = [str(item).strip() for item in (commands or [command]) if str(item).strip()]
         canonical = "\n".join(batch) if batch else command
+        # 只有恰好 timeout_seconds==0 表示「不过期」：落成 expires_at=0 哨兵，
+        # is_expired / reap_expired 都把它当永不过期，to_dict 原样发 0，前端归一层
+        # 同样用 0 表示不过期。负数不是哨兵，仍是「已经过期」的正常时刻——调用方
+        # （含测试）靠它构造一条立即到期的审批。
+        expires_at = 0.0 if timeout_seconds == 0 else now + timeout_seconds
         action = PendingAction(
             confirmation_id=confirmation_id,
             conversation_id=conversation_id,
@@ -106,8 +155,9 @@ class ApprovalRegistry:
             requester=requester,
             shell_flavor=shell_flavor,
             created_at=now,
-            expires_at=now + timeout_seconds,
+            expires_at=expires_at,
             future=future,
+            metadata=dict(metadata or {}),
             commands=batch or [command],
         )
         self._pending[confirmation_id] = action
@@ -138,7 +188,8 @@ class ApprovalRegistry:
         """Auto-deny every action past its expiry. Called lazily by list/get so a
         timed-out confirmation does not linger as "pending" on a reconnect."""
         now = time.time()
-        expired = [a for a in self._pending.values() if a.expires_at <= now and a.resolved is None]
+        # is_expired 而不是裸比 expires_at：0 是「不过期」哨兵，裸比会当场把它 reap 掉。
+        expired = [a for a in self._pending.values() if a.resolved is None and a.is_expired(now)]
         for action in expired:
             action.resolved = "timeout"
             if not action.future.done():
@@ -182,6 +233,7 @@ async def emit_confirmation_required(
         "command_hash": action.command_hash,
         "message": message,
         "expires_at": action.expires_at,
+        "metadata": action.metadata,
     }
     try:
         await emit(event)

@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input"
 import { ChannelIcon, channelIconKey } from "./ChannelIcon"
 
 function channelType(item: ChannelCatalogEntry): string {
-  if (item.id === "custom") return "自定义"
+  if (item.id === "custom") return "通用"
   if (item.builtin_type) return "内置"
   return "其他"
 }
@@ -35,6 +35,9 @@ export function ChannelCatalogSelector({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [stale, setStale] = useState(false)
+  // 是否已经拉过一次（无论成功失败）。避免每次返回选择都重复请求；
+  // 失败也算加载过，要更新数据请点「刷新」按钮。
+  const [loaded, setLoaded] = useState(false)
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true)
@@ -47,19 +50,29 @@ export function ChannelCatalogSelector({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "渠道列表加载失败")
     } finally {
+      setLoaded(true)
       setLoading(false)
     }
   }, [])
 
+  // 打开时仅在首次（未加载过）才拉，避免每次返回选择都重复请求。
   useEffect(() => {
-    if (open) void load(false)
-  }, [load, open])
+    if (open && !loaded) void load(false)
+  }, [load, open, loaded])
 
+  // 自定义渠道恒排第一，其余按目录返回顺序（系统内置在前、远端项目随后）。
+  // 索引仅前端展示用，不写进 manifest、不落库。
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    if (!needle) return items
-    return items.filter((item) => [item.name, item.description, item.category, ...(item.tags || [])]
-      .some((value) => String(value || "").toLowerCase().includes(needle)))
+    const matched = needle
+      ? items.filter((item) => [item.name, item.description, item.category, ...(item.tags || [])]
+          .some((value) => String(value || "").toLowerCase().includes(needle)))
+      : items
+    return [...matched].sort((a, b) => {
+      const ac = a.id === "custom" ? 0 : 1
+      const bc = b.id === "custom" ? 0 : 1
+      return ac - bc
+    })
   }, [items, query])
 
   return (

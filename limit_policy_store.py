@@ -12,30 +12,34 @@ from db import PostgresClient
 DEFAULT_COOLDOWN_POLICY = {"429": "60", "error": "60"}
 DEFAULT_FREEZE_POLICY = {
     "enabled": True,
+    "refresh_freeze_on_failure": True,
     "rules": [
         {
             "condition": "status_code",
             "key": "",
             "operator": "==",
             "value": "403",
-            "freeze_mode": "account_daily",
-            "freeze_seconds": 0,
+            "freeze_object": "account",
+            "freeze_period": "today",
+            "freeze_value": 0,
         },
         {
             "condition": "exception",
             "key": "",
             "operator": "",
             "value": "",
-            "freeze_mode": "fixed_duration",
-            "freeze_seconds": 60,
+            "freeze_object": "account",
+            "freeze_period": "seconds",
+            "freeze_value": 60,
         },
         {
             "condition": "status_code",
             "key": "",
             "operator": "==",
             "value": "429",
-            "freeze_mode": "fixed_duration",
-            "freeze_seconds": 60,
+            "freeze_object": "account",
+            "freeze_period": "seconds",
+            "freeze_value": 60,
         },
     ],
 }
@@ -44,8 +48,26 @@ DEFAULT_FREEZE_POLICY = {
 def default_freeze_policy() -> dict:
     return {
         "enabled": bool(DEFAULT_FREEZE_POLICY["enabled"]),
+        "refresh_freeze_on_failure": bool(DEFAULT_FREEZE_POLICY["refresh_freeze_on_failure"]),
         "rules": [dict(rule) for rule in DEFAULT_FREEZE_POLICY["rules"]],
     }
+
+
+def get_default_freeze_policy() -> dict:
+    """全局配置里的「新增渠道默认冻结策略」；缺失/非法回退硬编码默认。
+
+    只在创建渠道与管理端读写全局配置时调用；读的是 CONFIG_STORE 内存快照，
+    代价可忽略。永不抛错——新建渠道不能因为一份坏配置而失败。
+    """
+    try:
+        raw = (config.CONFIG_STORE.read_main() or {}).get("default_freeze_policy")
+    except Exception:
+        raw = None
+    if isinstance(raw, dict):
+        normalized = normalize_freeze_policy(raw)
+        if normalized.get("rules"):
+            return normalized
+    return default_freeze_policy()
 
 
 def _int_value(value, default: int = 0) -> int:
@@ -146,32 +168,51 @@ FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type", "
 #   in       "包括"：value 为逗号分隔的多值列表，actual 命中其中任意一个即为真（默认运算符，状态码可填 501,502 等）
 #   contains "包含"：actual 字符串包含 expected 子串（用于 error.message 文本匹配）
 FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists", "contains")
-# 冻结方式：
-#   no_freeze             不冻结（命中规则后跳过冻结）
-#   account_daily          账号当天不可用（到当天结束）
-#   account_model_daily    账号对应模型当天不可用（到当天结束）
-#   account_permanent      账号永久不可用（需人工解冻）
-#   fixed_duration         账号冻结固定时长（freeze_seconds 秒）
-#   account_model_fixed    账号对应模型固定时长冻结（freeze_seconds 秒）
-#   account_model_weekly   账号对应模型本周内不可用（到本周日结束）
-#   account_model_monthly  账号对应模型本月内不可用（到本月结束）
-#   channel_fixed          渠道固定时长：冻结渠道内所有账号（freeze_seconds 秒）
-#   channel_model_fixed    渠道-模型固定时长：冻结渠道内所有账号对应模型（不冻结账号本身，freeze_seconds 秒）
-FREEZE_MODES = (
-    "no_freeze",
-    "account_daily",
-    "account_model_daily",
-    "account_permanent",
-    "fixed_duration",
-    "account_model_fixed",
-    "account_model_weekly",
-    "account_model_monthly",
-    "channel_fixed",
-    "channel_model_fixed",
-)
 
-# 永久冻结用一个很大的 TTL 表示（约 10 年），渠道侧只看 key 是否存在/TTL。
+# ── 冻结模型：对象 × 周期 二维正交 ──
+# 冻结对象（freeze_object）：冻结的作用范围
+#   account        账号：冻结命中的单个账号
+#   account_model  账号模型：冻结命中账号的对应模型（不冻结账号本身的其他模型）
+#   channel        渠道：冻结本渠道所有账号
+#   channel_model  渠道模型：冻结本渠道所有账号的该模型（不冻结账号本身）
+# 冻结周期（freeze_period）：冻结多久
+#   none      不冻结：命中规则后跳过冻结（兼容旧 no_freeze 语义）
+#   disabled  禁用：账号 switch 关闭 / 渠道 enabled 关闭（仅 account/channel，不进入定时检测）
+#   permanent 永久冻结：置账号 is_frozen=True（仅 account，可被定时检测成功解冻）
+#   seconds   秒：冻结 freeze_value 秒
+#   minutes   分钟：冻结 freeze_value 分钟
+#   hours     小时：冻结 freeze_value 小时
+#   days      天：冻结 freeze_value 天
+#   today     今天：冻结到当天结束（含自然边界缓冲）
+#   week      本周：冻结到本周日结束（含自然边界缓冲）
+#   month     本月：冻结到本月最后一天结束（含自然边界缓冲）
+# freeze_value：分钟/小时/天/秒 周期填正整数数值；其余周期填 0（忽略）
+# enabled：单条规则开关（缺省视为开）。关掉的规则原样保留配置，只是匹配时整条跳过，
+# 便于临时停用某条规则而不必删掉再重建。与策略级 enabled 是两层：策略关＝全部不生效。
+FREEZE_OBJECTS = ("account", "account_model", "channel", "channel_model")
+FREEZE_PERIODS = ("none", "disabled", "permanent", "seconds", "minutes", "hours", "days", "today", "week", "month")
+# 需要 freeze_value 的周期
+FREEZE_PERIODS_WITH_VALUE = ("seconds", "minutes", "hours", "days")
+# disabled（禁用）仅对账号/渠道对象有效：账号 switch off / 渠道停用，非冻结，不被探测解冻。
+FREEZE_OBJECTS_SUPPORT_DISABLED = ("account", "channel")
+# permanent（永久冻结）仅对账号有效：置 is_frozen=True，是冻结，可被定时检测成功解冻。
+# 渠道没有永久冻结（渠道级停摆走 disabled）。
+FREEZE_OBJECTS_SUPPORT_PERMANENT = ("account",)
+
+# 自然边界周期：到当天/本周日/月末结束的冻结，在接近边界时触发会很快解冻，
+# 解冻后又立刻被请求、再次触发、又只冻到边界结束，反复横跳。
+# 给这类冻结额外加一段缓冲，跨过自然边界再多冻一会儿。
+FREEZE_PERIODS_NATURAL_BOUNDARY = ("today", "week", "month")
+
+# 旧版永久冻结曾用约 10 年 TTL 模拟（已废弃：永久冻结改走 is_frozen 状态位）。
+# 保留常量仅供读取侧兼容旧数据，新代码不应再用。
 PERMANENT_FREEZE_SECONDS = 10 * 365 * 24 * 3600
+
+# 自然边界冻结（daily/weekly/monthly）到当天/本周日/月末 23:59:59 结束的，
+# 在接近边界时触发会很快解冻（如 23:58 触发 daily 只剩 2 分钟），
+# 解冻后又立刻被请求、再次触发、又只冻到边界结束，反复横跳。
+# 给这类冻结额外加一段缓冲，跨过自然边界再多冻一会儿。
+NATURAL_BOUNDARY_FREEZE_BUFFER_SECONDS = 30 * 60
 
 
 def _to_number(value):
@@ -263,9 +304,6 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
     condition = str(rule.get("condition") or "").strip().lower()
     if condition not in FREEZE_CONDITION_TYPES:
         return None
-    freeze_mode = str(rule.get("freeze_mode") or "").strip().lower()
-    if freeze_mode not in FREEZE_MODES:
-        return None
 
     key = str(rule.get("key") or "").strip()
     # status_code / error_type 条件不需要 key（默认比较状态码/错误码本身）；
@@ -300,26 +338,48 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
     else:
         value = ""
 
-    freeze_seconds = _int_value(rule.get("freeze_seconds"), 0)
-    if freeze_mode == "no_freeze":
-        freeze_seconds = 0
-    if freeze_mode in ("fixed_duration", "account_model_fixed", "channel_fixed", "channel_model_fixed") and freeze_seconds <= 0:
+    # ── 冻结对象/周期/数值（新二维模型）──
+    freeze_object = str(rule.get("freeze_object") or "").strip().lower()
+    freeze_period = str(rule.get("freeze_period") or "").strip().lower()
+    freeze_value = _int_value(rule.get("freeze_value"), 0)
+
+    if freeze_object not in FREEZE_OBJECTS:
         return None
-    if freeze_seconds < 0:
-        freeze_seconds = 0
+    if freeze_period not in FREEZE_PERIODS:
+        return None
+    # disabled 仅对账号/渠道有效；模型类对象不支持禁用
+    if freeze_period == "disabled" and freeze_object not in FREEZE_OBJECTS_SUPPORT_DISABLED:
+        return None
+    # permanent（永久冻结）仅对账号有效；渠道没有永久冻结
+    if freeze_period == "permanent" and freeze_object not in FREEZE_OBJECTS_SUPPORT_PERMANENT:
+        return None
+    # 需要数值的周期必须填正整数
+    if freeze_period in FREEZE_PERIODS_WITH_VALUE and freeze_value <= 0:
+        return None
+    # none / disabled / today / week / month 周期不消费数值，统一归零
+    if freeze_period not in FREEZE_PERIODS_WITH_VALUE:
+        freeze_value = 0
 
     return {
         "condition": condition,
         "key": key,
         "operator": operator,
         "value": value,
-        "freeze_mode": freeze_mode,
-        "freeze_seconds": freeze_seconds,
+        "freeze_object": freeze_object,
+        "freeze_period": freeze_period,
+        "freeze_value": freeze_value,
+        # 缺省为开：历史规则没有这个字段，不能因为补字段就把它们悄悄停掉。
+        "enabled": rule.get("enabled", True) is not False,
     }
 
 
 def normalize_freeze_policy(policy: dict | None) -> dict:
-    """规范化冻结策略；丢弃非法规则。"""
+    """规范化冻结策略；丢弃非法规则。
+
+    refresh_freeze_on_failure 是渠道级开关（默认开）：失败命中冻结规则时，已冻结对象是否按本次规则
+    重新设置 TTL；关时已冻结对象保留现有到期时间，未冻结对象仍正常冻结。所有请求模式共用，
+    不由定时检测或测试链路单独透传。随 freeze_policy 一起存取。
+    """
     raw = policy if isinstance(policy, dict) else {}
     rules_in = raw.get("rules")
     rules_out: list[dict] = []
@@ -328,7 +388,11 @@ def normalize_freeze_policy(policy: dict | None) -> dict:
             normalized = normalize_freeze_rule(rule)
             if normalized is not None:
                 rules_out.append(normalized)
-    return {"enabled": bool(raw.get("enabled", False)), "rules": rules_out}
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "refresh_freeze_on_failure": bool(raw.get("refresh_freeze_on_failure", True)),
+        "rules": rules_out,
+    }
 
 
 def validate_freeze_policy(policy: dict | None) -> dict:
@@ -346,9 +410,6 @@ def validate_freeze_policy(policy: dict | None) -> dict:
         condition = str(rule.get("condition") or "").strip().lower()
         if condition not in FREEZE_CONDITION_TYPES:
             raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception/error_type）")
-        freeze_mode = str(rule.get("freeze_mode") or "").strip().lower()
-        if freeze_mode not in FREEZE_MODES:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_mode 非法")
         if condition == "exception":
             pass
         else:
@@ -361,41 +422,67 @@ def validate_freeze_policy(policy: dict | None) -> dict:
                 raise ValueError(f"第 {idx + 1} 条冻结规则缺少 value")
             if operator == "in" and not [p for p in str(rule.get("value") or "").split(",") if p.strip()]:
                 raise ValueError(f"第 {idx + 1} 条冻结规则「包括」运算至少需要一个匹配值")
-        if freeze_mode in ("fixed_duration", "account_model_fixed", "channel_fixed", "channel_model_fixed") and _int_value(rule.get("freeze_seconds"), 0) <= 0:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 {freeze_mode} 必须填写正整数 freeze_seconds")
+
+        freeze_object = str(rule.get("freeze_object") or "").strip().lower()
+        freeze_period = str(rule.get("freeze_period") or "").strip().lower()
+        freeze_value = _int_value(rule.get("freeze_value"), 0)
+        if freeze_object not in FREEZE_OBJECTS:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_object 非法（只能是 account/account_model/channel/channel_model）")
+        if freeze_period not in FREEZE_PERIODS:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_period 非法")
+        if freeze_period == "disabled" and freeze_object not in FREEZE_OBJECTS_SUPPORT_DISABLED:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 禁用仅对账号/渠道有效，模型类对象不支持禁用")
+        if freeze_period == "permanent" and freeze_object not in FREEZE_OBJECTS_SUPPORT_PERMANENT:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 永久冻结仅对账号有效")
+        if freeze_period in FREEZE_PERIODS_WITH_VALUE and freeze_value <= 0:
+            raise ValueError(f"第 {idx + 1} 条冻结规则 {freeze_period} 必须填写正整数 freeze_value")
     return normalize_freeze_policy(policy)
 
 
-def freeze_mode_to_action(freeze_mode: str, freeze_seconds: int = 0) -> dict:
-    """把冻结方式翻译为冷却动作。
+def _period_to_seconds(freeze_period: str, freeze_value: int = 0) -> int:
+    """把冻结周期翻译为冷却秒数。仅处理数值/自然边界周期；none/disabled 由调用方单独判定。"""
+    period = str(freeze_period or "").strip().lower()
+    if period == "seconds":
+        return max(1, int(freeze_value or 0))
+    if period == "minutes":
+        return max(1, int(freeze_value or 0) * 60)
+    if period == "hours":
+        return max(1, int(freeze_value or 0) * 3600)
+    if period == "days":
+        return max(1, int(freeze_value or 0) * 86400)
+    if period == "today":
+        return seconds_until_today_end() + NATURAL_BOUNDARY_FREEZE_BUFFER_SECONDS
+    if period == "week":
+        return seconds_until_week_end() + NATURAL_BOUNDARY_FREEZE_BUFFER_SECONDS
+    if period == "month":
+        return seconds_until_month_end() + NATURAL_BOUNDARY_FREEZE_BUFFER_SECONDS
+    return 0
+
+
+def freeze_rule_to_action(freeze_object: str, freeze_period: str, freeze_value: int = 0) -> dict:
+    """把新二维模型（对象+周期）翻译为冷却动作。
 
     返回:
       scope: "account" | "account_model" | "channel" | "channel_model"
-      seconds: 实际冷却秒数（永久用 PERMANENT_FREEZE_SECONDS）
-      permanent: 是否为人工解冻的永久冻结
+      seconds: 临时冻结的实际冷却秒数；禁用/永久冻结/不冻结均为 0（不走 TTL）
+      permanent: 是否为永久冻结（is_frozen 状态位，可被定时检测解冻）
+      disable: 是否为禁用（账号 switch off / 渠道 enabled off，非冻结，不被探测解冻）
+      freeze_mode: 供读取侧 reason 展示用的兼容字符串
     """
-    mode = str(freeze_mode or "").strip().lower()
-    if mode == "no_freeze":
-        return {"scope": "account", "seconds": 0, "permanent": False}
-    if mode == "account_daily":
-        return {"scope": "account", "seconds": seconds_until_today_end(), "permanent": False}
-    if mode == "account_model_daily":
-        return {"scope": "account_model", "seconds": seconds_until_today_end(), "permanent": False}
-    if mode == "account_permanent":
-        return {"scope": "account", "seconds": PERMANENT_FREEZE_SECONDS, "permanent": True}
-    if mode == "fixed_duration":
-        return {"scope": "account", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
-    if mode == "account_model_fixed":
-        return {"scope": "account_model", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
-    if mode == "account_model_weekly":
-        return {"scope": "account_model", "seconds": seconds_until_week_end(), "permanent": False}
-    if mode == "account_model_monthly":
-        return {"scope": "account_model", "seconds": seconds_until_month_end(), "permanent": False}
-    if mode == "channel_fixed":
-        return {"scope": "channel", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
-    if mode == "channel_model_fixed":
-        return {"scope": "channel_model", "seconds": max(1, int(freeze_seconds or 0)), "permanent": False}
-    return {"scope": "account", "seconds": 0, "permanent": False}
+    obj = str(freeze_object or "").strip().lower()
+    period = str(freeze_period or "").strip().lower()
+    scope = obj if obj in FREEZE_OBJECTS else "account"
+    if period == "none":
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": False, "freeze_mode": "no_freeze"}
+    if period == "disabled":
+        # 禁用：账号 switch off / 渠道 enabled off。是禁用不是冻结，不写 TTL、不写 is_frozen，
+        # 不被定时检测解冻（禁用账号永不进入检测候选）。需人工启用。
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": True, "freeze_mode": f"{obj}_disabled"}
+    if period == "permanent":
+        # 永久冻结：仅账号，置 is_frozen=True。是冻结，可被定时检测成功解冻。
+        return {"scope": "account", "seconds": 0, "permanent": True, "disable": False, "freeze_mode": "account_permanent"}
+    seconds = _period_to_seconds(period, freeze_value)
+    return {"scope": scope, "seconds": seconds, "permanent": False, "disable": False, "freeze_mode": f"{obj}_{period}"}
 
 
 def _resolve_body_field(body, key: str):
@@ -439,6 +526,7 @@ def match_freeze_rules(
         "scope": "account" | "account_model",
         "seconds": int,
         "permanent": bool,
+        "disable": bool,
         "freeze_mode": str,
       }
     """
@@ -456,6 +544,9 @@ def match_freeze_rules(
             header_map[str(hk or "").strip().lower()] = hv
 
     for rule in rules:
+        # 单条规则关掉时整条跳过，后面的规则继续匹配（含 none 的终止语义也一并失效）。
+        if not rule.get("enabled", True):
+            continue
         condition = rule["condition"]
         operator = rule["operator"]
         if condition == "status_code":
@@ -475,24 +566,26 @@ def match_freeze_rules(
         else:  # exception
             if not exception:
                 continue
-            action = freeze_mode_to_action(rule["freeze_mode"], rule["freeze_seconds"])
+            action = freeze_rule_to_action(rule["freeze_object"], rule["freeze_period"], rule["freeze_value"])
             return {
                 "rule": rule,
                 "scope": action["scope"],
                 "seconds": action["seconds"],
                 "permanent": action["permanent"],
-                "freeze_mode": rule["freeze_mode"],
+                "disable": action["disable"],
+                "freeze_mode": action["freeze_mode"],
             }
             continue
         if not _compare(actual, operator, rule["value"]):
             continue
-        action = freeze_mode_to_action(rule["freeze_mode"], rule["freeze_seconds"])
+        action = freeze_rule_to_action(rule["freeze_object"], rule["freeze_period"], rule["freeze_value"])
         return {
             "rule": rule,
             "scope": action["scope"],
             "seconds": action["seconds"],
             "permanent": action["permanent"],
-            "freeze_mode": rule["freeze_mode"],
+            "disable": action["disable"],
+            "freeze_mode": action["freeze_mode"],
         }
     return None
 
@@ -519,27 +612,43 @@ def match_cooldown(status_code: int | None, policy: dict | None) -> dict:
     return {"seconds": seconds, "raw_seconds": raw_seconds, "source": source, "policy": normalized, "disable_account": disable_account}
 
 
-async def _legacy_effective_policy(provider_name: str) -> dict:
-    provider_config = (await config.Config.get_providers()).get(provider_name, {})
-    rate_limit = provider_config.get("rate_limit") or {}
+def policy_fields_from_rate_limit(rate_limit: dict | None) -> dict:
+    """从渠道 rate_limit 派生限流/冷却字段（与 _legacy_effective_policy 同口径）。
+
+    创建渠道种子 provider_limit_policies 行时复用，保证显式策略行不因屏蔽
+    _legacy_effective_policy 而把用户创建时填的限流静默清零。
+    """
+    rl = rate_limit if isinstance(rate_limit, dict) else {}
     cooldown_policy = {
-        "429": str(_int_value(rate_limit.get("cooldown_seconds"), 60)),
-        "error": str(_int_value(rate_limit.get("exception_cooldown_seconds"), 60)),
+        "429": str(_int_value(rl.get("cooldown_seconds"), 60)),
+        "error": str(_int_value(rl.get("exception_cooldown_seconds"), 60)),
     }
-    for code in rate_limit.get("status_codes") or []:
+    for code in rl.get("status_codes") or []:
         try:
-            cooldown_policy[str(int(code))] = str(_int_value(rate_limit.get("cooldown_seconds"), 60))
+            cooldown_policy[str(int(code))] = str(_int_value(rl.get("cooldown_seconds"), 60))
         except (TypeError, ValueError):
             continue
+    return {
+        "account_rpm": _int_value(rl.get("rpm_per_account", rl.get("requests_per_minute_per_account", 0)), 0),
+        "account_tpm": _int_value(rl.get("tpm_per_account"), 0),
+        "model_tpm": _int_value(rl.get("tpm_per_model"), 0),
+        "account_concurrent": _int_value(rl.get("concurrent_per_account"), 0),
+        "account_rph": 0,
+        "account_tph": 0,
+        "account_rpd": _int_value(rl.get("rpd_per_account"), 0),
+        "account_tpd": 0,
+        "cooldown_policy": normalize_cooldown_policy(cooldown_policy),
+    }
+
+
+async def _legacy_effective_policy(provider_name: str) -> dict:
+    provider_config = (await config.Config.get_providers()).get(provider_name, {})
+    derived = policy_fields_from_rate_limit(provider_config.get("rate_limit") or {})
     return {
         "provider_name": provider_name,
         "name": "default",
         "enabled": True,
-        "account_rpm": _int_value(rate_limit.get("rpm_per_account", rate_limit.get("requests_per_minute_per_account", 0)), 0),
-        "account_tpm": _int_value(rate_limit.get("tpm_per_account"), 0),
-        "model_tpm": _int_value(rate_limit.get("tpm_per_model"), 0),
-        "account_concurrent": _int_value(rate_limit.get("concurrent_per_account"), 0),
-        "cooldown_policy": normalize_cooldown_policy(cooldown_policy),
+        **derived,
         "freeze_policy": default_freeze_policy(),
         "extra": {},
     }
@@ -568,6 +677,10 @@ async def get_effective_provider_policy(provider_name: str, *, refresh: bool = F
             policy["account_tpm"] = 0
             policy["model_tpm"] = 0
             policy["account_concurrent"] = 0
+            policy["account_rph"] = 0
+            policy["account_tph"] = 0
+            policy["account_rpd"] = 0
+            policy["account_tpd"] = 0
     _policy_cache[provider_name] = (now, policy)
     return dict(policy)
 
@@ -584,6 +697,10 @@ def get_effective_provider_policy_sync(provider_name: str) -> dict:
         "account_tpm": 0,
         "model_tpm": 0,
         "account_concurrent": 0,
+        "account_rph": 0,
+        "account_tph": 0,
+        "account_rpd": 0,
+        "account_tpd": 0,
         "cooldown_policy": normalize_cooldown_policy(DEFAULT_COOLDOWN_POLICY),
         "freeze_policy": default_freeze_policy(),
         "extra": {},

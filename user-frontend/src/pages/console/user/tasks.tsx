@@ -15,18 +15,18 @@ import {
   type AgentConversation,
   type AgentInstance,
 } from "@/api/agentClient"
-import CanonicalCreateTaskDialog from "@/components/console/task/canonical-create-task-dialog"
+import { TaskInput } from "@/components/console/task/task-input"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import { Item, ItemContent, ItemDescription, ItemFooter, ItemHeader, ItemTitle } from "@/components/ui/item"
 import { Separator } from "@/components/ui/separator"
 import { Spinner } from "@/components/ui/spinner"
+import { getTaskDisplayName } from "@/utils/common"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Plus, X } from "lucide-react"
+import { X } from "lucide-react"
 
 const PAGE_SIZE = 24
 type HistoryTab = "task" | "chat" | "agent"
@@ -34,8 +34,18 @@ const VALID_TABS: HistoryTab[] = ["task", "chat", "agent"]
 
 type ConvToDelete = { kind: "chat" | "agent"; id: string; title: string }
 
-function taskStatusLabel(status: string): string {
-  return ({ pending: "等待中", processing: "运行中", finished: "已完成", error: "错误" } as Record<string, string>)[status] || status || "未知"
+function taskStatusLabel(task: UserTaskSummary): string {
+  if (task.workspace_state === "dispatch_failed") return "派发失败"
+  // 节点正在准备环境（建目录 / 拉代码 / 起运行环境）时，status 仍是 pending，
+  // 但「等待中」会让人以为排队没动静——实际正在干活，而且这段最耗时。
+  // 失败的那一步同样在这里点名，列表上就能看出是哪步崩的。
+  const stage = task.runtime_stage
+  if (stage?.ok === false) return `${stage.label || "准备"}失败`
+  if (stage?.preparing) return stage.label || "环境准备中"
+  // pending 覆盖了「还没派发」和「环境已就绪、等用户说第一句话」两种处境，
+  // 统一显示「等待中」的话，用户分不清该等还是该动手。有运行时句柄即已就绪。
+  if (task.status === "pending") return task.node_session_id ? "待输入" : "等待派发"
+  return ({ processing: "运行中", finished: "已完成", error: "错误" } as Record<string, string>)[task.status] || task.status || "未知"
 }
 
 export default function TasksPage() {
@@ -50,7 +60,6 @@ export default function TasksPage() {
     setSearchParams(params, { replace: true })
   }, [searchParams, setSearchParams])
 
-  const [createOpen, setCreateOpen] = useState(false)
   const [tasks, setTasks] = useState<UserTaskSummary[]>([])
   const [taskPage, setTaskPage] = useState(1)
   const [taskHasMore, setTaskHasMore] = useState(true)
@@ -123,18 +132,18 @@ export default function TasksPage() {
 
   return (
     <div className="flex flex-1 flex-col items-center">
-      <div className="flex w-full items-center justify-between pb-8 pt-24">
-        <h1 className="text-4xl">{t("consoleTasks.title")}</h1>
-        <Button onClick={() => setCreateOpen(true)}><Plus className="size-4" /> 创建开发任务</Button>
+      <h1 className="text-4xl pt-24 pb-10 text-center">{t("consoleTasks.title")}</h1>
+      {/* 内嵌输入框：对话 / Agent / 项目 三模式，直接在页面上发起任务，不用先开弹框。 */}
+      <div className="w-full max-w-[1040px] pb-6">
+        <TaskInput onTaskCreated={() => { taskLoadedRef.current = true; void fetchTasks(1, false) }} />
       </div>
-      <CanonicalCreateTaskDialog open={createOpen} onOpenChange={setCreateOpen} onCreated={() => { taskLoadedRef.current = true; void fetchTasks(1, false) }} />
       <Separator className="my-4" />
       <Tabs value={tab} onValueChange={setTab} className="w-full">
         <TabsList><TabsTrigger value="task">开发任务</TabsTrigger><TabsTrigger value="chat">聊天</TabsTrigger><TabsTrigger value="agent">Agent 聊天</TabsTrigger></TabsList>
         <TabsContent value="task" className="mt-4">
           <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(350px,1fr))] gap-4">
             {tasks.map((task) => <Item variant="outline" key={task.id} className="group cursor-pointer hover:border-primary/50" onClick={() => navigate(`/console/task/${task.id}`)}>
-              <ItemContent><ItemHeader className="items-start gap-2"><ItemTitle className="min-w-0 flex-1 truncate font-normal group-hover:text-primary">{task.status === "error" && <span className="mr-1.5 inline-block size-2 rounded-full bg-destructive" />}{task.title || task.content || "未命名任务"}</ItemTitle><Badge variant={task.status === "processing" ? "default" : "outline"}>{taskStatusLabel(task.status)}</Badge></ItemHeader><ItemDescription className="truncate">{task.provider} · {task.model_id || task.models?.[0] || "默认模型"}</ItemDescription></ItemContent>
+              <ItemContent><ItemHeader className="items-start gap-2"><ItemTitle className="min-w-0 flex-1 truncate font-normal group-hover:text-primary">{task.status === "error" && <span className="mr-1.5 inline-block size-2 rounded-full bg-destructive" />}{getTaskDisplayName(task)}</ItemTitle><Badge variant={task.status === "processing" ? "default" : task.workspace_state === "dispatch_failed" ? "destructive" : "outline"}>{taskStatusLabel(task)}</Badge></ItemHeader><ItemDescription className="truncate">{task.provider} · {task.model_id || task.models?.[0] || "默认模型"}</ItemDescription></ItemContent>
               <ItemFooter className="flex justify-between border-t pt-3 text-xs text-muted-foreground"><span>{task.node_id || "未绑定节点"}</span><span>{task.created_at ? dayjs(task.created_at).fromNow() : ""}</span></ItemFooter>
             </Item>)}
           </div>

@@ -31,6 +31,10 @@ class PluginLoadError(Exception):
 # SSE Gateway 每请求注入的 token，供插件 handler 读取。
 # 对 cdp-bridge，cdp_bridge_plugin 的 _wrap 会把它桥接到 cdp 的 current_token。
 current_request_token: ContextVar[str] = ContextVar("current_request_token", default="")
+# Optional logical holder/session for long-lived CDP tab leases. Empty holder
+# means a per-call lease; empty session falls back to the holder's selected tab.
+current_cdp_holder: ContextVar[str] = ContextVar("current_cdp_holder", default="")
+current_cdp_session_id: ContextVar[str] = ContextVar("current_cdp_session_id", default="")
 
 
 @dataclass

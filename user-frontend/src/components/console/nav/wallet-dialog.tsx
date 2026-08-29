@@ -18,6 +18,7 @@ import Icon from "@/components/common/Icon"
 import { cn } from "@/lib/utils"
 import { apiRequest } from "@/utils/requestUtils"
 import { captchaChallenge } from "@/utils/common"
+import { CommunityQrPlaceholder } from "@/components/community-qr-placeholder"
 import { CREDIT_RECHARGE_PACKAGES, formatRegionCurrency, getCreditRechargeAmount, getPricingRegion } from "@/utils/pricing"
 import { useCommonData } from "../data-provider"
 
@@ -29,9 +30,9 @@ const WALLET_NAV = [
 ] as const
 
 const COMMUNITY_GROUPS = [
-  { id: "wechat", src: "/wechat.png", iconName: "wecom" },
-  { id: "dingtalk", src: "/dingtalk.png", iconName: "dingtalk" },
-  { id: "feishu", src: "/feishu.png", iconName: "lark" },
+  { id: "wechat", iconName: "wecom" },
+  { id: "dingtalk", iconName: "dingtalk" },
+  { id: "feishu", iconName: "lark" },
 ] as const
 
 type WalletSectionId = (typeof WALLET_NAV)[number]["id"]
@@ -497,10 +498,9 @@ export default function WalletDialog() {
                 </HoverCardTrigger>
                 <HoverCardContent className="w-auto p-3" side="top" align="center">
                   <div className="flex items-center justify-center">
-                    <img
-                      src={group.src}
-                      alt={t(`walletDialog.community.groups.${group.id}.alt`)}
-                      className="h-40 w-40 rounded-lg object-contain"
+                    <CommunityQrPlaceholder
+                      label={t(`walletDialog.community.groups.${group.id}.alt`)}
+                      className="h-40 w-40"
                     />
                   </div>
                 </HoverCardContent>

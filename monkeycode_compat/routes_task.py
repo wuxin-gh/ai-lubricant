@@ -15,11 +15,12 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from .deps import audit_user_action, get_current_user, resolve_team_id
 from .models import User
 from .models_task import Task
+from .node_client.errors import RPCError
 from .resource_reference_service import resolve_prompt_for_user, resolve_reference_specs
 from .task_service import task_service
 
@@ -31,6 +32,9 @@ _TASK_STATUSES = {"pending", "processing", "finished", "error"}
 class TaskRepoReq(BaseModel):
     repo_url: str | None = None
     branch: str | None = None
+    # 分支策略，对齐编辑器：default=跟随仓库默认分支；existing=checkout 已有分支
+    # （branch 必填）；auto=首次初始化时从默认分支确定性创建 task/<task_id>。
+    branch_mode: str | None = None
 
 
 class TaskExtraConfig(BaseModel):
@@ -47,7 +51,8 @@ class VMResource(BaseModel):
 
 
 class CreateTaskReq(BaseModel):
-    content: str
+    # 可为空：有节点时建交互式等待任务，无节点时建存储态草稿。
+    content: str = ""
     # The runtime is now a chosen agent-compose node (not a server-defined
     # image/host). ``node_id`` must be one the user's groups were granted; it is
     # occupied exclusively for the task's lifetime.
@@ -59,6 +64,13 @@ class CreateTaskReq(BaseModel):
     provider: str | None = None
     models: list[str] | None = None
     environment: dict[str, str] | None = None
+    # Execution-environment isolation tier. "isolated" (default/None) = throwaway
+    # per-session home; "shared" = a named persistent home on the node (env_id
+    # required) reused across tasks; "system" = the node operator's real home
+    # (the node must have opted into system mode, else dispatch is refused).
+    env_mode: str | None = None
+    env_id: str | None = None
+    env_name: str | None = None
     skill_config: list[dict] | None = None
     mcp_config: list[dict] | None = None
     plugin_config: list[dict] | None = None
@@ -70,6 +82,7 @@ class CreateTaskReq(BaseModel):
     # Provider/editor-defined mode id; empty means the editor's default.
     mode: str | None = None
     mode_label: str | None = None
+    reasoning_effort: str | None = None
     mode_capability_snapshot: dict | None = None
     task_role: str | None = None
     # Canonical Task key lineage. A runnable Task must choose a parent API Key;
@@ -79,6 +92,14 @@ class CreateTaskReq(BaseModel):
     parent_api_key_id: int | None = None
     usage_limit: dict | None = None
     expires_at: float | None = None
+    # 子 Key 收窄参数，复用既有 api_keys 列（不加新 schema）。省略(None)=继承父级；
+    # model_whitelist 与 models 同源——既写 models_snapshot(运行态菜单)又收窄子 Key
+    # 的 model_whitelist，让这把 Key 真正只允许所选模型。editor_provider_whitelist
+    # 由前端「可用编辑器」单选映射而来。rate_limit 不做父子约束（按单 Key 计数）。
+    rate_limit: dict | None = None
+    model_whitelist: list[str] | None = None
+    editor_provider_whitelist: list[str] | None = None
+    selection_strategy: str | None = None
     expected_client_id: str | None = None
     bootstrap_content: str | None = None
     prompt_id: str | None = None
@@ -87,6 +108,10 @@ class CreateTaskReq(BaseModel):
 class UpdateTaskReq(BaseModel):
     title: str | None = None
     summary: str | None = None
+    # Provider-defined permission/approval mode；下一条消息生效，不要求活跃运行时。
+    mode: str | None = None
+    mode_label: str | None = None
+    reasoning_effort: str | None = None
     # Resource config hot-update. ``resource_id``-bearing entries are resolved
     # to server-trusted wire specs before persistence; full wire specs from
     # authorized callers pass through. Secrets are never rendered back.
@@ -103,6 +128,22 @@ class TaskAttachmentReq(BaseModel):
 class TaskMessageReq(BaseModel):
     content: str
     attachments: list[TaskAttachmentReq] | None = None
+
+
+class TaskBatchReq(BaseModel):
+    # 批量停止/删除。去重 + 非空 + 上限在路由层校验，服务层只按 id 逐条处理，
+    # 单条失败不中断其余——批量场景下一条不可停止/已删的 id 不应让整批回滚。
+    task_ids: list[str]
+
+    @model_validator(mode="after")
+    def _normalize(self) -> "TaskBatchReq":
+        seen: list[str] = []
+        for tid in self.task_ids:
+            tid = (tid or "").strip()
+            if tid and tid not in seen:
+                seen.append(tid)
+        self.task_ids = seen
+        return self
 
 
 class TaskModelSwitchReq(BaseModel):
@@ -190,7 +231,7 @@ async def resolve_legacy_task_session(
 ) -> dict:
     """Resolve a deployed editor-session bookmark to its canonical Task."""
     query = Task.filter(source_editor_session_id=session_id, deleted_at=None)
-    if user.role not in ("admin", "enterprise"):
+    if user.role != "admin":
         query = query.filter(user_id=user.id)
     task = await query.order_by("-created_at").first()
     if task is None:
@@ -258,6 +299,25 @@ async def create_task(
     body: CreateTaskReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     payload = body.model_dump(exclude_none=True)
+    if "reasoning_effort" in payload:
+        effort = str(payload["reasoning_effort"] or "").strip().lower()
+        if effort == "max":
+            effort = "xhigh"
+        if effort not in {"", "low", "medium", "high", "xhigh"}:
+            raise HTTPException(status_code=400, detail="reasoning_effort 必须为 low/medium/high/xhigh 或空")
+        payload["reasoning_effort"] = effort
+    # 规范化分支策略：existing 必须带 branch；非 existing 忽略 branch。
+    repo = payload.get("repo")
+    if isinstance(repo, dict):
+        mode = (repo.get("branch_mode") or "default").strip()
+        branch = str(repo.get("branch") or "").strip()
+        if mode not in ("default", "existing", "auto"):
+            raise HTTPException(status_code=400, detail="不支持的分支策略")
+        if mode == "existing" and not branch:
+            raise HTTPException(status_code=400, detail="选择已有分支时必须填写分支名")
+        repo["branch_mode"] = mode
+        repo["branch"] = branch if mode == "existing" else ""
+        payload["repo"] = repo
     # Resolve resource references to trusted wire specs before persistence, so
     # unauthorized ids never reach the row or the node dispatch payload.
     payload.update(await _resolve_task_resource_configs(user, payload, request))
@@ -278,15 +338,26 @@ async def create_task(
         result = await task_service.create_task(str(user.id), payload)
     except ValueError as exc:
         reason = str(exc)
-        detail = {
+        detail_map = {
             "content_required": "缺少任务内容",
             "node_required": "请选择一个执行节点",
             "node_forbidden": "无权使用该节点（不在你所属分组的授权范围内）",
             "node_occupied": "该节点已被占用，请选择其它空闲节点",
             "parent_api_key_required": "运行任务需要选择一个父 API Key",
             "parent_api_key_invalid": "父 API Key 不可用或已停用",
+            "model_not_available_for_key": "所选模型不在父 API Key 的可用范围内",
+            "不支持的选择策略": "不支持的 API Key 选择策略",
             "codex_bootstrap_required": "Codex 任务需预注册客户端实例与首条内容",
-        }.get(reason, "创建任务失败")
+        }
+        # 子 Key 白名单越权消息是动态的（带越权项列表），消息本身即面向用户，
+        # 直接透出。
+        if reason.startswith((
+            "子 Key 的模型白名单不能超出父 Key 范围",
+            "子 Key 的编辑器客户端白名单不能超出父 Key 范围",
+        )):
+            detail = reason
+        else:
+            detail = detail_map.get(reason, "创建任务失败")
         status_code = (
             409 if reason == "node_occupied"
             else 403 if reason in ("node_forbidden", "parent_api_key_required")
@@ -321,11 +392,74 @@ async def stop_task(
     return {"ok": True}
 
 
+@router.post("/batch-stop")
+async def batch_stop_tasks(
+    body: TaskBatchReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    if not body.task_ids:
+        raise HTTPException(status_code=400, detail="至少选择一个任务")
+    if len(body.task_ids) > 100:
+        raise HTTPException(status_code=400, detail="一次最多操作 100 个任务")
+
+    stopped = 0
+    failed: list[dict[str, str]] = []
+    for task_id in body.task_ids:
+        try:
+            ok = await task_service.stop_task(str(user.id), task_id, role=user.role)
+            if not ok:
+                failed.append({"id": task_id, "error": "任务不存在"})
+                continue
+            stopped += 1
+            await audit_user_action(
+                request, user, "task.stop",
+                request_body={"task_id": task_id, "batch": True},
+                response={"ok": True},
+            )
+        except Exception as exc:  # noqa: BLE001 — 单条失败不影响批量其余项
+            failed.append({"id": task_id, "error": str(exc) or "停止任务失败"})
+    return {"stopped": stopped, "failed": failed}
+
+
+@router.post("/batch-delete")
+async def batch_delete_tasks(
+    body: TaskBatchReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    if not body.task_ids:
+        raise HTTPException(status_code=400, detail="至少选择一个任务")
+    if len(body.task_ids) > 100:
+        raise HTTPException(status_code=400, detail="一次最多操作 100 个任务")
+
+    deleted = 0
+    failed: list[dict[str, str]] = []
+    for task_id in body.task_ids:
+        try:
+            ok = await task_service.delete_task(str(user.id), task_id, role=user.role)
+            if not ok:
+                failed.append({"id": task_id, "error": "任务不存在"})
+                continue
+            deleted += 1
+            await audit_user_action(
+                request, user, "task.delete",
+                request_body={"task_id": task_id, "batch": True},
+                response={"deleted": True},
+            )
+        except Exception as exc:  # noqa: BLE001 — 单条失败不影响批量其余项
+            failed.append({"id": task_id, "error": str(exc) or "删除任务失败"})
+    return {"deleted": deleted, "failed": failed}
+
+
 @router.put("/{task_id}")
 async def update_task(
     task_id: str, body: UpdateTaskReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     fields = body.model_dump(exclude_none=True)
+    if "reasoning_effort" in fields:
+        effort = str(fields["reasoning_effort"] or "").strip().lower()
+        if effort == "max":
+            effort = "xhigh"
+        if effort not in {"", "low", "medium", "high", "xhigh"}:
+            raise HTTPException(status_code=400, detail="reasoning_effort 必须为 low/medium/high/xhigh 或空")
+        fields["reasoning_effort"] = effort
     # Hot-update resource configs resolve the same way as create: resource_id
     # refs become trusted specs; unauthorized ids are rejected before persist.
     fields.update(await _resolve_task_resource_configs(user, fields, request))
@@ -372,9 +506,35 @@ async def send_task_message(
         )
     except ValueError as exc:
         reason = str(exc)
-        status = 404 if reason == "task_not_found" else 409 if reason == "runtime_not_bound" else 422
-        detail = "任务不存在" if status == 404 else "任务当前没有可用运行时" if status == 409 else "消息不能为空"
+        status = (
+            404 if reason == "task_not_found"
+            else 403 if reason == "node_forbidden"
+            else 503 if reason in ("node_server_unavailable", "task_api_key_unavailable")
+            else 409 if reason in ("runtime_not_bound", "runtime_dispatch_failed")
+            else 422 if reason == "content_required"
+            else 409
+        )
+        detail = {
+            "task_not_found": "任务不存在",
+            "runtime_not_bound": "任务当前没有可用运行时",
+            "node_required": "任务未绑定执行节点",
+            "node_forbidden": "无权使用任务绑定的执行节点",
+            "node_server_unavailable": "节点控制面暂不可用，请确认节点服务已启动后重试",
+            "task_api_key_unavailable": "任务 API Key 不可用，无法启动运行时",
+            "task_not_startable": "当前任务状态不能启动运行时",
+            "runtime_dispatch_conflict": "任务运行时启动冲突，请刷新后重试",
+            "runtime_dispatch_failed": "任务运行时派发失败，请查看任务详情中的派发错误",
+            "content_required": "消息不能为空",
+        }.get(reason, "消息发送失败")
         raise HTTPException(status_code=status, detail=detail) from exc
+    except RPCError as exc:
+        # Any control-plane RPC not normalized to a ValueError above (e.g. a
+        # second stale placement, or an unexpected code) must not surface as a
+        # raw 500. Map to a retryable 503 so the client can re-send.
+        raise HTTPException(
+            status_code=503,
+            detail=f"节点运行时暂不可用：{exc.message}",
+        ) from exc
     await audit_user_action(
         request, user, "task.message",
         request_body={
@@ -397,9 +557,13 @@ async def cancel_task_turn(
         result = await task_service.cancel_task_turn(str(user.id), task_id, role=user.role)
     except ValueError as exc:
         reason = str(exc)
-        status = 404 if reason == "task_not_found" else 409
-        detail = "任务不存在" if status == 404 else "任务当前没有可用运行时"
-        raise HTTPException(status_code=status, detail=detail) from exc
+        if reason == "task_not_found":
+            raise HTTPException(status_code=404, detail="任务不存在") from exc
+        if reason == "node_server_unavailable":
+            raise HTTPException(
+                status_code=503, detail="节点控制面暂不可用，请确认节点服务已启动后重试"
+            ) from exc
+        raise HTTPException(status_code=409, detail="任务当前没有可用运行时") from exc
     await audit_user_action(request, user, "task.cancel", request_body={"task_id": task_id}, response=result)
     return result
 
@@ -427,6 +591,41 @@ async def switch_task_model(
     return result
 
 
+@router.post("/{task_id}/start")
+async def start_task_runtime(
+    task_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    try:
+        result = await task_service.start_task_runtime(
+            str(user.id), task_id, role=user.role
+        )
+    except ValueError as exc:
+        reason = str(exc)
+        status = (
+            404 if reason == "task_not_found"
+            else 403 if reason == "node_forbidden"
+            else 503 if reason in ("node_server_unavailable", "task_api_key_unavailable")
+            else 409
+        )
+        detail = {
+            "task_not_found": "任务不存在",
+            "node_required": "任务未绑定执行节点",
+            "node_forbidden": "无权使用任务绑定的执行节点",
+            "node_server_unavailable": "节点控制面暂不可用，请确认节点服务已启动后重试",
+            "task_api_key_unavailable": "任务 API Key 不可用，无法启动运行时",
+            "task_not_startable": "当前任务状态不能启动运行时",
+            "runtime_dispatch_conflict": "任务运行时启动冲突，请刷新后重试",
+            "runtime_dispatch_failed": "节点拒绝或未能启动任务运行时，请检查节点状态后重试",
+        }.get(reason, "任务运行时启动失败")
+        raise HTTPException(status_code=status, detail=detail) from exc
+    await audit_user_action(
+        request, user, "task.start", request_body={"task_id": task_id}, response=result,
+    )
+    return result
+
+
 @router.post("/{task_id}/restart")
 async def restart_task_runtime(
     task_id: str,
@@ -441,9 +640,13 @@ async def restart_task_runtime(
         )
     except ValueError as exc:
         reason = str(exc)
-        status = 404 if reason == "task_not_found" else 409
-        detail = "任务不存在" if status == 404 else "任务当前没有可用运行时"
-        raise HTTPException(status_code=status, detail=detail) from exc
+        if reason == "task_not_found":
+            raise HTTPException(status_code=404, detail="任务不存在") from exc
+        if reason == "node_server_unavailable":
+            raise HTTPException(
+                status_code=503, detail="节点控制面暂不可用，请确认节点服务已启动后重试"
+            ) from exc
+        raise HTTPException(status_code=409, detail="任务当前没有可用运行时") from exc
     await audit_user_action(
         request, user, "task.restart",
         request_body={"task_id": task_id, "load_session": load_session}, response=result,

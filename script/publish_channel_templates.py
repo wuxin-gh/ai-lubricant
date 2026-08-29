@@ -122,7 +122,7 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
         "enabled": cfg.get("enabled") is not False,
         "base_url": _safe_base_url(cfg.get("base_url") or _BUILTIN_BASE_URLS.get(name, "")),
         "billing_mode": "request" if cfg.get("billing_mode") == "request" else "token",
-        "timeout": max(1, min(3600, int(cfg.get("timeout") or 600))),
+        "timeout": max(1, min(3600, int(cfg.get("timeout") or 120))),
         "retry_count": cfg.get("retry_count"),
         "extra_retry_status_codes": [
             int(code) for code in (cfg.get("extra_retry_status_codes") or [])

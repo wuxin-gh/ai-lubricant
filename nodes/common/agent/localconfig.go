@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -38,19 +37,7 @@ const configEnvOverride = "AGENT_COMPOSE_NODE_STATE_DIR"
 // single host-wide location shared by both roles so the whole-machine single
 // instance rule can be enforced across the two binaries.
 func stateDir() (string, error) {
-	if override := strings.TrimSpace(os.Getenv(configEnvOverride)); override != "" {
-		return override, nil
-	}
-	base, err := os.UserConfigDir()
-	if err != nil || strings.TrimSpace(base) == "" {
-		// UserConfigDir can fail on a bare service account; fall back to home.
-		home, herr := os.UserHomeDir()
-		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("resolve state dir: %w", err)
-		}
-		base = filepath.Join(home, ".config")
-	}
-	return filepath.Join(base, "agent-compose", "node"), nil
+	return ResolveStateDir(configEnvOverride, "node")
 }
 
 // ConfigPath is the absolute path of the persisted node config.
@@ -93,43 +80,15 @@ func LoadLocalConfig() (*LocalConfig, error) {
 	return &cfg, nil
 }
 
-// SaveLocalConfig writes the config atomically (temp file + rename) with owner-
-// only permissions so the secret is not world-readable.
+// SaveLocalConfig writes the config atomically with owner-only permissions so the
+// secret is not world-readable. Delegates to AtomicWriteJSON for the shared
+// cross-platform write path (Windows MoveFileEx replace + ACL tightening).
 func SaveLocalConfig(cfg *LocalConfig) error {
-	dir, err := stateDir()
+	path, err := ConfigPath()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create state dir: %w", err)
-	}
-	body, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode node config: %w", err)
-	}
-	final := filepath.Join(dir, "config.json")
-	tmp, err := os.CreateTemp(dir, "config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op after a successful rename
-	if _, err := tmp.Write(body); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
-		tmp.Close()
-		return fmt.Errorf("chmod temp config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := commitConfig(tmpName, final); err != nil {
-		return fmt.Errorf("commit node config: %w", err)
-	}
-	restrictConfigACL(final) // best-effort Windows ACL tightening
-	return nil
+	return AtomicWriteJSON(path, cfg)
 }
 
 // SameCredentials reports whether the persisted config already targets this exact

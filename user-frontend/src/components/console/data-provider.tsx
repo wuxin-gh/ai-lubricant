@@ -7,6 +7,7 @@ import { apiRequest } from '@/utils/requestUtils';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { listUserTasks } from "@/api/userTaskClient";
+import { getTaskDisplayName } from "@/utils/common";
 import { useTranslation } from 'react-i18next';
 
 type CommonData = {
@@ -280,7 +281,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const result = await listUserTasks({ page: 1, page_size: HISTORICAL_TASKS_FETCH_SIZE })
       const recentTasks = result.rows.slice(0, HISTORICAL_TASKS_LIMIT).map((task) => ({
         id: task.id,
-        title: task.title || task.content || "未命名任务",
+        title: getTaskDisplayName(task),
         status: task.status,
         created_at: task.created_at ? Date.parse(task.created_at) / 1000 : 0,
       })) as DomainProjectTask[]

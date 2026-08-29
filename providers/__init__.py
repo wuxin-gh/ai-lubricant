@@ -1,19 +1,11 @@
-"""模型提供商模块"""
-from providers.base import BaseProvider
-from providers.qwen import QwenProvider
-from providers.xiaomi import XiaomiProvider
-from providers.eaichat import EaiChatProvider
-from providers.jiekou import JiekouProvider
-from providers.puter import PuterProvider
-from providers.gemini import GeminiProvider
-from providers.tabbit import TabbitProvider
-from providers.custom import CustomProvider
-from providers.kimi_ai import KimiAiProvider
-from providers.edgeone_ai import EdgeOneAIProvider
-from providers.mimocode_free import MimoCodeFreeProvider
-from providers.copilot import CopilotProvider
-from providers.codex import CodexProvider
-from providers.atomcode import AtomcodeProvider
-from providers.codebuddy import CodeBuddyProvider
+"""模型提供商模块
 
-__all__ = ["BaseProvider", "QwenProvider", "XiaomiProvider", "EaiChatProvider", "JiekouProvider", "PuterProvider", "GeminiProvider", "TabbitProvider", "CustomProvider", "KimiAiProvider", "EdgeOneAIProvider", "MimoCodeFreeProvider", "CopilotProvider", "CodexProvider", "AtomcodeProvider", "CodeBuddyProvider"]
+CLI 逆向渠道（copilot/codebuddy/atomcode/eaichat/qoder）已下架为「代码渠道」形态：
+产品只发框架能力，spec 源码由使用者自行粘贴进管理端「源码」Tab 与分发。
+保留的内置渠道仅剩走官方公开 API 的 Cloudflare / EdgeOne。
+"""
+from providers.base import BaseProvider
+from providers.custom import CustomProvider
+from providers.edgeone_ai import EdgeOneAIProvider
+
+__all__ = ["BaseProvider", "CustomProvider", "EdgeOneAIProvider"]

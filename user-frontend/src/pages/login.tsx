@@ -39,7 +39,7 @@ export default function LoginPage({
   const [userLoginView, setUserLoginView] = React.useState<'choices' | 'password'>('choices')
   const [agreedToTerms, setAgreedToTerms] = React.useState(true)
   const [oauthLoggingProvider, setOauthLoggingProvider] = React.useState<OAuthProvider | null>(null)
-  const [defaultOIDCConfig, setDefaultOIDCConfig] = React.useState<DomainTeamOIDCPublicConfigResp | null>(null)
+  const [defaultOIDCMethods, setDefaultOIDCMethods] = React.useState<DomainTeamOIDCPublicConfigResp["methods"] | null>(null)
   const navigate = useNavigate()
   const { t } = useTranslation()
   const { serverConfig } = useAppRuntime()
@@ -48,7 +48,7 @@ export default function LoginPage({
   const isGlobalRegion = serverRegion === "global"
   const inviterId = typeof window !== 'undefined' ? (localStorage.getItem('ic') || '') : ''
   const userLoginHref = `/api/v1/users/login?redirect=&inviter_id=${inviterId}`
-  const defaultOIDCLoginURL = defaultOIDCConfig?.enabled ? defaultOIDCConfig.login_url : ''
+  const defaultOIDCMethodsList = defaultOIDCMethods || []
 
   const ensureTermsAccepted = React.useCallback(() => {
     if (agreedToTerms) return true
@@ -77,8 +77,8 @@ export default function LoginPage({
       .then(async (resp) => {
         if (!resp.ok) return
         const body = await resp.json() as GithubComGoYokoWebResp & { data?: DomainTeamOIDCPublicConfigResp }
-        if (body.code === 0 && body.data?.enabled && body.data.login_url) {
-          setDefaultOIDCConfig(body.data)
+        if (body.code === 0 && body.data?.methods?.length) {
+          setDefaultOIDCMethods(body.data.methods)
         }
       })
       .catch((err) => {
@@ -111,7 +111,7 @@ export default function LoginPage({
           localStorage.setItem(USER_STORAGE_KEY, JSON.stringify({ email: userEmail.trim(), password: userPassword.trim() }))
           navigate('/console/')
         } else {
-          toast.error(t("login.toast.loginFailed"))
+          toast.error(resp.message || t("login.toast.loginFailed"))
         }
       })
     } else {
@@ -201,19 +201,21 @@ export default function LoginPage({
                           </a>
                         </Button>
                       )}
-                      {IS_OFFLINE_EDITION && defaultOIDCLoginURL && (
-                        <Button size="lg" className="w-full" asChild>
-                          <a
-                            href={defaultOIDCLoginURL}
-                            onClick={(e) => {
-                              if (!ensureTermsAccepted()) {
-                                e.preventDefault()
-                              }
-                            }}
-                          >
-                            {defaultOIDCConfig?.display_name || t("login.choices.oidc")}
-                          </a>
-                        </Button>
+                      {IS_OFFLINE_EDITION && defaultOIDCMethodsList.length > 0 && (
+                        defaultOIDCMethodsList.map((m) => (
+                          <Button key={m.method_id} size="lg" className="w-full" asChild>
+                            <a
+                              href={m.login_url || ""}
+                              onClick={(e) => {
+                                if (!ensureTermsAccepted()) {
+                                  e.preventDefault()
+                                }
+                              }}
+                            >
+                              {m.display_name || t("login.choices.oidc")}
+                            </a>
+                          </Button>
+                        ))
                       )}
                       <Button
                         type="button"

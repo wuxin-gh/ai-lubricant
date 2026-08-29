@@ -8,6 +8,7 @@ from pathlib import Path
 from .store import (
     NODE_ROLE_MANAGEMENT,
     NODE_ROLE_PASSIVE_MANAGEMENT,
+    NODE_ROLE_IOS_HOST,
     normalize_node_role,
 )
 from .config import settings
@@ -15,6 +16,7 @@ from .config import settings
 _NODE_BIN_NAME_RE = re.compile(
     r"^(node-execution-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?|"
     r"agent-compose-node-management-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?|"
+    r"node-ios-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?|"
     r"agent-compose-runtime-(?:linux|darwin|windows)-(?:amd64|arm64)\.tar\.gz|"
     r"checksums-sha256\.txt|runtime-checksums-sha256\.txt|runtime-VERSION)$"
 )
@@ -25,17 +27,40 @@ def _default_candidates() -> list[Path]:
     return [root / "nodes" / "dist", root / "node-bin", root.parent / "agent-compose" / "dist"]
 
 
+def _resolve_candidate_root(root: Path) -> Path | None:
+    """Resolve a flat bin dir or the newest versioned release subdirectory."""
+    if not root.is_dir():
+        return None
+    if any(entry.is_file() and _NODE_BIN_NAME_RE.match(entry.name) for entry in root.iterdir()):
+        return root
+    version_dirs = [
+        entry
+        for entry in root.iterdir()
+        if entry.is_dir()
+        and any(
+            child.is_file() and _NODE_BIN_NAME_RE.match(child.name)
+            for child in entry.iterdir()
+        )
+    ]
+    if not version_dirs:
+        return None
+    return max(version_dirs, key=lambda entry: (entry.stat().st_mtime, entry.name))
+
+
 def resolve_node_bin_dir() -> Path | None:
     configured = (settings.agent_compose_node_bin_dir or "").strip()
     if configured:
-        path = Path(configured).expanduser()
-        return path if path.is_dir() else None
-    return next((path for path in _default_candidates() if path.is_dir()), None)
+        return _resolve_candidate_root(Path(configured).expanduser())
+    for candidate in _default_candidates():
+        resolved = _resolve_candidate_root(candidate)
+        if resolved is not None:
+            return resolved
+    return None
 
 
 def _parse_platform(name: str) -> tuple[str, str]:
     match = re.match(
-        r"^(?:node-execution|agent-compose-node-management)-(linux|darwin|windows)-(amd64|arm64)(?:\.exe)?$",
+        r"^(?:node-execution|agent-compose-node-management|node-ios)-(linux|darwin|windows)-(amd64|arm64)(?:\.exe)?$",
         name,
     )
     return (match.group(1), match.group(2)) if match else ("", "")
@@ -76,7 +101,9 @@ def latest_node_version() -> str:
     try:
         return (root / "VERSION").read_text(encoding="utf-8").strip()
     except OSError:
-        return ""
+        # pack-release.sh uses dist/<version>/ and stamps that directory name
+        # into the binaries instead of writing a VERSION file beside them.
+        return root.name if root.name and root.name != "dist" else ""
 
 
 def _checksum_for(name: str, manifest_name: str) -> str:
@@ -131,7 +158,16 @@ def runtime_binary_name(os_name: str, arch: str) -> str:
 
 def binary_name_for(role: str, os_name: str, arch: str) -> str:
     role_norm = normalize_node_role(role)
-    base = "agent-compose-node-management" if role_norm in (NODE_ROLE_MANAGEMENT, NODE_ROLE_PASSIVE_MANAGEMENT) else "node-execution"
+    if role_norm == NODE_ROLE_IOS_HOST:
+        # The iOS host is its own binary. Falling through to node-execution here
+        # would make self-upgrade download the wrong program and clobber the host
+        # on restart, since the legacy upgrade path derives the filename purely
+        # from the role (the frontend's upgrade button sends no explicit target).
+        base = "node-ios"
+    elif role_norm in (NODE_ROLE_MANAGEMENT, NODE_ROLE_PASSIVE_MANAGEMENT):
+        base = "agent-compose-node-management"
+    else:
+        base = "node-execution"
     name = f"{base}-{os_name}-{arch}{'.exe' if os_name == 'windows' else ''}"
     if not _NODE_BIN_NAME_RE.match(name):
         raise ValueError(f"unsupported node platform: {os_name}/{arch}")

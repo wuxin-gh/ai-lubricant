@@ -17,6 +17,7 @@ export type NodeKind = "container" | "management" | "execution"
 export const ROLE_LABEL: Record<string, string> = {
   execution: "执行节点",
   management: "管理节点",
+  ios_host: "iOS 设备主机",
 }
 
 export const STATUS_META: Record<string, { label: string; className: string }> = {

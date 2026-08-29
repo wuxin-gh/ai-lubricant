@@ -5,11 +5,13 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type ReactNode,
 } from "react"
 import { Ellipsis, RefreshCw } from "lucide-react"
+import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -116,10 +118,51 @@ export function ManagerHeaderActionButton({
 export function ManagerRefreshButton({
   loading = false,
   children = "刷新数据",
+  onClick,
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & { loading?: boolean }) {
+  // 各页面的 onClick 大多写成 `() => void fetchData()`，promise 被丢掉了，
+  // 所以只能靠 loading 由 true 回落到 false 来判断这一次刷新结束；
+  // 没有 loading 态的页面（同步刷新）则在下一拍直接提示。
+  const pendingRef = useRef(false)
+  const wasLoadingRef = useRef(loading)
+
+  useLayoutEffect(() => {
+    if (wasLoadingRef.current && !loading && pendingRef.current) {
+      pendingRef.current = false
+      toast.success("刷新成功")
+    }
+    wasLoadingRef.current = loading
+  }, [loading])
+
+  const handleClick = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      pendingRef.current = true
+      const result = onClick?.(event) as unknown
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        void (result as Promise<unknown>).then(() => {
+          if (!pendingRef.current) return
+          pendingRef.current = false
+          toast.success("刷新成功")
+        })
+        return
+      }
+      window.setTimeout(() => {
+        // 走到这里说明页面没有把 loading 置起来，视为同步刷新已完成。
+        if (!pendingRef.current || wasLoadingRef.current) return
+        pendingRef.current = false
+        toast.success("刷新成功")
+      }, 300)
+    },
+    [onClick],
+  )
+
   return (
-    <ManagerHeaderActionButton {...props} disabled={loading || props.disabled}>
+    <ManagerHeaderActionButton
+      {...props}
+      onClick={handleClick}
+      disabled={loading || props.disabled}
+    >
       <RefreshCw className={loading ? "animate-spin" : undefined} />
       {children}
     </ManagerHeaderActionButton>

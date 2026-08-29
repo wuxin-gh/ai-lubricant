@@ -10,13 +10,19 @@ import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { fetchMarketIndex, fetchMarketManifest, type MarketItem, type MarketManifest } from "@/api/marketplaceRaw"
 import {
+  LeaderboardMarketCard,
+  filterLeaderboardItems,
+  useLeaderboardMarket,
+} from "@/components/marketplace/LeaderboardMarketCards"
+import {
   createResourceReference,
   deleteResourceReference,
   listResourceReferences,
   type ResourceReference,
 } from "@/api/resourceReferences"
-import { listProjectPrompts, type ProjectPrompt } from "@/@admin-port/api/projectPrompts"
-import { listProjectPrompts as listMyProjectPrompts } from "@/api/editorClient"
+import type { ProjectPrompt } from "@/@admin-port/api/projectPrompts"
+import ProjectPromptsSettings from "@/components/console/settings/project-prompts"
+import { ProjectPrompts } from "@/pages/manager/platform/ProjectPrompts"
 import { toast } from "sonner"
 
 type View = "local" | "market"
@@ -25,28 +31,26 @@ export function PromptResourcePanel({ forcedView, userMode = false }: { forcedVi
   const [internalView, setInternalView] = useState<View>("local")
   const view = forcedView ?? internalView
   const setView: (value: View) => void = forcedView ? () => {} : setInternalView
-  const [local, setLocal] = useState<ProjectPrompt[]>([])
   const [market, setMarket] = useState<MarketItem[]>([])
   const [references, setReferences] = useState<ResourceReference[]>([])
   const [query, setQuery] = useState("")
   const [loading, setLoading] = useState(true)
   const [referencing, setReferencing] = useState<string | null>(null)
   const [detail, setDetail] = useState<MarketManifest | null>(null)
+  // 榜单里的提示词条目：与 index.json 条目混在同一网格，只有这些有 star/fork 热度。
+  const { items: boardItems, loading: boardLoading } = useLeaderboardMarket("prompt", {
+    enabled: view === "market",
+  })
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [prompts, items, refs] = await Promise.all([
-        (userMode
-          ? listMyProjectPrompts().then((rows) => rows as ProjectPrompt[])
-          : listProjectPrompts()
-        ).catch(() => [] as ProjectPrompt[]),
+      const [items, refs] = await Promise.all([
         fetchMarketIndex("prompts").catch(() => []),
         userMode
           ? Promise.resolve([] as ResourceReference[])
           : listResourceReferences("project_prompt").catch(() => []),
       ])
-      setLocal(prompts)
       setMarket(items)
       setReferences(refs)
     } finally {
@@ -61,10 +65,10 @@ export function PromptResourcePanel({ forcedView, userMode = false }: { forcedVi
     [references],
   )
   const items = useMemo(() => {
-    const current = view === "local" ? local : market
     const needle = query.trim().toLowerCase()
-    return needle ? current.filter((item) => JSON.stringify(item).toLowerCase().includes(needle)) : current
-  }, [local, market, query, view])
+    return needle ? market.filter((item) => JSON.stringify(item).toLowerCase().includes(needle)) : market
+  }, [market, query])
+  const boardFiltered = useMemo(() => filterLeaderboardItems(boardItems, query), [boardItems, query])
 
   const toggleReference = async (marketId: string) => {
     setReferencing(marketId)
@@ -96,22 +100,26 @@ export function PromptResourcePanel({ forcedView, userMode = false }: { forcedVi
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
-        {!forcedView && <Tabs value={view} onValueChange={(value) => setView(value as View)}>
-          <TabsList>
-            <TabsTrigger value="local">已引用 / 本地（{local.length}）</TabsTrigger>
-            <TabsTrigger value="market">市场（{market.length}）</TabsTrigger>
-          </TabsList>
-        </Tabs>}
-        <Input className="max-w-sm" placeholder="搜索名称或内容" value={query} onChange={(event) => setQuery(event.target.value)} />
-        <Button className="ml-auto" size="sm" variant="outline" onClick={() => void load()}>刷新</Button>
+        {!forcedView && (
+          <Tabs value={view} onValueChange={(value) => setView(value as View)}>
+            <TabsList>
+              <TabsTrigger value="local">本地（CRUD）</TabsTrigger>
+              <TabsTrigger value="market">市场（{market.length}）</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        )}
+        {view === "market" && <Input className="max-w-sm" placeholder="搜索名称或内容" value={query} onChange={(event) => setQuery(event.target.value)} />}
+        {view === "market" && <Button className="ml-auto" size="sm" variant="outline" onClick={() => void load()}>刷新</Button>}
       </div>
 
-      {loading ? <Empty><Spinner /> 加载中...</Empty> : items.length === 0 ? <Empty>暂无项目提示词</Empty> : (
+      {view === "local" ? (
+        // 本地 Tab：直接复用既有 CRUD 组件，不再只读展示。
+        userMode ? <ProjectPromptsSettings /> : <ProjectPrompts />
+      ) : loading || boardLoading ? <Empty><Spinner /> 加载中...</Empty> : items.length === 0 && boardFiltered.length === 0 ? <Empty>暂无项目提示词</Empty> : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {items.map((raw) => {
             const item = raw as MarketItem & ProjectPrompt
-            const marketId = view === "market" ? item.id : item.market_id
-            const referenced = marketId ? referenceByMarket.get(marketId) : undefined
+            const referenced = referenceByMarket.get(item.id)
             return (
               <Card key={item.id} size="sm" className="shadow-none">
                 <CardContent className="flex h-full flex-col p-4">
@@ -120,27 +128,29 @@ export function PromptResourcePanel({ forcedView, userMode = false }: { forcedVi
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium">{item.display_name || item.name || item.id}</span>
-                        {view === "market" && <Badge variant="outline" className="text-[10px]">市场</Badge>}
-                        {!userMode && (referenced || view === "local") && <Badge variant="secondary" className="text-[10px]">已引用</Badge>}
+                        <Badge variant="outline" className="text-[10px]">市场</Badge>
+                        {!userMode && referenced && <Badge variant="secondary" className="text-[10px]">已引用</Badge>}
                       </div>
                       {item.latest_version && <span className="text-[11px] text-muted-foreground">v{item.latest_version}</span>}
                     </div>
                   </div>
-                  <p className="mb-3 line-clamp-3 text-xs text-muted-foreground">{item.summary || item.content || "暂无描述"}</p>
+                  <p className="mb-3 line-clamp-3 text-xs text-muted-foreground">{item.summary || "暂无描述"}</p>
                   <div className="mt-auto flex gap-2">
-                    {view === "market" ? (
-                      <>
-                        <Button size="sm" variant="outline" onClick={() => void openDetail(item)}>查看</Button>
-                        {!userMode && <Button size="sm" variant={referenced ? "outline" : "default"} disabled={referencing === item.id} onClick={() => void toggleReference(item.id)}>
-                          {referencing === item.id ? "处理中..." : referenced ? "取消引用" : "引用"}
-                        </Button>}
-                      </>
-                    ) : <Badge variant="outline">{item.providers?.join(" / ") || "全部编辑器"}</Badge>}
+                    <Button size="sm" variant="outline" onClick={() => void openDetail(item)}>查看</Button>
+                    {!userMode && (
+                      <Button size="sm" variant={referenced ? "outline" : "default"} disabled={referencing === item.id} onClick={() => void toggleReference(item.id)}>
+                        {referencing === item.id ? "处理中..." : referenced ? "取消引用" : "引用"}
+                      </Button>
+                    )}
                   </div>
                 </CardContent>
               </Card>
             )
           })}
+          {/* 榜单来的提示词仓库：有 star/fork 热度，没有 manifest，所以只跳 GitHub。 */}
+          {boardFiltered.map((it) => (
+            <LeaderboardMarketCard key={`board-${it.id}`} item={it} icon={FileText} />
+          ))}
         </div>
       )}
 

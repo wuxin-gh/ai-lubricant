@@ -5,24 +5,23 @@ auto_update_models，永远走类属性 True，导致管理端关闭定时更新
 修复后 BaseProvider.auto_update_models 变为读取所注入 Channel 的 property。
 """
 from channel import Channel
-from providers.puter import PuterProvider
-from providers.mimocode_free import MimoCodeFreeProvider
+from providers.edgeone_ai import EdgeOneAIProvider
 
 
-def _make_builtin_provider() -> PuterProvider:
-    return PuterProvider("u", "p", token="t")
+def _make_builtin_provider() -> EdgeOneAIProvider:
+    return EdgeOneAIProvider("u", "p")
 
 
 def test_builtin_provider_respects_channel_disable():
     """渠道配置 auto_update_models=False -> provider 报告 False。"""
     p = _make_builtin_provider()
-    p.attach_channel(Channel("puter", {"auto_update_models": False}))
+    p.attach_channel(Channel("edgeone-ai", {"auto_update_models": False}))
     assert p.auto_update_models is False
 
 
 def test_builtin_provider_respects_channel_enable():
     p = _make_builtin_provider()
-    p.attach_channel(Channel("puter", {"auto_update_models": True}))
+    p.attach_channel(Channel("edgeone-ai", {"auto_update_models": True}))
     assert p.auto_update_models is True
 
 
@@ -30,14 +29,4 @@ def test_builtin_provider_defaults_true_without_channel():
     """未注入渠道时回退到类默认（内置渠道默认拉取）。"""
     p = _make_builtin_provider()
     p._channel = None
-    assert p.auto_update_models is True
-
-
-def test_mimocode_default_off_but_respects_explicit_config():
-    """MimoCodeFree 默认不拉取，但显式开启仍生效。"""
-    p = MimoCodeFreeProvider("u", "p")
-    p._channel = None
-    assert p.auto_update_models is False
-
-    p.attach_channel(Channel("mimocode-free", {"auto_update_models": True}))
     assert p.auto_update_models is True

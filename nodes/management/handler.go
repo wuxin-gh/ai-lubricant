@@ -56,6 +56,10 @@ func NewHandler(c *agent.Client, server, agentImage, executionBin string) *Handl
 // sessions, so it always reports none.
 func (h *Handler) ActiveSessionIDs() []string { return nil }
 
+// ActiveToolRuns implements agent.DownstreamHandler: management nodes do not
+// host tunnel clients; their execution children report their own inventories.
+func (h *Handler) ActiveToolRuns() []*agentcomposev2.NodeActiveToolRun { return nil }
+
 // StopAll implements agent.DownstreamHandler: launched execution nodes have their
 // own lifecycle and reconnect independently, so a management-node connection drop
 // does not tear them down. Host terminals are detached from the old stream but
@@ -84,7 +88,7 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 			"download_url", payload.SelfUpgrade.GetDownloadUrl())
 		c.SendAck(frameID, nil, nil)
 		go func(spec *agentcomposev2.NodeSelfUpgrade) {
-			if err := agent.SelfUpgrade(ctx, spec, c.Logger()); err != nil {
+			if err := agent.SelfUpgrade(ctx, spec, c.Logger(), c.DownloadProxy()); err != nil {
 				if agent.IsRestartExit(err) {
 					c.Logger().Info("self-upgrade: restarting into new binary")
 					os.Exit(0)
@@ -94,12 +98,15 @@ func (h *Handler) HandleFrame(ctx context.Context, c *agent.Client, frame *agent
 		}(payload.SelfUpgrade)
 	case *agentcomposev2.NodeDownstreamFrame_RuntimeUpgrade:
 		go func(spec *agentcomposev2.NodeRuntimeUpgrade) {
-			err := agent.RuntimeUpgrade(ctx, spec, c.Logger())
+			err := agent.RuntimeUpgrade(ctx, spec, c.Logger(), c.DownloadProxy())
 			c.SendAck(frameID, err, nil)
 		}(payload.RuntimeUpgrade)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalOpen:
 		// A management node with a client can also host a console shell (the
-		// admin operates its host machine directly).
+		// admin operates its host machine directly). env_id (environment
+		// maintenance) is not resolved here: a management node runs no sessions
+		// and owns no work root, so it has no shared environments to maintain.
+		// The frame's cwd/session_id still drive the shell location.
 		h.terminals.Open(payload.TerminalOpen)
 	case *agentcomposev2.NodeDownstreamFrame_TerminalInput:
 		h.terminals.Input(payload.TerminalInput)

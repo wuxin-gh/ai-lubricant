@@ -1,4 +1,4 @@
-"""市场仓库源配置（DB 主配置为真相源，env.ini 仅作首次部署兜底）。
+"""市场仓库源配置（DB 主配置为真相源，环境变量作首次部署兜底）。
 
 市场仓库是 MCP / 插件 / Skill / 项目提示词 / 渠道模板 / 节点程序版本的**同一个**
 GitHub 仓库。因此这里的一份配置同时决定：
@@ -10,7 +10,7 @@ GitHub 仓库。因此这里的一份配置同时决定：
 存储位置与 ``node_server.github_config`` 同构：主配置 blob 的 ``marketplace`` key，
 可在管理端「资源中心 → 配置」里改，改完热更新，不需要重启。
 
-优先级：DB 主配置 > 环境变量 / ``env.ini [marketplace]`` > 内置默认。
+优先级：DB 主配置 > 环境变量 / ``.env`` > 内置默认。
 内置默认仓库地址是 ``DEFAULT_REPO_URL``，因此全新部署不配任何东西也能看市场。
 token 只保存在服务端，读接口一律只回 ``github_token_set`` 布尔，不回明文。
 """
@@ -25,10 +25,21 @@ DEFAULT_INDEX_NAME = "index.json"
 DEFAULT_MODULES = "mcp,plugins,skills,channels,prompts,node-versions"
 DEFAULT_SYNC_INTERVAL_MINUTES = 10
 
+# ── 外部榜单同步（Agent-Leaderboard 这类外部目录）──
+# 默认全关：只有显式配置了市场管理并打开开关的部署才会跑同步。其余部署（绝大多数）
+# 只消费已配置的市场仓库，不自己抓外部榜单，也不需要这些配置项存在。
+DEFAULT_LEADERBOARD_REPO = "jaychempan/Agent-Leaderboard"
+DEFAULT_LEADERBOARD_BOARDS = "skills,mcp,prompts,frameworks,research"
+DEFAULT_LEADERBOARD_INTERVAL_HOURS = 24
+
 _CONFIG_KEY = "marketplace"
 
 # 字符串项：DB 缺失时留空，由 marketplace.config 回落到 env/ini/内置默认。
-_STRING_KEYS = ("repo_url", "github_branch", "github_token", "modules", "index_name", "proxy_id")
+_STRING_KEYS = (
+    "repo_url", "github_branch", "github_token", "modules", "index_name", "proxy_id",
+    # 外部榜单同步：源仓库与要同步的 board 列表（留空回落内置默认）。
+    "leaderboard_repo", "leaderboard_boards",
+)
 
 
 def _normalize(data: dict[str, Any] | None) -> dict[str, Any]:
@@ -41,6 +52,20 @@ def _normalize(data: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         interval = DEFAULT_SYNC_INTERVAL_MINUTES
     merged["sync_interval_minutes"] = max(1, min(1440, interval))
+    # 外部榜单同步默认关闭（opt-in）：未显式打开的部署不跑抓取，也不建候选池。
+    merged["leaderboard_sync_enabled"] = raw.get("leaderboard_sync_enabled") is True
+    try:
+        hours = int(raw.get("leaderboard_sync_interval_hours") or DEFAULT_LEADERBOARD_INTERVAL_HOURS)
+    except (TypeError, ValueError):
+        hours = DEFAULT_LEADERBOARD_INTERVAL_HOURS
+    merged["leaderboard_sync_interval_hours"] = max(1, min(720, hours))
+    # 补齐 MCP 启动方式的专用 agent。留空=不自动补（只能人工填），这是有意的默认：
+    # 通用 agent 从 README 猜启动命令会猜错，错的启动方式比缺失更糟。
+    try:
+        agent_id = int(raw.get("leaderboard_launch_agent_id") or 0)
+    except (TypeError, ValueError):
+        agent_id = 0
+    merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
     return merged
 
 
@@ -105,6 +130,20 @@ async def update_source_config(patch: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             interval = DEFAULT_SYNC_INTERVAL_MINUTES
         merged["sync_interval_minutes"] = max(1, min(1440, interval))
+    if "leaderboard_sync_enabled" in patch:
+        merged["leaderboard_sync_enabled"] = patch.get("leaderboard_sync_enabled") is True
+    if "leaderboard_sync_interval_hours" in patch:
+        try:
+            hours = int(patch.get("leaderboard_sync_interval_hours") or DEFAULT_LEADERBOARD_INTERVAL_HOURS)
+        except (TypeError, ValueError):
+            hours = DEFAULT_LEADERBOARD_INTERVAL_HOURS
+        merged["leaderboard_sync_interval_hours"] = max(1, min(720, hours))
+    if "leaderboard_launch_agent_id" in patch:
+        try:
+            agent_id = int(patch.get("leaderboard_launch_agent_id") or 0)
+        except (TypeError, ValueError):
+            agent_id = 0
+        merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
 
     blob = await _read_config_blob_async()
     blob[_CONFIG_KEY] = merged
@@ -130,5 +169,15 @@ def public_view(source: dict[str, Any], resolved: dict[str, Any]) -> dict[str, A
         "sync_interval_minutes": int(source.get("sync_interval_minutes") or DEFAULT_SYNC_INTERVAL_MINUTES),
         "github_token_set": bool(source.get("github_token")),
         "default_repo_url": DEFAULT_REPO_URL,
+        # 外部榜单同步：默认关闭，回显内置默认供表单占位。
+        "leaderboard_sync_enabled": bool(source.get("leaderboard_sync_enabled")),
+        "leaderboard_sync_interval_hours": int(
+            source.get("leaderboard_sync_interval_hours") or DEFAULT_LEADERBOARD_INTERVAL_HOURS
+        ),
+        "leaderboard_repo": source.get("leaderboard_repo") or "",
+        "leaderboard_boards": source.get("leaderboard_boards") or "",
+        "leaderboard_launch_agent_id": int(source.get("leaderboard_launch_agent_id") or 0),
+        "default_leaderboard_repo": DEFAULT_LEADERBOARD_REPO,
+        "default_leaderboard_boards": DEFAULT_LEADERBOARD_BOARDS,
         "effective": resolved,
     }

@@ -27,6 +27,7 @@ from .models import (
     User,
 )
 from .models_team_admin import Audit, TeamSkill
+from .session import USER_SESSION_COOKIE, session_store
 from .validation import normalize_email
 
 logger = logging.getLogger("monkeycode_compat.audit")
@@ -141,12 +142,15 @@ def _unix(dt: Any) -> int | None:
     return int(dt.timestamp())
 
 
-def _domain_user(user: User) -> dict:
-    """DomainUser shape shared across the team surface."""
+def _domain_user(user: User, *, hide_email: bool = False) -> dict:
+    """DomainUser shape shared across the team surface.
+
+    hide_email=True 时 email 置空，避免跨租户 PII 泄露。
+    """
     return {
         "id": str(user.id),
         "name": user.name,
-        "email": user.email,
+        "email": None if hide_email else user.email,
         "avatar_url": user.avatar_url,
         "role": user.role,
         "status": user.status,
@@ -275,18 +279,19 @@ class TeamUsersService:
         return str(first.id) if first is not None else None
 
     async def list_all_users(self, team_id: str) -> dict:
-        """Every platform user as one flat list, each annotated with whether it
-        is an admin and whether it is the protected first admin.
+        """本团队成员列表（供「用户与权限」页），跨团队不泄露。
 
-        This backs the unified "用户与权限" page: a single user table with an
-        ``管理员`` toggle per row (no separate admin/member lists, no groups).
-        Members are joined to their team-membership timestamps when present.
+        历史查全平台 User.filter(is_deleted=False) → 跨租户 PII 泄露；改为只取该 team
+        的成员（TeamMember），并隐藏 email。
         """
         team_uuid = uuid.UUID(team_id)
         members = await TeamMember.filter(team_id=team_uuid)
         member_by_uid = {str(m.user_id): m for m in members}
 
-        rows = await User.filter(is_deleted=False).order_by("created_at")
+        rows = (
+            await User.filter(id__in=list(member_by_uid.keys()), is_deleted=False)
+            .order_by("created_at")
+        ) if member_by_uid else []
         first_admin_id = await self._first_admin_id()
 
         team = await Team.get_or_none(id=team_uuid)
@@ -301,7 +306,7 @@ class TeamUsersService:
                     "last_active_at": _unix(m.last_active_at) if m else None,
                     "is_admin": u.role == "admin",
                     "is_first_admin": str(u.id) == first_admin_id,
-                    "user": _domain_user(u),
+                    "user": _domain_user(u, hide_email=True),
                 }
             )
         return {"member_limit": member_limit, "users": users}
@@ -325,6 +330,9 @@ class TeamUsersService:
         await TeamMember.filter(team_id=uuid.UUID(team_id), user_id=user.id).update(
             role="admin" if is_admin else "user"
         )
+        # role lives in the session payload as a login-time snapshot; drop all
+        # of this user's sessions so the new role takes effect on next login.
+        await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(user.id))
         return {"is_admin": user.role == "admin"}
 
     async def create_user(
@@ -391,6 +399,9 @@ class TeamUsersService:
         if fields:
             fields.append("updated_at")
             await user.save(update_fields=fields)
+        # is_blocked gates auth; a stale payload must not survive the change.
+        if is_blocked is not None:
+            await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(user.id))
         return {"user": _domain_user(user)}
 
     async def delete_user(self, user_id: str) -> dict:
@@ -403,6 +414,10 @@ class TeamUsersService:
             if str(uid) == await self._first_admin_id():
                 raise ValueError("protected_first_admin")
             await User.filter(id=uid).update(is_deleted=True)
+            # Soft-deleted users must stop authenticating immediately; the
+            # payload's is_deleted snapshot is only refreshed on re-login,
+            # which a deleted user cannot perform.
+            await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(uid))
         return {}
 
     async def change_password(
@@ -422,7 +437,11 @@ class TeamUsersService:
         return {}
 
     async def reset_password(self, user_id: str) -> dict:
-        """Admin reset: assign a new generated password to the target user."""
+        """Admin reset: assign a new generated password to the target user.
+
+        不回传明文密码（避免响应/日志/审计留存 secret）；管理员如需告知用户，走
+        一次性下发通道或让用户自行用「忘记密码」。仅返回被重置的用户标识。
+        """
         uid = _maybe_uuid(user_id)
         user = await User.get_or_none(id=uid) if uid is not None else None
         if user is None or user.is_deleted:
@@ -430,7 +449,9 @@ class TeamUsersService:
         plain = _generate_password()
         user.password = hash_password(plain)
         await user.save(update_fields=["password", "updated_at"])
-        return {"email": user.email, "password": plain}
+        # 强制下线旧会话，新密码生效后用户需重新登录。
+        await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(user.id))
+        return {"user_id": str(user.id), "email": user.email, "reset": True}
 
     # ── groups ────────────────────────────────────────────────────────────────
 
@@ -493,6 +514,12 @@ class TeamUsersService:
         if group is not None:
             group.is_deleted = True
             await group.save(update_fields=["is_deleted", "updated_at"])
+            # 分组是软删（is_deleted），而 api_key_groups 在另一个库连接里、没有真
+            # 外键可级联，所以授权行必须显式清掉。否则 resolve_system_api_key_for_user
+            # 只按 group_id 匹配、不回查分组是否已删，已删分组的成员仍能拿到 Key。
+            from db import PostgresClient
+
+            await PostgresClient.delete_api_key_group_bindings(str(group.id))
         return {}
 
     async def set_group_users(self, team_id: str, group_id: str, user_ids: list[str]) -> dict:

@@ -153,6 +153,14 @@ async def stop_service(service_id: int, request: Request):
     builtin 不可停止——它是 runtime 的常驻部分；custom 正常 deactivate。
     """
     await _require_admin(request)
+    return await stop_service_core(service_id)
+
+
+async def stop_service_core(service_id: int) -> dict:
+    """stop 内核：router 与安装编排器共用，无鉴权、用结构化结果。
+
+    失败时抛 HTTPException（与 router 抛错语义一致），调用方可按需捕获。
+    """
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
         raise HTTPException(404, "service not found")
@@ -196,6 +204,10 @@ class CreateVersionPayload(BaseModel):
 @router.post("/services/{service_id}/versions")
 async def create_version(service_id: int, payload: CreateVersionPayload, request: Request):
     await _require_admin(request)
+    return await create_version_core(service_id, payload)
+
+
+async def create_version_core(service_id: int, payload: CreateVersionPayload) -> dict:
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
         raise HTTPException(404, "service not found")
@@ -217,6 +229,10 @@ async def security_check(version_id: int, request: Request):
 @router.post("/versions/{version_id}/activate")
 async def activate(version_id: int, request: Request):
     await _require_admin(request)
+    return await activate_core(version_id)
+
+
+async def activate_core(version_id: int) -> dict:
     version = await mcp_plugin_store.get_version(version_id)
     if not version:
         raise HTTPException(404, "version not found")
@@ -248,21 +264,19 @@ async def activate(version_id: int, request: Request):
     return await mcp_plugin_store.activate_version(version_id, tools_cache=tools_cache)
 
 
-@router.post("/services/{service_id}/deactivate")
-async def deactivate(service_id: int, request: Request):
-    # Backward-compatible alias for the old runtime API.
-    return await stop_service(service_id, request)
-
-
 @router.post("/services/{service_id}/reload")
 async def reload_service(service_id: int, request: Request):
-    """更新 MCP 服务运行配置。
+    await _require_admin(request)
+    return await reload_service_core(service_id)
+
+
+async def reload_service_core(service_id: int) -> dict:
+    """更新 MCP 服务运行配置（router 与安装编排器共用，无鉴权）。
 
     - builtin：常驻内置能力，不重建工具、不重新注册；仅把 env/auth/resources
       原地下发给 live driver 与 PluginContext。
     - custom：用当前 active version 的代码重新 activate_custom，env/auth 即时生效。
     """
-    await _require_admin(request)
     service = await mcp_plugin_store.get_service(service_id)
     if not service:
         raise HTTPException(404, "service not found")
@@ -282,7 +296,7 @@ async def reload_service(service_id: int, request: Request):
 
     # 内置服务未注册（异常路径）→ 退化为 start（首次注册）。
     if is_builtin and registry.get(name) is None:
-        return await start_service(service_id, request)
+        return await start_service_core(service_id)
 
     try:
         if is_builtin:

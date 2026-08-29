@@ -9,19 +9,21 @@ const source = readFileSync(
   new URL("../src/pages/console/manager/oidc.tsx", import.meta.url),
   "utf8",
 );
-const cjkPattern = /[\u3400-\u9fff]/;
+const cjkPattern = /[㐀-鿿]/;
 
-test("manager OIDC page uses managerOidc i18n keys", () => {
+test("login-methods page uses loginMethods i18n keys", () => {
   assert.match(source, /useTranslation/);
-  assert.match(source, /t\("managerOidc\.title"\)/);
-  assert.match(source, /t\("managerOidc\.fields\.enabled"\)/);
+  assert.match(source, /t\("loginMethods\.title"\)/);
+  assert.match(source, /t\("loginMethods\.add"\)/);
   assert.match(source, /t\("managerOidc\.toast\.saved"\)/);
   assert.doesNotMatch(source, cjkPattern);
 });
 
-test("manager OIDC page provides Chinese and English resources", () => {
-  assert.equal(cn.managerOidc.title, "企业登录");
-  assert.equal(en.managerOidc.title, "Enterprise sign-in");
-  assert.equal(cn.managerOidc.fields.enabled, "启用企业登录");
-  assert.equal(en.managerOidc.fields.enabled, "Enable enterprise sign-in");
+test("login-methods page provides Chinese and English resources", () => {
+  assert.equal(cn.loginMethods.title, "登录方式");
+  assert.equal(en.loginMethods.title, "Login methods");
+  assert.equal(cn.loginMethods.add, "新增登录方式");
+  assert.equal(en.loginMethods.add, "Add login method");
+  assert.equal(cn.managerOidc.toast.saved, "企业登录配置已保存");
+  assert.equal(en.managerOidc.toast.saved, "Enterprise sign-in configuration saved");
 });

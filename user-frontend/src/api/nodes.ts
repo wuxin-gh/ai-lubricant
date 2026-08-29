@@ -221,3 +221,101 @@ export function editorSelectable(editor: EditorLike, nodes: NodeInfo[]): EditorS
   }
   return { selectable: true, reason: "", label: health.label || "正常", node, health }
 }
+
+// ==================== 节点宿主机文件浏览（用户侧）====================
+//
+// 与管理端 `@/@admin-port/api/nodes` 的 nodeHostFile/nodeHostFileUpload 同形，
+// 但打用户侧路径 `/api/v1/teams/my-nodes/{id}/files*`：服务端按 GroupNode 授权
+// 校验，并要求节点已审批、在线、非分组容器（与用户侧终端 WS 同一套判定）。
+// 走原生 fetch + C 端 session cookie，不带 admin token。
+
+export interface NodeHostFileEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  size: number
+}
+
+export interface NodeHostFileResult {
+  path: string
+  entries?: NodeHostFileEntry[]
+  content?: string
+  truncated?: boolean
+  ok?: boolean
+}
+
+/** 用户侧文件操作返回的错误优先取 FastAPI 的 detail，便于直接展示。 */
+async function nodeFileError(response: Response): Promise<Error> {
+  try {
+    const body = await response.json()
+    const detail = body?.detail
+    if (typeof detail === "string" && detail) return new Error(detail)
+  } catch {
+    /* 非 JSON 响应，落回状态码 */
+  }
+  return new Error(`HTTP ${response.status}`)
+}
+
+/** POST /api/v1/teams/my-nodes/{nodeId}/files —— 列目录 / 读文件 / 增删改。 */
+export async function userNodeHostFile(
+  nodeId: string,
+  payload: { path: string; operation: string; content?: string; destination?: string },
+): Promise<NodeHostFileResult> {
+  const response = await fetch(
+    `/api/v1/teams/my-nodes/${encodeURIComponent(nodeId)}/files`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  )
+  if (!response.ok) throw await nodeFileError(response)
+  return response.json()
+}
+
+/**
+ * POST /api/v1/teams/my-nodes/{nodeId}/files/upload —— 上传单文件到节点目录。
+ *
+ * 用 XMLHttpRequest 而不是 fetch：需要上传进度回调（fetch 没有 upload progress）。
+ * 不设 Content-Type，交给浏览器按 FormData 自动补 multipart boundary。
+ */
+export async function userNodeHostFileUpload(
+  nodeId: string,
+  params: { path: string; file: File; overwrite?: boolean; onProgress?: (percent: number) => void },
+): Promise<{ ok: boolean; path: string; bytes_written: number }> {
+  const form = new FormData()
+  form.append("path", params.path)
+  form.append("overwrite", params.overwrite ? "true" : "false")
+  form.append("file", params.file, params.file.name)
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open("POST", `/api/v1/teams/my-nodes/${encodeURIComponent(nodeId)}/files/upload`)
+    xhr.withCredentials = true
+    xhr.upload.onprogress = (event) => {
+      if (!params.onProgress || !event.lengthComputable || !event.total) return
+      params.onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+    }
+    xhr.onload = () => {
+      let body: { detail?: unknown; ok?: boolean; path?: string; bytes_written?: number } = {}
+      try {
+        body = JSON.parse(xhr.responseText || "{}")
+      } catch {
+        /* 保留空对象，下面按状态码判定 */
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const detail = typeof body.detail === "string" && body.detail ? body.detail : `HTTP ${xhr.status}`
+        reject(new Error(detail))
+        return
+      }
+      resolve({
+        ok: Boolean(body.ok),
+        path: String(body.path ?? params.path),
+        bytes_written: Number(body.bytes_written ?? 0),
+      })
+    }
+    xhr.onerror = () => reject(new Error("上传失败"))
+    xhr.send(form)
+  })
+}

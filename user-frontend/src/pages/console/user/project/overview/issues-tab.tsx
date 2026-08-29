@@ -5,7 +5,7 @@ import {
 import { apiRequest } from "@/utils/requestUtils"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
-import { IconPlus } from "@tabler/icons-react"
+import { IconPlus, IconUser } from "@tabler/icons-react"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import ProjectIssueList from "@/components/console/project/issue-list"
 import ViewIssueDialog from "@/components/console/project/issue-detail"
@@ -29,6 +29,9 @@ export default function ProjectOverviewIssuesTab({ projectId, onTaskCreated }: P
   const [isCreateIssueDialogOpen, setIsCreateIssueDialogOpen] = useState(false)
   const [viewingIssue, setViewingIssue] = useState<DomainProjectIssue | undefined>(undefined)
   const [viewIssueDialogOpen, setViewIssueDialogOpen] = useState(false)
+  // 「分配给我」在服务端过滤（assignee_id=自己），不是筛当前页——否则没加载到的
+  // 需求会被漏掉。非 owner 的调用者后端本来就只返回分配给自己的。
+  const [onlyMine, setOnlyMine] = useState(false)
   const statusOptions = [
     { value: STATUS_ALL, label: t("projectOverview.issues.allStatuses") },
     { value: "unassigned", label: "待分配" },
@@ -62,7 +65,8 @@ export default function ProjectOverviewIssuesTab({ projectId, onTaskCreated }: P
 
   const fetchProjectIssues = useCallback(async () => {
     if (!projectId) return
-    await apiRequest("v1UsersProjectsIssuesDetail", {}, [projectId], (resp) => {
+    const query = onlyMine ? { only_assigned_to_me: true } : {}
+    await apiRequest("v1UsersProjectsIssuesDetail", query, [projectId], (resp) => {
       if (resp.code === 0) {
         const rawIssues = resp.data?.issues || []
         const sorted = [...rawIssues].sort((a, b) => {
@@ -81,7 +85,7 @@ export default function ProjectOverviewIssuesTab({ projectId, onTaskCreated }: P
         toast.error(resp.message || t("projectOverview.toast.fetchIssuesFailed"))
       }
     })
-  }, [projectId, t])
+  }, [projectId, t, onlyMine])
 
   const handleViewIssue = (issue: DomainProjectIssue) => {
     setViewingIssue(issue)
@@ -144,6 +148,17 @@ export default function ProjectOverviewIssuesTab({ projectId, onTaskCreated }: P
             ))}
           </SelectContent>
         </Select>
+        {/* 分配给我：服务端按 assignee_id 收窄。非 owner 本来就只看得到分配给自己的，
+            这个开关是给 owner/创建者用的（他们默认看全部）。 */}
+        <Button
+          variant={onlyMine ? "default" : "outline"}
+          size="sm"
+          className="h-8 text-sm"
+          onClick={() => setOnlyMine((v) => !v)}
+        >
+          <IconUser className="size-4" />
+          分配给我
+        </Button>
         <Button variant="default" size="sm" className="ml-auto" onClick={() => setIsCreateIssueDialogOpen(true)}>
           <IconPlus />
           {t("projectOverview.issues.create")}

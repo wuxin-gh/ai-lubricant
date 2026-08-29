@@ -3,10 +3,11 @@
  *
  * 与市场管理页的 EmbeddedAgentChat 同样走 FloatingPanel + 气泡入口，但这里带上节点
  * 终端上下文：受控会话/消息按 nodeId 持久化，发送时取最新 cwd/terminal_id/recent
- * lines，Agent 命令运行时锁输入，并保留新建/配置 Agent 的弹窗入口。
+ * lines，Agent 命令运行时锁输入，并保留配置 Agent 的弹窗入口。新建 Agent 统一走
+ * 管理页 (/console/agent-manager?create=1)，气泡内不放「新建」按钮。
  */
 import { useCallback, useEffect, useRef, useState } from "react"
-import { IconArrowLeft, IconPlus, IconSettings, IconShieldLock } from "@tabler/icons-react"
+import { IconArrowLeft, IconShieldLock } from "@tabler/icons-react"
 import { type TerminalHandle } from "@/components/common/terminal"
 import { AgentConversation } from "@/components/console/agent/agent-conversation"
 import { mergeAgentToolResults, type AgentDisplayMessage } from "@/components/console/agent/agent-message-list"
@@ -18,6 +19,7 @@ import { Button } from "@/components/ui/button"
 import { FloatingPanel } from "@/components/ui/floating-panel"
 import AgentManagerDialog from "@/pages/console/user/agent-manager-dialog"
 import { NodeShellApproval } from "@/pages/manager/platform/nodes/node-shell-approval"
+import ShellApprovalSettings from "@/components/console/settings/shell-approval"
 import {
   getConversation,
   listAgents,
@@ -37,6 +39,8 @@ export function NodeTerminalAgentChat({
   terminalHandleRef,
   filePath,
   agentCommandRunning,
+  scope = "admin",
+  className,
 }: {
   nodeId: string
   nodeName: string
@@ -45,6 +49,14 @@ export function NodeTerminalAgentChat({
   terminalHandleRef: React.RefObject<TerminalHandle | null>
   filePath: string
   agentCommandRunning: boolean
+  /**
+   * 「命令授权配置」视图的口径：
+   * - `admin` → 该节点的免审清单（`/api/v1/admin/nodes/{id}/shell-approval`），管理员为节点配置
+   * - `user`  → 当前用户自己的免审清单（`/api/v1/users/shell-approval`），只作用于本人发起的命令
+   */
+  scope?: "admin" | "user"
+  /** 透给浮窗：嵌在弹框里的终端要抬层级，否则被 Dialog 的 z-50 盖住。 */
+  className?: string
 }) {
   const [agents, setAgents] = useState<AgentInstance[]>([])
   const [selectedAgentId, setSelectedAgentId] = useState<number | null>(null)
@@ -52,7 +64,6 @@ export function NodeTerminalAgentChat({
   const [chatMessages, setChatMessages] = useState<AgentDisplayMessage[]>([])
   const [chatConversationId, setChatConversationId] = useState<string | null>(null)
   const [managerOpen, setManagerOpen] = useState(false)
-  const [managerCreate, setManagerCreate] = useState(false)
   // 浮窗内切到「命令授权配置」视图：用 hidden 切换而不是卸载对话区，避免
   // 丢失输入草稿与滚动位置。授权配置只对执行节点有意义，但此处 nodeId 已由
   // 调用方保证是当前终端节点，无需额外判断角色。
@@ -67,7 +78,7 @@ export function NodeTerminalAgentChat({
         const usable = items.filter((item) => item.enabled)
         setAgents(usable)
         setSelectedAgentId((current) => (
-          current && usable.some((item) => item.id === current) ? current : usable[0]?.id ?? null
+          current && usable.some((item) => item.id === current) ? current : null
         ))
         setAgentsError("")
       })
@@ -83,15 +94,13 @@ export function NodeTerminalAgentChat({
         if (cancelled) return
         const usable = items.filter((item) => item.enabled)
         setAgents(usable)
-        setSelectedAgentId((current) => current && usable.some((item) => item.id === current) ? current : usable[0]?.id ?? null)
+        setSelectedAgentId((current) => current && usable.some((item) => item.id === current) ? current : null)
       })
       .catch((error) => {
         if (!cancelled) setAgentsError(error instanceof Error ? error.message : String(error))
       })
     return () => { cancelled = true }
   }, [])
-
-  const selectedAgent = agents.find((agent) => agent.id === selectedAgentId)
 
   useEffect(() => {
     if (!nodeId) return
@@ -121,6 +130,7 @@ export function NodeTerminalAgentChat({
             status: message.status,
             error: message.error || undefined,
             model: message.model,
+            reasoning: message.reasoning || undefined,
             toolCalls: mergeAgentToolResults(message.tool_calls || [], message.tool_results),
             subagents: [],
             approvals,
@@ -147,7 +157,7 @@ export function NodeTerminalAgentChat({
   }, [terminalHandleRef])
 
   return (
-    <FloatingPanel open={open} onOpenChange={onOpenChange} title="节点 AI 助手" storageKey={`node-agent-chat:${nodeId}`}>
+    <FloatingPanel open={open} onOpenChange={onOpenChange} title="节点 AI 助手" storageKey={`node-agent-chat:${nodeId}`} className={className}>
       <div className="flex h-full min-h-0 flex-col">
         <div className={approvalView ? "hidden" : "flex h-full min-h-0 flex-col"}>
         {agentsError ? <div className="border-b px-3 py-2 text-xs text-destructive">Agent 加载失败：{agentsError}</div> : null}
@@ -172,10 +182,13 @@ export function NodeTerminalAgentChat({
           onMessagesChange={setChatMessages}
           getCreateConversationPayload={() => ({ title: `节点 ${nodeName || nodeId}`, node_id: nodeId })}
           getTerminalContext={getTerminalContext}
+          historyNodeId={nodeId}
           inputDisabled={agentCommandRunning}
           placeholder="让 AI 操作当前节点..."
           emptyHint={{ title: "节点 AI 助手", desc: "可以让 AI 查看节点状态、读取文件或执行命令（执行命令需审批）。" }}
-          composerActions={<>
+          onConfigureAgent={() => setManagerOpen(true)}
+          onManageAgents={() => setManagerOpen(true)}
+          composerActions={
             <Button
               variant="ghost"
               size="icon"
@@ -185,32 +198,7 @@ export function NodeTerminalAgentChat({
             >
               <IconShieldLock className="size-4" />
             </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-8 shrink-0 rounded-lg"
-              title="新建 Agent"
-              onClick={() => {
-                setManagerOpen(true)
-                setManagerCreate(true)
-              }}
-            >
-              <IconPlus className="size-4" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-8 shrink-0 rounded-lg"
-              title={selectedAgent ? `配置 ${selectedAgent.display_name || selectedAgent.name}` : "先选择一个 Agent"}
-              disabled={!selectedAgentId}
-              onClick={() => {
-                setManagerCreate(false)
-                setManagerOpen(true)
-              }}
-            >
-              <IconSettings className="size-4" />
-            </Button>
-          </>}
+          }
           className="min-h-0 flex-1"
         />
         </div>
@@ -229,15 +217,16 @@ export function NodeTerminalAgentChat({
             <span className="ml-auto truncate text-xs text-muted-foreground">{nodeName || nodeId}</span>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            <NodeShellApproval nodeId={nodeId} />
+            {/* 管理端配的是「这个节点」的免审清单；用户侧只能配「自己」的。 */}
+            {scope === "user" ? <ShellApprovalSettings /> : <NodeShellApproval nodeId={nodeId} />}
           </div>
         </div>
       </div>
       <AgentManagerDialog
         open={managerOpen}
-        onOpenChange={(value) => { setManagerOpen(value); if (!value) setManagerCreate(false) }}
-        initialAgentId={managerCreate ? null : selectedAgentId}
-        initialCreate={managerCreate}
+        onOpenChange={setManagerOpen}
+        initialAgentId={selectedAgentId}
+        showAgentList
         onChanged={() => { void refreshAgents() }}
       />
     </FloatingPanel>

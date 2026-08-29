@@ -44,7 +44,11 @@ func IsRestartExit(err error) bool { return errors.Is(err, errRestartExit) }
 // after which the caller should exit. Any error means the running binary is
 // untouched (the download/verify failed before the swap) OR the swap partially
 // happened and is reported for diagnosis.
-func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log *slog.Logger) error {
+// SelfUpgrade downloads and atomically installs a new node binary, then
+// restarts into it. The per-frame proxy (admin override for this one upgrade)
+// takes precedence; when unset it falls back to the node's persisted egress-proxy
+// snapshot pushed by the server. Callers without a Client pass a zero fallback.
+func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log *slog.Logger, fallback proxySpec) error {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -58,6 +62,12 @@ func SelfUpgrade(ctx context.Context, spec *agentcomposev2.NodeSelfUpgrade, log 
 		mode:      strings.TrimSpace(spec.GetProxyMode()),
 		url:       strings.TrimSpace(spec.GetProxyUrl()),
 		urlPrefix: strings.TrimSpace(spec.GetProxyUrlPrefix()),
+	}
+	// Per-frame proxy wins; when the frame didn't carry one, fall back to the
+	// persisted node egress-proxy snapshot so an upgrade still honors the
+	// admin's configured node proxy without a per-upgrade override.
+	if pspec.mode == "" && pspec.url == "" && pspec.urlPrefix == "" {
+		pspec = fallback
 	}
 	log = log.With("target_version", targetVersion, "download_url", url, "proxy_mode", pspec.mode)
 	log.Info("self-upgrade: received upgrade command, starting")

@@ -70,6 +70,56 @@ export function fetchPluginListing(): Promise<PluginListItem[]> {
   )
 }
 
+export function fetchManagedPluginListing(): Promise<PluginListItem[]> {
+  return request<PluginListItem[] | null>(`/api/v1/plugins?manage=true`).then((data) => data ?? [])
+}
+
+export type ManagedResourcePayload = {
+  name: string
+  description?: string
+  enabled?: boolean
+  is_force_delivery?: boolean
+}
+
+export type ResourceImportPayload = {
+  name?: string
+  description?: string
+  enabled?: boolean
+  is_force_delivery?: boolean
+}
+
+async function importResourceUpload<T>(resource: "skills" | "plugins", file: File, payload: ResourceImportPayload): Promise<T> {
+  const form = new FormData()
+  form.set("file", file)
+  if (payload.name) form.set("name", payload.name)
+  if (payload.description !== undefined) form.set("description", payload.description)
+  form.set("enabled", String(payload.enabled ?? true))
+  form.set("is_force_delivery", String(payload.is_force_delivery ?? false))
+  return request<T>(`/api/v1/${resource}/import/upload`, { method: "POST", body: form })
+}
+
+async function importResourceUrl<T>(resource: "skills" | "plugins", url: string, payload: ResourceImportPayload): Promise<T> {
+  return request<T>(`/api/v1/${resource}/import/url`, {
+    method: "POST",
+    body: JSON.stringify({ url, ...payload }),
+  })
+}
+
+export function importPluginUpload(file: File, payload: ResourceImportPayload): Promise<PluginListItem> {
+  return importResourceUpload("plugins", file, payload)
+}
+
+export function importPluginUrl(url: string, payload: ResourceImportPayload): Promise<PluginListItem> {
+  return importResourceUrl("plugins", url, payload)
+}
+
+export function updatePluginResource(id: string, payload: Partial<ManagedResourcePayload>): Promise<PluginListItem> {
+  return request<PluginListItem>(`/api/v1/plugins/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) })
+}
+export function deletePluginResource(id: string): Promise<{ deleted: boolean }> {
+  return request<{ deleted: boolean }>(`/api/v1/plugins/${encodeURIComponent(id)}`, { method: "DELETE" })
+}
+
 /** Item returned by GET /api/v1/skills (task-creation picker). */
 export type SkillListItem = {
   id: string
@@ -90,6 +140,60 @@ export function fetchSkillListing(): Promise<SkillListItem[]> {
     const body = await response.json()
     return (body?.data || body?.skills || body || []) as SkillListItem[]
   })
+}
+
+export function fetchManagedSkillListing(): Promise<SkillListItem[]> {
+  return fetch("/api/v1/skills?manage=true", { credentials: "include" }).then(async (response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const body = await response.json()
+    return (body?.data || body?.skills || body || []) as SkillListItem[]
+  })
+}
+
+export function importSkillUpload(file: File, payload: ResourceImportPayload): Promise<SkillListItem> {
+  return importResourceUpload("skills", file, payload)
+}
+
+export function importSkillUrl(url: string, payload: ResourceImportPayload): Promise<SkillListItem> {
+  return importResourceUrl("skills", url, payload)
+}
+
+export type ParsedResource = {
+  kind: "skill" | "plugin"
+  filename: string
+  name: string
+  description: string
+  tags?: string[]
+  entry?: string
+  root?: string
+  extra?: Record<string, unknown>
+}
+
+export function parseSkillUpload(file: File): Promise<ParsedResource> {
+  const form = new FormData()
+  form.set("file", file)
+  return request<ParsedResource>(`/api/v1/skills/parse`, { method: "POST", body: form })
+}
+
+export function parseSkillUrl(url: string): Promise<ParsedResource> {
+  return request<ParsedResource>(`/api/v1/skills/parse`, { method: "POST", body: JSON.stringify({ url }) })
+}
+
+export function parsePluginUpload(file: File): Promise<ParsedResource> {
+  const form = new FormData()
+  form.set("file", file)
+  return request<ParsedResource>(`/api/v1/plugins/parse`, { method: "POST", body: form })
+}
+
+export function parsePluginUrl(url: string): Promise<ParsedResource> {
+  return request<ParsedResource>(`/api/v1/plugins/parse`, { method: "POST", body: JSON.stringify({ url }) })
+}
+
+export function updateSkillResource(id: string, payload: Partial<ManagedResourcePayload>): Promise<SkillListItem> {
+  return request<SkillListItem>(`/api/v1/skills/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) })
+}
+export function deleteSkillResource(id: string): Promise<{ deleted: boolean }> {
+  return request<{ deleted: boolean }>(`/api/v1/skills/${encodeURIComponent(id)}`, { method: "DELETE" })
 }
 
 // ---- GitHub 市场合并 ----

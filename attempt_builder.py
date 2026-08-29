@@ -88,27 +88,63 @@ def apply_model_defaults(kwargs: dict, defaults: dict | None) -> dict:
 # - client_preset: 由 providers/custom.py 链路消费（渠道级客户端模板）
 # - enable_1m_context: 由 rate_limiter.py route_info 消费（1M 上下文开关）
 # - output_modalities / modalities: 由 _route_supports_operation 消费（媒体操作筛选）
+# - max_tokens / reasoning_effort / thinking: 走「默认值」语义（客户端优先，见
+#   apply_extra_config_defaults），不参与 apply_extra_config_overrides 的强制覆盖。
 _EXTRA_CONFIG_RESERVED_KEYS = frozenset({
     "client_preset",
     "enable_1m_context",
     "output_modalities",
     "modalities",
+    "max_tokens",
+    "reasoning_effort",
+    "thinking",
 })
+
+
+# extra_config 里以「默认值」语义（客户端优先，只填 None key）注入的键。
+# 与 apply_extra_config_overrides 的「强制覆盖」相反：客户端显式传值时保留客户端值，
+# 仅当客户端未传时用渠道配置兜底。max_context_tokens 不在此列——它只参与选路过滤，
+# 不注入出站请求。
+_EXTRA_CONFIG_DEFAULT_KEYS = ("max_tokens", "reasoning_effort", "thinking")
+
+
+def apply_extra_config_defaults(kwargs: dict, extra_config: dict | None) -> dict:
+    """用 extra_config 的白名单键按「默认值」语义注入 kwargs（客户端优先）。
+
+    与 ``apply_model_defaults`` 同语义：仅当 kwargs 里该键为 None（客户端未传）时才填入
+    渠道配置值，客户端显式值永远优先。只作用于 ``_EXTRA_CONFIG_DEFAULT_KEYS`` 这几个键
+    （max_tokens / reasoning_effort / thinking）——它们在渠道模型编辑弹框里作为「出站默认值」
+    配置，无其它实际作用。
+
+    原地修改并返回同一 dict。
+    """
+    if not isinstance(extra_config, dict) or not extra_config:
+        return kwargs
+    for key in _EXTRA_CONFIG_DEFAULT_KEYS:
+        value = extra_config.get(key)
+        if value is None:
+            continue
+        if kwargs.get(key) is None:
+            kwargs[key] = value
+    return kwargs
 
 
 def apply_extra_config_overrides(kwargs: dict, extra_config: dict | None) -> dict:
     """用 extra_config 顶层字段强制覆盖出站请求 kwargs。
 
-    与 ``apply_model_defaults`` 语义相反：defaults 只填 None key（客户端显式值优先），
-    extra_config 是渠道管理员显式覆盖——强制改写出站字段，无论客户端是否带值。
+    与 ``apply_model_defaults`` / ``apply_extra_config_defaults`` 语义相反：那两者只填 None key
+    （客户端优先），本函数是渠道管理员显式覆盖——强制改写出站字段，无论客户端是否带值。
 
     跳过：None 值、下划线开头的内部键、已被其它机制消费的保留键（见
     ``_EXTRA_CONFIG_RESERVED_KEYS``）。原地修改并返回同一 dict。
 
+    注意：max_tokens / reasoning_effort / thinking 已移入保留键，走
+    ``apply_extra_config_defaults`` 的默认值语义，不再在此强制覆盖。
+
     典型用法（extra_config JSON）：
-        {"max_tokens": 8192}                              # 钳制/覆盖出站 max_tokens
-        {"reasoning_effort": "high"}                      # openai 强制 thinking
-        {"thinking": {"type": "enabled", "budget_tokens": 4096}}  # anthropic 强制 thinking
+        {"max_output_tokens": 8192}                       # 钳制/覆盖出站 max_output_tokens
+        {"top_p": 0.9}                                    # 强制 top_p
+        {"client_preset": "claude-code"}                  # 实际由 _route_row_from_db 提取，不在此覆盖
     """
     if not isinstance(extra_config, dict) or not extra_config:
         return kwargs

@@ -60,23 +60,20 @@ export default function ManagerConsolePage() {
     "/manager/skills": [
       { label: t("managerShell.nav.skills"), href: "/manager/skills" },
     ],
-    "/manager/mcp": [
-      { label: t("managerShell.nav.mcp"), href: "/manager/mcp" },
-    ],
     "/manager/hosts": [
-      { label: t("managerShell.nav.settings"), href: "/manager/settings" },
+      { label: t("managerShell.nav.members"), href: "/manager/members" },
     ],
     "/manager/settings": [
-      { label: t("managerShell.nav.settings"), href: "/manager/settings" },
+      { label: t("managerShell.nav.members"), href: "/manager/members" },
     ],
     "/manager/models": [
-      { label: t("managerShell.nav.settings"), href: "/manager/settings" },
+      { label: t("managerShell.nav.members"), href: "/manager/members" },
     ],
     "/manager/images": [
-      { label: t("managerShell.nav.settings"), href: "/manager/settings" },
+      { label: t("managerShell.nav.members"), href: "/manager/members" },
     ],
     "/manager/oidc": [
-      { label: t("managerShell.nav.settings"), href: "/manager/settings" },
+      { label: t("managerShell.nav.members"), href: "/manager/members" },
     ],
     "/manager/logs": [
       { label: t("managerShell.nav.logs"), href: "/manager/logs" },

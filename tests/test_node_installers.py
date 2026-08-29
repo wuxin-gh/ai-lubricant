@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from monkeycode_compat import nodes_service
 from monkeycode_compat.nodes_service import render_install_bat, render_install_script
 from node_server import scripts
 
@@ -19,6 +20,17 @@ BOOTSTRAP = {
     "role": "execution",
     "startup_method": "standalone",
 }
+
+
+def test_versioned_release_directory_is_used_for_public_installer_binary(tmp_path, monkeypatch):
+    release = tmp_path / "20260813-1138"
+    release.mkdir()
+    binary = release / "node-execution-windows-amd64.exe"
+    binary.write_bytes(b"node")
+    monkeypatch.setattr(nodes_service, "_default_node_bin_candidates", lambda: [tmp_path])
+
+    assert nodes_service.resolve_node_bin_dir() == release
+    assert nodes_service.resolve_node_binary(binary.name) == binary
 
 
 def test_windows_installer_uses_one_fixed_entry_and_migrates_legacy_tasks():
@@ -53,9 +65,121 @@ def test_windows_runner_and_task_do_not_embed_secret():
 
 def test_windows_management_installer_selects_management_binary():
     bootstrap = {**BOOTSTRAP, "role": "management"}
-    body = render_install_bat(bootstrap, public_base_url="https://model.example.test")
+    body = render_install_bat(
+        bootstrap,
+        public_base_url="https://model.example.test",
+        assets={
+            ("windows", "amd64"): {
+                "version": "20260813-1430",
+                "url": "https://github.com/e/d/agent-compose-node-management-windows-amd64.exe",
+                "sha256": "a" * 64,
+            },
+        },
+    )
+    # The binary is named after the role; the download URL comes from version.json.
+    assert "agent-compose-node-management.exe" in body
     assert "agent-compose-node-management-windows-amd64.exe" in body
     assert "node-execution-windows-amd64.exe" not in body
+
+
+def test_windows_installer_picks_arch_and_errors_without_a_release():
+    """安装脚本在下载时自检架构；没有该架构的版本就报错，不回退服务端镜像。"""
+    with_amd64 = render_install_bat(
+        BOOTSTRAP,
+        public_base_url="https://model.example.test",
+        assets={
+            ("windows", "amd64"): {
+                "version": "20260813-1430",
+                "url": "https://github.com/e/d/node-execution-windows-amd64.exe",
+                "sha256": "f" * 64,
+            },
+        },
+    )
+    # 架构自检 + 两个架构各自的 URL 槽位
+    assert 'if /I "%PROCESSOR_ARCHITECTURE%"=="AMD64"' in with_amd64
+    assert 'if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64"' in with_amd64
+    assert 'set "URL_AMD64=https://github.com/e/d/node-execution-windows-amd64.exe"' in with_amd64
+    # arm64 没有资产 → 槽位为空，脚本运行时报错
+    assert 'set "URL_ARM64="' in with_amd64
+    assert "no published node release covers Windows" in with_amd64
+    # sha256 校验（与升级链路同口径）
+    assert 'set "SHA_AMD64=' + "f" * 64 + '"' in with_amd64
+    assert "certutil.exe -hashfile" in with_amd64
+    # 不再走服务端二进制镜像
+    assert "/api/v1/public/nodes/binaries/" not in with_amd64
+
+    # 空 catalog：脚本仍生成，但两个架构都会报"无对应版本"
+    empty = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
+    assert 'set "URL_AMD64="' in empty
+    assert 'set "URL_ARM64="' in empty
+    assert "no published node release covers Windows" in empty
+
+
+def test_windows_installer_downloads_runtime_before_register():
+    """install.bat 在下载节点程序后、注册前下载 agent-compose runtime 到 Go 的 stateDir，
+    这样节点首次注册就带 runtime_version，避免「批准需要 runtime / runtime 需要批准后才下发」的死锁。"""
+    body = render_install_bat(
+        BOOTSTRAP,
+        public_base_url="https://model.example.test",
+        assets={
+            ("windows", "amd64"): {
+                "version": "20260813-1430",
+                "url": "https://github.com/e/d/node-execution-windows-amd64.exe",
+                "sha256": "f" * 64,
+            },
+        },
+        runtime_assets={
+            ("windows", "amd64"): {
+                "url": "https://github.com/e/d/agent-compose-runtime-windows-amd64.tar.gz",
+                "sha256": "r" * 64,
+            },
+        },
+    )
+    # runtime 的 URL/SHA 槽位按架构内嵌
+    assert 'set "RT_URL_AMD64=https://github.com/e/d/agent-compose-runtime-windows-amd64.tar.gz"' in body
+    assert 'set "RT_SHA_AMD64=' + "r" * 64 + '"' in body
+    # arm64 没有运行时资产 → 槽位为空 + 运行时报错（与节点程序同口径）
+    assert 'set "RT_URL_ARM64="' in body
+    assert "no published agent-compose runtime covers Windows" in body
+    # 解压到 Go 的 stateDir (%APPDATA%\agent-compose\node) 下的 runtime/，对上 RuntimeDir()
+    assert "set \"RT_DIR=%STATE_DIR%\\runtime\"" in body
+    assert "set \"STATE_DIR=%APPDATA%\\agent-compose\\node\"" in body
+    assert "tar.exe -xzf" in body
+    # 校验 runtime/dist/cli.js 存在（pack-release.sh 产出的 archive 顶层就是 runtime/）
+    assert "runtime\\dist\\cli.js" in body
+    # tar.exe 必须存在——没有就报明确错误，而不是静默失败
+    assert "where tar.exe" in body
+
+
+def test_unix_standalone_downloads_from_release_and_errors_without_platform():
+    body = render_install_script(
+        BOOTSTRAP,
+        public_base_url="https://model.example.test",
+        agent_image="example/node:latest",
+        execution_assets={
+            ("linux", "amd64"): {
+                "version": "20260813-1430",
+                "url": "https://github.com/e/d/node-execution-linux-amd64",
+                "sha256": "e" * 64,
+            },
+            ("darwin", "arm64"): {
+                "version": "20260801-1000",
+                "url": "https://github.com/e/d/node-execution-darwin-arm64",
+                "sha256": "9" * 64,
+            },
+        },
+    )
+    # 各平台 URL 内嵌 + 运行时自检 os/arch 选一条
+    assert "URL_LINUX_AMD64='https://github.com/e/d/node-execution-linux-amd64'" in body
+    assert "URL_DARWIN_ARM64='https://github.com/e/d/node-execution-darwin-arm64'" in body
+    assert "URL_LINUX_ARM64=''" in body  # 缺该平台
+    assert 'case "$os/$arch" in' in body
+    assert 'linux/amd64)   url="$URL_LINUX_AMD64"' in body
+    assert "当前没有支持 $os/$arch 的节点发行版本" in body
+    # sha256 校验
+    assert "sha256sum" in body
+    # 不再走服务端二进制镜像
+    assert "/api/v1/public/nodes/binaries/" not in body
 
 
 def test_unix_standalone_persists_config_and_has_fixed_launcher():
@@ -74,10 +198,20 @@ def test_unix_standalone_persists_config_and_has_fixed_launcher():
 
 def test_one_click_docker_uses_fixed_container_name():
     bootstrap = {**BOOTSTRAP, "startup_method": "docker"}
+    exec_assets = {
+        ("linux", "amd64"): {"version": "v1", "url": "https://github.com/e/d/node-execution-linux-amd64", "sha256": "a" * 64},
+        ("linux", "arm64"): {"version": "v1", "url": "https://github.com/e/d/node-execution-linux-arm64", "sha256": "b" * 64},
+    }
+    mgmt_assets = {
+        ("linux", "amd64"): {"version": "v1", "url": "https://github.com/e/d/agent-compose-node-management-linux-amd64", "sha256": "c" * 64},
+        ("linux", "arm64"): {"version": "v1", "url": "https://github.com/e/d/agent-compose-node-management-linux-arm64", "sha256": "d" * 64},
+    }
     body = render_install_script(
         bootstrap,
         public_base_url="https://model.example.test",
         agent_image="example/node:latest",
+        execution_assets=exec_assets,
+        management_assets=mgmt_assets,
     )
     # Host-wide uniqueness: role does not appear in the container name.
     assert 'CONTAINER="agent-compose-node"' in body
@@ -86,12 +220,15 @@ def test_one_click_docker_uses_fixed_container_name():
     # The one-click docker script BUILDS the image locally from the two role
     # binaries plus the Dockerfile, and reuses it for the child execution nodes.
     assert "docker build" in body
-    assert "/api/v1/public/nodes/binaries/node-execution-linux-" in body
-    assert "/api/v1/public/nodes/binaries/agent-compose-node-management-linux-" in body
+    # Both role binaries come from version.json GitHub direct links (per arch).
+    assert "https://github.com/e/d/node-execution-linux-amd64" in body
+    assert "https://github.com/e/d/agent-compose-node-management-linux-arm64" in body
     assert "/api/v1/public/nodes/docker/Dockerfile" in body
     assert "/api/v1/public/nodes/docker/entrypoint.sh" in body
     # Management nodes forward the image tag to children so the locally-built image is reused.
     assert "AGENT_COMPOSE_AGENT_IMAGE=" in body
+    # Missing-platform error path exists (empty URL → clear error, no mirror fallback).
+    assert "当前没有支持 linux/" in body
 
 
 def test_server_templates_use_fixed_persisted_entries():
@@ -149,3 +286,66 @@ def test_rendered_windows_has_no_per_node_task_assignment():
     body = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
     assignments = re.findall(r'^set "TASK=(.+)"$', body, flags=re.MULTILINE)
     assert assignments == ["agent-compose-node"]
+
+
+def test_public_install_routes_pull_release_and_embed_github_urls(monkeypatch):
+    """install.sh / install.bat 路由渲染前读 node_release_catalog，把 GitHub 直链烧进脚本。"""
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    import node_release_catalog
+    from monkeycode_compat import routes_node_bootstrap
+
+    router = routes_node_bootstrap.router
+
+    release = {
+        "version": "20260813-1430",
+        "assets": [
+            {
+                "role": "execution", "platform": "linux", "arch": "amd64",
+                "version": "20260813-1430",
+                "download_url": "https://github.com/o/r/d/node-execution-linux-amd64",
+                "digest": "sha256:" + "1" * 64, "size_bytes": 1024,
+            },
+            {
+                "role": "management", "platform": "windows", "arch": "amd64",
+                "version": "20260813-1430",
+                "download_url": "https://github.com/o/r/d/agent-compose-node-management-windows-amd64.exe",
+                "digest": "sha256:" + "2" * 64, "size_bytes": 1024,
+            },
+        ],
+    }
+    async def _bootstrap(node_id):
+        return {"node_id": node_id, "secret": "JBSWY3DPEHPK3PXP",
+                "server_url": "https://nodes.example.test", "role": "execution",
+                "startup_method": "standalone"}
+
+    monkeypatch.setattr(node_release_catalog, "get_latest_release", lambda: _async(release))
+    monkeypatch.setattr(routes_node_bootstrap, "get_node_bootstrap", _bootstrap)
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    sh = client.get("/api/v1/public/nodes/node-x/install.sh")
+    assert sh.status_code == 200
+    assert "https://github.com/o/r/d/node-execution-linux-amd64" in sh.text
+    assert "/api/v1/public/nodes/binaries/" not in sh.text
+
+    async def _mgmt_bootstrap(node_id):
+        return {**await _bootstrap(node_id), "role": "management"}
+
+    monkeypatch.setattr(routes_node_bootstrap, "get_node_bootstrap", _mgmt_bootstrap)
+    bat = client.get("/api/v1/public/nodes/node-x/install.bat")
+    assert bat.status_code == 200
+    assert "https://github.com/o/r/d/agent-compose-node-management-windows-amd64.exe" in bat.text
+    assert "/api/v1/public/nodes/binaries/" not in bat.text
+
+
+def _async(value):
+    import asyncio
+
+    async def _coro():
+        return value
+
+    return _coro()

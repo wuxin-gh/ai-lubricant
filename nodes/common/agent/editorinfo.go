@@ -3,8 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -35,6 +38,14 @@ var hostTools = []struct {
 // HostToolLabels probes each host tool and returns labels like
 // “git_version“/“node_version“/“ocr_version“. Best-effort: a tool that
 // is not on PATH or fails to report a version is simply omitted.
+//
+// On Windows the node is launched by a per-user ONLOGON scheduled task, which
+// inherits a PATH that often omits Node.js/npm install locations (Program Files
+// Node.js, %APPDATA%\npm, nvm shims). “LookPath“ would miss them, so the node
+// would register reporting no node_version/npm_version and the approve gate
+// would deadlock even though Node.js is installed. We therefore probe a small
+// set of well-known locations before giving up; the first hit that prints a
+// version wins.
 func HostToolLabels(ctx context.Context) map[string]string {
 	labels := map[string]string{}
 	for _, tool := range hostTools {
@@ -44,29 +55,91 @@ func HostToolLabels(ctx context.Context) map[string]string {
 				continue
 			}
 		}
-		if _, err := LookPath(tool.cmd); err != nil {
+		if version := probeHostTool(ctx, tool.cmd, tool.args...); version != "" {
+			labels[tool.suffix+"_version"] = version
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		out, err := exec.CommandContext(cctx, tool.cmd, tool.args...).CombinedOutput()
-		cancel()
-		if err != nil {
-			continue
-		}
-		raw := strings.TrimSpace(string(out))
-		if raw == "" {
-			continue
-		}
-		if match := versionNumberRe.FindString(raw); match != "" {
-			labels[tool.suffix+"_version"] = match
-			continue
-		}
-		if idx := strings.IndexAny(raw, "\r\n"); idx >= 0 {
-			raw = raw[:idx]
-		}
-		labels[tool.suffix+"_version"] = strings.TrimSpace(raw)
 	}
 	return labels
+}
+
+// probeHostTool finds the tool on PATH (with a Windows well-known-locations
+// fallback for node/npm) and returns its version string. Empty on miss/failure.
+func probeHostTool(ctx context.Context, cmd string, args ...string) string {
+	if path, err := LookPath(cmd); err == nil {
+		if v := runVersionCmd(ctx, path, args...); v != "" {
+			return v
+		}
+	}
+	for _, candidate := range wellKnownBinaryPaths(cmd) {
+		if v := runVersionCmd(ctx, candidate, args...); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func runVersionCmd(ctx context.Context, exe string, args ...string) string {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, exe, args...).CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return ""
+	}
+	if match := versionNumberRe.FindString(raw); match != "" {
+		return match
+	}
+	if idx := strings.IndexAny(raw, "\r\n"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+// wellKnownBinaryPaths returns install-location candidates for a tool that
+// LookPath may miss on Windows scheduled-task launches (node/npm). Empty on
+// non-Windows or for tools without known locations.
+func wellKnownBinaryPaths(cmd string) []string {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	localApp := os.Getenv("LOCALAPPDATA")
+	appData := os.Getenv("APPDATA")
+	programFiles := os.Getenv("ProgramFiles")
+	programFilesX86 := os.Getenv("ProgramFiles(x86)")
+	switch strings.ToLower(cmd) {
+	case "node", "node.exe":
+		var out []string
+		for _, base := range []string{programFiles, programFilesX86} {
+			if base == "" {
+				continue
+			}
+			out = append(out, filepath.Join(base, "nodejs", "node.exe"))
+		}
+		if nvmHome := os.Getenv("NVM_HOME"); nvmHome != "" {
+			out = append(out, filepath.Join(nvmHome, "node.exe"))
+		}
+		return out
+	case "npm", "npm.cmd":
+		var out []string
+		if appData != "" {
+			out = append(out, filepath.Join(appData, "npm", "npm.cmd"))
+		}
+		if localApp != "" {
+			out = append(out, filepath.Join(localApp, "npm", "npm.cmd"))
+		}
+		if programFiles != "" {
+			out = append(out, filepath.Join(programFiles, "nodejs", "npm.cmd"))
+		}
+		if programFilesX86 != "" {
+			out = append(out, filepath.Join(programFilesX86, "nodejs", "npm.cmd"))
+		}
+		return out
+	}
+	return nil
 }
 
 var editorVersionArgs = map[string][]string{

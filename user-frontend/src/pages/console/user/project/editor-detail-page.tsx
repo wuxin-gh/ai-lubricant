@@ -13,13 +13,12 @@ import { Check } from "lucide-react"
 import { useCommonData } from "@/components/console/data-provider"
 import EditorDetail from "@/components/console/editor/editor-detail"
 import { EditorResourcePicker } from "@/components/console/editor/resource-picker"
-import { listAvailableMcp, type AvailableMcpItem } from "@/api/agentClient"
+import { listAvailableMcp, listRuntimeModelOptions, type AvailableMcpItem } from "@/api/agentClient"
 import { fetchSkillListingWithMarket, fetchPluginListingWithMarket, type SkillListingItem, type PluginListingItem } from "@/lib/agent-resources-api"
 import { useMarketSpecMappers } from "@/components/console/editor/use-market-specs"
 import {
   getEditorDetail,
   listParentKeys,
-  fetchGatewayModels,
   updateProjectEditor,
   type EditorInstance,
   type ParentKeyItem,
@@ -92,9 +91,23 @@ export default function EditorDetailPage() {
       listAvailableMcp().then((response) => setAvailableMcp([...response.builtin, ...response.admin, ...response.upstream])).catch(() => setAvailableMcp([])),
       fetchSkillListingWithMarket().then(setAvailableSkills).catch(() => setAvailableSkills([])),
       fetchPluginListingWithMarket().then(setAvailablePlugins).catch(() => setAvailablePlugins([])),
-      fetchGatewayModels().then(setGatewayModels).catch(() => setGatewayModels([])),
     ])
   }, [])
+
+  // 编辑器执行 Key 变化时按该 Key 的白/黑名单拉可用模型；不再用全局 /v1/models。
+  // session.models 优先；本列表仅作回退，保证回退路径也按 Key 过滤。
+  useEffect(() => {
+    const apiKeyId = editor?.api_key_id
+    if (!apiKeyId) {
+      setGatewayModels([])
+      return
+    }
+    const controller = new AbortController()
+    void listRuntimeModelOptions(apiKeyId, controller.signal)
+      .then((options) => { if (!controller.signal.aborted) setGatewayModels(options) })
+      .catch(() => { if (!controller.signal.aborted) setGatewayModels([]) })
+    return () => { controller.abort() }
+  }, [editor?.api_key_id])
 
   const { mapSkillItem, mapPluginItem, skillItemState, pluginItemState } = useMarketSpecMappers(availableSkills, availablePlugins)
 

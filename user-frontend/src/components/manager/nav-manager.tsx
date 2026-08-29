@@ -173,9 +173,6 @@ export default function NavManager() {
                     {displayName}
                     {teamName ? ` · ${teamName}` : ''}
                   </span>
-                  <span className="text-muted-foreground truncate text-xs">
-                    {userEmail}
-                  </span>
                 </div>
                 <ChevronsUpDown className="ml-auto size-4" />
               </SidebarMenuButton>
@@ -201,9 +198,6 @@ export default function NavManager() {
                     <span className="truncate font-medium">
                       {displayName}
                       {teamName ? ` · ${teamName}` : ''}
-                    </span>
-                    <span className="text-muted-foreground truncate text-xs">
-                      {userEmail}
                     </span>
                   </div>
                 </div>

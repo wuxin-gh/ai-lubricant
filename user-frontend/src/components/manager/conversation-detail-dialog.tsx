@@ -26,6 +26,9 @@ interface DetailMessage {
   tool_calls?: unknown[] | null
   tool_results?: unknown[] | null
   media?: ChatDisplayMessage["media"] | null
+  created_at?: string
+  model?: string | null
+  reasoning?: string | null
 }
 
 const ENDPOINT_BY_KIND = {
@@ -60,23 +63,23 @@ export default function ConversationDetailDialog({
       setLoading(false)
       return
     }
-    let active = true
+    const controller = new AbortController()
     setLoading(true)
     setConversation(null)
     setMessages([])
     apiRequest(ENDPOINT_BY_KIND[kind], {}, [conversationId], (resp) => {
-      if (!active) return
+      if (controller.signal.aborted) return
       if (resp.code === 0) {
         setConversation((resp.data?.conversation || null) as DetailConversation | null)
         setMessages((resp.data?.messages || []) as DetailMessage[])
       } else {
         toast.error(resp.message || t("managerConversations.detail.fetchFailed"))
       }
-    }).finally(() => {
-      if (active) setLoading(false)
+    }, undefined, null, controller.signal).finally(() => {
+      if (!controller.signal.aborted) setLoading(false)
     })
     return () => {
-      active = false
+      controller.abort()
     }
   }, [conversationId, kind, open, t])
 
@@ -88,6 +91,9 @@ export default function ConversationDetailDialog({
       content: message.content || "",
       status: (message.status as AgentDisplayMessage["status"]) || "done",
       error: message.error || undefined,
+      model: message.model || undefined,
+      reasoning: message.reasoning || undefined,
+      createdAt: message.created_at || undefined,
       toolCalls: mergeAgentToolResults(message.tool_calls || [], message.tool_results),
       subagents: [],
     })), [messages])
@@ -121,7 +127,7 @@ export default function ConversationDetailDialog({
         ) : messages.length === 0 ? (
           <p className="flex flex-1 items-center justify-center text-sm text-muted-foreground">{t("managerConversations.detail.empty")}</p>
         ) : (
-          <div className="min-h-0 flex-1 overflow-auto bg-background">
+          <div className="min-h-0 flex-1 overflow-auto bg-background px-3">
             {kind === "agent" ? <AgentMessageList messages={agentMessages} /> : <ChatMessageList messages={chatMessages} />}
           </div>
         )}

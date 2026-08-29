@@ -196,6 +196,21 @@ class _CanonicalRule:
 # 是否启用由 config 的 context_overflow_not_retryable_enabled() 开关控制（见 main 出口层）。
 _ERROR_CANONICAL_RULES: tuple[_CanonicalRule, ...] = (
     _CanonicalRule(
+        category="thinking_budget_invalid",
+        trigger_status_codes=(),
+        # 上游把这类参数冲突错标成 server_error（见下方 marker 对应的真实响应），
+        # 按 code 判会误伤真正的 5xx，因此这条规则**只按 message 文案**判定。
+        codes=(),
+        markers=(
+            "budget_tokens must be less than max_tokens",
+            "budget_tokens must be smaller than max_tokens",
+        ),
+        type="invalid_request_error",
+        code="invalid_request_error",
+        status_code=400,
+        message="thinking.budget_tokens must be less than max_tokens",
+    ),
+    _CanonicalRule(
         category="max_tokens_exceeded",
         trigger_status_codes=(),
         codes=("max_tokens_exceeded",),

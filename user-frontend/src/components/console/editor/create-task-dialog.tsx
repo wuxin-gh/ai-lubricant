@@ -16,11 +16,11 @@ import { useCommonData } from "@/components/console/data-provider"
 import { editorSelectable } from "@/api/nodes"
 import { MAX_TASK_CONTENT_LENGTH } from "@/components/console/task/task-content-limit"
 import { resolveTaskIntent, type TaskIntent } from "@/components/console/editor/task-intent"
+import { listRuntimeModelOptions } from "@/api/agentClient"
 import {
   createProjectEditorSession,
   editorDisplayName,
   editorModeOptions,
-  fetchGatewayModels,
   listParentKeys,
   listProjectEditors,
   type GatewayModelOption,
@@ -37,8 +37,8 @@ import type { DomainProjectIssue } from "@/api/Api"
  * 传 issue 只额外做两件事：预填任务内容、提交 issue_id 让服务端挂上需求/bug 操作 MCP。
  *
  * 关键点：
- * - 可用模型取网关真实模型目录 /v1/models（fetchGatewayModels），不读团队模型表——后者
- *   常为空，会导致模型列表空白选不了。
+ * - 可用模型按父 API Key 取运行时目录（listRuntimeModelOptions → /agent/chat/models），
+ *   随所选父 Key 的白/黑名单过滤，不再用无 Key 范围的全局 /v1/models。
  * - 模型用下拉多选，选中的即该任务可切换的模型集合；当前激活模型取第一个。
  * - 限额（请求数 / 总 token）收进「高级参数」折叠区，文案明确这是 API Key 的可用次数。
  * - editor 传入则锁定该编辑器；不传则在项目下拉选择（项目页/issue 入口还没选编辑器）。
@@ -119,7 +119,31 @@ export default function CreateTaskDialog({
     [issue, initialContent],
   )
 
-  // 打开时加载网关模型目录；弹框复用同一实例，models 缓存避免重复请求。
+  // 模型目录绑定当前父 API Key；父 Key 变化时清空旧值并重新拉取，避免把
+  // 上一个 Key 的模型带进当前任务。
+  useEffect(() => {
+    if (!open || !parentKeyId) {
+      setModels([])
+      setSelectedModels([])
+      return
+    }
+    const controller = new AbortController()
+    setModels([])
+    setSelectedModels([])
+    setModelsLoading(true)
+    void listRuntimeModelOptions(Number(parentKeyId), controller.signal)
+      .then((options) => {
+        if (controller.signal.aborted) return
+        setModels(options)
+        const allowedInitial = initialModels.filter((id) => options.some((item) => item.value === id))
+        setSelectedModels(allowedInitial.length > 0 ? allowedInitial : options.slice(0, 1).map((item) => item.value))
+      })
+      .catch(() => { if (!controller.signal.aborted) setModels([]) })
+      .finally(() => { if (!controller.signal.aborted) setModelsLoading(false) })
+    return () => { controller.abort() }
+  }, [open, parentKeyId, initialModels])
+
+  // 打开时初始化任务表单；模型目录由上面的 parentKeyId effect 负责加载。
   // prefillContent 必须在依赖里：issue 与 open=true 同帧到达时否则会漏预填。
   useEffect(() => {
     if (!open) return
@@ -132,20 +156,6 @@ export default function CreateTaskDialog({
     setMaxTotalTokens("")
     setExpiresAt("")
     setExpectedClientId("")
-    if (models.length === 0 && !modelsLoading) {
-      setModelsLoading(true)
-      fetchGatewayModels()
-        .then((options) => {
-          setModels(options)
-          const allowedInitial = initialModels.filter((id) => options.some((item) => item.value === id))
-          setSelectedModels(allowedInitial.length > 0 ? allowedInitial : options.slice(0, 1).map((item) => item.value))
-        })
-        .catch(() => setModels([]))
-        .finally(() => setModelsLoading(false))
-    } else {
-      const allowedInitial = initialModels.filter((id) => models.some((item) => item.value === id))
-      setSelectedModels((current) => allowedInitial.length > 0 ? allowedInitial : (current.length ? current : models.slice(0, 1).map((item) => item.value)))
-    }
   }, [open, parentKeys, prefillContent, compatibleParentKeys])
 
   // 未传 parentKeys 的调用方（项目页/issue）自行拉取，免得层层透传。

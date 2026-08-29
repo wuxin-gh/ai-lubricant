@@ -18,7 +18,7 @@ from typing import Any
 
 from .models_skill import AgentPlugin, AgentRule, AgentSkill
 
-_PRIVILEGED_ROLES = {"admin", "enterprise"}
+_PRIVILEGED_ROLES = {"admin"}
 
 
 def _skill_dict(s: AgentSkill) -> dict:
@@ -69,25 +69,33 @@ class SkillService:
         return scopes
 
     async def list_skills(
-        self, user_id: str, *, team_id: str | None = None, role: str | None = None
+        self, user_id: str, *, team_id: str | None = None, role: str | None = None,
+        include_disabled_owned: bool = False,
     ) -> list[dict]:
-        rows = await AgentSkill.filter(is_deleted=False, enabled=True).order_by("name")
+        rows = await AgentSkill.filter(is_deleted=False).order_by("name")
         if self._is_privileged(role):
-            return [_skill_dict(r) for r in rows]
+            return [_skill_dict(r) for r in rows if r.active_version_id and (r.enabled or include_disabled_owned)]
         visible = set(self._visible_scopes(user_id, team_id))
         return [
-            _skill_dict(r) for r in rows if (r.scope_type, r.scope_id) in visible
+            _skill_dict(r) for r in rows
+            if r.active_version_id
+            and (r.scope_type, r.scope_id) in visible
+            and (r.enabled or (include_disabled_owned and r.scope_type == "user" and r.scope_id == str(user_id)))
         ]
 
     async def list_plugins(
-        self, user_id: str, *, team_id: str | None = None, role: str | None = None
+        self, user_id: str, *, team_id: str | None = None, role: str | None = None,
+        include_disabled_owned: bool = False,
     ) -> list[dict]:
-        rows = await AgentPlugin.filter(is_deleted=False, enabled=True).order_by("name")
+        rows = await AgentPlugin.filter(is_deleted=False).order_by("name")
         if self._is_privileged(role):
-            return [_plugin_dict(r) for r in rows]
+            return [_plugin_dict(r) for r in rows if r.active_version_id and (r.enabled or include_disabled_owned)]
         visible = set(self._visible_scopes(user_id, team_id))
         return [
-            _plugin_dict(r) for r in rows if (r.scope_type, r.scope_id) in visible
+            _plugin_dict(r) for r in rows
+            if r.active_version_id
+            and (r.scope_type, r.scope_id) in visible
+            and (r.enabled or (include_disabled_owned and r.scope_type == "user" and r.scope_id == str(user_id)))
         ]
 
 

@@ -1,74 +1,16 @@
 /**
- * GitHub raw 市场读取客户端（消费侧）。
+ * 市场消费侧客户端（服务端代理读取）。
  *
  * 设计要点：
- * - 仓库地址由服务端提供：运行时拉 GET /api/v1/marketplace/status（公开，不含 token），
- *   拿 owner/repo/branch。只要服务端 env.ini 配了 [marketplace]，前端零配置即可用，
- *   不需要再配一份 VITE_MARKETPLACE_* 并重新构建。
- * - 拿到仓库地址后前端直接读 GitHub raw，不经过后端转发。
- *   仓库布局：modules/<module>/index.json + items/<id>.json。
- * - 进程内 TTL 缓存（5 分钟），仿 monkeycode_compat/git_service._RepoCache 的 read-through 模式。
- *   市场挂了/限流不影响主功能：失败返回空并 console.warn，不抛。
- * - VITE_MARKETPLACE_* 仅作为可选覆盖，给「文档站/纯静态部署，没有 model-api 后端」的场景兜底；
- *   正常私有化部署不用管它。
+ * - 不再直读 ``raw.githubusercontent.com``——浏览器走不到服务端代理，国内必断。
+ *   改为调服务端公开端点（``/api/v1/marketplace/consumer/*``），服务端经
+ *   proxy_manager 用资源中心配置的 proxy_id 出网，把 raw JSON 加工后返回。
+ * - 进程内 TTL 缓存（3 秒）：既要实时（管理页刚发布的版本能立刻看到），又防抖
+ *   （同一秒内并发只打一次服务端）。``flush=true`` 跳过缓存。
+ * - 失败返回空并 console.warn，不抛：市场不可用不影响主功能。
+ * - ``manifestTo*`` 映射保留：服务端返回原样 manifest，前端按页面需要映射。
  */
-
 import { useEffect, useState } from "react"
-
-// ---------- 配置 ----------
-
-export type MarketplaceConfig = { owner: string; repo: string; branch: string; prefix: string }
-
-const ENV_OWNER = import.meta.env.VITE_MARKETPLACE_GITHUB_OWNER as string | undefined
-const ENV_REPO = import.meta.env.VITE_MARKETPLACE_GITHUB_REPO as string | undefined
-const ENV_BRANCH = import.meta.env.VITE_MARKETPLACE_GITHUB_BRANCH as string | undefined
-const ENV_PREFIX = (import.meta.env.VITE_MARKETPLACE_GITHUB_PATH_PREFIX as string | undefined) || "modules"
-
-// 构建期覆盖：只有填了非占位的真实 owner/repo 才生效，否则一律走服务端 /status。
-const ENV_CONFIG: MarketplaceConfig | null =
-  ENV_OWNER && ENV_REPO && ENV_OWNER !== "your-org" && ENV_REPO !== "your-marketplace-repo"
-    ? { owner: ENV_OWNER, repo: ENV_REPO, branch: ENV_BRANCH || "main", prefix: ENV_PREFIX }
-    : null
-
-let configPromise: Promise<MarketplaceConfig | null> | null = null
-
-/**
- * 解析市场仓库配置。未启用/探测失败返回 null（调用方静默降级）。
- * 结果按进程缓存，多个页面并发调用只发一次请求。
- */
-export function getMarketplaceConfig(): Promise<MarketplaceConfig | null> {
-  if (ENV_CONFIG) return Promise.resolve(ENV_CONFIG)
-  if (!configPromise) {
-    // 未配置 [marketplace] 时后端不挂载该路由，这里会 404 → null → 市场入口显示未启用。
-    configPromise = fetch("/api/v1/marketplace/consumer/status", { credentials: "include" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { enabled?: boolean; verified?: boolean; owner?: string; repo?: string; branch?: string } | null) => {
-        if (!data?.enabled || !data.verified || !data.owner || !data.repo) return null
-        return { owner: data.owner, repo: data.repo, branch: data.branch || "main", prefix: ENV_PREFIX }
-      })
-      .catch(() => null)
-  }
-  return configPromise
-}
-
-/** 市场是否可用（运行时判定）。 */
-export function isMarketplaceEnabled(): Promise<boolean> {
-  return getMarketplaceConfig().then((cfg) => cfg !== null)
-}
-
-/**
- * 市场是否可用的 React 读法。返回 undefined 表示仍在探测中，
- * 页面据此区分「加载中」与「未启用」，不要一上来就显示未启用。
- */
-export function useMarketplaceEnabled(): boolean | undefined {
-  const [enabled, setEnabled] = useState<boolean | undefined>(undefined)
-  useEffect(() => {
-    let cancelled = false
-    void isMarketplaceEnabled().then((ok) => { if (!cancelled) setEnabled(ok) })
-    return () => { cancelled = true }
-  }, [])
-  return enabled
-}
 
 // ---------- 类型 ----------
 
@@ -136,7 +78,7 @@ export type MarketModule = "mcp" | "plugins" | "skills" | "prompts" | "channels"
 
 // ---------- 缓存 ----------
 
-const TTL_MS = 5 * 60 * 1000
+const TTL_MS = 3 * 1000
 const cache = new Map<string, { expiresAt: number; value: unknown }>()
 const pending = new Map<string, Promise<unknown>>()
 
@@ -178,15 +120,45 @@ async function deduped<T>(key: string, load: () => Promise<T>): Promise<T> {
   return request
 }
 
-// ---------- 读取 ----------
+// ---------- 服务端可用性 ----------
 
-function rawUrl(cfg: MarketplaceConfig, module: string, file: string): string {
-  return `https://raw.githubusercontent.com/${cfg.owner}/${cfg.repo}/${cfg.branch}/${cfg.prefix}/${module}/${file}`
+let statusPromise: Promise<boolean> | null = null
+
+/**
+ * 市场是否可用（运行时判定）：调服务端 ``/consumer/status``，要求 enabled 且 verified。
+ * 结果按进程缓存，多个页面并发调用只发一次请求。
+ */
+export function isMarketplaceEnabled(): Promise<boolean> {
+  if (!statusPromise) {
+    statusPromise = fetch("/api/v1/marketplace/consumer/status", { credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { enabled?: boolean; verified?: boolean } | null) => !!(data?.enabled && data.verified))
+      .catch(() => false)
+  }
+  return statusPromise
 }
+
+/**
+ * 市场是否可用的 React 读法。返回 undefined 表示仍在探测中，
+ * 页面据此区分「加载中」与「未启用」，不要一上来就显示未启用。
+ */
+export function useMarketplaceEnabled(): boolean | undefined {
+  const [enabled, setEnabled] = useState<boolean | undefined>(undefined)
+  useEffect(() => {
+    let cancelled = false
+    void isMarketplaceEnabled().then((ok) => { if (!cancelled) setEnabled(ok) })
+    return () => { cancelled = true }
+  }, [])
+  return enabled
+}
+
+// ---------- 读取（服务端代理） ----------
+
+type IndexFile = { schema?: string; module?: string; updated_at?: string; items?: MarketItem[] }
 
 async function fetchJson<T>(url: string): Promise<T | null> {
   try {
-    const res = await fetch(url, { cache: "no-store" })
+    const res = await fetch(url, { credentials: "include", cache: "no-store" })
     if (!res.ok) {
       console.warn(`[marketplace] ${url} -> HTTP ${res.status}`)
       return null
@@ -198,17 +170,12 @@ async function fetchJson<T>(url: string): Promise<T | null> {
   }
 }
 
-type IndexFile = { schema?: string; module?: string; updated_at?: string; items?: MarketItem[] }
-
 /**
- * 读取某模块索引的**全部**条目（只剔除 deleted，保留 hidden/draft）。
- * 市场管理页用这个：隐藏是可逆操作，管理员要能看到并改回 published。
- * 消费侧请用 {@link fetchMarketIndex}，它在此基础上再过滤 hidden/draft。
+ * 读取某模块索引的**全部** published 条目（服务端已过滤 hidden/draft/deleted）。
+ * 管理页若需看 hidden/draft，请走 ``marketplaceAdmin.fetchMarketplaceCatalog``（``/admin/catalog``）。
  * @param flush 跳过缓存强制刷新
  */
 export async function fetchMarketIndexAll(module: MarketModule, flush = false): Promise<MarketItem[]> {
-  const cfg = await getMarketplaceConfig()
-  if (!cfg) return []
   const key = `idxall:${module}`
   if (!flush) {
     const cached = cacheGet<MarketItem[]>(key)
@@ -217,7 +184,7 @@ export async function fetchMarketIndexAll(module: MarketModule, flush = false): 
     cache.delete(key)
   }
   return deduped(key, async () => {
-    const data = await fetchJson<IndexFile>(rawUrl(cfg, module, "index.json"))
+    const data = await fetchJson<IndexFile>(`/api/v1/marketplace/consumer/index/${encodeURIComponent(module)}`)
     const items = (data?.items || []).filter((it) => it.status !== "deleted")
     cacheSet(key, items)
     return items
@@ -225,12 +192,11 @@ export async function fetchMarketIndexAll(module: MarketModule, flush = false): 
 }
 
 /**
- * 读取某模块索引，过滤掉 hidden/deleted。未配置或失败时返回 []。
+ * 读取某模块索引（published）。与 {@link fetchMarketIndexAll} 同源，服务端已过滤。
  * @param flush 跳过缓存强制刷新
  */
 export async function fetchMarketIndex(module: MarketModule, flush = false): Promise<MarketItem[]> {
-  const items = await fetchMarketIndexAll(module, flush)
-  return items.filter((it) => it.status !== "hidden" && it.status !== "deleted")
+  return fetchMarketIndexAll(module, flush)
 }
 
 /**
@@ -241,8 +207,6 @@ export async function fetchMarketManifest(
   itemId: string,
   flush = false,
 ): Promise<MarketManifest | null> {
-  const cfg = await getMarketplaceConfig()
-  if (!cfg) return null
   const key = `manifest:${module}:${itemId}`
   if (!flush) {
     const cached = cacheGet<MarketManifest>(key)
@@ -251,9 +215,10 @@ export async function fetchMarketManifest(
     cache.delete(key)
   }
   return deduped(key, async () => {
-    // item 文件名：id 里的 / 替换成 .（与服务端 item_path 一致）
-    const file = `items/${itemId.replaceAll("/", ".")}.json`
-    const data = await fetchJson<MarketManifest>(rawUrl(cfg, module, file))
+    const safe = itemId.replaceAll("/", ".")
+    const data = await fetchJson<MarketManifest>(
+      `/api/v1/marketplace/consumer/item/${encodeURIComponent(module)}/${encodeURIComponent(safe)}`,
+    )
     if (data) cacheSet(key, data)
     return data
   })
@@ -349,3 +314,48 @@ export function manifestToSkillSpec(manifest: MarketManifest): {
 
 /** 标记来源用，便于选择器/卡片区分本地与市场项。 */
 export const MARKET_SOURCE = "marketplace"
+
+// ── 外部榜单发现视图（Agent-Leaderboard 同步后的已发布条目）──────────────────
+// 与上面模块索引不同：榜单候选池存数据库,只读 published。``installable=false`` 的
+// 条目（开发框架、研究程序、awesome 目录）也在这里出现,但只渲染成「仅浏览」卡片,
+// 没有「加入」按钮——点开只跳 GitHub。
+
+export interface LeaderboardDiscoverItem {
+  id: number
+  board: string
+  repo_full_name: string
+  repo_url: string
+  description: string
+  stars: number
+  forks: number
+  language: string
+  topics: string[]
+  use_cases: string[]
+  target_module: string
+  installable: boolean
+  labels: string[]
+  launch_spec: Record<string, unknown>
+  upstream_updated_at?: string | null
+  published_at?: string | null
+}
+
+export async function fetchLeaderboardDiscover(params: {
+  target_module?: string
+  board?: string
+  installable?: boolean
+  q?: string
+  limit?: number
+  offset?: number
+} = {}): Promise<LeaderboardDiscoverItem[]> {
+  const qs = new URLSearchParams()
+  if (params.target_module) qs.set("target_module", params.target_module)
+  if (params.board) qs.set("board", params.board)
+  if (typeof params.installable === "boolean") qs.set("installable", String(params.installable))
+  if (params.q) qs.set("q", params.q)
+  if (params.limit) qs.set("limit", String(params.limit))
+  if (params.offset) qs.set("offset", String(params.offset))
+  const data = await fetchJson<{ items: LeaderboardDiscoverItem[]; count: number }>(
+    `/api/v1/marketplace/consumer/leaderboard?${qs}`,
+  )
+  return data?.items || []
+}

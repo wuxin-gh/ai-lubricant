@@ -2,6 +2,8 @@
 import { Link } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { useAppRuntime } from "@/components/app-runtime-provider"
+import { publicUrl } from "@/utils/public-url"
+import { CommunityQrPlaceholder } from "@/components/community-qr-placeholder"
 
 const CHAITIN_LINK = "https://www.chaitin.cn/"
 const BAIZHI_LINK = "https://www.baizhi.cloud/"
@@ -66,7 +68,7 @@ const Footer = () => {
       <div className="flex flex-col lg:flex-row gap-10 lg:gap-0 justify-between mx-auto max-w-[1200px] py-10">
         <div className="flex flex-col gap-4">
           <h3 className="text-background flex flex-row items-center gap-4">
-            <img src="/ai-lubricant.svg" className="size-8" alt="Ai Lubricant" />
+            <img src={publicUrl("/ai-lubricant.svg")} className="size-8" alt="Ai Lubricant" />
             Ai Lubricant
           </h3>
           <p className="text-background/50 text-sm max-w-[350px]">
@@ -101,15 +103,15 @@ const Footer = () => {
           <h3 className="text-background leading-8">{t("welcomeShell.footer.community")}</h3>
           <div className="flex flex-wrap gap-4">
             <div className="flex flex-col items-center gap-2">
-              <img src="/wechat.png" className="size-30 rounded-sm" alt={t("welcomeShell.community.wechatAlt")} />
+              <CommunityQrPlaceholder className="size-30 rounded-sm" label={t("welcomeShell.community.wechatAlt")} />
               <span className="text-background/70 text-xs">{t("welcomeShell.community.wechat")}</span>
             </div>
             <div className="flex flex-col items-center gap-2">
-              <img src="/feishu.png" className="size-30 rounded-sm" alt={t("welcomeShell.community.feishuAlt")} />
+              <CommunityQrPlaceholder className="size-30 rounded-sm" label={t("welcomeShell.community.feishuAlt")} />
               <span className="text-background/70 text-xs">{t("welcomeShell.community.feishu")}</span>
             </div>
             <div className="flex flex-col items-center gap-2">
-              <img src="/dingtalk.png" className="size-30 rounded-sm" alt={t("welcomeShell.community.dingtalkAlt")} />
+              <CommunityQrPlaceholder className="size-30 rounded-sm" label={t("welcomeShell.community.dingtalkAlt")} />
               <span className="text-background/70 text-xs">{t("welcomeShell.community.dingtalk")}</span>
             </div>
           </div>

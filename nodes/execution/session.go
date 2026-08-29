@@ -37,20 +37,66 @@ type sessionManager struct {
 	emitOutput     emitFunc
 	emitResult     emitFunc
 	emitStructured emitFunc
+	emitStage      emitFunc
 
 	mu          sync.Mutex
 	workspaceMu sync.Mutex
 	sessions    map[string]*nodeSession
 }
 
-func newSessionManager(opts sessionOptions, logger *slog.Logger, emitOutput, emitResult, emitStructured emitFunc) *sessionManager {
+func newSessionManager(opts sessionOptions, logger *slog.Logger, emitOutput, emitResult, emitStructured, emitStage emitFunc) *sessionManager {
 	return &sessionManager{
 		opts:           opts,
 		logger:         logger,
 		emitOutput:     emitOutput,
 		emitResult:     emitResult,
 		emitStructured: emitStructured,
+		emitStage:      emitStage,
 		sessions:       map[string]*nodeSession{},
+	}
+}
+
+// reportStage tells the server which preparation step a session just completed
+// or failed on.
+//
+// Session bring-up used to be opaque: create() did workspace prep, git clone,
+// executor selection and process spawn behind one call that returned a single
+// error, so a failure could not be attributed to a step — "exit code 1" was the
+// whole story. Emitting one frame per step means the task page can say *where*
+// it broke ("拉取代码" vs "启动运行环境") instead of only that it did.
+//
+// Best-effort by design: a stage frame is diagnostics, so a dead stream is
+// logged at debug and never fails the operation being reported on. detail/error
+// go through RedactGitURL because a clone failure's text can carry the proxy
+// token embedded in the remote URL's userinfo.
+func (m *sessionManager) reportStage(
+	sessionID string,
+	stage agentcomposev2.SessionStage,
+	ok bool,
+	detail string,
+	stageErr error,
+) {
+	if m.emitStage == nil {
+		return
+	}
+	errText := ""
+	if stageErr != nil {
+		errText = workspaces.RedactGitURL(stageErr.Error())
+	}
+	frame := &agentcomposev2.NodeUpstreamFrame{
+		Frame: &agentcomposev2.NodeUpstreamFrame_SessionStage{
+			SessionStage: &agentcomposev2.NodeSessionStage{
+				SessionId: sessionID,
+				Stage:     stage,
+				Ok:        ok,
+				Detail:    workspaces.RedactGitURL(detail),
+				Error:     errText,
+				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			},
+		},
+	}
+	if err := m.emitStage(frame); err != nil {
+		m.logger.Debug("session stage not delivered", "session_id", sessionID, "stage", stage.String(), "error", err)
 	}
 }
 
@@ -185,25 +231,48 @@ func (m *sessionManager) create(ctx context.Context, spec *agentcomposev2.NodeCr
 	runtimeDir := filepath.Join(workDir, ".agent-compose", "sessions", sanitizeSessionDir(sessionID))
 	base := runtimeDir
 	stateRoot := filepath.Join(base, "state")
-	home := filepath.Join(base, "home")
 	skillsDir := filepath.Join(base, "skills")
 	pluginsDir := filepath.Join(base, "plugins")
+	// HOME is what the env_mode picks: a throwaway per-session dir (isolated,
+	// the default), a named persistent dir shared across sessions (shared), or
+	// the node operator's real home (system). Runtime state, skills and plugins
+	// stay per-session regardless — only HOME moves, so two tasks sharing an
+	// environment share installed tooling and CLI logins, not each other's
+	// conversation state. A refused mode fails provisioning here so the create
+	// ack carries the reason instead of surfacing as a mystery exit.
+	home, err := m.resolveHome(spec, base)
+	if err != nil {
+		wrapped := fmt.Errorf("create session %s: %w", sessionID, err)
+		m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_WORKSPACE_PREPARE, false, "", wrapped)
+		return wrapped
+	}
+	m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_WORKSPACE_PREPARE, true, "准备工作目录", nil)
 	for _, dir := range []string{workDir, stateRoot, home, skillsDir, pluginsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create session %s: prepare dir %s: %w", sessionID, dir, err)
+			wrapped := fmt.Errorf("create session %s: prepare dir %s: %w", sessionID, dir, err)
+			m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_WORKSPACE_PREPARE, false, "", wrapped)
+			return wrapped
 		}
 	}
 
 	// Provision the working tree locally: clone the repo and optionally branch.
 	// The provider CLI only reads local disk, so everything must land here.
 	if git := spec.GetGit(); git != nil && strings.TrimSpace(git.GetUrl()) != "" {
+		branch := strings.TrimSpace(git.GetBranch())
+		detail := "拉取代码"
+		if branch != "" {
+			detail = "拉取代码（分支 " + branch + "）"
+		}
+		m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_GIT_CLONE, true, detail, nil)
 		// Shared editor sessions can arrive concurrently. Serialize workspace
 		// initialization so only one clone targets a given editor checkout.
 		m.workspaceMu.Lock()
 		err := m.provisionGit(ctx, workDir, git)
 		m.workspaceMu.Unlock()
 		if err != nil {
-			return fmt.Errorf("create session %s: %w", sessionID, err)
+			wrapped := fmt.Errorf("create session %s: %w", sessionID, err)
+			m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_GIT_CLONE, false, "", wrapped)
+			return wrapped
 		}
 	}
 
@@ -251,8 +320,36 @@ func (m *sessionManager) create(ctx context.Context, spec *agentcomposev2.NodeCr
 	// keeps single-shot DispatchSession callers working: they pack everything in
 	// CreateSession and rely on auto_start. Best-effort — a config write failure
 	// is logged, not fatal to provisioning.
+	//
+	// Skills and plugins are *downloads*, so this step can take real time — it was
+	// previously invisible, leaving a silent gap between "拉取代码" and "检查运行
+	// 环境" during which the page showed no progress at all. Report it as its own
+	// stage, but only when there is actually something to sync: announcing a step
+	// that does no work is noise.
+	syncsResources := len(spec.GetSkills()) > 0 || len(spec.GetPlugins()) > 0
+	if syncsResources {
+		detail := "同步技能与插件"
+		switch {
+		case len(spec.GetPlugins()) == 0:
+			detail = fmt.Sprintf("同步技能（%d 个）", len(spec.GetSkills()))
+		case len(spec.GetSkills()) == 0:
+			detail = fmt.Sprintf("同步插件（%d 个）", len(spec.GetPlugins()))
+		default:
+			detail = fmt.Sprintf("同步技能（%d 个）与插件（%d 个）", len(spec.GetSkills()), len(spec.GetPlugins()))
+		}
+		m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_RESOURCE_SYNC, true, detail, nil)
+	}
 	if err := m.applyInitialConfig(session, spec); err != nil {
 		m.logger.Warn("initial session config apply failed", "session_id", sessionID, "error", err)
+		// Deliberately non-fatal (unchanged): a session with a missing skill still
+		// runs, and failing provisioning here would break sessions that work today.
+		// But it must no longer be *invisible* — a skill that failed to download
+		// silently produces an agent without the capability the user selected, with
+		// nothing on the page to explain it. Report the step as failed while
+		// letting bring-up continue.
+		if syncsResources {
+			m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_RESOURCE_SYNC, false, "", err)
+		}
 	}
 
 	m.mu.Lock()
@@ -320,11 +417,18 @@ func (m *sessionManager) startRuntime(sessionID string) error {
 		session.mu.Unlock()
 		return nil
 	}
+	// selectExecutor is where the runtime pre-flight lives (provider on PATH +
+	// a usable agent runtime), so a failure here is the "environment is not
+	// ready" case — the one that used to surface as an exit-code-1 mystery.
+	// Report it as its own stage so the task page can name it.
+	m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_RUNTIME_PREFLIGHT, true, "检查运行环境", nil)
 	exec, err := m.selectExecutor(session.spec)
 	if err != nil {
 		session.mu.Unlock()
+		m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_RUNTIME_PREFLIGHT, false, "", err)
 		return err
 	}
+	m.reportStage(sessionID, agentcomposev2.SessionStage_SESSION_STAGE_RUNTIME_START, true, "启动运行环境", nil)
 	runCtx, runCancel := context.WithCancel(session.baseCtx)
 	runDone := make(chan struct{})
 	session.executor = exec
@@ -410,6 +514,10 @@ func (m *sessionManager) run(ctx context.Context, session *nodeSession, exectr e
 
 	exec, err := exectr.start(ctx, session)
 	if err != nil {
+		// The spawn itself failed (binary missing, bad HOME, permissions). This is
+		// the last stage that can fail before the provider owns the outcome, so
+		// name it here: without this the only signal was a synthetic exit code 1.
+		m.reportStage(session.id, agentcomposev2.SessionStage_SESSION_STAGE_RUNTIME_START, false, "", err)
 		m.reportResult(session, 1, false, err.Error(), "")
 		m.markStopped(session)
 		return
@@ -417,6 +525,9 @@ func (m *sessionManager) run(ctx context.Context, session *nodeSession, exectr e
 	if exec.cleanup != nil {
 		defer exec.cleanup()
 	}
+	// Process is alive and its pipes are attached: preparation is done and
+	// anything after this point is the agent's own behaviour, not setup.
+	m.reportStage(session.id, agentcomposev2.SessionStage_SESSION_STAGE_RUNNING, true, "运行中", nil)
 
 	var resultJSON string
 	var wg sync.WaitGroup
@@ -503,23 +614,50 @@ func (s *nodeSession) recordRevisionLocked(revision uint64) configResult {
 // MCP, mode) to the session's editor config files before the editor starts. It
 // is best-effort and revision 0 (the baseline the first editor run loads).
 func (m *sessionManager) applyInitialConfig(session *nodeSession, spec *agentcomposev2.NodeCreateSession) error {
+	// env_mode=system runs against the node operator's real HOME. The node must
+	// NOT rewrite editor config into that home: writeMCPConfig / syncSkills /
+	// syncPlugins all do exact-set rewrites under ~/.claude, ~/.codex, ~/.agents,
+	// which would clobber the operator's own setup and delete skills they
+	// installed by hand. The LLM still reaches the editor via buildEnv's env
+	// vars, so system mode is usable; it just cannot apply task-selected
+	// skills/MCPs/plugins. That is the accepted trade-off for reusing the host
+	// toolchain — a system session gets the operator's environment as-is.
+	if isSystemEnv(spec) {
+		if llm := spec.GetLlm(); llm != nil {
+			if err := m.writeLLMConfig(session, llm); err != nil {
+				return fmt.Errorf("llm: %w", err)
+			}
+		}
+		return nil
+	}
 	var errs []string
 	if llm := spec.GetLlm(); llm != nil {
 		if err := m.writeLLMConfig(session, llm); err != nil {
 			errs = append(errs, "llm: "+err.Error())
 		}
 	}
+	// MCP is always written per session, even in the shared tier: it is config,
+	// not a file installed in the environment, and it carries this task's own
+	// freshly minted token. writeMCPConfig's authoritative output goes to the
+	// session's private stateRoot, so tokens never land in a shared HOME where a
+	// concurrent task could read or overwrite them.
 	if err := m.writeMCPConfig(session, spec.GetMcps()); err != nil {
 		errs = append(errs, "mcp: "+err.Error())
 	}
-	if len(spec.GetSkills()) > 0 {
-		if err := m.syncSkills(session, spec.GetSkills()); err != nil {
-			errs = append(errs, "skills: "+err.Error())
+	// Skills/plugins are FILES. In the shared tier they belong to the environment
+	// and are installed by NodeSyncEnvironment; a session must not rewrite them,
+	// or one task dropping a skill would uninstall it for every other task on
+	// that environment. The session only activates a subset (active_skills).
+	if ownsHomeResources(spec) {
+		if len(spec.GetSkills()) > 0 {
+			if err := m.syncSkills(session, spec.GetSkills()); err != nil {
+				errs = append(errs, "skills: "+err.Error())
+			}
 		}
-	}
-	if len(spec.GetPlugins()) > 0 {
-		if err := m.syncPlugins(session, spec.GetPlugins()); err != nil {
-			errs = append(errs, "plugins: "+err.Error())
+		if len(spec.GetPlugins()) > 0 {
+			if err := m.syncPlugins(session, spec.GetPlugins()); err != nil {
+				errs = append(errs, "plugins: "+err.Error())
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -554,6 +692,11 @@ func (m *sessionManager) applyMCPs(sessionID string, revision uint64, mcps []*ag
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if isSystemEnv(session.spec) {
+		// system mode shares the operator's real HOME; writing MCP config
+		// there would clobber ~/.mcp.json. LLM (env vars) is still applied.
+		return session.recordRevisionLocked(revision), nil
+	}
 	if err := m.writeMCPConfig(session, mcps); err != nil {
 		return configResult{}, err
 	}
@@ -568,6 +711,12 @@ func (m *sessionManager) applySkills(sessionID string, revision uint64, skills [
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if isSystemEnv(session.spec) {
+		// system mode shares the operator's real HOME; syncSkills does an
+		// exact-set rewrite of ~/.claude/skills (or ~/.agents/skills) and
+		// would delete skills the operator installed by hand.
+		return session.recordRevisionLocked(revision), nil
+	}
 	if err := m.syncSkills(session, skills); err != nil {
 		return configResult{}, err
 	}
@@ -582,6 +731,11 @@ func (m *sessionManager) applyPlugins(sessionID string, revision uint64, plugins
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if isSystemEnv(session.spec) {
+		// system mode shares the operator's real HOME; syncPlugins rewrites
+		// ~/.agents/plugins and would clobber the operator's own plugin set.
+		return session.recordRevisionLocked(revision), nil
+	}
 	if err := m.syncPlugins(session, plugins); err != nil {
 		return configResult{}, err
 	}
@@ -621,7 +775,11 @@ func (m *sessionManager) markArtifactsCollectable(sessionID string) error {
 // promptArgs builds the agent-compose-runtime prompt arguments for the given
 // (guest-visible) paths. It is shared by both executors; only the path values
 // differ (host paths for local, in-container paths for docker).
-func promptArgs(provider, model, mode, stateRoot, workspace, home string) []string {
+// promptArgs builds the agent-compose-runtime prompt arguments for the given
+// session paths and config. activeSkills, when non-empty, is passed as repeated
+// --skill flags so the one-shot run activates exactly that subset of the
+// environment's installed skills (mirrors the stream executor's start frame).
+func promptArgs(provider, model, mode, stateRoot, workspace, home string, activeSkills []string) []string {
 	args := []string{
 		"prompt",
 		"--provider", provider,
@@ -634,6 +792,11 @@ func promptArgs(provider, model, mode, stateRoot, workspace, home string) []stri
 	}
 	if md := strings.TrimSpace(mode); md != "" {
 		args = append(args, "--mode", md)
+	}
+	for _, skill := range activeSkills {
+		if s := strings.TrimSpace(skill); s != "" {
+			args = append(args, "--skill", s)
+		}
 	}
 	return args
 }
@@ -691,7 +854,13 @@ func llmEnv(llm *agentcomposev2.NodeLLMConfig) []string {
 		)
 	}
 	if model := strings.TrimSpace(llm.GetModel()); model != "" {
-		env = append(env, "LLM_MODEL="+model)
+		env = append(env,
+			"LLM_MODEL="+model,
+			// Claude Code does not read LLM_MODEL; it reads ANTHROPIC_MODEL.
+			// Without this the task's chosen model was dropped and the CLI ran
+			// its own default (claude-opus-4-8) regardless of models_snapshot.
+			"ANTHROPIC_MODEL="+model,
+		)
 	}
 	for k, v := range llm.GetExtra() {
 		if k = strings.TrimSpace(k); k != "" {
@@ -717,12 +886,16 @@ func (m *sessionManager) provisionGit(ctx context.Context, workDir string, git *
 	}
 	cloneURL := workspaces.ApplyGitCredentials(cfg.URL, cfg)
 
-	// If the working dir already has a checkout, skip re-cloning (idempotent
-	// reconnect / recreate).
+	// If the working dir already has a real checkout, skip re-cloning (idempotent
+	// reconnect / recreate). A missing dir, or one holding only scratch/partial
+	// content from a failed prior provision, is (re)created clean: git clone
+	// refuses a non-empty target, and a fresh session has no workDir yet.
 	if initialized, err := workspaces.HostWorkspaceInitialized(workDir); err != nil {
 		return err
 	} else if initialized {
 		return nil
+	} else if err := workspaces.ResetStaleWorkspace(workDir); err != nil {
+		return err
 	}
 
 	args := workspaces.GitCloneArgs(cloneURL, cfg, workDir)
@@ -755,13 +928,31 @@ func runNodeGit(ctx context.Context, dir string, args ...string) error {
 	if strings.TrimSpace(dir) != "" {
 		cmd.Dir = dir
 	}
+	// Fail fast on any credential prompt instead of hanging the dispatch ack:
+	// on Windows the default Git Credential Manager pops a GUI dialog on auth
+	// failure, which is the 30s "did not ack in time" symptom. A proxied repo
+	// carries its signed token in the URL userinfo, so no interactive helper is
+	// ever wanted; a direct (public) repo clone fails with a non-zero exit and
+	// no prompt. Empty stdin ends any prompt attempt immediately. No credential
+	// helper / git-credentials / global config is written or read.
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=0",
+		"GIT_ASKPASS=",
+	)
+	cmd.Stdin = strings.NewReader("")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return fmt.Errorf("git %s failed: %s", strings.Join(args, " "), msg)
+		// The args and git stderr may echo the clone URL, which carries the
+		// proxy token in its userinfo. Blank it before surfacing the error so
+		// the token never reaches the ack / dispatch_error / logs.
+		redactedArgs := workspaces.RedactGitURL(strings.Join(args, " "))
+		redactedMsg := workspaces.RedactGitURL(msg)
+		return fmt.Errorf("git %s failed: %s", redactedArgs, redactedMsg)
 	}
 	return nil
 }

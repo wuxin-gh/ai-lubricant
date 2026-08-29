@@ -36,12 +36,14 @@ from .models_team_admin import GroupNode
 #
 #   node-execution-<os>-<arch>[.exe]
 #   agent-compose-node-management-<os>-<arch>[.exe]
+#   node-ios-<os>-<arch>[.exe]
 #
 # The checksums file is included so operators can verify downloads.
 _NODE_BIN_NAME_RE = re.compile(
     r"^("
     r"node-execution-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?"
     r"|agent-compose-node-management-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?"
+    r"|node-ios-(?:linux|darwin|windows)-(?:amd64|arm64)(?:\.exe)?"
     r"|checksums-sha256\.txt"
     r")$"
 )
@@ -69,19 +71,41 @@ def _default_node_bin_candidates() -> list[Path]:
     ]
 
 
+def _resolve_node_bin_dir(root: Path) -> Path | None:
+    """Resolve a flat bin dir or the newest versioned release subdirectory."""
+    if not root.is_dir():
+        return None
+    if any(entry.is_file() and _NODE_BIN_NAME_RE.match(entry.name) for entry in root.iterdir()):
+        return root
+    version_dirs = [
+        entry
+        for entry in root.iterdir()
+        if entry.is_dir()
+        and any(
+            child.is_file() and _NODE_BIN_NAME_RE.match(child.name)
+            for child in entry.iterdir()
+        )
+    ]
+    if not version_dirs:
+        return None
+    return max(version_dirs, key=lambda entry: (entry.stat().st_mtime, entry.name))
+
+
 def resolve_node_bin_dir() -> Path | None:
     """Return the directory that holds node binaries, or ``None`` if missing.
 
     Prefers the configured ``agent_compose_node_bin_dir``; otherwise walks the
     default candidates and returns the first directory that actually exists.
+    Both the historical flat layout and ``nodes/pack-release.sh``'s
+    ``dist/<version>/`` layout are supported.
     """
     configured = (config.settings.agent_compose_node_bin_dir or "").strip()
     if configured:
-        p = Path(configured).expanduser()
-        return p if p.is_dir() else None
+        return _resolve_node_bin_dir(Path(configured).expanduser())
     for cand in _default_node_bin_candidates():
-        if cand.is_dir():
-            return cand
+        resolved = _resolve_node_bin_dir(cand)
+        if resolved is not None:
+            return resolved
     return None
 
 
@@ -139,6 +163,8 @@ def latest_node_version() -> str:
     ``nodes/build.sh`` writes the build version to ``dist/VERSION`` (a single
     line). The console compares a node's self-reported ``client_version`` against
     this to decide whether to offer a self-upgrade. Missing file / bin dir → "".
+    For the ``nodes/pack-release.sh`` layout (``dist/<version>/`` with no VERSION
+    file) the directory name is the build version stamped into the binaries.
     """
     root = resolve_node_bin_dir()
     if root is None:
@@ -147,7 +173,10 @@ def latest_node_version() -> str:
     try:
         return version_file.read_text(encoding="utf-8").strip()
     except OSError:
-        return ""
+        pass
+    # pack-release.sh lays out dist/<version>/ with no VERSION file; the
+    # directory name is the build version (-X main.buildVersion stamped in).
+    return root.name if root.name and root.name != "dist" else ""
 
 
 def node_binary_sha256(name: str) -> str:
@@ -185,11 +214,16 @@ def binary_name_for(role: str, os_name: str, arch: str) -> str:
     from .node_client.constants import (
         NODE_ROLE_MANAGEMENT,
         NODE_ROLE_PASSIVE_MANAGEMENT,
+        NODE_ROLE_IOS_HOST,
         normalize_node_role,
     )
 
     role_norm = normalize_node_role(role)
-    if role_norm in (NODE_ROLE_MANAGEMENT, NODE_ROLE_PASSIVE_MANAGEMENT):
+    if role_norm == NODE_ROLE_IOS_HOST:
+        # The iOS host is its own binary; see node_server/binaries.py for why
+        # this can't fall through to node-execution (wrong binary on self-upgrade).
+        base = "node-ios"
+    elif role_norm in (NODE_ROLE_MANAGEMENT, NODE_ROLE_PASSIVE_MANAGEMENT):
         base = "agent-compose-node-management"
     else:
         base = "node-execution"
@@ -203,12 +237,13 @@ def binary_name_for(role: str, os_name: str, arch: str) -> str:
 def _parse_bin_platform(name: str) -> tuple[str, str]:
     """Extract (os, arch) from a node binary filename.
 
-    Accepts both role prefixes (``node-execution-`` and
-    ``agent-compose-node-management-``). Checksums / unknown names return empty
-    strings so the UI can still list them without inventing a platform label.
+    Accepts all three role prefixes (``node-execution-``,
+    ``agent-compose-node-management-`` and ``node-ios-``). Checksums / unknown
+    names return empty strings so the UI can still list them without inventing a
+    platform label.
     """
     m = re.match(
-        r"^(?:node-execution|agent-compose-node-management)-(linux|darwin|windows)-(amd64|arm64)(?:\.exe)?$",
+        r"^(?:node-execution|agent-compose-node-management|node-ios)-(linux|darwin|windows)-(amd64|arm64)(?:\.exe)?$",
         name,
     )
     if not m:
@@ -245,12 +280,18 @@ async def save_node_bootstrap(
     server_url: str,
     role: str,
     startup_method: str,
+    proxy_config_id: str = "",
 ) -> None:
     """Stash one-click install params under ``node_id`` with a short TTL.
 
     Best-effort: a Redis failure must not fail onboarding (the operator can
     still use the manual install command shown in the modal), so callers wrap
     this and swallow errors.
+
+    ``proxy_config_id`` is the node's bound egress-proxy pool entry (empty =
+    direct). We stash only the *reference*, not the resolved URL with secrets,
+    so an operator editing the pool entry's address/password propagates to the
+    next install render instead of freezing the old credentials into the script.
     """
     import json as _json
 
@@ -261,6 +302,7 @@ async def save_node_bootstrap(
             "server_url": server_url,
             "role": role,
             "startup_method": startup_method,
+            "proxy_config_id": (proxy_config_id or "").strip(),
         },
         ensure_ascii=False,
     )
@@ -296,19 +338,84 @@ def _sh_squote(value: str) -> str:
     return "'" + str(value).replace("'", "'\"'\"'") + "'"
 
 
-def render_install_script(bootstrap: dict, *, public_base_url: str, agent_image: str) -> str:
+async def _collect_install_assets() -> tuple[dict, dict, dict]:
+    """Read the latest release and split assets into (execution, management, runtime) maps.
+
+    Each map is ``{(os, arch) -> {version, url, sha256}}``. execution/management
+    are the two Go binaries; runtime is the agent-compose-runtime tarball. The
+    docker installer needs both role binaries (the locally-built image carries
+    both); standalone/bat need the node's own role binary **plus** the runtime
+    so a freshly-installed node can report ``runtime_version`` on first register
+    without depending on a separately-installed agent-compose-runtime or a live
+    ``RuntimeUpgrade`` push (which would require the node to already be approved —
+    a deadlock). A read failure or empty catalog degrades to empty maps — the
+    rendered script then reports "no version for this platform" at install time.
+    """
+    import node_release_catalog
+
+    try:
+        latest = await node_release_catalog.get_latest_release()
+    except Exception:
+        logger.debug("[nodes] install asset lookup failed", exc_info=True)
+        return {}, {}, {}
+    top_version = str(latest.get("version") or "")
+
+    def split(wanted_role: str) -> dict[tuple[str, str], dict]:
+        out: dict[tuple[str, str], dict] = {}
+        for asset in (latest.get("assets") or []):
+            if not isinstance(asset, dict) or asset.get("role") != wanted_role:
+                continue
+            platform = str(asset.get("platform") or "").strip()
+            arch = str(asset.get("arch") or "").strip()
+            if not platform or not arch:
+                continue
+            digest = str(asset.get("digest") or "")
+            out[(platform, arch)] = {
+                "version": str(asset.get("version") or top_version),
+                "url": str(asset.get("download_url") or ""),
+                "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
+            }
+        return out
+
+    return split("execution"), split("management"), split("runtime")
+
+
+def render_install_script(
+    bootstrap: dict,
+    *,
+    public_base_url: str,
+    agent_image: str,
+    assets: dict[tuple[str, str], dict] | None = None,
+    execution_assets: dict[tuple[str, str], dict] | None = None,
+    management_assets: dict[tuple[str, str], dict] | None = None,
+    runtime_assets: dict[tuple[str, str], dict] | None = None,
+    proxy_fields: dict | None = None,
+) -> str:
     """Render a self-contained bash installer for a node from its bootstrap record.
 
     The script bakes in server/node_id/secret/role, auto-detects the platform,
-    downloads the matching build from model-api's public binary mirror, and
-    installs the node as ONE host-wide daemon: it persists the credentials in the
-    user config dir, then installs a fixed systemd user unit (or, where systemd
-    is unavailable, a fixed ``~/.agent-compose/start-node.sh`` frontier launcher
-    plus a ``@reboot`` cron row) and starts it. ``--install --install-only``
-    saves the config and takes the host lock; systemd/cron keeps the node up
-    across restarts and re-login. docker/docker-compose methods run a container
-    instead (image from ``agent_image``). Values are single-quoted to keep the
-    secret out of argv-splitting hazards.
+    downloads the matching build, and installs the node as ONE host-wide daemon.
+    Downloads come from ``node-releases/version.json`` GitHub direct links (the
+    same source as upgrade): each platform resolves to its own newest published
+    version. The script self-detects OS/arch at run time and picks the matching
+    URL; if no version covers the detected platform it prints a clear error and
+    exits rather than falling back to a server-side mirror.
+
+    ``execution_assets`` / ``management_assets`` are the per-platform
+    ``{(os, arch) -> {version, url, sha256}}`` maps for each role's binary.
+    The standalone form only needs this node's own role; the docker form needs
+    both (the locally-built image carries both binaries). When a map is empty
+    the rendered script still runs and reports the missing-platform error at
+    install time. ``assets`` is kept as a backward-compatible alias for
+    "this node's role" and overrides the role-derived map when provided.
+
+    ``runtime_assets`` is the per-platform map for the agent-compose-runtime
+    tarball. The standalone form downloads + extracts it next to the node's
+    state dir so a freshly-installed node reports ``runtime_version`` on its
+    first register — without this the approve gate deadlocks (runtime can only
+    be pushed via ``RuntimeUpgrade`` after approval, but approval requires
+    ``runtime_version``). Empty map → the node registers without a runtime
+    and the operator must push ``RuntimeUpgrade`` later.
     """
     node_id = str(bootstrap.get("node_id") or "")
     secret = str(bootstrap.get("secret") or "")
@@ -316,10 +423,22 @@ def render_install_script(bootstrap: dict, *, public_base_url: str, agent_image:
     role = str(bootstrap.get("role") or "execution") or "execution"
     method = str(bootstrap.get("startup_method") or "standalone") or "standalone"
     base = (public_base_url or "").rstrip("/")
+    execution_assets = execution_assets or {}
+    management_assets = management_assets or {}
+    runtime_assets = runtime_assets or {}
+    proxy_fields = proxy_fields or {}
+    proxy_mode = str(proxy_fields.get("proxy_mode") or "")
+    proxy_url = str(proxy_fields.get("proxy_url") or "")
+    proxy_url_prefix = str(proxy_fields.get("proxy_url_prefix") or "")
+    if assets is not None:
+        role_assets = assets
+    elif role == "management":
+        role_assets = management_assets
+    else:
+        role_assets = execution_assets
 
     # The two role-specific binaries are named after their role (see
-    # ``nodes/build.sh``); they take no ``--role`` flag. The one-click script
-    # downloads the matching build for this host's OS/arch.
+    # ``nodes/build.sh``); they take no ``--role`` flag.
     binary_name = "agent-compose-node-management" if role == "management" else "node-execution"
     image = (agent_image or "").strip()
 
@@ -329,17 +448,40 @@ def render_install_script(bootstrap: dict, *, public_base_url: str, agent_image:
     q_role = _sh_squote(role)
     q_base = _sh_squote(base)
     q_image = _sh_squote(image)
+    q_pmode = _sh_squote(proxy_mode)
+    q_purl = _sh_squote(proxy_url)
+    q_pprefix = _sh_squote(proxy_url_prefix)
+
+    def _platform_lines(os_name: str, source: dict, prefix: str = "") -> str:
+        """Emit ``<PFX>URL_<OS>_<ARCH>=...; <PFX>SHA_<OS>_<ARCH>=...`` for both arches."""
+        lines = []
+        for arch in ("amd64", "arm64"):
+            entry = source.get((os_name, arch))
+            url = entry["url"] if entry else ""
+            sha = entry["sha256"] if entry else ""
+            up = f"{os_name}_{arch}".upper()
+            lines.append(f'{prefix}URL_{up}={_sh_squote(url)}')
+            lines.append(f'{prefix}SHA_{up}={_sh_squote(sha)}')
+        return "\n".join(lines)
+
+    # standalone: this node's own role binary. docker: both roles (the locally
+    # built image carries execution + management), keyed off execution/management
+    # maps regardless of which role this node is.
+    linux_lines = _platform_lines("linux", role_assets)
+    darwin_lines = _platform_lines("darwin", role_assets)
+    rt_linux_lines = _platform_lines("linux", runtime_assets, prefix="RT_")
+    rt_darwin_lines = _platform_lines("darwin", runtime_assets, prefix="RT_")
+    docker_exec_lines = _platform_lines("linux", execution_assets)
+    docker_mgmt_lines = _platform_lines("linux", management_assets, prefix="MGMT_")
 
     if method in ("docker", "docker-compose"):
-        # Container form: server/id/secret injected as env. Both docker and
-        # docker-compose methods run the same single host-wide container here
-        # (unchanged from before); only the image sourcing differs now.
-        #
-        # The image is built LOCALLY on the host from the two role binaries +
-        # the Dockerfile served by this service — nothing is pulled from a public
-        # registry. The same image is reused for the child execution nodes a
-        # management node launches (AGENT_COMPOSE_AGENT_IMAGE below), so the host
-        # builds once and every child container shares those layers.
+        # Container form: the image is built LOCALLY on the host from the two
+        # role binaries (execution + management) + the Dockerfile/entrypoint
+        # served by this service — nothing is pulled from a public registry.
+        # Both binaries' download URLs come from version.json (GitHub direct
+        # links, per-platform newest version); the script picks the linux arch
+        # of the host. The management binary is needed even for execution nodes
+        # so the same local image can host child management nodes / reuse layers.
         return f"""#!/usr/bin/env bash
 # agent-compose node one-click installer ({role} · {method}).
 set -euo pipefail
@@ -350,7 +492,31 @@ NODE_SECRET={q_secret}
 NODE_ROLE={q_role}
 BASE={q_base}
 IMAGE={q_image}
+PROXY_MODE={q_pmode}
+PROXY_URL={q_purl}
+PROXY_URL_PREFIX={q_pprefix}
 : "${{IMAGE:={_DEFAULT_NODE_IMAGE}}}"
+
+# Proxy for GitHub downloads, baked from the server's global node egress proxy.
+# Empty PROXY_MODE means direct. network uses curl --proxy; url_prefix prepends
+# a mirror/reverse-proxy base to the asset URL.
+download() {{
+  local url="$1" dest="$2"
+  if [ "$PROXY_MODE" = "url_prefix" ] && [ -n "$PROXY_URL_PREFIX" ]; then
+    url="${{PROXY_URL_PREFIX%/}}/${{url#/}}"
+  fi
+  if [ "$PROXY_MODE" = "network" ] && [ -n "$PROXY_URL" ]; then
+    curl -fsSL --proxy "$PROXY_URL" "$url" -o "$dest"
+  else
+    curl -fsSL "$url" -o "$dest"
+  fi
+}}
+
+# Per-platform GitHub download URLs for the two role binaries (from
+# node-releases/version.json, same source as upgrade). Empty = no published
+# version covers that platform.
+{docker_exec_lines}
+{docker_mgmt_lines}
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is required for the {method} method" >&2
@@ -358,9 +524,6 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 # ── build the node image locally (once per host) ──────────────────────────────
-# Both role binaries go into one image; the entrypoint picks which to run from
-# AGENT_COMPOSE_NODE_ROLE. Management and its child execution containers then
-# share this single local image instead of each pulling one.
 if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   arch="$(uname -m)"
   case "$arch" in
@@ -369,14 +532,23 @@ if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMA
     *) echo "error: unsupported arch '$arch' for the node image" >&2; exit 1 ;;
   esac
 
+  case "$arch" in
+    amd64) exec_url="$URL_LINUX_AMD64"; mgmt_url="$MGMT_URL_LINUX_AMD64" ;;
+    arm64) exec_url="$URL_LINUX_ARM64"; mgmt_url="$MGMT_URL_LINUX_ARM64" ;;
+  esac
+  if [ -z "$exec_url" ] || [ -z "$mgmt_url" ]; then
+    echo "error: 当前没有支持 linux/$arch 的节点发行版本，请在市场管理页上传该平台版本" >&2
+    exit 1
+  fi
+
   build_dir="$(mktemp -d)"
   trap 'rm -rf "$build_dir"' EXIT
 
   echo "downloading node binaries (linux/$arch) ..."
-  curl -fsSL "$BASE/api/v1/public/nodes/binaries/node-execution-linux-$arch" \\
-    -o "$build_dir/node-execution"
-  curl -fsSL "$BASE/api/v1/public/nodes/binaries/agent-compose-node-management-linux-$arch" \\
-    -o "$build_dir/agent-compose-node-management"
+  download "$exec_url" "$build_dir/node-execution"
+  download "$mgmt_url" "$build_dir/agent-compose-node-management"
+  # Dockerfile/entrypoint are served by model-api (not GitHub release assets),
+  # so they deliberately stay direct to BASE; the proxy only routes GitHub.
   curl -fsSL "$BASE/api/v1/public/nodes/docker/Dockerfile" -o "$build_dir/Dockerfile"
   curl -fsSL "$BASE/api/v1/public/nodes/docker/entrypoint.sh" -o "$build_dir/entrypoint.sh"
 
@@ -425,7 +597,31 @@ SERVER={q_server}
 NODE_ID={q_node}
 NODE_SECRET={q_secret}
 NODE_ROLE={q_role}
-BASE={q_base}
+PROXY_MODE={q_pmode}
+PROXY_URL={q_purl}
+PROXY_URL_PREFIX={q_pprefix}
+
+# Proxy for GitHub downloads, baked from the server's global node egress proxy.
+download() {{
+  local url="$1" dest="$2"
+  if [ "$PROXY_MODE" = "url_prefix" ] && [ -n "$PROXY_URL_PREFIX" ]; then
+    url="${{PROXY_URL_PREFIX%/}}/${{url#/}}"
+  fi
+  if [ "$PROXY_MODE" = "network" ] && [ -n "$PROXY_URL" ]; then
+    curl -fsSL --proxy "$PROXY_URL" "$url" -o "$dest"
+  else
+    curl -fsSL "$url" -o "$dest"
+  fi
+}}
+# node-releases/version.json, same source as upgrade).
+{linux_lines}
+{darwin_lines}
+# agent-compose-runtime tarball (per-platform). Downloaded at install time so
+# the node reports runtime_version on first register — otherwise the approve
+# gate deadlocks (runtime can only be pushed after approval, but approval
+# requires runtime_version). Empty URL = no published runtime for this platform.
+{rt_linux_lines}
+{rt_darwin_lines}
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"
@@ -440,15 +636,74 @@ case "$arch" in
   *) echo "error: unsupported arch '$arch'" >&2; exit 1 ;;
 esac
 
+case "$os/$arch" in
+  linux/amd64)   url="$URL_LINUX_AMD64";   sha="$SHA_LINUX_AMD64";   rt_url="$RT_URL_LINUX_AMD64";   rt_sha="$RT_SHA_LINUX_AMD64" ;;
+  linux/arm64)   url="$URL_LINUX_ARM64";   sha="$SHA_LINUX_ARM64";   rt_url="$RT_URL_LINUX_ARM64";   rt_sha="$RT_SHA_LINUX_ARM64" ;;
+  darwin/amd64)  url="$URL_DARWIN_AMD64";  sha="$SHA_DARWIN_AMD64";  rt_url="$RT_URL_DARWIN_AMD64";  rt_sha="$RT_SHA_DARWIN_AMD64" ;;
+  darwin/arm64)  url="$URL_DARWIN_ARM64";  sha="$SHA_DARWIN_ARM64";  rt_url="$RT_URL_DARWIN_ARM64";  rt_sha="$RT_SHA_DARWIN_ARM64" ;;
+esac
+if [ -z "$url" ]; then
+  echo "error: 当前没有支持 $os/$arch 的节点发行版本，请在市场管理页上传该平台版本" >&2
+  exit 1
+fi
+
 bindir="${{AGENT_COMPOSE_NODE_BIN_DIR:-$HOME/.agent-compose/bin}}"
 root="$HOME/.agent-compose"
 mkdir -p "$bindir" "$root"
 binary="$bindir/{binary_name}"
-url="$BASE/api/v1/public/nodes/binaries/{binary_name}-$os-$arch"
 
 echo "downloading {binary_name} ($os/$arch) ..."
-curl -fsSL "$url" -o "$binary"
+download "$url" "$binary"
 chmod +x "$binary"
+if [ -n "$sha" ]; then
+  actual="$(sha256sum "$binary" | awk '{{print $1}}')"
+  if [ "$actual" != "$sha" ]; then
+    echo "error: 下载校验失败 ($actual != $sha)" >&2
+    exit 1
+  fi
+fi
+
+# Install the matching agent-compose-runtime archive before the first register.
+# pack-release.sh creates a tar.gz whose top-level directory is exactly
+# ``runtime/``; extract it into Go's stateDir ($XDG_CONFIG_HOME/agent-compose/node
+# or ~/.config/agent-compose/node) so RuntimeDir() sees runtime/dist/cli.js.
+if [ -z "$rt_url" ]; then
+  echo "error: 当前没有支持 $os/$arch 的 agent-compose runtime 发行版本，请在市场管理页上传该平台版本" >&2
+  exit 1
+fi
+state_dir="${{AGENT_COMPOSE_NODE_STATE_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/agent-compose/node}}"
+mkdir -p "$state_dir"
+rt_archive="$state_dir/runtime.tar.gz.new"
+rt_stage="$state_dir/runtime-stage.new"
+rm -f "$rt_archive"
+rm -rf "$rt_stage"
+echo "downloading agent-compose runtime ($os/$arch) ..."
+download "$rt_url" "$rt_archive"
+if [ -n "$rt_sha" ]; then
+  actual="$(sha256sum "$rt_archive" | awk '{{print $1}}')"
+  if [ "$actual" != "$rt_sha" ]; then
+    echo "error: agent-compose runtime 下载校验失败 ($actual != $rt_sha)" >&2
+    rm -f "$rt_archive"
+    exit 1
+  fi
+fi
+mkdir -p "$rt_stage"
+if ! tar -xzf "$rt_archive" -C "$rt_stage"; then
+  echo "error: agent-compose runtime 解压失败" >&2
+  rm -f "$rt_archive"
+  rm -rf "$rt_stage"
+  exit 1
+fi
+if [ ! -f "$rt_stage/runtime/dist/cli.js" ]; then
+  echo "error: agent-compose runtime 归档缺少 runtime/dist/cli.js" >&2
+  rm -f "$rt_archive"
+  rm -rf "$rt_stage"
+  exit 1
+fi
+rm -rf "$state_dir/runtime"
+mv "$rt_stage/runtime" "$state_dir/runtime"
+rm -f "$rt_archive"
+rm -rf "$rt_stage"
 
 # Stop any old node we recognize so the new one can take the host lock. Only
 # processes whose executable lives under our bindir are touched.
@@ -509,25 +764,57 @@ fi
 """
 
 
-def render_install_bat(bootstrap: dict, *, public_base_url: str) -> str:
+def render_install_bat(
+    bootstrap: dict,
+    *,
+    public_base_url: str,
+    assets: dict[tuple[str, str], dict] | None = None,
+    runtime_assets: dict[tuple[str, str], dict] | None = None,
+    proxy_fields: dict | None = None,
+) -> str:
     """Render a Windows batch installer for a credentialed node.
 
-    The script downloads the Windows amd64 agent, writes a private runner next
-    to it, registers that runner for the current user's logon with Task Scheduler,
-    and starts it immediately. It intentionally does not require an elevated
-    shell: a per-user ONLOGON task is the reliable Windows equivalent of the
-    user's startup-items request for a fresh machine.
+    The script downloads the Windows binary for the host's architecture, writes
+    a private runner next to it, registers that runner for the current user's
+    logon with Task Scheduler, and starts it immediately. It intentionally does
+    not require an elevated shell: a per-user ONLOGON task is the reliable
+    Windows equivalent of the user's startup-items request for a fresh machine.
+
+    Downloads come from ``node-releases/version.json`` GitHub direct links (the
+    same source as upgrade). ``assets`` is the per-platform
+    ``{(os, arch) -> {version, url, sha256}}`` map for this role's binary; the
+    script picks the Windows amd64 or arm64 URL based on
+    ``PROCESSOR_ARCHITECTURE`` and errors out when no published version covers
+    the detected arch (no server-side mirror fallback).
     """
     node_id = str(bootstrap.get("node_id") or "")
     secret = str(bootstrap.get("secret") or "")
     server_url = str(bootstrap.get("server_url") or "")
     role = str(bootstrap.get("role") or "execution") or "execution"
     base = (public_base_url or "").rstrip("/")
+    assets = assets or {}
+    runtime_assets = runtime_assets or {}
 
     # The two role-specific binaries are named after their role (see
-    # ``nodes/build.sh``); they take no ``--role`` flag. The Windows installer
-    # downloads the matching Windows amd64 build.
+    # ``nodes/build.sh``); they take no ``--role`` flag.
     binary_name = "agent-compose-node-management" if role == "management" else "node-execution"
+
+    amd64 = assets.get(("windows", "amd64"), {})
+    arm64 = assets.get(("windows", "arm64"), {})
+    rt_amd64 = runtime_assets.get(("windows", "amd64"), {})
+    rt_arm64 = runtime_assets.get(("windows", "arm64"), {})
+    url_amd64 = str(amd64.get("url") or "")
+    sha_amd64 = str(amd64.get("sha256") or "")
+    url_arm64 = str(arm64.get("url") or "")
+    sha_arm64 = str(arm64.get("sha256") or "")
+    rt_url_amd64 = str(rt_amd64.get("url") or "")
+    rt_sha_amd64 = str(rt_amd64.get("sha256") or "")
+    rt_url_arm64 = str(rt_arm64.get("url") or "")
+    rt_sha_arm64 = str(rt_arm64.get("sha256") or "")
+    proxy_fields = proxy_fields or {}
+    proxy_mode = str(proxy_fields.get("proxy_mode") or "")
+    proxy_url = str(proxy_fields.get("proxy_url") or "")
+    proxy_url_prefix = str(proxy_fields.get("proxy_url_prefix") or "")
 
     # Values are generated from UUID/base32/HTTP inputs. Keep them in `set "..."`
     # assignments so spaces in a deployment URL do not split the command.
@@ -544,10 +831,22 @@ set "BASE={base}"
 set "ROOT=%LOCALAPPDATA%\\agent-compose"
 set "BINDIR=%ROOT%\\bin"
 set "RUNNER=%ROOT%\\start-node.cmd"
-set "BINARY=%BINDIR%\\{binary_name}-windows-amd64.exe"
-set "URL=%BASE%/api/v1/public/nodes/binaries/{binary_name}-windows-amd64.exe"
+set "BINARY=%BINDIR%\\{binary_name}.exe"
+set "URL_AMD64={url_amd64}"
+set "SHA_AMD64={sha_amd64}"
+set "URL_ARM64={url_arm64}"
+set "SHA_ARM64={sha_arm64}"
+set "RT_URL_AMD64={rt_url_amd64}"
+set "RT_SHA_AMD64={rt_sha_amd64}"
+set "RT_URL_ARM64={rt_url_arm64}"
+set "RT_SHA_ARM64={rt_sha_arm64}"
+set "PROXY_MODE={proxy_mode}"
+set "PROXY_URL={proxy_url}"
+set "PROXY_URL_PREFIX={proxy_url_prefix}"
 set "TASK=agent-compose-node"
 set "CONFIG=%APPDATA%\\agent-compose\\node\\config.json"
+set "STATE_DIR=%APPDATA%\\agent-compose\\node"
+set "RT_DIR=%STATE_DIR%\\runtime"
 set "SHORTCUT=%USERPROFILE%\\Desktop\\Agent Compose Node.lnk"
 
 if not exist "%ROOT%" mkdir "%ROOT%"
@@ -555,6 +854,43 @@ if not exist "%BINDIR%" mkdir "%BINDIR%"
 where curl.exe >nul 2>&1
 if errorlevel 1 (
   echo error: curl.exe is required on Windows 10/11 >&2
+  exit /b 1
+)
+where tar.exe >nul 2>&1
+if errorlevel 1 (
+  echo error: tar.exe is required on Windows 10/11 to install agent-compose runtime >&2
+  echo Install a current Windows 10/11 tar tool, then rerun this installer. >&2
+  exit /b 1
+)
+
+rem Pick the download URL for this machine's arch from version.json (GitHub
+rem direct link, same source as upgrade). An empty URL means no published
+rem version covers that arch — fail loudly so the operator can upload it.
+set "URL="
+set "SHA="
+set "RT_URL="
+set "RT_SHA="
+if /I "%PROCESSOR_ARCHITECTURE%"=="AMD64" (
+  set "URL=%URL_AMD64%"
+  set "SHA=%SHA_AMD64%"
+  set "RT_URL=%RT_URL_AMD64%"
+  set "RT_SHA=%RT_SHA_AMD64%"
+) else if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+  set "URL=%URL_ARM64%"
+  set "SHA=%SHA_ARM64%"
+  set "RT_URL=%RT_URL_ARM64%"
+  set "RT_SHA=%RT_SHA_ARM64%"
+)
+if not defined URL (
+  echo error: unrecognized Windows arch "%PROCESSOR_ARCHITECTURE%" >&2
+  exit /b 1
+)
+if "%URL%"=="" (
+  echo error: no published node release covers Windows %PROCESSOR_ARCHITECTURE%; upload that platform in the marketplace admin first >&2
+  exit /b 1
+)
+if "%RT_URL%"=="" (
+  echo error: no published agent-compose runtime covers Windows %PROCESSOR_ARCHITECTURE%; upload that platform in the marketplace admin first >&2
   exit /b 1
 )
 
@@ -586,17 +922,121 @@ for /f "tokens=1 delims=," %%T in ('schtasks.exe /Query /FO CSV /NH 2^>nul ^| fi
 del /q "%ROOT%\\run-node-*.bat" >nul 2>&1
 
 echo downloading {binary_name}...
-curl.exe -fL "%URL%" -o "%BINARY%.new"
+set "DL_URL=%URL%"
+set "DL_PROXY="
+if /I "%PROXY_MODE%"=="url_prefix" if not "%PROXY_URL_PREFIX%"=="" (
+  set "DL_URL=%PROXY_URL_PREFIX%/%URL%"
+)
+if /I "%PROXY_MODE%"=="network" if not "%PROXY_URL%"=="" set "DL_PROXY=--proxy %PROXY_URL%"
+curl.exe -fL %DL_PROXY% "%DL_URL%" -o "%BINARY%.new"
 if errorlevel 1 (
   del /q "%BINARY%.new" >nul 2>&1
   echo error: failed to download the node program >&2
   exit /b 1
 )
+if not "%SHA%"=="" (
+  rem certutil prints line1=header, line2=hash, line3=completed message.
+  rem The hash check runs inside a parenthesized block, so plain %ACTUAL%
+  rem expands at parse time before the for-loop sets it and would always
+  rem read empty. Enable delayed expansion for this block and use !ACTUAL! so
+  rem the value set by the for-loop is read at run time.
+  setlocal EnableDelayedExpansion
+  set "ACTUAL="
+  for /f "skip=1 tokens=* delims=" %%H in ('certutil.exe -hashfile "%BINARY%.new" SHA256') do if not defined ACTUAL set "ACTUAL=%%H"
+  set "ACTUAL=!ACTUAL: =!"
+  if /I not "!ACTUAL!"=="%SHA%" goto :bin_mismatch
+  endlocal
+  goto :bin_ok
+)
+goto :bin_ok
+:bin_mismatch
+del /q "%BINARY%.new" >nul 2>&1
+echo error: 下载校验失败 >&2
+echo   期望 %SHA% >&2
+echo   实际 !ACTUAL! >&2
+endlocal
+exit /b 1
+:bin_ok
 move /y "%BINARY%.new" "%BINARY%" >nul
 if errorlevel 1 (
   echo error: failed to install the node program >&2
   exit /b 1
 )
+
+rem Install the matching agent-compose-runtime archive before the first register.
+rem pack-release.sh produces a tar.gz whose top-level directory is exactly
+rem "runtime/" - extract it into Go's stateDir so RuntimeDir sees
+rem runtime/dist/cli.js and the node reports runtime_version on its first
+rem register. Without this the approve gate deadlocks: runtime can only be
+rem pushed after approval, but approval requires runtime_version.
+echo downloading agent-compose runtime...
+set "RT_DL_URL=%RT_URL%"
+set "RT_ARCHIVE=%STATE_DIR%\\runtime.tar.gz.new"
+set "RT_STAGE=%STATE_DIR%\\runtime-stage.new"
+set "RT_DL_PROXY="
+if not exist "%STATE_DIR%" mkdir "%STATE_DIR%"
+del /q "%RT_ARCHIVE%" >nul 2>&1
+rmdir /s /q "%RT_STAGE%" >nul 2>&1
+rem Resolve the download URL + proxy the same way the binary download does:
+rem url_prefix rewrites the URL in place; network sets a --proxy flag. curl is
+rem then run ONCE outside any if-block so its errorlevel is reliable (cmd's
+rem "if A if B (X) else (Y)" binds the else to the inner if, silently skipping
+rem the download when the outer condition is false).
+if /I "%PROXY_MODE%"=="url_prefix" if not "%PROXY_URL_PREFIX%"=="" set "RT_DL_URL=%PROXY_URL_PREFIX%/%RT_URL%"
+if /I "%PROXY_MODE%"=="network" if not "%PROXY_URL%"=="" set "RT_DL_PROXY=--proxy %PROXY_URL%"
+curl.exe -fL %RT_DL_PROXY% "%RT_DL_URL%" -o "%RT_ARCHIVE%"
+if errorlevel 1 (
+  del /q "%RT_ARCHIVE%" >nul 2>&1
+  echo error: failed to download the agent-compose runtime >&2
+  exit /b 1
+)
+if not "%RT_SHA%"=="" (
+  rem certutil prints line1=header, line2=hash, line3=completed message.
+  rem The hash check runs inside a parenthesized block, so plain %ACTUAL%
+  rem expands at parse time before the for-loop sets it. Enable delayed
+  rem expansion and use !ACTUAL! so the for-loop value is read at run time.
+  setlocal EnableDelayedExpansion
+  set "ACTUAL="
+  for /f "skip=1 tokens=* delims=" %%H in ('certutil.exe -hashfile "%RT_ARCHIVE%" SHA256') do if not defined ACTUAL set "ACTUAL=%%H"
+  set "ACTUAL=!ACTUAL: =!"
+  if /I not "!ACTUAL!"=="%RT_SHA%" goto :rt_mismatch
+  endlocal
+  goto :rt_extract
+)
+goto :rt_extract
+:rt_mismatch
+del /q "%RT_ARCHIVE%" >nul 2>&1
+echo error: agent-compose runtime checksum mismatch >&2
+echo   expect: %RT_SHA% >&2
+echo   actual: !ACTUAL! >&2
+endlocal
+exit /b 1
+:rt_extract
+mkdir "%RT_STAGE%" 2>nul
+rem Windows bsdtar treats a "C:\\path" archive argument as a host:path remote
+rem spec because of the drive-letter colon, and --force-local double-escapes the
+rem backslashes (surfaces as "Cannot open: C\\:\\Users..."). Pushd into the state
+rem dir and use relative archive + -C paths so no drive colon reaches tar.
+pushd "%STATE_DIR%"
+tar.exe -xzf "runtime.tar.gz.new" -C "runtime-stage.new"
+set "RT_TAR_EXIT=%errorlevel%"
+popd
+if not "%RT_TAR_EXIT%"=="0" (
+  del /q "%RT_ARCHIVE%" >nul 2>&1
+  rmdir /s /q "%RT_STAGE%" >nul 2>&1
+  echo error: failed to extract the agent-compose runtime archive >&2
+  exit /b 1
+)
+if not exist "%RT_STAGE%\\runtime\\dist\\cli.js" (
+  del /q "%RT_ARCHIVE%" >nul 2>&1
+  rmdir /s /q "%RT_STAGE%" >nul 2>&1
+  echo error: agent-compose runtime archive is missing runtime\\dist\\cli.js >&2
+  exit /b 1
+)
+rmdir /s /q "%RT_DIR%" >nul 2>&1
+move /y "%RT_STAGE%\\runtime" "%RT_DIR%" >nul
+del /q "%RT_ARCHIVE%" >nul 2>&1
+rmdir /s /q "%RT_STAGE%" >nul 2>&1
 
 rem The Go node owns the persisted credential write + host-wide single-instance
 rem lock. --yes records the approval already collected above; --install-only saves
@@ -676,6 +1116,45 @@ class NodesService:
         wanted = (node_id or "").strip()
         return next((node for node in nodes if node.get("node_id") == wanted), None)
 
+    async def get_node_detail(self, node_id: str) -> dict:
+        """单节点详情 + 服务端算好的版本判定（节点程序 / runtime 两条线）。
+
+        节点详情弹框打开、升级/装编辑器后回调都调这个接口，拿到该节点最新快照以及
+        runtime 与节点程序各自的 current/latest/needs_upgrade。前端不再自己拿全局
+        version.json 错误地把节点程序版本当 runtime 版本比——判定统一在服务端完成。
+        节点不存在返回 NodesServiceError(not_found)。
+        """
+        wanted = (node_id or "").strip()
+        node = await self.get_node_if_exists(wanted)
+        if node is None:
+            raise NodesServiceError("not_found", f"节点 {wanted} 不存在")
+        caps = node.get("capabilities") or {}
+        os_name = str(caps.get("os") or "").strip()
+        arch = str(caps.get("arch") or "").strip()
+        node_role = str(node.get("role") or node.get("node_role") or "").strip()
+
+        import node_release_catalog as nrc
+
+        latest = await nrc.get_latest_release()
+        if os_name and arch:
+            upgrade = nrc.node_upgrade_status(
+                latest,
+                node_role=node_role,
+                os_name=os_name,
+                arch=arch,
+                current_node_version=str(caps.get("client_version") or ""),
+                current_runtime_version=str(caps.get("runtime_version") or ""),
+            )
+        else:
+            # 节点尚未上报 os/arch：无法选平台资产，给出空判定（消费侧据此不显示升级）。
+            upgrade = {
+                "stale": bool(latest.get("stale")),
+                "node_program": {"current": "", "latest": "", "installed": False, "needs_upgrade": False},
+                "runtime": {"current": "", "latest": "", "installed": False, "needs_upgrade": False},
+                "can_upgrade": False,
+            }
+        return {"node": node, "upgrade": upgrade}
+
     async def onboard_node(
         self,
         role: str = "execution",
@@ -683,6 +1162,7 @@ class NodesService:
         node_name: str | None = None,
         manager_node_id: str | None = None,
         labels: dict[str, str] | None = None,
+        proxy_config_id: str = "",
     ) -> dict:
         """Pre-create a pending node and mint its one-time TOTP secret + install command."""
         client = get_local_node_client()
@@ -692,6 +1172,7 @@ class NodesService:
             node_name=node_name,
             manager_node_id=manager_node_id,
             labels=labels,
+            proxy_config_id=proxy_config_id,
         )
 
     async def approve_node(self, node_id: str) -> dict:
@@ -704,13 +1185,28 @@ class NodesService:
 
     async def _delete_bindings_for_node(self, node_id: str) -> int:
         """Delete every local group grant for a control-plane node that is gone."""
+        nid = (node_id or "").strip()
         try:
-            deleted = await GroupNode.filter(node_id=(node_id or "").strip()).delete()
+            deleted = await GroupNode.filter(node_id=nid).delete()
         except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
             logger.warning("[nodes] cleanup bindings for {} failed: {}", node_id, exc)
             return 0
         if deleted:
             logger.info("[nodes] removed {} binding(s) for deleted node {}", deleted, node_id)
+        # A node being hard-deleted/revoked may still carry a TaskNodeBinding
+        # (exclusive occupation) whose task never reached a terminal cleanup —
+        # e.g. the process died mid-dispatch. That zombie row would permanently
+        # pin node_id via unique(node_id) and block any re-registration reusing
+        # the same id. Drop them here alongside the group grants.
+        try:
+            from .models_task import TaskNodeBinding
+
+            stale = await TaskNodeBinding.filter(node_id=nid).delete()
+        except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
+            logger.warning("[nodes] cleanup task bindings for {} failed: {}", node_id, exc)
+            stale = 0
+        if stale:
+            logger.info("[nodes] removed {} stale TaskNodeBinding(s) for node {}", stale, node_id)
         return int(deleted or 0)
 
     async def delete_node(self, node_id: str) -> dict:
@@ -751,6 +1247,38 @@ class NodesService:
         client = get_local_node_client()
         return await client.update_public_ip_lookup_config(ipv4_urls, ipv6_urls)
 
+    async def get_node_proxy_config(self, node_id: str) -> dict:
+        """读取节点绑定的出口代理（proxy_config_id + 解析后的三字段）。"""
+        client = get_local_node_client()
+        return await client.get_node_proxy_config(node_id)
+
+    async def update_node_proxy_config(self, node_id: str, proxy_config_id: str = "") -> dict:
+        """设置节点绑定的出口代理并推送给该在线节点；空 id 即直连。
+
+        离线节点下次连上时由 NodeConnect 的 node_proxy_config_frame 补发。
+        """
+        client = get_local_node_client()
+        return await client.update_node_proxy_config(node_id, proxy_config_id)
+
+    async def resolved_proxy_fields_for(self, proxy_config_id: str) -> dict:
+        """安装脚本烘焙代理用：解析单个 proxy_config_id，返回 network/url_prefix 三字段。
+
+        安装阶段节点尚未连接，无法接收推送的代理；服务端把该节点绑定的
+        ``proxy_config_id`` 解析后烘焙进 install 脚本。只存 id 引用而非解析
+        后的带密 URL，代理池条目改了密码/地址下一次 install 自动生效。
+
+        空/未知/解析失败都退化为空字典（直连），安装永不因代理问题 500。
+        ``node`` 隧道模式对节点自身下载无意义，resolve_proxy 会拒绝，这里
+        同样降级为直连——onboard 时应已校验拦截，这里是兜底。
+        """
+        from node_upgrade_targets import UpgradeTargetError, resolve_proxy
+
+        try:
+            return await resolve_proxy(proxy_config_id)
+        except UpgradeTargetError:
+            logger.debug("[nodes] install proxy resolve failed", exc_info=True)
+            return {}
+
     async def set_node_capacity(self, node_id: str, capacity: dict | None) -> dict:
         """Set a node's operator-configured capacity limits (count/CPU/memory)."""
         client = get_local_node_client()
@@ -761,57 +1289,34 @@ class NodesService:
         client = get_local_node_client()
         return await client.manage_editor(node_id, editor, action)
 
-    async def self_upgrade_node(
-        self, node_id: str, *, version_id: str = "", proxy_config_id: str = ""
-    ) -> dict:
-        """让某个在线节点下载并安装节点程序。
-
-        ``version_id`` 指定市场版本时，服务端解析出 GitHub 直链、校验和与代理，
-        节点直接从 GitHub 下载（不再经服务端镜像）；为空则回退到本机托管产物。
-        """
-        target = await self._resolve_upgrade_target(
-            node_id, kind="node", version_id=version_id, proxy_config_id=proxy_config_id
-        )
+    # ── 共享环境：node_server 只做「下发 + 回报磁盘事实」，不持台账 ──────────────
+    # 用户级台账（哪些环境、各自的资源集）在 environment_service，这里只把
+    # create/remove/sync/inspect 透传给 node-server 控制面。
+    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict:
+        """在节点上创建/删除一个共享环境目录（create 幂等；remove 回收磁盘）。"""
         client = get_local_node_client()
-        result = await client.self_upgrade_node(node_id, target=target)
-        if target:
-            from node_upgrade_targets import set_last_proxy_id
-            await set_last_proxy_id(proxy_config_id)
-        return result
+        return await client.manage_environment(node_id, env_id, action)
 
-    async def runtime_upgrade_node(
-        self, node_id: str, *, version_id: str = "", proxy_config_id: str = ""
+    async def sync_environment(
+        self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]
     ) -> dict:
-        """让在线节点下载并激活 agent-compose Runtime（无需重启 Go 节点）。"""
-        target = await self._resolve_upgrade_target(
-            node_id, kind="runtime", version_id=version_id, proxy_config_id=proxy_config_id
-        )
+        """把环境的期望 skill/plugin 集安装进节点上该环境的 HOME（真安装/卸载）。"""
         client = get_local_node_client()
-        result = await client.runtime_upgrade_node(node_id, target=target)
-        if target:
-            from node_upgrade_targets import set_last_proxy_id
-            await set_last_proxy_id(proxy_config_id)
-        return result
+        return await client.sync_environment(node_id, env_id, skills, plugins)
 
-    async def _resolve_upgrade_target(
-        self, node_id: str, *, kind: str, version_id: str, proxy_config_id: str
-    ) -> dict | None:
-        """把市场版本 id 解析成可下发的目标；version_id 为空返回 None（走旧镜像路径）。
+    async def inspect_environment(self, node_id: str, env_id: str) -> dict:
+        """回报节点上该环境 HOME 里物理装了哪些 skill/plugin，供服务端做差异。"""
+        client = get_local_node_client()
+        return await client.inspect_environment(node_id, env_id)
 
-        浏览器只提交 version_id / proxy_config_id，下载地址一律由服务端解析，
-        并在下发前经同一条代理链路探测可达性。
+    async def upgrade_node(self, node_id: str, *, proxy_config_id: str = "") -> dict:
+        """统一升级节点：先 Runtime，再节点程序，两个步骤共用一个代理。
+
+        ``proxy_config_id`` 为空时回退到该节点记录上的常驻绑定
+        (``proxy_config_id``)，再空才直连——升级默认沿用节点自己的代理。
+        成功后才把这次用的 proxy_config_id 落到节点的 ``last_proxy_config_id``，
+        供下次升级弹窗预选；失败不落，语义=「上次成功升级」。
         """
-        wanted_version = (version_id or "").strip()
-        if not wanted_version:
-            return None
-        from node_upgrade_targets import (
-            UpgradeTargetError,
-            fetch_version_manifest,
-            probe_asset,
-            resolve_proxy,
-            select_asset,
-        )
-
         node = await self.get_node_if_exists(node_id)
         if node is None:
             raise NodesServiceError("not_found", f"节点 {node_id} 不存在")
@@ -820,27 +1325,64 @@ class NodesService:
         arch = str(caps.get("arch") or "").strip()
         if not os_name or not arch:
             raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择升级资产")
-        try:
-            manifest = await fetch_version_manifest(wanted_version)
-            asset = select_asset(
-                manifest,
-                kind=kind,
-                node_role=str(node.get("role") or node.get("node_role") or ""),
-                os_name=os_name,
-                arch=arch,
+
+        import node_release_catalog
+        from node_upgrade_targets import UpgradeTargetError, probe_asset, resolve_proxy
+
+        # 没显式传代理就用节点常驻绑定；再空才直连。
+        chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")
+
+        latest = await node_release_catalog.get_latest_release()
+        selected = node_release_catalog.select_upgrade_assets(
+            latest,
+            node_role=str(node.get("role") or node.get("node_role") or ""),
+            os_name=os_name,
+            arch=arch,
+        )
+        if not selected.get("version"):
+            raise NodesServiceError("failed_precondition", "当前没有可用的节点发行版本")
+        runtime_asset = selected.get("runtime")
+        node_asset = selected.get("node")
+        if runtime_asset is None and node_asset is None:
+            raise NodesServiceError(
+                "failed_precondition",
+                f"版本 {selected['version']} 没有匹配节点 {os_name}/{arch} 的升级资产",
             )
-            proxy_fields = await resolve_proxy(proxy_config_id)
-            await probe_asset(str(asset.get("download_url") or ""), proxy_fields)
+        try:
+            proxy_fields = await resolve_proxy(chosen_proxy_id)
+            for asset in (runtime_asset, node_asset):
+                if asset is not None:
+                    await probe_asset(str(asset.get("download_url") or ""), proxy_fields)
         except UpgradeTargetError as exc:
             raise NodesServiceError("invalid_argument", str(exc)) from exc
-        digest = str(asset.get("digest") or "")
-        return {
-            "target_version": str(manifest.get("version") or ""),
-            "download_url": str(asset.get("download_url") or ""),
-            # 协议里的 sha256 是裸 hex，manifest 存的是 sha256: 前缀形式。
-            "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
-            **proxy_fields,
-        }
+
+        def target(asset: dict | None) -> dict | None:
+            if asset is None:
+                return None
+            digest = str(asset.get("digest") or "")
+            # version.json 按 (role,platform,arch) 各自取最新合并，runtime 与 node
+            # 两条资产可能来自不同版本；target_version 用该资产自带的 version（回退
+            # 到顶层 version），而不是全局单一 version。
+            asset_version = str(asset.get("version") or selected["version"] or "")
+            return {
+                "target_version": asset_version,
+                "download_url": str(asset.get("download_url") or ""),
+                "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
+                **proxy_fields,
+            }
+
+        client = get_local_node_client()
+        result = await client.upgrade_node(
+            node_id,
+            runtime_target=target(runtime_asset),
+            node_target=target(node_asset),
+        )
+        # 升级 RPC 成功才落「上次成功升级用的代理」；失败不落。
+        try:
+            await client.set_node_last_proxy(node_id, chosen_proxy_id)
+        except Exception:  # noqa: BLE001 - 记忆默认值绝不能让一次成功升级失败
+            logger.debug("[nodes] set last_proxy for {} failed", node_id, exc_info=True)
+        return result
 
     # ── node ↔ group bindings ───────────────────────────────────────────────
 

@@ -304,7 +304,6 @@ class RequestInstance:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 connector=make_insecure_connector(
-                    limit=100,
                     keepalive_timeout=KEEPALIVE_TIMEOUT,
                 ),
                 timeout=aiohttp.ClientTimeout(total=None, sock_read=120),

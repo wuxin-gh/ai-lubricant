@@ -82,6 +82,15 @@ async def build_builtin_snapshot(service: dict) -> BuiltinConfigSnapshot:
         auth_enabled = True
     elif service.get("name") == "mail":
         resources["upstream_accounts"] = await builtin_tool_store.mail_upstream_accounts()
+    elif service.get("name") == "device-control":
+        # device-control 的连接凭据存 device 明细行（token_hash + device_id）。这里把所有
+        # enabled 实例下 enabled 且有 token_hash 的设备收成 hash 集合，喂给 driver 的
+        # authorized_hashes 快照。WS 握手每帧复查这个集合：解除配对/轮换后 hash 消失，
+        # 活连接当场 close 4003，不等心跳超时（与 CP 的 clients_by_hash 复查同思路）。
+        # 与 cdp-bridge 同理：device-control 没有「匿名设备」模式，强制 MCP 工具鉴权开启，
+        # 否则任何拿到 SSE 地址的客户端都能驱动任意设备。
+        resources["authorized_hashes"] = await builtin_tool_store.device_authorized_hashes()
+        auth_enabled = True
     return BuiltinConfigSnapshot(service_id, service["name"], bool(service.get("enabled", True)), env, auth_enabled, set(auth["allowed_tokens"]), resources)
 
 

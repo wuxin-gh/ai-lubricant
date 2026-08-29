@@ -1,0 +1,9 @@
+team create scoped OK
+list isolation OK
+body cannot forge scope OK
+cross-scope refused (update/delete/test/logs) OK
+cross-team refused OK
+privileged role stays user-scoped OK
+team update/delete OK
+
+ALL TEAM SCOPE TESTS PASSED

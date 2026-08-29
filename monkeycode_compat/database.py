@@ -17,7 +17,6 @@ MODEL_MODULES = [
     "monkeycode_compat.models_task",
     "monkeycode_compat.models_project",
     "monkeycode_compat.models_git",
-    "monkeycode_compat.models_mcp",
     "monkeycode_compat.models_skill",
     "monkeycode_compat.models_notify",
     "monkeycode_compat.models_team_admin",
@@ -25,6 +24,8 @@ MODEL_MODULES = [
     "monkeycode_compat.models_webhook",
     "monkeycode_compat.models_webhook_event",
     "monkeycode_compat.models_review",
+    "monkeycode_compat.models_tunnel",
+    "monkeycode_compat.models_environment",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
@@ -58,14 +59,17 @@ async def init_database() -> None:
     # 让 ORM 生成朴素 UTC datetime 与既有列匹配；读出的朴素值各 service 的 _unix()
     # 已按 UTC 兜底，语义一致。
     await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
+    # Tortoise's generate_schemas never ALTERs existing tables, so columns added
+    # to a model after the table was first created are missing. generate_schemas
+    # would then abort the whole script on "column ... does not exist" when it
+    # tries to build an index over such a column on a pre-existing table.
+    # Reconcile additive columns FIRST, then create schemas.
+    await _ensure_additive_columns()
     # Only creates tables that do not yet exist; safe to call repeatedly.
     await Tortoise.generate_schemas(safe=True)
-    # Tortoise's generate_schemas never ALTERs existing tables, so columns added
-    # to a model after the table was first created are missing and 500 at query
-    # time. Patch any such additive columns idempotently.
-    await _ensure_additive_columns()
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
+    await _migrate_tunnel_runtime()
     logger.debug("[monkeycode-compat] tortoise schemas ready")
 
 
@@ -197,6 +201,37 @@ async def _migrate_task_bootstrap() -> None:
         """
     )
     logger.debug("[monkeycode-compat] task bootstrap migration ready")
+
+
+async def _migrate_tunnel_runtime() -> None:
+    """Backfill desired state and runtime rows for pre-runtime tunnel bindings."""
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    tables = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_name IN ('mc_tunnel_bindings','mc_tunnel_runtimes')"
+    )
+    if {row["table_name"] for row in tables} != {
+        "mc_tunnel_bindings", "mc_tunnel_runtimes"
+    }:
+        return
+    # Failed/stopped legacy rows remain stopped to avoid a boot-time retry storm;
+    # pending/running rows preserve intent and are reconciled after startup.
+    await conn.execute_script(
+        """
+        UPDATE mc_tunnel_bindings
+           SET desired_state = CASE
+               WHEN client_status IN ('pending','running') THEN 'running'
+               ELSE 'stopped'
+           END
+         WHERE desired_state IS NULL OR BTRIM(desired_state) = '';
+        UPDATE mc_tunnel_bindings
+           SET delete_requested = false
+         WHERE delete_requested IS NULL;
+        """
+    )
+    logger.debug("[monkeycode-compat] tunnel runtime migration ready")
 
 
 async def close_database() -> None:

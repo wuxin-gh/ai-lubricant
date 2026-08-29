@@ -1,0 +1,57 @@
+src/api/marketplaceAdmin.ts(210,17): error TS2345: Argument of type 'void | { job_id: any; }' is not assignable to parameter of type '{ job_id: string; } | PromiseLike<{ job_id: string; }>'.
+  Type 'void' is not assignable to type '{ job_id: string; } | PromiseLike<{ job_id: string; }>'.
+src/components/console/agent/agent-stream-events.ts(167,7): error TS2322: Type '(AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; })[] | undefined' is not assignable to type 'AttachmentMediaPart[] | undefined'.
+  Type '(AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; })[]' is not assignable to type 'AttachmentMediaPart[]'.
+    Type 'AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; }' is not assignable to type 'AttachmentMediaPart'.
+      Type '{ type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; }' is not assignable to type 'AttachmentMediaPart'.
+        Types of property 'status' are incompatible.
+          Type 'string | undefined' is not assignable to type '"active" | "expired" | "purged" | undefined'.
+            Type 'string' is not assignable to type '"active" | "expired" | "purged" | undefined'.
+src/components/console/agent/agent-stream-events.ts(201,7): error TS2322: Type '(AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; })[] | undefined' is not assignable to type 'AttachmentMediaPart[] | undefined'.
+  Type '(AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; })[]' is not assignable to type 'AttachmentMediaPart[]'.
+    Type 'AttachmentMediaPart | { type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; }' is not assignable to type 'AttachmentMediaPart'.
+      Type '{ type: "attachment"; attachment_id: number | undefined; url: string | undefined; name: string | undefined; mime_type: string | undefined; size: number | undefined; status: string | undefined; expires_at: string | undefined; }' is not assignable to type 'AttachmentMediaPart'.
+        Types of property 'status' are incompatible.
+          Type 'string | undefined' is not assignable to type '"active" | "expired" | "purged" | undefined'.
+            Type 'string' is not assignable to type '"active" | "expired" | "purged" | undefined'.
+src/components/console/mcp/McpUserManagerDialog.tsx(422,38): error TS6133: 'onChangeUsage' is declared but its value is never read.
+src/components/console/mcp/McpUserManagerDialog.tsx(422,80): error TS6133: 'onRotate' is declared but its value is never read.
+src/components/console/mcp/McpUserManagerDialog.tsx(423,3): error TS6133: 'onRemove' is declared but its value is never read.
+src/components/console/nav/free-model-usage-indicator.tsx(70,5): error TS2339: Property 'balance' does not exist on type 'CommonData'.
+src/components/console/nav/free-model-usage-indicator.tsx(71,5): error TS2339: Property 'dailyTokenBalance' does not exist on type 'CommonData'.
+src/components/console/nav/free-model-usage-indicator.tsx(72,5): error TS2339: Property 'dailyTokenLimit' does not exist on type 'CommonData'.
+src/components/console/nav/free-model-usage-indicator.tsx(73,5): error TS2339: Property 'subscription' does not exist on type 'CommonData'.
+src/components/console/nav/nav-balance.tsx(88,5): error TS2339: Property 'balance' does not exist on type 'CommonData'.
+src/components/console/nav/nav-balance.tsx(89,5): error TS2339: Property 'reloadSubscription' does not exist on type 'CommonData'.
+src/components/console/nav/nav-balance.tsx(91,5): error TS2339: Property 'reloadWallet' does not exist on type 'CommonData'.
+src/components/console/nav/nav-balance.tsx(92,5): error TS2339: Property 'subscription' does not exist on type 'CommonData'.
+src/components/console/nav/nav-checkin.tsx(13,11): error TS2339: Property 'checkedInToday' does not exist on type 'CommonData'.
+src/components/console/nav/nav-checkin.tsx(13,27): error TS2339: Property 'reloadCheckinStatus' does not exist on type 'CommonData'.
+src/components/console/nav/nav-checkin.tsx(13,48): error TS2339: Property 'reloadWallet' does not exist on type 'CommonData'.
+src/components/console/nav/subscription-plan-dialog.tsx(26,10): error TS2305: Module '"@/utils/common"' has no exported member 'hasProSubscription'.
+src/components/console/nav/subscription-plan-dialog.tsx(81,5): error TS2339: Property 'loadingSubscription' does not exist on type 'CommonData'.
+src/components/console/nav/subscription-plan-dialog.tsx(82,5): error TS2339: Property 'reloadSubscription' does not exist on type 'CommonData'.
+src/components/console/nav/subscription-plan-dialog.tsx(83,5): error TS2339: Property 'subscription' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(65,5): error TS2339: Property 'balance' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(66,5): error TS2339: Property 'checkedInToday' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(67,5): error TS2339: Property 'loadingCheckinStatus' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(68,5): error TS2339: Property 'reloadCheckinStatus' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(69,5): error TS2339: Property 'reloadSubscription' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(70,5): error TS2339: Property 'reloadWallet' does not exist on type 'CommonData'.
+src/components/console/nav/wallet-dialog.tsx(71,5): error TS2339: Property 'subscription' does not exist on type 'CommonData'.
+src/pages/console/user/agent-chat.tsx(337,30): error TS2339: Property 'usage' does not exist on type 'AgentDisplayMessage'.
+src/pages/console/user/mcp.tsx(22,8): error TS6133: 'McpPrincipalParam' is declared but its value is never read.
+src/pages/console/user/mcp.tsx(23,8): error TS6133: 'McpAuthorizationResource' is declared but its value is never read.
+src/pages/console/user/mcp.tsx(65,10): error TS6133: 'McpUserPermissionEditor' is declared but its value is never read.
+src/pages/console/user/mcp.tsx(68,1): error TS6133: 'UserToolsPage' is declared but its value is never read.
+src/pages/console/user/resources.tsx(389,3): error TS6133: 'principalAuthorizations' is declared but its value is never read.
+src/pages/console/user/resources.tsx(1265,3): error TS6133: 'principalAuthorizations' is declared but its value is never read.
+src/pages/console/user/resources.tsx(2204,10): error TS6133: 'ExternalOpeningDialog' is declared but its value is never read.
+src/pages/manager/MarketplaceAdmin.tsx(392,59): error TS2339: Property 'version' does not exist on type 'MarketplaceItem'.
+src/pages/manager/platform/McpMarket.tsx(45,10): error TS6133: 'McpUserPermissionEditor' is declared but its value is never read.
+src/pages/manager/platform/McpMarket.tsx(85,3): error TS6133: 'getMcpMarketSettings' is declared but its value is never read.
+src/pages/manager/platform/ResourceConfigurationPanel.tsx(4,1): error TS6133: 'Badge' is declared but its value is never read.
+src/pages/manager/platform/ResourceMarketPanel.tsx(657,75): error TS2304: Cannot find name 'Textarea'.
+src/pages/manager/platform/ResourceMarketPanel.tsx(657,120): error TS7006: Parameter 'e' implicitly has an 'any' type.
+src/pages/manager/platform/ResourceMarketPanel.tsx(667,64): error TS2304: Cannot find name 'Textarea'.
+src/pages/manager/platform/ResourceMarketPanel.tsx(667,109): error TS7006: Parameter 'e' implicitly has an 'any' type.

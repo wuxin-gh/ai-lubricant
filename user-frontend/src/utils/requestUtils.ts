@@ -56,6 +56,7 @@ async function executeMapped(
   url: string,
   params: Record<string, any>,
   formData: Record<string, any> | null,
+  signal?: AbortSignal,
 ): Promise<Envelope> {
   const hasBody = method === 'POST' || method === 'PUT';
   const finalUrl = hasBody ? url : `${url}${toQuery(params)}`;
@@ -71,6 +72,9 @@ async function executeMapped(
     credentials: 'include', // C-side session cookie
     headers,
   };
+  if (signal) {
+    init.signal = signal;
+  }
   if (hasBody) {
     init.body = JSON.stringify(formData ?? params ?? {});
   }
@@ -110,7 +114,8 @@ export const apiRequest = async (
   extrax: string[] = [],
   onSuccess?: (data: any) => void,
   onError?: (error: Error) => void,
-  formData: Record<string, any> | null = null
+  formData: Record<string, any> | null = null,
+  signal?: AbortSignal,
 ): Promise<void> => {
   try {
     const resolved = resolveEndpoint(apiMethodName, extrax);
@@ -133,6 +138,7 @@ export const apiRequest = async (
       resolved.url,
       params,
       formData,
+      signal,
     );
 
     if (envelope.code === 0 && resolved.spec.transform) {
@@ -144,7 +150,25 @@ export const apiRequest = async (
     }
     return;
   } catch (e) {
+    // 请求被 abort（StrictMode 卸载/依赖变更）：静默丢弃，不 toast、不重定向。
+    if (signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
+      return;
+    }
     if (e instanceof Response && e.status === 401) {
+      // 登录接口自身的 401 = 凭据错误（邮箱或密码错误），不是"未登录需跳转"。
+      // 读出后端错误文案，按普通失败 envelope 交给 onSuccess，让登录页能 toast。
+      if (apiMethodName === 'v1UsersPasswordLoginCreate') {
+        let message = requestText('errors.network');
+        try {
+          const body = await e.json();
+          message = (body && (body.error?.message || body.detail || body.message)) || message;
+        } catch {
+          // body 不是 JSON 时退回默认文案
+        }
+        if (onSuccess) onSuccess({ code: 401, message, data: null });
+        else if (onError) onError(new Error(message));
+        return;
+      }
       // 应急管理员用 admin token（Bearer）登录，没有 C 端 session cookie；
       // /api/v1/teams/* 这类 MonkeyCode 接口只认 C 端 session，对其必然 401。
       // 此时不能把人踢出去：admin token 对 model-api 的 /admin/*、/mcp/* 有效

@@ -173,7 +173,7 @@ def test_audit_replaces_config_lists_with_counts():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("load_session", "fresh"), [(True, False), (False, True)])
 async def test_restart_task_runtime_maps_load_session_to_fresh(monkeypatch, load_session, fresh):
-    task = SimpleNamespace(id="task-1")
+    task = SimpleNamespace(id="task-1", user_id="user-1", mcp_user_id=None)
     calls = []
 
     async def owned(*_args, **_kwargs):
@@ -188,9 +188,15 @@ async def test_restart_task_runtime_maps_load_session_to_fresh(monkeypatch, load
             calls.append((session_id, fresh))
             return {"ok": True}
 
+    # restart re-enables the task principal before resuming; stub it so the
+    # minimal fixture does not need a live DB / mcp_plugin_store.
+    async def enable(self, bound_task):
+        return None
+
     service = TaskService()
     monkeypatch.setattr(service, "_owned_task_or_raise", owned)
     monkeypatch.setattr(service, "_live_node_session_id", live)
+    monkeypatch.setattr(TaskService, "_enable_task_mcp_principal", enable)
     monkeypatch.setattr(task_service_module, "get_local_node_client", lambda: Client())
 
     result = await service.restart_task_runtime(

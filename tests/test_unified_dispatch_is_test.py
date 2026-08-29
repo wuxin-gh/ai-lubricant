@@ -33,7 +33,10 @@ class _StubAccountClient:
         self.weight = 1
         self.priority = 0
         self._cooldown_until = cooldown_until
-        self.is_frozen = is_frozen
+        # 冻结桶化后，临时冷却也算「处于冻结中」（is_frozen 为真），永久/临时靠
+        # cooldown_remaining 区分。stub 必须遵守同一契约，否则选路过滤不到冷却账号。
+        import time as _t
+        self.is_frozen = bool(is_frozen) or (bool(cooldown_until) and cooldown_until > _t.time())
         self.disabled = disabled
         self._requests = []
         self._token_usages = []
@@ -41,6 +44,14 @@ class _StubAccountClient:
         self.tpm_limit = 0
         self.provider = type("P", (), {"PROVIDER_NAME": provider_name})()
         self.last_route_info = {}
+
+    def cooldown_remaining(self, now=None):
+        import time as _t
+        now = now or _t.time()
+        return max(0, int(self._cooldown_until - now)) if self._cooldown_until else 0
+
+    def is_model_frozen(self, model_id):
+        return False
 
     @property
     def daily_requests_remaining(self):
@@ -175,6 +186,42 @@ def test_is_test_bypasses_channel_disabled(monkeypatch):
     assert "provider_disabled" not in skip
 
 
+def test_is_probe_bypasses_cooldown(monkeypatch):
+    """定时检测（is_probe）绕过冷却过滤——探测目标正是异常账号。"""
+    a1 = _StubAccountClient("u1", cooldown_until=9999999999)
+    a2 = _StubAccountClient("u2")
+    _patch_pool(monkeypatch, [a1, a2])
+    names, skip = _candidates(is_probe=True)
+    assert "u1" in names
+    assert "account_cooldown" not in skip
+
+
+def test_is_probe_bypasses_frozen(monkeypatch):
+    """is_probe 绕过 is_frozen（含永久冻结状态位），探测成功后可解除该冻结。"""
+    a1 = _StubAccountClient("u1", is_frozen=True)
+    _patch_pool(monkeypatch, [a1])
+    names, _ = _candidates(is_probe=True)
+    assert names == ["u1"]
+
+
+def test_is_probe_respects_disabled(monkeypatch):
+    """is_probe 尊重账号 disabled（人工开关）——禁用账号不进入检测周期。"""
+    a1 = _StubAccountClient("u1", disabled=True)
+    _patch_pool(monkeypatch, [a1])
+    names, skip = _candidates(is_probe=True)
+    assert names == []
+    assert skip.get("account_disabled") == 1
+
+
+def test_is_probe_respects_channel_disabled(monkeypatch):
+    """is_probe 尊重渠道 enabled=False（人工禁用）——禁用渠道不检测。"""
+    a1 = _StubAccountClient("u1")
+    _patch_pool(monkeypatch, [a1], channel=_channel_stub(enabled=False))
+    names, skip = _candidates(is_probe=True)
+    assert names == []
+    assert skip.get("provider_disabled") == 1
+
+
 def test_provider_tag_whitelist_filters_provider(monkeypatch):
     """正常请求的 provider_whitelist 按渠道标签匹配。"""
     a1 = _StubAccountClient("u1", provider_name="p1")
@@ -256,12 +303,13 @@ def test_select_reserve_test_mode_forces_first_when_strategy_returns_none(monkey
         return None
 
     # 预占直接放行（测试关注的是"策略返回 None 后是否还能进入预占"）
-    async def fake_try_reserve(candidate, messages, *, is_test=False):
+    async def fake_try_reserve(candidate, messages, *, is_test=False, is_probe=False, token_estimate=0):
         from limits.rules import LimitDecision
         return (object(), "p1", candidate["account_client"]), LimitDecision(True, "")
 
     monkeypatch.setattr(ModelClientPool, "_try_reserve", classmethod(
-        lambda cls, candidate, messages, *, is_test=False: fake_try_reserve(candidate, messages, is_test=is_test)))
+        lambda cls, candidate, messages, *, is_test=False, is_probe=False, token_estimate=0:
+        fake_try_reserve(candidate, messages, is_test=is_test, is_probe=is_probe)))
 
     # 正常模式：策略返回 None → 直接放弃
     reasons = {}

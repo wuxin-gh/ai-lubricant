@@ -6,6 +6,7 @@ import type {
   ChatProtocolConfig,
   CreateProviderResponse,
   HeaderTemplate,
+  ModelIdRewriteEntry,
   OkResponse,
   ProviderAccount,
   ProviderAccountCopy,
@@ -18,6 +19,7 @@ import type {
   ProviderAccountSchema,
   ProviderAccountsActionResponse,
   ProviderAccountsTestResponse,
+  ScheduledTestRunNowResponse,
   ProviderBaseConfig,
   ProviderLimitPolicy,
   ProviderLimitPolicyResponse,
@@ -30,6 +32,9 @@ import type {
   ProviderUpstreamModelsResponse,
   DetectModelResponse,
   RateLimitConfig,
+  HealthCheckConfig,
+  ScheduledTestConfig,
+  CodeChannelDocsResponse,
 } from "../types/admin";
 
 // ==================== 渠道 API ====================
@@ -201,6 +206,8 @@ export async function refreshProviderModels(
 /**
  * 拉取渠道上游模型
  * GET /admin/providers/{id}/upstream-models
+ * 每行同时返回 model_id（改写后短名）与 raw_model_id（原始上游名），
+ * 前端按开关在两者间切换显示，无需重新拉取上游。
  */
 export async function getProviderUpstreamModels(
   id: string,
@@ -268,23 +275,6 @@ export async function updateProviderCustomConfig(
 }
 
 /**
- * 更新清理会话策略
- * PUT /admin/providers/{id}/clear-conversation
- */
-export async function updateProviderClearConversation(
-  id: string,
-  enabled: boolean,
-  maxAgeHours: number,
-): Promise<OkResponse> {
-  const response = await request.put<OkResponse>(
-    `/admin/providers/${encodeURIComponent(id)}/clear-conversation`,
-    null,
-    { params: { enabled, max_age_hours: maxAgeHours } },
-  );
-  return response.data;
-}
-
-/**
  * 手动执行健康检查
  * POST /admin/providers/{id}/health-check
  */
@@ -329,6 +319,20 @@ export async function getProviderAccountSchema(
 ): Promise<ProviderAccountSchema> {
   const response = await request.get<ProviderAccountSchema>(
     `/admin/providers/${encodeURIComponent(id)}/account-schema`,
+  );
+  return response.data;
+}
+
+/**
+ * 代码渠道使用说明 + 可粘贴样例
+ * GET /admin/providers/code-channel/docs
+ *
+ * 说明正文与样例源码都由后端从仓库文件读取（docs/providers/code-channel.md、
+ * docs/providers/samples/*.py），前端只负责渲染，不再内嵌一份会漂的副本。
+ */
+export async function getCodeChannelDocs(): Promise<CodeChannelDocsResponse> {
+  const response = await request.get<CodeChannelDocsResponse>(
+    "/admin/providers/code-channel/docs",
   );
   return response.data;
 }
@@ -464,6 +468,30 @@ export async function checkProviderAccounts(
 ): Promise<ProviderAccountsActionResponse> {
   const response = await request.post<ProviderAccountsActionResponse>(
     `/admin/providers/${encodeURIComponent(id)}/check-accounts`,
+  );
+  return response.data;
+}
+
+/**
+ * 立即触发一次定时检测（异步入队，不阻塞）
+ * POST /admin/providers/{id}/scheduled-test/run-now
+ */
+export async function triggerProviderScheduledTestNow(
+  id: string,
+  payload: {
+    accounts?: string[];
+    test_type?: string;
+    client_type?: string;
+    protocol?: string;
+    test_models?: string[];
+    test_model?: string;
+    account_filter?: 'available' | 'unavailable' | 'all';
+    retain_failed_logs?: boolean;
+  },
+): Promise<ScheduledTestRunNowResponse> {
+  const response = await request.post<ScheduledTestRunNowResponse>(
+    `/admin/providers/${encodeURIComponent(id)}/scheduled-test/run-now`,
+    payload,
   );
   return response.data;
 }
@@ -640,11 +668,23 @@ export async function createCustomProvider(payload: {
   billing_mode?: "token" | "request";
   client_preset?: string;
   auto_update_models?: boolean;
+  model_id_rewrite_rules?: ModelIdRewriteEntry[];
   account_priority?: number;
   account_weight?: number;
   accounts?: Array<{ api_key?: string; password?: string; username?: string }>;
   chat_protocols?: ChatProtocolConfig[];
   models?: Array<string | ProviderModelEntry>;
+  website_url?: string;
+  icon?: string;
+  // 复制/新增态携带：后端 _custom_provider_config_from_payload 已支持直接落库。
+  supports_image_generation?: boolean;
+  supports_video_generation?: boolean;
+  supports_tts?: boolean;
+  health_check?: HealthCheckConfig;
+  scheduled_test?: ScheduledTestConfig;
+  clear_conversation?: { enabled: boolean; max_age_hours: number };
+  /** 代码渠道（builtin_type='code'）的 Provider Python 源码。 */
+  code?: string;
 }): Promise<CreateProviderResponse> {
   const response = await request.post<CreateProviderResponse>(
     "/admin/custom-providers",

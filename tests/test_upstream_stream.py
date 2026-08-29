@@ -334,6 +334,168 @@ def test_convert_stream_to_anthropic_fallback_estimates_input_and_output_usage()
     assert delta_usage["input_tokens"] >= start_usage["input_tokens"], delta_usage
 
 
+def test_convert_stream_to_anthropic_reasoning_text_tool_calls_preserves_signature_and_usage():
+    """reasoning -> text -> tool_calls + choices:[] usage 必须保持可执行和真实 token。"""
+    from message_utils import PROXY_SYNTHETIC_THINKING_SIGNATURE
+
+    def _chunk(delta=None, finish_reason=None, usage=None):
+        payload = {
+            "id": "chatcmpl_regression",
+            "object": "chat.completion.chunk",
+            "model": "glm-5.2",
+            "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish_reason}],
+        }
+        if usage is not None:
+            payload["choices"] = []
+            payload["usage"] = usage
+        return json.dumps(payload)
+
+    async def gen():
+        yield f"data: {_chunk({'role': 'assistant'})}\n\n"
+        yield f"data: {_chunk({'reasoning_content': '先分析'})}\n\n"
+        yield f"data: {_chunk({'content': '调用工具'})}\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'id': 'call_regression', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{'}}]})}\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'type': 'function', 'function': {'arguments': '\"q\":\"hello\"}'}}]})}\n\n"
+        yield f"data: {_chunk({}, finish_reason='tool_calls')}\n\n"
+        yield f"data: {_chunk(usage={'prompt_tokens': 25627, 'completion_tokens': 169, 'total_tokens': 25796})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    events = []
+
+    async def collect():
+        async for event in _csa(
+            gen(),
+            "glm-5.2",
+            request_messages=[{"role": "user", "content": "hi"}],
+        ):
+            events.append(event)
+
+    asyncio.run(collect())
+
+    payloads = []
+    for event in events:
+        for line in event.splitlines():
+            if line.startswith("data:"):
+                body = line[5:].strip()
+                if body not in ("", "[DONE]"):
+                    payloads.append(json.loads(body))
+
+    assert payloads[0]["type"] == "message_start"
+    assert payloads[-1]["type"] == "message_stop"
+    message_start = next(item for item in payloads if item["type"] == "message_start")
+    message_delta = next(item for item in payloads if item["type"] == "message_delta")
+    assert message_start["message"]["usage"]["input_tokens"] > 0
+    assert message_delta["usage"] == {"input_tokens": 25627, "output_tokens": 169}
+    assert message_delta["delta"]["stop_reason"] == "tool_use"
+
+    thinking_start_index = next(
+        index for index, item in enumerate(payloads)
+        if item["type"] == "content_block_start"
+        and item["content_block"]["type"] == "thinking"
+    )
+    thinking_start = payloads[thinking_start_index]
+    assert thinking_start["content_block"]["signature"] == PROXY_SYNTHETIC_THINKING_SIGNATURE
+    thinking_stop_index = next(
+        index for index in range(thinking_start_index + 1, len(payloads))
+        if payloads[index]["type"] == "content_block_stop"
+        and payloads[index]["index"] == thinking_start["index"]
+    )
+    assert payloads[thinking_stop_index - 1]["delta"]["type"] == "signature_delta"
+    assert any(
+        item["type"] == "content_block_delta"
+        and item["delta"]["type"] == "thinking_delta"
+        for item in payloads
+    )
+    assert any(
+        item["type"] == "content_block_delta"
+        and item["delta"]["type"] == "text_delta"
+        for item in payloads
+    )
+    assert any(
+        item["type"] == "content_block_delta"
+        and item["delta"]["type"] == "input_json_delta"
+        for item in payloads
+    )
+    tool_start = next(
+        item for item in payloads
+        if item["type"] == "content_block_start"
+        and item["content_block"]["type"] == "tool_use"
+    )
+    assert tool_start["content_block"]["id"] == "call_regression"
+    assert tool_start["content_block"]["name"] == "lookup"
+
+    # 闭环完整性：每个 content_block_start 都必须有且仅有一个同 index 的 content_block_stop，
+    # 且 stop 必须出现在 start 之后、下一个不同 index 的 start 之前（block 不可嵌套）。
+    starts = [item for item in payloads if item["type"] == "content_block_start"]
+    stops = [item for item in payloads if item["type"] == "content_block_stop"]
+    assert len(starts) == len(stops), (starts, stops)
+    started_indices: dict[int, int] = {}
+    open_at: dict[int, int] = {}
+    for pos, item in enumerate(payloads):
+        if item["type"] == "content_block_start":
+            idx = item["index"]
+            assert idx not in open_at, f"index {idx} 嵌套未闭环"
+            open_at[idx] = pos
+        elif item["type"] == "content_block_stop":
+            idx = item["index"]
+            assert idx in open_at, f"index {idx} 无 start 却 stop"
+            started_indices[idx] = open_at.pop(idx)
+    assert not open_at, f"未闭环的 block: {open_at}"
+
+
+def test_convert_stream_to_anthropic_reasoning_to_tool_calls_closes_thinking():
+    """reasoning 直跳 tool_calls（无中间 text）：thinking 块必须在收到 tool_calls 时立即闭环，
+    不能拖到流尾兜底——否则 tool_use 与未关闭的 thinking 形成嵌套/乱序。"""
+    def _chunk(delta=None, finish_reason=None, usage=None):
+        payload = {
+            "id": "chatcmpl_rt",
+            "object": "chat.completion.chunk",
+            "model": "glm-5.2",
+            "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish_reason}],
+        }
+        if usage is not None:
+            payload["choices"] = []
+            payload["usage"] = usage
+        return json.dumps(payload)
+
+    async def gen():
+        yield f"data: {_chunk({'reasoning_content': '想想'})}\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'id': 'call_rt', 'type': 'function', 'function': {'name': 'do', 'arguments': '{'}}]})}\n\n"
+        yield f"data: {_chunk({'tool_calls': [{'index': 0, 'type': 'function', 'function': {'arguments': '"a":1}'}}]})}\n\n"
+        yield f"data: {_chunk({}, finish_reason='tool_calls')}\n\n"
+        yield f"data: {_chunk(usage={'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    events = []
+
+    async def collect():
+        async for event in _csa(gen(), "glm-5.2", request_messages=[{"role": "user", "content": "hi"}]):
+            events.append(event)
+
+    asyncio.run(collect())
+
+    payloads = []
+    for event in events:
+        for line in event.splitlines():
+            if line.startswith("data:"):
+                body = line[5:].strip()
+                if body not in ("", "[DONE]"):
+                    payloads.append(json.loads(body))
+
+    # thinking(0) 完全闭环后，才出现 tool_use(1) 的 start
+    t_start = next(i for i, item in enumerate(payloads)
+                   if item["type"] == "content_block_start" and item["content_block"]["type"] == "thinking")
+    t_stop = next(i for i in range(t_start + 1, len(payloads))
+                  if payloads[i]["type"] == "content_block_stop" and payloads[i]["index"] == payloads[t_start]["index"])
+    tu_start = next(i for i, item in enumerate(payloads)
+                    if item["type"] == "content_block_start" and item["content_block"]["type"] == "tool_use")
+    assert t_stop < tu_start, "thinking 未在 tool_use 开始前闭环"
+    # thinking stop 前紧贴 signature_delta
+    assert payloads[t_stop - 1]["delta"]["type"] == "signature_delta"
+    # tool_use 块的 start index 与 thinking 不同（新 block）
+    assert payloads[tu_start]["index"] != payloads[t_start]["index"]
+
+
 def test_parse_sse_data_tolerates_list_delta():
     from providers.base import BaseProvider
 
@@ -505,7 +667,7 @@ def test_explicit_false_via_protocols_overrides_client():
 
 # ---------------------------------------------------------------------------
 # 回归：上游错误帧务必立即转异常、不能原样透传/continue 吞掉。
-# custom Anthropic 直通流/转写流、eaichat 流式/非流式、xiaomi 流式/非流式
+# custom Anthropic 直通流/转写流、eaichat 流式/非流式
 # 现在统一把检测到的错误转 HTTPException → 由 _chat_with_retry 切换账号重试。
 # ---------------------------------------------------------------------------
 
@@ -554,6 +716,98 @@ def test_anthropic_passthrough_stream_raises_on_openai_style_error_frame():
     assert "Console API returned 429" in detail
 
 
+def test_anthropic_passthrough_stream_raises_on_bare_json_error_body():
+    """Anthropic 直通流收到「HTTP 200 + 不带 data: 前缀的裸 JSON 错误体」必须抛异常。
+
+    这类上游先发 SSE 心跳注释，最后直接吐一个 JSON 错误对象。parse_sse_type 对这种
+    形态解析出的 payload 恒为空 dict，基于 payload 的两道 error 拦截全部漏判，错误
+    原文被当正常内容透传给客户端，也不会进入重试/超限归一。
+    """
+    import pytest
+
+    provider = _ErrorSSEFeedProvider(
+        events=[
+            ': PING\n\n',
+            '{"error":{"code":"server_error","message":"thinking.budget_tokens must be less than max_tokens"}}',
+        ],
+        username="user", password="key",
+        provider_name="test-anthropic", base_url="https://example.test",
+        protocol="anthropic",
+    )
+
+    async def collect():
+        async for _ in provider._anthropic_passthrough_stream(
+            "claude-sonnet-4-5", {"messages": [{"role": "user", "content": "hi"}]},
+        ):
+            pass
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(collect())
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == {
+        "error": {
+            "code": "server_error",
+            "message": "thinking.budget_tokens must be less than max_tokens",
+        }
+    }
+
+
+def test_bare_json_thinking_budget_error_reaches_context_overflow_canonicalizer():
+    """裸 JSON 错误体转成的 HTTPException 必须能被超限归一器识别。
+
+    这是本次漏判的下游后果：漏抛异常时错误原文原样透传，客户端拿到的是上游的
+    code=server_error 且没有 type 字段；抛出后归一器把它统一成 400 + 固定文案。
+    """
+    import retry_policy
+
+    with pytest.raises(HTTPException) as exc_info:
+        CustomProvider._check_bare_json_error(
+            '{"error":{"code":"server_error","message":"thinking.budget_tokens must be less than max_tokens"}}'
+        )
+
+    canonical = retry_policy.canonicalize_upstream_error(
+        exc_info.value.status_code, exc_info.value.detail
+    )
+    assert canonical is not None
+    assert canonical.category == "thinking_budget_invalid"
+    assert canonical.status_code == 400
+    assert canonical.type == "invalid_request_error"
+    assert canonical.message == "thinking.budget_tokens must be less than max_tokens"
+
+
+def test_responses_passthrough_stream_raises_on_bare_json_error_body():
+    """Responses 同协议直通流对裸 JSON 错误体的拦截，与 anthropic 直通对齐。"""
+    import pytest
+
+    provider = _ErrorSSEFeedProvider(
+        events=[
+            ': PING\n\n',
+            '{"error":{"code":"server_error","message":"thinking.budget_tokens must be less than max_tokens"}}',
+        ],
+        username="user", password="key",
+        provider_name="test-responses", base_url="https://example.test",
+    )
+
+    async def collect():
+        async for _ in provider._responses_passthrough_stream("gpt-5", {"input": "hi"}):
+            pass
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(collect())
+
+    assert exc_info.value.status_code == 502
+
+
+def test_bare_json_check_ignores_normal_sse_and_non_error_json():
+    """不能扩大解析范围：普通 SSE 帧、非错误裸 JSON、多行 JSON 都不许抛。"""
+    CustomProvider._check_bare_json_error('data: {"error":{"message":"x"}}\n\n')
+    CustomProvider._check_bare_json_error(': PING\n\n{"status":"ok"}')
+    CustomProvider._check_bare_json_error('event: error\ndata: {"error":{"message":"x"}}\n\n')
+    CustomProvider._check_bare_json_error('{"error":{"message":"a"}}\n{"error":{"message":"b"}}')
+    CustomProvider._check_bare_json_error('not json at all')
+
+
 def test_anthropic_stream_chat_raises_on_openai_style_error_frame():
     """Anthropic 转写流（生成 OpenAI chunk 的 _anthropic_stream_chat）收到 OpenAI 风格
     error 帧也必须抛异常（与 passthrough 一致的兜底逻辑）。
@@ -581,241 +835,6 @@ def test_anthropic_stream_chat_raises_on_openai_style_error_frame():
     assert exc_info.value.status_code == 429
     assert "Rate limit exceeded" in exc_info.value.detail
 
-
-
-def test_eai_chat_tools_are_injected_locally_not_sent_upstream():
-    from providers.eaichat import EaiChatProvider
-
-    class _TestEaiChat(EaiChatProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, **kwargs)
-            self.tenant_id = "test-tenant"
-            EaiChatProvider._model_key_map["eaichat-model"] = "eaichat-model"
-            self.payload = None
-
-        async def init_auth(self, is_check=False):
-            return True
-
-        async def send_sse_request(self, method, url, headers, **kwargs):
-            self.payload = json.loads(kwargs["data"])
-            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
-
-    provider = _TestEaiChat()
-
-    async def collect():
-        async for _ in provider._do_stream_chat(
-            "eaichat-model",
-            [{"role": "user", "content": "hi"}],
-            tools=[{
-                "type": "function",
-                "function": {
-                    "name": "lookup",
-                    "description": "lookup data",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            }],
-        ):
-            pass
-
-    asyncio.run(collect())
-
-    assert provider.payload is not None
-    assert "tools" not in provider.payload
-    assert provider.payload["messages"][0]["role"] == "system"
-    assert "<tool_instructions" in provider.payload["messages"][0]["content"]
-    assert provider.payload["messages"][1]["content"] == "hi"
-
-
-def test_eai_chat_stream_raises_on_bare_json_error():
-    """EaiChat 流式收到裸 JSON 错误帧 {"code":...,"message":...} 即抛异常。
-
-    修复前：continue 吞掉 → 下游可能收到空响应/误判成功。
-    """
-    import pytest
-    from providers.eaichat import EaiChatProvider
-
-    class _TestEaiChat(EaiChatProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, **kwargs)
-            self.tenant_id = "test-tenant"
-            self.token = "test-token"
-            self.ssid = "test-ssid"
-            # 预置模型映射，避免 _do_stream_chat 触发 fetch_model_list 网络调用
-            EaiChatProvider._model_key_map["eaichat-model"] = "eaichat-model"
-
-        async def init_auth(self, is_check=False):
-            self.tenant_id = self.tenant_id or "test-tenant"
-            return True
-
-        async def send_sse_request(self, method, url, headers, on_headers=None, **kwargs):
-            yield '{"code": 429, "message": "Too Many Requests"}\\n\\n'
-
-    provider = _TestEaiChat()
-
-    async def collect():
-        async for _ in provider._do_stream_chat(
-            "eaichat-model", [{"role": "user", "content": "hi"}],
-        ):
-            pass
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(collect())
-
-    assert exc_info.value.status_code == 429
-    assert "Too Many Requests" in exc_info.value.detail
-
-
-def test_eai_chat_non_stream_raises_on_bare_json_error():
-    """EaiChat 非流式收到裸 JSON 错误帧也必须抛异常。"""
-    import pytest
-    from providers.eaichat import EaiChatProvider
-
-    class _TestEaiChat(EaiChatProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, **kwargs)
-            self.tenant_id = "test-tenant"
-            self.token = "test-token"
-            self.ssid = "test-ssid"
-            EaiChatProvider._model_key_map["eaichat-model"] = "eaichat-model"
-
-        async def init_auth(self, is_check=False):
-            self.tenant_id = self.tenant_id or "test-tenant"
-            return True
-
-        async def send_sse_request(self, method, url, headers, on_headers=None, **kwargs):
-            yield '{"code": 500, "message": "Internal Server Error"}'
-
-    provider = _TestEaiChat()
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(provider._do_non_stream_chat(
-            "eaichat-model", [{"role": "user", "content": "hi"}],
-        ))
-
-    assert exc_info.value.status_code == 500
-    assert "Internal Server Error" in exc_info.value.detail
-
-
-def test_eai_chat_stream_raises_on_sse_error_frame_without_choices():
-    """EaiChat 流式收到 SSE 帧带 choices=[] + error 字段时必须抛异常。
-
-    修复前：``if not choices: continue`` 吞掉 error 帧。
-    """
-    import pytest
-    from providers.eaichat import EaiChatProvider
-
-    class _TestEaiChat(EaiChatProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, **kwargs)
-            self.tenant_id = "test-tenant"
-            self.token = "test-token"
-            self.ssid = "test-ssid"
-            EaiChatProvider._model_key_map["eaichat-model"] = "eaichat-model"
-
-        async def init_auth(self, is_check=False):
-            self.tenant_id = self.tenant_id or "test-tenant"
-            return True
-
-        async def send_sse_request(self, method, url, headers, on_headers=None, **kwargs):
-            yield 'data: {"choices":[],"error":{"message":"Model overloaded","type":"server_error","code":"503"}}'
-
-    provider = _TestEaiChat()
-
-    async def collect():
-        async for _ in provider._do_stream_chat(
-            "eaichat-model", [{"role": "user", "content": "hi"}],
-        ):
-            pass
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(collect())
-
-    assert exc_info.value.status_code == 503
-    assert "Model overloaded" in exc_info.value.detail
-
-
-def test_xiaomi_stream_raises_on_bare_json_error():
-    """Xiaomi 流式收到裸 JSON 错误帧 {"code":...,"message":...} 即抛异常。
-
-    修复前：continue 吞掉 → 下游可能收到空响应/误判成功。
-    """
-    import pytest
-    from providers.xiaomi import XiaomiProvider
-
-    class _TestXiaomi(XiaomiProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, cookies="xiaomichatbot_ph=test", **kwargs)
-
-        async def init_auth(self, is_check=False):
-            return True
-
-        async def _create_conversation(self):
-            return "test-conv-id"
-
-        async def _finish_conversation(self, conv_id, content):
-            pass
-
-        async def _delete_conversation(self, conv_id):
-            pass
-
-        async def send_sse_request(self, method, url, headers, on_headers=None, **kwargs):
-            yield '{"code": 1001, "message": "Rate limit"}'
-
-    provider = _TestXiaomi()
-
-    async def collect():
-        async for _ in provider._do_stream_chat(
-            "test-model", [{"role": "user", "content": "hi"}],
-        ):
-            pass
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(collect())
-
-    assert exc_info.value.status_code == 400
-    assert "Rate limit" in exc_info.value.detail
-
-
-def test_xiaomi_non_stream_raises_on_bare_json_error():
-    """Xiaomi 非流式收到裸 JSON 错误帧也必须抛异常。"""
-    import pytest
-    from providers.xiaomi import XiaomiProvider
-
-    class _TestXiaomi(XiaomiProvider):
-        def __init__(self, username="test", password="test", **kwargs):
-            super().__init__(username, password, cookies="xiaomichatbot_ph=test", **kwargs)
-
-        async def init_auth(self, is_check=False):
-            return True
-
-        async def _create_conversation(self):
-            return "test-conv-id"
-
-        async def _finish_conversation(self, conv_id, content):
-            pass
-
-        async def _delete_conversation(self, conv_id):
-            pass
-
-        async def send_sse_request(self, method, url, headers, on_headers=None, **kwargs):
-            yield '{"code": 500, "message": "Internal Server Error"}'
-
-    provider = _TestXiaomi()
-
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(provider._do_non_stream_chat(
-            "test-model", [{"role": "user", "content": "hi"}],
-        ))
-
-    assert exc_info.value.status_code == 400
-    assert "Internal Server Error" in exc_info.value.detail
-
-
-# ---------------------------------------------------------------------------
-# MiniMax 等上游把真实 token 统计放在 SSE 注释行（": {...}"）里，
-# data: chunk 的 usage 恒为 null。parse_sse_usage 必须能从注释行兜底取 usage，
-# 否则计费只能靠内容估算，丢掉上游真实 token 口径。
-# ---------------------------------------------------------------------------
 
 
 def test_parse_sse_usage_reads_comment_line_tokens():

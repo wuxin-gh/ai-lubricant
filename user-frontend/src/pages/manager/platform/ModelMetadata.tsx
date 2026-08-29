@@ -22,11 +22,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Slider } from '@/components/ui/slider'
-import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 
 import {
   deleteModelMetadata,
+  fetchLlmMetadataCatalog,
   fetchModelsDevCatalog,
   fetchOpenRouterCatalog,
   getModelMetadata,
@@ -53,7 +53,7 @@ import { ModelRoutingContent } from './ModelRouting'
 type ViewMode = 'card' | 'table'
 type MarketplaceTab = 'marketplace' | 'unconfigured' | 'custom'
 type StatusFilter = 'configured' | 'missing' | 'no-route' | 'runtime' | 'all'
-type ImportSource = 'catalog:openrouter' | 'catalog:modelsdev' | `channel:${string}`
+type ImportSource = 'catalog:llm-metadata' | 'catalog:openrouter' | 'catalog:modelsdev' | `channel:${string}`
 type ModalState =
   | { kind: 'metadata'; mode: 'add' | 'edit'; model: UnifiedModel | null; lockModelId?: boolean }
   | { kind: 'default' }
@@ -94,6 +94,7 @@ interface UnifiedModel extends Record<string, unknown> {
   multimodal: string[]
   function_calling: boolean
   auto_thinking: boolean
+  is_thinking: boolean
   auto_search: boolean
   capabilities: Record<string, unknown>
   icon_url: string
@@ -118,6 +119,7 @@ interface MetadataFormState {
   multimodal: string
   function_calling: boolean
   auto_thinking: boolean
+  is_thinking: boolean
   auto_search: boolean
   icon_url: string
   capabilitiesText: string
@@ -189,6 +191,7 @@ function normalizeMetadata(entry: ModelMetadataEntry | Record<string, unknown> |
     multimodal: stringArrayValue(source.multimodal).length > 0 ? stringArrayValue(source.multimodal) : inputModalities,
     function_calling: booleanValue(source.function_calling),
     auto_thinking: booleanValue(source.auto_thinking),
+    is_thinking: booleanValue(source.is_thinking),
     auto_search: booleanValue(source.auto_search),
     capabilities: recordValue(source.capabilities),
     icon_url: textValue(source.icon_url),
@@ -231,6 +234,7 @@ function normalizeUpstreamItem(item: ProviderUpstreamModelItem): UnifiedModel {
     multimodal: pick(['multimodal']),
     function_calling: pick(['function_calling', 'supports_function_calling', 'supports_tool_calls']),
     auto_thinking: pick(['auto_thinking', 'supports_thinking']),
+    is_thinking: pick(['is_thinking', 'thinking', 'reasoning', 'supports_reasoning']),
     auto_search: pick(['auto_search', 'supports_search']),
     capabilities: pick(['capabilities']),
     icon_url: pick(['icon_url', 'icon']),
@@ -358,6 +362,7 @@ function createFormState(model: UnifiedModel | null, defaultModelId = ''): Metad
     multimodal: model?.multimodal.join(',') ?? '',
     function_calling: model?.function_calling ?? false,
     auto_thinking: model?.auto_thinking ?? false,
+    is_thinking: model?.is_thinking ?? false,
     auto_search: model?.auto_search ?? false,
     icon_url: model?.icon_url ?? '',
     capabilitiesText: JSON.stringify(model?.capabilities ?? {}, null, 2),
@@ -366,6 +371,22 @@ function createFormState(model: UnifiedModel | null, defaultModelId = ''): Metad
 
 function parseList(value: string): string[] {
   return value.split(',').map((item) => item.trim()).filter(Boolean)
+}
+
+// 模态候选：覆盖本系统已知取值（text/image/audio/video/file），并按需追加既有值，
+// 避免导入来源带入的非标准模态值在勾选框里被静默丢弃。
+const MODALITY_OPTIONS = ['text', 'image', 'audio', 'video', 'file'] as const
+
+function modalityOptionsFor(value: string): string[] {
+  const items = parseList(value)
+  const merged = [...MODALITY_OPTIONS, ...items]
+  return Array.from(new Set(merged))
+}
+
+function toggleInList(option: string, value: string): string {
+  const items = parseList(value)
+  const next = items.includes(option) ? items.filter((item) => item !== option) : [...items, option]
+  return next.join(',')
 }
 
 function parsePositiveInteger(value: string): number {
@@ -390,6 +411,7 @@ function buildMetadataBody(form: MetadataFormState): UpdateModelMetadataBody {
     multimodal: parseList(form.multimodal),
     function_calling: form.function_calling,
     auto_thinking: form.auto_thinking,
+    is_thinking: form.is_thinking,
     auto_search: form.auto_search,
     capabilities: capabilities as Record<string, unknown>,
   }
@@ -549,7 +571,7 @@ export function ModelMetadata() {
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [form, setForm] = useState<MetadataFormState>(() => createFormState(null))
   const [formError, setFormError] = useState<string | null>(null)
-  const [importState, setImportState] = useState<ImportState>({ source: 'catalog:openrouter', loading: false, error: null, search: '', page: 1, candidates: [] })
+  const [importState, setImportState] = useState<ImportState>({ source: 'catalog:llm-metadata', loading: false, error: null, search: '', page: 1, candidates: [] })
   const importRequestRef = useRef(0)
   // 自定义模型 tab 嵌入 ModelRoutingContent；刷新计数器递增时让子组件重新加载
   const [customRefreshSignal, setCustomRefreshSignal] = useState(0)
@@ -713,6 +735,9 @@ export function ModelMetadata() {
       } else if (source === 'catalog:modelsdev') {
         const catalog = await fetchModelsDevCatalog()
         candidates = catalog.items.map((item) => catalogCandidate(item, source))
+      } else if (source === 'catalog:llm-metadata') {
+        const catalog = await fetchLlmMetadataCatalog()
+        candidates = catalog.items.map((item) => catalogCandidate(item, source))
       } else {
         const provider = source.slice('channel:'.length)
         const response = await getProviderUpstreamModels(provider)
@@ -730,9 +755,9 @@ export function ModelMetadata() {
     const sourceInfo = getOriginalSource(model)
     const searchTerm = sourceInfo?.upstreamModelId ?? model.model_id.split('/').pop() ?? model.model_id
     setFormError(null)
-    setImportState({ source: 'catalog:openrouter', loading: false, error: null, search: searchTerm, page: 1, candidates: [] })
+    setImportState({ source: 'catalog:llm-metadata', loading: false, error: null, search: searchTerm, page: 1, candidates: [] })
     setModal({ kind: 'import', model })
-    void loadImportCandidates('catalog:openrouter')
+    void loadImportCandidates('catalog:llm-metadata')
   }, [loadImportCandidates])
 
   const changeImportSource = useCallback((source: ImportSource) => {
@@ -896,14 +921,34 @@ export function ModelMetadata() {
           <div className="flex flex-col gap-1.5"><Label className="text-xs font-semibold text-muted-foreground">max_tokens</Label><Input type="number" value={form.max_tokens} onChange={(event) => setForm((prev) => ({ ...prev, max_tokens: event.target.value }))} /></div>
         </div>
 
-        <div className="grid gap-3.5" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
-          <div className="flex flex-col gap-1.5"><Label className="text-xs font-semibold text-muted-foreground">input_modalities（逗号分隔）</Label><Input value={form.input_modalities} onChange={(event) => setForm((prev) => ({ ...prev, input_modalities: event.target.value }))} placeholder="text,image" /></div>
-          <div className="flex flex-col gap-1.5"><Label className="text-xs font-semibold text-muted-foreground">output_modalities（逗号分隔）</Label><Input value={form.output_modalities} onChange={(event) => setForm((prev) => ({ ...prev, output_modalities: event.target.value }))} placeholder="text" /></div>
-          <div className="flex flex-col gap-1.5"><Label className="text-xs font-semibold text-muted-foreground">multimodal（逗号分隔）</Label><Input value={form.multimodal} onChange={(event) => setForm((prev) => ({ ...prev, multimodal: event.target.value }))} placeholder="text,image" /></div>
+        <div className="grid gap-3.5" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
+          {(['input_modalities', 'output_modalities', 'multimodal'] as const).map((field) => {
+            const current = parseList(form[field])
+            const options = modalityOptionsFor(form[field])
+            return (
+              <div key={field} className="flex flex-col gap-1.5">
+                <Label className="text-xs font-semibold text-muted-foreground">{field}</Label>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  {options.map((option) => (
+                    <label key={option} className="flex items-center gap-2 text-[13px] text-foreground">
+                      <Checkbox
+                        checked={current.includes(option)}
+                        onCheckedChange={() => {
+                          setForm((prev) => ({ ...prev, [field]: toggleInList(option, prev[field]) }))
+                        }}
+                      />
+                      {option}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )
+          })}
         </div>
 
         <div className="flex flex-wrap gap-[18px] rounded-md border bg-muted px-3 py-2.5">
           <label className="flex items-center gap-2 text-[13px] text-foreground"><Checkbox checked={form.function_calling} onCheckedChange={(value) => setForm((prev) => ({ ...prev, function_calling: value === true }))} /> function_calling</label>
+          <label className="flex items-center gap-2 text-[13px] text-foreground"><Checkbox checked={form.is_thinking} onCheckedChange={(value) => setForm((prev) => ({ ...prev, is_thinking: value === true }))} /> thinking</label>
           <label className="flex items-center gap-2 text-[13px] text-foreground"><Checkbox checked={form.auto_thinking} onCheckedChange={(value) => setForm((prev) => ({ ...prev, auto_thinking: value === true }))} /> auto_thinking</label>
           <label className="flex items-center gap-2 text-[13px] text-foreground"><Checkbox checked={form.auto_search} onCheckedChange={(value) => setForm((prev) => ({ ...prev, auto_search: value === true }))} /> auto_search</label>
         </div>
@@ -911,10 +956,6 @@ export function ModelMetadata() {
         <div className="flex flex-col gap-1.5">
           <Label className="text-xs font-semibold text-muted-foreground">icon_url</Label>
           <Input value={form.icon_url} onChange={(event) => setForm((prev) => ({ ...prev, icon_url: event.target.value }))} />
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label className="text-xs font-semibold text-muted-foreground">capabilities JSON</Label>
-          <Textarea className="min-h-[120px] font-mono text-xs" value={form.capabilitiesText} onChange={(event) => setForm((prev) => ({ ...prev, capabilitiesText: event.target.value }))} />
         </div>
         {formError && <div className="text-[13px] text-red-600 dark:text-red-400">{formError}</div>}
         <div className="flex justify-end gap-2 border-t pt-1"><Button onClick={() => setModal(null)} disabled={saving}>取消</Button><Button type="submit" tone="primary" disabled={saving}>{saving ? '保存中...' : '保存'}</Button></div>
@@ -938,6 +979,7 @@ export function ModelMetadata() {
         </div>
         <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => { event.preventDefault(); void loadImportCandidates(importState.source) }}>
           <NativeSelect className="min-w-[200px]" value={importState.source} onChange={(event) => changeImportSource(event.target.value as ImportSource)}>
+            <NativeSelectOption value="catalog:llm-metadata">llm-metadata</NativeSelectOption>
             <NativeSelectOption value="catalog:openrouter">OpenRouter</NativeSelectOption>
             <NativeSelectOption value="catalog:modelsdev">models.dev</NativeSelectOption>
             {channelSources.map((provider) => <NativeSelectOption key={provider} value={`channel:${provider}`}>{providerLabel(provider)}</NativeSelectOption>)}

@@ -215,7 +215,7 @@ export function ProjectPrompts() {
               <Textarea
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
-                rows={14}
+                rows={28}
                 className="font-mono text-xs"
                 placeholder="# 项目规范&#10;&#10;写入编辑器工作目录，Claude 读 CLAUDE.md，Codex/OpenCode 读 AGENTS.md。"
               />

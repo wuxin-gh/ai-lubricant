@@ -14,11 +14,14 @@
   <div class="nav-group">产品</div><nav>
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -36,7 +39,7 @@
 <li>请求日志应脱敏认证头；开启 payload 捕获前完成隐私、访问控制与保留期评估。</li>
 </ul>
 <div class="danger"><strong>上游凭据当前为明文存储</strong>渠道账号的 Cookie、refresh token、账号密码等上游凭据当前以明文 JSONB 存储在数据库中，保护依赖<strong>数据库访问控制、磁盘/备份加密与 API 层脱敏</strong>，而非应用层加密。请据此收紧数据库权限、开启存储加密并限制备份访问。（对外 API Key 与节点 TOTP 凭据另有保护，见下文。）</div>
-<div class="danger"><strong>禁止把真实凭据用于演示截图</strong>渠道详情、API Key、请求头、CDP/Mail token、节点安装命令与 env.ini 一律不得出现在对外图片中。</div>
+<div class="danger"><strong>禁止把真实凭据用于演示截图</strong>渠道详情、API Key、请求头、CDP/Mail token、节点安装命令与 .env 一律不得出现在对外图片中。</div>
 
 <h2 id="keys">2. API Key 权限与生命周期</h2>
 <h3>最小权限</h3>
@@ -151,13 +154,13 @@
 <ul>
 <li>☐ 公网只开放 HTTPS 反向代理；PG/Redis/ClickHouse/控制服务不直接暴露。</li>
 <li>☐ API Key 全局鉴权已开启，应用 Key 已按环境/模型/渠道最小授权。</li>
-<li>☐ env.ini、master key、control token、上游凭据由 Secret 管理并有备份。</li>
+<li>☐ .env、master key、control token、上游凭据由 Secret 管理并有备份。</li>
 <li>☐ 管理员首次密码已由可信人员设置并轮换；平台用户按角色授权。</li>
 <li>☐ 节点使用专用用户/容器；已审计 OS、Docker、目录与网络权限。</li>
 <li>☐ 所有 CDP token 绑定具体 client；Mail token 绑定实例；闲置 token 已撤销。</li>
 <li>☐ 日志 header 已脱敏；payload capture 有明确审批、TTL 与访问控制。</li>
 <li>☐ 已验证 OpenAI/Anthropic 流式错误、限流、重试、节点断线与控制面恢复。</li>
-<li>☐ 数据库、Redis、env.ini/Secrets 和节点主密钥有恢复演练。</li>
+<li>☐ 数据库、Redis、.env/Secrets 和节点主密钥有恢复演练。</li>
 <li>☐ 升级/回滚流程明确，禁止两个控制 Registry 同时运行。</li>
 </ul>
 

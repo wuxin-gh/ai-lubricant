@@ -1,6 +1,5 @@
-import { Fragment, useMemo, useState } from "react"
+import { useMemo, useState } from "react"
 import { Copy, RefreshCw, Server, Terminal as TerminalIcon } from "lucide-react"
-import { useNavigate } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
@@ -12,37 +11,38 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
+  canOpenTerminal,
+  fromMyNode,
+  groupIntoTree,
+  type NodeView,
+} from "@/components/nodes/node-view"
+import { NodeTreeTable } from "@/components/nodes/node-tree-table"
+import { NodeTerminalDialog } from "@/components/nodes/node-terminal-dialog"
 import { useCommonData } from "@/components/console/data-provider"
-import { nodeAvailability, nodeCapacityLabel, nodeEditorOccupancyLabel, type NodeInfo } from "@/api/nodes"
+import { EnvironmentPanel } from "@/components/console/environment/environment-panel"
+import { nodeAvailability, nodeCapacityLabel, type NodeInfo } from "@/api/nodes"
 import {
   formatBytes,
   machineFactRows,
   machineInfoLine,
   nodeEditorVersions,
-  nodeEditors,
   nodeNetwork,
   ROLE_LABEL,
   STATUS_META,
 } from "@/pages/manager/platform/nodes/types"
 
-// 只读「节点」分区：与管理端节点管理页同款父子树形——管理节点（纯分组容器 / 可管理
-// 客户端）为父行，其下执行节点为子行，未归属任何管理节点的执行节点落入末尾「未受管」
-// 组。C 端用户只查看自己所属分组被授权、可控制的那部分节点，不做入驻/审批/分配等写
-// 操作（那些由管理端负责）。数据来自 GET /api/v1/teams/my-nodes（含管理节点派生出的
-// 执行子节点）。
+// 用户侧「节点」分区。列表骨架与管理端共用 NodeTreeTable（管理节点父行 + 执行节点
+// 子行 + 末尾「未受管」组），数据来自 GET /api/v1/teams/my-nodes——只含自己所属分组
+// 被授权的节点，以及为了画出归属关系而附带的父管理节点（display_only）。
 //
-// 节点 Tab 的列表直接展示：节点 / 系统 / CPU / 内存 / 节点客户端版本 / 编辑器 / 状态。
-// 用户无需打开详情弹窗即可核对 /api/v1/teams/my-nodes 返回的机器字段。
+// 使用侧能力与管理端一致：详情、终端（终端内含文件浏览器与 AI 助手）。治理侧不给：
+// 入驻 / 审批 / 移动分组 / 设为不可用 / 删除只在管理端，这里连按钮都不注入。服务端
+// 同样按 GroupNode 授权把关，不依赖前端隐藏。
+//
+// 列表直接展示：节点 / 系统 / CPU / 内存 / 节点客户端版本 / 编辑器 / 状态，
+// 用户无需打开详情即可核对接口返回的机器字段。
 
 /** 容器节点（纯分组容器）不暴露客户端版本、编辑器、容量等客户端字段。 */
 function isContainer(node: NodeInfo): boolean {
@@ -52,106 +52,6 @@ function isContainer(node: NodeInfo): boolean {
 /** 一个节点是否为管理节点（含纯分组容器）。role 已把两类管理节点都投影成 management。 */
 function isManagement(node: NodeInfo): boolean {
   return node.node_role === "management"
-}
-
-function canOpenTerminal(node: NodeInfo): boolean {
-  return (
-    !node.display_only &&
-    !isContainer(node) &&
-    node.status === "approved" &&
-    Boolean(node.online ?? node.connected)
-  )
-}
-
-/** 列表机器字段。字段位置固定，接口没有上报时直接说明，不再藏在节点名称副行里。 */
-function MachineFactCell({ node, fact }: { node: NodeInfo | null; fact: "system" | "cpu" | "memory" }) {
-  if (!node) return null
-  if (node.display_only) return <span className="text-xs text-muted-foreground">未授权查看</span>
-  if (isContainer(node)) return <span className="text-xs text-muted-foreground">无客户端</span>
-  const row = machineFactRows(node.capabilities).find((item) => item.key === fact)
-  return (
-    <span className={row?.reported ? "text-xs whitespace-normal" : "text-xs text-muted-foreground"}>
-      {row?.value || "尚未上报"}
-    </span>
-  )
-}
-
-/** 版本列：节点客户端版本（编辑器版本只在详情页显示）。 */
-function VersionCell({ node }: { node: NodeInfo | null }) {
-  if (!node) return null
-  if (node.display_only) return <span className="text-xs text-muted-foreground">未授权查看</span>
-  if (isContainer(node)) return <span className="text-xs text-muted-foreground">无客户端</span>
-  const version = (node.capabilities?.client_version || "").trim()
-  if (!version) return <span className="text-xs text-muted-foreground">尚未上报</span>
-  return <span className="font-mono text-xs break-all">v{version.replace(/^v/i, "")}</span>
-}
-
-/** 编辑器列：已装编辑器 tag。容器/无节点 → 空。 */
-function EditorsCell({ node }: { node: NodeInfo | null }) {
-  if (!node || isContainer(node)) return null
-  const editors = nodeEditors(node.capabilities)
-  if (editors.length === 0) return <span className="text-xs text-muted-foreground">—</span>
-  return (
-    <div className="flex flex-wrap items-center gap-1">
-      {editors.map((editor) => (
-        <Badge key={editor} variant="secondary" className="text-[11px]">
-          {editor}
-        </Badge>
-      ))}
-    </div>
-  )
-}
-
-/** 名称、角色、主机名和容量占用；系统/CPU/内存/版本由列表独立列展示。 */
-function NodeCell({
-  node,
-  kindLabel,
-  badgeClass,
-  subTag,
-}: {
-  node: NodeInfo
-  kindLabel: string
-  badgeClass: string
-  subTag?: { label: string; className: string }
-}) {
-  const hostname = (node.capabilities?.hostname || "").trim()
-  // 仅归属展示的管理节点不暴露容量/占用（用户未被授权它本身）。
-  const occupancyTags = node.display_only
-    ? []
-    : [nodeCapacityLabel(node), nodeEditorOccupancyLabel(node)].filter(Boolean)
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">{node.node_name || node.node_id}</span>
-        <Badge variant="outline" className={badgeClass}>
-          {kindLabel}
-        </Badge>
-        {subTag ? (
-          <Badge variant="secondary" className={subTag.className}>
-            {subTag.label}
-          </Badge>
-        ) : null}
-      </div>
-      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        {node.display_only ? (
-          <span>机器信息未授权查看</span>
-        ) : hostname ? (
-          <span>{hostname}</span>
-        ) : (
-          <code className="rounded bg-muted px-1.5 py-0.5 font-mono">{node.node_id}</code>
-        )}
-      </div>
-      {occupancyTags.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1">
-          {occupancyTags.map((tag) => (
-            <Badge key={tag} variant="outline" className="text-[11px]">
-              {tag}
-            </Badge>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  )
 }
 
 /** 审批通过后按服务端心跳口径显示在线状态；连接存在不等于心跳仍新鲜。 */
@@ -206,43 +106,48 @@ function NodeStatus({ node }: { node: NodeInfo }) {
 }
 
 export default function Nodes() {
-  const navigate = useNavigate()
   const { t } = useTranslation()
   const { nodes, loadingNodes, nodesInited, reloadNodes } = useCommonData()
   const [detailNode, setDetailNode] = useState<NodeInfo | null>(null)
+  const [terminalNode, setTerminalNode] = useState<NodeInfo | null>(null)
 
-  // 与管理端 nodeGroups 同款：管理节点父行 + 执行节点子行 + 未受管合成组。
-  const nodeGroups = useMemo<
-    { key: string; manager: NodeInfo | null; children: NodeInfo[] }[]
-  >(() => {
-    const managers = nodes.filter(isManagement)
-    const executions = nodes.filter((n) => n.node_role === "execution")
-    const childrenByManager = new Map<string, NodeInfo[]>()
-    for (const exe of executions) {
-      const key = exe.manager_node_id || ""
-      const list = childrenByManager.get(key) || []
-      list.push(exe)
-      childrenByManager.set(key, list)
-    }
-    const managerIds = new Set(managers.map((m) => m.node_id))
-    const result: { key: string; manager: NodeInfo | null; children: NodeInfo[] }[] =
-      managers.map((manager) => ({
-        key: manager.node_id,
-        manager,
-        children: childrenByManager.get(manager.node_id) || [],
-      }))
-    const orphans = executions.filter(
-      (e) => !e.manager_node_id || !managerIds.has(e.manager_node_id),
+  // 未审批的节点不出现在用户侧：授权发生在审批之后，pending 只可能是竞态残留，
+  // 用户对它既不能操作也无从判断，列出来只会造成困惑。
+  const visibleNodes = useMemo(
+    () => nodes.filter((node) => node.status !== "pending"),
+    [nodes],
+  )
+
+  // 两套后端投影先归一成 NodeView，再交给共享的 groupIntoTree 建父子树。
+  const views = useMemo(() => visibleNodes.map(fromMyNode), [visibleNodes])
+  const nodeGroups = useMemo(() => groupIntoTree(views), [views])
+
+  const openTerminal = (view: NodeView) => {
+    setTerminalNode(view.raw as NodeInfo)
+  }
+
+  /**
+   * 用户侧只有「详情」+「终端」两个动作。
+   *
+   * 入驻/审批/移动分组/设为不可用/删除都属于管理端职责，这里根本不注入——不是禁用，
+   * 而是不存在。仅归属展示的父管理节点（未被授权本体）连详情都不给，它只是树的标签。
+   */
+  const renderActions = (view: NodeView) => {
+    if (view.displayOnly) return null
+    const node = view.raw as NodeInfo
+    return (
+      <>
+        <Button size="sm" variant="outline" onClick={() => setDetailNode(node)}>
+          {t("consoleSettings.nodes.details", "详情")}
+        </Button>
+        {canOpenTerminal(view) ? (
+          <Button size="sm" variant="outline" onClick={() => openTerminal(view)}>
+            <TerminalIcon />
+            {t("consoleSettings.nodes.terminal", "终端")}
+          </Button>
+        ) : null}
+      </>
     )
-    if (orphans.length > 0) {
-      result.push({ key: "__unmanaged__", manager: null, children: orphans })
-    }
-    return result
-  }, [nodes])
-
-  const openTerminal = (node: NodeInfo) => {
-    const name = encodeURIComponent(node.node_name || node.node_id)
-    navigate(`/console/nodes/${encodeURIComponent(node.node_id)}/terminal?name=${name}`)
   }
 
   return (
@@ -267,168 +172,16 @@ export default function Nodes() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto rounded-md border">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="min-w-[220px]">{t("consoleSettings.nodes.colNode", "节点")}</TableHead>
-              <TableHead className="min-w-[150px]">{t("consoleSettings.nodes.colSystem", "系统")}</TableHead>
-              <TableHead className="min-w-[180px]">CPU</TableHead>
-              <TableHead className="min-w-[110px]">{t("consoleSettings.nodes.colMemory", "内存")}</TableHead>
-              <TableHead className="min-w-[140px]">{t("consoleSettings.nodes.colVersion", "节点客户端版本")}</TableHead>
-              <TableHead className="min-w-[180px]">{t("consoleSettings.nodes.colEditors", "支持的编辑器")}</TableHead>
-              <TableHead className="min-w-[140px]">{t("consoleSettings.nodes.colStatus", "状态")}</TableHead>
-              <TableHead className="min-w-[96px] text-right">{t("consoleSettings.nodes.colActions", "操作")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loadingNodes && !nodesInited ? (
-              <TableRow>
-                <TableCell colSpan={8} className="h-24 text-center">
-                  <Spinner />
-                </TableCell>
-              </TableRow>
-            ) : nodeGroups.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={8} className="h-24 text-center text-muted-foreground">
-                  {t("consoleSettings.nodes.empty", "暂无可用节点，请联系管理员分配。")}
-                </TableCell>
-              </TableRow>
-            ) : (
-              nodeGroups.map((grp) => {
-                const manager = grp.manager
-                const container = manager ? isContainer(manager) : false
-                return (
-                  <Fragment key={grp.key}>
-                    {/* 父行：管理节点（分组容器 / 管理客户端）或未受管合成组。 */}
-                    <TableRow className="bg-muted/40">
-                      <TableCell className="align-top">
-                        {manager ? (
-                          <NodeCell
-                            node={manager}
-                            kindLabel={ROLE_LABEL.management}
-                            badgeClass="text-purple-600 dark:text-purple-400"
-                            subTag={
-                              manager.display_only
-                                ? {
-                                    label: t("consoleSettings.nodes.contextOnly", "仅归属展示"),
-                                    className: "text-slate-500 dark:text-slate-400",
-                                  }
-                                : container
-                                  ? {
-                                      label: t("consoleSettings.nodes.container", "不可管理"),
-                                      className: "text-slate-600 dark:text-slate-300",
-                                    }
-                                  : {
-                                      label: t("consoleSettings.nodes.manageable", "可管理"),
-                                      className: "text-emerald-600 dark:text-emerald-400",
-                                    }
-                            }
-                          />
-                        ) : (
-                          <div className="flex flex-col gap-1">
-                            <span className="font-medium text-muted-foreground">
-                              {t("consoleSettings.nodes.unmanaged", "未受管 / 直连")}
-                            </span>
-                            <span className="text-xs text-muted-foreground">
-                              {t("consoleSettings.nodes.unmanagedHint", "未归属任何管理节点的执行节点")}
-                            </span>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell className="align-top whitespace-normal">
-                        <MachineFactCell node={manager} fact="system" />
-                      </TableCell>
-                      <TableCell className="align-top whitespace-normal">
-                        <MachineFactCell node={manager} fact="cpu" />
-                      </TableCell>
-                      <TableCell className="align-top whitespace-normal">
-                        <MachineFactCell node={manager} fact="memory" />
-                      </TableCell>
-                      <TableCell className="align-top whitespace-normal">
-                        <VersionCell node={manager} />
-                      </TableCell>
-                      <TableCell className="align-top">
-                        <EditorsCell node={manager} />
-                      </TableCell>
-                      <TableCell className="align-top">
-                        {manager ? <NodeStatus node={manager} /> : null}
-                      </TableCell>
-                      <TableCell className="align-top text-right">
-                        {manager ? (
-                          <div className="flex justify-end gap-2">
-                            <Button size="sm" variant="outline" onClick={() => setDetailNode(manager)}>
-                              {t("consoleSettings.nodes.details", "详情")}
-                            </Button>
-                            {canOpenTerminal(manager) ? (
-                              <Button size="sm" variant="outline" onClick={() => openTerminal(manager)}>
-                                <TerminalIcon />
-                                {t("consoleSettings.nodes.terminal", "终端")}
-                              </Button>
-                            ) : null}
-                          </div>
-                        ) : null}
-                      </TableCell>
-                    </TableRow>
-
-                    {/* 子行：该管理节点下的执行节点。 */}
-                    {grp.children.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={8} className="py-2 pl-10 text-xs text-muted-foreground">
-                          {manager
-                            ? t("consoleSettings.nodes.noExecution", "该管理节点下暂无执行节点。")
-                            : t("consoleSettings.nodes.noOrphan", "无未受管执行节点。")}
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      grp.children.map((node) => (
-                        <TableRow key={node.node_id}>
-                          <TableCell className="align-top pl-10 whitespace-normal">
-                            <NodeCell
-                              node={node}
-                              kindLabel={ROLE_LABEL.execution}
-                              badgeClass="text-blue-600 dark:text-blue-400"
-                            />
-                          </TableCell>
-                          <TableCell className="align-top whitespace-normal">
-                            <MachineFactCell node={node} fact="system" />
-                          </TableCell>
-                          <TableCell className="align-top whitespace-normal">
-                            <MachineFactCell node={node} fact="cpu" />
-                          </TableCell>
-                          <TableCell className="align-top whitespace-normal">
-                            <MachineFactCell node={node} fact="memory" />
-                          </TableCell>
-                          <TableCell className="align-top whitespace-normal">
-                            <VersionCell node={node} />
-                          </TableCell>
-                          <TableCell className="align-top">
-                            <EditorsCell node={node} />
-                          </TableCell>
-                          <TableCell className="align-top">
-                            <NodeStatus node={node} />
-                          </TableCell>
-                          <TableCell className="align-top text-right">
-                            <div className="flex justify-end gap-2">
-                              <Button size="sm" variant="outline" onClick={() => setDetailNode(node)}>
-                                {t("consoleSettings.nodes.details", "详情")}
-                              </Button>
-                              {canOpenTerminal(node) ? (
-                                <Button size="sm" variant="outline" onClick={() => openTerminal(node)}>
-                                  <TerminalIcon />
-                                  {t("consoleSettings.nodes.terminal", "终端")}
-                                </Button>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ))
-                    )}
-                  </Fragment>
-                )
-              })
-            )}
-          </TableBody>
-        </Table>
+        <NodeTreeTable
+          groups={nodeGroups}
+          columns={["system", "cpu", "memory", "version", "editors", "status"]}
+          loading={loadingNodes && !nodesInited}
+          emptyHint={t("consoleSettings.nodes.empty", "暂无可用节点，请联系管理员分配。")}
+          noExecutionHint={t("consoleSettings.nodes.noExecution", "该管理节点下暂无执行节点。")}
+          renderManagerActions={renderActions}
+          renderExecutionActions={renderActions}
+          actionsWidth="w-[200px]"
+        />
       </div>
 
       <NodeDetailDialog
@@ -437,6 +190,18 @@ export default function Nodes() {
         nodes={nodes}
         onClose={() => setDetailNode(null)}
       />
+
+      {terminalNode ? (
+        <NodeTerminalDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setTerminalNode(null)
+          }}
+          scope="user"
+          nodeId={terminalNode.node_id}
+          nodeName={terminalNode.node_name || terminalNode.node_id}
+        />
+      ) : null}
     </div>
   )
 }
@@ -667,7 +432,18 @@ function NodeDetailDialog({
               )}
             </TabsContent>
           </Tabs>
-        ) : overview}
+        ) : (
+          <Tabs defaultValue="overview">
+            <TabsList>
+              <TabsTrigger value="overview">{t("consoleSettings.nodes.detail.overview", "概览")}</TabsTrigger>
+              <TabsTrigger value="environments">环境</TabsTrigger>
+            </TabsList>
+            <TabsContent value="overview" className="pt-4">{overview}</TabsContent>
+            <TabsContent value="environments" className="pt-4">
+              <EnvironmentPanel nodeId={node.node_id} />
+            </TabsContent>
+          </Tabs>
+        )}
       </DialogContent>
     </Dialog>
   )

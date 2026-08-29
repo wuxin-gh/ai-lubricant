@@ -82,9 +82,24 @@ service NodeService {
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
   rpc GetPublicIPLookupConfig(GetPublicIPLookupConfigRequest) returns (NodePublicIPLookupConfig);
   rpc UpdatePublicIPLookupConfig(UpdatePublicIPLookupConfigRequest) returns (NodePublicIPLookupConfig);
+  rpc GetNodeProxyConfig(GetNodeProxyConfigRequest) returns (NodeProxyConfig);
+  rpc UpdateNodeProxyConfig(UpdateNodeProxyConfigRequest) returns (NodeProxyConfig);
+  rpc SetNodeLastProxy(SetNodeLastProxyRequest) returns (SetNodeLastProxyResponse);
   rpc SetNodeCapacity(SetNodeCapacityRequest) returns (SetNodeCapacityResponse);
   rpc MoveNode(MoveNodeRequest) returns (MoveNodeResponse);
   rpc ManageEditor(ManageEditorRequest) returns (ManageEditorResponse);
+  // ManageNodeEnvironment creates or removes one named shared environment on a
+  // node host. The environment is a persistent HOME a session can run against
+  // (env_mode="shared"), so installed dependencies and CLI login state outlive
+  // any single task. The node owns the on-disk layout; this call carries only
+  // the id. Create is idempotent.
+  rpc ManageNodeEnvironment(ManageNodeEnvironmentRequest) returns (ManageNodeEnvironmentResponse);
+  // SyncNodeEnvironment installs the exact desired skill/plugin set into a shared
+  // environment's HOME (environment maintenance — the real install/uninstall).
+  rpc SyncNodeEnvironment(SyncNodeEnvironmentRequest) returns (SyncNodeEnvironmentResponse);
+  // InspectNodeEnvironment reports what is physically installed in an
+  // environment HOME so the caller can diff it against the configured set.
+  rpc InspectNodeEnvironment(InspectNodeEnvironmentRequest) returns (InspectNodeEnvironmentResponse);
   rpc SelfUpgradeNode(SelfUpgradeNodeRequest) returns (SelfUpgradeNodeResponse);
   rpc RuntimeUpgradeNode(RuntimeUpgradeNodeRequest) returns (RuntimeUpgradeNodeResponse);
   rpc HostExec(HostExecRequest) returns (HostExecResponse);
@@ -1296,6 +1311,11 @@ enum NodeRole {
   NODE_ROLE_EXECUTION = 1;
   NODE_ROLE_MANAGEMENT = 2;
   NODE_ROLE_PASSIVE_MANAGEMENT = 3;
+  // An iOS device host: it runs no coding sessions and launches no nodes. It
+  // dials in for identity/heartbeat/version-report/self-upgrade only, and drives
+  // its paired iPhones over a separate device-control WebSocket (the phone
+  // command plane is disjoint from this control plane).
+  NODE_ROLE_IOS_HOST = 4;
 }
 
 // NodeStartupMethod selects which install script the server hands out at
@@ -1342,6 +1362,14 @@ message NodeUpstreamFrame {
     // Host terminals still open on this node, with the command each most recently
     // submitted. Reply to NodeTerminalListRequest, correlated by request_id.
     NodeTerminalListResult terminal_list_result = 13;
+    // Long-running external tool (frpc/cloudflared/npc/…) the node started on
+    // behalf of the tunnel manager. Streams stdout/stderr chunks + an exit event,
+    // correlated by run_id. Unlike host_exec this is for daemons that stay alive.
+    NodeToolRunEvent tool_run_event = 14;
+    // Per-step progress of session preparation (workspace → clone → runtime
+    // preflight → start). Lets a failed start name the step that broke instead
+    // of surfacing one opaque exit code. Field number 16: 15 is client_frame_id.
+    NodeSessionStage session_stage = 16;
   }
 }
 
@@ -1460,7 +1488,90 @@ message NodeDownstreamFrame {
     // Global public-IP lookup configuration. The common node client consumes
     // this snapshot; role-specific handlers never see it.
     NodePublicIPLookupConfig public_ip_lookup_config = 29;
+    // This node's own egress proxy for GitHub downloads (self-upgrade /
+    // runtime-upgrade). Per-node binding (set at onboard / node detail page),
+    // pushed on connect + on change, revision-gated like public_ip_lookup_config.
+    NodeProxyConfig node_proxy_config = 35;
+    // ─── Long-running external tool (tunnel manager) ─────────────────────────
+    // Server -> node: start a long-running external CLI (frpc/cloudflared/npc)
+    // on the node host. The node streams stdout/stderr back as NodeToolRunEvent
+    // frames correlated by run_id, and a final exited event with the exit code.
+    // Unlike host_exec this is for daemons that stay alive; stop with
+    // NodeToolRunStop. The node is the process owner; on NodeConnect reconnect
+    // the process keeps running and the server reattaches by run_id (later).
+    NodeToolRunRequest tool_run_request = 36;
+    // Server -> node: stop a previously started tool run by run_id (SIGTERM,
+    // then SIGKILL after a grace period). The node sends a final exited event.
+    NodeToolRunStop tool_run_stop = 37;
+    // Server -> node: create a named shared environment directory on this host,
+    // or remove one. The node owns the path layout; the server only names the id.
+    NodeManageEnvironment manage_environment = 38;
+    // Server -> node: install the exact desired skill/plugin set into a shared
+    // environment's HOME. This is the *environment maintenance* channel — the
+    // real install/uninstall — as opposed to a task activating a subset.
+    NodeSyncEnvironment sync_environment = 39;
+    // Server -> node: report what is physically installed in an environment HOME
+    // so the server can diff it against the configured set.
+    NodeInspectEnvironment inspect_environment = 40;
   }
+}
+
+// EnvironmentAction selects create vs. remove for ManageNodeEnvironment.
+enum EnvironmentAction {
+  ENVIRONMENT_ACTION_UNSPECIFIED = 0;
+  ENVIRONMENT_ACTION_CREATE = 1;
+  ENVIRONMENT_ACTION_REMOVE = 2;
+}
+
+// Server -> node: provision or delete one shared environment on the node host.
+// A shared environment is a persistent HOME directory that any number of
+// sessions can run against, so installed dependencies and CLI login state
+// survive across tasks. The node resolves env_id to its own local path (under
+// its work root) — the server stores only the id, never a node-local path,
+// matching how NodeTerminalOpen.session_id already works.
+//
+// CREATE is idempotent: an existing environment directory is left as-is and
+// acked ok, so a retried dispatch cannot wipe a live environment. REMOVE
+// deletes the directory tree and everything installed in it.
+message NodeManageEnvironment {
+  string env_id = 1;
+  EnvironmentAction action = 2;
+}
+
+// Server -> node: make a shared environment's installed skill/plugin set match
+// this list exactly. This is environment *maintenance*: the node downloads and
+// lays out the files under the environment HOME, and prunes managed entries that
+// are no longer desired.
+//
+// Two things are deliberately NOT here:
+//   - MCP. It is config, not a file; materializing it into a shared HOME would
+//     write per-task credentials into a directory other tasks read. MCP is
+//     resolved per task into that task's private state root instead.
+//   - A task's active subset. Removing a skill from a task must not uninstall it
+//     from the environment, so activation is carried per session (see
+//     NodeCreateSession.active_skills) and never through this frame.
+message NodeSyncEnvironment {
+  string env_id = 1;
+  repeated SkillSpec skills = 2;
+  repeated NodePluginSpec plugins = 3;
+}
+
+// Server -> node: list what is actually on disk in an environment HOME. The node
+// answers with NodeCommandAck.environment_inventory. Used to show 已安装 /
+// 待安装 / 多余 against the configured set — including entries an operator
+// installed by hand from a maintenance shell, which appear with no configured
+// counterpart.
+message NodeInspectEnvironment {
+  string env_id = 1;
+}
+
+// One physically present resource in an environment HOME, as observed by the
+// node. kind is "skill" or "plugin" (MCP is never on disk). version is best
+// effort: it comes from the package manifest when one is present, else empty.
+message NodeEnvironmentEntry {
+  string kind = 1;
+  string name = 2;
+  string version = 3;
 }
 
 // EditorAction selects install vs. upgrade for ManageEditor.
@@ -1527,6 +1638,15 @@ message NodeTerminalOpen {
   // `cwd` — the server never learns (or dictates) the node-local absolute path.
   // Empty preserves the legacy behavior (explicit `cwd`, else node home).
   string session_id = 5;
+  // Optional: open the shell inside a named shared environment's HOME, for
+  // environment maintenance (install deps, log a CLI in, update toolchain).
+  // When set, the node resolves the env directory itself and points HOME at it,
+  // so the login shell lands inside the environment rather than the node
+  // operator's home. The server stores only the id, never a node-local path.
+  // Empty preserves the legacy behavior. session_id and env_id are mutually
+  // exclusive: env_id wins when both are set (a maintenance shell targets the
+  // environment, not a session).
+  string env_id = 6;
 }
 
 // Server -> node: stdin bytes for an open terminal.
@@ -1670,6 +1790,74 @@ message NodeHostExecResult {
   string error = 8;
 }
 
+// NodeToolRunKind tags one chunk of a tool-run event stream.
+enum NodeToolRunKind {
+  NODE_TOOL_RUN_KIND_UNSPECIFIED = 0;
+  NODE_TOOL_RUN_KIND_STDOUT = 1;   // a stdout chunk
+  NODE_TOOL_RUN_KIND_STDERR = 2;   // a stderr chunk
+  NODE_TOOL_RUN_KIND_EXITED = 3;   // process exited (exit_code valid)
+  NODE_TOOL_RUN_KIND_STARTED = 4;  // exec succeeded (pid valid)
+}
+
+// NodeToolRunRequest: server -> node. Start a long-running external CLI.
+//
+// binary_path is the absolute path to the binary (or a bare name resolved on
+// PATH). args are passed through verbatim (no shell). env is merged onto the
+// node's environment. cwd empty = node user home. The node streams output as
+// NodeToolRunEvent frames until the process exits; stop it with NodeToolRunStop.
+//
+// max_event_bytes caps each stdout/stderr chunk; 0 = a sane default. There is
+// no overall timeout — the process runs until it exits or is stopped.
+message NodeToolRunRequest {
+  string run_id = 1;
+  string binary_path = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+  string cwd = 5;
+  uint32 max_event_bytes = 6;
+  string node_id = 7;
+  // Monotonic runtime config revision. Events from an older revision must not
+  // overwrite the state of the replacement process after a group restart.
+  uint64 revision = 8;
+}
+
+// NodeToolRunStop: server -> node. Stop a running tool by run_id.
+message NodeToolRunStop {
+  string run_id = 1;
+  // grace_ms is the SIGTERM->SIGKILL grace window; 0 = a sane default.
+  uint32 grace_ms = 2;
+  string node_id = 3;
+}
+
+// NodeToolRunEvent: node -> server. One chunk of a tool run's output stream,
+// or the terminal exit event. Correlated by run_id.
+message NodeToolRunEvent {
+  string run_id = 1;
+  NodeToolRunKind kind = 2;
+  bytes data = 3;           // stdout/stderr chunk (empty for STARTED/EXITED)
+  int32 exit_code = 4;      // valid only for EXITED
+  string error = 5;         // spawn failure / kill error / etc.
+  uint64 revision = 6;
+  int64 pid = 7;            // valid for STARTED
+}
+
+// Lightweight process inventory carried in heartbeats so the server can
+// reconcile desired runtimes after a control-stream reconnect.
+message NodeActiveToolRun {
+  string run_id = 1;
+  uint64 revision = 2;
+  int64 pid = 3;
+}
+
+// FollowToolRunRequest: open a Connect server-stream that replays the live
+// NodeToolRunEvent stream for one run_id. The stream ends after the EXITED
+// event (or when the node disconnects). node_id identifies the owning node;
+// run_id correlates the event stream the node is already producing.
+message FollowToolRunRequest {
+  string node_id = 1;
+  string run_id = 2;
+}
+
 // Server -> node: one chunk of a host file upload. The node appends `data` to a
 // temp file at `{path}.upload-{upload_id}.tmp` starting at `offset`; on the
 // chunk with final=true it verifies total_size + sha256 and atomically renames
@@ -1780,6 +1968,8 @@ message NodeHeartbeat {
   // so after a reconnect (or a server restart) this is how the server learns
   // which terminals it can still reattach to instead of assuming they died.
   repeated string active_terminal_ids = 4;
+  // Long-running tunnel client processes that survived a control-stream drop.
+  repeated NodeActiveToolRun active_tool_runs = 5;
 }
 
 message NodePublicIPLookupConfig {
@@ -1788,11 +1978,48 @@ message NodePublicIPLookupConfig {
   repeated string ipv6_urls = 3;
 }
 
+// Server -> node: persistent egress proxy the node uses for ALL GitHub
+// downloads (self-upgrade, runtime-upgrade, and the install bootstrap's baked
+// proxy when the node hasn't connected yet). Mirrors public_ip_lookup_config:
+// a top-level downstream frame, singleton-backed, revision-gated on apply.
+// An empty proxy_mode means "direct" (no proxy); the per-upgrade frame fields
+// override this for a single upgrade when set, otherwise the node falls back
+// to this persisted snapshot.
+message NodeProxyConfig {
+  uint64 revision = 1;           // per-node monotonic; bumped on every binding change
+  string proxy_mode = 2;        // "" | "network" | "url_prefix"
+  string proxy_url = 3;         // network: full http/https/socks5 URL with creds
+  string proxy_url_prefix = 4;  // url_prefix: reverse-proxy base prepended to URL
+  string proxy_config_id = 5;   // the bound pool-entry id echoed back ("" = direct)
+}
+
 message GetPublicIPLookupConfigRequest {}
 
 message UpdatePublicIPLookupConfigRequest {
   repeated string ipv4_urls = 1;
   repeated string ipv6_urls = 2;
+}
+
+message GetNodeProxyConfigRequest {
+  string node_id = 1;  // read this node's own egress-proxy binding
+}
+
+message UpdateNodeProxyConfigRequest {
+  string proxy_config_id = 1;  // an entry id in the proxy pool; "" = direct
+  string node_id = 2;          // bind the proxy to this node (per-node, not global)
+}
+
+// SetNodeLastProxy records the proxy used by a node's last *successful* upgrade
+// (so the upgrade dialog can preselect it next time). Best-effort: called only
+// after the upgrade RPC returns success; never on a failed dispatch.
+message SetNodeLastProxyRequest {
+  string node_id = 1;
+  string proxy_config_id = 2;  // "" = the upgrade ran direct
+}
+
+message SetNodeLastProxyResponse {
+  string node_id = 1;
+  string last_proxy_config_id = 2;
 }
 
 // Server's reply to a successful NodeRegister. node_id is the durable identity
@@ -1846,6 +2073,32 @@ message NodeCreateSession {
   // Stable product work-unit identity. Runtime session_id may be recreated while
   // this task_id continues to own the persistent workspace and audit history.
   string task_id = 20;
+  // env_mode selects which HOME the editor runs against — the node's own user
+  // home ("system"), a named shared environment on this node ("shared"), or a
+  // throwaway per-session home ("isolated"). Empty = isolated, preserving the
+  // existing behaviour for callers that do not set it.
+  //
+  // "system" hands the node operator's real home (ssh keys, CLI logins) to the
+  // editor, so a node must opt into it explicitly; the node refuses the mode
+  // otherwise. "shared" means concurrent sessions on the same env_id share one
+  // HOME and can overwrite each other's CLI config — that is the point of the
+  // mode, not a defect to lock against.
+  string env_mode = 21;
+  // env_id names the shared environment when env_mode is "shared"; ignored
+  // otherwise. The node resolves it to a local directory itself — the server
+  // stores only the id, never a node-local absolute path.
+  string env_id = 22;
+  // active_skills / active_plugins narrow which of the ENVIRONMENT's installed
+  // resources this task actually turns on, by name. Empty means "everything the
+  // environment has" (and is what non-shared tiers always send).
+  //
+  // This exists so removing a skill from one task cannot uninstall it from a
+  // shared environment other tasks are using: installation is an environment
+  // operation (NodeSyncEnvironment), activation is per session. The node passes
+  // these names to the runtime's per-run --skill flags and never touches the
+  // environment's files because of them.
+  repeated string active_skills = 23;
+  repeated string active_plugins = 24;
 }
 
 // Git provisioning: the node clones locally. Supports creating a fresh working
@@ -2074,6 +2327,56 @@ message NodeSessionResult {
   string result_json = 5;
 }
 
+// Progress of a session's preparation, reported per step as the node works
+// through it.
+//
+// Why this exists: session creation used to be a black box. The node prepared
+// the workspace, cloned the repo, resolved the agent runtime and started it all
+// inside one call, and reported only a single pass/fail at the end. When a task
+// failed to start, neither the operator nor the user could tell *which* step
+// broke — "exit code 1" is the same answer for "the repo is unreachable" and
+// "the runtime is not installed". These frames make each step observable, so a
+// failure names its own phase.
+//
+// Ordering is the natural execution order (see SessionStage). Every stage that
+// runs emits exactly one frame: ok=true on success, ok=false with `error` set on
+// failure — after which no further stage frames arrive for that session. Frames
+// are advisory: the server persists them for display, and a node that never
+// sends them (older build) still works, it just cannot say where it stopped.
+message NodeSessionStage {
+  string session_id = 1;
+  SessionStage stage = 2;
+  bool ok = 3;
+  // Human-readable detail for this step: on success a short note ("cloned
+  // branch main"), on failure the underlying reason. Never carries credentials —
+  // the node redacts URL userinfo before filling this in.
+  string detail = 4;
+  // Set only when ok=false: the error that stopped this stage.
+  string error = 5;
+  string created_at = 6;
+}
+
+// The preparation steps of a session, in execution order.
+enum SessionStage {
+  SESSION_STAGE_UNSPECIFIED = 0;
+  // Creating the session's working/runtime/home directories.
+  SESSION_STAGE_WORKSPACE_PREPARE = 1;
+  // Cloning (or reusing) the bound git repository into the working tree.
+  SESSION_STAGE_GIT_CLONE = 2;
+  // Verifying the node can actually launch the agent runtime before trying.
+  SESSION_STAGE_RUNTIME_PREFLIGHT = 3;
+  // Spawning the provider/runtime process.
+  SESSION_STAGE_RUNTIME_START = 4;
+  // The runtime is up and the session is live.
+  SESSION_STAGE_RUNNING = 5;
+  // Writing the session's LLM/MCP config and downloading the skills + plugins
+  // it was granted. Numbered after RUNNING because enum values are wire
+  // identifiers and may never be renumbered; display order is defined
+  // server-side (task_service._RUNTIME_STAGES), where it sits between the clone
+  // and the pre-flight — which is where it actually runs.
+  SESSION_STAGE_RESOURCE_SYNC = 6;
+}
+
 // Ack for a downstream command (create/delete/list), correlated by the
 // server_frame_id the node received.
 message NodeCommandAck {
@@ -2095,6 +2398,10 @@ message NodeCommandAck {
   // Version string the node probed after a successful install/upgrade (e.g.
   // "1.2.3"). Empty when the command failed or the frame was not ManageEditor.
   string editor_version = 8;
+  // ---- InspectEnvironment ack. ----
+  // What the node observed physically installed in an environment HOME. Empty
+  // for non-inspect acks. MCP never appears here (it is config, not on disk).
+  repeated NodeEnvironmentEntry environment_inventory = 9;
 }
 
 message NodeSessionSummary {
@@ -2134,6 +2441,14 @@ message NodeInfo {
   // timeout. A node can be approved but offline.
   bool online = 12;
   NodeCapacity capacity = 13;
+  // proxy_config_id is this node's bound egress-proxy pool entry ("" = direct).
+  // The admin picks one at onboard time or on the node detail page; the server
+  // pushes the resolved snapshot to the node and bakes it into the install
+  // script. Per-node, NOT a global singleton.
+  string proxy_config_id = 14;
+  // last_proxy_config_id is the proxy used by this node's last *successful*
+  // upgrade; the upgrade dialog preselects it (the admin can keep/change/direct).
+  string last_proxy_config_id = 15;
 }
 
 message NodeCapacity {
@@ -2172,6 +2487,45 @@ message ManageEditorResponse {
   string editor = 2;
   string action = 3;
   string version = 4;
+}
+
+message ManageNodeEnvironmentRequest {
+  string node_id = 1;
+  string env_id = 2;
+  EnvironmentAction action = 3;
+}
+
+message ManageNodeEnvironmentResponse {
+  string node_id = 1;
+  string env_id = 2;
+  string action = 3;
+  // exists is set on CREATE acks: false means the node refused (e.g. the env
+  // mode is not enabled on this node, or the directory could not be created).
+  bool exists = 4;
+}
+
+message SyncNodeEnvironmentRequest {
+  string node_id = 1;
+  string env_id = 2;
+  repeated SkillSpec skills = 3;
+  repeated NodePluginSpec plugins = 4;
+}
+
+message SyncNodeEnvironmentResponse {
+  string node_id = 1;
+  string env_id = 2;
+  bool ok = 3;
+}
+
+message InspectNodeEnvironmentRequest {
+  string node_id = 1;
+  string env_id = 2;
+}
+
+message InspectNodeEnvironmentResponse {
+  string node_id = 1;
+  string env_id = 2;
+  repeated NodeEnvironmentEntry installed = 3;
 }
 
 message SelfUpgradeNodeRequest {
@@ -2281,6 +2635,11 @@ message OnboardNodeRequest {
   // role. The server pins ownership at onboard time; the execution node cannot
   // choose or change its owner (prevents horizontal privilege escalation).
   string manager_node_id = 5;
+  // proxy_config_id names the proxy-pool entry this node uses for GitHub
+  // downloads (self-upgrade / runtime-upgrade / install bootstrap). "" = direct.
+  // Picked by the admin at onboard; can be changed later on the node detail
+  // page. Per-node binding; "" falls back to direct.
+  string proxy_config_id = 6;
 }
 
 message OnboardNodeResponse {

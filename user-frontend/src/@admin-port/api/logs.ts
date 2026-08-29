@@ -41,10 +41,11 @@ export interface PaginatedRequestLogs {
  */
 export async function getRequestLogs(
   params: RequestLogQuery = {},
+  signal?: AbortSignal,
 ): Promise<PaginatedRequestLogs> {
   const response = await request.get<PaginatedRequestLogs>(
     "/admin/request-logs",
-    { params },
+    { params, signal },
   );
   return response.data;
 }
@@ -55,9 +56,11 @@ export async function getRequestLogs(
  */
 export async function getRequestLogDetail(
   logId: number,
+  signal?: AbortSignal,
 ): Promise<RequestLogDetail> {
   const response = await request.get<RequestLogDetail>(
     `/admin/request-logs/${logId}`,
+    { signal },
   );
   return response.data;
 }

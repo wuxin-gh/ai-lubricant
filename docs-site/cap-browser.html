@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="浏览器插件能力详解：MV3 扩展把已登录的真实 Chrome 接入平台，12 个 CDP 工具、网页内 Agent 对话、两类 token 隔离。">
+  <title>浏览器插件 · 能力详解 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>浏览器插件</h1><p class="desc">一个 MV3 扩展把你已经打开、已经登录的真实 Chrome 接到平台，Agent 实时在这个会话里操作——不是起一个无头实例跑完就退出。</p></header>
+
+<div class="info"><strong>解决的核心问题</strong>常见浏览器自动化（Playwright 等）每次启动一个无头、无登录态的临时实例，跑完即丢——要处理登录、验证码、已有会话就很别扭。CDP 桥接反过来：复用你正在用的浏览器和它已有的登录态。</div>
+
+<h2 id="compare">特色：与无头脚本的差别</h2>
+<div class="table-wrap"><table><thead><tr><th></th><th>无头脚本（Playwright 等）</th><th>Ai Lubricant CDP 桥接</th></tr></thead><tbody>
+<tr><td>浏览器实例</td><td>每次新起一个临时实例</td><td>复用你正在用的真实 Chrome</td></tr>
+<tr><td>登录态 / Cookie</td><td>默认没有，需自己注入</td><td>沿用你已登录的会话</td></tr>
+<tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent 随时接管当前标签</td></tr>
+<tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图、抓网络</td></tr>
+</tbody></table></div>
+
+<h2 id="tools">特色：12 个 CDP 工具</h2>
+<div class="table-wrap"><table><thead><tr><th>工具</th><th>能力</th></tr></thead><tbody>
+<tr><td><code>browser_get_tabs</code></td><td>列出已连接的浏览器标签页（ID/URL/标题）</td></tr>
+<tr><td><code>browser_scan</code></td><td>返回当前活动标签的优化 HTML/文本及标签列表</td></tr>
+<tr><td><code>browser_execute_js</code></td><td>在页面执行 JavaScript，捕获结果与 DOM 变化</td></tr>
+<tr><td><code>browser_navigate</code></td><td>导航活动标签到指定 URL</td></tr>
+<tr><td><code>browser_switch_tab</code></td><td>切换 MCP 活动标签（不改变可见 Chrome 标签）</td></tr>
+<tr><td><code>browser_focus_tab</code></td><td>把某标签带到前台并聚焦其窗口</td></tr>
+<tr><td><code>browser_screenshot</code></td><td>截取活动标签（返回 base64 PNG）</td></tr>
+<tr><td><code>browser_batch</code></td><td>一次请求执行多个扩展/CDP 命令</td></tr>
+<tr><td><code>browser_wait</code></td><td>等待某 JavaScript 条件返回真值</td></tr>
+<tr><td><code>browser_network_start / get / stop</code></td><td>启动/读取/停止标签网络请求捕获（附加调试器、缓冲事件、返回捕获）</td></tr>
+</tbody></table></div>
+<div class="note"><strong>新任务开新标签</strong>新任务或独立站点用 <code>browser_open_tab</code> 开新 tab，同站内跳转才用页内点击——避免把当前会话的上下文覆盖掉。</div>
+
+<h2 id="chat">特色：网页内直接和 Agent 对话</h2>
+<p>不止把浏览器当工具。一套 <code>chat_*</code> 帧协议复用同一条扩展 WebSocket，按帧 <code>type</code> 前缀与 CDP 驱动帧分流，让你在网页里直接和 Agent 对话、管理会话：</p>
+<ul>
+<li><code>chat_list_agents</code> / <code>chat_send</code> / <code>chat_abort</code> / <code>chat_new_conversation</code> / <code>chat_load_conversation</code> / <code>chat_list_conversations</code> 等帧覆盖会话生命周期。</li>
+<li>每帧按连接身份校验：Agent 是否对该 client 授权、页面是否属于该 client（会话级隔离）。</li>
+<li>对话流以 <code>chat_event</code> 帧回传；底层 chunked 传输被截断时有专门收尾处理，避免半截流污染会话。</li>
+</ul>
+<p>效果：用户在受控浏览器页面里就能让 Agent 读取当前页、执行 JS、跨标签操作，Agent 的模型调用仍走平台统一网关和权限校验。</p>
+
+<h2 id="tokens">特色：两类 token 不能混用</h2>
+<div class="danger"><strong>连接 token ≠ MCP 访问 token</strong>Chrome 扩展的<strong>连接 token</strong>只用于扩展↔平台的 WebSocket 握手；外部 MCP 客户端访问 <code>/mcp/cdp-bridge/sse</code> 用的是单独签发、<strong>绑定具体 CDP client</strong> 的 MCP 访问 token。per-request token 路由到对应浏览器会话池，一个外部 token 只能操作它绑定的那个 client——未绑定会得到 "not authorized to operate any CDP client"。</div>
+<ul>
+<li><strong>用户侧只建对外开放 token：</strong>agent/node/user 用的 token 由服务自动签发，管理端看全量。</li>
+<li><strong>改数据要重下发运行时：</strong>写完 CDP 明细后必须 resync 把新快照推给活着的 driver，否则连不上/不生效。</li>
+<li><strong>使用隔离 Chrome profile：</strong>不连接个人日常浏览器；只开启任务需要的标签页和账户。</li>
+</ul>
+
+<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置资源与工具实例" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP client、连接 token 与对外开放 Token<br><code>console-resources.png</code></div></div><figcaption><b>工具供给与隔离：</b>用户看到的是被授权的具体 client 实例，而不是共享的无限制浏览器。</figcaption></figure>
+
+<p><a href="architecture.html#cdp">技术白皮书：12 个 CDP 工具与两类 token 隔离 →</a> · <a href="architecture.html#browser-agent">网页内 Agent 帧协议 →</a> · <a href="governance.html#tools">CDP 隔离治理 →</a></p>
+
+<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-device-control.html">下一篇：Android/iOS 控制 →</a></span></footer>
+</article></main></div>
+</body></html>

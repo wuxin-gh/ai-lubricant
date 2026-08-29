@@ -213,14 +213,6 @@ export const ENDPOINT_MAP: Record<string, EndpointSpec> = {
     method: "GET",
     path: "/api/v1/users/models/{0}/health-check",
   },
-  // ---- MCP hub (Phase D) --------------------------------------------------
-  v1UsersMcpUpstreamsList: { method: "GET", path: "/api/v1/users/mcp/upstreams" },
-  v1UsersMcpUpstreamsCreate: { method: "POST", path: "/api/v1/users/mcp/upstreams" },
-  v1UsersMcpUpstreamsUpdate: { method: "PUT", path: "/api/v1/users/mcp/upstreams/{0}" },
-  v1UsersMcpUpstreamsDelete: { method: "DELETE", path: "/api/v1/users/mcp/upstreams/{0}" },
-  v1UsersMcpUpstreamsSyncCreate: { method: "POST", path: "/api/v1/users/mcp/upstreams/{0}/sync" },
-  v1UsersMcpToolsUpdate: { method: "PUT", path: "/api/v1/users/mcp/tools/{0}" },
-
   // ---- Skills / plugins (Phase D) ----------------------------------------
   v1SkillsList: { method: "GET", path: "/api/v1/skills" },
   v1PluginsList: { method: "GET", path: "/api/v1/plugins" },
@@ -280,7 +272,7 @@ export const ENDPOINT_MAP: Record<string, EndpointSpec> = {
   v1TeamsGroupsSkillsList: { method: "GET", path: "/api/v1/teams/groups/{0}/skills" },
   v1TeamsGroupsSkillsUpdate: { method: "PUT", path: "/api/v1/teams/groups/{0}/skills" },
 
-  // Team models / health-check
+  // Team models / health-check (backed by mc_team_models; mobile + console settings depend on it)
   v1TeamsModelsList: { method: "GET", path: "/api/v1/teams/models" },
   v1TeamsModelsCreate: { method: "POST", path: "/api/v1/teams/models" },
   v1TeamsModelsUpdate: { method: "PUT", path: "/api/v1/teams/models/{0}" },
@@ -294,10 +286,12 @@ export const ENDPOINT_MAP: Record<string, EndpointSpec> = {
     path: "/api/v1/teams/models/{0}/health-check",
   },
 
-  // OIDC / VM idle policy / audit
-  v1TeamsOidcList: { method: "GET", path: "/api/v1/teams/oidc" },
-  v1TeamsOidcUpdate: { method: "PUT", path: "/api/v1/teams/oidc" },
-  v1TeamsOidcTestCreate: { method: "POST", path: "/api/v1/teams/oidc/test" },
+  // Login methods (OIDC / OAuth providers) / audit
+  v1TeamsLoginMethodsList: { method: "GET", path: "/api/v1/teams/login-methods" },
+  v1TeamsLoginMethodsCreate: { method: "POST", path: "/api/v1/teams/login-methods" },
+  v1TeamsLoginMethodsUpdate: { method: "PUT", path: "/api/v1/teams/login-methods/{0}" },
+  v1TeamsLoginMethodsDelete: { method: "DELETE", path: "/api/v1/teams/login-methods/{0}" },
+  v1TeamsLoginMethodsTestCreate: { method: "POST", path: "/api/v1/teams/login-methods/test" },
   v1TeamsAuditsList: { method: "GET", path: "/api/v1/teams/audits" },
 
   // ---- Team-scoped resource lists (MonkeyCode manager 团队视图) ------------

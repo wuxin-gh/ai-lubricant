@@ -1,11 +1,4 @@
-"""Environment-driven configuration for the optional MonkeyCode compatibility layer.
-
-Resolution order for every setting: environment variable first, then the matching
-key in ``env.ini`` (``[monkeycode]`` / ``[clickhouse]`` sections), then a built-in
-default. This mirrors the main ``bootstrap_config`` contract so there is one
-config mechanism across the whole service (env-first, ini fallback) — no more
-config.json.
-"""
+"""Environment-driven configuration for the optional MonkeyCode compatibility layer."""
 from __future__ import annotations
 
 import os
@@ -15,67 +8,48 @@ from urllib.parse import quote
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
-def _ini(section: str) -> dict[str, str]:
-    """Read an env.ini section, tolerating any bootstrap import/parse failure."""
-    try:
-        from bootstrap_config import get_ini_section
-
-        return get_ini_section(section)
-    except Exception:
-        return {}
-
-
-def _resolve(env_name: str, ini_section: dict[str, str], ini_key: str, default: str) -> str:
-    """Env var first, then env.ini section key, then default."""
+def _resolve(env_name: str, default: str) -> str:
     raw = os.getenv(env_name)
-    if raw is not None and raw.strip():
-        return raw.strip()
-    value = ini_section.get(ini_key)
-    if value is not None and str(value).strip():
-        return str(value).strip()
-    return default
+    return raw.strip() if raw is not None and raw.strip() else default
 
 
-def _resolve_first(
-    env_names: tuple[str, ...],
-    ini_section: dict[str, str],
-    ini_keys: tuple[str, ...],
-    default: str,
-) -> str:
-    """First non-empty of: each env var in order, then each INI key in order.
-
-    Lets a renamed setting keep reading its legacy env/INI names as a fallback
-    so existing deployments do not break on the rename.
-    """
+def _resolve_first(env_names: tuple[str, ...], default: str) -> str:
     for env_name in env_names:
-        raw = os.getenv(env_name)
-        if raw is not None and raw.strip():
-            return raw.strip()
-    for key in ini_keys:
-        value = ini_section.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
+        value = _resolve(env_name, "")
+        if value:
+            return value
     return default
 
 
-def _resolve_bool(env_name: str, ini_section: dict[str, str], ini_key: str, default: bool = False) -> bool:
+def _resolve_bool(env_name: str, default: bool = False) -> bool:
     raw = os.getenv(env_name)
-    if raw is not None:
-        return raw.strip().lower() in _TRUE_VALUES
-    value = ini_section.get(ini_key)
-    if value is not None and str(value).strip():
-        return str(value).strip().lower() in _TRUE_VALUES
-    return default
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in _TRUE_VALUES
 
 
-def _resolve_int(env_name: str, ini_section: dict[str, str], ini_key: str, default: int) -> int:
-    raw = _resolve(env_name, ini_section, ini_key, "")
+def _resolve_int(env_name: str, default: int) -> int:
+    raw = _resolve(env_name, "")
     if not raw:
         return default
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except ValueError:
         return default
+
+
+def _default_gateway_origin() -> str:
+    """Loopback origin of THIS data service, derived from its own listen port.
+
+    The agent runtime's LLM endpoint must point at the gateway (which serves
+    ``/v1/messages``), never at the node control plane (which does not). This is
+    the single-host default so no extra env is required; ``SERVER_HOST`` is
+    ignored on purpose — it is a *bind* address (often ``0.0.0.0``), not a
+    dialable origin.
+    """
+    port = _resolve_int("SERVER_PORT", 8001)
+    return f"http://127.0.0.1:{port}"
+
 
 
 @dataclass(frozen=True)
@@ -143,6 +117,20 @@ class MonkeyCodeCompatSettings:
     # as a secure context, so it also works for local http backends).
     session_cookie_samesite: str
     session_cookie_secure: bool
+    # Public origin of THIS data service (the model gateway) as reachable from a
+    # node. It is what an agent runtime's ``ANTHROPIC_BASE_URL``/``OPENAI_BASE_URL``
+    # is built from, so it must point at the gateway that serves ``/v1/*``.
+    #
+    # This is deliberately NOT ``node_server_public_url``: that one is the node
+    # CONTROL plane (a separate process, default :8003) which serves no ``/v1``
+    # LLM API at all. Reusing it made every task's runtime POST to
+    # ``http://…:8003/v1/messages`` and take a 404 on every turn — the agent then
+    # produced nothing and the task page spun forever with no request ever
+    # reaching the gateway. Keep the two origins separate.
+    #
+    # Empty → derived at call time from SERVER_HOST/SERVER_PORT (see
+    # ``gateway_origin``), so a single-host deploy needs no extra config.
+    gateway_public_url: str
     # Public origin baked into the webhook callback URL we register on Git
     # platforms (e.g. https://console.example.com). Empty → derive from the
     # request origin at call time so single-host deploys need no extra config.
@@ -153,8 +141,8 @@ class MonkeyCodeCompatSettings:
     review_project_max_concurrency: int
 
 
-def _resolve_float(env_name: str, ini_section: dict[str, str], ini_key: str, default: float) -> float:
-    raw = _resolve(env_name, ini_section, ini_key, "")
+def _resolve_float(env_name: str, default: float) -> float:
+    raw = _resolve(env_name, "")
     if not raw:
         return default
     try:
@@ -166,11 +154,11 @@ def _resolve_float(env_name: str, ini_section: dict[str, str], ini_key: str, def
 def _derive_main_database_url() -> str:
     """Build a Tortoise/asyncpg DSN from the main PostgreSQL bootstrap config.
 
-    Used when ``MONKEYCODE_DATABASE_URL`` / ``[monkeycode] database_url`` is not
-    set: the compatibility layer then shares the *same* PostgreSQL database as the
-    main service. This is safe because all compat tables are additive ``mc_*``
-    tables that never clash with the main service tables. Returns "" if the main
-    postgres config cannot be resolved (compat layer then stays disabled).
+    Used when ``MONKEYCODE_DATABASE_URL`` is not set: the compatibility layer
+    then shares the *same* PostgreSQL database as the main service. This is safe
+    because all compat tables are additive ``mc_*`` tables that never clash with
+    the main service tables. Returns "" if the main postgres config cannot be
+    resolved (compat layer then stays disabled).
     """
     try:
         from bootstrap_config import get_postgres_config
@@ -187,67 +175,38 @@ def _derive_main_database_url() -> str:
 
 
 def load_settings() -> MonkeyCodeCompatSettings:
-    mc = _ini("monkeycode")
-    database_url = _resolve("MONKEYCODE_DATABASE_URL", mc, "database_url", "")
+    database_url = _resolve("MONKEYCODE_DATABASE_URL", "")
     if not database_url:
         # No dedicated URL configured: reuse the main service's PostgreSQL
         # database (additive mc_* tables only).
         database_url = _derive_main_database_url()
     return MonkeyCodeCompatSettings(
-        enabled=_resolve_bool("MONKEYCODE_COMPAT_ENABLED", mc, "compat_enabled"),
+        enabled=_resolve_bool("MONKEYCODE_COMPAT_ENABLED"),
         database_url=database_url,
-        user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED", mc, "user_adapter_enabled"),
-        system_user_id=_resolve(
-            "MONKEYCODE_SYSTEM_USER_ID", mc, "system_user_id", "00000000-0000-0000-0000-000000000001"
-        ),
-        system_user_name=_resolve("MONKEYCODE_SYSTEM_USER_NAME", mc, "system_user_name", "system"),
-        system_user_email=_resolve(
-            "MONKEYCODE_SYSTEM_USER_EMAIL", mc, "system_user_email", "system@model-api.local"
-        ),
-        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", mc, "agent_compose_base_url", ""),
-        # Unified internal token; legacy keys read as a fallback so existing
-        # env.ini files do not break on the rename.
-        node_control_token=_resolve_first(
-            ("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"),
-            mc,
-            ("node_control_token", "agent_compose_token", "node_server_api_token"),
-            "",
-        ),
-        agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", mc, "agent_compose_timeout", 30),
-        agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", mc, "agent_compose_node_bin_dir", ""),
-        agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", mc, "agent_compose_agent_image", "ai-lubricant-node:local"),
-        node_review_image=_resolve(
-            "MONKEYCODE_NODE_REVIEW_IMAGE", mc, "node_review_image",
-            "ai-lubricant-node-review:local",
-        ),
-        node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", mc, "node_server_enabled", default=True),
-        node_credential_encryption_key=_resolve_first(
-            ("NODE_CREDENTIAL_ENCRYPTION_KEY", "AGENT_COMPOSE_NODE_MASTER_KEY"),
-            mc,
-            ("node_credential_encryption_key", "node_server_master_key"),
-            "",
-        ),
-        node_server_public_url=_resolve("AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL", mc, "node_server_public_url", ""),
-        bootstrap_admin_email=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL", mc, "bootstrap_admin_email", ""),
-        bootstrap_admin_password=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_PASSWORD", mc, "bootstrap_admin_password", ""),
-        bootstrap_admin_name=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_NAME", mc, "bootstrap_admin_name", ""),
-        captcha_required=_resolve_bool("MONKEYCODE_CAPTCHA_REQUIRED", mc, "captcha_required", True),
-        node_default_session_cpu=max(0.0, _resolve_float("NODE_DEFAULT_SESSION_CPU", mc, "node_default_session_cpu", 1.0)),
-        node_default_session_memory=max(0, _resolve_int("NODE_DEFAULT_SESSION_MEMORY", mc, "node_default_session_memory", 1024 * 1024 * 1024)),
-        session_cookie_samesite=_resolve("MONKEYCODE_SESSION_SAMESITE", mc, "session_cookie_samesite", "lax").lower(),
-        session_cookie_secure=_resolve_bool("MONKEYCODE_SESSION_SECURE", mc, "session_cookie_secure", False),
-        webhook_public_origin=_resolve(
-            "MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN", mc, "webhook_public_origin", ""
-        ),
-        review_project_max_concurrency=max(
-            1,
-            _resolve_int(
-                "MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY",
-                mc,
-                "review_project_max_concurrency",
-                2,
-            ),
-        ),
+        user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED"),
+        system_user_id=_resolve("MONKEYCODE_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001"),
+        system_user_name=_resolve("MONKEYCODE_SYSTEM_USER_NAME", "system"),
+        system_user_email=_resolve("MONKEYCODE_SYSTEM_USER_EMAIL", "system@model-api.local"),
+        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", ""),
+        node_control_token=_resolve_first(("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"), ""),
+        agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),
+        agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", ""),
+        agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", "ai-lubricant-node:local"),
+        node_review_image=_resolve("MONKEYCODE_NODE_REVIEW_IMAGE", "ai-lubricant-node-review:local"),
+        node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", default=True),
+        node_credential_encryption_key=_resolve_first(("NODE_CREDENTIAL_ENCRYPTION_KEY",), ""),
+        node_server_public_url=_resolve("AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL", ""),
+        gateway_public_url=_resolve("MONKEYCODE_GATEWAY_PUBLIC_URL", _default_gateway_origin()),
+        bootstrap_admin_email=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL", ""),
+        bootstrap_admin_password=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_PASSWORD", ""),
+        bootstrap_admin_name=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_NAME", ""),
+        captcha_required=_resolve_bool("MONKEYCODE_CAPTCHA_REQUIRED", True),
+        node_default_session_cpu=max(0.0, _resolve_float("NODE_DEFAULT_SESSION_CPU", 1.0)),
+        node_default_session_memory=max(0, _resolve_int("NODE_DEFAULT_SESSION_MEMORY", 1024 * 1024 * 1024)),
+        session_cookie_samesite=_resolve("MONKEYCODE_SESSION_SAMESITE", "lax").lower(),
+        session_cookie_secure=_resolve_bool("MONKEYCODE_SESSION_SECURE", False),
+        webhook_public_origin=_resolve("MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN", ""),
+        review_project_max_concurrency=max(1, _resolve_int("MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY", 2)),
     )
 
 
@@ -257,11 +216,12 @@ settings = load_settings()
 def reload_settings() -> MonkeyCodeCompatSettings:
     """Re-read configuration and rebind the module-level ``settings``.
 
-    Call after mutating ``env.ini`` at runtime (e.g. the agent-compose server
-    config endpoint) so the new values take effect without a process restart.
-    Consumers that read ``config.settings`` live (rather than capturing it at
-    import) pick up the change immediately.
+    Call after mutating ``.env`` at runtime (e.g. the agent-compose server config
+    endpoint) so the new values take effect without a process restart. Consumers
+    that read ``config.settings`` live (rather than capturing it at import) pick
+    up the change immediately.
     """
     global settings
     settings = load_settings()
     return settings
+

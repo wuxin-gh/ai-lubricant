@@ -34,7 +34,7 @@ def test_frequency_factor_no_penalty_below_soft_cap():
     acc = _make_account()
     now = time.time()
     for _ in range(ModelClientPool.PICK_SOFT_CAP):
-        acc._recent_picks.append(now)
+        acc._stats._picks.append(now)
     assert ModelClientPool._frequency_factor(acc) == 1.0
 
 
@@ -43,7 +43,7 @@ def test_frequency_factor_decays_after_soft_cap_with_floor():
     now = time.time()
     # 远超 SOFT_CAP，应被账号级地板 0.3 封住
     for _ in range(20):
-        acc._recent_picks.append(now)
+        acc._stats._picks.append(now)
     factor = ModelClientPool._frequency_factor(acc)
     assert factor == 0.3
 
@@ -53,7 +53,7 @@ def test_frequency_factor_linear_decay_between_cap_and_floor():
     now = time.time()
     # 账号级仍为线性：超额 1 次：1.0 - 1*0.15 = 0.85
     for _ in range(ModelClientPool.PICK_SOFT_CAP + 1):
-        acc._recent_picks.append(now)
+        acc._stats._picks.append(now)
     assert ModelClientPool._frequency_factor(acc) == 0.85
 
 
@@ -63,10 +63,10 @@ def test_frequency_factor_recovers_after_window_expires():
     # 全部是过期时间戳
     expired = now - (ModelClientPool.PICK_WINDOW_SECONDS + 5)
     for _ in range(20):
-        acc._recent_picks.append(expired)
+        acc._stats._picks.append(expired)
     assert ModelClientPool._frequency_factor(acc) == 1.0
     # 过期时间戳被顺手清理
-    assert acc._recent_picks == []
+    assert acc._stats._picks == []
 
 
 def test_provider_frequency_exponential_decay_thresholds():
@@ -108,8 +108,8 @@ def test_provider_frequency_prevents_multi_account_bypass():
     acc1 = _make_account(username="A")
     acc2 = _make_account(username="B")
     now = time.time()
-    acc1._recent_picks = [now] * 3
-    acc2._recent_picks = [now] * 2
+    acc1._stats._picks = [now] * 3
+    acc2._stats._picks = [now] * 2
     ModelClientPool._provider_recent_picks = {
         "p1": [now for _ in range(ModelClientPool.PROVIDER_PICK_THRESHOLD + 1)]
     }
@@ -133,7 +133,7 @@ def test_frequency_factor_min_of_account_and_provider():
     acc = _make_account()
     now = time.time()
     # 账号级 20 次（封底 0.3），渠道级第 6 次（0.3025）→ min = 0.3
-    acc._recent_picks = [now for _ in range(20)]
+    acc._stats._picks = [now for _ in range(20)]
     ModelClientPool._provider_recent_picks = {
         "p1": [now for _ in range(ModelClientPool.PROVIDER_PICK_THRESHOLD + 1)]
     }
@@ -179,8 +179,9 @@ def test_try_reserve_records_provider_recent_pick_and_history(monkeypatch):
 
     class _StubAccountClient:
         def __init__(self):
+            from rate_limiter import FailureWindow
             self.provider = type("P", (), {"PROVIDER_NAME": "p1"})()
-            self._recent_picks = []
+            self._stats = FailureWindow()
             self.last_route_info = None
 
         async def reserve(self, routed_model, messages):
@@ -200,7 +201,7 @@ def test_try_reserve_records_provider_recent_pick_and_history(monkeypatch):
 
     assert result is not None
     assert decision.allowed
-    assert len(acc._recent_picks) == 1
+    assert len(acc._stats._picks) == 1
     assert len(ModelClientPool._provider_recent_picks["p1"]) == 1
     assert len(ModelClientPool._provider_pick_history) == 1
     assert ModelClientPool._provider_pick_history[0][1] == "p1"
@@ -265,7 +266,7 @@ def test_intelligent_score_drops_when_account_over_picked(monkeypatch):
 
     now = time.time()
     for _ in range(10):
-        acc._recent_picks.append(now)
+        acc._stats._picks.append(now)
 
     after = ModelClientPool._intelligent_score("p1", acc, "m1")
     assert after["frequency_score"] < over_picked_freq
@@ -328,8 +329,8 @@ def test_frequency_penalty_breaks_stickiness():
     now = time.time()
     for _ in range(50):
         # 模拟 A 已被连续选中多次（粘性场景）
-        pa._recent_picks = [now] * 8
-        pb._recent_picks = []
+        pa._stats._picks = [now] * 8
+        pb._stats._picks = []
         picked = ModelClientPool._close_score_random_pick(_scored_copy(candidates))
         if picked["account_client"] is pa:
             a_hits += 1

@@ -6,9 +6,15 @@ register/unregister 全走内存操作，Runtime 不重启即生效。Runtime �
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 from typing import Any
 
 from loguru import logger
+
+from mcp_builtin.catalog import (
+    INTERNAL_BUILTIN_SERVICE_SPECS,
+    PERSISTED_BUILTIN_SERVICE_SPECS,
+)
 
 from .plugin_loader import (
     ActionDef, PluginContext, ToolDef, ViewDef, load_plugin_source,
@@ -22,26 +28,18 @@ from .plugin_loader import (
 # enable/start/stop gating (that lifecycle belongs to stdio/custom plugins).
 # The adapter module's top level only depends on plugin_loader; heavy/optional
 # deps are imported lazily inside register(), so importing it here is safe.
-from mcp_runtime.builtin_plugins import (
-    cdp_bridge_plugin,
-    issue_workflow_plugin,
-    mail_plugin,
-    marketplace_plugin,
-    review_result_plugin,
-)
-
+#
+# 服务名单的唯一声明源是 mcp_builtin.catalog（DB seed 也消费它），这里只按 spec
+# 解析出 adapter 模块对象，不再各处手写服务名。
 _BUILTIN_ADAPTERS: dict[str, Any] = {
-    "cdp-bridge": cdp_bridge_plugin,
-    "mail": mail_plugin,
-    "marketplace-status": marketplace_plugin,
+    spec.name: import_module(spec.adapter_module) for spec in PERSISTED_BUILTIN_SERVICE_SPECS
 }
 
 # Internal session services are runtime infrastructure rather than persisted,
 # administrator-configurable MCP services. Their authorization context comes
 # from each request, so startup must not depend on an mcp_services row.
 _INTERNAL_BUILTIN_ADAPTERS: dict[str, Any] = {
-    "issue-workflow": issue_workflow_plugin,
-    "review-result": review_result_plugin,
+    spec.name: import_module(spec.adapter_module) for spec in INTERNAL_BUILTIN_SERVICE_SPECS
 }
 
 
@@ -82,6 +80,28 @@ class MCPRegistry:
 
     def get(self, name: str) -> LoadedPlugin | None:
         return self._plugins.get(name)
+
+    def get_builtin_state(self, name: str) -> list[dict]:
+        """取内置服务的运行态快照（管理端聚合视图用，不直读插件内部全局）。
+
+        adapter 可选暴露 ``builtin_state()`` 运行态函数。未注册 / 未暴露 /
+        取数抛错都返回空列表——管理页按 best-effort 显示，不让运维页因 runtime 细节报错。
+        这条路径保证读到的状态与 SSE 网关实际驱动的插件实例一致（都经 registry 取）。
+
+        历史上只 cdp-bridge 暴露过这个能力，方法名叫 ``cdp_builtin_state``（漏抽象）；
+        新增内置服务（device-control 等）用通用名 ``builtin_state``。两者都认，避免改老适配器。
+        """
+        adapter = _builtin_adapter(name)
+        if adapter is None:
+            return []
+        fn = getattr(adapter, "builtin_state", None) or getattr(adapter, "cdp_builtin_state", None)
+        if not callable(fn):
+            return []
+        try:
+            return fn() or []
+        except Exception as e:  # noqa: BLE001 — 管理端取运行态，失败降级为空
+            logger.warning(f"[mcp-registry] get_builtin_state('{name}') failed: {e}")
+            return []
 
     def list_plugins(self) -> list[LoadedPlugin]:
         return list(self._plugins.values())

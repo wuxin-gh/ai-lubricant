@@ -156,7 +156,43 @@ def test_batch_update_proxy_validates_all_and_clears_proxy(monkeypatch):
     assert len(reloaded) == 2
 
 
-def test_batch_update_proxy_rejects_missing_account_before_writing(monkeypatch):
+def test_batch_update_proxy_replaces_existing_proxy_id(monkeypatch):
+    _allow_admin(monkeypatch)
+    persisted = []
+    cfg = {
+        "accounts": [{"username": "a", "password": "secret", "proxy_id": "old"}],
+        "rate_limit": {},
+    }
+
+    async def read_provider(_name):
+        return cfg
+
+    async def persist(_name, account):
+        persisted.append(dict(account))
+
+    async def noop(*_args):
+        return None
+
+    monkeypatch.setattr(admin, "_read_provider_config", read_provider)
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [
+        {"id": "old", "url": "http://old.example"},
+        {"id": "new", "url": "http://new.example"},
+    ])
+    monkeypatch.setattr(admin, "_persist_account", persist)
+    monkeypatch.setattr(admin, "_reload_account_into_pool", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(admin, "_provider_extra", lambda _name, _cfg: {})
+    monkeypatch.setattr(admin, "_log_operation", noop)
+    monkeypatch.setattr(admin, "_publish_channel_event", noop)
+
+    result = asyncio.run(admin.batch_update_account_proxy(
+        "demo", {"usernames": ["a"], "proxy": "new"}, "token"
+    ))
+
+    assert result == {"ok": True, "updated": ["a"], "count": 1}
+    assert persisted == [{"username": "a", "password": "secret", "proxy_id": "new"}]
+
+
+
     _allow_admin(monkeypatch)
     writes = []
 

@@ -118,6 +118,9 @@ export default function EditorSessionChat({
   const [running, setRunning] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const clientRef = useRef<EditorSessionStreamClient | null>(null)
+  // 最近一轮发出去的原文，供错误卡上的「重试」重发。只记发送成功的轮次：发送本身
+  // 就失败时草稿还在 composer 里，用户直接再点发送即可。
+  const lastTurnRef = useRef<string | null>(null)
   const interactive = session.status === "active" || session.status === "pending_first_request"
 
   const hydrate = useCallback(async (rows: EditorRequestLog[]) => {
@@ -204,8 +207,11 @@ export default function EditorSessionChat({
     if (!content || sending) return
     setSending(true)
     try {
-      clientRef.current?.appendUserMessage(content)
       await sendEditorSessionMessage(editorId, session.id, content)
+      // Only remember (and only show) a turn that the server accepted. Appending
+      // the card before the await left a phantom user message on a rejected send.
+      lastTurnRef.current = content
+      clientRef.current?.appendUserMessage(content)
       setDraft("")
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "发送消息失败")
@@ -213,6 +219,29 @@ export default function EditorSessionChat({
       setSending(false)
     }
   }
+
+  /**
+   * Re-send the last turn, for the retry button on an error card.
+   *
+   * The runtime does not retry a turn it has given up on, and the LLM service in
+   * front of it cannot wait out a rate limit on the caller's behalf — so when a
+   * turn dies the user is left retyping what they already said. This re-sends the
+   * original text verbatim: no rewritten prompt, no runtime restart, and no
+   * second copy of the user's message in the transcript (the failed turn's card
+   * is still there and still accurate).
+   */
+  const retryLastTurn = useCallback(async (): Promise<boolean> => {
+    const last = lastTurnRef.current
+    if (!last || sending || !interactive) return false
+    setSending(true)
+    try {
+      await sendEditorSessionMessage(editorId, session.id, last)
+      clientRef.current?.beginTurn()
+      return true
+    } finally {
+      setSending(false)
+    }
+  }, [editorId, interactive, sending, session.id])
 
   async function cancelTurn() {
     try {
@@ -267,7 +296,17 @@ export default function EditorSessionChat({
                   </Button>
                 )}
                 {messages.map((message, index) => (
-                  <MessageItem key={message.id} message={message} isLatest={index === messages.length - 1} />
+                  <MessageItem
+                    key={message.id}
+                    // Only an error card needs the retry action, and only when
+                    // there is a turn to re-send. MessageType.onRetry doubles as
+                    // the flag that renders the button, so injecting it
+                    // unconditionally would put a dead button on every message.
+                    message={message.type === "error_message" && lastTurnRef.current
+                      ? { ...message, onRetry: retryLastTurn }
+                      : message}
+                    isLatest={index === messages.length - 1}
+                  />
                 ))}
               </>
             )}

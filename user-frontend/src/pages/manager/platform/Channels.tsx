@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   Check,
+  ChevronLeft,
   ChevronsUpDown,
   CircleQuestionMark,
   Copy,
@@ -53,12 +54,11 @@ import {
   refreshProviderAccountAuth,
   refreshProviderModels,
   replaceProviderModels,
-  runProviderHealthCheck,
   startProviderAccountAuth,
   testProviderAccounts,
+  triggerProviderScheduledTestNow,
   updateProviderAccount,
   updateProviderAccountSwitch,
-  updateProviderClearConversation,
   updateProviderCustomConfig,
   updateProviderEnabled,
   updateProviderLimitPolicy,
@@ -66,12 +66,15 @@ import {
 import { getProxies } from '@/@admin-port/api/proxyPool'
 import type { ProxyEntry } from '@/@admin-port/api/proxyPool'
 import { getDashboardStats, getMainConfig } from '@/@admin-port/api/dashboard'
+import { getChannelTabConfig, getModelRuleTemplates } from '@/@admin-port/api/globalConfig'
 import type {
   AccountSchemaField,
   ChatProtocolConfig,
   DashboardStats,
   DetectModelResult,
   HeaderTemplate,
+  ModelIdRewriteEntry,
+  ModelRuleTemplate,
   ProviderAccount,
   ProviderAccountLite,
   ProviderAccountPayload,
@@ -92,12 +95,22 @@ import {
 import { ManagerHeaderActionButton, ManagerRefreshButton } from '@/components/manager/manager-header-actions'
 import { UsageChart, type MetricType } from './UsageCharts'
 import { ChannelCatalogSelector } from './channel-catalog/ChannelCatalogSelector'
+import { ChannelIcon, isChannelIconConfigured } from './channel-catalog/ChannelIcon'
+import { FreezePolicyEditor, normalizeFreezeRuleInput } from './FreezePolicyEditor'
+import { ModelIdRewriteEditor, normalizeModelIdRewriteRules } from './ModelIdRewriteEditor'
+import { CodeChannelEditorTabs } from './CodeChannelEditorTabs'
+// 代码渠道源码编辑：复用仓库已有的 react-ace + monkeycode 主题（明暗都在 ace-theme 里定义）。
+import AceEditor from 'react-ace'
+import '@/utils/ace-theme'
+import 'ace-builds/src-noconflict/mode-python'
 
+import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip as RTooltip } from 'recharts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
+import { ComboMultiSelect, ComboSearchSelect } from '@/components/ui/combo-select'
 import { cn } from '@/lib/utils'
 import {
   type ChartType,
@@ -155,36 +168,27 @@ function getProviderModelsCount(provider: ProviderSummary): number {
 }
 
 // 内置渠道账号编辑模式分类
-type ChannelAuthMode = 'custom' | 'cloudflare' | 'device_auth' | 'password_login' | 'api_key' | 'manual_values'
+// 'schema'：完全由后端 account_schema 驱动（代码渠道用）。字段走 renderSchemaField，
+//   授权按钮显隐看 schema 的 auth_start.enabled（canStartAuth），而非硬编码。
+type ChannelAuthMode = 'custom' | 'cloudflare' | 'device_auth' | 'password_login' | 'api_key' | 'manual_values' | 'schema'
 
 function getChannelAuthMode(providerId: string, builtinType?: string | null): ChannelAuthMode {
   const type = builtinType || providerId
   if (!type) return 'custom'
   if (type === 'cloudflare') return 'cloudflare'
-  if (['copilot', 'codex', 'atomcode', 'codebuddy'].includes(type)) return 'device_auth'
-  if (['qwen', 'eaichat', 'xiaomi', 'kimi-ai'].includes(type)) return 'password_login'
-  if (['tabbit', 'jiekou', 'puter', 'gemini'].includes(type)) return 'api_key'
-  if (type === 'edgeone-ai' || type === 'mimocode-free') return 'manual_values'
+  // 代码渠道：账号编辑完全由后端 account_schema 决定——spec 类声明了 auth_start+设备码钩子
+  // 就冒出授权按钮（canStartAuth 驱动），否则用户名/密码手填 + 声明字段渲染。
+  // 原先硬编码的 copilot/atomcode/codebuddy(device_auth) 与 eaichat(password_login)
+  // 已下架为代码渠道，走这条 schema 分支，不再需要前端认领。
+  if (type === 'code') return 'schema'
+  if (type === 'edgeone-ai') return 'manual_values'
   if (builtinType === 'custom') return 'custom'
-  return 'api_key'
+  // builtin_type 已下线的旧渠道行（如未清理的 qwen/gemini）落通用编辑器。
+  return 'custom'
 }
 
 // 各渠道对应的官网/登录页面地址
 const PROVIDER_WEBSITE_URLS: Record<string, string> = {
-  qwen: 'https://chat.qwen.ai',
-  eaichat: 'https://eaichat.ctyun.cn',
-  xiaomi: 'https://aistudio.xiaomimimo.com',
-  'kimi-ai': 'https://kimi-ai.chat',
-  copilot: 'https://github.com/login',
-  codex: 'https://auth.openai.com',
-  atomcode: 'https://platform.atomgit.com',
-  codebuddy: 'https://www.codebuddy.cn',
-  jiekou: 'https://jiekou.ai',
-  puter: 'https://puter.chat',
-  gemini: 'https://gemini.google.com',
-  tabbit: 'https://tabbit-ai.com',
-  mimocode: 'https://api.xiaomimimo.com',
-  'mimocode-free': 'https://api.xiaomimimo.com',
   'edgeone-ai': 'https://edgeone.dev',
 }
 
@@ -193,14 +197,12 @@ const PROVIDER_DOC_GUIDE: Record<string, string> = {
   cloudflare: '请先在 Cloudflare Dashboard 创建包含 Workers AI 权限的 API Token，并获取 Account ID。',
 }
 
-function formatProviderType(provider: ProviderSummary): string {
-  const parts = [provider.type === 'custom' ? '自定义' : '内置']
-  if (provider.protocol) parts.push(provider.protocol)
-  return parts.join(' / ')
-}
-
 type ProviderStatus = 'ok' | 'requesting' | 'cooldown' | 'expired' | 'error' | 'disabled' | 'checking'
-type ProviderViewFilter = 'all' | 'custom' | 'builtin' | 'openai' | 'qwen' | 'cloudflare' | 'gemini' | 'other'
+// 渠道类型筛选：generic = 通用渠道（配置驱动兼容接口）；custom = 自定义渠道（贴 spec 源码，
+// 底层 builtin_type='code'）；builtin = 其余内置模板渠道。
+type ProviderTypeFilter = 'all' | 'generic' | 'custom' | 'builtin'
+type ProviderProtocolFilter = 'all' | 'openai' | 'anthropic' | 'responses' | 'gemini' | 'cloudflare' | 'other'
+const KNOWN_PROTOCOL_FILTERS = ['openai', 'anthropic', 'responses', 'gemini', 'cloudflare']
 type ProviderSortKey = 'updated' | 'id' | 'name' | 'accounts' | 'models'
 
 const PROVIDER_SORT_OPTIONS: { value: ProviderSortKey; label: string }[] = [
@@ -210,7 +212,7 @@ const PROVIDER_SORT_OPTIONS: { value: ProviderSortKey; label: string }[] = [
   { value: 'accounts', label: '账号数' },
   { value: 'models', label: '模型数' },
 ]
-type ProviderTab = 'overview' | 'basic' | 'config' | 'models' | 'limits' | 'accounts' | 'stats' | 'test'
+type ProviderTab = 'overview' | 'basic' | 'code' | 'meta' | 'config' | 'models' | 'limits' | 'accounts' | 'stats' | 'test'
 
 
 function getProviderStatus(provider: ProviderSummary): ProviderStatus {
@@ -294,68 +296,43 @@ function stringifyJson(value: unknown): string {
   return JSON.stringify(value ?? {}, null, 2)
 }
 
-// 冻结规则简写：用于折叠态展示
-const FREEZE_MODE_LABEL: Record<string, string> = {
-  no_freeze: '不冻结',
-  fixed_duration: '冻结账号固定时长',
-  account_daily: '账号当日不可用',
-  account_model_daily: '账号对应模型当日不可用',
-  account_permanent: '账号永久冻结',
-  account_model_fixed: '账号对应模型固定时长冻结',
-  account_model_weekly: '账号对应模型本周内不可用',
-  account_model_monthly: '账号对应模型本月内不可用',
-  channel_fixed: '渠道固定时长冻结',
-  channel_model_fixed: '渠道对应模型固定时长冻结',
-}
+// ── 冻结规则：对象 × 周期 二维模型 ──
+// 常量/归一化/摘要文案与共享编辑器同源（FreezePolicyEditor.tsx），渠道弹窗与
+// 全局配置「默认冻结策略」Tab 共用同一套定义（import 见文件头部）。
 
-// 需要 freeze_seconds 的冻结方式
-const FREEZE_MODES_WITH_SECONDS = ['fixed_duration', 'account_model_fixed', 'channel_fixed', 'channel_model_fixed']
 
-// 运算符展示文案：折叠态简写用
-const FREEZE_OPERATOR_LABEL: Record<string, string> = {
-  in: '包括',
-  '==': '==',
-  '!=': '!=',
-  '<=': '≤',
-  '>=': '≥',
-  '<': '<',
-  '>': '>',
-  contains: '包含',
-}
-
-function freezeRuleSummary(rule: ProviderLimitFreezeRule): string {
-  const modeText = FREEZE_MODE_LABEL[rule.freeze_mode] || rule.freeze_mode
-  const durationText = FREEZE_MODES_WITH_SECONDS.includes(rule.freeze_mode)
-    ? `（${rule.freeze_seconds}秒）`
-    : ''
-  const condMap: Record<string, string> = { status_code: '状态码', headers: '响应头', exception: '异常', error_type: '错误类型', body: '响应体' }
-  const condText = condMap[rule.condition] || rule.condition
-  // 运算符 + 匹配值的简写：exists 显示"存在"，in 显示"包括 x,y"，其余显示"运算符+值"
-  const opValueText = rule.operator === 'exists'
-    ? '存在'
-    : rule.operator === 'in'
-      ? `包括${rule.value || ''}`
-      : `${FREEZE_OPERATOR_LABEL[rule.operator] || rule.operator}${rule.value || ''}`
-  const freezeText = `，${modeText}${durationText}`
-  if (rule.condition === 'status_code') {
-    return `${condText}${opValueText}${freezeText}`
-  }
-  if (rule.condition === 'headers') {
-    return `${condText}${rule.key ? `「${rule.key}」` : ''}${opValueText}${freezeText}`
-  }
-  if (rule.condition === 'body') {
-    return `${condText}${rule.key ? `「${rule.key}」` : ''}${opValueText}${freezeText}`
-  }
-  if (rule.condition === 'error_type') {
-    return `${condText}${opValueText}${freezeText}`
-  }
-  return `${condText}触发${freezeText}`
-}
-
-// 账号状态聚合：返回 {label, color}
+// 账号状态聚合：单一判据 = 后端 state 枚举（rate_limiter.AccountState 同源）。
+// 不再用 is_frozen 当永久判据——那是「冻结中(含临时)」，永久靠 state==='frozen' 区分。
 type AccountBadge = { label: string; color: string }
 function getAccountBadge(a: ProviderAccount): AccountBadge {
-  if (a.cooldown) return { label: '已冻结', color: 'var(--yellow)' }
+  switch (a.state) {
+    case 'disabled':
+      return { label: '已禁用', color: 'var(--text2)' }
+    case 'frozen':
+      return { label: '永久冻结', color: 'var(--red)' }
+    case 'cooling': {
+      const remaining = (a.cooldown_remaining ?? 0) > 0 ? `冷却中·${Math.ceil(a.cooldown_remaining)}秒` : '冷却中'
+      return { label: remaining, color: 'var(--yellow)' }
+    }
+    case 'model_frozen': {
+      // 账号级未冻，但部分模型在冻；具体哪些模型见明细区 freeze_items。
+      const count = (a.freeze_items ?? []).filter((it) => it.scope === 'account_model').length
+      return { label: count > 0 ? `部分模型冻结·${count}个` : '部分模型冻结', color: 'var(--yellow)' }
+    }
+    case 'auth_failed':
+      if (a.auth_error?.includes('等待自动刷新')) return { label: '已过期', color: 'var(--yellow)' }
+      if (a.auth_error?.includes('需人工')) return { label: '需重新登录', color: 'var(--red)' }
+      return { label: '未认证', color: 'var(--red)' }
+    case 'checking':
+      return { label: '待检查', color: 'var(--text2)' }
+    case 'available':
+      return { label: '已认证', color: 'var(--green)' }
+    default:
+      break
+  }
+  // state 缺省（旧后端未返回）时的兼容回退：沿用原布尔级联。
+  if (a.is_frozen) return { label: '冻结中', color: 'var(--yellow)' }
+  if (a.cooldown) return { label: '冷却中', color: 'var(--yellow)' }
   if (a.switch === false) return { label: '已禁用', color: 'var(--text2)' }
   if (a.auth === true) return { label: '已认证', color: 'var(--green)' }
   if (a.auth === false) {
@@ -366,35 +343,37 @@ function getAccountBadge(a: ProviderAccount): AccountBadge {
   return { label: '待检查', color: 'var(--text2)' }
 }
 
-// 冻结原因展示：按冻结范围区分账号级 / 单模型 / 多模型。
-// - 账号级冻结：直接显示账号冻结原因。
-// - 单个模型冻结：显示该模型的冻结原因。
-// - 多个模型冻结：列出每个被冻结的模型及其各自原因。
-// 混合（账号 + 模型）时两段都展示。
+// 冻结展示只消费结构化 freeze_items；旧字段仅作为旧服务端兼容回退。
+function formatFreezeRemaining(item: { remaining?: number | null; permanent?: boolean }): string {
+  if (item.permanent || item.remaining == null) return '永久'
+  if (item.remaining <= 0) return '已到期'
+  return `${Math.ceil(item.remaining)}秒`
+}
+
 function buildFreezeDisplay(a: ProviderAccount): { cell: string; title: string } {
-  const accountReason = safeString(a.cooldown_reason).trim()
-  const models = (a.model_cooldowns || []).filter((m) => safeString(m.model).trim())
-
-  const accountSegment = accountReason ? `账号冻结：${accountReason}` : ''
-
-  let modelCell = ''
-  const modelTitleLines: string[] = []
-  if (models.length === 1) {
-    const m = models[0]
-    const reason = safeString(m.reason).trim()
-    modelCell = reason || `模型冻结：${safeString(m.model)}`
-    modelTitleLines.push(`${safeString(m.model)}：${reason || '（无原因）'}`)
-  } else if (models.length > 1) {
-    for (const m of models) {
-      modelTitleLines.push(`${safeString(m.model)}：${safeString(m.reason).trim() || '（无原因）'}`)
-    }
-    modelCell = `${models.length} 个模型冻结：${safeString(models[0].model)} 等`
+  const structured = (a.freeze_items || []).filter((item) => item && (item.scope === 'account' || item.scope === 'account_model'))
+  if (structured.length > 0) {
+    const lines = structured.map((item) => {
+      const objectText = item.scope === 'account_model'
+        ? `账号模型${item.model ? `：${safeString(item.model)}` : ''}`
+        : '账号'
+      const reason = safeString(item.reason).trim() || '无原因'
+      return `${objectText}（${reason}）（${formatFreezeRemaining(item)}）`
+    })
+    return { cell: lines.join('\n'), title: lines.join('\n') }
   }
 
-  const segments = [accountSegment, modelCell].filter(Boolean)
-  if (segments.length === 0) return { cell: '', title: '' }
-  const titleParts = [accountSegment, ...modelTitleLines].filter(Boolean)
-  return { cell: segments.join('；'), title: titleParts.join('\n') }
+  const accountReason = safeString(a.cooldown_reason).trim()
+  const models = (a.model_cooldowns || []).filter((m) => safeString(m.model).trim())
+  const legacyLines: string[] = []
+  if (a.is_frozen || a.cooldown) {
+    const remaining = a.state === 'frozen' ? '永久' : formatFreezeRemaining({ remaining: a.cooldown_remaining })
+    legacyLines.push(`账号（${accountReason || '无原因'}）（${remaining}）`)
+  }
+  for (const model of models) {
+    legacyLines.push(`账号模型：${safeString(model.model)}（${safeString(model.reason).trim() || '无原因'}）（${formatFreezeRemaining(model)}）`)
+  }
+  return { cell: legacyLines.join('\n'), title: legacyLines.join('\n') }
 }
 
 function shortenReason(reason: string, max = 14): string {
@@ -408,7 +387,6 @@ function buildModelRow(model?: ProviderModelEntry): ProviderModelEntry {
     upstream_model_id: safeString(model?.upstream_model_id || model?.id || model?.name),
     model_id: safeString(model?.model_id || model?.upstream_model_id || model?.id || model?.name),
     name: model?.name,
-    account_tpm: model?.account_tpm ?? model?.tpm_per_account ?? null,
     extra_config: parseJsonObject(stringifyJson(model?.extra_config ?? {}), {}),
   }
 }
@@ -420,9 +398,15 @@ function buildUpstreamModelRow(model: ProviderUpstreamModelItem | ProviderModelE
   const item = model as ProviderModelEntry & ProviderUpstreamModelItem
   const upstream = safeString(item.upstream_model_id || item.id || item.name || item.model_id).trim()
   const modelId = safeString(item.current_model_id || item.model_id || upstream).trim() || upstream
+  // raw_model_id：原始上游名（未切 "/"、未套规则）；缺省回退 modelId 再回退 upstream。
+  const rawModelId = safeString(item.raw_model_id).trim() || modelId
   return {
-    ...buildModelRow({ ...item, upstream_model_id: upstream, model_id: modelId }),
+    ...buildModelRow({ ...item, upstream_model_id: upstream, model_id: modelId, raw_model_id: rawModelId }),
     _selection_key: upstream,
+    raw_model_id: rawModelId,
+    // 规则命中标记与纯规则结果：开关开启时这行显示 regex_model_id（改名后）。
+    regex_model_id: safeString(item.regex_model_id).trim() || modelId,
+    is_regex: item.is_regex === true,
     tracked: item.tracked,
     current_model_id: item.current_model_id,
   }
@@ -443,7 +427,6 @@ function compactProviderModelRow(row: ProviderModelEntry): ProviderModelEntry {
   return {
     upstream_model_id: safeString(row.upstream_model_id).trim(),
     model_id: safeString(row.model_id).trim() || safeString(row.upstream_model_id).trim(),
-    account_tpm: row.account_tpm === null || row.account_tpm === undefined ? null : safeNumber(row.account_tpm),
     extra_config: parseJsonObject(stringifyJson(row.extra_config ?? {}), {}),
   }
 }
@@ -457,6 +440,10 @@ function defaultLimitPolicy(providerName: string): ProviderLimitPolicy {
     account_tpm: 0,
     model_tpm: 0,
     account_concurrent: 0,
+    account_rph: 0,
+    account_tph: 0,
+    account_rpd: 0,
+    account_tpd: 0,
     cooldown_policy: { '429': '60', error: '60' },
     freeze_policy: {
       enabled: true,
@@ -466,24 +453,27 @@ function defaultLimitPolicy(providerName: string): ProviderLimitPolicy {
           key: '',
           operator: '==',
           value: '403',
-          freeze_mode: 'account_daily',
-          freeze_seconds: 0,
+          freeze_object: 'account',
+          freeze_period: 'today',
+          freeze_value: 0,
         },
         {
           condition: 'exception',
           key: '',
           operator: '',
           value: '',
-          freeze_mode: 'fixed_duration',
-          freeze_seconds: 60,
+          freeze_object: 'account',
+          freeze_period: 'seconds',
+          freeze_value: 60,
         },
         {
           condition: 'status_code',
           key: '',
           operator: '==',
           value: '429',
-          freeze_mode: 'fixed_duration',
-          freeze_seconds: 60,
+          freeze_object: 'account',
+          freeze_period: 'seconds',
+          freeze_value: 60,
         },
       ],
     },
@@ -561,30 +551,6 @@ const iconActionDangerStyle: React.CSSProperties = {
   color: 'var(--red)',
 }
 
-const proxySelectStyle: React.CSSProperties = {
-  appearance: 'none',
-  WebkitAppearance: 'none',
-  MozAppearance: 'none',
-  display: 'inline-flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  height: '28px',
-  padding: '0 26px 0 12px',
-  fontSize: '12px',
-  fontWeight: '500',
-  textAlign: 'center',
-  textAlignLast: 'center',
-  border: '1px solid var(--border)',
-  borderRadius: '9px',
-  background: "var(--bg2) url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>\") no-repeat right 8px center",
-  backgroundSize: '12px 12px',
-  color: 'var(--text)',
-  cursor: 'pointer',
-  outline: 'none',
-  transition: 'border-color 0.12s, box-shadow 0.12s',
-  boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
-}
-
 const inputStyle: React.CSSProperties = {
   width: '100%',
   padding: '9px 13px',
@@ -611,12 +577,54 @@ const selectStyle: React.CSSProperties = {
   cursor: 'pointer',
 }
 
+// 定时检测表单内原生 input/number 统一高度，对齐 shadcn Button（h-9 = 36px）触发的 ComboSelect。
+const stInputStyle: React.CSSProperties = {
+  ...inputStyle,
+  height: 36,
+  padding: '0 12px',
+}
+
 const labelStyle: React.CSSProperties = {
   display: 'block',
   marginBottom: '6px',
   fontSize: '14px',
   fontWeight: '600',
   color: 'var(--text2)',
+}
+
+const stFormGridStyle: React.CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+  gap: '12px',
+  alignItems: 'end',
+}
+
+const stFormFieldStyle: React.CSSProperties = {
+  minWidth: 0,
+}
+
+const stLabelStyle: React.CSSProperties = {
+  ...labelStyle,
+  height: 18,
+  display: 'flex',
+  alignItems: 'center',
+  gap: 4,
+  whiteSpace: 'nowrap',
+}
+
+// 定时检测表单项的「?」帮助标记：圆圈 + 原生 title 提示，与检测结果范围既有样式一致。
+const stHelpMarkStyle: React.CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  width: 14,
+  height: 14,
+  borderRadius: '50%',
+  border: '1px solid var(--border)',
+  fontSize: '10px',
+  color: 'var(--text2)',
+  cursor: 'help',
+  lineHeight: 1,
 }
 
 const tagBase: React.CSSProperties = {
@@ -814,6 +822,25 @@ function ModelEditorModal({
 
   const update = (patch: Partial<ProviderModelEntry>) => setDraft((prev) => ({ ...prev, ...patch }))
 
+  // extra_config 读写助手：所有新增字段仍存进 extra_config，类型化访问避免重复 cast。
+  const extraCfg = (draft.extra_config as Record<string, unknown> | undefined) ?? {}
+  const patchExtra = (patch: Record<string, unknown>) => update({ extra_config: { ...extraCfg, ...patch } })
+
+  // 思考默认值形态：reasoning_effort（openai 出站，字符串）与 thinking（anthropic 出站，dict）
+  // 二选一互斥。thinking 取值：'enabled'|'disabled'|null（未配）。
+  const thinkingVal = extraCfg.thinking
+  const thinkingMode: '' | 'reasoning' | 'thinking-enabled' | 'thinking-disabled' =
+    extraCfg.reasoning_effort != null && extraCfg.reasoning_effort !== ''
+      ? 'reasoning'
+      : thinkingVal && typeof thinkingVal === 'object' && (thinkingVal as { type?: string }).type === 'enabled'
+        ? 'thinking-enabled'
+        : thinkingVal && typeof thinkingVal === 'object' && (thinkingVal as { type?: string }).type === 'disabled'
+          ? 'thinking-disabled'
+          : ''
+  const thinkingBudget = thinkingVal && typeof thinkingVal === 'object'
+    ? safeNumber((thinkingVal as { budget_tokens?: number }).budget_tokens)
+    : 0
+
   if (!open) return null
 
   const disabled = !safeString(draft.upstream_model_id).trim()
@@ -832,34 +859,141 @@ function ModelEditorModal({
             <input value={safeString(draft.model_id)} onChange={(e) => update({ model_id: e.target.value })} placeholder="留空与上游相同" style={inputStyle} />
           </div>
         </div>
+        {/* 出站默认值：max_tokens（客户端未传时用渠道值，客户端传了用客户端的）。
+            只作为默认值，无其它作用。reasoning_effort / thinking 见下方二选一区。 */}
         <div style={grid2Style}>
           <div>
-            <label style={labelStyle}>每账号 TPM（可选）</label>
-            <input type="number" value={safeString(draft.account_tpm)} onChange={(e) => update({ account_tpm: e.target.value === '' ? null : Number(e.target.value) })} placeholder="不设置" style={inputStyle} />
+            <label style={labelStyle}>max_tokens（输出上限默认值）</label>
+            <input
+              type="number"
+              value={safeString(extraCfg.max_tokens ?? '')}
+              onChange={(e) => {
+                const v = e.target.value.trim()
+                patchExtra({ max_tokens: v === '' ? null : Number(v) })
+              }}
+              placeholder="不设置"
+              style={inputStyle}
+            />
+          </div>
+          <div>
+            <label style={labelStyle}>max_context_tokens（输入上限）</label>
+            <input
+              type="number"
+              value={safeString(extraCfg.max_context_tokens ?? '')}
+              onChange={(e) => {
+                const v = e.target.value.trim()
+                patchExtra({ max_context_tokens: v === '' ? null : Number(v) })
+              }}
+              placeholder="选路时按此过滤"
+              style={inputStyle}
+            />
           </div>
         </div>
+        <span style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.5, display: 'block' }}>
+          max_tokens / reasoning_effort / thinking 作为发给上游的默认值，客户端未传时生效；max_context_tokens 用于选路：预估输入超过此值的渠道模型不进候选。
+        </span>
+
+        {/* 思考默认值：reasoning_effort（openai 出站）与 thinking（anthropic 出站）二选一，互斥。 */}
         <div>
-          <label style={labelStyle}>扩展配置（JSON，可选）</label>
-          <textarea value={stringifyJson(draft.extra_config ?? {})} onChange={(e) => update({ extra_config: parseJsonObject(e.target.value, {}) })} rows={4} style={{ ...textareaStyle, minHeight: 80 }} />
-          <span style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.5, marginTop: 4, display: 'block' }}>设置的字段会强制覆盖出站请求对应字段，如 max_tokens、reasoning_effort、thinking 等。</span>
+          <label style={labelStyle}>思考模式默认值（reasoning_effort / thinking 二选一）</label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
+              <input
+                type="radio"
+                name="thinking-mode"
+                checked={thinkingMode === ''}
+                onChange={() => patchExtra({ reasoning_effort: null, thinking: null })}
+              />
+              不设置
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
+              <input
+                type="radio"
+                name="thinking-mode"
+                checked={thinkingMode === 'reasoning'}
+                onChange={() => patchExtra({
+                  reasoning_effort: String(extraCfg.reasoning_effort ?? 'medium') || 'medium',
+                  thinking: null,
+                })}
+              />
+              reasoning_effort（openai）
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
+              <input
+                type="radio"
+                name="thinking-mode"
+                checked={thinkingMode === 'thinking-enabled' || thinkingMode === 'thinking-disabled'}
+                onChange={() => patchExtra({
+                  thinking: { type: 'enabled', budget_tokens: thinkingBudget || 1024 },
+                  reasoning_effort: null,
+                })}
+              />
+              thinking（anthropic）
+            </label>
+          </div>
+          {thinkingMode === 'reasoning' && (
+            <div style={{ marginTop: 8 }}>
+              <ComboSearchSelect
+                value={safeString(extraCfg.reasoning_effort ?? 'medium')}
+                onChange={(v) => patchExtra({ reasoning_effort: v || null })}
+                options={REASONING_EFFORT_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                contentZIndex={1101}
+              />
+            </div>
+          )}
+          {(thinkingMode === 'thinking-enabled' || thinkingMode === 'thinking-disabled') && (
+            <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
+                <input
+                  type="radio"
+                  name="thinking-type"
+                  checked={thinkingMode === 'thinking-enabled'}
+                  onChange={() => patchExtra({ thinking: { type: 'enabled', budget_tokens: thinkingBudget || 1024 } })}
+                />
+                enabled
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
+                <input
+                  type="radio"
+                  name="thinking-type"
+                  checked={thinkingMode === 'thinking-disabled'}
+                  onChange={() => patchExtra({ thinking: { type: 'disabled' } })}
+                />
+                disabled
+              </label>
+              {thinkingMode === 'thinking-enabled' && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  budget_tokens
+                  <input
+                    type="number"
+                    value={thinkingBudget || ''}
+                    onChange={(e) => {
+                      const v = e.target.value.trim()
+                      patchExtra({ thinking: { type: 'enabled', budget_tokens: v === '' ? 0 : Number(v) } })
+                    }}
+                    style={{ ...inputStyle, width: 100 }}
+                    placeholder="1024"
+                  />
+                </label>
+              )}
+            </div>
+          )}
         </div>
+
         <div>
           <label style={labelStyle}>客户端模拟（可选，覆盖渠道配置）</label>
-          <select
-            value={safeString((draft.extra_config as Record<string, unknown> | undefined)?.client_preset ?? 'none')}
-            onChange={(e) => update({ extra_config: { ...((draft.extra_config as Record<string, unknown> | undefined) ?? {}), client_preset: e.target.value } })}
-            style={inputStyle}
-          >
-            {CLIENT_PRESET_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>{o.label}</option>
-            ))}
-          </select>
+          <ComboSearchSelect
+            value={safeString(extraCfg.client_preset ?? 'none')}
+            onChange={(v) => patchExtra({ client_preset: v ?? 'none' })}
+            options={CLIENT_PRESET_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            contentZIndex={1101}
+          />
         </div>
         <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 12px', border: '1px solid var(--border)', borderRadius: 10, background: 'var(--panel2)' }}>
           <input
             type="checkbox"
-            checked={Boolean((draft.extra_config as Record<string, unknown> | undefined)?.enable_1m_context)}
-            onChange={(e) => update({ extra_config: { ...((draft.extra_config as Record<string, unknown> | undefined) ?? {}), enable_1m_context: e.target.checked } })}
+            checked={Boolean(extraCfg.enable_1m_context)}
+            onChange={(e) => patchExtra({ enable_1m_context: e.target.checked })}
             style={{ marginTop: 2 }}
           />
           <span style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -898,7 +1032,7 @@ function ProviderModelTable({
   const colSpan = selectable ? 4 : 3
 
   return (
-    <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)' }}>
+    <div style={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg2)' }}>
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
         <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0, zIndex: 1 }}>
           <tr>
@@ -922,7 +1056,7 @@ function ProviderModelTable({
                 )}
                 <td style={{ padding: '6px 8px', fontSize: '13px', color: 'var(--text)', fontFamily: 'var(--fontM)' }}>{safeString(row.upstream_model_id) || '—'}</td>
                 <td style={{ padding: '6px 8px', fontSize: '13px', color: safeString(row.model_id) === safeString(row.upstream_model_id) ? 'var(--text2)' : 'var(--text)', fontFamily: 'var(--fontM)' }}>
-                  {safeString(row.model_id) || safeString(row.upstream_model_id) || '—'}
+                  {safeString(row._display_model_id) || safeString(row.model_id) || safeString(row.upstream_model_id) || '—'}
                 </td>
                 <td style={{ padding: '4px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                   <button onClick={() => void onEditRow?.(row, index)} style={{ ...btnPrimary, padding: '4px 10px', marginRight: '4px' }}>编辑</button>
@@ -943,19 +1077,25 @@ function ProviderModelTable({
 function Modal({
   open,
   title,
+  titleIcon,
   titleExtra,
   onClose,
   children,
   footer,
   maxWidth = 640,
+  fixedHeight,
+  contentOverflow,
 }: {
   open: boolean
   title: string
+  titleIcon?: React.ReactNode
   titleExtra?: React.ReactNode
   onClose: () => void
   children: React.ReactNode
   footer?: React.ReactNode
   maxWidth?: number
+  fixedHeight?: string | number
+  contentOverflow?: React.CSSProperties['overflowY']
 }) {
   if (!open) return null
 
@@ -980,6 +1120,7 @@ function Modal({
           width: `${maxWidth}px`,
           maxWidth: '100%',
           maxHeight: '88vh',
+          height: fixedHeight,
           overflowY: footer ? 'hidden' : 'auto',
           background: 'var(--surface)',
           border: '1px solid var(--border)',
@@ -1005,6 +1146,7 @@ function Modal({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+            {titleIcon}
             <h2 style={{ margin: 0, fontSize: '17px', fontWeight: 750, color: 'var(--textH)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {title}
             </h2>
@@ -1032,7 +1174,7 @@ function Modal({
         <div
           style={{
             padding: '24px',
-            overflowY: footer ? 'auto' : undefined,
+            overflowY: contentOverflow ?? (footer ? 'auto' : undefined),
             flex: footer ? '1 1 auto' : undefined,
             minHeight: 0,
           }}
@@ -1203,7 +1345,12 @@ function SectionBlock({
   )
 }
 
-// 已经被账号编辑表单显式处理的字段。老页面 (static/admin.html:5152) 也定义过同样的集合。
+// 代码渠道「使用说明」与「使用样例」已内嵌成源码区的子 Tab（CodeChannelEditorTabs.tsx），
+// 正文与样例源码由后端从仓库文件读取（docs/providers/code-channel.md + samples/*.py）。
+
+// 账号编辑表单显式处理、或需静默丢弃的遗留键（不进“额外字段”可编辑区、不回写）。
+// rpd_limit / rpd_per_account：每日请求上限已收敛到渠道级策略表 account_rpd，
+// 账号不再单独覆盖；保留在此集合防止历史残留键回显成额外字段被误改回写。
 const ACCOUNT_HANDLED_KEYS = new Set([
   'switch',
   'username',
@@ -1257,6 +1404,9 @@ const ACCOUNT_RUNTIME_KEYS = new Set([
   'cooldown_until',
   'cooldown_scope',
   'model_cooldowns',
+  'state',
+  'is_frozen',
+  'freeze_items',
   'has_access_token',
   'has_cookies',
   'token_expires_at',
@@ -1347,31 +1497,6 @@ function accountAuthMaterialBadges(account: ProviderAccount): string[] {
   return items
 }
 
-function BuiltinTypeTag({ builtinType }: { builtinType?: string | null }) {
-  if (!builtinType) {
-    return (
-      <span style={{ ...tagBase, fontSize: '11px', borderColor: 'var(--text2)', color: 'var(--text2)' }}>
-        自定义
-      </span>
-    )
-  }
-  const color = BUILTIN_COLORS[builtinType] || 'var(--text2)'
-  const label = BUILTIN_TYPE_OPTIONS.find((o) => o.value === builtinType)?.label || builtinType
-  return (
-    <span
-      style={{
-        ...tagBase,
-        fontSize: '11px',
-        borderColor: color,
-        background: `${color}22`,
-        color,
-      }}
-    >
-      {label}
-    </span>
-  )
-}
-
 function AccountsTab({
   providerId,
   builtinType,
@@ -1390,6 +1515,7 @@ function AccountsTab({
   const [editingUsername, setEditingUsername] = useState<string | null>(null)
   const [form, setForm] = useState<ProviderAccountPayload>({ username: '', switch: true, proxy: '' })
   const [extraFields, setExtraFields] = useState<Record<string, unknown>>({})
+  const [metadataFields, setMetadataFields] = useState<Record<string, unknown>>({})
   const [accountSchema, setAccountSchema] = useState<ProviderAccountSchema | null>(null)
   const [authStarting, setAuthStarting] = useState(false)
   const [authStartInfo, setAuthStartInfo] = useState<string | null>(null)
@@ -1494,6 +1620,7 @@ function AccountsTab({
   const resetForm = () => {
     setForm({ username: '', switch: true, proxy: '' })
     setExtraFields({})
+    setMetadataFields({})
     setAuthStartInfo(null)
   }
 
@@ -1541,13 +1668,10 @@ function AccountsTab({
       access_token_expires_at: typeof raw._access_token_expires_at === 'number'
         ? raw._access_token_expires_at
         : (typeof raw.expires_at === 'number' ? raw.expires_at : (typeof raw.token_expires_at === 'number' ? raw.token_expires_at : undefined)),
-      // 账号级 RPD 覆盖：优先读账号自身存的 rpd_limit / rpd_per_account；
-      // 缺省则为 0（= 继承渠道级默认，见 rate_limiter 的 acc.get 兜底链）。
-      rpd_limit: typeof raw.rpd_limit === 'number'
-        ? raw.rpd_limit
-        : (typeof raw.rpd_per_account === 'number' ? raw.rpd_per_account : 0),
     })
     setExtraFields(Object.fromEntries(getExtraAccountFields(raw, accountSchema)))
+    const rawMetadata = raw.metadata
+    setMetadataFields(rawMetadata && typeof rawMetadata === 'object' && !Array.isArray(rawMetadata) ? { ...(rawMetadata as Record<string, unknown>) } : {})
   }
 
   // 复制账号：沿用 startEdit 的预填逻辑，但 editingUsername 置空（保存走新增），
@@ -1853,15 +1977,18 @@ function AccountsTab({
         setOpt('refresh_token')
         setOpt('access_token')
       }
-      // 账号级 RPD 覆盖：非 0 才写入，0 = 继承渠道级默认。
-      const rpdValue = Number(form.rpd_limit ?? 0)
-      if (Number.isFinite(rpdValue) && rpdValue > 0) {
-        payload.rpd_limit = rpdValue
-      }
       // 额外字段回写
       Object.entries(extraFields).forEach(([k, v]) => {
         payload[k] = v
       })
+      // metadata 单独回写（不走 extraFields 路径）：整快照提交，后端 apply diff 热更新到运行态。
+      // 空键名丢弃（新增占位未命名的行）；键名 trim 后作为最终键。
+      const metadataPayload: Record<string, unknown> = {}
+      Object.entries(metadataFields).forEach(([k, v]) => {
+        const key = k.trim()
+        if (key) metadataPayload[key] = v
+      })
+      payload.metadata = metadataPayload
 
       if (editingUsername) {
         await updateProviderAccount(providerId, editingUsername, payload)
@@ -1877,11 +2004,6 @@ function AccountsTab({
     }
   }
 
-  const proxyOptions = proxies.map((p) => (
-    <option key={p.id} value={p.id}>
-      {(p.name || p.url) + (p.mode === 'url_prefix' ? '（前缀转发）' : p.mode === 'direct' ? '（直连）' : '')}
-    </option>
-  ))
   // 账号列表的“代理”列展示代理名称而非具体 IP/URL：优先按 proxy_id 命中代理池条目，
   // 命中不到再按 proxy_url 反查，最后兜底回退到原始文本（历史直填 URL 的账号）。
   const proxyNameById = new Map(proxies.map((p) => [safeString(p.id), safeString(p.name || p.url)]))
@@ -1903,6 +2025,10 @@ function AccountsTab({
   const schemaSections = Array.from(new Set(schemaFields.map((field) => safeString(field.section || '渠道字段'))))
   const canStartAuth = accountSchema?.auth_start?.enabled === true
   const canRefreshAuth = canStartAuth || (accountSchema?.add_methods ?? []).some((m) => ['device_code', 'oauth_callback', 'callback'].includes(m))
+  // 授权 UI 是否走「设备码/回调」形态：内置 device_auth 渠道，或 schema 驱动的代码渠道声明了
+  // auth_start.enabled（spec 类声明了 begin_device_flow / build_auth_start）。code 渠道没声明
+  // auth_start 时退化成用户名/密码手填（与 password_login 同形）。
+  const isDeviceAuthActive = authMode === 'device_auth' || (authMode === 'schema' && canStartAuth)
 
   const renderSchemaField = (field: AccountSchemaField) => {
     const value = schemaFieldValue(field, form)
@@ -1915,10 +2041,14 @@ function AccountsTab({
     let control
     if (field.type === 'select' && Array.isArray(field.options)) {
       control = (
-        <select value={value} onChange={(e) => setValue(e.target.value)} disabled={!!field.readonly} style={selectStyle}>
-          <option value="">未设置</option>
-          {field.options.map((option) => <option key={String(option.value)} value={String(option.value)}>{option.label}</option>)}
-        </select>
+        <ComboSearchSelect
+          value={safeString(value)}
+          onChange={(v) => setValue(v ?? '')}
+          disabled={!!field.readonly}
+          options={field.options.map((option) => ({ value: String(option.value), label: option.label }))}
+          placeholder="未设置"
+          contentZIndex={1101}
+        />
       )
     } else if (field.type === 'checkbox') {
       control = <input type="checkbox" checked={Boolean(form[field.key])} onChange={(e) => setValue(e.target.checked)} disabled={!!field.readonly} />
@@ -2091,8 +2221,8 @@ function AccountsTab({
                 </div>
               )}
 
-              {/* 跳转登录渠道：授权入口 */}
-              {authMode === 'device_auth' && (
+              {/* 跳转登录渠道：授权入口。schema 驱动的代码渠道声明 auth_start 后同样出现 */}
+              {isDeviceAuthActive && (
                 <div style={{ padding: '12px 14px', border: `1px solid ${authError ? 'var(--red)' : 'var(--border)'}`, borderRadius: 'var(--radius)', background: authError ? 'rgba(251,113,133,0.08)' : 'var(--bg3)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
                     <div>
@@ -2116,8 +2246,8 @@ function AccountsTab({
                 </div>
               )}
 
-              {/* 用户名密码渠道：打开网站按钮 */}
-              {authMode === 'password_login' && websiteUrl && (
+              {/* 用户名密码渠道：打开网站按钮。schema 驱动且未声明授权入口的代码渠道同样适用 */}
+              {(authMode === 'password_login' || (authMode === 'schema' && !canStartAuth)) && websiteUrl && (
                 <div style={{ padding: '12px 14px', border: '1px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--bg3)', display: 'flex', gap: '8px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
                   <div>
                     <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text)' }}>获取登录凭据</div>
@@ -2133,7 +2263,7 @@ function AccountsTab({
                 <div style={grid2Style}>
                   <div>
                     <label style={labelStyle}>用户名 / Key 名称 *</label>
-                    <input value={safeString(form.username)} onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))} style={inputStyle} disabled={!!editingUsername || (authMode === 'device_auth' && authPolling)} placeholder={authMode === 'device_auth' ? '授权完成后自动回填' : '如 key-1'} />
+                    <input value={safeString(form.username)} onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))} style={inputStyle} disabled={!!editingUsername || (authMode === 'device_auth' && authPolling)} placeholder={isDeviceAuthActive ? '授权完成后自动回填' : '如 key-1'} />
                   </div>
                   {authMode !== 'device_auth' && (
                     <div>
@@ -2151,14 +2281,18 @@ function AccountsTab({
                   )}
                   <div style={{ gridColumn: '1 / -1' }}>
                     <label style={labelStyle}>代理（可选）</label>
-                    <select
+                    <ComboSearchSelect
                       value={form.proxy === null ? '' : safeString(form.proxy)}
-                      onChange={(e) => setForm((prev) => ({ ...prev, proxy: e.target.value || null }))}
-                      style={selectStyle}
-                    >
-                      <option value="">不使用代理</option>
-                      {proxyOptions}
-                    </select>
+                      onChange={(v) => setForm((prev) => ({ ...prev, proxy: v || null }))}
+                      options={proxies.map((p) => ({
+                        value: safeString(p.id),
+                        label: (safeString(p.name || p.url)) + (p.mode === 'url_prefix' ? '（前缀转发）' : p.mode === 'direct' ? '（直连）' : ''),
+                      }))}
+                      placeholder="不使用代理"
+                      contentZIndex={1101}
+                      listHeight="380px"
+                      contentWidth="min(420px, 80vw)"
+                    />
                     <div style={{ fontSize: '12px', color: 'var(--text2)', marginTop: '4px' }}>仅可从代理池选择；如需新增代理请先到代理池维护。</div>
                   </div>
                 </div>
@@ -2178,24 +2312,6 @@ function AccountsTab({
                   </div>
                 </div>
               )}
-
-              {/* 账号级限额覆盖：RPD 是账号可覆盖渠道级默认的每日请求上限。
-                  0 = 继承渠道级（见 rate_limiter 兜底链），非 0 = 本账号单独覆盖。 */}
-              <div>
-                <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)', marginBottom: '8px' }}>账号级限额（覆盖渠道默认）</div>
-                <div style={grid2Style}>
-                  <div>
-                    <label style={labelStyle}>每日请求上限 RPD（次/天，0=继承渠道）</label>
-                    <input
-                      type="number"
-                      value={safeString(form.rpd_limit ?? 0)}
-                      onChange={(e) => setForm((prev) => ({ ...prev, rpd_limit: e.target.value === '' ? 0 : Number(e.target.value) }))}
-                      style={inputStyle}
-                      placeholder="0"
-                    />
-                  </div>
-                </div>
-              </div>
 
               {/* 备注 */}
               <div>
@@ -2242,6 +2358,90 @@ function AccountsTab({
                   </div>
                 </div>
               )}
+
+              {/* 账号元数据（metadata）：用户自定义键值对。热更新生效（保存后无需重启），
+                  可在协议行 Header 模板里用 {{account.metadata.<键名>}} 取值。 */}
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text2)' }}>账号元数据（metadata）</div>
+                  <button
+                    onClick={() => {
+                      // 新增空键占位：用 meta_N 避免与已有键冲突，用户改名即生效。
+                      let i = 1
+                      let key = 'key1'
+                      while (Object.prototype.hasOwnProperty.call(metadataFields, key)) {
+                        i += 1
+                        key = `key${i}`
+                      }
+                      setMetadataFields((prev) => ({ ...prev, [key]: '' }))
+                    }}
+                    style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}
+                  >
+                    <Plus style={btnIcon} />添加字段
+                  </button>
+                </div>
+                <div style={{ fontSize: '12px', color: 'var(--text3)', marginBottom: '8px' }}>
+                  自定义键值对，保存后热更新到运行态。Header 模板可用 <code>{'{{account.metadata.键名}}'}</code> 取值；
+                  另可用 <code>{'{{account.username}}'}</code>、<code>{'{{account.provider}}'}</code>。请勿在此存放密钥。
+                </div>
+                {Object.keys(metadataFields).length === 0 ? (
+                  <div style={{ fontSize: '12px', color: 'var(--text3)' }}>暂无元数据字段</div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {Object.entries(metadataFields).map(([k, v]) => {
+                      const sv = serializeExtraField(v)
+                      const isLong = sv.length > 80 || sv.includes('\n')
+                      return (
+                        <div key={k} style={{ display: 'flex', gap: '8px', alignItems: 'flex-start' }}>
+                          <input
+                            value={k}
+                            placeholder="键名"
+                            onChange={(e) => {
+                              const nextKey = e.target.value
+                              setMetadataFields((prev) => {
+                                // 保序重建：键改名不改变字段顺序，避免输入时条目跳位。
+                                const next: Record<string, unknown> = {}
+                                Object.entries(prev).forEach(([pk, pv]) => {
+                                  next[pk === k ? nextKey : pk] = pv
+                                })
+                                return next
+                              })
+                            }}
+                            style={{ ...inputStyle, flex: '0 0 34%' }}
+                          />
+                          {isLong ? (
+                            <textarea
+                              value={sv}
+                              placeholder="值"
+                              onChange={(e) => setMetadataFields((prev) => ({ ...prev, [k]: parseExtraField(prev[k], e.target.value) }))}
+                              style={{ ...textareaStyle, flex: 1 }}
+                              rows={3}
+                            />
+                          ) : (
+                            <input
+                              value={sv}
+                              placeholder="值"
+                              onChange={(e) => setMetadataFields((prev) => ({ ...prev, [k]: parseExtraField(prev[k], e.target.value) }))}
+                              style={{ ...inputStyle, flex: 1 }}
+                            />
+                          )}
+                          <button
+                            onClick={() => setMetadataFields((prev) => {
+                              const next = { ...prev }
+                              delete next[k]
+                              return next
+                            })}
+                            title="删除该字段"
+                            style={{ ...btnGhost, padding: '6px 8px' }}
+                          >
+                            <Trash2 style={btnIcon} />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <input id="account-switch" type="checkbox" checked={form.switch !== false} onChange={(e) => setForm((prev) => ({ ...prev, switch: e.target.checked }))} />
@@ -2328,10 +2528,10 @@ function AccountsTab({
                       </th>
                     )}
                     <th style={{ width: '14%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>用户名</th>
-                    <th style={{ width: '8%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>状态</th>
+                    <th style={{ width: '12%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>状态</th>
                     <th style={{ width: '17%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>限额</th>
                     <th style={{ width: '15%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>代理</th>
-                    <th style={{ width: '25%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>冻结原因</th>
+                    <th style={{ width: '21%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>冻结原因</th>
                     <th style={{ width: '6%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>开关</th>
                     <th style={{ width: '15%', padding: '8px 8px', textAlign: 'center', fontWeight: 600 }}>操作</th>
                   </tr>
@@ -2356,7 +2556,6 @@ function AccountsTab({
                       const materialBadges = accountAuthMaterialBadges(a)
                       const metaBadges = metadataBadges(a, accountSchema)
                       const proxyText = resolveProxyName(a)
-                      const proxyTitle = safeString(a.proxy_url || a.proxy)
                       const accountProxyId = safeString(a.proxy_id ?? a.proxy)
                       const proxyInPool = proxies.some((proxy) => proxy.id === accountProxyId)
                       return (
@@ -2397,25 +2596,23 @@ function AccountsTab({
                           </td>
                           <td style={{ padding: '8px 8px', fontSize: '13px', textAlign: 'center' }}>
                             <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', position: 'relative' }}>
-                              <select
+                              <ComboSearchSelect
                                 value={accountProxyId ? (proxyInPool ? accountProxyId : '__legacy__') : '__none__'}
-                                onChange={(event) => {
-                                  const next = event.target.value
+                                onChange={(v) => {
+                                  const next = v ?? '__none__'
                                   void changeRowProxy(a.username, next === '__none__' || next === '__legacy__' ? null : next)
                                 }}
                                 disabled={rowSaving}
-                                title={proxyTitle || proxyText || '修改代理'}
-                                aria-label={`修改账号 ${a.username} 的代理`}
-                                style={proxySelectStyle}
-                              >
-                                {!proxyInPool && accountProxyId ? (
-                                  <option value="__legacy__" disabled>{proxyText || '历史代理'}</option>
-                                ) : null}
-                                <option value="__none__">不使用代理</option>
-                                {proxies.map((proxy) => (
-                                  <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.url}</option>
-                                ))}
-                              </select>
+                                options={[
+                                  ...(!proxyInPool && accountProxyId ? [{ value: '__legacy__', label: proxyText || '历史代理' }] : []),
+                                  { value: '__none__', label: '不使用代理' },
+                                  ...proxies.map((proxy) => ({ value: safeString(proxy.id), label: safeString(proxy.name || proxy.url) })),
+                                ]}
+                                placeholder="不使用代理"
+                                contentZIndex={1101}
+                                listHeight="380px"
+                                contentWidth="min(420px, 80vw)"
+                              />
                             </div>
                           </td>
                           <td title={reasonTitle} style={{ padding: '8px 8px', color: reason === '—' ? 'var(--text2)' : 'var(--text)', fontSize: '13px', whiteSpace: 'pre-line', overflowWrap: 'anywhere', lineHeight: 1.45, textAlign: 'center' }}>{reason}</td>
@@ -2559,11 +2756,18 @@ function AccountsTab({
                   </div>
                   <div>
                     <label style={labelStyle}>目标代理</label>
-                    <select value={batchProxyValue} onChange={(event) => setBatchProxyValue(event.target.value)} style={{ ...proxySelectStyle, width: '100%', height: '36px', fontSize: '13px' }}>
-                      <option value="">请选择代理</option>
-                      <option value="__none__">不使用代理（清除代理）</option>
-                      {proxies.map((proxy) => <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.url}</option>)}
-                    </select>
+                    <ComboSearchSelect
+                      value={batchProxyValue}
+                      onChange={(v) => setBatchProxyValue(v ?? '')}
+                      options={[
+                        { value: '__none__', label: '不使用代理（清除代理）' },
+                        ...proxies.map((proxy) => ({ value: safeString(proxy.id), label: safeString(proxy.name || proxy.url) })),
+                      ]}
+                      placeholder="请选择代理"
+                      contentZIndex={1101}
+                      listHeight="380px"
+                      contentWidth="min(420px, 80vw)"
+                    />
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
                     <button onClick={() => setBatchProxyOpen(false)} disabled={saving} style={btnGhost}><X style={btnIcon} />取消</button>
@@ -2597,16 +2801,13 @@ function AccountsTab({
                     <label style={{display:'block', fontSize: '13px', fontWeight: 600, marginBottom: 6 }}>
                       批量代理（可选）
                     </label>
-                    <select
+                    <ComboSearchSelect
                       value={batchAddProxy}
-                      onChange={(e) => setBatchAddProxy(e.target.value)}
-                      style={{ ...selectStyle, width: '100%' }}
-                    >
-                      <option value="">不使用代理</option>
-                      {proxies.map((proxy) => (
-                        <option key={proxy.id} value={proxy.id}>{proxy.name || proxy.url}</option>
-                      ))}
-                    </select>
+                      onChange={(v) => setBatchAddProxy(v ?? '')}
+                      options={proxies.map((proxy) => ({ value: safeString(proxy.id), label: safeString(proxy.name || proxy.url) }))}
+                      placeholder="不使用代理"
+                      contentZIndex={1101}
+                    />
                   </div>
                   <textarea
                     value={batchAddText}
@@ -2877,21 +3078,22 @@ function AccountTestTab({ providerId, protocol: providerProtocol, active }: { pr
   const checkedList = rows.map((r) => r.model).filter((m) => selectedModels.has(m))
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', height: '100%' }}>
       <div style={{ fontSize: '12px', color: 'var(--text2)' }}>
         测试请求走统一入口真实调用上游并记入请求日志；不排除冻结/禁用/冷却账号，失败不冻结、不影响健康度，且不重试。
       </div>
 
-      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-        <div style={{ flex: 1, minWidth: 200 }}>
+      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        <div style={{ flex: '0 0 220px' }}>
           <label style={labelStyle}>测试账号</label>
-          <select value={username} onChange={(e) => setUsername(e.target.value)} style={selectStyle} disabled={accounts.length === 0}>
-            {accounts.length === 0 ? <option value="">该渠道暂无账号</option> : accounts.map((a) => (
-              <option key={a.username} value={a.username}>
-                {a.username}{a.switch === false ? '（已禁用）' : ''}{a.cooldown ? '（冷却中）' : ''}
-              </option>
-            ))}
-          </select>
+          <ComboSearchSelect
+            value={username}
+            onChange={(v) => setUsername(v ?? '')}
+            disabled={accounts.length === 0}
+            options={accounts.map((a) => ({ value: a.username, label: `${a.username}${a.switch === false ? '（已禁用）' : ''}${a.cooldown ? '（冷却中）' : ''}` }))}
+            placeholder="该渠道暂无账号"
+            contentZIndex={1101}
+          />
         </div>
         <div style={{ width: 160 }}>
           <label style={{ ...labelStyle, display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -2907,35 +3109,42 @@ function AccountTestTab({ providerId, protocol: providerProtocol, active }: { pr
               ?
             </span>
           </label>
-          <select value={testType} onChange={(e) => setTestType(e.target.value as AccountTestType)} style={selectStyle}>
-            {testTypeOptions.map((o) => (
-              <option key={o.key} value={o.key}>{o.label}</option>
-            ))}
-          </select>
+          <ComboSearchSelect
+            value={testType}
+            onChange={(v) => setTestType((v ?? '') as AccountTestType)}
+            options={testTypeOptions.map((o) => ({ value: o.key, label: o.label }))}
+            contentZIndex={1101}
+          />
         </div>
         <div style={{ width: 180 }}>
           <label style={labelStyle}>客户端类型</label>
-          <select
+          <ComboSearchSelect
             value={clientType}
-            onChange={(e) => setClientType(e.target.value as AccountTestClientType)}
-            style={selectStyle}
-            title="让测试请求带上该客户端的真实 headers/协议形态；伪装与否仍由渠道 client_preset 配置决定"
-          >
-            <option value="none">通用（不模拟客户端）</option>
-            <option value="claude-code">Claude Code</option>
-            <option value="codex-cli">Codex CLI</option>
-            <option value="codex-openai">Codex OpenAI</option>
-            <option value="opencode">OpenCode</option>
-            <option value="workbuddy">WorkBuddy (Tencent)</option>
-          </select>
+            onChange={(v) => setClientType((v ?? 'none') as AccountTestClientType)}
+            options={[
+              { value: 'none', label: '通用（不模拟客户端）' },
+              { value: 'claude-code', label: 'Claude Code' },
+              { value: 'codex-cli', label: 'Codex CLI' },
+              { value: 'codex-openai', label: 'Codex OpenAI' },
+              { value: 'opencode', label: 'OpenCode' },
+              { value: 'workbuddy', label: 'WorkBuddy (Tencent)' },
+            ]}
+            contentZIndex={1101}
+          />
         </div>
         <div style={{ width: 150 }}>
           <label style={labelStyle}>协议</label>
-          <select value={protocol} onChange={(e) => setProtocol(e.target.value)} style={selectStyle} title="选择测试请求的协议形态；实际请求路径始终使用渠道协议行中已配置的路径">
-            {protocolOptions.length > 0 ? protocolOptions.map((p) => (
-              <option key={p} value={p}>{p}</option>
-            )) : <option value="">默认</option>}
-          </select>
+          <ComboSearchSelect
+            value={protocol}
+            onChange={(v) => setProtocol(v ?? '')}
+            options={protocolOptions.length > 0 ? protocolOptions.map((p) => ({ value: p, label: p })) : [{ value: '', label: '默认' }]}
+            placeholder="默认"
+            contentZIndex={1101}
+          />
+        </div>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <button onClick={() => void runMany(checkedList)} disabled={running || rows.length === 0 || !username} style={{ ...btnPrimary, whiteSpace: 'nowrap' }}>{running ? '测试中...' : '测试勾选'}</button>
+          <button onClick={() => void runMany(rows.map((r) => r.model))} disabled={running || rows.length === 0 || !username} style={{ ...btnGhost, whiteSpace: 'nowrap' }}>批量测试</button>
         </div>
       </div>
 
@@ -2946,7 +3155,7 @@ function AccountTestTab({ providerId, protocol: providerProtocol, active }: { pr
         <div style={{ color: 'var(--red)', fontSize: '13px' }}>{loadModelsError}</div>
       ) : null}
 
-      <div style={{ maxHeight: '420px', overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
+      <div style={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
           <thead style={{ background: 'var(--bg3)', position: 'sticky', top: 0, zIndex: 1 }}>
             <tr>
@@ -3019,8 +3228,6 @@ function AccountTestTab({ providerId, protocol: providerProtocol, active }: { pr
           {running ? (
             <button onClick={stopRunning} style={btnDanger}>终止测试</button>
           ) : null}
-          <button onClick={() => void runMany(checkedList)} disabled={running || rows.length === 0 || !username} style={btnPrimary}>{running ? '测试中...' : '测试勾选'}</button>
-          <button onClick={() => void runMany(rows.map((r) => r.model))} disabled={running || rows.length === 0 || !username} style={btnGhost}>批量测试</button>
         </div>
       </div>
     </div>
@@ -3037,9 +3244,12 @@ const STATS_METRICS: Array<{ metric: MetricType; title: string }> = [
 // 与数据看板共用同一套时间预设（presetToRange），口径一致：
 // today = 今天 00:00 至此刻，其余为「往前 N 天」滚动窗口。
 const STATS_RANGE_OPTIONS: Array<{ key: TimePreset; label: string }> = [
+  { key: '1h', label: '近 1 小时' },
+  { key: '3h', label: '近 3 小时' },
   { key: 'today', label: '当日' },
   { key: '1d', label: '近 24 小时' },
   { key: '7d', label: '近 7 天' },
+  { key: '15d', label: '近 15 天' },
   { key: '30d', label: '近 30 天' },
 ]
 
@@ -3136,17 +3346,33 @@ function ProviderStatsTab({ providerName, active }: { providerName: string; acti
         <div style={{ color: 'var(--text2)', padding: '24px 0', fontSize: '14px' }}>正在加载...</div>
       ) : (
         <>
-          {summaryCards.length > 0 && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
-              {summaryCards.map((c) => (
-                <div key={c.label} style={{ ...panelStyle, padding: '8px 10px', borderLeft: `3px solid ${c.color}`, background: `color-mix(in srgb, ${c.color} 6%, var(--bg2))` }}>
-                  <div style={{ fontSize: '11px', color: 'var(--text2)' }}>{c.label}</div>
-                  <div style={{ fontSize: '15px', fontWeight: 600, color: c.color, marginTop: '2px', lineHeight: 1.2 }}>{c.value}</div>
-                  {c.hint && <div style={{ fontSize: '10px', color: 'var(--text2)', marginTop: '2px' }}>{c.hint}</div>}
+          <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'stretch' }}>
+            {summaryCards.length > 0 && (
+              <div style={{ flex: '1 1 480px', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
+                {summaryCards.map((c) => (
+                  <div key={c.label} style={{ ...panelStyle, padding: '10px 12px', borderLeft: `3px solid ${c.color}`, background: `color-mix(in srgb, ${c.color} 6%, var(--bg2))` }}>
+                    <div style={{ fontSize: '13px', color: 'var(--text2)' }}>{c.label}</div>
+                    <div style={{ fontSize: '20px', fontWeight: 700, color: c.color, marginTop: '4px', lineHeight: 1.15 }}>{c.value}</div>
+                    {c.hint && <div style={{ fontSize: '11px', color: 'var(--text2)', marginTop: '3px' }}>{c.hint}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {/* 账号使用占比：按 account_username 聚合，过滤空账号。渠道编辑弹框限定到当前渠道。
+                只画环形图，hover 切片显示账号名/数值/占比。 */}
+            {(stats?.rankings?.account_usage_top?.length || stats?.rankings?.account_requests_top?.length) ? (
+              <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                <div style={{ ...panelStyle, padding: '8px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--text2)', marginBottom: '2px' }}>账号用量占比</div>
+                  <AccountShareChart rows={stats?.rankings?.account_usage_top ?? []} metric="tokens" />
                 </div>
-              ))}
-            </div>
-          )}
+                <div style={{ ...panelStyle, padding: '8px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--text2)', marginBottom: '2px' }}>账号请求占比</div>
+                  <AccountShareChart rows={stats?.rankings?.account_requests_top ?? []} metric="requests" />
+                </div>
+              </div>
+            ) : null}
+          </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '16px' }}>
             {STATS_METRICS.map((m) => (
               <UsageChart
@@ -3162,6 +3388,85 @@ function ProviderStatsTab({ providerName, active }: { providerName: string; acti
           </div>
         </>
       )}
+    </div>
+  )
+}
+
+/** 账号占比环形图：recharts PieChart（donut）+ Cell 着色。只画图，不列排名。
+ *  hover 切片显示账号名/数值/占比。色板用 recharts 官方通用示例色，统一不花。 */
+const ACCOUNT_SHARE_PALETTE = [
+  '#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#A28CFE',
+  '#FF6B91', '#36CFC9', '#FFA940', '#597EF7', '#73D13D',
+]
+function accountShareColor(name: string, index: number): string {
+  // 同名账号稳定取色；超出调色板循环。
+  let hash = 0
+  for (let i = 0; i < name.length; i++) hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0
+  return ACCOUNT_SHARE_PALETTE[Math.abs(hash) % ACCOUNT_SHARE_PALETTE.length] ?? ACCOUNT_SHARE_PALETTE[index % ACCOUNT_SHARE_PALETTE.length]
+}
+function AccountShareChart({ rows, metric }: {
+  rows: Array<{ name?: string; tokens?: number; requests?: number; token_share?: number; request_share?: number; success_requests?: number }>
+  metric: 'tokens' | 'requests'
+}) {
+  const slices = rows.map((r) => {
+    const value = metric === 'tokens' ? (r.tokens ?? 0) : (r.success_requests ?? r.requests ?? 0)
+    return { name: r.name || '-', value }
+  })
+  // 占比由后端 token_share/request_share 给出；recharts 按数值比例算切片，
+  // 这里用 share*100 还原成与后端一致的占比口径，避免被 LIMIT 截断的尾部失真。
+  const data = rows.map((r) => {
+    const share = (metric === 'tokens' ? r.token_share : r.request_share) ?? 0
+    return { name: r.name || '-', value: Math.max(0, share) * 100 }
+  })
+  const fmtValue = (v: number) => (metric === 'tokens' ? formatCount(v) : formatNumber(v))
+  const totalValue = slices.reduce((s, x) => s + x.value, 0)
+  const centerLabel = metric === 'tokens' ? formatCount(totalValue) : formatNumber(totalValue)
+  return (
+    <div style={{ position: 'relative', width: 140, height: 140 }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <PieChart>
+          <Pie
+            data={data}
+            dataKey="value"
+            nameKey="name"
+            cx="50%"
+            cy="50%"
+            innerRadius={42}
+            outerRadius={62}
+            paddingAngle={1}
+            stroke="var(--bg2)"
+            isAnimationActive={false}
+          >
+            {data.map((entry, i) => (
+              <Cell key={entry.name} fill={accountShareColor(entry.name, i)} />
+            ))}
+          </Pie>
+          <RTooltip
+            formatter={((value: number, _name: string, item: { payload?: { name?: string } }) => {
+              const name = item?.payload?.name ?? ''
+              const row = slices.find((s) => s.name === name)
+              const v = row ? row.value : 0
+              return [`${fmtValue(v)} · ${value.toFixed(1)}%`, name] as [string, string]
+            }) as never}
+            contentStyle={{
+              fontSize: 12,
+              borderRadius: 4,
+              border: '1px solid var(--border)',
+              padding: '6px 8px',
+              width: 'auto',
+              maxWidth: 240,
+              zIndex: 1001,
+            }}
+            itemStyle={{ color: '#1f2937' }}
+            labelStyle={{ color: '#1f2937', fontWeight: 600 }}
+            wrapperStyle={{ width: 'auto', zIndex: 1001 }}
+          />
+        </PieChart>
+      </ResponsiveContainer>
+      <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+        <span style={{ fontSize: 10, color: 'var(--text2)' }}>{metric === 'tokens' ? 'Token' : '请求'}</span>
+        <span style={{ fontSize: 13, fontWeight: 600 }}>{centerLabel}</span>
+      </div>
     </div>
   )
 }
@@ -3196,7 +3501,10 @@ function CreateAccountsEditor({
 
   const isCloudflare = authMode === 'cloudflare'
   const isManualValues = authMode === 'manual_values'
-  const credLabel = authMode === 'password_login' ? '密码' : (isCloudflare ? 'API Key' : 'API Key / 密钥')
+  // schema 驱动渠道（代码渠道）创建期还没有 account_schema，先按用户名/密码通用形态收集；
+  // 落库后账号管理页再按后端 schema 精细渲染（含设备码授权入口）。
+  const isPasswordLike = authMode === 'password_login' || authMode === 'schema'
+  const credLabel = isPasswordLike ? '密码' : (isCloudflare ? 'API Key' : 'API Key / 密钥')
   const usernameLabel = isCloudflare ? '用户名 / Account ID *' : '用户名 / Key 名称'
 
   const patch = (index: number, next: Partial<CreateAccountDraft>) =>
@@ -3235,7 +3543,7 @@ function CreateAccountsEditor({
               <input
                 value={account.api_key}
                 onChange={(e) => patch(index, { api_key: e.target.value })}
-                placeholder={authMode === 'password_login' ? '登录密码' : 'sk-...'}
+                placeholder={isPasswordLike ? '登录密码' : 'sk-...'}
                 style={inputStyle}
                 type="text"
               />
@@ -3350,13 +3658,15 @@ function templatePresetFromManifest(manifest: Record<string, any> | null | undef
   return {
     remark: safeString(channel.name) || safeString(manifest?.display_name),
     tags: Array.isArray(manifest?.tags) ? manifest.tags.map(String) : [],
+    website_url: safeString(channel.website_url),
+    icon: safeString(manifest?.icon),
     enabled: channel.enabled !== false,
     base_url: safeString(channel.base_url),
     models_path: safeString(channel.models_path),
     image_path: safeString(channel.image_path),
     video_path: safeString(channel.video_path),
     speech_path: safeString(channel.speech_path),
-    timeout: safeNumber(channel.timeout, 600),
+    timeout: safeNumber(channel.timeout, 120),
     retry_count: channel.retry_count ?? null,
     extra_retry_status_codes: Array.isArray(channel.extra_retry_status_codes)
       ? channel.extra_retry_status_codes.filter((code: unknown) => Number.isInteger(code))
@@ -3370,6 +3680,7 @@ function templatePresetFromManifest(manifest: Record<string, any> | null | undef
     account_priority: safeNumber(channel.account_priority, 0),
     account_weight: safeNumber(channel.account_weight, 1),
     auto_update_models: channel.auto_update_models !== false,
+    model_id_rewrite_rules: normalizeModelIdRewriteRules(channel.model_id_rewrite_rules),
     models: Array.isArray(channel.chat_protocols)
       ? Array.from(new Set(channel.chat_protocols.flatMap((row: any) => Array.isArray(row?.models) ? row.models.map(String) : [])))
       : [],
@@ -3383,11 +3694,13 @@ export function UnifiedProviderModal({
   initialTab = 'basic',
   initialBuiltinType = '',
   presetData,
+  presetFromCatalog = false,
   templateMode = false,
   templateManifest = null,
   onClose,
   onChanged,
   onSaveTemplate,
+  onBack,
 }: {
   open: boolean
   /** edit 态唯一标识：渠道 id（后端即 name）。打开只需这个。 */
@@ -3396,6 +3709,9 @@ export function UnifiedProviderModal({
   initialTab?: ProviderTab
   initialBuiltinType?: string
   presetData?: ProviderCreatePreset | null
+  /** createPreset 是否来自渠道目录（非复制流程）。来自目录的自定义渠道
+   *  timeout 强制走前端默认 120，不信任后端 catalog 预设里的旧 600。 */
+  presetFromCatalog?: boolean
   /** 模板模式：把渠道表单复用为渠道模板编辑器，隐藏账号/统计/测试 Tab，保存走
    *  onSaveTemplate 而不是 provider 落库。渠道模板是市场 manifest，无账号/无 id 落库。 */
   templateMode?: boolean
@@ -3416,6 +3732,8 @@ export function UnifiedProviderModal({
   /** 数据已变化的旁路通知，供父页面刷新自身列表。不传也能正常增删改。 */
   onChanged?: (e: { type: 'saved' | 'deleted' | 'created'; id: string }) => void
   onSaveTemplate?: (manifest: Record<string, unknown>) => Promise<void>
+  /** 新建渠道时返回上一级（重新选择渠道类型）。仅 create 流程使用。 */
+  onBack?: () => void
 }) {
   const [activeTab, setActiveTab] = useState<ProviderTab>(initialTab)
 
@@ -3434,22 +3752,128 @@ export function UnifiedProviderModal({
   const [remarkText, setRemarkText] = useState('')
   const [clearConvEnabled, setClearConvEnabled] = useState(false)
   const [clearConvHours, setClearConvHours] = useState(2)
-  const [hcEnabled, setHcEnabled] = useState(false)
-  const [hcInterval, setHcInterval] = useState(30)
-  const [hcTestModel, setHcTestModel] = useState('')
+  // health_check 字段已不在面板暴露：它驱动后台认证探针循环（check_account_loop），
+  // 属于专用初始化任务；定时的真实检测入口在「基础配置」tab 的「定时检测」折叠块。
   const [extraRetryStatusCodesText, setExtraRetryStatusCodesText] = useState('')
+  // 定时检测：到点按测试参数跑一次真实检测；成功解冻，失败是否冻结由「冻结策略」tab 的渠道级开关控制。
+  const [stEnabled, setStEnabled] = useState(false)
+  const [stFreqUnit, setStFreqUnit] = useState<'daily' | 'minutes' | 'hours'>('minutes')
+  const [stFreqValue, setStFreqValue] = useState(30)
+  const [stAccounts, setStAccounts] = useState<string[]>([])
+  const [stTestType, setStTestType] = useState('chat')
+  const [stClientType, setStClientType] = useState<AccountTestClientType>('none')
+  const [stProtocol, setStProtocol] = useState('')
+  const [stTestModels, setStTestModels] = useState<string[]>([])
+  const [stAccountFilter, setStAccountFilter] = useState<'available' | 'unavailable' | 'all'>('unavailable')
+  const [stRetainFailedLogs, setStRetainFailedLogs] = useState(true)
+  const [scheduledTestExpanded, setScheduledTestExpanded] = useState(false)
+  // 「立即执行」按钮态：异步入队不阻塞，完成后展示入队账号数 / 失败原因，并刷新上次执行时间。
+  const [stRunning, setStRunning] = useState(false)
+  const [stRunMessage, setStRunMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  // 定时检测的账号多选候选：进入编辑态时加载 lite 账号列表（与 AccountTestTab 同源）。
+  const [stAccountsList, setStAccountsList] = useState<ProviderAccountLite[]>([])
+  // 定时检测复用测试 tab 的测试类型/协议选项源；渠道自身协议置首。
+  const [stTestTypeOptions, setStTestTypeOptions] = useState<Array<{ key: string; label: string }>>(FALLBACK_TEST_TYPES)
+  const stModelOptions = useMemo(() => {
+    const seen = new Set<string>()
+    return models
+      .map((m) => safeString(m.model_id || m.upstream_model_id || m.id).trim())
+      .filter((m) => m && !seen.has(m) && seen.add(m))
+      .map((m) => ({ value: m, label: m }))
+  }, [models])
+
+  const handleScheduledTestModelChange = (values: string[]) => {
+    setStTestModels(values)
+  }
+  // 立即触发一次定时检测：用当前表单参数覆盖已保存配置，异步入队由后台 worker 消费，不阻塞。
+  const runScheduledTestNow = async () => {
+    if (!resolvedId || stRunning) return
+    setStRunning(true)
+    setStRunMessage(null)
+    try {
+      const res = await triggerProviderScheduledTestNow(resolvedId, {
+        accounts: stAccounts.length > 0 ? stAccounts : undefined,
+        test_type: stTestType || undefined,
+        client_type: stClientType && stClientType !== 'none' ? stClientType : undefined,
+        protocol: stProtocol || undefined,
+        test_models: stTestModels.length > 0 ? stTestModels : undefined,
+        test_model: stTestModels[0] || undefined,
+        account_filter: stAccountFilter,
+        retain_failed_logs: stRetainFailedLogs,
+      })
+      if (res.ok) {
+        setStRunMessage({ ok: true, text: res.enqueued > 0 ? `已加入检测队列（${res.enqueued} 个账号）` : '当前无候选账号（按检测范围与账号状态筛选后为空）' })
+        if (typeof res.triggered_at === 'number' && res.triggered_at > 0) {
+          setDetail((prev) => prev ? { ...prev, last_scheduled_test_at: res.triggered_at ?? null } : prev)
+        }
+      } else {
+        setStRunMessage({ ok: false, text: res.detail || '触发失败' })
+      }
+    } catch (e) {
+      setStRunMessage({ ok: false, text: e instanceof Error ? e.message : '触发失败' })
+    } finally {
+      setStRunning(false)
+    }
+  }
+  const stProtocolOptions = useMemo(() => {
+    const values: string[] = []
+    const push = (v: unknown) => {
+      const s = safeString(v).trim().toLowerCase()
+      if (s && !values.includes(s)) values.push(s)
+    }
+    push(safeString(detail?.protocol))
+    const cps = detail?.chat_protocols
+    if (Array.isArray(cps)) {
+      cps.forEach((cp) => { push(cp?.protocol) })
+    }
+    ;['openai', 'anthropic', 'responses', 'gemini'].forEach(push)
+    return values.length > 0 ? values : ['openai']
+  }, [detail])
+  // 打开编辑态时加载测试类型选项（全局配置驱动），供定时检测复用；配置缺失回退 FALLBACK_TEST_TYPES。
+  useEffect(() => {
+    if (!open || mode !== 'edit') return
+    let cancelled = false
+    getMainConfig()
+      .then((cfg) => {
+        if (cancelled) return
+        const raw = (cfg as Record<string, unknown> | undefined)?.account_test as { types?: TestTypeDef[] } | undefined
+        const list = Array.isArray(raw?.types) ? raw!.types! : []
+        const opts = list
+          .map((t) => ({ key: safeString(t?.key).trim(), label: safeString(t?.label).trim() || safeString(t?.key).trim() }))
+          .filter((o) => o.key)
+        if (opts.length > 0) setStTestTypeOptions(opts)
+      })
+      .catch(() => { /* 保留兜底 */ })
+    return () => { cancelled = true }
+  }, [open, mode])
+  // stProtocol 未设时回落到首项，避免空值下发。
+  useEffect(() => {
+    if (!stProtocol && stProtocolOptions.length > 0) setStProtocol(stProtocolOptions[0])
+  }, [stProtocol, stProtocolOptions])
+  // stTestType 不在选项列表时回落到首项。
+  useEffect(() => {
+    if (stTestTypeOptions.length === 0) return
+    if (!stTestTypeOptions.some((o) => o.key === stTestType)) setStTestType(stTestTypeOptions[0].key)
+  }, [stTestTypeOptions, stTestType])
   const [freezePolicyEnabled, setFreezePolicyEnabled] = useState(true)
   const [freezeRules, setFreezeRules] = useState<ProviderLimitFreezeRule[]>([])
-  const [expandedFreezeRules, setExpandedFreezeRules] = useState<Set<number>>(new Set())
+  // 渠道级冻结策略属性：定时检测探测失败是否按正常请求语义记健康度并冻结/刷新 TTL（关=只探不冻）。
+  // 存在 limit policy 的 freeze_policy 里，与规则一起经 updateProviderLimitPolicy 保存。
+  const [freezeRefreshOnFailure, setFreezeRefreshOnFailure] = useState(true)
   const [chatProtocols, setChatProtocols] = useState<ChatProtocolConfig[]>([])
   const [expandedChatProtocols, setExpandedChatProtocols] = useState<Set<number>>(new Set())
   const [headerTemplates, setHeaderTemplates] = useState<HeaderTemplate[]>([])
+  // 全局模型规则模版库：改写编辑器里的「引用模版」下拉与预览展开都要它。
+  const [modelRuleTemplates, setModelRuleTemplates] = useState<ModelRuleTemplate[]>([])
   const [templateWarnings, setTemplateWarnings] = useState<string[]>([])
   const [upstreamSelectMode, setUpstreamSelectMode] = useState(false)
   const [upstreamDraftModels, setUpstreamDraftModels] = useState<ProviderModelEntry[]>([])
   const [upstreamSelected, setUpstreamSelected] = useState<Set<string>>(new Set())
   const [upstreamSearch, setUpstreamSearch] = useState('')
   const [loadingUpstreamModels, setLoadingUpstreamModels] = useState(false)
+  // 获取上游模型预览开关：开 = 预显示自动更新后的结果（只显示满足规则 is_regex=true
+  // 的行、显示改名后名字）；关 = 全部行 + 原始名。默认开。仅显示，不影响后端定时更新。
+  const [previewApplyRewrite, setPreviewApplyRewrite] = useState(true)
 
   // 窗口真实大小测试
   const [detectLoading, setDetectLoading] = useState(false)
@@ -3476,8 +3900,83 @@ export function UnifiedProviderModal({
   const parsedWindowTokens = /^\d+$/.test(windowTokensInput.trim()) ? Number(windowTokensInput.trim()) : NaN
   const windowTokensValid = Number.isInteger(parsedWindowTokens) && parsedWindowTokens >= 1000 && parsedWindowTokens <= 1000000
 
+  const loadIconFile = (file: File | undefined, apply: (value: string) => void) => {
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      setError('图标文件必须是图片')
+      return
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('图标文件不能超过 2MB')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : ''
+      if (!src.startsWith('data:image/')) {
+        setError('图标文件读取失败')
+        return
+      }
+      // 限制最大边 512px，等比缩放后转 WebP（失败回退 PNG），避免 base64 膨胀。
+      const img = new Image()
+      img.onload = () => {
+        const MAX = 512
+        let { width, height } = img
+        if (width > MAX || height > MAX) {
+          const scale = Math.min(MAX / width, MAX / height)
+          width = Math.max(1, Math.round(width * scale))
+          height = Math.max(1, Math.round(height * scale))
+        }
+        const canvas = document.createElement('canvas')
+        canvas.width = width
+        canvas.height = height
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          apply(src)
+          setError(null)
+          return
+        }
+        ctx.drawImage(img, 0, 0, width, height)
+        try {
+          const webp = canvas.toDataURL('image/webp', 0.9)
+          apply(webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png'))
+        } catch {
+          // SVG 等含外部引用可能触发 canvas 污染，回退原图 data URL。
+          apply(src)
+        }
+        setError(null)
+      }
+      img.onerror = () => setError('图标文件解码失败')
+      img.src = src
+    }
+    reader.onerror = () => setError('图标文件读取失败')
+    reader.readAsDataURL(file)
+  }
+
+  const convertIconUrl = async () => {
+    const url = safeString(detail?.icon).trim()
+    if (!/^https?:\/\//i.test(url)) {
+      setError('请先输入有效的图片 URL')
+      return
+    }
+    try {
+      setError(null)
+      const response = await fetch(url)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const blob = await response.blob()
+      if (!blob.type.startsWith('image/')) throw new Error('响应不是图片')
+      const file = new File([blob], 'channel-icon', { type: blob.type })
+      loadIconFile(file, (value) => setDetail((prev) => prev ? { ...prev, icon: value } : prev))
+    } catch (err) {
+      setError(`图片 URL 转换失败（可能被跨域策略拦截）: ${err instanceof Error ? err.message : '未知错误'}`)
+    }
+  }
+
   // 渠道模型编辑态
   const [editingModel, setEditingModel] = useState<{ row: ProviderModelEntry; index: number; isNew: boolean } | null>(null)
+  const [rewriteRulesOpen, setRewriteRulesOpen] = useState(false)
+  const iconFileInputRef = useRef<HTMLInputElement | null>(null)
+  const templateIconFileInputRef = useRef<HTMLInputElement | null>(null)
 
   // 新增态专属 state（edit 模式不使用）
   const [createdId, setCreatedId] = useState<string | null>(null)
@@ -3489,6 +3988,15 @@ export function UnifiedProviderModal({
   // 模板模式没有 provider 落库这回事：resolvedId 恒为空，弹窗只编辑 manifest。
   const isCreateMode = mode === 'create' && !templateMode
   const resolvedId = templateMode ? '' : (createdId || (isCreateMode ? '' : (providerId || '')))
+  // 基础配置 tab 编辑态加载账号列表，供定时检测多选用（不选=全部账号）。
+  useEffect(() => {
+    if (!open || mode !== 'edit' || activeTab !== 'basic' || !resolvedId) return
+    let cancelled = false
+    getProviderAccounts(resolvedId, { view: 'lite' })
+      .then((data) => { if (!cancelled) setStAccountsList(data) })
+      .catch(() => { /* 忽略：多选可空 */ })
+    return () => { cancelled = true }
+  }, [open, mode, activeTab, resolvedId])
   // 仍处于「创建草稿」阶段：create 模式且尚未落库。落库后即视同 edit。
   // 模板模式复用 create 的「表单从预设初始化、不拉服务端详情」路径。
   const isCreate = templateMode || (isCreateMode && !createdId)
@@ -3496,7 +4004,6 @@ export function UnifiedProviderModal({
   const isCustom = detail?.custom_channel ?? (isCreate ? !createBuiltinType : false)
   const providerCategory = isCreate ? getProviderCategory(createBuiltinType) : (detail ? getProviderCategory(detail.builtin_type || '') : 0)
   const protocolBuiltinType = isCreate ? createBuiltinType : (detail?.builtin_type || '')
-  const isJiekouProvider = protocolBuiltinType === 'jiekou'
   const protocolEditorEnabled = providerCategory === 0 || isProtocolEditableBuiltin(protocolBuiltinType)
 
   // 模板 manifest 的非渠道字段（市场目录展示用），只在模板模式渲染。
@@ -3511,6 +4018,7 @@ export function UnifiedProviderModal({
     setLoading(false)
     setError(null)
     setCreatedId(null)
+    setScheduledTestExpanded(false)
     // 模板模式的表单初值来自 manifest.resource.channel；其余走父层传的 presetData。
     const preset = templateMode ? templatePresetFromManifest(templateManifest) : (presetData ?? null)
     const presetProtocols = Array.isArray(preset?.chat_protocols) && preset.chat_protocols.length > 0
@@ -3535,7 +4043,7 @@ export function UnifiedProviderModal({
       name: '',
       enabled: preset?.enabled ?? true,
       rate_limit: { rpm_per_account: 0, tpm_per_account: 0, tpm_per_model: 0, concurrent_per_account: 0, ...(preset?.rate_limit || {}) },
-      clear_conversation: {},
+      clear_conversation: preset?.clear_conversation ?? {},
       remark: safeString(preset?.remark).trim() || builtinLabel,
       tags: normalizeProviderTags(preset?.tags),
       type: createBuiltinType ? 'builtin' : 'custom',
@@ -3543,21 +4051,29 @@ export function UnifiedProviderModal({
       builtin_type: createBuiltinType,
       protocol: proto,
       base_url: safeString(preset?.base_url).trim(),
+      website_url: safeString(preset?.website_url).trim(),
+      icon: safeString(preset?.icon).trim(),
       chat_path: safeString(preset?.chat_path).trim() || defs.chat_path,
       models_path: safeString(preset?.models_path).trim() || defs.models_path,
       image_path: safeString(preset?.image_path).trim() || defs.image_path,
       video_path: safeString(preset?.video_path).trim() || defs.video_path,
       speech_path: safeString(preset?.speech_path).trim() || '/v1/audio/speech',
       chat_protocols: presetProtocols,
-      supports_image_generation: false,
-      supports_video_generation: false,
-      supports_tts: false,
+      supports_image_generation: safeBoolean(preset?.supports_image_generation),
+      supports_video_generation: safeBoolean(preset?.supports_video_generation),
+      supports_tts: safeBoolean(preset?.supports_tts),
+      // 代码渠道：目录 preset.code 已带 Echo 样例，回填到草稿供编辑/保存。
+      code: safeString(preset?.code),
       account_priority: safeNumber(preset?.account_priority, 0),
       account_weight: safeNumber(preset?.account_weight, 0),
       auto_update_models: preset?.auto_update_models ?? false,
-      timeout: safeNumber(preset?.timeout, 120),
+      model_id_rewrite_rules: normalizeModelIdRewriteRules(preset?.model_id_rewrite_rules),
+      // 来自渠道目录的自定义渠道（非内置、非复制）默认超时 120 秒；
+      // 不读 catalog 预设里的 timeout，避免后端旧快照仍是 600 时把表单带偏。
+      timeout: presetFromCatalog && !createBuiltinType ? 120 : safeNumber(preset?.timeout, 120),
       retry_count: preset?.retry_count ?? null,
-      health_check: { enabled: false, interval_minutes: 30, test_model: '' },
+      health_check: preset?.health_check ?? { enabled: false, interval_minutes: 30, test_model: '' },
+      scheduled_test: preset?.scheduled_test ?? { enabled: false, frequency_unit: 'minutes', frequency_value: 30 },
       billing_mode: preset?.billing_mode || 'token',
       balance: {},
       models: (preset?.models || []).map(String),
@@ -3565,6 +4081,25 @@ export function UnifiedProviderModal({
     setDetail(base)
     setEnabled(base.enabled)
     setRemarkText(base.remark)
+    // 对称 seed 会话清理 / 定时检测表单态（镜像 edit 态 loadData）：
+    // 否则即便 detail 里带了预设值，折叠块读取的仍是 st*/clearConv* 初值，复制进来的配置看不到。
+    const cc = base.clear_conversation
+    setClearConvEnabled(safeBoolean(cc?.enabled))
+    setClearConvHours(safeNumber(cc?.max_age_hours, 2))
+    const st = base.scheduled_test
+    setStEnabled(safeBoolean(st?.enabled))
+    const stUnit = safeString(st?.frequency_unit) as 'daily' | 'minutes' | 'hours'
+    setStFreqUnit(stUnit === 'daily' || stUnit === 'hours' ? stUnit : 'minutes')
+    setStFreqValue(safeNumber(st?.frequency_value, 30))
+    setStAccounts(Array.isArray(st?.accounts) ? st!.accounts!.filter((u) => typeof u === 'string') : [])
+    setStAccountFilter(st?.account_filter === 'available' || st?.account_filter === 'unavailable' ? st.account_filter : 'unavailable')
+    setStRetainFailedLogs(st?.retain_failed_logs !== false)
+    const configuredModels = Array.isArray(st?.test_models) ? st.test_models.filter((m) => typeof m === 'string' && m) : []
+    setStTestModels(configuredModels.length > 0 ? configuredModels : (safeString(st?.test_model) ? [safeString(st?.test_model)] : []))
+    setStTestType(safeString(st?.test_type) || 'chat')
+    const stClient = safeString(st?.client_type) as AccountTestClientType
+    setStClientType(['none', 'claude-code', 'codex-cli', 'codex-openai', 'opencode', 'workbuddy'].includes(stClient) ? stClient : 'none')
+    setStProtocol(safeString(st?.protocol))
     setTemplateMeta(templateMode ? templateMetaFromManifest(templateManifest as Record<string, any> | null) : emptyTemplateMeta())
     setExtraRetryStatusCodesText((preset?.extra_retry_status_codes || []).join(', '))
     setTemplateWarnings(preset?.template_warnings || [])
@@ -3578,18 +4113,38 @@ export function UnifiedProviderModal({
     setCreateAccounts(preset?.accounts?.map((a) => ({ username: a.username || '', api_key: a.api_key || '', account_id: a.username || '', proxy: '', priority: 0, weight: 1 })) || [emptyCreateAccount()])
     const policy = defaultLimitPolicy(safeString(preset?.remark).trim() || 'new-provider')
     if (preset?.freeze_policy) {
+      // 复制/模板预设显式带了冻结策略 → 以预设为准（用户/模板的明确选择优先于全局默认）。
       policy.freeze_policy = {
         enabled: preset.freeze_policy.enabled !== false,
-        rules: preset.freeze_policy.rules.map((rule) => ({ ...rule })),
+        rules: Array.isArray(preset.freeze_policy.rules)
+          ? preset.freeze_policy.rules.map((rule) => normalizeFreezeRuleInput(rule as Record<string, any>))
+          : [],
       }
+      setLimitPolicy(policy)
+      setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
+      setFreezeRules(policy.freeze_policy?.rules.map((r) => ({ ...r })) || [])
+    } else {
+      // 无预设：先用前端硬编码兜底填上，再异步拉全局「新增渠道默认冻结策略」覆盖。
+      // 后端 create_custom_provider 已会落一份同样口径的快照行；这里让弹窗草稿
+      // 与之一致，免得二步保存把后端快照改回硬编码默认。
+      setLimitPolicy(policy)
+      setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
+      setFreezeRules(policy.freeze_policy?.rules.map((r) => ({ ...r })) || [])
+      getChannelTabConfig()
+        .then((cfg) => {
+          const fp = cfg?.default_freeze_policy
+          if (!fp) return
+          const rules = Array.isArray(fp.rules) ? fp.rules.map((r) => normalizeFreezeRuleInput(r as Record<string, any>)) : []
+          setFreezePolicyEnabled(fp.enabled !== false)
+          setFreezeRules(rules)
+          setLimitPolicy((prev) => prev ? { ...prev, freeze_policy: { enabled: fp.enabled !== false, rules } } : prev)
+        })
+        .catch(() => { /* 拉全局默认失败：保留前端硬编码兜底，创建仍可进行 */ })
     }
-    setLimitPolicy(policy)
-    setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
-    setFreezeRules(policy.freeze_policy?.rules.map((r) => ({ ...r })) || [])
-    setExpandedFreezeRules(new Set())
     getHeaderTemplates().then(setHeaderTemplates).catch(() => setHeaderTemplates([]))
+    getModelRuleTemplates().then(setModelRuleTemplates).catch(() => setModelRuleTemplates([]))
     getProxies().then(setProxies).catch(() => setProxies([]))
-  }, [open, createBuiltinType, presetData, templateMode, templateManifest])
+  }, [open, createBuiltinType, presetData, presetFromCatalog, templateMode, templateManifest])
 
   const loadData = useCallback(async () => {
     if (isCreate) {
@@ -3639,17 +4194,28 @@ export function UnifiedProviderModal({
       const cc = base.clear_conversation
       setClearConvEnabled(safeBoolean(cc?.enabled))
       setClearConvHours(safeNumber(cc?.max_age_hours, 2))
-      const hc = base.health_check
-      setHcEnabled(safeBoolean(hc?.enabled))
-      setHcInterval(safeNumber(hc?.interval_minutes, 30))
-      setHcTestModel(safeString(hc?.test_model))
+      const st = base.scheduled_test
+      setStEnabled(safeBoolean(st?.enabled))
+      const stUnit = safeString(st?.frequency_unit) as 'daily' | 'minutes' | 'hours'
+      setStFreqUnit(stUnit === 'daily' || stUnit === 'hours' ? stUnit : 'minutes')
+      setStFreqValue(safeNumber(st?.frequency_value, 30))
+      setStAccounts(Array.isArray(st?.accounts) ? st!.accounts!.filter((u) => typeof u === 'string') : [])
+      setStAccountFilter(st?.account_filter === 'available' || st?.account_filter === 'unavailable' ? st.account_filter : 'unavailable')
+      setStRetainFailedLogs(st?.retain_failed_logs !== false)
+      const configuredModels = Array.isArray(st?.test_models) ? st.test_models.filter((m) => typeof m === 'string' && m) : []
+      setStTestModels(configuredModels.length > 0 ? configuredModels : (safeString(st?.test_model) ? [safeString(st?.test_model)] : []))
+      setStTestType(safeString(st?.test_type) || 'chat')
+      const stClient = safeString(st?.client_type) as AccountTestClientType
+      setStClientType(['none', 'claude-code', 'codex-cli', 'codex-openai', 'opencode', 'workbuddy'].includes(stClient) ? stClient : 'none')
+      setStProtocol(safeString(st?.protocol))
       const extraRetryStatusCodes = Array.isArray(base.extra_retry_status_codes)
         ? base.extra_retry_status_codes.filter((code) => Number.isInteger(code) && code >= 100 && code <= 599)
         : []
       setExtraRetryStatusCodesText(extraRetryStatusCodes.join(', '))
 
-      // header 模板库（系统配置）
+      // header 模板库 / 模型规则模版库（均为系统配置）
       getHeaderTemplates().then(setHeaderTemplates).catch(() => setHeaderTemplates([]))
+      getModelRuleTemplates().then(setModelRuleTemplates).catch(() => setModelRuleTemplates([]))
 
       // load models and policy independently
       setModelsLoadState('loading')
@@ -3667,16 +4233,10 @@ export function UnifiedProviderModal({
         .then((policy) => {
           setLimitPolicy(policy)
           setFreezePolicyEnabled(safeBoolean(policy.freeze_policy?.enabled))
+          setFreezeRefreshOnFailure(policy.freeze_policy?.refresh_freeze_on_failure !== false)
           setFreezeRules(
             Array.isArray(policy.freeze_policy?.rules)
-              ? policy.freeze_policy.rules.map((r) => ({
-                  condition: (r.condition || 'status_code') as ProviderLimitFreezeRule['condition'],
-                  key: safeString(r.key),
-                  operator: (r.operator || '==') as ProviderLimitFreezeRule['operator'],
-                  value: safeString(r.value),
-                  freeze_mode: (r.freeze_mode || 'fixed_duration') as ProviderLimitFreezeRule['freeze_mode'],
-                  freeze_seconds: safeNumber(r.freeze_seconds, 60),
-                }))
+              ? policy.freeze_policy.rules.map((r) => normalizeFreezeRuleInput(r as Record<string, any>))
               : []
           )
         })
@@ -3693,7 +4253,10 @@ export function UnifiedProviderModal({
   // resolvedId 变化触发的重载把用户所在 tab 冲回基础配置。
   useEffect(() => {
     if (open) {
-      setActiveTab('basic')
+      // 模板模式默认停在「模板信息」Tab：先填元信息再配渠道。
+      setActiveTab(templateMode ? 'meta' : 'basic')
+      // 弹窗常驻挂载：每次打开都强制折叠定时检测面板，避免上一轮展开态泄漏到新增/编辑。
+      setScheduledTestExpanded(false)
     } else {
       setDetail(null)
       setModels([])
@@ -3703,13 +4266,22 @@ export function UnifiedProviderModal({
       setRemarkText('')
       setClearConvEnabled(false)
       setClearConvHours(2)
-      setHcEnabled(false)
-      setHcInterval(30)
-      setHcTestModel('')
+      setStEnabled(false)
+      setStFreqUnit('minutes')
+      setStFreqValue(30)
+      setStAccounts([])
+      setStAccountFilter('unavailable')
+      setStTestModels([])
+      setStTestType('chat')
+      setStClientType('none')
+      setStProtocol('')
+      setStRetainFailedLogs(true)
+      setScheduledTestExpanded(false)
       setExtraRetryStatusCodesText('')
       setTemplateWarnings([])
       setFreezePolicyEnabled(true)
       setFreezeRules([])
+      setFreezeRefreshOnFailure(true)
       setUpstreamSelectMode(false)
       setUpstreamDraftModels([])
       setUpstreamSelected(new Set())
@@ -3730,18 +4302,24 @@ export function UnifiedProviderModal({
     ? '未配置对话协议：至少添加一条 chat_protocols 协议行才能保存'
     : (enabledChatProtocols.length === 0 ? '所有协议行均被禁用：至少启用一条对话协议行' : '')
 
-  const compactChatProtocols = () => chatProtocols.map((p) => ({
-    id: safeString(p.id),
-    enabled: p.enabled !== false,
-    protocol: safeString(p.protocol) || 'openai',
-    path: safeString(p.path),
-    upstream_stream: normalizeUpstreamStream(p.upstream_stream),
-    client_preset: safeString(p.client_preset) || 'none',
-    header_template: safeString(p.header_template),
-    system_type: safeString(p.system_type) || 'auto',
-    send_reasoning_content: p.send_reasoning_content !== false,
-    models: Array.isArray(p.models) ? p.models.map(String).filter(Boolean) : [],
-  }))
+  const compactChatProtocols = (): ChatProtocolConfig[] => chatProtocols.map((p) => {
+    const row: ChatProtocolConfig = {
+      id: safeString(p.id),
+      enabled: p.enabled !== false,
+      protocol: safeString(p.protocol) || 'openai',
+      path: safeString(p.path),
+      upstream_stream: normalizeUpstreamStream(p.upstream_stream),
+      client_preset: safeString(p.client_preset) || 'none',
+      system_type: safeString(p.system_type) || 'auto',
+      send_reasoning_content: p.send_reasoning_content !== false,
+      models: Array.isArray(p.models) ? p.models.map(String).filter(Boolean) : [],
+    }
+    // header_template 仅在有值时才带：渠道模板 manifest 禁止携带空 header_template 键
+    // （validator 按 key 名拦截，与值无关），与服务端 _protocol_rows 口径一致。
+    const ht = safeString(p.header_template)
+    if (ht) row.header_template = ht
+    return row
+  })
 
   // 切换某条协议行的协议：该行的 path 按默认值追随（见 updateChatProtocolProtocol），
   // 同时若这一行是主协议行，渠道级 models_path 也跟着走新协议默认值（gemini 是 /v1beta/models）。
@@ -3749,7 +4327,7 @@ export function UnifiedProviderModal({
     const nextRows = chatProtocols.map((c, i) => i === index ? updateChatProtocolProtocol(c, protocol) : c)
     setChatProtocols(nextRows)
     const nextPrimary = primaryChatProtocol(nextRows)
-    if (!isJiekouProvider && nextPrimary && nextPrimary === nextRows[index]) {
+    if (nextPrimary && nextPrimary === nextRows[index]) {
       const nextModelsPath = getProtocolDefaultPaths(nextPrimary.protocol).models_path
       setDetail((d) => (d && isProtocolDefaultModelsPath(d.models_path) ? { ...d, models_path: nextModelsPath } : d))
     }
@@ -3767,7 +4345,7 @@ export function UnifiedProviderModal({
         priority: a.priority,
         weight: a.weight,
       }
-      if (saveAuthMode === 'password_login') {
+      if (saveAuthMode === 'password_login' || saveAuthMode === 'schema') {
         base.password = a.api_key.trim()
       } else if (saveAuthMode === 'cloudflare') {
         base.api_key = a.api_key.trim()
@@ -3791,9 +4369,31 @@ export function UnifiedProviderModal({
       setActiveTab('basic')
       return
     }
-    if (isCreate && protocolEditorEnabled && !safeString(detail.base_url).trim()) {
+    if (isCreate && protocolEditorEnabled && createBuiltinType !== 'code' && !safeString(detail.base_url).trim()) {
       setError('渠道地址不能为空')
       setActiveTab('config')
+      return
+    }
+    // 渠道地址仍以 /v1 结尾、且模型列表路径以 /v1 开头时，拼出的模型列表 URL 会出现 /v1/v1/models 这类重复前缀。
+    // 拦截并提醒，用户确认后按其填写放行。
+    if (protocolEditorEnabled) {
+      const baseUrlForCheck = safeString(detail.base_url).trim()
+      const modelsPathForCheck = safeString(detail.models_path).trim()
+      if (baseUrlForCheck && modelsPathForCheck && /\/v1\/?$/i.test(baseUrlForCheck) && /^\/v1(\/|$)/i.test(modelsPathForCheck)) {
+        const ok = window.confirm(
+          `渠道地址「${baseUrlForCheck}」以 /v1 结尾，模型列表路径「${modelsPathForCheck}」又以 /v1 开头，`
+          + `拼出的模型列表 URL 会变成 ${baseUrlForCheck.replace(/\/$/, '')}${modelsPathForCheck}（重复 /v1）。\n\n确定仍要这样保存吗？`
+        )
+        if (!ok) {
+          setActiveTab('config')
+          return
+        }
+      }
+    }
+    // 代码渠道：源码必须非空，否则后端 _get_provider_class 会静默回落 CustomProvider。
+    if (isCreate && createBuiltinType === 'code' && !safeString(detail.code).trim()) {
+      setError('请粘贴渠道源码（一个 spec 类：普通类 + @staticmethod 钩子）')
+      setActiveTab('code')
       return
     }
     // 模板没有账号这一层，跳过「至少一个 API Key」校验。
@@ -3824,7 +4424,7 @@ export function UnifiedProviderModal({
         const slug = (templateMeta.name || remarkText).trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[-._]+|[-._]+$/g, '')
         if (!slug) {
           setError('模板标识（Name）不能为空')
-          setActiveTab('basic')
+          setActiveTab('meta')
           setSaving(false)
           return
         }
@@ -3848,7 +4448,7 @@ export function UnifiedProviderModal({
               enabled,
               base_url: safeString(detail.base_url).trim(),
               billing_mode: detail.billing_mode === 'request' ? 'request' : 'token',
-              timeout: safeNumber(detail.timeout, 600),
+              timeout: safeNumber(detail.timeout, 120),
               retry_count: detail.retry_count ?? null,
               extra_retry_status_codes: extraRetryStatusCodes,
               chat_protocols: compactChatProtocols(),
@@ -3856,10 +4456,12 @@ export function UnifiedProviderModal({
               image_path: safeString(detail.image_path).trim(),
               video_path: safeString(detail.video_path).trim(),
               speech_path: safeString(detail.speech_path).trim(),
+              website_url: safeString(detail.website_url).trim(),
               rate_limit: { ...(detail.rate_limit ?? {}) },
               auto_update_models: safeBoolean(detail.auto_update_models),
+              model_id_rewrite_rules: normalizeModelIdRewriteRules(detail.model_id_rewrite_rules),
             },
-            freeze_policy: { enabled: freezePolicyEnabled, rules: freezeRules },
+            freeze_policy: { enabled: freezePolicyEnabled, refresh_freeze_on_failure: freezeRefreshOnFailure, rules: freezeRules },
           },
         }
         await onSaveTemplate?.(manifest)
@@ -3874,6 +4476,10 @@ export function UnifiedProviderModal({
           remark: remarkText.trim(),
           tags: normalizeProviderTags(detail.tags),
           enabled,
+          website_url: safeString(detail.website_url).trim() || undefined,
+          icon: safeString(detail.icon).trim() || undefined,
+          // 代码渠道的 Provider 源码必须顶层发送，不进 protocolEditorEnabled 条件块。
+          code: createBuiltinType === 'code' ? safeString(detail.code) : undefined,
           ...(protocolEditorEnabled ? {
             base_url: safeString(detail.base_url).trim(),
             chat_protocols: compactChatProtocols(),
@@ -3888,10 +4494,31 @@ export function UnifiedProviderModal({
           rate_limit: { ...(detail.rate_limit ?? {}) },
           billing_mode: detail.billing_mode === 'request' ? 'request' : 'token',
           auto_update_models: safeBoolean(detail.auto_update_models),
+          model_id_rewrite_rules: normalizeModelIdRewriteRules(detail.model_id_rewrite_rules),
           account_priority: safeNumber(detail.account_priority),
           account_weight: safeNumber(detail.account_weight),
+          clear_conversation: { enabled: clearConvEnabled, max_age_hours: clearConvHours },
           accounts: buildCreateAccountsPayload(),
           models: models.map((row) => compactProviderModelRow(row)).filter((row) => row.upstream_model_id),
+          // 能力开关 / 健康检查 / 定时检测：新增态也要落库，否则用户在创建时配的定时检测会丢。
+          // 后端 _custom_provider_config_from_payload 已支持这几个字段。
+          supports_image_generation: safeBoolean(detail.supports_image_generation),
+          supports_video_generation: safeBoolean(detail.supports_video_generation),
+          supports_tts: safeBoolean(detail.supports_tts),
+          health_check: detail.health_check,
+          scheduled_test: {
+            enabled: stEnabled,
+            frequency_unit: stFreqUnit,
+            frequency_value: stFreqUnit === 'daily' ? 0 : stFreqValue,
+            accounts: stAccounts.length > 0 ? stAccounts : undefined,
+            test_type: stTestType || undefined,
+            client_type: stClientType && stClientType !== 'none' ? stClientType : undefined,
+            protocol: stProtocol || undefined,
+            test_models: stTestModels.length > 0 ? stTestModels : undefined,
+            test_model: stTestModels[0] || undefined,
+            account_filter: stAccountFilter,
+            retain_failed_logs: stRetainFailedLogs,
+          },
         })
         const name = res.name
         // 二步保存冻结策略
@@ -3904,9 +4531,14 @@ export function UnifiedProviderModal({
           account_tpm: safeNumber(limitPolicy.account_tpm),
           model_tpm: safeNumber(limitPolicy.model_tpm),
           account_concurrent: safeNumber(limitPolicy.account_concurrent),
+          account_rph: safeNumber(limitPolicy.account_rph),
+          account_tph: safeNumber(limitPolicy.account_tph),
+          account_rpd: safeNumber(limitPolicy.account_rpd),
+          account_tpd: safeNumber(limitPolicy.account_tpd),
           cooldown_policy: {},
           freeze_policy: {
             enabled: freezePolicyEnabled,
+            refresh_freeze_on_failure: freezeRefreshOnFailure,
             rules: freezeRules,
           },
         }
@@ -3937,10 +4569,26 @@ export function UnifiedProviderModal({
 
       const nextRateLimit = detail.rate_limit ?? {}
 
+      // 旧渠道第一次编辑保存时，website_url 为空则从渠道地址提取 origin 落库。
+      // 只在本次 payload 生成时兜底；读取侧不回填，之后已有值会保持用户设置。
+      const websiteUrl = safeString(detail.website_url).trim() || (() => {
+        const raw = safeString(detail.base_url).trim()
+        if (!raw) return ''
+        try {
+          return new URL(raw.match(/^https?:\/\//i) ? raw : `https://${raw}`).origin
+        } catch {
+          return ''
+        }
+      })()
       const customPayload: Record<string, unknown> = {
         remark: remarkText.trim(),
         tags: normalizeProviderTags(detail.tags),
         base_url: detail.base_url,
+        website_url: websiteUrl,
+        icon: safeString(detail.icon).trim(),
+        // 代码渠道源码：改 code 会触发后端完整重载（admin update_custom_provider
+        // 在 code 变更 + builtin_type=='code' 时走 _load_provider_runtime 换类）。
+        ...(detail.builtin_type === 'code' ? { code: safeString(detail.code) } : {}),
         chat_path: detail.chat_path,
         models_path: detail.models_path,
         image_path: detail.image_path,
@@ -3953,17 +4601,31 @@ export function UnifiedProviderModal({
         account_priority: safeNumber(detail.account_priority),
         account_weight: safeNumber(detail.account_weight),
         auto_update_models: safeBoolean(detail.auto_update_models),
+        model_id_rewrite_rules: normalizeModelIdRewriteRules(detail.model_id_rewrite_rules),
         timeout: safeNumber(detail.timeout, 120),
         retry_count: detail.retry_count ?? null,
         extra_retry_status_codes: extraRetryStatusCodes,
         billing_mode: detail.billing_mode || 'token',
         balance: detail.balance ?? {},
         rate_limit: nextRateLimit,
-        health_check: { enabled: hcEnabled, interval_minutes: hcInterval, test_model: hcTestModel || undefined },
+        health_check: detail.health_check,
+        scheduled_test: {
+          enabled: stEnabled,
+          frequency_unit: stFreqUnit,
+          frequency_value: stFreqUnit === 'daily' ? 0 : stFreqValue,
+          accounts: stAccounts.length > 0 ? stAccounts : undefined,
+          test_type: stTestType || undefined,
+          client_type: stClientType && stClientType !== 'none' ? stClientType : undefined,
+          protocol: stProtocol || undefined,
+          test_models: stTestModels.length > 0 ? stTestModels : undefined,
+          test_model: stTestModels[0] || undefined,
+          account_filter: stAccountFilter,
+          retain_failed_logs: stRetainFailedLogs,
+        },
+        clear_conversation: { enabled: clearConvEnabled, max_age_hours: clearConvHours },
       }
 
       await updateProviderCustomConfig(resolvedId, customPayload)
-      await updateProviderClearConversation(resolvedId, clearConvEnabled, clearConvHours)
 
       // 仅当模型列表已权威加载完成时才回写模型表；加载未完成/失败时不调用模型保存接口，
       // 避免旧后端把缺失 models 字段误报为“models 必须是数组”。
@@ -3981,9 +4643,14 @@ export function UnifiedProviderModal({
         account_tpm: safeNumber(limitPolicy.account_tpm),
         model_tpm: safeNumber(limitPolicy.model_tpm),
         account_concurrent: safeNumber(limitPolicy.account_concurrent),
+        account_rph: safeNumber(limitPolicy.account_rph),
+        account_tph: safeNumber(limitPolicy.account_tph),
+        account_rpd: safeNumber(limitPolicy.account_rpd),
+        account_tpd: safeNumber(limitPolicy.account_tpd),
         cooldown_policy: {},
         freeze_policy: {
           enabled: freezePolicyEnabled,
+          refresh_freeze_on_failure: freezeRefreshOnFailure,
           rules: freezeRules,
         },
       }
@@ -4042,7 +4709,6 @@ export function UnifiedProviderModal({
           return {
             ...row,
             model_id: safeString(existing.model_id).trim() || safeString(row.model_id).trim(),
-            account_tpm: existing.account_tpm,
             extra_config: existing.extra_config,
           }
         })
@@ -4051,12 +4717,15 @@ export function UnifiedProviderModal({
         window.alert(rawList.length === 0 ? '上游返回了 0 个模型' : '未能解析上游模型列表')
         return
       }
-      // 默认只勾选当前渠道已存在的上游模型
+      // 默认勾选规则：
+      // - 渠道已有模型 → 只勾当前已存在的上游模型（原行为）。
+      // - 模型列表为空 → 只勾满足过滤规则（is_regex=true）的行；规则没命中任何行时
+      //   一个都不勾，不做「无命中就默认全选」的兜底——全选交给用户手动点。
       const existingKeys = new Set(models.map((m) => safeString(m.upstream_model_id).trim()).filter(Boolean))
       const selectedKeys = new Set(
         list
-          .map((item, index) => ({ key: modelDraftKey(item, index), upstream: safeString(item.upstream_model_id).trim() }))
-          .filter(({ upstream }) => existingKeys.has(upstream))
+          .map((item, index) => ({ key: modelDraftKey(item, index), upstream: safeString(item.upstream_model_id).trim(), matched: item.is_regex === true }))
+          .filter(({ upstream, matched }) => (models.length > 0 ? existingKeys.has(upstream) : matched))
           .map(({ key }) => key)
       )
       setUpstreamDraftModels(list)
@@ -4070,6 +4739,17 @@ export function UnifiedProviderModal({
     }
   }
 
+  // 获取上游模型预览开关：开 = 预显示自动更新后的结果（只显示满足规则 is_regex=true
+  // 的行，model_id 列显示改名后的名字）；关 = 显示全部行 + 原始上游名。
+  // 纯显示切换，不改 model_id、不改勾选、不重新拉取——开关关掉也不影响定时更新
+  // 按规则过滤改名，那由后端 refresh_models 决定，跟这个开关无关。
+  const previewRewriteToggle = (
+    <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer' }} title="仅预览自动更新后的样子；开关不影响定时更新是否按规则生效">
+      <input type="checkbox" checked={previewApplyRewrite} onChange={(e) => setPreviewApplyRewrite(e.target.checked)} />
+      预览过滤结果<span style={{ opacity: 0.6 }}>（仅显示，不影响生效）</span>
+    </label>
+  )
+
   const handleRefreshModels = async () => {
     const targetId = resolvedId
     if (!targetId) return
@@ -4082,19 +4762,6 @@ export function UnifiedProviderModal({
     } catch (err) {
       setModelsLoadState('failed')
       setError(err instanceof Error ? err.message : '刷新模型失败')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const handleHealthCheck = async () => {
-    if (!resolvedId) return
-    setSaving(true)
-    try {
-      await runProviderHealthCheck(resolvedId)
-      window.alert('已触发健康检查，请稍后刷新查看认证状态')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '健康检查失败')
     } finally {
       setSaving(false)
     }
@@ -4146,8 +4813,12 @@ export function UnifiedProviderModal({
   }
 
   // 模板模式隐藏账号/统计/测试：模板只保存可移植配置，没有账号也没有运行数据。
+  // 代码渠道：源码是核心，单开一个 Tab，创建/编辑态都紧跟基础配置之后。
+  const isCodeChannel = createBuiltinType === 'code' || detail?.builtin_type === 'code'
   const tabs: Array<{ key: ProviderTab; label: string }> = [
+    ...(templateMode ? [{ key: 'meta' as ProviderTab, label: '模板信息' }] : []),
     { key: 'basic', label: '基础配置' },
+    ...(isCodeChannel ? [{ key: 'code' as ProviderTab, label: '源码' }] : []),
     ...((isCustom || protocolEditorEnabled) ? [{ key: 'config' as ProviderTab, label: '协议' }] : []),
     { key: 'models', label: '模型列表' },
     { key: 'limits', label: '冻结策略' },
@@ -4161,21 +4832,23 @@ export function UnifiedProviderModal({
   const title = templateMode
     ? (templateManifest ? '编辑渠道模板' : '新建渠道模板')
     : (detail?.remark || detail?.name || (isCreate ? '新建渠道' : '渠道'))
-  // 标题旁的「打开网站」快捷入口：映射表里有官网/登录页的渠道用映射地址，
-  // 否则回退到该渠道 base_url 的 origin（自定义渠道也能用）。
-  const modalChannelType = isCreate ? createBuiltinType : (detail?.builtin_type || '')
-  const modalWebsiteUrl = (() => {
-    if (PROVIDER_WEBSITE_URLS[modalChannelType]) return PROVIDER_WEBSITE_URLS[modalChannelType]
-    const base = safeString(detail?.base_url).trim()
-    if (!base) return undefined
-    try {
-      return new URL(base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`).origin
-    } catch {
-      return undefined
-    }
-  })()
+  // 仅使用渠道显式配置的跳转地址；未配置时不显示外链入口。
+  const modalWebsiteUrl = safeString(detail?.website_url).trim() || undefined
+  // 开关的作用：预显示自动更新后库里到底是什么样子。
+  //   自动更新只保留满足规则（is_regex=true）的行，并替换成 regex_model_id；
+  //   不满足的行不会进库。
+  //   开 → 只显示 is_regex=true 的行，model_id 列显示替换后的 regex_model_id。
+  //   关 → 显示全部行，model_id 列显示上游原始 raw_model_id。
+  // 纯显示切换：不改 model_id、不改勾选、不重新拉取——草稿数据始终在内存里。
+  // 没配规则（或规则没命中任何行）时 hasRegexHit=false，开关开也不过滤，避免清空列表。
+  const hasRegexHit = upstreamDraftModels.some((row) => row.is_regex === true)
+  const displayModelId = (row: ProviderModelEntry) =>
+    previewApplyRewrite
+      ? (safeString(row.regex_model_id).trim() || safeString(row.model_id).trim())
+      : (safeString(row.raw_model_id).trim() || safeString(row.model_id).trim())
   const upstreamVisibleEntries = upstreamDraftModels
-    .map((row, index) => ({ row, index }))
+    .map((row, index) => ({ row: { ...row, _display_model_id: displayModelId(row) }, index }))
+    .filter(({ row }) => !(previewApplyRewrite && hasRegexHit && row.is_regex !== true))
     .filter(({ row }) => modelMatchesSearch(row, upstreamSearch))
   const upstreamVisibleKeys = upstreamVisibleEntries.map(({ row, index }) => modelDraftKey(row, index))
   const upstreamVisibleSelectedCount = upstreamVisibleKeys.filter((key) => upstreamSelected.has(key)).length
@@ -4186,6 +4859,8 @@ export function UnifiedProviderModal({
       if (upstream) existingByUpstream.set(upstream, model)
     })
     setModels(upstreamDraftModels
+      // 导入只按勾选集走：开关是纯显示作用，不影响导入哪些行。
+      // 过滤 is_regex 只在定时更新（refresh_models）里做，那是数据层的事。
       .filter((row, index) => upstreamSelected.has(modelDraftKey(row, index)))
       .map((row) => {
         const upstream = safeString(row.upstream_model_id).trim()
@@ -4215,6 +4890,11 @@ export function UnifiedProviderModal({
   return (
     <Modal
       open={open}
+      titleIcon={isChannelIconConfigured(detail?.icon) ? (
+        <div style={{ width: '18px', height: '18px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, overflow: 'hidden' }}>
+          <ChannelIcon name={safeString(detail?.icon)} className="size-4" />
+        </div>
+      ) : undefined}
       title={`${title} - ${tabs.find((t) => t.key === activeTab)?.label ?? ''}`}
       titleExtra={modalWebsiteUrl ? (
         <button
@@ -4229,6 +4909,8 @@ export function UnifiedProviderModal({
       ) : undefined}
       onClose={onClose}
       maxWidth={1180}
+      fixedHeight="88vh"
+      contentOverflow="hidden"
       footer={
         <>
           {error && !loading && <div style={{ padding: '10px 14px', marginBottom: '12px', background: 'rgba(251, 113, 133, 0.1)', border: '1px solid var(--red)', borderRadius: 'var(--radius)', fontSize: '14px', color: 'var(--red)' }}>{error}</div>}
@@ -4242,6 +4924,8 @@ export function UnifiedProviderModal({
               >
                 {deleting ? <RefreshCw style={btnIcon} /> : <Trash2 style={btnIcon} />}{deleting ? '删除中...' : '删除渠道'}
               </button>
+            ) : (!templateMode && onBack) ? (
+              <button onClick={onBack} disabled={saving} style={btnGhost}><ChevronLeft style={btnIcon} />返回选择</button>
             ) : (
               <span />
             )}
@@ -4254,17 +4938,18 @@ export function UnifiedProviderModal({
         </>
       }
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', height: '100%', minHeight: 0 }}>
         {/* tab bar：tab 集由 detail（custom_channel/builtin_type）决定，detail 未到位时先占位，
-            否则内置渠道会在首屏被当作自定义渠道闪现「协议」tab。 */}
+            否则内置渠道会在首屏被当作自定义渠道闪现「协议」tab。
+            tab 栏固定不滚动，滚动条只出现在下方 tab 内容区。 */}
         {!detail ? (
-          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '6px', border: '1px solid var(--border)', borderRadius: '14px', background: 'var(--bg2)', boxShadow: '0 4px 16px rgba(0,0,0,0.04)' }}>
+          <div style={{ flexShrink: 0, display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '6px', border: '1px solid var(--border)', borderRadius: '14px', background: 'var(--bg2)', boxShadow: '0 4px 16px rgba(0,0,0,0.04)' }}>
             {[72, 56, 72, 72, 72, 72, 48].map((w, i) => (
               <div key={i} style={{ width: w, height: 32, borderRadius: 'var(--radius)', background: 'var(--border)', opacity: 0.5 }} />
             ))}
           </div>
         ) : (
-          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '6px', border: '1px solid var(--border)', borderRadius: '14px', background: 'var(--bg2)', boxShadow: '0 4px 16px rgba(0,0,0,0.04)' }}>
+          <div style={{ flexShrink: 0, display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '6px', border: '1px solid var(--border)', borderRadius: '14px', background: 'var(--bg2)', boxShadow: '0 4px 16px rgba(0,0,0,0.04)' }}>
             {tabs.map((tab) => (
               <button
                 key={tab.key}
@@ -4284,6 +4969,8 @@ export function UnifiedProviderModal({
           </div>
         )}
 
+        {/* 源码 Tab 由编辑器自己占满高度并内部滚动，外层不能再滚（否则双滚动条）。 */}
+        <div style={{ flex: '1 1 auto', minHeight: 0, overflowY: activeTab === 'code' ? 'hidden' : 'auto', paddingRight: activeTab === 'code' ? 0 : '4px' }}>
         {loading ? (
           <div style={{ color: 'var(--text2)', padding: '24px 0', fontSize: '14px' }}>正在加载...</div>
         ) : !detail ? (
@@ -4293,63 +4980,167 @@ export function UnifiedProviderModal({
           </div>
         ) : (
           <>
+            {/* 模板信息：独立 Tab，模板模式才出现。先填元信息再配渠道。 */}
+            {templateMode && activeTab === 'meta' && (
+              <SectionBlock title="模板信息">
+                <div style={{ ...panelStyle, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+                  <div>
+                    <label style={labelStyle}>模板标识（Name）</label>
+                    <input value={templateMeta.name} onChange={(e) => setTemplateMeta((p) => ({ ...p, name: e.target.value }))} placeholder="openai" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>市场 ID（留空自动生成）</label>
+                    <input value={templateMeta.id} onChange={(e) => setTemplateMeta((p) => ({ ...p, id: e.target.value }))} placeholder="local.openai" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>展示名称</label>
+                    <input value={templateMeta.display_name} onChange={(e) => setTemplateMeta((p) => ({ ...p, display_name: e.target.value }))} placeholder="留空用渠道名称" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>版本</label>
+                    <input value={templateMeta.version} onChange={(e) => setTemplateMeta((p) => ({ ...p, version: e.target.value }))} placeholder="1.0.0" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>发布状态</label>
+                    <ComboSearchSelect
+                      value={templateMeta.status}
+                      onChange={(v) => setTemplateMeta((p) => ({ ...p, status: v ?? 'published' }))}
+                      options={[
+                        { value: 'published', label: 'published（市场可见）' },
+                        { value: 'hidden', label: 'hidden（隐藏）' },
+                        { value: 'draft', label: 'draft（草稿）' },
+                      ]}
+                      contentZIndex={1101}
+                    />
+                  </div>
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <label style={labelStyle}>图标</label>
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                      <div style={{ width: '40px', height: '40px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--bg3)', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
+                        <ChannelIcon name={templateMeta.icon} className="size-5" />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => templateIconFileInputRef.current?.click()}
+                        style={{ ...btnGhost, padding: '5px 12px', fontSize: '12px', flexShrink: 0 }}
+                      >
+                        <Upload style={btnIcon} />上传图片
+                      </button>
+                      {templateMeta.icon ? (
+                        <button
+                          type="button"
+                          onClick={() => setTemplateMeta((p) => ({ ...p, icon: '' }))}
+                          style={{ ...iconActionDangerStyle, fontSize: '12px', width: 'auto', height: 'auto', padding: '3px 10px', border: '1px solid transparent', flexShrink: 0 }}
+                        >
+                          <X style={{ ...btnIcon, width: 12, height: 12 }} />清除
+                        </button>
+                      ) : null}
+                      <input
+                        ref={templateIconFileInputRef}
+                        type="file"
+                        accept="image/*"
+                        style={{ display: 'none' }}
+                        onChange={(e) => { loadIconFile(e.target.files?.[0], (value) => setTemplateMeta((p) => ({ ...p, icon: value }))); e.currentTarget.value = '' }}
+                      />
+                      <input value={templateMeta.icon} onChange={(e) => setTemplateMeta((p) => ({ ...p, icon: e.target.value }))} placeholder="bot 或 https://.../icon.svg" style={{ ...inputStyle, flex: 1 }} />
+                    </div>
+                    <div style={{ marginTop: '4px', color: 'var(--text2)', fontSize: '12px' }}>支持内置图标键、HTTPS 图片 URL 或本地上传（base64 不会导出到市场 manifest）。</div>
+                  </div>
+                  <div>
+                    <label style={labelStyle}>发布者</label>
+                    <input value={templateMeta.publisher} onChange={(e) => setTemplateMeta((p) => ({ ...p, publisher: e.target.value }))} style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>分类</label>
+                    <input value={templateMeta.category} onChange={(e) => setTemplateMeta((p) => ({ ...p, category: e.target.value }))} placeholder="openai / anthropic / custom" style={inputStyle} />
+                  </div>
+                  <div>
+                    <label style={labelStyle}>市场标签（逗号分隔）</label>
+                    <input value={templateMeta.tagsText} onChange={(e) => setTemplateMeta((p) => ({ ...p, tagsText: e.target.value }))} style={inputStyle} />
+                  </div>
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <label style={labelStyle}>一句话说明</label>
+                    <input value={templateMeta.summary} onChange={(e) => setTemplateMeta((p) => ({ ...p, summary: e.target.value }))} placeholder="这个渠道模板适用于什么场景" style={inputStyle} />
+                  </div>
+                </div>
+                <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--text2)' }}>
+                  模板只保存可移植配置，不含账号、API Key、Token、Cookie。应用模板时只更新基础配置，账号保持不变。
+                </div>
+              </SectionBlock>
+            )}
             {/* 基础配置 */}
             {activeTab === 'basic' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                {templateMode && (
-                  <SectionBlock title="模板信息">
-                    <div style={{ ...panelStyle, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
-                      <div>
-                        <label style={labelStyle}>模板标识（Name）</label>
-                        <input value={templateMeta.name} onChange={(e) => setTemplateMeta((p) => ({ ...p, name: e.target.value }))} placeholder="openai" style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>市场 ID（留空自动生成）</label>
-                        <input value={templateMeta.id} onChange={(e) => setTemplateMeta((p) => ({ ...p, id: e.target.value }))} placeholder="local.openai" style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>展示名称</label>
-                        <input value={templateMeta.display_name} onChange={(e) => setTemplateMeta((p) => ({ ...p, display_name: e.target.value }))} placeholder="留空用渠道名称" style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>版本</label>
-                        <input value={templateMeta.version} onChange={(e) => setTemplateMeta((p) => ({ ...p, version: e.target.value }))} placeholder="1.0.0" style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>发布状态</label>
-                        <select value={templateMeta.status} onChange={(e) => setTemplateMeta((p) => ({ ...p, status: e.target.value }))} style={selectStyle}>
-                          <option value="published">published（市场可见）</option>
-                          <option value="hidden">hidden（隐藏）</option>
-                          <option value="draft">draft（草稿）</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label style={labelStyle}>发布者</label>
-                        <input value={templateMeta.publisher} onChange={(e) => setTemplateMeta((p) => ({ ...p, publisher: e.target.value }))} style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>分类</label>
-                        <input value={templateMeta.category} onChange={(e) => setTemplateMeta((p) => ({ ...p, category: e.target.value }))} placeholder="openai / anthropic / custom" style={inputStyle} />
-                      </div>
-                      <div>
-                        <label style={labelStyle}>市场标签（逗号分隔）</label>
-                        <input value={templateMeta.tagsText} onChange={(e) => setTemplateMeta((p) => ({ ...p, tagsText: e.target.value }))} style={inputStyle} />
-                      </div>
-                      <div style={{ gridColumn: '1 / -1' }}>
-                        <label style={labelStyle}>一句话说明</label>
-                        <input value={templateMeta.summary} onChange={(e) => setTemplateMeta((p) => ({ ...p, summary: e.target.value }))} placeholder="这个渠道模板适用于什么场景" style={inputStyle} />
-                      </div>
+              {/* 基础信息：图标（预览/上传/输入）一排，渠道名称、跳转地址、开关一排。直接平铺，不套卡片框。 */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div>
+                  <label style={labelStyle}>图标</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <div style={{ width: '44px', height: '44px', borderRadius: '10px', border: '1px solid var(--border)', background: 'var(--bg3)', display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0 }}>
+                      <ChannelIcon name={safeString(detail.icon)} className="size-6" />
                     </div>
-                    <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--text2)' }}>
-                      模板只保存可移植配置，不含账号、API Key、Token、Cookie。应用模板时只更新基础配置，账号保持不变。
-                    </div>
-                  </SectionBlock>
-                )}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                    <button
+                      type="button"
+                      onClick={() => iconFileInputRef.current?.click()}
+                      style={{ ...btnGhost, flexShrink: 0 }}
+                    >
+                      <Upload style={btnIcon} />上传图片
+                    </button>
+                    <input
+                      ref={iconFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => { loadIconFile(e.target.files?.[0], (value) => setDetail((prev) => prev ? { ...prev, icon: value } : prev)); e.currentTarget.value = '' }}
+                    />
+                    <input value={safeString(detail.icon)} onChange={(e) => setDetail((prev) => prev ? { ...prev, icon: e.target.value } : prev)} placeholder="bot / brain 或 https://.../icon.svg" style={{ ...inputStyle, flex: '1 1 360px', minWidth: 200 }} />
+                    <button
+                      type="button"
+                      onClick={() => void convertIconUrl()}
+                      disabled={!/^https?:\/\//i.test(safeString(detail.icon).trim())}
+                      title="拉取该 URL 图片并转为内嵌 base64"
+                      style={{ ...btnGhost, flexShrink: 0, opacity: /^https?:\/\//i.test(safeString(detail.icon).trim()) ? 1 : 0.5 }}
+                    >
+                      转换图片
+                    </button>
+                    {safeString(detail.icon) ? (
+                      <button
+                        type="button"
+                        onClick={() => setDetail((prev) => prev ? { ...prev, icon: '' } : prev)}
+                        style={{ ...btnDanger, flexShrink: 0 }}
+                      >
+                        <X style={btnIcon} />清除
+                      </button>
+                    ) : null}
+                  </div>
+                  <div style={{ marginTop: '4px', color: 'var(--text2)', fontSize: '12px' }}>内置图标键、图片 URL 或本地上传（base64）。粘贴 URL 后点「转换图片」内嵌保存。</div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', alignItems: 'start' }}>
                   <div>
                     <label style={labelStyle}>渠道名称</label>
                     <input value={remarkText} onChange={(e) => setRemarkText(e.target.value)} placeholder="给渠道起个名字" style={inputStyle} />
                   </div>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                      <label style={labelStyle}>跳转地址</label>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label="跳转地址说明"
+                            style={{ display: 'inline-flex', alignItems: 'center', padding: 0, border: 0, background: 'transparent', color: 'var(--text2)', cursor: 'help' }}
+                          >
+                            <CircleQuestionMark size={14} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>配置后渠道卡片标题和弹窗标题显示跳转入口；留空保存时自动用渠道地址补齐。</TooltipContent>
+                      </Tooltip>
+                    </div>
+                    <input value={safeString(detail.website_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, website_url: e.target.value } : prev)} placeholder="https://官网或控制台" style={inputStyle} />
+                  </div>
+                </div>
+              </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                       <label style={labelStyle}>标签</label>
@@ -4371,35 +5162,205 @@ export function UnifiedProviderModal({
                       onChange={(tags) => setDetail((prev) => prev ? { ...prev, tags } : prev)}
                     />
                   </div>
+                  <div>
+                    <label style={labelStyle}>计费方式</label>
+                    <ComboSearchSelect
+                      value={safeString(detail.billing_mode) || 'token'}
+                      onChange={(v) => setDetail((prev) => prev ? { ...prev, billing_mode: v ?? 'token' } : prev)}
+                      options={[
+                        { value: 'token', label: '按 Token 计费' },
+                        { value: 'request', label: '按请求计费' },
+                      ]}
+                      contentZIndex={1101}
+                    />
+                  </div>
                 </div>
-                <div style={{ ...panelStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用渠道</span>
-                  <button onClick={() => setEnabled((v) => !v)} style={{ ...btnPrimary, background: enabled ? 'var(--green)' : 'var(--text2)', borderColor: enabled ? 'var(--green)' : 'var(--text2)' }}>{enabled ? '已启用' : '已禁用'}</button>
-                </div>
-                <div>
-                  <label style={labelStyle}>计费方式</label>
-                  <select value={safeString(detail.billing_mode) || 'token'} onChange={(e) => setDetail((prev) => prev ? { ...prev, billing_mode: e.target.value } : prev)} style={selectStyle}>
-                    <option value="token">按 Token 计费</option>
-                    <option value="request">按请求计费</option>
-                  </select>
+                <div style={{ ...panelStyle, border: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      <label style={labelStyle}>启用渠道</label>
+                      <span style={{ fontSize: '12px', color: 'var(--text2)' }}>{enabled ? '渠道已启用，对外提供服务' : '渠道已禁用，不会对外提供服务'}</span>
+                    </div>
+                    <button onClick={() => setEnabled((v) => !v)} style={{ ...btnPrimary, minWidth: '120px', background: enabled ? 'var(--green)' : 'var(--text2)', borderColor: enabled ? 'var(--green)' : 'var(--text2)' }}>{enabled ? '已启用' : '已禁用'}</button>
+                  </div>
                 </div>
 
-                <SectionBlock title="健康检查" action={<button onClick={handleHealthCheck} disabled={saving} style={btnGhost}>立即执行</button>}>
-                  <div style={{ ...panelStyle, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', alignItems: 'end' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', minHeight: '42px' }}>
-                      <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用健康检查</span>
-                      <button onClick={() => setHcEnabled((v) => !v)} style={{ ...btnPrimary, padding: '5px 12px', background: hcEnabled ? 'var(--green)' : 'var(--text2)', borderColor: hcEnabled ? 'var(--green)' : 'var(--text2)' }}>{hcEnabled ? '开' : '关'}</button>
-                    </div>
-                    <div>
-                      <label style={labelStyle}>检查间隔（分钟）</label>
-                      <input type="number" value={hcInterval} onChange={(e) => setHcInterval(safeNumber(e.target.value, 30))} style={inputStyle} />
-                    </div>
-                    <div>
-                      <label style={labelStyle}>测试模型</label>
-                      <input value={hcTestModel} onChange={(e) => setHcTestModel(e.target.value)} placeholder="留空使用默认" style={inputStyle} />
-                    </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                  <div>
+                    <label style={labelStyle}>每账号优先级</label>
+                    <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
                   </div>
-                </SectionBlock>
+                  <div>
+                    <label style={labelStyle}>每账号权重</label>
+                    <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                  </div>
+                </div>
+
+                {/* 定时检测属于基础配置；新增态也展示，保存后随渠道一起落库。 */}
+                <div style={{ ...panelStyle, border: '1px solid var(--border)' }}>
+                      <div
+                        role="button"
+                        onClick={() => setScheduledTestExpanded((v) => !v)}
+                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', cursor: 'pointer' }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--text)' }}>定时检测</span>
+                          <span style={{ fontSize: '11px', color: stEnabled ? 'var(--green)' : 'var(--text2)' }}>{stEnabled ? '已开启' : '未开启'}</span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          <span style={{ fontSize: '11px', color: 'var(--text2)' }} title="上一次定时检测到点触发的时间（服务重启后重置）">
+                            上次执行 <span style={{ color: 'var(--text)', fontWeight: 600 }}>{formatTime(detail.last_scheduled_test_at)}</span>
+                          </span>
+                          <span
+                            role="button"
+                            onClick={(e) => { e.stopPropagation(); setStEnabled((v) => !v) }}
+                            style={{ ...btnPrimary, padding: '4px 12px', background: stEnabled ? 'var(--green)' : 'var(--text2)', borderColor: stEnabled ? 'var(--green)' : 'var(--text2)', cursor: 'pointer' }}
+                          >{stEnabled ? '开' : '关'}</span>
+                          <span style={{ fontSize: '14px', color: 'var(--text2)' }}>{scheduledTestExpanded ? '▾' : '▸'}</span>
+                        </div>
+                      </div>
+                      {scheduledTestExpanded && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                          <div style={stFormGridStyle}>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>
+                                检测结果范围
+                                <span
+                                  title={'只检测成功：仅测渠道已启用、账号已认证且无冻结/冷却的账号。\n只检测异常：仅测处于冻结/冷却或认证不可用的账号。\n全部：不按当前可用状态筛选，所有启用账号都测。\n禁用渠道整体跳过；禁用账号永远跳过。'}
+                                  style={stHelpMarkStyle}
+                                >?</span>
+                              </label>
+                              <ComboSearchSelect
+                                value={stAccountFilter}
+                                onChange={(v) => setStAccountFilter((v ?? 'unavailable') as 'available' | 'unavailable' | 'all')}
+                                options={[
+                                  { value: 'available', label: '只检测成功' },
+                                  { value: 'unavailable', label: '只检测异常' },
+                                  { value: 'all', label: '成功异常都检测' },
+                                ]}
+                                contentZIndex={1101}
+                                className="h-9"
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>检测频率</label>
+                              <ComboSearchSelect
+                                value={stFreqUnit}
+                                onChange={(v) => setStFreqUnit((v ?? 'minutes') as 'daily' | 'minutes' | 'hours')}
+                                options={[
+                                  { value: 'daily', label: '每天' },
+                                  { value: 'minutes', label: '每 N 分钟' },
+                                  { value: 'hours', label: '每 N 小时' },
+                                ]}
+                                contentZIndex={1101}
+                                className="h-9"
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>间隔数字</label>
+                              <input
+                                type="number"
+                                min={1}
+                                value={stFreqUnit === 'daily' ? '' : String(stFreqValue)}
+                                disabled={stFreqUnit === 'daily'}
+                                placeholder={stFreqUnit === 'daily' ? '每天无需填写' : '请输入间隔'}
+                                onChange={(e) => setStFreqValue(Math.max(1, safeNumber(e.target.value, 30)))}
+                                style={{ ...stInputStyle, opacity: stFreqUnit === 'daily' ? 0.55 : 1 }}
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>检测账号（不选 = 全部）</label>
+                              <ComboMultiSelect
+                                value={stAccounts}
+                                onChange={(v) => setStAccounts(v)}
+                                options={stAccountsList.map((a) => ({ value: a.username, label: `${a.username}${a.switch === false ? '（已禁用）' : ''}${a.cooldown ? '（冷却中）' : ''}` }))}
+                                placeholder={stAccountsList.length === 0 ? '该渠道暂无账号' : '不选 = 该渠道全部账号'}
+                                contentZIndex={1101}
+                                className="h-9 overflow-hidden"
+                              />
+                            </div>
+                          </div>
+                          <div style={stFormGridStyle}>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>检测模型（不选 = 默认）</label>
+                              <ComboMultiSelect
+                                value={stTestModels}
+                                onChange={handleScheduledTestModelChange}
+                                options={stModelOptions}
+                                placeholder={stModelOptions.length === 0 ? '该渠道暂无模型' : '不选 = 渠道默认模型'}
+                                contentZIndex={1101}
+                                className="h-9 overflow-hidden"
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>测试类型</label>
+                              <ComboSearchSelect
+                                value={stTestType}
+                                onChange={(v) => setStTestType(v ?? 'chat')}
+                                options={stTestTypeOptions.map((o) => ({ value: o.key, label: o.label }))}
+                                contentZIndex={1101}
+                                className="h-9"
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>客户端类型</label>
+                              <ComboSearchSelect
+                                value={stClientType}
+                                onChange={(v) => setStClientType((v ?? 'none') as AccountTestClientType)}
+                                options={[
+                                  { value: 'none', label: '通用（不模拟客户端）' },
+                                  { value: 'claude-code', label: 'Claude Code' },
+                                  { value: 'codex-cli', label: 'Codex CLI' },
+                                  { value: 'codex-openai', label: 'Codex OpenAI' },
+                                  { value: 'opencode', label: 'OpenCode' },
+                                  { value: 'workbuddy', label: 'WorkBuddy (Tencent)' },
+                                ]}
+                                contentZIndex={1101}
+                                className="h-9"
+                              />
+                            </div>
+                            <div style={stFormFieldStyle}>
+                              <label style={stLabelStyle}>协议</label>
+                              <ComboSearchSelect
+                                value={stProtocol}
+                                onChange={(v) => setStProtocol(v ?? '')}
+                                options={stProtocolOptions.length > 0 ? stProtocolOptions.map((p) => ({ value: p, label: p })) : [{ value: '', label: '默认' }]}
+                                placeholder="默认"
+                                contentZIndex={1101}
+                                className="h-9"
+                              />
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <span
+                              role="button"
+                              onClick={() => setStRetainFailedLogs((v) => !v)}
+                              style={{ ...btnPrimary, padding: '4px 12px', flexShrink: 0, background: stRetainFailedLogs ? 'var(--green)' : 'var(--text2)', borderColor: stRetainFailedLogs ? 'var(--green)' : 'var(--text2)', cursor: 'pointer' }}
+                            >{stRetainFailedLogs ? '开' : '关'}</span>
+                            <span style={{ fontSize: '12px', color: 'var(--text2)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <b style={{ color: 'var(--text)' }}>保留检测日志</b>
+                              <span
+                                title="关闭后定时检测（成功与失败）都不写请求日志，「请求日志」里不再出现该渠道的检测记录。不影响手动测试与正常用户请求，也不改变冻结行为。"
+                                style={stHelpMarkStyle}
+                              >?</span>
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => void runScheduledTestNow()}
+                              disabled={stRunning || !resolvedId}
+                              title={resolvedId ? '按当前表单参数立即入队一次检测，由后台异步执行' : '保存渠道后才能立即执行'}
+                              style={{ ...btnPrimary, padding: '4px 14px', cursor: stRunning || !resolvedId ? 'not-allowed' : 'pointer', opacity: stRunning || !resolvedId ? 0.6 : 1 }}
+                            >{stRunning ? '加入中...' : '立即执行'}</button>
+                            {stRunMessage && (
+                              <span style={{ fontSize: '12px', color: stRunMessage.ok ? 'var(--green)' : 'var(--red)' }}>{stRunMessage.text}</span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
 
                 {!isCustom && (
                   <SectionBlock title="会话清理">
@@ -4418,6 +5379,18 @@ export function UnifiedProviderModal({
               </div>
             )}
 
+            {/* 源码（代码渠道专属 Tab）：四子 Tab —— 代码 / 使用说明 / 使用样例 / agent 生成。
+                代码子 Tab 贴 spec 类，保存即 exec 注册、热更新换类即时生效；以服务进程权限执行，
+                仅授权管理员可编辑。使用说明与使用样例原为弹框，现已内嵌。agent 生成子 Tab
+                用与市场管理气泡同款 AgentConversation，context=code_channel 触发服务端场景，
+                agent 按代码渠道编写规则生成 spec 源码（不自动写入，用户自行复制到「代码」子 Tab）。 */}
+            {activeTab === 'code' && (
+              <CodeChannelEditorTabs
+                value={safeString(detail.code)}
+                onChange={(v: string) => setDetail((prev) => prev ? { ...prev, code: v } : prev)}
+              />
+            )}
+
             {/* 渠道配置 */}
             {activeTab === 'config' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
@@ -4425,7 +5398,27 @@ export function UnifiedProviderModal({
                   <div style={grid2Style}>
                     <div>
                       <label style={labelStyle}>渠道地址</label>
-                      <input value={safeString(detail.base_url)} onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)} style={inputStyle} disabled={!protocolEditorEnabled} />
+                      <input
+                        value={safeString(detail.base_url)}
+                        onChange={(e) => setDetail((prev) => prev ? { ...prev, base_url: e.target.value } : prev)}
+                        onPaste={(e) => {
+                          // 粘贴以 /v1（或 /v1/）结尾的地址时直接去掉尾部 /v1：模型列表/对话路径已带 /v1 前缀，
+                          // 保留会拼出重复的 /v1。仅在确实需要裁剪时才拦截默认粘贴，避免干扰正常输入。
+                          const pasted = e.clipboardData.getData('text')
+                          if (!pasted) return
+                          const input = e.currentTarget
+                          const start = input.selectionStart ?? input.value.length
+                          const end = input.selectionEnd ?? input.value.length
+                          const combined = input.value.slice(0, start) + pasted + input.value.slice(end)
+                          const stripped = combined.replace(/\/v1\/?\s*$/i, '')
+                          if (stripped !== combined) {
+                            e.preventDefault()
+                            setDetail((prev) => prev ? { ...prev, base_url: stripped } : prev)
+                          }
+                        }}
+                        style={inputStyle}
+                        disabled={!protocolEditorEnabled}
+                      />
                     </div>
                     <div>
                       <label style={labelStyle}>超时（秒）</label>
@@ -4534,11 +5527,12 @@ export function UnifiedProviderModal({
                                 <div style={grid2Style}>
                                   <div>
                                     <label style={labelStyle}>协议</label>
-                                    <select value={cp.protocol || 'openai'} onChange={(e) => changeChatProtocol(index, e.target.value)} style={selectStyle}>
-                                      {PROTOCOL_OPTIONS.map((opt) => (
-                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                      ))}
-                                    </select>
+                                    <ComboSearchSelect
+                                      value={cp.protocol || 'openai'}
+                                      onChange={(v) => changeChatProtocol(index, v ?? 'openai')}
+                                      options={PROTOCOL_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+                                      contentZIndex={1101}
+                                    />
                                   </div>
                                   <div>
                                     <label style={labelStyle}>
@@ -4575,35 +5569,31 @@ export function UnifiedProviderModal({
                                         </Tooltip>
                                       )}
                                     </label>
-                                    <select
+                                    <ComboSearchSelect
                                       value={upstreamStreamToSelectValue(cp.upstream_stream)}
-                                      onChange={(e) => {
-                                        const next = upstreamStreamFromSelectValue(e.target.value)
-                                        setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, upstream_stream: next } : c))
-                                      }}
-                                      style={selectStyle}
-                                    >
-                                      {UPSTREAM_STREAM_OPTIONS.map((opt) => (
-                                        <option key={String(opt.value)} value={upstreamStreamToSelectValue(opt.value)}>{opt.label}</option>
-                                      ))}
-                                    </select>
+                                      onChange={(v) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, upstream_stream: upstreamStreamFromSelectValue(v ?? 'true') } : c))}
+                                      options={UPSTREAM_STREAM_OPTIONS.map((opt) => ({ value: upstreamStreamToSelectValue(opt.value), label: opt.label }))}
+                                      contentZIndex={1101}
+                                    />
                                   </div>
                                   <div>
                                     <label style={labelStyle}>客户端伪装</label>
-                                    <select value={safeString(cp.client_preset) || 'none'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, client_preset: e.target.value } : c))} style={selectStyle}>
-                                      {CLIENT_PRESET_OPTIONS.map((opt) => (
-                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                      ))}
-                                    </select>
+                                    <ComboSearchSelect
+                                      value={safeString(cp.client_preset) || 'none'}
+                                      onChange={(v) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, client_preset: v ?? 'none' } : c))}
+                                      options={CLIENT_PRESET_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+                                      contentZIndex={1101}
+                                    />
                                   </div>
                                   {(cp.protocol || 'openai') === 'anthropic' && (
                                     <div>
                                       <label style={labelStyle}>system 类型</label>
-                                      <select value={safeString(cp.system_type) || 'auto'} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, system_type: e.target.value } : c))} style={selectStyle}>
-                                        {SYSTEM_TYPE_OPTIONS.map((opt) => (
-                                          <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                        ))}
-                                      </select>
+                                      <ComboSearchSelect
+                                        value={safeString(cp.system_type) || 'auto'}
+                                        onChange={(v) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, system_type: v ?? 'auto' } : c))}
+                                        options={SYSTEM_TYPE_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+                                        contentZIndex={1101}
+                                      />
                                     </div>
                                   )}
                                   {(cp.protocol || 'openai') === 'openai' && (
@@ -4616,7 +5606,7 @@ export function UnifiedProviderModal({
                                               <CircleQuestionMark size={14} strokeWidth={1.8} />
                                             </span>
                                           </TooltipTrigger>
-                                          <TooltipContent style={{ zIndex: 1100, maxWidth: 360 }}>是否把 assistant 消息里的 reasoning_content（思考内容）透传给上游。默认勾选（原样传入）；取消勾选时会在出站请求里剥离 assistant.reasoning_content，避免思考内容回灌给上游。</TooltipContent>
+                                          <TooltipContent style={{ zIndex: 1100, maxWidth: 360 }}>是否把上一轮 AI 回复里的思考内容（思考过程）一起发给上游。默认开启（发送）；关闭后不再发送思考内容，避免思考过程被反复回灌给上游。</TooltipContent>
                                         </Tooltip>
                                       </label>
                                       <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: 'pointer', padding: '6px 0' }}>
@@ -4625,42 +5615,39 @@ export function UnifiedProviderModal({
                                           checked={cp.send_reasoning_content !== false}
                                           onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, send_reasoning_content: e.target.checked } : c))}
                                         />
-                                        {cp.send_reasoning_content !== false ? '传入（透传 assistant.reasoning_content）' : '剥离（不传思考内容）'}
+                                        {cp.send_reasoning_content !== false ? '传入思考内容' : '不传入思考内容'}
                                       </label>
                                     </div>
                                   )}
                                   <div>
                                     <label style={labelStyle}>Header 模板</label>
-                                    <select value={safeString(cp.header_template)} onChange={(e) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, header_template: e.target.value } : c))} style={selectStyle}>
-                                      <option value="">不套用模板</option>
-                                      {headerTemplates.map((tpl) => (
-                                        <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
-                                      ))}
-                                    </select>
+                                    <ComboSearchSelect
+                                      value={safeString(cp.header_template) || ''}
+                                      onChange={(v) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, header_template: v ?? '' } : c))}
+                                      options={[{ value: '', label: '不套用模板' }, ...headerTemplates.map((tpl) => ({ value: tpl.id, label: tpl.name }))]}
+                                      placeholder="不套用模板"
+                                      contentZIndex={1101}
+                                    />
                                     {templateWarnings.filter((warning) => warning.includes('Header 模板')).map((warning) => (
                                       <div key={warning} style={{ color: 'var(--yellow)', fontSize: '12px', marginTop: '4px' }}>{warning}</div>
                                     ))}
                                   </div>
                                   <div>
-                                    <label style={labelStyle}>支持模型（勾选，空=全部）</label>
-                                    <div style={{ ...panelStyle, maxHeight: '120px', overflowY: 'auto', display: 'flex', flexWrap: 'wrap', gap: '6px', padding: '6px' }}>
-                                      {models.length === 0 && <span style={{ color: 'var(--text2)', fontSize: '12px' }}>渠道下暂无模型</span>}
-                                      {models.map((m) => {
-                                        const mid = safeString(m.upstream_model_id || m.model_id)
-                                        const checked = (cp.models || []).includes(mid)
-                                        return (
-                                          <label key={mid} style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
-                                            <input type="checkbox" checked={checked} onChange={() => setChatProtocols((prev) => prev.map((c, i) => {
-                                              if (i !== index) return c
-                                              const set = new Set(c.models || [])
-                                              if (checked) set.delete(mid); else set.add(mid)
-                                              return { ...c, models: [...set] }
-                                            }))} />
-                                            {safeString(m.model_id) || mid}
-                                          </label>
-                                        )
-                                      })}
-                                    </div>
+                                    <label style={labelStyle}>支持模型（多选，空=全部）</label>
+                                    {models.length === 0 ? (
+                                      <div style={{ color: 'var(--text2)', fontSize: '12px' }}>渠道下暂无模型</div>
+                                    ) : (
+                                      <ComboMultiSelect
+                                        value={(cp.models || []).filter((mid) => models.some((m) => safeString(m.upstream_model_id || m.model_id) === mid))}
+                                        onChange={(next) => setChatProtocols((prev) => prev.map((c, i) => i === index ? { ...c, models: next } : c))}
+                                        options={models.map((m) => {
+                                          const mid = safeString(m.upstream_model_id || m.model_id)
+                                          return { value: mid, label: safeString(m.model_id) || mid }
+                                        })}
+                                        placeholder="不勾选=支持全部"
+                                        contentZIndex={1101}
+                                      />
+                                    )}
                                   </div>
                                 </div>
                               )}
@@ -4673,9 +5660,8 @@ export function UnifiedProviderModal({
                       </div>
                       <div style={grid2Style}>
                         <div>
-                          <label style={labelStyle}>模型列表路径（固定）</label>
-                          <input value={isJiekouProvider ? JIEKOU_FIXED_MODELS_URL : safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/models" disabled={isJiekouProvider} />
-                          {isJiekouProvider && <div style={{ color: 'var(--text2)', fontSize: '12px', marginTop: '4px' }}>Jiekou 模型列表由系统固定获取，前端配置不生效。</div>}
+                          <label style={labelStyle}>模型列表路径</label>
+                          <input value={safeString(detail.models_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, models_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/models" />
                         </div>
                         <div><label style={labelStyle}>图片生成路径</label><input value={safeString(detail.image_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, image_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/images/generations" /></div>
                         <div><label style={labelStyle}>视频生成路径</label><input value={safeString(detail.video_path)} onChange={(e) => setDetail((prev) => prev ? { ...prev, video_path: e.target.value } : prev)} style={inputStyle} placeholder="/v1/videos/generations" /></div>
@@ -4690,11 +5676,12 @@ export function UnifiedProviderModal({
             {/* 模型列表 */}
             {activeTab === 'models' && (
               upstreamSelectMode ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', height: '100%' }}>
                   <div style={{ ...panelStyle, display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <input value={upstreamSearch} onChange={(e) => setUpstreamSearch(e.target.value)} placeholder="搜索上游模型 / 模型 ID" style={{ ...inputStyle, flex: '1 1 260px' }} />
+                    <input value={upstreamSearch} onChange={(e) => setUpstreamSearch(e.target.value)} placeholder="搜索上游模型 / 模型 ID" style={{ ...inputStyle, flex: '0 1 220px' }} />
                     <button onClick={() => setVisibleUpstreamSelection(true)} disabled={upstreamVisibleKeys.length === 0} style={btnGhost}>全选</button>
                     <button onClick={() => setVisibleUpstreamSelection(false)} disabled={upstreamVisibleKeys.length === 0} style={btnGhost}>全取消</button>
+                    {previewRewriteToggle}
                     <span style={{ fontSize: '13px', color: 'var(--text2)', marginLeft: 'auto' }}>已选 {upstreamSelected.size} / {upstreamDraftModels.length}，当前筛选 {upstreamVisibleSelectedCount} / {upstreamVisibleKeys.length}</span>
                     <button onClick={confirmUpstreamSelection} style={btnPrimary}>确认</button>
                     <button onClick={cancelUpstreamSelection} style={btnGhost}>取消</button>
@@ -4721,12 +5708,15 @@ export function UnifiedProviderModal({
                   />
                 </div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', height: '100%' }}>
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
                     <button onClick={() => setEditingModel({ row: buildModelRow(), index: -1, isNew: true })} style={btnPrimary}>新增模型</button>
                     <button onClick={() => void handleFetchUpstreamModels()} disabled={loadingUpstreamModels} style={btnGhost}>{loadingUpstreamModels ? '拉取中...' : '获取上游模型'}</button>
                     <button onClick={() => void handleRefreshModels()} disabled={saving} style={btnGhost}>刷新并重载</button>
                     <button onClick={() => setModels([])} disabled={saving} style={btnDanger}>清空列表</button>
+                    <button onClick={() => setRewriteRulesOpen(true)} style={btnGhost}>
+                      过滤及改写规则{(detail.model_id_rewrite_rules?.length ?? 0) > 0 ? ` (${detail.model_id_rewrite_rules?.length})` : ''}
+                    </button>
                     <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text2)', cursor: 'pointer', marginLeft: 'auto' }}>
                       <input type="checkbox" checked={!!detail.auto_update_models} onChange={(e) => setDetail((prev) => prev ? { ...prev, auto_update_models: e.target.checked } : prev)} />
                       定时更新
@@ -4759,6 +5749,9 @@ export function UnifiedProviderModal({
             {activeTab === 'limits' && limitPolicy && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                 <SectionBlock title="速率限制">
+                  <div style={{ fontSize: '12px', color: 'var(--text2)', lineHeight: 1.6 }}>
+                    到量即冻结账号到窗口末：分钟/小时为滑动窗口，每天次数冻到当天结束，每天 tokens 为 24 小时滑动窗口。
+                  </div>
                   <div style={grid2Style}>
                     <div>
                       <label style={labelStyle}>每账号 RPM（次/分钟，0=不限）</label>
@@ -4777,157 +5770,43 @@ export function UnifiedProviderModal({
                       <input type="number" value={String(limitPolicy.model_tpm)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, model_tpm: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>每账号优先级</label>
-                      <input type="number" value={String(detail.account_priority ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_priority: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                      <label style={labelStyle}>每账号 RPH（次/小时，0=不限）</label>
+                      <input type="number" value={String(limitPolicy.account_rph)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_rph: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                     <div>
-                      <label style={labelStyle}>每账号权重</label>
-                      <input type="number" value={String(detail.account_weight ?? 0)} onChange={(e) => setDetail((prev) => prev ? { ...prev, account_weight: e.target.value === '' ? 0 : Number(e.target.value) } : prev)} style={inputStyle} />
+                      <label style={labelStyle}>每账号 TPH（tokens/小时，0=不限）</label>
+                      <input type="number" value={String(limitPolicy.account_tph)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_tph: safeNumber(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>每账号 RPD（次/天，0=不限）</label>
+                      <input type="number" value={String(limitPolicy.account_rpd)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_rpd: safeNumber(e.target.value) } : prev)} style={inputStyle} />
+                    </div>
+                    <div>
+                      <label style={labelStyle}>每账号 TPD（tokens/天，0=不限）</label>
+                      <input type="number" value={String(limitPolicy.account_tpd)} onChange={(e) => setLimitPolicy((prev) => prev ? { ...prev, account_tpd: safeNumber(e.target.value) } : prev)} style={inputStyle} />
                     </div>
                   </div>
                 </SectionBlock>
 
-                <SectionBlock title="冻结策略" action={<button onClick={() => setFreezeRules((prev) => { const next = [...prev, { condition: 'status_code' as const, key: '', operator: 'in' as const, value: '429', freeze_mode: 'fixed_duration' as const, freeze_seconds: 60 }]; setExpandedFreezeRules((s) => new Set([...s, prev.length])); return next; })} style={{ ...btnGhost, padding: '4px 10px', fontSize: '12px' }}>添加规则</button>}>
-                  <div style={{ ...panelStyle, display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>启用冻结策略</span>
-                      <button onClick={() => setFreezePolicyEnabled((v) => !v)} style={{ ...btnPrimary, padding: '5px 12px', background: freezePolicyEnabled ? 'var(--green)' : 'var(--text2)', borderColor: freezePolicyEnabled ? 'var(--green)' : 'var(--text2)' }}>{freezePolicyEnabled ? '开' : '关'}</button>
-                    </div>
-                    {freezeRules.length === 0 && (
-                      <div style={{ fontSize: '13px', color: 'var(--text2)', textAlign: 'center', padding: '8px' }}>暂无冻结规则</div>
-                    )}
-                    {freezeRules.map((rule, idx) => {
-                      const expanded = expandedFreezeRules.has(idx)
-                      const summary = freezeRuleSummary(rule)
-                      return (
-                        <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
-                          <div
-                            role="button"
-                            onClick={() => setExpandedFreezeRules((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(idx)) next.delete(idx)
-                              else next.add(idx)
-                              return next
-                            })}
-                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-                              <span style={{ color: 'var(--text2)', fontSize: '12px', flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
-                              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--textH)' }}>规则 {idx + 1}</span>
-                              {!expanded && <span style={{ color: 'var(--text2)', fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{summary}</span>}
-                            </div>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); setFreezeRules((prev) => prev.filter((_, i) => i !== idx)) }}
-                              style={{ ...btnDanger, padding: '3px 8px', fontSize: '12px' }}
-                            >删除</button>
-                          </div>
-                          {!expanded && (
-                            <div style={{ fontSize: '12px', color: 'var(--text2)' }}>{summary}</div>
-                          )}
-                          {expanded && (
-                            <div style={grid2Style}>
-                              <div>
-                                <label style={labelStyle}>触发条件</label>
-                                <select value={rule.condition} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => {
-                                  if (i !== idx) return item
-                                  const condition = e.target.value as ProviderLimitFreezeRule['condition']
-                                  // 切换条件时重置无关字段，避免脏数据导致后端校验失败
-                                  if (condition === 'exception') return { ...item, condition, key: '', operator: '' as ProviderLimitFreezeRule['operator'], value: '' }
-                                  if (condition === 'error_type') return { ...item, condition, key: '', operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'], value: item.value || 'upstream_incomplete_stream' }
-                                  if (condition === 'status_code') return { ...item, condition, key: '', operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'], value: item.value || '429' }
-                                  if (condition === 'body') return { ...item, condition, key: item.key || 'error.code', operator: (item.operator || '==') as ProviderLimitFreezeRule['operator'], value: item.value || '' }
-                                  return { ...item, condition, operator: (item.operator || 'in') as ProviderLimitFreezeRule['operator'] }
-                                }))} style={selectStyle}>
-                                  <option value="status_code">状态码</option>
-                                  <option value="headers">响应头</option>
-                                  <option value="exception">异常</option>
-                                  <option value="error_type">错误类型</option>
-                                  <option value="body">响应体</option>
-                                </select>
-                              </div>
-                              {rule.condition !== 'exception' && (
-                                <div>
-                                  <label style={labelStyle}>比较运算</label>
-                                  <select value={rule.operator} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, operator: e.target.value as ProviderLimitFreezeRule['operator'] } : item))} style={selectStyle}>
-                                    <option value="in">包括 (多值，逗号分隔)</option>
-                                    <option value="==">等于 (==)</option>
-                                    <option value="!=">不等于 (!=)</option>
-                                    <option value="<=">小于等于 (≤)</option>
-                                    <option value=">=">大于等于 (≥)</option>
-                                    <option value="<">小于 (&lt;)</option>
-                                    <option value=">">大于 (&gt;)</option>
-                                    <option value="exists">存在</option>
-                                    <option value="contains">包含</option>
-                                  </select>
-                                </div>
-                              )}
-                              {rule.condition === 'headers' && (
-                                <div>
-                                  <label style={labelStyle}>匹配字段</label>
-                                  <input value={rule.key} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, key: e.target.value } : item))} placeholder="header 名" style={inputStyle} />
-                                </div>
-                              )}
-                              {rule.condition === 'status_code' && (
-                                <div>
-                                  <label style={labelStyle}>匹配值</label>
-                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder={rule.operator === 'in' ? '如 429,500,502（逗号分隔多个）' : '如 429'} style={inputStyle} />
-                                </div>
-                              )}
-                              {rule.condition === 'headers' && (
-                                <div>
-                                  <label style={labelStyle}>匹配值</label>
-                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder="如 429" style={inputStyle} />
-                                </div>
-                              )}
-                              {rule.condition === 'error_type' && (
-                                <div>
-                                  <label style={labelStyle}>错误码</label>
-                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder="如 upstream_incomplete_stream" list="freeze-error-code-options" style={inputStyle} />
-                                  <datalist id="freeze-error-code-options">
-                                    <option value="upstream_incomplete_stream" />
-                                    <option value="upstream_incomplete_usage" />
-                                    <option value="upstream_empty_non_stream_response" />
-                                  </datalist>
-                                </div>
-                              )}
-                              {rule.condition === 'body' && (
-                                <div>
-                                  <label style={labelStyle}>字段路径</label>
-                                  <input value={rule.key} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, key: e.target.value } : item))} placeholder="如 error.code / error.message / request_id" style={inputStyle} />
-                                </div>
-                              )}
-                              {rule.condition === 'body' && (
-                                <div>
-                                  <label style={labelStyle}>匹配值</label>
-                                  <input value={rule.value} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, value: e.target.value } : item))} placeholder={rule.operator === 'contains' ? '如 exceeded（消息包含的子串）' : rule.operator === 'in' ? '如 insufficient_quota,rate_limit（逗号分隔多个）' : '如 insufficient_quota'} style={inputStyle} />
-                                </div>
-                              )}
-                              <div>
-                                <label style={labelStyle}>冻结方式</label>
-                                <select value={rule.freeze_mode} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_mode: e.target.value as ProviderLimitFreezeRule['freeze_mode'], freeze_seconds: e.target.value === 'no_freeze' ? 0 : item.freeze_seconds } : item))} style={selectStyle}>
-                                  <option value="no_freeze">不冻结</option>
-                                  <option value="fixed_duration">冻结账号固定时长</option>
-                                  <option value="account_daily">账号当日不可用</option>
-                                  <option value="account_model_daily">账号对应模型当日不可用</option>
-                                  <option value="account_model_fixed">账号对应模型固定时长冻结</option>
-                                  <option value="account_model_weekly">账号对应模型本周内不可用</option>
-                                  <option value="account_model_monthly">账号对应模型本月内不可用</option>
-                                  <option value="account_permanent">账号永久冻结</option>
-                                  <option value="channel_fixed">渠道固定时长冻结</option>
-                                  <option value="channel_model_fixed">渠道对应模型固定时长冻结</option>
-                                </select>
-                              </div>
-                              {FREEZE_MODES_WITH_SECONDS.includes(rule.freeze_mode) && (
-                                <div>
-                                  <label style={labelStyle}>冻结秒数</label>
-                                  <input type="number" value={String(rule.freeze_seconds)} onChange={(e) => setFreezeRules((prev) => prev.map((item, i) => i === idx ? { ...item, freeze_seconds: safeNumber(e.target.value, 60) } : item))} style={inputStyle} />
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
+                <SectionBlock title="冻结策略">
+                  <FreezePolicyEditor
+                    value={{ enabled: freezePolicyEnabled, rules: freezeRules }}
+                    onChange={(next) => {
+                      setFreezePolicyEnabled(next.enabled)
+                      setFreezeRules(next.rules)
+                    }}
+                  />
+                  {/* 渠道级开关：控制失败命中冻结规则时，已冻结对象是否按新周期刷新 TTL（与规则同存于 freeze_policy）。 */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px', background: 'var(--bg3)', borderRadius: 'var(--radius)', border: '1px solid var(--border)', marginTop: '10px' }}>
+                    <span
+                      role="button"
+                      onClick={() => setFreezeRefreshOnFailure((v) => !v)}
+                      style={{ ...btnPrimary, padding: '4px 12px', background: freezeRefreshOnFailure ? 'var(--green)' : 'var(--text2)', borderColor: freezeRefreshOnFailure ? 'var(--green)' : 'var(--text2)', cursor: 'pointer', flex: '0 0 auto' }}
+                    >{freezeRefreshOnFailure ? '开' : '关'}</span>
+                    <span style={{ fontSize: '12px', color: 'var(--text2)', lineHeight: 1.5 }}>
+                      <b style={{ color: 'var(--text)' }}>失败刷新冻结周期</b>：开 → 每次失败命中规则都按新周期重设冻结 TTL；关 → 已冻结对象保留剩余时间，不被后续失败刷新（未冻结对象仍正常冻结）。对所有请求生效，含定时检测。
+                      <span title="渠道级属性，随冻结策略一起保存；对正常请求、定时检测、响应头规则一视同仁。检测/请求成功仍会解除临时冻结和账号永久冻结，不受此开关影响。" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 14, height: 14, marginLeft: 4, borderRadius: '50%', border: '1px solid var(--border)', fontSize: 10, color: 'var(--text2)', cursor: 'help' }}>?</span>
+                    </span>
                   </div>
                 </SectionBlock>
               </div>
@@ -4961,7 +5840,11 @@ export function UnifiedProviderModal({
             {/* 测试 */}
             {activeTab === 'test' && (
               resolvedId
-                ? <AccountTestTab providerId={resolvedId} protocol={safeString(detail.protocol) || null} active={open && activeTab === 'test'} />
+                ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', height: '100%' }}>
+                    <AccountTestTab providerId={resolvedId} protocol={safeString(detail.protocol) || null} active={open && activeTab === 'test'} />
+                  </div>
+                )
                 : <div style={{ ...panelStyle, color: 'var(--text2)', textAlign: 'center', fontSize: '13px', padding: '32px 16px' }}>渠道创建后才能测试。</div>
             )}
           </>
@@ -5037,16 +5920,14 @@ export function UnifiedProviderModal({
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', borderTop: '1px solid var(--border)', paddingTop: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '12px', color: 'var(--text2)' }}>测试账号</span>
-              <select
+              <ComboSearchSelect
                 value={detectUsername}
-                onChange={(e) => setDetectUsername(e.target.value)}
+                onChange={(v) => setDetectUsername(v ?? '')}
                 disabled={detectLoading || detectAccounts.length === 0}
-                style={{ padding: '3px 8px', fontSize: '12px', borderRadius: 'var(--radius)', border: '1px solid var(--border)', background: 'var(--bg2)', color: 'var(--text)', maxWidth: 180 }}
-              >
-                {detectAccounts.length === 0 ? <option value="">无可用账号</option> : detectAccounts.map((a) => (
-                  <option key={a.username} value={a.username}>{a.username}</option>
-                ))}
-              </select>
+                options={detectAccounts.map((a) => ({ value: a.username, label: a.username }))}
+                placeholder="无可用账号"
+                contentZIndex={1101}
+              />
               <span style={{ fontSize: '12px', color: 'var(--text2)', marginLeft: '4px' }}>测试窗口大小</span>
               <input
                 type="number"
@@ -5115,6 +5996,24 @@ export function UnifiedProviderModal({
           setEditingModel(null)
         }}
       />
+
+      {/* 过滤及改写规则：改动直接落草稿，跟随渠道「保存」一起提交 */}
+      <Modal
+        open={rewriteRulesOpen && !!detail}
+        title="过滤及改写规则"
+        onClose={() => setRewriteRulesOpen(false)}
+        maxWidth={760}
+        footer={<button onClick={() => setRewriteRulesOpen(false)} style={btnPrimary}>完成</button>}
+      >
+        <ModelIdRewriteEditor
+          value={detail?.model_id_rewrite_rules ?? []}
+          templates={modelRuleTemplates}
+          onChange={(entries: ModelIdRewriteEntry[]) =>
+            setDetail((prev) => prev ? { ...prev, model_id_rewrite_rules: entries } : prev)
+          }
+        />
+      </Modal>
+      </div>
     </Modal>
   )
 }
@@ -5129,7 +6028,6 @@ const PROTOCOL_OPTIONS = [
 // 各协议的默认路径。来源：providers/custom.py 与各内置 provider 的 setdefault 默认值。
 // 注意：gemini 的聊天地址是按 {model}:generateContent 动态拼接的（见 gemini_proto.py 的
 // gemini_stream_url/gemini_nonstream_url），后端不读协议行的 path，故留空并在 UI 上禁用输入。
-const JIEKOU_FIXED_MODELS_URL = 'https://api-server.highwayapi.ai/v1/free-trial/models'
 
 // 路径写法是模板（含占位符）的协议：占位符给出通用写法，细节走问号提示。
 // gemini 把模型名与流式方法写在 URL 里，故 path 支持 {model}/{method} 占位符，
@@ -5263,55 +6161,45 @@ const CLIENT_PRESET_OPTIONS = [
   { value: 'workbuddy', label: 'WorkBuddy (Tencent)' },
 ]
 
+// 出站思考默认值档位（OpenAI 协议 reasoning_effort；与 thinking 二选一）。
+const REASONING_EFFORT_OPTIONS = [
+  { value: '', label: '不设置' },
+  { value: 'none', label: 'none' },
+  { value: 'minimal', label: 'minimal' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'xhigh', label: 'xhigh' },
+]
+
 // category: 1 = CustomProvider 继承（可改超时/定时更新/客户端伪装/兼容模式）
 // category: 2 = BaseProvider 直接继承（可改超时/定时更新）
 const BUILTIN_TYPE_OPTIONS = [
-  { value: '', label: '自定义', category: 0 },
-  { value: 'kimi-ai', label: 'Kimi AI', category: 1 },
+  { value: '', label: '通用渠道', category: 0 },
   { value: 'cloudflare', label: 'Cloudflare Workers AI', category: 1 },
-  { value: 'copilot', label: 'GitHub Copilot', category: 1 },
-  { value: 'codex', label: 'OpenAI Codex', category: 1 },
-  { value: 'codebuddy', label: 'CodeBuddy (Tencent)', category: 1 },
-  { value: 'qwen', label: '通义千问', category: 2 },
-  { value: 'xiaomi', label: 'mimo studio', category: 2 },
-  { value: 'eaichat', label: '云智助手', category: 2 },
-  { value: 'jiekou', label: 'Jiekou AI', category: 1 },
-  { value: 'puter', label: 'Puter AI', category: 2 },
-  { value: 'gemini', label: 'Google Gemini', category: 2 },
-  { value: 'tabbit', label: 'Tabbit AI', category: 2 },
-  { value: 'mimocode-free', label: 'MiMoCode Free', category: 2 },
+  // 自定义渠道（原「代码渠道」）：贴一个 spec 类即跑（底层适配器是 CustomProvider 子类，没写的钩子回落配置驱动）。
+  // 归 category 2 表示「请求行为可被贴的代码接管」；协议配置仍完整开放，spec 未覆盖时框架按它发上游。
+  // 原先硬编码的 copilot/codebuddy/eaichat 下拉项已下架为自定义渠道，不再在此枚举。
+  { value: 'code', label: '自定义渠道', category: 2 },
 ]
 
-// 继承 CustomProvider 且走标准自定义渠道口径的内置渠道：在前端可完整编辑协议配置
-// （base_url / 路径 / 对话协议行等），与自定义渠道一致。模型列表路径对 jiekou 仅作展示，
-// 实际拉取仍由后端写死的固定接口完成（前端值不生效）。
-const PROTOCOL_EDITABLE_BUILTIN_TYPES = new Set(['jiekou'])
+// 继承 CustomProvider 且走标准通用渠道口径的内置渠道：在前端可完整编辑协议配置
+// （base_url / 路径 / 对话协议行等），与通用渠道一致。
+// 自定义渠道的 spec 类没覆盖聊天钩子时完全走配置驱动，覆盖了也常读 base_url/协议行，
+// 故同样暴露完整协议编辑（base_url 校验在 handleSave 单独豁免）。
+const PROTOCOL_EDITABLE_BUILTIN_TYPES = new Set<string>(['code'])
 
-// 判断渠道类别：0=自定义，1=CustomProvider继承，2=BaseProvider继承
+// 判断渠道类别：0=通用渠道，1=CustomProvider继承，2=BaseProvider继承
 function getProviderCategory(builtinType: string): number {
   if (!builtinType) return 0
   return BUILTIN_TYPE_OPTIONS.find((o) => o.value === builtinType)?.category ?? 0
 }
 
-// 该内置渠道是否在前端暴露完整协议配置编辑（与自定义渠道一致）。
-// category 0（自定义）恒为 true；内置渠道仅 PROTOCOL_EDITABLE_BUILTIN_TYPES 命中时为 true。
+// 该内置渠道是否在前端暴露完整协议配置编辑（与通用渠道一致）。
+// category 0（通用渠道）恒为 true；内置渠道仅 PROTOCOL_EDITABLE_BUILTIN_TYPES 命中时为 true。
 function isProtocolEditableBuiltin(builtinType?: string | null): boolean {
   if (!builtinType) return false
   return PROTOCOL_EDITABLE_BUILTIN_TYPES.has(builtinType)
-}
-
-const BUILTIN_COLORS: Record<string, string> = {
-  'kimi-ai': '#3b82f6',
-  'cloudflare': '#f59e0b',
-  'edgeone-ai': '#06b6d4',
-  'mimocode-free': '#8b5cf6',
-  'copilot': '#10b981',
-  'codex': '#10b981',
-  'atomcode': '#6366f1',
-  'codebuddy': '#0ea5e9',
-  'qwen': '#ec4899',
-  'xiaomi': '#f97316',
-  'gemini': '#a78bfa',
 }
 
 function ProviderCard({
@@ -5332,6 +6220,10 @@ function ProviderCard({
   const status = getProviderStatus(provider)
   const statusColor = getStatusColor(status)
   const title = provider.remark || '未命名渠道'
+  const websiteUrl = safeString(provider.website_url).trim()
+  // 未配置（或配置了无法识别的值）时整个图标位不渲染，不用默认图标兜底。
+  const iconValue = safeString(provider.icon).trim()
+  const hasIcon = isChannelIconConfigured(iconValue)
 
   const accountStats = [
     { label: '账号', value: provider.account_count ?? 0, tone: 'default' as const },
@@ -5359,71 +6251,102 @@ function ProviderCard({
           background: 'linear-gradient(135deg, var(--surface2) 0%, var(--surface) 100%)',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {provider.base_url ? (
-              <a
-                href={provider.base_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => e.stopPropagation()}
-                style={{
-                  fontSize: '16px',
-                  fontWeight: 750,
-                  color: status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)',
-                  marginBottom: '4px',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  display: 'block',
-                  textDecoration: 'none',
-                }}
-                title={`${title}\n${provider.base_url}`}
-                onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--blue)' }}
-                onMouseLeave={(e) => { e.currentTarget.style.color = status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)' }}
-              >
-                {title}
-                {status === 'disabled' && (
-                  <span style={{ fontSize: '12px', color: 'var(--red)', fontWeight: 500, marginLeft: '8px' }}>已禁用</span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
+              <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {hasIcon && (
+                  <div
+                    style={{
+                      flexShrink: 0,
+                      width: 20,
+                      height: 20,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <ChannelIcon name={iconValue} className="size-5" />
+                  </div>
                 )}
-              </a>
-            ) : (
-              <div
-                style={{
-                  fontSize: '16px',
-                  fontWeight: 750,
-                  color: status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)',
-                  marginBottom: '4px',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={title}
-              >
-                {title}
-                {status === 'disabled' && (
-                  <span style={{ fontSize: '12px', color: 'var(--red)', fontWeight: 500, marginLeft: '8px' }}>已禁用</span>
+                {websiteUrl ? (
+                  <a
+                    href={websiteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      fontSize: '16px',
+                      fontWeight: 750,
+                      color: status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      flex: 1,
+                      minWidth: 0,
+                      textDecoration: 'none',
+                    }}
+                    title={`${title}\n${websiteUrl}`}
+                    onMouseEnter={(e) => { e.currentTarget.style.color = 'var(--blue)' }}
+                    onMouseLeave={(e) => { e.currentTarget.style.color = status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)' }}
+                  >
+                    {title}
+                  </a>
+                ) : (
+                  <div
+                    style={{
+                      fontSize: '16px',
+                      fontWeight: 750,
+                      color: status === 'disabled' || status === 'error' ? 'var(--text2)' : 'var(--textH)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                    title={title}
+                  >
+                    {title}
+                  </div>
                 )}
               </div>
-            )}
+              <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ color: statusColor, fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap' }}>{getStatusLabel(status)}</span>
+                <button
+                  onClick={() => onToggle(provider.id, provider.enabled)}
+                  disabled={isLoading}
+                  title={provider.enabled ? '点击禁用该渠道' : '点击启用该渠道'}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    height: '24px',
+                    padding: '0 10px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    borderRadius: '999px',
+                    cursor: isLoading ? 'not-allowed' : 'pointer',
+                    border: '1px solid',
+                    transition: 'all 0.12s',
+                    opacity: isLoading ? 0.6 : 1,
+                    background: provider.enabled ? 'color-mix(in srgb, var(--green) 12%, transparent)' : 'color-mix(in srgb, var(--blue) 12%, transparent)',
+                    color: provider.enabled ? 'var(--green)' : 'var(--blue)',
+                    borderColor: provider.enabled ? 'color-mix(in srgb, var(--green) 40%, var(--border))' : 'color-mix(in srgb, var(--blue) 40%, var(--border))',
+                  }}
+                >
+                  <span style={{ width: 6, height: 6, borderRadius: '999px', background: 'currentColor', flexShrink: 0 }} />
+                  {provider.enabled ? '禁用' : '启用'}
+                </button>
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '10px' }}>
+              {normalizeProviderTags(provider.tags).map((tag) => (
+                <span key={tag} style={{ ...tagBase, ...providerTagColor(tag), fontWeight: 500 }}>
+                  {tag}
+                </span>
+              ))}
+            </div>
           </div>
-          <div style={{ flexShrink: 0 }}>
-            <StatusTag label={getStatusLabel(status)} color={statusColor} />
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '10px' }}>
-          <span style={{ ...tagBase, fontSize: '12px' }}>
-            {formatProviderType(provider)}
-          </span>
-          {!provider.custom_channel && provider.builtin_type && (
-            <BuiltinTypeTag builtinType={provider.builtin_type} />
-          )}
-          {normalizeProviderTags(provider.tags).map((tag) => (
-            <span key={tag} style={{ ...tagBase, ...providerTagColor(tag), fontWeight: 500 }}>
-              {tag}
-            </span>
-          ))}
-        </div>
       </div>
 
       <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1 }}>
@@ -5478,19 +6401,6 @@ function ProviderCard({
         <button onClick={() => onCopy(provider)} disabled={isLoading} style={{ ...btnGhost, flex: 1, minWidth: '52px' }}>
           复制
         </button>
-        <button
-          onClick={() => onToggle(provider.id, provider.enabled)}
-          disabled={isLoading}
-          style={{
-            ...btnPrimary,
-            background: provider.enabled ? 'transparent' : 'var(--blue)',
-            color: provider.enabled ? 'var(--blue)' : '#fff',
-            flex: 1,
-            minWidth: '52px',
-          }}
-        >
-          {provider.enabled ? '禁用' : '启用'}
-        </button>
         <button onClick={() => onDelete(provider.id)} disabled={isLoading} style={{ ...btnDanger, flex: 1, minWidth: '52px' }}>
           删除
         </button>
@@ -5508,8 +6418,8 @@ export function Channels() {
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({})
   const [search, setSearch] = useState(providerParam)
   const [statusFilter, setStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'frozen' | 'authenticated' | 'unauthenticated' | 'expired'>('all')
-  const [typeFilter, setTypeFilter] = useState<'all' | 'custom' | 'builtin'>('all')
-  const [viewFilter, setViewFilter] = useState<ProviderViewFilter>('all')
+  const [typeFilter, setTypeFilter] = useState<ProviderTypeFilter>('all')
+  const [protocolFilter, setProtocolFilter] = useState<ProviderProtocolFilter>('all')
   const [sortBy, setSortBy] = useState<ProviderSortKey>('updated')
   const [modelFilter, setModelFilter] = useState('')
   const [selectedTags, setSelectedTags] = useState<ProviderTagFilterValue[]>([])
@@ -5519,6 +6429,9 @@ export function Channels() {
   const [initialBuiltinType, setInitialBuiltinType] = useState('')
   const [catalogOpen, setCatalogOpen] = useState(false)
   const [createPreset, setCreatePreset] = useState<ProviderCreatePreset | null>(null)
+  // 标记 createPreset 来源：'catalog' = 从渠道目录新选（自定义/内置模板，timeout 应走前端默认 120）；
+  // 'copy' = 复制现有渠道（必须保留源 timeout）。用于 initCreate 区分两条路径。
+  const [createPresetOrigin, setCreatePresetOrigin] = useState<'catalog' | 'copy' | null>(null)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [lastRefreshTime, setLastRefreshTime] = useState<Date | null>(null)
 
@@ -5564,7 +6477,7 @@ export function Channels() {
     setModelFilter('')
     setStatusFilter('all')
     setTypeFilter('all')
-    setViewFilter('all')
+    setProtocolFilter('all')
     setSelectedTags([])
   }, [searchParams])
 
@@ -5651,6 +6564,8 @@ export function Channels() {
           enabled: detail.enabled,
           protocol: detail.protocol,
           base_url: detail.base_url || '',
+          website_url: detail.website_url,
+          icon: detail.icon,
           chat_path: detail.chat_path,
           models_path: detail.models_path,
           image_path: detail.image_path,
@@ -5665,13 +6580,27 @@ export function Channels() {
           account_priority: detail.account_priority,
           account_weight: detail.account_weight,
           auto_update_models: detail.auto_update_models,
+          model_id_rewrite_rules: normalizeModelIdRewriteRules(detail.model_id_rewrite_rules),
           accounts: accounts.map((a) => ({ api_key: safeString(a.password ?? a.api_key ?? a.key), username: safeString(a.username) })),
           models: detail.models ?? [],
+          // 复制时原样带过：能力开关、健康检查、定时检测、会话清理此前被漏带，
+          // 源渠道配了也会在新建草稿里丢失。
+          supports_image_generation: detail.supports_image_generation,
+          supports_video_generation: detail.supports_video_generation,
+          supports_tts: detail.supports_tts,
+          health_check: detail.health_check,
+          scheduled_test: detail.scheduled_test,
+          clear_conversation: detail.clear_conversation,
         })
+        setCreatePresetOrigin('copy')
         setInitialBuiltinType('')
         setCreateModalOpen(true)
       } catch (err) {
-        setError(err instanceof Error ? `复制渠道失败: ${err.message}` : '复制渠道失败')
+        // 复制失败必须显式提示：页面级 error 只在 providers.length===0 分支渲染，
+        // 列表非空时它会被吞掉，用户点击「复制」后毫无反馈，看不到弹框也看不到错误。
+        const msg = err instanceof Error ? err.message : '复制渠道失败'
+        window.alert(`复制渠道失败: ${msg}`)
+        setError(`复制渠道失败: ${msg}`)
       } finally {
         setActionLoading((prev) => {
           const next = { ...prev }
@@ -5709,17 +6638,19 @@ export function Channels() {
     return true
   }
 
-  const matchesViewFilter = (p: ProviderSummary, filter: ProviderViewFilter) => {
+  const matchesTypeFilter = (p: ProviderSummary, filter: ProviderTypeFilter) => {
     if (filter === 'all') return true
-    if (filter === 'custom') return p.custom_channel
-    if (filter === 'builtin') return !p.custom_channel
-    const protocol = (p.protocol || '').toLowerCase()
-    if (filter === 'openai') return protocol === 'openai'
-    if (filter === 'qwen') return protocol === 'qwen'
-    if (filter === 'cloudflare') return protocol === 'cloudflare'
-    if (filter === 'gemini') return protocol === 'gemini'
-    if (filter === 'other') return protocol.length > 0 && !['openai', 'qwen', 'cloudflare', 'gemini'].includes(protocol)
+    if (filter === 'generic') return p.custom_channel === true
+    if (filter === 'custom') return p.builtin_type === 'code'
+    if (filter === 'builtin') return !p.custom_channel && !!p.builtin_type && p.builtin_type !== 'code'
     return true
+  }
+
+  const matchesProtocolFilter = (p: ProviderSummary, filter: ProviderProtocolFilter) => {
+    if (filter === 'all') return true
+    const protocol = (p.protocol || '').toLowerCase()
+    if (filter === 'other') return protocol.length > 0 && !KNOWN_PROTOCOL_FILTERS.includes(protocol)
+    return protocol === filter
   }
 
   const availableTags = useMemo(() => {
@@ -5744,11 +6675,8 @@ export function Channels() {
     }
 
     result = result.filter((p) => matchesStatusFilter(p, statusFilter))
-    result = result.filter((p) => matchesViewFilter(p, viewFilter))
-
-    if (typeFilter !== 'all') {
-      result = result.filter((p) => p.type === typeFilter)
-    }
+    result = result.filter((p) => matchesTypeFilter(p, typeFilter))
+    result = result.filter((p) => matchesProtocolFilter(p, protocolFilter))
 
     if (selectedTags.length > 0) {
       result = result.filter((provider) => {
@@ -5779,7 +6707,7 @@ export function Channels() {
       }
     })
     return sorted
-  }, [providers, search, modelFilter, selectedTags, statusFilter, typeFilter, viewFilter, sortBy])
+  }, [providers, search, modelFilter, selectedTags, statusFilter, typeFilter, protocolFilter, sortBy])
 
   const summary = useMemo(() => {
     const totalProviders = providers.length
@@ -5802,7 +6730,7 @@ export function Channels() {
   }, [providers])
 
   const activeProviderQuery = searchParams.get('provider')?.trim() || ''
-  const hasActiveFilter = search || modelFilter || selectedTags.length > 0 || statusFilter !== 'all' || typeFilter !== 'all' || viewFilter !== 'all' || providerParam
+  const hasActiveFilter = search || modelFilter || selectedTags.length > 0 || statusFilter !== 'all' || typeFilter !== 'all' || protocolFilter !== 'all' || providerParam
 
   return (
     <AdminPage
@@ -5890,31 +6818,31 @@ export function Channels() {
             </select>
             <select
               value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
-              style={{ ...selectStyle, width: '120px', minWidth: '120px' }}
+              onChange={(e) => setTypeFilter(e.target.value as ProviderTypeFilter)}
+              style={{ ...selectStyle, width: '140px', minWidth: '140px' }}
             >
               <option value="all">全部类型</option>
-              <option value="custom">自定义</option>
+              <option value="generic">通用渠道</option>
+              <option value="custom">自定义渠道</option>
               <option value="builtin">内置</option>
             </select>
             <select
-              value={viewFilter}
-              onChange={(e) => setViewFilter(e.target.value as ProviderViewFilter)}
+              value={protocolFilter}
+              onChange={(e) => setProtocolFilter(e.target.value as ProviderProtocolFilter)}
               style={{ ...selectStyle, width: '140px', minWidth: '140px' }}
             >
-              <option value="all">全部视图</option>
-              <option value="custom">只看自定义</option>
-              <option value="builtin">只看内置</option>
+              <option value="all">全部协议</option>
               <option value="openai">OpenAI</option>
-              <option value="qwen">Qwen</option>
-              <option value="cloudflare">Cloudflare</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="responses">Responses</option>
               <option value="gemini">Gemini</option>
+              <option value="cloudflare">Cloudflare</option>
               <option value="other">其他协议</option>
             </select>
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as ProviderSortKey)}
-              style={{ ...selectStyle, width: '140px', minWidth: '140px' }}
+              style={{ ...selectStyle, width: '190px', minWidth: '190px' }}
               title="排序方式"
             >
               {PROVIDER_SORT_OPTIONS.map((opt) => (
@@ -5934,7 +6862,7 @@ export function Channels() {
                   setSelectedTags([])
                   setStatusFilter('all')
                   setTypeFilter('all')
-                  setViewFilter('all')
+                  setProtocolFilter('all')
                   setSortBy('updated')
                   if (providerParam) setSearchParams((current) => {
                     const next = new URLSearchParams(current)
@@ -6016,6 +6944,7 @@ export function Channels() {
         onOpenChange={setCatalogOpen}
         onSelect={(entry) => {
           setCreatePreset(entry.preset)
+          setCreatePresetOrigin('catalog')
           setInitialBuiltinType(entry.builtin_type || '')
           setCreateModalOpen(true)
         }}
@@ -6027,7 +6956,14 @@ export function Channels() {
         initialTab="basic"
         initialBuiltinType={initialBuiltinType}
         presetData={createPreset}
-        onClose={() => { setCreateModalOpen(false); setCreatePreset(null); setInitialBuiltinType('') }}
+        presetFromCatalog={createPresetOrigin === 'catalog'}
+        onClose={() => { setCreateModalOpen(false); setCreatePreset(null); setCreatePresetOrigin(null); setInitialBuiltinType('') }}
+        onBack={() => {
+          // 退回渠道类型选择：关掉新建弹框、保留 preset 以便重新进，
+          // 重新打开选择器（onSelect 时没关它，但用户可能手动关过）。
+          setCreateModalOpen(false)
+          setCatalogOpen(true)
+        }}
         onChanged={() => { void loadProviders() }}
       />
     </AdminPage>

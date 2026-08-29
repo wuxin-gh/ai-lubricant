@@ -102,36 +102,31 @@ export interface McpPrincipal {
   name: string
   description: string
   enabled: boolean
-  chat_enabled: boolean
+  chat_enabled?: boolean
   token: string
   token_hint?: string
-  token_status: "active" | "disabled"
+  token_status?: "active" | "disabled"
   expires_at?: string | null
-  owner_user_id: string
-  masked: boolean
+  owner_user_id?: string | null
+  masked?: boolean
+  created_at?: string | null
+  updated_at?: string | null
+  /** 用途：用户侧创建只能是 external；agent/task 只读。 */
+  usage_type?: "agent" | "external" | "task"
 }
 
-export interface McpGrantChild {
-  child_kind: "cdp_client" | "mail_account" | "mail_address" | "tool_method"
-  child_id: number
-  child_name?: string | null
-}
-
-export interface McpPrincipalGrant {
-  id?: number
-  resource_kind: "service" | "builtin_instance"
-  resource_id: number
-  child_mode: "all" | "selected" | "none"
-  enabled: boolean
-  children: McpGrantChild[]
+export interface McpPrincipalParam {
+  param_key: string
+  param_value: string
+  created_at?: string | null
 }
 
 export interface McpAuthorizationResource {
   resource_kind: "service" | "builtin_instance"
   resource_id: number
-  resource_type: "service" | "cdp" | "mail"
+  resource_type: "service" | "cdp" | "mail" | "device"
   name: string
-  children: Array<{ child_kind: McpGrantChild["child_kind"]; child_id: number; name: string }>
+  children: Array<{ child_kind: "cdp_client" | "mail_account" | "mail_address" | "device" | "tool_method"; child_id: number; name: string }>
 }
 
 const principalFetch = async <T>(path: string, init?: RequestInit): Promise<T> => {
@@ -158,7 +153,11 @@ export function listMcpPrincipals(): Promise<{ principals: McpPrincipal[] }> {
   return principalFetch("", undefined)
 }
 
-export function createMcpPrincipal(payload: { name: string; description?: string; enabled?: boolean }): Promise<McpPrincipal> {
+export function getMcpRuntimeAddress(): Promise<{ port: number; display_host: string; connection_base: string }> {
+  return principalFetch("/runtime-address", undefined)
+}
+
+export function createMcpPrincipal(payload: { name: string; description?: string; enabled?: boolean; usage_type?: "agent" | "external" }): Promise<McpPrincipal> {
   return principalFetch("", { method: "POST", body: JSON.stringify(payload) })
 }
 
@@ -170,12 +169,16 @@ export function rotateMcpPrincipalToken(id: number): Promise<McpPrincipal> {
   return principalFetch(`/${id}/rotate-token`, { method: "POST" })
 }
 
-export function listMcpPrincipalGrants(id: number): Promise<{ grants: McpPrincipalGrant[] }> {
-  return principalFetch(`/${id}/grants`)
+export function deleteMcpPrincipal(id: number): Promise<{ deleted: boolean }> {
+  return principalFetch(`/${id}`, { method: "DELETE" })
 }
 
-export function replaceMcpPrincipalGrants(id: number, grants: McpPrincipalGrant[]): Promise<{ grants: McpPrincipalGrant[] }> {
-  return principalFetch(`/${id}/grants`, { method: "PUT", body: JSON.stringify({ grants }) })
+export function listMcpPrincipalParams(id: number): Promise<{ params: McpPrincipalParam[] }> {
+  return principalFetch(`/${id}/params`)
+}
+
+export function replaceMcpPrincipalParams(id: number, params: McpPrincipalParam[]): Promise<{ params: McpPrincipalParam[] }> {
+  return principalFetch(`/${id}/params`, { method: "PUT", body: JSON.stringify({ params }) })
 }
 
 export function listMcpAuthorizationOptions(): Promise<{ resources: McpAuthorizationResource[] }> {
@@ -185,7 +188,8 @@ export function listMcpAuthorizationOptions(): Promise<{ resources: McpAuthoriza
 export interface McpInstanceAuthorization {
   principal_id: number
   name: string
-  child_mode: "all" | "selected" | "none"
+  param_key: string
+  param_value: string
 }
 
 export function listMcpInstanceAuthorizations(): Promise<{ instances: Record<string, McpInstanceAuthorization[]> }> {

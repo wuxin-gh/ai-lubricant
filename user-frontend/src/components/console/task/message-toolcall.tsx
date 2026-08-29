@@ -10,6 +10,10 @@ import * as opencodeReadRender from "./toolcalls/opencode_read"
 import * as opencodeEditRender from "./toolcalls/opencode_edit"
 import * as claudeEditRender from "./toolcalls/claude_edit"
 import * as claudeReadRender from "./toolcalls/claude_read"
+import * as claudeBashRender from "./toolcalls/claude_bash"
+import * as claudeGrepRender from "./toolcalls/claude_grep"
+import * as claudeGlobRender from "./toolcalls/claude_glob"
+import * as claudeWriteRender from "./toolcalls/claude_write"
 import * as opencodeFetchRender from "./toolcalls/opencode_fetch"
 import * as opencodeLoadSkillRender from "./toolcalls/opencode_load_skill"
 import * as applyPatchRender from "./toolcalls/apply_patch"
@@ -18,6 +22,7 @@ import * as internalWebsearchRender from "./toolcalls/internal_websearch"
 import * as internalImgsearchRender from "./toolcalls/internal_imgsearch"
 import * as internalImageAnalysisRender from "./toolcalls/internal_image_analysis"
 import { taskDetailT } from "./task-i18n"
+import { outputText } from "./item-to-message"
 
 type ToolCallRenderer = {
   match: (message: MessageType, cli?: ConstsCliName) => boolean
@@ -244,6 +249,34 @@ const toolCallRenderers: ToolCallRenderer[] = [
     renderDetail: opencodeLoadSkillRender.renderDetail,
   },
   {
+    match: (message, cli) => cli === ConstsCliName.CliNameClaude && message.data.kind === "execute",
+    renderTitle: claudeBashRender.renderTitle,
+    renderDetail: claudeBashRender.renderDetail,
+  },
+  {
+    match: (message, cli) => cli === ConstsCliName.CliNameClaude && message.data.kind === "search",
+    renderTitle: claudeGrepRender.renderTitle,
+    renderDetail: claudeGrepRender.renderDetail,
+  },
+  {
+    match: (message, cli) => (
+      cli === ConstsCliName.CliNameClaude
+      && message.data.kind === "edit"
+      && message.data.title === "Glob"
+    ),
+    renderTitle: claudeGlobRender.renderTitle,
+    renderDetail: claudeGlobRender.renderDetail,
+  },
+  {
+    match: (message, cli) => (
+      cli === ConstsCliName.CliNameClaude
+      && message.data.kind === "edit"
+      && message.data.title === "Write"
+    ),
+    renderTitle: claudeWriteRender.renderTitle,
+    renderDetail: claudeWriteRender.renderDetail,
+  },
+  {
     match: (message, cli) => cli === ConstsCliName.CliNameClaude && message.data.kind === "edit",
     renderTitle: claudeEditRender.renderTitle,
     renderDetail: claudeEditRender.renderDetail,
@@ -254,6 +287,26 @@ const toolCallRenderers: ToolCallRenderer[] = [
     renderDetail: claudeReadRender.renderDetail,
   },
 ]
+
+/** One-line preview shown under a collapsed tool call: the first useful line of
+ * the result (or the key argument), so the user gets a hint without expanding. */
+function previewText(message: MessageType): string {
+  const output = outputText(message.data.rawOutput)
+  if (output) {
+    const firstLine = output.split(/\r?\n/).find((line) => line.trim()) ?? ""
+    if (firstLine) return firstLine.length > 240 ? `${firstLine.slice(0, 240)}…` : firstLine
+  }
+  const input = message.data.rawInput
+  if (input && typeof input === "object") {
+    const record = input as Record<string, unknown>
+    for (const key of ["command", "file_path", "pattern", "query", "path"]) {
+      if (typeof record[key] === "string" && (record[key] as string).trim()) {
+        return `${key}: ${record[key] as string}`
+      }
+    }
+  }
+  return "点击展开查看详情"
+}
 
 export const ToolCallMessageItem = ({ message, cli }: { message: MessageType, cli?: ConstsCliName }) => {
   const renderer = toolCallRenderers.find((item) => item.match(message, cli)) ?? {
@@ -326,6 +379,13 @@ export const ToolCallMessageItem = ({ message, cli }: { message: MessageType, cl
           </button>
         </CollapsibleTrigger>
       </div>
+      {!open && (
+        <div className="mt-0.5 max-h-16 overflow-hidden rounded-md border border-border bg-muted/20 px-3 py-1 text-xs text-muted-foreground">
+          <div className="line-clamp-2 whitespace-pre-wrap break-all">
+            {previewText(message)}
+          </div>
+        </div>
+      )}
       <CollapsibleContent>
         <div className="mt-1 rounded-md border border-border bg-muted/30 text-xs max-h-[50vh] overflow-auto">
           {detail}

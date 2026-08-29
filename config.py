@@ -4,7 +4,7 @@ import secrets
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any, Optional
-from bootstrap_config import CONFIG_FILE, get_redis_config
+from bootstrap_config import get_redis_config
 from config_store import PostgresConfigStore, RedisConfigStore
 from db import PostgresClient
 from model_catalog import current_snapshot
@@ -35,6 +35,23 @@ DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
 # 并给下游返回归一后的标准 context_length_exceeded 报错（供 Claude Code 等自动压缩重发）。
 # 关闭时：既不做超限判定、也不做归一返回，退回普通错误流程（能重试则重试，否则原样透传）。
 DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED = True
+
+# 「允许 token 预占触线放行」默认开启。渠道账号的 token（TPM/TPH/TPD）与模型 TPM 采用
+# 预占式计量：请求开始按估算预占，成功用真实 usage 补差，失败原子回滚。
+# 开启时：预占算出的 projected 超过限额，本次请求仍放行（并写冻结挡住后续请求），
+#         与请求数（RPM/RPH/RPD）现有的「触线放行 + 冻结后续」口径一致。
+# 关闭时：预占触线直接拒绝该候选并换下一个账号，能更严格地卡住超额，但由于预占量是
+#         估算值，估高会误拒本可正常服务的请求。
+# 该开关只作用于 token 维度；请求数维度始终是「触线放行 + 冻结后续」，不随开关变化。
+DEFAULT_ALLOW_TOKEN_RESERVATION_OVERFLOW = True
+
+# 上下文 Token 超限检测默认开启；关闭时不因本地估算直接拒绝请求。
+DEFAULT_CONTEXT_TOKEN_DETECTION_ENABLED = True
+
+# Tokenizer 词表版本检查：默认关闭（多数部署不配 huggingface 规则，开着也只是空转）。
+# 开启后后台按间隔检查内置 HF 词表是否有新版本，只记录状态、不自动下载。
+DEFAULT_TOKENIZER_VOCAB_CHECK_ENABLED = False
+DEFAULT_TOKENIZER_VOCAB_MIRROR = "https://hf-mirror.com"
 
 # 「异常输出拦截」默认规则。上游返回 HTTP 200 但响应内容是无意义占位文本（如
 # "No response requested."）时，按这些规则匹配；命中即视为本次候选响应无效，
@@ -126,6 +143,15 @@ def _mutable_catalog_value(value: Any) -> Any:
 class Config:
     """配置管理"""
 
+    # API Key 内存快照：启动灌一次，写路径 refresh_api_keys_cache() 重灌，
+    # 60s 对账兜底。校验走内存，不在请求链路上查库。
+    # 两个索引服务鉴权链路的两次查找：_api_keys_by_value 是 key 明文 → 行（请求
+    # 带的是明文），_api_keys_by_id 是 id → 行（子 Key 回查父 Key 用 parent_id）。
+    _api_keys_cache: list[dict] = []
+    _api_keys_by_value: dict[str, dict] = {}
+    _api_keys_by_id: dict[int, dict] = {}
+    _api_keys_cache_loaded: bool = False
+
     @classmethod
     def reload(cls) -> dict:
         """兼容管理端写配置后的同步刷新；当前配置存储本身维护缓存。"""
@@ -183,8 +209,52 @@ class Config:
         return True
 
     @classmethod
-    async def refresh_api_keys_cache(cls) -> None:
-        """API Key 现在直接读 DB；保留刷新入口供 admin/db 写路径调用。"""
+    async def refresh_api_keys_cache(cls, broadcast: bool = True) -> None:
+        """从 DB 重灌 API Key 内存快照。
+
+        校验走内存：鉴权是每个请求的必经路径，逐请求查库会把 api_keys 全表扫描
+        压在主链路上。写路径（admin 增删改 / editor 派生子 Key / 团队授权）改完
+        都会调这里，再由 EVENT_APIKEY 广播给其它进程；60s 对账兜底漏掉的事件。
+
+        广播放在这里而不是各写路径：所有写路径本来就已经调用本函数，在这里发一次
+        就覆盖全部，不会漏掉将来新增的写路径。``broadcast=False`` 供订阅端和对账
+        回调使用——它们是被广播触发的，再发一次会自激。
+
+        失败时保留旧快照而非清空——清空会让所有 Key 立刻变成「无效 Key」而全量
+        401，比拿着略旧的快照继续服务危险得多。
+        """
+        try:
+            keys = await PostgresClient.list_api_keys()
+        except Exception as exc:
+            from loguru import logger
+
+            logger.warning(f"[config] 刷新 API Key 缓存失败，保留旧快照: {exc}")
+            return None
+        cls._api_keys_cache = keys
+        cls._api_keys_by_value = {
+            str(k.get("key") or ""): k for k in keys if k.get("key")
+        }
+        by_id: dict[int, dict] = {}
+        for k in keys:
+            try:
+                by_id[int(k["id"])] = k
+            except (KeyError, TypeError, ValueError):
+                continue
+        cls._api_keys_by_id = by_id
+        cls._api_keys_cache_loaded = True
+        if broadcast:
+            try:
+                import runtime_sync
+
+                # 不带 name 发布：_dispatch 只对 (type, name) 都存在的消息做版本
+                # 去重，而快照事件不针对单个实体、各实例时钟也不同步——带 name 会让
+                # 时钟略慢的实例发出的失效被当成「旧消息」丢掉。重灌本身幂等。
+                await runtime_sync.publish(
+                    runtime_sync.EVENT_APIKEY,
+                    extra={"snapshot": True},
+                )
+            except Exception:
+                pass
         return None
 
     @classmethod
@@ -215,19 +285,55 @@ class Config:
         return None
 
     @classmethod
+    async def _ensure_api_keys_cache(cls) -> None:
+        """首次访问时惰性灌一次，之后由写路径/对账维护。
+
+        正常启动 lifespan 会显式调 refresh_api_keys_cache()；这里只兜底「缓存
+        从未加载」的边角场景（如单测直接调用校验、启动顺序异常），避免第一次
+        请求因为快照空而误判所有 Key 无效。
+        """
+        if cls._api_keys_cache_loaded:
+            return
+        await cls.refresh_api_keys_cache()
+
+    @classmethod
     async def get_api_key_config(cls, api_key: str, include_disabled: bool = False) -> Optional[dict]:
         if not api_key:
             return None
+        # 请求级 ContextVar 优先：同一请求内校验一次后复用，避免重复比对整表。
         cached = _api_key_request_config.get()
         if cached is not None:
             cached_key = cached.get("key") or ""
             if secrets.compare_digest(str(cached_key).encode("utf-8"), str(api_key).encode("utf-8")):
                 return cached if include_disabled or not cached.get("disabled") else None
-        for k in await PostgresClient.list_api_keys():
-            key = k.get("key") or ""
-            if secrets.compare_digest(str(key).encode("utf-8"), str(api_key).encode("utf-8")) and (include_disabled or not k.get("disabled")):
-                return k
-        return None
+        # 内存快照查找：不在请求链路上查库。快照由启动/写路径/对账维护。
+        # 先用索引定位候选行，再用 compare_digest 确认，保持定时安全的比较语义。
+        await cls._ensure_api_keys_cache()
+        k = cls._api_keys_by_value.get(str(api_key))
+        if k is None:
+            return None
+        if not secrets.compare_digest(
+            str(k.get("key") or "").encode("utf-8"), str(api_key).encode("utf-8")
+        ):
+            return None
+        if not include_disabled and k.get("disabled"):
+            return None
+        return k
+
+    @classmethod
+    async def get_api_key_by_id(cls, api_key_id: int) -> Optional[dict]:
+        """按 id 从内存快照取 Key 行（含被禁用的行，由调用方判断）。
+
+        子 Key 请求要回查父 Key 的 disabled/expires_at，这条查找和明文查找一样在
+        每个请求链路上，同样不该落到 DB。返回的行是 list_api_keys 的完整行，字段
+        是 PostgresClient.get_api_key_by_id 所选列的超集。
+        """
+        try:
+            key_id = int(api_key_id)
+        except (TypeError, ValueError):
+            return None
+        await cls._ensure_api_keys_cache()
+        return cls._api_keys_by_id.get(key_id)
 
     @classmethod
     async def get_api_key_rate_limit(cls, api_key: str) -> dict:
@@ -450,6 +556,14 @@ class Config:
         return True
 
     @classmethod
+    def context_token_detection_enabled(cls) -> bool:
+        try:
+            value = (cls._load().get("tokenizer") or {}).get("context_detection_enabled")
+        except Exception:
+            return DEFAULT_CONTEXT_TOKEN_DETECTION_ENABLED
+        return value if isinstance(value, bool) else DEFAULT_CONTEXT_TOKEN_DETECTION_ENABLED
+
+    @classmethod
     def get_tokenizer_rules(cls) -> list[dict]:
         rules = cls._load().get("tokenizer", {}).get("rules", [])
         return rules if isinstance(rules, list) else []
@@ -566,6 +680,23 @@ class Config:
         value = retry.get("context_overflow_not_retryable_enabled")
         if value is None:
             return DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED
+        return value is not False
+
+    @classmethod
+    def allow_token_reservation_overflow(cls) -> bool:
+        """渠道 token 预占触线是否放行本次请求（默认开）。
+
+        开：预占后的 projected 用量达到/超过账号或模型 token 限额时，本次仍放行并冻结后续。
+        关：预占触线直接拒绝当前候选，选路器继续尝试其它账号。
+        仅作用于渠道账号/模型 token 维度，不影响 API Key 或 RPM/RPH/RPD 口径。
+        """
+        try:
+            rate_limit = cls._load().get("rate_limit", {}) or {}
+        except Exception:
+            rate_limit = {}
+        value = rate_limit.get("allow_token_reservation_overflow")
+        if value is None:
+            return DEFAULT_ALLOW_TOKEN_RESERVATION_OVERFLOW
         return value is not False
 
     # ==================== 账号测试类型 ====================
@@ -775,6 +906,13 @@ class Config:
         return max(1, minutes)
 
     @classmethod
+    async def get_provider_scheduled_test(cls, provider: str) -> dict:
+        """渠道定时测试配置（开关/频率/账号/测试类型等）。未配置返回 {}，调用方按未启用处理。"""
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        scheduled = provider_config.get("scheduled_test")
+        return scheduled if isinstance(scheduled, dict) else {}
+
+    @classmethod
     async def get_rate_limit_status_codes(cls, provider: str | None = None) -> list[int]:
         """限频判定的 HTTP 状态码列表。优先使用渠道级配置，否则回退到全局；默认 [429]。"""
         raw = None
@@ -838,6 +976,64 @@ class Config:
     @classmethod
     def model_refresh_interval(cls) -> int:
         return cls._load().get("model_refresh", {}).get("interval_minutes", 30)
+
+    # ==================== Scheduled Test (定时检测全局配置) ====================
+    @classmethod
+    def scheduled_test_concurrency(cls) -> int:
+        """定时检测的并发度：同时可有多少个探测在途。>=1，兜底 1（串行）。
+
+        全局配置（非渠道级）：一个消费者池给所有渠道共用，防止某渠道账号多时把
+        整轮检测拖长、拖垮别的渠道的到点检测。配置不可读（如 PG 未就绪）时兜底默认值，
+        绝不让定时检测循环因读配置失败而起不来。
+        """
+        try:
+            value = int(cls._load().get("scheduled_test", {}).get("concurrency", 3))
+        except Exception:
+            value = 3
+        return max(1, value)
+
+    @classmethod
+    def scheduled_test_skip_if_requested_within(cls) -> int:
+        """若账号在最近 N 秒内有过真实请求，则本轮跳过对它的检测。0=不跳过（关闭）。
+
+        全局配置：账号刚被真实流量打过就已证明可达，没必要再探测，省一次上游调用，
+        也进一步压低堆积。取账号 _requests 里的最后一次请求时间判定。
+        """
+        try:
+            value = int(cls._load().get("scheduled_test", {}).get("skip_if_requested_within_seconds", 0))
+        except Exception:
+            value = 0
+        return max(0, value)
+
+    # ==================== Tokenizer 词表版本检查 ====================
+    # 只检查远端是否有新版本并记录状态，绝不自动下载：词表可达数十 MB，
+    # 而估算函数在请求热路径上（token 预占 / 超限拦截），下载必须由管理员手动触发。
+    @classmethod
+    def tokenizer_vocab_check_enabled(cls) -> bool:
+        try:
+            value = (cls._load().get("tokenizer_vocab_check") or {}).get("enabled")
+        except Exception:
+            return DEFAULT_TOKENIZER_VOCAB_CHECK_ENABLED
+        return value if isinstance(value, bool) else DEFAULT_TOKENIZER_VOCAB_CHECK_ENABLED
+
+    @classmethod
+    def tokenizer_vocab_check_interval_hours(cls) -> int:
+        """检查间隔（小时）。词表极少变动，默认 24 小时；最小 1 小时防误配成高频请求。"""
+        try:
+            value = int((cls._load().get("tokenizer_vocab_check") or {}).get("interval_hours", 24))
+        except Exception:
+            value = 24
+        return max(1, value)
+
+    @classmethod
+    def tokenizer_vocab_mirror(cls) -> str:
+        """词表镜像地址。huggingface.co 在部分网络下不可达，默认走 hf-mirror.com。"""
+        try:
+            value = str((cls._load().get("tokenizer_vocab_check") or {}).get("mirror") or "").strip()
+        except Exception:
+            value = ""
+        mirror = value.rstrip("/") or DEFAULT_TOKENIZER_VOCAB_MIRROR
+        return mirror if mirror.startswith(("http://", "https://")) else DEFAULT_TOKENIZER_VOCAB_MIRROR
 
     # ==================== Chat Delete ====================
     @classmethod

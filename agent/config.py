@@ -26,6 +26,11 @@ class AgentConfig:
     main_model: str = ""
     # 子 Agent：空 api_key_id 表示跟随主 Agent（同 key，可另选模型）。
     subagent_api_key_id: int | None = None
+    # 定时任务默认绑定：定时态是无人值守场景，通常想用更便宜/更稳的模型跑，
+    # 与交互态主 Agent 分开。两者都空 → 定时任务回退到主 Agent 的 key/模型。
+    # 任务行上的 api_key_id/model 优先于这里的 Agent 级默认。
+    scheduled_api_key_id: int | None = None
+    scheduled_model: str = ""
 
     # 运行控制
     max_turns: int = 80
@@ -42,12 +47,21 @@ class AgentConfig:
     thinking_enabled: bool = False
     reasoning_effort: str = ""
 
+    # agent 层 429 自动重试次数：仅对瞬时可重试业务码（rate_limit_exceeded/
+    # service_busy/concurrent_limit_exceeded 等）做带退避重试；配置类
+    # no_available_account（白名单/禁用）不重试。0=关闭。注入 GatewayLLMBridge.max_retries。
+    llm_retry_429: int = 2
+
+    # 需确认的工具（code_run / node_shell_exec）挂起等人裁决的上限，单位秒。
+    # 超时中止本轮而非自动拒绝后继续下一轮。0 = 不过期，一直等到有人裁决。
+    approval_timeout_seconds: int = 24 * 60 * 60
+
     # 浏览器（可选）
     cdp_bridge_mode: str = "stdio"
     cdp_bridge_token: str = ""
 
     # 绑定的 MCP 用户（cdp-bridge 客户端）id；空表示未绑定。
-    # 绑定后：agent 跑 cdp-bridge 工具用该用户 token（操作打开面板的那个浏览器会话）。
+    # 绑定后：agent 按该 principal 的 params/服务授权挂载 MCP 并调用。
     mcp_user_id: int | None = None
 
     # 安全
@@ -64,11 +78,6 @@ class AgentConfig:
             r"node_modules/",
         ]
     )
-
-    # MCP 服务选择（运行时解析为有效服务集）。每项形如：
-    #   {"name": <service>, "builtin": bool, "enabled": bool, "transport": ..., "command": ..., "args": ..., "url": ...}
-    # 内置服务默认挂载，除非此处显式 enabled=False；非内置服务按命中且已启用挂载。
-    mcp_servers: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentConfig":
@@ -90,6 +99,8 @@ class AgentConfig:
             "main_api_key_id": self.main_api_key_id,
             "main_model": self.main_model,
             "subagent_api_key_id": self.subagent_api_key_id,
+            "scheduled_api_key_id": self.scheduled_api_key_id,
+            "scheduled_model": self.scheduled_model,
             "max_turns": self.max_turns,
             "max_concurrent_tasks": self.max_concurrent_tasks,
             "memory_enabled": self.memory_enabled,
@@ -99,11 +110,11 @@ class AgentConfig:
             "scheduler_enabled": self.scheduler_enabled,
             "thinking_enabled": self.thinking_enabled,
             "reasoning_effort": self.reasoning_effort,
+            "llm_retry_429": self.llm_retry_429,
             "cdp_bridge_mode": self.cdp_bridge_mode,
             "cdp_bridge_token": self.cdp_bridge_token,
             "mcp_user_id": self.mcp_user_id,
             "workspace_root": self.workspace_root,
             "allowed_roots": self.allowed_roots,
             "denied_patterns": self.denied_patterns,
-            "mcp_servers": self.mcp_servers,
         }

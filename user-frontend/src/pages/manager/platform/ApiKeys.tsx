@@ -70,6 +70,7 @@ import {
   addApiKey,
   copyApiKey,
   deleteApiKey,
+  getApiKeyDetail,
   getApiKeyUsage,
   getApiKeys,
   toggleApiKeyDisabled,
@@ -938,6 +939,8 @@ export function ApiKeys() {
   const [providers, setProviders] = useState<ProviderLite[]>([])
   const [modalOpen, setModalOpen] = useState(false)
   const [editingKey, setEditingKey] = useState<ApiKey | null>(null)
+  /** 编辑弹窗拉详情期间禁用按钮，避免重复点击 */
+  const [editingLoadingId, setEditingLoadingId] = useState<number | null>(null)
   /** 非 null = 当前处于子 Key 创建模式（父 Key）；与 editingKey 互斥 */
   const [parentKey, setParentKey] = useState<ApiKey | null>(null)
   const [saving, setSaving] = useState(false)
@@ -994,12 +997,23 @@ export function ApiKeys() {
     setModalOpen(true)
   }
 
-  const handleEdit = (key: ApiKey) => {
-    setEditingKey(key)
-    setParentKey(null)
-    setModalError(null)
-    setNewKey(null)
-    setModalOpen(true)
+  const handleEdit = async (key: ApiKey) => {
+    // 列表已裁字段（rate_limit/whitelist/thinking_config/usage_limit 等为空占位），
+    // 弹窗 keyToFormData 需要全字段，故点编辑时先拉详情再开弹窗——避免表单
+    // 先用裁剪后的空数据初始化、用户看到空白配置误以为数据丢失。
+    setEditingLoadingId(key.id)
+    try {
+      const full = await getApiKeyDetail(key.id)
+      setEditingKey(full)
+      setParentKey(null)
+      setModalError(null)
+      setNewKey(null)
+      setModalOpen(true)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "加载 Key 详情失败")
+    } finally {
+      setEditingLoadingId(null)
+    }
   }
 
   // 打开子 Key 配置对话框：以父 Key 配置为初始值，用户在父范围内收窄后提交。
@@ -1338,8 +1352,8 @@ export function ApiKeys() {
                           onCheckedChange={() => void handleToggle(keyObj)}
                           size="sm"
                         />
-                        <Button size="sm" variant="outline" onClick={() => handleEdit(keyObj)}>
-                          编辑
+                        <Button size="sm" variant="outline" disabled={editingLoadingId === keyObj.id} onClick={() => void handleEdit(keyObj)}>
+                          {editingLoadingId === keyObj.id ? "加载中…" : "编辑"}
                         </Button>
                         {/* 子密钥管理入口：点击打开该父密钥的子密钥管理弹框 */}
                         {keyObj.parent_id ? null : (
@@ -1421,8 +1435,8 @@ export function ApiKeys() {
                           onCheckedChange={() => void handleToggle(child)}
                           size="sm"
                         />
-                        <Button size="sm" variant="outline" onClick={() => handleEdit(child)}>
-                          编辑
+                        <Button size="sm" variant="outline" disabled={editingLoadingId === child.id} onClick={() => void handleEdit(child)}>
+                          {editingLoadingId === child.id ? "加载中…" : "编辑"}
                         </Button>
                         <Button
                           size="sm"

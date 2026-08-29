@@ -91,13 +91,34 @@ export interface McpClientConfig {
 export interface McpUser {
   id: number;
   name: string;
+  /** 展示用 token（token_hint 脱敏值）；创建/轮换时返回明文，masked=false。 */
   token: string;
   enabled: boolean;
   chat_enabled: boolean;
   description: string;
   masked?: boolean;
+  /** principal token 状态：active=可用，disabled=已禁用（启用/禁用走此字段）。 */
+  token_status?: "active" | "disabled";
+  /** 平台级=管理端建的（NULL）；用户id=用户侧建的。区分来源。 */
+  owner_user_id?: string | null;
+  /** 用途：agent/external/task。只影响入口与 token 展示，不参与鉴权。 */
+  usage_type?: "agent" | "external" | "task";
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface McpUserParam {
+  param_key: string;
+  param_value: string;
+  created_at?: string | null;
+}
+
+export interface McpUserAuthorizationResource {
+  resource_kind: "service" | "builtin_instance";
+  resource_id: number;
+  resource_type: string;
+  name: string;
+  children: Array<{ child_kind: string; child_id: number; name: string }>;
 }
 
 export interface McpServiceUsers {
@@ -431,7 +452,7 @@ export async function getMcpClientConfig(id: number): Promise<McpClientConfig> {
 
 export interface BuiltinToolInstanceOverview {
   id: number;
-  tool_kind: "cdp" | "mail";
+  tool_kind: "cdp" | "mail" | "device";
   owner_user_id: string;
   name: string;
   enabled: boolean;
@@ -580,6 +601,11 @@ export async function listMcpUsers(): Promise<McpUser[]> {
   return Array.isArray(data) ? data : [];
 }
 
+export async function getAgentByMcpUser(principalId: number): Promise<{ agent_id: number | null }> {
+  const { data } = await request.get(`/agent/agents/by-mcp-user/${principalId}`);
+  return data;
+}
+
 export async function getMcpRuntimeSettings(): Promise<McpRuntimeSettings> {
   const { data } = await request.get("/mcp/runtime-settings");
   return data;
@@ -606,6 +632,8 @@ export async function createMcpUser(payload: {
   enabled?: boolean;
   chat_enabled?: boolean;
   description?: string;
+  /** 用途：agent|external；task 由任务内部建，管理端禁止。 */
+  usage_type?: "agent" | "external";
 }): Promise<McpUser> {
   const { data } = await request.post("/mcp/users", payload);
   return data;
@@ -626,6 +654,32 @@ export async function deleteMcpUser(id: number): Promise<void> {
 export async function rotateMcpUserToken(id: number): Promise<McpUser> {
   const { data } = await request.post(`/mcp/users/${id}/rotate-token`);
   return data;
+}
+
+/** 禁用/启用 principal token（不影响 enabled 这个业务开关）。 */
+export async function setMcpUserTokenStatus(
+  id: number,
+  status: "active" | "disabled",
+): Promise<McpUser> {
+  const { data } = await request.put(`/mcp/users/${id}/token-status`, { status });
+  return data;
+}
+
+/** 读取 principal 的操作参数。 */
+export async function getMcpUserParams(id: number): Promise<McpUserParam[]> {
+  const { data } = await request.get(`/mcp/users/${id}/params`);
+  return Array.isArray(data?.params) ? data.params : [];
+}
+
+/** 全量替换 principal 的操作参数。 */
+export async function setMcpUserParams(id: number, params: McpUserParam[]): Promise<McpUserParam[]> {
+  const { data } = await request.put(`/mcp/users/${id}/params`, { params });
+  return Array.isArray(data?.params) ? data.params : [];
+}
+
+export async function listMcpUserAuthorizationOptions(): Promise<McpUserAuthorizationResource[]> {
+  const { data } = await request.get("/mcp/users/authorization-options");
+  return Array.isArray(data?.resources) ? data.resources : [];
 }
 
 export async function getServiceUsers(id: number): Promise<McpServiceUsers> {
@@ -748,7 +802,7 @@ export function getMcpServiceAssetDownloadUrl(serviceName: string, assetId: stri
 }
 
 export async function reloadMcpService(id: number): Promise<McpRuntimeActionResult> {
-  const { data } = await request.post(`/mcp/services/${id}/reload`);
+  const { data } = await request.post(`/mcp/runtime/services/${id}/reload`);
   return data;
 }
 

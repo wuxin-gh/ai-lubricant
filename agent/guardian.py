@@ -109,7 +109,12 @@ class Guardian:
         return _state_row_to_dict(row) if row else None
 
     async def next_goal_prompt(self) -> str | None:
-        """Advance goal-mode state and return the next prompt to run, or None."""
+        """Advance goal-mode state and return the next continuation/wrap-up prompt.
+
+        ``wrapping_up`` is intentionally readable exactly once: when the budget is
+        exhausted we atomically switch to ``wrapping_up`` and return the wrap-up
+        prompt. The next call sees no ``running`` row and returns None.
+        """
         if not PostgresClient.pool:
             return None
         async with PostgresClient.pool.acquire() as conn:
@@ -156,15 +161,17 @@ class Guardian:
                 phase=phase,
             )
 
-    async def mark_goal_done(self) -> None:
-        """Mark wrapping/running goal mode as done."""
+    async def mark_goal_done(self, *, budget_exhausted: bool = False) -> None:
+        """Mark wrapping/running goal mode as done (or done_budget)."""
         if not PostgresClient.pool:
             return
+        status = "done_budget" if budget_exhausted else "done"
         async with PostgresClient.pool.acquire() as conn:
             await conn.execute(
-                "UPDATE agent_goal_states SET status='done', updated_at=now() "
+                "UPDATE agent_goal_states SET status=$2, updated_at=now() "
                 "WHERE agent_id=$1 AND mode='goal' AND status IN ('running','wrapping_up')",
                 self.agent_id,
+                status,
             )
 
     async def set_autonomous_enabled(self, enabled: bool) -> dict[str, Any]:

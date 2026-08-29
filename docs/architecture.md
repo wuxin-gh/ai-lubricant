@@ -127,16 +127,16 @@ flowchart LR
 
 ## 6. 内置渠道
 
+> CLI 逆向渠道（copilot/codebuddy/atomcode/eaichat/qoder）已下架为「代码渠道」形态：
+> 产品只发框架能力，spec 源码由使用者自行粘贴进管理端「源码」Tab 与分发。
+> 保留的内置渠道仅剩走官方公开 API 的 Cloudflare / EdgeOne。
+
 | Provider | 类 | 上游形式 | 说明 |
 | --- | --- | --- | --- |
-| `qwen` | `QwenProvider` | `https://chat.qwen.ai` Web API | 登录认证、模型列表、流式/非流式聊天、功能配置、会话删除。 |
-| `xiaomi` | `XiaomiProvider` | `https://aistudio.xiaomimimo.com` | Cookie 认证、模型最大 Token 映射、会话生命周期。 |
-| `eaichat` | `EaiChatProvider` | 天翼 EAI Chat | 多阶段登录、ticket 授权、签名请求、上传、租户信息、会话删除。 |
-| `jiekou` | `JiekouProvider` | `https://jiekou.ai` | Token 认证、消息转换、工具转换、流式/非流式聊天。 |
-| `puter` | `PuterProvider` | `https://api.puter.com` | Token 认证、聊天、联网搜索能力判断、图片/视频/TTS 辅助方法。 |
-| `gemini` | `GeminiProvider` | `gemini_webapi` | Cookie 驱动的 Gemini Web 客户端、模型列表、提示词构造、会话清理。 |
-| `tabbit` | `TabbitProvider` | `https://web.tabbit-ai.com` | OAuth 类凭据、Token 持久化、模型别名、聊天会话创建。 |
+| `cloudflare` | `CloudflareProvider` | Cloudflare Workers AI | 官方公开 API，需 Account ID + API Token。 |
+| `edgeone-ai` | `EdgeOneAIProvider` | EdgeOne AI | 官方公开 API，二级域名 + 模型名定位上游。 |
 | `custom` | `CustomProvider` | 可配置 OpenAI/Anthropic API | 可配置 base URL、路径、协议、请求头、模型抓取、健康检查、余额检查。 |
+| `code` | 代码渠道适配器 | 用户贴的 spec 类 | 见 [代码渠道](./providers/code-channel.md)：贴一个普通类 + `@staticmethod` 钩子即造一个完整渠道。 |
 
 自定义渠道常见配置：
 
@@ -349,9 +349,10 @@ Redis 用途：
 |-- providers/
 |   |-- base.py              # Provider 契约和统一 chat 输出
 |   |-- custom.py            # 可配置 OpenAI/Anthropic 渠道
+|   |-- code_spec.py         # 代码渠道 spec 适配器（普通类 + @staticmethod 钩子）
+|   |-- code_loader.py       # 代码渠道源码 exec 与缓存
 |   |-- qwen.py
 |   |-- xiaomi.py
-|   |-- eaichat.py
 |   |-- jiekou.py
 |   |-- puter.py
 |   |-- gemini.py

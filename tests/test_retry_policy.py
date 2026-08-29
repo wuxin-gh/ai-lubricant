@@ -8,7 +8,6 @@ from db import PostgresClient
 from message_utils import openai_messages_to_responses_payload, parse_sse_event, responses_usage_to_openai_usage, convert_stream_to_responses, iter_sse_payloads
 from providers.base import BaseProvider
 from providers.custom import CustomProvider
-from providers.xiaomi import XiaomiProvider
 from usage_utils import normalize_usage
 
 
@@ -161,7 +160,7 @@ def test_normalize_usage_extracts_openai_cache_and_reasoning_tokens():
     }
 
 
-def test_normalize_usage_extracts_xiaomi_native_usage():
+def test_normalize_usage_extracts_native_usage():
     usage = normalize_usage({
         "promptTokens": 3098,
         "completionTokens": 175,
@@ -185,61 +184,6 @@ def test_normalize_usage_extracts_xiaomi_native_usage():
     }
 
 
-def test_base_formats_non_custom_provider_usage_to_openai_shape():
-    provider = XiaomiProvider.__new__(XiaomiProvider)
-    provider.is_custom_providers = False
-
-    assert provider.format_openai_usage({
-        "promptTokens": 3098,
-        "completionTokens": 175,
-        "totalTokens": 3273,
-        "nativeUsage": {
-            "prompt_tokens_details": {"cached_tokens": 3072},
-            "completion_tokens_details": {"reasoning_tokens": 96},
-        },
-    }) == {
-        "prompt_tokens": 3098,
-        "completion_tokens": 175,
-        "total_tokens": 3273,
-        "prompt_tokens_details": {"cached_tokens": 3072, "cache_creation_input_tokens": 0},
-        "completion_tokens_details": {"reasoning_tokens": 96},
-        "cached_tokens": 3072,
-        "cache_creation_tokens": 0,
-        "reasoning_tokens": 96,
-    }
-
-
-def test_non_custom_provider_stream_chunk_formats_usage_before_upstream_consumers():
-    provider = XiaomiProvider.__new__(XiaomiProvider)
-    provider.is_custom_providers = False
-
-    chunk = provider.format_openai_stream_chunk({
-        "content": "",
-        "thinking": "",
-        "tool_calls": [],
-        "usage": {
-            "promptTokens": 3338,
-            "completionTokens": 40,
-            "totalTokens": 3378,
-            "nativeUsage": {
-                "prompt_tokens_details": {"cached_tokens": 3072},
-                "completion_tokens_details": {"reasoning_tokens": 16},
-            },
-        },
-    })
-
-    assert chunk["usage"] == {
-        "prompt_tokens": 3338,
-        "completion_tokens": 40,
-        "total_tokens": 3378,
-        "prompt_tokens_details": {"cached_tokens": 3072, "cache_creation_input_tokens": 0},
-        "completion_tokens_details": {"reasoning_tokens": 16},
-        "cached_tokens": 3072,
-        "cache_creation_tokens": 0,
-        "reasoning_tokens": 16,
-    }
-
-
 def test_custom_provider_usage_is_not_rewritten_when_unknown():
     provider = CustomProvider(
         "u",
@@ -250,15 +194,6 @@ def test_custom_provider_usage_is_not_rewritten_when_unknown():
     usage = {"vendorTokens": 12}
 
     assert provider.format_openai_usage(usage) == usage
-
-
-def test_non_custom_provider_channel_protocol_defaults_to_openai():
-    provider = XiaomiProvider.__new__(XiaomiProvider)
-    provider.is_custom_providers = False
-
-    assert provider.get_channel_protocol() == "openai"
-    assert provider.same_channel_protocol("openai", {"messages": []}, "messages") is True
-    assert provider.same_channel_protocol("anthropic", {"messages": []}, "messages") is False
 
 
 class StreamOrderProvider(BaseProvider):
@@ -1161,6 +1096,54 @@ def test_build_channel_attempt_log_uses_attempt_identity():
     assert "parent_log_id" not in log
     assert "retry_path" not in log
     assert "parent_request_id" not in log
+
+
+def test_build_channel_attempt_log_carries_estimated_prompt_tokens():
+    # 预测输入 token 由主链路算一次并塞进 route_info，日志构造须原样带出，跨候选/重试复用同一值。
+    route_info = {"provider": "p1", "account": "a1", "attempt_key": "k_1", "attempt_no": 1, "estimated_prompt_tokens": 4321}
+
+    log = main._build_channel_attempt_log(
+        request_id="req_parent",
+        route_info=route_info,
+        model="m1",
+        messages=[],
+        stream=False,
+        api_key=None,
+        api_key_name="",
+        request_headers={},
+        start_time=100.0,
+        duration_ms=0,
+        success=False,
+        status="requesting",
+        response_body=None,
+        error="",
+    )
+
+    assert log["estimated_prompt_tokens"] == 4321
+
+
+def test_request_log_sql_and_params_include_estimated_prompt_tokens():
+    # 源码切片断言：新增列必须同时出现在建表、INSERT 列/占位符、finalize UPDATE 与详情查询里。
+    source = open("db.py", encoding="utf-8").read()
+
+    create_start = source.index("CREATE TABLE IF NOT EXISTS request_logs")
+    create_body = source[create_start:source.index(")\n            \"\"\"", create_start)]
+    assert "estimated_prompt_tokens INTEGER NOT NULL DEFAULT 0" in create_body
+    assert "ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS estimated_prompt_tokens INTEGER NOT NULL DEFAULT 0" in source
+
+    insert_start = source.index("_REQUEST_LOG_INSERT_SQL")
+    insert_body = source[insert_start:source.index("ON CONFLICT (attempt_key) DO NOTHING", insert_start)]
+    assert "estimated_prompt_tokens" in insert_body
+    # 占位符数量与列数一致：44 列 → $44。
+    assert "$44::jsonb" in insert_body
+
+    finalize_start = source.index("async def finalize_request_log_batch")
+    finalize_body = source[finalize_start:source.index("    @classmethod", finalize_start + 1)]
+    assert "estimated_prompt_tokens=$27" in finalize_body
+
+    detail_start = source.index("async def get_request_log_detail")
+    detail_body = source[detail_start:source.index("    @classmethod", detail_start + 1)]
+    assert "estimated_prompt_tokens" in detail_body
 
 
 def test_build_channel_attempt_log_includes_router_request_headers():

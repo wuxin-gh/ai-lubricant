@@ -88,30 +88,42 @@ export default function NodeTree({
   value,
   onChange,
   provider,
+  allowAuto = true,
 }: {
   nodes: NodeInfo[]
-  /** 选中的执行节点 id；空串表示「自动选择」。 */
+  /**
+   * 选中的执行节点 id。空串在 allowAuto=true 时表示「自动选择」；allowAuto=false
+   * 时表示「尚未选择」，由调用方自行校验必选（如创建任务弹框要求显式选节点）。
+   */
   value: string
   onChange: (nodeId: string) => void
   /** 当前编辑器类型：用于过滤出「该节点没装这个编辑器」的执行节点。 */
   provider?: EditorProvider
+  /**
+   * 是否展示顶部「自动选择」按钮。编辑器创建流程允许由调度挑空闲节点（默认 true）；
+   * 创建任务弹框已要求显式选节点（提交时 !nodeId 会拦截），故传 false 隐藏该项，
+   * 避免选了自动却被校验挡回的体验。
+   */
+  allowAuto?: boolean
 }) {
   const groups = useMemo(() => groupNodes(nodes), [nodes])
 
   return (
     <div className="max-h-56 overflow-auto rounded-md border p-1">
-      <button
-        type="button"
-        onClick={() => onChange("")}
-        className={cn(
-          "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm",
-          value ? "hover:bg-muted" : "bg-primary/10 font-medium"
-        )}
-      >
-        <IconSitemap className="size-3.5 shrink-0 opacity-50" />
-        <span>自动选择</span>
-        <span className="ml-auto text-xs text-muted-foreground">由调度挑选空闲节点</span>
-      </button>
+      {allowAuto && (
+        <button
+          type="button"
+          onClick={() => onChange("")}
+          className={cn(
+            "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm",
+            value ? "hover:bg-muted" : "bg-primary/10 font-medium"
+          )}
+        >
+          <IconSitemap className="size-3.5 shrink-0 opacity-50" />
+          <span>自动选择</span>
+          <span className="ml-auto text-xs text-muted-foreground">由调度挑选空闲节点</span>
+        </button>
+      )}
 
       {groups.length === 0 && (
         <div className="px-2 py-3 text-xs text-muted-foreground">暂无可用节点，请联系管理员分配。</div>

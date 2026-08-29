@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 移动端使用与发布：登录私有化服务、项目、任务、模型、节点、EAS 构建与 OTA。">
+  <meta name="description" content="Ai Lubricant 移动端使用与发布：登录私有化服务、项目、任务、模型、节点、EAS 构建与下载升级。">
   <title>移动端 · Ai Lubricant</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -12,16 +12,17 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav><a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a></nav>
+  <div class="nav-group">能力详解</div><nav><a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a></nav>
   <div class="nav-group">操作手册</div><nav><a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a></nav>
-  <div class="nav-group">技术与运维</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
+  <div class="nav-group">技术与运维</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
 <header class="hero"><h1>移动端使用与发布</h1><p class="desc">在手机上登录公有或私有 Ai Lubricant，查看项目和任务、发起新任务、选择模型与节点，并跟踪 Agent 执行结果。</p></header>
-<div class="toc"><strong>本页目录</strong><a href="#experience">移动体验</a><a href="#login">登录</a><a href="#tasks">任务</a><a href="#projects">项目</a><a href="#models">模型/节点</a><a href="#dev">本地开发</a><a href="#eas">EAS 发布</a><a href="#ota">OTA</a><a href="#security">安全</a></div>
+<div class="toc"><strong>本页目录</strong><a href="#experience">移动体验</a><a href="#login">登录</a><a href="#tasks">任务</a><a href="#projects">项目</a><a href="#models">模型/节点</a><a href="#dev">本地开发</a><a href="#eas">EAS 发布</a><a href="#ota">版本升级</a><a href="#security">安全</a></div>
 
 <h2 id="experience">1. 移动端提供什么</h2>
-<p>移动端位于 <code>mobile/</code>，基于 Expo SDK、React Native 与 Expo Router。它使用与 Web 门户相同的用户账号和后端 API，登录时可填写任意私有化部署域名。</p>
+<p>移动端位于 <code>mobile/</code>（独立仓库 <code>ai-lubricant-mobile</code>，以 git submodule 挂在主仓该路径），基于 Expo SDK、React Native 与 Expo Router。它使用与 Web 门户相同的用户账号和后端 API，登录时可填写任意私有化部署域名。</p>
 <div class="cards">
 <div class="card"><h3>任务</h3><p>查看任务列表、状态、执行详情、Agent 输出与 Token 统计。</p></div>
 <div class="card"><h3>项目</h3><p>查看项目概况与相关任务，在移动场景中掌握工作进度。</p></div>
@@ -123,34 +124,21 @@ eas build --profile production --platform android
 # 提交 Google Play（需受控的 service account key）
 eas submit --profile production --platform android</code></pre>
 <ul>
-<li>发布前核对 <code>app.json</code> 的 name、slug、scheme、bundleIdentifier/package、runtimeVersion 和 updates URL。</li>
+<li>发布前核对 <code>app.json</code> 的 name、slug、scheme、bundleIdentifier/package。</li>
 <li><code>google-service-account.json</code> 是高敏感凭据，不提交 Git，不打入公开构建产物。</li>
-<li>开发、preview、production 使用不同 channel 与后端环境；不要让内测包访问生产数据。</li>
+<li>开发、preview、production 使用不同后端环境；不要让内测包访问生产数据。</li>
 </ul>
 
-<h2 id="ota">8. 自建 OTA 更新</h2>
-<p><code>mobile/ota-server/server.js</code> 是零依赖 Expo Updates v1 服务，将 <code>expo export</code> 产出的 dist 包装成 multipart manifest。</p>
-<pre><code>cd mobile
-
-# 先生成与原生二进制兼容的 JS/资源
-npx expo export --platform android --platform ios
-
-# 默认 :4747，读取 mobile/dist
-node ota-server/server.js
-
-# 自定义目录/端口；资源可交给 OSS/CDN
-OTA_PORT=4747 OTA_DIST=/abs/path/to/dist node ota-server/server.js
-OTA_ASSET_BASE_URL=https://cdn.example.com/mobile node ota-server/server.js</code></pre>
-<div class="table-wrap"><table><thead><tr><th>路由</th><th>用途</th></tr></thead><tbody>
-<tr><td><code>GET /manifest</code></td><td>按 <code>expo-platform</code> / <code>expo-runtime-version</code> 返回 multipart manifest。</td></tr>
-<tr><td><code>GET /assets?p=...</code></td><td>下发 bundle/资源，带目录穿越保护；可由 OSS/CDN 替代。</td></tr>
-<tr><td><code>GET /app-version/&lt;platform&gt;.json</code></td><td>原生 APK/应用版本升级提示。</td></tr>
-</tbody></table></div>
-<div class="danger"><strong>OTA 必须匹配 runtimeVersion</strong>当前 demo 服务会把客户端请求头里的 runtimeVersion 回填 manifest；导出的 JS 必须与装机二进制来自同一代码指纹。生产应按实际指纹多版本路由并启用 expo-updates code signing。</div>
+<h2 id="ota">8. 版本发布与下载升级</h2>
+<p>移动端升级与节点下载升级同构、共用同一个市场 GitHub 仓库：管理员在市场管理页「移动端」Tab 上传 APK，服务端写 <code>mobile-releases/version.json</code> 并缓存进 PG；App「我的 → 检查更新」从后端拿最新版本与 APK 直链，下载、校验 sha256、调起系统安装器。</p>
+<pre><code># 出包（mobile 是 submodule，首次需 git submodule update --init mobile）
+cd mobile &amp;&amp; bash scripts/pack-release.sh         # 产出 dist/ai-lubricant-<version>-android.apk</code></pre>
+<p>随后把产物拖进市场管理页「移动端 → 上传新版本」弹框，填版本号（与 <code>app.json</code> 的 <code>version</code> 一致，数字/日期串如 <code>260608</code>）、版本说明与 iOS App Store 链接。上传后服务端自动写 <code>mobile-releases/version.json</code>，无需手动提交。</p>
 <ul>
-<li>OTA 只能更新 JS 与资源；原生依赖、权限、scheme、native module 变化必须发新原生包。</li>
-<li>先推 preview channel，验证启动、登录、任务、图片/语音和更新回滚，再推 production。</li>
-<li>OTA manifest/资源使用 HTTPS；保留上一可用版本和回滚路径。</li>
+<li><strong>仅 Android 走下载升级</strong>：App 内下载 APK + 调起系统安装（需 <code>REQUEST_INSTALL_PACKAGES</code> 权限与 FileProvider，<code>app.json</code> 已配）。系统会弹安装确认，App 不静默装。</li>
+<li><strong>iOS 只跳 App Store</strong>：iOS 装不了自下载的包，检查更新只展示版本并跳商店链接，不自检。</li>
+<li>版本号用可比较的数字/日期串（与 <code>app.json</code> <code>version</code> 一致），App 据此判断是否需要升级。</li>
+<li>APK 直链来自 GitHub Release，公开可读；App 端按 <code>sha256</code> 校验下载完整性后才调起安装。</li>
 </ul>
 
 <h2 id="security">9. 移动端安全清单</h2>
@@ -160,7 +148,7 @@ OTA_ASSET_BASE_URL=https://cdn.example.com/mobile node ota-server/server.js</cod
 <li>☐ Session cookie 为 HttpOnly，并按部署设置 SameSite/Secure。</li>
 <li>☐ 相机、相册、麦克风等权限只在实际使用时请求，并在隐私政策说明。</li>
 <li>☐ EAS service account、签名证书和 Apple/Google 凭据由 Secret 管理。</li>
-<li>☐ OTA 按 runtimeVersion 匹配并启用签名；有 preview 验证和回滚。</li>
+<li>☐ APK 下载升级按 sha256 校验；GitHub 写入 token 只在服务端，前端与 App 从不接触。</li>
 <li>☐ 截图、崩溃报告和遥测不包含任务提示词、代码、Token 或客户数据。</li>
 </ul>
 

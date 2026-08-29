@@ -2,13 +2,24 @@
  * 通知中心页（shadcn 版）。
  * 取代原来的弹框形态，升级为独立的管理页。
  */
-import { useCallback, useEffect, useState } from 'react'
-import { Bell } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Bell, Trash2 } from 'lucide-react'
 import { AdminPage } from '@/components/manager/platform-page'
 import { ManagerRefreshButton } from '@/components/manager/manager-header-actions'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import {
   Select,
   SelectContent,
@@ -21,13 +32,20 @@ import { toast } from 'sonner'
 import {
   getNotifications,
   getNotificationDetail,
+  getNotifyEventTypes,
   markAllNotificationsRead,
   markNotificationRead,
+  deleteNotification,
+  batchDeleteNotifications,
+  clearReadNotifications,
 } from '@/@admin-port/api/dashboard'
-import type { Notification } from '@/@admin-port/api/dashboard'
+import type { Notification, NotifyEventType } from '@/@admin-port/api/dashboard'
 import { publishNotificationUnread } from '@/components/manager/notification-unread'
 // 复用渠道页的渠道编辑弹框，就地打开（不跳转到渠道页）。
 import { UnifiedProviderModal } from './Channels'
+// 渠道配置 tab：从团队设置搬来的 webhook 渠道增删改查。
+import TeamNotifications from '@/components/manager/team-notifications'
+import NotificationEvents from './NotificationEvents'
 
 const PAGE_SIZE = 20
 
@@ -80,14 +98,29 @@ export function Notifications() {
   const [error, setError] = useState<string | null>(null)
   const [severity, setSeverity] = useState('')
   const [status, setStatus] = useState('')
+  const [eventType, setEventType] = useState('')
+  // 事件目录：用于把 event_type 渲染成中文名，并按一级分类分组做筛选下拉。
+  const [eventTypes, setEventTypes] = useState<NotifyEventType[]>([])
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [detailCache, setDetailCache] = useState<Record<number, Notification>>({})
   const [detailLoadingId, setDetailLoadingId] = useState<number | null>(null)
   // 就地打开的渠道编辑弹框：只保存渠道 id，弹框自行加载详情。
   const [editProviderId, setEditProviderId] = useState<string | null>(null)
+  // 通知中心三 tab：通知列表 / 渠道配置 / 事件配置。渠道只负责「往哪推」，
+  // 事件负责「推什么、什么时候推、满足什么条件才推」，两者由绑定关系连接。
+  const [activeTab, setActiveTab] = useState<'list' | 'channels' | 'events'>('list')
+  // 多选删除：与用户端同口径，只保留当前页可见项的选中态；筛选/翻页后由 fetchData 清空。
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [pendingAction, setPendingAction] = useState<'batch' | 'clear-read' | null>(null)
+  const [actionLoading, setActionLoading] = useState(false)
+
+  // 只认最后一次发起的请求：筛选切换很容易让第 2 页的响应压掉第 1 页的结果，
+  // 出现「筛选条件和列表对不上」。序号比对后，过期响应直接丢弃。
+  const requestSeqRef = useRef(0)
 
   const fetchData = useCallback(
     async (p: number) => {
+      const seq = ++requestSeqRef.current
       setLoading(true)
       setError(null)
       try {
@@ -96,29 +129,60 @@ export function Notifications() {
           page_size: PAGE_SIZE,
           severity: severity || undefined,
           status: status || undefined,
+          event_type: eventType || undefined,
         })
+        if (seq !== requestSeqRef.current) return
         setItems(res.items ?? [])
         setTotal(res.total ?? 0)
         const nextUnread = res.unread_count ?? 0
         setUnreadCount(nextUnread)
         publishNotificationUnread(nextUnread)
+        setSelectedIds(new Set())
       } catch (err) {
+        if (seq !== requestSeqRef.current) return
         setError(err instanceof Error ? err.message : '加载通知失败')
       } finally {
-        setLoading(false)
+        if (seq === requestSeqRef.current) setLoading(false)
       }
     },
-    [severity, status],
+    [severity, status, eventType],
   )
 
-  useEffect(() => {
-    setPage(1)
-    void fetchData(1)
-  }, [severity, status, fetchData])
-
+  // 单一拉取入口。原来拆成两个 effect（一个盯筛选、一个盯页码），筛选一变
+  // fetchData 重建，两个 effect 会同时触发，一次操作打 2~3 个请求。
+  // 现在筛选变化只负责把页码归位，拉取统一由这里按 (page, 筛选) 触发一次。
   useEffect(() => {
     void fetchData(page)
   }, [page, fetchData])
+
+  // 事件目录是静态的，只在挂载时拉一次；拉失败只丢筛选下拉，不影响列表。
+  useEffect(() => {
+    void (async () => {
+      try {
+        setEventTypes(await getNotifyEventTypes())
+      } catch {
+        setEventTypes([])
+      }
+    })()
+  }, [])
+
+  const resetToFirstPage = () => setPage(1)
+
+  // 管理端只列平台级事件：用户侧事件（task.* / node.online）由用户自己在
+  // /console/notifications 配置，混进这里会让管理员误以为能代配。
+  const platformEventGroups = (() => {
+    const groups = new Map<string, NotifyEventType[]>()
+    for (const et of eventTypes) {
+      if (et.owner_scope !== 'platform') continue
+      const bucket = groups.get(et.category) ?? []
+      bucket.push(et)
+      groups.set(et.category, bucket)
+    }
+    return [...groups.entries()]
+  })()
+
+  const eventTypeName = (type: string | undefined) =>
+    (type && eventTypes.find((et) => et.type === type)?.name) || type || ''
 
   const handleMarkAllRead = async () => {
     try {
@@ -145,6 +209,62 @@ export function Notifications() {
       })
     } catch {
       toast.error('标已读失败')
+    }
+  }
+
+  const handleDelete = async (id: number) => {
+    try {
+      await deleteNotification(id)
+      // 当前页删空且非首页：回退一页（fetchData 会清空选中态），否则原地重拉。
+      if (items.length === 1 && page > 1) {
+        setPage((p) => Math.max(1, p - 1))
+        return
+      }
+      void fetchData(page)
+      toast.success('已删除通知')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败')
+    }
+  }
+
+  const toggleSelected = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const allSelected = items.length > 0 && items.every((item) => selectedIds.has(item.id))
+
+  const toggleAll = () => {
+    setSelectedIds((prev) => {
+      if (items.length > 0 && items.every((item) => prev.has(item.id))) return new Set()
+      return new Set(items.map((item) => item.id))
+    })
+  }
+
+  // 批量删除/清空已读统一走 pendingAction → AlertDialog → execute，二次确认后一次落地。
+  const executeAction = async () => {
+    if (!pendingAction) return
+    setActionLoading(true)
+    try {
+      let deleted = 0
+      if (pendingAction === 'batch') {
+        deleted = (await batchDeleteNotifications(Array.from(selectedIds))).deleted
+      } else {
+        deleted = (await clearReadNotifications()).deleted
+      }
+      toast.success(`已删除 ${deleted} 条通知`)
+      setPendingAction(null)
+      const emptied = deleted >= items.length
+      if (emptied && page > 1) setPage((p) => Math.max(1, p - 1))
+      else void fetchData(page)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败')
+    } finally {
+      setActionLoading(false)
     }
   }
 
@@ -181,6 +301,8 @@ export function Notifications() {
     const loadingDetail = detailLoadingId === item.id && !detailCache[item.id]
     const infoRows: { label: string; value: React.ReactNode }[] = []
     if (full.source) infoRows.push({ label: '来源', value: full.source })
+    // 事件类型是通知的内部分类锚点，渲染成目录里的中文名（目录没拉到就回落原值）。
+    if (full.event_type) infoRows.push({ label: '事件', value: eventTypeName(full.event_type) })
     if (full.kind) infoRows.push({ label: '类型', value: full.kind })
     if (full.provider_name) {
       // 「渠道」可点击：就地打开该渠道的编辑弹框（不跳转渠道页）。
@@ -284,9 +406,40 @@ export function Notifications() {
         </>
       }
     >
+      {/* 通知中心 tab：通知列表 / 渠道配置 / 事件配置 */}
+      <div className="mb-4 flex gap-1 border-b pb-px">
+        {(
+          [
+            ['list', '通知列表'],
+            ['channels', '渠道配置'],
+            ['events', '事件配置'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setActiveTab(key)}
+            className={`-mb-px border-b-2 px-3 py-1.5 text-sm transition-colors ${
+              activeTab === key
+                ? 'border-primary font-medium text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {activeTab === 'list' && (
+        <>
       {/* 筛选栏 */}
       <div className="flex flex-wrap items-center gap-3">
-        <Select value={severity || '__all__'} onValueChange={(v) => setSeverity(v === '__all__' ? '' : v)}>
+        <Select
+          value={severity || '__all__'}
+          onValueChange={(v) => {
+            setSeverity(v === '__all__' ? '' : v)
+            resetToFirstPage()
+          }}
+        >
           <SelectTrigger className="h-9 w-[130px]">
             <SelectValue />
           </SelectTrigger>
@@ -298,7 +451,13 @@ export function Notifications() {
             <SelectItem value="info">信息</SelectItem>
           </SelectContent>
         </Select>
-        <Select value={status || '__all__'} onValueChange={(v) => setStatus(v === '__all__' ? '' : v)}>
+        <Select
+          value={status || '__all__'}
+          onValueChange={(v) => {
+            setStatus(v === '__all__' ? '' : v)
+            resetToFirstPage()
+          }}
+        >
           <SelectTrigger className="h-9 w-[130px]">
             <SelectValue />
           </SelectTrigger>
@@ -308,8 +467,64 @@ export function Notifications() {
             <SelectItem value="read">已读</SelectItem>
           </SelectContent>
         </Select>
+        {/* 事件类型筛选：按一级分类分组，让「只看冻结」「只看安全」一步到位。 */}
+        {platformEventGroups.length > 0 && (
+          <Select
+            value={eventType || '__all__'}
+            onValueChange={(v) => {
+              setEventType(v === '__all__' ? '' : v)
+              resetToFirstPage()
+            }}
+          >
+            <SelectTrigger className="h-9 w-[170px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__all__">全部事件</SelectItem>
+              {platformEventGroups.map(([category, list]) => (
+                <div key={category}>
+                  <div className="px-2 py-1.5 text-xs text-muted-foreground">{category}</div>
+                  {list.map((et) => (
+                    <SelectItem key={et.type} value={et.type}>
+                      {et.name}
+                    </SelectItem>
+                  ))}
+                </div>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         <span className="text-sm text-muted-foreground">共 {total} 条</span>
       </div>
+
+      {/* 批量操作条：有列表项才显示。删除选中只对选中项生效；清空已读删全部已读、未读保留。 */}
+      {!loading && !error && items.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2">
+          <Checkbox checked={allSelected} onCheckedChange={toggleAll} aria-label="全选当前页" />
+          <span className="text-sm text-muted-foreground">
+            已选 {selectedIds.size} / {items.length} 项
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            className="ml-auto"
+            disabled={selectedIds.size === 0}
+            onClick={() => setPendingAction('batch')}
+          >
+            <Trash2 className="size-3.5" />
+            删除选中
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setPendingAction('clear-read')}
+          >
+            清空已读
+          </Button>
+        </div>
+      )}
 
       {/* 列表 */}
       {loading && items.length === 0 ? (
@@ -331,14 +546,23 @@ export function Notifications() {
             {items.map((item) => {
               const isUnread = item.status === 'unread'
               const isExpanded = expandedId === item.id
+              const selected = selectedIds.has(item.id)
               return (
                 <div
                   key={item.id}
-                  className={`cursor-pointer rounded-lg border px-4 py-3 transition-colors hover:bg-muted/50 ${isUnread ? 'border-blue-200 bg-blue-50/50 dark:border-blue-800/40 dark:bg-blue-950/20' : ''}`}
+                  className={`cursor-pointer rounded-lg border px-4 py-3 transition-colors hover:bg-muted/50 ${isUnread ? 'border-blue-200 bg-blue-50/50 dark:border-blue-800/40 dark:bg-blue-950/20' : ''} ${selected ? 'ring-1 ring-primary/40' : ''}`}
                   onClick={() => void handleToggleExpand(item.id)}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-2">
+                      {/* 行内复选框：stopPropagation 防止触发展开。 */}
+                      <Checkbox
+                        checked={selected}
+                        onCheckedChange={() => toggleSelected(item.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={`选择通知 ${item.title}`}
+                        className="mt-0.5 shrink-0"
+                      />
                       {isUnread && (
                         <span className="mt-0.5 size-2 shrink-0 rounded-full bg-blue-500" />
                       )}
@@ -371,6 +595,18 @@ export function Notifications() {
                           标已读
                         </Button>
                       )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-xs"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDelete(item.id)
+                        }}
+                        aria-label="删除"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
                     </div>
                   </div>
                   {item.message && (
@@ -409,6 +645,11 @@ export function Notifications() {
         </>
       )}
 
+        </>
+      )}
+      {activeTab === 'channels' && <TeamNotifications />}
+      {activeTab === 'events' && <NotificationEvents />}
+
       {/* 渠道编辑弹框：就地打开，关闭后不影响通知列表态 */}
       <UnifiedProviderModal
         open={editProviderId !== null}
@@ -416,6 +657,34 @@ export function Notifications() {
         initialTab="overview"
         onClose={() => setEditProviderId(null)}
       />
+
+      <AlertDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => { if (!open && !actionLoading) setPendingAction(null) }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {pendingAction === 'batch' ? '删除选中通知' : '清空已读通知'}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingAction === 'batch'
+                ? `将永久删除选中的 ${selectedIds.size} 条平台通知，操作不可恢复。确认继续？`
+                : '将永久删除所有已读平台通知，未读通知保留。操作不可恢复，确认继续？'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actionLoading}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={actionLoading}
+              onClick={(e) => { e.preventDefault(); void executeAction() }}
+            >
+              {actionLoading ? <Spinner className="size-4" /> : '删除'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </AdminPage>
   )
 }

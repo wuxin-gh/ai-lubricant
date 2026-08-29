@@ -1,5 +1,6 @@
 """Custom OpenAI / Anthropic-compatible provider."""
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -22,11 +23,13 @@ from message_utils import (
     iter_sse_payloads,
     _merge_tool_calls,
     sanitize_anthropic_request_body,
+    sanitize_anthropic_tool_name,
     normalize_anthropic_sse_event,
     coerce_anthropic_system,
     strip_assistant_reasoning_content,
 )
 from providers.base import BaseProvider, make_insecure_connector, format_aiohttp_error, IncompleteStreamError, EmptyNonStreamResponseError, is_degraded_function_error, normalize_upstream_error_message
+from tool_utils import parse_tool_calls_from_content
 from providers.stream_protocol_sniff import (
     CrossProtocolStreamNormalizer,
     sniff_event_protocol,
@@ -74,6 +77,13 @@ def _resolve_header_template_sync(template_id: str) -> dict | None:
 
 
 def _render_header_template_value(value: object, kwargs: dict | None = None) -> str:
+    """渲染 header 模板值。支持两类变量：
+
+    - 内置标量：``{{uuid}}`` ``{{time}}`` ``{{timestamp}}`` ``{{timestamp_ms}}``
+      ``{{client_session_id}}`` ``{{client_request_id}}``
+    - 账号上下文：``{{account.username}}`` ``{{account.metadata.<字段>}}``
+      （账号运行态注入；密钥类字段不暴露给模板，见 _account_template_context）
+    """
     text = "" if value is None else str(value)
     kwargs = kwargs or {}
     now = time.time()
@@ -87,7 +97,64 @@ def _render_header_template_value(value: object, kwargs: dict | None = None) -> 
     }
     for name, rendered in variables.items():
         text = text.replace("{{" + name + "}}", rendered)
+    # 账号上下文点路径：{{account.xxx}} / {{account.metadata.xxx}}；缺值渲染为空串。
+    if "{{account." in text:
+        account = _account_template_context(kwargs)
+        def _replace(match):
+            path = match.group(1)
+            # path 形如 "account.username" / "account.metadata.org_id"，
+            # 剥掉 "account." 前缀后从账号上下文逐层取值（node 本身就是 account 根）。
+            remainder = path[len("account."):] if path.startswith("account.") else path
+            node: object = account
+            for part in remainder.split("."):
+                if not isinstance(node, dict):
+                    return ""
+                node = node.get(part)
+            return "" if node is None else str(node)
+        text = _TEMPLATE_VAR_RE.sub(_replace, text)
     return text
+
+
+_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*(account\.[A-Za-z0-9_.-]+)\s*\}\}")
+
+
+def _account_template_context(kwargs: dict) -> dict:
+    """构造 header 模板的账号上下文。只暴露非敏感字段，密钥类（api_key/password/
+    token/refresh_token）绝不暴露，避免误用导致密钥进上游 header。
+
+    暴露字段（标量/安全结构，逐层 . 取值）：
+      - username：账号标识（非密钥）
+      - provider：渠道/协议名（PROVIDER_NAME 字符串，非 provider 对象——
+        故 ``{{account.provider.api_key}}`` 会因字符串非 dict 而渲染为空，密钥拿不到）
+      - metadata：用户自定义键值对（提示用户别往里塞密钥）
+
+    account_client 由主链路注入 kwargs（main.py _dispatch 的 attempt_kwargs）；
+    池外/测试场景缺省时返回仅含空 metadata 的上下文，模板取值渲染为空串不报错。"""
+    account_client = kwargs.get("account_client")
+    if account_client is None:
+        # 兼容旧调用路径：provider 自身也可能被当作上下文源（无 metadata 属性时返空 metadata）。
+        account_client = kwargs.get("account_context")
+    if account_client is None:
+        return {"metadata": {}}
+    account = {"metadata": {}}
+    try:
+        account["username"] = str(getattr(account_client, "username", "") or "")
+    except Exception:
+        pass
+    try:
+        provider = getattr(account_client, "provider", None)
+        name = getattr(provider, "PROVIDER_NAME", None)
+        if name:
+            account["provider"] = str(name)
+    except Exception:
+        pass
+    try:
+        metadata = getattr(account_client, "metadata", None)
+        if isinstance(metadata, dict):
+            account["metadata"] = metadata
+    except Exception:
+        pass
+    return account
 
 
 class CustomProvider(BaseProvider):
@@ -96,6 +163,9 @@ class CustomProvider(BaseProvider):
     PROVIDER_NAME = "custom"
     SUPPORTS_MULTI_MESSAGES = True
     is_custom_providers = True
+    # 配置驱动渠道必须有渠道地址（base_url）才能对上游发请求；建/改渠道时后端据此做必填校验。
+    # 代码渠道的 spec 若完全自管请求或不打外网，可在 spec 类上写 REQUIRES_BASE_URL = False 豁免。
+    REQUIRES_BASE_URL = True
 
     CLIENT_PRESETS: dict[str, dict[str, str]] = {
         "none": {},
@@ -540,6 +610,45 @@ class CustomProvider(BaseProvider):
         except Exception as e:
             return False, None, f"Balance check error: {format_aiohttp_error(e, url)}"
 
+    async def persist_account_fields(self, fields: dict) -> bool:
+        """把运行时刷新出来的账号字段窄写回配置，并同步池内同名账号的其它实例。
+
+        用于「请求途中 token 轮换」这类**没有 admin 参与**的场景：admin 的定时/手动刷新走
+        refresh_account_auth，返回值由 admin 统一落库（见 admin._persist_account），渠道不必
+        自己写。只有运行时自愈刷新出的新 token 需要走这里，否则进程重启就丢了。
+
+        窄写：按 (渠道, username) 精确定位单账号行 UPSERT + 广播，绝不整份重写渠道配置，
+        多账号渠道不会写错/删空其它账号。
+        """
+        if not fields:
+            return False
+        # __init__ 已把 kwargs["provider_name"]（真实渠道 id）解析进 self.PROVIDER_NAME，
+        # 代码渠道适配器也被 loader 强制覆盖过，所以这里就是落库要用的渠道名。
+        provider_name = self.PROVIDER_NAME
+        try:
+            import config
+            from rate_limiter import ModelClientPool
+
+            ok = await config.Config.persist_account_fields(provider_name, self.username, fields)
+
+            # 同一账号在池里可能还有其它 provider 实例（渠道热更新期间的新旧对象），
+            # 一并就地写属性，避免「落库了但内存还是旧 token」。
+            pool = ModelClientPool.get_provider_pool(provider_name)
+            if pool:
+                for client in pool.clients:
+                    if client.username != self.username:
+                        continue
+                    target = client.provider
+                    for key, value in fields.items():
+                        if hasattr(target, key):
+                            setattr(target, key, value)
+                    client.auth_ok = True
+                    client.auth_error = ""
+            return bool(ok)
+        except Exception as e:
+            logger.error(f"[{provider_name}] persist account fields failed: {e}")
+            return False
+
     async def _fetch_models_from_api(self) -> list[dict]:
         if not self.base_url:
             self._last_fetch_models_error = "base_url 未配置"
@@ -791,6 +900,15 @@ class CustomProvider(BaseProvider):
                 stream_tool_calls.extend(chunk.get("tool_calls") or [])
             if chunk.get("usage"):
                 full_usage = merge_usage(full_usage, chunk.get("usage"))
+        # tools-as-prompt 渠道把工具调用当正文吐出来（```tool_function 围栏），流式路径由
+        # base.py 缓冲切块解析，非流式聚合这条路必须同口径地从 full_content 里把围栏解析
+        # 成 tool_calls，否则围栏原样漏进 content、客户端拿不到 tool_calls。仅在请求带 tools
+        # 时启用（意图驱动解析只认 ```tool_function 围栏，无围栏时短路原样返回）。
+        if kwargs.get("tools") and full_content:
+            cleaned, parsed = parse_tool_calls_from_content(full_content)
+            if parsed:
+                full_content = cleaned
+                stream_tool_calls.extend(parsed)
         response = self.build_openai_response(
             generate_completion_id(),
             model_id,
@@ -1071,6 +1189,7 @@ class CustomProvider(BaseProvider):
             # 避免 error/usage/[DONE] 三帧被整段透传给客户端。语义对齐 responses 直通。
             if isinstance(payload, dict) and payload.get("error"):
                 self._raise_upstream_error(payload.get("error"))
+            self._check_bare_json_error(event)
             if event_type == "message_start":
                 msg = payload.get("message", {}) if isinstance(payload, dict) else {}
                 if isinstance(msg, dict):
@@ -1271,7 +1390,7 @@ class CustomProvider(BaseProvider):
                         "index": tool_idx,
                         "id": block.get("id", ""),
                         "type": "function",
-                        "function": {"name": block.get("name", ""), "arguments": ""},
+                        "function": {"name": sanitize_anthropic_tool_name(block.get("name")), "arguments": ""},
                     }]}
             if event_type == "content_block_delta":
                 delta = payload.get("delta", {}) if isinstance(payload, dict) else {}
@@ -1351,7 +1470,7 @@ class CustomProvider(BaseProvider):
                     "id": block.get("id", f"call_{uuid.uuid4().hex[:24]}"),
                     "type": "function",
                     "function": {
-                        "name": block.get("name", ""),
+                        "name": sanitize_anthropic_tool_name(block.get("name")),
                         "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
                     },
                 })
@@ -1562,6 +1681,7 @@ class CustomProvider(BaseProvider):
                 nested_error = extract_protocol_error(payload)
                 if nested_error is not None:
                     self._raise_upstream_error(nested_error)
+            self._check_bare_json_error(event)
             yield event
         yield {
             "_passthrough_done": True,
@@ -1749,7 +1869,7 @@ class CustomProvider(BaseProvider):
                         "index": tool_idx,
                         "id": item.get("call_id") or item.get("id") or "",
                         "type": "function",
-                        "function": {"name": item.get("name", ""), "arguments": ""},
+                        "function": {"name": sanitize_anthropic_tool_name(item.get("name")), "arguments": ""},
                     }]}
             elif event_type == "response.function_call_arguments.delta":
                 output_index = payload.get("output_index")
@@ -2371,7 +2491,7 @@ class CustomProvider(BaseProvider):
         if not isinstance(fn, dict):
             fn = {}
         return {
-            "name": fn.get("name") or "tool",
+            "name": sanitize_anthropic_tool_name(fn.get("name")),
             "description": fn.get("description", ""),
             "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
         }
@@ -2380,7 +2500,7 @@ class CustomProvider(BaseProvider):
     def _openai_tool_choice_to_anthropic(tool_choice):
         if isinstance(tool_choice, dict):
             if tool_choice.get("type") == "function":
-                return {"type": "tool", "name": (tool_choice.get("function") or {}).get("name", "")}
+                return {"type": "tool", "name": sanitize_anthropic_tool_name((tool_choice.get("function") or {}).get("name"))}
             return tool_choice
         if tool_choice == "required":
             return {"type": "any"}
@@ -2786,8 +2906,20 @@ class CustomProvider(BaseProvider):
             if isinstance(obj, dict) and (obj.get("error") or obj.get("errors")):
                 cls._raise_upstream_error_from_body(obj)
 
-        # 部分上游会先发 SSE 心跳，最后以 HTTP 200 返回不带 data: 的 JSON 错误。
-        # 仅识别“去掉注释后恰好一个完整 JSON 错误对象”，避免扩大普通 SSE 的解析范围。
+        cls._check_bare_json_error(event_str)
+
+    @staticmethod
+    def _check_bare_json_error(event_str: str) -> None:
+        """检测「HTTP 200 + 不带 ``data:`` 前缀的裸 JSON 错误体」并抛 HTTPException。
+
+        协议无关：OpenAI / Anthropic / Responses 三条流都会遇到这类上游——先发若干
+        SSE 心跳注释，最后以 200 直接吐一个 JSON 错误对象（没有 ``data:`` 行）。
+        ``parse_sse_type`` 只认 ``event:`` 与含 ``data:`` 的行，对这种形态解析出的
+        payload 恒为空 dict，各流基于 payload 的 error 拦截会全部漏判，错误原文被
+        当正常内容原样透传给客户端，也不会进入重试/超限归一。
+
+        仅识别「去掉注释后恰好一个完整 JSON 错误对象」，避免扩大普通 SSE 的解析范围。
+        """
         bare_lines = [
             line.strip()
             for line in event_str.splitlines()

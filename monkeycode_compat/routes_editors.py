@@ -207,12 +207,17 @@ class UpdateSessionReq(BaseModel):
 def _editor_gateway_endpoint(request: Request) -> str:
     """Return the gateway origin used by an editor runtime.
 
-    A configured public origin is preferred for remote nodes; local requests
-    derive the origin so development and reverse-proxy deployments work too.
+    This must be the **data service** (the model gateway that serves
+    ``/v1/messages``), NOT ``node_server_public_url`` — that one is the node
+    control plane, which has no ``/v1`` surface at all. Pointing a runtime there
+    made every upstream call 404, so the agent produced nothing and the page
+    span forever. ``gateway_public_url`` is the configured origin; empty falls
+    back to the request's own origin, which is correct for same-host dev and
+    behind a reverse proxy.
     """
     from . import config
 
-    origin = (config.settings.node_server_public_url or "").strip().rstrip("/")
+    origin = (config.settings.gateway_public_url or "").strip().rstrip("/")
     if not origin:
         origin = f"{request.url.scheme}://{request.url.netloc}"
     return origin + "/v1"
@@ -240,6 +245,10 @@ async def _editor_llm_config(
 
     Key ownership is per session; the editor's own key is only a fallback for
     sessions created before the reversal (they have no key of their own).
+
+    这里是创建 session 与切换 session 模型的公共汇合点，也是唯一同时持有
+    Key 行与模型名的位置——模型校验收口在此，避免非法模型被静默下发给节点、
+    直到网关推理阶段才失败。
     """
     key_id = (session or {}).get("api_key_id") or editor.get("api_key_id")
     if not key_id:
@@ -247,10 +256,22 @@ async def _editor_llm_config(
     key = await PostgresClient.get_api_key_by_id(int(key_id))
     if not key or key.get("disabled") or not str(key.get("key") or "").strip():
         raise HTTPException(status_code=503, detail="会话 API Key 已失效")
+    model_name = str(model or "").strip()
+    if model_name:
+        from model_catalog import is_internal_model_id
+        from rate_limiter import ModelClientPool
+        import config as gateway_config
+
+        if is_internal_model_id(model_name):
+            raise HTTPException(status_code=400, detail=f"模型 {model_name} 不可直接使用")
+        if model_name not in ModelClientPool.available_model_ids():
+            raise HTTPException(status_code=400, detail=f"模型 {model_name} 当前不可用")
+        if not await gateway_config.Config.api_key_allows_model(str(key.get("key") or ""), model_name):
+            raise HTTPException(status_code=403, detail=f"该 API Key 无权使用模型 {model_name}")
     return {
         "endpoint": _editor_gateway_endpoint(request),
         "api_key": str(key.get("key") or ""),
-        "model": str(model or ""),
+        "model": model_name,
         "protocol": "responses" if editor.get("provider") == "codex" else "chat",
     }
 
@@ -544,6 +565,48 @@ async def _create_editor_session_core(
             raise HTTPException(status_code=403, detail="无权使用该运行节点")
     models = [m for m in (body.models or []) if str(m).strip()]
     active_model = body.model or (models[0] if models else None)
+    # 写入边界校验：候选模型集合与激活模型都必须落在父 Key 的可执行范围内
+    # （非内部 id、当前可供给、过白/黑名单）。未指定模型时不校验——会话沿用
+    # 编辑器默认模型，交由 _editor_llm_config 在下发前把关。
+    if models or active_model:
+        from rate_limiter import ModelClientPool
+        from model_catalog import is_internal_model_id
+        import config as gateway_config
+
+        key_row = await PostgresClient.get_api_key_by_id(int(body.parent_api_key_id))
+        if not key_row or key_row.get("disabled") or not str(key_row.get("key") or "").strip():
+            raise HTTPException(status_code=400, detail="父 API Key 已失效")
+        key_value = str(key_row["key"])
+        available_model_ids = ModelClientPool.available_model_ids()
+
+        async def _executable(name: str) -> bool:
+            return (
+                not is_internal_model_id(name)
+                and name in available_model_ids
+                and await gateway_config.Config.api_key_allows_model(key_value, name)
+            )
+
+        legal: list[str] = []
+        seen: set[str] = set()
+        for raw in models:
+            name = str(raw).strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if await _executable(name):
+                legal.append(name)
+        if models and not legal:
+            raise HTTPException(
+                status_code=400, detail="父 API Key 无权使用请求的全部模型，请选择可用模型或换 Key"
+            )
+        if legal:
+            # 保留仍合法的选中值，否则回退首项；models 只落合法模型。
+            models = legal
+            active_model = active_model if active_model in legal else legal[0]
+        elif active_model and not await _executable(str(active_model)):
+            raise HTTPException(
+                status_code=400, detail=f"父 API Key 无权使用模型 {active_model}"
+            )
     task_name = (body.task_name or "").strip()
     if not task_name:
         task_name = " ".join((body.first_content or "").split())[:40] or "未命名任务"

@@ -91,7 +91,34 @@
     initCapabilityGraph();
     initJumpNav();
     initShots();
+    initTabs();
   });
+
+  // ---- Tab 切换：同一页面内按部署方式分视图 -------------------------------
+  // 结构：<div class="tabs"><ul role="tablist"><li><button role="tab"
+  //   aria-controls="t1" aria-selected="true">…</button></li>…</ul>
+  //   <div id="t1" role="tabpanel" class="tab-panel is-active">…</div>…</div>
+  // 切换时仅当前 tab 加 is-active / aria-selected，其余隐藏。无 tab 的页面忽略。
+  function initTabs() {
+    var groups = document.querySelectorAll('.tabs');
+    groups.forEach(function (group) {
+      var tabs = group.querySelectorAll('ul[role="tablist"] > li > button');
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var panelId = tab.getAttribute('aria-controls');
+          tabs.forEach(function (other) {
+            var selected = other === tab;
+            other.setAttribute('aria-selected', String(selected));
+            var pid = other.getAttribute('aria-controls');
+            // CSS.escape 在极老浏览器/某些 file:// 下可能缺失，用 querySelector
+            // 需对 id 中的特殊字符转义；本站 id 均为安全标识符，直接拼接即可。
+            var panel = pid && group.querySelector('#' + pid);
+            if (panel) panel.classList.toggle('is-active', selected);
+          });
+        });
+      });
+    });
+  }
 
   // ---- 首页能力节点图（中心 → 一级枢纽 → 二级能力） --------------------------
   // 关键约定：二级能力的连线起点是它所属的枢纽，而不是中心。
@@ -193,21 +220,26 @@
       var narrow = width <= 900;
       var hubRadius = base * (narrow ? 0.19 : 0.20);
       var leafRadius = base * (narrow ? 0.38 : 0.40);
-      // 叶子在自己枢纽的方位角两侧展开，不越界到相邻象限。
-      // 7 枢纽间隔约 51.4°，图中每个枢纽最多展示 4 个叶子；spread 取 42/43，优先避免同一枢纽内节点重叠。
-      var spread = narrow ? 43 : 42;
+      // 叶子在自己枢纽的方位角两侧展开，扇形宽度按相邻枢纽的实际间隔自适应，
+      // 不越界到相邻象限。叶子数较多时在径向分多档错开，避免同弧拥挤。
+      var hubGap = hubs.length > 1 ? 360 / hubs.length : 360;
+      var spread = Math.min(narrow ? 50 : 56, hubGap * 0.88);
 
       hubs.forEach(function (hub) {
         hub.homeX = cx + Math.cos(hub.angle) * hubRadius;
         hub.homeY = cy + Math.sin(hub.angle) * hubRadius;
         var count = hub.children.length;
+        // 径向分档：叶子越多，分越多层错开，从外圈向内圈依次排布；最多 3 层。
+        var rings = count <= 4 ? 2 : 3;
+        // 内圈半径不得压到枢纽本身：留出 hub 节点半宽 + 间距。
+        var minR = hubRadius + (narrow ? 52 : 60);
         hub.children.forEach(function (leaf, i) {
           var offset = count > 1 ? (i / (count - 1) - 0.5) * spread : 0;
           var angle = hub.angle + offset * Math.PI / 180;
           leaf.angle = angle;
-          // 相邻叶子在径向上也错开：奇数索引用近半径、偶数用远半径，
-          // 避免同枢纽叶子全挤在同一条外圈圆弧上，节点更易区分。
-          var r = leafRadius * (count > 1 && i % 2 === 1 ? 0.82 : 1);
+          // 第 i 个叶子落到第 (i % rings) 层半径：0 号落最外圈，逐层内收，但不低于 minR。
+          var ring = i % rings;
+          var r = Math.max(leafRadius * (1 - ring * 0.14), minR);
           leaf.homeX = cx + Math.cos(angle) * r;
           leaf.homeY = cy + Math.sin(angle) * r;
         });

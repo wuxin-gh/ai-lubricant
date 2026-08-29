@@ -12,6 +12,7 @@
 
 import type { MessageType } from "@/components/console/task/message"
 import type { TaskPlan } from "@/components/console/task/task-shared"
+import { itemToRootMessage, type NormalizedItem } from "@/components/console/task/item-to-message"
 
 export type EditorStreamConnectionState = "connecting" | "connected" | "reconnecting" | "closed"
 
@@ -98,6 +99,114 @@ function confirmationIdOf(payload: StreamEvent): string {
   return stringField(inner, "confirmation_id") || stringField(body, "confirmation_id")
 }
 
+/**
+ * Pull the human-readable reason out of a runtime `error` frame.
+ *
+ * The runtime emits `{type:"error", code:"runtime_stream_error", message:"<why>"}`;
+ * the node wraps that whole frame verbatim into the structured event's
+ * `payload`. So the reason lives at `payload.message` — NOT at the top-level
+ * `error` field, which the runtime never sets. Reading only `payload.error`
+ * meant every failure (a 429 "No available account", a provider auth error, a
+ * crashed turn) rendered as the same useless "运行时报告错误" with the real
+ * cause silently discarded. Falls back through the nested shapes other
+ * providers use, then to the raw text, before giving up on a generic label.
+ */
+function runtimeErrorText(payload: StreamEvent): string {
+  if (typeof payload.error === "string" && payload.error.trim()) return payload.error
+  const body = isRecord(payload.payload) ? payload.payload : {}
+  const direct = stringField(body, "message", "error", "detail")
+  if (direct) return direct
+  const inner = isRecord(body.error) ? body.error : isRecord(body.event) ? body.event : {}
+  const nested = stringField(inner, "message", "detail")
+  if (nested) return nested
+  if (typeof payload.text === "string" && payload.text.trim()) return payload.text
+  return "运行时报告错误"
+}
+
+/**
+ * Read a retry notice off an `llm_call_retry` frame.
+ *
+ * Two producers write this shape: the runtime's own turn-level backoff, and the
+ * Claude SDK's per-call `api_retry` which the runtime forwards verbatim. Both use
+ * the same field names, so one reader covers them — the difference is only that
+ * the SDK's arrives mid-turn and keeps the completed work.
+ */
+function retryInfoOf(payload: StreamEvent): {
+  attempt: number
+  max: number
+  delayMs: number
+  status: string
+  message: string
+} {
+  const body = isRecord(payload.payload) ? payload.payload : {}
+  const inner = isRecord(body.event) ? body.event : body
+  const num = (key: string): number => {
+    for (const source of [inner, body]) {
+      const value = (source as Record<string, unknown>)[key]
+      if (typeof value === "number" && Number.isFinite(value)) return value
+    }
+    return 0
+  }
+  const errorStatus = num("error_status")
+  return {
+    attempt: num("attempt") || 1,
+    max: num("max_retries"),
+    delayMs: num("retry_delay_ms"),
+    status: errorStatus > 0 ? String(errorStatus) : "",
+    message: stringField(inner, "message") || stringField(body, "message"),
+  }
+}
+
+/**
+ * Render a `compact_status` frame, or "" for a status worth no line.
+ *
+ * Token counts are the point of showing this at all: "压缩完成" alone reads as
+ * noise, while the before/after makes it obvious why the context gauge dropped.
+ */
+function compactStatusText(payload: StreamEvent): string {
+  const body = isRecord(payload.payload) ? payload.payload : {}
+  const inner = isRecord(body.event) ? body.event : body
+  const record = inner as Record<string, unknown>
+  const status = stringField(record, "status")
+  const auto = stringField(record, "trigger") === "auto"
+  const prefix = auto ? "自动压缩上下文" : "压缩上下文"
+  const pre = typeof record.pre_tokens === "number" ? record.pre_tokens : 0
+  const post = typeof record.post_tokens === "number" ? record.post_tokens : 0
+  if (status === "started") {
+    return pre > 0 ? `${prefix}开始（当前 ${formatTokens(pre)}）` : `${prefix}开始`
+  }
+  if (status === "ended") {
+    if (pre > 0 && post > 0) return `${prefix}完成（${formatTokens(pre)} → ${formatTokens(post)}）`
+    return `${prefix}完成`
+  }
+  if (status === "failed") {
+    const message = stringField(record, "message")
+    return message ? `${prefix}失败：${message}` : `${prefix}失败`
+  }
+  return ""
+}
+
+function formatTokens(value: number): string {
+  return value >= 1000 ? `${Math.round(value / 100) / 10}k` : String(value)
+}
+
+/**
+ * Read a `usage_update` frame into the context gauge's shape.
+ *
+ * The gauge existed before anything emitted these numbers, so it read
+ * `item.usage` off conversation items — a field no runner ever set, leaving it
+ * pinned at zero. This is the frame that actually carries them.
+ */
+function usageOf(payload: StreamEvent): { size: number | null; used: number | null } | null {
+  const body = isRecord(payload.payload) ? payload.payload : {}
+  const inner = isRecord(body.event) ? body.event : body
+  const record = inner as Record<string, unknown>
+  const used = typeof record.used === "number" ? record.used : null
+  const size = typeof record.size === "number" ? record.size : null
+  if (used === null && size === null) return null
+  return { used, size }
+}
+
 /** Map a runtime agent_event item.type onto the shared MessageType.type. */
 function messageTypeForItem(itemType: string): MessageType["type"] | null {
   switch (itemType) {
@@ -110,7 +219,10 @@ function messageTypeForItem(itemType: string): MessageType["type"] | null {
     case "mcp_tool_call":
     case "file_change":
     case "web_search":
+    case "tool_call":
       return "tool_call"
+    case "error":
+      return "error_message"
     default:
       return null
   }
@@ -118,6 +230,9 @@ function messageTypeForItem(itemType: string): MessageType["type"] | null {
 
 /** Human-readable title for tool-call style items. */
 function toolTitle(itemType: string, item: Record<string, unknown>): string {
+  // The Claude runner already resolves a tool title (the tool name) into `title`.
+  const explicit = stringField(item, "title")
+  if (explicit) return explicit
   if (itemType === "command_execution") return stringField(item, "command") || "命令执行"
   if (itemType === "mcp_tool_call") {
     // Both halves can be absent; a bare "/" is worse than the generic label.
@@ -165,6 +280,11 @@ export class EditorSessionStreamClient {
   constructor(
     private readonly url: string,
     private readonly onState: (state: EditorStreamState) => void,
+    // Fired once when the stream reports a terminal `result` frame. The task's
+    // status has just advanced server-side (finished/error); the caller uses
+    // this to re-fetch the task so the status badge reflects it without a manual
+    // page refresh. Optional so existing editor callers are unaffected.
+    private readonly onTerminal?: () => void,
   ) {}
 
   getState(): EditorStreamState {
@@ -185,6 +305,18 @@ export class EditorSessionStreamClient {
       ],
       running: true,
     })
+  }
+
+  /**
+   * Mark a turn in flight without adding a message.
+   *
+   * For re-sending a turn that already failed: the user's words are on screen
+   * from the first attempt, so appending them again would bill the retry as a
+   * second instruction — exactly the noise re-typing the prompt was supposed to
+   * avoid. Only the spinner needs to come back.
+   */
+  beginTurn(): void {
+    this.patch({ running: true })
   }
 
   close(): void {
@@ -217,12 +349,23 @@ export class EditorSessionStreamClient {
     source.addEventListener("error", (event) => {
       const data = (event as MessageEvent).data
       if (typeof data === "string" && data) {
+        // A named `error` SSE event carries a payload: this is the SERVER telling
+        // us why (control plane down, runtime failure), not the browser reporting
+        // a dropped connection. Surface it in the transcript too — patching only
+        // `error` left the reason in a banner the user may have scrolled past,
+        // with no record of which turn died.
+        let message = "会话事件流出错"
         try {
-          const parsed = JSON.parse(data) as { message?: string }
-          this.patch({ error: parsed.message || "会话事件流出错", running: false })
+          const parsed = JSON.parse(data) as { message?: string; error?: string }
+          message = parsed.message || parsed.error || message
         } catch {
-          this.patch({ error: "会话事件流出错", running: false })
+          message = data
         }
+        this.patch({
+          messages: [...this.state.messages, { id: `stream-error-${this.state.messages.length}`, time: 0, role: "agent", type: "error_message", data: { text: message } }],
+          error: message,
+          running: false,
+        })
         return
       }
       this.scheduleReconnect()
@@ -248,6 +391,9 @@ export class EditorSessionStreamClient {
     }
     if (payload.kind === "result") {
       this.patch({ running: false })
+      // The session ended: the server has persisted finished/error by now, so
+      // let the page re-read the task instead of showing a stale "运行中" badge.
+      this.onTerminal?.()
       return
     }
     if (payload.kind === "output") {
@@ -280,18 +426,71 @@ export class EditorSessionStreamClient {
       return
     }
     if (type === "agent_turn_completed" || type === "result") {
-      // A finished turn means no sub-agent can still be working.
+      // A finished turn means nothing can still be running — not the sub-agents,
+      // and not the root tool cards either. Without settling the tool calls here
+      // any card whose completion frame never arrived (dropped stream, a turn
+      // that died mid-call) span its spinner forever while the turn was visibly
+      // over. Only in-flight statuses are touched, so a recorded `failed` stays.
       this.patch({
         running: false,
         subAgents: this.state.subAgents.map((agent) => (agent.status === "running" ? { ...agent, status: "done" } : agent)),
+        messages: this.state.messages.map((message) => (
+          message.type === "tool_call" && (message.data.status === "in_progress" || message.data.status === "pending")
+            ? { ...message, data: { ...message.data, status: "completed" } }
+            : message
+        )),
       })
       return
     }
+    // Retry / compaction / usage frames are session telemetry, not conversation
+    // items: they report what the runtime is doing between the user's turns.
+    if (type === "llm_call_retry") {
+      const info = retryInfoOf(payload)
+      const seconds = Math.max(1, Math.round(info.delayMs / 1000))
+      const attempt = info.max > 0 ? `${info.attempt}/${info.max}` : String(info.attempt)
+      const status = info.status ? `${info.status} ` : ""
+      this.patch({
+        messages: [...this.state.messages, {
+          id: `llm-retry-${payload.seq ?? this.state.messages.length}`,
+          time: 0,
+          role: "system",
+          type: "alert_message",
+          data: {
+            level: "warning",
+            text: `${status}模型调用失败，${seconds} 秒后重试（第 ${attempt} 次）${info.message ? `：${info.message}` : ""}`,
+          },
+        }],
+      })
+      return
+    }
+    if (type === "compact_status") {
+      const text = compactStatusText(payload)
+      if (!text) return
+      this.patch({
+        messages: [...this.state.messages, {
+          id: `compact-${payload.seq ?? this.state.messages.length}`,
+          time: 0,
+          role: "system",
+          type: "alert_message",
+          data: { level: "info", text },
+        }],
+      })
+      return
+    }
+    if (type === "usage_update") {
+      const usage = usageOf(payload)
+      if (usage) this.patch({ contextUsage: usage })
+      return
+    }
     if (type === "error") {
-      const message = payload.error || "运行时报告错误"
+      // Show the runtime's own words. `error` is also set so the page's banner
+      // states the cause even when the message list is scrolled away — a failed
+      // turn otherwise just stopped the spinner with nothing to read.
+      const message = runtimeErrorText(payload)
       this.patch({
         messages: [...this.state.messages, { id: `error-${payload.seq ?? this.state.messages.length}`, time: 0, role: "agent", type: "error_message", data: { text: message } }],
         running: false,
+        error: message,
       })
       return
     }
@@ -367,11 +566,16 @@ export class EditorSessionStreamClient {
     }
 
     const id = `item-${String(item.id ?? payload.seq ?? this.state.messages.length)}`
-    const data: MessageType["data"] = isTool
-      ? { title: toolTitle(itemType, item), content: text, rawInput: item.input ?? item, rawOutput: item.output ?? item }
-      : { content: text }
-
-    const message: MessageType = { id, time: 0, role: "agent", type: mappedType, data }
+    // Build the root message through the shared mapper so live items carry the
+    // same kind/_meta the persisted-replay path produces — without this the
+    // per-tool renderers (claude_read/claude_edit/…) never match live tool calls
+    // and they fall through to the JSON fallback.
+    const mapped = itemToRootMessage(
+      item as unknown as NormalizedItem,
+      Number(item.id ?? payload.seq ?? this.state.messages.length),
+    )
+    if (!mapped) return
+    const message: MessageType = mapped
     const existingIndex = this.state.messages.findIndex((m) => m.id === id)
     if (existingIndex >= 0) {
       // Runtime items stream incrementally; replace in place so text grows.

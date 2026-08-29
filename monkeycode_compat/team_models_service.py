@@ -1,13 +1,9 @@
-"""Team-models / OIDC / VM-idle-policy domain service (storage only).
+"""Team models + login-methods domain service (storage only).
 
 Pure storage + configuration for the MonkeyCode team-admin surface. This layer
-never touches the VM runtime: the VM-idle-policy endpoints only read/write the
-``mc_teams`` config columns, and the health-check probes only issue a minimal
-outbound HTTP request to verify reachability.
-
-Secrets never leave in cleartext: ``TeamModel.api_key`` is masked via
-``mask_key`` and ``TeamOIDCConfig.client_secret`` is reduced to a boolean
-presence flag (``has_client_secret``).
+never touches the VM runtime. Secrets never leave in cleartext:
+``TeamModel.api_key`` is masked via ``mask_key`` and ``TeamOIDCConfig.client_secret``
+is reduced to a boolean presence flag (``has_client_secret``).
 """
 from __future__ import annotations
 
@@ -26,7 +22,6 @@ _PROBE_TIMEOUT_SECONDS = 10
 
 
 def _unix(dt: datetime | None) -> int | None:
-    """Convert a datetime to unix seconds, or None if absent."""
     if dt is None:
         return None
     if dt.tzinfo is None:
@@ -35,12 +30,6 @@ def _unix(dt: datetime | None) -> int | None:
 
 
 def _is_masked_key(value: str | None) -> bool:
-    """Return whether a supplied api_key looks like our own masked form.
-
-    ``mask_key`` produces ``prefix***`` or ``prefix***suffix``; an incoming
-    value containing ``***`` is treated as the unchanged masked value and must
-    not overwrite the stored secret.
-    """
     return bool(value) and "***" in value
 
 
@@ -74,26 +63,18 @@ def _model_dict(m: TeamModel, groups: list[dict]) -> dict:
     }
 
 
-def _oidc_dict(c: TeamOIDCConfig | None, team_id: str) -> dict:
-    if c is None:
-        return {
-            "id": "",
-            "team_id": team_id,
-            "issuer": "",
-            "client_id": "",
-            "has_client_secret": False,
-            "display_name": "",
-            "scopes": "",
-            "email_domain": "",
-            "enabled": False,
-            "allow_password_login": True,
-            "auto_create_member": False,
-            "login_url": "",
-            "redirect_uri": "",
-        }
+def _method_dict(c: TeamOIDCConfig, *, base_url: str = "") -> dict:
+    login_url = ""
+    redirect_uri = ""
+    if c.enabled and base_url:
+        base = base_url.rstrip("/")
+        login_url = f"{base}/api/v1/users/oidc/login?method_id={c.id}"
+        redirect_uri = f"{base}/api/v1/users/oidc/callback"
     return {
         "id": str(c.id),
         "team_id": str(c.team_id),
+        "type": c.type or "oidc",
+        "name": c.name or "",
         "issuer": c.issuer or "",
         "client_id": c.client_id or "",
         "has_client_secret": bool(c.client_secret),
@@ -101,15 +82,29 @@ def _oidc_dict(c: TeamOIDCConfig | None, team_id: str) -> dict:
         "scopes": c.scopes or "",
         "email_domain": c.email_domain or "",
         "enabled": c.enabled,
-        "allow_password_login": c.allow_password_login,
         "auto_create_member": c.auto_create_member,
+        "login_url": login_url,
+        "redirect_uri": redirect_uri,
+        "created_at": _unix(c.created_at),
+        "updated_at": _unix(c.updated_at),
+    }
+
+
+def _password_builtin_entry() -> dict:
+    """Password login is always available; listed as a read-only built-in method."""
+    return {
+        "id": "password",
+        "type": "password",
+        "name": "账号密码",
+        "display_name": "账号密码",
+        "enabled": True,
+        "built_in": True,
         "login_url": "",
         "redirect_uri": "",
     }
 
 
 async def _groups_for_model(model_id: uuid.UUID | str) -> list[dict]:
-    """Resolve the DomainTeamGroup list linked to a model via TeamModelGroup."""
     links = await TeamModelGroup.filter(model_id=model_id)
     group_ids = [link.group_id for link in links]
     if not group_ids:
@@ -118,8 +113,8 @@ async def _groups_for_model(model_id: uuid.UUID | str) -> list[dict]:
     return [_group_dict(g) for g in groups]
 
 
-async def _probe(url: str, api_key: str | None, payload: dict | None) -> tuple[bool, str]:
-    """Issue a minimal outbound HTTP probe. 2xx => success. Never raises."""
+async def _probe(url: str, api_key: str | None = None, payload: dict | None = None) -> tuple[bool, str]:
+    """Minimal outbound HTTP probe. 2xx => success. Never raises."""
     import aiohttp
 
     try:
@@ -129,62 +124,37 @@ async def _probe(url: str, api_key: str | None, payload: dict | None) -> tuple[b
         timeout = aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_SECONDS)
         method = "POST" if payload is not None else "GET"
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.request(
-                method, url, json=payload, headers=headers
-            ) as resp:
+            async with session.request(method, url, json=payload, headers=headers) as resp:
                 if 200 <= resp.status < 300:
                     return True, ""
-                text = ""
-                try:
-                    text = await resp.text()
-                except Exception:  # pragma: no cover - defensive
-                    text = ""
-                return False, f"HTTP {resp.status}: {text[:512]}"
-    except Exception as exc:  # noqa: BLE001 - any failure is a probe failure
+                return False, f"HTTP {resp.status}"
+    except Exception as exc:  # noqa: BLE001
         return False, str(exc)
 
 
 def _chat_probe_url(base_url: str, interface_type: str | None) -> tuple[str, dict]:
-    """Build the probe URL + minimal body for a given interface type."""
     base = (base_url or "").rstrip("/")
     if interface_type == "anthropic":
-        # Avoid double /v1 when base already carries it.
-        if base.endswith("/v1"):
-            url = f"{base}/messages"
-        else:
-            url = f"{base}/v1/messages"
-        body = {
-            "model": "probe",
-            "max_tokens": 1,
-            "messages": [{"role": "user", "content": "ping"}],
-        }
-        return url, body
-    # openai chat/responses: default to chat/completions.
+        url = f"{base}/v1/messages" if not base.endswith("/v1") else f"{base}/messages"
+        return url, {"model": "probe", "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
     if base.endswith("/v1"):
         url = f"{base}/chat/completions"
     elif base.endswith("/chat/completions"):
         url = base
     else:
         url = f"{base}/v1/chat/completions"
-    body = {
-        "model": "probe",
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-    }
-    return url, body
+    return url, {"model": "probe", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
 
 
-# ── service ────────────────────────────────────────────────────────────────
+_METHOD_TYPES = {"oidc", "oauth_github", "oauth_google"}
 
 
 class TeamModelsService:
-    """Storage-side team models / OIDC / VM-idle-policy operations."""
+    """Storage-side team models + login-methods operations."""
 
     # ---- models ---------------------------------------------------------------
     async def list_models(self, team_id: str) -> dict:
-        rows = await TeamModel.filter(team_id=team_id, is_deleted=False).order_by(
-            "-created_at"
-        )
+        rows = await TeamModel.filter(team_id=team_id, is_deleted=False).order_by("-created_at")
         models = []
         for m in rows:
             groups = await _groups_for_model(m.id)
@@ -225,7 +195,6 @@ class TeamModelsService:
             m.support_image = bool(body.get("support_image"))
         if "remark" in body:
             m.remark = body.get("remark")
-        # api_key: only update when a real, non-masked value is supplied.
         api_key = body.get("api_key")
         if api_key and not _is_masked_key(api_key):
             m.api_key = api_key
@@ -244,7 +213,6 @@ class TeamModelsService:
         return True
 
     async def _set_groups(self, model_id: uuid.UUID | str, group_ids: list[str]) -> None:
-        """Overwrite the model↔group link set with the supplied group ids."""
         await TeamModelGroup.filter(model_id=model_id).delete()
         seen: set[str] = set()
         for gid in group_ids:
@@ -255,9 +223,7 @@ class TeamModelsService:
 
     # ---- health-check ---------------------------------------------------------
     async def health_check_adhoc(self, body: dict) -> dict:
-        url, payload = _chat_probe_url(
-            body.get("base_url") or "", body.get("interface_type")
-        )
+        url, payload = _chat_probe_url(body.get("base_url") or "", body.get("interface_type"))
         success, error = await _probe(url, body.get("api_key"), payload)
         return {"success": success, "error": error}
 
@@ -273,52 +239,78 @@ class TeamModelsService:
         await m.save()
         return {"success": success, "error": error}
 
-    # ---- OIDC -----------------------------------------------------------------
-    async def get_oidc(self, team_id: str) -> dict:
-        c = await TeamOIDCConfig.filter(team_id=team_id).first()
-        return {"config": _oidc_dict(c, team_id)}
+    # ---- login methods --------------------------------------------------------
+    async def list_methods(self, team_id: str, *, base_url: str = "") -> dict:
+        rows = await TeamOIDCConfig.filter(team_id=team_id).order_by("created_at")
+        methods = [_password_builtin_entry()]
+        methods.extend(_method_dict(c, base_url=base_url) for c in rows)
+        return {"methods": methods}
 
-    async def upsert_oidc(self, team_id: str, body: dict) -> dict:
-        c = await TeamOIDCConfig.filter(team_id=team_id).first()
-        client_secret = body.get("client_secret")
+    async def create_method(self, team_id: str, body: dict, *, base_url: str = "") -> dict:
+        method_type = (body.get("type") or "oidc").strip()
+        if method_type not in _METHOD_TYPES:
+            raise ValueError("invalid_type")
+        c = await TeamOIDCConfig.create(
+            id=uuid.uuid4(),
+            team_id=team_id,
+            type=method_type,
+            name=(body.get("name") or "").strip() or None,
+            issuer=(body.get("issuer") or "").strip() or None,
+            client_id=(body.get("client_id") or "").strip() or None,
+            client_secret=(body.get("client_secret") or "").strip() or None,
+            display_name=(body.get("display_name") or "").strip() or None,
+            scopes=(body.get("scopes") or "").strip() or None,
+            email_domain=(body.get("email_domain") or "").strip() or None,
+            enabled=bool(body.get("enabled", False)),
+            auto_create_member=bool(body.get("auto_create_member", False)),
+        )
+        return {"method": _method_dict(c, base_url=base_url)}
+
+    async def update_method(
+        self, team_id: str, method_id: str, body: dict, *, base_url: str = ""
+    ) -> dict:
+        c = await TeamOIDCConfig.get_or_none(id=method_id, team_id=team_id)
         if c is None:
-            c = await TeamOIDCConfig.create(
-                team_id=team_id,
-                issuer=body.get("issuer"),
-                client_id=body.get("client_id"),
-                client_secret=client_secret or None,
-                display_name=body.get("display_name"),
-                scopes=body.get("scopes"),
-                email_domain=body.get("email_domain"),
-                enabled=bool(body.get("enabled", False)),
-                allow_password_login=bool(body.get("allow_password_login", True)),
-                auto_create_member=bool(body.get("auto_create_member", False)),
-            )
-        else:
-            c.issuer = body.get("issuer")
-            c.client_id = body.get("client_id")
-            if client_secret:
-                c.client_secret = client_secret
-            c.display_name = body.get("display_name")
-            if "scopes" in body:
-                c.scopes = body.get("scopes")
-            if "email_domain" in body:
-                c.email_domain = body.get("email_domain")
-            if "enabled" in body:
-                c.enabled = bool(body.get("enabled"))
-            if "allow_password_login" in body:
-                c.allow_password_login = bool(body.get("allow_password_login"))
-            if "auto_create_member" in body:
-                c.auto_create_member = bool(body.get("auto_create_member"))
-            await c.save()
-        return {"config": _oidc_dict(c, team_id)}
+            raise ValueError("method_not_found")
+        client_secret = body.get("client_secret")
+        if client_secret is not None and not _is_masked_key(client_secret):
+            c.client_secret = client_secret or None
+        for field in ("name", "issuer", "client_id", "display_name", "scopes", "email_domain"):
+            if field in body:
+                setattr(c, field, (body[field] or "").strip() or None)
+        if "type" in body and body["type"] != (c.type or "oidc"):
+            raise ValueError("type_immutable")
+        if "enabled" in body:
+            c.enabled = bool(body["enabled"])
+        if "auto_create_member" in body:
+            c.auto_create_member = bool(body["auto_create_member"])
+        await c.save()
+        return {"method": _method_dict(c, base_url=base_url)}
 
-    async def test_oidc(self, body: dict) -> dict:
-        issuer = (body.get("issuer") or "").rstrip("/")
-        url = f"{issuer}/.well-known/openid-configuration"
-        success, error = await _probe(url, None, None)
-        message = "OIDC issuer reachable" if success else error
-        return {"success": success, "message": message, "issuer": body.get("issuer") or ""}
+    async def delete_method(self, team_id: str, method_id: str) -> dict:
+        c = await TeamOIDCConfig.get_or_none(id=method_id, team_id=team_id)
+        if c is None:
+            raise ValueError("method_not_found")
+        await c.delete()
+        return {"ok": True}
+
+    async def test_method(self, body: dict) -> dict:
+        method_type = (body.get("type") or "oidc").strip()
+        if method_type == "oidc":
+            issuer = (body.get("issuer") or "").rstrip("/")
+            if not issuer:
+                return {"success": False, "message": "issuer 为空"}
+            url = f"{issuer}/.well-known/openid-configuration"
+        else:
+            from .oidc_service import _OAUTH_ENDPOINTS
+
+            endpoints = _OAUTH_ENDPOINTS.get(method_type)
+            if endpoints is None:
+                return {"success": False, "message": "不支持的类型"}
+            url = endpoints["userinfo"]
+        success, error = await _probe(url)
+        message = "可达" if success else error
+        return {"success": success, "message": message}
 
 
 team_models_service = TeamModelsService()

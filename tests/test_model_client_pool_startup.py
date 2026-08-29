@@ -15,6 +15,7 @@ _TASK_ATTRS = (
     "_delete_task",
     "_clean_response_task",
     "_check_task",
+    "_scheduled_test_task",
     "_hourly_stats_task",
 )
 

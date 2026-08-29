@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="安全防护能力详解：API Key 真正失效、子 Key 归并、token 只存哈希、CDP/Mail/设备 token 绑实例、节点 TOTP 封存与审批、两条必须知道的边界。">
+  <title>安全防护 · 能力详解 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>安全防护</h1><p class="desc">把 Token 交给平台，前提是平台能管住它。防护不是一个开关，而是分布在凭据、Key、工具和节点四个层面，并让 AI 能力真正进入生产而非停留在演示。</p></header>
+
+<div class="info"><strong>解决的核心问题</strong>Token 一旦交给中转，"能不能真正收回""子 Key 会不会绕过总额度""工具凭据泄库怎么办""节点连上就能执行吗"都是必须答清的问题。安全防护把这几件事做成可授权、可限制、可追踪、可撤销。</div>
+
+<h2 id="keys">特色：API Key 可以真正失效</h2>
+<div class="table-wrap"><table><thead><tr><th>手段</th><th>行为</th></tr></thead><tbody>
+<tr><td>禁用</td><td>置为 disabled 后请求立即被拒，无需等过期或删除</td></tr>
+<tr><td>过期</td><td>设置到期时间，到点自动失效</td></tr>
+<tr><td>累计用量上限</td><td>达到 Token 或用量阈值后停止服务，不只是限速</td></tr>
+<tr><td>子 Key 受父约束</td><td>父 Key 被禁用、过期或用满额度时，其下所有子 Key 一并失效</td></tr>
+<tr><td>子 Key 不得越权</td><td>创建时校验：子 Key 的额度与有效期不能超出父 Key 的范围</td></tr>
+<tr><td>用量归并</td><td>子 Key 的消耗计入父 Key 的累计用量，避免用子 Key 绕过总额度</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>模型/渠道范围收窄：</strong>派生子 Key 的可用模型、编辑器、策略与速率限制真正收窄，不越权。</li>
+<li><strong>editor key lineage 快照：</strong>request_logs 写 api_key_id/parent_id 快照，editor 删除后父配额归属不脱钩；usage_limit 只认 max_requests/max_total_tokens；editor workspace 走 tags.editor_workdir 不新增 proto 字段。</li>
+<li><strong>常量时间比较：</strong>Key 比对使用常量时间比较，避免通过响应时间差逐字节猜测密钥。</li>
+<li><strong>浏览器/移动端不保存模型 API Key：</strong>平台用户通过 session 与 <code>api_key_id</code> 使用，后端按当前身份解析真实 Key。</li>
+</ul>
+
+<h2 id="tokens">特色：token 只存哈希且绑实例</h2>
+<ul>
+<li><strong>MCP 访问 token 只存哈希：</strong>明文仅在创建时显示一次，数据库保存 sha256 摘要，泄库也无法还原可用 token；比较用常量时间。</li>
+<li><strong>CDP token 绑具体 client：</strong>外部 MCP token 必须绑定具体 CDP client；调用时再次检查 client 属于该实例、启用且有连接 token。</li>
+<li><strong>Mail token 绑邮箱实例：</strong>token 只能读取自己的 mail instance；插件只加载该实例的上游账户。</li>
+<li><strong>设备 token 绑设备：</strong>device-control 的设备 token 配对后绑定 device_id，吊销即 close 4003。</li>
+<li><strong>URL token 避免：</strong>能用 Authorization header 时不要用 <code>?token=</code>，避免代理/历史/日志记录。</li>
+</ul>
+
+<h2 id="node">特色：节点身份加密封存与审批</h2>
+<ul>
+<li><strong>节点 TOTP AES-256-GCM 封存：</strong>onboard 时获得唯一 node_id 与 TOTP secret，服务端用 AES-256-GCM 封存；认证用服务端时钟并带重放缓存，同一验证码不能复用。</li>
+<li><strong>未知/撤销/错误/重放统一 permission_denied：</strong>避免身份枚举。</li>
+<li><strong>必须审批：</strong>未 approved 的节点即使连上也不参与调度，可随时撤销。</li>
+<li><strong>主密钥不可随意轮换：</strong><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失/更换会让节点身份无法解密；迁移控制面禁止双 Registry。</li>
+<li><strong>高权限能力治理：</strong>浏览器终端等价于节点用户 shell 权限；management 可创建/删除 execution、执行 host exec；节点 HTTP 代理限制目标地址，防止访问 metadata 与内网敏感服务。</li>
+</ul>
+
+<h2 id="request">特色：请求侧的防护边界</h2>
+<ul>
+<li><strong>请求级观测：</strong>一次客户端调用记录为一个 request_id，其下<strong>每次渠道尝试单独成行</strong>并按序编号；模型、实际路由模型、Provider、账号、请求路径、状态、错误、耗时、首 Token 与各类 Token 都逐次落库。排障看完整尝试序列，不是只有最后一个错误。</li>
+<li><strong>认证头脱敏：</strong>请求日志中的认证头默认脱敏；管理操作日志在写入前就完成敏感字段剥离。</li>
+<li><strong>渠道运行态：</strong>连续失败降权、失败窗口熔断冷却、按规则冻结，账号凭据热更新时保留运行状态。</li>
+<li><strong>用量口径一致：</strong>总量按输入加输出计算，不采信上游自报总数；缓存读写作为输入明细不重复计入。</li>
+</ul>
+
+<div class="danger"><strong>两条必须知道的边界</strong>其一：全局 API Key 校验存在总开关（<code>api_keys_enabled()</code>），一旦关闭，模型接口将接受无鉴权请求——只能用于隔离的调试环境，绝不可用于公网。其二：<strong>上游渠道凭据（Cookie、refresh token、账号密码）当前以明文存储在数据库中</strong>，保护依赖数据库访问控制、磁盘加密与 API 层脱敏，而非应用层加密。请据此设置数据库权限与备份加密策略。</div>
+
+<div class="warn"><strong>私有化不自动等于合规</strong>数据留在客户环境只是基础。仍需配置最小权限、日志保留、备份、加密、审计与事件响应，并评估模型供应商收到的请求数据。</div>
+
+<p><a href="governance.html">安全与治理深挖（凭据/Key/路由/节点/工具/日志/私有化/事件响应）→</a> · <a href="users-admin.html">管理员治理操作手册 →</a></p>
+
+<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-llm-server.html">下一篇：LLM Server →</a></span></footer>
+</article></main></div>
+</body></html>

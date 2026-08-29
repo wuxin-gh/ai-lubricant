@@ -234,7 +234,12 @@ func (m *TerminalManager) ActiveTerminalIDs() []string {
 // platform defaults (see startPlatformPTY). A duplicate terminalID is a no-op
 // (the existing terminal stays). On failure it emits a NodeTerminalExit with
 // the error so the server can close the websocket.
-func (m *TerminalManager) Open(spec *agentcomposev2.NodeTerminalOpen) {
+//
+// extraEnv are appended to the shell's environment after the platform base.
+// A maintenance terminal opened inside a shared environment passes HOME (and
+// USERPROFILE) here so logins/installs land in that environment, not the
+// operator's real home.
+func (m *TerminalManager) Open(spec *agentcomposev2.NodeTerminalOpen, extraEnv ...string) {
 	id := spec.GetTerminalId()
 	if id == "" {
 		return
@@ -256,7 +261,7 @@ func (m *TerminalManager) Open(spec *agentcomposev2.NodeTerminalOpen) {
 		}
 	}
 
-	pty, err := startPlatformPTY(spec.GetShell(), spec.GetCwd(), cols, rows)
+	pty, err := startPlatformPTY(spec.GetShell(), spec.GetCwd(), cols, rows, extraEnv)
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Warn("terminal open failed", "terminal_id", id, "error", err)

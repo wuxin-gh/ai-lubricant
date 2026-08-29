@@ -12,14 +12,19 @@ identity sources + SMTP and are layered on later without blocking this core.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
+
+import uuid
 
 from .auth_service import AuthedUser, auth_service
 from .captcha_service import captcha_service
 from .config import settings as compat_settings
 from .deps import audit_user_action, get_current_user
 from .masking import mask_key as _mask_key
-from .models import User
+from .models import Team, User
+from .models_team_admin import TeamOIDCConfig
+from .oidc_service import OIDCError, oidc_service
 from .session import USER_SESSION_COOKIE, session_store
 
 router = APIRouter(prefix="/api/v1/users", tags=["monkeycode-users"])
@@ -176,17 +181,113 @@ async def status(request: Request) -> dict:
 
 @router.get("/oidc/default-team")
 async def oidc_default_team() -> dict:
-    """Default team OIDC public config probe (offline edition login page).
+    """Default team login-methods probe (offline edition login page).
 
-    We do not ship team-scoped OIDC yet. Returning ``enabled: false`` in the
-    Go ``web.Resp`` envelope makes the login page skip the OIDC button and fall
-    back to password login — no 404 noise, contract stays complete.
+    Returns every enabled login method of the first team that has one. The
+    login page renders one button per method. ``methods`` is empty when no team
+    has SSO enabled — the page falls back to password login.
     """
-    return {
-        "code": 0,
-        "message": "",
-        "data": {"enabled": False, "login_url": "", "team_id": "", "team_name": ""},
-    }
+    first = await TeamOIDCConfig.filter(enabled=True).first()
+    if first is None:
+        return _web_resp({"enabled": False, "team_id": "", "team_name": "", "methods": []})
+    team = await Team.get_or_none(id=first.team_id, is_deleted=False)
+    methods = await _public_methods(first.team_id)
+    return _web_resp(
+        {
+            "enabled": True,
+            "team_id": str(first.team_id),
+            "team_name": team.name if team else "",
+            "methods": methods,
+        }
+    )
+
+
+@router.get("/oidc/teams/{team_id}")
+async def oidc_team_config(team_id: str) -> dict:
+    """Public login methods for one team (team-scoped login page)."""
+    methods = await _public_methods(team_id)
+    return _web_resp({"enabled": bool(methods), "methods": methods})
+
+
+async def _public_methods(team_id: str) -> list[dict]:
+    """One entry per enabled SSO method, for the login page button list."""
+    rows = await TeamOIDCConfig.filter(team_id=team_id, enabled=True).order_by("created_at")
+    return [
+        {
+            "method_id": str(cfg.id),
+            "type": cfg.type or "oidc",
+            "display_name": cfg.display_name or cfg.name or "",
+            "login_url": f"/api/v1/users/oidc/login?method_id={cfg.id}",
+        }
+        for cfg in rows
+    ]
+
+
+def _oidc_redirect_uri(request: Request) -> str:
+    return f"{str(request.base_url).rstrip('/')}/api/v1/users/oidc/callback"
+
+
+@router.get("/oidc/login")
+async def oidc_login(request: Request, method_id: str) -> RedirectResponse:
+    """Begin a login-method flow: issue state, then redirect to the IdP."""
+    cfg = await TeamOIDCConfig.get_or_none(id=method_id, enabled=True)
+    if cfg is None:
+        raise HTTPException(status_code=400, detail="该登录方式不存在或已关闭")
+    try:
+        state, nonce = await oidc_service.issue_state(str(cfg.id))
+        redirect_uri = _oidc_redirect_uri(request)
+        authorize_url = await oidc_service.build_authorize_url(cfg, redirect_uri, state, nonce)
+    except OIDCError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RedirectResponse(url=authorize_url, status_code=302)
+
+
+@router.get("/oidc/callback")
+async def oidc_callback(request: Request, code: str, state: str) -> RedirectResponse:
+    """Handle the IdP redirect, exchange code, verify claims, start a session."""
+    pending = await oidc_service.consume_state(state)
+    if pending is None:
+        raise HTTPException(status_code=400, detail="登录状态无效或已过期，请重新登录")
+    method_id = pending["method_id"]
+    nonce = pending["nonce"]
+    cfg = await TeamOIDCConfig.get_or_none(id=method_id, enabled=True)
+    if cfg is None:
+        return _oidc_error_redirect(str(cfg.team_id) if cfg else "", "该登录方式已关闭")
+    redirect_uri = _oidc_redirect_uri(request)
+    try:
+        token_resp = await oidc_service.exchange_token(cfg, code, redirect_uri)
+        claims = await oidc_service.verify_claims(cfg, token_resp, nonce)
+        user = await oidc_service.resolve_or_create_user(cfg, claims, str(cfg.team_id))
+        cookie = await auth_service.issue_session(user)
+    except OIDCError as exc:
+        return _oidc_error_redirect(str(cfg.team_id), str(exc))
+    redirect = RedirectResponse(url="/console/", status_code=302)
+    redirect.set_cookie(
+        key=USER_SESSION_COOKIE,
+        value=cookie,
+        max_age=session_store.expire_seconds,
+        httponly=True,
+        samesite=compat_settings.session_cookie_samesite,
+        secure=compat_settings.session_cookie_secure,
+        path="/",
+    )
+    try:
+        await audit_user_action(request, user, "oidc.login", response={"ok": True})
+    except Exception:  # noqa: BLE001 - audit never blocks login
+        pass
+    return redirect
+
+
+def _oidc_error_redirect(team_id: str, message: str) -> RedirectResponse:
+    from urllib.parse import urlencode
+
+    target = f"/team-login/{team_id}" if team_id else "/"
+    query = urlencode({"error": message})
+    return RedirectResponse(url=f"{target}?{query}", status_code=302)
+
+
+def _web_resp(data: dict) -> dict:
+    return {"code": 0, "message": "", "data": data}
 
 
 @router.post("/logout")
@@ -200,8 +301,24 @@ async def logout(request: Request, response: Response, user: User = Depends(get_
 
 @router.get("/members", response_model=list[UserResp])
 async def member_list(user: User = Depends(get_current_user)) -> list[UserResp]:
-    rows = await User.filter(is_deleted=False).order_by("created_at").limit(500)
-    return [_user_resp(row) for row in rows]
+    """同团队成员列表（不含 email，避免跨租户 PII 泄露）。
+
+    历史返回全平台用户含 email；改为按当前用户团队收窄、并隐藏 email 字段。
+    """
+    from .deps import resolve_team_id
+    from .models import TeamMember
+    try:
+        team_id = await resolve_team_id(str(user.id))
+        member_uids = await TeamMember.filter(team_id=uuid.UUID(team_id)).values_list("user_id", flat=True)
+    except Exception:
+        member_uids = []
+    if not member_uids:
+        return []
+    rows = await User.filter(id__in=list(member_uids), is_deleted=False).order_by("created_at").limit(500)
+    # email 不回传（UserResp.email 默认 None 时省略）
+    return [UserResp(
+        id=str(r.id), name=r.name, email=None, avatar_url=r.avatar_url, role=r.role, status=r.status,
+    ) for r in rows]
 
 
 # ---------------------------------------------------------------------------

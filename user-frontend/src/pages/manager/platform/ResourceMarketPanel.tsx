@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
@@ -38,7 +39,13 @@ import {
   type ResourceReference,
   type ResourceType,
 } from "@/api/resourceReferences"
+import {
+  LeaderboardMarketCard,
+  filterLeaderboardItems,
+  useLeaderboardMarket,
+} from "@/components/marketplace/LeaderboardMarketCards"
 import { toast } from "sonner"
+import type { ParsedResource } from "@/lib/agent-resources-api"
 
 type View = "local" | "market"
 
@@ -73,6 +80,16 @@ export interface ResourceMarketPanelProps<LocalItem extends { id?: string; name?
    * 关闭镜像（admin-only /api/v1/resources/{module}/mirrors）与团队引用（治理动作）——
    * 这些属于管理端，用户侧调用会 403 且语义不符。
    */
+  /** 用户侧资源管理可传导入 + 元数据编辑；未传时本地列表保持只读。 */
+  localCrud?: {
+    importUpload: (file: File, payload: { name?: string; description?: string; enabled?: boolean }) => Promise<LocalItem>
+    importUrl: (url: string, payload: { name?: string; description?: string; enabled?: boolean }) => Promise<LocalItem>
+    update: (id: string, payload: { name: string; description: string; enabled: boolean }) => Promise<LocalItem>
+    remove: (id: string) => Promise<unknown>
+    /** 导入两步式弹框第一步：dry-run 解析，返回识别出的元数据，不落库。 */
+    parseUpload?: (file: File) => Promise<ParsedResource>
+    parseUrl?: (url: string) => Promise<ParsedResource>
+  }
   userMode?: boolean
 }
 
@@ -85,6 +102,7 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
   resourceType,
   manifestToSpec,
   specLabel,
+  localCrud,
   userMode = false,
 }: ResourceMarketPanelProps<LocalItem>) {
   const [internalView, setInternalView] = useState<View>("local")
@@ -103,8 +121,25 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
   const [mirrorFilter, setMirrorFilter] = useState<"all" | "mirrored" | "unmirrored">("all")
   const [mirrors, setMirrors] = useState<ResourceMirror[]>([])
   const [mirroring, setMirroring] = useState<string | null>(null) // 正在镜像的 market_id
+  const [localEditing, setLocalEditing] = useState<LocalItem | null | undefined>(undefined)
+  const [importSource, setImportSource] = useState<"upload" | "url">("upload")
+  const [importFile, setImportFile] = useState<File | null>(null)
+  const [importUrl, setImportUrl] = useState("")
+  const [localName, setLocalName] = useState("")
+  const [localDescription, setLocalDescription] = useState("")
+  const [localEnabled, setLocalEnabled] = useState(true)
+  const [localSaving, setLocalSaving] = useState(false)
+  // 导入两步式：input → 识别 → confirm → 确认导入。parsing=识别中，parsedMeta=识别结果。
+  const [parseStep, setParseStep] = useState<"input" | "confirm">("input")
+  const [parsing, setParsing] = useState(false)
+  const [parsedMeta, setParsedMeta] = useState<ParsedResource | null>(null)
   // undefined=探测中，false=服务端未配 [marketplace]，true=可用
   const marketEnabled = useMarketplaceEnabled()
+  // 外部榜单条目：与 index.json 市场项混在同一网格，只有这些有 star/fork 热度。
+  const { items: boardItems, loading: boardLoading } = useLeaderboardMarket(
+    module === "skills" ? "skill" : "plugin",
+    { enabled: view === "market" },
+  )
 
   const loadMirrors = useCallback(async () => {
     if (userMode) return
@@ -233,6 +268,17 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
     return base
   }, [current, query, onlyReferenced, mirrorFilter, view, referenceByMarket, localKeys, mirrorByMarket])
 
+  /**
+   * 榜单条目（只在市场视图出现）。镜像/引用是 index.json 条目的治理动作，榜单条目
+   * 没有 manifest 也就没有这两种状态——所以这两个筛选一开，榜单条目整体不参与，
+   * 而不是硬塞进「未镜像」桶里让人以为可以去镜像。
+   */
+  const boardFiltered = useMemo(() => {
+    if (view !== "market") return []
+    if (onlyReferenced || mirrorFilter !== "all") return []
+    return filterLeaderboardItems(boardItems, query)
+  }, [view, onlyReferenced, mirrorFilter, boardItems, query])
+
   const openDetail = async (item: MarketItem) => {
     setDetailLoading(true)
     setDetail(null)
@@ -302,6 +348,112 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
 
   const copyShortcut = `复制 ${specLabel}`
 
+  const openLocalCreate = () => {
+    setLocalEditing(null)
+    setImportSource("upload")
+    setImportFile(null)
+    setImportUrl("")
+    setLocalName("")
+    setLocalDescription("")
+    setLocalEnabled(true)
+    setParsedMeta(null)
+    setParseStep("input")
+  }
+
+  const parseAndPreview = async () => {
+    if (!localCrud) return
+    setParsing(true)
+    try {
+      const meta =
+        importSource === "upload"
+          ? (importFile
+            ? await localCrud.parseUpload!(importFile)
+            : null)
+          : importUrl.trim()
+            ? await localCrud.parseUrl!(importUrl.trim())
+            : null
+      if (!meta) {
+        toast.error(importSource === "upload" ? "请选择要导入的文件" : "请填写下载链接")
+        return
+      }
+      setParsedMeta(meta)
+      // 用识别结果预填名称/描述，用户可在确认步覆盖。
+      setLocalName(meta.name || "")
+      setLocalDescription(meta.description || "")
+      setParseStep("confirm")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "识别失败")
+    } finally {
+      setParsing(false)
+    }
+  }
+
+  const openLocalEdit = (item: LocalItem) => {
+    setLocalEditing(item)
+    setLocalName(item.name || "")
+    setLocalDescription(item.description || "")
+    setLocalEnabled((item as { enabled?: boolean }).enabled !== false)
+    setParsedMeta(null)
+    setParseStep("input")
+  }
+
+  const saveLocal = async () => {
+    if (!localCrud) return
+    setLocalSaving(true)
+    try {
+      const payload = {
+        name: localName.trim() || undefined,
+        description: localDescription || undefined,
+        enabled: localEnabled,
+      }
+      if (localEditing) {
+        if (!payload.name) {
+          toast.error(`请填写${noun}名称`)
+          return
+        }
+        await localCrud.update(String(localEditing.id), {
+          name: payload.name,
+          description: localDescription,
+          enabled: localEnabled,
+        })
+        toast.success(`已更新${noun}`)
+      } else if (importSource === "upload") {
+        if (!importFile) {
+          toast.error("请选择要导入的文件")
+          return
+        }
+        await localCrud.importUpload(importFile, payload)
+        toast.success(`已导入${noun}`)
+      } else {
+        if (!importUrl.trim()) {
+          toast.error("请填写下载链接")
+          return
+        }
+        await localCrud.importUrl(importUrl.trim(), payload)
+        toast.success(`已导入${noun}`)
+      }
+      setLocalEditing(undefined)
+      setParsedMeta(null)
+      setParseStep("input")
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存失败")
+    } finally {
+      setLocalSaving(false)
+    }
+  }
+
+  const removeLocal = async (item: LocalItem) => {
+    if (!localCrud || !item.id || !confirm(`删除${noun}「${item.name || item.id}」？`)) return
+    try {
+      await localCrud.remove(String(item.id))
+      toast.success(`已删除${noun}`)
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除失败")
+    }
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
@@ -318,6 +470,9 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
           className="max-w-sm"
         />
         <div className="ml-auto flex items-center gap-3">
+          {view === "local" && localCrud && (
+            <Button size="sm" onClick={openLocalCreate}>导入{noun}</Button>
+          )}
           {view === "market" && !userMode ? (
             <>
               <ToggleGroup
@@ -346,16 +501,16 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
         </div>
       </div>
 
-      {loading || (view === "market" && marketEnabled === undefined) ? (
+      {loading || boardLoading || (view === "market" && marketEnabled === undefined) ? (
         <Empty>
           <Spinner /> 加载中...
         </Empty>
-      ) : view === "market" && marketEnabled === false ? (
+      ) : view === "market" && marketEnabled === false && boardFiltered.length === 0 ? (
         <Empty>
           <div>市场未启用</div>
           <div className="text-xs text-muted-foreground">在服务端 env.ini 的 [marketplace] 配置 GitHub 仓库后即可使用</div>
         </Empty>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && boardFiltered.length === 0 ? (
         <Empty>
           {view === "local"
             ? `暂无本地${noun}`
@@ -444,6 +599,11 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
                           </Button>
                         ))}
                       </>
+                    ) : localCrud ? (
+                      <>
+                        <Button size="sm" variant="outline" onClick={() => openLocalEdit(item as LocalItem)}>编辑</Button>
+                        <Button size="sm" variant="ghost" className="text-destructive" onClick={() => void removeLocal(item as LocalItem)}>删除</Button>
+                      </>
                     ) : (
                       <Badge variant="outline">本地资源</Badge>
                     )}
@@ -452,8 +612,91 @@ export function ResourceMarketPanel<LocalItem extends { id?: string; name?: stri
               </Card>
             )
           })}
+          {boardFiltered.map((item) => (
+            <LeaderboardMarketCard key={`board-${item.id}`} item={item} icon={Icon} />
+          ))}
         </div>
       )}
+
+      <Dialog open={localEditing !== undefined} onOpenChange={(open) => { if (!open) { setLocalEditing(undefined); setParsedMeta(null); setParseStep("input") } }}>
+        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-3xl">
+          <DialogHeader><DialogTitle>{localEditing ? `编辑${noun}` : `导入${noun}`}</DialogTitle></DialogHeader>
+          <div className="space-y-4">
+            {!localEditing && parseStep === "input" && (
+              <>
+                <ToggleGroup
+                  type="single"
+                  variant="outline"
+                  value={importSource}
+                  onValueChange={(value) => { if (value) setImportSource(value as "upload" | "url") }}
+                >
+                  <ToggleGroupItem value="upload">上传文件</ToggleGroupItem>
+                  <ToggleGroupItem value="url">下载链接</ToggleGroupItem>
+                </ToggleGroup>
+                {importSource === "upload" ? (
+                  <div className="space-y-1.5">
+                    <Label>资源文件</Label>
+                    <Input
+                      type="file"
+                      accept={module === "skills" ? ".zip,.md,text/markdown" : ".zip,application/zip"}
+                      onChange={(event) => setImportFile(event.target.files?.[0] || null)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      {module === "skills"
+                        ? "支持 ZIP、SKILL.md 或 Markdown；先识别再确认导入。"
+                        : "仅支持含 package.json 和有效 entry 的 ZIP 插件包。先识别再确认导入。"}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label>下载链接</Label>
+                    <Input value={importUrl} onChange={(event) => setImportUrl(event.target.value)} placeholder="https://example.com/resource.zip" />
+                    <p className="text-xs text-muted-foreground">服务端会限制协议、重定向、大小，下载后解析识别。</p>
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <Button
+                    disabled={parsing || (importSource === "upload" && !importFile) || (importSource === "url" && !importUrl.trim())}
+                    onClick={() => void parseAndPreview()}
+                  >
+                    {parsing ? "识别中..." : "识别"}
+                  </Button>
+                </div>
+              </>
+            )}
+            {!localEditing && parseStep === "confirm" && parsedMeta ? (
+              <>
+                <div className="rounded-md border bg-muted/30 p-3 text-xs">
+                  <div className="mb-1 font-medium">识别结果</div>
+                  <div className="grid grid-cols-2 gap-1 text-muted-foreground">
+                    <div>来源文件：<span className="break-all text-foreground">{parsedMeta.filename}</span></div>
+                    <div>识别名称：<span className="text-foreground">{parsedMeta.name || "（未识别到名称）"}</span></div>
+                    {parsedMeta.entry && <div>入口：<span className="text-foreground">{parsedMeta.entry}</span></div>}
+                    {parsedMeta.root && <div>根目录：<span className="text-foreground">{parsedMeta.root}</span></div>}
+                    {parsedMeta.tags && parsedMeta.tags.length > 0 && (
+                      <div className="col-span-2">标签：<span className="text-foreground">{parsedMeta.tags.join("、")}</span></div>
+                    )}
+                  </div>
+                </div>
+                <div className="space-y-1.5"><Label>名称（可选，覆盖识别结果）</Label><Input value={localName} onChange={(e) => setLocalName(e.target.value)} placeholder={parsedMeta.name || ""} /></div>
+                <div className="space-y-1.5"><Label>描述（可选，覆盖识别结果）</Label><Textarea value={localDescription} onChange={(e) => setLocalDescription(e.target.value)} rows={2} placeholder={parsedMeta.description || ""} /></div>
+                <label className="flex items-center justify-between rounded-md border p-3 text-sm"><span>启用</span><Switch checked={localEnabled} onCheckedChange={setLocalEnabled} /></label>
+                <div className="flex justify-end gap-2">
+                  <Button variant="outline" onClick={() => { setParseStep("input"); setParsedMeta(null) }}>返回修改</Button>
+                  <Button disabled={localSaving} onClick={() => void saveLocal()}>{localSaving ? "导入中..." : "确认导入"}</Button>
+                </div>
+              </>
+            ) : localEditing ? (
+              <>
+                <div className="space-y-1.5"><Label>名称</Label><Input value={localName} onChange={(e) => setLocalName(e.target.value)} /></div>
+                <div className="space-y-1.5"><Label>描述</Label><Textarea value={localDescription} onChange={(e) => setLocalDescription(e.target.value)} rows={2} /></div>
+                <label className="flex items-center justify-between rounded-md border p-3 text-sm"><span>启用</span><Switch checked={localEnabled} onCheckedChange={setLocalEnabled} /></label>
+                <div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setLocalEditing(undefined)}>取消</Button><Button disabled={localSaving || !localName.trim()} onClick={() => void saveLocal()}>{localSaving ? "保存中..." : "保存"}</Button></div>
+              </>
+            ) : null}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={!!detail || detailLoading}

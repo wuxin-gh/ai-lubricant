@@ -1,3 +1,45 @@
+
+/**
+ * model_id 改写条目：把上游模型 ID 改写成对外 model_id。
+ * 顺序敏感——后端自上而下逐条 re.sub，不是命中即停。
+ *
+ * 条目分两种：内联规则（kind 可省，存量数据即此形态）与全局模版引用。
+ * 二者同列排序，位置即优先级，模版与内联规则之间没有高低之分。
+ *
+ * 字段全必填：读写两侧都过 normalizeModelIdRewriteRules 补齐，
+ * 留 optional 只会让消费方到处写兜底。
+ */
+export interface ModelIdRewriteRule {
+  /** 省略即内联规则；显式 "rule" 与省略等价。 */
+  kind?: "rule";
+  name: string;
+  enabled: boolean;
+  pattern: string;
+  replacement: string;
+}
+
+/** 对全局模型规则模版的活引用：改模版立即影响所有引用它的渠道。 */
+export interface ModelIdRewriteTemplateRef {
+  kind: "template";
+  template_id: string;
+  enabled: boolean;
+}
+
+export type ModelIdRewriteEntry = ModelIdRewriteRule | ModelIdRewriteTemplateRef;
+
+/** 全局模型规则模版：存 app_config，rules 只含内联规则（不能嵌模版）。 */
+export interface ModelRuleTemplate {
+  id: string;
+  name: string;
+  rules: ModelIdRewriteRule[];
+}
+
+export function isModelIdRewriteTemplateRef(
+  entry: ModelIdRewriteEntry,
+): entry is ModelIdRewriteTemplateRef {
+  return entry.kind === "template";
+}
+
 // ==================== 认证 ====================
 
 export interface LoginResponse {
@@ -150,6 +192,8 @@ export interface ProviderSummary extends Record<string, unknown> {
   builtin_type: string;
   protocol: string | null;
   base_url: string | null;
+  website_url?: string;
+  icon?: string;
   account_count: number;
   enabled_account_count: number;
   auth_account_count: number;
@@ -191,6 +235,8 @@ export interface ProviderCreatePreset {
   protocol?: string | null;
   base_url?: string;
   chat_path?: string | null;
+  website_url?: string;
+  icon?: string;
   models_path?: string | null;
   image_path?: string | null;
   video_path?: string | null;
@@ -205,9 +251,20 @@ export interface ProviderCreatePreset {
   account_priority?: number;
   account_weight?: number;
   auto_update_models?: boolean;
+  /** 上游模型 ID → 对外 model_id 的改写条目，顺序敏感；可内联规则或全局模版引用 */
+  model_id_rewrite_rules?: ModelIdRewriteEntry[];
   models?: Array<string | ProviderModelEntry>;
   accounts?: Array<{ api_key?: string; username?: string }>;
   template_warnings?: string[];
+  /** 代码渠道（builtin_type='code'）的 Provider Python 源码，来自渠道目录预设。 */
+  code?: string;
+  // 复制流程携带：以下字段后端 _provider_base_response 已返回，复制时需原样带进新建草稿。
+  supports_image_generation?: boolean;
+  supports_video_generation?: boolean;
+  supports_tts?: boolean;
+  health_check?: HealthCheckConfig;
+  scheduled_test?: ScheduledTestConfig;
+  clear_conversation?: Record<string, unknown>;
 }
 
 export interface ChannelCatalogEntry {
@@ -281,14 +338,22 @@ export interface ProviderBaseConfig {
   account_priority: number;
   account_weight: number;
   auto_update_models: boolean;
+  model_id_rewrite_rules?: ModelIdRewriteEntry[];
   timeout: number;
   retry_count?: number | null;
   extra_retry_status_codes?: number[];
   health_check: HealthCheckConfig;
+  scheduled_test: ScheduledTestConfig;
   billing_mode?: "token" | "request" | string;
   balance?: Record<string, unknown>;
   models: string[];
   model_rows?: ProviderModelEntry[];
+  website_url?: string;
+  icon?: string;
+  /** 代码渠道（builtin_type='code'）的 Provider Python 源码，编辑态回显用。 */
+  code?: string;
+  /** 上一次定时检测到点触发的时间戳（Unix 秒）；从未触发过为 null。 */
+  last_scheduled_test_at?: number | null;
 }
 
 export interface ProviderModelLite {
@@ -301,9 +366,17 @@ export interface ProviderModelEntry extends Record<string, unknown> {
   model_id?: string;
   id?: string;
   name?: string;
-  account_tpm?: number | null;
-  tpm_per_account?: number | null;
   extra_config?: Record<string, unknown>;
+  /** 上游原始模型名（未切 "/"、未套规则），获取上游模型预览用 */
+  raw_model_id?: string;
+  /** 纯规则结果（不考虑撞名让位）；is_regex 为真时即这行被改成的名字 */
+  regex_model_id?: string;
+  /** 改写规则是否命中这行；开关开启时这行显示 regex_model_id（预览自动更新结果） */
+  is_regex?: boolean;
+  /** 显示用：开关开=regex_model_id，关=raw_model_id；只渲染，不影响导入。 */
+  _display_model_id?: string;
+  tracked?: boolean;
+  current_model_id?: string;
 }
 
 export interface ProviderModelsResponse {
@@ -322,8 +395,14 @@ export interface ProviderLimitFreezeRule {
   key: string;
   operator: "in" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "exists" | "contains" | "";
   value: string;
-  freeze_mode: "no_freeze" | "account_daily" | "account_model_daily" | "account_permanent" | "fixed_duration" | "account_model_fixed" | "account_model_weekly" | "account_model_monthly" | "channel_fixed" | "channel_model_fixed";
-  freeze_seconds: number;
+  /** 冻结对象：作用范围 */
+  freeze_object: "account" | "account_model" | "channel" | "channel_model";
+  /** 冻结周期：冻结多久 */
+  freeze_period: "none" | "disabled" | "permanent" | "seconds" | "minutes" | "hours" | "days" | "today" | "week" | "month";
+  /** 冻结数值：分钟/小时/天/秒 周期填正整数；其余周期忽略 */
+  freeze_value: number;
+  /** 规则开关：关掉后这条规则不参与匹配，配置保留。缺省视为开 */
+  enabled?: boolean;
 }
 
 export interface ProviderLimitPolicy {
@@ -334,9 +413,19 @@ export interface ProviderLimitPolicy {
   account_tpm: number;
   model_tpm: number;
   account_concurrent: number;
+  /** 每小时次数（触线即冻结账号到窗口末） */
+  account_rph: number;
+  /** 每小时 tokens（触线即冻结账号到窗口末） */
+  account_tph: number;
+  /** 每天次数（触线即冻结账号到当天结束） */
+  account_rpd: number;
+  /** 每天 tokens（触线即冻结账号到窗口末） */
+  account_tpd: number;
   cooldown_policy: Record<string, string>;
   freeze_policy: {
     enabled: boolean;
+    /** 渠道级开关：失败命中规则时是否按本次规则刷新已冻结对象 TTL；关时保留现有到期时间 */
+    refresh_freeze_on_failure?: boolean;
     rules: ProviderLimitFreezeRule[];
   };
   extra?: Record<string, unknown>;
@@ -415,6 +504,21 @@ export interface ProviderAccountSchema extends Record<string, unknown> {
   metadata_badges?: string[];
 }
 
+/** 代码渠道样例：一份可粘贴进编辑器的 spec 类源码 + 元信息。 */
+export interface CodeChannelSample {
+  id: string;
+  title: string;
+  summary: string;
+  hooks: string[];
+  code: string;
+}
+
+/** GET /admin/providers/code-channel/docs 响应：说明正文 + 样例清单。 */
+export interface CodeChannelDocsResponse {
+  doc: string;
+  samples: CodeChannelSample[];
+}
+
 export interface ProviderAccountAuthStartResponse extends OkResponse {
   state?: string;
   redirect_uri?: string;
@@ -455,6 +559,12 @@ export interface ProviderAccountAuthStatusResponse {
 export interface ProviderUpstreamModelItem {
   upstream_model_id?: string;
   model_id?: string;
+  /** 原始上游模型名（未经切 "/" 与改写规则处理）；前端开关切换显示用 */
+  raw_model_id?: string;
+  /** 纯规则改写结果（不考虑撞名让位）；is_regex 为 true 时与 raw_model_id 不同 */
+  regex_model_id?: string;
+  /** 改写规则是否命中这一行。只切 "/" 前缀不算命中（那是无配置时的默认形态） */
+  is_regex?: boolean;
   name?: string;
   tracked?: boolean;
   current_model_id?: string;
@@ -513,6 +623,65 @@ export interface HealthCheckConfig {
   test_model: string;
 }
 
+/** 渠道定时检测配置：到点按测试 tab 同款参数跑一次真实测试请求（is_probe 模式）。 */
+export interface ScheduledTestConfig {
+  enabled: boolean;
+  /** 测试频率单位：daily=每天；minutes=每 N 分钟；hours=每 N 小时 */
+  frequency_unit: 'daily' | 'minutes' | 'hours';
+  /** 频率数值：daily 时忽略；minutes/hours 时为正整数 */
+  frequency_value: number;
+  /** 检测账号白名单；空/缺省 = 该渠道全部账号 */
+  accounts?: string[];
+  /** 测试类型 key（来自全局「测试类型」配置）；缺省 chat */
+  test_type?: string;
+  /** 客户端类型：none/claude-code/codex-cli/codex-openai/opencode/workbuddy */
+  client_type?: string;
+  /** 测试协议：openai/anthropic/responses/gemini */
+  protocol?: string;
+  /** 检测结果范围：只检测可用账号、只检测不可用账号、或全部 */
+  account_filter?: 'available' | 'unavailable' | 'all';
+  /** 是否保留定时检测请求日志；缺省视为 true，关闭后定时检测（成功与失败）都不写请求日志 */
+  retain_failed_logs?: boolean;
+  /** 测试模型白名单；空/缺省时使用渠道默认模型 */
+  test_models?: string[];
+  /** 兼容旧配置的单模型字段 */
+  test_model?: string;
+}
+
+/** 立即触发定时检测的响应：入队账号数 + 触发时间戳。 */
+export interface ScheduledTestRunNowResponse {
+  ok: boolean;
+  /** 成功入队的账号任务数；0 表示当前无候选账号，-1 表示队列未就绪（由后端转成 ok=false） */
+  enqueued: number;
+  /** 本次触发时间戳（Unix 秒）；成功时回填到详情的 last_scheduled_test_at */
+  triggered_at?: number | null;
+  /** 人类可读的结果说明 */
+  detail?: string;
+}
+
+/** 结构化冻结项；展示文案由各前端按需格式化。 */
+/** 账号规范状态（后端 rate_limiter.AccountState 同源）。
+ *  优先级：disabled > frozen > cooling > model_frozen > auth_failed > checking > available。
+ *  frozen=永久冻结；cooling=临时冷却（有剩余秒数）；model_frozen=账号级未冻但部分模型在冻。
+ *  具体是哪些模型见 freeze_items（scope=account_model）。 */
+export type AccountState =
+  | "disabled"
+  | "frozen"
+  | "cooling"
+  | "model_frozen"
+  | "auth_failed"
+  | "checking"
+  | "available";
+
+export interface FreezeItem {
+  scope: "account" | "account_model";
+  model: string | null;
+  reason: string;
+  remaining: number | null;
+  until: number | null;
+  permanent: boolean;
+}
+
 /** 账号冷却状态 */
 export interface ModelCooldown {
   model: string;
@@ -523,21 +692,24 @@ export interface ModelCooldown {
 
 /** 账号级冻结状态（来自 /accounts/status） */
 export interface AccountCooldownStatus {
-  remaining: number;
-  until: number;
+  remaining: number | null;
+  until: number | null;
   reason: string;
+  permanent?: boolean;
 }
 
 /** 账号冻结状态项 */
 export interface ProviderAccountStatus {
   username: string;
   cooldown: boolean;
+  is_frozen?: boolean;
   cooldown_scope: "none" | "account" | "model" | "mixed";
   cooldown_reason: string;
   cooldown_remaining: number;
   cooldown_until: number;
   account_cooldown: AccountCooldownStatus | null;
   model_cooldowns: ModelCooldown[];
+  freeze_items?: FreezeItem[];
 }
 
 export interface ProviderAccountStatusResponse {
@@ -568,6 +740,8 @@ export interface ProviderAccountLite {
   username: string;
   switch: boolean;
   cooldown: boolean;
+  /** 账号规范状态（lite 视图也带，供移动端/下拉直接展示） */
+  state?: AccountState;
 }
 
 export interface ProviderAccountCopy {
@@ -599,11 +773,16 @@ export interface ProviderAccount extends ProviderAccountPayload {
   priority: number;
   weight: number;
   cooldown: boolean;
+  /** 账号规范状态：状态展示/筛选的唯一判据（后端一次算好） */
+  state: AccountState;
+  /** 账号级是否处于冻结中（永久+临时都为 true）；判永久请用 state==='frozen' */
+  is_frozen: boolean;
   cooldown_reason: string;
   cooldown_remaining: number;
   cooldown_until: number;
   cooldown_scope: "none" | "account" | "model" | "mixed";
   model_cooldowns: ModelCooldown[];
+  freeze_items?: FreezeItem[];
   has_access_token?: boolean;
   token_expires_at?: number;
   has_cookies?: boolean;
@@ -713,6 +892,8 @@ export interface RequestLog {
   editor_session_id?: string | null;
   api_key_version?: number | null;
   upstream_status: string | null;
+  /** 发请求前系统按模型 tokenizer 规则预测的输入 token（与渠道预占同一口径）。旧日志为 0。 */
+  estimated_prompt_tokens?: number | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   total_tokens: number | null;
@@ -810,6 +991,8 @@ export interface RequestLogAttempt {
   client_type: string | null;
   session_id: string | null;
   upstream_status: string | null;
+  /** 发请求前系统按模型 tokenizer 规则预测的输入 token（与渠道预占同一口径）。旧日志为 0。 */
+  estimated_prompt_tokens?: number | null;
   prompt_tokens: number | null;
   completion_tokens: number | null;
   total_tokens: number | null;

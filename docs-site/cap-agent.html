@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Agent 能力详解：主/子 Agent 分工、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强、资源显式选择与使用者隔离。">
+  <title>Agent · 能力详解 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>Agent</h1><p class="desc">Agent 通过网关绑定获授权的 API Key 与模型，加载项目上下文、提示词、技能、插件和 MCP 工具，将复杂目标委派给 Sub-agent。它不只是对话，而是持续完成任务。</p></header>
+
+<div class="info"><strong>解决的核心问题</strong>常见 Agent 只是"一个会聊天的循环"，跑在零散代码片段上、每次从空白对话开始、工具散落各处、上下文不持续。平台把同一个 Agent 内核放到不同载体和通道里，共享网关、权限与资源授权，各管一类场景。</div>
+
+<h2 id="forms">Agent 的五种形态</h2>
+<p>不止是"一个会聊天的循环"。平台把同一个内核放到不同载体和通道里，形成多种可独立使用的形态：</p>
+<div class="cards">
+<div class="card"><h3>Sub-agent 派发</h3><p>主 Agent 负责目标与上下文，把子目标委派给 Sub-agent；Sub-agent 可使用独立模型或复用主模型完成并行子任务，结果回到主上下文。</p></div>
+<div class="card"><h3>终端 Agent</h3><p>浏览器 WebSocket → 数据服务 → 控制服务 → 节点本机 PTY，在受控连接内操作远程终端，断开时关闭残留 shell。</p></div>
+<div class="card"><h3>浏览器 Agent（CDP 操控）</h3><p>MV3 扩展把已登录的真实 Chrome 接到平台，Agent 实时读页、执行 JS、跨标签操作、截图、抓网络；12 个浏览器工具按 client 隔离。</p></div>
+<div class="card"><h3>网页内 Agent</h3><p>一套 <code>chat_*</code> 帧协议复用扩展 WebSocket，让你在受控页面里直接和 Agent 对话、管理会话，Agent 就地读取和操作当前页。</p></div>
+<div class="card"><h3>邮箱服务 Agent</h3><p>调用按邮箱实例隔离的只读邮件查询工具，消息正文有长度控制、附件默认返回元数据；Mail token 绑定到指定邮箱实例，不能跨实例使用。</p></div>
+</div>
+<div class="note"><strong>这些形态的共同点</strong>无论跑在哪——终端、浏览器、网页内还是邮箱——Agent 的模型调用都走平台统一网关与权限校验，资源（技能、插件、MCP）显式授权后才加载，不会无条件注入。</div>
+
+<h2 id="loop">特色：持续完成任务，不是一次性问答</h2>
+<ul>
+<li><strong>主/子 Agent 分工：</strong>主 Agent 负责目标与上下文，Sub-agent 用独立模型或复用主模型完成并行子任务。</li>
+<li><strong>资源显式选择：</strong>技能、插件、MCP 与规则由用户或管理员授权，资源系统负责供给、凭据与审计，不会无条件注入。Agent 拿到的始终是被明确选择过的资源。</li>
+<li><strong>工具执行闭环：</strong>Agent 工具调用进入同一个任务流，终端、文件、浏览器和外部 MCP 返回的结果继续作为上下文。</li>
+<li><strong>使用者身份隔离：</strong>平台 Agent 可以被多人看到，但运行时按当前发起用户校验 API Key 与资源权限。</li>
+</ul>
+
+<h2 id="memory">特色：记忆增强</h2>
+<p>Agent 内核带记忆增强：长期记忆按场景路由（L1 索引是场景路由表，每次 ensure_agent_memory 重生成），SOP 正文按场景拆分、按奇偶轮/4 轮节流注入，超预算走 trim_messages 而非截断。提示词两阶段组装，anchor 不照搬需求原文，按同级场景口吻重写。</p>
+<div class="info"><strong>为什么需要记忆</strong>没有记忆的 Agent 每次从空白开始，跨任务无法积累。平台把记忆做成可路由、可节流、可裁剪的资源，让长周期任务能持续积累而不撑爆上下文。</div>
+
+<h2 id="security">特色：使用者身份与资源隔离</h2>
+<ul>
+<li>Agent 绑定用户后，所有鉴权 MCP 固定使用该用户已获授权的 token；未授权时 401，不从 token 集合任取，避免跨用户串台。</li>
+<li>为 Agent 配置 <code>allowed_roots</code> 与 <code>denied_patterns</code>；默认拒绝 <code>/etc/</code>、<code>/var/</code>、<code>.env</code> 等敏感路径。</li>
+<li>项目提示词、任务描述和 Agent system prompt 不写秘密；秘密通过专用凭据/资源链路提供。</li>
+<li>高风险命令、删除、外部发布与对外发送保持人工确认。</li>
+</ul>
+
+<p><a href="architecture.html#browser-agent">技术白皮书：浏览器内 Agent 帧协议 →</a> · <a href="architecture.html#terminal-agent">终端与节点 Agent →</a> · <a href="guide-developer.html">开发者操作手册 →</a></p>
+
+<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-editor.html">下一篇：连接编辑器 →</a></span></footer>
+</article></main></div>
+</body></html>

@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from tortoise import fields
+from tortoise.exceptions import IntegrityError
 from tortoise.models import Model
 from tortoise.transactions import in_transaction
 
@@ -40,6 +41,7 @@ NODE_STATUS_REVOKED = "revoked"
 NODE_ROLE_EXECUTION = "execution"
 NODE_ROLE_MANAGEMENT = "management"
 NODE_ROLE_PASSIVE_MANAGEMENT = "passive_management"
+NODE_ROLE_IOS_HOST = "ios_host"
 
 NODE_STARTUP_STANDALONE = "standalone"
 NODE_STARTUP_SYSTEMD = "systemd"
@@ -122,6 +124,8 @@ def normalize_node_role(role: str) -> str:
         return NODE_ROLE_MANAGEMENT
     if s == NODE_ROLE_PASSIVE_MANAGEMENT:
         return NODE_ROLE_PASSIVE_MANAGEMENT
+    if s == NODE_ROLE_IOS_HOST:
+        return NODE_ROLE_IOS_HOST
     return NODE_ROLE_EXECUTION
 
 
@@ -191,6 +195,15 @@ class ACNode(Model):
     # Operator-configured capacity; kept separate from node-reported capabilities.
     # {"max_sessions": int, "cpu_total": float, "memory_total": int(bytes)}
     capacity_json = fields.TextField(default="{}")
+    # Per-node egress-proxy binding: proxy_config_id names a proxy-pool entry the
+    # node uses for GitHub downloads ("" = direct). Picked at onboard, mutable on
+    # the node detail page. last_proxy_config_id remembers the proxy used by the
+    # node's last *successful* upgrade (upgrade-dialog preselect). proxy_revision
+    # is a per-node monotonic counter bumped on every binding change; it feeds the
+    # Go client's revision gate so a reassigned binding survives reconnect.
+    proxy_config_id = fields.CharField(max_length=64, default="")
+    last_proxy_config_id = fields.CharField(max_length=64, default="")
+    proxy_revision = fields.BigIntField(default=0)
     last_seen_at = fields.DatetimeField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -212,6 +225,29 @@ class ACPublicIPLookupConfig(Model):
 
     class Meta:
         table = "mc_ac_public_ip_lookup_config"
+
+
+class ACNodeProxyConfig(Model):
+    """DEPRECATED: legacy global singleton node-egress-proxy table.
+
+    The node egress proxy is now a per-node binding stored on ``ACNode``
+    (``proxy_config_id`` / ``last_proxy_config_id`` / ``proxy_revision``).
+    This model is kept only so Tortoise does not error on the existing
+    ``mc_ac_node_proxy_config`` table during the additive migration; nothing
+    reads or writes it anymore. Safe to drop after the next release.
+    """
+
+    key = fields.CharField(max_length=32, pk=True, default="default")
+    revision = fields.BigIntField(default=0)
+    proxy_mode = fields.CharField(max_length=16, default="")
+    proxy_url = fields.TextField(default="")
+    proxy_url_prefix = fields.TextField(default="")
+    proxy_config_id = fields.CharField(max_length=64, default="")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_ac_node_proxy_config"
 
 
 class ACNodeSession(Model):
@@ -252,6 +288,9 @@ class NodeRecord:
     platform: str = ""
     capabilities: dict[str, str] = field(default_factory=dict)
     capacity: dict[str, int | float] = field(default_factory=dict)
+    proxy_config_id: str = ""
+    last_proxy_config_id: str = ""
+    proxy_revision: int = 0
     last_seen_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -275,6 +314,9 @@ class NodeRecord:
             platform=row.platform,
             capabilities={str(k): str(v) for k, v in caps.items()},
             capacity=normalize_node_capacity(getattr(row, "capacity_json", "") or "{}"),
+            proxy_config_id=str(getattr(row, "proxy_config_id", "") or ""),
+            last_proxy_config_id=str(getattr(row, "last_proxy_config_id", "") or ""),
+            proxy_revision=int(getattr(row, "proxy_revision", 0) or 0),
             last_seen_at=row.last_seen_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
@@ -307,6 +349,32 @@ class PublicIPLookupConfig:
             ipv4_urls=_load(row.ipv4_urls_json),
             ipv6_urls=_load(row.ipv6_urls_json),
             updated_at=row.updated_at,
+        )
+
+
+@dataclass
+class NodeProxyConfigView:
+    """Plain-data view of a node's egress-proxy binding.
+
+    Per-node (NOT a global singleton): each node resolves its own
+    ``proxy_config_id`` into the three frame fields. ``proxy_mode=""`` means
+    direct download. ``proxy_config_id`` is the source pool entry the admin
+    picked (kept for the admin UI to preselect); the resolved ``proxy_url`` /
+    ``proxy_url_prefix`` are what the node uses. ``revision`` is the node's
+    own ``proxy_revision`` counter — feeds the Go client's revision gate.
+    """
+
+    revision: int = 0
+    proxy_mode: str = ""
+    proxy_url: str = ""
+    proxy_url_prefix: str = ""
+    proxy_config_id: str = ""
+
+    @classmethod
+    def from_record(cls, rec: "NodeRecord") -> "NodeProxyConfigView":
+        return cls(
+            revision=int(getattr(rec, "proxy_revision", 0) or 0),
+            proxy_config_id=str(getattr(rec, "proxy_config_id", "") or ""),
         )
 
 
@@ -392,6 +460,63 @@ class NodeStore:
                 )
         return await self.get_public_ip_lookup_config()
 
+    async def update_node_proxy(
+        self,
+        node_id: str,
+        *,
+        proxy_config_id: str,
+    ) -> NodeRecord:
+        """Bind a proxy-pool entry to one node, bumping its per-node revision.
+
+        ``proxy_config_id`` is the raw pool-entry id ("" = direct); resolution
+        to the three frame fields happens in the service layer. The
+        ``proxy_revision`` counter is bumped so the Go client's revision gate
+        accepts the reassigned binding on reconnect. The bound id survives
+        re-register (``upsert_node`` pins it).
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            raise ValueError("node id is required")
+        async with in_transaction() as conn:
+            row = (
+                await ACNode.filter(id=node_id)
+                .using_db(conn)
+                .select_for_update()
+                .first()
+            )
+            if row is None:
+                raise NodeNotFound(node_id)
+            row.proxy_config_id = (proxy_config_id or "").strip()
+            row.proxy_revision = int(row.proxy_revision or 0) + 1
+            # revision 0 would make the Go gate drop the first push after a DB
+            # reset; clamp to 1 so a binding always ships.
+            if row.proxy_revision < 1:
+                row.proxy_revision = 1
+            await row.save(
+                update_fields=["proxy_config_id", "proxy_revision", "updated_at"],
+                using_db=conn,
+            )
+        return await self.get_node(node_id)
+
+    async def set_node_last_proxy(
+        self, node_id: str, proxy_config_id: str
+    ) -> None:
+        """Record the proxy used by a node's last *successful* upgrade.
+
+        The upgrade dialog preselects this value next time. Only set after the
+        upgrade RPC returns success (a failed dispatch must not overwrite the
+        remembered good proxy). Best-effort: a missing node never fails an
+        upgrade that already shipped.
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            return
+        await ACNode.filter(id=node_id).update(
+            last_proxy_config_id=(proxy_config_id or "").strip(),
+            updated_at=_now(),
+        )
+
+
     async def patch_node_public_ip_report(
         self,
         node_id: str,
@@ -462,6 +587,12 @@ class NodeStore:
 
         existing = await ACNode.get_or_none(id=node_id)
         if existing is None:
+            # First onboard: persist the admin's chosen egress-proxy binding and
+            # seed proxy_revision to 1 so the Go revision gate accepts the first
+            # push (revision 0 is the "never applied" sentinel). An empty
+            # proxy_config_id (direct) still seeds revision 1 — a fresh node
+            # always accepts its first NodeProxyConfig frame.
+            proxy_config_id = (item.proxy_config_id or "").strip()
             await ACNode.create(
                 id=node_id,
                 name=name,
@@ -472,13 +603,18 @@ class NodeStore:
                 credential_secret_enc=item.credential_secret_enc or "",
                 platform=platform,
                 capabilities_json=caps_json,
+                proxy_config_id=proxy_config_id,
+                proxy_revision=1,
                 last_seen_at=item.last_seen_at,
             )
         else:
             # Only mutate the fields the Go upsert's DO UPDATE touches:
             # name/endpoint(unused)/platform/capabilities always; secret and
             # last_seen only when a non-empty/newer value is supplied. Status,
-            # role, manager, created_at are pinned to the stored values.
+            # role, manager, created_at are pinned to the stored values. The
+            # per-node egress-proxy binding (proxy_config_id /
+            # last_proxy_config_id / proxy_revision) is admin-owned and must
+            # survive re-register — it is NEVER overwritten here.
             existing.name = name
             existing.platform = platform
             existing.capabilities_json = caps_json
@@ -639,57 +775,58 @@ class NodeStore:
         node_id = (binding.node_id or "").strip()
         if not session_id or not node_id:
             raise ValueError("session id and node id are required")
-        provider = (binding.provider or "").strip()
-        model = (binding.model or "").strip()
-        mode = (binding.mode or "").strip()
-        status = (binding.status or "").strip()
+        always = {
+            "node_id": node_id,
+            "project_id": (binding.project_id or "").strip(),
+            "task_id": (binding.task_id or "").strip(),
+            "editor_id": (binding.editor_id or "").strip(),
+            "editor_session_id": (binding.editor_session_id or "").strip(),
+            "applied_revision": int(binding.applied_revision or 0),
+            "effective_revision": int(binding.effective_revision or 0),
+        }
+        # Empty incoming values mean "keep whatever is already bound", so a
+        # partial re-bind never blanks a field that the first dispatch filled in.
+        when_present = {
+            "provider": (binding.provider or "").strip(),
+            "model": (binding.model or "").strip(),
+            "mode": (binding.mode or "").strip(),
+            "status": (binding.status or "").strip(),
+        }
 
-        existing = await ACNodeSession.get_or_none(session_id=session_id)
-        if existing is None:
-            await ACNodeSession.create(
-                session_id=session_id,
-                node_id=node_id,
-                project_id=(binding.project_id or "").strip(),
-                task_id=(binding.task_id or "").strip(),
-                editor_id=(binding.editor_id or "").strip(),
-                editor_session_id=(binding.editor_session_id or "").strip(),
-                provider=provider,
-                model=model,
-                mode=mode,
-                status=status,
-                applied_revision=binding.applied_revision,
-                effective_revision=binding.effective_revision,
-            )
+        # Idempotent upsert on the session_id primary key. A plain
+        # ``get_or_none`` → ``create`` is a TOCTOU race: a retry landing on top of
+        # the first dispatch, or two clients binding the same session, both see
+        # "no row" and both insert, so the loser trips the primary key and the
+        # dispatch surfaces to the user as a failure even though the node already
+        # accepted the session. Locking the row when it exists and treating a lost
+        # insert race as an update makes the second writer harmless.
+        for attempt in range(2):
+            async with in_transaction() as conn:
+                row = (
+                    await ACNodeSession.filter(session_id=session_id)
+                    .using_db(conn)
+                    .select_for_update()
+                    .first()
+                )
+                if row is not None:
+                    for key, value in always.items():
+                        setattr(row, key, value)
+                    for key, value in when_present.items():
+                        if value:
+                            setattr(row, key, value)
+                    await row.save(using_db=conn)
+                    return
+            # Insert outside the read transaction: a lost race then aborts nothing
+            # we still need, and the retry finds the winner's row to update.
+            try:
+                await ACNodeSession.create(
+                    session_id=session_id, **always, **when_present
+                )
+            except IntegrityError:
+                if attempt:
+                    raise
+                continue
             return
-        # Rebind: node_id/project_id always; snapshot fields preserved when the
-        # rebind omits them (empty), matching the Go ON CONFLICT CASE.
-        existing.node_id = node_id
-        existing.project_id = (binding.project_id or "").strip()
-        existing.task_id = (binding.task_id or "").strip()
-        existing.editor_id = (binding.editor_id or "").strip()
-        existing.editor_session_id = (binding.editor_session_id or "").strip()
-        if provider:
-            existing.provider = provider
-        if model:
-            existing.model = model
-        if mode:
-            existing.mode = mode
-        if status:
-            existing.status = status
-        await existing.save(
-            update_fields=[
-                "node_id",
-                "project_id",
-                "task_id",
-                "editor_id",
-                "editor_session_id",
-                "provider",
-                "model",
-                "mode",
-                "status",
-                "updated_at",
-            ]
-        )
 
     async def update_session_config_snapshot(self, binding: NodeSessionBinding) -> None:
         session_id = (binding.session_id or "").strip()

@@ -12,7 +12,7 @@ import random
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Awaitable, Callable, Literal
 
 from loguru import logger
 
@@ -93,6 +93,8 @@ class RequestLogWriter:
         self._stopping = False
         self._last_success_monotonic: float | None = None
         self._last_error: str = ""
+        # 写完 finalized 行后回调（如补记 API Key token 计费）。注入式，避免反向依赖 main。
+        self._on_finalized: Callable[[dict], Awaitable[None]] | None = None
 
         self._metrics: dict[str, int | float] = {
             "events_enqueued": 0,
@@ -125,6 +127,10 @@ class RequestLogWriter:
             self.flush_size,
             int(self.flush_interval * 1000),
         )
+
+    def set_on_finalized(self, cb: Callable[[dict], Awaitable[None]] | None) -> None:
+        """注入 finalized 回调；worker 成功 finalize 一行后调用，回调异常不阻断写库。"""
+        self._on_finalized = cb
 
     def enqueue_started(self, *, request_id: str, attempt_key: str, attempt_no: int, payload: dict) -> None:
         self._enqueue(RequestLogEvent("started", request_id, attempt_key, attempt_no, dict(payload)))
@@ -299,9 +305,16 @@ class RequestLogWriter:
             except Exception as exc:
                 self._defer_states(finals, exc)
                 return
+            on_finalized = self._on_finalized
             for key in finalized_keys:
-                self._states.pop(key, None)
+                state = self._states.pop(key, None)
                 self._metrics["finals_updated"] += 1
+                if state is None or on_finalized is None or state.final_payload is None:
+                    continue
+                try:
+                    await on_finalized(state.final_payload)
+                except Exception:
+                    logger.exception("[request-log-writer] on_finalized callback failed")
         self._metrics["events_flushed"] += len(starts) + len(finals)
         self._last_success_monotonic = time.monotonic()
         self._last_error = ""

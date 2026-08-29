@@ -76,7 +76,7 @@ class SetTokenStatusReq(BaseModel):
 
 
 class CreateDetailReq(BaseModel):
-    detail_type: str          # 'cdp_client' | 'mail_account' | 'mail_address'
+    detail_type: str          # 'cdp_client' | 'mail_account' | 'mail_address' | 'device'
     data: dict[str, Any] = {}
 
 
@@ -132,6 +132,8 @@ async def _resync_for_detail_type(detail_type: str) -> None:
         await _resync_cdp()
     elif detail_type in ("mail_account", "mail_address"):
         await _resync_mail()
+    elif detail_type == "device":
+        await _resync_builtin("device-control")
 
 
 # ── 实例 CRUD ────────────────────────────────────────────────────────────────
@@ -151,7 +153,7 @@ async def list_instances(
 async def create_instance(body: CreateInstanceReq, user: User = Depends(get_current_user)) -> dict:
     import builtin_tool_store as store
 
-    if body.tool_kind not in ("cdp", "mail"):
+    if body.tool_kind not in ("cdp", "mail", "device"):
         raise HTTPException(status_code=400, detail="不支持的工具类型")
     return await store.create_instance(
         tool_kind=body.tool_kind, owner_user_id=str(user.id),
@@ -314,7 +316,7 @@ async def create_detail(
     import builtin_tool_store as store
 
     await _owned_instance(instance_id, user)
-    if body.detail_type not in ("cdp_client", "mail_account", "mail_address"):
+    if body.detail_type not in ("cdp_client", "mail_account", "mail_address", "device"):
         raise HTTPException(status_code=400, detail="不支持的明细类型")
     row = await store.create_detail(instance_id, body.detail_type, body.data)
     await _resync_for_detail_type(body.detail_type)
@@ -400,7 +402,7 @@ async def revoke_cdp_token(detail_id: int, user: User = Depends(get_current_user
 # ── 外部 MCP 接入说明（SSE 地址 + tools/schema + 配置模板） ──────────────────────
 
 
-_BUILTIN_MCP_SERVICE_NAMES = {"cdp": "cdp-bridge", "mail": "mail"}
+_BUILTIN_MCP_SERVICE_NAMES = {"cdp": "cdp-bridge", "mail": "mail", "device": "device-control"}
 
 
 @router.get("/mcp-integration/{tool_kind}")
@@ -633,4 +635,193 @@ async def _validated_cdp_client(instance_id: int, target_id: str | None) -> dict
         raise HTTPException(status_code=400, detail="所选浏览器客户端不属于该实例")
     if not detail.get("enabled", True) or not detail.get("token_hash"):
         raise HTTPException(status_code=400, detail="所选浏览器客户端未启用或尚未创建连接 token")
+    return detail
+
+
+# ── device-control：配对码 + 在线态 + 解除配对 ──────────────────────────────
+
+
+class MintPairingCodeReq(BaseModel):
+    label: str = ""
+
+
+@router.post("/instances/{instance_id}/pairing-codes")
+async def mint_pairing_code(
+    instance_id: int, body: MintPairingCodeReq, user: User = Depends(get_current_user)
+) -> dict:
+    """为该设备实例生成一个一次性配对码（10 分钟 TTL）。明文只此一次返回。
+
+    配对码写 Redis（多 worker 共享，单次使用由 GETDEL 保证）；明文不落库、不落 Redis，
+    只在本次响应返回。用户在 App 里输入后完成配对，拿到长期设备 token。
+    """
+    from mcp_builtin.device_control import store as dc_store
+
+    inst = await _owned_instance(instance_id, user)
+    if str(inst.get("tool_kind") or "") != "device":
+        raise HTTPException(status_code=400, detail="该实例不是设备控制实例")
+    try:
+        code, ttl = await dc_store.mint_pairing_code(instance_id, body.label)
+    except dc_store.RedisUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"code": code, "ttl": ttl}
+
+
+@router.get("/instances/{instance_id}/devices")
+async def list_instance_devices(
+    instance_id: int, user: User = Depends(get_current_user)
+) -> dict:
+    """列出本设备实例下的设备（含在线态），按 owner 隔离。
+
+    设备明细（device_id、token_hint、device_info）来自 builtin_tool_details；
+    在线态来自 device-control driver 的内存快照（未加载时 offline=False 兜底）。
+
+    两种设备形态并存：普通设备（安卓 App / 无节点的独立 host）只有设备信息；
+    节点托管设备（node-ios）在 register 帧的 device_info 里带 node_id，这里据此
+    join 出宿主节点的版本/在线/可升级，前端按 ``node`` 字段是否存在分别渲染。
+    node_id 只在**活连接**的内存快照里（持久化的 device_info 只在配对时写一次），
+    所以离线的节点托管设备暂时看不到节点信息。
+    """
+    import builtin_tool_store as store
+
+    await _owned_instance(instance_id, user)
+    details = await store.list_details(instance_id, "device")
+
+    try:
+        from mcp_builtin.device_control import driver as dc_driver
+        driver = dc_driver.get_driver()
+    except Exception:
+        driver = None
+    live_by_device_id: dict[str, dict] = {}
+    if driver is not None:
+        try:
+            for row in driver.snapshot_devices():
+                live_by_device_id[str(row.get("device_id") or "")] = row
+        except Exception:
+            live_by_device_id = {}
+
+    node_by_id = await _hosting_nodes(live_by_device_id.values())
+
+    devices = []
+    for d in details:
+        device_id = str(d.get("device_id") or "")
+        live = live_by_device_id.get(device_id) or {}
+        row = {
+            "detail_id": d.get("id"),
+            "device_id": device_id,
+            "name": d.get("name") or "",
+            "enabled": bool(d.get("enabled", True)),
+            "token_hint": d.get("token_hint") or "",
+            "device_info": d.get("device_info") or {},
+            "online": bool(live),
+            "capabilities": live.get("capabilities") or [],
+            "last_seen": live.get("last_seen"),
+            "in_flight": live.get("in_flight"),
+        }
+        node_id = str((live.get("device_info") or {}).get("node_id") or "")
+        if node_id:
+            row["node_id"] = node_id
+            if node_id in node_by_id:
+                row["node"] = node_by_id[node_id]
+        devices.append(row)
+    return {"devices": devices}
+
+
+async def _hosting_nodes(live_rows) -> dict[str, dict]:
+    """把活连接里出现的 node_id 批量解析成宿主节点摘要。
+
+    一次 ``list_nodes()`` 建索引再逐个查表，不用 ``get_node_detail``/
+    ``get_node_if_exists`` 逐设备调用——那两个各自会打一次全量 list_nodes RPC，
+    N 台设备就是 N 次。版本判定复用 ``node_release_catalog.node_upgrade_status``，
+    与节点详情弹框同一口径。
+
+    任何一步失败都退化成"没有节点信息"（返回空 dict），设备列表本身不受影响。
+    """
+    wanted = {
+        str((row.get("device_info") or {}).get("node_id") or "")
+        for row in live_rows
+    }
+    wanted.discard("")
+    if not wanted:
+        return {}
+
+    try:
+        from .nodes_service import nodes_service
+        import node_release_catalog as nrc
+
+        listed = await nodes_service.list_nodes()
+        latest = await nrc.get_latest_release()
+    except Exception:
+        return {}
+
+    out: dict[str, dict] = {}
+    for node in listed.get("nodes") or []:
+        node_id = str(node.get("node_id") or "")
+        if node_id not in wanted:
+            continue
+        caps = node.get("capabilities") or {}
+        os_name = str(caps.get("os") or "").strip()
+        arch = str(caps.get("arch") or "").strip()
+        upgrade: dict = {}
+        if os_name and arch:
+            try:
+                upgrade = nrc.node_upgrade_status(
+                    latest,
+                    node_role=str(node.get("role") or ""),
+                    os_name=os_name,
+                    arch=arch,
+                    current_node_version=str(caps.get("client_version") or ""),
+                    current_runtime_version=str(caps.get("runtime_version") or ""),
+                )
+            except Exception:
+                upgrade = {}
+        out[node_id] = {
+            "node_id": node_id,
+            "name": node.get("name") or node_id,
+            "role": node.get("role") or "",
+            "online": bool(node.get("online")),
+            "client_version": str(caps.get("client_version") or ""),
+            "needs_upgrade": bool((upgrade.get("node_program") or {}).get("needs_upgrade")),
+            "can_upgrade": bool(upgrade.get("can_upgrade")),
+        }
+    return out
+
+
+@router.post("/details/{detail_id}/revoke-device")
+async def revoke_device(detail_id: int, user: User = Depends(get_current_user)) -> dict:
+    """解除某设备的配对：清 token_hash 并停用，在线设备收到 close 4003。
+
+    与「旋转 token」不同：这是把设备从授权集里拿掉，driver.apply_config 后
+    authorized_hashes 里没有它，活连接逐帧被断（spec 的吊销语义）。
+    """
+    import builtin_tool_store as store
+
+    existing = await _owned_detail(detail_id, user)
+    if str(existing.get("detail_type") or "") != "device":
+        raise HTTPException(status_code=400, detail="该明细不是设备")
+    detail = await store.revoke_device(detail_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="明细不存在")
+    await _resync_builtin("device-control")
+    return {"device": detail}
+
+
+async def _validated_device(instance_id: int, target_id: str | None) -> dict:
+    """校验外部 device token 指定的设备明细：属于本实例、已启用、有 token。
+
+    与 ``_validated_cdp_client`` 同构：一个 device 实例可有多台手机，外部 MCP token
+    必须明确驱动哪台（target_id = device 明细 id），否则运行时无从路由 device_id。
+    """
+    import builtin_tool_store as store
+
+    if not target_id or not str(target_id).isdigit():
+        raise HTTPException(status_code=400, detail="请选择要对外开放的设备")
+    detail = await store.get_detail(int(target_id))
+    if (
+        detail is None
+        or detail.get("detail_type") != "device"
+        or int(detail.get("instance_id") or -1) != int(instance_id)
+    ):
+        raise HTTPException(status_code=400, detail="所选设备不属于该实例")
+    if not detail.get("enabled", True) or not detail.get("token_hash"):
+        raise HTTPException(status_code=400, detail="所选设备未启用或未配对")
     return detail

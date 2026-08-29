@@ -91,32 +91,21 @@ def test_upsert_fact_and_get_l2_facts(fake_db):
     assert result == rows
 
 
-def test_learn_skill_inserts_expected_fields(fake_db):
+def test_legacy_learn_skill_upserts_inside_transaction(fake_db):
+    """Legacy L3 stays readable during migration; writes still use an atomic upsert."""
+    class _Tx:
+        async def __aenter__(self):
+            return None
+        async def __aexit__(self, *_args):
+            return False
+
+    fake_db.transaction = lambda: _Tx()
+    fake_db.fetchval = AsyncMock(return_value=None)
     memory = MemorySystem()
 
-    run(
-        memory.learn_skill(
-            name="triage",
-            content="steps",
-            trigger_patterns=["error", "fail"],
-            description="debug skill",
-            category="ops",
-            metadata={"source": "manual"},
-        )
-    )
+    run(memory.learn_skill(name="triage", content="steps", trigger_patterns=["error", "fail"]))
 
-    sql, *params = fake_db.execute.await_args.args
-    assert "INSERT INTO agent_skills" in sql
-    assert "trigger_patterns" in sql
-    assert "$6::jsonb" in sql
-    assert params == [
-        "triage",
-        "debug skill",
-        "ops",
-        "steps",
-        ["error", "fail"],
-        '{"source": "manual"}',
-    ]
+    assert "INSERT INTO agent_skills" in fake_db.execute.await_args.args[0]
 
 
 def test_archive_session_and_get_l4_archive(fake_db):

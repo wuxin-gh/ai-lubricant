@@ -1,0 +1,550 @@
+............FF........................F....FFF..........FF.........FF... [ 82%]
+FF...F.........                                                          [100%]
+================================== FAILURES ===================================
+___ test_stream_finish_reason_and_usage_order_follows_internal_chunk_order ____
+
+    def test_stream_finish_reason_and_usage_order_follows_internal_chunk_order():
+        provider = StreamOrderProvider("u", "p")
+    
+        async def collect():
+            return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+    
+        events = _stream_json_events(asyncio.run(collect()))
+        finish_index = next(
+            i for i, event in enumerate(events)
+            if event.get("choices") and event["choices"][0].get("finish_reason") == "tool_calls"
+        )
+        usage_index = next(i for i, event in enumerate(events) if event.get("usage"))
+    
+>       assert finish_index == usage_index
+E       assert 2 == 3
+
+tests\test_retry_policy.py:265: AssertionError
+---------------------------- Captured stderr call -----------------------------
+2026-08-29 01:19:47.415 | INFO     | providers.base:chat:781 - [Base.stream_start] ======== 渠道开始流式请求 ======== completion_id=chatcmpl-8858a2cbc8274e9792b9301d3f9e2, model=m, provider=stream-order-test, messages_count=1 (system=0, user=1, assistant=0, tool=0), tools_count=0, max_tokens=None, thinking_enabled=None
+2026-08-29 01:19:47.415 | INFO     | providers.base:chat:1022 - [BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id=chatcmpl-8858a2cbc8274e9792b9301d3f9e2, finish_reason=tool_calls, tool_calls_count=1, usage={'prompt_tokens': 1, 'completion_tokens': 2, 'total_tokens': 3}, chunk_count_from_provider=2, full_content_len=0, full_thinking_len=0
+_____________ test_stream_usage_before_finish_order_is_preserved ______________
+
+    def test_stream_usage_before_finish_order_is_preserved():
+        class UsageFirstProvider(StreamOrderProvider):
+            async def _do_stream_chat(self, model_id: str, messages: list[dict], **kwargs):
+                yield {
+                    "content": "",
+                    "thinking": "",
+                    "tool_calls": [],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+                }
+                yield {"content": "", "thinking": "", "tool_calls": [], "finish_reason": "stop"}
+    
+        provider = UsageFirstProvider("u", "p")
+    
+        async def collect():
+            return [chunk async for chunk in provider.chat("m", [{"role": "user", "content": "hi"}], stream=True)]
+    
+        events = _stream_json_events(asyncio.run(collect()))
+        usage_index = next(i for i, event in enumerate(events) if event.get("usage"))
+        finish_index = next(
+            i for i, event in enumerate(events)
+            if event.get("choices") and event["choices"][0].get("finish_reason") == "stop"
+        )
+    
+>       assert usage_index < finish_index
+E       assert 1 < 0
+
+tests\test_retry_policy.py:292: AssertionError
+---------------------------- Captured stderr call -----------------------------
+2026-08-29 01:19:47.666 | INFO     | providers.base:chat:781 - [Base.stream_start] ======== 渠道开始流式请求 ======== completion_id=chatcmpl-b577baf6dab74cd58c14cd859fa64, model=m, provider=stream-order-test, messages_count=1 (system=0, user=1, assistant=0, tool=0), tools_count=0, max_tokens=None, thinking_enabled=None
+2026-08-29 01:19:47.667 | INFO     | providers.base:chat:1022 - [BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id=chatcmpl-b577baf6dab74cd58c14cd859fa64, finish_reason=stop, tool_calls_count=0, usage={'prompt_tokens': 1, 'completion_tokens': 2, 'total_tokens': 3}, chunk_count_from_provider=2, full_content_len=0, full_thinking_len=0
+______ test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary ______
+
+    def test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary():
+        source = open("main.py", encoding="utf-8").read()
+        body = source[source.index("async def _chat_with_retry"):source.index("@app.post(\"/v1/responses\")", source.index("async def _chat_with_retry"))]
+    
+>       assert 'finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)' in body
+E       AssertionError: assert 'finalize_usage_body = attempt_usage_body or (_stream_summary_to_openai_response(model, attempt_stream_summary) if attempt_stream_summary is not None else None)' in 'async def _chat_with_retry_for_model(model, messages, stream, api_key: str | None = None, api_key_name: str | None = ...y, api_key_name=api_key_name, chat_method=chat_method,\n        base_kwargs=kwargs,\n    ):\n        yield chunk\n\n\n'
+
+tests\test_retry_policy.py:729: AssertionError
+___________ test_insert_request_log_writes_attempt_identity_columns ___________
+
+    def test_insert_request_log_writes_attempt_identity_columns():
+        source = open("db.py", encoding="utf-8").read()
+        body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
+    
+        assert "attempt_key" in body
+>       assert "attempt_no" in body
+E       assert 'attempt_no' in 'async def insert_request_log_batch(cls, rows: list[dict]) -> list[str]:\n        if not cls.pool or not rows:\n      ...ams(row) for row in rows])\n        return [str(row.get("attempt_key")) for row in rows if row.get("attempt_key")]\n\n'
+
+tests\test_retry_policy.py:841: AssertionError
+______ test_request_log_schema_and_writer_include_router_request_headers ______
+
+    def test_request_log_schema_and_writer_include_router_request_headers():
+        source = open("db.py", encoding="utf-8").read()
+        insert_body = source[source.index("async def insert_request_log"):source.index("    @classmethod", source.index("async def insert_request_log") + 1)]
+        update_body = source[source.index("async def update_request_log"):source.index("    @classmethod", source.index("async def update_request_log") + 1)]
+        detail_body = source[source.index("async def get_request_log_detail"):source.index("    @classmethod\n    async def dashboard_stats", source.index("async def get_request_log_detail"))]
+    
+>       assert "router_request_headers JSONB" in source
+E       assert 'router_request_headers JSONB' in '"""PostgreSQL 后端：配置、请求日志和看板数据。"""\nimport asyncio\nimport hashlib\nimport json\nimport secrets\nimport os\nimport tim...E\n                """,\n                agent_id, role,\n            )\n        return dict(row) if row else None\n\n'
+
+tests\test_retry_policy.py:855: AssertionError
+_____________ test_insert_request_log_serializes_structured_error _____________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001E5BC636840>
+
+    def test_insert_request_log_serializes_structured_error(monkeypatch):
+        import asyncio
+        import json
+    
+        captured = {}
+    
+        class FakeAcquire:
+            async def __aenter__(self):
+                class FakeConn:
+                    async def fetchrow(self, query, *args):
+                        captured["args"] = args
+                        return {"id": 1}
+    
+                return FakeConn()
+    
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+    
+        class FakePool:
+            def acquire(self):
+                return FakeAcquire()
+    
+        monkeypatch.setattr(PostgresClient, "pool", FakePool())
+    
+        asyncio.run(PostgresClient.insert_request_log({
+            "request_id": "req_structured_error",
+            "error": {"message": "upstream returned HTML", "type": "invalid_response"},
+            "upstream_status": {"status": 500},
+        }))
+    
+>       assert json.loads(captured["args"][-1]) == {"message": "upstream returned HTML", "type": "invalid_response"}
+E       AssertionError: assert [] == {'message': '...lid_response'}
+E         
+E         Use -v to get more diff
+
+tests\test_retry_policy.py:895: AssertionError
+_____________ test_admin_test_account_ui_formats_structured_error _____________
+
+    def test_admin_test_account_ui_formats_structured_error():
+>       source = open("static/admin.html", encoding="utf-8").read()
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       FileNotFoundError: [Errno 2] No such file or directory: 'static/admin.html'
+
+tests\test_retry_policy.py:1027: FileNotFoundError
+___ test_admin_test_account_overwrites_header_status_with_exception_status ____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001E5BC734680>
+
+    def test_admin_test_account_overwrites_header_status_with_exception_status(monkeypatch):
+        import asyncio
+        import admin
+    
+        logs = []
+    
+        async def fake_require_admin(token):
+            return None
+    
+        async def fake_insert_request_log(data):
+            logs.append(data)
+            return 1
+    
+        class FakeProvider:
+            async def chat(self, model, messages, stream=False, **kwargs):
+                kwargs["router_request_headers_callback"]({"Authorization": "Bearer sk-test", "x-app": "cli"})
+                kwargs["response_headers_callback"]({":status": "200"})
+                raise HTTPException(status_code=502, detail={"error": {"message": "upstream returned non JSON"}})
+                yield
+    
+        account = type("Account", (), {"username": "u1", "provider": FakeProvider()})()
+        pool = type("Pool", (), {"clients": [account]})()
+    
+        monkeypatch.setattr(admin, "_require_admin", fake_require_admin)
+        monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
+        monkeypatch.setattr(admin.PostgresClient, "insert_request_log", fake_insert_request_log)
+    
+>       result = asyncio.run(admin.test_provider_accounts("zero_bug", {"username": "u1", "model": "m1", "test_type": "chat"}, token="t"))
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_retry_policy.py:1061: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\asyncio\runners.py:194: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\asyncio\runners.py:118: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\asyncio\base_events.py:664: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+admin.py:6426: in test_provider_accounts
+    return await _run_provider_test(name, pool, data)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+admin.py:6466: in _run_provider_test
+    provider_cfg = await _read_provider_config(name)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+name = 'zero_bug'
+
+    async def _read_provider_config(name: str) -> dict:
+        builtin_cfg = _builtin_provider_default_config(name)
+        try:
+            stored_cfg = await CONFIG_STORE.read_provider_async(name)
+            if stored_cfg is not None:
+                if builtin_cfg is not None:
+                    merged = dict(builtin_cfg)
+                    merged.update(stored_cfg)
+                    return merged
+                return stored_cfg
+        except (FileNotFoundError, AttributeError):
+            pass
+>       raise HTTPException(status_code=404, detail=f"provider '{name}' 不存在")
+E       fastapi.exceptions.HTTPException: 404: provider 'zero_bug' 不存在
+
+admin.py:1018: HTTPException
+__________ test_invalid_request_error_is_retryable_unless_configured __________
+
+self = <config_store.RedisConfigCache object at 0x000001E5B8D09850>
+
+    def read_main(self) -> dict:
+        try:
+>           asyncio.get_running_loop()
+E           RuntimeError: no running event loop
+
+config_store.py:304: RuntimeError
+
+During handling of the above exception, another exception occurred:
+
+    def test_invalid_request_error_is_retryable_unless_configured():
+        error = HTTPException(
+            status_code=400,
+            detail='{"error":{"message":"Unsupported parameter: metadata","type":"invalid_request_error","param":"metadata"}}',
+        )
+    
+>       assert not main._is_non_retryable_upstream_error(error)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_retry_policy.py:1333: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+main.py:4103: in _is_non_retryable_upstream_error
+    rules = config.Config.get_non_retryable_parameter_errors()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+config.py:573: in get_non_retryable_parameter_errors
+    retry = cls._load().get("retry", {}) or {}
+            ^^^^^^^^^^^
+config.py:267: in _load
+    return CONFIG_STORE.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+config_store.py:310: in read_main
+    data = self.store.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <config_store.PostgresConfigStore object at 0x000001E5B8D096D0>
+
+    def read_main(self) -> dict:
+        if self._main_cache is not None:
+            return self._main_cache
+        if PostgresClient.pool is None:
+>           raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
+E           bootstrap_config.ConfigurationError: PostgreSQL 尚未初始化，无法读取主配置
+
+config_store.py:57: ConfigurationError
+_ test_request_error_wrapping_invalid_request_is_retryable_unless_configured __
+
+self = <config_store.RedisConfigCache object at 0x000001E5B8D09850>
+
+    def read_main(self) -> dict:
+        try:
+>           asyncio.get_running_loop()
+E           RuntimeError: no running event loop
+
+config_store.py:304: RuntimeError
+
+During handling of the above exception, another exception occurred:
+
+    def test_request_error_wrapping_invalid_request_is_retryable_unless_configured():
+        error = HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "all 10 attempts failed: HTTP 400: {\"error\":{\"message\":\"Unsupported parameter: metadata\",\"type\":\"invalid_request_error\",\"param\":\"\",\"code\":null}}",
+                    "type": "request_error",
+                }
+            },
+        )
+    
+>       assert not main._is_non_retryable_upstream_error(error)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_retry_policy.py:1347: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+main.py:4103: in _is_non_retryable_upstream_error
+    rules = config.Config.get_non_retryable_parameter_errors()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+config.py:573: in get_non_retryable_parameter_errors
+    retry = cls._load().get("retry", {}) or {}
+            ^^^^^^^^^^^
+config.py:267: in _load
+    return CONFIG_STORE.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+config_store.py:310: in read_main
+    data = self.store.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <config_store.PostgresConfigStore object at 0x000001E5B8D096D0>
+
+    def read_main(self) -> dict:
+        if self._main_cache is not None:
+            return self._main_cache
+        if PostgresClient.pool is None:
+>           raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
+E           bootstrap_config.ConfigurationError: PostgreSQL 尚未初始化，无法读取主配置
+
+config_store.py:57: ConfigurationError
+___________________ test_context_too_large_is_not_retryable ___________________
+
+self = <config_store.RedisConfigCache object at 0x000001E5B8D09850>
+
+    def read_main(self) -> dict:
+        try:
+>           asyncio.get_running_loop()
+E           RuntimeError: no running event loop
+
+config_store.py:304: RuntimeError
+
+During handling of the above exception, another exception occurred:
+
+    def test_context_too_large_is_not_retryable():
+        error = HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Your input exceeds the context window of this model. Please adjust your input and try again.",
+                    "type": "invalid_request_error",
+                    "code": "context_too_large",
+                }
+            },
+        )
+    
+>       assert main._is_non_retryable_upstream_error(error)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_retry_policy.py:1400: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+main.py:4095: in _is_non_retryable_upstream_error
+    if config.Config.context_overflow_not_retryable_enabled():
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+config.py:679: in context_overflow_not_retryable_enabled
+    retry = cls._load().get("retry", {}) or {}
+            ^^^^^^^^^^^
+config.py:267: in _load
+    return CONFIG_STORE.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+config_store.py:310: in read_main
+    data = self.store.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <config_store.PostgresConfigStore object at 0x000001E5B8D096D0>
+
+    def read_main(self) -> dict:
+        if self._main_cache is not None:
+            return self._main_cache
+        if PostgresClient.pool is None:
+>           raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
+E           bootstrap_config.ConfigurationError: PostgreSQL 尚未初始化，无法读取主配置
+
+config_store.py:57: ConfigurationError
+____________ test_vllm_invalid_value_for_function_is_not_retryable ____________
+
+self = <config_store.RedisConfigCache object at 0x000001E5B8D09850>
+
+    def read_main(self) -> dict:
+        try:
+>           asyncio.get_running_loop()
+E           RuntimeError: no running event loop
+
+config_store.py:304: RuntimeError
+
+During handling of the above exception, another exception occurred:
+
+    def test_vllm_invalid_value_for_function_is_not_retryable():
+        error = HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Invalid value for `function`: `None` in `tool_choice`! Correct usage: `{\"type\": \"function\", \"function\": {\"name\": \"my_function\"}}`",
+                    "type": "value_error",
+                }
+            },
+        )
+>       assert main._is_non_retryable_upstream_error(error)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_retry_policy.py:1413: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+main.py:4103: in _is_non_retryable_upstream_error
+    rules = config.Config.get_non_retryable_parameter_errors()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+config.py:573: in get_non_retryable_parameter_errors
+    retry = cls._load().get("retry", {}) or {}
+            ^^^^^^^^^^^
+config.py:267: in _load
+    return CONFIG_STORE.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+config_store.py:310: in read_main
+    data = self.store.read_main()
+           ^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <config_store.PostgresConfigStore object at 0x000001E5B8D096D0>
+
+    def read_main(self) -> dict:
+        if self._main_cache is not None:
+            return self._main_cache
+        if PostgresClient.pool is None:
+>           raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
+E           bootstrap_config.ConfigurationError: PostgreSQL 尚未初始化，无法读取主配置
+
+config_store.py:57: ConfigurationError
+_ test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_server_errors_do _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001E5BC734050>
+
+    def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_server_errors_do(monkeypatch):
+        class Client:
+            username = "acct"
+    
+            def __init__(self, status_code):
+                self.status_code = status_code
+    
+            async def chat(self, *args, **kwargs):
+                if self.status_code is None:
+                    yield {"choices": [{"message": {"content": "ok"}}]}
+                    return
+                raise HTTPException(status_code=self.status_code, detail="upstream rejected request")
+                yield
+    
+            chat_anthropic = chat
+    
+        class Account:
+            def __init__(self):
+                self.last_route_info = {
+                    "provider": "p",
+                    "account": "acct",
+                    "routed_model": "m",
+                }
+    
+            async def release(self):
+                return None
+    
+        class Pool:
+            def __init__(self):
+                self.cooldown_until = 0
+                self.calls = []
+                self.policy_calls = []
+                self.freeze_status_codes = set()
+    
+            def apply_freeze_policy(self, username, status_code=None, headers=None, model_id=None, reason=None, exception=False, error_code=None, body=None):
+                self.policy_calls.append((username, status_code, reason, model_id))
+                if status_code in self.freeze_status_codes:
+                    self.cooldown_until = 1
+                    return "freeze"
+                return ""
+    
+            def mark_account_exception(self, username, cooldown_seconds=None, reason="", error_code=None, model_id=None, body=None):
+                self.policy_calls.append((username, None, reason, model_id))
+                return ""
+    
+            def handle_response_error(self, username, status_code, detail, model_id=None):
+                self.calls.append((username, status_code, detail))
+                self.cooldown_until = 1
+                return "cooldown"
+    
+        current_status = 400
+        pool = Pool()
+    
+        async def acquire(**kwargs):
+            return (Client(current_status), "p", Account()), {}
+    
+        async def false_group(cls, model, snapshot=None):
+            return False
+    
+        async def rate_codes(provider):
+            return []
+    
+        async def finalize(**kwargs):
+            return None
+    
+        monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+        monkeypatch.setattr(main, "_finalize_channel_attempt_log", finalize)
+        monkeypatch.setattr(main, "_is_non_retryable_upstream_error", lambda error: False)
+        monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
+        monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
+        monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_group))
+        monkeypatch.setattr(main.config.Config, "get_provider_retry_count", lambda provider: 0)
+        monkeypatch.setattr(main.config.Config, "get_global_retry_count", lambda: 0)
+        monkeypatch.setattr(main.config.Config, "get_provider_extra_retry_status_codes", lambda provider: set())
+        monkeypatch.setattr(main.config.Config, "stream_incomplete_error_enabled", lambda: False)
+        monkeypatch.setattr(main.ModelClientPool, "get_model_providers", lambda model: ["p"])
+        monkeypatch.setattr(main.ModelClientPool, "get_provider_pool", lambda provider: pool)
+        monkeypatch.setattr(main.ModelClientPool, "resolve_upstream_id", lambda provider, model: model)
+        monkeypatch.setattr(main.ModelClientPool, "record_channel_failure", lambda *args, **kwargs: None)
+        account_failures = []
+        monkeypatch.setattr(
+            main.ModelClientPool,
+            "record_account_failure",
+            lambda *args, **kwargs: account_failures.append((args, kwargs)),
+        )
+    
+        async def invoke(status_code):
+            nonlocal current_status
+            current_status = status_code
+            try:
+                async for _ in main._chat_with_retry_for_model("m", [], False):
+                    pass
+            except HTTPException:
+                pass
+    
+        asyncio.run(invoke(400))
+        assert pool.calls == []
+        assert pool.cooldown_until == 0
+>       assert account_failures == []
+E       AssertionError: assert [(('p', 'acct...n_id': None})] == []
+E         
+E         Left contains one more item: (('p', 'acct', 'PostgreSQL 尚未初始化，无法读取主配置'), {'session_id': None})
+E         Use -v to get more diff
+
+tests\test_retry_policy.py:1542: AssertionError
+============================== warnings summary ===============================
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\starlette\formparsers.py:12
+  C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\starlette\formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\tortoise\fields\data.py:831: 59 warnings
+  C:\Users\Administrator\AppData\Local\Programs\Python\Python312\Lib\site-packages\tortoise\fields\data.py:831: DeprecationWarning: `pk` is deprecated, please use `primary_key` instead
+    super().__init__(**kwargs)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_retry_policy.py::test_stream_finish_reason_and_usage_order_follows_internal_chunk_order
+FAILED tests/test_retry_policy.py::test_stream_usage_before_finish_order_is_preserved
+FAILED tests/test_retry_policy.py::test_stream_attempt_keeps_provider_usage_chunk_over_empty_summary
+FAILED tests/test_retry_policy.py::test_insert_request_log_writes_attempt_identity_columns
+FAILED tests/test_retry_policy.py::test_request_log_schema_and_writer_include_router_request_headers
+FAILED tests/test_retry_policy.py::test_insert_request_log_serializes_structured_error
+FAILED tests/test_retry_policy.py::test_admin_test_account_ui_formats_structured_error
+FAILED tests/test_retry_policy.py::test_admin_test_account_overwrites_header_status_with_exception_status
+FAILED tests/test_retry_policy.py::test_invalid_request_error_is_retryable_unless_configured
+FAILED tests/test_retry_policy.py::test_request_error_wrapping_invalid_request_is_retryable_unless_configured
+FAILED tests/test_retry_policy.py::test_context_too_large_is_not_retryable - ...
+FAILED tests/test_retry_policy.py::test_vllm_invalid_value_for_function_is_not_retryable
+FAILED tests/test_retry_policy.py::test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_server_errors_do
+13 failed, 74 passed, 60 warnings in 4.63s

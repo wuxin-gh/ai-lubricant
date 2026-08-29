@@ -2,17 +2,21 @@
 import asyncio
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import pytest
 
 from mcp.configuration import RESOURCE_ADAPTERS, ResourceContext
-from mcp_builtin.cdp_bridge.TMWebDriver import TMWebDriver
+from mcp_builtin.cdp_bridge.TMWebDriver import TMWebDriver, TabBusyError, TabLeaseManager
 from mcp_builtin.cdp_bridge import server as cdp_server
 from mcp_runtime.builtin_plugins import cdp_bridge_plugin
 from mcp_runtime.plugin_loader import PluginContext, current_request_token
 from mcp_runtime.sse_gateway import _authenticate_ext_frame, _chat_identity, _handle_chat_frame, _owned_chat_page
 import mcp_plugin_store
+from fastapi import HTTPException
+
+from agent import cdp_chat_service, scene_context
 
 
 class FakeClient:
@@ -252,5 +256,164 @@ def test_owned_chat_page_requires_same_authenticated_client():
     assert _owned_chat_page(driver, owner, "7:99") is None
 
 
+# ── 会话归属：按 CDP 客户端，不按标签页 ────────────────────────────────
+
+def _cdp_conv(*, client_id="7", tab_id="12", base_prompt="你是助手。", **extra_settings):
+    """构造一条 CDP 会话行，system_prompt 里已写入建会话时的场景段。"""
+    scene = scene_context.normalize(cdp={
+        "client_id": client_id, "session_key": f"{client_id}:{tab_id}",
+    })
+    settings = {**scene_context.persist(scene), **extra_settings}
+    return {
+        "id": "conv-1",
+        "agent_id": 5,
+        "system_prompt": scene_context.append_prompt(base_prompt, scene),
+        "chat_settings": settings,
+    }
+
+
+def test_conversation_stays_owned_after_its_tab_closes():
+    """归属按 client_id：换标签页后仍能读回自己的历史（tabId 已失效）。"""
+    conv = _cdp_conv(tab_id="12")
+    # 同一浏览器、另一个标签页 —— 旧实现在这里 403。
+    assert cdp_chat_service._require_conv_owned_by_client(conv, "7") is conv["chat_settings"]
+
+
+def test_other_client_still_cannot_read_the_conversation():
+    """收窄到 client_id 不能打破客户端之间的隔离。"""
+    conv = _cdp_conv(client_id="7")
+    with pytest.raises(HTTPException) as excinfo:
+        cdp_chat_service._require_conv_owned_by_client(conv, "8")
+    assert excinfo.value.status_code == 403
+
+
+def test_conversation_without_cdp_owner_is_rejected():
+    with pytest.raises(HTTPException) as excinfo:
+        cdp_chat_service._require_conv_owned_by_client({"chat_settings": {}}, "7")
+    assert excinfo.value.status_code == 403
+
+
+def test_continuing_from_another_tab_rebinds_scene_to_the_live_tab():
+    """续聊时场景段必须指向本轮所在标签页，否则模型操作一个已关闭的 tab。"""
+    conv = _cdp_conv(tab_id="12", reasoning_effort="high")
+    update_fields = {}
+
+    ownership = cdp_chat_service._rebind_conv_scene(
+        conv, conv["chat_settings"],
+        client_id="7", session_key="7:99", client_alias="Chrome",
+        update_fields=update_fields,
+    )
+
+    # 提示词里的 tab_id 换成新的，旧的不再残留，基础提示词保留。
+    assert "tab_id: 99" in update_fields["system_prompt"]
+    assert "tab_id: 12" not in update_fields["system_prompt"]
+    assert update_fields["system_prompt"].startswith("你是助手。")
+    # conv 内存态同步更新：本轮 agent 直接读 conv["system_prompt"]。
+    assert conv["system_prompt"] == update_fields["system_prompt"]
+    # 归属键跟着换，其余 chat_settings 原样保留。
+    assert ownership["cdp_session_key"] == "7:99"
+    assert ownership["reasoning_effort"] == "high"
+    assert update_fields["chat_settings"] is ownership
+
+
+def test_continuing_in_the_same_tab_writes_nothing():
+    """同标签页续聊不该产生一次多余的会话写库。"""
+    conv = _cdp_conv(tab_id="12")
+    before = dict(conv)
+    update_fields = {}
+
+    ownership = cdp_chat_service._rebind_conv_scene(
+        conv, conv["chat_settings"],
+        client_id="7", session_key="7:12", client_alias="7",
+        update_fields=update_fields,
+    )
+
+    assert update_fields == {}
+    assert ownership is conv["chat_settings"]
+    assert conv["system_prompt"] == before["system_prompt"]
+
+
+def test_rebind_preserves_a_pending_chat_settings_update():
+    """场景重绑与本轮思考等级更新共用一次写库，不能互相覆盖。"""
+    conv = _cdp_conv(tab_id="12")
+    # 调用方已把本轮 reasoning_effort 放进 update_fields（send_message 的既有逻辑）。
+    pending = {**conv["chat_settings"], "reasoning_effort": "low"}
+    update_fields = {"chat_settings": pending}
+
+    ownership = cdp_chat_service._rebind_conv_scene(
+        conv, conv["chat_settings"],
+        client_id="7", session_key="7:99", client_alias="7",
+        update_fields=update_fields,
+    )
+
+    assert ownership["reasoning_effort"] == "low"
+    assert ownership["cdp_session_key"] == "7:99"
+
+
 async def _coro(value):
     return value
+
+
+# ── TabLeaseManager：单 tab 占用、busy、续期、过期、批量释放 ─────────────
+
+
+def test_lease_acquired_then_released_lets_another_holder_take_it():
+    mgr = TabLeaseManager(default_ttl=300)
+    lease = mgr.try_acquire("7:12", "chat:conv1")
+    assert isinstance(lease, object)
+    assert mgr.get("7:12").holder == "chat:conv1"
+    assert mgr.release("7:12", "chat:conv1") is True
+    # same tab now free for a different holder
+    mgr.try_acquire("7:12", "agent:abc")
+    assert mgr.get("7:12").holder == "agent:abc"
+
+
+def test_lease_blocks_other_holder_with_busy():
+    mgr = TabLeaseManager(default_ttl=300)
+    mgr.try_acquire("7:12", "chat:conv1")
+    with pytest.raises(TabBusyError) as excinfo:
+        mgr.try_acquire("7:12", "agent:abc")
+    assert excinfo.value.lease.holder == "chat:conv1"
+    assert excinfo.value.lease.session_key == "7:12"
+
+
+def test_lease_renews_for_same_holder_and_switches_tab():
+    mgr = TabLeaseManager(default_ttl=300)
+    first = mgr.try_acquire("7:12", "agent:abc")
+    second = mgr.try_acquire("7:34", "agent:abc")
+    # one holder only owns one tab at a time: the first lease is dropped.
+    assert mgr.get("7:12") is None
+    assert mgr.get("7:34").holder == "agent:abc"
+    assert first.holder == second.holder == "agent:abc"
+
+
+def test_lease_expires_after_ttl_and_frees_the_tab():
+    mgr = TabLeaseManager(default_ttl=0.05)
+    mgr.try_acquire("7:12", "chat:conv1")
+    time.sleep(0.08)
+    # expired lease is lazily evicted on read
+    assert mgr.get("7:12") is None
+    # a different holder can now acquire
+    mgr.try_acquire("7:12", "agent:abc")
+
+
+def test_release_by_holder_drops_all_tabs_for_a_conversation():
+    mgr = TabLeaseManager(default_ttl=300)
+    mgr.try_acquire("7:12", "chat:conv1")
+    # holder switched tabs once; release_by_holder still clears any it currently owns
+    assert mgr.release_by_holder("chat:conv1") >= 1
+    assert mgr.get("7:12") is None
+
+
+def test_release_only_succeeds_for_the_owning_holder():
+    mgr = TabLeaseManager(default_ttl=300)
+    mgr.try_acquire("7:12", "agent:abc")
+    assert mgr.release("7:12", "chat:other") is False
+    assert mgr.get("7:12").holder == "agent:abc"
+
+
+def test_session_for_holder_returns_currently_leased_tab():
+    mgr = TabLeaseManager(default_ttl=300)
+    mgr.try_acquire("7:34", "agent:abc")
+    assert mgr.session_for_holder("agent:abc") == "7:34"
+    assert mgr.session_for_holder("agent:missing") is None

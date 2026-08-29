@@ -75,7 +75,7 @@ export function TaskConcurrentLimitDialog({ open, onOpenChange, onStopped }: Tas
               <div key={task.id} className="flex min-w-0 items-center gap-3 overflow-hidden rounded-md border px-3 py-2">
                 <div className="w-0 min-w-0 flex-1 overflow-hidden">
                   <span className="block truncate text-sm">
-                    {getTaskDisplayName(task, t("taskWorkflow.concurrentLimit.unnamedTask"))}
+                    {getTaskDisplayName(task)}
                   </span>
                 </div>
                 <Button

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
+import { Trash2 } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -19,6 +20,7 @@ import {
   getNotificationDetail,
   markAllNotificationsRead,
   markNotificationRead,
+  deleteNotification,
 } from '../../api/dashboard'
 import type { Notification, NotificationSummary } from '../../api/dashboard'
 // 复用渠道页的渠道编辑弹框，就地打开（不跳转渠道页）。
@@ -160,6 +162,32 @@ export function NotificationsDialog({ open, onClose }: Props) {
     } catch {
       message.error('标已读失败')
     }
+  }
+
+  // 单条删除：弹框内不做多选（窄弹窗不适合批量勾选），只提供逐条删除。
+  const handleDelete = (id: number) => {
+    Modal.confirm({
+      title: '删除该通知',
+      content: '删除后不可恢复，确认继续？',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await deleteNotification(id)
+          setTotal((prev) => Math.max(0, prev - 1))
+          // 当前页删空且非首页：回退一页（fetchData 由 page effect 触发）；否则原地重拉。
+          if (items.length === 1 && page > 1) {
+            setPage((p) => Math.max(1, p - 1))
+          } else {
+            void fetchData(page)
+          }
+          message.success('已删除通知')
+        } catch (err) {
+          message.error(err instanceof Error ? err.message : '删除失败')
+        }
+      },
+    })
   }
 
   // 展开时按需拉取单条详情（含 detail 长文本），列表接口不返回 detail 以保持轻量。
@@ -362,6 +390,18 @@ export function NotificationsDialog({ open, onClose }: Props) {
                       标已读
                     </Button>
                   ) : null}
+                  <Button
+                    size="small"
+                    type="link"
+                    danger
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleDelete(item.id)
+                    }}
+                    aria-label="删除"
+                  >
+                    <Trash2 style={{ fontSize: 14 }} />
+                  </Button>
                 </Space>
               </Space>
               {item.message ? (

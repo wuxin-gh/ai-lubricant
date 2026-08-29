@@ -2,86 +2,131 @@
 
 ## Purpose
 
-定时任务系统允许 GenericAgent 持久化周期性任务到 PostgreSQL，由后台调度器自动轮询到期任务并通过 Agent 执行。
+GenericAgent can persist recurring tasks to PostgreSQL; a background scheduler polls due tasks and runs them through the Agent. The scheduler is not a first-class tool — it is reachable through `capability_call`.
 
 ## Architecture
 
 ```
 ┌─────────────────┐     ┌──────────────────────────────┐     ┌─────────────────┐
-│   Agent Tools   │────▶│       AgentScheduler          │◀────│  AgentTaskRunner │
+│  capability_call │────▶│       AgentScheduler          │◀────│  AgentTaskRunner │
 │ (AI 管理任务)    │     │ (APScheduler + PostgreSQL)    │     │  (生命周期管理)   │
 └─────────────────┘     └──────────────────────────────┘     └─────────────────┘
 ```
 
-- **AgentScheduler** (`agent/scheduler.py`) — 封装 APScheduler，负责 cron 解析、到期检测、任务执行调度；PostgreSQL 表 `agent_scheduled_tasks` 存储任务元数据和执行结果
-- **AgentTaskRunner** (`agent/runner.py`) — 后台 asyncio 循环，轮询到期任务并通过 GenericAgent 执行
-- **Agent Tools** (`agent/tools.py`) — 4 个工具让 AI 可以创建/查看/取消/立即执行定时任务
+- **AgentScheduler** (`agent/scheduler.py`) — wraps APScheduler: cron parsing, due detection, scheduling. PostgreSQL table `agent_scheduled_tasks` stores task metadata and last result.
+- **AgentTaskRunner** (`agent/runner.py`) — background asyncio loop polling due tasks and executing them via GenericAgent.
 
-## Agent Tools
+## capability_call scheduler actions
 
-### scheduler_create
+All scheduler calls go through `capability_call(name="scheduler.<action>", args={...})`.
 
-创建定时任务。自动验证 cron 表达式并计算 `next_run_at`。
+### scheduler.create
 
-参数：
-- `name` (string, 必需) — 任务名称
-- `cron_expression` (string, 必需) — 标准 5 位 cron 表达式
-- `task_prompt` (string, 必需) — 发送给 Agent 的提示词
-- `skill_id` (integer, 可选) — 关联的 skill ID
-- `enabled` (boolean, 可选, 默认 true) — 是否立即启用
+Create a recurring task. Validates the schedule expression and computes `next_run_at`.
 
-### scheduler_list
+Two task kinds via `task_kind`:
 
-列出定时任务。可选 `enabled` 参数过滤。
+- `prompt` (default) — `task_prompt` is fed to the Agent every run. Requires
+  `name`, `cron_expression`, `task_prompt`.
+- `script` — `script_code` is executed directly (Python/PowerShell subprocess,
+  same executor as the `code_run` tool). Requires `name`, `cron_expression`,
+  `script_code`. Optional: `script_type` (`python`|`powershell`, default python),
+  `script_timeout` (seconds), `background`, `on_error`.
 
-### scheduler_cancel
+**A script task you create is NOT authorized to run.** The scheduler enforces a
+hash lock: a script only executes when a human has approved its exact contents
+(via the REST `approve-script` endpoint), which records `approved_hash`. You
+cannot authorize your own script — creating one leaves it blocked until a person
+approves it. This is deliberate.
 
-禁用定时任务（软删除，不删除记录）。
+Common `background` uses: state why the task exists, what "success" means, and
+any constraints, so that if the script later fails the diagnosing Agent has the
+context to judge the failure rather than guessing.
 
-参数：`job_id` (integer, 必需)
+`on_error` (script tasks only):
 
-### scheduler_run_now
+- `none` — record the failure, do nothing else.
+- `diagnose` (default) — on a non-zero exit code, an Agent is invoked to diagnose
+  the root cause; the diagnosis is stored. No script change.
+- `diagnose_fix_retry` — diagnose, and if confident, propose a fixed script via
+  `scheduler.propose_script_fix`; if the task's owner pre-authorized autonomous
+  fixes, the new script takes effect and is re-run once.
 
-立即触发执行定时任务，不等待计划时间。
+### scheduler.list
 
-参数：`job_id` (integer, 必需)
+List tasks. `args`: optional `enabled` boolean filter. `script_code` is omitted
+from the list (use the per-task detail path); each entry carries `task_kind`,
+`has_pending_fix`, `last_exit_code`, `consecutive_failures`.
 
-## AgentScheduler API
+### scheduler.cancel
 
-核心方法（`agent/scheduler.py`）：
+Disable a task (soft delete). `args`: `job_id` (required).
 
-- `add_cron(name, cron_expression, task_prompt, skill_id, enabled)` — 持久化任务，自动计算 next_run_at
-- `list_jobs(enabled)` — 列出任务
-- `cancel(job_id)` — 禁用任务
-- `due_jobs(now, limit)` — 返回到期任务（next_run_at <= now）
-- `mark_result(job_id, result, next_run_at)` — 记录执行结果和下次运行时间
-- `set_next_run(job_id, next_run_at)` — 仅更新下次运行时间
+### scheduler.run_now
 
-## AgentTaskRunner
+Trigger immediate execution of a task. `args`: `job_id` (required).
 
-生命周期管理模块（`agent/runner.py`），负责在 main.py lifespan 中启停 AgentScheduler：
+### scheduler.propose_script_fix
 
-- 启动时检查 `scheduler_enabled` 配置开关
-- 调用 `AgentScheduler.start()` 启动 APScheduler 并从 DB 加载已有任务
-- 关闭时调用 `AgentScheduler.shutdown()` 停止 APScheduler
+Called from within an `on_error` diagnosis to submit a corrected script for a
+failing script task. `args`: `job_id`, `script_code` (the complete fixed script),
+`reason`.
+
+- If the task was created with autonomous fixes enabled, the new script is
+  applied and re-authorized immediately (and the failing run is retried once).
+- Otherwise the fix is parked as `pending_script_code`, the task is disabled, and
+  a human must approve it via `approve-script`.
+
+You cannot bypass this: there is no scheduler action that writes `approved_hash`.
+Authorization is always a human decision, made either at task creation or via
+`approve-script`.
 
 ## Create a task
 
-1. 给任务一个清晰的 `name`
-2. `task_prompt` 要自包含，包含输入、预期输出和限制
-3. `cron_expression` 使用标准 5 位格式（分 时 日 月 周）
-4. `next_run_at` 由系统自动计算，无需手动设置
-5. 设 `enabled=false` 创建草稿任务
+1. Give the task a clear `name`.
+2. `task_prompt` must be self-contained: include inputs, expected output and constraints.
+3. `cron_expression` uses the standard 5-field format (min hour day month weekday).
+4. `next_run_at` is computed automatically — do not set it manually.
+5. Set `enabled=false` to create a draft task.
+
+## Which model a run uses
+
+A `prompt` task resolves its model in three layers, each field falling back
+independently — so supplying only a model reuses the layer above's key:
+
+1. the task's own `api_key_id` / `model`,
+2. the Agent's scheduled-task binding (`scheduled_api_key_id` / `scheduled_model`),
+3. the Agent's main binding.
+
+Unattended runs usually want a cheaper or steadier model than interactive chat,
+which is why this is separate from the subagent binding — that one means "a
+parallel child task the main Agent spawned", a different thing entirely.
+
+## No human is present
+
+Every scheduled run carries a scene block saying so. It changes what "done"
+means:
+
+- `ask_user` reaches nobody. Do not stop and wait for a decision — record the
+  evidence and your recommendation in the result so whoever reads the report can
+  act on it.
+- Tools that need confirmation (`code_run` and friends) come back denied. Report
+  the blocker; never rewrite a command to slip past the gate.
+- Nothing keeps your context after the run. Durable output goes to a file or
+  wherever the task specifies, not just into the reply text.
 
 ## Run due work
 
-调度器自动处理：
+The scheduler handles this automatically (APScheduler-driven):
 
-1. `AgentTaskRunner.loop()` 每 30 秒调用 `due_jobs()`
-2. 对每个到期任务，创建 GenericAgent 执行 `task_prompt`
-3. 执行结果通过 `mark_result()` 记录
-4. 自动计算并写入下次运行时间
-5. 连续失败的任务可通过 `scheduler_cancel()` 禁用
+1. On each due fire, `_execute_job(job_id)` reads the task row.
+2. `prompt` tasks run `task_prompt` through a GenericAgent; `script` tasks run
+   `script_code` in a subprocess (after the hash-lock check).
+3. On a script's non-zero exit, `on_error` decides whether an Agent is invoked to
+   diagnose / fix / retry.
+4. The result, exit code, failure counter and next run time are written back.
+5. A task that fails repeatedly can be disabled via
+   `capability_call(name="scheduler.cancel", args={"job_id": ...})`.
 
 ## Result format
 
@@ -93,7 +138,7 @@ next_action: what should happen before the next run
 
 ## Configuration
 
-在主配置的 `agent` 字段中设置：
+In the main config's `agent` field:
 
 ```json
 {
@@ -103,12 +148,17 @@ next_action: what should happen before the next run
 }
 ```
 
-`scheduler_enabled` 默认为 `false`，需要手动启用。
+`scheduler_enabled` defaults to `false` and must be enabled manually.
 
 ## Limitations
 
-- 无重试策略：任务失败后不会自动重试，直接记录错误结果
-- 无 jitter：cron 时间精确到秒，没有随机偏移
-- 定时任务默认 max_turns=40
-- 结果截断为 2000 字符存入 last_result
-- 当数据库连接池不可用时，写入返回安全哨兵值，读取返回空列表
+- Script auto-fix (`diagnose_fix_retry`) retries **once** per run, and only when
+  the task owner pre-authorized autonomous fixes; otherwise the fix waits for a
+  human. Prompt tasks are never retried.
+- No jitter: cron times are second-precise with no random offset.
+- Scheduled tasks default to `max_turns=40` (heal diagnosis uses `max_turns=20`).
+- Results are truncated to 2000 characters before being stored in `last_result`;
+  `last_stderr` keeps up to 4000 characters of the last failing run.
+- Script tasks require human authorization (`approve-script`) before they run —
+  the Agent cannot authorize its own scripts.
+- When the DB pool is unavailable, writes return a safe sentinel and reads return an empty list.

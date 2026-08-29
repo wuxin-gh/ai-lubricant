@@ -2,7 +2,6 @@ import { BreadcrumbTaskProvider, useBreadcrumbTask } from "@/components/console/
 import { Fragment, useState } from "react"
 import { Outlet, useLocation } from "react-router-dom"
 import UserSidebar from "@/components/console/nav/user-sidebar"
-import { SettingsDialog } from "@/components/console/settings/settings-dialog"
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -23,7 +22,6 @@ import { RefreshCw } from "lucide-react"
 import { DataProvider } from "@/components/console/data-provider"
 import { ModeToggle } from "@/components/mode-toggle"
 import { useTranslation } from "react-i18next"
-import { SettingsDialogContext } from "./settings-dialog-context"
 
 function UserConsoleContent() {
   const { t } = useTranslation()
@@ -54,12 +52,6 @@ function UserConsoleContent() {
     "/console/ide": [
       { label: t("consoleShell.breadcrumbs.ide"), href: "/console/ide" },
     ],
-    "/console/resources": [
-      { label: "资源中心", href: "/console/mcp?tab=tools" },
-    ],
-    "/console/mcp": [
-      { label: "资源中心", href: "/console/mcp" },
-    ],
   }
 
   const normalizedPath =
@@ -75,12 +67,10 @@ function UserConsoleContent() {
         ? [{ label: t("consoleShell.breadcrumbs.task"), href: "/console/tasks" }, { label: taskName ?? t("consoleShell.breadcrumbs.unknownTask") }]
         : [{ label: t("consoleShell.breadcrumbs.console") }])
 
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [communityOpen, setCommunityOpen] = useState(false)
 
   return (
     <DataProvider>
-      <SettingsDialogContext.Provider value={{ open: settingsOpen, setOpen: setSettingsOpen }}>
         <SidebarProvider>
           <UserSidebar />
         <SidebarInset className="h-[calc(100vh-var(--spacing)*4)] min-w-0 overflow-hidden">
@@ -135,6 +125,8 @@ function UserConsoleContent() {
               </Breadcrumb>
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-2 px-4">
+              {/* Agent 配置入口：侧边栏只留活跃 Agent 的对话入口，配置统一从这里进。
+                  正在某个 Agent 对话时带上 agentId，直接定位到它的配置。 */}
               <Button
                 variant="ghost"
                 size="sm"
@@ -154,9 +146,7 @@ function UserConsoleContent() {
           </div>
         </SidebarInset>
         <CommunityDialog open={communityOpen} onOpenChange={setCommunityOpen} />
-        <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
       </SidebarProvider>
-      </SettingsDialogContext.Provider>
     </DataProvider>
   )
 }

@@ -134,8 +134,10 @@ def compress_history(
             if isinstance(content, str) and len(content) > max_len * 2:
                 msg["content"] = _truncate_tag_content(content, max_len * 2)
 
-        elif role == "user":
-            # Truncate tool_results content
+        elif role in ("user", "tool"):
+            # role=tool 是工具结果的标准载体（本项目 agent_loop 就是这么发的），
+            # 早期这里只压 assistant/user，导致最大的一类消息完全不参与压缩，
+            # 长任务下 role=tool 无上限堆积。
             content = msg.get("content", "")
             if isinstance(content, str) and len(content) > max_len:
                 msg["content"] = _truncate_tag_content(content, max_len)
@@ -253,4 +255,155 @@ def trim_messages(
         cap,
     )
 
+    return messages
+
+
+def serialize_tool_result(value: Any) -> str:
+    """Serialize one tool result deterministically for an OpenAI tool message.
+
+    Plain strings pass through unquoted; everything else becomes stable JSON so
+    the same result never produces two different payloads across turns. This is
+    the canonical serializer shared by the live loop (agent_loop) and the
+    history-rebuild path below so a replayed turn and a live turn serialize
+    identically.
+    """
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def attach_tool_result(
+    tool_calls: list[dict],
+    tool_results: list[Any],
+    *,
+    call_id: Any,
+    index: Any,
+    result: Any,
+) -> None:
+    """Match a tool_result event to its tool_call and mark it done.
+
+    ``agent_loop`` emits ``index`` as *this turn's* nth tool_call, resetting to 0
+    each turn, while ``tool_calls`` accumulates across turns — so indexing into
+    it by ``index`` mis-pairs a later turn's result onto an earlier turn's call
+    (re-marking it done) and leaves the actually-running call stuck on
+    ``running``. That stuck status is what surfaces as a permanently-spinning
+    tool card in history replay.
+
+    Match by ``call_id`` (the ``tool_call_id`` ``agent_loop`` guarantees is
+    identical on the ``tool_call`` and ``tool_result`` events) instead, falling
+    back to the last still-running call when an id is missing. ``tool_results``
+    is kept parallel to ``tool_calls`` by position because history replay pairs
+    them by index.
+    """
+    call_idx = -1
+    call: dict | None = None
+    if call_id is not None:
+        for i, c in enumerate(tool_calls):
+            if c.get("id") == call_id:
+                call_idx, call = i, c
+                break
+    if call is None and isinstance(index, int):
+        # id missing: prefer a still-running call at the same per-turn index,
+        # else any still-running call. Never re-mark an already-done call — a
+        # per-turn index collides across turns, and reusing a done call leaves
+        # the real running call stuck (the permanent-spinner bug).
+        running = [(i, c) for i, c in enumerate(tool_calls) if c.get("status") == "running"]
+        if running:
+            same_idx = [(i, c) for i, c in running if i == index]
+            call_idx, call = same_idx[0] if same_idx else running[-1]
+    if call is None:
+        # No matching call at all (id absent and nothing running, or a stray
+        # result after a reset): keep the result for display without a paired
+        # call, appended in order — never overwrite a done call's result.
+        tool_results.append(result)
+        return
+    while len(tool_results) <= call_idx:
+        tool_results.append(None)
+    tool_results[call_idx] = result
+    call["status"] = "done"
+
+
+def rebuild_history_messages(
+    history: list[dict],
+    *,
+    skip_msg_id: Any = None,
+    system_prompt: str = "",
+) -> list[dict]:
+    """Rebuild stored conversation rows into an OpenAI-shaped LLM message list.
+
+    Stored assistant tool_calls carry the display shape ``{id, name, args, status}``
+    plus a sibling ``tool_results`` list indexed in parallel. The live loop
+    (agent_loop) emits wire shape ``{id, type, function:{name, arguments}}`` with
+    one paired ``role=tool`` message per executed call — this function does the
+    same for replayed history so resumed conversations stay valid for upstreams
+    that enforce tool-call correlation (Anthropic, Responses, strict OpenAI).
+
+    Rules:
+    - Only calls that completed (``status == "done"`` or absent) **and** have a
+      matching result are replayed. An orphaned ``tool_call`` without a
+      ``role=tool`` reply is dropped — some upstreams 400 on it.
+    - ``status == "running"`` entries (mid-batch persists left after a crash or
+      approval hang) are dropped for the same reason: they never finished.
+    - The legacy non-standard ``tool_results`` sibling field is consumed here to
+      build the paired ``role=tool`` messages and is never sent upstream.
+    - An assistant entry that ends up with empty content and no replayed
+      tool_calls is dropped entirely so we don't send a blank turn upstream.
+    """
+    messages: list[dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    for msg in history:
+        if skip_msg_id is not None and msg.get("id") == skip_msg_id:
+            continue
+        role = msg.get("role") or "user"
+        content = msg.get("content", "") or ""
+        entry: dict[str, Any] = {"role": role, "content": content}
+        messages.append(entry)
+        if role != "assistant":
+            continue
+        calls = msg.get("tool_calls") or []
+        results = msg.get("tool_results") or []
+        wire_calls: list[dict] = []
+        tool_messages: list[dict] = []
+        for idx, call in enumerate(calls):
+            if not isinstance(call, dict):
+                continue
+            # Skip calls that never finished or have no result to pair with.
+            if call.get("status") not in (None, "done"):
+                continue
+            data = results[idx] if idx < len(results) else None
+            if data is None:
+                continue
+            func = call.get("function") if isinstance(call.get("function"), dict) else {}
+            call_id = str(call.get("id") or func.get("id") or f"hist-{msg.get('id')}-{idx}")
+            name = call.get("name") or func.get("name") or ""
+            args = call.get("args")
+            if args is None:
+                args = func.get("arguments")
+            if isinstance(args, str):
+                arguments = args or "{}"
+            else:
+                arguments = json.dumps(args if args is not None else {}, ensure_ascii=False)
+            wire_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": str(name), "arguments": arguments},
+            })
+            tool_messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": str(name),
+                "content": serialize_tool_result(data),
+            })
+        if wire_calls:
+            entry["tool_calls"] = wire_calls
+            messages.extend(tool_messages)
+        # Drop a now-empty assistant turn (no content, no replayed tool_calls).
+        if not entry.get("content") and not entry.get("tool_calls"):
+            messages.pop()
     return messages

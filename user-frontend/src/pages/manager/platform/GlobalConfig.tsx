@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
-import { ArrowDown, ArrowUp, CircleHelp, Plus, Save, Trash2 } from "lucide-react"
+import { CircleHelp, Plus, Save, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { AdminPage } from "@/components/manager/platform-page"
@@ -25,19 +25,30 @@ import {
   updateModelTabConfig,
   updateNodeGlobalConfig,
   updateRunModeConfig,
+  warmupTokenizerVocab,
+  checkTokenizerVocabNow,
   type ChannelTabConfig,
   type ModelTabConfig,
   type NodeGlobalConfig,
   type OutputInterceptionRulesConfig,
   type RunModeConfig,
+  type TokenizerVocabItem,
 } from "@/@admin-port/api/globalConfig"
-import type { ModelMetadataEntry, TokenizerRule } from "@/@admin-port/api/modelMetadata"
-import type { HeaderTemplate, TestTypeDef } from "@/@admin-port/types/admin"
+import {
+  cleanupLogsNow,
+  getMainConfig,
+  updateDataRetentionConfig,
+  updateLogRetentionConfig,
+} from "@/@admin-port/api/dashboard"
+import type { ModelMetadataEntry } from "@/@admin-port/api/modelMetadata"
+import type { HeaderTemplate, ModelRuleTemplate, ProviderLimitFreezeRule, TestTypeDef } from "@/@admin-port/types/admin"
+import { ModelIdRewriteEditor } from "./ModelIdRewriteEditor"
 import {
   DEFAULT_TEST_TYPES,
   HeaderTemplatesEditor,
   RuntimeSettings,
   TestTypesEditor,
+  getByPath,
   setByPath,
   toHeaderTemplateRow,
   toRow,
@@ -46,18 +57,22 @@ import {
   type HeaderTemplateRow,
   type TestTypeRow,
 } from "./ConfigSettingsModal"
+import { FreezePolicyEditor, safeBoolean } from "./FreezePolicyEditor"
 
 // GitHub 相关配置已整体迁到「资源中心 → 配置」：市场仓库、节点程序版本、渠道目录
 // 同步共用同一个市场仓库，配置只留一份，不再在全局配置里单开 GitHub Tab。
-type TabKey = "run-mode" | "node-global" | "channels" | "output-interception" | "test-types" | "header-templates" | "models"
+type TabKey = "run-mode" | "node-global" | "channels" | "retention" | "default-freeze" | "output-interception" | "test-types" | "header-templates" | "model-rule-templates" | "models"
 
 const TAB_LABELS: Record<TabKey, string> = {
   "run-mode": "运行模式",
   "node-global": "节点网络",
   channels: "渠道运行",
+  retention: "日志保留",
+  "default-freeze": "默认冻结策略模版",
   "output-interception": "异常输出拦截",
   "test-types": "测试模板",
-  "header-templates": "Header 模板",
+  "header-templates": "Headers 配置",
+  "model-rule-templates": "模型规则模版",
   models: "模型配置",
 }
 
@@ -140,7 +155,7 @@ function TabFrame({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <p className="mb-4 text-xs leading-5 text-muted-foreground">{description}</p>
+        {description ? <p className="mb-4 text-xs leading-5 text-muted-foreground">{description}</p> : null}
         {error ? <Alert variant="destructive" className="mb-4"><AlertDescription>{error}</AlertDescription></Alert> : null}
         {loading ? (
           <div className="flex min-h-72 items-center justify-center"><Spinner className="size-6" /></div>
@@ -187,6 +202,7 @@ function useConfig<T>(active: boolean, loader: () => Promise<T>) {
 const loadRunMode = () => getRunModeConfig()
 const loadNodeGlobal = () => getNodeGlobalConfig()
 const loadModels = () => getModelTabConfig()
+const loadMainConfig = () => getMainConfig().then((data) => data as unknown as Record<string, unknown>)
 
 function RunModeTab({ active }: { active: boolean }) {
   const state = useConfig<RunModeConfig>(active, loadRunMode)
@@ -250,6 +266,7 @@ function channelRuntime(config: ChannelTabConfig): Record<string, unknown> {
   return {
     model_refresh: config.scheduled.model_refresh,
     message_delete: config.scheduled.message_delete,
+    scheduled_test: config.scheduled_test,
     retry: config.retry,
     stream: config.stream,
     rate_limit: config.rate_limit,
@@ -399,6 +416,7 @@ function ChannelsTab({ active }: { active: boolean }) {
     return {
       ...current,
       scheduled: { model_refresh: next.model_refresh as ChannelTabConfig["scheduled"]["model_refresh"], message_delete: next.message_delete as ChannelTabConfig["scheduled"]["message_delete"] },
+      scheduled_test: next.scheduled_test as ChannelTabConfig["scheduled_test"],
       retry: next.retry as ChannelTabConfig["retry"],
       stream: next.stream as ChannelTabConfig["stream"],
       rate_limit: next.rate_limit as ChannelTabConfig["rate_limit"],
@@ -410,7 +428,7 @@ function ChannelsTab({ active }: { active: boolean }) {
     setSaving(true)
     setError(null)
     try {
-      await updateChannelTabConfig({ scheduled: config.scheduled, retry: config.retry, stream: config.stream, rate_limit: config.rate_limit })
+      await updateChannelTabConfig({ scheduled: config.scheduled, scheduled_test: config.scheduled_test, retry: config.retry, stream: config.stream, rate_limit: config.rate_limit })
       toast.success("渠道运行配置已保存")
       await load()
     } catch (error) {
@@ -425,7 +443,106 @@ function ChannelsTab({ active }: { active: boolean }) {
       {config ? <div className="flex flex-col gap-5">
         <Alert><AlertDescription>这些参数直接影响请求调度。测试请求模板、Header 模板和异常输出规则已分别拆到右侧独立页面。</AlertDescription></Alert>
         <SectionHeading title="运行参数" description="定时任务、失败重试、账号冷却和流式响应质量判定。" help="调整前请确认重试次数和冷却范围，避免放大上游请求或过早冻结账号。" />
-        <RuntimeSettings sections={["scheduled", "retry", "stream"] as ConfigSection[]} config={channelRuntime(config)} onChange={updateRuntime} />
+        <RuntimeSettings sections={["scheduled", "scheduledTest", "retry", "stream"] as ConfigSection[]} config={channelRuntime(config)} onChange={updateRuntime} />
+      </div> : null}
+    </TabFrame>
+  )
+}
+
+function RetentionTab({ active }: { active: boolean }) {
+  const state = useConfig<Record<string, unknown>>(active, loadMainConfig)
+  const [cleaning, setCleaning] = useState(false)
+
+  const num = (path: string, fallback: number): number => {
+    const value = getByPath(state.value ?? {}, path)
+    if (typeof value === "number") return value
+    return value != null && value !== "" ? Number(value) : fallback
+  }
+  const maxEntries = num("log_retention.max_entries", 200)
+
+  const update = (path: string, value: unknown) =>
+    state.setValue((current) => (current ? setByPath(current, path, value) : current))
+
+  const save = async () => {
+    if (!state.value) return
+    state.setSaving(true)
+    state.setError(null)
+    try {
+      await updateLogRetentionConfig(maxEntries)
+      await updateDataRetentionConfig(num("data_retention.log_days", 30), num("data_retention.cleanup_hour", 2))
+      toast.success("日志保留配置已保存")
+      await state.load()
+    } catch (error) {
+      state.setError(errorMessage(error, "保存日志保留配置失败"))
+    } finally {
+      state.setSaving(false)
+    }
+  }
+
+  // 手动清理按当前「已保存」的配置执行，不含未保存的输入框改动——服务端读的是 config.json。
+  const cleanup = async () => {
+    const limitNote = maxEntries > 0 ? `，并把请求日志删到最新 ${maxEntries} 条以内` : ""
+    if (!window.confirm(`将按已保存的配置立即清理请求日志：删除 ${num("data_retention.log_days", 30)} 天前的记录${limitNote}，并按同样天数删除 ClickHouse 里对应的请求/响应体。删除不可恢复，确定继续？`)) return
+    setCleaning(true)
+    try {
+      const result = await cleanupLogsNow()
+      if (result.started) toast.success("清理任务已在后台启动，完成结果见通知中心")
+      else toast.warning(result.detail || "已有清理任务在执行中")
+    } catch (error) {
+      toast.error(errorMessage(error, "触发日志清理失败"))
+    } finally {
+      setCleaning(false)
+    }
+  }
+
+  return (
+    <TabFrame description="配置请求日志的保留天数、条数上限与每日清理时刻，并可立即触发一次清理。" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
+      {state.value ? <div className="flex flex-col gap-5">
+        <Alert variant="destructive">
+          <AlertDescription>
+            「日志保留条数上限」不只是展示条数，它同时是数据库清理阈值：每次清理（含每日定时）都会把 request_logs 删到只剩最新这么多条，超出的历史记录不可恢复。填 0 = 关闭按条数清理，只按天数保留。
+          </AlertDescription>
+        </Alert>
+        <RuntimeSettings sections={["retention"] as ConfigSection[]} config={state.value} onChange={update} />
+        <section className="rounded-lg border bg-card p-5">
+          <SectionHeading title="立即清理" description="按上方已保存的配置执行一次清理：删除 Postgres 里的日志行，并按同一保留天数删除 ClickHouse 里的请求/响应体。服务端后台异步执行，结果写入通知中心。" help="Postgres 分批 DELETE 可能持续数十秒；ClickHouse 整月过期的分区直接 DROP 立即回收磁盘，只有跨边界的当月走 mutation。重复点击会复用同一个在途任务。" />
+          <Button variant="destructive" disabled={cleaning} onClick={() => void cleanup()}>
+            {cleaning ? <Spinner className="mr-2 size-4" /> : <Trash2 className="mr-2 size-4" />}
+            立即清理请求日志
+          </Button>
+        </section>
+      </div> : null}
+    </TabFrame>
+  )
+}
+
+function DefaultFreezePolicyTab({ active }: { active: boolean }) {
+  const state = useConfig<ChannelTabConfig>(active, getChannelTabConfig)
+  const fp = state.value?.default_freeze_policy ?? { enabled: true, rules: [] as ProviderLimitFreezeRule[] }
+  const rules = Array.isArray(fp.rules) ? fp.rules.map((r) => ({ ...r })) : []
+  const setPolicy = (next: { enabled: boolean; rules: ProviderLimitFreezeRule[] }) =>
+    state.setValue((current) => current ? { ...current, default_freeze_policy: next } : current)
+
+  const save = async () => {
+    if (!state.value) return
+    state.setSaving(true)
+    state.setError(null)
+    try {
+      await updateChannelTabConfig({ default_freeze_policy: { enabled: fp.enabled !== false, rules } })
+      toast.success("新增渠道默认冻结策略已保存")
+      await state.load()
+    } catch (error) {
+      state.setError(errorMessage(error, "保存默认冻结策略失败"))
+    } finally {
+      state.setSaving(false)
+    }
+  }
+
+  return (
+    <TabFrame description="配置新创建渠道的初始冻结策略快照。新建渠道时会把这里配置的规则作为该渠道的冻结策略落库；之后修改这里不影响任何已建渠道。" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
+      {state.value ? <div className="flex flex-col gap-4">
+        <Alert><AlertDescription>这是「新增渠道」的默认冻结策略。保存后仅对后续新建的渠道生效：创建渠道时快照此配置写入该渠道，已建渠道的冻结策略保持不变。要改已有渠道，请到渠道弹窗的「冻结策略」Tab 单独调整。</AlertDescription></Alert>
+        <FreezePolicyEditor value={{ enabled: safeBoolean(fp.enabled), rules }} onChange={setPolicy} />
       </div> : null}
     </TabFrame>
   )
@@ -490,26 +607,136 @@ function HeaderTemplatesTab({ active }: { active: boolean }) {
 
   const save = async () => {
     let templates: HeaderTemplate[]
-    try { templates = serializeHeaderRows(rows) } catch (error) { state.setError(errorMessage(error, "Header 模板校验失败")); return }
+    try { templates = serializeHeaderRows(rows) } catch (error) { state.setError(errorMessage(error, "Headers 配置校验失败")); return }
     state.setSaving(true)
     state.setError(null)
     try {
       await updateChannelTabConfig({ header_templates: templates })
-      toast.success("Header 模板已保存并同步到运行时")
+      toast.success("Headers 配置已保存并同步到运行时")
       await state.load()
     } catch (error) {
-      state.setError(errorMessage(error, "保存 Header 模板失败"))
+      state.setError(errorMessage(error, "保存 Headers 配置失败"))
     } finally {
       state.setSaving(false)
     }
   }
 
   return (
-    <TabFrame description="集中维护渠道协议可引用的出站 Header 模板和请求级变量。" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
+    <TabFrame description="" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
       {state.value ? <div className="flex h-[calc(94vh-180px)] min-h-[520px] flex-col gap-4">
-        <Alert><AlertDescription>渠道协议保存的是模板 ID。修改模板 ID 后，需要在受影响的渠道协议中重新选择模板。</AlertDescription></Alert>
         <div className="min-h-0 flex-1"><HeaderTemplatesEditor rows={rows} selectedIdx={selected} onSelect={setSelected} onUpdate={update} onAdd={add} onRemove={remove} /></div>
       </div> : null}
+    </TabFrame>
+  )
+}
+
+/**
+ * 全局模型规则模版：渠道的「过滤及改写规则」可以插入一条引用条目指向这里的模版。
+ * 引用是活引用——改这里的模版，所有引用它的渠道下次同步立即生效。
+ * 模版内只能放内联规则（allowTemplateRefs=false），不允许模版再嵌模版。
+ */
+function ModelRuleTemplatesTab({ active }: { active: boolean }) {
+  const state = useConfig<ChannelTabConfig>(active, getChannelTabConfig)
+  const [rows, setRows] = useState<ModelRuleTemplate[]>([])
+  const [selected, setSelected] = useState(0)
+
+  useEffect(() => {
+    if (!state.value) return
+    setRows(state.value.model_rule_templates.map((row) => ({ ...row, rules: [...row.rules] })))
+    setSelected(0)
+  }, [state.value])
+
+  const update = (index: number, patch: Partial<ModelRuleTemplate>) =>
+    setRows((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, ...patch } : row))
+  const add = () => {
+    setRows((current) => [...current, { id: `tpl-${current.length + 1}`, name: "", rules: [] }])
+    setSelected(rows.length)
+  }
+  const remove = (index: number) => {
+    setRows((current) => current.filter((_, rowIndex) => rowIndex !== index))
+    setSelected((value) => Math.max(0, Math.min(value, rows.length - 2)))
+  }
+
+  const save = async () => {
+    const ids = new Set<string>()
+    for (const row of rows) {
+      if (!row.id.trim() || !row.name.trim()) { state.setError("模版的 ID 和名称不能为空"); return }
+      if (ids.has(row.id.trim())) { state.setError(`模版 ID 重复：${row.id.trim()}`); return }
+      ids.add(row.id.trim())
+    }
+    state.setSaving(true)
+    state.setError(null)
+    try {
+      await updateChannelTabConfig({ model_rule_templates: rows })
+      toast.success("模型规则模版已保存并同步到运行时")
+      await state.load()
+    } catch (error) {
+      state.setError(errorMessage(error, "保存模型规则模版失败"))
+    } finally {
+      state.setSaving(false)
+    }
+  }
+
+  const current = rows[selected]
+
+  return (
+    <TabFrame
+      description="模版供渠道的「过滤及改写规则」引用。改模版会立即影响所有引用它的渠道，规则本身只作用于新获取到的模型。"
+      loading={state.loading}
+      saving={state.saving}
+      error={state.error}
+      onReload={state.load}
+      onSave={() => void save()}
+    >
+      {state.value ? (
+        <div className="grid min-h-[520px] grid-cols-[230px_minmax(0,1fr)] gap-4">
+          <aside className="flex min-h-0 flex-col rounded-lg border bg-muted/20 p-2">
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {rows.map((row, index) => (
+                <button
+                  key={`${row.id}-${index}`}
+                  type="button"
+                  onClick={() => setSelected(index)}
+                  className={`mb-1 flex w-full flex-col rounded-md px-3 py-2 text-left transition-colors ${index === selected ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+                >
+                  <span className="truncate text-sm font-medium">{row.name || "未命名模版"}</span>
+                  <span className={`truncate text-xs ${index === selected ? "text-primary-foreground/70" : "text-muted-foreground"}`}>
+                    {row.rules.length} 条规则
+                  </span>
+                </button>
+              ))}
+              {rows.length === 0 && <p className="p-3 text-center text-xs text-muted-foreground">还没有模型规则模版</p>}
+            </div>
+            <div className="mt-2 border-t pt-2">
+              <Button type="button" size="sm" variant="outline" className="w-full" onClick={add}>新增模版</Button>
+            </div>
+          </aside>
+          <div className="min-h-0 overflow-y-auto rounded-lg border p-4">
+            {current ? (
+              <div className="flex flex-col gap-5">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="模版 ID" hint="渠道保存的是这个 ID；改 ID 会让已有引用失效。">
+                    <Input value={current.id} placeholder="例如 tpl-common" onChange={(event) => update(selected, { id: event.target.value })} />
+                  </Field>
+                  <Field label="模版名称" hint="渠道引用下拉里展示的名称。">
+                    <Input value={current.name} placeholder="例如 通用改名" onChange={(event) => update(selected, { name: event.target.value })} />
+                  </Field>
+                </div>
+                <ModelIdRewriteEditor
+                  value={current.rules}
+                  onChange={(next) => update(selected, { rules: next as ModelRuleTemplate["rules"] })}
+                  allowTemplateRefs={false}
+                />
+                <div className="flex justify-end border-t pt-4">
+                  <Button type="button" variant="destructive" size="sm" onClick={() => remove(selected)}>删除此模版</Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">从左侧选择一个模版，或新建模版。</div>
+            )}
+          </div>
+        </div>
+      ) : null}
     </TabFrame>
   )
 }
@@ -559,27 +786,56 @@ function ModelsTab({ active }: { active: boolean }) {
   const state = useConfig<ModelTabConfig>(active, loadModels)
   const config = state.value
   const patchThinking = (patch: Partial<ModelTabConfig["thinking"]>) => state.setValue((current) => current ? { ...current, thinking: { ...current.thinking, ...patch } } : current)
-  const patchRule = (index: number, patch: Partial<TokenizerRule>) => state.setValue((current) => current ? { ...current, tokenizer_rules: current.tokenizer_rules.map((rule, ruleIndex) => ruleIndex === index ? { ...rule, ...patch } : rule) } : current)
-  const moveRule = (index: number, direction: -1 | 1) => state.setValue((current) => {
-    if (!current) return current
-    const target = index + direction
-    if (target < 0 || target >= current.tokenizer_rules.length) return current
-    const rules = [...current.tokenizer_rules]
-    ;[rules[index], rules[target]] = [rules[target], rules[index]]
-    return { ...current, tokenizer_rules: rules }
-  })
   const patchDefault = (patch: Partial<ModelMetadataEntry>) => state.setValue((current) => current ? { ...current, default_metadata: { ...(current.default_metadata || {}), ...patch } } : current)
+  const patchVocab = (patch: Partial<NonNullable<ModelTabConfig["tokenizer_vocab"]>>) => state.setValue((current) => current && current.tokenizer_vocab ? { ...current, tokenizer_vocab: { ...current.tokenizer_vocab, ...patch } } : current)
+
+  const [warmingRepo, setWarmingRepo] = useState<string | null>(null)
+  const [checkingVocab, setCheckingVocab] = useState(false)
+
+  // 词表下载在服务端进行（可达数十 MB）。估算函数在请求热路径上，绝不能在那里联网，
+  // 所以由管理员按需手动更新；未就绪的规则运行时自动降级。
+  const updateVocab = async (repo: string) => {
+    setWarmingRepo(repo)
+    try {
+      const result = await warmupTokenizerVocab(repo, config?.tokenizer_vocab?.mirror)
+      if (result.warning) toast.warning(result.warning)
+      else toast.success(`词表已更新：${repo}（${(result.bytes / 1024 / 1024).toFixed(1)}MB）`)
+      await state.load()
+    } catch (error) {
+      toast.error(errorMessage(error, `更新词表失败：${repo}`))
+    } finally {
+      setWarmingRepo(null)
+    }
+  }
+
+  const checkVocab = async () => {
+    setCheckingVocab(true)
+    try {
+      await checkTokenizerVocabNow()
+      toast.success("已检查词表版本")
+      await state.load()
+    } catch (error) {
+      toast.error(errorMessage(error, "检查词表版本失败"))
+    } finally {
+      setCheckingVocab(false)
+    }
+  }
 
   const save = async () => {
     if (!config) return
-    for (const [index, rule] of config.tokenizer_rules.entries()) {
-      if (!rule.pattern.trim()) { state.setError(`第 ${index + 1} 条 Token 规则缺少匹配表达式`); return }
-      try { new RegExp(rule.pattern) } catch { state.setError(`第 ${index + 1} 条 Token 规则不是有效正则表达式`); return }
-    }
     state.setSaving(true)
     state.setError(null)
     try {
-      await updateModelTabConfig(config)
+      await updateModelTabConfig({
+        context_detection_enabled: config.context_detection_enabled,
+        thinking: config.thinking,
+        default_metadata: config.default_metadata,
+        ...(config.tokenizer_vocab ? { tokenizer_vocab: {
+          enabled: config.tokenizer_vocab.enabled,
+          interval_hours: config.tokenizer_vocab.interval_hours,
+          mirror: config.tokenizer_vocab.mirror,
+        } } : {}),
+      })
       toast.success("模型配置已保存")
       await state.load()
     } catch (error) {
@@ -589,8 +845,19 @@ function ModelsTab({ active }: { active: boolean }) {
     }
   }
 
+  const vocabStatusLabel = (item: TokenizerVocabItem): { text: string; cls: string } => {
+    switch (item.status) {
+      case "current": return { text: "已就绪", cls: "text-emerald-600" }
+      case "update_available": return { text: "有新版本", cls: "text-amber-600" }
+      case "missing": return { text: "未就绪（降级中）", cls: "text-destructive" }
+      case "check_failed": return { text: "检查失败", cls: "text-muted-foreground" }
+      case "unknown": return { text: "已就绪（版本未知）", cls: "text-muted-foreground" }
+      default: return { text: item.status, cls: "text-muted-foreground" }
+    }
+  }
+
   return (
-    <TabFrame description="管理全局思考体系、推理厂商、Token 估算规则与默认模型元数据。" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
+    <TabFrame description="管理全局思考体系、上下文检测开关、Token 词表版本与默认模型元数据。Token 统计策略由系统按模型自动选择，无需用户配置。" loading={state.loading} saving={state.saving} error={state.error} onReload={state.load} onSave={() => void save()}>
       {config ? <div className="flex flex-col gap-5">
         <section className="rounded-lg border bg-card p-5">
           <h3 className="font-semibold">推理与思考</h3>
@@ -599,12 +866,36 @@ function ModelsTab({ active }: { active: boolean }) {
             <div className="flex items-start justify-between rounded-lg border p-4"><div><div className="font-medium">启用全局思考体系</div><p className="mt-1 text-xs text-muted-foreground">按模型能力处理 thinking 与 reasoning 参数。</p></div><Switch checked={config.thinking.thinking_global_enabled} onCheckedChange={(value) => patchThinking({ thinking_global_enabled: value })} /></div>
             <div className="rounded-lg border p-4"><div className="font-medium">模拟客户端默认值</div><div className="mt-3 grid gap-3 sm:grid-cols-2"><Field label="默认推理强度"><NativeSelect value={config.thinking.simulated_client_defaults?.reasoning_effort || ""} onChange={(event) => patchThinking({ simulated_client_defaults: { ...config.thinking.simulated_client_defaults, reasoning_effort: event.target.value, auto_search: config.thinking.simulated_client_defaults?.auto_search === true } })}><NativeSelectOption value="">不设置</NativeSelectOption><NativeSelectOption value="low">低</NativeSelectOption><NativeSelectOption value="medium">中</NativeSelectOption><NativeSelectOption value="high">高</NativeSelectOption><NativeSelectOption value="xhigh">极高</NativeSelectOption></NativeSelect></Field><label className="flex cursor-pointer items-center gap-2 self-end rounded-md border px-3 py-2 text-sm"><Checkbox checked={config.thinking.simulated_client_defaults?.auto_search === true} onCheckedChange={(value) => patchThinking({ simulated_client_defaults: { ...config.thinking.simulated_client_defaults, reasoning_effort: config.thinking.simulated_client_defaults?.reasoning_effort || "", auto_search: value === true } })} />默认开启搜索</label></div></div>
           </div>
-          <div className="mt-4 rounded-lg border p-4"><div className="font-medium">推理模型厂商</div><p className="mt-1 text-xs text-muted-foreground">选择需要启用推理能力识别的模型厂商。</p><div className="mt-3 flex flex-wrap gap-2">{config.owned_by_options.map((ownedBy) => { const checked = config.thinking.reasoning_owned_by.includes(ownedBy); return <label key={ownedBy} className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs ${checked ? "border-primary bg-primary/10 text-primary" : ""}`}><Checkbox checked={checked} onCheckedChange={() => patchThinking({ reasoning_owned_by: checked ? config.thinking.reasoning_owned_by.filter((item) => item !== ownedBy) : [...config.thinking.reasoning_owned_by, ownedBy] })} />{ownedBy}</label> })}</div></div>
         </section>
 
         <section className="rounded-lg border bg-card p-5">
-          <div className="mb-4 flex items-start justify-between gap-3"><div><h3 className="font-semibold">Token 估算规则</h3><p className="mt-1 text-xs text-muted-foreground">从上到下按模型 ID 正则匹配。</p></div><Button variant="outline" size="sm" onClick={() => state.setValue({ ...config, tokenizer_rules: [...config.tokenizer_rules, { name: `规则 ${config.tokenizer_rules.length + 1}`, enabled: true, pattern: "", type: "chars", chars_per_token: 2 }] })}><Plus className="mr-2 size-4" />新增规则</Button></div>
-          <div className="flex flex-col gap-3">{config.tokenizer_rules.map((rule, index) => <div key={index} className="rounded-lg border p-4"><div className="mb-3 flex items-center justify-between"><label className="flex items-center gap-2 text-sm"><Checkbox checked={rule.enabled} onCheckedChange={(value) => patchRule(index, { enabled: value === true })} />优先级 {index + 1}</label><div className="flex gap-1"><Button variant="ghost" size="icon-sm" disabled={index === 0} title="上移" onClick={() => moveRule(index, -1)}><ArrowUp /></Button><Button variant="ghost" size="icon-sm" disabled={index === config.tokenizer_rules.length - 1} title="下移" onClick={() => moveRule(index, 1)}><ArrowDown /></Button><Button variant="ghost" size="icon-sm" className="text-destructive" title="删除" onClick={() => state.setValue({ ...config, tokenizer_rules: config.tokenizer_rules.filter((_, ruleIndex) => ruleIndex !== index) })}><Trash2 /></Button></div></div><div className="grid gap-3 lg:grid-cols-4"><Field label="规则名称"><Input value={rule.name} onChange={(event) => patchRule(index, { name: event.target.value })} /></Field><Field label="模型匹配正则"><Input className="font-mono" value={rule.pattern} placeholder="例如 ^gpt-" onChange={(event) => patchRule(index, { pattern: event.target.value })} /></Field><Field label="分词方式"><NativeSelect value={rule.type} onChange={(event) => patchRule(index, { type: event.target.value as TokenizerRule["type"] })}><NativeSelectOption value="chars">按字符估算</NativeSelectOption><NativeSelectOption value="tiktoken">tiktoken</NativeSelectOption></NativeSelect></Field>{rule.type === "tiktoken" ? <Field label="编码器"><NativeSelect value={rule.encoding || "cl100k_base"} onChange={(event) => patchRule(index, { encoding: event.target.value })}><NativeSelectOption value="cl100k_base">cl100k_base</NativeSelectOption><NativeSelectOption value="o200k_base">o200k_base</NativeSelectOption></NativeSelect></Field> : <Field label="每 Token 字符数"><Input type="number" min="0.1" step="0.1" value={String(rule.chars_per_token ?? 2)} onChange={(event) => patchRule(index, { chars_per_token: Number(event.target.value) })} /></Field>}</div></div>)}{config.tokenizer_rules.length === 0 ? <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">暂无自定义规则，将使用系统默认估算。</div> : null}</div>
+          <div className="mb-4 flex items-start justify-between gap-3"><div><h3 className="font-semibold">Token 统计策略</h3><p className="mt-1 text-xs text-muted-foreground">由系统按模型族自动识别，匹配到对应分词器估算。<strong>此处不可编辑。</strong></p></div></div>
+          {config.tokenizer_policy ? <div className="flex flex-col gap-2">{config.tokenizer_policy.rules.map((rule, idx) => <div key={rule.pattern + idx} className="rounded-lg border p-3 bg-muted/30"><div className="font-mono text-xs flex flex-wrap items-center gap-2"><span className="opacity-60">{idx + 1}.</span><span className="font-semibold">{rule.family}</span><span className="opacity-60">↳</span><span className="font-mono">{rule.pattern}</span><span className="ml-auto text-xs opacity-60">{rule.type}{rule.encoding ? ` (${rule.encoding})` : ""}</span></div></div>)}</div> : <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">暂无内置策略，将使用系统默认估算。</div>}
+        </section>
+
+        {config.tokenizer_vocab ? <section className="rounded-lg border bg-card p-5">
+          <div className="mb-4 flex items-start justify-between gap-3">
+            <div>
+              <h3 className="font-semibold">开源模型词表</h3>
+              <p className="mt-1 text-xs text-muted-foreground">GLM / Qwen / DeepSeek 等开源模型用真实词表估算更准。系统只<strong>定时检查</strong>是否有新版本，<strong>下载与更新需手动触发</strong>（词表可达数十 MB，不能在请求链路联网）。词表存数据库，所有实例共享。</p>
+            </div>
+            <Button variant="outline" size="sm" disabled={checkingVocab} onClick={() => void checkVocab()}>{checkingVocab ? "检查中" : "立即检查"}</Button>
+          </div>
+          <div className="grid gap-4 lg:grid-cols-3 mb-4">
+            <div className="flex items-start justify-between rounded-lg border p-4"><div><div className="font-medium">启用定时检查</div><p className="mt-1 text-xs text-muted-foreground">仅比对远端版本，不下载。</p></div><Switch checked={config.tokenizer_vocab.enabled} onCheckedChange={(value) => patchVocab({ enabled: value })} /></div>
+            <Field label="检查间隔（小时）" hint="1~720，词表极少变动"><Input type="number" min={1} max={720} value={config.tokenizer_vocab.interval_hours} onChange={(event) => patchVocab({ interval_hours: Number(event.target.value) })} /></Field>
+            <Field label="镜像地址" hint="huggingface.co 不可达时用镜像"><Input className="font-mono" value={config.tokenizer_vocab.mirror} placeholder="https://hf-mirror.com" onChange={(event) => patchVocab({ mirror: event.target.value })} /></Field>
+          </div>
+          <div className="rounded-md border overflow-hidden">
+            <Table>
+              <TableHeader><TableRow><TableHead>词表仓库</TableHead><TableHead>状态</TableHead><TableHead>本地大小</TableHead><TableHead className="text-right">操作</TableHead></TableRow></TableHeader>
+              <TableBody>{config.tokenizer_vocab.items.map((item) => { const label = vocabStatusLabel(item); const needUpdate = item.status === "missing" || item.status === "update_available"; return <TableRow key={item.repo}><TableCell className="font-mono text-xs">{item.repo}</TableCell><TableCell className={`text-xs ${label.cls}`}>{label.text}{item.error ? `：${item.error}` : ""}</TableCell><TableCell className="text-xs tabular-nums">{item.bytes ? `${(item.bytes / 1024 / 1024).toFixed(1)}MB` : "-"}</TableCell><TableCell className="text-right"><Button variant={needUpdate ? "default" : "outline"} size="sm" disabled={warmingRepo !== null} onClick={() => void updateVocab(item.repo)}>{warmingRepo === item.repo ? "更新中" : (item.present ? "更新" : "下载")}</Button></TableCell></TableRow> })}</TableBody>
+            </Table>
+          </div>
+        </section> : null}
+
+        <section className="rounded-lg border bg-card p-5">
+          <div className="flex items-start justify-between gap-3"><div className="flex-1"><h3 className="font-semibold">上下文超限检测</h3><p className="mt-1 text-xs text-muted-foreground">开启时按统计策略估算输入并对超过模型上下文的请求直接返回 context_too_large；关闭后不再拦截，渠道 token 预占与日志预测值不受影响。</p></div><Switch checked={config.context_detection_enabled} onCheckedChange={(value) => state.setValue((current) => current ? { ...current, context_detection_enabled: value } : current)} /></div>
         </section>
 
         <section className="rounded-lg border bg-card p-5">
@@ -635,9 +926,12 @@ export function GlobalConfig({ open, onOpenChange }: { open?: boolean; onOpenCha
           <TabsContent value="run-mode" className="mt-0 h-full min-h-0 overflow-hidden"><RunModeTab active={active === "run-mode"} /></TabsContent>
           <TabsContent value="node-global" className="mt-0 h-full min-h-0 overflow-hidden"><NodeGlobalTab active={active === "node-global"} /></TabsContent>
           <TabsContent value="channels" className="mt-0 h-full min-h-0 overflow-hidden"><ChannelsTab active={active === "channels"} /></TabsContent>
+          <TabsContent value="retention" className="mt-0 h-full min-h-0 overflow-hidden"><RetentionTab active={active === "retention"} /></TabsContent>
+          <TabsContent value="default-freeze" className="mt-0 h-full min-h-0 overflow-hidden"><DefaultFreezePolicyTab active={active === "default-freeze"} /></TabsContent>
           <TabsContent value="output-interception" className="mt-0 h-full min-h-0 overflow-hidden"><OutputInterceptionTab active={active === "output-interception"} /></TabsContent>
           <TabsContent value="test-types" className="mt-0 h-full min-h-0 overflow-hidden"><TestTemplatesTab active={active === "test-types"} /></TabsContent>
           <TabsContent value="header-templates" className="mt-0 h-full min-h-0 overflow-hidden"><HeaderTemplatesTab active={active === "header-templates"} /></TabsContent>
+          <TabsContent value="model-rule-templates" className="mt-0 h-full min-h-0 overflow-hidden"><ModelRuleTemplatesTab active={active === "model-rule-templates"} /></TabsContent>
           <TabsContent value="models" className="mt-0 h-full min-h-0 overflow-hidden"><ModelsTab active={active === "models"} /></TabsContent>
         </div>
         <aside className="w-52 shrink-0 border-l bg-muted/20 p-3">

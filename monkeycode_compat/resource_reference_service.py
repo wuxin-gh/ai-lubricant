@@ -203,6 +203,16 @@ async def visible_references(user_id: str, team_id: str, resource_type: str) -> 
     return [_reference_dict(row) for row in rows]
 
 
+def should_skip_mirror(manifest: dict) -> bool:
+    """install_method=github_clone 时强制节点直连 GitHub，即使有 ready 镜像也不用。
+
+    其余取值（server_mirror / 缺省）按现状自动：有镜像走服务端 archive，否则兜底
+    github clone。抽成纯函数一方面让 skill 分支的意图可读，另一方面让这条产品约束
+    ——「用户选了直连就一定要直连」——可被单测锁定。
+    """
+    return str((manifest or {}).get("install_method") or "") == "github_clone"
+
+
 async def resolve_reference_specs(
     user_id: str,
     team_id: str,
@@ -240,18 +250,22 @@ async def resolve_reference_specs(
                 "path": resource.get("path") or "",
                 "ref": resource.get("ref") or "",
             }
-            try:
-                import resource_mirror_store
-                mirror = await resource_mirror_store.find_ready_mirror("skills", reference["market_id"], reference.get("version") or "")
-                if mirror:
-                    token = await resource_mirror_store.get_mirror_secret(int(mirror["id"]))
-                    base = request_base_url.rstrip("/")
-                    url = f"{base}/api/v1/resources/skills/fetch/{reference['market_id']}"
-                    if reference.get("version"):
-                        url += f"?version={reference['version']}"
-                    spec = {"name": name, "source": "archive", "url": url, "path": "", "ref": "", "token": token}
-            except Exception:
-                pass
+            # 下载方式优先看 manifest 显式声明：github_clone 强制节点直连（即使有镜像也不
+            # 走服务端，比如仓库公开且节点可直连外网）；server_mirror 或缺省则按现状——
+            # 有 ready 镜像走服务端 archive，否则兜底 github clone。
+            if not should_skip_mirror(manifest):
+                try:
+                    import resource_mirror_store
+                    mirror = await resource_mirror_store.find_ready_mirror("skills", reference["market_id"], reference.get("version") or "")
+                    if mirror:
+                        token = await resource_mirror_store.get_mirror_secret(int(mirror["id"]))
+                        base = request_base_url.rstrip("/")
+                        url = f"{base}/api/v1/resources/skills/fetch/{reference['market_id']}"
+                        if reference.get("version"):
+                            url += f"?version={reference['version']}"
+                        spec = {"name": name, "source": "archive", "url": url, "path": "", "ref": "", "token": token}
+                except Exception:
+                    pass
             resolved.append(spec)
         elif resource_type == "plugin":
             resolved.append({

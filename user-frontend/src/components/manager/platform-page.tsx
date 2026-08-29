@@ -11,6 +11,7 @@
  *
  * 数据层复用 `@/@admin-port/api/*`（纯 axios，无 UI 依赖）。此文件仅是视图脚手架。
  */
+import { Fragment } from "react"
 import type { CSSProperties, ReactNode } from "react"
 import {
   Card,
@@ -241,6 +242,9 @@ interface SimpleTableProps<T> {
   emptyText?: ReactNode
   rowKey?: keyof T | ((row: T) => string | number)
   size?: "small" | "middle" | "large"
+  /** Optional detail row rendered immediately below a matching data row. */
+  expandedRowKeys?: ReadonlySet<string>
+  renderExpandedRow?: (row: T, index: number) => ReactNode
 }
 
 export function SimpleTable<T extends Record<string, unknown>>({
@@ -248,6 +252,8 @@ export function SimpleTable<T extends Record<string, unknown>>({
   rows,
   emptyText = "暂无数据",
   rowKey,
+  expandedRowKeys,
+  renderExpandedRow,
 }: SimpleTableProps<T>) {
   const resolveRowKey = (record: T, index: number): string => {
     if (typeof rowKey === "function") return String(rowKey(record))
@@ -278,15 +284,28 @@ export function SimpleTable<T extends Record<string, unknown>>({
             </TableCell>
           </TableRow>
         ) : (
-          rows.map((row, index) => (
-            <TableRow key={resolveRowKey(row, index)}>
-              {columns.map((col) => (
-                <TableCell key={col.key} className={alignClass(col.align)}>
-                  {col.render ? col.render(row[col.key], row, index) : (row[col.key] as ReactNode)}
-                </TableCell>
-              ))}
-            </TableRow>
-          ))
+          rows.map((row, index) => {
+            const key = resolveRowKey(row, index)
+            const expanded = expandedRowKeys?.has(key) && renderExpandedRow
+            return (
+              <Fragment key={key}>
+                <TableRow>
+                  {columns.map((col) => (
+                    <TableCell key={col.key} className={alignClass(col.align)}>
+                      {col.render ? col.render(row[col.key], row, index) : (row[col.key] as ReactNode)}
+                    </TableCell>
+                  ))}
+                </TableRow>
+                {expanded ? (
+                  <TableRow>
+                    <TableCell colSpan={columns.length} className="bg-muted/30 p-0">
+                      {renderExpandedRow(row, index)}
+                    </TableCell>
+                  </TableRow>
+                ) : null}
+              </Fragment>
+            )
+          })
         )}
       </TableBody>
     </Table>

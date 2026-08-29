@@ -81,7 +81,11 @@ class ProviderLimitState:
                 return LimitReservation(None, LimitDecision(False, "provider_message_quota_exceeded"))
             await self.provider.record_message(model_id, messages)
             return LimitReservation(LimitLease(LimitSubject(model=model_id), "provider-only"), LimitDecision(True))
-        return await LimitManager.acquire_account(account_client, model_id, messages, is_test=is_test)
+        return await LimitManager.acquire_account(
+            account_client, model_id, messages, is_test=is_test,
+            token_estimate=int((context or {}).get("token_estimate") or 0),
+        )
+
 
     async def reserve(self, model_id: str | None = None, messages: list[dict] | None = None, context: dict | None = None):
         result = await self.reserve_with_decision(model_id, messages, context)
@@ -129,40 +133,62 @@ class ProviderLimitState:
         if scope == "account_model" and not model_id:
             scope = "account"
 
+        # 冻结写入统一走 ProviderPool：与主失败收口共用同一套「失败刷新冻结周期」判定，
+        # 关时已冻结对象保留现有 TTL、不再落 Redis/广播。取不到 pool 的池外场景才退回直写。
+        pool = None
+        try:
+            from rate_limiter import ModelClientPool
+            pool = ModelClientPool.get_provider_pool(provider_name)
+        except Exception:
+            pool = None
+        if pool is not None:
+            if scope == "channel_model":
+                for client in getattr(pool, "clients", None) or []:
+                    pool._freeze_account_model(client.username, model_id, seconds, freeze_reason)
+            elif scope == "channel":
+                for client in getattr(pool, "clients", None) or []:
+                    pool._freeze_account(client, seconds, freeze_reason)
+            elif scope == "account_model":
+                pool._freeze_account_model(username, model_id, seconds, freeze_reason)
+            else:
+                client = next((c for c in pool.clients if c.username == username), None) or account_client
+                if client is not None:
+                    pool._freeze_account(client, seconds, freeze_reason)
+            return
+
+        # 池外兜底：仍尊重渠道「失败刷新冻结周期」——已冻结对象不覆盖 TTL。
+        refresh = True
+        try:
+            if channel is not None and hasattr(channel, "freeze_refresh_on_failure"):
+                refresh = bool(channel.freeze_refresh_on_failure())
+        except Exception:
+            refresh = True
         # 渠道级 scope 需要冻结整个渠道的所有账号，取账号池遍历。
         if scope in ("channel", "channel_model"):
-            pool = None
-            try:
-                from rate_limiter import ModelClientPool
-                pool = ModelClientPool.get_provider_pool(provider_name)
-            except Exception:
-                pool = None
-            clients = getattr(pool, "clients", None) or []
             until = time.time() + seconds
             if scope == "channel_model":
                 # 与 apply_freeze_policy 的 channel_model 分支对称：写本机模型级镜像 + pubsub，
                 # 否则本进程选账号走 _is_account_model_cooling（内存镜像）会漏判、反复选中已冻结的账号-模型。
-                for client in clients:
-                    ModelClientPool.set_account_model_cooldown_mirror(provider_name, client.username, model_id, until)
-                    await RedisLimitBackend.set_account_model_cooldown(provider_name, client.username, model_id, seconds, freeze_reason)
-                _broadcast_model_cooldown(provider_name, None, model_id, until, freeze_reason, clients)
-            else:
-                for client in clients:
-                    client.set_cooldown(seconds, freeze_reason)
-                    await RedisLimitBackend.set_account_cooldown(provider_name, client.username, seconds, freeze_reason)
-                _broadcast_account_cooldown(provider_name, None, until, freeze_reason, clients)
+                if account_client is not None:
+                    account_client.freeze(kind="account_model", model_id=model_id, seconds=seconds, reason=freeze_reason, refresh=refresh)
+                    await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
+                    _broadcast_model_cooldown(provider_name, username, model_id, until, freeze_reason, None)
+            elif account_client is not None:
+                account_client.freeze(kind="account", seconds=seconds, reason=freeze_reason, refresh=refresh)
+                await RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, freeze_reason)
+                _broadcast_account_cooldown(provider_name, username, until, freeze_reason, None)
             return
         if scope == "account_model":
             until = time.time() + seconds
-            from rate_limiter import ModelClientPool
-            ModelClientPool.set_account_model_cooldown_mirror(provider_name, username, model_id, until)
-            await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
-            _broadcast_model_cooldown(provider_name, username, model_id, until, freeze_reason, None)
-        else:
-            await RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, freeze_reason)
             if account_client is not None:
-                account_client.set_cooldown(seconds, freeze_reason)
-            _broadcast_account_cooldown(provider_name, username, time.time() + seconds, freeze_reason, None)
+                if account_client.freeze(kind="account_model", model_id=model_id, seconds=seconds, reason=freeze_reason, refresh=refresh):
+                    await RedisLimitBackend.set_account_model_cooldown(provider_name, username, model_id, seconds, freeze_reason)
+                    _broadcast_model_cooldown(provider_name, username, model_id, until, freeze_reason, None)
+        else:
+            if account_client is not None:
+                if account_client.freeze(kind="account", seconds=seconds, reason=freeze_reason, refresh=refresh):
+                    await RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, freeze_reason)
+                    _broadcast_account_cooldown(provider_name, username, time.time() + seconds, freeze_reason, None)
 
     async def update_snapshot(self, snapshot: UpstreamQuotaSnapshot, ttl_seconds: int = 86400) -> None:
         payload = {

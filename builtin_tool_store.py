@@ -40,6 +40,9 @@ _DETAIL_SECRET_FIELDS: dict[str, frozenset[str]] = {
     "cdp_client": frozenset(),
     "mail_account": frozenset({"password", "secret_key"}),
     "mail_address": frozenset(),
+    # device_control 设备：token 只存 sha256（放 data，与 cdp_client 同口径——
+    # 哈希不可逆，不是明文凭据，且放 data 才能在解除配对时传空清除）。
+    "device": frozenset(),
 }
 # detail 信封元字段：不进 data / secret 分列。
 _DETAIL_META_KEYS = {"id", "instance_id", "detail_type", "revision",
@@ -577,6 +580,140 @@ async def revoke_cdp_token(detail_id: int) -> dict | None:
         "enabled": False,
     })
     return cdp_client_present(detail) if detail else None
+
+
+# ── device-control 设备凭据（存 device 明细行，给 Android App 连 WS 用） ──────────
+#
+# 与 CDP 客户端同形态：一个 device 实例是容器，每条 ``device`` 明细 = 一台已配对的
+# 手机。长期 token 只存 sha256 + hint，明文仅在配对成功那一次响应里返回（App 落盘
+# 到 DeviceCredential）。device_id 是协议里的设备标识（spec §3.3 要求不透明），不用
+# 明细行 id——它要发给设备并在每条 call 帧里回来，用自增 id 会把内部主键暴露出去。
+
+
+def device_present(detail: dict | None) -> dict | None:
+    """设备明细对外形状：strip token_hash，只留 device_id + token_hint。"""
+    if detail is None:
+        return None
+    result = dict(detail)
+    result.pop("token_hash", None)  # 哈希不外泄
+    return result
+
+
+async def device_authorized_hashes() -> set[str]:
+    """产出 device-control driver 的已授权 token_hash 快照。
+
+    只收 enabled 实例下 enabled 且有 token_hash 的 device 明细。解除配对会清
+    token_hash 并停用，因此那台设备的 hash 会从快照里消失，driver 的
+    ``apply_config`` 当场断掉它的活连接（不等心跳超时）。
+    """
+    instances = await list_instances(tool_kind="device", enabled=True)
+    hashes: set[str] = set()
+    for inst in instances:
+        for d in await list_details(int(inst["id"]), "device"):
+            if not d.get("enabled", True) or not d.get("token_hash"):
+                continue
+            hashes.add(str(d["token_hash"]))
+    return hashes
+
+
+async def authenticate_device(device_id: str, token: str) -> dict | None:
+    """握手认证：(device_id, 明文 token) → 设备明细行。不匹配返回 None。
+
+    先按 device_id 定位再比对 hash，且比对走常量时间：只比 hash 不看 device_id
+    会让一台设备用别人的 token 冒名注册成任意 device_id。
+    """
+    from mcp_builtin.device_control.store import hash_secret, secrets_equal
+
+    device_id = str(device_id or "").strip()
+    if not device_id or not token:
+        return None
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT d.* FROM builtin_tool_details d
+            JOIN builtin_tool_instances i ON i.id = d.instance_id
+            WHERE d.detail_type='device' AND i.enabled = TRUE
+              AND d.data->>'device_id' = $1
+            """,
+            device_id,
+        )
+    if row is None:
+        return None
+    detail = detail_row_to_dict(row)
+    if not detail.get("enabled", True):
+        return None
+    stored = str(detail.get("token_hash") or "")
+    if not stored or not secrets_equal(stored, hash_secret(token)):
+        return None
+    return detail
+
+
+async def create_device(
+    instance_id: int, label: str = "", device_info: dict | None = None
+) -> tuple[dict, str, str]:
+    """配对成功后登记一台设备并签发长期 token。
+
+    返回 ``(明细dict, device_id, 明文token)``。明文只此一次返回；DB 只存
+    token_hash + token_hint。
+    """
+    from mcp_builtin.device_control.store import (
+        generate_token, hash_secret, new_device_id,
+    )
+
+    token = generate_token()
+    device_id = new_device_id()
+    value: dict[str, Any] = {
+        "device_id": device_id,
+        "name": label or (device_info or {}).get("model") or "设备",
+        "enabled": True,
+        "token_hint": runtime_token_hint(token),
+        "token_hash": hash_secret(token),
+        "device_info": dict(device_info or {}),
+    }
+    detail = await create_detail(int(instance_id), "device", value)
+    return device_present(detail), device_id, token
+
+
+async def revoke_device(detail_id: int) -> dict | None:
+    """解除配对：清 token_hash 并停用。apply_config 后活连接被 close 4003。"""
+    detail = await update_detail(int(detail_id), {
+        "token_hash": "",
+        "token_hint": "",
+        "enabled": False,
+    })
+    return device_present(detail) if detail else None
+
+
+async def resolve_external_device_id(token: str) -> str | None:
+    """外部 MCP token（绑 device 实例）→ 其指定设备的 device_id。
+
+    与 ``resolve_external_cdp_client`` 同构:external token 签发时必须绑一台具体
+    设备（target_id = device 明细 id），这里复核它属于本实例、已启用、有 token。
+    """
+    resolved = await resolve_token(token)
+    if not resolved or resolved["kind"] != "instance":
+        return None
+    instance = resolved["target"]
+    if instance.get("tool_kind") != "device":
+        return None
+    token_row = resolved["token"]
+    if token_row.get("target_type") != "external":
+        return None
+    target_id = token_row.get("target_id")
+    if not target_id or not str(target_id).isdigit():
+        return None
+    detail = await get_detail(int(target_id))
+    if detail is None or detail.get("detail_type") != "device":
+        return None
+    if int(detail.get("instance_id") or -1) != int(instance["id"]):
+        return None
+    if not detail.get("enabled", True) or not detail.get("token_hash"):
+        return None
+    return str(detail.get("device_id") or "") or None
 
 
 async def mail_upstream_accounts() -> list[dict]:

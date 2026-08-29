@@ -35,6 +35,7 @@ from .store import (
     NODE_ROLE_EXECUTION,
     NODE_ROLE_MANAGEMENT,
     NODE_ROLE_PASSIVE_MANAGEMENT,
+    NODE_ROLE_IOS_HOST,
     NODE_STARTUP_DOCKER,
     NODE_STARTUP_STANDALONE,
     NODE_STATUS_APPROVED,
@@ -66,6 +67,11 @@ MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024
 # on the node, which routinely takes minutes on a cold cache — far longer than a
 # session dispatch, so it gets its own ceiling.
 EDITOR_ACK_TIMEOUT = 600.0  # seconds
+
+# How long ManageNodeEnvironment (create/remove a shared env dir) waits for the
+# node's ack. mkdir/remove are cheap, but a slow filesystem on a loaded node can
+# lag, so allow the same headroom as a config ack.
+ENVIRONMENT_ACK_TIMEOUT = 30.0  # seconds
 # Self-upgrade only waits for the node to ACCEPT (start download+restart); the
 # real confirmation is the reconnect reporting the new version, so a short wait
 # is enough — the node acks immediately then restarts asynchronously.
@@ -115,11 +121,13 @@ _ROLE_TO_PROTO = {
     NODE_ROLE_MANAGEMENT: pb.NodeRole.NODE_ROLE_MANAGEMENT,
     NODE_ROLE_PASSIVE_MANAGEMENT: pb.NodeRole.NODE_ROLE_PASSIVE_MANAGEMENT,
     NODE_ROLE_EXECUTION: pb.NodeRole.NODE_ROLE_EXECUTION,
+    NODE_ROLE_IOS_HOST: pb.NodeRole.NODE_ROLE_IOS_HOST,
 }
 _PROTO_TO_ROLE = {
     pb.NodeRole.NODE_ROLE_MANAGEMENT: NODE_ROLE_MANAGEMENT,
     pb.NodeRole.NODE_ROLE_PASSIVE_MANAGEMENT: NODE_ROLE_PASSIVE_MANAGEMENT,
     pb.NodeRole.NODE_ROLE_EXECUTION: NODE_ROLE_EXECUTION,
+    pb.NodeRole.NODE_ROLE_IOS_HOST: NODE_ROLE_IOS_HOST,
 }
 _STARTUP_TO_PROTO = {
     "standalone": pb.NodeStartupMethod.NODE_STARTUP_METHOD_STANDALONE,
@@ -167,6 +175,57 @@ def _public_ip_config_proto(config: PublicIPLookupConfig) -> "pb.NodePublicIPLoo
         ipv4_urls=list(config.ipv4_urls or []),
         ipv6_urls=list(config.ipv6_urls or []),
     )
+
+
+def _node_proxy_config_proto(
+    *, revision: int, fields: dict, proxy_config_id: str = ""
+) -> "pb.NodeProxyConfig":
+    """Build a NodeProxyConfig from a resolved proxy-pool entry.
+
+    ``fields`` is the output of ``resolve_proxy`` (``proxy_mode`` /
+    ``proxy_url`` / ``proxy_url_prefix``); empty/direct → all three blank.
+    ``proxy_config_id`` is the bound pool-entry id (echoed back so the console
+    can preselect it in the node's egress-proxy card — empty = direct).
+    """
+    return pb.NodeProxyConfig(
+        revision=max(int(revision or 0), 0),
+        proxy_mode=str(fields.get("proxy_mode") or ""),
+        proxy_url=str(fields.get("proxy_url") or ""),
+        proxy_url_prefix=str(fields.get("proxy_url_prefix") or ""),
+        proxy_config_id=(proxy_config_id or ""),
+    )
+
+
+async def _resolve_node_proxy_fields_safe(proxy_config_id: str) -> dict:
+    """Resolve a proxy-pool entry id to the three frame fields (direct on empty).
+
+    Reuses the upgrade path's resolver. Degrades to direct (empty dict) on ANY
+    failure (unknown id, node mode, pool read error) so a node's connect never
+    500s over a stale binding — the admin will see the failure in the
+    ``UpdateNodeProxyConfig`` admin path instead, which surfaces real errors.
+    """
+    from node_upgrade_targets import UpgradeTargetError, resolve_proxy
+
+    try:
+        return await resolve_proxy(proxy_config_id or "")
+    except UpgradeTargetError:
+        return {}
+    except Exception:
+        return {}
+
+
+async def _resolve_node_proxy_fields(proxy_config_id: str) -> dict:
+    """Resolve a proxy-pool entry id to the three frame fields (strict).
+
+    Used by the admin ``UpdateNodeProxyConfig`` path where an unknown id or a
+    ``node``-mode entry must surface as INVALID_ARGUMENT, not silently direct.
+    """
+    from node_upgrade_targets import UpgradeTargetError, resolve_proxy
+
+    try:
+        return await resolve_proxy(proxy_config_id or "")
+    except UpgradeTargetError as exc:
+        raise RPCError(Code.INVALID_ARGUMENT, str(exc)) from exc
 
 
 def _validated_report_ip(value: str, *, version: int) -> str:
@@ -235,6 +294,28 @@ def _install_command(script_url: str, node_id: str, secret: str) -> str:
         f'AGENT_COMPOSE_NODE_ID={node_id} AGENT_COMPOSE_NODE_SECRET={secret} '
         f'bash <(curl -fsSL "{script_url}")'
     )
+
+
+def _skill_spec_from_dict(item: dict) -> "pb.SkillSpec":
+    """Build a SkillSpec from a resolved wire-spec dict (resource_reference_service
+    shape). Only fields the node reads are set; unknown keys are ignored."""
+    return pb.SkillSpec(
+        name=str(item.get("name") or ""),
+        source=str(item.get("source") or ""),
+        url=str(item.get("url") or ""),
+        path=str(item.get("path") or ""),
+        ref=str(item.get("ref") or ""),
+        token=str(item.get("token") or ""),
+    )
+
+
+def _plugin_spec_from_dict(item: dict) -> "pb.NodePluginSpec":
+    return pb.NodePluginSpec(
+        name=str(item.get("name") or ""),
+        url=str(item.get("url") or ""),
+        version=str(item.get("version") or ""),
+    )
+
 
 
 class NodeService:
@@ -387,6 +468,89 @@ class NodeService:
         except Exception as exc:  # noqa: BLE001
             raise RPCError(Code.UNAVAILABLE, f"dispatch interrupt to node {node_id}: {exc}")
 
+    # ── long-running external tool runs (tunnel manager) ──────────────────
+    async def start_tool_run(
+        self,
+        node_id: str,
+        run_id: str,
+        binary_path: str,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str = "",
+        revision: int = 0,
+    ) -> None:
+        """Start a long-running external CLI (frpc/cloudflared/npc) on a node.
+
+        Returns once the start frame is dispatched; output + exit arrive as
+        NodeToolRunEvent frames on ``conn.open_tool_run(run_id)``. The caller
+        owns the run_id and the event-stream consumption.
+        """
+        node_id = (node_id or "").strip()
+        run_id = (run_id or "").strip()
+        binary_path = (binary_path or "").strip()
+        if not node_id or not run_id or not binary_path:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id, run_id, binary_path are required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if record.status != NODE_STATUS_APPROVED:
+            raise RPCError(Code.PERMISSION_DENIED, f"node {node_id} is not approved")
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=str(uuid.uuid4()),
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        req = pb.NodeToolRunRequest(
+            run_id=run_id, binary_path=binary_path, args=list(args or []),
+            env=dict(env or {}), cwd=cwd or "", node_id=node_id,
+            revision=max(int(revision or 0), 0),
+        )
+        frame.tool_run_request.CopyFrom(req)
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.close_tool_run(run_id)
+            raise RPCError(Code.UNAVAILABLE, f"dispatch tool run to node {node_id}: {exc}")
+
+    async def stop_tool_run(self, node_id: str, run_id: str, *, grace_ms: int = 0) -> None:
+        """Stop a previously started tool run by run_id (SIGTERM then SIGKILL)."""
+        node_id = (node_id or "").strip()
+        run_id = (run_id or "").strip()
+        if not node_id or not run_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id and run_id are required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=str(uuid.uuid4()),
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.tool_run_stop.CopyFrom(
+            pb.NodeToolRunStop(run_id=run_id, grace_ms=int(grace_ms or 0), node_id=node_id)
+        )
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            raise RPCError(Code.UNAVAILABLE, f"dispatch tool stop to node {node_id}: {exc}")
+
+    def open_tool_run(self, node_id: str, run_id: str) -> asyncio.Queue:
+        """Register an event-stream queue for a tool run (before start)."""
+        conn = self.registry.lookup(node_id)
+        if conn is None or conn.closed:
+            raise RPCError(Code.UNAVAILABLE, f"node {node_id} is offline")
+        return conn.open_tool_run(run_id)
+
+    def close_tool_run(self, node_id: str, run_id: str) -> None:
+        conn = self.registry.lookup(node_id)
+        if conn is not None:
+            conn.close_tool_run(run_id)
+
     # ── script URLs (mirror node_onboard.go scriptURL/ScriptFilename) ──────────
     def script_filename(self, role: str, method: str) -> str:
         role = normalize_node_role(role) or NODE_ROLE_EXECUTION
@@ -402,6 +566,107 @@ class NodeService:
         frame = pb.NodeDownstreamFrame(created_at=crypto.rfc3339nano(crypto.utc_now()))
         frame.public_ip_lookup_config.CopyFrom(_public_ip_config_proto(config))
         return frame
+
+    async def node_proxy_config_frame(
+        self, node_id: str
+    ) -> "pb.NodeDownstreamFrame":
+        """Snapshot of one node's own egress-proxy binding, pushed on connect.
+
+        Per-node: reads the node's ``proxy_config_id`` + ``proxy_revision``,
+        resolves the pool entry to the three frame fields (direct on empty or
+        on resolution failure — a node's connect must never 500 over a stale
+        binding), and embeds ``proxy_revision`` so the Go revision gate accepts
+        the freshest binding on reconnect.
+        """
+        record = await self.store.get_node_if_exists((node_id or "").strip())
+        proxy_config_id = str(getattr(record, "proxy_config_id", "") or "") if record else ""
+        revision = int(getattr(record, "proxy_revision", 0) or 0) if record else 0
+        fields = await _resolve_node_proxy_fields_safe(proxy_config_id)
+        frame = pb.NodeDownstreamFrame(created_at=crypto.rfc3339nano(crypto.utc_now()))
+        frame.node_proxy_config.CopyFrom(
+            _node_proxy_config_proto(
+                revision=revision, fields=fields, proxy_config_id=proxy_config_id
+            )
+        )
+        return frame
+
+    async def get_node_proxy_config(
+        self, req: "pb.GetNodeProxyConfigRequest"
+    ) -> "pb.NodeProxyConfig":
+        """Read one node's resolved egress-proxy binding."""
+        node_id = (req.node_id or "").strip()
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        fields = await _resolve_node_proxy_fields_safe(record.proxy_config_id)
+        return _node_proxy_config_proto(
+            revision=record.proxy_revision,
+            fields=fields,
+            proxy_config_id=str(getattr(record, "proxy_config_id", "") or ""),
+        )
+
+    async def update_node_proxy_config(
+        self, req: "pb.UpdateNodeProxyConfigRequest"
+    ) -> "pb.NodeProxyConfig":
+        """Bind a proxy-pool entry to one node, resolve, persist, push to it.
+
+        Per-node: the resolved snapshot is pushed to *only* this node's live
+        connection (no global broadcast). Offline nodes get the persisted
+        binding on next connect via ``node_proxy_config_frame``. Empty
+        ``proxy_config_id`` = direct. ``node``-mode and unknown ids are
+        INVALID_ARGUMENT (surfaced here, unlike the connect-time safe path).
+        """
+        node_id = (req.node_id or "").strip()
+        proxy_config_id = (req.proxy_config_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        # Strict resolution: reject node-mode / unknown ids before persisting.
+        fields = await _resolve_node_proxy_fields(proxy_config_id)
+        record = await self.store.update_node_proxy(
+            node_id, proxy_config_id=proxy_config_id
+        )
+        snapshot = _node_proxy_config_proto(
+            revision=record.proxy_revision,
+            fields=fields,
+            proxy_config_id=proxy_config_id,
+        )
+        conn = self.registry.lookup(node_id)
+        if conn is not None:
+            frame = pb.NodeDownstreamFrame(
+                created_at=crypto.rfc3339nano(crypto.utc_now())
+            )
+            frame.node_proxy_config.CopyFrom(snapshot)
+            try:
+                conn.send(frame)
+            except ConnectionError as exc:
+                logger.debug(
+                    "[nodeserver] node proxy config push to {} failed: {}",
+                    node_id,
+                    exc,
+                )
+        return snapshot
+
+    async def set_node_last_proxy(
+        self, req: "pb.SetNodeLastProxyRequest"
+    ) -> "pb.SetNodeLastProxyResponse":
+        """Record the proxy used by a node's last *successful* upgrade.
+
+        Called by the upgrade path only after the upgrade RPC returns success,
+        so a failed dispatch never overwrites the remembered good proxy. No
+        validation here (the proxy id was already validated when the upgrade
+        target was built); just persist.
+        """
+        node_id = (req.node_id or "").strip()
+        proxy_config_id = (req.proxy_config_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        try:
+            await self.store.set_node_last_proxy(node_id, proxy_config_id)
+        except NodeNotFound as exc:
+            raise RPCError(Code.NOT_FOUND, str(exc)) from exc
+        return pb.SetNodeLastProxyResponse(
+            node_id=node_id, last_proxy_config_id=proxy_config_id
+        )
 
     async def get_public_ip_lookup_config(
         self, _req: "pb.GetPublicIPLookupConfigRequest"
@@ -462,6 +727,13 @@ class NodeService:
             except (TypeError, ValueError, json_format.ParseError, json.JSONDecodeError):
                 logger.warning("invalid stored editor capability for node {}", record.id)
         info.capabilities.CopyFrom(pb_caps)
+
+        # Per-node egress-proxy binding + last-successful-upgrade proxy, surfaced
+        # so the admin node-detail page can preselect / change the binding.
+        info.proxy_config_id = str(getattr(record, "proxy_config_id", "") or "")
+        info.last_proxy_config_id = str(
+            getattr(record, "last_proxy_config_id", "") or ""
+        )
 
         if record.last_seen_at is not None:
             info.last_heartbeat_at = crypto.rfc3339nano(_aware(record.last_seen_at))
@@ -588,12 +860,75 @@ class NodeService:
                 logger.debug("[nodeserver] update heartbeat {} failed: {}", node_id, exc)
             conn.note_heartbeat(list(heartbeat.active_session_ids))
             conn.note_active_terminal_ids(list(heartbeat.active_terminal_ids))
+            conn.note_active_tool_runs(list(heartbeat.active_tool_runs))
+            if self.registry.on_tool_runs is not None:
+                try:
+                    self.registry.on_tool_runs(node_id, conn.active_tool_runs())
+                except Exception:  # noqa: BLE001
+                    pass
         elif which == "session_output":
             conn.deliver_output(frame.session_output)
         elif which == "session_result":
-            conn.deliver_result(frame.session_result)
+            result = frame.session_result
+            conn.deliver_result(result)
+            # Persist the task's terminal state here, at the single choke point
+            # every result frame passes through — independent of whether a
+            # FollowNodeSession subscriber is attached. Without this, a session
+            # that ends with no live SSE follower (e.g. an instant exit-1 from a
+            # missing runtime) would leave mc_tasks.status stuck at processing.
+            # Idempotent with the gateway's task_events finalize; best-effort.
+            from .task_finalize import finalize_task_for_session
+
+            # The node's own error string is often just "exit status 1"; the
+            # actual cause was printed to the provider's stderr. Pass the
+            # retained tail so the stored reason names the real failure.
+            await finalize_task_for_session(
+                result.session_id,
+                success=bool(result.success),
+                exit_code=int(result.exit_code),
+                error=result.error or "",
+                stderr_tail=conn.stderr_tail(result.session_id),
+            )
+            conn.forget_stderr(result.session_id)
+        elif which == "session_stage":
+            # Per-step bring-up progress. Recorded here (not only fanned out to a
+            # live follower) because the value is precisely in the no-subscriber
+            # case: a session that dies during preparation must still leave a
+            # trail naming the step that broke.
+            from .task_stage import record_session_stage
+
+            stage = frame.session_stage
+            # Store the enum's *name*, not its number: the number is meaningless
+            # in a DB row and would silently shift if the proto were renumbered.
+            # Name() raises on a value this build does not know, which a newer
+            # node can legitimately send — fall back to the number so an unknown
+            # stage is still recorded instead of breaking the frame loop.
+            try:
+                stage_name = pb.SessionStage.Name(stage.stage)
+            except ValueError:
+                stage_name = f"SESSION_STAGE_{int(stage.stage)}"
+            await record_session_stage(
+                stage.session_id,
+                stage_name=stage_name,
+                ok=bool(stage.ok),
+                detail=stage.detail or "",
+                error=stage.error or "",
+            )
         elif which == "session_event":
-            conn.deliver_structured(frame.session_event)
+            event = frame.session_event
+            conn.deliver_structured(event)
+            # Persist structured runtime events at the control-plane choke point,
+            # independently of whether a browser is following the SSE stream.
+            from .task_event_log import record_session_event
+
+            await record_session_event(
+                event.session_id,
+                seq=int(event.seq),
+                event_type=event.event_type or "",
+                item_type=event.item_type or "",
+                agent_id=event.agent_id or "",
+                payload_json=event.payload_json or "",
+            )
         elif which == "command_ack":
             conn.deliver_ack(frame.command_ack)
         elif which == "host_exec_result":
@@ -608,6 +943,8 @@ class NodeService:
             conn.deliver_terminal_frame(frame.terminal_exit.terminal_id, frame.terminal_exit)
         elif which == "terminal_list_result":
             conn.deliver_terminal_list(frame.terminal_list_result)
+        elif which == "tool_run_event":
+            conn.deliver_tool_run_event(frame.tool_run_event)
         elif which == "error":
             conn.note_error(frame.error.code, frame.error.message)
 
@@ -719,6 +1056,14 @@ class NodeService:
         node_id = "node-" + str(uuid.uuid4())
         name = (req.node_name or "").strip() or node_id
         labels = {k.strip(): v for k, v in req.labels.items() if k.strip()}
+        proxy_config_id = (req.proxy_config_id or "").strip()
+
+        # Validate the egress-proxy binding up front: reject ``node``-mode and
+        # unknown pool-entry ids BEFORE minting a secret or creating the row, so a
+        # bad onboard fails fast with no cleanup. Passive management never
+        # downloads, so it skips this (and the binding is not stored for it).
+        if role != NODE_ROLE_PASSIVE_MANAGEMENT and proxy_config_id:
+            await _resolve_node_proxy_fields(proxy_config_id)
 
         # Passive management role → pure grouping container. No credential, no
         # client, approved immediately: it only groups execution nodes for
@@ -752,6 +1097,25 @@ class NodeService:
                 method=method,
                 manager_id="",
                 labels=labels,
+                proxy_config_id=proxy_config_id,
+            )
+
+        # iOS host role → a real client that dials in for identity/heartbeat/
+        # version-report/self-upgrade only. It runs no sessions and launches
+        # nothing, so it mints a credential like management but has no owning
+        # manager and no launch dispatch. Its paired iPhones are driven over a
+        # separate device-control WebSocket, disjoint from this control plane.
+        if role == NODE_ROLE_IOS_HOST:
+            method = startup_from_proto(req.startup_method) or NODE_STARTUP_STANDALONE
+            labels["role"] = NODE_ROLE_IOS_HOST
+            return await self._mint_credentialed_node(
+                node_id=node_id,
+                name=name,
+                role=NODE_ROLE_IOS_HOST,
+                method=method,
+                manager_id="",
+                labels=labels,
+                proxy_config_id=proxy_config_id,
             )
 
         # Execution role → pending record + minted TOTP secret, owned by a
@@ -766,6 +1130,7 @@ class NodeService:
             method=method,
             manager_id=manager_id,
             labels=labels,
+            proxy_config_id=proxy_config_id,
         )
         # Ask the (connected, non-passive) owning manager to launch it, if any.
         launched = await self._dispatch_create_execution_node(
@@ -784,10 +1149,14 @@ class NodeService:
         method: str,
         manager_id: str,
         labels: dict,
+        proxy_config_id: str = "",
     ) -> "pb.OnboardNodeResponse":
         """Create a pending node with a freshly minted TOTP secret + install
         command. Shared by the execution role and the management-with-client
         role: both are real clients that download the agent binary and dial in.
+        The admin's chosen egress-proxy binding (``proxy_config_id``) is
+        persisted on the row so the install script (baked from the bootstrap
+        record) and the connect-time NodeProxyConfig push use the same proxy.
         """
         secret_b32 = crypto.generate_secret()
         try:
@@ -805,6 +1174,7 @@ class NodeService:
                 manager_node_id=manager_id,
                 credential_secret_enc=sealed,
                 capabilities=labels,
+                proxy_config_id=proxy_config_id,
             )
         )
 
@@ -963,13 +1333,172 @@ class NodeService:
         except Exception as exc:  # noqa: BLE001
             logger.warning("[nodeserver] persist editor version failed {}: {}", node_id, exc)
 
+    # ── NodeEnvironment (provision / sync / inspect a shared environment) ───────
+    # The user-facing ledger (which environments exist, their resource sets) lives
+    # in the data service (monkeycode_compat.models_environment). node_server is a
+    # stateless relay: it pushes create/remove/sync frames to the node and reports
+    # back the node's on-disk inventory. It owns no environment rows.
+    async def _require_online_execution(self, node_id: str) -> "Connection":
+        node_id = (node_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        record = await self.store.get_node_if_exists(node_id)
+        if record is None:
+            raise RPCError(Code.NOT_FOUND, f"node {node_id} not found")
+        if _is_passive_manager(record):
+            raise RPCError(
+                Code.FAILED_PRECONDITION,
+                f"node {node_id} is a grouping container with no client; no host to place an environment on",
+            )
+        conn = self.registry.lookup(node_id)
+        if conn is None:
+            raise RPCError(Code.FAILED_PRECONDITION, f"node {node_id} is offline")
+        return conn
+
+    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict:
+        """Create or remove one shared-environment directory on a connected node.
+
+        CREATE is idempotent (leaves an existing env intact); REMOVE deletes the
+        tree to reclaim disk. Ledger bookkeeping is the data service's job — this
+        just pushes the frame and waits for the node ack.
+        """
+        env_id = (env_id or "").strip()
+        verb = (action or "").strip().lower()
+        if not env_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "env_id is required")
+        if verb not in ("create", "remove"):
+            raise RPCError(Code.INVALID_ARGUMENT, "action must be create or remove")
+        conn = await self._require_online_execution(node_id)
+
+        frame_id = str(uuid.uuid4())
+        ack_future = conn.await_ack(frame_id)
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=frame_id,
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.manage_environment.CopyFrom(
+            pb.NodeManageEnvironment(
+                env_id=env_id,
+                action=(
+                    pb.EnvironmentAction.ENVIRONMENT_ACTION_REMOVE
+                    if verb == "remove"
+                    else pb.EnvironmentAction.ENVIRONMENT_ACTION_CREATE
+                ),
+            )
+        )
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_ack(frame_id)
+            raise RPCError(Code.UNAVAILABLE, f"send to node {node_id} failed: {exc}")
+        try:
+            ack = await asyncio.wait_for(ack_future, timeout=ENVIRONMENT_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            conn.cancel_ack(frame_id)
+            raise RPCError(
+                Code.DEADLINE_EXCEEDED,
+                f"node {node_id} did not finish {verb} of environment {env_id} in time",
+            )
+        if ack is None or not ack.ok:
+            message = (getattr(ack, "error", "") or "").strip() or "node reported failure"
+            raise RPCError(Code.INTERNAL, f"{verb} environment {env_id} on {node_id} failed: {message}")
+        return {"node_id": node_id, "env_id": env_id, "action": verb, "ok": True}
+
+    async def sync_environment(
+        self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]
+    ) -> dict:
+        """Install the exact desired skill/plugin set into an environment HOME.
+
+        Skills/plugins are files; the node writes them under the env HOME's
+        ``.agents`` tree (exact-set: extras from a previous sync are pruned, but
+        NOT things installed by hand — those live outside the managed set). MCP is
+        never synced here: it is config resolved per task, never materialized into
+        a shared HOME. Wire specs are the same shapes DispatchSession uses.
+        """
+        env_id = (env_id or "").strip()
+        if not env_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "env_id is required")
+        conn = await self._require_online_execution(node_id)
+
+        frame_id = str(uuid.uuid4())
+        ack_future = conn.await_ack(frame_id)
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=frame_id,
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        sync = pb.NodeSyncEnvironment(env_id=env_id)
+        for item in skills or []:
+            sync.skills.append(_skill_spec_from_dict(item))
+        for item in plugins or []:
+            sync.plugins.append(_plugin_spec_from_dict(item))
+        frame.sync_environment.CopyFrom(sync)
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_ack(frame_id)
+            raise RPCError(Code.UNAVAILABLE, f"send to node {node_id} failed: {exc}")
+        try:
+            ack = await asyncio.wait_for(ack_future, timeout=EDITOR_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            conn.cancel_ack(frame_id)
+            raise RPCError(
+                Code.DEADLINE_EXCEEDED,
+                f"node {node_id} did not finish syncing environment {env_id} in time",
+            )
+        if ack is None or not ack.ok:
+            message = (getattr(ack, "error", "") or "").strip() or "node reported failure"
+            raise RPCError(Code.INTERNAL, f"sync environment {env_id} on {node_id} failed: {message}")
+        return {"node_id": node_id, "env_id": env_id, "ok": True}
+
+    async def inspect_environment(self, node_id: str, env_id: str) -> dict:
+        """Ask a node what is physically installed in an environment HOME.
+
+        Returns the observed skill/plugin inventory (names + versions) so the
+        data service can diff it against the desired resource set and show
+        已安装 / 待安装 / 多余. Never includes MCP (not a file on disk).
+        """
+        env_id = (env_id or "").strip()
+        if not env_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "env_id is required")
+        conn = await self._require_online_execution(node_id)
+
+        frame_id = str(uuid.uuid4())
+        ack_future = conn.await_ack(frame_id)
+        frame = pb.NodeDownstreamFrame(
+            server_frame_id=frame_id,
+            created_at=crypto.rfc3339nano(crypto.utc_now()),
+        )
+        frame.inspect_environment.CopyFrom(pb.NodeInspectEnvironment(env_id=env_id))
+        try:
+            conn.send(frame)
+        except Exception as exc:  # noqa: BLE001
+            conn.cancel_ack(frame_id)
+            raise RPCError(Code.UNAVAILABLE, f"send to node {node_id} failed: {exc}")
+        try:
+            ack = await asyncio.wait_for(ack_future, timeout=ENVIRONMENT_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            conn.cancel_ack(frame_id)
+            raise RPCError(
+                Code.DEADLINE_EXCEEDED,
+                f"node {node_id} did not report environment {env_id} inventory in time",
+            )
+        if ack is None or not ack.ok:
+            message = (getattr(ack, "error", "") or "").strip() or "node reported failure"
+            raise RPCError(Code.INTERNAL, f"inspect environment {env_id} on {node_id} failed: {message}")
+        installed = [
+            {"kind": item.kind, "name": item.name, "version": item.version}
+            for item in ack.environment_inventory
+        ]
+        return {"node_id": node_id, "env_id": env_id, "installed": installed}
+
     # ── RuntimeUpgrade (download JS runtime archive; no Go restart) ───────────────
     async def runtime_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict:
         """Ask the node to download and activate its JavaScript runtime.
 
-        ``target`` carries a server-resolved marketplace asset (GitHub direct
-        link, sha256, proxy fields); without it the method falls back to serving
-        the locally cached runtime through the public mirror.
+        ``target`` is always resolved by the caller and carries the archive's
+        download URL, sha256 and proxy fields. The control plane never resolves
+        it itself: both the release catalogue and the proxy pool live on the
+        data side, so picking an asset here would mean reaching back into it.
         """
         node_id = (node_id or "").strip()
         if not node_id:
@@ -994,39 +1523,22 @@ class NodeService:
                 Code.FAILED_PRECONDITION,
                 f"node {node_id} has not reported its os/arch yet; cannot pick a runtime archive",
             )
-        proxy_fields: dict = {}
-        if target:
-            target_version = str(target.get("target_version") or "").strip()
-            download_url = str(target.get("download_url") or "").strip()
-            sha256 = str(target.get("sha256") or "").strip()
-            proxy_fields = {
-                "proxy_mode": str(target.get("proxy_mode") or ""),
-                "proxy_url": str(target.get("proxy_url") or ""),
-                "proxy_url_prefix": str(target.get("proxy_url_prefix") or ""),
-            }
-            if not download_url:
-                raise RPCError(Code.INVALID_ARGUMENT, "target.download_url is required")
-        else:
-            from .binaries import (
-                latest_runtime_version,
-                runtime_binary_name,
-                runtime_binary_sha256,
+        if not target:
+            raise RPCError(
+                Code.INVALID_ARGUMENT,
+                "target is required: the caller must supply the runtime archive "
+                "(download_url / sha256 / proxy fields)",
             )
-            from .github_release import ensure_runtime_artifact
-
-            try:
-                bin_name = runtime_binary_name(os_name, arch)
-                await ensure_runtime_artifact(os_name, arch)
-            except (RuntimeError, ValueError) as exc:
-                raise RPCError(Code.FAILED_PRECONDITION, str(exc)) from exc
-            if not self.server_url:
-                raise RPCError(
-                    Code.FAILED_PRECONDITION,
-                    "server_url is not configured; cannot build a runtime download URL",
-                )
-            download_url = f"{self.server_url}/api/v1/public/nodes/binaries/{bin_name}"
-            target_version = latest_runtime_version()
-            sha256 = runtime_binary_sha256(bin_name)
+        target_version = str(target.get("target_version") or "").strip()
+        download_url = str(target.get("download_url") or "").strip()
+        sha256 = str(target.get("sha256") or "").strip()
+        proxy_fields: dict = {
+            "proxy_mode": str(target.get("proxy_mode") or ""),
+            "proxy_url": str(target.get("proxy_url") or ""),
+            "proxy_url_prefix": str(target.get("proxy_url_prefix") or ""),
+        }
+        if not download_url:
+            raise RPCError(Code.INVALID_ARGUMENT, "target.download_url is required")
 
         frame_id = str(uuid.uuid4())
         ack_future = conn.await_ack(frame_id)
@@ -1062,6 +1574,43 @@ class NodeService:
             "target_version": target_version,
             "download_url": download_url,
             "sha256": sha256,
+        }
+
+    async def upgrade_node(
+        self,
+        node_id: str,
+        *,
+        runtime_target: dict | None = None,
+        node_target: dict | None = None,
+    ) -> dict:
+        """Unified upgrade: drive RuntimeUpgrade then SelfUpgrade sequentially.
+
+        Both targets carry a server-resolved ``node-releases/version.json`` asset
+        (GitHub direct link + sha256 + proxy fields). Runtime swaps hot (no Go
+        restart); the node program replaces and reconnects last — ordering matters,
+        because a self-upgrade restart would abort an in-flight runtime swap.
+        Either target may be ``None`` when the release only ships one of the two
+        for this platform/role, in which case that step is skipped.
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            raise RPCError(Code.INVALID_ARGUMENT, "node_id is required")
+        if runtime_target is None and node_target is None:
+            raise RPCError(
+                Code.INVALID_ARGUMENT,
+                "upgrade requires at least one of runtime_target / node_target",
+            )
+        runtime_result: dict | None = None
+        if runtime_target:
+            runtime_result = await self.runtime_upgrade_node(node_id, target=runtime_target)
+        node_result: dict | None = None
+        if node_target:
+            node_result = await self.self_upgrade_node(node_id, target=node_target)
+        return {
+            "node_id": node_id,
+            "runtime": runtime_result,
+            "node": node_result,
+            "accepted": True,
         }
 
     async def _store_runtime_version(self, node_id: str, version: str) -> None:
@@ -1211,6 +1760,26 @@ class NodeService:
         return resp
 
     # ── DispatchSession / DeleteNodeSession / SendSessionInput ──────────────────
+    @staticmethod
+    def _session_binding(spec: "pb.NodeCreateSession", session_id: str, node_id: str, status: str) -> NodeSessionBinding:
+        """Build the store binding for a dispatched session.
+
+        Shared by the fresh-dispatch path and the idempotent ``already exists``
+        rebind below so the two never drift on which fields are persisted.
+        """
+        return NodeSessionBinding(
+            session_id=session_id,
+            node_id=node_id,
+            project_id=(spec.project_id or "").strip(),
+            task_id=(spec.task_id or "").strip(),
+            editor_id=(spec.editor_id or "").strip(),
+            editor_session_id=(spec.editor_session_id or "").strip(),
+            provider=(spec.provider or "").strip(),
+            model=(spec.model or "").strip(),
+            mode=(spec.mode or "").strip(),
+            status=status,
+        )
+
     async def dispatch_session(self, req: "pb.DispatchSessionRequest") -> "pb.DispatchSessionResponse":
         if not req.HasField("session"):
             raise RPCError(Code.INVALID_ARGUMENT, "dispatch session: session spec is required")
@@ -1250,24 +1819,27 @@ class NodeService:
             msg = "node rejected the session"
             if ack is not None and (ack.error or "").strip():
                 msg = ack.error
+            # Idempotent dispatch: the node already holds this session id (a
+            # previous dispatch created it, but the caller lost its handle — the
+            # task row's node_session_id was cleared while the node kept the
+            # session). "already exists" means the session IS placed: adopt it
+            # (rebind + accepted) instead of rejecting, so a re-dispatch
+            # self-heals instead of terminalizing the task as error.
+            if ack is not None and "already exists" in msg.lower():
+                status = "provisioned" if spec.defer_start else "running"
+                await self.store.bind_session_to_node(
+                    self._session_binding(spec, session_id, node_id, status)
+                )
+                return pb.DispatchSessionResponse(
+                    session_id=session_id, node_id=node_id, accepted=True
+                )
             return pb.DispatchSessionResponse(
                 session_id=session_id, node_id=node_id, accepted=False, error=msg
             )
 
         status = "provisioned" if spec.defer_start else "running"
         await self.store.bind_session_to_node(
-            NodeSessionBinding(
-                session_id=session_id,
-                node_id=node_id,
-                project_id=(spec.project_id or "").strip(),
-                task_id=(spec.task_id or "").strip(),
-                editor_id=(spec.editor_id or "").strip(),
-                editor_session_id=(spec.editor_session_id or "").strip(),
-                provider=(spec.provider or "").strip(),
-                model=(spec.model or "").strip(),
-                mode=(spec.mode or "").strip(),
-                status=status,
-            )
+            self._session_binding(spec, session_id, node_id, status)
         )
         return pb.DispatchSessionResponse(session_id=session_id, node_id=node_id, accepted=True)
 

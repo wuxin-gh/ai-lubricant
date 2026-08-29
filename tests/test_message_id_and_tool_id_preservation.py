@@ -103,6 +103,67 @@ def test_convert_stream_to_anthropic_preserves_tool_use_id():
     assert tool_starts[0]["content_block"]["id"] == "toolu_abc"
 
 
+def test_merge_tool_calls_repeated_name_not_concatenated():
+    """部分上游（glm-5.2 等）在每个 arguments 分片里都重复带 function.name。
+
+    历史上 _merge_tool_calls 对 name 也用 += 累加，会把 "Grep" 拼成 "GrepGrepGrep..."。
+    name 与 id 一样是完整值，应覆盖；只有 arguments 是分片增量，才累加。
+    """
+    from message_utils import _merge_tool_calls
+
+    fragments = [
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": '{"-n": '}},
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": 'true, "output_mode": "'}},
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": 'content'}},
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": '", "pattern": "q'}},
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": '|t|'}},
+        {"index": 0, "id": "chatcmpl-tool-x", "type": "function",
+         "function": {"name": "Grep", "arguments": 't_id"}'}},
+    ]
+
+    merged = _merge_tool_calls(fragments)
+    assert len(merged) == 1
+    fn = merged[0]["function"]
+    # name 只覆盖不累加
+    assert fn["name"] == "Grep", fn["name"]
+    # arguments 分片正确拼接成合法 JSON
+    assert fn["arguments"] == '{"-n": true, "output_mode": "content", "pattern": "q|t|t_id"}', fn["arguments"]
+    assert merged[0]["id"] == "chatcmpl-tool-x"
+
+
+def test_convert_stream_to_anthropic_repeated_tool_name_stays_single():
+    """端到端：glm-5.2 风格的 tool_calls 多分片（每片重复带 name）流式转换后，
+    tool_use 块的 name 必须是单个 "Grep"，不能拼接。"""
+    async def gen():
+        yield _sse({"id": "chatcmpl-t2", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                            "function": {"name": "Grep", "arguments": '{"-n": '}}]
+        }, "finish_reason": None}]})
+        yield _sse({"id": "chatcmpl-t2", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "type": "function",
+                            "function": {"name": "Grep", "arguments": 'true}'}}]
+        }, "finish_reason": None}]})
+        yield _sse({"id": "chatcmpl-t2", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        yield "data: [DONE]\n\n"
+
+    events: list[str] = []
+    async def collect():
+        async for ev in convert_stream_to_anthropic(gen(), "m"):
+            events.append(ev)
+    asyncio.run(collect())
+
+    tool_starts = [d for d in _parse_events(events)
+                   if d.get("type") == "content_block_start"
+                   and d.get("content_block", {}).get("type") == "tool_use"]
+    assert tool_starts, events
+    assert tool_starts[0]["content_block"]["name"] == "Grep", tool_starts[0]["content_block"]
+
+
 # ---------------------------------------------------------------------------
 # openai_to_anthropic_response: 保留上游 id + sanitize tool_use id
 # ---------------------------------------------------------------------------

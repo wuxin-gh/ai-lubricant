@@ -20,7 +20,6 @@ import {
   Network,
   ScrollText,
   Server,
-  Settings,
   ShieldCheck,
   Store,
   Waypoints,
@@ -61,7 +60,7 @@ const NAV_SECTIONS: NavSection[] = [
     items: [
       { to: "/manager/projects", labelKey: "managerShell.nav.projects", fallback: "项目", icon: FolderGit2 },
       { to: "/manager/conversations", labelKey: "managerShell.nav.conversations", fallback: "对话", icon: MessagesSquare },
-      { to: "/manager/members", labelKey: "managerShell.nav.members", fallback: "成员", icon: IconUsersGroup },
+      { to: "/manager/members", labelKey: "managerShell.nav.members", fallback: "用户", icon: IconUsersGroup },
       { to: "/manager/resources", labelKey: "platformNav.resources", fallback: "资源中心", icon: Boxes },
       {
         to: "/manager/marketplace-admin",
@@ -95,8 +94,8 @@ const NAV_SECTIONS: NavSection[] = [
     fallback: "系统设置",
     items: [
       { to: "/manager/proxy-pool", labelKey: "platformNav.proxyPool", fallback: "代理池", icon: Network },
+      { to: "/manager/tunnel-schemes", labelKey: "platformNav.tunnelSchemes", fallback: "内网穿透", icon: Network },
       { to: "/manager/nodes", labelKey: "platformNav.nodes", fallback: "执行节点", icon: Server },
-      { to: "/manager/settings", labelKey: "managerShell.nav.settings", fallback: "设置", icon: Settings },
     ],
   },
 ]

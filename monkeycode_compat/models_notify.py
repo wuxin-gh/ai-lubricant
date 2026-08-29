@@ -74,3 +74,104 @@ class NotifySendLog(Model):
     class Meta:
         table = "mc_notify_send_logs"
         indexes = (("subscription_id",), ("status", "created_at"))
+
+
+class NotifySubscriptionRule(Model):
+    """A parameterized notification subscription owned by a user or team."""
+
+    id = fields.UUIDField(pk=True)
+    owner_type = fields.CharField(max_length=16, default="user")
+    owner_id = fields.UUIDField()
+    channel_id = fields.UUIDField()
+    event_type = fields.CharField(max_length=64)
+    filters = fields.JSONField(default=dict)
+    enabled = fields.BooleanField(default=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_notify_subscription_rules"
+        indexes = (("owner_type", "owner_id"), ("event_type",))
+
+
+class NotifyOutbox(Model):
+    """An outbound notification awaiting delivery.
+
+    Written by ``emit_notification`` at every hook site, drained by the notify
+    worker. Persisted so a process restart does not lose pending pushes: the
+    worker re-scans ``status='pending'`` rows on startup before flipping
+    ``_initialized`` and accepting new items into the in-memory queue.
+    """
+
+    id = fields.UUIDField(pk=True)
+    notification_id = fields.BigIntField(null=True)  # FK notifications.id (not a Tortoise model)
+    event_type = fields.CharField(max_length=64)
+    params = fields.JSONField(default=dict)
+    owner_type = fields.CharField(max_length=16, default="platform")
+    owner_id = fields.UUIDField(null=True)
+    status = fields.CharField(max_length=16, default="pending")  # pending/pushing/success/failed
+    attempt_count = fields.IntField(default=0)
+    last_error = fields.TextField(default="")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    started_at = fields.DatetimeField(null=True)
+    pushed_at = fields.DatetimeField(null=True)
+
+    class Meta:
+        table = "mc_notify_outbox"
+        indexes = (("status", "created_at"),)
+
+
+class NotifyEvent(Model):
+    """A configured event definition, independent from outbound channels."""
+
+    id = fields.UUIDField(pk=True)
+    owner_type = fields.CharField(max_length=16, default="platform")
+    owner_id = fields.UUIDField(null=True)
+    name = fields.CharField(max_length=128)
+    event_type = fields.CharField(max_length=64)
+    category = fields.CharField(max_length=32, default="general")
+    status = fields.CharField(max_length=16, default="active")  # active/disabled
+    effective_from = fields.DatetimeField(null=True)
+    effective_to = fields.DatetimeField(null=True)
+    daily_start = fields.CharField(max_length=8, null=True)  # HH:MM:SS
+    daily_end = fields.CharField(max_length=8, null=True)  # HH:MM:SS
+    trigger_condition = fields.JSONField(default=dict)
+    event_params = fields.JSONField(default=dict)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_notify_events"
+        indexes = (("owner_type", "owner_id"), ("event_type", "status"))
+
+
+class NotifyEventChannel(Model):
+    """Many-to-many binding between an event definition and a channel."""
+
+    id = fields.UUIDField(pk=True)
+    event_id = fields.UUIDField()
+    channel_id = fields.UUIDField()
+    enabled = fields.BooleanField(default=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_notify_event_channels"
+        unique_together = (("event_id", "channel_id"),)
+        indexes = (("event_id",), ("channel_id",))
+
+
+class NotifyEventState(Model):
+    """Runtime counter/window state for count and silence conditions."""
+
+    id = fields.UUIDField(pk=True)
+    event_id = fields.UUIDField()
+    fingerprint = fields.CharField(max_length=255)
+    window_started_at = fields.DatetimeField(null=True)
+    count = fields.IntField(default=0)
+    last_triggered_at = fields.DatetimeField(null=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_notify_event_states"
+        unique_together = (("event_id", "fingerprint"),)
+        indexes = (("event_id",),)

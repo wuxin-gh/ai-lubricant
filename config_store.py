@@ -113,6 +113,8 @@ class PostgresConfigStore:
         return self._providers_cache
 
     async def read_main_async(self) -> dict:
+        if PostgresClient.pool is None:
+            raise ConfigurationError("PostgreSQL 尚未初始化，无法读取主配置")
         data = await PostgresClient.get_config("main")
         if data is None:
             raise _main_config_missing_error()

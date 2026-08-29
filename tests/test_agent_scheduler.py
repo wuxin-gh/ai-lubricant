@@ -74,11 +74,14 @@ def test_add_job_inserts_and_registers(fake_db, scheduler):
     )
 
     sql, *params = fake_db.fetchrow.await_args.args
-    assert squash_sql(sql) == (
-        "INSERT INTO agent_scheduled_tasks(name, cron_expression, task_prompt, skill_id, enabled) "
-        "VALUES($1, $2, $3, $4, $5) RETURNING id"
-    )
-    assert params == ["daily triage", "0 9 * * *", "Summarize overnight incidents", 7, True]
+    # agent_id 早已在列里；user_id 是多用户隔离归属列；task_kind 起新增脚本型任务列。
+    flat = squash_sql(sql)
+    assert flat.startswith("INSERT INTO agent_scheduled_tasks(name, cron_expression, task_prompt")
+    assert "task_kind" in flat and "script_code" in flat and "approved_hash" in flat
+    assert flat.endswith("RETURNING id")
+    # prompt 型任务前 7 个入参与历史一致；脚本列取默认值。
+    assert params[:7] == ["daily triage", "0 9 * * *", "Summarize overnight incidents", 7, True, None, None]
+    assert params[7] == "prompt"  # task_kind 默认
     assert result == 42
     # APScheduler.add_job was called (enabled=True)
     scheduler._scheduler.add_job.assert_called_once()
@@ -104,6 +107,29 @@ def test_add_job_disabled_skips_apscheduler(fake_db, scheduler):
 def test_add_job_returns_zero_without_pool(reset_pool, scheduler):
     result = run(scheduler.add_job("n", "* * * * *", "task"))
     assert result == 0
+
+
+def test_add_job_backfills_user_id_from_agent_owner(fake_db, scheduler):
+    """AI 经 capability_call 建任务无 C 端 caller：add_job 按 agent_id 查 agents.user_id
+    补归属，否则 user_id 落 NULL 会被用户态列表过滤掉（用户自己看不到 AI 建的任务）。
+    """
+    # fetchrow 被调两次（先查 agents.user_id，再 INSERT RETURNING id），
+    # 同一个 return_value 两边都覆盖：owner 查询读 user_id，INSERT 读 id。
+    fake_db.fetchrow.return_value = {"id": 42, "user_id": "u-owner-9"}
+
+    run(scheduler.add_job(
+        name="ai task",
+        cron_expression="0 9 * * *",
+        task_prompt="x",
+        agent_id=5,
+        # user_id 不传（模拟 capability_call 路径）
+    ))
+
+    # 先查 agents.user_id，再 INSERT：INSERT 的 user_id 参数应为解析出的 owner。
+    insert_call = fake_db.fetchrow.await_args_list[-1]
+    _sql, *params = insert_call.args
+    assert params[6] == "u-owner-9"  # user_id 位置（name,cron,prompt,skill,enabled,agent_id,user_id,...）
+    assert params[5] == 5  # agent_id
 
 
 # ---------------------------------------------------------------------------
@@ -191,34 +217,32 @@ def test_run_now_noop_when_pool_is_none(reset_pool, scheduler):
 
 
 # ---------------------------------------------------------------------------
-# mark_result / set_next_run tests
+# _finalize_job tests (结果落库现在内联在执行链路，经 _finalize_job 收尾)
 # ---------------------------------------------------------------------------
 
 
-def test_mark_result_updates_db(fake_db, scheduler):
-    next_run_at = datetime(2026, 6, 21, 9, 0, tzinfo=timezone.utc)
-    run(scheduler.mark_result(11, "ok", next_run_at=next_run_at))
+def test_finalize_job_writes_result_and_health(fake_db, scheduler):
+    from agent import scheduler as sched_mod
+
+    run(sched_mod._finalize_job(
+        11, "0 9 * * *", "ok",
+        last_exit_code=0, last_stderr="", consecutive_failures=0,
+    ))
 
     sql, *params = fake_db.execute.await_args.args
     assert "UPDATE agent_scheduled_tasks" in sql
-    assert params == [11, "ok", next_run_at]
+    assert "last_result=$2" in sql
+    assert "last_exit_code=$4" in sql
+    # job_id, result_text, next_run, exit_code, stderr, failures, heal_history
+    assert params[0] == 11
+    assert params[1] == "ok"
+    assert params[3] == 0
 
 
-def test_set_next_run_updates_only_next_run(fake_db, scheduler):
-    next_time = datetime(2026, 6, 21, 9, 0, tzinfo=timezone.utc)
-    run(scheduler.set_next_run(7, next_time))
+def test_finalize_job_noop_when_pool_is_none(reset_pool, scheduler):
+    from agent import scheduler as sched_mod
 
-    sql, *params = fake_db.execute.await_args.args
-    assert squash_sql(sql) == "UPDATE agent_scheduled_tasks SET next_run_at=$2 WHERE id=$1"
-    assert params == [7, next_time]
-
-
-def test_mark_result_noop_when_pool_is_none(reset_pool, scheduler):
-    run(scheduler.mark_result(1, "ok"))
-
-
-def test_set_next_run_noop_when_pool_is_none(reset_pool, scheduler):
-    run(scheduler.set_next_run(1, datetime.now(timezone.utc)))
+    run(sched_mod._finalize_job(1, "0 9 * * *", "ok"))
 
 
 # ---------------------------------------------------------------------------

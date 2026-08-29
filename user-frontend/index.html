@@ -41,7 +41,9 @@
       })();
     </script>
     <!-- 必须在所有模块代码之前设置，确保 cap.js 使用本地 WASM 而非 CDN（jsdelivr.net 在国内不稳定） -->
-    <script>window.CAP_CUSTOM_WASM_URL = location.origin + "/captcha/cap_wasm.js";</script>
+    <!-- %BASE_URL% 由 Vite 在构建期替换成 base（dev 为 "/"，正式构建为 "/admin-static/"），
+         保证 WASM 与其余静态资源同前缀，不会被后端 SPA fallback 吞成 HTML。 -->
+    <script>window.CAP_CUSTOM_WASM_URL = location.origin + "%BASE_URL%captcha/cap_wasm.js";</script>
   </head>
   <body>
     <div id="root"></div>

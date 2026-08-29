@@ -120,12 +120,9 @@ export default function TerminalPage() {
     }
   }
 
+  // 进入页面拉一次 VM 信息即可：终端本身是长连接，VM 详情不需要定时轮询。
   useEffect(() => {
-    fetchVMInfo()
-    const interval = setInterval(() => {
-      fetchVMInfo()
-    }, 10000)
-    return () => clearInterval(interval)
+    void fetchVMInfo()
   }, [fetchVMInfo])
 
   

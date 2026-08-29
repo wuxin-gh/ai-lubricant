@@ -1,4 +1,5 @@
 import type { ChatMediaItem } from "@/api/agentClient"
+import { IconReload } from "@tabler/icons-react"
 import { Markdown } from "@/components/common/markdown"
 import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@/lib/utils"
@@ -9,6 +10,9 @@ export interface ChatTokenUsage {
   prompt_tokens: number
   completion_tokens: number
   total_tokens: number
+  cached_tokens?: number
+  cache_creation_tokens?: number
+  reasoning_tokens?: number
 }
 
 export interface ChatDisplayMessage {
@@ -67,14 +71,15 @@ function MediaGallery({ items }: { items: ChatMediaItem[] }) {
   )
 }
 
-export function ChatMessageBubble({ message }: { message: ChatDisplayMessage }) {
+export function ChatMessageBubble({ message, onRetry }: { message: ChatDisplayMessage; onRetry?: (message: ChatDisplayMessage) => void }) {
   const isUser = message.role === "user"
   const hasMedia = message.media && message.media.length > 0
+  const canRetry = !isUser && message.status === "error" && !!onRetry
   return (
-    <div className={cn("flex w-full", isUser ? "justify-start" : "justify-end")}>
+    <div className="flex w-full justify-start" data-message-id={message.id} data-message-role={isUser ? "user" : "assistant"}>
       <div
         className={cn(
-          "max-w-[80%] rounded-lg px-4 py-2.5 text-sm",
+          "max-w-[85%] rounded-lg px-4 py-2.5 text-sm",
           isUser ? "bg-primary text-primary-foreground" : "bg-muted",
         )}
       >
@@ -94,6 +99,15 @@ export function ChatMessageBubble({ message }: { message: ChatDisplayMessage }) 
         {hasMedia && <MediaGallery items={message.media!} />}
         {message.error && (
           <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-xs text-destructive">{message.error}</div>
+        )}
+        {canRetry && (
+          <button
+            type="button"
+            className="mt-2 inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+            onClick={() => onRetry?.(message)}
+          >
+            <IconReload className="size-3" /> 重试
+          </button>
         )}
         {message.role === "assistant" && (message.model || message.usage || message.createdAt) && (
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
@@ -116,10 +130,18 @@ export function ChatMessageBubble({ message }: { message: ChatDisplayMessage }) 
   )
 }
 
-export function ChatMessageList({ messages }: { messages: ChatDisplayMessage[] }) {
+export function ChatMessageList({ messages, onRetry }: { messages: ChatDisplayMessage[]; onRetry?: (message: ChatDisplayMessage) => void }) {
+  // 只有最后一条 assistant 消息可重试：重放历史中间轮会破坏上下文。
+  const lastAssistantId = [...messages].reverse().find((m) => m.role === "assistant")?.id
   return (
     <div className="flex w-full flex-col gap-4 px-5 py-6">
-      {messages.map((message) => <ChatMessageBubble key={message.id} message={message} />)}
+      {messages.map((message) => (
+        <ChatMessageBubble
+          key={message.id}
+          message={message}
+          onRetry={onRetry && message.id === lastAssistantId ? onRetry : undefined}
+        />
+      ))}
     </div>
   )
 }

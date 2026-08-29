@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import shutil
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -116,93 +117,100 @@ def _is_builtin(service: dict) -> bool:
 _INSTALL_NOT_READY_STATES = frozenset({"configuring", "starting", "testing", "error"})
 
 
-async def resolve_effective_services(agent_mcp_servers: list[dict] | None) -> list[dict]:
-    """解析 agent 的有效 MCP 服务集。
+async def resolve_effective_services(principal_id: int | None) -> list[dict]:
+    """解析 agent 的有效 MCP 服务集——完全由绑定 principal 的授权推导。
 
-    规则（对齐 plan，数据层合并后简化）：
-      - 所有 enabled 的内置服务默认入选，除非 agent 在 mcp_servers 里对该内置项
-        显式写了 enabled=False（用户在编辑器取消勾选内置）。
-      - 并上 agent 显式勾选的非内置服务（service_id 命中且服务本身 enabled）。
-        老数据只存 name 的条目按 name 兼容匹配一次。
-    存量 agent（mcp_servers 里没有内置条目）→ 内置默认挂上，满足「自动生效」。
+    agent 不再自带 MCP 服务清单（原 agents.mcp_servers 已删）：它只关联一个 MCP
+    principal（agents.mcp_user_id），挂哪些服务由该 principal 被授权了什么决定。
+    与网关判权（sse_gateway._check_service_auth）同源，避免「列表里有工具但调用被 403」。
+
+    规则：
+      - principal_id 为 None（未绑定）→ 无 MCP 工具。
+      - 内置工具服务按 param 判权：cdp-bridge 需 principal 有 cdp_client_id param，
+        mail 需有 mail_account_id param（param 值即它能操作的那个客户端/账户）。
+      - 其余服务（含内置 marketplace-status 与普通 custom/sse/stdio）按服务级授权
+        判权：principal 在 mcp_service_users 里被授权该服务才挂。
+      - 服务本身必须 enabled，且过就绪门（安装中/失败、node_hosted 宿主已死均排除）。
 
     返回项直接复用 mcp_plugin_store 的 service dict（含 tools_cache/id/auth/headers 等）；
     kind 由 DB 行自带（builtin/custom/sse/stdio），MCPManager 不再分派，全部过 _gateway_rpc。
     """
     import mcp_plugin_store
+    # 判权 param 映射的规范来源在网关；函数内惰性导入，避免模块加载期循环依赖。
+    from mcp_runtime.sse_gateway import _BUILTIN_SERVICE_PARAM_KEY
 
-    try:
-        all_services = await mcp_plugin_store.list_services()
-    except Exception as exc:  # noqa: BLE001 — DB 不可用时不阻断 agent，退化为无 MCP
-        logger.warning("[mcp] list_services failed, no MCP tools attached: %s", exc)
+    if principal_id is None:
         return []
 
-    enabled_services = [s for s in all_services if s.get("enabled")]
-    agent_items = agent_mcp_servers or []
+    try:
+        # 三个独立维度各自 try/except 退化为「该维度无授权」，但彼此并发：agent
+        # 启动每次展开都走这里，串行会把三段 Redis/DB 往返叠成 sum。
+        services_result, params_result, granted_result = await asyncio.gather(
+            mcp_plugin_store.list_services(),
+            mcp_plugin_store.list_principal_params(int(principal_id)),
+            mcp_plugin_store.list_services_for_mcp_user(int(principal_id)),
+            return_exceptions=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — gather 内异常已 return_exceptions，这里只兜未覆盖的
+        logger.warning("[mcp] effective services prefetch failed principal=%s: %s", principal_id, exc)
+        return []
 
-    # agent 侧每条勾选记录可能带 service_id（新格式）或只有 name（老格式）。
-    # 同时建 id→enabled 与 name→enabled 两张表；匹配服务时优先按 id，id 未命中再按 name。
-    id_enabled: dict[int, bool] = {}
-    name_enabled: dict[str, bool] = {}
-    for item in agent_items:
-        if not isinstance(item, dict):
-            continue
-        is_on = item.get("enabled", True)
-        sid = item.get("service_id") or item.get("id")
-        if isinstance(sid, int):
-            id_enabled[sid] = is_on
-        name = item.get("name")
-        if name:
-            name_enabled[str(name)] = is_on
+    if isinstance(services_result, Exception):
+        logger.warning("[mcp] list_services failed, no MCP tools attached: %s", services_result)
+        return []
+    all_services = services_result
+    if isinstance(params_result, Exception):
+        logger.warning("[mcp] list_principal_params failed principal=%s: %s", principal_id, params_result)
+        params = []
+    else:
+        params = params_result
+    if isinstance(granted_result, Exception):
+        logger.warning("[mcp] list_services_for_mcp_user failed principal=%s: %s", principal_id, granted_result)
+        granted_ids = set()
+    else:
+        granted_ids = set(granted_result)
 
-    def _agent_preference(svc: dict) -> bool | None:
-        """返回 agent 对该服务的显式偏好：True=勾选 False=停用 None=未表态。"""
-        sid = svc.get("id")
-        if sid is not None and sid in id_enabled:
-            return id_enabled[sid]
-        name = svc.get("name")
-        if name and name in name_enabled:
-            return name_enabled[name]
-        return None
+    param_keys = {str(p.get("param_key") or "") for p in params if p.get("param_key")}
 
     effective: list[dict] = []
-    for svc in enabled_services:
-        pref = _agent_preference(svc)
-        if _is_builtin(svc):
-            # 市场管理包含 GitHub 写能力，绝不随内置服务默认注入；只有 Agent
-            # 配置中显式启用才可见。其他历史内置保持默认挂载兼容性。
-            if svc.get("name") == "marketplace-status":
-                if pref is True:
-                    effective.append(svc)
+    for svc in all_services:
+        if not svc.get("enabled"):
+            continue
+        name = svc.get("name") or ""
+        required_param = _BUILTIN_SERVICE_PARAM_KEY.get(name)
+        if required_param is not None:
+            # 内置工具服务：有对应 param 才代表这个 principal 能操作某个具体资源。
+            if required_param not in param_keys:
                 continue
-            if pref is False:
-                continue  # 用户对该 agent 显式停用了内置服务
             effective.append(svc)
-        else:
-            if pref is True:
-                # 就绪门：挡住「明确处于安装中或安装失败」的全局服务，避免 agent 拿到装了
-                # 一半的 MCP 在 registry.call_tool 抛 KeyError("plugin not loaded")。
-                #
-                # 注意是黑名单而非白名单：存量服务（本功能上线前建的）没有 install_state，
-                # DB 默认 'created'，若要求必须等于 ready 会让现有可用服务突然对 agent 消失。
-                # session 形态不经服务端 registry（编辑器 CLI 自己在节点拉起），不受此门约束。
-                scope = svc.get("deploy_scope") or "server"
-                state = svc.get("install_state")
-                if scope != "session" and state in _INSTALL_NOT_READY_STATES:
-                    logger.info(
-                        "[mcp] service %s install_state=%s, not ready for agent",
-                        svc.get("name"), state,
-                    )
-                    continue
-                # node_hosted（形态 C）多一道门：进程在节点上，节点掉线后 install_state
-                # 可能还停在 ready，但隧道已经不通。host_status 是那个真相源。
-                if scope == "node_hosted" and svc.get("host_status") == "dead":
-                    logger.info(
-                        "[mcp] node-hosted service %s host is dead, not ready for agent",
-                        svc.get("name"),
-                    )
-                    continue
-                effective.append(svc)
+            continue
+
+        sid = svc.get("id")
+        if sid is None or sid not in granted_ids:
+            continue
+        # 就绪门：挡住「明确处于安装中或安装失败」的服务，避免 agent 拿到装了一半的
+        # MCP 在 registry.call_tool 抛 KeyError("plugin not loaded")。
+        #
+        # 注意是黑名单而非白名单：存量服务（本功能上线前建的）没有 install_state，
+        # DB 默认 'created'，若要求必须等于 ready 会让现有可用服务突然对 agent 消失。
+        # session 形态不经服务端 registry（编辑器 CLI 自己在节点拉起），不受此门约束。
+        scope = svc.get("deploy_scope") or "server"
+        state = svc.get("install_state")
+        if scope != "session" and state in _INSTALL_NOT_READY_STATES:
+            logger.info(
+                "[mcp] service %s install_state=%s, not ready for agent",
+                svc.get("name"), state,
+            )
+            continue
+        # node_hosted（形态 C）多一道门：进程在节点上，节点掉线后 install_state
+        # 可能还停在 ready，但隧道已经不通。host_status 是那个真相源。
+        if scope == "node_hosted" and svc.get("host_status") == "dead":
+            logger.info(
+                "[mcp] node-hosted service %s host is dead, not ready for agent",
+                svc.get("name"),
+            )
+            continue
+        effective.append(svc)
     return effective
 
 
@@ -218,12 +226,17 @@ class MCPManager:
         self,
         server_configs: list[dict[str, Any]] | None = None,
         service_tokens: dict[str, str] | None = None,
+        cdp_session_id: str = "",
     ):
         self.configs = [MCPServerConfig.from_dict(c) for c in (server_configs or [])]
         self.tools: dict[str, MCPTool] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         # service_name -> token（服务开启鉴权时，SSE/RPC 用它带 ?token= / Bearer）。
         self._service_tokens: dict[str, str] = dict(service_tokens or {})
+        # One logical holder per Agent runtime. It survives multiple MCP tool calls
+        # so scan -> execute -> wait owns the same CDP tab until this manager closes.
+        self.lease_id = f"agent:{uuid.uuid4().hex[:16]}"
+        self.cdp_session_id = str(cdp_session_id or "")
 
     async def test_config(self, config: MCPServerConfig) -> dict[str, Any]:
         """Validate that the MCP service config is usable enough to attempt launch/connect."""
@@ -256,12 +269,14 @@ class MCPManager:
         return {"ok": False, "error": f"Unsupported transport: {config.transport}"}
 
     async def test_all(self) -> list[dict[str, Any]]:
-        results = []
-        for cfg in self.configs:
-            result = await self.test_config(cfg)
+        # 并发探测每个 MCP server：test_config 是独立的网络 IO，串行会把耗时
+        # 叠加成 sum；gather 让总耗时≈最慢一个。单条失败不拖垮其余。
+        results = await asyncio.gather(
+            *[self.test_config(cfg) for cfg in self.configs]
+        )
+        for cfg, result in zip(self.configs, results):
             result["name"] = cfg.name
-            results.append(result)
-        return results
+        return list(results)
 
     async def discover_tools(self, config: MCPServerConfig) -> list[MCPTool]:
         """Discover tools via MCP-over-SSE tools/list.
@@ -292,9 +307,13 @@ class MCPManager:
         return tools
 
     async def discover_all_tools(self) -> list[MCPTool]:
+        # 并发发现：每个 server 的 tools/list 是独立网络 IO，串行会把启动
+        # 延迟叠成 sum。失败已在 discover_tools 内兜底成空数组，gather 安全。
+        per_service = await asyncio.gather(
+            *[self.discover_tools(cfg) for cfg in self.configs]
+        )
         all_tools: list[MCPTool] = []
-        for cfg in self.configs:
-            tools = await self.discover_tools(cfg)
+        for cfg, tools in zip(self.configs, per_service):
             for tool in tools:
                 self.tools[f"{cfg.name}__{tool.name}"] = tool
             all_tools.extend(tools)
@@ -355,9 +374,16 @@ class MCPManager:
     async def _sse_call(self, service_name: str, tool_name: str, arguments: dict[str, Any]) -> list[dict]:
         """经进程内网关执行 tools/call，返回 result.content 列表。"""
         token = self._service_tokens.get(service_name, "")
-        payload = await self._gateway_rpc(
-            service_name, "tools/call", {"name": tool_name, "arguments": arguments}, token
-        )
+        from mcp_runtime.plugin_loader import current_cdp_holder, current_cdp_session_id
+        holder_token = current_cdp_holder.set(self.lease_id)
+        session_token = current_cdp_session_id.set(self.cdp_session_id)
+        try:
+            payload = await self._gateway_rpc(
+                service_name, "tools/call", {"name": tool_name, "arguments": arguments}, token
+            )
+        finally:
+            current_cdp_session_id.reset(session_token)
+            current_cdp_holder.reset(holder_token)
         content = payload.get("content")
         if isinstance(content, list):
             return content
@@ -371,7 +397,15 @@ class MCPManager:
         return tools if isinstance(tools, list) else []
 
     async def close(self) -> None:
-        """Stop any subprocesses launched by the manager."""
+        """Stop any subprocesses launched by the manager and release CDP leases."""
+        # Release any CDP tab leases this Agent runtime acquired under its holder.
+        # In-process driver lives in mcp_builtin.cdp_bridge.server; missing driver
+        # or import failure must never block agent teardown.
+        try:
+            from mcp_builtin.cdp_bridge.server import release_holder
+            release_holder(self.lease_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[mcp] release_holder %s failed: %s", self.lease_id, exc)
         for proc in list(self._processes.values()):
             if proc.returncode is None:
                 proc.terminate()

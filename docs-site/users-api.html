@@ -13,11 +13,14 @@
   <div class="nav-group">产品</div><nav>
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -80,6 +83,7 @@
   <li>同时支持 <code>/v1/messages</code> 与无前缀的 <code>/messages</code>。</li>
   <li>错误返回 Anthropic 格式：<code>{"type":"error","error":{"type":"...","message":"..."}}</code>。</li>
   <li><strong>同协议直通：</strong>当上游渠道本身就是 Anthropic 协议、且流式与非流式形态一致时，平台原样转发上游 SSE/JSON，保留 <code>signature</code>、<code>cache_control</code>、content block 顺序、<code>citations</code> 等全部字段，不做重写。</li>
+  <li><strong>连接复用：</strong>平台复用出站连接池，避免每次请求重复建立 TCP/TLS 连接，减少握手等待，让高频 LLM 请求更快返回。</li>
   <li>只有跨协议路径（例如客户端发 Anthropic、上游是 OpenAI）才做字段映射：<code>thinking</code> 与 <code>reasoning_content</code> 双向转换、工具调用与 <code>finish_reason</code> 映射。</li>
   <li>关闭思考一律通过<strong>省略参数</strong>表达，不会向上游注入 <code>reasoning_effort: none</code> 之类的非标准值污染请求。</li>
 </ul>

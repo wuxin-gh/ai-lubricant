@@ -19,6 +19,11 @@ const en = {
       copySuccess: "Code copied to clipboard",
       copyFailed: "Failed to copy code",
     },
+    imagePreview: {
+      defaultAlt: "Image",
+      open: "Preview image: {{name}}",
+      loadFailed: "Failed to load image",
+    },
     markdownEditor: {
       uploadSuccess: "Image uploaded",
       uploadFailedWithMessage: "Image upload failed: {{message}}",
@@ -76,6 +81,9 @@ const en = {
     status: {
       offline: "Offline",
       unknown: "Unknown",
+    },
+    fallback: {
+      newTask: "New task",
     },
     model: {
       basic: "Basic model",
@@ -1295,6 +1303,9 @@ const en = {
         unbound: "Unbound",
         description: "Subscribe to task notifications to avoid losing work files after tasks are automatically stopped.",
       },
+      notifyCenter: {
+        description: "In-app notification center (bell + app push). Only events subscribed to this channel reach the center.",
+      },
       dialog: {
         addTitle: "Add receiver",
         editTitle: "Edit receiver",
@@ -1901,6 +1912,7 @@ const en = {
       title: "Clients for every platform",
       description: "Web, desktop, and mobile clients connect to the same AI development capabilities. When you switch devices, you do not need to rebuild your workflow.",
       action: "Download",
+      fallback: "Slow in China? Use GitHub mirror",
       clients: {
         windows: "Windows client",
         macos: "macOS client",
@@ -2502,7 +2514,7 @@ const en = {
       projects: "Projects",
       tasks: "Tasks",
       conversations: "Conversations",
-      members: "Members and permissions",
+      members: "Users",
       skills: "Skills",
       mcp: "MCP",
       settings: "Settings",
@@ -3228,7 +3240,6 @@ const en = {
       update_custom_provider: "Update channel",
       delete_provider: "Delete channel",
       toggle_provider: "Enable/disable channel",
-      update_clear_conversation: "Update channel conversation cleanup",
       update_limit_policy: "Update rate-limit policy",
       replace_provider_models: "Replace channel models",
       upsert_provider_model: "Upsert channel model",
@@ -3323,7 +3334,6 @@ const en = {
       description: "Tasks created by team members will appear here with status and activity time.",
     },
     fallback: {
-      unnamedTask: "Untitled task",
       unlinkedProject: "No linked project",
     },
     createdAt: "Created at {{time}}",
@@ -3392,6 +3402,25 @@ const en = {
       fetchEditorsFailed: "Failed to load editors",
     },
   },
+  loginMethods: {
+    title: "Login methods",
+    add: "Add login method",
+    edit: "Edit login method",
+    created: "Login method created",
+    deleted: "Login method deleted",
+    deleteFailed: "Failed to delete",
+    empty: "No login methods yet. Click \"Add login method\" to create one.",
+    builtin: "Built-in",
+    alwaysAvailable: "Always available",
+    loading: "Loading…",
+    type: "Type",
+    types: {
+      oidc: "OIDC",
+      oauth_github: "GitHub",
+      oauth_google: "Google",
+      password: "Password",
+    },
+  },
   managerOidc: {
     title: "Enterprise sign-in",
     actions: {
@@ -3421,17 +3450,27 @@ const en = {
       title: "Enterprise sign-in configuration",
       description: "Configure enterprise OIDC identity provider sign-in for team members.",
     },
+    sections: {
+      identity: "Identity provider",
+      access: "Member access",
+      endpoints: "Integration",
+    },
     fields: {
       enabled: "Enable enterprise sign-in",
+      enabledHint: "When on, the login page shows the enterprise sign-in button; when off, only password sign-in is allowed.",
       autoCreateMember: "Allow automatic member creation",
+      autoCreateMemberHint: "First enterprise sign-in auto-creates a platform account and joins this team; when off, unbound identities are rejected.",
       passwordLogin: "Allow password sign-in",
+      passwordLoginHint: "When off, bound members can only sign in via enterprise SSO, not by password.",
       displayName: "Sign-in button label",
       clientSecret: "Client Secret",
       emailDomain: "Email domain restriction",
       teamLoginUrl: "Team sign-in URL",
+      endpointsHint: "Copy these two values into the identity provider's configuration.",
     },
     placeholders: {
       keepSecret: "Leave empty to keep unchanged",
+      displayName: "e.g. Enterprise account",
     },
     toast: {
       copied: "Copied",
@@ -3482,6 +3521,9 @@ const en = {
     },
     fallback: {
       unnamed: "Unnamed",
+    },
+    notifyCenter: {
+      description: "In-app notification center (bell + app push). Only events subscribed to this channel reach the center.",
     },
     namePlaceholder: "Example: {{receiver}}-1",
     secretPlaceholder: "Used for signature verification. Optional for DingTalk, Lark, and WeCom bots.",
@@ -3756,7 +3798,6 @@ const en = {
       title: "Concurrent task limit reached",
       description: "The concurrency limit has been reached. Stop one of the tasks below and try again.",
       empty: "No running tasks",
-      unnamedTask: "Untitled task",
       stop: "Stop",
     },
     voice: {
@@ -4074,6 +4115,10 @@ const en = {
       continueTask: "Continue the previous task",
       repairing: "Repairing",
       repair: "Try repair",
+      retryTip: "Resend the message that just failed",
+      retry: "Retry",
+      retrying: "Retrying",
+      retryFailed: "Retry failed",
     },
     askUser: {
       queued: "Will send after reconnecting",

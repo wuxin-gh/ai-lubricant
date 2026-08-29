@@ -19,6 +19,7 @@ export interface ModelMetadataEntry extends Record<string, unknown> {
   function_calling?: boolean;
   auto_search?: boolean;
   auto_thinking?: boolean;
+  is_thinking?: boolean;
   capabilities?: Record<string, unknown>;
   icon_url?: string;
 }
@@ -59,6 +60,7 @@ export interface UpdateModelMetadataBody {
   multimodal?: string[];
   function_calling?: boolean;
   auto_thinking?: boolean;
+  is_thinking?: boolean;
   auto_search?: boolean;
   capabilities?: Record<string, unknown>;
   icon_url?: string;
@@ -93,9 +95,19 @@ export interface TokenizerRule {
   name: string;
   enabled: boolean;
   pattern: string;
-  type: "chars" | "tiktoken";
+  type: "chars" | "tiktoken" | "huggingface";
+  /** chars：非 CJK 字符的字符/token 比。 */
   chars_per_token?: number;
+  /** chars：CJK 字符单独计权（每字符约占 1 个 token，与拉丁文本差一个数量级）。 */
+  cjk_chars_per_token?: number;
+  /** tiktoken 编码器；huggingface 类型下作为词表缺失时的降级编码器。 */
   encoding?: string;
+  /** huggingface 词表仓库，形如 zai-org/GLM-5.2。需先预热落盘。 */
+  repo?: string;
+  /** 计数结果乘的校准系数。闭源模型拿不到真词表，靠系数贴合上游真实口径。 */
+  calibration?: number;
+  /** 是否叠加 messages 每条固定结构开销。 */
+  structural?: boolean;
 }
 
 export interface TokenizerRulesConfig {
@@ -201,6 +213,31 @@ export async function syncModelsDevMetadata(
 ): Promise<ImportSyncResponse> {
   const response = await request.post<ImportSyncResponse>(
     "/admin/model-metadata/modelsdev/sync",
+    { targets },
+  );
+  return response.data;
+}
+
+/**
+ * 拉取 llm-metadata 模型目录
+ * GET /admin/model-metadata/llm-metadata/fetch
+ */
+export async function fetchLlmMetadataCatalog(): Promise<{ items: ModelsDevCatalogItem[]; providers?: string[] }> {
+  const response = await request.get<{ items: ModelsDevCatalogItem[]; providers?: string[] }>(
+    "/admin/model-metadata/llm-metadata/fetch",
+  );
+  return response.data;
+}
+
+/**
+ * 从 llm-metadata 同步元数据
+ * POST /admin/model-metadata/llm-metadata/sync
+ */
+export async function syncLlmMetadataMetadata(
+  targets: { provider: string; source_id: string; model_id: string }[],
+): Promise<ImportSyncResponse> {
+  const response = await request.post<ImportSyncResponse>(
+    "/admin/model-metadata/llm-metadata/sync",
     { targets },
   );
   return response.data;

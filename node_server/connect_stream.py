@@ -207,6 +207,10 @@ async def node_connect_asgi(scope: dict, receive, send, service: NodeService) ->
         conn.send(await service.public_ip_lookup_config_frame())
     except Exception as exc:  # noqa: BLE001
         logger.debug("[nodeserver] enqueue public-ip config for {} failed: {}", record.id, exc)
+    try:
+        conn.send(await service.node_proxy_config_frame(record.id))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[nodeserver] enqueue node proxy config for {} failed: {}", record.id, exc)
 
     # Host terminals outlive the NodeConnect stream. Reattach any that the node
     # still has alive so a reconnect keeps cwd and foreground processes instead

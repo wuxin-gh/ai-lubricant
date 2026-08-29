@@ -172,16 +172,10 @@ export interface GatewayModelOption {
   label: string
 }
 
-export async function fetchGatewayModels(): Promise<GatewayModelOption[]> {
-  const resp = await fetch("/v1/models", { credentials: "include" })
-  if (!resp.ok) return []
-  const body = await resp.json().catch(() => null)
-  const data = Array.isArray(body?.data) ? body.data : []
-  return data
-    .map((item: { id?: string }) => String(item?.id || ""))
-    .filter(Boolean)
-    .map((id: string) => ({ value: id, label: id }))
-}
+// 运行时模型目录一律按执行 Key 取（agentClient.listRuntimeModelOptions →
+// /agent/chat/models?api_key_id=）。这里不再提供无 Key 范围的 /v1/models 拉取：
+// /v1/models 只服务带 Authorization / x-api-key 头的网关客户端，控制台用 session
+// cookie 调它拿不到任何 Key 级过滤，会把不该给的模型露给用户。
 
 // 编辑器一律归属项目：全局 /api/v1/users/editors 的 list/get/create/update/delete/session
 // 用户侧入口已下线，改走项目级 /projects/{id}/editors 接口（见下方 project-scoped 区块）。

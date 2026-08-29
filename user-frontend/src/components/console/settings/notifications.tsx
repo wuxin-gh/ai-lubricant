@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -48,8 +47,6 @@ import { IconPencil, IconTrash } from "@tabler/icons-react"
 import {
   Api,
   ConstsNotifyChannelKind,
-  type ConstsNotifyEventType,
-  type ConstsNotifyEventTypeInfo,
   type DomainNotifyChannel,
 } from "@/api/Api"
 import Icon from "@/components/common/Icon"
@@ -104,9 +101,7 @@ export default function Notifications() {
   const { t } = useTranslation()
   const { user, reloadUser } = useCommonData()
   const [channels, setChannels] = useState<DomainNotifyChannel[]>([])
-  const [eventTypes, setEventTypes] = useState<ConstsNotifyEventTypeInfo[]>([])
   const [loadingChannels, setLoadingChannels] = useState(true)
-  const [loadingEventTypes, setLoadingEventTypes] = useState(true)
   const [addDialogOpen, setAddDialogOpen] = useState(false)
   const [wechatMpBindDialogOpen, setWechatMpBindDialogOpen] = useState(false)
   const [wechatMpUnbindDialogOpen, setWechatMpUnbindDialogOpen] = useState(false)
@@ -122,18 +117,17 @@ export default function Notifications() {
   const [formName, setFormName] = useState("")
   const [formWebhookUrl, setFormWebhookUrl] = useState("")
   const [formSecret, setFormSecret] = useState("")
-  const [formEventTypes, setFormEventTypes] = useState<ConstsNotifyEventType[]>([])
 
   const api = new Api()
   const getReceiverTypeLabel = (type: ReceiverType): string =>
     t(`consoleSettings.notifications.receiverTypes.${type}`)
 
+  // Webhook / DingTalk / Feishu / WeCom channels are a plain outbound POST and
+  // work in every edition, so loading them must NOT be gated on the online
+  // edition — that gate left the whole receiver list permanently empty in
+  // offline builds (``pnpm dev`` and ``build:offline``). Only the WeChat MP card
+  // below stays online-only, since it needs a public account to obtain an openid.
   const loadChannels = async () => {
-    if (!IS_ONLINE_EDITION) {
-      setLoadingChannels(false)
-      return
-    }
-
     setLoadingChannels(true)
     try {
       const res = await api.api.v1UsersNotifyChannelsList()
@@ -147,28 +141,8 @@ export default function Notifications() {
     }
   }
 
-  const loadEventTypes = async () => {
-    if (!IS_ONLINE_EDITION) {
-      setLoadingEventTypes(false)
-      return
-    }
-
-    setLoadingEventTypes(true)
-    try {
-      const res = await api.api.v1UsersNotifyEventTypesList()
-      if (res.data?.code === 0 && res.data?.data) {
-        setEventTypes(res.data.data)
-      }
-    } catch {
-      toast.error(t("consoleSettings.notifications.toast.loadEventTypesFailed"))
-    } finally {
-      setLoadingEventTypes(false)
-    }
-  }
-
   useEffect(() => {
     loadChannels()
-    loadEventTypes()
   }, [])
 
   const resetForm = () => {
@@ -176,7 +150,6 @@ export default function Notifications() {
     setFormName("")
     setFormWebhookUrl("")
     setFormSecret("")
-    setFormEventTypes([])
     setEditingChannel(null)
   }
 
@@ -191,7 +164,6 @@ export default function Notifications() {
     setFormName(ch.name ?? "")
     setFormWebhookUrl(ch.webhook_url ?? "")
     setFormSecret("")
-    setFormEventTypes(ch.event_types ?? [])
     setAddDialogOpen(true)
   }
 
@@ -202,10 +174,6 @@ export default function Notifications() {
     }
     if (!formWebhookUrl.trim()) return
     const name = formName.trim()
-    if (formEventTypes.length === 0) {
-      toast.error(t("consoleSettings.notifications.toast.eventRequired"))
-      return
-    }
 
     setSaving(true)
     try {
@@ -215,7 +183,6 @@ export default function Notifications() {
           {
             name,
             webhook_url: formWebhookUrl.trim(),
-            event_types: formEventTypes,
             ...(formSecret.trim() && { secret: formSecret.trim() }),
           }
         )
@@ -232,7 +199,6 @@ export default function Notifications() {
           kind: toApiKind(formType),
           name,
           webhook_url: formWebhookUrl.trim(),
-          event_types: formEventTypes,
           ...(formSecret.trim() && { secret: formSecret.trim() }),
         })
         if (res.data?.code === 0) {
@@ -311,38 +277,28 @@ export default function Notifications() {
     }
   }
 
-  const toggleEventType = (et: ConstsNotifyEventType) => {
-    setFormEventTypes((prev) =>
-      prev.includes(et) ? prev.filter((e) => e !== et) : [...prev, et]
-    )
-  }
-
-  const getEventTypeLabel = (type: ConstsNotifyEventType) => {
-    return eventTypes.find((e) => e.type === type)?.name ?? type
-  }
-
   const listChannels = () => (
     <ItemGroup className="flex flex-col gap-4">
-      {channels.map((ch) => (
+      {channels.map((ch) => {
+        // Notify center: built-in channel, no webhook/secret, cannot be renamed
+        // or removed — it is only ever bound/unbound from the event editor.
+        const builtin = ch.kind === ConstsNotifyChannelKind.NotifyChannelNotifyCenter
+        return (
         <Item key={ch.id} variant="outline" className="hover:border-primary/50" size="sm">
           <ItemMedia className="hidden sm:flex">
             <div className="flex size-9 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-              {getReceiverTypeIcon(fromApiKind(ch.kind))}
+              {builtin ? <Bell className="size-4" /> : getReceiverTypeIcon(fromApiKind(ch.kind))}
             </div>
           </ItemMedia>
           <ItemContent>
             <ItemTitle>{ch.name ?? t("consoleSettings.notifications.fallback.unnamed")}</ItemTitle>
             <ItemDescription className="break-all">
-              {t("consoleSettings.notifications.channelDescription", {
-                receiver: getReceiverTypeLabel(fromApiKind(ch.kind)),
-                events: (ch.event_types ?? []).length > 0
-                  ? (ch.event_types ?? [])
-                      .map((eventType) => getEventTypeLabel(eventType))
-                      .join(t("consoleSettings.notifications.eventSeparator"))
-                  : t("consoleSettings.notifications.none"),
-              })}
+              {builtin
+                ? t("consoleSettings.notifications.notifyCenter.description")
+                : ch.webhook_url || getReceiverTypeLabel(fromApiKind(ch.kind))}
             </ItemDescription>
           </ItemContent>
+          {builtin ? null : (
           <ItemActions>
             <Button
               variant="ghost"
@@ -373,8 +329,9 @@ export default function Notifications() {
               </DropdownMenuContent>
             </DropdownMenu>
           </ItemActions>
+          )}
         </Item>
-      ))}
+      )})}
     </ItemGroup>
   )
 
@@ -449,7 +406,6 @@ export default function Notifications() {
           variant="outline"
           size="sm"
           onClick={openAddDialog}
-          disabled={loadingEventTypes || eventTypes.length === 0}
         >
           <CirclePlus className="size-4" />
           {t("consoleSettings.notifications.actions.addReceiver")}
@@ -536,37 +492,6 @@ export default function Notifications() {
                 {t("consoleSettings.notifications.secretDescription")}
               </p>
             </div>
-            <div className="space-y-2">
-              <Label>{t("consoleSettings.notifications.labels.events")}</Label>
-              <div className="flex flex-col gap-2 rounded-lg border p-3">
-                {eventTypes.length === 0 ? (
-                  <span className="text-sm text-muted-foreground">{t("consoleSettings.notifications.noEventTypes")}</span>
-                ) : (
-                  eventTypes.map((et) => (
-                    <div
-                      key={et.type}
-                      className="flex cursor-pointer items-start gap-2 text-sm"
-                      onClick={() => toggleEventType(et.type!)}
-                    >
-                      <Checkbox
-                        checked={formEventTypes.includes(et.type!)}
-                        onCheckedChange={() => toggleEventType(et.type!)}
-                        className="mt-0.5 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                      <span className="flex flex-col gap-0.5">
-                        <span>{et.name ?? et.type}</span>
-                        {et.description && (
-                          <span className="text-xs text-muted-foreground">
-                            {et.description}
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddDialogOpen(false)}>
@@ -577,7 +502,6 @@ export default function Notifications() {
               disabled={
                 !formName.trim() ||
                 !formWebhookUrl.trim() ||
-                formEventTypes.length === 0 ||
                 saving
               }
             >

@@ -31,7 +31,7 @@ type unixPTY struct {
 // operator gets their normal profile/prompt, matching an SSH login.
 //
 // cwd empty means the node user's home directory.
-func startPlatformPTY(shell, cwd string, cols, rows uint16) (ptyHandle, error) {
+func startPlatformPTY(shell, cwd string, cols, rows uint16, extraEnv []string) (ptyHandle, error) {
 	shellPath, args := resolveUnixShell(shell)
 	workDir, err := resolveTerminalCwd(cwd)
 	if err != nil {
@@ -41,8 +41,11 @@ func startPlatformPTY(shell, cwd string, cols, rows uint16) (ptyHandle, error) {
 	cmd := exec.Command(shellPath, args...)
 	cmd.Dir = workDir
 	// TERM is required for curses/colour apps to behave; the browser side is
-	// xterm.js, so advertise xterm-256color.
+	// xterm.js, so advertise xterm-256color. extraEnv (HOME/USERPROFILE for a
+	// maintenance shell in a shared environment) is appended last so it wins
+	// over the inherited host environ.
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(cmd.Env, extraEnv...)
 
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {

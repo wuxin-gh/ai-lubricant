@@ -72,21 +72,27 @@ async def _maybe_create_notification(
                     message_parts.append(f"{k}: {v}")
         message = " | ".join(message_parts) if message_parts else ""
 
-        await PostgresClient.upsert_notification({
-            "severity": severity,
-            "kind": "security",
-            "source": "security_scanner",
-            "title": title,
-            "message": message,
-            "dedupe_key": f"security:{tag}:{api_key or 'anon'}",
-            "dedupe_window_seconds": 300,  # 5 分钟内同类型去重
-            "request_log_id": request_log_id,
-            "metadata": {
-                "tag": tag,
-                "request_id": request_id,
-                "model": model,
-            },
-        })
+        params = {
+            "tag": tag,
+            "request_id": request_id,
+            "model": model,
+            "api_key": f"{api_key[:8]}..." if api_key else None,
+        }
+        # 统一通知域：站内 + 出站 outbox（worker 按订阅规则推送 webhook）。
+        from monkeycode_compat.notify_core import emit_notification
+        await emit_notification(
+            "security.warning",
+            params=params,
+            owner_type="platform",
+            severity=severity,
+            kind="security",
+            source="security_scanner",
+            title=title,
+            message=message,
+            dedupe_key=f"security:{tag}:{api_key or 'anon'}",
+            dedupe_window_seconds=300,
+            request_log_id=request_log_id,
+        )
     except Exception as e:
         logger.warning(f"安全通知创建失败: {e}")
 

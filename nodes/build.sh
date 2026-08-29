@@ -19,7 +19,7 @@
 # To also package the runtime, point RUNTIME_DIST at a built runtime directory
 # containing ``dist/cli.js`` (the node verifies ``runtime/dist/cli.js`` after
 # extraction):
-#   RUNTIME_DIST=../agent-compose/runtime bash nodes/build.sh
+#   RUNTIME_DIST=nodes/runtime/javascript bash nodes/build.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,7 +42,7 @@ echo "version: $VERSION"
 # monkeycode_compat/marketplace/validator.py:identify_node_asset.
 assert_artifact_name() {
   local name="$1"
-  if [[ "$name" =~ ^(node-execution|agent-compose-node-management)-(linux|darwin|windows)-(amd64|arm64)(\.exe)?$ ]]; then
+  if [[ "$name" =~ ^(node-execution|agent-compose-node-management|node-ios)-(linux|darwin|windows)-(amd64|arm64)(\.exe)?$ ]]; then
     local os="${BASH_REMATCH[2]}" exe="${BASH_REMATCH[4]:-}"
     if [ "$os" = "windows" ] && [ -z "$exe" ]; then
       echo "artifact name rejected (windows binary must end with .exe): $name" >&2
@@ -62,7 +62,7 @@ assert_artifact_name() {
 }
 
 # role:label  ->  import-path
-ROLES="execution:node-execution management:agent-compose-node-management"
+ROLES="execution:node-execution management:agent-compose-node-management ios:node-ios"
 # os/arch pairs
 TARGETS="linux:amd64 linux:arm64 darwin:amd64 darwin:arm64 windows:amd64 windows:arm64"
 

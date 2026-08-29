@@ -1,4 +1,18 @@
-"""Admin node host file browser backed by the structured host exec channel."""
+"""Node host file browser backed by the structured host exec channel.
+
+Two surfaces over one implementation:
+
+* **Admin** ``/api/v1/admin/nodes/{node_id}/files*`` — platform administrators,
+  any node in any state (an offline node can still be inspected for triage).
+* **User** ``/api/v1/teams/my-nodes/{node_id}/files*`` — the signed-in user may
+  only touch a node one of their groups was granted, and only while that node is
+  an approved, online, real client. This mirrors the user terminal WebSocket
+  gate in :mod:`.routes_nodes_terminal` — the file browser lives inside that
+  terminal, so it must not be reachable where the terminal itself is refused.
+
+The path parsing, command construction and response decoding are shared; only
+the authorization differs. Writes on the user surface are audited.
+"""
 from __future__ import annotations
 
 import base64
@@ -10,14 +24,19 @@ import re
 import shlex
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
-from .deps import get_current_user
+from .deps import client_meta, get_current_user
 from .models import User
 from .node_client import get_local_node_client
 
 router = APIRouter(prefix="/api/v1/admin/nodes", tags=["monkeycode-nodes-admin"])
+team_router = APIRouter(prefix="/api/v1/teams/my-nodes", tags=["monkeycode-nodes-team"])
+
+# File operations that change the node host filesystem — audited on the user
+# surface (reads are not: listing a directory is not a state change).
+_MUTATING_OPS = {"mkdir", "write", "rename", "delete"}
 
 _WINDOWS_PATH_RE = re.compile(r"^/([A-Za-z]):(?:/(.*))?$")
 _MAX_READ_BYTES = 1024 * 1024
@@ -189,12 +208,62 @@ def _require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
-@router.post("/{node_id}/files")
-async def node_host_file(node_id: str, req: HostFileRequest, user: User = Depends(_require_admin)) -> dict[str, Any]:
-    op = (req.operation or "list").strip().lower()
-    if op not in {"home", "list", "read", "mkdir", "write", "rename", "delete"}:
-        raise HTTPException(status_code=400, detail="不支持的文件操作")
+async def _require_node_access(node_id: str, user: User = Depends(get_current_user)) -> User:
+    """User-surface gate: a granted node, in a state that supports host access.
 
+    Same two checks the user terminal WebSocket makes (see
+    ``routes_nodes_terminal.user_node_terminal``): the caller must hold a
+    GroupNode grant for this node, and the node must be an approved, online,
+    real client. A grouping container (``is_passive``) has no host to browse.
+
+    Kept intentionally strict — unlike the admin surface, a user may not reach
+    into an offline or unapproved node.
+    """
+    from .nodes_service import nodes_service
+
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权访问该节点")
+    live = (await nodes_service._live_node_map()).get(node_id)
+    if live is None:
+        raise HTTPException(status_code=404, detail="节点不存在")
+    online = live.get("online") if "online" in live else live.get("connected")
+    if live.get("is_passive") or live.get("status") != "approved" or not online:
+        raise HTTPException(status_code=409, detail="节点未审批、离线或不支持文件浏览")
+    return user
+
+
+async def _audit_user_file_op(
+    request: Request,
+    user: User,
+    node_id: str,
+    operation: str,
+    payload: dict[str, Any],
+) -> None:
+    """Record a user-surface host filesystem write (best-effort).
+
+    Mirrors the terminal audit: host-grade actions are always recorded, and a
+    failure here never fails an operation that already happened.
+    """
+    try:
+        from .deps import resolve_team_id
+        from .team_users_service import team_users_service
+
+        ip, ua = client_meta(request)
+        await team_users_service.record_audit(
+            await resolve_team_id(str(user.id)),
+            str(user.id),
+            f"node.file_{operation}",
+            request={"node_id": node_id, **payload},
+            response={"ok": True},
+            source_ip=ip,
+            user_agent=ua,
+        )
+    except Exception:  # noqa: BLE001 - audit must never break the file action
+        return
+
+
+async def _node_is_windows(node_id: str) -> tuple[Any, bool]:
+    """Resolve the live node client + whether the target node runs Windows."""
     client = get_local_node_client()
     try:
         nodes = await client.list_nodes()
@@ -203,7 +272,16 @@ async def node_host_file(node_id: str, req: HostFileRequest, user: User = Depend
     node = next((item for item in nodes if item.get("node_id") == node_id), None)
     if node is None:
         raise HTTPException(status_code=404, detail="节点不存在")
-    is_windows = str((node.get("capabilities") or {}).get("os") or "").lower() == "windows"
+    return client, str((node.get("capabilities") or {}).get("os") or "").lower() == "windows"
+
+
+async def _do_host_file(node_id: str, req: HostFileRequest) -> dict[str, Any]:
+    """Run one host file operation. Authorization is the caller's job."""
+    op = (req.operation or "list").strip().lower()
+    if op not in {"home", "list", "read", "mkdir", "write", "rename", "delete"}:
+        raise HTTPException(status_code=400, detail="不支持的文件操作")
+
+    client, is_windows = await _node_is_windows(node_id)
 
     if is_windows:
         if op == "home":
@@ -293,6 +371,31 @@ async def node_host_file(node_id: str, req: HostFileRequest, user: User = Depend
     return {"ok": True, "path": path, "operation": op}
 
 
+@router.post("/{node_id}/files")
+async def node_host_file(
+    node_id: str, req: HostFileRequest, user: User = Depends(_require_admin)
+) -> dict[str, Any]:
+    del user  # 管理端不需要调用者身份，鉴权已由依赖完成
+    return await _do_host_file(node_id, req)
+
+
+@team_router.post("/{node_id}/files")
+async def user_node_host_file(
+    node_id: str,
+    req: HostFileRequest,
+    request: Request,
+    user: User = Depends(_require_node_access),
+) -> dict[str, Any]:
+    """Host file operation on a node the signed-in user is authorized to use."""
+    result = await _do_host_file(node_id, req)
+    op = (req.operation or "list").strip().lower()
+    if op in _MUTATING_OPS:
+        await _audit_user_file_op(
+            request, user, node_id, op, {"path": req.path, "destination": req.destination or ""}
+        )
+    return result
+
+
 def _upload_destination(is_windows: bool, directory: str, filename: str) -> tuple[str, str]:
     """Resolve (virtual_path, node_native_path) for uploading ``filename`` into
     ``directory``. The filename is validated as a single path segment — no
@@ -320,6 +423,30 @@ def _upload_destination(is_windows: bool, directory: str, filename: str) -> tupl
     return joined, joined
 
 
+async def _do_host_file_upload(
+    node_id: str, path: str, file: UploadFile, overwrite: bool
+) -> dict[str, Any]:
+    """Upload one file to a node host directory. Authorization is the caller's job."""
+    data = await file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(data) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件不能超过 10 MiB")
+
+    client, is_windows = await _node_is_windows(node_id)
+
+    virtual_path, native_path = _upload_destination(is_windows, path, file.filename or "")
+    try:
+        result = await client.upload_file(node_id, native_path, data, overwrite=bool(overwrite))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "上传失败")
+    return {
+        "ok": True,
+        "path": virtual_path,
+        "bytes_written": int(result.get("bytes_written") or 0),
+    }
+
+
 @router.post("/{node_id}/files/upload")
 async def node_host_file_upload(
     node_id: str,
@@ -334,29 +461,22 @@ async def node_host_file_upload(
     for Windows). The uploaded part's filename becomes the destination name; the
     node writes to a temp file and atomically renames on the final chunk.
     """
-    data = await file.read(_MAX_UPLOAD_BYTES + 1)
-    if len(data) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件不能超过 10 MiB")
+    del user  # 管理端不需要调用者身份，鉴权已由依赖完成
+    return await _do_host_file_upload(node_id, path, file, overwrite)
 
-    client = get_local_node_client()
-    try:
-        nodes = await client.list_nodes()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    node = next((item for item in nodes if item.get("node_id") == node_id), None)
-    if node is None:
-        raise HTTPException(status_code=404, detail="节点不存在")
-    is_windows = str((node.get("capabilities") or {}).get("os") or "").lower() == "windows"
 
-    virtual_path, native_path = _upload_destination(is_windows, path, file.filename or "")
-    try:
-        result = await client.upload_file(node_id, native_path, data, overwrite=bool(overwrite))
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or "上传失败")
-    return {
-        "ok": True,
-        "path": virtual_path,
-        "bytes_written": int(result.get("bytes_written") or 0),
-    }
+@team_router.post("/{node_id}/files/upload")
+async def user_node_host_file_upload(
+    node_id: str,
+    request: Request,
+    path: str = Form(...),
+    file: UploadFile = File(...),
+    overwrite: bool = Form(False),
+    user: User = Depends(_require_node_access),
+) -> dict[str, Any]:
+    """Upload to a node the signed-in user is authorized to use (audited)."""
+    result = await _do_host_file_upload(node_id, path, file, overwrite)
+    await _audit_user_file_op(
+        request, user, node_id, "upload", {"path": result.get("path") or path}
+    )
+    return result

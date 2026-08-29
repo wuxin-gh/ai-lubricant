@@ -11,13 +11,18 @@ NODE_ROLE_TO_PROTO = {
     "execution": "NODE_ROLE_EXECUTION",
     "management": "NODE_ROLE_MANAGEMENT",
     "passive_management": "NODE_ROLE_PASSIVE_MANAGEMENT",
+    "ios_host": "NODE_ROLE_IOS_HOST",
 }
 # Both management kinds project to "management" for the frontend; whether a
 # management node is a pure grouping container is surfaced via ``is_passive``.
+# ios_host keeps its own identity: it is neither an execution node (runs no
+# sessions) nor a management node (owns nothing), and the frontend labels it
+# separately.
 PROTO_TO_NODE_ROLE = {
     "NODE_ROLE_EXECUTION": "execution",
     "NODE_ROLE_MANAGEMENT": "management",
     "NODE_ROLE_PASSIVE_MANAGEMENT": "management",
+    "NODE_ROLE_IOS_HOST": "ios_host",
 }
 
 NODE_STARTUP_TO_PROTO = {
@@ -95,4 +100,10 @@ def normalize_node_info(info: dict[str, Any]) -> dict[str, Any]:
         "last_heartbeat_at": info.get("lastHeartbeatAt") or "",
         "active_session_ids": list(info.get("activeSessionIds") or []),
         "capabilities": flat_caps,
+        # Per-node egress proxy binding: the bound pool entry id (empty = direct)
+        # and the last proxy used for a *successful* upgrade (prefilled in the
+        # upgrade dialog). Read straight off the wire; the control service
+        # projects them from the node record's ACNode columns.
+        "proxy_config_id": str(info.get("proxyConfigId") or ""),
+        "last_proxy_config_id": str(info.get("lastProxyConfigId") or ""),
     }

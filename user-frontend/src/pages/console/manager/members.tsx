@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from "react"
 import dayjs from "dayjs"
 import { toast } from "sonner"
+import { useTranslation } from "react-i18next"
 import {
   IconCirclePlus,
   IconCopy,
@@ -54,6 +55,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Checkbox } from "@/components/ui/checkbox"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -67,6 +69,7 @@ import {
 import { apiRequest } from "@/utils/requestUtils"
 import { GroupPermissionDialog } from "@/components/manager/group-permission-dialog"
 import { ManagerPageActions, ManagerRefreshButton } from "@/components/manager/manager-header-actions"
+import TeamManagerOIDC from "./oidc"
 
 /** 后端 /api/v1/teams/users/all 返回的一行。 */
 interface UserRow {
@@ -103,6 +106,7 @@ interface GroupRow {
 }
 
 export default function TeamManagerMembers() {
+  const { t } = useTranslation()
   const [users, setUsers] = useState<UserRow[]>([])
   const [loading, setLoading] = useState(true)
   const [togglingId, setTogglingId] = useState<string | null>(null)
@@ -403,9 +407,13 @@ export default function TeamManagerMembers() {
 
   return (
     <div className="flex w-full flex-1 flex-col gap-6">
-      <ManagerPageActions
-        primary={<ManagerRefreshButton loading={loading || groupsLoading} onClick={() => void refreshData()} />}
-      />
+      <Tabs defaultValue="users" className="flex flex-1 flex-col gap-4">
+        <TabsList>
+          <TabsTrigger value="users">{t("managerShell.nav.members")}</TabsTrigger>
+          <TabsTrigger value="groups">分组</TabsTrigger>
+          <TabsTrigger value="login">{t("loginMethods.title", "登录方式")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="users" className="flex flex-col gap-6">
       <Card className="shadow-none flex-1">
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -510,6 +518,8 @@ export default function TeamManagerMembers() {
           )}
         </CardContent>
       </Card>
+        </TabsContent>
+        <TabsContent value="groups" className="flex flex-col gap-6">
 
       {/* 分组（团队分组）：给模型/镜像授权时按分组下发。 */}
       <Card className="shadow-none">
@@ -598,6 +608,11 @@ export default function TeamManagerMembers() {
           )}
         </CardContent>
       </Card>
+        </TabsContent>
+        <TabsContent value="login">
+          <TeamManagerOIDC />
+        </TabsContent>
+      </Tabs>
 
       {/* 新增用户 */}
       <Dialog open={addOpen} onOpenChange={setAddOpen}>

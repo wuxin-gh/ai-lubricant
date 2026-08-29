@@ -25,15 +25,6 @@
 - Anthropic 协议转换只覆盖常用字段，复杂 tool/result 场景需要测试。
 - 余额检查频率配置存在，但当前由账号检查循环触发，缺少单独调度和缓存策略文档。
 
-## EaiChat 渠道
-
-来源：[docs/providers/eaichat.md](../docs/providers/eaichat.md)
-
-- `_model_key_map` 是类级全局状态，多账号并发刷新模型时可能互相覆盖。
-- `generate_signature()` 相关签名逻辑部分被注释，当前依赖上游暂不强制签名，风险较高。
-- 多处异常只做宽松处理，非 JSON 响应会输出大量 header/data 到日志，需脱敏。
-- `clear_conversations()` 忽略 `max_age_hours`，实际是全量清理，应在管理端明确提示。
-
 ## Gemini 渠道
 
 来源：[docs/providers/gemini.md](../docs/providers/gemini.md)

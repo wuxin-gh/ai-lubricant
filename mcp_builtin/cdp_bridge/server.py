@@ -53,6 +53,12 @@ def get_driver():
         raise RuntimeError("CDP bridge is not initialized by MCP runtime")
     return driver
 
+
+def release_holder(holder: str) -> int:
+    """Release all CDP tab leases held by ``holder`` (conversation/agent teardown)."""
+    return get_driver().release_holder(holder)
+
+
 def _get_token() -> str | None:
     """Get the current request token from ContextVar."""
     token = current_token.get("")
@@ -225,6 +231,42 @@ async def browser_focus_tab(tab_id: str) -> str:
 
 
 @mcp.tool()
+async def browser_open_tab(url: str = "", new_window: bool = False, active: bool = True) -> str:
+    """Open a new tab, or a new browser window, at a URL.
+
+    Goes through chrome.tabs.create / chrome.windows.create (extension-native
+    APIs). The command is relayed through the currently active tab, so at least
+    one tab must already be connected.
+
+    The new tab needs a moment to load and register itself as a session, so its
+    ID may not show up in browser_get_tabs immediately.
+
+    Args:
+        url: URL to open; defaults to about:blank.
+        new_window: Open a separate browser window instead of a tab in the current one.
+        active: Whether the new tab becomes the active tab (ignored for a new window).
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        _ensure_sessions(d, token=token)
+        result = _extension_command(
+            d,
+            {
+                "cmd": "tabs",
+                "method": "create",
+                "url": url or "about:blank",
+                "newWindow": bool(new_window),
+                "active": bool(active),
+            },
+            timeout=10,
+            token=token,
+        )
+        return json.dumps({"status": "success", "tab": result}, ensure_ascii=False, default=str)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
 async def browser_batch(commands: list[dict[str, Any]], tab_id: str = "", timeout: float = 20) -> str:
     """Run multiple extension/CDP commands in one request.
 
@@ -373,7 +415,10 @@ async def browser_network_stop(tab_id: str = "") -> str:
 
 @mcp.tool()
 async def browser_screenshot(tab_id: str = "") -> str:
-    """Take a screenshot of the active tab (returns base64 PNG).
+    """Take a screenshot of the active tab (returns base64 for the runtime spill stage).
+
+    The Agent runtime must persist the returned bytes and expose only the saved
+    workspace path to the model; callers must not inline this base64 in context.
 
     Args:
         tab_id: Optional tab ID to screenshot. Uses active tab if empty.

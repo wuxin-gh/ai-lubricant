@@ -32,7 +32,7 @@ import (
 var buildVersion = "dev"
 
 func main() {
-	opts, workRoot, instance, err := parseFlags(os.Args[1:])
+	opts, workRoot, instance, systemEnvAllowed, err := parseFlags(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, agent.ErrInstallCancelled) {
 			fmt.Fprintln(os.Stderr, "node-execution: install cancelled; existing node was left unchanged")
@@ -51,7 +51,12 @@ func main() {
 	}
 	defer instance.Close()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// SetupLogger wires stderr AND a rotating file in the install dir, so a node
+	// that misbehaves in production has a durable log to read. Building a bare
+	// stderr-only handler here (as this used to) meant the file logging added to
+	// the agent package was dead code — the reason the node's logs/ dir stayed
+	// empty. Level is Info; the file is <install-dir>/logs/node-execution-<date>.log.
+	logger := agent.SetupLogger("info")
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -65,7 +70,7 @@ func main() {
 		"providers", strings.Join(opts.Providers, ","))
 
 	client := agent.NewClient(opts, logger)
-	client.SetHandler(NewHandler(client, workRoot, opts.Providers, opts.Docker))
+	client.SetHandler(NewHandler(client, workRoot, opts.Providers, opts.Docker, systemEnvAllowed))
 
 	if err := client.Run(ctx); err != nil && ctx.Err() == nil {
 		logger.Error("node-execution exited with error", "error", err)
@@ -79,7 +84,7 @@ func main() {
 // It then takes the host-wide single-instance lock, so at most one manually
 // installed node runs per machine. Credentials are only persisted in --install
 // mode, and a rebind is confirmed before the old node is stopped.
-func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
+func parseFlags(args []string) (agent.Options, string, *agent.Instance, bool, error) {
 	fs := flag.NewFlagSet("node-execution", flag.ContinueOnError)
 	var (
 		server      = fs.String("server", agent.EnvOr("AGENT_COMPOSE_SERVER", ""), "server base URL, e.g. https://host:7410 or http://host:7410 (env AGENT_COMPOSE_SERVER)")
@@ -96,9 +101,15 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 		installOnly = fs.Bool("install-only", false, "with --install, save the configuration and exit instead of staying in the foreground")
 		assumeYes   = fs.Bool("yes", false, "with --install, approve replacing an existing local node without prompting (automation only)")
 		managed     = fs.Bool("managed", agent.EnvOr("AGENT_COMPOSE_NODE_MANAGED", "") == "1", "this node is launched and tracked by a management node; skip the host single-instance lock and persisted config (env AGENT_COMPOSE_NODE_MANAGED)")
+		// allowSystemEnv opts the node into env_mode="system" sessions, where an
+		// editor runs against the operator's real HOME (installed toolchain, CLI
+		// logins). Off by default: that mode hands the whole home — ssh keys,
+		// provider credentials — to any task the node runs, so it is the
+		// operator's explicit call to allow it.
+		allowSystemEnv = fs.Bool("allow-system-env", agent.EnvOr("AGENT_COMPOSE_NODE_ALLOW_SYSTEM_ENV", "") == "1", "allow sessions to run against this node's real user HOME (env_mode=system) (env AGENT_COMPOSE_NODE_ALLOW_SYSTEM_ENV)")
 	)
 	if err := fs.Parse(args); err != nil {
-		return agent.Options{}, "", nil, err
+		return agent.Options{}, "", nil, false, err
 	}
 
 	// A managed child (launched by a management node) runs straight from its
@@ -106,7 +117,7 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 	// rule applies only to nodes an operator installs directly on a machine.
 	if *managed {
 		if strings.TrimSpace(*server) == "" || strings.TrimSpace(*nodeID) == "" || strings.TrimSpace(*secret) == "" {
-			return agent.Options{}, "", nil, fmt.Errorf("--server, --node-id and --secret are required")
+			return agent.Options{}, "", nil, false, fmt.Errorf("--server, --node-id and --secret are required")
 		}
 		providerList := agent.SplitAndTrim(*providers)
 		if len(providerList) == 0 {
@@ -114,28 +125,29 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 		}
 		dockerEnabled, err := agent.ResolveDockerCapability(*dockerFlag)
 		if err != nil {
-			return agent.Options{}, "", nil, err
+			return agent.Options{}, "", nil, false, err
 		}
 		name := strings.TrimSpace(*nodeName)
 		if name == "" {
 			name = agent.DefaultNodeName()
 		}
 		opts := agent.Options{
-			Server:      strings.TrimRight(strings.TrimSpace(*server), "/"),
-			NodeID:      strings.TrimSpace(*nodeID),
-			Secret:      strings.TrimSpace(*secret),
-			NodeName:    name,
-			Role:        agent.RoleExecution,
-			Version:     buildVersion,
-			Providers:   providerList,
-			Labels:      agent.ParseLabels(*labels),
-			TLSInsecure: *tlsInsecure,
-			Docker:      dockerEnabled,
-			MinBackoff:  time.Second,
-			MaxBackoff:  30 * time.Second,
-			Heartbeat:   *heartbeat,
+			Server:           strings.TrimRight(strings.TrimSpace(*server), "/"),
+			NodeID:           strings.TrimSpace(*nodeID),
+			Secret:           strings.TrimSpace(*secret),
+			NodeName:         name,
+			Role:             agent.RoleExecution,
+			Version:          buildVersion,
+			Providers:        providerList,
+			Labels:           agent.ParseLabels(*labels),
+			TLSInsecure:      *tlsInsecure,
+			Docker:           dockerEnabled,
+			SystemEnvAllowed: *allowSystemEnv,
+			MinBackoff:       time.Second,
+			MaxBackoff:       30 * time.Second,
+			Heartbeat:        *heartbeat,
 		}
-		return opts, managedWorkRoot(*workRoot), nil, nil
+		return opts, managedWorkRoot(*workRoot), nil, *allowSystemEnv, nil
 	}
 
 	resolved, err := agent.ResolveLocalConfig(agent.LocalConfig{
@@ -150,7 +162,7 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 		TLSInsecure: *tlsInsecure,
 	}, agent.InstallOptions{Install: *install, AssumeYes: *assumeYes})
 	if err != nil {
-		return agent.Options{}, "", nil, err
+		return agent.Options{}, "", nil, false, err
 	}
 	cfg := resolved.Config
 
@@ -158,17 +170,17 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 	// node first so the two never race over the same credentials on disk.
 	instance, err := agent.AcquireInstance(cfg, resolved.Rebind)
 	if err != nil {
-		return agent.Options{}, "", nil, err
+		return agent.Options{}, "", nil, false, err
 	}
 	if resolved.Persist {
 		if err := agent.SaveLocalConfig(&cfg); err != nil {
 			instance.Close()
-			return agent.Options{}, "", nil, err
+			return agent.Options{}, "", nil, false, err
 		}
 	}
 	if *installOnly {
 		instance.Close()
-		return agent.Options{}, "", nil, agent.ErrInstallComplete
+		return agent.Options{}, "", nil, false, agent.ErrInstallComplete
 	}
 
 	providerList := agent.SplitAndTrim(cfg.Providers)
@@ -178,7 +190,7 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 	dockerEnabled, err := agent.ResolveDockerCapability(*dockerFlag)
 	if err != nil {
 		instance.Close()
-		return agent.Options{}, "", nil, err
+		return agent.Options{}, "", nil, false, err
 	}
 	name := cfg.NodeName
 	if name == "" {
@@ -189,21 +201,22 @@ func parseFlags(args []string) (agent.Options, string, *agent.Instance, error) {
 		root = defaultWorkRoot()
 	}
 	opts := agent.Options{
-		Server:      cfg.Server,
-		NodeID:      cfg.NodeID,
-		Secret:      cfg.Secret,
-		NodeName:    name,
-		Role:        agent.RoleExecution,
-		Version:     buildVersion,
-		Providers:   providerList,
-		Labels:      agent.ParseLabels(cfg.Labels),
-		TLSInsecure: cfg.TLSInsecure,
-		Docker:      dockerEnabled,
-		MinBackoff:  time.Second,
-		MaxBackoff:  30 * time.Second,
-		Heartbeat:   *heartbeat,
+		Server:           cfg.Server,
+		NodeID:           cfg.NodeID,
+		Secret:           cfg.Secret,
+		NodeName:         name,
+		Role:             agent.RoleExecution,
+		Version:          buildVersion,
+		Providers:        providerList,
+		Labels:           agent.ParseLabels(cfg.Labels),
+		TLSInsecure:      cfg.TLSInsecure,
+		Docker:           dockerEnabled,
+		SystemEnvAllowed: *allowSystemEnv,
+		MinBackoff:       time.Second,
+		MaxBackoff:       30 * time.Second,
+		Heartbeat:        *heartbeat,
 	}
-	return opts, root, instance, nil
+	return opts, root, instance, *allowSystemEnv, nil
 }
 
 func managedWorkRoot(value string) string {

@@ -2,15 +2,35 @@ __pycache__/
 *.pyc
 config.json
 deleted_backups/
-env.ini
+.env
 .superpowers/
 .worktrees/
 .omo/
 # node binaries built by nodes/build.sh (commit the source, not the builds)
 nodes/dist/
+# local `go build` outputs at the nodes/ root (build.sh ships from dist/)
+nodes/*.exe
+nodes/node-execution
+nodes/agent-compose-node-management
+nodes/node-ios
+
+# node runtime (moved from agent-compose): commit the source, not the ~2GB of
+# rebuildable artifacts. pack-release.sh runs `npm ci` to reinstall deps.
+nodes/runtime/**/node_modules/
+nodes/runtime/javascript/release/
+nodes/runtime/javascript/coverage/
+nodes/runtime/javascript/dist/
 
 # local scratch / runtime artifacts
 .chrome-tmp/
 _cr_profile/
 logs/
 _real_shot.png
+
+# PyInstaller desktop build output (desktop/build.ps1)
+/build/
+/dist/ModelAPI/
+
+# 代码渠道 spec 源料：粘贴进管理端「源码」Tab 的 CLI 逆向渠道实现。
+# 刻意不进 git、不进镜像——产品只发框架能力，spec 由使用者自行持有与分发。
+specs/

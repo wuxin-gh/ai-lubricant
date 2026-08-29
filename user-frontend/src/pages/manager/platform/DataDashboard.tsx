@@ -724,15 +724,6 @@ export function DataDashboard() {
                   </div>
                 </>
               )}
-              {showRankings && (rankings?.account_usage_top?.length || rankings?.account_requests_top?.length) ? (
-                <>
-                  <span className="mt-6 block text-xs text-muted-foreground">账号占比{hasProviderFilter ? '（当前渠道）' : ''}</span>
-                  <div className="mt-1.5 grid grid-cols-1 gap-3 lg:grid-cols-2">
-                    <RankingTable title="使用量前 10 账号" rows={rankings?.account_usage_top} metric="tokens" timeUnit={timeUnit} />
-                    <RankingTable title="请求次数前 10 账号" rows={rankings?.account_requests_top} metric="requests" timeUnit={timeUnit} />
-                  </div>
-                </>
-              ) : null}
             </CardContent>
           </Card>
         )}

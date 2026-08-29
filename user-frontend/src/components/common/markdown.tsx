@@ -12,6 +12,8 @@ import { IconCopy } from "@tabler/icons-react"
 import { toast } from "sonner"
 import "@/utils/markdown.css"
 import { cn } from "@/lib/utils"
+import { isSafeImageSource, isSvgImageSource } from "@/lib/media-url"
+import { ImagePreview } from "@/components/common/image-preview"
 import { useTheme } from "@/components/theme-context"
 import { useTranslation } from "react-i18next"
 
@@ -317,9 +319,24 @@ export const Markdown = memo(function Markdown({ children, allowHtml = false, al
       )
     },
     p: MarkdownParagraph,
-    img({ src, node, ...props }) {
+    img({ src, alt, title, node, ...props }) {
       void node
-      return <img src={resolveRelativeImageSource(src, imageBaseUrl, sourcePath)} {...props} />
+      // Resolve relative repo images first, then enforce a safe source. SVG is
+      // never previewed inline (same-origin inline SVG can execute script/loads).
+      const resolved = resolveRelativeImageSource(src, imageBaseUrl, sourcePath)
+      if (!isSafeImageSource(resolved) || isSvgImageSource(resolved)) {
+        // Fall back to inert text so malicious/unsupported sources don't reach <img>.
+        return <span className="text-muted-foreground">{alt || title || "[image]"}</span>
+      }
+      const { className } = props as { className?: string }
+      return (
+        <ImagePreview
+          src={resolved}
+          alt={alt}
+          title={title}
+          imageClassName={cn("rounded-md border border-border/60", className)}
+        />
+      )
     },
     pre: ({ children }) => <MarkdownCodeBlock isDark={isDark}>{children}</MarkdownCodeBlock>,
   }), [allowInternalLink, imageBaseUrl, isDark, linkBaseUrl, location.pathname, onRepositoryLink, sourcePath])

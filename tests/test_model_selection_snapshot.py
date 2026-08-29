@@ -176,7 +176,8 @@ def test_models_response_build_uses_memory_snapshot_only(monkeypatch):
     snapshot = _snapshot(31, metadata={"m": MappingProxyType({"model_id": "m", "max_tokens": 10})})
     monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: {"m"}))
-    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, model: True))
+    monkeypatch.setattr(ModelClientPool, "available_model_ids", classmethod(lambda cls: {"m"}))
+    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, model, available_only=False: True))
     ModelClientPool._models = []
     ModelClientPool._models_dirty = True
     ModelClientPool._models_requested_generation = 31
@@ -210,7 +211,8 @@ def test_public_models_response_hides_scheme_fallback_nodes_but_keeps_internal_c
     )
     monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: {"m"}))
-    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, model: model == "m"))
+    monkeypatch.setattr(ModelClientPool, "available_model_ids", classmethod(lambda cls: {"m"}))
+    monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, model, available_only=False: model == "m"))
     ModelClientPool._models = []
     ModelClientPool._models_by_id = {}
     ModelClientPool._models_dirty = True
@@ -227,3 +229,193 @@ def test_public_models_response_hides_scheme_fallback_nodes_but_keeps_internal_c
     result["data"][0]["id"] = "mutated"
     second = asyncio.run(ModelClientPool.get_models_response())
     assert "mutated" not in {item["id"] for item in second["data"]}
+
+
+def _pool(models: list[str], *, enabled: bool = True, disabled_accounts: tuple[bool, ...] = (False,)):
+    """最小 pool 替身：只提供 _pool_can_serve / all_model_ids 需要的三个面。"""
+    return SimpleNamespace(
+        channel=SimpleNamespace(enabled=enabled, models=[{"model_id": m} for m in models]),
+        clients=[SimpleNamespace(disabled=d, username=f"acct{i}") for i, d in enumerate(disabled_accounts)],
+    )
+
+
+def _reset_models_cache(generation: int):
+    ModelClientPool._models = []
+    ModelClientPool._models_by_id = {}
+    ModelClientPool._models_dirty = True
+    ModelClientPool._models_requested_generation = generation
+    ModelClientPool._models_built_generation = -1
+
+
+def test_public_models_hide_disabled_channel_and_all_disabled_accounts(monkeypatch):
+    """对外 /v1/models 只暴露未禁用渠道 + 至少一个未禁用账号的模型。"""
+    ids = ("ok", "off-channel", "off-accounts")
+    snapshot = _snapshot(41, metadata={m: MappingProxyType({"model_id": m}) for m in ids})
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {
+        "good": _pool(["ok"]),
+        "disabled-channel": _pool(["off-channel"], enabled=False),
+        "no-live-account": _pool(["off-accounts"], disabled_accounts=(True, True)),
+    })
+    _reset_models_cache(41)
+
+    public_ids = {item["id"] for item in asyncio.run(ModelClientPool.get_models_response())["data"]}
+    assert public_ids == {"ok"}
+
+    # 同一份 _models 缓存喂管理端时仍是全量（含禁用），过滤只发生在对外读取层。
+    admin_ids = {item["id"] for item in asyncio.run(ModelClientPool.get_admin_models_response())["data"]}
+    assert set(ids) <= admin_ids
+
+
+def test_public_models_follow_enabled_toggle_without_cache_invalidation(monkeypatch):
+    """渠道 enabled 翻转不触发 _mark_models_dirty，过滤必须读取时现算。"""
+    snapshot = _snapshot(42, metadata={"m": MappingProxyType({"model_id": "m"})})
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    pool = _pool(["m"])
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p": pool})
+    _reset_models_cache(42)
+
+    assert {i["id"] for i in asyncio.run(ModelClientPool.get_models_response())["data"]} == {"m"}
+
+    built = ModelClientPool._models_built_generation
+    pool.channel.enabled = False
+    assert asyncio.run(ModelClientPool.get_models_response())["data"] == []
+    # 没有重建缓存，纯读取时过滤
+    assert ModelClientPool._models_built_generation == built
+
+    pool.channel.enabled = True
+    pool.clients[0].disabled = True
+    assert asyncio.run(ModelClientPool.get_models_response())["data"] == []
+
+
+def test_public_model_group_hidden_when_no_member_available(monkeypatch):
+    """自定义模型：成员全不可用则整条不对外；仍有可用成员时保留。"""
+    groups = {"grp": {"name": "grp", "models": ("live", "dead"), "aliases": (), "enabled": True}}
+    snapshot = _snapshot(43, groups=groups, metadata={
+        "live": MappingProxyType({"model_id": "live"}),
+        "dead": MappingProxyType({"model_id": "dead"}),
+    })
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    pools = {"a": _pool(["live"]), "b": _pool(["dead"])}
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", pools)
+    _reset_models_cache(43)
+
+    assert "grp" in {i["id"] for i in asyncio.run(ModelClientPool.get_models_response())["data"]}
+
+    # 只禁用一个成员所在渠道：组仍有可用成员（dead 由 b 提供），整条保留。
+    pools["a"].channel.enabled = False
+    public_ids = {i["id"] for i in asyncio.run(ModelClientPool.get_models_response())["data"]}
+    assert "grp" in public_ids
+    assert "live" not in public_ids and "dead" in public_ids
+
+    # 成员全不可用：整条不对外。
+    pools["b"].channel.enabled = False
+    assert asyncio.run(ModelClientPool.get_models_response())["data"] == []
+
+
+def test_has_model_route_available_only_gate(monkeypatch):
+    """has_model_route 默认看全量，available_only 才应用禁用过滤。"""
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {
+        "off": _pool(["m"], enabled=False),
+        "no-acct": _pool(["n"], disabled_accounts=(True,)),
+    })
+    assert ModelClientPool.has_model_route("m") is True
+    assert ModelClientPool.has_model_route("m", available_only=True) is False
+    assert ModelClientPool.has_model_route("n", available_only=True) is False
+    assert ModelClientPool.all_model_ids() == {"m", "n"}
+    assert ModelClientPool.available_model_ids() == set()
+
+
+def _patch_key_filter(monkeypatch, *, whitelist=None, blacklist=None):
+    """把某 Key 的模型白/黑名单直接钉在 Config 上，避免真的读 DB / api_keys。"""
+    import config as gateway_config
+
+    async def _filter(cls, _api_key):
+        return (set(whitelist or ()), set(blacklist or ()))
+
+    monkeypatch.setattr(gateway_config.Config, "get_api_key_model_filter", classmethod(_filter))
+
+
+def test_public_models_apply_key_whitelist(monkeypatch):
+    """传 api_key 时按该 Key 的白名单裁剪顶层模型。"""
+    ids = ("a", "b", "c")
+    snapshot = _snapshot(51, metadata={m: MappingProxyType({"model_id": m}) for m in ids})
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {m: _pool([m]) for m in ids})
+    _reset_models_cache(51)
+    _patch_key_filter(monkeypatch, whitelist=("a", "b"))
+
+    scoped = {i["id"] for i in asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]}
+    assert scoped == {"a", "b"}
+    # 无 Key 调用仍是全量（内部/管理端语义）。
+    unscoped = {i["id"] for i in asyncio.run(ModelClientPool.get_models_response())["data"]}
+    assert unscoped == {"a", "b", "c"}
+
+
+def test_public_models_apply_key_blacklist(monkeypatch):
+    """传 api_key 时按该 Key 的黑名单剔除顶层模型。"""
+    ids = ("a", "b", "c")
+    snapshot = _snapshot(52, metadata={m: MappingProxyType({"model_id": m}) for m in ids})
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {m: _pool([m]) for m in ids})
+    _reset_models_cache(52)
+    _patch_key_filter(monkeypatch, blacklist=("b",))
+
+    scoped = {i["id"] for i in asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]}
+    assert scoped == {"a", "c"}
+
+
+def test_public_model_group_members_pruned_by_key_filter(monkeypatch):
+    """组成员逐个过 Key 名单并重写 models[]；被拉黑成员不能从数组漏出。"""
+    groups = {"grp": {"name": "grp", "models": ("a", "b"), "aliases": (), "enabled": True}}
+    snapshot = _snapshot(53, groups=groups, metadata={
+        "a": MappingProxyType({"model_id": "a"}),
+        "b": MappingProxyType({"model_id": "b"}),
+    })
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"a": _pool(["a"]), "b": _pool(["b"])})
+    _reset_models_cache(53)
+    _patch_key_filter(monkeypatch, blacklist=("b",))
+
+    data = asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]
+    by_id = {item["id"]: item for item in data}
+    assert "grp" in by_id
+    # 组仍在（成员 a 可用），但成员数组只保留 a——b 被 Key 黑名单剔除。
+    assert by_id["grp"]["models"] == ["a"]
+    assert "b" not in by_id
+
+
+def test_public_model_group_dropped_when_all_members_blocked_by_key(monkeypatch):
+    """组的全部成员都被 Key 名单挡掉时，整条组不返回。"""
+    groups = {"grp": {"name": "grp", "models": ("a", "b"), "aliases": (), "enabled": True}}
+    snapshot = _snapshot(54, groups=groups, metadata={
+        "a": MappingProxyType({"model_id": "a"}),
+        "b": MappingProxyType({"model_id": "b"}),
+    })
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"a": _pool(["a"]), "b": _pool(["b"])})
+    _reset_models_cache(54)
+    # 白名单只放行组主名，成员 a/b 都不在白名单里。
+    _patch_key_filter(monkeypatch, whitelist=("grp",))
+
+    data = asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]
+    assert data == []
+
+
+def test_public_model_group_member_pruned_by_availability_under_key(monkeypatch):
+    """即便过了 Key 名单，落在禁用渠道上的成员也要从组数组里剔除。"""
+    groups = {"grp": {"name": "grp", "models": ("a", "b"), "aliases": (), "enabled": True}}
+    snapshot = _snapshot(55, groups=groups, metadata={
+        "a": MappingProxyType({"model_id": "a"}),
+        "b": MappingProxyType({"model_id": "b"}),
+    })
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    pools = {"a": _pool(["a"]), "b": _pool(["b"], enabled=False)}
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", pools)
+    _reset_models_cache(55)
+    _patch_key_filter(monkeypatch, whitelist=("grp", "a", "b"))
+
+    data = asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]
+    by_id = {item["id"]: item for item in data}
+    assert by_id["grp"]["models"] == ["a"]
+

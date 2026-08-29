@@ -71,11 +71,16 @@ class LimitDecision:
 class LimitLease:
     subject: LimitSubject
     lease_id: str
+    reservation_id: str = ""
     acquired_at: float = field(default_factory=time.time)
     expires_at: float | None = None
     concurrency_acquired: bool = False
     local_fallback: bool = False
     acquired_keys: list[str] = field(default_factory=list)
+    reserved_amounts: dict[str, int] = field(default_factory=dict)
+    window_ids: dict[str, str] = field(default_factory=dict)
+    settled: bool = False
+    rolled_back: bool = False
     renewal_task: object | None = None
 
 

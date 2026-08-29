@@ -6,9 +6,13 @@ credentials and runtime state; channel-level reads go through this object.
 """
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 # upstream_stream 三态枚举：发给上游的 stream 模式。
@@ -51,6 +55,184 @@ def resolve_upstream_stream(value, client_stream: bool) -> bool:
     if value is None:
         return True
     return value is not False
+
+
+# ── model_id 改写规则 ──────────────────────────────────────────────────────
+# 上游模型 ID 到对外 model_id 的改写。存储形态是 provider_configs.config 这个
+# JSONB 里的 model_id_rewrite_rules 列表。顺序敏感：自上而下逐条 re.sub，不是
+# 命中即停，这样多条规则可以叠加。
+#
+# 列表是混合条目：kind="rule" 是内联规则，kind="template" 是对全局模版的引用。
+# kind 缺省视为 "rule"，所以存量的纯规则数组读出来行为不变。模版引用是活引用：
+# 展开发生在 apply 时，改模版立刻影响所有引用它的渠道，位置即优先级——模版与
+# 内联规则之间没有高低之分，完全由用户在同一个列表里排序决定。
+#
+# 作用域仅限「本次新获取到的模型」——已跟踪模型沿用库里既有 model_id，加规则
+# 不会追溯改名。切 "/" 前缀由 apply 内部先做，规则跑在切完之后。
+MODEL_ID_RULE_FIELDS = ("name", "enabled", "pattern", "replacement")
+MODEL_ID_TEMPLATE_FIELDS = ("kind", "template_id", "enabled")
+
+MODEL_ID_ENTRY_RULE = "rule"
+MODEL_ID_ENTRY_TEMPLATE = "template"
+
+# 全局模型规则模版缓存：{template_id: [rule, ...]}。真相源是 app_config 表的
+# model_rule_templates，由 admin 写入后经 runtime_sync 广播回灌到这里。
+# 缓存放在 channel.py 而不是 ModelClientPool：rate_limiter 导入 channel，
+# 反向引用会成环。
+_MODEL_RULE_TEMPLATES: dict[str, list[dict]] = {}
+
+
+def set_model_rule_template_cache(templates) -> None:
+    """全量替换模版缓存。templates 为 [{"id","name","rules"}, ...]。
+
+    模版内只允许内联规则（保存侧拒绝模版嵌模版）；这里再兜一层，丢掉任何嵌套的
+    模版引用，保证缓存里存的一定是纯内联规则——展开时直接摊平即可，绝不递归。
+    """
+    cache: dict[str, list[dict]] = {}
+    for item in templates or []:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("id") or "").strip()
+        if not tid:
+            continue
+        cache[tid] = [
+            entry for entry in normalize_model_id_rewrite_rules(item.get("rules"))
+            if not is_model_id_template_entry(entry)
+        ]
+    global _MODEL_RULE_TEMPLATES
+    _MODEL_RULE_TEMPLATES = cache
+
+
+def get_model_rule_template(template_id: str) -> list[dict] | None:
+    """按 id 取模版规则；未命中返回 None（区别于「模版存在但没有规则」）。"""
+    return _MODEL_RULE_TEMPLATES.get(str(template_id or "").strip())
+
+
+def strip_model_owner_prefix(model_id: str) -> str:
+    """owner/model 形式（如 1111/glm-5.2）只保留首个 "/" 之后的部分。
+
+    无 "/" 或后半为空则原样返回，避免把显式指定的 model_id 改坏。
+    """
+    if not model_id or "/" not in model_id:
+        return model_id
+    tail = model_id.split("/", 1)[1].strip()
+    return tail or model_id
+
+
+def normalize_model_id_rewrite_rules(raw) -> list[dict]:
+    """规范化 model_id 改写条目列表（内联规则 + 模版引用混合）。
+
+    丢弃非 dict 项、pattern 为空的规则行、template_id 为空的引用行；不在此处
+    编译正则、也不校验模版是否存在（校验由保存侧负责，见 admin 的写入路径），
+    因为运行时读配置不该因为一条坏规则或一个后建的模版整体失败。
+
+    返回的规则条目不带 kind 键，与改动前逐字节一致；模版条目带 kind。
+    """
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("kind") or MODEL_ID_ENTRY_RULE) == MODEL_ID_ENTRY_TEMPLATE:
+            template_id = str(item.get("template_id") or "").strip()
+            if not template_id:
+                continue
+            entries.append({
+                "kind": MODEL_ID_ENTRY_TEMPLATE,
+                "template_id": template_id,
+                "enabled": item.get("enabled", True) is not False,
+            })
+            continue
+        pattern = item.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip():
+            continue
+        replacement = item.get("replacement")
+        entries.append({
+            "name": str(item.get("name") or "").strip(),
+            "enabled": item.get("enabled", True) is not False,
+            "pattern": pattern,
+            "replacement": replacement if isinstance(replacement, str) else "",
+        })
+    return entries
+
+
+def is_model_id_template_entry(entry) -> bool:
+    """条目是否为模版引用。kind 缺省视为内联规则。"""
+    return isinstance(entry, dict) and entry.get("kind") == MODEL_ID_ENTRY_TEMPLATE
+
+
+def expand_model_id_rewrite_rules(raw) -> list[dict]:
+    """把混合条目列表展开成扁平的内联规则列表，保持原有顺序。
+
+    模版引用就地展开成模版自己的规则序列——所以「规则、模版、规则」三条的效果
+    等价于把模版内容原地摊平。停用的模版整条跳过；模版不存在时记日志后跳过，
+    不抛错：模版是活引用，可能后建，也可能随渠道模板跨实例导入时尚未同步。
+    """
+    expanded: list[dict] = []
+    for entry in normalize_model_id_rewrite_rules(raw):
+        if not is_model_id_template_entry(entry):
+            expanded.append(entry)
+            continue
+        if not entry["enabled"]:
+            continue
+        rules = get_model_rule_template(entry["template_id"])
+        if rules is None:
+            logger.warning(
+                f"model_id 改写跳过模版引用（模版不存在）template_id={entry['template_id']!r}"
+            )
+            continue
+        expanded.extend(rules)
+    return expanded
+
+
+def compile_model_id_rewrite_rules(raw) -> tuple[list[dict], list[str]]:
+    """编译校验条目列表，返回 (规范化条目, 错误信息列表)。
+
+    保存前用这个做校验：任何一条正则不合法都应当被拒绝，而不是等到模型同步时
+    才炸。错误信息带上行号与规则名，便于前端定位是哪一条坏了。
+
+    只校验内联规则的正则。模版引用不校验 template_id 是否存在——模版可以后建，
+    渠道也可能随渠道模板跨实例导入，引用先落库、模版后同步是合法状态。
+    """
+    entries = normalize_model_id_rewrite_rules(raw)
+    errors: list[str] = []
+    for idx, entry in enumerate(entries, start=1):
+        if is_model_id_template_entry(entry):
+            continue
+        try:
+            re.compile(entry["pattern"])
+        except re.error as exc:
+            label = entry["name"] or f"第 {idx} 条"
+            errors.append(f"{label}: 正则不合法 ({exc})")
+    return entries, errors
+
+
+def apply_model_id_rewrite_rules(model_id: str, rules, *, strip_prefix: bool = True) -> str:
+    """把上游模型 ID 转成对外 model_id：先切 "/" 前缀，再逐条跑改写规则。
+
+    这是所有改写判定的唯一入口——不要在调用点自己切前缀、展开模版或跑 re.sub。
+    模版引用在这里展开（活引用，取当前模版内容）。
+    单条规则抛异常时跳过该条并记日志，不让一个坏规则打断整轮模型同步。
+    结果为空则回退到改写前的值，避免把模型名抹成空串。
+    """
+    result = strip_model_owner_prefix(model_id) if strip_prefix else (model_id or "")
+    if not result:
+        return result
+    for rule in expand_model_id_rewrite_rules(rules):
+        if not rule["enabled"]:
+            continue
+        try:
+            rewritten = re.sub(rule["pattern"], rule["replacement"], result)
+        except re.error as exc:
+            logger.warning(
+                f"model_id 改写规则跳过（正则错误）name={rule['name'] or '-'} "
+                f"pattern={rule['pattern']!r}: {exc}"
+            )
+            continue
+        if rewritten.strip():
+            result = rewritten.strip()
+    return result or strip_model_owner_prefix(model_id)
 
 
 def normalize_chat_protocols(raw) -> list[dict]:
@@ -230,9 +412,7 @@ DEFAULT_SCORING = ScoringConfig()
 # 派生渠道的固有默认值（从子类 __init__ 的 setdefault 抽出）。
 # 协议 / chat_path / upstream_stream / client_preset 不再作为顶层默认；协议路由统一走 chat_protocols。
 _PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
-    "codex": {"base_url": "https://chatgpt.com/backend-api/codex/responses"},
     "copilot": {"base_url": "https://api.githubcopilot.com", "models_path": "/models"},
-    "kimi-ai": {"base_url": "https://kimi-ai.chat", "auto_update_models": False},
     "edgeone-ai": {"models_path": "", "auto_update_models": False},
     "codebuddy": {"models_path": "/plugin/v1/models", "auto_update_models": True, "timeout": 120},
     "atomcode": {"models_path": "/models", "auto_update_models": True, "timeout": 120},
@@ -279,13 +459,42 @@ class Channel:
         self.models: list[dict] = []
         self._ttft_ewma_ms: float | None = None
         self._channel_score: float = 1.0
+        self._enabled = (cfg or {}).get("enabled", True) is not False
         self._state = self._build_state(cfg or {})
+
+    @property
+    def enabled(self) -> bool:
+        """渠道手动禁用开关；独立于配置快照派生状态，避免 apply 重建时丢失。"""
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        # 兼容旧同步调用；持久化入口应使用 disable/enable。
+        self._enabled = bool(value)
+
+    def disable(self) -> None:
+        """在内存中禁用渠道；持久化由调用方异步完成。"""
+        self._enabled = False
+
+    def enable(self) -> None:
+        """在内存中启用渠道；持久化由调用方异步完成。"""
+        self._enabled = True
+
+    def apply(self, cfg: dict | None = None) -> None:
+        """应用新配置快照；只更新配置桶，保留模型表及渠道运行统计。"""
+        snapshot = dict(cfg or {})
+        if "enabled" in snapshot:
+            self._enabled = snapshot.get("enabled") is not False
+        self._state = self._build_state(snapshot)
+
+    def apply_models(self, rows: list[dict]) -> None:
+        """应用新模型表快照；模型行是纯配置数据，不承载冻结状态。"""
+        self.models = [dict(row) for row in (rows or []) if isinstance(row, dict)]
 
     def update(self, cfg: dict | None = None) -> None:
-        """原子替换配置快照（单指针替换，读者只见全旧或全新）。"""
-        self._state = self._build_state(cfg or {})
+        """兼容旧调用；配置同步统一走 apply。"""
+        self.apply(cfg)
 
-    def primary_protocol(self) -> str:
         """第一条 enabled 协议行的 protocol；无协议行时返回 'openai' 仅为占位（has_chat_protocols=False 时上游不会发起）。"""
         cps = self.all_chat_protocols()
         for cp in cps:
@@ -421,6 +630,7 @@ class Channel:
             supports_video_generation=bool(merged.get("supports_video_generation", False)),
             upstream_stream=upstream_stream,
             auto_update_models=merged.get("auto_update_models", True),
+            model_id_rewrite_rules=normalize_model_id_rewrite_rules(merged.get("model_id_rewrite_rules")),
             channel_remark=merged.get("remark", ""),
             tags=tags,
             price_remark=merged.get("price_remark", ""),
@@ -549,6 +759,29 @@ class Channel:
                 return row.get("upstream_model_id") or model_id
         return model_id
 
+    def public_model_id(self, model_id: str) -> str:
+        """上游模型 ID → 对外 model_id：切 "/" 前缀后套本渠道的改写规则。
+
+        纯粹回答「按当前配置这个模型该叫什么」，不关心库里现状。已跟踪的行要不要
+        跟着改由调用方按 has_model_id_rewrite_rules 判定。
+        """
+        return apply_model_id_rewrite_rules(model_id, self.model_id_rewrite_rules)
+
+    def has_model_id_rewrite_rules(self) -> bool:
+        """本渠道是否配了生效中的 model_id 改写规则。
+
+        用来区分两种"改名"：切 owner/ 前缀是无配置时的默认形态，而改写规则是管理员
+        的显式意图。只有配了规则时才允许重算已入库的行——否则一轮定时同步就会把
+        管理端里的手工改名冲回默认形态。
+
+        看的是**展开后**的结果：模版引用展开为空（模版被删、或整条停用）等于没规则，
+        全部规则都 enabled=False 也等于没规则。
+        """
+        return any(
+            rule["enabled"]
+            for rule in expand_model_id_rewrite_rules(self.model_id_rewrite_rules)
+        )
+
     # ── 渠道级 TTFT/响应时间统计 ──
     def record_ttft(self, ttft_ms: int | float | None) -> None:
         if ttft_ms is None:
@@ -585,3 +818,17 @@ class Channel:
             return match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code)
         except Exception:
             return None
+
+    def freeze_refresh_on_failure(self) -> bool:
+        """渠道级「失败刷新冻结周期」：关时已冻结对象保留现有到期时间，不被后续失败刷新。
+
+        只看渠道配置，与请求模式（正常/定时检测/手动测试）无关。读不到策略时按默认开处理，
+        与 normalize_freeze_policy 的缺省一致——宁可刷新也不要静默留住一个过长的冻结。
+        """
+        try:
+            from limit_policy_store import get_effective_provider_policy_sync
+            policy = get_effective_provider_policy_sync(self.provider_name)
+            freeze_policy = policy.get("freeze_policy") or {}
+            return bool(freeze_policy.get("refresh_freeze_on_failure", True))
+        except Exception:
+            return True

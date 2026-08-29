@@ -7,7 +7,6 @@ Supports two modes:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
@@ -16,24 +15,51 @@ from typing import Any
 from agent.agent_loop import BaseHandler, agent_runner_loop
 from agent.config import AgentConfig
 from agent.llm_bridge import GatewayLLMBridge
-from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
+# Cap on an inlined scene SOP body. Scene services are few (usually one), but a
+# service with many methods can produce a long schema dump; the pointer form is
+# the fallback for anything larger.
+_MAX_SCENE_SOP_CHARS = 6000
 
-def _decode_json_list(value: Any) -> list[dict]:
-    """Decode a JSONB column that may arrive as a JSON string or a Python list."""
-    if not value:
-        return []
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except Exception:
-            return []
-    if isinstance(value, list):
-        return [v for v in value if isinstance(v, dict)]
-    return []
+# Cap on the one-line method description in the capability index. Cutting at a
+# raw character offset severs words mid-token ("plus th", "URLs, and ti"), which
+# reads as corrupted text rather than an abbreviation, so trim at a word
+# boundary and mark the elision.
+_MAX_METHOD_DESC_CHARS = 60
+
+
+def _short_desc(description: object) -> str:
+    """First line of a method description, trimmed at a word boundary."""
+    text = str(description or "").strip()
+    if not text:
+        return ""
+    text = text.splitlines()[0].strip()
+    if len(text) <= _MAX_METHOD_DESC_CHARS:
+        return text
+    head = text[:_MAX_METHOD_DESC_CHARS]
+    cut = head.rfind(" ")
+    # Keep the hard cut for scripts without spaces (Chinese descriptions).
+    return (head[:cut] if cut > _MAX_METHOD_DESC_CHARS // 2 else head).rstrip(" ,;:.") + "…"
+
+
+def _scene_cdp_session_key(scene) -> str:
+    """Return ``client_id:tab_id`` from a resolved CDP scene, else empty.
+
+    The tab_id in the scene identity is stable within a tab (survives full-page
+    navigation), so it is the right key for a tab lease. Empty when there is no
+    CDP scene (plain agent / node terminal / marketplace admin).
+    """
+    if scene is None:
+        return ""
+    identity = getattr(scene, "identity", None) or {}
+    client_id = str(identity.get("client_id") or "").strip()
+    tab_id = str(identity.get("tab_id") or "").strip()
+    if not client_id or not tab_id:
+        return ""
+    return f"{client_id}:{tab_id}"
 
 
 @dataclass(slots=True)
@@ -56,10 +82,15 @@ class GenericAgent:
         llm: GatewayLLMBridge | None = None,
         tools: ToolRegistry | None = None,
         run_as_caller: str | None = None,
+        scene=None,
     ) -> None:
         self.agent_id = agent_id
         self._llm = llm
         self._tools = tools
+        # Resolved SceneSpec (agent/scene_context.py) or None. Drives which MCP
+        # services get their full SOP inlined into the first system prompt
+        # instead of an (SOP: ...) pointer the model must read first.
+        self._scene = scene
         self.sub_agents: list[SubagentHandle] = []
         # 父级事件出口：子 agent spawn 时从这里取 on_event，把子 agent 的
         # content/tool 事件透传回主对话 SSE 流（详见 spawn_subagent_async）。
@@ -69,8 +100,20 @@ class GenericAgent:
         # MCP 工具仅需要附加一次；子 agent 复用同一 ToolRegistry 时保持幂等。
         self._mcp_attached = False
         self._mcp_manager = None
+        # Capability index produced by _attach_mcp_tools: list of
+        # {service, method_names, methods, browser, sop_ref}. Advertised in the
+        # system prompt; MCP methods are invoked via capability_call, not as
+        # first-class tools.
+        self._capability_index: list[dict] = []
+        # Dynamically-detected browser-class MCP service name (or None).
+        self._browser_service: str | None = None
         # Agent 归属 user_id（_ensure_config 时从 DB 填充，仅供展示/日志）。
         self._agent_owner: str | None = None
+        # Agent 自身的 system_prompt（_ensure_config 时从 DB 填充）。AgentConfig 不含
+        # 该字段，历史上只有对话链路会从 agents 行读出来显式传给 run_task；无人值守
+        # 入口（定时任务、自愈诊断）不传，于是那些场景跑的是空系统提示，Agent 人设
+        # 整段失效。这里缓存一份供 run_task 兜底，让「不传」等于「用 Agent 自己的」。
+        self._agent_system_prompt: str = ""
         # 运行身份：解析网关 api_key 时按「当前发起请求的用户」校验权限，而非 Agent
         # owner。这样平台 Agent（owner=NULL）对所有用户可见，但每个用户运行时用自己的
         # 身份校验绑定 key —— 无权访问该 key 就发送失败。None = 管理员上下文（全量查找）。
@@ -86,7 +129,7 @@ class GenericAgent:
         if self.config is not None:
             # LLM 延迟解析：运行时按绑定的网关 API Key + 模型构造桥。
             if self._tools is None:
-                self._tools = ToolRegistry(ToolContext(self.config))
+                self._tools = ToolRegistry(ToolContext(self.config), agent_id=self.agent_id)
 
     async def _ensure_config(self) -> AgentConfig:
         if self.config is not None:
@@ -110,6 +153,22 @@ class GenericAgent:
         d = dict(row)
         # 记录 owner，供网关 key 归属校验用（NULL=平台 Agent，走管理员全量查找分支）。
         self._agent_owner = d.get("user_id")
+        # system_prompt 不是 AgentConfig 字段（它属于 Agent 行/会话行）。这里留一份，
+        # 供 run_task 在调用方没传时兜底 —— 定时任务等无人值守入口没有会话可读。
+        self._agent_system_prompt = (d.get("system_prompt") or "").strip()
+        # GA-style real working directory: every Agent owns
+        # ``data/agents/<agent_id>/`` with ``memory/`` and ``workspace/`` as real
+        # subdirectories. Only honour an explicit non-legacy workspace_root from
+        # the DB (future node binding); otherwise default to the per-Agent dir so
+        # file_read reaches the Agent's real memory/ and workspace/ files.
+        workspace_root = (d.get("workspace_root") or "").strip()
+        legacy_default = workspace_root in {"", "agent/workspace"}
+        if legacy_default:
+            from agent.file_memory import agent_root
+            workspace_root = str(agent_root(self.agent_id))
+            allowed_roots = [workspace_root]
+        else:
+            allowed_roots = d.get("allowed_roots") or [workspace_root]
         self.config = AgentConfig.from_dict({
             "api_key": d.get("api_key", ""),
             "model": d.get("model", ""),
@@ -119,17 +178,27 @@ class GenericAgent:
             "main_model": d.get("main_model", ""),
             "subagent_api_key_id": d.get("subagent_api_key_id"),
             "subagent_model": d.get("subagent_model", ""),
+            # 定时任务默认绑定（无人值守场景专用；空则回退主 Agent）。
+            "scheduled_api_key_id": d.get("scheduled_api_key_id"),
+            "scheduled_model": d.get("scheduled_model", ""),
             "max_turns": d.get("max_turns", 80),
             "memory_enabled": d.get("memory_enabled", True),
             "skill_auto_learn": d.get("skill_auto_learn", True),
-            "workspace_root": d.get("workspace_root", "agent/workspace"),
-            "allowed_roots": d.get("allowed_roots", ["agent/workspace", "agent/temp"]),
+            "workspace_root": workspace_root,
+            "allowed_roots": allowed_roots,
             "denied_patterns": d.get("denied_patterns", ["/etc/", "/var/", ".env"]),
             "thinking_enabled": d.get("thinking_enabled", False),
             "reasoning_effort": d.get("reasoning_effort", ""),
-            "mcp_servers": _decode_json_list(d.get("mcp_servers")),
+            "llm_retry_429": d.get("llm_retry_429", 2),
+            "approval_timeout_seconds": d.get("approval_timeout_seconds", 24 * 60 * 60),
             "mcp_user_id": d.get("mcp_user_id"),
         })
+        # API callers may provision a registry before lazy DB config is loaded
+        # (node shell registration needs ``agent._tools`` early). Rebind that
+        # registry to the resolved per-Agent context; otherwise file_read would
+        # silently keep the legacy shared ``agent/workspace`` root.
+        if self._tools is not None:
+            self._tools.context = ToolContext(self.config)
         return self.config
 
     async def _ensure_llm(self) -> "GatewayLLMBridge":
@@ -185,7 +254,26 @@ class GenericAgent:
             provider_blacklist=provider_blacklist,
             thinking_enabled=cfg.thinking_enabled,
             reasoning_effort=cfg.reasoning_effort,
+            max_retries=max(0, int(cfg.llm_retry_429 or 0)),
         )
+
+    async def resolve_scheduled_llm(
+        self, api_key_id: int | None = None, model: str = "",
+    ) -> "GatewayLLMBridge":
+        """定时任务用的 LLM 桥。优先级：任务级 > Agent 的 scheduled_* > 主 Agent。
+
+        每一层各字段独立回退，而不是整层二选一：只给模型（不给 key）时复用上一层的
+        key 换模型，这是最常见的诉求（同一把 key 下换个便宜模型跑定时）。
+
+        与 _resolve_subagent_llm 分开：子 agent 是「主 agent 派生的并行子任务」，
+        定时任务是「无人值守的独立触发」，两者该配的模型往往不同，混用一个字段会
+        让其中一方被迫将就。
+        """
+        config = self.config or await self._ensure_config()
+        # 任务级 > Agent 级；key 与模型各自回退，允许只覆盖其中一个。
+        eff_key = api_key_id or config.scheduled_api_key_id or config.main_api_key_id
+        eff_model = (model or "").strip() or config.scheduled_model or config.main_model
+        return await self._resolve_gateway_bridge(eff_key, eff_model, role="scheduled")
 
     async def _resolve_subagent_llm(self) -> "GatewayLLMBridge | None":
         """子 agent 网关桥解析；未绑定专用 key/模型则返回 None，由调用方 fallback 到主桥。"""
@@ -204,7 +292,7 @@ class GenericAgent:
     async def _ensure_tools(self) -> ToolRegistry:
         if self._tools is None:
             config = await self._ensure_config()
-            self._tools = ToolRegistry(ToolContext(config))
+            self._tools = ToolRegistry(ToolContext(config), agent_id=self.agent_id)
         # MCP 工具挂载与 ToolRegistry 是否预置无关：api.py 会预塞内置 registry，
         # 这里仍需把 agent 的有效 MCP 服务注册进去。挂一次即可（幂等标记）。
         if not self._mcp_attached:
@@ -212,45 +300,170 @@ class GenericAgent:
             self._mcp_attached = True
         return self._tools
 
-    async def _attach_mcp_tools(self, tools: ToolRegistry) -> None:
-        """把 agent 的有效 MCP 服务的工具注册成代理工具，进入 LLM 工具 schema。
+    async def _ensure_resources(self) -> tuple[ToolRegistry, str]:
+        """Prepare tools plus GA's always-on memory context.
 
-        - 有效集由 mcp_client.resolve_effective_services 解析（内置默认挂、可 per-agent 关，
-          并上显式勾选的非内置）。
-        - 工具 schema 优先取服务的 tools_cache（restore_active_plugins 已写入），
-          缺失再回退 SSE tools/list。
-        - per-agent 的 `config`（来自 mcp_servers 条目的 config 字段）拼进工具 description，
-          让 LLM 在 tools/call 时感知本 Agent 的配置（仅 LLM 感知，不透传到 runtime）。
-        - 调用统一走 MCPManager.call_tool（MCP-over-SSE 网关）。
-        - 整体防御：runtime 挂掉/服务未加载/缓存缺失都只跳过该服务并告警，绝不阻断 agent。
+        GenericAgent L1/L2/L3 are Agent-private files under data/agents/<id>/.
+        MCP services and the scheduler are advertised in the system prompt via a
+        short capability index — they are NOT first-class tools. SOP bodies are
+        read on-demand with file_read("memory/sop/...").
+        """
+        tools = await self._ensure_tools()
+        if self.agent_id is None:
+            return tools, ""
+        try:
+            from agent.file_memory import ensure_agent_memory, read_l1
+            from agent.meta_memory import META_MEMORY_SUMMARY
+
+            ensure_agent_memory(self.agent_id)
+            try:
+                from agent.sop_service import sync_agent_sops
+                await sync_agent_sops(self.agent_id)
+            except Exception as exc:  # noqa: BLE001 - database-backed selection is optional during startup
+                logger.debug("[sop] binding sync unavailable agent=%s: %s", self.agent_id, exc)
+            index = read_l1(self.agent_id).strip()
+            prefix = META_MEMORY_SUMMARY
+            if index:
+                prefix = f"{prefix}\n\n[L1 Memory Index]\n{index}"
+            # Self-improvement log (GA ch12.3.3): always-on cross-task lessons.
+            try:
+                from agent.self_improvement_log import system_prompt_segment
+                segment = system_prompt_segment(self.agent_id)
+                if segment:
+                    prefix = f"{prefix}\n\n{segment}"
+            except Exception as exc:  # noqa: BLE001 — best-effort injection
+                logger.debug("[memory] self-improvement log unavailable agent=%s: %s", self.agent_id, exc)
+            # Capability index produced by _attach_mcp_tools, split into the scene's
+            # own services and everything else the Agent happens to have mounted.
+            #
+            # The scene's services are what this conversation exists to drive, so
+            # their full method schema is inlined and placed FIRST, immediately
+            # after the scene intro the caller already put at the top of the
+            # prompt: intro → this scene's services → their parameter detail reads
+            # as one section. Listing them again in the general index below would
+            # describe the same methods twice (once truncated), so a service whose
+            # body is inlined is dropped from that index.
+            #
+            # Everything else is a pointer-only index: present so the model knows
+            # the capability exists, not detailed, because this scene has no
+            # particular reason to reach for it.
+            capability_index = self._capability_index or []
+            scene_services = set(getattr(self._scene, "services", ()) or ())
+            scene_lines: list[str] = []
+            scene_blocks: list[str] = []
+            other_lines: list[str] = []
+            for entry in capability_index:
+                # Method names alone are not enough to route on — the model cannot
+                # tell what ``browser_scan`` vs ``browser_execute_js`` want without a
+                # one-line description. method_meta carries it; surface it here too.
+                method_meta = entry.get("methods") or []
+                if method_meta:
+                    methods_str = "; ".join(
+                        f"{m.get('name')}" + (f": {desc}" if (desc := _short_desc(m.get("description"))) else "")
+                        for m in method_meta
+                    )
+                else:
+                    methods_str = ", ".join(entry.get("method_names") or []) or "(no methods)"
+                sop = entry.get("sop_ref") or ""
+                service_name = str(entry["service"])
+                if service_name in scene_services:
+                    # This is the scene's own service: the model will use it on the
+                    # first turn, so a pointer it has to file_read first is pure
+                    # latency. Inline the body and drop the pointer.
+                    inline = self._read_sop_body(sop)
+                    if inline:
+                        scene_lines.append(f"- {service_name}: {methods_str}")
+                        scene_blocks.append(f"[Scene Capability: {service_name}]\n{inline}")
+                        continue
+                tail = f" (SOP: {sop})" if sop else ""
+                other_lines.append(f"- {service_name}: {methods_str}{tail}")
+            other_lines.append("- scheduler: create|list|cancel|run_now (SOP: memory/sop/scheduled_task_sop.md)")
+
+            head = ""
+            if scene_lines:
+                head = "[Scene Tools]\n" + "\n".join(scene_lines)
+                for block in scene_blocks:
+                    head = f"{head}\n\n{block}"
+            # Heading stays [Available Capabilities]: the constitution, the
+            # capability_call error text, mcp_usage_sop / web_setup_sop and the
+            # Agent admin page all point the model at that exact name. When a scene
+            # service was hoisted out of this index, say so — otherwise the SOP's
+            # promise that it "lists every bound MCP service" reads as a gap.
+            cap_heading = "[Available Capabilities]"
+            if scene_lines:
+                cap_heading += "\n（本场景服务已在上方 [Scene Tools] / [Scene Capability] 完整给出，此处不重复）"
+            body = f"{prefix}\n\n{cap_heading}\n" + "\n".join(other_lines)
+            return tools, f"{head}\n\n{body}".strip() if head else body
+        except Exception as exc:  # noqa: BLE001 - memory initialization must not hide the Agent itself
+            logger.warning("[memory] initialize resources failed agent=%s: %s", self.agent_id, exc)
+            return tools, ""
+
+    def _read_sop_body(self, sop_ref: str) -> str:
+        """Read a seeded MCP SOP body for inlining into the system prompt.
+
+        ``sop_ref`` is the pointer form advertised in L1 (``memory/sop/mcp/x_sop.md``),
+        resolved against the Agent root. Returns "" when the file is missing or the
+        Agent has no id, so the caller falls back to the pointer form.
+        """
+        if self.agent_id is None or not sop_ref:
+            return ""
+        try:
+            from agent.file_memory import agent_root
+
+            path = agent_root(self.agent_id) / str(sop_ref).replace("\\", "/")
+            if not path.is_file():
+                return ""
+            return path.read_text(encoding="utf-8", errors="replace").strip()[:_MAX_SCENE_SOP_CHARS]
+        except OSError as exc:
+            logger.debug("[scene] read sop body failed ref=%s: %s", sop_ref, exc)
+            return ""
+
+    async def _attach_mcp_tools(self, tools: ToolRegistry) -> None:
+        """Resolve the Agent's effective MCP services and build a capability index.
+
+        GA alignment: MCP methods are NOT registered as first-class tools. They are
+        advertised in the system prompt's [Available Capabilities] index and invoked
+        through ``capability_call(name="<service>.<method>", args=...)``. The MCP
+        manager (call routing) is still exposed to atomic tools that proxy into it
+        (the aggregated ``web`` tool routes browser operations through it).
+
+        - Effective services come from mcp_client.resolve_effective_services.
+        - Tool schema is taken from the service's tools_cache first, falling back
+          to SSE tools/list.
+        - Browser-class services are detected dynamically (by capability tag or by
+          exposing a browser primitive), never by a hardcoded service name.
+        - Defensive: runtime down / service not loaded / cache miss only skips that
+          service and warns; never blocks the Agent.
         """
         from agent.mcp_client import MCPManager, resolve_effective_services
 
         config = await self._ensure_config()
         try:
-            services = await resolve_effective_services(config.mcp_servers)
+            services = await resolve_effective_services(config.mcp_user_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[mcp] resolve_effective_services failed: %s", exc)
             return
         if not services:
             return
 
-        # per-agent per-service config 索引：mcp_servers 条目里带 config 的服务。
-        # 兼容老条目（无 config 键）→ 空配置，描述不被改动。
-        per_service_config: dict[str, dict] = {}
-        for item in config.mcp_servers or []:
-            if not isinstance(item, dict):
-                continue
-            sname = item.get("name")
-            cfg = item.get("config")
-            if sname and isinstance(cfg, dict) and cfg:
-                per_service_config[sname] = cfg
-
         service_tokens = await self._collect_service_tokens(services)
-        manager = MCPManager(service_tokens=service_tokens)
+        manager = MCPManager(
+            service_tokens=service_tokens,
+            cdp_session_id=_scene_cdp_session_key(self._scene),
+        )
         self._mcp_manager = manager
 
-        attached = 0
+        BROWSER_PRIMITIVES = {
+            "evaluate_script", "navigate", "capture_screenshot",
+            "capturescreenshot", "click", "get_url", "set_url",
+            "list_tabs", "get_tabs", "screenshot",
+            # Platform CDP bridge naming.
+            "browser_execute_js", "browser_navigate", "browser_scan",
+            "browser_get_tabs", "browser_screenshot", "browser_switch_tab",
+        }
+        capability_index: list[dict] = []
+        browser_service: str | None = None
+
         for svc in services:
             service_name = svc.get("name")
             if not service_name:
@@ -260,26 +473,50 @@ class GenericAgent:
             except Exception as exc:  # noqa: BLE001 — 单个服务失败不影响其它服务
                 logger.warning("[mcp] discover tools failed service=%s: %s", service_name, exc)
                 continue
-            cfg_hint = ""
-            cfg = per_service_config.get(service_name)
-            if cfg:
-                try:
-                    cfg_hint = "\n\nAgent 配置:\n" + json.dumps(cfg, ensure_ascii=False, indent=2)
-                except Exception:  # noqa: BLE001 — 序列化失败不阻断注册
-                    cfg_hint = ""
+            method_names: list[str] = []
+            method_meta: list[dict] = []
+            is_browser = False
             for tool in mcp_tools:
                 namespaced = f"{service_name}__{tool.name}"
-                manager.tools[namespaced] = tool
-                schema = tool.to_openai_schema()
-                if cfg_hint:
-                    schema["function"]["description"] = (schema["function"].get("description") or "") + cfg_hint
+                manager.tools[namespaced] = tool  # available via capability_call routing
+                method_names.append(tool.name)
+                method_meta.append({
+                    "name": tool.name,
+                    "description": getattr(tool, "description", "") or "",
+                    # Carry the inputSchema so the seeded MCP SOP can document the
+                    # parameters a first-time caller would otherwise have to guess.
+                    "input_schema": getattr(tool, "input_schema", None) or {},
+                })
+                if str(tool.name).lower() in BROWSER_PRIMITIVES:
+                    is_browser = True
+            if is_browser and browser_service is None:
+                browser_service = service_name
+            capability_index.append({
+                "service": service_name,
+                "method_names": method_names,
+                "methods": method_meta,
+                "browser": is_browser,
+                "sop_ref": f"memory/sop/mcp/{service_name}_sop.md" if method_names else "",
+            })
 
-                def _proxy(args: dict, _name: str = namespaced):
-                    return manager.call_tool(_name, args or {})
-
-                tools.register(namespaced, _proxy, schema)
-                attached += 1
-        logger.info("[mcp] attached %d MCP tool(s) from %d service(s)", attached, len(services))
+        self._capability_index = capability_index
+        self._browser_service = browser_service
+        # Expose the MCP manager + capability index to atomic tools (web/capability_call).
+        tools.set_mcp_runtime(
+            manager,
+            capability_index=capability_index,
+            browser_service=browser_service,
+        )
+        # Seed each service's usage SOP (with parameter schemas) before any call, so the
+        # L1 pointer the prompt advertises resolves to an executable file immediately.
+        try:
+            await tools.seed_mcp_sops()
+        except Exception as exc:  # noqa: BLE001 — seeding must never block the Agent
+            logger.warning("[mcp] seed mcp sops failed: %s", exc)
+        logger.info(
+            "[mcp] indexed %d MCP service(s) (browser=%s); methods reachable via capability_call",
+            len(capability_index), browser_service,
+        )
 
     async def _collect_service_tokens(self, services: list[dict]) -> dict[str, str]:
         """为开启鉴权的服务取一个可用 token（SSE ?token= / Bearer 用）。
@@ -315,18 +552,23 @@ class GenericAgent:
                 )
 
         # principal 的明文 token 不落库。Agent 调用时签发短生命周期 identity token，
-        # 网关再由 agent_id → agents.mcp_user_id → principal grants 判权。
+        # 网关由 agent_id → agents.mcp_user_id → principal 解析身份；具体操作哪个 CDP
+        # 客户端 / 邮箱账户由 driver 读 principal 的 param 定位（见 cdp_bridge_plugin /
+        # mail_plugin），主链路不再做 grant scope 判断。
         identity_token = ""
-        if bound_user_id is not None:
+        if bound_user_id is not None and self.agent_id is not None:
             try:
                 import builtin_tool_store
 
+                # target_id 必须是 agents 行 id（网关 identity 分支据此
+                # get_agent_mcp_principal_id 反查绑定 principal）。AgentConfig 是配置
+                # dataclass、不带行 id，这里用 self.agent_id。
                 _row, identity_token = await builtin_tool_store.issue_token(
-                    "agent", str(config.id), display_token=False,
+                    "agent", str(self.agent_id), display_token=False,
                     expires_at=datetime.now(timezone.utc) + timedelta(hours=6),
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("[mcp] issue agent identity token failed agent_id=%s: %s", config.id, exc)
+                logger.warning("[mcp] issue agent identity token failed agent_id=%s: %s", self.agent_id, exc)
 
         tokens: dict[str, str] = {}
         # 市场 MCP 以本次对话发起者身份调用。token 只存在于本次 Agent
@@ -354,18 +596,13 @@ class GenericAgent:
             svc_id = svc.get("id")
             if not name or svc_id is None:
                 continue
-            # 新 principal：Agent identity token 由网关映射到绑定 principal 后按 grant 判权。
+            # identity token 即放行：具体操作哪个 CDP 客户端 / 邮箱账户由 driver 读
+            # principal 的 cdp_client_id / mail_account_id param 定位（见
+            # cdp_bridge_plugin._principal_cdp_client_id / mail_plugin._resolve_account_scope）。
+            # 不再在 agent 主链路做 grant scope 特殊判断。
             if identity_token:
-                try:
-                    scope = await mcp_plugin_store.get_mcp_principal_grant_scope(
-                        int(bound_user_id), str(name),
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("[mcp] resolve principal grant failed service=%s: %s", name, exc)
-                    scope = None
-                if scope is not None:
-                    tokens[name] = identity_token
-                    continue
+                tokens[name] = identity_token
+                continue
             # 兼容旧 principal plaintext token + mcp_service_users 授权。
             try:
                 auth = await mcp_plugin_store.get_service_auth(int(svc_id))
@@ -443,27 +680,53 @@ class GenericAgent:
         system_prompt: str = "",
         max_turns: int | None = None,
         on_event=None,
+        llm: "GatewayLLMBridge | None" = None,
     ) -> list[dict[str, Any]]:
+        """跑一轮任务。
+
+        ``system_prompt`` 留空时回落到 Agent 行上的 system_prompt（人设/指令），而不是
+        跑成空提示：对话链路会显式传会话级 system_prompt，而无人值守入口（定时任务、
+        自愈诊断）没有会话可读，之前不传就把 Agent 人设整段丢了。
+
+        ``llm`` 允许调用方指定本次用的桥（定时任务用 resolve_scheduled_llm 换模型），
+        不传则用主 Agent 的桥。传入不会写回 self._llm，只作用于这一次运行。
+        """
         config = await self._ensure_config()
-        llm = await self._ensure_llm()
-        tools = await self._ensure_tools()
+        if llm is None:
+            llm = await self._ensure_llm()
+        tools, skill_index = await self._ensure_resources()
+        # 显式传入优先；没传就用 Agent 自己的人设（_ensure_config 已从 DB 读出）。
+        effective_system_prompt = (system_prompt or "").strip() or self._agent_system_prompt
+        if skill_index:
+            effective_system_prompt = f"{effective_system_prompt}\n\n{skill_index}".strip()
         # 记录事件出口给本 agent 内 spawn 出的子 agent 透传用。
         if on_event is not None:
             self._event_sink = on_event
 
         handler = _AgentHandler(tools, max_turns or config.max_turns)
         outputs: list[dict[str, Any]] = []
-        async for item in agent_runner_loop(
-            llm,
-            system_prompt or "",
-            prompt,
-            handler,
-            tools.get_schema(),
-            max_turns=max_turns or config.max_turns,
-            verbose=False,
-            on_event=on_event,
-        ):
-            outputs.append(item)
+        try:
+            async for item in agent_runner_loop(
+                llm,
+                effective_system_prompt,
+                prompt,
+                handler,
+                tools.get_schema(),
+                max_turns=max_turns or config.max_turns,
+                verbose=False,
+                on_event=on_event,
+            ):
+                outputs.append(item)
+        finally:
+            # Release any CDP tab leases this Agent runtime acquired. The per-task
+            # MCP manager is created in _attach_mcp_tools; close() releases by holder.
+            # Errors here must not mask the real exception above.
+            try:
+                manager = self._mcp_manager
+                if manager is not None:
+                    await manager.close()
+            except Exception:
+                pass
         return outputs
 
     async def spawn_subagent_async(

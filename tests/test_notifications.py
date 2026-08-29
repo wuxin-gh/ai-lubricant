@@ -121,6 +121,13 @@ def test_notification_backend_schema_and_helpers_are_present():
         "async def get_notification_detail",
         "async def mark_notification_read",
         "async def mark_all_notifications_read",
+        # 删除/批量删除：平台域 + 用户域（owner-scoped）两套对称口径。
+        "async def delete_notification",
+        "async def delete_notifications_by_ids",
+        "async def delete_notifications_by_filter",
+        "async def delete_notification_for_owner",
+        "async def delete_notifications_by_ids_for_owner",
+        "async def delete_notifications_by_filter_for_owner",
     ):
         assert method in db_source
 
@@ -133,8 +140,42 @@ def test_notification_admin_routes_are_exposed_before_dynamic_detail_route():
     assert '@router.get("/notifications/{notification_id}")' in admin_source
     assert '@router.put("/notifications/{notification_id}/read")' in admin_source
     assert '@router.put("/notifications/read-all")' in admin_source
-    assert admin_source.index('@router.get("/notifications/summary")') < admin_source.index('@router.get("/notifications/{notification_id}")')
+    detail_at = admin_source.index('@router.get("/notifications/{notification_id}")')
+    assert admin_source.index('@router.get("/notifications/summary")') < detail_at
+    # Every static sub-resource must be registered *before* the dynamic detail
+    # route, and must actually carry its decorator. A GET that loses its
+    # decorator (or lands after this one) is matched by /{notification_id}
+    # instead, so "channels" is parsed as an int and the call 422s.
+    for path in (
+        "/notifications/channels",
+        "/notifications/events",
+        "/notifications/event-types",
+        "/notifications/subscription-rules",
+    ):
+        decorator = f'@router.get("{path}")'
+        assert decorator in admin_source, f"missing GET decorator for {path}"
+        assert admin_source.index(decorator) < detail_at, f"{path} shadowed by detail route"
     assert "await _require_admin(token)" in admin_source
+
+
+def test_notification_delete_routes_are_registered_and_not_shadowed():
+    """删除 / 批量删除 / 清空已读三条路由必须存在，且静态 POST 声明在动态详情路由之前。"""
+    admin_source = read_text(ROOT / "admin.py")
+
+    assert '@router.delete("/notifications/{notification_id}")' in admin_source
+    detail_at = admin_source.index('@router.get("/notifications/{notification_id}")')
+    for path in ("/notifications/batch-delete", "/notifications/clear-read"):
+        decorator = f'@router.post("{path}")'
+        assert decorator in admin_source, f"missing POST decorator for {path}"
+        assert admin_source.index(decorator) < detail_at, f"{path} shadowed by detail route"
+
+    user_source = read_text(ROOT / "monkeycode_compat" / "routes_user_notifications.py")
+    assert '@router.delete("/{notification_id}")' in user_source
+    user_detail_at = user_source.index('@router.get("/{notification_id}")')
+    for path in ("/batch-delete", "/clear-read"):
+        decorator = f'@router.post("{path}")'
+        assert decorator in user_source, f"missing POST decorator for {path}"
+        assert user_source.index(decorator) < user_detail_at, f"{path} shadowed by detail route"
 
 
 def test_runtime_notification_helper_is_available_without_default_error_policy():

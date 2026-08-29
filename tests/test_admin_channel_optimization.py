@@ -170,7 +170,7 @@ def test_provider_base_response_does_expose_channel_retry_count():
 
 
 def test_builtin_default_config_does_not_include_retry_count():
-    cfg = admin._builtin_provider_default_config("kimi-ai")
+    cfg = admin._builtin_provider_default_config("cloudflare")
 
     assert cfg is not None
     assert "retry_count" not in cfg
@@ -554,6 +554,72 @@ def test_reload_account_updates_proxy_config_id_in_place(monkeypatch):
     assert provider.proxy_config_id == ""
 
 
+def test_reload_account_hot_updates_metadata_in_place(monkeypatch):
+    """账号 metadata 保存后热更新到运行态 client，无需重启；整快照替换语义。"""
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [])
+    provider = SimpleNamespace(username="acc1", password="", proxy=None, url_prefix=None, proxy_config_id="")
+    client = SimpleNamespace(provider=provider, username="acc1", metadata={"org_id": "old"})
+    pool = SimpleNamespace(clients=[client], channel=SimpleNamespace(enabled=False))
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
+
+    # 带新 metadata 的快照 → 整体替换运行态 metadata。
+    admin._reload_account_into_pool("demo", {"username": "acc1", "metadata": {"org_id": "new", "team": "infra"}}, 0, {})
+    assert client.metadata == {"org_id": "new", "team": "infra"}
+
+    # 快照不含 metadata → 不清空（非 metadata 的就地更新不触碰已有 metadata）。
+    admin._reload_account_into_pool("demo", {"username": "acc1", "balance": 5}, 0, {})
+    assert client.metadata == {"org_id": "new", "team": "infra"}
+
+    # 空快照 metadata={} → 显式清空（前端清空所有字段后保存的语义）。
+    admin._reload_account_into_pool("demo", {"username": "acc1", "metadata": {}}, 0, {})
+    assert client.metadata == {}
+
+
+def test_reload_account_new_account_passes_metadata_to_client(monkeypatch):
+    """新账号入池时 metadata 传入 AccountClient 构造（启动/首次加载路径）。"""
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [])
+
+    built: list[dict] = {}
+
+    class FakeProvider:
+        def __init__(self, **kwargs):
+            self.username = kwargs.get("username")
+            self.password = kwargs.get("password", "")
+            self.proxy = kwargs.get("proxy")
+            self.url_prefix = kwargs.get("url_prefix")
+            self.PROVIDER_NAME = "custom"
+
+        def attach_channel(self, channel):
+            self._channel = channel
+
+    class FakeAccountClient:
+        def __init__(self, provider, rpm, **kwargs):
+            self.provider = provider
+            self.username = provider.username
+            self.metadata = dict(kwargs.get("metadata") or {})
+            built["metadata"] = self.metadata
+            built["disabled"] = kwargs.get("disabled")
+
+    pool = SimpleNamespace(
+        clients=[],
+        channel=SimpleNamespace(enabled=False),
+        client_class=FakeProvider,
+    )
+    monkeypatch.setattr(admin, "_refresh_models_after_account_init", lambda *a, **k: None)
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
+    monkeypatch.setattr(admin, "AccountClient", FakeAccountClient)
+
+    admin._reload_account_into_pool(
+        "demo",
+        {"username": "acc-new", "metadata": {"org_id": "org-9", "tier": "pro"}},
+        0,
+        {"provider_name": "demo"},
+    )
+
+    assert built["metadata"] == {"org_id": "org-9", "tier": "pro"}
+
+
+
 def test_hot_update_proxy_pool_refreshes_resolved_url_in_place(monkeypatch):
     """修改代理 URL/认证后，所有绑定该 proxy_id 的运行中 provider 立即变为新有效地址。"""
     new_proxies = [{"id": "p1", "name": "P1", "url": "http://10.0.0.1:8888", "username": "u s", "password": "p@ss"}]
@@ -902,8 +968,11 @@ def test_provider_accounts_reads_cooldown_reason_from_redis_info():
     source = Path(admin.__file__).read_text(encoding="utf-8")
     body = source[source.index("async def _provider_accounts_response"):source.index("def _provider_summary_response", source.index("async def _provider_accounts_response"))]
 
-    assert "batch_get_account_cooldowns" in body
-    assert "client.cooldown_reason" in body
+    # 冻结改纯内存：不再调 Redis batch_get_*，直接读 _freeze_state。
+    assert "batch_get_account_cooldowns" not in body
+    assert "batch_get_provider_model_cooldowns" not in body
+    assert "_memory_account_cooldown" in body
+    assert "client.freeze_reason()" in body
     assert 'cooldown_info.get("reason")' in body
 
 
@@ -925,21 +994,27 @@ def test_provider_lite_response_omits_runtime_account_statistics():
         "builtin_type": "",
         "protocol": None,
         "models": ["m1"],
+        "tags": [],
     }
 
 
 def test_provider_lite_accounts_preserves_account_and_model_cooldown_flags(monkeypatch):
-    async def account_cooldowns(name, usernames):
-        assert name == "p1"
-        assert usernames == ["a", "b"]
-        return {"a": {"remaining": 30, "until": 30, "reason": "account"}}
+    # 冻结改纯内存：通过 pool.clients 的 _freeze_state 判定，不再 monkeypatch Redis。
+    def fake_pool(name):
+        if name == "p1":
+            clients = {
+                "a": SimpleNamespace(username="a", _freeze_state={
+                    "account": {"until": None, "reason": "account"},
+                    "models": {},
+                }),
+                "b": SimpleNamespace(username="b", _freeze_state={
+                    "account": {"until": 0, "reason": ""},
+                    "models": {"m1": {"until": None, "reason": "model"}},
+                }),
+            }
+        return SimpleNamespace(channel=None, clients=list(clients.values()))
 
-    async def model_cooldowns(name):
-        assert name == "p1"
-        return {"b": [{"model": "m1", "remaining": 30, "until": 30, "reason": "model"}]}
-
-    monkeypatch.setattr(admin.RedisLimitBackend, "batch_get_account_cooldowns", account_cooldowns)
-    monkeypatch.setattr(admin.RedisLimitBackend, "batch_get_provider_model_cooldowns", model_cooldowns)
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", fake_pool)
 
     response = asyncio.run(admin._provider_lite_accounts_response("p1", {
         "accounts": [
@@ -950,9 +1025,11 @@ def test_provider_lite_accounts_preserves_account_and_model_cooldown_flags(monke
         ],
     }))
 
+    # a: 账号级永久冻结；b: 账号未冻但有模型级冻结 → cooldown=True。
+    # switch 关 / 未加载才判 disabled；b 开关关 = disabled。
     assert response == [
-        {"username": "a", "switch": True, "cooldown": True},
-        {"username": "b", "switch": False, "cooldown": True},
+        {"username": "a", "switch": True, "cooldown": True, "state": "cooling"},
+        {"username": "b", "switch": False, "cooldown": True, "state": "disabled"},
     ]
 
 
@@ -971,14 +1048,28 @@ def test_provider_copy_accounts_omits_runtime_fields():
     ]
 
 
-def test_provider_summary_uses_scanned_cooldown_keys_not_runtime_until():
+def test_provider_summary_uses_scanned_cooldown_keys_not_runtime_until(monkeypatch):
+    # 冻结改纯内存：通过 pool.clients 的 _freeze_state 判定，cooldowns_all 参数不再使用。
+    def fake_pool(name):
+        if name == "p1":
+            provider = SimpleNamespace(SUPPORTS_TOKEN_AUTO_REFRESH=False)
+            return SimpleNamespace(channel=None, clients=[
+                SimpleNamespace(username="a", provider=provider, _in_flight=0, is_frozen=True, _freeze_state={
+                    "account": {"until": None, "reason": "frozen"},
+                    "models": {},
+                }),
+                SimpleNamespace(username="b", provider=provider, _in_flight=0, is_frozen=False, _freeze_state={
+                    "account": {"until": 0, "reason": ""},
+                    "models": {"m1": {"until": None, "reason": "model"}},
+                }),
+            ])
+        return None
+
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", fake_pool)
+
     summary = admin._provider_summary_response(
         "p1",
         {"enabled": True, "accounts": [{"username": "a"}, {"username": "b"}]},
-        cooldowns_all={
-            "accounts": {"p1": {"a": {"remaining": 0, "until": 0, "reason": "frozen"}}},
-            "models": {"p1": {"b": [{"model": "m1", "remaining": 0, "until": 0, "reason": "model"}]}},
-        },
     )
 
     assert summary["cooldown_account_count"] == 2
@@ -989,7 +1080,9 @@ def test_provider_summary_no_longer_depends_on_runtime_cooldown_until():
     body = source[source.index("def _provider_summary_response"):source.index("@router.get(\"/providers\")")]
 
     assert "_cooldown_until" not in body
-    assert "cooldowns_all" in body
+    # 冻结改纯内存：不再读 cooldowns_all，直接遍历 _freeze_state。
+    assert "cooldowns_all" not in body
+    assert "_freeze_state" in body
 
 
 def test_provider_account_status_response_distinguishes_account_and_model_cooldowns():

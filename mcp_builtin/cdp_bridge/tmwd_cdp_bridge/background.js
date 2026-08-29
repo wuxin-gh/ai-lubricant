@@ -1,6 +1,16 @@
 // background.js - CDP Bridge
 try { importScripts('config.js'); } catch (_) {}
 
+// 聊天面板按 tabId 存的会话恢复状态（cdpPanel:<tabId>）要给 content script 读写，
+// session storage 默认只允许扩展页面访问，这里放开到 untrusted contexts。
+try { chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' }); } catch (_) {}
+// 标签页关闭时清掉对应的面板恢复键，避免 tabId 复用时误恢复。
+try {
+  chrome.tabs.onRemoved.addListener((removedTabId) => {
+    chrome.storage.session.remove(`cdpPanel:${removedTabId}`).catch(() => {});
+  });
+} catch (_) {}
+
 const DEFAULT_BRIDGE_CONFIG = {
   bridgeUrl: typeof DEFAULT_BRIDGE_URL !== 'undefined' ? DEFAULT_BRIDGE_URL : 'ws://127.0.0.1:8001/mcp/cdp-bridge/session',
   clientToken: typeof DEFAULT_CLIENT_TOKEN !== 'undefined' ? DEFAULT_CLIENT_TOKEN : '',
@@ -64,6 +74,20 @@ function isLocalBridge(url) {
   return /^(ws|wss):\/\/(127\.0\.0\.1|localhost)([:\/]|$)/i.test(String(url || ''));
 }
 
+// 把当前桥接状态推送给所有可注入的标签页（content.js 监听后更新徽标）。
+// 关键动机：content.js 原先只在页面加载/点击徽标时各查一次状态，SW 后续 auth_ok
+// 连上后徽标不会自动更新——用户得手动刷新页面才看到「已连接」。改成 SW 在状态
+// 变化点主动广播，徽标就能实时跟上。popup 自身仍走 750ms 轮询，不受影响。
+async function broadcastBridgeStatus() {
+  const status = getBridgeStatus();
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  const payload = { cmd: 'bridge_status_push', status };
+  for (const t of tabs) {
+    if (!isScriptable(t.url)) continue;
+    chrome.tabs.sendMessage(t.id, payload).catch(() => { /* tab 不可注入/已关，忽略 */ });
+  }
+}
+
 function getBridgeStatus() {
   const socketOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
   const connected = socketOpen && authenticated;
@@ -103,6 +127,10 @@ async function handleExtMessage(msg, sender) {
   // 插件页面交互事件
   if (msg.cmd === 'bridge_config_get') return { ok: true, data: await loadBridgeConfig() };
   if (msg.cmd === 'bridge_status_get') return { ok: true, data: getBridgeStatus() };
+  // content script 查询自己所在标签页 id（会话恢复按 tabId 键控）。
+  if (msg.cmd === 'bridge_tab_id') {
+    return { ok: true, data: { tabId: sender && sender.tab ? sender.tab.id : null } };
+  }
   if (msg.cmd === 'bridge_config_set') {
     const input = msg.config || {};
     const nextConfig = {
@@ -140,6 +168,15 @@ async function handleExtMessage(msg, sender) {
         const tab = await chrome.tabs.update(msg.tabId, { active: true });
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
+      } else if (msg.method === 'create') {
+        const url = msg.url || 'about:blank';
+        if (msg.newWindow) {
+          const win = await chrome.windows.create({ url, focused: true });
+          const tab = (win.tabs || [])[0] || {};
+          return { ok: true, data: { id: tab.id, url: tab.url, title: tab.title, windowId: win.id } };
+        }
+        const tab = await chrome.tabs.create({ url, active: msg.active !== false });
+        return { ok: true, data: { id: tab.id, url: tab.url, title: tab.title, windowId: tab.windowId } };
       } else {
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
         const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
@@ -181,9 +218,10 @@ async function handleExtMessage(msg, sender) {
     } catch (e) { return { ok: false, error: e.message }; }
   }
   // 网页侧对话面板：经已鉴权的 cdp WS 通道代理到服务端 agent。
-  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_abort'
+  if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_retry' || msg.cmd === 'chat_abort'
       || msg.cmd === 'chat_list_conversations' || msg.cmd === 'chat_new_conversation'
-      || msg.cmd === 'chat_load_conversation') {
+      || msg.cmd === 'chat_load_conversation' || msg.cmd === 'chat_list_models'
+      || msg.cmd === 'chat_resolve_approval') {
     return await sendChatFrame(msg, sender);
   }
 
@@ -213,9 +251,31 @@ function sendChatFrame(msg, sender) {
     frame.conversationId = msg.conversationId || '';
     frame.clientName = msg.clientName || '';
     if (msg.maxTurns) frame.maxTurns = msg.maxTurns;
+    // 对话级覆盖：模型 / 思考等级 / 执行模式（goal 另带目标与预算）。
+    if (msg.model) frame.model = msg.model;
+    if (msg.reasoningEffort !== undefined) frame.reasoningEffort = msg.reasoningEffort;
+    if (msg.mode) frame.mode = msg.mode;
+    if (msg.mode === 'goal') {
+      frame.goalObjective = msg.goalObjective || '';
+      frame.goalBudgetMinutes = msg.goalBudgetMinutes || 15;
+    }
+  }
+  if (msg.cmd === 'chat_retry') {
+    // 重试一条失败的 assistant 消息：不带 content（服务端取上一条 user 消息）。
+    frame.conversationId = msg.conversationId || '';
+    frame.messageId = msg.messageId;
+  }
+  if (msg.cmd === 'chat_list_models') {
+    frame.agentId = msg.agentId;
   }
   if (msg.cmd === 'chat_abort') {
     frame.conversationId = msg.conversationId || '';
+  }
+  if (msg.cmd === 'chat_resolve_approval') {
+    frame.conversationId = msg.conversationId || '';
+    frame.confirmationId = msg.confirmationId || '';
+    frame.result = msg.result || '';
+    frame.commandHash = msg.commandHash || '';
   }
   if (msg.cmd === 'chat_new_conversation') {
     frame.agentId = msg.agentId;
@@ -244,7 +304,7 @@ function forwardChatFrameToTab(data) {
     // 标签页可能已关闭/不可注入，清理即可。
   });
   // 一次性应答帧（会话列表 / 新建 / 载入）与流终止帧都要清理映射，避免累积。
-  const ONE_SHOT = ['chat_agents', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded'];
+  const ONE_SHOT = ['chat_agents', 'chat_models', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded', 'chat_approval_resolved'];
   if (data.type === 'chat_error' || data.type === 'chat_aborted' ||
       ONE_SHOT.includes(data.type) ||
       (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
@@ -508,23 +568,47 @@ async function handleBatch(msg, sender) {
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
+  // 截图前隐藏扩展注入的聊天面板/气泡，截完恢复——否则面板会被一起截进画面。
+  const hidePanel = msg.method === 'Page.captureScreenshot';
+  let panelHidden = false;
+  if (hidePanel) {
+    panelHidden = await sendTabMessage(tabId, { cmd: 'hide_panel_for_screenshot' }).catch(() => false);
+    if (panelHidden) await new Promise((r) => setTimeout(r, 60)); // 等一帧让 display:none 生效
+  }
   const cap = getCapture(tabId);
-  if (cap && cap.attached) {
-    try {
-      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-      return { ok: true, data: result };
-    } catch (e) { return { ok: false, error: e.message }; }
-  }
-  let attachState = null;
   try {
-    attachState = await attachDebugger(tabId);
-    const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-    await detachDebugger(tabId, attachState);
-    return { ok: true, data: result };
-  } catch (e) {
-    await detachDebugger(tabId, attachState);
-    return { ok: false, error: e.message };
+    if (cap && cap.attached) {
+      try {
+        const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+        return { ok: true, data: result };
+      } catch (e) { return { ok: false, error: e.message }; }
+    }
+    let attachState = null;
+    try {
+      attachState = await attachDebugger(tabId);
+      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+      await detachDebugger(tabId, attachState);
+      return { ok: true, data: result };
+    } catch (e) {
+      await detachDebugger(tabId, attachState);
+      return { ok: false, error: e.message };
+    }
+  } finally {
+    if (panelHidden) sendTabMessage(tabId, { cmd: 'show_panel_after_screenshot' }).catch(() => {});
   }
+}
+
+// 给目标 tab 的 content script 发一次性消息；content script 不在（internal 页）
+// 或没装面板时返回 false，调用方据此不阻塞截图。
+function sendTabMessage(tabId, message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, message, (resp) => {
+        if (chrome.runtime.lastError) { resolve(false); return; }
+        resolve(resp && resp.ok !== false);
+      });
+    } catch (_) { resolve(false); }
+  });
 }
 // Filter out chrome:// and other internal tabs that can't be scripted
 const isScriptable = url => url && /^https?:/.test(url);
@@ -589,9 +673,16 @@ function buildCdpScript(code) {
 // --- WebSocket Client for TMWebDriver ---
 let ws = null;
 
-function scheduleProbe() {
+// already_connected 退避表（毫秒）。旧槽位靠服务端空闲读超时释放，5s 撞一次无效
+// 且长时间把徽标停在 auth_error。逐步拉长间隔给服务端时间，最多 60s（与空闲
+// 超时同量级，撞到释放即接管）。auth_ok 成功后 alreadyConnectedBackoff 清零。
+const ALREADY_CONNECTED_BACKOFF_MS = [5000, 15000, 30000, 60000];
+let alreadyConnectedBackoff = 0;
+
+function scheduleProbe(delayMin) {
   // Use chrome.alarms to survive MV3 service worker suspension
-  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.083 }); // ~5s
+  const delay = delayMin != null ? delayMin : 0.083; // 默认 ~5s
+  chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: delay });
 }
 
 function scheduleKeepalive() {
@@ -769,6 +860,7 @@ async function connectWS() {
     if (epoch === socketEpoch) {
       ws = null;
       connecting = false;
+      void broadcastBridgeStatus(); // 构造失败不触发 onclose，手动推一次
       scheduleProbe();
     }
     return;
@@ -817,7 +909,9 @@ async function connectWS() {
         authenticated = true;
         authError = null;
         reconnectBlocked = false;
+        alreadyConnectedBackoff = 0; // 重连成功，清空退避计数
         await sendReadyFrames(socket);
+        void broadcastBridgeStatus(); // 连上了：推给所有 tab，徽标变绿
         return;
       }
       if (data && data.type === 'auth_error') {
@@ -825,7 +919,14 @@ async function connectWS() {
         authenticated = false;
         authError = { code: String(data.code || 'invalid'), message: String(data.message || 'authentication failed') };
         reconnectBlocked = PERMANENT_AUTH_ERRORS.has(authError.code);
+        // already_connected 专门退避：旧槽位是半开死连接，服务端要等空闲读超时
+        // （~60s）才释放。probe 每 5s 撞一次纯属浪费且把徽标长时间停在 auth_error。
+        // 改成 already_connected 用专门的退避表，逐步拉长间隔给服务端时间释放。
+        if (authError.code === 'already_connected') {
+          alreadyConnectedBackoff = Math.min(alreadyConnectedBackoff + 1, ALREADY_CONNECTED_BACKOFF_MS.length - 1);
+        }
         console.error('[TMWD-WS] Authentication failed:', authError.code, authError.message);
+        void broadcastBridgeStatus(); // 认证失败：推给所有 tab，徽标变红
         socket.close();
         return;
       }
@@ -864,12 +965,17 @@ async function connectWS() {
     if (!isCurrent()) return;
     console.log('[TMWD-WS] Disconnected');
     connecting = false;
+    const wasConnected = authenticated;
     authenticated = false;
     ws = null;
     chrome.alarms.clear('tmwd-ws-keepalive');
     await loadBridgeConfig();
+    void broadcastBridgeStatus(); // 断开了：推给所有 tab，徽标变灰/认证中
     if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) return;
-    scheduleProbe();
+    // 撞过 already_connected 时走长退避（旧槽位还没释放，5s 撞一次纯浪费）；
+    // 正常断开仍用 5s probe（服务端存活即重连，无需等）。
+    if (alreadyConnectedBackoff > 0) scheduleProbe(ALREADY_CONNECTED_BACKOFF_MS[alreadyConnectedBackoff] / 60000);
+    else scheduleProbe();
   };
   socket.onerror = (e) => {
     if (isCurrent()) console.error('[TMWD-WS] Error:', e);

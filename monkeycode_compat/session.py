@@ -100,5 +100,43 @@ class SessionStore:
             logger.debug("[monkeycode-compat] session hdel failed", exc_info=True)
         await redis.delete(_lookup_key(name, cookie))
 
+    async def delete_user_sessions(self, name: str, uid: str) -> int:
+        """Delete **all** sessions for a user (every cookie on their hash).
+
+        Used when an admin mutates role / is_blocked / is_deleted / status: the
+        Redis payload is a login-time snapshot, so the only way to guarantee a
+        stale role or block flag does not authorize the next request is to drop
+        every cookie the user currently holds. They re-login to mint a fresh
+        payload. Returns the number of sessions removed.
+        """
+        redis = self._redis()
+        hash_key = _hash_key(name, uid)
+        try:
+            # hgetall is not prefix-wrapped in RedisJdbc either, so mirror the
+            # manual prefix used by delete().
+            cookies = await redis.hgetall(redis.get_key(hash_key))
+        except Exception:
+            logger.debug("[monkeycode-compat] user session hgetall failed", exc_info=True)
+            return 0
+        if not cookies:
+            return 0
+        count = 0
+        for cookie in list(cookies.keys()):
+            if isinstance(cookie, bytes):
+                cookie = cookie.decode("utf-8", errors="replace")
+            cookie = str(cookie)
+            if not cookie:
+                continue
+            try:
+                await redis.delete(_lookup_key(name, cookie))
+            except Exception:
+                logger.debug("[monkeycode-compat] session lookup delete failed", exc_info=True)
+            count += 1
+        try:
+            await redis.delete(redis.get_key(hash_key))
+        except Exception:
+            logger.debug("[monkeycode-compat] session hash delete failed", exc_info=True)
+        return count
+
 
 session_store = SessionStore()

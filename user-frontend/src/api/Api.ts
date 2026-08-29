@@ -57,6 +57,8 @@ export enum ConstsNotifyChannelKind {
   NotifyChannelWeCom = "wecom",
   NotifyChannelWebhook = "webhook",
   NotifyChannelWechatMP = "wechat_mp",
+  /** 站内通知中心（铃铛 + App 推送）；无 webhook_url，由服务端写 notifications 行。 */
+  NotifyChannelNotifyCenter = "notify_center",
 }
 
 export enum ConstsNotifyEventType {
@@ -206,7 +208,6 @@ export enum ConstsUserPlatform {
 
 export enum ConstsUserRole {
   UserRoleIndividual = "individual",
-  UserRoleEnterprise = "enterprise",
   UserRoleSubAccount = "subaccount",
   UserRoleAdmin = "admin",
   UserRoleGitTask = "gittask",
@@ -480,9 +481,9 @@ export interface DomainCreateNotifyChannelReq {
    * 订阅的事件类型
    * @minItems 1
    */
-  event_types: ConstsNotifyEventType[];
+  event_types?: ConstsNotifyEventType[];
   headers?: Record<string, string>;
-  kind: "dingtalk" | "feishu" | "wecom" | "webhook";
+  kind: "dingtalk" | "feishu" | "wecom" | "webhook" | "notify_center";
   /** @maxLength 64 */
   name: string;
   secret?: string;
@@ -2284,6 +2285,15 @@ export interface GithubComChaitinMonkeyCodeBackendDomainTeamOIDCPublicConfigResp
   enabled?: boolean;
   login_url?: string;
   team_id?: string;
+  team_name?: string;
+  methods?: GithubComChaitinMonkeyCodeBackendDomainTeamOIDCPublicMethod[];
+}
+
+export interface GithubComChaitinMonkeyCodeBackendDomainTeamOIDCPublicMethod {
+  method_id?: string;
+  type?: string;
+  display_name?: string;
+  login_url?: string;
 }
 
 export interface GithubComChaitinMonkeyCodeBackendDomainTeamOIDCTestResp {

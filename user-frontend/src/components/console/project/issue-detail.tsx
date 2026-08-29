@@ -1,13 +1,13 @@
-import { ConstsProjectIssuePriority, type DomainProjectIssue } from "@/api/Api"
+import { ConstsProjectIssuePriority, type DomainProjectIssue, type DomainProjectIssueComment } from "@/api/Api"
 import { UserAvatar } from "@/components/common/user-avatar"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { apiRequest } from "@/utils/requestUtils"
-import { IconCircleChevronDown, IconCircleChevronsUp, IconCircleChevronUp, IconLoader, IconBug, IconSparkles } from "@tabler/icons-react"
+import { IconCircleChevronDown, IconCircleChevronsUp, IconCircleChevronUp, IconLoader, IconBug, IconSparkles, IconX } from "@tabler/icons-react"
 import dayjs from "dayjs"
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 import MarkdownEditor from "@/components/common/markdown-editor"
 import { Input } from "@/components/ui/input"
@@ -16,6 +16,12 @@ import { Markdown } from "@/components/common/markdown"
 import { Badge } from "@/components/ui/badge"
 import { useTranslation } from "react-i18next"
 import { issueStatusMeta, issueTypeLabel, statusOptionsForType, isPendingConfirmation } from "./issue-meta"
+
+/**
+ * 生成的契约还没声明 tags（后端 mc_project_issues.tags 是新增列，swagger 未回灌）。
+ * 与 manager/projects.tsx 的 editor_count 同款处理：本地扩展，不改生成文件。
+ */
+type IssueWithTags = DomainProjectIssue & { tags?: string[] }
 
 interface ViewIssueDialogProps {
   open: boolean
@@ -35,17 +41,31 @@ export default function ViewIssueDialog({
   onTaskCreated,
 }: ViewIssueDialogProps) {
   const [loading, setLoading] = useState(false)
-  const [issueData, setIssueData] = useState<DomainProjectIssue | undefined>(issue)
+  const [issueData, setIssueData] = useState<IssueWithTags | undefined>(issue)
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editingTitle, setEditingTitle] = useState("")
   const [isEditingRequirementDocument, setIsEditingRequirementDocument] = useState(false)
   const [editingRequirementDocument, setEditingRequirementDocument] = useState("")
   const [isEditingDesignDocument, setIsEditingDesignDocument] = useState(false)
   const [editingDesignDocument, setEditingDesignDocument] = useState("")
+  // 标签：后端存 mc_project_issues.tags(JSONB 自由字符串列表)，这里就地增删并 PUT 回。
+  const [tagDraft, setTagDraft] = useState("")
+  // 评论：后端 API 早就有（list/create），此前前端未接。树形结构，这里只渲染一层回复。
+  const [comments, setComments] = useState<DomainProjectIssueComment[]>([])
+  const [commentDraft, setCommentDraft] = useState("")
+  const [commentLoading, setCommentLoading] = useState(false)
   const { t } = useTranslation()
 
   const getIssueStatusName = (status?: string) => issueStatusMeta(status).label
 
+  const tags = (issueData?.tags || []) as string[]
+
+  const fetchComments = useCallback(async () => {
+    if (!projectId || !issueData?.id) return
+    await apiRequest("v1UsersProjectsIssuesCommentsDetail", {}, [projectId, issueData.id], (resp) => {
+      if (resp.code === 0) setComments(resp.data?.comments || [])
+    })
+  }, [projectId, issueData?.id])
 
   useEffect(() => {
     if (!open) {
@@ -55,8 +75,59 @@ export default function ViewIssueDialog({
       setEditingRequirementDocument("")
       setIsEditingDesignDocument(false)
       setEditingDesignDocument("")
+      setTagDraft("")
+      setCommentDraft("")
+      setComments([])
+      return
     }
-  }, [open])
+    void fetchComments()
+  }, [open, fetchComments])
+
+  /** 标签增删都走 update_issue 的 tags 字段整体覆盖。 */
+  const saveTags = async (next: string[]) => {
+    if (!issueData?.id) return
+    setLoading(true)
+    await apiRequest("v1UsersProjectsIssuesUpdate", { tags: next }, [projectId, issueData.id], (resp) => {
+      if (resp.code === 0) {
+        setIssueData((prev) => (prev ? { ...prev, tags: next } : prev))
+        onSuccess?.()
+      } else {
+        toast.error(resp.message || "保存标签失败")
+      }
+    })
+    setLoading(false)
+  }
+
+  const addTag = () => {
+    const value = tagDraft.trim()
+    setTagDraft("")
+    if (!value || tags.includes(value)) return
+    void saveTags([...tags, value])
+  }
+
+  const removeTag = (value: string) => {
+    void saveTags(tags.filter((item) => item !== value))
+  }
+
+  const submitComment = async () => {
+    const text = commentDraft.trim()
+    if (!text || !issueData?.id) return
+    setCommentLoading(true)
+    await apiRequest(
+      "v1UsersProjectsIssuesCommentsCreate",
+      { comment: text },
+      [projectId, issueData.id],
+      (resp) => {
+        if (resp.code === 0) {
+          setCommentDraft("")
+          void fetchComments()
+        } else {
+          toast.error(resp.message || "评论失败")
+        }
+      },
+    )
+    setCommentLoading(false)
+  }
 
   useEffect(() => {
     if (issue) {
@@ -362,6 +433,41 @@ export default function ViewIssueDialog({
               </Select>
             </div>
 
+            <div className="flex flex-col gap-2">
+              <Label>标签</Label>
+              {tags.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {tags.map((tag) => (
+                    <Badge key={tag} variant="secondary" className="gap-1">
+                      {tag}
+                      <button
+                        type="button"
+                        onClick={() => removeTag(tag)}
+                        disabled={loading}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        <IconX className="size-3" />
+                      </button>
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <Input
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    addTag()
+                  }
+                }}
+                onBlur={addTag}
+                placeholder="输入后回车添加"
+                disabled={loading}
+                className="h-8 text-sm"
+              />
+            </div>
+
             <div className="flex flex-col gap-3 text-sm">
               <Label>{t("consoleProject.issue.detail.creator")}</Label>
               <div className="flex flex-row gap-2 items-center">
@@ -380,6 +486,50 @@ export default function ViewIssueDialog({
               <IssueMenu issue={issueData} projectId={projectId} onTaskCreated={onTaskCreated} />
             </div>
 
+          </div>
+        </div>
+
+        {/* 评论区：API 早就有（list/create），此前未接。跨项目 IDOR 已在后端堵住。 */}
+        <div className="flex flex-col gap-2 border-t pt-3 shrink-0">
+          <Label>评论</Label>
+          {comments.length === 0 ? (
+            <p className="text-xs text-muted-foreground">暂无评论</p>
+          ) : (
+            <div className="flex flex-col gap-2 max-h-40 overflow-y-auto pr-1">
+              {comments.map((c) => (
+                <div key={c.id} className="flex gap-2 text-sm">
+                  <UserAvatar className="size-5 shrink-0" user={c.creator} alt={c.creator?.name || undefined} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium truncate">{c.creator?.name || "未知"}</span>
+                      <span className="text-xs text-muted-foreground shrink-0">
+                        {c.created_at ? dayjs(c.created_at * 1000).format("MM-DD HH:mm") : ""}
+                      </span>
+                    </div>
+                    <div className="text-muted-foreground whitespace-pre-wrap break-words">{c.comment}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-2">
+            <Input
+              value={commentDraft}
+              onChange={(e) => setCommentDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault()
+                  void submitComment()
+                }
+              }}
+              placeholder="写评论，回车发送"
+              disabled={commentLoading}
+              className="h-8 text-sm"
+            />
+            <Button size="sm" variant="outline" onClick={submitComment} disabled={commentLoading || !commentDraft.trim()}>
+              {commentLoading && <IconLoader className="size-4 animate-spin" />}
+              发送
+            </Button>
           </div>
         </div>
       </DialogContent>

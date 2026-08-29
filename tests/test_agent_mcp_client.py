@@ -40,30 +40,110 @@ def _svc(name: str, *, builtin: bool = False, enabled: bool = True, kind: str | 
 
 
 @pytest.mark.asyncio
-async def test_resolve_builtin_default_on_even_without_agent_entry(monkeypatch):
-    """无 agent_mcp_servers 时，内置服务默认全挂上（自动生效）。"""
+async def test_resolve_none_principal_returns_empty(monkeypatch):
+    """agent 未绑 principal（principal_id=None）→ 无 MCP 工具。"""
     monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("cdp-bridge", builtin=True),
-        _svc("custom-a", builtin=False),
+        _svc("cdp-bridge", builtin=True, svc_id=1),
+        _svc("custom-a", builtin=False, svc_id=2),
     ]))
-    services = await resolve_effective_services(None)
-    assert [s["name"] for s in services] == ["cdp-bridge"]
+    assert await resolve_effective_services(None) == []
 
 
 @pytest.mark.asyncio
-async def test_marketplace_builtin_requires_explicit_selection(monkeypatch):
-    monkeypatch.setattr("mcp_plugin_store.list_services", AsyncMock(return_value=[
+async def test_resolve_cdp_needs_client_param(monkeypatch):
+    """cdp-bridge 仅当 principal 带 cdp_client_id param 才挂；否则不挂。"""
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
         _svc("cdp-bridge", builtin=True, svc_id=1),
-        _svc("marketplace-status", builtin=True, svc_id=2),
+        _svc("mail", builtin=True, svc_id=2),
     ]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([]))
 
-    default_services = await resolve_effective_services(None)
-    assert [service["name"] for service in default_services] == ["cdp-bridge"]
+    # 带 cdp_client_id → 挂 cdp-bridge，不挂 mail（无 mail_account_id）。
+    monkeypatch.setattr(mps, "list_principal_params",
+                        lambda pid: _coro([{"param_key": "cdp_client_id", "param_value": "7"}]))
+    services = await resolve_effective_services(10)
+    assert [s["name"] for s in services] == ["cdp-bridge"]
 
-    selected_services = await resolve_effective_services([
-        {"service_id": 2, "enabled": True},
-    ])
-    assert [service["name"] for service in selected_services] == ["cdp-bridge", "marketplace-status"]
+    # 无任何 param → 两个内置都不挂。
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    assert await resolve_effective_services(10) == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_mail_needs_account_param(monkeypatch):
+    """mail 仅当 principal 带 mail_account_id param 才挂。"""
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc("cdp-bridge", builtin=True, svc_id=1),
+        _svc("mail", builtin=True, svc_id=2),
+    ]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "list_principal_params",
+                        lambda pid: _coro([{"param_key": "mail_account_id", "param_value": "3"}]))
+    services = await resolve_effective_services(10)
+    assert [s["name"] for s in services] == ["mail"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_ordinary_service_needs_grant(monkeypatch):
+    """普通服务（含内置 marketplace-status）看 mcp_service_users 授权集合。"""
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc("marketplace-status", builtin=True, svc_id=1),
+        _svc("custom-a", builtin=False, svc_id=2),
+        _svc("custom-b", builtin=False, svc_id=3),
+    ]))
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    # 只授权 marketplace-status(1) 与 custom-a(2)；custom-b(3) 未授权。
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([1, 2]))
+    services = await resolve_effective_services(10)
+    assert sorted(s["name"] for s in services) == ["custom-a", "marketplace-status"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_disabled_service_filtered(monkeypatch):
+    """服务本身 disabled → 即使被授权也不挂。"""
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc("custom-a", builtin=False, svc_id=2, enabled=False),
+    ]))
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([2]))
+    assert await resolve_effective_services(10) == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_install_not_ready_filtered(monkeypatch):
+    """就绪门：授权了但 install_state 处于安装中/失败 → 非 session 形态被过滤。"""
+    def _svc_state(name, sid, state):
+        s = _svc(name, builtin=False, svc_id=sid)
+        s["deploy_scope"] = "server"
+        s["install_state"] = state
+        return s
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc_state("ready-svc", 2, "ready"),
+        _svc_state("starting-svc", 3, "starting"),
+    ]))
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([2, 3]))
+    services = await resolve_effective_services(10)
+    assert [s["name"] for s in services] == ["ready-svc"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_node_hosted_dead_host_filtered(monkeypatch):
+    """node_hosted 服务宿主 host_status='dead' → 过滤。"""
+    def _svc_node(name, sid, host_status):
+        s = _svc(name, builtin=False, svc_id=sid)
+        s["deploy_scope"] = "node_hosted"
+        s["install_state"] = "ready"
+        s["host_status"] = host_status
+        return s
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc_node("live-svc", 2, "alive"),
+        _svc_node("dead-svc", 3, "dead"),
+    ]))
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([2, 3]))
+    services = await resolve_effective_services(10)
+    assert [s["name"] for s in services] == ["live-svc"]
 
 
 @pytest.mark.asyncio
@@ -78,52 +158,12 @@ async def test_marketplace_mcp_exposes_management_tools_only(monkeypatch):
     assert names == {
         "marketplace_get_status", "marketplace_list_items", "marketplace_get_item",
         "marketplace_validate_manifest", "marketplace_upsert_item",
-        "marketplace_import_items", "marketplace_hide_item", "marketplace_delete_item",
+        "marketplace_import_items", "marketplace_hide_item", "marketplace_unhide_item",
+        "marketplace_delete_item", "marketplace_export",
+        "marketplace_list_exportable_channels", "marketplace_import_current_channels",
+        "marketplace_start_channel_import", "marketplace_get_channel_import",
+        "marketplace_batch_delete_channels",
     }
-
-
-@pytest.mark.asyncio
-async def test_resolve_builtin_explicit_disabled_is_skipped(monkeypatch):
-    """agent 显式 enabled=False 的内置项被排除；其它内置仍默认挂。"""
-    monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("cdp-bridge", builtin=True),
-        _svc("another-builtin", builtin=True),
-    ]))
-    services = await resolve_effective_services([
-        {"name": "cdp-bridge", "builtin": True, "enabled": False},
-    ])
-    assert [s["name"] for s in services] == ["another-builtin"]
-
-
-@pytest.mark.asyncio
-async def test_resolve_non_builtin_only_when_explicitly_selected(monkeypatch):
-    """非内置服务必须 agent 显式勾选且服务 enabled 才入选。"""
-    monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("cdp-bridge", builtin=True),
-        _svc("custom-a", builtin=False),
-        _svc("custom-b", builtin=False),
-        _svc("custom-disabled", builtin=False, enabled=False),
-    ]))
-    services = await resolve_effective_services([
-        {"name": "custom-a"},
-        {"name": "custom-b", "enabled": True},
-        {"name": "custom-disabled", "enabled": True},  # 勾了但服务本身 disabled
-    ])
-    names = [s["name"] for s in services]
-    assert "cdp-bridge" in names  # 内置默认
-    assert "custom-a" in names
-    assert "custom-b" in names
-    assert "custom-disabled" not in names  # 服务端 disabled 即过滤
-
-
-@pytest.mark.asyncio
-async def test_resolve_kind_builtin_treated_as_builtin(monkeypatch):
-    """kind==='builtin' 也算内置（兼容 builtin 字段缺失的服务）。"""
-    monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("bridge2", kind="builtin"),
-    ]))
-    services = await resolve_effective_services(None)
-    assert [s["name"] for s in services] == ["bridge2"]
 
 
 @pytest.mark.asyncio
@@ -132,14 +172,20 @@ async def test_resolve_list_services_failure_returns_empty(monkeypatch):
     async def boom():
         raise RuntimeError("db down")
     monkeypatch.setattr(mps, "list_services", boom)
-    assert await resolve_effective_services(None) == []
+    monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([]))
+    assert await resolve_effective_services(10) == []
 
 
-# ── _ensure_tools 注册 MCP 代理工具 ───────────────────────────────────────────
+# ── _ensure_tools 索引 MCP 能力（不注册为一级工具）────────────────────────────
 
 @pytest.mark.asyncio
-async def test_ensure_tools_attaches_mcp_proxy_tools_with_namespaced_name(monkeypatch, tmp_path):
-    """给定内置服务 + tools_cache，_ensure_tools 应注册 service__tool 命名的代理工具到 schema。"""
+async def test_ensure_tools_indexes_mcp_capabilities_not_first_class_tools(monkeypatch, tmp_path):
+    """GA 对齐：MCP 方法进能力索引 + capability_call 路由表，不进一级工具 schema。
+
+    工具集固定为 10 个原子工具，MCP 方法通过 capability_call("<service>.<method>")
+    调用——否则每绑一个服务就往每轮提示词里加一份 schema，正是 GA 要避免的膨胀。
+    """
     from agent.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "list_services", lambda: _coro([
@@ -149,79 +195,42 @@ async def test_ensure_tools_attaches_mcp_proxy_tools_with_namespaced_name(monkey
     ]))
     monkeypatch.setattr(mps, "get_service_auth",
                        lambda sid: _coro({"auth_enabled": False, "allowed_tokens": set()}))
+    # principal 绑了 cdp_client_id → cdp-bridge 生效；服务级授权为空。
+    monkeypatch.setattr(mps, "list_principal_params",
+                        lambda pid: _coro([{"param_key": "cdp_client_id", "param_value": "5"}]))
+    monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([]))
+    monkeypatch.setattr(mps, "get_mcp_user",
+                        lambda uid, mask_token=False: _coro({"id": uid, "enabled": True, "token": ""}))
 
     config = AgentConfig(
         workspace_root=str(tmp_path / "ws"),
         allowed_roots=[str(tmp_path / "ws"), str(tmp_path / "tmp")],
+        mcp_user_id=10,
     )
     agent = GenericAgent(config)
     tools = await agent._ensure_tools()
     schema = tools.get_schema()
     names = {entry["function"]["name"] for entry in schema}
-    assert "cdp-bridge__browser_get_tabs" in names
-    # MCP 挂载幂等：重复 _ensure_tools 不应重复注册同名工具。
+    # GA fixed tool set — MCP methods are NOT first-class tools.
+    assert "capability_call" in names
+    assert "cdp-bridge__browser_get_tabs" not in names
+    # The service is indexed for capability_call routing instead.
+    cap_index = tools._capability_index
+    cdp_entry = next((e for e in cap_index if e.get("service") == "cdp-bridge"), None)
+    assert cdp_entry is not None
+    assert "browser_get_tabs" in cdp_entry.get("method_names", [])
+    # Method metadata carries the input_schema so the seeded SOP can document params.
+    assert cdp_entry["methods"][0]["input_schema"] == {"type": "object"}
+    # MCP 挂载幂等：重复 _ensure_tools 不应改变 schema 或能力索引。
     await agent._ensure_tools()
     assert len(tools.get_schema()) == len(schema)
-
-
-@pytest.mark.asyncio
-async def test_ensure_tools_injects_per_agent_config_into_tool_description(monkeypatch, tmp_path):
-    """mcp_servers 条目带 config 时，注册出的工具 schema.description 应含「Agent 配置」+ 配置 JSON。"""
-    from agent.agent_main import GenericAgent
-
-    monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("cdp-bridge", builtin=True, svc_id=1, tools_cache=[
-            {"name": "browser_scan", "description": "scan page", "input_schema": {"type": "object"}, "service_name": "cdp-bridge"},
-        ]),
-    ]))
-    monkeypatch.setattr(mps, "get_service_auth",
-                       lambda sid: _coro({"auth_enabled": False, "allowed_tokens": set()}))
-
-    config = AgentConfig(
-        workspace_root=str(tmp_path / "ws"),
-        allowed_roots=[str(tmp_path / "ws"), str(tmp_path / "tmp")],
-        mcp_servers=[{"name": "cdp-bridge", "builtin": True, "enabled": True,
-                      "config": {"note": "只看 github", "default_tab_strategy": "first"}}],
-    )
-    agent = GenericAgent(config)
-    tools = await agent._ensure_tools()
-    entry = next(e for e in tools.get_schema() if e["function"]["name"] == "cdp-bridge__browser_scan")
-    desc = entry["function"]["description"]
-    assert "scan page" in desc
-    assert "Agent 配置" in desc
-    assert "只看 github" in desc
-    assert "first" in desc
-
-
-@pytest.mark.asyncio
-async def test_ensure_tools_no_config_leaves_description_unchanged(monkeypatch, tmp_path):
-    """老数据（mcp_servers 条目无 config）→ 工具描述不被改动，照常注册。"""
-    from agent.agent_main import GenericAgent
-
-    monkeypatch.setattr(mps, "list_services", lambda: _coro([
-        _svc("cdp-bridge", builtin=True, svc_id=1, tools_cache=[
-            {"name": "browser_scan", "description": "scan page", "input_schema": {"type": "object"}, "service_name": "cdp-bridge"},
-        ]),
-    ]))
-    monkeypatch.setattr(mps, "get_service_auth",
-                       lambda sid: _coro({"auth_enabled": False, "allowed_tokens": set()}))
-
-    config = AgentConfig(
-        workspace_root=str(tmp_path / "ws"),
-        allowed_roots=[str(tmp_path / "ws"), str(tmp_path / "tmp")],
-        mcp_servers=[{"name": "cdp-bridge", "builtin": True, "enabled": True}],
-    )
-    agent = GenericAgent(config)
-    tools = await agent._ensure_tools()
-    entry = next(e for e in tools.get_schema() if e["function"]["name"] == "cdp-bridge__browser_scan")
-    assert entry["function"]["description"] == "scan page"
-    assert "Agent 配置" not in entry["function"]["description"]
+    assert len(tools._capability_index) == len(cap_index)
 
 
 @pytest.mark.asyncio
 async def test_agent_config_schema_aggregates_manifest_and_agent_scoped_config_json(monkeypatch):
     """_agent_config_schema 只聚合显式 Agent 侧字段，且按 manifest > config_json 去重。"""
-    import mcp.api as mcp_api
+    import mcp.api_catalog as mcp_catalog
 
     service = {
         "name": "cdp-bridge",
@@ -239,7 +248,7 @@ async def test_agent_config_schema_aggregates_manifest_and_agent_scoped_config_j
             ]
         }
     }
-    monkeypatch.setattr(mcp_api, "_manifest_for_service", lambda _svc: {
+    monkeypatch.setattr(mcp_catalog, "_manifest_for_service", lambda _svc: {
         "agent_config": {
             "fields": [
                 {"key": "shared", "label": "shared from manifest", "type": "string", "default": "from_manifest", "description": "manifest desc", "required": True, "enum": ["a", "b"], "secret": False},
@@ -247,7 +256,7 @@ async def test_agent_config_schema_aggregates_manifest_and_agent_scoped_config_j
             ]
         }
     })
-    schema = mcp_api._agent_config_schema(service, version)
+    schema = mcp_catalog._agent_config_schema(service, version)
     assert schema["service_name"] == "cdp-bridge"
     fields = {item["key"]: item for item in schema["fields"]}
     assert list(fields) == ["shared", "manifest_only", "cfg_only"]

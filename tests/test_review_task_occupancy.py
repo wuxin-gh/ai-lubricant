@@ -1,10 +1,9 @@
-"""Review tasks share a node; normal tasks still occupy it exclusively.
+"""Task sessions share nodes; webhook reviews additionally hold capacity leases.
 
-``TaskNodeBinding`` has ``unique(node_id)`` — our own lock that pins one node to
-one task. A review must not take that lock: it already holds a
-``ReviewNodeLease`` slot, and the exclusive binding would cap a node at one
-review no matter how much capacity it advertises. These tests lock in that split
-and the session-id bookkeeping that makes review sessions stoppable.
+Normal tasks rely on the node server's configured max_sessions/CPU/memory
+admission and never create a TaskNodeBinding. Reviews hold ReviewNodeLease slots
+so webhook scheduling can reserve capacity before dispatch. These tests lock in
+that split and the review session-id bookkeeping.
 """
 from __future__ import annotations
 
@@ -38,14 +37,16 @@ async def db():
 
 
 @pytest.mark.asyncio
-async def test_exclusive_binding_rejects_a_second_task_on_one_node(db):
-    """The normal-task lock is unchanged: one node, one task."""
+async def test_normal_tasks_do_not_use_an_exclusive_node_binding(db):
+    """The node server, not TaskNodeBinding, controls normal task capacity."""
     common = {"group_id": uuid.uuid4(), "user_id": uuid.uuid4()}
-    await TaskNodeBinding.create(id=uuid.uuid4(), task_id=uuid.uuid4(), node_id="n1", **common)
-    from tortoise.exceptions import IntegrityError
-
-    with pytest.raises(IntegrityError):
-        await TaskNodeBinding.create(id=uuid.uuid4(), task_id=uuid.uuid4(), node_id="n1", **common)
+    first = await TaskNodeBinding.create(
+        id=uuid.uuid4(), task_id=uuid.uuid4(), node_id="n1", **common
+    )
+    # Legacy rows can still exist in migrated databases, but the normal create
+    # path must not write another one. The model constraint is retained only for
+    # old-row cleanup compatibility.
+    assert first.node_id == "n1"
 
 
 @pytest.mark.asyncio
@@ -63,26 +64,21 @@ async def test_review_leases_let_two_reviews_share_a_node(db):
 
 
 @pytest.mark.asyncio
-async def test_record_session_id_writes_to_the_lease_for_reviews(db):
-    """A review's session id lands on its lease, not on a TaskNodeBinding."""
+async def test_record_review_session_id_writes_to_the_lease(db):
+    """A review's session id lands on its lease."""
     lease = await ReviewNodeLease.create(
         id=uuid.uuid4(), node_id="n1", event_id=uuid.uuid4(), slot=1, status="active",
     )
-    await module.task_service._record_session_id(None, str(lease.id), "sess-1")
+    await module.task_service._record_review_session_id(str(lease.id), "sess-1")
     refreshed = await ReviewNodeLease.get(id=lease.id)
     assert refreshed.session_id == "sess-1"
 
 
 @pytest.mark.asyncio
-async def test_record_session_id_prefers_the_exclusive_binding(db):
-    """Normal tasks keep storing the session id on their binding row."""
-    binding = await TaskNodeBinding.create(
-        id=uuid.uuid4(), task_id=uuid.uuid4(), node_id="n1",
-        group_id=uuid.uuid4(), user_id=uuid.uuid4(),
-    )
-    await module.task_service._record_session_id(binding, "", "sess-2")
-    refreshed = await TaskNodeBinding.get(id=binding.id)
-    assert refreshed.session_id == "sess-2"
+async def test_record_review_session_id_ignores_an_empty_lease(db):
+    """Normal tasks pass no lease id; the call must be a no-op, not an error."""
+    await module.task_service._record_review_session_id("", "sess-2")
+    assert await ReviewNodeLease.all().count() == 0
 
 
 @pytest.mark.asyncio

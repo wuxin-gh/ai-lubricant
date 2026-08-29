@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="手机客户端能力详解：任务与项目跟踪、新建任务与远程操控、语音转写、图片与 zip 附件、预签名直传、隐私边界与下载升级。">
+  <title>手机客户端 · 能力详解 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
+</head>
+<body>
+<button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
+<div class="wrap">
+<aside class="sidebar">
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">技术与运维</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
+<main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
+<article class="content">
+<header class="hero"><h1>手机客户端</h1><p class="desc">移动端不是缩小版网页，而是面向发起、跟踪与复核开发任务的独立客户端。它与 Web 门户使用同一账号和后端 API，让你不在电脑前时也能把任务推进下去。</p></header>
+
+<div class="info"><strong>解决的核心问题</strong>出门在外时想到一个需求或发现一个 bug，只能记下来等回电脑再处理。移动端让你在手机上就能选项目、模型与节点发起 AI 开发任务，并随时跟踪执行轨迹与 Token 统计。</div>
+
+<div class="cards">
+<div class="card"><h3>任务与项目跟踪</h3><p>查看任务列表、状态、执行详情、Agent 输出与 Token 统计；查看项目概况与相关任务，随时掌握工作进度。</p></div>
+<div class="card"><h3>新建任务与远程操控</h3><p>手机上选择项目、模型与节点发起 AI 开发任务；模型来自平台授权 API Key，移动端不保存上游 Token，节点只显示 approved 且可用的 execution 节点。</p></div>
+<div class="card"><h3>语音转写</h3><p>按住麦克风流式转写，支持中间结果和最终结果编辑——在路上把想法说清楚，回电脑前看结果。</p></div>
+<div class="card"><h3>图片与 zip 附件</h3><p>相册/拍照图片（单张 ≤2 MB、最多 3 张）与 zip（单个 ≤10 MB）附件，上传限制与 Web 一致。</p></div>
+<div class="card"><h3>预签名直传</h3><p>客户端先申请一次性上传地址，再 PUT 文件字节，提交任务时只带回 URL 与文件名；不在请求里捎带文件二进制。</p></div>
+<div class="card"><h3>隐私与边界</h3><p>iOS 在新建任务/任务会话首次使用时弹 AI 数据处理同意确认，结果保本机；移动端适合发起、跟踪、复核，不替代桌面编辑器、完整终端与高风险管理操作。</p></div>
+<div class="card"><h3>发布与升级</h3><p>基于 Expo SDK、React Native 与 Expo Router；支持 development/preview/production 三种 EAS 构建 profile。升级与节点下载升级同构：市场管理页上传 APK，App 内下载、校验 sha256、调起系统安装；iOS 跳 App Store。</p></div>
+</div>
+
+<div class="note"><strong>移动端不是缩小版网页</strong>手机上可以查看任务与项目、创建新任务、选模型和节点，并支持语音转写和图片/zip 附件输入——在路上把想法说清楚，回到电脑前看结果。</div>
+
+<figure class="shot device" data-shot="mobile-tasks.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">移动端任务</span></div><button class="shot-open" type="button"><img src="assets/screenshots/mobile-tasks.png" alt="Ai Lubricant 移动端任务列表" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>任务列表、状态与执行详情<br><code>mobile-tasks.png</code></div></div><figcaption><b>随身的任务入口：</b>不在电脑前也能推进工作并掌握进度。</figcaption></figure>
+
+<p><a href="users-mobile.html">移动端安装、输入、模型与发布手册 →</a> · <a href="cap-editor.html">桌面编辑器详解 →</a></p>
+
+<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-browser.html">下一篇：浏览器插件 →</a></span></footer>
+</article></main></div>
+</body></html>

@@ -1,7 +1,57 @@
 """凭据遮蔽/还原测试"""
 
-from security.masking import mask_credentials, restore_credentials, restore_response_body
+from security.masking import (
+    is_sensitive_header,
+    mask_credentials,
+    restore_credentials,
+    restore_response_body,
+    sanitize_header_value,
+)
 from security.masking_rules import BUILTIN_RULES
+
+
+class TestSanitizeHeaderValue:
+    def test_api_key_header_keeps_head_and_tail(self):
+        assert sanitize_header_value("x-api-key", "sk-II2KB0abcdefgHemfn") == "sk-I...emfn"
+
+    def test_api_key_alias_headers_also_partial(self):
+        for key in ("X-Api-Key", "api-key", "x-goog-api-key", "apikey"):
+            assert sanitize_header_value(key, "sk-II2KB0abcdefgHemfn") == "sk-I...emfn"
+
+    def test_short_credential_fully_starred(self):
+        assert sanitize_header_value("x-api-key", "sk-123") == "******"
+
+    def test_authorization_keeps_scheme(self):
+        assert sanitize_header_value("Authorization", "Bearer sk-II2KB0abcdefgHemfn") == "Bearer sk-I...emfn"
+
+    def test_cookie_stays_fully_masked(self):
+        assert sanitize_header_value("Cookie", "session=abcdefghijklmnop") == "***"
+
+    def test_non_sensitive_header_passthrough(self):
+        assert sanitize_header_value("content-type", "application/json") == "application/json"
+
+    def test_is_sensitive_header(self):
+        assert is_sensitive_header("x-api-key")
+        assert is_sensitive_header("Authorization")
+        assert is_sensitive_header("cookie")
+        assert not is_sensitive_header("content-type")
+
+    def test_per_protocol_auth_headers_all_partial(self):
+        """各上游协议的认证头名字不同，都要保留首尾片段而非整体遮蔽。"""
+        key = "sk-II2KB0abcdefgHemfn"
+        # anthropic / gemini(api_key_header) / gemini(bearer) / openai+responses / proxy
+        assert sanitize_header_value("x-api-key", key) == "sk-I...emfn"
+        assert sanitize_header_value("x-goog-api-key", key) == "sk-I...emfn"
+        assert sanitize_header_value("Authorization", f"Bearer {key}") == "Bearer sk-I...emfn"
+        assert sanitize_header_value("proxy-authorization", f"Basic {key}") == "Basic sk-I...emfn"
+        for name in ("x-api-key", "x-goog-api-key", "Authorization", "proxy-authorization"):
+            assert "***" not in sanitize_header_value(name, key)
+
+    def test_protocol_metadata_headers_not_masked(self):
+        """协议元数据头不是凭据，不能被误遮，否则排查时看不到协议形态。"""
+        assert sanitize_header_value("anthropic-version", "2023-06-01") == "2023-06-01"
+        assert sanitize_header_value("anthropic-beta", "context-1m-2025-08-07") == "context-1m-2025-08-07"
+        assert sanitize_header_value("x-goog-api-client", "gl-node/22.9.0") == "gl-node/22.9.0"
 
 
 class TestMaskCredentials:

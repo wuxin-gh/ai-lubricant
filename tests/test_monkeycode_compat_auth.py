@@ -44,11 +44,8 @@ def test_verify_go_style_2a_hash():
 def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
     """The single most important safety property: disabled => no mount."""
     monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
-    # Isolate from the real env.ini (which may enable compat locally): point the
-    # bootstrap config at a nonexistent file so the [monkeycode] section is empty
-    # and the default (disabled) applies.
-    import bootstrap_config
-    monkeypatch.setattr(bootstrap_config, "CONFIG_FILE", tmp_path / "no-such.ini")
+    # Isolate from the real .env, which may enable compat locally.
+    monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
     import monkeycode_compat.config as cfg
 
     importlib.reload(cfg)

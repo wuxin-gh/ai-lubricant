@@ -13,11 +13,14 @@
   <div class="nav-group">产品</div><nav>
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
   <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -40,13 +43,13 @@ source .venv/bin/activate
 # source .venv/Scripts/activate
 pip install -r requirements.txt
 
-cp env.ini.example env.ini</code></pre>
+cp .env.example .env</code></pre>
 
 <h2 id="db">2. 启动 PostgreSQL 与 Redis</h2>
 <p>最简单的方式是只启动 Compose 中的依赖，不启动应用：</p>
 <pre><code>docker compose up -d postgres redis
 docker compose ps</code></pre>
-<p>这将把 PostgreSQL 映射到宿主 <code>127.0.0.1:15432</code>，Redis 映射到 <code>127.0.0.1:6479</code>。此时需要把 <code>env.ini</code> 指到这些端口：</p>
+<p>这将把 PostgreSQL 映射到宿主 <code>127.0.0.1:15432</code>，Redis 映射到 <code>127.0.0.1:6479</code>。此时需要把 <code>.env</code> 指到这些端口：</p>
 <pre><code>[postgres]
 host = 127.0.0.1
 port = 15432
@@ -63,7 +66,7 @@ decode_responses = true
 max_connections = 500
 stream_timeout = 30
 pool_timeout = 30</code></pre>
-<div class="note"><strong>也可以直接用系统安装的服务</strong>例如 macOS/Windows 上手动安装 PostgreSQL/Redis，然后把 <code>env.ini</code> 的 host/port 指过去。Docker Compose 只负责依赖，不负责前端和节点控制服务。</div>
+<div class="note"><strong>也可以直接用系统安装的服务</strong>例如 macOS/Windows 上手动安装 PostgreSQL/Redis，然后把 <code>.env</code> 的 host/port 指过去。Docker Compose 只负责依赖，不负责前端和节点控制服务。</div>
 
 <h2 id="init">3. 初始化数据库</h2>
 <pre><code>python init_db.py</code></pre>
@@ -84,7 +87,7 @@ uvicorn main:app --host 127.0.0.1 --port 8001</code></pre>
 
 <h2 id="node">5. 启动节点控制服务</h2>
 <pre><code>python -m node_server</code></pre>
-<p>默认监听 <code>0.0.0.0:8003</code>（可用 <code>NODE_CONTROL_PORT</code> 调整）。该服务与数据服务共享同一份 <code>env.ini</code> 和 PostgreSQL。若缺少 token/主密钥会自动生成并回写 env.ini，因此 <code>env.ini</code> 必须是可写文件。</p>
+<p>默认监听 <code>0.0.0.0:8003</code>（可用 <code>NODE_CONTROL_PORT</code> 调整）。该服务与数据服务共享同一份 <code>.env</code> 和 PostgreSQL。若缺少 token/主密钥会自动生成并回写 .env，因此 <code>.env</code> 必须是可写文件。</p>
 <p>仅调试 API/前端/MCP 时，可以暂时不启动节点控制服务；数据服务内部调用节点功能（任务、终端、编辑器、文件、节点出口）时才会用到它。compat 层已设计为在未配置/不可用时可降级。</p>
 <div class="warn"><strong>控制面切换铁律</strong>先停旧控制进程再启新进程，绝不让两个 Registry 对同一批节点下发命令。本地调试多次重启无妨，但不要在两台机器上同时运行控制服务管理同一节点集。</div>
 
@@ -102,7 +105,7 @@ npm run dev:offline
 <p>管理端在 <code>http://localhost:11180/manager</code>，用户门户在 <code>http://localhost:11180/console</code>。</p>
 
 <h2 id="mobile">7. 移动端本地调试</h2>
-<p>移动端位于 <code>mobile/</code>，使用 Expo Router + React Native。它通过 Cookie 会话或 Basic Auth 访问同一套数据服务接口；本地调试时通常先按上文启动数据服务（8001），再让 App 指向该后端。</p>
+<p>移动端位于 <code>mobile/</code>（独立仓库，以 git submodule 挂在主仓该路径；首次需 <code>git submodule update --init mobile</code>），使用 Expo Router + React Native。它通过 Cookie 会话或 Basic Auth 访问同一套数据服务接口；本地调试时通常先按上文启动数据服务（8001），再让 App 指向该后端。</p>
 <pre><code>cd mobile
 npm install
 
@@ -161,12 +164,12 @@ grep -iE 'error|traceback|exception' logs/model-api-$(date +%F).log | tail -30</
 
 <h2 id="troubleshoot">10. 常见故障排查</h2>
 <div class="table-wrap"><table><thead><tr><th>现象</th><th>原因</th><th>排查/解决</th></tr></thead><tbody>
-<tr><td>启动即失败，提示连接 PostgreSQL 失败</td><td>host/port/凭据错误或服务未启动</td><td>核对 env.ini 或环境变量；确认 Compose 依赖已 up；从应用容器或宿主机测试端口连通。</td></tr>
+<tr><td>启动即失败，提示连接 PostgreSQL 失败</td><td>host/port/凭据错误或服务未启动</td><td>核对 .env 或环境变量；确认 Compose 依赖已 up；从应用容器或宿主机测试端口连通。</td></tr>
 <tr><td>启动失败，提示 Redis ping 失败</td><td>Redis 未启动/地址错误/前缀错误</td><td><code>redis-cli ping</code> 验证；检查 prefix_key、db 和 max_connections。</td></tr>
 <tr><td>“缺少必填主配置 app_config['main']”</td><td>空库只有表结构，没有业务主配置</td><td>补齐/导入主配置，或完成初始化引导；不要反复重启。</td></tr>
 <tr><td>前端页面能打开，但 API 请求 404/502</td><td>Vite TARGET 指向不对或后端没起</td><td>确认 <code>curl http://127.0.0.1:8001/v1/models</code>；检查 .env 的 TARGET；看 Vite 控制台代理日志。</td></tr>
 <tr><td>/manager 打开空白或一直加载</td><td>管理会话过期或后端 /admin 不可达</td><td>先访问 <code>/manager/login</code> 应急登录；确认后端 <code>curl http://127.0.0.1:8001/admin/...</code>。</td></tr>
-<tr><td>节点控制服务拒绝启动，提示无法回写 env.ini</td><td>env.ini 只读或目录不可写</td><td>授予进程写权限；检查属主；容器场景确保卷可写。</td></tr>
+<tr><td>节点控制服务拒绝启动，提示无法回写 .env</td><td>.env 只读或目录不可写</td><td>授予进程写权限；检查属主；容器场景确保卷可写。</td></tr>
 <tr><td>节点连不上 / 校验失败</td><td>public_url、token 或主密钥不一致，TOTP 时钟偏差</td><td>核对节点拨号 URL 与 <code>node_server_public_url</code>；确认节点时间与服务器时间偏差在 TOTP 窗口内；核对共享 token 和主密钥。</td></tr>
 <tr><td>ClickHouse 相关对话/统计不可用</td><td>未启用 ClickHouse 或地址错误</td><td>主模型代理链路仍可用；确认是否真的需要该特性，再按部署文档启用。</td></tr>
 <tr><td>请求日志出现但响应体为空</td><td>payload 双写未启用或保留策略</td><td>若需要 payload，开启 ClickHouse capture 并完成隐私/保留评估；普通日志与主链路不依赖它。</td></tr>

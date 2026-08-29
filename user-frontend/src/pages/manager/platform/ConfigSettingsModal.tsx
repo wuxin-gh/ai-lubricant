@@ -15,11 +15,13 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { CircleQuestionMark } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   getMainConfig,
@@ -35,7 +37,7 @@ import {
 import { getHeaderTemplates, saveHeaderTemplates } from '@/@admin-port/api/providers'
 import type { HeaderTemplate, TestTypeDef } from '@/@admin-port/types/admin'
 
-export type ConfigSection = 'scheduled' | 'retry' | 'stream' | 'retention' | 'testTypes' | 'headerTemplates'
+export type ConfigSection = 'scheduled' | 'scheduledTest' | 'retry' | 'stream' | 'retention' | 'testTypes' | 'headerTemplates'
 
 interface Props {
   open: boolean
@@ -68,12 +70,20 @@ export const SECTION_FIELDS: Record<ConfigSection, { title: string; fields: Fiel
       { kind: 'number', path: 'message_delete.interval_minutes', label: '消息删除间隔', hint: '后台执行消息清理任务的频率。', suffix: '分钟' },
     ],
   },
+  scheduledTest: {
+    title: '定时检测',
+    fields: [
+      { kind: 'number', path: 'scheduled_test.concurrency', label: '检测并发数', hint: '所有渠道共用一个检测消费者池；并发越高越不易堆积，但对上游压力也越大。', suffix: '个' },
+      { kind: 'number', path: 'scheduled_test.skip_if_requested_within_seconds', label: '最近请求跳过窗口', hint: '账号在这段时间内有过真实请求就跳过本轮检测（刚被流量证明可达，无需再探）。0=不跳过。', suffix: '秒' },
+    ],
+  },
   retry: {
     title: '重试与限流',
     fields: [
       { kind: 'number', path: 'retry.max_retries', label: '模型重试次数', hint: '模型请求失败后的全局重试次数。', suffix: '次' },
       { kind: 'number', path: 'rate_limit.cooldown_seconds', label: '限流冷却时间', hint: '触发上游限流后，该账号暂时不再被选用的时长。', suffix: '秒' },
       { kind: 'number', path: 'rate_limit.exception_cooldown_seconds', label: '异常冷却时间', hint: '发生网络或服务端异常后，该账号的临时冷却时长。', suffix: '秒' },
+      { kind: 'toggle', path: 'rate_limit.allow_token_reservation_overflow', label: '允许渠道 token 预占触线放行', hint: '仅影响渠道账号和模型的 token 限额，不影响 API Key 限额。开启后，本次预占达到限额时仍执行并冻结后续请求；关闭后，拒绝当前渠道候选并尝试其他账号。' },
       { kind: 'toggle', path: 'retry.context_overflow_not_retryable_enabled', label: '上下文超限不重试', hint: '开启后，命中上下文/token 超限时直接返回标准错误，不消耗重试次数。' },
     ],
   },
@@ -86,16 +96,17 @@ export const SECTION_FIELDS: Record<ConfigSection, { title: string; fields: Fiel
   retention: {
     title: '日志保留',
     fields: [
-      { kind: 'number', path: 'data_retention.log_days', label: '日志保留天数', hint: '请求日志保留多少天后执行清理。', suffix: '天' },
-      { kind: 'number', path: 'log_retention.max_entries', label: '最近日志展示条数', hint: '管理端最近日志页面单次最多展示的记录数。', suffix: '条' },
+      { kind: 'number', path: 'data_retention.log_days', label: '日志保留天数', hint: '超过这个天数的请求日志会在清理时整行删除。', suffix: '天' },
+      { kind: 'number', path: 'log_retention.max_entries', label: '日志保留条数上限', hint: '数据库删除阈值：清理时把 request_logs 删到只剩这么多条。填 0 = 只按天数保留，不按条数删。', suffix: '条' },
       { kind: 'number', path: 'data_retention.cleanup_hour', label: '定时清理时刻', hint: '每天在这个小时执行日志清理任务。', suffix: '点 (0-23)' },
     ],
   },
   testTypes: { title: '测试类型', fields: [] },
-  headerTemplates: { title: 'Header 模板', fields: [] },
+  headerTemplates: { title: 'Headers 配置', fields: [] },
 }
 
-/** Header 模板值支持的变量，出站请求时按请求逐次渲染（后端 providers/custom.py 渲染）。 */
+/** Headers 模板值支持的变量，出站请求时按请求逐次渲染（后端 providers/custom.py 渲染）。
+ *  缺值一律渲染为空串，不留 {{...}} 残体、不报错。密钥类字段不暴露给模板。 */
 const HEADER_TEMPLATE_VARIABLES: Array<{ token: string; desc: string }> = [
   { token: '{{uuid}}', desc: '随机 UUID v4' },
   { token: '{{time}}', desc: 'UTC ISO 时间' },
@@ -103,6 +114,9 @@ const HEADER_TEMPLATE_VARIABLES: Array<{ token: string; desc: string }> = [
   { token: '{{timestamp_ms}}', desc: 'Unix 毫秒' },
   { token: '{{client_session_id}}', desc: '客户端会话 ID' },
   { token: '{{client_request_id}}', desc: '客户端请求 ID' },
+  { token: '{{account.username}}', desc: '账号用户名' },
+  { token: '{{account.provider}}', desc: '渠道协议名' },
+  { token: '{{account.metadata.键名}}', desc: '账号元数据（账号编辑页配置；勿存密钥）' },
 ]
 
 // Header 模板编辑行：headers 用有序键值对表示，便于改 key 并保持行顺序。
@@ -462,7 +476,7 @@ export function ConfigSettingsModal({ open, onClose, sections, title }: Props) {
             <TabsList variant="line" className="w-full justify-start border-b">
               {runtimeSections.length > 0 && <TabsTrigger value="runtime">运行配置</TabsTrigger>}
               {showTestTypes && <TabsTrigger value="testTypes">测试类型</TabsTrigger>}
-              {showHeaderTemplates && <TabsTrigger value="headerTemplates">Header 模板</TabsTrigger>}
+              {showHeaderTemplates && <TabsTrigger value="headerTemplates">Headers 配置</TabsTrigger>}
             </TabsList>
             {runtimeSections.length > 0 && <TabsContent value="runtime" className="mt-4 min-h-0 flex-1 overflow-y-auto pr-1">{runtimeContent}</TabsContent>}
             {showTestTypes && <TabsContent value="testTypes" className="mt-4 min-h-0 flex-1 overflow-hidden">{testTypesContent}</TabsContent>}
@@ -632,16 +646,6 @@ export function HeaderTemplatesEditor({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
-      <Alert>
-        <AlertDescription className="text-xs leading-5">
-          Header 模板是全局列表，渠道的每条协议配置通过模板 ID 选择使用。模板值可以填写固定文本，也可以使用下面的请求级变量。
-          <span className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
-            {HEADER_TEMPLATE_VARIABLES.map((variable) => (
-              <span key={variable.token}><code className="text-primary">{variable.token}</code> {variable.desc}</span>
-            ))}
-          </span>
-        </AlertDescription>
-      </Alert>
       <div className="grid min-h-0 flex-1 grid-cols-[230px_minmax(0,1fr)] gap-4">
         <aside className="flex min-h-0 flex-col rounded-lg border bg-muted/20 p-2">
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -668,10 +672,6 @@ export function HeaderTemplatesEditor({
         <div className="min-h-0 overflow-y-auto rounded-lg border p-4">
           {selected ? (
             <div className="flex flex-col gap-5">
-              <div>
-                <h3 className="text-base font-semibold">{selected.name || '未命名模板'}</h3>
-                <p className="mt-1 text-xs text-muted-foreground">此列表由 GET /admin/header-templates 加载，保存时整体 PUT 回同一接口。</p>
-              </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <FieldHelp label="模板 ID" hint="渠道协议行保存的是这个 ID；修改后需要重新选择受影响的渠道协议。">
                   <Input value={selected.id} placeholder="例如 cline-cli" onChange={(event) => onUpdate(selectedIdx, { id: event.target.value })} />
@@ -682,7 +682,35 @@ export function HeaderTemplatesEditor({
               </div>
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between">
-                  <Label>Headers</Label>
+                  <div className="grid flex-1 grid-cols-[minmax(150px,0.8fr)_minmax(220px,1.2fr)_auto] gap-2">
+                    <Label>Key</Label>
+                    <div className="flex items-center gap-1">
+                      <Label>Value</Label>
+                      <Popover>
+                        <PopoverTrigger asChild>
+                          <button type="button" className="text-muted-foreground transition-colors hover:text-foreground" title="变量使用说明">
+                            <CircleQuestionMark className="size-3.5" />
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent align="start" className="w-80">
+                          <div className="flex flex-col gap-2">
+                            <p className="text-xs font-medium">Value 支持变量</p>
+                            <p className="text-[11px] leading-4 text-muted-foreground">填写固定文本或下面的变量；出站请求时按请求逐次渲染。缺值渲染为空串，不报错。</p>
+                            <div className="mt-1 flex flex-col gap-1.5">
+                              {HEADER_TEMPLATE_VARIABLES.map((variable) => (
+                                <div key={variable.token} className="flex items-baseline gap-2">
+                                  <code className="shrink-0 text-primary">{variable.token}</code>
+                                  <span className="text-[11px] text-muted-foreground">{variable.desc}</span>
+                                </div>
+                              ))}
+                            </div>
+                            <p className="mt-1 text-[11px] leading-4 text-muted-foreground">密钥类字段（api_key/password/token）不暴露给模板；如需鉴权头用专门的认证配置。</p>
+                          </div>
+                        </PopoverContent>
+                      </Popover>
+                    </div>
+                    <span />
+                  </div>
                   <Button type="button" size="sm" variant="outline" onClick={addHeader}>添加 Header</Button>
                 </div>
                 {selected.headers.map((header, headerIdx) => (

@@ -1,10 +1,8 @@
-"""Team-models / OIDC / VM-idle-policy routes.
+"""Team login-methods routes.
 
 The team-admin surface lives under ``/api/v1/teams/*``; every path is written in
-full and no ``prefix`` is set on the router.
-
-All handlers are storage-side only. Health-check / OIDC-test endpoints issue a
-minimal outbound HTTP probe (reachability only) and never touch the VM runtime.
+full and no ``prefix`` is set on the router. All handlers are storage-side only;
+the test endpoint issues a minimal outbound HTTP probe (reachability only).
 """
 from __future__ import annotations
 
@@ -99,33 +97,87 @@ async def health_check_stored_team_model(
     return result
 
 
-# ── OIDC ──────────────────────────────────────────────────────────────────────
+# ── login methods ─────────────────────────────────────────────────────────────
 
 
-@router.get("/api/v1/teams/oidc")
-async def get_team_oidc(team_id: str = Depends(get_current_team_id)) -> dict:
-    return await team_models_service.get_oidc(team_id)
+@router.get("/api/v1/teams/login-methods")
+async def list_login_methods(
+    request: Request, team_id: str = Depends(get_current_team_id)
+) -> dict:
+    return await team_models_service.list_methods(
+        team_id, base_url=str(request.base_url).rstrip("/")
+    )
 
 
-@router.put("/api/v1/teams/oidc")
-async def update_team_oidc(
+@router.post("/api/v1/teams/login-methods")
+async def create_login_method(
     request: Request,
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     body = await request.json()
-    result = await team_models_service.upsert_oidc(team_id, body)
+    try:
+        result = await team_models_service.create_method(
+            team_id, body, base_url=str(request.base_url).rstrip("/")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     ip, ua = client_meta(request)
     await team_users_service.record_audit(
-        team_id, str(user.id), "oidc.update",
+        team_id, str(user.id), "login_method.create",
         request=body, response=result, source_ip=ip, user_agent=ua,
     )
     return result
 
 
-@router.post("/api/v1/teams/oidc/test")
-async def test_team_oidc(
+@router.put("/api/v1/teams/login-methods/{method_id}")
+async def update_login_method(
+    method_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    body = await request.json()
+    try:
+        result = await team_models_service.update_method(
+            team_id, method_id, body, base_url=str(request.base_url).rstrip("/")
+        )
+    except ValueError as exc:
+        code = str(exc)
+        status = 404 if code == "method_not_found" else 400
+        raise HTTPException(status_code=status, detail=code) from exc
+    ip, ua = client_meta(request)
+    await team_users_service.record_audit(
+        team_id, str(user.id), "login_method.update",
+        request={"method_id": method_id, **body} if isinstance(body, dict) else body,
+        response=result, source_ip=ip, user_agent=ua,
+    )
+    return result
+
+
+@router.delete("/api/v1/teams/login-methods/{method_id}")
+async def delete_login_method(
+    method_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    try:
+        await team_models_service.delete_method(team_id, method_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    ip, ua = client_meta(request)
+    await team_users_service.record_audit(
+        team_id, str(user.id), "login_method.delete",
+        request={"method_id": method_id}, response={"deleted": True},
+        source_ip=ip, user_agent=ua,
+    )
+    return {"ok": True}
+
+
+@router.post("/api/v1/teams/login-methods/test")
+async def test_login_method(
     request: Request, team_id: str = Depends(get_current_team_id)
 ) -> dict:
     body = await request.json()
-    return await team_models_service.test_oidc(body)
+    return await team_models_service.test_method(body)

@@ -2,6 +2,7 @@
 import asyncio
 import inspect
 import json
+import os
 import random
 import ssl
 import time
@@ -25,11 +26,28 @@ from message_utils import (
     openai_to_responses_response,
     iter_sse_payloads,
     openai_content_to_text,
+    normalize_tool_call_arguments,
 )
-from usage_utils import merge_usage, normalize_usage, estimate_usage
-from tool_utils import generate_tools_prompt, parse_tool_calls_from_content
+from usage_utils import merge_usage, normalize_usage, estimate_usage, fill_usage_with_estimate
+from tool_utils import (
+    generate_tools_prompt,
+    parse_tool_calls_from_content,
+    extract_complete_tool_calls,
+    find_tool_call_start,
+    hold_partial_tool_marker_index,
+    render_tool_call_json,
+    render_tool_result_json,
+    render_tool_call_xml,
+    render_tool_result_xml,
+    render_tool_call_hermes,
+    render_tool_result_hermes,
+)
 from limits import ProviderLimitState
 from channel import resolve_upstream_stream
+
+# 客户端原始 system 与工具调用转换规则之间的分隔线。合并成一条 system 时用它划界，
+# 让模型看清「前面是角色设定 / 后面是工具调用规则」，而不是把两段读成一段。
+_TOOLS_PROMPT_SEPARATOR = "---"
 
 
 def _usage_has_nonzero_completion(usage: dict | None) -> bool:
@@ -70,11 +88,30 @@ def validate_upstream_context_budget(model: str, payload: dict, model_info: dict
     _validate(model, payload, model_info)
 
 
+def _connector_env_int(env_name: str, default: int) -> int:
+    """读出站连接池相关整型环境变量；缺省或非法回退默认值（与 bootstrap_config._optional_int 同口径）。"""
+    raw = os.getenv(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 def make_insecure_connector(
-    limit: int = 100,
-    limit_per_host: int = 32,
+    limit: int | None = None,
+    limit_per_host: int | None = None,
     keepalive_timeout: float = 8.0,
 ) -> aiohttp.TCPConnector:
+    # 总连接数 / 单 host 连接数接环境变量，默认值保持原行为（100 / 32）。
+    # limit_per_host 是更细的脖子：到同一上游域名再多账号也共用此额度，
+    # 抗高并发到单一上游时必须一起调大，否则只调 limit 无效。
+    if limit is None:
+        limit = _connector_env_int("OUTBOUND_CONNECTOR_LIMIT", 100)
+    if limit_per_host is None:
+        limit_per_host = _connector_env_int("OUTBOUND_CONNECTOR_LIMIT_PER_HOST", 32)
     ssl_context = ssl.create_default_context()
     ssl_context.check_hostname = False
     ssl_context.verify_mode = ssl.CERT_NONE
@@ -294,13 +331,29 @@ class BaseProvider(ABC):
     PROVIDER_NAME: str = ""
     SUPPORTS_MULTI_MESSAGES: bool = False
     NEEDS_STREAM_TOOL_FALLBACK: bool = False
+    # tools-as-prompt：上游不认 OpenAI function calling，或上游有自己的服务端工具集。
+    # True 时框架统一做三件事，渠道不必各写一份：
+    #   1. payload 不带 tools —— 用 tools_for_payload(kwargs) 取值，开关开时恒为空。
+    #      这是关键：上游一旦收到 tools 字段就按**它自己的**服务端 function-calling 去查
+    #      自家工具注册表，本地工具（如 get_weather）在它那边不存在 -> 直接回
+    #      「工具名称不存在: xxx」。光靠提示词措辞拦不住，字段必须不发。
+    #   2. 工具说明作为文本进 system —— build_tools_prompt(tools, TOOLS_PROMPT_FORMAT)。
+    #   3. 历史轮不留原生工具结构 —— prepare_provider_messages 自动把 assistant 的
+    #      tool_calls 拍成文本追加进 content、role=tool 转成 user 文本，否则历史里的
+    #      原生结构同样会触发上游那套机制。
+    # 模型吐的文本工具调用由框架解析（流式缓冲切块 / 非流式 parse_tool_calls 兜底）。
+    TOOLS_AS_PROMPT: bool = False
+    # tools-as-prompt 的文本形态——三 alias 已收敛为同一 ```tool_function 围栏
+    # （提示词生成、历史轮渲染、解析三侧统一切）。保留 xml/json/hermes 取值供既有
+    # 渠道配置兼容；实际形态一致。首选 "tool_function"。
+    TOOLS_PROMPT_FORMAT: str = "tool_function"
     # 账号凭据过期后能否由系统自动恢复（重新登录 / refresh_token 刷新 / 自动 bootstrap）。
     # True：账号失效只是暂时的，定时任务或下次请求会自愈，前端标记为“已过期（等待自动刷新）”。
     # False：凭据（cookie/token/PAT）只能人工重新获取，前端标记为“异常（需人工处理）”。
     SUPPORTS_TOKEN_AUTO_REFRESH: bool = False
     # 周期任务是否拉取该渠道的上游模型列表。生效值一律以渠道配置 auto_update_models
     # 为准（见下方 property）；此类属性仅作为渠道未注入 / 未显式配置时的兜底默认，
-    # 子类可覆盖默认值（如 MimoCodeFreeProvider 设为 False）。
+    # 子类可覆盖默认值（默认关闭拉取的渠道设为 False）。
     _default_auto_update_models: bool = True
     is_custom_providers: bool = False
     channel_protocol: str = "openai"
@@ -712,6 +765,12 @@ class BaseProvider(ABC):
             # 是否从上游收到过真实可见输出（content / reasoning / tool_calls）。
             # role chunk（role_sent）属于协议启动信号，不算真实输出。
             has_real_output = False
+            # 流式工具调用解析缓冲：XML 提示词注入类渠道（eaichat/qwen/xiaomi/...）
+            # 把工具调用当普通文本 delta 透传，流式出口这里把 ` <function=...>` 从
+            # content 中切出来，解析成标准 OpenAI tool_calls delta 下发，文本不下发。
+            # 仅当本次请求带了 tools 才启用，避免误吞无工具对话的正常文本。
+            tools_enabled = bool(kwargs.get("tools"))
+            tool_call_buffer = ""
 
             # 统计输入消息详情
             user_msg_count = sum(1 for m in messages if m.get("role") == "user")
@@ -857,13 +916,17 @@ class BaseProvider(ABC):
                             yield role_chunk
 
                         if thinking:
-                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking:
+                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking or ("```" in thinking and "name" in thinking):
                                 content = thinking + content
                             else:
                                 tc = make_openai_chunk(completion_id, model_id,
                                                         {"reasoning_content": thinking}, None)
                                 yield tc
                         if tool_calls:
+                            # 上游可能给 dict 形态 arguments（eaichat 等）；OpenAI 协议要求
+                            # 字符串，原样下发客户端会拿到违规 delta。与非流式聚合侧
+                            # (_merge_tool_calls) 同口径归一，渠道实现不必各自写一份。
+                            tool_calls = normalize_tool_call_arguments(tool_calls)
                             full_tool_calls.extend(tool_calls)
                             tc = make_openai_chunk(completion_id, model_id,
                                                     {"tool_calls": tool_calls}, None)
@@ -871,12 +934,48 @@ class BaseProvider(ABC):
                             yield tc
 
                         if content:
-                            # 客户端输出不能因为服务端内部 tools 解析/统计而被缓存或重排。
-                            # 上游给了 content，就立即按目标协议输出；full_content 只作为日志/统计副本。
-                            full_content += content
-                            tc = make_openai_chunk(completion_id, model_id,
-                                                    {"content": content}, None)
-                            yield tc
+                            # XML 提示词注入类渠道把工具调用混进 content，这里用
+                            # extract_complete_tool_calls 切出完整块解析成 tool_calls
+                            # delta，仅下发工具块前的普通文本；未闭合的半截留 buffer
+                            # 等后续 delta 补全。无 tools 时原样透传，零缓冲零重排。
+                            if tools_enabled:
+                                tool_call_buffer += content
+                                flush_text, blocks, tool_call_buffer = extract_complete_tool_calls(tool_call_buffer)
+                                # 有完整块之前，若已出现工具块起始标记，其前的普通
+                                # 文本前缀仍可即时下发；起始标记之后的任何字符都属于
+                                # 未闭合块，必须留 buffer 不下发，等闭合后再切。
+                                if blocks:
+                                    start = find_tool_call_start(flush_text)
+                                    if start >= 0:
+                                        emit_text, hold = flush_text[:start], flush_text[start:]
+                                        tool_call_buffer = hold + tool_call_buffer
+                                    else:
+                                        emit_text = flush_text
+                                else:
+                                    # 在 `<function=` / `<tool_call>` 尚未收全之前，extract
+                                    # helper 还看不见起始标记；保留可能是标记前缀的尾部，
+                                    # 避免把 `<funct...` / `<tool_c...` 分块提前泄漏成普通文本。
+                                    # 标记全集是 tool_utils 的单一真相源，新增形态不用改这里。
+                                    hold_start = hold_partial_tool_marker_index(flush_text)
+                                    emit_text, hold = flush_text[:hold_start], flush_text[hold_start:]
+                                    tool_call_buffer = hold + tool_call_buffer
+                                if emit_text:
+                                    full_content += emit_text
+                                    tc = make_openai_chunk(completion_id, model_id,
+                                                            {"content": emit_text}, None)
+                                    yield tc
+                                if blocks:
+                                    _, parsed = parse_tool_calls_from_content("\n".join(blocks))
+                                    if parsed:
+                                        full_tool_calls.extend(parsed)
+                                        tc = make_openai_chunk(completion_id, model_id,
+                                                                {"tool_calls": parsed}, None)
+                                        yield tc
+                            else:
+                                full_content += content
+                                tc = make_openai_chunk(completion_id, model_id,
+                                                        {"content": content}, None)
+                                yield tc
 
                         if chunk_finish_reason and not seen_finish_output:
                             finish_str = str(chunk_finish_reason)
@@ -901,6 +1000,23 @@ class BaseProvider(ABC):
 
             # 客户端可见的流式输出到这里已经按上游顺序即时发出。
             # 下面只允许做内部统计/日志，不允许再根据 full_content 解析并向客户端补发内容或工具调用。
+            # 例外：tools 启用时残留的半截工具块 buffer 必须在这里 flush——否则工具调用
+            # 会随 buffer 一起丢失，客户端永远收不到这次调用的 tool_calls。语义对齐
+            # 非流式路径对 full_content 调 parse_tool_calls 的兜底。
+            if tools_enabled and tool_call_buffer:
+                cleaned, parsed = parse_tool_calls_from_content(tool_call_buffer)
+                tool_call_buffer = ""
+                if parsed:
+                    # 残留 buffer 切出了完整工具调用，其外的普通文本（cleaned）
+                    # 才作为可见内容补发。
+                    full_tool_calls.extend(parsed)
+                    if cleaned:
+                        full_content += cleaned
+                        yield make_openai_chunk(completion_id, model_id, {"content": cleaned}, None)
+                    yield make_openai_chunk(completion_id, model_id, {"tool_calls": parsed}, None)
+                # parsed 为空时残留的是没闭合完的半截工具块（```json 未收尾 /
+                # <function 未闭合等），属工具调用噪音而非正文，丢弃，不补发
+                # 成可见文本——否则会把 "get_weather" / 半截 JSON 泄漏给客户端。
             # 结束兜底：正常上游事件已即时输出，这里只补缺失的终止信号。
             finish_reason = upstream_finish_reason or ("tool_calls" if full_tool_calls else "stop")
             logger.info(f"[BaseProvider.chat] ======== 渠道流式请求完成 ======== completion_id={completion_id}, "
@@ -966,7 +1082,9 @@ class BaseProvider(ABC):
                             "tool_calls": full_tool_calls,
                         }}]},
                     )
-                    usage_to_emit = merge_usage(full_usage, estimated_usage)
+                    # 真实值优先、估算只补缺失分量：上游给了真实 prompt_tokens 却不发
+                    # completion（eaichat 等）时，不能让估算的小 prompt 盖掉真实值。
+                    usage_to_emit = fill_usage_with_estimate(full_usage, estimated_usage)
                 if usage_to_emit:
                     usage_chunk = {
                         "id": completion_id,
@@ -1411,32 +1529,162 @@ class BaseProvider(ABC):
     def get_latest_user_message(self, messages: list[dict], tools_prompt: str = "") -> str:
         """获取最后一条用户消息，拼接 tools_prompt 前缀。
 
-        适用于使用服务端对话管理的渠道（Qwen/Xiaomi/EaiChat），
-        每次请求只需发送当前用户消息，历史由服务端维护。
+        适用于使用服务端对话管理的渠道（Qwen/Xiaomi 等），每次请求只需发送当前用户
+        消息，历史由服务端维护。
+
+        客户端可能带了自己的 system（角色设定）。旧实现只取最后一条 user、把 system
+        整个丢了——角色设定没了、只剩工具规则，同样是「两个提示词打架」的另一面。
+        这里把客户端 system 一并带进 ``<system_instruction>``（角色设定在前、工具规则
+        在后，用分隔线隔开），不丢角色设定。
         """
         # 找到最后一条 role=user 的消息
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 content = openai_content_to_text(msg.get("content", ""))
-                if tools_prompt:
+                # 收集客户端 system（可能多条，按序拼），与 tools_prompt 合并成一段说明
+                client_system = "\n\n".join(
+                    text for m in messages if m.get("role") == "system"
+                    and (text := openai_content_to_text(m.get("content", "")).strip())
+                )
+                instruction = ""
+                if client_system and tools_prompt:
+                    instruction = f"{client_system}\n\n{_TOOLS_PROMPT_SEPARATOR}\n\n{tools_prompt}"
+                elif client_system:
+                    instruction = client_system
+                elif tools_prompt:
+                    instruction = tools_prompt
+                if instruction:
                     return (
                         f"{MESSAGE_TAG_GUIDE}\n\n"
-                        f"<system_instruction>\n{tools_prompt}\n</system_instruction>\n\n"
+                        f"<system_instruction>\n{instruction}\n</system_instruction>\n\n"
                         f"<user_message>\n{content}\n</user_message>"
                     )
                 return content
         # 兜底：没有 user 消息时使用原有拼接
         return self.prepare_messages(messages, tools_prompt)
 
-    def prepare_provider_messages(self, messages: list[dict], tools_prompt: str = "") -> list[dict]:
-        """为支持多 messages 的渠道准备消息，避免丢失 reasoning_content/tool_calls 等字段。"""
-        if tools_prompt:
-            return [{"role": "system", "content": tools_prompt}, *messages]
-        return messages
+    # 历史轮工具调用/结果的文本化渲染器。三 alias (xml/json/hermes) 语义已统一为
+    # ```tool_function 围栏，render 调用产出一致；render_result 仍各自独立
+    # ``<tool_result>`` 文本块。缺设 TOOLS_PROMPT_FORMAT 时回同一对。
+    _TOOLS_PROMPT_RENDERERS = {
+        "tool_function": (render_tool_call_xml, render_tool_result_xml),
+        "xml": (render_tool_call_xml, render_tool_result_xml),
+        "json": (render_tool_call_json, render_tool_result_json),
+        "hermes": (render_tool_call_hermes, render_tool_result_hermes),
+    }
 
-    def build_tools_prompt(self, tools: list[dict]) -> str:
-        """构建工具 prompt"""
-        return generate_tools_prompt(tools)
+    def tools_for_payload(self, tools: list[dict] | None) -> list[dict] | None:
+        """返回该发给上游 payload 的 ``tools``；tools-as-prompt 渠道返回 None。
+
+        ``TOOLS_AS_PROMPT = True`` 时**绝不能**把 ``tools`` 放进上游请求体：上游一旦
+        收到该字段就会启用**它自己的服务端 function-calling**，去查自家工具注册表，
+        而本地工具（如 ``get_weather``）在它那边不存在，直接回「工具名称不存在: xxx」。
+        这是字段驱动的，靠提示词措辞（"不要调用你自己的工具"）拦不住。
+
+        各渠道自己拼 body，故由渠道在拼 payload 时调用本方法取值，语义集中在一处，
+        避免每个渠道各写一遍开关判断。
+        """
+        if self.TOOLS_AS_PROMPT:
+            return None
+        return tools or []
+
+    def flatten_tool_history(self, messages: list[dict]) -> list[dict]:
+        """把历史轮的原生工具结构拍成文本（tools-as-prompt 渠道用）。
+
+        当前轮不发原生 ``tools``，历史轮就同样不能留原生结构，否则一样会触发上游
+        自己的 function-calling 机制：
+        - assistant 的 ``tool_calls`` -> 按提示词同形态追加进 ``content``；
+        - ``role=tool`` 的结果 -> 转成 ``role=user`` 文本。
+        这样多轮对话对「不认 function calling 的上游」自洽。
+        """
+        render_call, render_result = self._TOOLS_PROMPT_RENDERERS.get(
+            self.TOOLS_PROMPT_FORMAT, self._TOOLS_PROMPT_RENDERERS["tool_function"]
+        )
+        normalized: list[dict] = []
+        for msg in messages:
+            role = msg.get("role")
+            if role == "assistant" and msg.get("tool_calls"):
+                rendered_parts: list[str] = []
+                dropped = 0
+                for tc in msg["tool_calls"]:
+                    # wire shape = {id, type, function:{name, arguments}}. A
+                    # display-shape entry ({name, args, status}) has no
+                    # function.name and is silently useless to the upstream —
+                    # drop it but make the loss visible so a misbehaving caller
+                    # (e.g. an agent replay path that forgot to normalize) is
+                    # discoverable in logs instead of degrading into a blank
+                    # assistant turn that the model fills with hallucination.
+                    if not isinstance(tc, dict) or not (tc.get("function") or {}).get("name"):
+                        dropped += 1
+                        continue
+                    rendered_parts.append(render_call(tc))
+                if dropped:
+                    logger.warning(
+                        "flatten_tool_history: dropped {} malformed tool_call(s) on an "
+                        "assistant message — entries lacked function.name. The caller must "
+                        "emit wire shape {{id, type, function: {{name, arguments}}}} plus "
+                        "paired role=tool messages; see agent.context_manager.rebuild_history_messages.",
+                        dropped,
+                    )
+                rendered = "".join(rendered_parts)
+                new_msg = {k: v for k, v in msg.items() if k != "tool_calls"}
+                new_msg["content"] = (msg.get("content") or "") + rendered
+                normalized.append(new_msg)
+            elif role == "tool":
+                normalized.append({"role": "user", "content": render_result(
+                    msg.get("tool_call_id") or "",
+                    msg.get("name") or "",
+                    str(msg.get("content") or ""),
+                )})
+            else:
+                normalized.append(msg)
+        return normalized
+
+    def prepare_provider_messages(self, messages: list[dict], tools_prompt: str = "") -> list[dict]:
+        """为支持多 messages 的渠道准备消息，避免丢失 reasoning_content/tool_calls 等字段。
+
+        ``TOOLS_AS_PROMPT = True`` 的渠道自动做历史轮文本化（见 flatten_tool_history），
+        渠道侧无需覆盖本方法。
+
+        tools_prompt 的拼接口径（避免「两个 system 打架」）：客户端可能已在 messages 里
+        带了自己的 system（角色设定）。若直接**前置一条新 system** 装 tools_prompt，就会
+        出现两条 system——模型分不清谁优先，弱模型尤其乱。所以这里**合并**：已有 system
+        时把 tools_prompt 追加进第一条 system 的 content（客户端角色在前、工具规则在后，
+        用分隔线隔开，读起来是一段连贯的 system）；没有 system 时才前置一条新 system。
+        """
+        if self.TOOLS_AS_PROMPT:
+            messages = self.flatten_tool_history(messages)
+        if not tools_prompt:
+            return messages
+        merged: list[dict] = list(messages)
+        if merged and merged[0].get("role") == "system":
+            client_system = openai_content_to_text(merged[0].get("content", ""))
+            combined = (
+                f"{client_system}\n\n{_TOOLS_PROMPT_SEPARATOR}\n\n{tools_prompt}"
+                if client_system.strip() else tools_prompt
+            )
+            merged[0] = {**merged[0], "content": combined}
+            return merged
+        return [{"role": "system", "content": tools_prompt}, *merged]
+
+    def build_tools_prompt(self, tools: list[dict], format_type: str | None = None) -> str:
+        """构建工具 prompt。缺省形态取类级 ``TOOLS_PROMPT_FORMAT``（默认 tool_function）。
+
+        format_type:
+        - ``tool_function``（默认）：教模型吐 ```tool_function 围栏。意图驱动——围栏
+          是模型明确表示「这里要调用工具」的唯一信号，解析器只认围栏内的内容，
+          围栏外的裸 JSON / ```json 代码块 / XML / Hermes 标签一律不当工具调用。
+        - ``xml`` / ``json`` / ``hermes``：兼容 alias，语义已收敛为同一 ```tool_function
+          围栏，保留取值供既有渠道配置不改代码即生效。
+
+        形态的解析都由框架负责且流式 / 非流式同源：``BaseProvider.chat`` 在
+        请求带 tools 时缓冲切块成 tool_calls delta，非流式兜底走
+        ``self.parse_tool_calls``。模型吐的脏 JSON（缺引号 / 尾随逗号 / 被流截断）
+        由 json_repair 容错还原。
+        """
+        return generate_tools_prompt(
+            tools, format_type=format_type or self.TOOLS_PROMPT_FORMAT
+        )
 
     async def close(self):
         if self._session and not self._session.closed:

@@ -337,3 +337,141 @@ def test_workbuddy_header_template_can_override_auth_and_add_user_id(monkeypatch
     assert headers["x-api-key"] == "template-key"
     assert headers["x-user-id"] == "user-from-template"
 
+
+def _account_client_stub(username: str = "acct-1", metadata: dict | None = None,
+                         provider_name: str = "custom"):
+    """轻量账号运行态 stub：模拟主链路注入的 account_client（只暴露模板需要的非敏感字段）。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        username=username,
+        metadata=dict(metadata or {}),
+        provider=SimpleNamespace(PROVIDER_NAME=provider_name),
+        api_key="sk-secret-not-exposed",
+    )
+
+
+def _provider_with_account_template(template_id: str):
+    return CustomProvider(
+        "user",
+        "key",
+        provider_name="test",
+        base_url="https://example.test",
+        chat_protocols=[{
+            "id": "test-openai",
+            "protocol": "openai",
+            "path": "",
+            "header_template": template_id,
+        }],
+    )
+
+
+def test_header_template_renders_account_username(monkeypatch):
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {"x-account": "{{account.username}}"},
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {
+        "_endpoint_config": endpoint,
+        "account_client": _account_client_stub(username="billing-acct"),
+    }
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    assert headers["x-account"] == "billing-acct"
+
+
+def test_header_template_renders_account_metadata_dot_path(monkeypatch):
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {
+            "x-org": "{{account.metadata.org_id}}",
+            "x-team": "{{account.metadata.team}}",
+        },
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {
+        "_endpoint_config": endpoint,
+        "account_client": _account_client_stub(metadata={"org_id": "org-42", "team": "infra"}),
+    }
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    assert headers["x-org"] == "org-42"
+    assert headers["x-team"] == "infra"
+
+
+def test_header_template_missing_metadata_key_renders_empty(monkeypatch):
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {"x-missing": "v={{account.metadata.no_such_key}}-end"},
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {
+        "_endpoint_config": endpoint,
+        "account_client": _account_client_stub(metadata={"org_id": "org-42"}),
+    }
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    # 缺值渲染为空串，不报错、不留 {{...}} 残体。
+    assert headers["x-missing"] == "v=-end"
+
+
+def test_header_template_without_account_client_renders_empty(monkeypatch):
+    """主链路未注入 account_client（池外/测试）时，账号变量渲染为空串不报错。"""
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {"x-account": "{{account.username}}-{{account.metadata.org_id}}"},
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {"_endpoint_config": endpoint}
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    assert headers["x-account"] == "-"
+
+
+def test_header_template_does_not_expose_account_secret_fields(monkeypatch):
+    """密钥类字段不暴露给模板：api_key 取不到，渲染为空，杜绝密钥进上游 header。"""
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {
+            "x-leak-attempt": "{{account.api_key}}",
+            "x-provider-object-leak": "{{account.provider.api_key}}",
+        },
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {
+        "_endpoint_config": endpoint,
+        "account_client": _account_client_stub(),
+    }
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    assert headers["x-leak-attempt"] == ""
+    # provider 暴露的是名称字符串，非 provider 对象，故 .api_key 路径取不到。
+    assert headers["x-provider-object-leak"] == ""
+
+
+def test_header_template_renders_account_provider_name(monkeypatch):
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "_header_templates", {
+        "acct-ctx": {"x-provider": "{{account.provider}}"},
+    })
+    provider = _provider_with_account_template("acct-ctx")
+    endpoint = provider.get_chat_protocol_candidates("m", "openai")[0]
+    kwargs = {
+        "_endpoint_config": endpoint,
+        "account_client": _account_client_stub(provider_name="custom"),
+    }
+
+    headers = provider._headers("openai", kwargs=kwargs)
+
+    assert headers["x-provider"] == "custom"
+

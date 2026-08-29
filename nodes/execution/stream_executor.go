@@ -90,6 +90,12 @@ func (e *streamExecutor) start(ctx context.Context, session *nodeSession) (*exec
 		"editorId":        session.editorID,
 		"editorSessionId": session.editorSessionID,
 	}
+	// active_skills narrows which of the environment's installed skills this
+	// session turns on (shared tier). The runtime activates by name; the files
+	// themselves live in the shared HOME and are never touched per session.
+	if skills := e.mgr.activeSkillNames(session.spec); len(skills) > 0 {
+		startFrame["skills"] = skills
+	}
 	if err := e.writeFrame(startFrame); err != nil {
 		return nil, fmt.Errorf("send start frame: %w", err)
 	}

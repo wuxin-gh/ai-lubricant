@@ -1,13 +1,9 @@
 """Tortoise models for the MonkeyCode team-administration domain (``mc_*`` only).
 
-These back the team management surface (``/api/v1/teams/*``): team-scoped models,
-OIDC config, audit log, and the group link tables that hosts/images/models use to
-scope resources to team groups. All additive ``mc_*`` tables — they never shadow
-the main service's ``provider_*`` / ``model_*`` / ``users`` tables.
-
-Team models here are the platform's own LLM channel records for the team surface;
-they are independent of the main service's provider/model catalog and exist only
-so the team console can manage its own model list.
+These back the team management surface (``/api/v1/teams/*``): login methods
+(OIDC/OAuth), audit log, skills, and the group link tables nodes use to scope
+resources to team groups. All additive ``mc_*`` tables — they never shadow the
+main service's ``provider_*`` / ``model_*`` / ``users`` tables.
 """
 from __future__ import annotations
 
@@ -19,7 +15,8 @@ class TeamModel(Model):
     """A team-scoped LLM channel config (independent of main provider_*/model_*).
 
     ``api_key`` is a secret and must be masked before leaving the service.
-    ``last_check_*`` are written by the health-check endpoints.
+    ``last_check_*`` are written by the health-check endpoints. Backs the
+    mobile models screen via ``/api/v1/users/models``.
     """
 
     id = fields.UUIDField(pk=True)
@@ -46,10 +43,18 @@ class TeamModel(Model):
 
 
 class TeamOIDCConfig(Model):
-    """Team-scoped OIDC login configuration. ``client_secret`` is a secret."""
+    """A team login method (OIDC or OAuth provider). ``client_secret`` is a secret.
+
+    ``type`` discriminates the protocol: ``oidc`` (verifies an ID Token against
+    JWKS) or ``oauth_github`` / ``oauth_google`` (OAuth2 code flow + userinfo).
+    One team may have several enabled methods. The legacy single-row-per-team
+    assumption is gone; every query addresses rows by id.
+    """
 
     id = fields.UUIDField(pk=True)
     team_id = fields.UUIDField()
+    type = fields.CharField(max_length=32, default="oidc")
+    name = fields.CharField(max_length=255, null=True)
     issuer = fields.CharField(max_length=512, null=True)
     client_id = fields.CharField(max_length=255, null=True)
     client_secret = fields.CharField(max_length=1024, null=True)
@@ -57,7 +62,6 @@ class TeamOIDCConfig(Model):
     scopes = fields.CharField(max_length=512, null=True)
     email_domain = fields.CharField(max_length=255, null=True)
     enabled = fields.BooleanField(default=False)
-    allow_password_login = fields.BooleanField(default=True)
     auto_create_member = fields.BooleanField(default=False)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -83,12 +87,6 @@ class Audit(Model):
     class Meta:
         table = "mc_audits"
         indexes = (("team_id",), ("created_at",))
-
-
-# ── Resource ↔ group link tables ────────────────────────────────────────────
-# Models are scoped to team groups via this additive link table (the MonkeyCode
-# ent schema uses M2M edges; we model them explicitly). Host/image link tables
-# were removed — the task runtime is now a chosen agent-compose node (GroupNode).
 
 
 class TeamSkill(Model):

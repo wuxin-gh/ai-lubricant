@@ -43,20 +43,32 @@ const PROTOCOL_ICONS: Record<string, string> = {
   responses: "json",
 }
 
+/** 图标值是否应渲染成 <img>：HTTP/HTTPS 图片 URL 或 base64 data URL。 */
+export function isImageUrl(value: string | null | undefined): boolean {
+  const v = (value || "").trim()
+  if (!v) return false
+  return /^https?:\/\//i.test(v) || /^data:image\//i.test(v)
+}
+
+/** 是否配置了可渲染的渠道图标：已知 lucide 图标键，或图片 URL。
+ *  空字符串或未知名值视为未配置，列表页据此决定是否渲染图标位。 */
+export function isChannelIconConfigured(value: string | null | undefined): boolean {
+  const v = (value || "").trim()
+  if (!v) return false
+  return isImageUrl(v) || v in ICONS
+}
+
 const BUILTIN_ICONS: Record<string, string> = {
   "kimi-ai": "message",
   cloudflare: "cloud",
   "mimocode-free": "cpu",
-  copilot: "code",
   codex: "terminal",
   qwen: "message",
   xiaomi: "sparkles",
-  eaichat: "message",
   jiekou: "layers",
   puter: "cloud",
   gemini: "sparkles",
   tabbit: "wand",
-  codebuddy: "code",
 }
 
 
@@ -67,7 +79,8 @@ export function channelIconKey(input: {
   category?: string | null
   protocols?: string[]
 }): string {
-  if (input.icon && ICONS[input.icon]) return input.icon
+  const rawIcon = (input.icon || "").trim()
+  if (rawIcon && (ICONS[rawIcon] || isImageUrl(rawIcon))) return rawIcon
   const builtin = (input.builtin_type || "").trim().toLowerCase()
   if (builtin && BUILTIN_ICONS[builtin]) return BUILTIN_ICONS[builtin]
   const id = (input.id || "").trim().toLowerCase()
@@ -82,6 +95,21 @@ export function channelIconKey(input: {
 }
 
 export function ChannelIcon(props: { name?: string | null; className?: string }) {
-  const Icon = ICONS[props.name || ""] || Server
+  const raw = (props.name || "").trim()
+  if (isImageUrl(raw)) {
+    return (
+      <img
+        src={raw}
+        alt=""
+        className={props.className}
+        onError={(e) => {
+          const el = e.currentTarget
+          el.style.display = "none"
+          // 让父容器继续展示占位：父容器有内置 fallback（如 Server 图标背景）。
+        }}
+      />
+    )
+  }
+  const Icon = ICONS[raw] || Server
   return <Icon className={props.className} />
 }

@@ -38,6 +38,7 @@ async def main():
         builtins = [
             ('cdp-bridge', 'CDP Bridge', 'Chrome browser automation via CDP protocol. Connects to a real browser with login sessions preserved.', 'browser', '0.1.19', 'Unagi-cq', 'https://github.com/unagi-cq/cdp-bridge'),
             ('mail', '邮件读取', 'Read configured upstream mailboxes by their primary address or configured forwarding alias.', 'media', '1.0.0', 'model-api', ''),
+            ('device-control', '设备控制', 'Android 远控：通过无障碍服务读屏/截图，下发 16 个命令驱动手机。设备经配对码接入，按用户实例隔离。', 'device', '0.1.0', 'model-api', ''),
         ]
         for name, display_name, description, category, version, author, docs_url in builtins:
             await conn.execute(
@@ -57,7 +58,7 @@ async def main():
                 """,
                 name, display_name, description, category, version, author, docs_url,
             )
-        print("[mcp-seed] upserted built-in cdp-bridge and mail services")
+        print("[mcp-seed] upserted built-in cdp-bridge, mail, and device-control services")
 
         # 市场目录模板
         catalog = [

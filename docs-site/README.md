@@ -13,16 +13,28 @@
 ### 产品
 
 - `index.html`：产品首页、价值叙事、能力闭环、场景入口、责任边界
-- `capabilities.html`：模型网关、Agent、项目工作区、远程节点、工具生态、治理
+- `capabilities.html`：能力中心——九大系统集成枢纽（每项含特色 + 解决的核心问题 + 进入详解）
 - `solutions.html`：企业模型入口、AI 开发交付、自有节点、工具自动化、私有化
 - `screenshots.html`：完整产品界面画廊与截图采集规范
+
+### 能力详解
+
+- `cap-llm-server.html`：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一、四模式代理
+- `cap-agent.html`：主/子 Agent、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强
+- `cap-editor.html`：Claude Code/Codex/OpenCode 等主流 CLI 接入、项目与任务上下文、多 task 隔离
+- `cap-node.html`：三角色、无需 SSH 主动连接、PTY/host exec/文件/HTTP 代理出口、TOTP 封存
+- `cap-mobile.html`：任务跟踪、新建任务与远程操控、语音转写、附件、预签名直传、下载升级
+- `cap-browser.html`：MV3 扩展接真实 Chrome、12 个 CDP 工具、网页内 Agent、两类 token 隔离
+- `cap-device-control.html`：device-control MCP、配对码换 token、WebSocket v0、15 个操控命令、iOS node-ios
+- `cap-mail.html`：邮件读取 MCP、按实例隔离只读、别名标注、正文长度控制、附件元数据
+- `cap-security.html`：API Key 真正失效、子 Key 归并、token 只存哈希、节点 TOTP、两条边界
 
 ### 操作手册
 
 - `guide-developer.html`：开发者的项目、任务、Agent、编辑器、终端、文件与资源
 - `users-admin.html`：平台管理员的渠道、账号池、路由、API Key、日志、MCP、节点
 - `guide-node.html`：节点管理员的 onboard、角色、审批、主动连接、终端与代理
-- `users-mobile.html`：移动端登录、项目、任务、EAS、OTA 与发布安全
+- `users-mobile.html`：移动端登录、项目、任务、EAS、下载升级与发布安全
 
 ### 技术与运维
 
@@ -30,6 +42,7 @@
 - `architecture.html`：技术白皮书——同协议直通、客户端模板、选路与熔断、用量口径、CDP 工具、请求级观测
 - `governance.html`：凭据、API Key、Agent、节点、MCP、日志、私有化与事件响应
 - `deploy.html`：Docker Compose、源码/裸机、前端 nginx、控制服务与生产清单
+- `env-vars.html`：环境变量与配置项总表（按 server/postgres/redis/monkeycode/clickhouse/marketplace 分组，含进程归属、必需性与进程级变量）
 - `local-debug.html`：本地依赖、启动、探针、日志和故障排查
 
 ## 浏览与独立部署
@@ -85,6 +98,6 @@ docs-site/assets/screenshots/
 
 ## 内容真值
 
-文档根据当前源码、`docker-compose.yml`、`env.ini.example`、Web 路由、移动端配置和节点控制服务实现编写。仓库根目录旧 `README.md` 的部分 Qwen 单渠道、`config.json` 和 8000 端口描述已经过时，不应作为当前部署依据。
+文档根据当前源码、`docker-compose.yml`、`.env.example`、Web 路由、移动端配置和节点控制服务实现编写。仓库根目录旧 `README.md` 的部分 Qwen 单渠道、`config.json` 和 8000 端口描述已经过时，不应作为当前部署依据。
 
 工程名/组件名 `model-api` 只在技术语境中表示统一模型网关后端；本产品文档的对外品牌统一为 **Ai Lubricant**。

@@ -73,6 +73,8 @@ services:
     restart: unless-stopped
     ports:
       - "3006:8001"
+    env_file:
+      - .env
     environment:
       - TZ=Asia/Shanghai
       - DEBUG=false
@@ -96,6 +98,85 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - model-api-net
+
+  # 独立节点控制面：接收 execution/management 节点的 h2c NodeConnect，并提供
+  # tunnel-server 使用的 Start/Stop/ListActiveToolRuns 控制接口。
+  node-server:
+    build: .
+    container_name: model-api-node-server
+    restart: unless-stopped
+    command: ["python", "-m", "node_server"]
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-model_api}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-model_api}
+      - POSTGRES_DATABASE=${POSTGRES_DATABASE:-model-api}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - NODE_CONTROL_HOST=0.0.0.0
+      - NODE_CONTROL_PORT=8003
+      - NODE_CONTROL_TOKEN=${NODE_CONTROL_TOKEN:-}
+    ports:
+      - "${NODE_CONTROL_PUBLIC_PORT:-8003}:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8003/health',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - model-api-net
+
+  # 独立 Tunnel Runtime 服务：唯一负责 __main__ 本机穿透子进程 + 数据库 runtime
+  # 对账的进程。主服务只写 desired state + NOTIFY，不启动子进程。与主服务共享
+  # mc_tunnel_* 表与 node_server，但生命周期完全独立。默认只部署一个实例（多副本
+  # 依赖 TunnelRuntime 的 DB 租约避免重复 stop/start）。
+  tunnel-server:
+    build: .
+    container_name: model-api-tunnel-server
+    restart: unless-stopped
+    command: ["python", "-m", "tunnel_server"]
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER:-model_api}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-model_api}
+      - POSTGRES_DATABASE=${POSTGRES_DATABASE:-model-api}
+      # 节点穿透经独立 node-server 控制面下发。
+      - AGENT_COMPOSE_BASE_URL=http://node-server:8003
+      - NODE_CONTROL_TOKEN=${NODE_CONTROL_TOKEN:-}
+      - TUNNEL_RUNTIME_HOST=0.0.0.0
+      - TUNNEL_RUNTIME_PORT=8004
+      - TUNNEL_RUNTIME_ENABLED=${TUNNEL_RUNTIME_ENABLED:-true}
+      - TUNNEL_RUNTIME_NOTIFY_CHANNEL=${TUNNEL_RUNTIME_NOTIFY_CHANNEL:-tunnel_runtime_changed}
+      - TUNNEL_RUNTIME_RECONCILE_POLL_SECONDS=${TUNNEL_RUNTIME_RECONCILE_POLL_SECONDS:-30}
+      - TUNNEL_RUNTIME_LEASE_TTL_SECONDS=${TUNNEL_RUNTIME_LEASE_TTL_SECONDS:-60}
+      - TUNNEL_RUNTIME_INSTANCE_ID=${TUNNEL_RUNTIME_INSTANCE_ID:-}
+    expose:
+      - "8004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8004/ready',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     networks:
       - model-api-net
 

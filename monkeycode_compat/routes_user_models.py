@@ -1,9 +1,9 @@
 """C-side user model routes (``/api/v1/users/models``).
 
-The vendored MonkeyCode frontend (console data-provider + manager pages) calls
-these under the ``/api/v1/users/*`` prefix, while the storage/service layer is
-shared with the team-admin surface (``/api/v1/teams/models``). Rather than fork
-the logic, these routes are thin delegations onto the existing
+The vendored MonkeyCode frontend (mobile + console data-provider) calls these
+under the ``/api/v1/users/*`` prefix, while the storage/service layer is shared
+with the team-admin surface (``/api/v1/teams/models``). Rather than fork the
+logic, these routes are thin delegations onto the existing
 ``team_models_service`` scoped to the caller's team.
 
 Image routes were removed: the task runtime is now a chosen agent-compose node,

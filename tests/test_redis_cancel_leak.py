@@ -1,94 +1,115 @@
-"""coredis 6.6.1 连接池容量/等待者回收回归测试（不依赖真实 Redis）。"""
+"""Regression tests for the official redis-py async connection pool."""
 import asyncio
 
 import pytest
+from redis.asyncio import Redis
+from redis.asyncio.connection import BlockingConnectionPool
 
-from rd import RecyclingConnectionPool, RedisJdbc, _CancellationSafeQueue
+from rd import JdbcClient, RedisJdbc
 
 
-class _FakeConnection:
-    def __init__(self, *, usable: bool):
-        self.usable = usable
-        self.invalidated = False
+def _redis(max_connections=2, pool_timeout=0.1):
+    return RedisJdbc(
+        host="127.0.0.1", port=6379, max_connections=max_connections,
+        prefix_key="test", connect_timeout=1, stream_timeout=1,
+        pool_timeout=pool_timeout,
+    )
 
-    def invalidate(self):
-        self.invalidated = True
-        self.usable = False
+
+def test_uses_official_bounded_pool():
+    redis = _redis(max_connections=3)
+    try:
+        pool = redis.connection_pool
+        assert isinstance(pool, BlockingConnectionPool)
+        assert pool.max_connections == 3
+        assert pool.timeout == 0.1
+    finally:
+        asyncio.run(redis.aclose())
 
 
 @pytest.mark.asyncio
-async def test_cancelled_pool_waiter_is_removed():
-    """等待连接时被取消，Event 不得残留在 _getters 里吞掉后续唤醒。"""
-    queue = _CancellationSafeQueue(1)
-    assert queue.get_nowait() is None  # 取走初始容量槽，让后续 get 进入等待
+async def test_waiter_cancel_does_not_block_future_acquisition(monkeypatch):
+    redis = _redis(max_connections=1, pool_timeout=1)
+    pool = redis.connection_pool
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    waiter = asyncio.create_task(queue.get())
-    for _ in range(50):
-        if queue._getters:
-            break
-        await asyncio.sleep(0)
-    assert len(queue._getters) == 1
+    async def fake_connect(connection):
+        entered.set()
+        await release.wait()
 
+    monkeypatch.setattr(pool, "ensure_connection", fake_connect)
+    first = asyncio.create_task(pool.get_connection("GET"))
+    await entered.wait()
+
+    waiter = asyncio.create_task(pool.get_connection("GET"))
+    await asyncio.sleep(0)
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
 
-    assert len(queue._getters) == 0
-    queue.put_nowait(None)
-    assert queue.get_nowait() is None
-
-
-def test_unusable_connection_restores_capacity_slot():
-    """失效连接 release 后必须补回 None 槽，池容量不能永久减少。"""
-    redis = RedisJdbc(
-        host="127.0.0.1", port=6379, max_connections=2,
-        prefix_key="test", connect_timeout=1, pool_timeout=1,
-    )
-    pool = redis.connection_pool
-    assert isinstance(pool, RecyclingConnectionPool)
-    assert len(pool._available_connections) == 2
-
-    assert pool._available_connections.get_nowait() is None
-    connection = _FakeConnection(usable=False)
-    pool.statistics.connection_leased(connection)
-    pool.release(connection)
-
-    assert connection.invalidated is True
-    assert pool.statistics.in_use_connections == 0
-    assert len(pool._available_connections) == 2
+    release.set()
+    connection = await first
+    await pool.release(connection)
+    await redis.aclose()
 
 
 @pytest.mark.asyncio
-async def test_acquire_releases_connection_when_body_is_cancelled(monkeypatch):
-    """pubsub/pipeline 的 acquire 块被取消时也必须执行 release。"""
-    redis = RedisJdbc(
-        host="127.0.0.1", port=6379, max_connections=1,
-        prefix_key="test", connect_timeout=1, pool_timeout=1,
-    )
+async def test_acquire_releases_connection_on_cancel(monkeypatch):
+    redis = _redis(max_connections=1)
     pool = redis.connection_pool
-    connection = _FakeConnection(usable=True)
+    connection = object()
     released = []
 
-    async def fake_get_connection(**_kwargs):
+    async def fake_get_connection(*_args, **_kwargs):
         return connection
 
-    def fake_release(conn):
-        released.append(conn)
+    async def fake_release(value):
+        released.append(value)
 
     monkeypatch.setattr(pool, "get_connection", fake_get_connection)
     monkeypatch.setattr(pool, "release", fake_release)
 
-    entered = asyncio.Event()
-
     async def use_connection():
-        async with pool.acquire():
-            entered.set()
+        connection = await pool.get_connection("GET")
+        try:
             await asyncio.sleep(60)
+        finally:
+            await pool.release(connection)
 
     task = asyncio.create_task(use_connection())
-    await entered.wait()
+    await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-
     assert released == [connection]
+    await redis.aclose()
+
+
+def test_pool_snapshot_does_not_depend_on_coredis_internals():
+    redis = _redis(max_connections=4)
+    JdbcClient.redis = redis
+    try:
+        snapshot = JdbcClient.pool_snapshot()
+        assert snapshot["max"] == 4
+        assert snapshot["constructing"] == 0
+        assert snapshot["deficit"] == 0
+    finally:
+        JdbcClient.redis = None
+        asyncio.run(redis.aclose())
+
+
+@pytest.mark.asyncio
+async def test_eval_adapter_translates_keys_and_args(monkeypatch):
+    redis = _redis()
+    captured = {}
+
+    async def fake_eval(self, script, numkeys, *keys_and_args):
+        captured["value"] = (script, numkeys, keys_and_args)
+        return [1, "ok"]
+
+    monkeypatch.setattr(Redis, "eval", fake_eval)
+    result = await redis.eval("return 1", keys=["k1", "k2"], args=["a1"])
+    assert result == [1, "ok"]
+    assert captured["value"] == ("return 1", 2, ("k1", "k2", "a1"))
+    await redis.aclose()

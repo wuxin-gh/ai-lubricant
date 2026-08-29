@@ -18,11 +18,14 @@ import ProjectOverviewInfoTab from "./info-tab"
 import ProjectOverviewDescriptionTab from "./description-tab"
 import ProjectOverviewIssuesTab from "./issues-tab"
 import ProjectOverviewTasksTab from "./tasks-tab"
+import ProjectTunnelsTab from "./tunnels-tab"
 import { useProjectReadme } from "./use-project-readme"
 import { useTranslation } from "react-i18next"
+import { useCommonData } from "@/components/console/data-provider"
 
 export default function ProjectOverviewPage() {
   const { t } = useTranslation()
+  const { nodes } = useCommonData()
   const { projectId = "" } = useParams<{ projectId: string }>()
   const projectIdRef = useRef(projectId)
   const [searchParams] = useSearchParams()
@@ -98,6 +101,7 @@ export default function ProjectOverviewPage() {
           <TabsTrigger value="info">{t("projectOverview.tabs.info")}</TabsTrigger>
           <TabsTrigger value="issues">{t("projectOverview.tabs.issues")}</TabsTrigger>
           <TabsTrigger value="tasks">{t("projectOverview.tabs.tasks")}</TabsTrigger>
+          <TabsTrigger value="tunnels">穿透</TabsTrigger>
         </TabsList>
         <TabsContent value="info" className="mt-2 flex-1 min-h-0 flex flex-col overflow-hidden">
           <ProjectOverviewInfoTab projectId={projectId} project={project} />
@@ -110,6 +114,9 @@ export default function ProjectOverviewPage() {
         </TabsContent>
         <TabsContent value="tasks" className="mt-2 flex-1 min-h-0 flex flex-col">
           <ProjectOverviewTasksTab projectId={projectId} refreshKey={tasksRefreshKey} />
+        </TabsContent>
+        <TabsContent value="tunnels" className="mt-2 flex-1 min-h-0 flex flex-col">
+          <ProjectTunnelsTab projectId={projectId} nodes={nodes} />
         </TabsContent>
       </Tabs>
     </div>

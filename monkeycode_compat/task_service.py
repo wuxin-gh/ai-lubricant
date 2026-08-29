@@ -7,20 +7,21 @@ address/token is missing or the process is unavailable, dispatch raises
 ``NodeServerUnavailable`` and the task degrades to storage-only cleanly.
 
 Multi-user isolation: every query is scoped by ``user_id``. Privileged callers
-(admin/enterprise) may read across users via ``is_privileged``.
+(admin) may read across users via ``is_privileged``.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from loguru import logger
-from tortoise.exceptions import IntegrityError
 
 from .models_task import ProjectTask, Task, TaskEvent, TaskNodeBinding, TaskUsageStat, TaskVirtualMachine
 from .node_client import NodeServerUnavailable, get_local_node_client
+from .node_client.errors import Code, RPCError
 from .nodes_service import NodesServiceError, nodes_service
 
 # cli_name → agent-compose session provider. The dispatch session REQUIRES a
@@ -34,7 +35,51 @@ _CLI_TO_PROVIDER = {
 }
 _DEFAULT_PROVIDER = "claude"
 
-_PRIVILEGED_ROLES = {"admin", "enterprise"}
+_PRIVILEGED_ROLES = {"admin"}
+
+# Server-side git proxy: the node clones a private repo via a signed proxy URL
+# instead of ever holding the identity's real access token. Keep the token format
+# in sync with ``node_server.git_proxy._sign`` (same domain + shared
+# ``node_control_token`` HMAC key).
+_GIT_PROXY_DOMAIN = "git-proxy"
+_GIT_PROXY_PATH = "/api/v1/public/nodes/git"
+
+
+def _git_proxy_origin() -> str:
+    from . import config
+
+    return (config.settings.node_server_public_url or "").strip().rstrip("/")
+
+
+def _git_proxy_control_token() -> str:
+    """Shared HMAC secret; empty means the proxy is unusable (fail closed)."""
+    from . import config
+
+    return (config.settings.node_control_token or "").strip()
+
+
+def _git_proxy_token(task_id: str) -> str:
+    """Stateless signed token the node embeds as the clone URL's userinfo."""
+    import hashlib
+    import hmac
+
+    key = _git_proxy_control_token().encode("utf-8")
+    digest = hmac.new(key, f"{_GIT_PROXY_DOMAIN}:{task_id}".encode("utf-8"), hashlib.sha256)
+    return f"{task_id}.{digest.hexdigest()[:32]}"
+
+
+def _git_proxy_url(task_id: str) -> str:
+    """Clone URL the node uses instead of the real repo URL.
+
+    Embeds the signed token in the URL userinfo so git turns it into
+    ``Authorization: Basic`` with no further node-side credential handling.
+    """
+    origin = _git_proxy_origin()
+    token = _git_proxy_token(task_id)
+    for scheme in ("https://", "http://"):
+        if origin.startswith(scheme):
+            return f"{scheme}{token}@{origin[len(scheme):]}{_GIT_PROXY_PATH}/"
+    return f"http://{token}@{origin}{_GIT_PROXY_PATH}/"
 
 
 @dataclass
@@ -87,6 +132,61 @@ def _redact_resource_config(items: Any) -> list[dict]:
     return out
 
 
+async def _validate_models_for_key(
+    api_key_id: int | None,
+    models: list[str] | None,
+    *,
+    active_model: str | None = None,
+) -> tuple[list[str], str | None]:
+    """校验一批模型名是否可被指定 API Key 执行。
+
+    收口任务/编辑器写入边界：模型必须非内部 id、当前可供给、且落在该 Key 的
+    白/黑名单内。任一不合法直接抛 ValueError，避免任务先落库、节点启动后才
+    在网关推理阶段失败。返回过滤后的合法模型列表与激活模型（激活模型若非法
+    回退到首个合法模型，全空时为 None）。
+    """
+    from rate_limiter import ModelClientPool
+    from model_catalog import is_internal_model_id
+    # 根 config 模块，不是 monkeycode_compat.config（后者是 settings）。
+    import config as gateway_config
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in models or []:
+        name = str(raw or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+
+    if api_key_id is None:
+        # 无执行 Key 的草稿不做 Key 级过滤，但仍拒绝内部 id 与不可供给模型，
+        # 避免将来派发时才暴露问题。
+        available = ModelClientPool.available_model_ids()
+        legal = [m for m in cleaned if not is_internal_model_id(m) and m in available]
+    else:
+        from db import PostgresClient
+
+        key_row = await PostgresClient.get_api_key_by_id(int(api_key_id))
+        if not key_row or key_row.get("disabled") or not str(key_row.get("key") or "").strip():
+            raise ValueError("parent_api_key_invalid")
+        api_key = str(key_row["key"])
+        legal = [
+            m for m in cleaned
+            if not is_internal_model_id(m)
+            and m in ModelClientPool.available_model_ids()
+            and await gateway_config.Config.api_key_allows_model(api_key, m)
+        ]
+
+    if not cleaned:
+        return [], active_model or None
+    if not legal:
+        raise ValueError("model_not_available_for_key")
+    # 激活模型必须落在合法集合内，否则回退到首项。
+    resolved_active = active_model if active_model in legal else legal[0]
+    return legal, resolved_active
+
+
 def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> list[dict]:
     """Merge task base MCP config with its per-task overlay by name.
 
@@ -108,7 +208,98 @@ def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> li
 
 
 
+def _runtime_failure_reason(raw_error: str, exit_code: int) -> str:
+    """Turn a node's raw runtime failure into a cause + a next action.
+
+    The node reports engine-level strings ("agent-compose-runtime not found on
+    node", a Node.js ``ERR_MODULE_NOT_FOUND`` stack, …). Shown verbatim they
+    tell the person reading the task page nothing about what to *do*, so the
+    known shapes are mapped to a cause plus the fix. Anything unrecognized is
+    passed through (truncated) rather than swallowed — an unknown real error
+    beats a vague generic one.
+    """
+    text = (raw_error or "").strip()
+    lowered = text.lower()
+    # Runtime absent, or present but unusable (missing deps / no Node.js). All
+    # three are the same user-facing situation: the node's agent runtime is not
+    # ready, and only an operator installing/upgrading it can fix that.
+    runtime_markers = (
+        "agent-compose-runtime not found",
+        "agent runtime is not usable",
+        "node agent runtime",
+        "err_module_not_found",
+        "cannot find package",
+        "cannot find module",
+        "node.js is missing",
+    )
+    if any(marker in lowered for marker in runtime_markers):
+        return "节点上的 Agent 运行环境不可用（未安装或依赖缺失），需要管理员在节点管理页升级该节点的运行环境后重新运行任务。"
+    if not text:
+        return f"运行环境启动后立即退出（退出码 {exit_code}），未返回错误信息。请联系管理员检查该节点的运行环境。"
+    return text[:800]
+
+
+def _task_reasoning_effort(task: Task) -> str:
+    snapshot = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
+    return str(snapshot["reasoning_effort"] or "") if "reasoning_effort" in snapshot else "medium"
+
+
+# Bring-up steps in execution order, with the words the UI shows. Keyed by the
+# short form stored in ``mc_tasks.runtime_stage`` (see node_server.task_stage
+# ``stage_key``). ``index``/``total`` let the page render "2/4" without the
+# frontend hardcoding the sequence — the order lives here, next to the labels.
+_RUNTIME_STAGES: tuple[tuple[str, str], ...] = (
+    ("workspace_prepare", "准备工作目录"),
+    ("git_clone", "拉取代码"),
+    # Skills/plugins/MCP are downloaded and unpacked into the session before the
+    # runtime starts. This can take a while, and it used to be an invisible gap
+    # between "拉取代码" and "检查运行环境" — the page showed nothing while the
+    # node was busy, which reads as a hang. It is also the step where a bad
+    # skill/plugin surfaces, so it needs its own name to fail under.
+    ("resource_sync", "同步技能与插件"),
+    ("runtime_preflight", "检查运行环境"),
+    ("runtime_start", "启动运行环境"),
+    ("running", "就绪"),
+)
+_RUNTIME_STAGE_LABELS = dict(_RUNTIME_STAGES)
+_RUNTIME_STAGE_ORDER = {key: i + 1 for i, (key, _label) in enumerate(_RUNTIME_STAGES)}
+# The last entry is "ready", not a preparation step, so progress counts the ones
+# before it: a task at runtime_start is on step 4 of 4, and reaching "running"
+# means preparation is done rather than 5/5.
+_RUNTIME_STAGE_TOTAL = len(_RUNTIME_STAGES) - 1
+
+# The task is done preparing once the node reports this stage.
+RUNTIME_STAGE_READY = "running"
+
+
+def _task_runtime_stage(task: Task) -> dict | None:
+    """Project the node-reported bring-up step for the task DTO.
+
+    Returns ``None`` for a task that has never dispatched (nothing to show).
+    Reads the dedicated columns rather than ``config_snapshot`` so the value is
+    the same one queries filter on, and carries ``preparing`` so the frontend
+    does not have to re-derive "still preparing" from a stage name it would then
+    need to keep in sync with the proto.
+    """
+    key = (getattr(task, "runtime_stage", "") or "").strip()
+    if not key:
+        return None
+    ok = bool(getattr(task, "runtime_stage_ok", True))
+    return {
+        "stage": key,
+        "label": _RUNTIME_STAGE_LABELS.get(key, key),
+        "ok": ok,
+        "detail": (getattr(task, "runtime_stage_detail", "") or "") or None,
+        "index": _RUNTIME_STAGE_ORDER.get(key, 0),
+        "total": _RUNTIME_STAGE_TOTAL,
+        # Preparing = a step is in flight and none has failed. A failed step is
+        # not "preparing" (it is stuck), and the ready stage is not either.
+        "preparing": ok and key != RUNTIME_STAGE_READY,
+    }
+
+
 def _task_summary(task: Task) -> dict:
+    config_snapshot = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
     return {
         "id": str(task.id),
         "user_id": str(task.user_id),
@@ -116,6 +307,7 @@ def _task_summary(task: Task) -> dict:
         "sub_type": task.sub_type,
         "mode": task.mode,
         "mode_label": task.mode_label,
+        "reasoning_effort": _task_reasoning_effort(task),
         "title": task.title,
         "content": task.content,
         "summary": task.summary,
@@ -123,9 +315,19 @@ def _task_summary(task: Task) -> dict:
         "provider": task.provider,
         "node_id": task.node_id,
         "node_session_id": task.node_session_id,
+        "env_mode": str(config_snapshot.get("env_mode") or "") or None,
+        "env_id": str(config_snapshot.get("env_id") or "") or None,
+        "env_name": str(config_snapshot.get("env_name") or "") or None,
         "workspace_key": task.workspace_key,
         "workspace_state": task.workspace_state,
         "workspace_source_task_id": task.workspace_source_task_id,
+        "dispatch_error": str(config_snapshot.get("dispatch_error") or "") or None,
+        # Which bring-up step the node last reported (prepare workspace / clone /
+        # runtime pre-flight / start), so the page can say where a task is — or
+        # where it stopped — instead of only that it failed. Built from the
+        # dedicated columns; the config_snapshot copy is a fallback for rows
+        # written before those columns existed.
+        "runtime_stage": _task_runtime_stage(task),
         "source_editor_id": task.source_editor_id,
         "source_editor_session_id": task.source_editor_session_id,
         "models": list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else [],
@@ -139,8 +341,19 @@ def _task_summary(task: Task) -> dict:
     }
 
 
-async def _enrich_task_summary(task: Task, item: dict, binding: ProjectTask | None = None) -> dict:
-    """Attach stable ProjectTask + masked key metadata to one Task DTO."""
+async def _enrich_task_summary(
+    task: Task,
+    item: dict,
+    binding: ProjectTask | None = None,
+    *,
+    api_key_by_id: dict[int, dict] | None = None,
+) -> dict:
+    """Attach stable ProjectTask + masked key metadata to one Task DTO.
+
+    ``api_key_by_id`` is a pre-batched map (id→row) for the list path so each
+    row does not hit the DB. ``None`` falls back to a single lookup (detail path,
+    one row — no N+1 there).
+    """
     if binding is None:
         binding = await ProjectTask.filter(task_id=task.id).order_by("created_at").first()
     item.update({
@@ -153,9 +366,13 @@ async def _enrich_task_summary(task: Task, item: dict, binding: ProjectTask | No
         "task_role": binding.task_role if binding else None,
     })
     if task.api_key_id:
-        from db import PostgresClient
+        key = None
+        if api_key_by_id is not None:
+            key = api_key_by_id.get(int(task.api_key_id))
+        else:
+            from db import PostgresClient
 
-        key = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
+            key = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
         if key is not None:
             item["api_key"] = {
                 "key_id": int(key["id"]),
@@ -177,11 +394,58 @@ async def _task_detail(task: Task) -> dict:
     detail["skill_config"] = _redact_resource_config(task.skill_config)
     detail["plugin_config"] = _redact_resource_config(task.plugin_config)
     detail["mcp_overlay"] = _redact_resource_config(task.mcp_overlay_json)
+    detail["mcp_principal"] = await _task_principal_view(task)
     return detail
+
+
+async def _task_principal_view(task: Task) -> dict | None:
+    """Read-only view of the task's MCP principal.
+
+    The principal is a normal ``usage_type='task'`` mcp_user. The task surface
+    only shows its id/enabled flag and grants — never the token, not even a
+    hint. Management (enable/disable/grant edit) happens through the task
+    lifecycle, not through this DTO.
+    """
+    if not task.mcp_user_id:
+        return None
+    import mcp_plugin_store
+
+    owner = str(task.user_id)
+    principal = await mcp_plugin_store.get_owned_mcp_principal(task.mcp_user_id, owner)
+    if not principal or principal.get("usage_type") != "task":
+        # Stale binding or principal removed out-of-band: surface nothing.
+        return None
+    try:
+        params = await mcp_plugin_store.list_principal_params(task.mcp_user_id)
+    except Exception:
+        logger.exception("[monkeycode-compat] task {} principal view failed", task.id)
+        params = []
+    return {
+        "principal_id": int(task.mcp_user_id),
+        "usage_type": "task",
+        "enabled": bool(principal.get("enabled")),
+        "params": [
+            {
+                "param_key": p.get("param_key"),
+                "param_value": p.get("param_value"),
+            }
+            for p in params
+        ],
+    }
 
 
 class TaskService:
     """Task lifecycle: create/list/info/stop/cancel/delete/update."""
+
+    def __init__(self) -> None:
+        # A task may receive a first message while the user also clicks Start.
+        # Serialize dispatch per task so one storage-state row cannot create two
+        # node sessions. The conditional DB update below remains the final guard
+        # for requests handled by different API processes.
+        self._runtime_dispatch_locks: dict[str, asyncio.Lock] = {}
+
+    def _runtime_dispatch_lock(self, task_id: uuid.UUID | str) -> asyncio.Lock:
+        return self._runtime_dispatch_locks.setdefault(str(task_id), asyncio.Lock())
 
     def _is_privileged(self, role: str | None) -> bool:
         return (role or "") in _PRIVILEGED_ROLES
@@ -228,10 +492,18 @@ class TaskService:
             bindings = await ProjectTask.filter(task_id__in=[row.id for row in rows]).order_by("created_at")
             for binding in bindings:
                 binding_by_task.setdefault(binding.task_id, binding)
+        # 批量取回本页任务的 api_key 元信息，避免下面逐行 enrich 时 N+1 DB 往返。
+        api_key_by_id: dict[int, dict] = {}
+        key_ids = [int(row.api_key_id) for row in rows if row.api_key_id]
+        if key_ids:
+            from db import PostgresClient
+
+            api_key_by_id = await PostgresClient.get_api_keys_by_ids(key_ids)
         summaries = []
         for row in rows:
             item = await _enrich_task_summary(
-                row, _task_summary(row), binding_by_task.get(row.id)
+                row, _task_summary(row), binding_by_task.get(row.id),
+                api_key_by_id=api_key_by_id,
             )
             summaries.append(item)
         return TaskListResult(
@@ -264,8 +536,8 @@ class TaskService:
         bound to this Task only.
         """
         content = (req.get("content") or "").strip()
-        if not content:
-            raise ValueError("content_required")
+        # 内容可为空：有节点时建一个等待用户输入的交互式任务（派发但不推首条
+        # 消息），无节点时建一个存储态草稿。用户在详情页发第一条消息后进入对话。
 
         provider = (req.get("provider") or "").strip().lower() or _CLI_TO_PROVIDER.get(
             (req.get("cli_name") or "").strip().lower(), _DEFAULT_PROVIDER
@@ -278,6 +550,22 @@ class TaskService:
         # key. No parent key ⇒ storage/draft only; node dispatch is refused.
         if wants_dispatch and not parent_api_key_id:
             raise ValueError("parent_api_key_required")
+
+        # 写入边界校验：父 Key 存在时，models 与激活 model_id 必须落在该 Key
+        # 的可执行集合内（非内部 id、当前可供给、过白/黑名单）。草稿（无父 Key）
+        # 也拒绝内部/不可供给模型，避免派发时才在网关阶段失败。激活模型非法
+        # 时回退到首个合法模型，保证落库的 models_snapshot 头部始终合法。
+        raw_models = req.get("models")
+        models_list = [str(m) for m in raw_models if str(m).strip()] if isinstance(raw_models, list) else []
+        validated_models, validated_model = await _validate_models_for_key(
+            parent_api_key_id,
+            models_list,
+            active_model=(req.get("model_id") or (models_list[0] if models_list else None)),
+        )
+        req = dict(req)
+        req["models"] = validated_models or None
+        if validated_model is not None:
+            req["model_id"] = validated_model
 
         expected_client_id = (req.get("expected_client_id") or "").strip() or None
         bootstrap_content = (req.get("bootstrap_content") or "").strip()
@@ -325,6 +613,10 @@ class TaskService:
             config_snapshot={
                 "system_prompt": req.get("system_prompt"),
                 "resource": req.get("resource"),
+                "reasoning_effort": str(req.get("reasoning_effort") or "medium"),
+                "env_mode": (req.get("env_mode") or "").strip().lower() or None,
+                "env_id": (req.get("env_id") or "").strip() or None,
+                "env_name": (req.get("env_name") or "").strip() or None,
             },
             mcp_config=list(req.get("mcp_config") or []) if isinstance(req.get("mcp_config"), list) else [],
             skill_config=list(req.get("skill_config") or []) if isinstance(req.get("skill_config"), list) else [],
@@ -370,10 +662,24 @@ class TaskService:
                     expires_at=req.get("expires_at"),
                     provider=provider,
                     rate_limit=req.get("rate_limit"),
+                    # 可用模型同源既写 models_snapshot(下面 Task.create)又收窄子 Key
+                    # 的 model_whitelist；可用编辑器(前端单选映射)收窄 editor 白名单；
+                    # selection_strategy 覆盖选择策略。省略=继承父级。
+                    model_whitelist=validated_models or None,
+                    editor_provider_whitelist=req.get("editor_provider_whitelist"),
+                    selection_strategy=req.get("selection_strategy"),
                 )
             except ValueError as exc:
                 task.status = "error"
                 await task.save(update_fields=["status", "updated_at"])
+                reason = str(exc)
+                # 子 Key 白名单越权（动态消息）与不支持的策略码需带具体原因透出，
+                # 不能被兜底成 parent_api_key_invalid 丢掉语义。
+                if reason.startswith((
+                    "子 Key 的模型白名单不能超出父 Key 范围",
+                    "子 Key 的编辑器客户端白名单不能超出父 Key 范围",
+                )) or reason == "不支持的选择策略":
+                    raise
                 raise ValueError("parent_api_key_invalid") from exc
             task.api_key_id = api_key_copy["id"]
             task.parent_api_key_id = int(parent_api_key_id)
@@ -387,7 +693,12 @@ class TaskService:
                 task.api_key_id = None
                 task.status = "error"
                 await task.save(update_fields=["api_key_id", "status", "updated_at"])
+                await self._refresh_api_key_snapshot()
                 raise
+            # Must happen before dispatch: the node starts issuing /v1 requests
+            # as soon as the session is up, and auth resolves the key from the
+            # in-memory snapshot.
+            await self._refresh_api_key_snapshot()
 
         client = get_local_node_client()
         if not client.enabled:
@@ -409,35 +720,19 @@ class TaskService:
             return result
 
         # A node is required to dispatch. The node must be one the user's groups
-        # were granted (anti-horizontal-access), and it must be free — nodes are
-        # occupied exclusively (one task per node) by our own binding table,
-        # since agent-compose itself does not enforce occupancy.
+        # were granted (anti-horizontal-access). Beyond that we do NOT lock the
+        # node: agent-compose itself admits sessions up to the node's configured
+        # capacity (max_sessions/cpu/memory), so several tasks may share one node.
         if not node_id:
             raise ValueError("node_required")
         binding_link = await nodes_service.user_can_use_node(user_id, node_id)
         if binding_link is None:
             raise ValueError("node_forbidden")
 
-        # Internal callers that already hold their own concurrency slot (webhook
-        # review holds a ReviewNodeLease) opt out of the exclusive binding: a node
-        # can genuinely run several sessions, and unique(node_id) here would cap
-        # it at one. They pass the lease id and get the session id backfilled
-        # there instead, so stop/delete can still tear the session down.
+        # Reviews hold a ReviewNodeLease (their own per-node slot); normal tasks
+        # track their session on the Task row itself (task.node_session_id). There
+        # is no exclusive occupation row either way.
         review_lease_id = (req.get("_review_lease_id") or "").strip()
-        occupation = None
-        if not review_lease_id:
-            # Claim the node exclusively. The DB-level unique(node_id) is the real
-            # guard against the create-check race; a conflict means "already busy".
-            try:
-                occupation = await TaskNodeBinding.create(
-                    id=uuid.uuid4(),
-                    task_id=task.id,
-                    node_id=node_id,
-                    group_id=binding_link.group_id,
-                    user_id=uuid.UUID(user_id),
-                )
-            except IntegrityError as exc:
-                raise ValueError("node_occupied") from exc
 
         # Public tasks (no internal _session_llm) get a gateway LLM config built
         # from the freshly-minted task child key. The plaintext lives only in
@@ -449,43 +744,122 @@ class TaskService:
             }
 
         try:
+            await self._rewrite_repo_for_git_proxy(req, task)
             session = self._build_session(req, task)
             await self._attach_issue_workflow_mcp(task, req, session)
+            # 任务侧创建一个普通 task principal，并把任务选中的 MCP service 授权给它。
+            # mcp_users 不反向存 task 关系；task.mcp_user_id 是使用方持有的绑定。
+            await self._ensure_task_mcp_principal(task)
             resp = await client.dispatch_session(node_id, session)
-            if resp.get("accepted") is False:
+            if resp.get("accepted") is not True:
                 raise RuntimeError(resp.get("error") or "node rejected session")
-            session_id = str(resp.get("sessionId") or resp.get("session_id") or "")
-            if session_id:
-                task.node_session_id = session_id
-                await self._record_session_id(occupation, review_lease_id, session_id)
-                task.workspace_state = "ready"
-                # DispatchSession has no prompt slot; push the task content as the
-                # first turn on the interactive session's stdin.
+            session_id = str(resp.get("sessionId") or resp.get("session_id") or "").strip()
+            if not session_id:
+                raise RuntimeError("node did not return a session id")
+            task.node_session_id = session_id
+            if review_lease_id:
+                await self._record_review_session_id(review_lease_id, session_id)
+            task.workspace_state = "ready"
+            # DispatchSession has no prompt slot. Non-empty content is the
+            # first turn; empty content intentionally leaves the interactive
+            # runtime waiting for the user to type in the task detail page.
+            pushed_first_turn = False
+            if content:
                 try:
+                    await self._persist_user_input_item(task.id, content)
                     await client.send_session_input(session_id, "human_message", content)
+                    pushed_first_turn = True
                 except Exception:
                     logger.exception(
                         "[monkeycode-compat] task {} initial input push failed", task.id
                     )
-            task.status = "processing"
-            task.workspace_state = "ready"
-            await task.save(update_fields=["status", "workspace_state", "updated_at"])
-        except NodeServerUnavailable:
-            # Race: node server switched off between the check and the call.
-            # Release the occupation and keep the task storage-only.
-            if occupation is not None:
-                await TaskNodeBinding.filter(id=occupation.id).delete()
-            logger.info("[monkeycode-compat] task {} kept storage-only", task.id)
-        except Exception:
+            # ``processing`` means "the agent is working on a turn", which is what
+            # the UI renders as 运行中. A dispatched-but-idle session is NOT that:
+            # with no first turn the runtime is merely up and waiting for input, so
+            # calling it 运行中 the instant dispatch returns was simply wrong — and
+            # it hid the phase that actually takes time (clone / runtime start),
+            # which the node reports separately via runtime_stage. Stay ``pending``
+            # until a turn is really in flight; ``pending`` + a session handle is
+            # already the "ready for input" state the detail page keys on.
+            task.status = "processing" if pushed_first_turn else "pending"
+            await task.save(
+                update_fields=["node_session_id", "status", "workspace_state", "updated_at"]
+            )
+        except NodeServerUnavailable as exc:
+            # Control plane unreachable at the transport layer: retryable. Make
+            # it visible while keeping the task pending so manual start / first
+            # message / the recovery worker can dispatch once it returns.
+            logger.info("[monkeycode-compat] task {} dispatch deferred: {}", task.id, exc)
+            await self._mark_dispatch_failed(task, str(exc) or "节点控制面暂不可用")
+            await self._disable_task_mcp_principal(task)
+        except RPCError as exc:
+            # The control plane answered with a structured error. Node offline /
+            # heartbeat stale / transport-down surfaces as Code.UNAVAILABLE and
+            # is retryable (the node comes back). Anything else — node deleted,
+            # not approved, cannot run the session — is a permanent rejection.
+            retryable = exc.code == Code.UNAVAILABLE
+            logger.info(
+                "[monkeycode-compat] task {} dispatch {} (code={}): {}",
+                task.id, "deferred" if retryable else "rejected", exc.code, exc,
+            )
+            await self._disable_task_mcp_principal(task)
+            await self._mark_dispatch_failed(
+                task,
+                self._dispatch_rpc_error_message(exc),
+                terminal=not retryable,
+            )
+        except Exception as exc:
             logger.exception("[monkeycode-compat] task {} orchestration failed", task.id)
-            if occupation is not None:
-                await TaskNodeBinding.filter(id=occupation.id).delete()
-            task.status = "error"
-            await task.save(update_fields=["status", "updated_at"])
-        result = _task_detail(task)
+            await self._disable_task_mcp_principal(task)
+            await self._mark_dispatch_failed(task, str(exc) or "派发异常", terminal=True)
+        result = await _task_detail(task)
         if api_key_copy:
             result["api_key"] = self._api_key_response(api_key_copy)
+        # Backgrounded, not awaited: a slow or hanging webhook must not add
+        # latency to task creation. task.ended is fired from node_server's
+        # finalizer instead, since that is where the terminal state is decided.
+        # Goes through the unified notify domain: emit writes the in-app row and
+        # an outbox row, and the worker pushes it per subscription rule.
+        from .notify_core import emit_notification_background
+
+        emit_notification_background(
+            "task.created",
+            params={
+                "task_id": str(task.id),
+                "task": task.title or (task.content or "")[:80],
+                "status": task.status,
+                "provider": task.provider,
+            },
+            owner_type="user",
+            owner_id=str(task.user_id),
+            severity="info",
+            kind="task",
+            source="task_service",
+            message=f"任务「{task.title or (task.content or '')[:40]}」已创建",
+        )
         return result
+
+    @staticmethod
+    async def _refresh_api_key_snapshot() -> None:
+        """Reload the gateway's API Key snapshot after minting/disabling a task key.
+
+        Auth reads the in-memory snapshot, never the DB (see
+        ``Config.refresh_api_keys_cache``). A freshly minted task child key is
+        therefore invisible to ``/v1/*`` until some write path reloads it —
+        without this call the only thing that did was the 60s reconcile, so the
+        node's first request raced it and 401'd, leaving the task with no output
+        and no error. Editor child keys already refresh at their route layer; the
+        task paths are the same contract. Best-effort: a failed reload must not
+        fail task creation (the reconcile still converges), and
+        ``refresh_api_keys_cache`` itself keeps the old snapshot on DB error
+        rather than blanking it.
+        """
+        try:
+            from config import Config
+
+            await Config.refresh_api_keys_cache()
+        except Exception as exc:
+            logger.warning("[monkeycode-compat] API Key 快照刷新失败: {}", exc)
 
     @staticmethod
     def _api_key_response(key_copy: dict) -> dict:
@@ -509,40 +883,92 @@ class TaskService:
         """
         from . import config
 
-        origin = (config.settings.node_server_public_url or "").strip().rstrip("/")
-        if origin:
-            endpoint = origin + "/v1"
-        else:
-            # No public URL configured: the node resolves the gateway at request
-            # time from its own control channel; leave endpoint empty so the
-            # node falls back to its default gateway origin.
-            endpoint = ""
+        # MUST be the gateway origin (where /v1/messages lives), NOT
+        # node_server_public_url — that is the node CONTROL plane (Connect RPC on
+        # :8003), which serves no /v1 at all. Pointing the runtime there made every
+        # agent request 404: the provider CLI got ANTHROPIC_BASE_URL=<control>/v1,
+        # so no request ever reached the gateway, nothing was written to
+        # request_logs, and the task sat "运行中" forever with no output.
+        origin = (config.settings.gateway_public_url or "").strip().rstrip("/")
+        # The Anthropic SDK appends ``/v1/messages`` itself, so its base URL
+        # must be the gateway origin. Supplying ``<origin>/v1`` makes it call
+        # ``/v1/v1/messages`` and FastAPI correctly returns 405. OpenAI/Codex
+        # clients, by contrast, expect the conventional ``/v1`` base prefix.
+        endpoint = origin if task.provider == "claude" else (f"{origin}/v1" if origin else "")
         models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
         active_model = models[0] if models else str(req.get("model_id") or "")
+        effort = _task_reasoning_effort(task)
+        extra = {"REASONING_EFFORT": effort} if effort else {}
         return {
             "endpoint": endpoint,
             "apiKey": plaintext_key,
             "model": active_model,
             "protocol": "responses" if task.provider == "codex" else "chat",
+            "extra": extra,
         }
 
 
-    async def _record_session_id(
-        self, occupation: TaskNodeBinding | None, review_lease_id: str, session_id: str
-    ) -> None:
-        """Store the dispatch session id on whichever row owns the occupancy.
+    async def _record_review_session_id(self, review_lease_id: str, session_id: str) -> None:
+        """Backfill the dispatch session id onto a webhook review's lease.
 
-        Exclusive tasks keep it on their ``TaskNodeBinding``; reviews keep it on
-        their ``ReviewNodeLease`` (they hold a slot, not the whole node).
+        Normal tasks store it on ``task.node_session_id``; reviews hold a slot
+        on ``ReviewNodeLease`` instead, so the session id lives there.
         """
-        if occupation is not None:
-            occupation.session_id = session_id
-            await occupation.save(update_fields=["session_id"])
+        if not review_lease_id:
             return
-        if review_lease_id:
-            from .models_review import ReviewNodeLease
+        from .models_review import ReviewNodeLease
 
-            await ReviewNodeLease.filter(id=review_lease_id).update(session_id=session_id)
+        await ReviewNodeLease.filter(id=review_lease_id).update(session_id=session_id)
+
+    @staticmethod
+    async def _effective_git_identity_id(task_id: Any) -> uuid.UUID | None:
+        """The git identity authorizing a task's repo (task binding, else project)."""
+        from .models_project import Project
+
+        binding = await ProjectTask.filter(task_id=task_id).order_by("created_at").first()
+        if binding is None:
+            return None
+        if binding.git_identity_id:
+            return binding.git_identity_id
+        if binding.project_id:
+            project = await Project.filter(id=binding.project_id).first()
+            if project is not None and project.git_identity_id:
+                return project.git_identity_id
+        return None
+
+    async def _rewrite_repo_for_git_proxy(self, req: dict, task: Task) -> None:
+        """Rewrite a private-repo task's clone URL to the server-side git proxy.
+
+        Only applies when the task carries a git identity (directly or via its
+        project) and the control-plane public URL is configured — a public repo
+        or a missing origin keeps the existing direct-clone behavior. The real
+        username/password/token are stripped from the repo spec so the node never
+        receives a usable git credential.
+        """
+        repo = req.get("repo")
+        if not isinstance(repo, dict):
+            return
+        repo_url = (repo.get("repo_url") or "").strip()
+        if not repo_url:
+            return
+        # Only http(s) repos go through the smart-HTTP proxy. An ssh remote
+        # authenticates with keys, not a URL credential, so leave it untouched.
+        if not repo_url.startswith(("https://", "http://")):
+            return
+        if not _git_proxy_origin():
+            return
+        # No shared control token ⇒ the proxy keys its HMAC on an empty secret
+        # and refuses (503). Keep the existing direct-clone behavior instead of
+        # shipping a URL the node can't use.
+        if not _git_proxy_control_token():
+            return
+        if await self._effective_git_identity_id(task.id) is None:
+            return
+        rewritten = dict(repo)
+        rewritten["repo_url"] = _git_proxy_url(str(task.id))
+        for credential_field in ("username", "password", "token"):
+            rewritten.pop(credential_field, None)
+        req["repo"] = rewritten
 
     def _build_session(self, req: dict, task: Task) -> dict:
         """Build the agent-compose CreateSession payload ("下发参数包").
@@ -564,6 +990,34 @@ class TaskService:
             "interactive": True,
             "tags": {},
         }
+        # Execution-environment isolation tier. Stored on the task's
+        # config_snapshot at create time. The node refuses env_mode=system
+        # unless it opted in; shared requires env_id and the node resolves it to
+        # a local dir. Empty/isolated is the historic default (per-session home).
+        cfg = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
+        env_mode = str(cfg.get("env_mode") or "").strip().lower()
+        if env_mode and env_mode not in {"isolated", "shared", "system"}:
+            raise ValueError(f"unsupported env_mode {env_mode!r}")
+        if env_mode and env_mode != "isolated":
+            env_id = str(cfg.get("env_id") or "").strip()
+            if env_mode == "shared" and not env_id:
+                raise ValueError("env_mode=shared requires env_id")
+            session["envMode"] = env_mode
+            if env_id:
+                session["envId"] = env_id
+            # Shared tier only: the task activates a SUBSET of the environment's
+            # installed resources. An empty/absent list means "everything the
+            # environment has" (the node enumerates it). These names never
+            # install or remove anything — that is the environment's job — they
+            # just pick what this run turns on, so a task deactivating a skill
+            # cannot uninstall it for other tasks on the same environment.
+            if env_mode == "shared":
+                active_skills = cfg.get("active_skills")
+                active_plugins = cfg.get("active_plugins")
+                if isinstance(active_skills, list) and active_skills:
+                    session["activeSkills"] = [str(s) for s in active_skills if str(s).strip()]
+                if isinstance(active_plugins, list) and active_plugins:
+                    session["activePlugins"] = [str(s) for s in active_plugins if str(s).strip()]
         # Internal callers (webhook review, issue workflow) may attach a reviewed
         # capability bundle. Public CreateTaskReq does not expose these underscore
         # keys, so an API client cannot inject arbitrary skill/MCP endpoints.
@@ -590,9 +1044,17 @@ class TaskService:
         repo = req.get("repo") or {}
         repo_url = repo.get("repo_url")
         if repo_url:
-            git: dict[str, Any] = {"url": repo_url}
-            if repo.get("branch"):
-                git["branch"] = repo["branch"]
+            branch_mode = (repo.get("branch_mode") or "default").strip()
+            if branch_mode == "auto":
+                # 从默认分支确定性创建 task/<task_id>，与编辑器 auto 对齐。
+                git: dict[str, Any] = {
+                    "url": repo_url,
+                    "branch": "",
+                    "createBranch": True,
+                    "newBranch": f"task/{str(task.id)}",
+                }
+            else:
+                git = {"url": repo_url, "branch": repo.get("branch") or ""}
             if repo.get("commit"):
                 git["commit"] = repo["commit"]
             for credential_field in ("username", "password", "token"):
@@ -601,6 +1063,314 @@ class TaskService:
                     git[credential_field] = value
             session["git"] = git
         return session
+
+    @staticmethod
+    def _dispatch_rpc_error_message(exc: RPCError) -> str:
+        """Translate structured dispatch failures without hiding their cause."""
+        message = (exc.message or str(exc) or "").strip()
+        lower = message.lower()
+        if exc.code == Code.UNAVAILABLE:
+            if "offline" in lower:
+                return f"执行节点离线（{message}）"
+            if "heartbeat stale" in lower:
+                return f"执行节点心跳超时（{message}）"
+            if "disconnected" in lower:
+                return f"执行节点连接中断（{message}）"
+            return f"节点运行时暂不可用（{message or 'unavailable'}）"
+        if exc.code == Code.NOT_FOUND:
+            return f"执行节点或会话不存在（{message or 'not found'}）"
+        if exc.code in (Code.PERMISSION_DENIED, Code.FAILED_PRECONDITION):
+            return f"执行节点拒绝派发（{message or exc.code}）"
+        return f"任务派发失败（{message or exc.code}）"
+
+    @staticmethod
+    async def _mark_dispatch_failed(
+        task: Task, message: str, *, terminal: bool = False
+    ) -> None:
+        """Persist a dispatch failure so its reason is visible in the UI.
+
+        The failure is recorded as ``workspace_state='dispatch_failed'`` plus the
+        ``dispatch_error`` text the detail page renders. ``terminal`` selects the
+        task status: a retryable failure (node offline / control plane down)
+        stays ``pending`` so the recovery worker and the retry button can
+        re-dispatch once the node returns; a permanent rejection (node deleted /
+        not approved / cannot run the session) goes ``error``. ``workspace_state``
+        is set either way so the reason is never hidden behind a plain status.
+        """
+        snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+        snapshot["dispatch_error"] = (message or "节点控制面暂不可用")[:1000]
+        task.config_snapshot = snapshot
+        task.workspace_state = "dispatch_failed"
+        task.status = "error" if terminal else "pending"
+        await task.save(
+            update_fields=["config_snapshot", "workspace_state", "status", "updated_at"]
+        )
+
+    @staticmethod
+    async def _record_runtime_error(task: Task, reason: str) -> None:
+        """Persist why a session died so the task page can state the cause.
+
+        Reuses the ``dispatch_error`` snapshot slot the detail page already
+        renders: from the user's point of view "派发失败" and "运行环境启动失败"
+        are the same question ("why can't my task run, and what do I do?"), so
+        they share one display path instead of adding a parallel field.
+        ``workspace_state`` is left alone — the runtime *was* dispatched; it is
+        the run that failed, and overwriting it would lose that distinction.
+        """
+        reason = (reason or "").strip()
+        if not reason:
+            return
+        snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+        snapshot["dispatch_error"] = reason[:1000]
+        task.config_snapshot = snapshot
+        try:
+            await Task.filter(id=task.id).update(config_snapshot=snapshot)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[monkeycode-compat] task {} runtime error persist failed", task.id
+            )
+
+    @staticmethod
+    async def _clear_dispatch_failed(task: Task) -> dict:
+        """Return config snapshot with transient dispatch metadata removed."""
+        snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+        snapshot.pop("dispatch_error", None)
+        snapshot.pop("dispatch_retry_at", None)
+        task.config_snapshot = snapshot
+        return snapshot
+
+    @staticmethod
+    async def _clear_runtime_stage(task: Task) -> None:
+        """Reset the reported bring-up step before a fresh run begins.
+
+        Stage values describe *one* attempt. Without clearing them, a retry keeps
+        rendering the previous failure ("卡在「检查运行环境」") until the node's
+        first new stage frame lands — so the button appears to do nothing, or
+        worse, to have failed again instantly. Cleared here rather than in the
+        node path because only the gateway knows a new attempt is starting.
+        """
+        task.runtime_stage = ""
+        task.runtime_stage_detail = None
+        task.runtime_stage_ok = True
+        try:
+            await Task.filter(id=task.id).update(
+                runtime_stage="", runtime_stage_detail=None, runtime_stage_ok=True
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[monkeycode-compat] task {} runtime stage clear failed", task.id
+            )
+
+    async def _dispatch_persisted_task_runtime(self, task: Task) -> str:
+        """Dispatch a storage-state task without replaying its stored content.
+
+        Creation intentionally persists the task before talking to the node. If
+        the control plane is unavailable at that moment, the same row can be
+        started later by this helper. Session ids are task ids, and dispatch is
+        serialized per task; the conditional update also prevents an older
+        request from overwriting a session persisted by another API process.
+        """
+        lock = self._runtime_dispatch_lock(task.id)
+        async with lock:
+            current = await Task.get_or_none(id=task.id)
+            if current is None:
+                raise ValueError("task_not_found")
+            existing = (current.node_session_id or "").strip()
+            if existing:
+                # The DB handle outlives the control plane's session binding: a
+                # node restart tears the binding down, but the Task row still
+                # points at the dead handle. Trusting it makes start / first
+                # message return a phantom session that 404s on the first send.
+                # Probe the binding before short-circuiting:
+                # - NOT_FOUND: the binding row is gone (node deleted / cascade).
+                # - ok=False ack: the binding row still exists but the node
+                #   cannot place the session (node restarted and lost its
+                #   in-memory session map). The control plane answers HTTP 200
+                #   with a not-ok ack rather than raising, so the absence must be
+                #   detected from the ack body, not from an exception.
+                # Both mean the handle is stale: clear it and re-dispatch.
+                # UNAVAILABLE means the node is offline (handle still valid, 503).
+                client = get_local_node_client()
+                if not client.enabled:
+                    raise ValueError("node_server_unavailable")
+                stale_handle = False
+                try:
+                    probe_ack = await client.start_node_session_runtime(existing)
+                except NodeServerUnavailable as exc:
+                    # Control plane unreachable while probing an existing handle:
+                    # transport raises NodeServerUnavailable, not RPCError, so the
+                    # ``except RPCError`` arm below would let it escape — surfacing
+                    # as a 500 with no reason. Map to the same retryable state.
+                    raise ValueError("node_server_unavailable") from exc
+                except RPCError as exc:
+                    if exc.code == Code.UNAVAILABLE:
+                        raise ValueError("node_server_unavailable") from exc
+                    if exc.code != Code.NOT_FOUND:
+                        raise
+                    stale_handle = True
+                    logger.info(
+                        "[monkeycode-compat] task {} handle {} stale (binding gone); re-dispatching",
+                        current.id, existing,
+                    )
+                else:
+                    if isinstance(probe_ack, dict) and probe_ack.get("ok") is False:
+                        stale_handle = True
+                        logger.info(
+                            "[monkeycode-compat] task {} handle {} stale (node ack not ok: {}); re-dispatching",
+                            current.id, existing,
+                            (probe_ack.get("error") or "").strip() or "node reported failure",
+                        )
+                if stale_handle:
+                    await Task.filter(
+                        id=current.id, node_session_id=existing
+                    ).update(node_session_id=None)
+                    current.node_session_id = None
+                    task.node_session_id = None
+                else:
+                    return existing
+            # Allow re-dispatch of a task whose previous attempt failed at git
+            # clone / runtime start: that lands as status="error" +
+            # workspace_state="dispatch_failed". Excluding it here meant a failed
+            # task could never be retried through start / first-message, even
+            # though the page offers a "重新运行" button — it hit task_not_startable.
+            # ``finished`` / ``stopped`` stay excluded: those are genuinely done.
+            if current.status not in ("pending", "processing", "error"):
+                raise ValueError("task_not_startable")
+            is_retry = current.status == "error" and current.workspace_state == "dispatch_failed"
+
+            node_id = (current.node_id or "").strip()
+            if not node_id:
+                raise ValueError("node_required")
+            if await nodes_service.user_can_use_node(str(current.user_id), node_id) is None:
+                raise ValueError("node_forbidden")
+
+            client = get_local_node_client()
+            if not client.enabled:
+                raise ValueError("node_server_unavailable")
+            if not current.api_key_id:
+                raise ValueError("task_api_key_unavailable")
+
+            from db import PostgresClient
+
+            key_row = await PostgresClient.get_api_key_by_id(int(current.api_key_id))
+            if not key_row or key_row.get("disabled") or not key_row.get("key"):
+                raise ValueError("task_api_key_unavailable")
+
+            binding = await ProjectTask.filter(task_id=current.id).order_by("created_at").first()
+            model_id = ""
+            if binding and binding.model_id and binding.model_id.int:
+                model_id = str(binding.model_id)
+            req: dict[str, Any] = {
+                "provider": current.provider,
+                "cli_name": (binding.cli_name if binding else "") or current.provider,
+                "mode": current.mode or "",
+                "model_id": model_id,
+                "models": list(current.models_snapshot or []),
+                "extra": {
+                    **({"project_id": str(binding.project_id)} if binding and binding.project_id else {}),
+                    **({"issue_id": str(binding.issue_id)} if binding and binding.issue_id else {}),
+                },
+                "repo": {
+                    "repo_url": binding.repo_url if binding else "",
+                    "branch_mode": "existing" if binding and binding.branch else "default",
+                    "branch": binding.branch if binding else "",
+                },
+                "_session_skills": list(current.skill_config or []),
+                "_session_mcps": list(current.mcp_config or []),
+                "_session_plugins": list(current.plugin_config or []),
+            }
+            req["_session_llm"] = self._task_llm_config(
+                req, current, str(key_row["key"])
+            )
+
+            try:
+                await self._rewrite_repo_for_git_proxy(req, current)
+                session = self._build_session(req, current)
+                await self._attach_issue_workflow_mcp(current, req, session)
+                await self._ensure_task_mcp_principal(current)
+                response = await client.dispatch_session(node_id, session)
+                if response.get("accepted") is not True:
+                    raise RuntimeError(response.get("error") or "node rejected session")
+                session_id = str(
+                    response.get("sessionId") or response.get("session_id") or ""
+                ).strip()
+                if not session_id:
+                    raise RuntimeError("node did not return a session id")
+            except NodeServerUnavailable as exc:
+                await self._disable_task_mcp_principal(current)
+                await self._mark_dispatch_failed(current, str(exc) or "节点控制面暂不可用")
+                raise ValueError("node_server_unavailable") from exc
+            except RPCError as exc:
+                # Mirror create_task: node offline / transport-down is retryable
+                # (pending); a permanent RPC rejection terminalizes so the
+                # recovery worker doesn't loop on it forever.
+                retryable = exc.code == Code.UNAVAILABLE
+                logger.info(
+                    "[monkeycode-compat] task {} delayed dispatch {} (code={}): {}",
+                    current.id, "deferred" if retryable else "rejected", exc.code, exc,
+                )
+                await self._disable_task_mcp_principal(current)
+                await self._mark_dispatch_failed(
+                    current,
+                    self._dispatch_rpc_error_message(exc),
+                    terminal=not retryable,
+                )
+                raise ValueError("node_server_unavailable" if retryable else "runtime_dispatch_failed") from exc
+            except Exception as exc:
+                logger.exception(
+                    "[monkeycode-compat] task {} delayed dispatch failed", current.id
+                )
+                await self._disable_task_mcp_principal(current)
+                await self._mark_dispatch_failed(current, str(exc) or "派发异常", terminal=True)
+                raise ValueError("runtime_dispatch_failed") from exc
+
+            cleared = await self._clear_dispatch_failed(current)
+            updated = await Task.filter(
+                id=current.id, node_session_id__isnull=True
+            ).update(
+                node_session_id=session_id,
+                workspace_state="ready",
+                # This path pushes no first turn — it re-dispatches a stored task
+                # so the runtime comes back up and waits for input. Writing
+                # ``processing`` here claimed the agent was working when nothing
+                # had been asked of it yet; keep it ``pending`` and let the first
+                # message move it (see create_task's pushed_first_turn).
+                status="pending",
+                config_snapshot=cleared,
+                # A previous attempt may have left a failed step on the row. Reset
+                # it, or the page would keep reporting "卡在检查运行环境" for a
+                # session that is being brought up again right now; the node
+                # re-reports its stages as it goes.
+                runtime_stage="",
+                runtime_stage_detail=None,
+                runtime_stage_ok=True,
+            )
+            if not updated:
+                winner = await Task.get_or_none(id=current.id)
+                winner_session_id = ((winner.node_session_id if winner else None) or "").strip()
+                if winner_session_id:
+                    return winner_session_id
+                raise ValueError("runtime_dispatch_conflict")
+
+            task.node_session_id = session_id
+            task.workspace_state = "ready"
+            task.status = "pending"
+            task.runtime_stage = ""
+            task.runtime_stage_detail = None
+            task.runtime_stage_ok = True
+            return session_id
+
+    async def start_task_runtime(
+        self, user_id: str, task_id: str, *, role: str | None = None
+    ) -> dict:
+        """Idempotently start a pending task that has no node session yet."""
+        task = await self._owned_task_or_raise(user_id, task_id, role)
+        session_id = await self._dispatch_persisted_task_runtime(task)
+        return {
+            "started": True,
+            "task_id": str(task.id),
+            "node_session_id": session_id,
+        }
 
     async def _attach_issue_workflow_mcp(self, task: Task, req: dict, session: dict) -> None:
         """Attach the session-scoped issue workflow MCP to issue-backed tasks.
@@ -649,6 +1419,153 @@ class TaskService:
             return None
         return task
 
+    async def _ensure_task_mcp_principal(self, task: Task) -> None:
+        """Create the task-scoped MCP principal and grant it the task's MCPs.
+
+        The principal is an ordinary ``usage_type='task'`` mcp_user: same token
+        hash + grant auth path as agent/external, only invisible + lifecycle-
+        managed. ``mcp_users`` holds no reverse task pointer; the binding lives
+        on ``Task.mcp_user_id``. The token plaintext is never returned to any
+        task DTO/frontend. Best-effort: a failure here must not abort dispatch —
+        the task still runs; the principal is simply absent.
+        """
+        import mcp_plugin_store
+
+        owner = str(task.user_id)
+        service_ids = await self._task_mcp_service_ids(task)
+        existing = getattr(task, "mcp_user_id", None)
+        if existing:
+            usage = await mcp_plugin_store.get_mcp_principal_usage_type(existing)
+            if usage != "task":
+                # Stale id pointing at a non-task row: drop the binding and
+                # mint a fresh task principal below.
+                task.mcp_user_id = None
+            elif service_ids:
+                try:
+                    await mcp_plugin_store.set_services_for_mcp_user(existing, service_ids)
+                except Exception:
+                    logger.exception(
+                        "[monkeycode-compat] task {} principal service refresh failed", task.id
+                    )
+                await mcp_plugin_store.set_principal_enabled(existing, True)
+                return
+            else:
+                await mcp_plugin_store.set_principal_enabled(existing, True)
+                return
+        try:
+            principal_id = await mcp_plugin_store.create_task_mcp_principal(
+                owner, f"task-{str(task.id)[:8]}",
+                description=f"task principal for {task.id}",
+            )
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} principal create failed", task.id
+            )
+            return
+        if service_ids:
+            try:
+                await mcp_plugin_store.set_services_for_mcp_user(principal_id, service_ids)
+            except Exception:
+                logger.exception(
+                    "[monkeycode-compat] task {} principal service assign failed", task.id
+                )
+        task.mcp_user_id = principal_id
+        try:
+            await task.save(update_fields=["mcp_user_id", "updated_at"])
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} mcp_user_id persist failed", task.id
+            )
+
+    async def _task_mcp_service_ids(self, task: Task) -> list[int]:
+        """Resolve the task's MCP config into authorized service ids.
+
+        The persisted ``mcp_config`` carries server-trusted wire specs (already
+        filtered by ``resolve_reference_specs`` against the user's authorization),
+        so every entry is one the user is authorized to use. Service entries map
+        to ``mcp_services.id`` by resolving the spec ``name``. Issue-workflow
+        overlay entries are local session servers and are skipped (they are not
+        ``mcp_services`` rows).
+
+        服务级授权走 mcp_service_users（principal ↔ service）；principal 的内置工具
+        资源绑定（CDP 客户端 / 邮箱账户）走 mcp_user_params，与此无关。
+        """
+        import mcp_plugin_store
+
+        service_ids: list[int] = []
+        seen: set[int] = set()
+        mcp_config = getattr(task, "mcp_config", None) or []
+        for spec in list(mcp_config):
+            if not isinstance(spec, dict):
+                continue
+            name = str(spec.get("name") or "").strip()
+            if not name:
+                continue
+            service = await mcp_plugin_store.get_service_by_name(name)
+            if not service:
+                # issue-workflow and other per-task overlays are not catalog
+                # services; they ride the session directly, no authorization needed.
+                continue
+            service_id = int(service["id"])
+            if service_id in seen:
+                continue
+            seen.add(service_id)
+            service_ids.append(service_id)
+        return service_ids
+
+    async def _disable_task_mcp_principal(self, task: Task) -> None:
+        """Close the security loop on task pause/finish/error: disable principal.
+
+        Idempotent — safe to call repeatedly across stop/finish/error. The row
+        is retained (disabled) so the same principal can be re-enabled on
+        restart without re-minting grants.
+        """
+        import mcp_plugin_store
+
+        principal_id = getattr(task, "mcp_user_id", None)
+        if not principal_id:
+            return
+        try:
+            await mcp_plugin_store.set_principal_enabled(principal_id, False)
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} principal disable failed", task.id
+            )
+
+    async def _enable_task_mcp_principal(self, task: Task) -> None:
+        """Re-enable the task principal before the runtime resumes."""
+        import mcp_plugin_store
+
+        principal_id = getattr(task, "mcp_user_id", None)
+        if not principal_id:
+            await self._ensure_task_mcp_principal(task)
+            return
+        try:
+            usage = await mcp_plugin_store.get_mcp_principal_usage_type(principal_id)
+            if usage != "task":
+                await self._ensure_task_mcp_principal(task)
+                return
+            await mcp_plugin_store.set_principal_enabled(principal_id, True)
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} principal enable failed", task.id
+            )
+
+    async def _delete_task_mcp_principal(self, task: Task) -> None:
+        """Delete the task principal before dropping the Task row."""
+        import mcp_plugin_store
+
+        principal_id = getattr(task, "mcp_user_id", None)
+        if not principal_id:
+            return
+        try:
+            await mcp_plugin_store.delete_mcp_principal(principal_id)
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} principal delete failed", task.id
+            )
+        task.mcp_user_id = None
+
     async def update_task(
         self, user_id: str, task_id: str, fields: dict, *, role: str | None = None
     ) -> dict | None:
@@ -671,6 +1588,17 @@ class TaskService:
         if "summary" in fields:
             task.summary = fields["summary"]
             changed.append("summary")
+        if "mode" in fields:
+            task.mode = (fields["mode"] or "").strip() or None
+            changed.append("mode")
+        if "mode_label" in fields:
+            task.mode_label = (fields["mode_label"] or "").strip() or None
+            changed.append("mode_label")
+        if "reasoning_effort" in fields:
+            snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+            snapshot["reasoning_effort"] = str(fields["reasoning_effort"] or "")
+            task.config_snapshot = snapshot
+            changed.append("config_snapshot")
         resource_keys = ("mcp_config", "skill_config", "plugin_config")
         for key in resource_keys:
             if key in fields:
@@ -685,6 +1613,27 @@ class TaskService:
         if changed:
             changed.append("updated_at")
             await task.save(update_fields=changed)
+        # MCP config changed: atomically replace the task principal's authorized
+        # services so the principal stays in lock-step with the task's resolved
+        # references. This re-runs the same owner-resolved path used at create time.
+        if "mcp_config" in fields:
+            if task.mcp_user_id:
+                import mcp_plugin_store
+
+                service_ids = await self._task_mcp_service_ids(task)
+                try:
+                    await mcp_plugin_store.set_services_for_mcp_user(
+                        task.mcp_user_id, service_ids,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[monkeycode-compat] task {} principal service replace failed",
+                        task.id,
+                    )
+            else:
+                # No principal yet (task was storage-only at create): mint one
+                # now that MCP config has been set.
+                await self._ensure_task_mcp_principal(task)
         # Hot-resync only the config fields the caller actually changed, and
         # only against a live runtime. Stopped/errored tasks keep the persisted
         # config; it takes effect on the next restart.
@@ -736,29 +1685,23 @@ class TaskService:
         if task.workspace_state == "pending":
             task.workspace_state = "ready"
         await task.save(update_fields=["node_session_id", "workspace_state", "updated_at"])
-        binding = await TaskNodeBinding.get_or_none(task_id=task.id)
-        if binding is not None and binding.session_id:
-            binding.session_id = None
-            await binding.save(update_fields=["session_id"])
 
     async def _release_node(self, task_id: uuid.UUID) -> None:
-        """Free the node a task occupied (terminal-state hook).
+        """Free a task's live runtime and any review lease (terminal-state hook).
 
-        Deletes the daemon session first (best-effort) so the node stops the
-        run, then drops the occupancy row so the node is available to the next
-        task. Handles both occupancy kinds: the exclusive ``TaskNodeBinding``
-        for normal tasks and the ``ReviewNodeLease`` slot for reviews. Safe to
-        call when neither exists.
+        Deletes the daemon session best-effort so the node stops the run, then
+        drops a webhook review's ``ReviewNodeLease`` if present. Normal tasks
+        track their session on ``Task.node_session_id`` (no occupation row);
+        reviews hold a per-node slot on ``ReviewNodeLease``. Safe to call when
+        neither exists.
         """
         from .models_review import ReviewNodeLease
 
-        binding = await TaskNodeBinding.get_or_none(task_id=task_id)
+        task = await Task.get_or_none(id=task_id)
         lease = await ReviewNodeLease.get_or_none(task_id=task_id, status="active")
-        session_id = (binding.session_id if binding else None) or (
-            lease.session_id if lease else None
+        session_id = ((task.node_session_id if task else None) or "") or (
+            (lease.session_id if lease else None) or ""
         )
-        if binding is None and lease is None:
-            return
         if session_id:
             client = get_local_node_client()
             if client.enabled:
@@ -768,8 +1711,6 @@ class TaskService:
                     logger.exception(
                         "[monkeycode-compat] task {} session delete failed", task_id
                     )
-        if binding is not None:
-            await TaskNodeBinding.filter(id=binding.id).delete()
         if lease is not None:
             await ReviewNodeLease.filter(id=lease.id).delete()
 
@@ -782,6 +1723,9 @@ class TaskService:
         await self._stop_runtime(task)
         task.status = "stopped"
         await task.save(update_fields=["status", "updated_at"])
+        # Stop = temporary pause: tear down the live runtime, then disable the
+        # task principal so its MCP grants cannot be used while the task is idle.
+        await self._disable_task_mcp_principal(task)
         return True
 
     async def delete_task(self, user_id: str, task_id: str, *, role: str | None = None) -> bool:
@@ -790,8 +1734,14 @@ class TaskService:
             return False
         # Release the node before dropping task rows so its session is stopped.
         await self._release_node(task.id)
+        # Delete the task principal before the Task row so MCP grants do not
+        # outlive the task they were minted for.
+        await self._delete_task_mcp_principal(task)
         await ProjectTask.filter(task_id=task.id).delete()
         await TaskVirtualMachine.filter(task_id=task.id).delete()
+        # Legacy cleanup: older builds pinned an exclusive TaskNodeBinding per
+        # task. The occupation model is gone, but drop any leftover row so a
+        # migrated DB does not keep stale rows around.
         await TaskNodeBinding.filter(task_id=task.id).delete()
         await task.delete()
         return True
@@ -815,6 +1765,25 @@ class TaskService:
         if not node_session_id:
             raise ValueError("runtime_not_bound")
         return node_session_id
+
+    @staticmethod
+    async def _clear_stale_node_session(task: Task, session_id: str, reason: str) -> None:
+        """Drop a persisted handle the control plane no longer knows about.
+
+        ``task.node_session_id`` outlives the control plane's session binding:
+        deleting the node cascades its ``mc_ac_node_sessions`` rows away, and an
+        explicit teardown unbinds one directly. The task row keeps pointing at
+        the vanished handle, so every later drive attempt hits a ``not_found``
+        RPC. Clearing it here puts the task back in the ``runtime_not_bound``
+        state the recovery paths (start / first message / recovery worker)
+        already know how to dispatch from.
+        """
+        logger.info(
+            "[monkeycode-compat] task {} node session {} is stale ({}); clearing handle",
+            task.id, session_id, reason,
+        )
+        await Task.filter(id=task.id, node_session_id=session_id).update(node_session_id=None)
+        task.node_session_id = None
 
     async def send_task_message(
         self,
@@ -843,25 +1812,111 @@ class TaskService:
             content = f"{content}\n\n[Attachments in task workspace]\n{attachment_block}".strip()
         if not content:
             raise ValueError("content_required")
-        node_session_id = await self._live_node_session_id(task)
+        try:
+            node_session_id = await self._live_node_session_id(task)
+        except ValueError as exc:
+            if str(exc) != "runtime_not_bound":
+                raise
+            node_session_id = await self._dispatch_persisted_task_runtime(task)
         client = get_local_node_client()
         models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
         active_model = models[0] if models else ""
-        result = await client.send_session_input(
-            node_session_id,
-            "human_message",
-            content,
-            model=active_model,
-            mode=task.mode or "",
-        )
-        await task.save(update_fields=["last_active_at", "updated_at"])
+        llm = None
+        if task.api_key_id:
+            from db import PostgresClient
+
+            key_row = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
+            if key_row and key_row.get("key"):
+                llm = self._task_llm_config({}, task, str(key_row["key"]))
+        # The user's input is part of the conversation timeline, so it must land
+        # in mc_task_events the same way agent items do — otherwise a page
+        # reopened after a turn only shows the agent's replies with no question
+        # above them. Written before the turn starts so seq orders it first.
+        await self._persist_user_input_item(task.id, content)
+        try:
+            result = await client.send_session_input(
+                node_session_id,
+                "human_message",
+                content,
+                model=active_model,
+                mode=task.mode or "",
+                llm=llm,
+            )
+        except NodeServerUnavailable as exc:
+            # Control plane unreachable (node-server down / refused): the
+            # transport raises NodeServerUnavailable, NOT RPCError, so the
+            # ``except RPCError`` arm below does not catch it — without this
+            # handler the raw exception surfaced as a 500 with no reason.
+            # Retryable, same mapping as Code.UNAVAILABLE.
+            raise ValueError("node_server_unavailable") from exc
+        except RPCError as exc:
+            if exc.code == Code.UNAVAILABLE:
+                # Node offline / control plane unreachable mid-send: retryable,
+                # not a 500. Surface as a mapped unavailable state.
+                raise ValueError("node_server_unavailable") from exc
+            if exc.code != Code.NOT_FOUND:
+                raise
+            # The control plane no longer has a binding for this handle (node
+            # deleted, session unbound on the node side). The task row still
+            # points at it. Clear the stale handle and re-dispatch once so
+            # this message lands as the first turn of a fresh session instead
+            # of surfacing as a 500.
+            await self._clear_stale_node_session(task, node_session_id, "not_found on send")
+            try:
+                node_session_id = await self._dispatch_persisted_task_runtime(task)
+                result = await client.send_session_input(
+                    node_session_id,
+                    "human_message",
+                    content,
+                    model=active_model,
+                    mode=task.mode or "",
+                    llm=llm,
+                )
+            except NodeServerUnavailable as exc2:
+                raise ValueError("node_server_unavailable") from exc2
+            except RPCError as exc2:
+                if exc2.code == Code.UNAVAILABLE:
+                    raise ValueError("node_server_unavailable") from exc2
+                # A freshly re-dispatched session that still cannot be placed
+                # means the control plane / node is not actually serving right
+                # now. That is a retryable 503, not a "task has no runtime"
+                # 409 — the handle was just rebuilt and the node cannot honour it.
+                if exc2.code == Code.NOT_FOUND:
+                    raise ValueError("node_server_unavailable") from exc2
+                raise ValueError("runtime_not_bound") from exc2
+        # A human turn is now in flight — this is what ``processing`` means. The
+        # lazy-dispatch helper leaves the task ``pending`` (runtime up, idle); it
+        # is this successful send, not the dispatch, that starts a turn, so the
+        # promotion belongs here. Persist it so the list/detail badges reflect
+        # "running" without waiting for a stream event.
+        if task.status != "processing":
+            task.status = "processing"
+            await task.save(update_fields=["status", "last_active_at", "updated_at"])
+        else:
+            await task.save(update_fields=["last_active_at", "updated_at"])
         return {"accepted": result.get("accepted", True), "task_id": str(task.id)}
 
     async def cancel_task_turn(self, user_id: str, task_id: str, *, role: str | None = None) -> dict:
         task = await self._owned_task_or_raise(user_id, task_id, role)
         node_session_id = await self._live_node_session_id(task)
         client = get_local_node_client()
-        result = await client.send_session_input(node_session_id, "cancel")
+        try:
+            result = await client.send_session_input(node_session_id, "cancel")
+        except NodeServerUnavailable as exc:
+            raise ValueError("node_server_unavailable") from exc
+        except RPCError as exc:
+            if exc.code == Code.UNAVAILABLE:
+                # Node offline (control plane up, node disconnected): the service
+                # reports it as a UNAVAILABLE envelope, not a transport error.
+                # Same retryable mapping as NodeServerUnavailable.
+                raise ValueError("node_server_unavailable") from exc
+            if exc.code != Code.NOT_FOUND:
+                raise
+            # Stale handle (binding vanished node-side): there is nothing left
+            # to cancel. Clear it so the task shows its real state instead of
+            # erroring on every later drive attempt.
+            await self._clear_stale_node_session(task, node_session_id, "not_found on cancel")
+            raise ValueError("runtime_not_bound") from exc
         return {"accepted": result.get("accepted", True), "task_id": str(task.id)}
 
     async def restart_task_runtime(
@@ -875,10 +1930,32 @@ class TaskService:
         task = await self._owned_task_or_raise(user_id, task_id, role)
         node_session_id = await self._live_node_session_id(task)
         client = get_local_node_client()
-        result = await client.restart_node_session_runtime(
-            node_session_id,
-            fresh=not load_session,
-        )
+        # Re-enable the task principal before the runtime resumes so MCP grants
+        # are live again for the next turn.
+        await self._enable_task_mcp_principal(task)
+        # Drop the previous bring-up trail before the node starts a new one.
+        # Restart is the "重新运行" action offered after a failed step, so leaving
+        # the old failure in place would keep the page saying the task is stuck at
+        # a step that is now being retried — and if the fresh stage frames were
+        # lost, it would say so forever.
+        await self._clear_runtime_stage(task)
+        try:
+            result = await client.restart_node_session_runtime(
+                node_session_id,
+                fresh=not load_session,
+            )
+        except NodeServerUnavailable as exc:
+            raise ValueError("node_server_unavailable") from exc
+        except RPCError as exc:
+            if exc.code == Code.UNAVAILABLE:
+                # Node offline (control plane up, node disconnected): the service
+                # reports it as a UNAVAILABLE envelope, not a transport error.
+                # Same retryable mapping as NodeServerUnavailable.
+                raise ValueError("node_server_unavailable") from exc
+            if exc.code != Code.NOT_FOUND:
+                raise
+            await self._clear_stale_node_session(task, node_session_id, "not_found on restart")
+            raise ValueError("runtime_not_bound") from exc
         return {
             "restarted": True,
             "load_session": load_session,
@@ -901,10 +1978,15 @@ class TaskService:
         model_id = (model_id or "").strip()
         if not model_id:
             raise ValueError("model_required")
+        # 写入边界校验：用任务实际执行 Key（child key 优先，回退 parent key），
+        # 拒绝内部/不可供给/被 Key 禁止的模型，避免下条消息在网关阶段才失败。
+        validate_key = task.api_key_id or task.parent_api_key_id
         models = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
-        if model_id in models:
-            models.remove(model_id)
-        models.insert(0, model_id)
+        if model_id not in models:
+            models.insert(0, model_id)
+        models, model_id = await _validate_models_for_key(
+            validate_key, models, active_model=model_id
+        )
         task.models_snapshot = models
         await task.save(update_fields=["models_snapshot", "updated_at"])
         return {"task_id": str(task.id), "model_id": model_id, "models": models}
@@ -921,26 +2003,133 @@ class TaskService:
         task = await self._owned_task_or_raise(user_id, task_id, role)
         node_session_id = await self._live_node_session_id(task)
         client = get_local_node_client()
-        seq = await self._next_event_seq(task.id)
-        async for event in client.follow_session_events(node_session_id):
-            await self._persist_task_event(task.id, seq, event)
-            seq += 1
-            yield event
-            if event.get("kind") == "result":
-                return
+        try:
+            iterator = client.follow_session_events(node_session_id)
+            async for event in iterator:
+                await self._persist_task_event(task.id, event)
+                kind = str(event.get("kind") or "message")
+                # A node result is terminal only when it actually reports a
+                # successful zero-exit run. The old code treated *every* result
+                # as finished, so an instant startup failure
+                # (success=false/exit_code=1, e.g. no agent runtime installed)
+                # was falsely rendered as “已完成”. Keep this idempotent with
+                # node_server.task_finalize: use a DB-side non-terminal guard so
+                # an SSE follower with a stale Task instance cannot overwrite a
+                # result already finalized by the control service.
+                if kind == "result":
+                    succeeded = event.get("success") is True and int(event.get("exit_code") or 0) == 0
+                    terminal_status = "finished" if succeeded else "error"
+                    updated = await Task.filter(
+                        id=task.id, status__not_in=("finished", "error")
+                    ).update(status=terminal_status)
+                    if updated:
+                        from tortoise.connection import connections
+
+                        await connections.get("default").execute_query(
+                            "UPDATE mc_tasks SET completed_at=now() WHERE id=$1 AND completed_at IS NULL",
+                            [task.id],
+                        )
+                        task.status = terminal_status
+                        if not succeeded:
+                            # Carry the node's reason to the UI. Without this the
+                            # detail page can only say "失败" with no cause, which
+                            # is useless to the person who has to fix it.
+                            await self._record_runtime_error(
+                                task,
+                                _runtime_failure_reason(
+                                    str(event.get("error") or ""),
+                                    int(event.get("exit_code") or 0),
+                                ),
+                            )
+                        await self._disable_task_mcp_principal(task)
+                elif kind == "error" and task.status != "error":
+                    updated = await Task.filter(
+                        id=task.id, status__not_in=("finished", "error")
+                    ).update(status="error")
+                    if updated:
+                        task.status = "error"
+                        await self._disable_task_mcp_principal(task)
+                yield event
+                if kind == "result":
+                    return
+        except NodeServerUnavailable:
+            # Control plane unreachable while streaming. Surfacing it as an
+            # ``error`` event (instead of a silent close) lets the page tell
+            # the user "节点控制面暂不可用" and stop reconnecting, rather
+            # than retrying forever with no visible reason. Not persisted to
+            # ``mc_task_events`` — it is a transport condition, not a runtime
+            # event; the generator yields it straight to the SSE serializer.
+            yield {
+                "kind": "error",
+                "message": "节点控制面暂不可用，请确认节点服务已启动后重试",
+            }
+            return
+        except RPCError as exc:
+            if exc.code != Code.NOT_FOUND:
+                raise
+            # The binding vanished node-side while the task row still points
+            # at it. Clear the stale handle and stop the stream rather than
+            # surfacing a 500; the client reconnects through start/first
+            # message, which re-dispatches a fresh session.
+            await self._clear_stale_node_session(task, node_session_id, "not_found on follow events")
+            return
 
     async def _next_event_seq(self, task_id: uuid.UUID) -> int:
         """Monotonic per-task sequence; starts at 1."""
         last = await TaskEvent.filter(task_id=task_id).order_by("-seq").first()
         return (last.seq + 1) if last else 1
 
-    async def _persist_task_event(
-        self, task_id: uuid.UUID, seq: int, event: dict
-    ) -> None:
-        """Persist an emitted event for replay. Bounded: raw output deltas that
-        are just stdout text are stored (cheap, and clients render them), but we
-        cap payload size so a runaway stream cannot bloat the table."""
+    async def _persist_user_input_item(self, task_id: uuid.UUID, text: str) -> None:
+        """Append the user's turn to the conversation trail.
+
+        The runtime never echoes user input — it only reports what the agent did.
+        So the user's own message has to be recorded here, in the same
+        ``mc_task_events`` timeline and the same normalized ``item`` shape the
+        node writes agent items in. Without it a reopened task shows answers with
+        no questions above them.
+
+        Best-effort: failing to record history must not block the turn itself.
+        """
+        text = (text or "").strip()
+        if not text:
+            return
+        try:
+            seq = await self._next_event_seq(task_id)
+            await TaskEvent.create(
+                id=uuid.uuid4(),
+                task_id=task_id,
+                seq=seq,
+                kind="item",
+                event_type="user_input",
+                payload={
+                    "item": {"id": f"user:{seq}", "type": "user_input", "text": text},
+                    "agent_id": "",
+                },
+            )
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} user input persist failed", task_id
+            )
+
+    async def _persist_task_event(self, task_id: uuid.UUID, event: dict) -> None:
+        """Persist a live-stream event that node_server does not already record.
+
+        Conversation items (``structured``) are written by node_server at the
+        single upstream choke point, so they land whether or not a browser is
+        following — recording them again here would double every row. Raw
+        ``output`` is the same runtime NDJSON a second time. Both are skipped;
+        what remains are transport-level conditions worth keeping in history.
+
+        ``seq`` is allocated per write from the table's current maximum, not
+        cached and self-incremented from the value read when the stream opened.
+        node_server writes to the same table concurrently, so a cached counter
+        drifted into seq values the node had already used: duplicates broke the
+        strict ordering that ``list_task_events``' ``seq < before`` cursor relies
+        on, which is how a row could reappear on the next page or be skipped.
+        """
         kind = str(event.get("kind") or "message")
+        if kind in ("structured", "output"):
+            return
         payload = event.get("payload") if isinstance(event.get("payload"), (dict, list)) else dict(event)
         try:
             import json
@@ -954,7 +2143,7 @@ class TaskService:
             await TaskEvent.create(
                 id=uuid.uuid4(),
                 task_id=task_id,
-                seq=seq,
+                seq=await self._next_event_seq(task_id),
                 kind=kind,
                 event_type=str(event.get("event_type") or ""),
                 payload=payload,
@@ -977,6 +2166,13 @@ class TaskService:
         ``before`` is an exclusive ``seq`` upper bound; the caller pages backward
         by passing the oldest seq seen so far. Returns rows oldest-first for
         direct render, plus the next cursor.
+
+        ``id`` breaks ties in the ordering. ``seq`` is allocated as ``MAX+1`` by
+        more than one writer, so two rows can share a value; with only ``seq`` to
+        sort by, Postgres was free to return tied rows in a different order on
+        each query, and a page boundary landing inside a tie could repeat a row on
+        the next page or skip it. Sorting by ``(seq, id)`` makes the sequence
+        total, so paging over it is stable even when seq values collide.
         """
         task = await self._owned_task(user_id, task_id, role)
         if task is None:
@@ -985,7 +2181,7 @@ class TaskService:
         query = TaskEvent.filter(task_id=task.id)
         if before is not None:
             query = query.filter(seq__lt=before)
-        rows = await query.order_by("-seq").limit(limit)
+        rows = await query.order_by("-seq", "-id").limit(limit)
         rows_list = [r for r in rows]
         ordered = list(reversed(rows_list))  # oldest-first for render
         next_before = rows_list[-1].seq if len(rows_list) == limit else None
@@ -1074,6 +2270,9 @@ class TaskService:
         result = await PostgresClient.disable_task_api_key(str(task.id), str(task.user_id))
         if result is None:
             raise ValueError("task_key_not_found")
+        # Without this the disabled key keeps authenticating from the stale
+        # snapshot until the 60s reconcile — a revoke that does not revoke.
+        await self._refresh_api_key_snapshot()
         return result
 
     async def rotate_task_api_key(
@@ -1095,6 +2294,9 @@ class TaskService:
             raise ValueError("task_key_not_found")
         old_key_id = staged.get("old_key_id")
         new_key_id = staged.get("new_key_id")
+        # The replacement must be resolvable by auth before the runtime is told
+        # to use it, or the first request on the new key 401s.
+        await self._refresh_api_key_snapshot()
         # Best-effort live runtime reconfigure. If the runtime is offline the
         # Task keeps its old key; the staged replacement is rolled back.
         node_session_id = (task.node_session_id or "").strip()
@@ -1114,10 +2316,12 @@ class TaskService:
                     await PostgresClient.restore_task_api_key_id(
                         str(task.id), str(task.user_id), old_key_id
                     )
+                await self._refresh_api_key_snapshot()
                 raise ValueError("runtime_not_bound")
         # Runtime acked (or no live runtime to reconfigure): disable the old key.
         if old_key_id is not None and old_key_id != new_key_id:
             await PostgresClient.disable_api_key_by_id(old_key_id)
+            await self._refresh_api_key_snapshot()
         return {
             "task_id": str(task.id),
             "key_id": new_key_id,

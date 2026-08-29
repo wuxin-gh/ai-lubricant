@@ -23,7 +23,7 @@ from . import git_clients
 from .masking import has_secret as _has_secret, mask_secret as _mask_secret
 from .models_git import GitBot, GitIdentity
 
-_PRIVILEGED_ROLES = {"admin", "enterprise"}
+_PRIVILEGED_ROLES = {"admin"}
 
 # Repository-listing pagination bounds (parity with MonkeyCode).
 _DEFAULT_REPO_PAGE_SIZE = 20

@@ -4,7 +4,7 @@ import Icon from "@/components/common/Icon"
 import { IconAssembly, IconBrandChrome, IconBrandPython, IconBug, IconDeviceGamepad2, IconFileText, IconHelpHexagon, IconPalette, IconPuzzle, IconShieldChevron, IconTerminal2, IconTestPipe } from "@tabler/icons-react"
 import Cap from "@cap.js/widget"
 import { HoverCardContent } from "@/components/ui/hover-card"
-import { ConstsGitPlatform, ConstsHostStatus, ConstsInterfaceType, ConstsOwnerType, ConstsProjectIssueStatus, GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesConditionType, GithubComChaitinMonkeyCodeBackendPkgTaskflowVirtualMachineStatus as TaskflowVirtualMachineStatus, type DomainGitIdentity, type DomainHost, type DomainImage, type DomainModel, type DomainOwner, type DomainProjectTask, type DomainProviderModelListItem, type DomainUser, type DomainVirtualMachine, type GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesCondition } from "@/api/Api"
+import { ConstsGitPlatform, ConstsHostStatus, ConstsInterfaceType, ConstsOwnerType, ConstsProjectIssueStatus, GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesConditionType, GithubComChaitinMonkeyCodeBackendPkgTaskflowVirtualMachineStatus as TaskflowVirtualMachineStatus, type DomainGitIdentity, type DomainHost, type DomainImage, type DomainModel, type DomainOwner, type DomainProviderModelListItem, type DomainUser, type DomainVirtualMachine, type GitInChaitinNetAiMonkeycodeMonkeycodeAiEntTypesCondition } from "@/api/Api"
 import { apiRequest } from "./requestUtils"
 import { isNodeUsable, type NodeInfo } from "@/api/nodes"
 import { remark } from "remark"
@@ -719,7 +719,7 @@ export async function packAndUploadFilesAsZip(
  * @param markdown Original markdown content.
  * @returns Plain text content.
  */
-export function stripMarkdown(markdown: string | undefined): string {
+export function stripMarkdown(markdown: string | null | undefined): string {
   if (!markdown) {
     return ''
   }
@@ -728,7 +728,10 @@ export function stripMarkdown(markdown: string | undefined): string {
   return String(result).trim()
 }
 
-export function getTaskDisplayName(task?: Pick<DomainProjectTask, "title" | "summary" | "content"> | null, fallback = ""): string {
+export function getTaskDisplayName(
+  task?: { title?: string | null; summary?: string | null; content?: string | null } | null,
+  fallback = commonText("commonUtils.fallback.newTask"),
+): string {
   if (!task) {
     return fallback
   }

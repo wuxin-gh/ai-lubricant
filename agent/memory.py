@@ -1,23 +1,22 @@
-"""Memory system: L1-L4 PostgreSQL persistence for GenericAgent.
+"""Legacy PostgreSQL memory helpers for GenericAgent.
 
-L1: agent_insight_index  — quick key/value insights (with expiry support)
-L2: agent_global_facts   — JSONB global facts (with verified filter)
-L3: agent_skills         — skill tree (with upsert and stats tracking)
-L4: agent_session_archives — session archives
+L1 ``agent_insight_index`` remains the durable compact index.
+L2 ``agent_global_facts`` remains available while the Redis-backed working-fact
+migration is staged.
+L3 ``agent_skills`` is legacy learned-Skill text; managed Skills now use
+``mc_agent_skills`` + ``mc_agent_skill_bindings`` and full package directories.
+L4 ``agent_session_archives`` is legacy: ClickHouse ``agent_conversations`` and
+``agent_messages`` already retain complete conversations, tool calls/results,
+ownership, soft deletion and TTL-based retention.
 
-Fixes over original version:
-- L1: expires_at filtering in all reads
-- L2: _dumps() double-serialization guard
-- L3: learn_skill uses upsert (by name)
-- L3: update_skill_stats() for usage/success tracking
-- All: delete methods for every layer
-- All: agent_id parameter for multi-tenant isolation
-- All: search/full-text query support
+Do not add new consumers to the legacy L3/L4 tables; migration must preserve
+existing rows before their write paths are removed.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from db import PostgresClient
@@ -165,7 +164,22 @@ class MemorySystem:
             rows = await conn.fetch(sql, *params)
         return [dict(row) for row in rows]
 
-    # ==================== L2 Facts ====================
+    # ==================== L2 Facts (Redis working set) ====================
+
+    def _l2_redis(self):
+        try:
+            from rd import JdbcClient
+
+            return JdbcClient.redis
+        except Exception:
+            return None
+
+    def _l2_key(self) -> str:
+        return f"agent:l2:{self.agent_id if self.agent_id is not None else 'global'}"
+
+    @staticmethod
+    def _decode_redis_value(value: Any) -> str:
+        return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
     async def get_l2_facts(
         self,
@@ -173,13 +187,33 @@ class MemorySystem:
         verified_only: bool = False,
         limit: int = 100,
     ) -> list[dict]:
+        """Read the Redis L2 working set, falling back to legacy PG rows."""
+        redis = self._l2_redis()
+        if redis is not None:
+            try:
+                raw = await redis.hgetall(self._l2_key())
+                rows: list[dict] = []
+                for key, value in (raw or {}).items():
+                    fact_key = self._decode_redis_value(key)
+                    try:
+                        payload = json.loads(self._decode_redis_value(value))
+                    except (TypeError, ValueError):
+                        continue
+                    if source and payload.get("source") != source:
+                        continue
+                    if verified_only and not payload.get("verified"):
+                        continue
+                    rows.append({"fact_key": fact_key, **payload})
+                rows.sort(key=lambda item: float(item.get("updated_at") or 0), reverse=True)
+                return rows[:limit]
+            except Exception:
+                logger.warning("L2 Redis read failed; falling back to PostgreSQL", exc_info=True)
+
         if not PostgresClient.pool:
             return []
-
         conditions = []
         params: list[Any] = []
         param_idx = 1
-
         if self.agent_id is not None:
             conditions.append(f"agent_id=${param_idx}")
             params.append(self.agent_id)
@@ -190,17 +224,13 @@ class MemorySystem:
             param_idx += 1
         if verified_only:
             conditions.append("verified=true")
-
         where = " AND ".join(conditions) if conditions else "1=1"
         sql = (
             "SELECT id, fact_key, fact_value, source, confidence, verified, created_at, updated_at "
             "FROM agent_global_facts "
-            f"WHERE {where} "
-            "ORDER BY updated_at DESC, created_at DESC "
-            f"LIMIT ${param_idx}"
+            f"WHERE {where} ORDER BY updated_at DESC, created_at DESC LIMIT ${param_idx}"
         )
         params.append(limit)
-
         async with PostgresClient.pool.acquire() as conn:
             rows = await conn.fetch(sql, *params)
         return [dict(row) for row in rows]
@@ -213,6 +243,19 @@ class MemorySystem:
         confidence: float = 1.0,
         verified: bool = False,
     ) -> None:
+        redis = self._l2_redis()
+        if redis is not None:
+            payload = json.dumps({
+                "fact_value": fact_value,
+                "source": source,
+                "confidence": confidence,
+                "verified": verified,
+                "updated_at": time.time(),
+            }, ensure_ascii=False)
+            await redis.hset(self._l2_key(), {fact_key: payload})
+            # L2 is a working set, not the durable source. Refresh its TTL on use.
+            await redis.expire(self._l2_key(), 30 * 24 * 3600)
+            return
         if not PostgresClient.pool:
             return
         serialized = _dumps(fact_value)
@@ -238,7 +281,11 @@ class MemorySystem:
             await conn.execute(sql, *params)
 
     async def delete_l2_fact(self, fact_key: str) -> bool:
-        """Delete an L2 fact by key. Returns True if deleted."""
+        redis = self._l2_redis()
+        if redis is not None:
+            # RedisJdbc does not wrap hdel; prefix the key the same way session.py does.
+            removed = await redis.hdel(redis.get_key(self._l2_key()), [fact_key])
+            return bool(removed)
         if not PostgresClient.pool:
             return False
         if self.agent_id is not None:
@@ -252,7 +299,11 @@ class MemorySystem:
         return result.endswith("1")
 
     async def search_l2_facts(self, query: str, limit: int = 20) -> list[dict]:
-        """Search L2 facts by key pattern (ILIKE)."""
+        redis = self._l2_redis()
+        if redis is not None:
+            rows = await self.get_l2_facts(limit=1000)
+            needle = query.casefold()
+            return [row for row in rows if needle in str(row.get("fact_key") or "").casefold()][:limit]
         if not PostgresClient.pool:
             return []
         pattern = f"%{query}%"

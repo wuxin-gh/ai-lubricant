@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from monkeycode_compat.node_client import tools as node_tools
-from monkeycode_compat.node_client.approvals import approval_registry
+from monkeycode_compat.node_client.approvals import ApprovalDenied, approval_registry
 
 
 class ToolBag:
@@ -138,10 +138,10 @@ async def test_node_shell_exec_batch_deny_skips_all_commands(monkeypatch):
     prepare_task = asyncio.create_task(batch.prepare(tool_calls))
     await asyncio.sleep(0.01)
     approval_registry.resolve(emitted[0]["confirmation_id"], "deny")
-    await prepare_task
+    with pytest.raises(ApprovalDenied):
+        await prepare_task
 
-    result = await bag.tools["node_shell_exec"]({"command": "rm a"})
-    assert result["status"] == "denied"
+    # The batch is aborted before agent_loop dispatches any tool call.
     assert executed == []
 
 
@@ -212,4 +212,5 @@ async def test_node_shell_exec_auto_allow_keys_skip_approval_and_flag_audit(monk
     assert len(emitted) == 1
     assert emitted[0]["type"] == "confirmation_required"
     approval_registry.resolve(emitted[0]["confirmation_id"], "deny")
-    await prepare_task
+    with pytest.raises(ApprovalDenied):
+        await prepare_task

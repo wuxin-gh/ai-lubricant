@@ -76,6 +76,7 @@ class NodeTerminalSession:
         rows: int = 24,
         cols: int = 80,
         session_id: str = "",
+        env_id: str = "",
     ) -> None:
         """Ask the node to spawn the shell.
 
@@ -88,10 +89,19 @@ class NodeTerminalSession:
         session's own working tree and starts there, so the server never has to
         know (or send) a node-local absolute path. An unknown session on the node
         degrades to ``cwd``/home rather than failing.
+
+        ``env_id`` opens a MAINTENANCE shell inside a named shared environment:
+        the node resolves the env dir and points the shell's HOME at it. It wins
+        over ``session_id`` — a maintenance shell targets the environment, not a
+        session workspace.
         """
         frame = self._frame()
         spec = pb.NodeTerminalOpen(
-            terminal_id=self.terminal_id, shell=shell, cwd=cwd, session_id=session_id
+            terminal_id=self.terminal_id,
+            shell=shell,
+            cwd=cwd,
+            session_id=session_id,
+            env_id=env_id,
         )
         spec.terminal_size.rows = max(int(rows or 0), 0)
         spec.terminal_size.cols = max(int(cols or 0), 0)
@@ -243,11 +253,14 @@ class NodeTerminalManager:
         rows: int = 24,
         cols: int = 80,
         session_id: str = "",
+        env_id: str = "",
     ) -> NodeTerminalSession:
         """Open a terminal on ``node_id``. Raises ConnectionError if offline.
 
         ``session_id`` roots the shell in that node session's workspace (the node
         resolves the path itself); empty keeps the host-home behavior.
+        ``env_id`` overrides ``session_id`` for a maintenance shell inside a
+        shared environment: the node resolves the env dir and points HOME at it.
         """
         conn = self._registry.lookup(node_id)
         if conn is None or conn.closed:
@@ -255,7 +268,7 @@ class NodeTerminalManager:
         session = NodeTerminalSession(conn, terminal_id=terminal_id)
         try:
             session.open(
-                shell=shell, cwd=cwd, rows=rows, cols=cols, session_id=session_id
+                shell=shell, cwd=cwd, rows=rows, cols=cols, session_id=session_id, env_id=env_id
             )
         except Exception:
             session._release()
@@ -600,6 +613,7 @@ class NodeHostTerminalRegistry:
         *,
         rows: int = 24,
         cols: int = 80,
+        env_id: str = "",
     ) -> PersistentTerminal:
         key = (node_id, terminal_id)
         async with self._lock:
@@ -622,6 +636,7 @@ class NodeHostTerminalRegistry:
                 terminal_id=terminal_id,
                 rows=rows,
                 cols=cols,
+                env_id=env_id,
             )
             terminal = PersistentTerminal(
                 node_id,

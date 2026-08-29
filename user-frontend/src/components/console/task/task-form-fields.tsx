@@ -6,21 +6,32 @@
  */
 import { IconChevronDown, IconHelpCircle } from "@tabler/icons-react"
 
+import { ConstsGitPlatform, type DomainBranch } from "@/api/Api"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useState } from "react"
+import { apiRequest } from "@/utils/requestUtils"
+import { useEffect, useRef, useState } from "react"
 
-/** "?" tooltip — 把行内提示文字换成按需展开的问号。 */
+/** "?" tooltip — 把行内提示文字换成按需展开的问号。
+ *
+ * 触发器用 <span role="button"> 而非 <button>：Hint 常被放进另一个作为 <button>
+ * 渲染的触发器里（如 CollapsibleTrigger asChild > Button），嵌套 <button> 会触发
+ * React "cannot be a descendant of" 的水合报错。span 承担同样的可点击/可聚焦语义。 */
 export function Hint({ label }: { label: string }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button type="button" className="text-muted-foreground hover:text-foreground">
+        <span
+          role="button"
+          tabIndex={0}
+          className="inline-flex text-muted-foreground hover:text-foreground focus:outline-none"
+        >
           <IconHelpCircle className="size-4" />
-        </button>
+        </span>
       </TooltipTrigger>
       <TooltipContent className="max-w-xs">{label}</TooltipContent>
     </Tooltip>
@@ -39,7 +50,7 @@ export function NumberField({ label, value, onChange, hint, placeholder }: {
     <div className="grid gap-1.5">
       <Label className="text-xs">{label}</Label>
       <Input type="number" min={0} value={value} placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)} />
+        className="h-11" onChange={(event) => onChange(event.target.value)} />
       {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
     </div>
   )
@@ -87,7 +98,7 @@ export function SearchSelect({
           type="button"
           role="combobox"
           aria-expanded={open}
-          className="flex h-9 w-full items-center justify-between gap-2 rounded-md border bg-background px-3 py-2 text-left text-sm hover:bg-muted/40"
+          className="flex h-11 w-full items-center justify-between gap-2 rounded-md border bg-background px-3 py-2 text-left text-sm hover:bg-muted/40"
         >
           <span className="min-w-0 flex-1 truncate">
             {triggerLabel || <span className="text-muted-foreground">{placeholder}</span>}
@@ -128,5 +139,118 @@ export function SearchSelect({
         </Command>
       </PopoverContent>
     </Popover>
+  )
+}
+
+export type TaskBranchMode = "auto" | "default" | "existing"
+
+/**
+ * 任务分支选择器。策略下拉顺序：自动创建 / 主分支（默认）/ 已有分支；
+ * 选「已有分支」时按项目 Git 身份拉真实分支列表（v1UsersGitIdentitiesBranchesDetail），
+ * 拉取中/失败/内部仓库时退化为自由输入。无 Git 身份或内部仓库整体隐藏（返回 null）。
+ *
+ * 与 create-editor / editor-tab 的分支交互一致，是任务创建弹框与首页项目模式共用件。
+ */
+export function TaskBranchPicker({
+  mode,
+  onModeChange,
+  branch,
+  onBranchChange,
+  gitIdentityId,
+  repoFullName,
+  platform,
+  disabled,
+}: {
+  mode: TaskBranchMode
+  onModeChange: (mode: TaskBranchMode) => void
+  branch: string
+  onBranchChange: (branch: string) => void
+  gitIdentityId?: string | null
+  repoFullName?: string | null
+  platform?: string | null
+  disabled?: boolean
+}) {
+  const [branches, setBranches] = useState<string[]>([])
+  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const requestIdRef = useRef(0)
+
+  const isInternal = platform === ConstsGitPlatform.GitPlatformInternal
+  const hasGit = Boolean(gitIdentityId && repoFullName) && !isInternal
+
+  useEffect(() => {
+    if (mode !== "existing" || !hasGit) {
+      requestIdRef.current += 1
+      return
+    }
+    const requestId = ++requestIdRef.current
+    setLoading(true)
+    setFailed(false)
+    setBranches([])
+    void apiRequest(
+      "v1UsersGitIdentitiesBranchesDetail",
+      {},
+      [gitIdentityId as string, encodeURIComponent(repoFullName as string)],
+      (resp) => {
+        if (requestId !== requestIdRef.current) return
+        if (resp.code === 0 && Array.isArray(resp.data)) {
+          const list = (resp.data as DomainBranch[]).map((item) => item.name || "").filter(Boolean)
+          setBranches(list)
+          setFailed(list.length === 0)
+          if (!list.includes(branch)) {
+            onBranchChange(list.includes("main") ? "main" : list.includes("master") ? "master" : list[0] || "")
+          }
+        } else {
+          setFailed(true)
+        }
+        setLoading(false)
+      },
+      () => {
+        if (requestId !== requestIdRef.current) return
+        setFailed(true)
+        setLoading(false)
+      },
+    )
+    // branch/onBranchChange 故意不入依赖：只在打开「已有分支」或项目仓库变化时重拉。
+  }, [mode, hasGit, gitIdentityId, repoFullName])
+
+  // 项目未绑定 Git 身份（或内部仓库）时无从选分支，整块隐藏。
+  if (!hasGit) return null
+
+  return (
+    <div className="grid gap-2">
+      <Label>分支</Label>
+      <div className="flex gap-2">
+        <Select value={mode} onValueChange={(value) => onModeChange(value as TaskBranchMode)} disabled={disabled}>
+          <SelectTrigger className="w-[160px]"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="auto">自动创建</SelectItem>
+            <SelectItem value="default">主分支</SelectItem>
+            <SelectItem value="existing">已有分支</SelectItem>
+          </SelectContent>
+        </Select>
+        {mode === "existing" && (
+          loading ? (
+            <div className="flex h-9 flex-1 items-center rounded-md border px-3 text-sm text-muted-foreground">加载分支中…</div>
+          ) : branches.length > 0 ? (
+            <Select value={branch} onValueChange={onBranchChange} disabled={disabled}>
+              <SelectTrigger className="flex-1"><SelectValue placeholder="选择分支" /></SelectTrigger>
+              <SelectContent>
+                {branches.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          ) : (
+            <Input
+              className="flex-1"
+              value={branch}
+              onChange={(event) => onBranchChange(event.target.value)}
+              placeholder={failed ? "拉取分支失败，手动输入分支名" : "输入已有分支名"}
+              disabled={disabled}
+            />
+          )
+        )}
+      </div>
+      {mode === "auto" && <p className="text-[11px] text-muted-foreground">从默认分支创建 task/&lt;任务 id&gt; 新分支。</p>}
+    </div>
   )
 }

@@ -27,7 +27,7 @@ type windowsPTY struct {
 // Shell resolution: the requested shell, else powershell.exe, else cmd.exe.
 // cwd empty means the node user's home directory. Requires Windows 10 1809+
 // (ConPTY); older hosts return a clear "unsupported" error the console shows.
-func startPlatformPTY(shell, cwd string, cols, rows uint16) (ptyHandle, error) {
+func startPlatformPTY(shell, cwd string, cols, rows uint16, extraEnv []string) (ptyHandle, error) {
 	if !conpty.IsConPtyAvailable() {
 		return nil, fmt.Errorf("interactive terminal requires Windows 10 1809+ (ConPTY unavailable)")
 	}
@@ -43,7 +43,12 @@ func startPlatformPTY(shell, cwd string, cols, rows uint16) (ptyHandle, error) {
 	if workDir != "" {
 		opts = append(opts, conpty.ConPtyWorkDir(workDir))
 	}
-	opts = append(opts, conpty.ConPtyEnv(os.Environ()))
+	// extraEnv (HOME/USERPROFILE for a maintenance shell) wins over the host
+	// environ: append it after os.Environ() so the environment's home is the one
+	// the shell lands in.
+	env := os.Environ()
+	env = append(env, extraEnv...)
+	opts = append(opts, conpty.ConPtyEnv(env))
 
 	cpty, err := conpty.Start(cmdLine, opts...)
 	if err != nil {

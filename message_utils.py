@@ -175,12 +175,27 @@ def _parse_openai_tool_arguments(arguments, tool_name: str):
 _ANTHROPIC_TOOL_ID_ALLOWED = re.compile(r"^[a-zA-Z0-9_-]+$")
 _ANTHROPIC_TOOL_ID_ILLEGAL = re.compile(r"[^a-zA-Z0-9_-]")
 
+# Anthropic Messages API 要求 tool_use.name 满足 ^[a-zA-Z0-9_-]{1,64}$。
+# OpenAI chat 不校验 function.name，跨协议（Anthropic 客户端 → OpenAI 渠道 →
+# Anthropic 原生壳，或 Responses 渠道）时超长 / 含非法字符的 name 会原样穿到上游
+# 被拒（"Invalid tool use format" / "input[N].name too long"）。出站前统一归一化。
+_ANTHROPIC_TOOL_NAME_MAX = 64
+
+# 跨协议（OpenAI 上游 → Anthropic 客户端）转换时，reasoning_content 转成的 thinking
+# 块没有上游真实 opaque 签名。带 interleaved-thinking 的客户端（Claude Code）要求
+# thinking 块有非空 signature 才把它当合法块处理并保留回传——空 signature 会导致同一
+# 轮里后续 tool_use 块不被识别为可执行调用，整段降级成文字。这里用一个非空、可识别、
+# 不冒充真实签名的合成值补上；请求侧 sanitize_anthropic_request_body 会把它剔除，保证
+# 它永不触达真实 Anthropic 上游（真 Anthropic 会拒绝伪造签名）。
+PROXY_SYNTHETIC_THINKING_SIGNATURE = "cHJveHktc3ludGhldGljLXNpZ25hdHVyZQ"
+
 
 def sanitize_anthropic_tool_ids_in_body(body: dict) -> dict:
-    """对 Anthropic Messages API 请求体中的 tool_use.id / tool_result.tool_use_id 做深度清洗。
+    """对 Anthropic Messages API 请求体中的 tool_use.id / tool_result.tool_use_id / tool_use.name 做深度清洗。
 
     遍历 ``body["messages"]`` 中每条消息的 ``content`` 列表，找到 ``tool_use`` 块
-    则对其 ``id`` 字段调用 :func:`sanitize_anthropic_tool_id`；找到 ``tool_result`` 块
+    则对其 ``id`` 与 ``name`` 字段调用 :func:`sanitize_anthropic_tool_id` /
+    :func:`sanitize_anthropic_tool_name`；找到 ``tool_result`` 块
     则对其 ``tool_use_id`` 字段调用同一函数。
 
     保证：
@@ -235,6 +250,11 @@ def sanitize_anthropic_tool_ids_in_body(body: dict) -> dict:
             block_type = block.get("type")
             if block_type == "tool_use":
                 block["id"] = sanitize_anthropic_tool_id(block.get("id"))
+                # name 同口径清洗:Anthropic 原生上游对 tool_use.name 校验 ^[a-zA-Z0-9_-]{1,64}$,
+                # 超长/非法会以 "Invalid tool use format" 拒;直通场景下客户端历史里
+                # 可能带上轮上游吐出的畸形 name,这里一并归一。
+                if "name" in block:
+                    block["name"] = sanitize_anthropic_tool_name(block.get("name"))
             elif block_type == "tool_result":
                 block["tool_use_id"] = sanitize_anthropic_tool_id(block.get("tool_use_id"))
     return sanitized
@@ -314,6 +334,7 @@ def sanitize_anthropic_request_body(body: dict) -> dict:
     - tool_use.id / tool_result.tool_use_id 规范化为 Anthropic 允许的字符集。
     - 删除无效的 thinking block：Anthropic 上游要求 thinking.signature 是上游返回的
       非空 opaque 签名；空 signature 无法伪造，继续透传会导致请求体反序列化/校验失败。
+      我们跨协议转换时补的 PROXY_SYNTHETIC_THINKING_SIGNATURE 同理要剔除。
     """
     sanitized = sanitize_anthropic_tool_ids_in_body(body)
     if not isinstance(sanitized, dict):
@@ -338,7 +359,13 @@ def sanitize_anthropic_request_body(body: dict) -> dict:
         for block in content:
             if isinstance(block, dict) and block.get("type") == "thinking":
                 signature = block.get("signature")
-                if not isinstance(signature, str) or not signature.strip():
+                # 空 signature 无法被真实 Anthropic 校验通过；等于我们的合成签名的块也不能
+                # 触达真实 Anthropic（会话中途切到 anthropic 协议渠道时会经直通被拒）。两者一律剔除。
+                if (
+                    not isinstance(signature, str)
+                    or not signature.strip()
+                    or signature == PROXY_SYNTHETIC_THINKING_SIGNATURE
+                ):
                     changed = True
                     continue
             next_content.append(block)
@@ -380,6 +407,26 @@ def sanitize_anthropic_tool_id(tool_id) -> str:
     return sanitized or f"toolu_{uuid.uuid4().hex[:24]}"
 
 
+def sanitize_anthropic_tool_name(name: str) -> str:
+    """与 `sanitize_anthropic_tool_id` 同口径:非法字符→`_`、截断到 64、空→`tool`。
+    保证同一个工具在所有转换链路（Anthropic 客户端→OpenAI 渠道→Anthropic 原生壳）
+    输出的 name 一致,避免配对断裂和上游 "Invalid tool use format"。
+
+    Args:
+        name: 原始工具名（可能超长或含非法字符）
+
+    Returns:
+        合规的 tool_use.name / function.name
+    """
+    text = str(name or "").strip()
+    if not text:
+        return "tool"
+    if _ANTHROPIC_TOOL_ID_ALLOWED.match(text) and len(text) <= _ANTHROPIC_TOOL_NAME_MAX:
+        return text
+    sanitized = _ANTHROPIC_TOOL_ID_ILLEGAL.sub("_", text)
+    return sanitized[:_ANTHROPIC_TOOL_NAME_MAX] or "tool"
+
+
 def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]:
     """将 OpenAI assistant tool_calls 转换为 Anthropic tool_use blocks。"""
     blocks: list[dict] = []
@@ -390,7 +437,18 @@ def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]
         function = tool_call.get("function") or {}
         if not isinstance(function, dict):
             function = {}
-        name = function.get("name") or "tool"
+        if not function.get("name"):
+            # No function.name → the block below fabricates name="tool" and a
+            # synthetic toolu_ id with zero input, producing a plausible-but-wrong
+            # orphan tool_use that Anthropic then rejects. Surface it so a
+            # misbehaving caller (agent replay path that forgot to normalize to
+            # wire shape) is discoverable instead of silent.
+            logger.warning(
+                "openai_tool_calls_to_anthropic_blocks: tool_call has no "
+                "function.name — fabricating name='tool' + synthetic id. Caller "
+                "must send wire shape {id, type, function: {name, arguments}}."
+            )
+        name = sanitize_anthropic_tool_name(function.get("name"))
         blocks.append({
             "type": "tool_use",
             "id": sanitize_anthropic_tool_id(tool_call.get("id")),
@@ -498,8 +556,24 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
         if role == "assistant" and msg.get("tool_calls"):
             tool_calls_str = []
             for tc in msg["tool_calls"]:
-                func = tc.get("function", {})
-                name = func.get("name", "")
+                # Guard: a non-object entry (e.g. a bare string) would raise
+                # AttributeError here and escape the ValueError→400 mapping at
+                # the provider boundary as a 500. Skip it visibly instead.
+                if not isinstance(tc, dict):
+                    logger.warning(
+                        "combine_messages: non-object tool_call entry skipped "
+                        "(would raise AttributeError). Caller must send wire shape."
+                    )
+                    continue
+                func = tc.get("function")
+                if not isinstance(func, dict) or not func.get("name"):
+                    logger.warning(
+                        "combine_messages: assistant tool_call has no function.name — "
+                        "rendering an empty stub. Caller must send wire shape "
+                        "{id, type, function: {name, arguments}} plus paired role=tool."
+                    )
+                    func = func if isinstance(func, dict) else {}
+                name = sanitize_anthropic_tool_name(func.get("name"))
                 args_preview = func.get("arguments", "")
                 tool_calls_str.append(f"<tool_call name=\"{name}\">{args_preview}</tool_call>")
             tool_calls_content = "\n".join(tool_calls_str)
@@ -510,7 +584,7 @@ def combine_messages(messages: list[dict], tools_prompt: str = "") -> str:
 
         if role == "tool":
             # 仅用消息自带的 name；缺失时统一 "tool"，绝不把 tool_call_id 截断当名字
-            tool_name = msg.get("name") or "tool"
+            tool_name = sanitize_anthropic_tool_name(msg.get("name"))
             parts.append(f"<tool_result name=\"{tool_name}\">\n{content}\n</tool_result>")
             continue
 
@@ -780,9 +854,11 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                         redacted_thinking_parts.append(redacted)
                 elif block_type == "tool_use":
                     tool_use_id = sanitize_anthropic_tool_id(block.get("id"))
-                    tool_use_name = block.get("name") or "tool"
+                    tool_use_name = sanitize_anthropic_tool_name(block.get("name"))
                     if block.get("name"):
-                        tool_id_to_name[tool_use_id] = block.get("name")
+                        # 回带给后续 tool_result 的 role=tool.name;存清洗后的值,
+                        # 与 tool_calls[].function.name 同源,保证配对一致。
+                        tool_id_to_name[tool_use_id] = tool_use_name
                     tool_calls.append({
                         "id": tool_use_id,
                         "type": "function",
@@ -841,7 +917,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
             openai_tools.append({
                 "type": "function",
                 "function": {
-                    "name": tool.get("name", ""),
+                    "name": sanitize_anthropic_tool_name(tool.get("name")),
                     "description": tool.get("description", ""),
                     "parameters": tool.get("input_schema", {})
                 }
@@ -851,7 +927,7 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     tool_choice = body.get("tool_choice")
     if isinstance(tool_choice, dict):
         if tool_choice.get("type") == "tool":
-            kwargs["tool_choice"] = {"type": "function", "function": {"name": tool_choice.get("name", "")}}
+            kwargs["tool_choice"] = {"type": "function", "function": {"name": sanitize_anthropic_tool_name(tool_choice.get("name"))}}
         elif tool_choice.get("type") in ("auto", "any", "none"):
             kwargs["tool_choice"] = "required" if tool_choice.get("type") == "any" else tool_choice.get("type")
     elif tool_choice is not None:
@@ -1021,7 +1097,7 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
         content_blocks.append({
             "type": "thinking",
             "thinking": thinking_str,
-            "signature": ""
+            "signature": PROXY_SYNTHETIC_THINKING_SIGNATURE
         })
 
     if content_str:
@@ -1040,7 +1116,7 @@ def openai_to_anthropic_response(openai_resp: dict, model: str) -> dict:
         content_blocks.append({
             "type": "tool_use",
             "id": sanitize_anthropic_tool_id(tc.get("id")),
-            "name": func.get("name", ""),
+            "name": sanitize_anthropic_tool_name(func.get("name")),
             "input": input_dict
         })
 
@@ -1098,13 +1174,12 @@ def _responses_tool_to_openai(tool: dict) -> dict | None:
     if tool.get("type") != "function":
         return None
     if isinstance(tool.get("function"), dict):
-        function = tool.get("function") or {}
-        name = str(function.get("name") or "").strip()
-        if not name:
-            return None
+        # 已是 OpenAI function 形态:原样透传(保留额外字段)。name 清洗留给
+        # 出站 _build_openai_payload / sanitize_anthropic_request_body 统一处理。
         return tool
-    name = str(tool.get("name") or "").strip()
-    if not name:
+    name = sanitize_anthropic_tool_name(tool.get("name"))
+    if name == "tool" and not str(tool.get("name") or "").strip():
+        # 原始 name 为空才丢弃;清洗后落到 "tool" 兜底的仍保留(避免丢工具)。
         return None
     function = {"name": name}
     if tool.get("description") is not None:
@@ -1121,7 +1196,7 @@ def _openai_tool_to_responses(tool: dict) -> dict:
         function = tool.get("function") or {}
         if not isinstance(function, dict):
             return tool
-        result = {"type": "function", "name": function.get("name", "")}
+        result = {"type": "function", "name": sanitize_anthropic_tool_name(function.get("name"))}
         if function.get("description") is not None:
             result["description"] = function.get("description")
         if function.get("parameters") is not None:
@@ -1184,7 +1259,7 @@ def normalize_responses_input(input_items) -> list:
                 **item,
                 "type": "function_call",
                 "call_id": call_id,
-                "name": item.get("name") or "tool",
+                "name": sanitize_anthropic_tool_name(item.get("name")),
                 "arguments": item.get("arguments") or "{}",
             })
             continue
@@ -1265,7 +1340,7 @@ def responses_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
                         "id": call_id,
                         "type": "function",
                         "function": {
-                            "name": item.get("name") or "tool",
+                            "name": sanitize_anthropic_tool_name(item.get("name")),
                             "arguments": _json_dumps_compact(item.get("arguments")) or "{}",
                         },
                     }],
@@ -1368,12 +1443,18 @@ def openai_messages_to_responses_payload(model: str, messages: list[dict], strea
                 function = tool_call.get("function") or {}
                 if not isinstance(function, dict):
                     function = {}
+                if not function.get("name"):
+                    logger.warning(
+                        "openai_messages_to_responses_payload: tool_call has no "
+                        "function.name — fabricating name='tool' + synthetic call_id. "
+                        "Caller must send wire shape {id, type, function: {name, arguments}}."
+                    )
                 call_id = tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
                 pending_call_ids.append(call_id)
                 payload["input"].append({
                     "type": "function_call",
                     "call_id": call_id,
-                    "name": function.get("name") or "tool",
+                    "name": sanitize_anthropic_tool_name(function.get("name")),
                     "arguments": function.get("arguments") or "{}",
                 })
         if content or role in ("user", "assistant"):
@@ -1431,7 +1512,7 @@ def openai_to_responses_response(openai_resp: dict, model: str) -> dict:
             "type": "function_call",
             "id": tool_call.get("id") or f"fc_{call_id[5:] if str(call_id).startswith('call_') else call_id}",
             "call_id": call_id,
-            "name": function.get("name") or "tool",
+            "name": sanitize_anthropic_tool_name(function.get("name")),
             "arguments": function.get("arguments") or "{}",
             "status": "completed",
         })
@@ -1461,7 +1542,7 @@ def responses_to_openai_response(resp: dict, model: str) -> dict:
             tool_calls.append({
                 "id": item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}",
                 "type": "function",
-                "function": {"name": item.get("name") or "tool", "arguments": item.get("arguments") or "{}"},
+                "function": {"name": sanitize_anthropic_tool_name(item.get("name")), "arguments": item.get("arguments") or "{}"},
             })
         elif item_type == "reasoning":
             reasoning_parts.append(_responses_text_from_content(item.get("content") or item.get("summary")))
@@ -1612,7 +1693,7 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
             fc_item_id = raw_id
         else:
             fc_item_id = f"fc_{call_id[5:] if str(call_id).startswith('call_') else call_id}"
-        fc_name = func.get("name") or "tool"
+        fc_name = sanitize_anthropic_tool_name(func.get("name"))
         fc_args = func.get("arguments") or "{}"
         output_index = (1 if item_started else 0) + fc_index
         for ev in _response_created_events():
@@ -1651,6 +1732,46 @@ async def convert_stream_to_responses(openai_stream, model: str) -> AsyncGenerat
     yield "data: [DONE]\n\n"
 
 
+def _extract_sub_frames(delta: dict) -> list[tuple[str, str | list]]:
+    """从一帧 OpenAI delta 提取有序单类型子帧。
+
+    归一层已把任意上游协议统一成 OpenAI delta 形态（见 stream_protocol_sniff 输出约定与
+    parse_sse_data 的多字段口径），这里只做「当前帧实际有哪几类输出、按什么顺序」的提取：
+    一帧同时带 reasoning_content + content + tool_calls 时拆成多子帧，调用方据此做
+    通用的 prev/curr 类型比较与闭环，不再每分支各自写死判断。
+    提取不到返回空列表，调用方不管。
+    """
+    frames: list[tuple[str, str | list]] = []
+    thinking = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+    if thinking:
+        frames.append(("thinking", thinking))
+    content = delta.get("content")
+    if content:
+        frames.append(("text", content))
+    tool_calls = delta.get("tool_calls")
+    if tool_calls:
+        frames.append(("tool_use", tool_calls))
+    return frames
+
+
+def normalize_tool_call_arguments(tool_calls: list) -> list:
+    """把 tool_calls 里 dict 形态的 ``function.arguments`` 序列化成 JSON 字符串。
+
+    OpenAI 协议要求 ``arguments`` 是字符串；部分上游（eaichat 等）直接给 dict。
+    流式出口若原样下发 dict，客户端拿到的是协议违规的 delta（agent SDK 解析会炸）。
+    非流式聚合侧由 ``_merge_tool_calls`` 归一，流式侧用本函数，两条路径同口径，
+    渠道实现不必各自再写一份 ``_normalize_tool_calls``。
+
+    就地改写传入的 dict（与上游帧同一对象），并返回同一列表，便于链式使用。
+    """
+    for tc in tool_calls or []:
+        if not isinstance(tc, dict):
+            continue
+        func = tc.get("function")
+        if isinstance(func, dict) and isinstance(func.get("arguments"), dict):
+            func["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
+    return tool_calls
+
 
 def _merge_tool_calls(partial_tool_calls: list) -> list:
     """合并流式中的部分 tool calls"""
@@ -1667,9 +1788,17 @@ def _merge_tool_calls(partial_tool_calls: list) -> list:
         if not isinstance(func, dict):
             func = {}
         if func.get("name"):
-            merged[idx]["function"]["name"] += func["name"]
+            # name 与 id 一样只覆盖不累加：部分上游每个 arguments 分片都重复带 name，
+            # 累加会把 "Grep" 拼成 "GrepGrepGrep..."。只有 arguments 是分片增量，才用 +=。
+            merged[idx]["function"]["name"] = func["name"]
         if func.get("arguments"):
-            merged[idx]["function"]["arguments"] += func["arguments"]
+            if isinstance(func["arguments"], dict):
+                # 上游一次性给全 dict 形态 arguments（eaichat 等）：序列化成 OpenAI 协议
+                # 要求的 JSON 字符串并整体替换。dict 不是流式分片（分片按约定是字符串），
+                # 不能也不需要与已累积内容拼接；不归一会在聚合层直接 TypeError。
+                merged[idx]["function"]["arguments"] = json.dumps(func["arguments"], ensure_ascii=False)
+            else:
+                merged[idx]["function"]["arguments"] += func["arguments"]
 
     result = list(merged.values())
     for tc in result:
@@ -1677,7 +1806,7 @@ def _merge_tool_calls(partial_tool_calls: list) -> list:
         fn = tc.setdefault("function", {})
         if not isinstance(fn, dict):
             tc["function"] = fn = {}
-        fn["name"] = fn.get("name") or "tool"
+        fn["name"] = sanitize_anthropic_tool_name(fn.get("name"))
         fn["arguments"] = fn.get("arguments") or "{}"
     return result
 
@@ -1708,6 +1837,12 @@ async def convert_stream_to_anthropic(
     total_output_tokens = 0
     output_text = ""
     reasoning_text = ""
+    # 当前正在写的 content block 类型：thinking / text / None。
+    # 类型切换时（如 reasoning→content、reasoning→tool_calls、content→tool_calls）
+    # 必须先关闭当前 block 再开新块，避免出现跨类型嵌套或忘记闭环。
+    # 保留“后一个开始前关闭前一个”的流式设计，只把触发点从“仅 content 关 thinking”
+    # 补全为“任意类型切换都关上一个”，流结束仅做兜底。
+    current_block_type: str | None = None
 
     # 上游通常不在 SSE 里返回 input_tokens；用请求 messages 估算兜底，
     # 避免 Claude Code 因 message_start.usage.input_tokens=0 报上下文/计费错误。
@@ -1745,6 +1880,36 @@ async def convert_stream_to_anthropic(
             make_anthropic_sse_event("ping", {"type": "ping"}),
         ]
 
+    def _close_open_block() -> list[str]:
+        """关闭当前正在写的 content block（类型切换 / 流结束兜底时调用）。
+
+        thinking 块关闭前必须发 signature_delta（合成签名），否则带 interleaved-thinking
+        的客户端不认这个块、后续 tool_use 会被降级成文字。text 块直接 stop。
+        关闭后递增 block_index 并清状态，调用方负责把 current_block_type 置 None。
+        """
+        nonlocal block_index, thinking_block_open, text_block_open
+        events: list[str] = []
+        if thinking_block_open:
+            thinking_block_open = False
+            events.append(make_anthropic_sse_event("content_block_delta", {
+                "type": "content_block_delta",
+                "index": block_index,
+                "delta": {"type": "signature_delta", "signature": PROXY_SYNTHETIC_THINKING_SIGNATURE}
+            }))
+            events.append(make_anthropic_sse_event("content_block_stop", {
+                "type": "content_block_stop",
+                "index": block_index
+            }))
+            block_index += 1
+        elif text_block_open:
+            text_block_open = False
+            events.append(make_anthropic_sse_event("content_block_stop", {
+                "type": "content_block_stop",
+                "index": block_index
+            }))
+            block_index += 1
+        return events
+
     async for chunk_str in openai_stream:
         if isinstance(chunk_str, dict) and "_retry_path" in chunk_str:
             continue
@@ -1770,11 +1935,26 @@ async def convert_stream_to_anthropic(
                 continue
 
             choices = chunk_data.get("choices", [])
-            if not choices:
-                continue
 
+            # id 与 usage 的收集必须在 `if not choices: continue` 之前：
+            # 累计型上游常在流末尾发一帧 {"choices": [], "usage": {...真实 token...}}，
+            # 若在 skip 之后收集，这帧的真实 usage 永远收不到，message_delta 退回文本估算。
             if not message_id and chunk_data.get("id"):
                 message_id = chunk_data["id"]
+
+            usage = chunk_data.get("usage")
+            if not isinstance(usage, dict):
+                for usage_choice in choices or []:
+                    if isinstance(usage_choice, dict) and isinstance(usage_choice.get("usage"), dict):
+                        usage = usage_choice["usage"]
+                        break
+            if usage:
+                usage = normalize_usage(usage)
+                total_input_tokens = max(total_input_tokens, usage.get("prompt_tokens", 0) or 0)
+                total_output_tokens = max(total_output_tokens, usage.get("completion_tokens", 0) or 0)
+
+            if not choices:
+                continue
 
             delta = choices[0].get("delta")
             if not isinstance(delta, dict):
@@ -1786,86 +1966,62 @@ async def convert_stream_to_anthropic(
             if fr:
                 finish_reason = fr
 
-            # 收集 usage 信息（部分 OpenAI 兼容上游把 usage 放在 choices[].usage）
-            usage = chunk_data.get("usage")
-            if not isinstance(usage, dict):
-                for usage_choice in chunk_data.get("choices") or []:
-                    if isinstance(usage_choice, dict) and isinstance(usage_choice.get("usage"), dict):
-                        usage = usage_choice["usage"]
-                        break
-            if usage:
-                usage = normalize_usage(usage)
-                total_input_tokens = max(total_input_tokens, usage.get("prompt_tokens", 0) or 0)
-                total_output_tokens = max(total_output_tokens, usage.get("completion_tokens", 0) or 0)
-
-            # reasoning_content → thinking block
-            reasoning = delta.get("reasoning_content", "")
-            if reasoning:
+            # 按当前帧实际输出提取有序子帧；同帧多输出（reasoning+content+tool_calls）
+            # 拆成多子帧逐个走通用的 prev/curr 比较，不再每分支写死类型字符串判断。
+            for curr_type, value in _extract_sub_frames(delta):
                 for start_event in _message_start_events():
                     yield start_event
-                reasoning_text += reasoning
-                if not thinking_block_open:
-                    thinking_block_open = True
-                    yield make_anthropic_sse_event("content_block_start", {
-                        "type": "content_block_start",
+                if curr_type != current_block_type:
+                    for close_event in _close_open_block():
+                        yield close_event
+                    current_block_type = curr_type
+                if curr_type == "thinking":
+                    reasoning_text += value
+                    if not thinking_block_open:
+                        thinking_block_open = True
+                        yield make_anthropic_sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {"type": "thinking", "thinking": "", "signature": PROXY_SYNTHETIC_THINKING_SIGNATURE}
+                        })
+                    yield make_anthropic_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
                         "index": block_index,
-                        "content_block": {"type": "thinking", "thinking": ""}
+                        "delta": {"type": "thinking_delta", "thinking": value}
                     })
-                yield make_anthropic_sse_event("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": block_index,
-                    "delta": {"type": "thinking_delta", "thinking": reasoning}
-                })
-
-            # content → text block
-            content = delta.get("content", "")
-            if content:
-                for start_event in _message_start_events():
-                    yield start_event
-                output_text += content
-                if thinking_block_open:
-                    thinking_block_open = False
-                    yield make_anthropic_sse_event("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": block_index
-                    })
-                    block_index += 1
-
-                if not text_block_open:
-                    text_block_open = True
-                    yield make_anthropic_sse_event("content_block_start", {
-                        "type": "content_block_start",
+                elif curr_type == "text":
+                    output_text += value
+                    if not text_block_open:
+                        text_block_open = True
+                        yield make_anthropic_sse_event("content_block_start", {
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {"type": "text", "text": ""}
+                        })
+                    yield make_anthropic_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
                         "index": block_index,
-                        "content_block": {"type": "text", "text": ""}
+                        "delta": {"type": "text_delta", "text": value}
                     })
-                yield make_anthropic_sse_event("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": block_index,
-                    "delta": {"type": "text_delta", "text": content}
-                })
+                elif curr_type == "tool_use":
+                    # tool_use 仍缓冲到流尾合并发送；类型切换处已先闭合 thinking/text。
+                    buffered_tool_calls.extend(value)
 
-            # tool_calls → buffer
-            if delta.get("tool_calls"):
-                buffered_tool_calls.extend(delta["tool_calls"])
+            # finish_reason 是本轮 done 信号：本帧 delta 已处理完，若有 content block
+            # 仍开着，在这里立刻闭环，不拖到流末尾兜底。同帧带最后一片 content/tool_calls
+            # 的上游也能先发完该片再关。
+            if fr and current_block_type is not None:
+                for close_event in _close_open_block():
+                    yield close_event
+                current_block_type = None
 
     # 循环结束：无论有无内容都要保证 message_start 已发（tool-only / 空流 / 纯 usage 场景）。
     for start_event in _message_start_events():
         yield start_event
 
-    # 关闭未关闭的 block
-    if thinking_block_open:
-        yield make_anthropic_sse_event("content_block_stop", {
-            "type": "content_block_stop",
-            "index": block_index
-        })
-        block_index += 1
-
-    if text_block_open:
-        yield make_anthropic_sse_event("content_block_stop", {
-            "type": "content_block_stop",
-            "index": block_index
-        })
-        block_index += 1
+    # 关闭未关闭的 block（流尾兜底：正常路径已在类型切换处关闭，这里只兜未闭合的最后一个）
+    for close_event in _close_open_block():
+        yield close_event
 
     # 发送 tool_use blocks
     merged_tc = _merge_tool_calls(buffered_tool_calls)
@@ -1877,7 +2033,7 @@ async def convert_stream_to_anthropic(
         if not isinstance(func, dict):
             func = {}
         tc_id = sanitize_anthropic_tool_id(tc.get("id"))
-        tc_name = func.get("name") or "tool"
+        tc_name = sanitize_anthropic_tool_name(func.get("name"))
         tc_input = func.get("arguments") or "{}"
 
         yield make_anthropic_sse_event("content_block_start", {
@@ -1926,7 +2082,7 @@ async def convert_stream_to_anthropic(
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
         "usage": {
             "input_tokens": total_input_tokens,
-            "output_tokens": max(total_output_tokens, estimate_tokens_from_text(fallback_text)),
+            "output_tokens": total_output_tokens if total_output_tokens > 0 else estimate_tokens_from_text(fallback_text),
         }
     })
     yield make_anthropic_sse_event("message_stop", {"type": "message_stop"})

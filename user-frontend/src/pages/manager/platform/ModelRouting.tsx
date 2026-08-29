@@ -5,7 +5,7 @@
  */
 import { useState, useEffect, useCallback } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import { Check, ChevronsUpDown, CircleHelp, Copy, Eye, GripVertical, Pencil, RefreshCw, X } from 'lucide-react'
+import { Check, ChevronsUpDown, CircleHelp, Copy, Eye, GripVertical, Pencil, Plus, RefreshCw, Settings2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { AdminPage, SectionCard } from '@/components/manager/platform-page'
 import { ManagerPageActions, ManagerRefreshButton } from '@/components/manager/manager-header-actions'
@@ -637,7 +637,11 @@ function ModalShell({ title, error, saving, onClose, onSave, saveDisabled, saveH
   )
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
-      <DialogContent className="flex max-h-[85vh] max-w-[1000px] flex-col gap-4 sm:max-w-[1000px]">
+      <DialogContent
+        className="flex max-h-[85vh] max-w-[1000px] flex-col gap-4 sm:max-w-[1000px]"
+        // 阻止点击弹框外部（遮罩/失焦）关闭；保留 Esc 关闭与右上角 X、底部「取消」关闭。
+        onInteractOutside={(event) => event.preventDefault()}
+      >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
@@ -719,8 +723,8 @@ function RouteSchemeEditor({
                 <FieldLabel label="当前方案" hint="当前启用方案的配置。可直接修改，点弹框底部「保存当前项」即保存。多套方案的管理、切换点右侧「管理方案」。" />
                 <div className="flex items-center gap-2">
                   <ColorTag tone="green">启用中 · {scheme.name || '未命名'}</ColorTag>
-                  <Button type="button" variant="outline" size="sm" onClick={() => onSetSchemeView('manage')}>
-                    管理方案
+                  <Button type="button" variant="ghost" size="sm" onClick={() => onSetSchemeView('manage')}>
+                    <Settings2 className="size-3.5" /> 管理方案
                   </Button>
                 </div>
               </div>
@@ -824,8 +828,8 @@ function RouteSchemeEditor({
           <div className="flex items-center justify-between gap-2">
             <FieldLabel label="已有方案" hint="列出该自定义模型下的全部方案。激活方案是主路由；勾选了「作为备用方案」的方案按列表顺序组成降级链，整组不可用时从「备用 1」开始逐套兜底，全部备用耗尽再走「备用自定义模型」。未勾选备用的方案只能手动切换为当前方案。可编辑、删除或切换。切换只改暂存配置，点弹框底部「保存当前项」才真正生效。" />
             <div className="flex items-center gap-1">
-              <Button type="button" variant="outline" size="sm" onClick={() => onAddScheme()}>
-                新增方案
+              <Button type="button" variant="ghost" size="sm" onClick={() => onAddScheme()}>
+                <Plus className="size-3.5" /> 新增方案
               </Button>
               <Button type="button" variant="ghost" size="sm" onClick={() => onSetSchemeView('current')}>
                 <X className="size-3.5" /> 返回
@@ -1242,7 +1246,9 @@ export function ModelRoutingContent({ createSignal, refreshSignal, registerTopRe
     try {
       if (groupModal.mode === 'create') await createModelGroup(payload)
       else await updateModelGroup(groupModal.originalName, payload)
-      setGroupModal(null)
+      // 保存成功后不关闭弹框；create 转为 edit 态（名称此后锁定），edit 保持原名不变。
+      // 留在弹框内便于继续调整方案并多次保存。
+      setGroupModal((current) => (current ? { ...current, mode: 'edit', originalName: name } : current))
       await afterMutation('自定义模型已保存')
     } catch (err) {
       setModalError(err instanceof Error ? err.message : '保存自定义模型失败')

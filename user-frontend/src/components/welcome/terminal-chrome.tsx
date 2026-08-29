@@ -4,6 +4,8 @@ import { IconArrowRight, IconBrandDiscord, IconMenu2, IconPointFilled } from "@t
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
+import { publicUrl } from "@/utils/public-url";
+import { CommunityQrPlaceholder } from "@/components/community-qr-placeholder";
 
 const DOCS_LINK = "https://monkeycode.docs.baizhi.cloud/";
 const GITHUB_LINK = "https://github.com/chaitin/MonkeyCode/";
@@ -28,15 +30,15 @@ const legalAboutLinks = [
 ];
 
 const communityCards = [
-  { labelKey: "welcomeShell.community.wechat", src: "/wechat.png", altKey: "welcomeShell.community.wechatAlt" },
-  { labelKey: "welcomeShell.community.feishu", src: "/feishu.png", altKey: "welcomeShell.community.feishuAlt" },
-  { labelKey: "welcomeShell.community.dingtalk", src: "/dingtalk.png", altKey: "welcomeShell.community.dingtalkAlt" },
+  { labelKey: "welcomeShell.community.wechat", altKey: "welcomeShell.community.wechatAlt" },
+  { labelKey: "welcomeShell.community.feishu", altKey: "welcomeShell.community.feishuAlt" },
+  { labelKey: "welcomeShell.community.dingtalk", altKey: "welcomeShell.community.dingtalkAlt" },
 ];
 
 function LogoWordmark({ href }: { href: string }) {
   return (
     <a href={href} className="inline-flex items-center gap-3">
-      <img src="/ai-lubricant.svg" alt="Ai Lubricant" className="size-10" />
+      <img src={publicUrl("/ai-lubricant.svg")} alt="Ai Lubricant" className="size-10" />
       <span className="text-[17px] font-semibold tracking-[-0.02em] text-white">
         Ai <span className="text-[var(--a-accent)]">Lubricant</span>
       </span>
@@ -288,7 +290,7 @@ export function TerminalFooter() {
               <div className="grid gap-4 sm:grid-cols-3">
                 {communityCards.map((item) => (
                   <div key={item.labelKey} className="text-center">
-                    <img src={item.src} alt={t(item.altKey)} className="mx-auto aspect-square w-full rounded-sm object-cover" />
+                    <CommunityQrPlaceholder label={t(item.altKey)} className="mx-auto aspect-square w-full" />
                     <div className="mt-2 text-[11px] tracking-[0.04em] text-[var(--a-fg-dim)]">{t(item.labelKey)}</div>
                   </div>
                 ))}

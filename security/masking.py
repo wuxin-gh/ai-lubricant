@@ -21,9 +21,13 @@ from security.types import MaskingRule, MaskResult
 logger = logging.getLogger("security.masking")
 
 
-# 与 Authorization 不同，这些敏感 header 仍整体遮蔽 —— 保留更多字符会增加
-# 泄露面（cookie 常含多条凭据），而渠道排查只需识别用的是哪把 key。
-_SENSITIVE_HEADER_PARTS = ("authorization", "cookie", "token", "api-key", "apikey", "secret", "credential")
+# 凭据类 header：与 Authorization 同样保留首尾几位，排查时才能认出用的是哪把 key。
+_CREDENTIAL_HEADER_PARTS = ("token", "api-key", "apikey", "secret", "credential", "password")
+
+# 整体遮蔽的 header：cookie 常含多条凭据串在一起，保留片段收益低、泄露面大。
+_OPAQUE_HEADER_PARTS = ("cookie",)
+
+_SENSITIVE_HEADER_PARTS = ("authorization",) + _OPAQUE_HEADER_PARTS + _CREDENTIAL_HEADER_PARTS
 
 
 def mask_secret_value(value: Any) -> str:
@@ -54,13 +58,21 @@ def mask_authorization_header(value: Any) -> str:
     return mask_secret_value(text)
 
 
+def is_sensitive_header(key: Any) -> bool:
+    """该 header 名是否属于需要脱敏的凭据/敏感头。"""
+    lower_key = str(key).lower()
+    return any(part in lower_key for part in _SENSITIVE_HEADER_PARTS)
+
+
 def sanitize_header_value(key: Any, value: Any) -> str:
-    """按 header 名脱敏：Authorization 部分遮蔽用于排查，其余敏感头整体 ***。"""
+    """按 header 名脱敏：凭据头保留首尾用于排查，cookie 等整体 ***。"""
     lower_key = str(key).lower()
     if "authorization" in lower_key:
         return mask_authorization_header(value)
-    if any(part in lower_key for part in _SENSITIVE_HEADER_PARTS):
+    if any(part in lower_key for part in _OPAQUE_HEADER_PARTS):
         return "***"
+    if any(part in lower_key for part in _CREDENTIAL_HEADER_PARTS):
+        return mask_secret_value(value)
     return str(value)
 
 

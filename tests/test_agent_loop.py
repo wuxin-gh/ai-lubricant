@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,8 +13,14 @@ if _proj not in sys.path:
 from agent.agent_loop import BaseHandler, StepOutcome, agent_runner_loop
 
 
-def _response(content="", tool_calls=None, usage=None, finish_reason=None):
-    return SimpleNamespace(content=content, tool_calls=tool_calls or [], usage=usage, finish_reason=finish_reason)
+def _response(content="", tool_calls=None, usage=None, finish_reason=None, reasoning=""):
+    return SimpleNamespace(
+        content=content,
+        tool_calls=tool_calls or [],
+        usage=usage,
+        finish_reason=finish_reason,
+        reasoning=reasoning,
+    )
 
 
 def _stream_client(*responses):
@@ -116,9 +123,13 @@ async def test_agent_loop_single_tool_then_done():
     tool_msg = second_messages[-2]
     user_msg = second_messages[-1]
     assert assistant_msg["role"] == "assistant"
-    assert assistant_msg["tool_calls"][0]["id"] == "call_1"
+    # The id is minted by the agent, not taken from the upstream ("call_1" here),
+    # so history stays protocol-neutral across per-turn channel routing. What has
+    # to hold is that the role=tool reply carries the id of the call it answers.
+    minted_id = assistant_msg["tool_calls"][0]["id"]
+    assert re.fullmatch(r"call_agent_[0-9a-f]{8}_\d+_0", minted_id)
     assert tool_msg["role"] == "tool"
-    assert tool_msg["tool_call_id"] == "call_1"
+    assert tool_msg["tool_call_id"] == minted_id
     assert tool_msg["name"] == "lookup"
     assert '"answer": 42' in tool_msg["content"]
     assert user_msg["role"] == "user"
@@ -187,7 +198,11 @@ async def test_agent_loop_generates_and_correlates_missing_tool_call_ids():
     assistant_msg = second_messages[-4]
     tool_messages = second_messages[-3:-1]
     call_ids = [call["id"] for call in assistant_msg["tool_calls"]]
-    assert call_ids == ["call_agent_1_0", "call_agent_1_1"]
+    # Ids are minted by the agent and scoped to the run, so the run tag is not
+    # predictable — what must hold is that they are ours, distinct per call, and
+    # that each role=tool reply carries the id of the call it answers.
+    assert all(re.fullmatch(r"call_agent_[0-9a-f]{8}_1_\d+", cid) for cid in call_ids)
+    assert len(set(call_ids)) == len(call_ids)
     assert [msg["tool_call_id"] for msg in tool_messages] == call_ids
     assert [msg["name"] for msg in tool_messages] == ["first", "second"]
     assert all(msg["role"] == "tool" for msg in tool_messages)
@@ -267,8 +282,12 @@ async def test_agent_loop_yields_turn_markers():
 
 
 @pytest.mark.asyncio
-async def test_agent_loop_done_event_carries_accumulated_usage():
-    """流式：done 事件应返回累计 token 用量，而非正文。"""
+async def test_agent_loop_done_event_carries_last_turn_usage():
+    """流式：done 事件只带最后一轮的 usage，不跨轮累加。
+
+    prompt_tokens 是本轮重发的整个上下文大小（存量），不是增量流量；累加它会让
+    徽章在 N 轮后显示约 N 倍真实占用，所以 done 只回最后一轮的快照。
+    """
     client = _stream_client(
         _response("first", [_tool_call("lookup", '{"q":"x"}')], usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
         _response("final answer", usage={"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}),
@@ -293,9 +312,9 @@ async def test_agent_loop_done_event_carries_accumulated_usage():
     done_events = [e for e in events if e.get("type") == "done"]
     assert len(done_events) == 1
     usage = done_events[0].get("usage") or {}
-    assert usage.get("prompt_tokens") == 30  # 10 + 20
-    assert usage.get("completion_tokens") == 13  # 5 + 8
-    assert usage.get("total_tokens") == 43  # 15 + 28
+    assert usage.get("prompt_tokens") == 20  # 最后一轮，不是 10+20
+    assert usage.get("completion_tokens") == 8  # 最后一轮，不是 5+8
+    assert usage.get("total_tokens") == 28  # 最后一轮，不是 15+28
     # done 不再回传正文
     assert "data" not in done_events[0]
 
@@ -331,6 +350,44 @@ async def test_agent_loop_content_event_streams_deltas():
 
     content_events = [e for e in events if e.get("type") == "content"]
     assert "".join(e["text"] for e in content_events) == "Hello world"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_streams_reasoning_separately_from_content():
+    """思考增量逐段发 reasoning 事件，且不混进 content / assistant content。"""
+    chunks = [
+        _response(reasoning="思考开头"),
+        _response(reasoning="思考尾"),
+        _response(content="最终回答"),
+    ]
+
+    class _Client:
+        async def stream_chat(self, messages, tools=None):
+            for c in chunks:
+                yield c
+
+    events: list[dict] = []
+
+    async def on_event(ev: dict):
+        events.append(ev)
+
+    outputs = await _collect_loop(
+        _Client(),
+        "system",
+        "hi",
+        ScriptedHandler([]),
+        tools_schema=[],
+        verbose=False,
+        on_event=on_event,
+    )
+    reasoning = "".join(e["text"] for e in events if e.get("type") == "reasoning")
+    content = "".join(e["text"] for e in events if e.get("type") == "content")
+    assert reasoning == "思考开头思考尾"
+    assert content == "最终回答"
+    # 思考不回灌：assistant 正文里不应出现思考文字
+    assert "思考" not in "".join(
+        str(m.get("content") or "") for m in outputs if isinstance(m, dict)
+    )
 
 
 @pytest.mark.asyncio

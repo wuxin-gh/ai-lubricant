@@ -9,6 +9,7 @@ import {
 } from "@tabler/icons-react";
 import { useTranslation } from "react-i18next";
 import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
+import { publicUrl } from "@/utils/public-url";
 
 const proofs = [
   {
@@ -100,7 +101,7 @@ const GitBot = () => {
               <div className="space-y-4 px-4 py-4 sm:px-6">
                 <div className="flex gap-3">
                   <Avatar className="mt-1 hidden size-9 shrink-0 border border-[#d0d7de] sm:flex">
-                    <AvatarImage src="/head.jpg" />
+                    <AvatarImage src={publicUrl("/head.jpg")} />
                     <AvatarFallback>FY</AvatarFallback>
                   </Avatar>
                   <div className="flex-1 overflow-hidden border border-[#d0d7de]">
@@ -124,7 +125,7 @@ const GitBot = () => {
 
                 <div className="flex gap-3">
                   <Avatar className="mt-1 hidden size-9 shrink-0 border border-[#d0d7de] sm:flex">
-                    <AvatarImage src="/logo-light.png" />
+                    <AvatarImage src={publicUrl("/logo-light.png")} />
                     <AvatarFallback>MC</AvatarFallback>
                   </Avatar>
                   <div className="flex-1 overflow-hidden border-2 border-slate-900 bg-amber-50">

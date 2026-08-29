@@ -1,5 +1,5 @@
 import { Link, useLocation, useNavigate } from "react-router-dom"
-import { useState, useEffect } from "react"
+import { useState } from "react"
 
 import {
   SidebarGroup,
@@ -26,7 +26,7 @@ import CanonicalCreateTaskDialog from "../task/canonical-create-task-dialog"
 import { IconChevronDown, IconChevronRight, IconDots, IconFolder, IconFolderOpen, IconFolderPlus, IconLoader, IconPlus, IconPointFilled } from "@tabler/icons-react"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
-import AddProjectDialog from "../project/add-project"
+import ManageProjectsDialog from "../project/manage-projects-dialog"
 import { TaskActionsDropdown } from "../task/task-actions-dropdown"
 import { type DomainProjectTask } from "@/api/Api"
 import { getTaskDisplayName } from "@/utils/common"
@@ -188,24 +188,14 @@ export default function NavProject() {
     )
   }
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      reloadProjects()
-      reloadUnlinkedTasks()
-      reloadHistoricalTasks()
-    }, 30000)
-    return () => clearInterval(timer)
-  }, [reloadProjects, reloadUnlinkedTasks, reloadHistoricalTasks])
-
   const isUnlinkedActive = location.pathname === "/console/tasks"
   const isCollapsed = !isMobile && state === "collapsed"
 
   return (
     <SidebarGroup className="mt-4 p-0">
-      <AddProjectDialog
+      <ManageProjectsDialog
         open={addDialogOpen}
         onOpenChange={setAddDialogOpen}
-        onSuccess={reloadProjects}
       />
       <CanonicalCreateTaskDialog
         open={!!createTaskProjectId}
@@ -392,7 +382,7 @@ export default function NavProject() {
             <SidebarMenuItem>
               <SidebarMenuButton onClick={() => setAddDialogOpen(true)} className="[&>svg]:size-3.5">
                 <IconFolderPlus />
-                <span>{t("navProject.actions.addProject")}</span>
+                <span>{t("navProject.actions.manageProjects", "管理项目")}</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>

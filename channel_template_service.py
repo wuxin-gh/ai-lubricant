@@ -30,6 +30,8 @@ _TEMPLATE_CHANNEL_FIELDS = {
     "account_priority",
     "account_weight",
     "auto_update_models",
+    "model_id_rewrite_rules",
+    "website_url",
 }
 
 
@@ -58,6 +60,9 @@ def apply_channel_template(existing: dict[str, Any], manifest: dict[str, Any]) -
     for key in _TEMPLATE_CHANNEL_FIELDS:
         if key in channel:
             merged[key] = copy.deepcopy(channel[key])
+    # icon 是 manifest 顶层元数据；应用模板时同步到 provider 基础配置。
+    if "icon" in manifest:
+        merged["icon"] = copy.deepcopy(manifest.get("icon") or "")
 
     # 来源字段属于基础配置元数据，展示/聚合时可读；不影响渠道运行配置。
     merged["channel_template_id"] = str(manifest["id"])

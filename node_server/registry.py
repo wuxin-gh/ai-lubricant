@@ -21,6 +21,20 @@ from typing import Callable, Optional
 
 from . import agentcompose_v2_pb2 as pb
 
+# How many bytes of a session's most recent stderr the connection retains so a
+# terminal failure can be explained after the fact.
+#
+# Why this exists: session output used to be fanned out ONLY to a live
+# FollowNodeSession subscriber. With no browser attached, the provider's own
+# stderr — the single most useful artifact when a session dies (e.g. a Node.js
+# ERR_MODULE_NOT_FOUND stack naming the missing package) — was dropped on the
+# floor, leaving nothing but "exit_code=1" to debug from. Keeping a small tail
+# per session means the reason is available at result time regardless of who is
+# watching. Bounded and dropped as soon as the session ends, so a chatty session
+# cannot grow memory: worst case is this many bytes per live session. 16 KiB
+# comfortably holds a Node.js stack trace, which is the common failure shape.
+STDERR_TAIL_BYTES = 16 * 1024
+
 # Bounds how many pending server→node frames a connection can hold before sends
 # start failing. Session commands are small and infrequent, so a modest buffer
 # absorbs bursts without letting a stuck node grow memory unboundedly.
@@ -88,11 +102,16 @@ class Connection:
         self._last_heartbeat_at: Optional[datetime] = None
         self._active_session_ids: list[str] = []
         self._active_terminal_ids: list[str] = []
+        self._active_tool_runs: list[dict] = []
         self._last_error_code = ""
         self._last_error_message = ""
 
         # session_id -> OutputSink
         self._sinks: dict[str, OutputSink] = {}
+        # session_id -> most recent stderr bytes (bounded, see STDERR_TAIL_BYTES).
+        # Independent of _sinks: retained whether or not anyone is following, so
+        # a session that dies with no subscriber still has a debuggable reason.
+        self._stderr_tails: dict[str, bytearray] = {}
         # server_frame_id -> Future[NodeCommandAck]
         self._acks: dict[str, asyncio.Future] = {}
         # request_id -> Future[NodeHostExecResult]
@@ -115,6 +134,11 @@ class Connection:
         # asks for the node's open host terminals; the node's reply is correlated
         # by request_id and delivered here.
         self._terminal_lists: dict[str, asyncio.Future] = {}
+        # run_id -> asyncio.Queue[NodeToolRunEvent|None]. Long-running external
+        # tool runs (tunnel manager: frpc/cloudflared/npc) stream stdout/stderr
+        # chunks + a final exited event, correlated by run_id. A None sentinel
+        # is enqueued on close() to wake a blocked consumer.
+        self._tool_runs: dict[str, asyncio.Queue] = {}
 
     # ── downstream channel ────────────────────────────────────────────────
     async def downstream_get(self) -> Optional["pb.NodeDownstreamFrame"]:
@@ -152,6 +176,20 @@ class Connection:
     def active_terminal_ids(self) -> list[str]:
         return list(self._active_terminal_ids)
 
+    def note_active_tool_runs(self, runs) -> None:
+        self._active_tool_runs = [
+            {
+                "run_id": str(run.run_id or ""),
+                "revision": int(run.revision or 0),
+                "pid": int(run.pid or 0),
+            }
+            for run in (runs or [])
+            if str(run.run_id or "")
+        ]
+
+    def active_tool_runs(self) -> list[dict]:
+        return [dict(item) for item in self._active_tool_runs]
+
     def note_error(self, code: str, message: str) -> None:
         self._last_error_code = code
         self._last_error_message = message
@@ -172,9 +210,44 @@ class Connection:
     def deliver_output(self, out: Optional["pb.NodeSessionOutput"]) -> None:
         if out is None:
             return
+        # Retain a bounded stderr tail regardless of subscribers. The fan-out
+        # below is best-effort by design (no follower → dropped), but the
+        # *reason* a session failed must survive: a runtime that dies on start
+        # prints its stack to stderr and exits before any UI attaches, which is
+        # precisely the case that used to leave "exit code 1" with no cause.
+        if out.stream == pb.StdioStream.STDIO_STREAM_STDERR and out.data:
+            self.note_stderr(out.session_id, out.data)
         sink = self._sinks.get(out.session_id)
         if sink is not None and sink.on_output is not None:
             sink.on_output(out)
+
+    def note_stderr(self, session_id: str, data: bytes) -> None:
+        """Append to a session's stderr tail, keeping only the last N bytes.
+
+        The tail (not the head) is kept: a crash message is the last thing
+        written before exit, and an unbounded buffer would let a chatty session
+        grow memory for the lifetime of the connection.
+        """
+        if not session_id or not data:
+            return
+        tail = self._stderr_tails.get(session_id)
+        if tail is None:
+            tail = bytearray()
+            self._stderr_tails[session_id] = tail
+        tail.extend(data)
+        if len(tail) > STDERR_TAIL_BYTES:
+            del tail[: len(tail) - STDERR_TAIL_BYTES]
+
+    def stderr_tail(self, session_id: str) -> str:
+        """Decoded stderr tail for a session; empty when nothing was captured."""
+        tail = self._stderr_tails.get(session_id)
+        if not tail:
+            return ""
+        return bytes(tail).decode("utf-8", "replace")
+
+    def forget_stderr(self, session_id: str) -> None:
+        """Drop a finished session's retained stderr (called after finalize)."""
+        self._stderr_tails.pop(session_id, None)
 
     def deliver_result(self, res: Optional["pb.NodeSessionResult"]) -> None:
         if res is None:
@@ -312,6 +385,34 @@ class Connection:
         if fut is not None and not fut.done():
             fut.set_result(result)
 
+    # ── long-running external tool runs (tunnel manager) ──────────────────
+    def open_tool_run(self, run_id: str) -> asyncio.Queue:
+        """Register a queue for one tool run's upstream events.
+
+        Mirrors :meth:`open_terminal`: the dispatcher opens the queue before
+        sending ``tool_run_request`` so no stdout chunk can be missed.
+        """
+        ch: asyncio.Queue = asyncio.Queue(maxsize=TERMINAL_OUTPUT_BUFFER)
+        self._tool_runs[run_id] = ch
+        return ch
+
+    def close_tool_run(self, run_id: str) -> None:
+        self._tool_runs.pop(run_id, None)
+
+    def deliver_tool_run_event(self, event: Optional["pb.NodeToolRunEvent"]) -> None:
+        """Hand one tool-run event to its consumer. A None sentinel ends it."""
+        if event is None:
+            return
+        ch = self._tool_runs.get(event.run_id)
+        if ch is None:
+            return
+        try:
+            ch.put_nowait(event)
+        except asyncio.QueueFull:
+            # Drop rather than stall the node's upstream loop; a busy daemon's
+            # bursty output is acceptable to lose a chunk of.
+            pass
+
     # ── teardown ──────────────────────────────────────────────────────────
     def close(self) -> None:
         if self._closed:
@@ -362,6 +463,14 @@ class Connection:
             except asyncio.QueueFull:
                 pass
         self._terminals.clear()
+        # Wake any tool-run consumers (tunnel manager daemons) so a dispatcher
+        # blocked on the event stream fails fast instead of hanging.
+        for ch in self._tool_runs.values():
+            try:
+                ch.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+        self._tool_runs.clear()
         # Fail any pending terminal-list queries so the management console's
         # refetch doesn't block past the dispatch timeout.
         for fut in self._terminal_lists.values():
@@ -388,6 +497,10 @@ class Registry:
         # can re-authenticate immediately instead of being locked out by its own
         # still-claimed code. See ReplayCache for the reasoning.
         self.on_disconnect: Optional[Callable[[str], None]] = None
+        # Optional heartbeat hook: receives (node_id, active_tool_runs) after the
+        # inventory is recorded. Kept sync/fire-and-forget so registry liveness
+        # never waits on data-service reconciliation.
+        self.on_tool_runs: Optional[Callable[[str, list[dict]], None]] = None
 
     def _fire_disconnect(self, node_id: str) -> None:
         if self.on_disconnect is None:

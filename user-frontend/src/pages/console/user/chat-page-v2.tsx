@@ -2,20 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSearchParams } from "react-router-dom"
 import {
   Plus,
-  Send,
   Settings2,
-  Square,
   MessageSquare,
   ImageIcon,
   Video,
   Volume2,
-  PanelLeftClose,
-  PanelLeftOpen,
   Check,
   ChevronsUpDown,
 } from "lucide-react"
 import { toast } from "sonner"
-import ConversationHistorySidebar from "@/components/console/conversation-history-sidebar"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { Input } from "@/components/ui/input"
@@ -57,37 +52,33 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { cn } from "@/lib/utils"
-import { formatTokens } from "@/utils/common"
 import {
-  listChatConversations,
+  listChatConversationMessagesPage,
+  getChatConversationMeta,
   createChatConversation,
-  getChatConversation,
-  deleteChatConversation,
   updateChatConversation,
   appendChatMessage,
+  deleteChatMessage,
+  getChatConversation,
   listChatModels,
   listUsableKeys,
   chatSendStream,
   chatMedia,
+  uploadChatConversationAttachment,
   DEFAULT_CHAT_SETTINGS,
-  type ChatConversation,
   type ChatMode,
   type ChatSettings,
   type ChatMediaItem,
+  type ConversationAttachment,
   type AvailableModel,
   type RuntimeKeyItem,
 } from "@/api/agentClient"
+import MessageComposer from "@/components/console/chat/message-composer"
+import { ReasoningEffortMenu } from "@/components/console/chat/reasoning-effort"
+import { TurnNavigator } from "@/components/console/chat/turn-navigator"
+import { TokenProgressPopover } from "@/components/console/agent/token-progress-popover"
+import { ChatHistoryPanel } from "@/components/console/chat/chat-history-panel"
 
 import {
   ChatMessageBubble,
@@ -113,17 +104,6 @@ const MODALITY_MAP: Record<ChatMode, string> = { chat: "text", image: "image", v
 
 const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`
 
-function formatTime(value?: string) {
-  if (!value) return ""
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return ""
-  const now = new Date()
-  const sameDay = d.toDateString() === now.toDateString()
-  return sameDay
-    ? d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
-    : d.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
-}
-
 // blob: URL 是会话内临时对象，落库无意义；只存可回放的 url/b64
 function toPersistableMedia(items?: ChatMediaItem[] | null): ChatMediaItem[] | null {
   if (!items || items.length === 0) return null
@@ -146,24 +126,27 @@ export default function ChatPage() {
   // 用 ref 在挂载时快照一次，避免 selectConversation 重写 URL 把 send 参数抹掉后取不到。
   const initialSendTextRef = useRef(searchParams.get("send") || "")
   const initialSendText = initialSendTextRef.current
-  const [conversations, setConversations] = useState<ChatConversation[]>([])
   const [activeConvId, setActiveConvId] = useState<string | null>(initialConversationId)
   const [messages, setMessages] = useState<ChatDisplayMessage[]>([])
+  const [messageCursor, setMessageCursor] = useState<number | null>(null)
+  const [messageHasMore, setMessageHasMore] = useState(false)
+  const [messageLoadingMore, setMessageLoadingMore] = useState(false)
   const [input, setInput] = useState("")
   const [loading, setLoading] = useState(false)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_CHAT_SETTINGS)
   const [settingsDraft, setSettingsDraft] = useState<ChatSettings>(DEFAULT_CHAT_SETTINGS)
   const [settingsDraftConvId, setSettingsDraftConvId] = useState<string | null>(null)
   const [savingSettings, setSavingSettings] = useState(false)
-  const [convToDelete, setConvToDelete] = useState<string | null>(null)
 
   const [runtimeKeys, setRuntimeKeys] = useState<RuntimeKeyItem[]>([])
   const [models, setModels] = useState<AvailableModel[]>([])
+  const [composerResetKey, setComposerResetKey] = useState(0)
 
   const abortRef = useRef<(() => void) | null>(null)
+  const creatingConversationRef = useRef<Promise<string> | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const messageScrollRef = useRef<HTMLDivElement | null>(null)
   const activeConvIdRef = useRef(activeConvId)
   activeConvIdRef.current = activeConvId
   const settingsRef = useRef(settings)
@@ -180,7 +163,6 @@ export default function ChatPage() {
         }
       })
       .catch(() => setRuntimeKeys([]))
-    refreshConversations()
   }, [])
 
   // 当前编辑态的 key 变化后拉取可用模型
@@ -213,11 +195,8 @@ export default function ChatPage() {
   // 卸载时中断
   useEffect(() => () => abortRef.current?.(), [])
 
-  const refreshConversations = useCallback(() => {
-    listChatConversations()
-      .then(setConversations)
-      .catch(() => setConversations([]))
-  }, [])
+  // 本地增量 upsert：新建/首条消息/回复结束只更新该会话条目，不整页重拉。
+  // 历史弹框打开/滚动时自行从后端拉取，这里不再维护对话列表，故移除 upsert。
 
   const handleSettingsOpenChange = useCallback((open: boolean) => {
     if (!open && savingSettings) return
@@ -234,9 +213,8 @@ export default function ChatPage() {
     setSavingSettings(true)
     try {
       if (targetConvId) {
-        await updateChatConversation(targetConvId, { chat_settings: draft })
+        await updateChatConversation(targetConvId, { model: draft.model, chat_settings: draft })
         if (activeConvIdRef.current !== targetConvId) return
-        refreshConversations()
       } else if (activeConvIdRef.current !== targetConvId) {
         return
       }
@@ -248,7 +226,7 @@ export default function ChatPage() {
     } finally {
       setSavingSettings(false)
     }
-  }, [refreshConversations, settingsDraft, settingsDraftConvId])
+  }, [settingsDraft, settingsDraftConvId])
 
   // 按当前模式过滤模型（output_modalities）
   const filteredModels = useMemo(() => {
@@ -265,31 +243,70 @@ export default function ChatPage() {
     return JSON.stringify(settingsDraft) !== JSON.stringify(settings)
   }, [settings, settingsDraft])
 
+  const toDisplayMessages = useCallback((rows: Awaited<ReturnType<typeof listChatConversationMessagesPage>>["messages"]): ChatDisplayMessage[] => rows
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({
+      id: String(message.id),
+      role: message.role as "user" | "assistant",
+      content: message.content,
+      status: (message.status as ChatMessageStatus) || "done",
+      error: message.error || undefined,
+      media: message.media as ChatMediaItem[] | undefined,
+      model: message.model || undefined,
+      createdAt: message.created_at,
+    })), [])
+
   const selectConversation = useCallback(async (convId: string) => {
     if (settingsOpen || savingSettings) return
+    setComposerResetKey((current) => current + 1)
     setActiveConvId(convId)
     setSearchParams({ conversationId: convId }, { replace: true })
     try {
-      const { conversation, messages: msgs } = await getChatConversation(convId)
-      setMessages(
-        msgs.map((m) => ({
-          id: String(m.id),
-          role: m.role,
-          content: m.content,
-          status: (m.status as ChatMessageStatus) || "done",
-          error: m.error || undefined,
-          media: m.media || undefined,
-          model: m.model || undefined,
-          createdAt: m.created_at,
-        })),
-      )
+      const [conversation, page] = await Promise.all([
+        getChatConversationMeta(convId),
+        listChatConversationMessagesPage(convId, null, 7),
+      ])
+      setMessages(toDisplayMessages(page.messages))
+      setMessageCursor(page.page.next_cursor)
+      setMessageHasMore(page.page.has_more)
       if (conversation.chat_settings) {
-        setSettings((s) => ({ ...s, ...conversation.chat_settings }))
+        const restored = { ...settingsRef.current, ...conversation.chat_settings }
+        settingsRef.current = restored
+        setSettings(restored)
       }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "加载对话失败")
     }
-  }, [savingSettings, setSearchParams, settingsOpen])
+  }, [savingSettings, setSearchParams, settingsOpen, toDisplayMessages])
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!activeConvId || !messageHasMore || messageLoadingMore || messageCursor == null) return
+    const viewport = messageScrollRef.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]")
+    const previousHeight = viewport?.scrollHeight || 0
+    setMessageLoadingMore(true)
+    try {
+      const page = await listChatConversationMessagesPage(activeConvId, messageCursor, 7)
+      setMessages((current) => [...toDisplayMessages(page.messages), ...current])
+      setMessageCursor(page.page.next_cursor)
+      setMessageHasMore(page.page.has_more)
+      requestAnimationFrame(() => { if (viewport) viewport.scrollTop += viewport.scrollHeight - previousHeight })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "加载更早消息失败")
+    } finally {
+      setMessageLoadingMore(false)
+    }
+  }, [activeConvId, messageCursor, messageHasMore, messageLoadingMore, toDisplayMessages])
+
+  const handleMessageScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    if (event.currentTarget.scrollTop <= 48) void loadOlderMessages()
+  }, [loadOlderMessages])
+
+  const turnEntries = useMemo(() => messages.filter((message) => message.role === "user").map((message) => ({ id: message.id, content: message.content, createdAt: message.createdAt })), [messages])
+  // 只有最后一条 assistant 消息可重试（重放历史中间轮会破坏上下文）。
+  const lastAssistantMessageId = useMemo(
+    () => [...messages].reverse().find((m) => m.role === "assistant")?.id,
+    [messages],
+  )
 
   // 深链恢复：从智能任务快捷入口带 conversationId 进来时，打开该会话。
   const restoredConvRef = useRef<string | null>(null)
@@ -303,39 +320,72 @@ export default function ChatPage() {
     if (settingsOpen || savingSettings) return
     setActiveConvId(null)
     setMessages([])
+    setComposerResetKey((current) => current + 1)
     setSearchParams({}, { replace: true })
   }, [savingSettings, setSearchParams, settingsOpen])
 
-  const removeConversation = useCallback(
-    async (convId: string) => {
-      try {
-        await deleteChatConversation(convId)
-        if (convId === activeConvId) newConversation()
-        refreshConversations()
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : "删除失败")
-      }
-    },
-    [activeConvId, newConversation, refreshConversations],
-  )
+  // 历史弹框删除会话后回调：被删的是当前会话就回到新对话态。
+  // 列表本身由弹框自行维护（打开/滚动时从后端拉），这里只管当前会话。
+  const handleConversationDeleted = useCallback((convId: string) => {
+    if (convId === activeConvIdRef.current) newConversation()
+  }, [newConversation])
 
   // 确保有一个 chat 会话，返回其 id
   const ensureConversation = useCallback(async (): Promise<string> => {
-    if (activeConvId) return activeConvId
-    const conv = await createChatConversation({
+    if (activeConvIdRef.current) return activeConvIdRef.current
+    if (creatingConversationRef.current) return creatingConversationRef.current
+    const pending = createChatConversation({
       title: "新对话",
       model: settingsRef.current.model,
       chat_settings: settingsRef.current,
-    })
-    setActiveConvId(conv.id)
-    refreshConversations()
-    return conv.id
-  }, [activeConvId, refreshConversations])
+    }).then((conv) => {
+      activeConvIdRef.current = conv.id
+      setActiveConvId(conv.id)
+      return conv.id
+    }).finally(() => { creatingConversationRef.current = null })
+    creatingConversationRef.current = pending
+    return pending
+  }, [])
+
+  // 输入框模型切换：选择优先，设置作默认。切完同步进 settings 并持久化到活跃会话。
+  const handleSwitchModel = useCallback(async (nextModel: string) => {
+    if (!nextModel || nextModel === settingsRef.current.model) return
+    const next = { ...settingsRef.current, model: nextModel }
+    setSettings(next)
+    if (activeConvIdRef.current) {
+      try {
+        await updateChatConversation(activeConvIdRef.current, { model: nextModel, chat_settings: next })
+      } catch {
+        // 持久化失败不阻塞切换
+      }
+    }
+  }, [])
+
+  const handleSwitchReasoningEffort = useCallback(async (reasoningEffort: ChatSettings["reasoningEffort"]) => {
+    const next = { ...settingsRef.current, reasoningEffort }
+    settingsRef.current = next
+    setSettings(next)
+    if (activeConvIdRef.current) {
+      try {
+        await updateChatConversation(activeConvIdRef.current, { chat_settings: next })
+      } catch {
+        // 持久化失败不阻塞当前会话切换
+      }
+    }
+  }, [])
+
+  // 上传附件：聊天无工作区，落 temp 目录，服务端按类型回 data_url/text。
+  const uploadAttachment = useCallback(async (file: File, onProgress: (percent: number) => void) => {
+    const convId = await ensureConversation()
+    return uploadChatConversationAttachment(convId, file, onProgress)
+  }, [ensureConversation])
 
   const persistRound = useCallback(
-    async (convId: string, userText: string, assistant: ChatDisplayMessage) => {
+    async (convId: string, userText: string, assistant: ChatDisplayMessage, skipUserAppend = false) => {
       try {
-        await appendChatMessage(convId, { role: "user", content: userText, status: "done" })
+        if (!skipUserAppend) {
+          await appendChatMessage(convId, { role: "user", content: userText, status: "done" })
+        }
         await appendChatMessage(convId, {
           role: "assistant",
           content: assistant.content,
@@ -345,27 +395,48 @@ export default function ChatPage() {
           model: assistant.model,
         })
         await updateChatConversation(convId, { chat_settings: settingsRef.current })
-        refreshConversations()
       } catch {
         // 持久化失败不阻塞对话
       }
     },
-    [refreshConversations],
+    [],
   )
 
-  const sendChat = useCallback(async (convId: string, userText: string) => {
+  const sendChat = useCallback(async (
+    convId: string,
+    userText: string,
+    pendingAttachments?: ConversationAttachment[],
+    options?: { resendLastUser?: boolean },
+  ) => {
     const st = settingsRef.current
     if (!st.apiKeyId) {
       toast.error("请先在设置中选择 API Key")
       return
     }
+    const resendingUserId = options?.resendLastUser
+      ? [...messages].reverse().find((m) => m.role === "user")?.id
+      : undefined
     const history = messages
-      .filter((m) => m.status === "done" && m.content)
+      .filter((m) => m.status === "done" && m.content && m.id !== resendingUserId)
       .map((m) => ({ role: m.role, content: m.content }))
+    // 附件按类型拼进 user 消息：图片→image_url content part，文本→text part，
+    // 其余二进制只在正文标注文件名（模型读不到内容）。走现有 chatSendStream 主链路。
+    const parts: unknown[] = []
+    if (userText) parts.push({ type: "text", text: userText })
+    for (const att of pendingAttachments || []) {
+      if (att.data_url) {
+        parts.push({ type: "image_url", image_url: { url: att.data_url } })
+      } else if (att.text) {
+        parts.push({ type: "text", text: `[附件 ${att.filename}]\n${att.text}` })
+      } else {
+        parts.push({ type: "text", text: `[附件 ${att.filename}]（已上传到 temp，未内联）` })
+      }
+    }
+    const userContent = parts.length > 1 || (parts.length === 1 && pendingAttachments && pendingAttachments.length > 0) ? parts : userText
     const reqMessages = [
       ...(st.systemPrompt ? [{ role: "system", content: st.systemPrompt }] : []),
       ...history,
-      { role: "user", content: userText },
+      { role: "user", content: userContent },
     ]
     const assistantId = makeId()
     const assistantCreatedAt = new Date().toISOString()
@@ -377,6 +448,7 @@ export default function ChatPage() {
       messages: reqMessages,
       temperature: st.temperature,
       max_tokens: st.maxTokens,
+      reasoning_effort: st.reasoningEffort || undefined,
     })
     abortRef.current = abort
 
@@ -391,7 +463,6 @@ export default function ChatPage() {
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ""
-      // eslint-disable-next-line no-constant-condition
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
@@ -413,7 +484,24 @@ export default function ChatPage() {
                 prev.map((m) => (m.id === assistantId ? { ...m, content: acc } : m)),
               )
             }
-            if (chunk.usage) usage = chunk.usage
+            if (chunk.usage) {
+              const raw = chunk.usage as Record<string, unknown>
+              const promptDetails = raw.prompt_tokens_details && typeof raw.prompt_tokens_details === "object" ? raw.prompt_tokens_details as Record<string, unknown> : {}
+              const completionDetails = raw.completion_tokens_details && typeof raw.completion_tokens_details === "object" ? raw.completion_tokens_details as Record<string, unknown> : {}
+              const input = Number(raw.prompt_tokens ?? raw.input_tokens) || 0
+              const output = Number(raw.completion_tokens ?? raw.output_tokens) || 0
+              const cached = Number(raw.cached_tokens ?? raw.cache_read_input_tokens ?? promptDetails.cached_tokens) || 0
+              const cacheCreation = Number(raw.cache_creation_tokens ?? raw.cache_creation_input_tokens ?? promptDetails.cache_creation_tokens) || 0
+              const reasoning = Number(raw.reasoning_tokens ?? completionDetails.reasoning_tokens) || 0
+              usage = {
+                prompt_tokens: input,
+                completion_tokens: output,
+                total_tokens: Number(raw.total_tokens) || input + output,
+                cached_tokens: cached,
+                cache_creation_tokens: cacheCreation,
+                reasoning_tokens: reasoning,
+              }
+            }
           } catch (err) {
             if (err instanceof Error && err.message !== "Unexpected end of JSON input") {
               // 局部解析失败忽略，SSE 分片常见
@@ -423,12 +511,12 @@ export default function ChatPage() {
       }
       const finalMsg: ChatDisplayMessage = { id: assistantId, role: "assistant", content: acc, status: "done", usage, model: st.model, createdAt: assistantCreatedAt }
       setMessages((prev) => prev.map((m) => (m.id === assistantId ? finalMsg : m)))
-      await persistRound(convId, userText, finalMsg)
+      await persistRound(convId, userText, finalMsg, options?.resendLastUser === true)
     } catch (e) {
       const errText = e instanceof Error ? e.message : "发送失败"
       const finalMsg: ChatDisplayMessage = { id: assistantId, role: "assistant", content: acc, status: "error", error: errText, model: st.model, createdAt: assistantCreatedAt }
       setMessages((prev) => prev.map((m) => (m.id === assistantId ? finalMsg : m)))
-      await persistRound(convId, userText, finalMsg)
+      await persistRound(convId, userText, finalMsg, options?.resendLastUser === true)
     } finally {
       abortRef.current = null
     }
@@ -476,21 +564,21 @@ export default function ChatPage() {
     }
   }, [persistRound])
 
-  const handleSend = useCallback(async (textOverride?: string) => {
-    const text = (textOverride ?? input).trim()
-    if (!text || loading) return
+  const handleSend = useCallback(async (value: string, pending: ConversationAttachment[] = []) => {
+    const text = value.trim()
+    if ((!text && pending.length === 0) || loading) return
     if (!settings.model) {
       toast.error("请先在设置中选择模型")
       return
     }
-    if (textOverride === undefined) setInput("")
     setLoading(true)
-    const userMsg: ChatDisplayMessage = { id: makeId(), role: "user", content: text, status: "done", createdAt: new Date().toISOString() }
+    const attachmentNote = pending.length > 0 ? `${text ? "\n\n" : ""}📎 ${pending.map((a) => a.filename).join("、")}` : ""
+    const userMsg: ChatDisplayMessage = { id: makeId(), role: "user", content: text + attachmentNote, status: "done", createdAt: new Date().toISOString() }
     setMessages((prev) => [...prev, userMsg])
     try {
       const convId = await ensureConversation()
       if (settings.mode === "chat") {
-        await sendChat(convId, text)
+        await sendChat(convId, text, pending)
       } else {
         await sendMediaMessage(convId, text, settings.mode)
       }
@@ -499,7 +587,39 @@ export default function ChatPage() {
     } finally {
       setLoading(false)
     }
-  }, [input, loading, settings.model, settings.mode, ensureConversation, sendChat, sendMediaMessage])
+  }, [loading, settings.model, settings.mode, ensureConversation, sendChat, sendMediaMessage])
+
+  // 重试：仅对最后一条 error assistant 消息。删掉失败的 assistant 消息（本地 +
+  // 持久层），用同样上下文重发上一条 user 消息（resendLastUser 让 sendChat 不把
+  // 那条 user 再 append 一次、也不把它计入历史，避免重复）。
+  const retryMessage = useCallback(async (msg: ChatDisplayMessage) => {
+    if (loading || msg.role !== "assistant" || msg.status !== "error") return
+    const lastUser = [...messages].reverse().find((m) => m.role === "user")
+    if (!lastUser || !lastUser.content) {
+      toast.error("找不到可重试的用户消息")
+      return
+    }
+    const convId = activeConvIdRef.current
+    if (!convId) return
+    setLoading(true)
+    // 从本地列表移除失败的 assistant，并软删持久层残留。
+    setMessages((prev) => prev.filter((m) => m.id !== msg.id))
+    try {
+      // 当前 live 消息 id 是前端临时 id；先从后端取真实消息 id 再软删。
+      const persisted = await getChatConversation(convId)
+      const failed = [...persisted.messages].reverse().find((m) => m.role === "assistant" && m.status === "error")
+      if (failed) await deleteChatMessage(convId, failed.id)
+    } catch {
+      // 持久层删除失败不阻塞重试（本地已移除，重发后历史仍以 done 消息为准）
+    }
+    try {
+      await sendChat(convId, lastUser.content, undefined, { resendLastUser: true })
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "重试失败")
+    } finally {
+      setLoading(false)
+    }
+  }, [loading, messages, sendChat])
 
   const stop = useCallback(() => {
     abortRef.current?.()
@@ -520,130 +640,92 @@ export default function ChatPage() {
     void handleSend(text)
   }, [initialSendText, settings.model, searchParams, setSearchParams, handleSend])
 
-  const totalUsage = useMemo(() => {
-    return messages.reduce(
-      (acc, m) => {
-        if (m.usage) {
-          acc.input += m.usage.prompt_tokens || 0
-          acc.output += m.usage.completion_tokens || 0
-        }
-        return acc
-      },
-      { input: 0, output: 0 },
-    )
-  }, [messages])
-
   const currentModeLabel = MODE_OPTIONS.find((o) => o.value === settings.mode)?.label || "对话"
+
+  // 进度圈口径：最近一轮实际输入 token / 当前模型上下文上限。
+  const lastUsage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const usage = messages[i].usage
+      if (usage) return usage
+    }
+    return undefined
+  }, [messages])
+  const currentModelMaxTokens = useMemo(() => {
+    const found = models.find((m) => m.id === settings.model)
+    const value = Number(found?.max_context_tokens)
+    return Number.isFinite(value) && value > 0 ? value : undefined
+  }, [models, settings.model])
 
   return (
     <div className="flex h-full min-h-0 gap-3">
-      {/* 侧栏：对话列表 */}
-      {sidebarOpen && (
-        <ConversationHistorySidebar
-          conversations={conversations}
-          activeConversationId={activeConvId}
-          formatTime={formatTime}
-          onSelect={(conversationId) => void selectConversation(conversationId)}
-          onDelete={setConvToDelete}
-          header={(
-            <div className="flex items-center gap-2">
-            <Button variant="outline" className="min-w-0 flex-1 justify-start" onClick={newConversation}>
-              <Plus className="size-4" /> 新建对话
-            </Button>
-            <Sheet open={settingsOpen} onOpenChange={handleSettingsOpenChange}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <SheetTrigger asChild>
-                    <Button variant="outline" size="icon" className="shrink-0" aria-label="对话设置">
-                      <Settings2 className="size-4" />
-                    </Button>
-                  </SheetTrigger>
-                </TooltipTrigger>
-                <TooltipContent>对话设置</TooltipContent>
-              </Tooltip>
-              <SheetContent className="flex w-[380px] flex-col gap-0 overflow-y-auto sm:max-w-[380px]">
-                <SheetHeader>
-                  <SheetTitle>对话设置</SheetTitle>
-                </SheetHeader>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <SettingsForm
-                    settings={settingsDraft}
-                    setSettings={setSettingsDraft}
-                    runtimeKeys={runtimeKeys}
-                    filteredModels={filteredModels}
-                  />
-                </div>
-                <SheetFooter className="flex-row justify-end gap-2 border-t">
-                  <Button
-                    variant="outline"
-                    onClick={() => handleSettingsOpenChange(false)}
-                    disabled={savingSettings}
-                  >
-                    取消
-                  </Button>
-                  <Button
-                    onClick={() => void saveSettings()}
-                    disabled={savingSettings || !hasDraftChanges}
-                  >
-                    {savingSettings ? (
-                      <>
-                        <Spinner className="size-4" /> 保存中
-                      </>
-                    ) : (
-                      "保存"
-                    )}
-                  </Button>
-                </SheetFooter>
-              </SheetContent>
-            </Sheet>
-            </div>
-          )}
-        />
-      )}
-
       {/* 主聊天区 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border bg-background shadow-sm">
-        {/* 头部 */}
+        {/* 头部：标题右侧按钮区——新建 / 设置 / 历史 */}
         <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2.5">
-          <Button variant="ghost" size="icon" className="size-8" onClick={() => setSidebarOpen((v) => !v)}>
-            {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
-          </Button>
           <div className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
             <MessageSquare className="size-4" />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-1.5">
               <div className="truncate text-sm font-medium">聊天 · {currentModeLabel}</div>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 shrink-0 gap-1.5 px-2 text-[11px] font-normal text-muted-foreground"
-                    aria-label={`Token 用量：输入 ${totalUsage.input}，输出 ${totalUsage.output}`}
-                  >
-                    <span>输入 {formatTokens(totalUsage.input)}</span>
-                    <span>输出 {formatTokens(totalUsage.output)}</span>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <div className="space-y-1">
-                    <div>输入 Token：{totalUsage.input.toLocaleString("zh-CN")}</div>
-                    <div>输出 Token：{totalUsage.output.toLocaleString("zh-CN")}</div>
-                  </div>
-                </TooltipContent>
-              </Tooltip>
             </div>
             <div className="truncate text-xs text-muted-foreground">
               {settings.model || "未选择模型"}
             </div>
           </div>
           {loading && <Spinner className="size-4" />}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-lg" title="新建对话" disabled={settingsOpen || savingSettings} onClick={newConversation}>
+                <Plus className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>新建对话</TooltipContent>
+          </Tooltip>
+          <Sheet open={settingsOpen} onOpenChange={handleSettingsOpenChange}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <SheetTrigger asChild>
+                  <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-lg" aria-label="对话设置">
+                    <Settings2 className="size-4" />
+                  </Button>
+                </SheetTrigger>
+              </TooltipTrigger>
+              <TooltipContent>对话设置</TooltipContent>
+            </Tooltip>
+            <SheetContent className="flex w-[380px] flex-col gap-0 overflow-y-auto sm:max-w-[380px]">
+              <SheetHeader>
+                <SheetTitle>对话设置</SheetTitle>
+              </SheetHeader>
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <SettingsForm
+                  settings={settingsDraft}
+                  setSettings={setSettingsDraft}
+                  runtimeKeys={runtimeKeys}
+                  filteredModels={filteredModels}
+                />
+              </div>
+              <SheetFooter className="flex-row justify-end gap-2 border-t">
+                <Button variant="outline" onClick={() => handleSettingsOpenChange(false)} disabled={savingSettings}>
+                  取消
+                </Button>
+                <Button onClick={() => void saveSettings()} disabled={savingSettings || !hasDraftChanges}>
+                  {savingSettings ? (<><Spinner className="size-4" /> 保存中</>) : "保存"}
+                </Button>
+              </SheetFooter>
+            </SheetContent>
+          </Sheet>
+          <ChatHistoryPanel
+            activeConversationId={activeConvId}
+            onSelect={(conversationId) => void selectConversation(conversationId)}
+            onDeleted={handleConversationDeleted}
+          />
         </div>
 
         {/* 消息列表 */}
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="flex w-full flex-col gap-4 px-5 py-6">
+        <div ref={messageScrollRef} className="relative min-h-0 flex-1">
+          <ScrollArea className="h-full" onScrollCapture={handleMessageScroll}>
+            <div className="flex w-full flex-col gap-4 px-5 pt-6 pb-24">
             {messages.length === 0 ? (
               <div className="flex min-h-72 flex-col items-center justify-center gap-3 text-center text-muted-foreground">
                 <div className="flex size-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
@@ -656,67 +738,62 @@ export default function ChatPage() {
                 </p>
               </div>
             ) : (
-              messages.map((m) => <ChatMessageBubble key={m.id} message={m} />)
+              messages.map((m) => (
+                <ChatMessageBubble
+                  key={m.id}
+                  message={m}
+                  onRetry={m.id === lastAssistantMessageId ? retryMessage : undefined}
+                />
+              ))
             )}
             <div ref={bottomRef} />
           </div>
         </ScrollArea>
+          <TurnNavigator
+            entries={turnEntries}
+            getScrollContainer={() => messageScrollRef.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]") || null}
+            hasMore={messageHasMore}
+            loadingMore={messageLoadingMore}
+            onLoadOlder={loadOlderMessages}
+          />
+        </div>
 
-        {/* 输入栏 */}
-        <div className="shrink-0 bg-gradient-to-t from-background via-background to-transparent px-4 pb-4 pt-2">
-          <div className="w-full rounded-2xl border bg-card p-3 shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
-            <Textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault()
-                  handleSend()
-                }
-              }}
-              placeholder={
-                settings.mode === "chat"
-                  ? "输入消息，Enter 发送，Shift+Enter 换行"
-                  : `输入${currentModeLabel}提示词`
-              }
-              className="min-h-[60px] max-h-40 resize-none overflow-y-auto border-0 bg-transparent shadow-none focus-visible:ring-0"
-            />
-            <div className="mt-2 flex items-center justify-end">
-              {loading ? (
-                <Button variant="destructive" size="sm" className="rounded-xl" onClick={stop}>
-                  <Square className="size-4" /> 停止
-                </Button>
-              ) : (
-                <Button size="sm" className="rounded-xl" onClick={() => void handleSend()} disabled={!input.trim()}>
-                  <Send className="size-4" /> {settings.mode === "chat" ? "发送" : "生成"}
-                </Button>
-              )}
-            </div>
-          </div>
+        {/* 悬浮居中输入框，与任务详情同款：sticky 贴底、半透明毛玻璃、负面 margin 上浮覆盖消息流 */}
+        <div className="pointer-events-none sticky bottom-3 z-10 mx-auto -mt-16 w-full max-w-[860px] px-4">
+          <MessageComposer
+            className="pointer-events-auto"
+            value={input}
+            onChange={setInput}
+            onSend={handleSend}
+            onStop={stop}
+            loading={loading}
+            placeholder={settings.mode === "chat" ? "输入消息，Enter 发送，Shift+Enter 换行" : `输入${currentModeLabel}提示词`}
+            sendLabel={settings.mode === "chat" ? "发送" : "生成"}
+            uploadFile={uploadAttachment}
+            uploadEnabled={settings.mode === "chat"}
+            fileAccept="image/*,text/*,.json,.xml,.yaml,.yml,.toml,.md,.csv,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.c,.cpp,.h,.hpp"
+            maxFileSize={10 * 1024 * 1024}
+            maxFiles={10}
+            resetKey={composerResetKey}
+            attachmentName={(attachment) => attachment.filename}
+            modelValue={settings.model}
+            modelOptions={filteredModels.map((m) => ({ value: m.id, label: m.name || m.remark || m.id, description: m.description || undefined }))}
+            onSwitchModel={(model) => void handleSwitchModel(model)}
+            beforeModelActions={settings.mode === "chat" ? <ReasoningEffortMenu value={settings.reasoningEffort} onChange={(effort) => void handleSwitchReasoningEffort(effort)} /> : undefined}
+            leftActions={
+              <TokenProgressPopover
+                inputTokens={lastUsage?.prompt_tokens}
+                outputTokens={lastUsage?.completion_tokens}
+                cachedTokens={lastUsage?.cached_tokens}
+                cacheCreationTokens={lastUsage?.cache_creation_tokens}
+                reasoningTokens={lastUsage?.reasoning_tokens}
+                totalTokens={lastUsage?.total_tokens}
+                maxTokens={currentModelMaxTokens}
+              />
+            }
+          />
         </div>
       </div>
-
-      <AlertDialog open={!!convToDelete} onOpenChange={(o) => !o && setConvToDelete(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>删除对话</AlertDialogTitle>
-            <AlertDialogDescription>删除后不可恢复，确认删除该对话？</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={async () => {
-                const id = convToDelete
-                setConvToDelete(null)
-                if (id) await removeConversation(id)
-              }}
-            >
-              确认删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   )
 }

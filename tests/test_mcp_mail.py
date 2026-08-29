@@ -143,11 +143,51 @@ def test_parse_mail_body_decodes_only_one_forwarded_level():
 def test_mail_plugin_registers_dynamic_address_schema():
     reg = PluginRegistrar("mail")
     mail_plugin.register(reg)
-    assert [tool.name for tool in reg.tools] == ["mail_list"]
+    assert [tool.name for tool in reg.tools] == ["mail_info", "mail_list"]
     assert [action.name for action in reg.actions] == ["query_messages"]
-    schema = reg.tools[0].params
+    schema = next(tool.params for tool in reg.tools if tool.name == "mail_list")
     assert schema["required"] == ["address"]
     assert "enum" not in schema["properties"]["address"]
+
+
+def test_mail_info_projects_suffix_and_aliases_without_secrets(monkeypatch):
+    async def fake_scope(_token):
+        return "2", {2}
+
+    monkeypatch.setattr(mail_plugin, "_resolve_account_scope", fake_scope)
+    ctx = PluginContext(plugin_name="mail", resources={"upstream_accounts": [
+        {
+            "id": 1, "instance_key": "1", "enabled": True,
+            "display_name": "other", "username": "other@example.com",
+            "mail_suffix": "example.com", "password": "must-not-leak",
+            "secret_key": "must-not-leak", "addresses": [],
+        },
+        {
+            "id": 2, "instance_key": "2", "enabled": True,
+            "display_name": "selected", "username": "selected@example.net",
+            "mail_suffix": "mail.example.net", "password": "must-not-leak",
+            "secret_key": "must-not-leak", "addresses": [
+                {"address": "alias@example.net", "source_address": "source@example.net", "is_primary": True},
+            ],
+        },
+    ]})
+
+    result = asyncio.run(mail_plugin._mail_info({}, ctx))
+
+    assert result == {"accounts": [{
+        "config_id": 2,
+        "display_name": "selected",
+        "username": "selected@example.net",
+        "mail_suffix": "mail.example.net",
+        "addresses": [{
+            "address": "alias@example.net",
+            "source_address": "source@example.net",
+            "is_primary": True,
+        }],
+    }]}
+    assert "password" not in str(result)
+    assert "secret_key" not in str(result)
+    assert "must-not-leak" not in str(result)
 
 
 def test_mail_plugin_maps_alias_to_source_and_keeps_received_address_from_to_header(monkeypatch):

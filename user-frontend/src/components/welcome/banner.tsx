@@ -8,6 +8,7 @@ import {
 } from "@tabler/icons-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
+import { publicUrl } from "@/utils/public-url";
 
 const stats = [
   { key: "free" },
@@ -83,7 +84,7 @@ const Banner = () => {
           <div className="pixel-panel pixel-grid border-slate-900 bg-[#fffdf8] p-3 sm:p-4">
             <div className="flex items-center justify-between border-2 border-slate-900 bg-slate-950 px-4 py-3 text-white">
               <div className="flex items-center gap-3">
-                <img src="/ai-lubricant.svg" className="size-8 border border-white/15 bg-white p-1" alt="Ai Lubricant" />
+                <img src={publicUrl("/ai-lubricant.svg")} className="size-8 border border-white/15 bg-white p-1" alt="Ai Lubricant" />
                 <div>
                   <div className="font-pixel text-[10px] text-amber-200">TASK RUNNING</div>
                   <div className="mt-2 text-xs text-slate-300">Ai Lubricant Workspace</div>
@@ -94,7 +95,7 @@ const Banner = () => {
 
             <div className="mt-4 border-2 border-slate-900 bg-slate-950 p-2">
               <img
-                src="/task-1.png"
+                src={publicUrl("/task-1.png")}
                 alt={t("welcomeHome.banner.mockAlt")}
                 className="w-full border border-white/10 object-cover"
               />

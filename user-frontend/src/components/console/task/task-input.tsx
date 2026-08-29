@@ -7,20 +7,19 @@ import { InputGroup, InputGroupTextarea, InputGroupAddon } from "@/components/ui
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { apiRequest } from "@/utils/requestUtils";
-import { IconSend, IconSourceCode, IconMessage, IconRobot, IconFolder } from "@tabler/icons-react";
+import { IconSend, IconSourceCode, IconMessage, IconRobot, IconFolder, IconPlug, IconBook } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { VoiceInputButton } from "./voice-input-button";
-import { defaultSkills } from "@/utils/config";
 import { IS_OFFLINE_EDITION } from "@/utils/edition";
-import { ALL_SKILLS_TAG, TaskSkillSelector } from "./task-skill-selector";
 import { MAX_TASK_CONTENT_LENGTH } from "./task-content-limit";
-import { filterSelectableSkillIds } from "./task-skill-selection";
 import { fetchMarketIndex, MARKET_SOURCE, type MarketItem } from "@/api/marketplaceRaw";
-import { EditorResourcePicker } from "@/components/console/editor/resource-picker";
+import { EditorResourcePicker, type ConfigEntry, type ResourceItem } from "@/components/console/editor/resource-picker";
 import { createUserTask } from "@/api/userTaskClient";
+import { TaskBranchPicker, type TaskBranchMode } from "./task-form-fields";
 import { isNodeUsable } from "@/api/nodes";
+import { listEffectiveResources, type ResourceReference } from "@/api/resourceReferences";
 import {
   createConversation,
   listAgents,
@@ -53,7 +52,7 @@ interface TaskInputProps {
   onTaskCreated?: () => void;
 }
 
-export function TaskInput(_props: TaskInputProps) {
+export function TaskInput({ onTaskCreated }: TaskInputProps) {
   const navigate = useNavigate()
   const { t } = useTranslation()
   const [taskContent, setTaskContent] = useState<string>("");
@@ -73,15 +72,19 @@ export function TaskInput(_props: TaskInputProps) {
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [availableMcp, setAvailableMcp] = useState<AvailableMcpItem[]>([]);
   const [selectedMcp, setSelectedMcp] = useState<Record<string, unknown>[]>([]);
+  // 项目模式的插件选择（与 MCP / 技能同口径，来自 /resources/effective）。
+  const [pluginRows, setPluginRows] = useState<ResourceReference[]>([]);
+  const [selectedPlugins, setSelectedPlugins] = useState<ConfigEntry[]>([]);
   const [runtimeKeys, setRuntimeKeys] = useState<RuntimeKeyItem[]>([]);
   const [selectedApiKeyId, setSelectedApiKeyId] = useState<number | null>(null);
   const [chatModels, setChatModels] = useState<AvailableModel[]>([]);
   const [modelSearch, setModelSearch] = useState("");
-  // 项目模式的技能选择（MCP + 技能与项目开发任务一致）。
-  const [skillPopoverOpen, setSkillPopoverOpen] = useState<boolean>(false);
-  const [selectedSkill, setSelectedSkill] = useState<string[]>(defaultSkills);
+  // 项目模式的技能选择（与 MCP / 插件同口径，复用 EditorResourcePicker）。
   const [skillList, setSkillList] = useState<DomainSkill[]>([]);
-  const [activeSkillTag, setActiveSkillTag] = useState<string>(ALL_SKILLS_TAG);
+  const [selectedSkills, setSelectedSkills] = useState<ConfigEntry[]>([]);
+  // 项目模式的分支策略（自动创建 / 主分支 / 已有分支）。
+  const [branchMode, setBranchMode] = useState<TaskBranchMode>("default");
+  const [branch, setBranch] = useState("");
 
   const { projects, nodes } = useCommonData();
 
@@ -114,6 +117,16 @@ export function TaskInput(_props: TaskInputProps) {
     return () => { active = false };
   }, [mode, availableMcp.length]);
 
+  // 项目模式懒加载可用插件（你分组已授权的，来自 /resources/effective?type=plugin）。
+  useEffect(() => {
+    if (mode !== "project" || pluginRows.length > 0) return;
+    let active = true;
+    listEffectiveResources("plugin")
+      .then((rows) => { if (active) setPluginRows(rows); })
+      .catch(() => { if (active) setPluginRows([]); });
+    return () => { active = false };
+  }, [mode, pluginRows.length]);
+
   const fetchSkillList = useCallback(() => {
     apiRequest("v1SkillsList", {}, [], (response) => {
       if (response.code === 0) {
@@ -135,7 +148,6 @@ export function TaskInput(_props: TaskInputProps) {
           })
           .catch(() => setSkillList(skills));
         setSkillList(skills);
-        setSelectedSkill((current) => filterSelectableSkillIds(current, skills));
       } else {
         toast.error(response.message || t("taskWorkflow.toast.fetchSkillsFailed"));
       }
@@ -206,27 +218,40 @@ export function TaskInput(_props: TaskInputProps) {
     [chatModels, selectedModelId]
   );
 
-  const skillTags = useMemo(() => {
-    const tagCountMap = new Map<string, number>();
-    skillList.forEach((skill) => {
-      (skill.tags || []).forEach((tag) => {
-        tagCountMap.set(tag, (tagCountMap.get(tag) || 0) + 1);
-      });
-    });
-    const sortedTags = Array.from(tagCountMap.keys()).sort((a, b) => tagCountMap.get(b)! - tagCountMap.get(a)!);
-    return [ALL_SKILLS_TAG].concat(sortedTags);
-  }, [skillList]);
+  // 插件资源行映射成 EditorResourcePicker 的 item（与 canonical 创建弹框同口径）。
+  const pluginItems = useMemo<ResourceItem[]>(
+    () => pluginRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      display_name: row.display_name || row.name,
+      description: row.version ? `v${row.version}` : undefined,
+    })),
+    [pluginRows],
+  );
+  const selectedPluginIds = useMemo(
+    () => selectedPlugins
+      .map((entry) => String(entry.id || entry.name || entry.url || entry.entry || ""))
+      .filter(Boolean),
+    [selectedPlugins],
+  );
 
-  useEffect(() => {
-    if (!skillTags.includes(activeSkillTag)) {
-      setActiveSkillTag(skillTags[0] || ALL_SKILLS_TAG);
-    }
-  }, [activeSkillTag, skillTags]);
-
-  const handleSkillChange = (skillId: string, checked: boolean) => {
-    if (defaultSkills.includes(skillId)) return;
-    setSelectedSkill((current) => (checked ? [...current, skillId] : current.filter((id) => id !== skillId)));
-  };
+  // 技能行映射成 EditorResourcePicker 的 item（与 MCP / 插件同口径）。
+  const skillItems = useMemo<ResourceItem[]>(
+    () => skillList.map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      display_name: skill.name || skill.id,
+      description: skill.description,
+      __source: (skill as DomainSkill & { __source?: string }).__source,
+    })),
+    [skillList],
+  );
+  const selectedSkillIds = useMemo(
+    () => selectedSkills
+      .map((entry) => String(entry.id || entry.name || entry.url || entry.entry || ""))
+      .filter(Boolean),
+    [selectedSkills],
+  );
 
   const toggleModel = (modelId: string) => {
     setSelectedModelIds((current) =>
@@ -318,7 +343,7 @@ export function TaskInput(_props: TaskInputProps) {
       return `向 ${selectedAgent.display_name || selectedAgent.name} 提问…`
     }
     if (mode === "project" && selectedProject) {
-      return `在项目「${selectedProject.name}」中开始开发…`
+      return `在项目「${selectedProject.name}」中开始开发（内容可为空，为空则会等待用户输入）…`
     }
     return t("taskWorkflow.input.placeholder")
   }, [mode, selectedAgent, selectedProject, t])
@@ -384,12 +409,17 @@ export function TaskInput(_props: TaskInputProps) {
         parent_api_key_id: selectedApiKeyId,
         model_id: selectedModelIds[0],
         models: selectedModelIds,
-        repo: { repo_url: selectedProject.repo_url || undefined },
-        extra: { project_id: selectedProjectId, skill_ids: selectedSkill },
+        repo: {
+          repo_url: selectedProject.repo_url || undefined,
+          branch_mode: branchMode,
+          ...(branchMode === "existing" && branch.trim() ? { branch: branch.trim() } : {}),
+        },
+        extra: { project_id: selectedProjectId, skill_ids: selectedSkillIds, ...(selectedPluginIds.length ? { plugin_ids: selectedPluginIds } : {}) },
         mcp_config: selectedMcp,
         task_type: "develop",
         task_role: "manual",
       }).then((task) => {
+        onTaskCreated?.();
         navigate(`/console/task/${task.id}`);
       }).catch((error) => {
         toast.error(error instanceof Error ? error.message : "创建任务失败");
@@ -606,6 +636,31 @@ export function TaskInput(_props: TaskInputProps) {
                   </DropdownMenuContent>
                 </DropdownMenu>
 
+                {/* 分支策略：自动创建 / 主分支 / 已有分支。已有分支时下拉真实分支。 */}
+                {selectedProject?.git_identity_id && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="sm" variant="outline" className="max-w-[220px] rounded-full">
+                        <IconSourceCode className="size-4" />
+                        <span className="line-clamp-1 min-w-0 truncate text-ellipsis hidden sm:block">
+                          {branchMode === "auto" ? "自动创建分支" : branchMode === "existing" ? (branch || "已有分支") : "主分支"}
+                        </span>
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" className="w-72 p-2">
+                      <TaskBranchPicker
+                        mode={branchMode}
+                        onModeChange={setBranchMode}
+                        branch={branch}
+                        onBranchChange={setBranch}
+                        gitIdentityId={selectedProject.git_identity_id}
+                        repoFullName={selectedProject.full_name}
+                        platform={selectedProject.platform}
+                      />
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
+
                 {/* 模型多选：Task 携带整组模型，第一个为激活模型。 */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -685,18 +740,45 @@ export function TaskInput(_props: TaskInputProps) {
                   </DropdownMenuContent>
                 </DropdownMenu>
 
-                <TaskSkillSelector
-                  open={skillPopoverOpen}
-                  onOpenChange={setSkillPopoverOpen}
-                  selectedSkills={selectedSkill}
-                  skills={skillList}
-                  skillTags={skillTags}
-                  activeSkillTag={activeSkillTag}
-                  onActiveSkillTagChange={setActiveSkillTag}
-                  onSkillChange={handleSkillChange}
-                  triggerClassName="rounded-full"
-                  labelClassName="hidden sm:block"
-                />
+                {/* 插件多选（与 canonical 创建弹框同口径，取你分组已授权的）。 */}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="outline" className="rounded-full">
+                      <IconPlug className="size-4" />
+                      <span className="hidden sm:block">
+                        插件{selectedPlugins.length > 0 ? ` · ${selectedPlugins.length}` : ""}
+                      </span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-72 p-2">
+                    <EditorResourcePicker
+                      label="插件"
+                      items={pluginItems}
+                      selected={selectedPlugins}
+                      onChange={setSelectedPlugins}
+                    />
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                {/* 技能多选（与 MCP / 插件同口径）。 */}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="outline" className="rounded-full">
+                      <IconBook className="size-4" />
+                      <span className="hidden sm:block">
+                        技能{selectedSkills.length > 0 ? ` · ${selectedSkills.length}` : ""}
+                      </span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-72 p-2">
+                    <EditorResourcePicker
+                      label="技能"
+                      items={skillItems}
+                      selected={selectedSkills}
+                      onChange={setSelectedSkills}
+                    />
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </>
             )}
           </div>

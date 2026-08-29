@@ -1271,6 +1271,16 @@ async def _finalize_request_success_stats(
     )
 
 
+def _outputs_text(model_info: dict) -> bool:
+    """模型是否产出文本。缺失/非法 output_modalities 按文本处理（与 metadata 默认一致）。"""
+    modalities = model_info.get("output_modalities")
+    if isinstance(modalities, str):
+        modalities = [modalities]
+    if not isinstance(modalities, (list, tuple)) or not modalities:
+        return True
+    return "text" in [str(item).lower() for item in modalities if item]
+
+
 def _request_max_tokens(body: dict) -> int:
     raw = body.get("max_tokens")
     if raw in (None, ""):
@@ -1313,7 +1323,10 @@ async def _validate_chat_request(body: dict, api_key: str | None = None):
 
     requested_max_tokens = _request_max_tokens(body)
     model_info = await _get_model_info(model)
-    if requested_max_tokens and model_info:
+    # 生成类模型（图片/视频/语音）的输出不按 token 计量，元数据 max_tokens 对它们没有
+    # 约束意义；客户端顺带传来的 max_tokens 不应该把这类请求拦在门口。已有 model_info
+    # 时直接读它的 output_modalities，避免热路径上多一次元数据查找。
+    if requested_max_tokens and model_info and _outputs_text(model_info):
         model_max_tokens = model_info.get("max_tokens")
         if model_max_tokens and requested_max_tokens > model_max_tokens:
             logger.debug(body)

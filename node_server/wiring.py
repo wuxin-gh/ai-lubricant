@@ -25,15 +25,24 @@ def get_service() -> Optional[NodeService]:
 
 
 def _persist(section: str, key: str, value: str) -> None:
-    """Persist a security-critical value or refuse to start.
+    """Persist a security-critical value to ``.env`` or refuse to start.
 
     An ephemeral master key would make sealed credentials undecryptable after
     restart; an ephemeral token would make the data service unable to reconnect.
     """
+    env_name = _PERSIST_KEY_MAP.get((section, key))
+    if not env_name:
+        raise RuntimeError(f"cannot persist unknown {section}.{key}")
     try:
-        update_ini_section(section, {key: value})
+        update_ini_section(section, {env_name: value})
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"cannot persist {key} to env.ini: {exc}") from exc
+        raise RuntimeError(f"cannot persist {key} to .env: {exc}") from exc
+
+
+_PERSIST_KEY_MAP = {
+    ("monkeycode", "node_credential_encryption_key"): "NODE_CREDENTIAL_ENCRYPTION_KEY",
+    ("monkeycode", "node_control_token"): "NODE_CONTROL_TOKEN",
+}
 
 
 def _master_key() -> bytes:
@@ -80,6 +89,11 @@ def mount(app) -> bool:
 
     from .connect_stream import node_connect_asgi
     from .stream_follow import follow_node_session_asgi
+    from .stream_follow_toolrun import follow_tool_run_asgi
+    from .stream_follow_json import (
+        follow_node_session_json_asgi,
+        follow_tool_run_json_asgi,
+    )
     from starlette.routing import Route
 
     class _NodeConnectASGI:
@@ -92,15 +106,43 @@ def mount(app) -> bool:
             if scope.get("type") == "http":
                 await follow_node_session_asgi(scope, receive, send, service)
 
+    class _FollowToolRunASGI:
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http":
+                await follow_tool_run_asgi(scope, receive, send, service)
+
+    class _FollowSessionJSONASGI:
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http":
+                await follow_node_session_json_asgi(scope, receive, send, service, api_token=api_token)
+
+    class _FollowToolRunJSONASGI:
+        async def __call__(self, scope, receive, send) -> None:
+            if scope.get("type") == "http":
+                await follow_tool_run_json_asgi(scope, receive, send, service, api_token=api_token)
+
     app.router.routes.insert(0, Route(
         "/agentcompose.v2.NodeService/NodeConnect", _NodeConnectASGI(), methods=["POST"]
     ))
     app.router.routes.insert(1, Route(
         "/agentcompose.v2.NodeService/FollowNodeSession", _FollowSessionASGI(), methods=["POST"]
     ))
+    app.router.routes.insert(2, Route(
+        "/agentcompose.v2.NodeService/FollowToolRun", _FollowToolRunASGI(), methods=["POST"]
+    ))
+    # NDJSON variants of the two follow streams (for the data service's node
+    # client, which must not link the generated protobuf bindings). Same events,
+    # one JSON object per line instead of Connect envelope + protobuf.
+    app.router.routes.insert(3, Route(
+        "/agentcompose.v2.NodeService/FollowNodeSessionJSON", _FollowSessionJSONASGI(), methods=["POST"]
+    ))
+    app.router.routes.insert(4, Route(
+        "/agentcompose.v2.NodeService/FollowToolRunJSON", _FollowToolRunJSONASGI(), methods=["POST"]
+    ))
 
     from .scripts import build_scripts_router
     from .binaries import build_public_binaries_router
+    from .git_proxy import build_git_proxy_router
     from .tunnel import build_tunnel_router
     from .terminal_gateway import build_control_terminal_router
     from .node_proxy_gateway import build_node_proxy_router
@@ -112,6 +154,7 @@ def mount(app) -> bool:
     # the /api/v1/public/nodes/* download routes must live here, not only on the
     # data service.
     app.include_router(build_public_binaries_router())
+    app.include_router(build_git_proxy_router())
     app.include_router(build_tunnel_router(get_service, api_token=api_token))
     app.include_router(build_control_terminal_router(service, api_token))
     app.include_router(build_node_proxy_router(get_service, api_token))

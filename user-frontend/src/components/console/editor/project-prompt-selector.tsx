@@ -92,7 +92,7 @@ export function ProjectPromptSelector({
     <div className="grid gap-2">
       <Label>项目提示词</Label>
       <select
-        className="h-9 rounded-md border bg-background px-3 text-sm"
+        className="h-11 rounded-md border bg-background px-3 text-sm"
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={loading}

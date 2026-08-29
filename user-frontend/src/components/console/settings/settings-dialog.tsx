@@ -2,10 +2,8 @@
 
 import * as React from "react"
 import {
-  Bell,
   Server,
   Settings,
-  FileText,
 } from "lucide-react"
 import { IconPasswordFingerprint } from "@tabler/icons-react"
 
@@ -41,8 +39,6 @@ import {
 
 import Nodes from "./nodes"
 import Identities from "./identities"
-import Notifications from "./notifications"
-import ProjectPromptsSettings from "./project-prompts"
 import { useTranslation } from "react-i18next"
 
 // 系统镜像 / 宿主机 / 开发环境三个分区已合并为只读「节点」分区：任务运行时改为
@@ -50,12 +46,12 @@ import { useTranslation } from "react-i18next"
 // MCP 与工具 tab 已移除：MCP 服务提到侧栏顶级页面（/console/mcp）单独管理。
 // 「AI 大模型」用户私有模型配置已下线：模型现在由编辑器/会话配置决定，平台模型
 // 治理保留在管理端（ModelRouting / ModelMetadata / API Key 名单）。
-// 「项目提示词」tab：复用 /api/v1/users/project-prompts，系统启用项只读 + 私有项 CRUD。
+// 「项目提示词」tab 已从用户设置弹框移除：编辑器配置弹框里的项目提示词选择器仍可
+// 切换/管理私有提示词，系统提示词资源管理保留在管理端 PromptResourcePanel。
+// 「通知」tab 已移除：通知中心（列表/渠道/订阅）统一到 /console/notifications 页。
 const SETTINGS_NAV = [
   { id: "identities", icon: IconPasswordFingerprint, fallback: "Git 身份" },
   { id: "nodes", icon: Server, fallback: "节点" },
-  { id: "project-prompts", icon: FileText, fallback: "项目提示词" },
-  { id: "notifications", icon: Bell, fallback: "通知" },
 ] as const
 
 type SettingsSectionId = (typeof SETTINGS_NAV)[number]["id"]
@@ -66,10 +62,6 @@ function SettingsContent({ section }: { section: SettingsSectionId }) {
       return <Identities />
     case "nodes":
       return <Nodes />
-    case "project-prompts":
-      return <ProjectPromptsSettings />
-    case "notifications":
-      return <Notifications />
     default:
       return <Identities />
   }

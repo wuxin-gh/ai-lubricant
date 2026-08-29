@@ -8,6 +8,7 @@
 
 from security.event_log import log_security_event, log_security_events
 from security.masking import (
+    is_sensitive_header,
     mask_authorization_header,
     mask_credentials,
     mask_secret_value,
@@ -25,6 +26,7 @@ __all__ = [
     "ScanRequest",
     "ScanResult",
     "log_security_event",
+    "is_sensitive_header",
     "log_security_events",
     "mask_authorization_header",
     "mask_credentials",

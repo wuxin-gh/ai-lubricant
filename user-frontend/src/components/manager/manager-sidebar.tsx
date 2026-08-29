@@ -3,6 +3,7 @@ import { Link } from "react-router-dom"
 import { useTranslation } from "react-i18next"
 
 import { useAppRuntime } from "@/components/app-runtime-provider"
+import { publicUrl } from "@/utils/public-url"
 import NavManager from "@/components/manager/nav-manager"
 import {
   Sidebar,
@@ -29,7 +30,7 @@ export default function ManagerSidebar({
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" asChild>
               <Link to={brandTarget}>
-                <img src="/ai-lubricant.svg" alt="Ai Lubricant" className="size-8" />
+                <img src={publicUrl("/ai-lubricant.svg")} alt="Ai Lubricant" className="size-8" />
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-medium">Ai Lubricant</span>
                   <span className="truncate text-xs">{t("managerShell.brand.subtitle")}</span>

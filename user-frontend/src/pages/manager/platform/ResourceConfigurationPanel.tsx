@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react"
 import { RefreshCw, Save } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
-import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { fetchMarketIndex, fetchMarketManifest } from "@/api/marketplaceRaw"
 import {
@@ -21,11 +19,12 @@ import type { ProxyEntry } from "@/@admin-port/api/proxyPool"
 import { toast } from "sonner"
 
 /**
- * 资源中心「配置」Tab：市场仓库源配置 + 版本与更新信息 + 渠道目录自动同步。
+ * 资源中心「配置」Tab：市场仓库源配置 + 节点程序版本信息。
  *
  * 市场仓库、节点程序版本、渠道目录同步共用同一个 GitHub 市场仓库，所以只有这一份
  * 源配置（存 DB 主配置，改完热更新）。token 只显示「是否已配」，不回显明文。
- * 版本/更新日期/版本说明来自市场 raw（GitHub 下载），不是本地库。
+ * 版本/更新日期/版本说明来自市场 raw（GitHub 下载），不是本地库；点「立即更新」只刷新
+ * 这份版本信息，不修改仓库内容。渠道模板目录由后端每小时自动同步，不在配置内展示。
  */
 
 function FormField({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
@@ -46,17 +45,37 @@ export function ResourceConfigurationPanel() {
   const [error, setError] = useState<string | null>(null)
 
   const [repoUrl, setRepoUrl] = useState("")
-  const [githubBranch, setGithubBranch] = useState("")
-  const [modules, setModules] = useState("")
-  const [indexName, setIndexName] = useState("")
   const [proxyId, setProxyId] = useState("")
   const [tokenInput, setTokenInput] = useState("")
-  const [autoSync, setAutoSync] = useState(true)
-  const [syncInterval, setSyncInterval] = useState(10)
 
-  // 只读版本信息（市场 raw）。
+  // 只读版本信息（市场 raw）。渠道模板信息不在配置内展示，由后端每小时自动同步。
   const [nodeVersion, setNodeVersion] = useState<{ version?: string; updated_at?: string; notes?: string } | null>(null)
-  const [channelCount, setChannelCount] = useState<number | null>(null)
+  const [versionRefreshing, setVersionRefreshing] = useState(false)
+
+  const refreshVersion = useCallback(async () => {
+    setVersionRefreshing(true)
+    try {
+      const nodeIdx = await fetchMarketIndex("node-versions", true).catch(() => [])
+      // index 不保证按版本号排序：按 latest_version 取最大，而不是直接取第一条。
+      // 版本号形如 20260816-0846（YYYYMMDD-HHMM），字符串序即时间序，够用。
+      const latest = [...nodeIdx]
+        .filter((it) => it.latest_version)
+        .sort((a, b) => String(b.latest_version).localeCompare(String(a.latest_version)))[0]
+      if (latest?.id) {
+        const manifest = await fetchMarketManifest("node-versions", latest.id, true).catch(() => null)
+        const extra = (manifest || {}) as Record<string, unknown>
+        setNodeVersion({
+          version: String(manifest?.version || latest.latest_version || ""),
+          updated_at: String(extra.updated_at || ""),
+          notes: String(extra.version_notes || extra.release_notes || ""),
+        })
+      } else {
+        setNodeVersion(null)
+      }
+    } finally {
+      setVersionRefreshing(false)
+    }
+  }, [])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -69,36 +88,16 @@ export function ResourceConfigurationPanel() {
       setConfig(source)
       setProxies(proxyResp.proxies || [])
       setRepoUrl(source.repo_url)
-      setGithubBranch(source.github_branch)
-      setModules(source.modules)
-      setIndexName(source.index_name)
       setProxyId(source.proxy_id)
-      setAutoSync(source.auto_sync_enabled)
-      setSyncInterval(source.sync_interval_minutes)
       setTokenInput("")
-
-      // 版本/更新信息：直读市场 raw（与市场展示同源）。
-      const nodeIdx = await fetchMarketIndex("node-versions", true).catch(() => [])
-      const latest = nodeIdx[0]
-      if (latest?.id) {
-        const manifest = await fetchMarketManifest("node-versions", latest.id, true).catch(() => null)
-        const extra = (manifest || {}) as Record<string, unknown>
-        setNodeVersion({
-          version: String(manifest?.version || latest.latest_version || ""),
-          updated_at: String(extra.updated_at || ""),
-          notes: String(extra.version_notes || extra.release_notes || ""),
-        })
-      } else {
-        setNodeVersion(null)
-      }
-      const channelsIdx = await fetchMarketIndex("channels", true).catch(() => [])
-      setChannelCount(channelsIdx.length)
+      // 版本信息单独刷新，便于「立即更新」按钮复用同一段逻辑。
+      await refreshVersion()
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载市场源配置失败")
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [refreshVersion])
 
   useEffect(() => { void load() }, [load])
 
@@ -108,12 +107,7 @@ export function ResourceConfigurationPanel() {
     try {
       await updateMarketplaceSourceConfig({
         repo_url: repoUrl.trim(),
-        github_branch: githubBranch.trim(),
-        modules: modules.trim(),
-        index_name: indexName.trim(),
         proxy_id: proxyId,
-        auto_sync_enabled: autoSync,
-        sync_interval_minutes: syncInterval,
         // 留空=不改原 token；填了才下发。
         ...(tokenInput.trim() ? { github_token: tokenInput.trim() } : {}),
       })
@@ -131,6 +125,7 @@ export function ResourceConfigurationPanel() {
   }
 
   const effective = config?.effective
+  void effective // 预留：源配置生效态当前不在卡片展示，保留字段以备后续只读回显
 
   return (
     <div className="space-y-4">
@@ -148,9 +143,6 @@ export function ResourceConfigurationPanel() {
             <Input value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} placeholder={config?.default_repo_url} />
           </FormField>
           <div className="grid gap-4 md:grid-cols-2">
-            <FormField label="分支">
-              <Input value={githubBranch} onChange={(e) => setGithubBranch(e.target.value)} placeholder="main" />
-            </FormField>
             <FormField label="市场拉取代理" hint="raw / release 下载走这个代理；留空直连 GitHub。">
               <NativeSelect value={proxyId} onChange={(e) => setProxyId(e.target.value)}>
                 <NativeSelectOption value="">不使用代理，直接连接 GitHub</NativeSelectOption>
@@ -161,58 +153,41 @@ export function ResourceConfigurationPanel() {
                 ))}
               </NativeSelect>
             </FormField>
-          </div>
-          <div className="grid gap-4 md:grid-cols-2">
-            <FormField label="模块列表" hint="逗号分隔，决定仓库暴露哪些模块。">
-              <Input value={modules} onChange={(e) => setModules(e.target.value)} placeholder="mcp,plugins,skills,channels,prompts,node-versions" />
+            <FormField
+              label="写入 Token"
+              hint={config?.github_token_set
+                ? "已配置（留空保存则保持不变）；需要更换时粘贴新 token。"
+                : "未配置：市场可看但不可管理（新建/发布/删除需要 token）。"}
+            >
+              <Input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder={config?.github_token_set ? "••••••（留空不改）" : "粘贴具备 Contents 读写权限的 GitHub token"}
+              />
             </FormField>
-            <FormField label="索引文件名">
-              <Input value={indexName} onChange={(e) => setIndexName(e.target.value)} placeholder="index.json" />
-            </FormField>
           </div>
-          <FormField
-            label="写入 Token"
-            hint={config?.github_token_set
-              ? "已配置（留空保存则保持不变）；需要更换时粘贴新 token。"
-              : "未配置：市场可看但不可管理（新建/发布/删除需要 token）。"}
-          >
-            <Input
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder={config?.github_token_set ? "••••••（留空不改）" : "粘贴具备 Contents 读写权限的 GitHub token"}
-            />
-          </FormField>
-          {effective && (
-            <div className="space-y-1 rounded-md border bg-muted/30 p-3 text-xs">
-              <div className="font-medium">当前生效</div>
-              <div className="break-all text-muted-foreground">
-                {effective.repo_url || config?.default_repo_url} @ {effective.branch}
-              </div>
-              <div className="flex flex-wrap gap-2 pt-1">
-                <Badge variant={effective.enabled ? "default" : "secondary"}>{effective.enabled ? "市场可看" : "未启用"}</Badge>
-                <Badge variant={effective.writable ? "default" : "outline"}>{effective.writable ? "可管理" : "只读"}</Badge>
-                <Badge variant="outline">{effective.owner || "-"}/{effective.repo || "-"}</Badge>
-              </div>
-            </div>
-          )}
         </CardContent>
       </Card>
 
       <Card className="shadow-none">
         <CardHeader className="pb-3"><CardTitle className="text-base">版本与更新</CardTitle></CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="rounded-md border bg-muted/20 p-3 text-sm">
+          <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 p-3 text-sm">
+            <div className="min-w-0">
               <div className="text-xs text-muted-foreground">节点程序版本</div>
-              <div className="mt-1 font-medium">{nodeVersion?.version ? `v${nodeVersion.version}` : "市场尚未发布"}</div>
+              <div className="mt-1 truncate font-medium">{nodeVersion?.version ? `v${nodeVersion.version}` : "市场尚未发布"}</div>
               <div className="text-xs text-muted-foreground">更新日期：{nodeVersion?.updated_at || "-"}</div>
             </div>
-            <div className="rounded-md border bg-muted/20 p-3 text-sm">
-              <div className="text-xs text-muted-foreground">渠道模板</div>
-              <div className="mt-1 font-medium">{channelCount === null ? "-" : `${channelCount} 个已发布`}</div>
-              <div className="text-xs text-muted-foreground">按下方周期同步到本地缓存</div>
-            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={versionRefreshing}
+              onClick={() => void refreshVersion()}
+            >
+              {versionRefreshing ? <Spinner className="mr-1 size-4" /> : <RefreshCw className="mr-1 size-4" />}
+              重新读取
+            </Button>
           </div>
           {nodeVersion?.notes ? (
             <div className="rounded-md border p-3">
@@ -220,28 +195,6 @@ export function ResourceConfigurationPanel() {
               <Textarea readOnly value={nodeVersion.notes} className="mt-2 resize-y font-mono text-xs" rows={4} />
             </div>
           ) : null}
-        </CardContent>
-      </Card>
-
-      <Card className="shadow-none">
-        <CardHeader className="pb-3"><CardTitle className="text-base">渠道目录自动同步</CardTitle></CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex items-center justify-between rounded-lg border p-3">
-            <div>
-              <div className="text-sm font-medium">自动同步</div>
-              <div className="text-xs text-muted-foreground">关闭后不再按周期拉取，仍可在添加渠道页手动刷新。</div>
-            </div>
-            <Switch checked={autoSync} onCheckedChange={setAutoSync} />
-          </div>
-          <FormField label="同步周期（分钟）" hint="从市场 channels 模块同步到本地缓存的间隔，1–1440。">
-            <Input
-              type="number"
-              min={1}
-              max={1440}
-              value={String(syncInterval)}
-              onChange={(e) => setSyncInterval(Math.max(1, Math.min(1440, Number(e.target.value) || 10)))}
-            />
-          </FormField>
         </CardContent>
       </Card>
 

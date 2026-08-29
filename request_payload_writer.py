@@ -27,6 +27,9 @@ _PAYLOAD_FIELDS = (
     "response_headers",
 )
 
+_HEADER_FIELDS = frozenset({"request_headers", "router_request_headers", "response_headers"})
+
+# body 内的凭据字段：精确匹配，避免 max_tokens/prompt_tokens 之类被误判。
 _SENSITIVE_KEYS = {"authorization", "cookie", "x-api-key", "proxy-authorization", "token", "password", "secret"}
 
 
@@ -179,12 +182,22 @@ class RequestPayloadWriter:
         await self._client.insert_events(events)
 
     def _sanitize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return {key: self._sanitize_value(key, value) for key, value in payload.items()}
+        return {
+            key: self._sanitize_dict(value)
+            if key in _HEADER_FIELDS and isinstance(value, dict)
+            else self._sanitize_value(key, value)
+            for key, value in payload.items()
+        }
 
     def _sanitize_value(self, key: str, value: Any) -> Any:
-        if "authorization" in key.lower():
-            from security import sanitize_header_value
-            return sanitize_header_value(key, value)
+        """遮蔽 body 内的凭据字段 —— 整体 ***，且只认精确键名。
+
+        与 header 的处理有意不同：
+        - 整体遮蔽：body 里的凭据是「被传输的内容」而非「本次用的哪把 key」，
+          排查渠道不需要认出它，保留片段只是白送泄露面。
+        - 精确键名：body 里 ``max_tokens``/``prompt_tokens`` 等含 "token" 但不是凭据，
+          子串匹配会把用量数字也遮成星号。
+        """
         if key.lower() in _SENSITIVE_KEYS:
             return "***"
         if isinstance(value, dict):
@@ -194,14 +207,16 @@ class RequestPayloadWriter:
         return value
 
     def _sanitize_dict(self, data: dict[str, Any]) -> dict[str, Any]:
-        from security import sanitize_header_value
+        """遮蔽 header 字典 —— 按 header 名子串判定，覆盖各上游协议的认证头。
+
+        各协议认证头名字不统一（anthropic 用 x-api-key、gemini 用 x-goog-api-key、
+        openai/responses 用 Authorization，spec 渠道还能自定义），穷举列表必漏，
+        故这里统一交给 security 的敏感头判定。
+        """
+        from security import is_sensitive_header, sanitize_header_value
 
         return {
-            k: sanitize_header_value(k, v)
-            if "authorization" in k.lower()
-            else "***"
-            if k.lower() in _SENSITIVE_KEYS
-            else v
+            k: sanitize_header_value(k, v) if is_sensitive_header(k) else v
             for k, v in data.items()
         }
 

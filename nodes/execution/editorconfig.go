@@ -77,6 +77,14 @@ func (m *sessionManager) writeMCPConfig(session *nodeSession, mcps []*agentcompo
 	if err := writeRuntimeMCPConfig(session.stateRoot, mcps); err != nil {
 		return err
 	}
+	// The provider-native copy lives in HOME. When HOME is SHARED across tasks,
+	// writing it would put this task's freshly minted MCP tokens in a directory
+	// concurrent tasks read — and each task's write would clobber the previous
+	// one's. The runtime reads the stateRoot copy above (per session, private),
+	// so skipping the native copy costs nothing but the credential leak.
+	if session.spec != nil && isSharedEnv(session.spec) {
+		return nil
+	}
 	switch normalizeProvider(session.provider) {
 	case "codex":
 		return writeCodexMCPConfig(session.home, mcps)
@@ -214,12 +222,17 @@ func writeCodexRuntimeConfig(home string, llm *agentcomposev2.NodeLLMConfig) err
 		return fmt.Errorf("create codex config dir: %w", err)
 	}
 	wireAPI := normalizeWireAPI(llm.GetProtocol())
+	reasoningEffort := strings.TrimSpace(llm.GetExtra()["REASONING_EFFORT"])
 	// Preserve any managed MCP block already on disk when rewriting the head.
 	existing, _ := os.ReadFile(path)
 	managed := extractManagedTextBlock(string(existing), codexManagedMCPStart, codexManagedMCPEnd)
 	head := fmt.Sprintf(`model_provider = "agent_compose"
 model = %q
-
+`, model)
+	if reasoningEffort != "" {
+		head += fmt.Sprintf("model_reasoning_effort = %q\n", reasoningEffort)
+	}
+	head += fmt.Sprintf(`
 [model_providers.agent_compose]
 name = "agent-compose"
 base_url = %q
@@ -234,7 +247,7 @@ inherit = "all"
 
 [history]
 persistence = "save-all"
-`, model, baseURL, llmKeyEnvVar, wireAPI)
+`, baseURL, llmKeyEnvVar, wireAPI)
 	out := head
 	if managed != "" {
 		out += "\n" + managed + "\n"
@@ -475,11 +488,73 @@ func writeClaudeMCPConfig(home string, mcps []*agentcomposev2.MCPServerSpec) err
 
 // ── skills / plugins sync ─────────────────────────────────────────────────────
 
-// runtimeSkillsDir is the directory agent-compose-runtime's runners look in for
-// skill metadata (home/.agents/skills/<name>/SKILL.md). Keep in sync with the
-// runners in runtime/javascript/src.
-func runtimeSkillsDir(home string) string {
+// runtimeSkillsDir is the directory the provider runner looks in for skill
+// metadata. Claude Code's SDK discovers skills at ~/.claude/skills/<name>/
+// SKILL.md (loaded via the 'user' setting source), so claude sessions mirror
+// there; the other providers' runners still read home/.agents/skills. Keep in
+// sync with the runners in runtime/javascript/src.
+func runtimeSkillsDir(home, provider string) string {
+	if normalizeProvider(provider) == "claude" {
+		return filepath.Join(home, ".claude", "skills")
+	}
 	return filepath.Join(home, ".agents", "skills")
+}
+
+// runtimePluginsDir is the scan point for local plugin packages the runtime
+// hands to the provider. Claude's SDK takes them as {type:'local', path} from
+// home/.agents/plugins; Gemini discovers extensions at ~/.gemini/extensions.
+// A package laid down with the matching manifest is loaded wholesale by the
+// provider, which is how multi-skill repos (e.g. obra/superpowers) reach the
+// session without per-skill plumbing. Keep in sync with the runners in
+// runtime/javascript/src.
+func runtimePluginsDir(home, provider string) string {
+	if normalizeProvider(provider) == "gemini" {
+		return filepath.Join(home, ".gemini", "extensions")
+	}
+	return filepath.Join(home, ".agents", "plugins")
+}
+
+// ensureCodexMarketplaceManifest makes a package discoverable by
+// `codex plugin marketplace add`. Codex requires `.agents/plugins/marketplace.json`
+// at the package root; a self-marketed package (obra/superpowers) already has it,
+// so this is a no-op. A bare `.codex-plugin/plugin.json` package gets a wrapper
+// generated that points source.url at "./" so the CLI loads the whole root.
+func ensureCodexMarketplaceManifest(pkgDir, name string) error {
+	manifest := filepath.Join(pkgDir, ".agents", "plugins", "marketplace.json")
+	if _, err := os.Stat(manifest); err == nil {
+		return nil // package ships its own marketplace manifest
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat marketplace manifest: %w", err)
+	}
+	// Only wrap packages that declare themselves as a Codex plugin.
+	pluginJSON := filepath.Join(pkgDir, ".codex-plugin", "plugin.json")
+	if _, err := os.Stat(pluginJSON); err != nil {
+		return nil // not a codex plugin package; skill/repo path handles it
+	}
+	wrapper := map[string]any{
+		"name": name,
+		"plugins": []map[string]any{
+			{
+				"name": name,
+				"source": map[string]any{"source": "url", "url": "./"},
+				"policy": map[string]any{
+					"installation":   "AVAILABLE",
+					"authentication": "ON_INSTALL",
+				},
+			},
+		},
+	}
+	data, err := json.MarshalIndent(wrapper, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal marketplace wrapper: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o755); err != nil {
+		return fmt.Errorf("create marketplace dir: %w", err)
+	}
+	if err := os.WriteFile(manifest, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write marketplace wrapper: %w", err)
+	}
+	return nil
 }
 
 // syncSkills makes the session's skill set match the desired list exactly:
@@ -501,9 +576,11 @@ func (m *sessionManager) syncSkills(session *nodeSession, skills []*agentcompose
 		if err := m.fetchResource(session, skillSource(skill), nodeDest); err != nil {
 			return fmt.Errorf("skill %s: %w", name, err)
 		}
-		// The runtime discovers skills at home/.agents/skills; mirror there so a
-		// skill fetched by the node actually reaches the provider runner.
-		runtimeDest := filepath.Join(runtimeSkillsDir(session.home), safe)
+		// Mirror the fetched skill into the provider runner's discovery dir so a
+		// skill the node pulled down actually reaches the CLI/SDK. Claude Code's
+		// SDK discovers ~/.claude/skills/<name>/SKILL.md via the 'user' setting
+		// source; the other providers' runners read home/.agents/skills.
+		runtimeDest := filepath.Join(runtimeSkillsDir(session.home, session.provider), safe)
 		if err := os.MkdirAll(filepath.Dir(runtimeDest), 0o755); err != nil {
 			return fmt.Errorf("create runtime skills dir: %w", err)
 		}
@@ -515,16 +592,18 @@ func (m *sessionManager) syncSkills(session *nodeSession, skills []*agentcompose
 	if err := pruneResourceDir(session.skillsDir, desired); err != nil {
 		return fmt.Errorf("prune node skills dir: %w", err)
 	}
-	if err := pruneResourceDir(runtimeSkillsDir(session.home), desired); err != nil {
+	if err := pruneResourceDir(runtimeSkillsDir(session.home, session.provider), desired); err != nil {
 		return fmt.Errorf("prune runtime skills dir: %w", err)
 	}
 	return nil
 }
 
 // syncPlugins makes the session's plugin set match the desired list exactly,
-// mirroring syncSkills' semantics for the node-managed plugins dir. (The runtime
-// does not yet consume plugins from a known path for any provider; this keeps
-// the on-disk set correct so a future runtime hook picks it up.)
+// mirroring syncSkills' semantics for the node-managed plugins dir, and mirrors
+// each package into home/.agents/plugins so the runtime can hand it to the
+// Claude Agent SDK as {type:'local', path}. The SDK loads a package wholesale
+// (commands, agents, skills, hooks) from its .claude-plugin/plugin.json, which
+// is what makes a multi-skill repo usable without per-skill plumbing.
 func (m *sessionManager) syncPlugins(session *nodeSession, plugins []*agentcomposev2.NodePluginSpec) error {
 	desired := map[string]bool{}
 	for _, plugin := range plugins {
@@ -533,12 +612,36 @@ func (m *sessionManager) syncPlugins(session *nodeSession, plugins []*agentcompo
 			continue
 		}
 		desired[name] = true
-		dest := filepath.Join(session.pluginsDir, sanitizeSessionDir(name))
+		safe := sanitizeSessionDir(name)
+		dest := filepath.Join(session.pluginsDir, safe)
 		if err := m.fetchResource(session, resourceSource{url: strings.TrimSpace(plugin.GetUrl())}, dest); err != nil {
 			return fmt.Errorf("plugin %s: %w", name, err)
 		}
+		runtimeDest := filepath.Join(runtimePluginsDir(session.home, session.provider), safe)
+		if err := os.MkdirAll(filepath.Dir(runtimeDest), 0o755); err != nil {
+			return fmt.Errorf("create runtime plugins dir: %w", err)
+		}
+		if err := replaceTree(dest, runtimeDest); err != nil {
+			return fmt.Errorf("mirror plugin %s to runtime dir: %w", name, err)
+		}
+		// Codex loads plugins through `codex plugin marketplace add <root>`, which
+		// requires a `.agents/plugins/marketplace.json` at the root. A package
+		// that ships only `.codex-plugin/plugin.json` (no marketplace manifest)
+		// gets a wrapper generated here so the CLI can still discover it.
+		if normalizeProvider(session.provider) == "codex" {
+			if err := ensureCodexMarketplaceManifest(runtimeDest, name); err != nil {
+				// Non-fatal: the plugin just won't register; don't block the session.
+				fmt.Fprintf(os.Stderr, "[syncPlugins] codex marketplace manifest for %s: %v\n", name, err)
+			}
+		}
 	}
-	return pruneResourceDir(session.pluginsDir, desired)
+	if err := pruneResourceDir(session.pluginsDir, desired); err != nil {
+		return fmt.Errorf("prune node plugins dir: %w", err)
+	}
+	if err := pruneResourceDir(runtimePluginsDir(session.home, session.provider), desired); err != nil {
+		return fmt.Errorf("prune runtime plugins dir: %w", err)
+	}
+	return nil
 }
 
 // pruneResourceDir removes every immediate child directory whose name (after
@@ -660,7 +763,9 @@ func (m *sessionManager) fetchResource(session *nodeSession, src resourceSource,
 // copies it to the session dest. On a cache hit (same digest) no network is used.
 //
 // 缓存布局：cacheRoot/<key>/content/  放真正要 copy 到会话目录的解包结果；
-//          cacheRoot/<key>/.ready    是标记文件，与 content 同级而不在内部，
+//
+//	cacheRoot/<key>/.ready    是标记文件，与 content 同级而不在内部，
+//
 // 因此 copyTree(content -> dest) 不会把 .ready 带进会话的 skill 目录。
 // <key> 优先用 src.digest；未知时用 url 兜底键，下载后读取响应头 X-Resource-Digest
 // 写回（见 downloadAndExtract 的返回），下次同 url 仍命中。

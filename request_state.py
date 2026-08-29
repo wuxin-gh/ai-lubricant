@@ -69,6 +69,10 @@ class RequestContext:
     client_request_path: str | None = None
 
     is_test: bool = False
+    # 定时检测模式：与 is_test 同样绕过选路/预占（冻结键不再拦测试），但失败时走与正常请求
+    # 完全一致的冻结/健康度收口。is_test 失败不冻结。
+    # 「失败刷新冻结周期」不随请求传递，由失败对象所属渠道的 freeze_policy 在冻结写入点判定。
+    is_probe: bool = False
 
     # 客户端可见的稳定模型名（模型组请求下固定），随 attempt 传递给协议改写
     stable_response_model: str | None = None

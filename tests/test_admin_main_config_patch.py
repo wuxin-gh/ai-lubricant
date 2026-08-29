@@ -13,6 +13,30 @@ if str(_PROJ) not in sys.path:
     sys.path.insert(0, str(_PROJ))
 
 import admin
+import config
+
+
+def test_allow_token_reservation_overflow_defaults_on(monkeypatch):
+    monkeypatch.setattr(config.Config, "_load", classmethod(lambda cls: {}))
+    assert config.Config.allow_token_reservation_overflow() is True
+
+
+def test_allow_token_reservation_overflow_explicit_false(monkeypatch):
+    monkeypatch.setattr(
+        config.Config,
+        "_load",
+        classmethod(lambda cls: {"rate_limit": {"allow_token_reservation_overflow": False}}),
+    )
+    assert config.Config.allow_token_reservation_overflow() is False
+
+
+def test_main_config_patch_allows_token_reservation_overflow():
+    merged = admin._merge_main_config_patch(
+        {"rate_limit": {"status_codes": [429], "allow_token_reservation_overflow": True}},
+        {"rate_limit": {"allow_token_reservation_overflow": False}},
+    )
+    assert merged["rate_limit"]["status_codes"] == [429]
+    assert merged["rate_limit"]["allow_token_reservation_overflow"] is False
 
 
 def test_main_config_patch_preserves_unrelated_and_nested_siblings():

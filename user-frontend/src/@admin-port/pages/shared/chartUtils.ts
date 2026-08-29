@@ -56,13 +56,16 @@ export function formatValue(value: number, decimals = 0): string {
   return formatCount(value)
 }
 
-export type TimePreset = 'today' | '1d' | '7d' | '14d' | '30d' | '90d'
+export type TimePreset = '1h' | '3h' | 'today' | '1d' | '7d' | '14d' | '15d' | '30d' | '90d'
 
 export function presetToRange(preset: TimePreset): { start: string; end: string } {
   const end = new Date()
   const start = new Date(end)
   if (preset === 'today') {
     start.setHours(0, 0, 0, 0)
+  } else if (preset.endsWith('h')) {
+    const hours = Number(preset.replace('h', ''))
+    start.setTime(end.getTime() - hours * 3_600_000)
   } else {
     const days = Number(preset.replace('d', ''))
     start.setTime(end.getTime() - days * 86_400_000)

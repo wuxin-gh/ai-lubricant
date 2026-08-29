@@ -8,13 +8,13 @@ from monkeycode_compat.marketplace import channel_catalog
 
 def test_catalog_always_merges_custom_system_and_remote(monkeypatch):
     channel_catalog.configure_builtin_loader(lambda: [{
-        "id": "qwen", "name": "通义千问", "description": "Qwen", "tags": [],
-        "builtin_type": "qwen", "preset": {"remark": "old", "billing_mode": "token"},
+        "id": "demo", "name": "Demo", "description": "D", "tags": [],
+        "builtin_type": "demo", "preset": {"remark": "old", "billing_mode": "token"},
     }])
     monkeypatch.setattr(channel_catalog, "_snapshot", {
         "remote_items": [{
-            "id": "qwen-channel", "name": "千问渠道", "description": "new", "tags": ["推荐"],
-            "builtin_type": "qwen", "preset": {"remark": "new"},
+            "id": "demo-channel", "name": "Demo 渠道", "description": "new", "tags": ["推荐"],
+            "builtin_type": "demo", "preset": {"remark": "new"},
         }, {
             "id": "vendor", "name": "Vendor", "description": "V", "tags": [],
             "builtin_type": "", "preset": {"billing_mode": "request"},
@@ -29,11 +29,11 @@ def test_catalog_always_merges_custom_system_and_remote(monkeypatch):
     result = asyncio.run(channel_catalog.get_catalog())
     by_id = {item["id"]: item for item in result["items"]}
 
-    assert set(by_id) == {"custom", "qwen", "vendor"}
-    assert by_id["qwen"]["name"] == "千问渠道"
-    assert by_id["qwen"]["builtin_type"] == "qwen"
-    assert by_id["qwen"]["preset"]["billing_mode"] == "token"
-    assert by_id["qwen"]["preset"]["remark"] == "new"
+    assert set(by_id) == {"custom", "demo", "vendor"}
+    assert by_id["demo"]["name"] == "Demo 渠道"
+    assert by_id["demo"]["builtin_type"] == "demo"
+    assert by_id["demo"]["preset"]["billing_mode"] == "token"
+    assert by_id["demo"]["preset"]["remark"] == "new"
 
 
 def test_catalog_resolves_header_name_to_local_id(monkeypatch):

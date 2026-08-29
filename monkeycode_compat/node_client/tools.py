@@ -22,6 +22,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .approvals import (
     CONFIRMATION_TIMEOUT_SECONDS,
+    ApprovalDenied,
+    ApprovalTimeout,
     approval_registry,
     emit_confirmation_required,
 )
@@ -356,6 +358,7 @@ class TerminalCommandBatch:
         emit: Optional[EventSink],
         shell_flavor: str,
         auto_allow_keys: Optional[set[str]] = None,
+        timeout_seconds: int = CONFIRMATION_TIMEOUT_SECONDS,
     ) -> None:
         self._conversation_id = conversation_id
         self._node_id = node_id
@@ -363,10 +366,20 @@ class TerminalCommandBatch:
         self._emit = emit
         self._shell_flavor = shell_flavor
         self._auto_allow_keys = set(auto_allow_keys) if auto_allow_keys else set()
+        # 注册表到期时刻与本地 wait_for 必须同值，否则两边各按各的到期。
+        # 0 = 不过期，wait_for 侧转成 None（永久等待）。
+        self._timeout_seconds = int(timeout_seconds)
         # Ordered decisions for the current turn, consumed as the tool runs.
         # (command, "allow"|"deny", auto_allowed: bool)
         self._decisions: list[tuple[str, str, bool]] = []
         self._confirmation_id: str | None = None
+
+    def _wait_timeout(self) -> float | None:
+        """wait_for 的 timeout：恰好 0 表示不过期（None＝永久等待）。
+
+        与 ApprovalRegistry.create 同口径——负数不是哨兵，仍是「立即到期」。
+        """
+        return None if self._timeout_seconds == 0 else self._timeout_seconds
 
     async def prepare(self, tool_calls: list[dict]) -> None:
         """Scan a turn's tool calls and raise one approval if any command needs it."""
@@ -412,6 +425,7 @@ class TerminalCommandBatch:
             requester=self._caller,
             shell_flavor=self._shell_flavor,
             commands=commands,
+            timeout_seconds=self._timeout_seconds,
         )
         self._confirmation_id = action.confirmation_id
         message = (
@@ -421,15 +435,22 @@ class TerminalCommandBatch:
         await emit_confirmation_required(self._emit, action, message)
 
         try:
-            decision = await asyncio.wait_for(action.future, timeout=CONFIRMATION_TIMEOUT_SECONDS)
+            decision = await asyncio.wait_for(action.future, timeout=self._wait_timeout())
         except asyncio.TimeoutError:
-            decision = "deny"
+            # 超时中止本轮，而不是降级成 deny 让 agent_loop 继续喂给模型：
+            # 后者的表现就是「审批过期了却还在调模型」。
             action.resolved = "timeout"
+            raise ApprovalTimeout(action.confirmation_id, "node_shell_exec") from None
         finally:
             if action.resolved is None:
                 action.resolved = "interrupted"
-        outcome = "allow" if decision == "allow" else "deny"
-        self._decisions = [(c, outcome, False) for c in commands]
+        if decision == "allow":
+            self._decisions = [(c, "allow", False) for c in commands]
+            return
+        # 用户显式拒绝：与超时对称地中止本轮，而不是把 deny 记进 _decisions 让
+        # 工具返回 {"status":"denied"} 被 agent_loop 喂回模型续跑——那样用户看到
+        # 的就是「我已经拒绝了它还在跑」。raise 冒泡到 api.py 的 except ApprovalDenied。
+        raise ApprovalDenied(action.confirmation_id, "node_shell_exec") from None
 
     def decision_for(self, command: str) -> tuple[str, str | None, bool]:
         """Pop this command's pre-decided outcome; returns (outcome, confirmation_id, auto_allowed).
@@ -455,6 +476,7 @@ def register_node_shell_exec(
     shell_flavor: str = "unknown",
     executor: Optional[TerminalExecutor] = None,
     auto_allow_keys: Optional[set[str]] = None,
+    timeout_seconds: int = CONFIRMATION_TIMEOUT_SECONDS,
 ) -> "TerminalCommandBatch":
     """Register the terminal-bound node shell tool.
 
@@ -464,6 +486,8 @@ def register_node_shell_exec(
     current execution node's administrator-managed allow-list for
     ``shell_flavor``; a hit skips the approval card but the audit still records
     ``auto_allowed=True`` and dangerous structures still require approval.
+    ``timeout_seconds`` is the owning Agent's ``approval_timeout_seconds``
+    (0 = never expire); it drives both the registry expiry and the local wait.
     Returns the turn's :class:`TerminalCommandBatch`; pass it to
     ``on_tool_batch`` so a multi-command turn is approved all-or-nothing.
     """
@@ -477,6 +501,7 @@ def register_node_shell_exec(
         emit=emit,
         shell_flavor=shell_flavor,
         auto_allow_keys=auto_allow_keys,
+        timeout_seconds=timeout_seconds,
     )
 
     async def _run(command: str, *, auto_allowed: bool = False) -> dict[str, Any]:
@@ -542,15 +567,17 @@ def register_node_shell_exec(
             command=command,
             requester=caller,
             shell_flavor=shell_flavor,
+            timeout_seconds=batch._timeout_seconds,
         )
         message = "该命令可能修改系统、文件或网络，需要确认后才能在终端执行。"
         await emit_confirmation_required(emit, action, message)
 
         try:
-            decision = await asyncio.wait_for(action.future, timeout=CONFIRMATION_TIMEOUT_SECONDS)
+            decision = await asyncio.wait_for(action.future, timeout=batch._wait_timeout())
         except asyncio.TimeoutError:
-            decision = "timeout"
+            # 与批量路径同口径：超时中止本轮，不降级成 deny 让循环继续。
             action.resolved = "timeout"
+            raise ApprovalTimeout(action.confirmation_id, "node_shell_exec") from None
         finally:
             if action.resolved is None:
                 action.resolved = "interrupted"
@@ -560,7 +587,7 @@ def register_node_shell_exec(
                 "status": "denied",
                 "node_id": node_id,
                 "command": command,
-                "message": "确认超时，已自动拒绝" if decision == "timeout" else "命令已被拒绝",
+                "message": "命令已被拒绝",
             }
             await _audit(node_id, caller, conversation_id, command, result, shell_flavor, auto_allowed=False)
             return result

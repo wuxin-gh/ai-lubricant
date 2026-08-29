@@ -4,11 +4,22 @@ import react from "@vitejs/plugin-react"
 import { defineConfig, loadEnv } from "vite"
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const appEdition = process.env.VITE_APP_EDITION ?? env.VITE_APP_EDITION
   const electronBuild = process.env.ELECTRON === 'true'
   const devPort = 11180
+  // 生产构建的资源前缀。后端 main.py 把 dist 挂在 ``/admin-static``，且用
+  // catch-all 把所有未命中路径回退成 index.html——若 base 保持 ``/``，根路径
+  // 的 ``/assets/*.js``、``/iconfont.js`` 会被回退成 HTML，浏览器按 MIME 拒绝
+  // 执行。因此正式构建时把 base 指向 ``/admin-static/``，与挂载点对齐。
+  // ``vite dev``(command === 'serve') 不受影响：base 仍是 ``/``，静态资源由
+  // Vite dev server 直接伺服，pnpm dev 照常调试。electron 打包仍用相对路径。
+  const buildBase = electronBuild
+    ? './'
+    : command === 'build'
+      ? '/admin-static/'
+      : '/'
   const proxyBasicAuthUsername = env.PROXY_BASIC_AUTH_USERNAME?.trim()
   const proxyBasicAuthPassword = env.PROXY_BASIC_AUTH_PASSWORD?.trim()
   const proxyHeaders: Record<string, string> = {}
@@ -24,7 +35,7 @@ export default defineConfig(({ mode }) => {
   }
 
   return {
-    base: electronBuild ? './' : '/',
+    base: buildBase,
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

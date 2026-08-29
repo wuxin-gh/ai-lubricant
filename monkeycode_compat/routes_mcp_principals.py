@@ -4,7 +4,12 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+from mcp.api_common import (
+    PrincipalParamReq, ReplacePrincipalParamsReq,
+    SetPrincipalTokenStatusReq, _resync_builtin_principals,
+)
 
 from .deps import get_current_user
 from .models import User
@@ -16,6 +21,9 @@ class CreatePrincipalReq(BaseModel):
     name: str
     description: str = ""
     enabled: bool = True
+    # 用户侧可建 external / agent；task 由 Agent 入口/任务服务内部建。external 返回
+    # 明文 token 一次；agent 不返回明文（masked，仅 token_hint）。
+    usage_type: str = "external"
 
 
 class UpdatePrincipalReq(BaseModel):
@@ -24,30 +32,36 @@ class UpdatePrincipalReq(BaseModel):
     enabled: bool | None = None
 
 
-class SetTokenStatusReq(BaseModel):
-    status: str
-
-
-class GrantChildReq(BaseModel):
-    child_kind: str
-    child_id: int
-    child_name: str | None = None
-
-
-class PrincipalGrantReq(BaseModel):
-    resource_kind: str
-    resource_id: int
-    child_mode: str = "all"
-    enabled: bool = True
-    children: list[GrantChildReq] = Field(default_factory=list)
-
-
-class ReplaceGrantsReq(BaseModel):
-    grants: list[PrincipalGrantReq] = Field(default_factory=list)
+# param / token-status 模型已上提到 mcp.api_common（管理端与用户侧共用）。
+ParamReq = PrincipalParamReq
+SetTokenStatusReq = SetPrincipalTokenStatusReq
+ReplaceParamsReq = ReplacePrincipalParamsReq
 
 
 def _bad_request(exc: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc) or "请求参数无效")
+
+
+# agent/task principal 绑定的是用户自己的 Agent/任务，其权限本就该由用户在用户侧配置
+# （见 mcp_plugin_store.get_manageable_mcp_principal 注释：读已放行，写口径必须一致）。
+# 只有平台 external principal 才是纯管理端配置，用户侧只读。
+_USER_WRITABLE_MANAGEABLE_TYPES = ("agent", "task")
+
+
+@router.get("/runtime-address")
+async def runtime_address(user: User = Depends(get_current_user)) -> dict:
+    """返回当前用户可用的 MCP Runtime 接入地址（只读）。
+
+    复用 mcp.api 的展示地址逻辑；用户侧只读，不能改 port/host。
+    """
+    from mcp.api import _runtime_public_base, _runtime_settings
+
+    settings = _runtime_settings()
+    return {
+        "port": settings["port"],
+        "display_host": settings["display_host"],
+        "connection_base": _runtime_public_base(),
+    }
 
 
 @router.get("/authorization/options")
@@ -57,12 +71,19 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
     import mcp_plugin_store
 
     owner = str(user.id)
-    services = await mcp_plugin_store.list_services_by_user(owner)
+    services = [
+        item for item in await mcp_plugin_store.list_services_by_user(owner)
+        if item.get("name") != "marketplace-status"
+    ]
     instances = await builtin_tool_store.list_instances(owner_user_id=owner)
     resources: list[dict] = [
         {
             "resource_kind": "service", "resource_id": item["id"],
             "resource_type": "service", "name": item.get("display_name") or item.get("name"),
+            "url": item.get("url") or "",
+            "description": item.get("description") or "",
+            "tool_count": item.get("tool_count") or 0,
+            "transport": item.get("transport") or "",
             "children": [],
         }
         for item in services if item.get("enabled", True)
@@ -88,7 +109,7 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
 async def instance_authorizations(user: User = Depends(get_current_user)) -> dict:
     import mcp_plugin_store as store
 
-    return {"instances": await store.list_owned_instance_principal_grants(str(user.id))}
+    return {"instances": await store.list_owned_instance_principal_params(str(user.id))}
 
 
 @router.get("")
@@ -104,9 +125,12 @@ async def create_principal(body: CreatePrincipalReq, user: User = Depends(get_cu
 
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="名称不能为空")
+    if body.usage_type not in ("external", "agent"):
+        raise HTTPException(status_code=400, detail="用户侧只能创建 external 或 agent 类型 MCP 用户")
     try:
         return await store.create_owned_mcp_principal(
             str(user.id), body.name, description=body.description, enabled=body.enabled,
+            usage_type=body.usage_type,
         )
     except Exception as exc:
         if exc.__class__.__name__ == "UniqueViolationError":
@@ -125,9 +149,20 @@ async def update_principal(
     row = await store.update_owned_mcp_principal(
         principal_id, str(user.id), **body.model_dump(exclude_none=True),
     )
-    if row is None:
-        raise HTTPException(status_code=404, detail="MCP 用户不存在")
-    return row
+    if row is not None:
+        return row
+    # agent/task principal（owner=NULL 的平台 Agent、或本人的任务）由用户侧管理；
+    # 平台 external principal 才是管理端专属配置，用户侧只读。
+    manageable = await store.get_manageable_mcp_principal(principal_id, str(user.id))
+    if manageable is not None:
+        if manageable.get("usage_type") in _USER_WRITABLE_MANAGEABLE_TYPES:
+            updated = await store.update_manageable_mcp_principal(
+                principal_id, str(user.id), **body.model_dump(exclude_none=True),
+            )
+            if updated is not None:
+                return updated
+        raise HTTPException(status_code=403, detail="平台 MCP 用户只能在管理端修改")
+    raise HTTPException(status_code=404, detail="MCP 用户不存在")
 
 
 @router.delete("/{principal_id}")
@@ -166,34 +201,41 @@ async def set_token_status(
     return row
 
 
-@router.get("/{principal_id}/grants")
-async def list_grants(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+@router.get("/{principal_id}/params")
+async def list_params(principal_id: int, user: User = Depends(get_current_user)) -> dict:
     import mcp_plugin_store as store
 
-    if await store.get_owned_mcp_principal(principal_id, str(user.id)) is None:
+    # Reading platform principal params is useful for diagnostics; writes below
+    # require strict ownership.
+    if await store.get_manageable_mcp_principal(principal_id, str(user.id)) is None:
         raise HTTPException(status_code=404, detail="MCP 用户不存在")
-    return {"grants": await store.list_mcp_principal_grants(principal_id)}
+    return {"params": await store.list_principal_params(principal_id)}
 
 
-@router.put("/{principal_id}/grants")
-async def replace_grants(
-    principal_id: int, body: ReplaceGrantsReq, user: User = Depends(get_current_user),
+@router.put("/{principal_id}/params")
+async def replace_params(
+    principal_id: int, body: ReplaceParamsReq, user: User = Depends(get_current_user),
 ) -> dict:
     import mcp_plugin_store as store
 
-    payload: list[dict[str, Any]] = [item.model_dump() for item in body.grants]
+    # 写入口径与 list/read 对齐：自有 principal 直接放行；agent/task principal（含
+    # owner=NULL 的平台 Agent）由用户在 Agent/任务入口配置权限，也放行。只有平台
+    # external principal 是管理端专属配置。
+    if await store.get_owned_mcp_principal(principal_id, str(user.id)) is None:
+        manageable = await store.get_manageable_mcp_principal(principal_id, str(user.id))
+        if manageable is None:
+            raise HTTPException(status_code=404, detail="MCP 用户不存在")
+        if manageable.get("usage_type") not in _USER_WRITABLE_MANAGEABLE_TYPES:
+            raise HTTPException(status_code=403, detail="平台 MCP 用户只能在管理端修改")
+    payload: list[dict[str, Any]] = [item.model_dump() for item in body.params]
     try:
-        grants = await store.replace_owned_mcp_principal_grants(
-            principal_id, str(user.id), payload,
+        params = await store.set_principal_params(
+            principal_id, payload, owner_user_id=str(user.id),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="MCP 用户不存在") from exc
     except ValueError as exc:
         raise _bad_request(exc) from exc
-    # grant 判权按请求实时读表，本身立即生效；仍重下发内置服务快照，确保活跃
-    # driver 的客户端/邮箱资源与刚校验过的子项保持一致。
-    from mcp_runtime.configuration import resync_builtin_service
-
-    await resync_builtin_service("cdp-bridge")
-    await resync_builtin_service("mail")
-    return {"grants": grants}
+    # param 变了要重下发，确保活跃 driver 的客户端/邮箱资源与刚校验过的参数一致。
+    await _resync_builtin_principals()
+    return {"params": params}

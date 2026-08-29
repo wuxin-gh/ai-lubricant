@@ -336,3 +336,55 @@ def normalize_modelsdev_model(provider_key: str, item: dict) -> dict:
         "is_thinking": bool(item.get("reasoning")),
         "capabilities": {},
     }
+
+
+# ==================== llm-metadata ====================
+
+# llm-metadata 是 models.dev 目录 + 社区 overrides 的构建产物（详见
+# https://github.com/basellm/llm-metadata）。dist/api/all.json 已经把基础目录与
+# overrides 深度合并为 {providerId: {models: {modelId: {...}}}}，无需再逐文件抓取
+# overrides 也无需单独拉 models.dev 基线。结构与 models.dev/api.json 同形。
+_LLM_METADATA_ALL_URL = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
+
+
+async def fetch_llm_metadata(timeout: float = 30.0) -> dict:
+    """拉取 llm-metadata 已构建的全量 catalog，原样返回 {provider: {models: {id: item}, ...}}。"""
+    import aiohttp
+
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
+        async with session.get(_LLM_METADATA_ALL_URL, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"llm-metadata HTTP {resp.status}: {text[:200]}")
+            # GitHub raw 返回 text/plain；放开 content_type 校验，避免误判。
+            data = await resp.json(content_type=None)
+    if not isinstance(data, dict):
+        raise RuntimeError("llm-metadata 返回不是对象")
+    return data
+
+
+def flatten_llm_metadata(catalog: dict) -> list[dict]:
+    """{provider: {models: {id: item}}} → [{provider, id, item}]。
+
+    与 ``flatten_modelsdev`` 同形；llm-metadata 的 provider 对象还会带 name/iconURL
+    等字段，这里只取 models 子表，附加字段由调用方按需读取。
+    """
+    return flatten_modelsdev(catalog)
+
+
+def normalize_llm_metadata_model(provider_key: str, item: dict) -> dict:
+    """llm-metadata 单条 → 本系统 metadata（不含 model_id）。
+
+    llm-metadata 的字段与 models.dev 同形，但额外有 attachment、structured_output、
+    family、release_date、iconURL 等信息。按用户口径只导入核心字段：limit/modality/
+    reasoning/tool_call；attachment 放进 capabilities 保留，不导入 cost/icon/description。
+    """
+    normalized = normalize_modelsdev_model(provider_key, item)
+    capabilities: dict[str, Any] = dict(normalized.get("capabilities") or {})
+    if "attachment" in item:
+        capabilities["attachment"] = bool(item.get("attachment"))
+    if "structured_output" in item:
+        capabilities["structured_output"] = bool(item.get("structured_output"))
+    if capabilities:
+        normalized["capabilities"] = capabilities
+    return normalized

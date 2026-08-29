@@ -8,17 +8,10 @@
 
 - [BaseProvider 基类](./base.md)
 
-## 内置渠道
-
-- [Qwen 渠道](./qwen.md)
-- [Xiaomi 渠道](./xiaomi.md)
-- [EaiChat 渠道](./eaichat.md)
-- [Jiekou 渠道](./jiekou.md)
-- [Puter 渠道](./puter.md)
-- [Gemini 渠道](./gemini.md)
-- [Tabbit 渠道](./tabbit.md)
-- [MimoCode Free 渠道](./mimocode-free.md)
-
 ## 可配置渠道
 
 - [Custom 渠道](./custom.md)
+- [代码渠道（Code Channel）](./code-channel.md) — 贴一个 spec 类（普通类 + `@staticmethod` 钩子）即造一个完整渠道
+
+> CLI 逆向渠道（copilot/codebuddy/atomcode/eaichat/qoder）已下架为「代码渠道」形态：
+> 产品只发框架能力，spec 源码由使用者自行粘贴进管理端「源码」Tab 与分发。

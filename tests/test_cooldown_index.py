@@ -13,12 +13,11 @@ from limits.backend import RedisLimitBackend
 
 
 class _FakePipe:
-    """模拟 coredis pipeline：queue ttl/get，退出 async with 后把结果写入 _results。"""
+    """模拟 redis-py pipeline：queue ttl/get，显式 execute 返回结果。"""
 
     def __init__(self, store: dict):
         self._store = store
         self._queue: list[tuple[str, str]] = []
-        self._results: list = []
 
     def ttl(self, key):
         self._queue.append(("ttl", key))
@@ -26,10 +25,7 @@ class _FakePipe:
     def get(self, key):
         self._queue.append(("get", key))
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
+    async def execute(self):
         results = []
         for op, key in self._queue:
             entry = self._store.get(key)
@@ -42,7 +38,12 @@ class _FakePipe:
                 results.append(-2 if op == "ttl" else None)
                 continue
             results.append(int(remaining) if op == "ttl" else value)
-        self._results = results
+        return results
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
         return False
 
 

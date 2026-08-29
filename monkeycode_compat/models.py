@@ -47,7 +47,7 @@ class SystemUser(Model):
 # ``api_keys``/``users`` tables. Field shapes intentionally mirror the
 # MonkeyCode ent schema so ported handlers behave identically.
 #
-# Roles (consts.UserRole): individual | enterprise | subaccount | admin | gittask
+# Roles (consts.UserRole): individual | subaccount | admin | gittask
 # Status (consts.UserStatus): active | inactive | banded
 # Platform (consts.UserPlatform): baizhi | google | github | gitlab | gitea | gitee | oidc
 # ---------------------------------------------------------------------------

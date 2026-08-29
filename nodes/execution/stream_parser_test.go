@@ -12,7 +12,7 @@ func TestEmitStructuredEventExtractsAgentID(t *testing.T) {
 	m := newSessionManager(sessionOptions{}, testLogger(), noopEmit, noopEmit, func(frame *agentcomposev2.NodeUpstreamFrame) error {
 		got = frame
 		return nil
-	})
+	}, noopEmit)
 	session := &nodeSession{id: "session-1"}
 	// Verbatim-SDK-message shape (Claude): agent_id lifted to the frame top
 	// level, the untouched SDK message under "message".
@@ -72,7 +72,7 @@ func TestEmitStructuredEventRootAndCodexShapes(t *testing.T) {
 			m := newSessionManager(sessionOptions{}, testLogger(), noopEmit, noopEmit, func(frame *agentcomposev2.NodeUpstreamFrame) error {
 				got = frame
 				return nil
-			})
+			}, noopEmit)
 			var frame map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(tc.rawLine), &frame); err != nil {
 				t.Fatal(err)

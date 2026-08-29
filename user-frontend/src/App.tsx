@@ -12,7 +12,6 @@ import FileManagerPage from "@/pages/console/user/file-manager"
 import { Toaster } from "@/components/ui/sonner"
 import SharedTerminalPage from "@/pages/shared-terminal"
 import TeamManagerMembers from "./pages/console/manager/members"
-import TeamManagerSettings from "./pages/console/manager/settings"
 import TeamManagerLogs from "@/pages/console/manager/logs"
 import TeamManagerOverview from "./pages/console/manager/overview"
 import TeamManagerProjects from "./pages/console/manager/projects"
@@ -38,12 +37,17 @@ import ManagerLoginPage from "@/pages/manager-login"
 import ChatPage from "@/pages/console/user/chat-page-v2"
 import AgentChatPage from "@/pages/console/user/agent-chat"
 import AgentManagerPage from "@/pages/console/user/agent-manager-page"
+import UserNotificationsPage from "@/pages/console/notifications"
 import McpPage from "@/pages/console/user/mcp"
+import UserToolsPage from "@/pages/console/user/resources"
+import UserNodesPage from "@/pages/console/user/nodes-page"
 import ProjectEditorsRedirect from "@/pages/console/user/project/editors"
 import { EditorRedirect, EditorSessionRedirect, ProjectEditorRedirect, ProjectEditorSessionRedirect } from "@/pages/console/user/project/editor-route-redirect"
+import { useAppRuntime } from "@/components/app-runtime-provider"
 // 平台管理页已从 antd 重写为 shadcn，融入统一 /manager 管理端，数据层复用 @/@admin-port/api。
 import { ApiKeys } from "@/pages/manager/platform/ApiKeys"
 import { ProxyPool } from "@/pages/manager/platform/ProxyPool"
+import { TunnelSchemes } from "@/pages/manager/platform/TunnelSchemes"
 import { Channels } from "@/pages/manager/platform/Channels"
 import { ModelRouting } from "@/pages/manager/platform/ModelRouting"
 import { ModelMetadata } from "@/pages/manager/platform/ModelMetadata"
@@ -53,12 +57,26 @@ import { Security } from "@/pages/manager/platform/Security"
 import { Notifications } from "@/pages/manager/platform/Notifications"
 import { Resources } from "@/pages/manager/platform/Resources"
 import { Nodes } from "@/pages/manager/platform/nodes"
-import { NodeTerminal } from "@/pages/manager/platform/nodes/node-terminal"
 import MarketplaceAdmin from "@/pages/manager/MarketplaceAdmin"
 
 function TaskDetailRoute() {
   const { taskId } = useParams()
   return <TaskDetailPage key={taskId} />
+}
+
+function RootGate() {
+  const { auth } = useAppRuntime()
+  // 会话仍在解析中：别过早重定向，避免已登录用户刷新时闪回登录页。
+  if (auth.loading) {
+    return null
+  }
+  if (auth.status === 'authenticated') {
+    return <Navigate to="/console" replace />
+  }
+  if (IS_OFFLINE_EDITION) {
+    return <Navigate to="/login" replace />
+  }
+  return <WelcomePage />
 }
 
 function App() {
@@ -68,7 +86,7 @@ function App() {
         <BrowserRouter>
           <ThemePathListener />
           <Routes>
-            <Route path="/" element={IS_OFFLINE_EDITION ? <Navigate to="/login" replace /> : <WelcomePage />} />
+            <Route path="/" element={<RootGate />} />
             <Route path="/playground" element={<PlaygroundPage />} />
             <Route path="/playground/create" element={<PostCreatePage />} />
             <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
@@ -83,6 +101,7 @@ function App() {
               <Route index element={<Navigate to="/console/tasks" replace />} />
               <Route path="tasks" element={<TasksPage />} />
               <Route path="task/:taskId" element={<TaskDetailRoute />} />
+              <Route path="notifications" element={<UserNotificationsPage />} />
               <Route path="project/:projectId" element={<ProjectOverviewPage />} />
               <Route path="project/:projectId/editors" element={<ProjectEditorsRedirect />} />
               {/* 编辑器与项目一对一，编辑器详情/会话已提为独立顶层路由。
@@ -101,13 +120,17 @@ function App() {
               <Route path="resources" element={<Navigate to="/console/mcp?tab=tools" replace />} />
               {/* MCP 服务：用户自配外部 SSE MCP 的顶级管理页（原设置对话框里的 MCP tab）。 */}
               <Route path="mcp" element={<McpPage />} />
+              {/* 我的工具：CDP 浏览器 / 邮箱实例管理，从资源中心拆出为独立页。 */}
+              <Route path="my-tools" element={<UserToolsPage />} />
+              {/* 执行节点：原设置弹框节点分区提为顶级页，只读。 */}
+              <Route path="nodes" element={<UserNodesPage />} />
               {/* 编辑器一定归属项目，全局编辑器页已下线；管理入口在项目详情「编辑器」tab。
                   旧路径重定向到任务列表，避免书签 404。 */}
               <Route path="editors" element={<Navigate to="/console/tasks" replace />} />
               {/* 旧路径兼容：/console/test-model 重定向到新聊天页 */}
               <Route path="test-model" element={<Navigate to="/console/chat" replace />} />
             </Route>
-            <Route path="/console/nodes/:nodeId/terminal" element={<NodeTerminal />} />
+            {/* 节点终端已改为列表内弹框（NodeTerminalDialog），不再有独立路由。 */}
             <Route path="/console/terminal" element={<TerminalPage />} />
             <Route path="/console/files" element={<FileManagerPage />} />
             <Route path="/sharedterminal" element={<SharedTerminalPage />} />
@@ -121,13 +144,13 @@ function App() {
               <Route path="members" element={<TeamManagerMembers />} />
               <Route path="skills" element={<Navigate to="/manager/resources?tab=skills" replace />} />
               <Route path="mcp" element={<Navigate to="/manager/resources?tab=mcp" replace />} />
-              <Route path="settings" element={<TeamManagerSettings />} />
-              <Route path="hosts" element={<Navigate to="/manager/settings" replace />} />
-              <Route path="images" element={<Navigate to="/manager/settings" replace />} />
-              <Route path="models" element={<Navigate to="/manager/settings" replace />} />
+              <Route path="settings" element={<Navigate to="/manager/members" replace />} />
+              <Route path="hosts" element={<Navigate to="/manager/members" replace />} />
+              <Route path="images" element={<Navigate to="/manager/members" replace />} />
+              <Route path="models" element={<Navigate to="/manager/members" replace />} />
               <Route path="logs" element={<TeamManagerLogs />} />
               <Route path="manager" element={<Navigate to="/manager/members" replace />} />
-              <Route path="oidc" element={<Navigate to="/manager/settings" replace />} />
+              <Route path="oidc" element={<Navigate to="/manager/members" replace />} />
               {/* 平台管理（model-api）：融入同一个 /manager 管理端。已从 antd
                   重写为 shadcn，数据层复用 @/@admin-port/api。聊天/agent 归用户侧
                   （/console），不放这里。 */}
@@ -135,6 +158,7 @@ function App() {
               <Route path="channels" element={<Channels />} />
               <Route path="api-keys" element={<ApiKeys />} />
               <Route path="proxy-pool" element={<ProxyPool />} />
+              <Route path="tunnel-schemes" element={<TunnelSchemes />} />
               <Route path="nodes" element={<Nodes />} />
               <Route path="model-routing" element={<ModelRouting />} />
               <Route path="model-metadata" element={<ModelMetadata />} />
@@ -159,16 +183,6 @@ function App() {
                 登录成功后进入统一的 /manager 管理端。只有一个管理端（/manager/*），
                 这里只是它的应急密码登录入口。 */}
             <Route path="/manager/login" element={<ManagerLoginPage />} />
-            {/* 节点终端控制页：全屏 xterm 直连节点宿主机 shell（后端限管理员）。
-                独立顶层路由而非 /manager 子页，全屏体验更好，和 /console/terminal 一致。 */}
-            <Route
-              path="/manager/nodes/:nodeId/terminal"
-              element={
-                <ManagerProtectedRoute>
-                  <NodeTerminal />
-                </ManagerProtectedRoute>
-              }
-            />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>

@@ -165,6 +165,9 @@ def build_control_terminal_router(service, token: str) -> APIRouter:
         # Attribution for the management Tab / audit; the proxy forwards it from
         # the data-service route which resolved the authenticated caller.
         owner = (websocket.query_params.get("owner") or "").strip()[:128]
+        # Optional maintenance shell inside a named shared environment: the node
+        # opens the shell with HOME pointed at the env dir. Empty = host home.
+        env_id = (websocket.query_params.get("env_id") or "").strip()[:128]
         await websocket.accept()
         try:
             terminal = await host.get_or_create(
@@ -173,6 +176,7 @@ def build_control_terminal_router(service, token: str) -> APIRouter:
                 owner,
                 rows=rows,
                 cols=cols,
+                env_id=env_id,
             )
         except ConnectionError as exc:
             await _send(websocket, "error", str(exc))

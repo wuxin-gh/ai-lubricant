@@ -188,8 +188,11 @@ async def _resolve_account_scope(token: str) -> tuple[str | None, set[int] | Non
                 principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
         if principal_id is None:
             return None, None
-        scope = await mcp_plugin_store.get_mcp_principal_grant_scope(principal_id, "mail")
-        return None, {int(value) for value in ((scope or {}).get("child_ids") or [])}
+        # principal 自带 mail_account_id param，直接定位账户（单账户绑定）。
+        value = await mcp_plugin_store.get_principal_param(principal_id, "mail_account_id")
+        if value is None:
+            return None, None
+        return None, {int(value)}
     return None, None
 
 
@@ -281,6 +284,38 @@ async def _query_messages(
     }
 
 
+async def _mail_info(_args: dict, ctx: PluginContext) -> dict:
+    """Return the configured mail suffix and aliases visible to this token."""
+    from mcp_runtime.plugin_loader import current_request_token
+
+    instance_key, account_ids = await _resolve_account_scope(current_request_token.get(""))
+    accounts = []
+    for account in _accounts(ctx, instance_key=instance_key):
+        account_id = int(account.get("id") or -1)
+        if not account.get("enabled", True):
+            continue
+        if account_ids is not None and account_id not in account_ids:
+            continue
+
+        addresses = []
+        for mapping in account.get("addresses") or []:
+            if not isinstance(mapping, dict):
+                continue
+            addresses.append({
+                "address": mapping.get("address") or "",
+                "source_address": mapping.get("source_address") or "",
+                "is_primary": bool(mapping.get("is_primary")),
+            })
+        accounts.append({
+            "config_id": account_id,
+            "display_name": account.get("display_name") or "",
+            "username": account.get("username") or "",
+            "mail_suffix": account.get("mail_suffix") or "",
+            "addresses": addresses,
+        })
+    return {"accounts": accounts}
+
+
 async def _mail_list(args: dict, ctx: PluginContext) -> dict:
     # MCP 工具调用：从每请求 token 解析绑定的邮箱实例，只允许查该实例的账户/别名。
     from mcp_runtime.plugin_loader import current_request_token
@@ -299,6 +334,14 @@ async def _query_messages_action(args: dict, ctx: PluginContext) -> dict:
 
 
 def register(reg: PluginRegistrar) -> None:
+    reg.tool(
+        name="mail_info",
+        description=(
+            "List the configured mail services visible to the current caller, including each service's "
+            "mail suffix and forwarding aliases. Use this before choosing an address for mail_list."
+        ),
+        params={"type": "object", "properties": {}},
+    )(_mail_info)
     reg.tool(
         name="mail_list",
         description=(

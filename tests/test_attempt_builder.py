@@ -113,40 +113,81 @@ def test_apply_defaults_empty_is_noop():
 
 def test_extra_config_overrides_force_overwrites_existing():
     # 与 apply_model_defaults 相反：强制覆盖，无论原值是否存在
-    kwargs = {"max_tokens": 1000, "model": "m"}
-    out = ab.apply_extra_config_overrides(kwargs, {"max_tokens": 100})
-    assert out["max_tokens"] == 100
+    kwargs = {"top_p": 0.5, "model": "m"}
+    out = ab.apply_extra_config_overrides(kwargs, {"top_p": 0.9})
+    assert out["top_p"] == 0.9
     assert out["model"] == "m"  # 未在 extra_config 中的字段不动
 
 
 def test_extra_config_overrides_adds_new_fields():
     kwargs = {"model": "m"}
-    out = ab.apply_extra_config_overrides(kwargs, {"reasoning_effort": "high"})
-    assert out["reasoning_effort"] == "high"
+    out = ab.apply_extra_config_overrides(kwargs, {"top_p": 0.9})
+    assert out["top_p"] == 0.9
 
 
-def test_extra_config_overrides_skips_none_and_internal_and_reserved():
+def test_extra_config_overrides_skips_none_internal_and_default_semantic_keys():
     kwargs = {"model": "m"}
     out = ab.apply_extra_config_overrides(
         kwargs,
         {
-            "max_tokens": None,                 # None 跳过
-            "_internal": "x",                   # 下划线内部键跳过
-            "client_preset": "p",               # 保留键跳过（由 custom.py 链路消费）
-            "enable_1m_context": True,           # 保留键跳过（由 route_info 消费）
-            "output_modalities": ["text"],      # 保留键跳过（由操作筛选消费）
-            "thinking": {"type": "enabled"},    # 正常覆盖
+            "top_p": None,                    # None 跳过
+            "_internal": "x",                 # 下划线内部键跳过
+            "client_preset": "p",             # 保留键跳过（由 custom.py 链路消费）
+            "enable_1m_context": True,         # 保留键跳过（由 route_info 消费）
+            "output_modalities": ["text"],    # 保留键跳过（由操作筛选消费）
+            # max_tokens/reasoning_effort/thinking 走默认值语义（apply_extra_config_defaults），
+            # 不在强制覆盖里生效：
+            "max_tokens": 100,
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled"},
         },
     )
-    assert "max_tokens" not in out
+    assert "top_p" not in out
     assert "_internal" not in out
     assert "client_preset" not in out
     assert "enable_1m_context" not in out
     assert "output_modalities" not in out
-    assert out["thinking"] == {"type": "enabled"}
+    assert "max_tokens" not in out
+    assert "reasoning_effort" not in out
+    assert "thinking" not in out
 
 
 def test_extra_config_overrides_empty_or_non_dict_is_noop():
     assert ab.apply_extra_config_overrides({"model": "m"}, None) == {"model": "m"}
     assert ab.apply_extra_config_overrides({"model": "m"}, {}) == {"model": "m"}
     assert ab.apply_extra_config_overrides({"model": "m"}, "not-a-dict") == {"model": "m"}
+
+
+# ── apply_extra_config_defaults：max_tokens/reasoning_effort/thinking 默认值（客户端优先） ─
+
+def test_extra_config_defaults_fills_only_when_client_missing():
+    # 客户端未传 max_tokens → 用渠道配置兜底
+    kwargs = {"model": "m"}
+    out = ab.apply_extra_config_defaults(kwargs, {"max_tokens": 8192})
+    assert out["max_tokens"] == 8192
+    # 客户端已传 → 保留客户端值，渠道不覆盖
+    kwargs = {"model": "m", "max_tokens": 4096}
+    out = ab.apply_extra_config_defaults(kwargs, {"max_tokens": 8192})
+    assert out["max_tokens"] == 4096
+
+
+def test_extra_config_defaults_only_whitelist_keys():
+    # 只对 max_tokens/reasoning_effort/thinking 生效，其它 extra_config 键不动
+    kwargs = {"model": "m"}
+    out = ab.apply_extra_config_defaults(kwargs, {"max_tokens": 100, "top_p": 0.9, "client_preset": "p"})
+    assert out["max_tokens"] == 100
+    assert "top_p" not in out
+    assert "client_preset" not in out
+
+
+def test_extra_config_defaults_skips_none_values():
+    kwargs = {"model": "m"}
+    out = ab.apply_extra_config_defaults(kwargs, {"max_tokens": None, "thinking": None})
+    assert "max_tokens" not in out
+    assert "thinking" not in out
+
+
+def test_extra_config_defaults_empty_or_non_dict_is_noop():
+    assert ab.apply_extra_config_defaults({"model": "m"}, None) == {"model": "m"}
+    assert ab.apply_extra_config_defaults({"model": "m"}, {}) == {"model": "m"}
+    assert ab.apply_extra_config_defaults({"model": "m"}, "not-a-dict") == {"model": "m"}

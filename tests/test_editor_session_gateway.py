@@ -295,7 +295,8 @@ async def test_editor_parent_usage_limit_counts_children(monkeypatch):
             return {"requests": 1, "total_tokens": 10}
         return {"requests": 0, "total_tokens": 0}
 
-    monkeypatch.setattr(main.PostgresClient, "get_api_key_by_id", get_parent)
+    # 父 Key 回查走内存快照（鉴权在每请求链路上，不查库），所以 stub 打在 Config 上。
+    monkeypatch.setattr(main.config.Config, "get_api_key_by_id", get_parent)
     monkeypatch.setattr(main.PostgresClient, "api_key_usage_totals", usage_totals)
     install_common_stubs(monkeypatch, api_key=child)
 
@@ -355,6 +356,13 @@ async def test_switch_editor_session_model_pushes_llm_then_persists(monkeypatch)
     monkeypatch.setattr(routes_editors, "get_local_node_client", lambda: NodeClient())
     monkeypatch.setattr(routes_editors, "audit_user_action", audit_user_action)
     monkeypatch.setattr(routes_editors, "_editor_gateway_endpoint", lambda _request: "https://gw.example.com/v1")
+    # 模型校验收口在 _editor_llm_config：目标模型必须可供给且被该 Key 放行。
+    import config as gateway_config
+    from rate_limiter import ModelClientPool
+    monkeypatch.setattr(ModelClientPool, "available_model_ids", classmethod(lambda cls: {"new-model"}))
+    async def _allows(cls, api_key, model):
+        return True
+    monkeypatch.setattr(gateway_config.Config, "api_key_allows_model", classmethod(_allows))
 
     request = SimpleNamespace(url=SimpleNamespace(scheme="http", netloc="127.0.0.1:8001"))
     user = SimpleNamespace(id="user-1")

@@ -22,7 +22,7 @@ func newTestManager(t *testing.T) (*sessionManager, string) {
 	m := newSessionManager(
 		sessionOptions{workRoot: workRoot, providers: []string{"claude", "codex", "opencode"}},
 		testLogger(),
-		noopEmit, noopEmit, noopEmit,
+		noopEmit, noopEmit, noopEmit, noopEmit,
 	)
 	return m, workRoot
 }
@@ -217,7 +217,7 @@ func TestSyncSkillsRemovesOrphans(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessA.skillsDir, "sk1", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("sk1 should have been removed from node skills dir, stat err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home), "sk1", "SKILL.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home, sessA.provider), "sk1", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("sk1 should have been removed from runtime skills dir, stat err=%v", err)
 	}
 	if err := m.syncSkills(sessA, nil); err != nil {
@@ -226,7 +226,7 @@ func TestSyncSkillsRemovesOrphans(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessA.skillsDir, "sk2", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("sk2 should have been removed after empty sync, stat err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home), "sk2", "SKILL.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home, sessA.provider), "sk2", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("runtime sk2 should have been removed after empty sync, stat err=%v", err)
 	}
 }
@@ -246,17 +246,17 @@ func TestSkillsArePerSessionDir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessA.skillsDir, "skA")); err != nil {
 		t.Fatalf("sess-A missing skA in node skills dir: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home), "skA")); err != nil {
+	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessA.home, sessA.provider), "skA")); err != nil {
 		t.Fatalf("sess-A missing skA in runtime skills dir: %v", err)
 	}
 	// sess-B must not see skA in either of its skill dirs.
 	if _, err := os.Stat(filepath.Join(sessB.skillsDir, "skA")); !os.IsNotExist(err) {
 		t.Fatalf("sess-B leaked skA into its node skills dir")
 	}
-	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessB.home), "skA")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(runtimeSkillsDir(sessB.home, sessB.provider), "skA")); !os.IsNotExist(err) {
 		t.Fatalf("sess-B leaked skA into its runtime skills dir")
 	}
-	if sessA.skillsDir == sessB.skillsDir || runtimeSkillsDir(sessA.home) == runtimeSkillsDir(sessB.home) {
+	if sessA.skillsDir == sessB.skillsDir || runtimeSkillsDir(sessA.home, sessA.provider) == runtimeSkillsDir(sessB.home, sessB.provider) {
 		t.Fatalf("skills dirs collide")
 	}
 }
@@ -337,7 +337,7 @@ func TestNodeSkillOutputMatchesRuntimeSkillPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessA.skillsDir, "demo", "SKILL.md")); err != nil {
 		t.Fatalf("node skill output missing: %v", err)
 	}
-	runtimeSkill := filepath.Join(runtimeSkillsDir(sessA.home), "demo", "SKILL.md")
+	runtimeSkill := filepath.Join(runtimeSkillsDir(sessA.home, sessA.provider), "demo", "SKILL.md")
 	if _, err := os.Stat(runtimeSkill); err != nil {
 		t.Fatalf("runtime skill path missing: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestProviderPromptArgsCarriesSessionHome(t *testing.T) {
 	m, _ := newTestManager(t)
 	sessA, _ := twoClaudeSessions(t, m)
 
-	args := promptArgs(sessA.provider, "model-x", "", sessA.stateRoot, sessA.workDir, sessA.home)
+	args := promptArgs(sessA.provider, "model-x", "", sessA.stateRoot, sessA.workDir, sessA.home, nil)
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "--home "+sessA.home) {
 		t.Fatalf("prompt args do not pass the session's home: %s", joined)
@@ -386,6 +386,179 @@ func TestBuildEnvPinsSessionHome(t *testing.T) {
 			t.Fatalf("buildEnv %s = %q, want %q", k, got[k], v)
 		}
 	}
+}
+
+// envSpec builds a CreateSession with a given env_mode/env_id for the
+// environment-tier tests below. DeferStart keeps it from starting the editor.
+func envSpec(sessionID, mode, envID string) *agentcomposev2.NodeCreateSession {
+	return &agentcomposev2.NodeCreateSession{
+		SessionId:  sessionID,
+		Provider:   "claude",
+		DeferStart: true,
+		EnvMode:    mode,
+		EnvId:      envID,
+	}
+}
+
+// TestResolveHomeIsolatedPinsPerSessionHome confirms the default (empty/isolated)
+// mode still nests HOME under the per-session runtime tree, so the historic
+// isolation TestBuildEnvPinsSessionHome relies on is unchanged.
+func TestResolveHomeIsolatedPinsPerSessionHome(t *testing.T) {
+	m, _ := newTestManager(t)
+	spec := envSpec("env-iso", "", "")
+	base := filepath.Join(t.TempDir(), "runtime", "base")
+	home, err := m.resolveHome(spec, base)
+	if err != nil {
+		t.Fatalf("resolveHome: %v", err)
+	}
+	if want := filepath.Join(base, "home"); home != want {
+		t.Fatalf("isolated home = %q, want %q", home, want)
+	}
+}
+
+// TestResolveHomeSharedPointsAtEnvDir confirms the shared mode points HOME at a
+// stable, id-derived directory under the work root — and that two sessions on
+// the same env_id share it (the whole point of the mode).
+func TestResolveHomeSharedPointsAtEnvDir(t *testing.T) {
+	m, workRoot := newTestManager(t)
+	spec := envSpec("env-sh", "shared", "prod-keys")
+	home, err := m.resolveHome(spec, "/runtime/base")
+	if err != nil {
+		t.Fatalf("resolveHome: %v", err)
+	}
+	want := filepath.Join(workRoot, "envs", "prod-keys")
+	if home != want {
+		t.Fatalf("shared home = %q, want %q", home, want)
+	}
+	if _, err := os.Stat(home); err != nil {
+		t.Fatalf("shared env dir not created: %v", err)
+	}
+	// A second session on the same env_id lands on the same dir — shared by design.
+	home2, err := m.resolveHome(envSpec("env-sh2", "shared", "prod-keys"), "/runtime/other")
+	if err != nil {
+		t.Fatalf("resolveHome 2: %v", err)
+	}
+	if home2 != home {
+		t.Fatalf("second session on same env_id got %q, want shared %q", home2, home)
+	}
+}
+
+// TestResolveHomeSharedRequiresEnvID confirms shared mode with no env_id is
+// rejected up front rather than silently landing somewhere.
+func TestResolveHomeSharedRequiresEnvID(t *testing.T) {
+	m, _ := newTestManager(t)
+	if _, err := m.resolveHome(envSpec("env-sh-noid", "shared", ""), "/runtime/base"); err == nil {
+		t.Fatalf("shared with empty env_id must be rejected")
+	}
+}
+
+// TestResolveHomeSystemRefusedUnlessAllowed confirms the node refuses
+// env_mode=system by default (it hands the operator's whole home to the
+// agent), and allows it only when the node opted in via the flag.
+func TestResolveHomeSystemRefusedUnlessAllowed(t *testing.T) {
+	m, _ := newTestManager(t)
+	if _, err := m.resolveHome(envSpec("env-sys", "system", ""), "/runtime/base"); err == nil {
+		t.Fatalf("system mode must be refused when not allowed")
+	}
+	// Opt the node in by flipping the option the flag sets.
+	m.opts.systemEnvAllowed = true
+	home, err := m.resolveHome(envSpec("env-sys2", "system", ""), "/runtime/base")
+	if err != nil {
+		t.Fatalf("resolveHome system allowed: %v", err)
+	}
+	if want, _ := os.UserHomeDir(); home != want {
+		t.Fatalf("system home = %q, want %q", home, want)
+	}
+}
+
+// TestResolveHomeRejectsUnknownMode confirms an unsupported env_mode fails
+// provisioning clearly rather than falling through to a default.
+func TestResolveHomeRejectsUnknownMode(t *testing.T) {
+	m, _ := newTestManager(t)
+	if _, err := m.resolveHome(envSpec("env-bad", "kubernetes", ""), "/runtime/base"); err == nil {
+		t.Fatalf("unknown env_mode must be rejected")
+	}
+}
+
+// TestManageEnvironmentCreateIdempotent confirms a retried CREATE leaves an
+// existing environment's contents intact (a wipe would be data loss).
+func TestManageEnvironmentCreateIdempotent(t *testing.T) {
+	m, workRoot := newTestManager(t)
+	spec := &agentcomposev2.NodeManageEnvironment{
+		EnvId:  "prod",
+		Action: agentcomposev2.EnvironmentAction_ENVIRONMENT_ACTION_CREATE,
+	}
+	if err := m.manageEnvironment(context.Background(), spec); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	dir := filepath.Join(workRoot, "envs", "prod")
+	marker := filepath.Join(dir, "installed.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Retry create: must not wipe the marker.
+	if err := m.manageEnvironment(context.Background(), spec); err != nil {
+		t.Fatalf("create retry: %v", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "keep" {
+		t.Fatalf("idempotent create wiped env: got=%q err=%v", got, err)
+	}
+}
+
+// TestManageEnvironmentRemoveReclaimsDisk confirms REMOVE deletes the env tree.
+func TestManageEnvironmentRemoveReclaimsDisk(t *testing.T) {
+	m, workRoot := newTestManager(t)
+	if err := m.manageEnvironment(context.Background(), &agentcomposev2.NodeManageEnvironment{
+		EnvId:  "gone",
+		Action: agentcomposev2.EnvironmentAction_ENVIRONMENT_ACTION_CREATE,
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	dir := filepath.Join(workRoot, "envs", "gone")
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("env dir missing after create: %v", err)
+	}
+	if err := m.manageEnvironment(context.Background(), &agentcomposev2.NodeManageEnvironment{
+		EnvId:  "gone",
+		Action: agentcomposev2.EnvironmentAction_ENVIRONMENT_ACTION_REMOVE,
+	}); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("env dir survived remove: %v", err)
+	}
+}
+
+// TestSystemEnvSkipsHomeWritingConfig confirms env_mode=system skips the
+// MCP/skills/plugins disk writes that would clobber the operator's real home,
+// while still recording the revision so the config ack succeeds.
+func TestSystemEnvSkipsHomeWritingConfig(t *testing.T) {
+	m, workRoot := newTestManager(t)
+	m.opts.systemEnvAllowed = true
+	spec := envSpec("env-sys-cfg", "system", "")
+	spec.Mcps = []*agentcomposev2.MCPServerSpec{{Name: "x", Type: "sse", Url: "https://gw/x/sse"}}
+	spec.Skills = []*agentcomposev2.SkillSpec{{Name: "sk", Path: t.TempDir()}}
+	if err := m.create(context.Background(), spec); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// Nothing under the operator's real home should have been touched by
+	// node-managed config. The per-session runtime tree still exists for state.
+	sess, _ := m.lookupSession("env-sys-cfg")
+	home, _ := os.UserHomeDir()
+	if sess.home != home {
+		t.Fatalf("system session home = %q, want %q", sess.home, home)
+	}
+	// applyMCPs in system mode must succeed (ack ok) without writing to the
+	// operator's home mcp config.
+	res, err := m.applyMCPs("env-sys-cfg", 2, spec.Mcps)
+	if err != nil || res.restartRequired {
+		t.Fatalf("applyMCPs system: res=%+v err=%v", res, err)
+	}
+	// Per-session state root was still prepared (runtime state is isolated).
+	if sess.stateRoot == "" {
+		t.Fatalf("system session lost its per-session state root")
+	}
+	_ = workRoot
 }
 
 func TestResetRuntimeStatePreservesOnlyMCPConfig(t *testing.T) {

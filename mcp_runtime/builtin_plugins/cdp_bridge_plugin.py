@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from typing import Any, Awaitable, Callable
 
 from mcp_runtime.plugin_loader import PluginContext, PluginLoadError, PluginRegistrar
@@ -47,6 +48,7 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
             browser_network_get,
             browser_network_start,
             browser_network_stop,
+            browser_open_tab,
             browser_scan,
             browser_screenshot,
             browser_switch_tab,
@@ -66,6 +68,7 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
         "browser_execute_js": browser_execute_js,
         "browser_switch_tab": browser_switch_tab,
         "browser_focus_tab": browser_focus_tab,
+        "browser_open_tab": browser_open_tab,
         "browser_batch": browser_batch,
         "browser_wait": browser_wait,
         "browser_navigate": browser_navigate,
@@ -97,7 +100,12 @@ def _driver_config(resources: dict | None, auth_enabled: bool, allowed_tokens) -
     return {"clients": clients}
 
 
-async def _principal_scope_for_token(token: str) -> dict | None:
+async def _principal_cdp_client_id(token: str) -> str | None:
+    """把 token 解析到其 principal 绑定的 CDP 客户端 id（读 principal 的 cdp_client_id param）。
+
+    principal kind 直取；identity kind（agent）经 agent_id → principal 再取。
+    没绑 cdp_client_id param 返回 None（交给后续外部 token 路径）。
+    """
     import builtin_tool_store
     import mcp_plugin_store
 
@@ -114,7 +122,8 @@ async def _principal_scope_for_token(token: str) -> dict | None:
             principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
     if principal_id is None:
         return None
-    return await mcp_plugin_store.get_mcp_principal_grant_scope(principal_id, "cdp-bridge")
+    value = await mcp_plugin_store.get_principal_param(principal_id, "cdp_client_id")
+    return str(value) if value is not None else None
 
 
 async def _resolve_cdp_client_id(token: str, driver, requested_client_id: Any = None) -> str:
@@ -124,8 +133,8 @@ async def _resolve_cdp_client_id(token: str, driver, requested_client_id: Any = 
     - CDP 客户端连接 token：DB 只存 token_hash，driver.authenticate_client(明文)
       现场 hash 查表得到 client_id（与扩展 WS 握手同一路径）。
     - 外部 MCP 访问 token（builtin_tool_tokens 行，hash 不在 driver 索引里）：
-      经 builtin_tool_store.resolve_external_cdp_client 复核 external+cdp+已启用客户端，
-      拿到其绑定的 cdp_client 明细 id 作为 client_id。
+      principal 带 cdp_client_id param 就直接用它；否则经
+      builtin_tool_store.resolve_external_cdp_client 复核 external+cdp+已启用客户端。
 
     两条都拿不到就报错，区分「外部 token 未绑客户端」与「连接 token 无效」。
     """
@@ -135,24 +144,13 @@ async def _resolve_cdp_client_id(token: str, driver, requested_client_id: Any = 
         return str(client_id)
     # 不是 CDP 连接 token：尝试当外部 MCP 访问 token 解析其绑定的客户端。
     try:
-        import builtin_tool_store
-
-        scope = await _principal_scope_for_token(token)
-        if scope is not None:
-            allowed = {str(value) for value in (scope.get("child_ids") or [])}
+        bound = await _principal_cdp_client_id(token)
+        if bound is not None:
+            # principal 直接绑了 cdp_client_id param，用它定位资源。
             requested = str(requested_client_id or "").strip()
-            if requested:
-                if requested not in allowed:
-                    raise ValueError(f"CDP client {requested} is not authorized for this MCP principal")
-                return requested
-            if len(allowed) == 1:
-                return next(iter(allowed))
-            if not allowed:
-                raise ValueError("MCP principal is not authorized to operate any CDP client")
-            raise ValueError(
-                "Multiple CDP clients are authorized; specify client_id. Available client_id: "
-                + ", ".join(sorted(allowed))
-            )
+            if requested and requested != bound:
+                raise ValueError(f"CDP client {requested} is not authorized for this MCP principal")
+            return bound
         client_id = await builtin_tool_store.resolve_external_cdp_client(token)
     except ValueError:
         raise
@@ -176,19 +174,44 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
     client_id（纯内存 hash 查找，与浏览器扩展 WS 握手走同一条解析路径），再以
     client_id 作为浏览器会话池的隔离键（一个 CDP 实例=一个浏览器，会话按 client 隔离）。
     token 明文永不落库，鉴权只比对 token_hash。
+
+    holder 透传：网页对话/Agent MCP 调用会把占用者标识写进
+    ``current_cdp_holder``（进程内 ContextVar，同 task 自然透传）。本桥把它设到
+    cdp 的 ``current_holder``，``execute_js`` 据此做 tab 租约；租约冲突抛
+    ``TabBusyError``，这里转成结构化 busy 结果返回给上层，不让工具调用异常打断
+    agent loop。无 holder（外部 MCP 直连）时，``execute_js`` 自建单次 rpc 租约。
     """
     from mcp_builtin.cdp_bridge import server as cdp_server
     from mcp_builtin.cdp_bridge.server import current_token as cdp_current_token
-    from mcp_runtime.plugin_loader import current_request_token
+    from mcp_builtin.cdp_bridge.TMWebDriver import current_holder as cdp_current_holder
+    from mcp_builtin.cdp_bridge.TMWebDriver import current_session_id as cdp_current_session_id
+    from mcp_builtin.cdp_bridge.TMWebDriver import TabBusyError
+    from mcp_runtime.plugin_loader import current_request_token, current_cdp_holder, current_cdp_session_id
 
     async def handler(args: dict, ctx: PluginContext) -> Any:
         token = current_request_token.get("")
         driver = cdp_server.driver
         client_id = await _resolve_cdp_client_id(token, driver, (args or {}).get("client_id"))
+        requested_session = str(
+            (args or {}).get("session_id")
+            or (args or {}).get("switch_tab_id")
+            or (args or {}).get("tab_id")
+            or current_cdp_session_id.get("")
+            or ""
+        )
+        if requested_session and ":" not in requested_session:
+            requested_session = f"{client_id}:{requested_session}"
         tok = cdp_current_token.set(str(client_id))
+        holder_tok = cdp_current_holder.set(current_cdp_holder.get(""))
+        sess_tok = cdp_current_session_id.set(requested_session)
         try:
-            result = await fn(**{k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames})
+            kwargs = {k: v for k, v in (args or {}).items() if k in fn.__code__.co_varnames}
+            result = await fn(**kwargs)
+        except TabBusyError as exc:
+            return _busy_payload(exc)
         finally:
+            cdp_current_session_id.reset(sess_tok)
+            cdp_current_holder.reset(holder_tok)
             cdp_current_token.reset(tok)
         if isinstance(result, str):
             try:
@@ -198,6 +221,17 @@ def _wrap(fn: Callable[..., Awaitable[str]]) -> Callable[[dict, PluginContext], 
         return result
 
     return handler
+
+
+def _busy_payload(exc) -> dict:
+    lease = exc.lease
+    return {
+        "status": "busy",
+        "session_key": lease.session_key,
+        "holder": lease.holder,
+        "expires_at": lease.expires_at,
+        "msg": "Tab is occupied by another conversation or task; use another tab or retry later.",
+    }
 
 
 # Tool name -> (function key, description, JSON Schema params). Function objects are
@@ -250,6 +284,20 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
         {"type": "object", "properties": {"tab_id": {"type": "string"}}, "required": ["tab_id"]},
     ),
     (
+        "browser_open_tab",
+        "browser_open_tab",
+        "Open a new tab, or a new browser window, at a URL. The new tab needs a moment "
+        "to register itself, so its ID may not appear in browser_get_tabs immediately.",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "default": ""},
+                "new_window": {"type": "boolean", "default": False},
+                "active": {"type": "boolean", "default": True},
+            },
+        },
+    ),
+    (
         "browser_batch",
         "browser_batch",
         "Run multiple extension/CDP commands in one request.",
@@ -287,8 +335,25 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
     (
         "browser_screenshot",
         "browser_screenshot",
-        "Take a screenshot of the active tab (returns base64 PNG).",
-        {"type": "object", "properties": {"tab_id": {"type": "string", "default": ""}}},
+        "Take a screenshot of the active tab. The platform Agent runtime intercepts "
+        "the result and spills the PNG bytes to a workspace file before the model "
+        "ever sees them, so the returned `path` is the only way to reference the "
+        "image — never read or inline `base64`. Pass `path` to `ask_user` "
+        "attachments to show the user.",
+        {
+            "type": "object",
+            "properties": {
+                "tab_id": {"type": "string", "default": ""},
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Destination workspace path for the PNG; defaults to "
+                        "workspace/screenshots/shot_<timestamp>.png. The returned "
+                        "result carries this path — the bytes are never inlined."
+                    ),
+                },
+            },
+        },
     ),
     (
         "browser_network_start",
@@ -335,6 +400,24 @@ async def _sessions_view(_args: dict, ctx: PluginContext) -> dict:
     return {"service_id": service_id, "contexts": contexts}
 
 
+def cdp_builtin_state() -> list[dict]:
+    """返回 CDP 实时会话快照（供管理端经 registry 取数，不直读 driver 单例）。
+
+    driver 未初始化或缺依赖时返回空列表。这是 cdp-bridge 对外暴露的**唯一**运行态
+    读取入口——管理端 /api_builtin_tools 不再 ``from mcp_builtin.cdp_bridge import server``
+    直抓全局 driver，改走 registry.get_builtin_state("cdp-bridge")，保证读到的永远是
+    registry 当前持有的那个插件实例的状态（与 SSE 网关实际驱动的 driver 一致）。
+    """
+    try:
+        from mcp_builtin.cdp_bridge import server as cdp_server
+    except ModuleNotFoundError:
+        return []
+    driver = cdp_server.driver
+    if driver is None:
+        return []
+    return driver.snapshot_contexts()
+
+
 def register(reg: PluginRegistrar) -> None:
     """Register all cdp-bridge tools with the runtime registrar.
 
@@ -366,4 +449,4 @@ def apply_config(ctx: PluginContext) -> None:
     tools["apply_config"](clients=cfg["clients"])
 
 
-__all__ = ["register", "apply_config"]
+__all__ = ["register", "apply_config", "cdp_builtin_state"]

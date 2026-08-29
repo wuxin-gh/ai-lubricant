@@ -1,4 +1,3 @@
-import { cn } from "@/lib/utils"
 import { ErrorMessageItem } from "./message-error"
 import { TextMessageItem } from "./message-text"
 import { ThoughtMessageItem } from "./message-thought"
@@ -66,6 +65,12 @@ interface MessageType {
   onResponseAskUserQuestion?: (askId: string, answers: any) => "sent" | "queued" | "rejected"
   onReloadSession?: () => Promise<boolean> | boolean
   onUserInput?: (content: TaskUserInput) => Promise<boolean> | boolean
+  /**
+   * 重发导致本条错误的那一轮用户消息。由对话面板注入（它才知道最后发出去的是什么）。
+   * 与 onUserInput 的区别：不重写 prompt、不重载运行时，就把原文再送一次 —— 多数
+   * 失败（429 无可用账号、上游瞬时错误）改完配置重发即可。未注入时不渲染重试按钮。
+   */
+  onRetry?: () => Promise<boolean> | boolean
 }
 
 const shouldRenderMessage = (message: MessageType) => {
@@ -112,11 +117,11 @@ const MessageItem = ({ message, cli, isLatest = false }: { message: MessageType,
   }
 
   return (
-    <div className="flex flex-col w-full group" data-message-id={message.id} data-message-type={message.type}>
-      {message.role !== 'system' && <div className={cn("text-[10px] text-transparent group-hover:text-muted-foreground transition-colors px-1", message.role === 'user' ? 'text-left' : 'text-right')}>
+    <div className="flex flex-col w-full group" data-message-id={message.id} data-message-type={message.type} data-message-role={message.role}>
+      {message.role !== 'system' && <div className="text-[10px] text-transparent group-hover:text-muted-foreground transition-colors px-1 text-left">
         {dayjs.unix(normalizeTimestampToSeconds(message.time)).format('MM-DD HH:mm:ss')}
       </div>}
-      <div className={cn("flex text-sm w-full", message.role === 'user' ? 'mr-auto justify-start' : 'ml-auto justify-end')}>
+      <div className="flex text-sm w-full mr-auto justify-start">
         {renderMessage(message)}
       </div>
     </div>

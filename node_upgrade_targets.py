@@ -1,9 +1,13 @@
-"""节点升级代理解析、可达性探测与上次代理记忆。
+"""节点升级代理解析、可达性探测。
 
 下载地址不再在此模块解析——它来自服务端缓存的 ``node-releases/version.json``
 （见 :mod:`node_release_catalog`），由 :func:`select_upgrade_assets` 按节点
-role/os/arch 选出。本模块只负责代理池条目到升级帧 ``proxy_*`` 字段的转换、
-下载前可达性探测、以及"上次用过的代理"持久化（供升级弹窗预选）。
+role/os/arch 选出。本模块只负责代理池条目到升级帧 ``proxy_*`` 字段的转换与
+下载前可达性探测。
+
+「上次成功升级用的代理」记忆已迁到节点记录的 ``last_proxy_config_id`` 列
+（见 :mod:`node_server.store` 的 ``set_node_last_proxy`` / 控制面
+``SetNodeLastProxy``），不再用这里的全局 Postgres 槽。
 
 安全边界：浏览器只提交 ``proxy_config_id``，下载地址与平台匹配全在服务端；
 代理池的 ``node`` 隧道模式对"节点自身下载"无意义，在此直接拒绝。
@@ -31,7 +35,7 @@ async def resolve_proxy(proxy_config_id: str | None) -> dict:
     wanted = (proxy_config_id or "").strip()
     if not wanted:
         return {}
-    from config_store import CONFIG_STORE
+    from config import CONFIG_STORE
     from proxy_utils import (
         canonical_url_prefix,
         find_proxy,
@@ -94,31 +98,3 @@ async def probe_asset(download_url: str, proxy_fields: dict) -> None:
         raise UpgradeTargetError(
             f"探测下载地址失败{'（经代理）' if mode else '（直连）'}: {exc}，请更换代理后重试"
         ) from exc
-
-
-LAST_PROXY_CONFIG_KEY = "node_upgrade"
-
-
-async def get_last_proxy_id() -> str:
-    """Last proxy used for a successful node upgrade; prefilled in the upgrade dialog."""
-    from db import PostgresClient
-
-    try:
-        stored = await PostgresClient.get_config(LAST_PROXY_CONFIG_KEY)
-    except Exception:
-        return ""
-    if isinstance(stored, dict):
-        return str(stored.get("last_proxy_id") or "")
-    return ""
-
-
-async def set_last_proxy_id(proxy_config_id: str | None) -> None:
-    from db import PostgresClient
-
-    try:
-        await PostgresClient.set_config(
-            LAST_PROXY_CONFIG_KEY, {"last_proxy_id": (proxy_config_id or "").strip()}
-        )
-    except Exception:
-        # Remembering a default must never fail an upgrade that already shipped.
-        pass

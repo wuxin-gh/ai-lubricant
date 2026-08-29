@@ -14,13 +14,14 @@ import asyncio
 import inspect
 import json
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import aiohttp
 from loguru import logger
 
-from agent.context_manager import compress_history, trim_messages
+from agent.context_manager import compress_history, serialize_tool_result, trim_messages
 from agent.hooks import hooks
 
 _NETWORK_EXC = (aiohttp.ClientError, asyncio.TimeoutError)
@@ -32,6 +33,56 @@ def _backoff_delay_ms(attempt: int) -> int:
     return min(_RETRY_BACKOFF_BASE_MS * (2 ** attempt), _RETRY_BACKOFF_CAP_MS)
 
 
+# agent 层 429 退避重试：仅这些业务码重试（与 main.py:_RETRYABLE_CODES 对齐，
+# 本地定义避免 import main 形成环）。配置类 no_available_account 不在内 →
+# 不重试（白名单/禁用，重试无意义），直接抛交手动重试。
+_RETRYABLE_429_CODES = {
+    "rate_limit_exceeded",
+    "concurrent_limit_exceeded",
+    "service_busy",
+    "retry_exhausted",
+    "incomplete_response",
+    "upstream_exception",
+    "api_key_rate_limit_exceeded",
+    "api_key_concurrent_limit_exceeded",
+}
+
+
+def _http_error_retry_after_ms(exc: BaseException) -> int | None:
+    """从 429 detail 取 retry_after（秒），转毫秒；无则 None（退化为指数退避）。"""
+    try:
+        detail = getattr(exc, "detail", None)
+    except Exception:  # noqa: BLE001
+        detail = None
+    if isinstance(detail, dict):
+        ra = detail.get("retry_after")
+        if isinstance(ra, (int, float)) and ra > 0:
+            return int(ra * 1000)
+    return None
+
+
+def _is_retryable_429(exc: BaseException) -> bool:
+    """HTTPException(429) 且业务码属可重试集合 → True。
+
+    - NoAvailableAccountError（HTTPException 子类，detail 为字符串）：取 .code
+      属性；no_available_account 不在可重试集合 → False（配置类不重试）。
+    - 普通 HTTPException(429)：detail 为 dict 时取 detail["code"]；detail 为字符串
+      时无 code → 视为 no_available_account 文本路径 → False。
+    """
+    try:
+        from fastapi import HTTPException
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(exc, HTTPException) or getattr(exc, "status_code", None) != 429:
+        return False
+    code = getattr(exc, "code", None)
+    if not code:
+        detail = getattr(exc, "detail", None)
+        code = detail.get("code") if isinstance(detail, dict) else None
+    return bool(code) and code in _RETRYABLE_429_CODES
+
+
+
 # 工具执行后若未显式给出 next_prompt，用此默认提示把工具结果喂回 LLM，
 # 让其在下一轮基于结果继续或给出最终回答。通用 ToolRegistry 工具不会主动
 # 设置 next_prompt，因此「无 next_prompt」不能被当作任务完成（否则会在第一次
@@ -41,6 +92,11 @@ _DEFAULT_CONTINUE_PROMPT = (
     "请根据上面的工具结果继续完成用户的任务；"
     "如果任务已经完成，请直接给出最终回答（不要再调用工具）。"
 )
+
+# 连续空响应 / 连续 max_tokens 截断的容忍上限，超过则以 ERROR 收尾而不是
+# 假装任务完成或一直 continue 到 max_turns。
+_MAX_CONSECUTIVE_EMPTY = 3
+_MAX_CONSECUTIVE_TRUNCATED = 3
 
 
 @dataclass
@@ -55,13 +111,18 @@ class BaseHandler:
         self.max_turns = max_turns
         self.tools_registry = tools_registry
         self.current_turn = 0
-        # Working memory (anchor prompt components)
+        # Working memory (GA ch10 anchor components)
+        self.goal: str = ""
+        self.completed: list[str] = []
+        self.current_state: str = ""
+        self.next_steps: list[str] = []
         self.key_info: str = ""
-        self.related_sop: str = ""
+        self.related_files: list[str] = []
         # History info for summary tracking
         self.history_info: list[str] = []
-        # Consecutive empty response counter
+        # Consecutive empty / truncated response counters (three-strike guards)
         self._consecutive_empty: int = 0
+        self._consecutive_truncated: int = 0
 
     async def dispatch(
         self,
@@ -89,15 +150,30 @@ class BaseHandler:
         elif self.tools_registry is None:
             raise NotImplementedError(f"No handler for tool '{tool_name}'")
         else:
+            # Some tools gate on how far the task has progressed (long-term memory
+            # distillation is meaningless a couple of turns in), so the registry needs
+            # the turn number the loop owns.
+            self.tools_registry.current_turn = self.current_turn
+            # 本轮工具数决定每个结果的字符预算：一轮 5 个 file_read 不能各自吃满窗口。
+            self.tools_registry.current_tool_num = max(1, tool_num)
             result = await self.tools_registry.execute(tool_name, args)
             outcome = result if isinstance(result, StepOutcome) else StepOutcome(data=result)
 
-        # Handle update_working_checkpoint: store key_info/related_sop
+        # Update the in-process working anchor from the GA-shaped result.
         if tool_name == "update_working_checkpoint" and isinstance(outcome.data, dict):
-            if "key_info" in outcome.data and outcome.data["key_info"]:
-                self.key_info = outcome.data["key_info"]
-            if "related_sop" in outcome.data and outcome.data["related_sop"]:
-                self.related_sop = outcome.data["related_sop"]
+            data = outcome.data
+            if data.get("goal") is not None:
+                self.goal = str(data.get("goal") or "")
+            if isinstance(data.get("completed"), list):
+                self.completed = [str(v) for v in data["completed"]]
+            if data.get("current_state") is not None:
+                self.current_state = str(data.get("current_state") or "")
+            if isinstance(data.get("next_steps"), list):
+                self.next_steps = [str(v) for v in data["next_steps"]]
+            if data.get("key_info") is not None:
+                self.key_info = str(data.get("key_info") or "")
+            if isinstance(data.get("related_files"), list):
+                self.related_files = [str(v) for v in data["related_files"]]
 
         # Hook: tool_after
         if hooks.has_hooks("tool_after"):
@@ -111,26 +187,85 @@ class BaseHandler:
 
         return outcome
 
-    def build_anchor_prompt(self) -> str:
-        """Build anchor prompt with working memory context.
+    # Recent turn summaries replayed verbatim in the anchor; older ones are folded.
+    _HISTORY_WINDOW = 30
 
-        Injected after each tool execution, matching GenericAgent's _get_anchor_prompt().
+    def _fold_earlier(self, lines: list[str]) -> str:
+        """Collapse pre-window turns into one line per user request.
+
+        A run of consecutive agent turns carries little value individually once it has
+        scrolled out of the window, but the fact that N turns happened after a given
+        request does. So each `[USER]` line is kept and the agent turns after it become
+        ``<last summary>（N turns）``.
         """
-        parts = [f"Turn: {self.current_turn}/{self.max_turns}"]
+        parts: list[str] = []
+        count = 0
+        last = ""
 
+        def flush() -> None:
+            if count:
+                parts.append(f"{last}（{count} turns）" if last else f"[Agent]（{count} turns）")
+
+        for line in lines:
+            if line.startswith("[USER]"):
+                flush()
+                parts.append(line)
+                count = 0
+                last = ""
+            else:
+                count += 1
+                last = line
+        flush()
+        return "\n".join(parts[-70:])
+
+    def build_anchor_prompt(self) -> str:
+        """Build the GA working-memory anchor for injection after tool calls.
+
+        Injection is throttled by turn parity the way GA does it: the replayed turn
+        history lands on odd turns and the folded earlier context every fourth turn,
+        while the checkpoint fields (goal / state / key_info) go out every turn. The
+        cheap always-on part is what keeps the task anchored; resending the whole
+        history each turn would spend the context budget re-stating what the model just
+        did.
+        """
+        turn = self.current_turn
+        parts = [f"turn: {turn}/{self.max_turns}"]
+        if self.goal:
+            parts.append(f"goal: {self.goal}")
+        if self.completed:
+            parts.append("completed: " + "; ".join(self.completed))
+        if self.current_state:
+            parts.append(f"current_state: {self.current_state}")
+        if self.next_steps:
+            parts.append("next_steps: " + "; ".join(self.next_steps))
         if self.key_info:
-            parts.append(f"[key_info]\n{self.key_info}")
-        if self.related_sop:
-            parts.append(f"[related_sop] Re-read SOP: {self.related_sop}")
+            parts.append(f"key_info: {self.key_info}")
+        if self.related_files:
+            parts.append(
+                "related_files: " + ", ".join(self.related_files)
+                + " (Re-read via file_read)"
+            )
+        blocks = ["[working memory]\n" + "\n".join(parts)]
+        history = self.history_info
+        # Older-than-window context, folded, on every 4th turn.
+        if len(history) > self._HISTORY_WINDOW and turn % 4 == 1:
+            folded = self._fold_earlier(history[: -self._HISTORY_WINDOW])
+            if folded:
+                blocks.append(f"<earlier_context>\n{folded}\n</earlier_context>")
+        # Recent turn summaries on odd turns.
+        if history and turn % 2 == 1:
+            recent = "\n".join(history[-self._HISTORY_WINDOW:])
+            blocks.append(f"<history>\n{recent}\n</history>")
+        return "\n".join(blocks)
 
-        return "\n".join(parts)
 
+def _extract_summary(content: str, tool_calls: list[dict]) -> tuple[str, bool]:
+    """Extract a turn summary, and report whether the model supplied the tag.
 
-def _extract_summary(content: str, tool_calls: list[dict]) -> str:
-    """Extract a summary from LLM response for history tracking.
-
-    1. Try <summary>...</summary> tag
-    2. Fallback to first tool call name + args
+    Returns ``(summary, tagged)``. ``tagged`` is False when no ``<summary>`` tag was
+    present, which lets the caller nudge the model — the working-memory anchor replays
+    these lines after earlier context is evicted, so a model-authored summary is worth
+    far more than the ``[Tool: x]`` fallback we can synthesise here.
     """
     if not content:
         content = ""
@@ -142,32 +277,16 @@ def _extract_summary(content: str, tool_calls: list[dict]) -> str:
     # Try summary tag
     match = re.search(r'<summary>(.*?)</summary>', clean, re.DOTALL)
     if match:
-        return match.group(1).strip()[:200]
+        return match.group(1).strip()[:200], True
 
     # Fallback: first tool call
     if tool_calls:
         tc = tool_calls[0]
         name = tc.get("function", {}).get("name", "unknown")
         if name != "no_tool":
-            return f"[Tool: {name}]"
+            return f"[Tool: {name}]", False
 
-    return "Responded without tool call"
-
-
-def _serialize_tool_result(value: Any) -> str:
-    """Serialize one tool result deterministically for an OpenAI tool message.
-
-    Plain strings pass through unquoted; everything else becomes stable JSON so
-    the same result never produces two different payloads across turns.
-    """
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        return str(value)
+    return "Responded without tool call", False
 
 
 def _detect_max_tokens_truncation(response) -> bool:
@@ -234,16 +353,32 @@ async def agent_runner_loop(
     """
     del verbose
 
+    # Scopes the tool_call ids minted below to this run. ``turn`` restarts at 0
+    # on every call, and goal mode calls this loop repeatedly against one
+    # accumulating history, so ``turn``/``index`` alone would mint the same id
+    # twice in a conversation — and results are paired back by id, so the second
+    # would overwrite the first.
+    run_tag = uuid.uuid4().hex[:8]
+
     if initial_messages:
         messages = list(initial_messages)
     else:
         messages = [{"role": "system", "content": system_prompt}]
         messages.append({"role": "user", "content": initial_user_content or user_input})
+    # Seed the turn-history boundary so _fold_earlier can group agent turns under the
+    # request that produced them. Without a [USER] marker the whole run would fold
+    # into one undifferentiated blob and the model could not tell which summaries
+    # belonged to which request.
+    if not handler.history_info or not handler.history_info[-1].startswith("[USER]"):
+        handler.history_info.append(f"[USER] {(user_input or '')[:200]}")
     last_data = None
-    # 跨 turn 累计 token 用量，done 事件带回前端展示
+    # done 事件只带「最后一轮」的 usage，不跨轮累加。
+    # prompt_tokens 是本轮重发的整个上下文大小（存量），不是增量流量；累加它会让
+    # 徽章在 N 轮工具调用后显示约 N 倍真实占用。计费仍由网关按每次请求独立结算，
+    # 不依赖这里的累计值。
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
 
-    def _accumulate_usage(u: dict | None) -> None:
+    def _record_usage(u: dict | None) -> None:
         if not isinstance(u, dict):
             return
         try:
@@ -251,12 +386,13 @@ async def agent_runner_loop(
             norm = normalize_usage(u)
         except Exception:
             norm = u
+        # 整体替换而不是逐键覆盖：只补本轮出现的键会把上一轮的 cached/reasoning
+        # 留在结果里，拼出一个哪一轮都不是的混合值。
         for key in total_usage:
-            if key in norm:
-                try:
-                    total_usage[key] = int(total_usage[key]) + int(norm[key])
-                except (TypeError, ValueError):
-                    pass
+            try:
+                total_usage[key] = int(norm.get(key) or 0)
+            except (TypeError, ValueError):
+                total_usage[key] = 0
 
     for turn in range(1, max_turns + 1):
         handler.current_turn = turn
@@ -283,6 +419,7 @@ async def agent_runner_loop(
             })
 
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_calls: list[dict] = []
         usage: dict | None = None
         finish_reason: str | None = None
@@ -295,6 +432,9 @@ async def agent_runner_loop(
             delta = getattr(resp, "content", "") or ""
             if delta:
                 content_parts.append(delta)
+            rdelta = getattr(resp, "reasoning", "") or ""
+            if rdelta:
+                reasoning_parts.append(rdelta)
             tc = getattr(resp, "tool_calls", None)
             if tc:
                 tool_calls[:] = tc
@@ -308,6 +448,15 @@ async def agent_runner_loop(
                     choices = raw.get("choices") or []
                     fr = (choices[0] if choices else {}).get("finish_reason")
             finish_reason = fr
+
+        async def _emit_non_stream_parts() -> None:
+            """非流式 fallback 的事件出口：思考先于正文，与流式顺序一致。"""
+            if not on_event:
+                return
+            if reasoning_parts:
+                await on_event({"type": "reasoning", "text": reasoning_parts[-1]})
+            if content_parts:
+                await on_event({"type": "content", "text": content_parts[-1]})
 
         # 先尝试流式；上游不支持 stream（报错或无 chunk）则 fallback 非流式，
         # 但事件格式保持统一：正文只走 content，done 只带 usage。
@@ -357,6 +506,7 @@ async def agent_runner_loop(
 
         for attempt in range(loop_max_retries + 1):
             content_parts.clear()
+            reasoning_parts.clear()
             tool_calls[:] = []
             usage = None
             finish_reason = None
@@ -370,15 +520,21 @@ async def agent_runner_loop(
                 if isinstance(err, _NETWORK_EXC):
                     # 网络异常由 LLMBridge 负责重试；到这里说明已耗尽，本层不再 fallback/retry。
                     raise err
+                # 非网络异常：只对瞬时 429（可重试业务码）做 agent 层退避重试。
+                # 配置类 429（no_available_account：白名单/禁用）与其余 4xx/5xx/
+                # JSON 解析错误不重试——重试无意义，直接抛，交上层落 error + 前端手动重试。
+                if not _is_retryable_429(err):
+                    raise err
                 if attempt >= loop_max_retries:
                     raise err
-                delay_ms = _backoff_delay_ms(attempt)
+                # 429 常带 Retry-After：优先用它，否则指数退避。
+                delay_ms = _http_error_retry_after_ms(err) or _backoff_delay_ms(attempt)
                 await _emit_loop_retry(
                     attempt + 1,
                     f"{type(err).__name__}: {err}".strip(),
                     delay_ms,
                 )
-                logger.debug(f"[agent_loop] retry {attempt + 1}/{loop_max_retries} after: {err}")
+                logger.debug(f"[agent_loop] retry {attempt + 1}/{loop_max_retries} after 429: {err}")
                 await asyncio.sleep(delay_ms / 1000)
                 return True
 
@@ -390,6 +546,13 @@ async def agent_runner_loop(
                         content_parts.append(delta)
                         if on_event:
                             await on_event({"type": "content", "text": delta})
+                    # 思考增量与正文分开推送：前端单独渲染折叠的思考块，思考不并入
+                    # content_parts（不回灌给上游）。
+                    if getattr(chunk, "reasoning", ""):
+                        rdelta = chunk.reasoning or ""
+                        reasoning_parts.append(rdelta)
+                        if on_event:
+                            await on_event({"type": "reasoning", "text": rdelta})
                     if getattr(chunk, "tool_calls", None):
                         tool_calls = chunk.tool_calls or tool_calls
                     if getattr(chunk, "usage", None):
@@ -401,13 +564,17 @@ async def agent_runner_loop(
                 # 网络异常也直接抛：它只归 LLMBridge 层处理。
                 if content_parts or tool_calls or isinstance(stream_err, _NETWORK_EXC):
                     raise
+                # 瞬时 429：跳过非流式 fallback（429 再打一次也是 429，省一次 dispatch），
+                # 直接走 agent 层退避重试。_retry_or_raise 要么 raise 要么返回 True。
+                if _is_retryable_429(stream_err):
+                    await _retry_or_raise(stream_err)
+                    continue
                 # 还没产出任何内容 → 先退回非流式整段拉取（兼容不支持 stream 的上游）。
                 try:
                     resp = await client.chat(messages=messages, tools=tools_schema, **chat_kwargs)
                     _absorb_non_stream(resp)
                     did_fallback = True
-                    if content_parts and on_event:
-                        await on_event({"type": "content", "text": content_parts[-1]})
+                    await _emit_non_stream_parts()
                     logger.debug(f"[agent_loop] stream fallback to non-stream: {stream_err}")
                     break
                 except Exception as fallback_err:
@@ -419,8 +586,7 @@ async def agent_runner_loop(
                     try:
                         resp = await client.chat(messages=messages, tools=tools_schema, **chat_kwargs)
                         _absorb_non_stream(resp)
-                        if content_parts and on_event:
-                            await on_event({"type": "content", "text": content_parts[-1]})
+                        await _emit_non_stream_parts()
                         logger.debug("[agent_loop] stream produced no output, fell back to non-stream")
                     except Exception as fallback_err:
                         if await _retry_or_raise(fallback_err):
@@ -428,7 +594,7 @@ async def agent_runner_loop(
                 break  # 本轮成功，跳出重试循环
 
         content = "".join(content_parts)
-        _accumulate_usage(usage)
+        _record_usage(usage)
 
         class _StreamResponse:
             __slots__ = ("content", "tool_calls", "usage", "finish_reason")
@@ -447,8 +613,46 @@ async def agent_runner_loop(
 
         # --- no_tool handling ---
         if not tool_calls:
+            # 既没有工具调用又没有正文：上游打嗝。以前这里直接落到下面的
+            # CURRENT_TASK_DONE，把一次空响应当成任务完成上报。改成三振：
+            # 前两次要求模型重新作答，第三次才认定失败并明确报错。
+            if not content.strip():
+                handler._consecutive_empty += 1
+                if handler._consecutive_empty >= _MAX_CONSECUTIVE_EMPTY:
+                    err = (
+                        f"[ERROR] Model returned an empty response "
+                        f"{handler._consecutive_empty} times in a row; aborting instead of "
+                        "reporting the task as complete."
+                    )
+                    if on_event:
+                        await on_event({"type": "error", "error": err})
+                    yield {"result": "ERROR", "data": err}
+                    return
+                messages.append({"role": "assistant", "content": content or ""})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[SYSTEM] Your last reply was empty. Respond again: either call a "
+                        "tool or give the final answer in text."
+                    ),
+                })
+                continue  # next turn
+
             # max_tokens truncation → inject "continue" prompt
             if _detect_max_tokens_truncation(response):
+                # 截断续跑也要有上限，否则一个总是撞 max_tokens 的模型会一直
+                # continue 到 max_turns 才停，中间全是半截输出。
+                handler._consecutive_truncated += 1
+                if handler._consecutive_truncated >= _MAX_CONSECUTIVE_TRUNCATED:
+                    err = (
+                        f"[ERROR] Output hit the token limit "
+                        f"{handler._consecutive_truncated} turns in a row; aborting. "
+                        "Break the work into smaller steps."
+                    )
+                    if on_event:
+                        await on_event({"type": "error", "error": err})
+                    yield {"result": "ERROR", "data": err}
+                    return
                 messages.append({"role": "assistant", "content": content})
                 messages.append({
                     "role": "user",
@@ -457,6 +661,7 @@ async def agent_runner_loop(
                 if on_event:
                     await on_event({"type": "content", "text": "[SYSTEM] Truncation detected, continuing..."})
                 continue  # next turn
+            handler._consecutive_truncated = 0
 
             # Large code block detection → ask to use tools
             if _detect_large_code_block(content):
@@ -471,7 +676,7 @@ async def agent_runner_loop(
             # Normal text response → exit
             handler._consecutive_empty = 0
             # turn_end_callback for final turn
-            summary = _extract_summary(content, [])
+            summary, _ = _extract_summary(content, [])
             handler.history_info.append(f"[Agent] {summary}")
 
             if on_event:
@@ -495,12 +700,40 @@ async def agent_runner_loop(
             function = tool_call.get("function", {})
             tool_name = function.get("name", "")
             raw_args = function.get("arguments") or "{}"
-            args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
+            # 上游把参数拼坏（截断、多余逗号、非 JSON）时不能让异常穿出生成器把整个
+            # 任务打死——那是模型可以自己改正的错误。转成一条工具错误结果喂回去。
+            bad_args_error: str | None = None
+            if isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                try:
+                    args = json.loads(raw_args)
+                except (json.JSONDecodeError, TypeError, ValueError) as parse_err:
+                    args = {}
+                    bad_args_error = (
+                        f"[TOOL ARGS PARSE ERROR] {tool_name}: arguments are not valid JSON "
+                        f"({type(parse_err).__name__}: {parse_err}). "
+                        f"Raw arguments (truncated): {str(raw_args)[:500]}\n"
+                        "Re-issue the tool call with well-formed JSON arguments."
+                    )
+            if not isinstance(args, dict):
+                bad_args_error = (
+                    f"[TOOL ARGS PARSE ERROR] {tool_name}: arguments must be a JSON object, "
+                    f"got {type(args).__name__}. Re-issue the call with an object."
+                )
+                args = {}
 
-            # Some OpenAI-compatible upstreams omit an id.  Keep the generated id
-            # on both sides of the assistant/tool pair so the next request remains
-            # valid for providers that enforce tool-call correlation.
-            tool_call_id = str(tool_call.get("id") or f"call_agent_{turn}_{index}")
+            # The agent owns this id, it is never the upstream's. A conversation
+            # here is routed per-turn across channels of different protocol
+            # families, so trusting the upstream id leaves history with a mix of
+            # namespaces (an OpenAI-style ``call_...`` next to a Bedrock
+            # ``toolu_bdrk_...``) that later turns replay to whichever upstream
+            # they land on. Minting our own keeps stored history
+            # protocol-neutral, and the pair below stays correlated because both
+            # the assistant tool_call and its role=tool reply use this value.
+            # Upstream ids are still honoured while assembling the streamed call
+            # (see _merge_stream_tool_calls); they just stop at this boundary.
+            tool_call_id = f"call_agent_{run_tag}_{turn}_{index}"
             tool_call["id"] = tool_call_id
             tool_call.setdefault("type", "function")
 
@@ -509,13 +742,17 @@ async def agent_runner_loop(
                     "type": "tool_call", "id": tool_call_id, "name": tool_name, "args": args, "index": index,
                 })
 
-            outcome = await handler.dispatch(tool_name, args, response, index=index, tool_num=index + 1)
+            if bad_args_error:
+                outcome = StepOutcome(data={"error": bad_args_error}, next_prompt=bad_args_error)
+            else:
+                outcome = await handler.dispatch(
+                    tool_name, args, response, index=index, tool_num=len(tool_calls)
+                )
             last_data = outcome.data
 
             # Keep results structured for events/history, but send each result as
             # a standard role=tool message below instead of misclassifying it as
             # user-authored content.
-            anchor = handler.build_anchor_prompt()
             result_with_anchor = {
                 "tool_name": tool_name,
                 "tool_call_id": tool_call_id,
@@ -542,20 +779,38 @@ async def agent_runner_loop(
             next_prompt = _DEFAULT_CONTINUE_PROMPT
 
         # --- turn_end_callback ---
-        summary = _extract_summary(content, tool_calls)
+        summary, had_summary_tag = _extract_summary(content, tool_calls)
         handler.history_info.append(f"[Agent] {summary}")
 
-        # DANGER warnings (every 7 turns)
-        if next_prompt and turn > 0 and turn % 7 == 0:
+        # The anchor's turn history is only as good as these summaries, so a turn that
+        # called a tool without tagging one gets told to tag the next one. Reaching here
+        # always means tools ran — the no-tool path returned above.
+        if next_prompt and not had_summary_tag:
             next_prompt += (
-                "\n\n[SYSTEM] You've been running for multiple turns. "
-                "Avoid ineffective retries. Try a different approach or ask the user."
+                "\n\n[TIPS] Your reply must contain <summary>one line: what you did "
+                "and what it showed</summary>. It becomes this task's turn history."
             )
 
-        # Refresh memory injection (every 10 turns)
-        if next_prompt and turn > 0 and turn % 10 == 0:
-            if handler.key_info:
-                next_prompt += f"\n\n[SYSTEM] Working memory refresh:\n{handler.key_info}"
+        # Turn-cadence escalation. Long runs fail by repeating a broken approach, so the
+        # nudge names the concrete recovery moves — re-reading the governing SOP first,
+        # since remembered SOP content is exactly what drifts.
+        if next_prompt and turn > 0 and turn % 13 == 0:
+            next_prompt += (
+                f"\n\n[DANGER] Turn {turn}. Stop ineffective retries. Call "
+                "update_working_checkpoint to save key context, then change strategy: "
+                "1) probe the actual state instead of assuming it "
+                "2) **re-read the relevant SOP with file_read** (memory/sop/...) — do "
+                "not rely on remembered SOP content."
+            )
+        elif next_prompt and turn > 0 and turn % 10 == 0 and handler.key_info:
+            next_prompt += f"\n\n[SYSTEM] Working memory refresh:\n{handler.key_info}"
+
+        # Past this point autonomous recovery has failed; hand the decision back.
+        if next_prompt and turn > 0 and turn % 45 == 0:
+            next_prompt += (
+                f"\n\n[DANGER] Turn {turn}. Call ask_user to summarize progress and get "
+                "direction. No more blind retries."
+            )
 
         # Force exit at 75 turns
         if turn >= 75:
@@ -617,7 +872,7 @@ async def agent_runner_loop(
                 "role": "tool",
                 "tool_call_id": result["tool_call_id"],
                 "name": result["tool_name"],
-                "content": _serialize_tool_result(result["data"]),
+                "content": serialize_tool_result(result["data"]),
             })
         # Continuation prompt is a separate user message carrying no tool data.
         messages.append({

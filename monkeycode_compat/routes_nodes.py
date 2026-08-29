@@ -66,6 +66,7 @@ class OnboardNodeReq(BaseModel):
     node_name: str | None = None
     manager_node_id: str | None = None  # execution role only; empty = synthetic manager
     labels: dict[str, str] | None = None
+    proxy_config_id: str = ""  # 该节点绑定的出口代理池条目；空=直连
 
 
 class BindNodeReq(BaseModel):
@@ -213,6 +214,7 @@ async def admin_onboard_node(
             node_name=body.node_name,
             manager_node_id=body.manager_node_id,
             labels=body.labels,
+            proxy_config_id=body.proxy_config_id,
         )
     )
     # A secret only exists for an installable node. Persist it briefly so a new
@@ -228,6 +230,7 @@ async def admin_onboard_node(
                 server_url=_node_server_url(request),
                 role=(result.get("node") or {}).get("role") or body.role,
                 startup_method=(result.get("node") or {}).get("startup_method") or body.startup_method,
+                proxy_config_id=body.proxy_config_id,
             )
         except Exception:
             # Redis bootstrap is a convenience; the primary daemon onboarding
@@ -359,6 +362,24 @@ class PublicIPLookupConfigReq(BaseModel):
     ipv6_urls: list[str] = Field(default_factory=list)
 
 
+class NodeProxyConfigReq(BaseModel):
+    proxy_config_id: str = ""
+
+
+@admin_router.get("/nodes/{node_id}/proxy-config")
+async def admin_get_node_proxy_config(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """读取节点绑定的出口代理（proxy_config_id + 解析后的三字段）。"""
+    return await _guard(nodes_service.get_node_proxy_config(node_id))
+
+
+@admin_router.put("/nodes/{node_id}/proxy-config")
+async def admin_update_node_proxy_config(
+    node_id: str, body: NodeProxyConfigReq, _: User = Depends(_require_admin)
+) -> dict:
+    """更新节点绑定的出口代理并推送给该在线节点（空 id 即直连）。"""
+    return await _guard(nodes_service.update_node_proxy_config(node_id, body.proxy_config_id))
+
+
 @admin_router.get("/nodes/public-ip-lookup-config")
 async def admin_get_public_ip_lookup_config(_: User = Depends(_require_admin)) -> dict:
     """读取所有真实节点共享的公网 IP 探测地址列表。"""
@@ -437,6 +458,7 @@ async def admin_upgrade_node_editor(
     return await _guard(nodes_service.manage_editor(node_id, editor, "upgrade"))
 
 
+
 @admin_router.get("/nodes/latest-version")
 async def admin_latest_node_version(_: User = Depends(_require_admin)) -> dict:
     """返回当前服务端托管的节点二进制版本（dist/VERSION）。空串表示未知/未配置。
@@ -446,16 +468,59 @@ async def admin_latest_node_version(_: User = Depends(_require_admin)) -> dict:
     return {"version": latest_node_version()}
 
 
+@admin_router.get("/nodes/latest-release")
+async def admin_latest_node_release(_: User = Depends(_require_admin)) -> dict:
+    """返回服务端缓存的 ``node-releases/version.json`` 摘要。
+
+    节点详情据此判断"是否落后"以及"是否可升级"。``stale`` 表示远端拉取失败、
+    返回的是上一次成功快照。``coverage`` 按 (role,platform,arch) 给出每个平台
+    各自的最新版本与下载链接——version.json 已按平台各自取最新合并，因此不同
+    平台可能对应不同版本号，前端按本节点 os/arch/role 取对应行判断。
+    """
+    import node_release_catalog
+
+    latest = await node_release_catalog.get_latest_release()
+    cov = node_release_catalog.coverage(latest)
+    return {
+        "version": str(latest.get("version") or ""),
+        "version_notes": str(latest.get("version_notes") or ""),
+        "release_tag": str(latest.get("release_tag") or ""),
+        "updated_at": str(latest.get("updated_at") or ""),
+        "stale": bool(latest.get("stale")),
+        "coverage": cov,
+        # 兼容旧前端字段名（assets 即 coverage）
+        "assets": cov,
+    }
+
+
+@admin_router.post("/nodes/{node_id}/upgrade")
+async def admin_upgrade_node(
+    node_id: str, request: Request, _: User = Depends(_require_admin)
+) -> dict:
+    """统一升级节点：服务端按 version.json 选 runtime + 节点程序资产，经所选
+    代理探测可达后，先发 RuntimeUpgrade 帧热切换，再发 SelfUpgrade 帧替换重启。"""
+    body = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.upgrade_node(
+            node_id,
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
 @admin_router.post("/nodes/{node_id}/self-upgrade")
 async def admin_self_upgrade_node(
     node_id: str, request: Request, _: User = Depends(_require_admin)
 ) -> dict:
-    """下发自升级。
+    """下发自升级（保留供精细场景；默认走统一 ``/upgrade``）。
 
-    - 不带 body：节点从服务端托管镜像下载（兼容旧路径）。
-    - 带 ``{version_id, proxy_config_id}``：服务端从消费侧市场解析 GitHub 直链、
-      校验和与代理，节点直接从 GitHub 下载；下发前服务端先探测可达性，
-      失败则返回明确错误让管理员换代理。
+    ``{proxy_config_id}`` 选代理；下载地址来自服务端缓存的 version.json。
     """
     body = {}
     try:
@@ -465,9 +530,8 @@ async def admin_self_upgrade_node(
     except Exception:
         body = {}
     return await _guard(
-        nodes_service.self_upgrade_node(
+        nodes_service.upgrade_node(
             node_id,
-            version_id=str(body.get("version_id") or ""),
             proxy_config_id=str(body.get("proxy_config_id") or ""),
         )
     )
@@ -477,9 +541,9 @@ async def admin_self_upgrade_node(
 async def admin_runtime_upgrade_node(
     node_id: str, request: Request, _: User = Depends(_require_admin)
 ) -> dict:
-    """下载并激活该节点的 JavaScript runtime；Go 节点无需重启。
+    """下发 runtime 升级（保留供精细场景；默认走统一 ``/upgrade``）。
 
-    与 self-upgrade 同样支持 ``{version_id, proxy_config_id}`` 直链 + 代理下发。
+    与 self-upgrade 一样改为读 version.json，不再走本机镜像。
     """
     body = {}
     try:
@@ -489,20 +553,19 @@ async def admin_runtime_upgrade_node(
     except Exception:
         body = {}
     return await _guard(
-        nodes_service.runtime_upgrade_node(
+        nodes_service.upgrade_node(
             node_id,
-            version_id=str(body.get("version_id") or ""),
             proxy_config_id=str(body.get("proxy_config_id") or ""),
         )
     )
 
 
-@admin_router.get("/nodes/upgrade-defaults")
-async def admin_node_upgrade_defaults(_: User = Depends(_require_admin)) -> dict:
-    """返回上次升级用的代理 id，供下次弹窗预选。"""
-    from node_upgrade_targets import get_last_proxy_id
-
-    return {"last_proxy_id": await get_last_proxy_id()}
+@admin_router.get("/nodes/{node_id}/upgrade-defaults")
+async def admin_node_upgrade_defaults(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """返回该节点上次成功升级用的代理 id，供升级弹窗预选（空=直连）。"""
+    node = await nodes_service.get_node_if_exists(node_id)
+    last_proxy = str(node.get("last_proxy_config_id") or "") if node else ""
+    return {"last_proxy_id": last_proxy}
 
 
 # ── admin: node agent binaries (served by model-api, not agent-compose) ────
@@ -532,6 +595,16 @@ async def admin_download_node_binary(name: str, _: User = Depends(_require_admin
         media_type="application/octet-stream",
         content_disposition_type="attachment",
     )
+
+
+@admin_router.get("/nodes/{node_id}")
+async def admin_get_node_detail(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """单节点详情 + runtime/节点程序各自的当前/最新版本与升级判定。
+
+    必须声明在 ``/nodes/latest-*``、``/nodes/binaries`` 等静态子路径之后，避免 FastAPI
+    把字面量误当 node_id。详情弹框只调本接口，不再依赖节点列表快照做版本判断。
+    """
+    return await _guard(nodes_service.get_node_detail(node_id))
 
 
 # ── admin: node ↔ group bindings ──────────────────────────────────────────

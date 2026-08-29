@@ -45,6 +45,8 @@
       ],
       "js": [
         "config.js",
+        "vendor/marked.min.js",
+        "vendor/purify.min.js",
         "content.js"
       ],
       "run_at": "document_idle",

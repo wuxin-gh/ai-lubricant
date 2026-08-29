@@ -33,53 +33,6 @@ _MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024
 _MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024
 
 
-def _decode_session_event(evt) -> Optional[dict]:
-    """Project one protobuf ``NodeSessionEvent`` onto a JSON-safe dict.
-
-    ``payload_json`` is parsed here so the browser gets a real object instead of
-    a JSON-string-inside-JSON; an unparseable payload degrades to raw text.
-    """
-    which = evt.WhichOneof("event")
-    if which == "output":
-        out = evt.output
-        return {
-            "kind": "output",
-            "session_id": out.session_id,
-            "stream": "stderr" if out.stream == 2 else "stdout",
-            "offset": out.offset,
-            "text": out.data.decode("utf-8", "replace"),
-            "created_at": out.created_at,
-        }
-    if which == "structured":
-        item = evt.structured
-        payload: Any = None
-        if item.payload_json:
-            try:
-                payload = json.loads(item.payload_json)
-            except (ValueError, TypeError):
-                payload = {"raw": item.payload_json}
-        return {
-            "kind": "structured",
-            "session_id": item.session_id,
-            "seq": item.seq,
-            "event_type": item.event_type,
-            "item_type": item.item_type,
-            "agent_id": item.agent_id,
-            "payload": payload,
-            "created_at": item.created_at,
-        }
-    if which == "result":
-        res = evt.result
-        return {
-            "kind": "result",
-            "session_id": res.session_id,
-            "exit_code": res.exit_code,
-            "success": res.success,
-            "error": res.error,
-        }
-    return None
-
-
 class NodeClient:
     """Async facade that dials the control process over Connect unary HTTP."""
 
@@ -183,6 +136,24 @@ class NodeClient:
             {"ipv4Urls": list(ipv4_urls or []), "ipv6Urls": list(ipv6_urls or [])},
         )
 
+    async def get_node_proxy_config(self, node_id: str) -> dict[str, Any]:
+        return await self._rpc("GetNodeProxyConfig", {"nodeId": node_id})
+
+    async def update_node_proxy_config(
+        self, node_id: str, proxy_config_id: str = ""
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "UpdateNodeProxyConfig",
+            {"nodeId": node_id, "proxyConfigId": (proxy_config_id or "").strip()},
+        )
+
+    async def set_node_last_proxy(self, node_id: str, proxy_config_id: str = "") -> dict[str, Any]:
+        """记录某节点上次成功升级所用的代理，供升级弹窗预选。"""
+        return await self._rpc(
+            "SetNodeLastProxy",
+            {"nodeId": node_id, "proxyConfigId": (proxy_config_id or "").strip()},
+        )
+
     async def set_node_capacity(self, node_id: str, capacity: dict | None) -> dict[str, Any]:
         return await self._rpc("SetNodeCapacity", {"nodeId": node_id, "capacity": capacity or {}})
 
@@ -205,6 +176,7 @@ class NodeClient:
         node_name: str | None = None,
         manager_node_id: str | None = None,
         labels: dict[str, str] | None = None,
+        proxy_config_id: str = "",
     ) -> dict[str, Any]:
         msg: dict[str, Any] = {
             "role": NODE_ROLE_TO_PROTO.get(role, "NODE_ROLE_EXECUTION"),
@@ -218,6 +190,7 @@ class NodeClient:
             msg["managerNodeId"] = manager_node_id
         if labels:
             msg["labels"] = {str(k): str(v) for k, v in labels.items()}
+        msg["proxyConfigId"] = (proxy_config_id or "").strip()
         resp = await self._rpc("OnboardNode", msg)
         node = normalize_node_info(resp.get("node") or {}) if resp else {}
         return {
@@ -245,11 +218,54 @@ class NodeClient:
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
         return await self._rpc("ManageEditor", {"nodeId": node_id, "editor": editor, "action": action})
 
+    async def list_node_environments(self, node_id: str) -> list[dict[str, Any]]:
+        """List the named shared environments owned by a node (server ledger)."""
+        resp = await self._rpc("ListNodeEnvironments", {"nodeId": node_id})
+        envs = resp.get("environments") or []
+        return [e for e in envs if isinstance(e, dict)]
+
+    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict[str, Any]:
+        """Create ("create") or remove ("remove") a shared-environment directory."""
+        return await self._rpc(
+            "ManageNodeEnvironment", {"nodeId": node_id, "envId": env_id, "action": action}
+        )
+
+    async def sync_environment(
+        self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]
+    ) -> dict[str, Any]:
+        """Install the exact desired skill/plugin set into an environment HOME."""
+        return await self._rpc(
+            "SyncNodeEnvironment",
+            {"nodeId": node_id, "envId": env_id, "skills": skills, "plugins": plugins},
+        )
+
+    async def inspect_environment(self, node_id: str, env_id: str) -> dict[str, Any]:
+        """Report what is physically installed in an environment HOME."""
+        return await self._rpc(
+            "InspectNodeEnvironment", {"nodeId": node_id, "envId": env_id}
+        )
+
     async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
 
     async def runtime_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("RuntimeUpgradeNode", {"nodeId": node_id, "target": target})
+
+    async def upgrade_node(
+        self,
+        node_id: str,
+        *,
+        runtime_target: dict | None = None,
+        node_target: dict | None = None,
+    ) -> dict[str, Any]:
+        return await self._rpc(
+            "UpgradeNode",
+            {
+                "nodeId": node_id,
+                "runtimeTarget": runtime_target,
+                "nodeTarget": node_target,
+            },
+        )
 
     # ── dispatch plane ──────────────────────────────────────────────────────
     # Protobuf JSON requires real arrays for repeated fields. Normalize at the
@@ -335,54 +351,55 @@ class NodeClient:
     async def follow_session_events(self, session_id: str):
         """Stream a session's live events as decoded JSON dicts.
 
-        Consumes the control plane's ``FollowNodeSession`` Connect server-stream
-        (5-byte envelope + protobuf ``NodeSessionEvent``) and yields one dict per
-        event so callers (the browser SSE bridge) never see protobuf. Each dict
-        has a ``kind`` of ``output`` / ``structured`` / ``result``. The generator
-        ends after a ``result`` event or when the upstream stream closes.
+        Consumes the control plane's ``FollowNodeSessionJSON`` NDJSON stream
+        (one JSON object per line) and yields one dict per event so callers
+        (the browser SSE bridge) never see protobuf. Each dict has a ``kind``
+        of ``output`` / ``structured`` / ``result``. The generator ends after
+        a ``result`` event or when the upstream stream closes.
         """
         self._require_remote()
         import aiohttp
 
-        from node_server import agentcompose_v2_pb2 as pb
-        from node_server import envelope
-
-        url = f"{self._base_url}/agentcompose.v2.NodeService/FollowNodeSession"
+        url = f"{self._base_url}/agentcompose.v2.NodeService/FollowNodeSessionJSON"
         headers = {
-            "Content-Type": envelope.CONTENT_TYPE,
+            "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
             "Authorization": f"Bearer {self._token}",
         }
-        req = pb.FollowNodeSessionRequest(session_id=session_id)
-        body = envelope.encode_message(req)
         timeout = aiohttp.ClientTimeout(total=None)
-        decoder = envelope.FrameDecoder()
-        async with aiohttp.ClientSession(timeout=timeout) as client:
-            async with client.post(url, data=body, headers=headers) as response:
-                if response.status >= 400:
-                    detail = await response.text()
-                    raise NodeServerUnavailable(
-                        f"follow session {session_id} HTTP {response.status}: {detail}"
-                    )
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    decoder.feed(chunk)
-                    while True:
-                        frame = decoder.next_frame()
-                        if frame is None:
-                            break
-                        flags, payload = frame
-                        if flags & envelope.FLAG_END_STREAM:
-                            return
-                        evt = pb.NodeSessionEvent()
-                        try:
-                            evt.ParseFromString(payload)
-                        except Exception:  # noqa: BLE001 - skip an undecodable frame
+        # Wrap transport failures (node-server down / refused / dropped mid-stream)
+        # as NodeServerUnavailable, the same way ``_rpc`` does, so callers can
+        # catch one type instead of also handling raw aiohttp exceptions. Without
+        # this a connection-refused surfaced as ClientConnectorError through the
+        # SSE bridge and the task page showed a bare 500 with no reason.
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as client:
+                async with client.post(url, json={"sessionId": session_id}, headers=headers) as response:
+                    if response.status >= 400:
+                        detail = await response.text()
+                        raise NodeServerUnavailable(
+                            f"follow session {session_id} HTTP {response.status}: {detail}"
+                        )
+                    async for raw_line in response.content:
+                        line = raw_line.strip()
+                        if not line:
                             continue
-                        decoded = _decode_session_event(evt)
-                        if decoded is not None:
-                            yield decoded
-                            if decoded.get("kind") == "result":
-                                return
+                        try:
+                            decoded = json.loads(line)
+                        except (ValueError, TypeError):  # noqa: BLE001 - skip a torn line
+                            continue
+                        if not isinstance(decoded, dict) or "kind" not in decoded:
+                            # An error trailer (or anything unexpected) ends the stream.
+                            return
+                        yield decoded
+                        if decoded.get("kind") == "result":
+                            return
+        except NodeServerUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - transport failure → NodeServerUnavailable
+            raise NodeServerUnavailable(
+                f"follow session {session_id} 不可用: {exc}"
+            ) from exc
 
     async def host_exec(
         self,
@@ -398,6 +415,88 @@ class NodeClient:
             "timeoutMs": max(int(timeout_ms or 0), 0),
             "maxOutputBytes": max(int(max_output_bytes or 0), 0),
         })
+
+    async def start_tool_run(
+        self,
+        node_id: str,
+        run_id: str,
+        binary_path: str,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str = "",
+        revision: int = 0,
+    ) -> dict[str, Any]:
+        """Start a long-running external CLI (tunnel manager) on a node.
+
+        Returns once the start frame is dispatched; the node streams output +
+        exit as NodeToolRunEvent frames. (Event-stream consumption / cloudflared
+        stdout capture is a follow-up; frpc is deterministic and needs none.)
+        """
+        return await self._rpc("StartToolRun", {
+            "nodeId": node_id, "runId": run_id, "binaryPath": binary_path,
+            "args": list(args or []), "env": dict(env or {}), "cwd": cwd or "",
+            "revision": max(int(revision or 0), 0),
+        })
+
+    async def list_active_tool_runs(self, node_id: str) -> list[dict[str, Any]]:
+        data = await self._rpc("ListActiveToolRuns", {"nodeId": node_id})
+        return list(data.get("toolRuns") or [])
+
+    async def stop_tool_run(self, node_id: str, run_id: str, *, grace_ms: int = 0) -> dict[str, Any]:
+        return await self._rpc("StopToolRun", {
+            "nodeId": node_id, "runId": run_id,
+            "graceMs": max(int(grace_ms or 0), 0),
+        })
+
+    async def follow_tool_run_events(self, node_id: str, run_id: str):
+        """Stream a tool run's live events as decoded dicts.
+
+        Consumes the control plane's ``FollowToolRunJSON`` NDJSON stream (one
+        JSON object per line) and yields one dict per event:
+        ``{kind: "stdout"|"stderr"|"exited", data: bytes, exit_code: int,
+        error: str, revision: int, pid: int}``. ``data`` arrives base64-encoded
+        (JSON cannot carry raw bytes) and is decoded back here so consumers see
+        the same bytes the node produced. The generator ends after an
+        ``exited`` event or when the upstream stream closes. Used by the tunnel
+        manager to capture cloudflared's trycloudflare domain from the
+        client's stdout.
+        """
+        self._require_remote()
+        import base64
+
+        import aiohttp
+
+        url = f"{self._base_url}/agentcompose.v2.NodeService/FollowToolRunJSON"
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "Authorization": f"Bearer {self._token}",
+        }
+        timeout = aiohttp.ClientTimeout(total=None)
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.post(url, json={"nodeId": node_id, "runId": run_id}, headers=headers) as response:
+                if response.status >= 400:
+                    detail = await response.text()
+                    raise NodeServerUnavailable(
+                        f"follow tool run {run_id} HTTP {response.status}: {detail}"
+                    )
+                async for raw_line in response.content:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        decoded = json.loads(line)
+                    except (ValueError, TypeError):  # noqa: BLE001 - skip a torn line
+                        continue
+                    if not isinstance(decoded, dict) or "kind" not in decoded:
+                        # An error trailer (or anything unexpected) ends the stream.
+                        return
+                    decoded = dict(decoded)
+                    decoded["data"] = base64.b64decode(decoded.get("data") or "")
+                    yield decoded
+                    if decoded.get("kind") == "exited":
+                        return
 
     async def upload_file(
         self,

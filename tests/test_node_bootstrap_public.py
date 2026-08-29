@@ -35,6 +35,29 @@ def test_docker_artifacts_are_served():
     assert "AGENT_COMPOSE_NODE_ROLE" in entrypoint.text
 
 
+def test_dockerfile_carries_runtime_toolchain():
+    """The served Dockerfile must bake in the host CLIs a node execs at runtime.
+
+    The image is built locally on a fresh host from this very Dockerfile, so a
+    missing tool breaks a real path with no recovery until the image is rebuilt:
+      git            — provisionGit / fetchResource / fileservice git diff+changes
+      nodejs + npm   — run the server-pushed agent-compose-runtime; npm i -g editors
+      openssh-client — git over SSH clones
+    Locking the package list here keeps a future "slim the image" refactor from
+    silently dropping one of these and re-introducing the failure mode.
+    """
+    client = _client()
+    dockerfile = client.get("/api/v1/public/nodes/docker/Dockerfile")
+    assert dockerfile.status_code == 200
+    text = dockerfile.text
+    for package in ("git", "nodejs", "npm", "openssh-client", "ca-certificates", "docker-cli", "tini"):
+        assert package in text, f"Dockerfile missing runtime toolchain package: {package}"
+    # The bind-mounted workspace is owned by the node process user, not the
+    # container's root — without this git refuses to operate on it.
+    assert "safe.directory" in text
+
+
+
 def test_non_whitelisted_docker_artifact_is_rejected():
     client = _client()
     resp = client.get("/api/v1/public/nodes/docker/config.json")
@@ -45,11 +68,11 @@ def test_non_whitelisted_docker_artifact_is_rejected():
 def test_docker_artifact_path_traversal_is_rejected():
     """A crafted name must not escape the fixed nodes/docker directory."""
     client = _client()
-    for name in ("../../env.ini", "%2e%2e%2f%2e%2e%2fenv.ini", "sub/Dockerfile"):
+    for name in ("../../.env", "%2e%2e%2f%2e%2e%2f.env", "sub/Dockerfile"):
         resp = client.get(f"/api/v1/public/nodes/docker/{name}")
         # Either the whitelist rejects it (404) or the route never matches (404).
         assert resp.status_code == 404, name
-        assert "env.ini" not in resp.text
+        assert ".env" not in resp.text
 
 
 def test_docker_artifact_directory_is_pinned_to_nodes_docker():

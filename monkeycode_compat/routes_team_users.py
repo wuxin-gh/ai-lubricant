@@ -27,6 +27,16 @@ from .team_users_service import team_users_service
 router = APIRouter(prefix="/api/v1/teams", tags=["monkeycode-team-users"])
 
 
+async def require_team_admin(user: User = Depends(get_current_user)) -> User:
+    """用户管理写操作（重置密码/提权/删除/改名封禁）仅平台 admin 可用。
+
+    C 端 session 已解析出当前用户；非 admin 一律 403，杜绝任意用户越权接管他人账号。
+    """
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可执行此操作")
+    return user
+
+
 # ── request bodies ────────────────────────────────────────────────────────────
 
 
@@ -341,7 +351,7 @@ async def create_users_with_password(
 async def delete_user(
     user_id: str,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_team_admin),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     result = await team_users_service.delete_user(user_id)
@@ -384,7 +394,7 @@ async def change_password(
 async def reset_password(
     user_id: str,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_team_admin),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     try:
@@ -436,7 +446,7 @@ async def set_user_admin(
     user_id: str,
     body: SetAdminReq,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_team_admin),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     try:
@@ -460,7 +470,7 @@ async def update_user(
     user_id: str,
     body: UpdateUserReq,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_team_admin),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     try:
@@ -557,6 +567,9 @@ async def list_group_api_keys(
     """列出所有系统 Key（脱敏），标记哪些已绑定本分组。供分组配置页勾选。"""
     from db import PostgresClient
 
+    # 归属校验：group 必须属于当前 team，否则传别团 group_id 能看到其 Key 绑定。
+    if await team_users_service._owned_group(team_id, group_id) is None:
+        raise HTTPException(status_code=404, detail="分组不存在或无权访问")
     keys = await PostgresClient.list_api_keys_brief(group_id)
     return {"keys": keys}
 
@@ -573,6 +586,8 @@ async def set_group_api_keys(
     from db import PostgresClient
     import config
 
+    if await team_users_service._owned_group(team_id, group_id) is None:
+        raise HTTPException(status_code=404, detail="分组不存在或无权访问")
     await PostgresClient.set_group_api_keys(group_id, body.key_ids)
     await config.Config.refresh_api_keys_cache()
     ip, ua = _client_meta(request)

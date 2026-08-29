@@ -140,6 +140,17 @@ def _install_basic(monkeypatch, *, issue=None, duplicate=None, session=SESSION_R
 
     monkeypatch.setattr(routes_editors.PostgresClient, "get_api_key_by_id", get_api_key_by_id)
 
+    # 创建会话与下发前的模型写入边界校验：目标模型必须可供给且被该 Key 放行。
+    import config as gateway_config
+    from rate_limiter import ModelClientPool
+
+    monkeypatch.setattr(ModelClientPool, "available_model_ids", classmethod(lambda cls: {"m"}))
+
+    async def _allows(cls, _api_key, _model):
+        return True
+
+    monkeypatch.setattr(gateway_config.Config, "api_key_allows_model", classmethod(_allows))
+
     # And the issue lookup itself.
     import monkeycode_compat.models_project as models_project
 
@@ -161,6 +172,8 @@ def _install_basic(monkeypatch, *, issue=None, duplicate=None, session=SESSION_R
 
     class _Settings:
         server_url = "https://gw.example.com"
+        # 运行时 LLM endpoint 走 _editor_gateway_endpoint → gateway_public_url。
+        gateway_public_url = "https://gw.example.com"
         node_server_public_url = ""
 
     monkeypatch.setattr(config, "settings", _Settings(), raising=False)

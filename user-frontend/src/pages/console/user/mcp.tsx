@@ -19,13 +19,14 @@ import {
   type MyMcpService,
   type CreateMyMcpPayload,
   type McpPrincipal,
-  type McpPrincipalGrant,
+  type McpPrincipalParam,
   type McpAuthorizationResource,
   createMcpPrincipal,
+  deleteMcpPrincipal,
   listMcpAuthorizationOptions,
-  listMcpPrincipalGrants,
+  listMcpPrincipalParams,
   listMcpPrincipals,
-  replaceMcpPrincipalGrants,
+  replaceMcpPrincipalParams,
   rotateMcpPrincipalToken,
   updateMcpPrincipal,
 } from "@/api/mcpClient"
@@ -61,19 +62,27 @@ import { Textarea } from "@/components/ui/textarea"
 import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { McpUserPermissionEditor, type PermissionEditorApi } from "@/components/console/mcp/McpUserPermissionEditor"
+import { McpUserManagerDialog, type McpUserManagerApi } from "@/components/console/mcp/McpUserManagerDialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { UserToolsPage } from "@/pages/console/user/resources"
 import { ResourceCenterShell } from "@/components/console/resource-center/resource-center-shell"
 import { ResourceMarketPanel } from "@/pages/manager/platform/ResourceMarketPanel"
 import { PromptResourcePanel } from "@/pages/manager/platform/PromptResourcePanel"
-import { fetchPluginListing, fetchSkillListing } from "@/lib/agent-resources-api"
+import { importPluginUpload, importPluginUrl, importSkillUpload, importSkillUrl, deletePluginResource, deleteSkillResource, fetchManagedPluginListing, fetchManagedSkillListing, fetchPluginListing, fetchSkillListing, updatePluginResource, updateSkillResource } from "@/lib/agent-resources-api"
 import { manifestToPluginSpec, manifestToSkillSpec } from "@/api/marketplaceRaw"
+import {
+  LeaderboardMarketCard,
+  useLeaderboardMarket,
+} from "@/components/marketplace/LeaderboardMarketCards"
+import { getAgentByMcpUser } from "@/api/agentClient"
 import { toast } from "sonner"
 import {
   fetchMarketIndex,
   fetchMarketManifest,
   isMarketplaceEnabled,
   useMarketplaceEnabled,
+  type LeaderboardDiscoverItem,
   type MarketItem,
 } from "@/api/marketplaceRaw"
 
@@ -231,16 +240,31 @@ export default function McpPage() {
   const [marketItems, setMarketItems] = useState<MarketItem[]>([])
   const [marketLoading, setMarketLoading] = useState(false)
   const [principals, setPrincipals] = useState<McpPrincipal[]>([])
-  const [principalDialogOpen, setPrincipalDialogOpen] = useState(false)
-  const [principalName, setPrincipalName] = useState("")
-  const [principalDescription, setPrincipalDescription] = useState("")
-  const [principalSaving, setPrincipalSaving] = useState(false)
-  const [newPrincipalToken, setNewPrincipalToken] = useState("")
-  const [editingPrincipal, setEditingPrincipal] = useState<McpPrincipal | null>(null)
-  const [principalResources, setPrincipalResources] = useState<McpAuthorizationResource[]>([])
-  const [grantDraft, setGrantDraft] = useState<McpPrincipalGrant[]>([])
-  const [grantsSaving, setGrantsSaving] = useState(false)
+  // MCP 用户管理统一弹框（列表 + CRUD + 配置权限 + Agent 详情）。
+  const [principalManageOpen, setPrincipalManageOpen] = useState(false)
   const marketEnabled = useMarketplaceEnabled()
+  // 外部榜单里已发布的 MCP 条目：和 index.json 市场项混在同一网格，只有这些带 star/fork 热度。
+  const { items: boardMcpItems, loading: boardMcpLoading } = useLeaderboardMarket("mcp")
+
+  /** 通用权限编辑器注入的用户侧 API 适配器。 */
+  const principalPermissionApi: PermissionEditorApi = {
+    loadResources: async () => {
+      const opts = await listMcpAuthorizationOptions()
+      return opts.resources
+    },
+    loadParams: async (id: number) => (await listMcpPrincipalParams(id)).params,
+    saveParams: async (id: number, params) => (await replaceMcpPrincipalParams(id, params)).params,
+  }
+
+  /** MCP 用户管理弹框注入的用户侧 API 适配器。 */
+  const userManagerApi: McpUserManagerApi = {
+    list: async () => (await listMcpPrincipals()).principals,
+    create: (payload) => createMcpPrincipal({ name: payload.name, description: payload.description, enabled: payload.enabled, usage_type: payload.usage_type }),
+    update: (id, payload) => updateMcpPrincipal(id, payload),
+    remove: (id) => deleteMcpPrincipal(id).then(() => undefined),
+    rotate: (id) => rotateMcpPrincipalToken(id),
+    permission: principalPermissionApi,
+  }
 
   const reloadPrincipals = useCallback(async () => {
     try {
@@ -250,115 +274,10 @@ export default function McpPage() {
     }
   }, [])
 
-  const savePrincipal = async () => {
-    if (!principalName.trim()) return
-    setPrincipalSaving(true)
-    try {
-      const created = await createMcpPrincipal({ name: principalName.trim(), description: principalDescription })
-      setPrincipals((items) => [...items, created])
-      setNewPrincipalToken(created.masked ? "" : created.token)
-      if (created.token) toast.success("创建成功：token 只显示这一次，请立即保存")
-      setPrincipalName("")
-      setPrincipalDescription("")
-      if (!created.token) setPrincipalDialogOpen(false)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "创建 MCP 用户失败")
-    } finally {
-      setPrincipalSaving(false)
-    }
-  }
-
-  const rotatePrincipal = async (principal: McpPrincipal) => {
-    try {
-      const updated = await rotateMcpPrincipalToken(principal.id)
-      setPrincipals((items) => items.map((item) => item.id === principal.id ? updated : item))
-      setNewPrincipalToken(updated.token)
-      setPrincipalDialogOpen(true)
-      toast.success("token 已轮换；旧 token 已立即失效")
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "轮换 token 失败")
-    }
-  }
-
-  const togglePrincipalEnabled = async (principal: McpPrincipal) => {
-    const enabled = !principal.enabled
-    try {
-      const updated = await updateMcpPrincipal(principal.id, { enabled })
-      setPrincipals((items) => items.map((item) => item.id === principal.id ? updated : item))
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "操作失败")
-    }
-  }
-
-  const openEditPrincipal = async (principal: McpPrincipal) => {
-    setEditingPrincipal(principal)
-    setNewPrincipalToken("")
-    try {
-      const [opts, grantsResp] = await Promise.all([
-        listMcpAuthorizationOptions(),
-        listMcpPrincipalGrants(principal.id),
-      ])
-      setPrincipalResources(opts.resources)
-      const grants = grantsResp.grants
-      setGrantDraft(grants.map((g) => ({
-        resource_kind: g.resource_kind, resource_id: g.resource_id,
-        child_mode: g.child_mode, enabled: g.enabled,
-        children: g.children.map((c) => ({ child_kind: c.child_kind, child_id: c.child_id, child_name: c.child_name ?? null })),
-      })))
-      setPrincipalDialogOpen(true)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "加载授权失败")
-    }
-  }
-
-  const toggleGrant = (resource: McpAuthorizationResource) => {
-    const key = `${resource.resource_kind}:${resource.resource_id}`
-    setGrantDraft((prev) => {
-      const exists = prev.find((g) => `${g.resource_kind}:${g.resource_id}` === key)
-      if (exists) return prev.filter((g) => `${g.resource_kind}:${g.resource_id}` !== key)
-      return [...prev, {
-        resource_kind: resource.resource_kind, resource_id: resource.resource_id,
-        child_mode: resource.children.length > 0 ? "all" : "all",
-        enabled: true, children: [],
-      }]
-    })
-  }
-
-  const setGrantMode = (resource: McpAuthorizationResource, mode: McpPrincipalGrant["child_mode"]) => {
-    const key = `${resource.resource_kind}:${resource.resource_id}`
-    setGrantDraft((prev) => prev.map((g) => `${g.resource_kind}:${g.resource_id}` === key ? { ...g, child_mode: mode, children: mode === "selected" ? g.children : [] } : g))
-  }
-
-  const toggleChild = (resource: McpAuthorizationResource, childId: number) => {
-    const key = `${resource.resource_kind}:${resource.resource_id}`
-    setGrantDraft((prev) => prev.map((g) => {
-      if (`${g.resource_kind}:${g.resource_id}` !== key) return g
-      const has = g.children.some((c) => c.child_id === childId)
-      return { ...g, children: has ? g.children.filter((c) => c.child_id !== childId) : [...g.children, { child_kind: resource.children[0]?.child_kind || "cdp_client", child_id: childId }] }
-    }))
-  }
-
-  const saveGrants = async () => {
-    if (!editingPrincipal) return
-    setGrantsSaving(true)
-    try {
-      await replaceMcpPrincipalGrants(editingPrincipal.id, grantDraft)
-      toast.success("授权已保存并已热更新到运行时")
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "保存授权失败")
-    } finally {
-      setGrantsSaving(false)
-    }
-  }
-
-  const openCreatePrincipal = () => {
-    setEditingPrincipal(null)
-    setPrincipalName("")
-    setPrincipalDescription("")
-    setNewPrincipalToken("")
-    setPrincipalResources([])
-    setGrantDraft([])
-    setPrincipalDialogOpen(true)
+  /** 打开「管理 MCP 用户」统一弹框。 */
+  const openPrincipalManage = () => {
+    void reloadPrincipals()
+    setPrincipalManageOpen(true)
   }
 
   const reload = useCallback(async () => {
@@ -409,21 +328,58 @@ export default function McpPage() {
     const r = manifest.resource || {}
     const url = r.url || ""
     if (r.type !== "remote_mcp" || !url) {
-      toast.error("个人 MCP 仅支持带远程 URL 的 SSE/HTTP 服务；stdio MCP 请在平台 MCP 页面安装")
+      toast.error("个人 MCP 仅支持带远程 URL 的 SSE/HTTP 服务；stdio MCP 请在平台 MCP 页面下载")
       return
     }
-    setForm((f) => ({
-      ...f,
-      name: manifest.name || item.name || f.name,
-      displayName: manifest.display_name || manifest.name || "",
-      description: manifest.summary || manifest.description || "",
-      url,
-      token: r.token || "",
-      headersText: "{}",
-    }))
-    setMode("form")
-    setDialogOpen(true)
-    toast.success("已填入市场配置，请补充凭据后保存到个人 MCP")
+    try {
+      await createMyMcpService({
+        name: manifest.name || item.name || item.id,
+        display_name: manifest.display_name || manifest.name || item.name || item.id,
+        description: manifest.summary || manifest.description || "",
+        url,
+        token: r.token || "",
+        headers: {},
+        enabled: true,
+      })
+      toast.success("已下载。请到 MCP Tab 完成连接与权限管理。")
+      await reload()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "下载失败")
+    }
+  }
+
+  /**
+   * 下载榜单来的 MCP 条目。榜单条目没有 manifest，可用信息全在管理端补的
+   * ``launch_spec``（``{kind:"remote",url,transport}`` 或 ``{kind:"stdio",command,args}``）里。
+   * 本页只管用户自配的远程 SSE/HTTP MCP，stdio 形态在这里装不了，直说而不是静默失败。
+   */
+  const applyBoardMcpItem = async (item: LeaderboardDiscoverItem) => {
+    const spec = (item.launch_spec || {}) as { kind?: string; url?: string; transport?: string }
+    const url = typeof spec.url === "string" ? spec.url.trim() : ""
+    if (!url) {
+      toast.error(
+        spec.kind === "stdio"
+          ? "该 MCP 是 stdio 形态（本机命令启动），个人 MCP 只支持远程 SSE/HTTP 服务"
+          : "该条目还没补启动地址，请让管理员在榜单里补全启动方式",
+      )
+      return
+    }
+    const name = item.repo_full_name.split("/").pop() || item.repo_full_name
+    try {
+      await createMyMcpService({
+        name,
+        display_name: name,
+        description: item.description || "",
+        url,
+        token: "",
+        headers: {},
+        enabled: true,
+      })
+      toast.success("已下载。请到 MCP Tab 完成连接与权限管理。")
+      await reload()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "下载失败")
+    }
   }
 
   const openEdit = (svc: MyMcpService) => {
@@ -566,7 +522,7 @@ export default function McpPage() {
     }
   }
 
-  /** MCP 用户胶囊条：Agent 引用的身份 + 授权入口。 */
+  /** MCP 用户胶囊条：仅作预览，所有管理操作在「管理 MCP 用户」弹框内完成。 */
   const principalStrip = principals.length > 0 && (
     <div className="flex flex-wrap gap-2">
       {principals.map((principal) => (
@@ -575,61 +531,23 @@ export default function McpPage() {
           <Badge variant={principal.enabled && principal.token_status === "active" ? "secondary" : "outline"}>
             {principal.enabled && principal.token_status === "active" ? "启用" : "停用"}
           </Badge>
-          <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => void openEditPrincipal(principal)}>编辑授权</Button>
-          <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => void togglePrincipalEnabled(principal)}>{principal.enabled ? "停用" : "启用"}</Button>
-          <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => void rotatePrincipal(principal)}>轮换 token</Button>
         </div>
       ))}
     </div>
   )
 
   const mcpDialogs = (
-    <>
-      <Dialog open={principalDialogOpen} onOpenChange={setPrincipalDialogOpen}>
-        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
-          <DialogHeader><DialogTitle>{editingPrincipal ? `编辑 MCP 用户：${editingPrincipal.name}` : "创建 MCP 用户"}</DialogTitle></DialogHeader>
-          {newPrincipalToken ? (
-            <div className="space-y-3">
-              <p className="text-sm text-muted-foreground">请立即复制 token。关闭窗口后不会再次显示明文。</p>
-              <pre className="select-all whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{newPrincipalToken}</pre>
-              <DialogFooter><Button onClick={() => { setNewPrincipalToken(""); setPrincipalDialogOpen(false) }}>完成</Button></DialogFooter>
-            </div>
-          ) : editingPrincipal ? (
-            <div className="space-y-4">
-              <div className="rounded-md border p-3 text-sm"><div className="font-medium">授权资源</div><p className="mt-1 text-xs text-muted-foreground">选择 MCP、CDP 浏览器或邮箱账户。CDP/邮箱支持全部或指定子项。</p></div>
-              <div className="space-y-2">
-                {principalResources.map((resource) => {
-                  const key = `${resource.resource_kind}:${resource.resource_id}`
-                  const grant = grantDraft.find((item) => `${item.resource_kind}:${item.resource_id}` === key)
-                  return (
-                    <div key={key} className="rounded-md border p-3">
-                      <div className="flex items-center gap-2">
-                        <input type="checkbox" checked={Boolean(grant)} onChange={() => toggleGrant(resource)} />
-                        <span className="font-medium text-sm">{resource.name}</span>
-                        <Badge variant="outline" className="text-[10px]">{resource.resource_type === "cdp" ? "CDP" : resource.resource_type === "mail" ? "邮箱" : "MCP"}</Badge>
-                      </div>
-                      {grant && resource.children.length > 0 && (
-                        <div className="mt-2 space-y-2 pl-6">
-                          <div className="flex gap-2 text-xs"><Button type="button" size="sm" variant={grant.child_mode === "all" ? "secondary" : "outline"} className="h-7" onClick={() => setGrantMode(resource, "all")}>全部</Button><Button type="button" size="sm" variant={grant.child_mode === "selected" ? "secondary" : "outline"} className="h-7" onClick={() => setGrantMode(resource, "selected")}>指定</Button></div>
-                          {grant.child_mode === "selected" && <div className="grid gap-1 sm:grid-cols-2">{resource.children.map((child) => <label key={child.child_id} className="flex items-center gap-2 text-xs"><input type="checkbox" checked={grant.children.some((item) => item.child_id === child.child_id)} onChange={() => toggleChild(resource, child.child_id)} />{child.name}</label>)}</div>}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-              <DialogFooter><Button variant="outline" onClick={() => setPrincipalDialogOpen(false)}>关闭</Button><Button disabled={grantsSaving} onClick={() => void saveGrants()}>{grantsSaving ? "保存中…" : "保存授权"}</Button></DialogFooter>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <Field><FieldLabel>名称</FieldLabel><FieldContent><Input value={principalName} onChange={(e) => setPrincipalName(e.target.value)} placeholder="例如：签到浏览器" /></FieldContent></Field>
-              <Field><FieldLabel>描述</FieldLabel><FieldContent><Textarea value={principalDescription} onChange={(e) => setPrincipalDescription(e.target.value)} placeholder="用途说明" /></FieldContent></Field>
-              <DialogFooter><Button variant="outline" onClick={() => setPrincipalDialogOpen(false)}>取消</Button><Button disabled={principalSaving || !principalName.trim()} onClick={() => void savePrincipal()}>{principalSaving ? "创建中…" : "创建"}</Button></DialogFooter>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-    </>
+    <McpUserManagerDialog
+      open={principalManageOpen}
+      onClose={() => setPrincipalManageOpen(false)}
+      api={userManagerApi}
+      onOpenAgent={(principalId) => {
+        void getAgentByMcpUser(principalId).then((r) => {
+          if (r.agent_id != null) window.location.href = `/console/agents?agentId=${r.agent_id}`
+          else toast.error("该 principal 未绑定 Agent")
+        }).catch((e) => toast.error(e instanceof Error ? e.message : "反查 Agent 失败"))
+      }}
+    />
   )
 
   /** 「MCP」顶层 Tab：个人 MCP 服务列表 + MCP 用户授权。 */
@@ -646,9 +564,9 @@ export default function McpPage() {
           </p>
         </div>
         <div className="flex shrink-0 gap-2">
-          <Button type="button" size="sm" variant="outline" onClick={openCreatePrincipal}>
+          <Button type="button" size="sm" variant="outline" onClick={openPrincipalManage}>
             <Plus className="size-4" />
-            创建 MCP 用户
+            管理 MCP 用户
           </Button>
           <Button type="button" size="sm" onClick={openCreate}>
             <Plus className="size-4" />
@@ -818,18 +736,30 @@ export default function McpPage() {
     </div>
   )
 
-  /** 「市场 > MCP」二级 Tab：GitHub 市场模板，一键填入新增表单。 */
+  /** 「市场 > MCP」二级 Tab：市场仅下载；已下载项回 MCP Tab 管理。 */
+  const downloadedMcpNames = new Set(services.map((service) => service.name))
   const marketMcpSection = (
     <div className="flex flex-col gap-3">
-      {marketLoading || marketEnabled === undefined ? (
+      {marketLoading || boardMcpLoading || marketEnabled === undefined ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner className="size-4" /> 加载市场中...</div>
-      ) : marketEnabled === false ? (
+      ) : marketEnabled === false && boardMcpItems.length === 0 ? (
         <div className="rounded-lg border border-dashed bg-muted/20 p-8 text-center text-sm text-muted-foreground">市场未启用：请在服务端 env.ini 的 [marketplace] 配置 GitHub 仓库。</div>
-      ) : marketItems.length === 0 ? (
+      ) : marketItems.length === 0 && boardMcpItems.length === 0 ? (
         <div className="rounded-lg border border-dashed bg-muted/20 p-8 text-center text-sm text-muted-foreground">市场暂无 MCP 资源。</div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {marketItems.map((item) => (
+          {boardMcpItems.map((item) => (
+            <LeaderboardMarketCard
+              key={`board-${item.id}`}
+              item={item}
+              icon={ServerCog}
+              installed={downloadedMcpNames.has(item.repo_full_name.split("/").pop() || item.repo_full_name)}
+              onInstall={(it) => void applyBoardMcpItem(it)}
+            />
+          ))}
+          {marketItems.map((item) => {
+            const downloaded = downloadedMcpNames.has(item.name || item.id)
+            return (
             <div key={item.id} className="flex flex-col rounded-lg border bg-card p-4 shadow-sm">
               <div className="flex items-start gap-3">
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted"><ServerCog className="size-4" /></div>
@@ -842,10 +772,14 @@ export default function McpPage() {
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {item.latest_version && <Badge variant="outline">v{item.latest_version}</Badge>}
                 {item.publisher && <Badge variant="secondary">{item.publisher}</Badge>}
+                {downloaded && <Badge variant="default">已下载</Badge>}
               </div>
-              <Button className="mt-4" size="sm" onClick={() => void applyMarketItem(item)}>查看并配置到个人 MCP</Button>
+              <Button className="mt-4" size="sm" disabled={downloaded} onClick={() => !downloaded && void applyMarketItem(item)}>
+                {downloaded ? "已下载" : "下载"}
+              </Button>
             </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>
@@ -854,15 +788,7 @@ export default function McpPage() {
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
       <ResourceCenterShell
-        title={
-          <span className="inline-flex items-center gap-2">
-            <Blocks className="size-5" />
-            资源中心
-          </span>
-        }
-        description="管理个人 MCP、Skill、插件、项目提示词，浏览 GitHub 市场，以及 CDP 浏览器与邮箱工具。"
         defaultTab="mcp"
-        variant="user"
         tabs={[
           { value: "mcp", label: "MCP", content: mcpSection },
           {
@@ -874,11 +800,12 @@ export default function McpPage() {
                 forcedView="local"
                 noun="Skill"
                 icon={Sparkles}
-                fetchLocal={fetchSkillListing}
+                fetchLocal={fetchManagedSkillListing}
                 module="skills"
                 resourceType="skill"
                 manifestToSpec={manifestToSkillSpec}
                 specLabel="SkillSpec"
+                localCrud={{ importUpload: importSkillUpload, importUrl: importSkillUrl, update: updateSkillResource, remove: deleteSkillResource }}
               />
             ),
           },
@@ -891,17 +818,17 @@ export default function McpPage() {
                 forcedView="local"
                 noun="插件"
                 icon={Package}
-                fetchLocal={fetchPluginListing}
+                fetchLocal={fetchManagedPluginListing}
                 module="plugins"
                 resourceType="plugin"
                 manifestToSpec={manifestToPluginSpec}
                 specLabel="NodePluginSpec"
+                localCrud={{ importUpload: importPluginUpload, importUrl: importPluginUrl, update: updatePluginResource, remove: deletePluginResource }}
               />
             ),
           },
           { value: "prompts", label: "项目提示词", content: <PromptResourcePanel userMode forcedView="local" /> },
           { value: "market", label: "市场", content: null },
-          { value: "tools", label: "我的工具", content: <UserToolsPage embedded /> },
         ]}
         marketTabs={[
           { value: "mcp", label: "MCP", content: marketMcpSection },

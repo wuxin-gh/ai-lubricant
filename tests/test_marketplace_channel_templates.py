@@ -66,10 +66,40 @@ def test_channel_template_rejects_secret_and_local_header_id():
 def test_channel_template_rejects_unknown_icon_key():
     manifest = _channel_manifest()
     manifest["icon"] = "https://example.com/icon.svg"
+    assert validate_manifest("channels", manifest) == []
+
+    manifest["icon"] = "http://example.com/icon.svg"
+    assert any("icon 只能是" in error for error in validate_manifest("channels", manifest))
+
+    manifest["icon"] = "data:image/png;base64,iVBOR"
     assert any("icon 只能是" in error for error in validate_manifest("channels", manifest))
 
     manifest["icon"] = "brain"
     assert validate_manifest("channels", manifest) == []
+
+
+def test_build_manifest_strips_data_url_icon():
+    from monkeycode_compat.marketplace.channel_template_export import build_manifest
+    cfg = {
+        "remark": "测试渠道",
+        "base_url": "https://api.example.com/v1",
+        "billing_mode": "token",
+        "website_url": "https://example.com/console",
+        "icon": "data:image/png;base64,iVBOR",
+        "chat_protocols": [{"protocol": "openai", "path": "/v1/chat/completions"}],
+    }
+    manifest = build_manifest("test", cfg, {"freeze_policy": {"enabled": True, "rules": []}})
+    assert manifest["icon"] == ""
+    assert manifest["resource"]["channel"]["website_url"] == "https://example.com/console"
+    assert validate_manifest("channels", manifest) == []
+
+
+def test_channel_template_validates_website_url():
+    manifest = _channel_manifest()
+    manifest["resource"]["channel"]["website_url"] = "https://example.com/console"
+    assert validate_manifest("channels", manifest) == []
+    manifest["resource"]["channel"]["website_url"] = "http://example.com"
+    assert any("website_url 必须是 HTTPS" in error for error in validate_manifest("channels", manifest))
 
 
 
@@ -117,6 +147,22 @@ def test_apply_channel_template_only_updates_base_configuration():
     assert freeze_policy == {"enabled": True, "rules": []}
 
 
+def test_apply_channel_template_mirrors_icon_and_website_url():
+    manifest = _channel_manifest()
+    manifest["icon"] = "brain"
+    manifest["resource"]["channel"]["website_url"] = "https://example.com/console"
+    applied, _ = apply_channel_template({}, manifest)
+    assert applied["icon"] == "brain"
+    assert applied["website_url"] == "https://example.com/console"
+
+    # 顶层 icon 缺省时不应清空 provider 已有 icon。
+    manifest2 = _channel_manifest()
+    manifest2["resource"]["channel"].pop("website_url", None)
+    applied2, _ = apply_channel_template({"icon": "bot"}, manifest2)
+    assert applied2["icon"] == "bot"
+    assert "website_url" not in applied2
+
+
 def test_apply_channel_template_rejects_secret_before_merge():
     manifest = _channel_manifest()
     manifest["resource"]["channel"]["token"] = "secret"
@@ -158,6 +204,87 @@ def test_resolve_requested_providers_filters_to_selection_and_flags_unknown():
     selected, unknown = resolve_requested_providers(["  ", "anthropic", ""], available)
     assert selected == ["anthropic"]
     assert unknown == []
+
+
+def test_channel_import_job_tracks_explicit_progress_and_single_active_job():
+    from monkeycode_compat.marketplace import channel_import_jobs as jobs
+
+    # 隔离模块级内存表，避免测试间或开发进程遗留状态。
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+    job_id, conflict = jobs.create_job(["openai", "anthropic"], overwrite=False)
+    assert job_id and conflict is None
+    second, active = jobs.create_job(["gemini"], overwrite=True)
+    assert second is None and active == job_id
+
+    jobs.set_phase(job_id, "importing", current_provider="openai")
+    jobs.set_item(job_id, "openai", "written", template_id="local.openai")
+    jobs.set_item(job_id, "anthropic", "skipped", template_id="local.anthropic")
+    state = jobs.public_state(jobs.get_job(job_id))
+    assert state["completed"] == 2
+    assert state["written"] == ["local.openai"]
+    assert state["skipped"] == ["anthropic"]
+
+    jobs.mark_done(job_id)
+    next_id, conflict = jobs.create_job(["gemini"], overwrite=True)
+    assert next_id and conflict is None
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+
+def test_channel_import_job_records_per_provider_failure():
+    from monkeycode_compat.marketplace import channel_import_jobs as jobs
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+    job_id, _ = jobs.create_job(["broken"], overwrite=False)
+    jobs.set_item(job_id, "broken", "failed", error="base_url 必填")
+    state = jobs.public_state(jobs.get_job(job_id))
+    assert state["completed"] == 1
+    assert state["failed"] == [{"provider": "broken", "errors": ["base_url 必填"]}]
+    jobs.mark_failed(job_id, "没有可写入的模板")
+    assert jobs.get_job(job_id)["status"] == "failed"
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+
+def test_explain_git_write_error_classifies_token_and_404_cases():
+    """token 缺写权限 / 404 / 其余 三类错误各自给出可执行提示，且不含 token。"""
+    from monkeycode_compat.marketplace.routes import _explain_git_write_error, _explain_write_failures
+
+    tokenless = (
+        "PUT https://api.github.com/repos/o/r/contents/modules/channels/index.json "
+        'returned HTTP 403: {"message":"Resource not accessible by personal access token",'
+        '"documentation_url":"https://docs.github.com/rest/repos/contents",'
+        '"status":"403"}'
+    )
+    assert "Contents: Read and write" in _explain_git_write_error(tokenless)
+
+    not_found = "GET modules/missing.json returned HTTP 404"
+    assert "404" in _explain_git_write_error(not_found)
+
+    other = "PUT ... returned HTTP 500: server error"
+    assert _explain_git_write_error(other) == other
+
+    # _explain_write_failures 汇总多条 per-item 错误为一条人话，并保留 token 权限判定。
+    msg = _explain_write_failures([
+        {"provider": "openai", "errors": [tokenless]},
+        {"provider": "anthropic", "errors": ["some other failure"]},
+    ])
+    assert "没有写入任何渠道模板" in msg
+    assert "Contents: Read and write" in msg
+    # 错误信息里绝不含 token（即便万一上游回显也不泄密）。
+    assert "github_pat_" not in msg and "ghp_" not in msg
+
+    # 空失败列表也要稳。
+    assert "未知原因" in _explain_write_failures([])
 
 
 def test_export_current_channel_never_packages_accounts_or_url_credentials():
@@ -261,10 +388,210 @@ def test_node_version_rejects_secret_fields():
     assert any("禁止携带" in error for error in validate_manifest("node-versions", manifest))
 
 
+def test_node_release_version_json_is_accepted_and_rejects_secrets():
+    from monkeycode_compat.marketplace.validator import validate_node_release
+
+    manifest = {
+        "schema": "model-api.node-release/v1",
+        "version": "1.2.3",
+        "version_notes": "统一节点发行版本",
+        "release_tag": "node-suite-1.2.3",
+        "assets": _node_version_manifest()["assets"],
+    }
+    assert validate_node_release(manifest) == []
+
+    manifest["token"] = "secret"
+    assert any("禁止携带" in error for error in validate_node_release(manifest))
+
+
+def test_node_version_accepts_date_suffix_format_and_rejects_garbage():
+    """打包脚本默认用 YYYYMMDD-HHMM 版本号，validator 必须接受；同时兼容历史 semver。"""
+    from monkeycode_compat.marketplace.validator import _is_node_version
+
+    # 日期后缀格式（打包脚本默认产物）
+    assert _is_node_version("20260813-1430")
+    assert _is_node_version("20260813-1430-2")  # 同分钟多次打的序号
+    # 历史 semver 仍接受
+    assert _is_node_version("1.2.3")
+    assert _is_node_version("0.6.0")
+    # 非法格式
+    assert not _is_node_version("20260813")          # 缺后缀
+    assert not _is_node_version("2026-08-13")        # 不是 YYYYMMDD
+    assert not _is_node_version("latest")
+    assert not _is_node_version("")
+
+
+def test_node_release_accepts_date_suffix_version():
+    """version.json 用日期后缀版本号也要过 validate_node_release。"""
+    from monkeycode_compat.marketplace.validator import validate_node_release
+
+    manifest = {
+        "schema": "model-api.node-release/v1",
+        "version": "20260813-1430",
+        "version_notes": "节点发行版 20260813-1430",
+        "release_tag": "node-suite-20260813-1430",
+        "assets": _node_version_manifest()["assets"],
+    }
+    assert validate_node_release(manifest) == []
+
+
+
+def test_select_upgrade_assets_returns_runtime_and_role_specific_node_asset():
+    from node_release_catalog import select_upgrade_assets
+
+    assets = _node_version_manifest()["assets"]
+    assets.append({
+        "filename": "agent-compose-node-management-linux-amd64",
+        "component": "node", "role": "management", "platform": "linux", "arch": "amd64", "format": "executable",
+        "download_url": "https://github.com/example/releases/download/node-suite-1.2.3/agent-compose-node-management-linux-amd64",
+        "digest": "sha256:" + "c" * 64, "size_bytes": 1024, "asset_id": 3,
+    })
+    latest = {"version": "1.2.3", "version_notes": "notes", "release_tag": "node-suite-1.2.3", "assets": assets}
+
+    selected = select_upgrade_assets(latest, node_role="execution", os_name="linux", arch="amd64")
+    assert selected["version"] == "1.2.3"
+    assert selected["runtime"]["role"] == "runtime"
+    assert selected["node"]["role"] == "execution"
+
+    selected = select_upgrade_assets(latest, node_role="management", os_name="linux", arch="amd64")
+    assert selected["runtime"]["role"] == "runtime"
+    assert selected["node"]["role"] == "management"
+
+    selected = select_upgrade_assets(latest, node_role="execution", os_name="darwin", arch="arm64")
+    assert selected["runtime"] is None
+    assert selected["node"] is None
+
+
+def test_select_upgrade_assets_uses_per_asset_version_when_present():
+    """version.json 按平台各自取最新合并后，runtime 与 node 可能来自不同版本。"""
+    from node_release_catalog import select_upgrade_assets
+
+    assets = _node_version_manifest()["assets"]
+    # 节点程序停留在旧版本，runtime 有更新的版本
+    assets[0]["version"] = "20260801-1000"
+    assets[1]["version"] = "20260813-1430"
+    latest = {"version": "20260813-1430", "version_notes": "n", "release_tag": "t", "assets": assets}
+
+    selected = select_upgrade_assets(latest, node_role="execution", os_name="linux", arch="amd64")
+    assert selected["node"]["version"] == "20260801-1000"
+    assert selected["runtime"]["version"] == "20260813-1430"
+
+
+def test_coverage_projects_each_platform_with_its_own_version():
+    import node_release_catalog
+
+    assets = _node_version_manifest()["assets"]
+    assets[0]["version"] = "20260801-1000"
+    latest = {"version": "20260813-1430", "assets": assets}
+
+    rows = node_release_catalog.coverage(latest)
+    by_role = {(row["role"], row["platform"], row["arch"]): row for row in rows}
+    assert by_role[("execution", "linux", "amd64")]["version"] == "20260801-1000"
+    # 缺 per-asset version 的旧快照回退到顶层 version
+    assert by_role[("runtime", "linux", "amd64")]["version"] == "20260813-1430"
+    assert by_role[("execution", "linux", "amd64")]["download_url"].startswith("https://")
+
+
+def test_node_release_accepts_per_asset_version_and_rejects_garbage():
+    from monkeycode_compat.marketplace.validator import validate_node_release
+
+    manifest = {
+        "schema": "model-api.node-release/v1",
+        "version": "20260813-1430",
+        "version_notes": "合并多版本",
+        "release_tag": "node-suite-20260813-1430",
+        "assets": _node_version_manifest()["assets"],
+    }
+    manifest["assets"][0]["version"] = "20260801-1000"
+    assert validate_node_release(manifest) == []
+
+    manifest["assets"][0]["version"] = "latest"
+    assert any("version" in error for error in validate_node_release(manifest))
+
+
+def test_refresh_node_release_marker_merges_latest_per_platform():
+    """3 个版本各覆盖部分平台时，version.json 要含每个平台各自的最新版本。"""
+    import asyncio
+
+    from monkeycode_compat.marketplace import routes
+
+    def asset(filename, role, platform, arch, component="node", fmt="executable", digest="a"):
+        return {
+            "filename": filename, "component": component, "role": role,
+            "platform": platform, "arch": arch, "format": fmt,
+            "download_url": f"https://github.com/e/releases/download/x/{filename}",
+            "digest": "sha256:" + digest * 64, "size_bytes": 1024,
+        }
+
+    manifests = {
+        # 旧版本：只有 darwin/arm64 执行节点（后续版本没再发这个平台）
+        "node-suite-20260801-1000": {
+            "status": "published", "test_version": False, "version": "20260801-1000",
+            "version_notes": "旧版", "release_tag": "node-suite-20260801-1000",
+            "assets": [asset("node-execution-darwin-arm64", "execution", "darwin", "arm64")],
+        },
+        # 中间版本：linux/amd64 执行节点
+        "node-suite-20260810-1000": {
+            "status": "published", "test_version": False, "version": "20260810-1000",
+            "version_notes": "中版", "release_tag": "node-suite-20260810-1000",
+            "assets": [asset("node-execution-linux-amd64", "execution", "linux", "amd64", digest="b")],
+        },
+        # 最新版本：linux/amd64 执行节点 + runtime，覆盖中间版本的 linux/amd64
+        "node-suite-20260813-1430": {
+            "status": "published", "test_version": False, "version": "20260813-1430",
+            "version_notes": "新版", "release_tag": "node-suite-20260813-1430",
+            "assets": [
+                asset("node-execution-linux-amd64", "execution", "linux", "amd64", digest="c"),
+                asset("agent-compose-runtime-linux-amd64.tar.gz", "runtime", "linux", "amd64",
+                      component="agent-compose", fmt="tar.gz", digest="d"),
+            ],
+        },
+        # 测试版本必须被排除
+        "node-suite-20260814-0900": {
+            "status": "published", "test_version": True, "version": "20260814-0900",
+            "version_notes": "测试版", "release_tag": "node-suite-20260814-0900",
+            "assets": [asset("node-execution-linux-arm64", "execution", "linux", "arm64", digest="e")],
+        },
+    }
+
+    written: dict = {}
+
+    class FakeClient:
+        async def read_json_or_none(self, path):
+            if path.endswith("index.json"):
+                return ({"items": [
+                    {"id": item_id, "status": m["status"], "test_version": m["test_version"]}
+                    for item_id, m in manifests.items()
+                ]}, "sha")
+            item_id = path.rsplit("/", 1)[-1][: -len(".json")]
+            manifest = manifests.get(item_id)
+            return (manifest, "sha") if manifest else None
+
+        async def write_json(self, path, payload, message):
+            written[path] = payload
+
+    payload = asyncio.run(routes._refresh_node_release_marker(FakeClient()))
+
+    by_key = {(a["role"], a["platform"], a["arch"]): a for a in payload["assets"]}
+    # linux/amd64 执行节点取最新版本
+    assert by_key[("execution", "linux", "amd64")]["version"] == "20260813-1430"
+    # darwin/arm64 只在旧版本里有，必须保留（否则该平台永远无法升级）
+    assert by_key[("execution", "darwin", "arm64")]["version"] == "20260801-1000"
+    # runtime 来自最新版本
+    assert by_key[("runtime", "linux", "amd64")]["version"] == "20260813-1430"
+    # 测试版本的 linux/arm64 不得进入 version.json
+    assert ("execution", "linux", "arm64") not in by_key
+    # 顶层 version 仍是全局最新（非测试）
+    assert payload["version"] == "20260813-1430"
+    assert written["node-releases/version.json"] is payload
+
+
 def test_identify_node_asset_covers_all_kinds():
     from monkeycode_compat.marketplace.validator import identify_node_asset
     assert identify_node_asset("node-execution-linux-amd64")["role"] == "execution"
     assert identify_node_asset("agent-compose-node-management-windows-arm64.exe")["role"] == "management"
     assert identify_node_asset("agent-compose-runtime-darwin-arm64.tar.gz")["role"] == "runtime"
+    assert identify_node_asset("node-ios-linux-amd64")["role"] == "ios_host"
+    assert identify_node_asset("node-ios-windows-amd64.exe")["role"] == "ios_host"
     assert identify_node_asset("node-execution-windows-amd64") == {}  # 缺 .exe
     assert identify_node_asset("whatever.zip") == {}

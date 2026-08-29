@@ -115,6 +115,26 @@ export async function updateDataRetentionConfig(
   });
 }
 
+export interface CleanupLogsResponse {
+  ok: boolean;
+  /** false = 已有清理任务在跑，本次未新起；detail 说明原因。 */
+  started: boolean;
+  keep_days: number;
+  max_entries: number;
+  detail?: string;
+}
+
+/**
+ * 立即按当前保留配置清理请求日志。POST /admin/config/main/cleanup-logs
+ * 服务端后台异步执行、立即返回；删除行数与失败原因见通知中心。
+ */
+export async function cleanupLogsNow(): Promise<CleanupLogsResponse> {
+  const response = await request.post<CleanupLogsResponse>(
+    "/admin/config/main/cleanup-logs",
+  );
+  return response.data;
+}
+
 /** 账号测试类型列表。PUT /admin/config/main/account-test — body { types } */
 export async function updateAccountTestConfig(
   types: Record<string, unknown>[],
@@ -184,6 +204,9 @@ export interface Notification {
   id: number;
   severity: string;
   kind: string;
+  event_type?: string | null;
+  owner_type?: string;
+  user_id?: string | null;
   source?: string;
   title: string;
   /** 列表页摘要文本（后端字段 message） */
@@ -230,6 +253,8 @@ export async function getNotifications(params: {
   status?: string;
   severity?: string;
   kind?: string;
+  /** 规范化事件类型（account.frozen / channel.created / …），通知的内部类型划分。 */
+  event_type?: string;
   q?: string;
 } = {}): Promise<NotificationsResponse> {
   const response = await request.get<NotificationsResponse>("/admin/notifications", {
@@ -239,6 +264,7 @@ export async function getNotifications(params: {
       status: params.status || undefined,
       severity: params.severity || undefined,
       kind: params.kind || undefined,
+      event_type: params.event_type || undefined,
       q: params.q || undefined,
     },
   });
@@ -277,4 +303,149 @@ export async function markNotificationRead(id: number): Promise<void> {
 export async function getNotificationDetail(id: number): Promise<Notification> {
   const response = await request.get<Notification>(`/admin/notifications/${id}`);
   return response.data;
+}
+
+/**
+ * 删除单条通知
+ * DELETE /admin/notifications/:id
+ */
+export async function deleteNotification(id: number): Promise<void> {
+  await request.delete(`/admin/notifications/${id}`);
+}
+
+/**
+ * 批量删除通知
+ * POST /admin/notifications/batch-delete
+ */
+export async function batchDeleteNotifications(ids: number[]): Promise<{ deleted: number }> {
+  const res = await request.post<{ ok: boolean; deleted: number }>(
+    "/admin/notifications/batch-delete",
+    { ids },
+  );
+  return { deleted: res.data.deleted ?? 0 };
+}
+
+/**
+ * 清空已读通知（未读保留）
+ * POST /admin/notifications/clear-read
+ */
+export async function clearReadNotifications(): Promise<{ deleted: number }> {
+  const res = await request.post<{ ok: boolean; deleted: number }>(
+    "/admin/notifications/clear-read",
+  );
+  return { deleted: res.data.deleted ?? 0 };
+}
+
+/**
+ * 清空全部通知（含未读）
+ * POST /admin/notifications/clear-all
+ */
+export async function clearAllNotifications(): Promise<{ deleted: number }> {
+  const res = await request.post<{ ok: boolean; deleted: number }>(
+    "/admin/notifications/clear-all",
+  );
+  return { deleted: res.data.deleted ?? 0 };
+}
+
+// ==================== 通知订阅（平台级，带参数过滤） ====================
+
+export interface NotifyEventType {
+  type: string;
+  name: string;
+  category: string;
+  owner_scope: "platform" | "user";
+}
+
+export interface NotifySubscriptionRule {
+  id: string;
+  owner_type: string;
+  owner_id: string;
+  channel_id: string;
+  event_type: string;
+  filters: Record<string, unknown>;
+  enabled: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface NotifyChannelLite {
+  id: string;
+  name: string;
+  kind: string;
+  webhook_url?: string;
+  enabled?: boolean;
+  event_types?: string[];
+}
+
+/** 事件目录（含一级分类 category 与可配范围 owner_scope）。 */
+export async function getNotifyEventTypes(): Promise<NotifyEventType[]> {
+  const res = await request.get<{ items: NotifyEventType[] }>("/admin/notifications/event-types");
+  return res.data.items ?? [];
+}
+
+export async function getNotifySubscriptionRules(): Promise<NotifySubscriptionRule[]> {
+  const res = await request.get<{ items: NotifySubscriptionRule[] }>("/admin/notifications/subscription-rules");
+  return res.data.items ?? [];
+}
+
+export async function createNotifySubscriptionRule(body: {
+  channel_id: string;
+  event_type: string;
+  filters?: Record<string, unknown>;
+  enabled?: boolean;
+}): Promise<NotifySubscriptionRule> {
+  const res = await request.post<{ rule: NotifySubscriptionRule }>("/admin/notifications/subscription-rules", body);
+  return res.data.rule;
+}
+
+export async function updateNotifySubscriptionRule(
+  id: string,
+  body: Partial<{ channel_id: string; event_type: string; filters: Record<string, unknown>; enabled: boolean }>,
+): Promise<void> {
+  await request.put(`/admin/notifications/subscription-rules/${id}`, body);
+}
+
+export async function deleteNotifySubscriptionRule(id: string): Promise<void> {
+  await request.delete(`/admin/notifications/subscription-rules/${id}`);
+}
+
+/** 平台级出站渠道（订阅配置里选择推送目标）。 */
+export async function getNotifyChannels(): Promise<NotifyChannelLite[]> {
+  const res = await request.get<{ items: NotifyChannelLite[] }>("/admin/notifications/channels");
+  return res.data.items ?? [];
+}
+
+export interface NotifyEventDefinition {
+  id: string;
+  owner_type: string;
+  owner_id?: string | null;
+  name: string;
+  event_type: string;
+  category: string;
+  status: "active" | "disabled";
+  effective_from?: string | null;
+  effective_to?: string | null;
+  daily_start?: string | null;
+  daily_end?: string | null;
+  trigger_condition: Record<string, unknown>;
+  event_params: Record<string, unknown>;
+  channel_ids: string[];
+}
+
+export async function getNotifyEvents(): Promise<NotifyEventDefinition[]> {
+  const res = await request.get<{ items: NotifyEventDefinition[] }>("/admin/notifications/events");
+  return res.data.items ?? [];
+}
+
+export async function createNotifyEvent(body: Partial<NotifyEventDefinition>): Promise<NotifyEventDefinition> {
+  const res = await request.post<{ event: NotifyEventDefinition }>("/admin/notifications/events", body);
+  return res.data.event;
+}
+
+export async function updateNotifyEvent(id: string, body: Partial<NotifyEventDefinition>): Promise<void> {
+  await request.put(`/admin/notifications/events/${id}`, body);
+}
+
+export async function deleteNotifyEvent(id: string): Promise<void> {
+  await request.delete(`/admin/notifications/events/${id}`);
 }

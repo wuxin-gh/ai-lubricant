@@ -31,6 +31,7 @@ import { isValidEmail } from "@/utils/common";
 import { Link, useNavigate } from "react-router-dom";
 import SubscriptionPlanDialog from "./subscription-plan-dialog";
 import { IS_OFFLINE_EDITION } from "@/utils/edition";
+import { publicUrl } from "@/utils/public-url";
 import { useTranslation } from "react-i18next";
 
 interface NavBalanceProps {
@@ -341,7 +342,7 @@ export default function NavBalance({
   const triggerContent = triggerMode === "account" ? (
     <div className="flex w-full min-w-0 items-center gap-2">
       <Avatar className="size-8 rounded-lg">
-        <AvatarImage src={user?.avatar_url || "/logo-light.png"} alt={user?.name || t("navBalance.common.unknownUser")} />
+        <AvatarImage src={user?.avatar_url || publicUrl("/logo-light.png")} alt={user?.name || t("navBalance.common.unknownUser")} />
         <AvatarFallback className="rounded-lg">{user?.name?.charAt(0) || "-"}</AvatarFallback>
       </Avatar>
       <div className="grid min-w-0 flex-1 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
@@ -378,7 +379,7 @@ export default function NavBalance({
             disabled={uploadingAvatar}
           >
             <Avatar className="size-12 rounded-xl">
-              <AvatarImage src={user?.avatar_url || "/logo-light.png"} alt={user?.name || t("navBalance.common.unknownUser")} />
+              <AvatarImage src={user?.avatar_url || publicUrl("/logo-light.png")} alt={user?.name || t("navBalance.common.unknownUser")} />
               <AvatarFallback className="rounded-xl text-base">{user?.name?.charAt(0) || "-"}</AvatarFallback>
             </Avatar>
             <span className="absolute inset-0 flex items-center justify-center rounded-xl bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100">

@@ -49,6 +49,17 @@ class AgentSkill(Model):
     repo_id = fields.UUIDField()
     name = fields.CharField(max_length=255)
     description = fields.TextField(null=True)
+    # Current delivery metadata lives on the Skill catalog row. Legacy repo and
+    # version rows remain readable during migration but are not the discovery
+    # authority for GenericAgent.
+    source_type = fields.CharField(max_length=16, default="upload")
+    source_url = fields.CharField(max_length=2048, null=True)
+    source_filename = fields.CharField(max_length=512, null=True)
+    version = fields.CharField(max_length=64, default="")
+    download_url = fields.CharField(max_length=2048, null=True)
+    digest = fields.CharField(max_length=64, null=True)
+    min_agent_version = fields.CharField(max_length=64, null=True)
+    max_agent_version = fields.CharField(max_length=64, null=True)
     scope_type = fields.CharField(max_length=16, default="global")
     scope_id = fields.CharField(max_length=64, default="global")
     created_by = fields.UUIDField()
@@ -60,6 +71,8 @@ class AgentSkill(Model):
     extension_package_id = fields.CharField(max_length=255, null=True)
     admin_description = fields.TextField(null=True)
     admin_tags = fields.JSONField(null=True)
+    script_manifest = fields.JSONField(null=True)
+    script_risk = fields.CharField(max_length=16, default="none")
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
@@ -81,6 +94,71 @@ class AgentSkillVersion(Model):
     class Meta:
         table = "mc_agent_skill_versions"
         indexes = (("resource_id",),)
+
+
+class AgentSkillBinding(Model):
+    """Platform Skill installation state for one Agent.
+
+    Kept as part of the platform Skill resource system. GenericAgent SOP memory
+    is independent and no longer reads Skill ``experience/`` files.
+    """
+
+    id = fields.UUIDField(pk=True)
+    agent_id = fields.IntField()
+    skill_id = fields.UUIDField()
+    enabled = fields.BooleanField(default=True)
+    installed_version = fields.CharField(max_length=64, null=True)
+    sync_status = fields.CharField(max_length=16, default="pending")
+    sync_error = fields.TextField(null=True)
+    synced_at = fields.DatetimeField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_skill_bindings"
+        unique_together = (("agent_id", "skill_id"),)
+        indexes = (("agent_id", "enabled"), ("skill_id",))
+
+
+class AgentSop(Model):
+    """Catalog metadata for an independent SOP Markdown file.
+
+    ``file_ref`` points into the controlled SOP source directory. The Markdown
+    body stays on disk and is never embedded into a Skill package/version.
+    """
+
+    id = fields.UUIDField(pk=True)
+    name = fields.CharField(max_length=255)
+    description = fields.TextField(null=True)
+    file_ref = fields.CharField(max_length=512, unique=True)
+    scope_type = fields.CharField(max_length=16, default="global")
+    scope_id = fields.CharField(max_length=64, default="global")
+    created_by = fields.UUIDField(null=True)
+    enabled = fields.BooleanField(default=True)
+    is_builtin = fields.BooleanField(default=False)
+    revision = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_sops"
+        indexes = (("scope_type", "scope_id"), ("enabled",))
+
+
+class AgentSopBinding(Model):
+    """Agent selection of one independently managed SOP."""
+
+    id = fields.UUIDField(pk=True)
+    agent_id = fields.IntField()
+    sop_id = fields.UUIDField()
+    enabled = fields.BooleanField(default=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_sop_bindings"
+        unique_together = (("agent_id", "sop_id"),)
+        indexes = (("agent_id", "enabled"), ("sop_id",))
 
 
 # ---- Plugins --------------------------------------------------------------

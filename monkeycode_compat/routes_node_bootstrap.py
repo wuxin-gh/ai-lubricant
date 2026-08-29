@@ -35,7 +35,9 @@ from fastapi.responses import FileResponse, PlainTextResponse
 
 from . import config
 from .nodes_service import (
+    _collect_install_assets,
     get_node_bootstrap,
+    nodes_service,
     render_install_bat,
     render_install_script,
     resolve_node_binary,
@@ -82,10 +84,20 @@ async def install_script(node_id: str, request: Request, method: str | None = No
         if resolved_method not in {"standalone", "docker", "docker-compose"}:
             return PlainTextResponse("# unsupported node install method\n", status_code=400)
         bootstrap = {**bootstrap, "startup_method": resolved_method}
+    execution_assets, management_assets, runtime_assets = await _collect_install_assets()
+    role_assets = management_assets if str(bootstrap.get("role") or "") in {"management", "passive_management"} else execution_assets
+    # 安装阶段节点未连上，无法收推送；把节点绑定的 proxy_config_id 解析成三字段
+    # 烘焙进脚本。bootstrap 只存 id 引用，这里实时解析，代理池改动下次生效。
+    proxy_fields = await nodes_service.resolved_proxy_fields_for(bootstrap.get("proxy_config_id") or "")
     script = render_install_script(
         bootstrap,
         public_base_url=_public_base_url(request),
         agent_image=config.settings.agent_compose_agent_image,
+        assets=role_assets,
+        execution_assets=execution_assets,
+        management_assets=management_assets,
+        runtime_assets=runtime_assets,
+        proxy_fields=proxy_fields,
     )
     # text/plain so `curl ... | bash` streams it straight into the shell.
     return PlainTextResponse(script, media_type="text/x-shellscript; charset=utf-8")
@@ -106,7 +118,16 @@ async def install_bat(node_id: str, request: Request):
             "rem node bootstrap not found or expired; re-onboard the node to get a fresh install command\r\n",
             status_code=404,
         )
-    script = render_install_bat(bootstrap, public_base_url=_public_base_url(request))
+    execution_assets, management_assets, runtime_assets = await _collect_install_assets()
+    role_assets = management_assets if str(bootstrap.get("role") or "") in {"management", "passive_management"} else execution_assets
+    proxy_fields = await nodes_service.resolved_proxy_fields_for(bootstrap.get("proxy_config_id") or "")
+    script = render_install_bat(
+        bootstrap,
+        public_base_url=_public_base_url(request),
+        assets=role_assets,
+        runtime_assets=runtime_assets,
+        proxy_fields=proxy_fields,
+    )
     # CRLF + a .bat content type so a browser download / curl -o yields a runnable file.
     body = script.replace("\r\n", "\n").replace("\n", "\r\n")
     return PlainTextResponse(body, media_type="application/bat; charset=utf-8")

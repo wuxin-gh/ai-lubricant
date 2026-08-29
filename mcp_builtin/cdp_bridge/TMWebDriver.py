@@ -1,4 +1,6 @@
 import json, threading, time, uuid, sys, hashlib
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Dict, Any, Optional, List
 
 
@@ -9,6 +11,112 @@ def log(*args, **kwargs):
 def _tlog(user_id, *args, **kwargs):
     prefix = f"[user:{user_id}] " if user_id is not None else ""
     print(prefix, *args, file=sys.stderr, flush=True, **kwargs)
+
+
+@dataclass
+class TabLease:
+    session_key: str
+    holder: str
+    acquired_at: float
+    last_active: float
+    expires_at: float
+
+
+class TabBusyError(RuntimeError):
+    def __init__(self, lease: TabLease):
+        self.lease = lease
+        super().__init__(f"Tab {lease.session_key} is occupied by another conversation or task")
+
+
+class TabLeaseManager:
+    def __init__(self, default_ttl: float = 300):
+        self.default_ttl = max(float(default_ttl), 0.001)
+        self._leases: Dict[str, TabLease] = {}
+        self._holder_sessions: Dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def try_acquire(self, session_key: str, holder: str, ttl: float | None = None) -> TabLease:
+        session_key, holder = str(session_key), str(holder)
+        if not session_key or not holder:
+            raise ValueError("session_key and holder are required")
+        now = time.time()
+        lifetime = max(float(ttl if ttl is not None else self.default_ttl), 0.001)
+        with self._lock:
+            current = self._leases.get(session_key)
+            if current is not None and current.expires_at <= now:
+                self._leases.pop(session_key, None)
+                current = None
+            if current is not None and current.holder != holder:
+                raise TabBusyError(current)
+            previous_key = self._holder_sessions.get(holder)
+            if previous_key and previous_key != session_key:
+                previous = self._leases.get(previous_key)
+                if previous is not None and previous.holder == holder:
+                    self._leases.pop(previous_key, None)
+            if current is None:
+                current = TabLease(session_key, holder, now, now, now + lifetime)
+                self._leases[session_key] = current
+            else:
+                current.last_active = now
+                current.expires_at = now + lifetime
+            self._holder_sessions[holder] = session_key
+            return current
+
+    def release(self, session_key: str, holder: str) -> bool:
+        with self._lock:
+            current = self._leases.get(str(session_key))
+            if current is None or current.holder != str(holder):
+                return False
+            self._leases.pop(str(session_key), None)
+            if self._holder_sessions.get(str(holder)) == str(session_key):
+                self._holder_sessions.pop(str(holder), None)
+            return True
+
+    def release_by_holder(self, holder: str) -> int:
+        holder = str(holder)
+        with self._lock:
+            keys = [key for key, lease in self._leases.items() if lease.holder == holder]
+            for key in keys:
+                self._leases.pop(key, None)
+            self._holder_sessions.pop(holder, None)
+            return len(keys)
+
+    def get(self, session_key: str) -> TabLease | None:
+        now = time.time()
+        with self._lock:
+            current = self._leases.get(str(session_key))
+            if current is not None and current.expires_at <= now:
+                self._leases.pop(str(session_key), None)
+                if self._holder_sessions.get(current.holder) == current.session_key:
+                    self._holder_sessions.pop(current.holder, None)
+                return None
+            return current
+
+    def session_for_holder(self, holder: str) -> str | None:
+        holder = str(holder)
+        with self._lock:
+            session_key = self._holder_sessions.get(holder)
+            current = self._leases.get(session_key) if session_key else None
+            if current is None or current.expires_at <= time.time():
+                if session_key:
+                    self._leases.pop(session_key, None)
+                self._holder_sessions.pop(holder, None)
+                return None
+            return session_key
+
+    def cleanup_expired(self) -> int:
+        now = time.time()
+        with self._lock:
+            keys = [key for key, lease in self._leases.items() if lease.expires_at <= now]
+            for key in keys:
+                lease = self._leases.pop(key)
+                if self._holder_sessions.get(lease.holder) == key:
+                    self._holder_sessions.pop(lease.holder, None)
+            return len(keys)
+
+
+current_holder: ContextVar[str] = ContextVar("cdp_current_holder", default="")
+current_session_id: ContextVar[str] = ContextVar("cdp_current_session_id", default="")
 
 
 class Session:
@@ -102,6 +210,7 @@ class TMWebDriver:
             raise RuntimeError("standalone CDP bridge listeners are removed; use MCP runtime")
         self.external_ws = True
         self.token_manager = TokenManager(clients or [])
+        self.leases = TabLeaseManager()
         self.is_remote = False
 
     def apply_clients(self, clients: List[dict]):
@@ -242,28 +351,65 @@ class TMWebDriver:
 
     def execute_js(self, code, timeout=15, session_id=None, token=None):
         ctx = self.get_context(token)
+        holder = current_holder.get("") or f"rpc:{uuid.uuid4().hex}"
+        persistent = bool(current_holder.get(""))
+        requested_session = session_id or current_session_id.get("")
+        if not requested_session and persistent:
+            requested_session = self.leases.session_for_holder(holder)
         try:
-            page = self.resolve_session(session_id, token)
+            page = self.resolve_session(requested_session, token)
         except ValueError:
             if session_id not in (None, ""):
                 raise
             active = [candidate for candidate in ctx.sessions.values() if candidate.is_active()]
             if not active: raise ValueError(f"会话ID {session_id or ctx.default_session_id} 未连接")
             page = active[0]
+        lease = self.leases.try_acquire(page.id, holder)
         ctx.default_session_id = page.id
-        exec_id = str(uuid.uuid4())
-        raw_tab = str(page.info.get("page_id", page.id.split(":", 1)[-1]))
-        page.ws_client.send_message(json.dumps({"id": exec_id, "code": code, "tabId": int(raw_tab) if raw_tab.isdigit() else raw_tab}))
-        start, acked = time.time(), False
-        while exec_id not in ctx.results:
-            time.sleep(.2)
-            if exec_id in ctx.acks: acked = True
-            if time.time() - start > timeout: return {"result": f"No response data in {timeout}s ({'ACK received' if acked else 'no ACK'})"}
-        result = ctx.results.pop(exec_id); ctx.acks.pop(exec_id, None)
-        if not result["success"]: raise Exception(result["data"])
-        return {"data": result["data"], **({"newTabs": result["newTabs"]} if result.get("newTabs") else {})}
+        try:
+            exec_id = str(uuid.uuid4())
+            raw_tab = str(page.info.get("page_id", page.id.split(":", 1)[-1]))
+            page.ws_client.send_message(json.dumps({"id": exec_id, "code": code, "tabId": int(raw_tab) if raw_tab.isdigit() else raw_tab}))
+            start, acked = time.time(), False
+            while exec_id not in ctx.results:
+                time.sleep(.2)
+                if exec_id in ctx.acks: acked = True
+                if time.time() - start > timeout: return {"result": f"No response data in {timeout}s ({'ACK received' if acked else 'no ACK'})"}
+            result = ctx.results.pop(exec_id); ctx.acks.pop(exec_id, None)
+            if not result["success"]: raise Exception(result["data"])
+            return {"data": result["data"], **({"newTabs": result["newTabs"]} if result.get("newTabs") else {})}
+        finally:
+            if not persistent:
+                self.leases.release(page.id, holder)
 
-    def clean_sessions(self, token=None): self.get_context(token).clean_sessions()
+    def clean_sessions(self, token=None):
+        self.leases.cleanup_expired()
+        self.get_context(token).clean_sessions()
+
+    def acquire_tab(self, session_id=None, token=None, holder=None):
+        page = self.resolve_session(session_id or current_session_id.get(""), token)
+        holder = str(holder or current_holder.get("") or f"rpc:{uuid.uuid4().hex}")
+        return page, self.leases.try_acquire(page.id, holder)
+
+    def release_tab(self, session_id, holder=None, token=None):
+        holder = str(holder or current_holder.get(""))
+        if holder:
+            return self.leases.release(str(session_id), holder)
+        return False
+
+    def release_holder(self, holder):
+        return self.leases.release_by_holder(holder)
+
+    def tab_lease(self, session_id):
+        lease = self.leases.get(str(session_id))
+        if lease is None:
+            return None
+        return {
+            "holder": lease.holder,
+            "acquired_at": lease.acquired_at,
+            "last_active": lease.last_active,
+            "expires_at": lease.expires_at,
+        }
     def set_session(self, url_pattern, token=None):
         matched = self.find_session(url_pattern, token)
         if not matched: return False

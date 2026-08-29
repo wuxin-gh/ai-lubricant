@@ -34,10 +34,10 @@ async function toolFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 // ==================== 类型 ====================
 
-export type ToolKind = "cdp" | "mail"
+export type ToolKind = "cdp" | "mail" | "device"
 export type TokenTargetType = "agent" | "node" | "user" | "external"
 export type TokenStatus = "active" | "disabled"
-export type DetailType = "cdp_client" | "mail_account" | "mail_address"
+export type DetailType = "cdp_client" | "mail_account" | "mail_address" | "device"
 
 export interface BuiltinToolInstance {
   id: number
@@ -260,6 +260,7 @@ export interface MailAccount extends BuiltinToolDetail {
   mailbox_type?: string
   base_url?: string
   username?: string
+  mail_suffix?: string
   enabled?: boolean
 }
 
@@ -275,6 +276,7 @@ export function createMailAccount(
     mailbox_type?: string
     base_url?: string
     username?: string
+    mail_suffix?: string
     password?: string
     secret_key?: string
     enabled?: boolean
@@ -394,4 +396,76 @@ export function createExternalOpening(
     display_token: true,
     expires_at: body?.expires_at ?? null,
   })
+}
+
+// ==================== 设备控制：配对码 + 在线设备 + 解除配对 ====================
+//
+// 一个设备实例 = 一个容器；其下每条 device 明细 = 一台已配对的手机。配对码 10 分钟
+// 有效、单次使用（Redis GETDEL），明文不落库。配对成功返回 {device_id, token}，App
+// 落盘长期 token，下次拨 /mcp/device-control/ws/device 注册。在线态来自 driver 快照。
+
+/** 设备明细：device detail 的展示形状（token_hash 已脱敏，只留 hint）。 */
+export interface DeviceRow extends BuiltinToolDetail {
+  name?: string
+  device_id?: string
+  enabled?: boolean
+  token_hint?: string
+  device_info?: Record<string, unknown>
+  // 列表端点（listInstanceDevices）额外注入的运行态字段：
+  online?: boolean
+  capabilities?: string[]
+  last_seen?: string | null
+  in_flight?: number
+}
+
+export interface DeviceListRow {
+  detail_id: number
+  device_id: string
+  name: string
+  enabled: boolean
+  token_hint: string
+  device_info: Record<string, unknown>
+  online: boolean
+  capabilities: string[]
+  last_seen?: string | null
+  in_flight?: number
+  // 节点托管设备（node-ios）才有：register 帧带 node_id，服务端 join 出宿主节点摘要。
+  // 普通设备（安卓 App / 无节点的独立 host）这两个字段不存在，前端据此分两种渲染。
+  node_id?: string
+  node?: DeviceHostNode
+}
+
+/** 宿主节点摘要：设备控制页据此显示节点名/版本/可升级角标。 */
+export interface DeviceHostNode {
+  node_id: string
+  name: string
+  role: string
+  online: boolean
+  client_version: string
+  needs_upgrade: boolean
+  can_upgrade: boolean
+}
+
+/** 配对码生成结果：明文只此一次返回，10 分钟 TTL、单次使用。 */
+export interface PairingCode {
+  code: string
+  ttl: number
+}
+
+export function mintPairingCode(
+  instanceId: number,
+  label?: string,
+): Promise<PairingCode> {
+  return toolFetch(`/instances/${instanceId}/pairing-codes`, {
+    method: "POST",
+    body: JSON.stringify({ label: label ?? "" }),
+  })
+}
+
+export function listInstanceDevices(instanceId: number): Promise<{ devices: DeviceListRow[] }> {
+  return toolFetch(`/instances/${instanceId}/devices`)
+}
+
+export function revokeDevice(detailId: number): Promise<{ device: DeviceRow }> {
+  return toolFetch(`/details/${detailId}/revoke-device`, { method: "POST" })
 }

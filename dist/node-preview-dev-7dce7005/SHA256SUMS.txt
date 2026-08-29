@@ -1,0 +1,4 @@
+db69110a5915055dc16a50b9f21e4a465e680b5f91ac23ae0c96c57909fc9b80 *node-execution-linux-amd64
+af7fcfe2b22fc3a02c4c8521f78ae5fd7a52a2ff0c976160b3e5591333e99ca7 *node-execution-windows-amd64.exe
+4ce199af96dce90b596609c1a3b08252e761f1d27d2f39e5c8d578880d71dc74 *node-management-linux-amd64
+5f330249467e9917186efca2dd37eee693bdff242877f43079165ac179ea8c38 *node-management-windows-amd64.exe

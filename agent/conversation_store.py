@@ -18,6 +18,7 @@ ClickHouse 未启用时，所有方法抛 ``ClickHouseUnavailable``，由 API �
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 from typing import Any
@@ -93,15 +94,42 @@ def _conv_row_to_dict(row: dict) -> dict:
 
 def _msg_row_to_dict(row: dict) -> dict:
     d = dict(row)
-    for f in ("tool_calls", "tool_results", "media"):
+    for f in ("tool_calls", "tool_results", "media", "usage"):
         v = d.get(f)
         if isinstance(v, str) and v:
             try:
                 d[f] = json.loads(v)
             except (json.JSONDecodeError, TypeError):
                 pass
+    _sign_media_urls(d)
     d.pop("version", None)
     return d
+
+
+def _sign_media_urls(d: dict) -> None:
+    """serve 时给每个 attachment media part 补签名 content_url/thumbnail_url。
+
+    短时签名不写库；这里现签，保证每次读消息拿到有效期内 URL。已带 content_url
+    的 part（历史/其它来源）跳过。无 attachment_id 的公网 url part 不动。
+    """
+    media = d.get("media")
+    if not isinstance(media, list):
+        return
+    import attachment_signing
+    for part in media:
+        if not isinstance(part, dict) or part.get("type") != "attachment":
+            continue
+        attachment_id = part.get("attachment_id")
+        if not isinstance(attachment_id, int) or attachment_id <= 0:
+            continue
+        if not part.get("content_url"):
+            url = attachment_signing.sign_attachment_url(attachment_id, "content")
+            if url:
+                part["content_url"] = url
+        if not part.get("thumbnail_url"):
+            url = attachment_signing.sign_attachment_url(attachment_id, "thumbnail")
+            if url:
+                part["thumbnail_url"] = url
 
 
 async def _require() -> None:
@@ -173,7 +201,13 @@ async def list_conversations(limit: int = 50, kind: str = "agent") -> list[dict]
 async def list_conversations_for_caller(
     user_id: str | None, limit: int = 50, kind: str = "agent"
 ) -> list[dict]:
-    """user_id=None 管理员模式（不过滤）；字符串则只看自己的。"""
+    """user_id=None 管理员模式（不过滤,管理端用,走本函数）；字符串则只看自己的。
+
+    历史上 None 也回落到全量 list_conversations(),但这让应急 Bearer 管理员与用户态
+    共用同一回落,普通用户态不会触发(用户态 caller 永远是 uid)。为消除歧义,管理端
+    看全量改走独立的 list_conversations_admin();用户态 caller 为 uid 走 user_id 过滤。
+    本函数 user_id=None 时仍返回全量(供管理端兼容),但用户列表端点不会传 None 进来。
+    """
     if user_id is None:
         return await list_conversations(limit=limit, kind=kind)
     await _require()
@@ -189,6 +223,69 @@ async def list_conversations_for_caller(
         {"kind": kind, "uid": user_id, "limit": int(limit)},
     )
     return [_conv_row_to_dict(r) for r in rows]
+
+
+async def list_conversations_for_caller_paged(
+    user_id: str | None,
+    *,
+    limit: int = 20,
+    kind: str = "agent",
+    cursor: str | None = None,
+    agent_id: int | None = None,
+    node_id: str | None = None,
+    search: str | None = None,
+) -> dict:
+    """按归属列出会话，使用 ``updated_at + id`` 稳定游标倒序分页。
+
+    ``search`` 按标题不区分大小写子串过滤。过滤在 SQL 里做而不是前端筛当前页，
+    否则关键字命中的会话只要不在已加载那一页就搜不到，看起来像「历史丢了」。
+    """
+    await _require()
+    page_size = max(1, min(int(limit), 100))
+    fetch_n = page_size + 1
+    clauses = ["status = 'active'", "kind = %(kind)s"]
+    params: dict[str, Any] = {"kind": kind, "limit": fetch_n}
+    if user_id is not None:
+        clauses.append("user_id = %(uid)s")
+        params["uid"] = user_id
+    if agent_id is not None:
+        clauses.append("agent_id = %(aid)s")
+        params["aid"] = int(agent_id)
+    if node_id:
+        clauses.append("JSONExtractString(chat_settings, 'node_id') = %(nid)s")
+        params["nid"] = str(node_id)
+    keyword = (search or "").strip()
+    if keyword:
+        clauses.append("positionCaseInsensitive(title, %(kw)s) > 0")
+        params["kw"] = keyword
+    if cursor:
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode("ascii") + b"=" * (-len(cursor) % 4))
+            cursor_time, cursor_id = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("invalid conversation cursor") from exc
+        clauses.append("(updated_at < parseDateTime64BestEffort(%(cur_time)s, 3) OR (updated_at = parseDateTime64BestEffort(%(cur_time)s, 3) AND id < %(cur_id)s))")
+        params.update({"cur_time": str(cursor_time), "cur_id": str(cursor_id)})
+    rows = await _client.query(
+        f"""
+        SELECT id, title, system_prompt, model, llm_model_id, status, kind,
+               agent_id, user_id, cdp_client_id, chat_settings, created_at, updated_at
+        FROM agent_conversations FINAL
+        WHERE {' AND '.join(clauses)}
+        ORDER BY updated_at DESC, id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+    has_next = len(rows) > page_size
+    page_rows = rows[:page_size]
+    items = [_conv_row_to_dict(row) for row in page_rows]
+    next_cursor = None
+    if has_next and items:
+        last = items[-1]
+        payload = json.dumps([_conv_updated_at_str(last), str(last["id"])], separators=(",", ":"))
+        next_cursor = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+    return {"items": items, "page": {"next_cursor": next_cursor, "has_next_page": has_next}}
 
 
 async def list_conversations_admin(
@@ -368,6 +465,8 @@ async def add_message(
     error: str | None = None,
     media=None,
     model: str = "",
+    usage: dict | None = None,
+    reasoning: str = "",
 ) -> dict:
     await _require()
     global _msg_counter
@@ -379,9 +478,10 @@ async def add_message(
     tc = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else ""
     tr = json.dumps(tool_results, ensure_ascii=False) if tool_results else ""
     md = json.dumps(media, ensure_ascii=False) if media else ""
+    us = json.dumps(usage, ensure_ascii=False) if usage else ""
     await _client.insert_message_row([
         msg_id, conversation_id, role, content, tc, tr, turn_number,
-        status, error, md, model, now, ver,
+        status, error, md, model, us, reasoning or "", now, ver,
     ])
     return {
         "id": msg_id,
@@ -395,7 +495,59 @@ async def add_message(
         "error": error,
         "media": media,
         "model": model,
+        "usage": usage or None,
+        "reasoning": reasoning or "",
         "created_at": now,
+    }
+
+
+async def get_messages_page_by_user_turns(
+    conversation_id: str,
+    *,
+    limit: int = 7,
+    cursor: int | None = None,
+) -> dict:
+    """按用户轮次分页消息；cursor 是较新一页最早的 user message id。"""
+    await _require()
+    page_size = max(1, min(int(limit), 50))
+    params: dict[str, Any] = {"cid": conversation_id, "limit": page_size + 1}
+    cursor_clause = ""
+    if cursor is not None:
+        params["cursor"] = int(cursor)
+        cursor_clause = "AND id < %(cursor)s"
+    user_rows = await _client.query(
+        f"""
+        SELECT id
+        FROM agent_messages FINAL
+        WHERE conversation_id = %(cid)s AND role = 'user' AND status != 'deleted' {cursor_clause}
+        ORDER BY id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+    has_more = len(user_rows) > page_size
+    selected = user_rows[:page_size]
+    if not selected:
+        return {"messages": [], "page": {"next_cursor": None, "has_more": False}}
+    oldest_user_id = int(selected[-1]["id"])
+    message_params: dict[str, Any] = {"cid": conversation_id, "oldest": oldest_user_id}
+    upper_clause = ""
+    if cursor is not None:
+        message_params["cursor"] = int(cursor)
+        upper_clause = "AND id < %(cursor)s"
+    rows = await _client.query(
+        f"""
+        SELECT id, conversation_id, role, content, tool_calls, tool_results,
+               turn_number, status, error, media, model, usage, reasoning, created_at
+        FROM agent_messages FINAL
+        WHERE conversation_id = %(cid)s AND id >= %(oldest)s AND status != 'deleted' {upper_clause}
+        ORDER BY id ASC
+        """,
+        message_params,
+    )
+    return {
+        "messages": [_msg_row_to_dict(row) for row in rows],
+        "page": {"next_cursor": oldest_user_id if has_more else None, "has_more": has_more},
     }
 
 
@@ -404,9 +556,9 @@ async def get_messages(conversation_id: str) -> list[dict]:
     rows = await _client.query(
         """
         SELECT id, conversation_id, role, content, tool_calls, tool_results,
-               turn_number, status, error, media, model, created_at
+               turn_number, status, error, media, model, usage, reasoning, created_at
         FROM agent_messages FINAL
-        WHERE conversation_id = %(cid)s
+        WHERE conversation_id = %(cid)s AND status != 'deleted'
         ORDER BY id ASC
         """,
         {"cid": conversation_id},
@@ -417,14 +569,14 @@ async def get_messages(conversation_id: str) -> list[dict]:
 async def update_message(message_id: int, **fields) -> None:
     """更新消息 = 读旧行 + 写新 version 副本（带新字段）。"""
     await _require()
-    allowed = {"content", "tool_calls", "tool_results", "status", "error", "turn_number", "media", "model"}
+    allowed = {"content", "tool_calls", "tool_results", "status", "error", "turn_number", "media", "model", "usage", "reasoning"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return
     rows = await _client.query(
         """
         SELECT id, conversation_id, role, content, tool_calls, tool_results,
-               turn_number, status, error, media, model, created_at
+               turn_number, status, error, media, model, usage, reasoning, created_at
         FROM agent_messages FINAL
         WHERE id = %(id)s
         LIMIT 1
@@ -440,11 +592,98 @@ async def update_message(message_id: int, **fields) -> None:
     tc = json.dumps(msg.get("tool_calls"), ensure_ascii=False) if msg.get("tool_calls") else ""
     tr = json.dumps(msg.get("tool_results"), ensure_ascii=False) if msg.get("tool_results") else ""
     md = json.dumps(msg.get("media"), ensure_ascii=False) if msg.get("media") else ""
+    us = json.dumps(msg.get("usage"), ensure_ascii=False) if msg.get("usage") else ""
     await _client.insert_message_row([
         int(msg["id"]), msg["conversation_id"], msg["role"], msg.get("content", ""),
         tc, tr, msg.get("turn_number", 0), msg.get("status", "done"),
-        msg.get("error"), md, msg.get("model", ""), msg.get("created_at", _now_ch()), ver,
+        msg.get("error"), md, msg.get("model", ""), us, msg.get("reasoning", "") or "",
+        msg.get("created_at", _now_ch()), ver,
     ])
+
+
+async def reap_stale_streaming_messages() -> int:
+    """进程重启后收尾上一进程遗留的 streaming assistant 消息。
+
+    重启 = 所有 in-flight run_agent task 已死，streaming 状态必然无效。把这类
+    消息软更新成 error（保留已产出的 content/tool_calls/tool_results/reasoning/
+    usage），让前端加载历史时显示中断 + 重试按钮，而不是永久转圈。
+    """
+    await _require()
+    rows = await _client.query(
+        "SELECT id FROM agent_messages FINAL WHERE role = 'assistant' AND status = 'streaming'"
+    )
+    if not rows:
+        return 0
+    count = 0
+    for row in rows:
+        await update_message(int(row["id"]), status="error", error="进程重启，任务中断")
+        count += 1
+    return count
+
+
+async def delete_message(message_id: int) -> bool:
+    """软删一条消息：插一行同 id、status='deleted'、内容清空的新版本。
+
+    与 delete_conversation 同型（ClickHouse ReplacingMergeTree 的 version 覆盖）。
+    get_messages / get_messages_page_by_user_turns 已过滤 status='deleted'，故历史
+    回放与 agent 上下文都不会再含本条。用于前端驱动聊天重试失败轮时清掉残留
+    assistant 消息。
+    """
+    await _require()
+    rows = await _client.query(
+        """
+        SELECT id, conversation_id, role, content, tool_calls, tool_results,
+               turn_number, status, error, media, model, usage, reasoning, created_at
+        FROM agent_messages FINAL
+        WHERE id = %(id)s
+        LIMIT 1
+        """,
+        {"id": int(message_id)},
+    )
+    if not rows:
+        return False
+    msg = _msg_row_to_dict(rows[0])
+    if msg.get("status") == "deleted":
+        return False
+    async with _lock:
+        ver = _next_version()
+    await _client.insert_message_row([
+        int(msg["id"]), msg["conversation_id"], msg["role"], "",
+        "", "", msg.get("turn_number", 0), "deleted",
+        None, "", "", "", "", msg.get("created_at", _now_ch()), ver,
+    ])
+    return True
+
+
+async def last_activity_for_agent(agent_id: int) -> float:
+    """该 Agent 最近一次会话活动的 epoch 秒；无会话返回 0.0。
+
+    供自主模式（agent/autonomous_worker.py）判定闲置时长用。ClickHouse 未启用
+    时返回 0.0，由调用方降级到 TODO 文件 mtime，不阻断后台 worker。
+    """
+    if not is_ready():
+        return 0.0
+    rows = await _client.query(
+        """
+        SELECT max(updated_at) AS m
+        FROM agent_conversations FINAL
+        WHERE agent_id = %(aid)s AND status != 'deleted'
+        """,
+        {"aid": int(agent_id)},
+    )
+    if not rows or rows[0].get("m") is None:
+        return 0.0
+    value = rows[0]["m"]
+    if hasattr(value, "timestamp"):
+        return float(value.timestamp())
+    try:
+        import datetime as _dt
+
+        return _dt.datetime.fromisoformat(str(value)).replace(
+            tzinfo=_dt.timezone.utc
+        ).timestamp()
+    except Exception:  # noqa: BLE001 — unparseable timestamp degrades to "unknown"
+        return 0.0
 
 
 async def touch_conversation(conv_id: str) -> None:

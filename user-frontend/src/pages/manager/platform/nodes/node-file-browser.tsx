@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+/**
+ * 节点宿主机文件浏览器浮窗。管理端与用户侧共用，按 `scope` 选后端路径：
+ * - `admin` → `/api/v1/admin/nodes/{id}/files*`（平台管理员）
+ * - `user`  → `/api/v1/teams/my-nodes/{id}/files*`（按 GroupNode 授权校验，写操作审计）
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   IconArrowUp,
   IconCornerDownLeft,
@@ -13,6 +18,7 @@ import {
   IconX,
 } from "@tabler/icons-react"
 import { nodeHostFile, nodeHostFileUpload, NODE_UPLOAD_MAX_BYTES, type NodeHostFileEntry } from "@/@admin-port/api/nodes"
+import { userNodeHostFile, userNodeHostFileUpload } from "@/api/nodes"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -33,11 +39,17 @@ export function NodeFileBrowser({
   open,
   onOpenChange,
   onPathChange,
+  scope = "admin",
+  className,
 }: {
   nodeId: string
   open: boolean
   onOpenChange: (open: boolean) => void
   onPathChange?: (path: string) => void
+  /** 走管理端还是用户侧接口。默认 admin，保持既有调用点行为不变。 */
+  scope?: "admin" | "user"
+  /** 透给浮窗：嵌在弹框里的终端要抬层级，否则被 Dialog 的 z-50 盖住。 */
+  className?: string
 }) {
   const [filePath, setFilePath] = useState("/")
   const [pathDraft, setPathDraft] = useState("/")
@@ -54,6 +66,13 @@ export function NodeFileBrowser({
   const [uploadError, setUploadError] = useState("")
   const homeNodeId = useRef("")
   const requestId = useRef(0)
+  // 两侧接口同形，只有路径与鉴权不同；在这里选一次，下面所有调用点保持不变。
+  const api = useMemo(
+    () => (scope === "user"
+      ? { hostFile: userNodeHostFile, hostUpload: userNodeHostFileUpload }
+      : { hostFile: nodeHostFile, hostUpload: nodeHostFileUpload }),
+    [scope],
+  )
 
   const loadFiles = useCallback(async (path: string, fallbackWarning = "") => {
     if (!nodeId) return
@@ -62,7 +81,7 @@ export function NodeFileBrowser({
     setFileError("")
     setFileContent(null)
     try {
-      const result = await nodeHostFile(nodeId, { path, operation: "list" })
+      const result = await api.hostFile(nodeId, { path, operation: "list" })
       if (currentRequestId !== requestId.current) return
       const nextPath = result.path || path
       setFilePath(nextPath)
@@ -76,7 +95,7 @@ export function NodeFileBrowser({
     } finally {
       if (currentRequestId === requestId.current) setFileLoading(false)
     }
-  }, [nodeId, onPathChange])
+  }, [api, nodeId, onPathChange])
 
   const openFile = useCallback(async (entry: NodeHostFileEntry) => {
     if (entry.is_dir) {
@@ -86,21 +105,21 @@ export function NodeFileBrowser({
     setFileLoading(true)
     setFileError("")
     try {
-      const result = await nodeHostFile(nodeId, { path: entry.path, operation: "read" })
+      const result = await api.hostFile(nodeId, { path: entry.path, operation: "read" })
       setFileContent(result.content || "")
     } catch (error) {
       setFileError(error instanceof Error ? error.message : String(error))
     } finally {
       setFileLoading(false)
     }
-  }, [loadFiles, nodeId])
+  }, [api, loadFiles, nodeId])
 
   const mutateFile = useCallback(async (operation: string, path: string, content = "", destination = "") => {
     if (!nodeId || !window.confirm(`确认执行 ${operation}：${path}${destination ? ` → ${destination}` : ""}`)) return
     setFileLoading(true)
     setFileError("")
     try {
-      await nodeHostFile(nodeId, { path, operation, content, destination })
+      await api.hostFile(nodeId, { path, operation, content, destination })
       const parent = operation === "write" ? parentFilePath(path) : filePath
       await loadFiles(parent)
     } catch (error) {
@@ -108,20 +127,20 @@ export function NodeFileBrowser({
     } finally {
       setFileLoading(false)
     }
-  }, [nodeId, filePath, loadFiles])
+  }, [api, nodeId, filePath, loadFiles])
 
   useEffect(() => {
     if (!open || !nodeId || homeNodeId.current === nodeId) return
     const homeNodeIdValue = nodeId
     homeNodeId.current = homeNodeIdValue
-    void nodeHostFile(homeNodeIdValue, { path: "/", operation: "home" })
+    void api.hostFile(homeNodeIdValue, { path: "/", operation: "home" })
       .then((result) => loadFiles(result.path || "/"))
       .catch((error) => {
         homeNodeId.current = ""
         const detail = error instanceof Error ? error.message : String(error)
         return loadFiles("/", `用户目录定位失败，已显示文件系统根目录：${detail}`)
       })
-  }, [open, nodeId, loadFiles])
+  }, [api, open, nodeId, loadFiles])
 
   const submitPath = useCallback((target: string) => {
     const trimmed = target.trim() || "/"
@@ -133,7 +152,7 @@ export function NodeFileBrowser({
   }, [filePath, loadFiles])
 
   return (
-    <FloatingPanel open={open} onOpenChange={onOpenChange} title="文件浏览器" storageKey={`node-file-browser:${nodeId}`}>
+    <FloatingPanel open={open} onOpenChange={onOpenChange} title="文件浏览器" storageKey={`node-file-browser:${nodeId}`} className={className}>
       <div className="flex h-full min-h-0 flex-col">
         <div className="flex shrink-0 items-center gap-0.5 border-b px-2 py-2">
           <Button variant="ghost" size="icon" className="size-7 shrink-0" title="上级目录" onClick={() => void loadFiles(parentFilePath(filePath))}>
@@ -192,7 +211,7 @@ export function NodeFileBrowser({
               if (uploadFile.size > NODE_UPLOAD_MAX_BYTES) { setUploadError(`文件不能超过 ${Math.round(NODE_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB`); return }
               setUploading(true); setUploadError(""); setUploadPercent(0)
               try {
-                const result = await nodeHostFileUpload(nodeId, { path: filePath, file: uploadFile, overwrite: uploadOverwrite, onProgress: setUploadPercent })
+                const result = await api.hostUpload(nodeId, { path: filePath, file: uploadFile, overwrite: uploadOverwrite, onProgress: setUploadPercent })
                 if (!result.ok) setUploadError("上传失败")
                 else { setUploadOpen(false); void loadFiles(filePath) }
               } catch (error) { setUploadError(error instanceof Error ? error.message : String(error)) }

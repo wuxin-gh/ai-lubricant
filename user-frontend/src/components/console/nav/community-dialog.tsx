@@ -5,6 +5,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useTranslation } from "react-i18next"
+import { CommunityQrPlaceholder } from "@/components/community-qr-placeholder"
 
 interface CommunityDialogProps {
   open: boolean
@@ -12,9 +13,9 @@ interface CommunityDialogProps {
 }
 
 const COMMUNITY_GROUPS = [
-  { key: "wechat", src: "/wechat.png" },
-  { key: "feishu", src: "/feishu.png" },
-  { key: "dingtalk", src: "/dingtalk.png" },
+  { key: "wechat" },
+  { key: "feishu" },
+  { key: "dingtalk" },
 ] as const
 
 export default function CommunityDialog({ open, onOpenChange }: CommunityDialogProps) {
@@ -31,10 +32,9 @@ export default function CommunityDialog({ open, onOpenChange }: CommunityDialogP
             {COMMUNITY_GROUPS.map((group) => (
               <div key={group.key} className="flex flex-col items-center gap-3 rounded-xl border px-4 py-4">
                 <div className="text-sm font-medium">{t(`consoleShell.community.groups.${group.key}.label`)}</div>
-                <img
-                  src={group.src}
-                  alt={t(`consoleShell.community.groups.${group.key}.alt`)}
-                  className="h-36 w-36 rounded-lg object-contain"
+                <CommunityQrPlaceholder
+                  label={t(`consoleShell.community.groups.${group.key}.alt`)}
+                  className="h-36 w-36"
                 />
               </div>
             ))}
