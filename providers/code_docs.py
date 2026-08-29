@@ -38,6 +38,13 @@ _SAMPLES: tuple[dict[str, Any], ...] = (
         "file": "device_auth_code_channel.py",
     },
     {
+        "id": "fx-gateway",
+        "title": "OpenAI 兼容反代（fx-gateway-proxy）",
+        "summary": "上游已经是标准 /v1/chat/completions（自建反代、网关、聚合站那一类）。聊天一行不写，只用 init_auth + headers 塞访问密码；顺带演示用一个开关控制「经反代」与「直连上游」两种形态。",
+        "hooks": ["init_auth", "headers", "payload"],
+        "file": "fx_gateway_code_channel.py",
+    },
+    {
         "id": "eaichat",
         "title": "账密登录抓取型渠道（EaiChat 真实实现）",
         "summary": "上游是网页版、要用账号密码换 ticket 再换 Cookie，SSE 格式也非标。完整生产级实现：登录态存 Redis、失效自愈、thinking / tool_calls 解析、会话发完即删、usage 估算补齐。",

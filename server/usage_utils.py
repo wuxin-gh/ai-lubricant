@@ -111,7 +111,9 @@ _CJK_RE = re.compile(
 
 # 预热后的 HF 词表落盘位置。运行时只读，不联网。
 # 仅用于迁移期：本地已有词表先导入 PG，之后本地文件不再被读取。
-HF_TOKENIZER_DIR = Path(__file__).parent / "data" / "tokenizers"
+from project_paths import data_dir as _data_dir
+
+HF_TOKENIZER_DIR = _data_dir() / "tokenizers"
 _HF_TOKENIZER_CACHE: dict[str, object] = {}
 _HF_TOKENIZER_CACHE_MAX = 8
 _hf_warned: set[str] = set()

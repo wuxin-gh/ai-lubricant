@@ -5,7 +5,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def read_source(name: str) -> str:
-    return (ROOT / name).read_text(encoding="utf-8")
+    """按名字读业务模块源码：业务模块已收进 server/，根目录仅作兜底。"""
+    for base in (ROOT / "server", ROOT):
+        path = base / name
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+    raise FileNotFoundError(name)
 
 
 def test_model_routing_replace_preserves_real_metadata_rows():

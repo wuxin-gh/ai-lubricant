@@ -12,10 +12,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "server"))
 
-spec_src = (ROOT / "ModelAPI.spec").read_text(encoding="utf-8")
+spec_src = (ROOT / "desktop" / "ModelAPI.spec").read_text(encoding="utf-8")
 head = spec_src[: spec_src.index("a = Analysis(")]
-ns: dict = {"SPECPATH": str(ROOT)}
+# spec 里 PROJECT_ROOT = Path(SPECPATH).parent，故这里传 desktop/ 目录。
+ns: dict = {"SPECPATH": str(ROOT / "desktop")}
 exec(compile(head, "spec-head", "exec"), ns)  # noqa: S102
 
 missing_datas = [entry[0] for entry in ns["datas"] if not Path(entry[0]).exists()]

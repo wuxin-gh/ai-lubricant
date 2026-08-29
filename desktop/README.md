@@ -20,7 +20,7 @@
 powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 ```
 
-脚本依次做：前端 `pnpm build` → 安装 `requirements.txt` + `requirements-desktop.txt` → `pyinstaller ModelAPI.spec`。
+脚本依次做：前端 `pnpm build` → 安装 `requirements.txt` + `requirements-desktop.txt` → `pyinstaller desktop/ModelAPI.spec`。
 
 产物：`dist\ModelAPI\ModelAPI.exe`（onedir 形态，依赖在同目录 `_internal\`）。目标机无需 Python。
 

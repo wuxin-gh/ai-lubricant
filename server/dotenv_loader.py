@@ -9,7 +9,11 @@ from typing import Mapping
 
 from dotenv import load_dotenv
 
-ENV_FILE = Path(__file__).resolve().parent / ".env"
+from project_paths import env_file
+
+# 本模块位于 server/，而 .env 在仓库根：必须走 project_paths 解析，
+# 否则 Path(__file__).parent 会指向 server/.env（不存在）。
+ENV_FILE = env_file()
 _KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:.*)?$")
 
 

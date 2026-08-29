@@ -28,7 +28,9 @@ import resource_mirror_store as store
 
 router = APIRouter(prefix="/api/v1/resources", tags=["resources"])
 
-_BASE_DIR = Path(__file__).resolve().parent
+from project_paths import repo_root as _repo_root
+
+_BASE_DIR = _repo_root()
 # 存档目录。放 static 下便于运维查看，但**不经 /static 直接暴露**——下发一律走
 # /fetch 路由校验 fetch_token，避免存档被匿名拖走。
 _MIRROR_ROOT = _BASE_DIR / "static" / "resource_mirrors"

@@ -13,7 +13,9 @@ from db import get_db_config
 
 
 async def main():
-    sql_file = Path(__file__).resolve().parent / "sql" / "init.sql"
+    from project_paths import sql_dir
+
+    sql_file = sql_dir() / "init.sql"
     sql = sql_file.read_text(encoding="utf-8")
     # Connect to default 'postgres' DB to create 'model-api' database first
     config = get_db_config()

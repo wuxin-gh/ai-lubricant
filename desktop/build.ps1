@@ -40,7 +40,7 @@ Write-Host "==> [3/4] Installing build dependencies" -ForegroundColor Cyan
 & $py -m pip install -r requirements.txt -r requirements-desktop.txt
 
 Write-Host "==> [4/4] Running PyInstaller" -ForegroundColor Cyan
-& $py -m PyInstaller ModelAPI.spec --noconfirm
+& $py -m PyInstaller desktop\ModelAPI.spec --noconfirm
 
 Write-Host ""
 Write-Host "Done: dist\ModelAPI\ModelAPI.exe" -ForegroundColor Green

@@ -9,7 +9,7 @@ def test_code_docs_load_markdown_and_real_samples():
     assert "先判断：你属于哪一种情况" in result["doc"]
 
     samples = {item["id"]: item for item in result["samples"]}
-    assert set(samples) == {"minimal", "device-auth", "eaichat"}
+    assert set(samples) == {"minimal", "device-auth", "fx-gateway", "eaichat"}
     for item in samples.values():
         assert item["title"]
         assert item["summary"]

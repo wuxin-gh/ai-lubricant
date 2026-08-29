@@ -372,6 +372,45 @@ def test_device_auth_sample_file_declares_full_auth_surface():
     assert cls.SCHEDULED_REFRESH is True
 
 
+def test_fx_gateway_sample_file_falls_back_to_config_driven_chat():
+    """兼容反代样例：只接管认证 + 请求头，聊天链路必须回落 CustomProvider 配置驱动实现。
+
+    锁两件事：
+    1. 样例不写 stream_chat / non_stream_chat / build_url / parse_chunk —— 一旦有人往里
+       塞聊天代码，这个样例就不再是「兼容接口零聊天代码」的示范了。
+    2. headers 钩子读 p.base_url / p.api_key，不写死反代地址与密钥。
+    """
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "docs" / "providers" / "samples" / "fx_gateway_code_channel.py"
+    source = path.read_text(encoding="utf-8")
+    cls = load_code_provider_class("fx-sample", source)
+    assert cls.spec.__name__ == "FxGatewayChannel"
+    assert cls.PROVIDER_NAME == "fx-sample"
+
+    # 聊天链路不许被 spec 接管：这几个钩子在适配器上不存在，才会走 CustomProvider。
+    for hook in ("stream_chat", "non_stream_chat", "build_url", "parse_chunk", "fetch_models"):
+        assert hook not in vars(cls), f"兼容反代样例不该写 {hook}，聊天要回落配置驱动实现"
+    # 接管的只有认证 + 请求塑形。
+    assert "init_auth" in vars(cls)
+    assert "headers" in vars(cls)
+
+    # 伪装头必须硬关：FX 反代按 OpenAI 标准解析，且伪装头会覆盖免费池识别用的 User-Agent。
+    assert cls.APPLY_CLIENT_PRESET is False
+    # 渠道地址必填，不写死反代域名。
+    assert cls.REQUIRES_BASE_URL is True
+    assert "127.0.0.1:18080" not in source.split('"""', 2)[2], "反代地址只能出现在文档里，代码中不许写死"
+
+    inst = cls(username="u", password="fx-pass", base_url="http://127.0.0.1:9999")
+    # headers 钩子把账号密码塞进 Authorization，不自己拼 vck_ 密钥。
+    got = cls.spec.headers(inst, {}, {})
+    assert got["Authorization"] == "Bearer fx-pass"
+    # 默认形态（经反代）不打免费池标记 —— 反代已经代打，重复打只会覆盖出站 UA。
+    assert "User-Agent" not in got
+
+    invalidate_cache("fx-sample")
+
+
 def test_chat_end_to_end_through_loaded_class():
     """贴的 EchoChannel 经 chat() 出标准 OpenAI SSE，PROVIDER_NAME 对齐 channel id。"""
     import asyncio

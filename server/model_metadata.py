@@ -15,7 +15,10 @@ from loguru import logger
 from db import PostgresClient
 from model_catalog import current_snapshot
 
-CONFIG_PATH = Path(__file__).with_name("model_metadata.json")
+from project_paths import model_metadata_json
+
+# 全新库的一次性种子来源（DB 已有 real 行时运行时完全不读它）。文件缺失即跳过种子导入。
+CONFIG_PATH = model_metadata_json()
 _WRITE_LOCK = asyncio.Lock()
 
 FALLBACK_DEFAULT_MODEL_METADATA = {

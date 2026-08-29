@@ -60,7 +60,12 @@ from rd import JdbcClient
 import usage_utils
 from usage_utils import merge_usage, normalize_usage
 
-CONFIG_FILE = Path(__file__).parent / "config.json"
+from project_paths import deleted_backups_dir, repo_root
+
+# 主配置真相源是 DB 的 app_config['main']（经 CONFIG_STORE 读写），CONFIG_FILE
+# 只作为分支哨兵与 deleted_backups 的定位基准。走 project_paths 解析到仓库根，
+# 避免本文件迁入 server/ 后 .parent 指错、把备份写到 server/ 下。
+CONFIG_FILE = repo_root() / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
@@ -667,7 +672,7 @@ async def _log_operation(token: str, action: str, target_type: str = None, targe
 
 # 删除渠道/账号前把被删数据落成独立备份文件，防误删无法恢复。
 # 与 config.json 同级的 deleted_backups/ 目录（已随 config.json 一并 gitignore）。
-_DELETE_BACKUP_DIR = CONFIG_FILE.parent / "deleted_backups"
+_DELETE_BACKUP_DIR = deleted_backups_dir()
 
 
 def _write_delete_backup(kind: str, name: str, payload: dict) -> None:
