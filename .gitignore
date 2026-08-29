@@ -36,3 +36,5 @@ _real_shot.png
 specs/
 .claude/
 node_modules/
+archive/
+plans/
