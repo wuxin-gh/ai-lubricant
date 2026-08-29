@@ -39,3 +39,14 @@ node_modules/
 archive/
 plans/
 dist/
+
+# 本地 AI 工具 / IDE / 索引产物（可重建，不入库）
+.sisyphus/
+.playwright-mcp/
+.idea/
+.baseline_check/
+.codegraph/
+.opencode/
+.claude_ch9.md
+.claude_chapter4.md
+.claude_async_call_scan.py
