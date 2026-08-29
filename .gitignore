@@ -38,3 +38,4 @@ specs/
 node_modules/
 archive/
 plans/
+dist/
