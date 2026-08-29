@@ -34,15 +34,14 @@ def _tree(rel_path: str) -> tuple[str, str]:
 
 datas = [
     # Frontend build output — served by desktop/shell_asgi.py and main.py.
-    # Lives in the agpl/ submodule (user-frontend is the AGPL-licensed portal;
-    # see NOTICE in that repo).
-    _tree("agpl/user-frontend/dist"),
+    # user-frontend is a submodule (the AGPL-licensed portal; see NOTICE there).
+    _tree("user-frontend/dist"),
     # Backend static assets and docs surfaces mounted by main.py.
     _tree("static"),
     _tree("docs"),
     _tree("sql"),
     # Read with open() at request time by node_server/scripts.py:75.
-    _tree("agpl/node_server/templates"),
+    _tree("node_server/templates"),
     # Agent SOP markdown loaded at runtime.
     _tree("agent/sop"),
     # Vendored built-in MCP plugins.
@@ -167,7 +166,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(PROJECT_ROOT / "agpl" / "user-frontend" / "electron" / "icon.png"),
+    icon=str(PROJECT_ROOT / "user-frontend" / "electron" / "icon.png"),
 )
 
 coll = COLLECT(

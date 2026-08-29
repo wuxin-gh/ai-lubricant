@@ -58,17 +58,16 @@ _DEFAULT_NODE_IMAGE = "ai-lubricant-node:local"
 def _default_node_bin_candidates() -> list[Path]:
     """Dev-friendly search paths when no explicit bin dir is configured.
 
-    Order: the ``agpl/nodes/dist`` (the agpl/ submodule's Go clients; its
-    ``build.sh`` writes the multi-platform builds), then a sibling
-    ``../ai-lubricant-agpl/nodes/dist`` (a standalone clone of that repo),
-    then the legacy in-repo ``node-bin``.
+    Order: the ``nodes/dist`` submodule (its ``build.sh`` writes the
+    multi-platform builds), then the legacy in-repo ``node-bin``, then a
+    sibling standalone clone of the nodes repo.
     """
     # monkeycode_compat/ → model-api/
     model_api_root = Path(__file__).resolve().parent.parent
     return [
-        model_api_root / "agpl" / "nodes" / "dist",
+        model_api_root / "nodes" / "dist",
         model_api_root / "node-bin",
-        model_api_root.parent / "ai-lubricant-agpl" / "nodes" / "dist",
+        model_api_root.parent / "ai-lubricant-nodes" / "dist",
     ]
 
 

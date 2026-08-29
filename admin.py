@@ -1847,9 +1847,9 @@ async def check_auth(token: str = Header(None, alias="Authorization")):
 
 # ==================== 页面 ====================
 # 旧的静态 admin.html 已废弃并移除；用户门户(/console)与管理后台(/manager)
-# 统一由用户端前端(agpl/ submodule 内的 React SPA)提供。此处仅保留 SPA 兜底，
+# 统一由 user-frontend submodule 构建的 React SPA 提供。此处仅保留 SPA 兜底，
 # 确保历史书签 / 子路径刷新仍能进入后台。
-_ADMIN_INDEX_FILE = Path(__file__).parent / "agpl" / "user-frontend" / "dist" / "index.html"
+_ADMIN_INDEX_FILE = Path(__file__).parent / "user-frontend" / "dist" / "index.html"
 
 
 @router.get("")

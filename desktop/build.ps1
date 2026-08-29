@@ -15,21 +15,21 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 Write-Host "==> [1/4] Building frontend (pnpm build)" -ForegroundColor Cyan
-# The portal frontend lives in the agpl/ submodule (MonkeyCode frontend vendored
-# copy, AGPL-licensed; see agpl/NOTICE). It must be initialized first:
-#   git submodule update --init agpl
-if (Test-Path "agpl\user-frontend\package.json") {
+# The portal frontend lives in the user-frontend submodule (MonkeyCode frontend
+# vendored copy, AGPL-licensed; see its NOTICE). It must be initialized first:
+#   git submodule update --init user-frontend
+if (Test-Path "user-frontend\package.json") {
     if (Get-Command pnpm -ErrorAction SilentlyContinue) {
-        pnpm --dir agpl\user-frontend install --frozen-lockfile
-        pnpm --dir agpl\user-frontend build
+        pnpm --dir user-frontend install --frozen-lockfile
+        pnpm --dir user-frontend build
     } else {
-        Write-Warning "pnpm not found; skipping frontend build and reusing existing agpl\user-frontend\dist"
+        Write-Warning "pnpm not found; skipping frontend build and reusing existing user-frontend\dist"
     }
 } else {
-    Write-Warning "agpl\user-frontend not found; run: git submodule update --init agpl"
+    Write-Warning "user-frontend not found; run: git submodule update --init user-frontend"
 }
-if (-not (Test-Path "agpl\user-frontend\dist\index.html")) {
-    throw "agpl\user-frontend\dist\index.html is missing - frontend artifacts required for packaging"
+if (-not (Test-Path "user-frontend\dist\index.html")) {
+    throw "user-frontend\dist\index.html is missing - frontend artifacts required for packaging"
 }
 
 Write-Host "==> [2/4] Selecting Python interpreter" -ForegroundColor Cyan

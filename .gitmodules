@@ -1,6 +1,9 @@
-[submodule "mobile"]
-	path = mobile
-	url = http://10.31.2.56:3081/wuxin/ai-lubricant-mobile.git
-[submodule "agpl"]
-	path = agpl
-	url = http://10.31.2.56:3081/wuxin/ai-lubricant-agpl.git
+[submodule "node_server"]
+	path = node_server
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-node-server.git
+[submodule "nodes"]
+	path = nodes
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-nodes.git
+[submodule "user-frontend"]
+	path = user-frontend
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-user-frontend.git

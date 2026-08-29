@@ -37,7 +37,7 @@ print(f"unresolvable       : {len(bad)}")
 for name in bad:
     print(f"  - {name}")
 
-icon = ROOT / "agpl" / "user-frontend" / "electron" / "icon.png"
+icon = ROOT / "user-frontend" / "electron" / "icon.png"
 print(f"icon exists        : {icon.exists()}")
 
 sys.exit(1 if (missing_datas or bad) else 0)
