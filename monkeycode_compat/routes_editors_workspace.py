@@ -106,17 +106,33 @@ async def _ensure_editor_workspace(editor: dict) -> str:
     return str(result.get("sessionId") or result.get("session_id") or session_id)
 
 
-_PROMPT_START = '<!-- model-api:project-prompt:start -->'
-_PROMPT_END = '<!-- model-api:project-prompt:end -->'
+_PROMPT_START = '<!-- ai-lubricant:project-prompt:start -->'
+_PROMPT_END = '<!-- ai-lubricant:project-prompt:end -->'
+_LEGACY_PROMPT_START = '<!-- model-api:project-prompt:start -->'
+_LEGACY_PROMPT_END = '<!-- model-api:project-prompt:end -->'
+
+
+def _managed_prompt_markers(existing: str) -> tuple[str, str, int] | None:
+    """Return the marker pair and start offset for either marker generation."""
+    for start_marker, end_marker in (
+        (_PROMPT_START, _PROMPT_END),
+        (_LEGACY_PROMPT_START, _LEGACY_PROMPT_END),
+    ):
+        start = existing.find(start_marker)
+        if start < 0:
+            continue
+        if existing.find(end_marker, start + len(start_marker)) >= 0:
+            return start_marker, end_marker, start
+    return None
 
 
 def merge_managed_prompt(existing: str, prompt_content: str) -> str:
-    """Replace only our managed block and preserve user-authored instructions."""
+    """Replace only our managed block (either generation) and preserve user text."""
     block = f"{_PROMPT_START}\n{prompt_content.rstrip()}\n{_PROMPT_END}"
-    start = existing.find(_PROMPT_START)
-    end = existing.find(_PROMPT_END, start + len(_PROMPT_START)) if start >= 0 else -1
-    if start >= 0 and end >= 0:
-        end += len(_PROMPT_END)
+    markers = _managed_prompt_markers(existing)
+    if markers:
+        old_start, old_end, start = markers
+        end = existing.find(old_end, start + len(old_start)) + len(old_end)
         return existing[:start] + block + existing[end:]
     prefix = existing.rstrip()
     return f"{prefix}\n\n{block}\n" if prefix else block + "\n"
@@ -170,11 +186,11 @@ async def remove_editor_prompt_file(editor: dict) -> str:
     node_session_id = await _ensure_editor_workspace(editor)
     filename = "CLAUDE.md" if editor.get("provider") == "claude" else "AGENTS.md"
     existing = await _read_workspace_text(node_session_id, filename)
-    start = existing.find(_PROMPT_START)
-    end = existing.find(_PROMPT_END, start + len(_PROMPT_START)) if start >= 0 else -1
-    if start < 0 or end < 0:
+    markers = _managed_prompt_markers(existing)
+    if markers is None:
         return filename
-    end += len(_PROMPT_END)
+    old_start, old_end, start = markers
+    end = existing.find(old_end, start + len(old_start)) + len(old_end)
     next_content = (existing[:start] + existing[end:]).strip()
     response = await request_session_tunnel(
         session_id=node_session_id,

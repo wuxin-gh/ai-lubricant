@@ -18,7 +18,7 @@ class BuiltinServiceSpec:
     description: str = ""
     category: str = "custom"
     version: str = "1.0.0"
-    author: str = "model-api"
+    author: str = "ai-lubricant"
     docs_url: str = ""
 
 

@@ -21,10 +21,10 @@ def check(name, condition):
 
 existing = "# 项目规范\n\n用户手写内容。\n"
 merged = mw.merge_managed_prompt(existing, "## 团队规范")
-check("adds managed section", "model-api:project-prompt:start" in merged)
+check("adds managed section", "ai-lubricant:project-prompt:start" in merged)
 print(merged)
 merged2 = mw.merge_managed_prompt(merged, "## 新提示")
-check("replaces managed no duplicate", merged.count("model-api:project-prompt:start") == 1 and merged2.count("model-api:project-prompt:start") == 1)
+check("replaces managed no duplicate", merged.count("ai-lubricant:project-prompt:start") == 1 and merged2.count("ai-lubricant:project-prompt:start") == 1)
 check("preserves user content", "用户手写内容" in merged2)
 check("new content included", "## 新提示" in merged2)
 

@@ -46,7 +46,7 @@ def test_loads_adapter_and_overrides_provider_name():
     # loader 强制 PROVIDER_NAME = 渠道 id，redis_prefix / 日志对齐
     assert cls.PROVIDER_NAME == "my-channel"
     inst = cls(username="u", password="p")
-    assert inst.redis_prefix == "model-api:my-channel:u"
+    assert inst.redis_prefix == "ai-lubricant:my-channel:u"
 
 
 def test_spec_class_does_not_need_provider_name():
@@ -62,7 +62,7 @@ class EchoChannel:
     cls = load_code_provider_class("channel-id", src)
     assert cls.PROVIDER_NAME == "channel-id"
     inst = cls(username="u", password="p")
-    assert inst.redis_prefix == "model-api:channel-id:u"
+    assert inst.redis_prefix == "ai-lubricant:channel-id:u"
 
 
 def test_cache_returns_same_class_for_unchanged_source():
@@ -211,7 +211,7 @@ def test_catalog_sample_code_loads_and_runs():
     # 样例没写 PROVIDER_NAME，loader 仍覆盖为渠道 id
     assert cls.PROVIDER_NAME == "catalog-sample"
     inst = cls(username="u", password="p")
-    assert inst.redis_prefix == "model-api:catalog-sample:u"
+    assert inst.redis_prefix == "ai-lubricant:catalog-sample:u"
 
 
 def test_eaichat_sample_file_loads():
@@ -224,7 +224,7 @@ def test_eaichat_sample_file_loads():
     # 样例不写 PROVIDER_NAME，loader 覆盖为渠道 id
     assert cls.PROVIDER_NAME == "eaichat-sample"
     inst = cls(username="u", password="p")
-    assert inst.redis_prefix == "model-api:eaichat-sample:u"
+    assert inst.redis_prefix == "ai-lubricant:eaichat-sample:u"
 
 
 def test_prompt_injection_helpers_reachable_and_roundtrip():

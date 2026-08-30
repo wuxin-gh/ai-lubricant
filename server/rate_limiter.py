@@ -3017,7 +3017,7 @@ class ModelClientPool:
                 "id": model_id,
                 "object": "model",
                 "created": int(time.time()),
-                "owned_by": "model-api",
+                "owned_by": "ai-lubricant",
             }
             cls._apply_metadata_from_indices(item, by_id, groups_by_id, default)
             model_list.append(item)
@@ -3197,7 +3197,7 @@ class ModelClientPool:
             options.append({
                 "id": model_id,
                 "object": "model",
-                "owned_by": "model-api",
+                "owned_by": "ai-lubricant",
             })
 
         groups = enabled_groups if enabled_groups is not None else await config.Config.get_enabled_model_groups()

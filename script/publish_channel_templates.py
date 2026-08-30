@@ -37,7 +37,7 @@ from monkeycode_compat.marketplace.validator import (
 )
 
 MODULE = "channels"
-SCHEMA = "model-api.channel-template/v1"
+SCHEMA = "ai-lubricant.channel-template/v1"
 _SAFE_RE = re.compile(r"[^a-z0-9._-]+")
 _BUILTIN_BASE_URLS = {"xiaomi": "https://aistudio.xiaomimimo.com"}
 
@@ -145,8 +145,8 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
         "kind": "channel_template",
         "name": _slug(name),
         "display_name": display_name,
-        "summary": f"由当前 model-api 渠道“{display_name}”导出的可移植配置模板",
-        "publisher": "local-model-api",
+        "summary": f"由当前 ai-lubricant 渠道“{display_name}”导出的可移植配置模板",
+        "publisher": "local-ai-lubricant",
         "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
         "tags": tags,
         "version": "1.0.0",

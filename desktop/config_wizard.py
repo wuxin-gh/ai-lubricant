@@ -33,22 +33,22 @@ saved_ok: bool = False
 class PgConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 5432
-    user: str = "model_api"
-    password: str = "model_api"
-    database: str = "model-api"
+    user: str = "ai_lubricant"
+    password: str = "ai_lubricant"
+    database: str = "ai-lubricant"
 
 
 class RedisConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 6379
     db: int = 0
-    prefix_key: str = "model_api"
+    prefix_key: str = "ai_lubricant"
 
 
 class ClickHouseConfig(BaseModel):
     enabled: bool = False
     addr: str = ""
-    database: str = "model_api_logs"
+    database: str = "ai_lubricant_logs"
     username: str = ""
     password: str = ""
 
@@ -225,9 +225,9 @@ async def env_is_ready() -> bool:
     pg = await _probe_pg(PgConfig(
         host=_get("POSTGRES_HOST", "127.0.0.1"),
         port=int(_get("POSTGRES_PORT", "5432")),
-        user=_get("POSTGRES_USER", "model_api"),
+        user=_get("POSTGRES_USER", "ai_lubricant"),
         password=_get("POSTGRES_PASSWORD", ""),
-        database=_get("POSTGRES_DATABASE", _get("POSTGRES_DB", "model-api")),
+        database=_get("POSTGRES_DATABASE", _get("POSTGRES_DB", "ai-lubricant")),
     ))
     if not pg["ok"]:
         return False
@@ -235,7 +235,7 @@ async def env_is_ready() -> bool:
         host=_get("REDIS_HOST", "127.0.0.1"),
         port=int(_get("REDIS_PORT", "6379")),
         db=int(_get("REDIS_DB", "0")),
-        prefix_key=_get("REDIS_PREFIX_KEY", "model_api"),
+        prefix_key=_get("REDIS_PREFIX_KEY", "ai_lubricant"),
     ))
     return bool(redis["ok"])
 
@@ -307,9 +307,9 @@ _WIZARD_BODY = r"""
   <div class="grid">
     <div><label>主机 Host</label><input id="pg_host" type="text" value="127.0.0.1"></div>
     <div><label>端口 Port</label><input id="pg_port" type="number" value="5432"></div>
-    <div><label>用户 User</label><input id="pg_user" type="text" value="model_api"></div>
-    <div><label>密码 Password</label><input id="pg_password" type="password" value="model_api"></div>
-    <div><label>数据库 Database</label><input id="pg_database" type="text" value="model-api"></div>
+    <div><label>用户 User</label><input id="pg_user" type="text" value="ai_lubricant"></div>
+    <div><label>密码 Password</label><input id="pg_password" type="password" value="ai_lubricant"></div>
+    <div><label>数据库 Database</label><input id="pg_database" type="text" value="ai-lubricant"></div>
   </div>
   <div class="row">
     <button onclick="testPg()">测试连接</button>
@@ -324,7 +324,7 @@ _WIZARD_BODY = r"""
     <div><label>主机 Host</label><input id="rd_host" type="text" value="127.0.0.1"></div>
     <div><label>端口 Port</label><input id="rd_port" type="number" value="6379"></div>
     <div><label>DB 序号</label><input id="rd_db" type="number" value="0"></div>
-    <div><label>Key 前缀</label><input id="rd_prefix" type="text" value="model_api"></div>
+    <div><label>Key 前缀</label><input id="rd_prefix" type="text" value="ai_lubricant"></div>
   </div>
   <div class="row">
     <button onclick="testRedis()">测试连接</button>
@@ -349,7 +349,7 @@ _WIZARD_BODY = r"""
   </div>
   <div id="ch_fields" class="grid" style="display:none; margin-top:12px">
     <div><label>地址 addr (host:port)</label><input id="ch_addr" type="text" value="127.0.0.1:8123"></div>
-    <div><label>数据库</label><input id="ch_database" type="text" value="model_api_logs"></div>
+    <div><label>数据库</label><input id="ch_database" type="text" value="ai_lubricant_logs"></div>
     <div><label>用户</label><input id="ch_username" type="text" value="default"></div>
     <div><label>密码</label><input id="ch_password" type="password" value=""></div>
   </div>

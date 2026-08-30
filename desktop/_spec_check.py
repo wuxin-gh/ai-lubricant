@@ -1,4 +1,4 @@
-"""Validate ModelAPI.spec: datas paths exist and hiddenimports resolve.
+"""Validate AiLubricant.spec: datas paths exist and hiddenimports resolve.
 
 Dev-only helper, not shipped in the bundle. Run from the repo root:
 
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
-spec_src = (ROOT / "desktop" / "ModelAPI.spec").read_text(encoding="utf-8")
+spec_src = (ROOT / "desktop" / "AiLubricant.spec").read_text(encoding="utf-8")
 head = spec_src[: spec_src.index("a = Analysis(")]
 # spec 里 PROJECT_ROOT = Path(SPECPATH).parent，故这里传 desktop/ 目录。
 ns: dict = {"SPECPATH": str(ROOT / "desktop")}

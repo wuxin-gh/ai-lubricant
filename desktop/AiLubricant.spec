@@ -1,9 +1,9 @@
 # PyInstaller spec for the Model API desktop build (Windows, onedir).
 #
 # Build:
-#     pyinstaller desktop/ModelAPI.spec --noconfirm
+#     pyinstaller desktop/AiLubricant.spec --noconfirm
 #
-# Produces dist/ModelAPI/ModelAPI.exe plus _internal/ holding the Python
+# Produces dist/AiLubricant/AiLubricant.exe plus _internal/ holding the Python
 # runtime, all dependencies, the source tree and the bundled data files. The
 # target machine needs no Python — but it DOES need external PostgreSQL and
 # Redis (>= 6.0); the first-run wizard collects those connection details.
@@ -153,12 +153,12 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="ModelAPI",
+    name="AiLubricant",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,  # windowed app; child logs go to %LOCALAPPDATA%\ModelAPI\logs
+    console=False,  # windowed app; child logs go to %LOCALAPPDATA%\AiLubricant\logs
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -174,5 +174,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="ModelAPI",
+    name="AiLubricant",
 )

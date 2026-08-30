@@ -65,7 +65,7 @@
 </ul>
 
 <h2 id="split">Go 客户端已迁入 nodes/</h2>
-<p>agent-compose 客户端 Go 代码已迁入 <code>model-api/nodes</code>，独立 <code>go.mod</code>；execution/management 拆成两个二进制（不再有 <code>--role</code>），common 共享 connect 层。进程内 NodeService 服务端已用 Python 重写进 <code>monkeycode_compat/nodeserver</code>（h2c 需 Hypercorn），由 <code>node_server_enabled</code> 开关控制。</p>
+<p>agent-compose 客户端 Go 代码已迁入 <code>ai-lubricant/nodes</code>，独立 <code>go.mod</code>；execution/management 拆成两个二进制（不再有 <code>--role</code>），common 共享 connect 层。进程内 NodeService 服务端已用 Python 重写进 <code>monkeycode_compat/nodeserver</code>（h2c 需 Hypercorn），由 <code>node_server_enabled</code> 开关控制。</p>
 
 <figure class="shot" data-shot="manager-nodes.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/nodes</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-nodes.png" alt="Ai Lubricant 节点列表与拓扑" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点角色、分组、在线与审批状态<br><code>manager-nodes.png</code></div></div><figcaption><b>节点治理：</b>execution、management 与 passive_management 角色分工清晰，连接和容量可见。</figcaption></figure>
 

@@ -25,7 +25,7 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>环境变量清单</h1><p class="desc">model-api 启动依赖配置项的唯一总表。数据服务（<code>python main.py</code>）读取 <code>bootstrap_config.py</code>，节点控制服务（<code>python -m node_server</code>）独立解析 <code>node_server/config.py</code>，不 import bootstrap_config。本页把散落在 <a href="deploy.html">部署文档</a>各小节的字段集中成一份，便于一次性核对。</p></header>
+<header class="hero"><h1>环境变量清单</h1><p class="desc">ai-lubricant 启动依赖配置项的唯一总表。数据服务（<code>python main.py</code>）读取 <code>bootstrap_config.py</code>，节点控制服务（<code>python -m node_server</code>）独立解析 <code>node_server/config.py</code>，不 import bootstrap_config。本页把散落在 <a href="deploy.html">部署文档</a>各小节的字段集中成一份，便于一次性核对。</p></header>
 
 <div class="toc"><strong>本页目录</strong><a href="#priority">解析优先级</a><a href="#server">server</a><a href="#postgres">postgres</a><a href="#redis">redis</a><a href="#outbound">outbound</a><a href="#monkeycode">monkeycode</a><a href="#clickhouse">clickhouse</a><a href="#marketplace">marketplace</a><a href="#process">进程级环境变量</a></div>
 
@@ -114,7 +114,7 @@
 <tr><td><code>request_payload_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_ENABLED</code></td><td>数据</td><td>false</td><td>启用 ClickHouse 数据源、payload 双写和对话存储。</td></tr>
 <tr><td><code>request_payload_capture_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED</code></td><td>数据</td><td>false</td><td>是否捕获请求正文，开启前必须完成隐私评估。</td></tr>
 <tr><td><code>addr</code></td><td><code>CLICKHOUSE_ADDR</code></td><td>数据</td><td>空</td><td>ClickHouse 地址 <code>host:port</code>。</td></tr>
-<tr><td><code>database</code></td><td><code>CLICKHOUSE_DATABASE</code></td><td>数据</td><td>model_api_logs</td><td>ClickHouse 库名。</td></tr>
+<tr><td><code>database</code></td><td><code>CLICKHOUSE_DATABASE</code></td><td>数据</td><td>ai_lubricant_logs</td><td>ClickHouse 库名。</td></tr>
 <tr><td><code>username</code></td><td><code>CLICKHOUSE_USERNAME</code></td><td>数据</td><td>空</td><td>ClickHouse 用户。</td></tr>
 <tr><td><code>password</code></td><td><code>CLICKHOUSE_PASSWORD</code></td><td>数据</td><td>空</td><td>ClickHouse 密码。</td></tr>
 <tr><td><code>request_payload_ttl_days</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS</code></td><td>数据</td><td>30 天</td><td>payload 保留天数。</td></tr>

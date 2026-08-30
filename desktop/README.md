@@ -20,16 +20,16 @@
 powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 ```
 
-脚本依次做：前端 `pnpm build` → 安装 `requirements.txt` + `requirements-desktop.txt` → `pyinstaller desktop/ModelAPI.spec`。
+脚本依次做：前端 `pnpm build` → 安装 `requirements.txt` + `requirements-desktop.txt` → `pyinstaller desktop/AiLubricant.spec`。
 
-产物：`dist\ModelAPI\ModelAPI.exe`（onedir 形态，依赖在同目录 `_internal\`）。目标机无需 Python。
+产物：`dist\AiLubricant\AiLubricant.exe`（onedir 形态，依赖在同目录 `_internal\`）。目标机无需 Python。
 
 ## 运行时布局
 
-安装目录保持只读；所有可写数据在 `%LOCALAPPDATA%\ModelAPI\`：
+安装目录保持只读；所有可写数据在 `%LOCALAPPDATA%\AiLubricant\`：
 
 ```
-%LOCALAPPDATA%\ModelAPI\
+%LOCALAPPDATA%\AiLubricant\
   .env               ← 向导写入的连接信息 + 自动生成的密钥
   logs\              ← main.log / node_server.log / tunnel_server.log
   node-bin\          ← 节点二进制缓存
@@ -69,10 +69,10 @@ Docker 部署仍直接跑 `main:app`，行为零变化。
 
 ```bash
 # 复用仓库根的 .env，而不是 %LOCALAPPDATA% 里的那份
-DESKTOP_ENV_FILE=d:/code/model-api/.env python -m desktop.main_window
+DESKTOP_ENV_FILE=d:/code/ai-lubricant/.env python -m desktop.main_window
 
 # 只起服务、不开窗口（HTTP 层调试）
-DESKTOP_ENV_FILE=d:/code/model-api/.env DESKTOP_MAIN_PORT=8011 python -m desktop.serve
+DESKTOP_ENV_FILE=d:/code/ai-lubricant/.env DESKTOP_MAIN_PORT=8011 python -m desktop.serve
 ```
 
 ## 已知限制

@@ -226,7 +226,7 @@ def _download_remote(url: str) -> tuple[bytes, str]:
     opener = urllib.request.build_opener(_NoRedirect)
     for _ in range(_MAX_REDIRECTS + 1):
         _validate_download_url(current)
-        request = urllib.request.Request(current, headers={"User-Agent": "model-api-resource-import/1.0"})
+        request = urllib.request.Request(current, headers={"User-Agent": "ai-lubricant-resource-import/1.0"})
         try:
             response = opener.open(request, timeout=15)
         except urllib.error.HTTPError as exc:

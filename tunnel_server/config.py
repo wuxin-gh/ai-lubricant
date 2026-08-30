@@ -49,7 +49,7 @@ def _database_url() -> str:
     password = quote(_value("POSTGRES_PASSWORD"), safe="")
     host = _value("POSTGRES_HOST", "127.0.0.1")
     port = _integer("POSTGRES_PORT", 5432)
-    database = _value("POSTGRES_DATABASE", "model-api")
+    database = _value("POSTGRES_DATABASE", "ai-lubricant")
     return f"asyncpg://{user}:{password}@{host}:{port}/{database}"
 
 

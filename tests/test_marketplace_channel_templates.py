@@ -6,7 +6,7 @@ from monkeycode_compat.marketplace.validator import validate_manifest
 
 def _channel_manifest() -> dict:
     return {
-        "schema": "model-api.channel-template/v1",
+        "schema": "ai-lubricant.channel-template/v1",
         "id": "openai-compatible",
         "name": "openai-compatible",
         "display_name": "OpenAI 兼容",
@@ -38,6 +38,13 @@ def test_node_versions_is_default_marketplace_module():
 
 def test_channel_template_manifest_is_accepted():
     assert validate_manifest("channels", _channel_manifest()) == []
+
+
+def test_channel_template_manifest_accepts_legacy_schema():
+    """2026-08 品牌改名前发布的市场文件仍写 model-api.*，校验必须双认。"""
+    manifest = _channel_manifest()
+    manifest["schema"] = "model-api.channel-template/v1"
+    assert validate_manifest("channels", manifest) == []
 
 
 def test_mcp_manifest_still_validates_after_marketplace_extensions():
@@ -305,7 +312,7 @@ def test_export_current_channel_never_packages_accounts_or_url_credentials():
 
 def _node_version_manifest() -> dict:
     return {
-        "schema": "model-api.node-version/v1",
+        "schema": "ai-lubricant.node-version/v1",
         "id": "node-suite-1.2.3",
         "kind": "node_program_version",
         "name": "node-suite",
@@ -392,7 +399,7 @@ def test_node_release_version_json_is_accepted_and_rejects_secrets():
     from monkeycode_compat.marketplace.validator import validate_node_release
 
     manifest = {
-        "schema": "model-api.node-release/v1",
+        "schema": "ai-lubricant.node-release/v1",
         "version": "1.2.3",
         "version_notes": "统一节点发行版本",
         "release_tag": "node-suite-1.2.3",
@@ -402,6 +409,19 @@ def test_node_release_version_json_is_accepted_and_rejects_secrets():
 
     manifest["token"] = "secret"
     assert any("禁止携带" in error for error in validate_node_release(manifest))
+
+
+def test_node_release_accepts_legacy_schema():
+    from monkeycode_compat.marketplace.validator import validate_node_release
+
+    manifest = {
+        "schema": "model-api.node-release/v1",
+        "version": "1.2.3",
+        "version_notes": "统一节点发行版本",
+        "release_tag": "node-suite-1.2.3",
+        "assets": _node_version_manifest()["assets"],
+    }
+    assert validate_node_release(manifest) == []
 
 
 def test_node_version_accepts_date_suffix_format_and_rejects_garbage():
@@ -426,7 +446,7 @@ def test_node_release_accepts_date_suffix_version():
     from monkeycode_compat.marketplace.validator import validate_node_release
 
     manifest = {
-        "schema": "model-api.node-release/v1",
+        "schema": "ai-lubricant.node-release/v1",
         "version": "20260813-1430",
         "version_notes": "节点发行版 20260813-1430",
         "release_tag": "node-suite-20260813-1430",
@@ -496,7 +516,7 @@ def test_node_release_accepts_per_asset_version_and_rejects_garbage():
     from monkeycode_compat.marketplace.validator import validate_node_release
 
     manifest = {
-        "schema": "model-api.node-release/v1",
+        "schema": "ai-lubricant.node-release/v1",
         "version": "20260813-1430",
         "version_notes": "合并多版本",
         "release_tag": "node-suite-20260813-1430",

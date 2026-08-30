@@ -4025,7 +4025,7 @@ def _account_auth_callback_html(ok: bool, message: str, provider_name: str, user
     const payload = {payload_json};
     document.getElementById('message').textContent = payload.message || '';
     if (window.opener) {{
-      window.opener.postMessage({{ type: 'model-api-account-auth', ...payload }}, '*');
+      window.opener.postMessage({{ type: 'ai-lubricant-account-auth', ...payload }}, '*');
     }}
     if (payload.ok) {{ setTimeout(() => window.close(), 900); }}
   </script>

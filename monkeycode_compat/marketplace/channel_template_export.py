@@ -8,7 +8,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from channel import normalize_model_id_rewrite_rules
 
-SCHEMA = "model-api.channel-template/v1"
+SCHEMA = "ai-lubricant.channel-template/v1"
 _SAFE_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -153,8 +153,8 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
     return {
         "schema": SCHEMA, "id": item_id, "kind": "channel_template", "name": _slug(name),
         "display_name": display_name,
-        "summary": f"由当前 model-api 渠道“{display_name}”导出的可移植配置模板",
-        "publisher": "local-model-api", "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
+        "summary": f"由当前 ai-lubricant 渠道“{display_name}”导出的可移植配置模板",
+        "publisher": "local-ai-lubricant", "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
         "tags": _string_list(cfg.get("tags")),
         "icon": manifest_icon,
         "version": "1.0.0", "status": "published",

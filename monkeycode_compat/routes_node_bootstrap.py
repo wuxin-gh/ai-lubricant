@@ -55,7 +55,7 @@ _DOCKER_FILES = {"Dockerfile", "entrypoint.sh"}
 def _public_base_url(request: Request) -> str:
     """The origin the node machine should hit to download the binary.
 
-    The install script downloads the agent binary from *model-api* (this
+    The install script downloads the agent binary from *ai-lubricant* (this
     service), not the agent-compose daemon, so we derive the base from the
     incoming request — whatever host/scheme the operator used to fetch the
     script is reachable from that machine for the binary too.

@@ -226,7 +226,7 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
             resp = await get_proxy_manager().request(
                 url=_raw_url(),
                 method="GET",
-                headers={"User-Agent": "model-api-node-release"},
+                headers={"User-Agent": "ai-lubricant-node-release"},
                 timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
                 proxy_config_id=mp_config.settings.proxy_id or None,
             )

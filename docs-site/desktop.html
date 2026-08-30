@@ -36,7 +36,7 @@
 <table>
 <thead><tr><th>　</th><th>Docker 部署</th><th>Windows 桌面版</th></tr></thead>
 <tbody>
-<tr><td>启动方式</td><td><code>docker compose up -d</code></td><td>双击 <code>ModelAPI.exe</code></td></tr>
+<tr><td>启动方式</td><td><code>docker compose up -d</code></td><td>双击 <code>AiLubricant.exe</code></td></tr>
 <tr><td>访问方式</td><td>浏览器打开 <code>:3006</code></td><td>程序自带原生窗口，自动打开管理端</td></tr>
 <tr><td>Python 环境</td><td>容器内</td><td><strong>已内置</strong>，目标机无需安装</td></tr>
 <tr><td>前端静态资源</td><td>nginx 或容器内</td><td><strong>程序内置</strong>，无需 nginx</td></tr>
@@ -50,7 +50,7 @@
 <p>桌面版启动前必须有可连接的 PostgreSQL 和 Redis。二者都<strong>不是可选项</strong>：PostgreSQL 存放渠道、账号、API Key、模型路由和平台配置，Redis 存放限流计数、并发租约、冻结状态与会话。</p>
 
 <h3 id="prereq-pg">PostgreSQL</h3>
-<p>用官方 Windows 安装包即可（<a href="https://www.postgresql.org/download/windows/">postgresql.org</a>），版本 14 以上。安装时记住端口、用户名和密码，并创建一个空库（例如 <code>model-api</code>）。</p>
+<p>用官方 Windows 安装包即可（<a href="https://www.postgresql.org/download/windows/">postgresql.org</a>），版本 14 以上。安装时记住端口、用户名和密码，并创建一个空库（例如 <code>ai-lubricant</code>）。</p>
 
 <h3 id="prereq-redis">Redis（注意版本下限）</h3>
 <div class="warn"><strong>Redis 必须 6.0 或更高</strong>平台使用的 Redis 客户端在建立连接时强制发送 <code>HELLO 3</code> 握手，而 <code>HELLO</code> 命令是 Redis 6.0 才引入的，<strong>没有向下兼容路径</strong>。早年的 Windows 移植版停留在 3.x，无法使用。</div>
@@ -65,11 +65,11 @@
 <p>不配置时主链路完全正常，只有两项功能不可用：请求日志详情里的<strong>完整请求/响应原文</strong>，以及 <strong>Agent 与网页聊天的对话历史</strong>。渠道管理、API Key、用量计费、请求日志列表都不依赖它。</p>
 
 <h2 id="install">3. 安装与首次启动</h2>
-<p>桌面版是 <strong>onedir 形态</strong>：一个目录，里面是 <code>ModelAPI.exe</code> 和 <code>_internal\</code> 依赖目录。整个目录一起复制才能运行，单独拷 exe 不行。</p>
-<pre><code>ModelAPI\
-  ModelAPI.exe          &lt;- 双击这个
+<p>桌面版是 <strong>onedir 形态</strong>：一个目录，里面是 <code>AiLubricant.exe</code> 和 <code>_internal\</code> 依赖目录。整个目录一起复制才能运行，单独拷 exe 不行。</p>
+<pre><code>AiLubricant\
+  AiLubricant.exe          &lt;- 双击这个
   _internal\            &lt;- Python 运行时、依赖、前端产物、服务端源码</code></pre>
-<p>把目录放到任意位置（例如 <code>C:\Program Files\ModelAPI\</code> 或 <code>D:\ModelAPI\</code>），双击 <code>ModelAPI.exe</code>。</p>
+<p>把目录放到任意位置（例如 <code>C:\Program Files\AiLubricant\</code> 或 <code>D:\AiLubricant\</code>），双击 <code>AiLubricant.exe</code>。</p>
 <div class="info"><strong>首次启动会慢几秒</strong>程序要初始化数据库表结构（约 50 张表，全部幂等），并按顺序拉起三个服务进程。窗口出现前请耐心等待，不要重复双击。</div>
 
 <h2 id="wizard">4. 配置向导</h2>
@@ -80,17 +80,17 @@
   <li><strong>ClickHouse</strong>——留空即关闭。填了会测试连通性。</li>
 </ul>
 <p>两项必需测试都通过后，「保存并启动」按钮才可用。保存会写入用户配置文件（见下一节），随后自动拉起服务并跳转到管理界面。以后启动如果连接仍然有效，就直接进管理界面，不再显示向导。</p>
-<div class="info"><strong>之后想改配置</strong>删除或编辑 <code>%LOCALAPPDATA%\ModelAPI\.env</code>，下次启动会重新走向导。也可以直接改这个文件里的连接字段。</div>
+<div class="info"><strong>之后想改配置</strong>删除或编辑 <code>%LOCALAPPDATA%\AiLubricant\.env</code>，下次启动会重新走向导。也可以直接改这个文件里的连接字段。</div>
 
 <h2 id="paths">5. 文件与数据位置</h2>
 <p>程序<strong>不往安装目录写任何东西</strong>——安装到 <code>Program Files</code> 时不会遇到权限问题。所有运行期数据都在用户目录下：</p>
 <table>
 <thead><tr><th>路径</th><th>内容</th></tr></thead>
 <tbody>
-<tr><td><code>%LOCALAPPDATA%\ModelAPI\.env</code></td><td>数据库连接、自动生成的节点密钥与控制令牌</td></tr>
-<tr><td><code>%LOCALAPPDATA%\ModelAPI\logs\</code></td><td>三个服务进程各自的日志：<code>main.log</code>、<code>node_server.log</code>、<code>tunnel_server.log</code></td></tr>
-<tr><td><code>%LOCALAPPDATA%\ModelAPI\mc-tunnel-bins\</code></td><td>穿透客户端二进制缓存（frpc / cloudflared / npc，首次使用时联网下载）</td></tr>
-<tr><td><code>%LOCALAPPDATA%\ModelAPI\node-bin\</code></td><td>节点二进制缓存</td></tr>
+<tr><td><code>%LOCALAPPDATA%\AiLubricant\.env</code></td><td>数据库连接、自动生成的节点密钥与控制令牌</td></tr>
+<tr><td><code>%LOCALAPPDATA%\AiLubricant\logs\</code></td><td>三个服务进程各自的日志：<code>main.log</code>、<code>node_server.log</code>、<code>tunnel_server.log</code></td></tr>
+<tr><td><code>%LOCALAPPDATA%\AiLubricant\mc-tunnel-bins\</code></td><td>穿透客户端二进制缓存（frpc / cloudflared / npc，首次使用时联网下载）</td></tr>
+<tr><td><code>%LOCALAPPDATA%\AiLubricant\node-bin\</code></td><td>节点二进制缓存</td></tr>
 </tbody>
 </table>
 <div class="danger"><strong>.env 含凭据</strong>这个文件保存数据库密码、节点凭据主密钥和内部控制令牌。备份或反馈问题时不要整份外发；重装保留它可以避免重新配置，但主密钥丢失会导致已封存的节点凭据无法解密。</div>
@@ -117,11 +117,11 @@
 <h2 id="build">8. 自行构建</h2>
 <p>在装好开发环境的机器上（Python 3.12 + pnpm）：</p>
 <pre><code>powershell -ExecutionPolicy Bypass -File desktop\build.ps1</code></pre>
-<p>脚本依次做四件事：构建前端产物、选择 Python 解释器、安装打包依赖、执行 PyInstaller。产物在 <code>dist\ModelAPI\</code>。</p>
-<div class="info"><strong>打包配置里有两处必须留意</strong>其一，服务端用字符串路径动态注册数据模型，静态分析发现不了，全部在 <code>ModelAPI.spec</code> 的 <code>hiddenimports</code> 里显式声明；其二，protobuf 运行时会校验版本与生成代码是否匹配，<strong>不匹配直接硬失败</strong>，因此 <code>requirements-desktop.txt</code> 精确锁定了 protobuf 版本，不要放宽成范围。</div>
+<p>脚本依次做四件事：构建前端产物、选择 Python 解释器、安装打包依赖、执行 PyInstaller。产物在 <code>dist\AiLubricant\</code>。</p>
+<div class="info"><strong>打包配置里有两处必须留意</strong>其一，服务端用字符串路径动态注册数据模型，静态分析发现不了，全部在 <code>AiLubricant.spec</code> 的 <code>hiddenimports</code> 里显式声明；其二，protobuf 运行时会校验版本与生成代码是否匹配，<strong>不匹配直接硬失败</strong>，因此 <code>requirements-desktop.txt</code> 精确锁定了 protobuf 版本，不要放宽成范围。</div>
 
 <h2 id="troubleshoot">9. 故障排查</h2>
-<p>第一件事永远是看日志：<code>%LOCALAPPDATA%\ModelAPI\logs\</code> 下三个文件分别对应三个服务。</p>
+<p>第一件事永远是看日志：<code>%LOCALAPPDATA%\AiLubricant\logs\</code> 下三个文件分别对应三个服务。</p>
 <table>
 <thead><tr><th>现象</th><th>原因与处理</th></tr></thead>
 <tbody>

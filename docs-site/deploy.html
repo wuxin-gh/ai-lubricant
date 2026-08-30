@@ -39,19 +39,19 @@
 
 <h3 id="compose-overview">先理解这套部署</h3>
 <p>这套平台需要两个数据组件：<strong>PostgreSQL</strong>保存渠道、模型、账号和平台配置，<strong>Redis</strong>保存请求运行状态、限流和节点运行态。Compose 会自动创建并启动它们，不需要你先单独安装数据库。</p>
-<p>平台本身由两个服务组成：<strong>model-api</strong>负责对外 API 和 Web 管理端，<strong>node-server</strong>负责节点连接。普通用户只需要访问 model-api；node-server 只应开放给节点和 model-api 访问。</p>
+<p>平台本身由两个服务组成：<strong>ai-lubricant</strong>负责对外 API 和 Web 管理端，<strong>node-server</strong>负责节点连接。普通用户只需要访问 ai-lubricant；node-server 只应开放给节点和 ai-lubricant 访问。</p>
 
 <h3 id="compose-prepare">第一次部署前</h3>
 <pre><code># 应用配置文件：复制模板后按环境变量清单填写
 cp .env.example .env
 
 # Compose 数据库账号：在项目根目录创建 .env
-POSTGRES_USER=model_api
+POSTGRES_USER=ai_lubricant
 POSTGRES_PASSWORD=请改成强密码
-POSTGRES_DATABASE=model-api</code></pre>
+POSTGRES_DATABASE=ai-lubricant</code></pre>
 <p>这里的三个值是 <strong>PostgreSQL 初始化账号</strong>：Compose 第一次创建数据库容器时使用它们。密码不是给文档看的示例密码，部署前必须替换为真实强密码；已有数据库卷不会因为修改它们而自动改密码。</p>
 <div class="info"><strong>本地启动也自动加载 .env</strong><code>python main.py</code> 与 <code>python -m node_server</code> 启动时会自动解析项目根 <code>.env</code>，无需 <code>export</code>。外部环境变量优先于 <code>.env</code>。</div>
-<div class="info"><strong>为什么推荐 Compose</strong>它把应用和依赖放进同一个网络，应用自动用 <code>postgres</code>、<code>redis</code> 这两个服务名连接数据库；你不需要手工填写容器 IP，也不需要分别启动 PostgreSQL、Redis、model-api 和 node-server。Compose 的 <code>env_file: .env</code> 会把所有应用变量注入 <code>model-api</code> 容器，<code>environment:</code> 里的覆盖优先于 <code>env_file</code>，因此容器内仍连 <code>postgres</code>/<code>redis</code> 服务名。</div>
+<div class="info"><strong>为什么推荐 Compose</strong>它把应用和依赖放进同一个网络，应用自动用 <code>postgres</code>、<code>redis</code> 这两个服务名连接数据库；你不需要手工填写容器 IP，也不需要分别启动 PostgreSQL、Redis、ai-lubricant 和 node-server。Compose 的 <code>env_file: .env</code> 会把所有应用变量注入 <code>ai-lubricant</code> 容器，<code>environment:</code> 里的覆盖优先于 <code>env_file</code>，因此容器内仍连 <code>postgres</code>/<code>redis</code> 服务名。</div>
 
 <h3 id="compose-start">启动平台</h3>
 <pre><code># 不需要额外 export，直接启动
@@ -62,11 +62,11 @@ docker compose up -d --build
 docker compose ps
 
 # 查看数据服务日志
-docker compose logs -f model-api</code></pre>
+docker compose logs -f ai-lubricant</code></pre>
 <p>启动完成后，打开 <a href="http://127.0.0.1:3006">http://127.0.0.1:3006</a> 访问数据服务；节点控制服务使用 <code>:8003</code>，不要把它当作 Web 页面访问入口。</p>
 
 <h3 id="compose-init">初始化数据库</h3>
-<pre><code>docker compose exec model-api python init_db.py</code></pre>
+<pre><code>docker compose exec ai-lubricant python init_db.py</code></pre>
 <div class="warn"><strong>空库配置注意</strong><code>init_db.py</code> 创建数据库和基础表，但不等价于完整业务配置向导。启动时还需 PostgreSQL 中存在有效的主配置 <code>app_config['main']</code>。看到「缺少必填主配置」不要反复重启，应先按现有环境导入主配置；导入前移除真实 API Key、渠道凭据和管理员密码。</div>
 
 <h3 id="compose-clickhouse">可选 ClickHouse</h3>
@@ -83,7 +83,7 @@ docker compose down
 
 # 逻辑备份 PostgreSQL
 docker compose exec -T postgres \
-  pg_dump -U model_api -d model-api -Fc &gt; model-api.dump</code></pre>
+  pg_dump -U ai_lubricant -d ai-lubricant -Fc &gt; ai-lubricant.dump</code></pre>
 
 </div>
 
@@ -98,21 +98,21 @@ docker build -t ai-lubricant-api .</code></pre>
 
 <h3 id="image-run">启动数据服务</h3>
 <pre><code># 外部 PG/Redis 地址通过环境变量注入；.env 共享且允许控制服务回写密钥
-docker run -d --name model-api \
+docker run -d --name ai-lubricant \
   -p 8001:8001 \
   --env-file .env \
   -e POSTGRES_HOST=10.x.x.x -e POSTGRES_PORT=5432 \
-  -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=model-api \
+  -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=ai-lubricant \
   -e REDIS_HOST=10.x.x.x -e REDIS_PORT=6379 \
   ai-lubricant-api</code></pre>
 
 <h3 id="image-run-node">启动节点控制服务</h3>
 <pre><code># 同一镜像，override command 跑控制服务；监听 0.0.0.0:8003（h2c）
-docker run -d --name model-api-node-server \
+docker run -d --name ai-lubricant-node-server \
   -p 8003:8003 \
   --env-file .env \
   -e POSTGRES_HOST=10.x.x.x -e POSTGRES_PORT=5432 \
-  -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=model-api \
+  -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=ai-lubricant \
   -e REDIS_HOST=10.x.x.x -e REDIS_PORT=6379 \
   ai-lubricant-api python -m node_server</code></pre>
 <div class="danger"><strong>两个容器必须读同一份 .env</strong><code>node_control_token</code> 是数据服务→控制服务的内部 Bearer，两边必须完全一致。用同一个 <code>--env-file .env</code>（或两边导出同一个 <code>NODE_CONTROL_TOKEN</code> 环境变量）即可。控制服务缺少 token/密钥时会回写 .env，因此自动生成场景需用可写的 .env。</div>
@@ -132,7 +132,7 @@ docker run -d --name model-api-node-server \
   <li>为 PostgreSQL、Redis 持久化数据、.env/Secrets、节点主密钥制定备份与恢复演练。</li>
   <li>应用升级前备份数据库；先在预发布环境运行，验证流式 API、管理端、MCP、WebSocket、节点连接。</li>
   <li>保留前一版本镜像和前端 dist。回滚应用时要判断数据库变更是否向后兼容，不能只回滚容器。</li>
-  <li>数据服务日志默认写到项目 <code>logs/model-api-YYYY-MM-DD.log</code>，按日轮转并保留 30 天；生产环境同步到集中日志平台并控制访问权限。</li>
+  <li>数据服务日志默认写到项目 <code>logs/ai-lubricant-YYYY-MM-DD.log</code>，按日轮转并保留 30 天；生产环境同步到集中日志平台并控制访问权限。</li>
   <li>切换控制服务：先停旧控制进程再启新进程，绝不让两个 Registry 同时对同一批节点下发命令。</li>
   <li>不要把请求 payload 捕获当作默认选项。开启前评估隐私、密钥脱敏、保留期和访问审计。</li>
 </ul>

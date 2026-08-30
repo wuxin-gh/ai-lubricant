@@ -568,7 +568,7 @@ async def admin_node_upgrade_defaults(node_id: str, _: User = Depends(_require_a
     return {"last_proxy_id": last_proxy}
 
 
-# ── admin: node agent binaries (served by model-api, not agent-compose) ────
+# ── admin: node agent binaries (served by ai-lubricant, not agent-compose) ────
 # Per the install guide, the daemon no longer hosts the binary; the management
 # console does. These endpoints list + stream the platform builds placed under
 # the configured node-bin directory so operators can download them when

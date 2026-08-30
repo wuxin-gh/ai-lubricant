@@ -95,7 +95,7 @@ async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str) -> 
     from providers.proxy_manager import get_proxy_manager
 
     proxy_id = mp_config.settings.proxy_id or None
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "model-api-leaderboard-sync"}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-lubricant-leaderboard-sync"}
     token = mp_config.settings.github_token
     if token:
         headers["Authorization"] = f"token {token}"

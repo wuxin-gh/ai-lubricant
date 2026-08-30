@@ -7,7 +7,7 @@ node_server generates + writes back security keys on first start
 
 What this does, without touching any existing source file:
 
-1. Relocate the writable ``.env`` to ``%LOCALAPPDATA%\\ModelAPI\\.env`` (the
+1. Relocate the writable ``.env`` to ``%LOCALAPPDATA%\\AiLubricant\\.env`` (the
    frozen install directory is read-only / not UAC-friendly).
 2. Seed ``os.environ`` from that ``.env`` (override=True) BEFORE main's own
    import-time ``load_project_env()`` runs. main's call is a no-op when its

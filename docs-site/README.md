@@ -100,4 +100,4 @@ docs-site/assets/screenshots/
 
 文档根据当前源码、`docker-compose.yml`、`.env.example`、Web 路由、移动端配置和节点控制服务实现编写。仓库根目录旧 `README.md` 的部分 Qwen 单渠道、`config.json` 和 8000 端口描述已经过时，不应作为当前部署依据。
 
-工程名/组件名 `model-api` 只在技术语境中表示统一模型网关后端；本产品文档的对外品牌统一为 **Ai Lubricant**。
+工程名/组件名 `ai-lubricant` 只在技术语境中表示统一模型网关后端；本产品文档的对外品牌统一为 **Ai Lubricant**。

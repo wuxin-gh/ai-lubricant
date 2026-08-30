@@ -210,7 +210,7 @@ async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | No
         return _jsonrpc_result(req_id, {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {"listChanged": True}},
-            "serverInfo": {"name": f"model-api-mcp-runtime/{service_name}", "version": "0.1.0"},
+            "serverInfo": {"name": f"ai-lubricant-mcp-runtime/{service_name}", "version": "0.1.0"},
         })
     if method == "notifications/initialized":
         return None

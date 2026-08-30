@@ -624,10 +624,10 @@ def test_diverse_message_content():
     messages = [
         {"role": "system", "content": "你是请求兼容性测试助手。"},
         {"role": "user", "content": [
-            {"type": "text", "text": "第一段：请记住项目名 model-api。"},
+            {"type": "text", "text": "第一段：请记住项目名 ai-lubricant。"},
             {"type": "text", "text": "第二段：请后续只输出要点。"},
         ]},
-        {"role": "assistant", "content": "已记住：项目名 model-api；后续只输出要点。"},
+        {"role": "assistant", "content": "已记住：项目名 ai-lubricant；后续只输出要点。"},
         {"role": "user", "content": "现在用三点总结这个项目的请求日志字段。"},
     ]
 

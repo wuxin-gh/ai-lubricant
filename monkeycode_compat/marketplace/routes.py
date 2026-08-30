@@ -53,11 +53,11 @@ from .validator import (
 
 # 升级链路的唯一真相源：仓库里这份文件描述"当前最新正式版本"。
 NODE_RELEASE_PATH = "node-releases/version.json"
-NODE_RELEASE_SCHEMA = "model-api.node-release/v1"
+NODE_RELEASE_SCHEMA = "ai-lubricant.node-release/v1"
 # 移动端（控制 App）发行链路，与节点同构但独立管线。
 MOBILE_RELEASE_PATH = "mobile-releases/version.json"
-MOBILE_RELEASE_SCHEMA = "model-api.mobile-release/v1"
-MOBILE_VERSION_SCHEMA = "model-api.mobile-version/v1"
+MOBILE_RELEASE_SCHEMA = "ai-lubricant.mobile-release/v1"
+MOBILE_VERSION_SCHEMA = "ai-lubricant.mobile-version/v1"
 
 router = APIRouter(prefix="/api/v1/marketplace", tags=["marketplace"])
 # 管理接口单独成组：只有配了 github_token 时才挂载（见 mount_routes）。
@@ -354,7 +354,7 @@ async def consumer_status() -> dict:
         resp = await get_proxy_manager().request(
             url=url,
             method="GET",
-            headers={"User-Agent": "model-api-marketplace-consumer"},
+            headers={"User-Agent": "ai-lubricant-marketplace-consumer"},
             timeout=aiohttp.ClientTimeout(total=10),
             proxy_config_id=mp_config.settings.proxy_id or None,
         )
@@ -399,7 +399,7 @@ async def _fetch_consumer_raw(path: str) -> Any:
         resp = await get_proxy_manager().request(
             url=url,
             method="GET",
-            headers={"User-Agent": "model-api-marketplace-consumer"},
+            headers={"User-Agent": "ai-lubricant-marketplace-consumer"},
             timeout=_CONSUMER_TIMEOUT,
             proxy_config_id=mp_config.settings.proxy_id or None,
         )
@@ -1121,7 +1121,7 @@ async def _run_github_transfer(job_id: str) -> None:
             by_key[(asset["role"], asset["platform"], asset["arch"])] = asset
         merged_assets = list(by_key.values())
         manifest = {
-            "schema": "model-api.node-version/v1", "id": item_id, "kind": "node_program_version",
+            "schema": "ai-lubricant.node-version/v1", "id": item_id, "kind": "node_program_version",
             "name": "node-suite", "display_name": f"节点程序套件 {version}", "version": version,
             "version_notes": version_notes, "status": status, "test_version": test_version,
             "assets": merged_assets, "release_tag": tag,

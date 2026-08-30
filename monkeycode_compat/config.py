@@ -186,7 +186,7 @@ def load_settings() -> MonkeyCodeCompatSettings:
         user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED"),
         system_user_id=_resolve("MONKEYCODE_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001"),
         system_user_name=_resolve("MONKEYCODE_SYSTEM_USER_NAME", "system"),
-        system_user_email=_resolve("MONKEYCODE_SYSTEM_USER_EMAIL", "system@model-api.local"),
+        system_user_email=_resolve("MONKEYCODE_SYSTEM_USER_EMAIL", "system@ai-lubricant.local"),
         agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", ""),
         node_control_token=_resolve_first(("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"), ""),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),

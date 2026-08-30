@@ -113,7 +113,7 @@ def get_clickhouse_config() -> dict[str, Any]:
         "enabled": _optional_bool("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED"),
         "capture_enabled": _optional_bool("CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED"),
         "addr": _optional_text(("CLICKHOUSE_ADDR",), ""),
-        "database": _optional_text(("CLICKHOUSE_DATABASE",), "model_api_logs"),
+        "database": _optional_text(("CLICKHOUSE_DATABASE",), "ai_lubricant_logs"),
         "username": _optional_text(("CLICKHOUSE_USERNAME",), ""),
         "password": _optional_text(("CLICKHOUSE_PASSWORD",), ""),
         "ttl_days": _optional_int("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", 30),

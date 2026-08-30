@@ -1,4 +1,4 @@
-"""Desktop launcher — the ``ModelAPI.exe`` entry point.
+"""Desktop launcher — the ``AiLubricant.exe`` entry point.
 
 Flow:
   1. Apply env bootstrap (relocate .env to %LOCALAPPDATA%, seed keys/defaults).
@@ -24,7 +24,7 @@ import threading
 def _run_child() -> None:
     """Frozen-mode child dispatch: behave like ``python -m <module>``.
 
-    The supervisor launches children as ``ModelAPI.exe --run-child -m pkg``
+    The supervisor launches children as ``AiLubricant.exe --run-child -m pkg``
     because in a PyInstaller bundle ``sys.executable`` is the exe, not python.
     """
     argv = sys.argv[2:]  # strip exe path + --run-child

@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 #
-# Output: dist\ModelAPI\ModelAPI.exe  (onedir, with _internal dependency folder)
+# Output: dist\AiLubricant\AiLubricant.exe  (onedir, with _internal dependency folder)
 # The target machine needs no Python, but does need a reachable external
 # PostgreSQL and Redis (>= 6.0).
 #
@@ -40,7 +40,7 @@ Write-Host "==> [3/4] Installing build dependencies" -ForegroundColor Cyan
 & $py -m pip install -r requirements.txt -r requirements-desktop.txt
 
 Write-Host "==> [4/4] Running PyInstaller" -ForegroundColor Cyan
-& $py -m PyInstaller desktop\ModelAPI.spec --noconfirm
+& $py -m PyInstaller desktop\AiLubricant.spec --noconfirm
 
 Write-Host ""
-Write-Host "Done: dist\ModelAPI\ModelAPI.exe" -ForegroundColor Green
+Write-Host "Done: dist\AiLubricant\AiLubricant.exe" -ForegroundColor Green

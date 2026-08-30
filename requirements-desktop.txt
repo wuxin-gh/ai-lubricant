@@ -5,7 +5,7 @@
 # pywebview renders the existing React SPA in a native window using the system
 # WebView2 runtime (present on Windows 10/11 by default) — no Chromium bundled.
 pywebview==6.0
-# Windows Job Object support, so killing ModelAPI.exe reaps the child services
+# Windows Job Object support, so killing AiLubricant.exe reaps the child services
 # and any frpc/cloudflared/npc grandchildren instead of orphaning them.
 pywin32==311; sys_platform == "win32"
 # Frozen-app builder.

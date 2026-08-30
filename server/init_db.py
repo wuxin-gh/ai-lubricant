@@ -17,18 +17,18 @@ async def main():
 
     sql_file = sql_dir() / "init.sql"
     sql = sql_file.read_text(encoding="utf-8")
-    # Connect to default 'postgres' DB to create 'model-api' database first
+    # Connect to default 'postgres' DB to create 'ai-lubricant' database first
     config = get_db_config()
     config['database'] = "postgres"
     conn = await asyncpg.connect(**config)
     try:
-        await conn.execute("CREATE DATABASE \"model-api\" ENCODING 'UTF8'")
+        await conn.execute("CREATE DATABASE \"ai-lubricant\" ENCODING 'UTF8'")
     except asyncpg.exceptions.DuplicateDatabaseError:
-        logger.info("Database 'model-api' already exists")
+        logger.info("Database 'ai-lubricant' already exists")
     finally:
         await conn.close()
 
-    # Now connect to the newly created 'model-api' database
+    # Now connect to the newly created 'ai-lubricant' database
     conn = await asyncpg.connect(**get_db_config())
     try:
         await conn.execute(sql)

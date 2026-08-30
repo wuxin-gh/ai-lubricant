@@ -190,7 +190,7 @@ def set_task(job_id: str, task: asyncio.Task) -> None:
 
 def tmp_dir(job_id: str) -> str:
     """每个 job 一个临时目录，存放第①阶段收到的文件。"""
-    return os.path.join(tempfile.gettempdir(), f"model-api-upload-{job_id}")
+    return os.path.join(tempfile.gettempdir(), f"ai-lubricant-upload-{job_id}")
 
 
 def tmp_path_for(job_id: str, filename: str) -> str:

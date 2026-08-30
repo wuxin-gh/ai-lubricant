@@ -4,7 +4,7 @@ Works in both source mode (running from the repo) and PyInstaller frozen mode
 (``sys.frozen`` set, resources unpacked next to the exe under ``_internal``).
 
 User-writable data (``.env``, logs, downloaded node/tunnel binaries) never lives
-inside the install directory — it goes to ``%LOCALAPPDATA%\\ModelAPI`` so a
+inside the install directory — it goes to ``%LOCALAPPDATA%\\AiLubricant`` so a
 Program Files install stays read-only and no UAC prompt is triggered.
 """
 from __future__ import annotations
@@ -37,10 +37,10 @@ def user_data_dir() -> Path:
     """Per-user writable data directory, created on first access."""
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if base:
-        root = Path(base) / "ModelAPI"
+        root = Path(base) / "AiLubricant"
     else:
         # Non-Windows / unusual env: fall back to home.
-        root = Path.home() / ".modelapi"
+        root = Path.home() / ".ailubricant"
     root.mkdir(parents=True, exist_ok=True)
     return root
 

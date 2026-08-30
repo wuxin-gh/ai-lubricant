@@ -23,13 +23,19 @@ _NODE_PLATFORMS = ("windows", "linux", "darwin")
 _NODE_ARCHES = ("amd64", "arm64")
 _NODE_COMPONENTS = ("node", "agent-compose")
 _NODE_ASSET_ROLES = ("execution", "management", "runtime")
-_NODE_VERSION_SCHEMA = "model-api.node-version/v1"
-_NODE_RELEASE_SCHEMA = "model-api.node-release/v1"
+_NODE_VERSION_SCHEMA = "ai-lubricant.node-version/v1"
+# 2026-08 品牌改名前发布的旧市场文件仍写 model-api.*；校验双认避免旧仓库被拒。
+_NODE_VERSION_SCHEMA_LEGACY = "model-api.node-version/v1"
+_NODE_RELEASE_SCHEMA = "ai-lubricant.node-release/v1"
+_NODE_RELEASE_SCHEMA_LEGACY = "model-api.node-release/v1"
 # 移动端（控制 App）发行：与节点走同一套仓库/上传/缓存骨架，但独立管线。
 # version.json 是「最新正式发行版本」的指针，Android 走下载安装，iOS 只给商店链接。
-_MOBILE_VERSION_SCHEMA = "model-api.mobile-version/v1"
-_MOBILE_RELEASE_SCHEMA = "model-api.mobile-release/v1"
-_CHANNEL_TEMPLATE_SCHEMA = "model-api.channel-template/v1"
+_MOBILE_VERSION_SCHEMA = "ai-lubricant.mobile-version/v1"
+_MOBILE_VERSION_SCHEMA_LEGACY = "model-api.mobile-version/v1"
+_MOBILE_RELEASE_SCHEMA = "ai-lubricant.mobile-release/v1"
+_MOBILE_RELEASE_SCHEMA_LEGACY = "model-api.mobile-release/v1"
+_CHANNEL_TEMPLATE_SCHEMA = "ai-lubricant.channel-template/v1"
+_CHANNEL_TEMPLATE_SCHEMA_LEGACY = "model-api.channel-template/v1"
 _CHANNEL_ICON_KEYS = {
     "bot", "brain", "cloud", "code", "cpu", "database", "flame", "globe",
     "json", "layers", "message", "rocket", "server", "sparkles", "terminal", "wand",
@@ -223,7 +229,7 @@ def validate_node_release(data: Any) -> list[str]:
     if not isinstance(data, dict):
         return ["version.json 必须是一个对象"]
     errors: list[str] = []
-    if data.get("schema") != _NODE_RELEASE_SCHEMA:
+    if data.get("schema") not in (_NODE_RELEASE_SCHEMA, _NODE_RELEASE_SCHEMA_LEGACY):
         errors.append(f'schema 必须为 "{_NODE_RELEASE_SCHEMA}"')
     version = _text(data.get("version"))
     if not version:
@@ -322,7 +328,7 @@ def validate_mobile_release(data: Any) -> list[str]:
     if not isinstance(data, dict):
         return ["version.json 必须是一个对象"]
     errors: list[str] = []
-    if data.get("schema") != _MOBILE_RELEASE_SCHEMA:
+    if data.get("schema") not in (_MOBILE_RELEASE_SCHEMA, _MOBILE_RELEASE_SCHEMA_LEGACY):
         errors.append(f'schema 必须为 "{_MOBILE_RELEASE_SCHEMA}"')
     version = _text(data.get("version"))
     if not version:
@@ -420,7 +426,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
     elif module == "channels":
         if manifest.get("kind") != "channel_template":
             errors.append('channels 模块的 kind 必须为 "channel_template"')
-        if manifest.get("schema") != _CHANNEL_TEMPLATE_SCHEMA:
+        if manifest.get("schema") not in (_CHANNEL_TEMPLATE_SCHEMA, _CHANNEL_TEMPLATE_SCHEMA_LEGACY):
             errors.append(f'schema 必须为 "{_CHANNEL_TEMPLATE_SCHEMA}"')
         icon = _text(manifest.get("icon"))
         if icon and icon not in _CHANNEL_ICON_KEYS and not is_https_url(icon):
@@ -508,7 +514,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
     elif module == "node-versions":
         if manifest.get("kind") != "node_program_version":
             errors.append('node-versions 模块的 kind 必须为 "node_program_version"')
-        if manifest.get("schema") != _NODE_VERSION_SCHEMA:
+        if manifest.get("schema") not in (_NODE_VERSION_SCHEMA, _NODE_VERSION_SCHEMA_LEGACY):
             errors.append(f'schema 必须为 "{_NODE_VERSION_SCHEMA}"')
         version = _text(manifest.get("version"))
         if not version:
@@ -529,7 +535,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
     elif module == "mobile-versions":
         if manifest.get("kind") != "mobile_app_version":
             errors.append('mobile-versions 模块的 kind 必须为 "mobile_app_version"')
-        if manifest.get("schema") != _MOBILE_VERSION_SCHEMA:
+        if manifest.get("schema") not in (_MOBILE_VERSION_SCHEMA, _MOBILE_VERSION_SCHEMA_LEGACY):
             errors.append(f'schema 必须为 "{_MOBILE_VERSION_SCHEMA}"')
         version = _text(manifest.get("version"))
         if not version:

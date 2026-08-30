@@ -53,9 +53,9 @@ docker compose ps</code></pre>
 <pre><code>[postgres]
 host = 127.0.0.1
 port = 15432
-user = model_api
-password = model_api
-database = model-api
+user = ai_lubricant
+password = ai_lubricant
+database = ai-lubricant
 
 [redis]
 host = 127.0.0.1
@@ -70,7 +70,7 @@ pool_timeout = 30</code></pre>
 
 <h2 id="init">3. 初始化数据库</h2>
 <pre><code>python init_db.py</code></pre>
-<p>脚本连接到默认 postgres 库，若不存在则创建 <code>model-api</code> 数据库，然后执行 <code>sql/init.sql</code> 建表。重复运行是安全的（存在则跳过）。</p>
+<p>脚本连接到默认 postgres 库，若不存在则创建 <code>ai-lubricant</code> 数据库，然后执行 <code>sql/init.sql</code> 建表。重复运行是安全的（存在则跳过）。</p>
 <div class="warn"><strong>主配置与引导</strong>建表和写业务配置是两回事。若数据服务启动时提示缺少 <code>app_config['main']</code> 主配置，需要从既有环境导入配置，或在管理端完成初始化引导（取决于部署流程）。不要用“反复重启”解决配置缺失。</div>
 
 <h2 id="backend">4. 启动数据服务</h2>
@@ -151,16 +151,16 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:11180/manager</code></
 
 <h2 id="logs">9. 日志</h2>
 <ul>
-  <li>数据服务文件日志：项目根 <code>logs/model-api-YYYY-MM-DD.log</code>，按天轮转、保留 30 天并压缩。首次启动时自动创建。</li>
+  <li>数据服务文件日志：项目根 <code>logs/ai-lubricant-YYYY-MM-DD.log</code>，按天轮转、保留 30 天并压缩。首次启动时自动创建。</li>
   <li>标准输出：启动时 loguru 也会输出到控制台。</li>
   <li>日志级别：文件 sink 固定 DEBUG；<code>system.debug</code> 与 <code>logging.level</code> 影响业务日志细节。可在管理端主配置页面调整。</li>
   <li>敏感字段：文件 sink 使用 <code>diagnose=False</code>，异常堆栈不打印变量值，避免把请求密钥写进日志。</li>
 </ul>
 <pre><code># 跟随日志
-tail -f logs/model-api-$(date +%F).log
+tail -f logs/ai-lubricant-$(date +%F).log
 
 # 只看最近错误
-grep -iE 'error|traceback|exception' logs/model-api-$(date +%F).log | tail -30</code></pre>
+grep -iE 'error|traceback|exception' logs/ai-lubricant-$(date +%F).log | tail -30</code></pre>
 
 <h2 id="troubleshoot">10. 常见故障排查</h2>
 <div class="table-wrap"><table><thead><tr><th>现象</th><th>原因</th><th>排查/解决</th></tr></thead><tbody>

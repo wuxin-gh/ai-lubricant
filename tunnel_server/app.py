@@ -74,7 +74,7 @@ async def lifespan(_app: FastAPI):
 def create_app() -> FastAPI:
     from .health import router as health_router
 
-    app = FastAPI(title="model-api tunnel runtime", lifespan=lifespan)
+    app = FastAPI(title="ai-lubricant tunnel runtime", lifespan=lifespan)
     app.include_router(health_router)
     return app
 

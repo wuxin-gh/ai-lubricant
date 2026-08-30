@@ -26,7 +26,7 @@ from loguru import logger
 
 # 单一同步频道。手动带上 redis 前缀，避免与共享同一 Redis 的其它部署串台
 # （publish/pubsub 是 coredis 原生方法，不经过 RedisJdbc.get_key 自动加前缀）。
-_CHANNEL_BASE = "model-api:runtime-sync"
+_CHANNEL_BASE = "ai-lubricant:runtime-sync"
 
 # 事件类型常量
 EVENT_CHANNEL = "channel"

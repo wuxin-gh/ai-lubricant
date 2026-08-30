@@ -1,5 +1,5 @@
 -- 创建数据库（首次执行时需要取消注释）
--- CREATE DATABASE "model-api";
+-- CREATE DATABASE "ai-lubricant";
 
 CREATE TABLE IF NOT EXISTS app_config (
     key TEXT PRIMARY KEY,

@@ -206,8 +206,8 @@ class PostgresConfigStore:
 
 
 class RedisConfigCache:
-    MAIN_KEY = "model-api:config:main"
-    PROVIDER_KEY_PREFIX = "model-api:config:provider:"
+    MAIN_KEY = "ai-lubricant:config:main"
+    PROVIDER_KEY_PREFIX = "ai-lubricant:config:provider:"
     TTL_SECONDS = 300
 
     def __init__(self, store: PostgresConfigStore):

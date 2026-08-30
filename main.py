@@ -68,7 +68,7 @@ def _configure_file_logging() -> None:
         return
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
     _file_log_sink_id = logger.add(
-        str(_LOG_DIR / "model-api-{time:YYYY-MM-DD}.log"),
+        str(_LOG_DIR / "ai-lubricant-{time:YYYY-MM-DD}.log"),
         level="DEBUG",
         rotation="00:00",
         retention="30 days",

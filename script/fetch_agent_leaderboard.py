@@ -66,7 +66,7 @@ BOARDS: dict[str, tuple[str, str]] = {
     "research": ("data/auto_research_data.json", "Auto Research"),
 }
 
-UserAgent = "model-api-leaderboard-fetch/1.0"
+UserAgent = "ai-lubricant-leaderboard-fetch/1.0"
 
 
 def _raw_url(path: str) -> str:
@@ -264,7 +264,7 @@ def main() -> int:
 
     # One aggregated file for the discovery view to read in a single request.
     aggregate = {
-        "schema": "model-api.leaderboard.v1",
+        "schema": "ai-lubricant.leaderboard.v1",
         "source": f"https://github.com/{SOURCE_OWNER}/{SOURCE_REPO}",
         "fetched_at": int(time.time()),
         "boards": {

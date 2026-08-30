@@ -62,12 +62,12 @@ def _default_node_bin_candidates() -> list[Path]:
     multi-platform builds), then the legacy in-repo ``node-bin``, then a
     sibling standalone clone of the nodes repo.
     """
-    # monkeycode_compat/ → model-api/
-    model_api_root = Path(__file__).resolve().parent.parent
+    # monkeycode_compat/ → ai-lubricant/
+    ai_lubricant_root = Path(__file__).resolve().parent.parent
     return [
-        model_api_root / "nodes" / "dist",
-        model_api_root / "node-bin",
-        model_api_root.parent / "ai-lubricant-nodes" / "dist",
+        ai_lubricant_root / "nodes" / "dist",
+        ai_lubricant_root / "node-bin",
+        ai_lubricant_root.parent / "ai-lubricant-nodes" / "dist",
     ]
 
 
@@ -547,7 +547,7 @@ if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMA
   echo "downloading node binaries (linux/$arch) ..."
   download "$exec_url" "$build_dir/node-execution"
   download "$mgmt_url" "$build_dir/agent-compose-node-management"
-  # Dockerfile/entrypoint are served by model-api (not GitHub release assets),
+  # Dockerfile/entrypoint are served by ai-lubricant (not GitHub release assets),
   # so they deliberately stay direct to BASE; the proxy only routes GitHub.
   curl -fsSL "$BASE/api/v1/public/nodes/docker/Dockerfile" -o "$build_dir/Dockerfile"
   curl -fsSL "$BASE/api/v1/public/nodes/docker/entrypoint.sh" -o "$build_dir/entrypoint.sh"

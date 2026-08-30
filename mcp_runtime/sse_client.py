@@ -79,7 +79,7 @@ class SSEClient:
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "model-api", "version": "0.1.0"},
+                    "clientInfo": {"name": "ai-lubricant", "version": "0.1.0"},
                 },
             })
             result = None

@@ -82,7 +82,7 @@ async def probe_asset(download_url: str, proxy_fields: dict) -> None:
     timeout = aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_SECONDS)
     # Range-limited GET rather than HEAD: GitHub release redirects to object
     # storage, and some proxies answer HEAD differently than GET.
-    headers = {"Range": "bytes=0-0", "User-Agent": "model-api-node-upgrade-probe"}
+    headers = {"Range": "bytes=0-0", "User-Agent": "ai-lubricant-node-upgrade-probe"}
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(target, headers=headers, **request_kwargs) as response:

@@ -389,7 +389,7 @@ class BaseProvider(ABC):
         # 空 -> 隐式直连。network/url_prefix/direct/node 四模式统一由 ProxyManager
         # 按此 id 查配置分叉；self.proxy / self.url_prefix 仅为兼容保留的历史字段。
         self.proxy_config_id = kwargs.get("proxy_config_id") or ""
-        self.redis_prefix = f'model-api:{self.PROVIDER_NAME}:{self.username}'
+        self.redis_prefix = f'ai-lubricant:{self.PROVIDER_NAME}:{self.username}'
         self._session: aiohttp.ClientSession | None = None
         try:
             self.timeout_seconds = int(kwargs.get("timeout") or 0)

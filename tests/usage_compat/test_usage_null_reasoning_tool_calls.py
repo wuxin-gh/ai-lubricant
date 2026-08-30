@@ -83,7 +83,7 @@ def _frames() -> list[str]:
                 "type": "function",
                 "function": {
                     "arguments": '{"output_mode": "content", "pattern": "def _headers", '
-                    '"path": "d:\\\\code\\\\model-api\\\\providers\\\\custom.py", "-n": true}',
+                    '"path": "d:\\\\code\\\\ai-lubricant\\\\providers\\\\custom.py", "-n": true}',
                 },
             }],
         })),
@@ -247,7 +247,7 @@ def _user_reported_frames() -> list[str]:
         frame({"tool_calls": [{
             "index": 0,
             "type": "function",
-            "function": {"arguments": '{"projectPath": "d:\\\\code\\\\model-api",'},
+            "function": {"arguments": '{"projectPath": "d:\\\\code\\\\ai-lubricant",'},
         }]}),
         "data: null\n\n",
         frame({}, finish_reason="tool_calls"),
