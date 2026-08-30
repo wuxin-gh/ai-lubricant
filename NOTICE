@@ -22,8 +22,8 @@ reimplementation），未复制任何上游项目代码，不承载上游许可�
 | `node_server/` | AGPL-3.0 | 含派生自 chaitin/agent-compose 的节点控制面移植 |
 | `nodes/` | AGPL-3.0 | 含派生自 chaitin/agent-compose 的节点客户端与运行时 |
 | `user-frontend/` | AGPL-3.0 | 基于 chaitin/MonkeyCode 前端改造的门户 |
-| `mobile/` | 见该仓库 | 移动端工程 |
-| `device-control/` | 见该仓库 | 含 MIT 许可的第三方组件（android-remote-control-mcp 等） |
+| `mobile/` | BSL 1.1 | 自研移动端（Expo / React Native） |
+| `device-control/` | MIT | 自研，含 MIT 许可的第三方组件（android-remote-control-mcp 等） |
 
 再分发或网络服务部署上述 AGPL 组件时，必须遵守 AGPL-3.0 的源码提供义务，具体要求见各子仓库的 LICENSE/NOTICE。
 
