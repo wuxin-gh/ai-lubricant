@@ -28,7 +28,7 @@
 - `cap-device-control.html`：Android 控制 APK（非 ADB）、WebSocket v0、15 个操控命令、iOS node-ios
 - `cap-mail.html`：邮件读取 MCP、按实例隔离只读、别名标注、正文长度控制、附件元数据
 - `cap-security.html`：API Key / MCP 保护、子 Key 归并、token 只存哈希、节点 TOTP
-- `cap-resource-center.html`：GitHub 榜单同步、Skill/MCP/提示词/插件/框架、Agent 补 launch spec、直连编辑器
+- `cap-resource-center.html`：GitHub 资源榜单接入、Skill/MCP/提示词/插件/框架开箱即用、直接配置到 Agent/任务/编辑器
 
 ### 操作手册
 

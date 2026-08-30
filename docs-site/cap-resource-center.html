@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 资源配置中心：对接 GitHub 著名榜单，统一管理 Skill、MCP、提示词、插件和框架，直接装进 Agent、任务与编辑器。">
+  <meta name="description" content="Ai Lubricant 资源配置中心：对接 GitHub 著名榜单，Skill、MCP、提示词、插件与框架开箱即用，直接装进 Agent、任务和编辑器。">
   <title>资源配置中心 · 能力详解 · Ai Lubricant</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -11,56 +11,39 @@
 <div class="wrap">
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
-  <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
-  </nav>
-  <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
-  </nav>
-  <div class="nav-group">操作手册</div><nav>
-    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
-  </nav>
-  <div class="nav-group">部署与接入</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
-  </nav>
+  <div class="nav-group">产品</div><nav><a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a></nav>
+  <div class="nav-group">能力详解</div><nav><a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a></nav>
+  <div class="nav-group">操作手册</div><nav><a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a></nav>
+  <div class="nav-group">部署与接入</div><nav><a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a></nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>资源配置中心</h1><p class="desc">不再到处翻榜单、复制配置、手动装依赖。平台对接 GitHub 著名资源榜单，把 Skill、MCP、提示词、插件与框架统一收进资源市场，再一键装进 Agent、任务和编辑器。</p></header>
+<header class="hero"><h1>资源配置中心</h1><p class="desc">不用再翻 GitHub 各种 awesome 榜、复制 README、改 JSON、装依赖。平台已经把 Skill、MCP、提示词、插件和框架接好，你直接在 Agent、任务和编辑器里选用即可。</p></header>
 
 <div class="table-wrap"><table><thead><tr><th>问题</th><th>以前</th><th>资源配置中心</th></tr></thead><tbody>
-<tr><td>找资源</td><td>在 GitHub、各种 awesome 榜和社群里到处搜</td><td>平台按计划同步 GitHub 著名榜单，skills / mcp / prompts / frameworks / research 五榜集中展示</td></tr>
-<tr><td>判断质量</td><td>只看 Star，能不能跑不知道</td><td>候选池记录来源、Star、排名与状态；管理员审核后发布，Agent 可自动补齐 launch spec</td></tr>
-<tr><td>安装配置</td><td>复制 README、改 JSON、装依赖</td><td>市场资源直接装入 Agent / 任务 / 编辑器，资源配置器自动映射 spec</td></tr>
-<tr><td>版本与权限</td><td>每个人各维护一份</td><td>平台统一版本、激活状态、作用域、凭据与审计；使用者显式选择，不自动全量注入</td></tr>
+<tr><td>找资源</td><td>在 GitHub、各种 awesome 榜和社群里到处搜</td><td>平台已对接 GitHub 著名资源榜单，Skill / MCP / 提示词 / 插件 / 框架集中摆好，能直接搜能用</td></tr>
+<tr><td>能不能跑</td><td>只看 Star，自己试一遍才知道</td><td>资源带来源与说明，平台已经按统一格式接入，选中即配</td></tr>
+<tr><td>安装配置</td><td>复制 README、改 JSON、装依赖</td><td>在资源选择器里勾选，配置自动下发，不用碰 JSON 和依赖</td></tr>
+<tr><td>重复维护</td><td>每个项目各装一份，版本和路径乱</td><td>统一一份版本和作用域，多处复用同一资源</td></tr>
 </tbody></table></div>
 
-<h2 id="types">支持的资源</h2>
+<h2 id="types">开箱即用的资源</h2>
 <div class="table-wrap"><table><thead><tr><th>资源</th><th>用途</th></tr></thead><tbody>
 <tr><td>Skill</td><td>给 Agent / 编辑器增加一套可复用的操作方法和 SOP</td></tr>
 <tr><td>MCP</td><td>接入外部工具与业务系统；按用户/团队/平台作用域隔离</td></tr>
 <tr><td>项目提示词</td><td>统一项目角色、规则、验收和交付格式</td></tr>
-<tr><td>插件</td><td>扩展 Agent 运行时能力；custom 版本需完成 security review 才能激活</td></tr>
+<tr><td>插件</td><td>扩展 Agent 运行时能力</td></tr>
 <tr><td>框架 / 研究资源</td><td>提供 review 等任务的方法论和技术参考</td></tr>
-<tr><td>渠道模板</td><td>把 Provider 协议、字段、冻结策略和账号结构做成可发布模板</td></tr>
+<tr><td>渠道模板</td><td>把 Provider 协议、字段、冻结策略和账号结构做成现成模板</td></tr>
 </tbody></table></div>
 
-<h2 id="flow">工作链路</h2>
+<h2 id="flow">怎么用</h2>
 <div class="chain">
-<div class="chain-step"><span class="num">1</span><div class="body"><h4>同步来源</h4><p>配置 GitHub 资源仓库与榜单；后台按小时周期同步候选，只有显式打开同步的部署才抓取。</p></div></div>
-<div class="chain-step"><span class="num">2</span><div class="body"><h4>管理员筛选发布</h4><p>在市场管理页查看候选、排名和来源；需要启动配置的资源可交给专用 Agent 自动补齐 launch spec，审核后发布。</p></div></div>
-<div class="chain-step"><span class="num">3</span><div class="body"><h4>直连编辑器</h4><p>创建/编辑项目编辑器时直接从市场选 Skill、MCP、插件和项目提示词，保存后随编辑器配置下发。</p></div></div>
-<div class="chain-step"><span class="num">4</span><div class="body"><h4>任务与 Agent 复用</h4><p>创建任务、配置 Agent、配置自动 Review 时使用同一组资源选择器，权限与版本口径不分叉。</p></div></div>
+<div class="chain-step"><span class="num">1</span><div class="body"><h4>选资源</h4><p>在资源选择器里搜索 Skill / MCP / 插件 / 项目提示词，来源已在平台里。</p></div></div>
+<div class="chain-step"><span class="num">2</span><div class="body"><h4>配到 Agent / 任务 / 编辑器</h4><p>勾选后随配置下发，自动建立运行时参数；不需要手动改启动文件。</p></div></div>
+<div class="chain-step"><span class="num">3</span><div class="body"><h4>复用</h4><p>同一个资源可在多个 Agent、任务、编辑器里复用，权限和版本口径不分叉。</p></div></div>
 </div>
-
-<h2 id="usage">怎么用</h2>
-<ol>
-<li>管理员在 <code>/manager/mcp-market</code> 或资源管理入口配置市场来源与同步。</li>
-<li>触发同步或等待周期任务，将 GitHub 榜单候选拉入平台。</li>
-<li>审核候选；需要的资源发布到市场，不需要的保持候选/忽略。</li>
-<li>开发者创建 Agent、任务或编辑器时，在资源选择器里直接勾选 Skill / MCP / 插件 / 项目提示词。</li>
-</ol>
-<div class="note"><strong>告别资源焦虑</strong>平台不是把各种榜单再抄一份，而是把「发现 → 审核 → 发布 → 配置 → 运行」串成闭环；资源进入编辑器之前已经带着版本、作用域和启动配置。</div>
+<div class="note"><strong>告别资源焦虑</strong>平台已经把资源从发现到能用接好，你只管在 Agent / 编辑器里勾选——不用再翻榜单、抄配置、装依赖。</div>
 
 <footer class="footer"><span><a href="cap-security.html">← 安全防护</a></span><span><a href="guide-developer.html">下一篇：开发者手册 →</a></span></footer>
 </article></main></div>
