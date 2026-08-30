@@ -148,37 +148,6 @@
           </div>
         </div>
 
-        <h2 id="you-dont-need">过去你得自己拼，现在开箱即用</h2>
-        <div class="table-wrap"><table><thead><tr><th>过去你得自己搞</th><th>这里已经接好</th></tr></thead><tbody>
-          <tr><td>为每个供应商写一套 SDK 和错误处理</td><td>统一入口兼容三种协议，同协议直通不丢字段；不标准的上游贴个代码渠道就接进来</td></tr>
-          <tr><td>手动切账号、算配额、处理限流和重试</td><td>渠道账号池 + 六种选路策略 + 九种冻结 + 双层限流重试</td></tr>
-          <tr><td>自己写 Agent 循环、工具调度和子任务</td><td>Agent 与 Sub-agent、技能、插件、项目提示词、MCP 一并可用</td></tr>
-          <tr><td>给编码工具改配置、准备执行环境</td><td>Claude Code / Codex / OpenCode / Cursor 只改 base URL；环境按分支模式切换，PR 自动 review</td></tr>
-          <tr><td>内网服务发不出去、临时开防火墙放端口</td><td>内网穿透方案（frp / cloudflared / nps）统一配置，任务预览端口一键对外</td></tr>
-          <tr><td>写 Playwright 脚本跑无头浏览器，跑完即丢</td><td>实时操控你已打开、已登录的真实 Chrome</td></tr>
-          <tr><td>接 ADB / 写脚本才能控制手机</td><td>手机装个 APK 就能被 Agent 读屏和操控，不依赖 ADB</td></tr>
-          <tr><td>自接 IMAP、处理大正文与附件</td><td>内置邮箱工具，按实例隔离只读</td></tr>
-          <tr><td>Token 交出去管不住、审计靠翻日志</td><td>API Key / MCP 全链路保护，请求级观测逐次落库</td></tr>
-        </tbody></table></div>
-
-        <h2 id="roles">按你的用法开始</h2>
-        <div class="roles">
-          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我要写代码 / 跑任务</strong><span>项目、任务、聊天、Agent、编辑器与 review。</span></a>
-          <a class="role" href="users-api.html"><span class="ico">↔</span><strong>我只想调 API</strong><span>OpenAI / Anthropic 兼容接口、SDK 与错误处理。</span></a>
-          <a class="role" href="guide-node.html"><span class="ico">◇</span><strong>我要接自己的机器</strong><span>节点接入、审批、终端、文件与节点代理。</span></a>
-          <a class="role" href="users-admin.html"><span class="ico">♙</span><strong>我管这套平台</strong><span>渠道、路由、API Key、日志、MCP 与节点。</span></a>
-          <a class="role" href="deploy.html"><span class="ico">⇩</span><strong>我要自己部署</strong><span>拉代码、.env、Compose、升级与备份。</span></a>
-          <a class="role" href="governance.html"><span class="ico">◈</span><strong>我关心安全</strong><span>权限、凭据、节点、日志、数据保留与审计。</span></a>
-        </div>
-
-        <h2 id="responsibility">分工说明</h2>
-        <div class="table-wrap"><table><thead><tr><th>平台负责</th><th>你负责</th></tr></thead><tbody>
-          <tr><td>模型中转、路由、账号池、限流、重试与观测</td><td>提供合法的模型凭据，并遵守其供应商条款与额度</td></tr>
-          <tr><td>Agent、项目工作区、技能、插件、MCP 与任务管理</td><td>决定授权范围，以及外部系统（Git 等）的访问凭据</td></tr>
-          <tr><td>节点连接协议、浏览器控制、命令执行与节点代理</td><td>在要用的机器上安装并运行节点，允许其访问平台</td></tr>
-          <tr><td>可私有化部署的各个组件与运维接口</td><td>自建时负责数据库、反向代理、TLS、备份与密钥保管</td></tr>
-        </tbody></table></div>
-
         <footer class="footer"><span>Ai Lubricant 智能开发平台 · 独立产品文档</span><span><a href="solutions.html">下一篇：场景方案 →</a></span></footer>
       </article>
     </main>
