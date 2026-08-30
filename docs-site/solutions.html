@@ -12,16 +12,16 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
-  <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -35,7 +35,7 @@
 <tr><td><a href="#gateway">统一模型入口</a></td><td>业务绑定单一 Provider，换账号改代码重启</td><td>渠道账号池、模型路由、API Key、请求日志</td><td><code>/manager/channels</code> → <code>/manager/model-routing</code> → <code>/manager/api-keys</code></td></tr>
 <tr><td><a href="#delivery">AI 开发与项目交付</a></td><td>Agent 在聊天窗口干活，仓库命令环境全没有</td><td>项目、任务、编辑器、终端、Git identity</td><td><code>/console/projects</code> → 新建任务 → 任务详情</td></tr>
 <tr><td><a href="#node">自有机器执行</a></td><td>要开 SSH、分发 Key、NAT 后够不着</td><td>节点主动连接、浏览器终端、节点代理</td><td><code>/manager/nodes</code> onboard → Approve → 使用</td></tr>
-<tr><td><a href="#tools">浏览器与邮箱自动化</a></td><td>无头浏览器没登录态，IMAP 自己接</td><td>CDP 插件、Mail MCP、外部 MCP</td><td><code>/console/resources</code> → <code>/manager/mcp-market</code></td></tr>
+<tr><td><a href="#tools">浏览器与邮箱自动化</a></td><td>无头浏览器没登录态，IMAP 自己接</td><td>浏览器控制、Mail MCP、外部 MCP</td><td><code>/console/resources</code> → <code>/manager/mcp-market</code></td></tr>
 <tr><td><a href="#private">私有化部署</a></td><td>数据执行要留自己环境，自建整套太重</td><td>完整可自托管组件 + 统一治理</td><td><a href="deploy.html">部署文档</a> → <code>/manager</code></td></tr>
 </tbody>
 </table></div>
@@ -137,6 +137,6 @@
 </ol>
 <p><strong>部署前提：</strong>自己的服务器 + PostgreSQL/Redis；模型 Token 自备并遵守供应商条款。</p>
 
-<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="screenshots.html">下一篇：实机界面 →</a></span></footer>
+<footer class="footer"><span><a href="index.html">← 产品首页</a></span><span><a href="screenshots.html">下一篇：实机界面 →</a></span></footer>
 </article></main></div>
 </body></html>

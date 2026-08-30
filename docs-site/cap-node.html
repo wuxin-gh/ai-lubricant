@@ -12,16 +12,16 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
-  <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -71,6 +71,18 @@
 <tr><td>统一 permission_denied</td><td>未知/撤销/错误/重放统一返回，避免身份枚举</td></tr>
 <tr><td>必须审批</td><td>未 approved 的节点即使连上也不参与调度，可随时撤销</td></tr>
 <tr><td>主密钥不可随意轮换</td><td><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失即无法解密；迁移控制面先停旧实例再启新实例，禁止双 Registry</td></tr>
+</tbody></table></div>
+
+<h2 id="agent-safety">功能：Agent 安全控制操作</h2>
+<p>节点上跑 Agent CLI 时，平台从配置、执行到结果全程设防，不让 Agent 拿到不该有的权限：</p>
+<div class="table-wrap"><table><thead><tr><th>控制点</th><th>行为</th></tr></thead><tbody>
+<tr><td>目录边界</td><td>Agent 配置 <code>allowed_roots</code> 与 <code>denied_patterns</code>；默认拒绝 <code>/etc/</code>、<code>/var/</code>、<code>.env</code> 等敏感路径</td></tr>
+<tr><td>资源显式授权</td><td>技能、插件、MCP 与规则由用户/管理员授权后才注入；Agent 拿到的始终是被明确选择过的资源</td></tr>
+<tr><td>身份隔离</td><td>Agent 绑定用户后按当前发起用户校验 API Key 与 MCP token，跨用户 401；不从 token 集合任取</td></tr>
+<tr><td>子 Key 收窄</td><td>任务级派生收窄的子 Key：模型、编辑器、策略与速率限制不越权</td></tr>
+<tr><td>Git 凭据托管</td><td>节点 clone 用服务端签名 proxy URL，真实 PAT 只在服务端内存；token 绑任务、只读、任务结束即失效</td></tr>
+<tr><td>高危操作人工确认</td><td>高风险命令、删除、外部发布与对外发送保持人工确认</td></tr>
+<tr><td>能力声明门槛</td><td>节点按 editor CLI 上报能力标签；review 等高权限任务要求对应标签齐全才参与调度</td></tr>
 </tbody></table></div>
 
 <h2 id="usage">怎么接入</h2>

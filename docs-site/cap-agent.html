@@ -12,16 +12,16 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
-  <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -43,7 +43,7 @@
 <div class="table-wrap"><table><thead><tr><th>形态</th><th>载体</th><th>用途</th><th>详见</th></tr></thead><tbody>
 <tr><td>Sub-agent 派发</td><td>平台任务</td><td>主 Agent 拆目标，子 Agent 并行执行，结果回主上下文</td><td>本页</td></tr>
 <tr><td>终端 Agent</td><td>节点 PTY</td><td>在受控连接内操作远程终端</td><td><a href="cap-node.html">节点</a></td></tr>
-<tr><td>浏览器 Agent（CDP）</td><td>Chrome MV3 扩展</td><td>实时读页、执行 JS、跨标签操作、截图、抓网络</td><td><a href="cap-browser.html">浏览器插件</a></td></tr>
+<tr><td>浏览器 Agent（CDP）</td><td>Chrome MV3 扩展</td><td>实时读页、执行 JS、跨标签操作、截图、抓网络</td><td><a href="cap-browser.html">浏览器控制</a></td></tr>
 <tr><td>网页内 Agent</td><td>扩展内聊天帧</td><td>在受控页面里直接对话、管理会话</td><td><a href="cap-browser.html#chat">网页内对话</a></td></tr>
 <tr><td>邮箱服务 Agent</td><td>Mail MCP</td><td>按实例隔离只读邮件查询</td><td><a href="cap-mail.html">邮箱</a></td></tr>
 </tbody></table></div>
@@ -82,6 +82,6 @@
 
 <p><a href="architecture.html#browser-agent">技术白皮书：浏览器内 Agent 帧协议 →</a> · <a href="architecture.html#terminal-agent">终端与节点 Agent →</a> · <a href="guide-developer.html">开发者操作手册 →</a></p>
 
-<footer class="footer"><span><a href="cap-llm-server.html">← LLM Server</a></span><span><a href="cap-editor.html">下一篇：连接编辑器 →</a></span></footer>
+<footer class="footer"><span><a href="cap-code-channel.html">← 自定义代码渠道</a></span><span><a href="cap-editor.html">下一篇：连接编辑器 →</a></span></footer>
 </article></main></div>
 </body></html>

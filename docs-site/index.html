@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 智能开发平台：除了 Token，其他的都交给我们。模型中转、Agent、开发环境、远程节点、终端与工具全部内置。">
+  <meta name="description" content="Ai Lubricant 智能开发平台：一个平台串起 AI 全套生态——模型中转、Agent、编辑器接入、代码 review、内网穿透、浏览器控制、手机控制、邮件与安全把控。">
   <title>Ai Lubricant 智能开发平台 · 产品文档</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -10,55 +10,31 @@
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
 <div class="wrap">
   <aside class="sidebar">
-    <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
-    <div class="nav-group">产品</div>
-      <nav>
-        <a href="index.html"><span class="ic">⌂</span>产品首页</a>
-        <a href="capabilities.html"><span class="ic">✦</span>能力中心</a>
-        <a href="solutions.html"><span class="ic">◎</span>场景方案</a>
-        <a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
-      </nav>
-      <div class="nav-group">能力详解</div>
-      <nav>
-        <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a>
-        <a href="cap-agent.html"><span class="ic">⌘</span>Agent</a>
-        <a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a>
-        <a href="cap-node.html"><span class="ic">◇</span>节点</a>
-        <a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a>
-        <a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a>
-        <a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a>
-        <a href="cap-mail.html"><span class="ic">✉</span>邮箱</a>
-        <a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
-      </nav>
-      <div class="nav-group">操作手册</div>
-      <nav>
-        <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a>
-        <a href="users-admin.html"><span class="ic">♙</span>平台管理员</a>
-        <a href="guide-node.html"><span class="ic">◇</span>节点管理员</a>
-        <a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
-      </nav>
-      <div class="nav-group">技术与运维</div>
-      <nav>
-        <a href="users-api.html"><span class="ic">↔</span>API 接入</a>
-        <a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a>
-        <a href="governance.html"><span class="ic">◈</span>安全与治理</a>
-        <a href="deploy.html"><span class="ic">⇩</span>生产部署</a>
-        <a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a>
-        <a href="env-vars.html"><span class="ic">⊧</span>环境变量</a>
-        <a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
-      </nav>
-    </aside>
+  <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
+  <div class="nav-group">产品</div><nav>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+  </nav>
+  <div class="nav-group">能力详解</div><nav>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+  </nav>
+  <div class="nav-group">操作手册</div><nav>
+    <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
+  </nav>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  </nav>
+</aside>
     <main class="main">
       <div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
       <article class="content home-content">
         <header class="product-hero">
           <span class="eyebrow">Ai Lubricant 智能开发平台</span>
-          <h1>除了 Token，<br>其他的都交给我们</h1>
-          <p class="claim">你只需要一份可用的 <strong>LLM Token</strong>。模型中转、Agent、开发环境、远程节点、浏览器终端、文件管理、用量与权限——全部内置。</p>
+          <h1>一个平台，<br>串起 AI 的全套生态</h1>
+          <p class="claim">模型中转、Agent、<strong>编辑器接入</strong>、<strong>代码 review</strong>、远程节点、<strong>内网穿透</strong>、<strong>浏览器控制</strong>、<strong>手机控制</strong>、<strong>手机客户端</strong>、<strong>邮件</strong>与<strong>安全把控</strong>——全部内置、互相咬合、统一治理。不是工具拼盘，是一套能直接跑生产的完整生态。</p>
           <div class="cta-row">
             <a class="cta primary" href="deploy.html">开始部署</a>
             <a class="cta" href="users-api.html">API 接入</a>
-            <a class="cta" href="capabilities.html">能力中心</a>
+            <a class="cta" href="solutions.html">场景方案</a>
             <a class="cta" href="screenshots.html">实机界面</a>
           </div>
         </header>
@@ -71,8 +47,24 @@
         </div>
         <p><a href="deploy.html">完整部署步骤 →</a></p>
 
-        <h2 id="everything">一个平台，接好 AI 的全套系统集成</h2>
-        <p>按九大系统集成组织：LLM Server、Agent、连接编辑器、节点、手机客户端、浏览器插件、Android/iOS 控制、邮箱与安全防护——都在同一个平台上，不需要你自己拼。</p>
+        <h2 id="capabilities">能力中心：九大集成，一页看清</h2>
+        <div class="table-wrap"><table>
+        <thead><tr><th>能力</th><th>核心功能</th><th>解决的问题</th><th>详解</th></tr></thead>
+        <tbody>
+        <tr><td><strong>LLM Server</strong></td><td>OpenAI / Anthropic / Responses 统一入口；同协议直通；多因子选路；六种选路策略；九种冻结；双层限流重试；用量归一；四模式代理；<strong>自定义代码渠道（贴 spec 接任意上游）</strong></td><td>故障账号反复试、丢字段毁缓存、不标准上游接不进来、限流重试自己写</td><td><a href="cap-llm-server.html">查看 →</a></td></tr>
+        <tr><td><strong>Agent</strong></td><td>主/子 Agent 派发；终端、浏览器、网页内、邮箱四种载体；记忆增强；资源显式授权</td><td>Agent 只是一个聊天循环：工具散落、上下文不持续、跨任务从零开始</td><td><a href="cap-agent.html">查看 →</a></td></tr>
+        <tr><td><strong>连接编辑器</strong></td><td>Claude Code / Codex / OpenCode / Cursor CLI / Gemini CLI 接入；多环境选择（分支模式）；<strong>代码 review</strong>（PR 自动审查）；多 task 隔离；Git identity</td><td>Agent 在零散片段上工作、执行环境不持续、PR 没人审</td><td><a href="cap-editor.html">查看 →</a></td></tr>
+        <tr><td><strong>节点</strong></td><td>execution / management / passive_management 三角色；无需 SSH 主动连接；PTY 终端、host exec、文件、HTTP 代理出口；<strong>Agent 安全控制</strong>；TOTP 封存 + 审批</td><td>远程执行要开 SSH 端口、分发维护 SSH Key；NAT 后的机器够不着</td><td><a href="cap-node.html">查看 →</a></td></tr>
+        <tr><td><strong>手机客户端</strong></td><td>任务/项目跟踪；手机发起任务；语音转写；图片与 zip 附件；APK 下载升级</td><td>出门在外只能把需求记下来等回电脑</td><td><a href="cap-mobile.html">查看 →</a></td></tr>
+        <tr><td><strong>浏览器控制</strong></td><td>MV3 扩展接入已登录的真实 Chrome；12 个 CDP 工具；网页内 Agent 对话；两类 token 隔离</td><td>无头脚本每次新起临时实例：没登录态、跑完即丢、脚本写死</td><td><a href="cap-browser.html">查看 →</a></td></tr>
+        <tr><td><strong>Android/iOS 控制</strong></td><td>装平台 <strong>APK</strong> 即可控制手机（<strong>不依赖 ADB</strong>）：读屏、点击、输入、滚动、打开应用；iOS 走 node-ios + WDA</td><td>要操作手机 App 就得自接 ADB/WDA、处理保活和凭据</td><td><a href="cap-device-control.html">查看 →</a></td></tr>
+        <tr><td><strong>邮箱</strong></td><td>邮件读取 MCP；按实例隔离只读；真实邮箱与别名标注；正文长度控制；附件默认元数据</td><td>自接 IMAP、维护登录态、大正文撑爆上下文</td><td><a href="cap-mail.html">查看 →</a></td></tr>
+        <tr><td><strong>安全防护</strong></td><td><strong>API Key 保护</strong>（真正失效/子 Key 归并/常量时间比较）；<strong>MCP 保护</strong>（token 绑实例/审批/吊销）；凭据只存哈希；节点 TOTP 与审批；请求级观测</td><td>Token 交出去收不回、子 Key 绕过总额度、工具凭据泄库、节点连上就执行</td><td><a href="cap-security.html">查看 →</a></td></tr>
+        <tr><td><strong>内网穿透</strong></td><td>frp / cloudflared / nps 三类方案；隧道方案管理页统一配置；任务预览端口一键对外</td><td>NAT 后的服务发不出去、临时暴露端口靠手动开防火墙</td><td><a href="guide-node.html">查看 →</a></td></tr>
+        </tbody>
+        </table></div>
+
+        <h2 id="everything">能力图谱</h2>
         <div class="cap-visual-grid">
           <div class="cap-graph-column">
             <div class="cap-orbit" aria-label="Ai Lubricant 能力图：中心连接九大系统集成枢纽，每个枢纽连接它的特色能力">
@@ -84,17 +76,17 @@
                   <div class="orbit-hub" data-hub="2" data-angle="-10" tabindex="0"><strong>连接编辑器</strong></div>
                   <div class="orbit-hub" data-hub="3" data-angle="30" tabindex="0"><strong>节点</strong></div>
                   <div class="orbit-hub" data-hub="4" data-angle="70" tabindex="0"><strong>手机客户端</strong></div>
-                  <div class="orbit-hub" data-hub="5" data-angle="110" tabindex="0"><strong>浏览器插件</strong></div>
+                  <div class="orbit-hub" data-hub="5" data-angle="110" tabindex="0"><strong>浏览器控制</strong></div>
                   <div class="orbit-hub" data-hub="6" data-angle="150" tabindex="0"><strong>Android/iOS 控制</strong></div>
                   <div class="orbit-hub" data-hub="7" data-angle="190" tabindex="0"><strong>邮箱</strong></div>
                   <div class="orbit-hub" data-hub="8" data-angle="230" tabindex="0"><strong>安全防护</strong></div>
 
                   <div class="orbit-spoke" data-hub="0" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇄</span><span class="orbit-name">同协议直通不丢字段</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎯</span><span class="orbit-name">多因子评分选路</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">九种冻结模式</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">↻</span><span class="orbit-name">双层限流重试</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">四模式代理含节点出口</span></div></div>
-                  <div class="orbit-spoke" data-hub="0" data-i="5"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">客户端模板</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎯</span><span class="orbit-name">六种选路策略</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">⌨</span><span class="orbit-name">自定义代码渠道</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">九种冻结模式</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">↻</span><span class="orbit-name">双层限流重试</span></div></div>
+                  <div class="orbit-spoke" data-hub="0" data-i="5"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">四模式代理含节点出口</span></div></div>
 
                   <div class="orbit-spoke" data-hub="1" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⌘</span><span class="orbit-name">Sub-agent 派发</span></div></div>
                   <div class="orbit-spoke" data-hub="1" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">终端 Agent</span></div></div>
@@ -102,15 +94,17 @@
                   <div class="orbit-spoke" data-hub="1" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✉</span><span class="orbit-name">邮箱服务 Agent</span></div></div>
                   <div class="orbit-spoke" data-hub="1" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧠</span><span class="orbit-name">记忆增强</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="2" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">▣</span><span class="orbit-name">接住 Claude Code/Codex/OpenCode</span></div></div>
-                  <div class="orbit-spoke" data-hub="2" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">多 task 隔离环境</span></div></div>
-                  <div class="orbit-spoke" data-hub="2" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">◎</span><span class="orbit-name">项目/任务/Git identity</span></div></div>
-                  <div class="orbit-spoke" data-hub="2" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">空闲节点接入</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">▣</span><span class="orbit-name">Claude Code / Codex / Cursor</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">✨</span><span class="orbit-name">多环境选择（分支模式）</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔍</span><span class="orbit-name">代码 review（PR 审查）</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">多 task 隔离环境</span></div></div>
+                  <div class="orbit-spoke" data-hub="2" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">◎</span><span class="orbit-name">项目/任务/Git identity</span></div></div>
 
                   <div class="orbit-spoke" data-hub="3" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">◇</span><span class="orbit-name">三种角色</span></div></div>
                   <div class="orbit-spoke" data-hub="3" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔒</span><span class="orbit-name">无需 SSH 主动连接</span></div></div>
-                  <div class="orbit-spoke" data-hub="3" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">PTY / host exec / 文件</span></div></div>
-                  <div class="orbit-spoke" data-hub="3" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">HTTP 代理出口</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🛡</span><span class="orbit-name">Agent 安全控制操作</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">⎙</span><span class="orbit-name">PTY / host exec / 文件</span></div></div>
+                  <div class="orbit-spoke" data-hub="3" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">🌐</span><span class="orbit-name">HTTP 代理出口</span></div></div>
 
                   <div class="orbit-spoke" data-hub="4" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">任务与项目跟踪</span></div></div>
                   <div class="orbit-spoke" data-hub="4" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎙</span><span class="orbit-name">语音转写</span></div></div>
@@ -122,7 +116,7 @@
                   <div class="orbit-spoke" data-hub="5" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">💬</span><span class="orbit-name">网页内 Agent 对话</span></div></div>
                   <div class="orbit-spoke" data-hub="5" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔑</span><span class="orbit-name">两类 token 隔离</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="6" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🤝</span><span class="orbit-name">配对码换 token</span></div></div>
+                  <div class="orbit-spoke" data-hub="6" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">📱</span><span class="orbit-name">装 APK 即控，不依赖 ADB</span></div></div>
                   <div class="orbit-spoke" data-hub="6" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">👆</span><span class="orbit-name">15 个操控命令</span></div></div>
                   <div class="orbit-spoke" data-hub="6" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔌</span><span class="orbit-name">WebSocket v0 协议</span></div></div>
                   <div class="orbit-spoke" data-hub="6" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🍎</span><span class="orbit-name">iOS 走 node-ios + WDA</span></div></div>
@@ -131,10 +125,11 @@
                   <div class="orbit-spoke" data-hub="7" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🏷</span><span class="orbit-name">真实邮箱与别名标注</span></div></div>
                   <div class="orbit-spoke" data-hub="7" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">📎</span><span class="orbit-name">附件默认元数据</span></div></div>
 
-                  <div class="orbit-spoke" data-hub="8" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔑</span><span class="orbit-name">API Key 真正失效</span></div></div>
-                  <div class="orbit-spoke" data-hub="8" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧬</span><span class="orbit-name">子 Key 归并不越权</span></div></div>
-                  <div class="orbit-spoke" data-hub="8" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">token 只存哈希绑实例</span></div></div>
-                  <div class="orbit-spoke" data-hub="8" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点 TOTP 与审批</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔑</span><span class="orbit-name">API Key 保护</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">MCP 保护（token 绑实例）</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧬</span><span class="orbit-name">子 Key 归并不越权</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">凭据只存哈希</span></div></div>
+                  <div class="orbit-spoke" data-hub="8" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点 TOTP 与审批</span></div></div>
 
                   <div class="orbit-core"><strong>Ai Lubricant</strong><span>智能开发平台</span></div>
                 </div>
@@ -155,31 +150,20 @@
 
         <h2 id="you-dont-need">过去你得自己拼，现在开箱即用</h2>
         <div class="table-wrap"><table><thead><tr><th>过去你得自己搞</th><th>这里已经接好</th></tr></thead><tbody>
-          <tr><td>为每个供应商写一套 SDK 和错误处理</td><td>一个入口兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口，同协议直通不丢字段</td></tr>
-          <tr><td>手动切账号、算配额、处理限流和重试</td><td>渠道账号池 + 多因子选路 + 九种冻结模式 + 双层限流重试</td></tr>
+          <tr><td>为每个供应商写一套 SDK 和错误处理</td><td>统一入口兼容三种协议，同协议直通不丢字段；不标准的上游贴个代码渠道就接进来</td></tr>
+          <tr><td>手动切账号、算配额、处理限流和重试</td><td>渠道账号池 + 六种选路策略 + 九种冻结 + 双层限流重试</td></tr>
           <tr><td>自己写 Agent 循环、工具调度和子任务</td><td>Agent 与 Sub-agent、技能、插件、项目提示词、MCP 一并可用</td></tr>
-          <tr><td>准备执行环境、工作目录和代码沙箱</td><td>项目、任务、编辑器、工作区与 Git identity，随时切换环境</td></tr>
-          <tr><td>写 Playwright 脚本跑无头浏览器，跑完即丢</td><td>实时操控你已打开、已登录的真实 Chrome，Cookie 和标签都在</td></tr>
-          <tr><td>为邮件处理和浏览器自动化各写一套集成</td><td>内置 Mail 工具 + CDP 桥接 + 外部 MCP，按实例隔离</td></tr>
-          <tr><td>自己做用量统计、调用日志和权限控制</td><td>API Key 权限额度、请求级实时日志、Token 用量与审计</td></tr>
+          <tr><td>给编码工具改配置、准备执行环境</td><td>Claude Code / Codex / OpenCode / Cursor 只改 base URL；环境按分支模式切换，PR 自动 review</td></tr>
+          <tr><td>内网服务发不出去、临时开防火墙放端口</td><td>内网穿透方案（frp / cloudflared / nps）统一配置，任务预览端口一键对外</td></tr>
+          <tr><td>写 Playwright 脚本跑无头浏览器，跑完即丢</td><td>实时操控你已打开、已登录的真实 Chrome</td></tr>
+          <tr><td>接 ADB / 写脚本才能控制手机</td><td>手机装个 APK 就能被 Agent 读屏和操控，不依赖 ADB</td></tr>
+          <tr><td>自接 IMAP、处理大正文与附件</td><td>内置邮箱工具，按实例隔离只读</td></tr>
+          <tr><td>Token 交出去管不住、审计靠翻日志</td><td>API Key / MCP 全链路保护，请求级观测逐次落库</td></tr>
         </tbody></table></div>
-
-        <h2 id="proof">核心能力与技术特点</h2>
-        <div class="proof-grid">
-          <div class="proof"><span class="proof-ic">⚡</span><div class="proof-body"><strong>同协议直通，不丢字段</strong><p>Anthropic 打 Anthropic 渠道时原样转发，保留 thinking 签名、缓存标记和引用——不归一成内部格式再转出去。</p></div></div>
-          <div class="proof"><span class="proof-ic">🎯</span><div class="proof-body"><strong>独创多因子选路</strong><p>不是轮询或权重随机：连续失败指数降权、窗口熔断、会话亲和、计费滑动偏好、评分全零直接回退——8 个维度实时打分。</p></div></div>
-          <div class="proof"><span class="proof-ic">🔄</span><div class="proof-body"><strong>不管上游怎么返回都做了兼容</strong><p>usage 字段名各异、不报 total、缓存从 input 扣掉、流式带心跳、工具 JSON 转义不同——出口层统一归一，调用方不用自己适配。</p></div></div>
-          <div class="proof"><span class="proof-ic">🧩</span><div class="proof-body"><strong>客户端模板</strong><p>Claude Code、Codex、Cursor、Cline 等编码工具只需改 base URL 指向你的渠道，平台按目标客户端补齐协议、headers 和默认字段。</p></div></div>
-          <div class="proof"><span class="proof-ic">🌐</span><div class="proof-body"><strong>四种代理模式，含节点出口</strong><p>network / url_prefix / direct / node——最后一种直接用你自己的执行节点出网，需要特定地区 IP 时装个节点就行。</p></div></div>
-          <div class="proof"><span class="proof-ic">🖥️</span><div class="proof-body"><strong>实时操控你打开的浏览器</strong><p>不是起一个无头实例跑完就退出——MV3 扩展把已登录的真实 Chrome 接进来，Agent 实时读页、执行 JS、跨标签操作。</p></div></div>
-          <div class="proof"><span class="proof-ic">🔑</span><div class="proof-body"><strong>API Key 真正能失效</strong><p>禁用、过期、用量上限、子 Key 受父约束——不是只有限速，而是可以真正停下来。token 只存哈希，泄库也无法还原。</p></div></div>
-          <div class="proof"><span class="proof-ic">💻</span><div class="proof-body"><strong>闲置机器变算力</strong><p>旧笔记本、办公室台式机装个节点程序就加入——NAT 后面也行，当终端、当编程子端、当代理出口，统一审批撤销。</p></div></div>
-        </div>
-        <p><a href="capabilities.html">逐层看平台准备了什么 →</a> · <a href="architecture.html">看实现取舍（技术白皮书）→</a></p>
 
         <h2 id="roles">按你的用法开始</h2>
         <div class="roles">
-          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我要写代码 / 跑任务</strong><span>项目、任务、聊天、Agent、编辑器、终端与文件。</span></a>
+          <a class="role" href="guide-developer.html"><span class="ico">⌘</span><strong>我要写代码 / 跑任务</strong><span>项目、任务、聊天、Agent、编辑器与 review。</span></a>
           <a class="role" href="users-api.html"><span class="ico">↔</span><strong>我只想调 API</strong><span>OpenAI / Anthropic 兼容接口、SDK 与错误处理。</span></a>
           <a class="role" href="guide-node.html"><span class="ico">◇</span><strong>我要接自己的机器</strong><span>节点接入、审批、终端、文件与节点代理。</span></a>
           <a class="role" href="users-admin.html"><span class="ico">♙</span><strong>我管这套平台</strong><span>渠道、路由、API Key、日志、MCP 与节点。</span></a>
@@ -189,13 +173,13 @@
 
         <h2 id="responsibility">分工说明</h2>
         <div class="table-wrap"><table><thead><tr><th>平台负责</th><th>你负责</th></tr></thead><tbody>
-          <tr><td>模型中转、路由、账号池、限流、重试与用量观测</td><td>提供可用的模型 Token，并遵守其供应商条款与额度</td></tr>
+          <tr><td>模型中转、路由、账号池、限流、重试与观测</td><td>提供合法的模型凭据，并遵守其供应商条款与额度</td></tr>
           <tr><td>Agent、项目工作区、技能、插件、MCP 与任务管理</td><td>决定授权范围，以及外部系统（Git 等）的访问凭据</td></tr>
-          <tr><td>节点连接协议、浏览器终端、文件、命令执行与节点代理</td><td>在要用的机器上安装并运行节点，允许其访问平台</td></tr>
+          <tr><td>节点连接协议、浏览器控制、命令执行与节点代理</td><td>在要用的机器上安装并运行节点，允许其访问平台</td></tr>
           <tr><td>可私有化部署的各个组件与运维接口</td><td>自建时负责数据库、反向代理、TLS、备份与密钥保管</td></tr>
         </tbody></table></div>
 
-        <footer class="footer"><span>Ai Lubricant 智能开发平台 · 独立产品文档</span><span><a href="deploy.html">开始部署 →</a></span></footer>
+        <footer class="footer"><span>Ai Lubricant 智能开发平台 · 独立产品文档</span><span><a href="solutions.html">下一篇：场景方案 →</a></span></footer>
       </article>
     </main>
   </div>

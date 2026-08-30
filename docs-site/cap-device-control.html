@@ -12,40 +12,49 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
-  <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>Android/iOS 控制</h1><p class="desc">把 Android 手机（和 iOS 设备）接入 MCP：读取屏幕树/截图，下发点击、输入、滚动、打开应用等命令。Agent 通过授权的 device_id 操控你配对的真实手机。</p></header>
+<header class="hero"><h1>Android/iOS 控制</h1><p class="desc">Android 手机安装平台控制 APK 后直接接入 MCP——<strong>不依赖 ADB、不需要 USB 调试</strong>。Agent 可读取屏幕树/截图，下发点击、输入、滚动、打开应用等命令；iOS 由 node-ios + WebDriverAgent 驱动。</p></header>
 
 <div class="table-wrap"><table>
-<thead><tr><th>问题</th><th>自己接 ADB / WDA</th><th>device-control MCP</th></tr></thead>
+<thead><tr><th>问题</th><th>传统 ADB / WDA 自动化</th><th>Ai Lubricant 手机控制</th></tr></thead>
 <tbody>
-<tr><td>接入成本</td><td>自己接 ADB / WebDriverAgent、写驱动</td><td>配对码换 token，一次配对即被 Agent 调用</td></tr>
+<tr><td>Android 接入</td><td>开 USB 调试、连 ADB、电脑常驻</td><td><strong>手机安装控制 APK</strong>，App 主动联网接平台；不依赖 ADB</td></tr>
+<tr><td>远程控制</td><td>ADB 端口/USB 线限制，NAT 后难用</td><td>WebSocket 长连接，手机只需能出网</td></tr>
 <tr><td>连接保活</td><td>半开连接锁死，要自己处理</td><td>新连接踢旧（last-writer-wins），半开不锁死</td></tr>
 <tr><td>凭据管理</td><td>凭据落在脚本/设备里</td><td>设备 token 只存 sha256，吊销即断（close 4003）</td></tr>
 <tr><td>命令覆盖</td><td>自己封装每条指令</td><td>15 个标准操控命令 + 屏幕树读取</td></tr>
 </tbody>
 </table></div>
 
-<h2 id="pair">功能：配对码换 token</h2>
+<h2 id="android-apk">功能：Android 控制 APK（非 ADB）</h2>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
+<tr><td>安装方式</td><td>把平台提供的控制 APK 安装到 Android 手机；不要求电脑安装 adb，不要求 USB 调试</td></tr>
+<tr><td>连接方式</td><td>APK 主动连接 <code>/mcp/device-control/ws/device</code>；蜂窝/WiFi 切换后自动重连</td></tr>
+<tr><td>设备识别</td><td>APK 注册 device_id、平台、系统版本、机型、屏幕与 capabilities；Agent 只操作被授权的 device_id</td></tr>
+<tr><td>吊销</td><td>前端解除设备后活连接立即 close 4003，APK 擦除凭据并停止重连</td></tr>
+</tbody></table></div>
+
+<h2 id="connect">接入步骤</h2>
 <ol>
-<li><strong>创建设备实例：</strong>在用户侧「我的工具」新建设备控制实例，点「生成配对码」。配对码 <strong>10 分钟内有效且只能使用一次</strong>（Redis <code>SET NX EX</code> + <code>GETDEL</code>）。</li>
-<li><strong>手机端配对：</strong>Android App 输入服务器地址和配对码。地址可填域名（<code>https://host</code>）或完整路径（<code>https://host/mcp/device-control</code>），App 会先试原地址，不通再补 <code>/mcp/device-control</code>。</li>
-<li><strong>授权给 Agent：</strong>把该实例授权给需要用手机的 Agent；Agent 通过资源授权获得 <code>device_id</code>。</li>
-<li><strong>解除配对：</strong>清除服务端 token_hash 并停用设备；在线设备收到 close 4003，App 擦除凭据并停止重连。</li>
+<li>在用户侧「我的工具」新建设备控制实例，生成一次性连接码。</li>
+<li>Android 手机安装并打开控制 APK，填写服务器地址与连接码。地址可填域名（<code>https://host</code>）或完整路径（<code>https://host/mcp/device-control</code>）。</li>
+<li>APK 完成登记并建立 WebSocket 长连接后，把该设备实例授权给需要用手机的 Agent。</li>
+<li>Agent 通过授权的 MCP token 获得 <code>device_id</code> 并调用控制命令。</li>
 </ol>
-<div class="danger"><strong>设备 token ≠ MCP 访问 token</strong>手机端只用配对后返回的<strong>设备 token</strong>（连 WebSocket 时鉴权）；Agent 调用 MCP 用的是<strong>MCP 访问 token</strong>。设备 token 只存 sha256，泄库也无法还原。</div>
+<div class="danger"><strong>设备连接凭据 ≠ MCP 访问 token</strong>APK 用设备凭据连 WebSocket；Agent 调用 MCP 用独立的 MCP token。二者不能混用，设备凭据只存 sha256。</div>
 
 <h2 id="commands">功能：15 个操控命令</h2>
 <div class="table-wrap"><table><thead><tr><th>命令</th><th>行为</th></tr></thead><tbody>
@@ -84,7 +93,7 @@
 <tr><td><code>node-ios pair --server URL --code CODE --udid X</code></td><td>兑换配对码（纯 HTTP，无需连真机），写 0600 凭据并登记设备</td></tr>
 <tr><td><code>node-ios run</code></td><td>按配置为每台设备起一个连接循环；无设备时记 "no iOS device found" 并保活</td></tr>
 </tbody></table></div>
-<div class="warn"><strong>两套栈不要混淆</strong>「节点」(<a href="cap-node.html">cap-node</a>) 主动连 NodeConnect、TOTP 鉴权、跑 CLI/终端/代理；「Android/iOS 控制」(本页) 主动连 device-control WS、配对码换 token、读屏下发操控命令。协议、鉴权、用途都不同，是两套独立栈。</div>
+<div class="warn"><strong>两套栈不要混淆</strong>「节点」(<a href="cap-node.html">cap-node</a>) 主动连 NodeConnect、TOTP 鉴权、跑 CLI/终端/代理；「Android/iOS 控制」(本页) 由 Android 控制 APK 或 node-ios 主动连 device-control WS，读屏并下发操控命令。协议、鉴权、用途都不同，是两套独立栈。</div>
 
 <h2 id="diff">与 CDP 桥接的结构差异</h2>
 <div class="table-wrap"><table><thead><tr><th></th><th>CDP 浏览器桥接</th><th>device-control 手机</th></tr></thead><tbody>
@@ -94,8 +103,8 @@
 <tr><td>用途</td><td>操作已登录网页</td><td>操作手机 App 与系统</td></tr>
 </tbody></table></div>
 
-<p><a href="governance.html#tools">device token / MCP token 隔离治理 →</a> · <a href="cap-browser.html">浏览器插件（CDP）详解 →</a></p>
+<p><a href="governance.html#tools">device token / MCP token 隔离治理 →</a> · <a href="cap-browser.html">浏览器控制（CDP）详解 →</a></p>
 
-<footer class="footer"><span><a href="cap-browser.html">← 浏览器插件</a></span><span><a href="cap-mail.html">下一篇：邮箱 →</a></span></footer>
+<footer class="footer"><span><a href="cap-browser.html">← 浏览器控制</a></span><span><a href="cap-mail.html">下一篇：邮箱 →</a></span></footer>
 </article></main></div>
 </body></html>

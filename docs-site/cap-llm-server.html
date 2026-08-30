@@ -12,16 +12,16 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="capabilities.html"><span class="ic">✦</span>能力中心</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器插件</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
   </nav>
-  <div class="nav-group">技术与运维</div><nav>
-    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
+  <div class="nav-group">部署与接入</div><nav>
+    <a href="users-api.html"><span class="ic">↔</span>API 接入</a><a href="governance.html"><span class="ic">◈</span>安全与治理</a><a href="deploy.html"><span class="ic">⇩</span>生产部署</a><a href="desktop.html"><span class="ic">▭</span>Windows 桌面版</a><a href="architecture.html"><span class="ic">⚖</span>技术白皮书</a><a href="env-vars.html"><span class="ic">⊧</span>环境变量</a><a href="local-debug.html"><span class="ic">⚙</span>本地调试</a>
   </nav>
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
@@ -83,7 +83,7 @@
 <tr><td>连续成功让权</td><td>避免单账号被打爆，成功若干次后让位给池中其他账号</td></tr>
 <tr><td>短期成功率与延迟</td><td>把最近真实表现纳入评分，快且稳的账号自然胜出</td></tr>
 </tbody></table></div>
-<h3>六种策略，按 API Key 分别指定</h3>
+<h3>六种渠道选路策略，按 API Key 分别指定</h3>
 <p>顺序 / 成员随机 / 按模型随机 / 全局随机 / <strong>智能</strong>（默认，多因子评分）/ <strong>快速智能</strong>（速度主导并保留少量探索）。同一套渠道池可同时服务"要最稳"和"要最快"两类业务。</p>
 <div class="info"><strong>评分全零就不再试探</strong>所有候选被冻结、熔断或额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429。</div>
 
@@ -96,8 +96,10 @@
 <li><strong>上下文超限归一：</strong>prompt_too_long / context_length_exceeded 统一成 400，不当作可重试错误反复消耗候选。</li>
 </ul>
 
-<h2 id="custom">功能：自定义渠道与多协议链路</h2>
+<h2 id="custom">功能：自定义代码渠道 + 多协议链路</h2>
+<p>不标准的上游不用等平台发版：在渠道「源码」Tab 贴一个 spec 类即可接入，保存即热更新。只写要改变的部分，其余沿用配置驱动实现。</p>
 <div class="table-wrap"><table><thead><tr><th>可配置项</th><th>用途</th></tr></thead><tbody>
+<tr><td><a href="cap-code-channel.html"><strong>代码渠道（spec 类）</strong></a></td><td>贴 Python 类接任意上游：兼容接口、设备码、账密登录、非标 SSE、动态地址；13 类场景各有单钩子写法</td></tr>
 <tr><td>base URL、对话/模型列表路径</td><td>接入任何路径约定不同的兼容服务</td></tr>
 <tr><td>认证头风格</td><td>Bearer、x-api-key、自定义头三种风格</td></tr>
 <tr><td>多协议链路（chat_protocols）</td><td><strong>同一渠道配多条协议行</strong>，各自协议/路径/流式形态/客户端模板；按请求协议同协议优先选行</td></tr>
@@ -148,6 +150,6 @@ URL： https://proxy.example.com
 
 <p><a href="architecture.html#gateway">技术白皮书：协议直通与选路熔断实现 →</a> · <a href="users-api.html">API 接入方式 →</a> · <a href="users-admin.html#channel-workflow">管理员渠道配置 →</a></p>
 
-<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-agent.html">下一篇：Agent →</a></span></footer>
+<footer class="footer"><span><a href="screenshots.html">← 实机界面</a></span><span><a href="cap-code-channel.html">下一篇：自定义代码渠道 →</a></span></footer>
 </article></main></div>
 </body></html>
