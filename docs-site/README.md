@@ -72,6 +72,27 @@ server {
 
 文档站自身不需要反向代理到 Ai Lubricant 后端；操作手册中的 API 地址、端口和命令只是被记录系统的使用说明。
 
+### Cloudflare Pages 部署
+
+文档站通过 Wrangler 直接上传发布（仓库 origin 是自建 Git 服务，Cloudflare 无法做 Git 直连集成）。仓库根的 `wrangler.toml` 已声明 `pages_build_output_dir = "docs-site"`；`docs-site/_headers` 提供 Pages 端的安全响应头与资产缓存策略，随目录一起上传。
+
+```bash
+# 1. 认证（二选一）
+npx wrangler login                       # 浏览器授权
+# 或设置环境变量 CLOUDFLARE_API_TOKEN 与 CLOUDFLARE_ACCOUNT_ID
+
+# 2. 首次创建 Pages 项目（只做一次）
+npx wrangler pages project create ai-lubricant-docs --production-branch=master
+
+# 3. 预览部署（不进生产域名）
+npx wrangler pages deploy docs-site --branch=preview
+
+# 4. 生产部署
+npx wrangler pages deploy docs-site --branch=master
+```
+
+注意：`--branch` 必须显式指定，与项目创建时的 `--production-branch=master` 一致才进生产域名，避免误发预览版本。Pages 只托管本文档静态站，不反代 Ai Lubricant 后端；`assets/cloudflare-url-proxy-worker.js` 只是页面提供的可下载示例文件，不是站点运行时，不要把它配置成 Pages Function 或 Worker。
+
 ## 实机截图
 
 当前已收录 45 张管理端（`/manager`）实机截图，按页面主题存放在：
