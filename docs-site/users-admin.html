@@ -55,8 +55,8 @@ bootstrap_admin_name = admin</code></pre>
 </ol>
 <div class="warn"><strong>凭据与测试边界</strong>Cookie、Bearer/refresh token、账号密码只进入安全字段。测试入参在入口一次构造，dispatch 不应加临时补丁；测试结束后撤销临时凭据。</div>
 <div class="shot-grid">
-<figure class="shot" data-shot="manager-channels.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/channels</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-channels.png" alt="Ai Lubricant 渠道列表" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>多 Provider、渠道与运行状态<br><code>manager-channels.png</code></div></div><figcaption><b>渠道中心：</b>统一管理模型供应来源，而不是让每个应用保存上游配置。</figcaption></figure>
-<figure class="shot" data-shot="manager-channel-accounts.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">渠道账号池</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-channel-accounts.png" alt="渠道账号池配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>账号、健康、模型、限流与能力配置<br><code>manager-channel-accounts.png</code></div></div><figcaption><b>账号池：</b>同渠道多个账号参与路由、限流与故障切换。</figcaption></figure>
+<figure class="shot" data-shot="channels/channels-list.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/channels</span></div><button class="shot-open" type="button"><img src="assets/screenshots/channels/channels-list.png" alt="Ai Lubricant 渠道列表" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>多 Provider、渠道与运行状态<br><code>channels/channels-list.png</code></div></div><figcaption><b>渠道中心：</b>统一管理模型供应来源，而不是让每个应用保存上游配置。</figcaption></figure>
+<figure class="shot" data-shot="channels/channel-dialog-01.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">渠道账号池</span></div><button class="shot-open" type="button"><img src="assets/screenshots/channels/channel-dialog-01.png" alt="渠道账号池配置" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>账号、健康、模型、限流与能力配置<br><code>channels/channel-dialog-01.png</code></div></div><figcaption><b>账号池：</b>同渠道多个账号参与路由、限流与故障切换。</figcaption></figure>
 </div>
 
 <h2 id="routing">4. 配置模型路由</h2>
@@ -69,7 +69,7 @@ bootstrap_admin_name = admin</code></pre>
 <li>在请求日志确认实际 routed model、Provider、account 和 request path。</li>
 </ol>
 <p>账号选择会综合启停、认证、冷却、限流、配额、优先级、权重和渠道评分。评分全部为零时交给模型组回退或返回 429，不用 LRU 反复探测故障渠道。</p>
-<figure class="shot" data-shot="manager-model-routing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/model-routing</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-model-routing.png" alt="Ai Lubricant 模型路由" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>对外模型、模型组、渠道与账号路由<br><code>manager-model-routing.png</code></div></div><figcaption><b>业务解耦：</b>客户端使用稳定模型名，供应商和账号变化由管理员在平台内处理。</figcaption></figure>
+<figure class="shot" data-shot="model-metadata/model-metadata-list.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/model-routing</span></div><button class="shot-open" type="button"><img src="assets/screenshots/model-metadata/model-metadata-list.png" alt="Ai Lubricant 模型路由" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>对外模型、模型组、渠道与账号路由<br><code>model-metadata/model-metadata-list.png</code></div></div><figcaption><b>业务解耦：</b>客户端使用稳定模型名，供应商和账号变化由管理员在平台内处理。</figcaption></figure>
 
 <h2 id="keys">5. API Key 生命周期</h2>
 <h3>创建与授权</h3>
@@ -87,7 +87,7 @@ bootstrap_admin_name = admin</code></pre>
 <li>定期清理闲置 Key、离职用户和下线项目。</li>
 </ul>
 <div class="danger"><strong>生产不可关闭全局 Key 校验</strong><code>api_keys_enabled()</code> 关闭时模型 API 主链路可接受无 Key 请求，只适合隔离调试环境。</div>
-<figure class="shot" data-shot="manager-api-keys.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/api-keys</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-api-keys.png" alt="API Key 权限与额度管理" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>模型/渠道权限、额度、状态与使用量<br><code>manager-api-keys.png</code></div></div><figcaption><b>将 Token 变成治理单元：</b>应用只拿到平台 Key，实际模型凭据留在渠道账号池。</figcaption></figure>
+<figure class="shot" data-shot="api-keys/api-keys-list.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/api-keys</span></div><button class="shot-open" type="button"><img src="assets/screenshots/api-keys/api-keys-list.png" alt="API Key 权限与额度管理" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>模型/渠道权限、额度、状态与使用量<br><code>api-keys/api-keys-list.png</code></div></div><figcaption><b>将 Token 变成治理单元：</b>应用只拿到平台 Key，实际模型凭据留在渠道账号池。</figcaption></figure>
 
 <h2 id="logs">6. 用请求日志定位问题</h2>
 <p>请求日志不是简单访问记录；它关联一次客户端请求和多次渠道尝试：</p>
@@ -98,8 +98,8 @@ bootstrap_admin_name = admin</code></pre>
 </ul>
 <p>排障先从客户端 request ID 进入详情，按时间顺序查看每次渠道尝试；不要只看最终错误。</p>
 <div class="shot-grid">
-<figure class="shot" data-shot="manager-request-logs.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/request-logs</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-logs.png" alt="Ai Lubricant 请求日志" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>模型、渠道、状态、耗时与 Token<br><code>manager-request-logs.png</code></div></div><figcaption><b>列表定位：</b>按模型、Provider、状态和 Key 找到异常请求。</figcaption></figure>
-<figure class="shot" data-shot="manager-request-log-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-request-log-detail.png" alt="请求路由与渠道尝试详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>渠道请求路径、重试、错误与用量<br><code>manager-request-log-detail.png</code></div></div><figcaption><b>请求级证据：</b>查看一次请求在多个渠道账号之间的真实路径。</figcaption></figure>
+<figure class="shot" data-shot="request-logs/request-logs-list.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/request-logs</span></div><button class="shot-open" type="button"><img src="assets/screenshots/request-logs/request-logs-list.png" alt="Ai Lubricant 请求日志" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>模型、渠道、状态、耗时与 Token<br><code>request-logs/request-logs-list.png</code></div></div><figcaption><b>列表定位：</b>按模型、Provider、状态和 Key 找到异常请求。</figcaption></figure>
+<figure class="shot" data-shot="request-logs/request-log-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/request-logs/request-log-detail.png" alt="请求路由与渠道尝试详情" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>渠道请求路径、重试、错误与用量<br><code>request-logs/request-log-detail.png</code></div></div><figcaption><b>请求级证据：</b>查看一次请求在多个渠道账号之间的真实路径。</figcaption></figure>
 </div>
 
 <h2 id="mcp">7. 管理 MCP 与内置工具</h2>
@@ -117,7 +117,6 @@ bootstrap_admin_name = admin</code></pre>
 <li>Chrome 扩展 connection token 只用于 WebSocket 握手，不是 MCP access token。</li>
 <li>Mail token 只能访问自己的实例；插件按 instance key 过滤上游账户。</li>
 </ul>
-<figure class="shot" data-shot="manager-mcp-market.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/mcp-market</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-mcp-market.png" alt="Ai Lubricant MCP 市场" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>内置插件、远程 MCP、版本与状态<br><code>manager-mcp-market.png</code></div></div><figcaption><b>工具供给：</b>管理员提供平台能力，用户和 Agent 按作用域与 token 使用。</figcaption></figure>
 
 <h2 id="nodes">8. 节点治理</h2>
 <ul>

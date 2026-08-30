@@ -108,7 +108,7 @@ curl http://127.0.0.1:8003/health</code></pre>
 <li>按业务需要设置节点 capacity，避免单节点过载。</li>
 <li>查看心跳和活跃会话；超过 60 秒无心跳，控制服务 reaper 会移除该连接。</li>
 </ol>
-<figure class="shot" data-shot="manager-node-status.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-status.png" alt="Ai Lubricant 节点状态与容量" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>审批、角色、能力、版本、容量与会话<br><code>manager-node-status.png</code></div></div><figcaption><b>审批后才能调度：</b>在线不等于可执行，管理员先核对身份和能力，再开放生产任务。</figcaption></figure>
+<figure class="shot" data-shot="nodes/node-detail.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/nodes/node-detail.png" alt="Ai Lubricant 节点状态与容量" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>审批、角色、能力、版本、容量与会话<br><code>nodes/node-detail.png</code></div></div><figcaption><b>审批后才能调度：</b>在线不等于可执行，管理员先核对身份和能力，再开放生产任务。</figcaption></figure>
 
 <h2 id="terminal">6. 浏览器节点终端</h2>
 <ol>
@@ -119,7 +119,6 @@ curl http://127.0.0.1:8003/health</code></pre>
 <li>键盘输入与窗口 resize 通过帧下发；关闭页面/终端后节点结束 shell 并释放 PTY。</li>
 </ol>
 <p>终端默认从节点用户 home 目录启动；可指定 shell/cwd。节点断开时会 CloseAll，避免遗留 orphan shell。</p>
-<figure class="shot" data-shot="manager-node-terminal.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点终端</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-terminal.png" alt="浏览器节点 PTY 终端" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>浏览器 WebSocket → 控制服务 → NodeConnect → 本机 PTY<br><code>manager-node-terminal.png</code></div></div><figcaption><b>无需 SSH 的核心证据：</b>终端通过节点主动连接工作，平台不拨入节点 22 端口。</figcaption></figure>
 
 <h2 id="files">7. 文件、Host Exec 与节点代理</h2>
 <h3>文件/工作区</h3>

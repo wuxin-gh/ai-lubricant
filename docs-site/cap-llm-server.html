@@ -107,6 +107,22 @@
 </ul>
 <div class="note"><strong>node 模式的价值</strong>已接进来的节点除了跑任务还能直接当出口。需某地区 IP 时在那台机器装个节点即可，不必额外采购代理。详见 <a href="cap-node.html">节点能力详解</a>。</div>
 
+<h3 id="proxy-cloudflare">搭建方式：Cloudflare Workers</h3>
+<p>可以把一个 Cloudflare Worker 作为 <code>url_prefix</code> 的转发入口：Worker 接收平台拼接后的完整上游 URL，再按你的规则转发请求。适合不想维护常驻服务器、且上游允许从 Cloudflare 出口访问的场景。</p>
+<ol>
+<li>在 Cloudflare Dashboard 打开 <strong>Workers &amp; Pages → Create application → Create Worker</strong>，创建一个新的 Worker。</li>
+<li>下载本页附带的 <a href="assets/cloudflare-url-proxy-worker.js" download><code>cloudflare-url-proxy-worker.js</code></a>，把其中的 Worker 代码粘贴到编辑器并部署。</li>
+<li>为 Worker 绑定一个专用域名或 routes，确认 HTTPS 地址，例如 <code>https://proxy.example.com</code>。不要把带真实上游密钥的 URL 写进公开代码或日志。</li>
+<li>在管理端进入<strong>代理池</strong>，新增代理条目：模式选 <code>url_prefix</code>，URL 填 Worker 地址（不要在末尾加 <code>/</code>），用户名和密码留空；再把条目绑定到需要经过该出口的渠道账号。</li>
+<li>先用低风险渠道发起一次模型列表或测试请求，检查 Worker 日志、上游响应状态和流式响应是否完整，再投入生产流量。</li>
+</ol>
+<pre><code>代理池条目
+模式：url_prefix
+URL： https://proxy.example.com
+用户名：留空
+密码：留空</code></pre>
+<div class="warn"><strong>安全与兼容性</strong>Worker 必须限制可用来源、目标域名和请求方法，并妥善处理超时、响应头、SSE 流和错误状态；否则可能变成开放代理或泄露上游凭据。Cloudflare Worker 的出口 IP、配额、请求体/响应体限制和上游服务条款也需要单独确认。管理端「添加代理」弹框的 URL 前缀模式内嵌了同一份 Worker 源码与部署步骤。</div>
+
 <h2 id="usage">特色：用量口径归一</h2>
 <ul>
 <li><strong>total = 输入 + 输出。</strong>缓存读、缓存写是输入 token 明细子集，不额外计入 total；不采信上游自报 total，一律用 prompt + completion 重算。</li>

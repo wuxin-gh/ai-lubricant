@@ -52,7 +52,6 @@
 </ol>
 <h3>预期结果</h3>
 <p>项目详情能看到任务与编辑器；后续任务、聊天或 Agent 会话能够引用项目上下文。</p>
-<figure class="shot" data-shot="console-project.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目详情</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-project.png" alt="Ai Lubricant 项目详情" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>项目、任务、编辑器与资源<br><code>console-project.png</code></div></div><figcaption><b>项目不是文件夹列表：</b>它把任务、执行环境、提示词和协作边界组织为持续上下文。</figcaption></figure>
 
 <h2 id="task">3. 任务：让 Agent 持续推进目标</h2>
 <h3>创建任务</h3>
@@ -77,7 +76,6 @@
 <li>节点断开或 Provider 不可用时，任务会显示明确失败/等待状态；不要重复提交多个相同任务。</li>
 <li>完成后先审查代码 diff、终端输出和测试结果，再决定合并或发布。</li>
 </ul>
-<figure class="shot" data-shot="console-task-agent-trace.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">任务执行轨迹</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-task-agent-trace.png" alt="任务中的 Agent 执行轨迹" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>计划、消息、工具调用、终端与产物<br><code>console-task-agent-trace.png</code></div></div><figcaption><b>验收重点：</b>不要只看 Agent 的最终总结；核对实际改动、命令输出和测试结果。</figcaption></figure>
 
 <h2 id="chat">4. 模型聊天：统一使用被授权模型</h2>
 <ol>
@@ -87,7 +85,6 @@
 <li>流式响应由后端统一网关提供；前端不会直接持有上游 Provider Token。</li>
 </ol>
 <div class="note"><strong>聊天也走生产主链路</strong>前端只提交 <code>api_key_id</code>，后端按当前用户权限解析真实 Key；路由、限流、日志和用量与 API 调用使用同一口径。</div>
-<figure class="shot" data-shot="console-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/chat</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-chat.png" alt="Ai Lubricant 模型聊天" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>API Key、模型选择与统一聊天<br><code>console-chat.png</code></div></div><figcaption><b>统一入口：</b>用户只选择平台授权的模型，不接触上游账号凭据。</figcaption></figure>
 
 <h2 id="agent">5. Agent：组合模型、提示词与工具</h2>
 <h3>使用已有 Agent</h3>
@@ -105,10 +102,6 @@
 <li><strong>技能/插件/MCP：</strong>只选择需要的资源；平台提供的资源不会自动全部注入。</li>
 <li><strong>工作区：</strong>限制 allowed roots 和 denied patterns，避免 Agent 访问无关目录。</li>
 </ul>
-<div class="shot-grid">
-<figure class="shot" data-shot="console-agent-chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/agent-chat</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-chat.png" alt="Ai Lubricant Agent 对话" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>Agent 选择、对话与持续会话<br><code>console-agent-chat.png</code></div></div><figcaption><b>持续会话：</b>Agent 围绕角色和工具持续工作，而不是一次性问答。</figcaption></figure>
-<figure class="shot" data-shot="console-agent-config.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Agent 配置</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-agent-config.png" alt="Agent 模型、技能与 MCP 配置" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>主/子模型、提示词、技能、插件与 MCP<br><code>console-agent-config.png</code></div></div><figcaption><b>最小权限：</b>Agent 的能力来自显式选择的模型和工具，运行时再按当前用户校验。</figcaption></figure>
-</div>
 
 <h2 id="editor">6. 项目编辑器与会话</h2>
 <ol>
@@ -118,7 +111,6 @@
 <li>完成工作后停止不再使用的会话，释放节点容量。</li>
 </ol>
 <p>编辑器与项目一对一关联；历史 <code>/console/project/:projectId/editor/:editorId</code> 链接会重定向到新的顶层编辑器路由。</p>
-<figure class="shot" data-shot="console-editor.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">项目编辑器</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-editor.png" alt="Ai Lubricant 项目编辑器" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>会话、工作区、代码与终端<br><code>console-editor.png</code></div></div><figcaption><b>项目内编辑器：</b>编辑环境、终端和任务共享项目上下文。</figcaption></figure>
 
 <h2 id="terminal">7. 终端与文件：无需自行准备 SSH/SFTP</h2>
 <h3>终端</h3>
@@ -135,10 +127,6 @@
 <li>路径与文件内容遵循后端权限和工作区边界；不要访问项目之外的敏感目录。</li>
 </ol>
 <div class="info"><strong>“无需 SSH”的准确含义</strong>日常平台链路不需要用户开放 22 端口、准备 SSH Key 或自行安装 SFTP 工具；节点管理员仍需预先安装节点程序，并正确配置操作系统权限与出站网络。</div>
-<div class="shot-grid">
-<figure class="shot" data-shot="manager-node-terminal.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">节点终端</span></div><button class="shot-open" type="button"><img src="assets/screenshots/manager-node-terminal.png" alt="浏览器节点 PTY 终端" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>浏览器直接使用远程节点 PTY<br><code>manager-node-terminal.png</code></div></div><figcaption><b>浏览器终端：</b>终端复用节点主动连接，不分发 SSH Key。</figcaption></figure>
-<figure class="shot" data-shot="console-files.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/files</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-files.png" alt="Ai Lubricant 文件管理" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>节点/工作区文件浏览与编辑<br><code>console-files.png</code></div></div><figcaption><b>文件管理：</b>在工作区边界内浏览和编辑文件，不需要单独 SFTP。</figcaption></figure>
-</div>
 
 <h2 id="resources">8. 内置资源与 MCP</h2>
 <ul>
@@ -148,7 +136,6 @@
 <li>Mail 工具只读查询被授权实例，无法跨实例读取其他用户邮箱。</li>
 <li>把资源加入 Agent 前先测试工具清单与作用域；任务结束后撤销临时 token。</li>
 </ul>
-<figure class="shot" data-shot="console-resources.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/console/resources</span></div><button class="shot-open" type="button"><img src="assets/screenshots/console-resources.png" alt="用户内置工具资源" loading="lazy"></button><div class="pending"><span class="tag">实机截图待补</span><br>CDP、Mail 与作用域隔离<br><code>console-resources.png</code></div></div><figcaption><b>资源实例：</b>Agent 获得的是当前用户授权的具体浏览器或邮箱实例。</figcaption></figure>
 
 <h2 id="safety">9. 开发者安全与验收清单</h2>
 <ul>

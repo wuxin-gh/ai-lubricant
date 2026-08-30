@@ -19,7 +19,7 @@
 
 ### 能力详解
 
-- `cap-llm-server.html`：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一、四模式代理
+- `cap-llm-server.html`：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一、四模式代理；含 Cloudflare Workers URL 代理搭建说明与 JS 占位文件
 - `cap-agent.html`：主/子 Agent、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强
 - `cap-editor.html`：Claude Code/Codex/OpenCode 等主流 CLI 接入、项目与任务上下文、多 task 隔离
 - `cap-node.html`：三角色、无需 SSH 主动连接、PTY/host exec/文件/HTTP 代理出口、TOTP 封存
@@ -72,15 +72,26 @@ server {
 
 文档站自身不需要反向代理到 Ai Lubricant 后端；操作手册中的 API 地址、端口和命令只是被记录系统的使用说明。
 
-## 截图占位规则
+## 实机截图
 
-产品页面已经预留当前实机截图位，图片统一放在：
+当前已收录 45 张管理端（`/manager`）实机截图，按页面主题存放在：
 
 ```text
 docs-site/assets/screenshots/
+├── overview/        管理端总览
+├── data-dashboard/  数据仪表盘与用量
+├── members/         成员管理
+├── channels/        渠道与账号配置
+├── model-metadata/  模型元数据
+├── api-keys/        API Key 与权限
+├── request-logs/    请求日志
+├── security/        安全设置
+├── proxy-pool/      代理池
+├── nodes/           节点管理
+└── tunnel-schemes/  隧道方案
 ```
 
-例如补入 `manager-nodes.png` 后，首页、能力中心、管理员手册和截图画廊中的对应占位会自动显示真实图片；无需修改 HTML。图片加载失败时会保留“实机截图待补”占位，因此截图未就绪时文档仍可发布。
+文件名使用小写、短横线的语义化命名（如 `nodes/nodes-list.png`），发布时必须保留目录结构。新增或替换截图时需同步更新对应页面的 `src`、`alt` 与图注，并先完成脱敏审核；当前资产集不含 Console、Agent、编辑器或移动端界面，不得用管理端截图冒充。详见 `assets/screenshots/README.md`。
 
 截图发布前必须检查并遮盖：
 
