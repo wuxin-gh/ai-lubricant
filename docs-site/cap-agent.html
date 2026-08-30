@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -36,6 +36,7 @@
 <tr><td>凭据安全</td><td>凭据贴进提示词或环境变量</td><td>走平台凭据链路，提示词不碰秘密；token 绑实例隔离</td></tr>
 <tr><td>多用户</td><td>单人单进程，跨用户串台</td><td>按发起用户校验 Key 与资源权限</td></tr>
 <tr><td>跨任务积累</td><td>每次从零开始</td><td>记忆增强：长期记忆按场景路由、按预算裁剪</td></tr>
+<tr><td>无人值守</td><td>只能等人发消息</td><td>内置定时任务：cron / repeat 触发，按任务选模型，可立即运行、启停、更新、审批脚本</td></tr>
 </tbody>
 </table></div>
 
@@ -55,6 +56,15 @@
 <tr><td>资源显式选择</td><td>技能、插件、MCP 由用户或管理员授权后才注入；Agent 拿到的始终是被明确选择过的资源</td></tr>
 <tr><td>工具执行闭环</td><td>终端、文件、浏览器和外部 MCP 的结果回到同一任务流作为上下文</td></tr>
 <tr><td>使用者身份隔离</td><td>平台 Agent 可多人可见，但运行时按当前发起用户校验 API Key 与资源权限</td></tr>
+</tbody></table></div>
+
+<h2 id="scheduled">功能：定时任务</h2>
+<p>Agent 不只是被动应答——平台内置调度器（APScheduler），给 Agent 挂上 cron 或 repeat 触发器即可无人值守跑批：</p>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
+<tr><td>触发方式</td><td>cron 表达式或 repeat 间隔；任务级可覆盖，同一个 Agent 的不同定时任务可各用一个模型</td></tr>
+<tr><td>专属模型/Key</td><td>定时任务默认绑定独立的 scheduled_api_key_id / scheduled_model（无人值守常要换更便宜/更稳的模型），空则回退主 Agent 配置</td></tr>
+<tr><td>任务管理</td><td>列表 / 创建 / 更新 / 删除 / 启停 / <strong>立即运行</strong>（run_now）；脚本型任务执行前需审批（approve-script）</td></tr>
+<tr><td>Agent 自助创建</td><td>Agent 运行时可通过 scheduler 工具自建定时任务（create / list / cancel / run_now，按 SOP 约束），归属发起用户</td></tr>
 </tbody></table></div>
 
 <h2 id="memory">功能：记忆增强</h2>

@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -83,6 +83,17 @@
 <tr><td>Git 凭据托管</td><td>节点 clone 用服务端签名 proxy URL，真实 PAT 只在服务端内存；token 绑任务、只读、任务结束即失效</td></tr>
 <tr><td>高危操作人工确认</td><td>高风险命令、删除、外部发布与对外发送保持人工确认</td></tr>
 <tr><td>能力声明门槛</td><td>节点按 editor CLI 上报能力标签；review 等高权限任务要求对应标签齐全才参与调度</td></tr>
+</tbody></table></div>
+
+<h2 id="install-agent">功能：一个指令连接 Agent</h2>
+<p>Onboard 后直接复制一条命令到目标机器：</p>
+<pre><code>curl &lt;平台地址&gt;/api/v1/public/nodes/&lt;node_id&gt;/install.sh | bash</code></pre>
+<div class="table-wrap"><table><thead><tr><th>脚本自动完成</th><th>行为</th></tr></thead><tbody>
+<tr><td>识别平台</td><td>运行时自动识别 Linux / macOS 与 amd64 / arm64，选择匹配版本；不支持的平台明确报错，不偷偷回退</td></tr>
+<tr><td>下载节点</td><td>从发布目录下载 execution / management 对应二进制，校验 sha256 后安装为整机唯一 daemon</td></tr>
+<tr><td>安装 Agent 运行时</td><td>同时下载并解压匹配平台的 <code>agent-compose-runtime</code>，节点第一次注册就上报 runtime_version——不用先手工装 Agent 依赖</td></tr>
+<tr><td>注入连接参数</td><td>server / node_id / secret / role / proxy 配置都写进一次性脚本；secret 在响应 body，不放 URL/日志；凭据 30 分钟过期</td></tr>
+<tr><td>自动启动与重连</td><td>安装后作为 daemon 启动并主动拨平台，断线指数退避重连；管理员核对身份后 Approve 即可接 Agent 任务</td></tr>
 </tbody></table></div>
 
 <h2 id="usage">怎么接入</h2>

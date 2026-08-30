@@ -1271,16 +1271,22 @@ body.lb-open { overflow: hidden; }
 /* ============ 底部 ============ */
 
 .footer {
-  margin-top: 60px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border);
+  margin-top: 32px;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
   color: var(--text-muted);
   font-size: 13px;
   display: flex;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* 首页以能力图收尾：footer 紧贴图例并沿用卡片样式，不留大段空白。 */
+.home-content .footer { margin-top: 14px; }
 
 /* ============ 移动端导航按钮 ============ */
 

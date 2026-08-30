@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -26,17 +26,24 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>浏览器控制</h1><p class="desc">一个 MV3 扩展把你已经打开、已经登录的真实 Chrome 接到平台，Agent 实时在这个会话里操作。</p></header>
+<header class="hero"><h1>浏览器控制</h1><p class="desc">一个 MV3 扩展把你<strong>现在正在用的</strong>真实 Chrome 交给 Agent 和编辑器：登录态、标签页、Cookie 全部沿用，Agent 与编辑器直接在这个会话里干活。</p></header>
 
 <div class="table-wrap"><table>
 <thead><tr><th>对比项</th><th>无头脚本（Playwright 等）</th><th>Ai Lubricant CDP 桥接</th></tr></thead>
 <tbody>
-<tr><td>浏览器实例</td><td>每次新起一个临时实例</td><td>复用你正在用的真实 Chrome</td></tr>
+<tr><td>浏览器实例</td><td>每次新起一个临时实例</td><td><strong>你正在用的 Chrome</strong>，Agent 与编辑器共用</td></tr>
 <tr><td>登录态 / Cookie</td><td>默认没有，需自己注入</td><td>沿用你已登录的会话</td></tr>
-<tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent 随时接管当前标签</td></tr>
-<tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图、抓网络</td></tr>
+<tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent / 编辑器随时接管当前标签</td></tr>
+<tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图、抓网络；编辑器任务也能用同一浏览器</td></tr>
 </tbody>
 </table></div>
+
+<h2 id="editor-share">功能：浏览器交给编辑器一起用</h2>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
+<tr><td>同一浏览器，两个使用者</td><td>CDP client 接入后，Agent（工具调用 / 网页内对话）与编辑器任务共用这条已登录的真实 Chrome 会话——不用为编辑器另开一套浏览器环境</td></tr>
+<tr><td>网页内 code_run</td><td>Agent 级 <code>browser_code_run_enabled</code> 开关打开后，网页内对话可在浏览器侧跑代码；带审批协调器（approval timeout 可配），关闭时直接拒绝并在文案里提示</td></tr>
+<tr><td>会话级隔离</td><td>每帧按连接身份校验：Agent 是否对该 client 授权、页面是否属于该 client——多人多 Agent 不串台</td></tr>
+</tbody></table></div>
 
 <h2 id="tools">功能：12 个 CDP 工具</h2>
 <div class="table-wrap"><table><thead><tr><th>工具</th><th>能力</th></tr></thead><tbody>

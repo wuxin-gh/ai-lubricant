@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -72,6 +72,14 @@
 </ul>
 <div class="note"><strong>这是渠道侧配置，不是调用方负担</strong>客户端模板由管理员在渠道上配置。作为 API 调用方，你按标准协议请求即可。</div>
 
+<h2 id="monitor">功能：模型监控与模型列表自动更新</h2>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
+<tr><td>免费模型监控</td><td>对免费模型/免费账号做可用性与失败状态观察；免费模型不靠价格字段猜测，按真实上游返回判断</td></tr>
+<tr><td>模型列表刷新</td><td>渠道账号初始化、配置变更或手动刷新时同步上游模型列表；后台按 <code>model_refresh.interval_minutes</code> 周期自动刷新</td></tr>
+<tr><td>模型元数据</td><td>同步模型 ID、能力与输出模态；图片/视频/语音按模型元数据判定，不靠渠道开关硬猜</td></tr>
+<tr><td>异常处理</td><td>上游模型列表失败不影响已有路由；管理员可在渠道页手动刷新并查看结果</td></tr>
+</tbody></table></div>
+
 <h2 id="selection">功能：多因子实时评分选路</h2>
 <div class="table-wrap"><table><thead><tr><th>评分维度</th><th>解决的实际问题</th></tr></thead><tbody>
 <tr><td>额度余量与限流余量</td><td>RPM/TPM/并发用尽的账号直接零分，不浪费一次尝试</td></tr>
@@ -87,11 +95,12 @@
 <p>顺序 / 成员随机 / 按模型随机 / 全局随机 / <strong>智能</strong>（默认，多因子评分）/ <strong>快速智能</strong>（速度主导并保留少量探索）。同一套渠道池可同时服务"要最稳"和"要最快"两类业务。</p>
 <div class="info"><strong>评分全零就不再试探</strong>所有候选被冻结、熔断或额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429。</div>
 
-<h2 id="freeze">功能：九种冻结 + 双层限流重试</h2>
+<h2 id="freeze">功能：多种冻结 + 双层限流重试</h2>
 <ul>
-<li><strong>九种冻结：</strong>账号 / 账号+模型 / 渠道 / 渠道+模型 四个对象维度 × 固定时长 / 当天 / 按周 / 按月 / 永久 五个周期，可由响应头或错误码触发。</li>
+<li><strong>四种冻结对象 × 多种周期：</strong>账号 / 账号+模型 / 渠道 / 渠道+模型四个对象维度，固定时长（含秒级 TTL）/ 当天 / 按周 / 按月 / 永久多种周期组合，可由状态码、响应头、错误码或模型匹配触发。</li>
+<li><strong>可配冻结策略（freeze_policy）：</strong>渠道级规则表，按状态码/响应头/错误码/模型自由组合匹配，还支持「失败时刷新冻结窗口」等开关——冻结方式不止九种预设，规则可自由扩展。</li>
 <li><strong>非重试 4xx 也走冻结：</strong>403 命中规则当天冻结该账号，而不是每次请求都撞一次。</li>
-<li><strong>双层限流：</strong>API Key 级 RPM/RPD/TPM/并发（Redis 固定窗口 + 原子并发占用），账号级 headroom，模型级 TPM。</li>
+<li><strong>双层限流 + 8 种速率限制：</strong>Key 级 RPM / 每 5 小时请求数 / RPD / TPM / 每日 Token / 每周请求 / 每周 Token / 并发请求，外加 IP 个数上限与刷新窗口——维度比常见 RPM/TPM 两项多得多，能贴合各家上游的真实配额形态。</li>
 <li><strong>失败分类而非一律重试：</strong>参数错误原样透传不浪费候选；限流与 5xx 才切账号；已输出内容的流式不重推；账号级重试 + 模型组回退管线（visited 防环）。</li>
 <li><strong>上下文超限归一：</strong>prompt_too_long / context_length_exceeded 统一成 400，不当作可重试错误反复消耗候选。</li>
 </ul>
@@ -102,7 +111,8 @@
 <tr><td><a href="cap-code-channel.html"><strong>代码渠道（spec 类）</strong></a></td><td>贴 Python 类接任意上游：兼容接口、设备码、账密登录、非标 SSE、动态地址；13 类场景各有单钩子写法</td></tr>
 <tr><td>base URL、对话/模型列表路径</td><td>接入任何路径约定不同的兼容服务</td></tr>
 <tr><td>认证头风格</td><td>Bearer、x-api-key、自定义头三种风格</td></tr>
-<tr><td>多协议链路（chat_protocols）</td><td><strong>同一渠道配多条协议行</strong>，各自协议/路径/流式形态/客户端模板；按请求协议同协议优先选行</td></tr>
+<tr><td>多协议链路（chat_protocols）</td><td><strong>同一渠道配多条协议行</strong>，各自协议/路径/流式形态/客户端模板；按请求协议同协议优先选行——同一渠道同时服务 OpenAI / Anthropic / Responses / Gemini 客户端成为可能</td></tr>
+<tr><td><strong>渠道标签管理</strong></td><td>渠道与账号打彩色标签，管理端按标签筛选（含「未设置」过滤）；API Key 按渠道标签白/黑名单收窄可用范围，子 Key 自动继承父 Key 约束</td></tr>
 <tr><td>客户端模板（可按模型覆盖）</td><td>整体模拟某客户端，个别模型还能单独覆盖</td></tr>
 <tr><td>图片/视频/语音路径与开关</td><td>媒体能力按上游实际情况分别启用</td></tr>
 <tr><td>模型别名与白名单</td><td>把上游模型名映射成对外暴露名并限制范围</td></tr>
@@ -142,8 +152,14 @@ URL： https://proxy.example.com
 <li><strong>口径一致：</strong>管理端面板与主链路使用同一套 usage 归一逻辑。</li>
 </ul>
 
-<h2 id="testing">功能：八类测活场景</h2>
-<p>测活不是只发一句 "hi"。平台提供八类测试场景——对话/流式/工具调用/思考/多轮/图片/视频/语音，类型列表可自定义。测试可指定<strong>模拟哪种客户端</strong>、走渠道<strong>哪条协议链路</strong>，与真实流量同源；通过自动解除该账号运行时冻结。另有定时巡检、模型列表刷新与余额探测。</p>
+<h2 id="testing">功能：灵活测试配置与上游拒绝</h2>
+<p>测活不是只发一句 "hi"。测试场景<strong>类型可自定义</strong>（默认八类：聊天/流式/工具/思考/多轮/图片/视频/语音，管理员可在「渠道配置 → 测试类型」增改），还能：</p>
+<ul>
+<li><strong>模拟真实客户端：</strong>测试时指定按哪种客户端形态发请求（claude-code / codex-cli / opencode 等），与真实流量同源，不是裸 curl。</li>
+<li><strong>指定协议链路：</strong>走渠道配置的哪条协议行，测试 body/header/parser 按该协议构造。</li>
+<li><strong>上游拒绝判断：</strong>请求发送前先过 <code>check_message</code> 放行判定（模型、消息数、内容限制等），上游不支持的组合提前拒绝、不浪费一次计费请求；免费账号 403 等不可用状态也会被探测并剔除。</li>
+<li><strong>自动解冻：</strong>测试通过自动解除该账号运行时冻结；另有定时巡检、模型列表刷新与余额探测。</li>
+</ul>
 
 <h2 id="record">功能：请求级实时记录</h2>
 <p>一次客户端调用对应一个 request_id，其下<strong>每次渠道尝试单独成行</strong>并按序编号：哪个账号试过、走什么路径、成功还是失败、首 Token 多久、各类 Token 各多少，都能按 request_id 追到完整序列。PostgreSQL 是权威存储；ClickHouse 只做大字段 payload 旁路双写，失败只丢批、不影响主链路。</p>

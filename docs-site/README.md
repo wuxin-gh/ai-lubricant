@@ -4,30 +4,31 @@
 
 ## 产品主张
 
-> 带上可用的 LLM Token，Ai Lubricant 为你准备好模型网关、Agent、开发工作区、远程节点与治理能力；节点主动连接平台，日常使用无需开放 SSH，也无需维护 SSH Key。
+> Ai Lubricant 把模型网关、Agent、编辑器、代码 Review、远程节点、内网穿透、浏览器控制、手机控制、资源配置中心、邮件与安全治理串成一套完整生态。
 
-这里的“只带 Token”是产品体验主张，不是“零部署”承诺：私有化客户仍需部署平台及依赖；使用自有机器时仍需安装节点并允许其主动访问控制服务；Git、外部 MCP 与第三方系统仍需自己的授权凭据。
+平台负责把这些能力统一接入、配置和审计；私有化部署仍需准备服务器与依赖，模型凭据、Git、外部 MCP 与第三方系统使用你自己的合法授权。
 
 ## 文档导航
 
 ### 产品
 
-- `index.html`：产品首页、价值叙事、能力闭环、场景入口、责任边界
-- `capabilities.html`：能力中心——九大系统集成枢纽（每项含特色 + 解决的核心问题 + 进入详解）
+- `index.html`：产品首页、完整能力中心与交互能力图谱
 - `solutions.html`：企业模型入口、AI 开发交付、自有节点、工具自动化、私有化
 - `screenshots.html`：完整产品界面画廊与截图采集规范
 
 ### 能力详解
 
-- `cap-llm-server.html`：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一、四模式代理；含 Cloudflare Workers URL 代理搭建说明与 JS 占位文件
-- `cap-agent.html`：主/子 Agent、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强
-- `cap-editor.html`：Claude Code/Codex/OpenCode 等主流 CLI 接入、项目与任务上下文、多 task 隔离
-- `cap-node.html`：三角色、无需 SSH 主动连接、PTY/host exec/文件/HTTP 代理出口、TOTP 封存
+- `cap-llm-server.html`：免费模型监控、模型列表自动更新、渠道标签、多协议链路、多种冻结、六种选路、8 种速率限制、自定义测试与上游拒绝；含 Cloudflare Workers URL 代理说明
+- `cap-code-channel.html`：自定义代码渠道的场景索引、钩子速查、类级开关、统一帧、样例与常见错误
+- `cap-agent.html`：主/子 Agent、定时任务、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强
+- `cap-editor.html`：Claude Code/Codex/OpenCode/Cursor/Gemini 接入、多环境选择、代码 Review、多 task 隔离
+- `cap-node.html`：一键连接 Agent、三角色、无需 SSH、Agent 安全控制、PTY/host exec/文件/代理出口
 - `cap-mobile.html`：任务跟踪、新建任务与远程操控、语音转写、附件、预签名直传、下载升级
-- `cap-browser.html`：MV3 扩展接真实 Chrome、12 个 CDP 工具、网页内 Agent、两类 token 隔离
-- `cap-device-control.html`：device-control MCP、配对码换 token、WebSocket v0、15 个操控命令、iOS node-ios
+- `cap-browser.html`：把真实 Chrome 交给 Agent 与编辑器、12 个 CDP 工具、网页内 Agent、两类 token 隔离
+- `cap-device-control.html`：Android 控制 APK（非 ADB）、WebSocket v0、15 个操控命令、iOS node-ios
 - `cap-mail.html`：邮件读取 MCP、按实例隔离只读、别名标注、正文长度控制、附件元数据
-- `cap-security.html`：API Key 真正失效、子 Key 归并、token 只存哈希、节点 TOTP、两条边界
+- `cap-security.html`：API Key / MCP 保护、子 Key 归并、token 只存哈希、节点 TOTP
+- `cap-resource-center.html`：GitHub 榜单同步、Skill/MCP/提示词/插件/框架、Agent 补 launch spec、直连编辑器
 
 ### 操作手册
 
@@ -36,7 +37,7 @@
 - `guide-node.html`：节点管理员的 onboard、角色、审批、主动连接、终端与代理
 - `users-mobile.html`：移动端登录、项目、任务、EAS、下载升级与发布安全
 
-### 技术与运维
+### 部署与接入
 
 - `users-api.html`：OpenAI / Anthropic 兼容 API、SDK、流式、错误与重试
 - `architecture.html`：技术白皮书——同协议直通、客户端模板、选路与熔断、用量口径、CDP 工具、请求级观测
