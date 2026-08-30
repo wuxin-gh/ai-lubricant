@@ -3,6 +3,8 @@ __pycache__/
 config.json
 deleted_backups/
 .env
+# Legacy local configuration; runtime configuration uses .env.
+env.ini
 .superpowers/
 .worktrees/
 .omo/
