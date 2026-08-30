@@ -26,6 +26,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 GH_BASE="${GH_BASE:?请设置 GH_BASE，例如 git@github.com:your-name}"
+RELEASE_TAG="${RELEASE_TAG:-}"  # 可选：同时给六个公开快照打同名版本标签
 REMOTE=github
 PUB=public-snapshot   # 本地发布分支名（仅本地，不推内部 Gitea）
 
@@ -94,6 +95,10 @@ for path in node_server nodes user-frontend mobile device-control; do
     PUB_SHA[$path]="$(git rev-parse HEAD)"
 
     git push "$REMOTE" "${PUB}:main"
+    if [ -n "$RELEASE_TAG" ]; then
+      git tag -f "$RELEASE_TAG" "$PUB"
+      git push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
+    fi
     git checkout -q "$orig_branch"
   )
 done
@@ -133,6 +138,11 @@ fi
 
 # ── 第 3 步：推送 + 恢复开发状态 ──────────────────────────────────────────
 git push "$REMOTE" "${PUB}:main"
+
+if [ -n "$RELEASE_TAG" ]; then
+  git tag -f "$RELEASE_TAG" "$PUB"
+  git push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
+fi
 
 git checkout -q master
 git submodule update --init --quiet
