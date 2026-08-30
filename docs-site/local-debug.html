@@ -30,6 +30,7 @@
 <div class="toc"><strong>本页目录</strong><a href="#prereq">环境准备</a><a href="#db">启动 PostgreSQL/Redis</a><a href="#init">初始化数据库</a><a href="#backend">启动数据服务</a><a href="#node">启动节点控制服务</a><a href="#frontend">启动 Web 前端</a><a href="#mobile">移动端本地调试</a><a href="#probe">接口探针</a><a href="#logs">日志</a><a href="#troubleshoot">故障排查</a></div>
 
 <h2 id="prereq">1. 环境准备</h2>
+<div class="note"><strong>还没有代码？</strong>先完成部署文档的「拉取代码」一步：<code>git clone --recursive https://gitee.com/xiongrun/ai-lubricant.git</code>（子模块必拉，详见 <a href="deploy.html#clone">部署文档</a>）。</div>
 <ul>
   <li>Python 3.11（推荐 venv）+ <code>requirements.txt</code> 依赖</li>
   <li>PostgreSQL 与 Redis（本机、Docker 或远程均可）</li>
@@ -175,6 +176,6 @@ grep -iE 'error|traceback|exception' logs/ai-lubricant-$(date +%F).log | tail -3
 <tr><td>请求日志出现但响应体为空</td><td>payload 双写未启用或保留策略</td><td>若需要 payload，开启 ClickHouse capture 并完成隐私/保留评估；普通日志与主链路不依赖它。</td></tr>
 </tbody></table></div>
 
-<footer class="footer"><span><a href="deploy.html">← 部署文档</a></span><span><a href="users-admin.html">下一篇：管理员使用 →</a></span></footer>
+<footer class="footer"><span><a href="env-vars.html">← 环境变量</a></span><span><a href="index.html">下一篇：产品首页 →</a></span></footer>
 </article></main></div>
 </body></html>

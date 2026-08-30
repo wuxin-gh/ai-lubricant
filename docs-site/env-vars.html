@@ -123,7 +123,7 @@
 <p>关闭 ClickHouse 时，模型代理主链路仍可工作；请求大字段双写和依赖 ClickHouse 的对话存储不可用。不要在未完成隐私、访问控制和 TTL 评估前捕获生产请求正文。</p>
 
 <h2 id="marketplace">8. <code>[marketplace]</code> / <code>[marketplace.consumer]</code> 资源市场（可选）</h2>
-<p>两级开关：<strong>只填 <code>repo_url</code></strong> 即「可看不可管」；<strong>再补 <code>github_token</code></strong> 才出现 <code>/manager/marketplace-admin</code> 管理页。详细含义、获取方式与验证见 <a href="deploy.html#market">部署文档第 6 章</a>。</p>
+<p>两级开关：<strong>只填 <code>repo_url</code></strong> 即「可看不可管」；<strong>再补 <code>github_token</code></strong> 才出现 <code>/manager/marketplace-admin</code> 管理页。</p>
 <div class="table-wrap"><table><thead><tr><th>ini 字段</th><th>环境变量</th><th>section</th><th>说明</th></tr></thead><tbody>
 <tr><td><code>repo_url</code></td><td><code>MARKETPLACE_REPO_URL</code></td><td>marketplace</td><td>市场仓库地址（唯一必填）。owner/repo 由它解析。</td></tr>
 <tr><td><code>github_branch</code></td><td><code>MARKETPLACE_GITHUB_BRANCH</code></td><td>marketplace</td><td>可选。留空用 main；地址里带 /tree/&lt;分支&gt; 时取那个分支。</td></tr>
@@ -145,6 +145,6 @@
 <tr><td><code>NODE_BINDING_RECONCILE_INTERVAL</code></td><td>数据</td><td>300 秒</td><td>节点授权关系对账间隔，最小 60 秒。</td></tr>
 </tbody></table></div>
 
-<footer class="footer"><span><a href="deploy.html">← 生产部署</a></span><span><a href="local-debug.html">下一篇：本地调试 →</a></span></footer>
+<footer class="footer"><span><a href="desktop.html">← Windows 桌面版</a></span><span><a href="local-debug.html">下一篇：本地调试 →</a></span></footer>
 </article></main></div>
 </body></html>

@@ -448,8 +448,8 @@
     window.addEventListener('pagehide', function () { window.cancelAnimationFrame(frame); }, { once: true });
   }
 
-  // ---- 右侧悬浮章节菜单（fixed；一级直接展开可见，二级 h3 作为子菜单弹出）----
-  // 一级为 h2，常驻显示；每个 h2 下的 h3 收进子菜单，悬停/聚焦或点箭头时向左弹出。
+  // ---- 右侧悬浮章节菜单（fixed；一级常驻，二级 h3 点击展开）------------
+  // 一级为 h2；每个 h2 下的 h3 收进手风琴子菜单，避免弹出层被滚动容器裁剪。
   // 菜单按当前页标题自动生成，因此每个页面都有，无需逐页写 HTML。
 
   function initJumpNav() {
@@ -501,7 +501,7 @@
       links.push(link);
 
       if (section.children.length) {
-        // 有二级标题：h3 收进子菜单，悬停/聚焦弹出；箭头只作为可点的等价入口。
+        // 有二级标题：h3 收进子菜单，点击箭头展开。
         row.classList.add('has-sub');
 
         var caret = document.createElement('button');
@@ -509,7 +509,7 @@
         caret.className = 'jump-caret';
         caret.setAttribute('aria-expanded', 'false');
         caret.setAttribute('aria-label', '展开 ' + link.textContent + ' 的子菜单');
-        caret.textContent = '‹';
+        caret.textContent = '▸';
         row.appendChild(caret);
 
         var sub = document.createElement('div');
@@ -524,7 +524,7 @@
         });
         row.appendChild(sub);
 
-        // 悬停由 CSS 负责；这里只处理点击/键盘打开，便于触屏与无鼠标操作。
+        // 点击展开适用于鼠标、键盘和触屏。
         caret.addEventListener('click', function (event) {
           event.preventDefault();
           event.stopPropagation();

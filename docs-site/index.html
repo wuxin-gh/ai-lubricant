@@ -19,7 +19,6 @@
         <a href="capabilities.html"><span class="ic">✦</span>能力中心</a>
         <a href="solutions.html"><span class="ic">◎</span>场景方案</a>
         <a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
-        <a href="wheel.html"><span class="ic">◉</span>幸运转盘</a>
       </nav>
       <div class="nav-group">能力详解</div>
       <nav>
@@ -58,10 +57,10 @@
           <h1>除了 Token，<br>其他的都交给我们</h1>
           <p class="claim">你只需要一份可用的 <strong>LLM Token</strong>。模型中转、Agent、开发环境、远程节点、浏览器终端、文件管理、浏览器与邮箱工具、用量与权限——全部内置。</p>
           <div class="cta-row">
-            <a class="cta primary" href="capabilities.html">看平台替你准备了什么</a>
-            <a class="cta" href="architecture.html">技术白皮书</a>
+            <a class="cta primary" href="deploy.html">开始部署</a>
+            <a class="cta" href="users-api.html">API 接入</a>
+            <a class="cta" href="capabilities.html">能力中心</a>
             <a class="cta" href="screenshots.html">实机界面</a>
-            <a class="cta" href="users-api.html">直接接入 API</a>
           </div>
         </header>
 
@@ -159,58 +158,18 @@
           <tr><td>自己做用量统计、调用日志和权限控制</td><td>API Key 权限额度、请求级实时日志、Token 用量与审计</td></tr>
         </tbody></table></div>
 
-        <h2 id="proof">这些是它真正牛的地方</h2>
+        <h2 id="proof">核心能力与技术特点</h2>
         <div class="proof-grid">
           <div class="proof"><span class="proof-ic">⚡</span><div class="proof-body"><strong>同协议直通，不丢字段</strong><p>Anthropic 打 Anthropic 渠道时原样转发，保留 thinking 签名、缓存标记和引用——不归一成内部格式再转出去。</p></div></div>
           <div class="proof"><span class="proof-ic">🎯</span><div class="proof-body"><strong>独创多因子选路</strong><p>不是轮询或权重随机：连续失败指数降权、窗口熔断、会话亲和、计费滑动偏好、评分全零直接回退——8 个维度实时打分。</p></div></div>
           <div class="proof"><span class="proof-ic">🔄</span><div class="proof-body"><strong>不管上游怎么返回都做了兼容</strong><p>usage 字段名各异、不报 total、缓存从 input 扣掉、流式带心跳、工具 JSON 转义不同——出口层统一归一，调用方不用自己适配。</p></div></div>
           <div class="proof"><span class="proof-ic">🧩</span><div class="proof-body"><strong>客户端模板</strong><p>Claude Code、Codex、Cursor、Cline 等编码工具只需改 base URL 指向你的渠道，平台按目标客户端补齐协议、headers 和默认字段。</p></div></div>
-          <div class="proof"><span class="proof-ic">🌐</span><div class="proof-body"><strong>四种代理模式，含节点出口</strong><p>network / url_prefix / direct / node——最后一種直接用你自己的执行节点出网，需要特定地区 IP 时装个节点就行。</p></div></div>
+          <div class="proof"><span class="proof-ic">🌐</span><div class="proof-body"><strong>四种代理模式，含节点出口</strong><p>network / url_prefix / direct / node——最后一直接用你自己的执行节点出网，需要特定地区 IP 时装个节点就行。</p></div></div>
           <div class="proof"><span class="proof-ic">🖥️</span><div class="proof-body"><strong>实时操控你打开的浏览器</strong><p>不是起一个无头实例跑完就退出——MV3 扩展把已登录的真实 Chrome 接进来，Agent 实时读页、执行 JS、跨标签操作。</p></div></div>
           <div class="proof"><span class="proof-ic">🔑</span><div class="proof-body"><strong>API Key 真正能失效</strong><p>禁用、过期、用量上限、子 Key 受父约束——不是只有限速，而是可以真正停下来。token 只存哈希，泄库也无法还原。</p></div></div>
           <div class="proof"><span class="proof-ic">💻</span><div class="proof-body"><strong>闲置机器变算力</strong><p>旧笔记本、办公室台式机装个节点程序就加入——NAT 后面也行，当终端、当编程子端、当代理出口，统一审批撤销。</p></div></div>
         </div>
         <p><a href="capabilities.html">逐层看平台准备了什么 →</a> · <a href="architecture.html">看实现取舍（技术白皮书）→</a></p>
-
-<h2 id="value">这套“都交给我们”具体意味着什么</h2>
-        <div class="value-layer">
-          <span class="tier">上手</span>
-          <h3>从目标开始，不从搭环境开始</h3>
-          <ul>
-            <li>不用先选网关、拼 Agent 框架、配沙箱、装终端和文件工具。</li>
-            <li>填一个 Token，创建项目或任务，直接描述你要做什么。</li>
-            <li>Web 与移动端看同一份项目、任务和执行结果。</li>
-          </ul>
-        </div>
-        <div class="value-layer">
-          <span class="tier">干活</span>
-          <h3>模型请求能一路走到真实执行</h3>
-          <ul>
-            <li>模型调用、Agent 规划、工具调用、命令执行和文件改动在同一条链路里。</li>
-            <li>Agent 带着项目上下文工作，而不是每次从空白对话重新开始。</li>
-            <li>需要用自己的机器时，把节点接进来即可，环境留在你自己的机器和网络里。</li>
-          </ul>
-        </div>
-        <div class="value-layer">
-          <span class="tier">放心</span>
-          <h3>零散的 Token 和机器变成能长期用的能力</h3>
-          <ul>
-            <li>API Key 可限制模型、渠道、速率和额度，随时禁用或轮换。</li>
-            <li>每次请求的路由、渠道账号、耗时和 Token 消耗都能查到。</li>
-            <li>可私有化部署，执行留在你自己的节点和网络里。</li>
-          </ul>
-        </div>
-
-        <h2 id="loop">一条任务，平台替你串起六层</h2>
-        <div class="chain">
-          <div class="chain-step"><span class="num">1</span><div class="body"><h4>统一模型中转</h4><p>兼容 OpenAI Chat / Responses、Anthropic Messages 与媒体接口；路由到渠道账号池，处理限流、重试、冷却与故障切换。</p></div></div>
-          <div class="chain-step"><span class="num">2</span><div class="body"><h4>Agent 与 Sub-agent</h4><p>拆解目标，加载项目提示词、技能、插件与 MCP，必要时派子 Agent 并行。</p></div></div>
-          <div class="chain-step"><span class="num">3</span><div class="body"><h4>项目与工作区</h4><p>项目、任务、编辑器、Git identity、文件与终端共享同一执行上下文。</p></div></div>
-          <div class="chain-step"><span class="num">4</span><div class="body"><h4>远程节点</h4><p>节点主动连上平台，提供 PTY 终端、host exec、文件、工作区与节点 HTTP 代理。</p></div></div>
-          <div class="chain-step"><span class="num">5</span><div class="body"><h4>工具与外部系统</h4><p>内置 CDP 浏览器桥接、Mail，支持外部 MCP、技能与插件，让 Agent 能动真实系统。</p></div></div>
-          <div class="chain-step"><span class="num">6</span><div class="body"><h4>日志与配额</h4><p>API Key 权限、请求日志、Token 用量、节点状态与审计一并给你。</p></div></div>
-        </div>
-        <p><a href="capabilities.html">逐层看平台准备了什么 →</a></p>
 
         <h2 id="idle-machines">把闲置机器组装成你的算力</h2>
         <p>手边的旧笔记本、办公室的台式机、家里那台闲置的工作站——只要能联网，都能装上节点程序变成平台的执行子端。不需要给它们公网 IP，不需要在路由器上开端口，机器在 NAT 或家庭宽带后面也行。</p>
@@ -219,7 +178,6 @@
         <div class="card"><h3>当终端、当编程子端、当代理出口</h3><p>同一台机器既是浏览器里随时打开的远程终端，也是跑 Agent 编程任务的工作区，还能作为出站代理用它的 IP 访问资源。</p></div>
         <div class="card"><h3>统一审批、撤销和限容</h3><p>机器不再用了就 revoke，凭据立刻失效；按需设容量，避免单台机器被压满。</p></div>
         </div>
-        <div class="info"><strong>为什么这值得单独说</strong>云上算力要按小时付钱，而你手边那些闲置机器已经是沉没成本。把它们接进来当执行子端，等于把零散的硬件变成可调度、可审计、可撤销的生产能力——而且执行留在你自己的机器和网络里。</div>
         <p><a href="solutions.html#node">看自有节点远程执行方案 →</a> · <a href="guide-node.html">看节点接入手册 →</a></p>
 
         <h2 id="scenes">典型用法</h2>
