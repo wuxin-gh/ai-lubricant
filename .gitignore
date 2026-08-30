@@ -49,6 +49,9 @@ dist/
 .baseline_check/
 .codegraph/
 .opencode/
+# 本地虚拟环境与 Cloudflare Pages 本地状态（可重建，不入库）
+.venv/
+.wrangler/
 .claude_ch9.md
 .claude_chapter4.md
 .claude_async_call_scan.py
