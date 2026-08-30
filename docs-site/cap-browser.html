@@ -26,19 +26,19 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>浏览器插件</h1><p class="desc">一个 MV3 扩展把你已经打开、已经登录的真实 Chrome 接到平台，Agent 实时在这个会话里操作——不是起一个无头实例跑完就退出。</p></header>
+<header class="hero"><h1>浏览器插件</h1><p class="desc">一个 MV3 扩展把你已经打开、已经登录的真实 Chrome 接到平台，Agent 实时在这个会话里操作。</p></header>
 
-<div class="info"><strong>解决的核心问题</strong>常见浏览器自动化（Playwright 等）每次启动一个无头、无登录态的临时实例，跑完即丢——要处理登录、验证码、已有会话就很别扭。CDP 桥接反过来：复用你正在用的浏览器和它已有的登录态。</div>
-
-<h2 id="compare">特色：与无头脚本的差别</h2>
-<div class="table-wrap"><table><thead><tr><th></th><th>无头脚本（Playwright 等）</th><th>Ai Lubricant CDP 桥接</th></tr></thead><tbody>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>无头脚本（Playwright 等）</th><th>Ai Lubricant CDP 桥接</th></tr></thead>
+<tbody>
 <tr><td>浏览器实例</td><td>每次新起一个临时实例</td><td>复用你正在用的真实 Chrome</td></tr>
 <tr><td>登录态 / Cookie</td><td>默认没有，需自己注入</td><td>沿用你已登录的会话</td></tr>
 <tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent 随时接管当前标签</td></tr>
 <tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图、抓网络</td></tr>
-</tbody></table></div>
+</tbody>
+</table></div>
 
-<h2 id="tools">特色：12 个 CDP 工具</h2>
+<h2 id="tools">功能：12 个 CDP 工具</h2>
 <div class="table-wrap"><table><thead><tr><th>工具</th><th>能力</th></tr></thead><tbody>
 <tr><td><code>browser_get_tabs</code></td><td>列出已连接的浏览器标签页（ID/URL/标题）</td></tr>
 <tr><td><code>browser_scan</code></td><td>返回当前活动标签的优化 HTML/文本及标签列表</td></tr>
@@ -53,22 +53,28 @@
 </tbody></table></div>
 <div class="note"><strong>新任务开新标签</strong>新任务或独立站点用 <code>browser_open_tab</code> 开新 tab，同站内跳转才用页内点击——避免把当前会话的上下文覆盖掉。</div>
 
-<h2 id="chat">特色：网页内直接和 Agent 对话</h2>
-<p>不止把浏览器当工具。一套 <code>chat_*</code> 帧协议复用同一条扩展 WebSocket，按帧 <code>type</code> 前缀与 CDP 驱动帧分流，让你在网页里直接和 Agent 对话、管理会话：</p>
-<ul>
-<li><code>chat_list_agents</code> / <code>chat_send</code> / <code>chat_abort</code> / <code>chat_new_conversation</code> / <code>chat_load_conversation</code> / <code>chat_list_conversations</code> 等帧覆盖会话生命周期。</li>
-<li>每帧按连接身份校验：Agent 是否对该 client 授权、页面是否属于该 client（会话级隔离）。</li>
-<li>对话流以 <code>chat_event</code> 帧回传；底层 chunked 传输被截断时有专门收尾处理，避免半截流污染会话。</li>
-</ul>
-<p>效果：用户在受控浏览器页面里就能让 Agent 读取当前页、执行 JS、跨标签操作，Agent 的模型调用仍走平台统一网关和权限校验。</p>
+<h2 id="chat">功能：网页内直接和 Agent 对话</h2>
+<p>一套 <code>chat_*</code> 帧协议复用同一条扩展 WebSocket，按帧 <code>type</code> 前缀与 CDP 驱动帧分流：</p>
+<div class="table-wrap"><table><thead><tr><th>帧</th><th>用途</th></tr></thead><tbody>
+<tr><td><code>chat_list_agents</code> / <code>chat_send</code> / <code>chat_abort</code></td><td>选择 Agent、发送消息、中断</td></tr>
+<tr><td><code>chat_new_conversation</code> / <code>chat_load_conversation</code> / <code>chat_list_conversations</code></td><td>会话生命周期管理</td></tr>
+<tr><td><code>chat_event</code></td><td>对话流回传；chunked 传输截断时有专门收尾处理</td></tr>
+</tbody></table></div>
+<p>每帧按连接身份校验：Agent 是否对该 client 授权、页面是否属于该 client（会话级隔离）。</p>
 
-<h2 id="tokens">特色：两类 token 不能混用</h2>
-<div class="danger"><strong>连接 token ≠ MCP 访问 token</strong>Chrome 扩展的<strong>连接 token</strong>只用于扩展↔平台的 WebSocket 握手；外部 MCP 客户端访问 <code>/mcp/cdp-bridge/sse</code> 用的是单独签发、<strong>绑定具体 CDP client</strong> 的 MCP 访问 token。per-request token 路由到对应浏览器会话池，一个外部 token 只能操作它绑定的那个 client——未绑定会得到 "not authorized to operate any CDP client"。</div>
-<ul>
-<li><strong>用户侧只建对外开放 token：</strong>agent/node/user 用的 token 由服务自动签发，管理端看全量。</li>
-<li><strong>改数据要重下发运行时：</strong>写完 CDP 明细后必须 resync 把新快照推给活着的 driver，否则连不上/不生效。</li>
-<li><strong>使用隔离 Chrome profile：</strong>不连接个人日常浏览器；只开启任务需要的标签页和账户。</li>
-</ul>
+<h2 id="tokens">功能：两类 token 不能混用</h2>
+<div class="table-wrap"><table><thead><tr><th>token</th><th>用途</th><th>绑定对象</th></tr></thead><tbody>
+<tr><td>连接 token</td><td>扩展 ↔ 平台的 WebSocket 握手</td><td>单个扩展连接</td></tr>
+<tr><td>MCP 访问 token</td><td>访问 <code>/mcp/cdp-bridge/sse</code></td><td>必须绑定具体 CDP client；未绑定报 "not authorized to operate any CDP client"</td></tr>
+</tbody></table></div>
+
+<h2 id="usage">怎么用</h2>
+<ol>
+<li>在 <code>/console/resources</code> 创建 CDP 客户端，拿到绑定该 client 的 MCP token。</li>
+<li>Chrome 安装 MV3 扩展并用连接 token 握手（使用隔离 Chrome profile，不连个人日常浏览器）。</li>
+<li>把该 client 授权给要用的 Agent；Agent 即可调用 12 个工具操作你的真实浏览器。</li>
+<li>改完 CDP 明细必须 resync，把新快照推给活着的 driver，否则不生效。</li>
+</ol>
 
 <p><a href="architecture.html#cdp">技术白皮书：12 个 CDP 工具与两类 token 隔离 →</a> · <a href="architecture.html#browser-agent">网页内 Agent 帧协议 →</a> · <a href="governance.html#tools">CDP 隔离治理 →</a></p>
 

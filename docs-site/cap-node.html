@@ -26,46 +26,60 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>节点</h1><p class="desc">把执行能力延伸到客户机器，无需开放 SSH、无需分发 SSH Key。节点主动拨向平台，浏览器终端、host exec、文件与节点 HTTP 代理都复用这条受控连接。</p></header>
+<header class="hero"><h1>节点</h1><p class="desc">把执行能力延伸到你自己的机器，无需开放 SSH、无需分发 SSH Key。节点主动拨向平台，终端、exec、文件与代理都复用这条受控连接。</p></header>
 
-<div class="info"><strong>解决的核心问题</strong>传统远程执行需开放 SSH 端口、分发 SSH Key、维护 Key 轮换与撤销；节点可能在 NAT 或受控内网后，不便于中心平台主动拨入。平台让节点主动拨号、命令沿既有连接下发，日常使用链路不依赖 SSH。</div>
+<div class="table-wrap"><table>
+<thead><tr><th>问题</th><th>传统 SSH 方案</th><th>Ai Lubricant 节点</th></tr></thead>
+<tbody>
+<tr><td>入网方向</td><td>平台主动拨入机器，需要公网 IP / 端口映射</td><td>节点主动出站连接，NAT 后可用</td></tr>
+<tr><td>凭据管理</td><td>分发 SSH Key，手动轮换撤销</td><td>onboard 发 TOTP secret，AES-256-GCM 封存，一键 Revoke</td></tr>
+<tr><td>端口暴露</td><td>开放 22 端口，暴露攻击面</td><td>不开任何入站端口</td></tr>
+<tr><td>执行方式</td><td>SSH 命令行，无统一审批</td><td>审批后才调度，容量/角色可控</td></tr>
+<tr><td>附加能力</td><td>仅 shell</td><td>同一连接复用：PTY 终端、host exec、文件、HTTP 代理出口</td></tr>
+</tbody>
+</table></div>
 
-<h2 id="roles">特色：三种角色</h2>
+<h2 id="roles">功能：三种角色</h2>
 <div class="table-wrap"><table><thead><tr><th>角色</th><th>是否运行客户端</th><th>职责</th></tr></thead><tbody>
 <tr><td><code>execution</code></td><td>是（独立 Go 二进制）</td><td>执行 provider CLI 会话、任务、工作区、终端、文件与节点代理；只有它参与会话调度</td></tr>
 <tr><td><code>management</code></td><td>是（独立 Go 二进制）</td><td>管理 execution 节点并在宿主机创建/删除它们；自身也支持 host terminal 与 exec</td></tr>
 <tr><td><code>passive_management</code></td><td>否</td><td>纯分组与授权容器，创建后直接 approved，不连接、不执行、不提供终端</td></tr>
 </tbody></table></div>
-<p>一台接进来的机器可同时是五类用途：<strong>浏览器 PTY 终端</strong>、<strong>跑 provider CLI 的编程子端</strong>、<strong>host exec 单条命令</strong>、<strong>工作区与文件读写</strong>、<strong>HTTP 代理出口</strong>。普通任务不独占节点，容量交给节点侧 <code>max_sessions</code> 控制。</p>
+<p>一台接进来的机器可同时是五类用途：<strong>浏览器 PTY 终端</strong>、<strong>跑 provider CLI 的编程子端</strong>、<strong>host exec 单条命令</strong>、<strong>工作区与文件读写</strong>、<strong>HTTP 代理出口</strong>。</p>
 
-<h2 id="connect">特色：无需 SSH 的四步链路</h2>
+<h2 id="connect">功能：无需 SSH 的四步链路</h2>
 <div class="chain">
 <div class="chain-step"><span class="num">1</span><div class="body"><h4>节点主动拨号</h4><p>节点使用自身 ID 与 TOTP 凭据连接控制服务；断线后指数退避重连。</p></div></div>
 <div class="chain-step"><span class="num">2</span><div class="body"><h4>平台批准与调度</h4><p>只有 approved、在线、具备能力且满足容量的 execution 节点参与会话调度。</p></div></div>
 <div class="chain-step"><span class="num">3</span><div class="body"><h4>帧式命令通道</h4><p>终端 open/input/resize、host exec、工作区配置与 HTTP 代理通过 NodeConnect 帧下发。</p></div></div>
 <div class="chain-step"><span class="num">4</span><div class="body"><h4>输出与状态回传</h4><p>PTY 输出、命令结果、会话事件与隧道响应通过同一连接流式返回。</p></div></div>
 </div>
-<div class="note"><strong>无需 SSH 的准确边界</strong>日常平台使用链路不依赖 SSH 端口与 SSH Key；客户仍需在目标机器安装节点、赋予合适的操作系统权限，并允许节点主动访问控制服务。</div>
+<div class="note"><strong>准确边界</strong>平台日常链路不依赖 SSH 端口与 SSH Key；你仍需在目标机器安装节点、赋予合适的操作系统权限，并允许节点主动访问控制服务。</div>
 
-<h2 id="abilities">特色：终端、exec、文件与代理出口</h2>
-<ul>
-<li><strong>浏览器 PTY 终端：</strong>浏览器 WebSocket → 数据服务 → 控制服务 → NodeConnect 帧 → 节点本机 PTY（Unix pty / Windows ConPTY）；终端默认从节点用户 home 目录启动，连接断开时节点关闭残留 shell。</li>
-<li><strong>host exec：</strong>在节点宿主机执行单条命令并结构化返回 stdout/stderr/exit_code，受超时（默认 2 分钟、上限 10 分钟）和输出上限（默认 1 MiB、上限 16 MiB）保护，需节点声明 <code>host_exec=true</code>。</li>
-<li><strong>execution 节点跑 provider CLI：</strong>在工作区内运行 claude/codex/gemini/opencode 等 CLI 会话，输出/结果/事件流式回传，会话配置以带版本号的帧下发并确认。</li>
-<li><strong>工作区与文件：</strong>通过平台浏览、创建、编辑、移动和获取节点上的工作区文件，无需单独 SCP/SFTP。</li>
-<li><strong>节点 HTTP 代理：</strong>请求可通过节点自身网络出口发起（用节点 IP、NAT 后网络或内网资源），响应以隧道帧回传——即 <a href="cap-llm-server.html#proxy">代理方案</a>里的 <code>node</code> 模式。</li>
-</ul>
+<h2 id="abilities">功能：终端、exec、文件与代理出口</h2>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
+<tr><td>浏览器 PTY 终端</td><td>浏览器 WebSocket → 数据服务 → 控制服务 → 节点本机 PTY（Unix pty / Windows ConPTY）；断开时节点关闭残留 shell</td></tr>
+<tr><td>host exec</td><td>宿主机执行单条命令，返回 stdout/stderr/exit_code；超时默认 2 分钟（上限 10 分钟）、输出默认 1 MiB（上限 16 MiB）；需节点声明 <code>host_exec=true</code></td></tr>
+<tr><td>execution 跑 provider CLI</td><td>在工作区内运行 claude/codex/gemini/opencode 等 CLI 会话，输出/结果/事件流式回传</td></tr>
+<tr><td>工作区与文件</td><td>浏览、创建、编辑、移动和获取节点上的工作区文件，无需 SCP/SFTP</td></tr>
+<tr><td>节点 HTTP 代理</td><td>请求经节点自身网络出口发起（节点 IP、NAT 后网络或内网资源），响应以隧道帧回传——即代理池的 <code>node</code> 模式</td></tr>
+</tbody></table></div>
 
-<h2 id="security">特色：身份加密封存与审批</h2>
-<ul>
-<li><strong>节点身份 AES-256-GCM 封存：</strong>onboard 时获得唯一 node_id 与 TOTP secret，服务端用 AES-256-GCM 封存 secret；认证使用服务端时钟并带重放缓存，同一验证码不能复用。</li>
-<li><strong>未知/撤销/错误/重放统一返回 permission_denied：</strong>避免身份枚举。</li>
-<li><strong>必须审批：</strong>未 approved 的节点即使连上也不参与调度，可随时撤销。</li>
-<li><strong>主密钥不可随意轮换：</strong><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失/更换会让节点身份无法解密；必须备份并限制读取。迁移控制面时先停旧实例、同步数据库和主密钥，再启新实例，禁止双 Registry。</li>
-</ul>
+<h2 id="security">功能：身份加密封存与审批</h2>
+<div class="table-wrap"><table><thead><tr><th>措施</th><th>行为</th></tr></thead><tbody>
+<tr><td>TOTP AES-256-GCM 封存</td><td>onboard 发唯一 node_id 与 TOTP secret，服务端封存；认证带重放缓存，同一验证码不能复用</td></tr>
+<tr><td>统一 permission_denied</td><td>未知/撤销/错误/重放统一返回，避免身份枚举</td></tr>
+<tr><td>必须审批</td><td>未 approved 的节点即使连上也不参与调度，可随时撤销</td></tr>
+<tr><td>主密钥不可随意轮换</td><td><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失即无法解密；迁移控制面先停旧实例再启新实例，禁止双 Registry</td></tr>
+</tbody></table></div>
 
-<h2 id="split">Go 客户端已迁入 nodes/</h2>
-<p>agent-compose 客户端 Go 代码已迁入 <code>ai-lubricant/nodes</code>，独立 <code>go.mod</code>；execution/management 拆成两个二进制（不再有 <code>--role</code>），common 共享 connect 层。进程内 NodeService 服务端已用 Python 重写进 <code>monkeycode_compat/nodeserver</code>（h2c 需 Hypercorn），由 <code>node_server_enabled</code> 开关控制。</p>
+<h2 id="usage">怎么接入</h2>
+<ol>
+<li>管理员在 <code>/manager/nodes</code> 点 Onboard，选角色（execution 必须挂 management/passive_management 父节点）。</li>
+<li>在目标机器执行安装命令（含 node_id 与 secret，30 分钟内有效；等价于节点身份凭据，不可外传）。</li>
+<li>回管理端核对身份后 Approve。</li>
+<li>开发者建任务时选该节点，或进浏览器终端直接操作。完整步骤见 <a href="guide-node.html">节点管理员手册</a>。</li>
+</ol>
 
 <figure class="shot" data-shot="nodes/nodes-list.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">/manager/nodes</span></div><button class="shot-open" type="button" aria-label="放大节点列表与拓扑截图"><img src="assets/screenshots/nodes/nodes-list.png" alt="Ai Lubricant 节点列表与拓扑" loading="lazy"></button><div class="pending"><span class="tag">截图加载失败</span><br>请检查静态资源路径<br><code>nodes/nodes-list.png</code></div></div><figcaption><b>节点治理：</b>execution、management 与 passive_management 角色分工清晰，连接和容量可见。</figcaption></figure>
 

@@ -26,45 +26,59 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>连接编辑器</h1><p class="desc">开发不止是聊天。平台为每个项目提供可持续的工作环境：主流编码 CLI 接入、浏览器内编辑器、终端、文件管理，都在同一个项目上下文里，而不是各自孤立的工具。</p></header>
+<header class="hero"><h1>连接编辑器</h1><p class="desc">为每个项目提供可持续的工作环境：主流编码 CLI 接入、浏览器内编辑器、终端、文件管理，都在同一个项目上下文里。</p></header>
 
-<div class="info"><strong>解决的核心问题</strong>Agent 只能在零散代码片段或剪贴板中工作，每次对话从空白开始，上下文、工具和执行环境不持续。实际开发任务需要读写仓库、运行命令、查看结果并持续推进；单纯聊天窗口无法完成完整交付。</div>
+<div class="table-wrap"><table>
+<thead><tr><th>问题</th><th>自己搭的方案</th><th>平台连接编辑器</th></tr></thead>
+<tbody>
+<tr><td>编码工具接自有渠道</td><td>改每个工具的配置/代码适配中转</td><td>只改 base URL，平台按客户端模板补齐协议与字段</td></tr>
+<tr><td>工作上下文</td><td>片段粘贴进聊天，每次从空白开始</td><td>项目/任务/编辑器/文件共享同一工作区</td></tr>
+<tr><td>任务并行</td><td>同一目录跑多个任务互相污染</td><td>每个 session 独立 runtime 进程，目录隔离</td></tr>
+<tr><td>文件与终端</td><td>自己开 SSH/SFTP</td><td>浏览器内直接用，走节点受控连接</td></tr>
+<tr><td>提交身份</td><td>Agent 用全局 Git 身份</td><td>Git identity 按用户/项目关联</td></tr>
+</tbody>
+</table></div>
 
-<h2 id="clients">特色：接住主流编码 CLI</h2>
-<p>Claude Code、Codex、OpenCode、Cursor、Cline 等编码工具只改 base URL 指向你的渠道，平台按目标客户端补齐协议、headers 和默认字段——只补不覆盖。原本只认官方端点的工具就此指向你自己的渠道池。</p>
+<h2 id="clients">功能：接住主流编码 CLI</h2>
+<p>这些工具只改 base URL 指向你的渠道即可使用：</p>
 <div class="table-wrap"><table><thead><tr><th>客户端</th><th>平台构造的上游形态</th></tr></thead><tbody>
 <tr><td>claude-code</td><td>Anthropic Messages，保留 thinking 签名与 cache_control</td></tr>
 <tr><td>codex-cli</td><td>OpenAI Responses，补齐 instructions / verbosity / reasoning.effort / prompt_cache_key</td></tr>
 <tr><td>gemini-cli</td><td>Gemini 形态，path 走模板占位符</td></tr>
 <tr><td>cursor · cline · roo-code · opencode · workbuddy</td><td>OpenAI Chat Completions</td></tr>
 </tbody></table></div>
-<p>细节见 <a href="cap-llm-server.html#preset">LLM Server 的客户端模板</a>。</p>
+<p>细节见 <a href="cap-llm-server.html#preset">LLM Server 的客户端模板</a>；调用方视角的接入说明见 <a href="users-api.html#coding-clients">API 指南</a>。</p>
 
-<h2 id="workspace">特色：项目、任务与工作区共享一个上下文</h2>
-<p>平台用项目组织任务、Git、编辑器与会话。Agent 不在人手粘贴的零散片段上工作，而是在明确项目和工作区中读写文件、运行命令并留下结果。</p>
-<div class="table-wrap"><table><thead><tr><th>能力</th><th>解决的问题</th></tr></thead><tbody>
-<tr><td>项目</td><td>统一承载仓库、任务、编辑器、提示词，以及多人协作时的边界</td></tr>
+<h2 id="workspace">功能：项目、任务与工作区</h2>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>作用</th></tr></thead><tbody>
+<tr><td>项目</td><td>统一承载仓库、任务、编辑器、提示词与成员边界</td></tr>
 <tr><td>任务</td><td>记录目标、执行状态、Agent 事件、结果和 Token 用量</td></tr>
-<tr><td>编辑器</td><td>为项目提供可持续的工作环境与会话入口，关联项目而非成为孤立 IDE</td></tr>
-<tr><td>文件管理</td><td>通过平台浏览、创建、编辑、移动和获取工作区文件，无需单独 SCP/SFTP</td></tr>
-<tr><td>终端</td><td>在浏览器内操作工作区或节点 PTY，命令输出实时回传</td></tr>
-<tr><td>Git identity</td><td>将提交身份与用户/项目关联，避免 Agent 使用不明确的全局身份</td></tr>
+<tr><td>编辑器</td><td>项目的工作环境与会话入口，归属项目而非孤立 IDE</td></tr>
+<tr><td>文件管理</td><td>浏览、创建、编辑、移动、获取工作区文件，无需 SCP/SFTP</td></tr>
+<tr><td>终端</td><td>浏览器内操作工作区或节点 PTY，输出实时回传</td></tr>
+<tr><td>Git identity</td><td>提交身份与用户/项目关联</td></tr>
 </tbody></table></div>
 
-<h2 id="session-isolation">特色：多 task 隔离环境</h2>
-<p>每个 session 是独立 runtime 进程，工作目录相互隔离，不同任务不会互相污染工作区。任务派发时可选择节点，用哪台机器的环境和网络出口由你决定。</p>
-<ul>
-<li><strong>session = 独立 runtime 进程：</strong>目录隔离，任务并行不打架。</li>
-<li><strong>任务子 Key 收窄：</strong>可用模型、编辑器、策略与速率限制真正派生成收窄的子 Key，任务级不越权。</li>
-<li><strong>Git 走服务端反向代理鉴权：</strong>节点 clone 用签名 proxy URL，真实 PAT 只在服务端内存转发；token 绑任务、只读、任务结束即失效。</li>
-<li><strong>运行时预检：</strong>缺 agent 运行时时 create ack 直接拒绝；终态无条件落库，不依赖 SSE 订阅者。</li>
-</ul>
+<h2 id="session-isolation">功能：多 task 隔离</h2>
+<div class="table-wrap"><table><thead><tr><th>机制</th><th>行为</th></tr></thead><tbody>
+<tr><td>session = 独立 runtime 进程</td><td>工作目录相互隔离，任务并行不打架</td></tr>
+<tr><td>任务子 Key 收窄</td><td>可用模型、编辑器、策略与速率限制派生成收窄的子 Key，任务级不越权</td></tr>
+<tr><td>Git 走服务端反向代理</td><td>节点 clone 用签名 proxy URL，真实 PAT 只在服务端内存；token 绑任务、只读、任务结束即失效</td></tr>
+<tr><td>运行时预检</td><td>缺 agent 运行时时 create ack 直接拒绝；终态无条件落库</td></tr>
+</tbody></table></div>
 
-<h2 id="node">特色：空闲节点接入即为工作区</h2>
-<p>手边的旧笔记本、办公室台式机装上节点程序就能成为任务执行环境——NAT 后面也行，不需要公网 IP 或开端口。普通任务不独占节点，容量交给节点侧 <code>max_sessions</code> 控制。详见 <a href="cap-node.html">节点能力详解</a>。</p>
+<h2 id="node">功能：节点接入即为工作区</h2>
+<p>旧笔记本、办公室台式机装上节点程序即可作为执行环境——NAT 后面也行，不需要公网 IP 或开端口。普通任务不独占节点，容量由节点侧 <code>max_sessions</code> 控制。详见 <a href="cap-node.html">节点能力详解</a>。</p>
 
-<h2 id="remote">特色：手机也能发起与跟踪</h2>
-<p>手机上选择项目、模型与节点发起 AI 开发任务，查看执行轨迹与产物。移动端适合发起、跟踪、复核，不替代桌面编辑器与完整终端。详见 <a href="cap-mobile.html">手机客户端详解</a>。</p>
+<h2 id="remote">功能：手机发起与跟踪</h2>
+<p>手机上选项目、模型与节点发起任务，查看执行轨迹与产物。移动端适合发起、跟踪、复核，不替代桌面编辑器。详见 <a href="cap-mobile.html">手机客户端详解</a>。</p>
+
+<h2 id="usage">怎么用</h2>
+<ol>
+<li>从项目详情的「编辑器」Tab 创建编辑器，选工作节点与环境配置。</li>
+<li>进入 <code>/console/editor/:editorId</code>，新建/恢复会话。</li>
+<li>用完停止会话，释放节点容量。完整步骤见 <a href="guide-developer.html#editor">开发者手册</a>。</li>
+</ol>
 
 <p><a href="guide-developer.html">开发者操作手册 →</a> · <a href="solutions.html#delivery">AI 开发与项目交付方案 →</a></p>
 

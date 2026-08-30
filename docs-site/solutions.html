@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Ai Lubricant 场景方案：统一模型入口、AI 项目交付、自有机器执行、工具自动化与私有化。个人、团队、组织同一套平台。">
+  <meta name="description" content="Ai Lubricant 场景方案：统一模型入口、AI 项目交付、自有节点执行、工具自动化与私有化。问题、功能组合、操作路径与部署前提。">
   <title>场景方案 · Ai Lubricant</title>
   <link rel="stylesheet" href="assets/docs.css"><script src="assets/docs.js" defer></script>
 </head>
@@ -26,149 +26,116 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>场景方案</h1><p class="desc">同一套平台适用于个人、团队和组织。下面每个方案都说明：你原本要自己准备什么、平台替你准备了什么、怎么用、以及边界。</p></header>
+<header class="hero"><h1>场景方案</h1><p class="desc">五个典型场景：每个场景给出“没平台时 vs 有平台”对比、用到的功能、操作路径与部署前提。</p></header>
 
-<h2 id="gateway">一个稳定的模型入口</h2>
-<div class="scenario">
-<h3>问题</h3>
-<dl>
-<dt>现状</dt><dd>业务系统绑定某一个 Provider 账号；该账号配额耗尽、模型下线或 Provider 调整策略时，业务即刻受影响。</dd>
-<dt>挑战</dt><dd>不同 Provider 协议、错误码、限频策略与计费规则各异；手工切换账号需要改代码、重启服务和重新测试。</dd>
-</dl>
-<h3>Ai Lubricant 组合</h3>
-<dl>
-<dt>统一协议适配</dt><dd>业务统一调用 OpenAI Chat / Responses 或 Anthropic Messages 接口，平台在后台完成协议转换。</dd>
-<dt>多渠道账号池</dt><dd>每个 Provider 维护多个账号、优先级、权重和模型白名单；单账号故障自动切换到池中其他账号。</dd>
-<dt>智能路由</dt><dd>通过模型路由与模型组，把业务使用的模型名映射到多个实际模型、渠道与账号；平台综合可用性、运行状态与配额选择。</dd>
-<dt>韧性与配额</dt><dd>RPM/TPM、并发、上游配额、重试、限频冷却、连续失败降权与熔断由平台统一处理。</dd>
-</dl>
-<h3>用户路径</h3>
-<dl>
-<dt>管理员</dt><dd>在 <code>/manager/channels</code> 配置 Provider 与账号池；在 <code>/manager/model-routing</code> 定义对外模型名与路由规则；在 <code>/manager/api-keys</code> 为业务分配 Key 并限制模型/渠道范围。</dd>
-<dt>开发者</dt><dd>使用分配的 API Key 调用 <code>/v1/chat/completions</code> 或 <code>/v1/messages</code>；业务代码不感知实际 Provider。</dd>
-<dt>观测</dt><dd>在 <code>/manager/request-logs</code> 追踪每次请求的路由路径、渠道尝试、状态与用量。</dd>
-</dl>
-<h3>业务结果</h3>
-<p>业务不再绑定单一 Provider；渠道故障、配额变化和模型迁移由平台承接，业务代码不变。</p>
-<h3>部署前提</h3>
-<ul><li>部署数据服务、PostgreSQL、Redis 与反向代理。</li><li>准备合法可用的模型 Token/凭据，管理其供应商额度与合规。</li></ul>
-</div>
-<p><a href="users-api.html">查看 API 接入方式 →</a> · <a href="users-admin.html">查看管理员操作手册 →</a></p>
+<h2 id="overview">总览</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>场景</th><th>解决的核心问题</th><th>用到的功能</th><th>操作入口</th></tr></thead>
+<tbody>
+<tr><td><a href="#gateway">统一模型入口</a></td><td>业务绑定单一 Provider，换账号改代码重启</td><td>渠道账号池、模型路由、API Key、请求日志</td><td><code>/manager/channels</code> → <code>/manager/model-routing</code> → <code>/manager/api-keys</code></td></tr>
+<tr><td><a href="#delivery">AI 开发与项目交付</a></td><td>Agent 在聊天窗口干活，仓库命令环境全没有</td><td>项目、任务、编辑器、终端、Git identity</td><td><code>/console/projects</code> → 新建任务 → 任务详情</td></tr>
+<tr><td><a href="#node">自有机器执行</a></td><td>要开 SSH、分发 Key、NAT 后够不着</td><td>节点主动连接、浏览器终端、节点代理</td><td><code>/manager/nodes</code> onboard → Approve → 使用</td></tr>
+<tr><td><a href="#tools">浏览器与邮箱自动化</a></td><td>无头浏览器没登录态，IMAP 自己接</td><td>CDP 插件、Mail MCP、外部 MCP</td><td><code>/console/resources</code> → <code>/manager/mcp-market</code></td></tr>
+<tr><td><a href="#private">私有化部署</a></td><td>数据执行要留自己环境，自建整套太重</td><td>完整可自托管组件 + 统一治理</td><td><a href="deploy.html">部署文档</a> → <code>/manager</code></td></tr>
+</tbody>
+</table></div>
 
-<h2 id="delivery">AI 开发与项目交付</h2>
-<div class="scenario">
-<h3>问题</h3>
-<dl>
-<dt>现状</dt><dd>Agent 只能在零散代码片段或剪贴板中工作；每次对话从空白开始，上下文、工具和执行环境不持续。</dd>
-<dt>挑战</dt><dd>实际开发任务需要读写仓库、运行命令、查看执行结果并持续推进；单纯聊天窗口无法完成完整交付。</dd>
-</dl>
-<h3>Ai Lubricant 组合</h3>
-<dl>
-<dt>项目工作区</dt><dd>项目、任务、编辑器、文件、终端与 Git identity 在同一上下文中协作；Agent 不是孤立对话，而是项目持续工作的一部分。</dd>
-<dt>Agent 与工具</dt><dd>Agent 加载项目提示词、技能、插件与 MCP，使用统一授权的模型 Token；工具调用结果回到同一任务流。</dd>
-<dt>远程执行</dt><dd>任务可派发到平台工作区或自有节点；终端、文件与工作区输出实时回传。</dd>
-<dt>状态与产物</dt><dd>任务状态、Agent 事件、终端输出与 Token 用量都记录在项目内，随时可以回看进度和结果。</dd>
-</dl>
-<h3>用户路径</h3>
-<dl>
-<dt>自己用</dt><dd>在 <code>/console/projects</code> 创建项目并关联仓库；在项目内创建任务并描述目标；Agent 在工作区中完成代码修改、测试运行并回传结果。</dd>
-<dt>多人协作</dt><dd>如果不止一个人用，成员通过同一项目看到任务进度、执行日志和产物；移动端可跟踪任务状态与 Token 统计。</dd>
-</dl>
-<h3>业务结果</h3>
-<p>AI 不只回答问题，而是在明确项目和工作区中持续完成开发任务。</p>
-<h3>部署前提</h3>
-<ul><li>部署数据服务与前端；开启 MonkeyCode 兼容层（<code>compat_enabled</code>）。</li><li>若使用自有节点执行，需安装节点并允许其主动访问控制服务。</li></ul>
-</div>
-<p><a href="guide-developer.html">查看开发者操作手册 →</a></p>
+<h2 id="gateway">1. 统一模型入口</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>没平台（直连 Provider）</th><th>用 Ai Lubricant</th></tr></thead>
+<tbody>
+<tr><td>账号切换</td><td>配额耗尽改代码里的 Key，重启，重新测试</td><td>账号池自动切换，业务代码不动</td></tr>
+<tr><td>多供应商</td><td>每家一套 SDK、一套错误处理</td><td>一个入口兼容 OpenAI / Anthropic / Responses</td></tr>
+<tr><td>换模型</td><td>改请求里的模型名，逐处排查</td><td>管理端改路由映射，客户端模型名不变</td></tr>
+<tr><td>故障处理</td><td>自己写重试、冷却、切换逻辑</td><td>连续失败降权、窗口熔断、九种冻结自动处理</td></tr>
+<tr><td>排查依据</td><td>只能看客户端报错</td><td>请求日志显示每次尝试的账号、路径、Token、耗时</td></tr>
+</tbody>
+</table></div>
+<p><strong>操作路径：</strong></p>
+<ol>
+<li>管理员在 <code>/manager/channels</code> 新增 Provider 渠道 + 账号池，测试认证、刷新模型列表。</li>
+<li>在 <code>/manager/model-routing</code> 定义对外模型名，映射到候选渠道。</li>
+<li>在 <code>/manager/api-keys</code> 创建 Key，限定可用模型与额度。</li>
+<li>开发者把客户端 base URL 指向平台（见 <a href="users-api.html">API 接入</a>）。</li>
+</ol>
+<p><strong>部署前提：</strong>数据服务 + PostgreSQL + Redis（<a href="deploy.html">部署文档</a>）。</p>
 
-<h2 id="node">自有节点上的远程执行</h2>
-<div class="scenario">
-<h3>问题</h3>
-<dl>
-<dt>现状</dt><dd>Agent 只能在平台中心环境执行；业务需要使用自有机器的 CLI、网络出口或受控内网资源。</dd>
-<dt>挑战</dt><dd>传统方案需开放 SSH 端口、分发 SSH Key、维护 Key 轮换与撤销；节点可能位于 NAT 或受控内网后，不便于中心平台主动拨入。</dd>
-</dl>
-<h3>Ai Lubricant 组合</h3>
-<dl>
-<dt>节点主动连接</dt><dd>execution / management 节点在目标机器运行 Go 客户端，主动向控制服务建立 NodeConnect 长连接；支持断线退避重连。</dd>
-<dt>帧式命令通道</dt><dd>浏览器终端、host exec、文件与节点 HTTP 代理通过现有连接以帧方式下发，不需要平台反向 SSH 进入。</dd>
-<dt>审批与调度</dt><dd>节点必须经平台审批并在线才参与调度；平台可统一撤销、观察状态并控制容量。</dd>
-<dt>三种角色</dt><dd>execution 提供执行环境；management 可启动/停止 execution 容器或进程；passive_management 只做分组/授权容器，不运行客户端。</dd>
-</dl>
-<h3>用户路径</h3>
-<dl>
-<dt>节点管理员</dt><dd>在 <code>/manager/nodes</code> onboard 节点，获得 ID 与 TOTP secret；在目标机器运行 Go 客户端并传入凭据；平台审批后节点上线。</dd>
-<dt>开发者</dt><dd>在任务或终端中选择节点；浏览器终端直接操作节点 PTY；文件管理浏览/编辑节点或工作区文件。</dd>
-<dt>观测</dt><dd>管理员在 <code>/manager/nodes/:nodeId</code> 查看节点在线状态、容量、会话与版本。</dd>
-</dl>
-<h3>业务结果</h3>
-<p>Agent 执行能力安全延伸到客户自有机器、网络与 CLI；日常使用无需开放 SSH 端口或分发 SSH Key。</p>
-<h3>部署前提</h3>
-<ul><li>部署节点控制服务（<code>python -m node_server</code>），并配置 <code>node_server_public_url</code> 与 <code>node_control_token</code>。</li><li>在目标机器安装 Go 节点客户端，允许其主动访问控制服务，并赋予合适的操作系统权限。</li><li>节点控制服务生成的 <code>node_server_master_key</code> 必须持久化；不要同时运行两个控制 Registry 管理同一批节点。</li></ul>
-<h3>责任边界</h3>
-<p>平台提供节点主动连接协议、浏览器终端、文件、host exec 与节点代理；客户负责节点安装、出站网络、操作系统加固与 Secret 保管。"无需 SSH"指日常链路不依赖 SSH，不代表无需节点部署或安全治理。</p>
-</div>
-<p><a href="guide-node.html">查看节点管理员操作手册 →</a></p>
+<h2 id="delivery">2. AI 开发与项目交付</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>没平台（聊天窗口）</th><th>用 Ai Lubricant</th></tr></thead>
+<tbody>
+<tr><td>工作上下文</td><td>每次对话从空白开始，代码靠粘贴</td><td>项目工作区常驻，Agent 直接读写仓库</td></tr>
+<tr><td>执行环境</td><td>自己准备沙箱、装依赖</td><td>任务派发到平台工作区或自有节点</td></tr>
+<tr><td>命令执行</td><td>复制到本地终端跑，结果再贴回去</td><td>终端/编辑器在平台内，输出实时回传</td></tr>
+<tr><td>多轮推进</td><td>上下文超长就断，无法续接</td><td>任务记录事件与产物，随时续接</td></tr>
+<tr><td>提交身份</td><td>Agent 用全局 Git 身份提交</td><td>按用户/项目维护 Git identity</td></tr>
+</tbody>
+</table></div>
+<p><strong>操作路径：</strong></p>
+<ol>
+<li>在 <code>/console/projects</code> 创建项目并关联仓库。</li>
+<li>在项目内新建任务，写清目标/范围/验收/约束（见 <a href="guide-developer.html#task">任务写法</a>）。</li>
+<li>选模型和执行节点，提交后进任务详情看 Agent 事件与 diff。</li>
+<li>完成后审查代码 diff 与测试输出，再决定合并。</li>
+</ol>
+<p><strong>部署前提：</strong>数据服务 + 前端，开启 <code>compat_enabled</code>；自有节点执行需先接入节点。</p>
 
-<h2 id="tools">浏览器与邮箱自动化</h2>
-<div class="scenario">
-<h3>问题</h3>
-<dl>
-<dt>现状</dt><dd>Agent 只能生成文本或调用简单 API；业务需要操作浏览器、读取授权邮箱或接入内部业务系统。</dd>
-<dt>挑战</dt><dd>不同用户的浏览器会话、邮箱和业务凭据必须隔离；工具不应无条件暴露给所有 Agent。</dd>
-</dl>
-<h3>Ai Lubricant 组合</h3>
-<dl>
-<dt>CDP 浏览器桥接</dt><dd>通过隔离的 Chrome client 提供标签页、DOM、JavaScript、截图与网络能力；外部 token 绑定具体 client，避免浏览器串台。</dd>
-<dt>Mail</dt><dd>按邮箱实例隔离的只读邮件查询；消息正文有长度控制，附件默认返回元数据。</dd>
-<dt>外部 MCP</dt><dd>用户、团队与平台可接入远程 SSE MCP；工具按作用域管理，调用状态可追踪。</dd>
-<dt>技能与插件</dt><dd>从仓库或包来源管理版本和激活状态；按 scope 提供给 Agent，消费侧显式选择。</dd>
-</dl>
-<h3>用户路径</h3>
-<dl>
-<dt>用户</dt><dd>在 <code>/console/resources</code> 创建 CDP 客户端或 Mail 实例，获得绑定该实例的 MCP 访问 token；在 Agent 配置中选择授权的资源。</dd>
-<dt>管理员</dt><dd>在 <code>/manager/mcp-market</code> 提供平台级工具和远程 MCP；管理实例、作用域与凭据。</dd>
-<dt>安全</dt><dd>CDP 扩展的浏览器连接 token 与 MCP 访问 token 是两种不同凭据；MCP token 绑定具体实例，不能跨 client 使用。</dd>
-</dl>
-<h3>业务结果</h3>
-<p>Agent 不只生成文本，可以在授权范围内操作浏览器、读取邮箱和接入业务系统。</p>
-<h3>部署前提</h3>
-<ul><li>CDP 需安装 Chrome 与平台提供的 MV3 扩展；Mail 需配置上游 IMAP/邮件 API 账号。</li><li>外部 MCP 需该服务自身可访问且返回合法 SSE/工具清单。</li></ul>
-</div>
-<p><a href="users-admin.html#mcp">查看 MCP 管理手册 →</a></p>
+<h2 id="node">3. 自有机器执行</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>传统 SSH 方案</th><th>Ai Lubricant 节点</th></tr></thead>
+<tbody>
+<tr><td>入网方向</td><td>平台主动拨入机器，需要公网 IP / 端口映射</td><td>节点主动出站连接，NAT 后可用</td></tr>
+<tr><td>凭据管理</td><td>分发 SSH Key，手动轮换撤销</td><td>onboard 发 TOTP secret，AES-256-GCM 封存，一键 Revoke</td></tr>
+<tr><td>端口暴露</td><td>开放 22 端口，暴露攻击面</td><td>不开任何入站端口</td></tr>
+<tr><td>执行方式</td><td>SSH 命令行，无统一审批</td><td>审批后才调度，容量/角色可控</td></tr>
+<tr><td>附加能力</td><td>仅 shell</td><td>同一连接复用：PTY 终端、host exec、文件、HTTP 代理出口</td></tr>
+</tbody>
+</table></div>
+<p><strong>操作路径：</strong></p>
+<ol>
+<li>管理员在 <code>/manager/nodes</code> 点 Onboard，选 execution 或 management 角色。</li>
+<li>在目标机器执行安装命令（含 node_id 与 secret，30 分钟内有效）。</li>
+<li>回管理端核对身份后 Approve，节点上线。</li>
+<li>开发者建任务时选该节点；或进浏览器终端直接操作。</li>
+</ol>
+<p><strong>部署前提：</strong>节点控制服务（<code>python -m node_server</code>）+ <code>node_server_public_url</code>；主密钥持久化。详见 <a href="guide-node.html">节点管理员手册</a>。</p>
 
-<h2 id="private">放进自己的环境</h2>
-<div class="scenario">
-<h3>问题</h3>
-<dl>
-<dt>现状</dt><dd>公有云 AI 服务适合快速接入，但数据、执行环境与运维边界由供应商控制；很多人或场景需要数据不出域、执行可审计。</dd>
-<dt>挑战</dt><dd>自建平台需要把模型网关、Agent、工作区、节点、工具与治理能力全部组装；维护成本高且能力分散。</dd>
-</dl>
-<h3>Ai Lubricant 组合</h3>
-<dl>
-<dt>完整可自托管部署</dt><dd>数据服务、前端、控制服务、PostgreSQL、Redis 与可选 ClickHouse 都能部署在你自己的环境；支持 Docker Compose 与源码/裸机部署。</dd>
-<dt>执行留在你的节点</dt><dd>execution 节点运行在你自己的机器与网络；终端、文件与 Agent 执行不经过平台中心，数据不离开你控制的范围。</dd>
-<dt>统一治理</dt><dd>API Key、权限、用户、节点、请求日志与 Token 用量在平台内统一管理；请求正文捕获、保留期与备份按你的需要配置。</dd>
-<dt>模型凭据你自己持有</dt><dd>平台不绑定任何 Provider；模型 Token 由你管理，平台只负责路由与调度。</dd>
-</dl>
-<h3>用户路径</h3>
-<dl>
-<dt>运维</dt><dd>按 <code>deploy.html</code> 部署数据服务、前端、控制服务与依赖；配置 <code>.env</code>，初始化数据库，启动服务并配置反向代理。</dd>
-<dt>管理员</dt><dd>首次访问 <code>/manager/login</code> 设置管理员密码；配置渠道、账号、模型路由、API Key 与节点。</dd>
-<dt>日常使用</dt><dd>通过 Web <code>/console</code> 或移动端用项目、任务、Agent、终端与文件；自托管的体验和在线版一致。</dd>
-</dl>
-<h3>业务结果</h3>
-<p>你获得完整的 AI 开发能力，同时数据、执行节点、模型凭据与运维边界都在自己手里。</p>
-<h3>部署前提与责任边界</h3>
-<ul>
-<li>你负责部署 PostgreSQL/Redis/反向代理，管理 TLS、备份、升级与 Secret。</li>
-<li>你负责提供合法可用的模型 Token/凭据，并遵守其供应商条款与额度。</li>
-<li>使用自有节点时，你负责安装节点、允许其主动出站、加固操作系统和网络。</li>
-<li>自托管不等于数据自动满足所有合规要求；日志、请求正文、备份与保留策略仍需按你的要求配置。</li>
-<li>生产环境必须启用 HTTPS、API Key 鉴权、最小权限与凭据轮换。</li>
-</ul>
-</div>
-<p><a href="deploy.html">查看生产部署文档 →</a> · <a href="governance.html">查看安全与治理边界 →</a></p>
+<h2 id="tools">4. 浏览器与邮箱自动化</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>无头脚本 / 自接 IMAP</th><th>平台内置工具</th></tr></thead>
+<tbody>
+<tr><td>登录态</td><td>临时实例无 Cookie，自己注入</td><td>复用已登录的真实 Chrome</td></tr>
+<tr><td>生命周期</td><td>脚本跑完即销毁</td><td>常驻，Agent 随时接管当前标签</td></tr>
+<tr><td>操作方式</td><td>写死在脚本里</td><td>Agent 实时决定读页、执行 JS、切标签、截图</td></tr>
+<tr><td>邮箱读取</td><td>自接 IMAP，维护登录态与大正文</td><td>只读 MCP 按实例隔离，正文限长、附件默认元数据</td></tr>
+<tr><td>凭据隔离</td><td>脚本持有全部凭据</td><td>token 绑定具体 client/邮箱实例，不串台</td></tr>
+</tbody>
+</table></div>
+<p><strong>操作路径：</strong></p>
+<ol>
+<li>用户在 <code>/console/resources</code> 创建 CDP 客户端或 Mail 实例，拿到绑定的 MCP token。</li>
+<li>把资源授权给要用的 Agent。</li>
+<li>管理员在 <code>/manager/mcp-market</code> 管理平台级工具与外部 MCP。</li>
+</ol>
+<p><strong>部署前提：</strong>CDP 需装 Chrome + MV3 扩展；Mail 需在服务端配置上游邮箱；外部 MCP 需服务可访问。</p>
+
+<h2 id="private">5. 私有化部署</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>对比项</th><th>公有云 AI 服务</th><th>私有化 Ai Lubricant</th></tr></thead>
+<tbody>
+<tr><td>数据位置</td><td>供应商控制</td><td>自己的 PostgreSQL / Redis，执行在自己的节点</td></tr>
+<tr><td>模型凭据</td><td>绑定供应商</td><td>自带任意 Provider Token，平台只做路由</td></tr>
+<tr><td>审计与日志</td><td>看供应商提供什么</td><td>请求级日志、用量、审批、审计全在本地</td></tr>
+<tr><td>运维责任</td><td>供应商承担</td><td>自己负责 DB、TLS、备份、升级（见 <a href="governance.html#private">责任边界</a>）</td></tr>
+</tbody>
+</table></div>
+<p><strong>操作路径：</strong></p>
+<ol>
+<li>按 <a href="deploy.html">部署文档</a> 拉代码、配 <code>.env</code>、<code>docker compose up</code>。</li>
+<li>首次访问 <code>/manager</code> 完成管理员引导。</li>
+<li>配置渠道、路由、API Key、节点，开始使用。</li>
+</ol>
+<p><strong>部署前提：</strong>自己的服务器 + PostgreSQL/Redis；模型 Token 自备并遵守供应商条款。</p>
 
 <footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="screenshots.html">下一篇：实机界面 →</a></span></footer>
 </article></main></div>

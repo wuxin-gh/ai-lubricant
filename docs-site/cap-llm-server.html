@@ -26,54 +26,68 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>LLM Server</h1><p class="desc">业务面对的是平台模型名和统一接口，而不是某一个供应商账号。请求背后的协议适配、渠道选路、账号调度与异常切换由平台完成。</p></header>
+<header class="hero"><h1>LLM Server</h1><p class="desc">业务面对的是平台模型名和统一接口，而不是某一个供应商账号。协议适配、渠道选路、账号调度与异常切换由平台完成。</p></header>
 
-<div class="info"><strong>解决的核心问题</strong>多数中转只做协议转换加轮询，转出去就完事——故障账号被反复试、贵账号和便宜账号一视同仁、同会话来回跳导致缓存全失效、上游丢字段让缓存和思考连续性失效。LLM Server 把字段保真、选路质量、韧性与可观测当成核心能力。</div>
-<h2 id="entry">统一入口，连接多模型多渠道</h2>
-<p>平台同时提供三类对外协议入口，每类都注册带 <code>/v1</code> 前缀和不带前缀两个路径：</p>
+<div class="table-wrap"><table>
+<thead><tr><th>问题</th><th>普通中转</th><th>Ai Lubricant LLM Server</th></tr></thead>
+<tbody>
+<tr><td>协议转换丢字段</td><td>全部归一成内部格式再转出，thinking 签名、缓存标记被丢弃</td><td>同协议直接原样转发（直通），只有跨协议才做字段映射</td></tr>
+<tr><td>故障账号反复试</td><td>轮询/权重随机，故障账号被反复命中</td><td>多因子评分 + 冻结 + 熔断，评分全零直接回退或 429</td></tr>
+<tr><td>限流与重试自己写</td><td>客户端自己处理 429 和退避</td><td>双层限流（Key 级 + 账号级）+ 失败分类重试 + 模型组回退</td></tr>
+<tr><td>usage 口径不一</td><td>直接透传上游自报 total，各家字段名不同</td><td>出口层统一归一：total = prompt + completion 重算，不采信上游</td></tr>
+<tr><td>特定出口/地区 IP</td><td>另购代理服务</td><td>四种代理模式，含用自己节点当出口的 <code>node</code> 模式</td></tr>
+</tbody>
+</table></div>
+
+<h2 id="entry">统一入口</h2>
 <div class="table-wrap"><table><thead><tr><th>入口</th><th>协议</th><th>处理</th></tr></thead><tbody>
 <tr><td><code>/v1/chat/completions</code></td><td>OpenAI Chat</td><td>标准链路</td></tr>
 <tr><td><code>/v1/responses</code></td><td>OpenAI Responses</td><td>同协议直通 / 跨协议转换</td></tr>
 <tr><td><code>/v1/messages</code></td><td>Anthropic Messages</td><td>同协议直通 / 跨协议转换</td></tr>
 <tr><td><code>/v1/images/generations</code> · <code>/v1/videos/generations</code> · <code>/v1/audio/speech</code></td><td>媒体</td><td>按输出模态路由</td></tr>
 </tbody></table></div>
+<p>每类都注册带 <code>/v1</code> 前缀和不带前缀两个路径。调用方式见 <a href="users-api.html">API 接入指南</a>。</p>
 
-<h2 id="passthrough">特色：同协议直通，不丢字段</h2>
-<p>很多网关把所有请求归一成内部格式再转出去，代价是丢字段。LLM Server 先判断客户端协议与上游渠道协议是否一致：<strong>一致就原样转发</strong>，SSE 帧、块顺序、签名、缓存标记与引用字段都不改；只有跨协议时才做字段映射。</p>
+<h2 id="passthrough">功能：同协议直通，不丢字段</h2>
 <div class="table-wrap"><table><thead><tr><th>客户端请求</th><th>上游渠道协议</th><th>平台行为</th></tr></thead><tbody>
 <tr><td>Anthropic Messages</td><td>Anthropic</td><td>原样直通，保留 thinking 签名与 cache_control</td></tr>
 <tr><td>Anthropic Messages</td><td>OpenAI</td><td>转为 OpenAI 请求，响应再转回 Anthropic 语义</td></tr>
 <tr><td>OpenAI Responses</td><td>Responses</td><td>原样直通，保留 reasoning 与加密推理内容</td></tr>
 <tr><td>OpenAI Chat</td><td>Anthropic / Responses</td><td>按目标协议构造，响应与流式帧转回 OpenAI 形态</td></tr>
 </tbody></table></div>
-<div class="note"><strong>为什么这点值钱</strong>推理签名、缓存标记这类字段一旦在中转层被丢弃，上游的缓存命中和思考连续性就失效——账单和效果同时变差。直通路径避免了这类隐性损耗。</div>
+<div class="note"><strong>为什么这点值钱</strong>推理签名、缓存标记这类字段一旦在中转层被丢弃，上游的缓存命中和思考连续性就失效——账单和效果同时变差。</div>
 
-<h2 id="preset">特色：客户端模板，把编码工具接上你的渠道</h2>
-<p>Claude Code、Codex、Cursor、Cline、opencode 这类编码工具对上游有各自的请求约定。渠道可指定<strong>客户端模板</strong>，平台按目标客户端补齐协议、headers 和默认字段。</p>
+<h2 id="preset">功能：客户端模板</h2>
+<p>Claude Code、Codex、Cursor、Cline 等编码工具对上游有各自的请求约定。渠道可指定<strong>客户端模板</strong>，平台按目标客户端补齐协议、headers 和默认字段：</p>
+<div class="table-wrap"><table><thead><tr><th>预设</th><th>目标协议</th><th>补齐的默认字段（节选）</th></tr></thead><tbody>
+<tr><td><code>claude-code</code></td><td>Anthropic Messages</td><td>缓存标记、thinking 语义</td></tr>
+<tr><td><code>codex-cli</code></td><td>OpenAI Responses</td><td>instructions、<code>text.verbosity</code>、<code>store=false</code>、<code>reasoning.effort</code>、<code>prompt_cache_key</code></td></tr>
+<tr><td><code>gemini-cli</code></td><td>Gemini</td><td>path 模板占位符</td></tr>
+<tr><td><code>cursor</code> / <code>cline</code> / <code>roo-code</code> / <code>opencode</code> / <code>workbuddy</code></td><td>OpenAI Chat</td><td>按对应客户端形态构造</td></tr>
+</tbody></table></div>
 <ul>
-<li><strong>预设 → 目标协议映射：</strong>codex-cli→Responses、claude-code→Anthropic、gemini-cli→Gemini、cursor / cline / roo-code / opencode / workbuddy→OpenAI。渠道 <code>protocol</code> 与 <code>client_preset</code> 不一致时按预设目标协议构造上游 payload。</li>
-<li><strong>默认字段只补不覆盖：</strong>仅当客户端未显式提供时才填入默认值，不污染调用方意图。例如 codex-cli 补齐 instructions、<code>text.verbosity</code>、<code>store=false</code>、<code>reasoning.effort</code>、<code>prompt_cache_key</code> 等。</li>
-<li><strong>思考参数按协议表达：</strong>关闭推理时省略参数而非传空值；OpenAI 删 <code>reasoning_effort</code>，Anthropic 用标准 <code>{"type":"disabled"}</code>，Responses 删 <code>reasoning</code>。</li>
+<li><strong>只补不覆盖：</strong>仅当客户端未显式提供时才填入默认值，不污染调用方意图。</li>
+<li><strong>思考参数按协议表达：</strong>关闭推理时省略参数而非传空值。</li>
 <li><strong>客户端识别：</strong>依次从 header（User-Agent）、body 的 <code>client_type</code>/<code>client_preset</code>、system 首条消息特征判定。</li>
 </ul>
+<div class="note"><strong>这是渠道侧配置，不是调用方负担</strong>客户端模板由管理员在渠道上配置。作为 API 调用方，你按标准协议请求即可。</div>
 
-<h2 id="selection">特色：多因子实时评分选路</h2>
-<p>不轮询、不权重随机。每个候选账号算出一个分值按分值择优。8 个维度实时打分：</p>
+<h2 id="selection">功能：多因子实时评分选路</h2>
 <div class="table-wrap"><table><thead><tr><th>评分维度</th><th>解决的实际问题</th></tr></thead><tbody>
 <tr><td>额度余量与限流余量</td><td>RPM/TPM/并发用尽的账号直接零分，不浪费一次尝试</td></tr>
 <tr><td>连续失败指数降权</td><td>失败越多权重越低（intelligent 0.8ⁿ、fast 0.7ⁿ），一次成功立即清零</td></tr>
-<tr><td>窗口失败熔断</td><td>5 分钟内阈值 2 次触发冷却，基数/步长 15s、上限 120s，不要求连续失败</td></tr>
-<tr><td>会话亲和 / 反亲和</td><td>同会话优先回上次成功账号命中缓存；失败过的降权，连续失败直接排除</td></tr>
-<tr><td>上游模型亲和</td><td>复用同一上游模型保住 prompt cache，与会话亲和取较大值而非叠乘</td></tr>
-<tr><td>计费模式滑动偏好</td><td>按次计费账号按 prompt token 量线性偏好（约 2000 token 交叉），日额度 &lt;20% 再乘 0.3</td></tr>
+<tr><td>窗口失败熔断</td><td>5 分钟内阈值 2 次触发冷却，基数/步长 15s、上限 120s</td></tr>
+<tr><td>会话亲和 / 反亲和</td><td>同会话优先回上次成功账号命中缓存；失败过的降权</td></tr>
+<tr><td>上游模型亲和</td><td>复用同一上游模型保住 prompt cache</td></tr>
+<tr><td>计费模式滑动偏好</td><td>按次计费账号按 prompt token 量线性偏好（约 2000 token 交叉）</td></tr>
 <tr><td>连续成功让权</td><td>避免单账号被打爆，成功若干次后让位给池中其他账号</td></tr>
 <tr><td>短期成功率与延迟</td><td>把最近真实表现纳入评分，快且稳的账号自然胜出</td></tr>
 </tbody></table></div>
 <h3>六种策略，按 API Key 分别指定</h3>
 <p>顺序 / 成员随机 / 按模型随机 / 全局随机 / <strong>智能</strong>（默认，多因子评分）/ <strong>快速智能</strong>（速度主导并保留少量探索）。同一套渠道池可同时服务"要最稳"和"要最快"两类业务。</p>
-<div class="info"><strong>评分全零就不再试探</strong>所有候选被冻结、熔断或额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429——比"轮着试一遍全部失败"更快返回，更省上游配额。</div>
+<div class="info"><strong>评分全零就不再试探</strong>所有候选被冻结、熔断或额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429。</div>
 
-<h2 id="freeze">特色：九种冻结模式 + 双层限流重试</h2>
+<h2 id="freeze">功能：九种冻结 + 双层限流重试</h2>
 <ul>
 <li><strong>九种冻结：</strong>账号 / 账号+模型 / 渠道 / 渠道+模型 四个对象维度 × 固定时长 / 当天 / 按周 / 按月 / 永久 五个周期，可由响应头或错误码触发。</li>
 <li><strong>非重试 4xx 也走冻结：</strong>403 命中规则当天冻结该账号，而不是每次请求都撞一次。</li>
@@ -82,8 +96,7 @@
 <li><strong>上下文超限归一：</strong>prompt_too_long / context_length_exceeded 统一成 400，不当作可重试错误反复消耗候选。</li>
 </ul>
 
-<h2 id="custom">特色：灵活自定义与多协议链路</h2>
-<p>遇到"上游接口有点怪"通常要么改中转代码要么放弃接入。平台把这些差异做成渠道配置项，不改代码：</p>
+<h2 id="custom">功能：自定义渠道与多协议链路</h2>
 <div class="table-wrap"><table><thead><tr><th>可配置项</th><th>用途</th></tr></thead><tbody>
 <tr><td>base URL、对话/模型列表路径</td><td>接入任何路径约定不同的兼容服务</td></tr>
 <tr><td>认证头风格</td><td>Bearer、x-api-key、自定义头三种风格</td></tr>
@@ -93,7 +106,7 @@
 <tr><td>模型别名与白名单</td><td>把上游模型名映射成对外暴露名并限制范围</td></tr>
 </tbody></table></div>
 
-<h2 id="proxy">特色：四种代理模式，含节点出口</h2>
+<h2 id="proxy">功能：四种代理模式</h2>
 <div class="table-wrap"><table><thead><tr><th>模式</th><th>行为</th><th>典型场景</th></tr></thead><tbody>
 <tr><td><code>network</code></td><td>标准 HTTP/HTTPS 代理，支持账密注入</td><td>常规代理服务器</td></tr>
 <tr><td><code>url_prefix</code></td><td>把上游完整 URL 拼到前缀之后转发</td><td>Cloudflare Workers 类反代</td></tr>
@@ -103,12 +116,9 @@
 <ul>
 <li><strong>按账号绑定：</strong>每个渠道账号引用代理池条目，不同账号走不同出口。</li>
 <li><strong>热更新不丢运行态：</strong>修改后原地刷新运行中的账号，限流计数、认证状态与冷却记录保留。</li>
-<li><strong>有登录态的渠道独占连接：</strong>避免多账号共用出站连接导致会话串台。</li>
 </ul>
-<div class="note"><strong>node 模式的价值</strong>已接进来的节点除了跑任务还能直接当出口。需某地区 IP 时在那台机器装个节点即可，不必额外采购代理。详见 <a href="cap-node.html">节点能力详解</a>。</div>
 
-<h3 id="proxy-cloudflare">搭建方式：Cloudflare Workers</h3>
-<p>可以把一个 Cloudflare Worker 作为 <code>url_prefix</code> 的转发入口：Worker 接收平台拼接后的完整上游 URL，再按你的规则转发请求。适合不想维护常驻服务器、且上游允许从 Cloudflare 出口访问的场景。</p>
+<h3 id="proxy-cloudflare">搭建方式：Cloudflare Workers（url_prefix 模式）</h3>
 <ol>
 <li>在 Cloudflare Dashboard 打开 <strong>Workers &amp; Pages → Create application → Create Worker</strong>，创建一个新的 Worker。</li>
 <li>下载本页附带的 <a href="assets/cloudflare-url-proxy-worker.js" download><code>cloudflare-url-proxy-worker.js</code></a>，把其中的 Worker 代码粘贴到编辑器并部署。</li>
@@ -123,21 +133,21 @@ URL： https://proxy.example.com
 密码：留空</code></pre>
 <div class="warn"><strong>安全与兼容性</strong>Worker 必须限制可用来源、目标域名和请求方法，并妥善处理超时、响应头、SSE 流和错误状态；否则可能变成开放代理或泄露上游凭据。Cloudflare Worker 的出口 IP、配额、请求体/响应体限制和上游服务条款也需要单独确认。管理端「添加代理」弹框的 URL 前缀模式内嵌了同一份 Worker 源码与部署步骤。</div>
 
-<h2 id="usage">特色：用量口径归一</h2>
+<h2 id="usage">功能：用量口径归一</h2>
 <ul>
 <li><strong>total = 输入 + 输出。</strong>缓存读、缓存写是输入 token 明细子集，不额外计入 total；不采信上游自报 total，一律用 prompt + completion 重算。</li>
-<li><strong>零 completion 兜底（协议无关）：</strong>usage 里 completion 为 0 但响应确有内容时，删除该 usage 让后续估算兜底；内容检测覆盖 OpenAI/Gemini/Anthropic/Responses 各类帧。</li>
-<li><strong>口径一致：</strong>管理端面板与主链路使用同一套 usage 归一逻辑，避免两处口径漂移。</li>
+<li><strong>零 completion 兜底（协议无关）：</strong>usage 里 completion 为 0 但响应确有内容时，删除该 usage 让后续估算兜底。</li>
+<li><strong>口径一致：</strong>管理端面板与主链路使用同一套 usage 归一逻辑。</li>
 </ul>
 
-<h2 id="testing">特色：八类测活场景</h2>
+<h2 id="testing">功能：八类测活场景</h2>
 <p>测活不是只发一句 "hi"。平台提供八类测试场景——对话/流式/工具调用/思考/多轮/图片/视频/语音，类型列表可自定义。测试可指定<strong>模拟哪种客户端</strong>、走渠道<strong>哪条协议链路</strong>，与真实流量同源；通过自动解除该账号运行时冻结。另有定时巡检、模型列表刷新与余额探测。</p>
 
-<h2 id="record">特色：请求级实时记录</h2>
-<p>请求开始与结束都在同一次尝试里实时落库而非事后补写。一次客户端调用对应一个 request_id，其下<strong>每次渠道尝试单独成行</strong>并按序编号：哪个账号试过、走什么路径、成功还是失败、首 Token 多久、各类 Token 各多少，都能按 request_id 追到完整序列。PostgreSQL 是权威存储；ClickHouse 只做大字段 payload 旁路双写，失败只丢批、不影响主链路。</p>
+<h2 id="record">功能：请求级实时记录</h2>
+<p>一次客户端调用对应一个 request_id，其下<strong>每次渠道尝试单独成行</strong>并按序编号：哪个账号试过、走什么路径、成功还是失败、首 Token 多久、各类 Token 各多少，都能按 request_id 追到完整序列。PostgreSQL 是权威存储；ClickHouse 只做大字段 payload 旁路双写，失败只丢批、不影响主链路。</p>
 
 <p><a href="architecture.html#gateway">技术白皮书：协议直通与选路熔断实现 →</a> · <a href="users-api.html">API 接入方式 →</a> · <a href="users-admin.html#channel-workflow">管理员渠道配置 →</a></p>
 
-<footer class="footer"><span><a href="screenshots.html">← 实机界面</a></span><span><a href="cap-agent.html">下一篇：Agent →</a></span></footer>
+<footer class="footer"><span><a href="capabilities.html">← 能力中心</a></span><span><a href="cap-agent.html">下一篇：Agent →</a></span></footer>
 </article></main></div>
 </body></html>
