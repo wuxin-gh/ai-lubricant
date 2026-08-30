@@ -12,5 +12,5 @@
 	url = http://10.31.2.56:3081/wuxin/ai-lubricant-mobile.git
 [submodule "device-control"]
 	path = device-control
-	url = http://10.31.2.56:3081/wuxin/device-control.git
+	url = http://10.31.2.56:3081/wuxin/ai-lubricant-device-control.git
 	branch = master
