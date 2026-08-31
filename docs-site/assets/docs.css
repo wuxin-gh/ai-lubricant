@@ -80,7 +80,11 @@ body {
 
 /* ============ 布局 ============ */
 
-.wrap { display: flex; min-height: 100vh; }
+.wrap {
+  display: flex;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
 
 .sidebar {
   width: 250px;
@@ -153,8 +157,11 @@ body.has-jump-nav .main { padding-right: 208px; }
   padding: 40px 44px 96px;
 }
 
-/* 固定底栏的悬空高度由正文底部预留，避免最后一段被压住 */
-.home-content { padding-bottom: 150px; }
+/* 固定底栏高度约 54px；额外留 18px 呼吸区即可，避免错误预留 150px 拉高页面。 */
+.home-content {
+  min-height: calc(100dvh - 53px);
+  padding-bottom: 72px;
+}
 
 .home-content { max-width: 1560px; }
 
@@ -1288,7 +1295,7 @@ body.lb-open { overflow: hidden; }
   gap: 8px;
 }
 
-/* 首页底栏固定在浏览器窗口底部：不用滚到能力图末尾才看到。
+/* 首页底栏固定在浏览器窗口底部：一进页面就可见，不用滚到能力图末尾。
    桌面端避开左侧导航与右侧章节目录；正文底部 padding 已为其预留空间。 */
 .home-content .footer {
   position: fixed;
@@ -1296,11 +1303,17 @@ body.lb-open { overflow: hidden; }
   right: 208px;
   bottom: 0;
   z-index: 28;
+  min-height: 54px;
   margin: 0;
   border-radius: 10px 10px 0 0;
   box-shadow: 0 -8px 24px rgba(0, 0, 0, .10);
   background: color-mix(in srgb, var(--bg-card) 96%, transparent);
   backdrop-filter: blur(10px);
+}
+
+/* 打印时固定底栏回到文档流，别遮挡打印内容 */
+@media print {
+  .home-content .footer { position: static; box-shadow: none; border-radius: 10px; }
 }
 
 /* ============ 移动端导航按钮 ============ */
