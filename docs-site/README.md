@@ -4,7 +4,7 @@
 
 ## 产品主张
 
-> Ai Lubricant 把模型网关、Agent、编辑器、代码 Review、远程节点、内网穿透、浏览器控制、手机控制、邮件与安全治理串成一套完整生态。
+> Ai Lubricant 把模型网关、Agent、编辑器、代码 Review、远程节点、内网穿透、浏览器控制、手机控制、资源中心、邮件与安全治理串成一套完整生态。
 
 平台负责把这些能力统一接入、配置和审计；私有化部署仍需准备服务器与依赖，模型凭据、Git、外部 MCP 与第三方系统使用你自己的合法授权。
 
@@ -28,6 +28,7 @@
 - `cap-device-control.html`：Android 控制 APK（非 ADB）、WebSocket v0、15 个操控命令、iOS node-ios
 - `cap-mail.html`：邮件读取 MCP、按实例隔离只读、别名标注、正文长度控制、附件元数据
 - `cap-security.html`：API Key / MCP 保护、子 Key 归并、token 只存哈希、节点 TOTP
+- `cap-resource-center.html`：GitHub 资源榜单接入，Skill/MCP/提示词/插件/框架集中展示与搜索，勾选即用于 Agent/任务/编辑器/Review
 
 ### 操作手册
 

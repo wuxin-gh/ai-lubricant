@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -60,6 +60,7 @@
         <tr><td><strong>Android/iOS 控制</strong></td><td>装平台 <strong>APK</strong> 即可控制手机（<strong>不依赖 ADB</strong>）：读屏、点击、输入、滚动、打开应用；iOS 走 node-ios + WDA</td><td>要操作手机 App 就得自接 ADB/WDA、处理保活和凭据</td><td><a href="cap-device-control.html">查看 →</a></td></tr>
         <tr><td><strong>邮箱</strong></td><td>邮件读取 MCP；按实例隔离只读；真实邮箱与别名标注；正文长度控制；附件默认元数据</td><td>自接 IMAP、维护登录态、大正文撑爆上下文</td><td><a href="cap-mail.html">查看 →</a></td></tr>
         <tr><td><strong>安全防护</strong></td><td><strong>API Key 保护</strong>（真正失效/子 Key 归并/常量时间比较）；<strong>MCP 保护</strong>（token 绑实例/审批/吊销）；凭据只存哈希；节点 TOTP 与审批；请求级观测</td><td>Token 交出去收不回、子 Key 绕过总额度、工具凭据泄库、节点连上就执行</td><td><a href="cap-security.html">查看 →</a></td></tr>
+        <tr><td><strong>资源中心</strong></td><td>平台已接入 GitHub 著名资源榜单：Skill / MCP / 提示词 / 插件 / 框架集中展示、直接搜索，勾选即用于 Agent、任务、编辑器和代码 Review——告别翻榜单、抄配置、装依赖</td><td>找资源要翻各种 awesome 榜，安装和配置全靠手动，每个项目重复一遍</td><td><a href="cap-resource-center.html">查看 →</a></td></tr>
         <tr><td><strong>内网穿透</strong></td><td>frp / cloudflared / nps 三类方案；隧道方案管理页统一配置；任务预览端口一键对外</td><td>NAT 后的服务发不出去、临时暴露端口靠手动开防火墙</td><td><a href="guide-node.html">查看 →</a></td></tr>
         </tbody>
         </table></div>
@@ -67,7 +68,7 @@
         <h2 id="everything">能力图谱</h2>
           <div class="cap-visual-grid">
           <div class="cap-graph-column">
-            <div class="cap-orbit" aria-label="Ai Lubricant 能力图：中心连接九大系统集成枢纽，每个枢纽连接它的特色能力">
+            <div class="cap-orbit" aria-label="Ai Lubricant 能力图：中心连接十大系统集成枢纽，每个枢纽连接它的特色能力">
               <div class="orbit-stage">
                 <svg class="orbit-links" aria-hidden="true"></svg>
 
@@ -80,6 +81,7 @@
                   <div class="orbit-hub" data-hub="6" data-angle="150" tabindex="0"><strong>Android/iOS 控制</strong></div>
                   <div class="orbit-hub" data-hub="7" data-angle="190" tabindex="0"><strong>邮箱</strong></div>
                   <div class="orbit-hub" data-hub="8" data-angle="230" tabindex="0"><strong>安全防护</strong></div>
+                  <div class="orbit-hub" data-hub="9" data-angle="270" tabindex="0"><strong>资源中心</strong></div>
 
                   <div class="orbit-spoke" data-hub="0" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">⇄</span><span class="orbit-name">同协议直通不丢字段</span></div></div>
                   <div class="orbit-spoke" data-hub="0" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🎯</span><span class="orbit-name">六种选路策略</span></div></div>
@@ -137,6 +139,11 @@
                   <div class="orbit-spoke" data-hub="8" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧬</span><span class="orbit-name">子 Key 归并不越权</span></div></div>
                   <div class="orbit-spoke" data-hub="8" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔐</span><span class="orbit-name">凭据只存哈希</span></div></div>
                   <div class="orbit-spoke" data-hub="8" data-i="4"><div class="orbit-node" tabindex="0"><span class="cap-ic">✓</span><span class="orbit-name">节点 TOTP 与审批</span></div></div>
+
+                  <div class="orbit-spoke" data-hub="9" data-i="0"><div class="orbit-node" tabindex="0"><span class="cap-ic">🐙</span><span class="orbit-name">GitHub 著名榜单接入</span></div></div>
+                  <div class="orbit-spoke" data-hub="9" data-i="1"><div class="orbit-node" tabindex="0"><span class="cap-ic">🧩</span><span class="orbit-name">Skill / MCP / 提示词 / 插件</span></div></div>
+                  <div class="orbit-spoke" data-hub="9" data-i="2"><div class="orbit-node" tabindex="0"><span class="cap-ic">↗</span><span class="orbit-name">勾选即用于 Agent / 编辑器</span></div></div>
+                  <div class="orbit-spoke" data-hub="9" data-i="3"><div class="orbit-node" tabindex="0"><span class="cap-ic">🔍</span><span class="orbit-name">集中搜索与说明</span></div></div>
 
                   <div class="orbit-core"><strong>Ai Lubricant</strong><span>智能开发平台</span></div>
                 </div>
