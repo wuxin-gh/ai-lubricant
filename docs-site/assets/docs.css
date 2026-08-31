@@ -153,6 +153,9 @@ body.has-jump-nav .main { padding-right: 208px; }
   padding: 40px 44px 96px;
 }
 
+/* 固定底栏的悬空高度由正文底部预留，避免最后一段被压住 */
+.home-content { padding-bottom: 150px; }
+
 .home-content { max-width: 1560px; }
 
 .home-content .cap-orbit { width: min(100%, 1240px); }
@@ -1285,8 +1288,20 @@ body.lb-open { overflow: hidden; }
   gap: 8px;
 }
 
-/* 首页以能力图收尾：footer 紧贴图例并沿用卡片样式，不留大段空白。 */
-.home-content .footer { margin-top: 14px; }
+/* 首页底栏固定在浏览器窗口底部：不用滚到能力图末尾才看到。
+   桌面端避开左侧导航与右侧章节目录；正文底部 padding 已为其预留空间。 */
+.home-content .footer {
+  position: fixed;
+  left: 250px;
+  right: 208px;
+  bottom: 0;
+  z-index: 28;
+  margin: 0;
+  border-radius: 10px 10px 0 0;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, .10);
+  background: color-mix(in srgb, var(--bg-card) 96%, transparent);
+  backdrop-filter: blur(10px);
+}
 
 /* ============ 移动端导航按钮 ============ */
 
@@ -1356,6 +1371,12 @@ body.lb-open { overflow: hidden; }
   .jump-nav { display: none; }
   body.has-jump-nav .main { padding-right: 0; }
   body.has-jump-nav .toc { display: block; }
+  .home-content .footer {
+    left: 0;
+    right: 0;
+    border-left: 0;
+    border-right: 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
