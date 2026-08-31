@@ -15,7 +15,7 @@
     <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🛒</span>资源配置中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -127,14 +127,62 @@ yield {"content": "", "thinking": "", "tool_calls": [{
     "function": {"name": "search", "arguments": {"q": "天气"}}}]}
 # 也可带 usage / finish_reason / done；上游返回真实 usage 时才需要覆盖</code></pre>
 
-<h2 id="samples">可用样例</h2>
+<h2 id="samples">样例与演示片段</h2>
 <div class="table-wrap"><table><thead><tr><th>样例</th><th>演示内容</th><th>用到的钩子</th></tr></thead><tbody>
 <tr><td><strong>最小可跑：EchoChannel</strong></td><td>原样回吐用户最后一条消息，验证「贴代码→出渠道」链路</td><td>init_auth / fetch_models / stream_chat</td></tr>
 <tr><td><strong>OAuth 设备码授权渠道</strong></td><td>声明前端字段 + 授权按钮 + 轮询 + 定时刷新令牌；聊天走渠道配置，只用 headers 塞 Authorization</td><td>account_schema / begin_device_flow / poll_device_flow / refresh_auth / init_auth / headers</td></tr>
 <tr><td><strong>OpenAI 兼容反代</strong></td><td>上游已是标准 /v1/chat/completions；聊天一行不写，只用 init_auth + headers 塞访问密码</td><td>init_auth / headers / payload</td></tr>
-<tr><td><strong>账密登录抓取型（EaiChat 真实实现）</strong></td><td>账号密码换 ticket 再换 Cookie、非标 SSE；登录态存 Redis、失效自愈、thinking/tool_calls 解析、usage 估算</td><td>init_auth / check_auth / fetch_models / stream_chat / non_stream_chat / clear_conversations</td></tr>
+<tr><td><strong>账密登录抓取型</strong></td><td>账号密码换 ticket / Cookie、非标 SSE、登录态维护和失效自愈等组合场景</td><td>init_auth / check_auth / fetch_models / stream_chat / non_stream_chat / clear_conversations</td></tr>
 </tbody></table></div>
-<p>样例源文件随仓库发布（<code>docs/providers/samples/</code>），可直接复制到「源码」Tab 后按需修改。</p>
+<div class="info"><strong>下面是理解钩子关系的演示片段，不是完整实现。</strong>它们故意省略真实认证、签名、持久化、错误处理和协议细节；请按自己的上游改写后再放入「源码」Tab，不要直接用于生产。</div>
+
+<h3>兼容接口：只加一个请求头</h3>
+<pre><code>class TenantChannel:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        # 标准聊天流程继续由配置驱动实现
+        return bool(p.api_key and p.base_url)
+
+    @staticmethod
+    def headers(p, base_headers, kwargs):
+        # 只在框架生成的请求头上补充自己的字段
+        base_headers["X-Tenant-Id"] = p.username
+        return base_headers</code></pre>
+
+<h3>设备码授权：三个钩子的配合</h3>
+<pre><code>class DeviceChannel:
+    @staticmethod
+    def account_schema():
+        # 声明字段与授权入口；真实字段按上游协议补充
+        return {
+            "fields": [{"key": "access_token", "type": "password", "secret": True, ...}],
+            "auth_start": {"enabled": True, "mode": "device_code"},
+        }
+
+    @staticmethod
+    async def begin_device_flow(p):
+        # 请求细节省略，只返回前端展示信息和轮询参数
+        return {"auth_url": "...", "user_code": "...", "interval": 5,
+                "poll_params": {"device_code": "..."}}
+
+    @staticmethod
+    async def poll_device_flow(p, poll_params):
+        # pending 继续轮询；成功字段放进 account_data
+        return {"status": "authorized", "account_data": {"access_token": "..."}}</code></pre>
+
+<h3>非标准 SSE：只覆盖一帧解析</h3>
+<pre><code>class SseChannel:
+    @staticmethod
+    def parse_chunk(p, event_str):
+        # 上游自定义事件 → 平台统一帧；解析不了可返回 None
+        data = json.loads(event_str.removeprefix("data:").strip())
+        return {
+            "content": data.get("answer", ""),
+            "thinking": data.get("analysis", ""),
+            "tool_calls": [],
+        }</code></pre>
+
+<p>文档页只提供上述说明性片段；完整的认证和协议实现应由你根据上游接口自行设计，并通过框架提供的 <code>p._make_session()</code>、<code>p.send_sse_request()</code> 等能力接入。</p>
 
 <h2 id="errors">常见错误</h2>
 <div class="table-wrap"><table><thead><tr><th>错误</th><th>处理</th></tr></thead><tbody>
