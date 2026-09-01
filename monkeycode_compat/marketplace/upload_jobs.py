@@ -1,12 +1,12 @@
 """节点版本上传的内存态 job 记录。
 
 上传分两阶段：① 前端把文件 POST 到服务器（暂存临时文件）；② 服务端后台把临时文件
-逐个转传到 GitHub Release。本模块记录 job 进度供前端轮询，并用临时文件托管文件数据
-（18 个文件最大约 500MB，放内存有风险）。
+逐个写入市场仓库（发行资产入仓，git blob）。本模块记录 job 进度供前端轮询，并用临时
+文件托管文件数据（18 个文件最大约 95MB，放内存有风险）。
 
-GitHub Release asset upload 不支持字节级续传，只能按文件续传：已 done 的文件跳过，
-failed 的文件整个重传。job 不落库（用户明确说内存即可），进程重启即丢失——上传中途
-重启服务端要重新上传，这是可接受的代价。
+写入不支持字节级续传，只能按文件续传：已 done 的文件跳过，failed 的文件整个重写。
+job 不落库（用户明确说内存即可），进程重启即丢失——上传中途重启服务端要重新上传，
+这是可接受的代价。
 """
 from __future__ import annotations
 
@@ -30,6 +30,28 @@ def _now() -> float:
     return time.time()
 
 
+def _file_entry(m: dict) -> dict[str, Any]:
+    """把一份 files_meta 归一成 job 内部的文件条目。
+
+    ``source`` / ``download_url`` 仅供移动端 URL 模式（外链 APK 不入仓）透传，
+    文件模式恒为空串，不影响既有路径。
+    """
+    return {
+        "filename": m["filename"],
+        "role": m.get("role", ""),
+        "platform": m.get("platform", ""),
+        "arch": m.get("arch", ""),
+        "format": m.get("format", ""),
+        "size": int(m.get("size", 0)),
+        "state": "pending",   # pending / uploading / done / failed
+        "error": "",
+        "tmp_path": m.get("tmp_path", ""),
+        "content_type": m.get("content_type", "application/octet-stream"),
+        "source": m.get("source", ""),
+        "download_url": m.get("download_url", ""),
+    }
+
+
 def create_job(version: str, files_meta: list[dict]) -> str:
     """开一个上传 job。``files_meta`` 每项含 filename/role/platform/arch/size。
 
@@ -42,20 +64,7 @@ def create_job(version: str, files_meta: list[dict]) -> str:
         "status": "uploading",      # uploading -> to_github -> finalizing -> done/failed
         "phase": "to_server",
         "total_files": len(files_meta),
-        "files": [
-            {
-                "filename": m["filename"],
-                "role": m.get("role", ""),
-                "platform": m.get("platform", ""),
-                "arch": m.get("arch", ""),
-                "size": int(m.get("size", 0)),
-                "state": "pending",   # pending / uploading / done / failed
-                "error": "",
-                "tmp_path": m.get("tmp_path", ""),
-                "content_type": m.get("content_type", "application/octet-stream"),
-            }
-            for m in files_meta
-        ],
+        "files": [_file_entry(m) for m in files_meta],
         "received_bytes": 0,
         "github_done": 0,
         "error": "",
@@ -78,20 +87,7 @@ def set_files(job_id: str, files_meta: list[dict]) -> None:
     job = _jobs.get(job_id)
     if job is None:
         return
-    job["files"] = [
-        {
-            "filename": m["filename"],
-            "role": m.get("role", ""),
-            "platform": m.get("platform", ""),
-            "arch": m.get("arch", ""),
-            "size": int(m.get("size", 0)),
-            "state": "pending",   # pending / uploading / done / failed
-            "error": "",
-            "tmp_path": m.get("tmp_path", ""),
-            "content_type": m.get("content_type", "application/octet-stream"),
-        }
-        for m in files_meta
-    ]
+    job["files"] = [_file_entry(m) for m in files_meta]
     job["total_files"] = len(job["files"])
 
 
@@ -114,6 +110,9 @@ def public_state(job: dict[str, Any]) -> dict[str, Any]:
                 "size": f["size"],
                 "state": f["state"],
                 "error": f["error"],
+                # 前端据此区分「下载源校验中」（URL 模式）与「写入中」（文件模式）。
+                # download_url 属内部字段，不外泄。
+                "source": f.get("source") or "",
             }
             for f in job["files"]
         ],

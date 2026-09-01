@@ -11,11 +11,21 @@ import os
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from loguru import logger
+
 _TRUE = {"1", "true", "yes", "on"}
 
 
-def _value(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
+def _value(name: str, default: str = "", legacy: str | None = None) -> str:
+    """Read ``name``; fall back to a pre-rebrand ``legacy`` name with a warning."""
+    value = os.environ.get(name, "").strip()
+    if value or legacy is None:
+        return value or default
+    legacy_value = os.environ.get(legacy, "").strip()
+    if legacy_value:
+        logger.warning("[tunnel-server] legacy env {} used; rename to {}", legacy, name)
+        return legacy_value
+    return default
 
 
 def _boolean(name: str, default: bool) -> bool:
@@ -42,7 +52,7 @@ def _floating(name: str, default: float) -> float:
 
 
 def _database_url() -> str:
-    url = _value("MONKEYCODE_DATABASE_URL")
+    url = _value("AI_LUBRICANT_DATABASE_URL", legacy="MONKEYCODE_DATABASE_URL")
     if url:
         return url
     user = quote(_value("POSTGRES_USER"), safe="")

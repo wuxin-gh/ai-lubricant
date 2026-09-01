@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from desktop import paths
 
-app = FastAPI(title="Model API Setup", docs_url=None, redoc_url=None)
+app = FastAPI(title="Ai Lubricant Setup", docs_url=None, redoc_url=None)
 
 # Set to True once the user has saved a working configuration; the launcher
 # polls this to know when to tear the wizard down and start the real service.
@@ -244,7 +244,7 @@ _WIZARD_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Model API 首次配置</title>
+<title>Ai Lubricant 首次配置</title>
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -293,7 +293,7 @@ _WIZARD_HTML = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<h1>Model API 首次配置</h1>
+<h1>Ai Lubricant 首次配置</h1>
 <p class="sub">本程序需要外部 PostgreSQL 与 Redis。填好连接信息后点“测试并启动”。</p>
 <!--WIZARD_BODY-->
 </body>

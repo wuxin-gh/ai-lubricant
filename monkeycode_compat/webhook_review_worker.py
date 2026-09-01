@@ -144,7 +144,7 @@ async def _review_mcp_entry(event: ProjectWebhookEvent) -> dict | None:
 def _editor_cli_name(provider: str) -> str:
     """Map an editor provider to the task ``cli_name`` the node expects."""
     return {
-        "claude": "claude", "codex": "codex", "opencode": "opencode", "gemini": "gemini",
+        "claude": "claude", "codex": "codex", "opencode": "opencode", "gemini": "gemini", "cursor": "cursor",
     }.get((provider or "").strip().lower(), "claude")
 
 
@@ -445,7 +445,7 @@ class WebhookReviewWorker:
         """Count reviews currently holding a slot for this project.
 
         The global per-project cap comes from
-        ``MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY``; active leases (held from
+        ``AI_LUBRICANT_REVIEW_PROJECT_MAX_CONCURRENCY``; active leases (held from
         dispatch to completion) are the accurate in-flight signal.
         """
         from .review_node_service import review_node_service

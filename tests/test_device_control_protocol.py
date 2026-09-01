@@ -229,8 +229,8 @@ def test_mint_then_redeem_round_trip(fake_redis):
     两边必须指向同一物理 key。这个测试就是那个对称性的回归点。"""
     code, ttl = _run(store.mint_pairing_code(instance_id=42, label="我的手机"))
     assert ttl == store.PAIRING_CODE_TTL_SECONDS
-    instance_id, label = _run(store.redeem_pairing_code(code))
-    assert instance_id == 42
+    owner_payload, label = _run(store.redeem_pairing_code(code))
+    assert owner_payload == "owner:42"
     assert label == "我的手机"
 
 
@@ -246,8 +246,8 @@ def test_redeem_accepts_user_typed_variants(fake_redis):
     """用户可能漏了横线或用小写；归一化后应命中同一个码。"""
     code, _ = _run(store.mint_pairing_code(instance_id=9))
     typed = code.replace("-", "").lower()
-    instance_id, _ = _run(store.redeem_pairing_code(typed))
-    assert instance_id == 9
+    owner_payload, _ = _run(store.redeem_pairing_code(typed))
+    assert owner_payload == "owner:9"
 
 
 def test_redeem_unknown_code_raises_unknown(fake_redis):
@@ -287,4 +287,4 @@ def test_works_without_key_prefix(monkeypatch):
     redis = _FakeRedis(prefix_key=None)
     monkeypatch.setattr(store, "_redis", lambda: redis)
     code, _ = _run(store.mint_pairing_code(instance_id=3))
-    assert _run(store.redeem_pairing_code(code))[0] == 3
+    assert _run(store.redeem_pairing_code(code))[0] == "owner:3"

@@ -59,6 +59,10 @@ async def init_database() -> None:
     # 让 ORM 生成朴素 UTC datetime 与既有列匹配；读出的朴素值各 service 的 _unix()
     # 已按 UTC 兜底，语义一致。
     await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
+    # Remove the retired GenericAgent AgentSkill storage before schema creation.
+    # The models are intentionally no longer registered, so these tables would
+    # otherwise survive forever on upgraded installations.
+    await _drop_retired_agent_skill_storage()
     # Tortoise's generate_schemas never ALTERs existing tables, so columns added
     # to a model after the table was first created are missing. generate_schemas
     # would then abort the whole script on "column ... does not exist" when it
@@ -67,10 +71,44 @@ async def init_database() -> None:
     await _ensure_additive_columns()
     # Only creates tables that do not yet exist; safe to call repeatedly.
     await Tortoise.generate_schemas(safe=True)
+    # Must run AFTER generate_schemas too: on a fresh database the table did not
+    # exist during additive reconciliation, so only now can the partial unique
+    # index be created. Existing DBs are idempotent via IF NOT EXISTS.
+    await _ensure_task_event_message_index()
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
     logger.debug("[monkeycode-compat] tortoise schemas ready")
+
+
+async def _drop_retired_agent_skill_storage() -> None:
+    """Drop the retired GenericAgent AgentSkill tables and their data.
+
+    The AgentSkill resource system (catalog / versions / bindings / repos) was
+    removed: GenericAgent resource delivery goes through AgentSop, and
+    editors/tasks use the independent TeamSkill / marketplace Skill catalogs.
+    Runs after Tortoise.init (needs the connection) but before
+    generate_schemas so the tables are never recreated. The guard query keeps
+    fresh databases from paying four DROP statements on every boot; existing
+    installs are cleaned exactly once. Idempotent via IF EXISTS + CASCADE.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    rows = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables WHERE table_name = 'mc_agent_skills'"
+    )
+    if not rows:
+        return
+    await conn.execute_script(
+        """
+        DROP TABLE IF EXISTS mc_agent_skill_bindings CASCADE;
+        DROP TABLE IF EXISTS mc_agent_skill_versions CASCADE;
+        DROP TABLE IF EXISTS mc_agent_skills CASCADE;
+        DROP TABLE IF EXISTS mc_agent_skill_repos CASCADE;
+        """
+    )
+    logger.info("[monkeycode-compat] dropped retired AgentSkill tables (mc_agent_skill_*)")
 
 
 async def _ensure_additive_columns() -> None:
@@ -136,6 +174,34 @@ async def _ensure_additive_columns() -> None:
                 column,
                 sql_type,
             )
+
+
+async def _ensure_task_event_message_index() -> None:
+    """Add the (task_id, client_message_id) partial unique index for idempotent sends.
+
+    Column reconciliation runs first, so ``client_message_id`` exists by the time
+    this runs. The partial ``WHERE client_message_id IS NOT NULL`` keeps legacy
+    rows (which never carried an id) outside the constraint, so backfilling the
+    index onto a populated table cannot fail on duplicates. Idempotent via
+    ``IF NOT EXISTS``.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'mc_task_events'"
+    )
+    if not rows:
+        return  # table not created yet; generate_schemas will build it with the model's indexes
+    columns = {row["column_name"] for row in rows}
+    if "client_message_id" not in columns:
+        return
+    await conn.execute_script(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_mc_task_events_client_message_id "
+        "ON mc_task_events (task_id, client_message_id) "
+        "WHERE client_message_id IS NOT NULL;"
+    )
 
 
 async def _migrate_project_issue_workflow() -> None:

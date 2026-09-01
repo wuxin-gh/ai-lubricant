@@ -176,5 +176,4 @@
 - `script/` 中脚本命名不统一，有 `1.py`、`2.py`、`111.py` 这类临时文件。
 - `wispbyte/` 与模型 API 领域不同，建议移到独立目录或补说明。
 - 多个脚本中存在真实 URL、token、账号样例，需清理。
-- 文档查看器是轻量 Markdown renderer，不支持完整 GFM，后续可引入受控 markdown 库或生成静态 HTML。
 

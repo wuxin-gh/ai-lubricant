@@ -23,7 +23,7 @@ USER_ID = uuid.uuid4()
 NODE_ID = "node-1"
 
 
-def _task(status="pending", node_session_id=None):
+def _task(status="pending", node_session_id=None, title=None):
     return SimpleNamespace(
         id=TASK_ID,
         user_id=USER_ID,
@@ -32,6 +32,7 @@ def _task(status="pending", node_session_id=None):
         node_session_id=node_session_id,
         workspace_state="pending",
         status=status,
+        title=title,
         mode=None,
         models_snapshot=["m1"],
         config_snapshot={},
@@ -63,6 +64,7 @@ class _Client:
         self.dispatch_response = dispatch_response or {"accepted": True, "sessionId": "session-1"}
         self.raise_exc = raise_exc
         self.dispatch_calls = 0
+        self.start_calls: list[str] = []
         self.sent = []
         # Per-call send failures: index N raises send_errors[N] when present.
         self.send_errors = list(send_errors or [])
@@ -77,6 +79,7 @@ class _Client:
         # The dispatch helper probes an existing handle here before trusting it.
         # A stubbed binding that never existed surfaces as NOT_FOUND so the
         # helper clears the stale handle and re-dispatches.
+        self.start_calls.append(session_id)
         if session_id == "stale-session":
             from monkeycode_compat.node_client.errors import Code, RPCError
 
@@ -128,6 +131,9 @@ def _install(monkeypatch, client, task=None, binding=None, key_row=None):
     monkeypatch.setattr(task_service_module, "get_local_node_client", lambda: client)
     monkeypatch.setattr(TaskService, "_disable_task_mcp_principal", disable)
     monkeypatch.setattr(TaskService, "_ensure_task_mcp_principal", ensure)
+    monkeypatch.setattr(TaskService, "_enable_task_mcp_principal", ensure)
+    monkeypatch.setattr(TaskService, "_park_task_api_key", disable)
+    monkeypatch.setattr(TaskService, "_resume_task_api_key", ensure)
     monkeypatch.setattr(TaskService, "_attach_issue_workflow_mcp", attach)
     monkeypatch.setattr(db_module.PostgresClient, "get_api_key_by_id", classmethod(lambda cls, _id: get_key(_id)))
     monkeypatch.setattr(
@@ -135,6 +141,28 @@ def _install(monkeypatch, client, task=None, binding=None, key_row=None):
         lambda uid, nid: _binding_link(),
     )
     monkeypatch.setattr(task_service_module.Task, "save", lambda self, **kw: _return(None))
+
+    # 消息投递协议层打桩：dispatch 用例关心的是派发/投递编排，不关心
+    # mc_task_events 行存取（那些由 test_task_message_protocol.py 覆盖）。
+    # 注意 monkeypatch 挂到类上会把实例绑成第一个参数，统一 *args 吞掉。
+    async def persist_stub(*args, **kwargs):
+        return SimpleNamespace(
+            id=uuid.uuid4(),
+            delivery_status=kwargs.get("delivery_status", "pending"),
+            delivery_attempt=1,
+            started_at=None,
+        )
+
+    async def claim_stub(*args, **kwargs):
+        # 永远返回"本请求赢得领取"，让用例继续走投递路径。
+        return "pending", 1
+
+    async def transition_stub(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(TaskService, "_persist_user_input_item", persist_stub)
+    monkeypatch.setattr(TaskService, "_claim_message_for_dispatch", claim_stub)
+    monkeypatch.setattr(TaskService, "_transition_message_status", transition_stub)
 
     return task
 
@@ -179,11 +207,50 @@ async def test_send_task_message_reuses_existing_runtime(monkeypatch):
     _install(monkeypatch, client, task=task)
     service = TaskService()
     monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    # The title backfill issues a conditional Task.filter(...).update(...).
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
 
     await service.send_task_message(str(USER_ID), str(TASK_ID), "hi")
 
     assert client.dispatch_calls == 0
     assert client.sent[0][0] == "existing"
+
+
+@pytest.mark.asyncio
+async def test_send_task_message_revives_finished_task_by_probing_runtime(monkeypatch):
+    """发送即恢复：finished 任务再次发消息时探活既有句柄并启动，而非拒绝。
+
+    之前状态白名单会把 finished 挡在 task_not_startable；现在只要任务行存在
+    就允许，且既有句柄经 StartSessionRuntime 探活（stopped session 被节点重新
+    拉起），消息照常投递。principal 在此路径上被重新启用。
+    """
+    client = _Client()
+    task = _task(status="finished", node_session_id="existing")
+    enables: list[object] = []
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+
+    async def enable(self, t):
+        enables.append(t)
+
+    monkeypatch.setattr(TaskService, "_enable_task_mcp_principal", enable)
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+
+    await service.send_task_message(str(USER_ID), str(TASK_ID), "again")
+
+    assert client.start_calls == ["existing"]  # probed/started, not re-dispatched
+    assert client.dispatch_calls == 0
+    assert client.sent[0][0] == "existing"
+    assert client.sent[0][2] == "again"
+    assert task.status == "processing"
+    assert len(enables) == 1
 
 
 @pytest.mark.asyncio
@@ -196,9 +263,8 @@ async def test_send_task_message_redispatches_stale_placement(monkeypatch):
     """
     from monkeycode_compat.node_client.errors import Code, RPCError
 
-    stale = RPCError(Code.NOT_FOUND, f"session {TASK_ID} is not placed on any node")
-    client = _Client(send_errors=[stale])
     task = _task(node_session_id="stale-session")
+    client = _Client()
     _install(monkeypatch, client, task=task)
     service = TaskService()
     monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
@@ -216,9 +282,10 @@ async def test_send_task_message_redispatches_stale_placement(monkeypatch):
     assert result["accepted"] is True
     assert cleared["count"] >= 1
     assert client.dispatch_calls == 1
-    # First attempt hit the stale handle, retry used the fresh session.
-    assert [entry[0] for entry in client.sent] == ["stale-session", "session-1"]
-    assert client.sent[1][2] == "hello"
+    # The stale handle was rejected by the pre-send probe, so only the fresh
+    # session ever receives the message (no doomed first write to stale stdin).
+    assert [entry[0] for entry in client.sent] == ["session-1"]
+    assert client.sent[0][2] == "hello"
 
 
 @pytest.mark.asyncio
@@ -246,7 +313,9 @@ async def test_send_task_message_stale_placement_retries_only_once(monkeypatch):
         await service.send_task_message(str(USER_ID), str(TASK_ID), "hello")
 
     assert str(exc.value) == "node_server_unavailable"
-    assert client.dispatch_calls == 1
+    # One re-dispatch after the stale-handle probe, then exactly one send-time
+    # re-dispatch; the second NOT_FOUND stops (no unbounded loop).
+    assert client.dispatch_calls == 2
     assert len(client.sent) == 2
 
 
@@ -291,6 +360,154 @@ async def test_concurrent_first_messages_dispatch_once(monkeypatch):
     )
 
     assert client.dispatch_calls == 1
+
+
+# ── First-message title backfill ──────────────────────────────────────────────
+#
+# Tasks can be created without a name (empty interactive tasks wait for the
+# first message). That first real conversation turn should supply the missing
+# task title, while a manual title is never overwritten.
+
+
+def _title_filter(title_state, calls):
+    """Stub Task.filter recording title backfill attempts.
+
+    ``title_state`` is a mutable {"title": value} so tests can flip it mid-run
+    (e.g. the concurrent test simulating first-writer-wins). A backfill is
+    recognized by its ``title=...`` update kwarg; other filter/update calls
+    (stale-handle clearing) fall through to a generic ok stub.
+    """
+
+    def filter_(**kw):
+        def do_update(**u):
+            if "title" in u:
+                # Only a still-unnamed row accepts the backfill.
+                if title_state.get("title") is None or title_state.get("title") == "":
+                    title_state["title"] = u["title"]
+                    calls.append("backfill")
+                    return _return(1)
+                calls.append("rejected")
+                return _return(0)
+            return _return(1)
+
+        return SimpleNamespace(update=do_update)
+
+    return filter_
+
+
+@pytest.mark.asyncio
+async def test_first_message_backfills_empty_title(monkeypatch):
+    """An unnamed task takes its title from the first delivered message."""
+    client = _Client()
+    task = _task(title=None, node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    title_state = {"title": None}
+    calls: list[str] = []
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter(title_state, calls))
+
+    await service.send_task_message(str(USER_ID), str(TASK_ID), "帮我修复登录超时的 bug")
+
+    assert title_state["title"] == "帮我修复登录超时的 bug"
+    assert task.title == "帮我修复登录超时的 bug"
+    assert calls == ["backfill"]
+
+
+@pytest.mark.asyncio
+async def test_first_message_title_collapses_whitespace_and_caps_length(monkeypatch):
+    """Line breaks fold to spaces and the title caps at the editor-session 40 chars."""
+    client = _Client()
+    task = _task(title=None, node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    title_state = {"title": None}
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter(title_state, []))
+
+    long_text = "  第一行\n\n第二行   还有空格  " + "x" * 60
+    await service.send_task_message(str(USER_ID), str(TASK_ID), long_text)
+
+    expected = " ".join(long_text.split())[:40]
+    assert title_state["title"] == expected
+    assert len(title_state["title"]) == 40
+
+
+@pytest.mark.asyncio
+async def test_first_message_title_ignores_slash_commands(monkeypatch):
+    """/compact is an operational command, not a conversation name."""
+    client = _Client()
+    task = _task(title=None, node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    calls: list[str] = []
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter({"title": None}, calls))
+
+    await service.send_task_message(str(USER_ID), str(TASK_ID), "/compact")
+
+    assert calls == []
+    assert task.title is None
+
+
+@pytest.mark.asyncio
+async def test_existing_title_is_never_overwritten(monkeypatch):
+    """A manual (or previously backfilled) title survives later messages."""
+    client = _Client()
+    task = _task(title="手动命名", node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    calls: list[str] = []
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter({"title": "手动命名"}, calls))
+
+    await service.send_task_message(str(USER_ID), str(TASK_ID), "完全不同的第二条消息")
+
+    assert calls == []
+    assert task.title == "手动命名"
+
+
+@pytest.mark.asyncio
+async def test_failed_send_does_not_backfill_title(monkeypatch):
+    """A message that never reaches the runtime must not name the task."""
+    from monkeycode_compat.node_client.errors import Code, RPCError
+
+    offline = RPCError(Code.UNAVAILABLE, "node offline")
+    client = _Client(send_errors=[offline])
+    task = _task(title=None, node_session_id="live-session")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    calls: list[str] = []
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter({"title": None}, calls))
+
+    with pytest.raises(ValueError) as exc:
+        await service.send_task_message(str(USER_ID), str(TASK_ID), "本该成为标题的消息")
+
+    assert str(exc.value) == "node_server_unavailable"
+    assert calls == []
+    assert task.title is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_messages_title_first_writer_wins(monkeypatch):
+    """Two simultaneous first messages: only one title lands, once."""
+    client = _Client()
+    task = _task(title=None, node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    title_state = {"title": None}
+    calls: list[str] = []
+    monkeypatch.setattr(task_service_module.Task, "filter", _title_filter(title_state, calls))
+
+    await asyncio.gather(
+        service.send_task_message(str(USER_ID), str(TASK_ID), "第一条候选标题"),
+        service.send_task_message(str(USER_ID), str(TASK_ID), "第二条候选标题"),
+    )
+
+    assert calls.count("backfill") == 1
+    assert title_state["title"] in ("第一条候选标题", "第二条候选标题")
 
 
 @pytest.mark.asyncio
@@ -525,6 +742,12 @@ async def test_runtime_worker_recovers_storage_state_task(monkeypatch):
             order_by=lambda *a: _return([task]),
             update=lambda **u: _return(1),
             first=lambda: _return(None),
+            # recover_pending now chains .exclude(...) to skip fresh
+            # workspace_state='dispatching' rows owned by the deferred-create
+            # background coroutine. Stub it as a no-op passthrough.
+            exclude=lambda **_kw: SimpleNamespace(
+                order_by=lambda *a: _return([task]),
+            ),
         ),
     )
     monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
@@ -583,6 +806,12 @@ async def test_runtime_worker_schedules_retry_on_unavailable(monkeypatch):
             order_by=lambda *a: _return([task]),
             update=lambda **u: _return(1),
             first=lambda: _return(None),
+            # recover_pending now chains .exclude(...) to skip fresh
+            # workspace_state='dispatching' rows owned by the deferred-create
+            # background coroutine. Stub it as a no-op passthrough.
+            exclude=lambda **_kw: SimpleNamespace(
+                order_by=lambda *a: _return([task]),
+            ),
         ),
     )
     monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
@@ -620,6 +849,12 @@ async def test_runtime_worker_heals_processing_task_with_stale_handle(monkeypatc
             order_by=lambda *a: _return([task]),
             update=lambda **u: _return(1),
             first=lambda: _return(None),
+            # recover_pending now chains .exclude(...) to skip fresh
+            # workspace_state='dispatching' rows owned by the deferred-create
+            # background coroutine. Stub it as a no-op passthrough.
+            exclude=lambda **_kw: SimpleNamespace(
+                order_by=lambda *a: _return([task]),
+            ),
         ),
     )
     monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
@@ -665,6 +900,12 @@ async def test_runtime_worker_leaves_healthy_processing_task_alone(monkeypatch):
             order_by=lambda *a: _return([task]),
             update=lambda **u: _return(1),
             first=lambda: _return(None),
+            # recover_pending now chains .exclude(...) to skip fresh
+            # workspace_state='dispatching' rows owned by the deferred-create
+            # background coroutine. Stub it as a no-op passthrough.
+            exclude=lambda **_kw: SimpleNamespace(
+                order_by=lambda *a: _return([task]),
+            ),
         ),
     )
     monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
@@ -964,3 +1205,255 @@ async def test_rotate_task_key_refreshes_snapshot_after_rollback(monkeypatch):
 
     assert events[-1] == "refresh"
     assert "db_disable_new" in events and "db_restore_old" in events
+
+
+# ── Task key lifecycle: park on finished/error, resume on runtime restart ────
+#
+# The task child key (scope='task') is a credential handed to the runtime. A
+# terminal task state (finished/error) parks it — disabled=true, binding kept
+# — so /v1 auth refuses it; any resume path (re-dispatch, live-handle send,
+# restart) flips it back BEFORE the runtime could issue a request with it.
+# Park/resume are idempotent and skip the snapshot refresh when nothing
+# flipped (PostgresClient.set_api_key_disabled_by_id returns the row-change).
+
+
+def _install_key_toggle_spy(monkeypatch, events, *, flip_results=None):
+    """Stub the DB toggle; record calls as 'db_park'/'db_resume'.
+
+    ``flip_results`` is a queue of row-change results per call (default True):
+    the helper refreshes the snapshot only when the DB actually flipped.
+    """
+    import db as db_module
+
+    remaining = list(flip_results or [])
+
+    async def toggle(key_id, disabled):
+        events.append("db_park" if disabled else "db_resume")
+        return remaining.pop(0) if remaining else True
+
+    monkeypatch.setattr(
+        db_module.PostgresClient, "set_api_key_disabled_by_id",
+        classmethod(lambda cls, k, d: toggle(k, d)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_park_task_api_key_noop_without_binding(monkeypatch):
+    """An explicitly revoked key clears api_key_id; park must not resurrect it."""
+    events: list[str] = []
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events)
+
+    task = _task()
+    task.api_key_id = None
+    service = TaskService()
+
+    await service._park_task_api_key(task)
+    await service._resume_task_api_key(task)
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_park_task_api_key_refreshes_snapshot_only_on_flip(monkeypatch):
+    events: list[str] = []
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events, flip_results=[True, False])
+
+    task = _task()
+    service = TaskService()
+
+    await service._park_task_api_key(task)    # flipped -> refresh
+    await service._park_task_api_key(task)    # already parked -> no refresh
+
+    assert events == ["db_park", "refresh", "db_park"]
+
+
+@pytest.mark.asyncio
+async def test_task_events_result_parks_key(monkeypatch):
+    """A terminal result frame parks the key together with the principal."""
+    import tortoise.connection as tortoise_connection
+
+    events: list[str] = []
+
+    async def disable(self, task):
+        events.append("principal_disable")
+
+    async def park(self, task):
+        events.append("key_park")
+
+    task = _task(status="processing", node_session_id="existing")
+
+    class _EventsClient(_Client):
+        async def follow_session_events(self, session_id):
+            yield {"kind": "result", "success": True, "exit_code": 0}
+
+    _install(monkeypatch, _EventsClient(), task=task)
+    monkeypatch.setattr(TaskService, "_disable_task_mcp_principal", disable)
+    monkeypatch.setattr(TaskService, "_park_task_api_key", park)
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+    monkeypatch.setattr(
+        tortoise_connection, "connections",
+        SimpleNamespace(get=lambda _name: SimpleNamespace(execute_query=lambda *a, **kw: _return(None))),
+    )
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    monkeypatch.setattr(service, "_persist_task_event", lambda *a, **kw: _return(None))
+
+    consumed = [event async for event in service.task_events(str(USER_ID), str(TASK_ID))]
+
+    assert consumed[0]["kind"] == "result"
+    assert events == ["principal_disable", "key_park"]
+
+
+@pytest.mark.asyncio
+async def test_task_events_error_event_parks_key(monkeypatch):
+    events: list[str] = []
+
+    async def disable(self, task):
+        events.append("principal_disable")
+
+    async def park(self, task):
+        events.append("key_park")
+
+    task = _task(status="processing", node_session_id="existing")
+
+    class _EventsClient(_Client):
+        async def follow_session_events(self, session_id):
+            yield {"kind": "error", "message": "boom"}
+
+    _install(monkeypatch, _EventsClient(), task=task)
+    monkeypatch.setattr(TaskService, "_disable_task_mcp_principal", disable)
+    monkeypatch.setattr(TaskService, "_park_task_api_key", park)
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+    monkeypatch.setattr(service, "_persist_task_event", lambda *a, **kw: _return(None))
+
+    [event async for event in service.task_events(str(USER_ID), str(TASK_ID))]
+
+    assert events == ["principal_disable", "key_park"]
+
+
+@pytest.mark.asyncio
+async def test_mark_dispatch_failed_terminal_parks_key(monkeypatch):
+    """A permanent dispatch rejection goes error: same key lifecycle closure."""
+    events: list[str] = []
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events)
+
+    task = _task()
+    service = TaskService()
+
+    await service._mark_dispatch_failed(task, "node rejected", terminal=True)
+    assert events == ["db_park", "refresh"]
+
+    # Retryable stays pending: the recovery worker re-dispatches soon and
+    # would only have to resume the key it just parked.
+    events.clear()
+    await service._mark_dispatch_failed(task, "node offline", terminal=False)
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_persisted_task_resumes_key_before_dispatch(monkeypatch):
+    """The re-dispatch path (start / first message / recovery worker) must
+    resume a parked key before the node session starts issuing /v1 requests."""
+    events: list[str] = []
+    client = _Client()
+    task = _install(monkeypatch, client)
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events)
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+
+    captured: dict = {}
+
+    async def resume(self, t):
+        events.append("resume")
+        # The DB flip must precede dispatch: once the node accepts the session
+        # it starts authenticating immediately.
+        assert client.dispatch_calls == 0
+        captured["task"] = t
+
+    monkeypatch.setattr(TaskService, "_resume_task_api_key", resume)
+
+    await service.start_task_runtime(str(USER_ID), str(TASK_ID))
+
+    assert captured["task"].id == TASK_ID
+    assert client.dispatch_calls == 1
+    assert events == ["resume"]
+
+
+@pytest.mark.asyncio
+async def test_send_to_finished_task_resumes_key_before_delivery(monkeypatch):
+    """Live-handle send on a finished task: the parked key is resumed before
+    _deliver_turn re-reads the key row and pushes the LLM config."""
+    events: list[str] = []
+    client = _Client()
+    task = _task(status="finished", node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events)
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+
+    async def resume(self, t):
+        events.append("resume")
+        # No send may leave before the key is live in the snapshot.
+        assert client.sent == []
+
+    monkeypatch.setattr(TaskService, "_resume_task_api_key", resume)
+
+    await service.send_task_message(str(USER_ID), str(TASK_ID), "again")
+
+    assert client.start_calls == ["existing"]
+    assert client.dispatch_calls == 0
+    assert events == ["resume"]
+    assert client.sent[0][2] == "again"
+
+
+@pytest.mark.asyncio
+async def test_restart_task_runtime_resumes_key(monkeypatch):
+    events: list[str] = []
+
+    class _RestartClient(_Client):
+        async def restart_node_session_runtime(self, session_id, fresh=True):
+            events.append("node_restart")
+            return {"accepted": True}
+
+    client = _RestartClient()
+    task = _task(node_session_id="existing")
+    _install(monkeypatch, client, task=task)
+    _install_key_refresh_spy(monkeypatch, events)
+    _install_key_toggle_spy(monkeypatch, events)
+    monkeypatch.setattr(
+        task_service_module.Task, "filter",
+        lambda **kw: SimpleNamespace(update=lambda **u: _return(1)),
+    )
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+
+    async def resume(self, t):
+        events.append("resume")
+        assert "node_restart" not in events
+
+    monkeypatch.setattr(TaskService, "_resume_task_api_key", resume)
+
+    await service.restart_task_runtime(str(USER_ID), str(TASK_ID))
+
+    assert events == ["resume", "node_restart"]

@@ -1,4 +1,4 @@
-# PyInstaller spec for the Model API desktop build (Windows, onedir).
+# PyInstaller spec for the Ai Lubricant desktop build (Windows, onedir).
 #
 # Build:
 #     pyinstaller desktop/AiLubricant.spec --noconfirm
@@ -133,7 +133,9 @@ excludes = [
 
 
 a = Analysis(
-    ["desktop/main_window.py"],
+    # 入口用绝对路径：spec 从仓库根以 `pyinstaller desktop/AiLubricant.spec` 调用时，
+    # PyInstaller 会把相对路径拼在 SPECPATH（=desktop/）后面，得出 desktop\desktop\main_window.py。
+    [str(PROJECT_ROOT / "desktop" / "main_window.py")],
     pathex=[str(PROJECT_ROOT), str(PROJECT_ROOT / "server")],
     binaries=[],
     datas=datas,

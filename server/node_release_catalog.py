@@ -14,7 +14,6 @@ import datetime as _dt
 import json
 import os
 from typing import Any
-from urllib.parse import quote
 
 import aiohttp
 from loguru import logger
@@ -55,9 +54,14 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
     市场上传与消费缓存通常在同一个服务进程：上传完成后已经拿到权威 payload，
     直接写 PG + 内存比再走 GitHub raw 更快，也避开 raw/CDN 短暂传播延迟。多实例
     通过 runtime_sync 广播后由其他实例从 DB 重载。
+
+    payload 里的 asset 带仓库相对路径 ``repo_path``（入仓存储）；落库前按消费侧
+    平台渲染出绝对 ``download_url``，下游（select/coverage/升级帧）零改动。
     """
     global _snapshot
-    errors = validate_node_release(release)
+    from monkeycode_compat.marketplace import urls
+
+    errors = validate_node_release(urls.normalize_release_assets(copy.deepcopy(release)))
     if errors:
         raise ValueError("version.json invalid: " + "; ".join(errors))
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
@@ -67,6 +71,7 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
         "stale": False,
         "fetched_at": now,
     }
+    urls.normalize_release_assets(next_snapshot)
     async with _lock:
         await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
         _snapshot = copy.deepcopy(next_snapshot)
@@ -78,12 +83,9 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
 
 
 def _raw_url() -> str:
-    settings = mp_config.consumer_settings
-    return (
-        f"https://raw.githubusercontent.com/{quote(settings.github_owner, safe='')}/"
-        f"{quote(settings.github_repo, safe='')}/{quote(settings.github_branch or 'main', safe='')}/"
-        f"node-releases/version.json"
-    )
+    from monkeycode_compat.marketplace import urls
+
+    return urls.consumer_raw_url("node-releases/version.json")
 
 
 def _asset_version(asset: dict, fallback: str) -> str:
@@ -105,14 +107,26 @@ def select_upgrade_assets(latest: dict[str, Any], *, node_role: str, os_name: st
     """
     assets = [a for a in (latest.get("assets") or []) if isinstance(a, dict)]
     role = (node_role or "").strip()
-    wanted_node_role = "management" if role in ("management", "passive_management") else "execution"
+    wanted_node_role = (
+        "ios_host" if role == "ios_host"
+        else "management" if role in ("management", "passive_management")
+        else "execution"
+    )
     top_version = str(latest.get("version") or "")
 
     runtime_asset = None
     node_asset = None
     for asset in assets:
-        if asset.get("role") == "runtime" and asset.get("platform") == os_name and asset.get("arch") == arch:
-            runtime_asset = asset
+        if asset.get("role") == "runtime":
+            # ios_host 不跑 JS runtime（只跑自己的 node-ios 管控栈），永远不下发。
+            if role == "ios_host":
+                continue
+            # 通用 runtime 包（platform/arch = any，node-runtime.tar.gz）所有平台
+            # 共用；旧命名按 (os, arch) 分列的资产仍精确匹配，双口径并存。
+            plat = str(asset.get("platform") or "")
+            arch_val = str(asset.get("arch") or "")
+            if (plat, arch_val) == ("any", "any") or (plat == os_name and arch_val == arch):
+                runtime_asset = asset
         elif asset.get("role") == wanted_node_role and asset.get("platform") == os_name and asset.get("arch") == arch:
             node_asset = asset
 
@@ -236,6 +250,12 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
             if len(raw) > MAX_FILE_BYTES:
                 raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
             data = json.loads(raw.decode("utf-8"))
+            # 入仓资产的 repo_path 按消费侧平台（github/gitee）渲染绝对 download_url，
+            # 再交给校验——校验器与下游永远看到合法 HTTPS 地址；旧资产（Release 直链
+            # 时代）无 repo_path，保留原 download_url。
+            from monkeycode_compat.marketplace import urls
+
+            data = urls.normalize_release_assets(data)
             errors = validate_node_release(data)
             if errors:
                 raise RuntimeError("version.json invalid: " + "; ".join(errors))

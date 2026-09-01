@@ -5,12 +5,38 @@ import os
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from loguru import logger
+
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
-def _resolve(env_name: str, default: str) -> str:
+def _env_raw(env_name: str) -> str | None:
     raw = os.getenv(env_name)
-    return raw.strip() if raw is not None and raw.strip() else default
+    return raw.strip() if raw is not None and raw.strip() else None
+
+
+def _resolve(env_name: str, default: str, legacy_name: str | None = None) -> str:
+    """Read ``env_name``; fall back to the pre-rebrand ``legacy_name``.
+
+    Both set with different values is a misconfiguration risk (e.g. two
+    processes resolving different databases), so it refuses to guess.
+    """
+    if legacy_name is None:
+        raw = _env_raw(env_name)
+        return raw if raw is not None else default
+    new_raw = _env_raw(env_name)
+    legacy_raw = _env_raw(legacy_name)
+    if new_raw is not None and legacy_raw is not None and new_raw != legacy_raw:
+        raise RuntimeError(
+            f"{env_name} and {legacy_name} are both set with different values; "
+            f"remove the legacy {legacy_name}"
+        )
+    if new_raw is not None:
+        return new_raw
+    if legacy_raw is not None:
+        logger.warning("[compat] legacy env {} used; rename to {}", legacy_name, env_name)
+        return legacy_raw
+    return default
 
 
 def _resolve_first(env_names: tuple[str, ...], default: str) -> str:
@@ -21,15 +47,29 @@ def _resolve_first(env_names: tuple[str, ...], default: str) -> str:
     return default
 
 
-def _resolve_bool(env_name: str, default: bool = False) -> bool:
-    raw = os.getenv(env_name)
-    if raw is None or not raw.strip():
+def _resolve_bool(env_name: str, default: bool = False, legacy_name: str | None = None) -> bool:
+    if legacy_name is None:
+        raw = os.getenv(env_name)
+        if raw is None or not raw.strip():
+            return default
+        return raw.strip().lower() in _TRUE_VALUES
+    new_raw = _env_raw(env_name)
+    legacy_raw = _env_raw(legacy_name)
+    if new_raw is not None and legacy_raw is not None and new_raw != legacy_raw:
+        raise RuntimeError(
+            f"{env_name} and {legacy_name} are both set with different values; "
+            f"remove the legacy {legacy_name}"
+        )
+    raw = new_raw if new_raw is not None else legacy_raw
+    if legacy_raw is not None and new_raw is None:
+        logger.warning("[compat] legacy env {} used; rename to {}", legacy_name, env_name)
+    if raw is None:
         return default
-    return raw.strip().lower() in _TRUE_VALUES
+    return raw.lower() in _TRUE_VALUES
 
 
-def _resolve_int(env_name: str, default: int) -> int:
-    raw = _resolve(env_name, "")
+def _resolve_int(env_name: str, default: int, legacy_name: str | None = None) -> int:
+    raw = _resolve(env_name, "", legacy_name=legacy_name)
     if not raw:
         return default
     try:
@@ -154,7 +194,7 @@ def _resolve_float(env_name: str, default: float) -> float:
 def _derive_main_database_url() -> str:
     """Build a Tortoise/asyncpg DSN from the main PostgreSQL bootstrap config.
 
-    Used when ``MONKEYCODE_DATABASE_URL`` is not set: the compatibility layer
+    Used when ``AI_LUBRICANT_DATABASE_URL`` is not set: the compatibility layer
     then shares the *same* PostgreSQL database as the main service. This is safe
     because all compat tables are additive ``mc_*`` tables that never clash with
     the main service tables. Returns "" if the main postgres config cannot be
@@ -175,38 +215,38 @@ def _derive_main_database_url() -> str:
 
 
 def load_settings() -> MonkeyCodeCompatSettings:
-    database_url = _resolve("MONKEYCODE_DATABASE_URL", "")
+    database_url = _resolve("AI_LUBRICANT_DATABASE_URL", "", legacy_name="MONKEYCODE_DATABASE_URL")
     if not database_url:
         # No dedicated URL configured: reuse the main service's PostgreSQL
         # database (additive mc_* tables only).
         database_url = _derive_main_database_url()
     return MonkeyCodeCompatSettings(
-        enabled=_resolve_bool("MONKEYCODE_COMPAT_ENABLED"),
+        enabled=_resolve_bool("AI_LUBRICANT_COMPAT_ENABLED", legacy_name="MONKEYCODE_COMPAT_ENABLED"),
         database_url=database_url,
-        user_adapter_enabled=_resolve_bool("MONKEYCODE_USER_ADAPTER_ENABLED"),
-        system_user_id=_resolve("MONKEYCODE_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001"),
-        system_user_name=_resolve("MONKEYCODE_SYSTEM_USER_NAME", "system"),
-        system_user_email=_resolve("MONKEYCODE_SYSTEM_USER_EMAIL", "system@ai-lubricant.local"),
+        user_adapter_enabled=_resolve_bool("AI_LUBRICANT_USER_ADAPTER_ENABLED", legacy_name="MONKEYCODE_USER_ADAPTER_ENABLED"),
+        system_user_id=_resolve("AI_LUBRICANT_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001", legacy_name="MONKEYCODE_SYSTEM_USER_ID"),
+        system_user_name=_resolve("AI_LUBRICANT_SYSTEM_USER_NAME", "system", legacy_name="MONKEYCODE_SYSTEM_USER_NAME"),
+        system_user_email=_resolve("AI_LUBRICANT_SYSTEM_USER_EMAIL", "system@ai-lubricant.local", legacy_name="MONKEYCODE_SYSTEM_USER_EMAIL"),
         agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", ""),
         node_control_token=_resolve_first(("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"), ""),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),
         agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", ""),
         agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", "ai-lubricant-node:local"),
-        node_review_image=_resolve("MONKEYCODE_NODE_REVIEW_IMAGE", "ai-lubricant-node-review:local"),
+        node_review_image=_resolve("AI_LUBRICANT_NODE_REVIEW_IMAGE", "ai-lubricant-node-review:local", legacy_name="MONKEYCODE_NODE_REVIEW_IMAGE"),
         node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", default=True),
         node_credential_encryption_key=_resolve_first(("NODE_CREDENTIAL_ENCRYPTION_KEY",), ""),
         node_server_public_url=_resolve("AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL", ""),
-        gateway_public_url=_resolve("MONKEYCODE_GATEWAY_PUBLIC_URL", _default_gateway_origin()),
-        bootstrap_admin_email=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL", ""),
-        bootstrap_admin_password=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_PASSWORD", ""),
-        bootstrap_admin_name=_resolve("MONKEYCODE_BOOTSTRAP_ADMIN_NAME", ""),
-        captcha_required=_resolve_bool("MONKEYCODE_CAPTCHA_REQUIRED", True),
+        gateway_public_url=_resolve("AI_LUBRICANT_GATEWAY_PUBLIC_URL", _default_gateway_origin(), legacy_name="MONKEYCODE_GATEWAY_PUBLIC_URL"),
+        bootstrap_admin_email=_resolve("AI_LUBRICANT_BOOTSTRAP_ADMIN_EMAIL", "", legacy_name="MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL"),
+        bootstrap_admin_password=_resolve("AI_LUBRICANT_BOOTSTRAP_ADMIN_PASSWORD", "", legacy_name="MONKEYCODE_BOOTSTRAP_ADMIN_PASSWORD"),
+        bootstrap_admin_name=_resolve("AI_LUBRICANT_BOOTSTRAP_ADMIN_NAME", "", legacy_name="MONKEYCODE_BOOTSTRAP_ADMIN_NAME"),
+        captcha_required=_resolve_bool("AI_LUBRICANT_CAPTCHA_REQUIRED", True, legacy_name="MONKEYCODE_CAPTCHA_REQUIRED"),
         node_default_session_cpu=max(0.0, _resolve_float("NODE_DEFAULT_SESSION_CPU", 1.0)),
         node_default_session_memory=max(0, _resolve_int("NODE_DEFAULT_SESSION_MEMORY", 1024 * 1024 * 1024)),
-        session_cookie_samesite=_resolve("MONKEYCODE_SESSION_SAMESITE", "lax").lower(),
-        session_cookie_secure=_resolve_bool("MONKEYCODE_SESSION_SECURE", False),
-        webhook_public_origin=_resolve("MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN", ""),
-        review_project_max_concurrency=max(1, _resolve_int("MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY", 2)),
+        session_cookie_samesite=_resolve("AI_LUBRICANT_SESSION_SAMESITE", "lax", legacy_name="MONKEYCODE_SESSION_SAMESITE").lower(),
+        session_cookie_secure=_resolve_bool("AI_LUBRICANT_SESSION_SECURE", False, legacy_name="MONKEYCODE_SESSION_SECURE"),
+        webhook_public_origin=_resolve("AI_LUBRICANT_WEBHOOK_PUBLIC_ORIGIN", "", legacy_name="MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN"),
+        review_project_max_concurrency=max(1, _resolve_int("AI_LUBRICANT_REVIEW_PROJECT_MAX_CONCURRENCY", 2, legacy_name="MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY")),
     )
 
 

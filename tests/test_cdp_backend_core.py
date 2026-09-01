@@ -154,7 +154,7 @@ def test_cdp_client_create_returns_plaintext_once_and_persists_hash(monkeypatch)
     monkeypatch.setattr(mcp_plugin_store, "create_runtime_config", create)
     monkeypatch.setattr(mcp_plugin_store, "get_mcp_user", lambda user_id: _coro({"id": user_id, "enabled": True}))
     monkeypatch.setattr(mcp_plugin_store, "list_agent_ids", lambda agent_ids: _coro(list(agent_ids)))
-    monkeypatch.setattr(mcp_plugin_store, "recompute_service_users_from_instances", lambda service_id: _coro([4]))
+    monkeypatch.setattr(mcp_plugin_store, "recompute_service_users_from_resources", lambda service_id: _coro([4]))
     result = asyncio.run(adapter.create(ctx, {"name": "Chrome", "user_ids": [4], "agent_ids": [], "enabled": True}))
     assert result["token"] == "cdp_once"
     assert "token_hash" not in result

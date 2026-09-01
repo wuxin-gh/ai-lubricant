@@ -36,17 +36,17 @@ def test_in_flight_stage_is_preparing_with_a_step_counter():
     assert stage["preparing"] is True
     assert stage["ok"] is True
     assert stage["detail"] == "拉取代码（分支 main）"
-    # 2nd of 4 preparation steps: the counter drives "第 2/4 步" in the UI.
+    # 2nd of 5 preparation steps: the counter drives "第 2/5 步" in the UI.
     assert stage["index"] == 2
-    assert stage["total"] == 4
+    assert stage["total"] == 5
 
 
 def test_stages_are_numbered_in_execution_order():
     order = [
         _task_runtime_stage(_FakeTask(key))["index"]
-        for key in ("workspace_prepare", "git_clone", "runtime_preflight", "runtime_start")
+        for key in ("workspace_prepare", "git_clone", "resource_sync", "runtime_preflight", "runtime_start")
     ]
-    assert order == [1, 2, 3, 4]
+    assert order == [1, 2, 3, 4, 5]
 
 
 def test_ready_stage_is_not_preparing():

@@ -142,57 +142,202 @@ def _parse_ts(value: Any) -> datetime | None:
 
 
 def classify(board: str, repo: dict) -> dict[str, Any]:
-    """按上游榜单预归类 + 打标签。榜单就是类型——board 一比一决定 target_module，
-    不再留空让管理员手填（手动归类是重复劳动，上游榜单已经把类型给全了）。
+    """按上游事实预分类（一级分类，多选）。
 
-    * frameworks / research → 仅浏览（installable=false），开发库/研究程序不是编辑器扩展
-    * 命中 awesome 目录特征 → 仅浏览 + directory_list 标签
-    * mcp 榜 → mcp，并标 needs_launch_spec（启动方式必须补）
-    * skills 榜 → skill；prompts 榜 → prompt
+    分类是**多选**：上游 category 字符串里命中几个形态关键词就采信几个（一条
+    既可以当 skill 装又可以当 mcp 用是真实存在的）。board→模块的映射与发布兜底
+    借用 ``store.derive_target_modules`` 同一份：两处各写必然漂移。
+
+    * 命中 awesome 目录特征 → 仅浏览（installable=false）
+    * frameworks / research → 仅浏览，开发库/研究程序不是编辑器扩展
+    * 推不出任何形态 → 仅浏览，等管理员在资源编辑里勾选
     """
+    import marketplace_leaderboard_store as store
+
     full_name = str(repo.get("full_name") or "")
     text = f"{full_name} {repo.get('description') or ''}"
-    labels: list[str] = []
 
-    if _DIRECTORY_RE.search(text):
-        labels.append("directory_list")
-        return {"target_module": "", "installable": False, "labels": labels}
+    if _DIRECTORY_RE.search(text) or board in _BROWSE_ONLY_BOARDS:
+        return {"target_module": "", "target_modules": [], "installable": False}
 
-    if board in _BROWSE_ONLY_BOARDS:
-        return {"target_module": "", "installable": False, "labels": labels}
-
-    if board == "mcp":
-        # 真 MCP server 仓库：可装，但 endpoint/命令上游没给，必须补。
-        labels.append("needs_launch_spec")
-        return {"target_module": "mcp", "installable": True, "labels": labels}
-
-    if board == "prompts":
-        return {"target_module": "prompt", "installable": True, "labels": labels}
-
-    # skills 榜：默认按 skill 安装；真要把某条改成插件/集合，发布后在用户侧再收口。
-    return {"target_module": "skill", "installable": True, "labels": labels}
-
-
-def to_item(board: str, repo: dict) -> dict | None:
-    full_name = str(repo.get("full_name") or "").strip()
-    if not full_name or "/" not in full_name:
-        return None
-    verdict = classify(board, repo)
+    modules = store.derive_target_modules(board, str(repo.get("category") or ""))
+    if not modules:
+        # 认不出形态的可安装条目没有意义（用户侧不知道往哪装），落仅浏览等人工勾选。
+        return {"target_module": "", "target_modules": [], "installable": False}
     return {
-        "source": "agent-leaderboard",
+        "target_module": modules[0],
+        "target_modules": modules,
+        "installable": True,
+    }
+
+
+def default_install_spec(modules: list[str], repo_full_name: str) -> dict:
+    """按分类生成默认安装参数：同步即建完整草稿，省得管理员每条手填。
+
+    skill → github_clone + 子路径空 + ref main；plugin → 仓库 main 分支 tarball +
+    provider claude；prompt → 空内容（正文需读 README，不能凭空生成）；mcp 走
+    launch_spec（agent 识别），不进 install_spec。
+    """
+    spec: dict[str, Any] = {}
+    if "skill" in modules:
+        spec["skill"] = {"install_method": "github_clone", "path": "", "ref": "main"}
+    if "plugin" in modules:
+        spec["plugin"] = {
+            "download_url": f"https://github.com/{repo_full_name}/archive/refs/heads/main.tar.gz",
+            "provider": "claude",
+        }
+    if "prompt" in modules:
+        spec["prompt"] = {"content": ""}
+    return spec
+
+
+def _version_from_ts(value: Any) -> str:
+    """上游更新时间 → 版本号 YYYY.MM.DD。上游没给时回 latest。"""
+    ts = _parse_ts(value)
+    return ts.strftime("%Y.%m.%d") if ts else "latest"
+
+
+def build_external_data(source: str, board: str, repo: dict, rank: int | None) -> dict:
+    """组装 external_data：**唯一上游真相**，只读留档。
+
+    同步遇到已存在条目时只更新这一份；资源字段全部从这里派生（首次入池时），
+    之后靠编辑弹框里逐项的「同步」按钮主动拉取，不再被同步自动改写。
+    """
+    full_name = str(repo.get("full_name") or "").strip()
+    ts = _parse_ts(repo.get("updated_at"))
+    return {
+        "source": source,
         "board": board,
         "repo_full_name": full_name,
         "repo_url": str(repo.get("url") or f"https://github.com/{full_name}"),
         "description": str(repo.get("description") or ""),
-        "stars": int(repo.get("stars") or 0),
-        "forks": int(repo.get("forks") or 0),
+        "upstream_category": str(repo.get("category") or ""),
         "language": str(repo.get("language") or ""),
         "topics": repo.get("topics") or [],
-        "upstream_category": str(repo.get("category") or ""),
         "use_cases": repo.get("use_cases") or [],
+        "stars": int(repo.get("stars") or 0),
+        "forks": int(repo.get("forks") or 0),
+        "upstream_rank": int(rank) if rank is not None else None,
+        "upstream_updated_at": ts.isoformat() if ts else None,
+        "version": _version_from_ts(repo.get("updated_at")),
+        "raw": repo,
+    }
+
+
+def derive_resource_fields(external: dict, modules: list[str]) -> dict:
+    """从 external_data 派生资源字段（首次入池时写入；之后逐项「同步」按钮复用）。
+
+    映射口径（用户确认）：
+    - use_cases → categories（子分类，多选）
+    - topics    → tags（标签）
+    - 名称=仓库短名；显示名=仓库名；摘要=上游描述；发布者=owner；版本=更新日期
+    """
+    full_name = str(external.get("repo_full_name") or "")
+    owner, _, short = full_name.partition("/")
+    return {
+        "name": short or full_name,
+        "display_name": short or full_name,
+        "description": str(external.get("description") or ""),
+        "publisher": owner,
+        "version": str(external.get("version") or "latest"),
+        "categories": [str(c).strip() for c in (external.get("use_cases") or []) if str(c).strip()],
+        "tags": [str(t).strip() for t in (external.get("topics") or []) if str(t).strip()],
+        "install_spec": default_install_spec(modules, full_name),
+    }
+
+
+def _assemble_item(source: str, board: str, repo: dict, rank: int | None, verdict: dict) -> dict:
+    """把仓库记录 + 分类判定落成候选池条目（同步与手动添加共用，避免漂移）。
+
+    顺序即口径：**先组装 external_data，再据它派生资源字段**。
+    """
+    full_name = str(repo.get("full_name") or "").strip()
+    modules = verdict.get("target_modules") or []
+    external = build_external_data(source, board, repo, rank)
+    # external_data 保留「同步当时的派生默认」供编辑弹框逐项同步按钮使用；
+    # 之后重新同步只更新 external_data，不自动改资源字段。
+    external["target_modules"] = modules
+    external["categories"] = external.get("use_cases") or []
+    external["tags"] = external.get("topics") or []
+    return {
+        "source": source,
+        "board": board,
+        "repo_full_name": full_name,
+        "repo_url": external["repo_url"],
+        # 上游列（列表/搜索用的投影缓存，真相在 external_data）
+        "description": external["description"],
+        "stars": external["stars"],
+        "forks": external["forks"],
+        "language": external["language"],
+        "topics": external["topics"],
+        "upstream_category": external["upstream_category"],
+        "use_cases": external["use_cases"],
+        "upstream_rank": external["upstream_rank"],
         "upstream_updated_at": _parse_ts(repo.get("updated_at")),
+        "sort_order": external["upstream_rank"],
+        "external_data": external,
+        # 派生资源字段
+        **derive_resource_fields(external, modules),
         **verdict,
     }
+
+
+def to_item(board: str, repo: dict, rank: int | None = None) -> dict | None:
+    """把上游一条仓库记录落成候选池条目。
+
+    ``rank`` 是条目在上游 board 文件 ``repos[]`` 里的位置（1=榜首），即**上游名次**。
+    它只作为我们名次的默认值落库（管理员手动定过名次的行同步不跟随），不改归类。
+    """
+    full_name = str(repo.get("full_name") or "").strip()
+    if not full_name or "/" not in full_name:
+        return None
+    return _assemble_item("agent-leaderboard", board, repo, rank, classify(board, repo))
+
+
+async def fetch_repo_metadata(full_name: str) -> dict:
+    """手动添加：查单个 GitHub 仓库的元数据。出站同 ``_fetch_board``（经 proxy_manager）。"""
+    from providers.proxy_manager import get_proxy_manager
+
+    proxy_id = mp_config.settings.proxy_id or None
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-lubricant-leaderboard-sync"}
+    token = mp_config.settings.github_token
+    if token:
+        headers["Authorization"] = f"token {token}"
+
+    manager = get_proxy_manager()
+    url = f"https://api.github.com/repos/{full_name}"
+    resp = await manager.request(
+        url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=proxy_id
+    )
+    if resp.status >= 400:
+        raise RuntimeError(f"GET repo {full_name} HTTP {resp.status}")
+    meta = await resp.json()
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"repo {full_name}: unexpected payload")
+    return meta
+
+
+def manual_item(full_name: str, meta: dict) -> dict | None:
+    """手动添加的 GitHub 项目 → 与同步条目同形态的草稿（source='manual'）。
+
+    分类默认从仓库 topics/描述里挑 mcp/skill/plugin/prompt 关键词（可能与同步
+    一致的推导），没命中则留空等管理员在编辑弹框里勾选。
+    """
+    if not full_name or "/" not in full_name:
+        return None
+    repo = {
+        "full_name": full_name,
+        "url": str(meta.get("html_url") or f"https://github.com/{full_name}"),
+        "description": meta.get("description") or "",
+        "stars": meta.get("stargazers_count") or 0,
+        "forks": meta.get("forks_count") or 0,
+        "language": meta.get("language") or "",
+        "topics": meta.get("topics") or [],
+        "category": " ".join(meta.get("topics") or []),
+        "use_cases": [],
+        "updated_at": meta.get("updated_at"),
+    }
+    return _assemble_item("manual", "manual", repo, None, classify("manual", repo))
 
 
 async def sync_once() -> dict[str, Any]:
@@ -229,10 +374,12 @@ async def sync_once() -> dict[str, Any]:
                     errors.append(f"{board}: 上游没有 repos[]")
                     continue
                 count = 0
-                for entry in repos:
+                # board 文件里 repos[] 的顺序就是上游名次（1=榜首）；跳过的坏条目照样
+                # 占位——名次反映文件里的真实位置，不因解析失败而前移。
+                for position, entry in enumerate(repos, start=1):
                     if not isinstance(entry, dict):
                         continue
-                    item = to_item(board, entry)
+                    item = to_item(board, entry, position)
                     if item is None:
                         continue
                     try:

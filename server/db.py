@@ -14,7 +14,7 @@ from bootstrap_config import get_postgres_config, get_postgres_pool_limits
 
 SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_all", "intelligent", "fast_intelligent")
 DEFAULT_SELECTION_STRATEGY = "intelligent"
-EDITOR_PROVIDERS = {"claude", "codex", "opencode"}
+EDITOR_PROVIDERS = {"claude", "codex", "opencode", "cursor"}
 
 
 def get_db_config() -> dict:
@@ -34,12 +34,16 @@ class PostgresClient:
         """初始化 Postgres 连接池并建表。
 
         lightweight=True（MCP Runtime 等轻量进程）：只建表（全部幂等，含 mcp_* 表），
-        跳过 _normalize_legacy_usage_tokens / backfill_hourly_dashboard_stats 和各类
-        主服务专属迁移。这些是主服务的启动期一次性数据维护（回填仪表盘小时聚合、
-        配置/限流/路由迁移），会随 request_logs 增长而变慢，不属于 MCP Runtime 的启动
-        关键路径——MCP Runtime 只需连接池存取插件元数据。把它们塞进 MCP 启动路径会
-        拖慢启动并增加被 supervisor 健康检查误判重启的概率。回填另有独立脚本
-        （script/backfill_hourly_stats.py）作为运维任务。
+        跳过 _normalize_legacy_usage_tokens 和各类主服务专属迁移。这些是主服务的
+        启动期一次性数据维护（修复历史 token 口径、配置/限流/路由迁移），会随
+        request_logs 增长而变慢，不属于 MCP Runtime 的启动关键路径——MCP Runtime
+        只需连接池存取插件元数据。把它们塞进 MCP 启动路径会拖慢启动并增加被
+        supervisor 健康检查误判重启的概率。
+
+        仪表盘小时聚合不在这里做任何回填：聚合表是长期数据，启动 TRUNCATE 重建
+        会把超出 request_logs 保留期的历史一起抹掉。聚合纯增量（_hourly_stats_loop
+        每整点补齐），口径变更/历史回填用 script/rebuild_hourly_stats.py、
+        script/backfill_hourly_stats.py 手动执行。
 
         init 幂等：进程首次调用决定是否执行重活；已初始化（cls.pool 存在）直接返回，
         因此后续 CONFIG_STORE.init() 再次调用 init() 不会重复执行。
@@ -60,7 +64,6 @@ class PostgresClient:
             logger.info("postgres 连接成功 (lightweight: 跳过回填/规范化/迁移)")
             return
         await cls._normalize_legacy_usage_tokens()
-        await cls.backfill_hourly_dashboard_stats()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
         await cls.migrate_model_routing_from_app_config()
@@ -274,7 +277,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS reasoning_requests INTEGER NOT NULL DEFAULT 0")
             # actual_model：请求真正路由到的模型广场模型 ID（区别于 model = 客户端请求名/自定义别名）。
-            # 主统计维度使用 actual_model；旧行没有该列，默认 'unknown'，随启动回填被重建为真实值。
+            # 主统计维度使用 actual_model；旧行没有该列，默认 'unknown'，可用 script/rebuild_hourly_stats.py 重算。
             await conn.execute("ALTER TABLE hourly_log_stats ADD COLUMN IF NOT EXISTS actual_model TEXT NOT NULL DEFAULT 'unknown'")
             await conn.execute("ALTER TABLE hourly_log_stats DROP CONSTRAINT IF EXISTS hourly_log_stats_pkey")
             await conn.execute("ALTER TABLE hourly_log_stats ADD PRIMARY KEY (hour, provider_name, model, actual_model)")
@@ -305,7 +308,7 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_hourly_dashboard_stats_model ON hourly_dashboard_stats(model)")
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_tokens BIGINT NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS reasoning_requests INTEGER NOT NULL DEFAULT 0")
-            # actual_model 迁移同 hourly_log_stats：加列 + 重建主键，旧行由启动回填重建。
+            # actual_model 迁移同 hourly_log_stats：加列 + 重建主键，旧行可用 script/rebuild_hourly_stats.py 重算。
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD COLUMN IF NOT EXISTS actual_model TEXT NOT NULL DEFAULT 'unknown'")
             await conn.execute("ALTER TABLE hourly_dashboard_stats DROP CONSTRAINT IF EXISTS hourly_dashboard_stats_pkey")
             await conn.execute("ALTER TABLE hourly_dashboard_stats ADD PRIMARY KEY (hour, provider_name, account_username, api_key_name, model, actual_model)")
@@ -500,7 +503,7 @@ class PostgresClient:
                 CREATE TABLE IF NOT EXISTS editors (
                     id TEXT PRIMARY KEY,
                     owner_user_id TEXT NOT NULL,
-                    provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'opencode')),
+                    provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'opencode', 'cursor')),
                     project_id TEXT,
                     branch TEXT,
                     workdir TEXT,
@@ -517,6 +520,24 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editors_owner ON editors(owner_user_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editors_api_key ON editors(api_key_id) WHERE api_key_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editors_node ON editors(node_id) WHERE node_id IS NOT NULL")
+            # Cursor 加入 provider 全集后，老库的 editors CHECK 约束还是三值白名单；
+            # 用与 builtin_tool_* 相同的 DO 块手法就地替换，幂等。
+            await conn.execute("""
+                DO $$ DECLARE c RECORD;
+                BEGIN
+                    FOR c IN
+                        SELECT conname FROM pg_constraint
+                        WHERE conrelid = 'editors'::regclass
+                          AND contype = 'c'
+                          AND pg_get_constraintdef(oid) LIKE '%provider%'
+                    LOOP
+                        EXECUTE format('ALTER TABLE editors DROP CONSTRAINT %I', c.conname);
+                    END LOOP;
+                    ALTER TABLE editors
+                        ADD CONSTRAINT editors_provider_check
+                        CHECK (provider IN ('claude', 'codex', 'opencode', 'cursor'));
+                END $$;
+            """)
             await conn.execute("DROP INDEX IF EXISTS uq_editors_active_project")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_editors_project_status ON editors(project_id, status) WHERE project_id IS NOT NULL")
             await conn.execute("ALTER TABLE editors ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''")
@@ -1271,15 +1292,18 @@ class PostgresClient:
                     published_at TIMESTAMPTZ,
                     published_by VARCHAR(100) NOT NULL DEFAULT '',
                     market_id VARCHAR(200) NOT NULL DEFAULT '',         -- 发布后对应的市场 item id
+                    -- 名次：upstream_rank 是同步事实（条目在上游 board 文件里的位置，1=榜首）；
+                    -- display_rank 是实际排序用的名次，默认跟随 upstream_rank。管理员手动
+                    -- 定过名次（rank_overridden=true）后同步不再跟随上游，清空手动值即回落。
+                    upstream_rank INTEGER,
+                    display_rank INTEGER,
+                    rank_overridden BOOLEAN NOT NULL DEFAULT false,
                     upstream_updated_at TIMESTAMPTZ,
                     first_synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     last_synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     UNIQUE(source, board, repo_full_name)
                 )
             """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_status ON marketplace_leaderboard_items(status, board)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_stars ON marketplace_leaderboard_items(stars DESC)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_repo ON marketplace_leaderboard_items(repo_full_name)")
             # 管理员对上游展示字段的覆盖值（description/language/topics/use_cases/
             # upstream_category）。单独一列而不是直接改原列：同步的 ON CONFLICT 会刷新
             # 原列，改原列会被下次同步静默冲掉。读取时覆盖值盖在原值上，于是「管理员
@@ -1287,6 +1311,115 @@ class PostgresClient:
             await conn.execute(
                 "ALTER TABLE marketplace_leaderboard_items "
                 "ADD COLUMN IF NOT EXISTS admin_overrides JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+            # 名次三列（默认=上游名次，管理员可手动固定），存量表走 ADD COLUMN IF NOT EXISTS。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS upstream_rank INTEGER, "
+                "ADD COLUMN IF NOT EXISTS display_rank INTEGER, "
+                "ADD COLUMN IF NOT EXISTS rank_overridden BOOLEAN NOT NULL DEFAULT false"
+            )
+            # 分类多选（target_modules）：一条榜单项可以同时是 MCP+Skill+插件——
+            # target_module 保留为「主分类」（取数组第一个，兼容旧查询），数组才是真相。
+            # 回填只在数组为空时进行，管理员改过（数组非空）的行不再动。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS target_modules JSONB NOT NULL DEFAULT '[]'::jsonb"
+            )
+            await conn.execute(
+                "UPDATE marketplace_leaderboard_items "
+                "SET target_modules = to_jsonb(ARRAY[target_module]) "
+                "WHERE target_module <> '' AND target_modules = '[]'::jsonb"
+            )
+            # 各分类的安装配置（install_spec）：skill={install_method,path,ref}、
+            # plugin={download_url,provider}、prompt={content,providers}。与 launch_spec
+            #（MCP 专用）同级的人工草稿字段，同步永不覆盖，发布前由管理员核对。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS install_spec JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+            # 外部数据快照：同步时落的上游 repo 原始事实（board 原文/category/topics/
+            # 语言/更新时间/stars/forks 等），只读展示用——与资源字段（可编辑）分离，
+            # 同步刷新它而不碰管理员改过的资源字段。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS external_data JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+            # 资源字段补齐（与市场资源同构，编辑弹框两套合一）：
+            # - categories 子分类（多选，源=上游 use_cases）
+            # - tags 标签（多选，源=上游 topics）
+            # - name/version 资源名称与版本（version 同步按上游更新日期生成）
+            # - sort_order 排序（资源中心索引；默认=上游榜单位置，管理员可改）
+            # 存量行回填：categories<-use_cases、tags<-topics、sort_order<-display_rank。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS categories JSONB NOT NULL DEFAULT '[]'::jsonb, "
+                "ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb, "
+                "ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '', "
+                "ADD COLUMN IF NOT EXISTS version TEXT NOT NULL DEFAULT '', "
+                "ADD COLUMN IF NOT EXISTS sort_order INTEGER"
+            )
+            await conn.execute(
+                "UPDATE marketplace_leaderboard_items "
+                "SET categories = use_cases, tags = topics, "
+                "    sort_order = COALESCE(display_rank, upstream_rank) "
+                "WHERE (categories = '[]'::jsonb AND use_cases <> '[]'::jsonb) "
+                "   OR (tags = '[]'::jsonb AND topics <> '[]'::jsonb) "
+                "   OR sort_order IS NULL"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mlb_sort ON marketplace_leaderboard_items(sort_order)"
+            )
+            # 索引必须建在上面的 ADD COLUMN 之后：CREATE TABLE IF NOT EXISTS 对存量表整条
+            # 跳过，新列只由 ALTER 补上，索引先建会撞 UndefinedColumnError。
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_status ON marketplace_leaderboard_items(status, board)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_stars ON marketplace_leaderboard_items(stars DESC)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_rank ON marketplace_leaderboard_items(display_rank)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_repo ON marketplace_leaderboard_items(repo_full_name)")
+
+            # ── marketplace_items / marketplace_publish_jobs：市场条目编辑真相源 + 发布 outbox ──
+            # 市场管理页的 CRUD 不再同步写 GitHub（每次 write = GET sha + PUT，经代理
+            # 单次 RTT 1-3s，保存一条模板要 7-9 次串行 RTT），改为事务写 PG 立即返回，
+            # 由后台 publisher 消费 publish_jobs 把当前 store 状态异步镜像到 GitHub
+            # （外部消费者仍读仓库 raw）。manifest 是唯一真相，summary 是渲染好的
+            # index 行（validator.index_summary），publisher 只做投影不做业务决策。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marketplace_items (
+                    id BIGSERIAL PRIMARY KEY,
+                    module TEXT NOT NULL,
+                    item_id TEXT NOT NULL,          -- manifest id 原文（含 '/'）
+                    manifest JSONB NOT NULL,        -- 完整 manifest（唯一真相）
+                    summary JSONB NOT NULL DEFAULT '{}'::jsonb,  -- index 行，写入时算好
+                    status TEXT NOT NULL DEFAULT 'published',   -- 与 manifest.status 同步
+                    revision BIGINT NOT NULL DEFAULT 1,         -- 每次写 +1，审计用
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(module, item_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_marketplace_items_module ON marketplace_items(module, status)")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marketplace_publish_jobs (
+                    id BIGSERIAL PRIMARY KEY,
+                    module TEXT NOT NULL,
+                    item_id TEXT NOT NULL,          -- refresh（仅重渲 index）用 '*'
+                    action TEXT NOT NULL,           -- upsert | delete | refresh
+                    payload JSONB NOT NULL DEFAULT '{}'::jsonb, -- hard delete 时存删除前 manifest（资产清理用）
+                    status TEXT NOT NULL DEFAULT 'pending',      -- pending | pushing | done | failed
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    available_at TIMESTAMPTZ NOT NULL DEFAULT now(),  -- 退避重试用
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    started_at TIMESTAMPTZ,
+                    finished_at TIMESTAMPTZ
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mkp_jobs_status ON marketplace_publish_jobs(status, available_at)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mkp_jobs_module ON marketplace_publish_jobs(module, status)")
+            # 同条目的 pending dirty 标记只留一行；ON CONFLICT inference 用同一谓词原子
+            # coalesce，避免多实例同时保存时各插一条。done/failed 历史不受影响。
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_mkp_jobs_pending_item "
+                "ON marketplace_publish_jobs(module, item_id) WHERE status='pending'"
             )
 
             # ── migration-only legacy tables ──
@@ -1964,66 +2097,201 @@ class PostgresClient:
 
     @classmethod
     async def create_builtin_tool_tables(cls):
-        """内置工具（CDP / 邮箱 / 未来同类）统一数据结构——见 docs 设计方案。
+        """内置工具（CDP / 邮箱 / 设备控制）统一数据结构——资源一级模型。
 
-        三张通用表，CDP、邮箱与后续同类工具共用同一形态：
-        - builtin_tool_instances：工具实例，一行 = 一个用户拥有的实例（浏览器 / 邮箱账户）。
-        - builtin_tool_tokens：访问 token，每行一个 token，绑一个 target（agent/node/user/
-          external）；自用不显示明文，分享外部可显示；带状态与时效。
-        - builtin_tool_details：工具特有明细（CDP 客户端信息 / 邮箱账户 / 邮箱地址），
-          data/secret 分列，沿用 mcp_runtime_configs 的遮蔽口径。
+        两张通用表，无实例容器：
+        - builtin_tool_resources：一行 = 一个用户拥有的一级资源（浏览器客户端 /
+          邮箱账户 / 邮箱转发别名 / 已配对设备）。owner_user_id 直挂资源；
+          resource_type 区分类型；data/secret 分列，沿用 mcp_runtime_configs 的
+          遮蔽口径。
+        - builtin_tool_tokens：访问 token，每行一个 token，绑一个 target
+          （agent/node/user/external）；自用不显示明文，分享外部可显示；带状态与时效。
+          目标二选一：resource_id（内置工具资源）或 service_id（外部 MCP 服务）。
 
         token 明文永不落库：仅存 sha256(token_hash) 与 hint。全部幂等
-        （CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS），轻量与完整模式都执行。
+        （CREATE TABLE IF NOT EXISTS + ADD COLUMN IF NOT EXISTS + 迁移 DO 块），
+        轻量与完整模式都执行。
+
+        历史形态（builtin_tool_instances + builtin_tool_details.instance_id +
+        builtin_tool_tokens.instance_id）在这里被一次性幂等迁移到资源模型；迁移
+        完成后旧表彻底删除，不保留兼容视图。
         """
         async with cls.pool.acquire() as conn:
-            # ── builtin_tool_instances：工具实例（用户拥有） ──
-            # tool_kind=cdp|mail|device（未来扩展）；owner_user_id 是 C 端用户 UUID 文本，实例归属。
+            # ── 旧库迁移：instances → resources（新库直接跳过） ──
+            # 迁移只在旧表存在时执行；每一步都幂等，重复启动安全。
+            old_instances_exists = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_name='builtin_tool_instances')"
+            )
+            old_details_exists = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_name='builtin_tool_details')"
+            )
+            if old_instances_exists:
+                if not old_details_exists:
+                    # 只有 instances 没有 details 的中间状态：details 建在下面会
+                    # 缺 instance FK，先删掉孤儿 instances 再走全新建表。
+                    await conn.execute("DROP TABLE IF EXISTS builtin_tool_instances CASCADE")
+                else:
+                    # 1) details 补 owner_user_id 并回填（来自所属实例；缺失即孤儿，
+                    #    置空并在下面统一报错，不静默丢弃）。
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_details "
+                        "ADD COLUMN IF NOT EXISTS owner_user_id TEXT"
+                    )
+                    await conn.execute(
+                        "UPDATE builtin_tool_details d "
+                        "SET owner_user_id = i.owner_user_id "
+                        "FROM builtin_tool_instances i "
+                        "WHERE d.instance_id = i.id "
+                        "  AND (d.owner_user_id IS NULL OR d.owner_user_id = '')"
+                    )
+                    orphan_count = await conn.fetchval(
+                        "SELECT count(*) FROM builtin_tool_details "
+                        "WHERE owner_user_id IS NULL OR owner_user_id = ''"
+                    )
+                    if orphan_count:
+                        raise RuntimeError(
+                            f"builtin_tool 迁移中止：{orphan_count} 条明细找不到归属实例"
+                            "（owner 缺失）。请先修复数据再升级。"
+                        )
+
+                    # 2) tokens 补 resource_id 并回填：
+                    #    - external token 的 target_id 优先（它就是绑定的 detail id）；
+                    #    - 其余按旧 instance 下的代表性 detail 归属（cdp/device 取
+                    #      target_id 或该实例首个 detail；mail 取该实例 mail_account）。
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_tokens "
+                        "ADD COLUMN IF NOT EXISTS resource_id BIGINT"
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE builtin_tool_tokens t
+                        SET resource_id = sub.rid
+                        FROM (
+                            SELECT t.id,
+                                   COALESCE(
+                                       NULLIF(t.target_id, '')::bigint,
+                                       (SELECT d.id FROM builtin_tool_details d
+                                        WHERE d.instance_id = t.instance_id
+                                          AND d.detail_type = CASE
+                                              WHEN i.tool_kind = 'cdp' THEN 'cdp_client'
+                                              WHEN i.tool_kind = 'device' THEN 'device'
+                                              ELSE 'mail_account' END
+                                        ORDER BY d.id LIMIT 1)
+                                   ) AS rid
+                            FROM builtin_tool_tokens t
+                            JOIN builtin_tool_instances i ON i.id = t.instance_id
+                            WHERE t.instance_id IS NOT NULL AND t.resource_id IS NULL
+                        ) sub
+                        WHERE t.id = sub.id
+                        """
+                    )
+                    # resource_id 必须指向真实存在的 detail，否则清空（token 退化为
+                    # identity token，不丢行）。
+                    await conn.execute(
+                        "UPDATE builtin_tool_tokens t SET resource_id = NULL "
+                        "WHERE t.resource_id IS NOT NULL AND NOT EXISTS "
+                        "(SELECT 1 FROM builtin_tool_details d WHERE d.id = t.resource_id)"
+                    )
+
+                    # 3) 表切换：details → resources，删 instance 列；tokens 删 instance 列。
+                    await conn.execute("DROP INDEX IF EXISTS idx_builtin_tool_details_instance")
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_details RENAME TO builtin_tool_resources"
+                    )
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_resources RENAME COLUMN detail_type TO resource_type"
+                    )
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_resources ALTER COLUMN owner_user_id SET NOT NULL"
+                    )
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_resources DROP COLUMN IF EXISTS instance_id"
+                    )
+                    await conn.execute("DROP INDEX IF EXISTS idx_builtin_tool_tokens_instance")
+                    await conn.execute(
+                        "ALTER TABLE builtin_tool_tokens DROP COLUMN IF EXISTS instance_id"
+                    )
+
+                    # 4) 删除旧实例表及其索引/约束。
+                    await conn.execute("DROP TABLE IF EXISTS builtin_tool_instances CASCADE")
+            elif old_details_exists:
+                # 有 details 但没有 instances（半迁移状态）：同样走改名收尾。
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_details "
+                    "ADD COLUMN IF NOT EXISTS owner_user_id TEXT"
+                )
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_tokens ADD COLUMN IF NOT EXISTS resource_id BIGINT"
+                )
+                await conn.execute("DROP INDEX IF EXISTS idx_builtin_tool_details_instance")
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_details RENAME TO builtin_tool_resources"
+                )
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_resources RENAME COLUMN detail_type TO resource_type"
+                )
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_resources DROP COLUMN IF EXISTS instance_id"
+                )
+                await conn.execute("DROP INDEX IF EXISTS idx_builtin_tool_tokens_instance")
+                await conn.execute(
+                    "ALTER TABLE builtin_tool_tokens DROP COLUMN IF EXISTS instance_id"
+                )
+
+            # ── builtin_tool_resources：一级资源（全新库直接建，老库已改名） ──
             await conn.execute("""
-                CREATE TABLE IF NOT EXISTS builtin_tool_instances (
+                CREATE TABLE IF NOT EXISTS builtin_tool_resources (
                     id BIGSERIAL PRIMARY KEY,
-                    tool_kind VARCHAR(32) NOT NULL,
                     owner_user_id TEXT NOT NULL,
-                    name VARCHAR(200) NOT NULL,
-                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    resource_type VARCHAR(32) NOT NULL,
+                    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    secret_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    revision BIGINT NOT NULL DEFAULT 1,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    CONSTRAINT builtin_tool_instances_tool_kind_check
-                        CHECK (tool_kind IN ('cdp', 'mail', 'device'))
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_instances_owner ON builtin_tool_instances(tool_kind, owner_user_id)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_instances_enabled ON builtin_tool_instances(enabled)")
-            # 新增内置工具类别时要放开这个白名单。老库里的 CHECK 是 CREATE TABLE 内联写的，
-            # 名字由 PG 自动生成（builtin_tool_instances_check…），所以按「约束定义里提到
-            # tool_kind」来找并全部 drop，再补一个具名的——这样无论老库当初叫什么名字都能收敛，
-            # 且在新库上重复执行也无害（drop 掉刚建的，再原样加回）。
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_builtin_tool_resources_owner "
+                "ON builtin_tool_resources(owner_user_id, resource_type)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_builtin_tool_resources_type "
+                "ON builtin_tool_resources(resource_type)"
+            )
+            # resource_type 白名单：老库（曾是 details）的 CHECK 还叫 detail_type 口径，
+            # 按定义里出现 resource_type（或 detail_type）找并全部 drop，再补具名约束，
+            # 新老库重复执行都无害。
             await conn.execute("""
                 DO $$
                 DECLARE c record;
                 BEGIN
                     FOR c IN
                         SELECT conname FROM pg_constraint
-                        WHERE conrelid = 'builtin_tool_instances'::regclass
+                        WHERE conrelid = 'builtin_tool_resources'::regclass
                           AND contype = 'c'
-                          AND pg_get_constraintdef(oid) LIKE '%tool_kind%'
+                          AND (pg_get_constraintdef(oid) LIKE '%resource_type%'
+                               OR pg_get_constraintdef(oid) LIKE '%detail_type%')
                     LOOP
-                        EXECUTE format('ALTER TABLE builtin_tool_instances DROP CONSTRAINT %I', c.conname);
+                        EXECUTE format('ALTER TABLE builtin_tool_resources DROP CONSTRAINT %I', c.conname);
                     END LOOP;
-                    ALTER TABLE builtin_tool_instances
-                        ADD CONSTRAINT builtin_tool_instances_tool_kind_check
-                        CHECK (tool_kind IN ('cdp', 'mail', 'device'));
+                    ALTER TABLE builtin_tool_resources
+                        ADD CONSTRAINT builtin_tool_resources_resource_type_check
+                        CHECK (resource_type IN ('cdp_client', 'mail_account',
+                                                 'mail_address', 'device'));
                 END $$;
             """)
 
             # ── builtin_tool_tokens：统一 MCP 访问 token（内置工具 + 外部 MCP 共用） ──
             # 一张表统管所有 MCP 访问 token，鉴权收口只查这一张。目标二选一：
-            #   - instance_id：指向内置工具实例（CDP 浏览器 / 邮箱账户）
+            #   - resource_id：指向 builtin_tool_resources（CDP 客户端 / 邮箱账户 / 设备）
             #   - service_id：指向 mcp_services 里的外部 MCP 服务
             # 目标至多一个非空，分三种 token：
-            #   - 身份 token（instance_id/service_id 都空）：标识调用方（agent/node），
+            #   - 身份 token（resource_id/service_id 都空）：标识调用方（agent/node），
             #     它能用什么由调用方自身推导，不绑死单一目标。作 agent/节点启动环境变量。
-            #   - 内置工具 token（instance_id 非空）：分享某个 CDP/邮箱实例。
+            #   - 内置工具 token（resource_id 非空）：分享某个客户端/邮箱/设备资源。
             #   - 外部 MCP token（service_id 非空）：分享某个 mcp_services 服务。
             # target_type=agent|node|user|external：token 发给谁。target_id 存 agent_id/
             # node_id/被分享 uid/外部标识。display_token：自用(agent/node/user)=false 不显示；
@@ -2032,7 +2300,7 @@ class PostgresClient:
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS builtin_tool_tokens (
                     id BIGSERIAL PRIMARY KEY,
-                    instance_id BIGINT REFERENCES builtin_tool_instances(id) ON DELETE CASCADE,
+                    resource_id BIGINT REFERENCES builtin_tool_resources(id) ON DELETE CASCADE,
                     service_id INTEGER REFERENCES mcp_services(id) ON DELETE CASCADE,
                     token_hash TEXT,
                     token_hint TEXT,
@@ -2045,56 +2313,41 @@ class PostgresClient:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     CHECK (target_type IN ('agent', 'node', 'user', 'external')),
                     CHECK (status IN ('active', 'disabled')),
-                    CHECK (instance_id IS NULL OR service_id IS NULL)
+                    CHECK (resource_id IS NULL OR service_id IS NULL)
                 )
             """)
-            # 历史表补列：instance_id 放开 NOT NULL、新增 service_id（幂等）。
-            await conn.execute("ALTER TABLE builtin_tool_tokens ALTER COLUMN instance_id DROP NOT NULL")
+            # 历史表补列（幂等）。
             await conn.execute("ALTER TABLE builtin_tool_tokens ADD COLUMN IF NOT EXISTS service_id INTEGER REFERENCES mcp_services(id) ON DELETE CASCADE")
+            await conn.execute("ALTER TABLE builtin_tool_tokens ADD COLUMN IF NOT EXISTS resource_id BIGINT REFERENCES builtin_tool_resources(id) ON DELETE CASCADE")
             await conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_builtin_tool_tokens_hash "
                 "ON builtin_tool_tokens(token_hash) WHERE token_hash IS NOT NULL"
             )
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_tokens_instance ON builtin_tool_tokens(instance_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_tokens_resource ON builtin_tool_tokens(resource_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_tokens_service ON builtin_tool_tokens(service_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_tokens_target ON builtin_tool_tokens(target_type, target_id)")
-
-            # ── builtin_tool_details：工具特有明细（data/secret 分列） ──
-            # detail_type=cdp_client|mail_account|mail_address。data 明文可展示，secret_data
-            # 密文（邮箱 password/secret_key），对外只暴露 _secrets: {key:{state}}。邮箱地址
-            # 用 data 里的 parent 引用串到账户。
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS builtin_tool_details (
-                    id BIGSERIAL PRIMARY KEY,
-                    instance_id BIGINT NOT NULL REFERENCES builtin_tool_instances(id) ON DELETE CASCADE,
-                    detail_type VARCHAR(32) NOT NULL,
-                    data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    secret_data JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    revision BIGINT NOT NULL DEFAULT 1,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    CHECK (detail_type IN ('cdp_client', 'mail_account', 'mail_address'))
-                )
-            """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_builtin_tool_details_instance ON builtin_tool_details(instance_id, detail_type)")
-            # 同 tool_kind：老库的 detail_type CHECK 没有 'device'，插入会被拒。
-            # 按定义里出现 detail_type 找并全部 drop，再补具名约束，新老库重复执行都无害。
+            # 老 CHECK 里写的是 instance_id；按定义里出现 resource_id（或 instance_id）
+            # 的互斥约束统一收敛成 resource 口径。先按定义匹配清掉老约束，再按名字
+            # 显式 drop 目标约束（防御老迁移用逻辑等价但文本不同的写法建过同名约束，
+            # 导致定义匹配漏抓、ADD 时报 already exists），最后统一 ADD。
             await conn.execute("""
                 DO $$
                 DECLARE c record;
                 BEGIN
                     FOR c IN
                         SELECT conname FROM pg_constraint
-                        WHERE conrelid = 'builtin_tool_details'::regclass
+                        WHERE conrelid = 'builtin_tool_tokens'::regclass
                           AND contype = 'c'
-                          AND pg_get_constraintdef(oid) LIKE '%detail_type%'
+                          AND (pg_get_constraintdef(oid) LIKE '%resource_id IS NULL OR service_id IS NULL%'
+                               OR pg_get_constraintdef(oid) LIKE '%instance_id IS NULL OR service_id IS NULL%')
                     LOOP
-                        EXECUTE format('ALTER TABLE builtin_tool_details DROP CONSTRAINT %I', c.conname);
+                        EXECUTE format('ALTER TABLE builtin_tool_tokens DROP CONSTRAINT %I', c.conname);
                     END LOOP;
-                    ALTER TABLE builtin_tool_details
-                        ADD CONSTRAINT builtin_tool_details_detail_type_check
-                        CHECK (detail_type IN ('cdp_client', 'mail_account', 'mail_address',
-                                               'device'));
+                    ALTER TABLE builtin_tool_tokens
+                        DROP CONSTRAINT IF EXISTS builtin_tool_tokens_target_exclusive_check;
+                    ALTER TABLE builtin_tool_tokens
+                        ADD CONSTRAINT builtin_tool_tokens_target_exclusive_check
+                        CHECK (resource_id IS NULL OR service_id IS NULL);
                 END $$;
             """)
 
@@ -3364,6 +3617,22 @@ class PostgresClient:
             if str(key) not in {"model_id", "system_id", "id"}
         }
         if kind == "real":
+            # real 行同样支持多套方案（渠道档位降级）：身份是 id，激活方案投影到顶层过滤；
+            # 无 schemes 时由顶层两字段合成默认方案（与 custom 分支同构）。
+            schemes = cls._normalize_schemes(group.get("schemes"))
+            top_whitelist = cls._clean_string_list(group.get("provider_whitelist", []))
+            top_blacklist = cls._clean_string_list(group.get("provider_blacklist", []))
+            if not schemes:
+                schemes = [{
+                    "id": "legacy-0",
+                    "name": cls.DEFAULT_SCHEME_NAME,
+                    "models": [],
+                    "provider_whitelist": top_whitelist,
+                    "provider_blacklist": top_blacklist,
+                    "is_backup": False,
+                }]
+            raw_active = str(group.get("active_scheme") or "").strip()
+            active = next((s for s in schemes if s["id"] == raw_active), None) or schemes[0]
             return {
                 "name": group_name,
                 "kind": kind,
@@ -3371,15 +3640,16 @@ class PostgresClient:
                 "remark": str(group.get("remark") or "").strip(),
                 "models": [],
                 "aliases": [],
-                "provider_whitelist": [],
-                "provider_blacklist": [],
+                # real 行的渠道标签过滤（按模型选路）——语义属于路由，存于行顶层列。
+                "provider_whitelist": active["provider_whitelist"],
+                "provider_blacklist": active["provider_blacklist"],
                 "selection_strategy": DEFAULT_SELECTION_STRATEGY,
                 "backup_model_group": "",
                 "response_model": "",
                 "metadata_model": "",
                 "metadata": metadata,
-                "schemes": [],
-                "active_scheme": "",
+                "schemes": schemes,
+                "active_scheme": active["id"],
             }
         # 方案：优先取 schemes；旧组（无 schemes）用顶层三字段合成一条默认方案。
         schemes = cls._normalize_schemes(group.get("schemes"))
@@ -4014,12 +4284,27 @@ class PostgresClient:
         """返回 hourly_dashboard_stats 里最新的小时桶，空表返回 None。
 
         供定时聚合判断“补到哪了”。仪表盘预聚合段读的是这张表，所以进度必须以
-        它为准，不能用 hourly_log_stats。
+        它为准，不能用 hourly_log_stats。它同时是清理的聚合水位（max(hour)+1h
+        之前的原始行才允许删），因此聚合推进必须分批且失败即停，保证该值
+        永不越过未聚合数据。
         """
         if not cls.pool:
             return None
         async with cls.pool.acquire() as conn:
             return await conn.fetchval("SELECT max(hour) FROM hourly_dashboard_stats")
+
+    @classmethod
+    async def earliest_request_log_hour(cls):
+        """返回 request_logs 里最早的小时桶，空表返回 None。
+
+        供定时聚合在聚合表为空时确定补齐起点；受日志保留期约束，范围天然有界。
+        """
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT date_trunc('hour', min(created_at)) FROM request_logs"
+            )
 
     @classmethod
     async def aggregate_hourly_logs(cls, from_hour: str, to_hour: str):
@@ -4155,41 +4440,6 @@ class PostgresClient:
             updated = 0
         if updated:
             logger.info(f"[usage] 已修复历史 request_logs token 口径: {updated} 行")
-
-    @classmethod
-    async def backfill_hourly_dashboard_stats(cls, batch_hours: int = 24):
-        """启动时全量回填仪表盘小时聚合表，按天分批刷新，避免一次性大事务。
-
-        先清空 hourly_dashboard_stats / hourly_log_stats 再重建，确保新增的
-        actual_model 维度（真实路由模型 ID）被填充，旧行（无 actual_model、
-        或按旧口径聚合）不会残留并与新行并存。
-        """
-        if not cls.pool:
-            return
-        async with cls.pool.acquire() as conn:
-            await conn.execute("TRUNCATE hourly_dashboard_stats")
-            await conn.execute("TRUNCATE hourly_log_stats")
-            bounds = await conn.fetchrow(
-                """
-                SELECT date_trunc('hour', min(created_at)) AS min_hour,
-                       date_trunc('hour', max(created_at)) + interval '1 hour' AS max_hour
-                FROM request_logs
-                """
-            )
-        if not bounds or not bounds["min_hour"] or not bounds["max_hour"]:
-            return
-        current = bounds["min_hour"]
-        end = bounds["max_hour"]
-        batch_delta = timedelta(hours=max(1, int(batch_hours)))
-        logger.info(f"[dashboard-stats] 开始回填 hourly_dashboard_stats: {current} -> {end}")
-        while current < end:
-            batch_end = min(current + batch_delta, end)
-            try:
-                await cls.aggregate_hourly_logs(current, batch_end)
-            except Exception as exc:
-                logger.warning(f"[dashboard-stats] 回填 {current} -> {batch_end} 失败: {exc}")
-            current = batch_end
-        logger.info("[dashboard-stats] hourly_dashboard_stats 回填完成")
 
     @classmethod
     async def dashboard_stats(cls, filters: dict) -> dict:
@@ -5132,7 +5382,7 @@ class PostgresClient:
         coupled to the key row and therefore survive editor/key cleanup.
         """
         provider = str(editor.get("provider") or "").strip().lower()
-        if provider not in {"claude", "codex", "opencode"}:
+        if provider not in {"claude", "codex", "opencode", "cursor"}:
             raise ValueError("unsupported editor provider")
         editor_id = str(editor.get("id") or f"ed_{uuid.uuid4().hex[:20]}")
         key_value = f"sk-{secrets.token_urlsafe(32)}"
@@ -5528,7 +5778,7 @@ class PostgresClient:
     async def create_editor_only(cls, editor: dict) -> dict:
         """Create an editor without provisioning a runtime API key."""
         provider = str(editor.get("provider") or "").strip().lower()
-        if provider not in {"claude", "codex", "opencode"}:
+        if provider not in {"claude", "codex", "opencode", "cursor"}:
             raise ValueError("unsupported editor provider")
         editor_id = str(editor.get("id") or f"ed_{uuid.uuid4().hex[:20]}")
         async with cls.pool.acquire() as conn:
@@ -6110,6 +6360,21 @@ class PostgresClient:
             result = await conn.execute(
                 "UPDATE api_keys SET disabled=true WHERE id=$1 AND disabled=false",
                 key_id,
+            )
+        return result == "UPDATE 1"
+
+    @classmethod
+    async def set_api_key_disabled_by_id(cls, key_id: int, disabled: bool) -> bool:
+        """Flip a key's ``disabled`` flag; True only when the row actually changed.
+
+        The task lifecycle parks its child key on finished/error and resumes it
+        on restart (``TaskService._park_task_api_key``). The row-change return
+        lets those paths skip the gateway snapshot refresh when nothing flipped.
+        """
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE api_keys SET disabled=$2 WHERE id=$1 AND disabled IS DISTINCT FROM $2",
+                key_id, disabled,
             )
         return result == "UPDATE 1"
 
@@ -7574,10 +7839,34 @@ class PostgresClient:
 
     @classmethod
     def _real_metadata_normalized(cls, model_id: str, metadata: dict) -> dict:
+        # 渠道标签过滤与方案（schemes）是 real 行的路由配置（顶层列），不属于 metadata
+        # JSONB——从负载里摘出来单存；未提供时由调用方决定是否从既有行回填（见
+        # upsert/bulk 的保留逻辑）。方案身份是 id；active_scheme 按 id 命中，落空回落首套。
+        source = metadata or {}
+        schemes = cls._normalize_schemes(source.get("schemes", []))
+        active_scheme = str(source.get("active_scheme") or "").strip()
+        if schemes:
+            active = next((s for s in schemes if s["id"] == active_scheme), None) or schemes[0]
+            active_scheme = active["id"]
+        else:
+            active_scheme = ""
         payload = {
-            str(k): v for k, v in (metadata or {}).items()
-            if str(k) not in {"model_id", "system_id", "id"}
+            str(k): v for k, v in source.items()
+            if str(k) not in {"model_id", "system_id", "id", "provider_whitelist", "provider_blacklist", "schemes", "active_scheme"}
         }
+        # 顶层过滤 = 激活方案投影；负载显式携带顶层对时，写回激活方案（旧单对入口与
+        # 方案编辑共用一列，语义是「改当前方案」而非「覆盖投影」）。无方案时用负载对。
+        active_index = next((i for i, s in enumerate(schemes) if s["id"] == active_scheme), None)
+        if active_index is not None:
+            patched = dict(schemes[active_index])
+            if "provider_whitelist" in source:
+                patched["provider_whitelist"] = cls._clean_string_list(source.get("provider_whitelist", []))
+            if "provider_blacklist" in source:
+                patched["provider_blacklist"] = cls._clean_string_list(source.get("provider_blacklist", []))
+            schemes[active_index] = patched
+            active = patched
+        else:
+            active = None
         return {
             "name": model_id,
             "kind": "real",
@@ -7585,33 +7874,43 @@ class PostgresClient:
             "remark": "",
             "models": [],
             "aliases": [],
-            "provider_whitelist": [],
-            "provider_blacklist": [],
+            "provider_whitelist": active["provider_whitelist"] if active else cls._clean_string_list(source.get("provider_whitelist", [])),
+            "provider_blacklist": active["provider_blacklist"] if active else cls._clean_string_list(source.get("provider_blacklist", [])),
             "selection_strategy": DEFAULT_SELECTION_STRATEGY,
             "backup_model_group": "",
             "response_model": "",
             "metadata_model": "",
             "metadata": payload,
-            "schemes": [],
-            "active_scheme": "",
+            "schemes": schemes,
+            "active_scheme": active_scheme,
         }
 
     @classmethod
     async def upsert_real_model_metadata(cls, model_id: str, metadata: dict) -> dict:
-        """Upsert a kind='real' metadata row. Refuses to clobber a custom group."""
+        """Upsert a kind='real' metadata row. Refuses to clobber a custom group.
+
+        请求负载未携带 provider_whitelist/provider_blacklist 时保留既有行的渠道过滤
+        ——元数据更新/批量导入不应静默清掉管理员配好的按模型选路。
+        """
         model_id = (model_id or "").strip()
         if not model_id:
             raise ValueError("model_id 必填")
-        normalized = cls._real_metadata_normalized(model_id, metadata)
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
-                existing_kind = await conn.fetchval(
-                    "SELECT kind FROM model_groups WHERE name=$1", model_id
+                existing = await conn.fetchrow(
+                    "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme FROM model_groups WHERE name=$1",
+                    model_id,
                 )
-                if existing_kind is not None and existing_kind != "real":
+                if existing is not None and existing["kind"] != "real":
                     raise ValueError(
                         f"模型 {model_id!r} 已是自定义模型组，不能直接覆盖其元数据"
                     )
+                effective = dict(metadata or {})
+                if existing is not None:
+                    for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme"):
+                        if fld not in effective:
+                            effective[fld] = cls._loads_json(existing[fld], []) if fld == "schemes" else existing[fld]
+                normalized = cls._real_metadata_normalized(model_id, effective)
                 row = await cls._upsert_model_group_on_connection(conn, normalized)
         return cls._model_group_row(row)
 
@@ -7632,8 +7931,67 @@ class PostgresClient:
         return result.endswith("1")
 
     @classmethod
+    async def update_real_model_provider_filter(
+        cls, model_id: str, whitelist: list, blacklist: list,
+        schemes: list | None = None, active_scheme: str | None = None,
+    ) -> dict | None:
+        """真实模型选路窄写：只更新路由相关列（渠道过滤两列，可选 schemes/active_scheme），
+        元数据及其余列原样保留。
+
+        仅命中 kind='real' 行；custom 组返回 None（调用方 404/400），避免该入口改写路由组。
+        schemes 给出时走方案模式：normalize 后按 active_scheme（落空回落首套）投影顶层两列，
+        负载的顶层对忽略——顶层永远是激活方案的投影。
+        """
+        if not cls.pool:
+            return None
+        if schemes is not None:
+            normalized_schemes = cls._normalize_schemes(schemes)
+            raw_active = str(active_scheme or "").strip()
+            active = next((s for s in normalized_schemes if s["id"] == raw_active), None) or (
+                normalized_schemes[0] if normalized_schemes else None
+            )
+            whitelist = active["provider_whitelist"] if active else []
+            blacklist = active["provider_blacklist"] if active else []
+            active_scheme = active["id"] if active else ""
+        else:
+            normalized_schemes = None
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                if normalized_schemes is None:
+                    row = await conn.fetchrow(
+                        """
+                        UPDATE model_groups
+                        SET provider_whitelist=$2::jsonb, provider_blacklist=$3::jsonb, updated_at=now()
+                        WHERE name=$1 AND kind='real'
+                        RETURNING name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at
+                        """,
+                        model_id,
+                        cls._dumps(cls._clean_string_list(whitelist or [])),
+                        cls._dumps(cls._clean_string_list(blacklist or [])),
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        """
+                        UPDATE model_groups
+                        SET provider_whitelist=$2::jsonb, provider_blacklist=$3::jsonb,
+                            schemes=$4::jsonb, active_scheme=$5, updated_at=now()
+                        WHERE name=$1 AND kind='real'
+                        RETURNING name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata, schemes, active_scheme, created_at
+                        """,
+                        model_id,
+                        cls._dumps(cls._clean_string_list(whitelist or [])),
+                        cls._dumps(cls._clean_string_list(blacklist or [])),
+                        cls._dumps(normalized_schemes),
+                        str(active_scheme or ""),
+                    )
+        return cls._model_group_row(row)
+
+    @classmethod
     async def bulk_upsert_real_model_metadata(cls, items: list[dict]) -> int:
-        """批量 upsert real 元数据行。同名 custom 组的条目跳过（不覆盖）。"""
+        """批量 upsert real 元数据行。同名 custom 组的条目跳过（不覆盖）。
+
+        条目未携带渠道过滤字段时保留既有行的值，与单条 upsert 同口径。
+        """
         if not cls.pool or not items:
             return 0
         written = 0
@@ -7643,12 +8001,18 @@ class PostgresClient:
                     model_id = (item.get("model_id") or item.get("id") or "").strip()
                     if not model_id:
                         continue
-                    existing_kind = await conn.fetchval(
-                        "SELECT kind FROM model_groups WHERE name=$1", model_id
+                    existing = await conn.fetchrow(
+                        "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme FROM model_groups WHERE name=$1",
+                        model_id,
                     )
-                    if existing_kind is not None and existing_kind != "real":
+                    if existing is not None and existing["kind"] != "real":
                         continue
-                    normalized = cls._real_metadata_normalized(model_id, item)
+                    effective = dict(item)
+                    if existing is not None:
+                        for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme"):
+                            if fld not in effective:
+                                effective[fld] = cls._loads_json(existing[fld], []) if fld == "schemes" else existing[fld]
+                    normalized = cls._real_metadata_normalized(model_id, effective)
                     await cls._upsert_model_group_on_connection(conn, normalized)
                     written += 1
         return written
@@ -7934,9 +8298,14 @@ class PostgresClient:
         """按「日志保留天数」直接清理主表 request_logs，并清理旧 hourly_log_stats。
 
         - 按天数删：created_at 超过 keep_days 的主表整行（body 随行 DELETE，TOAST 可回收）。
-        - 可选按条数删：若 Config.get_log_retention_max_entries()>0，再删超额的最老行（id ASC 为最老）。
+        - 可选按条数删：若 Config.get_log_retention_max_entries()>0，再删超额的最老行（id DESC OFFSET 取最老）。
         分批删除避免长事务。keep_days 默认取 Config.get_log_retention_days()（data_retention.log_days，默认 30）。
         返回本次删除的主表总行数。
+
+        聚合水位护栏：request_logs 是 hourly_dashboard_stats 的唯一素材，而聚合表是
+        仪表盘历史的唯一长期存储。删除必须以水位（聚合表 max(hour)+1h）为硬下界——
+        水位之后的原始行即使超出天数/条数也保留，等聚合追上后在下一轮清理再删；
+        聚合表为空（聚合尚未跑过/被清空）则整体跳过，否则删光素材后聚合表永远空转。
         """
         from config import Config as _Config
         if not cls.pool:
@@ -7946,7 +8315,14 @@ class PostgresClient:
         max_entries = _Config.get_log_retention_max_entries()
         deleted = 0
         async with cls.pool.acquire() as conn:
-            # 1) 按天数删：分批删除 created_at 超过 keep_days 的主表整行
+            watermark = await conn.fetchval(
+                "SELECT max(hour) + interval '1 hour' FROM hourly_dashboard_stats"
+            )
+        if watermark is None:
+            logger.info("跳过日志清理：hourly_dashboard_stats 为空，尚无可聚合数据，删除会导致统计永久缺口")
+            return 0
+        async with cls.pool.acquire() as conn:
+            # 1) 按天数删：分批删除 created_at 超过 keep_days 的主表整行（水位为硬下界）
             if keep_days and keep_days > 0:
                 while True:
                     result = await conn.execute(
@@ -7955,11 +8331,13 @@ class PostgresClient:
                         WHERE id IN (
                             SELECT id FROM request_logs
                             WHERE created_at < now() - make_interval(days => $1)
+                              AND created_at < $3::timestamptz
                             LIMIT $2
                         )
                         """,
                         keep_days,
                         batch_size,
+                        watermark,
                     )
                     try:
                         batch = int(str(result).split()[-1])
@@ -7968,19 +8346,23 @@ class PostgresClient:
                     deleted += batch
                     if batch == 0:
                         break
-            # 2) 可选按条数删：超出 max_entries 的最老行（id DESC OFFSET 之后即最老）
+            # 2) 可选按条数删：超出 max_entries 的最老行（id DESC OFFSET 取最老；水位为硬下界）。
+            #    水位条件放在 OFFSET 子查询外：豁免窗始终是“全局最新 max_entries 条”，
+            #    未聚合的行即使超出豁免窗也被水位扣留，此时总行数可能暂时多于 max_entries。
             if max_entries and max_entries > 0:
                 while True:
                     result = await conn.execute(
                         """
                         DELETE FROM request_logs
-                        WHERE id IN (
+                        WHERE created_at < $2::timestamptz
+                          AND id IN (
                             SELECT id FROM request_logs
                             ORDER BY id DESC OFFSET $1
-                            LIMIT $2
+                            LIMIT $3
                         )
                         """,
                         max_entries,
+                        watermark,
                         batch_size,
                     )
                     try:

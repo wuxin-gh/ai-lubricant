@@ -21,11 +21,51 @@ import json
 from typing import Any
 
 _TIME_KEYS = ("first_synced_at", "last_synced_at", "published_at", "upstream_updated_at")
-_JSON_KEYS = ("topics", "use_cases", "labels", "launch_spec", "admin_overrides")
+_JSON_KEYS = ("topics", "use_cases", "labels", "launch_spec", "admin_overrides",
+              "target_modules", "install_spec", "external_data", "categories", "tags")
 
 # 我们市场只有这四种安装形态。外部榜单的 board 是「主题」，与之不等价：
 # 一个 skills 榜的仓库可能是插件包，一个 mcp 榜的仓库可能只是 awesome 目录。
 TARGET_MODULES = frozenset({"mcp", "skill", "prompt", "plugin"})
+
+# board（上游主题榜）→ 我们的安装形态。同步预归类与发布兜底共用这一份，避免两处漂移。
+# frameworks / research 不在表里：开发库与研究程序在四类里没有对应安装形态。
+BOARD_TO_MODULE = {
+    "mcp": "mcp",
+    "skills": "skill",
+    "prompts": "prompt",
+}
+
+# 上游 category（Agent-Leaderboard 的正则分类）里出现这些词就直接采信。比 board 更细
+# （board 是整张榜的主题，category 是这一条的），所以优先级更高。
+_CATEGORY_HINTS = (
+    ("mcp", "mcp"),
+    ("skill", "skill"),
+    ("prompt", "prompt"),
+    ("plugin", "plugin"),
+    ("extension", "plugin"),
+)
+
+
+def derive_target_modules(board: str, upstream_category: str = "") -> list[str]:
+    """从上游事实推出安装形态（**多选**）。推不出来回空列表。
+
+    一条榜单项可以同时是 MCP + Skill + 插件：上游 category 的字符串里命中几个
+    关键词就采信几个（去重保序），都没命中再回落 board 主题榜的默认映射。
+    同步预填默认分类、发布兜底都走这一份，两处各写必然漂移。
+    """
+    category = str(upstream_category or "").strip().lower()
+    hits = [module for keyword, module in _CATEGORY_HINTS if keyword in category]
+    if hits:
+        return list(dict.fromkeys(hits))
+    primary = BOARD_TO_MODULE.get(str(board or "").strip().lower(), "")
+    return [primary] if primary else []
+
+
+def derive_target_module(board: str, upstream_category: str = "") -> str:
+    """单值兼容包装：取多选推导的第一个（空列表回空串）。"""
+    modules = derive_target_modules(board, upstream_category)
+    return modules[0] if modules else ""
 
 # 运营标签。前端据此筛选与提示，不参与安装逻辑。
 LABEL_DIRECTORY_LIST = "directory_list"        # awesome 目录：本身不是可装物
@@ -35,7 +75,11 @@ LABEL_NEEDS_LAUNCH_SPEC = "needs_launch_spec"  # MCP 启动方式待补
 # 管理员可覆盖的上游展示字段。**不含 repo_full_name / repo_url**：这两个是条目的身份
 # （唯一键的一半 + 用户点开要去的真实地址），改了就等于换了个仓库，也会让下次同步
 # 认不出这一行而插入重复条目。
-OVERRIDABLE_TEXT_FIELDS = ("description", "language", "upstream_category")
+#
+# display_name / publisher 没有对应的原列——榜单行只有仓库事实（repo_full_name 等），
+# 这两个是管理员在「资源编辑」里起的资源身份。空覆盖=删键，读取侧就回落
+# repo 短名 / 仓库 owner 的默认推导，不另设列。
+OVERRIDABLE_TEXT_FIELDS = ("description", "language", "upstream_category", "display_name", "publisher")
 OVERRIDABLE_LIST_FIELDS = ("topics", "use_cases")
 OVERRIDABLE_FIELDS = frozenset(OVERRIDABLE_TEXT_FIELDS + OVERRIDABLE_LIST_FIELDS)
 
@@ -67,37 +111,53 @@ def row_to_dict(row) -> dict:
             try:
                 data[key] = json.loads(value)
             except (TypeError, ValueError):
-                data[key] = {} if key in ("launch_spec", "admin_overrides") else []
+                data[key] = {} if key in ("launch_spec", "admin_overrides", "install_spec", "external_data") else []
     return apply_overrides(data)
 
 
 async def upsert_item(item: dict) -> dict | None:
-    """同步一条候选。已存在则只刷新上游元数据，**绝不触碰 status 与人工字段**。
+    """同步/手动添加一条候选。**external_data 是唯一上游真相**：
 
-    这样已发布的条目在下次同步时不会被打回 draft，管理员补过的 ``target_module`` /
-    ``labels`` / ``launch_spec`` 也不会被上游数据覆盖。
+    - INSERT（新条目）：external_data 落库 + 据 external_data 派生的资源字段
+      （名称/显示名/摘要/发布者/版本/子分类/标签/分类/排序/安装参数）一并写入，
+      status=draft——同步即完整草稿。
+    - ON CONFLICT（已存在）：**只更新 external_data**，资源字段一律不动——
+      管理员改没改过都不碰。上游变化对已入池资源的影响只能通过编辑弹框里
+      各字段旁的「同步」按钮逐项主动拉取。
+
+    旧上游列（description/stars/topics/use_cases 等）仍随 INSERT 写入、随
+    CONFLICT 刷新，保持列表/搜索可用——它们只是 external_data 的投影缓存。
     """
     from db import PostgresClient
 
     if not PostgresClient.pool:
         return None
+    raw_rank = item.get("upstream_rank")
+    rank = int(raw_rank) if raw_rank is not None else None
+    modules = item.get("target_modules")
+    if not isinstance(modules, list):
+        modules = [item.get("target_module") or ""] if item.get("target_module") else []
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO marketplace_leaderboard_items (
                 source, board, repo_full_name, repo_url, description, stars, forks,
-                language, topics, upstream_category, use_cases, target_module,
-                installable, labels, upstream_updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,$12,$13,$14::jsonb,$15)
+                language, topics, upstream_category, use_cases,
+                name, display_name, publisher, version, categories, tags,
+                target_module, target_modules, install_spec, external_data,
+                installable, labels, upstream_rank, display_rank, sort_order,
+                upstream_updated_at
+            ) VALUES (
+                $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,
+                $12,$13,$14,$15,$16::jsonb,$17::jsonb,
+                $18,$19::jsonb,$20::jsonb,$21::jsonb,
+                $22,$23::jsonb,$24,$25,$26,$27
+            )
             ON CONFLICT (source, board, repo_full_name) DO UPDATE SET
+                external_data = EXCLUDED.external_data,
                 repo_url = EXCLUDED.repo_url,
-                description = EXCLUDED.description,
                 stars = EXCLUDED.stars,
                 forks = EXCLUDED.forks,
-                language = EXCLUDED.language,
-                topics = EXCLUDED.topics,
-                upstream_category = EXCLUDED.upstream_category,
-                use_cases = EXCLUDED.use_cases,
                 upstream_updated_at = EXCLUDED.upstream_updated_at,
                 last_synced_at = now()
             RETURNING *
@@ -113,9 +173,21 @@ async def upsert_item(item: dict) -> dict | None:
             json.dumps(item.get("topics") or []),
             item.get("upstream_category") or "",
             json.dumps(item.get("use_cases") or []),
-            item.get("target_module") or "",
+            item.get("name") or "",
+            item.get("display_name") or "",
+            item.get("publisher") or "",
+            item.get("version") or "",
+            json.dumps(item.get("categories") or []),
+            json.dumps(item.get("tags") or []),
+            modules[0] if modules else "",
+            json.dumps(modules),
+            json.dumps(item.get("install_spec") or {}),
+            json.dumps(item.get("external_data") or {}),
             bool(item.get("installable", True)),
             json.dumps(item.get("labels") or []),
+            rank,
+            rank,
+            item.get("sort_order") if item.get("sort_order") is not None else rank,
             item.get("upstream_updated_at"),
         )
     return row_to_dict(row) if row else None
@@ -127,6 +199,7 @@ async def list_items(
     status: str | None = None,
     target_module: str | None = None,
     installable: bool | None = None,
+    launch_status: str | None = None,
     query: str = "",
     limit: int = 200,
     offset: int = 0,
@@ -144,11 +217,18 @@ async def list_items(
         args.append(status)
         where.append(f"status = ${len(args)}")
     if target_module:
-        args.append(target_module)
-        where.append(f"target_module = ${len(args)}")
+        # 分类是多选数组：命中即算（一条既是 mcp 又是 skill 的项在两个模块 tab 都该出现）
+        args.append(json.dumps([str(target_module)]))
+        where.append(f"target_modules @> ${len(args)}::jsonb")
     if installable is not None:
         args.append(installable)
         where.append(f"installable = ${len(args)}")
+    if launch_status == "unfilled":
+        # 「待补」= 没补过或上次失败（可重试）；pending 是 agent 正在跑
+        where.append("launch_spec_status IN ('', 'failed')")
+    elif launch_status in ("pending", "filled", "failed"):
+        args.append(launch_status)
+        where.append(f"launch_spec_status = ${len(args)}")
     if query.strip():
         args.append(f"%{query.strip().lower()}%")
         where.append(f"(lower(repo_full_name) LIKE ${len(args)} OR lower(description) LIKE ${len(args)})")
@@ -156,7 +236,9 @@ async def list_items(
     sql = (
         "SELECT * FROM marketplace_leaderboard_items"
         + (f" WHERE {' AND '.join(where)}" if where else "")
-        + f" ORDER BY stars DESC, id ASC LIMIT ${len(args) - 1} OFFSET ${len(args)}"
+        # 排序（sort_order，资源中心索引）优先于热度；没排序的排最后再看 stars。
+        + " ORDER BY sort_order ASC NULLS LAST, stars DESC, id ASC"
+        + f" LIMIT ${len(args) - 1} OFFSET ${len(args)}"
     )
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(sql, *args)
@@ -185,11 +267,14 @@ async def count_items(*, board: str | None = None, status: str | None = None) ->
 
 # 用户侧只允许看到 published。这里不暴露 status/installable 的原值，只投影成
 # 用户卡字段，并在「仅浏览」条目上去掉安装入口——避免把候选池的草稿状态或内部
-# 归类标签泄漏给前端。
+# 归类标签泄漏给前端。admin_overrides 只为让 apply_overrides 盖出管理员改过的
+# description / display_name 等，盖完在函数末尾删掉该键。
 _CONSUMER_FIELDS = (
-    "id, board, repo_full_name, repo_url, description, stars, forks, language, "
-    "topics, use_cases, target_module, installable, labels, launch_spec, "
-    "upstream_updated_at, published_at"
+    "id, source, board, repo_full_name, repo_url, description, stars, forks, language, "
+    "name, display_name, publisher, version, categories, tags, "
+    "target_module, target_modules, installable, "
+    "launch_spec, install_spec, "
+    "sort_order, upstream_updated_at, published_at"
 )
 
 
@@ -211,8 +296,9 @@ async def list_published_for_consumer(
     where: list[str] = ["status = 'published'"]
     args: list[Any] = []
     if target_module:
-        args.append(target_module)
-        where.append(f"target_module = ${len(args)}")
+        # 与管理端同口径：多选数组命中即算
+        args.append(json.dumps([str(target_module)]))
+        where.append(f"target_modules @> ${len(args)}::jsonb")
     if board:
         args.append(board)
         where.append(f"board = ${len(args)}")
@@ -228,7 +314,8 @@ async def list_published_for_consumer(
     sql = (
         f"SELECT {_CONSUMER_FIELDS} FROM marketplace_leaderboard_items"
         f" WHERE {' AND '.join(where)}"
-        f" ORDER BY stars DESC, id ASC LIMIT ${len(args) - 1} OFFSET ${len(args)}"
+        # 与管理端 list_items 同一口径：sort_order（资源中心索引）优先于热度。
+        f" ORDER BY sort_order ASC NULLS LAST, stars DESC, id ASC LIMIT ${len(args) - 1} OFFSET ${len(args)}"
     )
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(sql, *args)
@@ -245,18 +332,46 @@ async def get_item(item_id: int) -> dict | None:
     return row_to_dict(row) if row else None
 
 
+async def find_by_repo(repo_full_name: str) -> dict | None:
+    """按 owner/repo 查任意来源的既有条目（手动添加防跨来源重复）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM marketplace_leaderboard_items WHERE lower(repo_full_name)=lower($1) "
+            "ORDER BY id ASC LIMIT 1",
+            repo_full_name,
+        )
+    return row_to_dict(row) if row else None
+
+
+async def create_manual_item(item: dict) -> tuple[dict | None, bool]:
+    """手动添加一条 GitHub 草稿。返回 (row, created)。
+
+    跨来源去重：同仓库已在任意榜单里就返回既有行，让前端直接打开编辑，而不是
+    再插一条 source=manual 的重复卡片。新行仍走 upsert_item，字段形态与同步条目一致。
+    """
+    repo = str(item.get("repo_full_name") or "").strip()
+    existing = await find_by_repo(repo)
+    if existing is not None:
+        return existing, False
+    row = await upsert_item(item)
+    return row, True
+
+
 async def update_curation(item_id: int, patch: dict) -> dict | None:
-    """管理员收口：归类 / 可安装性 / 标签 / 启动方式 / 上游展示字段覆盖。
+    """管理员收口：资源字段编辑（与市场资源同一套）+ 安装配置 + 状态。
 
-    不含 status——发布是独立动作。
+    字段直接写列：同步遇到已存在条目时只更新 external_data，不碰资源字段，
+    所以不再需要 admin_overrides 间接层（列即最终值）。
 
-    ``launch_spec`` 与 target_module/labels 同属人工字段（同步永不覆盖）。手改启动方式
-    时一并把 ``launch_spec_status`` 置 ``filled``——表示这份启动方式经人工核对，与
-    agent 补全（``set_launch_spec`` 写 pending/filled/failed）走同一列但语义是「人工确认」。
+    ``status`` 支持 draft/published/hidden：选 published 时执行与批量发布相同
+    的分类校验/兜底（installable 且无分类 → 按 external_data 的 board/上游分类
+    推导；仍推不出 → 报错）。hidden = 下架但保留（消费侧只读 published）。
 
-    ``OVERRIDABLE_FIELDS``（description/language/upstream_category/topics/use_cases）
-    写进 ``admin_overrides`` 而不是直接改原列：同步的 ON CONFLICT 会刷新原列，直接改
-    原列会被下次同步静默冲掉。传空字符串/空数组 = 清除该字段的覆盖，回落上游原值。
+    ``sort_order`` 是资源中心排序索引：数字 = 固定位置；null/空 = 清掉（排最后按热度）。
     """
     from db import PostgresClient
 
@@ -264,19 +379,46 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         return None
     sets: list[str] = []
     args: list[Any] = []
-    if "target_module" in patch:
-        module = str(patch.get("target_module") or "").strip()
-        if module and module not in TARGET_MODULES:
-            raise ValueError(f"unsupported target_module: {module}")
-        args.append(module)
+    if "target_modules" in patch or "target_module" in patch:
+        # 分类是多选。target_module（单值）作为旧客户端兼容入口：收到就折成一项数组。
+        if "target_modules" in patch:
+            raw = patch.get("target_modules")
+            if not isinstance(raw, list):
+                raise ValueError("target_modules must be an array")
+            modules = [str(m).strip() for m in raw if str(m).strip()]
+        else:
+            single = str(patch.get("target_module") or "").strip()
+            modules = [single] if single else []
+        invalid = [m for m in modules if m not in TARGET_MODULES]
+        if invalid:
+            raise ValueError(f"unsupported target_module: {', '.join(invalid)}")
+        modules = list(dict.fromkeys(modules))
+        args.append(json.dumps(modules))
+        sets.append(f"target_modules = ${len(args)}::jsonb")
+        # 主分类（数组第一个）同步进旧列，老查询（launch agent 等）不用改口径
+        args.append(modules[0] if modules else "")
         sets.append(f"target_module = ${len(args)}")
+    if "categories" in patch:
+        cats = patch.get("categories")
+        if not isinstance(cats, list):
+            raise ValueError("categories must be an array")
+        cats = list(dict.fromkeys(str(c).strip() for c in cats if str(c).strip()))
+        args.append(json.dumps(cats))
+        sets.append(f"categories = ${len(args)}::jsonb")
+    if "tags" in patch:
+        tag_list = patch.get("tags")
+        if not isinstance(tag_list, list):
+            raise ValueError("tags must be an array")
+        tag_list = list(dict.fromkeys(str(t).strip() for t in tag_list if str(t).strip()))
+        args.append(json.dumps(tag_list))
+        sets.append(f"tags = ${len(args)}::jsonb")
+    for text_field in ("name", "display_name", "publisher", "description", "version"):
+        if text_field in patch:
+            args.append(str(patch.get(text_field) or "").strip())
+            sets.append(f"{text_field} = ${len(args)}")
     if "installable" in patch:
         args.append(bool(patch.get("installable")))
         sets.append(f"installable = ${len(args)}")
-    if "labels" in patch:
-        labels = patch.get("labels")
-        args.append(json.dumps(labels if isinstance(labels, list) else []))
-        sets.append(f"labels = ${len(args)}::jsonb")
     if "launch_spec" in patch:
         spec = patch.get("launch_spec")
         if spec is not None and not isinstance(spec, dict):
@@ -291,17 +433,39 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         sets.append(f"launch_spec_status = ${len(args)}")
         args.append("")
         sets.append(f"launch_spec_error = ${len(args)}")
-
-    overrides = _collect_overrides(patch)
-    if overrides is not None:
-        # 与已有覆盖合并（前端只传改动的字段，不该把没提到的覆盖清掉）；
-        # 空值在 _collect_overrides 里已标成 None，这里用 jsonb 的 `-` 删键。
-        args.append(json.dumps({k: v for k, v in overrides.items() if v is not None}))
-        sets.append(f"admin_overrides = admin_overrides || ${len(args)}::jsonb")
-        cleared = [k for k, v in overrides.items() if v is None]
-        if cleared:
-            args.append(cleared)
-            sets.append(f"admin_overrides = admin_overrides - ${len(args)}::text[]")
+    if "install_spec" in patch:
+        # skill/plugin/prompt 的安装配置（与 launch_spec 同级的人工草稿字段）。
+        # 整体替换：前端只送勾选分类对应的部分，取消勾选即清掉该分类的配置。
+        spec = patch.get("install_spec")
+        if spec is not None and not isinstance(spec, dict):
+            raise ValueError("install_spec must be an object")
+        args.append(json.dumps(spec or {}))
+        sets.append(f"install_spec = ${len(args)}::jsonb")
+    if "sort_order" in patch:
+        raw = patch.get("sort_order")
+        if raw is None or str(raw).strip() == "":
+            # 清空 = 撤销手动排序，排最后按热度。
+            args.append(None)
+            sets.append(f"sort_order = ${len(args)}")
+        else:
+            try:
+                sort_value = int(str(raw).strip())
+            except (TypeError, ValueError):
+                raise ValueError("排序需为非负整数") from None
+            if sort_value < 0:
+                raise ValueError("排序需为非负整数")
+            args.append(sort_value)
+            sets.append(f"sort_order = ${len(args)}")
+    if "status" in patch:
+        status = str(patch.get("status") or "").strip().lower()
+        if status not in ("draft", "published", "hidden"):
+            raise ValueError(f"unsupported status: {status}")
+        args.append(status)
+        sets.append(f"status = ${len(args)}")
+        if status == "published":
+            sets.append("published_at = now()")
+        else:
+            sets.append("published_at = NULL")
 
     if not sets:
         return await get_item(item_id)
@@ -311,30 +475,39 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
             f"UPDATE marketplace_leaderboard_items SET {', '.join(sets)} WHERE id=${len(args)} RETURNING *",
             *args,
         )
+    if row is not None and str(row["status"]) == "published":
+        row = await _ensure_publishable_modules(conn, row)
     return row_to_dict(row) if row else None
 
 
-def _collect_overrides(patch: dict) -> dict[str, Any] | None:
-    """从 patch 里挑出可覆盖字段。返回 None 表示 patch 完全没提到它们。
-
-    值为 ``None`` 的键代表「清除覆盖，回落上游原值」——空字符串与空数组都算清除，
-    否则管理员想撤销覆盖时会被卡在「必须填点什么」。
-    """
-    collected: dict[str, Any] = {}
-    for key in OVERRIDABLE_TEXT_FIELDS:
-        if key not in patch:
-            continue
-        text = str(patch.get(key) or "").strip()
-        collected[key] = text or None
-    for key in OVERRIDABLE_LIST_FIELDS:
-        if key not in patch:
-            continue
-        raw = patch.get(key)
-        if raw is not None and not isinstance(raw, list):
-            raise ValueError(f"{key} must be an array")
-        items = [str(v).strip() for v in (raw or []) if str(v).strip()]
-        collected[key] = items or None
-    return collected or None
+async def _ensure_publishable_modules(conn, row) -> Any:
+    """发布兜底：installable 且分类为空 → 按 external_data 的 board/上游分类推导一次；
+    仍推不出则报错（用户侧不知道往哪个模块装）。推出的分类随发布落库。"""
+    modules = row["target_modules"] if "target_modules" in row.keys() else None
+    module_list = list(modules or [])
+    if not module_list and row["target_module"]:
+        module_list = [row["target_module"]]
+    if not row["installable"] or module_list:
+        return row
+    external = row["external_data"] if "external_data" in row.keys() else None
+    if isinstance(external, str):
+        try:
+            external = json.loads(external)
+        except (TypeError, ValueError):
+            external = {}
+    board = str((external or {}).get("board") or row["board"] or "")
+    upstream_category = str((external or {}).get("upstream_category") or "")
+    module_list = derive_target_modules(board, upstream_category)
+    if not module_list:
+        raise ValueError("上游未给出安装形态，请先在分类里勾选，或改为仅浏览")
+    await conn.execute(
+        "UPDATE marketplace_leaderboard_items SET target_module=$2, target_modules=$3::jsonb WHERE id=$1",
+        row["id"], module_list[0], json.dumps(module_list),
+    )
+    row = dict(row)
+    row["target_module"] = module_list[0]
+    row["target_modules"] = module_list
+    return row
 
 
 async def set_launch_spec(
@@ -369,10 +542,13 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
 
     ``installable=false`` 的条目（开发框架、研究程序、awesome 目录）照样可以发布，
     用户侧渲染成仅浏览卡片（跳 GitHub，没有安装入口）——它们有发现价值，只是四类
-    里没有对应的安装形态。所以这里只要求：可安装的条目必须先归类，仅浏览的不需要。
+    里没有对应的安装形态。所以这里只要求：可安装的条目必须有安装形态，仅浏览的不需要。
+
+    归类为空不直接判失败：先从 board/上游 category 推一次并落库。上游榜单已经隐含了
+    形态，让管理员再手填一遍是重复劳动；只有上游确实没给线索才要求在资源编辑弹窗选分类。
 
     返回 ``{published, skipped, failed}``：skipped 是已发布的（幂等），failed 带
-    原因（未归类 / 不存在）。批量里的失败不影响其余条目。
+    原因（推不出形态 / 不存在）。批量里的失败不影响其余条目。
     """
     from db import PostgresClient
 
@@ -384,7 +560,8 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
     async with PostgresClient.pool.acquire() as conn:
         for item_id in item_ids:
             row = await conn.fetchrow(
-                "SELECT id, status, installable, target_module FROM marketplace_leaderboard_items WHERE id=$1",
+                "SELECT id, status, installable, target_module, target_modules, board, upstream_category, external_data"
+                " FROM marketplace_leaderboard_items WHERE id=$1",
                 item_id,
             )
             if row is None:
@@ -393,18 +570,40 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
             if row["status"] == "published":
                 skipped.append(item_id)
                 continue
-            if row["installable"] and not row["target_module"]:
-                # 声明可装却没归类，用户侧不知道该往哪个模块装——先收口再发布。
-                # 仅浏览条目不需要归类：它本来就没有安装入口。
-                failed.append({"id": item_id, "error": "请先归类（mcp/skill/prompt/plugin）"})
-                continue
+            # fetchrow 桩可能是普通 dict（缺新列），用 .get 兜底取多选数组
+            row_modules = row["target_modules"] if "target_modules" in row.keys() else None
+            modules = list(row_modules or [])
+            if not modules and row["target_module"]:
+                modules = [row["target_module"]]
+            if row["installable"] and not modules:
+                # 空分类不拦发布：从 external_data（唯一上游真相）推一次并落库；
+                # 老数据行可能只有列值，兜底用列。
+                external = row["external_data"] if "external_data" in row.keys() else None
+                if isinstance(external, str):
+                    try:
+                        external = json.loads(external)
+                    except (TypeError, ValueError):
+                        external = {}
+                board = str((external or {}).get("board") or row["board"] or "")
+                category = str((external or {}).get("upstream_category")
+                               or row["upstream_category"] or "")
+                modules = derive_target_modules(board, category)
+                if not modules:
+                    # 上游真的没给线索（frameworks/research/awesome 目录）才要人工：
+                    # 声明可装却认不出形态，用户侧不知道往哪个模块装。
+                    failed.append({
+                        "id": item_id,
+                        "error": "上游未给出安装形态，请在资源编辑弹框里勾选分类，或保持仅浏览",
+                    })
+                    continue
             await conn.execute(
                 """
                 UPDATE marketplace_leaderboard_items
-                   SET status = 'published', published_at = now(), published_by = $2
+                   SET status = 'published', published_at = now(), published_by = $2,
+                       target_module = $3, target_modules = $4::jsonb
                  WHERE id = $1
                 """,
-                item_id, operator,
+                item_id, operator, modules[0] if modules else "", json.dumps(modules),
             )
             published.append(item_id)
     return {"published": published, "skipped": skipped, "failed": failed}
@@ -430,7 +629,10 @@ async def unpublish_items(item_ids: list[int]) -> list[int]:
 
 
 async def list_pending_launch_spec(limit: int = 50) -> list[dict]:
-    """待补启动方式的 MCP 草稿：归类为 mcp、可安装、还没补过的。"""
+    """待补启动方式的 MCP 草稿：分类含 mcp、可安装、还没补过（或上次失败）。
+
+    分类是多选数组：一条既是 mcp 又是 skill 的条目同样需要补 MCP 启动方式。
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -439,7 +641,7 @@ async def list_pending_launch_spec(limit: int = 50) -> list[dict]:
         rows = await conn.fetch(
             """
             SELECT * FROM marketplace_leaderboard_items
-             WHERE target_module = 'mcp' AND installable = true
+             WHERE target_modules @> '["mcp"]'::jsonb AND installable = true
                AND launch_spec_status IN ('', 'failed')
              ORDER BY stars DESC
              LIMIT $1

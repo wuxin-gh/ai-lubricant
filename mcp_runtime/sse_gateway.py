@@ -86,14 +86,16 @@ _BUILTIN_SERVICE_PARAM_KEY = {
     "device-control": "device_id",
 }
 
-# 内置工具服务名 → 实例 tool_kind。instance token 只能访问对应类别的内置服务。
-_BUILTIN_SERVICE_TOOL_KIND = {
-    "cdp-bridge": "cdp",
-    "mail": "mail",
-    "issue-workflow": "issue",
-    "device-control": "device",
+# 内置工具服务名 → 该服务可操作的一级资源类型。
+_BUILTIN_SERVICE_RESOURCE_TYPE = {
+    "cdp-bridge": {"cdp_client"},
+    "mail": {"mail_account"},
+    "issue-workflow": set(),
+    "device-control": {"device"},
 }
 
+
+# （旧名称不再暴露；保留 issue-workflow 的空集合仅为文档兼容。）
 
 def _principal_has_service_param(params: list[dict], service_name: str) -> bool:
     """principal 是否带该服务所需的操作 param（cdp-bridge→cdp_client_id 等）。
@@ -112,9 +114,9 @@ async def _check_service_auth(service_name: str, token: str) -> None:
 
     统一走 builtin_tool_store.resolve_token：token → 解析授权目标。
     - 外部 MCP：token 绑 service_id，解析出的服务名必须与本次 service_name 一致。
-    - 内置工具（cdp-bridge/mail）：token 绑 instance_id，实例 tool_kind 必须与本次
-      服务对应的类别一致（cdp-bridge→cdp、mail→mail）。会话/浏览器归属再由各自
-      连接层按 client_id 隔离（CDP 经 driver.authenticate_client 二次定位实例）。
+    - 内置工具（cdp-bridge/mail/device-control）：token 绑 resource_id，资源类型必须
+      与本次服务对应（cdp_client/mail_account/device）。会话/设备归属再由各自
+      连接层按 resource id / device_id 隔离。
     """
     plugin = registry.get(service_name)
     if not plugin:
@@ -153,9 +155,9 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     elif kind == "service":
         if resolved["target"].get("name") == service_name:
             return
-    elif kind == "instance":
-        want_kind = _BUILTIN_SERVICE_TOOL_KIND.get(service_name)
-        if want_kind and resolved["target"].get("tool_kind") == want_kind:
+    elif kind == "resource":
+        want_type = _BUILTIN_SERVICE_RESOURCE_TYPE.get(service_name)
+        if want_type and resolved["target"].get("resource_type") in want_type:
             return
     elif kind == "identity":
         # Agent identity token is not itself a resource grant. Resolve the Agent's
@@ -389,6 +391,26 @@ def _is_chat_frame(raw: str) -> bool:
         return str(json.loads(raw).get("type") or "").startswith("chat_")
     except (TypeError, ValueError, json.JSONDecodeError):
         return False
+
+
+def _is_ping_frame(raw: str) -> bool:
+    """扩展 keepalive 探活帧（background 每 ~24s 发一次）。必须回 pong：
+    半开连接上 ws.send 永远本地成功，扩展只能靠「发了 ping 却收不到任何回帧」判死。"""
+    try:
+        return json.loads(raw).get("type") == "ping"
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+async def _route_ext_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter", driver) -> None:
+    """已认证扩展连接的逐帧分发：探活 / 聊天 / cdp driver 帧。"""
+    if _is_ping_frame(raw):
+        await _send_ws_protocol(websocket, "pong")
+        return
+    if _is_chat_frame(raw):
+        await _handle_chat_frame(raw, websocket, adapter, driver)
+        return
+    await asyncio.to_thread(driver.ingest_message, raw, adapter)
 
 
 async def _send_chat_frame(websocket: WebSocket, payload: dict) -> None:
@@ -1043,10 +1065,7 @@ async def ext_session(websocket: WebSocket, service_name: str):
                 await _send_ws_protocol(websocket, "auth_error", code="revoked", message="client authorization revoked")
                 await websocket.close(code=4403)
                 return
-            if _is_chat_frame(raw):
-                await _handle_chat_frame(raw, websocket, adapter, driver)
-                continue
-            await asyncio.to_thread(driver.ingest_message, raw, adapter)
+            await _route_ext_frame(raw, websocket, adapter, driver)
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -1282,7 +1301,7 @@ async def device_pair(request: Request) -> dict:
     import builtin_tool_store
     from mcp_builtin.device_control import store as dc_store
     try:
-        instance_id, label = await dc_store.redeem_pairing_code(code)
+        payload, label = await dc_store.redeem_pairing_code(code)
     except dc_store.UnknownCodeError:
         # 不区分 unknown/expired/used（spec §11）：App 端 PairingClient 已按此实现。
         raise HTTPException(403, "unknown or expired pairing code")
@@ -1290,7 +1309,19 @@ async def device_pair(request: Request) -> dict:
         raise HTTPException(503, str(exc)) from exc
 
     # 兑换成功才签发凭据；配对码此时已被 Redis GETDEL 消费（单次使用）。
-    detail, device_id, token = await builtin_tool_store.create_device(instance_id, label)
+    # payload 带 owner 前缀（"owner:<uid>"）——资源模型里设备直接归属用户。
+    owner_part, _, instance_part = str(payload).partition("|")
+    if owner_part.startswith("owner:"):
+        owner_user_id = owner_part[len("owner:"):]
+        if instance_part.isdigit() and int(instance_part) != 0:
+            # 兼容旧 payload：数值部分曾是实例 id，改用该实例 owner。
+            legacy = await builtin_tool_store.get_resource(int(instance_part))
+            if legacy is not None:
+                owner_user_id = str(legacy.get("owner_user_id") or owner_user_id)
+        resource, device_id, token = await builtin_tool_store.create_device(owner_user_id, label)
+    else:
+        # 旧 payload 是裸实例 id——迁移前签出的码仍要能兑换。
+        resource, device_id, token = await builtin_tool_store.create_device(instance_part or "0", label)
     # 把新凭据立刻推给活着的 driver，否则刚配对的设备要等下次 admin reload 才能连上。
     driver = _device_driver()
     if driver is not None:

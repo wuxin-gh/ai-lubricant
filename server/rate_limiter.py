@@ -10,7 +10,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Optional
+from typing import Mapping, Optional
 
 from fastapi import HTTPException
 from loguru import logger
@@ -2647,16 +2647,17 @@ class ModelClientPool:
                 logger.error(f"刷新失败: {e}")
 
     @classmethod
-    async def _cleanup_payload_store(cls, keep_days: int) -> str:
-        """按同一保留天数删 ClickHouse 里的请求/响应体，返回给通知用的补充说明。
+    async def _cleanup_payload_store(cls, keep_days: int, max_entries: int = 0) -> str:
+        """按同一保留口径（天数 + 条数）删 ClickHouse 里的请求/响应体。
 
         双写没开就直接跳过。这里用独立的短生命周期客户端而不是复用 payload_writer
         的那个：写入侧客户端带 session 且不允许并发查询，清理是分钟级的 mutation，
         借用会把写入阻塞住。
 
-        删除走分区删除 + 边界月 mutation：整月过期的分区 DROP 立即回收磁盘，只有跨
-        保留边界的当月走 ALTER DELETE mutation（只重写一个 part）。所以磁盘基本是
-        立刻降的，不像全量 mutation 那样要等重写完。
+        与 Postgres 主表清理同口径：超过保留天数或超出条数上限（保留最新）任一命中
+        即删，两个条件取更严格的边界。删除走分区删除 + 边界月 mutation：整月早于边界
+        的分区 DROP 立即回收磁盘，只有跨边界的当月走 ALTER DELETE mutation。所以磁盘
+        基本是立刻降的，不像全量 mutation 那样要等重写完。
         """
         try:
             from clickhouse_config import get_settings
@@ -2678,13 +2679,13 @@ class ModelClientPool:
                 password=ch.password,
             )
             await client.connect()
-            result = await client.delete_payloads_older_than(keep_days)
+            result = await client.delete_payloads_older_than(keep_days, max_entries=max_entries)
             dropped = result.get("dropped_partitions") or []
             mut = bool(result.get("mutation_submitted"))
             inactive_n = int(result.get("inactive_parts") or 0)
             inactive_bytes = int(result.get("inactive_bytes") or 0)
             logger.info(
-                f"ClickHouse payload 清理: keep_days={keep_days}, "
+                f"ClickHouse payload 清理: keep_days={keep_days}, max_entries={max_entries}, "
                 f"dropped={len(dropped)} {dropped}, mutation_submitted={mut}, "
                 f"inactive_parts={inactive_n} ({inactive_bytes} bytes)"
             )
@@ -2732,10 +2733,17 @@ class ModelClientPool:
         max_entries = config.Config.get_log_retention_max_entries()
         logger.info(f"执行日志清理({trigger}): log_retention_days={keep_days}, keep_hours={keep_hours}, max_entries={max_entries}")
         try:
+            # 先聚合（aggregate-then-delete）：尽量让聚合水位追平当前时刻，减少
+            # 清理被水位护栏扣留的行。聚合失败不阻塞清理——cleanup_request_logs
+            # 的水位护栏是硬保证，扣留的行留到下一轮清理再删。
+            try:
+                await cls._aggregate_hourly_stats()
+            except Exception as agg_exc:
+                logger.error(f"清理前小时聚合失败（继续清理，水位护栏兜底）: {agg_exc}")
             archived = await PostgresClient.cleanup_request_logs(keep_hours, keep_days)
-            # 请求体存在 ClickHouse，Postgres 删行不会带走它们。同口径按天数一起删，
-            # 否则日志行没了但 payload 继续占盘，直到 ClickHouse 自己的 TTL 到期。
-            payload_note = await cls._cleanup_payload_store(keep_days)
+            # 请求体存在 ClickHouse，Postgres 删行不会带走它们。同口径（天数 + 条数）
+            # 一起删，否则日志行没了但 payload 继续占盘，成为查不到的孤儿 payload。
+            payload_note = await cls._cleanup_payload_store(keep_days, max_entries)
             limit_note = f" / 最多 {max_entries} 条" if max_entries and max_entries > 0 else ""
             await emit_notification(
                 "log.cleanup_done",
@@ -2786,23 +2794,29 @@ class ModelClientPool:
             except Exception as e:
                 logger.error(f"定时清理失败: {e}")
 
-    # 一轮最多回补的小时数，防止空表/超长停机时单轮事务过大（回填另有独立脚本）。
-    HOURLY_AGGREGATE_MAX_CATCHUP = 48
+    # 单轮聚合分批的小时数：每批一个区间（先删后插），批间失败即停——
+    # 聚合表 max(hour) 不越过未聚合数据，清理的聚合水位才始终可信。
+    HOURLY_AGGREGATE_BATCH_HOURS = 24
 
     @classmethod
     async def _aggregate_hourly_stats(cls):
-        """把所有已完整结束、但还没进预聚合表的小时补齐。
+        """把所有已完整结束、但还没进预聚合表的小时补齐（纯增量，绝不重建）。
 
         仪表盘以 current_hour 为界：current_hour 之后实时查 request_logs，之前只读
         hourly_dashboard_stats。所以凡是 < current_hour 又没聚合的小时，在仪表盘上
         就是缺数的，必须全部补上——只算“上一小时”会漏两种情况：
 
-        1. 启动 backfill 覆盖到启动那一刻，当前小时被写成半截数据，跨整点后该桶落入
-           预聚合段却没人重算，直到下一轮才补正；
+        1. 半截小时：聚合落笔时 status 尚为 requesting 的行，收尾后要重算该桶；
         2. 定时唤醒相对整点漂移时，某个小时会被整个跳过且永不回看。
 
         aggregate_hourly_logs 对区间先 DELETE 再 INSERT，重算任意小时都是幂等的，
-        因此这里可以放心重算边界小时。
+        因此这里可以放心重算边界小时。区间按 HOURLY_AGGREGATE_BATCH_HOURS 分批
+        推进、失败即停：某批异常时不再继续后续批次，聚合表 max(hour) 停在失败批
+        之前——它同时是清理的聚合水位，必须永不越过未聚合数据；下一整点自动
+        从失败批重试。启动不做全量重建（会连带抹掉超出 request_logs 保留期的
+        历史），口径变更用 script/rebuild_hourly_stats.py 显式执行。
+
+        聚合表为空时从 request_logs 最早小时起补，受日志保留期约束量级有限。
         """
         from datetime import datetime, timezone, timedelta
         try:
@@ -2811,22 +2825,31 @@ class ModelClientPool:
 
             last_hour = await PostgresClient.last_aggregated_dashboard_hour()
             if last_hour is None:
-                # 空表：只补上一小时，历史交给启动 backfill / 运维脚本。
-                start_hour = current_hour - timedelta(hours=1)
+                # 空表（新装/聚合表被清）：从原始日志最早小时起补齐。不设总量
+                # 上限——超长停机后一次性补完，否则落下的空洞在聚合表里永久缺数。
+                earliest = await PostgresClient.earliest_request_log_hour()
+                if earliest is None:
+                    return
+                if earliest.tzinfo is None:
+                    earliest = earliest.replace(tzinfo=timezone.utc)
+                start_hour = earliest.replace(minute=0, second=0, microsecond=0)
             else:
                 if last_hour.tzinfo is None:
                     last_hour = last_hour.replace(tzinfo=timezone.utc)
-                # 从最后一个已聚合小时本身重算：它可能是被启动 backfill 写成的半截数据。
+                # 从最后一个已聚合小时本身重算：它可能是被写成半截数据的桶。
                 start_hour = last_hour.replace(minute=0, second=0, microsecond=0)
 
-            earliest = current_hour - timedelta(hours=cls.HOURLY_AGGREGATE_MAX_CATCHUP)
-            if start_hour < earliest:
-                start_hour = earliest
             if start_hour >= current_hour:
                 return
 
+            batch = timedelta(hours=max(1, cls.HOURLY_AGGREGATE_BATCH_HOURS))
             logger.info(f"聚合小时日志: {start_hour.isoformat()} -> {current_hour.isoformat()}")
-            await PostgresClient.aggregate_hourly_logs(start_hour, current_hour)
+            batch_start = start_hour
+            while batch_start < current_hour:
+                # 不吞批内异常：失败即停，水位不推进，下一整点从失败批重试。
+                batch_end = min(batch_start + batch, current_hour)
+                await PostgresClient.aggregate_hourly_logs(batch_start, batch_end)
+                batch_start = batch_end
             logger.info("小时日志聚合完成")
         except asyncio.CancelledError:
             raise
@@ -2843,7 +2866,7 @@ class ModelClientPool:
         """
         from datetime import datetime, timezone, timedelta
 
-        # 启动即跑一次：覆盖启动 backfill 留下的半截小时，并补齐停机期间的空档。
+        # 启动即跑一次：把停机/半截小时的空档补齐（分批推进，见方法 docstring）。
         try:
             await cls._aggregate_hourly_stats()
         except asyncio.CancelledError:
@@ -5736,6 +5759,50 @@ class ModelClientPool:
     # ── 主选择方法（重构后）──────────────────────
 
     @classmethod
+    async def _real_model_filter_nodes(
+        cls, model_id: str, is_group: bool, is_test: bool, is_probe: bool, snapshot=None,
+    ) -> list[tuple[set, set]] | None:
+        """真实模型多方案过滤节点：[(渠道白, 渠道黑), ...] 按降级顺序。
+
+        激活方案（顶层投影）打头，随后是标记 is_backup 的方案按数组顺序。返回 None 表示
+        不走方案链（模型组请求 / 测试探测 / 非 real 行 / 无多套方案），调用方退回单节点
+        ——与原单次过滤行为完全一致。方案身份是 id；models 不参与（真实模型的候选模型
+        恒为自身，方案只提供渠道档位）。
+        """
+        if is_group or is_test or is_probe:
+            return None
+        snap = snapshot or model_catalog.current_snapshot()
+        groups = getattr(snap, "groups", None)
+        if not isinstance(groups, Mapping):
+            return None
+        row = groups.get(model_id)
+        if not isinstance(row, Mapping) or str(row.get("kind") or "custom") != "real":
+            return None
+        schemes = row.get("schemes")
+        if not isinstance(schemes, (list, tuple)) or len(schemes) <= 1:
+            return None
+
+        def _filters(scheme: Mapping) -> tuple[set, set]:
+            whitelist = {p for p in (scheme.get("provider_whitelist") or []) if isinstance(p, str) and p}
+            blacklist = {p for p in (scheme.get("provider_blacklist") or []) if isinstance(p, str) and p}
+            return whitelist, blacklist
+
+        active_id = str(row.get("active_scheme") or "").strip()
+        active = next((s for s in schemes if isinstance(s, Mapping) and str(s.get("id") or "").strip() == active_id), None)
+        if active is None:
+            active = next((s for s in schemes if isinstance(s, Mapping)), None)
+        if active is None:
+            return None
+        nodes = [_filters(active)]
+        for scheme in schemes:
+            if scheme is active or not isinstance(scheme, Mapping):
+                continue
+            if not scheme.get("is_backup"):
+                continue
+            nodes.append(_filters(scheme))
+        return nodes if len(nodes) > 1 else None
+
+    @classmethod
     async def _get_available_client_with_provider(
         cls,
         model_id: str,
@@ -5781,12 +5848,22 @@ class ModelClientPool:
         if not candidate_models:
             raise HTTPException(status_code=400, detail=f"模型 `{model_id}` 不存在或模型组为空")
 
-        # 3. 白名单/黑名单
+        # 3. 按请求模型的渠道标签白/黑名单。自定义模型读组配置；直连真实模型读
+        # kind='real' 行自己的过滤。两者共享候选过滤管线，但目录索引彼此隔离。
         group_whitelist, group_blacklist = (set(), set())
-        if is_group:
-            group_whitelist, group_blacklist = await _timed_routing_call(
-                "provider_filter_ms", _catalog_call(config.Config.get_model_group_provider_filter, model_id, snapshot=snapshot)
-            )
+        filter_getter = (
+            config.Config.get_model_group_provider_filter
+            if is_group
+            else config.Config.get_real_model_provider_filter
+        )
+        group_whitelist, group_blacklist = await _timed_routing_call(
+            "provider_filter_ms", _catalog_call(filter_getter, model_id, snapshot=snapshot)
+        )
+        # 真实模型多方案：激活方案打头，is_backup 方案按数组顺序降级（渠道档位兜底）。
+        # 单方案/无方案/模型组/测试探测 → None，退回单节点，行为与原实现完全一致。
+        filter_nodes = await cls._real_model_filter_nodes(model_id, is_group, is_test, is_probe, snapshot)
+        if filter_nodes is None:
+            filter_nodes = [(group_whitelist, group_blacklist)]
         # 渠道白/黑名单由调用方显式传入（无内部回退推导）。
         key_whitelist, key_blacklist = provider_whitelist, provider_blacklist
 
@@ -5918,34 +5995,49 @@ class ModelClientPool:
             cls._raise_no_available(model_id, operation, dict(merged_reasons))
 
         # ── 普通模型 ──
-        candidates, tpm_limited, reasons = await _timed_routing_call(
-            "candidate_scan_ms",
-            cls._collect_candidates(
-                model_id, candidate_models, exclude_accounts, messages, operation,
-                group_whitelist, group_blacklist, key_whitelist, key_blacklist,
-                request_protocol=request_protocol,
-                account_whitelist=account_whitelist, is_test=is_test, is_probe=is_probe, snapshot=snapshot,
-                input_token_estimate=input_token_estimate,
-            ),
-        )
-        if not candidates:
-            if tpm_limited and len(tpm_limited) == len(candidate_models):
+        # 单节点时与原实现逐行等价（收集 → 预占 → 耗尽报错）；真实模型多方案时按
+        # 方案链逐档降级：激活方案无候选/预占耗尽 → 下一套 is_backup 方案，全部耗尽
+        # 才收口报错（原因按节点累加）。TPM 限制是模型级检查，与过滤节点无关。
+        merged_reasons: dict[str, int] = defaultdict(int)
+        last_tpm_limited: list[str] = []
+        saw_candidates = False
+        for node_whitelist, node_blacklist in filter_nodes:
+            candidates, tpm_limited, reasons = await _timed_routing_call(
+                "candidate_scan_ms",
+                cls._collect_candidates(
+                    model_id, candidate_models, exclude_accounts, messages, operation,
+                    node_whitelist, node_blacklist, key_whitelist, key_blacklist,
+                    request_protocol=request_protocol,
+                    account_whitelist=account_whitelist, is_test=is_test, is_probe=is_probe, snapshot=snapshot,
+                    input_token_estimate=input_token_estimate,
+                ),
+            )
+            last_tpm_limited = tpm_limited
+            for k, v in reasons.items():
+                merged_reasons[k] = merged_reasons.get(k, 0) + v
+            if not candidates:
+                continue
+            saw_candidates = True
+            reserved = await cls._prepare_and_reserve(
+                candidates, select_fn=select_fn, request_protocol=request_protocol,
+                strategy=strategy, volume_factor=volume_factor, messages=messages,
+                session_id=session_id, reasons=merged_reasons,
+                candidate_started=candidate_started, is_test=is_test, is_probe=is_probe,
+            )
+            if reserved:
+                return reserved
+        reasons = dict(merged_reasons)
+        # 全节点无候选：TPM 限制用专用码收口，否则普通 no_available_account（与原实现一致）。
+        if not saw_candidates:
+            if last_tpm_limited and len(last_tpm_limited) == len(candidate_models):
                 cls._raise_no_available(
                     model_id, operation, reasons,
                     code_override="rate_limit_exceeded",
                     detail_override=f"模型 '{model_id}' 达到 TPM 限制",
                 )
             cls._raise_no_available(model_id, operation, reasons)
-
-        reserved = await cls._prepare_and_reserve(
-            candidates, select_fn=select_fn, request_protocol=request_protocol,
-            strategy=strategy, volume_factor=volume_factor, messages=messages,
-            session_id=session_id, reasons=reasons,
-            candidate_started=candidate_started, is_test=is_test, is_probe=is_probe,
-        )
-        if reserved:
-            return reserved
-        # 按用户要求统一 429（不做 503）；redis_uncertain / provider_not_initialized 用 service_busy code 区分。
+        # 有候选但预占全部失败；按用户要求统一 429（不做 503）；
+        # redis_uncertain / provider_not_initialized 用 service_busy code 区分。
         reason_code = "service_busy" if reasons.get("redis_uncertain") or reasons.get("provider_not_initialized") else "no_available_account"
         cls._raise_no_available(model_id, operation, reasons, code_override=reason_code)
 

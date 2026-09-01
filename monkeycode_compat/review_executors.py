@@ -26,8 +26,9 @@ class ReviewFramework:
     # content, which a background webhook cannot currently source without
     # weakening first-request authentication. Gemini CLI is supported on equal
     # footing with claude/opencode: the review skill is isolated, so any CLI
-    # that can run the delegate skill works.
-    supported_editors: tuple[str, ...] = field(default=("claude", "opencode", "gemini"))
+    # that can run the delegate skill works. Cursor CLI is ACP-backed but still
+    # runs the same isolated review skill on the node.
+    supported_editors: tuple[str, ...] = field(default=("claude", "opencode", "gemini", "cursor"))
 
 
 # Node capability label keys, mapped from the logical tool name.
@@ -45,6 +46,7 @@ EDITOR_CAPABILITY_KEYS: dict[str, str] = {
     "codex": "editor_version_codex",
     "opencode": "editor_version_opencode",
     "gemini": "editor_version_gemini",
+    "cursor": "editor_version_cursor",
 }
 
 REVIEW_FRAMEWORKS: dict[str, ReviewFramework] = {
@@ -56,7 +58,7 @@ REVIEW_FRAMEWORKS: dict[str, ReviewFramework] = {
             "deterministic diff and rule scaffolding via its delegate skill."
         ),
         base_tools=("git", "runtime", "node", "npm", "ocr"),
-        supported_editors=("claude", "opencode", "gemini"),
+        supported_editors=("claude", "opencode", "gemini", "cursor"),
     ),
 }
 

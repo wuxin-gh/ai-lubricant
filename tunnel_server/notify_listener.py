@@ -29,10 +29,10 @@ def _dsn() -> str:
     if url.startswith("postgres://") or url.startswith("postgresql://"):
         return url
     # A bare value is not a DSN. This usually means an unrelated environment
-    # variable (for example ``MONKEYCODE_DATABASE_URL=docmost``) leaked into
+    # variable (for example ``AI_LUBRICANT_DATABASE_URL=docmost``) leaked into
     # the shell; fail with a useful URL rather than retrying an invalid one.
     raise ValueError(
-        "MONKEYCODE_DATABASE_URL must be a PostgreSQL URL "
+        "AI_LUBRICANT_DATABASE_URL must be a PostgreSQL URL "
         "(postgresql://... or asyncpg://...), got a bare value"
     )
 

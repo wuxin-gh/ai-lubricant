@@ -13,6 +13,41 @@ from monkeycode_compat.nodes_service import render_install_bat, render_install_s
 from node_server import scripts
 
 
+def test_ios_host_installer_uses_node_ios_binary():
+    bootstrap = {**BOOTSTRAP, "role": "ios_host"}
+    assets = {
+        ("linux", "amd64"): {
+            "version": "20260813-1430",
+            "url": "https://github.com/o/r/d/node-ios-linux-amd64",
+            "sha256": "a" * 64,
+        },
+    }
+    body = render_install_script(
+        bootstrap,
+        public_base_url="https://model.example.test",
+        agent_image="",
+        assets=assets,
+        ios_host_assets=assets,
+    )
+    assert 'binary="$bindir/node-ios"' in body
+    assert "https://github.com/o/r/d/node-ios-linux-amd64" in body
+    assert 'binary="$bindir/node-execution"' not in body
+
+
+def test_ios_host_selects_ios_release_asset():
+    from server.node_release_catalog import select_upgrade_assets
+
+    latest = {
+        "version": "20260813-1430",
+        "assets": [
+            {"role": "execution", "platform": "linux", "arch": "amd64", "version": "20260812-1200"},
+            {"role": "ios_host", "platform": "linux", "arch": "amd64", "version": "20260813-1430"},
+        ],
+    }
+    selected = select_upgrade_assets(latest, node_role="ios_host", os_name="linux", arch="amd64")
+    assert selected["node"]["role"] == "ios_host"
+
+
 BOOTSTRAP = {
     "node_id": "node-11111111-2222-3333-4444-555555555555",
     "secret": "JBSWY3DPEHPK3PXP",
@@ -130,17 +165,17 @@ def test_windows_installer_downloads_runtime_before_register():
         },
         runtime_assets={
             ("windows", "amd64"): {
-                "url": "https://github.com/e/d/agent-compose-runtime-windows-amd64.tar.gz",
+                "url": "https://gitee.com/e/r/raw/main/node-releases/v1/files/node-runtime.tar.gz",
                 "sha256": "r" * 64,
             },
         },
     )
-    # runtime 的 URL/SHA 槽位按架构内嵌
-    assert 'set "RT_URL_AMD64=https://github.com/e/d/agent-compose-runtime-windows-amd64.tar.gz"' in body
-    assert 'set "RT_SHA_AMD64=' + "r" * 64 + '"' in body
-    # arm64 没有运行时资产 → 槽位为空 + 运行时报错（与节点程序同口径）
-    assert 'set "RT_URL_ARM64="' in body
-    assert "no published agent-compose runtime covers Windows" in body
+    # runtime 是平台无关的通用包：一个 URL/SHA 槽位覆盖所有 Windows 架构。
+    assert 'set "RT_URL=https://gitee.com/e/r/raw/main/node-releases/v1/files/node-runtime.tar.gz"' in body
+    assert 'set "RT_SHA=' + "r" * 64 + '"' in body
+    assert 'RT_URL_AMD64' not in body
+    assert 'RT_URL_ARM64' not in body
+    assert "no published agent-compose runtime archive" in body
     # 解压到 Go 的 stateDir (%APPDATA%\agent-compose\node) 下的 runtime/，对上 RuntimeDir()
     assert "set \"RT_DIR=%STATE_DIR%\\runtime\"" in body
     assert "set \"STATE_DIR=%APPDATA%\\agent-compose\\node\"" in body

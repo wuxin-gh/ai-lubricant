@@ -75,7 +75,6 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
         item for item in await mcp_plugin_store.list_services_by_user(owner)
         if item.get("name") != "marketplace-status"
     ]
-    instances = await builtin_tool_store.list_instances(owner_user_id=owner)
     resources: list[dict] = [
         {
             "resource_kind": "service", "resource_id": item["id"],
@@ -88,19 +87,17 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
         }
         for item in services if item.get("enabled", True)
     ]
-    for instance in instances:
-        child_kind = "cdp_client" if instance["tool_kind"] == "cdp" else "mail_account"
-        children = await builtin_tool_store.list_details(int(instance["id"]), child_kind)
+    for resource in await builtin_tool_store.list_resources(owner_user_id=owner):
+        if resource.get("resource_type") not in ("cdp_client", "mail_account", "device"):
+            continue
+        if not resource.get("enabled", True):
+            continue
         resources.append({
-            "resource_kind": "builtin_instance", "resource_id": instance["id"],
-            "resource_type": instance["tool_kind"], "name": instance["name"],
-            "children": [
-                {
-                    "child_kind": child_kind, "child_id": child["id"],
-                    "name": child.get("name") or child.get("display_name") or str(child["id"]),
-                }
-                for child in children if child.get("enabled", True)
-            ],
+            "resource_kind": "builtin_resource",
+            "resource_id": resource["id"],
+            "resource_type": resource.get("resource_type"),
+            "name": resource.get("name") or resource.get("display_name") or str(resource["id"]),
+            "children": [],
         })
     return {"resources": resources}
 
@@ -109,7 +106,7 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
 async def instance_authorizations(user: User = Depends(get_current_user)) -> dict:
     import mcp_plugin_store as store
 
-    return {"instances": await store.list_owned_instance_principal_params(str(user.id))}
+    return {"resources": await store.list_owned_resource_principal_params(str(user.id))}
 
 
 @router.get("")

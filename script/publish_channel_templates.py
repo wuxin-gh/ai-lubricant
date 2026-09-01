@@ -1,8 +1,9 @@
 """Publish all persisted channel configurations as safe marketplace templates.
 
-Dry-run is the default.  Pass ``--push`` to write manifests and the merged
-``modules/channels/index.json`` to the configured GitHub marketplace repository.
-Credentials/accounts and installation-local IDs are never exported.
+Dry-run is the default. Pass ``--push`` to save manifests into the PG marketplace
+store (editing source of truth) and synchronously drive one publisher cycle so the
+GitHub/Gitee repository mirror converges before the CLI exits. Credentials/accounts
+and installation-local IDs are never exported.
 """
 from __future__ import annotations
 
@@ -28,11 +29,8 @@ from limit_policy_store import get_effective_provider_policy
 from monkeycode_compat.marketplace import config as marketplace_config
 from monkeycode_compat.marketplace.github import MarketplaceGitHub
 from monkeycode_compat.marketplace.validator import (
-    MARKET_INDEX_SCHEMA,
     empty_index,
     index_path,
-    index_summary,
-    item_path,
     validate_manifest,
 )
 
@@ -67,6 +65,15 @@ def _string_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
+
+
+def _template_summary(cfg: dict) -> str:
+    """Use a configured description when available; otherwise leave it blank."""
+    for key in ("description", "summary"):
+        text = str(cfg.get(key) or "").strip()
+        if text:
+            return text
+    return ""
 
 
 def _protocol_rows(cfg: dict) -> list[dict]:
@@ -145,7 +152,7 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
         "kind": "channel_template",
         "name": _slug(name),
         "display_name": display_name,
-        "summary": f"由当前 ai-lubricant 渠道“{display_name}”导出的可移植配置模板",
+        "summary": _template_summary(cfg),
         "publisher": "local-ai-lubricant",
         "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
         "tags": tags,
@@ -182,16 +189,24 @@ async def collect() -> tuple[list[dict], list[dict]]:
 
 
 async def remote_plan(manifests: list[dict]) -> dict:
+    """展示「将新建/将更新」：store 已填充读 store，否则回落仓库 index（只读对比）。"""
     settings = marketplace_config.reload_settings()
-    if not settings.enabled:
-        return {"existing": [], "create": [m["id"] for m in manifests], "update": []}
-    client = MarketplaceGitHub(settings)
-    got = await client.read_json_or_none(index_path(MODULE, settings.index_name))
-    index = got[0] if got and isinstance(got[0], dict) else empty_index(MODULE)
-    existing = {
-        str(item.get("id")) for item in (index.get("items") or [])
-        if isinstance(item, dict) and item.get("id")
-    }
+    import marketplace_store as store
+
+    existing: set[str] = set()
+    if await store.is_populated():
+        existing = {
+            str(item.get("id")) for item in await store.list_summaries(MODULE)
+            if isinstance(item, dict) and item.get("id")
+        }
+    elif settings.enabled:
+        client = MarketplaceGitHub(settings)
+        got = await client.read_json_or_none(index_path(MODULE, settings.index_name))
+        index = got[0] if got and isinstance(got[0], dict) else empty_index(MODULE)
+        existing = {
+            str(item.get("id")) for item in (index.get("items") or [])
+            if isinstance(item, dict) and item.get("id")
+        }
     ids = [str(m["id"]) for m in manifests]
     return {
         "existing": sorted(existing),
@@ -201,46 +216,32 @@ async def remote_plan(manifests: list[dict]) -> dict:
 
 
 async def publish(manifests: list[dict]) -> dict:
+    """写 PG 编辑真相源并同步驱动一轮发布，让仓库镜像在 CLI 退出前收敛。"""
     settings = marketplace_config.reload_settings()
     if not settings.writable:
         raise RuntimeError("市场仓库未配置可写 github_token")
     if MODULE not in settings.modules:
         raise RuntimeError(f"市场 modules 未启用 {MODULE}")
-    client = MarketplaceGitHub(settings)
-    got = await client.read_json_or_none(index_path(MODULE, settings.index_name))
-    index = got[0] if got and isinstance(got[0], dict) else empty_index(MODULE)
-    by_id = {
-        str(item.get("id")): item
-        for item in (index.get("items") or [])
-        if isinstance(item, dict) and item.get("id")
-    }
+    import marketplace_store as store
+    from monkeycode_compat.marketplace import publisher
+
     written: list[str] = []
     for manifest in manifests:
-        item_id = str(manifest["id"])
-        await client.write_json(
-            item_path(MODULE, item_id.replace("/", ".")),
-            manifest,
-            f"market(channels): publish {item_id}",
-        )
-        by_id[item_id] = index_summary(MODULE, manifest)
-        written.append(item_id)
-    index = {
-        **index,
-        "schema": MARKET_INDEX_SCHEMA,
-        "module": MODULE,
-        "items": sorted(by_id.values(), key=lambda item: str(item.get("id") or "")),
+        await store.upsert_item(MODULE, manifest)
+        written.append(str(manifest["id"]))
+    # CLI 是短命进程：不等后台 worker，直接跑一轮（幂等、复用 publisher 的锁与渲染）。
+    publish_result = await publisher.publish_once()
+    summaries = await store.list_summaries(MODULE)
+    return {
+        "written": written,
+        "index_count": len(summaries),
+        "publisher": publish_result,
     }
-    await client.write_json(
-        index_path(MODULE, settings.index_name),
-        index,
-        f"market(channels): publish {len(written)} local templates",
-    )
-    return {"written": written, "index_count": len(index["items"])}
 
 
 async def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--push", action="store_true", help="write templates to the configured GitHub repository")
+    parser.add_argument("--push", action="store_true", help="save templates into the marketplace store and publish the repository mirror")
     parser.add_argument("--json", action="store_true", help="print full sanitized manifests")
     args = parser.parse_args()
     manifests, failed = await collect()

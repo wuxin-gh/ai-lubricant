@@ -84,8 +84,18 @@ async def install_script(node_id: str, request: Request, method: str | None = No
         if resolved_method not in {"standalone", "docker", "docker-compose"}:
             return PlainTextResponse("# unsupported node install method\n", status_code=400)
         bootstrap = {**bootstrap, "startup_method": resolved_method}
-    execution_assets, management_assets, runtime_assets = await _collect_install_assets()
-    role_assets = management_assets if str(bootstrap.get("role") or "") in {"management", "passive_management"} else execution_assets
+    install_assets = await _collect_install_assets()
+    execution_assets = install_assets["execution"]
+    management_assets = install_assets["management"]
+    ios_host_assets = install_assets["ios_host"]
+    runtime_assets = install_assets["runtime"]
+    role = str(bootstrap.get("role") or "")
+    if role == "ios_host":
+        role_assets = ios_host_assets
+    elif role in {"management", "passive_management"}:
+        role_assets = management_assets
+    else:
+        role_assets = execution_assets
     # 安装阶段节点未连上，无法收推送；把节点绑定的 proxy_config_id 解析成三字段
     # 烘焙进脚本。bootstrap 只存 id 引用，这里实时解析，代理池改动下次生效。
     proxy_fields = await nodes_service.resolved_proxy_fields_for(bootstrap.get("proxy_config_id") or "")
@@ -96,6 +106,7 @@ async def install_script(node_id: str, request: Request, method: str | None = No
         assets=role_assets,
         execution_assets=execution_assets,
         management_assets=management_assets,
+        ios_host_assets=ios_host_assets,
         runtime_assets=runtime_assets,
         proxy_fields=proxy_fields,
     )
@@ -118,8 +129,18 @@ async def install_bat(node_id: str, request: Request):
             "rem node bootstrap not found or expired; re-onboard the node to get a fresh install command\r\n",
             status_code=404,
         )
-    execution_assets, management_assets, runtime_assets = await _collect_install_assets()
-    role_assets = management_assets if str(bootstrap.get("role") or "") in {"management", "passive_management"} else execution_assets
+    install_assets = await _collect_install_assets()
+    execution_assets = install_assets["execution"]
+    management_assets = install_assets["management"]
+    ios_host_assets = install_assets["ios_host"]
+    runtime_assets = install_assets["runtime"]
+    role = str(bootstrap.get("role") or "")
+    if role == "ios_host":
+        role_assets = ios_host_assets
+    elif role in {"management", "passive_management"}:
+        role_assets = management_assets
+    else:
+        role_assets = execution_assets
     proxy_fields = await nodes_service.resolved_proxy_fields_for(bootstrap.get("proxy_config_id") or "")
     script = render_install_bat(
         bootstrap,
@@ -131,6 +152,75 @@ async def install_bat(node_id: str, request: Request):
     # CRLF + a .bat content type so a browser download / curl -o yields a runnable file.
     body = script.replace("\r\n", "\n").replace("\n", "\r\n")
     return PlainTextResponse(body, media_type="application/bat; charset=utf-8")
+
+
+@router.get("/{node_id}/ios-sidecar/install.sh")
+async def ios_sidecar_install_script(node_id: str, request: Request):
+    """Install the node-ios sidecar on a host that already runs a node.
+
+    The node_id is used only as an existence check and for logging — the script
+    carries NO credential: node-ios runs in pure device mode here and pairs via
+    a device-control pairing code (`node-ios pair --host-node-id <node_id>`).
+    Installs into the ios-scoped state dir so it never contends with the
+    host-wide agent-compose node lock. Assets come from the same
+    ``node-releases/version.json`` ``ios_host`` matrix as node upgrades.
+    """
+    exists = False
+    try:
+        info = await nodes_service.get_node_if_exists(node_id)
+        exists = bool(info)
+    except Exception:
+        exists = False
+    if not exists:
+        return PlainTextResponse("# node not found\\n", status_code=404)
+
+    assets = (await _collect_install_assets()).get("ios_host") or {}
+
+    def q(v: str) -> str:
+        return "'" + v.replace("'", "'\''") + "'"
+
+    def lines(os_name: str) -> list[str]:
+        up = f"{os_name}_".upper()
+        out = []
+        for arch in ("AMD64", "ARM64"):
+            entry = assets.get((os_name, arch.lower())) or {}
+            out.append(f"URL_{up}_{arch}={q(str(entry.get('url') or ''))}")
+            out.append(f"SHA_{up}_{arch}={q(str(entry.get('sha256') or ''))}")
+        return out
+
+    env_lines = []
+    for os_name in ("linux", "darwin"):
+        env_lines.extend(lines(os_name))
+        env_lines.append("")
+    env_block = "\\n".join(env_lines.rstrip())
+
+    script = f"""#!/usr/bin/env bash
+# node-ios sidecar installer for node {node_id}.
+# Pure device mode: no NodeConnect identity, no lock on the agent-compose node.
+set -euo pipefail
+{env_block}
+arch=$(uname -m); case $arch in x86_64|amd64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "unsupported arch: $arch"; exit 1;; esac
+case "$(uname -s)" in
+  Linux) os=linux;;
+  Darwin) os=darwin;;
+  *) echo "unsupported OS: $(uname -s)"; exit 1;;
+esac
+var="URL_$(echo $os | tr '[:lower:]' '[:upper:]')_$(echo $arch | tr '[:lower:]' '[:upper:]')"
+url="${{!var}}"; [ -n "$url" ] || {{ echo "no node-ios build published for $os/$arch"; exit 1; }}
+shavar="SHA_$(echo $os | tr '[:lower:]' '[:upper:]')_$(echo $arch | tr '[:lower:]' '[:upper:]')"
+sha="${{!shavar}}"
+root="${{HOME}}/.agent-compose/ios"
+bin="$root/bin/node-ios"
+mkdir -p "$root/bin"
+echo "downloading node-ios ($os/$arch) ..."
+curl -fsSL "$url" -o "$bin.tmp"
+[ -z "$sha" ] || echo "$sha  $bin.tmp" | sha256sum -c - >/dev/null 2>&1 || shasum -a 256 -c - >/dev/null 2>&1 || {{ echo "checksum mismatch"; rm -f "$bin.tmp"; exit 1; }}
+mv "$bin.tmp" "$bin"
+chmod +x "$bin"
+echo "node-ios installed: $bin"
+echo "next: pair an iPhone with  $bin pair --server <server> --code <CODE> --host-node-id {node_id}"
+"""
+    return PlainTextResponse(script, media_type="text/x-shellscript; charset=utf-8")
 
 
 @router.get("/binaries/{name}")

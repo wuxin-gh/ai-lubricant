@@ -1,14 +1,20 @@
 """市场路由。
 
-GitHub 仍是市场数据的唯一真相源。分两组，对应「看市场」与「管市场」：
+**PG（marketplace_items）是编辑真相源，GitHub/Gitee 仓库是发布镜像。**
 
-- ``router``（公开 ``/status``）：只要配了 owner/repo 就挂载，供前端拿仓库坐标后
-  直读 GitHub raw。不返回 token。
-- ``admin_router``（``/admin/*``）：额外要求 github_token 才挂载，复用平台管理员
-  登录（``_require_admin``），用服务端 token 代管写入 GitHub。
+- ``router``（公开 ``/status`` + ``/consumer/*``）：常驻挂载。本部署消费端在
+  store 已填充时直接读 store（管理端保存即对用户生效）；只读部署 / bootstrap
+  完成前的窗口回落旧的 raw 读路径（consumer_cache）。仓库 raw 继续服务外部
+  部署，靠各自 TTL 收敛（不再有写后失效的即时性保证，窗口 = TTL）。
+- ``admin_router``（``/admin/*``）：复用平台管理员登录（``_require_admin``）。
+  写路径全部事务落 store 立即返回，后台 publisher（publisher.py）消费
+  marketplace_publish_jobs 把当前状态异步镜像到 GitHub。直改 GitHub 不再是
+  权威——采纳外部直改（如 script/publish_channel_templates.py 的产物）需
+  ``POST /admin/resync-from-repo``。
 
-因此普通部署只填仓库地址即可看市场；只有市场管理员需要再配 token。未配 token 时
-``/admin/*`` 不挂载，端点返回 404，管理导航也不显示。
+仓库地址与写入 token 只在服务端 ``.env`` 配置（``MARKETPLACE_REPO_URL`` /
+``MARKETPLACE_GITHUB_TOKEN``），改完重启生效。因此普通部署只填仓库地址即可看市场；
+只有市场管理员需要再配 token。
 """
 from __future__ import annotations
 
@@ -17,13 +23,12 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 from functools import wraps
 from typing import Any
-from urllib.parse import quote
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from loguru import logger
 
 from ..deps import get_current_user
 from ..git_clients import GitClientError
@@ -40,32 +45,38 @@ from .validator import (
     MARKET_INDEX_SCHEMA,
     empty_index,
     identify_mobile_asset,
-    identify_node_asset,
     index_path,
     index_summary,
     item_path,
     normalize_import_body,
     safe_item_id,
     validate_manifest,
-    validate_mobile_release,
-    validate_node_release,
 )
 
-# 升级链路的唯一真相源：仓库里这份文件描述"当前最新正式版本"。
-NODE_RELEASE_PATH = "node-releases/version.json"
-NODE_RELEASE_SCHEMA = "ai-lubricant.node-release/v1"
-# 移动端（控制 App）发行链路，与节点同构但独立管线。
-MOBILE_RELEASE_PATH = "mobile-releases/version.json"
-MOBILE_RELEASE_SCHEMA = "ai-lubricant.mobile-release/v1"
+# 升级链路的仓库投影（渲染归 render.py，写动作归 publisher.py）。
+# /consumer/version 与 /consumer/mobile-version 继续读 node/mobile_release_catalog
+# 快照——该快照从仓库 version.json 定时同步，天然只反映「已发布」状态。
 MOBILE_VERSION_SCHEMA = "ai-lubricant.mobile-version/v1"
 
 router = APIRouter(prefix="/api/v1/marketplace", tags=["marketplace"])
-# 管理接口单独成组：只有配了 github_token 时才挂载（见 mount_routes）。
-admin_router = APIRouter(prefix="/api/v1/marketplace", tags=["marketplace-admin"])
 
-# channels index 是 read-modify-write；导入任务与批量删除共用一把进程内锁，避免同进程
-# 并发请求互相覆盖索引。多实例/仓库外部写入仍由 GitHub SHA 冲突反馈。
-_marketplace_channels_write_lock = asyncio.Lock()
+
+def _require_market_writable() -> None:
+    """admin 路由常驻挂载后的运行时开关：未配 github_token 时保持 404 语义。
+
+    挂载时不再判 writable——依赖读的是请求时的 ``mp_config.settings``，
+    改 .env 重启后立即按新配置放行，常驻挂载的部署无需重新部署前端。
+    """
+    if not mp_config.settings.writable:
+        raise HTTPException(status_code=404, detail="marketplace admin not configured")
+
+
+# 管理接口单独成组，常驻挂载；「是否可写」由上面的依赖在请求时判定（见 mount_routes）。
+admin_router = APIRouter(
+    prefix="/api/v1/marketplace",
+    tags=["marketplace-admin"],
+    dependencies=[Depends(_require_market_writable)],
+)
 
 
 async def _require_admin(user: User = Depends(get_current_user)) -> User:
@@ -78,26 +89,18 @@ def _client() -> MarketplaceGitHub:
     return MarketplaceGitHub(mp_config.settings)
 
 
+# 发行模块（节点/移动端版本）是升级链路核心设施，不随内容模块白名单开关：
+# /consumer/version、/consumer/mobile-version 与上传发布链路本就常驻可用，
+# 索引浏览（历史版本等）也不该因 modules 配置漏列 mobile-versions 而 400。
+_RELEASE_MODULES = frozenset({"node-versions", "mobile-versions"})
+
+
 def _valid_module(module: str) -> bool:
-    return module in mp_config.settings.modules
+    return module in mp_config.settings.modules or module in _RELEASE_MODULES
 
 
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat()
-
-
-async def _touch_market_marker(client: MarketplaceGitHub, module: str) -> None:
-    """Keep a small root marker so raw consumers can reject arbitrary repositories."""
-    path = "marketplace.json"
-    existing = await client.read_json_or_none(path)
-    marker = existing[0] if existing and isinstance(existing[0], dict) else {}
-    modules = set(marker.get("modules") or [])
-    modules.add(module)
-    await client.write_json(
-        path,
-        {"schema": "ai-lubricant.market.v1", "modules": sorted(modules), "updated_at": _now()},
-        "market: update root marker",
-    )
 
 
 def _explain_git_write_error(detail: str) -> str:
@@ -139,173 +142,11 @@ def _github_write_guard(action: str):
     return decorator
 
 
-async def _refresh_node_release_marker(client: MarketplaceGitHub) -> dict:
-    """把所有 published 非测试版本投影成 ``node-releases/version.json``。
-
-    升级链路只读这一个文件，因此这里是它的唯一写入点。草稿与测试版本被排除：
-    它们可以在市场管理里查看，但不该让线上节点自动认为需要升级。没有可用版本时
-    仍写一份空 schema 文件，让消费侧能区分"暂无版本"与"仓库不是市场"。
-
-    一个版本不一定覆盖所有平台——某平台可能只在较旧的版本里存在。因此这里不再
-    只取全局最新一个版本的全部 assets，而是遍历全部 published 非测试版本，按
-    ``(component, role, platform, arch)`` 分组，组内取版本号最大的那条 asset，
-    合并成一份 assets 列表。每条 asset 带上它来源版本的 ``version`` 字段，这样
-    升级/安装能拿到该平台各自的版本号与下载链接。顶层 ``version`` 仍取全局最大，
-    供"是否有更新"粗略指示。
-    """
-    index, _sha = await _read_index(client, "node-versions")
-    rows = [row for row in (index.get("items") or []) if isinstance(row, dict)]
-    candidates = [
-        row for row in rows
-        if row.get("status") == "published" and not row.get("test_version")
-    ]
-
-    payload: dict = {"schema": NODE_RELEASE_SCHEMA, "version": "", "version_notes": "", "assets": [], "updated_at": _now()}
-    best_manifest: dict | None = None  # 全局版本号最大的 manifest，用于顶层 version_notes/release_tag
-    # (component, role, platform, arch) -> (version_sort_key, asset_with_version)
-    latest_assets: dict[tuple, tuple[tuple, dict]] = {}
-    for row in candidates:
-        raw_id = str(row.get("id") or "")
-        safe = safe_item_id(raw_id.replace("/", "."))
-        if not safe:
-            continue
-        got = await client.read_json_or_none(item_path("node-versions", safe))
-        if not got or not isinstance(got[0], dict):
-            continue
-        manifest = got[0]
-        if manifest.get("status") != "published" or manifest.get("test_version"):
-            continue
-        version = str(manifest.get("version") or "")
-        version_key = _version_sort_key(version)
-        if best_manifest is None or version_key > _version_sort_key(str(best_manifest.get("version") or "")):
-            best_manifest = manifest
-        for asset in (manifest.get("assets") or []):
-            if not isinstance(asset, dict):
-                continue
-            # 用 identify_node_asset 拿权威的 component/role/platform/arch，与校验口径一致。
-            ident = identify_node_asset(asset.get("filename"))
-            if not ident:
-                continue
-            key = (ident["component"], ident["role"], ident["platform"], ident["arch"])
-            existing = latest_assets.get(key)
-            if existing is None or version_key > existing[0]:
-                asset_with_version = {**asset, "version": version}
-                latest_assets[key] = (version_key, asset_with_version)
-
-    if latest_assets:
-        assets = [latest_assets[key][1] for key in latest_assets]
-        # 稳定排序，避免每次写 version.json 因字典顺序漂移产生无意义的 diff。
-        assets.sort(key=lambda a: (str(a.get("component") or ""), str(a.get("role") or ""), str(a.get("platform") or ""), str(a.get("arch") or "")))
-        payload["assets"] = assets
-    if best_manifest is not None:
-        payload.update({
-            "version": str(best_manifest.get("version") or ""),
-            "version_notes": str(best_manifest.get("version_notes") or ""),
-            "release_tag": str(best_manifest.get("release_tag") or ""),
-        })
-        errors = validate_node_release(payload)
-        if errors:
-            raise HTTPException(status_code=400, detail={"error": "version.json 生成失败", "errors": errors})
-    await client.write_json(
-        NODE_RELEASE_PATH,
-        payload,
-        f"market(node-versions): version.json -> {payload['version'] or 'empty'}",
-    )
-    return payload
-
-
-def _version_sort_key(version: str) -> tuple:
-    """semver 排序键；非法版本排到最后（视作最小）。"""
-    parts = re.split(r"[.\-+]", version.strip())
-    key = []
-    for part in parts[:3]:
-        key.append(int(part) if part.isdigit() else -1)
-    while len(key) < 3:
-        key.append(-1)
-    return tuple(key)
-
-
-async def _refresh_mobile_release_marker(client: MarketplaceGitHub) -> dict:
-    """把最新 published 移动端版本投影成 ``mobile-releases/version.json``。
-
-    与节点侧 ``_refresh_node_release_marker`` 同构，也是这份文件的唯一写入点。
-    差别在于移动端只有一个 Android 产物、不分平台/架构矩阵，因此不需要按
-    ``(platform, arch)`` 分组取各自最新——直接取全局版本号最大的那条 published
-    manifest 即可。草稿被排除，避免线上 App 自动认为需要升级。
-
-    iOS 没有可下载资产（只能去 App Store），因此它的最新版本与商店链接放在顶层
-    可选 ``ios`` 块里，取自同一条 manifest。
-    """
-    index, _sha = await _read_index(client, "mobile-versions")
-    rows = [row for row in (index.get("items") or []) if isinstance(row, dict)]
-    candidates = [row for row in rows if row.get("status") == "published"]
-
-    payload: dict = {
-        "schema": MOBILE_RELEASE_SCHEMA, "version": "", "version_notes": "",
-        "assets": [], "updated_at": _now(),
-    }
-    best_manifest: dict | None = None
-    for row in candidates:
-        raw_id = str(row.get("id") or "")
-        safe = safe_item_id(raw_id.replace("/", "."))
-        if not safe:
-            continue
-        got = await client.read_json_or_none(item_path("mobile-versions", safe))
-        if not got or not isinstance(got[0], dict):
-            continue
-        manifest = got[0]
-        if manifest.get("status") != "published":
-            continue
-        version = str(manifest.get("version") or "")
-        if best_manifest is None or _version_sort_key(version) > _version_sort_key(str(best_manifest.get("version") or "")):
-            best_manifest = manifest
-
-    if best_manifest is not None:
-        version = str(best_manifest.get("version") or "")
-        assets = []
-        for asset in (best_manifest.get("assets") or []):
-            if not isinstance(asset, dict):
-                continue
-            if not identify_mobile_asset(asset.get("filename")):
-                continue
-            assets.append({**asset, "version": version})
-        payload.update({
-            "version": version,
-            "version_notes": str(best_manifest.get("version_notes") or ""),
-            "release_tag": str(best_manifest.get("release_tag") or ""),
-            "assets": assets,
-        })
-        store_url = str(best_manifest.get("ios_store_url") or "")
-        if store_url:
-            payload["ios"] = {"version": version, "store_url": store_url}
-        errors = validate_mobile_release(payload)
-        if errors:
-            raise HTTPException(status_code=400, detail={"error": "mobile version.json 生成失败", "errors": errors})
-    await client.write_json(
-        MOBILE_RELEASE_PATH,
-        payload,
-        f"market(mobile-versions): version.json -> {payload['version'] or 'empty'}",
-    )
-    # 同进程立即生效：上传侧已有权威 payload，不必等 raw 定时同步（并广播给其他实例）。
-    if payload.get("version"):
-        try:
-            import mobile_release_catalog
-            await mobile_release_catalog.apply_release(payload)
-        except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
-            pass
-    return payload
-
-
-async def _refresh_channel_catalog_if_needed(module: str) -> None:
-    if module != "channels":
-        return
-    from .channel_catalog import refresh
-    await refresh()
-
-
-async def _read_index(client: MarketplaceGitHub, module: str) -> tuple[dict, str]:
+async def _read_index(client: MarketplaceGitHub, module: str, *, use_cache: bool = True) -> tuple[dict, str]:
     """读模块索引；新仓库缺文件时返回空索引（不 500）。"""
-    got = await client.read_json_or_none(index_path(module, mp_config.settings.index_name))
+    got = await client.read_json_or_none(
+        index_path(module, mp_config.settings.index_name), use_cache=use_cache
+    )
     if got is None:
         return empty_index(module), ""
     data, sha = got
@@ -320,6 +161,8 @@ async def _read_index(client: MarketplaceGitHub, module: str) -> tuple[dict, str
 @router.get("/status")
 async def status() -> dict:
     """消费侧市场坐标；生产侧是否可写只作为独立状态返回。"""
+    from . import urls
+
     settings = mp_config.settings
     return {
         "enabled": settings.enabled,
@@ -328,13 +171,20 @@ async def status() -> dict:
         "owner": settings.github_owner,
         "repo": settings.github_repo,
         "branch": settings.github_branch,
-        "repo_url": f"https://github.com/{settings.github_owner}/{settings.github_repo}" if settings.enabled else "",
+        # 生产侧恒为 GitHub（写侧），展示用 GitHub 网页地址。
+        "repo_url": urls.repo_web_url("github", settings.github_owner, settings.github_repo) if settings.enabled else "",
     }
 
 
 @router.get("/consumer/status")
 async def consumer_status() -> dict:
-    """用根标识文件校验消费侧仓库，而不是只校验配置字符串。"""
+    """用根标识文件校验消费侧仓库，而不是只校验配置字符串。
+
+    marker 走 consumer_cache（``useMarketplaceEnabled`` 在多个页面挂载时高频
+    打这里，此前每请求现拉一次 raw）。
+    """
+    from . import consumer_cache, urls
+
     c = mp_config.consumer_settings
     result = {
         "enabled": c.enabled,
@@ -343,24 +193,14 @@ async def consumer_status() -> dict:
         "owner": c.github_owner,
         "repo": c.github_repo,
         "branch": c.github_branch,
-        "repo_url": f"https://github.com/{c.github_owner}/{c.github_repo}" if c.enabled else "",
+        "platform": c.platform,
+        # 消费侧按平台渲染网页地址（gitee 镜像给 gitee.com 链接）。
+        "repo_url": urls.repo_web_url(c.platform, c.github_owner, c.github_repo) if c.enabled else "",
     }
     if not c.enabled:
         return result
     try:
-        from providers.proxy_manager import get_proxy_manager
-
-        url = f"https://raw.githubusercontent.com/{c.github_owner}/{c.github_repo}/{c.github_branch}/marketplace.json"
-        resp = await get_proxy_manager().request(
-            url=url,
-            method="GET",
-            headers={"User-Agent": "ai-lubricant-marketplace-consumer"},
-            timeout=aiohttp.ClientTimeout(total=10),
-            proxy_config_id=mp_config.settings.proxy_id or None,
-        )
-        if resp.status != 200:
-            return result
-        marker = await resp.json()
+        marker, _stale = await consumer_cache.get_raw("marketplace.json")
     except Exception:
         return result
     if isinstance(marker, dict) and marker.get("schema") == "ai-lubricant.market.v1":
@@ -376,53 +216,38 @@ async def consumer_status() -> dict:
 # 前端不再直读 raw.githubusercontent.com（浏览器走不到服务端代理，国内必断）。改为
 # 调这些公开端点，服务端经 proxy_manager 用资源中心配置的 proxy_id 出网，把 raw
 # JSON 拉回来加工成页面要的形态返回。读公开仓库 raw 不需要 token；未配 proxy_id 时
-# proxy_manager 隐式直连。用户侧与管理侧共用这一套，保证实时（3 秒缓存由前端持有）。
-
-_CONSUMER_TIMEOUT = aiohttp.ClientTimeout(total=15)
-
-
-def _consumer_raw_url(path: str) -> str:
-    """消费侧 raw URL（无 token）：owner/repo/branch 来自 consumer_settings。"""
-    c = mp_config.consumer_settings
-    return (
-        f"https://raw.githubusercontent.com/{quote(c.github_owner, safe='')}/"
-        f"{quote(c.github_repo, safe='')}/{quote(c.github_branch or 'main', safe='')}/{path}"
-    )
-
-
-async def _fetch_consumer_raw(path: str) -> Any:
-    """经 proxy_manager 拉 raw JSON，失败抛 GitClientError（调用方决定降级）。"""
-    from providers.proxy_manager import get_proxy_manager
-
-    url = _consumer_raw_url(path)
-    try:
-        resp = await get_proxy_manager().request(
-            url=url,
-            method="GET",
-            headers={"User-Agent": "ai-lubricant-marketplace-consumer"},
-            timeout=_CONSUMER_TIMEOUT,
-            proxy_config_id=mp_config.settings.proxy_id or None,
-        )
-    except Exception as exc:  # proxy_manager 自身异常（非 HTTP 错误）
-        raise GitClientError(f"GET {path} failed: {exc}") from exc
-    if resp.status == 404:
-        raise GitClientError(f"GET {path} returned HTTP 404")
-    if resp.status >= 400:
-        raise GitClientError(f"GET {path} returned HTTP {resp.status}")
-    return await resp.json()
+# proxy_manager 隐式直连。用户侧与管理侧共用这一套。
+#
+# 出网读统一走 consumer_cache（定时后台刷新 + 写失效 + 失败保留旧快照），索引与
+# marker 由后台循环预热，单条 manifest read-through；3 秒去重缓存仍由前端持有。
 
 
 @router.get("/consumer/index/{module}")
 async def consumer_index(module: str) -> dict:
     """消费侧条目列表：过滤 hidden/deleted/draft，只留 published。
 
-    与管理端 ``/admin/catalog`` 的区别：不保留 hidden/draft（消费侧不该看到），
-    不需要管理员身份。失败时返回空索引，不 500（市场不可用不应打断主功能）。
+    store 已填充（writable 部署）时直接读 PG——管理端保存即对用户生效，无需等
+    仓库发布传播；只读部署 / bootstrap 完成前走 consumer_cache（定时后台刷新 +
+    写失效），拉取失败但有旧快照时回旧数据并标 ``stale``；完全没有快照时返回
+    空索引，不 500（市场不可用不应打断主功能）。
     """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
+    import marketplace_store as store
+
+    if await store.is_populated():
+        items = [
+            it for it in await store.list_summaries(module)
+            if isinstance(it, dict) and it.get("status") == "published"
+        ]
+        return {
+            "schema": MARKET_INDEX_SCHEMA, "module": module,
+            "items": items, "updated_at": _now(), "stale": False,
+        }
+    from . import consumer_cache
+
     try:
-        data = await _fetch_consumer_raw(
+        data, stale = await consumer_cache.get_raw(
             index_path(module, mp_config.consumer_settings.index_name)
         )
     except GitClientError:
@@ -433,23 +258,39 @@ async def consumer_index(module: str) -> dict:
         it for it in (data.get("items") or [])
         if isinstance(it, dict) and it.get("status") == "published"
     ]
-    return {**data, "module": module, "items": items}
+    return {**data, "module": module, "items": items, "stale": stale}
 
 
 @router.get("/consumer/item/{module}/{item}")
 async def consumer_item(module: str, item: str) -> dict:
-    """消费侧单条 manifest。文件不存在返回 404（调用方据此判断「无此条目」）。"""
+    """消费侧单条 manifest。文件不存在返回 404（调用方据此判断「无此条目」）。
+
+    store 已填充时读 PG（保存即生效）；否则走 consumer_cache（read-through +
+    写失效），404 也会被缓存，不再重复打网络。
+    """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     safe = safe_item_id(item)
     if not safe:
         raise HTTPException(status_code=400, detail="invalid item id")
+    import marketplace_store as store
+
+    if await store.is_populated():
+        alt = item.replace(".", "/")
+        row = await store.get_item(module, item) or await store.get_item(module, alt)
+        if row is None or not isinstance(row.get("manifest"), dict):
+            raise HTTPException(status_code=404, detail="item not found")
+        return row["manifest"]
+    from . import consumer_cache
+
     try:
-        data = await _fetch_consumer_raw(item_path(module, safe))
+        data, _stale = await consumer_cache.get_raw(item_path(module, safe))
     except GitClientError as exc:
         if "HTTP 404" in str(exc):
             raise HTTPException(status_code=404, detail="item not found")
         raise HTTPException(status_code=502, detail=str(exc))
+    if data is None:
+        raise HTTPException(status_code=404, detail="item not found")
     if not isinstance(data, dict):
         raise HTTPException(status_code=502, detail="manifest is not an object")
     return data
@@ -460,7 +301,7 @@ async def consumer_version() -> dict:
     """节点程序版本信息：返回 version.json（消费侧视图）。
 
     读 node_release_catalog 的内存快照（refresh 定时同步）；未同步过时现拉一次。
-    不暴露 test_version 草稿：``_refresh_node_release_marker`` 已在写入侧排除。
+    不暴露 test_version 草稿：publisher 渲染 version.json 时已在写入侧排除。
     """
     import node_release_catalog as nrc
 
@@ -520,12 +361,14 @@ async def consumer_mobile_version() -> dict:
 
 # ── source config（仓库源 / 同步策略 / 代理）─────────────────────────────────
 #
-# 挂在公开 router 而不是 admin_router：admin_router 只在已配 token 时挂载，而“配
-# token”本身就要走这里，否则第一次部署会陷入鸡生蛋。鉴权仍是平台管理员。
+# 挂在公开 router 而不是 admin_router：admin_router 的端点在未配 token 时被
+# _require_market_writable 挡成 404，而“配 token”本身就要走这里，否则第一次
+# 部署会陷入鸡生蛋。鉴权仍是平台管理员。
 
 
 def _effective_view() -> dict:
     settings = mp_config.settings
+    c = mp_config.consumer_settings
     return {
         "repo_url": settings.repo_url,
         "owner": settings.github_owner,
@@ -535,12 +378,18 @@ def _effective_view() -> dict:
         "index_name": settings.index_name,
         "enabled": settings.enabled,
         "writable": settings.writable,
+        # 消费侧（读）生效值：切到 Gitee 镜像后，节点/App 下载与元数据读取都从这里走。
+        "consumer_repo_url": c.repo_url,
+        "consumer_platform": c.platform,
+        "consumer_owner": c.github_owner,
+        "consumer_repo": c.github_repo,
+        "consumer_branch": c.github_branch,
     }
 
 
 @router.get("/admin/source-config")
 async def get_source_config_route(_: User = Depends(_require_admin)) -> dict:
-    """市场源配置：DB 原值 + 已生效值。token 只回「是否已配」，不回明文。"""
+    """市场源配置：DB 原值 + 已生效值。仓库地址看 ``effective``（.env 解析结果）。"""
     source = await get_source_config_async()
     return public_view(source, _effective_view())
 
@@ -549,18 +398,14 @@ async def get_source_config_route(_: User = Depends(_require_admin)) -> dict:
 async def update_source_config_route(
     body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
-    """保存市场源配置并热更新。
+    """保存市场源配置并热更新（部分更新，未传的字段不动）。
 
-    ``repo_url`` 传空串表示回落到内置默认仓库；``github_token`` 传空串表示保持原值
-    （表单不回显明文），传 null 表示清除。保存后立刻 reload，市场无需重启即指向新仓库。
+    接受代理 / 渠道目录同步策略 / 外部榜单同步等字段。``repo_url`` 与
+    ``github_token`` 已不再接受：这两项只在服务端 ``.env`` 配置，patch 里出现也忽略。
+    保存后立刻 reload，无需重启。
     """
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="配置必须是对象")
-    repo_url = str(body.get("repo_url") or "").strip()
-    if repo_url:
-        owner, repo, _branch = mp_config.parse_repo_url(repo_url)
-        if not (owner and repo):
-            raise HTTPException(status_code=400, detail=f"无法解析仓库地址：{repo_url}")
     source = await update_source_config(body)
     mp_config.reload_settings()
     # 渠道目录同步策略也来自这份配置：仓库/周期变了就立刻按新仓库重同步一次。
@@ -581,11 +426,27 @@ async def catalog(
     module: str = Query(...),
     q: str | None = None,
     kind: str | None = None,
+    fresh: bool = Query(False, description="是否绕过服务端 GitHub 读缓存（store 路径下无操作）"),
     _: User = Depends(_require_admin),
 ) -> dict:
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
-    data, _sha = await _read_index(_client(), module)
+    import marketplace_store as store
+
+    if await store.is_populated():
+        # store 即真相源：管理视图保留 hidden（隐藏可逆），只剔 deleted（行已物理删，
+        # 这里天然不存在）。响应附带发布队列计数，前端据此显示「发布中/发布失败」徽标。
+        items = [it for it in await store.list_summaries(module) if it.get("status") != "deleted"]
+        if kind:
+            items = [it for it in items if it.get("kind") == kind]
+        if q:
+            needle = q.lower()
+            items = [it for it in items if needle in str(it).lower()]
+        return {
+            "schema": MARKET_INDEX_SCHEMA, "module": module, "items": items,
+            "updated_at": _now(), "publish": await store.publish_counts(),
+        }
+    data, _sha = await _read_index(_client(), module, use_cache=not fresh)
     items = data.get("items") if isinstance(data.get("items"), list) else []
     # 管理视图保留 hidden：隐藏是可逆操作，管理员要能看到并改回 published。
     # 消费侧（前端直读 raw）自己过滤 hidden/deleted，与这里无关。
@@ -605,6 +466,14 @@ async def get_item(module: str, item: str, _: User = Depends(_require_admin)) ->
     safe = safe_item_id(item)
     if not safe:
         raise HTTPException(status_code=400, detail="invalid item id")
+    import marketplace_store as store
+
+    if await store.is_populated():
+        alt = item.replace(".", "/")
+        row = await store.get_item(module, item) or await store.get_item(module, alt)
+        if row is None:
+            raise HTTPException(status_code=404, detail="item not found")
+        return row["manifest"]
     try:
         data, _sha = await _client().read_json(item_path(module, safe))
     except GitClientError as exc:
@@ -613,20 +482,38 @@ async def get_item(module: str, item: str, _: User = Depends(_require_admin)) ->
 
 
 @admin_router.get("/admin/export")
-async def export(module: str | None = None, _: User = Depends(_require_admin)) -> dict:
+async def export(
+    module: str | None = None,
+    fresh: bool = Query(False, description="是否绕过服务端 GitHub 读缓存（store 路径下无操作）"),
+    _: User = Depends(_require_admin),
+) -> dict:
+    import marketplace_store as store
+
+    if await store.is_populated():
+        mods = [module] if module else list(mp_config.settings.modules)
+        out: dict[str, Any] = {}
+        for mod in mods:
+            if not _valid_module(mod):
+                raise HTTPException(status_code=400, detail=f"unknown module: {mod}")
+            items = await store.list_summaries(mod)
+            out[mod] = {
+                "index": {"schema": MARKET_INDEX_SCHEMA, "module": mod, "items": items, "updated_at": _now()},
+                "manifests": {str(m.get("id")): m for m in await store.list_manifests(mod)},
+            }
+        return {"schema": MARKET_EXPORT_SCHEMA, "exported_modules": mods, "modules": out}
     client = _client()
     mods = [module] if module else list(mp_config.settings.modules)
     out: dict[str, Any] = {}
     for mod in mods:
         if not _valid_module(mod):
             raise HTTPException(status_code=400, detail=f"unknown module: {mod}")
-        index, _sha = await _read_index(client, mod)
+        index, _sha = await _read_index(client, mod, use_cache=not fresh)
         manifests: dict[str, Any] = {}
         for it in index.get("items", []) or []:
             raw_id = str(it.get("id") or "")
             path = it.get("item_path") or item_path(mod, raw_id.replace("/", "."))
             try:
-                data, _s = await client.read_json(path)
+                data, _s = await client.read_json(path, use_cache=not fresh)
                 manifests[raw_id] = data
             except GitClientError:
                 pass
@@ -648,8 +535,12 @@ async def list_exportable_channels(_: User = Depends(_require_admin)) -> dict:
     from db import PostgresClient
     from .channel_template_export import build_manifest
 
-    index, _sha = await _read_index(_client(), "channels")
-    published = {str(item.get("id") or "") for item in (index.get("items") or []) if isinstance(item, dict)}
+    import marketplace_store as store
+    if await store.is_populated():
+        published = {str(item.get("id") or "") for item in await store.list_summaries("channels")}
+    else:
+        index, _sha = await _read_index(_client(), "channels")
+        published = {str(item.get("id") or "") for item in (index.get("items") or []) if isinstance(item, dict)}
 
     items: list[dict] = []
     for name in sorted(await config.Config.get_providers()):
@@ -675,8 +566,9 @@ async def list_exportable_channels(_: User = Depends(_require_admin)) -> dict:
 async def import_current_channels(
     body: dict = Body(default={}), _: User = Depends(_require_admin)
 ) -> dict:
-    """把选中渠道的基础配置发布到市场仓库；从不读取账号。
+    """把选中渠道的基础配置发布为市场模板；从不读取账号。
 
+    落 store 立即生效（保存即对用户可见），GitHub 镜像由后台 publisher 异步推送。
     ``body.providers`` 为空/缺省时导出全部（脚本与旧调用方沿用这一行为）。
     """
     import config
@@ -684,9 +576,8 @@ async def import_current_channels(
     from limit_policy_store import get_effective_provider_policy
     from .channel_template_export import build_manifest, resolve_requested_providers
 
-    client = _client()
-    index, _sha = await _read_index(client, "channels")
-    by_id = {str(item.get("id")): item for item in (index.get("items") or []) if isinstance(item, dict)}
+    import marketplace_store as store
+
     written: list[str] = []
     failed: list[dict] = []
     available = set(await config.Config.get_providers())
@@ -706,124 +597,70 @@ async def import_current_channels(
             if errors:
                 failed.append({"provider": name, "errors": errors})
                 continue
-            safe = safe_item_id(str(manifest["id"]).replace("/", "."))
-            await client.write_json(item_path("channels", safe), manifest, f"market(channels): import {name}")
-            by_id[str(manifest["id"])] = index_summary("channels", manifest)
+            await store.upsert_item("channels", manifest)
             written.append(str(manifest["id"]))
-        except GitClientError as exc:
-            # 网络/权限类错误（含 token 缺 Contents 写权限的 403）：逐条记下，不中断其余渠道。
-            failed.append({"provider": name, "errors": [_explain_git_write_error(str(exc))]})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 逐条记下，不中断其余渠道
             failed.append({"provider": name, "errors": [str(exc)]})
-    # 一条都没写成功就别再去碰 index/marker：没有写权限时那只会再抛一次 403，
-    # 且把可执行的逐条错误信息吞成不透明的 500。
+
+    summaries = await store.list_summaries("channels")
+    publish = await store.publish_counts()
     if not written:
         return {
-            "written": [],
-            "failed": failed,
-            "index_count": len(by_id),
-            "error": _explain_write_failures(failed),
+            "written": [], "failed": failed, "index_count": len(summaries),
+            "error": _explain_write_failures(failed), "publish": publish,
         }
-    index.update({
-        "schema": MARKET_INDEX_SCHEMA,
-        "module": "channels",
-        "updated_at": _now(),
-        "items": sorted(by_id.values(), key=lambda item: str(item.get("id") or "")),
-    })
-    try:
-        await client.write_json(index_path("channels", mp_config.settings.index_name), index, "market(channels): import current providers")
-    except GitClientError as exc:
-        # 条目已写但 index 没更新：如实返回，前端据此提示「已写 N 条但目录更新失败」。
-        return {
-            "written": written,
-            "failed": failed,
-            "index_count": len(by_id),
-            "error": f"渠道模板已写入，但目录更新失败：{_explain_git_write_error(str(exc))}",
-        }
-    try:
-        await _touch_market_marker(client, "channels")
-    except GitClientError as exc:
-        return {
-            "written": written,
-            "failed": failed,
-            "index_count": len(index["items"]),
-            "error": f"渠道模板和目录已写入，但市场标记更新失败：{_explain_git_write_error(str(exc))}",
-        }
-    await _refresh_channel_catalog_if_needed("channels")
-    return {"written": written, "failed": failed, "index_count": len(index["items"])}
+    return {
+        "written": written, "failed": failed,
+        "index_count": len(summaries), "publish": publish,
+    }
 
 
 async def _run_channel_import_job(job_id: str, providers: list[str], overwrite: bool) -> None:
-    """后台顺序导入渠道模板并持续更新内存 job 状态。"""
+    """后台顺序导入渠道模板并持续更新内存 job 状态。
+
+    写的是 PG 编辑真相源（每条一个事务，本地立即生效），GitHub 镜像由 publisher
+    异步推送。因此这里不再有 finalizing_index / finalizing_marker 这类「等仓库」
+    阶段，也不再需要 ``apply_authoritative_manifests``——store 写完即是权威。
+    """
     import config
     from db import PostgresClient
     from limit_policy_store import get_effective_provider_policy
     from . import channel_import_jobs
     from .channel_template_export import build_manifest
 
-    client = _client()
-    try:
-        async with _marketplace_channels_write_lock:
-            channel_import_jobs.set_phase(job_id, "importing")
-            index, _sha = await _read_index(client, "channels")
-            by_id = {str(item.get("id")): item for item in (index.get("items") or []) if isinstance(item, dict)}
-            changed = False
-            for name in providers:
-                channel_import_jobs.set_item(job_id, name, "importing")
-                try:
-                    cfg = await PostgresClient.get_provider_base_config(name)
-                    if not isinstance(cfg, dict):
-                        raise ValueError("渠道基础配置不存在")
-                    policy = await get_effective_provider_policy(name, refresh=True)
-                    manifest = build_manifest(name, cfg, policy)
-                    template_id = str(manifest.get("id") or "")
-                    errors = validate_manifest("channels", manifest)
-                    if errors:
-                        raise ValueError("；".join(errors))
-                    if template_id in by_id and not overwrite:
-                        channel_import_jobs.set_item(job_id, name, "skipped", template_id=template_id)
-                        continue
-                    safe = safe_item_id(template_id.replace("/", "."))
-                    if not safe:
-                        raise ValueError("模板 id 非法")
-                    await client.write_json(item_path("channels", safe), manifest, f"market(channels): import {name}")
-                    by_id[template_id] = index_summary("channels", manifest)
-                    changed = True
-                    channel_import_jobs.set_item(job_id, name, "written", template_id=template_id)
-                except GitClientError as exc:
-                    channel_import_jobs.set_item(job_id, name, "failed", error=_explain_git_write_error(str(exc)))
-                except Exception as exc:  # noqa: BLE001
-                    channel_import_jobs.set_item(job_id, name, "failed", error=str(exc))
+    import marketplace_store as store
 
-            job = channel_import_jobs.get_job(job_id)
-            if job is None:
-                return
-            if changed:
-                channel_import_jobs.set_phase(job_id, "finalizing_index")
-                index.update({
-                    "schema": MARKET_INDEX_SCHEMA,
-                    "module": "channels",
-                    "updated_at": _now(),
-                    "items": sorted(by_id.values(), key=lambda item: str(item.get("id") or "")),
-                })
-                await client.write_json(
-                    index_path("channels", mp_config.settings.index_name),
-                    index,
-                    "market(channels): import selected providers",
-                )
-                channel_import_jobs.set_phase(job_id, "finalizing_marker")
-                await _touch_market_marker(client, "channels")
-                channel_import_jobs.set_phase(job_id, "refreshing_catalog")
-                from . import channel_catalog
-                refresh_result = await channel_catalog.refresh()
-                warning = "" if refresh_result.get("ok") else str(refresh_result.get("error") or "渠道目录缓存刷新失败")
-            else:
-                warning = ""
-            channel_import_jobs.mark_done(job_id, warning=warning)
+    try:
+        channel_import_jobs.set_phase(job_id, "importing")
+        existing = {row["item_id"] for row in await store.list_summaries("channels")}
+        for name in providers:
+            channel_import_jobs.set_item(job_id, name, "importing")
+            try:
+                cfg = await PostgresClient.get_provider_base_config(name)
+                if not isinstance(cfg, dict):
+                    raise ValueError("渠道基础配置不存在")
+                policy = await get_effective_provider_policy(name, refresh=True)
+                manifest = build_manifest(name, cfg, policy)
+                template_id = str(manifest.get("id") or "")
+                errors = validate_manifest("channels", manifest)
+                if errors:
+                    raise ValueError("；".join(errors))
+                if template_id in existing and not overwrite:
+                    channel_import_jobs.set_item(job_id, name, "skipped", template_id=template_id)
+                    continue
+                if not safe_item_id(template_id.replace("/", ".")):
+                    raise ValueError("模板 id 非法")
+                await store.upsert_item("channels", manifest)
+                existing.add(template_id)
+                channel_import_jobs.set_item(job_id, name, "written", template_id=template_id)
+            except Exception as exc:  # noqa: BLE001
+                channel_import_jobs.set_item(job_id, name, "failed", error=str(exc))
+
+        if channel_import_jobs.get_job(job_id) is None:
+            return
+        channel_import_jobs.mark_done(job_id, warning="")
     except asyncio.CancelledError:
         raise
-    except GitClientError as exc:
-        channel_import_jobs.mark_failed(job_id, _explain_git_write_error(str(exc)))
     except Exception as exc:  # noqa: BLE001
         channel_import_jobs.mark_failed(job_id, str(exc))
 
@@ -887,86 +724,46 @@ async def batch_delete_channel_templates(
     if not requested:
         raise HTTPException(status_code=400, detail="请至少选择一个渠道模板")
 
-    client = _client()
+    import marketplace_store as store
+
     deleted: list[str] = []
     failed: list[dict] = []
     results: list[dict] = []
     warnings: list[str] = []
-    index_updated = False
-    marker_updated = False
-    catalog_refreshed = False
 
-    async with _marketplace_channels_write_lock:
-        index, _sha = await _read_index(client, "channels")
-        rows = [item for item in (index.get("items") or []) if isinstance(item, dict)]
-        by_id = {str(item.get("id") or ""): item for item in rows}
-        successful_ids: set[str] = set()
-        for requested_id in requested:
-            canonical = requested_id if requested_id in by_id else requested_id.replace(".", "/")
-            if canonical not in by_id:
-                error = "模板不在渠道目录中"
-                failed.append({"id": requested_id, "error": error, "phase": "lookup"})
-                results.append({"id": requested_id, "ok": False, "error": error, "phase": "lookup"})
-                continue
-            safe = safe_item_id(canonical.replace("/", "."))
-            if not safe:
-                error = "模板 id 非法"
-                failed.append({"id": canonical, "error": error, "phase": "validate"})
-                results.append({"id": canonical, "ok": False, "error": error, "phase": "validate"})
-                continue
-            try:
-                # False=manifest 已不存在，仍视为幂等成功，顺便修复悬空 index。
-                await client.delete_file(item_path("channels", safe), f"market(channels): batch delete {canonical}")
-                successful_ids.add(canonical)
-                deleted.append(canonical)
-                results.append({"id": canonical, "ok": True})
-            except GitClientError as exc:
-                error = _explain_git_write_error(str(exc))
-                failed.append({"id": canonical, "error": error, "phase": "manifest"})
-                results.append({"id": canonical, "ok": False, "error": error, "phase": "manifest"})
+    summaries = await store.list_summaries("channels")
+    by_id = {str(row.get("id") or ""): row for row in summaries}
+    for requested_id in requested:
+        canonical = requested_id if requested_id in by_id else requested_id.replace(".", "/")
+        if canonical not in by_id:
+            error = "模板不在渠道目录中"
+            failed.append({"id": requested_id, "error": error, "phase": "lookup"})
+            results.append({"id": requested_id, "ok": False, "error": error, "phase": "lookup"})
+            continue
+        if not safe_item_id(canonical.replace("/", ".")):
+            error = "模板 id 非法"
+            failed.append({"id": canonical, "error": error, "phase": "validate"})
+            results.append({"id": canonical, "ok": False, "error": error, "phase": "validate"})
+            continue
+        try:
+            await store.delete_item("channels", canonical, hard=True)
+            deleted.append(canonical)
+            results.append({"id": canonical, "ok": True})
+        except Exception as exc:  # noqa: BLE001 - 逐条记错，不中断其余删除
+            error = str(exc)
+            failed.append({"id": canonical, "error": error, "phase": "store"})
+            results.append({"id": canonical, "ok": False, "error": error, "phase": "store"})
 
-        if successful_ids:
-            index.update({
-                "schema": MARKET_INDEX_SCHEMA,
-                "module": "channels",
-                "updated_at": _now(),
-                "items": sorted(
-                    [item for item in rows if str(item.get("id") or "") not in successful_ids],
-                    key=lambda item: str(item.get("id") or ""),
-                ),
-            })
-            try:
-                await client.write_json(
-                    index_path("channels", mp_config.settings.index_name),
-                    index,
-                    "market(channels): batch delete templates",
-                )
-                index_updated = True
-            except GitClientError as exc:
-                error = _explain_git_write_error(str(exc))
-                return {
-                    "ok": False, "phase": "index", "requested": len(requested),
-                    "deleted": deleted, "failed": failed, "results": results, "count": len(deleted),
-                    "index_updated": False, "marker_updated": False, "catalog_refreshed": False,
-                    "warnings": [f"模板文件已删除，但目录更新失败：{error}"],
-                }
-            try:
-                await _touch_market_marker(client, "channels")
-                marker_updated = True
-            except GitClientError as exc:
-                warnings.append(f"市场标记更新失败：{_explain_git_write_error(str(exc))}")
-            from . import channel_catalog
-            refreshed = await channel_catalog.refresh()
-            catalog_refreshed = bool(refreshed.get("ok"))
-            if not catalog_refreshed:
-                warnings.append(f"渠道目录缓存刷新失败：{refreshed.get('error') or '未知错误'}")
-
+    # index_updated / marker_updated / catalog_refreshed 是发布镜像的三件事，现在都由
+    # publisher 异步完成。删除一旦落 PG 就已生效（本地消费侧立即可见），因此这里按
+    # 「已受理」返回 true，仓库侧进展看 publish 计数与 /admin/publish-jobs。
     return {
-        "ok": not failed and not warnings,
+        "ok": not failed,
         "requested": len(requested), "deleted": deleted, "failed": failed,
-        "results": results, "count": len(deleted), "index_updated": index_updated,
-        "marker_updated": marker_updated, "catalog_refreshed": catalog_refreshed,
+        "results": results, "count": len(deleted), "index_updated": bool(deleted),
+        "marker_updated": bool(deleted), "catalog_refreshed": bool(deleted),
         "warnings": warnings,
+        "publish": await store.publish_counts(),
     }
 
 
@@ -980,7 +777,7 @@ async def upload_node_version(
     files: list[UploadFile] = File(...),
     _: User = Depends(_require_admin),
 ) -> dict:
-    """第①阶段：收文件、识别、暂存临时目录、起后台第②阶段转传 GitHub。
+    """第①阶段：收文件、识别、暂存临时目录、起后台第②阶段写入市场仓库。
 
     立即返回 ``{job_id}``，前端轮询 ``/admin/node-versions/upload/{job_id}`` 看进度。
     """
@@ -999,7 +796,8 @@ async def upload_node_version(
 
     from . import upload_jobs
 
-    max_bytes = 500 * 1024 * 1024
+    # 入仓单文件上限：GitHub blob 硬限 100MB（>50MB 已有警告），95MB 留 base64 膨胀余量。
+    max_bytes = 95 * 1024 * 1024
     files_meta: list[dict] = []
     seen: set[tuple] = set()
     job_id = upload_jobs.create_job(version, [])
@@ -1025,7 +823,7 @@ async def upload_node_version(
                 size += len(chunk)
                 if size > max_bytes:
                     upload_jobs.cleanup_job(job_id)
-                    raise HTTPException(status_code=413, detail=f"单文件不能超过 500MB：{filename}")
+                    raise HTTPException(status_code=413, detail=f"单文件不能超过 95MB（入仓存储受 git blob 上限约束）：{filename}")
                 fh.write(chunk)
                 received += len(chunk)
                 upload_jobs.set_received(job_id, received)
@@ -1052,8 +850,15 @@ async def upload_node_version(
 
 
 async def _run_github_transfer(job_id: str) -> None:
-    """第②阶段后台任务：逐个把临时文件转传到 GitHub Release，写 manifest/index。"""
+    """第②阶段后台任务：逐个把临时文件写入市场仓库，写 manifest/index。
+
+    发行资产直接提交进 ``node-releases/{version}/files/``（git blob），不再走
+    GitHub Release 附件——Release 附件不属于 git 对象，Gitee 镜像同步搬不过来。
+    manifest asset 记仓库相对路径 ``repo_path``，消费端按自己的平台渲染绝对地址。
+    """
     from . import upload_jobs
+    import marketplace_store as store
+
     job = upload_jobs.get_job(job_id)
     if job is None:
         return
@@ -1065,43 +870,55 @@ async def _run_github_transfer(job_id: str) -> None:
     test_version = bool(job.get("test_version"))
 
     try:
-        release = await client.get_or_create_release(
-            tag, tag, version_notes, prerelease=test_version, draft=(status == "draft")
-        )
-        existing_assets = release.get("assets") or []
         new_assets: list[dict] = []
-        # 上一轮已成功的资产（重试时从 manifest 读回，避免重复传）。先尝试读已存 manifest。
+        # 上一轮已成功的资产（重试时读回，避免重复写）。真相源是 store；store 里没有
+        # （旧部署 / bootstrap 前）才回落读仓库里的 release manifest。
         item_id = f"node-suite-{version}"
         release_path = f"node-releases/{version}/manifest.json"
-        existing_manifest = await client.read_json_or_none(release_path)
         prior_assets: list[dict] = []
-        if existing_manifest and isinstance(existing_manifest[0], dict):
-            prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
+        prior_row = await store.get_item("node-versions", item_id)
+        if prior_row and isinstance(prior_row.get("manifest"), dict):
+            prior_assets = [a for a in (prior_row["manifest"].get("assets") or []) if isinstance(a, dict)]
+        if not prior_assets:
+            existing_manifest = await client.read_json_or_none(release_path)
+            if existing_manifest and isinstance(existing_manifest[0], dict):
+                prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
         prior_by_key = {(a.get("role"), a.get("platform"), a.get("arch")): a for a in prior_assets}
 
         for f in job["files"]:
             if f["state"] == "done":
-                # 已成功的（重试场景），直接沿用 prior asset。
+                # 已成功的重试场景：优先沿用 store/release manifest 的 asset；如果上轮
+                # 恰好在二进制写完、store 提交前失败，两边都没有 manifest，就从仍在
+                # 临时目录的文件重算 digest/元数据（否则已入仓文件会从新 manifest 丢失）。
                 pa = prior_by_key.get((f["role"], f["platform"], f["arch"]))
+                if pa is None and os.path.isfile(f.get("tmp_path") or ""):
+                    with open(f["tmp_path"], "rb") as fh:
+                        prior_data = fh.read()
+                    pa = {
+                        "filename": f["filename"], "component": _component_for_role(f["role"]),
+                        "role": f["role"], "platform": f["platform"], "arch": f["arch"],
+                        "format": "tar.gz" if f["role"] == "runtime" else "executable",
+                        "repo_path": f"node-releases/{version}/files/{f['filename']}",
+                        "digest": "sha256:" + hashlib.sha256(prior_data).hexdigest(),
+                        "size_bytes": int(f.get("size") or len(prior_data)),
+                    }
                 if pa:
                     new_assets.append(pa)
                 continue
             f["state"] = "uploading"
             upload_jobs.set_file_state(job_id, f["filename"], "uploading")
             try:
-                existing = next((a for a in existing_assets if a.get("name") == f["filename"]), None)
-                if existing and existing.get("id"):
-                    await client.delete_release_asset(int(existing["id"]))
                 with open(f["tmp_path"], "rb") as fh:
                     data = fh.read()
-                asset = await client.upload_release_asset(release, f["filename"], data, f.get("content_type") or "application/octet-stream")
+                repo_path = f"node-releases/{version}/files/{f['filename']}"
+                await client.write_bytes(repo_path, data, f"market(node-versions): asset {f['filename']}")
                 new_assets.append({
                     "filename": f["filename"], "component": _component_for_role(f["role"]),
                     "role": f["role"], "platform": f["platform"], "arch": f["arch"],
                     "format": "tar.gz" if f["role"] == "runtime" else "executable",
-                    "download_url": asset.get("browser_download_url"),
+                    "repo_path": repo_path,
                     "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
-                    "size_bytes": f["size"], "asset_id": asset.get("id"),
+                    "size_bytes": f["size"],
                 })
                 upload_jobs.set_file_state(job_id, f["filename"], "done")
             except Exception as exc:  # noqa: BLE001
@@ -1110,12 +927,13 @@ async def _run_github_transfer(job_id: str) -> None:
 
         failed = [f for f in upload_jobs.get_job(job_id)["files"] if f["state"] == "failed"]
         if failed:
-            upload_jobs.mark_failed(job_id, f"{len(failed)} 个文件转传 GitHub 失败")
+            upload_jobs.mark_failed(job_id, f"{len(failed)} 个文件写入仓库失败")
             return
 
-        # 全部成功：finalizing —— 写 manifest / index / version.json。
+        # 全部成功：finalizing —— manifest 落 store（编辑真相源），仓库镜像
+        # （release manifest / item 文件 / index / marker / version.json）由
+        # publisher 异步推送。二进制资产已在上面直传 GitHub。
         job["phase"] = "finalizing"
-        safe = safe_item_id(item_id)
         by_key = {(a.get("role"), a.get("platform"), a.get("arch")): a for a in prior_assets}
         for asset in new_assets:
             by_key[(asset["role"], asset["platform"], asset["arch"])] = asset
@@ -1131,16 +949,7 @@ async def _run_github_transfer(job_id: str) -> None:
         if errors:
             upload_jobs.mark_failed(job_id, "manifest 校验失败: " + "; ".join(errors))
             return
-        await client.write_json(release_path, manifest, f"market(node-versions): release {item_id}")
-        await client.write_json(item_path("node-versions", safe), manifest, f"market(node-versions): publish {item_id}")
-        index, _sha = await _read_index(client, "node-versions")
-        items = [item for item in (index.get("items") or []) if item.get("id") != item_id]
-        if status == "published":
-            items.append(index_summary("node-versions", manifest))
-        index.update({"schema": MARKET_INDEX_SCHEMA, "module": "node-versions", "updated_at": _now(), "items": sorted(items, key=lambda item: str(item.get("id") or ""))})
-        await client.write_json(index_path("node-versions", mp_config.settings.index_name), index, f"market(node-versions): index {item_id}")
-        await _touch_market_marker(client, "node-versions")
-        await _refresh_node_release_marker(client)
+        await store.upsert_item("node-versions", manifest)
         upload_jobs.mark_done(job_id)
         upload_jobs.cleanup_job(job_id)
     except asyncio.CancelledError:
@@ -1198,22 +1007,29 @@ async def upload_mobile_version(
     version_notes: str = Form(...),
     status: str = Form("published"),
     ios_store_url: str = Form(""),
-    files: list[UploadFile] = File(...),
+    files: list[UploadFile] | None = File(None),
+    download_url: str = Form(""),
     _: User = Depends(_require_admin),
 ) -> dict:
-    """第①阶段：收 APK、识别、暂存，起后台第②阶段转传 GitHub。
+    """第①阶段：收 APK 或外链地址、识别、暂存，起后台第②阶段。
+
+    两种模式二选一：
+    - 文件模式：拖 APK 进来，第②阶段把二进制入仓（``mobile-releases/<v>/files/``，
+      受 GitHub blob 100MB 上限约束，路由侧限 95MB）。
+    - URL 模式：填外部下载地址，APK 由管理员自行托管；第②阶段只下载校验 sha256，
+      manifest 记 ``download_url``（不入仓），绕开 GitHub Contents API 对大文件
+      base64 请求体的 ~50MB 限制。适合大 APK。
 
     立即返回 ``{job_id}``，前端轮询 ``/admin/mobile-versions/upload/{job_id}``。
     """
     version = version.strip()
     status = status.strip() or "published"
     ios_store_url = ios_store_url.strip()
+    download_url = download_url.strip()
     if not version:
         raise HTTPException(status_code=400, detail="version 必填")
     if status not in ("draft", "published"):
         raise HTTPException(status_code=400, detail="status 必须为 draft 或 published")
-    if not files:
-        raise HTTPException(status_code=400, detail="至少上传一个移动端发行文件（APK）")
 
     from .validator import _is_mobile_version, is_https_url
     if not _is_mobile_version(version):
@@ -1223,55 +1039,95 @@ async def upload_mobile_version(
 
     from . import upload_jobs
 
-    max_bytes = 500 * 1024 * 1024
+    has_files = bool(files)
+    has_url = bool(download_url)
+    if has_files and has_url:
+        raise HTTPException(status_code=400, detail="不能同时上传 APK 文件与填写外部下载地址，请二选一")
+    if not has_files and not has_url:
+        raise HTTPException(status_code=400, detail="必须上传 APK 文件，或填写外部 APK 下载地址")
+
+    if has_url:
+        if not is_https_url(download_url):
+            raise HTTPException(status_code=400, detail="APK 下载地址必须是 HTTPS URL")
+        # 与校验器同口径：禁止带 token/sig 等可能含凭据的 query 字段入库。
+        from .validator import _FORBIDDEN_QUERY_KEYS, _url_query
+        leaked = [k for k in _url_query(download_url) if any(n in k.lower() for n in _FORBIDDEN_QUERY_KEYS)]
+        if leaked:
+            raise HTTPException(
+                status_code=400,
+                detail=f"下载地址不得携带可能含 token 的 query 字段: {sorted(set(leaked))}",
+            )
+        # URL basename 若符合命名契约，其内嵌版本必须与表单一致（同文件模式口径）。
+        from urllib.parse import unquote
+        basename = unquote(download_url.rstrip("/").rsplit("/", 1)[-1]) if "/" in download_url else ""
+        url_ident = identify_mobile_asset(basename) if basename else {}
+        if url_ident and url_ident["version"] != version:
+            raise HTTPException(
+                status_code=400,
+                detail=f"下载地址文件名版本「{url_ident['version']}」与填写的版本「{version}」不一致",
+            )
+
+    # 文件模式入仓单文件上限（GitHub blob 硬限 100MB）。URL 模式另有 2GB 下载上限。
+    max_bytes = 95 * 1024 * 1024
     files_meta: list[dict] = []
     seen: set[str] = set()
     job_id = upload_jobs.create_job(version, [])
-    tmpdir = upload_jobs.tmp_dir(job_id)
-    os.makedirs(tmpdir, exist_ok=True)
 
-    for upload in files:
-        filename = (upload.filename or "").strip()
-        ident = identify_mobile_asset(filename)
-        if not ident:
-            upload_jobs.cleanup_job(job_id)
-            raise HTTPException(
-                status_code=400,
-                detail=f"无法识别文件「{filename or '(空)'}」；文件名必须为 ai-lubricant-<版本>-android.apk",
-            )
-        # 文件名里的版本号必须与表单一致，否则 App 装上后自报版本与发布版本对不上。
-        if ident["version"] != version:
-            upload_jobs.cleanup_job(job_id)
-            raise HTTPException(
-                status_code=400,
-                detail=f"文件名版本「{ident['version']}」与填写的版本「{version}」不一致",
-            )
-        if ident["platform"] in seen:
-            upload_jobs.cleanup_job(job_id)
-            raise HTTPException(status_code=400, detail=f"重复资产「{filename}」（platform 相同）")
-        seen.add(ident["platform"])
-        out_path = upload_jobs.tmp_path_for(job_id, filename)
-        size = 0
-        with open(out_path, "wb") as fh:
-            while True:
-                chunk = await upload.read(1024 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > max_bytes:
-                    upload_jobs.cleanup_job(job_id)
-                    raise HTTPException(status_code=400, detail=f"文件过大（>500MB）：{filename}")
-                fh.write(chunk)
-        if size == 0:
-            upload_jobs.cleanup_job(job_id)
-            raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
+    if has_url:
+        # URL 模式：第①阶段不收文件，只记一条伪文件条目；第②阶段下载到 tmp_path 再算 hash。
         files_meta.append({
-            "filename": filename, "platform": ident["platform"], "format": ident["format"],
-            # upload_jobs 的进度视图按 role/platform/arch 展示，这里填成移动端口径的占位值。
+            "filename": f"ai-lubricant-{version}-android.apk",
+            "platform": "android", "format": "apk",
             "role": "mobile-app", "arch": "universal",
-            "size": size, "tmp_path": out_path,
-            "content_type": upload.content_type or "application/vnd.android.package-archive",
+            "size": 0, "tmp_path": "",
+            "content_type": "application/vnd.android.package-archive",
+            "source": "url", "download_url": download_url,
         })
+    else:
+        tmpdir = upload_jobs.tmp_dir(job_id)
+        os.makedirs(tmpdir, exist_ok=True)
+        for upload in files:
+            filename = (upload.filename or "").strip()
+            ident = identify_mobile_asset(filename)
+            if not ident:
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"无法识别文件「{filename or '(空)'}」；文件名必须为 ai-lubricant-<版本>-android.apk",
+                )
+            # 文件名里的版本号必须与表单一致，否则 App 装上后自报版本与发布版本对不上。
+            if ident["version"] != version:
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"文件名版本「{ident['version']}」与填写的版本「{version}」不一致",
+                )
+            if ident["platform"] in seen:
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(status_code=400, detail=f"重复资产「{filename}」（platform 相同）")
+            seen.add(ident["platform"])
+            out_path = upload_jobs.tmp_path_for(job_id, filename)
+            size = 0
+            with open(out_path, "wb") as fh:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_bytes:
+                        upload_jobs.cleanup_job(job_id)
+                        raise HTTPException(status_code=413, detail=f"文件过大（>95MB，入仓存储受 git blob 上限约束）：{filename}")
+                    fh.write(chunk)
+            if size == 0:
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
+            files_meta.append({
+                "filename": filename, "platform": ident["platform"], "format": ident["format"],
+                # upload_jobs 的进度视图按 role/platform/arch 展示，这里填成移动端口径的占位值。
+                "role": "mobile-app", "arch": "universal",
+                "size": size, "tmp_path": out_path,
+                "content_type": upload.content_type or "application/vnd.android.package-archive",
+            })
 
     job = upload_jobs.get_job(job_id)
     upload_jobs.set_files(job_id, files_meta)
@@ -1284,9 +1140,89 @@ async def upload_mobile_version(
     return {"job_id": job_id}
 
 
+# APK 外链下载上限：APK 实际几十 MB，2GB 留足余量；超过即中断（防恶意/错配 URL
+# 把无限流灌进临时盘）。流式写盘 + sha256，不占内存。
+_MOBILE_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+# APK 是 ZIP 容器，首 4 字节必为本地文件头魔数。
+_ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
+
+
+def _mobile_url_asset(f: dict, digest: str, size: int) -> dict:
+    """URL 模式的 asset 形态：只记 download_url，无 repo_path（外链不入仓）。"""
+    return {
+        "filename": f["filename"], "platform": f["platform"], "format": f["format"],
+        "download_url": f["download_url"],
+        "digest": digest,
+        "size_bytes": size,
+    }
+
+
+async def _fetch_url_to_file(
+    url: str,
+    dest_path: str,
+    *,
+    proxy_config_id: str | None,
+    max_bytes: int = _MOBILE_URL_MAX_BYTES,
+    timeout_seconds: float = 600.0,
+) -> tuple[int, str]:
+    """流式下载外链 APK 到 ``dest_path``，边下边算 sha256，返回 ``(字节数, hex digest)``。
+
+    经资源中心配置的市场代理出网（与 github.py 同口径）；HTTPS 强制由调用方保证。
+    嗅探首 4 字节必须是 ZIP 本地文件头魔数（APK 即 ZIP），否则报「不是有效 APK」。
+    超过 ``max_bytes`` 立即中断并报错。
+
+    SSRF 取舍：服务端会主动 GET 管理员填写的 URL（可能指向内网对象存储/MinIO），
+    缓解 = 仅 ``_require_admin`` 可用 + HTTPS 强制 + 禁 token 类 query 字段，不禁私网。
+    """
+    from providers.proxy_manager import get_proxy_manager
+
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    magic_checked = False
+    magic_prefix = bytearray()
+    resp = await get_proxy_manager().request(
+        url=url,
+        method="GET",
+        headers={"User-Agent": "ai-lubricant-marketplace"},
+        timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        proxy_config_id=proxy_config_id,
+    )
+    try:
+        if resp.status < 200 or resp.status >= 300:
+            raise RuntimeError(f"下载失败（HTTP {resp.status}）")
+        with open(dest_path, "wb") as fh:
+            async for chunk in resp.iter_any():
+                if not magic_checked:
+                    # APK 是 ZIP 容器，文件头必为 PK\x03\x04。网络层可能把魔数拆进
+                    # 多个 chunk，攒够 4 字节再判；所有 chunk 照常写盘，不因嗅探丢字节。
+                    magic_prefix.extend(chunk[: max(0, 4 - len(magic_prefix))])
+                    if len(magic_prefix) >= 4:
+                        if bytes(magic_prefix) != _ZIP_LOCAL_HEADER_MAGIC:
+                            raise RuntimeError("下载内容不是有效的 APK 文件（缺少 ZIP 头）")
+                        magic_checked = True
+                fh.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+                if size > max_bytes:
+                    raise RuntimeError(f"下载内容超过 {max_bytes // (1024 * 1024)}MB 上限")
+        if not magic_checked:
+            raise RuntimeError("下载内容不是有效的 APK 文件（缺少 ZIP 头）")
+        return size, digest.hexdigest()
+    finally:
+        await resp.__aexit__(None, None, None)
+
+
 async def _run_mobile_github_transfer(job_id: str) -> None:
-    """第②阶段后台任务：APK 转传 GitHub Release，写 manifest/index/version.json。"""
+    """第②阶段后台任务：把 APK 落进 manifest（入仓或外链），交由 publisher 镜像。
+
+    文件模式：APK 提交进 ``mobile-releases/{version}/files/``（git blob），asset 记
+    ``repo_path``。URL 模式：下载外链校验 sha256，asset 只记 ``download_url``。
+    两种模式都只把 manifest 落 store，仓库镜像由 publisher 异步推送。
+    """
     from . import upload_jobs
+    import marketplace_store as store
+
     job = upload_jobs.get_job(job_id)
     if job is None:
         return
@@ -1298,55 +1234,79 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
     ios_store_url = job.get("ios_store_url") or ""
 
     try:
-        release = await client.get_or_create_release(
-            tag, tag, version_notes, prerelease=False, draft=(status == "draft")
-        )
-        existing_assets = release.get("assets") or []
         new_assets: list[dict] = []
         item_id = f"mobile-{version}"
         release_path = f"mobile-releases/{version}/manifest.json"
-        existing_manifest = await client.read_json_or_none(release_path)
+        # 与节点侧同口径：prior assets 先读 store，store 没有再回落仓库 release manifest。
         prior_assets: list[dict] = []
-        if existing_manifest and isinstance(existing_manifest[0], dict):
-            prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
+        prior_row = await store.get_item("mobile-versions", item_id)
+        if prior_row and isinstance(prior_row.get("manifest"), dict):
+            prior_assets = [a for a in (prior_row["manifest"].get("assets") or []) if isinstance(a, dict)]
+        if not prior_assets:
+            existing_manifest = await client.read_json_or_none(release_path)
+            if existing_manifest and isinstance(existing_manifest[0], dict):
+                prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
         prior_by_key = {a.get("platform"): a for a in prior_assets}
 
         for f in job["files"]:
             if f["state"] == "done":
+                # 与节点侧同口径：prior 缺失（上轮在 store 提交前失败）时从暂存 APK 重算。
                 pa = prior_by_key.get(f.get("platform"))
+                if pa is None and os.path.isfile(f.get("tmp_path") or ""):
+                    with open(f["tmp_path"], "rb") as fh:
+                        prior_data = fh.read()
+                    prior_digest = "sha256:" + hashlib.sha256(prior_data).hexdigest()
+                    prior_size = int(f.get("size") or len(prior_data))
+                    if f.get("source") == "url":
+                        pa = _mobile_url_asset(f, prior_digest, prior_size)
+                    else:
+                        pa = {
+                            "filename": f["filename"], "platform": f["platform"], "format": f["format"],
+                            "repo_path": f"mobile-releases/{version}/files/{f['filename']}",
+                            "digest": prior_digest,
+                            "size_bytes": prior_size,
+                        }
                 if pa:
                     new_assets.append(pa)
                 continue
             f["state"] = "uploading"
             upload_jobs.set_file_state(job_id, f["filename"], "uploading")
             try:
-                existing = next((a for a in existing_assets if a.get("name") == f["filename"]), None)
-                if existing and existing.get("id"):
-                    await client.delete_release_asset(int(existing["id"]))
-                with open(f["tmp_path"], "rb") as fh:
-                    data = fh.read()
-                asset = await client.upload_release_asset(
-                    release, f["filename"], data,
-                    f.get("content_type") or "application/vnd.android.package-archive",
-                )
-                new_assets.append({
-                    "filename": f["filename"], "platform": f["platform"], "format": f["format"],
-                    "download_url": asset.get("browser_download_url"),
-                    "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
-                    "size_bytes": f["size"], "asset_id": asset.get("id"),
-                })
+                if f.get("source") == "url":
+                    # URL 模式：流式下载外链 APK 到 tmp 目录，算 sha256 与大小；不入仓。
+                    tmp_path = upload_jobs.tmp_path_for(job_id, f["filename"])
+                    f["tmp_path"] = tmp_path
+                    size, digest_hex = await _fetch_url_to_file(
+                        f["download_url"], tmp_path,
+                        proxy_config_id=mp_config.settings.proxy_id or None,
+                    )
+                    f["size"] = size
+                    new_assets.append(_mobile_url_asset(f, "sha256:" + digest_hex, size))
+                else:
+                    with open(f["tmp_path"], "rb") as fh:
+                        data = fh.read()
+                    repo_path = f"mobile-releases/{version}/files/{f['filename']}"
+                    await client.write_bytes(repo_path, data, f"market(mobile-versions): asset {f['filename']}")
+                    new_assets.append({
+                        "filename": f["filename"], "platform": f["platform"], "format": f["format"],
+                        "repo_path": repo_path,
+                        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                        "size_bytes": f["size"],
+                    })
                 upload_jobs.set_file_state(job_id, f["filename"], "done")
             except Exception as exc:  # noqa: BLE001
+                logger.warning("[marketplace] mobile-versions asset {} failed: {}", f["filename"], exc)
                 upload_jobs.set_file_state(job_id, f["filename"], "failed", str(exc))
                 continue
 
         failed = [f for f in upload_jobs.get_job(job_id)["files"] if f["state"] == "failed"]
         if failed:
-            upload_jobs.mark_failed(job_id, f"{len(failed)} 个文件转传 GitHub 失败")
+            upload_jobs.mark_failed(job_id, f"{len(failed)} 个文件写入仓库失败")
             return
 
+        # 与节点侧同构：manifest 落 store（编辑真相源），仓库镜像（release manifest /
+        # item 文件 / index / marker / version.json）由 publisher 异步推送。APK 已直传。
         job["phase"] = "finalizing"
-        safe = safe_item_id(item_id)
         by_key = {a.get("platform"): a for a in prior_assets}
         for asset in new_assets:
             by_key[asset["platform"]] = asset
@@ -1362,19 +1322,7 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
         if errors:
             upload_jobs.mark_failed(job_id, "manifest 校验失败: " + "; ".join(errors))
             return
-        await client.write_json(release_path, manifest, f"market(mobile-versions): release {item_id}")
-        await client.write_json(item_path("mobile-versions", safe), manifest, f"market(mobile-versions): publish {item_id}")
-        index, _sha = await _read_index(client, "mobile-versions")
-        items = [item for item in (index.get("items") or []) if item.get("id") != item_id]
-        if status == "published":
-            items.append(index_summary("mobile-versions", manifest))
-        index.update({
-            "schema": MARKET_INDEX_SCHEMA, "module": "mobile-versions", "updated_at": _now(),
-            "items": sorted(items, key=lambda item: str(item.get("id") or "")),
-        })
-        await client.write_json(index_path("mobile-versions", mp_config.settings.index_name), index, f"market(mobile-versions): index {item_id}")
-        await _touch_market_marker(client, "mobile-versions")
-        await _refresh_mobile_release_marker(client)
+        await store.upsert_item("mobile-versions", manifest)
         upload_jobs.mark_done(job_id)
         upload_jobs.cleanup_job(job_id)
     except asyncio.CancelledError:
@@ -1430,32 +1378,19 @@ async def upsert(
     if not safe:
         raise HTTPException(status_code=400, detail="invalid item id")
 
-    client = _client()
+    # 落 PG 编辑真相源：保存即生效（本进程消费端立即可见），GitHub 镜像由 publisher
+    # 异步推送（item/index/marker/version.json 一起渲）。零出网，请求毫秒级返回。
+    import marketplace_store as store
+
     try:
-        await client.write_json(
-            item_path(module, safe), manifest, f"market({module}): upsert {manifest.get('id')}"
-        )
-        index, _sha = await _read_index(client, module)
-        items = [it for it in (index.get("items") or []) if it.get("id") != manifest.get("id")]
-        items.append(index_summary(module, manifest))
-        index["schema"] = MARKET_INDEX_SCHEMA
-        index["module"] = module
-        index["items"] = sorted(items, key=lambda x: str(x.get("id")))
-        index["updated_at"] = _now()
-        await client.write_json(
-            index_path(module, mp_config.settings.index_name),
-            index,
-            f"market({module}): index {manifest.get('id')}",
-        )
-    except GitClientError as exc:
-        raise HTTPException(status_code=502, detail=_explain_git_write_error(str(exc)))
-    await _refresh_channel_catalog_if_needed(module)
-    await _touch_market_marker(client, module)
-    if module == "node-versions":
-        await _refresh_node_release_marker(client)
-    if module == "mobile-versions":
-        await _refresh_mobile_release_marker(client)
-    return {"ok": True, "item": index_summary(module, manifest)}
+        row = await store.upsert_item(module, manifest)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "ok": True,
+        "item": row.get("summary") or index_summary(module, manifest),
+        "publish": await store.publish_counts(),
+    }
 
 
 @admin_router.post("/admin/import")
@@ -1465,7 +1400,8 @@ async def import_data(body: dict = Body(...), _: User = Depends(_require_admin))
         raise HTTPException(status_code=400, detail="mode 必须是 merge 或 replace")
 
     normalized = normalize_import_body(body)
-    client = _client()
+    import marketplace_store as store
+
     written: list[str] = []
     deleted: list[str] = []
     failed: list[dict] = []
@@ -1475,11 +1411,9 @@ async def import_data(body: dict = Body(...), _: User = Depends(_require_admin))
             failed.append({"module": module, "id": "*", "errors": ["unknown module"]})
             continue
         incoming = entry.get("manifests") or {}
-        current, _sha = await _read_index(client, module)
-        current_items = current.get("items") if isinstance(current.get("items"), list) else []
 
         # 校验全部；任一无效不写入并记录字段级错误。
-        valid: dict[str, dict] = {}
+        valid: list[dict] = []
         for key, manifest in incoming.items():
             m = {**(manifest or {})}
             m.setdefault("id", key)
@@ -1487,60 +1421,35 @@ async def import_data(body: dict = Body(...), _: User = Depends(_require_admin))
             if errs:
                 failed.append({"module": module, "id": str(m.get("id")), "errors": errs})
                 continue
-            valid[str(m.get("id"))] = m
-
-        next_by_id: dict[str, dict] = {}
-        if mode == "merge":
-            for it in current_items:
-                next_by_id[str(it.get("id"))] = it
-
-        for mid, m in valid.items():
-            safe = safe_item_id(mid.replace("/", "."))
-            if not safe:
-                failed.append({"module": module, "id": mid, "errors": ["invalid id"]})
-                continue
-            try:
-                await client.write_json(item_path(module, safe), m, f"market({module}): import {mid}")
-                next_by_id[mid] = index_summary(module, m)
-                written.append(f"{module}/{mid}")
-            except GitClientError as exc:
-                failed.append({"module": module, "id": mid, "errors": [str(exc)]})
+            valid.append(m)
 
         if mode == "replace":
-            keep = set(valid.keys())
-            for it in current_items:
-                iid = str(it.get("id"))
-                if iid in keep:
-                    continue
-                safe = safe_item_id(iid.replace("/", "."))
-                if not safe:
+            # replace：导入包未包含的现有条目物理删除（hard 语义，资产随 publisher 清理）。
+            keep = {str(m.get("id")) for m in valid}
+            existing_ids = await store.list_item_ids(module)
+            await store.replace_module(module, [m for m in valid if safe_item_id(str(m.get("id")).replace("/", "."))])
+            for mid in sorted(existing_ids - keep):
+                deleted.append(f"{module}/{mid}")
+            for m in valid:
+                if safe_item_id(str(m.get("id")).replace("/", ".")):
+                    written.append(f"{module}/{m.get('id')}")
+        else:
+            # merge：逐条 upsert（已存在的行 revision +1），不删任何现有条目。
+            for m in valid:
+                mid = str(m.get("id"))
+                if not safe_item_id(mid.replace("/", ".")):
+                    failed.append({"module": module, "id": mid, "errors": ["invalid id"]})
                     continue
                 try:
-                    if await client.delete_file(
-                        item_path(module, safe), f"market({module}): replace cleanup {iid}"
-                    ):
-                        deleted.append(f"{module}/{iid}")
-                except GitClientError as exc:
-                    failed.append({"module": module, "id": iid, "errors": [f"cleanup delete failed: {exc}"]})
+                    await store.upsert_item(module, m)
+                    written.append(f"{module}/{mid}")
+                except Exception as exc:  # noqa: BLE001
+                    failed.append({"module": module, "id": mid, "errors": [str(exc)]})
 
-        index = {**current, "schema": MARKET_INDEX_SCHEMA, "module": module}
-        index["items"] = sorted(next_by_id.values(), key=lambda x: str(x.get("id")))
-        index["updated_at"] = _now()
-        try:
-            await client.write_json(
-                index_path(module, mp_config.settings.index_name), index, f"market({module}): import index"
-            )
-        except GitClientError as exc:
-            failed.append({"module": module, "id": "index", "errors": [str(exc)]})
-
-    for changed_module in {item.split("/", 1)[0] for item in [*written, *deleted] if "/" in item}:
-        await _refresh_channel_catalog_if_needed(changed_module)
-        await _touch_market_marker(client, changed_module)
-        if changed_module == "node-versions":
-            await _refresh_node_release_marker(client)
-        if changed_module == "mobile-versions":
-            await _refresh_mobile_release_marker(client)
-    return {"written": written, "deleted": deleted, "failed": failed, "count": len(written)}
+    return {
+        "written": written, "deleted": deleted, "failed": failed,
+        "count": len(written), "publish": await store.publish_counts(),
+    }
 
 
 @admin_router.post("/admin/rebuild-index")
@@ -1548,36 +1457,12 @@ async def rebuild_index(body: dict = Body(default={}), _: User = Depends(_requir
     module = str(body.get("module") or "")
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
-    client = _client()
-    data, _sha = await _read_index(client, module)
-    items = []
-    for it in data.get("items", []) or []:
-        raw_id = str(it.get("id") or "")
-        path = it.get("item_path") or item_path(module, raw_id.replace("/", "."))
-        try:
-            manifest, _s = await client.read_json(path)
-            items.append(index_summary(module, manifest))
-        except GitClientError:
-            pass
-    index = {
-        **data,
-        "schema": MARKET_INDEX_SCHEMA,
-        "module": module,
-        "updated_at": _now(),
-        "items": sorted(items, key=lambda x: str(x.get("id"))),
-    }
-    try:
-        await client.write_json(
-            index_path(module, mp_config.settings.index_name), index, f"market({module}): rebuild index"
-        )
-    except GitClientError as exc:
-        raise HTTPException(status_code=502, detail=_explain_git_write_error(str(exc)))
-    await _touch_market_marker(client, module)
-    if module == "node-versions":
-        await _refresh_node_release_marker(client)
-    if module == "mobile-versions":
-        await _refresh_mobile_release_marker(client)
-    return {"module": module, "count": len(items)}
+    # 从 store 的 manifest 重新计算全部索引行（summary 是写入时的投影，重建就是
+    # 以 manifest 为准重算），index/marker/发行投影由 publisher 镜像。
+    import marketplace_store as store
+
+    count = await store.recompute_summaries(module)
+    return {"module": module, "count": count, "publish": await store.publish_counts()}
 
 
 @admin_router.delete("/admin/items/{module}/{item}")
@@ -1589,37 +1474,60 @@ async def delete_item(
     safe = safe_item_id(item)
     if not safe:
         raise HTTPException(status_code=400, detail="invalid item id")
-    client = _client()
-    data, _sha = await _read_index(client, module)
-    items = data.get("items") if isinstance(data.get("items"), list) else []
-    alt = item.replace(".", "/")
-    exists = any(it.get("id") in (item, alt) for it in items)
-    if not exists:
-        raise HTTPException(status_code=404, detail="not found")
+    # 编辑真相源删行：hard 物理删除（删除前 manifest 进 job payload，publisher 据此
+    # 清理入仓二进制与 release manifest——Gitee 免费仓库 1GB，残留会顶满配额）；
+    # soft 只把 index 行与 manifest.status 改成 hidden。仓库镜像两件事都由 publisher
+    # 异步完成；本进程消费侧在事务提交后立即可见新状态。
+    import marketplace_store as store
 
+    alt = item.replace(".", "/")
+    target = await store.get_item(module, item) or await store.get_item(module, alt)
+    if target is None:
+        raise HTTPException(status_code=404, detail="not found")
+    canonical = str(target.get("item_id") or item)
     try:
-        if hard:
-            await client.delete_file(item_path(module, safe), f"market({module}): delete {item}")
-            next_items = [it for it in items if it.get("id") not in (item, alt)]
-        else:
-            next_items = [
-                {**it, "status": "hidden"} if it.get("id") in (item, alt) else it for it in items
-            ]
-        data["items"] = next_items
-        data["updated_at"] = _now()
-        await client.write_json(
-            index_path(module, mp_config.settings.index_name),
-            data,
-            f"market({module}): {'delete' if hard else 'hide'} {item}",
-        )
-    except GitClientError as exc:
-        raise HTTPException(status_code=502, detail=_explain_git_write_error(str(exc)))
-    await _refresh_channel_catalog_if_needed(module)
-    if module == "node-versions":
-        await _refresh_node_release_marker(client)
-    if module == "mobile-versions":
-        await _refresh_mobile_release_marker(client)
-    return {"module": module, "id": item, "deleted": hard, "hidden": not hard}
+        await store.delete_item(module, canonical, hard=hard)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(exc))
+    return {
+        "module": module, "id": canonical, "deleted": hard, "hidden": not hard,
+        "publish": await store.publish_counts(),
+    }
+
+
+# ── admin: 发布队列面板与仓库回采 ────────────────────────────────────────────
+
+
+@admin_router.get("/admin/publish-jobs")
+async def publish_jobs(
+    module: str | None = None, _: User = Depends(_require_admin)
+) -> dict:
+    """发布队列面板：pending/pushing/failed 明细与计数（前端徽标 + 重试入口）。"""
+    import marketplace_store as store
+
+    return await store.list_jobs(module)
+
+
+@admin_router.post("/admin/publish-jobs/retry")
+async def retry_publish_jobs(_: User = Depends(_require_admin)) -> dict:
+    """手动重试发布：failed → pending，publisher 立即被唤醒。"""
+    import marketplace_store as store
+
+    count = await store.retry_failed()
+    return {"retried": count, "publish": await store.publish_counts()}
+
+
+@admin_router.post("/admin/resync-from-repo")
+async def resync_from_repo(_: User = Depends(_require_admin)) -> dict:
+    """采纳仓库直改：把 GitHub 当前内容 merge 进 store（仓库没有的条目保留）。
+
+    直改 GitHub 在新架构下不再是权威——script/publish_channel_templates.py 这类
+    外部 writer 的产物，或人工在仓库网页上的修改，要靠这里显式采回 store，否则
+    会被下一次发布覆盖。
+    """
+    from . import bootstrap
+
+    return await bootstrap.resync_from_repo()
 
 
 # ── consumer: 外部榜单发现视图 ──────────────────────────────────────────────
@@ -1665,6 +1573,7 @@ async def list_leaderboard_items(
     status: str | None = None,
     target_module: str | None = None,
     installable: bool | None = None,
+    launch_status: str | None = None,
     q: str = "",
     limit: int = 200,
     offset: int = 0,
@@ -1674,7 +1583,8 @@ async def list_leaderboard_items(
 
     items = await store.list_items(
         board=board, status=status, target_module=target_module,
-        installable=installable, query=q, limit=limit, offset=offset,
+        installable=installable, launch_status=launch_status,
+        query=q, limit=limit, offset=offset,
     )
     return {
         "items": items,
@@ -1704,6 +1614,48 @@ async def leaderboard_status(_: User = Depends(_require_admin)) -> dict:
     }
 
 
+@admin_router.post("/admin/leaderboard/items", status_code=201)
+async def create_leaderboard_item(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """手动添加一条 GitHub 项目为草稿（source=manual，与同步条目同形态）。
+
+    会先查 GitHub API 拿仓库元数据（描述/stars/语言/topics）并按关键词预分类；
+    同仓库已在候选池里（任意来源）则返回 409 + 既有条目 id，前端直接打开编辑。
+    """
+    from . import leaderboard_sync
+    import marketplace_leaderboard_store as store
+
+    raw = str(body.get("repo") or body.get("repo_url") or "").strip() if isinstance(body, dict) else ""
+    # 容错：整段 URL 或 owner/repo 都收
+    raw = raw.removeprefix("https://github.com/").strip("/")
+    if "/" not in raw:
+        raise HTTPException(status_code=400, detail="请提供 owner/repo（或仓库完整地址）")
+    full_name = "/".join(part for part in raw.split("/") if part)
+    if len(full_name.split("/")) != 2:
+        raise HTTPException(status_code=400, detail="仓库标识形如 owner/repo")
+
+    existing = await store.find_by_repo(full_name)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "该仓库已在候选池中", "existing_id": existing["id"]},
+        )
+
+    try:
+        meta = await leaderboard_sync.fetch_repo_metadata(full_name)
+    except Exception as exc:  # noqa: BLE001 — 出网失败要给人话
+        raise HTTPException(status_code=502, detail=f"读取 GitHub 仓库信息失败：{exc}") from exc
+
+    item = leaderboard_sync.manual_item(full_name, meta)
+    if item is None:
+        raise HTTPException(status_code=400, detail="无法解析仓库标识")
+    row, _created = await store.create_manual_item(item)
+    if row is None:
+        raise HTTPException(status_code=500, detail="创建失败")
+    return row
+
+
 @admin_router.post("/admin/leaderboard/sync", status_code=202)
 async def trigger_leaderboard_sync(_: User = Depends(_require_admin)) -> dict:
     """手动触发一次同步。仍然只写草稿，不发布任何条目。"""
@@ -1719,7 +1671,7 @@ async def trigger_leaderboard_sync(_: User = Depends(_require_admin)) -> dict:
 async def update_leaderboard_item(
     item_id: int, body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
-    """管理员收口归类/可安装性/标签/启动方式。不含发布——发布是独立动作。"""
+    """管理员收口归类/可安装性/标签/启动方式/名次。不含发布——发布是独立动作。"""
     import marketplace_leaderboard_store as store
 
     try:
@@ -1794,3 +1746,84 @@ async def fill_leaderboard_launch_spec(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _parse_recognize_body(body: dict) -> tuple[list[int], int | None, str]:
+    """批量识别请求体解析：{ids: [...], agent_id?: int, model?: str}。"""
+    raw_ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="ids 必须是非空数组")
+    ids: list[int] = []
+    for raw in raw_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个条目")
+    agent_id: int | None = None
+    try:
+        agent_id = int(body.get("agent_id") or 0) or None
+    except (TypeError, ValueError):
+        agent_id = None
+    model = str(body.get("model") or "").strip()
+    return ids, agent_id, model
+
+
+@admin_router.post("/admin/leaderboard/fill-launch-specs")
+async def fill_leaderboard_launch_specs(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """兼容端点：批量识别仓库信息。新前端走 ``recognize-repo-info``（带 agent/模型选择）。"""
+    return await _run_batch_recognition(body)
+
+
+@admin_router.post("/admin/leaderboard/recognize-repo-info")
+async def recognize_leaderboard_repo_info(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """批量识别仓库信息（新端点）：所有分类补描述/子分类/标签，MCP 顺带识别启动方式。
+
+    请求体可带 ``agent_id``/``model``（批量弹框的下拉选择）；未带则用市场配置的
+    专用 agent 及其绑定模型。逐条串行执行，单条失败不影响其余；产出全部是草稿。
+    """
+    return await _run_batch_recognition(body)
+
+
+async def _run_batch_recognition(body: dict) -> dict:
+    """批量识别实现：preflight 校验 agent 可用，然后逐条串行跑。"""
+    from . import leaderboard_launch_agent
+    import marketplace_leaderboard_store as store
+
+    ids, agent_id, model = _parse_recognize_body(body)
+
+    # agent 不可用对整批都是致命的，先探测一次再开工，省得跑一半才 409。
+    try:
+        await leaderboard_launch_agent.resolve_agent_id(agent_id)
+    except leaderboard_launch_agent.LaunchAgentUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # 逐条识别：所有分类补描述/子分类/标签，分类含 mcp 的顺带补启动方式。
+    results: list[dict] = []
+    for item_id in ids:
+        item = await store.get_item(item_id)
+        repo_name = str((item or {}).get("repo_full_name") or "")
+        try:
+            got = await leaderboard_launch_agent.recognize_item(item_id, agent_id=agent_id, model=model)
+            results.append({
+                "id": item_id,
+                "repo_full_name": repo_name,
+                "ok": bool(got.get("ok")),
+                "description": got.get("description") or "",
+                "error": got.get("error") or "",
+            })
+        except ValueError as exc:
+            results.append({"id": item_id, "repo_full_name": repo_name, "ok": False, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 — 单条失败不拖垮整批
+            results.append({"id": item_id, "repo_full_name": repo_name, "ok": False, "error": str(exc)})
+    return {
+        "results": results,
+        "count": sum(1 for r in results if r["ok"]),
+    }

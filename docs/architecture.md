@@ -1,4 +1,4 @@
-# Model API 系统架构
+# Ai Lubricant 系统架构
 
 最后更新：2026-05-22
 
@@ -64,8 +64,6 @@ flowchart LR
 | `GET /v1/dashboard/billing/usage`、`GET /dashboard/billing/usage` | OpenAI-like | 从请求日志中统计用量。 |
 | `POST /v1/token/count`、`POST /token/count` | 工具接口 | 根据消息字符数估算 Token。 |
 | `POST /v1/images/generations`、`POST /images/generations` | OpenAI Images | 转发到支持 `generate_image` 的渠道。 |
-| `GET /project-docs` | 项目文档 | 浏览器 Markdown 文档页。 |
-| `GET /project-docs/raw/{doc_path}` | 项目文档 | 受控读取 Markdown 原文。 |
 
 鉴权逻辑：
 
@@ -359,7 +357,6 @@ Redis 用途：
 |   `-- tabbit.py
 |-- config/                  # 旧式或示例 Provider JSON
 |-- static/admin.html        # 管理页面
-|-- static/docs-viewer.html  # Markdown 文档查看器
 |-- docs/                    # 长期项目文档
 |-- plans/                   # 有状态计划
 |-- sql/init.sql             # 数据库建表和迁移 SQL

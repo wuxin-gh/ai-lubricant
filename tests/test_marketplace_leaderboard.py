@@ -114,12 +114,85 @@ def test_to_item_maps_upstream_fields():
         "category": "official",
         "use_cases": ["代码工具"],
         "updated_at": "2026-08-26T02:50:48Z",
-    })
+    }, rank=3)
     assert item is not None
     assert item["repo_full_name"] == "github/github-mcp-server"
     assert item["stars"] == 29976
     assert item["target_module"] == "mcp"
+    assert item["upstream_rank"] == 3
     assert item["upstream_updated_at"] is not None
+
+
+def test_to_item_rank_defaults_to_none():
+    """不传 rank（旧调用方）不得硬塞 0——0 会被当成「榜首」参与排序。"""
+    item = sync.to_item("skills", {"full_name": "obra/superpowers", "description": "skills"})
+    assert item is not None
+    assert item["upstream_rank"] is None
+
+
+def test_to_item_prefills_install_spec_and_external_data():
+    """同步即建完整草稿：skill/plugin 预填默认安装参数，external_data 快照上游原文。"""
+    item = sync.to_item("skills", {
+        "full_name": "obra/superpowers",
+        "description": "An agentic skills framework.",
+        "stars": 1200,
+        "topics": ["skill", "agent"],
+        "category": "skill",
+    }, rank=1)
+    assert item is not None
+    assert item["target_modules"] == ["skill"]
+    # skill 预填 github_clone 默认
+    assert item["install_spec"]["skill"]["install_method"] == "github_clone"
+    assert item["install_spec"]["skill"]["ref"] == "main"
+    # external_data 是只读快照，含上游原文
+    assert item["external_data"]["board"] == "skills"
+    assert item["external_data"]["repo_full_name"] == "obra/superpowers"
+    assert item["external_data"]["stars"] == 1200
+    assert item["external_data"]["raw"]["category"] == "skill"
+
+
+def test_to_item_multi_module_prefills_both_install_specs():
+    """一条既是 skill 又是 plugin：两个安装配置都预填。"""
+    item = sync.to_item("skills", {
+        "full_name": "a/b", "description": "x", "category": "skill plugin",
+    })
+    assert item is not None
+    assert set(item["target_modules"]) == {"skill", "plugin"}
+    assert "skill" in item["install_spec"]
+    assert item["install_spec"]["plugin"]["download_url"].endswith("/archive/refs/heads/main.tar.gz")
+
+
+def test_browse_only_item_has_empty_install_spec():
+    """仅浏览（frameworks）无分类，不预填安装参数。"""
+    item = sync.to_item("frameworks", {"full_name": "langchain-ai/langchain", "description": "LLM framework"})
+    assert item is not None
+    assert item["target_modules"] == []
+    assert item["install_spec"] == {}
+
+
+def test_manual_item_source_and_classification():
+    """手动添加：source=manual、board=manual，按 topics/描述预分类。"""
+    meta = {
+        "html_url": "https://github.com/owner/repo",
+        "description": "an mcp server",
+        "stargazers_count": 42,
+        "forks_count": 3,
+        "language": "Python",
+        "topics": ["mcp"],
+        "updated_at": "2026-08-26T02:50:48Z",
+    }
+    item = sync.manual_item("owner/repo", meta)
+    assert item is not None
+    assert item["source"] == "manual"
+    assert item["board"] == "manual"
+    assert item["repo_full_name"] == "owner/repo"
+    assert item["stars"] == 42
+    # topics 拼进 category → 命中 mcp
+    assert "mcp" in item["target_modules"]
+
+
+def test_manual_item_rejects_malformed():
+    assert sync.manual_item("no-slash", {}) is None
 
 
 def test_to_item_rejects_malformed_repo():
@@ -139,6 +212,19 @@ def test_normalize_spec_stdio():
     assert spec["command"] == "npx"
     assert spec["args"] == ["-y", "server"]
     assert spec["env"] == ["API_KEY"]
+
+
+def test_normalize_spec_repository_info():
+    """批量识别扩展：描述/场景/topics 收敛后保留，非法形态不影响仓库信息。"""
+    spec = launch_agent.normalize_spec({
+        "kind": "none",
+        "description": "  一段中文介绍  ",
+        "use_cases": ["代码辅助", "研发流程", ""],
+        "topics": ["agent", "skill", ""],
+    })
+    assert spec["description"] == "一段中文介绍"
+    assert spec["use_cases"] == ["代码辅助", "研发流程"]
+    assert spec["topics"] == ["agent", "skill"]
 
 
 def test_normalize_spec_remote_rejects_non_https_and_bad_transport():
@@ -232,25 +318,49 @@ def _publish(rows: dict[int, dict], ids: list[int]):
     original = PostgresClient.pool
     PostgresClient.pool = _FakePool(conn)
     try:
-        return asyncio.run(store.publish_items(ids, operator="tester"))
+        result = asyncio.run(store.publish_items(ids, operator="tester"))
+        # execute 入参 [id, operator, target_module]；返回前记录，供测试断言
+        # 「随发布落库的形态」——row 桩是普通 dict，execute 里不会真改它。
+        result["_execute_args"] = [args for _, args in conn.executed]
+        return result
     finally:
         PostgresClient.pool = original
 
 
 def test_publish_allows_browse_only_items():
     """发布=可见,与能不能装是两回事。仅浏览条目有发现价值,照样能上架。"""
-    rows = {1: {"id": 1, "status": "draft", "installable": False, "target_module": ""}}
+    rows = {1: {"id": 1, "status": "draft", "installable": False, "target_module": "", "board": "research", "upstream_category": ""}}
     result = _publish(rows, [1])
     assert result["published"] == [1]
     assert result["failed"] == []
 
 
+def test_publish_derives_module_from_board_when_missing():
+    """空归类不再拦发布:board/上游 category 已隐含安装形态,就地推出并随发布落库。
+
+    覆盖两类场景:board 直接给出形态(mcp 榜→mcp),以及上游 category 比 board 更细
+    (skills 榜 + category 含 plugin → plugin)。
+    """
+    rows = {
+        1: {"id": 1, "status": "draft", "installable": True,
+            "target_module": "", "board": "mcp", "upstream_category": ""},
+        2: {"id": 2, "status": "draft", "installable": True,
+            "target_module": "", "board": "skills", "upstream_category": "editor plugin"},
+    }
+    result = _publish(rows, [1, 2])
+    assert sorted(result["published"]) == [1, 2]
+    assert result["failed"] == []
+    assert result["_execute_args"][0][2] == "mcp"     # board 推出
+    assert result["_execute_args"][1][2] == "plugin"  # category 推出，优先于 board
+
+
 def test_publish_rejects_installable_but_unclassified():
-    """声明可装却没归类,用户侧不知道往哪个模块装——先收口。"""
-    rows = {1: {"id": 1, "status": "draft", "installable": True, "target_module": ""}}
+    """声明可装且上游确实无类型线索(frameworks/research/awesome),才要人工收口。"""
+    rows = {1: {"id": 1, "status": "draft", "installable": True,
+                "target_module": "", "board": "frameworks", "upstream_category": "library"}}
     result = _publish(rows, [1])
     assert result["published"] == []
-    assert "归类" in result["failed"][0]["error"]
+    assert "分类" in result["failed"][0]["error"]
 
 
 def test_publish_batch_mixed_outcomes():
@@ -261,9 +371,11 @@ def test_publish_batch_mixed_outcomes():
         3: {"id": 3, "status": "draft", "installable": False, "target_module": ""},
         4: {"id": 4, "status": "draft", "installable": True, "target_module": "plugin"},
     }
-    rows[5] = {"id": 5, "status": "draft", "installable": True, "target_module": ""}
+    # 5 可装但无形态,且 board 是 frameworks(推不出形态)——被拦下要求人工。
+    rows[5] = {"id": 5, "status": "draft", "installable": True,
+               "target_module": "", "board": "frameworks", "upstream_category": ""}
     result = _publish(rows, [1, 2, 3, 4, 5, 999])
-    # 3 是仅浏览条目,可发布;5 声明可装却未归类,被拦下
+    # 3 是仅浏览条目,可发布;5 声明可装且上游无线索,被拦下
     assert sorted(result["published"]) == [1, 3, 4]
     assert result["skipped"] == [2]
     failed_ids = {f["id"] for f in result["failed"]}
@@ -300,6 +412,128 @@ def test_target_modules_are_exactly_the_four():
     import marketplace_leaderboard_store as store
 
     assert store.TARGET_MODULES == frozenset({"mcp", "skill", "prompt", "plugin"})
+
+
+# ── 多选分类：一条可以同时是 mcp + skill + plugin ──────────────────────────────
+
+
+def test_derive_target_modules_multi_hint_and_board_fallback():
+    """上游 category 命中几个形态词就采信几个（去重保序）；没命中回落 board 单值。"""
+    import marketplace_leaderboard_store as store
+
+    # category 里同时提到 mcp 和 skill → 两个都收
+    assert store.derive_target_modules("skills", "mcp server and skill package") == ["mcp", "skill"]
+    # 同词重复命中不重复收录
+    assert store.derive_target_modules("mcp", "MCP tools extension") == ["mcp", "plugin"]
+    assert store.derive_target_modules("mcp", "") == ["mcp"]
+    assert store.derive_target_modules("skills", "") == ["skill"]
+    # frameworks/research 推不出 → 空（仅浏览，等人工勾选）
+    assert store.derive_target_modules("frameworks", "library") == []
+
+
+def test_derive_target_module_wrapper_returns_first():
+    import marketplace_leaderboard_store as store
+
+    assert store.derive_target_module("skills", "mcp and skill") == "mcp"
+    assert store.derive_target_module("frameworks", "") == ""
+
+
+def test_update_curation_target_modules_multi_write():
+    """多选分类落 target_modules 数组,主分类(target_module)同步成第一个。"""
+    conn = _curation({"target_modules": ["skill", "mcp"], "installable": True})
+    assert "target_modules = " in conn.sql
+    assert "target_module = " in conn.sql
+    blob = next((a for a in conn.args if isinstance(a, str) and a.startswith("[") and "skill" in a), None)
+    assert blob is not None, "应有 target_modules 的 JSON 数组参数"
+    import json as _json
+    assert _json.loads(blob) == ["skill", "mcp"]
+    # 主分类 = 数组第一个
+    primary = conn.args[conn.args.index(blob) + 1]
+    assert primary == "skill"
+
+
+def test_update_curation_target_modules_rejects_unknown():
+    try:
+        _curation({"target_modules": ["mcp", "nonsense"]})
+    except ValueError as exc:
+        assert "nonsense" in str(exc)
+    else:
+        raise AssertionError("非法分类应被拒绝")
+
+
+def test_update_curation_install_spec_replaces_whole():
+    """install_spec 整体替换:skill/plugin/prompt 各自的安装配置写进同一 JSON 列。"""
+    import json as _json
+    conn = _curation({"install_spec": {"skill": {"path": "skills", "ref": "main"},
+                                        "plugin": {"download_url": "https://x/y.tar.gz"}}})
+    assert "install_spec = " in conn.sql
+    blob = next((a for a in conn.args if isinstance(a, str) and a.startswith("{") and "download_url" in a), None)
+    assert blob is not None
+    assert _json.loads(blob)["skill"]["ref"] == "main"
+
+
+def test_classify_multi_module_upstream_prefill():
+    """同步预分类:category 同时命中 mcp+skill 时默认分类是两个,needs_launch_spec 只在含 mcp 时打。"""
+    verdict = sync.classify("skills", {
+        "full_name": "a/b",
+        "description": "an mcp server that also ships skills",
+        "category": "mcp skill",
+    })
+    assert verdict["target_modules"] == ["mcp", "skill"]
+    assert verdict["target_module"] == "mcp"
+    assert verdict["installable"] is True
+    assert "needs_launch_spec" in verdict["labels"]
+    # 纯 skill 无启动方式标签
+    plain = sync.classify("skills", {"full_name": "a/c", "description": "skills"})
+    assert plain["target_modules"] == ["skill"]
+    assert "needs_launch_spec" not in plain["labels"]
+
+
+def test_list_filter_targets_module_uses_array_contains():
+    """分类过滤改用数组包含(target_modules @>):既是 mcp 又是 skill 的条目在两个 tab 都出现。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    conn = _FakeConnFetch()
+
+    class _Pool:
+        def acquire(self):
+            return conn
+
+    original = PostgresClient.pool
+    PostgresClient.pool = _Pool()
+    try:
+        asyncio.run(store.list_items(target_module="mcp"))
+    finally:
+        PostgresClient.pool = original
+    assert "target_modules @>" in conn.last_sql
+
+
+def test_pending_launch_spec_uses_array_contains():
+    """待补清单按数组包含取:分类里带 mcp 的(哪怕主分类是 skill)都要补启动方式。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    class _Conn(_FakeConnFetch):
+        async def fetch(self, sql, *args):
+            self.last_sql = sql
+            return []
+
+    conn = _Conn()
+
+    class _Pool:
+        def acquire(self):
+            return conn
+
+    original = PostgresClient.pool
+    PostgresClient.pool = _Pool()
+    try:
+        asyncio.run(store.list_pending_launch_spec())
+    finally:
+        PostgresClient.pool = original
+    assert 'target_modules @> \'["mcp"]\'::jsonb' in conn.last_sql
 
 
 # ── 手改启动方式：只写人工字段,同步不覆盖 ──────────────────────────────────
@@ -372,6 +606,92 @@ def test_update_curation_rejects_non_dict_launch_spec():
         raise AssertionError("launch_spec 非对象应被拒绝")
 
 
+# ── 名次：默认跟随上游,手动固定后同步不再覆盖 ────────────────────────────────
+
+
+def test_update_curation_rank_pins_display_rank():
+    """手动名次写 display_rank + rank_overridden=true——这是同步 ON CONFLICT 保持
+    手动值不变的开关（见 store.upsert_item 的 CASE WHEN 分支）。"""
+    conn = _curation({"rank": 7})
+    assert "display_rank = $" in conn.sql
+    assert "rank_overridden = true" in conn.sql
+    assert 7 in conn.args
+
+
+def test_update_curation_empty_rank_reverts_to_upstream():
+    """清空名次 = 撤销手动固定,display_rank 回落 upstream_rank,恢复跟随上游。"""
+    conn = _curation({"rank": None})
+    assert "display_rank = upstream_rank" in conn.sql
+    assert "rank_overridden = false" in conn.sql
+
+
+def test_update_curation_rejects_non_integer_rank():
+    """12.5 / abc 不做静默截断——截断出来的名次不是管理员想要的。"""
+    for bad in ("abc", 12.5, "12.5", 0, -3, 100000):
+        try:
+            _curation({"rank": bad})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法名次 {bad!r} 应被拒绝")
+
+
+def test_upsert_sql_preserves_manual_rank_on_conflict():
+    """同步的 ON CONFLICT 必须只在未手动固定名次时跟随上游——SQL 里应有
+    rank_overridden 的 CASE WHEN 分支,否则手动名次会在下次同步被冲掉。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    captured = {}
+
+    class _Conn:
+        async def fetchrow(self, sql, *args):
+            captured["sql"] = sql
+            captured["args"] = args
+            return None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    original = PostgresClient.pool
+    PostgresClient.pool = _FakePool(_Conn())
+    try:
+        asyncio.run(store.upsert_item({
+            "board": "mcp", "repo_full_name": "a/b", "upstream_rank": 1,
+        }))
+    finally:
+        PostgresClient.pool = original
+    assert "CASE WHEN marketplace_leaderboard_items.rank_overridden" in captured["sql"]
+    # 参数顺序尾部:upstream_rank, display_rank(初始=upstream_rank), upstream_updated_at
+    assert captured["args"][-3] == 1
+    assert captured["args"][-2] == 1
+
+
+def test_list_orders_by_rank_before_stars():
+    """列表排序口径:名次优先于热度,没名次的条目排在有名次之后按 stars。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    conn = _FakeConnFetch()
+
+    class _Pool:
+        def acquire(self):
+            return conn
+
+    original = PostgresClient.pool
+    PostgresClient.pool = _Pool()
+    try:
+        asyncio.run(store.list_items())
+    finally:
+        PostgresClient.pool = original
+    assert "ORDER BY display_rank ASC NULLS LAST, stars DESC, id ASC" in conn.last_sql
+
+
 # ── 上游展示字段覆盖:写 admin_overrides,不改原列 ──────────────────────────
 
 
@@ -430,6 +750,29 @@ def test_overridable_fields_exclude_identity():
     assert "repo_full_name" not in store.OVERRIDABLE_FIELDS
     assert "repo_url" not in store.OVERRIDABLE_FIELDS
     assert "description" in store.OVERRIDABLE_FIELDS
+    # 资源身份覆盖（编辑弹窗里的显示名/发布者）也在白名单里——它们没有原列,
+    # 走 admin_overrides 是唯一存储。
+    assert "display_name" in store.OVERRIDABLE_FIELDS
+    assert "publisher" in store.OVERRIDABLE_FIELDS
+
+
+def test_apply_overrides_injects_resource_identity_keys():
+    """display_name / publisher 榜单行没有对应原列——覆盖存在时读取侧要凭空
+    盖出这两个键（资源编辑弹窗据此预填「管理员改过的显示名」而非仓库名）。"""
+    import marketplace_leaderboard_store as store
+
+    row = {
+        "repo_full_name": "owner/repo",
+        "description": "上游描述",
+        "admin_overrides": {"display_name": "改过的名字", "publisher": "改过的发布者"},
+    }
+    out = store.apply_overrides(dict(row))
+    assert out["display_name"] == "改过的名字"
+    assert out["publisher"] == "改过的发布者"
+    # 没覆盖时这两个键不被注入——前端回落仓库名/owner 推导。
+    plain = store.apply_overrides({"repo_full_name": "owner/repo", "admin_overrides": {}})
+    assert "display_name" not in plain
+    assert "publisher" not in plain
 
 
 # ── 消费侧：草稿永不泄漏 ──────────────────────────────────────────────────────
@@ -471,4 +814,63 @@ def test_consumer_query_always_filters_published():
     finally:
         PostgresClient.pool = original
     assert "status = 'published'" in conn.last_sql
+
+
+def test_consumer_projection_applies_overrides_but_strips_the_key():
+    """消费侧行带 admin_overrides 只为盖出管理员改过的描述/显示名；盖完必须删掉
+    该键——内部覆盖结构不泄漏给用户侧响应。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    # asyncpg 回 JSONB 是 str——用 str 模拟才真实（row_to_dict 负责解析）。
+    class _Row(dict):
+        pass
+
+    row = _Row(
+        id=1,
+        board="mcp",
+        repo_full_name="owner/repo",
+        repo_url="https://github.com/owner/repo",
+        description="上游描述",
+        stars=10,
+        forks=1,
+        language="Go",
+        topics='["x"]',
+        use_cases="[]",
+        target_module="mcp",
+        installable=True,
+        labels="[]",
+        launch_spec="{}",
+        display_rank=1,
+        upstream_updated_at=None,
+        published_at=None,
+        admin_overrides='{"description": "改过的描述", "display_name": "改过的名字"}',
+    )
+
+    class _Conn:
+        async def fetch(self, sql, *args):
+            return [row]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Pool:
+        def acquire(self):
+            return _Conn()
+
+    original = PostgresClient.pool
+    PostgresClient.pool = _Pool()
+    try:
+        items = asyncio.run(store.list_published_for_consumer())
+    finally:
+        PostgresClient.pool = original
+    assert len(items) == 1
+    assert items[0]["description"] == "改过的描述"
+    assert items[0]["display_name"] == "改过的名字"
+    # 内部覆盖结构已剥掉，不进用户侧响应。
+    assert "admin_overrides" not in items[0]
 

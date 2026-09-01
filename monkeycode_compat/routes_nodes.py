@@ -190,9 +190,13 @@ def _node_server_url(request: Request) -> str:
 
     Prefers the configured ``node_server_public_url`` (set behind a reverse
     proxy / for a stable console URL); otherwise derives it from the current
-    request origin so a single-host deployment needs no extra config. The old
-    external ``agent_compose_base_url`` is gone — the node server is this
-    process.
+    request origin so a single-host deployment needs no extra config.
+
+    Note this is the DIAL-BACK origin, not the control-plane address: the node
+    control process is separate (``python -m node_server``), and this data
+    service reaches it via ``agent_compose_base_url`` / ``node_control_token``
+    (see ``node_client/client.py``); when that is unreachable, node listings
+    surface HTTP 503.
     """
     from . import config
 
@@ -706,7 +710,7 @@ async def team_unbind_group_node(
 async def team_install_node_editor(
     node_id: str, editor: str, user: User = Depends(get_current_user)
 ) -> dict:
-    if editor not in {"claude", "codex", "gemini", "opencode"}:
+    if editor not in {"claude", "codex", "gemini", "opencode", "cursor"}:
         raise HTTPException(status_code=400, detail="不支持该编辑器")
     if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
         raise HTTPException(status_code=403, detail="无权管理该节点")

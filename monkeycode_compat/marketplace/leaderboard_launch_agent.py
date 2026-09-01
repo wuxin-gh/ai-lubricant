@@ -33,27 +33,34 @@ class LaunchAgentUnavailable(RuntimeError):
 _ALLOWED_TRANSPORTS = ("sse", "streamable-http")
 
 _SYSTEM_PROMPT = """\
-你的唯一任务：判断一个 GitHub 仓库里的 MCP server 该怎么启动，并输出结构化结果。
+你的任务：读一个 GitHub 仓库，产出「资源信息」结构化结果，供上架前的草稿填充。
 
-判断范围只有两种形态：
+必产出（所有仓库都要）：
+- description：一句到一段的中文介绍，说明这个仓库是什么、能做什么。上游描述可能是
+  英文、太长或空白，你要重写成清晰简洁的中文。
+- categories：子分类建议数组（3-6 个），每个是一个具体用途/场景。
+- tags：标签建议数组（搜索用的自由词，如 llm / agent / rag）。
+
+当仓库分类包含 MCP（下方会告诉你分类）时，额外判断启动方式：
 - stdio：本地进程。需要 command（可执行文件）、args（参数数组）、env（必填环境变量名）。
 - remote：远程服务。需要 url（HTTPS）、transport（sse 或 streamable-http）。
+非 MCP 的仓库，kind 填 "none"，不要编造启动方式。
 
 工作方法：
 1. 读仓库的 README、package.json / pyproject.toml / Dockerfile 等清单文件。
-2. 找官方给出的启动方式（README 的 Usage/Installation/Configuration 段落最常见，
-   MCP 客户端配置示例里的 command/args 是最可靠依据）。
-3. 只报告你在仓库里**实际读到**的内容。读不到就说读不到。
+2. 介绍与场景基于 README 实际内容，不要照搬营销话术，也不要空泛。
+3. MCP 启动方式只报告你在仓库里**实际读到**的内容；读不到就说读不到。
 
 硬性要求：
-- 不要猜。没有明确依据时 confidence 填 "low" 并在 notes 说明缺什么。
-- 不要把示例里的占位符（YOUR_API_KEY、/path/to/xxx）当成真实值，它们应进 env 或
-  在 notes 里点明需要用户自己填。
-- 需要先编译/构建才能跑的，在 notes 里明确写出前置步骤。
-- 仓库若只是 awesome 列表或文档集合（自身不是 server），kind 填 "none"。
+- 不要猜启动方式。没有明确依据时 confidence 填 "low" 并在 notes 说明缺什么。
+- 不要把示例里的占位符（YOUR_API_KEY、/path/to/xxx）当成真实值。
+- 仓库若只是 awesome 列表或文档集合，kind 填 "none"，description 照样要写清楚它是个目录。
 
 最后一条消息只输出一个 JSON 对象，不要任何额外文字、不要代码块围栏：
 {
+  "description": "",
+  "categories": [],
+  "tags": [],
   "kind": "stdio" | "remote" | "none",
   "command": "",
   "args": [],
@@ -66,14 +73,24 @@ _SYSTEM_PROMPT = """\
 """
 
 
-def _build_prompt(item: dict) -> str:
+def _build_prompt(item: dict, modules: list[str]) -> str:
+    is_mcp = "mcp" in modules
+    module_line = "、".join(modules) if modules else "（未分类，仅浏览）"
+    scope = (
+        "本仓库分类包含 MCP，请一并判断启动方式。"
+        if is_mcp
+        else "本仓库分类不含 MCP，kind 填 none，只产出介绍/场景/关键词。"
+    )
     return (
         f"仓库：{item.get('repo_full_name')}\n"
         f"地址：{item.get('repo_url')}\n"
+        f"当前分类：{module_line}\n"
         f"上游描述：{item.get('description') or '(无)'}\n"
         f"语言：{item.get('language') or '(未标注)'}\n"
-        f"topics：{', '.join(item.get('topics') or []) or '(无)'}\n\n"
-        "请按系统提示词的要求，判断这个 MCP server 的启动方式并输出 JSON。"
+        f"当前标签：{', '.join(item.get('tags') or []) or '(无)'}\n"
+        f"当前子分类：{', '.join(item.get('categories') or []) or '(无)'}\n\n"
+        f"{scope}\n"
+        "请按系统提示词的要求，识别这个仓库的信息并输出 JSON。"
     )
 
 
@@ -110,7 +127,19 @@ def normalize_spec(raw: dict) -> dict:
         "kind": kind,
         "confidence": str(raw.get("confidence") or "low").strip().lower(),
         "notes": str(raw.get("notes") or "").strip()[:2000],
+        # 仓库信息（所有分类都识别）：中文介绍 / 子分类 / 标签。
+        "description": str(raw.get("description") or "").strip()[:2000],
     }
+    categories = raw.get("categories")
+    if isinstance(categories, list):
+        spec["categories"] = [str(u).strip() for u in categories if str(u).strip()][:20]
+    else:
+        spec["categories"] = []
+    tags = raw.get("tags")
+    if isinstance(tags, list):
+        spec["tags"] = [str(t).strip() for t in tags if str(t).strip()][:20]
+    else:
+        spec["tags"] = []
     if kind == "stdio":
         spec["command"] = str(raw.get("command") or "").strip()
         args = raw.get("args")
@@ -153,54 +182,125 @@ async def resolve_agent_id() -> int:
     return agent_id
 
 
-async def fill_launch_spec(item_id: int) -> dict:
-    """跑一次补全。产出只写草稿字段，条目发布状态不变。"""
+async def resolve_agent_id(requested: int | None = None) -> int:
+    """解析本次识别用的 agent。调用方显式指定（批量弹框选了 agent）时优先；
+    未指定才回落市场配置里的专用 agent。两条路都校验存在与启用。"""
+    if requested is not None and requested > 0:
+        agent_id = int(requested)
+    else:
+        source = await get_source_config_async()
+        agent_id = int(source.get("leaderboard_launch_agent_id") or 0)
+        if agent_id <= 0:
+            raise LaunchAgentUnavailable(
+                "未配置专用 agent，请先在市场管理的外部榜单配置里指定，或在批量识别时选择"
+            )
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise LaunchAgentUnavailable("数据库不可用")
+    row = await PostgresClient.get_agent(agent_id)
+    if not row:
+        raise LaunchAgentUnavailable(f"配置的 agent 不存在：{agent_id}")
+    if row.get("enabled") is False:
+        raise LaunchAgentUnavailable(f"配置的 agent 已禁用：{agent_id}")
+    return agent_id
+
+
+async def recognize_item(item_id: int, agent_id: int | None = None, model: str = "") -> dict:
+    """识别一条仓库信息（通用入口）：所有分类都产出描述/子分类/标签，
+    分类含 MCP 时顺带识别启动方式。产出只写草稿字段，条目发布状态不变。
+
+    ``agent_id``/``model`` 来自批量弹框的下拉选择：agent 未传则用配置的专用
+    agent；model 未传用 agent 自己绑定的模型（``GenericAgent.model_override``
+    复用同一把网关 key 只换模型，同定时任务口径）。
+
+    写回口径：
+    - 描述直接写列；子分类/标签与现有值**合并去重**（agent 是建议者不是覆盖者）。
+    - 启动方式仍走 ``set_launch_spec``（pending/filled/failed 状态机不变），
+      仅在分类含 mcp 时执行——非 mcp 条目不碰 launch_spec*，避免误标徽标。
+    """
     import marketplace_leaderboard_store as store
 
     item = await store.get_item(item_id)
     if item is None:
         raise ValueError("条目不存在")
-    if item.get("target_module") != "mcp":
-        raise ValueError("只有归类为 mcp 的条目需要补启动方式")
-    if not item.get("installable"):
-        raise ValueError("该条目标记为仅浏览，无需补启动方式")
+    modules = item.get("target_modules")
+    if not isinstance(modules, list):
+        modules = [item.get("target_module")] if item.get("target_module") else []
+    is_mcp = "mcp" in modules
 
-    agent_id = await resolve_agent_id()
-    await store.set_launch_spec(item_id, spec=item.get("launch_spec") or {}, status="pending")
+    resolved_agent_id = await resolve_agent_id(agent_id)
+    if is_mcp:
+        await store.set_launch_spec(item_id, spec=item.get("launch_spec") or {}, status="pending")
 
     from agent.agent_main import GenericAgent
 
     try:
-        agent = GenericAgent(agent_id=agent_id)
+        agent = GenericAgent(agent_id=resolved_agent_id, model_override=model or "")
         outputs = await agent.run_task(
-            _build_prompt(item), system_prompt=_SYSTEM_PROMPT, max_turns=12
+            _build_prompt(item, modules), system_prompt=_SYSTEM_PROMPT, max_turns=12
         )
     except Exception as exc:  # noqa: BLE001 — 失败要落状态，不能只抛
-        logger.warning("[leaderboard] launch spec agent failed for {}: {}", item_id, exc)
-        await store.set_launch_spec(item_id, spec={}, status="failed", error=str(exc)[:500])
+        logger.warning("[leaderboard] recognize agent failed for {}: {}", item_id, exc)
+        if is_mcp:
+            await store.set_launch_spec(item_id, spec={}, status="failed", error=str(exc)[:500])
         return {"id": item_id, "ok": False, "error": str(exc)}
 
     raw = _extract_json(outputs)
     if raw is None:
-        await store.set_launch_spec(
-            item_id, spec={}, status="failed", error="agent 未返回可解析的 JSON"
-        )
+        if is_mcp:
+            await store.set_launch_spec(
+                item_id, spec={}, status="failed", error="agent 未返回可解析的 JSON"
+            )
         return {"id": item_id, "ok": False, "error": "agent 未返回可解析的 JSON"}
 
     spec = normalize_spec(raw)
     usable = _is_usable(spec)
-    row = await store.set_launch_spec(
-        item_id,
-        spec=spec,
-        status="filled" if usable else "failed",
-        error="" if usable else "未能提取出可用的启动方式，请人工补充",
-    )
-    # 注意：这里刻意不改 status/不发布。补全只是把草稿填得更完整，
-    # 是否上线仍由管理员在核对 launch_spec 后点击决定。
+
+    # 仓库信息写回。agent 给了非空值才写，保持「没识别出什么就别动」；
+    # 子分类/标签与现有值合并去重——agent 是建议者，不抹掉管理员已填的。
+    curation: dict[str, Any] = {}
+    if spec.get("description"):
+        curation["description"] = spec["description"]
+    merged_categories = list(dict.fromkeys(
+        [str(c) for c in (item.get("categories") or [])]
+        + [str(c) for c in (spec.get("categories") or [])]
+    ))
+    if merged_categories:
+        curation["categories"] = merged_categories
+    merged_tags = list(dict.fromkeys(
+        [str(t) for t in (item.get("tags") or [])]
+        + [str(t) for t in (spec.get("tags") or [])]
+    ))
+    if merged_tags:
+        curation["tags"] = merged_tags
+    row = None
+    if curation:
+        row = await store.update_curation(item_id, curation)
+
+    if is_mcp:
+        row = await store.set_launch_spec(
+            item_id,
+            spec=spec,
+            status="filled" if usable else "failed",
+            error="" if usable else "未能提取出可用的启动方式，请人工补充",
+        ) or row
+    else:
+        # 非 mcp：ok 以「有没有产出仓库信息」计。
+        usable = bool(spec.get("description") or spec.get("categories") or spec.get("tags"))
+
+    # 注意：这里刻意不改 status/不发布。识别只是把草稿填得更完整，
+    # 是否上线仍由管理员在核对后决定。
     return {
         "id": item_id,
         "ok": usable,
-        "launch_spec": spec,
+        "description": spec.get("description") or "",
+        "launch_spec": spec if is_mcp else None,
         "needs_review": True,
         "item": row,
     }
+
+
+async def fill_launch_spec(item_id: int) -> dict:
+    """兼容入口：识别仓库信息（含 MCP 启动方式）。见 ``recognize_item``。"""
+    return await recognize_item(item_id)

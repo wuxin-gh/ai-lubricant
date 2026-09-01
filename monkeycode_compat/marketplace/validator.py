@@ -1,10 +1,11 @@
 """市场 manifest 校验与导入体归一化。
 
 从原 Cloudflare Worker 实现原样移植（该目录已删除），保持契约不变：
-GitHub 文件仍是市场数据的唯一真相源，manifest 只描述资源本身，不声明安装目标。
-安装到平台还是个人由 Ai Lubricant 的操作入口决定，与本模块无关。
+PG（marketplace_items）里的 manifest 是编辑真相源，GitHub 文件是 publisher 渲染的
+发布镜像；manifest 只描述资源本身，不声明安装目标。安装到平台还是个人由
+Ai Lubricant 的操作入口决定，与本模块无关。
 
-校验在写 GitHub 之前执行，坏数据不落库；错误按字段返回，供管理页逐项展示。
+校验在写 store 之前执行，坏数据不落库；错误按字段返回，供管理页逐项展示。
 """
 from __future__ import annotations
 
@@ -142,36 +143,71 @@ def _url_query(value: Any) -> list[str]:
     return [segment.split("=", 1)[0] for segment in parsed.query.split("&") if segment]
 
 
+# ── 资产入仓路径（repo_path）校验 ──────────────────────────────────────────────
+#
+# 发行资产直接提交进市场仓库（node-releases/{version}/files/...），manifest 记
+# 仓库相对路径而非绝对下载地址——Gitee 镜像走 git fetch 同步原生带走二进制，
+# 消费端按自己的平台（github/gitee）渲染绝对 URL。旧资产只有 GitHub Release
+# 直链 download_url、没有 repo_path，双口径并存。
+_REPO_PATH_RE = re.compile(r"^[A-Za-z0-9._\-/]+$")
+
+
+def validate_repo_path(value: Any, *, prefix: str) -> str:
+    """校验资产的仓库相对路径，返回错误消息（空串 = 通过）。
+
+    ``prefix`` 限定资产必须存放的顶层目录（node-releases/ 或 mobile-releases/），
+    防止把市场外/任意路径写进 manifest。
+    """
+    path = str(value or "").strip()
+    if not path:
+        return "repo_path 不能为空"
+    if path.startswith("/") or ".." in path.split("/") or path != path.strip():
+        return f"repo_path 必须是相对路径且不含 ..（应为 {prefix}<版本>/files/<文件>）"
+    if not _REPO_PATH_RE.match(path):
+        return "repo_path 只能包含字母、数字、点、下划线、连字符和斜杠"
+    if not path.startswith(prefix):
+        return f"repo_path 必须位于 {prefix} 目录下"
+    return ""
+
+
+# 通用 Runtime 包：JS runtime 平台无关（节点用宿主 Node.js 跑 dist/cli.js），
+# 只打一份 node-runtime.tar.gz，不再按 (os, arch) 出 6 份重复归档。
+# 旧命名 agent-compose-runtime-<os>-<arch>.tar.gz 仍识别（存量市场仓库兼容），
+# 但新上传只产出通用名。
 _NODE_ASSET_RE = re.compile(
     r"^(node-execution|agent-compose-node-management|node-ios)-"
-    r"(linux|darwin|windows)-(amd64|arm64)(\.exe)?"
-    r"|agent-compose-runtime-(linux|darwin|windows)-(amd64|arm64)\.tar\.gz$"
+    r"(linux|darwin|windows)-(amd64|arm64)(\.exe)?$"
 )
+_LEGACY_RUNTIME_ASSET_RE = re.compile(
+    r"^agent-compose-runtime-(linux|darwin|windows)-(amd64|arm64)\.tar\.gz$"
+)
+_RUNTIME_ASSET_RE = re.compile(r"^node-runtime\.tar\.gz$")
 
 
 def identify_node_asset(filename: str) -> dict:
     """按构建产物命名规范识别节点发行资产，识别失败返回空 dict。"""
     text = (filename or "").strip()
     match = _NODE_ASSET_RE.match(text)
-    if not match:
-        return {}
-    groups = match.groups()
-    # 节点程序分支
-    if groups[0]:
-        if groups[0] == "node-execution":
+    if match:
+        base, platform, arch, exe = match.groups()
+        if base == "node-execution":
             role = "execution"
-        elif groups[0] == "node-ios":
+        elif base == "node-ios":
             role = "ios_host"
         else:
             role = "management"
-        platform, arch, exe = groups[1], groups[2], groups[3]
         if platform == "windows" and not exe:
             return {}
         if platform != "windows" and exe:
             return {}
         return {"component": "node", "role": role, "platform": platform, "arch": arch, "format": "executable"}
-    # Runtime 分支
-    return {"component": "agent-compose", "role": "runtime", "platform": groups[4], "arch": groups[5], "format": "tar.gz"}
+    if _RUNTIME_ASSET_RE.match(text):
+        # 通用包：platform/arch 恒为 any，所有非 ios_host 角色共用这一份。
+        return {"component": "agent-compose", "role": "runtime", "platform": "any", "arch": "any", "format": "tar.gz"}
+    legacy = _LEGACY_RUNTIME_ASSET_RE.match(text)
+    if legacy:
+        return {"component": "agent-compose", "role": "runtime", "platform": legacy.group(1), "arch": legacy.group(2), "format": "tar.gz"}
+    return {}
 
 
 def validate_node_assets(assets: Any) -> list[str]:
@@ -192,9 +228,16 @@ def validate_node_assets(assets: Any) -> list[str]:
         for key in ("component", "role", "platform", "arch", "format"):
             if asset.get(key) != ident[key]:
                 errors.append(f"assets[{index}].{key} 与文件名不一致（应为 {ident[key]}）")
-        if not is_https_url(asset.get("download_url")):
+        # 入仓资产（repo_path）免 download_url 必填：绝对地址由消费侧按平台渲染。
+        # 旧资产（GitHub Release 直链时代）仍要求 download_url。
+        repo_path = str(asset.get("repo_path") or "").strip()
+        if repo_path:
+            path_error = validate_repo_path(repo_path, prefix="node-releases/")
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not is_https_url(asset.get("download_url")):
             errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
-        else:
+        elif is_https_url(asset.get("download_url")):
             query = _url_query(asset.get("download_url"))
             if query:
                 leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
@@ -294,9 +337,15 @@ def validate_mobile_assets(assets: Any) -> list[str]:
             errors.append(f"assets[{index}].platform 与文件名不一致（应为 {ident['platform']}）")
         if asset.get("format") != ident["format"]:
             errors.append(f"assets[{index}].format 与文件名不一致（应为 {ident['format']}）")
-        if not is_https_url(asset.get("download_url")):
+        # 与节点侧同口径：入仓资产（repo_path）免 download_url 必填，旧资产仍要求。
+        repo_path = str(asset.get("repo_path") or "").strip()
+        if repo_path:
+            path_error = validate_repo_path(repo_path, prefix="mobile-releases/")
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not is_https_url(asset.get("download_url")):
             errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
-        else:
+        elif is_https_url(asset.get("download_url")):
             query = _url_query(asset.get("download_url"))
             if query:
                 leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
@@ -375,7 +424,8 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
     if not _text(manifest.get("version")):
         errors.append("version 必填")
     # node-versions / mobile-versions 用 version_notes 作为唯一版本说明，不再要求 summary。
-    if module not in ("node-versions", "mobile-versions") and not _text(manifest.get("summary")):
+    # channels 同样不要求：渠道没有真实说明时宁可贵留空，也不生成占位文案。
+    if module not in ("node-versions", "mobile-versions", "channels") and not _text(manifest.get("summary")):
         errors.append("summary 必填")
 
     resource = manifest.get("resource")
@@ -491,7 +541,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         if not isinstance(providers, list) or not providers:
             errors.append("resource.providers 至少需要一个编辑器类型")
         else:
-            allowed = {"claude", "codex", "opencode"}
+            allowed = {"claude", "codex", "opencode", "cursor"}
             unknown = [p for p in providers if p not in allowed]
             if unknown:
                 errors.append(f"resource.providers 仅允许 {sorted(allowed)}")
@@ -506,7 +556,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
                     errors.append(f"resource.target_files 仅允许 {sorted(allowed_files)}")
         compatibility = manifest.get("compatibility")
         if isinstance(compatibility, dict) and isinstance(compatibility.get("providers"), list):
-            allowed = {"claude", "codex", "opencode"}
+            allowed = {"claude", "codex", "opencode", "cursor"}
             unknown = [p for p in compatibility["providers"] if p not in allowed]
             if unknown:
                 errors.append(f"compatibility.providers 仅允许 {sorted(allowed)}")

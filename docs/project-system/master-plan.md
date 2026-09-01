@@ -11,6 +11,7 @@
 | P0 | 请求日志 | active | [`request-logging.md`](./whitepapers/request-logging.md) | 把请求路径、渠道请求记录、详情展示规则收敛到白皮书和新计划入口。 |
 | P0 | Token 计费口径 | active | [`token-accounting.md`](./whitepapers/token-accounting.md) | 确认所有统计和展示都使用 total=输入+输出，缓存读/写只作为输入明细。 |
 | P1 | 模型路由 | active | [`model-routing.md`](./whitepapers/model-routing.md) | 收敛模型组、模型元数据、渠道筛选和 Public API 语义。 |
+| P1 | 凭证安全（CDP 密码金库） | planned | [`credential-security.md`](./whitepapers/credential-security.md) | 按已确认设计实施 [`plans/2026-08-30-credential-vault.md`](./plans/2026-08-30-credential-vault.md)：ask_user 录入、UUID 引用、插件侧解密替换。 |
 | P1 | 同协议直通 | planned | [`protocol-passthrough.md`](./whitepapers/protocol-passthrough.md) | 明确 anthropic 到 anthropic 原始转发边界，避免跨协议逻辑污染同协议路径。 |
 | P2 | 文档体系迁移 | active | 本文件和 [`README.md`](./README.md) | 执行迁移计划并做迁移中、迁移后合理性审查。 |
 

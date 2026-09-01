@@ -1,4 +1,4 @@
-# Model API Desktop build script (Windows / PowerShell)
+# Ai Lubricant Desktop build script (Windows / PowerShell)
 #
 #   powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 #
@@ -15,8 +15,8 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 Write-Host "==> [1/4] Building frontend (pnpm build)" -ForegroundColor Cyan
-# The portal frontend lives in the user-frontend submodule (MonkeyCode frontend
-# vendored copy, AGPL-licensed; see its NOTICE). It must be initialized first:
+# The portal frontend lives in the user-frontend submodule (AGPL-licensed
+# vendored frontend; see its NOTICE). It must be initialized first:
 #   git submodule update --init user-frontend
 if (Test-Path "user-frontend\package.json") {
     if (Get-Command pnpm -ErrorAction SilentlyContinue) {

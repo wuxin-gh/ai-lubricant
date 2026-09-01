@@ -11,7 +11,7 @@ Enums (from MonkeyCode consts):
                generate_tasklist | execute_task | pr_review | diagnose_bug |
                fix_bug
 * TaskStatus:  pending | processing | error | finished
-* CliName:     codex | claude | opencode
+* CliName:     codex | claude | opencode | cursor
 * TaskRole:    design | develop | diagnose | fix | manual
 
 ``Task.mode`` is intentionally NOT an enum: editor permission/approval modes are
@@ -43,6 +43,8 @@ class Task(Model):
     node_session_id = fields.CharField(max_length=128, null=True)
     provider_thread_id = fields.CharField(max_length=512, null=True)
     workspace_key = fields.CharField(max_length=255, null=True, unique=True)
+    # pending（未派发）→ dispatching（公开创建已受理、后台派发中；DTO 投影为
+    # 「准备中 · 正在连接执行节点」）→ ready（runtime 已就绪）→ dispatch_failed。
     workspace_state = fields.CharField(max_length=32, default="pending")
     workspace_source_task_id = fields.CharField(max_length=255, null=True)
     workspace_metadata = fields.JSONField(null=True)
@@ -175,12 +177,13 @@ class TaskUsageStat(Model):
 
 
 class TaskEvent(Model):
-    """Persisted agent event for a task (conversation replay).
+    """Persisted agent event for a task (conversation replay + message state).
 
     The live SSE stream is fire-and-forget; this row is the durable record so a
-    client can paginate history on reconnect. Only ``structured``/``result``/
-    ``error`` and a bounded ``output`` are stored — raw stdout deltas are not,
-    to keep the table from growing without bound.
+    client can paginate history on reconnect. Agent conversation items are
+    written by node_server's choke point, transport conditions by the gateway,
+    and user_input rows (with their end-to-end delivery state) by the gateway's
+    send path. Raw stdout deltas are not stored, to keep the table bounded.
     """
 
     id = fields.UUIDField(pk=True)
@@ -190,6 +193,21 @@ class TaskEvent(Model):
     event_type = fields.CharField(max_length=64, default="")
     payload = fields.JSONField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
+    # 消息投递协议：client_message_id 是发送端生成的端到端幂等键，贯穿
+    # 网关 → node_server → 节点 → runtime；delivery_status 记录投递状态机
+    # pending → received → running → completed/cancelled/failed。仅 user_input
+    # 事件携带；旧行与其它事件两列为 NULL，回放按已完成处理。
+    client_message_id = fields.CharField(max_length=64, null=True)
+    delivery_status = fields.CharField(max_length=16, null=True)
+    # Logical message id stays stable across retries; delivery_attempt increments
+    # only when a failed/cancelled turn is explicitly retried. Node/runtime
+    # dedupe on (client_message_id, delivery_attempt), so transport replays do
+    # not execute twice while a real retry still can.
+    delivery_attempt = fields.IntField(default=1)
+    received_at = fields.DatetimeField(null=True)
+    started_at = fields.DatetimeField(null=True)
+    completed_at = fields.DatetimeField(null=True)
+    failure_reason = fields.TextField(null=True)
 
     class Meta:
         table = "mc_task_events"

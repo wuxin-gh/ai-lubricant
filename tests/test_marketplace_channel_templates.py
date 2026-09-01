@@ -101,6 +101,40 @@ def test_build_manifest_strips_data_url_icon():
     assert validate_manifest("channels", manifest) == []
 
 
+def test_build_manifest_uses_configured_summary_or_blank():
+    base = {
+        "remark": "测试渠道",
+        "base_url": "https://api.example.com/v1",
+        "billing_mode": "token",
+        "chat_protocols": [{"protocol": "openai", "path": "/v1/chat/completions"}],
+    }
+    manifest = build_manifest("test", {**base, "description": "  聚合网关渠道  "}, {})
+    assert manifest["summary"] == "聚合网关渠道"
+
+    manifest = build_manifest("test", {**base, "summary": "  兼容 summary 字段  "}, {})
+    assert manifest["summary"] == "兼容 summary 字段"
+
+    manifest = build_manifest("test", base, {})
+    assert manifest["summary"] == ""
+    assert validate_manifest("channels", manifest) == []
+
+
+def test_channel_summary_is_optional_but_mcp_summary_remains_required():
+    channel = _channel_manifest()
+    channel.pop("summary")
+    assert validate_manifest("channels", channel) == []
+
+    mcp = {
+        "id": "example.remote-mcp",
+        "name": "remote-mcp",
+        "display_name": "Remote MCP",
+        "version": "1.0.0",
+        "kind": "mcp",
+        "resource": {"type": "remote_mcp", "url": "https://mcp.example.com/sse", "transport": "sse"},
+    }
+    assert any("summary 必填" in error for error in validate_manifest("mcp", mcp))
+
+
 def test_channel_template_validates_website_url():
     manifest = _channel_manifest()
     manifest["resource"]["channel"]["website_url"] = "https://example.com/console"
@@ -256,6 +290,128 @@ def test_channel_import_job_records_per_provider_failure():
     assert state["failed"] == [{"provider": "broken", "errors": ["base_url 必填"]}]
     jobs.mark_failed(job_id, "没有可写入的模板")
     assert jobs.get_job(job_id)["status"] == "failed"
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+
+def _patch_channel_import_env(monkeypatch):
+    """搭一个「store 可写、GitHub/raw 全程不可达也不该被碰」的导入环境。
+
+    新架构下导入 job 只写 PG 编辑真相源；GitHub 镜像由 publisher 异步消费 outbox，
+    不在导入链路上。任何对 GitHub client 或 raw refresh 的触碰都会在这里炸出来。
+    返回 (已写 store 条目, 已入队 job)。
+    """
+    import asyncio
+
+    import db
+    import limit_policy_store
+    from monkeycode_compat.marketplace import channel_catalog
+    from monkeycode_compat.marketplace import channel_import_jobs as jobs
+    from monkeycode_compat.marketplace import routes
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+    cfg = {
+        "remark": "Agnes",
+        "base_url": "https://api.agnes.example.com/v1",
+        "billing_mode": "token",
+        "chat_protocols": [{"protocol": "openai", "path": "/v1/chat/completions"}],
+    }
+
+    class ForbiddenClient:
+        def __getattr__(self, name):
+            raise AssertionError(f"import job must not touch GitHub client: {name}")
+
+    monkeypatch.setattr(routes, "_client", lambda: ForbiddenClient())
+
+    async def fake_base_config(_cls, _name):
+        return dict(cfg)
+
+    async def fake_policy(_name, refresh=True):
+        return {"freeze_policy": {"enabled": True, "rules": []}}
+
+    async def must_not_refresh(*_args, **_kwargs):
+        raise AssertionError("raw refresh must not run during import")
+
+    async def must_not_apply(*_args, **_kwargs):
+        raise AssertionError("apply_authoritative_manifests is obsolete in store mode")
+
+    # 内存版 marketplace_store：记录 upsert_item 与 enqueue 行为，覆盖导入路径所需。
+    import marketplace_store as store
+    stored: dict = {"items": {}, "jobs": [], "populated": True}
+
+    async def fake_upsert_item(module, manifest):
+        stored["items"][(module, str(manifest.get("id")))] = manifest
+        stored["jobs"].append((module, str(manifest.get("id")), "upsert"))
+        store.notify_publisher()
+        return {"module": module, "item_id": str(manifest.get("id")), "manifest": manifest, "summary": {}}
+
+    async def fake_list_summaries(module):
+        return []
+
+    async def fake_is_populated():
+        return stored["populated"]
+
+    monkeypatch.setattr(store, "upsert_item", fake_upsert_item)
+    monkeypatch.setattr(store, "list_summaries", fake_list_summaries)
+    monkeypatch.setattr(store, "is_populated", fake_is_populated)
+    monkeypatch.setattr(db.PostgresClient, "get_provider_base_config", classmethod(fake_base_config))
+    monkeypatch.setattr(limit_policy_store, "get_effective_provider_policy", fake_policy)
+    monkeypatch.setattr(channel_catalog, "apply_authoritative_manifests", must_not_apply)
+    monkeypatch.setattr(channel_catalog, "refresh", must_not_refresh)
+    return stored
+
+
+def test_channel_import_job_writes_store_without_github_or_raw_refresh(monkeypatch):
+    """导入 job 只写 PG 真相源；GitHub 镜像归 publisher，raw 全程不可达也不受影响。"""
+    import asyncio
+
+    from monkeycode_compat.marketplace import channel_import_jobs as jobs
+    from monkeycode_compat.marketplace import routes
+
+    stored = _patch_channel_import_env(monkeypatch)
+    job_id, conflict = jobs.create_job(["agnes"], overwrite=True)
+    assert job_id and conflict is None
+    asyncio.run(routes._run_channel_import_job(job_id, ["agnes"], True))
+
+    job = jobs.get_job(job_id)
+    assert job["status"] == "done"
+    assert job["warning"] == ""
+    assert job["written"] == ["local.agnes"]
+    assert ("channels", "local.agnes") in stored["items"]
+    assert ("channels", "local.agnes", "upsert") in stored["jobs"]
+
+    jobs._jobs.clear()
+    jobs._tasks.clear()
+    jobs._active_job_id = None
+
+
+def test_channel_import_job_surfaces_store_failure_as_item_failure(monkeypatch):
+    """store 写入失败要落成该渠道的 failed 项，不能把整任务炸成 failed。"""
+    import asyncio
+
+    import marketplace_store as store
+    from monkeycode_compat.marketplace import channel_import_jobs as jobs
+    from monkeycode_compat.marketplace import routes
+
+    _patch_channel_import_env(monkeypatch)
+
+    async def failing_upsert(module, manifest):
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(store, "upsert_item", failing_upsert)
+    job_id, conflict = jobs.create_job(["agnes"], overwrite=True)
+    assert job_id and conflict is None
+    asyncio.run(routes._run_channel_import_job(job_id, ["agnes"], True))
+
+    job = jobs.get_job(job_id)
+    assert job["status"] == "done"
+    assert job["failed"] and job["failed"][0]["provider"] == "agnes"
+    assert "pg down" in job["failed"][0]["errors"][0]
 
     jobs._jobs.clear()
     jobs._tasks.clear()
@@ -529,11 +685,9 @@ def test_node_release_accepts_per_asset_version_and_rejects_garbage():
     assert any("version" in error for error in validate_node_release(manifest))
 
 
-def test_refresh_node_release_marker_merges_latest_per_platform():
+def test_render_node_release_merges_latest_per_platform():
     """3 个版本各覆盖部分平台时，version.json 要含每个平台各自的最新版本。"""
-    import asyncio
-
-    from monkeycode_compat.marketplace import routes
+    from monkeycode_compat.marketplace.render import render_node_release
 
     def asset(filename, role, platform, arch, component="node", fmt="executable", digest="a"):
         return {
@@ -543,21 +697,21 @@ def test_refresh_node_release_marker_merges_latest_per_platform():
             "digest": "sha256:" + digest * 64, "size_bytes": 1024,
         }
 
-    manifests = {
+    manifests = [
         # 旧版本：只有 darwin/arm64 执行节点（后续版本没再发这个平台）
-        "node-suite-20260801-1000": {
+        {
             "status": "published", "test_version": False, "version": "20260801-1000",
             "version_notes": "旧版", "release_tag": "node-suite-20260801-1000",
             "assets": [asset("node-execution-darwin-arm64", "execution", "darwin", "arm64")],
         },
         # 中间版本：linux/amd64 执行节点
-        "node-suite-20260810-1000": {
+        {
             "status": "published", "test_version": False, "version": "20260810-1000",
             "version_notes": "中版", "release_tag": "node-suite-20260810-1000",
             "assets": [asset("node-execution-linux-amd64", "execution", "linux", "amd64", digest="b")],
         },
         # 最新版本：linux/amd64 执行节点 + runtime，覆盖中间版本的 linux/amd64
-        "node-suite-20260813-1430": {
+        {
             "status": "published", "test_version": False, "version": "20260813-1430",
             "version_notes": "新版", "release_tag": "node-suite-20260813-1430",
             "assets": [
@@ -567,30 +721,21 @@ def test_refresh_node_release_marker_merges_latest_per_platform():
             ],
         },
         # 测试版本必须被排除
-        "node-suite-20260814-0900": {
+        {
             "status": "published", "test_version": True, "version": "20260814-0900",
             "version_notes": "测试版", "release_tag": "node-suite-20260814-0900",
             "assets": [asset("node-execution-linux-arm64", "execution", "linux", "arm64", digest="e")],
         },
-    }
+        # 草稿也必须被排除（管理端可见，但不触发线上升级）
+        {
+            "status": "draft", "test_version": False, "version": "20260815-0000",
+            "version_notes": "草稿", "release_tag": "node-suite-20260815-0000",
+            "assets": [asset("node-execution-linux-amd64", "execution", "linux", "amd64", digest="f")],
+        },
+    ]
 
-    written: dict = {}
-
-    class FakeClient:
-        async def read_json_or_none(self, path):
-            if path.endswith("index.json"):
-                return ({"items": [
-                    {"id": item_id, "status": m["status"], "test_version": m["test_version"]}
-                    for item_id, m in manifests.items()
-                ]}, "sha")
-            item_id = path.rsplit("/", 1)[-1][: -len(".json")]
-            manifest = manifests.get(item_id)
-            return (manifest, "sha") if manifest else None
-
-        async def write_json(self, path, payload, message):
-            written[path] = payload
-
-    payload = asyncio.run(routes._refresh_node_release_marker(FakeClient()))
+    payload, errors = render_node_release(manifests)
+    assert errors == []
 
     by_key = {(a["role"], a["platform"], a["arch"]): a for a in payload["assets"]}
     # linux/amd64 执行节点取最新版本
@@ -603,7 +748,6 @@ def test_refresh_node_release_marker_merges_latest_per_platform():
     assert ("execution", "linux", "arm64") not in by_key
     # 顶层 version 仍是全局最新（非测试）
     assert payload["version"] == "20260813-1430"
-    assert written["node-releases/version.json"] is payload
 
 
 def test_identify_node_asset_covers_all_kinds():

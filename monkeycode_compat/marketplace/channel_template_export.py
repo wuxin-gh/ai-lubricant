@@ -36,6 +36,18 @@ def _string_list(value: Any) -> list[str]:
     return list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
 
 
+def _template_summary(cfg: dict) -> str:
+    """模板说明：渠道自带 description（兼容 summary 字段）原样带出，没有就留空。
+
+    不再生成「由当前渠道导出…」占位文案——那只会让所有模板的说明变成同一句话。
+    """
+    for key in ("description", "summary"):
+        text = str(cfg.get(key) or "").strip()
+        if text:
+            return text
+    return ""
+
+
 def resolve_requested_providers(requested: Any, available: Any) -> tuple[list[str], list[str]]:
     """把「从当前平台导入」弹框勾选的渠道收敛成最终要导出的清单。
 
@@ -153,7 +165,7 @@ def build_manifest(name: str, cfg: dict, policy: dict) -> dict:
     return {
         "schema": SCHEMA, "id": item_id, "kind": "channel_template", "name": _slug(name),
         "display_name": display_name,
-        "summary": f"由当前 ai-lubricant 渠道“{display_name}”导出的可移植配置模板",
+        "summary": _template_summary(cfg),
         "publisher": "local-ai-lubricant", "category": str(cfg.get("builtin_type") or cfg.get("type") or "custom"),
         "tags": _string_list(cfg.get("tags")),
         "icon": manifest_icon,

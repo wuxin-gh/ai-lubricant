@@ -1,6 +1,6 @@
-# model-api 部署指南
+# Ai Lubricant 部署指南
 
-本文件是 model-api **部署唯一权威文档**。历史 README 里的「Qwen 反向代理 / config.json」叙事已废弃，以本文件为准。
+本文件是 Ai Lubricant **部署唯一权威文档**。历史 README 里的「Qwen 反向代理 / config.json」叙事已废弃，以本文件为准。
 
 ## 架构概览
 
@@ -45,13 +45,13 @@ cp .env.example .env
 #   至少填 [marketplace] repo_url（可选）、确认 node_control_token（两进程同值即可，留空自动生成）
 
 # 2. 一键起依赖 + 两进程
-docker compose up -d                  # postgres + redis + model-api + node-server
+docker compose up -d                  # postgres + redis + ai-lubricant + node-server
 
 # 3.（可选）启用 ClickHouse
 docker compose --profile clickhouse up -d
 ```
 
-compose 内 `model-api` 与 `node-server` 共用同一镜像（`build: .`），分别 `CMD python main.py` / `python -m node_server`，PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（两容器读同一文件）。
+compose 内 `ai-lubricant` 与 `node-server` 共用同一镜像（`build: .`），分别 `CMD python main.py` / `python -m node_server`，PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（两容器读同一文件）。
 
 端口映射：宿主 `3006 → 8001`（数据服务）、`8003 → 8003`（控制服务）、`15432 → 5432`（PG）、`6479 → 6379`（Redis）。
 
@@ -86,7 +86,7 @@ Linux 容器或 systemd，沿用形态 B 的配置方式（.env 指向生产 PG/
 
 ## 前端产物
 
-数据服务启动时查找 `user-frontend/dist/index.html` 作为管理端 SPA（挂 `/admin-static`，API 前缀走后端、其余回退 index.html）。无产物时回退 `static/docs-viewer.html`，不影响 API 运行。
+数据服务启动时查找 `user-frontend/dist/index.html` 作为用户门户与管理端共用 SPA（挂 `/admin-static`，API 前缀走后端、其余回退 index.html）。没有构建产物时根路径只返回前端构建提示，API 仍可正常运行。
 
 ```bash
 cd user-frontend
@@ -97,7 +97,7 @@ pnpm install && pnpm build    # 产物落到 user-frontend/dist
 
 1. 起 PG → Redis（或确认远端可达）。
 2. 起控制服务 `python -m node_server`（或 compose 的 `node-server`）。
-3. 起数据服务 `python main.py`（或 compose 的 `model-api`）。
+3. 起数据服务 `python main.py`（或 compose 的 `ai-lubricant`）。
 4. 切换控制服务版本：**先停旧进程，再启新进程**，禁止双 Registry 同时下发。
 
 ## 验证

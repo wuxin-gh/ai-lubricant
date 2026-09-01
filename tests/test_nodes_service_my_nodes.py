@@ -189,8 +189,8 @@ async def test_list_my_nodes_deduplicates_bindings_without_dropping_telemetry(mo
     async def user_group_ids(_user_id: str) -> list[uuid.UUID]:
         return [duplicate_links[0].group_id]
 
-    async def live_node_map() -> dict[str, dict]:
-        return {"node-1": live}
+    async def live_node_map_ex() -> tuple[dict[str, dict], bool]:
+        return {"node-1": live}, True
 
     async def attach_editor_occupancy(_live_map: dict[str, dict]) -> None:
         return None
@@ -202,13 +202,48 @@ async def test_list_my_nodes_deduplicates_bindings_without_dropping_telemetry(mo
 
     monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
     monkeypatch.setattr(service, "_user_group_ids", user_group_ids)
-    monkeypatch.setattr(service, "_live_node_map", live_node_map)
+    monkeypatch.setattr(service, "_live_node_map_ex", live_node_map_ex)
     monkeypatch.setattr(service, "_attach_editor_occupancy", attach_editor_occupancy)
 
     result = await service.list_my_nodes("22222222-2222-2222-2222-222222222222")
 
     assert len(result["nodes"]) == 1
     assert result["nodes"][0]["capabilities"] == live["capabilities"]
+    assert result["control_plane_online"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_my_nodes_reports_control_plane_offline_when_node_service_is_down(monkeypatch) -> None:
+    """控制面不可达时节点列表是降级快照，必须如实上报 control_plane_online=false，
+    好让 C 端把「查不到节点」归因为节点服务离线，而不是断言节点不存在。"""
+    service = NodesService()
+    link = _link("node-1")
+
+    async def user_group_ids(_user_id: str) -> list[uuid.UUID]:
+        return [link.group_id]
+
+    async def live_node_map_ex() -> tuple[dict[str, dict], bool]:
+        return {}, False
+
+    async def attach_editor_occupancy(_live_map: dict[str, dict]) -> None:
+        return None
+
+    class FakeGroupNode:
+        @staticmethod
+        def filter(**_kwargs) -> _OrderedLinks:
+            return _OrderedLinks([link])
+
+    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
+    monkeypatch.setattr(service, "_user_group_ids", user_group_ids)
+    monkeypatch.setattr(service, "_live_node_map_ex", live_node_map_ex)
+    monkeypatch.setattr(service, "_attach_editor_occupancy", attach_editor_occupancy)
+
+    result = await service.list_my_nodes("22222222-2222-2222-2222-222222222222")
+
+    # 直接绑定的节点仍会以 unknown 状态返回（本地绑定行），但降级标志必须为 false。
+    assert len(result["nodes"]) == 1
+    assert result["nodes"][0]["status"] == "unknown"
+    assert result["control_plane_online"] is False
 
 
 class _DeleteQuery:

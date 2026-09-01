@@ -203,7 +203,6 @@ async def list_user_authorization_options(authorization: str | None = Header(Non
         item for item in await mcp_plugin_store.list_services_by_user(None)
         if item.get("name") not in _RESERVED_SERVICE_NAMES
     ]
-    instances = await builtin_tool_store.list_instances(owner_user_id=None)
     resources: list[dict] = [
         {
             "resource_kind": "service", "resource_id": item["id"],
@@ -216,20 +215,17 @@ async def list_user_authorization_options(authorization: str | None = Header(Non
         }
         for item in services if item.get("enabled", True)
     ]
-    for instance in instances:
-        child_kind = "cdp_client" if instance["tool_kind"] == "cdp" else "mail_account"
-        children = await builtin_tool_store.list_details(int(instance["id"]), child_kind)
-        resources.append({
-            "resource_kind": "builtin_instance", "resource_id": instance["id"],
-            "resource_type": instance["tool_kind"], "name": instance["name"],
-            "children": [
-                {
-                    "child_kind": child_kind, "child_id": child["id"],
-                    "name": child.get("name") or child.get("display_name") or str(child["id"]),
-                }
-                for child in children if child.get("enabled", True)
-            ],
-        })
+    resources.extend([
+        {
+            "resource_kind": "builtin_resource",
+            "resource_id": resource["id"],
+            "resource_type": resource.get("resource_type"),
+            "name": resource.get("name") or resource.get("display_name") or str(resource["id"]),
+            "children": [],
+        }
+        for resource in await builtin_tool_store.list_resources(owner_user_id=None)
+        if resource.get("enabled", True)
+    ])
     return {"resources": resources}
 
 

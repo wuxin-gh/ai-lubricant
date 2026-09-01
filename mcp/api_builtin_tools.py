@@ -1,4 +1,4 @@
-"""内置工具管理端聚合视图：CDP/Mail 实例 + token 的跨 owner 运维视图。
+"""内置工具管理端聚合视图：CDP/Mail/设备资源 + token 的跨 owner 运维视图。
 
 内置工具不是 MCP 服务；这些端点只为管理端"工具"Tab 提供聚合视图。
 secret_data、token_hash、完整 token 永不返回。
@@ -18,23 +18,23 @@ class BuiltinTokenStatusPayload(BaseModel):
     status: str  # 'active' | 'disabled'
 
 
-@router.get("/builtin-tools/instances")
-async def list_builtin_tool_instances(authorization: str | None = Header(None)):
-    """管理端内置工具总览：实例 + 安全配置 + token 摘要 + CDP 实时状态。
+@router.get("/builtin-tools/resources")
+async def list_builtin_tool_resources(authorization: str | None = Header(None)):
+    """管理端内置工具总览：一级资源 + 安全配置 + token 摘要 + CDP 实时状态。
 
     内置工具不是 MCP 服务；本端点只为管理端"工具"Tab提供跨 owner 运维视图。
-    secret_data、token_hash、完整 token 永不返回。
+    secret_data、token_hash、完整 token 永不返回。资源直挂 owner，无实例层。
     """
     await _require_admin(authorization)
     import builtin_tool_store
 
-    instances = await builtin_tool_store.list_instances()
+    resources = await builtin_tool_store.list_resources()
     all_tokens = await builtin_tool_store.list_all_tokens()
-    tokens_by_instance: dict[int, list[dict]] = {}
+    tokens_by_resource: dict[int, list[dict]] = {}
     for token in all_tokens:
-        instance_id = token.get("instance_id")
-        if instance_id is not None:
-            tokens_by_instance.setdefault(int(instance_id), []).append(token)
+        resource_id = token.get("resource_id")
+        if resource_id is not None:
+            tokens_by_resource.setdefault(int(resource_id), []).append(token)
 
     # CDP runtime 是 best-effort：driver 未初始化时只返回空 contexts，不让管理页报错。
     # 经 registry 取数（registry.get_builtin_state），不直读 cdp_server.driver 全局单例——
@@ -46,17 +46,13 @@ async def list_builtin_tool_instances(authorization: str | None = Header(None)):
         all_contexts = []
 
     rows: list[dict] = []
-    for instance in instances:
-        instance_id = int(instance["id"])
-        details = await builtin_tool_store.list_details(instance_id)
-        safe_details: list[dict] = []
-        for detail in details:
-            item = dict(detail)
-            item.pop("token_hash", None)
-            item.pop("secret_data", None)
-            safe_details.append(item)
+    for resource in resources:
+        resource_id = int(resource["id"])
+        safe = dict(resource)
+        safe.pop("token_hash", None)
+        safe.pop("secret_data", None)
 
-        tokens = tokens_by_instance.get(instance_id, [])
+        tokens = tokens_by_resource.get(resource_id, [])
         token_summary = {
             "total": len(tokens),
             "active": sum(t.get("status") == "active" for t in tokens),
@@ -64,15 +60,13 @@ async def list_builtin_tool_instances(authorization: str | None = Header(None)):
             "external": sum(t.get("target_type") == "external" for t in tokens),
         }
         row = {
-            **instance,
-            "details": safe_details,
+            **safe,
             "tokens": tokens,
             "token_summary": token_summary,
         }
 
-        if instance.get("tool_kind") == "cdp":
-            clients = [d for d in safe_details if d.get("detail_type") == "cdp_client"]
-            client_ids = {str(c["id"]) for c in clients}
+        if resource.get("resource_type") == "cdp_client":
+            client_ids = {str(resource_id)}
             contexts = []
             for context in all_contexts or []:
                 context_clients = [
@@ -88,8 +82,8 @@ async def list_builtin_tool_instances(authorization: str | None = Header(None)):
                 if c.get("connected")
             }
             row["cdp"] = {
-                "clients_total": len(clients),
-                "clients_enabled": sum(c.get("enabled", True) for c in clients),
+                "clients_total": 1,
+                "clients_enabled": 1 if safe.get("enabled", True) else 0,
                 "clients_connected": len(connected_ids),
                 "active_pages": sum(
                     int(c.get("active_count") or 0)
@@ -98,18 +92,8 @@ async def list_builtin_tool_instances(authorization: str | None = Header(None)):
                 ),
                 "contexts": contexts,
             }
-        elif instance.get("tool_kind") == "mail":
-            accounts = [d for d in safe_details if d.get("detail_type") == "mail_account"]
-            addresses = [d for d in safe_details if d.get("detail_type") == "mail_address"]
-            account = accounts[0] if accounts else None
-            row["mail"] = {
-                "account_configured": account is not None,
-                "account_enabled": bool(account and account.get("enabled", True)),
-                "mailbox_type": account.get("mailbox_type") if account else None,
-                "addresses_total": len(addresses),
-            }
         rows.append(row)
-    return {"instances": rows}
+    return {"resources": rows}
 
 
 @router.get("/builtin-tools/tokens")

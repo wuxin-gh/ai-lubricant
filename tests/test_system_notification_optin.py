@@ -156,7 +156,12 @@ async def test_log_cleanup_success_emits_done_event(monkeypatch):
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_days", lambda: 7)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_max_entries", lambda: 0)
 
-    async def _cleanup_payload(_days):
+    async def _no_aggregate():
+        return None
+
+    monkeypatch.setattr(ModelClientPool, "_aggregate_hourly_stats", _no_aggregate)
+
+    async def _cleanup_payload(_days, _max_entries=0):
         return ""
 
     monkeypatch.setattr(ModelClientPool, "_cleanup_payload_store", _cleanup_payload)
@@ -185,7 +190,12 @@ async def test_manual_log_cleanup_failure_emits_failed_event(monkeypatch):
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_days", lambda: 7)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_max_entries", lambda: 0)
 
-    async def _cleanup_payload(_days):
+    async def _no_aggregate():
+        return None
+
+    monkeypatch.setattr(ModelClientPool, "_aggregate_hourly_stats", _no_aggregate)
+
+    async def _cleanup_payload(_days, _max_entries=0):
         return ""
 
     monkeypatch.setattr(ModelClientPool, "_cleanup_payload_store", _cleanup_payload)

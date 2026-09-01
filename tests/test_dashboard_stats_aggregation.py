@@ -5,7 +5,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_source(rel_path: str) -> str:
-    return (ROOT / rel_path).read_text(encoding="utf-8")
+    # 业务模块已收进 server/（见 refactor(structure)），根级路径作为兼容回退。
+    path = ROOT / "server" / rel_path
+    if not path.exists():
+        path = ROOT / rel_path
+    return path.read_text(encoding="utf-8")
 
 
 def test_hourly_log_stats_table_exists_in_schema():
@@ -32,7 +36,7 @@ def test_hourly_stats_tables_migrate_actual_model_column():
 
 def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
     db = load_source("db.py")
-    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def _normalize_legacy_usage_tokens")]
     assert "ON CONFLICT (hour, provider_name, model, actual_model) DO NOTHING" in body
     # 运营看板统计所有已有终态的渠道尝试，不再用 token 是否大于 0 判断请求是否有效。
     assert "parent_log_id" not in body
@@ -41,7 +45,7 @@ def test_aggregate_hourly_logs_uses_on_conflict_do_nothing():
 
 def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
     db = load_source("db.py")
-    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def _normalize_legacy_usage_tokens")]
     assert "INSERT INTO hourly_dashboard_stats" in body
     assert "account_username" in body
     assert "api_key_name" in body
@@ -58,11 +62,14 @@ def test_aggregate_hourly_logs_refreshes_dashboard_stats_table():
     assert "DELETE FROM hourly_dashboard_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz" in body
 
 
-def test_backfill_rebuilds_hourly_stats_tables_to_drop_legacy_model_rows():
+def test_init_never_truncates_or_backfills_hourly_stats():
+    """启动绝不 TRUNCATE/重建聚合表：聚合表是长期数据，request_logs 只在保留期内
+    可重算，清空重建会把超出保留期的历史一起抹掉（曾致看板只剩最近几天）。
+    口径变更用 script/rebuild_hourly_stats.py 显式重建。"""
     db = load_source("db.py")
-    body = db[db.index("async def backfill_hourly_dashboard_stats"):db.index("    @classmethod\n    async def dashboard_stats")]
-    assert "TRUNCATE hourly_dashboard_stats" in body
-    assert "TRUNCATE hourly_log_stats" in body
+    assert "TRUNCATE hourly_dashboard_stats" not in db
+    assert "TRUNCATE hourly_log_stats" not in db
+    assert "backfill_hourly_dashboard_stats" not in db
 
 
 def test_dashboard_stats_uses_hourly_dashboard_stats():
@@ -136,7 +143,7 @@ def test_hourly_stats_schema_contains_reasoning_columns():
 
 def test_dashboard_stats_filters_to_finalized_channel_attempts():
     db = load_source("db.py")
-    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def _normalize_legacy_usage_tokens")]
     dashboard_body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
     finalized_filter = "status IS NOT NULL AND status <> 'requesting'"
     assert aggregate_body.count(finalized_filter) >= 2
@@ -147,7 +154,7 @@ def test_dashboard_stats_filters_to_finalized_channel_attempts():
 
 def test_dashboard_stats_duration_uses_successful_requests_only():
     db = load_source("db.py")
-    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def backfill_hourly_dashboard_stats")]
+    aggregate_body = db[db.index("async def aggregate_hourly_logs"):db.index("    @classmethod\n    async def _normalize_legacy_usage_tokens")]
     dashboard_body = db[db.index("async def dashboard_stats"):db.index("    @classmethod\n    async def billing_usage")]
     success_duration = "CASE WHEN success=true AND coalesce(error, '') = '' AND status IN ('ok','success','200') THEN duration_ms ELSE 0 END"
     success_average = "coalesce(sum(total_duration_ms),0)::float / (sum(requests) - sum(errors))"
@@ -206,6 +213,13 @@ def test_config_get_log_retention_days_default_30():
     config = load_source("config.py")
     assert "get_log_retention_days" in config
     assert "30" in config
+
+
+def test_config_max_entries_default_disabled():
+    """数据库删除阈值默认 0=不按条数删：按条数裁剪会删掉尚未聚合的原始日志，
+    聚合表是这些行的唯一长期形态，删了就永久缺数（旧默认 200 的教训）。"""
+    config = load_source("config.py")
+    assert '.get("max_entries", 0)' in config
 
 
 def test_cleanup_uses_log_retention_days():

@@ -33,8 +33,8 @@ async def ensure_system_user() -> SystemUser:
 async def seed_bootstrap_admin() -> None:
     """Idempotently create the first login-able C-side platform admin.
 
-    Driven by ``[monkeycode] bootstrap_admin_email/password`` (env overrides
-    ``MONKEYCODE_BOOTSTRAP_ADMIN_*``). Empty email disables seeding — the layer
+    Driven by ``[ai_lubricant] bootstrap_admin_email/password`` (env overrides
+    ``AI_LUBRICANT_BOOTSTRAP_ADMIN_*``（旧名 MONKEYCODE_BOOTSTRAP_ADMIN_* 迁移期仍识别）). Empty email disables seeding — the layer
     then starts with an empty ``mc_users`` table. Existing email is left
     untouched (never resets a password on restart). This exists so the platform
     has a working login out of the box for verification without a separate

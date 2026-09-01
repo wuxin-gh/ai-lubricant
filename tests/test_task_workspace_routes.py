@@ -65,7 +65,36 @@ async def test_list_task_files_rejects_stopped_runtime(monkeypatch):
         await workspace.list_task_files(TASK_ID, "/", USER)
 
     assert exc.value.status_code == 409
-    assert "重启任务" in str(exc.value.detail)
+    assert "发送一条消息" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_list_task_files_maps_dead_file_service(monkeypatch):
+    """节点文件服务已死（runtime 退出）→ 明确 503 提示，不透传原始 dial 错误。"""
+
+    async def resolve(*_args, **_kwargs):
+        return NODE_SESSION_ID
+
+    async def tunnel(**_kwargs):
+        return SimpleNamespace(
+            status=503,
+            body=(
+                b'session service "files" is not reachable (its runtime has exited): '
+                b'dial tcp 127.0.0.1:9693: connectex: A connection attempt failed'
+            ),
+            headers={},
+        )
+
+    monkeypatch.setattr(workspace.task_service, "task_workspace_node_session_id", resolve)
+    monkeypatch.setattr(workspace, "request_session_tunnel", tunnel)
+
+    with pytest.raises(HTTPException) as exc:
+        await workspace.list_task_files(TASK_ID, "/", USER)
+
+    assert exc.value.status_code == 503
+    assert "文件服务当前不可用" in str(exc.value.detail)
+    assert "127.0.0.1" not in str(exc.value.detail)
+    assert "发送一条消息" in str(exc.value.detail)
 
 
 @pytest.mark.asyncio

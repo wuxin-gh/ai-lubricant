@@ -3,8 +3,9 @@
 L1 ``agent_insight_index`` remains the durable compact index.
 L2 ``agent_global_facts`` remains available while the Redis-backed working-fact
 migration is staged.
-L3 ``agent_skills`` is legacy learned-Skill text; managed Skills now use
-``mc_agent_skills`` + ``mc_agent_skill_bindings`` and full package directories.
+L3 ``agent_skills`` is legacy learned-Skill text kept for the memory views
+(there is no managed-Skill resource system anymore; GenericAgent resource
+delivery goes through AgentSop).
 L4 ``agent_session_archives`` is legacy: ClickHouse ``agent_conversations`` and
 ``agent_messages`` already retain complete conversations, tool calls/results,
 ownership, soft deletion and TTL-based retention.

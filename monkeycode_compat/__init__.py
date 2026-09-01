@@ -38,12 +38,6 @@ async def init() -> bool:
 
         await seed_bootstrap_admin()
         try:
-            from agent.builtin_skill_store import ensure_builtin_skills
-
-            await ensure_builtin_skills()
-        except Exception:
-            logger.exception("[monkeycode-compat] built-in Skill provisioning failed")
-        try:
             from agent.sop_service import ensure_builtin_sops
 
             await ensure_builtin_sops()
@@ -104,7 +98,7 @@ def mount_routes(app) -> bool:
         from .routes_webhook_receive import router as webhook_receive_router
         from .routes_git import identity_router as git_identity_router, bot_router as git_bot_router
         from .routes_mcp_principals import router as mcp_principals_router
-        from .routes_skill import skill_router, plugin_router
+        from .routes_skill import plugin_router
         from .routes_notify import router as notify_router
         from .routes_user_notifications import router as user_notifications_router
         from .routes_team_notify import router as team_notify_router
@@ -144,7 +138,6 @@ def mount_routes(app) -> bool:
         app.include_router(git_identity_router)
         app.include_router(git_bot_router)
         app.include_router(mcp_principals_router)
-        app.include_router(skill_router)
         app.include_router(plugin_router)
         app.include_router(notify_router)
         app.include_router(user_notifications_router)
@@ -165,22 +158,27 @@ def mount_routes(app) -> bool:
         app.include_router(shell_approval_router)
         app.include_router(tunnel_router)
 
-        # 市场。两级挂载，对应「看市场」与「管市场」：
-        # - 配了 owner/repo（enabled）：挂公开 /status，前端据此直读 GitHub raw 看市场。
-        # - 再配了 github_token（writable）：追加挂 /admin/*，复用平台管理员登录代管写入。
-        # 读公开仓库 raw 不需要凭据，所以普通部署只填仓库地址即可；token 只有市场管理员需要。
+        # 市场。两组路由都常驻挂载：「看市场」与「管市场」的分界改在请求时判定——
+        # - 公开 /status 一直可用，前端据此探测 enabled/writable（导航显隐靠它）。
+        # - /admin/* 由 admin_router 的 _require_market_writable 按请求时配置放行，
+        #   未配 github_token 时返回 404。挂载时不再按状态取舍：市场配置支持热更新
+        #   （资源中心 → 配置，保存即 reload_settings），启动后才配 token 的部署
+        #   无需重启即可管理市场。
         try:
             from .marketplace import config as marketplace_config
             from .marketplace import admin_router as marketplace_admin_router
             from .marketplace import router as marketplace_router
 
-            if marketplace_config.settings.enabled:
-                app.include_router(marketplace_router)
-                if marketplace_config.settings.writable:
-                    app.include_router(marketplace_admin_router)
-                    logger.info("[marketplace] enabled with admin write access")
-                else:
-                    logger.info("[marketplace] enabled read-only (no github_token)")
+            app.include_router(marketplace_router)
+            app.include_router(marketplace_admin_router)
+            marketplace_settings = marketplace_config.settings
+            if marketplace_settings.enabled:
+                logger.info(
+                    "[marketplace] mounted (writable={})",
+                    marketplace_settings.writable,
+                )
+            else:
+                logger.info("[marketplace] mounted but not enabled (no usable repo_url)")
         except Exception:
             logger.exception("[marketplace] route mount skipped")
 

@@ -1,3 +1,49 @@
+// --- 注入节点存活守卫 ---
+// 内容脚本只在整页导航时注入一次，而 SPA 路由切换/框架整段重渲染会把 body 里的
+// 节点连同我们注入的气泡与聊天面板一起清掉，于是二者消失、只有刷新才回来。
+// 这里统一登记「取节点 + 重挂」两个回调，节点一旦脱离文档就重新挂回去。
+// 同一扩展的内容脚本共享 isolated world 的 window，故挂在 window 上跨 IIFE 复用。
+(function () {
+  if (window.__tmwdMountGuard) return;
+  const guards = [];
+  let scheduled = false;
+  // 少数页面会主动清掉不认识的节点，重挂又触发下一轮观察，可能与页面互相拉锯。
+  // 每个守卫给一个短窗口内的重挂上限，超了就停手，宁可气泡不回来也不能把页面卡死。
+  const BURST_MS = 2000;
+  const BURST_MAX = 12;
+  function run() {
+    scheduled = false;
+    const now = Date.now();
+    for (const g of guards) {
+      try {
+        const n = g.get();
+        if (!n || !n.isConnected) {
+          if (now - g.windowStart > BURST_MS) { g.windowStart = now; g.count = 0; }
+          if (g.count >= BURST_MAX) continue;
+          g.count++;
+          g.mount();
+        }
+      } catch (_) { /* ignore */ }
+    }
+  }
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    // 合并同一批 DOM 变更；后台标签页 rAF 不触发，退回定时器。
+    if (document.hidden) setTimeout(run, 120);
+    else requestAnimationFrame(run);
+  }
+  window.__tmwdMountGuard = function (get, mount) {
+    guards.push({ get, mount, windowStart: Date.now(), count: 0 });
+    schedule();
+  };
+  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  // 软导航与标签页切回：DOM 变更观察偶有漏网（先清空、后异步渲染），补一层兜底。
+  for (const evt of ['popstate', 'hashchange', 'pageshow', 'visibilitychange']) {
+    window.addEventListener(evt, schedule, true);
+  }
+})();
+
 ;(function(){ if (/streamlit/i.test(document.title)) return;
 
 // Remove meta CSP tags
@@ -100,8 +146,14 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
   document.addEventListener('touchend',_end);
   d._setBridgeStatus=setBridgeStatus;
   d._showBridgeNotice=showBridgeNotice;
-  (document.head||document.documentElement).appendChild(style);
-  (document.body||document.documentElement).appendChild(d);
+  function mount(){
+    if(!style.isConnected)(document.head||document.documentElement).appendChild(style);
+    if(!d.isConnected)(document.body||document.documentElement).appendChild(d);
+  }
+  mount();
+  // 复用同一个节点重挂：拖拽位置、data-state 徽标状态与事件监听都留在节点上，
+  // SPA 重渲染后气泡回到原处而不是重置到右下角。
+  window.__tmwdMountGuard&&window.__tmwdMountGuard(()=>d,mount);
 })();
 
 // --- 网络监听顶部通栏横幅 ---
@@ -676,6 +728,7 @@ async function handle(el) {
           </div>
           <button class="iconbtn" id="switchAgent" title="切换 Agent" aria-label="切换 Agent">${ICON.bot}</button>
           <button class="iconbtn" id="sessions" title="会话列表" aria-label="会话列表">${ICON.list}</button>
+          <button class="iconbtn" id="refreshChat" title="刷新当前会话" aria-label="刷新当前会话">${ICON.refresh}</button>
           <button class="iconbtn" id="newChat" title="新建会话" aria-label="新建会话">${ICON.plus}</button>
           <button class="iconbtn" id="close" title="关闭" aria-label="关闭">${ICON.close}</button>
         </header>
@@ -731,7 +784,13 @@ async function handle(el) {
         </div>
       </div>`;
     els.ICON = ICON;
-    (document.body || document.documentElement).appendChild(host);
+    const mountHost = () => {
+      if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
+    };
+    mountHost();
+    // 面板整棵树在 Shadow DOM 里，重挂同一个 host 即可原样恢复消息流、输入框内容
+    // 与全部事件监听，不必重建也不会丢正在进行的会话。
+    if (window.__tmwdMountGuard) window.__tmwdMountGuard(() => host, mountHost);
     els.wrap = shadow.getElementById('wrap');
     els.title = shadow.getElementById('title');
     els.body = shadow.getElementById('body');
@@ -839,6 +898,7 @@ async function handle(el) {
     shadow.getElementById('newChat').addEventListener('click', onNewSession);
     shadow.getElementById('sessions').addEventListener('click', () => toggleDrawer(true));
     shadow.getElementById('drawerRefresh').addEventListener('click', refreshSessions);
+    shadow.getElementById('refreshChat').addEventListener('click', onRefreshChat);
   }
 
   function toggleCtlMenu(menu, open) {
@@ -1678,11 +1738,26 @@ async function handle(el) {
     stopStreamWatch();
     const data = await sendChat('chat_load_conversation', { conversationId: convId }, () => {});
     if (state.conversationId !== convId || state.sending) return;
+    if (data && data.type === 'error') {
+      els.hint.textContent = data.message || '会话加载失败，请稍后重试';
+      return;
+    }
     if (data && data.conversation) {
       state.messages = mapLoadedMessages(data);
       renderMessages();
     }
     watchStreamingIfNeeded();
+  }
+
+  // 对话页常驻刷新：手动重拉当前会话最新状态。发送中不打架，交给活跃事件流；
+  // 没有会话时给一行提示。
+  function onRefreshChat() {
+    if (state.sending) return;
+    if (!state.conversationId) {
+      els.hint.textContent = '当前没有会话';
+      return;
+    }
+    void refreshCurrentSession();
   }
 
   // --- 会话管理：新建 / 列表 / 载入 ---

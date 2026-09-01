@@ -13,7 +13,6 @@
 - OpenAI/Anthropic 请求转换和响应转换。
 - 请求重试和账号切换。
 - 请求日志、用量统计和最近日志。
-- 文档页面 `/project-docs`。
 
 ## 生命周期
 
@@ -40,7 +39,6 @@
 - `/v1/dashboard/billing/usage`
 - `/v1/token/count`
 - `/v1/images/generations`
-- `/project-docs`
 
 ## 请求日志
 

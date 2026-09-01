@@ -1,8 +1,10 @@
 """GitHub Contents API 客户端（市场写侧）。
 
-GitHub 仓库是市场数据的唯一真相源。本模块用服务端保存的 token 调 Contents API：
-读 index.json / items/*.json、带 sha 写文件、删除文件。token 只在服务端，
-前端与消费侧都不接触；错误统一走 GitClientError，异常信息里绝不含 token。
+GitHub 仓库是市场的发布镜像（PG marketplace_items 是编辑真相源）。本模块用服务端
+保存的 token 调 Contents API：读 bootstrap/resync 所需的 index.json / items/*.json，
+由后台 publisher 带 sha 写 JSON 与二进制（发行资产入仓）、删除文件。
+token 只在服务端，前端与消费侧都不接触；错误统一走 GitClientError，异常信息里
+绝不含 token。
 
 出站请求一律走 :mod:`providers.proxy_manager`，代理取资源中心配置的 ``proxy_id``
 （市场拉取/写入共用同一条代理池条目，留空=直连）。这样服务端代理能通到 GitHub，
@@ -11,11 +13,19 @@ GitHub 仓库是市场数据的唯一真相源。本模块用服务端保存的 
 布局与消费侧（user-frontend/src/api/marketplaceRaw.ts）约定一致：
   modules/<module>/index.json
   modules/<module>/items/<id>.json
+  node-releases/<version>/manifest.json + node-releases/<version>/files/<资产>
+  mobile-releases/<version>/manifest.json + mobile-releases/<version>/files/<资产>
+
+发行资产直接提交进仓库（git blob）而不是 GitHub Release 附件：Release 附件存在
+GitHub 对象存储、不属于 git 对象，Gitee 镜像同步永远搬不过来；入仓后 git fetch
+原生带走，消费端按平台（见 :mod:`.urls`）从仓库相对路径渲染下载地址。
 """
 from __future__ import annotations
 
 import base64
+import copy
 import json
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -23,6 +33,44 @@ import aiohttp
 
 from ..git_clients import GitClientError, _HTTP_TIMEOUT
 from .config import MarketplaceSettings
+
+# ── 进程内读缓存 ──────────────────────────────────────────────────────────────
+# Contents API 每次读都是一次完整 RTT（经代理普遍 1-3s），而管理页的目录/编辑/导出
+# 会反复读同一批文件。这里缓存 GET 成功结果与 404（「确认不存在」同样是一次 RTT）：
+#   - 写/删内部取 sha 永远绕过缓存，成功后失效该 path —— 保证 PUT 拿到的 sha 是
+#     GitHub 当前的，不会因旧 sha 冲突 409；
+#   - 缓存存取一律深拷贝，调用方（routes 里 index.update 等就地改写）改不动缓存本体；
+#   - 其他实例 / 网页端的外部改动最多在 TTL 内不可见；管理页「刷新」带 fresh=1 可
+#     强制绕过（见 routes._read_index）。
+_CACHE_TTL_SECONDS = 300
+_CACHE_MAX_ENTRIES = 512
+_read_cache: dict[tuple[str, str, str, str], tuple[float, Any, str]] = {}
+
+
+def _cache_key(settings: MarketplaceSettings, path: str) -> tuple[str, str, str, str]:
+    return (settings.github_owner, settings.github_repo, settings.github_branch or "main", path)
+
+
+def _cache_lookup(key: tuple[str, str, str, str]) -> tuple[Any, str] | None:
+    entry = _read_cache.get(key)
+    if entry is None:
+        return None
+    expires_at, data, sha = entry
+    if time.monotonic() > expires_at:
+        _read_cache.pop(key, None)
+        return None
+    return data, sha
+
+
+def _cache_put(key: tuple[str, str, str, str], data: Any, sha: str) -> None:
+    if len(_read_cache) >= _CACHE_MAX_ENTRIES:
+        oldest = min(_read_cache, key=lambda k: _read_cache[k][0])
+        _read_cache.pop(oldest, None)
+    _read_cache[key] = (time.monotonic() + _CACHE_TTL_SECONDS, copy.deepcopy(data), sha)
+
+
+def _cache_invalidate(key: tuple[str, str, str, str]) -> None:
+    _read_cache.pop(key, None)
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -46,6 +94,10 @@ def _decode_content(raw: str) -> str:
 
 def _encode_content(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _encode_bytes(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
 
 
 class MarketplaceGitHub:
@@ -101,31 +153,67 @@ class MarketplaceGitHub:
             **kwargs,
         )
 
-    async def read_json(self, path: str) -> tuple[Any, str]:
-        """读文件，返回 ``(data, sha)``。404 抛 GitClientError（调用方决定是否当空）。"""
+    async def read_json(self, path: str, *, use_cache: bool = True) -> tuple[Any, str]:
+        """读文件，返回 ``(data, sha)``。404 抛 GitClientError（调用方决定是否当空）。
+
+        ``use_cache=True`` 优先命中 TTL 读缓存；``use_cache=False`` 跳过读直接回源，
+        并把回源结果回填缓存（强制刷新语义——管理页「刷新」后，后续常规读立即拿到
+        新值）。写路径取 sha 也传 False，确保拿到 GitHub 当前 sha 而非缓存快照。
+        """
+        key = _cache_key(self._settings, path)
+        if use_cache:
+            hit = _cache_lookup(key)
+            if hit is not None:
+                data, sha = hit
+                if data is None:  # 缓存的 404：确认不存在也是一次 RTT
+                    raise GitClientError(f"GET {path} returned HTTP 404")
+                return copy.deepcopy(data), sha
         url = f"{_contents_url(self._settings, path)}?ref={quote(self._ref, safe='')}"
         resp = await self._request("GET", url, headers=_headers(self._settings.github_token))
         if resp.status >= 400:
+            if resp.status == 404:
+                _cache_put(key, None, "")
             raise GitClientError(f"GET {path} returned HTTP {resp.status}")
         body = await resp.json()
         if not isinstance(body, dict) or body.get("type") != "file":
             raise GitClientError(f"{path} 不是文件")
         content = _decode_content(body.get("content") or "") if body.get("encoding") == "base64" else ""
-        return json.loads(content), str(body.get("sha") or "")
+        data = json.loads(content)
+        sha = str(body.get("sha") or "")
+        _cache_put(key, data, sha)
+        return data, sha
 
-    async def read_json_or_none(self, path: str) -> tuple[Any, str] | None:
+    async def read_json_or_none(self, path: str, *, use_cache: bool = True) -> tuple[Any, str] | None:
         """读文件；文件不存在（404）返回 None，其余错误照抛。"""
         try:
-            return await self.read_json(path)
+            return await self.read_json(path, use_cache=use_cache)
         except GitClientError as exc:
             if "HTTP 404" in str(exc):
                 return None
             raise
 
+    async def _read_sha_or_none(self, path: str) -> str | None:
+        """只读 Contents 元数据里的 sha，不解码/解析文件内容。
+
+        发行二进制不是 JSON，不能复用 ``read_json_or_none``（它会对二进制执行
+        json.loads；大于 1MB 时 GitHub Contents API 还可能不给内联 content）。
+        写入重试与删除二进制都只需要 sha，走这个窄 helper。
+        """
+        url = f"{_contents_url(self._settings, path)}?ref={quote(self._ref, safe='')}"
+        resp = await self._request("GET", url, headers=_headers(self._settings.github_token))
+        if resp.status == 404:
+            return None
+        if resp.status >= 400:
+            raise GitClientError(f"GET {path} returned HTTP {resp.status}")
+        body = await resp.json()
+        if not isinstance(body, dict) or body.get("type") != "file":
+            raise GitClientError(f"{path} 不是文件")
+        return str(body.get("sha") or "") or None
+
     async def write_json(self, path: str, data: Any, message: str) -> None:
-        """带 sha 创建/更新文件。若已存在先取 sha 再 PUT。"""
+        """带 sha 创建/更新文件。若已存在先取 sha 再 PUT（绕缓存取真实 sha，写后失效缓存）。"""
         sha = ""
-        existing = await self.read_json_or_none(path)
+        existing = await self.read_json_or_none(path, use_cache=False)
         if existing is not None:
             sha = existing[1]
         payload: dict[str, Any] = {
@@ -144,69 +232,50 @@ class MarketplaceGitHub:
         if resp.status >= 400:
             text = await resp.text()
             raise GitClientError(f"PUT {path} returned HTTP {resp.status}: {text[:300]}")
+        _cache_invalidate(_cache_key(self._settings, path))
 
-    async def get_or_create_release(self, tag: str, name: str, body: str, *, prerelease: bool = False, draft: bool = False) -> dict:
-        headers = _headers(self._settings.github_token)
-        api = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}"
-        try:
-            resp = await self._request("GET", f"{api}/releases/tags/{quote(tag, safe='')}", headers=headers)
-            if resp.status < 400:
-                release = await resp.json()
-                if isinstance(release, dict):
-                    return release
-        except GitClientError as exc:
-            if "HTTP 404" not in str(exc):
-                raise
-        payload = {"tag_name": tag, "target_commitish": self._ref, "name": name, "body": body, "prerelease": prerelease, "draft": draft}
-        resp = await self._request("POST", f"{api}/releases", headers=headers, json_body=payload)
-        text = await resp.text()
-        if resp.status >= 400:
-            raise GitClientError(f"create release returned HTTP {resp.status}: {text[:300]}")
-        return json.loads(text)
+    async def write_bytes(self, path: str, data: bytes, message: str) -> None:
+        """带 sha 创建/更新二进制文件（发行资产入仓）。
 
-    async def upload_release_asset(self, release: dict, name: str, data: bytes, content_type: str) -> dict:
-        headers = _headers(self._settings.github_token)
-        api = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}"
-        for asset in release.get("assets") or []:
-            if asset.get("name") == name and asset.get("id"):
-                await self.delete_release_asset(int(asset["id"]))
-        upload_url = str(release.get("upload_url") or "").split("{", 1)[0]
-        if not upload_url:
-            raise GitClientError("release upload_url missing")
-        upload_headers = {**headers, "Content-Type": content_type or "application/octet-stream", "Content-Length": str(len(data))}
+        与 ``write_json`` 同骨架但走 ``_read_sha_or_none`` 取 sha：二进制不能用
+        JSON 读取路径。超时放宽到 300s 档——几 MB 到几十 MB 的 base64 PUT 一次 RTT
+        远超常规 JSON 写入。注意 GitHub blob 硬限 100MB/文件，调用方需自行控制上限。
+        """
+        sha = await self._read_sha_or_none(path) or ""
+        payload: dict[str, Any] = {
+            "message": message,
+            "branch": self._ref,
+            "content": _encode_bytes(data),
+        }
+        if sha:
+            payload["sha"] = sha
         resp = await self._request(
-            "POST",
-            f"{upload_url}?name={quote(name, safe='')}",
-            headers=upload_headers,
-            data=data,
+            "PUT",
+            _contents_url(self._settings, path),
+            headers=_headers(self._settings.github_token),
+            json_body=payload,
             timeout=aiohttp.ClientTimeout(total=max(_HTTP_TIMEOUT, 300)),
         )
-        text = await resp.text()
         if resp.status >= 400:
-            raise GitClientError(f"upload release asset returned HTTP {resp.status}: {text[:300]}")
-        return json.loads(text)
-
-    async def delete_release_asset(self, asset_id: int) -> bool:
-        url = f"https://api.github.com/repos/{self._settings.github_owner}/{self._settings.github_repo}/releases/assets/{asset_id}"
-        resp = await self._request("DELETE", url, headers=_headers(self._settings.github_token))
-        if resp.status not in (204, 404):
             text = await resp.text()
-            raise GitClientError(f"delete release asset returned HTTP {resp.status}: {text[:300]}")
-        return resp.status == 204
+            raise GitClientError(f"PUT {path} returned HTTP {resp.status}: {text[:300]}")
+        _cache_invalidate(_cache_key(self._settings, path))
 
     async def delete_file(self, path: str, message: str) -> bool:
         """删除文件；文件不存在返回 False，删除成功返回 True。
 
-        GitHub Contents API 的 DELETE 需要 JSON body（message/sha/branch）。
+        GitHub Contents API 的 DELETE 需要 JSON body（message/sha/branch）。sha 只读
+        元数据即可，不解析内容——二进制资产（发行包入仓）与 JSON 都能删。
         """
-        existing = await self.read_json_or_none(path)
-        if existing is None:
+        sha = await self._read_sha_or_none(path)
+        if sha is None:
             return False
-        sha = existing[1]
         body = {"message": message, "branch": self._ref, "sha": sha}
         url = _contents_url(self._settings, path)
         resp = await self._request("DELETE", url, headers=_headers(self._settings.github_token), json_body=body)
         if resp.status >= 400 and resp.status != 404:
             text = await resp.text()
             raise GitClientError(f"DELETE {path} returned HTTP {resp.status}: {text[:300]}")
+        if resp.status < 400:
+            _cache_invalidate(_cache_key(self._settings, path))
         return resp.status < 400

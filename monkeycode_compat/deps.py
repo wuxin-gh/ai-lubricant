@@ -5,7 +5,7 @@ These dependencies resolve the current platform user for the team-admin surface
 the management console works under both entry points:
 
 * Primary — the independent Redis-backed C-side session cookie
-  (``monkeycode_ai_session``); the caller is whoever the session says.
+  (``ai_lubricant_session``); the caller is whoever the session says.
 * Emergency — the admin Bearer token issued by ``/admin/login`` (single
   password). When no C-side session is present, a valid admin token authorizes
   the request as an administrator. This mirrors the guiding rule: an endpoint

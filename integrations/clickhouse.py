@@ -162,60 +162,92 @@ class ClickHousePayloadClient:
         except Exception:
             logger.warning("[clickhouse] request_log_payloads TTL update skipped (existing table may keep prior TTL)")
 
-    async def delete_payloads_older_than(self, keep_days: int) -> dict[str, Any]:
-        """删除超过 keep_days 天的 payload 行（与 Postgres 日志清理同口径）。
+    async def delete_payloads_older_than(
+        self,
+        keep_days: int,
+        max_entries: int = 0,
+    ) -> dict[str, Any]:
+        """按天数或条数裁剪 payload，并尽量以分区删除立即回收磁盘。
 
-        表按 toYYYYMM(created_at) 月分区，所以分两段走：
-        1. 整月早于保留边界（分区里最新行都 < cutoff）→ DROP PARTITION。这是元数据
-           操作，立刻 unlink 文件回收磁盘，不重写 part。
-        2. 跨边界的那个月里仍有旧行 → ALTER ... DELETE mutation。但只重写含旧行的
-           part（边界月那一个），量很小；分区删除已经把整月过期的拿走。
-
-        全量 ALTER DELETE 会把所有含旧行的 part 整个重写，删前还会新旧 part 共存
-        导致短暂膨胀；改成分区删除后磁盘是立刻降的，不再让用户干等 mutation。
+        Postgres 一条 request_log 最多对应 ClickHouse 的 started/finalized 两行，
+        所以 ``max_entries`` 在这里换算成 ``2 * max_entries`` 个 payload 事件。
+        天数边界与条数边界取更严格（时间更新）的一个，保持与 Postgres 相同的
+        「超过天数 OR 超过条数即删除」语义。
         """
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
         keep_days = max(0, int(keep_days))
-        if keep_days <= 0:
-            return {"dropped_partitions": [], "mutation_submitted": False}
-        cutoff = f"now() - INTERVAL {keep_days} DAY"
-        # 1) 整月过期：分区里最新行都早于保留边界
-        expired = await self.query(
-            f"""
-            SELECT partition
-            FROM system.parts
-            WHERE active AND table = 'request_log_payloads' AND database = currentDatabase()
-            GROUP BY partition
-            HAVING max(max_time) < {cutoff}
-            """
-        )
+        max_entries = max(0, int(max_entries))
+
+        cutoff_parts: list[str] = []
+        if keep_days > 0:
+            cutoff_parts.append(f"now() - INTERVAL {keep_days} DAY")
+
+        count_boundary = None
+        if max_entries > 0:
+            # 每条 Postgres 日志最多双写 started/finalized 两个事件。取第 N 个最新事件
+            # 的时间作为边界；同毫秒并列时宁可略多保留，不误删边界事件。
+            event_limit = max_entries * 2
+            boundary = await self.query(
+                f"""
+                SELECT created_at
+                FROM request_log_payloads
+                ORDER BY created_at DESC
+                LIMIT 1 OFFSET {event_limit - 1}
+                """
+            )
+            if boundary and boundary[0].get("created_at") is not None:
+                value = boundary[0]["created_at"]
+                if hasattr(value, "strftime"):
+                    text = value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                else:
+                    text = str(value)
+                # 值来自 ClickHouse 自己的 DateTime64 列，只保留日期时间字符。
+                text = "".join(ch for ch in text if ch.isdigit() or ch in "- :. ").strip()
+                if text:
+                    count_boundary = text
+                    cutoff_parts.append(f"toDateTime64('{text}', 3)")
+
+        if len(cutoff_parts) == 2:
+            cutoff = f"greatest({cutoff_parts[0]}, {cutoff_parts[1]})"
+        elif cutoff_parts:
+            cutoff = cutoff_parts[0]
+        else:
+            cutoff = None
+
         dropped: list[str] = []
-        for row in expired:
-            partition = str(row["partition"])
-            # toYYYYMM 的分区 ID 是 'YYYYMM' 数字串；非数字的不碰，避免拼出非法语句。
-            if not partition.isdigit():
-                continue
-            await self._call(
-                self._client.command,
-                f"ALTER TABLE request_log_payloads DROP PARTITION {partition}",
-            )
-            dropped.append(partition)
-        # 2) 边界月兜底：删完整月过期的分区后，跨边界的月里可能还剩旧行；
-        #    没有整月过期的场景下，这一步负责删全部超期行。
-        remaining = await self.query(
-            f"SELECT count() AS c FROM request_log_payloads WHERE created_at < {cutoff}"
-        )
         mutation_submitted = False
-        if remaining and int(remaining[0].get("c") or 0) > 0:
-            await self._call(
-                self._client.command,
-                "ALTER TABLE request_log_payloads DELETE "
-                f"WHERE created_at < {cutoff}",
+        if cutoff is not None:
+            # 整月早于有效保留边界时直接 DROP；边界月再走一次 mutation。
+            expired = await self.query(
+                f"""
+                SELECT partition
+                FROM system.parts
+                WHERE active AND table = 'request_log_payloads' AND database = currentDatabase()
+                GROUP BY partition
+                HAVING max(max_time) < {cutoff}
+                """
             )
-            mutation_submitted = True
-        # 不管这次删没删数据，都查积压的旧 part：之前 mutation/drop 留下的
-        # active=0 part 占着磁盘等后台回收，删除长度为 0 不代表没有可回收空间。
+            for row in expired:
+                partition = str(row["partition"])
+                if not partition.isdigit():
+                    continue
+                await self.command(
+                    f"ALTER TABLE request_log_payloads DROP PARTITION {partition}"
+                )
+                dropped.append(partition)
+
+            remaining = await self.query(
+                f"SELECT count() AS c FROM request_log_payloads WHERE created_at < {cutoff}"
+            )
+            if remaining and int(remaining[0].get("c") or 0) > 0:
+                await self.command(
+                    "ALTER TABLE request_log_payloads DELETE "
+                    f"WHERE created_at < {cutoff}"
+                )
+                mutation_submitted = True
+
+        # 不管本次是否删除，都报告之前 mutation/drop 留下的 inactive part。
         inactive = await self.query(
             """
             SELECT count() AS n, sum(bytes_on_disk) AS bytes
@@ -230,6 +262,7 @@ class ClickHousePayloadClient:
             "mutation_submitted": mutation_submitted,
             "inactive_parts": inactive_n,
             "inactive_bytes": inactive_bytes,
+            "count_trim_boundary": count_boundary,
         }
 
     async def payload_disk_usage(self) -> dict[str, Any]:

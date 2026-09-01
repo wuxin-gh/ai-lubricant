@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .deps import audit_user_action, get_current_user, resolve_team_id
 from .models import User
@@ -53,6 +53,8 @@ class VMResource(BaseModel):
 class CreateTaskReq(BaseModel):
     # 可为空：有节点时建交互式等待任务，无节点时建存储态草稿。
     content: str = ""
+    # 首条消息的端到端幂等键；旧客户端不传时服务端生成 UUID。
+    client_message_id: str | None = Field(None, min_length=1, max_length=64)
     # The runtime is now a chosen agent-compose node (not a server-defined
     # image/host). ``node_id`` must be one the user's groups were granted; it is
     # occupied exclusively for the task's lifetime.
@@ -128,6 +130,8 @@ class TaskAttachmentReq(BaseModel):
 class TaskMessageReq(BaseModel):
     content: str
     attachments: list[TaskAttachmentReq] | None = None
+    # 端到端幂等键：同 ID 重复请求不会把同一句话投递/执行两遍；不传时服务端生成。
+    client_message_id: str | None = Field(None, min_length=1, max_length=64)
 
 
 class TaskBatchReq(BaseModel):
@@ -335,7 +339,10 @@ async def create_task(
         if prefix:
             payload["content"] = f"{prefix}\n\n{payload.get('content', '')}".strip()
     try:
-        result = await task_service.create_task(str(user.id), payload)
+        # The node only acks after clone + resource sync + runtime start. Public
+        # creation must not block on that slow phase: return the persisted task
+        # immediately and expose its background progress as「准备中」.
+        result = await task_service.create_task(str(user.id), payload, defer_dispatch=True)
     except ValueError as exc:
         reason = str(exc)
         detail_map = {
@@ -503,6 +510,7 @@ async def send_task_message(
             body.content,
             attachments=[item.model_dump() for item in (body.attachments or [])],
             role=user.role,
+            client_message_id=body.client_message_id,
         )
     except ValueError as exc:
         reason = str(exc)
@@ -541,6 +549,7 @@ async def send_task_message(
             "task_id": task_id,
             "content_length": len(body.content or ""),
             "attachment_count": len(body.attachments or []),
+            "client_message_id": body.client_message_id,
         },
         response=result,
     )

@@ -41,6 +41,56 @@ def test_fanout_is_noop_when_disabled(monkeypatch):
     assert enqueued == []
 
 
+def test_fanout_skips_bodies_when_capture_disabled(monkeypatch):
+    """capture_enabled=false 时即使双写总开关开着，也不入库请求体。"""
+    import clickhouse_config
+    from request_log_writer import RequestLogEvent, RequestLogWriter
+    import request_payload_writer as rpw
+
+    settings = types.SimpleNamespace(
+        enabled=True, capture_enabled=False, max_payload_bytes=262144
+    )
+    monkeypatch.setattr(clickhouse_config, "get_settings", lambda: settings, raising=False)
+
+    enqueued: list = []
+    monkeypatch.setattr(rpw.payload_writer, "enqueue", lambda ev: enqueued.append(ev))
+
+    event = RequestLogEvent(
+        kind="started",
+        request_id="req-1",
+        attempt_key="req-1:1",
+        attempt_no=1,
+        payload={"request_body": {"a": 1}},
+    )
+    RequestLogWriter._fanout_payload(event)
+    assert enqueued == []
+
+
+def test_fanout_enqueues_when_capture_enabled(monkeypatch):
+    """两个开关都开时照常入队（回归保护）。"""
+    import clickhouse_config
+    from request_log_writer import RequestLogEvent, RequestLogWriter
+    import request_payload_writer as rpw
+
+    settings = types.SimpleNamespace(
+        enabled=True, capture_enabled=True, max_payload_bytes=262144
+    )
+    monkeypatch.setattr(clickhouse_config, "get_settings", lambda: settings, raising=False)
+
+    enqueued: list = []
+    monkeypatch.setattr(rpw.payload_writer, "enqueue", lambda ev: enqueued.append(ev))
+
+    event = RequestLogEvent(
+        kind="started",
+        request_id="req-1",
+        attempt_key="req-1:1",
+        attempt_no=1,
+        payload={"request_body": {"a": 1}},
+    )
+    RequestLogWriter._fanout_payload(event)
+    assert len(enqueued) == 1
+
+
 def test_flush_splits_metadata_and_payload():
     """Large body fields go to payload; the rest stays as metadata."""
     from request_payload_writer import _PAYLOAD_FIELDS

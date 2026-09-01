@@ -338,30 +338,37 @@ def _sh_squote(value: str) -> str:
     return "'" + str(value).replace("'", "'\"'\"'") + "'"
 
 
-async def _collect_install_assets() -> tuple[dict, dict, dict]:
-    """Read the latest release and split assets into (execution, management, runtime) maps.
+async def _collect_install_assets() -> dict[str, dict[tuple[str, str], dict]]:
+    """Read the latest release and split assets into per-role maps.
 
-    Each map is ``{(os, arch) -> {version, url, sha256}}``. execution/management
-    are the two Go binaries; runtime is the agent-compose-runtime tarball. The
-    docker installer needs both role binaries (the locally-built image carries
-    both); standalone/bat need the node's own role binary **plus** the runtime
-    so a freshly-installed node can report ``runtime_version`` on first register
-    without depending on a separately-installed agent-compose-runtime or a live
-    ``RuntimeUpgrade`` push (which would require the node to already be approved —
-    a deadlock). A read failure or empty catalog degrades to empty maps — the
-    rendered script then reports "no version for this platform" at install time.
+    Each map is ``{(os, arch) -> {version, url, sha256}}``, keyed by the wire
+    role: ``execution`` / ``management`` (the two agent-compose node binaries),
+    ``ios_host`` (the node-ios binary), ``runtime`` (the agent-compose-runtime
+    tarball). The docker installer needs both role binaries (the locally-built
+    image carries both); standalone/bat need the node's own role binary **plus**
+    the runtime so a freshly-installed node can report ``runtime_version`` on
+    first register without depending on a separately-installed
+    agent-compose-runtime or a live ``RuntimeUpgrade`` push (which would
+    require the node to already be approved — a deadlock). An ios_host node
+    never runs the runtime; it only needs its own node-ios binary. A read
+    failure or empty catalog degrades to empty maps — the rendered script then
+    reports "no version for this platform" at install time.
+
+    Returns a dict (not a tuple) so adding a role doesn't churn every caller.
     """
     import node_release_catalog
 
+    empty = {"execution": {}, "management": {}, "ios_host": {}, "runtime": {}}
     try:
         latest = await node_release_catalog.get_latest_release()
     except Exception:
         logger.debug("[nodes] install asset lookup failed", exc_info=True)
-        return {}, {}, {}
+        return empty
     top_version = str(latest.get("version") or "")
 
-    def split(wanted_role: str) -> dict[tuple[str, str], dict]:
-        out: dict[tuple[str, str], dict] = {}
+    out: dict[str, dict[tuple[str, str], dict]] = {}
+    for wanted_role in ("execution", "management", "ios_host", "runtime"):
+        role_map: dict[tuple[str, str], dict] = {}
         for asset in (latest.get("assets") or []):
             if not isinstance(asset, dict) or asset.get("role") != wanted_role:
                 continue
@@ -370,14 +377,21 @@ async def _collect_install_assets() -> tuple[dict, dict, dict]:
             if not platform or not arch:
                 continue
             digest = str(asset.get("digest") or "")
-            out[(platform, arch)] = {
+            entry = {
                 "version": str(asset.get("version") or top_version),
                 "url": str(asset.get("download_url") or ""),
                 "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
             }
-        return out
-
-    return split("execution"), split("management"), split("runtime")
+            if wanted_role == "runtime" and (platform, arch) == ("any", "any"):
+                # 通用 runtime 包（node-runtime.tar.gz）：登记到每个 (os, arch) 键下，
+                # 下游按平台取值时都能命中同一份，安装脚本照常渲染 RT_* 行。
+                for plat in ("linux", "darwin", "windows"):
+                    for a in ("amd64", "arm64"):
+                        role_map[(plat, a)] = entry
+                continue
+            role_map[(platform, arch)] = entry
+        out[wanted_role] = role_map
+    return out
 
 
 def render_install_script(
@@ -388,6 +402,7 @@ def render_install_script(
     assets: dict[tuple[str, str], dict] | None = None,
     execution_assets: dict[tuple[str, str], dict] | None = None,
     management_assets: dict[tuple[str, str], dict] | None = None,
+    ios_host_assets: dict[tuple[str, str], dict] | None = None,
     runtime_assets: dict[tuple[str, str], dict] | None = None,
     proxy_fields: dict | None = None,
 ) -> str:
@@ -425,6 +440,7 @@ def render_install_script(
     base = (public_base_url or "").rstrip("/")
     execution_assets = execution_assets or {}
     management_assets = management_assets or {}
+    ios_host_assets = ios_host_assets or {}
     runtime_assets = runtime_assets or {}
     proxy_fields = proxy_fields or {}
     proxy_mode = str(proxy_fields.get("proxy_mode") or "")
@@ -434,12 +450,20 @@ def render_install_script(
         role_assets = assets
     elif role == "management":
         role_assets = management_assets
+    elif role == "ios_host":
+        role_assets = ios_host_assets
     else:
         role_assets = execution_assets
 
-    # The two role-specific binaries are named after their role (see
-    # ``nodes/build.sh``); they take no ``--role`` flag.
-    binary_name = "agent-compose-node-management" if role == "management" else "node-execution"
+    # The role-specific binaries are named after their role (see
+    # ``nodes/build.sh``); they take no ``--role`` flag. ios_host runs the
+    # dedicated node-ios binary — falling through to node-execution would
+    # install a binary that never speaks the device-control pairing stack.
+    binary_name = (
+        "node-ios" if role == "ios_host"
+        else "agent-compose-node-management" if role == "management"
+        else "node-execution"
+    )
     image = (agent_image or "").strip()
 
     q_node = _sh_squote(node_id)
@@ -469,8 +493,14 @@ def render_install_script(
     # maps regardless of which role this node is.
     linux_lines = _platform_lines("linux", role_assets)
     darwin_lines = _platform_lines("darwin", role_assets)
-    rt_linux_lines = _platform_lines("linux", runtime_assets, prefix="RT_")
-    rt_darwin_lines = _platform_lines("darwin", runtime_assets, prefix="RT_")
+    # runtime 是平台无关的通用包（node-runtime.tar.gz）：所有 (os, arch) 键在
+    # _collect_install_assets 里指向同一份，取 linux/amd64 即代表全体；一个 URL
+    # 一个 sha 烘焙进脚本，不再按平台分列 RT_URL_*。
+    rt_entry = runtime_assets.get(("linux", "amd64")) or runtime_assets.get(("linux", "arm64")) or {}
+    rt_lines = "\n".join([
+        f'RT_URL={_sh_squote(str(rt_entry.get("url") or ""))}',
+        f'RT_SHA={_sh_squote(str(rt_entry.get("sha256") or ""))}',
+    ])
     docker_exec_lines = _platform_lines("linux", execution_assets)
     docker_mgmt_lines = _platform_lines("linux", management_assets, prefix="MGMT_")
 
@@ -616,12 +646,12 @@ download() {{
 # node-releases/version.json, same source as upgrade).
 {linux_lines}
 {darwin_lines}
-# agent-compose-runtime tarball (per-platform). Downloaded at install time so
-# the node reports runtime_version on first register — otherwise the approve
-# gate deadlocks (runtime can only be pushed after approval, but approval
-# requires runtime_version). Empty URL = no published runtime for this platform.
-{rt_linux_lines}
-{rt_darwin_lines}
+# Universal agent-compose runtime archive (node-runtime.tar.gz, platform-
+# independent — the node runs it with the host's Node.js). Downloaded at install
+# time so the node reports runtime_version on first register — otherwise the
+# approve gate deadlocks (runtime can only be pushed after approval, but
+# approval requires runtime_version). Empty URL = no published runtime.
+{rt_lines}
 
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"
@@ -637,11 +667,13 @@ case "$arch" in
 esac
 
 case "$os/$arch" in
-  linux/amd64)   url="$URL_LINUX_AMD64";   sha="$SHA_LINUX_AMD64";   rt_url="$RT_URL_LINUX_AMD64";   rt_sha="$RT_SHA_LINUX_AMD64" ;;
-  linux/arm64)   url="$URL_LINUX_ARM64";   sha="$SHA_LINUX_ARM64";   rt_url="$RT_URL_LINUX_ARM64";   rt_sha="$RT_SHA_LINUX_ARM64" ;;
-  darwin/amd64)  url="$URL_DARWIN_AMD64";  sha="$SHA_DARWIN_AMD64";  rt_url="$RT_URL_DARWIN_AMD64";  rt_sha="$RT_SHA_DARWIN_AMD64" ;;
-  darwin/arm64)  url="$URL_DARWIN_ARM64";  sha="$SHA_DARWIN_ARM64";  rt_url="$RT_URL_DARWIN_ARM64";  rt_sha="$RT_SHA_DARWIN_ARM64" ;;
+  linux/amd64)   url="$URL_LINUX_AMD64";   sha="$SHA_LINUX_AMD64" ;;
+  linux/arm64)   url="$URL_LINUX_ARM64";   sha="$SHA_LINUX_ARM64" ;;
+  darwin/amd64)  url="$URL_DARWIN_AMD64";  sha="$SHA_DARWIN_AMD64" ;;
+  darwin/arm64)  url="$URL_DARWIN_ARM64";  sha="$SHA_DARWIN_ARM64" ;;
 esac
+rt_url="$RT_URL"
+rt_sha="$RT_SHA"
 if [ -z "$url" ]; then
   echo "error: 当前没有支持 $os/$arch 的节点发行版本，请在市场管理页上传该平台版本" >&2
   exit 1
@@ -663,12 +695,13 @@ if [ -n "$sha" ]; then
   fi
 fi
 
-# Install the matching agent-compose-runtime archive before the first register.
-# pack-release.sh creates a tar.gz whose top-level directory is exactly
-# ``runtime/``; extract it into Go's stateDir ($XDG_CONFIG_HOME/agent-compose/node
-# or ~/.config/agent-compose/node) so RuntimeDir() sees runtime/dist/cli.js.
+# Install the universal agent-compose-runtime archive (node-runtime.tar.gz,
+# platform-independent) before the first register. pack-release.sh creates a
+# tar.gz whose top-level directory is exactly ``runtime/``; extract it into Go's
+# stateDir ($XDG_CONFIG_HOME/agent-compose/node or ~/.config/agent-compose/node)
+# so RuntimeDir() sees runtime/dist/cli.js.
 if [ -z "$rt_url" ]; then
-  echo "error: 当前没有支持 $os/$arch 的 agent-compose runtime 发行版本，请在市场管理页上传该平台版本" >&2
+  echo "error: 当前没有已发布的 agent-compose runtime（node-runtime.tar.gz），请在市场管理页上传该通用包" >&2
   exit 1
 fi
 state_dir="${{AGENT_COMPOSE_NODE_STATE_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/agent-compose/node}}"
@@ -677,7 +710,7 @@ rt_archive="$state_dir/runtime.tar.gz.new"
 rt_stage="$state_dir/runtime-stage.new"
 rm -f "$rt_archive"
 rm -rf "$rt_stage"
-echo "downloading agent-compose runtime ($os/$arch) ..."
+echo "downloading agent-compose runtime (universal) ..."
 download "$rt_url" "$rt_archive"
 if [ -n "$rt_sha" ]; then
   actual="$(sha256sum "$rt_archive" | awk '{{print $1}}')"
@@ -774,18 +807,19 @@ def render_install_bat(
 ) -> str:
     """Render a Windows batch installer for a credentialed node.
 
-    The script downloads the Windows binary for the host's architecture, writes
-    a private runner next to it, registers that runner for the current user's
-    logon with Task Scheduler, and starts it immediately. It intentionally does
-    not require an elevated shell: a per-user ONLOGON task is the reliable
-    Windows equivalent of the user's startup-items request for a fresh machine.
+    The script downloads the Windows binary for the host's architecture and the
+    one platform-independent ``node-runtime.tar.gz`` shared by all node roles
+    that run agent sessions (execution/management). ``ios_host`` only needs its
+    dedicated node-ios binary and does not install the runtime.
 
-    Downloads come from ``node-releases/version.json`` GitHub direct links (the
-    same source as upgrade). ``assets`` is the per-platform
+    Downloads come from ``node-releases/version.json`` direct links (the same
+    source as upgrade). ``assets`` is the per-platform
     ``{(os, arch) -> {version, url, sha256}}`` map for this role's binary; the
     script picks the Windows amd64 or arm64 URL based on
     ``PROCESSOR_ARCHITECTURE`` and errors out when no published version covers
-    the detected arch (no server-side mirror fallback).
+    the detected arch (no server-side mirror fallback). ``runtime_assets`` maps
+    every platform key to the same universal runtime entry (see
+    ``_collect_install_assets``); one ``RT_URL``/``RT_SHA`` covers all arches.
     """
     node_id = str(bootstrap.get("node_id") or "")
     secret = str(bootstrap.get("secret") or "")
@@ -795,22 +829,26 @@ def render_install_bat(
     assets = assets or {}
     runtime_assets = runtime_assets or {}
 
-    # The two role-specific binaries are named after their role (see
-    # ``nodes/build.sh``); they take no ``--role`` flag.
-    binary_name = "agent-compose-node-management" if role == "management" else "node-execution"
+    # The role-specific binaries are named after their role (see
+    # ``nodes/build.sh``); they take no ``--role`` flag. ios_host runs the
+    # dedicated node-ios binary — falling through to node-execution would
+    # install a binary that never speaks the device-control pairing stack.
+    binary_name = (
+        "node-ios" if role == "ios_host"
+        else "agent-compose-node-management" if role == "management"
+        else "node-execution"
+    )
 
     amd64 = assets.get(("windows", "amd64"), {})
     arm64 = assets.get(("windows", "arm64"), {})
-    rt_amd64 = runtime_assets.get(("windows", "amd64"), {})
-    rt_arm64 = runtime_assets.get(("windows", "arm64"), {})
     url_amd64 = str(amd64.get("url") or "")
     sha_amd64 = str(amd64.get("sha256") or "")
     url_arm64 = str(arm64.get("url") or "")
     sha_arm64 = str(arm64.get("sha256") or "")
-    rt_url_amd64 = str(rt_amd64.get("url") or "")
-    rt_sha_amd64 = str(rt_amd64.get("sha256") or "")
-    rt_url_arm64 = str(rt_arm64.get("url") or "")
-    rt_sha_arm64 = str(rt_arm64.get("sha256") or "")
+    # node-runtime.tar.gz 是平台无关的通用包，所有 Windows 架构共用同一个 URL/SHA。
+    rt_entry = runtime_assets.get(("windows", "amd64")) or runtime_assets.get(("linux", "amd64")) or {}
+    rt_url = str(rt_entry.get("url") or "")
+    rt_sha = str(rt_entry.get("sha256") or "")
     proxy_fields = proxy_fields or {}
     proxy_mode = str(proxy_fields.get("proxy_mode") or "")
     proxy_url = str(proxy_fields.get("proxy_url") or "")
@@ -836,10 +874,8 @@ set "URL_AMD64={url_amd64}"
 set "SHA_AMD64={sha_amd64}"
 set "URL_ARM64={url_arm64}"
 set "SHA_ARM64={sha_arm64}"
-set "RT_URL_AMD64={rt_url_amd64}"
-set "RT_SHA_AMD64={rt_sha_amd64}"
-set "RT_URL_ARM64={rt_url_arm64}"
-set "RT_SHA_ARM64={rt_sha_arm64}"
+set "RT_URL={rt_url}"
+set "RT_SHA={rt_sha}"
 set "PROXY_MODE={proxy_mode}"
 set "PROXY_URL={proxy_url}"
 set "PROXY_URL_PREFIX={proxy_url_prefix}"
@@ -866,20 +902,15 @@ if errorlevel 1 (
 rem Pick the download URL for this machine's arch from version.json (GitHub
 rem direct link, same source as upgrade). An empty URL means no published
 rem version covers that arch — fail loudly so the operator can upload it.
+rem The runtime (node-runtime.tar.gz) is platform-independent: one URL for all.
 set "URL="
 set "SHA="
-set "RT_URL="
-set "RT_SHA="
 if /I "%PROCESSOR_ARCHITECTURE%"=="AMD64" (
   set "URL=%URL_AMD64%"
   set "SHA=%SHA_AMD64%"
-  set "RT_URL=%RT_URL_AMD64%"
-  set "RT_SHA=%RT_SHA_AMD64%"
 ) else if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
   set "URL=%URL_ARM64%"
   set "SHA=%SHA_ARM64%"
-  set "RT_URL=%RT_URL_ARM64%"
-  set "RT_SHA=%RT_SHA_ARM64%"
 )
 if not defined URL (
   echo error: unrecognized Windows arch "%PROCESSOR_ARCHITECTURE%" >&2
@@ -890,7 +921,7 @@ if "%URL%"=="" (
   exit /b 1
 )
 if "%RT_URL%"=="" (
-  echo error: no published agent-compose runtime covers Windows %PROCESSOR_ARCHITECTURE%; upload that platform in the marketplace admin first >&2
+  echo error: no published agent-compose runtime archive; upload node-runtime.tar.gz in the marketplace admin first >&2
   exit /b 1
 )
 
@@ -1285,7 +1316,7 @@ class NodesService:
         return await client.set_node_capacity(node_id, capacity)
 
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict:
-        """在某个在线节点上安装/升级一个编辑器 CLI（claude/codex/gemini/opencode）。"""
+        """在某个在线节点上安装/升级一个编辑器 CLI（claude/codex/gemini/opencode/cursor）。"""
         client = get_local_node_client()
         return await client.manage_editor(node_id, editor, action)
 
@@ -1393,12 +1424,24 @@ class NodesService:
         the local rows (marked as status unknown) rather than 500-ing when the
         node server is unavailable (e.g. disabled via the escape hatch).
         """
+        return (await self._live_node_map_ex())[0]
+
+    async def _live_node_map_ex(self) -> tuple[dict[str, dict], bool]:
+        """Like ``_live_node_map`` but also reports if the control plane answered.
+
+        The boolean lets callers tell "the node service is offline" apart from
+        "the node genuinely isn't in the ledger": when ``list_nodes`` failed,
+        every entry carries a stale ``unknown`` status and execution nodes
+        granted only via a management binding vanish from the derived view. The
+        C-side console uses this to label a task's missing node as
+        节点服务离线 instead of asserting 节点不存在.
+        """
         try:
             nodes = await get_local_node_client().list_nodes()
         except (NodeServerUnavailable, RPCError) as exc:
             logger.warning("[nodes] live node lookup failed; degrading: {}", exc)
-            return {}
-        return {n.get("node_id"): n for n in nodes if n.get("node_id")}
+            return {}, False
+        return {n.get("node_id"): n for n in nodes if n.get("node_id")}, True
 
     async def reconcile_bindings(self) -> dict[str, int | bool]:
         """Reconcile local grants against the authoritative control-plane ledger.
@@ -1800,11 +1843,11 @@ class NodesService:
         """
         group_ids = await self._user_group_ids(user_id)
         if not group_ids:
-            return {"nodes": []}
+            return {"nodes": [], "control_plane_online": True}
         links = list(await GroupNode.filter(group_id__in=group_ids).order_by("created_at"))
         if not links:
-            return {"nodes": []}
-        live_map = await self._live_node_map()
+            return {"nodes": [], "control_plane_online": True}
+        live_map, control_plane_online = await self._live_node_map_ex()
         await self._attach_editor_occupancy(live_map)
         seen: set[str] = set()
         nodes: list[dict] = []
@@ -1815,7 +1858,7 @@ class NodesService:
             nodes.append(self._binding_dict(link, live_map.get(link.node_id)))
         nodes.extend(self._derived_child_dicts(links, live_map, seen))
         nodes.extend(self._context_manager_dicts(nodes, live_map))
-        return {"nodes": nodes}
+        return {"nodes": nodes, "control_plane_online": control_plane_online}
 
     async def user_can_use_node(self, user_id: str, node_id: str) -> GroupNode | None:
         """Return the binding if ``node_id`` is bound to any of the user's groups.

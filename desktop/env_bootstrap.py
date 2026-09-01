@@ -110,7 +110,9 @@ def apply_env() -> Path:
     # Desktop defaults. Bound to 127.0.0.1 to avoid the Windows firewall prompt
     # on a desktop product; users wanting LAN/remote reach edit .env manually.
     defaults = {
-        "MONKEYCODE_COMPAT_ENABLED": "true",
+        # 旧部署可能只设了 MONKEYCODE_COMPAT_ENABLED；显式 false 时不能被下面的
+        # 默认 true 覆盖，否则改名后兼容层会被意外打开。
+        "AI_LUBRICANT_COMPAT_ENABLED": os.environ.get("MONKEYCODE_COMPAT_ENABLED") or "true",
         "AGENT_COMPOSE_NODE_SERVER_ENABLED": "true",
         "TUNNEL_RUNTIME_ENABLED": "true",
         "AGENT_COMPOSE_BASE_URL": "http://127.0.0.1:8003",

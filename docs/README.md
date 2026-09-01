@@ -5,13 +5,12 @@
 ## 推荐阅读路径
 
 1. [项目文档中枢](./project-system/README.md)
-2. [平台说明](./platform.md)
-3. [系统架构](./architecture.md)
-4. [架构与数据流整改设计](./architecture-data-flows.md)
-5. [系统模块索引](./modules/README.md)
-6. [渠道文档索引](./providers/README.md)
-7. [统一问题与改进清单](./issues.md)
-8. [新对话交接指南](./guides/new-chat-handoff.md)
+2. [系统架构](./architecture.md)
+3. [架构与数据流整改设计](./architecture-data-flows.md)
+4. [系统模块索引](./modules/README.md)
+5. [渠道文档索引](./providers/README.md)
+6. [统一问题与改进清单](./issues.md)
+7. [新对话交接指南](./guides/new-chat-handoff.md)
 
 ## 系统结构
 
@@ -40,9 +39,3 @@
 - [Codex 工作提示词](./codex-prompt.md)：目录结构、计划编写、改动规范和搜索规则。
 - [新对话交接指南](./guides/new-chat-handoff.md)：开启新对话时如何让 AI 继续使用本项目的约定和模式。
 - [指南索引](./guides/README.md)：跨模块工作指南和交接说明。
-
-## 网页查看
-
-运行 FastAPI 后，可在浏览器访问 `/project-docs` 查看这些 Markdown 文档。
-
-如果直接用文件方式打开 `static/docs-viewer.html`，查看器会优先读取相对路径 Markdown。

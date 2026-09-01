@@ -324,5 +324,83 @@ def test_get_test_types_defaults_when_empty(monkeypatch):
     assert keys == [t["key"] for t in config_module.DEFAULT_TEST_TYPES]
 
 
+def _custom_type(monkeypatch, key="vars", operation=None, messages=None, body=None):
+    import config as config_module
+
+    custom = [{
+        "key": key, "label": key, "operation": operation,
+        "messages": messages if messages is not None else [{"role": "user", "content": "hi"}],
+        "body": body if body is not None else {},
+    }]
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: custom))
+
+
+def test_customized_template_renders_context_vars(monkeypatch):
+    """自定义模板 messages/body 字符串里的 {{model}}/{{username}}/{{provider}} 按本次测试上下文渲染。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "model={{model}} user={{username}}"}],
+                 body={"user": "{{username}}", "nested": {"list": ["{{provider}}"]}})
+    built = _build(test_type="vars", model="m1", username="u1", provider_name="p1")
+    assert built["body"]["messages"][0]["content"] == "model=m1 user=u1"
+    assert built["body"]["user"] == "u1"
+    assert built["body"]["nested"]["list"] == ["p1"]
+
+
+def test_customized_template_renders_unique_vars_per_call(monkeypatch):
+    """{{uuid}}/{{timestamp}} 逐次求值：两次构造的渲染结果不同。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "{{uuid}}@{{timestamp}}"}])
+    first = _build(test_type="vars")
+    second = _build(test_type="vars")
+    assert first["body"]["messages"][0]["content"] != second["body"]["messages"][0]["content"]
+
+
+def test_customized_template_keeps_unknown_tokens(monkeypatch):
+    """未识别的 {{...}} 原样保留，不被清空（避免误伤合法双花括号内容）。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "{{not_a_var}} {{model}}"}])
+    built = _build(test_type="vars")
+    assert built["body"]["messages"][0]["content"] == "{{not_a_var}} m1"
+
+
+def test_customized_template_keeps_non_string_values(monkeypatch):
+    """变量渲染只改字符串叶子：number/bool/null 与嵌套结构原样保留。"""
+    _custom_type(monkeypatch, body={"n": 1, "flag": True, "none": None, "deep": [{"x": "{{model}}"}]})
+    built = _build(test_type="vars")
+    assert built["body"]["n"] == 1
+    assert built["body"]["flag"] is True
+    assert built["body"]["none"] is None
+    assert built["body"]["deep"] == [{"x": "m1"}]
+
+
+def test_customized_media_template_renders_vars(monkeypatch):
+    """自定义媒体类型的 body 同样渲染变量；data 同名字段覆盖优先于模板值。"""
+    _custom_type(monkeypatch, operation="image",
+                 body={"prompt": "apple for {{model}} on {{provider}}", "n": 1})
+    built = _build(test_type="vars")
+    assert built["operation"] == "image"
+    assert built["body"]["prompt"] == "apple for m1 on p1"
+    overridden = _build(test_type="vars", data={"prompt": "override"})
+    assert overridden["body"]["prompt"] == "override"
+
+
+def test_default_types_do_not_render_vars(monkeypatch):
+    """未改动的默认类型不走模板内容（协议感知回退），不存在变量泄漏。"""
+    import config as config_module
+
+    monkeypatch.setattr(config_module.Config, "get_test_types",
+                        classmethod(lambda cls: [dict(t) for t in config_module.DEFAULT_TEST_TYPES]))
+    built = _build(test_type="chat", model="m1", username="u1", provider_name="p1")
+    assert built["body"]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_render_test_template_vars_recurse_shapes():
+    """渲染器本身：字符串/list/dict 递归，其它类型原样返回。"""
+    variables = {"model": "m1"}
+    assert admin._render_test_template_vars("a {{model}} b", variables) == "a m1 b"
+    assert admin._render_test_template_vars(["{{model}}", 3, None], variables) == ["m1", 3, None]
+    assert admin._render_test_template_vars({"k": {"j": "{{model}}"}}, variables) == {"k": {"j": "m1"}}
+    assert admin._render_test_template_vars(42, variables) == 42
+    assert admin._render_test_template_vars("{{unknown}}", variables) == "{{unknown}}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

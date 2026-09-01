@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from loguru import logger
+from tortoise.exceptions import IntegrityError
 
 from .models_task import ProjectTask, Task, TaskEvent, TaskNodeBinding, TaskUsageStat, TaskVirtualMachine
 from .node_client import NodeServerUnavailable, get_local_node_client
@@ -32,8 +34,14 @@ _CLI_TO_PROVIDER = {
     "codex": "codex",
     "gemini": "gemini",
     "opencode": "opencode",
+    "cursor": "cursor",
 }
 _DEFAULT_PROVIDER = "claude"
+
+# Keep fire-and-forget create dispatches strongly referenced until they finish.
+# asyncio only holds weak references to tasks, so a long plugin/skill download
+# could otherwise be collected right after the HTTP request returned.
+_PENDING_CREATE_DISPATCHES: set[asyncio.Task] = set()
 
 _PRIVILEGED_ROLES = {"admin"}
 
@@ -93,6 +101,29 @@ class TaskListResult:
 def _masked_key(value: str) -> str:
     value = str(value or "")
     return f"{value[:7]}...{value[-4:]}" if len(value) > 12 else value
+
+
+# 自动命名截断长度，与编辑器会话（routes_editors.py 的 task_name）一致。
+_TASK_TITLE_MAX_LEN = 40
+
+
+def _utcnow() -> datetime:
+    """Naive UTC now — mc_* tables store naive UTC timestamps (use_tz=False)."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _derive_task_title(content: str) -> str:
+    """Derive a task title candidate from the first user message.
+
+    Whitespace is collapsed and the result is capped at the same 40-char
+    convention editor sessions use. Returns ``""`` when nothing usable is
+    left (blank text, attachment-only input, or internal slash commands
+    like ``/compact`` — an operational command is not a conversation name).
+    """
+    text = " ".join((content or "").split())
+    if text.startswith("/"):
+        return ""
+    return text[:_TASK_TITLE_MAX_LEN]
 
 
 # Wire-spec keys that never leave the server through task DTOs. The persisted
@@ -283,6 +314,22 @@ def _task_runtime_stage(task: Task) -> dict | None:
     """
     key = (getattr(task, "runtime_stage", "") or "").strip()
     if not key:
+        # Deferred-create gap: the row is claimed for background dispatch but
+        # the node has not reported its first stage frame yet (the ack can take
+        # up to the 30s timeout). Without this virtual step the page falls back
+        # to 「等待派发」 during exactly the window where the user just clicked
+        # 创建 — showing「准备中 · 正在连接执行节点」closes it. index=0 keeps
+        # the "n/N" counter omitted until a real stage gives it a position.
+        if (getattr(task, "workspace_state", "") or "") == "dispatching":
+            return {
+                "stage": "dispatching",
+                "label": "正在连接执行节点",
+                "ok": True,
+                "detail": None,
+                "index": 0,
+                "total": _RUNTIME_STAGE_TOTAL,
+                "preparing": True,
+            }
         return None
     ok = bool(getattr(task, "runtime_stage_ok", True))
     return {
@@ -443,9 +490,15 @@ class TaskService:
         # node sessions. The conditional DB update below remains the final guard
         # for requests handled by different API processes.
         self._runtime_dispatch_locks: dict[str, asyncio.Lock] = {}
+        # 同任务消息发送串行化（幂等关键区）。与派发锁分开：发送锁 → 派发锁
+        # 单向嵌套，派发路径绝不反取发送锁，避免不可重入死锁。
+        self._message_send_locks: dict[str, asyncio.Lock] = {}
 
     def _runtime_dispatch_lock(self, task_id: uuid.UUID | str) -> asyncio.Lock:
         return self._runtime_dispatch_locks.setdefault(str(task_id), asyncio.Lock())
+
+    def _message_send_lock(self, task_id: uuid.UUID | str) -> asyncio.Lock:
+        return self._message_send_locks.setdefault(str(task_id), asyncio.Lock())
 
     def _is_privileged(self, role: str | None) -> bool:
         return (role or "") in _PRIVILEGED_ROLES
@@ -525,7 +578,7 @@ class TaskService:
             return None
         return await _task_detail(task)
 
-    async def create_task(self, user_id: str, req: dict) -> dict:
+    async def create_task(self, user_id: str, req: dict, *, defer_dispatch: bool = False) -> dict:
         """Persist a task; mint its child key; start the runtime when enabled.
 
         The row is created first so the task is always visible even if the
@@ -534,6 +587,16 @@ class TaskService:
         the Task before dispatch. Codex tasks additionally require a pre-registered
         installation id + first-content hash so the first gateway request can be
         bound to this Task only.
+
+        ``defer_dispatch=True`` moves the node dispatch (which waits for the
+        node to clone the repo, download skills/plugins/MCP, and start the
+        runtime — up to the 30s ack timeout) into a background task so the
+        create request returns immediately. The task row lands in
+        ``workspace_state='dispatching'`` first, so the UI can render「准备中」
+        from the virtual runtime stage until the node's own stage frames take
+        over. Internal callers that depend on the created row being live (the
+        webhook review lease flow, the issue workflow) keep the default
+        synchronous path.
         """
         content = (req.get("content") or "").strip()
         # 内容可为空：有节点时建一个等待用户输入的交互式任务（派发但不推首条
@@ -603,6 +666,9 @@ class TaskService:
             mode=(req.get("mode") or None),
             mode_label=(req.get("mode_label") or None),
             mode_capability_snapshot=req.get("mode_capability_snapshot") or None,
+            # 创建时没让用户起名：content 非空即首条对话，直接由它补齐任务名；
+            # content 为空则留给详情页首条消息补齐（send_task_message）。
+            title=(_derive_task_title(content) or None),
             content=content,
             status="pending",
             provider=provider,
@@ -725,10 +791,92 @@ class TaskService:
         # capacity (max_sessions/cpu/memory), so several tasks may share one node.
         if not node_id:
             raise ValueError("node_required")
+        # The permission check stays in the request even for deferred dispatch:
+        # a 403 for a node outside the user's grants must reach the caller, not
+        # surface minutes later as a dispatch_failed task row.
         binding_link = await nodes_service.user_can_use_node(user_id, node_id)
         if binding_link is None:
             raise ValueError("node_forbidden")
 
+        if defer_dispatch:
+            return await self._schedule_created_dispatch(task, req, api_key_copy)
+        return await self._dispatch_created_task(task, req, api_key_copy)
+
+    async def _schedule_created_dispatch(
+        self, task: Task, req: dict, api_key_copy: dict | None
+    ) -> dict:
+        """Hand the dispatch phase to the background so create returns fast.
+
+        「准备中」的入口：节点连不上、技能/插件/MCP 下载多久，都不阻塞创建响应。
+        行先抢占为 ``workspace_state='dispatching'``（DTO 据此投影虚拟 stage，见
+        ``_task_runtime_stage``），首条消息先落库（进对话时间线，进程崩溃也不
+        丢），再由后台任务做真正的派发与投递。
+        """
+        # 条件更新抢占派发权（pending → dispatching）。抢不到说明恢复 worker 已
+        # 接管该行：后台派发照常发起——节点按 session_id 幂等采纳重复派发
+        # （node_server 的 "already exists" 分支），不会产生两个 runtime。
+        await Task.filter(id=task.id, workspace_state="pending").update(
+            workspace_state="dispatching", updated_at=_utcnow()
+        )
+        task.workspace_state = "dispatching"
+        # 首条消息提前落库（delivery_status='pending'）。_dispatch_created_task
+        # 随后用同一个幂等键再 persist（IntegrityError → 返回已有行）并 claim，
+        # 与用户手动发送/恢复 worker 的补偿投递收敛为一次真正投递。键要写回
+        # req：后台任务自己生成的话会换一个 id，persist 出第二行。
+        content = (task.content or "").strip()
+        if content:
+            first_message_id = (req.get("client_message_id") or "").strip() or str(uuid.uuid4())
+            req["client_message_id"] = first_message_id
+            try:
+                await self._persist_user_input_item(
+                    task.id, content,
+                    client_message_id=first_message_id, delivery_status="pending",
+                )
+            except Exception:
+                logger.exception(
+                    "[monkeycode-compat] task {} initial input persist failed", task.id
+                )
+        # Fire-and-forget, strongly referenced (see _PENDING_CREATE_DISPATCHES):
+        # the caller's request loop ends here, nothing else holds this task.
+        bg = asyncio.ensure_future(
+            self._dispatch_created_task(task, req, api_key_copy, notify_created=False)
+        )
+        _PENDING_CREATE_DISPATCHES.add(bg)
+
+        def _finish(future: asyncio.Task) -> None:
+            _PENDING_CREATE_DISPATCHES.discard(future)
+            try:
+                future.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 — background boundary
+                logger.opt(exception=exc).error(
+                    "[monkeycode-compat] task {} deferred dispatch crashed", task.id
+                )
+
+        bg.add_done_callback(_finish)
+        result = await _task_detail(task)
+        if api_key_copy:
+            result["api_key"] = self._api_key_response(api_key_copy)
+        self._emit_task_created(task)
+        return result
+
+    async def _dispatch_created_task(
+        self,
+        task: Task,
+        req: dict,
+        api_key_copy: dict | None,
+        *,
+        notify_created: bool = True,
+    ) -> dict:
+        """Dispatch a freshly created task and push its first turn.
+
+        Extracted from create_task verbatim so the synchronous and deferred
+        paths share one body. ``api_key_copy`` is the one-time plaintext minted
+        in create_task (None for internal callers that pack ``_session_llm``).
+        """
+        client = get_local_node_client()
+        node_id = (task.node_id or "").strip()
         # Reviews hold a ReviewNodeLease (their own per-node slot); normal tasks
         # track their session on the Task row itself (task.node_session_id). There
         # is no exclusive occupation row either way.
@@ -764,11 +912,26 @@ class TaskService:
             # first turn; empty content intentionally leaves the interactive
             # runtime waiting for the user to type in the task detail page.
             pushed_first_turn = False
-            if content:
+            if content := (task.content or "").strip():
+                # 与 send_task_message 同一条投递协议：幂等键先落 mc_task_events，
+                # 再经 _deliver_turn 推给 runtime（状态推进由 ACK 事件驱动）。失败
+                # 只影响这一轮，任务保持可输入，不把创建请求整体报错。
+                first_message_id = (req.get("client_message_id") or "").strip() or str(uuid.uuid4())
                 try:
-                    await self._persist_user_input_item(task.id, content)
-                    await client.send_session_input(session_id, "human_message", content)
-                    pushed_first_turn = True
+                    first_row = await self._persist_user_input_item(
+                        task.id, content,
+                        client_message_id=first_message_id, delivery_status="pending",
+                    )
+                    claim, attempt = await self._claim_message_for_dispatch(task, first_row)
+                    if claim == "pending":
+                        await self._deliver_turn(
+                            task, session_id, content, first_message_id, attempt,
+                            _derive_task_title(content),
+                        )
+                        pushed_first_turn = True
+                    else:
+                        # create 请求被同 ID 重放，已有投递在途/完成；不执行第二遍。
+                        pushed_first_turn = claim in ("received", "running", "completed")
                 except Exception:
                     logger.exception(
                         "[monkeycode-compat] task {} initial input push failed", task.id
@@ -782,9 +945,21 @@ class TaskService:
             # until a turn is really in flight; ``pending`` + a session handle is
             # already the "ready for input" state the detail page keys on.
             task.status = "processing" if pushed_first_turn else "pending"
-            await task.save(
-                update_fields=["node_session_id", "status", "workspace_state", "updated_at"]
+            # 条件更新：node_session_id 仍为空才写。与恢复 worker 的 stale 接管
+            # （见 task_runtime_worker）竞争时只允许一个赢家写句柄；输家以 DB 为
+            # 准重读，节点侧 "already exists" 幂等让两句柄同源收敛。
+            updated = await Task.filter(id=task.id, node_session_id__isnull=True).update(
+                node_session_id=task.node_session_id,
+                status=task.status,
+                workspace_state="ready",
+                updated_at=_utcnow(),
             )
+            if not updated:
+                fresh = await Task.get_or_none(id=task.id)
+                if fresh is not None:
+                    task.node_session_id = fresh.node_session_id
+                    task.status = fresh.status
+                    task.workspace_state = fresh.workspace_state
         except NodeServerUnavailable as exc:
             # Control plane unreachable at the transport layer: retryable. Make
             # it visible while keeping the task pending so manual start / first
@@ -812,14 +987,53 @@ class TaskService:
             logger.exception("[monkeycode-compat] task {} orchestration failed", task.id)
             await self._disable_task_mcp_principal(task)
             await self._mark_dispatch_failed(task, str(exc) or "派发异常", terminal=True)
+        if (getattr(task, "workspace_state", "") or "") == "dispatch_failed" and (
+            getattr(task, "status", "") or "") == "error":
+            # Terminal dispatch failure: the pre-persisted first turn (deferred
+            # path) would linger as ``pending`` forever — mark it so replay
+            # shows an undelivered message instead of a phantom sending one.
+            await self._cancel_pending_first_turn(task)
         result = await _task_detail(task)
         if api_key_copy:
             result["api_key"] = self._api_key_response(api_key_copy)
-        # Backgrounded, not awaited: a slow or hanging webhook must not add
-        # latency to task creation. task.ended is fired from node_server's
-        # finalizer instead, since that is where the terminal state is decided.
-        # Goes through the unified notify domain: emit writes the in-app row and
-        # an outbox row, and the worker pushes it per subscription rule.
+        # notify_created=False for the deferred path: the create response has
+        # already emitted task.created, emitting twice would duplicate the
+        # in-app row + push. The synchronous path (webhook review, issue flow)
+        # still emits here as before.
+        if notify_created:
+            self._emit_task_created(task)
+        return result
+
+    @staticmethod
+    async def _cancel_pending_first_turn(task: Task) -> None:
+        """Mark the pre-persisted first user_input row as cancelled.
+
+        Only the deferred-create path leaves a durable ``pending`` row (it is
+        persisted before dispatch so a crash cannot lose the message). On a
+        terminal dispatch failure nothing will ever deliver it; replay must not
+        render it as an in-flight send. ``cancelled`` keeps the same-ID resend
+        retryable through the normal claim state machine.
+        """
+        try:
+            await TaskEvent.filter(
+                task_id=task.id,
+                event_type="user_input",
+                delivery_status="pending",
+                client_message_id__not_isnull=True,
+            ).update(delivery_status="cancelled", failure_reason="dispatch_failed")
+        except Exception:  # noqa: BLE001 — diagnostics must not mask the failure path
+            logger.exception("[monkeycode-compat] task {} cancel pending first turn failed", task.id)
+
+    @staticmethod
+    def _emit_task_created(task: Task) -> None:
+        """Fire the task.created notification without blocking the caller.
+
+        Backgrounded, not awaited: a slow or hanging webhook must not add
+        latency to task creation. task.ended is fired from node_server's
+        finalizer instead, since that is where the terminal state is decided.
+        Goes through the unified notify domain: emit writes the in-app row and
+        an outbox row, and the worker pushes it per subscription rule.
+        """
         from .notify_core import emit_notification_background
 
         emit_notification_background(
@@ -837,7 +1051,6 @@ class TaskService:
             source="task_service",
             message=f"任务「{task.title or (task.content or '')[:40]}」已创建",
         )
-        return result
 
     @staticmethod
     async def _refresh_api_key_snapshot() -> None:
@@ -1083,9 +1296,8 @@ class TaskService:
             return f"执行节点拒绝派发（{message or exc.code}）"
         return f"任务派发失败（{message or exc.code}）"
 
-    @staticmethod
     async def _mark_dispatch_failed(
-        task: Task, message: str, *, terminal: bool = False
+        self, task: Task, message: str, *, terminal: bool = False
     ) -> None:
         """Persist a dispatch failure so its reason is visible in the UI.
 
@@ -1096,6 +1308,9 @@ class TaskService:
         re-dispatch once the node returns; a permanent rejection (node deleted /
         not approved / cannot run the session) goes ``error``. ``workspace_state``
         is set either way so the reason is never hidden behind a plain status.
+
+        A terminal failure also parks the task child key (error is a terminal
+        state for the key lifecycle, same as task_events finishing it).
         """
         snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
         snapshot["dispatch_error"] = (message or "节点控制面暂不可用")[:1000]
@@ -1105,6 +1320,8 @@ class TaskService:
         await task.save(
             update_fields=["config_snapshot", "workspace_state", "status", "updated_at"]
         )
+        if terminal:
+            await self._park_task_api_key(task)
 
     @staticmethod
     async def _record_runtime_error(task: Task, reason: str) -> None:
@@ -1227,14 +1444,24 @@ class TaskService:
                     current.node_session_id = None
                     task.node_session_id = None
                 else:
+                    # StartSessionRuntime is idempotent for an already-running
+                    # session and restarts a stopped one. A previous result/stop
+                    # disabled the task principal, so re-enable it before the
+                    # next message enters the runtime.
+                    await self._enable_task_mcp_principal(current)
+                    # Same closed loop for the task child key: finished/error
+                    # parked it; resume before _deliver_turn re-reads the row
+                    # and pushes a fresh LLM config, or the next turn
+                    # authenticates with a disabled key.
+                    await self._resume_task_api_key(current)
                     return existing
-            # Allow re-dispatch of a task whose previous attempt failed at git
-            # clone / runtime start: that lands as status="error" +
-            # workspace_state="dispatch_failed". Excluding it here meant a failed
-            # task could never be retried through start / first-message, even
-            # though the page offers a "重新运行" button — it hit task_not_startable.
-            # ``finished`` / ``stopped`` stay excluded: those are genuinely done.
-            if current.status not in ("pending", "processing", "error"):
+            # 生命周期边界只有「删除」：任务行存在即允许（重新）派发 runtime。
+            # 过去这里白名单 pending/processing/error——finished（上一段 runtime
+            # 正常退出/取消后进程退出的误标）/stopped（用户手动停止）的任务被
+            # 永久锁死，与「发送消息即恢复」的产品语义冲突。结果记录
+            # （completed_at/错误原因）保留在行上，下一条消息成功投递后状态自然
+            # 回到 processing。软删行（deleted_at 非空的历史遗留）不可恢复。
+            if getattr(current, "deleted_at", None) is not None:
                 raise ValueError("task_not_startable")
             is_retry = current.status == "error" and current.workspace_state == "dispatch_failed"
 
@@ -1247,6 +1474,10 @@ class TaskService:
             client = get_local_node_client()
             if not client.enabled:
                 raise ValueError("node_server_unavailable")
+            # Resume before the availability check below rejects a parked key:
+            # finished/error disabled it, and a retried error task reaches here
+            # through start / first-message / the recovery worker.
+            await self._resume_task_api_key(current)
             if not current.api_key_id:
                 raise ValueError("task_api_key_unavailable")
 
@@ -1288,6 +1519,9 @@ class TaskService:
                 session = self._build_session(req, current)
                 await self._attach_issue_workflow_mcp(current, req, session)
                 await self._ensure_task_mcp_principal(current)
+                # 恢复派发会重启 runtime：finalize/stop 曾禁用过 principal，这里
+                # 重新启用，否则恢复后的任务 MCP 授权全部失效。
+                await self._enable_task_mcp_principal(current)
                 response = await client.dispatch_session(node_id, session)
                 if response.get("accepted") is not True:
                     raise RuntimeError(response.get("error") or "node rejected session")
@@ -1566,6 +1800,46 @@ class TaskService:
             )
         task.mcp_user_id = None
 
+    async def _park_task_api_key(self, task: Task) -> None:
+        """Disable the bound task child key on a terminal state (finished/error).
+
+        Unlike the explicit revoke (``disable_task_api_key``), the
+        ``api_key_id`` binding is kept so a later resume re-enables the same
+        key. Idempotent and best-effort like the principal helpers: a failure
+        here must not break the status transition itself.
+        """
+        key_id = getattr(task, "api_key_id", None)
+        if not key_id:
+            return
+        try:
+            from db import PostgresClient
+
+            if await PostgresClient.set_api_key_disabled_by_id(int(key_id), True):
+                await self._refresh_api_key_snapshot()
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} api key park failed", task.id
+            )
+
+    async def _resume_task_api_key(self, task: Task) -> None:
+        """Re-enable the parked task child key before the runtime resumes.
+
+        A key revoked via the explicit endpoint clears ``api_key_id``, so it
+        never reaches this path; only a lifecycle-parked key flips back.
+        """
+        key_id = getattr(task, "api_key_id", None)
+        if not key_id:
+            return
+        try:
+            from db import PostgresClient
+
+            if await PostgresClient.set_api_key_disabled_by_id(int(key_id), False):
+                await self._refresh_api_key_snapshot()
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task {} api key resume failed", task.id
+            )
+
     async def update_task(
         self, user_id: str, task_id: str, fields: dict, *, role: str | None = None
     ) -> dict | None:
@@ -1793,8 +2067,19 @@ class TaskService:
         *,
         attachments: list[dict] | None = None,
         role: str | None = None,
+        client_message_id: str | None = None,
     ) -> dict:
+        """Deliver one user turn, idempotently.
+
+        ``client_message_id``（发送端生成的 UUID）是端到端幂等键：先落
+        ``mc_task_events``（部分唯一约束兜底并发），再投递 runtime。同 ID 重复
+        请求按行上已有的 delivery_status 决定行为——已 received/running/completed
+        的直接回现状不重投；pending/failed/cancelled 允许用同一 ID 重投递。这样
+        HTTP 超时重试、网络重放、用户重复点击都不会把同一句话执行两遍。
+        """
         task = await self._owned_task_or_raise(user_id, task_id, role)
+        # 标题候选取自用户原话（在拼接附件块之前），空标题任务靠它补齐名字。
+        title_candidate = _derive_task_title(content or "")
         content = (content or "").strip()
         workspace_paths: list[str] = []
         for item in attachments or []:
@@ -1812,12 +2097,168 @@ class TaskService:
             content = f"{content}\n\n[Attachments in task workspace]\n{attachment_block}".strip()
         if not content:
             raise ValueError("content_required")
-        try:
-            node_session_id = await self._live_node_session_id(task)
-        except ValueError as exc:
-            if str(exc) != "runtime_not_bound":
+        # 幂等键：客户端没带就由服务端生成（兼容旧客户端），语义一致。
+        client_message_id = (client_message_id or "").strip() or str(uuid.uuid4())
+        # check → claim → deliver 全程持有每任务发送锁：同进程的并发同 ID 请求
+        # 串行化；跨 API 进程的并发由下面的数据库原子领取（pending → dispatching）
+        # 兜底。不能用 _runtime_dispatch_lock——它会在恢复派发
+        # （_dispatch_persisted_task_runtime）里被再次获取，asyncio.Lock 不可
+        # 重入，直接死锁；这里保持 发送锁 → 派发锁 的单向嵌套顺序。
+        async with self._message_send_lock(task_id):
+            message_row = await self._ensure_user_input_row(task, content, client_message_id)
+            claim, attempt = await self._claim_message_for_dispatch(task, message_row)
+            if claim in ("received", "running", "completed", "dispatching"):
+                # 已在投递/执行/完成，或另一个请求正在投递（领取失败）：
+                # 同一句话不执行第二遍，返回现有状态。
+                return self._message_ack(task, client_message_id, claim, attempt)
+            try:
+                node_session_id = await self._ensure_task_runtime_for_send(task)
+            except ValueError:
+                # 恢复失败：消息行标 failed，保留原因；同 ID 可再试。
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=attempt, failure_reason="runtime_unavailable",
+                )
                 raise
-            node_session_id = await self._dispatch_persisted_task_runtime(task)
+            await self._deliver_turn(
+                task, node_session_id, content, client_message_id, attempt, title_candidate,
+            )
+        return self._message_ack(task, client_message_id, "dispatching", attempt)
+
+    def _message_ack(
+        self, task: Task, client_message_id: str, delivery_status: str, delivery_attempt: int = 1,
+    ) -> dict:
+        return {
+            "accepted": True,
+            "task_id": str(task.id),
+            "client_message_id": client_message_id,
+            "delivery_status": delivery_status,
+            "delivery_attempt": delivery_attempt,
+        }
+
+    async def _ensure_user_input_row(
+        self, task: Task, content: str, client_message_id: str
+    ) -> TaskEvent:
+        """Persist (or fetch) the user_input row for one idempotent send.
+
+        The user's input is part of the conversation timeline, so it must land
+        in mc_task_events the same way agent items do — otherwise a page
+        reopened after a turn only shows the agent's replies with no question
+        above them. Written before the turn starts so seq orders it first; the
+        partial unique index on (task_id, client_message_id) makes concurrent
+        duplicate sends collapse onto one row.
+        """
+        return await self._persist_user_input_item(
+            task.id, content, client_message_id=client_message_id, delivery_status="pending",
+        )
+
+    async def _claim_message_for_dispatch(self, task: Task, row: TaskEvent) -> tuple[str, int]:
+        """Atomically claim a message row for delivery.
+
+        Returns ``(effective_status, attempt)`` where status is what the caller
+        should act on:
+        - ``"pending"``  → 本请求赢得了领取，可以投递；
+        - 其它状态       → 不投递，直接把该状态回给调用方（含另一请求刚领取的
+          ``dispatching``）。跨进程的并发重复发送在这里收敛为一投递。
+
+        状态机走条件 UPDATE：
+        - failed/cancelled → pending：同 ID 显式重试，清旧原因并递增
+          delivery_attempt——节点/runtime 按 (client_message_id, attempt)
+          去重，传输层重放（同 attempt）不执行两遍，显式重试（新 attempt）可以；
+        - pending → dispatching（唯一领取点）；
+        - dispatching 但 ``started_at`` 已超过 _DISPATCHING_STALE_SECONDS → 结果
+          未知（进程崩溃 / 投递超时），允许重新领取；真正的 exactly-once 由
+          节点与 runtime 的 (message-id, attempt) 幂等兜底。
+        """
+        attempt = int(row.delivery_attempt or 1)
+        status = (row.delivery_status or "").strip()
+        if status in ("failed", "cancelled"):
+            # 同 ID 显式重试：清掉旧失败原因，重新入队并递增尝试号。
+            updated = await TaskEvent.filter(
+                id=row.id, delivery_status__in=("failed", "cancelled"),
+            ).update(
+                delivery_status="pending",
+                failure_reason=None,
+                delivery_attempt=attempt + 1,
+            )
+            if updated:
+                row.delivery_status = "pending"
+                row.delivery_attempt = attempt + 1
+                attempt += 1
+                status = "pending"
+        if status == "pending":
+            # 原子领取：只有一个请求能把 pending → dispatching。
+            claimed = await TaskEvent.filter(
+                id=row.id, delivery_status="pending",
+            ).update(delivery_status="dispatching", started_at=_utcnow())
+            if claimed:
+                row.delivery_status = "dispatching"
+                return "pending", attempt
+        # 领取没赢（或不是 pending）：读一次最新状态决定行为。failed/cancelled
+        # 并发重试有一个特殊窗口：另一个进程刚把它改成 pending、还没领取；本请求
+        # 此时也必须再次做条件领取，不能把“看见 pending”误当成自己已拥有。
+        fresh = await TaskEvent.get_or_none(id=row.id)
+        status = (fresh.delivery_status if fresh else "") or status
+        attempt = int((fresh.delivery_attempt if fresh else None) or attempt or 1)
+        if status == "pending":
+            claimed = await TaskEvent.filter(
+                id=row.id, delivery_status="pending",
+            ).update(delivery_status="dispatching", started_at=_utcnow())
+            if claimed:
+                row.delivery_status = "dispatching"
+                row.delivery_attempt = attempt
+                return "pending", attempt
+            fresh = await TaskEvent.get_or_none(id=row.id)
+            status = (fresh.delivery_status if fresh else "") or status
+            attempt = int((fresh.delivery_attempt if fresh else None) or attempt or 1)
+        if status == "dispatching":
+            # mc_* 表按朴素 UTC（use_tz=False，见 database.py），naive 与 naive 比较。
+            stale_before = _utcnow() - timedelta(seconds=self._DISPATCHING_STALE_SECONDS)
+            started = fresh.started_at if fresh else None
+            if started is not None and started < stale_before:
+                # 投递结果未知（进程崩溃/超时）：用 started_at 条件原子重新
+                # 领取。第一个请求把时间推到现在，后到者的 lt 条件立即失配；
+                # 真正的去重由节点与 runtime 的 (message-id, attempt) 幂等继续兜底。
+                reclaimed = await TaskEvent.filter(
+                    id=row.id,
+                    delivery_status="dispatching",
+                    started_at__lt=stale_before,
+                ).update(started_at=_utcnow())
+                if reclaimed:
+                    row.delivery_status = "dispatching"
+                    return "pending", attempt
+        return status or "pending", attempt
+
+    async def _ensure_task_runtime_for_send(self, task: Task) -> str:
+        """Ensure a healthy/running runtime handle for any non-deleted task.
+
+        Always go through ``_dispatch_persisted_task_runtime`` even when the Task
+        row still has a handle: that helper probes/starts the node-side runtime.
+        A successful result frame leaves the session object + closed executor in
+        the node map; trusting the mere string handle would write the new message
+        to a closed stdin (node only logged the failure, while the control plane
+        had already returned accepted) and silently lose it. Probe semantics:
+
+        - running session → StartSessionRuntime is an idempotent no-op;
+        - stopped session → starts the stream process again against the same
+          workspace/state;
+        - stale binding → clear + re-dispatch;
+        - no handle → dispatch a fresh runtime.
+
+        Delete is the only unrecoverable boundary (the task row no longer exists).
+        """
+        return await self._dispatch_persisted_task_runtime(task)
+
+    async def _deliver_turn(
+        self,
+        task: Task,
+        node_session_id: str,
+        content: str,
+        client_message_id: str,
+        delivery_attempt: int,
+        title_candidate: str,
+    ) -> dict:
+        """Push one human turn to the node with the current model/mode/llm snapshot."""
         client = get_local_node_client()
         models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
         active_model = models[0] if models else ""
@@ -1828,11 +2269,6 @@ class TaskService:
             key_row = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
             if key_row and key_row.get("key"):
                 llm = self._task_llm_config({}, task, str(key_row["key"]))
-        # The user's input is part of the conversation timeline, so it must land
-        # in mc_task_events the same way agent items do — otherwise a page
-        # reopened after a turn only shows the agent's replies with no question
-        # above them. Written before the turn starts so seq orders it first.
-        await self._persist_user_input_item(task.id, content)
         try:
             result = await client.send_session_input(
                 node_session_id,
@@ -1841,20 +2277,33 @@ class TaskService:
                 model=active_model,
                 mode=task.mode or "",
                 llm=llm,
+                client_message_id=client_message_id,
+                delivery_attempt=delivery_attempt,
             )
         except NodeServerUnavailable as exc:
             # Control plane unreachable (node-server down / refused): the
             # transport raises NodeServerUnavailable, NOT RPCError, so the
             # ``except RPCError`` arm below does not catch it — without this
             # handler the raw exception surfaced as a 500 with no reason.
-            # Retryable, same mapping as Code.UNAVAILABLE.
+            await self._transition_message_status(
+                task.id, client_message_id, "failed",
+                delivery_attempt=delivery_attempt, failure_reason=str(exc),
+            )
             raise ValueError("node_server_unavailable") from exc
         except RPCError as exc:
             if exc.code == Code.UNAVAILABLE:
                 # Node offline / control plane unreachable mid-send: retryable,
                 # not a 500. Surface as a mapped unavailable state.
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=delivery_attempt, failure_reason=str(exc),
+                )
                 raise ValueError("node_server_unavailable") from exc
             if exc.code != Code.NOT_FOUND:
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=delivery_attempt, failure_reason=str(exc),
+                )
                 raise
             # The control plane no longer has a binding for this handle (node
             # deleted, session unbound on the node side). The task row still
@@ -1871,10 +2320,20 @@ class TaskService:
                     model=active_model,
                     mode=task.mode or "",
                     llm=llm,
+                    client_message_id=client_message_id,
+                    delivery_attempt=delivery_attempt,
                 )
             except NodeServerUnavailable as exc2:
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=delivery_attempt, failure_reason=str(exc2),
+                )
                 raise ValueError("node_server_unavailable") from exc2
             except RPCError as exc2:
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=delivery_attempt, failure_reason=str(exc2),
+                )
                 if exc2.code == Code.UNAVAILABLE:
                     raise ValueError("node_server_unavailable") from exc2
                 # A freshly re-dispatched session that still cannot be placed
@@ -1884,11 +2343,29 @@ class TaskService:
                 if exc2.code == Code.NOT_FOUND:
                     raise ValueError("node_server_unavailable") from exc2
                 raise ValueError("runtime_not_bound") from exc2
+        # 控制面已受理。不乐观置 received——「runtime 收到才有回应」：节点写
+        # runtime stdin 成功后回 input_status(received)，node_server 在 choke
+        # point 推进 DB 状态。这里保持 dispatching 直到 ACK 到达；同 ID 的
+        # 重复请求在 stale 窗口内只回当前状态，不会重投。
         # A human turn is now in flight — this is what ``processing`` means. The
         # lazy-dispatch helper leaves the task ``pending`` (runtime up, idle); it
         # is this successful send, not the dispatch, that starts a turn, so the
         # promotion belongs here. Persist it so the list/detail badges reflect
         # "running" without waiting for a stream event.
+        if title_candidate and not str(getattr(task, "title", "") or "").strip():
+            # 补齐空标题：条件更新只认「仍是空标题」的行，并发首条消息
+            # first-writer-wins，手动命名（或另一请求已写的标题）不会被覆盖。
+            # 两次尝试分别覆盖 NULL 与空串两种历史空值形态。
+            try:
+                backfilled = await Task.filter(id=task.id, title__isnull=True).update(title=title_candidate)
+                if not backfilled:
+                    backfilled = await Task.filter(id=task.id, title="").update(title=title_candidate)
+                if backfilled:
+                    task.title = title_candidate
+            except Exception:
+                # 消息已经送达；标题是展示元数据，回填失败不能把成功的
+                # 首条对话报告成失败。下次消息/刷新仍可再次尝试补齐。
+                logger.warning("[monkeycode-compat] failed to backfill title for task {}", task.id)
         if task.status != "processing":
             task.status = "processing"
             await task.save(update_fields=["status", "last_active_at", "updated_at"])
@@ -1933,6 +2410,9 @@ class TaskService:
         # Re-enable the task principal before the runtime resumes so MCP grants
         # are live again for the next turn.
         await self._enable_task_mcp_principal(task)
+        # And the parked task child key — same closed loop: the restart's first
+        # /v1 request must authenticate against a key the gateway knows.
+        await self._resume_task_api_key(task)
         # Drop the previous bring-up trail before the node starts a new one.
         # Restart is the "重新运行" action offered after a failed step, so leaving
         # the old failure in place would keep the page saying the task is stuck at
@@ -1981,9 +2461,11 @@ class TaskService:
         # 写入边界校验：用任务实际执行 Key（child key 优先，回退 parent key），
         # 拒绝内部/不可供给/被 Key 禁止的模型，避免下条消息在网关阶段才失败。
         validate_key = task.api_key_id or task.parent_api_key_id
-        models = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
-        if model_id not in models:
-            models.insert(0, model_id)
+        # 选中模型必须落在 models_snapshot 头部：send_task_message / _task_llm_config
+        # 都按 models[0] 取活跃模型。过去只在模型不在列表时才 insert(0)——切换到
+        # 列表里已有的模型时头部不变，下一轮仍用旧模型，前端显示也停在原地。
+        snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
+        models = [model_id] + [m for m in snapshot if m != model_id]
         models, model_id = await _validate_models_for_key(
             validate_key, models, active_model=model_id
         )
@@ -2042,6 +2524,9 @@ class TaskService:
                                 ),
                             )
                         await self._disable_task_mcp_principal(task)
+                        # finished/error parks the task child key too: the LLM
+                        # gateway must refuse it until the task resumes.
+                        await self._park_task_api_key(task)
                 elif kind == "error" and task.status != "error":
                     updated = await Task.filter(
                         id=task.id, status__not_in=("finished", "error")
@@ -2049,6 +2534,7 @@ class TaskService:
                     if updated:
                         task.status = "error"
                         await self._disable_task_mcp_principal(task)
+                        await self._park_task_api_key(task)
                 yield event
                 if kind == "result":
                     return
@@ -2079,7 +2565,14 @@ class TaskService:
         last = await TaskEvent.filter(task_id=task_id).order_by("-seq").first()
         return (last.seq + 1) if last else 1
 
-    async def _persist_user_input_item(self, task_id: uuid.UUID, text: str) -> None:
+    async def _persist_user_input_item(
+        self,
+        task_id: uuid.UUID,
+        text: str,
+        *,
+        client_message_id: str | None = None,
+        delivery_status: str = "pending",
+    ) -> TaskEvent:
         """Append the user's turn to the conversation trail.
 
         The runtime never echoes user input — it only reports what the agent did.
@@ -2088,28 +2581,114 @@ class TaskService:
         node writes agent items in. Without it a reopened task shows answers with
         no questions above them.
 
-        Best-effort: failing to record history must not block the turn itself.
+        ``client_message_id`` is the sender-minted end-to-end idempotency key
+        (partial unique index ``uq_mc_task_events_client_message_id`` guards it);
+        the delivery state machine starts at ``pending`` and advances via
+        :meth:`_transition_message_status`. The public send/create paths always
+        provide an id (generating one server-side for legacy clients); direct
+        legacy callers without an id retain the historical NULL-id row shape.
+
+        Best-effort for history, but the row itself is returned so the send path
+        can react to ``IntegrityError`` (duplicate id) instead of double-sending.
         """
         text = (text or "").strip()
         if not text:
-            return
+            raise ValueError("content_required")
+        seq = await self._next_event_seq(task_id)
+        item_id = client_message_id or f"user:{seq}"
         try:
-            seq = await self._next_event_seq(task_id)
-            await TaskEvent.create(
+            return await TaskEvent.create(
                 id=uuid.uuid4(),
                 task_id=task_id,
                 seq=seq,
                 kind="item",
                 event_type="user_input",
                 payload={
-                    "item": {"id": f"user:{seq}", "type": "user_input", "text": text},
+                    "item": {"id": item_id, "type": "user_input", "text": text},
                     "agent_id": "",
                 },
+                client_message_id=client_message_id or None,
+                delivery_status=delivery_status if client_message_id else None,
+                delivery_attempt=1,
             )
-        except Exception:
-            logger.exception(
-                "[monkeycode-compat] task {} user input persist failed", task_id
+        except IntegrityError:
+            # Same (task_id, client_message_id) already persisted: the sender
+            # retried. Return the existing row; the caller decides from its
+            # delivery_status whether to (re)deliver or just report state.
+            # Legacy NULL-id rows are outside the partial unique index: an
+            # IntegrityError there is unrelated and must not collapse onto an
+            # arbitrary NULL-id row.
+            if not client_message_id:
+                raise
+            existing = await TaskEvent.get_or_none(
+                task_id=task_id, client_message_id=client_message_id
             )
+            if existing is not None:
+                return existing
+            raise
+
+    # 允许的投递状态迁移（from → to）。任意未列出的迁移都会被条件 UPDATE 拒绝，
+    # 这让重复/乱序的 ACK（SSE 重放、旧事件迟到）无法把状态推回去。
+    # dispatching 是投递中的临时态：只有一个请求能把 pending → dispatching
+    # （数据库原子领取，多 API 进程也幂等）；节点 ACK 后推进 received，
+    # 投递失败回落 failed。卡在 dispatching 超过 _DISPATCHING_STALE_SECONDS
+    # 视为投递结果未知（进程崩溃/超时），允许同 ID 重新领取——真正的去重
+    # 由节点与 runtime 的 message-id 幂等兜底，不会执行两遍。
+    _MESSAGE_STATUS_TRANSITIONS: dict[str, tuple[str, ...]] = {
+        "pending": ("dispatching", "failed", "cancelled"),
+        "dispatching": ("received", "failed"),
+        "received": ("running", "completed", "failed", "cancelled"),
+        "running": ("completed", "failed", "cancelled"),
+        "failed": ("pending",),  # 同 ID 重试重新入队
+        "cancelled": ("pending",),  # 同 ID 重试重新入队
+    }
+
+    _DISPATCHING_STALE_SECONDS = 120
+
+    async def _transition_message_status(
+        self,
+        task_id: uuid.UUID,
+        client_message_id: str,
+        to_status: str,
+        *,
+        delivery_attempt: int | None = None,
+        failure_reason: str | None = None,
+    ) -> bool:
+        """Advance one message's delivery_status through the allowed transitions.
+
+        Conditional single-statement update: only rows currently in a state that
+        may move to ``to_status`` are touched, so a replayed ACK or a race
+        between the SSE consumer and the send path can never regress the state
+        machine. Terminal states (completed/cancelled/failed) are only left by
+        an explicit same-id re-send (→ pending). Returns whether the row moved.
+        """
+        # Reverse index: which states may transition INTO to_status.
+        from_states = [
+            state for state, targets in self._MESSAGE_STATUS_TRANSITIONS.items()
+            if to_status in targets
+        ]
+        if not from_states:
+            return False
+        payload: dict[str, object] = {"delivery_status": to_status}
+        # mc_* 表按朴素 UTC（use_tz=False，见 database.py 注释）。
+        now = _utcnow()
+        if to_status == "received":
+            payload["received_at"] = now
+        elif to_status == "running":
+            payload["started_at"] = now
+        elif to_status in ("completed", "cancelled"):
+            payload["completed_at"] = now
+        if failure_reason is not None:
+            payload["failure_reason"] = failure_reason
+        updated = await TaskEvent.filter(
+            task_id=task_id,
+            client_message_id=client_message_id,
+            # 迟到的旧 attempt ACK 不推进新 attempt 的状态：重试后 attempt 已
+            # 递增，旧帧（若节点还持有）会被这里挡住。
+            **({"delivery_attempt": int(delivery_attempt)} if delivery_attempt else {}),
+            delivery_status__in=from_states,
+        ).update(**payload)
+        return updated > 0
 
     async def _persist_task_event(self, task_id: uuid.UUID, event: dict) -> None:
         """Persist a live-stream event that node_server does not already record.
@@ -2192,6 +2771,10 @@ class TaskService:
                     "kind": r.kind,
                     "event_type": r.event_type,
                     "payload": r.payload,
+                    "client_message_id": r.client_message_id,
+                    "delivery_status": r.delivery_status,
+                    "delivery_attempt": int(r.delivery_attempt or 1),
+                    "failure_reason": r.failure_reason,
                     "created_at": r.created_at.isoformat() if r.created_at else None,
                 }
                 for r in ordered

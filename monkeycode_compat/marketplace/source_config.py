@@ -7,12 +7,15 @@ GitHub 仓库。因此这里的一份配置同时决定：
 - 渠道目录（``channel_catalog``）从哪个仓库同步、是否自动同步、多久同步一次
 - 节点程序版本（``node-versions`` 模块）从哪个仓库的 Release 资产下载
 
-存储位置与 ``node_server.github_config`` 同构：主配置 blob 的 ``marketplace`` key，
-可在管理端「资源中心 → 配置」里改，改完热更新，不需要重启。
+**仓库地址与 GitHub token 已改为只在服务端 ``.env`` 配置**（``MARKETPLACE_REPO_URL``
+/ ``MARKETPLACE_GITHUB_TOKEN``），本模块不再存取这两项：历史 DB 值读取时被忽略，
+下一次保存其它配置字段时被自然清除。分支 / modules / index_name / 代理仍存
+DB 主配置 blob 的 ``marketplace`` key，可在管理端「资源中心 → 配置」里改（代理），
+改完热更新，不需要重启。
 
 优先级：DB 主配置 > 环境变量 / ``.env`` > 内置默认。
 内置默认仓库地址是 ``DEFAULT_REPO_URL``，因此全新部署不配任何东西也能看市场。
-token 只保存在服务端，读接口一律只回 ``github_token_set`` 布尔，不回明文。
+token 只保存在服务端，读接口一律不回明文。
 """
 from __future__ import annotations
 
@@ -35,8 +38,13 @@ DEFAULT_LEADERBOARD_INTERVAL_HOURS = 24
 _CONFIG_KEY = "marketplace"
 
 # 字符串项：DB 缺失时留空，由 marketplace.config 回落到 env/ini/内置默认。
+# 注意 repo_url / github_token 已不在其中——这两项只认 .env，历史 DB 值读取时被
+# _normalize 丢弃，下一次保存任何配置时被自然清除。
 _STRING_KEYS = (
-    "repo_url", "github_branch", "github_token", "modules", "index_name", "proxy_id",
+    "github_branch", "modules", "index_name", "proxy_id",
+    # 消费侧（读）坐标与平台：填 Gitee 镜像地址即整条读链路切到 Gitee（生产写侧
+    # 恒为 GitHub）。留空回落主仓库坐标与 github 平台。
+    "consumer_repo_url", "consumer_branch", "consumer_platform",
     # 外部榜单同步：源仓库与要同步的 board 列表（留空回落内置默认）。
     "leaderboard_repo", "leaderboard_boards",
 )
@@ -104,24 +112,16 @@ async def get_source_config_async() -> dict[str, Any]:
 
 
 async def update_source_config(patch: dict[str, Any]) -> dict[str, Any]:
-    """按字段合并保存。``github_token`` 传空串表示不修改，传 ``null`` 表示清除。
+    """按字段合并保存（部分更新，未传的字段不动）。
 
-    这样管理端表单可以不回显明文 token 也能保存其它字段：留空即保持原值。
+    repo_url / github_token 不再被接受：patch 里出现也忽略——这两项只认 .env。
     """
     current = await get_source_config_async()
     merged = deepcopy(current)
     for key in _STRING_KEYS:
         if key not in patch:
             continue
-        value = patch.get(key)
-        if key == "github_token":
-            if value is None:
-                merged[key] = ""
-            elif str(value).strip():
-                merged[key] = str(value).strip()
-            # 空串 = 留空不改，保持原 token
-            continue
-        merged[key] = str(value or "").strip()
+        merged[key] = str(patch.get(key) or "").strip()
     if "auto_sync_enabled" in patch:
         merged["auto_sync_enabled"] = patch.get("auto_sync_enabled") is not False
     if "sync_interval_minutes" in patch:
@@ -158,17 +158,17 @@ async def update_source_config(patch: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_view(source: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
-    """管理端读接口形态：DB 原值 + 已生效值，token 只给「是否已配」。"""
+    """管理端读接口形态：DB 原值 + 已生效值。仓库地址看 ``effective``（env 解析结果）。"""
     return {
-        "repo_url": source.get("repo_url") or "",
         "github_branch": source.get("github_branch") or "",
         "modules": source.get("modules") or "",
         "index_name": source.get("index_name") or "",
         "proxy_id": source.get("proxy_id") or "",
+        "consumer_repo_url": source.get("consumer_repo_url") or "",
+        "consumer_branch": source.get("consumer_branch") or "",
+        "consumer_platform": source.get("consumer_platform") or "",
         "auto_sync_enabled": bool(source.get("auto_sync_enabled", True)),
         "sync_interval_minutes": int(source.get("sync_interval_minutes") or DEFAULT_SYNC_INTERVAL_MINUTES),
-        "github_token_set": bool(source.get("github_token")),
-        "default_repo_url": DEFAULT_REPO_URL,
         # 外部榜单同步：默认关闭，回显内置默认供表单占位。
         "leaderboard_sync_enabled": bool(source.get("leaderboard_sync_enabled")),
         "leaderboard_sync_interval_hours": int(

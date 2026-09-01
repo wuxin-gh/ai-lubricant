@@ -9,7 +9,7 @@ import re
 import secrets
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from functools import wraps
 from typing import Any, Literal, Optional
@@ -2362,11 +2362,12 @@ async def update_message_delete(enabled: bool, interval_minutes: int = 30, token
 
 
 @router.put("/config/main/log-retention")
-async def update_log_retention(max_entries: int = 200, token: str = Header(None, alias="Authorization")):
+async def update_log_retention(max_entries: int = 0, token: str = Header(None, alias="Authorization")):
     """设置日志条数上限。0 = 不按条数删数据库日志（只按天数保留）。
 
     这个值有两个消费者，量纲差好几个数量级，所以不再共用一个取值区间：
     - 数据库删除阈值（db.cleanup_request_logs）：0 表示关闭按条数删，上界不限；
+      默认 0——按条数裁剪会删掉尚未聚合进小时统计表的原始日志，历史永久缺失；
     - 内存最近日志环形缓冲（main._recent_logs）：常驻内存且只被 /recent-logs 读，
       仍夹在 10~10000，否则填 0 会让缓冲永远为空、填几百万会吃掉内存。
     """
@@ -4951,6 +4952,7 @@ async def apply_provider_channel_template(
 
     from channel_template_service import apply_channel_template
     from monkeycode_compat.marketplace import config as marketplace_config
+    from monkeycode_compat.marketplace import urls as marketplace_urls
     from monkeycode_compat.marketplace.validator import safe_item_id
 
     settings = marketplace_config.consumer_settings
@@ -4959,18 +4961,24 @@ async def apply_provider_channel_template(
     safe_id = safe_item_id(template_id.replace("/", "."))
     if not safe_id:
         raise HTTPException(status_code=400, detail="template_id 非法")
-    raw_url = (
-        f"https://raw.githubusercontent.com/{settings.github_owner}/"
-        f"{settings.github_repo}/{settings.github_branch}/modules/channels/items/{safe_id}.json"
-    )
+    raw_url = marketplace_urls.consumer_raw_url(f"modules/channels/items/{safe_id}.json")
     try:
+        # 与市场消费侧同一条出口：经 proxy_manager 用资源中心配置的 proxy_id 出网，
+        # 避免「配了代理但只有部分链路生效」（见 marketplace/routes.py 消费侧注释）。
         import aiohttp
+        from providers.proxy_manager import get_proxy_manager
+
         timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(raw_url) as response:
-                if response.status != 200:
-                    raise HTTPException(status_code=404, detail=f"渠道模板下载失败: HTTP {response.status}")
-                manifest = await response.json()
+        resp = await get_proxy_manager().request(
+            url=raw_url,
+            method="GET",
+            headers={"User-Agent": "ai-lubricant-channel-template"},
+            timeout=timeout,
+            proxy_config_id=marketplace_config.settings.proxy_id or None,
+        )
+        if resp.status != 200:
+            raise HTTPException(status_code=404, detail=f"渠道模板下载失败: HTTP {resp.status}")
+        manifest = await resp.json()
     except HTTPException:
         raise
     except Exception as exc:
@@ -6111,6 +6119,41 @@ def _select_test_endpoint_config(provider_cfg: dict, requested_protocol: str) ->
     ), None)
 
 
+# 自定义测试模板 messages/body 支持的运行时变量（每次测试、每个账号独立求值）。
+# 与 Header 模板变量（providers/custom.py）语义一致：只替换已知变量、未识别的 {{...}}
+# 原样保留、缺值不报错。默认类型未被改动时不走模板下发，变量不生效。
+_TEST_TEMPLATE_BUILTIN_VARS = ("uuid", "time", "timestamp", "timestamp_ms")
+
+
+def _test_template_variables(*, model: str, username: str, provider_name: str) -> dict:
+    """构造本次测试的模板变量表。uuid/时间类逐次求值（每次测试不同），
+    model/username/provider 取自本次测试上下文（被测模型、账号、渠道）。"""
+    now = time.time()
+    return {
+        "uuid": str(uuid.uuid4()),
+        "time": datetime.fromtimestamp(now, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "timestamp": str(int(now)),
+        "timestamp_ms": str(int(now * 1000)),
+        "model": str(model or ""),
+        "username": str(username or ""),
+        "provider": str(provider_name or ""),
+    }
+
+
+def _render_test_template_vars(value, variables: dict):
+    """递归渲染模板 messages/body 里的 {{...}} 变量：只改字符串叶子，
+    dict/list 结构原样保留；未识别的 {{...}} 不动（避免误伤 body 里合法的双花括号内容）。"""
+    if isinstance(value, str):
+        for name, rendered in variables.items():
+            value = value.replace("{{" + name + "}}", rendered)
+        return value
+    if isinstance(value, list):
+        return [_render_test_template_vars(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {k: _render_test_template_vars(v, variables) for k, v in value.items()}
+    return value
+
+
 def _build_test_dispatch_input(
     *,
     test_type: str,
@@ -6151,6 +6194,8 @@ def _build_test_dispatch_input(
     # 保留 anthropic/gemini/responses 测试线对 tools/thinking 的原生形态改写。
     entry = _find_test_type(test_type)
     entry_customized = bool(entry) and not _is_default_test_type(entry)
+    # 自定义模板的 messages/body 先渲染 {{...}} 变量再下发；默认未改动类型不走模板内容。
+    test_vars = _test_template_variables(model=model, username=username, provider_name=provider_name) if entry_customized else None
 
     # ── 媒体分支：operation 非空的测试类型（无客户端模拟）──
     media_operation = None
@@ -6166,9 +6211,9 @@ def _build_test_dispatch_input(
     if media_operation:
         media_body: dict = {"model": model}
         if entry_customized:
-            # 自定义媒体类型：用配置 body；同名字段允许 data 覆盖（交互覆盖优先）。
+            # 自定义媒体类型：用配置 body（渲染变量后）；同名字段允许 data 覆盖（交互覆盖优先）。
             for k, v in (entry.get("body") or {}).items():
-                media_body[k] = data.get(k, v)
+                media_body[k] = data.get(k, _render_test_template_vars(v, test_vars))
         elif media_operation == "image":
             media_body.update({
                 "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
@@ -6204,10 +6249,10 @@ def _build_test_dispatch_input(
         body, body_proto = _build_client_sim_body(preset_key, model, stream, data)
         proto = body_proto
     elif entry_customized:
-        # 自定义/覆盖的测试类型：扁平 messages + body，不做目标协议改写。
-        messages = entry.get("messages") or [{"role": "user", "content": "hi"}]
+        # 自定义/覆盖的测试类型：扁平 messages + body（渲染变量后），不做目标协议改写。
+        messages = _render_test_template_vars(entry.get("messages") or [{"role": "user", "content": "hi"}], test_vars)
         body = {"model": model, "messages": messages, "stream": stream}
-        for k, v in entry_body.items():
+        for k, v in _render_test_template_vars(entry_body, test_vars).items():
             if k == "stream":
                 continue
             body[k] = v
@@ -7955,6 +8000,8 @@ _METADATA_FIELDS = (
     "input_modalities", "output_modalities", "multimodal",
     "function_calling", "auto_search", "auto_thinking", "is_thinking",
     "capabilities", "icon_url",
+    # real 行的按模型渠道标签过滤（写入 model_groups 顶层列，不进 metadata JSONB）。
+    "provider_whitelist", "provider_blacklist",
 )
 
 
@@ -7966,6 +8013,20 @@ def _clean_metadata_payload(data: dict) -> dict:
         value = data[key]
         if value is None:
             continue
+        if key in ("provider_whitelist", "provider_blacklist"):
+            # 与模型组渠道过滤同规则：仅去空白 + 去重，不按存在性丢弃（运行时现取现判）。
+            if not isinstance(value, list):
+                raise HTTPException(status_code=400, detail=f"{key} 必须是数组")
+            values: list[str] = []
+            seen: set[str] = set()
+            for item in value:
+                if not isinstance(item, str) or not item.strip():
+                    raise HTTPException(status_code=400, detail=f"{key} 包含非法值")
+                tag = item.strip()
+                if tag not in seen:
+                    seen.add(tag)
+                    values.append(tag)
+            value = values
         cleaned[key] = value
     return cleaned
 
@@ -8014,6 +8075,9 @@ async def list_model_metadata(token: str = Header(None, alias="Authorization")):
 async def update_model_metadata_default(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
     cleaned = _clean_metadata_payload(data)
+    # 渠道过滤只属于具体 real 模型；默认元数据不参与选路。
+    cleaned.pop("provider_whitelist", None)
+    cleaned.pop("provider_blacklist", None)
     new_default = await _mm.update_default_async(cleaned)
     await _after_metadata_write("__default__")
     await _log_operation(token, "update_model_metadata_default", "model_metadata", "default", None, new_default)
@@ -8364,6 +8428,68 @@ async def upsert_model_metadata_entry(model_id: str, data: dict, token: str = He
     await _after_metadata_write(model_id)
     await _log_operation(token, "update_model_metadata", "model_metadata", model_id, None, merged)
     return {"ok": True, "model": merged}
+
+
+def _sanitize_real_model_routing_payload(data: dict) -> tuple[list[str], list[str], list[dict] | None, str | None]:
+    """校验真实模型选路负载。
+
+    返回 (白, 黑, schemes | None, active_scheme | None)。带 schemes 时走方案模式：
+    方案数组过与自定义模型同构的校验（id 必填唯一、is_backup 布尔），顶层两列由
+    激活方案投影得出，负载顶层对忽略；不带 schemes 时按单对模式只收两个数组。
+    """
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是对象")
+    raw_schemes = data.get("schemes")
+    if raw_schemes is None:
+        cleaned = _clean_metadata_payload({
+            "provider_whitelist": data.get("provider_whitelist", []),
+            "provider_blacklist": data.get("provider_blacklist", []),
+        })
+        whitelist = cleaned.get("provider_whitelist")
+        blacklist = cleaned.get("provider_blacklist")
+        if not isinstance(whitelist, list) or not isinstance(blacklist, list):
+            raise HTTPException(status_code=400, detail="provider_whitelist/provider_blacklist 必须是数组")
+        return whitelist, blacklist, None, None
+    if not isinstance(raw_schemes, list):
+        raise HTTPException(status_code=400, detail="schemes 必须是数组")
+    probe: dict = {"schemes": raw_schemes, "name": data.get("model_id") or "real"}
+    _validate_model_group_schemes(probe, str(probe["name"]))
+    active_scheme = str(data.get("active_scheme") or "").strip() or None
+    return [], [], raw_schemes, active_scheme
+
+
+@router.put("/model-metadata/{model_id}/routing")
+async def update_real_model_routing(model_id: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """真实模型选路窄写：只改路由相关列（渠道过滤 / schemes），不触碰元数据。
+
+    带 schemes 时为方案模式：支持多套方案与 is_backup 降级标记，顶层过滤取激活方案投影；
+    不带时为单对模式（兼容旧入口）。
+    """
+    await _require_admin(token)
+    model_id = model_id.strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model_id 必填")
+    whitelist, blacklist, schemes, active_scheme = _sanitize_real_model_routing_payload(data)
+    row = await PostgresClient.update_real_model_provider_filter(
+        model_id, whitelist, blacklist, schemes=schemes, active_scheme=active_scheme,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"真实模型 '{model_id}' 不存在")
+    await _after_metadata_write(model_id)
+    await _log_operation(token, "update_model_routing", "model_metadata", model_id, None, {
+        "provider_whitelist": list(row.get("provider_whitelist") or []),
+        "provider_blacklist": list(row.get("provider_blacklist") or []),
+        "schemes": row.get("schemes") or [],
+        "active_scheme": row.get("active_scheme") or "",
+    })
+    return {
+        "ok": True,
+        "model_id": model_id,
+        "provider_whitelist": list(row.get("provider_whitelist") or []),
+        "provider_blacklist": list(row.get("provider_blacklist") or []),
+        "schemes": row.get("schemes") or [],
+        "active_scheme": row.get("active_scheme") or "",
+    }
 
 
 @router.delete("/model-metadata/{model_id}")

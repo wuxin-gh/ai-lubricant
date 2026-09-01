@@ -32,7 +32,7 @@ from .models import User
 from .session import USER_SESSION_COOKIE, session_store
 from .node_client.errors import NodeServerUnavailable
 from .node_client.terminal import proxy_terminal, request_terminals
-from .node_client.tunnel import request_session_tunnel
+from .node_client.tunnel import TunnelResponse, request_session_tunnel
 from .task_service import task_service
 
 router = APIRouter(prefix="/api/v1/users/tasks", tags=["monkeycode-task-workspace"])
@@ -57,8 +57,33 @@ def _map_task_value_error(exc: ValueError) -> HTTPException:
     if reason == "task_not_found":
         return HTTPException(status_code=404, detail="任务不存在")
     if reason == "runtime_not_bound":
-        return HTTPException(status_code=409, detail="任务当前没有可用运行时，请重启任务后重试")
+        return HTTPException(status_code=409, detail="任务当前没有可用运行时，发送一条消息即可自动恢复")
     return HTTPException(status_code=400, detail=reason or "任务工作区不可用")
+
+
+def _file_service_unavailable(response: TunnelResponse) -> HTTPException | None:
+    """Map a dead node-side file service onto an explicit, actionable error.
+
+    节点把「session 服务连不上」回报为 503（listener 已死）或 502（其它网关错）。
+    这里不再把原始 dial 错误透传给浏览器，而是给出原因与下一步动作；按约定
+    不自动重启文件服务/运行时——恢复动作是发送下一条消息。
+    """
+    if response.status < 400:
+        return None
+    text = response.body.decode("utf-8", "replace") or ""
+    if response.status == 503 or "not reachable" in text or "is not running" in text:
+        return HTTPException(
+            status_code=503,
+            detail="任务工作区文件服务当前不可用（任务运行环境已退出或尚未就绪）。发送一条消息恢复任务后即可重新查看目录。",
+        )
+    detail = text or "节点文件服务错误"
+    try:
+        parsed = json.loads(text or "{}")
+        if isinstance(parsed, dict):
+            detail = str(parsed.get("error") or parsed.get("detail") or detail)
+    except (ValueError, TypeError):
+        pass
+    return HTTPException(status_code=response.status, detail=detail)
 
 
 async def _resolve_task_session(task_id: str, user_id: str, role: str | None) -> str:
@@ -99,10 +124,9 @@ async def list_task_files(
         (value for key, value in response.headers.items() if key.lower() == "content-type"),
         "",
     )
-    if status_code >= 400:
-        raise HTTPException(
-            status_code=status_code, detail=payload.decode("utf-8", "replace") or "文件服务错误"
-        )
+    mapped = _file_service_unavailable(response)
+    if mapped is not None:
+        raise mapped
     if "application/json" in content_type:
         try:
             entries = json.loads(payload.decode("utf-8", "replace") or "[]")
@@ -143,14 +167,14 @@ async def _task_files_json(
         )
     except NodeServerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    mapped = _file_service_unavailable(response)
+    if mapped is not None:
+        raise mapped
     payload = response.body.decode("utf-8", "replace")
     try:
         body = json.loads(payload or "{}")
     except (ValueError, TypeError):
         body = {"success": False, "error": payload or "节点文件服务返回无效 JSON"}
-    if response.status >= 400:
-        detail = body.get("error") if isinstance(body, dict) else payload
-        raise HTTPException(status_code=response.status, detail=detail or "节点文件服务错误")
     return body if isinstance(body, dict) else {"success": False, "error": "节点文件服务返回无效数据"}
 
 
@@ -193,6 +217,9 @@ async def upload_task_attachment(
         )
     except NodeServerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    mapped = _file_service_unavailable(response)
+    if mapped is not None:
+        raise mapped
     if response.status >= 400:
         raise HTTPException(
             status_code=response.status,

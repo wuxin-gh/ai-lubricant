@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 router = APIRouter(prefix="/api/v1/server", tags=["monkeycode-server"])
 
@@ -29,6 +29,21 @@ async def server_config() -> dict:
             "current_version": version,
             "latest_version": version,
             "edition": "private",
-            "region": "cn",
+            "region": (os.getenv("AI_LUBRICANT_REGION") or os.getenv("MONKEYCODE_REGION") or "cn").strip() or "cn",
         },
     }
+
+
+@router.get("/client-ip")
+async def server_client_ip(request: Request) -> dict:
+    """Echo the caller's public IP.
+
+    Replaces the vendored frontend's old call to the upstream
+    ``monkeycode-ai.online/get-my-ip`` service: opening a VM port forward needs
+    the browser's own IP for the whitelist, and the backend sees it on every
+    request anyway (X-Forwarded-For first hop, else the direct peer).
+    """
+    from .deps import client_meta
+
+    ip, _user_agent = client_meta(request)
+    return {"code": 0, "message": "", "data": {"ip": ip or ""}}

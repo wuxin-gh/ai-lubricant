@@ -24,12 +24,15 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
-from .models_task import Task
+from .models_task import Task, TaskEvent
 from .node_client import get_local_node_client
-from .task_service import TaskService
+from .task_service import TaskService, _derive_task_title
 
 _POLL_SECONDS = 15.0
 _RETRY_BACKOFF_SECONDS = 60
+# Deferred create holds this state while the node performs clone/resource sync.
+# The control-plane ack timeout is 30s; leave ample margin before takeover.
+_DISPATCHING_STALE_SECONDS = 90
 
 
 class TaskRuntimeWorker:
@@ -87,8 +90,15 @@ class TaskRuntimeWorker:
         if not client.enabled:
             return False
         now = datetime.now(UTC)
+        # Fresh dispatching rows are still owned by create_task's background
+        # coroutine. Tortoise exclude negates the conjunction, so stale
+        # dispatching rows remain candidates and recover after a process crash.
+        dispatching_stale_before = now - timedelta(seconds=_DISPATCHING_STALE_SECONDS)
         candidates = await Task.filter(
             status__in=["pending", "processing"], node_id__not_isnull=True
+        ).exclude(
+            workspace_state="dispatching",
+            updated_at__gte=dispatching_stale_before,
         ).order_by("created_at")
         if not candidates:
             return False
@@ -110,6 +120,13 @@ class TaskRuntimeWorker:
             try:
                 await service._dispatch_persisted_task_runtime(task)
                 worked = True
+                # Deferred-create compensation: the first turn was persisted
+                # (delivery_status='pending') before dispatch; a crash between
+                # persist and deliver leaves it orphaned. Deliver it now if the
+                # claim state machine still shows it unclaimed — concurrent
+                # claimants (create background task, user resend) collapse into
+                # one delivery.
+                await self._deliver_pending_first_turn(service, task)
             except ValueError as exc:
                 reason = str(exc)
                 if reason == "node_server_unavailable":
@@ -128,6 +145,40 @@ class TaskRuntimeWorker:
             except Exception:
                 logger.exception("[task-runtime] recover task {} failed", task.id)
         return worked
+
+    async def _deliver_pending_first_turn(self, service: TaskService, task: Task) -> None:
+        """Deliver the deferred-create first turn after a (re)dispatch succeeded.
+
+        Only the deferred-create path leaves a durable ``pending`` user_input
+        row (normal sends claim → dispatching inside the send lock). The row's
+        ``client_message_id`` participates in the same claim state machine as
+        manual sends, so this is a no-op when the create background task or the
+        user already delivered it.
+        """
+        content = (task.content or "").strip()
+        if not content:
+            return
+        try:
+            row = await TaskEvent.filter(
+                task_id=task.id,
+                event_type="user_input",
+                delivery_status="pending",
+                client_message_id__not_isnull=True,
+            ).order_by("seq").first()
+            if row is None or not (row.client_message_id or "").strip():
+                return
+            node_session_id = (task.node_session_id or "").strip()
+            if not node_session_id:
+                return
+            claim, attempt = await service._claim_message_for_dispatch(task, row)
+            if claim != "pending":
+                return
+            await service._deliver_turn(
+                task, node_session_id, content, str(row.client_message_id), attempt,
+                _derive_task_title(content),
+            )
+        except Exception:  # noqa: BLE001 — reconciliation is diagnostics
+            logger.exception("[task-runtime] compensate first turn for {} failed", task.id)
 
     async def _schedule_retry(self, task: Task) -> None:
         """Add the backoff stamp to an already-marked retryable failure.

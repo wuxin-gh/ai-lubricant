@@ -290,10 +290,6 @@ class ToolsSchemaResponse(BaseModel):
     tools: list[dict[str, Any]]
 
 
-class SkillsResponse(BaseModel):
-    skills: list[dict[str, Any]]
-
-
 class SopCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     description: str = ""
@@ -437,10 +433,10 @@ async def delete_sop(sop_id: str, caller: str | None = Depends(get_agent_caller)
     return {"status": "ok"}
 
 
-@router.get("/skills", response_model=SkillsResponse)
-async def get_skills(category: str | None = None, limit: int = 100) -> SkillsResponse:
-    """Deprecated legacy endpoint; platform Skills use /api/v1/skills."""
-    return SkillsResponse(skills=[])
+@router.get("/skills")
+async def get_skills(category: str | None = None, limit: int = 100) -> dict:
+    """Deprecated legacy endpoint; the platform Skill catalog was removed."""
+    return {"skills": []}
 
 
 @router.get("/memory", response_model=MemoryResponse)
@@ -771,7 +767,11 @@ async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller
             "insights": 0,
             "facts": 0,
             "sops": 0,
-            "skills": 0,
+            # L3 learned-skill text count (agent.memory legacy table), matching
+            # the "L3 技能" label in the agent manager UI.
+            "skills": await conn.fetchval(
+                "SELECT COUNT(*) FROM agent_skills WHERE agent_id=$1", agent_id
+            ) or 0,
             "scheduled_tasks": await conn.fetchval(
                 "SELECT COUNT(*) FROM agent_scheduled_tasks WHERE agent_id=$1", agent_id
             ) or 0,
@@ -782,45 +782,13 @@ async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller
         result["stats"]["sops"] = len((await list_for_agent(agent_id)).get("selected_ids", []))
     except Exception as exc:  # noqa: BLE001
         logger.warning("[agent] SOP stats unavailable agent=%s: %s", agent_id, exc)
-    try:
-        from monkeycode_compat.models_skill import AgentSkillBinding
-
-        result["stats"]["skills"] = await AgentSkillBinding.filter(agent_id=agent_id, enabled=True).count()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[agent] platform Skill stats unavailable agent=%s: %s", agent_id, exc)
     return result
 
 
 @router.get("/agents/{agent_id}/skills")
 async def get_agent_skills(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """List managed Skills visible to and installed for one GenericAgent."""
-    from db import PostgresClient
-    from agent.skill_runtime import list_agent_skill_bindings
-    from monkeycode_compat.skill_service import skill_service
-
-    row = await PostgresClient.get_agent(agent_id)
-    if not row:
-        raise HTTPException(404, f"Agent {agent_id} not found")
-    owner = row.get("user_id")
-    if caller is not None and owner is not None and str(owner) != str(caller):
-        raise HTTPException(404, f"Agent {agent_id} not found")
-    # Platform administrators see all resources; a user-owned Agent sees that
-    # owner's scoped catalog. Team resources remain part of the existing resource
-    # API and are not guessed here without a team context.
-    catalog_user = str(owner or caller or "")
-    role = "admin" if caller is None else None
-    available = await skill_service.list_skills(catalog_user, role=role)
-    installed = await list_agent_skill_bindings(agent_id)
-    installed_by_id = {item["id"]: item for item in installed}
-    return {
-        "available": available,
-        "installed": installed,
-        "installed_ids": list(installed_by_id),
-    }
-
-
-class ReplaceAgentSkillsRequest(BaseModel):
-    skill_ids: list[str] = Field(default_factory=list)
+    """Deprecated: the platform Skill catalog was removed; agents use SOPs."""
+    return {"skills": []}
 
 
 @router.get("/agents/{agent_id}/sops")
@@ -842,35 +810,6 @@ async def get_agent_sops(agent_id: int, caller: str | None = Depends(get_agent_c
     if caller is not None and owner is not None and str(owner) != str(caller):
         raise HTTPException(404, f"Agent {agent_id} not found")
     return await list_for_agent(agent_id)
-
-
-@router.put("/agents/{agent_id}/skills")
-async def replace_agent_skills(
-    agent_id: int,
-    request: ReplaceAgentSkillsRequest,
-    caller: str | None = Depends(get_agent_caller),
-) -> dict:
-    """Replace explicit Skill bindings, then synchronize the GenericAgent cache."""
-    from db import PostgresClient
-    from agent.skill_runtime import materialize_effective_skills, set_agent_skills
-
-    row = await PostgresClient.get_agent(agent_id)
-    if not row:
-        raise HTTPException(404, f"Agent {agent_id} not found")
-    owner = row.get("user_id")
-    # Platform Agents are administrator-owned configuration; normal users may run
-    # them but cannot alter their installed resources.
-    if caller is not None and (owner is None or str(owner) != str(caller)):
-        raise HTTPException(403, "无权修改该 Agent 的 Skill")
-    try:
-        await set_agent_skills(agent_id, request.skill_ids)
-        effective = await materialize_effective_skills(agent_id)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {
-        "installed": await list_agent_skill_bindings(agent_id),
-        "materialized": [skill.id for skill in effective],
-    }
 
 
 @router.get("/agents/by-mcp-user/{principal_id}")
@@ -952,22 +891,22 @@ async def get_agent_mcp_diagnostics(agent_id: int, caller: str | None = Depends(
             auth = await mcp_plugin_store.get_service_auth(int(svc_id)) if svc_id is not None else None
         except Exception:
             auth = None
-        # 该 principal 在本服务下能操控的资源（按 param 绑定的 builtin_tool_details）。
+        # 该 principal 在本服务下能操控的资源（按 param 绑定的 builtin_tool_resources）。
         resources: list[dict] = []
         pkey = builtin_param_key.get(name or "")
         if pkey:
             bound_value = param_by_key.get(pkey)
             if bound_value and bound_value.isdigit():
                 try:
-                    detail = await builtin_tool_store.get_detail(int(bound_value))
+                    resource = await builtin_tool_store.get_resource(int(bound_value))
                 except Exception:
-                    detail = None
-                if detail:
+                    resource = None
+                if resource:
                     resources.append({
-                        "id": int(detail["id"]),
-                        "kind": detail.get("detail_type"),
-                        "name": detail.get("name") or detail.get("display_name") or str(detail["id"]),
-                        "enabled": bool(detail.get("enabled", True)),
+                        "id": int(resource["id"]),
+                        "kind": resource.get("resource_type"),
+                        "name": resource.get("name") or resource.get("display_name") or str(resource["id"]),
+                        "enabled": bool(resource.get("enabled", True)),
                     })
         services.append({
             "id": svc_id, "name": name,
@@ -1093,12 +1032,11 @@ async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
     if result.endswith("0"):
         raise HTTPException(404, f"Agent {agent_id} not found")
     try:
-        from monkeycode_compat.models_skill import AgentSkillBinding, AgentSopBinding
+        from monkeycode_compat.models_skill import AgentSopBinding
 
-        await AgentSkillBinding.filter(agent_id=agent_id).delete()
         await AgentSopBinding.filter(agent_id=agent_id).delete()
     except Exception as exc:  # noqa: BLE001 - main Agent deletion remains authoritative
-        logger.warning("[agent] delete resource bindings failed agent=%s: %s", agent_id, exc)
+        logger.warning("[agent] delete SOP bindings failed agent=%s: %s", agent_id, exc)
     return {"ok": True, "msg": f"Agent {agent_id} deleted"}
 
 
@@ -2559,18 +2497,59 @@ async def _resolve_group_system_key(api_key_id: int, caller: str) -> dict | None
     return None
 
 
+async def _resolve_caller_derived_key(api_key_id: int, caller: str) -> dict | None:
+    """通过根 Key 的授权解析 task/editor/copy 派生 Key。
+
+    分组系统 Key 的 ``user_id`` 为 NULL；由它派生的子 Key 也没有个人 owner，且
+    分组授权查询只返回根 Key，因此普通的 owner / group 两条路径都无法命中子 Key。
+    这里沿 ``parent_id`` 上溯到根，再用完全相同的个人归属/分组授权规则校验根；
+    通过后返回子 Key 本身，使子 Key 自己的模型范围与 disabled 状态继续生效。
+    """
+    from db import PostgresClient
+
+    child = await PostgresClient.get_api_key_by_id(api_key_id)
+    if not child or not child.get("parent_id"):
+        return None
+
+    root = child
+    # 写入侧会把派生链拍平到根；循环上限仅防御历史脏数据或意外环。
+    seen = {int(child["id"])}
+    for _ in range(8):
+        parent_id = root.get("parent_id")
+        if not parent_id:
+            break
+        parent_id = int(parent_id)
+        if parent_id in seen:
+            return None
+        seen.add(parent_id)
+        parent = await PostgresClient.get_api_key_by_id(parent_id)
+        if not parent:
+            return None
+        root = parent
+    else:
+        return None
+
+    root_id = int(root["id"])
+    if str(root.get("user_id") or "") == str(caller):
+        return child
+    if await _resolve_group_system_key(root_id, caller):
+        return child
+    return None
+
+
 async def _resolve_caller_api_key(api_key_id: int, caller: str | None) -> dict:
     """按调用者解析 api_key_id → 含明文 key 的行；无权/不存在 → 403。
 
-    用户模式：先在自己名下的 key 里找；找不到再看该用户所在分组绑定的系统
-    key（平台代配，user_id 为 NULL，不属于任何人但授权给分组成员使用）。
-    管理员模式：全量 key 里找。
+    用户模式：依次检查个人 Key、分组系统根 Key，以及根 Key 对调用者已授权的
+    task/editor/copy 派生 Key。管理员模式按 id 直接取。
     """
     from db import PostgresClient
     if caller is not None:
         row = await PostgresClient.get_api_key_by_id_for_user(api_key_id, caller)
         if not row:
             row = await _resolve_group_system_key(api_key_id, caller)
+        if not row:
+            row = await _resolve_caller_derived_key(api_key_id, caller)
     else:
         # 管理员模式：按 id 直接取，不必全量 list_api_keys 再线性找。
         row = await PostgresClient.get_api_key_by_id(api_key_id)

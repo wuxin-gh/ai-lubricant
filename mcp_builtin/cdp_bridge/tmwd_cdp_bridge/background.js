@@ -33,6 +33,12 @@ let socketEpoch = 0;
 let reprovisionRequired = false;
 const CONNECTION_TIMEOUT_MS = 10000;
 const AUTH_RESPONSE_TIMEOUT_MS = 10000;
+// pong 判死窗口（毫秒）：keepalive 每 ~24s 发一次 ping，服务端活着就会立刻回
+// pong（或任何帧）。半开连接上 ws.send 永远本地成功、onclose 永不触发，唯一可靠
+// 的死活信号就是「发了 ping 却迟迟收不到任何回帧」。60s 与服务端空闲读超时
+// （_EXT_IDLE_TIMEOUT）同量级，正常心跳下每 ~24s 至少有一帧，不会误杀。
+const PONG_TIMEOUT_MS = 60000;
+let lastFrameAt = 0;
 
 function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object || {}, key);
@@ -310,6 +316,42 @@ function forwardChatFrameToTab(data) {
       (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
     _chatReqs.delete(String(data.reqId));
   }
+}
+
+// 断连时把挂起的网页对话请求统一失败掉：回帧永远不会来，不主动失败的话面板的
+// sendChat promise 永不 resolve → 永远转圈、state.sending 卡死、会话切换被
+// sending 守卫挡住。content.js 收到 chat_error 会 finalize 成可重试的错误行。
+function failPendingChatRequests(message) {
+  if (_chatReqs.size === 0) return;
+  for (const [reqId, tabId] of _chatReqs) {
+    if (tabId == null) continue;
+    chrome.tabs.sendMessage(Number(tabId), {
+      cmd: 'chat_frame',
+      data: { type: 'chat_error', reqId, message },
+    }).catch(() => { /* 标签页可能已关，忽略 */ });
+  }
+  _chatReqs.clear();
+}
+
+// 断连收尾：onclose 与 pong 判死（keepalive 强杀半开连接）共用。置 ws=null 后
+// 晚到的 onclose 会被 isCurrent() 幂等挡掉；返回被关闭的 socket 供调用方 close。
+function markDisconnected() {
+  const socket = ws;
+  ws = null;
+  authenticated = false;
+  connecting = false;
+  lastFrameAt = 0;
+  chrome.alarms.clear('tmwd-ws-keepalive');
+  failPendingChatRequests('桥接连接已断开，请稍后重试');
+  void loadBridgeConfig().then(() => {
+    void broadcastBridgeStatus(); // 断开了：推给所有 tab，徽标变灰/认证中
+    if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) return;
+    // 撞过 already_connected 时走长退避（旧槽位还没释放，5s 撞一次纯浪费）；
+    // 正常断开仍用 5s probe（服务端存活即重连，无需等）。
+    if (alreadyConnectedBackoff > 0) scheduleProbe(ALREADY_CONNECTED_BACKOFF_MS[alreadyConnectedBackoff] / 60000);
+    else scheduleProbe();
+  });
+  return socket;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -725,6 +767,16 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN && authenticated) {
+      if (lastFrameAt && Date.now() - lastFrameAt > PONG_TIMEOUT_MS) {
+        // 半开死连接：ping 每次都本地发送成功，但 60s 没收到任何回帧（正常心跳
+        // 下服务端每个 ping 都立刻回 pong）。主动按断连收尾——广播状态、失败
+        // 挂起的对话请求、排 probe 自动重连；close 只关本地句柄，onclose 若晚到
+        // 会被 isCurrent() 幂等挡掉。
+        console.error('[TMWD-WS] No frame within', PONG_TIMEOUT_MS, 'ms; treating socket as dead');
+        const dead = markDisconnected();
+        try { dead.close(); } catch (_) {}
+        return;
+      }
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
       scheduleKeepalive();
     } else {
@@ -850,6 +902,7 @@ async function connectWS() {
   authenticated = false;
   authError = null;
   const epoch = ++socketEpoch;
+  lastFrameAt = Date.now(); // 连接期宽限：判死计时从建连起算，避免沿用旧值秒判
   console.log('[TMWD-WS] Connecting to', bridgeWsUrl);
   let socket;
   try {
@@ -902,6 +955,8 @@ async function connectWS() {
   };
   socket.onmessage = async (event) => {
     if (!isCurrent()) return;
+    // 任何回帧（auth_ok/pong/chat_*/result）都是「连接活着」的证据。
+    lastFrameAt = Date.now();
     try {
       const data = JSON.parse(event.data);
       if (data && data.type === 'auth_ok' && data.protocol === 2) {
@@ -964,18 +1019,7 @@ async function connectWS() {
     clearAuthTimer();
     if (!isCurrent()) return;
     console.log('[TMWD-WS] Disconnected');
-    connecting = false;
-    const wasConnected = authenticated;
-    authenticated = false;
-    ws = null;
-    chrome.alarms.clear('tmwd-ws-keepalive');
-    await loadBridgeConfig();
-    void broadcastBridgeStatus(); // 断开了：推给所有 tab，徽标变灰/认证中
-    if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) return;
-    // 撞过 already_connected 时走长退避（旧槽位还没释放，5s 撞一次纯浪费）；
-    // 正常断开仍用 5s probe（服务端存活即重连，无需等）。
-    if (alreadyConnectedBackoff > 0) scheduleProbe(ALREADY_CONNECTED_BACKOFF_MS[alreadyConnectedBackoff] / 60000);
-    else scheduleProbe();
+    markDisconnected();
   };
   socket.onerror = (e) => {
     if (isCurrent()) console.error('[TMWD-WS] Error:', e);

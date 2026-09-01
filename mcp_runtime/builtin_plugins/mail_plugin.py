@@ -173,10 +173,12 @@ async def _resolve_account_scope(token: str) -> tuple[str | None, set[int] | Non
         return None, None
     if not resolved:
         return None, None
-    if resolved.get("kind") == "instance":
+    if resolved.get("kind") == "resource":
         target = resolved.get("target") or {}
-        inst_id = target.get("id")
-        return (str(inst_id) if inst_id is not None else None), None
+        # 资源模型：外部 token 绑单个 mail_account 资源，scope 即该账户 id。
+        if target.get("resource_type") == "mail_account":
+            return None, {int(target.get("id") or -1)}
+        return None, None
     if resolved.get("kind") in ("principal", "identity"):
         principal_id: int | None = None
         if resolved.get("kind") == "principal":
@@ -197,10 +199,10 @@ async def _resolve_account_scope(token: str) -> tuple[str | None, set[int] | Non
 
 
 async def _resolve_instance_key(token: str) -> str | None:
-    """外部 MCP token（绑定单个邮箱实例）→ instance_key，用于隔离账户范围。
+    """外部 MCP token（绑定单个邮箱账户资源）→ 账户隔离键，用于隔离账户范围。
 
-    仅当 token 解析为内置工具实例（kind='instance'）时返回该实例 id 字符串；
-    其它情形（管理 action 无 token、身份 token 等）返回 None，表示不做实例过滤。
+    资源模型下外部 token 绑 mail_account 资源；返回该资源 id 字符串作隔离键
+    （upstream_accounts 的 instance_key 已是资源 id）。其它情形返回 None，不限制。
     """
     if not token:
         return None
@@ -209,11 +211,13 @@ async def _resolve_instance_key(token: str) -> str | None:
         resolved = await builtin_tool_store.resolve_token(token)
     except Exception:
         return None
-    if not resolved or resolved.get("kind") != "instance":
+    if not resolved or resolved.get("kind") != "resource":
         return None
     target = resolved.get("target") or {}
-    inst_id = target.get("id")
-    return str(inst_id) if inst_id is not None else None
+    if target.get("resource_type") != "mail_account":
+        return None
+    rid = target.get("id")
+    return str(rid) if rid is not None else None
 
 
 async def _query_messages(

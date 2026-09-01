@@ -112,3 +112,52 @@ def test_payload_writer_masks_protocol_auth_headers_but_keeps_body_token_counts(
     # body 里含 "token" 的字段是用量数字，不能被当成凭据遮掉。
     assert sanitized["router_request_body"]["max_tokens"] == 64000
     assert sanitized["router_request_body"]["prompt_tokens"] == 1234
+
+
+def test_payload_writer_caps_oversized_payload():
+    """单条 payload 序列化超过 max_payload_bytes 时截到限额内。"""
+    import clickhouse_config
+    from request_payload_writer import RequestPayloadWriter
+
+    writer = RequestPayloadWriter()
+
+    class _Settings:
+        max_payload_bytes = 200
+
+    original = clickhouse_config.get_settings
+    clickhouse_config.get_settings = lambda: _Settings()
+    try:
+        payload = {
+            "request_body": {"messages": ["x" * 5000]},
+            "response_body": {"text": "ok"},
+        }
+        capped = writer._cap_payload_size(payload)
+    finally:
+        clickhouse_config.get_settings = original
+
+    import json
+
+    serialized = json.dumps(capped, ensure_ascii=False, separators=(",", ":"))
+    assert len(serialized.encode("utf-8")) <= 200
+    # 被截断的是最大的字段，小字段原样保留。
+    assert capped["response_body"] == {"text": "ok"}
+    assert "truncated" in capped["request_body"]
+
+
+def test_payload_writer_keeps_small_payload():
+    """小于限额的 payload 原样通过，类型不变。"""
+    import clickhouse_config
+    from request_payload_writer import RequestPayloadWriter
+
+    writer = RequestPayloadWriter()
+
+    class _Settings:
+        max_payload_bytes = 262144
+
+    original = clickhouse_config.get_settings
+    clickhouse_config.get_settings = lambda: _Settings()
+    try:
+        payload = {"request_body": {"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}}
+        assert writer._cap_payload_size(payload) == payload
+    finally:
+        clickhouse_config.get_settings = original

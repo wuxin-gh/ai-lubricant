@@ -10,7 +10,6 @@ import copy
 import datetime as dt
 import json
 from typing import Any, Callable
-from urllib.parse import quote
 
 import aiohttp
 from loguru import logger
@@ -223,8 +222,39 @@ def _resolve_header_names(items: list[dict[str, Any]], templates: list[dict[str,
     return result
 
 
+async def _remote_items() -> tuple[list[dict[str, Any]], str, bool]:
+    """远端渠道模板条目：store 是编辑真相源，未填充时回落 raw 快照。
+
+    store 已填充（本部署代管市场编辑）时直接投影 PG 里 published 的 channels
+    manifest——管理端保存即对「添加渠道」弹窗生效，不必等 GitHub 发布与 raw/CDN
+    传播。只读部署 / bootstrap 完成前 store 为空，继续用 ``_snapshot``（定时
+    sync_loop 拉 raw 的最后一次成功结果）。
+    """
+    try:
+        import marketplace_store as store
+
+        if await store.is_populated():
+            manifests = await store.list_manifests("channels", include_hidden=False)
+            items: list[dict[str, Any]] = []
+            for manifest in manifests:
+                if not isinstance(manifest, dict):
+                    continue
+                try:
+                    items.append(_manifest_entry(manifest))
+                except Exception as exc:  # noqa: BLE001 - 单条坏模板不该整表不可用
+                    logger.warning("[channel-catalog] skip bad stored manifest {}: {}", manifest.get("id"), exc)
+            return items, dt.datetime.now(dt.timezone.utc).isoformat(), False
+    except Exception as exc:  # noqa: BLE001 - store 不可用时退回快照，不影响加渠道
+        logger.warning("[channel-catalog] read store failed; falling back to snapshot: {}", exc)
+    return (
+        copy.deepcopy(_snapshot.get("remote_items") or []),
+        str(_snapshot.get("updated_at") or ""),
+        bool(_snapshot.get("stale", True)),
+    )
+
+
 async def get_catalog() -> dict[str, Any]:
-    remote = copy.deepcopy(_snapshot.get("remote_items") or [])
+    remote, remote_updated_at, remote_stale = await _remote_items()
     merged: dict[str, dict[str, Any]] = {
         "custom": _generic_entry(),
         "code": _code_entry(),
@@ -246,8 +276,8 @@ async def get_catalog() -> dict[str, Any]:
     items = _resolve_header_names(list(merged.values()), templates)
     return {
         "items": items,
-        "updated_at": _snapshot.get("updated_at") or "",
-        "stale": bool(_snapshot.get("stale", True)),
+        "updated_at": remote_updated_at,
+        "stale": remote_stale,
     }
 
 
@@ -264,11 +294,12 @@ async def load_snapshot() -> None:
 
 
 def _raw_url(path: str) -> str:
-    settings = mp_config.settings
-    return (
-        f"https://raw.githubusercontent.com/{quote(settings.github_owner, safe='')}/"
-        f"{quote(settings.github_repo, safe='')}/{quote(settings.github_branch or 'main', safe='')}/{path}"
-    )
+    """消费侧 raw 直链：渠道目录是服务端消费（加渠道弹窗读本地缓存），按
+    consumer_settings 的平台渲染——配了 Gitee 镜像即从 Gitee 拉取，未配时坐标
+    回落生产仓库、行为与从前一致。"""
+    from . import urls
+
+    return urls.consumer_raw_url(path)
 
 
 async def _fetch_json(path: str) -> Any:
@@ -323,9 +354,65 @@ def _manifest_entry(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def apply_authoritative_manifests(
+    manifests: list[dict[str, Any]], *, publish: bool = True
+) -> dict[str, Any]:
+    """Apply manifests just written through GitHub Contents API to the local cache.
+
+    The import path already holds authoritative payloads, so it must not wait for
+    raw/CDN propagation. Only supplied IDs are replaced; other cached entries are
+    retained until the normal periodic refresh observes external repository changes.
+    """
+    global _snapshot
+    if not isinstance(manifests, list) or not manifests:
+        raise ValueError("没有可应用的渠道模板")
+
+    entries: dict[str, dict[str, Any]] = {}
+    for manifest in manifests:
+        if not isinstance(manifest, dict):
+            raise ValueError("渠道模板 manifest 必须是对象")
+        errors = validate_manifest("channels", manifest)
+        if errors:
+            item_id = str(manifest.get("id") or "(missing id)")
+            raise ValueError(f"{item_id}: {'; '.join(errors)}")
+        entry = _manifest_entry(manifest)
+        item_id = str(entry.get("id") or "")
+        if not item_id:
+            raise ValueError("渠道模板 id 不能为空")
+        entries[item_id] = entry
+
+    async with _lock:
+        merged = [
+            copy.deepcopy(item)
+            for item in (_snapshot.get("remote_items") or [])
+            if isinstance(item, dict) and str(item.get("id") or "") not in entries
+        ]
+        merged.extend(copy.deepcopy(entry) for entry in entries.values())
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        next_snapshot = {"remote_items": merged, "updated_at": now, "stale": False}
+        await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
+        _snapshot = copy.deepcopy(next_snapshot)
+
+    if publish:
+        import runtime_sync
+        await runtime_sync.publish(runtime_sync.EVENT_CHANNEL_CATALOG, "__all__")
+    logger.info("[channel-catalog] applied {} authoritative channels", len(entries))
+    return {"ok": True, **await get_catalog()}
+
+
 async def refresh(*, publish: bool = True) -> dict[str, Any]:
     global _snapshot
-    settings = mp_config.settings
+    # writable 部署 store 是真相源：禁止 raw 全量刷新覆盖本地最新编辑（publish/CDN 尚未
+    # 传播时会把旧数据拉回来）。只读部署 / bootstrap 前 store 为空才走旧同步。
+    try:
+        import marketplace_store as store
+
+        if await store.is_populated():
+            return {"ok": True, "skipped": "store source", **await get_catalog()}
+    except Exception:  # noqa: BLE001 - store 不可用时按旧 raw 路径降级
+        pass
+    # 渠道目录是消费侧行为：启停与坐标都看 consumer_settings（默认回落生产配置）。
+    settings = mp_config.consumer_settings
     if not settings.enabled or "channels" not in settings.modules:
         return {"ok": False, "error": "渠道目录源未启用", **await get_catalog()}
     async with _lock:

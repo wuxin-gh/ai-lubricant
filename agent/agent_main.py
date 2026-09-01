@@ -83,10 +83,15 @@ class GenericAgent:
         tools: ToolRegistry | None = None,
         run_as_caller: str | None = None,
         scene=None,
+        model_override: str = "",
     ) -> None:
         self.agent_id = agent_id
         self._llm = llm
         self._tools = tools
+        # 单次运行级模型覆盖（空=用 Agent 自己绑定的模型）。复用 Agent 绑定的网关
+        # key 只换模型——与定时任务「同 key 换模型」同一口径；供批量识别这类
+        # 「指定 agent + 指定模型」的调用方使用。
+        self._model_override = model_override or ""
         # Resolved SceneSpec (agent/scene_context.py) or None. Drives which MCP
         # services get their full SOP inlined into the first system prompt
         # instead of an (SOP: ...) pointer the model must read first.
@@ -206,7 +211,9 @@ class GenericAgent:
             return self._llm
         await self._ensure_config()
         self._llm = await self._resolve_gateway_bridge(
-            self.config.main_api_key_id, self.config.main_model, role="main_agent"
+            self.config.main_api_key_id,
+            self._model_override or self.config.main_model,
+            role="main_agent",
         )
         return self._llm
 

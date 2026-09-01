@@ -5,7 +5,7 @@
 ## 推荐给新对话的提示词
 
 ```text
-你正在协助维护 D:\code\model-api 项目。请先阅读 docs/README.md、docs/architecture.md、docs/issues.md，以及和当前任务相关的 docs/modules 或 docs/providers 文档。
+你正在协助维护 Ai Lubricant（d:\code\ai-lubricant）项目。请先阅读 docs/README.md、docs/architecture.md、docs/issues.md，以及和当前任务相关的 docs/modules 或 docs/providers 文档。
 
 重要约定：
 1. 文档入口是 docs/README.md。

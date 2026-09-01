@@ -1594,7 +1594,7 @@ async def get_principal_param(principal_id: int, key: str) -> str | None:
         )
 
 
-# param_key → detail_type：校验 param_value 指向的 builtin_tool_details 资源真实存在。
+# param_key → resource_type：校验 param_value 指向的 builtin_tool_resources 资源真实存在。
 _PARAM_DETAIL_TYPE = {"cdp_client_id": "cdp_client", "mail_account_id": "mail_account"}
 
 
@@ -1642,19 +1642,17 @@ async def set_principal_params(
                 if detail_type is not None:
                     if owner_user_id is None:
                         row = await conn.fetchrow(
-                            "SELECT 1 FROM builtin_tool_details d "
-                            "JOIN builtin_tool_instances i ON i.id=d.instance_id "
-                            "WHERE d.id=$1 AND d.detail_type=$2 "
-                            "AND COALESCE((d.data->>'enabled')::boolean, TRUE)=TRUE",
+                            "SELECT 1 FROM builtin_tool_resources "
+                            "WHERE id=$1 AND resource_type=$2 "
+                            "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE",
                             int(value), detail_type,
                         )
                     else:
                         row = await conn.fetchrow(
-                            "SELECT 1 FROM builtin_tool_details d "
-                            "JOIN builtin_tool_instances i ON i.id=d.instance_id "
-                            "WHERE d.id=$1 AND d.detail_type=$2 "
-                            "AND COALESCE((d.data->>'enabled')::boolean, TRUE)=TRUE "
-                            "AND i.owner_user_id=$3",
+                            "SELECT 1 FROM builtin_tool_resources "
+                            "WHERE id=$1 AND resource_type=$2 "
+                            "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE "
+                            "AND owner_user_id=$3",
                             int(value), detail_type, str(owner_user_id),
                         )
                     if not row:
@@ -1669,10 +1667,10 @@ async def set_principal_params(
     return await list_principal_params(principal_id)
 
 
-async def list_owned_instance_principal_params(owner_user_id: str) -> dict[int, list[dict]]:
-    """资源页只读概览：当前 owner 的工具实例分别配给了哪些 principals（按 param）。
+async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, list[dict]]:
+    """资源页只读概览：当前 owner 的工具资源分别配给了哪些 principals（按 param）。
 
-    返回 {instance_id: [{principal_id, name, param_key, param_value}]}。
+    返回 {resource_id: [{principal_id, name, param_key, param_value}]}。
     """
     from db import PostgresClient
 
@@ -1682,26 +1680,24 @@ async def list_owned_instance_principal_params(owner_user_id: str) -> dict[int, 
         rows = await conn.fetch(
             """
             SELECT p.param_key, p.param_value, u.id AS principal_id, u.name,
-                   d.instance_id
+                   r.id AS resource_id
             FROM mcp_user_params p
             JOIN mcp_users u ON u.id=p.principal_id
-            JOIN builtin_tool_details d ON d.id=p.param_value::bigint
-            JOIN builtin_tool_instances i ON i.id=d.instance_id
+            JOIN builtin_tool_resources r ON r.id=p.param_value::bigint
             WHERE p.param_key IN ('cdp_client_id', 'mail_account_id')
               AND u.enabled=TRUE AND u.owner_user_id=$1
-              AND i.owner_user_id=$1
+              AND r.owner_user_id=$1
             ORDER BY u.name, u.id
             """,
             str(owner_user_id),
         )
     result: dict[int, list[dict]] = {}
     for row in rows:
-        result.setdefault(int(row["instance_id"]), []).append({
+        result.setdefault(int(row["resource_id"]), []).append({
             "principal_id": int(row["principal_id"]), "name": row["name"],
             "param_key": row["param_key"], "param_value": row["param_value"],
         })
     return result
-
 
 
 async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
@@ -1965,11 +1961,11 @@ async def list_agent_ids_authorized_for_cdp_client(client_id: str) -> set[int]:
 
 
 async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
-    """按 client_id 取其可操作 agent_ids。client_id = cdp_client 明细行 id。
+    """按 client_id 取其可操作 agent_ids。client_id = cdp_client 资源行 id。
 
-    用户侧 CDP 客户端现在存在 ``builtin_tool_details``（detail_type='cdp_client'，
-    client_id = 明细行 id，见 ``builtin_tool_store.cdp_client_present``）。旧
-    ``mcp_runtime_configs`` 的 cdp_client 已随迁移废弃，故这里直接读新表——否则
+    用户侧 CDP 客户端存在 ``builtin_tool_resources``（resource_type='cdp_client'，
+    client_id = 资源行 id，见 ``builtin_tool_store.cdp_client_present``）。旧
+    ``mcp_runtime_configs`` 的 cdp_client 已随迁移废弃，故这里直接读资源表——否则
     用户页存的 agent_ids 网页对话网关读不到（表错位）。
 
     返回 None 表示该 client 不存在或已停用；返回列表（可能为空）表示存在。
@@ -1981,14 +1977,14 @@ async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
     if not cid or not PostgresClient.pool:
         return None
     try:
-        detail_id = int(cid)
+        resource_id = int(cid)
     except (TypeError, ValueError):
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT data FROM builtin_tool_details "
-            "WHERE detail_type='cdp_client' AND id=$1 LIMIT 1",
-            detail_id,
+            "SELECT data FROM builtin_tool_resources "
+            "WHERE resource_type='cdp_client' AND id=$1 LIMIT 1",
+            resource_id,
         )
     if not row:
         return None
@@ -1999,12 +1995,11 @@ async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
 
 
 async def get_cdp_client_owner_user_id(client_id: str) -> str | None:
-    """CDP 客户端所属的 C 端用户 uid（builtin_tool_instances.owner_user_id）。
+    """CDP 客户端资源所属的 C 端用户 uid（builtin_tool_resources.owner_user_id）。
 
-    CDP 客户端明细挂在用户拥有的 ``builtin_tool_instances`` 下（tool_kind='cdp'，
-    owner_user_id 是实例归属人）。网页对话没有 C 端 session cookie，只有
-    X-Cdp-Client-Id，所以「谁在用」这条身份要从客户端反查到实例 owner——AI 在网页
-    对话里建的定时任务等副作用产物要归到这个人名下，否则用户态列表看不到。
+    网页对话没有 C 端 session cookie，只有 X-Cdp-Client-Id，所以「谁在用」这条身份
+    要从客户端资源反查 owner——AI 在网页对话里建的定时任务等副作用产物要归到这个
+    人名下，否则用户态列表看不到。
     """
     from db import PostgresClient
 
@@ -2012,15 +2007,14 @@ async def get_cdp_client_owner_user_id(client_id: str) -> str | None:
     if not cid or not PostgresClient.pool:
         return None
     try:
-        detail_id = int(cid)
+        resource_id = int(cid)
     except (TypeError, ValueError):
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT i.owner_user_id FROM builtin_tool_details d "
-            "JOIN builtin_tool_instances i ON i.id = d.instance_id "
-            "WHERE d.detail_type='cdp_client' AND d.id=$1 LIMIT 1",
-            detail_id,
+            "SELECT owner_user_id FROM builtin_tool_resources "
+            "WHERE resource_type='cdp_client' AND id=$1 LIMIT 1",
+            resource_id,
         )
     owner = row["owner_user_id"] if row else None
     return str(owner) if owner else None
@@ -2029,7 +2023,7 @@ async def get_cdp_client_owner_user_id(client_id: str) -> str | None:
 async def list_agents_for_cdp_client(client_id: str) -> list[dict]:
     """网页对话面板可选 agent：**客户端勾选的 agent_ids ∩ 拥有该 CDP 客户端资源授权**。
 
-    勾选集来自 builtin_tool_details 里的 agent_ids（管理员/用户在客户端设置里选）；
+    勾选集来自 builtin_tool_resources 里的 agent_ids（管理员/用户在客户端设置里选）；
     授权集来自绑定 principal 的 cdp_client_id param（真正能驱动这个浏览器）。取交集
     避免列出「勾了但 browser_* 工具调不动」的 agent。任一为空 ⇒ 空列表。
     """
@@ -2045,12 +2039,12 @@ async def list_agents_for_cdp_client(client_id: str) -> list[dict]:
     return await list_agents_by_ids(eligible)
 
 
-async def recompute_service_users_from_instances(service_id: int) -> list[int]:
-    """按服务下所有配置实例的 user_ids 并集，回写服务级 mcp_service_users。
+async def recompute_service_users_from_resources(service_id: int) -> list[int]:
+    """按服务下所有配置资源的 user_ids 并集，回写服务级 mcp_service_users。
 
-    方向翻转后，cdp_client / mail_account 每个实例携带「可操作用户」列表；
+    方向翻转后，cdp_client / mail_account 每个资源携带「可操作用户」列表；
     该并集即为该服务连接鉴权（get_service_auth.allowed_tokens）的授权用户集。
-    对没有实例携带 user_ids 的服务（如通用服务），本函数不应被调用——它们的
+    对没有资源携带 user_ids 的服务（如通用服务），本函数不应被调用——它们的
     授权仍由「服务管理弹层」直接 set_service_users 维护。
     """
     from db import PostgresClient
@@ -2188,7 +2182,7 @@ async def set_service_users(service_id: int, user_ids: list[int]) -> list[int]:
 
     只写授权关系本身。cdp_client/mail_account 实例的清理由用户删除/停用路径负责，
     不在此处联动删除实例（服务级用户集现在由实例 user_ids 反推，见
-    recompute_service_users_from_instances）。只插入仍存在的用户，避免 FK 冲突。
+    recompute_service_users_from_resources）。只插入仍存在的用户，避免 FK 冲突。
     """
     from db import PostgresClient
 

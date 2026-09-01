@@ -121,7 +121,7 @@ def _prefixed_pairing_key(redis, code_hash: str) -> str:
 
 
 async def mint_pairing_code(instance_id: int, label: str = "") -> tuple[str, int]:
-    """Create a single-use pairing code bound to a builtin-tool instance.
+    """Create a single-use pairing code bound to a builtin-tool resource owner.
 
     Returns ``(plaintext_code, ttl_seconds)``. Only the code's hash is stored,
     so the plaintext exists solely in the caller's response — the same
@@ -135,7 +135,7 @@ async def mint_pairing_code(instance_id: int, label: str = "") -> tuple[str, int
     if redis is None:
         raise RedisUnavailableError("Redis 不可用，无法生成配对码")
 
-    payload = f"{int(instance_id)}|{label}"
+    payload = f"owner:{int(instance_id)}|{label}"
     for _ in range(5):
         code = generate_code()
         key = _pairing_key(hash_secret(normalize_code(code)))
@@ -148,12 +148,40 @@ async def mint_pairing_code(instance_id: int, label: str = "") -> tuple[str, int
     raise RedisUnavailableError("生成配对码失败，请重试")
 
 
-async def redeem_pairing_code(code: str) -> tuple[int, str]:
-    """Consume a pairing code, returning ``(instance_id, label)``.
+async def mint_pairing_code_for_owner(owner_user_id: str, label: str = "") -> tuple[str, int]:
+    """Create a single-use pairing code bound to a C-side owner (user id).
+
+    Identical one-shot semantics to :func:`mint_pairing_code`; the payload
+    distinguishes the owner-scoped form so redemption knows how to attribute
+    the new device resource without any instance layer.
+    """
+    redis = _redis()
+    if redis is None:
+        raise RedisUnavailableError("Redis 不可用，无法生成配对码")
+
+    payload = f"owner:{owner_user_id}|{label}"
+    for _ in range(5):
+        code = generate_code()
+        key = _pairing_key(hash_secret(normalize_code(code)))
+        try:
+            created = await redis.set(key, payload, nx=True, ex=PAIRING_CODE_TTL_SECONDS)
+        except Exception as exc:
+            raise RedisUnavailableError(f"写入配对码失败: {exc}") from exc
+        if created:
+            return code, PAIRING_CODE_TTL_SECONDS
+    raise RedisUnavailableError("生成配对码失败，请重试")
+
+
+async def redeem_pairing_code(code: str) -> tuple[str, str]:
+    """Consume a pairing code, returning ``(owner_payload, label)``.
 
     Single use is enforced by ``GETDEL``: two devices racing the same code mean
     exactly one wins and the other gets :class:`UnknownCodeError`. A plain
     ``GET`` then ``DELETE`` would let both through.
+
+    The first tuple element is the raw scoped payload — ``owner:<uid>`` for
+    owner-scoped codes (new form) or a bare legacy instance id. The caller
+    decides how to attribute the new device resource.
     """
     normalized = normalize_code(code)
     if not normalized:
@@ -181,16 +209,15 @@ async def redeem_pairing_code(code: str) -> tuple[int, str]:
         raise UnknownCodeError("unknown or expired pairing code")
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
-    instance_part, _, label = str(raw).partition("|")
-    try:
-        instance_id = int(instance_part)
-    except ValueError as exc:
-        raise UnknownCodeError("unknown or expired pairing code") from exc
-    return instance_id, label
+    owner_part, _, label = str(raw).partition("|")
+    if not owner_part:
+        raise UnknownCodeError("unknown or expired pairing code")
+    return owner_part, label
 
 
 __all__ = [
     "CODE_ALPHABET",
+    "mint_pairing_code_for_owner",
     "CODE_LEN",
     "PAIRING_CODE_TTL_SECONDS",
     "PairingError",

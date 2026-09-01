@@ -306,7 +306,7 @@ async def _apply_resource_change(service_id: int, definition: dict, authorizatio
     config_type = str((definition.get("storage") or {}).get("configType") or "")
     if config_type in ("cdp_client", "mail_account"):
         try:
-            await mcp_plugin_store.recompute_service_users_from_instances(service_id)
+            await mcp_plugin_store.recompute_service_users_from_resources(service_id)
         except Exception as exc:  # noqa: BLE001 — 重算失败不应回滚已保存的实例
             return {"ok": False, "state": "failed", "error": f"授权用户重算失败: {exc}"}
     try:

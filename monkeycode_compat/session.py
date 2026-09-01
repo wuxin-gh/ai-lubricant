@@ -1,14 +1,15 @@
 """Independent C-side user session store (Redis-backed).
 
 This session mechanism is fully separate from the admin-side ``admin token``
-auth used by ``/admin/*``. It replicates MonkeyCode's Redis-Hash session model:
+auth used by ``/admin/*``. It retains the Redis-Hash session model inherited
+from the compatibility layer:
 
 * Hash key   = ``{name}:{uid}``   field = cookie UUID  value = JSON payload
 * Lookup key = ``lookup:{name}:{cookie}`` -> uid   (reverse lookup on read)
 
-Two cookie namespaces mirror MonkeyCode:
-* ``monkeycode_ai_session``      -> normal user session
-* ``monkeycode_ai_team_session`` -> team-scoped session
+Two Ai Lubricant cookie namespaces:
+* ``ai_lubricant_session``      -> normal user session
+* ``ai_lubricant_team_session`` -> team-scoped session
 
 The store uses the shared coredis client (``JdbcClient.redis``) so it inherits
 the same connection pool and key prefix as the rest of the platform. It never
@@ -22,8 +23,8 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-USER_SESSION_COOKIE = "monkeycode_ai_session"
-TEAM_SESSION_COOKIE = "monkeycode_ai_team_session"
+USER_SESSION_COOKIE = "ai_lubricant_session"
+TEAM_SESSION_COOKIE = "ai_lubricant_team_session"
 
 _DEFAULT_EXPIRE_DAYS = 30
 

@@ -2,7 +2,7 @@
   "schema": 2,
   "name": "device-control",
   "display_name": "设备控制",
-  "description": "把 Android 手机接入 MCP：读取屏幕树/截图，并下发点击、输入、滚动、打开应用等命令。",
+  "description": "把 Android 手机或 iOS 设备接入 MCP：读取屏幕树/截图，并下发点击、输入、滚动、打开应用等命令。",
   "icon": "📱",
   "category": "device",
   "builtin_rules": {
@@ -23,7 +23,7 @@
       },
       {
         "heading": "2. 手机端配对",
-        "body": "在 Android App 中输入服务器地址和配对码。服务器地址可填域名（如 https://host），也可填完整路径（https://host/mcp/device-control）。App 会先试原地址，不通时再补 /mcp/device-control。"
+        "body": "Android：在控制 App 中输入服务器地址和配对码。服务器地址可填域名（如 https://host），也可填完整路径（https://host/mcp/device-control）。App 会先试原地址，不通时再补 /mcp/device-control。iOS：不装 App，由连着 iPhone 的主机跑 node-ios 驱动（node-ios pair 填同一份配对码，之后 node-ios run 常驻），线上与 Android 完全同构；详见设备控制文档的 iOS 章节。"
       },
       {
         "heading": "3. 授权给 Agent",

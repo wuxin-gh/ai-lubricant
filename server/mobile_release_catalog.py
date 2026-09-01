@@ -17,7 +17,6 @@ import datetime as _dt
 import json
 import os
 from typing import Any
-from urllib.parse import quote
 
 import aiohttp
 from loguru import logger
@@ -57,9 +56,14 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
 
     与节点侧同构：上传完成后已拿到权威 payload，直接写 PG + 内存比再走 raw 更快，
     也避开 raw/CDN 短暂传播延迟。多实例通过 runtime_sync 广播后从 DB 重载。
+
+    payload 里的 asset 带仓库相对路径 ``repo_path``（入仓存储）；落库前按消费侧
+    平台渲染出绝对 ``download_url``，下游（select_android_asset/检查更新）零改动。
     """
     global _snapshot
-    errors = validate_mobile_release(release)
+    from monkeycode_compat.marketplace import urls
+
+    errors = validate_mobile_release(urls.normalize_release_assets(copy.deepcopy(release)))
     if errors:
         raise ValueError("version.json invalid: " + "; ".join(errors))
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
@@ -69,6 +73,7 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
         "stale": False,
         "fetched_at": now,
     }
+    urls.normalize_release_assets(next_snapshot)
     async with _lock:
         await PostgresClient.set_config(SNAPSHOT_KEY, next_snapshot)
         _snapshot = copy.deepcopy(next_snapshot)
@@ -80,12 +85,9 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
 
 
 def _raw_url() -> str:
-    settings = mp_config.consumer_settings
-    return (
-        f"https://raw.githubusercontent.com/{quote(settings.github_owner, safe='')}/"
-        f"{quote(settings.github_repo, safe='')}/{quote(settings.github_branch or 'main', safe='')}/"
-        f"mobile-releases/version.json"
-    )
+    from monkeycode_compat.marketplace import urls
+
+    return urls.consumer_raw_url("mobile-releases/version.json")
 
 
 def select_android_asset(latest: dict[str, Any]) -> dict[str, Any] | None:
@@ -163,6 +165,10 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
             if len(raw) > MAX_FILE_BYTES:
                 raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
             data = json.loads(raw.decode("utf-8"))
+            # 与节点侧同口径：入仓资产按消费侧平台渲染绝对 download_url 再校验落库。
+            from monkeycode_compat.marketplace import urls
+
+            data = urls.normalize_release_assets(data)
             errors = validate_mobile_release(data)
             if errors:
                 raise RuntimeError("version.json invalid: " + "; ".join(errors))

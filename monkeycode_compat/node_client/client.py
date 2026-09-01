@@ -331,6 +331,8 @@ class NodeClient:
         model: str = "",
         mode: str = "",
         llm: dict | None = None,
+        client_message_id: str = "",
+        delivery_attempt: int = 1,
     ) -> dict[str, Any]:
         """Send one turn (or eof/cancel) into an interactive session's stdin.
 
@@ -338,6 +340,12 @@ class NodeClient:
         re-prepares the provider for THIS turn. Left empty, the node fills them
         from its own session mirror — so existing callers that pass only text
         keep working and still pick up the latest config.
+
+        ``client_message_id`` + ``delivery_attempt`` form the end-to-end
+        idempotency key: the node/runtime ACK receipt with it (input_status)
+        and drop same-key replays. Retries of a failed turn bump the attempt;
+        transport replays reuse it. Older control planes ignore the extra
+        fields.
         """
         msg: dict[str, Any] = {"sessionId": session_id, "kind": kind, "text": text}
         if model:
@@ -346,6 +354,9 @@ class NodeClient:
             msg["mode"] = mode
         if llm is not None:
             msg["llm"] = llm
+        if client_message_id:
+            msg["clientMessageId"] = client_message_id
+            msg["deliveryAttempt"] = max(int(delivery_attempt or 1), 1)
         return await self._rpc("SendSessionInput", msg)
 
     async def follow_session_events(self, session_id: str):

@@ -503,6 +503,27 @@ class Config:
         return whitelist, blacklist
 
     @classmethod
+    async def get_real_model_provider_filter(
+        cls, model: str, *, snapshot: Any = None
+    ) -> tuple[set[str], set[str]]:
+        """返回真实模型行（kind='real'）的渠道标签过滤；非 real 行/未配置返回空集合。
+
+        与模型组过滤同口径（渠道标签白/黑名单），但作用域是按模型选路：请求直连一个
+        真实模型时，若该模型行配置了过滤，仅命中标签的渠道可承接。直接读快照 ``groups``
+        （real 行天然不进 ``group_index``，见 model_catalog._group_index 的显式排除），
+        不建新索引，不与自定义模型组选路互相污染。
+        """
+        if not model:
+            return set(), set()
+        catalog = snapshot or current_snapshot()
+        row = _catalog_field(catalog, "groups").get(model)
+        if not isinstance(row, Mapping) or str(row.get("kind") or "custom") != "real":
+            return set(), set()
+        whitelist = {p for p in (row.get("provider_whitelist") or []) if isinstance(p, str) and p}
+        blacklist = {p for p in (row.get("provider_blacklist") or []) if isinstance(p, str) and p}
+        return whitelist, blacklist
+
+    @classmethod
     async def model_group_allows_provider(
         cls, model: str, provider: str, *, snapshot: Any = None
     ) -> bool:
@@ -1073,7 +1094,12 @@ class Config:
     # ==================== Log Retention ====================
     @classmethod
     def get_log_retention_max_entries(cls) -> int:
-        return cls._load().get("log_retention", {}).get("max_entries", 200)
+        """日志条数上限（数据库删除阈值）。0 = 不按条数删，只按保留天数删。
+
+        默认 0：按条数裁剪会把尚未聚合进 hourly_dashboard_stats 的原始日志提前
+        删掉（旧默认 200 曾导致日志只剩最新几百行、看板历史只剩几天）。
+        """
+        return cls._load().get("log_retention", {}).get("max_entries", 0)
 
     # ==================== Environment ====================
     @classmethod

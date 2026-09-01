@@ -4,6 +4,10 @@
 残留，导致 hourly_dashboard_stats 与 request_logs 对不上。此脚本清空两张小时表，
 再按当前 aggregate_hourly_logs 的口径从 request_logs 全量重算。
 
+注意：主服务启动已不再自动 TRUNCATE 重建（聚合表是长期数据，重建只能覆盖
+request_logs 保留期内的历史，超出部分会被连带抹掉）。聚合口径再次变更、或聚合表
+与日志对不上时，手动跑本脚本；日常历史补缺用 script/backfill_hourly_stats.py。
+
 用法（在项目根目录执行）：
     python script/rebuild_hourly_stats.py
 """

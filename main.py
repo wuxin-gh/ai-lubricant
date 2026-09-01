@@ -396,6 +396,26 @@ async def lifespan(_app: FastAPI):
         leaderboard_sync.sync_loop(), name="leaderboard-sync"
     )
 
+    # 消费侧市场读缓存：索引与根 marker 后台预热，单条 manifest read-through；
+    # 管理端写路径立即失效。首轮即预热，启动不阻塞（冷启动首请求与现拉行为一致）。
+    from monkeycode_compat.marketplace import consumer_cache
+    consumer_cache_task = asyncio.create_task(
+        consumer_cache.sync_loop(), name="marketplace-consumer-cache-sync"
+    )
+
+    # 市场发布 outbox worker + 一次性 bootstrap：PG（marketplace_items）是编辑真相源，
+    # 后台 publisher 把当前 store 状态异步镜像到 GitHub（外部消费者读仓库 raw）。
+    # 只读部署（未配 token）两个任务内部自判退出。bootstrap 先于 publisher 数据依赖，
+    # 但二者都是幂等异步任务，无需严格先后——读路径在 store 空时回落旧 GitHub 读取。
+    from monkeycode_compat.marketplace import bootstrap as marketplace_bootstrap
+    from monkeycode_compat.marketplace import publisher as marketplace_publisher
+    marketplace_bootstrap_task = asyncio.create_task(
+        marketplace_bootstrap.bootstrap_once(), name="marketplace-bootstrap"
+    )
+    marketplace_publisher_task = asyncio.create_task(
+        marketplace_publisher.worker_loop(), name="marketplace-publisher"
+    )
+
     # Tokenizer 词表版本检查：只发 HEAD 比对 ETag 并记录状态，绝不自动下载。
     # 词表可达数十 MB，而估算函数在请求热路径上，下载必须由管理员手动触发。
     import tokenizer_vocab_check
@@ -702,6 +722,24 @@ async def lifespan(_app: FastAPI):
             await leaderboard_sync_task
         except asyncio.CancelledError:
             pass
+    if consumer_cache_task:
+        consumer_cache_task.cancel()
+        try:
+            await consumer_cache_task
+        except asyncio.CancelledError:
+            pass
+    if marketplace_publisher_task:
+        marketplace_publisher_task.cancel()
+        try:
+            await marketplace_publisher_task
+        except asyncio.CancelledError:
+            pass
+    if marketplace_bootstrap_task:
+        marketplace_bootstrap_task.cancel()
+        try:
+            await marketplace_bootstrap_task
+        except asyncio.CancelledError:
+            pass
     if tokenizer_vocab_task:
         tokenizer_vocab_task.cancel()
         try:
@@ -831,15 +869,9 @@ app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(admin_router)
 
 
-@app.get("/", include_in_schema=False)
-async def home():
-    return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
-
-
 # FastAPI's APIRoute, unlike Starlette's Route, does not auto-add HEAD to a
-# GET route — so a HEAD probe (health check / browser preconnect / port probe)
-# on "/" returned 405 and littered the logs. Answer HEAD explicitly: no body,
-# same headers a GET would send.
+# GET route. The SPA catch-all below is GET-only, so answer root health probes
+# explicitly rather than returning 405.
 @app.head("/", include_in_schema=False)
 async def home_head() -> None:
     return None
@@ -900,27 +932,6 @@ async def debug_tasks(fmt: str = "text"):
             lines.append(f"    {fr['file']}:{fr['line']} {fr['func']}")
         lines.append("")
     return PlainTextResponse("\n".join(lines))
-
-
-@app.get("/project-docs")
-async def project_docs():
-    return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
-
-
-@app.get("/project-docs/raw/{doc_path:path}")
-async def project_docs_raw(doc_path: str):
-    docs_root = (BASE_DIR / "docs").resolve()
-    plans_root = (BASE_DIR / "plans").resolve()
-    if doc_path.startswith("plans/"):
-        path = (plans_root / doc_path.removeprefix("plans/")).resolve()
-        allowed_root = plans_root
-    else:
-        path = (docs_root / doc_path).resolve()
-        allowed_root = docs_root
-    if allowed_root not in path.parents or path.suffix.lower() != ".md" or not path.exists():
-        raise HTTPException(status_code=404, detail="document not found")
-    with path.open("r", encoding="utf-8") as f:
-        return PlainTextResponse(f.read(), media_type="text/markdown; charset=utf-8")
 
 
 async def validate_api_key(api_key: Optional[str]) -> bool:
@@ -6245,7 +6256,7 @@ async def mcp_runtime_health() -> dict:
     return {"ok": True, "service": "mcp-runtime"}
 
 # Optional MonkeyCode platform routes (/api/v1/users). Disabled by default;
-# mounted only when MONKEYCODE_COMPAT_ENABLED is set. Import is lazy and
+# mounted only when AI_LUBRICANT_COMPAT_ENABLED is set. Import is lazy and
 # failure-tolerant — it never blocks the main app or the /v1 pipeline.
 try:
     import monkeycode_compat
@@ -6277,8 +6288,10 @@ async def admin_spa_fallback(full_path: str):
     if any(stripped == prefix.lstrip("/") or stripped.startswith(prefix.lstrip("/") + "/") for prefix in _API_PREFIXES):
         raise HTTPException(status_code=404, detail="Not Found")
     if not _ADMIN_INDEX_FILE.exists():
-        # 没有构建产物时回退到 docs viewer，保留原行为
-        return FileResponse(BASE_DIR / "static" / "docs-viewer.html")
+        # 没有前端产物时不渲染任何页面：根路径返回构建提示，API 不受影响。
+        return PlainTextResponse(
+            "user-frontend/dist 未构建：请在 user-frontend 下执行 pnpm install && pnpm build 后重启服务。"
+        )
     return FileResponse(_ADMIN_INDEX_FILE)
 
 
@@ -6287,6 +6300,24 @@ if __name__ == "__main__":
     # NodeConnect (prior-knowledge HTTP/2 cleartext) lives in the separate
     # control service (``python -m node_server``, Hypercorn). uvicorn is the
     # standard ASGI server for this surface and needs no h2 handling.
+    import socket
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    # Windows resolves localhost to ::1 first. Binding only 0.0.0.0 makes
+    # sequential clients wait for the failed IPv6 connection before retrying
+    # 127.0.0.1 (about two seconds on this host). Uvicorn's plain host="::"
+    # socket is IPv6-only on Windows, so create an explicit dual-stack socket.
+    # Hosts without IPv6 support keep the previous IPv4-only behaviour.
+    try:
+        listen_socket = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        # Same flag uvicorn.Config.bind_socket sets on the sockets it creates.
+        listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        listen_socket.bind(("::", 8001))
+        listen_socket.listen(2048)
+    except OSError:
+        if "listen_socket" in locals():
+            listen_socket.close()
+        uvicorn.run(app, host="0.0.0.0", port=8001)
+    else:
+        uvicorn.Server(uvicorn.Config(app)).run(sockets=[listen_socket])

@@ -218,7 +218,7 @@ class SharedConfigAdapter:
         """校验 cdp_client / mail_account 的可操作用户与可操作 agent 列表。
 
         方向已翻转：不再要求用户预先获得服务授权——由本实例的 user_ids 反过来
-        决定该服务的授权用户集（保存后由 recompute_service_users_from_instances 回写）。
+        决定该服务的授权用户集（保存后由 recompute_service_users_from_resources 回写）。
         这里只校验 user_ids/agent_ids 引用的对象存在且已启用。
         """
         config_type = self._storage(ctx)["configType"]

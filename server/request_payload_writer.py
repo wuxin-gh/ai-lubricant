@@ -167,6 +167,7 @@ class RequestPayloadWriter:
             metadata = {k: v for k, v in event.payload.items() if k not in _PAYLOAD_FIELDS}
             payload = {k: event.payload.get(k) for k in _PAYLOAD_FIELDS if k in event.payload}
             payload = self._sanitize_payload(payload)
+            payload = self._cap_payload_size(payload)
             events.append(
                 ClickHousePayloadEvent(
                     kind=event.kind,
@@ -188,6 +189,69 @@ class RequestPayloadWriter:
             else self._sanitize_value(key, value)
             for key, value in payload.items()
         }
+
+    def _cap_payload_size(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """把单行 payload 总体积限制在配置字节数内。
+
+        超限时从序列化后最大的字段开始截断；该字段降级为带截断标记的字符串，
+        小字段尽量保持原类型。这样 ClickHouse 每个 started/finalized 事件都有确定
+        上界，不会再出现单行接近 1MB、七天堆到几十 GB 的情况。
+        """
+        from clickhouse_config import get_settings
+
+        limit = max(0, int(get_settings().max_payload_bytes))
+        if limit <= 0 or not payload:
+            return payload
+
+        def serialized(value: Any) -> str:
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+        capped = dict(payload)
+
+        def total_size(data: dict[str, Any]) -> int:
+            return len(serialized(data).encode("utf-8"))
+
+        if total_size(capped) <= limit:
+            return capped
+
+        # 每轮挑当前最大的字段，按「最终整行 JSON」实际字节数二分可保留长度。
+        # 若即使把该字段置空仍超限，就置空后继续压下一个字段。
+        for _ in range(len(capped)):
+            if total_size(capped) <= limit:
+                break
+            key = max(
+                capped,
+                key=lambda item: len(serialized(capped[item]).encode("utf-8")),
+            )
+            text = serialized(capped[key])
+            raw_size = len(text.encode("utf-8"))
+            low, high = 0, raw_size
+            best: str | None = None
+            while low <= high:
+                mid = (low + high) // 2
+                candidate = self._truncate_utf8(text, mid)
+                trial = {**capped, key: candidate}
+                if total_size(trial) <= limit:
+                    best = candidate
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            capped[key] = best if best is not None else ""
+
+        # 极小限额甚至容不下字段名时，空对象是唯一可满足硬上限的表示。
+        return capped if total_size(capped) <= limit else {}
+
+    @staticmethod
+    def _truncate_utf8(text: str, limit: int) -> str:
+        """按 UTF-8 字节截断，避免切断多字节字符。"""
+        raw = text.encode("utf-8")
+        if len(raw) <= limit:
+            return text
+        suffix = "...[truncated]"
+        suffix_bytes = suffix.encode("utf-8")
+        if limit <= len(suffix_bytes):
+            return ""
+        return raw[: limit - len(suffix_bytes)].decode("utf-8", errors="ignore") + suffix
 
     def _sanitize_value(self, key: str, value: Any) -> Any:
         """遮蔽 body 内的凭据字段 —— 整体 ***，且只认精确键名。

@@ -85,18 +85,18 @@ async def _resolve_device_id(token: str, requested_device_id: Any = None) -> str
     """
     import builtin_tool_store
 
-    # principal 路径：param 值是 device 明细 id。
-    bound_detail_id = await _principal_device_id(token)
-    if bound_detail_id is not None:
+    # principal 路径：param 值是 device 资源 id。
+    bound_resource_id = await _principal_device_id(token)
+    if bound_resource_id is not None:
         requested = str(requested_device_id or "").strip()
-        if requested and requested != bound_detail_id:
+        if requested and requested != bound_resource_id:
             raise ValueError(f"device {requested} is not authorized for this MCP principal")
-        detail = await builtin_tool_store.get_detail(int(bound_detail_id))
-        if detail is None or detail.get("detail_type") != "device":
-            raise ValueError("authorized device detail not found")
-        if not detail.get("enabled", True) or not detail.get("token_hash"):
+        resource = await builtin_tool_store.get_resource(int(bound_resource_id))
+        if resource is None or resource.get("resource_type") != "device":
+            raise ValueError("authorized device resource not found")
+        if not resource.get("enabled", True) or not resource.get("token_hash"):
             raise ValueError("authorized device is disabled or unpaired")
-        device_id = str(detail.get("device_id") or "")
+        device_id = str(resource.get("device_id") or "")
         if not device_id:
             raise ValueError("authorized device has no device_id")
         return device_id

@@ -167,7 +167,10 @@ class RequestLogWriter:
             from clickhouse_config import get_settings
 
             ch = get_settings()
-            if not ch.enabled:
+            # enabled = 双写总开关；capture_enabled = 请求体捕获开关。捕获关闭时
+            # 大字段不入库（PG 侧本来就只留 metadata），fan-out 整个跳过，
+            # 避免请求体在 ClickHouse 无上限堆积。
+            if not ch.enabled or not ch.capture_enabled:
                 return
             from request_payload_writer import PayloadEvent, payload_writer
 

@@ -1,6 +1,6 @@
 # 环境变量与配置清单
 
-本文件是 model-api **唯一权威的环境变量 / 配置项清单**，从源码反查整理：
+本文件是 Ai Lubricant **唯一权威的环境变量 / 配置项清单**，从源码反查整理：
 
 - 数据服务（`python main.py`）读取 `bootstrap_config.py`
 - 控制服务（`python -m node_server`）读取 `node_server/config.py`（独立解析，不 import `bootstrap_config`）
@@ -50,18 +50,18 @@
 | — | `prefix_key` | 两 | 是 | — | Redis key 前缀（ini-only，无环境变量） |
 | — | `decode_responses` | 两 | 是 | — | bool，ini-only，必须 `true`/`false` |
 
-### `[monkeycode]` 兼容层 + 节点控制面
+### `[ai_lubricant]` 兼容层 + 节点控制面
 
 | 环境变量 | ini 字段 | 进程 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|---|
-| `MONKEYCODE_COMPAT_ENABLED` | `compat_enabled` | 数据 | 否 | false | 兼容层总开关 |
-| `MONKEYCODE_USER_ADAPTER_ENABLED` | `user_adapter_enabled` | 数据 | 否 | false | 用户适配器开关 |
-| `MONKEYCODE_DATABASE_URL` | `database_url` | 控制 | 否 | 复用主库 | mc_ 表独立库连接串（留空复用 `[postgres]`） |
-| `MONKEYCODE_SYSTEM_USER_ID` | `system_user_id` | 数据 | 否 | `00000000-...001` | 系统用户 UUID |
-| `MONKEYCODE_SYSTEM_USER_NAME` | `system_user_name` | 数据 | 否 | system | 系统用户名 |
-| `MONKEYCODE_SYSTEM_USER_EMAIL` | `system_user_email` | 数据 | 否 | system@model-api.local | 系统用户邮箱 |
+| `AI_LUBRICANT_COMPAT_ENABLED` | `compat_enabled` | 数据 | 否 | false | 兼容层总开关 |
+| `AI_LUBRICANT_USER_ADAPTER_ENABLED` | `user_adapter_enabled` | 数据 | 否 | false | 用户适配器开关 |
+| `AI_LUBRICANT_DATABASE_URL` | `database_url` | 控制 | 否 | 复用主库 | mc_ 表独立库连接串（留空复用 `[postgres]`） |
+| `AI_LUBRICANT_SYSTEM_USER_ID` | `system_user_id` | 数据 | 否 | `00000000-...001` | 系统用户 UUID |
+| `AI_LUBRICANT_SYSTEM_USER_NAME` | `system_user_name` | 数据 | 否 | system | 系统用户名 |
+| `AI_LUBRICANT_SYSTEM_USER_EMAIL` | `system_user_email` | 数据 | 否 | system@ai-lubricant.local | 系统用户邮箱 |
 | `NODE_CONTROL_TOKEN`（legacy `AGENT_COMPOSE_NODE_API_TOKEN`） | `node_control_token` | **两** | 否* | — | 数据服务→控制服务内部 Bearer；**两进程必须同值**。缺失时控制服务首启自动生成并回写 |
-| `NODE_CREDENTIAL_ENCRYPTION_KEY`（legacy `AGENT_COMPOSE_NODE_MASTER_KEY`） | `node_credential_encryption_key` | 控制 | 否* | — | 节点 TOTP 凭据 AES-256 密钥，**生成后不可轮换**，否则已加密节点凭据全部失效。缺失自动生成回写 |
+| `NODE_CREDENTIAL_ENCRYPTION_KEY` | `node_credential_encryption_key` | 控制 | 否* | — | 节点 TOTP 凭据 AES-256 密钥，**生成后不可轮换**，否则已加密节点凭据全部失效。缺失自动生成回写 |
 | `AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL` | `node_server_public_url` | 控制 | 否 | — | 节点拨号地址（含端口），如 `http://<控制服务地址>:8003` |
 | `AGENT_COMPOSE_BASE_URL` | `agent_compose_base_url` | 数据 | 否 | `http://127.0.0.1:8003` | 数据面→控制面地址 |
 | `AGENT_COMPOSE_TIMEOUT` | `agent_compose_timeout` | 数据 | 否 | 30 | 控制面调用超时秒数 |
@@ -87,13 +87,13 @@
 | 环境变量 | ini 字段 | 进程 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|---|
 | `CLICKHOUSE_REQUEST_PAYLOAD_ENABLED` | `request_payload_enabled` | 数据 | 否 | false | payload 双写总开关 |
-| `CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED` | `request_payload_capture_enabled` | 数据 | 否 | false | 请求体捕获开关 |
+| `CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED` | `request_payload_capture_enabled` | 数据 | 否 | false | 请求体捕获开关；false 时完整请求/响应体不入 ClickHouse，请求详情无大字段 |
 | `CLICKHOUSE_ADDR` | `addr` | 数据 | 否 | 空 | CH 地址 `host:port` |
 | `CLICKHOUSE_DATABASE` | `database` | 数据 | 否 | `model_api_logs` | CH 库名 |
 | `CLICKHOUSE_USERNAME` | `username` | 数据 | 否 | 空 | CH 用户 |
 | `CLICKHOUSE_PASSWORD` | `password` | 数据 | 否 | 空 | CH 密码 |
 | `CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS` | `request_payload_ttl_days` | 数据 | 否 | 30 | payload 保留天数 |
-| `CLICKHOUSE_MAX_PAYLOAD_BYTES` | `max_payload_bytes` | 数据 | 否 | 262144 | 单条 payload 上限字节 |
+| `CLICKHOUSE_MAX_PAYLOAD_BYTES` | `max_payload_bytes` | 数据 | 否 | 262144 | 单条 payload 总字节上限，超出从最大字段开始截断（0 = 不限制） |
 
 ### `[marketplace]` / `[marketplace.consumer]` 资源市场（可选）
 

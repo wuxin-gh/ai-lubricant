@@ -193,10 +193,26 @@ async def list_metadata_from_db_async() -> dict:
     """纯内存返回：从当前 catalog 快照读 default + 全部 real 元数据行。
 
     快照由 load_model_catalog_source 从 model_groups(kind=real) 构建；管理端列表不再查库。
+    每条附行上的渠道标签过滤（provider_whitelist/provider_blacklist）——real 行的路由
+    配置存于行顶层列而非 metadata JSONB，这里从快照 groups 并入，供管理端展示/回填。
     """
     snap = current_snapshot()
     by_id = _snapshot_field(snap, "metadata_by_id", "metadata")
-    models = [dict(record) for record in by_id.values()]
+    groups = _snapshot_field(snap, "groups")
+    models = []
+    for record in by_id.values():
+        item = dict(record)
+        model_id = str(item.get("model_id") or "")
+        group = groups.get(model_id) if model_id else None
+        if isinstance(group, Mapping) and str(group.get("kind") or "custom") == "real":
+            item["provider_whitelist"] = list(group.get("provider_whitelist") or [])
+            item["provider_blacklist"] = list(group.get("provider_blacklist") or [])
+            item["schemes"] = [dict(s) for s in (group.get("schemes") or [])]
+            item["active_scheme"] = str(group.get("active_scheme") or "")
+        else:
+            item.setdefault("provider_whitelist", [])
+            item.setdefault("provider_blacklist", [])
+        models.append(item)
     default = _snapshot_field(snap, "default_metadata", "default")
     return {"default": _mutable(default), "models": models}
 
@@ -213,6 +229,9 @@ async def upsert_metadata_async(model_id: str, data: dict) -> dict:
         saved = await PostgresClient.upsert_real_model_metadata(model_id, data or {})
     merged = dict(saved.get("metadata") or {})
     merged["model_id"] = model_id
+    # 行顶层列（渠道标签过滤）一并返回，供管理端保存后回显。
+    for fld in ("provider_whitelist", "provider_blacklist"):
+        merged[fld] = list(saved.get(fld) or [])
     return merged
 
 

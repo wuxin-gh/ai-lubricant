@@ -43,7 +43,7 @@ def test_verify_go_style_2a_hash():
 
 def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
     """The single most important safety property: disabled => no mount."""
-    monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
+    monkeypatch.delenv("AI_LUBRICANT_COMPAT_ENABLED", raising=False)
     # Isolate from the real .env, which may enable compat locally.
     monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
     import monkeycode_compat.config as cfg
@@ -66,14 +66,13 @@ def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
 def test_session_key_construction():
     from monkeycode_compat import session
 
-    assert session._hash_key("monkeycode_ai_session", "uid-1") == "monkeycode_ai_session:uid-1"
+    assert session._hash_key("ai_lubricant_session", "uid-1") == "ai_lubricant_session:uid-1"
     assert (
-        session._lookup_key("monkeycode_ai_session", "cookie-1")
-        == "lookup:monkeycode_ai_session:cookie-1"
+        session._lookup_key("ai_lubricant_session", "cookie-1")
+        == "lookup:ai_lubricant_session:cookie-1"
     )
-    # cookie namespaces mirror MonkeyCode
-    assert session.USER_SESSION_COOKIE == "monkeycode_ai_session"
-    assert session.TEAM_SESSION_COOKIE == "monkeycode_ai_team_session"
+    assert session.USER_SESSION_COOKIE == "ai_lubricant_session"
+    assert session.TEAM_SESSION_COOKIE == "ai_lubricant_team_session"
 
 
 def test_validate_new_credentials_rejects_invalid_email():

@@ -7,12 +7,6 @@
 包含：
 
 - `admin.html`：管理端单页页面。
-- `docs-viewer.html`：项目 Markdown 文档查看器。
-
-`docs-viewer.html` 支持：
-
-- 本地 `file://` 打开时读取相对 Markdown。
-- 服务端 `/project-docs` 打开时通过 `/project-docs/raw/...` 读取 Markdown。
 
 ## script
 
