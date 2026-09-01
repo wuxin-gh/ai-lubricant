@@ -393,7 +393,7 @@ async def test_add_task_models_appends_without_moving_active(monkeypatch):
         classmethod(lambda cls, key_id, whitelist: update_whitelist(key_id, whitelist)),
     )
     monkeypatch.setattr(
-        TaskService, "_refresh_api_key_snapshot", staticmethod(_async_return(None))
+        TaskService, "_refresh_api_key_snapshot", staticmethod(lambda: _async_return(None))
     )
 
     result = await service.add_task_models("user", str(TASK_ID), ["model-b", "model-c", "model-a"])
@@ -430,7 +430,7 @@ async def test_add_task_models_first_add_on_empty_snapshot(monkeypatch):
         classmethod(lambda cls, key_id, whitelist: _async_return(True)),
     )
     monkeypatch.setattr(
-        TaskService, "_refresh_api_key_snapshot", staticmethod(_async_return(None))
+        TaskService, "_refresh_api_key_snapshot", staticmethod(lambda: _async_return(None))
     )
 
     result = await service.add_task_models("user", str(TASK_ID), ["model-b", "model-a"])
