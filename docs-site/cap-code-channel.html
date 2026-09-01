@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="自定义代码渠道：贴一个 spec 类即可接入任意上游——兼容接口、设备码、账密登录、非标 SSE。钩子速查、场景索引与可用样例。">
   <title>自定义代码渠道 · 能力详解 · Ai Lubricant</title>
-  <link rel="stylesheet" href="assets/docs.css?v=20260831-2"><script src="assets/docs.js?v=20260831-2" defer></script>
+  <link rel="stylesheet" href="assets/docs.css?v=20260831-3"><script src="assets/docs.js?v=20260831-3" defer></script>
 </head>
 <body>
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
@@ -12,10 +12,10 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>大模型网关</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -40,6 +40,7 @@
 </table></div>
 
 <h2 id="rules">先记住 7 条规则</h2>
+<figure class="shot" data-shot="cap-code-channel/rules.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">先记住 7 条规则</span></div><button class="shot-open" type="button" aria-label="放大截图：先记住 7 条规则"><img src="assets/screenshots/cap-code-channel/rules.png" alt="先记住 7 条规则" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/rules.png</code></div></div></figure>
 <ol>
 <li>写 <code>class MyChannel:</code>，<strong>不要继承</strong> <code>BaseProvider</code> / <code>CustomProvider</code>。</li>
 <li>方法推荐写 <code>@staticmethod</code>，第一个参数 <code>p</code> 是渠道实例。</li>
@@ -51,6 +52,7 @@
 </ol>
 
 <h2 id="scenarios">场景索引：你属于哪种情况？</h2>
+<figure class="shot" data-shot="cap-code-channel/scenarios.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">场景索引：你属于哪种情况？</span></div><button class="shot-open" type="button" aria-label="放大截图：场景索引：你属于哪种情况？"><img src="assets/screenshots/cap-code-channel/scenarios.png" alt="场景索引：你属于哪种情况？" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/scenarios.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>你的情况</th><th>你写什么</th></tr></thead><tbody>
 <tr><td>上游是 OpenAI / Anthropic / Responses / Gemini 兼容接口</td><td><strong>零钩子</strong>（渠道配置即可）；源码至少留一个最小 <code>init_auth</code></td></tr>
 <tr><td>只多一个签名头 / 租户头</td><td><code>headers</code></td></tr>
@@ -68,6 +70,7 @@
 </tbody></table></div>
 
 <h2 id="hooks">钩子速查</h2>
+<figure class="shot" data-shot="cap-code-channel/hooks.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">钩子速查</span></div><button class="shot-open" type="button" aria-label="放大截图：钩子速查"><img src="assets/screenshots/cap-code-channel/hooks.png" alt="钩子速查" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/hooks.png</code></div></div></figure>
 <h3>认证、账号和授权</h3>
 <div class="table-wrap"><table><thead><tr><th>钩子</th><th>签名</th><th>用途</th></tr></thead><tbody>
 <tr><td><code>init_auth</code></td><td>(p, is_check=False) -> bool</td><td>首次使用、失效自愈、体检</td></tr>
@@ -95,6 +98,7 @@
 </tbody></table></div>
 
 <h2 id="switches">类级开关</h2>
+<figure class="shot" data-shot="cap-code-channel/switches.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">类级开关</span></div><button class="shot-open" type="button" aria-label="放大截图：类级开关"><img src="assets/screenshots/cap-code-channel/switches.png" alt="类级开关" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/switches.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>开关</th><th>默认</th><th>作用</th></tr></thead><tbody>
 <tr><td><code>SUPPORTS_TOKEN_AUTO_REFRESH</code></td><td>False</td><td>凭据过期后能否自愈；True 时前端标「已过期（等待自动刷新）」</td></tr>
 <tr><td><code>SCHEDULED_REFRESH</code></td><td>False</td><td>纳入每日 10:00 主动刷新（需同时写 <code>refresh_auth</code>）</td></tr>
@@ -106,6 +110,7 @@
 </tbody></table></div>
 
 <h2 id="p-helpers"><code>p</code> 上最常用的东西</h2>
+<figure class="shot" data-shot="cap-code-channel/p-helpers.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">p 上最常用的东西</span></div><button class="shot-open" type="button" aria-label="放大截图：p 上最常用的东西"><img src="assets/screenshots/cap-code-channel/p-helpers.png" alt="p 上最常用的东西" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/p-helpers.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>属性 / 方法</th><th>含义</th></tr></thead><tbody>
 <tr><td><code>p.base_url</code></td><td>管理端「渠道配置」里填写的渠道地址；不要在 spec 里写死</td></tr>
 <tr><td><code>p.api_key</code> / <code>p.username</code> / <code>p.password</code></td><td>渠道 / 账号配置派生的凭据</td></tr>
@@ -119,6 +124,7 @@
 </tbody></table></div>
 
 <h2 id="frames">流式统一帧</h2>
+<figure class="shot" data-shot="cap-code-channel/frames.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">流式统一帧</span></div><button class="shot-open" type="button" aria-label="放大截图：流式统一帧"><img src="assets/screenshots/cap-code-channel/frames.png" alt="流式统一帧" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/frames.png</code></div></div></figure>
 <pre><code>yield {}  # 可选但推荐：先通知主链路上游已接通
 yield {"content": "正文增量", "thinking": "", "tool_calls": []}
 yield {"content": "", "thinking": "思考增量", "tool_calls": []}
@@ -128,6 +134,7 @@ yield {"content": "", "thinking": "", "tool_calls": [{
 # 也可带 usage / finish_reason / done；上游返回真实 usage 时才需要覆盖</code></pre>
 
 <h2 id="samples">样例与演示片段</h2>
+<figure class="shot" data-shot="cap-code-channel/samples.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">样例与演示片段</span></div><button class="shot-open" type="button" aria-label="放大截图：样例与演示片段"><img src="assets/screenshots/cap-code-channel/samples.png" alt="样例与演示片段" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/samples.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>样例</th><th>演示内容</th><th>用到的钩子</th></tr></thead><tbody>
 <tr><td><strong>最小可跑：EchoChannel</strong></td><td>原样回吐用户最后一条消息，验证「贴代码→出渠道」链路</td><td>init_auth / fetch_models / stream_chat</td></tr>
 <tr><td><strong>OAuth 设备码授权渠道</strong></td><td>声明前端字段 + 授权按钮 + 轮询 + 定时刷新令牌；聊天走渠道配置，只用 headers 塞 Authorization</td><td>account_schema / begin_device_flow / poll_device_flow / refresh_auth / init_auth / headers</td></tr>
@@ -186,6 +193,7 @@ yield {"content": "", "thinking": "", "tool_calls": [{
 <p>文档页只提供上述说明性片段；完整的认证和协议实现应由你根据上游接口自行设计，并通过框架提供的 <code>p._make_session()</code>、<code>p.send_sse_request()</code> 等能力接入。</p>
 
 <h2 id="errors">常见错误</h2>
+<figure class="shot" data-shot="cap-code-channel/errors.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">常见错误</span></div><button class="shot-open" type="button" aria-label="放大截图：常见错误"><img src="assets/screenshots/cap-code-channel/errors.png" alt="常见错误" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-code-channel/errors.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>错误</th><th>处理</th></tr></thead><tbody>
 <tr><td>渠道地址留空就保存</td><td>保存被拒绝；填地址，或写 <code>REQUIRES_BASE_URL = False</code> 声明不打外网</td></tr>
 <tr><td>继承 BaseProvider 报错</td><td>删掉继承，写普通类；框架能力通过 <code>p.xxx</code> 使用</td></tr>
@@ -198,8 +206,8 @@ yield {"content": "", "thinking": "", "tool_calls": [{
 
 <div class="info"><strong>保存即热更新</strong>保存 <code>code</code> 后，后端校验语法、扫描唯一 spec 类并热更新适配器，进程内立即生效无需重启。语法错、无 spec、钩子拼错、误继承基类、渠道地址缺失都会返回 HTTP 400，不落库。代码在服务进程权限下执行，只应由可信管理员编辑；它不是沙箱。</div>
 
-<p><a href="cap-llm-server.html">← LLM Server 能力详解</a> · <a href="users-admin.html#channel-workflow">渠道配置操作 →</a></p>
+<p><a href="cap-llm-server.html">← 大模型网关能力详解</a> · <a href="users-admin.html#channel-workflow">渠道配置操作 →</a></p>
 
-<footer class="footer"><span><a href="cap-llm-server.html">← 上一篇：LLM Server</a></span><span><a href="cap-agent.html">下一篇：Agent →</a></span></footer>
+<footer class="footer"><span><a href="cap-llm-server.html">← 上一篇：大模型网关</a></span><span><a href="cap-agent.html">下一篇：Agent →</a></span></footer>
 </article></main></div>
 </body></html>

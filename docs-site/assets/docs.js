@@ -594,43 +594,147 @@
   // 每个 .shot 同时含 <img> 与 .pending 占位。图片能加载 → 移除占位；
   // 加载失败（截图尚未采集）→ 移除图片与放大按钮，只留占位说明。
   // 这样缺图时文档依然可正常发布，补图后无需改 HTML。
+  //
+  // 一个图位可以放多张：在基名后加 -1、-2、-3 … 依次探测，命中就追加进同一
+  // frame，遇到缺失即停止（上限 MAX_SHOT_IMAGES 张，避免无限探测）。因此
+  // x.png + x-2.png + x-3.png 和 x-1.png + x-2.png 两种命名都能整组加载：
+  // 基名存在时从 -1 开始探，且容忍 -1 缺失（兼容"基名 + -2"这种写法）；
+  // 基名不存在时把 x-1.png 提升为首图，再从 -2 往后探。
 
+  var MAX_SHOT_IMAGES = 24;
   var gallery = [];
 
+  // 'a/x.png' + 2 → 'a/x-2.png'。保留 ?query / #hash，无扩展名时直接追加。
+  function numberedSrc(src, n) {
+    var mark = src.search(/[?#]/);
+    var path = mark < 0 ? src : src.slice(0, mark);
+    var tail = mark < 0 ? '' : src.slice(mark);
+    var dot = path.lastIndexOf('.');
+    if (dot > path.lastIndexOf('/')) {
+      return path.slice(0, dot) + '-' + n + path.slice(dot) + tail;
+    }
+    return path + '-' + n + tail;
+  }
+
+  // 离屏探测一个地址是否为可解码图片。不落 DOM，失败无副作用。
+  function probeImage(src, done) {
+    var probe = new Image();
+    probe.addEventListener('load', function () { done(probe.naturalWidth > 0); }, { once: true });
+    probe.addEventListener('error', function () { done(false); }, { once: true });
+    probe.src = src;
+  }
+
   function initShots() {
-    document.querySelectorAll('.shot').forEach(function (shot) {
+    document.querySelectorAll('.shot').forEach(function (shot, slotIndex) {
       var img = shot.querySelector('img');
       var pending = shot.querySelector('.pending');
       var opener = shot.querySelector('.shot-open');
       if (!img) return;
 
+      var frame = shot.querySelector('.frame') || shot;
+      var base = img.getAttribute('src') || '';
+      // lightbox 顺序按「图位序号 × 100 + 组内序号」排，与页面顺序一致。
+      var order = (slotIndex + 1) * 100;
+
       var fail = function () {
         if (opener) opener.remove();
         else img.remove();
       };
-      var ok = function () {
+      // n：下一个待探测的编号；tolerateMiss：是否容忍这一个编号缺失后继续。
+      var ok = function (n, tolerateMiss) {
         if (pending) pending.remove();
-        registerShot(shot, img, opener);
+        registerShot(shot, img, opener, order);
+        probeSiblings(shot, frame, img, base, n, tolerateMiss, order);
+      };
+
+      // 基名缺失：尝试把 -1 提升为首图，让"全部带编号"的命名也能用。
+      // 不复用原 <img>（它还挂着初始 load 监听，换 src 会两条探测路径齐跑、
+      // 整组图片插两遍）；丢弃原元素，走统一的追加逻辑。
+      var promoteFirst = function () {
+        var first = numberedSrc(base, 1);
+        probeImage(first, function (found) {
+          if (!found) { fail(); return; }
+          if (pending) pending.remove();
+          fail(); // 移除含坏图的 opener 按钮
+          appendShotImage(shot, frame, img, first, 1, order);
+          probeSiblings(shot, frame, img, base, 2, false, order);
+        });
       };
 
       if (img.complete) {
         // naturalWidth 为 0 表示解码失败/文件不存在。
-        if (img.naturalWidth > 0) ok();
-        else fail();
+        if (img.naturalWidth > 0) ok(1, true);
+        else promoteFirst();
       } else {
-        img.addEventListener('load', ok, { once: true });
-        img.addEventListener('error', fail, { once: true });
+        img.addEventListener('load', function () { ok(1, true); }, { once: true });
+        img.addEventListener('error', promoteFirst, { once: true });
       }
     });
   }
 
-  function registerShot(shot, img, opener) {
+  // 顺序探测 base 的编号兄弟图，命中即追加；未命中就停（首个编号可容忍缺失）。
+  function probeSiblings(shot, frame, baseImg, base, n, tolerateMiss, order) {
+    if (frame.querySelectorAll('.shot-open').length >= MAX_SHOT_IMAGES) return;
+    var src = numberedSrc(base, n);
+    probeImage(src, function (found) {
+      if (!found) {
+        if (tolerateMiss) probeSiblings(shot, frame, baseImg, base, n + 1, false, order);
+        return;
+      }
+      appendShotImage(shot, frame, baseImg, src, n, order);
+      probeSiblings(shot, frame, baseImg, base, n + 1, false, order);
+    });
+  }
+
+  function appendShotImage(shot, frame, baseImg, src, n, order) {
+    var alt = baseImg.getAttribute('alt') || '';
+    var ordinal = frame.querySelectorAll('.shot-open').length + 1;
+    var opener = document.createElement('button');
+    opener.className = 'shot-open';
+    opener.type = 'button';
+    opener.setAttribute('aria-label', '放大截图' + (alt ? '：' + alt : '') + '（第 ' + ordinal + ' 张）');
+
+    var img = document.createElement('img');
+    img.setAttribute('src', src);
+    img.setAttribute('alt', alt ? alt + '（' + ordinal + '）' : '');
+    img.setAttribute('loading', 'lazy');
+    opener.appendChild(img);
+
+    frame.appendChild(opener);
+    frame.classList.add('is-multi');
+    markShotCount(frame);
+    registerShot(shot, img, opener, order + n);
+  }
+
+  // 在 chrome 条右侧标注这一组的张数（单张不标，避免噪音）。
+  function markShotCount(frame) {
+    var chrome = frame.querySelector('.chrome');
+    if (!chrome) return;
+    var badge = chrome.querySelector('.shot-count');
+    var total = frame.querySelectorAll('.shot-open').length;
+    if (total < 2) {
+      if (badge) badge.remove();
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'shot-count';
+      chrome.appendChild(badge);
+    }
+    badge.textContent = total + ' 张';
+  }
+
+  function registerShot(shot, img, opener, order) {
     if (!opener) return;
     var cap = shot.querySelector('figcaption');
-    var entry = { src: img.getAttribute('src'), alt: img.getAttribute('alt') || '', caption: cap ? cap.textContent.trim() : '' };
+    var entry = {
+      src: img.getAttribute('src'),
+      alt: img.getAttribute('alt') || '',
+      caption: cap ? cap.textContent.trim() : '',
+      order: order
+    };
     gallery.push(entry);
-    var index = gallery.length - 1;
-    opener.addEventListener('click', function () { openLightbox(index); });
+    opener.addEventListener('click', function () { openLightbox(entry); });
   }
 
   var lb = null;
@@ -672,9 +776,11 @@
     lb.querySelector('.lb-next').hidden = !multi;
   }
 
-  function openLightbox(index) {
+  function openLightbox(entry) {
     if (!lb) lb = buildLightbox();
-    lbIndex = index;
+    // 图片按加载完成先后入组，这里按页面顺序重排，保证左右翻页符合阅读顺序。
+    gallery.sort(function (a, b) { return a.order - b.order; });
+    lbIndex = Math.max(0, gallery.indexOf(entry));
     lastFocus = document.activeElement;
     renderLightbox();
     lb.hidden = false;

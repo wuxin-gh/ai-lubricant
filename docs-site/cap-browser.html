@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="浏览器控制能力详解：MV3 扩展把已登录的真实 Chrome 接入平台，12 个 CDP 工具、网页内 Agent 对话、两类 token 隔离。">
   <title>浏览器控制 · 能力详解 · Ai Lubricant</title>
-  <link rel="stylesheet" href="assets/docs.css?v=20260831-2"><script src="assets/docs.js?v=20260831-2" defer></script>
+  <link rel="stylesheet" href="assets/docs.css?v=20260831-3"><script src="assets/docs.js?v=20260831-3" defer></script>
 </head>
 <body>
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
@@ -12,10 +12,10 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>大模型网关</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -39,6 +39,7 @@
 </table></div>
 
 <h2 id="editor-share">功能：浏览器交给编辑器一起用</h2>
+<figure class="shot" data-shot="cap-browser/editor-share.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">浏览器交给编辑器一起用</span></div><button class="shot-open" type="button" aria-label="放大截图：浏览器交给编辑器一起用"><img src="assets/screenshots/cap-browser/editor-share.png" alt="浏览器交给编辑器一起用" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-browser/editor-share.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
 <tr><td>同一浏览器，两个使用者</td><td>CDP client 接入后，Agent（工具调用 / 网页内对话）与编辑器任务共用这条已登录的真实 Chrome 会话——不用为编辑器另开一套浏览器环境</td></tr>
 <tr><td>网页内 code_run</td><td>Agent 级 <code>browser_code_run_enabled</code> 开关打开后，网页内对话可在浏览器侧跑代码；带审批协调器（approval timeout 可配），关闭时直接拒绝并在文案里提示</td></tr>
@@ -46,6 +47,7 @@
 </tbody></table></div>
 
 <h2 id="tools">功能：12 个 CDP 工具</h2>
+<figure class="shot" data-shot="cap-browser/tools.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">12 个 CDP 工具</span></div><button class="shot-open" type="button" aria-label="放大截图：12 个 CDP 工具"><img src="assets/screenshots/cap-browser/tools.png" alt="12 个 CDP 工具" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-browser/tools.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>工具</th><th>能力</th></tr></thead><tbody>
 <tr><td><code>browser_get_tabs</code></td><td>列出已连接的浏览器标签页（ID/URL/标题）</td></tr>
 <tr><td><code>browser_scan</code></td><td>返回当前活动标签的优化 HTML/文本及标签列表</td></tr>
@@ -61,6 +63,7 @@
 <div class="note"><strong>新任务开新标签</strong>新任务或独立站点用 <code>browser_open_tab</code> 开新 tab，同站内跳转才用页内点击——避免把当前会话的上下文覆盖掉。</div>
 
 <h2 id="chat">功能：网页内直接和 Agent 对话</h2>
+<figure class="shot" data-shot="cap-browser/chat.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">网页内直接和 Agent 对话</span></div><button class="shot-open" type="button" aria-label="放大截图：网页内直接和 Agent 对话"><img src="assets/screenshots/cap-browser/chat.png" alt="网页内直接和 Agent 对话" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-browser/chat.png</code></div></div></figure>
 <p>一套 <code>chat_*</code> 帧协议复用同一条扩展 WebSocket，按帧 <code>type</code> 前缀与 CDP 驱动帧分流：</p>
 <div class="table-wrap"><table><thead><tr><th>帧</th><th>用途</th></tr></thead><tbody>
 <tr><td><code>chat_list_agents</code> / <code>chat_send</code> / <code>chat_abort</code></td><td>选择 Agent、发送消息、中断</td></tr>
@@ -70,12 +73,14 @@
 <p>每帧按连接身份校验：Agent 是否对该 client 授权、页面是否属于该 client（会话级隔离）。</p>
 
 <h2 id="tokens">功能：两类 token 不能混用</h2>
+<figure class="shot" data-shot="cap-browser/tokens.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">两类 token 不能混用</span></div><button class="shot-open" type="button" aria-label="放大截图：两类 token 不能混用"><img src="assets/screenshots/cap-browser/tokens.png" alt="两类 token 不能混用" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-browser/tokens.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>token</th><th>用途</th><th>绑定对象</th></tr></thead><tbody>
 <tr><td>连接 token</td><td>扩展 ↔ 平台的 WebSocket 握手</td><td>单个扩展连接</td></tr>
 <tr><td>MCP 访问 token</td><td>访问 <code>/mcp/cdp-bridge/sse</code></td><td>必须绑定具体 CDP client；未绑定报 "not authorized to operate any CDP client"</td></tr>
 </tbody></table></div>
 
 <h2 id="usage">怎么用</h2>
+<figure class="shot" data-shot="cap-browser/usage.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">怎么用</span></div><button class="shot-open" type="button" aria-label="放大截图：怎么用"><img src="assets/screenshots/cap-browser/usage.png" alt="怎么用" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-browser/usage.png</code></div></div></figure>
 <ol>
 <li>在 <code>/console/resources</code> 创建 CDP 客户端，拿到绑定该 client 的 MCP token。</li>
 <li>Chrome 安装 MV3 扩展并用连接 token 握手（使用隔离 Chrome profile，不连个人日常浏览器）。</li>

@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="LLM Server 能力详解：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一与四模式代理。">
-  <title>LLM Server · 能力详解 · Ai Lubricant</title>
-  <link rel="stylesheet" href="assets/docs.css?v=20260831-2"><script src="assets/docs.js?v=20260831-2" defer></script>
+  <meta name="description" content="大模型网关能力详解：同协议直通、客户端模板、多因子选路、九种冻结、双层重试、用量归一与四模式代理。">
+  <title>大模型网关 · 能力详解 · Ai Lubricant</title>
+  <link rel="stylesheet" href="assets/docs.css?v=20260831-3"><script src="assets/docs.js?v=20260831-3" defer></script>
 </head>
 <body>
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
@@ -12,10 +12,10 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>大模型网关</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -26,10 +26,10 @@
 </aside>
 <main class="main"><div class="topbar"><button id="theme-toggle" type="button">☾ 深色</button><button id="print-page" type="button">⎙ 打印</button></div>
 <article class="content">
-<header class="hero"><h1>LLM Server</h1><p class="desc">业务面对的是平台模型名和统一接口，而不是某一个供应商账号。协议适配、渠道选路、账号调度与异常切换由平台完成。</p></header>
+<header class="hero"><h1>大模型网关</h1><p class="desc">业务面对的是平台模型名和统一接口，而不是某一个供应商账号。协议适配、渠道选路、账号调度与异常切换由平台完成。</p></header>
 
 <div class="table-wrap"><table>
-<thead><tr><th>问题</th><th>普通中转</th><th>Ai Lubricant LLM Server</th></tr></thead>
+<thead><tr><th>问题</th><th>普通中转</th><th>Ai Lubricant 大模型网关</th></tr></thead>
 <tbody>
 <tr><td>协议转换丢字段</td><td>全部归一成内部格式再转出，thinking 签名、缓存标记被丢弃</td><td>同协议直接原样转发（直通），只有跨协议才做字段映射</td></tr>
 <tr><td>故障账号反复试</td><td>轮询/权重随机，故障账号被反复命中</td><td>多因子评分 + 冻结 + 熔断，评分全零直接回退或 429</td></tr>
@@ -40,6 +40,7 @@
 </table></div>
 
 <h2 id="entry">统一入口</h2>
+<figure class="shot" data-shot="cap-llm-server/entry.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">统一入口</span></div><button class="shot-open" type="button" aria-label="放大截图：统一入口"><img src="assets/screenshots/cap-llm-server/entry.png" alt="统一入口" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/entry.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>入口</th><th>协议</th><th>处理</th></tr></thead><tbody>
 <tr><td><code>/v1/chat/completions</code></td><td>OpenAI Chat</td><td>标准链路</td></tr>
 <tr><td><code>/v1/responses</code></td><td>OpenAI Responses</td><td>同协议直通 / 跨协议转换</td></tr>
@@ -49,6 +50,7 @@
 <p>每类都注册带 <code>/v1</code> 前缀和不带前缀两个路径。调用方式见 <a href="users-api.html">API 接入指南</a>。</p>
 
 <h2 id="passthrough">功能：同协议直通，不丢字段</h2>
+<figure class="shot" data-shot="cap-llm-server/passthrough.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">同协议直通，不丢字段</span></div><button class="shot-open" type="button" aria-label="放大截图：同协议直通，不丢字段"><img src="assets/screenshots/cap-llm-server/passthrough.png" alt="同协议直通，不丢字段" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/passthrough.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>客户端请求</th><th>上游渠道协议</th><th>平台行为</th></tr></thead><tbody>
 <tr><td>Anthropic Messages</td><td>Anthropic</td><td>原样直通，保留 thinking 签名与 cache_control</td></tr>
 <tr><td>Anthropic Messages</td><td>OpenAI</td><td>转为 OpenAI 请求，响应再转回 Anthropic 语义</td></tr>
@@ -58,6 +60,7 @@
 <div class="note"><strong>为什么这点值钱</strong>推理签名、缓存标记这类字段一旦在中转层被丢弃，上游的缓存命中和思考连续性就失效——账单和效果同时变差。</div>
 
 <h2 id="preset">功能：客户端模板</h2>
+<figure class="shot" data-shot="cap-llm-server/preset.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">客户端模板</span></div><button class="shot-open" type="button" aria-label="放大截图：客户端模板"><img src="assets/screenshots/cap-llm-server/preset.png" alt="客户端模板" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/preset.png</code></div></div></figure>
 <p>Claude Code、Codex、Cursor、Cline 等编码工具对上游有各自的请求约定。渠道可指定<strong>客户端模板</strong>，平台按目标客户端补齐协议、headers 和默认字段：</p>
 <div class="table-wrap"><table><thead><tr><th>预设</th><th>目标协议</th><th>补齐的默认字段（节选）</th></tr></thead><tbody>
 <tr><td><code>claude-code</code></td><td>Anthropic Messages</td><td>缓存标记、thinking 语义</td></tr>
@@ -73,6 +76,7 @@
 <div class="note"><strong>这是渠道侧配置，不是调用方负担</strong>客户端模板由管理员在渠道上配置。作为 API 调用方，你按标准协议请求即可。</div>
 
 <h2 id="monitor">功能：模型监控与模型列表自动更新</h2>
+<figure class="shot" data-shot="cap-llm-server/monitor.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">模型监控与模型列表自动更新</span></div><button class="shot-open" type="button" aria-label="放大截图：模型监控与模型列表自动更新"><img src="assets/screenshots/cap-llm-server/monitor.png" alt="模型监控与模型列表自动更新" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/monitor.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
 <tr><td>免费模型监控</td><td>对免费模型/免费账号做可用性与失败状态观察；免费模型不靠价格字段猜测，按真实上游返回判断</td></tr>
 <tr><td>模型列表刷新</td><td>渠道账号初始化、配置变更或手动刷新时同步上游模型列表；后台按 <code>model_refresh.interval_minutes</code> 周期自动刷新</td></tr>
@@ -81,6 +85,7 @@
 </tbody></table></div>
 
 <h2 id="selection">功能：多因子实时评分选路</h2>
+<figure class="shot" data-shot="cap-llm-server/selection.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">多因子实时评分选路</span></div><button class="shot-open" type="button" aria-label="放大截图：多因子实时评分选路"><img src="assets/screenshots/cap-llm-server/selection.png" alt="多因子实时评分选路" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/selection.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>评分维度</th><th>解决的实际问题</th></tr></thead><tbody>
 <tr><td>额度余量与限流余量</td><td>RPM/TPM/并发用尽的账号直接零分，不浪费一次尝试</td></tr>
 <tr><td>连续失败指数降权</td><td>失败越多权重越低（intelligent 0.8ⁿ、fast 0.7ⁿ），一次成功立即清零</td></tr>
@@ -96,6 +101,7 @@
 <div class="info"><strong>评分全零就不再试探</strong>所有候选被冻结、熔断或额度耗尽时不做恢复性探测，直接交给模型组回退或返回 429。</div>
 
 <h2 id="freeze">功能：多种冻结 + 双层限流重试</h2>
+<figure class="shot" data-shot="cap-llm-server/freeze.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">多种冻结 + 双层限流重试</span></div><button class="shot-open" type="button" aria-label="放大截图：多种冻结 + 双层限流重试"><img src="assets/screenshots/cap-llm-server/freeze.png" alt="多种冻结 + 双层限流重试" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/freeze.png</code></div></div></figure>
 <ul>
 <li><strong>四种冻结对象 × 多种周期：</strong>账号 / 账号+模型 / 渠道 / 渠道+模型四个对象维度，固定时长（含秒级 TTL）/ 当天 / 按周 / 按月 / 永久多种周期组合，可由状态码、响应头、错误码或模型匹配触发。</li>
 <li><strong>可配冻结策略（freeze_policy）：</strong>渠道级规则表，按状态码/响应头/错误码/模型自由组合匹配，还支持「失败时刷新冻结窗口」等开关——冻结方式不止九种预设，规则可自由扩展。</li>
@@ -106,6 +112,7 @@
 </ul>
 
 <h2 id="custom">功能：自定义代码渠道 + 多协议链路</h2>
+<figure class="shot" data-shot="cap-llm-server/custom.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">自定义代码渠道 + 多协议链路</span></div><button class="shot-open" type="button" aria-label="放大截图：自定义代码渠道 + 多协议链路"><img src="assets/screenshots/cap-llm-server/custom.png" alt="自定义代码渠道 + 多协议链路" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/custom.png</code></div></div></figure>
 <p>不标准的上游不用等平台发版：在渠道「源码」Tab 贴一个 spec 类即可接入，保存即热更新。只写要改变的部分，其余沿用配置驱动实现。</p>
 <div class="table-wrap"><table><thead><tr><th>可配置项</th><th>用途</th></tr></thead><tbody>
 <tr><td><a href="cap-code-channel.html"><strong>代码渠道（spec 类）</strong></a></td><td>贴 Python 类接任意上游：兼容接口、设备码、账密登录、非标 SSE、动态地址；13 类场景各有单钩子写法</td></tr>
@@ -119,6 +126,7 @@
 </tbody></table></div>
 
 <h2 id="proxy">功能：四种代理模式</h2>
+<figure class="shot" data-shot="cap-llm-server/proxy.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">四种代理模式</span></div><button class="shot-open" type="button" aria-label="放大截图：四种代理模式"><img src="assets/screenshots/cap-llm-server/proxy.png" alt="四种代理模式" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/proxy.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>模式</th><th>行为</th><th>典型场景</th></tr></thead><tbody>
 <tr><td><code>network</code></td><td>标准 HTTP/HTTPS 代理，支持账密注入</td><td>常规代理服务器</td></tr>
 <tr><td><code>url_prefix</code></td><td>把上游完整 URL 拼到前缀之后转发</td><td>Cloudflare Workers 类反代</td></tr>
@@ -143,9 +151,10 @@
 URL： https://proxy.example.com
 用户名：留空
 密码：留空</code></pre>
-<div class="warn"><strong>安全与兼容性</strong>Worker 必须限制可用来源、目标域名和请求方法，并妥善处理超时、响应头、SSE 流和错误状态；否则可能变成开放代理或泄露上游凭据。Cloudflare Worker 的出口 IP、配额、请求体/响应体限制和上游服务条款也需要单独确认。管理端「添加代理」弹框的 URL 前缀模式内嵌了同一份 Worker 源码与部署步骤。</div>
+<div class="warn"><strong>安全与兼容性</strong>Worker 必须限制可用来源、目标域名和请求方法，并妥善处理超时、响应头、SSE 流和错误状态；否则可能变成开放代理或泄露上游凭据。Cloudflare Worker 的出口 IP、配额、请求体/响应体限制和上游服务条款也需要单独确认。管理端「添加代理」弹框选中 URL 前缀模式时，会链接回本小节获取 Worker 源码与部署步骤。</div>
 
 <h2 id="usage">功能：用量口径归一</h2>
+<figure class="shot" data-shot="cap-llm-server/usage.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">用量口径归一</span></div><button class="shot-open" type="button" aria-label="放大截图：用量口径归一"><img src="assets/screenshots/cap-llm-server/usage.png" alt="用量口径归一" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/usage.png</code></div></div></figure>
 <ul>
 <li><strong>total = 输入 + 输出。</strong>缓存读、缓存写是输入 token 明细子集，不额外计入 total；不采信上游自报 total，一律用 prompt + completion 重算。</li>
 <li><strong>零 completion 兜底（协议无关）：</strong>usage 里 completion 为 0 但响应确有内容时，删除该 usage 让后续估算兜底。</li>
@@ -153,6 +162,7 @@ URL： https://proxy.example.com
 </ul>
 
 <h2 id="testing">功能：灵活测试配置与上游拒绝</h2>
+<figure class="shot" data-shot="cap-llm-server/testing.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">灵活测试配置与上游拒绝</span></div><button class="shot-open" type="button" aria-label="放大截图：灵活测试配置与上游拒绝"><img src="assets/screenshots/cap-llm-server/testing.png" alt="灵活测试配置与上游拒绝" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/testing.png</code></div></div></figure>
 <p>测活不是只发一句 "hi"。测试场景<strong>类型可自定义</strong>（默认八类：聊天/流式/工具/思考/多轮/图片/视频/语音，管理员可在「渠道配置 → 测试类型」增改），还能：</p>
 <ul>
 <li><strong>模拟真实客户端：</strong>测试时指定按哪种客户端形态发请求（claude-code / codex-cli / opencode 等），与真实流量同源，不是裸 curl。</li>
@@ -162,10 +172,11 @@ URL： https://proxy.example.com
 </ul>
 
 <h2 id="record">功能：请求级实时记录</h2>
+<figure class="shot" data-shot="cap-llm-server/record.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">请求级实时记录</span></div><button class="shot-open" type="button" aria-label="放大截图：请求级实时记录"><img src="assets/screenshots/cap-llm-server/record.png" alt="请求级实时记录" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/record.png</code></div></div></figure>
 <p>一次客户端调用对应一个 request_id，其下<strong>每次渠道尝试单独成行</strong>并按序编号：哪个账号试过、走什么路径、成功还是失败、首 Token 多久、各类 Token 各多少，都能按 request_id 追到完整序列。PostgreSQL 是权威存储；ClickHouse 只做大字段 payload 旁路双写，失败只丢批、不影响主链路。</p>
 
 <p><a href="architecture.html#gateway">技术白皮书：协议直通与选路熔断实现 →</a> · <a href="users-api.html">API 接入方式 →</a> · <a href="users-admin.html#channel-workflow">管理员渠道配置 →</a></p>
 
-<footer class="footer"><span><a href="screenshots.html">← 上一篇：实机界面</a></span><span><a href="cap-code-channel.html">下一篇：自定义代码渠道 →</a></span></footer>
+<footer class="footer"><span><a href="solutions.html">← 上一篇：场景方案</a></span><span><a href="cap-code-channel.html">下一篇：自定义代码渠道 →</a></span></footer>
 </article></main></div>
 </body></html>

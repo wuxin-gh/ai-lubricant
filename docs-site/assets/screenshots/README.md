@@ -1,6 +1,26 @@
 # 实机截图目录
 
-本目录收录 Ai Lubricant 当前版本管理端（`/manager`）的脱敏实机截图，共 45 张。资源按页面主题分目录，页面画廊为 `../screenshots.html`。
+本目录收录 Ai Lubricant 的脱敏实机截图。两类资源：
+
+## 1. 能力详解页的预留图位（约定路径）
+
+11 个 `cap-*.html` 的每个功能小节正下方各有一个图位，共 63 个。路径规则：
+
+```text
+<页面名去掉 .html>/<小节 id>.png
+例：cap-llm-server/passthrough.png   ← cap-llm-server.html #passthrough
+    cap-node/agent-safety.png        ← cap-node.html #agent-safety
+```
+
+把图片按此路径放进来即自动生效，无需改 HTML。若图片已在别处，也可以直接改页面上那个 `<figure class="shot">` 的 `src` / `data-shot` / `alt`。图片缺失时页面显示「截图待补」占位条并提示期望路径。
+
+**一个图位放多张**：在基名后加 `-1`、`-2`、`-3`…（如 `cap-llm-server/testing.png + testing-1.png + testing-2.png`，或从 `testing-1.png` 起全部编号），加载时按序自动追加进同一图位并显示张数；从缺的那个编号起停止（上限 24 张）。
+
+各页图位数：cap-llm-server 11、cap-code-channel 8、cap-editor 8、cap-device-control 7、cap-node 6、cap-agent 6、cap-browser 5、cap-security 4、cap-mail 3、cap-mobile 3、cap-resource-center 2。
+
+## 2. 既有管理端截图（按主题分目录，45 张）
+
+供手册页和上述图位取用。
 
 ## 目录清单
 

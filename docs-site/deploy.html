@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>生产部署 · Ai Lubricant</title>
-  <link rel="stylesheet" href="assets/docs.css?v=20260831-2"><script src="assets/docs.js?v=20260831-2" defer></script>
+  <link rel="stylesheet" href="assets/docs.css?v=20260831-3"><script src="assets/docs.js?v=20260831-3" defer></script>
 </head>
 <body>
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
@@ -11,10 +11,10 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>大模型网关</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -35,19 +35,36 @@
 <li>PostgreSQL 16 与 Redis 7 由 Compose 自动创建，无需预装。</li>
 </ul>
 
-<h2 id="clone">2. 拉取代码</h2>
-<pre><code>git clone --recursive https://gitee.com/xiongrun/ai-lubricant.git
-cd ai-lubricant</code></pre>
-<p>仓库带 5 个子模块（<code>node_server</code>、<code>nodes</code>、<code>user-frontend</code>、<code>mobile</code>、<code>device-control</code>），<strong>必须带 <code>--recursive</code></strong>，否则缺前端和节点源码，构建会失败。已克隆过的旧目录补一次：</p>
-<pre><code>git submodule update --init</code></pre>
+<h2 id="clone">2. 拉取代码与子模块</h2>
+<p>先克隆主仓，再显式同步并拉取子模块。不要只看主仓页面上的“关联仓库”——Git 实际拉取的是主仓 <code>.gitmodules</code> 记录的五个子仓。</p>
+<pre><code># 1. 主仓
+git clone https://gitee.com/xiongrun/ai-lubricant.git
+cd ai-lubricant
+
+# 2. 同步 .gitmodules，并拉取全部子模块
+git submodule sync --recursive
+git submodule update --init --recursive
+
+# 3. 确认五项前面没有 “-”
+git submodule status</code></pre>
+<p>主仓使用相对 submodule URL，从 Gitee 克隆时会按当前组织解析为以下仓库：</p>
+<div class="table-wrap"><table><thead><tr><th>目录</th><th>Gitee 仓库</th><th>构建用途</th></tr></thead><tbody>
+<tr><td><code>node_server</code></td><td><code>xiongrun/ai-lubricant-node-server</code></td><td>节点控制服务</td></tr>
+<tr><td><code>nodes</code></td><td><code>xiongrun/ai-lubricant-nodes</code></td><td>节点二进制与 Agent 运行时</td></tr>
+<tr><td><code>user-frontend</code></td><td><code>xiongrun/ai-lubricant-user-frontend</code></td><td>Web 管理端与用户门户</td></tr>
+<tr><td><code>mobile</code></td><td><code>xiongrun/ai-lubricant-mobile</code></td><td>手机客户端（服务端部署本身可不构建）</td></tr>
+<tr><td><code>device-control</code></td><td><code>xiongrun/ai-lubricant-device-control</code></td><td>Android/iOS 控制组件</td></tr>
+</tbody></table></div>
+<div class="warn"><strong>“关联仓库”不等于 Git 自动拉取</strong>这五个子仓必须在 Gitee 上真实存在，且当前账号有读取权限；否则 <code>git submodule update</code> 仍会失败。失败时先看命令输出的是哪个仓库 404/无权限，不要直接继续构建。</div>
+<div class="note"><strong>已克隆过的旧目录</strong>如果旧版本 <code>.gitmodules</code> 还是内网地址，先 <code>git pull</code>，再运行 <code>git submodule sync --recursive</code>，最后 <code>git submodule update --init --recursive</code>。</div>
 
 <h2 id="env">3. 配置 .env</h2>
 <pre><code>cp .env.example .env</code></pre>
 <p>最小必改项（其余字段保持默认即可启动）：</p>
 <div class="table-wrap"><table><thead><tr><th>变量</th><th>说明</th></tr></thead><tbody>
 <tr><td><code>POSTGRES_USER</code> / <code>POSTGRES_PASSWORD</code> / <code>POSTGRES_DATABASE</code></td><td>同时是 Compose 建库参数和应用连接参数，一处改两边生效。密码必须换成强密码。</td></tr>
-<tr><td><code>MONKEYCODE_COMPAT_ENABLED</code></td><td>要用 Web 管理端（<code>/manager</code>）和用户门户（<code>/console</code>）必须设 <code>true</code>。</td></tr>
-<tr><td><code>MONKEYCODE_BOOTSTRAP_ADMIN_EMAIL</code> / <code>_PASSWORD</code></td><td>首次启动幂等创建平台管理员；创建完成后从 .env 移除明文密码。</td></tr>
+<tr><td><code>AI_LUBRICANT_COMPAT_ENABLED</code></td><td>要用 Web 管理端（<code>/manager</code>）和用户门户（<code>/console</code>）必须设 <code>true</code>。</td></tr>
+<tr><td><code>AI_LUBRICANT_BOOTSTRAP_ADMIN_EMAIL</code> / <code>_PASSWORD</code></td><td>首次启动幂等创建平台管理员；创建完成后从 .env 移除明文密码。</td></tr>
 </tbody></table></div>
 <div class="warn"><strong>不要提交 .env</strong>里面有数据库密码、内部 token 和管理员密码。生产环境敏感值走 Secret 注入，全量字段见 <a href="env-vars.html">环境变量清单</a>。</div>
 <div class="info"><strong>Compose 暴露的调试端口</strong>PostgreSQL 映射到宿主 <code>15432</code>、Redis 到 <code>6479</code>，仅本机调试用；生产环境把它们从对外映射里去掉，只留内网。</div>
@@ -75,7 +92,9 @@ docker compose logs -f ai-lubricant</code></pre>
 
 <h2 id="ops">7. 日常运维</h2>
 <pre><code># 升级到最新版
-git pull && git submodule update
+git pull
+git submodule sync --recursive
+git submodule update --init --recursive
 docker compose up -d --build
 
 # 备份数据库（逻辑备份）

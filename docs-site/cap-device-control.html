@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Android/iOS 控制能力详解：device-control MCP 把手机接入平台，配对码换 token、WebSocket v0 协议、15 个操控命令；iOS 走 node-ios + go-ios + WebDriverAgent。">
   <title>Android/iOS 控制 · 能力详解 · Ai Lubricant</title>
-  <link rel="stylesheet" href="assets/docs.css?v=20260831-2"><script src="assets/docs.js?v=20260831-2" defer></script>
+  <link rel="stylesheet" href="assets/docs.css?v=20260831-3"><script src="assets/docs.js?v=20260831-3" defer></script>
 </head>
 <body>
 <button class="nav-toggle" id="nav-toggle" aria-expanded="false">☰ 打开文档导航</button>
@@ -12,10 +12,10 @@
 <aside class="sidebar">
   <div class="brand"><span class="dot">A</span> Ai Lubricant</div>
   <div class="nav-group">产品</div><nav>
-    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a><a href="screenshots.html"><span class="ic">▧</span>实机界面</a>
+    <a href="index.html"><span class="ic">⌂</span>产品首页</a><a href="solutions.html"><span class="ic">◎</span>场景方案</a>
   </nav>
   <div class="nav-group">能力详解</div><nav>
-    <a href="cap-llm-server.html"><span class="ic">⚖</span>LLM Server</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
+    <a href="cap-llm-server.html"><span class="ic">⚖</span>大模型网关</a><a href="cap-code-channel.html"><span class="ic">⌨</span>自定义代码渠道</a><a href="cap-agent.html"><span class="ic">⌘</span>Agent</a><a href="cap-editor.html"><span class="ic">▭</span>连接编辑器</a><a href="cap-node.html"><span class="ic">◇</span>节点</a><a href="cap-mobile.html"><span class="ic">▣</span>手机客户端</a><a href="cap-browser.html"><span class="ic">🌐</span>浏览器控制</a><a href="cap-device-control.html"><span class="ic">📲</span>Android/iOS 控制</a><a href="cap-mail.html"><span class="ic">✉</span>邮箱</a><a href="cap-security.html"><span class="ic">🛡</span>安全防护</a><a href="cap-resource-center.html"><span class="ic">🧰</span>资源中心</a>
   </nav>
   <div class="nav-group">操作手册</div><nav>
     <a href="guide-developer.html"><span class="ic">⌘</span>开发者</a><a href="users-admin.html"><span class="ic">♙</span>平台管理员</a><a href="guide-node.html"><span class="ic">◇</span>节点管理员</a><a href="users-mobile.html"><span class="ic">▣</span>移动端</a>
@@ -40,6 +40,7 @@
 </table></div>
 
 <h2 id="android-apk">功能：Android 控制 APK（非 ADB）</h2>
+<figure class="shot" data-shot="cap-device-control/android-apk.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">Android 控制 APK（非 ADB）</span></div><button class="shot-open" type="button" aria-label="放大截图：Android 控制 APK（非 ADB）"><img src="assets/screenshots/cap-device-control/android-apk.png" alt="Android 控制 APK（非 ADB）" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/android-apk.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>能力</th><th>行为</th></tr></thead><tbody>
 <tr><td>安装方式</td><td>把平台提供的控制 APK 安装到 Android 手机；不要求电脑安装 adb，不要求 USB 调试</td></tr>
 <tr><td>连接方式</td><td>APK 主动连接 <code>/mcp/device-control/ws/device</code>；蜂窝/WiFi 切换后自动重连</td></tr>
@@ -48,6 +49,7 @@
 </tbody></table></div>
 
 <h2 id="connect">接入步骤</h2>
+<figure class="shot" data-shot="cap-device-control/connect.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">接入步骤</span></div><button class="shot-open" type="button" aria-label="放大截图：接入步骤"><img src="assets/screenshots/cap-device-control/connect.png" alt="接入步骤" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/connect.png</code></div></div></figure>
 <ol>
 <li>在用户侧「我的工具」新建设备控制实例，生成一次性连接码。</li>
 <li>Android 手机安装并打开控制 APK，填写服务器地址与连接码。地址可填域名（<code>https://host</code>）或完整路径（<code>https://host/mcp/device-control</code>）。</li>
@@ -57,6 +59,7 @@
 <div class="danger"><strong>设备连接凭据 ≠ MCP 访问 token</strong>APK 用设备凭据连 WebSocket；Agent 调用 MCP 用独立的 MCP token。二者不能混用，设备凭据只存 sha256。</div>
 
 <h2 id="commands">功能：15 个操控命令</h2>
+<figure class="shot" data-shot="cap-device-control/commands.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">15 个操控命令</span></div><button class="shot-open" type="button" aria-label="放大截图：15 个操控命令"><img src="assets/screenshots/cap-device-control/commands.png" alt="15 个操控命令" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/commands.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th>命令</th><th>行为</th></tr></thead><tbody>
 <tr><td><code>get_screen_state</code></td><td>读取屏幕树/当前状态（只读，可并发）</td></tr>
 <tr><td><code>tap</code> / <code>long_press</code> / <code>double_tap</code></td><td>点击 / 长按 / 双击坐标或节点</td></tr>
@@ -70,6 +73,7 @@
 <div class="note"><strong>串行与并发</strong>会改 UI 状态的命令按顺序串行执行；<code>get_screen_state</code> 与 <code>list_apps</code> 是只读例外，可并发。v0 故意排除音量/电源键。</div>
 
 <h2 id="protocol">功能：WebSocket v0 协议</h2>
+<figure class="shot" data-shot="cap-device-control/protocol.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">WebSocket v0 协议</span></div><button class="shot-open" type="button" aria-label="放大截图：WebSocket v0 协议"><img src="assets/screenshots/cap-device-control/protocol.png" alt="WebSocket v0 协议" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/protocol.png</code></div></div></figure>
 <p>设备打开 WS 到 <code>/mcp/device-control/ws/device</code>，握手双方带 <code>protocol_version</code>，服务端权威——不匹配直接 close 4004。</p>
 <div class="table-wrap"><table><thead><tr><th>方向</th><th>帧</th></tr></thead><tbody>
 <tr><td>设备 → 服务端</td><td><code>register</code>（登记设备与 capabilities）、<code>heartbeat</code>、<code>call-response</code>（命令结果）、<code>event</code>（capabilities-changed / control-revoked）</td></tr>
@@ -85,9 +89,11 @@
 </tbody></table></div>
 
 <h2 id="liveness">机制：新连接踢旧</h2>
+<figure class="shot" data-shot="cap-device-control/liveness.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">新连接踢旧</span></div><button class="shot-open" type="button" aria-label="放大截图：新连接踢旧"><img src="assets/screenshots/cap-device-control/liveness.png" alt="新连接踢旧" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/liveness.png</code></div></div></figure>
 <p>安卓半开连接频繁（doze、蜂窝/WiFi 切换、进程被回收都不发 TCP FIN）。协议用<strong>新连接踢旧</strong>（旧连接 close 4009）而不是拒绝式，避免"服务端以为还连着、设备怎么都连不上"。吊销即断：用户删除/轮换设备凭据后活连接必须当场断（close 4003），不等心跳超时。</p>
 
 <h2 id="ios">iOS：node-ios 独立二进制</h2>
+<figure class="shot" data-shot="cap-device-control/ios.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">iOS：node-ios 独立二进制</span></div><button class="shot-open" type="button" aria-label="放大截图：iOS：node-ios 独立二进制"><img src="assets/screenshots/cap-device-control/ios.png" alt="iOS：node-ios 独立二进制" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/ios.png</code></div></div></figure>
 <p>iOS 走 <strong>node-ios</strong>（<code>nodes/ios</code>），用 go-ios + WebDriverAgent 驱动一台或多台 iPhone（USB/LAN），对服务端在线上与 Android App 不可区分：</p>
 <div class="table-wrap"><table><thead><tr><th>命令</th><th>用途</th></tr></thead><tbody>
 <tr><td><code>node-ios pair --server URL --code CODE --udid X</code></td><td>兑换配对码（纯 HTTP，无需连真机），写 0600 凭据并登记设备</td></tr>
@@ -96,6 +102,7 @@
 <div class="warn"><strong>两套栈不要混淆</strong>「节点」(<a href="cap-node.html">cap-node</a>) 主动连 NodeConnect、TOTP 鉴权、跑 CLI/终端/代理；「Android/iOS 控制」(本页) 由 Android 控制 APK 或 node-ios 主动连 device-control WS，读屏并下发操控命令。协议、鉴权、用途都不同，是两套独立栈。</div>
 
 <h2 id="diff">与 CDP 桥接的结构差异</h2>
+<figure class="shot" data-shot="cap-device-control/diff.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">与 CDP 桥接的结构差异</span></div><button class="shot-open" type="button" aria-label="放大截图：与 CDP 桥接的结构差异"><img src="assets/screenshots/cap-device-control/diff.png" alt="与 CDP 桥接的结构差异" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-device-control/diff.png</code></div></div></figure>
 <div class="table-wrap"><table><thead><tr><th></th><th>CDP 浏览器桥接</th><th>device-control 手机</th></tr></thead><tbody>
 <tr><td>结构层级</td><td>client → user → pages（一浏览器扇出多标签）</td><td>device_id → DeviceContext（一台手机一个端点，无第三层）</td></tr>
 <tr><td>结果等待</td><td>同步轮询</td><td>asyncio.Future 按 request_id 配对</td></tr>

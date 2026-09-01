@@ -1100,6 +1100,20 @@ body.has-jump-nav .toc { display: none; }
   text-overflow: ellipsis;
 }
 
+/* 一组多张时由脚本插入的张数标注，推到 chrome 条右端 */
+.shot .chrome .shot-count {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
 /* 图片按钮：有图时点击放大 */
 .shot .shot-open {
   display: block;
@@ -1109,6 +1123,11 @@ body.has-jump-nav .toc { display: none; }
   background: none;
   cursor: zoom-in;
   line-height: 0;
+}
+
+/* 同一图位的第 2 张起：用细分隔线区隔，避免糊成一张长图 */
+.shot .frame.is-multi .shot-open + .shot-open {
+  border-top: 1px solid var(--border);
 }
 
 .shot img {

@@ -14,7 +14,6 @@
 
 - `index.html`：产品首页、完整能力中心与交互能力图谱
 - `solutions.html`：企业模型入口、AI 开发交付、自有节点、工具自动化、私有化
-- `screenshots.html`：完整产品界面画廊与截图采集规范
 
 ### 能力详解
 
@@ -96,7 +95,21 @@ npx wrangler pages deploy docs-site --branch=master
 
 ## 实机截图
 
-当前已收录 45 张管理端（`/manager`）实机截图，按页面主题存放在：
+没有独立画廊页。11 个能力详解页的**每个功能小节**（`<h2>`）正下方预留一个图位，共 63 个，图片路径按「页面名 / 小节 id」约定生成，图片文件放进去即生效：
+
+```text
+assets/screenshots/<页面名去掉 .html>/<小节 id>.png
+例：assets/screenshots/cap-llm-server/passthrough.png   ← cap-llm-server.html #passthrough
+    assets/screenshots/cap-node/agent-safety.png        ← cap-node.html #agent-safety
+```
+
+图位是 `<figure class="shot" data-shot="…">`，图片缺失时显示「截图待补」占位条并附上期望路径；加载成功后占位条由 `assets/docs.js` 自动移除，图片接入 Lightbox。要换成别的图片，直接改这个 figure 里的 `src`（以及 `data-shot`、`alt`）即可，不必迁移文件。
+
+**一个图位放多张**：在基名后加 `-1`、`-2`、`-3`… 依次命名，页面加载时会按序探测并全部追加进同一图位，右上角显示张数，Lightbox 里可左右翻页。两种写法都行：`passthrough.png + passthrough-2.png + passthrough-3.png`，或全部编号 `passthrough-1.png + passthrough-2.png`；从缺的那个编号起停止探测（单个图位上限 24 张）。
+
+各页图位数：cap-llm-server 11、cap-code-channel 8、cap-editor 8、cap-device-control 7、cap-node 6、cap-agent 6、cap-browser 5、cap-security 4、cap-mail 3、cap-mobile 3、cap-resource-center 2。
+
+另有 45 张既有管理端（`/manager`）实机截图，按页面主题分目录存放，供手册页和上述图位取用：
 
 ```text
 docs-site/assets/screenshots/
@@ -113,7 +126,7 @@ docs-site/assets/screenshots/
 └── tunnel-schemes/  隧道方案
 ```
 
-文件名使用小写、短横线的语义化命名（如 `nodes/nodes-list.png`），发布时必须保留目录结构。新增或替换截图时需同步更新对应页面的 `src`、`alt` 与图注，并先完成脱敏审核；当前资产集不含 Console、Agent、编辑器或移动端界面，不得用管理端截图冒充。详见 `assets/screenshots/README.md`。
+文件名使用小写、短横线的语义化命名（如 `nodes/nodes-list.png`），发布时必须保留目录结构。新增或替换截图时需同步更新对应 figure 的 `src`、`alt` 与图注，并先完成脱敏审核；不得用管理端截图冒充 Console、Agent、编辑器或移动端界面。详见 `assets/screenshots/README.md`。
 
 截图发布前必须检查并遮盖：
 
