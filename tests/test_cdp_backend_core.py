@@ -12,7 +12,14 @@ from mcp_builtin.cdp_bridge.TMWebDriver import TMWebDriver, TabBusyError, TabLea
 from mcp_builtin.cdp_bridge import server as cdp_server
 from mcp_runtime.builtin_plugins import cdp_bridge_plugin
 from mcp_runtime.plugin_loader import PluginContext, current_request_token
-from mcp_runtime.sse_gateway import _authenticate_ext_frame, _chat_identity, _handle_chat_frame, _owned_chat_page
+from mcp_runtime.sse_gateway import (
+    _authenticate_ext_frame,
+    _chat_identity,
+    _handle_chat_frame,
+    _owned_chat_page,
+    _route_ext_frame,
+)
+import mcp_runtime.sse_gateway as sse_gateway
 import mcp_plugin_store
 from fastapi import HTTPException
 
@@ -210,7 +217,56 @@ def test_extension_contract_authenticates_before_tabs_and_removes_legacy_token()
     assert "clearAuthTimer();" in background
 
 
-def test_chat_identity_comes_only_from_authenticated_adapter():
+def test_ext_frame_router_replies_pong_and_routes_driver_frames():
+    async def scenario():
+        driver = TMWebDriver(clients=[client_row()], external_ws=True)
+        ws, adapter = FakeWebSocket(), FakeClient()
+        driver.bind_client(adapter, driver.authenticate_client("secret"))
+        await _route_ext_frame(json.dumps({"type": "ping"}), ws, adapter, driver)
+        assert ws.frames[-1] == {"type": "pong", "protocol": 2}
+        await _route_ext_frame(json.dumps({
+            "type": "tabs_update",
+            "tabs": [{"id": 12, "url": "https://example.test"}],
+        }), ws, adapter, driver)
+        assert set(driver.get_context("7").sessions) == {"7:12"}
+        assert len(ws.frames) == 1
+
+    asyncio.run(scenario())
+
+
+def test_ext_frame_router_forwards_chat_frames(monkeypatch):
+    async def scenario():
+        ws, adapter = FakeWebSocket(), FakeClient()
+        adapter._user_id, adapter._client_id, adapter._client_alias = 3, "7", "Chrome"
+        monkeypatch.setattr(mcp_plugin_store, "list_agents_for_cdp_client", lambda cid: _coro([{"id": 5}]))
+        await _route_ext_frame(json.dumps({"type": "chat_list_agents", "reqId": "r1"}), ws, adapter, None)
+        assert ws.frames[-1] == {"type": "chat_agents", "reqId": "r1", "agents": [{"id": 5}]}
+
+    asyncio.run(scenario())
+
+
+def test_extension_detects_half_open_socket_and_refreshes_chat_panel():
+    bridge_dir = Path(cdp_server.__file__).with_name("tmwd_cdp_bridge")
+    background = bridge_dir.joinpath("background.js").read_text(encoding="utf-8")
+    assert "const PONG_TIMEOUT_MS = 60000" in background
+    assert "lastFrameAt = Date.now()" in background
+    assert "Date.now() - lastFrameAt > PONG_TIMEOUT_MS" in background
+    assert "const dead = markDisconnected();" in background
+    assert "function markDisconnected" in background
+    assert "failPendingChatRequests(" in background
+    assert "桥接连接已断开，请稍后重试" in background
+
+    panel = bridge_dir.joinpath("content.js").read_text(encoding="utf-8")
+    assert 'id="refreshChat"' in panel
+    assert "onRefreshChat" in panel
+    assert "data.type === 'error'" in panel
+
+    gateway_src = Path(sse_gateway.__file__).read_text(encoding="utf-8")
+    assert "def _is_ping_frame" in gateway_src
+    assert '"pong"' in gateway_src
+
+
+
     adapter = FakeClient()
     adapter._user_id, adapter._client_id, adapter._client_alias = 3, "7", "Work Chrome"
     identity = _chat_identity(adapter, {

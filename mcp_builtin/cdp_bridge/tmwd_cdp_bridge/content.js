@@ -1810,6 +1810,16 @@ async function handle(el) {
     els.drawerList.innerHTML = '<div class="drawer-empty">加载中…</div>';
     const res = await sendChat('chat_list_conversations', {}, () => {});
     state.loadingSessions = false;
+    // 桥接断开等失败：明示原因而不是误导性的「还没有会话」；再点刷新即可重试。
+    if (res && res.type === 'error') {
+      state.sessions = [];
+      const err = document.createElement('div');
+      err.className = 'drawer-empty';
+      err.textContent = res.message || '会话列表加载失败，请稍后重试';
+      els.drawerList.innerHTML = '';
+      els.drawerList.appendChild(err);
+      return;
+    }
     state.sessions = (res && Array.isArray(res.conversations)) ? res.conversations : [];
     renderSessions();
   }
@@ -1916,7 +1926,18 @@ async function handle(el) {
     if (state.sending || !convId) return;
     stopStreamWatch();
     const data = await sendChat('chat_load_conversation', { conversationId: convId }, () => {});
-    if (!data || !data.conversation) return;
+    // 失败可见：以前静默 return，断流后用户点了会话什么都没发生还以为面板坏了。
+    // 抽屉此刻盖着面板，footer 的 hint 看不见，错误要同时写进抽屉列表。
+    if (!data || data.type === 'error' || !data.conversation) {
+      const msg = (data && data.message) || '会话载入失败，请稍后重试';
+      els.hint.textContent = msg;
+      els.drawerList.innerHTML = '';
+      const err = document.createElement('div');
+      err.className = 'drawer-empty';
+      err.textContent = msg;
+      els.drawerList.appendChild(err);
+      return;
+    }
     state.conversationId = data.conversation.id || convId;
     writePanelState({ conversationId: state.conversationId, agentId: state.selectedAgent });
     // Agent 跟随会话，避免历史会话与当前所选 agent 错配；换 agent 要重拉模型列表。

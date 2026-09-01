@@ -5962,6 +5962,37 @@ class PostgresClient:
                     selection_strategy=selection_strategy,
                 )
 
+    @classmethod
+    async def update_task_key_model_whitelist(
+        cls, key_id: int, model_whitelist: list[str] | None
+    ) -> bool:
+        """Update ONLY a task child key's model whitelist.
+
+        The generic update_api_key rewrites omitted fields (name/rate_limit/
+        thinking_config), so the task add-model flow must not use it. This
+        targeted transaction also enforces the parent whitelist subset rule.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT id, parent_id FROM api_keys WHERE id=$1", int(key_id)
+                )
+                if not row:
+                    return False
+                cleaned = cls._clean_key_ids(model_whitelist)
+                if row["parent_id"]:
+                    parent = await conn.fetchrow(
+                        "SELECT model_whitelist FROM api_keys WHERE id=$1", int(row["parent_id"])
+                    )
+                    if parent and parent["model_whitelist"]:
+                        parent_whitelist = cls._clean_key_ids(parent["model_whitelist"])
+                        cleaned = [model for model in cleaned if model in parent_whitelist]
+                await conn.execute(
+                    "UPDATE api_keys SET model_whitelist=$2::jsonb WHERE id=$1",
+                    int(key_id), cls._dumps(cleaned),
+                )
+        return True
+
 
     @classmethod
     async def create_review_child_api_key(

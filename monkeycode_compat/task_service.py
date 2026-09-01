@@ -888,7 +888,7 @@ class TaskService:
         if api_key_copy and not req.get("_session_llm"):
             req = {
                 **req,
-                "_session_llm": self._task_llm_config(req, task, api_key_copy["key"]),
+                "_session_llm": await self._task_llm_config(req, task, api_key_copy["key"]),
             }
 
         try:
@@ -1087,29 +1087,15 @@ class TaskService:
             "usage_limit": key_copy.get("usage_limit") or {},
         }
 
-    def _task_llm_config(self, req: dict, task: Task, plaintext_key: str) -> dict:
-        """Build the gateway LLM config for a public task runtime.
-
-        Points the provider CLI at this server's gateway with the task child
-        key so every upstream request is authenticated + attributed to this
-        Task. The plaintext key never leaves this in-memory request flow.
-        """
+    async def _task_llm_config(self, req: dict, task: Task, plaintext_key: str) -> dict:
+        """Build the gateway LLM config for a public task runtime."""
         from . import config
 
-        # MUST be the gateway origin (where /v1/messages lives), NOT
-        # node_server_public_url — that is the node CONTROL plane (Connect RPC on
-        # :8003), which serves no /v1 at all. Pointing the runtime there made every
-        # agent request 404: the provider CLI got ANTHROPIC_BASE_URL=<control>/v1,
-        # so no request ever reached the gateway, nothing was written to
-        # request_logs, and the task sat "运行中" forever with no output.
         origin = (config.settings.gateway_public_url or "").strip().rstrip("/")
-        # The Anthropic SDK appends ``/v1/messages`` itself, so its base URL
-        # must be the gateway origin. Supplying ``<origin>/v1`` makes it call
-        # ``/v1/v1/messages`` and FastAPI correctly returns 405. OpenAI/Codex
-        # clients, by contrast, expect the conventional ``/v1`` base prefix.
         endpoint = origin if task.provider == "claude" else (f"{origin}/v1" if origin else "")
-        models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
-        active_model = models[0] if models else str(req.get("model_id") or "")
+        # 快照为空（不限制）时由 Key 允许集合解析默认模型；不依赖 provider CLI
+        # 自己的默认值（它可能不是网关可路由模型）。
+        active_model = await self._resolve_task_active_model(task, req)
         effort = _task_reasoning_effort(task)
         extra = {"REASONING_EFFORT": effort} if effort else {}
         return {
@@ -1510,7 +1496,7 @@ class TaskService:
                 "_session_mcps": list(current.mcp_config or []),
                 "_session_plugins": list(current.plugin_config or []),
             }
-            req["_session_llm"] = self._task_llm_config(
+            req["_session_llm"] = await self._task_llm_config(
                 req, current, str(key_row["key"])
             )
 
@@ -2260,15 +2246,17 @@ class TaskService:
     ) -> dict:
         """Push one human turn to the node with the current model/mode/llm snapshot."""
         client = get_local_node_client()
-        models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
-        active_model = models[0] if models else ""
+        active_model = await self._resolve_task_active_model(task, {})
         llm = None
         if task.api_key_id:
             from db import PostgresClient
 
             key_row = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
             if key_row and key_row.get("key"):
-                llm = self._task_llm_config({}, task, str(key_row["key"]))
+                # 把已解析的默认模型传下去，保证本帧 model 与 llm.model 完全一致。
+                llm = await self._task_llm_config(
+                    {"model_id": active_model}, task, str(key_row["key"])
+                )
         try:
             result = await client.send_session_input(
                 node_session_id,
@@ -2446,32 +2434,101 @@ class TaskService:
     async def switch_task_model(
         self, user_id: str, task_id: str, model_id: str, *, role: str | None = None
     ) -> dict:
-        """Switch the active model of a running task.
+        """Switch the active model of a Task's explicitly-added model set.
 
-        The model is persisted as the head of ``models_snapshot``; the next
-        ``send_session_input`` carries it to the node, so the runtime picks up
-        the new model on the next turn without an LLM reconfigure (which would
-        need the plaintext child key we do not keep). A live runtime is not
-        required — the change takes effect on the next message or restart.
+        快照非空 = 只能在已添加集合内切换；集合外目标直接失败，绝不静默回退
+        （静默回退曾导致接口 200、toast 成功，但实际模型和 UI 都没变）。快照为空
+        = 不限制，首次切换即以该模型建立集合并同步收窄任务子 Key 白名单。
         """
         task = await self._owned_task_or_raise(user_id, task_id, role)
         model_id = (model_id or "").strip()
         if not model_id:
             raise ValueError("model_required")
-        # 写入边界校验：用任务实际执行 Key（child key 优先，回退 parent key），
-        # 拒绝内部/不可供给/被 Key 禁止的模型，避免下条消息在网关阶段才失败。
-        validate_key = task.api_key_id or task.parent_api_key_id
-        # 选中模型必须落在 models_snapshot 头部：send_task_message / _task_llm_config
-        # 都按 models[0] 取活跃模型。过去只在模型不在列表时才 insert(0)——切换到
-        # 列表里已有的模型时头部不变，下一轮仍用旧模型，前端显示也停在原地。
         snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
+        if snapshot and model_id not in snapshot:
+            raise ValueError("model_not_available_for_key")
+        validate_key = task.api_key_id or task.parent_api_key_id
         models = [model_id] + [m for m in snapshot if m != model_id]
-        models, model_id = await _validate_models_for_key(
+        models, resolved = await _validate_models_for_key(
             validate_key, models, active_model=model_id
         )
+        # _validate_models_for_key 会在目标被过滤时回退 legal[0]；switch 不能把
+        # 这种回退当成功。
+        if resolved != model_id:
+            raise ValueError("model_not_available_for_key")
         task.models_snapshot = models
         await task.save(update_fields=["models_snapshot", "updated_at"])
+        if not snapshot and task.api_key_id:
+            from db import PostgresClient
+
+            await PostgresClient.update_task_key_model_whitelist(int(task.api_key_id), models)
+            await self._refresh_api_key_snapshot()
         return {"task_id": str(task.id), "model_id": model_id, "models": models}
+
+    async def add_task_models(
+        self, user_id: str, task_id: str, model_ids: list[str], *, role: str | None = None
+    ) -> dict:
+        """Append models to the Task's explicitly-added set.
+
+        候选按创建任务时的父 API Key 校验；合法者追加在尾部、不移动头部活跃
+        模型，并同步更新任务子 Key 白名单。快照为空（不限制）时本次添加建立
+        初始集合，首个新模型成为活跃模型。
+        """
+        task = await self._owned_task_or_raise(user_id, task_id, role)
+        candidates: list[str] = []
+        for raw in model_ids or []:
+            name = str(raw or "").strip()
+            if name and name not in candidates:
+                candidates.append(name)
+        if not candidates:
+            raise ValueError("model_required")
+        validate_key = task.parent_api_key_id or task.api_key_id
+        legal, _ = await _validate_models_for_key(validate_key, candidates, active_model=None)
+        snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
+        merged = list(snapshot)
+        for model in legal:
+            if model not in merged:
+                merged.append(model)
+        task.models_snapshot = merged
+        await task.save(update_fields=["models_snapshot", "updated_at"])
+        if task.api_key_id:
+            from db import PostgresClient
+
+            await PostgresClient.update_task_key_model_whitelist(int(task.api_key_id), merged)
+            await self._refresh_api_key_snapshot()
+        return {"task_id": str(task.id), "models": merged}
+
+    async def _resolve_task_active_model(self, task: Task, req: dict) -> str:
+        """Resolve the model for the next turn; empty snapshot means unrestricted.
+
+        快照为空且调用方未指定模型时，从「该任务 Key 允许 ∩ 当前可供给」取第
+        一个稳定候选，避免 provider CLI 默认模型不可路由时首轮 404。
+        """
+        models = task.models_snapshot if isinstance(task.models_snapshot, list) else []
+        active = models[0] if models else str(req.get("model_id") or "").strip()
+        if active:
+            return active
+        try:
+            from rate_limiter import ModelClientPool
+            from model_catalog import is_internal_model_id
+            from db import PostgresClient
+            import config as gateway_config
+
+            key_id = task.api_key_id or task.parent_api_key_id
+            if not key_id:
+                return ""
+            key_row = await PostgresClient.get_api_key_by_id(int(key_id))
+            if not key_row or key_row.get("disabled") or not str(key_row.get("key") or "").strip():
+                return ""
+            api_key = str(key_row["key"])
+            for candidate in ModelClientPool.available_model_ids():
+                if is_internal_model_id(candidate):
+                    continue
+                if await gateway_config.Config.api_key_allows_model(api_key, candidate):
+                    return candidate
+        except Exception:
+            logger.warning("[monkeycode-compat] task {} default model resolve failed", task.id)
+        return ""
 
     async def task_events(self, user_id: str, task_id: str, *, role: str | None = None):
         """Yield decoded runtime events for a task (async generator).
@@ -2883,7 +2940,7 @@ class TaskService:
         # Best-effort live runtime reconfigure. If the runtime is offline the
         # Task keeps its old key; the staged replacement is rolled back.
         node_session_id = (task.node_session_id or "").strip()
-        llm = self._task_llm_config({}, task, staged["key"])
+        llm = await self._task_llm_config({}, task, staged["key"])
         if node_session_id:
             try:
                 client = get_local_node_client()

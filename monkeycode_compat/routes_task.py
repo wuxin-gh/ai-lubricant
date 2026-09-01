@@ -591,11 +591,48 @@ async def switch_task_model(
     except ValueError as exc:
         reason = str(exc)
         status = 404 if reason == "task_not_found" else 400
-        detail = "任务不存在" if status == 404 else "请选择一个模型"
+        detail = {
+            "task_not_found": "任务不存在",
+            "model_required": "请选择一个模型",
+            "model_not_available_for_key": "目标模型不在任务可用范围内，请先通过「添加模型」加入",
+            "parent_api_key_invalid": "任务 API Key 不可用，无法校验模型",
+        }.get(reason, "切换模型失败")
         raise HTTPException(status_code=status, detail=detail) from exc
     await audit_user_action(
         request, user, "task.model_switch",
         request_body={"task_id": task_id, "model_id": body.model_id}, response=result,
+    )
+    return result
+
+
+class TaskModelsAddReq(BaseModel):
+    models: list[str]
+
+
+@router.post("/{task_id}/models")
+async def add_task_models(
+    task_id: str,
+    body: TaskModelsAddReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    try:
+        result = await task_service.add_task_models(
+            str(user.id), task_id, body.models, role=user.role
+        )
+    except ValueError as exc:
+        reason = str(exc)
+        status = 404 if reason == "task_not_found" else 400
+        detail = {
+            "task_not_found": "任务不存在",
+            "model_required": "请至少选择一个模型",
+            "model_not_available_for_key": "所选模型不在该 API Key 可用范围内",
+            "parent_api_key_invalid": "任务 API Key 不可用，无法校验模型",
+        }.get(reason, "添加模型失败")
+        raise HTTPException(status_code=status, detail=detail) from exc
+    await audit_user_action(
+        request, user, "task.models.add",
+        request_body={"task_id": task_id, "models": body.models}, response=result,
     )
     return result
 
