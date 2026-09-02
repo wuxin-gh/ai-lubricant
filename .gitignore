@@ -49,6 +49,9 @@ dist/
 .baseline_check/
 .codegraph/
 .opencode/
+# agency-agents 转换脚本的源缓存与产物（script/convert_agency_agents.py 可重建）
+data/agency-agents-src/
+data/agency-agents-prompts/
 # 本地虚拟环境与 Cloudflare Pages 本地状态（可重建，不入库）
 .venv/
 .wrangler/

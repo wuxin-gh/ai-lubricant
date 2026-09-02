@@ -16,7 +16,7 @@ from typing import Any, Literal, Optional
 from urllib.parse import quote, urlsplit, urlparse
 
 from fastapi import APIRouter, Body, HTTPException, Header, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from loguru import logger
 
 import config
@@ -69,6 +69,10 @@ CONFIG_FILE = repo_root() / "config.json"
 CONFIG_STORE = config.CONFIG_STORE
 
 router = APIRouter(prefix="/admin")
+
+# 无前缀路由：上游只回调 127.0.0.1:{port}/oauth/callback 的桌面客户端型 OAuth（CodeArts
+# 那类）需要一个根级落点，/admin 前缀装不下。由 main.py 在 SPA catch-all 之前挂载。
+loopback_router = APIRouter()
 
 # 非激活方案在内存快照里派生组条目时用的名字分隔符（与 model_catalog.SCHEME_GROUP_SEP 一致）。
 # 组名/别名/方案名不得含此串，否则会与派生条目撞名——校验层直接拒绝。
@@ -221,6 +225,27 @@ def _build_scanner_instance(provider_name: str, cfg: dict, account: dict | None 
     return inst
 
 
+def _accepts_extra_arg(fn, base_count: int) -> bool:
+    """Whether a bound callable takes one more positional arg beyond ``base_count``.
+
+    ``poll_device_flow`` / ``begin_device_flow`` gained a trailing optional
+    ``auth_context``. Built-in providers and older code-channel adapters still use the
+    original signature, so probe before passing it — never call-and-retry on TypeError,
+    which would replay a hook that raised TypeError from its own body.
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    slots = 0
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            slots += 1
+    return slots > base_count
+
+
 async def _poll_one_auth_task(state: str, record: dict):
     """对单个 device_code 任务执行一次轮询，结果写回 state_data。"""
     provider_name = record.get("provider", "")
@@ -238,7 +263,12 @@ async def _poll_one_auth_task(state: str, record: dict):
     try:
         cfg = await _read_provider_config(provider_name)
         inst = _build_scanner_instance(provider_name, cfg, record.get("account") or {}, cache_key=f"{provider_name}:{state}")
-        result = await asyncio.wait_for(inst.poll_device_flow(poll_params), timeout=30)
+        auth_context = record.get("auth_context")
+        poll = inst.poll_device_flow
+        coro = (poll(poll_params, auth_context)
+                if auth_context is not None and _accepts_extra_arg(poll, 1)
+                else poll(poll_params))
+        result = await asyncio.wait_for(coro, timeout=30)
     except asyncio.TimeoutError:
         logger.warning(f"[auth-scanner] poll timeout provider={provider_name} state={state}")
         record["next_poll_at"] = now + max(int(record.get("interval") or 5), 1)
@@ -257,6 +287,8 @@ async def _poll_one_auth_task(state: str, record: dict):
         return
 
     if status == "authorized":
+        # 落库在扫描器内完成（_finalize_authorized_auth），不再依赖前端继续轮询
+        # /auth/status 才写账号；authorized 之后也不再有 GET 带写副作用的路径。
         record["status"] = "authorized"
         record["account_data"] = result.get("account_data") or {}
         await _set_account_auth_state(state, record)
@@ -264,6 +296,10 @@ async def _poll_one_auth_task(state: str, record: dict):
             f"[auth-scanner] task authorized provider={provider_name} state={state} "
             f"account_data={_mask_auth_dict(record['account_data'])}"
         )
+        try:
+            await _finalize_authorized_auth(provider_name, state, record)
+        except Exception as e:  # noqa: BLE001 - 落库失败不吞扫描异常链，交状态查询兜底重试
+            logger.error(f"[auth-scanner] finalize authorized failed provider={provider_name} state={state}: {e}")
     else:  # expired / error
         record["status"] = status
         record["error"] = result.get("error", "")
@@ -4144,6 +4180,38 @@ def _account_from_auth_result(result: dict) -> dict:
     return {}
 
 
+async def _finalize_authorized_auth(name: str, state: str, record: dict) -> dict:
+    """把 authorized 的授权结果真正落库并标记 completed；幂等。
+
+    三个入口共用（扫描器 authorized、loopback 回调 authorized、/auth/status 读到遗留
+    authorized）。record 已 completed 就直接返回已存账号——loopback 回调与扫描器可能
+    抢跑，账号 upsert 本身按 username 合并是安全的，护栏挡的是状态行被回写覆盖。
+    """
+    if record.get("completed"):
+        return record.get("account") or {}
+    account_data = dict(record.get("account_data") or {})
+    account_data.setdefault("username", account_data.get("user_name") or account_data.get("user_email") or account_data.get("account_id") or f"{name}-user")
+    account_data.setdefault("password", account_data.get("github_token") or account_data.get("refresh_token") or "")
+    account_data.setdefault("switch", True)
+    account_data.setdefault("add_method", "device_code")
+
+    cfg = await _read_provider_config(name)
+    account, old_account = _upsert_account_in_config(cfg, account_data)
+    account = _normalize_account_proxy_ref(account, _read_proxies())
+    await _persist_account(name, account)
+    _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
+    await _log_operation("", "device_code_auth_complete", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
+
+    # 标记完成：写回 Postgres，扫描器据 status!=pending 自然停止轮询。
+    record["status"] = "completed"
+    record["completed"] = True
+    record["account"] = account
+    record["message"] = "设备码授权成功，已写入账号列表"
+    await _set_account_auth_state(state, record)
+    logger.info(f"[admin] auth finalize provider={name} state={state} username={account.get('username')!r}")
+    return account
+
+
 def _upsert_account_in_config(cfg: dict, incoming: dict) -> tuple[dict, dict | None]:
     account = dict(incoming or {})
     username = (
@@ -4216,8 +4284,17 @@ async def _invoke_begin_device_flow(provider_class, name: str, cfg: dict, accoun
     if not begin:
         raise HTTPException(status_code=501, detail=f"渠道 {name} 未实现设备码授权（begin_device_flow）")
     provider = _build_auth_runtime_instance(name, cfg, account)
-    bound = begin.__func__ if isinstance(begin, classmethod) else None
-    result = await (bound(provider, auth_context) if bound else provider.begin_device_flow(auth_context))
+    if isinstance(begin, classmethod):
+        bound = begin.__func__
+        if _accepts_extra_arg(bound, 2):
+            result = await bound(provider_class, provider, auth_context)
+        else:
+            result = await bound(provider_class, provider)
+    else:
+        bound = provider.begin_device_flow
+        result = (await bound(auth_context)
+                  if _accepts_extra_arg(bound, 0)
+                  else await bound())
     if not isinstance(result, dict):
         raise HTTPException(status_code=500, detail="provider.begin_device_flow 返回格式错误")
     if result.get("task_type") != "device_code":
@@ -4372,6 +4449,116 @@ async def account_auth_callback(name: str, request: Request):
         return HTMLResponse(_account_auth_callback_html(False, str(detail), name), status_code=status)
 
 
+_LOOPBACK_NEUTRAL_MESSAGE = (
+    "本地址仅用于桌面上游的本机登录回调。如果你看到此页面，说明当前没有进行中的授权，"
+    "请回到管理后台从账号页重新发起授权。")
+
+
+def _loopback_neutral_page() -> HTMLResponse:
+    """中性提示页：无会话与无人认领返回同一份文案，不泄漏是否有授权在进行。"""
+    return HTMLResponse(_account_auth_callback_html(False, _LOOPBACK_NEUTRAL_MESSAGE, "oauth", ""), status_code=400)
+
+
+def _validate_loopback_redirect(url: Any) -> str | None:
+    """claimed 307 目标只允许渠道返回的 http(s) 绝对 URL，防开放重定向。"""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+    except (ValueError, UnicodeError):
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    return url.strip()
+
+
+async def _provider_declares_loopback(provider_class) -> bool:
+    return "handle_loopback_callback" in vars(provider_class)
+
+
+@loopback_router.get("/oauth/callback")
+async def oauth_loopback_callback(request: Request):
+    """根级本机回调：上游只回调 127.0.0.1:{port}/oauth/callback 的桌面客户端型 OAuth。
+
+    上游回调不带我们的 state（它带的是自己那套 secret/redirect/code），所以这里按
+    「枚举 pending 会话 → 渠道钩子认领」处理：只遍历 device_code + pending 且声明了
+    handle_loopback_callback 的会话（通常 0~几个），认领与否由渠道拿自己 poll_params
+    里的票据比对决定，框架不猜。跨机部署回调打不进来时，扫描器 ticket 轮询照常兜底。
+    """
+    params = dict(request.query_params)
+    try:
+        tasks = await _list_pending_device_code_tasks()
+    except Exception as e:  # noqa: BLE001 - 列不出会话按中性页处理
+        logger.error(f"[admin] loopback callback list states failed: {e}")
+        return _loopback_neutral_page()
+
+    for state, record in tasks:
+        provider_name = record.get("provider", "")
+        if not provider_name:
+            continue
+        try:
+            cfg = await _read_provider_config(provider_name)
+            provider_class = _get_provider_class(provider_name, cfg)
+            if not await _provider_declares_loopback(provider_class):
+                continue
+            inst = _build_scanner_instance(
+                provider_name, cfg, record.get("account") or {},
+                cache_key=f"{provider_name}:{state}")
+            hook = getattr(inst, "handle_loopback_callback", None)
+            if hook is None:
+                continue
+            outcome = await asyncio.wait_for(
+                hook(params, record.get("poll_params") or {}), timeout=30)
+        except asyncio.TimeoutError:
+            logger.warning(f"[admin] loopback callback timeout provider={provider_name} state={state}")
+            continue
+        except Exception as e:  # noqa: BLE001 - 单个会话失败不影响其它会话认领
+            logger.error(f"[admin] loopback callback provider={provider_name} state={state}: {type(e).__name__}: {e}")
+            continue
+        if outcome is None:
+            continue  # 渠道说不是自己的回调，试下一个
+
+        status = outcome.get("status") if isinstance(outcome, dict) else None
+        if status == "claimed":
+            # 第一阶段：渠道认领并回填 poll_params（如 portal 下发的真 secret），
+            # 扫描器下一轮自然用上新参数；307 到渠道给的后续地址。
+            new_poll = outcome.get("poll_params")
+            if isinstance(new_poll, dict) and new_poll:
+                record["poll_params"] = {**(record.get("poll_params") or {}), **new_poll}
+                await _set_account_auth_state(state, record)
+            redirect = _validate_loopback_redirect(outcome.get("redirect"))
+            if not redirect:
+                logger.warning(f"[admin] loopback claimed without valid redirect provider={provider_name} state={state}")
+                return _loopback_neutral_page()
+            logger.info(f"[admin] loopback claimed provider={provider_name} state={state} → 307 {redirect[:120]}")
+            return RedirectResponse(url=redirect, status_code=307)
+
+        if status == "authorized":
+            # 第二阶段：渠道已用回调参数换到凭证，直接落库完成。
+            record["status"] = "authorized"
+            record["account_data"] = outcome.get("account_data") or {}
+            await _set_account_auth_state(state, record)
+            try:
+                account = await _finalize_authorized_auth(provider_name, state, record)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[admin] loopback finalize failed provider={provider_name} state={state}: {e}")
+                return HTMLResponse(
+                    _account_auth_callback_html(False, f"授权完成但写账号失败：{e}", provider_name),
+                    status_code=500)
+            return HTMLResponse(
+                _account_auth_callback_html(True, "账号授权成功，已写入账号列表",
+                                            provider_name, account.get("username") or ""))
+
+        if status == "error":
+            return HTMLResponse(
+                _account_auth_callback_html(False, str(outcome.get("error") or "授权失败"), provider_name),
+                status_code=400)
+
+        logger.warning(f"[admin] loopback callback unknown outcome provider={provider_name} state={state}: {outcome!r}")
+
+    return _loopback_neutral_page()
+
+
 @router.get("/providers/{name}/accounts/auth/status")
 async def get_provider_account_auth_status(name: str, state: str, token: str = Header(None, alias="Authorization")):
     """查询账号授权状态（统一 callback 和 device-code）。
@@ -4414,38 +4601,14 @@ async def get_provider_account_auth_status(name: str, state: str, token: str = H
             created_at = state_data.get("created_at") or state_data.get("next_poll_at") or time.time()
             result["elapsed"] = int(time.time() - created_at)
         elif task_status == "authorized":
-            # 扫描器已把 account_data 写进 state_data，在此落库写配置
-            account_data = dict(state_data.get("account_data") or {})
-            account_data.setdefault("username", account_data.get("user_name") or account_data.get("user_email") or account_data.get("account_id") or f"{name}-user")
-            account_data.setdefault("password", account_data.get("github_token") or account_data.get("refresh_token") or "")
-            account_data.setdefault("switch", True)
-            account_data.setdefault("add_method", "device_code")
-
-            logger.info(
-                f"[admin] auth/status AUTHORIZED provider={name} state={state} "
-                f"account_username={account_data.get('username')!r} "
-                f"account_data={_mask_auth_dict(account_data)}"
-            )
-
+            # 正常路径下扫描器已在 _poll_one_auth_task 里落库；这里只兜底处理
+            # 落库失败/旧数据残留的 authorized 行（幂等）。
+            logger.info(f"[admin] auth/status AUTHORIZED provider={name} state={state} 走兜底落库")
             try:
-                cfg = await _read_provider_config(name)
-                account, old_account = _upsert_account_in_config(cfg, account_data)
-                account = _normalize_account_proxy_ref(account, _read_proxies())
-                await _persist_account(name, account)
-                _reload_account_into_pool(name, account, _provider_rpm(cfg), _provider_extra(name, cfg))
-                await _log_operation("", "device_code_auth_complete", "account", account.get("username"), {"provider": name, "account": old_account}, {"provider": name, "account": account})
-                logger.info(f"[admin] auth/status 落库成功 provider={name} state={state} username={account.get('username')!r}")
+                account = await _finalize_authorized_auth(name, state, state_data)
             except Exception as e:
                 logger.error(f"[admin] device-code auth 落库失败 provider={name} state={state}: {e}")
-                account = account_data
-
-            # 标记完成：写回 Postgres，扫描器据 status!=pending 自然停止轮询。
-            # 旧实现只改内存 dict（依赖 Redis TTL 过期），多实例下别的实例读不到 completed。
-            state_data["status"] = "completed"
-            state_data["completed"] = True
-            state_data["account"] = account
-            state_data["message"] = "设备码授权成功，已写入账号列表"
-            await _set_account_auth_state(state, state_data)
+                account = dict(state_data.get("account_data") or {})
 
             result["status"] = "completed"
             result["account"] = account

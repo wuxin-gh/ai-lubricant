@@ -33,7 +33,7 @@ import config
 import model_catalog
 import model_metadata
 from channel import chat_protocols_from_legacy, _LEGACY_CHAT_KEYS
-from admin import router as admin_router
+from admin import router as admin_router, loopback_router as admin_loopback_router
 from providers import CustomProvider, EdgeOneAIProvider
 from providers.cloudflare import CloudflareProvider
 from providers.base import IncompleteStreamError, EmptyNonStreamResponseError, normalize_upstream_error_message
@@ -867,6 +867,9 @@ app.add_middleware(
 
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(admin_router)
+# 桌面上游型 OAuth 的本机回调（127.0.0.1:{port}/oauth/callback）。必须在 SPA catch-all
+# 之前注册；/oauth 也进 _API_PREFIXES，未命中路由时返回 404 而不是回退 SPA 页面。
+app.include_router(admin_loopback_router)
 
 
 # FastAPI's APIRoute, unlike Starlette's Route, does not auto-add HEAD to a
@@ -6288,7 +6291,7 @@ _ADMIN_DIST_DIR = BASE_DIR / "user-frontend" / "dist"
 _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
-_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc")
+_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc", "/oauth")
 
 if _ADMIN_DIST_DIR.exists():
     app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")
