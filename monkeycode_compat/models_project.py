@@ -9,6 +9,7 @@ Enums (from MonkeyCode consts):
 * ProjectIssueStatus:           requirement and bug use separate state flows
 * ProjectIssuePriority:         1 | 2 | 3   (default 2)
 * ProjectCollaboratorRole:       read_only | read_write
+* ProjectAssociation.relation:   related | depends_on | ...
 """
 from __future__ import annotations
 
@@ -81,6 +82,30 @@ class ProjectCollaborator(Model):
         table = "mc_project_collaborators"
         unique_together = (("project_id", "user_id"),)
         indexes = (("project_id",), ("user_id",))
+
+
+class ProjectAssociation(Model):
+    """A directed association between two projects (A references B).
+
+    Storage only. The association itself grants no access — repo-level
+    permission is decided by whether the source project's git identity token
+    can actually reach the target repository (see project_service).
+    """
+
+    id = fields.UUIDField(pk=True)
+    source_project_id = fields.UUIDField()
+    target_project_id = fields.UUIDField()
+    relation = fields.CharField(max_length=32, default="related")  # related | depends_on | ...
+    # Optional workspace subdirectory for the node-side clone; null falls back
+    # to the target project's name.
+    target_subdir = fields.CharField(max_length=128, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_project_associations"
+        unique_together = (("source_project_id", "target_project_id"),)
+        indexes = (("source_project_id",), ("target_project_id",))
 
 
 class ProjectIssueComment(Model):

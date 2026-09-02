@@ -147,9 +147,9 @@ print(response.choices[0].message.content)
 
 <div align="center">
 
-<img src="docs-site/assets/community/qq-group.png" alt="QQ 交流群二维码" width="260" />
+<img src="docs-site/assets/screenshots/community/qq-group.png" alt="QQ 交流群二维码" width="260" />
 
-<img src="docs-site/assets/community/wechat-group.png" alt="微信交流群二维码" width="260" />
+<img src="docs-site/assets/screenshots/community/wechat-group.png" alt="微信交流群二维码" width="260" />
 
 </div>
 

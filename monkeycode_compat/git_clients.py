@@ -1915,6 +1915,84 @@ async def fetch_blob(
     return await fetcher(full_name.strip(), opts, path=path.strip(), ref=ref)
 
 
+# ---- Repository capability probe (read/write) ---------------------------
+async def fetch_repo_capability(
+    platform: str,
+    full_name: str,
+    opts: RepositoryOptions,
+) -> tuple[bool, bool]:
+    """Probe whether ``opts.token`` can read and write ``full_name``.
+
+    Returns ``(can_read, can_write)``. Read is probed via ``fetch_tree`` (a
+    single-level contents call). Write is probed per-platform against the
+    repository's permission payload; platforms whose write-permission shape is
+    not implemented fail closed to ``can_write=False`` so push stays disabled
+    while read still works. Network errors degrade to ``(False, False)``.
+    """
+    platform = (platform or "").lower()
+    full_name = (full_name or "").strip()
+    if not full_name or platform not in _SUPPORTED_PLATFORMS:
+        return False, False
+    try:
+        await fetch_tree(platform, full_name, opts, ref="", path="", recursive=False)
+    except GitClientError:
+        return False, False
+    can_write = await _probe_write_permission(platform, full_name, opts)
+    return True, can_write
+
+
+async def _probe_write_permission(
+    platform: str, full_name: str, opts: RepositoryOptions
+) -> bool:
+    """Best-effort write-permission probe. Fail closed on any uncertainty."""
+    try:
+        if platform == "github":
+            base = _github_api_base(opts.base_url)
+            body, _ = await _get_json(
+                f"{base}/repos/{full_name}", headers=_github_headers(opts.token)
+            )
+            perms = body.get("permissions") if isinstance(body, dict) else None
+            return bool(isinstance(perms, dict) and perms.get("push"))
+        if platform == "gitlab":
+            base = _gitlab_api_base(opts.base_url)
+            body, _ = await _get_json(
+                f"{base}/projects/{_gitlab_project_id(full_name)}",
+                headers=_gitlab_headers(opts.token, opts.is_oauth),
+            )
+            perms = body.get("permissions") if isinstance(body, dict) else None
+            access_level = _first_int(perms.get("project_access"), "access_level") if isinstance(perms, dict) else None
+            if access_level is None:
+                access_level = _first_int(perms.get("group_access"), "access_level") if isinstance(perms, dict) else None
+            return access_level is not None and access_level >= 30  # Developer+
+        if platform == "gitea":
+            base = _gitea_api_base(opts.base_url)
+            body, _ = await _get_json(
+                f"{base}/repos/{full_name}", headers=_gitea_headers(opts.token)
+            )
+            perms = body.get("permissions") if isinstance(body, dict) else None
+            return bool(isinstance(perms, dict) and perms.get("push"))
+        if platform == "gitee":
+            base = _gitee_api_base(opts.base_url)
+            body, _ = await _get_json(
+                f"{base}/repos/{full_name}", headers=_gitea_headers(opts.token)
+            )
+            perms = body.get("permissions") if isinstance(body, dict) else None
+            return bool(isinstance(perms, dict) and perms.get("push"))
+    except GitClientError:
+        return False
+    return False
+
+
+def _first_int(*values: Any) -> int | None:
+    """Return the first dict carrying ``access_level`` as an int, else None."""
+    for value in values:
+        if isinstance(value, dict):
+            level = value.get("access_level")
+            if isinstance(level, int) and not isinstance(level, bool):
+                return level
+    return None
+
+
 async def create_repository(platform: str, opts: CreateRepoOptions) -> CreatedRepo:
     """Create a new remote repository under the identity's credential."""
     platform = (platform or "").lower()

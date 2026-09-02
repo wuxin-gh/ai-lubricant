@@ -111,8 +111,7 @@
 
 <h2 id="clickhouse">7. <code>[clickhouse]</code> 请求 payload 双写（可选，默认关闭）</h2>
 <div class="table-wrap"><table><thead><tr><th>ini 字段</th><th>环境变量</th><th>进程</th><th>必需/默认</th><th>说明</th></tr></thead><tbody>
-<tr><td><code>request_payload_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_ENABLED</code></td><td>数据</td><td>false</td><td>启用 ClickHouse 数据源、payload 双写和对话存储。</td></tr>
-<tr><td><code>request_payload_capture_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED</code></td><td>数据</td><td>false</td><td>是否捕获请求正文，开启前必须完成隐私评估。</td></tr>
+<tr><td><code>request_payload_enabled</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_ENABLED</code></td><td>数据</td><td>false</td><td>启用 ClickHouse 数据源、payload 双写和对话存储；开启后完整请求/响应体将入库，开启前必须完成隐私评估。</td></tr>
 <tr><td><code>addr</code></td><td><code>CLICKHOUSE_ADDR</code></td><td>数据</td><td>空</td><td>ClickHouse 地址 <code>host:port</code>。</td></tr>
 <tr><td><code>database</code></td><td><code>CLICKHOUSE_DATABASE</code></td><td>数据</td><td>ai_lubricant_logs</td><td>ClickHouse 库名。</td></tr>
 <tr><td><code>username</code></td><td><code>CLICKHOUSE_USERNAME</code></td><td>数据</td><td>空</td><td>ClickHouse 用户。</td></tr>

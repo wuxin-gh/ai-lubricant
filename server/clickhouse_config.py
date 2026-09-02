@@ -13,7 +13,6 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class ClickHouseSettings:
     enabled: bool
-    capture_enabled: bool
     addr: str
     database: str
     username: str
@@ -31,7 +30,6 @@ def _load() -> ClickHouseSettings:
     cfg = get_clickhouse_config()
     return ClickHouseSettings(
         enabled=cfg["enabled"],
-        capture_enabled=cfg["capture_enabled"],
         addr=cfg["addr"],
         database=cfg["database"],
         username=cfg["username"],

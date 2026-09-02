@@ -56,6 +56,12 @@ class AddCollaboratorReq(BaseModel):
     role: str | None = "read_only"
 
 
+class AddAssociationReq(BaseModel):
+    target_project_id: str
+    relation: str | None = "related"
+    target_subdir: str | None = None
+
+
 class CreateIssueReq(BaseModel):
     title: str
     # requirement | bug —— 服务端归一化，未知值落回 requirement
@@ -536,6 +542,62 @@ async def remove_collaborator(
     await audit_user_action(
         request, user, "project.remove_collaborator",
         request_body={"project_id": project_id, "user_id": target_user_id},
+        response={"deleted": True},
+    )
+    return {"deleted": True}
+
+
+# ---- Associations ---------------------------------------------------------
+@router.get("/{project_id}/associations")
+async def list_associations(project_id: str, user: User = Depends(get_current_user)) -> list[dict]:
+    rows = await project_service.list_associations(str(user.id), project_id, role=user.role)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return rows
+
+
+@router.post("/{project_id}/associations")
+async def add_association(
+    project_id: str, body: AddAssociationReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    try:
+        assoc = await project_service.add_association(
+            str(user.id),
+            project_id,
+            body.target_project_id,
+            body.relation or "related",
+            body.target_subdir,
+            role=user.role,
+        )
+    except ValueError as exc:
+        detail = {
+            "invalid_target_project_id": "无效的关联项目 ID",
+            "self_association_not_allowed": "不能关联项目自身",
+            "target_project_not_found": "关联项目不存在",
+        }.get(str(exc), "无效的关联参数")
+        raise HTTPException(status_code=400, detail=detail) from exc
+    if assoc is None:
+        raise HTTPException(status_code=404, detail="项目不存在或非所有者")
+    await audit_user_action(
+        request, user, "project.add_association",
+        request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
+        response=assoc,
+    )
+    return assoc
+
+
+@router.delete("/{project_id}/associations/{target_project_id}")
+async def remove_association(
+    project_id: str, target_project_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    ok = await project_service.remove_association(
+        str(user.id), project_id, target_project_id, role=user.role
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="关联不存在或非所有者")
+    await audit_user_action(
+        request, user, "project.remove_association",
+        request_body={"project_id": project_id, "target_project_id": target_project_id},
         response={"deleted": True},
     )
     return {"deleted": True}

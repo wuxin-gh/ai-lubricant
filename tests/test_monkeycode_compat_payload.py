@@ -3,8 +3,8 @@
 These tests avoid a real ClickHouse/DB. They assert the critical safety
 properties of the dual-write path:
 
-* The main PG writer's payload fan-out is a NO-OP when the ClickHouse capture
-  flags are disabled (the default) — it never enqueues and never raises.
+* The main PG writer's payload fan-out is a NO-OP when the ClickHouse switch
+  is disabled (the default) — it never enqueues and never raises.
 * The payload writer strips the large body fields into ``payload`` and keeps
   everything else as ``metadata`` (so PG metadata vs CH payload stay separated).
 * Sensitive keys are masked before leaving for ClickHouse (nested headers too).
@@ -15,15 +15,13 @@ import types
 
 
 def test_fanout_is_noop_when_disabled(monkeypatch):
-    """With capture flags off, _fanout_payload must not enqueue or raise."""
+    """With the switch off, _fanout_payload must not enqueue or raise."""
     import clickhouse_config
     from request_log_writer import RequestLogEvent, RequestLogWriter
     import request_payload_writer as rpw
 
     # Replace the cached ClickHouse settings with a disabled stand-in.
-    disabled = types.SimpleNamespace(
-        enabled=False, capture_enabled=False
-    )
+    disabled = types.SimpleNamespace(enabled=False)
     monkeypatch.setattr(clickhouse_config, "get_settings", lambda: disabled, raising=False)
 
     enqueued: list = []
@@ -41,40 +39,13 @@ def test_fanout_is_noop_when_disabled(monkeypatch):
     assert enqueued == []
 
 
-def test_fanout_skips_bodies_when_capture_disabled(monkeypatch):
-    """capture_enabled=false 时即使双写总开关开着，也不入库请求体。"""
+def test_fanout_enqueues_when_enabled(monkeypatch):
+    """开关打开时照常入队（回归保护）。"""
     import clickhouse_config
     from request_log_writer import RequestLogEvent, RequestLogWriter
     import request_payload_writer as rpw
 
-    settings = types.SimpleNamespace(
-        enabled=True, capture_enabled=False, max_payload_bytes=262144
-    )
-    monkeypatch.setattr(clickhouse_config, "get_settings", lambda: settings, raising=False)
-
-    enqueued: list = []
-    monkeypatch.setattr(rpw.payload_writer, "enqueue", lambda ev: enqueued.append(ev))
-
-    event = RequestLogEvent(
-        kind="started",
-        request_id="req-1",
-        attempt_key="req-1:1",
-        attempt_no=1,
-        payload={"request_body": {"a": 1}},
-    )
-    RequestLogWriter._fanout_payload(event)
-    assert enqueued == []
-
-
-def test_fanout_enqueues_when_capture_enabled(monkeypatch):
-    """两个开关都开时照常入队（回归保护）。"""
-    import clickhouse_config
-    from request_log_writer import RequestLogEvent, RequestLogWriter
-    import request_payload_writer as rpw
-
-    settings = types.SimpleNamespace(
-        enabled=True, capture_enabled=True, max_payload_bytes=262144
-    )
+    settings = types.SimpleNamespace(enabled=True, max_payload_bytes=262144)
     monkeypatch.setattr(clickhouse_config, "get_settings", lambda: settings, raising=False)
 
     enqueued: list = []

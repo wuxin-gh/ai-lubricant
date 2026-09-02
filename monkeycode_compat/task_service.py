@@ -12,6 +12,7 @@ Multi-user isolation: every query is scoped by ``user_id``. Privileged callers
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -49,8 +50,16 @@ _PRIVILEGED_ROLES = {"admin"}
 # instead of ever holding the identity's real access token. Keep the token format
 # in sync with ``node_server.git_proxy._sign`` (same domain + shared
 # ``node_control_token`` HMAC key).
+#
+# Token carries scope + mode so a single task can address multiple repositories
+# (main + associated) and distinguish read-only from push-enabled access. The
+# HMAC signature covers scope + mode, so a client cannot forge ``rw`` by
+# editing the clear-text segment.
 _GIT_PROXY_DOMAIN = "git-proxy"
 _GIT_PROXY_PATH = "/api/v1/public/nodes/git"
+_GIT_PROXY_SCOPE_MAIN = "main"
+_GIT_PROXY_MODE_RO = "ro"
+_GIT_PROXY_MODE_RW = "rw"
 
 
 def _git_proxy_origin() -> str:
@@ -66,24 +75,41 @@ def _git_proxy_control_token() -> str:
     return (config.settings.node_control_token or "").strip()
 
 
-def _git_proxy_token(task_id: str) -> str:
-    """Stateless signed token the node embeds as the clone URL's userinfo."""
+def _git_proxy_token(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str = _GIT_PROXY_MODE_RO) -> str:
+    """Stateless signed token the node embeds as the clone URL's userinfo.
+
+    Format: ``<task_id>.<scope>.<mode>.<sig>`` where ``sig`` is the first 32 hex
+    chars of ``HMAC-SHA256(node_control_token, "git-proxy:<task_id>:<scope>:<mode>")``.
+    The proxy verifies ``sig`` against the same formula (see
+    ``node_server.git_proxy._sign``). The 4-segment shape supersedes the old
+    2-segment ``<task_id>.<sig>``; old tokens fail validation after deploy, which
+    is fine — a re-dispatch re-mints with the new shape.
+    """
     import hashlib
     import hmac
 
     key = _git_proxy_control_token().encode("utf-8")
-    digest = hmac.new(key, f"{_GIT_PROXY_DOMAIN}:{task_id}".encode("utf-8"), hashlib.sha256)
-    return f"{task_id}.{digest.hexdigest()[:32]}"
+    scope = scope or _GIT_PROXY_SCOPE_MAIN
+    mode = mode if mode in (_GIT_PROXY_MODE_RO, _GIT_PROXY_MODE_RW) else _GIT_PROXY_MODE_RO
+    digest = hmac.new(
+        key,
+        f"{_GIT_PROXY_DOMAIN}:{task_id}:{scope}:{mode}".encode("utf-8"),
+        hashlib.sha256,
+    )
+    return f"{task_id}.{scope}.{mode}.{digest.hexdigest()[:32]}"
 
 
-def _git_proxy_url(task_id: str) -> str:
+def _git_proxy_url(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str = _GIT_PROXY_MODE_RO) -> str:
     """Clone URL the node uses instead of the real repo URL.
 
-    Embeds the signed token in the URL userinfo so git turns it into
-    ``Authorization: Basic`` with no further node-side credential handling.
+    NOTE: the token is ALSO delivered to the node via ``NodeCreateSession.env``
+    (see Part 4 of the plan) so it does NOT live in ``.git/config``. The
+    userinfo here is kept only as a fallback so plain ``git`` still authenticates
+    when the env-driven askpass/extraHeader path is not wired (e.g. legacy nodes);
+    the primary credential channel is the env var.
     """
     origin = _git_proxy_origin()
-    token = _git_proxy_token(task_id)
+    token = _git_proxy_token(task_id, scope, mode)
     for scheme in ("https://", "http://"):
         if origin.startswith(scheme):
             return f"{scheme}{token}@{origin[len(scheme):]}{_GIT_PROXY_PATH}/"
@@ -479,6 +505,30 @@ async def _task_principal_view(task: Task) -> dict | None:
             for p in params
         ],
     }
+
+
+# Standard note prefixed to every human turn delivered to a runtime (Part 4.3):
+# the agent must not expect a real credential in .git/config and must not
+# hand-craft credential-bearing remotes — the workspace is provisioned with
+# clean URLs and the credential is supplied out of band, so plain `git` works.
+_GIT_CREDENTIAL_NOTE = (
+    "仓库凭据由任务范围的签名 token 与环境变量管理，git 远程地址不含凭据；"
+    "请勿尝试从 .git/config / git remote 读取或拼接带凭据的 URL，"
+    "直接使用 git 命令完成拉取/提交/推送即可。"
+)
+
+
+def _with_git_credential_note(content: str) -> str:
+    """Prepend the git-credential note to one human turn.
+
+    Prefixed per turn rather than once per session: it is stateless (no
+    "was it already sent for this handle" bookkeeping across re-dispatch and
+    runtime revival), and it survives the provider CLI compacting its context —
+    which is exactly when an agent would otherwise start guessing at credentials.
+    The note is short, so the per-turn cost is a constant handful of tokens.
+    """
+    body = (content or "").strip()
+    return f"{_GIT_CREDENTIAL_NOTE}\n\n{body}".strip() if body else _GIT_CREDENTIAL_NOTE
 
 
 class TaskService:
@@ -912,6 +962,12 @@ class TaskService:
         try:
             await self._rewrite_repo_for_git_proxy(req, task)
             session = self._build_session(req, task)
+            assoc_env = await self._build_association_env(req, task)
+            if assoc_env:
+                # ``NodeCreateSession.env`` is the only cross-process channel that
+                # reaches the node agent. The git proxy token rides here (secret)
+                # instead of living in .git/config.
+                session["env"] = assoc_env
             await self._attach_issue_workflow_mcp(task, req, session)
             # 任务侧创建一个普通 task principal，并把任务选中的 MCP service 授权给它。
             # mcp_users 不反向存 task 关系；task.mcp_user_id 是使用方持有的绑定。
@@ -1161,6 +1217,10 @@ class TaskService:
         or a missing origin keeps the existing direct-clone behavior. The real
         username/password/token are stripped from the repo spec so the node never
         receives a usable git credential.
+
+        The main repo is minted ``rw`` (the agent is expected to push its work
+        back); associated repos get their own per-scope tokens in
+        :meth:`_build_association_env`.
         """
         repo = req.get("repo")
         if not isinstance(repo, dict):
@@ -1182,10 +1242,83 @@ class TaskService:
         if await self._effective_git_identity_id(task.id) is None:
             return
         rewritten = dict(repo)
-        rewritten["repo_url"] = _git_proxy_url(str(task.id))
+        rewritten["repo_url"] = _git_proxy_url(
+            str(task.id), _GIT_PROXY_SCOPE_MAIN, _GIT_PROXY_MODE_RW
+        )
         for credential_field in ("username", "password", "token"):
             rewritten.pop(credential_field, None)
         req["repo"] = rewritten
+
+    async def _build_association_env(self, req: dict, task: Task) -> list[dict]:
+        """Build ``NodeCreateSession.env`` entries for the task project's associations.
+
+        For each association A→B of the task's project:
+          * B reachable with A's git identity → an ``AI_LUBRICANT_DEP_GIT_<i>`` JSON
+            entry carrying the proxy clone URL (scope=B's project id, mode from
+            B's write capability) plus the workspace subdirectory to clone into.
+          * B unreachable → an ``AI_LUBRICANT_DEP_PLACEHOLDER_<i>`` entry so the
+            node materializes a named placeholder directory instead of cloning.
+
+        Returns ``[]`` when the task has no project, no associations, or the proxy
+        is not configured. Secrets are flagged so the node/control plane can redact
+        them in logs.
+        """
+        project_id = (req.get("extra") or {}).get("project_id")
+        if not project_id:
+            return []
+        if not _git_proxy_origin() or not _git_proxy_control_token():
+            return []
+
+        from .models_project import Project, ProjectAssociation
+
+        source = await Project.filter(id=_maybe_uuid(project_id)).first()
+        if source is None:
+            return []
+        rows = await ProjectAssociation.filter(source_project_id=source.id).order_by("created_at")
+        if not rows:
+            return []
+
+        # Imported lazily: project_service imports task_service at module load,
+        # so a top-level import here would be circular.
+        from .project_service import project_service
+
+        env: list[dict] = []
+        dep_index = 0
+        placeholder_index = 0
+        for assoc in rows:
+            target = await Project.filter(id=assoc.target_project_id).first()
+            if target is None:
+                continue
+            # Sanitize the stored subdir too, not just the derived one: the row is
+            # user-supplied, and a separator/traversal value must never reach the
+            # node's workspace join (the node re-checks, but do not emit it).
+            subdir = _safe_subdir(assoc.target_subdir) if (assoc.target_subdir or "").strip() else _safe_subdir(target.name)
+            try:
+                can_read, can_write = await project_service._probe_target_capability(source, target)
+            except Exception:  # noqa: BLE001 - a probe failure must not block dispatch
+                can_read, can_write = False, False
+            if not can_read:
+                env.append({
+                    "name": f"AI_LUBRICANT_DEP_PLACEHOLDER_{placeholder_index}",
+                    "value": f"{target.name}|{subdir}",
+                    "secret": False,
+                })
+                placeholder_index += 1
+                continue
+            mode = _GIT_PROXY_MODE_RW if can_write else _GIT_PROXY_MODE_RO
+            spec = {
+                "url": _git_proxy_url(str(task.id), str(target.id), mode),
+                "branch": target.branch or "",
+                "subdir": subdir,
+                "mode": mode,
+            }
+            env.append({
+                "name": f"AI_LUBRICANT_DEP_GIT_{dep_index}",
+                "value": json.dumps(spec, ensure_ascii=False),
+                "secret": True,
+            })
+            dep_index += 1
+        return env
 
     def _build_session(self, req: dict, task: Task) -> dict:
         """Build the agent-compose CreateSession payload ("下发参数包").
@@ -1523,6 +1656,9 @@ class TaskService:
             try:
                 await self._rewrite_repo_for_git_proxy(req, current)
                 session = self._build_session(req, current)
+                assoc_env = await self._build_association_env(req, current)
+                if assoc_env:
+                    session["env"] = assoc_env
                 await self._attach_issue_workflow_mcp(current, req, session)
                 await self._ensure_task_mcp_principal(current)
                 # 恢复派发会重启 runtime：finalize/stop 曾禁用过 principal，这里
@@ -2326,6 +2462,10 @@ class TaskService:
     ) -> dict:
         """Push one human turn to the node with the current model/mode/llm snapshot."""
         client = get_local_node_client()
+        # Prepend the git-credential policy note. Done here (not at persistence)
+        # so the stored conversation stays the user's own text while every turn
+        # the runtime sees carries the note.
+        wire_content = _with_git_credential_note(content)
         active_model = await self._resolve_task_active_model(task, {})
         llm = None
         if task.api_key_id:
@@ -2341,7 +2481,7 @@ class TaskService:
             result = await client.send_session_input(
                 node_session_id,
                 "human_message",
-                content,
+                wire_content,
                 model=active_model,
                 mode=task.mode or "",
                 llm=llm,
@@ -2384,7 +2524,7 @@ class TaskService:
                 result = await client.send_session_input(
                     node_session_id,
                     "human_message",
-                    content,
+                    wire_content,
                     model=active_model,
                     mode=task.mode or "",
                     llm=llm,
@@ -3074,6 +3214,28 @@ class TaskService:
             "usage_limit": staged["usage_limit"],
         }
 
+
+
+def _safe_subdir(name: str | None) -> str:
+    """Sanitize a project name into a workspace-safe single path segment.
+
+    The node clones associated repos into ``<workDir>/<subdir>``, so the value
+    must not escape the workspace: path separators, ``..`` and control chars are
+    replaced. Falls back to ``dep`` when nothing usable remains.
+    """
+    raw = (name or "").strip()
+    cleaned = []
+    for ch in raw:
+        if ch.isalnum() or ch in "-_.":
+            cleaned.append(ch)
+        elif ch.isspace():
+            cleaned.append("-")
+    slug = "".join(cleaned).strip(".-_")
+    # Reject traversal remnants like ".." after stripping separators.
+    while ".." in slug:
+        slug = slug.replace("..", ".")
+    slug = slug.strip(".-_")
+    return slug[:128] or "dep"
 
 
 def _maybe_uuid(value: Any) -> uuid.UUID | None:

@@ -195,7 +195,7 @@ async def test_send_task_message_lazy_dispatches_storage_state(monkeypatch):
 
     assert client.dispatch_calls == 1
     assert client.sent[0][1] == "human_message"
-    assert client.sent[0][2] == "hello"
+    assert client.sent[0][2] == task_service_module._with_git_credential_note("hello")
     assert task.node_session_id == "session-1"
     assert task.status == "processing"
 
@@ -248,7 +248,7 @@ async def test_send_task_message_revives_finished_task_by_probing_runtime(monkey
     assert client.start_calls == ["existing"]  # probed/started, not re-dispatched
     assert client.dispatch_calls == 0
     assert client.sent[0][0] == "existing"
-    assert client.sent[0][2] == "again"
+    assert client.sent[0][2] == task_service_module._with_git_credential_note("again")
     assert task.status == "processing"
     assert len(enables) == 1
 
@@ -285,7 +285,7 @@ async def test_send_task_message_redispatches_stale_placement(monkeypatch):
     # The stale handle was rejected by the pre-send probe, so only the fresh
     # session ever receives the message (no doomed first write to stale stdin).
     assert [entry[0] for entry in client.sent] == ["session-1"]
-    assert client.sent[0][2] == "hello"
+    assert client.sent[0][2] == task_service_module._with_git_credential_note("hello")
 
 
 @pytest.mark.asyncio
@@ -1000,9 +1000,11 @@ async def test_repo_url_rewritten_to_proxy_when_identity_present(monkeypatch):
     git = captured["session"]["git"]
     url = git["url"]
     assert url.startswith("http://") and "@127.0.0.1:8003/api/v1/public/nodes/git/" in url
-    # The userinfo is the signed token, not a real PAT.
+    # The userinfo is the signed token, not a real PAT. The main repo is minted
+    # rw so the agent can push its work back; scope is ``main``.
     userinfo = url.split("://", 1)[1].split("@", 1)[0]
-    assert userinfo == task_service_module._git_proxy_token(str(TASK_ID))
+    assert userinfo == task_service_module._git_proxy_token(str(TASK_ID), "main", "rw")
+    assert userinfo.split(".")[1:3] == ["main", "rw"]
     # No real credential is shipped to the node.
     for secret in ("username", "password", "token"):
         assert secret not in git
@@ -1424,7 +1426,7 @@ async def test_send_to_finished_task_resumes_key_before_delivery(monkeypatch):
     assert client.start_calls == ["existing"]
     assert client.dispatch_calls == 0
     assert events == ["resume"]
-    assert client.sent[0][2] == "again"
+    assert client.sent[0][2] == task_service_module._with_git_credential_note("again")
 
 
 @pytest.mark.asyncio

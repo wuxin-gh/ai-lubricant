@@ -134,7 +134,6 @@ services:
       CLICKHOUSE_USERNAME: "${CLICKHOUSE_USERNAME:-default}"
       CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:-}"
       CLICKHOUSE_REQUEST_PAYLOAD_ENABLED: "${CLICKHOUSE_REQUEST_PAYLOAD_ENABLED:-false}"
-      CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED: "${CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED:-false}"
     volumes:
       # ---- 运行时持久化（Agent / 附件 / 备份 / 镜像 / 日志）----
       # Agent 记忆与工作区：data/agents/<id>/{memory,workspace,temp}，以及

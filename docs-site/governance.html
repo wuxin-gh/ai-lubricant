@@ -125,8 +125,8 @@
 <h3>ClickHouse 与正文</h3>
 <ul>
 <li>ClickHouse payload 双写是可选组件，关闭不影响模型代理主链路。</li>
-<li><code>request_payload_enabled</code> 允许 ClickHouse/对话能力；<code>request_payload_capture_enabled</code> 另行控制是否捕获请求正文。</li>
-<li>开启 capture 前评估个人数据、源代码、商业秘密与上游凭据风险；配置 <code>request_payload_ttl_days</code> 和 <code>max_payload_bytes</code>。</li>
+<li><code>request_payload_enabled</code> 是唯一开关，控制是否启用 ClickHouse/对话能力并捕获请求正文。</li>
+<li>开启前评估个人数据、源代码、商业秘密与上游凭据风险；配置 <code>request_payload_ttl_days</code> 和 <code>max_payload_bytes</code>。</li>
 <li>限制日志/ClickHouse 访问角色；集中日志导出时维持脱敏。</li>
 </ul>
 

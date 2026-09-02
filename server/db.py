@@ -8307,24 +8307,6 @@ class PostgresClient:
         return
 
     @classmethod
-    async def delete_old_logs(cls, keep_days: int | None = None):
-        """删除超过 keep_days 天且没有 error 的整行记录
-
-        keep_days 默认为 Config.get_log_retention_days()（data_retention.log_days，默认 30）。
-        """
-        from config import Config as _Config
-        if keep_days is None:
-            keep_days = _Config.get_log_retention_days()
-        if not cls.pool:
-            return
-        async with cls.pool.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM request_logs WHERE created_at < now() - make_interval(days => $1) AND error IS NULL",
-                keep_days,
-            )
-            logger.info(f"删除旧日志: {result}")
-
-    @classmethod
     async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int | None = None, batch_size: int = 10000):
         """按「日志保留天数」直接清理主表 request_logs，并清理旧 hourly_log_stats。
 

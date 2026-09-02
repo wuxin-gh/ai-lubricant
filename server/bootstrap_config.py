@@ -111,7 +111,6 @@ def _required_bool(env_name: str, label: str) -> bool:
 def get_clickhouse_config() -> dict[str, Any]:
     return {
         "enabled": _optional_bool("CLICKHOUSE_REQUEST_PAYLOAD_ENABLED"),
-        "capture_enabled": _optional_bool("CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED"),
         "addr": _optional_text(("CLICKHOUSE_ADDR",), ""),
         "database": _optional_text(("CLICKHOUSE_DATABASE",), "ai_lubricant_logs"),
         "username": _optional_text(("CLICKHOUSE_USERNAME",), ""),

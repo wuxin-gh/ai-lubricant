@@ -262,7 +262,10 @@ async def test_deferred_dispatch_completes_and_pushes_first_turn(monkeypatch):
     assert task.workspace_state == "ready"
     assert task.status == "processing"  # first turn delivered
     assert client.sent and client.sent[0][1] == "human_message"
-    assert client.sent[0][2] == "hello world"
+    # Every delivered turn is prefixed with the git-credential policy note; the
+    # user's own text follows it verbatim.
+    assert client.sent[0][2] == task_service_module._with_git_credential_note("hello world")
+    assert client.sent[0][2].endswith("hello world")
     # task.created is emitted exactly once (by the create response, not again
     # when the background dispatch finishes).
     assert len(emitted) == 1

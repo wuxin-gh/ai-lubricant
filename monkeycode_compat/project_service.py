@@ -23,6 +23,7 @@ from .git_service import git_service
 from .models import User
 from .models_project import (
     Project,
+    ProjectAssociation,
     ProjectCollaborator,
     ProjectIssue,
     ProjectIssueComment,
@@ -413,6 +414,23 @@ def _collaborator_dict(c: ProjectCollaborator) -> dict:
     }
 
 
+def _association_dict(a: ProjectAssociation) -> dict:
+    """Serialize one association row.
+
+    Repo-level accessibility is NOT part of the row — the caller resolves it by
+    probing the target repository with the source project's git identity token.
+    """
+    return {
+        "id": str(a.id),
+        "source_project_id": str(a.source_project_id),
+        "target_project_id": str(a.target_project_id),
+        "relation": a.relation,
+        "target_subdir": a.target_subdir,
+        "created_at": _unix(a.created_at),
+        "updated_at": _unix(a.updated_at),
+    }
+
+
 def _maybe_uuid(value: Any) -> uuid.UUID | None:
     if not value:
         return None
@@ -671,6 +689,10 @@ class ProjectService:
             await ProjectIssueComment.filter(issue_id__in=list(issue_ids)).delete()
         await ProjectIssue.filter(project_id=project.id).delete()
         await ProjectCollaborator.filter(project_id=project.id).delete()
+        # Associations are bidirectional references with no FK cascade — clean
+        # both directions so no dangling links survive project deletion.
+        await ProjectAssociation.filter(source_project_id=project.id).delete()
+        await ProjectAssociation.filter(target_project_id=project.id).delete()
         await project.delete()
         return True
 
@@ -714,6 +736,147 @@ class ProjectService:
         if target is None:
             return False
         deleted = await ProjectCollaborator.filter(project_id=project.id, user_id=target).delete()
+        return deleted > 0
+
+    # ---- Associations -------------------------------------------------------
+    async def _resolve_repo_context_for(
+        self, target_project: Project, identity_id: uuid.UUID | None
+    ) -> tuple[str, str, git_clients.RepositoryOptions] | None:
+        """Resolve ``(platform, full_name, opts)`` for ``target_project`` but
+        authenticate with an explicitly supplied identity (the *source*
+        project's), not the target's own. Used to probe the target repo with the
+        source project's credentials — the token-based permission boundary."""
+        if not identity_id:
+            return None
+        identity = await git_service.load_identity_for_read(str(identity_id))
+        if identity is None or not identity.access_token:
+            return None
+        platform = (identity.platform or target_project.platform or "").lower()
+        if not git_clients.supports_platform(platform):
+            return None
+        full_name = _derive_full_name(target_project.repo_url, target_project.platform)
+        if not full_name:
+            return None
+        opts = git_service._build_repo_options(identity)
+        return platform, full_name, opts
+
+    async def _probe_target_capability(
+        self, source_project: Project, target_project: Project
+    ) -> tuple[bool, bool]:
+        """Probe ``(can_read, can_write)`` on the target repo using the SOURCE
+        project's git identity token. Fails closed to (False, False)."""
+        ctx = await self._resolve_repo_context_for(target_project, source_project.git_identity_id)
+        if ctx is None:
+            return False, False
+        platform, full_name, opts = ctx
+        try:
+            return await git_clients.fetch_repo_capability(platform, full_name, opts)
+        except git_clients.GitClientError:
+            return False, False
+
+    async def list_associations(
+        self, user_id: str, project_id: str, *, role: str | None = None
+    ) -> list[dict] | None:
+        """List associations where this project is the source (A references B).
+
+        Anyone with access to A can view the list. Each entry resolves repo-level
+        ``can_read``/``can_write`` by probing B's repository with A's git identity
+        token. Only when ``can_read`` is the target's repo_url exposed — otherwise
+        name+id suffice for an in-app navigate without leaking the remote.
+        """
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None:
+            return None
+        rows = await ProjectAssociation.filter(source_project_id=project.id).order_by("created_at")
+        if not rows:
+            return []
+        target_ids = [a.target_project_id for a in rows]
+        targets = {
+            str(p.id): p
+            for p in await Project.filter(id__in=target_ids)
+        }
+        result: list[dict] = []
+        for a in rows:
+            item = _association_dict(a)
+            target = targets.get(str(a.target_project_id))
+            if target is None:
+                item.update({"can_read": False, "can_write": False, "target_project": {"id": str(a.target_project_id), "name": "(deleted)"}})
+                result.append(item)
+                continue
+            can_read, can_write = await self._probe_target_capability(project, target)
+            item["can_read"] = can_read
+            item["can_write"] = can_write
+            item["target_project"] = {
+                "id": str(target.id),
+                "name": target.name,
+                "platform": target.platform,
+                "full_name": _derive_full_name(target.repo_url, target.platform),
+                "description": target.description,
+                **({"repo_url": target.repo_url} if can_read else {}),
+            }
+            result.append(item)
+        return result
+
+    async def add_association(
+        self,
+        user_id: str,
+        project_id: str,
+        target_project_id: str,
+        relation: str = "related",
+        target_subdir: str | None = None,
+        *,
+        role: str | None = None,
+    ) -> dict | None:
+        """Create the directed association A → B. Owner-only on A.
+
+        Self-association is rejected. A duplicate (same source+target) updates
+        the relation/subdir rather than erroring (idempotent upsert).
+        """
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None or access != "owner":
+            return None
+        target_uuid = _maybe_uuid(target_project_id)
+        if target_uuid is None:
+            raise ValueError("invalid_target_project_id")
+        if str(target_uuid) == str(project.id):
+            raise ValueError("self_association_not_allowed")
+        # Association is a reference only; the target need not be accessible to
+        # the caller — repo access is probed at read/execute time with A's token.
+        target = await Project.get_or_none(id=target_uuid)
+        if target is None:
+            raise ValueError("target_project_not_found")
+        relation = (relation or "related").strip() or "related"
+        subdir = (target_subdir or "").strip() or None
+        existing = await ProjectAssociation.get_or_none(
+            source_project_id=project.id, target_project_id=target_uuid
+        )
+        if existing:
+            existing.relation = relation
+            existing.target_subdir = subdir
+            await existing.save(update_fields=["relation", "target_subdir", "updated_at"])
+            return _association_dict(existing)
+        assoc = await ProjectAssociation.create(
+            id=uuid.uuid4(),
+            source_project_id=project.id,
+            target_project_id=target_uuid,
+            relation=relation,
+            target_subdir=subdir,
+        )
+        return _association_dict(assoc)
+
+    async def remove_association(
+        self, user_id: str, project_id: str, target_project_id: str, *, role: str | None = None
+    ) -> bool:
+        """Remove the association A → B. Owner-only on A."""
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None or access != "owner":
+            return False
+        target_uuid = _maybe_uuid(target_project_id)
+        if target_uuid is None:
+            return False
+        deleted = await ProjectAssociation.filter(
+            source_project_id=project.id, target_project_id=target_uuid
+        ).delete()
         return deleted > 0
 
     # ---- Issues -----------------------------------------------------------

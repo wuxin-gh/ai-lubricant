@@ -86,8 +86,7 @@
 
 | 环境变量 | ini 字段 | 进程 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|---|
-| `CLICKHOUSE_REQUEST_PAYLOAD_ENABLED` | `request_payload_enabled` | 数据 | 否 | false | payload 双写总开关 |
-| `CLICKHOUSE_REQUEST_PAYLOAD_CAPTURE_ENABLED` | `request_payload_capture_enabled` | 数据 | 否 | false | 请求体捕获开关；false 时完整请求/响应体不入 ClickHouse，请求详情无大字段 |
+| `CLICKHOUSE_REQUEST_PAYLOAD_ENABLED` | `request_payload_enabled` | 数据 | 否 | false | payload 双写总开关；false 时完整请求/响应体不入 ClickHouse，请求详情无大字段 |
 | `CLICKHOUSE_ADDR` | `addr` | 数据 | 否 | 空 | CH 地址 `host:port` |
 | `CLICKHOUSE_DATABASE` | `database` | 数据 | 否 | `model_api_logs` | CH 库名 |
 | `CLICKHOUSE_USERNAME` | `username` | 数据 | 否 | 空 | CH 用户 |
