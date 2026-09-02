@@ -170,6 +170,25 @@ class SseChannel:
 2. `begin_device_flow()` 返回前端展示信息和轮询参数。
 3. `poll_device_flow()` 返回 `pending` 或 `authorized`；授权成功的字段放在 `account_data`。
 
+`begin_device_flow(p, auth_context=None)` 与 `poll_device_flow(p, poll_params, auth_context=None)`
+都能收到框架的**授权上下文**（老写法只收 `p` / `p, poll_params` 也照常工作，框架按签名传参）。
+上下文回答「浏览器回调该回到哪」——服务端地址前端知道、渠道不知道：
+
+```python
+{
+    "provider": "my-channel",        # 渠道 id
+    "state": "...",                  # 框架授权会话标识
+    "origin": "https://panel.example.com",   # 管理员浏览器地址（scheme://host[:port]）
+    "scheme": "https", "host": "...", "port": 443,
+    "callback_path": "/admin/providers/my-channel/accounts/auth/callback",
+    "callback_url": origin + callback_path,   # 回调式授权用的完整回调地址
+    "loopback_callback_path": "/oauth/callback",   # 本机回调根路由（见下）
+}
+```
+
+授权成功的落库由服务端中央扫描器在轮询到 `authorized` 时完成，不依赖管理页面继续开着；
+spec 不要自己写 `while True`。
+
 ```python
 import time
 
@@ -237,7 +256,41 @@ class DeviceChannel:
         }
 ```
 
-完整可运行骨架见「可用样例」里的 `DeviceAuthChannel`。设备码授权的轮询由服务端中央扫描器负责，spec 不要自己写 `while True`。
+完整可运行骨架见「可用样例」里的 `DeviceAuthChannel`。
+
+### 本机回调（上游只认 127.0.0.1 那类桌面客户端 OAuth）
+
+华为 CodeArts 这类上游不收 `redirect_uri`，只收一个 `port` 参数、登录后自己回调
+`http://127.0.0.1:{port}/oauth/callback`。本服务在根路径提供了这个落点（`GET /oauth/callback`），
+spec 只需声明 `handle_loopback_callback(p, params, poll_params)` 认领回调：
+
+```python
+@staticmethod
+async def begin_device_flow(p, auth_context=None):
+    # port 用框架给的（浏览器 origin 的端口），本机部署时回调能命中服务端
+    port = (auth_context or {}).get("port") or 0
+    return {
+        "task_type": "device_code", "auth_url": "...",
+        "user_code": "",              # 没有真验证码就留空，别塞说明文字
+        "interval": 3, "expires_in": 300,
+        "poll_params": {"ticket_id": "...", "secret": "...", "port": port},
+    }
+
+@staticmethod
+async def handle_loopback_callback(p, params, poll_params):
+    """认领框架 /oauth/callback 的请求。返回 None = 不是我的回调，框架试下一个会话。"""
+    if params.get("code"):
+        return {"status": "authorized", "account_data": {}}   # 换码完成
+    if params.get("secret") and params.get("redirect"):
+        return {"status": "claimed",
+                "poll_params": {"secret": params["secret"]},  # 回填进 state，下一轮轮询生效
+                "redirect": params["redirect"]}               # 框架 307 到这里
+    return None
+```
+
+这是 best-effort 通道：跨机部署时浏览器回调打不到服务端，授权照常由 `poll_device_flow`
+轮询完成，spec 两头都要能跑。回调地址、`state`、会话认领全部是框架的事，spec 只判断
+「这个回调是不是我的」并给出处理结果。
 
 ---
 
@@ -259,8 +312,10 @@ class CallbackChannel:
         }
 
     @staticmethod
-    def build_auth_start(name, account, redirect_uri, state, cfg):
-        # 返回值交给前端跳转；state 由框架生成并校验。
+    def build_auth_start(name, account, redirect_uri, state, cfg, auth_context=None):
+        # redirect_uri 由框架用「管理员浏览器的 origin + 框架回调路径」拼好传入：
+        # 反代、容器、多域名访问下都保证是浏览器可达的地址。渠道只消费、不自拼；
+        # auth_context 里另有 origin/host/port 等字段（见场景 F 的上下文表）。
         return {
             "auth_url": (
                 "https://login.example.com/authorize?client_id=my-client"
@@ -271,13 +326,16 @@ class CallbackChannel:
     @staticmethod
     async def handle_auth_callback(name, params, state_data, cfg):
         # 用 params['code'] 换 token；返回的 key 会合并到账号配置。
+        # 换 token 时 redirect_uri 必须与登录时一致——原样取 state_data['redirect_uri']。
         code = params.get("code")
         if not code:
             return {"ok": False, "error": "缺少授权 code"}
         return {"ok": True, "account_data": {"access_token": code}}
 ```
 
-真实项目中请使用 URL 编码工具，不要直接拼接未经编码的 query 参数。
+真实项目中请使用 URL 编码工具，不要直接拼接未经编码的 query 参数。注意：`auth_start.mode`
+现在也是后端的分发依据（`oauth_callback` 只走这两个钩子，`device_code` 只走设备码流，
+两者都没声明才按「先试回调、501 回退设备码」的老方式探测）。
 
 ---
 

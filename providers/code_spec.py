@@ -211,7 +211,19 @@ def _spec_plain_callable(spec: type, alias: str) -> Callable | None:
         return None
     if isinstance(raw, classmethod):
         fn = raw.__func__
-        return lambda *a, **k: fn(spec, *a, **k)
+
+        def wrapper(*a, **k):
+            return fn(spec, *a, **k)
+
+        # ``inspect.signature`` normally sees ``*a, **k`` on the wrapper, which would make
+        # every legacy class hook look context-aware. Preserve the underlying signature
+        # minus ``cls`` so optional trailing auth_context stays genuinely backward compatible.
+        try:
+            params = list(inspect.signature(fn).parameters.values())[1:]
+            wrapper.__signature__ = inspect.Signature(params)  # type: ignore[attr-defined]
+        except (TypeError, ValueError):
+            pass
+        return wrapper
     if isinstance(raw, staticmethod):
         return raw.__func__
     if callable(raw):

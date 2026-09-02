@@ -1,0 +1,508 @@
+"""账号授权：浏览器 origin → 框架回调地址 → auth_context → 按 mode 分发。
+
+锁的是这次重构的四条契约：
+1. 回调地址的服务端部分来自**浏览器 origin**（前端上报 / Origin 头），不是 request.base_url
+   —— 反代或容器后按当次请求推导会拼出内网地址；
+2. body 里的 origin 是不可信输入：Origin 头存在时头胜，非法值一律丢弃回落；
+3. 授权模式按 account_schema()["auth_start"]["mode"] 分发，不再靠捕获 501 猜能力；
+4. device_code 的落库在扫描器内完成，不依赖前端继续轮询 /auth/status。
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+import admin
+
+
+async def _allow_admin(*_args, **_kwargs):
+    return "admin-token-abcdef0123456789"
+
+
+def _request(*, base_url="http://127.0.0.1:8001/", headers=None):
+    """最小 Request 替身：只用到 headers / base_url / url_for。"""
+    return SimpleNamespace(
+        headers=headers or {},
+        base_url=base_url,
+        url_for=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no router")),
+    )
+
+
+# ==================== origin 归一化 ====================
+
+@pytest.mark.parametrize("raw,expected", [
+    ("https://example.com", "https://example.com"),
+    ("http://127.0.0.1:8001", "http://127.0.0.1:8001"),
+    ("https://example.com/", "https://example.com"),          # 末尾斜杠归一
+    ("HTTPS://EXAMPLE.COM:8443", "https://example.com:8443"),  # 大小写归一，端口保留
+    ("http://[::1]:8001", "http://[::1]:8001"),                # IPv6 字面量补方括号
+])
+def test_normalize_auth_origin_accepts_valid(raw, expected):
+    assert admin._normalize_auth_origin(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "javascript:alert(1)",                 # 非 http(s) scheme
+    "ftp://example.com",
+    "https://example.com/path",            # 带路径
+    "https://example.com/?q=1",            # 带 query
+    "https://example.com/#frag",           # 带 fragment
+    "https://user:pw@example.com",         # 带 userinfo
+    "https://",                            # 无 host
+    "not-a-url",
+    "",
+    "   ",
+    None,
+    12345,
+])
+def test_normalize_auth_origin_rejects_invalid(raw):
+    assert admin._normalize_auth_origin(raw) is None
+
+
+def test_origin_header_wins_over_body():
+    """Origin 头由浏览器设置、页面 JS 改不了；body 值是不可信入参，冲突时头胜。"""
+    request = _request(headers={"origin": "https://real.example.com"})
+    resolved = admin._auth_origin_from_request(request, {"origin": "https://evil.example.com"})
+    assert resolved == "https://real.example.com"
+
+
+def test_referer_used_when_origin_header_absent():
+    request = _request(headers={"referer": "https://panel.example.com/manager/channels?tab=accounts"})
+    assert admin._auth_origin_from_request(request, {}) == "https://panel.example.com"
+
+
+def test_body_origin_used_when_no_headers():
+    request = _request()
+    assert admin._auth_origin_from_request(request, {"origin": "https://panel.example.com"}) == "https://panel.example.com"
+
+
+def test_invalid_body_origin_falls_back_to_base_url():
+    request = _request(base_url="http://127.0.0.1:8001/")
+    assert admin._auth_origin_from_request(request, {"origin": "javascript:alert(1)"}) == "http://127.0.0.1:8001"
+
+
+def test_no_origin_anywhere_falls_back_to_base_url():
+    request = _request(base_url="https://svc.internal:9000/")
+    assert admin._auth_origin_from_request(request, {}) == "https://svc.internal:9000"
+
+
+# ==================== auth_context ====================
+
+def test_auth_context_callback_url_uses_browser_origin_not_base_url():
+    """核心断言：回调地址跟浏览器走，不跟服务端当次请求走。"""
+    request = _request(base_url="http://app-container:8001/",
+                       headers={"origin": "https://panel.example.com"})
+    ctx = admin._build_auth_context(request, {}, "my-channel", "state-xyz")
+    assert ctx["callback_url"] == "https://panel.example.com/admin/providers/my-channel/accounts/auth/callback"
+    assert "app-container" not in ctx["callback_url"]
+    assert ctx["origin"] == "https://panel.example.com"
+    assert ctx["scheme"] == "https"
+    assert ctx["host"] == "panel.example.com"
+    assert ctx["port"] == 443           # 默认端口显式补齐
+    assert ctx["state"] == "state-xyz"
+    assert ctx["provider"] == "my-channel"
+    assert ctx["loopback_callback_path"] == "/oauth/callback"
+
+
+def test_auth_context_keeps_explicit_port_and_quotes_provider_name():
+    request = _request(headers={"origin": "http://127.0.0.1:8001"})
+    ctx = admin._build_auth_context(request, {}, "chan/with space", "s")
+    assert ctx["port"] == 8001
+    assert ctx["callback_path"] == "/admin/providers/chan%2Fwith%20space/accounts/auth/callback"
+    assert ctx["callback_url"] == f"http://127.0.0.1:8001{ctx['callback_path']}"
+
+
+# ==================== 按 mode 分发 ====================
+
+class _Recorder:
+    """记录哪条授权路径被调用，以及钩子收到的 auth_context。"""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.contexts: list[dict | None] = []
+
+
+def _install_common(monkeypatch, states: dict):
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+
+    async def read_config(_name):
+        return {}
+
+    async def set_state(state, data):
+        states[state] = dict(data)
+
+    async def del_state(state):
+        states.pop(state, None)
+
+    async def log_op(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+    monkeypatch.setattr(admin, "_del_account_auth_state", del_state)
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+    monkeypatch.setattr(admin, "_merge_saved_account_for_auth", lambda acc, _cfg: dict(acc))
+    monkeypatch.setattr(admin, "_resolve_account_proxy", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_resolve_account_url_prefix", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
+
+
+def _device_provider(rec: _Recorder, *, accepts_context: bool = True):
+    class Provider:
+        def __init__(self, **_kw):
+            pass
+
+        @classmethod
+        def account_schema(cls):
+            return {"auth_start": {"enabled": True, "mode": "device_code"}}
+
+        @classmethod
+        async def build_account_auth_start(cls, *_a, **_k):
+            rec.calls.append("build_account_auth_start")
+            raise HTTPException(status_code=501, detail="not implemented")
+
+        if accepts_context:
+            async def begin_device_flow(self, auth_context=None):
+                rec.calls.append("begin_device_flow")
+                rec.contexts.append(auth_context)
+                return {"task_type": "device_code", "auth_url": "https://up.example/auth",
+                        "interval": 3, "expires_in": 300, "poll_params": {"t": "1"}}
+        else:
+            async def begin_device_flow(self):
+                rec.calls.append("begin_device_flow")
+                rec.contexts.append(None)
+                return {"task_type": "device_code", "auth_url": "https://up.example/auth",
+                        "interval": 3, "expires_in": 300, "poll_params": {"t": "1"}}
+
+    return Provider
+
+
+def test_device_code_mode_skips_callback_probe(monkeypatch):
+    """声明 mode=device_code 就直接走设备码，不再先撞一次 callback 的 501。"""
+    states: dict = {}
+    rec = _Recorder()
+    _install_common(monkeypatch, states)
+    provider_cls = _device_provider(rec)
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: provider_cls)
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda *_a, **_k: {"auth_start": {"enabled": True, "mode": "device_code"}})
+
+    request = _request(headers={"origin": "https://panel.example.com"})
+    result = asyncio.run(admin.start_provider_account_auth(
+        "demo", {"account": {"username": "u"}, "origin": "https://panel.example.com"},
+        request, "Bearer t"))
+
+    assert rec.calls == ["begin_device_flow"]      # callback 钩子一次都没调
+    assert result["mode"] == "device_code"
+    assert result["poll_status"] is True
+    assert "redirect_uri" not in result           # device_code 不回传回调地址
+    stored = states[result["state"]]
+    assert stored["task_type"] == "device_code"
+    assert stored["poll_params"] == {"t": "1"}
+    assert stored["auth_context"]["origin"] == "https://panel.example.com"
+
+
+def test_device_flow_receives_auth_context(monkeypatch):
+    states: dict = {}
+    rec = _Recorder()
+    _install_common(monkeypatch, states)
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: _device_provider(rec))
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda *_a, **_k: {"auth_start": {"mode": "device_code"}})
+
+    request = _request(headers={"origin": "http://127.0.0.1:8001"})
+    asyncio.run(admin.start_provider_account_auth("demo", {"account": {}}, request, "Bearer t"))
+
+    ctx = rec.contexts[0]
+    assert ctx is not None
+    assert ctx["port"] == 8001
+    assert ctx["callback_url"].startswith("http://127.0.0.1:8001/admin/providers/demo/")
+
+
+def test_legacy_single_arg_device_hook_still_called(monkeypatch):
+    """老 spec 写 begin_device_flow(self) —— 框架按签名探测，不能因多传参数而炸。"""
+    states: dict = {}
+    rec = _Recorder()
+    _install_common(monkeypatch, states)
+    monkeypatch.setattr(admin, "_get_provider_class",
+                        lambda *_a, **_k: _device_provider(rec, accepts_context=False))
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda *_a, **_k: {"auth_start": {"mode": "device_code"}})
+
+    request = _request(headers={"origin": "http://127.0.0.1:8001"})
+    result = asyncio.run(admin.start_provider_account_auth("demo", {"account": {}}, request, "Bearer t"))
+
+    assert rec.calls == ["begin_device_flow"]
+    assert result["mode"] == "device_code"
+
+
+def test_callback_mode_skips_device_flow_and_returns_redirect_uri(monkeypatch):
+    states: dict = {}
+    rec = _Recorder()
+    _install_common(monkeypatch, states)
+
+    class Provider:
+        def __init__(self, **_kw):
+            pass
+
+        @classmethod
+        async def build_account_auth_start(cls, name, account, redirect_uri, state, cfg=None, auth_context=None):
+            rec.calls.append("build_account_auth_start")
+            rec.contexts.append(auth_context)
+            return {"auth_url": f"https://login.example/authorize?redirect_uri={redirect_uri}&state={state}"}
+
+        async def begin_device_flow(self, auth_context=None):
+            rec.calls.append("begin_device_flow")
+            return {}
+
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: Provider)
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda *_a, **_k: {"auth_start": {"enabled": True, "mode": "oauth_callback"}})
+
+    request = _request(base_url="http://app-container:8001/",
+                       headers={"origin": "https://panel.example.com"})
+    result = asyncio.run(admin.start_provider_account_auth("demo", {"account": {}}, request, "Bearer t"))
+
+    assert rec.calls == ["build_account_auth_start"]   # 不碰设备码
+    expected = "https://panel.example.com/admin/providers/demo/accounts/auth/callback"
+    assert result["redirect_uri"] == expected
+    assert expected in result["auth_url"]              # 渠道拿到的就是框架拼的那份
+    assert rec.contexts[0]["callback_url"] == expected
+
+
+def test_missing_mode_keeps_legacy_501_probe(monkeypatch):
+    """没声明 mode 的老渠道：先试 callback、501 才退设备码（行为保持）。"""
+    states: dict = {}
+    rec = _Recorder()
+    _install_common(monkeypatch, states)
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: _device_provider(rec))
+    monkeypatch.setattr(admin, "_provider_account_schema", lambda *_a, **_k: {"auth_start": {}})
+
+    request = _request(headers={"origin": "http://127.0.0.1:8001"})
+    result = asyncio.run(admin.start_provider_account_auth("demo", {"account": {}}, request, "Bearer t"))
+
+    assert rec.calls == ["build_account_auth_start", "begin_device_flow"]
+    assert result["mode"] == "device_code"
+
+
+def test_non_501_callback_error_propagates(monkeypatch):
+    """渠道自己抛的非 501 错误不能被当成「不支持 callback」而静默回退。"""
+    states: dict = {}
+    _install_common(monkeypatch, states)
+
+    class Provider:
+        def __init__(self, **_kw):
+            pass
+
+        @classmethod
+        async def build_account_auth_start(cls, *_a, **_k):
+            raise HTTPException(status_code=502, detail="上游授权服务不可用")
+
+        async def begin_device_flow(self, auth_context=None):
+            raise AssertionError("不应回退到设备码")
+
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: Provider)
+    monkeypatch.setattr(admin, "_provider_account_schema", lambda *_a, **_k: {"auth_start": {}})
+
+    request = _request(headers={"origin": "http://127.0.0.1:8001"})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.start_provider_account_auth("demo", {"account": {}}, request, "Bearer t"))
+    assert exc.value.status_code == 502
+    assert states == {}   # 失败清理掉 state 行
+
+
+# ==================== loopback 根路由（/oauth/callback）====================
+
+def _loopback_request(params: dict):
+    return SimpleNamespace(query_params=params)
+
+
+def _install_loopback(monkeypatch, tasks, provider=None, provider_cls=None):
+    async def list_tasks():
+        return tasks
+
+    async def read_config(_name):
+        return {}
+
+    monkeypatch.setattr(admin, "_list_pending_device_code_tasks", list_tasks)
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+
+    class ProviderCls:
+        pass
+
+    cls = provider_cls or ProviderCls
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: cls)
+    if provider is not None:
+        monkeypatch.setattr(admin, "_build_scanner_instance", lambda *_a, **_k: provider)
+
+
+def test_loopback_no_pending_sessions_returns_neutral_page(monkeypatch):
+    _install_loopback(monkeypatch, [])
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({})))
+    assert resp.status_code == 400
+    assert admin._LOOPBACK_NEUTRAL_MESSAGE in resp.body.decode()
+
+
+def test_loopback_unclaimed_returns_same_neutral_page(monkeypatch):
+    """有 pending 会话但渠道不认领（None）——与无会话同文案，不泄漏授权是否在进行。"""
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            return None
+
+    _install_loopback(monkeypatch, [("s1", {"provider": "demo", "poll_params": {}})],
+                      provider=Provider(), provider_cls=Provider)
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({"secret": "x"})))
+    assert resp.status_code == 400
+    assert admin._LOOPBACK_NEUTRAL_MESSAGE in resp.body.decode()
+
+
+def test_loopback_claimed_merges_poll_params_and_redirects(monkeypatch):
+    """第一阶段：渠道认领 → portal 下发的 secret merge 进 poll_params → 307 到渠道给的地址。"""
+    states: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            if params.get("secret") and params.get("redirect") and params.get("secret") != poll_params.get("secret"):
+                return {"status": "claimed",
+                        "poll_params": {"secret": params["secret"]},
+                        "redirect": params["redirect"]}
+            return None
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {"ticket_id": "t1", "secret": "local-secret"}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+
+    async def set_state(state, data):
+        states[state] = dict(data)
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({
+        "secret": "portal-secret", "redirect": "https://portal.example.com/next?ticket_id=t1"})))
+
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "https://portal.example.com/next?ticket_id=t1"
+    assert states["s1"]["poll_params"]["secret"] == "portal-secret"   # 扫描器下一轮用新 secret
+    assert states["s1"]["poll_params"]["ticket_id"] == "t1"           # 原参数不被覆盖
+
+
+def test_loopback_claimed_without_valid_redirect_gets_neutral_page(monkeypatch):
+    """开放重定向防护：redirect 不是 http(s) 绝对 URL 就不给跳。"""
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            return {"status": "claimed", "poll_params": {}, "redirect": "javascript:alert(1)"}
+
+    _install_loopback(monkeypatch, [("s1", {"provider": "demo", "poll_params": {}})],
+                      provider=Provider(), provider_cls=Provider)
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({"secret": "s", "redirect": "x"})))
+    assert resp.status_code == 400
+    assert admin._LOOPBACK_NEUTRAL_MESSAGE in resp.body.decode()
+
+
+def _stub_finalize_deps(monkeypatch) -> list:
+    """_finalize_authorized_auth 里真正碰 DB/配置的依赖，测试里全部打桩。
+
+    返回 persisted 列表供断言（(name, account) 逐次记录）。
+    """
+    persisted: list = []
+
+    async def persist(name, account):
+        persisted.append((name, dict(account)))
+
+    async def log_op(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(admin, "_persist_account", persist)
+    monkeypatch.setattr(admin, "_reload_account_into_pool", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [])
+    monkeypatch.setattr(admin, "_normalize_account_proxy_ref", lambda acc, _proxies: acc)
+    monkeypatch.setattr(admin, "_provider_rpm", lambda *_a, **_k: 0)
+    monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
+    return persisted
+
+
+def test_loopback_authorized_finalizes_account(monkeypatch):
+    """第二阶段：渠道换到凭证 → authorized → 直接落库 + completed。"""
+    states: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            if params.get("code"):
+                return {"status": "authorized",
+                        "account_data": {"user_name": "neo", "access_key_id": "AK"}}
+            return None
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {}, "account": {}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+    persisted = _stub_finalize_deps(monkeypatch)
+
+    async def set_state(state, data):
+        states[state] = dict(data)
+
+    async def read_config(_n):
+        return {}
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({"code": "abc", "secret": "portal-secret"})))
+
+    assert resp.status_code == 200
+    body = resp.body.decode()
+    assert "授权成功" in body
+    assert persisted and persisted[0][1]["username"] == "neo"
+    assert states["s1"]["status"] == "completed"
+    assert states["s1"]["completed"] is True
+    assert states["s1"]["account"]["username"] == "neo"
+
+
+def test_finalize_authorized_auth_is_idempotent(monkeypatch):
+    """已 completed 的会话再 finalize 直接返回已存账号（loopback 与扫描器抢跑护栏）。"""
+    persisted = _stub_finalize_deps(monkeypatch)
+
+    async def read_config(_n):
+        return {}
+
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+
+    record = {"completed": True, "account": {"username": "neo"}, "account_data": {"user_name": "someone-else"}}
+    account = asyncio.run(admin._finalize_authorized_auth("demo", "s1", record))
+    assert account == {"username": "neo"}
+    assert persisted == []          # 幂等：不重复落库
+
+
+def test_scanner_authorized_finalizes_without_status_poll(monkeypatch):
+    """扫描器拿到 authorized 就在原地完成落库——不再依赖前端继续查 /auth/status。"""
+
+    class Provider:
+        async def poll_device_flow(self, poll_params, auth_context=None):
+            return {"status": "authorized", "account_data": {"user_name": "neo"}}
+
+    provider = Provider()
+
+    async def read_config(_name):
+        return {}
+
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+    monkeypatch.setattr(admin, "_build_scanner_instance", lambda *_a, **_k: provider)
+    persisted = _stub_finalize_deps(monkeypatch)
+
+    async def set_state(state, data):
+        pass
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+
+    record = {"provider": "demo", "task_type": "device_code", "status": "pending",
+              "interval": 3, "next_poll_at": 0, "expires_at": 9999999999,
+              "poll_params": {}, "account": {}}
+    asyncio.run(admin._poll_one_auth_task("s1", record))
+
+    assert record["status"] == "completed"
+    assert record["completed"] is True
+    assert record["account"]["username"] == "neo"
+    assert persisted and persisted[0][1]["username"] == "neo"

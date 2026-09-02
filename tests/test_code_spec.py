@@ -273,6 +273,81 @@ class NoDevice:
     assert not hasattr(cls, "begin_device_flow") or "begin_device_flow" not in vars(cls)
 
 
+def test_device_flow_hooks_receive_auth_context_when_signature_allows():
+    """begin_device_flow / poll_device_flow 声明了 auth_context 尾参就收到框架上下文。
+
+    老 spec（单参）不受影响——test_device_flow_hooks_surface_as_instance_methods 锁的那份
+    源码就是单参写法，能跑通即向后兼容；这里锁新写法拿到的是同一份 dict。
+    """
+    seen: dict = {}
+
+    src = """
+class ContextAwareDevice:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def begin_device_flow(p, auth_context=None):
+        return {
+            "task_type": "device_code",
+            "auth_url": "https://example.com/device",
+            "user_code": "",
+            "verification_uri": "https://example.com/device",
+            "expires_in": 900,
+            "interval": 7,
+            "poll_params": {"device_code": "dc"},
+            "seen_origin": (auth_context or {}).get("origin", ""),
+        }
+    @staticmethod
+    async def poll_device_flow(p, poll_params, auth_context=None):
+        return {"status": "pending", "seen_origin": (auth_context or {}).get("origin", "")}
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("ctx-device", ns["ContextAwareDevice"])
+    p = cls(username="u", password="")
+    ctx = {"origin": "https://panel.example.com", "state": "s", "port": 8001}
+    started = _run(p.begin_device_flow(ctx))
+    assert started["seen_origin"] == "https://panel.example.com"
+    polled = _run(p.poll_device_flow({"device_code": "dc"}, ctx))
+    assert polled["seen_origin"] == "https://panel.example.com"
+    seen["ok"] = True
+    assert seen["ok"]
+
+
+def test_loopback_callback_hook_presence_triggered():
+    """声明 handle_loopback_callback 才注入适配器；未声明 admin 跳过该会话。"""
+    src_with = """
+class WithLoopback:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def handle_loopback_callback(p, params, poll_params):
+        if params.get("secret") == poll_params.get("secret"):
+            return {"status": "claimed", "poll_params": {"secret": "portal"}, "redirect": "https://portal.example/next"}
+        return None
+"""
+    ns: dict = {}
+    exec(src_with, ns)
+    cls = build_adapter_class("with-loopback", ns["WithLoopback"])
+    assert "handle_loopback_callback" in vars(cls)
+    p = cls(username="u", password="")
+    claimed = _run(p.handle_loopback_callback(
+        {"secret": "portal"}, {"secret": "portal"}))
+    assert claimed["status"] == "claimed"
+    assert _run(p.handle_loopback_callback({"secret": "x"}, {"secret": "portal"})) is None
+
+    src_without = """
+class WithoutLoopback:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+"""
+    ns2: dict = {}
+    exec(src_without, ns2)
+    cls2 = build_adapter_class("without-loopback", ns2["WithoutLoopback"])
+    assert "handle_loopback_callback" not in vars(cls2)
+    assert not hasattr(cls2, "handle_loopback_callback") or "handle_loopback_callback" not in vars(cls2)
+
+
 # ---- 类级开关 ----
 
 def test_class_flags_copied_to_adapter():
@@ -359,7 +434,8 @@ def test_hook_aliases_documented():
         "init_auth", "stream_chat", "non_stream_chat", "fetch_models",
         "headers", "build_url", "base_url", "payload", "parse_chunk",
         "account_schema", "build_auth_start", "handle_auth_callback",
-        "begin_device_flow", "poll_device_flow", "refresh_auth",
+        "begin_device_flow", "poll_device_flow", "handle_loopback_callback",
+        "refresh_auth",
         "on_response_headers", "update_quota", "check_message",
         "on_channel_attached", "clear_conversations", "close",
     ):
