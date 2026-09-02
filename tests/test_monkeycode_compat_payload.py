@@ -45,7 +45,7 @@ def test_fanout_enqueues_when_enabled(monkeypatch):
     from request_log_writer import RequestLogEvent, RequestLogWriter
     import request_payload_writer as rpw
 
-    settings = types.SimpleNamespace(enabled=True, max_payload_bytes=262144)
+    settings = types.SimpleNamespace(enabled=True, max_payload_bytes=4194304)
     monkeypatch.setattr(clickhouse_config, "get_settings", lambda: settings, raising=False)
 
     enqueued: list = []

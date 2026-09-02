@@ -136,6 +136,9 @@ class ClickHousePayloadClient:
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
         ttl_days = max(1, int(ttl_days))
+        # payload_json 用 ZSTD(9)：同 session 相邻两轮请求相似度 95%+，ZSTD 大窗口
+        # 对这类重发全量历史的 JSON 能压到 ~51x（实测默认 LZ4 只有 2.41x）。
+        # codec 与 TTL 一样在下方用幂等 ALTER 对齐，老表/新部署都自动收敛。
         query = f"""
         CREATE TABLE IF NOT EXISTS request_log_payloads
         (
@@ -146,7 +149,7 @@ class ClickHousePayloadClient:
             event_kind LowCardinality(String),
             version UInt32,
             metadata_json String,
-            payload_json String
+            payload_json String CODEC(ZSTD(9))
         )
         ENGINE = MergeTree
         PARTITION BY toYYYYMM(created_at)
@@ -154,13 +157,14 @@ class ClickHousePayloadClient:
         TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY
         """
         await self._call(self._client.command, query)
-        try:
-            await self._call(
-                self._client.command,
-                f"ALTER TABLE request_log_payloads MODIFY TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY",
-            )
-        except Exception:
-            logger.warning("[clickhouse] request_log_payloads TTL update skipped (existing table may keep prior TTL)")
+        for alter in (
+            f"ALTER TABLE request_log_payloads MODIFY TTL toDateTime(created_at) + INTERVAL {ttl_days} DAY",
+            "ALTER TABLE request_log_payloads MODIFY COLUMN payload_json String CODEC(ZSTD(9))",
+        ):
+            try:
+                await self._call(self._client.command, alter)
+            except Exception:
+                logger.warning("[clickhouse] request_log_payloads schema alter skipped: {}", alter)
 
     async def delete_payloads_older_than(
         self,
@@ -304,8 +308,17 @@ class ClickHousePayloadClient:
             except (TypeError, ValueError):
                 logger.warning("invalid request payload JSON for attempt_key={}", key)
                 continue
-            if isinstance(payload, dict):
-                merged.setdefault(key, {}).update(payload)
+            if not isinstance(payload, dict):
+                continue
+            # 空值不覆盖非空值：finalized 行的 _cap_payload_size 可能把 request_body 等大字段
+            # 置空/截断，若用 update 直接覆盖，started 行那份完好数据会被空串抹掉，
+            # 表现为详情页「请求参数/消息体」整块空白。这里只写非空值，让完好副本存活。
+            target = merged.setdefault(key, {})
+            for field, value in payload.items():
+                if value in (None, "", {}, []):
+                    target.setdefault(field, value)
+                else:
+                    target[field] = value
         return merged
 
     # ── Agent / 聊天对话存储 ──────────────────────────────────────────

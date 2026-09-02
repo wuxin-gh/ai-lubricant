@@ -117,7 +117,7 @@
 <tr><td><code>username</code></td><td><code>CLICKHOUSE_USERNAME</code></td><td>数据</td><td>空</td><td>ClickHouse 用户。</td></tr>
 <tr><td><code>password</code></td><td><code>CLICKHOUSE_PASSWORD</code></td><td>数据</td><td>空</td><td>ClickHouse 密码。</td></tr>
 <tr><td><code>request_payload_ttl_days</code></td><td><code>CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS</code></td><td>数据</td><td>30 天</td><td>payload 保留天数。</td></tr>
-<tr><td><code>max_payload_bytes</code></td><td><code>CLICKHOUSE_MAX_PAYLOAD_BYTES</code></td><td>数据</td><td>262144 字节</td><td>单条 payload 上限。</td></tr>
+<tr><td><code>max_payload_bytes</code></td><td><code>CLICKHOUSE_MAX_PAYLOAD_BYTES</code></td><td>数据</td><td>4194304 字节</td><td>单条 payload 上限。</td></tr>
 </tbody></table></div>
 <p>关闭 ClickHouse 时，模型代理主链路仍可工作；请求大字段双写和依赖 ClickHouse 的对话存储不可用。不要在未完成隐私、访问控制和 TTL 评估前捕获生产请求正文。</p>
 

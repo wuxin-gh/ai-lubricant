@@ -92,7 +92,7 @@
 | `CLICKHOUSE_USERNAME` | `username` | 数据 | 否 | 空 | CH 用户 |
 | `CLICKHOUSE_PASSWORD` | `password` | 数据 | 否 | 空 | CH 密码 |
 | `CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS` | `request_payload_ttl_days` | 数据 | 否 | 30 | payload 保留天数 |
-| `CLICKHOUSE_MAX_PAYLOAD_BYTES` | `max_payload_bytes` | 数据 | 否 | 262144 | 单条 payload 总字节上限，超出从最大字段开始截断（0 = 不限制） |
+| `CLICKHOUSE_MAX_PAYLOAD_BYTES` | `max_payload_bytes` | 数据 | 否 | 4194304 | 单条 payload 总字节上限，超出从最大字段开始截断（0 = 不限制） |
 
 ### `[marketplace]` / `[marketplace.consumer]` 资源市场（可选）
 

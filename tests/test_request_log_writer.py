@@ -152,7 +152,7 @@ def test_payload_writer_keeps_small_payload():
     writer = RequestPayloadWriter()
 
     class _Settings:
-        max_payload_bytes = 262144
+        max_payload_bytes = 4194304
 
     original = clickhouse_config.get_settings
     clickhouse_config.get_settings = lambda: _Settings()

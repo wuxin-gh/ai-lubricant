@@ -116,5 +116,5 @@ def get_clickhouse_config() -> dict[str, Any]:
         "username": _optional_text(("CLICKHOUSE_USERNAME",), ""),
         "password": _optional_text(("CLICKHOUSE_PASSWORD",), ""),
         "ttl_days": _optional_int("CLICKHOUSE_REQUEST_PAYLOAD_TTL_DAYS", 30),
-        "max_payload_bytes": _optional_int("CLICKHOUSE_MAX_PAYLOAD_BYTES", 262144),
+        "max_payload_bytes": _optional_int("CLICKHOUSE_MAX_PAYLOAD_BYTES", 4194304),
     }
