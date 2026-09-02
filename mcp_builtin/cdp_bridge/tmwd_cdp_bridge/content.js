@@ -56,8 +56,8 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
   const d=document.createElement('div');
   d.id='ljq-ind';
   d.setAttribute('role','button');
-  d.setAttribute('aria-label','CDP Bridge 正在检查连接状态');
-  d.title='CDP Bridge 正在检查连接状态';
+  d.setAttribute('aria-label','Ai Lubricant 正在检查连接状态');
+  d.title='Ai Lubricant 正在检查连接状态';
   d.dataset.state='authenticating';
   d.innerHTML='<span class="ljq-ind-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></span><span class="ljq-ind-dot"></span><span class="ljq-ind-label"><span class="ljq-ind-text">网页 Agent</span><span class="ljq-ind-status">正在连接</span></span>';
   const style=document.createElement('style');
@@ -85,8 +85,8 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
     const labels={connected:'已监控',authenticating:'正在认证',auth_error:'认证失败',unconfigured:'未配置',disabled:'已关闭',disconnected:'未连接'};
     const label=labels[state]||labels.disconnected;
     d.dataset.state=state;
-    d.title='CDP Bridge '+label;
-    d.setAttribute('aria-label','CDP Bridge '+label);
+    d.title='Ai Lubricant '+label;
+    d.setAttribute('aria-label','Ai Lubricant '+label);
     const statusEl=d.querySelector('.ljq-ind-status');
     if(statusEl)statusEl.textContent=label;
   }
@@ -107,7 +107,7 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
     const n=document.createElement('div');
     n.className='tmwd-bridge-notice';
     n.innerHTML='<div class="tmwd-bridge-notice-icon">i</div><div><div class="tmwd-bridge-notice-title"></div><p class="tmwd-bridge-notice-message"></p></div>';
-    n.querySelector('.tmwd-bridge-notice-title').textContent=title||'CDP Bridge';
+    n.querySelector('.tmwd-bridge-notice-title').textContent=title||'Ai Lubricant';
     n.querySelector('.tmwd-bridge-notice-message').textContent=message;
     (document.body||document.documentElement).appendChild(n);
     requestAnimationFrame(()=>n.classList.add('is-visible'));
@@ -262,12 +262,12 @@ async function handle(el) {
     if (!ind || typeof ind._showBridgeNotice !== 'function') return;
     const errorLabels={invalid:'客户端 Token 无效',invalid_token:'客户端 Token 无效或已撤销',disabled:'客户端已停用',permission_denied:'没有连接权限',already_connected:'客户端已在其他浏览器连接',protocol_required:'服务端要求认证协议 2',revoked:'客户端授权已撤销'};
     let message;
-    if(status&&status.state==='disabled') message='Bridge 已关闭，请先在扩展设置中启用';
+    if(status&&status.state==='disabled') message='连接已关闭，请先在扩展设置中启用';
     else if(status&&status.state==='unconfigured') message='尚未配置客户端 Token，请在扩展设置中粘贴管理端生成的 Token';
     else if(status&&status.state==='auth_error') message=errorLabels[status.error&&status.error.code]||(status.error&&status.error.message)||'客户端认证失败';
-    else if(status&&status.state==='authenticating') message='Bridge 已连接，正在等待客户端认证完成';
-    else message='尚未连接服务器，请检查 CDP Bridge 服务与客户端 Token';
-    ind._showBridgeNotice(message, 'CDP Bridge 未连接');
+    else if(status&&status.state==='authenticating') message='已连上服务器，正在等待客户端认证完成';
+    else message='尚未连接服务器，请检查 Ai Lubricant 服务与客户端 Token';
+    ind._showBridgeNotice(message, 'Ai Lubricant 未连接');
   }
 
   function getBridgeStatus() {
@@ -376,7 +376,7 @@ async function handle(el) {
       // 不带 tabId：background 用 sender.tab.id 即当前标签页。
       chrome.runtime.sendMessage({ cmd, reqId, ...payload }, (resp) => {
         if (!resp || !resp.ok) {
-          onEvent({ type: 'error', message: (resp && resp.error) || '桥接通道未连接，请检查 CDP Bridge 服务与 token' });
+          onEvent({ type: 'error', message: (resp && resp.error) || '连接未就绪，请检查 Ai Lubricant 服务与客户端 Token' });
           done({ type: 'error', message: (resp && resp.error) || 'channel unavailable' });
         }
       });

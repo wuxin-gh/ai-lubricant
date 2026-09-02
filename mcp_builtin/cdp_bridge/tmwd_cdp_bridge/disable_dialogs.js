@@ -42,7 +42,7 @@
       d.innerHTML =
         '<div class="tmwd-dialog-icon">!</div>' +
         '<div>' +
-          '<div class="tmwd-dialog-title">CDP Bridge : Blocked ' + (TYPE_LABELS[type] || type) + '</div>' +
+          '<div class="tmwd-dialog-title">Ai Lubricant 已拦截 ' + (TYPE_LABELS[type] || type) + '</div>' +
           '<p class="tmwd-dialog-message"></p>' +
         '</div>';
       d.querySelector('.tmwd-dialog-message').textContent = text || '(empty message)';

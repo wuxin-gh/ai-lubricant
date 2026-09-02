@@ -9,7 +9,7 @@ body{display:flex;padding:14px;background:#f6f7f9;color:#182033;font:13px/1.45 -
 .shell{display:flex;flex:1;min-height:0;flex-direction:column;border:1px solid rgba(18,24,38,.08);border-radius:14px;background:#fff;box-shadow:0 10px 28px rgba(18,24,38,.10);overflow:hidden;}
 .header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 14px 12px;border-bottom:1px solid rgba(18,24,38,.07);}
 .title{display:flex;align-items:center;gap:9px;min-width:0;}
-.icon{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:#eef8f3;color:#168456;font-weight:700;}
+.icon{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:#10231b;color:#7cf29c;font-weight:700;}
 h1{margin:0;font-size:14px;line-height:1.2;font-weight:650;}
 .subtitle{margin-top:2px;color:#6b7280;font-size:12px;}
 button{height:30px;border:0;border-radius:8px;padding:0 12px;background:#182033;color:#fff;font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;cursor:pointer;transition:background .15s ease,transform .15s ease,box-shadow .15s ease;}
@@ -41,10 +41,10 @@ button:active{transform:translateY(1px);box-shadow:none}
 <div class="shell">
   <div class="header">
     <div class="title">
-      <div class="icon">C</div>
+      <div class="icon">A</div>
       <div>
-        <h1>CDP Bridge</h1>
-        <div class="subtitle">Bridge connection settings</div>
+        <h1>Ai Lubricant 浏览器助手</h1>
+        <div class="subtitle">连接设置</div>
       </div>
     </div>
   </div>
@@ -53,8 +53,8 @@ button:active{transform:translateY(1px);box-shadow:none}
       <label>启用连接</label>
       <label class="switch"><input type="checkbox" id="bridgeEnabled"><span class="slider"></span></label>
     </div>
-    <div class="full"><label>Bridge WebSocket 地址</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8001/mcp/cdp-bridge/session"></div>
-    <div class="full"><label>客户端 Token（由管理端 CDP 客户端创建或轮换后一次性显示）</label><input id="clientToken" placeholder="粘贴客户端 Token" style="width:100%"></div>
+    <div class="full"><label>服务地址（WebSocket）</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8001/mcp/cdp-bridge/session"></div>
+    <div class="full"><label>客户端 Token（在管理端创建或轮换客户端后一次性显示）</label><input id="clientToken" placeholder="粘贴客户端 Token" style="width:100%"></div>
     <div id="wsPreview" class="preview">ws://127.0.0.1:8001/mcp/cdp-bridge/session</div>
     <button id="saveBridge" class="full">保存连接配置</button>
   </div>

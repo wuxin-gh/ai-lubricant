@@ -1,4 +1,4 @@
-// background.js - CDP Bridge
+// background.js - Ai Lubricant 浏览器助手
 try { importScripts('config.js'); } catch (_) {}
 
 // 聊天面板按 tabId 存的会话恢复状态（cdpPanel:<tabId>）要给 content script 读写，
@@ -114,7 +114,7 @@ function getBridgeStatus() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  console.log('CDP Bridge installed');
+  console.log('Ai Lubricant 浏览器助手 installed');
   // Strip CSP headers to allow eval/inline scripts
   chrome.declarativeNetRequest.updateDynamicRules({
     removeRuleIds: [9999],

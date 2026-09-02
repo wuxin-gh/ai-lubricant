@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "TH CDP Bridge",
-  "version": "0.4.1",
-  "description": "专为 LLM 与 Agent 设计的浏览器插件，让 AI 帮你打开网页、点击按钮、填写表单、提取信息，自动化各种繁琐的网页操作。",
+  "name": "Ai Lubricant 浏览器助手",
+  "version": "0.5.0",
+  "description": "Ai Lubricant 智能开发平台的浏览器端：让 Agent 帮你打开网页、点击按钮、填写表单、提取信息，并在任意网页内直接与 Agent 对话。",
   "permissions": [
     "tabs",
     "activeTab",
@@ -62,6 +62,6 @@
       "256": "icons/icon-256.png"
     },
     "default_popup": "popup.html",
-    "default_title": "TMWD CDP Bridge"
+    "default_title": "Ai Lubricant 浏览器助手"
   }
 }
