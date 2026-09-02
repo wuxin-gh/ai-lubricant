@@ -56,6 +56,8 @@ def test_account_schema_declares_device_code_mode(channel_cls):
     assert schema["provider_name"] == "codearts-test"
     assert schema["auth_start"]["enabled"] is True
     assert schema["auth_start"]["mode"] == "device_code"
+    # loopback 完成方式：上游只回调 127.0.0.1:{port}，前端据此显示「补投回调」输入框
+    assert schema["auth_start"]["completion"] == "loopback"
     keys = {f["key"] for f in schema["fields"]}
     # 刷新凭证必需的两个字段必须在表单里（否则手动建号无法续期）
     assert {"refresh_token", "code_verifier"}.issubset(keys)

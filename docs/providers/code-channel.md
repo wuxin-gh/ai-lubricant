@@ -189,6 +189,28 @@ class SseChannel:
 授权成功的落库由服务端中央扫描器在轮询到 `authorized` 时完成，不依赖管理页面继续开着；
 spec 不要自己写 `while True`。
 
+### 声明「授权怎么才算完成」：`auth_start.completion`
+
+上游的完成方式有三类，渠道在 `account_schema()` 里声明，**前端据此决定 UI 形态**：
+
+| `completion` | 上游行为 | 前端表现 | 需要的钩子 |
+|---|---|---|---|
+| `poll`（默认） | 用户在浏览器登录完，服务端轮询能查到结果 | 只显示「授权进行中」，自动完成 | `begin_device_flow` + `poll_device_flow` |
+| `callback` | 上游回调服务端的 `redirect_uri` | 只显示跳转提示，回调落地即完成 | `build_auth_start` + `handle_auth_callback` |
+| `loopback` | 上游只回调 `127.0.0.1:{port}`，不收我们的地址 | 额外显示输入框：跨机时把地址栏 URL 粘回来补投 | `begin_device_flow` + `poll_device_flow` + `handle_loopback_callback` |
+
+不声明 `completion` 时框架按 `mode` 推导：`oauth_callback`/`popup` → `callback`；
+`device_code` 且声明了 `loopback` → `loopback`；其余 → `poll`。**存量渠道零改动。**
+
+```python
+"auth_start": {
+    "enabled": True,
+    "mode": "device_code",
+    "completion": "loopback",     # 显式声明；或写 "loopback": {"enabled": True}
+    "label": "网页登录授权",
+}
+```
+
 ```python
 import time
 
@@ -277,8 +299,13 @@ async def begin_device_flow(p, auth_context=None):
     }
 
 @staticmethod
-async def handle_loopback_callback(p, params, poll_params):
-    """认领框架 /oauth/callback 的请求。返回 None = 不是我的回调，框架试下一个会话。"""
+async def handle_loopback_callback(p, params, poll_params, callback_url=""):
+    """认领框架 /oauth/callback 的请求。返回 None = 不是我的回调，框架试下一个会话。
+
+    ``callback_url`` 是手工补投时的整条地址（含 fragment），按签名可选接收；浏览器直打
+    的真实回调只有 query 参数、``callback_url`` 为空串。需要 token 在 fragment 里的
+    上游自己用 ``urlsplit(callback_url)`` 解析。
+    """
     if params.get("code"):
         return {"status": "authorized", "account_data": {}}   # 换码完成
     if params.get("secret") and params.get("redirect"):
@@ -291,6 +318,13 @@ async def handle_loopback_callback(p, params, poll_params):
 这是 best-effort 通道：跨机部署时浏览器回调打不到服务端，授权照常由 `poll_device_flow`
 轮询完成，spec 两头都要能跑。回调地址、`state`、会话认领全部是框架的事，spec 只判断
 「这个回调是不是我的」并给出处理结果。
+
+**跨机也能用回调：手工补投。** 浏览器最终会停在 `http://127.0.0.1:{port}/oauth/callback?code=…`
+这个打不开的地址上，但**地址栏里的参数是完整的**。管理端授权区有一个输入框，把整条地址
+粘回来即可——服务端走 `POST /admin/providers/{id}/accounts/auth/replay`，用与
+`GET /oauth/callback` **完全相同**的认领逻辑补投那次回调。spec 侧不需要为此写任何额外代码，
+`handle_loopback_callback` 一份实现同时服务两条入口。宽松接受完整 URL、`?code=…`、
+裸 `code=…` 三种粘贴形态。
 
 ---
 

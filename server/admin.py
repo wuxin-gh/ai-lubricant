@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from functools import wraps
 from typing import Any, Literal, Optional
-from urllib.parse import quote, urlsplit, urlparse
+from urllib.parse import parse_qs, quote, urlsplit, urlparse
 
 from fastapi import APIRouter, Body, HTTPException, Header, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -4029,9 +4029,32 @@ def _normalize_account_schema(name: str, cfg: dict, schema: dict | None) -> dict
     base["fields"] = fields
     if not isinstance(base.get("auth_start"), dict):
         base["auth_start"] = {"enabled": False}
+    # completion 归一化：渠道声明「授权怎么才算完成」，前端据此决定 UI 形态。
+    #   poll     —— 纯轮询：用户登录完，服务端轮询到结果自动认领（如 GitHub 设备码）
+    #   callback —— 上游回调服务端 redirect_uri，无需用户回粘任何地址
+    #   loopback —— 上游只回调 127.0.0.1:{port}（桌面上游模型）：同机部署回调直接命中；
+    #               跨机时浏览器停在打不开的本机地址，用户把地址栏 URL 粘回来补投
+    # 未声明时按 mode + loopback 钩子推导默认值，存量渠道零改动。
+    auth_start = base["auth_start"]
+    if not str(auth_start.get("completion") or "").strip():
+        mode = str(auth_start.get("mode") or "").strip().lower()
+        if mode in ("oauth_callback", "callback", "popup"):
+            auth_start["completion"] = "callback"
+        elif mode == "device_code" and _schema_declares_loopback(auth_start):
+            auth_start["completion"] = "loopback"
+        else:
+            auth_start["completion"] = "poll"
     if not isinstance(base.get("metadata_badges"), list):
         base["metadata_badges"] = []
     return base
+
+
+def _schema_declares_loopback(auth_start: dict) -> bool:
+    """schema 里有没有 loopback 声明：显式 completion='loopback' 或 loopback.enabled。"""
+    if str(auth_start.get("completion") or "").strip().lower() == "loopback":
+        return True
+    loopback = auth_start.get("loopback")
+    return isinstance(loopback, dict) and bool(loopback.get("enabled"))
 
 
 def _provider_account_schema(name: str, cfg: dict) -> dict:
@@ -4320,13 +4343,15 @@ def _apply_device_code_state(state_data: dict, result: dict) -> tuple[int, int]:
     return interval, expires_in
 
 
-def _shape_device_code_response(result: dict, interval: int) -> dict:
+def _shape_device_code_response(result: dict, interval: int, completion: str = "poll") -> dict:
     auth_url = result.get("auth_url") or result.get("verification_uri") or result.get("login_url")
     if auth_url:
         result.setdefault("auth_url", auth_url)
     result.setdefault("mode", "device_code")
     result.setdefault("poll_status", True)
     result.setdefault("poll_interval", interval)
+    # completion 透传给前端：poll = 只等轮询；loopback = 同机等回调、跨机可粘 URL 补投。
+    result.setdefault("completion", completion)
     # provider 内部 state（broker state）与后端管理态 state 是两个东西，前端不要混
     if "state" in result:
         result["provider_state"] = result.pop("state")
@@ -4354,6 +4379,9 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
     redirect_uri = auth_context["callback_url"]
     auth_start = (_provider_account_schema(name, cfg).get("auth_start") or {})
     mode = str(auth_start.get("mode") or "").strip().lower()
+    completion = str(auth_start.get("completion") or "").strip().lower()
+    if completion not in ("poll", "callback", "loopback"):
+        completion = "callback" if mode in ("oauth_callback", "callback", "popup") else "poll"
     state_data = {
         "provider": name,
         "account": account,
@@ -4361,6 +4389,7 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
         "created_at": time.time(),
         "redirect_uri": redirect_uri,
         "auth_context": auth_context,
+        "completion": completion,
     }
     await _set_account_auth_state(state, state_data)
     try:
@@ -4368,31 +4397,37 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
             result = await _invoke_begin_device_flow(provider_class, name, cfg, account, auth_context)
             interval, expires_in = _apply_device_code_state(state_data, result)
             await _set_account_auth_state(state, state_data)
-            result = _shape_device_code_response(result, interval)
+            result = _shape_device_code_response(result, interval, completion)
             logger.info(
                 f"[admin] auth/start device_code provider={name} state={state} "
-                f"origin={auth_context['origin']} interval={interval}s expires_in={expires_in}s"
+                f"completion={completion} origin={auth_context['origin']} "
+                f"interval={interval}s expires_in={expires_in}s"
             )
         elif mode in ("oauth_callback", "callback", "popup"):
             result = await provider_class.build_account_auth_start(
                 name, account, redirect_uri, state, cfg, auth_context=auth_context)
             # callback 型：依赖 callback 端点写 completed，不写 task_type，扫描器跳过
+            if isinstance(result, dict):
+                result.setdefault("completion", "callback")
             logger.info(f"[admin] auth/start {mode} provider={name} state={state} redirect_uri={redirect_uri}")
         else:
             # 未声明 mode 的老渠道：先试 callback，只有 501（未实现）才回退设备码。
             try:
                 result = await provider_class.build_account_auth_start(
                     name, account, redirect_uri, state, cfg, auth_context=auth_context)
+                if isinstance(result, dict):
+                    result.setdefault("completion", "callback")
             except HTTPException as e:
                 if e.status_code != 501 or not getattr(provider_class, "begin_device_flow", None):
                     raise
                 result = await _invoke_begin_device_flow(provider_class, name, cfg, account, auth_context)
                 interval, expires_in = _apply_device_code_state(state_data, result)
                 await _set_account_auth_state(state, state_data)
-                result = _shape_device_code_response(result, interval)
+                result = _shape_device_code_response(result, interval, completion)
                 logger.info(
                     f"[admin] auth/start device_code (legacy probe) provider={name} state={state} "
-                    f"origin={auth_context['origin']} interval={interval}s expires_in={expires_in}s"
+                    f"completion={completion} origin={auth_context['origin']} "
+                    f"interval={interval}s expires_in={expires_in}s"
                 )
     except HTTPException as e:
         await _del_account_auth_state(state)
@@ -4472,6 +4507,27 @@ def _validate_loopback_redirect(url: Any) -> str | None:
     return url.strip()
 
 
+def _parse_callback_url_params(raw: Any) -> dict[str, str]:
+    """从用户粘贴的回调地址里取 query 参数。
+
+    跨机部署时浏览器最终落在 ``http://127.0.0.1:{port}/oauth/callback?...``——那台机器上
+    没有我们的服务，页面打不开，但**地址栏里的参数是完整的**。允许管理员把整条地址粘回来，
+    等价于把那次回调补投给服务端。
+
+    宽松接受三种形态：完整 URL、``?code=..&secret=..``、裸 ``code=..&secret=..``。
+    """
+    if not isinstance(raw, str):
+        return {}
+    text = raw.strip()
+    if not text:
+        return {}
+    query = urlsplit(text).query if "://" in text else text.lstrip("?")
+    if not query and "=" not in text:
+        return {}
+    parsed = parse_qs(query or text.lstrip("?"), keep_blank_values=False)
+    return {k: v[0] for k, v in parsed.items() if v and isinstance(v[0], str)}
+
+
 async def _provider_declares_loopback(provider_class) -> bool:
     return "handle_loopback_callback" in vars(provider_class)
 
@@ -4483,18 +4539,78 @@ async def oauth_loopback_callback(request: Request):
     上游回调不带我们的 state（它带的是自己那套 secret/redirect/code），所以这里按
     「枚举 pending 会话 → 渠道钩子认领」处理：只遍历 device_code + pending 且声明了
     handle_loopback_callback 的会话（通常 0~几个），认领与否由渠道拿自己 poll_params
-    里的票据比对决定，框架不猜。跨机部署回调打不进来时，扫描器 ticket 轮询照常兜底。
+    里的票据比对决定，框架不猜。跨机部署回调打不进来时，扫描器 ticket 轮询照常兜底，
+    管理端也可把浏览器地址栏里的整条回调地址粘回 auth/replay 手工补投。
     """
-    params = dict(request.query_params)
+    result = await _process_loopback_params(dict(request.query_params))
+    kind = result["kind"]
+    if kind == "redirect":
+        return RedirectResponse(url=result["redirect_url"], status_code=307)
+    if kind == "authorized":
+        return HTMLResponse(_account_auth_callback_html(
+            True, result["message"], result["provider"], result.get("username") or ""))
+    if kind == "error":
+        return HTMLResponse(_account_auth_callback_html(
+            False, result["message"], result.get("provider") or "oauth"),
+            status_code=result.get("status_code", 400))
+    return _loopback_neutral_page()
+
+
+@router.post("/providers/{name}/accounts/auth/replay")
+async def replay_provider_account_auth(name: str, data: dict, token: str = Header(None, alias="Authorization")):
+    """手工补投回调地址：把浏览器地址栏里的整条 URL 粘回来，当作那次本机回调处理。
+
+    跨机部署时上游回调落在用户自己机器的 127.0.0.1 上（那台机器没有本服务，页面打不开），
+    但地址栏里的参数是完整的（code / secret / redirect 都在）。管理员复制整条地址粘进
+    管理端，服务端按与 ``GET /oauth/callback`` 完全相同的「认领 → 换码 / 回填」逻辑补投。
+    只处理本渠道的会话；与 ticket 轮询双通道幂等（_finalize_authorized_auth 有 completed 护栏）。
+    """
+    admin_token = await _require_admin(token)
+    raw = data.get("callback_url") if isinstance(data, dict) else None
+    params = _parse_callback_url_params(raw)
+    if not params:
+        raise HTTPException(status_code=400, detail="回调地址里没有可识别的参数，请粘贴浏览器地址栏的完整 URL")
+    # 整条 URL 也透传给渠道钩子：需要 fragment（#token=…）或非常规参数的 spec 自己解析。
+    result = await _process_loopback_params(
+        params, only_provider=name, callback_url=raw if isinstance(raw, str) else "")
+    kind = result["kind"]
+    logger.info(f"[admin] auth/replay provider={name} kind={kind} keys={sorted(params)}")
+    if kind == "authorized":
+        await _log_operation(admin_token, "replay_account_auth", "account",
+                             result.get("username") or name, None, {"provider": name})
+        return {"ok": True, "status": "completed", "message": result["message"],
+                "username": result.get("username") or ""}
+    if kind == "redirect":
+        # 第一阶段：secret 已回填，扫描器下一轮就会用新参数拿到凭证；无需用户再操作。
+        return {"ok": True, "status": "pending",
+                "message": "回调已补投，登录票据已更新，正在等待服务端换取凭证…"}
+    if kind == "error":
+        raise HTTPException(status_code=result.get("status_code", 400), detail=result["message"])
+    raise HTTPException(status_code=400,
+                        detail="没有渠道认领这条回调地址：可能授权会话已过期或地址不完整，请重新发起授权")
+
+
+async def _process_loopback_params(params: dict, only_provider: str | None = None,
+                                   callback_url: str = "") -> dict:
+    """本机回调的统一处理：浏览器直打 GET /oauth/callback 与管理端手工补投共用。
+
+    ``callback_url`` 是手工补投时的整条地址（query+fragment 都在）；浏览器直打的真实回调
+    只有 query 参数，传空串。渠道钩子按签名决定是否接收它。
+
+    返回 ``{"kind": "redirect"|"authorized"|"error"|"unclaimed", ...}``，渲染成 HTML 页
+    还是 JSON 由调用方决定。
+    """
     try:
         tasks = await _list_pending_device_code_tasks()
-    except Exception as e:  # noqa: BLE001 - 列不出会话按中性页处理
+    except Exception as e:  # noqa: BLE001 - 列不出会话按未认领处理
         logger.error(f"[admin] loopback callback list states failed: {e}")
-        return _loopback_neutral_page()
+        return {"kind": "unclaimed"}
 
     for state, record in tasks:
         provider_name = record.get("provider", "")
         if not provider_name:
+            continue
+        if only_provider and provider_name != only_provider:
             continue
         try:
             cfg = await _read_provider_config(provider_name)
@@ -4507,8 +4623,12 @@ async def oauth_loopback_callback(request: Request):
             hook = getattr(inst, "handle_loopback_callback", None)
             if hook is None:
                 continue
-            outcome = await asyncio.wait_for(
-                hook(params, record.get("poll_params") or {}), timeout=30)
+            poll_params = record.get("poll_params") or {}
+            if callback_url and _accepts_extra_arg(hook, 2):
+                coro = hook(params, poll_params, callback_url)
+            else:
+                coro = hook(params, poll_params)
+            outcome = await asyncio.wait_for(coro, timeout=30)
         except asyncio.TimeoutError:
             logger.warning(f"[admin] loopback callback timeout provider={provider_name} state={state}")
             continue
@@ -4529,9 +4649,9 @@ async def oauth_loopback_callback(request: Request):
             redirect = _validate_loopback_redirect(outcome.get("redirect"))
             if not redirect:
                 logger.warning(f"[admin] loopback claimed without valid redirect provider={provider_name} state={state}")
-                return _loopback_neutral_page()
+                return {"kind": "unclaimed"}
             logger.info(f"[admin] loopback claimed provider={provider_name} state={state} → 307 {redirect[:120]}")
-            return RedirectResponse(url=redirect, status_code=307)
+            return {"kind": "redirect", "redirect_url": redirect, "provider": provider_name}
 
         if status == "authorized":
             # 第二阶段：渠道已用回调参数换到凭证，直接落库完成。
@@ -4542,21 +4662,19 @@ async def oauth_loopback_callback(request: Request):
                 account = await _finalize_authorized_auth(provider_name, state, record)
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[admin] loopback finalize failed provider={provider_name} state={state}: {e}")
-                return HTMLResponse(
-                    _account_auth_callback_html(False, f"授权完成但写账号失败：{e}", provider_name),
-                    status_code=500)
-            return HTMLResponse(
-                _account_auth_callback_html(True, "账号授权成功，已写入账号列表",
-                                            provider_name, account.get("username") or ""))
+                return {"kind": "error", "provider": provider_name,
+                        "message": f"授权完成但写账号失败：{e}", "status_code": 500}
+            return {"kind": "authorized", "provider": provider_name,
+                    "message": "账号授权成功，已写入账号列表",
+                    "username": account.get("username") or ""}
 
         if status == "error":
-            return HTMLResponse(
-                _account_auth_callback_html(False, str(outcome.get("error") or "授权失败"), provider_name),
-                status_code=400)
+            return {"kind": "error", "provider": provider_name,
+                    "message": str(outcome.get("error") or "授权失败"), "status_code": 400}
 
         logger.warning(f"[admin] loopback callback unknown outcome provider={provider_name} state={state}: {outcome!r}")
 
-    return _loopback_neutral_page()
+    return {"kind": "unclaimed"}
 
 
 @router.get("/providers/{name}/accounts/auth/status")

@@ -339,6 +339,197 @@ def _install_loopback(monkeypatch, tasks, provider=None, provider_cls=None):
         monkeypatch.setattr(admin, "_build_scanner_instance", lambda *_a, **_k: provider)
 
 
+# ==================== 手工补投回调地址（auth/replay）====================
+
+def test_parse_callback_url_accepts_three_shapes():
+    """完整 URL / ?query / 裸 query 三种形态都能取出参数。"""
+    full = admin._parse_callback_url_params(
+        "http://127.0.0.1:0/oauth/callback?code=abc&secret=s1")
+    qmark = admin._parse_callback_url_params("?code=abc&secret=s1")
+    bare = admin._parse_callback_url_params("code=abc&secret=s1")
+    assert full == {"code": "abc", "secret": "s1"}
+    assert qmark == {"code": "abc", "secret": "s1"}
+    assert bare == {"code": "abc", "secret": "s1"}
+    assert admin._parse_callback_url_params("") == {}
+    assert admin._parse_callback_url_params("not a url") == {}
+    assert admin._parse_callback_url_params(None) == {}
+
+
+def test_replay_authorized_completes_account(monkeypatch):
+    """跨机场景：管理员把地址栏里带 code 的回调地址粘回管理端 → 补投即完成落库。"""
+    persisted = _stub_finalize_deps(monkeypatch)
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            if params.get("code"):
+                return {"status": "authorized",
+                        "account_data": {"user_name": "neo"}}
+            return None
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {"portal_secret": "s1", "code_verifier": "v", "port": 0},
+              "account": {}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+
+    logged: list = []
+
+    async def log_op(*_a, **_k):
+        logged.append(True)
+
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+
+    async def set_state(_state, _data):
+        pass
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+    result = asyncio.run(admin.replay_provider_account_auth(
+        "demo", {"callback_url": "http://127.0.0.1:0/oauth/callback?code=auth-code&secret=s1"},
+        "Bearer t"))
+
+    assert result["ok"] is True
+    assert result["status"] == "completed"
+    assert result["username"] == "neo"
+    assert persisted and persisted[0][1]["username"] == "neo"
+
+
+def test_replay_first_stage_returns_pending(monkeypatch):
+    """补投第一阶段地址：secret 已回填进轮询参数，等扫描器拿凭证（pending）。"""
+    states: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            if params.get("secret") and params.get("redirect"):
+                return {"status": "claimed",
+                        "poll_params": {"secret": params["secret"]},
+                        "redirect": params["redirect"]}
+            return None
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {"ticket_id": "t1", "secret": "local"}, "account": {}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+
+    async def set_state(state, data):
+        states[state] = dict(data)
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+
+    result = asyncio.run(admin.replay_provider_account_auth(
+        "demo",
+        {"callback_url": "http://127.0.0.1:8001/oauth/callback?secret=portal-s&redirect=https://portal.example/next?ticket_id=t1"},
+        "Bearer t"))
+
+    assert result["ok"] is True
+    assert result["status"] == "pending"
+    assert states["s1"]["poll_params"]["secret"] == "portal-s"   # 轮询下一轮用新 secret
+
+
+def test_replay_without_params_raises_400(monkeypatch):
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.replay_provider_account_auth("demo", {"callback_url": "http://x/y"}, "Bearer t"))
+    assert exc.value.status_code == 400
+
+
+def test_replay_unclaimed_raises_400(monkeypatch):
+    """没人认领（会话过期/参数不完整）→ 明确 400，而不是静默成功。"""
+    _install_loopback(monkeypatch, [])
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.replay_provider_account_auth(
+            "demo", {"callback_url": "?code=x&secret=y"}, "Bearer t"))
+    assert exc.value.status_code == 400
+
+
+def test_replay_only_claims_own_provider_sessions(monkeypatch):
+    """auth/replay 只处理本渠道的会话，不会替别的渠道认领。"""
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            return {"status": "authorized", "account_data": {"user_name": "neo"}}
+
+    other = {"provider": "other-channel", "status": "pending", "task_type": "device_code",
+             "poll_params": {}, "account": {}}
+    _install_loopback(monkeypatch, [("s1", other)], provider=Provider(), provider_cls=Provider)
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.replay_provider_account_auth("demo", {"callback_url": "?code=x"}, "Bearer t"))
+    assert exc.value.status_code == 400
+
+
+def test_replay_passes_full_callback_url_to_hook(monkeypatch):
+    """手工补投时整条 URL 透传给渠道钩子（需要 fragment/非常规参数的 spec 自己解析）。"""
+    received: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params, callback_url=""):
+            received["params"] = params
+            received["url"] = callback_url
+            return {"status": "authorized", "account_data": {"user_name": "neo"}}
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {}, "account": {}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+    _stub_finalize_deps(monkeypatch)
+
+    async def set_state(_s, _d):
+        pass
+
+    async def read_config(_n):
+        return {}
+
+    async def log_op(*_a, **_k):
+        pass
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+
+    full_url = "http://127.0.0.1:8001/oauth/callback?code=abc&secret=s1#token=tok"
+    asyncio.run(admin.replay_provider_account_auth("demo", {"callback_url": full_url}, "Bearer t"))
+
+    assert received["params"]["code"] == "abc"           # query 参数已解析
+    assert received["url"] == full_url                    # 整条 URL 原样透传（含 fragment）
+
+
+def test_replay_legacy_hook_without_url_param_still_works(monkeypatch):
+    """老 spec 只声明 (p, params, poll_params) 两个参数——不传 URL 也能正常工作。"""
+    persisted = _stub_finalize_deps(monkeypatch)
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            if params.get("code"):
+                return {"status": "authorized", "account_data": {"user_name": "neo"}}
+            return None
+
+    record = {"provider": "demo", "status": "pending", "task_type": "device_code",
+              "poll_params": {}, "account": {}}
+    _install_loopback(monkeypatch, [("s1", record)], provider=Provider(), provider_cls=Provider)
+
+    async def set_state(_s, _d):
+        pass
+
+    async def read_config(_n):
+        return {}
+
+    async def log_op(*_a, **_k):
+        pass
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+
+    result = asyncio.run(admin.replay_provider_account_auth(
+        "demo", {"callback_url": "http://x/oauth/callback?code=c"}, "Bearer t"))
+    assert result["status"] == "completed"
+    assert persisted and persisted[0][1]["username"] == "neo"
+
+
 def test_loopback_no_pending_sessions_returns_neutral_page(monkeypatch):
     _install_loopback(monkeypatch, [])
     resp = asyncio.run(admin.oauth_loopback_callback(_loopback_request({})))

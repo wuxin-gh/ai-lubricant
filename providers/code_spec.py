@@ -59,7 +59,7 @@ HOOK_ALIASES: dict[str, str] = {
     "account_schema": "声明前端字段/授权入口 () -> dict",
     "build_auth_start": "回调式授权启动 (name, account, redirect_uri, state, cfg, auth_context=None) -> dict",
     "handle_auth_callback": "回调式授权回调 (name, params, state_data, cfg) -> dict",
-    "handle_loopback_callback": "本机回调处理 (p, params, poll_params) -> dict|None",
+    "handle_loopback_callback": "本机回调处理 (p, params, poll_params, callback_url='') -> dict|None",
     "begin_device_flow": "设备码授权启动 (p, auth_context=None) -> dict",
     "poll_device_flow": "设备码授权轮询 (p, poll_params, auth_context=None) -> dict",
     # 杂项生命周期
@@ -506,11 +506,18 @@ async def _adapter_poll_device_flow(self, poll_params: dict, auth_context: dict 
     return {"status": "pending"}
 
 
-async def _adapter_handle_loopback_callback(self, params: dict, poll_params: dict):
-    """本机回调（上游只认 127.0.0.1:{port} 那类桌面客户端模型）。未认领返回 None。"""
+async def _adapter_handle_loopback_callback(self, params: dict, poll_params: dict, callback_url: str = ""):
+    """本机回调（上游只认 127.0.0.1:{port} 那类桌面客户端模型）。未认领返回 None。
+
+    ``params`` 是解析好的 query 参数；``callback_url`` 是整条回调地址——手工补投
+    （跨机场景用户把地址栏 URL 粘回来）时按签名可选接收，spec 需要片段（#fragment）
+    或非常规参数时自己解析。真实浏览器回调没有整条 URL（只有 query），传空串。
+    """
     hook = self._spec_hooks.get("handle_loopback_callback")
     if hook is None:
         return None
+    if callback_url and _accepts_extra_positional(hook, 3):
+        return await _maybe_await(hook(self, params, poll_params, callback_url))
     return await _maybe_await(hook(self, params, poll_params))
 
 
