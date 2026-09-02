@@ -726,9 +726,9 @@ async function handle(el) {
             </button>
             <div class="usage-pop" id="usagePop"></div>
           </div>
+          <button class="iconbtn" id="refreshChat" title="刷新当前会话" aria-label="刷新当前会话">${ICON.refresh}</button>
           <button class="iconbtn" id="switchAgent" title="切换 Agent" aria-label="切换 Agent">${ICON.bot}</button>
           <button class="iconbtn" id="sessions" title="会话列表" aria-label="会话列表">${ICON.list}</button>
-          <button class="iconbtn" id="refreshChat" title="刷新当前会话" aria-label="刷新当前会话">${ICON.refresh}</button>
           <button class="iconbtn" id="newChat" title="新建会话" aria-label="新建会话">${ICON.plus}</button>
           <button class="iconbtn" id="close" title="关闭" aria-label="关闭">${ICON.close}</button>
         </header>
