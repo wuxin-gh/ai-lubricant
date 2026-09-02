@@ -4034,12 +4034,105 @@ def _account_auth_callback_html(ok: bool, message: str, provider_name: str, user
 </html>"""
 
 
-def _provider_account_auth_redirect_uri(request: Request, name: str) -> str:
+def _normalize_auth_origin(value: Any) -> str | None:
+    """Normalize a browser origin to ``scheme://host[:port]`` only.
+
+    The browser supplies the public origin when the API is behind a reverse proxy;
+    never concatenate an unchecked value into an OAuth redirect URI.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return None
+        host = parsed.hostname
+        if not host:
+            return None
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return None
+    host = host.lower()
+    # Bracket IPv6 literals when rebuilding a netloc.
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    origin = f"{parsed.scheme.lower()}://{host}"
+    if port is not None:
+        origin += f":{port}"
+    return origin
+
+
+def _provider_account_auth_redirect_uri(request: Request, name: str, origin: str | None = None) -> str:
+    """Build the framework-owned callback URI from a browser origin."""
+    if origin:
+        return f"{origin}/admin/providers/{quote(name, safe='')}/accounts/auth/callback"
     try:
         return str(request.url_for("account_auth_callback", name=name))
     except Exception:
         base = str(request.base_url).rstrip("/")
-        return f"{base}/admin/providers/{quote(name)}/accounts/auth/callback"
+        return f"{base}/admin/providers/{quote(name, safe='')}/accounts/auth/callback"
+
+
+def _auth_origin_from_request(request: Request, data: dict) -> str:
+    """Resolve the browser-visible origin, with a legacy server-side fallback.
+
+    Priority: ``Origin`` header (set by the browser, not forgeable by page JS)
+    → ``Referer``'s scheme+netloc → body ``origin`` field → ``request.base_url``.
+    Body and header disagreement resolves to the header (logged) — the body field
+    is untrusted input on an API with no global CSRF protection.
+    """
+    origin_header = request.headers.get("origin")
+    referer_header = request.headers.get("referer")
+    body_value = data.get("origin") if isinstance(data, dict) else None
+
+    def _from_candidate(value: Any) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return _normalize_auth_origin(value.strip())
+
+    normalized = _from_candidate(origin_header)
+    if not normalized and referer_header:
+        try:
+            ref = urlsplit(referer_header.strip())
+            normalized = _normalize_auth_origin(f"{ref.scheme}://{ref.netloc}")
+        except (ValueError, UnicodeError):
+            normalized = None
+    if not normalized:
+        normalized = _from_candidate(body_value)
+    if not normalized:
+        normalized = _from_candidate(str(request.base_url).rstrip("/"))
+    if not normalized:
+        raise HTTPException(status_code=400, detail="无法确定浏览器回调地址，请从管理端页面重新发起授权")
+    if origin_header and _from_candidate(origin_header) and normalized != _from_candidate(origin_header):
+        logger.warning(f"[admin] auth origin from body/referer disagrees with Origin header "
+                       f"({normalized!r} != {_from_candidate(origin_header)!r}); using header value")
+        return _from_candidate(origin_header)
+    return normalized
+
+
+def _build_auth_context(request: Request, data: dict, name: str, state: str) -> dict:
+    origin = _auth_origin_from_request(request, data)
+    callback_path = f"/admin/providers/{quote(name, safe='')}/accounts/auth/callback"
+    parsed = urlsplit(origin)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return {
+        "provider": name,
+        "state": state,
+        "origin": origin,
+        "scheme": parsed.scheme,
+        "host": parsed.hostname or "",
+        "port": port,
+        "callback_path": callback_path,
+        "callback_url": f"{origin}{callback_path}",
+        "loopback_callback_path": "/oauth/callback",
+    }
 
 
 def _account_from_auth_result(result: dict) -> dict:
@@ -4098,13 +4191,81 @@ async def get_code_channel_docs(token: str = Header(None, alias="Authorization")
     return _docs()
 
 
+def _build_auth_runtime_instance(name: str, cfg: dict, account: dict):
+    """Instantiate a provider for an auth-only call (device flow / loopback callback)."""
+    provider_class = _get_provider_class(name, cfg)
+    runtime_acc = dict(account or {})
+    if not runtime_acc.get("username"):
+        runtime_acc["username"] = f"{name}-auth"
+    runtime_acc["proxy"] = _resolve_account_proxy(runtime_acc)
+    runtime_acc["url_prefix"] = _resolve_account_url_prefix(runtime_acc)
+    extra = _provider_extra(name, cfg)
+    extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
+    return provider_class(
+        username=runtime_acc.get("username"),
+        password=runtime_acc.get("password", ""),
+        proxy=runtime_acc.get("proxy"),
+        url_prefix=runtime_acc.get("url_prefix"),
+        **extra,
+    )
+
+
+async def _invoke_begin_device_flow(provider_class, name: str, cfg: dict, account: dict, auth_context: dict) -> dict:
+    """Call ``begin_device_flow`` on a throwaway instance and validate its shape."""
+    begin = getattr(provider_class, "begin_device_flow", None)
+    if not begin:
+        raise HTTPException(status_code=501, detail=f"渠道 {name} 未实现设备码授权（begin_device_flow）")
+    provider = _build_auth_runtime_instance(name, cfg, account)
+    bound = begin.__func__ if isinstance(begin, classmethod) else None
+    result = await (bound(provider, auth_context) if bound else provider.begin_device_flow(auth_context))
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=500, detail="provider.begin_device_flow 返回格式错误")
+    if result.get("task_type") != "device_code":
+        raise HTTPException(status_code=500, detail="provider.begin_device_flow 未声明 task_type=device_code")
+    return result
+
+
+def _apply_device_code_state(state_data: dict, result: dict) -> tuple[int, int]:
+    """Write device-code scanner fields into ``state_data``; returns (interval, expires_in)."""
+    now = time.time()
+    interval = max(int(result.get("interval") or 5), 1)
+    expires_in = int(result.get("expires_in") or 900)
+    state_data.update({
+        "task_type": "device_code",
+        "status": "pending",
+        "interval": interval,
+        "poll_params": result.get("poll_params") or {},
+        "next_poll_at": now + interval,  # 第一次 tick 就开始轮询
+        "expires_at": now + expires_in,
+        "user_code": result.get("user_code", ""),
+        "verification_uri": result.get("verification_uri", ""),
+    })
+    return interval, expires_in
+
+
+def _shape_device_code_response(result: dict, interval: int) -> dict:
+    auth_url = result.get("auth_url") or result.get("verification_uri") or result.get("login_url")
+    if auth_url:
+        result.setdefault("auth_url", auth_url)
+    result.setdefault("mode", "device_code")
+    result.setdefault("poll_status", True)
+    result.setdefault("poll_interval", interval)
+    # provider 内部 state（broker state）与后端管理态 state 是两个东西，前端不要混
+    if "state" in result:
+        result["provider_state"] = result.pop("state")
+    return result
+
+
 @router.post("/providers/{name}/accounts/auth/start")
 async def start_provider_account_auth(name: str, data: dict, request: Request, token: str = Header(None, alias="Authorization")):
     """启动账号授权（callback / device-code 统一入口）。
 
-    callback 型：依赖 callback 端点写 completed，无轮询。
-    device_code 型：调用 provider.begin_device_flow() 拿 poll_params，存进 state_data
-                   交给中央扫描器 _auth_scanner_loop 轮询。
+    分发依据是 ``account_schema()["auth_start"]["mode"]``：``oauth_callback`` 走
+    ``build_account_auth_start``，``device_code`` 走 ``begin_device_flow``；两者都没声明的
+    老渠道保留「先试 callback、撞 501 再退设备码」的兼容路径。
+
+    回调地址由框架用「浏览器 origin + 框架路径」拼好后作为 ``redirect_uri`` /
+    ``auth_context`` 交给渠道，渠道不自己决定服务端地址。
     """
     admin_token = await _require_admin(token)
     cfg = await _read_provider_config(name)
@@ -4112,72 +4273,50 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
     account = data.get("account") if isinstance(data.get("account"), dict) else data
     account = _merge_saved_account_for_auth(dict(account or {}), cfg)
     state = secrets.token_urlsafe(32)
-    redirect_uri = _provider_account_auth_redirect_uri(request, name)
+    auth_context = _build_auth_context(request, data if isinstance(data, dict) else {}, name, state)
+    redirect_uri = auth_context["callback_url"]
+    auth_start = (_provider_account_schema(name, cfg).get("auth_start") or {})
+    mode = str(auth_start.get("mode") or "").strip().lower()
     state_data = {
         "provider": name,
         "account": account,
         "admin": admin_token[:16],
         "created_at": time.time(),
         "redirect_uri": redirect_uri,
+        "auth_context": auth_context,
     }
     await _set_account_auth_state(state, state_data)
     try:
-        try:
-            result = await provider_class.build_account_auth_start(name, account, redirect_uri, state, cfg)
-            # callback 型：保持旧行为，不写入 task_type，扫描器会跳过
-        except HTTPException as e:
-            begin_device_flow = getattr(provider_class, "begin_device_flow", None)
-            if e.status_code != 501 or not begin_device_flow:
-                raise
-            runtime_acc = dict(account)
-            if not runtime_acc.get("username"):
-                runtime_acc["username"] = account.get("username") or f"{name}-auth"
-            runtime_acc["proxy"] = _resolve_account_proxy(runtime_acc)
-            runtime_acc["url_prefix"] = _resolve_account_url_prefix(runtime_acc)
-            extra = _provider_extra(name, cfg)
-            extra.update({k: v for k, v in runtime_acc.items() if k not in ("username", "password", "proxy", "url_prefix", "proxy_id", "switch")})
-            provider = provider_class(
-                username=runtime_acc.get("username"),
-                password=runtime_acc.get("password", ""),
-                proxy=runtime_acc.get("proxy"),
-                url_prefix=runtime_acc.get("url_prefix"),
-                **extra,
-            )
-            result = await begin_device_flow.__func__(provider) if isinstance(begin_device_flow, classmethod) else await provider.begin_device_flow()
-            if not isinstance(result, dict):
-                raise HTTPException(status_code=500, detail="provider.begin_device_flow 返回格式错误")
-            if result.get("task_type") != "device_code":
-                raise HTTPException(status_code=500, detail="provider.begin_device_flow 未声明 task_type=device_code")
-
-            # 把 device_code 授权进度写进 state_data，中央扫描器从此读取
-            now = time.time()
-            interval = max(int(result.get("interval") or 5), 1)
-            expires_in = int(result.get("expires_in") or 900)
-            state_data.update({
-                "task_type": "device_code",
-                "status": "pending",
-                "interval": interval,
-                "poll_params": result.get("poll_params") or {},
-                "next_poll_at": now + interval,  # 第一次 tick 就开始轮询
-                "expires_at": now + expires_in,
-                "user_code": result.get("user_code", ""),
-                "verification_uri": result.get("verification_uri", ""),
-            })
+        if mode == "device_code":
+            result = await _invoke_begin_device_flow(provider_class, name, cfg, account, auth_context)
+            interval, expires_in = _apply_device_code_state(state_data, result)
             await _set_account_auth_state(state, state_data)
-
-            auth_url = result.get("auth_url") or result.get("verification_uri") or result.get("login_url")
-            if auth_url:
-                result.setdefault("auth_url", auth_url)
-            result.setdefault("mode", "device_code")
-            result.setdefault("poll_status", True)
-            result.setdefault("poll_interval", interval)
-            # provider 内部 state（broker state）与后端管理态 state 是两个东西，前端不要混
-            if "state" in result:
-                result["provider_state"] = result.pop("state")
+            result = _shape_device_code_response(result, interval)
             logger.info(
                 f"[admin] auth/start device_code provider={name} state={state} "
-                f"interval={interval}s expires_in={expires_in}s user_code={state_data['user_code']!r}"
+                f"origin={auth_context['origin']} interval={interval}s expires_in={expires_in}s"
             )
+        elif mode in ("oauth_callback", "callback", "popup"):
+            result = await provider_class.build_account_auth_start(
+                name, account, redirect_uri, state, cfg, auth_context=auth_context)
+            # callback 型：依赖 callback 端点写 completed，不写 task_type，扫描器跳过
+            logger.info(f"[admin] auth/start {mode} provider={name} state={state} redirect_uri={redirect_uri}")
+        else:
+            # 未声明 mode 的老渠道：先试 callback，只有 501（未实现）才回退设备码。
+            try:
+                result = await provider_class.build_account_auth_start(
+                    name, account, redirect_uri, state, cfg, auth_context=auth_context)
+            except HTTPException as e:
+                if e.status_code != 501 or not getattr(provider_class, "begin_device_flow", None):
+                    raise
+                result = await _invoke_begin_device_flow(provider_class, name, cfg, account, auth_context)
+                interval, expires_in = _apply_device_code_state(state_data, result)
+                await _set_account_auth_state(state, state_data)
+                result = _shape_device_code_response(result, interval)
+                logger.info(
+                    f"[admin] auth/start device_code (legacy probe) provider={name} state={state} "
+                    f"origin={auth_context['origin']} interval={interval}s expires_in={expires_in}s"
+                )
     except HTTPException as e:
         await _del_account_auth_state(state)
         logger.warning(
@@ -4198,7 +4337,11 @@ async def start_provider_account_auth(name: str, data: dict, request: Request, t
         await _del_account_auth_state(state)
         raise HTTPException(status_code=500, detail="渠道授权入口返回格式错误")
     await _log_operation(admin_token, "start_account_auth", "account", account.get("username") or name, None, {"provider": name, "state": state})
-    return {"ok": True, "state": state, "redirect_uri": redirect_uri, **result}
+    payload = {"ok": True, "state": state, **result}
+    # redirect_uri 只对回调式授权有意义；device_code 模式不回传，避免前端误用。
+    if state_data.get("task_type") != "device_code":
+        payload["redirect_uri"] = redirect_uri
+    return payload
 
 
 @router.get("/providers/{name}/accounts/auth/callback", name="account_auth_callback")

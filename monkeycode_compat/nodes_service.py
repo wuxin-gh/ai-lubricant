@@ -1426,6 +1426,19 @@ class NodesService:
         """
         return (await self._live_node_map_ex())[0]
 
+    async def node_live_info(self, node_id: str) -> dict | None:
+        """Live NodeInfo for one node, or None when it isn't in the live ledger.
+
+        Note the entry is present for offline nodes too (with ``online=False``
+        and a possibly stale capability snapshot), so callers that gate on a
+        reported capability must check ``online`` themselves rather than treat
+        presence as liveness.
+        """
+        node_id = (node_id or "").strip()
+        if not node_id:
+            return None
+        return (await self._live_node_map()).get(node_id)
+
     async def _live_node_map_ex(self) -> tuple[dict[str, dict], bool]:
         """Like ``_live_node_map`` but also reports if the control plane answered.
 

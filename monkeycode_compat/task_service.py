@@ -797,10 +797,28 @@ class TaskService:
         binding_link = await nodes_service.user_can_use_node(user_id, node_id)
         if binding_link is None:
             raise ValueError("node_forbidden")
+        await self._require_system_env_allowed(node_id, req.get("env_mode"))
 
         if defer_dispatch:
             return await self._schedule_created_dispatch(task, req, api_key_copy)
         return await self._dispatch_created_task(task, req, api_key_copy)
+
+    async def _require_system_env_allowed(self, node_id: str, env_mode: object) -> None:
+        """system 档派发前校验：目标节点在线且已上报能力但未开启系统环境 → 拒绝。
+
+        与 node_forbidden 同级的派发前 ValueError（routes_task 的 detail_map 负责映射
+        成友好文案）。只在节点**在线**时拦截：_live_node_map 对离线节点也会返回条目
+        （online=False 且能力快照可能过期），离线节点的真实开关无从判断，交由节点端
+        resolveHome 拒绝并落 dispatch_error，避免拿过期快照误杀。
+        """
+        if str(env_mode or "").strip().lower() != "system":
+            return
+        live = await nodes_service.node_live_info(node_id)
+        if not live or not live.get("online"):
+            return
+        caps = live.get("capabilities") or {}
+        if caps and caps.get("system_env") != "true":
+            raise ValueError("node_system_env_disabled")
 
     async def _schedule_created_dispatch(
         self, task: Task, req: dict, api_key_copy: dict | None
@@ -1456,6 +1474,8 @@ class TaskService:
                 raise ValueError("node_required")
             if await nodes_service.user_can_use_node(str(current.user_id), node_id) is None:
                 raise ValueError("node_forbidden")
+            config_snapshot = current.config_snapshot if isinstance(current.config_snapshot, dict) else {}
+            await self._require_system_env_allowed(node_id, config_snapshot.get("env_mode"))
 
             client = get_local_node_client()
             if not client.enabled:
@@ -1648,11 +1668,18 @@ class TaskService:
         on ``Task.mcp_user_id``. The token plaintext is never returned to any
         task DTO/frontend. Best-effort: a failure here must not abort dispatch —
         the task still runs; the principal is simply absent.
+
+        ``extra.builtin_tool_params`` (``[{param_key, param_value}]`` naming a
+        builtin resource row id — cdp_client_id / mail_account_id / device_id)
+        binds the task principal to the user's specific builtin tool instances;
+        ``set_principal_params`` re-validates ownership server-side, so a stale
+        or foreign id fails the binding without granting anything.
         """
         import mcp_plugin_store
 
         owner = str(task.user_id)
         service_ids = await self._task_mcp_service_ids(task)
+        builtin_params = self._task_builtin_tool_params(task)
         existing = getattr(task, "mcp_user_id", None)
         if existing:
             usage = await mcp_plugin_store.get_mcp_principal_usage_type(existing)
@@ -1660,13 +1687,16 @@ class TaskService:
                 # Stale id pointing at a non-task row: drop the binding and
                 # mint a fresh task principal below.
                 task.mcp_user_id = None
-            elif service_ids:
-                try:
-                    await mcp_plugin_store.set_services_for_mcp_user(existing, service_ids)
-                except Exception:
-                    logger.exception(
-                        "[monkeycode-compat] task {} principal service refresh failed", task.id
-                    )
+            elif service_ids or builtin_params:
+                if service_ids:
+                    try:
+                        await mcp_plugin_store.set_services_for_mcp_user(existing, service_ids)
+                    except Exception:
+                        logger.exception(
+                            "[monkeycode-compat] task {} principal service refresh failed", task.id
+                        )
+                if builtin_params:
+                    await self._apply_task_builtin_tool_params(existing, builtin_params, owner)
                 await mcp_plugin_store.set_principal_enabled(existing, True)
                 return
             else:
@@ -1689,6 +1719,8 @@ class TaskService:
                 logger.exception(
                     "[monkeycode-compat] task {} principal service assign failed", task.id
                 )
+        if builtin_params:
+            await self._apply_task_builtin_tool_params(principal_id, builtin_params, owner)
         task.mcp_user_id = principal_id
         try:
             await task.save(update_fields=["mcp_user_id", "updated_at"])
@@ -1697,13 +1729,51 @@ class TaskService:
                 "[monkeycode-compat] task {} mcp_user_id persist failed", task.id
             )
 
+    @staticmethod
+    def _task_builtin_tool_params(task: Task) -> list[dict]:
+        """Read the task's builtin tool instance bindings off ``extra``."""
+        extra = getattr(task, "extra", None)
+        raw = extra.get("builtin_tool_params") if isinstance(extra, dict) else None
+        if not isinstance(raw, list):
+            return []
+        out: list[dict] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("param_key") or "").strip()
+            value = str(entry.get("param_value") or "").strip()
+            if key and value:
+                out.append({"param_key": key, "param_value": value})
+        return out
+
+    @staticmethod
+    async def _apply_task_builtin_tool_params(principal_id: int, params: list[dict], owner: str) -> None:
+        """Bind builtin tool instances to the task principal (best-effort).
+
+        ``set_principal_params`` verifies each value names an enabled
+        ``builtin_tool_resources`` row owned by ``owner`` — an invalid or
+        foreign id raises and only that binding is absent, never the dispatch.
+        """
+        import mcp_plugin_store
+
+        try:
+            await mcp_plugin_store.set_principal_params(
+                int(principal_id), params, owner_user_id=owner,
+            )
+        except Exception:
+            logger.exception(
+                "[monkeycode-compat] task principal {} builtin tool params failed", principal_id
+            )
+
     async def _task_mcp_service_ids(self, task: Task) -> list[int]:
         """Resolve the task's MCP config into authorized service ids.
 
         The persisted ``mcp_config`` carries server-trusted wire specs (already
         filtered by ``resolve_reference_specs`` against the user's authorization),
-        so every entry is one the user is authorized to use. Service entries map
-        to ``mcp_services.id`` by resolving the spec ``name``. Issue-workflow
+        so every entry is one the user is authorized to use. Specs carrying an
+        explicit ``service_id`` (the direct mcp_services binding the create-task
+        dialog sends for builtin/admin/personal MCPs) map straight through;
+        reference-resolved entries map by the spec ``name``. Issue-workflow
         overlay entries are local session servers and are skipped (they are not
         ``mcp_services`` rows).
 
@@ -1714,9 +1784,23 @@ class TaskService:
 
         service_ids: list[int] = []
         seen: set[int] = set()
+
+        def _collect(service_id_raw: object) -> None:
+            try:
+                service_id = int(service_id_raw)
+            except (TypeError, ValueError):
+                return
+            if service_id and service_id not in seen:
+                seen.add(service_id)
+                service_ids.append(service_id)
+
         mcp_config = getattr(task, "mcp_config", None) or []
         for spec in list(mcp_config):
             if not isinstance(spec, dict):
+                continue
+            direct_id = spec.get("service_id")
+            if direct_id is not None and str(direct_id).strip():
+                _collect(direct_id)
                 continue
             name = str(spec.get("name") or "").strip()
             if not name:
@@ -1726,11 +1810,7 @@ class TaskService:
                 # issue-workflow and other per-task overlays are not catalog
                 # services; they ride the session directly, no authorization needed.
                 continue
-            service_id = int(service["id"])
-            if service_id in seen:
-                continue
-            seen.add(service_id)
-            service_ids.append(service_id)
+            _collect(service["id"])
         return service_ids
 
     async def _disable_task_mcp_principal(self, task: Task) -> None:
@@ -2827,7 +2907,7 @@ class TaskService:
                     "seq": r.seq,
                     "kind": r.kind,
                     "event_type": r.event_type,
-                    "payload": r.payload,
+                    "payload": self._backfill_canonical_envelope(r.payload),
                     "client_message_id": r.client_message_id,
                     "delivery_status": r.delivery_status,
                     "delivery_attempt": int(r.delivery_attempt or 1),
@@ -2838,6 +2918,28 @@ class TaskService:
             ],
             "next_before": next_before,
         }
+
+    @staticmethod
+    def _backfill_canonical_envelope(payload: object) -> object:
+        """Project the canonical envelope onto rows written before it existed.
+
+        New rows carry ``logical_event_id``/``event_kind``/``tool_name``/
+        ``subagent_id`` top-level in the payload; old rows only have the legacy
+        ``agent_id`` alias and the raw item. The frontend routes on
+        ``subagent_id`` alone (empty = root transcript, non-empty = sub-agent
+        detail), so the derivation happens here, once, at the read boundary —
+        never in the client. Rows that already carry the canonical fields pass
+        through untouched; non-item payloads (transport conditions, usage rows)
+        are returned verbatim.
+        """
+        if not isinstance(payload, dict) or not isinstance(payload.get("item"), dict):
+            return payload
+        if payload.get("subagent_id") is not None:
+            return payload
+        projected = dict(payload)
+        projected["subagent_id"] = str(payload.get("agent_id") or "")
+        projected["compat_derived"] = True
+        return projected
 
     async def task_stats(self, user_id: str, task_id: str, *, role: str | None = None) -> dict:
         task = await self._owned_task(user_id, task_id, role)

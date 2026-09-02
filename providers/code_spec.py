@@ -57,10 +57,11 @@ HOOK_ALIASES: dict[str, str] = {
     "record_message": "请求记账 (p, model_id, messages)",
     # 账号授权
     "account_schema": "声明前端字段/授权入口 () -> dict",
-    "build_auth_start": "回调式授权启动 (name, account, redirect_uri, state, cfg) -> dict",
+    "build_auth_start": "回调式授权启动 (name, account, redirect_uri, state, cfg, auth_context=None) -> dict",
     "handle_auth_callback": "回调式授权回调 (name, params, state_data, cfg) -> dict",
-    "begin_device_flow": "设备码授权启动 (p) -> dict",
-    "poll_device_flow": "设备码授权轮询 (p, poll_params) -> dict",
+    "handle_loopback_callback": "本机回调处理 (p, params, poll_params) -> dict|None",
+    "begin_device_flow": "设备码授权启动 (p, auth_context=None) -> dict",
+    "poll_device_flow": "设备码授权轮询 (p, poll_params, auth_context=None) -> dict",
     # 杂项生命周期
     "on_channel_attached": "渠道配置注入后钩子 (p)",
     "clear_conversations": "清理会话 (p, max_age_hours) -> int",
@@ -162,6 +163,37 @@ async def _maybe_await(value):
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _accepts_extra_positional(fn: Callable, base_count: int) -> bool:
+    """钩子能否多收一个位置参数（在 ``base_count`` 个必传参数之后）。
+
+    用于 ``auth_context`` 这类**追加的可选尾参**：老 spec 写 ``begin_device_flow(p)``，
+    新 spec 写 ``begin_device_flow(p, auth_context=None)``，框架按签名决定传几个参数。
+
+    必须是**事先探测签名**而不是「先多传、撞 TypeError 再重试少传」——钩子体内部自己抛的
+    ``TypeError`` 会被那种写法误当成签名不匹配而重放一次，产生重复的上游副作用
+    （设备码流里就是重复申请一次授权）。签名取不到时按老签名调用（保守）。
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):  # 内建/C 实现等取不到签名
+        return False
+    slots = 0
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True  # *args 能吃下任意多个
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                          inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            slots += 1
+    return slots > base_count
+
+
+async def _call_with_optional_context(fn: Callable, args: tuple, auth_context):
+    """调钩子；签名容得下就把 ``auth_context`` 作为尾参传入，否则按老签名调。"""
+    if auth_context is not None and _accepts_extra_positional(fn, len(args)):
+        return await _maybe_await(fn(*args, auth_context))
+    return await _maybe_await(fn(*args))
 
 
 def _spec_plain_callable(spec: type, alias: str) -> Callable | None:
@@ -448,18 +480,26 @@ async def _adapter_record_message(self, model_id, messages=None) -> None:
     await CustomProvider.record_message(self, model_id, messages)
 
 
-# ---- 账号授权：设备码（实例方法）+ 刷新 ----
+# ---- 账号授权：设备码（实例方法）+ 本机回调 + 刷新 ----
 
-async def _adapter_begin_device_flow(self) -> dict:
+async def _adapter_begin_device_flow(self, auth_context: dict | None = None) -> dict:
     hook = self._spec_hooks["begin_device_flow"]  # 仅在声明时注入
-    return await _maybe_await(hook(self))
+    return await _call_with_optional_context(hook, (self,), auth_context)
 
 
-async def _adapter_poll_device_flow(self, poll_params: dict) -> dict:
+async def _adapter_poll_device_flow(self, poll_params: dict, auth_context: dict | None = None) -> dict:
     hook = self._spec_hooks.get("poll_device_flow")
     if hook is not None:
-        return await _maybe_await(hook(self, poll_params))
+        return await _call_with_optional_context(hook, (self, poll_params), auth_context)
     return {"status": "pending"}
+
+
+async def _adapter_handle_loopback_callback(self, params: dict, poll_params: dict):
+    """本机回调（上游只认 127.0.0.1:{port} 那类桌面客户端模型）。未认领返回 None。"""
+    hook = self._spec_hooks.get("handle_loopback_callback")
+    if hook is None:
+        return None
+    return await _maybe_await(hook(self, params, poll_params))
 
 
 async def _adapter_refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
@@ -517,6 +557,7 @@ _INSTANCE_BINDINGS = (
     # 能力探测型：仅在声明时注入
     (_adapter_begin_device_flow, "begin_device_flow", False),
     (_adapter_poll_device_flow, "poll_device_flow", False),
+    (_adapter_handle_loopback_callback, "handle_loopback_callback", False),
     (_adapter_refresh_account_auth, "refresh_account_auth", False),
     (_adapter_generate_image, "generate_image", False),
     (_adapter_generate_video, "generate_video", False),
@@ -527,6 +568,7 @@ _INSTANCE_BINDINGS = (
 _PRESENCE_TRIGGER = {
     "begin_device_flow": "begin_device_flow",
     "poll_device_flow": "poll_device_flow",
+    "handle_loopback_callback": "handle_loopback_callback",
     "refresh_account_auth": "refresh_auth",
     "generate_image": "generate_image",
     "generate_video": "generate_video",
@@ -606,8 +648,9 @@ def _make_account_schema(spec: type):
 def _make_build_auth_start(spec: type):
     fn = _spec_plain_callable(spec, "build_auth_start")
 
-    async def build_account_auth_start(cls, provider_name, account, redirect_uri, state, cfg=None) -> dict:
-        return await _maybe_await(fn(provider_name, account, redirect_uri, state, cfg))
+    async def build_account_auth_start(cls, provider_name, account, redirect_uri, state, cfg=None, auth_context=None) -> dict:
+        return await _call_with_optional_context(
+            fn, (provider_name, account, redirect_uri, state, cfg), auth_context)
 
     return build_account_auth_start
 

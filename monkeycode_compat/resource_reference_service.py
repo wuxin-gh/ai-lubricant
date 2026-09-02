@@ -223,13 +223,42 @@ async def resolve_reference_specs(
 ) -> list[dict]:
     """Resolve editor binding ids into complete, server-trusted wire specs.
 
-    Legacy entries without ``resource_id`` pass through for compatibility.  New
-    references must be visible to the user; client-supplied manifest/spec fields
-    are ignored and reconstructed from the stored manifest and mirror state.
+    Three binding shapes are accepted:
+
+    - ``{resource_id}`` — a team resource reference (the canonical path; the
+      spec is rebuilt from the stored manifest, never from client fields).
+    - ``{service_id}`` — a direct ``mcp_services`` binding (builtin / admin /
+      personal SSE MCP picked by id in the create-task dialog). The caller must
+      be authorized for that service (``mcp_plugin_store.can_use_service``);
+      an unauthorized or disabled service raises instead of silently dropping.
+    - legacy full wire specs without ``resource_id``/``service_id`` — pass
+      through for compatibility during migration; a reference-looking UUID is
+      rejected.
     """
+    import mcp_plugin_store
+    from db import PostgresClient
+
     allowed = {row["id"]: row for row in await visible_references(user_id, team_id, resource_type)}
     resolved: list[dict] = []
     for binding in bindings or []:
+        # Direct mcp_services binding (builtin / admin / personal).
+        service_id_raw = binding.get("service_id")
+        if service_id_raw is not None and str(service_id_raw).strip():
+            if resource_type != "mcp":
+                raise ValueError(f"service_id_binding_not_allowed_for:{resource_type}")
+            try:
+                service_id = int(service_id_raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"mcp_service_not_found:{service_id_raw}")
+            if not await mcp_plugin_store.can_use_service(user_id=str(user_id), service_id=service_id):
+                raise ValueError(f"mcp_not_authorized:{service_id}")
+            async with PostgresClient.pool.acquire() as conn:
+                row = await conn.fetchrow("SELECT * FROM mcp_services WHERE id=$1 AND enabled=true", service_id)
+            if not row:
+                raise ValueError(f"mcp_not_ready:{service_id}")
+            resolved.append(_mcp_service_wire_spec(dict(row)))
+            continue
+
         resource_id = str(binding.get("resource_id") or binding.get("id") or "")
         reference = allowed.get(resource_id)
         if reference is None:
@@ -281,17 +310,30 @@ async def resolve_reference_specs(
             if not row:
                 raise ValueError(f"mcp_not_ready:{resource_id}")
             service = dict(row)
-            resolved.append({
-                "name": service.get("name") or name,
-                "type": "stdio" if service.get("transport") == "stdio" else "remote",
-                "transport": service.get("transport") or "stdio",
-                "command": service.get("command") or "",
-                "args": list(service.get("args") or []),
-                "env": dict(service.get("env_template") or {}),
-                "url": service.get("url") or "",
-                "headers": dict(service.get("headers") or {}),
-            })
+            resolved.append(_mcp_service_wire_spec(service, name=name))
     return resolved
+
+
+def _mcp_service_wire_spec(service: dict, *, name: str = "") -> dict:
+    """Build the node-side MCP wire spec from an ``mcp_services`` row.
+
+    One constructor for both binding shapes (team reference and direct
+    ``service_id``) so a node always receives the same fields — transport plus
+    the command/url it actually needs. The dialog used to submit the browser's
+    own summary of an MCP (id/display_name/tool_count and nothing else), which
+    the server persisted verbatim: a spec with no transport and no command,
+    useless on the node.
+    """
+    return {
+        "name": service.get("name") or name,
+        "type": "stdio" if service.get("transport") == "stdio" else "remote",
+        "transport": service.get("transport") or "stdio",
+        "command": service.get("command") or "",
+        "args": list(service.get("args") or []),
+        "env": dict(service.get("env_template") or {}),
+        "url": service.get("url") or "",
+        "headers": dict(service.get("headers") or {}),
+    }
 
 
 async def resolve_prompt_for_user(user_id: str, team_id: str, prompt_id: str, provider: str) -> dict | None:

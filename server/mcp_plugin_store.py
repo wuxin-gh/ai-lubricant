@@ -1595,7 +1595,13 @@ async def get_principal_param(principal_id: int, key: str) -> str | None:
 
 
 # param_key → resource_type：校验 param_value 指向的 builtin_tool_resources 资源真实存在。
-_PARAM_DETAIL_TYPE = {"cdp_client_id": "cdp_client", "mail_account_id": "mail_account"}
+# device_id：device_control 插件的每 principal 设备绑定（adapter._resolve_device_id
+# 读它把请求 token 解析到具体设备）。
+_PARAM_DETAIL_TYPE = {
+    "cdp_client_id": "cdp_client",
+    "mail_account_id": "mail_account",
+    "device_id": "device",
+}
 
 
 async def set_principal_params(

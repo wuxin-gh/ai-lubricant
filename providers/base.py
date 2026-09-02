@@ -667,8 +667,13 @@ class BaseProvider(ABC):
         }
 
     @classmethod
-    async def build_account_auth_start(cls, provider_name: str, account: dict, redirect_uri: str, state: str, cfg: dict | None = None) -> dict:
-        """构建账号网页登录/设备码授权入口。未支持的渠道保持默认错误。"""
+    async def build_account_auth_start(cls, provider_name: str, account: dict, redirect_uri: str, state: str, cfg: dict | None = None, auth_context: dict | None = None) -> dict:
+        """构建账号网页登录/设备码授权入口。未支持的渠道保持默认错误。
+
+        ``redirect_uri`` 由框架用「浏览器 origin + 框架回调路径」生成，渠道只消费、不自拼；
+        ``auth_context`` 是同一份授权上下文（origin / host / port / callback_url / state），
+        供上游只吃回调端口那类协议取用。
+        """
         raise HTTPException(status_code=501, detail=f"渠道 {provider_name} 暂未实现账号回调添加")
 
     @classmethod

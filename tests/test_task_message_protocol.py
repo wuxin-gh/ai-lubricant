@@ -437,3 +437,34 @@ async def test_add_task_models_first_add_on_empty_snapshot(monkeypatch):
 
     assert result["models"] == ["model-b", "model-a"]
     assert task.models_snapshot[0] == "model-b"
+
+
+def test_backfill_canonical_envelope_derives_subagent_id_for_old_rows():
+    """旧行只有 agent_id 别名：读取边界一次性派生 subagent_id 并标记来源。"""
+    old_payload = {"item": {"id": "t1", "type": "tool_call"}, "agent_id": "call_child"}
+    projected = TaskService._backfill_canonical_envelope(old_payload)
+
+    assert projected["subagent_id"] == "call_child"
+    assert projected["compat_derived"] is True
+    assert projected["agent_id"] == "call_child"  # 原字段保留
+
+
+def test_backfill_canonical_envelope_passes_new_rows_through():
+    """新行已带 canonical 字段：原样返回，不重复派生。"""
+    payload = {
+        "item": {"id": "t2", "type": "tool_call"},
+        "agent_id": "",
+        "subagent_id": "",
+        "logical_event_id": "t2",
+    }
+    projected = TaskService._backfill_canonical_envelope(payload)
+
+    assert projected is payload
+
+
+def test_backfill_canonical_envelope_ignores_non_item_rows():
+    """非 item 行（传输态条件、usage 行）原样返回。"""
+    payload = {"kind": "error", "message": "节点控制面暂不可用"}
+    assert TaskService._backfill_canonical_envelope(payload) is payload
+    assert TaskService._backfill_canonical_envelope(None) is None
+    assert TaskService._backfill_canonical_envelope("text") == "text"

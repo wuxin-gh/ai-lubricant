@@ -214,19 +214,6 @@ def test_catalog_sample_code_loads_and_runs():
     assert inst.redis_prefix == "ai-lubricant:catalog-sample:u"
 
 
-def test_eaichat_sample_file_loads():
-    """文档里的 eaichat 完整样例必须能经 loader 加载（防随基类改动腐烂）。"""
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent.parent / "docs" / "providers" / "samples" / "eaichat_code_channel.py"
-    cls = load_code_provider_class("eaichat-sample", path.read_text(encoding="utf-8"))
-    assert cls.spec.__name__ == "EaiChatChannel"
-    # 样例不写 PROVIDER_NAME，loader 覆盖为渠道 id
-    assert cls.PROVIDER_NAME == "eaichat-sample"
-    inst = cls(username="u", password="p")
-    assert inst.redis_prefix == "ai-lubricant:eaichat-sample:u"
-
-
 def test_prompt_injection_helpers_reachable_and_roundtrip():
     """场景 K：上游不认 function calling 时，spec 用 p.build_tools_prompt(json) +
     p.prepare_provider_messages 注入、p.parse_tool_calls 兜底解析、render_tool_call_json
@@ -348,50 +335,6 @@ class FenceNonStreamChannel:
     assert message.get("content") == ""
 
     invalidate_cache("fence-non-stream")
-
-
-def test_device_auth_sample_file_declares_full_auth_surface():
-    """设备码样例经 loader 加载后，授权能力面（schema/设备码/刷新）全在适配器上生效。"""
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent.parent / "docs" / "providers" / "samples" / "device_auth_code_channel.py"
-    cls = load_code_provider_class("device-sample", path.read_text(encoding="utf-8"))
-    assert cls.spec.__name__ == "DeviceAuthChannel"
-    # 前端字段声明经 classmethod 透出
-    schema = cls.account_schema()
-    assert schema["provider_name"] == "device-sample"
-    assert schema["auth_start"]["enabled"] is True
-    assert schema["auth_start"]["mode"] == "device_code"
-    assert any(f["key"] == "access_token" for f in schema["fields"])
-    # 设备码 + 刷新钩子注入到适配器（admin 靠 getattr 探测）
-    assert "begin_device_flow" in vars(cls)
-    assert "poll_device_flow" in vars(cls)
-    assert "refresh_account_auth" in vars(cls)
-    # 类级开关复制
-    assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is True
-    assert cls.SCHEDULED_REFRESH is True
-
-
-def test_fx_gateway_sample_file_falls_back_to_config_driven_chat():
-    """fx 样例直接实现 Vercel v3 协议，而不是调用另一个 OpenAI 反代。"""
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent.parent / "docs" / "providers" / "samples" / "fx_gateway_code_channel.py"
-    source = path.read_text(encoding="utf-8")
-    cls = load_code_provider_class("fx-sample", source)
-    assert cls.spec.__name__ == "FxGatewayChannel"
-    assert cls.PROVIDER_NAME == "fx-sample"
-    assert {"init_auth", "fetch_models", "stream_chat"}.issubset(cls._spec_hooks)
-    assert cls.APPLY_CLIENT_PRESET is False
-    assert cls.REQUIRES_BASE_URL is True
-    assert "/v3/ai/language-model" in source
-    assert '"text-delta"' in source
-    assert '"reasoning-delta"' in source
-    assert '"tool-input-start"' in source
-    assert '"x-session-affinity"' in source
-    assert "convert_messages_to_v3" not in source
-
-    invalidate_cache("fx-sample")
 
 
 def test_chat_end_to_end_through_loaded_class():

@@ -2088,6 +2088,9 @@ def _build_channel_attempt_log(
             "outer_retry_index": int(route_info.get("outer_retry_index") or 0),
             "inner_retry_index": int(route_info.get("inner_retry_index") or 0),
             "inner_retry_limit": int(route_info.get("inner_retry_limit") or 1),
+            # 客户端在上游已服务后断开（status=cancelled 但 200+token 已产出）：
+            # 由 _finalize_failed_attempt 设置，让取消不再被误读为上游失败。
+            "termination_reason": route_info.get("termination_reason") or "",
         },
         "channel_retry_attempts": list(route_info.get("channel_retry_attempts") or []),
         "error": error,
@@ -2252,6 +2255,16 @@ async def _finalize_failed_attempt(
     route_info.setdefault("retry", retry_count)
     route_info["status"] = status
     route_info["error"] = error_text
+    # 客户端断开但上游已真实服务（有已产出流/响应体）：打上 termination_reason 标记
+    # （由 _build_channel_attempt_log 带进 routing_detail JSONB，无需表迁移），让
+    # 日志读者不把「200 + 已出 token」的取消误读为请求失败。仅在取消+已有实际内容
+    # 时标记；未开始服务就断开保持纯 cancelled 语义。
+    if (
+        status == "cancelled"
+        and (attempt_stream_summary is not None or response_body is not None)
+        and not route_info.get("termination_reason")
+    ):
+        route_info["termination_reason"] = "client_disconnect_after_upstream_success"
     if isinstance(error, HTTPException):
         route_info["upstream_status"] = str(error.status_code)
     error_code = getattr(error, "code", None)

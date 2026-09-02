@@ -206,3 +206,141 @@ async def test_restart_task_runtime_maps_load_session_to_fresh(monkeypatch, load
     assert calls == [("session-1", fresh)]
     assert result["load_session"] is load_session
     assert result["detail"] == {"ok": True}
+
+
+# ---- resolve_reference_specs: service_id 绑定（内置/平台/个人 MCP 直选） ----
+
+
+class _FakeConn:
+    """Stub asyncpg connection carrying one mcp_services row."""
+
+    def __init__(self, row):
+        self.row = row
+
+    async def fetchrow(self, query, *params):
+        if "FROM mcp_services" in query:
+            return self.row if self.row is not None else None
+        raise AssertionError(f"unexpected query: {query}")
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        return self.conn
+
+
+@pytest.mark.asyncio
+async def test_service_id_binding_resolves_wire_spec(monkeypatch):
+    """{service_id} 绑定 → 读 mcp_services 行 + 授权校验 → 节点可用的 wire spec。"""
+    import mcp_plugin_store
+    import db as db_module
+    from monkeycode_compat import resource_reference_service as rrs
+
+    async def can_use(*, user_id, service_id, groups=None):
+        return user_id == "user-1" and service_id == 42
+
+    monkeypatch.setattr(mcp_plugin_store, "can_use_service", can_use)
+
+    async def no_refs(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(rrs, "visible_references", no_refs)
+    conn = _FakeConn({
+        "id": 42, "name": "cdp-bridge", "transport": "remote", "command": "",
+        "args": [], "env_template": {}, "url": "http://127.0.0.1:9693/sse",
+        "headers": {"X-K": "v"}, "enabled": True,
+    })
+    monkeypatch.setattr(db_module.PostgresClient, "pool", _FakePool(conn))
+
+    specs = await rrs.resolve_reference_specs(
+        "user-1", "team-1", "mcp",
+        [{"service_id": 42}, {"name": "legacy", "command": "echo"}],
+    )
+
+    assert specs[0] == {
+        "name": "cdp-bridge",
+        "type": "remote",
+        "transport": "remote",
+        "command": "",
+        "args": [],
+        "env": {},
+        "url": "http://127.0.0.1:9693/sse",
+        "headers": {"X-K": "v"},
+    }
+    # 无 resource_id/service_id 的旧形态原样透传。
+    assert specs[1] == {"name": "legacy", "command": "echo"}
+
+
+@pytest.mark.asyncio
+async def test_service_id_binding_rejects_unauthorized(monkeypatch):
+    """未授权的服务 → 明确报错，绝不静默丢弃或透传浏览器摘要。"""
+    import mcp_plugin_store
+    from monkeycode_compat import resource_reference_service as rrs
+
+    async def can_use(*, user_id, service_id, groups=None):
+        return False
+
+    monkeypatch.setattr(mcp_plugin_store, "can_use_service", can_use)
+
+    async def no_refs(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(rrs, "visible_references", no_refs)
+
+    with pytest.raises(ValueError, match="mcp_not_authorized:42"):
+        await rrs.resolve_reference_specs("user-1", "team-1", "mcp", [{"service_id": 42}])
+
+
+@pytest.mark.asyncio
+async def test_service_id_binding_rejects_disabled_service(monkeypatch):
+    """已停用的服务不可挂载（mcp_not_ready），与团队引用口径一致。"""
+    import mcp_plugin_store
+    import db as db_module
+    from monkeycode_compat import resource_reference_service as rrs
+
+    async def can_use(*, user_id, service_id, groups=None):
+        return True
+
+    monkeypatch.setattr(mcp_plugin_store, "can_use_service", can_use)
+
+    async def no_refs(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(rrs, "visible_references", no_refs)
+    monkeypatch.setattr(db_module.PostgresClient, "pool", _FakePool(_FakeConn(None)))
+
+    with pytest.raises(ValueError, match="mcp_not_ready:42"):
+        await rrs.resolve_reference_specs("user-1", "team-1", "mcp", [{"service_id": 42}])
+
+
+# ---- _task_mcp_service_ids: service_id spec → 授权服务集 ----
+
+
+@pytest.mark.asyncio
+async def test_task_mcp_service_ids_reads_service_id_specs(monkeypatch):
+    """任务 principal 授权直接认 spec 里的 service_id，不再只靠 name 回查。"""
+    import mcp_plugin_store
+
+    async def get_service_by_name(name):
+        return {"id": 7} if name == "team-mcp" else None
+
+    monkeypatch.setattr(mcp_plugin_store, "get_service_by_name", get_service_by_name)
+
+    service = TaskService()
+    task = SimpleNamespace(mcp_config=[
+        {"name": "cdp-bridge", "type": "remote", "service_id": 42},
+        {"name": "team-mcp", "command": "npx"},
+        {"name": "overlay-local", "url": "ws://session-local"},  # 非 catalog 服务
+        {"service_id": 42},  # 与上面重复 → 去重
+        "junk",
+    ])
+    ids = await service._task_mcp_service_ids(task)
+    assert ids == [42, 7]

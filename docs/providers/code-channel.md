@@ -671,11 +671,9 @@ yield {"content": "", "thinking": "", "tool_calls": [{
 
 ## 完整样例在哪里？
 
-管理端弹框的「可用样例」Tab 直接读取并展示以下真实文件，支持复制和「填入编辑器」：
+最小可跑样例就是目录预设中的 `EchoChannel`——新建代码渠道时它会回填进编辑器，先用它验证「贴代码→出渠道」这条链路是通的。
 
-- **最小可跑**：目录预设中的 `EchoChannel`。先用它验证代码渠道链路。
-- **设备码授权**：[`samples/device_auth_code_channel.py`](./samples/device_auth_code_channel.py)。展示字段声明、授权、轮询、刷新和只加认证头。
-- **真实账密渠道**：[`samples/eaichat_code_channel.py`](./samples/eaichat_code_channel.py)。展示从账号密码换 ticket、Cookie 登录态、非标 SSE 和会话清理；其聊天地址通过 `p.base_url` 读取管理端配置，代码中的官方域名只是留空时的 fallback。
+更完整的认证与协议实现（OAuth 设备码、账密登录换 Cookie、非标 SSE 等组合场景）不随产品分发——按上文各场景与钩子说明组合即可。产品文档站「自定义代码渠道」页另附 `TenantChannel` / `DeviceChannel` / `SseChannel` 等说明性片段（不是完整实现）。
 
 ## 常见错误
 
