@@ -133,18 +133,33 @@ def _normalize_tags(value: Any) -> list[str]:
     return [tag for item in raw if (tag := str(item).strip()) and not (tag in seen or seen.add(tag))]
 
 
-def parse_skill_source(data: bytes, filename: str) -> ParsedSkillSource:
+def parse_skill_source(data: bytes, filename: str, skill_md_path: str | None = None) -> ParsedSkillSource:
+    """解析 skill 源（zip / .md / SKILL.md）。
+
+    ``skill_md_path``：显式指定 zip 内要用的 SKILL.md 路径（技能包场景：一个 zip 含多个
+    SKILL.md，调用方按 install_spec.skill.entries[i].path + entry 拼出完整路径传入）。
+    给则校验该路径在 archive 内且 basename=SKILL.md；不给沿用现行 finder（最短路径）。
+    """
     lower = filename.lower()
     if lower.endswith(".zip"):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                candidates = sorted(
-                    (name for name in archive.namelist() if Path(name).name == "SKILL.md" and not name.endswith("/")),
-                    key=lambda name: (len(Path(name).parts), len(name)),
-                )
-                if not candidates:
-                    raise ValueError("压缩包中未找到 SKILL.md")
-                skill_path = candidates[0]
+                names = {name for name in archive.namelist() if not name.endswith("/")}
+                if skill_md_path is not None:
+                    normalized = PurePosixPath(skill_md_path).as_posix().lstrip("/")
+                    if normalized not in names:
+                        raise ValueError(f"指定的 SKILL.md 路径不在压缩包内：{normalized}")
+                    if PurePosixPath(normalized).name != "SKILL.md":
+                        raise ValueError(f"skill_md_path 必须是 SKILL.md 文件：{normalized}")
+                    skill_path = normalized
+                else:
+                    candidates = sorted(
+                        (name for name in names if Path(name).name == "SKILL.md"),
+                        key=lambda name: (len(Path(name).parts), len(name)),
+                    )
+                    if not candidates:
+                        raise ValueError("压缩包中未找到 SKILL.md")
+                    skill_path = candidates[0]
                 raw = archive.read(skill_path)
         except zipfile.BadZipFile as exc:
             raise ValueError("Skill 压缩包无效") from exc
@@ -228,8 +243,9 @@ class SkillDomainService:
         user_id: str, data: bytes, filename: str, source_type: str, source_url: str | None,
         name_override: str | None, description_override: str | None,
         enabled: bool, is_force_delivery: bool,
+        skill_md_path: str | None = None,
     ) -> dict:
-        parsed = parse_skill_source(data, filename)
+        parsed = parse_skill_source(data, filename, skill_md_path=skill_md_path)
         name = (name_override or parsed.name or Path(filename).stem).strip()
         if not name:
             raise ValueError("Skill 必须提供名称或在 SKILL.md frontmatter 中提供 name")

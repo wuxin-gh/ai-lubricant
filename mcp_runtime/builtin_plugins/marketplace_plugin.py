@@ -204,7 +204,12 @@ async def _leaderboard_update(args: dict, _ctx: PluginContext) -> dict:
     patch = args.get("patch")
     if not isinstance(patch, dict) or not patch:
         raise ValueError("patch 必须是非空对象")
-    row = await store.update_curation(_item_id(args), patch)
+    from monkeycode_compat.marketplace.source_config import get_source_config_async
+    source = await get_source_config_async()
+    row = await store.update_curation(
+        _item_id(args), patch,
+        require_verified=bool(source.get("leaderboard_require_verified")),
+    )
     if row is None:
         raise ValueError("榜单条目不存在")
     return row
@@ -213,8 +218,14 @@ async def _leaderboard_update(args: dict, _ctx: PluginContext) -> dict:
 async def _leaderboard_publish(args: dict, _ctx: PluginContext) -> dict:
     user = await _admin()
     import marketplace_leaderboard_store as store
+    from monkeycode_compat.marketplace.source_config import get_source_config_async
 
-    return await store.publish_items(_item_ids(args), operator=str(getattr(user, "id", "") or "admin"))
+    source = await get_source_config_async()
+    return await store.publish_items(
+        _item_ids(args),
+        operator=str(getattr(user, "id", "") or "admin"),
+        require_verified=bool(source.get("leaderboard_require_verified")),
+    )
 
 
 async def _leaderboard_unpublish(args: dict, _ctx: PluginContext) -> dict:
@@ -243,7 +254,10 @@ async def _leaderboard_set_sort(args: dict, _ctx: PluginContext) -> dict:
     return row
 
 
-_SYNC_FIELD_VALUES = ("name", "display_name", "description", "publisher", "version", "categories", "tags", "modules")
+_SYNC_FIELD_VALUES = (
+    "name", "display_name", "description", "publisher", "version",
+    "categories", "tags", "modules", "install_spec", "launch_spec",
+)
 
 
 async def _leaderboard_sync_field(args: dict, _ctx: PluginContext) -> dict:
@@ -251,10 +265,13 @@ async def _leaderboard_sync_field(args: dict, _ctx: PluginContext) -> dict:
 
     与编辑弹框的逐项「同步」按钮同口径：分类按 board/上游分类重新推导，
     子分类=use_cases、标签=topics、名称/显示名=仓库短名、发布者=owner、
-    版本=上游更新日期。改完回读整行，方便 Agent 复述新值。
+    版本=上游更新日期；install_spec/launch_spec 用确定性探针
+    （``external_data.probe`` → ``derive_specs_from_probe``）重派生。
+    改完回读整行，方便 Agent 复述新值。
     """
     await _admin()
     import marketplace_leaderboard_store as store
+    from monkeycode_compat.marketplace import leaderboard_probe
 
     field = str(args.get("field") or "").strip()
     if field not in _SYNC_FIELD_VALUES:
@@ -282,6 +299,24 @@ async def _leaderboard_sync_field(args: dict, _ctx: PluginContext) -> dict:
         patch = {"categories": [str(c) for c in (external.get("use_cases") or []) if str(c).strip()]}
     elif field == "tags":
         patch = {"tags": [str(t) for t in (external.get("topics") or []) if str(t).strip()]}
+    elif field in ("install_spec", "launch_spec"):
+        # 确定性重派生：探针数据随同步保鲜（external_data.probe），这里只做纯派生+落库。
+        probe = external.get("probe") if isinstance(external.get("probe"), dict) else {}
+        if not probe or probe.get("error"):
+            raise ValueError("无探针数据或上次探针失败——请先重新同步（或手动添加后重试）")
+        modules = store.derive_target_modules(
+            str(external.get("board") or row.get("board") or ""),
+            str(external.get("upstream_category") or row.get("upstream_category") or ""),
+        )
+        derived = leaderboard_probe.derive_specs_from_probe(probe, modules, full_name)
+        if field == "install_spec":
+            patch = {"install_spec": derived["install_spec"]}
+        else:
+            if not derived["launch_spec"]:
+                raise ValueError("探针没有 launch_spec 证据（仓库无 .mcp.json / README 启动命令），请手填或让 agent 识别")
+            # update_curation 的 launch_spec 分支会把 launch_spec_status 置 filled——
+            # 管理员显式拉上游=视为已核对；verified 是 verify 的显式动作，不在这翻。
+            patch = {"launch_spec": derived["launch_spec"]}
     else:  # modules
         modules = store.derive_target_modules(
             str(external.get("board") or row.get("board") or ""),
@@ -320,10 +355,24 @@ async def _leaderboard_add_github(args: dict, _ctx: PluginContext) -> dict:
     item = leaderboard_sync.manual_item(full_name, meta)
     if item is None:
         raise ValueError("无法解析仓库标识")
+    # 手动添加也跑确定性探针（与同步链路同一份 attach_probe）：仓库有 .mcp.json/SKILL.md
+    # 等结构化清单时 install_spec/launch_spec 直接派生。探针失败不挡创建。
+    from monkeycode_compat.marketplace import leaderboard_probe
+    item = await leaderboard_probe.attach_probe(item)
     row, created = await store.create_manual_item(item)
     if row is None:
         raise ValueError("创建失败")
     return {"item": row, "created": created, "detail": ""}
+
+
+async def _leaderboard_verify(args: dict, _ctx: PluginContext) -> dict:
+    """重新验证一条条目的 launch_spec（可选 install_spec），写回 verified/failed。"""
+    await _admin()
+    from monkeycode_compat.marketplace import leaderboard_verify
+
+    return await leaderboard_verify.verify_item(
+        _item_id(args), include_install=bool(args.get("include_install", False)),
+    )
 
 
 _OBJECT = {"type": "object", "additionalProperties": True}
@@ -352,11 +401,12 @@ def register(reg: PluginRegistrar) -> None:
     reg.tool(name="marketplace_batch_delete_channels", description="Permanently delete selected channel templates in one batch.", params={"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]})(_batch_delete_channels)
     # ── 外部榜单草稿（marketplace_leaderboard_*）：marketplace-status 是场景保留 MCP，
     # 只在市场管理场景的对话里临时获权，普通 Agent MCP 选择器不暴露（见 agent/api.list_available_mcp）。
-    reg.tool(name="marketplace_leaderboard_list", description="查询外部榜单候选池（草稿+已发布），支持按榜单/状态/分类/可安装/启动方式状态过滤与搜索。", params={"type": "object", "properties": {"board": {"type": "string"}, "status": {"type": "string", "enum": ["draft", "published"]}, "target_module": _LEADERBOARD_MODULE, "installable": {"type": "boolean"}, "launch_status": {"type": "string", "enum": ["unfilled", "pending", "filled", "failed"]}, "q": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}})(_leaderboard_list)
+    reg.tool(name="marketplace_leaderboard_list", description="查询外部榜单候选池（草稿+已发布），支持按榜单/状态/分类/可安装/启动方式状态过滤与搜索。", params={"type": "object", "properties": {"board": {"type": "string"}, "status": {"type": "string", "enum": ["draft", "published"]}, "target_module": _LEADERBOARD_MODULE, "installable": {"type": "boolean"}, "launch_status": {"type": "string", "enum": ["unfilled", "pending", "filled", "failed", "verified"]}, "q": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}})(_leaderboard_list)
     reg.tool(name="marketplace_leaderboard_get", description="读取一条榜单条目的完整字段（含 external_data 上游快照与安装配置）。", params={"type": "object", "properties": {"item_id": _ITEM_ID}, "required": ["item_id"]})(_leaderboard_get)
     reg.tool(name="marketplace_leaderboard_update", description="修改榜单草稿的资源字段（名称/显示名/摘要/发布者/版本/子分类/标签/分类多选）与安装配置、状态；发布=状态选 published。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "patch": _OBJECT}, "required": ["item_id", "patch"]})(_leaderboard_update)
     reg.tool(name="marketplace_leaderboard_publish", description="批量发布榜单条目（对用户可见）。空分类会按上游榜单自动推导，推不出的条目报错返回原因。", params={"type": "object", "properties": {"item_ids": _ITEM_IDS}, "required": ["item_ids"]})(_leaderboard_publish)
     reg.tool(name="marketplace_leaderboard_unpublish", description="批量撤回榜单条目（回草稿，用户侧立即不可见）。", params={"type": "object", "properties": {"item_ids": _ITEM_IDS}, "required": ["item_ids"]})(_leaderboard_unpublish)
     reg.tool(name="marketplace_leaderboard_set_sort", description="设置榜单条目的排序（资源中心索引）；留空=null 取消固定，排最后按热度。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "sort_order": {"type": ["integer", "null"], "minimum": 0}}, "required": ["item_id"]})(_leaderboard_set_sort)
     reg.tool(name="marketplace_leaderboard_sync_field", description="把某个资源字段同步回上游值（从 external_data 派生）；分类按 board/上游分类重新推导。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "field": _SYNC_FIELD}, "required": ["item_id", "field"]})(_leaderboard_sync_field)
+    reg.tool(name="marketplace_leaderboard_verify", description="重新验证一条榜单条目的启动方式（remote 握手 / stdio registry HEAD）与安装资源存在性，写回 verified/failed。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "include_install": {"type": "boolean"}}, "required": ["item_id"]})(_leaderboard_verify)
     reg.tool(name="marketplace_leaderboard_add_github", description="手动添加一个 GitHub 仓库为榜单草稿：读取仓库元数据、按 topics 预分类；已存在时返回既有条目。", params={"type": "object", "properties": {"repo": {"type": "string"}}, "required": ["repo"]})(_leaderboard_add_github)

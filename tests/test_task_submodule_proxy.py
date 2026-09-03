@@ -21,6 +21,7 @@ if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
 from monkeycode_compat import task_service as task_service_module  # noqa: E402
+from monkeycode_compat.git_service import git_service as git_service_inst  # noqa: E402
 
 TASK_ID = uuid.uuid4()
 
@@ -30,48 +31,36 @@ def _b64(text: str) -> str:
 
 
 def _task() -> SimpleNamespace:
-    return SimpleNamespace(
-        id=TASK_ID,
-        config_snapshot={},
-    )
-
-
-def _binding(repo_url="https://gitea.example.com/o/r.git", git_identity_id=None):
-    return SimpleNamespace(
-        task_id=TASK_ID,
-        repo_url=repo_url,
-        branch=None,
-        git_identity_id=git_identity_id,
-        project_id=None,
-    )
+    return SimpleNamespace(id=TASK_ID, config_snapshot={})
 
 
 @pytest.fixture
 def proxy_configured(monkeypatch):
-    monkeypatch.setattr(
-        task_service_module, "_git_proxy_origin", lambda: "http://127.0.0.1:8003"
-    )
-    monkeypatch.setattr(
-        task_service_module, "_git_proxy_control_token", lambda: "control-secret"
-    )
+    monkeypatch.setattr(task_service_module, "_git_proxy_origin", lambda: "http://127.0.0.1:8003")
+    monkeypatch.setattr(task_service_module, "_git_proxy_control_token", lambda: "control-secret")
+
+
+def _patch_identity(monkeypatch, *, load_identity, fetch_blob):
+    """Stub the git identity + blob fetch the allowlist builder uses.
+
+    ``load_identity`` / ``fetch_blob`` are async funcs taking the real
+    signatures' args; the stubs ignore them and return canned values.
+    ``_effective_git_identity_id`` is patched separately by each test.
+    """
+    monkeypatch.setattr(git_service_inst, "load_identity_for_read", load_identity)
+    monkeypatch.setattr(git_service_inst, "_build_repo_options", lambda _identity: SimpleNamespace())
+    monkeypatch.setattr("monkeycode_compat.git_clients.fetch_blob", fetch_blob)
 
 
 @pytest.mark.asyncio
 async def test_proxy_url_embeds_repo_path(monkeypatch):
-    monkeypatch.setattr(
-        task_service_module, "_git_proxy_origin", lambda: "http://127.0.0.1:8003"
-    )
-    monkeypatch.setattr(
-        task_service_module, "_git_proxy_control_token", lambda: "control-secret"
-    )
-    url = task_service_module._git_proxy_url(
-        str(TASK_ID), "main", "rw", repo_path="o/r.git"
-    )
+    monkeypatch.setattr(task_service_module, "_git_proxy_origin", lambda: "http://127.0.0.1:8003")
+    monkeypatch.setattr(task_service_module, "_git_proxy_control_token", lambda: "control-secret")
+    url = task_service_module._git_proxy_url(str(TASK_ID), "main", "rw", repo_path="o/r.git")
     assert url == (
         f"http://{task_service_module._git_proxy_token(str(TASK_ID), 'main', 'rw')}"
         "@127.0.0.1:8003/api/v1/public/nodes/git/r/o/r.git/"
     )
-    # Legacy call sites (dependency clones) keep the bare /git/ form.
     plain = task_service_module._git_proxy_url(str(TASK_ID), "main", "ro")
     assert "/api/v1/public/nodes/git/" in plain and "/r/" not in plain
 
@@ -81,12 +70,13 @@ async def test_rewrite_uses_r_form_and_persists_allowlist(monkeypatch, proxy_con
     """A relative ``../lib.git`` submodule resolves to the sibling path, which
     the gateway persists for the proxy's allowlist check."""
     task = _task()
+    identity = SimpleNamespace(platform="gitea", access_token="tok", base_url="")
 
     async def fake_effective_identity(_task_id):
         return uuid.uuid4()
 
     async def fake_load_identity(_identity_id):
-        return SimpleNamespace(platform="gitea", access_token="tok", base_url="")
+        return identity
 
     async def fake_fetch_blob(platform, full_name, opts, *, path, ref=""):
         assert path == ".gitmodules"
@@ -95,6 +85,17 @@ async def test_rewrite_uses_r_form_and_persists_allowlist(monkeypatch, proxy_con
             is_binary=False,
             sha="x",
         )
+
+    _patch_identity(
+        monkeypatch,
+        load_identity=fake_load_identity,
+        fetch_blob=fake_fetch_blob,
+    )
+    monkeypatch.setattr(
+        task_service_module.TaskService,
+        "_effective_git_identity_id",
+        staticmethod(fake_effective_identity),
+    )
 
     updates: list[dict] = []
 
@@ -107,32 +108,16 @@ async def test_rewrite_uses_r_form_and_persists_allowlist(monkeypatch, proxy_con
 
             return _call()
 
-    monkeypatch.setattr(
-        task_service_module.TaskService,
-        "_effective_git_identity_id",
-        staticmethod(fake_effective_identity),
-    )
-    monkeypatch.setattr(
-        "monkeycode_compat.git_service.git_service.load_identity_for_read",
-        fake_load_identity,
-    )
-    monkeypatch.setattr(
-        "monkeycode_compat.git_clients.fetch_blob", fake_fetch_blob
-    )
-    monkeypatch.setattr(
-        task_service_module.Task, "filter", classmethod(lambda cls, **kw: _FakeQuery())
-    )
+    monkeypatch.setattr(task_service_module.Task, "filter", classmethod(lambda cls, **kw: _FakeQuery()))
 
     service = task_service_module.TaskService()
     req = {"repo": {"repo_url": "https://gitea.example.com/o/r.git", "branch": ""}}
     await service._rewrite_repo_for_git_proxy(req, task)
 
-    url = req["repo"]["repo_url"]
-    assert "/api/v1/public/nodes/git/r/o/r.git/" in url
+    assert "/api/v1/public/nodes/git/r/o/r.git/" in req["repo"]["repo_url"]
     for secret in ("username", "password", "token"):
         assert secret not in req["repo"]
 
-    # The persisted allowlist holds the resolved same-host sibling path.
     assert updates and updates[0]["config_snapshot"]["submodule_paths"] == ["o/lib.git"]
     assert task.config_snapshot["submodule_paths"] == ["o/lib.git"]
 
@@ -141,26 +126,27 @@ async def test_rewrite_uses_r_form_and_persists_allowlist(monkeypatch, proxy_con
 async def test_rewrite_without_gitmodules_leaves_no_allowlist(monkeypatch, proxy_configured):
     """A repo without ``.gitmodules`` still gets the r/ URL, no allowlist key."""
     task = _task()
+    identity = SimpleNamespace(platform="gitea", access_token="tok", base_url="")
 
     async def fake_effective_identity(_task_id):
         return uuid.uuid4()
 
     async def fake_load_identity(_identity_id):
-        return SimpleNamespace(platform="gitea", access_token="tok", base_url="")
+        return identity
 
     async def fake_fetch_blob(platform, full_name, opts, *, path, ref=""):
         return None  # no .gitmodules in the repo
 
+    _patch_identity(
+        monkeypatch,
+        load_identity=fake_load_identity,
+        fetch_blob=fake_fetch_blob,
+    )
     monkeypatch.setattr(
         task_service_module.TaskService,
         "_effective_git_identity_id",
         staticmethod(fake_effective_identity),
     )
-    monkeypatch.setattr(
-        "monkeycode_compat.git_service.git_service.load_identity_for_read",
-        fake_load_identity,
-    )
-    monkeypatch.setattr("monkeycode_compat.git_clients.fetch_blob", fake_fetch_blob)
 
     service = task_service_module.TaskService()
     req = {"repo": {"repo_url": "https://gitea.example.com/o/r.git", "branch": ""}}
@@ -187,10 +173,8 @@ async def test_allowlist_failure_does_not_break_rewrite(monkeypatch, proxy_confi
         "_effective_git_identity_id",
         staticmethod(fake_effective_identity),
     )
-    monkeypatch.setattr(
-        "monkeycode_compat.git_service.git_service.load_identity_for_read",
-        fake_load_identity,
-    )
+    monkeypatch.setattr(git_service_inst, "load_identity_for_read", fake_load_identity)
+    monkeypatch.setattr(git_service_inst, "_build_repo_options", lambda _identity: SimpleNamespace())
 
     service = task_service_module.TaskService()
     req = {"repo": {"repo_url": "https://gitea.example.com/o/r.git", "branch": ""}}

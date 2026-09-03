@@ -114,63 +114,9 @@ def test_payload_writer_masks_protocol_auth_headers_but_keeps_body_token_counts(
     assert sanitized["router_request_body"]["prompt_tokens"] == 1234
 
 
-def test_payload_writer_caps_oversized_payload():
-    """单条 payload 序列化超过 max_payload_bytes 时截到限额内。"""
-    import clickhouse_config
-    from request_payload_writer import RequestPayloadWriter
-
-    writer = RequestPayloadWriter()
-
-    class _Settings:
-        max_payload_bytes = 200
-
-    original = clickhouse_config.get_settings
-    clickhouse_config.get_settings = lambda: _Settings()
-    try:
-        payload = {
-            "request_body": {"messages": ["x" * 5000]},
-            "response_body": {"text": "ok"},
-        }
-        capped = writer._cap_payload_size(payload)
-    finally:
-        clickhouse_config.get_settings = original
-
-    import json
-
-    serialized = json.dumps(capped, ensure_ascii=False, separators=(",", ":"))
-    assert len(serialized.encode("utf-8")) <= 200
-    # 被截断的是最大的字段，小字段原样保留。
-    assert capped["response_body"] == {"text": "ok"}
-    assert "truncated" in capped["request_body"]
-
-
-def test_payload_writer_keeps_small_payload():
-    """小于限额的 payload 原样通过，类型不变。"""
-    import clickhouse_config
-    from request_payload_writer import RequestPayloadWriter
-
-    writer = RequestPayloadWriter()
-
-    class _Settings:
-        max_payload_bytes = 4194304
-
-    original = clickhouse_config.get_settings
-    clickhouse_config.get_settings = lambda: _Settings()
-    try:
-        payload = {"request_body": {"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}}
-        assert writer._cap_payload_size(payload) == payload
-    finally:
-        clickhouse_config.get_settings = original
-
-
-def test_payload_writer_coerces_bytes_instead_of_dropping_batch():
-    """payload 里混入 bytes 时整批仍能写出，坏值只退化成字符串。
-
-    回归：签名类渠道（codearts/qoderwork）出站 body 是 bytes，曾让 _cap_payload_size
-    的 json.dumps 抛 TypeError，同批最多 flush_size 条无关请求的 payload 一起被丢。
-    """
+def test_payload_writer_keeps_oversized_payload_untruncated():
+    """payload 不做体积截断，超限也原样写库（调试场景需要完整请求/响应体）。"""
     import asyncio
-    import clickhouse_config
     from request_payload_writer import PayloadEvent, RequestPayloadWriter
 
     writer = RequestPayloadWriter()
@@ -180,25 +126,46 @@ def test_payload_writer_coerces_bytes_instead_of_dropping_batch():
         async def insert_events(self, events):
             inserted.extend(events)
 
-    class _Settings:
-        max_payload_bytes = 4194304
+    writer._client = _Client()
+    asyncio.run(writer._flush_batch([
+        PayloadEvent(
+            kind="finalized", request_id="req-big", attempt_key="attempt-big", attempt_no=1,
+            payload={"request_body": {"messages": ["x" * 5000]}, "response_body": {"text": "ok"}},
+        ),
+    ]))
+
+    assert len(inserted) == 1
+    assert inserted[0].payload["request_body"] == {"messages": ["x" * 5000]}
+    assert inserted[0].payload["response_body"] == {"text": "ok"}
+
+
+def test_payload_writer_coerces_bytes_instead_of_dropping_batch():
+    """payload 里混入 bytes 时整批仍能写出，坏值只退化成字符串。
+
+    回归：签名类渠道（codearts/qoderwork）出站 body 是 bytes，曾让 _flush_batch
+    序列化（json.dumps）抛 TypeError，同批最多 flush_size 条无关请求的 payload 一起被丢。
+    """
+    import asyncio
+    from request_payload_writer import PayloadEvent, RequestPayloadWriter
+
+    writer = RequestPayloadWriter()
+    inserted = []
+
+    class _Client:
+        async def insert_events(self, events):
+            inserted.extend(events)
 
     writer._client = _Client()
-    original = clickhouse_config.get_settings
-    clickhouse_config.get_settings = lambda: _Settings()
-    try:
-        asyncio.run(writer._flush_batch([
-            PayloadEvent(
-                kind="finalized", request_id="req-bytes", attempt_key="attempt-bytes", attempt_no=1,
-                payload={"router_request_body": {"data": b'{"model":"GLM-5.2"}'}},
-            ),
-            PayloadEvent(
-                kind="finalized", request_id="req-clean", attempt_key="attempt-clean", attempt_no=1,
-                payload={"request_body": {"model": "gpt-5"}},
-            ),
-        ]))
-    finally:
-        clickhouse_config.get_settings = original
+    asyncio.run(writer._flush_batch([
+        PayloadEvent(
+            kind="finalized", request_id="req-bytes", attempt_key="attempt-bytes", attempt_no=1,
+            payload={"router_request_body": {"data": b'{"model":"GLM-5.2"}'}},
+        ),
+        PayloadEvent(
+            kind="finalized", request_id="req-clean", attempt_key="attempt-clean", attempt_no=1,
+            payload={"request_body": {"model": "gpt-5"}},
+        ),
+    ]))
 
     # 同批的无关请求不再被连带丢弃。
     assert [event.attempt_key for event in inserted] == ["attempt-bytes", "attempt-clean"]
@@ -223,7 +190,7 @@ def test_payload_writer_coerce_json_safe_handles_nested_and_exotic_values():
     assert coerced["nested"]["list"] == ["a", ["b", 1], None, True, 1.5]
     assert coerced["kept"] == "text"
     assert isinstance(coerced["when"], str)
-    # 归一后的树必须能无损序列化 —— 这是 _cap_payload_size 与入库共同的前提。
+    # 归一后的树必须能无损序列化 —— 这是入库写库共同的前提。
     json.dumps(coerced, ensure_ascii=False, separators=(",", ":"))
 
 

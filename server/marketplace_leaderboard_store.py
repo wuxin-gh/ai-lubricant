@@ -103,6 +103,21 @@ def apply_overrides(data: dict) -> dict:
     return data
 
 
+def _normalize_skill_install_spec(spec):
+    """install_spec.skill 收口成 entries 形态——委托 monkeycode_compat 探针模块的唯一实现。
+
+    store 保持零模块级依赖（风格对齐 resource_mirror_store），这里函数内晚 import；
+    monkeycode_compat 不可用时退化为原样返回（读侧降级不炸，写侧同样安全）。
+    """
+    if not isinstance(spec, dict):
+        return {} if spec is None else spec
+    try:
+        from monkeycode_compat.marketplace.leaderboard_probe import normalize_skill_install_spec
+    except Exception:  # noqa: BLE001 — 导入失败时旧行照读，不挡消费侧
+        return spec
+    return normalize_skill_install_spec(spec)
+
+
 def row_to_dict(row) -> dict:
     data = dict(row)
     for key in _TIME_KEYS:
@@ -116,6 +131,9 @@ def row_to_dict(row) -> dict:
                 data[key] = json.loads(value)
             except (TypeError, ValueError):
                 data[key] = {} if key in ("launch_spec", "admin_overrides", "install_spec", "external_data") else []
+    # install_spec.skill 收口成 entries 形态（旧单对象读侧即升级）；单一读口，admin/消费侧都规范化。
+    if "install_spec" in data:
+        data["install_spec"] = _normalize_skill_install_spec(data.get("install_spec"))
     return apply_overrides(data)
 
 
@@ -230,7 +248,7 @@ async def list_items(
     if launch_status == "unfilled":
         # 「待补」= 没补过或上次失败（可重试）；pending 是 agent 正在跑
         where.append("launch_spec_status IN ('', 'failed')")
-    elif launch_status in ("pending", "filled", "failed"):
+    elif launch_status in ("pending", "filled", "failed", "verified"):
         args.append(launch_status)
         where.append(f"launch_spec_status = ${len(args)}")
     if query.strip():
@@ -443,6 +461,9 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         spec = patch.get("install_spec")
         if spec is not None and not isinstance(spec, dict):
             raise ValueError("install_spec must be an object")
+        # install_spec.skill 写前收口成 entries 形态，DB 不再存旧单对象形状。
+        if isinstance(spec, dict):
+            spec = _normalize_skill_install_spec(spec)
         args.append(json.dumps(spec or {}))
         sets.append(f"install_spec = ${len(args)}::jsonb")
     if "sort_order" in patch:
@@ -480,18 +501,24 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
             *args,
         )
     if row is not None and str(row["status"]) == "published":
-        row = await _ensure_publishable_modules(conn, row)
+        row = await _ensure_publishable_modules(conn, row, require_verified=require_verified)
     return row_to_dict(row) if row else None
 
 
-async def _ensure_publishable_modules(conn, row) -> Any:
+async def _ensure_publishable_modules(conn, row, *, require_verified: bool = False) -> Any:
     """发布兜底：installable 且分类为空 → 按 external_data 的 board/上游分类推导一次；
-    仍推不出则报错（用户侧不知道往哪个模块装）。推出的分类随发布落库。"""
+    仍推不出则报错（用户侧不知道往哪个模块装）。推出的分类随发布落库。
+
+    分类落定后再过 MCP launch_spec 门禁（软/硬由 require_verified 控制）——
+    与批量发布 ``publish_items`` 同一口径。"""
     modules = row["target_modules"] if "target_modules" in row.keys() else None
     module_list = list(modules or [])
     if not module_list and row["target_module"]:
         module_list = [row["target_module"]]
     if not row["installable"] or module_list:
+        gate_err = _launch_spec_publish_gate(row, module_list, require_verified)
+        if gate_err:
+            raise ValueError(gate_err)
         return row
     external = row["external_data"] if "external_data" in row.keys() else None
     if isinstance(external, str):
@@ -519,8 +546,8 @@ async def set_launch_spec(
 ) -> dict | None:
     """写 agent 补出的 MCP 启动方式。**只动草稿字段，status 保持不变。**
 
-    ``status`` 参数是 launch_spec 自己的状态（pending/filled/failed），与条目的
-    发布状态无关——补全永远不等于发布。
+    ``status`` 参数是 launch_spec 自己的状态（pending/filled/failed/verified），
+    与条目的发布状态无关——补全永远不等于发布；verified 由 verify 步骤显式写。
     """
     from db import PostgresClient
 
@@ -541,7 +568,70 @@ async def set_launch_spec(
     return row_to_dict(row) if row else None
 
 
-async def publish_items(item_ids: list[int], *, operator: str) -> dict:
+async def merge_external_data_probe(item_id: int, probe_patch: dict) -> dict | None:
+    """JSONB 只合并 ``external_data.probe``（不整替）——verify 等定点写入用。
+
+    重同步的 ON CONFLICT 会整体换 external_data（含 probe），所以这里的定点补丁
+    是"同步间隙内的当前事实"，丢了会在下次重同步后由新探针重建。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE marketplace_leaderboard_items
+               SET external_data = jsonb_set(
+                       external_data, '{probe}',
+                       COALESCE(external_data->'probe', '{}'::jsonb) || $2::jsonb)
+             WHERE id = $1
+            RETURNING *
+            """,
+            item_id, json.dumps(probe_patch or {}),
+        )
+    return row_to_dict(row) if row else None
+
+
+def _launch_spec_publish_gate(row, modules: list[str], require_verified: bool) -> str | None:
+    """MCP 可安装条目的 launch_spec 发布门禁。返回错误文案（拦）或 None（放行）。
+
+    - 不可装 / 分类不含 mcp / launch_spec.kind == "none" → 不过门（browse-only
+      与无启动方式诉求的条目照常发布）。
+    - require_verified=True（硬门）：必须 verified（真的握手成功过）。
+    - require_verified=False（软门，默认）：filled 或 verified 都放行——探测/识别
+      /人工填过即算，verified 只是徽标。
+    """
+    if isinstance(row, dict):
+        if not row.get("installable", True):
+            return None
+        row_modules = row.get("target_modules") if "target_modules" in row.keys() else None
+        module_list = list(row_modules or []) if row_modules is not None else list(modules or [])
+        spec = row.get("launch_spec") if "launch_spec" in row.keys() else None
+        status = row.get("launch_spec_status") if "launch_spec_status" in row.keys() else ""
+    else:
+        if not getattr(row, "installable", True):
+            return None
+        module_list = list(modules or [])
+        spec = None
+        status = ""
+    if "mcp" not in module_list:
+        return None
+    kind = str((spec or {}).get("kind") or "none")
+    if kind == "none":
+        return None
+    if require_verified:
+        if status != "verified":
+            return "MCP 条目发布要求启动方式验证通过（verified）——点「验证」跑一次握手"
+        return None
+    if status not in ("filled", "verified"):
+        return "MCP 条目发布前需要补启动方式（探测/识别/手填任一），或把启动方式留空（kind=none）"
+    return None
+
+
+async def publish_items(
+    item_ids: list[int], *, operator: str, require_verified: bool = False
+) -> dict:
     """批量发布。发布 = 「对用户可见」，与「能不能装」是两回事。
 
     ``installable=false`` 的条目（开发框架、研究程序、awesome 目录）照样可以发布，
@@ -551,8 +641,12 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
     归类为空不直接判失败：先从 board/上游 category 推一次并落库。上游榜单已经隐含了
     形态，让管理员再手填一遍是重复劳动；只有上游确实没给线索才要求在资源编辑弹窗选分类。
 
+    MCP 门禁（软+开关，默认软）：可安装且分类含 mcp 的条目，launch_spec 至少
+    filled 才能发布；``require_verified=True`` 时要求 verified。见
+    ``_launch_spec_publish_gate``。
+
     返回 ``{published, skipped, failed}``：skipped 是已发布的（幂等），failed 带
-    原因（推不出形态 / 不存在）。批量里的失败不影响其余条目。
+    原因（推不出形态 / 不存在 / 门禁不过）。批量里的失败不影响其余条目。
     """
     from db import PostgresClient
 
@@ -564,7 +658,8 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
     async with PostgresClient.pool.acquire() as conn:
         for item_id in item_ids:
             row = await conn.fetchrow(
-                "SELECT id, status, installable, target_module, target_modules, board, upstream_category, external_data"
+                "SELECT id, status, installable, target_module, target_modules, board, upstream_category, external_data,"
+                " launch_spec, launch_spec_status"
                 " FROM marketplace_leaderboard_items WHERE id=$1",
                 item_id,
             )
@@ -600,6 +695,22 @@ async def publish_items(item_ids: list[int], *, operator: str) -> dict:
                         "error": "上游未给出安装形态，请在资源编辑弹框里勾选分类，或保持仅浏览",
                     })
                     continue
+            # MCP launch_spec 门禁（软：filled/verified；硬：verified）。launch_spec 在
+            # asyncpg 里是 JSONB str，dict 桩直接用——gate 两种形态都兜。
+            spec = row["launch_spec"] if "launch_spec" in row.keys() else None
+            if isinstance(spec, str):
+                try:
+                    spec = json.loads(spec)
+                except (TypeError, ValueError):
+                    spec = {}
+            gate_row = {"installable": bool(row["installable"]),
+                        "target_modules": modules,
+                        "launch_spec": spec if isinstance(spec, dict) else {},
+                        "launch_spec_status": row["launch_spec_status"] if "launch_spec_status" in row.keys() else ""}
+            gate_err = _launch_spec_publish_gate(gate_row, modules, require_verified)
+            if gate_err:
+                failed.append({"id": item_id, "error": gate_err})
+                continue
             await conn.execute(
                 """
                 UPDATE marketplace_leaderboard_items

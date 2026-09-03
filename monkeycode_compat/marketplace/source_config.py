@@ -74,6 +74,12 @@ def _normalize(data: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         agent_id = 0
     merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
+    # MCP launch_spec 发布门禁（软+开关，默认软=不强制 verified）：开=可安装 MCP 条目
+    # 发布前必须 verified（真握手成功过）；关=filled/verified 都放行，verified 只是徽标。
+    merged["leaderboard_require_verified"] = raw.get("leaderboard_require_verified") is True
+    # 识别后自动验证（默认关）：recognize_item 填完 launch_spec 顺带跑 verify_launch_spec
+    # 写 verified/failed。默认关因为握手可能慢/抖，不该挡识别主流程。
+    merged["leaderboard_auto_verify"] = raw.get("leaderboard_auto_verify") is True
     return merged
 
 
@@ -144,6 +150,10 @@ async def update_source_config(patch: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             agent_id = 0
         merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
+    if "leaderboard_require_verified" in patch:
+        merged["leaderboard_require_verified"] = patch.get("leaderboard_require_verified") is True
+    if "leaderboard_auto_verify" in patch:
+        merged["leaderboard_auto_verify"] = patch.get("leaderboard_auto_verify") is True
 
     blob = await _read_config_blob_async()
     blob[_CONFIG_KEY] = merged
@@ -177,6 +187,9 @@ def public_view(source: dict[str, Any], resolved: dict[str, Any]) -> dict[str, A
         "leaderboard_repo": source.get("leaderboard_repo") or "",
         "leaderboard_boards": source.get("leaderboard_boards") or "",
         "leaderboard_launch_agent_id": int(source.get("leaderboard_launch_agent_id") or 0),
+        # MCP launch_spec 发布门禁（软+开关，默认软）与识别后自动验证（默认关）。
+        "leaderboard_require_verified": bool(source.get("leaderboard_require_verified")),
+        "leaderboard_auto_verify": bool(source.get("leaderboard_auto_verify")),
         "default_leaderboard_repo": DEFAULT_LEADERBOARD_REPO,
         "default_leaderboard_boards": DEFAULT_LEADERBOARD_BOARDS,
         "effective": resolved,

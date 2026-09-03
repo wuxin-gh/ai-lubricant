@@ -285,6 +285,23 @@ async def recognize_item(item_id: int, agent_id: int | None = None, model: str =
             status="filled" if usable else "failed",
             error="" if usable else "未能提取出可用的启动方式，请人工补充",
         ) or row
+        # 自动验证（默认关，source_config.leaderboard_auto_verify 开启时）：识别填完 launch_spec
+        # 顺带跑一次 verify_launch_spec 写 verified/failed。默认关因为握手可能慢/抖，不该挡识别主流程。
+        if usable:
+            try:
+                from .source_config import get_source_config_async
+                source = await get_source_config_async()
+            except Exception:  # noqa: BLE001 — 配置读不了就不自动验证，不挡识别
+                source = {}
+            if source.get("leaderboard_auto_verify"):
+                from . import leaderboard_verify
+                result = await leaderboard_verify.verify_launch_spec(row or {"launch_spec": spec})
+                if result["status"]:
+                    row = await store.set_launch_spec(
+                        item_id, spec=spec,
+                        status=result["status"],
+                        error=("verify: " + result["error"]) if result["error"] else "",
+                    ) or row
     else:
         # 非 mcp：ok 以「有没有产出仓库信息」计。
         usable = bool(spec.get("description") or spec.get("categories") or spec.get("tags"))

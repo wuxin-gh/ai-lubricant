@@ -65,6 +65,8 @@ class ImportUrlPayload(BaseModel):
     description: str | None = None
     enabled: bool = True
     is_force_delivery: bool = False
+    # 技能包：显式指定 zip 内要用的 SKILL.md 路径（覆盖默认最短路径 finder）。
+    skill_md_path: str | None = Field(default=None, max_length=512)
 
 
 def _user_scope(user: User) -> tuple[str, str]:
@@ -284,6 +286,7 @@ async def _get_owned_plugin(plugin_id: str, user: User) -> AgentPlugin:
 async def _create_skill_import(
     *, user: User, data: bytes, filename: str, source_type: str, source_url: str | None,
     name_override: str | None, description_override: str | None, enabled: bool, is_force_delivery: bool,
+    skill_md_path: str | None = None,
 ) -> dict:
     from .skill_domain import skill_domain
 
@@ -298,6 +301,7 @@ async def _create_skill_import(
             description_override=description_override,
             enabled=enabled,
             is_force_delivery=is_force_delivery,
+            skill_md_path=skill_md_path,
         )
     except ValueError as exc:
         raise _resource_error(str(exc)) from exc
@@ -352,7 +356,9 @@ async def list_skills(
 @skill_router.post("/import/upload")
 async def import_skill_upload(
     file: UploadFile = File(...), name: str | None = Form(None), description: str | None = Form(None),
-    enabled: bool = Form(True), is_force_delivery: bool = Form(False), user: User = Depends(get_current_user),
+    enabled: bool = Form(True), is_force_delivery: bool = Form(False),
+    skill_md_path: str | None = Form(None),
+    user: User = Depends(get_current_user),
 ) -> dict:
     filename = _safe_filename(file.filename or "SKILL.md", "SKILL.md")
     data = await file.read(_MAX_IMPORT_BYTES + 1)
@@ -361,16 +367,20 @@ async def import_skill_upload(
     return await _create_skill_import(
         user=user, data=data, filename=filename, source_type="upload", source_url=None,
         name_override=name, description_override=description, enabled=enabled, is_force_delivery=is_force_delivery,
+        skill_md_path=skill_md_path,
     )
 
 
 @skill_router.post("/import/url")
 async def import_skill_url(payload: ImportUrlPayload, user: User = Depends(get_current_user)) -> dict:
     data, filename = _download_remote(payload.url)
+    # 技能包场景：前端按 install_spec.skill.entries[i].path+entry 拼出完整路径传入，
+    # 服务端用该路径覆盖默认 finder（最短 SKILL.md），确保装的是用户选中的那个。
     return await _create_skill_import(
         user=user, data=data, filename=filename, source_type="github", source_url=payload.url,
         name_override=payload.name, description_override=payload.description, enabled=payload.enabled,
         is_force_delivery=payload.is_force_delivery,
+        skill_md_path=(payload.skill_md_path or "").strip() or None,
     )
 
 

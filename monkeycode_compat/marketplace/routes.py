@@ -1650,6 +1650,10 @@ async def create_leaderboard_item(
     item = leaderboard_sync.manual_item(full_name, meta)
     if item is None:
         raise HTTPException(status_code=400, detail="无法解析仓库标识")
+    # 手动添加也跑确定性探针（与同步链路同一份 attach_probe）：仓库有 .mcp.json/SKILL.md
+    # 等结构化清单时，install_spec/launch_spec 直接派生，不靠 agent 猜。探针失败不挡创建。
+    from . import leaderboard_probe
+    item = await leaderboard_probe.attach_probe(item)
     row, _created = await store.create_manual_item(item)
     if row is None:
         raise HTTPException(status_code=500, detail="创建失败")
@@ -1674,8 +1678,13 @@ async def update_leaderboard_item(
     """管理员收口归类/可安装性/标签/启动方式/名次。不含发布——发布是独立动作。"""
     import marketplace_leaderboard_store as store
 
+    source = await get_source_config_async()
+    require_verified = bool(source.get("leaderboard_require_verified"))
     try:
-        row = await store.update_curation(item_id, body if isinstance(body, dict) else {})
+        row = await store.update_curation(
+            item_id, body if isinstance(body, dict) else {},
+            require_verified=require_verified,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if row is None:
@@ -1691,6 +1700,8 @@ async def publish_leaderboard_items(
 
     逐条校验后放行：已发布的算 skipped（幂等），声明可装但未归类的进 failed 并说明
     原因，互不影响。发布 = 用户侧可见；仅浏览条目也能发布，只是没有安装入口。
+    MCP launch_spec 门禁（软+开关）：可安装且分类含 mcp 的条目至少 filled 才放行，
+    ``leaderboard_require_verified`` 开时要求 verified。
     """
     import marketplace_leaderboard_store as store
 
@@ -1707,7 +1718,12 @@ async def publish_leaderboard_items(
             ids.append(value)
     if not ids:
         raise HTTPException(status_code=400, detail="请至少选择一个条目")
-    result = await store.publish_items(ids, operator=str(getattr(user, "username", "") or user.id))
+    source = await get_source_config_async()
+    require_verified = bool(source.get("leaderboard_require_verified"))
+    result = await store.publish_items(
+        ids, operator=str(getattr(user, "username", "") or user.id),
+        require_verified=require_verified,
+    )
     return {**result, "requested": len(ids), "count": len(result["published"])}
 
 
@@ -1744,6 +1760,26 @@ async def fill_leaderboard_launch_spec(
         return await leaderboard_launch_agent.fill_launch_spec(item_id)
     except leaderboard_launch_agent.LaunchAgentUnavailable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@admin_router.post("/admin/leaderboard/items/{item_id}/verify", status_code=200)
+async def verify_leaderboard_item(
+    item_id: int, body: dict = Body(default={}), _: User = Depends(_require_admin)
+) -> dict:
+    """重新验证一条条目的 launch_spec（可选 install_spec）。幂等。
+
+    remote MCP 走 JSON-RPC initialize 握手；stdio 走 npm/pypi registry HEAD；
+    skill/plugin 走 Contents/download_url HEAD。结果写回 launch_spec_status
+    （verified/failed）与 external_data.probe.install_verify（informational）。
+    """
+    from . import leaderboard_verify
+
+    try:
+        return await leaderboard_verify.verify_item(
+            item_id, include_install=bool(body.get("include_install")),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

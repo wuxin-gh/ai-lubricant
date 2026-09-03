@@ -384,6 +384,12 @@ async def sync_once() -> dict[str, Any]:
                     if item is None:
                         continue
                     try:
+                        # 确定性 repo-shape 探针（.mcp.json/SKILL.md/插件 manifest/README 提示）：
+                        # 结果落 external_data.probe（ON CONFLICT 随重同步保鲜），派生 spec 只填
+                        # 新条目尚无的键——已有行资源字段仍冻结，重派生走「同步」按钮。探针失败
+                        # 不挡同步（attach_probe 内部兜错）。
+                        from . import leaderboard_probe
+                        item = await leaderboard_probe.attach_probe(item)
                         await store.upsert_item(item)
                         count += 1
                     except Exception as exc:  # noqa: BLE001
@@ -409,13 +415,23 @@ async def sync_once() -> dict[str, Any]:
 
 
 async def sync_loop() -> None:
-    """后台定时同步。开关关闭时空转（每小时复查一次配置，便于热开启）。"""
+    """后台定时同步。开关关闭时空转（每小时复查一次配置，便于热开启）。
+
+    每次同步跑完后顺带做一次已发布 launch_spec 巡检（remote 握手 / stdio registry
+    HEAD）——remote 是"看起来对其实挂了"的重灾区，握手一次就识破并降级 failed。失败
+    不影响下一次同步；未启用时两者都空转。
+    """
     while True:
         try:
             if await is_enabled():
                 source = await _settings()
                 hours = int(source.get("leaderboard_sync_interval_hours") or 24)
                 await sync_once()
+                try:
+                    from . import leaderboard_verify
+                    await leaderboard_verify.verify_published_batch()
+                except Exception as exc:  # noqa: BLE001 — 巡检失败不拖累同步
+                    logger.warning("[leaderboard] verify patrol error: {}", exc)
                 await asyncio.sleep(max(1, hours) * 3600)
                 continue
         except asyncio.CancelledError:

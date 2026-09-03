@@ -167,7 +167,8 @@ async def test_marketplace_mcp_exposes_management_tools_only(monkeypatch):
         "marketplace_leaderboard_list", "marketplace_leaderboard_get",
         "marketplace_leaderboard_update", "marketplace_leaderboard_publish",
         "marketplace_leaderboard_unpublish", "marketplace_leaderboard_set_sort",
-        "marketplace_leaderboard_sync_field", "marketplace_leaderboard_add_github",
+        "marketplace_leaderboard_sync_field", "marketplace_leaderboard_verify",
+        "marketplace_leaderboard_add_github",
     }
 
 

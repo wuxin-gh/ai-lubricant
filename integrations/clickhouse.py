@@ -341,9 +341,10 @@ class ClickHousePayloadClient:
                 continue
             if not isinstance(payload, dict):
                 continue
-            # 空值不覆盖非空值：finalized 行的 _cap_payload_size 可能把 request_body 等大字段
-            # 置空/截断，若用 update 直接覆盖，started 行那份完好数据会被空串抹掉，
-            # 表现为详情页「请求参数/消息体」整块空白。这里只写非空值，让完好副本存活。
+            # 空值不覆盖非空值：started 行可能比 finalized 行带更完整的大字段（例如
+            # 上游未返回响应体时 finalized 的 response_body 为空），若用 update 直接
+            # 覆盖，started 行那份完好数据会被空串抹掉，表现为详情页「请求参数/消息体」
+            # 整块空白。这里只写非空值，让完好副本存活。
             target = merged.setdefault(key, {})
             for field, value in payload.items():
                 if value in (None, "", {}, []):
