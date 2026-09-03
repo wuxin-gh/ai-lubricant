@@ -8322,6 +8322,37 @@ class PostgresClient:
         return
 
     @classmethod
+    async def request_log_entry_boundary(cls, keep_entries: int):
+        """返回「按条数保留时，最老一条被保留日志」的 created_at（UTC naive），不足则 None。
+
+        用途是让 ClickHouse 的 payload 清理锚定到 Postgres 主表的实际删除集合：
+        cleanup_request_logs 按 `ORDER BY id DESC OFFSET keep_entries` 删最老行，
+        因此被保留集合的下界就是 offset keep_entries-1 那一行的时间。payload 侧只删
+        `created_at < 该时间`，主表删掉的行对应的 payload 必然被带走，而仍在主表里的
+        行的 payload 一定保留——否则日志查得到、请求体查不到（或反之成为孤儿占盘）。
+
+        同一时间戳并列时宁可多保留：用严格小于，不会误删边界行的 payload。
+        返回值转成 UTC naive，与 ClickHouse `request_log_payloads.created_at`
+        （写入侧用 time.gmtime，是 UTC naive）口径一致，避免跨时区比较偏移。
+        """
+        if not cls.pool:
+            return None
+        keep_entries = max(0, int(keep_entries))
+        if keep_entries <= 0:
+            return None
+        async with cls.pool.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT created_at FROM request_logs ORDER BY id DESC OFFSET $1 LIMIT 1",
+                keep_entries - 1,
+            )
+        if value is None:
+            return None
+        if getattr(value, "tzinfo", None) is not None:
+            from datetime import timezone as _tz
+            value = value.astimezone(_tz.utc).replace(tzinfo=None)
+        return value
+
+    @classmethod
     async def cleanup_request_logs(cls, keep_hours: int = 24, keep_days: int | None = None, batch_size: int = 10000):
         """按「日志保留天数」直接清理主表 request_logs，并清理旧 hourly_log_stats。
 

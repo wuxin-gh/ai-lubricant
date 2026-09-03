@@ -59,9 +59,9 @@ async def init_database() -> None:
     # 让 ORM 生成朴素 UTC datetime 与既有列匹配；读出的朴素值各 service 的 _unix()
     # 已按 UTC 兜底，语义一致。
     await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
-    # Remove the retired GenericAgent AgentSkill storage before schema creation.
-    # The models are intentionally no longer registered, so these tables would
-    # otherwise survive forever on upgraded installations.
+    # Drop the retired Agent↔Skill binding table before schema creation. Its
+    # model is intentionally no longer registered, so the table would otherwise
+    # survive forever on upgraded installations. The Skill catalog stays.
     await _drop_retired_agent_skill_storage()
     # Tortoise's generate_schemas never ALTERs existing tables, so columns added
     # to a model after the table was first created are missing. generate_schemas
@@ -82,33 +82,27 @@ async def init_database() -> None:
 
 
 async def _drop_retired_agent_skill_storage() -> None:
-    """Drop the retired GenericAgent AgentSkill tables and their data.
+    """Drop the retired Agent↔Skill binding table and its data.
 
-    The AgentSkill resource system (catalog / versions / bindings / repos) was
-    removed: GenericAgent resource delivery goes through AgentSop, and
-    editors/tasks use the independent TeamSkill / marketplace Skill catalogs.
-    Runs after Tortoise.init (needs the connection) but before
-    generate_schemas so the tables are never recreated. The guard query keeps
-    fresh databases from paying four DROP statements on every boot; existing
-    installs are cleaned exactly once. Idempotent via IF EXISTS + CASCADE.
+    GenericAgent resource delivery goes through AgentSop and never installs
+    Skills, so ``mc_agent_skill_bindings`` is dead storage. The Skill catalog
+    itself (``mc_agent_skills`` / ``_versions`` / ``_repos``) stays: it powers
+    the resource center's Skill management. Runs after Tortoise.init (needs the
+    connection) but before generate_schemas so the table is never recreated.
+    The guard query keeps fresh databases from paying a DROP on every boot;
+    existing installs are cleaned exactly once. Idempotent via IF EXISTS.
     """
     from tortoise import Tortoise
 
     conn = Tortoise.get_connection("monkeycode_compat")
     rows = await conn.execute_query_dict(
-        "SELECT table_name FROM information_schema.tables WHERE table_name = 'mc_agent_skills'"
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_name = 'mc_agent_skill_bindings'"
     )
     if not rows:
         return
-    await conn.execute_script(
-        """
-        DROP TABLE IF EXISTS mc_agent_skill_bindings CASCADE;
-        DROP TABLE IF EXISTS mc_agent_skill_versions CASCADE;
-        DROP TABLE IF EXISTS mc_agent_skills CASCADE;
-        DROP TABLE IF EXISTS mc_agent_skill_repos CASCADE;
-        """
-    )
-    logger.info("[monkeycode-compat] dropped retired AgentSkill tables (mc_agent_skill_*)")
+    await conn.execute_script("DROP TABLE IF EXISTS mc_agent_skill_bindings CASCADE;")
+    logger.info("[monkeycode-compat] dropped retired table mc_agent_skill_bindings")
 
 
 async def _ensure_additive_columns() -> None:

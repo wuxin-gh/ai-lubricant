@@ -41,6 +41,8 @@ from limit_policy_store import (
 from providers import CustomProvider, EdgeOneAIProvider
 from providers.base import BaseProvider
 from providers.cloudflare import CloudflareProvider
+# 账号测试模板与出站 Header 模板共用同一套变量实现（变量集只在 custom.py 维护一份）。
+from providers.custom import build_request_template_variables, render_account_template_paths
 from proxy_utils import (
     canonical_proxy,
     canonical_url_prefix,
@@ -6545,38 +6547,68 @@ def _select_test_endpoint_config(provider_cfg: dict, requested_protocol: str) ->
 
 
 # 自定义测试模板 messages/body 支持的运行时变量（每次测试、每个账号独立求值）。
-# 与 Header 模板变量（providers/custom.py）语义一致：只替换已知变量、未识别的 {{...}}
-# 原样保留、缺值不报错。默认类型未被改动时不走模板下发，变量不生效。
-_TEST_TEMPLATE_BUILTIN_VARS = ("uuid", "time", "timestamp", "timestamp_ms")
+# 变量集与渲染语义**与 Header 模板完全一致**，且直接复用 providers/custom.py 的同一份
+# 实现（build_request_template_variables + render_account_template_paths）：
+#   - 内置标量：{{uuid}} {{time}} {{timestamp}} {{timestamp_ms}}
+#               {{client_session_id}} {{client_request_id}}
+#   - 账号上下文：{{account.username}} {{account.provider}} {{account.metadata.<字段>}}
+#               （密钥类字段不暴露，见 _account_template_context）
+#   - 测试独有：{{model}} {{username}} {{provider}}（本次测试的被测模型/账号/渠道）
+# 未识别的 {{...}} 原样保留（不误伤 body 里合法的双花括号）；account.* 缺值渲染为空串。
+# 默认类型未被改动时不走模板下发，变量不生效。
 
 
-def _test_template_variables(*, model: str, username: str, provider_name: str) -> dict:
-    """构造本次测试的模板变量表。uuid/时间类逐次求值（每次测试不同），
-    model/username/provider 取自本次测试上下文（被测模型、账号、渠道）。"""
-    now = time.time()
-    return {
-        "uuid": str(uuid.uuid4()),
-        "time": datetime.fromtimestamp(now, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        "timestamp": str(int(now)),
-        "timestamp_ms": str(int(now * 1000)),
+def _test_template_variables(*, model: str, username: str, provider_name: str, headers: dict | None = None) -> dict:
+    """构造本次测试的模板变量表。
+
+    内置标量取 Header 模板那一份实现（uuid/时间类逐次求值，每次测试不同）；
+    client_session_id/client_request_id 从**本次测试构造出的模拟客户端 headers** 里
+    提取——与 dispatch_entry 给出站 Header 模板用的是同一个提取函数，两边渲染同值。
+    model/username/provider 取自本次测试上下文（被测模型、账号、渠道）。
+    """
+    session_context: dict = {}
+    if headers:
+        # 模拟客户端才有会话头（通用测试 headers 为空，此时不必导入主链路）。
+        from main import _extract_client_session_context
+        session_context = _extract_client_session_context(headers)
+    variables = build_request_template_variables(session_context)
+    variables.update({
         "model": str(model or ""),
         "username": str(username or ""),
         "provider": str(provider_name or ""),
-    }
+    })
+    return variables
 
 
-def _render_test_template_vars(value, variables: dict):
+def _render_test_template_vars(value, variables: dict, kwargs: dict | None = None):
     """递归渲染模板 messages/body 里的 {{...}} 变量：只改字符串叶子，
-    dict/list 结构原样保留；未识别的 {{...}} 不动（避免误伤 body 里合法的双花括号内容）。"""
+    dict/list 结构原样保留；未识别的 {{...}} 不动（避免误伤 body 里合法的双花括号内容）。
+
+    字符串叶子先替换内置/测试标量，再交给 Header 模板那一份 account.* 点路径渲染器，
+    因此 {{account.metadata.<字段>}} 这类开放路径与出站 Header 行为一致。
+    """
     if isinstance(value, str):
         for name, rendered in variables.items():
             value = value.replace("{{" + name + "}}", rendered)
-        return value
+        return render_account_template_paths(value, kwargs)
     if isinstance(value, list):
-        return [_render_test_template_vars(item, variables) for item in value]
+        return [_render_test_template_vars(item, variables, kwargs) for item in value]
     if isinstance(value, dict):
-        return {k: _render_test_template_vars(v, variables) for k, v in value.items()}
+        return {k: _render_test_template_vars(v, variables, kwargs) for k, v in value.items()}
     return value
+
+
+def _test_template_renderer(*, model: str, username: str, provider_name: str,
+                            headers: dict | None, account_client=None):
+    """本次测试的模板渲染器（单参可调用）：变量表只求值一次，同一次测试里
+    所有 messages/body 叶子共享同一份 {{uuid}}/{{timestamp}}（与真实请求一致）。"""
+    variables = _test_template_variables(
+        model=model, username=username, provider_name=provider_name, headers=headers,
+    )
+    # account.* 走运行态账号对象（AccountClient），与出站 Header 模板同源；
+    # 缺账号（池外/单测）时渲染为空串，不报错。
+    account_kwargs = {"account_client": account_client} if account_client is not None else {}
+    return lambda value: _render_test_template_vars(value, variables, account_kwargs)
 
 
 def _build_test_dispatch_input(
@@ -6590,12 +6622,16 @@ def _build_test_dispatch_input(
     provider_name: str,
     data: dict,
     selected_endpoint_config: dict | None,
+    account_client=None,
 ) -> dict:
     """一次性构造测试请求的完整下发入参（就像目标客户端真实发来的请求）。
 
     返回 dispatch_entry 所需的全部字段；下发调用方原样透传，不做任何二次判断。
     与真实请求的唯一差异是筛选层（由调用方置 is_test=True + 白名单锁定目标），
     请求本身的形态（headers/body/协议）在这里构造完整，不靠 dispatch 特判。
+
+    ``account_client``：本次被测账号的运行态对象，只用于模板 {{account.*}} 取值
+    （与出站 Header 模板同源）；缺省时这类变量渲染为空串。
 
     不在此构造：client_preset override（删除——真实链路不下发，由渠道配置决定伪装）、
     is_test（下发层置 True）。
@@ -6620,7 +6656,10 @@ def _build_test_dispatch_input(
     entry = _find_test_type(test_type)
     entry_customized = bool(entry) and not _is_default_test_type(entry)
     # 自定义模板的 messages/body 先渲染 {{...}} 变量再下发；默认未改动类型不走模板内容。
-    test_vars = _test_template_variables(model=model, username=username, provider_name=provider_name) if entry_customized else None
+    render = _test_template_renderer(
+        model=model, username=username, provider_name=provider_name,
+        headers=headers, account_client=account_client,
+    ) if entry_customized else None
 
     # ── 媒体分支：operation 非空的测试类型（无客户端模拟）──
     media_operation = None
@@ -6638,7 +6677,7 @@ def _build_test_dispatch_input(
         if entry_customized:
             # 自定义媒体类型：用配置 body（渲染变量后）；同名字段允许 data 覆盖（交互覆盖优先）。
             for k, v in (entry.get("body") or {}).items():
-                media_body[k] = data.get(k, _render_test_template_vars(v, test_vars))
+                media_body[k] = data.get(k, render(v))
         elif media_operation == "image":
             media_body.update({
                 "prompt": data.get("prompt") or "A simple test image of a red apple on a desk.",
@@ -6675,9 +6714,9 @@ def _build_test_dispatch_input(
         proto = body_proto
     elif entry_customized:
         # 自定义/覆盖的测试类型：扁平 messages + body（渲染变量后），不做目标协议改写。
-        messages = _render_test_template_vars(entry.get("messages") or [{"role": "user", "content": "hi"}], test_vars)
+        messages = render(entry.get("messages") or [{"role": "user", "content": "hi"}])
         body = {"model": model, "messages": messages, "stream": stream}
-        for k, v in _render_test_template_vars(entry_body, test_vars).items():
+        for k, v in render(entry_body).items():
             if k == "stream":
                 continue
             body[k] = v
@@ -7012,6 +7051,8 @@ async def _run_provider_test(name: str, pool, data: dict, *, is_probe: bool = Fa
                 provider_name=name,
                 data=data,
                 selected_endpoint_config=selected_endpoint_config,
+                # account.* 模板变量取运行态账号（与出站 Header 模板同源）。
+                account_client=c,
             )
             operation = built["operation"]
             stream = built["stream"]

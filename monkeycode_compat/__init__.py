@@ -98,7 +98,7 @@ def mount_routes(app) -> bool:
         from .routes_webhook_receive import router as webhook_receive_router
         from .routes_git import identity_router as git_identity_router, bot_router as git_bot_router
         from .routes_mcp_principals import router as mcp_principals_router
-        from .routes_skill import plugin_router
+        from .routes_skill import skill_router, plugin_router
         from .routes_notify import router as notify_router
         from .routes_user_notifications import router as user_notifications_router
         from .routes_team_notify import router as team_notify_router
@@ -139,6 +139,7 @@ def mount_routes(app) -> bool:
         app.include_router(git_identity_router)
         app.include_router(git_bot_router)
         app.include_router(mcp_principals_router)
+        app.include_router(skill_router)
         app.include_router(plugin_router)
         app.include_router(notify_router)
         app.include_router(user_notifications_router)

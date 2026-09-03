@@ -85,11 +85,27 @@ def _render_header_template_value(value: object, kwargs: dict | None = None) -> 
       ``{{client_session_id}}`` ``{{client_request_id}}``
     - 账号上下文：``{{account.username}}`` ``{{account.metadata.<字段>}}``
       （账号运行态注入；密钥类字段不暴露给模板，见 _account_template_context）
+
+    变量表与点路径解析拆成下面两个公开函数，账号测试模板（server/admin.py 的
+    ``_render_test_template_vars``）直接复用同一份实现 —— 两处变量集不各写一遍，
+    加变量只需改 build_request_template_variables 一处。
     """
     text = "" if value is None else str(value)
     kwargs = kwargs or {}
+    for name, rendered in build_request_template_variables(kwargs).items():
+        text = text.replace("{{" + name + "}}", rendered)
+    return render_account_template_paths(text, kwargs)
+
+
+def build_request_template_variables(kwargs: dict | None = None) -> dict:
+    """模板内置标量变量表 ``{变量名: 渲染值}``，供 Header 模板与账号测试模板共用。
+
+    每次调用重新求值：Header 逐个值各求一次（同一请求里两个 header 的 ``{{uuid}}``
+    不同），账号测试模板一次测试只求一次（见 admin._test_template_variables）。
+    """
+    kwargs = kwargs or {}
     now = time.time()
-    variables = {
+    return {
         "uuid": str(uuid.uuid4()),
         "time": datetime.fromtimestamp(now, timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "timestamp": str(int(now)),
@@ -97,27 +113,33 @@ def _render_header_template_value(value: object, kwargs: dict | None = None) -> 
         "client_session_id": str(kwargs.get("client_session_id") or ""),
         "client_request_id": str(kwargs.get("client_request_id") or ""),
     }
-    for name, rendered in variables.items():
-        text = text.replace("{{" + name + "}}", rendered)
-    # 账号上下文点路径：{{account.xxx}} / {{account.metadata.xxx}}；缺值渲染为空串。
-    if "{{account." in text:
-        account = _account_template_context(kwargs)
-        def _replace(match):
-            path = match.group(1)
-            # path 形如 "account.username" / "account.metadata.org_id"，
-            # 剥掉 "account." 前缀后从账号上下文逐层取值（node 本身就是 account 根）。
-            remainder = path[len("account."):] if path.startswith("account.") else path
-            node: object = account
-            for part in remainder.split("."):
-                if not isinstance(node, dict):
-                    return ""
-                node = node.get(part)
-            return "" if node is None else str(node)
-        text = _TEMPLATE_VAR_RE.sub(_replace, text)
-    return text
 
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*(account\.[A-Za-z0-9_.-]+)\s*\}\}")
+
+
+def render_account_template_paths(text: str, kwargs: dict | None = None) -> str:
+    """渲染文本里的账号上下文点路径：``{{account.xxx}}`` / ``{{account.metadata.xxx}}``。
+
+    缺值渲染为空串（不留 ``{{...}}`` 残体、不报错）；非 ``account.`` 前缀的未知变量不动。
+    """
+    if "{{account." not in text:
+        return text
+    account = _account_template_context(kwargs or {})
+
+    def _replace(match):
+        path = match.group(1)
+        # path 形如 "account.username" / "account.metadata.org_id"，
+        # 剥掉 "account." 前缀后从账号上下文逐层取值（node 本身就是 account 根）。
+        remainder = path[len("account."):] if path.startswith("account.") else path
+        node: object = account
+        for part in remainder.split("."):
+            if not isinstance(node, dict):
+                return ""
+            node = node.get(part)
+        return "" if node is None else str(node)
+
+    return _TEMPLATE_VAR_RE.sub(_replace, text)
 
 
 def _account_template_context(kwargs: dict) -> dict:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -166,17 +167,48 @@ class ClickHousePayloadClient:
             except Exception:
                 logger.warning("[clickhouse] request_log_payloads schema alter skipped: {}", alter)
 
+    _TIME_BOUNDARY_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$")
+
+    @classmethod
+    def _normalize_time_boundary(cls, value: Any) -> str | None:
+        """把边界值规整成 `YYYY-MM-DD HH:MM:SS.mmm`，形状不符一律拒绝。
+
+        边界会被拼进 DDL（mutation 的 WHERE 无法用绑定参数），所以这里做白名单
+        校验而不是转义：datetime 走 strftime，字符串必须整体匹配严格时间格式，
+        任何多余字符（引号/分号/注释）都直接判为无效，返回 None 即放弃该边界。
+        """
+        if value is None:
+            return None
+        if hasattr(value, "strftime"):
+            return value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        text = str(value).strip()
+        if not cls._TIME_BOUNDARY_RE.match(text):
+            return None
+        if "." not in text:
+            return text + ".000"
+        head, _, frac = text.partition(".")
+        return f"{head}.{(frac + '000')[:3]}"
+
     async def delete_payloads_older_than(
         self,
         keep_days: int,
         max_entries: int = 0,
+        entries_boundary: Any = None,
     ) -> dict[str, Any]:
         """按天数或条数裁剪 payload，并尽量以分区删除立即回收磁盘。
 
-        Postgres 一条 request_log 最多对应 ClickHouse 的 started/finalized 两行，
-        所以 ``max_entries`` 在这里换算成 ``2 * max_entries`` 个 payload 事件。
-        天数边界与条数边界取更严格（时间更新）的一个，保持与 Postgres 相同的
-        「超过天数 OR 超过条数即删除」语义。
+        三个边界，合并取更严格（时间更新）的一个，与 Postgres 的「超过天数 OR
+        超过条数即删除」语义一致：
+
+        1. 天数：`now() - INTERVAL keep_days DAY`；
+        2. ``entries_boundary``（首选条数口径）：Postgres 主表「第 max_entries 条
+           现存日志」的时间，由 PostgresClient.request_log_entry_boundary 提供。
+           主删从随——主表删掉的行对应的 payload 必被带走，不会留下查不到的孤儿；
+        3. 表内事件兜底：PG 边界拿不到时（库不可用等），退回本表第 ``2 * max_entries``
+           个最新事件的时间（一条日志最多双写 started/finalized 两个事件）。
+
+        边界值经 _normalize_time_boundary 白名单校验后才拼进 DDL；形状不符即放弃
+        该边界（不是转义），避免把外部字符串带进 mutation 的 WHERE。
         """
         if self._client is None:
             raise RuntimeError("ClickHouse client is not connected")
@@ -187,7 +219,10 @@ class ClickHousePayloadClient:
         if keep_days > 0:
             cutoff_parts.append(f"now() - INTERVAL {keep_days} DAY")
 
-        count_boundary = None
+        count_boundary = self._normalize_time_boundary(entries_boundary)
+        if count_boundary:
+            cutoff_parts.append(f"toDateTime64('{count_boundary}', 3)")
+
         if max_entries > 0:
             # 每条 Postgres 日志最多双写 started/finalized 两个事件。取第 N 个最新事件
             # 的时间作为边界；同毫秒并列时宁可略多保留，不误删边界事件。
@@ -201,19 +236,15 @@ class ClickHousePayloadClient:
                 """
             )
             if boundary and boundary[0].get("created_at") is not None:
-                value = boundary[0]["created_at"]
-                if hasattr(value, "strftime"):
-                    text = value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                else:
-                    text = str(value)
-                # 值来自 ClickHouse 自己的 DateTime64 列，只保留日期时间字符。
-                text = "".join(ch for ch in text if ch.isdigit() or ch in "- :. ").strip()
+                text = self._normalize_time_boundary(boundary[0]["created_at"])
                 if text:
-                    count_boundary = text
+                    # PG 边界是权威口径；本表事件数只作兜底，两者都在时一起进 greatest。
+                    if count_boundary is None:
+                        count_boundary = text
                     cutoff_parts.append(f"toDateTime64('{text}', 3)")
 
-        if len(cutoff_parts) == 2:
-            cutoff = f"greatest({cutoff_parts[0]}, {cutoff_parts[1]})"
+        if len(cutoff_parts) > 1:
+            cutoff = f"greatest({', '.join(cutoff_parts)})"
         elif cutoff_parts:
             cutoff = cutoff_parts[0]
         else:

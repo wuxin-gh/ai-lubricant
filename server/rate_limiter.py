@@ -2658,6 +2658,11 @@ class ModelClientPool:
         即删，两个条件取更严格的边界。删除走分区删除 + 边界月 mutation：整月早于边界
         的分区 DROP 立即回收磁盘，只有跨边界的当月走 ALTER DELETE mutation。所以磁盘
         基本是立刻降的，不像全量 mutation 那样要等重写完。
+
+        条数口径以 Postgres 主表为锚（request_log_entry_boundary = 第 max_entries 条
+        现存日志的时间）：主删从随，主表删掉的行对应的 payload 必被带走，不会留下
+        日志查不到、请求体却继续占盘的孤儿。读边界失败不阻断清理——降级传 None，
+        由 ClickHouse 侧按本表事件数兜底（见 delete_payloads_older_than）。
         """
         try:
             from clickhouse_config import get_settings
@@ -2668,6 +2673,14 @@ class ModelClientPool:
         except Exception as e:
             logger.warning(f"读取 ClickHouse 配置失败，跳过 payload 清理: {e}")
             return ""
+        entries_boundary = None
+        if max_entries and max_entries > 0:
+            try:
+                from db import PostgresClient
+
+                entries_boundary = await PostgresClient.request_log_entry_boundary(max_entries)
+            except Exception as e:
+                logger.warning(f"读取请求日志条数边界失败，payload 清理退回事件数兜底: {e}")
         client = None
         try:
             from integrations.clickhouse import ClickHousePayloadClient
@@ -2679,7 +2692,9 @@ class ModelClientPool:
                 password=ch.password,
             )
             await client.connect()
-            result = await client.delete_payloads_older_than(keep_days, max_entries=max_entries)
+            result = await client.delete_payloads_older_than(
+                keep_days, max_entries=max_entries, entries_boundary=entries_boundary
+            )
             dropped = result.get("dropped_partitions") or []
             mut = bool(result.get("mutation_submitted"))
             inactive_n = int(result.get("inactive_parts") or 0)

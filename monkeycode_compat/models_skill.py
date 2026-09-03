@@ -1,6 +1,6 @@
-"""Tortoise models for the agent plugin/SOP/rule domain (``mc_*`` tables only).
+"""Tortoise models for the agent skill/plugin/rule domain (``mc_*`` tables only).
 
-Mirror the MonkeyCode ent schema for agent resources (plugins, rules, SOPs)
+Mirror the MonkeyCode ent schema for agent resources (skills, plugins, rules)
 with their version + repo entities. These resources are synced from git repos,
 activated by version, and delivered by scope (global/team/user).
 
@@ -19,10 +19,86 @@ from tortoise.models import Model
 
 
 # ---- Skills ---------------------------------------------------------------
-# The legacy AgentSkill resource system (AgentSkillRepo / AgentSkill /
-# AgentSkillVersion / AgentSkillBinding, tables mc_agent_skill_*) was removed:
-# GenericAgent resource delivery goes through AgentSop, never Skills. Editors
-# and tasks use the independent TeamSkill / marketplace Skill catalogs.
+class AgentSkillRepo(Model):
+    """A source repo that skills are synced from."""
+
+    id = fields.UUIDField(pk=True)
+    name = fields.CharField(max_length=255)
+    scope_type = fields.CharField(max_length=16, default="global")
+    scope_id = fields.CharField(max_length=64, default="global")
+    created_by = fields.UUIDField()
+    source_type = fields.CharField(max_length=16)  # github | upload | bare
+    github_url = fields.CharField(max_length=512, null=True)
+    ref_type = fields.CharField(max_length=16, null=True)  # branch | tag | commit
+    ref_value = fields.CharField(max_length=255, null=True)
+    last_upload_filename = fields.CharField(max_length=512, null=True)
+    last_upload_at = fields.DatetimeField(null=True)
+    is_deleted = fields.BooleanField(default=False)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_skill_repos"
+        indexes = (("scope_type", "scope_id"),)
+
+
+class AgentSkill(Model):
+    """An agent skill (from a repo), scoped + version-activated."""
+
+    id = fields.UUIDField(pk=True)
+    repo_id = fields.UUIDField()
+    name = fields.CharField(max_length=255)
+    description = fields.TextField(null=True)
+    # Current delivery metadata lives on the Skill catalog row. Legacy repo and
+    # version rows remain readable during migration but are not the discovery
+    # authority for GenericAgent.
+    source_type = fields.CharField(max_length=16, default="upload")
+    source_url = fields.CharField(max_length=2048, null=True)
+    source_filename = fields.CharField(max_length=512, null=True)
+    version = fields.CharField(max_length=64, default="")
+    download_url = fields.CharField(max_length=2048, null=True)
+    digest = fields.CharField(max_length=64, null=True)
+    min_agent_version = fields.CharField(max_length=64, null=True)
+    max_agent_version = fields.CharField(max_length=64, null=True)
+    scope_type = fields.CharField(max_length=16, default="global")
+    scope_id = fields.CharField(max_length=64, default="global")
+    created_by = fields.UUIDField()
+    active_version_id = fields.UUIDField(null=True)
+    is_force_delivery = fields.BooleanField(default=False)
+    is_orphan = fields.BooleanField(default=False)
+    is_deleted = fields.BooleanField(default=False)
+    enabled = fields.BooleanField(default=True)
+    extension_package_id = fields.CharField(max_length=255, null=True)
+    admin_description = fields.TextField(null=True)
+    admin_tags = fields.JSONField(null=True)
+    script_manifest = fields.JSONField(null=True)
+    script_risk = fields.CharField(max_length=16, default="none")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_skills"
+        indexes = (("repo_id",), ("scope_type", "scope_id"), ("enabled",))
+
+
+class AgentSkillVersion(Model):
+    """A concrete version of a skill (points at an object-storage key)."""
+
+    id = fields.UUIDField(pk=True)
+    resource_id = fields.UUIDField()
+    version = fields.CharField(max_length=64)
+    s3_key = fields.CharField(max_length=512)
+    parsed_meta = fields.JSONField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_agent_skill_versions"
+        indexes = (("resource_id",),)
+
+
+# The Agent↔Skill binding table (``mc_agent_skill_bindings``) was removed:
+# GenericAgent resource delivery goes through AgentSop and never installs
+# Skills. The Skill catalog above stays: it powers the resource center.
 
 
 class AgentSop(Model):

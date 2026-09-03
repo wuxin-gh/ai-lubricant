@@ -1,19 +1,16 @@
-"""C-side plugin routes (``/api/v1/plugins``).
+"""C-side skill/plugin routes (``/api/v1/skills`` and ``/api/v1/plugins``).
 
 Local resources are imported from an uploaded package or an HTTP(S) URL. Every
 successful import creates an active version; malformed sources never leave a
 bare resource row behind.
-
-The sibling Skill surface (``/api/v1/skills``) was removed with the legacy
-AgentSkill resource system: GenericAgent resource delivery goes through
-AgentSop, and editors/tasks use the independent TeamSkill / marketplace Skill
-catalogs.
 """
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -30,11 +27,19 @@ from pydantic import BaseModel, Field
 
 from .deps import get_current_team_id, get_current_user
 from .models import User
-from .models_skill import AgentPlugin, AgentPluginRepo, AgentPluginVersion
-from .skill_service import _plugin_dict, skill_service
+from .models_skill import (
+    AgentPlugin,
+    AgentPluginRepo,
+    AgentPluginVersion,
+    AgentSkill,
+    AgentSkillRepo,
+    AgentSkillVersion,
+)
+from .skill_service import _plugin_dict, _skill_dict, skill_service
 
-# NOTE: this lives at /api/v1/plugins (not under /users), matching the
-# MonkeyCode route groups.
+# NOTE: these live at /api/v1/skills and /api/v1/plugins (not under /users),
+# matching the MonkeyCode route groups.
+skill_router = APIRouter(prefix="/api/v1/skills", tags=["monkeycode-skills"])
 plugin_router = APIRouter(prefix="/api/v1/plugins", tags=["monkeycode-plugins"])
 
 _MAX_IMPORT_BYTES = 20 * 1024 * 1024
@@ -47,6 +52,11 @@ class ResourcePatch(BaseModel):
     description: str | None = None
     enabled: bool | None = None
     is_force_delivery: bool | None = None
+
+
+class ExperienceWriteRequest(BaseModel):
+    content: str
+    create: bool = False
 
 
 class ImportUrlPayload(BaseModel):
@@ -68,6 +78,89 @@ def _resource_error(message: str) -> HTTPException:
 def _safe_filename(value: str, fallback: str) -> str:
     name = Path(value.replace("\\", "/")).name.strip()
     return name or fallback
+
+
+def _parse_frontmatter(content: str) -> dict[str, Any]:
+    """Parse the small YAML subset accepted by the original Skill importer."""
+    lines = content.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}
+    try:
+        end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    except StopIteration:
+        return {}
+    meta: dict[str, Any] = {}
+    index = 1
+    while index < end:
+        match = re.match(r"^([A-Za-z0-9_-]+):(?:\s*(.*))?$", lines[index])
+        if not match:
+            index += 1
+            continue
+        key, raw = match.groups()
+        raw = (raw or "").strip()
+        if raw:
+            if raw.startswith("[") and raw.endswith("]"):
+                meta[key] = [part.strip().strip("\"'") for part in raw[1:-1].split(",") if part.strip()]
+            else:
+                meta[key] = raw.strip("\"'")
+            index += 1
+            continue
+        values: list[str] = []
+        index += 1
+        while index < end:
+            item = re.match(r"^\s*-\s+(.+)$", lines[index])
+            if not item:
+                break
+            values.append(item.group(1).strip().strip("\"'"))
+            index += 1
+        if values:
+            meta[key] = values
+    return meta
+
+
+def _normalize_tags(value: Any) -> list[str]:
+    raw = value if isinstance(value, list) else str(value or "").split(",")
+    seen: set[str] = set()
+    return [tag for item in raw if (tag := str(item).strip()) and not (tag in seen or seen.add(tag))]
+
+
+def _find_skill_markdown(archive: zipfile.ZipFile) -> tuple[str, bytes]:
+    candidates = sorted(
+        (name for name in archive.namelist() if Path(name).name == "SKILL.md" and not name.endswith("/")),
+        key=lambda name: (len(Path(name).parts), len(name)),
+    )
+    if not candidates:
+        raise _resource_error("压缩包中未找到 SKILL.md")
+    path = candidates[0]
+    return path, archive.read(path)
+
+
+def _parse_skill_source(data: bytes, filename: str) -> dict[str, Any]:
+    lower = filename.lower()
+    if lower.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                skill_path, raw = _find_skill_markdown(archive)
+        except zipfile.BadZipFile as exc:
+            raise _resource_error("Skill 压缩包无效") from exc
+    elif lower.endswith(".md") or Path(filename).name == "SKILL.md":
+        skill_path, raw = "SKILL.md", data
+    else:
+        raise _resource_error("Skill 仅支持 .zip、SKILL.md 或 Markdown 文件")
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _resource_error("SKILL.md 必须是 UTF-8 编码") from exc
+    if not content.strip():
+        raise _resource_error("SKILL.md 不能为空")
+    frontmatter = _parse_frontmatter(content)
+    return {
+        "name": str(frontmatter.get("name") or "").strip(),
+        "description": str(frontmatter.get("description") or "").strip(),
+        "tags": _normalize_tags(frontmatter.get("tags")),
+        "content": content,
+        "skill_md_path": skill_path,
+    }
 
 
 def _parse_plugin_source(data: bytes, filename: str) -> dict[str, Any]:
@@ -174,11 +267,40 @@ def _import_version() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
 
 
+async def _get_owned_skill(skill_id: str, user: User) -> AgentSkill:
+    row = await AgentSkill.get_or_none(id=skill_id, is_deleted=False)
+    if not row or (row.scope_type, row.scope_id) != _user_scope(user):
+        raise HTTPException(404, "Skill 不存在")
+    return row
+
+
 async def _get_owned_plugin(plugin_id: str, user: User) -> AgentPlugin:
     row = await AgentPlugin.get_or_none(id=plugin_id, is_deleted=False)
     if not row or (row.scope_type, row.scope_id) != _user_scope(user):
         raise HTTPException(404, "插件不存在")
     return row
+
+
+async def _create_skill_import(
+    *, user: User, data: bytes, filename: str, source_type: str, source_url: str | None,
+    name_override: str | None, description_override: str | None, enabled: bool, is_force_delivery: bool,
+) -> dict:
+    from .skill_domain import skill_domain
+
+    try:
+        return await skill_domain.import_skill(
+            user_id=str(user.id),
+            data=data,
+            filename=filename,
+            source_type=source_type,
+            source_url=source_url,
+            name_override=name_override,
+            description_override=description_override,
+            enabled=enabled,
+            is_force_delivery=is_force_delivery,
+        )
+    except ValueError as exc:
+        raise _resource_error(str(exc)) from exc
 
 
 async def _create_plugin_import(
@@ -214,6 +336,168 @@ async def _create_plugin_import(
         await repo.save(update_fields=["is_deleted", "updated_at"])
         raise
     return _plugin_dict(resource)
+
+
+@skill_router.get("")
+async def list_skills(
+    manage: bool = False,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> list[dict]:
+    return await skill_service.list_skills(
+        str(user.id), team_id=team_id, role=user.role, include_disabled_owned=manage,
+    )
+
+
+@skill_router.post("/import/upload")
+async def import_skill_upload(
+    file: UploadFile = File(...), name: str | None = Form(None), description: str | None = Form(None),
+    enabled: bool = Form(True), is_force_delivery: bool = Form(False), user: User = Depends(get_current_user),
+) -> dict:
+    filename = _safe_filename(file.filename or "SKILL.md", "SKILL.md")
+    data = await file.read(_MAX_IMPORT_BYTES + 1)
+    if len(data) > _MAX_IMPORT_BYTES:
+        raise _resource_error("上传文件超过 20 MB 限制")
+    return await _create_skill_import(
+        user=user, data=data, filename=filename, source_type="upload", source_url=None,
+        name_override=name, description_override=description, enabled=enabled, is_force_delivery=is_force_delivery,
+    )
+
+
+@skill_router.post("/import/url")
+async def import_skill_url(payload: ImportUrlPayload, user: User = Depends(get_current_user)) -> dict:
+    data, filename = _download_remote(payload.url)
+    return await _create_skill_import(
+        user=user, data=data, filename=filename, source_type="github", source_url=payload.url,
+        name_override=payload.name, description_override=payload.description, enabled=payload.enabled,
+        is_force_delivery=payload.is_force_delivery,
+    )
+
+
+@skill_router.post("/parse")
+async def parse_skill_source(
+    request: Request, user: User = Depends(get_current_user),
+) -> dict:
+    """Dry-run 解析：上传文件或提交 URL，返回识别出的 Skill 元数据，不落库。
+
+    前端导入两步式弹框第一步调用：先识别 → 用户确认 → 再调 import 落库。
+    请求体形态：
+      - multipart：file=<file>
+      - JSON：{url: "..."}
+    """
+    content_type = (request.headers.get("content-type") or "").lower()
+    if content_type.startswith("multipart/"):
+        form = await request.form()
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise _resource_error("请上传文件")
+        filename = _safe_filename(file.filename or "SKILL.md", "SKILL.md")
+        data = await file.read(_MAX_IMPORT_BYTES + 1)
+        if len(data) > _MAX_IMPORT_BYTES:
+            raise _resource_error("上传文件超过 20 MB 限制")
+    else:
+        body = await request.json()
+        url = str((body or {}).get("url") or "").strip()
+        if not url:
+            raise _resource_error("请填写下载链接")
+        data, filename = _download_remote(url)
+    parsed = _parse_skill_source(data, filename)
+    return {
+        "kind": "skill",
+        "filename": filename,
+        "name": parsed.get("name") or Path(filename).stem,
+        "description": parsed.get("description") or "",
+        "tags": parsed.get("tags") or [],
+        "extra": parsed,
+    }
+
+
+@skill_router.get("/{skill_id}/experience")
+async def list_skill_experience(skill_id: str, user: User = Depends(get_current_user)) -> dict:
+    from .skill_domain import skill_domain
+    try:
+        return {"files": await skill_domain.list_experience(skill_id, user_id=str(user.id))}
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@skill_router.put("/{skill_id}/experience/{ref:path}")
+async def write_skill_experience(
+    skill_id: str, ref: str, payload: ExperienceWriteRequest,
+    user: User = Depends(get_current_user),
+) -> dict:
+    from .skill_domain import skill_domain
+    try:
+        return await skill_domain.write_experience(
+            skill_id, ref, payload.content, user_id=str(user.id), create=payload.create,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@skill_router.delete("/{skill_id}/experience/{ref:path}")
+async def delete_skill_experience(
+    skill_id: str, ref: str, user: User = Depends(get_current_user),
+) -> dict:
+    from .skill_domain import skill_domain
+    try:
+        deleted = await skill_domain.delete_experience(skill_id, ref, user_id=str(user.id))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "SOP 不存在")
+    return {"deleted": True}
+
+
+@skill_router.get("/{skill_id}/download")
+async def download_skill(skill_id: str, user: User = Depends(get_current_user)):
+    """Download the current full Skill package after scope authorization."""
+    from fastapi.responses import FileResponse
+    from .skill_domain import _skill_archive_path
+
+    rows = await skill_service.list_skills(str(user.id), role=user.role)
+    if skill_id not in {row["id"] for row in rows}:
+        raise HTTPException(404, "Skill 不存在")
+    resource = await AgentSkill.get_or_none(id=skill_id, is_deleted=False)
+    version = await AgentSkillVersion.get_or_none(id=resource.active_version_id) if resource else None
+    if version is None:
+        raise HTTPException(404, "Skill 尚未发布")
+    try:
+        path = _skill_archive_path(version)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return FileResponse(path, filename=f"{resource.name}{path.suffix}")
+
+
+@skill_router.patch("/{skill_id}")
+async def update_skill(skill_id: str, payload: ResourcePatch, user: User = Depends(get_current_user)) -> dict:
+    from .skill_domain import skill_domain
+
+    try:
+        return await skill_domain.update_skill_meta(
+            skill_id,
+            user_id=str(user.id),
+            **payload.model_dump(exclude_none=True),
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@skill_router.delete("/{skill_id}")
+async def delete_skill(skill_id: str, user: User = Depends(get_current_user)) -> dict:
+    from .skill_domain import skill_domain
+
+    try:
+        await skill_domain.delete_skill(skill_id, user_id=str(user.id))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"deleted": True}
 
 
 @plugin_router.get("")

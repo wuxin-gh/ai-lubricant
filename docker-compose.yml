@@ -137,7 +137,7 @@ services:
     volumes:
       # ---- 运行时持久化（Agent / 附件 / 备份 / 镜像 / 日志）----
       # Agent 记忆与工作区：data/agents/<id>/{memory,workspace,temp}，以及
-      # data/agent-resources（插件归档）、data/agent-sops（SOP 正文，管理端可编辑）、
+      # data/agent-resources（Skill/插件归档）、data/agent-sops（SOP 正文，管理端可编辑）、
       # data/generic-agent-memory（legacy 迁移源）。
       - ai_data:/app/data
       # 上传附件对象存储（server/attachment_store.py，30 天 TTL + 90 天宽限）。

@@ -1,13 +1,15 @@
 """账号测试构造与下发分离（tidy-petting-pony.md）的回归测试。
 
-锁三件事：
+锁四件事：
 1. `_build_test_dispatch_input` 返回的字段集 = dispatch_entry 需要的全部入参，
    下发调用方原样透传即可，无需二次判断；
 2. 模拟客户端时 body 按该客户端目标协议的真实形态构造
    （codex-cli → responses 的 input、claude-code → anthropic 的 messages+max_tokens、
    opencode/codex-openai → openai 的 messages）；
-3. extra_kwargs 绝不带 client_preset override —— 真实链路不下发，伪装由渠道配置决定。
+3. extra_kwargs 绝不带 client_preset override —— 真实链路不下发，伪装由渠道配置决定；
+4. 自定义测试模板的 messages/body 变量能力与 Headers 配置完全一致（同一份实现）。
 """
+import json
 import sys
 from pathlib import Path
 
@@ -38,7 +40,6 @@ def _build(**over):
     )
     base.update(over)
     return admin._build_test_dispatch_input(**base)
-
 
 def test_returns_complete_dispatch_struct_for_chat():
     built = _build()
@@ -400,6 +401,81 @@ def test_render_test_template_vars_recurse_shapes():
     assert admin._render_test_template_vars({"k": {"j": "{{model}}"}}, variables) == {"k": {"j": "m1"}}
     assert admin._render_test_template_vars(42, variables) == 42
     assert admin._render_test_template_vars("{{unknown}}", variables) == "{{unknown}}"
+
+
+# ── 与 Headers 配置同一套变量能力 ──────────────────────────────────────────
+# 测试模板的变量集/渲染语义必须与出站 Header 模板一致（同一份实现，见
+# providers/custom.py 的 build_request_template_variables / render_account_template_paths）。
+
+
+class _StubProvider:
+    PROVIDER_NAME = "custom"
+    api_key = "sk-must-not-leak"
+
+
+class _StubAccount:
+    """账号运行态桩：与 AccountClient 对模板可见的那几个属性同形。"""
+    def __init__(self):
+        self.username = "acct-1"
+        self.metadata = {"org_id": "org-9"}
+        self.provider = _StubProvider()
+
+
+def test_test_template_variable_set_matches_header_template():
+    """内置标量变量集与 Header 模板完全一致，测试模板只多出本次测试上下文三个。"""
+    from providers.custom import build_request_template_variables
+
+    header_vars = set(build_request_template_variables({}))
+    test_vars = set(admin._test_template_variables(model="m1", username="u1", provider_name="p1"))
+    assert header_vars <= test_vars
+    assert test_vars - header_vars == {"model", "username", "provider"}
+
+
+def test_customized_template_renders_client_session_vars(monkeypatch):
+    """{{client_session_id}} 取本次测试构造出的模拟客户端 headers，与出站 Header 模板同源同值。"""
+    from providers.custom import CustomProvider
+
+    _custom_type(monkeypatch, operation="image", body={"prompt": "s={{client_session_id}}"})
+    built = _build(test_type="vars", client_type="claude-code")
+    expected = CustomProvider.CLIENT_PRESETS["claude-code"]["x-claude-code-session-id"]
+    assert built["body"]["prompt"] == f"s={expected}"
+
+
+def test_customized_template_renders_absent_session_vars_as_empty(monkeypatch):
+    """通用测试（无客户端头）时会话类变量渲染为空串，不留 {{...}} 残体。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "s=[{{client_session_id}}][{{client_request_id}}]"}])
+    built = _build(test_type="vars")
+    assert built["body"]["messages"][0]["content"] == "s=[][]"
+
+
+def test_customized_template_renders_account_context(monkeypatch):
+    """{{account.username}}/{{account.provider}}/{{account.metadata.<字段>}} 走被测账号运行态。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "{{account.username}}/{{account.provider}}"}],
+                 body={"org": "{{account.metadata.org_id}}"})
+    built = _build(test_type="vars", account_client=_StubAccount())
+    assert built["body"]["messages"][0]["content"] == "acct-1/custom"
+    assert built["body"]["org"] == "org-9"
+
+
+def test_customized_template_account_vars_never_expose_secrets(monkeypatch):
+    """缺值与密钥路径一律渲染为空串：账号密钥拿不到（与 Header 模板同一约束）。"""
+    _custom_type(monkeypatch, body={"probe": "[{{account.metadata.missing}}][{{account.provider.api_key}}]"})
+    built = _build(test_type="vars", account_client=_StubAccount())
+    assert built["body"]["probe"] == "[][]"
+    assert "sk-must-not-leak" not in json.dumps(built["body"])
+
+
+def test_customized_template_account_vars_empty_without_account(monkeypatch):
+    """池外/无账号上下文时 account.* 渲染为空串，不报错。"""
+    _custom_type(monkeypatch, body={"probe": "[{{account.username}}]"})
+    assert _build(test_type="vars")["body"]["probe"] == "[]"
+
+
+def test_customized_template_shares_one_variable_snapshot_per_test(monkeypatch):
+    """同一次测试里所有叶子共享同一份 {{uuid}}（变量表只求值一次），与真实请求一致。"""
+    _custom_type(monkeypatch, messages=[{"role": "user", "content": "{{uuid}}"}], body={"echo": "{{uuid}}"})
+    built = _build(test_type="vars")
+    assert built["body"]["echo"] == built["body"]["messages"][0]["content"]
 
 
 if __name__ == "__main__":
