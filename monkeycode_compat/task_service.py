@@ -1280,7 +1280,12 @@ class TaskService:
         for credential_field in ("username", "password", "token"):
             rewritten.pop(credential_field, None)
         req["repo"] = rewritten
-        await self._persist_submodule_allowlist(task, repo_url, (repo.get("branch") or "").strip())
+        # Best-effort: a .gitmodules fetch failure must not stop the main clone
+        # from being rewritten — the proxy then just rejects non-parent r/ paths.
+        try:
+            await self._persist_submodule_allowlist(task, repo_url, (repo.get("branch") or "").strip())
+        except Exception:  # noqa: BLE001
+            logger.exception("[monkeycode-compat] task {} submodule allowlist build failed", task.id)
 
     async def _persist_submodule_allowlist(self, task: Task, repo_url: str, branch: str) -> None:
         """Derive the ``.gitmodules`` submodule allowlist and store it for the proxy.
@@ -1298,8 +1303,8 @@ class TaskService:
         """
         import base64 as _base64
 
-        from . import git_clients, git_service
-        from .models_project import Project
+        from . import git_clients
+        from .git_service import git_service
         from .project_service import (
             _derive_full_name,
             _resolve_submodule_url,
@@ -3032,7 +3037,7 @@ class TaskService:
         "dispatching": ("received", "failed"),
         "received": ("running", "completed", "failed", "cancelled"),
         "running": ("completed", "failed", "cancelled"),
-        "failed": ("pending",),  # 同 ID 重试重新入队
+        "failed": ("pending", "completed"),  # pending=同 ID 重试重新入队；completed=报错后又正常收尾的轮次，终局帧为准
         "cancelled": ("pending",),  # 同 ID 重试重新入队
     }
 
