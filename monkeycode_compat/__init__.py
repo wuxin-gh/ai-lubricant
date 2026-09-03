@@ -121,6 +121,7 @@ def mount_routes(app) -> bool:
         )
         from .routes_resources import router as resource_references_router
         from .routes_environment import router as environment_router
+        from .system_env_upload import router as system_env_upload_router
         from .routes_shell_approval import router as shell_approval_router
         from .routes_tunnel import router as tunnel_router
         app.include_router(server_router)
@@ -147,6 +148,10 @@ def mount_routes(app) -> bool:
         app.include_router(nodes_admin_router)
         app.include_router(nodes_team_router)
         app.include_router(environment_router)
+        # Node → server archive ingest for the system-env panel. Token-authenticated
+        # (one-time, signed), so it is mounted alongside the user routes rather than
+        # behind the session dependency the node cannot satisfy.
+        app.include_router(system_env_upload_router)
         app.include_router(nodes_terminal_router)
         app.include_router(nodes_files_router)
         app.include_router(nodes_files_team_router)

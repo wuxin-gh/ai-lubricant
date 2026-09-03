@@ -1,4 +1,5 @@
 import json
+import uuid
 
 from providers.custom import CustomProvider
 from message_utils import responses_to_openai_messages
@@ -134,7 +135,8 @@ def test_codex_preset_on_openai_channel_builds_responses_payload():
         assert payload["reasoning"].get("effort") != "none"
 
 
-def test_codex_openai_preset_keeps_openai_messages_and_adds_input():
+def test_codex_openai_preset_keeps_openai_messages_and_adds_input(monkeypatch):
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
     provider = _provider("openai", "codex-openai")
 
     payload = provider._build_protocol_payload(
@@ -143,6 +145,7 @@ def test_codex_openai_preset_keeps_openai_messages_and_adds_input():
         [{"role": "user", "content": "hi"}],
         True,
         max_tokens=64000,
+        request_id="req-codex-openai",
     )
 
     assert "messages" in payload
@@ -157,8 +160,13 @@ def test_codex_openai_preset_keeps_openai_messages_and_adds_input():
     # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
     assert "tool_choice" not in payload
     assert payload["tools"] == []
-    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
-    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
+    # 会话身份每请求现造，与 header 同源；installation id 是机器级常量。
+    headers = provider._headers("openai", kwargs={"request_id": "req-codex-openai"})
+    metadata = payload["client_metadata"]
+    assert metadata["x-codex-installation-id"] == CustomProvider.CODEX_INSTALLATION_ID
+    assert metadata["session_id"] == headers["session-id"]
+    assert metadata["x-codex-turn-metadata"] == headers["x-codex-turn-metadata"]
+    assert payload["prompt_cache_key"] == headers["thread-id"]
     assert payload["parallel_tool_calls"] is True
 
 
@@ -330,7 +338,8 @@ def test_responses_payload_keeps_tool_choice_when_tools_present():
     assert payload["tool_choice"] == "auto"
 
 
-def test_codex_preset_body_defaults_are_added_for_responses_conversion():
+def test_codex_preset_body_defaults_are_added_for_responses_conversion(monkeypatch):
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
     provider = _provider("responses", "codex-cli")
 
     payload = provider._build_protocol_payload(
@@ -338,6 +347,7 @@ def test_codex_preset_body_defaults_are_added_for_responses_conversion():
         "gpt-5.5",
         [{"role": "user", "content": "hi"}],
         True,
+        request_id="req-codex-responses",
     )
 
     assert payload["text"] == {"verbosity": "low"}
@@ -346,8 +356,13 @@ def test_codex_preset_body_defaults_are_added_for_responses_conversion():
     assert payload["reasoning"] == {"effort": "medium"}
     # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
     assert "tool_choice" not in payload
-    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
-    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
+    # 会话身份每请求现造，与 header 同源；installation id 是机器级常量。
+    headers = provider._headers("responses", kwargs={"request_id": "req-codex-responses"})
+    metadata = payload["client_metadata"]
+    assert metadata["x-codex-installation-id"] == CustomProvider.CODEX_INSTALLATION_ID
+    assert metadata["session_id"] == headers["session-id"]
+    assert metadata["x-codex-turn-metadata"] == headers["x-codex-turn-metadata"]
+    assert payload["prompt_cache_key"] == headers["thread-id"]
     assert payload["parallel_tool_calls"] is True
 
 
@@ -365,14 +380,21 @@ def test_codex_preset_body_defaults_are_added_for_responses_conversion():
         prompt_cache_key="session-key",
         client_metadata={"x-codex-installation-id": "install-id"},
         parallel_tool_calls=True,
+        request_id="req-codex-explicit",
     )
 
     assert payload["text"] == {"verbosity": "low"}
     assert payload["reasoning"] == {"effort": "medium"}
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["store"] is False
+    # 客户端显式给出的 prompt_cache_key 优先，不被现造身份覆盖。
     assert payload["prompt_cache_key"] == "session-key"
-    assert payload["client_metadata"] == {"x-codex-installation-id": "install-id"}
+    # client_metadata 是深度缺省合并：客户端显式给的键保留，其余会话身份键按本次
+    # identity 补齐（与 header 同源），不留半份 metadata。
+    assert payload["client_metadata"]["x-codex-installation-id"] == "install-id"
+    explicit_headers = provider._headers("responses", kwargs={"request_id": "req-codex-explicit"})
+    assert payload["client_metadata"]["session_id"] == explicit_headers["session-id"]
+    assert payload["client_metadata"]["x-codex-turn-metadata"] == explicit_headers["x-codex-turn-metadata"]
     assert payload["parallel_tool_calls"] is True
 
 
@@ -425,7 +447,8 @@ def test_simulated_client_defaults_are_configurable(monkeypatch):
     assert payload["auto_search"] is True
 
 
-def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
+def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body(monkeypatch):
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
     provider = _provider("responses", "codex-cli")
 
     payload = provider._build_protocol_payload(
@@ -434,6 +457,7 @@ def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
         [{"role": "user", "content": "ignored"}],
         True,
         _raw_responses_body={"model": "client-model", "input": "hi", "stream": False},
+        request_id="req-passthrough",
     )
 
     assert payload["model"] == "upstream-model"
@@ -445,9 +469,53 @@ def test_codex_preset_applies_defaults_for_responses_passthrough_raw_body():
     assert payload["reasoning"] == {"effort": "medium"}
     # 无有效 tools 时不再发送 tool_choice（上游校验：'tool_choice' is only allowed when 'tools' are specified）
     assert "tool_choice" not in payload
-    assert payload["client_metadata"] == {"x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
-    assert payload["prompt_cache_key"] == "019f1b0c-5d36-74d2-a70c-2b3d93c267bd"
+    headers = provider._headers("responses", kwargs={"request_id": "req-passthrough"})
+    assert payload["client_metadata"]["x-codex-installation-id"] == CustomProvider.CODEX_INSTALLATION_ID
+    assert payload["client_metadata"]["x-codex-turn-metadata"] == headers["x-codex-turn-metadata"]
+    assert payload["prompt_cache_key"] == headers["thread-id"]
     assert payload["parallel_tool_calls"] is True
+
+
+def test_codex_passthrough_reuses_inbound_client_metadata_identity(monkeypatch):
+    """同协议直通：入站 codex body 自带 client_metadata 时，出站 header 照抄同一份身份。
+
+    不照抄会让 header 的 session/turn 与 body 里客户端原有的那份错位——真实客户端
+    两处逐字段同源，错位即可判别。
+    """
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("responses", "codex-tui")
+    inbound_metadata = '{"installation_id":"inst-x","session_id":"01a0627a-3ef1-72f2-8900-38c31be2f087","thread_id":"01a0627a-3ef1-72f2-8900-38c31be2f087","turn_id":"01a0627a-572b-7a13-ae99-dade6120a22c","window_id":"01a0627a-3ef1-72f2-8900-38c31be2f087:0","request_kind":"turn","thread_source":"user","sandbox":"windows_elevated","turn_started_at_unix_ms":1788358580101}'
+    raw_body = {
+        "model": "client-model",
+        "input": "hi",
+        "stream": True,
+        "client_metadata": {
+            "session_id": "01a0627a-3ef1-72f2-8900-38c31be2f087",
+            "thread_id": "01a0627a-3ef1-72f2-8900-38c31be2f087",
+            "turn_id": "01a0627a-572b-7a13-ae99-dade6120a22c",
+            "x-codex-installation-id": "inst-x",
+            "x-codex-turn-metadata": inbound_metadata,
+            "x-codex-window-id": "01a0627a-3ef1-72f2-8900-38c31be2f087:0",
+        },
+    }
+    kwargs = {"request_id": "req-inbound-cm", "_raw_responses_body": raw_body}
+
+    payload = provider._build_protocol_payload(
+        "responses",
+        "upstream-model",
+        [{"role": "user", "content": "ignored"}],
+        True,
+        **kwargs,
+    )
+    headers = provider._headers("responses", kwargs=kwargs)
+
+    # 客户端原有 client_metadata 原样保留（deep merge 只补缺失键）。
+    assert payload["client_metadata"] == raw_body["client_metadata"]
+    # header 沿用入站身份，含原样的 turn-metadata 串。
+    assert headers["session-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087"
+    assert headers["thread-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087"
+    assert headers["x-codex-window-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087:0"
+    assert headers["x-codex-turn-metadata"] == inbound_metadata
 
 
 def test_claude_code_preset_body_defaults_are_added_for_anthropic_conversion():
@@ -866,14 +934,136 @@ def test_responses_default_headers_match_codex_client():
 
     assert headers["originator"] == "Codex Desktop"
     assert headers["User-Agent"] == "Codex Desktop/0.137.0-alpha.4 (Windows 10.0.26200; x86_64) unknown (Codex Desktop; 26.602.40724)"
-    assert headers["x-codex-window-id"] == "019ea213-658d-78a1-97bb-cf61a69729d8:0"
-    assert headers["x-client-request-id"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
-    assert headers["thread-id"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
-    assert headers["session-id"] == "019ea213-658d-78a1-97bb-cf61a69729d8"
     assert headers["x-codex-beta-features"] == "terminal_resize_reflow"
-    assert turn_metadata["session_id"] == headers["session-id"]
+    # 会话身份每请求现造：thread/session/window/x-client-request-id 同源，window 带 :0 后缀。
+    session_id = headers["session-id"]
+    assert headers["thread-id"] == session_id
+    assert headers["x-client-request-id"] == session_id
+    assert headers["x-codex-window-id"] == f"{session_id}:0"
+    assert turn_metadata["session_id"] == session_id
     assert turn_metadata["thread_id"] == headers["thread-id"]
     assert turn_metadata["window_id"] == headers["x-codex-window-id"]
+    # Desktop 变体的 turn metadata 字段集：带 workspace_kind，不带 installation_id。
+    assert turn_metadata["workspace_kind"] == "projectless"
+    assert "installation_id" not in turn_metadata
+
+
+def test_codex_tui_preset_headers_match_captured_client():
+    """codex-tui 0.146.0 抓包：originator/UA/beta-features/accept-encoding 与真实客户端一致。"""
+    provider = _provider("responses", "codex-tui")
+
+    headers = provider._headers()
+    turn_metadata = json.loads(headers["x-codex-turn-metadata"])
+
+    assert headers["originator"] == "codex-tui"
+    assert headers["User-Agent"] == "codex-tui/0.146.0 (Windows 10.0.26200; x86_64) unknown (codex-tui; 0.146.0)"
+    assert headers["x-codex-beta-features"] == "remote_compaction_v2"
+    assert headers["accept-encoding"] == "identity"
+    # tui 变体的 turn metadata：带 installation_id，不带 workspace_kind。
+    assert turn_metadata["installation_id"] == "4de163e5-08f4-442c-9698-fc57a64ffbd7"
+    assert "workspace_kind" not in turn_metadata
+    assert turn_metadata["request_kind"] == "turn"
+    assert turn_metadata["thread_source"] == "user"
+
+
+def test_codex_session_identity_is_generated_per_request():
+    """不同请求（不同 request_id）拿到不同的 uuid7 会话/轮次身份，而非全站共用常量。"""
+    provider = _provider("responses", "codex-tui")
+
+    first = provider._headers("responses", kwargs={"request_id": "req-1"})
+    second = provider._headers("responses", kwargs={"request_id": "req-2"})
+
+    assert first["session-id"] != second["session-id"]
+    # uuid7：version 位为 7，前 48bit 为毫秒时间戳（不是 uuid4 的全随机）。
+    assert uuid.UUID(first["session-id"]).version == 7
+    assert json.loads(first["x-codex-turn-metadata"])["turn_id"] != json.loads(second["x-codex-turn-metadata"])["turn_id"]
+
+
+def test_codex_preset_headers_declare_sse_accept_for_streaming_channel():
+    """codex-tui 抓包带 accept: text/event-stream；非流式渠道不声明，避免自相矛盾。
+
+    accept 只加在有抓包依据的 codex-tui 上；Desktop 变体无样本，保持原样不加。
+    """
+    provider = _provider("responses", "codex-tui")
+
+    assert provider._headers("responses")["accept"] == "text/event-stream"
+    assert "accept" not in _provider("responses", "codex-cli")._headers("responses")
+
+    non_stream = CustomProvider(
+        "u",
+        "sk-test",
+        protocol="responses",
+        base_url="https://example.invalid",
+        client_preset="codex-tui",
+        upstream_stream=False,
+    )
+
+    assert "accept" not in non_stream._headers("responses")
+
+
+def test_codex_identity_is_stable_within_one_request():
+    """同一 request_id（含渠道内层重试）复用同一 turn，与真实客户端重发行为一致。"""
+    provider = _provider("responses", "codex-tui")
+    kwargs = {"request_id": "req-same"}
+
+    first = provider._headers("responses", kwargs=kwargs)
+    second = provider._headers("responses", kwargs=kwargs)
+
+    assert first["x-codex-turn-metadata"] == second["x-codex-turn-metadata"]
+    assert first["session-id"] == second["session-id"]
+
+
+def test_codex_body_and_header_identity_are_same_source(monkeypatch):
+    """body 的 client_metadata / prompt_cache_key 必须与 header 的会话身份逐字段一致。
+
+    真实客户端 header 的 x-codex-turn-metadata 与 body client_metadata 里那串 JSON
+    完全相同；两处不一致（或写死常量）就是可判别的伪装特征。
+    """
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
+    provider = _provider("responses", "codex-tui")
+    kwargs = {"request_id": "req-identity"}
+
+    headers = provider._headers("responses", kwargs=kwargs)
+    payload = provider._build_protocol_payload(
+        "responses",
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+        **kwargs,
+    )
+
+    metadata = payload["client_metadata"]
+    assert metadata["session_id"] == headers["session-id"]
+    assert metadata["thread_id"] == headers["thread-id"]
+    assert metadata["x-codex-window-id"] == headers["x-codex-window-id"]
+    assert metadata["x-codex-turn-metadata"] == headers["x-codex-turn-metadata"]
+    assert metadata["turn_id"] == json.loads(headers["x-codex-turn-metadata"])["turn_id"]
+    # prompt_cache_key 就是 thread id（真实客户端行为），不是全站共用常量。
+    assert payload["prompt_cache_key"] == headers["thread-id"]
+
+
+def test_codex_identity_follows_inbound_session_when_client_is_codex():
+    """入站已是 codex 客户端（同协议直通）时沿用其 session id，不另起会话。"""
+    provider = _provider("responses", "codex-tui")
+
+    headers = provider._headers("responses", kwargs={"request_id": "req-inbound", "client_session_id": "01a0627a-3ef1-72f2-8900-38c31be2f087"})
+
+    assert headers["session-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087"
+    assert headers["thread-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087"
+    assert headers["x-codex-window-id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087:0"
+    assert json.loads(headers["x-codex-turn-metadata"])["session_id"] == "01a0627a-3ef1-72f2-8900-38c31be2f087"
+
+
+def test_codex_instructions_default_is_full_captured_prompt():
+    """伪装 codex 时回填的 instructions 是真实抓包全文，不是三句缩写。"""
+    from providers.client_instructions import CODEX_TUI_INSTRUCTIONS
+
+    assert CustomProvider.CODEX_DEFAULT_INSTRUCTIONS == CODEX_TUI_INSTRUCTIONS
+    assert CustomProvider.CODEX_DEFAULT_INSTRUCTIONS.startswith(CustomProvider.CODEX_INSTRUCTIONS_PREFIX[:40])
+    # 真实 instructions 含 Personality / Formatting rules 等段落，长度远超身份首句。
+    assert "# Personality" in CustomProvider.CODEX_DEFAULT_INSTRUCTIONS
+    assert "## Formatting rules" in CustomProvider.CODEX_DEFAULT_INSTRUCTIONS
+    assert len(CustomProvider.CODEX_DEFAULT_INSTRUCTIONS) > 5000
 
 
 def test_openai_default_headers_match_opencode_client():

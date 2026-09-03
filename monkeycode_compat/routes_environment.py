@@ -22,6 +22,7 @@ from . import environment_service
 from .deps import get_current_team_id, get_current_user
 from .environment_service import EnvironmentError
 from .models import User
+from . import system_env_service
 
 router = APIRouter(prefix="/api/v1/teams", tags=["monkeycode-environments"])
 
@@ -197,3 +198,127 @@ async def refresh_environment_inventory(
             environment_service.refresh_environment_inventory(str(user.id), env_id)
         )
     }
+
+
+# ── system environment (the node operator's real HOME) ────────────────────────
+# Node-addressed, not environment-addressed: the system tier has no environment
+# row, so these hang off /nodes/{node_id} instead of /environments/{env_id}.
+# Semantics differ from the shared tier on purpose — see system_env_service's
+# module docstring (read-first, incremental writes, ownership-scoped removal).
+
+
+class InstallSystemEnvReq(BaseModel):
+    kind: str
+    resource_id: str
+    # Whether to replace an entry that already exists on disk. Defaults to false
+    # because the existing copy may be the operator's own work; the UI asks.
+    overwrite: bool = False
+
+
+class ArchiveSystemEnvReq(BaseModel):
+    kind: str
+    name: str
+
+
+async def _guard_system_env(coro):
+    """Same mapping as :func:`_guard`, for :class:`SystemEnvError` codes."""
+    from .node_client import NodeServerUnavailable
+    from .node_client.errors import RPCError
+    from .system_env_service import SystemEnvError
+
+    try:
+        return await coro
+    except SystemEnvError as exc:
+        raise HTTPException(status_code=_STATUS_BY_CODE.get(exc.code, 400), detail=exc.message)
+    except NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"节点控制面不可用：{exc}")
+    except RPCError as exc:
+        raise HTTPException(status_code=502, detail=f"节点调用失败：{exc}")
+
+
+@router.get("/nodes/{node_id}/system-env")
+async def get_system_env(node_id: str, user: User = Depends(get_current_user)) -> dict:
+    """The stored inventory of the node operator's HOME, grouped by kind.
+
+    Reads the snapshot, not the node, so the panel opens instantly and still shows
+    the last known state while the node is offline.
+    """
+    return await _guard_system_env(system_env_service.system_env_detail(str(user.id), node_id))
+
+
+@router.post("/nodes/{node_id}/system-env/refresh")
+async def refresh_system_env(
+    node_id: str, provider: str | None = None, user: User = Depends(get_current_user)
+) -> dict:
+    """Re-scan the operator's HOME on the node and replace the stored snapshot."""
+    return {
+        "installed": await _guard_system_env(
+            system_env_service.refresh_system_env(
+                str(user.id), node_id, provider=provider or ""
+            )
+        )
+    }
+
+
+@router.post("/nodes/{node_id}/system-env/install")
+async def install_system_env_resource(
+    node_id: str,
+    body: InstallSystemEnvReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """Install one granted platform resource into the operator's HOME.
+
+    Incremental: nothing else on disk is touched, and an existing same-named entry
+    is skipped unless ``overwrite`` — the response reports which happened.
+    """
+    base = str(request.base_url).rstrip("/")
+    return {
+        "touched": await _guard_system_env(
+            system_env_service.install_to_system_env(
+                str(user.id),
+                node_id,
+                kind=body.kind,
+                resource_id=body.resource_id,
+                overwrite=body.overwrite,
+                team_id=team_id,
+                request_base_url=base,
+            )
+        )
+    }
+
+
+@router.post("/nodes/{node_id}/system-env/archive")
+async def archive_system_env_resource(
+    node_id: str,
+    body: ArchiveSystemEnvReq,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """Archive a locally installed resource into the platform library.
+
+    The node packs the directory and uploads it; the server stores it as a mirror
+    and creates a team reference, making the resource reusable on other nodes and
+    in shared environments.
+    """
+    return await _guard_system_env(
+        system_env_service.archive_system_env_resource(
+            str(user.id), node_id, kind=body.kind, name=body.name, team_id=team_id
+        )
+    )
+
+
+@router.delete("/nodes/{node_id}/system-env/{kind}/{name}")
+async def remove_system_env_resource(
+    node_id: str, kind: str, name: str, user: User = Depends(get_current_user)
+) -> dict:
+    """Node-level uninstall: delete the files and drop the platform-side record.
+
+    Only platform-installed entries qualify; the node refuses anything absent from
+    its own manifest, so an operator's hand-installed resource can be listed but
+    never removed here.
+    """
+    return await _guard_system_env(
+        system_env_service.remove_from_system_env(str(user.id), node_id, kind=kind, name=name)
+    )

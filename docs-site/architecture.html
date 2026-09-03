@@ -48,7 +48,7 @@
 <h2 id="preset">2. 客户端模板（client_preset）：按客户端"伪装"上游请求</h2>
 <p>很多编码类客户端对上游有特定的 header、默认 body 字段和协议形态要求。平台内置<strong>客户端预设</strong>，让一个渠道可以按目标客户端形态构造上游请求：</p>
 <ul>
-<li><strong>预设 → 目标协议映射：</strong>codex-cli→Responses、claude-code→Anthropic、gemini-cli→Gemini、cursor / cline / roo-code / opencode / workbuddy→OpenAI。渠道 <code>protocol</code> 与 <code>client_preset</code> 不一致时，按预设目标协议构造上游 payload。</li>
+<li><strong>预设 → 目标协议映射：</strong>codex-cli / codex-tui→Responses、claude-code→Anthropic、gemini-cli→Gemini、cursor / cline / roo-code / opencode / workbuddy→OpenAI。渠道 <code>protocol</code> 与 <code>client_preset</code> 不一致时，按预设目标协议构造上游 payload。</li>
 <li><strong>按客户端补默认字段：</strong>例如 codex-cli 的 Responses 形态会补齐 instructions、<code>text.verbosity</code>、<code>store=false</code>、<code>include=["reasoning.encrypted_content"]</code>、<code>reasoning.effort</code>、<code>prompt_cache_key</code> 等，采用深度缺省合并——只补客户端没显式给的字段。</li>
 <li><strong>客户端识别：</strong>依次从 header（User-Agent 等）、body 的 <code>client_type</code>/<code>client_preset</code>、system 首条消息特征（如 "You are Claude Code"/"You are Codex"）判定。</li>
 </ul>

@@ -6495,6 +6495,7 @@ _TEST_CLIENT_TYPES = {
     "none": None,
     "claude-code": "claude-code",
     "codex-cli": "codex-cli",
+    "codex-tui": "codex-tui",
     "codex-openai": "codex-openai",
     "opencode": "opencode",
     "workbuddy": "workbuddy",
@@ -6756,7 +6757,7 @@ def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict
     """按客户端类型构造「就像那个客户端发来的」请求体，返回 (body, request_protocol)。
 
     按用户提供的真实请求样本逐字段构造（结构一致，大段固定文案用渠道常量简化）：
-    - codex-cli   → responses：input(developer+user input_text)/instructions/store/include/
+    - codex-cli / codex-tui → responses：input(developer+user input_text)/instructions/store/include/
                     reasoning/tool_choice/client_metadata/prompt_cache_key/text.verbosity/parallel_tool_calls
     - codex-openai→ openai chat：messages+store/include/reasoning/tool_choice/client_metadata/
                     prompt_cache_key/parallel_tool_calls（Codex 的 OpenAI 端点变体）
@@ -6773,7 +6774,7 @@ def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict
         # Codex CLI（responses 协议）：按真实样本结构构造。
         body = {
             "model": model,
-            "instructions": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
+            "instructions": CustomProvider.CODEX_INSTRUCTIONS_PREFIX,
             "input": _sim_codex_input(user_text),
             "store": False,
             "tools": [],
@@ -6883,7 +6884,7 @@ def _build_client_sim_body(preset_key: str, model: str, stream: bool, data: dict
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS},
+            {"role": "system", "content": CustomProvider.CODEX_INSTRUCTIONS_PREFIX},
             {"role": "user", "content": user_text},
         ],
         "store": False,

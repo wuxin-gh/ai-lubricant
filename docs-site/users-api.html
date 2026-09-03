@@ -102,7 +102,7 @@
 <p>Claude Code、Codex CLI、Cursor、Cline、Roo Code、opencode 等编码工具通常只需把 base URL 与 API Key 指向平台即可使用，不需要改造。平台在渠道侧提供<strong>客户端模板</strong>能力：当上游要求特定客户端形态时，管理员为该渠道配置对应模板，平台会按目标协议构造请求，并补齐上游期望的请求头与默认字段。</p>
 <div class="table-wrap"><table><thead><tr><th>客户端模板</th><th>上游请求形态</th></tr></thead><tbody>
 <tr><td><code>claude-code</code></td><td>Anthropic Messages</td></tr>
-<tr><td><code>codex-cli</code></td><td>OpenAI Responses（<code>input</code> / <code>instructions</code> 形态）</td></tr>
+<tr><td><code>codex-cli</code>（Codex Desktop）、<code>codex-tui</code>（终端版 Codex）</td><td>OpenAI Responses（<code>input</code> / <code>instructions</code> 形态）</td></tr>
 <tr><td><code>codex-openai</code>、<code>cursor</code>、<code>cline</code>、<code>roo-code</code>、<code>opencode</code></td><td>OpenAI Chat Completions</td></tr>
 </tbody></table></div>
 <p>平台还会识别客户端类型（请求头特征、body 中的 <code>client_type</code>、或 system 提示词特征），据此应用对应的默认字段。<strong>你显式传入的标准参数始终优先</strong>——例如已带 <code>reasoning_effort</code>（OpenAI）、<code>thinking</code>（Anthropic）或 <code>reasoning</code>（Responses）时，平台不会覆盖。</p>

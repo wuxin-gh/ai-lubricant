@@ -245,6 +245,47 @@ class NodeClient:
             "InspectNodeEnvironment", {"nodeId": node_id, "envId": env_id}
         )
 
+    async def inspect_system_env(self, node_id: str, provider: str = "") -> dict[str, Any]:
+        """Report what the providers would discover in the operator's real HOME."""
+        return await self._rpc(
+            "InspectNodeSystemEnv", {"nodeId": node_id, "provider": provider}
+        )
+
+    async def sync_system_env(
+        self,
+        node_id: str,
+        skills: list[dict],
+        plugins: list[dict],
+        overwrite: bool = False,
+        remove: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Install platform resources into the operator's HOME (incremental)."""
+        return await self._rpc(
+            "SyncNodeSystemEnv",
+            {
+                "nodeId": node_id,
+                "skills": skills,
+                "plugins": plugins,
+                "overwrite": bool(overwrite),
+                "remove": list(remove or []),
+            },
+        )
+
+    async def archive_system_env_resource(
+        self, node_id: str, kind: str, name: str, upload_url: str, upload_token: str
+    ) -> dict[str, Any]:
+        """Tar one resource out of the operator's HOME and POST it to upload_url."""
+        return await self._rpc(
+            "ArchiveNodeSystemEnvResource",
+            {
+                "nodeId": node_id,
+                "kind": kind,
+                "name": name,
+                "uploadUrl": upload_url,
+                "uploadToken": upload_token,
+            },
+        )
+
     async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
 

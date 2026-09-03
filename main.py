@@ -2601,11 +2601,18 @@ def _request_stream_enabled(body: dict | None) -> bool:
 def _detect_header_client_type(headers: dict | None) -> str | None:
     normalized = {str(key).lower(): str(value) for key, value in (headers or {}).items()}
     user_agent = normalized.get("user-agent", "").lower()
+    # Codex 客户端身份由 originator + UA 判定（两者都是 codex 专有，不与其它客户端冲突）：
+    # - 终端版（codex-tui）：originator: codex-tui、UA codex-tui/<ver> ... (codex-tui; <ver>)；
+    #   旧版 UA 形如 codex_cli_rs/...，也归 tui。
+    # - 桌面版：originator / UA 含 Codex Desktop。
+    originator = normalized.get("originator", "").lower()
+    if originator == "codex-tui" or "codex-tui/" in user_agent or "codex_cli" in user_agent:
+        return "codex-tui"
+    if "codex desktop" in originator or "codex desktop" in user_agent:
+        return "codex-cli"
 
     if "claude-cli/" in user_agent or user_agent == "claude-code":
         return "claude-code"
-    if "codex desktop" in user_agent or "codex_cli" in user_agent:
-        return "codex-cli"
     if "opencode/" in user_agent or user_agent.startswith("opencode "):
         return "opencode"
     if "cursor" in user_agent:
@@ -2620,6 +2627,10 @@ def _detect_header_client_type(headers: dict | None) -> str | None:
     # x-ide-name=WorkBuddy / x-codebuddy-request=1 兜底（CLI 版 CodeBuddy 也会带后者）。
     if "workbuddy/" in user_agent or normalized.get("x-ide-name", "").lower() == "workbuddy" or normalized.get("x-codebuddy-request") == "1":
         return "workbuddy"
+    # 兜底放在所有具名 UA 之后：中间代理剥掉 UA/originator 时，x-codex-turn-metadata /
+    # x-codex-window-id 仍是 codex 专属头，出现即按终端版处理（codex 流量的大头）。
+    if normalized.get("x-codex-turn-metadata") or normalized.get("x-codex-window-id"):
+        return "codex-tui"
     return None
 
 
@@ -2648,19 +2659,35 @@ def _content_text(content) -> str:
 def _detect_message_client_type(body: dict | None) -> str | None:
     if not isinstance(body, dict):
         return None
+
+    # Responses 协议的 Codex 请求没有 messages，身份声明放在 instructions；
+    # 代理剥掉 headers 时仍可通过这个强特征识别。
+    instructions = body.get("instructions")
+    instruction_text = _content_text(instructions).strip().lower()
+    if instruction_text.startswith("you are codex") or "coding agent based on gpt-5" in instruction_text:
+        return "codex-tui"
+
     messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return None
-    first_message = messages[0]
-    if not isinstance(first_message, dict) or first_message.get("role") != "system":
-        return None
-    text = _content_text(first_message.get("content")).strip().lower()
-    if text.startswith("you are claude code") or "anthropic's official cli for claude" in text:
-        return "claude-code"
-    if text.startswith("you are codex") or "coding agent based on gpt-5" in text:
-        return "codex-cli"
-    if text.startswith("you are a title generator") and "you output only a thread title" in text:
-        return "opencode"
+    if isinstance(messages, list) and messages:
+        first_message = messages[0]
+        if isinstance(first_message, dict) and first_message.get("role") in ("system", "developer"):
+            text = _content_text(first_message.get("content")).strip().lower()
+            if text.startswith("you are claude code") or "anthropic's official cli for claude" in text:
+                return "claude-code"
+            if text.startswith("you are codex") or "coding agent based on gpt-5" in text:
+                return "codex-tui"
+            if text.startswith("you are a title generator") and "you output only a thread title" in text:
+                return "opencode"
+
+    # 某些客户端会把系统消息全部放入 Responses input（developer message）。
+    input_items = body.get("input")
+    if isinstance(input_items, list):
+        for item in input_items[:4]:
+            if not isinstance(item, dict) or item.get("role") not in ("system", "developer"):
+                continue
+            text = _content_text(item.get("content")).strip().lower()
+            if "you are codex" in text or "coding agent based on gpt-5" in text:
+                return "codex-tui"
     return None
 
 
@@ -2692,6 +2719,7 @@ def _detect_client_type(headers_or_body: dict | None, request_headers: dict | No
 CLIENT_PRESET_LABELS = {
     "claude-code": "Claude Code",
     "codex-cli": "Codex CLI",
+    "codex-tui": "Codex TUI",
     "codex-openai": "Codex OpenAI",
     "opencode": "OpenCode",
     "cursor": "Cursor",

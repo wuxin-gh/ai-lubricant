@@ -64,7 +64,7 @@
 <p>Claude Code、Codex、Cursor、Cline 等编码工具对上游有各自的请求约定。渠道可指定<strong>客户端模板</strong>，平台按目标客户端补齐协议、headers 和默认字段：</p>
 <div class="table-wrap"><table><thead><tr><th>预设</th><th>目标协议</th><th>补齐的默认字段（节选）</th></tr></thead><tbody>
 <tr><td><code>claude-code</code></td><td>Anthropic Messages</td><td>缓存标记、thinking 语义</td></tr>
-<tr><td><code>codex-cli</code></td><td>OpenAI Responses</td><td>instructions、<code>text.verbosity</code>、<code>store=false</code>、<code>reasoning.effort</code>、<code>prompt_cache_key</code></td></tr>
+<tr><td><code>codex-cli</code> / <code>codex-tui</code></td><td>OpenAI Responses</td><td>instructions、<code>text.verbosity</code>、<code>store=false</code>、<code>reasoning.effort</code>、<code>prompt_cache_key</code>、每请求会话身份（<code>client_metadata</code> 与 header 同源）</td></tr>
 <tr><td><code>gemini-cli</code></td><td>Gemini</td><td>path 模板占位符</td></tr>
 <tr><td><code>cursor</code> / <code>cline</code> / <code>roo-code</code> / <code>opencode</code> / <code>workbuddy</code></td><td>OpenAI Chat</td><td>按对应客户端形态构造</td></tr>
 </tbody></table></div>

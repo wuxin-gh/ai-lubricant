@@ -27,9 +27,14 @@ def test_custom_provider_headers_maps_claude_code_session_id():
 
 
 def test_custom_provider_headers_maps_codex_cli_session_id():
+    """入站会话 id 会带动 codex 的整组身份（thread/window/turn-metadata 同源）。"""
     provider = _provider("codex-cli")
-    headers = provider._headers({"client_session_id": "s456"})
+    headers = provider._headers({"client_session_id": "s456", "request_id": "req-codex-session"})
     assert headers["session-id"] == "s456"
+    assert headers["thread-id"] == "s456"
+    assert headers["x-codex-window-id"] == "s456:0"
+    assert headers["x-client-request-id"] == "s456"
+    assert '"session_id":"s456"' in headers["x-codex-turn-metadata"]
 
 
 def test_custom_provider_headers_maps_opencode_session_affinity():

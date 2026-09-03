@@ -7,12 +7,15 @@ of skill/MCP/plugin references so a user does not re-pick them per task.
 Three tiers exist, but only ONE of them needs a database row:
 
 * ``system``   — the editor runs against the node operator's real HOME, using
-  whatever the operator already installed there. Nothing to store.
+  whatever the operator already installed there. No environment row: there is
+  nothing to *configure*. What the node observes there IS recorded, per node, in
+  :class:`NodeSystemEnvEntry` — otherwise a system-env task's real capability set
+  would stay invisible to both the server and the user.
 * ``isolated`` — a throwaway per-session HOME. This is the *initial* environment
   (a clean slate every run), so there is nothing to manage or sync.
 * ``shared``   — a named, persistent HOME reused across tasks. This is the only
-  tier with a row here: it has an id, a user-facing name, and a resource set the
-  user maintains over time.
+  tier with a configured resource set here: it has an id, a user-facing name, and
+  a resource list the user maintains over time.
 
 Two truth sources, on purpose
 -----------------------------
@@ -133,3 +136,50 @@ class TaskEnvironmentInstalled(Model):
         table = "mc_task_environment_installed"
         unique_together = (("env_id", "kind", "name"),)
         indexes = (("env_id",),)
+
+
+class NodeSystemEnvEntry(Model):
+    """One resource a node reported present in its operator's real HOME.
+
+    The system tier (``env_mode="system"``) has no environment row — it *is* the
+    operator's HOME — so this table is keyed by ``node_id`` rather than
+    ``env_id``: one node, one operator HOME. It exists because the providers
+    already discover whatever the operator installed there (claude reads
+    ``~/.claude/skills``, others read ``~/.agents/{skills,plugins}``, gemini
+    ``~/.gemini/extensions``, MCP ``~/.mcp.json``), yet none of it was visible to
+    the server — a system-env task silently got capabilities nobody could see.
+
+    Replaced wholesale by each inventory report, like
+    :class:`TaskEnvironmentInstalled`: a row means "the node saw this at
+    ``reported_at``".
+
+    ``platform_managed`` separates what we installed from what the operator did.
+    It is the authorization boundary for removal: the node refuses to delete
+    anything absent from its own manifest, so an operator's hand-installed
+    resource can be shown but never removed through the API.
+
+    Unlike the shared-tier table this DOES carry MCP rows — display only, because
+    writing the operator's MCP config would leak per-task credentials into a
+    directory other things read.
+    """
+
+    id = fields.UUIDField(pk=True)
+    node_id = fields.CharField(max_length=128)
+    kind = fields.CharField(max_length=16)  # skill | plugin | mcp
+    name = fields.CharField(max_length=255)
+    version = fields.CharField(max_length=64, default="")
+    # Provider whose discovery path this was found under; empty for the
+    # provider-neutral .agents tree and for MCP.
+    provider = fields.CharField(max_length=32, default="")
+    # HOME-relative path, so the console can explain where an entry came from.
+    path = fields.CharField(max_length=512, default="")
+    platform_managed = fields.BooleanField(default=False)
+    # Set once a local resource has been archived into the platform library, so
+    # the UI can show 已入库 and other nodes/environments can reuse it.
+    archived_reference_id = fields.UUIDField(null=True)
+    reported_at = fields.DatetimeField()
+
+    class Meta:
+        table = "mc_node_system_env_entries"
+        unique_together = (("node_id", "kind", "name"),)
+        indexes = (("node_id",),)

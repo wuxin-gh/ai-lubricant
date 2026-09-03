@@ -1340,6 +1340,37 @@ class NodesService:
         client = get_local_node_client()
         return await client.inspect_environment(node_id, env_id)
 
+    # ── 系统内置环境（节点操作者的真实 HOME）────────────────────────────────
+    # 与上面共用环境的三个方法平行，但不带 env_id：一个节点只有一个操作者 HOME，
+    # node_id 本身就是地址。语义差别见 node_server/service.py 里的注释——共用环境
+    # 是精确集合同步，系统环境只能增量、且只能删平台自己装的。
+
+    async def inspect_system_env(self, node_id: str, provider: str = "") -> dict:
+        """回报操作者 HOME 里各 provider 实际会发现的 skill/plugin/MCP（只读）。"""
+        client = get_local_node_client()
+        return await client.inspect_system_env(node_id, provider)
+
+    async def sync_system_env(
+        self,
+        node_id: str,
+        skills: list[dict],
+        plugins: list[dict],
+        overwrite: bool = False,
+        remove: list[str] | None = None,
+    ) -> dict:
+        """把平台资源增量装进操作者 HOME / 删平台装过的（绝不 prune 操作者自有）。"""
+        client = get_local_node_client()
+        return await client.sync_system_env(node_id, skills, plugins, overwrite, remove)
+
+    async def archive_system_env_resource(
+        self, node_id: str, kind: str, name: str, upload_url: str, upload_token: str
+    ) -> dict:
+        """让节点把操作者 HOME 里的某个资源打包上传，用于归档进平台资源库。"""
+        client = get_local_node_client()
+        return await client.archive_system_env_resource(
+            node_id, kind, name, upload_url, upload_token
+        )
+
     async def upgrade_node(self, node_id: str, *, proxy_config_id: str = "") -> dict:
         """统一升级节点：先 Runtime，再节点程序，两个步骤共用一个代理。
 

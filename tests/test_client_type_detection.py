@@ -19,12 +19,33 @@ CODEX_HEADERS = {
 }
 
 
+# codex-tui 0.146.0 真实抓包头（终端版 Codex，与 Desktop 不同的 originator/UA/beta 头）。
+CODEX_TUI_HEADERS = {
+    "originator": "codex-tui",
+    "user-agent": "codex-tui/0.146.0 (Windows 10.0.26200; x86_64) unknown (codex-tui; 0.146.0)",
+    "x-codex-window-id": "01a0627a-3ef1-72f2-8900-38c31be2f087:0",
+    "x-client-request-id": "01a0627a-3ef1-72f2-8900-38c31be2f087",
+    "session-id": "01a0627a-3ef1-72f2-8900-38c31be2f087",
+    "thread-id": "01a0627a-3ef1-72f2-8900-38c31be2f087",
+    "x-codex-turn-metadata": '{"installation_id":"4de163e5-08f4-442c-9698-fc57a64ffbd7","session_id":"01a0627a-3ef1-72f2-8900-38c31be2f087"}',
+}
+
+
 def test_detects_claude_code_from_user_agent():
     assert main._detect_client_type({}, CLAUDE_CODE_HEADERS, "/v1/messages") == "claude-code"
 
 
 def test_detects_codex_from_user_agent():
     assert main._detect_client_type({}, CODEX_HEADERS, "/v1/messages") == "codex-cli"
+
+
+def test_detects_codex_tui_from_captured_headers():
+    assert main._detect_client_type({}, CODEX_TUI_HEADERS, "/v1/responses") == "codex-tui"
+
+
+def test_detects_codex_tui_from_codex_headers_when_user_agent_is_stripped():
+    headers = {"x-codex-window-id": "thread:0", "x-codex-turn-metadata": "{}"}
+    assert main._detect_client_type({}, headers, "/v1/responses") == "codex-tui"
 
 
 def test_detects_opencode_from_user_agent():
@@ -39,7 +60,12 @@ def test_detects_claude_code_from_first_system_message_when_user_agent_unknown()
 
 def test_detects_codex_from_first_system_message_when_user_agent_unknown():
     body = {"messages": [{"role": "system", "content": "You are Codex, a coding agent based on GPT-5. You and the user share one workspace."}]}
-    assert main._detect_client_type(body, {"user-agent": "unknown-client/1.0"}, "/v1/messages") == "codex-cli"
+    assert main._detect_client_type(body, {"user-agent": "unknown-client/1.0"}, "/v1/messages") == "codex-tui"
+
+
+def test_detects_codex_from_responses_instructions_when_headers_unknown():
+    body = {"instructions": "You are Codex, a coding agent based on GPT-5. You and the user share one workspace."}
+    assert main._detect_client_type(body, {"user-agent": "unknown-client/1.0"}, "/v1/responses") == "codex-tui"
 
 
 def test_detects_opencode_from_first_system_message_when_user_agent_unknown():
