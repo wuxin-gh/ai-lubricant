@@ -4306,6 +4306,11 @@ class PostgresClient:
                 "SELECT date_trunc('hour', min(created_at)) FROM request_logs"
             )
 
+    # 小时聚合与日志清理互斥用的会话级 advisory lock 键，aggregate_hourly_logs 与
+    # cleanup_request_logs 共用。取 'HOUR' 的 ASCII 并高位置 1，落在 int4 之外，
+    # 避免与库内其他 hashtext(...) 事务锁（迁移/编辑器/渠道线程）撞键。
+    HOURLY_STATS_LOCK_KEY = 0x1484F5552
+
     @classmethod
     async def aggregate_hourly_logs(cls, from_hour: str, to_hour: str):
         """聚合指定小时区间内的顶层请求到小时统计表。
@@ -4317,10 +4322,17 @@ class PostgresClient:
         model 保留客户端请求名/自定义别名，actual_model 记录请求真正路由到的
         模型广场模型 ID（route_info.public_model_id）。主统计走 actual_model，
         自定义别名榜走 model。历史行 actual_model 为空时回退到 model。
+
+        与清理（cleanup_request_logs）持同一把会话级 advisory lock 互斥：本方法
+        先删后插且各语句独立自动提交，若清理插进两者之间删走本区间的原始行，
+        该批会按残缺素材算出偏小统计并覆盖正确值。锁持满整个批次，释锁走
+        finally（异常路径也在连接归还前解锁，避免带锁连接回池污染后续会话）。
         """
         if not cls.pool:
             return
-        async with cls.pool.acquire() as conn:
+        conn = await cls.pool.acquire()
+        try:
+            await conn.execute("SELECT pg_advisory_lock($1)", cls.HOURLY_STATS_LOCK_KEY)
             await conn.execute(
                 "DELETE FROM hourly_log_stats WHERE hour >= $1::timestamptz AND hour < $2::timestamptz",
                 from_hour,
@@ -4411,6 +4423,9 @@ class PostgresClient:
                 from_hour,
                 to_hour,
             )
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock($1)", cls.HOURLY_STATS_LOCK_KEY)
+            await cls.pool.release(conn)
 
     @classmethod
     async def _normalize_legacy_usage_tokens(cls):
@@ -8319,6 +8334,11 @@ class PostgresClient:
         仪表盘历史的唯一长期存储。删除必须以水位（聚合表 max(hour)+1h）为硬下界——
         水位之后的原始行即使超出天数/条数也保留，等聚合追上后在下一轮清理再删；
         聚合表为空（聚合尚未跑过/被清空）则整体跳过，否则删光素材后聚合表永远空转。
+
+        与聚合（aggregate_hourly_logs）持同一把会话级 advisory lock 互斥：聚合批
+        先删后插且各语句独立自动提交，若清理插进两者之间删走该批范围的原始行，
+        聚合会按残缺素材算出偏小统计并覆盖正确值。持锁先于任何删除语句，释锁走
+        finally（异常路径也在连接归还前解锁）。水位读取在锁外：只读且保守安全。
         """
         from config import Config as _Config
         if not cls.pool:
@@ -8334,7 +8354,9 @@ class PostgresClient:
         if watermark is None:
             logger.info("跳过日志清理：hourly_dashboard_stats 为空，尚无可聚合数据，删除会导致统计永久缺口")
             return 0
-        async with cls.pool.acquire() as conn:
+        conn = await cls.pool.acquire()
+        try:
+            await conn.execute("SELECT pg_advisory_lock($1)", cls.HOURLY_STATS_LOCK_KEY)
             # 1) 按天数删：分批删除 created_at 超过 keep_days 的主表整行（水位为硬下界）
             if keep_days and keep_days > 0:
                 while True:
@@ -8385,6 +8407,9 @@ class PostgresClient:
                     deleted += batch
                     if batch == 0:
                         break
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock($1)", cls.HOURLY_STATS_LOCK_KEY)
+            await cls.pool.release(conn)
         if deleted:
             logger.info(f"清理请求日志：删除 {deleted} 行（保留 {keep_days} 天 / 最多 {max_entries} 条）")
         await cls._clean_old_hourly_stats(keep_days)
