@@ -2661,8 +2661,15 @@ async def list_available_mcp(caller: str | None = Depends(get_agent_caller)) -> 
 
     每项字段：{id, name, display_name, source, kind, tool_count, enabled, description}。
     管理员模式（caller=None）不区分个人 upstream，admin 段返回全部管理端服务。
+
+    场景保留服务（marketplace-status / issue-workflow / review-result）不在选择器里
+    露出：它们只由对应场景的对话临时获权（见 ``agent_main._collect_service_tokens``
+    的 scene.services 门禁），普通 Agent 不应能勾选。
     """
     import mcp_plugin_store
+
+    # 场景保留：只在对应场景的对话里临时签发身份，不进 MCP 选择器。
+    reserved_scene_services = {"marketplace-status", "issue-workflow", "review-result"}
 
     async def _summarize(svc: dict, source: str) -> dict:
         tools_cache = svc.get("tools_cache") or []
@@ -2691,6 +2698,9 @@ async def list_available_mcp(caller: str | None = Depends(get_agent_caller)) -> 
     # monkeycode user_id（UUID）不是同一个用户模型。此处 admin 段不做按用户授权过滤，
     # 返回所有 user_id IS NULL 且 enabled 的管理端服务；per-user 授权在此处无意义。
     for svc in all_services:
+        name = str(svc.get("name") or "")
+        if name in reserved_scene_services:
+            continue
         is_builtin = bool(svc.get("builtin")) or (svc.get("kind") or "stdio") == "builtin"
         owner = svc.get("user_id")
         if is_builtin:

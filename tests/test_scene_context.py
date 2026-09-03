@@ -84,7 +84,10 @@ def test_marketplace_scene_inlines_its_service():
     assert spec.services == ("marketplace-status",)
     prompt = sc.render_prompt(spec)
     assert "市场管理" in prompt
-    assert "capability_call" in prompt
+    # 规则里点名外部榜单草稿工具（场景保留能力的核心增量）与保留性质说明
+    assert "marketplace-status" in prompt
+    assert "marketplace_leaderboard_list" in prompt
+    assert "MCP 选择器" in prompt
 
 
 def test_unknown_context_is_not_a_scene():

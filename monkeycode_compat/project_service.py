@@ -10,6 +10,8 @@ This layer is storage only — it never touches the model request pipeline.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -342,6 +344,80 @@ def _derive_full_name(repo_url: str | None, platform: str | None = None) -> str:
     return path
 
 
+def parse_gitmodules(text: str) -> list[dict]:
+    """Parse a ``.gitmodules`` file into ``[{name, path, url, branch}]``.
+
+    Hand-rolled rather than ``configparser``: ``.gitmodules`` indents its
+    key/value lines with a Tab, which configparser treats as a continuation of
+    the previous value instead of a new key. Sections missing ``path`` or
+    ``url`` are dropped — they cannot identify a submodule.
+    """
+    sections: list[dict] = []
+    current: dict | None = None
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if current is not None:
+                sections.append(current)
+            header = line[1:-1].strip()
+            if not header.lower().startswith("submodule"):
+                current = None
+                continue
+            # ``submodule "name"`` — the quoted part is the section name.
+            name = ""
+            if '"' in header:
+                name = header.split('"', 2)[1] if header.count('"') >= 2 else ""
+            current = {"name": name, "path": "", "url": "", "branch": ""}
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().lower()
+        if key in ("path", "url", "branch"):
+            current[key] = value.strip()
+    if current is not None:
+        sections.append(current)
+    return [s for s in sections if s.get("path") and s.get("url")]
+
+
+def _resolve_submodule_url(parent_repo_url: str | None, sub_url: str) -> str:
+    """Resolve a possibly-relative ``.gitmodules`` url against the parent repo.
+
+    Git resolves ``./x.git`` / ``../x.git`` against the superproject's remote,
+    so ``https://host/owner/parent.git`` + ``../other.git`` becomes
+    ``https://host/owner/other.git``. An absolute url is returned verbatim.
+    """
+    sub_url = (sub_url or "").strip()
+    if not sub_url.startswith(("./", "../")):
+        return sub_url
+    if not parent_repo_url:
+        return sub_url
+    parsed = urlparse(parent_repo_url.strip())
+    if not parsed.netloc:
+        return sub_url
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    for segment in sub_url.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    return f"{parsed.scheme}://{parsed.netloc}/{'/'.join(segments)}"
+
+
+def _repo_identity(url: str | None) -> tuple[str, str]:
+    """``(host, owner/repo)`` lowercased — the key used to match a repo url to
+    an existing platform project regardless of ``.git`` suffix or casing."""
+    if not url:
+        return ("", "")
+    parsed = urlparse(url.strip())
+    return (parsed.netloc.lower(), _derive_full_name(url).lower())
+
+
 @dataclass
 class PageResult:
     total: int
@@ -575,34 +651,99 @@ class ProjectService:
             return {"content": "", "is_binary": False, "sha": ""}
         return blob.to_dict()
 
+    async def list_submodules(
+        self,
+        user_id: str,
+        project_id: str,
+        *,
+        role: str | None = None,
+        ref: str = "",
+    ) -> list[dict] | None:
+        """List the git submodules this project's repository declares.
+
+        Derived read-only from the repository's ``.gitmodules`` — nothing is
+        stored. Each relative url is resolved against the project's own
+        ``repo_url`` (git's rule), then matched against the projects this
+        caller can see so the UI can link to one instead of the remote.
+
+        Returns ``None`` only when the project is absent/inaccessible (→ 404).
+        A repository without submodules yields ``[]``, not an error.
+        """
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None:
+            return None
+        blob = await self.get_blob(user_id, project_id, role=role, path=".gitmodules", ref=ref)
+        content = str((blob or {}).get("content") or "")
+        if not content:
+            return []
+        try:
+            text = base64.b64decode(content, validate=True).decode("utf-8", errors="replace")
+        except (binascii.Error, ValueError):
+            return []
+        sections = parse_gitmodules(text)
+        if not sections:
+            return []
+
+        ids = await self._accessible_project_ids(user_id, role)
+        query = Project.all() if ids is None else Project.filter(id__in=list(ids))
+        by_identity: dict[tuple[str, str], Project] = {}
+        for candidate in await query:
+            if str(candidate.id) == str(project.id) or not candidate.repo_url:
+                continue
+            by_identity.setdefault(_repo_identity(candidate.repo_url), candidate)
+
+        result: list[dict] = []
+        for section in sections:
+            url = _resolve_submodule_url(project.repo_url, section["url"])
+            item = {
+                "path": section["path"],
+                "name": section.get("name") or section["path"],
+                "url": url,
+                "branch": section.get("branch") or "",
+            }
+            matched = by_identity.get(_repo_identity(url))
+            if matched is not None:
+                item["project_id"] = str(matched.id)
+                item["project_name"] = matched.name
+            result.append(item)
+        return result
+
     # ---- Projects ---------------------------------------------------------
+    async def _accessible_project_ids(self, user_id: str, role: str | None) -> set | None:
+        """Ids of every project this caller may see, or ``None`` for "all".
+
+        Owned + collaborator + team-shared. ``None`` means the caller is
+        privileged and no id filter applies.
+        """
+        if self._is_privileged(role):
+            return None
+        collab_rows = await ProjectCollaborator.filter(
+            user_id=uuid.UUID(user_id)
+        ).values_list("project_id", flat=True)
+        owned = await Project.filter(user_id=uuid.UUID(user_id)).values_list("id", flat=True)
+        ids = set(collab_rows) | set(owned)
+        team_id = None
+        try:
+            from .deps import resolve_team_id
+            team_id = await resolve_team_id(user_id)
+        except Exception:
+            team_id = None
+        if team_id:
+            team_shared_rows = await Project.filter(
+                is_team_shared=True, team_id=uuid.UUID(team_id)
+            ).values_list("id", flat=True)
+            ids |= set(team_shared_rows)
+        return ids
+
     async def list_projects(
         self, user_id: str, *, role: str | None = None, page: int = 1, page_size: int = 24
     ) -> PageResult:
         page = max(1, page)
         page_size = max(1, min(page_size, 200))
-        if self._is_privileged(role):
+        ids = await self._accessible_project_ids(user_id, role)
+        if ids is None:
             query = Project.all()
         else:
-            # Owned + collaborator + team-shared（同 team 成员可见）
-            collab_rows = await ProjectCollaborator.filter(
-                user_id=uuid.UUID(user_id)
-            ).values_list("project_id", flat=True)
-            owned = await Project.filter(user_id=uuid.UUID(user_id)).values_list("id", flat=True)
-            ids = set(collab_rows) | set(owned)
-            team_id = None
-            try:
-                from .deps import resolve_team_id
-                team_id = await resolve_team_id(user_id)
-            except Exception:
-                team_id = None
-            team_shared_ids: list = []
-            if team_id:
-                team_shared_rows = await Project.filter(
-                    is_team_shared=True, team_id=uuid.UUID(team_id)
-                ).values_list("id", flat=True)
-                team_shared_ids = list(team_shared_rows)
-            ids = ids | set(team_shared_ids)
             if not ids:
                 return PageResult(total=0, page=page, page_size=page_size, rows=[])
             query = Project.filter(id__in=list(ids))

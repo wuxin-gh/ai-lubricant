@@ -65,8 +65,9 @@ BUILTIN_SERVICE_SPECS: tuple[BuiltinServiceSpec, ...] = (
         persisted=True,
         display_name="市场资源管理",
         description=(
-            "Manage MCP, plugin, and Skill marketplace manifests: list, get, "
-            "validate, upsert, import, hide, delete. Must be explicitly enabled per Agent."
+            "市场管理场景保留能力：维护普通市场 manifest 与外部榜单草稿（查询、修改、"
+            "排序、发布/撤回、手动添加 GitHub）。仅市场管理页面的管理员 Agent 临时获权，"
+            "普通 Agent MCP 选择器不暴露。"
         ),
         category="code",
     ),

@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urlparse
 
 from loguru import logger
 from tortoise.exceptions import IntegrityError
@@ -99,7 +99,13 @@ def _git_proxy_token(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str
     return f"{task_id}.{scope}.{mode}.{digest.hexdigest()[:32]}"
 
 
-def _git_proxy_url(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str = _GIT_PROXY_MODE_RO) -> str:
+def _git_proxy_url(
+    task_id: str,
+    scope: str = _GIT_PROXY_SCOPE_MAIN,
+    mode: str = _GIT_PROXY_MODE_RO,
+    *,
+    repo_path: str = "",
+) -> str:
     """Clone URL the node uses instead of the real repo URL.
 
     NOTE: the token is ALSO delivered to the node via ``NodeCreateSession.env``
@@ -107,13 +113,32 @@ def _git_proxy_url(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str =
     userinfo here is kept only as a fallback so plain ``git`` still authenticates
     when the env-driven askpass/extraHeader path is not wired (e.g. legacy nodes);
     the primary credential channel is the env var.
+
+    ``repo_path`` is the host-relative path of the *real* repo (e.g.
+    ``owner/repo.git``). Embedding it in the proxy URL makes the main clone land
+    at ``/git/r/<repo_path>/``; git then resolves a relative ``.gitmodules`` url
+    like ``../sibling.git`` against that path, producing
+    ``/git/r/<sibling>/...`` which the proxy recognises as a submodule fetch
+    (see :func:`project_service.parse_gitmodules` + the proxy's ``r/`` route).
     """
     origin = _git_proxy_origin()
     token = _git_proxy_token(task_id, scope, mode)
+    suffix = _GIT_PROXY_PATH
+    if repo_path:
+        suffix = f"{suffix}/r/{repo_path}"
     for scheme in ("https://", "http://"):
         if origin.startswith(scheme):
-            return f"{scheme}{token}@{origin[len(scheme):]}{_GIT_PROXY_PATH}/"
-    return f"http://{token}@{origin}{_GIT_PROXY_PATH}/"
+            return f"{scheme}{token}@{origin[len(scheme):]}{suffix}/"
+    return f"http://{token}@{origin}{suffix}/"
+
+
+def _host_relative_path(repo_url: str) -> str:
+    """Host-relative path (``owner/repo.git``) of an http(s) repo URL."""
+    if not repo_url:
+        return ""
+    parsed = urlparse(repo_url.strip())
+    path = (parsed.path or "").strip("/")
+    return path
 
 
 @dataclass
@@ -1221,6 +1246,12 @@ class TaskService:
         The main repo is minted ``rw`` (the agent is expected to push its work
         back); associated repos get their own per-scope tokens in
         :meth:`_build_association_env`.
+
+        The clone URL embeds the real repo's host-relative path after ``/git/r/``
+        so ``git clone --recurse-submodules`` resolves a relative ``.gitmodules``
+        url back into the proxy's ``r/`` namespace; the submodule allowlist
+        derived from ``.gitmodules`` is persisted to ``config_snapshot`` where
+        the proxy's ``_resolve`` reads it (nothing node-supplied is trusted).
         """
         repo = req.get("repo")
         if not isinstance(repo, dict):
@@ -1243,11 +1274,96 @@ class TaskService:
             return
         rewritten = dict(repo)
         rewritten["repo_url"] = _git_proxy_url(
-            str(task.id), _GIT_PROXY_SCOPE_MAIN, _GIT_PROXY_MODE_RW
+            str(task.id), _GIT_PROXY_SCOPE_MAIN, _GIT_PROXY_MODE_RW,
+            repo_path=_host_relative_path(repo_url),
         )
         for credential_field in ("username", "password", "token"):
             rewritten.pop(credential_field, None)
         req["repo"] = rewritten
+        await self._persist_submodule_allowlist(task, repo_url, (repo.get("branch") or "").strip())
+
+    async def _persist_submodule_allowlist(self, task: Task, repo_url: str, branch: str) -> None:
+        """Derive the ``.gitmodules`` submodule allowlist and store it for the proxy.
+
+        The proxy must decide — without trusting the node — whether a
+        ``/git/r/<path>`` request is a submodule fetch this task's repo actually
+        declared. The only source of truth is the repo's own ``.gitmodules``, so
+        the gateway reads it once at dispatch with the task's git identity and
+        persists the resolved same-host paths into ``config_snapshot`` (key
+        ``submodule_paths``), where the proxy's ``_resolve`` picks them up.
+
+        Best-effort: a fetch/parse failure leaves the key unset, and the proxy
+        then rejects every non-parent ``r/`` path (fail closed) while the main
+        clone keeps working (it matches the task's own repo path).
+        """
+        import base64 as _base64
+
+        from . import git_clients, git_service
+        from .models_project import Project
+        from .project_service import (
+            _derive_full_name,
+            _resolve_submodule_url,
+            parse_gitmodules,
+        )
+
+        identity_id = await self._effective_git_identity_id(task.id)
+        if identity_id is None:
+            return
+        identity = await git_service.load_identity_for_read(str(identity_id))
+        if identity is None or not identity.access_token:
+            return
+        platform = (identity.platform or "").lower()
+        if not git_clients.supports_platform(platform):
+            return
+        full_name = _derive_full_name(repo_url)
+        if not full_name:
+            return
+        opts = git_service._build_repo_options(identity)
+        try:
+            blob = await git_clients.fetch_blob(
+                platform, full_name, opts, path=".gitmodules", ref=branch
+            )
+        except git_clients.GitClientError as exc:
+            logger.info(
+                "[monkeycode-compat] task {} .gitmodules fetch failed (submodule proxy disabled): {}",
+                task.id, exc,
+            )
+            return
+        if blob is None or not blob.content:
+            return
+        try:
+            text = _base64.b64decode(blob.content, validate=True).decode("utf-8", errors="replace")
+        except (ValueError, UnicodeDecodeError):
+            return
+        sections = parse_gitmodules(text)
+        if not sections:
+            return
+
+        parent = urlparse(repo_url.strip())
+        parent_authority = f"{parent.scheme.lower()}://{parent.netloc.lower()}"
+        paths: list[str] = []
+        for section in sections:
+            sub_url = _resolve_submodule_url(repo_url, section["url"])
+            parsed = urlparse(sub_url)
+            if f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" != parent_authority:
+                # A different host cannot be served by the proxy (it would have to
+                # forward to an arbitrary upstream) — left to git's direct fetch.
+                continue
+            sub_path = (parsed.path or "").strip("/")
+            if sub_path:
+                paths.append(sub_path)
+        if not paths:
+            return
+
+        snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+        snapshot["submodule_paths"] = sorted(set(paths))
+        task.config_snapshot = snapshot
+        try:
+            await Task.filter(id=task.id).update(config_snapshot=snapshot)
+        except Exception:  # noqa: BLE001 - the main clone must not depend on this
+            logger.exception(
+                "[monkeycode-compat] task {} submodule allowlist persist failed", task.id
+            )
 
     async def _build_association_env(self, req: dict, task: Task) -> list[dict]:
         """Build ``NodeCreateSession.env`` entries for the task project's associations.

@@ -145,13 +145,9 @@ print(response.choices[0].message.content)
 欢迎加入交流群反馈问题与使用心得。
 进群领更多免费主流国产大模型资源福利吧
 
-<div align="center">
-
-<img src="docs-site/assets/screenshots/community/qq-group.png" alt="QQ 交流群二维码" width="260" />
-
-<img src="docs-site/assets/screenshots/community/wechat-group.png" alt="微信交流群二维码" width="260" />
-
-</div>
+| 🐧 QQ 交流群 | 💬 微信交流群 |
+| :---: | :---: |
+| <img src="docs-site/assets/screenshots/community/qq-group.png" alt="QQ 交流群二维码" width="250" /> | <img src="docs-site/assets/screenshots/community/wechat-group.png" alt="微信交流群二维码" width="320" /> |
 
 ## 鸣谢
 

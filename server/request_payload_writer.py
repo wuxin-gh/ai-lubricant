@@ -167,6 +167,10 @@ class RequestPayloadWriter:
             metadata = {k: v for k, v in event.payload.items() if k not in _PAYLOAD_FIELDS}
             payload = {k: event.payload.get(k) for k in _PAYLOAD_FIELDS if k in event.payload}
             payload = self._sanitize_payload(payload)
+            # 归一必须在 _cap_payload_size 之前：那里量的是 json.dumps 后的字节数，
+            # 只有先归一，量出来的体积才与 insert_events 实际入库的字节数一致。
+            metadata = self._coerce_json_safe(metadata)
+            payload = self._coerce_json_safe(payload)
             payload = self._cap_payload_size(payload)
             events.append(
                 ClickHousePayloadEvent(
@@ -189,6 +193,25 @@ class RequestPayloadWriter:
             else self._sanitize_value(key, value)
             for key, value in payload.items()
         }
+
+    @staticmethod
+    def _coerce_json_safe(value: Any) -> Any:
+        """把 payload 树里的非 JSON 原生类型降级成字符串。
+
+        payload 是尽力而为的观测数据，而 _flush_batch 的失败粒度是整批：单个不可
+        序列化的值（bytes / datetime / set / 自定义对象）会让 json.dumps 抛
+        TypeError，同批最多 flush_size 条无关请求的 payload 一起被丢弃。这里在
+        序列化前统一降级，把「一个坏值毒死一整批」变成「那个字段退化成字符串」。
+        """
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).decode("utf-8", errors="replace")
+        if isinstance(value, dict):
+            return {str(k): RequestPayloadWriter._coerce_json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [RequestPayloadWriter._coerce_json_safe(item) for item in value]
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return repr(value)
 
     def _cap_payload_size(self, payload: dict[str, Any]) -> dict[str, Any]:
         """把单行 payload 总体积限制在配置字节数内。

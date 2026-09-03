@@ -4071,25 +4071,95 @@ def _provider_account_schema(name: str, cfg: dict) -> dict:
     return _normalize_account_schema(name, cfg, schema)
 
 
+_AUTH_CALLBACK_AUTO_CLOSE_SECONDS = 60
+
+
 def _account_auth_callback_html(ok: bool, message: str, provider_name: str, username: str = "") -> str:
+    """授权回调落地页：结果详情 + 返回首页按钮，成功页倒计时结束才自动关窗。
+
+    这一页要能独立看懂——跨机手工补投、或把回调地址直接粘进浏览器时没有父页，只有它。
+    故不再 900ms 闪关（用户只看到窗口一闪而过），改为展示渠道/账号/结果后留
+    ``_AUTH_CALLBACK_AUTO_CLOSE_SECONDS`` 秒倒计时；失败页不自动关，否则错误一闪即失。
+
+    ``message`` 可能带上游原文（渠道 spec 的 error 串），一律经 JSON + textContent 注入，
+    并把 ``<`` 转义成 ``\\u003c``，防 ``</script>`` 提前闭合脚本块。
+    """
     payload = {"ok": ok, "provider": provider_name, "username": username, "message": message}
-    payload_json = json.dumps(payload, ensure_ascii=False)
+    payload_json = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
     title = "授权成功" if ok else "授权失败"
     color = "#16a34a" if ok else "#dc2626"
+    countdown = _AUTH_CALLBACK_AUTO_CLOSE_SECONDS if ok else 0
     return f"""<!doctype html>
-<html lang=\"zh-CN\">
-<head><meta charset=\"utf-8\"><title>{title}</title></head>
-<body style=\"font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 32px; line-height: 1.6;\">
-  <h2 style=\"color: {color}; margin: 0 0 12px;\">{title}</h2>
-  <p id=\"message\" style=\"color: #475569;\"></p>
-  <p style=\"color: #94a3b8; font-size: 13px;\">此窗口将自动关闭，请回到管理后台查看账号状态。</p>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root {{ color-scheme: light dark; }}
+body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; background: #f8fafc; color: #0f172a; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }}
+.card {{ width: 100%; max-width: 420px; padding: 28px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; box-shadow: 0 1px 3px rgba(15, 23, 42, .08); }}
+h1 {{ margin: 0 0 18px; font-size: 20px; color: {color}; }}
+dl {{ margin: 0 0 16px; display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 13px; }}
+dt {{ color: #64748b; }} dd {{ margin: 0; word-break: break-all; }}
+.msg {{ margin: 0 0 22px; font-size: 14px; line-height: 1.6; color: #475569; }}
+.row {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+button {{ font: inherit; font-size: 14px; padding: 8px 18px; border: 0; border-radius: 8px; background: #0f172a; color: #fff; cursor: pointer; }}
+.hint {{ font-size: 12px; color: #94a3b8; }}
+@media (prefers-color-scheme: dark) {{
+  body {{ background: #0b1120; color: #e2e8f0; }}
+  .card {{ background: #111a2e; border-color: #1e293b; }}
+  .msg {{ color: #94a3b8; }} button {{ background: #e2e8f0; color: #0f172a; }}
+}}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{title}</h1>
+    <dl id="meta">
+      <dt>渠道</dt><dd id="provider"></dd>
+    </dl>
+    <p class="msg" id="message"></p>
+    <div class="row">
+      <button id="back" type="button">返回首页</button>
+      <span class="hint" id="hint"></span>
+    </div>
+  </div>
   <script>
     const payload = {payload_json};
+    const countdown = {countdown};
+    document.getElementById('provider').textContent = payload.provider || '-';
     document.getElementById('message').textContent = payload.message || '';
+    if (payload.username) {{
+      const dt = document.createElement('dt');
+      dt.textContent = '账号';
+      const dd = document.createElement('dd');
+      dd.textContent = payload.username;
+      document.getElementById('meta').append(dt, dd);
+    }}
+    // 通知发起授权的管理端页面（同源校验在接收侧做）。window.open 出来的窗口才有 opener。
+    // 注意 localhost 与 127.0.0.1 不同源，本机回调常落在后者，父页那侧的 origin 校验会
+    // 丢弃本消息——那种情况下父页靠自己轮询 auth/status 拿终态，不依赖这条。
     if (window.opener) {{
       window.opener.postMessage({{ type: 'ai-lubricant-account-auth', ...payload }}, '*');
     }}
-    if (payload.ok) {{ setTimeout(() => window.close(), 900); }}
+    // 按钮 = 回首页；倒计时到点 = 关窗。window.close() 只对脚本开出来的窗口有效，
+    // 直接粘地址打开的关不掉，200ms 后没关成就退回首页兜底。
+    const goHome = () => {{ location.replace('/'); }};
+    const closeOrHome = () => {{ window.close(); setTimeout(goHome, 200); }};
+    document.getElementById('back').addEventListener('click', goHome);
+    const hint = document.getElementById('hint');
+    if (countdown > 0) {{
+      let left = countdown;
+      hint.textContent = left + ' 秒后自动关闭';
+      const timer = setInterval(() => {{
+        left -= 1;
+        if (left <= 0) {{ clearInterval(timer); closeOrHome(); return; }}
+        hint.textContent = left + ' 秒后自动关闭';
+      }}, 1000);
+    }} else {{
+      hint.textContent = '请手动关闭本页，或返回首页重试';
+    }}
   </script>
 </body>
 </html>"""

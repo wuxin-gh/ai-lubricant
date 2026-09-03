@@ -173,11 +173,17 @@ def normalize(
             identity={"scope": "marketplace_admin"},
             services=(_MARKETPLACE_SERVICE,),
             rules=(
-                "你处在市场管理场景：通过 capability_call 调用 marketplace-status 维护 "
-                "MCP / 插件 / Skill 三个市场的条目状态。\n"
-                "市场清单与条目明细是会变的——隐藏、删除、导入都会改写它：每次查询与"
+                "你处在市场管理场景：通过 marketplace-status 的工具维护市场资源——普通市场 "
+                "manifest（marketplace_list_items / marketplace_get_item / marketplace_upsert_item 等）"
+                "和外部榜单草稿（marketplace_leaderboard_list / marketplace_leaderboard_get / "
+                "marketplace_leaderboard_update / marketplace_leaderboard_publish / "
+                "marketplace_leaderboard_unpublish / marketplace_leaderboard_set_sort / "
+                "marketplace_leaderboard_sync_field / marketplace_leaderboard_add_github）。\n"
+                "这些 MCP 服务是市场管理页面的保留能力：只有本场景的对话临时获权，普通 Agent "
+                "的 MCP 选择器里看不到，也不要在其它场景里调用。\n"
+                "市场清单与条目明细是会变的——隐藏、删除、导入、发布都会改写它：每次查询与"
                 "操作前用工具现取，不要沿用历史消息里出现过的旧清单。\n"
-                "写操作（新增/更新/隐藏/删除/导入）完成后，用对应的查询方法回读一次"
+                "写操作（新增/更新/隐藏/删除/导入/发布/撤回）完成后，用对应的查询方法回读一次"
                 "再向用户汇报；没有工具结果时不要推测市场的当前状态。"
             ),
         )

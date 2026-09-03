@@ -161,3 +161,74 @@ def test_payload_writer_keeps_small_payload():
         assert writer._cap_payload_size(payload) == payload
     finally:
         clickhouse_config.get_settings = original
+
+
+def test_payload_writer_coerces_bytes_instead_of_dropping_batch():
+    """payload 里混入 bytes 时整批仍能写出，坏值只退化成字符串。
+
+    回归：签名类渠道（codearts/qoderwork）出站 body 是 bytes，曾让 _cap_payload_size
+    的 json.dumps 抛 TypeError，同批最多 flush_size 条无关请求的 payload 一起被丢。
+    """
+    import asyncio
+    import clickhouse_config
+    from request_payload_writer import PayloadEvent, RequestPayloadWriter
+
+    writer = RequestPayloadWriter()
+    inserted = []
+
+    class _Client:
+        async def insert_events(self, events):
+            inserted.extend(events)
+
+    class _Settings:
+        max_payload_bytes = 4194304
+
+    writer._client = _Client()
+    original = clickhouse_config.get_settings
+    clickhouse_config.get_settings = lambda: _Settings()
+    try:
+        asyncio.run(writer._flush_batch([
+            PayloadEvent(
+                kind="finalized", request_id="req-bytes", attempt_key="attempt-bytes", attempt_no=1,
+                payload={"router_request_body": {"data": b'{"model":"GLM-5.2"}'}},
+            ),
+            PayloadEvent(
+                kind="finalized", request_id="req-clean", attempt_key="attempt-clean", attempt_no=1,
+                payload={"request_body": {"model": "gpt-5"}},
+            ),
+        ]))
+    finally:
+        clickhouse_config.get_settings = original
+
+    # 同批的无关请求不再被连带丢弃。
+    assert [event.attempt_key for event in inserted] == ["attempt-bytes", "attempt-clean"]
+    assert inserted[0].payload["router_request_body"]["data"] == '{"model":"GLM-5.2"}'
+    assert inserted[1].payload["request_body"] == {"model": "gpt-5"}
+
+
+def test_payload_writer_coerce_json_safe_handles_nested_and_exotic_values():
+    """归一覆盖嵌套容器；无法原生序列化的对象退化成 repr，不抛异常。"""
+    import json
+    from datetime import datetime
+
+    from request_payload_writer import RequestPayloadWriter
+
+    coerced = RequestPayloadWriter._coerce_json_safe({
+        "nested": {"raw": bytearray(b"ok"), "list": [b"a", ("b", 1), None, True, 1.5]},
+        "when": datetime(2026, 9, 3, 10, 39, 16),
+        "kept": "text",
+    })
+
+    assert coerced["nested"]["raw"] == "ok"
+    assert coerced["nested"]["list"] == ["a", ["b", 1], None, True, 1.5]
+    assert coerced["kept"] == "text"
+    assert isinstance(coerced["when"], str)
+    # 归一后的树必须能无损序列化 —— 这是 _cap_payload_size 与入库共同的前提。
+    json.dumps(coerced, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_payload_writer_coerce_json_safe_replaces_invalid_utf8():
+    """非 UTF-8 字节不抛 UnicodeDecodeError，按替换字符降级。"""
+    from request_payload_writer import RequestPayloadWriter
+
+    assert RequestPayloadWriter._coerce_json_safe(b"\xff\xfe") == "��"

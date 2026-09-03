@@ -50,16 +50,20 @@ _CATEGORY_HINTS = (
 def derive_target_modules(board: str, upstream_category: str = "") -> list[str]:
     """从上游事实推出安装形态（**多选**）。推不出来回空列表。
 
-    一条榜单项可以同时是 MCP + Skill + 插件：上游 category 的字符串里命中几个
-    关键词就采信几个（去重保序），都没命中再回落 board 主题榜的默认映射。
-    同步预填默认分类、发布兜底都走这一份，两处各写必然漂移。
+    口径：**榜单类型必选，上游 category 只负责追加**。Skills 榜的条目至少勾上
+    Skill（榜单本身就是类型声明），上游 category 里再识别出别的形态（比如该仓库
+    同时是个插件包）就并进去——所以「Skills 榜 + category 含 plugin」= Skill+插件，
+    而不是只剩插件。同步预填默认分类、发布兜底、编辑弹框的逐项「同步」按钮
+    都走这一份：两处各写必然漂移。
     """
+    # 榜单类型打底（skills→skill 等）；frameworks/research/manual 无对应形态则空。
+    primary = BOARD_TO_MODULE.get(str(board or "").strip().lower(), "")
+    modules = [primary] if primary else []
+    # 上游 category 关键词追加（保序去重）。
     category = str(upstream_category or "").strip().lower()
     hits = [module for keyword, module in _CATEGORY_HINTS if keyword in category]
-    if hits:
-        return list(dict.fromkeys(hits))
-    primary = BOARD_TO_MODULE.get(str(board or "").strip().lower(), "")
-    return [primary] if primary else []
+    modules.extend(hits)
+    return list(dict.fromkeys(modules))
 
 
 def derive_target_module(board: str, upstream_category: str = "") -> str:

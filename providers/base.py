@@ -525,10 +525,19 @@ class BaseProvider(ABC):
         callback = (kwargs or {}).get("router_request_body_callback")
         if not callback:
             return
+        # 签名类渠道（codearts/qoderwork）把出站 body 定稿成 bytes 再交给 aiohttp，
+        # 因为签名算的是精确字节。日志侧必须在这里解回文本：bytes 留在
+        # router_request_body 里，ClickHouse writer 的 json.dumps 会抛 TypeError，
+        # 连带同批（最多 flush_size 条）无关请求的 payload 一起被丢。
+        # 解码与下面的拆包分两步：同时带 params 的多键形态拆不开，但也不能漏解码。
+        if isinstance(body, dict) and isinstance(body.get("data"), (bytes, bytearray)):
+            body = {**body, "data": bytes(body["data"]).decode("utf-8", errors="replace")}
         if isinstance(body, dict) and set(body.keys()) == {"data"} and isinstance(body.get("data"), str):
             try:
                 body = json.loads(body["data"])
             except json.JSONDecodeError:
+                # 非 JSON 出站体（如 qoderwork 的 base64 密文）原样留字符串，
+                # 出站真就是这串东西。
                 body = body["data"]
         result = callback(body)
         if inspect.isawaitable(result):

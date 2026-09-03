@@ -501,6 +501,21 @@ async def get_tree(
     return entries
 
 
+@router.get("/{project_id}/submodules")
+async def list_submodules(
+    project_id: str,
+    ref: str = Query("", description="分支/引用"),
+    user: User = Depends(get_current_user),
+) -> list[dict]:
+    """Git 子模块（读 .gitmodules 派生，不落库）。"""
+    rows = await project_service.list_submodules(
+        str(user.id), project_id, role=user.role, ref=ref
+    )
+    if rows is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return rows
+
+
 # ---- Collaborators --------------------------------------------------------
 @router.get("/{project_id}/collaborators")
 async def list_collaborators(project_id: str, user: User = Depends(get_current_user)) -> list[dict]:

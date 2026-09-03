@@ -183,7 +183,8 @@ def default_install_spec(modules: list[str], repo_full_name: str) -> dict:
         spec["skill"] = {"install_method": "github_clone", "path": "", "ref": "main"}
     if "plugin" in modules:
         spec["plugin"] = {
-            "download_url": f"https://github.com/{repo_full_name}/archive/refs/heads/main.tar.gz",
+            # 插件 URL 导入器只接受 zip（package.json + entry），不要用 tar.gz。
+            "download_url": f"https://github.com/{repo_full_name}/archive/refs/heads/main.zip",
             "provider": "claude",
         }
     if "prompt" in modules:

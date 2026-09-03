@@ -163,6 +163,11 @@ async def test_marketplace_mcp_exposes_management_tools_only(monkeypatch):
         "marketplace_list_exportable_channels", "marketplace_import_current_channels",
         "marketplace_start_channel_import", "marketplace_get_channel_import",
         "marketplace_batch_delete_channels",
+        # 外部榜单草稿管理（市场管理场景保留能力）
+        "marketplace_leaderboard_list", "marketplace_leaderboard_get",
+        "marketplace_leaderboard_update", "marketplace_leaderboard_publish",
+        "marketplace_leaderboard_unpublish", "marketplace_leaderboard_set_sort",
+        "marketplace_leaderboard_sync_field", "marketplace_leaderboard_add_github",
     }
 
 
@@ -175,6 +180,32 @@ async def test_resolve_list_services_failure_returns_empty(monkeypatch):
     monkeypatch.setattr(mps, "list_principal_params", lambda pid: _coro([]))
     monkeypatch.setattr(mps, "list_services_for_mcp_user", lambda pid: _coro([]))
     assert await resolve_effective_services(10) == []
+
+
+@pytest.mark.asyncio
+async def test_available_mcp_hides_scene_reserved_services(monkeypatch):
+    """场景保留 MCP（marketplace-status 等）不出现在 Agent 编辑器的 MCP 选择器。
+
+    它们只由对应场景的对话临时获权（见 _collect_service_tokens 的 scene 门禁）；
+    普通 Agent 能勾上就是越权入口，所以 available-mcp 直接不返回。
+    """
+    from agent.api import list_available_mcp
+
+    monkeypatch.setattr(mps, "list_services", lambda: _coro([
+        _svc("marketplace-status", builtin=True, svc_id=1),
+        _svc("issue-workflow", builtin=True, svc_id=2),
+        _svc("review-result", builtin=True, svc_id=3),
+        _svc("cdp-bridge", builtin=True, svc_id=4),
+        _svc("custom-svc", svc_id=5),
+    ]))
+
+    out = await list_available_mcp(None)
+    all_names = [s["name"] for s in out["builtin"] + out["admin"] + out["upstream"]]
+    assert "marketplace-status" not in all_names
+    assert "issue-workflow" not in all_names
+    assert "review-result" not in all_names
+    assert "cdp-bridge" in all_names
+    assert "custom-svc" in all_names
 
 
 # ── _ensure_tools 索引 MCP 能力（不注册为一级工具）────────────────────────────
@@ -409,6 +440,49 @@ async def test_collect_service_tokens_skips_service_when_bound_user_unauthorized
     ])
 
     assert "custom" not in tokens
+
+
+@pytest.mark.asyncio
+async def test_marketplace_token_only_issued_in_marketplace_scene(monkeypatch, tmp_path):
+    """marketplace-status 的身份 token 只在市场管理场景签发。
+
+    普通 Agent 即使服务清单里还挂着 marketplace-status（历史配置遗留），也拿不到
+    身份 token——adapter 拿不到可核验的管理员身份，调用必然失败。
+    """
+    from agent.agent_main import GenericAgent
+    from agent.scene_context import MARKETPLACE_ADMIN, SceneSpec
+    import builtin_tool_store
+
+    issued: list[tuple] = []
+
+    async def fake_issue_token(kind, target_id, display_token=False, expires_at=None):
+        issued.append((kind, str(target_id)))
+        return object(), "mp_token"
+
+    monkeypatch.setattr(builtin_tool_store, "issue_token", fake_issue_token)
+
+    base = {
+        "workspace_root": str(tmp_path / "ws"),
+        "allowed_roots": [str(tmp_path / "ws"), str(tmp_path / "tmp")],
+    }
+
+    # 市场管理场景 → 签发 user 身份 token（管理员上下文 target="__admin__"）。
+    scene = SceneSpec(type=MARKETPLACE_ADMIN, services=("marketplace-status",))
+    agent = GenericAgent(AgentConfig(**base), scene=scene)
+    tokens = await agent._collect_service_tokens([
+        _svc("marketplace-status", builtin=True, svc_id=9),
+    ])
+    assert tokens.get("marketplace-status") == "mp_token"
+    assert issued == [("user", "__admin__")]
+
+    # 普通对话（无场景）→ 不签发，服务也不进后面的授权循环。
+    issued.clear()
+    plain = GenericAgent(AgentConfig(**base))
+    tokens = await plain._collect_service_tokens([
+        _svc("marketplace-status", builtin=True, svc_id=9),
+    ])
+    assert "marketplace-status" not in tokens
+    assert issued == []
 
 
 @pytest.mark.asyncio

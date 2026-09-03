@@ -580,7 +580,13 @@ class GenericAgent:
         tokens: dict[str, str] = {}
         # 市场 MCP 以本次对话发起者身份调用。token 只存在于本次 Agent
         # runtime，不返回前端；adapter 会再次核验用户仍为平台管理员。
-        marketplace_services = [svc for svc in services if svc.get("name") == "marketplace-status"]
+        # 场景保留：只有市场管理场景（scene.services 含 marketplace-status）才签发
+        # 身份 token——普通 Agent即使因历史配置还挂着这个服务，也拿不到可用身份。
+        scene_services = set(getattr(self._scene, "services", ()) or ())
+        marketplace_services = [
+            svc for svc in services
+            if svc.get("name") == "marketplace-status" and "marketplace-status" in scene_services
+        ]
         if marketplace_services:
             try:
                 import builtin_tool_store

@@ -319,7 +319,6 @@ def test_non_501_callback_error_propagates(monkeypatch):
 def _loopback_request(params: dict):
     return SimpleNamespace(query_params=params)
 
-
 def _install_loopback(monkeypatch, tasks, provider=None, provider_cls=None):
     async def list_tasks():
         return tasks
@@ -697,3 +696,43 @@ def test_scanner_authorized_finalizes_without_status_poll(monkeypatch):
     assert record["completed"] is True
     assert record["account"]["username"] == "neo"
     assert persisted and persisted[0][1]["username"] == "neo"
+
+
+# ==================== 回调落地页（成功页倒计时 / 返回首页 / 注入防护）====================
+
+def test_callback_page_success_shows_countdown_and_back_button():
+    """成功页：展示渠道+账号，给「返回首页」按钮和 60 秒倒计时，不再 900ms 闪关。
+
+    弹窗一闪而过时用户看不到任何结果；跨机手工补投更是只有这一页可看。
+    """
+    html = admin._account_auth_callback_html(
+        True, "账号授权成功，已写入账号列表", "codearts-agent", "hid_42z")
+
+    assert "授权成功" in html
+    assert f"const countdown = {admin._AUTH_CALLBACK_AUTO_CLOSE_SECONDS};" in html
+    assert admin._AUTH_CALLBACK_AUTO_CLOSE_SECONDS == 60
+    assert 'id="back" type="button">返回首页<' in html
+    assert '"username": "hid_42z"' in html            # 账号名进 payload，由脚本渲染
+    assert "ai-lubricant-account-auth" in html        # 父页通知不能丢
+    # 按钮回首页；倒计时到点先尝试关窗，关不掉（非脚本开出的窗口）退回首页
+    assert "location.replace('/')" in html and "window.close()" in html
+    assert "setTimeout(() => window.close(), 900)" not in html
+
+
+def test_callback_page_failure_does_not_auto_close():
+    """失败页不倒计时也不自动关：错误信息一闪即失就没法排障了。"""
+    html = admin._account_auth_callback_html(False, "ticket expired", "codearts-agent")
+
+    assert "授权失败" in html
+    assert "const countdown = 0;" in html
+    assert "请手动关闭本页" in html
+
+
+def test_callback_page_escapes_script_close_in_message():
+    """message 带上游原文：``</script>`` 必须转义，否则提前闭合脚本块可执行注入。"""
+    html = admin._account_auth_callback_html(
+        True, "</script><img src=x onerror=alert(1)>", "demo", "u")
+
+    assert "</script><img" not in html
+    assert "\\u003c/script>" in html
+    assert html.count("</script>") == 1   # 只有模板自己那一个闭合标签
