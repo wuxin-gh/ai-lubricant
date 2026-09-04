@@ -421,6 +421,42 @@ async def update_source_config_route(
 # ── admin: read ───────────────────────────────────────────────────────────────
 
 
+@admin_router.post("/admin/cleanup-old-sync")
+async def cleanup_old_sync(_: User = Depends(_require_admin)) -> dict:
+    """清理旧同步路径的垃圾数据：marketplace_store 里的 agency-agents*/agentscope。
+
+    新代码统一写候选池表，旧表数据不再被读取。返回删除统计。
+    """
+    from server.db import get_pool
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        # 清理前统计
+        rows = await conn.fetch("""
+            SELECT module, publisher, COUNT(*) as cnt
+            FROM marketplace_store
+            WHERE (module = 'prompts' AND publisher LIKE 'agency-agents%')
+               OR (module = 'skills' AND publisher = 'agentscope')
+            GROUP BY module, publisher
+            ORDER BY module, publisher
+        """)
+        before = {f"{r['module']}/{r['publisher']}": r["cnt"] for r in rows}
+        total_before = sum(before.values())
+
+        # 删除
+        result = await conn.execute("""
+            DELETE FROM marketplace_store
+            WHERE (module = 'prompts' AND publisher LIKE 'agency-agents%')
+               OR (module = 'skills' AND publisher = 'agentscope')
+        """)
+        deleted = int(result.split()[-1])
+
+        return {
+            "deleted": deleted,
+            "before": before,
+            "detail": f"已删除 {deleted} 条旧数据（agency-agents/agentscope 在 marketplace_store 表的残留）",
+        }
+
+
 @admin_router.get("/admin/catalog")
 async def catalog(
     module: str = Query(...),

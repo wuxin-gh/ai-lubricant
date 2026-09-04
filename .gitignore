@@ -49,6 +49,10 @@ dist/
 .baseline_check/
 .codegraph/
 .opencode/
+
+# 本地脚本工具（个人临时脚本，不入库）
+script/
+scripts/
 # agency-agents 转换脚本的源缓存与产物（script/convert_agency_agents.py 可重建）
 data/agency-agents-src/
 data/agency-agents-prompts/
