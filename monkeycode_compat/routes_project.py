@@ -7,6 +7,7 @@ model request pipeline.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import mimetypes
@@ -28,6 +29,29 @@ from .routes_editors import (
 from db import PostgresClient
 
 router = APIRouter(prefix="/api/v1/users/projects", tags=["monkeycode-projects"])
+
+# 技术栈扫描的后台任务引用表（仿 channel_import_jobs._tasks）：asyncio 只持弱
+# 引用，fire-and-forget 不留引用可能被 GC 中途丢弃；done_callback 自清理。
+# 同项目重扫先 cancel 旧任务，天然去重。
+_scan_tasks: dict[str, asyncio.Task] = {}
+
+
+def _spawn_stack_scan(project_id: str) -> None:
+    """建项目后即异步扫描技术栈。绝不抛、绝不阻塞响应；无运行 loop（脚本/
+    测试环境）时静默跳过——手动重扫接口是兜底路径。"""
+    prev = _scan_tasks.get(project_id)
+    if prev is not None and not prev.done():
+        prev.cancel()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(
+        project_service.scan_stack_profile(project_id),
+        name=f"stack-scan-{project_id}",
+    )
+    _scan_tasks[project_id] = task
+    task.add_done_callback(lambda _t, pid=project_id: _scan_tasks.pop(pid, None))
 
 
 class CreateProjectReq(BaseModel):
@@ -185,6 +209,8 @@ async def create_project(
         request, user, "project.create",
         request_body=body.model_dump(exclude_none=True), response=result,
     )
+    # 技术栈自动识别：fire-and-forget，结果落库后由项目页/管理列表直接读。
+    _spawn_stack_scan(result["id"])
     return result
 
 
@@ -194,6 +220,34 @@ async def get_project(project_id: str, user: User = Depends(get_current_user)) -
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在或无权访问")
     return project
+
+
+@router.get("/{project_id}/stack")
+async def get_project_stack(project_id: str, user: User = Depends(get_current_user)) -> dict:
+    """返回缓存的技术栈 profile。null = 未扫/扫描中/扫描失败。
+
+    鉴权复用 get_project（任意访问级别可读，识别是只读缓存）。
+    """
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    return {"stack": project.get("stack")}
+
+
+@router.post("/{project_id}/stack/rescan")
+async def rescan_project_stack(
+    project_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """同步重扫技术栈并返回新 profile。任意访问级别可触发——只刷新缓存，
+    不写敏感数据。"""
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权访问")
+    profile = await project_service.scan_stack_profile(project_id)
+    await audit_user_action(
+        request, user, "project.stack.rescan", response={"project_id": project_id}
+    )
+    return {"stack": profile}
 
 
 @router.put("/{project_id}")

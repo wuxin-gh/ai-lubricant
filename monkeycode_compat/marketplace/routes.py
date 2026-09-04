@@ -28,6 +28,7 @@ from typing import Any
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from ..deps import get_current_user
@@ -330,7 +331,8 @@ async def consumer_mobile_version() -> dict:
 
     与节点 ``/consumer/version`` 同构且同样公开：APK 直链本身就是公开的 GitHub
     Release 资产，App 在登录前也要能查更新。Android 拿 assets 里的直链自行下载
-    安装；iOS 只用 ``ios`` 块跳商店。
+    安装；iOS 只用 ``ios`` 块跳商店。``android.proxy_download_url`` 是服务端代理
+    下载的站内路径——手机不一定能直连 GitHub，下载应优先走它。
     """
     import mobile_release_catalog as mrc
 
@@ -349,6 +351,10 @@ async def consumer_mobile_version() -> dict:
         "android": {
             "version": str(android.get("version") or snapshot.get("version") or ""),
             "download_url": str(android.get("download_url") or ""),
+            "proxy_download_url": (
+                "/api/v1/marketplace/consumer/download/mobile-android"
+                if android.get("download_url") else ""
+            ),
             "digest": str(android.get("digest") or ""),
             "size_bytes": int(android.get("size_bytes") or 0),
         },
@@ -367,6 +373,8 @@ async def consumer_device_control_version() -> dict:
 
     与 ``/consumer/mobile-version`` 同构且同样公开（APK 直链本就公开）。只有
     Android；下载地址指向独立仓库 ai-lubricant-device-control 的 Release 资产。
+    ``android.proxy_download_url`` 是服务端代理下载的站内路径——客户端不一定要
+    能直连 GitHub，优先走它。
     """
     import device_control_release_catalog as dcrc
 
@@ -384,12 +392,124 @@ async def consumer_device_control_version() -> dict:
         "android": {
             "version": str(android.get("version") or snapshot.get("version") or ""),
             "download_url": str(android.get("download_url") or ""),
+            "proxy_download_url": (
+                "/api/v1/marketplace/consumer/download/device-control-android"
+                if android.get("download_url") else ""
+            ),
             "digest": str(android.get("digest") or ""),
             "size_bytes": int(android.get("size_bytes") or 0),
         },
         "updated_at": str(snapshot.get("updated_at") or ""),
         "stale": bool(snapshot.get("stale")),
     }
+
+
+# ── 资源中心代理下载（/consumer/download/*）──────────────────────────────────
+#
+# 浏览器/手机未必能直连 GitHub（国内网络），但服务端能（资源中心配置的市场代理）。
+# App 下载与被控端 App 下载统一收口到这里：服务端代拉 Release 资产，流式回传。
+# URL 全部取自 catalog 快照里发布时落库的直链（非用户输入，无 SSRF 面），端点保持
+# 公开——App 在登录前也要能下载。
+
+
+def _proxy_download_path(module: str) -> str:
+    return f"/api/v1/marketplace/consumer/download/{module}"
+
+
+async def _proxy_stream_release_asset(url: str, *, filename: str, fallback_size: int = 0) -> StreamingResponse:
+    """服务端经市场代理出网拉取发行资产，流式回传客户端（浏览器/手机）。
+
+    透传上游 Content-Length（缺失时用发布时记录的 size_bytes 兜底，手机下载进度条
+    靠它）；Content-Disposition 带 Release 资产文件名。客户端中途断开时生成器被
+    关闭，finally 归还上游连接。
+    """
+    from providers.proxy_manager import get_proxy_manager
+
+    resp = await get_proxy_manager().request(
+        url=url,
+        method="GET",
+        headers={"User-Agent": "ai-lubricant-marketplace"},
+        timeout=aiohttp.ClientTimeout(total=1800, sock_read=120),
+        proxy_config_id=mp_config.settings.proxy_id or None,
+    )
+    try:
+        if resp.status < 200 or resp.status >= 300:
+            raise HTTPException(status_code=502, detail=f"上游下载失败（HTTP {resp.status}）")
+
+        async def stream():
+            try:
+                async for chunk in resp.iter_any():
+                    yield chunk
+            finally:
+                await resp.__aexit__(None, None, None)
+
+        headers: dict[str, str] = {"Content-Disposition": f'attachment; filename="{filename}"'}
+        upstream_len = ""
+        for key, value in (resp.headers or {}).items():
+            if str(key).lower() == "content-length":
+                upstream_len = str(value).strip()
+                break
+        if upstream_len.isdigit() and int(upstream_len) > 0:
+            headers["Content-Length"] = upstream_len
+        elif fallback_size > 0:
+            headers["Content-Length"] = str(fallback_size)
+        return StreamingResponse(
+            stream(),
+            media_type="application/vnd.android.package-archive",
+            headers=headers,
+        )
+    except BaseException:
+        # 拿到上游响应但没流出去（上游 4xx/5xx / 构造响应失败）：先关连接再抛。
+        await resp.__aexit__(None, None, None)
+        raise
+
+
+async def _proxy_download_android_apk(catalog_module: str) -> StreamingResponse:
+    """``/consumer/download/{mobile-android|device-control-android}`` 共用实现。"""
+    if catalog_module == "mobile-android":
+        import mobile_release_catalog as mrc
+
+        snapshot = await mrc.get_latest_release()
+        if not snapshot.get("version") and not snapshot.get("assets"):
+            try:
+                snapshot = await mrc.refresh(publish=False)
+            except Exception:
+                pass
+        android = mrc.select_android_asset(snapshot) or {}
+        default_name = f"ai-lubricant-{snapshot.get('version')}-android.apk"
+    else:
+        import device_control_release_catalog as dcrc
+
+        snapshot = await dcrc.get_latest_release()
+        if not snapshot.get("version") and not snapshot.get("assets"):
+            try:
+                snapshot = await dcrc.refresh(publish=False)
+            except Exception:
+                pass
+        android = dcrc.select_android_asset(snapshot) or {}
+        default_name = f"device-control-{snapshot.get('version')}-android.apk"
+    url = str(android.get("download_url") or "")
+    if not url:
+        raise HTTPException(status_code=404, detail="暂未发布 Android 安装包")
+    filename = str(android.get("filename") or "").replace('"', "") or default_name
+    return await _proxy_stream_release_asset(
+        url, filename=filename, fallback_size=int(android.get("size_bytes") or 0)
+    )
+
+
+@router.get("/consumer/download/mobile-android")
+async def consumer_download_mobile_android() -> StreamingResponse:
+    """移动控制端（Android）APK 代理下载：与 ``/consumer/mobile-version`` 同源公开。
+
+    App 内「检查更新」与「关于 → 下载最新安装包」都走这里；手机不需要能直连 GitHub。
+    """
+    return await _proxy_download_android_apk("mobile-android")
+
+
+@router.get("/consumer/download/device-control-android")
+async def consumer_download_device_control_android() -> StreamingResponse:
+    """设备控制 App（被控端，Android）APK 代理下载：「添加设备」弹框的下载按钮走这里。"""
+    return await _proxy_download_android_apk("device-control-android")
 
 
 # ── source config（仓库源 / 同步策略 / 代理）─────────────────────────────────

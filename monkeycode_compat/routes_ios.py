@@ -41,6 +41,31 @@ class WdaJobRequest(BaseModel):
     xctest_config_name: str = ""
 
 
+async def _persist_wda_binding(resource_id: int, ios_info: dict, *, signing_profile_id: int | None, artifact_id: int | None) -> None:
+    """把本次 prepare 用的签名配置/产物 id 落进 device.data.ios。
+
+    自动续签（ios_auto_renew）靠这两个字段知道「用哪套签名配置给哪台设备的
+    WDA 续期」；不落库就只能每次要用户手选。artifact_id 只是记录便于排查，
+    renew 本身复用设备上已装的产物（artifact=None）。
+    best-effort：落库失败不阻塞 job（job 已派发，回滚无意义），只记日志。
+    """
+    import builtin_tool_store as store
+
+    payload = dict(ios_info or {})
+    if signing_profile_id is not None:
+        payload["signing_profile_id"] = int(signing_profile_id)
+    if artifact_id is not None:
+        payload["artifact_id"] = int(artifact_id)
+    try:
+        await store.update_resource(resource_id, {"ios": payload})
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "[ios-wda] persist signing binding failed (resource=%s)", resource_id, exc_info=True
+        )
+
+
 async def _owned_device(resource_id: int, user: User) -> dict:
     import builtin_tool_store as store
 
@@ -264,6 +289,14 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
             raise HTTPException(status_code=504, detail=exc.message) from exc
         raise HTTPException(status_code=500, detail=exc.message) from exc
 
+    # 落库签名配置/产物绑定：自动续签据此决定用哪套配置（A1）。
+    await _persist_wda_binding(
+        resource_id,
+        ios_info,
+        signing_profile_id=body.signing_profile_id,
+        artifact_id=body.artifact_id,
+    )
+
     return {
         "job_id": job_id,
         "device_id": device_id,
@@ -289,10 +322,15 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
     if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
 
+    # 续期时若未显式传 signing_profile_id，回退到 prepare 时落库的绑定（自动续签依赖此路径）。
+    effective_profile_id = body.signing_profile_id
+    if effective_profile_id is None:
+        effective_profile_id = ios_info.get("signing_profile_id")
+
     # Fetch signing profile if provided
     signing_profile = None
-    if body.signing_profile_id:
-        profile = await ios_store.get_signing_profile_secret(body.signing_profile_id, str(user.id))
+    if effective_profile_id:
+        profile = await ios_store.get_signing_profile_secret(int(effective_profile_id), str(user.id))
         if not profile:
             raise HTTPException(status_code=404, detail="签名配置不存在")
         signing_profile = {

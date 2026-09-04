@@ -1274,7 +1274,7 @@ class PostgresClient:
                     forks INTEGER NOT NULL DEFAULT 0,
                     language VARCHAR(60) NOT NULL DEFAULT '',
                     topics JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    upstream_category VARCHAR(60) NOT NULL DEFAULT '',  -- AL 的正则分类，仅参考
+                    upstream_category VARCHAR(200) NOT NULL DEFAULT '',  -- AL 的正则分类，仅参考
                     use_cases JSONB NOT NULL DEFAULT '[]'::jsonb,
                     -- 归到我们四类的哪一类：mcp|skill|prompt|plugin，空=未定/仅浏览。
                     -- 注意：board 是「主题」，target_module 是「安装形态」，两者不等价。
@@ -1366,6 +1366,11 @@ class PostgresClient:
                 "WHERE (categories = '[]'::jsonb AND use_cases <> '[]'::jsonb) "
                 "   OR (tags = '[]'::jsonb AND topics <> '[]'::jsonb) "
                 "   OR sort_order IS NULL"
+            )
+            # 扩展 upstream_category 字段长度到 200（topics 空格拼接可能超过 60）
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ALTER COLUMN upstream_category TYPE VARCHAR(200)"
             )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_mlb_sort ON marketplace_leaderboard_items(sort_order)"

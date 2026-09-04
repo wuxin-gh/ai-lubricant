@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
-from . import git_clients
+from . import git_clients, stack_detector
 from .git_service import git_service
 from .models import User
 from .models_project import (
@@ -36,6 +36,26 @@ from .task_service import task_service
 # Sidebar/project menus render a bounded newest-first slice per project. The
 # full task list lives on the project page; this only populates the submenu.
 _PROJECT_TASKS_LIMIT = 10
+
+# 技术栈扫描（scan_stack_profile）的输入护栏：cnb/atomgit 浅树下钻的
+# 广度/深度边界、路径数封顶（防超巨仓库把 profile 撑爆）、清单内容上限
+# （对齐 leaderboard_probe._MAX_FILE_BYTES 的纪律）。
+_SCAN_WALK_BREADTH = 40
+_SCAN_MAX_PATHS = 20_000
+_SCAN_MAX_MANIFEST_BYTES = 256 * 1024
+
+
+def _decode_blob_text(content_b64: str | None) -> str | None:
+    """base64 解出 UTF-8 文本；超预算/解不开返回 None（调方跳过该清单）。"""
+    if not content_b64:
+        return None
+    try:
+        raw = base64.b64decode(content_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(raw) > _SCAN_MAX_MANIFEST_BYTES:
+        return None
+    return raw.decode("utf-8", errors="replace")
 
 
 def _domain_user(user: User) -> dict:
@@ -438,6 +458,7 @@ def _project_dict(p: Project) -> dict:
         "branch": p.branch,
         "git_identity_id": str(p.git_identity_id) if p.git_identity_id else None,
         "env_variables": p.env_variables,
+        "stack": p.stack_profile,
         "is_team_shared": bool(p.is_team_shared),
         "team_id": str(p.team_id) if p.team_id else None,
         "created_at": _unix(p.created_at),
@@ -605,6 +626,89 @@ class ProjectService:
                 best, best_len = (info, inner), len(key)
         return best
 
+    async def scan_stack_profile(self, project_id: str) -> dict | None:
+        """对项目根仓库跑规则识别，结果落 ``stack_profile`` 列。
+
+        **绝不抛**（调用方是 fire-and-forget 任务/同步重扫路由）：上游失败只
+        记 ``{"schema", "error"}`` 进列，下次重扫覆盖。只扫根仓库——子模块
+        v1 不递归，``.gitmodules`` 存在时在 profile 里记 truncated 提示。
+
+        取数链路全部复用仓库读取基础设施：``_resolve_repo_context`` 解析平台
+        凭据，``git_clients.fetch_tree`` 递归取树，``fetch_blob`` 按预算取
+        清单内容（256KB 上限，对齐 leaderboard_probe._MAX_FILE_BYTES 的纪律）。
+        """
+        pid = _maybe_uuid(project_id)
+        if pid is None:
+            return None
+        project = await Project.get_or_none(id=pid)
+        if project is None:
+            return None
+
+        ctx = await self._resolve_repo_context(project)
+        if ctx is None:
+            profile = {"schema": stack_detector.PROFILE_SCHEMA, "error": "no_repo_context",
+                       "scanned_at": datetime.now(timezone.utc).isoformat()}
+            project.stack_profile = profile
+            await project.save(update_fields=["stack_profile"])
+            return profile
+        platform, full_name, opts = ctx
+        ref = project.branch or ""
+
+        truncated_hint = False
+        try:
+            entries = await git_clients.fetch_tree(
+                platform, full_name, opts, ref=ref, path="", recursive=True
+            )
+            # cnb/atomgit 的树接口不递归（fetch_tree 一次 GET 返回单层）：
+            # 检测到浅树就有界逐层下钻（深度 2 / 广度 40），结果标 truncated。
+            if platform in ("cnb", "atomgit") and not any(
+                "/" in str(e.path or "") for e in entries
+            ):
+                shallow = entries
+                entries = list(entries)
+                for top in shallow[:_SCAN_WALK_BREADTH]:
+                    if top.mode != git_clients._MODE_DIRECTORY:
+                        continue
+                    try:
+                        sub = await git_clients.fetch_tree(
+                            platform, full_name, opts, ref=ref,
+                            path=str(top.path or ""), recursive=False,
+                        )
+                    except git_clients.GitClientError:
+                        continue
+                    entries.extend(sub[:_SCAN_WALK_BREADTH])
+                truncated_hint = True
+        except git_clients.GitClientError as exc:
+            profile = {"schema": stack_detector.PROFILE_SCHEMA, "error": str(exc)[:500],
+                       "scanned_at": datetime.now(timezone.utc).isoformat()}
+            project.stack_profile = profile
+            await project.save(update_fields=["stack_profile"])
+            logger.warning(
+                "[monkeycode-compat] stack scan tree failed: platform={} full_name={} project_id={} error={}",
+                platform, full_name, project.id, exc,
+            )
+            return profile
+
+        paths = [str(e.path) for e in entries if e.mode == git_clients._MODE_REGULAR][:_SCAN_MAX_PATHS]
+        truncated_hint = truncated_hint or any(p == ".gitmodules" for p in paths)
+
+        async def _fetch_text(path: str) -> str | None:
+            try:
+                blob = await git_clients.fetch_blob(platform, full_name, opts, path=path, ref=ref)
+            except git_clients.GitClientError:
+                return None
+            if blob is None or blob.is_binary:
+                return None
+            raw = _decode_blob_text(blob.content)
+            if raw is None:
+                return None
+            return raw
+
+        profile = await stack_detector.detect_stack(paths, _fetch_text, truncated_hint=truncated_hint)
+        project.stack_profile = profile
+        await project.save(update_fields=["stack_profile"])
+        return profile
+
     async def get_tree(
         self,
         user_id: str,
@@ -689,6 +793,8 @@ class ProjectService:
         when the project is absent/inaccessible (→ 404), or an empty-content
         blob dict when the repo context/file is unavailable. A non-file target
         yields ``{"content": ""}``.
+
+        子模块路径（如 node_server/xxx.py）被识别后用子模块自己的仓库 URL 拉取。
         """
         project, access = await self._get_accessible_project(project_id, user_id, role)
         if project is None:
@@ -697,12 +803,27 @@ class ProjectService:
         if ctx is None:
             return {"content": "", "is_binary": False, "sha": ""}
         platform, full_name, opts = ctx
+        # 和 get_tree 同样的子模块识别逻辑：父仓库能读 = 子模块能读。
+        sub_ref = ref
+        if (path or "").strip("/"):
+            submodule_map = await self._resolve_submodule_map(
+                project, ref=ref, user_id=user_id, role=role
+            )
+            matched = self._match_submodule_path(submodule_map, path)
+            if matched is not None:
+                info, inner = matched
+                sub_full_name = _derive_full_name(info.get("url"))
+                if sub_full_name:
+                    full_name = sub_full_name
+                    sub_ref = str(info.get("branch") or "")
+                    path = inner
         try:
-            blob = await git_clients.fetch_blob(platform, full_name, opts, path=path, ref=ref)
+            blob = await git_clients.fetch_blob(platform, full_name, opts, path=path, ref=sub_ref)
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] get blob failed: platform={} project_id={} error={}",
+                "[monkeycode-compat] get blob failed: platform={} full_name={} project_id= error={}",
                 platform,
+                full_name,
                 project.id,
                 exc,
             )

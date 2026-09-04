@@ -29,6 +29,9 @@ class Project(Model):
     branch = fields.CharField(max_length=255, null=True)
     git_identity_id = fields.UUIDField(null=True)
     env_variables = fields.JSONField(null=True)
+    # 技术栈识别结果（规则驱动，无 LLM；stack_detector.detect_stack 的输出）。
+    # null = 尚未扫描/扫描失败；扫描由建项目后异步触发，亦可手动重扫。
+    stack_profile = fields.JSONField(null=True)
     # 团队共享：true 时同 team 成员可访问（read_write）；false 仅 owner + 显式协作者。
     is_team_shared = fields.BooleanField(default=False)
     team_id = fields.UUIDField(null=True)

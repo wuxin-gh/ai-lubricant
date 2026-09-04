@@ -328,8 +328,15 @@ class NodeClient:
         transport: str = "",
         wda_bundle_id: str = "",
         xctest_config_name: str = "",
+        auto_prepare: bool = False,
+        renew_before_days: int = 14,
     ) -> dict[str, Any]:
-        """Push WDA/transport configuration to a claimed iOS device."""
+        """Push WDA/transport configuration to a claimed iOS device.
+
+        auto_prepare/renew_before_days 透传到节点：节点据此在周期 Rescan 里
+        把 wdaState 从 READY 流转到 RENEWAL_DUE/EXPIRED（自动续签徽章来源）。
+        节点不自主派发 renew job——派发仍在服务端扫描器（ios_auto_renew）。
+        """
         return await self._rpc(
             "IosConfigureDevice",
             {
@@ -340,6 +347,8 @@ class NodeClient:
                 "transport": transport,
                 "wdaBundleId": wda_bundle_id,
                 "xctestConfigName": xctest_config_name,
+                "autoPrepare": bool(auto_prepare),
+                "renewBeforeDays": int(renew_before_days or 0) or 14,
             },
         )
 
