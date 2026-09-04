@@ -361,7 +361,8 @@ class CustomProvider(BaseProvider):
         # 会导致「全站同一 session/turn」「header 与 body 不一致」两类可判别指纹。
         "codex-cli": {
             "responses": {
-                "instructions": CODEX_DEFAULT_INSTRUCTIONS,
+                # instructions 不在此硬编码：靠 _client_marker 的 CODEX_DEFAULT_INSTRUCTIONS
+                # prepend 到客户端 instructions/system 前（见 _apply_client_preset_body）。
                 "text": {"verbosity": "low"},
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
@@ -373,7 +374,7 @@ class CustomProvider(BaseProvider):
         },
         "codex-tui": {
             "responses": {
-                "instructions": CODEX_DEFAULT_INSTRUCTIONS,
+                # 同 codex-cli：instructions 由 marker 注入，不在此硬编码。
                 "text": {"verbosity": "low"},
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
@@ -2006,8 +2007,13 @@ class CustomProvider(BaseProvider):
     def _client_marker(client_preset: str, model: str | None = None) -> str:
         markers = {
             "claude-code": "You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent that helps users with software engineering tasks. ",
-            "codex-cli": "",
-            "codex-tui": "",
+            # codex-cli/tui 走 Responses 形态：instructions 注入靠 marker（CODEX_DEFAULT_INSTRUCTIONS）
+            # prepend 到客户端 instructions/system 前，与 codex-openai 同源。不再依赖
+            # CLIENT_BODY_DEFAULTS 的 instructions 缺失补齐——那会先把 instructions 补成
+            # CODEX_DEFAULT_INSTRUCTIONS，触发 _body_has_client_marker 误判"已有 marker"提前
+            # skip，导致客户端顶层 system 字段不被转换（body 伪装没做）。
+            "codex-cli": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
+            "codex-tui": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
             # codex-openai 走 OpenAI chat 形态：真实客户端的 instructions 在协议转换后
             # 落在 system 首条，故这里注入整段（与 responses 形态的 instructions 同源）。
             "codex-openai": CustomProvider.CODEX_DEFAULT_INSTRUCTIONS,
@@ -2252,6 +2258,27 @@ class CustomProvider(BaseProvider):
         if endpoint == "anthropic":
             payload["system"] = self._prepend_system_text(payload.get("system"), marker, stale_prefix)
         elif endpoint == "responses":
+            # Responses 协议系统提示走 instructions；客户端若发了顶层 system（chat 形态字段，
+            # 不符合 Responses 规范），不丢弃——合并进 instructions 统一处理，保留原内容。
+            system_value = payload.pop("system", None)
+            if system_value is not None:
+                if isinstance(system_value, list):
+                    parts = []
+                    for p in system_value:
+                        if isinstance(p, dict):
+                            t = p.get("text")
+                            if t is None:
+                                t = p.get("content")
+                            if t is not None:
+                                parts.append(str(t))
+                        elif p is not None:
+                            parts.append(str(p))
+                    system_text = "\n\n".join(parts)
+                else:
+                    system_text = str(system_value)
+                if system_text.strip():
+                    existing = payload.get("instructions")
+                    payload["instructions"] = f"{system_text}\n\n{existing}".strip() if existing else system_text
             if payload.get("instructions"):
                 payload["instructions"] = self._prepend_system_text(payload.get("instructions"), marker, stale_prefix)
             else:

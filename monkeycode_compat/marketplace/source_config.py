@@ -35,6 +35,16 @@ DEFAULT_LEADERBOARD_REPO = "jaychempan/Agent-Leaderboard"
 DEFAULT_LEADERBOARD_BOARDS = "skills,mcp,prompts,frameworks,research"
 DEFAULT_LEADERBOARD_INTERVAL_HOURS = 24
 
+# agency-agents 提示词源（英文/中文社区）：GitHub tarball，自带 frontmatter + divisions.json。
+AGENCY_AGENTS_REPO = "msitarzewski/agency-agents"
+AGENCY_AGENTS_ZH_REPO = "jnMetaCode/agency-agents-zh"
+AGENCY_AGENTS_DEFAULT_REF = "3c9588880b7cafaec325a104899fd8bbe27e7d72"
+AGENCY_AGENTS_INTERVAL_HOURS = 24
+
+# agentscope 技能源：公开 API（/api/v1/skills），无需鉴权，分页拉列表 + zip 下载。
+AGENTSCOPE_BASE = "https://platform.agentscope.io"
+AGENTSCOPE_INTERVAL_HOURS = 24
+
 _CONFIG_KEY = "marketplace"
 
 # 字符串项：DB 缺失时留空，由 marketplace.config 回落到 env/ini/内置默认。
@@ -67,19 +77,31 @@ def _normalize(data: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         hours = DEFAULT_LEADERBOARD_INTERVAL_HOURS
     merged["leaderboard_sync_interval_hours"] = max(1, min(720, hours))
-    # 补齐 MCP 启动方式的专用 agent。留空=不自动补（只能人工填），这是有意的默认：
-    # 通用 agent 从 README 猜启动命令会猜错，错的启动方式比缺失更糟。
-    try:
-        agent_id = int(raw.get("leaderboard_launch_agent_id") or 0)
-    except (TypeError, ValueError):
-        agent_id = 0
-    merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
     # MCP launch_spec 发布门禁（软+开关，默认软=不强制 verified）：开=可安装 MCP 条目
     # 发布前必须 verified（真握手成功过）；关=filled/verified 都放行，verified 只是徽标。
     merged["leaderboard_require_verified"] = raw.get("leaderboard_require_verified") is True
-    # 识别后自动验证（默认关）：recognize_item 填完 launch_spec 顺带跑 verify_launch_spec
-    # 写 verified/failed。默认关因为握手可能慢/抖，不该挡识别主流程。
-    merged["leaderboard_auto_verify"] = raw.get("leaderboard_auto_verify") is True
+    # ── 内容源同步（agency-agents / agency-agents-zh / agentscope）──
+    # 每个源独立开关/间隔/ref；默认全关。
+    merged["agency_agents_enabled"] = raw.get("agency_agents_enabled") is True
+    try:
+        aa_hours = int(raw.get("agency_agents_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS)
+    except (TypeError, ValueError):
+        aa_hours = AGENCY_AGENTS_INTERVAL_HOURS
+    merged["agency_agents_interval_hours"] = max(1, min(720, aa_hours))
+    merged["agency_agents_ref"] = str(raw.get("agency_agents_ref") or "").strip()
+    merged["agency_agents_zh_enabled"] = raw.get("agency_agents_zh_enabled") is True
+    try:
+        aaz_hours = int(raw.get("agency_agents_zh_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS)
+    except (TypeError, ValueError):
+        aaz_hours = AGENCY_AGENTS_INTERVAL_HOURS
+    merged["agency_agents_zh_interval_hours"] = max(1, min(720, aaz_hours))
+    merged["agency_agents_zh_ref"] = str(raw.get("agency_agents_zh_ref") or "").strip()
+    merged["agentscope_enabled"] = raw.get("agentscope_enabled") is True
+    try:
+        as_hours = int(raw.get("agentscope_interval_hours") or AGENTSCOPE_INTERVAL_HOURS)
+    except (TypeError, ValueError):
+        as_hours = AGENTSCOPE_INTERVAL_HOURS
+    merged["agentscope_interval_hours"] = max(1, min(720, as_hours))
     return merged
 
 
@@ -144,16 +166,37 @@ async def update_source_config(patch: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             hours = DEFAULT_LEADERBOARD_INTERVAL_HOURS
         merged["leaderboard_sync_interval_hours"] = max(1, min(720, hours))
-    if "leaderboard_launch_agent_id" in patch:
-        try:
-            agent_id = int(patch.get("leaderboard_launch_agent_id") or 0)
-        except (TypeError, ValueError):
-            agent_id = 0
-        merged["leaderboard_launch_agent_id"] = agent_id if agent_id > 0 else 0
     if "leaderboard_require_verified" in patch:
         merged["leaderboard_require_verified"] = patch.get("leaderboard_require_verified") is True
-    if "leaderboard_auto_verify" in patch:
-        merged["leaderboard_auto_verify"] = patch.get("leaderboard_auto_verify") is True
+    # ── 内容源同步（agency-agents / agency-agents-zh / agentscope）──
+    if "agency_agents_enabled" in patch:
+        merged["agency_agents_enabled"] = patch.get("agency_agents_enabled") is True
+    if "agency_agents_interval_hours" in patch:
+        try:
+            aa_hours = int(patch.get("agency_agents_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS)
+        except (TypeError, ValueError):
+            aa_hours = AGENCY_AGENTS_INTERVAL_HOURS
+        merged["agency_agents_interval_hours"] = max(1, min(720, aa_hours))
+    if "agency_agents_ref" in patch:
+        merged["agency_agents_ref"] = str(patch.get("agency_agents_ref") or "").strip()
+    if "agency_agents_zh_enabled" in patch:
+        merged["agency_agents_zh_enabled"] = patch.get("agency_agents_zh_enabled") is True
+    if "agency_agents_zh_interval_hours" in patch:
+        try:
+            aaz_hours = int(patch.get("agency_agents_zh_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS)
+        except (TypeError, ValueError):
+            aaz_hours = AGENCY_AGENTS_INTERVAL_HOURS
+        merged["agency_agents_zh_interval_hours"] = max(1, min(720, aaz_hours))
+    if "agency_agents_zh_ref" in patch:
+        merged["agency_agents_zh_ref"] = str(patch.get("agency_agents_zh_ref") or "").strip()
+    if "agentscope_enabled" in patch:
+        merged["agentscope_enabled"] = patch.get("agentscope_enabled") is True
+    if "agentscope_interval_hours" in patch:
+        try:
+            as_hours = int(patch.get("agentscope_interval_hours") or AGENTSCOPE_INTERVAL_HOURS)
+        except (TypeError, ValueError):
+            as_hours = AGENTSCOPE_INTERVAL_HOURS
+        merged["agentscope_interval_hours"] = max(1, min(720, as_hours))
 
     blob = await _read_config_blob_async()
     blob[_CONFIG_KEY] = merged
@@ -186,10 +229,17 @@ def public_view(source: dict[str, Any], resolved: dict[str, Any]) -> dict[str, A
         ),
         "leaderboard_repo": source.get("leaderboard_repo") or "",
         "leaderboard_boards": source.get("leaderboard_boards") or "",
-        "leaderboard_launch_agent_id": int(source.get("leaderboard_launch_agent_id") or 0),
-        # MCP launch_spec 发布门禁（软+开关，默认软）与识别后自动验证（默认关）。
+        # MCP launch_spec 发布门禁（软+开关，默认软）。
         "leaderboard_require_verified": bool(source.get("leaderboard_require_verified")),
-        "leaderboard_auto_verify": bool(source.get("leaderboard_auto_verify")),
+        # ── 内容源同步（agency-agents / agency-agents-zh / agentscope）──
+        "agency_agents_enabled": bool(source.get("agency_agents_enabled")),
+        "agency_agents_interval_hours": int(source.get("agency_agents_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS),
+        "agency_agents_ref": source.get("agency_agents_ref") or "",
+        "agency_agents_zh_enabled": bool(source.get("agency_agents_zh_enabled")),
+        "agency_agents_zh_interval_hours": int(source.get("agency_agents_zh_interval_hours") or AGENCY_AGENTS_INTERVAL_HOURS),
+        "agency_agents_zh_ref": source.get("agency_agents_zh_ref") or "",
+        "agentscope_enabled": bool(source.get("agentscope_enabled")),
+        "agentscope_interval_hours": int(source.get("agentscope_interval_hours") or AGENTSCOPE_INTERVAL_HOURS),
         "default_leaderboard_repo": DEFAULT_LEADERBOARD_REPO,
         "default_leaderboard_boards": DEFAULT_LEADERBOARD_BOARDS,
         "effective": resolved,

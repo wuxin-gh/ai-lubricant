@@ -1530,6 +1530,84 @@ async def resync_from_repo(_: User = Depends(_require_admin)) -> dict:
     return await bootstrap.resync_from_repo()
 
 
+# ── agency-agents 提示词源同步 ──────────────────────────────────────────────
+#
+# agency-agents 仓库自带结构化清单（frontmatter + divisions.json），确定性转换
+# 273 个角色 agent 为 prompts manifest，直连 merge 导入链路入 prompts 池——不需要
+# agent 猜 README，也省去人工下载 import-prompts.json 手动导入。
+
+@admin_router.post("/admin/marketplace/agency-agents/sync")
+async def sync_agency_agents_route(
+    body: dict = Body(default={}), _: User = Depends(_require_admin)
+) -> dict:
+    """手动同步 agency-agents 提示词源到市场 prompts 模块（merge）。
+
+    body: ``{"ref": "<commit-sha 或 branch>", "flush": true, "dry_run": false}``。
+    默认 pinned commit；``flush`` 忽略缓存重拉 tarball；``dry_run`` 只转换+校验不落库。
+    出网经 proxy_manager（与榜单同步同一链路），出网失败返回 502。
+    """
+    from . import agency_agents_convert
+
+    ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
+    flush = bool(body.get("flush"))
+    dry = bool(body.get("dry_run"))
+    try:
+        return await agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry)
+    except Exception as exc:  # noqa: BLE001 — 出网/解析失败要给人话
+        raise HTTPException(status_code=502, detail=f"agency-agents 同步失败：{exc}") from exc
+
+
+@admin_router.get("/admin/marketplace/agency-agents/last-sync")
+async def agency_agents_last_sync_route(_: User = Depends(_require_admin)) -> dict:
+    """上次同步结果（ran_at / ok / detail），管理端回显用。"""
+    from . import agency_agents_convert
+
+    return agency_agents_convert.last_result()
+
+
+# ── agency-agents-zh（中文社区版，同款换仓库）──
+
+@admin_router.post("/admin/marketplace/agency-agents-zh/sync")
+async def sync_agency_agents_zh_route(
+    body: dict = Body(default={}), _: User = Depends(_require_admin)
+) -> dict:
+    """手动同步 agency-agents-zh 提示词源（中文社区版）。与 agency-agents 同构。"""
+    from . import agency_agents_convert
+
+    ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
+    flush = bool(body.get("flush"))
+    dry = bool(body.get("dry_run"))
+    try:
+        return await agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry, repo="jnMetaCode/agency-agents-zh")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"agency-agents-zh 同步失败：{exc}") from exc
+
+
+@admin_router.get("/admin/marketplace/agency-agents-zh/last-sync")
+async def agency_agents_zh_last_sync_route(_: User = Depends(_require_admin)) -> dict:
+    from . import agency_agents_convert
+    return agency_agents_convert.last_result_zh()
+
+
+# ── agentscope（公开 API 技能源）──
+
+@admin_router.post("/admin/marketplace/agentscope/sync")
+async def sync_agentscope_route(_: User = Depends(_require_admin)) -> dict:
+    """手动同步 agentscope 技能源（公开 API，无需鉴权）。"""
+    from . import agentscope_convert
+
+    try:
+        return await agentscope_convert.sync_agentscope()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"agentscope 同步失败：{exc}") from exc
+
+
+@admin_router.get("/admin/marketplace/agentscope/last-sync")
+async def agentscope_last_sync_route(_: User = Depends(_require_admin)) -> dict:
+    from . import agentscope_convert
+    return agentscope_convert.last_result()
+
+
 # ── consumer: 外部榜单发现视图 ──────────────────────────────────────────────
 #
 # 与上面 GitHub 原文消费侧不同：榜单候选池是数据库表，发布只是把 status 改成
@@ -1742,6 +1820,23 @@ async def unpublish_leaderboard_items(
         raise HTTPException(status_code=400, detail="请至少选择一个条目")
     reverted = await store.unpublish_items(ids)
     return {"unpublished": reverted, "count": len(reverted)}
+
+
+@admin_router.post("/admin/leaderboard/purge")
+async def purge_leaderboard_items(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """清空整个榜单候选池。**破坏性**——旧模型（admin_overrides/rank）数据与新设计
+    不匹配时用，清空后重新同步即按新模型 + 探针重新派生。
+
+    body 必须带 ``{"confirm": "purge"}`` 二次确认，否则 400。
+    """
+    import marketplace_leaderboard_store as store
+
+    if str(body.get("confirm") or "").strip() != "purge":
+        raise HTTPException(status_code=400, detail='需带 {"confirm": "purge"} 二次确认')
+    removed = await store.purge_all()
+    return {"purged": removed, "detail": f"已清空 {removed} 条候选池条目，重新同步后按新模型派生"}
 
 
 @admin_router.post("/admin/leaderboard/items/{item_id}/fill-launch-spec", status_code=202)

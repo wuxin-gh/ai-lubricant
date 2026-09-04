@@ -24,10 +24,16 @@ TASK_ID = uuid.uuid4()
 
 
 class _FilterRecorder:
-    """Stand-in for a Tortoise QuerySet: records filter kwargs and updates."""
+    """Stand-in for a Tortoise QuerySet: records filter kwargs and updates.
 
-    def __init__(self, update_result: int = 1):
+    ``values_list`` is the pre-image read the status-history trail does before
+    each conditional update; it is a separate query on the same stub so the
+    recorder must answer it without counting it as a mutation.
+    """
+
+    def __init__(self, update_result: int = 1, pre_image: str = "dispatching"):
         self.update_result = update_result
+        self.pre_image = pre_image
         self.calls: list[tuple[dict, dict]] = []
 
     def make(self):
@@ -40,6 +46,9 @@ class _FilterRecorder:
             async def update(self, **payload: object) -> int:
                 recorder.calls.append((self._kwargs, payload))
                 return recorder.update_result
+
+            async def values_list(self, *_fields: str, flat: bool = False):
+                return [recorder.pre_image]
 
         def _filter(**kwargs: object):
             return _Query(kwargs)
@@ -215,6 +224,11 @@ async def test_transition_rejects_unknown_target(monkeypatch):
 async def test_persist_duplicate_id_returns_existing_row(monkeypatch):
     service = TaskService()
     existing = _row("received", attempt=1)
+
+    async def next_event_seq(_task_id):
+        return 1
+
+    monkeypatch.setattr(service, "_next_event_seq", next_event_seq)
 
     async def create(**_kw):
         raise IntegrityError()

@@ -592,6 +592,32 @@ def test_loopback_claimed_without_valid_redirect_gets_neutral_page(monkeypatch):
     assert admin._LOOPBACK_NEUTRAL_MESSAGE in resp.body.decode()
 
 
+def test_loopback_state_hint_short_circuits_enumeration(monkeypatch):
+    """回调带 state（spec 塞进 auth_callback_url）→ 只调那个会话，不遍历别的 pending。
+
+    否则多会话并发时回调会挨个问每个会话「这是你的吗」——那就是用户不想要的中间层拦截。
+    这里放两个 pending 会话 s1 / s2，回调带 state=s2，s1 的钩子根本不该被调到。
+    """
+    calls: list = []
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            calls.append(poll_params.get("ticket_id"))
+            if params.get("code") and poll_params.get("ticket_id") == "t2":
+                return {"status": "authorized", "account_data": {"user_name": "neo"}}
+            return None
+
+    rec1 = {"provider": "demo", "status": "pending", "task_type": "device_code", "poll_params": {"ticket_id": "t1"}}
+    rec2 = {"provider": "demo", "status": "pending", "task_type": "device_code", "poll_params": {"ticket_id": "t2"}}
+    _install_loopback(monkeypatch, [("s1", rec1), ("s2", rec2)],
+                      provider=Provider(), provider_cls=Provider)
+    _stub_finalize_deps(monkeypatch)
+
+    asyncio.run(admin.oauth_loopback_callback(_loopback_request({"state": "s2", "code": "c"})))
+
+    assert calls == ["t2"]   # state 命中 s2，s1 没被调
+
+
 def _stub_finalize_deps(monkeypatch) -> list:
     """_finalize_authorized_auth 里真正碰 DB/配置的依赖，测试里全部打桩。
 
@@ -714,6 +740,7 @@ def test_callback_page_success_shows_countdown_and_back_button():
     assert 'id="back" type="button">返回首页<' in html
     assert '"username": "hid_42z"' in html            # 账号名进 payload，由脚本渲染
     assert "ai-lubricant-account-auth" in html        # 父页通知不能丢
+    assert '"notify": true' in html                   # 真实判决才通知父页
     # 按钮回首页；倒计时到点先尝试关窗，关不掉（非脚本开出的窗口）退回首页
     assert "location.replace('/')" in html and "window.close()" in html
     assert "setTimeout(() => window.close(), 900)" not in html
@@ -726,6 +753,25 @@ def test_callback_page_failure_does_not_auto_close():
     assert "授权失败" in html
     assert "const countdown = 0;" in html
     assert "请手动关闭本页" in html
+    assert '"notify": true' in html                   # 失败是对本次授权的判决，要通知父页
+
+
+def test_neutral_page_does_not_notify_parent_or_claim_failure():
+    """中性页（无人认领 / 没有进行中的授权）不是判决：不 postMessage，不写「失败」。
+
+    回归：父页收到 ok:false 会 clearInterval 停掉状态轮询（Channels.tsx 的 message
+    handler），中性页若也发就把一个还能靠 ticket 轮询救回来的会话打死了。
+    """
+    resp = admin._loopback_neutral_page()
+    html = resp.body.decode()
+
+    assert resp.status_code == 400
+    assert "授权失败" not in html
+    assert "没有进行中的授权" in html
+    assert '"notify": false' in html
+    # 中性页没有具体渠道，别渲染「渠道 oauth」这种占位行
+    assert '"provider": ""' in html
+    assert "payload.notify && window.opener" in html
 
 
 def test_callback_page_escapes_script_close_in_message():

@@ -99,7 +99,7 @@
 <li>节点使用专用 OS 用户/容器，限制 Docker socket、sudo、主机目录和网络出口。</li>
 </ul>
 <h3>主密钥与控制面</h3>
-<div class="danger"><strong>node_server_master_key 不可随意轮换</strong>它加密既有 TOTP 凭据；丢失/更换会让节点身份无法解密。必须备份并限制读取。控制面迁移时先停旧实例、同步数据库和主密钥，再启新实例，禁止双 Registry。</div>
+<div class="danger"><strong>NODE_CREDENTIAL_ENCRYPTION_KEY 不可随意轮换</strong>它加密既有 TOTP 凭据；丢失/更换会让节点身份无法解密。必须备份并限制读取。控制面迁移时先停旧实例、同步数据库和主密钥，再启新实例，禁止双 Registry。</div>
 
 <h2 id="tools">6. MCP、CDP 与 Mail 隔离</h2>
 <ul>

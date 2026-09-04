@@ -177,21 +177,45 @@ class TaskUsageStat(Model):
 
 
 class TaskEvent(Model):
-    """Persisted agent event for a task (conversation replay + message state).
+    """State + index for a task's conversation; the content lives in ClickHouse.
 
-    The live SSE stream is fire-and-forget; this row is the durable record so a
-    client can paginate history on reconnect. Agent conversation items are
-    written by node_server's choke point, transport conditions by the gateway,
-    and user_input rows (with their end-to-end delivery state) by the gateway's
-    send path. Raw stdout deltas are not stored, to keep the table bounded.
+    The live SSE stream is fire-and-forget; this table is the durable record so a
+    client can paginate history on reconnect. It is deliberately *not* where the
+    conversation is stored — agent frames are appended to ClickHouse
+    ``task_messages`` and this table keeps one thin row per frame
+    (``kind='item_ref'``, NULL ``payload``) to carry the ordering (``seq``) and
+    the join key (``logical_event_id``). Transport conditions (stage / error /
+    message) and ``user_input`` rows with their end-to-end delivery state keep
+    their small payload inline: they are state, not conversation.
+
+    Splitting it this way is what lets the frame trail be append-only. Content in
+    PostgreSQL forced a read-merge-update per frame — the runtime re-reports an
+    item as it advances, so each report meant reading a growing jsonb blob,
+    folding the new fields onto it, and writing it back — which cost a read per
+    frame and destroyed the trail: a merged row can no longer say what the
+    runtime actually reported, or in what order. The delivery state machine stays
+    here because only PostgreSQL can do a conditional UPDATE; ClickHouse cannot.
+
+    Raw stdout deltas are not stored anywhere, to keep both sides bounded.
     """
 
     id = fields.UUIDField(pk=True)
     task_id = fields.UUIDField()
     seq = fields.BigIntField()  # monotonic per-task sequence for cursor paging
-    kind = fields.CharField(max_length=32)  # output | structured | result | error
+    kind = fields.CharField(max_length=32)  # item_ref | item | stage | error | message
     event_type = fields.CharField(max_length=64, default="")
+    # Conversation content moved to ClickHouse ``task_messages``; this column is
+    # the legacy/fallback home. Non-NULL means "content is here" (rows written
+    # before the split, or written while ClickHouse was unreachable); NULL on an
+    # item row means "content is in ClickHouse, joined by logical_event_id".
+    # Transport rows (stage/error/message) keep their small payload inline —
+    # they are state, not conversation, and belong with the rest of the state.
     payload = fields.JSONField(null=True)
+    # The runtime's stable id for one logical conversation item (a tool call's
+    # tool_use_id, a message's id) — the join key to the ClickHouse frames, and
+    # the key the read side merges on. Several rows share it: the runtime
+    # re-reports an item as it advances and every report is its own frame.
+    logical_event_id = fields.CharField(max_length=128, null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     # 消息投递协议：client_message_id 是发送端生成的端到端幂等键，贯穿
     # 网关 → node_server → 节点 → runtime；delivery_status 记录投递状态机
@@ -212,6 +236,57 @@ class TaskEvent(Model):
     class Meta:
         table = "mc_task_events"
         indexes = (("task_id", "seq"),)
+
+
+class TaskStatusHistory(Model):
+    """Append-only log of every task/message state transition.
+
+    The task surface runs four state machines — ``mc_tasks.status``,
+    ``mc_tasks.workspace_state``, ``mc_tasks.runtime_stage`` and
+    ``mc_task_events.delivery_status`` — and all four are mutable columns written
+    in place by both the gateway and node_server. When a task ended up in a state
+    nobody expected, the only forensics available were the surviving timestamps,
+    from which the path had to be guessed: a task showing ``error`` gave no answer
+    to "did it ever reach processing, and who set error, and why".
+
+    This table is that answer. One row per accepted transition, never updated,
+    never deleted with the task: which machine (``field``), where it came from and
+    went (``from_val`` → ``to_val``), why (``reason``), and which process wrote it
+    (``source``). Writers are best-effort — a failed history insert must never
+    abort the state change it describes — so a missing row means "diagnostics
+    dropped it", not "the transition did not happen".
+
+    ``message_id`` scopes ``delivery_status`` rows to one ``mc_task_events`` row,
+    since a task has many user messages each running its own delivery machine.
+    """
+
+    id = fields.UUIDField(pk=True)
+    task_id = fields.UUIDField()
+    # status | workspace_state | runtime_stage | delivery_status
+    field = fields.CharField(max_length=32)
+    # Empty (not null) when there was no prior value — a first write, or a writer
+    # that could not cheaply read the pre-image. Distinguishing "" from a real
+    # state keeps a replay honest about what it does not know.
+    from_val = fields.CharField(max_length=64, default="")
+    to_val = fields.CharField(max_length=64, default="")
+    # Free-text cause: the dispatch error, the stop request's origin, the runtime
+    # failure text. Rendered to operators, so writers redact credentials.
+    reason = fields.TextField(null=True)
+    # gateway | node — which process observed the transition. The two write the
+    # same columns by design (node_server must close out a task whose browser
+    # never subscribed), so attribution is what separates their trails.
+    source = fields.CharField(max_length=16, default="")
+    # The mc_task_events row this transition belongs to, for delivery_status.
+    # Null for the three task-level machines.
+    message_id = fields.CharField(max_length=64, null=True)
+    delivery_attempt = fields.IntField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_task_status_history"
+        # (task_id, created_at) is the replay query: one task's whole trail in
+        # order. (task_id, field) narrows it to a single machine.
+        indexes = (("task_id", "created_at"), ("task_id", "field"))
 
 
 class TaskVirtualMachine(Model):

@@ -305,6 +305,17 @@ async def lifespan(_app: FastAPI):
             conversation_store.attach_client(_conv_client)
             await conversation_store.seed_message_id()
             logger.info("[conversation_store] ClickHouse ready, schema ensured")
+            # 任务详情页对话内容表。与 agent 对话同库，借用同一个客户端：
+            # 状态/索引留 Postgres mc_task_events，内容 append 到 CH task_messages。
+            # 未启用 CH 时任务侧自动回落到 PG payload 列（见 monkeycode_compat/
+            # task_message_store.py），只是没有 append-only 帧轨迹。
+            try:
+                from monkeycode_compat import task_message_store as _task_msgs
+                await _conv_client.ensure_task_messages_schema()
+                _task_msgs.attach_client(_conv_client)
+                logger.info("[task-messages] ClickHouse ready, schema ensured")
+            except Exception:
+                logger.exception("[task-messages] init failed; task content stays in postgres")
             try:
                 reaped = await conversation_store.reap_stale_streaming_messages()
                 if reaped:

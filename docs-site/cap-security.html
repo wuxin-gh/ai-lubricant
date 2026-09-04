@@ -80,7 +80,7 @@
 <tr><td>TOTP AES-256-GCM 封存</td><td>onboard 发唯一 node_id 与 secret，服务端封存；认证带重放缓存，同一验证码不能复用</td></tr>
 <tr><td>统一 permission_denied</td><td>未知/撤销/错误/重放统一返回，避免身份枚举</td></tr>
 <tr><td>必须审批</td><td>未 approved 的节点即使连上也不参与调度，可随时撤销</td></tr>
-<tr><td>主密钥管理</td><td><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失即失效；迁移控制面禁止双 Registry</td></tr>
+<tr><td>主密钥管理</td><td><code>NODE_CREDENTIAL_ENCRYPTION_KEY</code> 加密既有 TOTP 凭据，丢失即失效；迁移控制面禁止双 Registry</td></tr>
 <tr><td>高权限能力治理</td><td>浏览器终端等价于节点用户 shell；management 可创建/删除 execution；节点代理限制目标地址防 SSRF</td></tr>
 </tbody></table></div>
 

@@ -32,11 +32,10 @@
 <h2 id="login">1. 首次登录与管理员身份</h2>
 <p>管理端统一入口为 <code>/manager</code>。认证优先使用平台用户 session 中的 <code>role=admin</code>；<code>/manager/login</code> 是尚无管理员用户或兼容层异常时的 break-glass 单密码入口。</p>
 <h3>引导平台管理员</h3>
-<pre><code>[ai_lubricant]
-compat_enabled = true
-bootstrap_admin_email = admin@example.com
-bootstrap_admin_password = &lt;强密码&gt;
-bootstrap_admin_name = admin</code></pre>
+<pre><code>AI_LUBRICANT_COMPAT_ENABLED=true
+AI_LUBRICANT_BOOTSTRAP_ADMIN_EMAIL=admin@example.com
+AI_LUBRICANT_BOOTSTRAP_ADMIN_PASSWORD=&lt;强密码&gt;
+AI_LUBRICANT_BOOTSTRAP_ADMIN_NAME=admin</code></pre>
 <p>引导是幂等的：相同邮箱已存在则跳过，重启不会重置密码。创建后从 .env 移除明文密码并转入 Secret 管理。</p>
 <div class="danger"><strong>应急管理员首次提交即设密码</strong>旧管理配置没有 <code>password_hash</code> 时，第一次向 <code>/admin/login</code> 提交的密码会成为初始管理员密码。部署初期先限制来源，由可信管理员访问 <code>/manager/login</code> 设置强密码，再开放管理入口。</div>
 

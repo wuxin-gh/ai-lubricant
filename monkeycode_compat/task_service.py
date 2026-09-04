@@ -22,10 +22,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit, urlparse
 from loguru import logger
 from tortoise.exceptions import IntegrityError
 
-from .models_task import ProjectTask, Task, TaskEvent, TaskNodeBinding, TaskUsageStat, TaskVirtualMachine
+from .models_task import (
+    ProjectTask,
+    Task,
+    TaskEvent,
+    TaskNodeBinding,
+    TaskStatusHistory,
+    TaskUsageStat,
+    TaskVirtualMachine,
+)
 from .node_client import NodeServerUnavailable, get_local_node_client
 from .node_client.errors import Code, RPCError
 from .nodes_service import NodesServiceError, nodes_service
+from . import task_message_store
 
 # cli_name → agent-compose session provider. The dispatch session REQUIRES a
 # provider (the node rejects an empty one); map the C-side CLI choice onto the
@@ -769,6 +778,10 @@ class TaskService:
             bootstrap_content_hash=bootstrap_content_hash,
             log_store=req.get("log_store") or None,
         )
+        # Seed the replay trail with the task's birth state, so a later
+        # ``pending → …`` transition has something to hang off and a trail read
+        # never has to infer "it must have started at pending".
+        await self._record_status_transition(task.id, "status", "pending", reason="create_task")
         # ProjectTask binding (model/git/branch/cli). Stored regardless of
         # whether the session is actually dispatched. Image binding was removed:
         # the runtime is now a chosen node, not a server-defined image, so
@@ -813,6 +826,9 @@ class TaskService:
             except ValueError as exc:
                 task.status = "error"
                 await task.save(update_fields=["status", "updated_at"])
+                await self._record_status_transition(
+                    task.id, "status", "error", frm="pending", reason=str(exc)
+                )
                 reason = str(exc)
                 # 子 Key 白名单越权（动态消息）与不支持的策略码需带具体原因透出，
                 # 不能被兜底成 parent_api_key_invalid 丢掉语义。
@@ -834,6 +850,9 @@ class TaskService:
                 task.api_key_id = None
                 task.status = "error"
                 await task.save(update_fields=["api_key_id", "status", "updated_at"])
+                await self._record_status_transition(
+                    task.id, "status", "error", frm="pending", reason="api_key creation failed"
+                )
                 await self._refresh_api_key_snapshot()
                 raise
             # Must happen before dispatch: the node starts issuing /v1 requests
@@ -908,10 +927,15 @@ class TaskService:
         # 条件更新抢占派发权（pending → dispatching）。抢不到说明恢复 worker 已
         # 接管该行：后台派发照常发起——节点按 session_id 幂等采纳重复派发
         # （node_server 的 "already exists" 分支），不会产生两个 runtime。
-        await Task.filter(id=task.id, workspace_state="pending").update(
+        claimed = await Task.filter(id=task.id, workspace_state="pending").update(
             workspace_state="dispatching", updated_at=_utcnow()
         )
         task.workspace_state = "dispatching"
+        if claimed:
+            await self._record_status_transition(
+                task.id, "workspace_state", "dispatching", frm="pending",
+                reason="create dispatch claimed",
+            )
         # 首条消息提前落库（delivery_status='pending'）。_dispatch_created_task
         # 随后用同一个幂等键再 persist（IntegrityError → 返回已有行）并 claim，
         # 与用户手动发送/恢复 worker 的补偿投递收敛为一次真正投递。键要写回
@@ -1006,6 +1030,8 @@ class TaskService:
             task.node_session_id = session_id
             if review_lease_id:
                 await self._record_review_session_id(review_lease_id, session_id)
+            prev_workspace_state = task.workspace_state
+            prev_status = task.status
             task.workspace_state = "ready"
             # DispatchSession has no prompt slot. Non-empty content is the
             # first turn; empty content intentionally leaves the interactive
@@ -1053,7 +1079,17 @@ class TaskService:
                 workspace_state="ready",
                 updated_at=_utcnow(),
             )
-            if not updated:
+            if updated:
+                await self._record_status_transition(
+                    task.id, "workspace_state", "ready",
+                    frm=prev_workspace_state, reason="session dispatched",
+                )
+                await self._record_status_transition(
+                    task.id, "status", task.status,
+                    frm=prev_status, reason="dispatch ready" if pushed_first_turn else "ready idle",
+                )
+            else:
+                # 输了写句柄竞争：以 DB 为准重读，不额外记录历史（赢家已记）。
                 fresh = await Task.get_or_none(id=task.id)
                 if fresh is not None:
                     task.node_session_id = fresh.node_session_id
@@ -1573,10 +1609,23 @@ class TaskService:
         snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
         snapshot["dispatch_error"] = (message or "节点控制面暂不可用")[:1000]
         task.config_snapshot = snapshot
+        prev_workspace_state = task.workspace_state
+        prev_status = task.status
         task.workspace_state = "dispatch_failed"
         task.status = "error" if terminal else "pending"
         await task.save(
             update_fields=["config_snapshot", "workspace_state", "status", "updated_at"]
+        )
+        # Both machines moved in one save; record them separately so a trail read
+        # can ask "when did workspace_state fail?" independently of the status the
+        # failure was classified as (retryable → pending, permanent → error).
+        await self._record_status_transition(
+            task.id, "workspace_state", "dispatch_failed",
+            frm=prev_workspace_state, reason=snapshot["dispatch_error"],
+        )
+        await self._record_status_transition(
+            task.id, "status", task.status, frm=prev_status,
+            reason=("terminal: " if terminal else "retryable: ") + snapshot["dispatch_error"],
         )
         if terminal:
             await self._park_task_api_key(task)
@@ -2318,8 +2367,12 @@ class TaskService:
         # Stopping a task tears down only its live runtime. The placement and
         # workspace remain so the task can resume without re-creating its environment.
         await self._stop_runtime(task)
+        prev = task.status
         task.status = "stopped"
         await task.save(update_fields=["status", "updated_at"])
+        await self._record_status_transition(
+            task.id, "status", "stopped", frm=prev, reason="user stop",
+        )
         # Stop = temporary pause: tear down the live runtime, then disable the
         # task principal so its MCP grants cannot be used while the task is idle.
         await self._disable_task_mcp_principal(task)
@@ -2335,8 +2388,7 @@ class TaskService:
         # outlive the task they were minted for.
         await self._delete_task_mcp_principal(task)
         await ProjectTask.filter(task_id=task.id).delete()
-        await TaskVirtualMachine.filter(task_id=task.id).delete()
-        # Legacy cleanup: older builds pinned an exclusive TaskNodeBinding per
+        await TaskVirtualMachine.filter(task_id=task.id).delete()        # Legacy cleanup: older builds pinned an exclusive TaskNodeBinding per
         # task. The occupation model is gone, but drop any leftover row so a
         # migrated DB does not keep stale rows around.
         await TaskNodeBinding.filter(task_id=task.id).delete()
@@ -2505,10 +2557,16 @@ class TaskService:
                 delivery_attempt=attempt + 1,
             )
             if updated:
+                prev_status = status
                 row.delivery_status = "pending"
                 row.delivery_attempt = attempt + 1
                 attempt += 1
                 status = "pending"
+                await self._record_status_transition(
+                    row.task_id, "delivery_status", "pending",
+                    frm=prev_status, reason="explicit retry",
+                    message_id=row.client_message_id, delivery_attempt=attempt,
+                )
         if status == "pending":
             # 原子领取：只有一个请求能把 pending → dispatching。
             claimed = await TaskEvent.filter(
@@ -2516,6 +2574,11 @@ class TaskService:
             ).update(delivery_status="dispatching", started_at=_utcnow())
             if claimed:
                 row.delivery_status = "dispatching"
+                await self._record_status_transition(
+                    row.task_id, "delivery_status", "dispatching",
+                    frm="pending", reason="claimed for dispatch",
+                    message_id=row.client_message_id, delivery_attempt=attempt,
+                )
                 return "pending", attempt
         # 领取没赢（或不是 pending）：读一次最新状态决定行为。failed/cancelled
         # 并发重试有一个特殊窗口：另一个进程刚把它改成 pending、还没领取；本请求
@@ -2696,8 +2759,12 @@ class TaskService:
                 # 首条对话报告成失败。下次消息/刷新仍可再次尝试补齐。
                 logger.warning("[monkeycode-compat] failed to backfill title for task {}", task.id)
         if task.status != "processing":
+            prev = task.status
             task.status = "processing"
             await task.save(update_fields=["status", "last_active_at", "updated_at"])
+            await self._record_status_transition(
+                task.id, "status", "processing", frm=prev, reason="turn delivered",
+            )
         else:
             await task.save(update_fields=["last_active_at", "updated_at"])
         return {"accepted": result.get("accepted", True), "task_id": str(task.id)}
@@ -2899,6 +2966,7 @@ class TaskService:
                 if kind == "result":
                     succeeded = event.get("success") is True and int(event.get("exit_code") or 0) == 0
                     terminal_status = "finished" if succeeded else "error"
+                    prev_status = task.status
                     updated = await Task.filter(
                         id=task.id, status__not_in=("finished", "error")
                     ).update(status=terminal_status)
@@ -2910,27 +2978,34 @@ class TaskService:
                             [task.id],
                         )
                         task.status = terminal_status
+                        node_reason = _runtime_failure_reason(
+                            str(event.get("error") or ""),
+                            int(event.get("exit_code") or 0),
+                        ) if not succeeded else None
+                        await self._record_status_transition(
+                            task.id, "status", terminal_status, frm=prev_status,
+                            reason=node_reason or "node result success",
+                        )
                         if not succeeded:
                             # Carry the node's reason to the UI. Without this the
                             # detail page can only say "失败" with no cause, which
                             # is useless to the person who has to fix it.
-                            await self._record_runtime_error(
-                                task,
-                                _runtime_failure_reason(
-                                    str(event.get("error") or ""),
-                                    int(event.get("exit_code") or 0),
-                                ),
-                            )
+                            await self._record_runtime_error(task, node_reason or "")
                         await self._disable_task_mcp_principal(task)
                         # finished/error parks the task child key too: the LLM
                         # gateway must refuse it until the task resumes.
                         await self._park_task_api_key(task)
                 elif kind == "error" and task.status != "error":
+                    prev_status = task.status
                     updated = await Task.filter(
                         id=task.id, status__not_in=("finished", "error")
                     ).update(status="error")
                     if updated:
                         task.status = "error"
+                        await self._record_status_transition(
+                            task.id, "status", "error", frm=prev_status,
+                            reason=str(event.get("error") or "") or "stream error frame",
+                        )
                         await self._disable_task_mcp_principal(task)
                         await self._park_task_api_key(task)
                 yield event
@@ -2959,9 +3034,67 @@ class TaskService:
             return
 
     async def _next_event_seq(self, task_id: uuid.UUID) -> int:
-        """Monotonic per-task sequence; starts at 1."""
-        last = await TaskEvent.filter(task_id=task_id).order_by("-seq").first()
-        return (last.seq + 1) if last else 1
+        """Monotonic per-task sequence; starts at 1.
+
+        Uses the shared ``mc_task_events_seq`` PG SEQUENCE so allocation is
+        atomic across the gateway and node_server (both write
+        ``mc_task_events``). Previously ``MAX(seq)+1`` raced across two
+        connections, producing duplicate seqs that broke the ``(seq, id)``
+        paging cursor (rows repeated or skipped at a page boundary inside a
+        tie). The value is globally unique + monotonic; per-task it is not
+        contiguous once other tasks consume seqs, but the ``seq < before``
+        cursor only needs monotonic + unique, which holds. ``task_id`` is
+        kept for the signature; it no longer scopes the allocation.
+        """
+        from tortoise.connection import connections
+
+        rows = await connections.get("default").execute_query_dict(
+            "SELECT nextval('mc_task_events_seq')"
+        )
+        return int(rows[0]["nextval"])
+
+    async def _record_status_transition(
+        self,
+        task_id: uuid.UUID | str,
+        field: str,
+        to_val: str,
+        *,
+        frm: str = "",
+        reason: str | None = None,
+        message_id: str | None = None,
+        delivery_attempt: int | None = None,
+    ) -> None:
+        """Append one accepted state transition to ``mc_task_status_history``.
+
+        Four state machines (``status``, ``workspace_state``, ``runtime_stage``,
+        ``delivery_status``) are all mutable columns updated in place, so a task
+        that ended somewhere unexpected left no path behind — only surviving
+        timestamps to guess from. Every writer calls this right after its UPDATE
+        lands so the path is replayable: which machine moved, from where to where,
+        why, and (via ``source='gateway'``) which process moved it.
+
+        Strictly best-effort and never raises: diagnostics must not abort the
+        state change they describe. Call it only when the transition actually
+        took effect — for conditional updates that means after checking the
+        affected-row count, so history does not claim moves the machine rejected.
+        """
+        try:
+            await TaskStatusHistory.create(
+                id=uuid.uuid4(),
+                task_id=task_id if isinstance(task_id, uuid.UUID) else uuid.UUID(str(task_id)),
+                field=field[:32],
+                from_val=(frm or "")[:64],
+                to_val=(to_val or "")[:64],
+                reason=(reason or None),
+                source="gateway",
+                message_id=(message_id or None),
+                delivery_attempt=delivery_attempt,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "[monkeycode-compat] status history {} {}→{} for task {} not recorded",
+                field, frm or "?", to_val, task_id,
+            )
 
     async def _persist_user_input_item(
         self,
@@ -2974,10 +3107,18 @@ class TaskService:
         """Append the user's turn to the conversation trail.
 
         The runtime never echoes user input — it only reports what the agent did.
-        So the user's own message has to be recorded here, in the same
-        ``mc_task_events`` timeline and the same normalized ``item`` shape the
-        node writes agent items in. Without it a reopened task shows answers with
-        no questions above them.
+        So the user's own message has to be recorded here, in the same timeline
+        and the same normalized ``item`` shape the node writes agent items in.
+        Without it a reopened task shows answers with no questions above them.
+
+        Content goes to ClickHouse ``task_messages`` and the PostgreSQL row keeps
+        state + index: ``client_message_id``, ``logical_event_id`` (the join key),
+        the delivery state machine, and its timestamps. The machine has to stay in
+        PostgreSQL — it advances by conditional UPDATE, which ClickHouse cannot
+        do — and the content has to leave, so a long conversation stops growing
+        the table the machine is queried from. If ClickHouse is unavailable the
+        payload is written inline instead, and the row is then indistinguishable
+        from a pre-split one; the read path handles both without branching.
 
         ``client_message_id`` is the sender-minted end-to-end idempotency key
         (partial unique index ``uq_mc_task_events_client_message_id`` guards it);
@@ -2994,17 +3135,26 @@ class TaskService:
             raise ValueError("content_required")
         seq = await self._next_event_seq(task_id)
         item_id = client_message_id or f"user:{seq}"
+        item = {"id": item_id, "type": "user_input", "text": text}
+        stored_in_clickhouse = await task_message_store.insert_row(
+            task_message_store.build_row(
+                task_id=str(task_id),
+                logical_event_id=item_id,
+                seq=seq,
+                item_type="user_input",
+                item=item,
+            )
+        )
         try:
             return await TaskEvent.create(
                 id=uuid.uuid4(),
                 task_id=task_id,
                 seq=seq,
-                kind="item",
+                # 'item_ref' = content in ClickHouse; 'item' = content inline here.
+                kind="item_ref" if stored_in_clickhouse else "item",
                 event_type="user_input",
-                payload={
-                    "item": {"id": item_id, "type": "user_input", "text": text},
-                    "agent_id": "",
-                },
+                logical_event_id=item_id,
+                payload=None if stored_in_clickhouse else {"item": item, "agent_id": ""},
                 client_message_id=client_message_id or None,
                 delivery_status=delivery_status if client_message_id else None,
                 delivery_attempt=1,
@@ -3016,6 +3166,10 @@ class TaskService:
             # Legacy NULL-id rows are outside the partial unique index: an
             # IntegrityError there is unrelated and must not collapse onto an
             # arbitrary NULL-id row.
+            # The ClickHouse row inserted above is harmless on this path: it
+            # carries the same logical_event_id and seq as the first attempt's,
+            # so ReplacingMergeTree(version=seq) collapses the pair on merge and
+            # FINAL reads see one frame either way.
             if not client_message_id:
                 raise
             existing = await TaskEvent.get_or_none(
@@ -3025,21 +3179,9 @@ class TaskService:
                 return existing
             raise
 
-    # 允许的投递状态迁移（from → to）。任意未列出的迁移都会被条件 UPDATE 拒绝，
-    # 这让重复/乱序的 ACK（SSE 重放、旧事件迟到）无法把状态推回去。
-    # dispatching 是投递中的临时态：只有一个请求能把 pending → dispatching
-    # （数据库原子领取，多 API 进程也幂等）；节点 ACK 后推进 received，
-    # 投递失败回落 failed。卡在 dispatching 超过 _DISPATCHING_STALE_SECONDS
-    # 视为投递结果未知（进程崩溃/超时），允许同 ID 重新领取——真正的去重
-    # 由节点与 runtime 的 message-id 幂等兜底，不会执行两遍。
-    _MESSAGE_STATUS_TRANSITIONS: dict[str, tuple[str, ...]] = {
-        "pending": ("dispatching", "failed", "cancelled"),
-        "dispatching": ("received", "failed"),
-        "received": ("running", "completed", "failed", "cancelled"),
-        "running": ("completed", "failed", "cancelled"),
-        "failed": ("pending", "completed"),  # pending=同 ID 重试重新入队；completed=报错后又正常收尾的轮次，终局帧为准
-        "cancelled": ("pending",),  # 同 ID 重试重新入队
-    }
+    # Allowed delivery-status transitions live in the shared module so the
+    # gateway and node control service can never drift apart.
+    from .message_status_machine import MESSAGE_STATUS_TRANSITIONS as _MESSAGE_STATUS_TRANSITIONS
 
     _DISPATCHING_STALE_SECONDS = 120
 
@@ -3059,6 +3201,12 @@ class TaskService:
         between the SSE consumer and the send path can never regress the state
         machine. Terminal states (completed/cancelled/failed) are only left by
         an explicit same-id re-send (→ pending). Returns whether the row moved.
+
+        A move is appended to ``mc_task_status_history`` so a stuck message can be
+        replayed after the fact. The pre-image is read before the update (same
+        connection, cheap indexed lookup) purely for that trail; the update itself
+        stays conditional on ``from_states`` and is what actually gates the move,
+        so a lost race just means history records the state it saw.
         """
         # Reverse index: which states may transition INTO to_status.
         from_states = [
@@ -3078,6 +3226,9 @@ class TaskService:
             payload["completed_at"] = now
         if failure_reason is not None:
             payload["failure_reason"] = failure_reason
+        previous = await TaskEvent.filter(
+            task_id=task_id, client_message_id=client_message_id
+        ).values_list("delivery_status", flat=True)
         updated = await TaskEvent.filter(
             task_id=task_id,
             client_message_id=client_message_id,
@@ -3086,6 +3237,16 @@ class TaskService:
             **({"delivery_attempt": int(delivery_attempt)} if delivery_attempt else {}),
             delivery_status__in=from_states,
         ).update(**payload)
+        if updated > 0:
+            await self._record_status_transition(
+                task_id,
+                "delivery_status",
+                to_status,
+                frm=str(previous[0] or "") if previous else "",
+                reason=failure_reason,
+                message_id=client_message_id,
+                delivery_attempt=int(delivery_attempt) if delivery_attempt else None,
+            )
         return updated > 0
 
     async def _persist_task_event(self, task_id: uuid.UUID, event: dict) -> None:
@@ -3144,12 +3305,19 @@ class TaskService:
         by passing the oldest seq seen so far. Returns rows oldest-first for
         direct render, plus the next cursor.
 
-        ``id`` breaks ties in the ordering. ``seq`` is allocated as ``MAX+1`` by
-        more than one writer, so two rows can share a value; with only ``seq`` to
-        sort by, Postgres was free to return tied rows in a different order on
-        each query, and a page boundary landing inside a tie could repeat a row on
-        the next page or skip it. Sorting by ``(seq, id)`` makes the sequence
-        total, so paging over it is stable even when seq values collide.
+        PostgreSQL is paged, not ClickHouse, because it is the *ordered index* over
+        everything a replay must show: conversation frames sit interleaved with
+        transport rows (stage / error / message) that exist only here, so paging the
+        content store would silently drop them from history. What ClickHouse
+        supplies is the content for the ``item_ref`` rows on the page, fetched in one
+        batch by ``logical_event_id``.
+
+        ``id`` breaks ties in the ordering. ``seq`` now comes from a shared
+        ``mc_task_events_seq`` sequence so ties no longer occur, but rows written
+        before that change can still share a value; with only ``seq`` to sort by,
+        Postgres was free to return tied rows in a different order on each query,
+        and a page boundary landing inside a tie could repeat a row on the next
+        page or skip it. Sorting by ``(seq, id)`` keeps paging stable over them.
         """
         task = await self._owned_task(user_id, task_id, role)
         if task is None:
@@ -3160,25 +3328,93 @@ class TaskService:
             query = query.filter(seq__lt=before)
         rows = await query.order_by("-seq", "-id").limit(limit)
         rows_list = [r for r in rows]
-        ordered = list(reversed(rows_list))  # oldest-first for render
+        # The cursor advances over raw rows, before any collapsing below, so a
+        # page always consumes exactly ``limit`` rows of the index and the caller
+        # cannot loop forever on a page that collapsed to fewer items.
         next_before = rows_list[-1].seq if len(rows_list) == limit else None
-        return {
-            "rows": [
+        ordered = list(reversed(rows_list))  # oldest-first for render
+
+        contents = await self._load_frame_contents(task.id, ordered)
+        seen_logical: set[str] = set()
+        out: list[dict] = []
+        for r in ordered:
+            logical = str(r.logical_event_id or "")
+            payload = r.payload
+            if payload is None and logical:
+                # Content lives in ClickHouse. Every frame of this logical item is
+                # merged, not just the ones whose seq fell inside this page — a
+                # page boundary between a tool call's opening and closing frame
+                # would otherwise render an untitled card missing its input.
+                payload = contents.get(logical)
+                if payload is None:
+                    # ClickHouse unreachable or the frame never landed. Say so
+                    # rather than dropping the turn: an empty gap in a transcript
+                    # reads as data loss, a marked one reads as a degraded store.
+                    payload = {
+                        "item": {
+                            "id": logical,
+                            "type": r.event_type or "agent_message",
+                            "content_unavailable": True,
+                        },
+                        "agent_id": "",
+                        "logical_event_id": logical,
+                    }
+            if logical:
+                # One entry per logical item. Append-only means the index holds a
+                # row per frame, and each resolves to the same merged content, so
+                # emitting them all would repeat the bubble once per frame. The
+                # first (lowest seq) row wins, which places the item where it
+                # started in the conversation.
+                if logical in seen_logical:
+                    continue
+                seen_logical.add(logical)
+            out.append(
                 {
                     "seq": r.seq,
                     "kind": r.kind,
                     "event_type": r.event_type,
-                    "payload": self._backfill_canonical_envelope(r.payload),
+                    "logical_event_id": r.logical_event_id,
+                    "payload": self._backfill_canonical_envelope(payload),
                     "client_message_id": r.client_message_id,
                     "delivery_status": r.delivery_status,
                     "delivery_attempt": int(r.delivery_attempt or 1),
                     "failure_reason": r.failure_reason,
                     "created_at": r.created_at.isoformat() if r.created_at else None,
                 }
-                for r in ordered
-            ],
-            "next_before": next_before,
-        }
+            )
+        return {"rows": out, "next_before": next_before}
+
+    @staticmethod
+    async def _load_frame_contents(task_id: uuid.UUID, rows: list) -> dict[str, dict]:
+        """Merge the ClickHouse frames behind a page's ``item_ref`` rows.
+
+        Only rows with a NULL ``payload`` need it — a non-NULL payload means the
+        content is inline (written before the split, or while ClickHouse was
+        down), and re-fetching it would be both wasteful and wrong. Returns
+        ``logical_event_id`` → merged envelope; a missing key means the content
+        could not be loaded, which the caller renders as unavailable rather than
+        as an empty turn.
+        """
+        wanted = [
+            str(r.logical_event_id)
+            for r in rows
+            if r.payload is None and r.logical_event_id
+        ]
+        if not wanted:
+            return {}
+        try:
+            grouped = await task_message_store.fetch_by_logical_ids(str(task_id), wanted)
+        except Exception:  # noqa: BLE001
+            # fetch_by_logical_ids already degrades internally; this is the
+            # backstop so a replay never fails outright on a content-store fault.
+            logger.exception("[monkeycode-compat] task {} frame content load failed", task_id)
+            return {}
+        merged: dict[str, dict] = {}
+        for logical, frames in grouped.items():
+            envelope = task_message_store.merge_frames(frames)
+            if envelope is not None:
+                merged[logical] = envelope
+        return merged
 
     @staticmethod
     def _backfill_canonical_envelope(payload: object) -> object:

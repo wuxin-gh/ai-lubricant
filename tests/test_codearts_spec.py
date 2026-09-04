@@ -64,19 +64,26 @@ def test_account_schema_declares_device_code_mode(channel_cls):
 
 
 def test_begin_device_flow_uses_port_from_auth_context(channel_cls):
-    """回调端口跟框架给的浏览器 origin 走，不再是渠道写死的 0。"""
+    """回调端口跟框架给的浏览器 origin 走，不再是渠道写死的 0。默认 vscode-codebot 身份。"""
     from urllib.parse import parse_qs, urlsplit
 
     p = channel_cls(username="u", password="")
-    ctx = {"origin": "http://127.0.0.1:8001", "port": 8001, "state": "s",
+    ctx = {"origin": "http://127.0.0.1:8001", "port": 8001, "state": "s1",
            "callback_url": "http://127.0.0.1:8001/admin/providers/codearts-test/accounts/auth/callback"}
     result = _run(p.begin_device_flow(ctx))
 
     assert result["task_type"] == "device_code"
     query = parse_qs(urlsplit(result["auth_url"]).query)
     assert query["port"] == ["8001"]
-    assert query["code_challenge_method"] == ["S256"]
-    assert len(query["ticket_id"][0]) == 32
+    # 默认身份 = vscode-codebot：SHA-256 / UUID ticket / 显式 auth_callback_url
+    assert query["code_challenge_method"] == ["SHA-256"]
+    assert query["uri_scheme"] == ["vscode-codebot"]
+    assert query["client_id"] == ["vscode-codebot"]
+    assert query["plugin-name"] == ["snap_vscode"]
+    assert query["theme"] == ["2"]
+    # auth_callback_url 里塞了 state：portal 若原样带回来，后端直接按 state 命中会话
+    assert query["auth_callback_url"] == ["http://127.0.0.1:8001/oauth/callback?state=s1"]
+    assert len(query["ticket_id"][0]) == 36   # UUID4 含 dash
     # 第二阶段换码要用同一个 port 拼 redirect_uri
     assert result["poll_params"]["port"] == 8001
     assert len(result["poll_params"]["code_verifier"]) >= 43
@@ -91,7 +98,37 @@ def test_begin_device_flow_without_context_degrades_to_port_zero(channel_cls):
 
     p = channel_cls(username="u", password="")
     result = _run(p.begin_device_flow(None))
-    assert parse_qs(urlsplit(result["auth_url"]).query)["port"] == ["0"]
+    query = parse_qs(urlsplit(result["auth_url"]).query)
+    assert query["port"] == ["0"]
+    # port=0 时不带显式回调地址（and port 短路，避免拼成 127.0.0.1:0）
+    assert "auth_callback_url" not in query
+
+
+def test_begin_device_flow_codearts_profile_uses_legacy_shape(channel_cls):
+    """auth_client=codearts 走旧身份：S256 / 32-hex ticket / 不带 auth_callback_url。"""
+    from urllib.parse import parse_qs, urlsplit
+
+    p = channel_cls(username="u", password="", auth_client="codearts")
+    result = _run(p.begin_device_flow({"port": 8001}))
+    query = parse_qs(urlsplit(result["auth_url"]).query)
+    assert query["code_challenge_method"] == ["S256"]
+    assert query["uri_scheme"] == ["codearts"]
+    assert query["client_id"] == ["codearts"]
+    assert query["plugin-name"] == ["snap_AIIDE"]
+    assert query["theme"] == ["dark"]
+    assert "auth_callback_url" not in query
+    assert len(query["ticket_id"][0]) == 32   # 32 hex
+
+
+def test_account_schema_declares_auth_client_default_vscode(channel_cls):
+    """account_schema 声明 auth_client 下拉，默认 vscode-codebot，保留 codearts。"""
+    schema = channel_cls.account_schema()
+    field = next(f for f in schema["fields"] if f["key"] == "auth_client")
+    assert field["type"] == "select"
+    assert field["default_value"] == "vscode-codebot"
+    assert {opt["value"] for opt in field["options"]} == {"vscode-codebot", "codearts"}
+    # 字段要能挂成实例属性并随授权落库，否则刷新时读不到身份
+    assert "auth_client" in channel_cls.ACCOUNT_FIELDS
 
 
 def test_loopback_first_stage_claims_by_ticket_id(channel_cls):
@@ -119,17 +156,57 @@ def test_loopback_first_stage_ignores_other_sessions_ticket(channel_cls):
 
 
 def test_loopback_second_stage_requires_matching_portal_secret(channel_cls):
-    """没经过第一阶段（无 portal_secret）时，光有 code 不换码——防抢别人的回调。"""
+    """两阶段形态：经过 stage-1（portal_secret_saved 非空）后，code 回调的 secret 必须
+    与回填值相等才换码——防别的会话抢回调。直回调形态（无 portal_secret_saved）在
+    下一条用例里单独覆盖。"""
     p = channel_cls(username="u", password="")
+    # 经历过 stage-1：portal_secret_saved 已回填，回调 secret 对不上 → 不换
     outcome = _run(p.handle_loopback_callback(
-        {"code": "auth-code", "secret": "portal-secret"},
-        {"ticket_id": "t" * 32, "secret": "local", "code_verifier": "v", "port": 8001}))
-    assert outcome is None
-
-    outcome2 = _run(p.handle_loopback_callback(
         {"code": "auth-code", "secret": "wrong-secret"},
         {"ticket_id": "t" * 32, "portal_secret": "portal-secret", "code_verifier": "v", "port": 8001}))
-    assert outcome2 is None
+    assert outcome is None
+
+
+def test_loopback_direct_callback_exchanges_code_without_secret_handshake(channel_cls, monkeypatch):
+    """vscode-codebot 直回调形态：portal 登录完直接带 code 回来，没有 secret 握手。
+    portal_secret_saved 为空时只要 code 在就换码——这是「回调来了就处理」的简单模型，
+    单会话场景；不再强求 portal_secret 握手。"""
+    captured: dict = {}
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            return ('{"user_id":"uid","user_name":"neo","domain_id":"did",'
+                    '"refresh_token":"rt","credentials":{"access_key_id":"AK",'
+                    '"secret_access_key":"SK","security_token":"ST",'
+                    '"expiration":"2030-01-01T00:00:00Z"}}')
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            captured["url"] = url
+            captured["form"] = dict(data or {})
+            return FakeResponse()
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    p = channel_cls(username="u", password="")   # 默认 vscode-codebot 身份
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k: FakeSession())
+
+    # 没有 portal_secret_saved（直回调），回调只带 code → 直接换码
+    outcome = _run(p.handle_loopback_callback(
+        {"code": "auth-code"},
+        {"ticket_id": "t" * 32, "code_verifier": "verifier-value", "port": 8001}))
+
+    assert outcome["status"] == "authorized"
+    assert outcome["account_data"]["user_name"] == "neo"
+    assert outcome["account_data"]["auth_client"] == "vscode-codebot"
+    assert captured["form"]["code"] == "auth-code"
+    assert captured["form"]["client_id"] == "vscode-codebot"
 
 
 def test_loopback_second_stage_exchanges_code(channel_cls, monkeypatch):
@@ -180,8 +257,10 @@ def test_loopback_second_stage_exchanges_code(channel_cls, monkeypatch):
     assert data["access_key_id"] == "AK"
     assert data["refresh_token"] == "rt"
     assert data["code_verifier"] == "verifier-value"   # 刷新凭证要用登录时那份
+    assert data["auth_client"] == "vscode-codebot"     # 身份随号落库，刷新时同源
     assert captured["form"]["grant_type"] == "authorization_code"
     assert captured["form"]["code"] == "auth-code"
+    assert captured["form"]["client_id"] == "vscode-codebot"   # 与 authorize 必须一致
     assert captured["form"]["redirect_uri"] == "http://127.0.0.1:8001/oauth/callback"
     assert captured["headers"]["DPoP"]                  # RFC 9449 证明头必带
     assert "/v1/oauth2/tokens" in captured["url"]
@@ -206,3 +285,7 @@ def test_source_keeps_protocol_landmarks():
     # port 不再写死 0
     assert '"port": 0' not in _SOURCE
     assert 'ctx.get("port")' in _SOURCE
+    # 两种身份都在，且默认是 vscode-codebot（对齐官方 VSCode 插件 authorize 形态）
+    for token in ("snap_vscode", "26.8.203", "snap_AIIDE", "auth_callback_url"):
+        assert token in _SOURCE, token
+    assert '_DEFAULT_AUTH_PROFILE = "vscode-codebot"' in _SOURCE

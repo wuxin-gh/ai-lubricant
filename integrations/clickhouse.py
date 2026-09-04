@@ -43,6 +43,52 @@ def _parse_addr(addr: str) -> tuple[str, int | None]:
     return text, None
 
 
+# ── task_messages（任务对话内容）DDL 与列序 ──────────────────────────────
+# 这张表由两个进程写：本模块（网关/数据服务）与 node_server 自己的门面
+# （node_server/task_message_store.py——它不能 import 本模块，见那边模块注释）。
+# 两侧各持一份物理副本，由 tests/test_task_messages_schema_parity.py 逐字比对，
+# 与 message_status_machine 的做法一致：drift 只能在 CI 里发生一次。
+TASK_MESSAGES_COLUMNS = [
+    "id",
+    "task_id",
+    "logical_event_id",
+    "seq",
+    "item_type",
+    "item_json",
+    "agent_id",
+    "subagent_id",
+    "event_kind",
+    "tool_name",
+    "phase",
+    "status",
+    "created_at",
+    "version",
+]
+
+TASK_MESSAGES_DDL = """
+CREATE TABLE IF NOT EXISTS task_messages
+(
+    id String,
+    task_id String,
+    logical_event_id String,
+    seq UInt64,
+    item_type LowCardinality(String),
+    item_json String CODEC(ZSTD(9)),
+    agent_id String,
+    subagent_id String,
+    event_kind LowCardinality(String),
+    tool_name String,
+    phase LowCardinality(String),
+    status LowCardinality(String),
+    created_at DateTime64(3),
+    version UInt64
+)
+ENGINE = ReplacingMergeTree(version)
+ORDER BY (task_id, seq)
+TTL toDateTime(created_at) + INTERVAL 365 DAY
+"""
+
+
 @dataclass(frozen=True)
 class ClickHousePayloadEvent:
     kind: str
@@ -445,6 +491,79 @@ class ClickHousePayloadClient:
                 "model", "usage", "reasoning", "created_at", "version",
             ],
         )
+
+    # ── 任务对话内容存储 ─────────────────────────────────────────────
+    # task_messages 存任务详情页的对话内容（user_input + agent 帧），append-only：
+    # runtime 每报一次就插一行，读侧按 logical_event_id 做字段级 last-wins 合并。
+    # 状态（delivery_status 等）留在 Postgres mc_task_events，靠 logical_event_id
+    # 关联——CH 做不了条件 UPDATE 状态机，PG 做不了这个量级的 append 内容。
+    #
+    # 两个进程都写这张表：node_server 走它自己的 clickhouse-connect 门面
+    # （node_server/task_message_store.py，不能 import 本模块，见其模块注释），
+    # 网关在启动时建表。DDL 文本由 tests/test_task_messages_schema_parity.py 比对。
+
+    async def ensure_task_messages_schema(self) -> None:
+        """建 task_messages（幂等）。DDL 与 node_server 侧逐字一致。"""
+        if self._client is None:
+            raise RuntimeError("ClickHouse client is not connected")
+        await self._call(self._client.command, TASK_MESSAGES_DDL)
+
+    async def insert_task_message_row(self, row: list) -> None:
+        """单行追加 task_messages（列顺序见 TASK_MESSAGES_COLUMNS）。"""
+        if self._client is None:
+            raise RuntimeError("ClickHouse client is not connected")
+        await self._call(
+            self._client.insert,
+            "task_messages",
+            [row],
+            column_names=TASK_MESSAGES_COLUMNS,
+        )
+
+    async def insert_task_message_rows(self, rows: list[list]) -> None:
+        """多行批量追加 task_messages。
+
+        单行插入是一条 HTTP 往返；回填迁移一次可能写几十万帧，单行插会把
+        ClickHouse 的 part 数撑爆（``Too many parts``）。批量插入让一页 PG 行
+        落成一两个 part。列顺序仍由 ``TASK_MESSAGES_COLUMNS`` 锁定，与单行路径
+        和 node_server 侧一致——parity 测试覆盖。空列表直接返回，避免空 insert。
+        """
+        if not rows:
+            return
+        if self._client is None:
+            raise RuntimeError("ClickHouse client is not connected")
+        await self._call(
+            self._client.insert,
+            "task_messages",
+            rows,
+            column_names=TASK_MESSAGES_COLUMNS,
+        )
+
+    async def query_task_messages(
+        self, task_id: str, *, before_seq: int | None = None, limit: int = 50
+    ) -> list[dict]:
+        """回放游标：按 seq 倒序取一页，最旧在前返回。
+
+        ``before_seq`` 是排他上界（调用方传本页最旧的 seq 往前翻）。FINAL 收敛
+        同 seq 的重复插入（ReplacingMergeTree 按 version 取最新），正常情况下每帧
+        一个新 seq，FINAL 只是重试插入的保险。
+        """
+        if self._client is None:
+            raise RuntimeError("ClickHouse client is not connected")
+        limit = max(1, min(int(limit), 500))
+        params: dict[str, Any] = {"task_id": str(task_id), "limit": limit}
+        cursor = ""
+        if before_seq is not None:
+            cursor = "AND seq < {before_seq:UInt64} "
+            params["before_seq"] = int(before_seq)
+        rows = await self.query(
+            "SELECT id, task_id, logical_event_id, seq, item_type, item_json, "
+            "agent_id, subagent_id, event_kind, tool_name, phase, status, created_at "
+            "FROM task_messages FINAL "
+            "WHERE task_id = {task_id:String} " + cursor +
+            "ORDER BY seq DESC LIMIT {limit:UInt32}",
+            params,
+        )
+        return list(reversed(rows))
 
     async def command(self, query: str, parameters: dict | None = None) -> Any:
         """执行任意 SQL（用于 FINAL 查询等）。同步 clickhouse-connect 包在 to_thread 里。"""

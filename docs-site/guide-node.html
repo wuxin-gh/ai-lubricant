@@ -37,7 +37,7 @@
 <div class="chain-step"><span class="num">3</span><div class="body"><h4>长期主动连接</h4><p>认证成功后保持 NodeConnect；心跳携带活跃会话，断线以 1–30 秒退避主动重连。</p></div></div>
 <div class="chain-step"><span class="num">4</span><div class="body"><h4>受控命令帧</h4><p>创建会话、PTY、host exec、文件/工作区配置和节点 HTTP 代理通过现有流下发并回传结果。</p></div></div>
 </div>
-<div class="info"><strong>准确边界</strong>平台日常链路不使用 22 端口、SSH Key 或 SFTP。节点机器仍需安装客户端、赋予合适的 OS 权限，并允许其主动访问 <code>node_server_public_url</code>。</div>
+<div class="info"><strong>准确边界</strong>平台日常链路不使用 22 端口、SSH Key 或 SFTP。节点机器仍需安装客户端、赋予合适的 OS 权限，并允许其主动访问 <code>AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL</code>。</div>
 
 <h2 id="roles">2. 三种节点角色</h2>
 <div class="table-wrap"><table><thead><tr><th>角色</th><th>运行客户端</th><th>凭据</th><th>用途</th></tr></thead><tbody>
@@ -48,23 +48,22 @@
 <div class="warn"><strong>角色不能混淆</strong>execution 与 management 是两个独立 Go 二进制，没有 <code>--role</code> 参数；passive_management 没有二进制。只有 execution 节点可移动到管理分组下。</div>
 
 <h2 id="prepare">3. 准备控制面</h2>
-<p><strong>前置条件：</strong>数据服务已启用兼容层；节点控制服务可运行；二者共享数据库和内部 token。</p>
-<pre><code>[ai_lubricant]
-compat_enabled = true
-agent_compose_base_url = http://127.0.0.1:8003
-node_control_token = &lt;高强度随机值&gt;
-node_server_public_url = https://nodes.example.com
-node_server_master_key = &lt;持久化 AES-256 主密钥&gt;</code></pre>
+<p><strong>前置条件：</strong>数据服务已启用兼容层；节点控制服务可运行；二者共享数据库和内部 token。四项都写在仓库根 <code>.env</code>（纯 <code>KEY=VALUE</code>，无节头），两个进程读同一份文件。</p>
+<pre><code>AI_LUBRICANT_COMPAT_ENABLED=true
+AGENT_COMPOSE_BASE_URL=http://127.0.0.1:8003
+NODE_CONTROL_TOKEN=&lt;高强度随机值&gt;
+AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL=https://nodes.example.com
+NODE_CREDENTIAL_ENCRYPTION_KEY=&lt;持久化 AES-256 主密钥&gt;</code></pre>
 <pre><code># 单独进程启动；Hypercorn 提供 h2/h2c
 python -m node_server
 
 # 健康检查
 curl http://127.0.0.1:8003/health</code></pre>
 <ul>
-<li><code>agent_compose_base_url</code>：数据服务访问控制服务的内部地址。</li>
-<li><code>node_server_public_url</code>：目标节点实际能访问的公开地址，含端口与协议。</li>
-<li><code>node_control_token</code>：数据服务调用控制服务内部 API 的共享 Bearer token。</li>
-<li><code>node_server_master_key</code>：加密所有节点 TOTP secret；丢失或更换会使既有凭据不可解密。</li>
+<li><code>AGENT_COMPOSE_BASE_URL</code>：数据服务访问控制服务的内部地址。</li>
+<li><code>AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL</code>：目标节点实际能访问的公开地址，含端口与协议。</li>
+<li><code>NODE_CONTROL_TOKEN</code>：数据服务调用控制服务内部 API 的共享 Bearer token。</li>
+<li><code>NODE_CREDENTIAL_ENCRYPTION_KEY</code>：加密所有节点 TOTP secret；丢失或更换会使既有凭据不可解密。</li>
 </ul>
 <div class="danger"><strong>.env 必须可写且持久化</strong>控制服务在缺少 token/主密钥时会自动生成并写回 .env；写入失败会拒绝启动。容器场景必须挂载持久化文件或 Secret，不能只烘焙进一次性镜像。</div>
 
@@ -142,7 +141,7 @@ curl http://127.0.0.1:8003/health</code></pre>
 <li><strong>Revoke：</strong>发现泄露、未知主机或离职资产时立即撤销；节点后续注册将失败。</li>
 <li><strong>Delete：</strong>删除拥有子节点的 management 时需要先迁移/删除子节点；在线节点需谨慎强制删除。</li>
 </ul>
-<div class="danger"><strong>控制面切换铁律</strong>先停止旧控制进程，再启动新进程。绝不能让两个 Registry 同时对同一批节点下发命令。迁移时同步数据库、<code>node_control_token</code>、<code>node_server_master_key</code> 和公开 URL。</div>
+<div class="danger"><strong>控制面切换铁律</strong>先停止旧控制进程，再启动新进程。绝不能让两个 Registry 同时对同一批节点下发命令。迁移时同步数据库、<code>NODE_CONTROL_TOKEN</code>、<code>NODE_CREDENTIAL_ENCRYPTION_KEY</code> 和公开 URL。</div>
 
 <h2 id="troubleshoot">9. 常见故障</h2>
 <div class="table-wrap"><table><thead><tr><th>现象</th><th>检查</th><th>处理</th></tr></thead><tbody>
@@ -157,7 +156,7 @@ curl http://127.0.0.1:8003/health</code></pre>
 
 <h2 id="security">10. 节点安全基线</h2>
 <ul>
-<li>控制服务只向节点或数据服务开放；内部 unary/terminal/proxy 端点必须验证 <code>node_control_token</code>。</li>
+<li>控制服务只向节点或数据服务开放；内部 unary/terminal/proxy 端点必须验证 <code>NODE_CONTROL_TOKEN</code>。</li>
 <li>节点使用专用 OS 用户或容器，限制文件、网络、Docker socket 与 sudo 权限。</li>
 <li>management 节点可创建/删除 execution 并执行 host exec，按高权限基础设施管理。</li>
 <li>不把 TOTP secret、安装命令、master key、control token 写入 Git/文档/日志。</li>

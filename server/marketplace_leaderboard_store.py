@@ -743,6 +743,20 @@ async def unpublish_items(item_ids: list[int]) -> list[int]:
     return [int(r["id"]) for r in rows]
 
 
+async def purge_all() -> int:
+    """清空整个候选池（DELETE 全表）。破坏性操作——旧模型（admin_overrides/rank）数据
+    与新设计不匹配时用，清空后重新同步即按新模型 + 探针重新派生。调用方必须二次确认。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return 0
+    async with PostgresClient.pool.acquire() as conn:
+        count = await conn.fetchval("SELECT count(*) FROM marketplace_leaderboard_items")
+        await conn.execute("TRUNCATE marketplace_leaderboard_items RESTART IDENTITY")
+    return int(count or 0)
+
+
 async def list_pending_launch_spec(limit: int = 50) -> list[dict]:
     """待补启动方式的 MCP 草稿：分类含 mcp、可安装、还没补过（或上次失败）。
 

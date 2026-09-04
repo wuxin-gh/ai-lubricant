@@ -74,7 +74,7 @@
 <tr><td>TOTP AES-256-GCM 封存</td><td>onboard 发唯一 node_id 与 TOTP secret，服务端封存；认证带重放缓存，同一验证码不能复用</td></tr>
 <tr><td>统一 permission_denied</td><td>未知/撤销/错误/重放统一返回，避免身份枚举</td></tr>
 <tr><td>必须审批</td><td>未 approved 的节点即使连上也不参与调度，可随时撤销</td></tr>
-<tr><td>主密钥不可随意轮换</td><td><code>node_server_master_key</code> 加密既有 TOTP 凭据，丢失即无法解密；迁移控制面先停旧实例再启新实例，禁止双 Registry</td></tr>
+<tr><td>主密钥不可随意轮换</td><td><code>NODE_CREDENTIAL_ENCRYPTION_KEY</code> 加密既有 TOTP 凭据，丢失即无法解密；迁移控制面先停旧实例再启新实例，禁止双 Registry</td></tr>
 </tbody></table></div>
 
 <h2 id="agent-safety">功能：Agent 安全控制操作</h2>

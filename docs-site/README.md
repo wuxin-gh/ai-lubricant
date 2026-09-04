@@ -41,9 +41,10 @@
 - `users-api.html`：OpenAI / Anthropic 兼容 API、SDK、流式、错误与重试
 - `architecture.html`：技术白皮书——同协议直通、客户端模板、选路与熔断、用量口径、CDP 工具、请求级观测
 - `governance.html`：凭据、API Key、Agent、节点、MCP、日志、私有化与事件响应
-- `deploy.html`：拉取代码（Gitee）、`.env` 配置、Docker Compose 部署、手动镜像与生产清单
-- `env-vars.html`：环境变量与配置项总表（按 server/postgres/redis/monkeycode/clickhouse/marketplace 分组，含进程归属、必需性与进程级变量）
-- `local-debug.html`：本地依赖、启动、探针、日志和故障排查
+- `deploy.html`：拉取代码（Gitee）、`.env` 配置、Docker Compose 五服务部署、`server/init_db.py` 建表、手动镜像与生产清单
+- `desktop.html`：Windows 桌面版（自带 Python/前端/三个服务进程，PostgreSQL 与 Redis 需自备）
+- `env-vars.html`：环境变量与配置项总表（按 server/postgres/redis/outbound/ai_lubricant/clickhouse/marketplace 分组，含进程归属、必需性与进程级变量）
+- `local-debug.html`：四个进程与端口一览、本地依赖、逐个启动（`main.py` / `node_server` / `tunnel_server` / Vite）、探针、日志和故障排查
 
 ## 浏览与独立部署
 

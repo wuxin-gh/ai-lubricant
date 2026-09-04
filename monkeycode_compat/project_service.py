@@ -612,7 +612,30 @@ class ProjectService:
                 exc,
             )
             return []
-        return [e.to_dict() for e in entries]
+        # 子模块条目（gitlink）本身不带子树：把 .gitmodules 解析出的关联项目
+        # 名/url/branch 直接挂到这些条目上返回，前端点子模块就能像普通目录一样
+        # 用条目自带的 project_id 展开它的根树，不需要再单独拉一份 submodules。
+        # 只有本层真的出现子模块才去读 .gitmodules，普通目录不额外发请求。
+        has_submodule = any(e.mode == git_clients._MODE_SUBMODULE for e in entries)
+        submodule_map = (
+            await self._resolve_submodule_map(project, ref=ref, user_id=user_id, role=role)
+            if has_submodule else {}
+        )
+        result: list[dict] = []
+        for entry in entries:
+            data = entry.to_dict()
+            sub = submodule_map.get(entry.path) if entry.mode == git_clients._MODE_SUBMODULE else None
+            if sub is not None:
+                if sub.get("project_id"):
+                    data["project_id"] = sub["project_id"]
+                if sub.get("project_name"):
+                    data["project_name"] = sub["project_name"]
+                if sub.get("url"):
+                    data["url"] = sub["url"]
+                if sub.get("branch"):
+                    data["branch"] = sub["branch"]
+            result.append(data)
+        return result
 
     async def get_blob(
         self,
@@ -672,18 +695,38 @@ class ProjectService:
         project, access = await self._get_accessible_project(project_id, user_id, role)
         if project is None:
             return None
-        blob = await self.get_blob(user_id, project_id, role=role, path=".gitmodules", ref=ref)
+        submap = await self._resolve_submodule_map(project, ref=ref, user_id=user_id, role=role)
+        return list(submap.values())
+
+    async def _resolve_submodule_map(
+        self,
+        project: Project,
+        *,
+        ref: str,
+        user_id: str,
+        role: str | None,
+    ) -> dict[str, dict]:
+        """Read ``.gitmodules`` and match each submodule to a platform project.
+
+        Returns a dict keyed by submodule tree path; each value carries
+        ``path``/``name``/``url``/``branch`` and, when matched, ``project_id``
+        and ``project_name``. Reused by :meth:`list_submodules` (returns the
+        values) and :meth:`get_tree` (enriches SUBMODULE entries so the frontend
+        can expand a submodule in-place with no separate lookup).
+        """
+        blob = await self.get_blob(
+            user_id, str(project.id), role=role, path=".gitmodules", ref=ref
+        )
         content = str((blob or {}).get("content") or "")
         if not content:
-            return []
+            return {}
         try:
             text = base64.b64decode(content, validate=True).decode("utf-8", errors="replace")
         except (binascii.Error, ValueError):
-            return []
+            return {}
         sections = parse_gitmodules(text)
         if not sections:
-            return []
-
+            return {}
         ids = await self._accessible_project_ids(user_id, role)
         query = Project.all() if ids is None else Project.filter(id__in=list(ids))
         by_identity: dict[tuple[str, str], Project] = {}
@@ -691,11 +734,10 @@ class ProjectService:
             if str(candidate.id) == str(project.id) or not candidate.repo_url:
                 continue
             by_identity.setdefault(_repo_identity(candidate.repo_url), candidate)
-
-        result: list[dict] = []
+        result: dict[str, dict] = {}
         for section in sections:
             url = _resolve_submodule_url(project.repo_url, section["url"])
-            item = {
+            item: dict = {
                 "path": section["path"],
                 "name": section.get("name") or section["path"],
                 "url": url,
@@ -705,7 +747,7 @@ class ProjectService:
             if matched is not None:
                 item["project_id"] = str(matched.id)
                 item["project_name"] = matched.name
-            result.append(item)
+            result[section["path"]] = item
         return result
 
     # ---- Projects ---------------------------------------------------------

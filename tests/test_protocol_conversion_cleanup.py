@@ -56,7 +56,8 @@ def test_cross_protocol_openai_headers_skip_client_preset():
     assert provider._headers()["User-Agent"] == "claude-cli/2.1.168 (external, cli)"
 
 
-def test_anthropic_to_responses_payload_drops_non_responses_fields():
+def test_anthropic_to_responses_payload_drops_non_responses_fields(monkeypatch):
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
     provider = _provider("responses", "codex-cli")
 
     payload = provider._build_responses_payload(
@@ -81,7 +82,8 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
     )
 
     assert payload["model"] == "gpt-5.5"
-    assert payload["instructions"] == "sys"
+    # codex 伪装 prepend CODEX_DEFAULT_INSTRUCTIONS 到客户端 system 前，原 system 内容跟在后面。
+    assert payload["instructions"] == CustomProvider.CODEX_DEFAULT_INSTRUCTIONS + "\n\nsys"
     assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
     assert payload["max_output_tokens"] == 64
     assert payload["temperature"] == 1
@@ -101,11 +103,15 @@ def test_anthropic_to_responses_payload_drops_non_responses_fields():
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
     assert payload["prompt_cache_key"] == "cache-key"
-    assert payload["client_metadata"] == {"client": "codex", "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    # codex 伪装会注入完整 body identity（session/thread/turn/window + turn-metadata），
+    # 这里只校验客户端标识与 installation-id 这两个核心键存在且值正确。
+    assert payload["client_metadata"]["client"] == "codex"
+    assert payload["client_metadata"]["x-codex-installation-id"] == "4de163e5-08f4-442c-9698-fc57a64ffbd7"
     assert payload["parallel_tool_calls"] is True
 
 
-def test_openai_to_responses_payload_drops_openai_stream_options():
+def test_openai_to_responses_payload_drops_openai_stream_options(monkeypatch):
+    monkeypatch.setattr("providers.custom.Config.get_simulated_client_defaults", lambda: {})
     provider = _provider("responses", "codex-cli")
 
     payload = provider._build_responses_payload(
@@ -123,7 +129,8 @@ def test_openai_to_responses_payload_drops_openai_stream_options():
     )
 
     assert payload["model"] == "gpt-5.5"
-    assert payload["instructions"] == "sys"
+    # codex 伪装 prepend CODEX_DEFAULT_INSTRUCTIONS 到客户端 system 前，原 system 内容跟在后面。
+    assert payload["instructions"] == CustomProvider.CODEX_DEFAULT_INSTRUCTIONS + "\n\nsys"
     assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
     assert payload["max_output_tokens"] == 64
     assert payload["temperature"] == 1
@@ -134,7 +141,10 @@ def test_openai_to_responses_payload_drops_openai_stream_options():
     assert payload["include"] == ["reasoning.encrypted_content"]
     assert payload["reasoning"] == {"effort": "medium"}
     assert payload["prompt_cache_key"] == "cache-key"
-    assert payload["client_metadata"] == {"client": "codex", "x-codex-installation-id": "4de163e5-08f4-442c-9698-fc57a64ffbd7"}
+    # codex 伪装会注入完整 body identity（session/thread/turn/window + turn-metadata），
+    # 这里只校验客户端标识与 installation-id 这两个核心键存在且值正确。
+    assert payload["client_metadata"]["client"] == "codex"
+    assert payload["client_metadata"]["x-codex-installation-id"] == "4de163e5-08f4-442c-9698-fc57a64ffbd7"
     assert payload["parallel_tool_calls"] is True
 
 

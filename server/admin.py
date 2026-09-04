@@ -4074,20 +4074,26 @@ def _provider_account_schema(name: str, cfg: dict) -> dict:
 _AUTH_CALLBACK_AUTO_CLOSE_SECONDS = 60
 
 
-def _account_auth_callback_html(ok: bool, message: str, provider_name: str, username: str = "") -> str:
+def _account_auth_callback_html(ok: bool | None, message: str, provider_name: str, username: str = "") -> str:
     """授权回调落地页：结果详情 + 返回首页按钮，成功页倒计时结束才自动关窗。
 
     这一页要能独立看懂——跨机手工补投、或把回调地址直接粘进浏览器时没有父页，只有它。
     故不再 900ms 闪关（用户只看到窗口一闪而过），改为展示渠道/账号/结果后留
     ``_AUTH_CALLBACK_AUTO_CLOSE_SECONDS`` 秒倒计时；失败页不自动关，否则错误一闪即失。
 
+    ``ok=None`` = 中性页（没有进行中的授权 / 无人认领这条回调）。这**不是**对任何一个
+    会话的判决，所以不 postMessage：父页收到 ok:false 会当成"本次授权失败"停掉轮询，
+    把一个还能靠 ticket 轮询救回来的会话打死。标题也不写"失败"。
+
     ``message`` 可能带上游原文（渠道 spec 的 error 串），一律经 JSON + textContent 注入，
     并把 ``<`` 转义成 ``\\u003c``，防 ``</script>`` 提前闭合脚本块。
     """
-    payload = {"ok": ok, "provider": provider_name, "username": username, "message": message}
+    neutral = ok is None
+    payload = {"ok": bool(ok), "provider": provider_name, "username": username,
+               "message": message, "notify": not neutral}
     payload_json = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
-    title = "授权成功" if ok else "授权失败"
-    color = "#16a34a" if ok else "#dc2626"
+    title = "没有进行中的授权" if neutral else ("授权成功" if ok else "授权失败")
+    color = "#64748b" if neutral else ("#16a34a" if ok else "#dc2626")
     countdown = _AUTH_CALLBACK_AUTO_CLOSE_SECONDS if ok else 0
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -4128,7 +4134,11 @@ button {{ font: inherit; font-size: 14px; padding: 8px 18px; border: 0; border-r
   <script>
     const payload = {payload_json};
     const countdown = {countdown};
-    document.getElementById('provider').textContent = payload.provider || '-';
+    if (payload.provider) {{
+      document.getElementById('provider').textContent = payload.provider;
+    }} else {{
+      document.getElementById('meta').remove();   // 中性页没有具体渠道，别显示占位行
+    }}
     document.getElementById('message').textContent = payload.message || '';
     if (payload.username) {{
       const dt = document.createElement('dt');
@@ -4137,10 +4147,11 @@ button {{ font: inherit; font-size: 14px; padding: 8px 18px; border: 0; border-r
       dd.textContent = payload.username;
       document.getElementById('meta').append(dt, dd);
     }}
-    // 通知发起授权的管理端页面（同源校验在接收侧做）。window.open 出来的窗口才有 opener。
+    // 只有对某个会话的真实判决才通知父页（notify=false 是中性页：无人认领 / 没有进行中
+    // 的授权）。父页收到 ok:false 会停掉状态轮询，中性页若也发就会打死正常会话。
     // 注意 localhost 与 127.0.0.1 不同源，本机回调常落在后者，父页那侧的 origin 校验会
     // 丢弃本消息——那种情况下父页靠自己轮询 auth/status 拿终态，不依赖这条。
-    if (window.opener) {{
+    if (payload.notify && window.opener) {{
       window.opener.postMessage({{ type: 'ai-lubricant-account-auth', ...payload }}, '*');
     }}
     // 按钮 = 回首页；倒计时到点 = 关窗。window.close() 只对脚本开出来的窗口有效，
@@ -4557,13 +4568,18 @@ async def account_auth_callback(name: str, request: Request):
 
 
 _LOOPBACK_NEUTRAL_MESSAGE = (
-    "本地址仅用于桌面上游的本机登录回调。如果你看到此页面，说明当前没有进行中的授权，"
-    "请回到管理后台从账号页重新发起授权。")
+    "本地址仅用于桌面上游的本机登录回调。如果你看到此页面，说明这条回调没有匹配到进行中的"
+    "授权会话——若管理端仍显示「授权进行中」，服务端会继续用轮询兜底，请回管理端观察结果；"
+    "否则回账号页重新发起授权。")
 
 
 def _loopback_neutral_page() -> HTMLResponse:
-    """中性提示页：无会话与无人认领返回同一份文案，不泄漏是否有授权在进行。"""
-    return HTMLResponse(_account_auth_callback_html(False, _LOOPBACK_NEUTRAL_MESSAGE, "oauth", ""), status_code=400)
+    """中性提示页：无会话与无人认领返回同一份文案，不泄漏是否有授权在进行。
+
+    ``ok=None`` 而非 False：这不是对某次授权的判决，不能 postMessage 让父页停掉轮询
+    （见 ``_account_auth_callback_html``）。provider 传空串，页面不渲染「渠道」行。
+    """
+    return HTMLResponse(_account_auth_callback_html(None, _LOOPBACK_NEUTRAL_MESSAGE, "", ""), status_code=400)
 
 
 def _validate_loopback_redirect(url: Any) -> str | None:
@@ -4672,18 +4688,31 @@ async def _process_loopback_params(params: dict, only_provider: str | None = Non
     返回 ``{"kind": "redirect"|"authorized"|"error"|"unclaimed", ...}``，渲染成 HTML 页
     还是 JSON 由调用方决定。
     """
+    # 无人认领时要能查为什么：记参数名和候选会话数，不记值（code/secret/token 是凭据）。
+    param_names = sorted(params or {})
     try:
         tasks = await _list_pending_device_code_tasks()
     except Exception as e:  # noqa: BLE001 - 列不出会话按未认领处理
         logger.error(f"[admin] loopback callback list states failed: {e}")
         return {"kind": "unclaimed"}
 
+    # 回调自带 state（spec 把它塞进 auth_callback_url，portal 若原样带回来）→ 直接命中
+    # 那个会话，不遍历。portal 不带 state（没保留 query 或旧身份无 auth_callback_url）
+    # 时 tasks 不动，回落遍历兜底。
+    state_hint = (params.get("state") or "").strip()
+    if state_hint:
+        matched = [(s, r) for s, r in tasks if s == state_hint]
+        if matched:
+            tasks = matched
+
+    considered = 0
     for state, record in tasks:
         provider_name = record.get("provider", "")
         if not provider_name:
             continue
         if only_provider and provider_name != only_provider:
             continue
+        considered += 1
         try:
             cfg = await _read_provider_config(provider_name)
             provider_class = _get_provider_class(provider_name, cfg)
@@ -4746,6 +4775,10 @@ async def _process_loopback_params(params: dict, only_provider: str | None = Non
 
         logger.warning(f"[admin] loopback callback unknown outcome provider={provider_name} state={state}: {outcome!r}")
 
+    logger.warning(
+        f"[admin] loopback callback unclaimed params={param_names} "
+        f"considered={considered} total_pending={len(tasks)}"
+    )
     return {"kind": "unclaimed"}
 
 

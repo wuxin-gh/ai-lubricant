@@ -31,21 +31,17 @@
 <ul>
 <li>Docker 20+ 与 Docker Compose v2。</li>
 <li>2 核 4G 内存起步；磁盘预留 10G+（镜像 + 数据卷）。</li>
-<li>端口：<code>3006</code>（Web 入口，可自行改映射）、<code>8003</code>（节点控制服务，只对节点和内网开放，不是网页）。</li>
+<li>端口：<code>3006</code>（Web 入口，可自行改映射）、<code>8003</code>（节点控制服务，只对节点和内网开放，不是网页）、<code>8004</code>（Tunnel Runtime，仅容器内网，不对外）。</li>
 <li>PostgreSQL 16 与 Redis 7 由 Compose 自动创建，无需预装。</li>
 </ul>
 
 <h2 id="clone">2. 拉取代码与子模块</h2>
-<p>先克隆主仓，再显式同步并拉取子模块。不要只看主仓页面上的“关联仓库”——Git 实际拉取的是主仓 <code>.gitmodules</code> 记录的五个子仓。</p>
-<pre><code># 1. 主仓
-git clone https://gitee.com/xiongrun/ai-lubricant.git
+<p>克隆时带 <code>--recurse-submodules</code>，一条命令连主仓和五个子仓一起拉下来。不要只看主仓页面上的“关联仓库”——Git 实际拉取的是主仓 <code>.gitmodules</code> 记录的五个子仓。</p>
+<pre><code># 1. 主仓 + 全部子模块
+git clone --recurse-submodules https://gitee.com/xiongrun/ai-lubricant.git
 cd ai-lubricant
 
-# 2. 同步 .gitmodules，并拉取全部子模块
-git submodule sync --recursive
-git submodule update --init --recursive
-
-# 3. 确认五项前面没有 “-”
+# 2. 确认五项前面没有 “-”
 git submodule status</code></pre>
 <p>主仓使用相对 submodule URL，从 Gitee 克隆时会按当前组织解析为以下仓库：</p>
 <div class="table-wrap"><table><thead><tr><th>目录</th><th>Gitee 仓库</th><th>构建用途</th></tr></thead><tbody>
@@ -56,7 +52,6 @@ git submodule status</code></pre>
 <tr><td><code>device-control</code></td><td><code>xiongrun/ai-lubricant-device-control</code></td><td>Android/iOS 控制组件</td></tr>
 </tbody></table></div>
 <div class="warn"><strong>“关联仓库”不等于 Git 自动拉取</strong>这五个子仓必须在 Gitee 上真实存在，且当前账号有读取权限；否则 <code>git submodule update</code> 仍会失败。失败时先看命令输出的是哪个仓库 404/无权限，不要直接继续构建。</div>
-<div class="note"><strong>已克隆过的旧目录</strong>如果旧版本 <code>.gitmodules</code> 还是内网地址，先 <code>git pull</code>，再运行 <code>git submodule sync --recursive</code>，最后 <code>git submodule update --init --recursive</code>。</div>
 
 <h2 id="env">3. 配置 .env</h2>
 <pre><code>cp .env.example .env</code></pre>
@@ -72,16 +67,25 @@ git submodule status</code></pre>
 <h2 id="start">4. 启动</h2>
 <pre><code>docker compose up -d --build
 
-# 四个服务应为 running / healthy
+# 五个服务应为 running / healthy
 docker compose ps
 
 # 看数据服务日志
 docker compose logs -f ai-lubricant</code></pre>
 <p>首次启动要构建应用镜像，需要几分钟。应用自动通过 <code>postgres</code>、<code>redis</code> 服务名连依赖，不需要手工填容器 IP。</p>
+<div class="table-wrap"><table><thead><tr><th>服务</th><th>角色</th><th>端口</th></tr></thead><tbody>
+<tr><td><code>postgres</code></td><td>业务数据库（渠道、账号、Key、任务、日志元数据）</td><td>宿主 <code>15432</code> → 容器 5432，仅调试</td></tr>
+<tr><td><code>redis</code></td><td>运行态真相源（限流、配额、冷却、会话）</td><td>宿主 <code>6479</code> → 容器 6379，仅调试</td></tr>
+<tr><td><code>ai-lubricant</code></td><td>数据服务：对外 API、管理端、用户门户、Agent 运行时、MCP</td><td>宿主 <code>3006</code> → 容器 8001</td></tr>
+<tr><td><code>node-server</code></td><td>节点控制面，接收节点 h2c 主动连接</td><td>宿主 <code>8003</code> → 容器 8003</td></tr>
+<tr><td><code>tunnel-server</code></td><td>Tunnel Runtime：管理 frpc / cloudflared / npc 子进程</td><td>容器 <code>8004</code>，<strong>不对外发布</strong></td></tr>
+</tbody></table></div>
+<p>三个应用服务<strong>共享同一个镜像</strong>（build 一次，靠 <code>command</code> 区分入口），并读同一份 <code>.env</code>。启动顺序由 <code>depends_on</code> + 健康检查串起来：postgres/redis → node-server → ai-lubricant / tunnel-server。</p>
+<div class="note"><strong>不用内网穿透可以不起 tunnel-server</strong><code>docker compose up -d postgres redis node-server ai-lubricant</code> 即可，隧道方案管理页与任务预览端口对外暴露会不可用，其余功能不受影响。也可以用 <code>TUNNEL_RUNTIME_ENABLED=false</code> 让它空转。</div>
 
 <h2 id="init">5. 初始化数据库</h2>
-<pre><code>docker compose exec ai-lubricant python init_db.py</code></pre>
-<p>脚本幂等，重复运行安全。它只建表结构；如果启动日志提示「缺少必填主配置」，先完成管理员引导和基础配置，不要用反复重启解决。</p>
+<pre><code>docker compose exec ai-lubricant python server/init_db.py</code></pre>
+<p>脚本幂等，重复运行安全。它只建表结构；如果启动日志提示「缺少必填主配置」，先完成管理员引导和基础配置，不要用反复重启解决。<strong>路径带 <code>server/</code></strong>，脚本不在仓库根。</p>
 
 <h2 id="access">6. 访问</h2>
 <ul>
@@ -129,9 +133,21 @@ docker run -d --name ai-lubricant-node-server \
   -e POSTGRES_HOST=10.x.x.x -e POSTGRES_PORT=5432 \
   -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=ai-lubricant \
   -e REDIS_HOST=10.x.x.x -e REDIS_PORT=6379 \
-  ai-lubricant-api python -m node_server</code></pre>
-<div class="danger"><strong>两个容器必须读同一份 .env</strong><code>node_control_token</code> 是数据服务→控制服务的内部 Bearer，两边必须完全一致；控制服务缺 token/密钥时会回写 .env，所以挂载的 .env 必须可写且持久化。</div>
-<p>完整 Web 前端需要先构建产物：<code>cd user-frontend &amp;&amp; pnpm install &amp;&amp; pnpm build</code>，再把 <code>/api</code>、<code>/admin</code>、<code>/v1</code>、<code>/agent</code>、<code>/mcp</code> 前缀反代到数据服务（支持 WebSocket 与 SSE）。</p>
+  -e NODE_CONTROL_HOST=0.0.0.0 -e NODE_CONTROL_PORT=8003 \
+  ai-lubricant-api python -m node_server
+
+# Tunnel Runtime：同一镜像再换启动命令
+docker run -d --name ai-lubricant-tunnel-server \
+  -p 8004:8004 --env-file .env \
+  -e POSTGRES_HOST=10.x.x.x -e POSTGRES_PORT=5432 \
+  -e POSTGRES_USER=... -e POSTGRES_PASSWORD=... -e POSTGRES_DATABASE=ai-lubricant \
+  -e REDIS_HOST=10.x.x.x -e REDIS_PORT=6379 \
+  -e AGENT_COMPOSE_BASE_URL=http://ai-lubricant-node-server:8003 \
+  -e TUNNEL_RUNTIME_HOST=0.0.0.0 -e TUNNEL_RUNTIME_PORT=8004 \
+  -e TUNNEL_RUNTIME_ENABLED=true \
+  ai-lubricant-api python -m tunnel_server</code></pre>
+<div class="danger"><strong>两个容器必须读同一份 .env</strong><code>NODE_CONTROL_TOKEN</code> 是数据服务→控制服务的内部 Bearer，两边必须完全一致；控制服务缺 token/密钥时会回写 .env，所以挂载的 .env 必须可写且持久化。Tunnel Runtime 经 <code>AGENT_COMPOSE_BASE_URL</code> 调控制服务，URL 错就启停不了隧道。</div>
+<p>完整 Web 前端需要先构建产物：<code>cd user-frontend &amp;&amp; pnpm install &amp;&amp; pnpm build</code>，再把 <code>/api</code>、<code>/admin</code>、<code>/v1</code>、<code>/agent</code>、<code>/mcp</code> 前缀反代到数据服务（支持 WebSocket 与 SSE）。仓库用 pnpm（<code>pnpm-lock.yaml</code> 锁定），不要换成 npm。</p>
 
 <h2 id="checklist">10. 生产上线清单</h2>
 <ul>

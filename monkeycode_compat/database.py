@@ -75,6 +75,7 @@ async def init_database() -> None:
     # exist during additive reconciliation, so only now can the partial unique
     # index be created. Existing DBs are idempotent via IF NOT EXISTS.
     await _ensure_task_event_message_index()
+    await _ensure_task_event_seq_sequence()
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
@@ -195,6 +196,49 @@ async def _ensure_task_event_message_index() -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_mc_task_events_client_message_id "
         "ON mc_task_events (task_id, client_message_id) "
         "WHERE client_message_id IS NOT NULL;"
+    )
+
+
+async def _ensure_task_event_seq_sequence() -> None:
+    """Create the shared ``mc_task_events_seq`` and seat it past the current max.
+
+    ``seq`` was previously allocated as ``SELECT MAX(seq)+1`` per task by both
+    the gateway (``_next_event_seq``) and node_server (``task_event_log`` /
+    ``task_stage``). Two writers doing ``MAX+1`` on separate connections is a
+    race: both read the same max and both insert that value +1, producing
+    duplicate seqs. The ``(seq, id)`` cursor in ``list_task_events`` then
+    repeats or skips rows at a page boundary that lands inside a tie.
+
+    A single PG SEQUENCE makes ``nextval`` atomic across every writer, so seq
+    is globally unique and monotonic (per-task values are not contiguous once
+    other tasks consume seqs, but the ``seq < before`` cursor only needs
+    monotonic + unique, which holds). Created here on the gateway because
+    node_server deliberately does not create domain tables (see
+    ``node_server/shared_store.py``); the SEQUENCE object lives in the shared
+    DB, so any connection can ``nextval`` it. ``setval`` past the current max
+    keeps existing rows' seqs below the next allocation, so old and new rows
+    never collide. Idempotent via ``IF NOT EXISTS``.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("monkeycode_compat")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'mc_task_events'"
+    )
+    if not rows:
+        return  # table not created yet; generate_schemas will build it
+    if "seq" not in {row["column_name"] for row in rows}:
+        return
+    await conn.execute_script("CREATE SEQUENCE IF NOT EXISTS mc_task_events_seq;")
+    # Seat past the current max so the first nextval is strictly greater than
+    # every existing seq. is_called=false (setval(..., ..., true) is the
+    # default) means the next nextval returns exactly the set value — so use
+    # max+1 semantics by seating at GREATEST(max, 1) and letting nextval start
+    # from the value after it.
+    await conn.execute_script(
+        "SELECT setval('mc_task_events_seq', "
+        "GREATEST((SELECT COALESCE(MAX(seq), 0) FROM mc_task_events), 1));"
     )
 
 

@@ -136,7 +136,7 @@
 <h2 id="process">9. 进程级环境变量（无 ini 对应）</h2>
 <div class="table-wrap"><table><thead><tr><th>环境变量</th><th>进程</th><th>默认</th><th>说明</th></tr></thead><tbody>
 <tr><td><code>TZ</code></td><td>两</td><td>系统</td><td>时区；compose 内设为 <code>Asia/Shanghai</code>。</td></tr>
-<tr><td><code>DEBUG</code></td><td>数据</td><td>false</td><td>进程调试标志；生产显式设为 false。</td></tr>
+<tr><td><code>DEBUG</code></td><td>数据</td><td>true</td><td>进程调试标志；缺省视为 true（<code>server/config.py</code>）。Compose 数据服务显式设为 <code>false</code>，生产保持这样。</td></tr>
 <tr><td><code>APP_VERSION</code></td><td>数据</td><td>dev</td><td>用户门户公开的当前版本号。</td></tr>
 <tr><td><code>EDITOR_SESSION_REAPER_INTERVAL</code></td><td>数据</td><td>300 秒</td><td>编辑器会话回收扫描间隔，最小 60 秒。</td></tr>
 <tr><td><code>EDITOR_SESSION_PENDING_TIMEOUT</code></td><td>数据</td><td>1800 秒</td><td>pending 会话超时，最小 60 秒。</td></tr>
