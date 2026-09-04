@@ -400,10 +400,12 @@ def test_collect_install_assets_expands_universal_runtime():
 
 
 def test_node_upload_transfer_writes_binaries_into_repo(monkeypatch, tmp_path):
-    """新架构下第②阶段：二进制仍直写 GitHub 入仓；manifest 落 store 真相源，
-    仓库镜像（release manifest / index / version.json）由 publisher 异步渲染。"""
+    """新架构下第②阶段：二进制发布到独立仓库 GitHub Release，asset 记 download_url；
+    manifest 落 store 真相源，marketplace 仓库镜像（item / index / version.json）由 publisher 异步渲染。"""
     from monkeycode_compat.marketplace import upload_jobs
     from monkeycode_compat.marketplace import routes as mp_routes
+    from monkeycode_compat.marketplace import github as mp_github
+    from monkeycode_compat.marketplace import release_repos
     import marketplace_store as store
 
     monkeypatch.setattr(upload_jobs, "tmp_dir", lambda job_id: str(tmp_path / job_id))
@@ -412,8 +414,37 @@ def test_node_upload_transfer_writes_binaries_into_repo(monkeypatch, tmp_path):
         {"filename": "agent-compose-runtime-linux-amd64.tar.gz", "role": "runtime", "platform": "linux", "arch": "amd64", "data": b"rt-tgz"},
     ]
     job_id = _make_upload_job("20260830-1200", files)
+
+    # 假 Release：create_release 产出 upload_url，upload_release_asset 记下文件名→直链。
+    uploaded: dict[str, bytes] = {}
+
+    async def fake_get_release_by_tag(owner, repo, token, tag):
+        return None  # 新 Release，不复用旧资产
+
+    async def fake_create_release(owner, repo, token, tag, name, body, draft=False, prerelease=False):
+        return {"upload_url": "https://uploads.github.com/repos/test/repo/releases/1/assets{?name,label}", "html_url": "https://github.com/test/repo/releases/tag/node-v20260830-1200"}
+
+    async def fake_upload_release_asset(upload_url, token, filename, content, content_type="application/octet-stream"):
+        uploaded[filename] = content
+        return {
+            "browser_download_url": f"https://github.com/test/repo/releases/download/node-v20260830-1200/{filename}",
+            "size": len(content),
+            "name": filename,
+        }
+
+    monkeypatch.setattr(mp_github, "get_release_by_tag", fake_get_release_by_tag)
+    monkeypatch.setattr(mp_github, "create_release", fake_create_release)
+    monkeypatch.setattr(mp_github, "upload_release_asset", fake_upload_release_asset)
+    # store 没有时回落读 marketplace 仓库的旧 release manifest（兼容旧架构重试）。
     client = _FakeRepoClient()
     monkeypatch.setattr(mp_routes, "_client", lambda: client)
+
+    # 独立仓库配置：启用（有 token）。release_repos 在 routes 里是函数内局部 import，
+    # 直接打模块属性才能被运行时解析到。
+    monkeypatch.setattr(release_repos, "load_node_release_repo", lambda: release_repos.ReleaseRepoSettings(
+        repo_url="https://github.com/wuxin-gh/ai-lubricant-nodes",
+        github_owner="wuxin-gh", github_repo="ai-lubricant-nodes", github_token="t",
+    ))
 
     stored: dict = {}
     monkeypatch.setattr(store, "get_item", _fake_store_get_item(stored))
@@ -423,25 +454,24 @@ def test_node_upload_transfer_writes_binaries_into_repo(monkeypatch, tmp_path):
 
     job = upload_jobs.get_job(job_id)
     assert job["status"] == "done"
-    # 二进制写进 node-releases/<version>/files/。
-    assert client.blobs["node-releases/20260830-1200/files/node-execution-linux-amd64"] == b"ELF-exec"
-    assert client.blobs["node-releases/20260830-1200/files/agent-compose-runtime-linux-amd64.tar.gz"] == b"rt-tgz"
-    # manifest 落 store：asset 记 repo_path，不再有 download_url/asset_id。
+    # 二进制作为 Release asset 上传（不入 marketplace 仓库）。
+    assert uploaded["node-execution-linux-amd64"] == b"ELF-exec"
+    assert uploaded["agent-compose-runtime-linux-amd64.tar.gz"] == b"rt-tgz"
+    # manifest 落 store：asset 记 download_url（GitHub Release 直链），无 repo_path。
     manifest = stored[("node-versions", "node-suite-20260830-1200")]["manifest"]
+    assert manifest["release_tag"] == "node-v20260830-1200"
     by_role = {a["role"]: a for a in manifest["assets"]}
-    assert by_role["execution"]["repo_path"] == "node-releases/20260830-1200/files/node-execution-linux-amd64"
-    assert "download_url" not in by_role["execution"]
-    assert "asset_id" not in by_role["execution"]
-    assert by_role["runtime"]["repo_path"].endswith("agent-compose-runtime-linux-amd64.tar.gz")
-    # 仓库的 modules 条目 / index / version.json 不在第②阶段写（publisher 的活）。
-    assert "modules/node-versions/items/node-suite-20260830-1200.json" not in client.json_files
-    assert "node-releases/version.json" not in client.json_files
+    assert by_role["execution"]["download_url"].endswith("node-execution-linux-amd64")
+    assert "repo_path" not in by_role["execution"]
+    assert by_role["runtime"]["download_url"].endswith("agent-compose-runtime-linux-amd64.tar.gz")
     upload_jobs.cleanup_job(job_id)
 
 
 def test_mobile_upload_transfer_writes_apk_into_repo(monkeypatch, tmp_path):
     from monkeycode_compat.marketplace import upload_jobs
     from monkeycode_compat.marketplace import routes as mp_routes
+    from monkeycode_compat.marketplace import github as mp_github
+    from monkeycode_compat.marketplace import release_repos
     import marketplace_store as store
 
     monkeypatch.setattr(upload_jobs, "tmp_dir", lambda job_id: str(tmp_path / job_id))
@@ -452,14 +482,34 @@ def test_mobile_upload_transfer_writes_apk_into_repo(monkeypatch, tmp_path):
     job_id = _make_upload_job("260608", files)
     job = upload_jobs.get_job(job_id)
     job["ios_store_url"] = ""
-    client = _FakeRepoClient()
-    monkeypatch.setattr(mp_routes, "_client", lambda: client)
     import mobile_release_catalog
 
     async def _skip_apply_release(payload, *, publish=True):
         return payload
 
     monkeypatch.setattr(mobile_release_catalog, "apply_release", _skip_apply_release)
+
+    uploaded: dict[str, bytes] = {}
+
+    async def fake_get_release_by_tag(owner, repo, token, tag):
+        return None
+
+    async def fake_create_release(owner, repo, token, tag, name, body, draft=False, prerelease=False):
+        return {"upload_url": "https://uploads.github.com/repos/test/repo/releases/1/assets{?name,label}"}
+
+    async def fake_upload_release_asset(upload_url, token, filename, content, content_type="application/octet-stream"):
+        uploaded[filename] = content
+        return {"browser_download_url": f"https://github.com/test/repo/releases/download/mobile-v260608/{filename}", "size": len(content)}
+
+    monkeypatch.setattr(mp_github, "get_release_by_tag", fake_get_release_by_tag)
+    monkeypatch.setattr(mp_github, "create_release", fake_create_release)
+    monkeypatch.setattr(mp_github, "upload_release_asset", fake_upload_release_asset)
+    # store 没有时回落读 marketplace 仓库的旧 release manifest（兼容旧架构重试）。
+    monkeypatch.setattr(mp_routes, "_client", lambda: _FakeRepoClient())
+    monkeypatch.setattr(release_repos, "load_mobile_release_repo", lambda: release_repos.ReleaseRepoSettings(
+        repo_url="https://github.com/wuxin-gh/ai-lubricant-mobile",
+        github_owner="wuxin-gh", github_repo="ai-lubricant-mobile", github_token="t",
+    ))
 
     stored: dict = {}
     monkeypatch.setattr(store, "get_item", _fake_store_get_item(stored))
@@ -468,12 +518,65 @@ def test_mobile_upload_transfer_writes_apk_into_repo(monkeypatch, tmp_path):
     asyncio.run(mp_routes._run_mobile_github_transfer(job_id))
 
     assert upload_jobs.get_job(job_id)["status"] == "done", upload_jobs.get_job(job_id)
-    assert client.blobs["mobile-releases/260608/files/ai-lubricant-260608-android.apk"] == b"PK-apk"
+    assert uploaded["ai-lubricant-260608-android.apk"] == b"PK-apk"
     manifest = stored[("mobile-versions", "mobile-260608")]["manifest"]
     asset = manifest["assets"][0]
-    assert asset["repo_path"] == "mobile-releases/260608/files/ai-lubricant-260608-android.apk"
-    assert "download_url" not in asset
-    assert "asset_id" not in asset
+    assert asset["download_url"].endswith("ai-lubricant-260608-android.apk")
+    assert "repo_path" not in asset
+    assert manifest["release_tag"] == "mobile-v260608"
+    upload_jobs.cleanup_job(job_id)
+
+
+def test_device_control_upload_transfer_writes_apk_into_release(monkeypatch, tmp_path):
+    """设备控制 App 第②阶段：APK 发布到独立仓库 Release（tag device-control-v<版本>），
+    asset 记 download_url；manifest 落 store，marketplace 仓库零写入。"""
+    from monkeycode_compat.marketplace import upload_jobs
+    from monkeycode_compat.marketplace import routes as mp_routes
+    from monkeycode_compat.marketplace import github as mp_github
+    from monkeycode_compat.marketplace import release_repos
+    import marketplace_store as store
+
+    monkeypatch.setattr(upload_jobs, "tmp_dir", lambda job_id: str(tmp_path / job_id))
+    files = [{
+        "filename": "device-control-0.1.0-android.apk", "role": "device-control-app",
+        "platform": "android", "arch": "universal", "format": "apk", "data": b"PK-dc",
+    }]
+    job_id = _make_upload_job("0.1.0", files)
+
+    uploaded: dict[str, bytes] = {}
+
+    async def fake_get_release_by_tag(owner, repo, token, tag):
+        return None
+
+    async def fake_create_release(owner, repo, token, tag, name, body, draft=False, prerelease=False):
+        return {"upload_url": "https://uploads.github.com/repos/test/repo/releases/9/assets{?name,label}"}
+
+    async def fake_upload_release_asset(upload_url, token, filename, content, content_type="application/octet-stream"):
+        uploaded[filename] = content
+        return {"browser_download_url": f"https://github.com/test/repo/releases/download/device-control-v0.1.0/{filename}", "size": len(content)}
+
+    monkeypatch.setattr(mp_github, "get_release_by_tag", fake_get_release_by_tag)
+    monkeypatch.setattr(mp_github, "create_release", fake_create_release)
+    monkeypatch.setattr(mp_github, "upload_release_asset", fake_upload_release_asset)
+    monkeypatch.setattr(mp_routes, "_client", lambda: _FakeRepoClient())
+    monkeypatch.setattr(release_repos, "load_device_control_release_repo", lambda: release_repos.ReleaseRepoSettings(
+        repo_url="https://github.com/wuxin-gh/ai-lubricant-device-control",
+        github_owner="wuxin-gh", github_repo="ai-lubricant-device-control", github_token="t",
+    ))
+
+    stored: dict = {}
+    monkeypatch.setattr(store, "get_item", _fake_store_get_item(stored))
+    monkeypatch.setattr(store, "upsert_item", _fake_store_upsert_item(stored))
+
+    asyncio.run(mp_routes._run_device_control_github_transfer(job_id))
+
+    assert upload_jobs.get_job(job_id)["status"] == "done", upload_jobs.get_job(job_id)
+    assert uploaded["device-control-0.1.0-android.apk"] == b"PK-dc"
+    manifest = stored[("device-control-versions", "device-control-0.1.0")]["manifest"]
+    asset = manifest["assets"][0]
+    assert asset["download_url"].endswith("device-control-0.1.0-android.apk")
+    assert "repo_path" not in asset
+    assert manifest["release_tag"] == "device-control-v0.1.0"
     upload_jobs.cleanup_job(job_id)
 
 
@@ -814,11 +917,13 @@ def test_hard_delete_removes_repo_binaries_and_release_manifest(monkeypatch):
 
 
 def test_node_upload_retry_rebuilds_prior_asset_from_tmp(monkeypatch, tmp_path):
-    """上轮在「二进制入仓、store 提交前」失败的重试：store/仓库 manifest 都读不到
-    done 文件的资产元数据，必须从暂存文件重算 digest/size/repo_path，否则已入仓
-    文件会从新 manifest 里丢失。"""
+    """上轮在「Release 资产传完、store 提交前」失败的重试：store/仓库 manifest 都读不到
+    done 文件的资产元数据，必须从独立仓库 Release 的现有资产取回直链（临时文件重算
+    digest/size 校验一致），否则已传文件会从新 manifest 里丢失。"""
     from monkeycode_compat.marketplace import upload_jobs
     from monkeycode_compat.marketplace import routes as mp_routes
+    from monkeycode_compat.marketplace import github as mp_github
+    from monkeycode_compat.marketplace import release_repos
     import marketplace_store as store
 
     monkeypatch.setattr(upload_jobs, "tmp_dir", lambda job_id: str(tmp_path / job_id))
@@ -826,8 +931,29 @@ def test_node_upload_retry_rebuilds_prior_asset_from_tmp(monkeypatch, tmp_path):
     job_id = _make_upload_job("20260830-1200", files)
     upload_jobs.set_file_state(job_id, "node-execution-linux-amd64", "done")  # 模拟上轮已成功
 
-    client = _FakeRepoClient()  # 仓库里也没有 release manifest
-    monkeypatch.setattr(mp_routes, "_client", lambda: client)
+    # 独立仓库 Release 已存在该资产（上轮传完），tag 查询返回它。
+    async def fake_get_release_by_tag(owner, repo, token, tag):
+        return {
+            "upload_url": "https://uploads.github.com/repos/test/repo/releases/1/assets{?name,label}",
+            "assets": [{
+                "name": "node-execution-linux-amd64",
+                "browser_download_url": "https://github.com/test/repo/releases/download/node-v20260830-1200/node-execution-linux-amd64",
+                "size": len(b"ELF-exec"),
+            }],
+        }
+
+    async def fake_create_release(*a, **k):
+        raise AssertionError("release 已存在，不应再创建")
+
+    monkeypatch.setattr(mp_github, "get_release_by_tag", fake_get_release_by_tag)
+    monkeypatch.setattr(mp_github, "create_release", fake_create_release)
+    # store 没有时回落读 marketplace 仓库的旧 release manifest——这里也没有，给假
+    # 客户端兜成 None（重试必须走 Release 现有资产取回直链，不能触发真实网络）。
+    monkeypatch.setattr(mp_routes, "_client", lambda: _FakeRepoClient())
+    monkeypatch.setattr(release_repos, "load_node_release_repo", lambda: release_repos.ReleaseRepoSettings(
+        repo_url="https://github.com/wuxin-gh/ai-lubricant-nodes",
+        github_owner="wuxin-gh", github_repo="ai-lubricant-nodes", github_token="t",
+    ))
 
     async def none_item(module, item_id):
         return None
@@ -841,7 +967,7 @@ def test_node_upload_retry_rebuilds_prior_asset_from_tmp(monkeypatch, tmp_path):
     assert upload_jobs.get_job(job_id)["status"] == "done"
     manifest = stored[("node-versions", "node-suite-20260830-1200")]["manifest"]
     asset = manifest["assets"][0]
-    assert asset["repo_path"] == "node-releases/20260830-1200/files/node-execution-linux-amd64"
+    assert asset["download_url"] == "https://github.com/test/repo/releases/download/node-v20260830-1200/node-execution-linux-amd64"
     assert asset["digest"] == "sha256:" + __import__("hashlib").sha256(b"ELF-exec").hexdigest()
     assert asset["size_bytes"] == len(b"ELF-exec")
     upload_jobs.cleanup_job(job_id)

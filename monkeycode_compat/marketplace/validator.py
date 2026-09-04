@@ -35,6 +35,9 @@ _MOBILE_VERSION_SCHEMA = "ai-lubricant.mobile-version/v1"
 _MOBILE_VERSION_SCHEMA_LEGACY = "model-api.mobile-version/v1"
 _MOBILE_RELEASE_SCHEMA = "ai-lubricant.mobile-release/v1"
 _MOBILE_RELEASE_SCHEMA_LEGACY = "model-api.mobile-release/v1"
+# 设备控制 App 发行：与 mobile 同骨架但独立模块与 schema（被控端 vs 控制端）
+_DEVICE_CONTROL_VERSION_SCHEMA = "ai-lubricant.device-control-version/v1"
+_DEVICE_CONTROL_RELEASE_SCHEMA = "ai-lubricant.device-control-release/v1"
 _CHANNEL_TEMPLATE_SCHEMA = "ai-lubricant.channel-template/v1"
 _CHANNEL_TEMPLATE_SCHEMA_LEGACY = "model-api.channel-template/v1"
 _CHANNEL_ICON_KEYS = {
@@ -404,6 +407,103 @@ def validate_mobile_release(data: Any) -> list[str]:
     return errors
 
 
+# ── 设备控制 App 发行资产识别与校验 ──────────────────────────────────────
+# device-control-<version>-android.apk（被控端 App，独立于移动端控制 App）
+_DEVICE_CONTROL_ASSET_RE = re.compile(r"^device-control-(\d[\w.-]*)-android\.apk$")
+
+
+def _is_device_control_version(value: str) -> bool:
+    """设备控制 App 版本号：接受纯数字/日期串或 semver。"""
+    v = (value or "").strip()
+    return bool(_MOBILE_VERSION_RE.match(v) or _is_semver(v))
+
+
+def identify_device_control_asset(filename: str) -> dict:
+    """按命名规范识别设备控制 App 发行资产。
+
+    只认 Android APK：device-control-<version>-android.apk
+    """
+    match = _DEVICE_CONTROL_ASSET_RE.match((filename or "").strip())
+    if not match:
+        return {}
+    return {"platform": "android", "version": match.group(1), "format": "apk"}
+
+
+def validate_device_control_assets(assets: Any) -> list[str]:
+    """校验设备控制 App assets（与 validate_mobile_assets 同构）。"""
+    errors: list[str] = []
+    if not isinstance(assets, list) or not assets:
+        errors.append("assets 必须是非空数组")
+        return errors
+    seen: set[str] = set()
+    for index, asset in enumerate(assets):
+        if not isinstance(asset, dict):
+            errors.append(f"assets[{index}] 必须是对象")
+            continue
+        ident = identify_device_control_asset(asset.get("filename"))
+        if not ident:
+            errors.append(
+                f"assets[{index}].filename 不符合设备控制 App 命名规范"
+                f"（应为 device-control-<版本>-android.apk）"
+            )
+            continue
+        if asset.get("platform") != ident["platform"]:
+            errors.append(f"assets[{index}].platform 与文件名不一致（应为 {ident['platform']}）")
+        if asset.get("format") != ident["format"]:
+            errors.append(f"assets[{index}].format 与文件名不一致（应为 {ident['format']}）")
+        repo_path = str(asset.get("repo_path") or "").strip()
+        if repo_path:
+            path_error = validate_repo_path(repo_path, prefix="device-control-releases/")
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not is_https_url(asset.get("download_url")):
+            errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
+        elif is_https_url(asset.get("download_url")):
+            query = _url_query(asset.get("download_url"))
+            if query:
+                leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
+                if leaked:
+                    errors.append(
+                        f"assets[{index}].download_url 不得携带可能含 token 的 query 字段: "
+                        f"{sorted(set(leaked))}"
+                    )
+        digest = asset.get("digest")
+        if not digest or not _DIGEST_RE.match(str(digest)):
+            errors.append(f"assets[{index}].digest 必须是 sha256: 加 64 位十六进制")
+        size = asset.get("size_bytes")
+        if not isinstance(size, int) or size <= 0:
+            errors.append(f"assets[{index}].size_bytes 必须是正整数")
+        asset_version = asset.get("version")
+        if asset_version is not None and str(asset_version) != "":
+            if not _is_device_control_version(str(asset_version)):
+                errors.append(f"assets[{index}].version 不是合法的设备控制 App 版本号")
+        if ident["platform"] in seen:
+            errors.append(f"assets[{index}] 与其他资产重复（platform）")
+        seen.add(ident["platform"])
+    return errors
+
+
+def validate_device_control_release(data: Any) -> list[str]:
+    """校验 device-control-releases/version.json。"""
+    if not isinstance(data, dict):
+        return ["version.json 必须是一个对象"]
+    errors: list[str] = []
+    if data.get("schema") != _DEVICE_CONTROL_RELEASE_SCHEMA:
+        errors.append(f'schema 必须为 "{_DEVICE_CONTROL_RELEASE_SCHEMA}"')
+    version = _text(data.get("version"))
+    if not version:
+        errors.append("version 必填")
+    elif not _is_device_control_version(version):
+        errors.append("version 必须是数字/日期串或 semver")
+    if not _text(data.get("version_notes")):
+        errors.append("version_notes 必填")
+    errors.extend(validate_device_control_assets(data.get("assets")))
+    forbidden = _find_forbidden_key(data)
+    if forbidden:
+        errors.append(f"version.json 禁止携带敏感或本地字段: {forbidden}")
+    return errors
+
+
 def _text(value: Any) -> str:
     return str(value or "").strip()
 
@@ -423,9 +523,9 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         errors.append("display_name 必填")
     if not _text(manifest.get("version")):
         errors.append("version 必填")
-    # node-versions / mobile-versions 用 version_notes 作为唯一版本说明，不再要求 summary。
+    # node-versions / mobile-versions / device-control-versions 用 version_notes 作为唯一版本说明，不再要求 summary。
     # channels 同样不要求：渠道没有真实说明时宁可贵留空，也不生成占位文案。
-    if module not in ("node-versions", "mobile-versions", "channels") and not _text(manifest.get("summary")):
+    if module not in ("node-versions", "mobile-versions", "device-control-versions", "channels") and not _text(manifest.get("summary")):
         errors.append("summary 必填")
 
     resource = manifest.get("resource")
@@ -604,7 +704,26 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         if forbidden:
             errors.append(f"移动端版本禁止携带敏感或本地字段: {forbidden}")
 
-    if module not in ("node-versions", "mobile-versions"):
+    elif module == "device-control-versions":
+        if manifest.get("kind") != "device_control_app_version":
+            errors.append('device-control-versions 模块的 kind 必须为 "device_control_app_version"')
+        if manifest.get("schema") != _DEVICE_CONTROL_VERSION_SCHEMA:
+            errors.append(f'schema 必须为 "{_DEVICE_CONTROL_VERSION_SCHEMA}"')
+        version = _text(manifest.get("version"))
+        if not version:
+            errors.append("version 必填")
+        elif not _is_device_control_version(version):
+            errors.append("version 必须是数字/日期串或 semver")
+        if manifest.get("status") not in ("draft", "published"):
+            errors.append('status 必须为 "draft" 或 "published"')
+        if not _text(manifest.get("version_notes")):
+            errors.append("version_notes 必填")
+        errors.extend(validate_device_control_assets(manifest.get("assets")))
+        forbidden = _find_forbidden_key(manifest)
+        if forbidden:
+            errors.append(f"设备控制 App 版本禁止携带敏感或本地字段: {forbidden}")
+
+    if module not in ("node-versions", "mobile-versions", "device-control-versions"):
         digest = manifest.get("digest")
         if digest and not _DIGEST_RE.match(str(digest)):
             errors.append("digest 必须是 sha256: 加 64 位十六进制")
@@ -632,7 +751,7 @@ def index_summary(module: str, manifest: dict) -> dict:
     raw_id = str(manifest.get("id") or "")
     publisher = manifest.get("publisher") or raw_id.split(".")[0]
     summary = manifest.get("summary")
-    if module in ("node-versions", "mobile-versions") and not summary:
+    if module in ("node-versions", "mobile-versions", "device-control-versions") and not summary:
         notes = manifest.get("version_notes") or ""
         summary = (notes.strip().splitlines()[0] if notes.strip() else "")[:120]
     assets = manifest.get("assets") if module == "node-versions" else None

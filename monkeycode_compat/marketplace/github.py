@@ -279,3 +279,130 @@ class MarketplaceGitHub:
         if resp.status < 400:
             _cache_invalidate(_cache_key(self._settings, path))
         return resp.status < 400
+
+
+# ── GitHub Releases API ────────────────────────────────────────────────────────
+# 程序发行（节点、移动端 App、设备控制 App）使用独立仓库的 GitHub Releases 存储二进制，
+# 不再入仓（git blob）。以下函数操作 Releases API，创建 Release、上传 assets。
+
+
+async def create_release(
+    owner: str,
+    repo: str,
+    token: str,
+    tag: str,
+    name: str,
+    body: str,
+    draft: bool = False,
+    prerelease: bool = False,
+) -> dict:
+    """创建 GitHub Release。
+
+    返回 release 信息（含 upload_url），供后续上传 assets。
+    如果 tag 已存在且不是 draft，会返回 422 错误；调用前应先检查 tag 是否存在。
+    """
+    from ..git_clients import _http_session
+
+    url = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/releases"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "ai-lubricant-marketplace",
+    }
+    payload = {
+        "tag_name": tag,
+        "name": name,
+        "body": body,
+        "draft": draft,
+        "prerelease": prerelease,
+    }
+
+    async with _http_session() as session:
+        async with session.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            if resp.status not in (200, 201):
+                text = await resp.text()
+                raise GitClientError(f"create_release failed: HTTP {resp.status} {text[:300]}")
+            return await resp.json()
+
+
+async def upload_release_asset(
+    upload_url: str,
+    token: str,
+    filename: str,
+    content: bytes,
+    content_type: str = "application/octet-stream",
+) -> dict:
+    """上传 asset 到 Release。
+
+    upload_url 格式：``https://uploads.github.com/repos/{owner}/{repo}/releases/{id}/assets{?name,label}``
+    需要移除模板参数部分，添加 ``?name=<filename>``。
+    """
+    from ..git_clients import _http_session
+
+    # 移除模板参数，添加文件名
+    base_url = upload_url.split("{?")[0] if "{?" in upload_url else upload_url
+    url = f"{base_url}?name={quote(filename)}"
+
+    headers = {
+        "Authorization": f"token {token}",
+        "Content-Type": content_type,
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "ai-lubricant-marketplace",
+    }
+
+    async with _http_session() as session:
+        async with session.post(
+            url,
+            data=content,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=300),
+        ) as resp:
+            if resp.status not in (200, 201):
+                text = await resp.text()
+                raise GitClientError(f"upload_release_asset {filename} failed: HTTP {resp.status} {text[:300]}")
+            return await resp.json()
+
+
+async def get_release_by_tag(owner: str, repo: str, token: str, tag: str) -> dict | None:
+    """获取指定 tag 的 Release 信息，不存在返回 None。"""
+    from ..git_clients import _http_session
+
+    url = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/releases/tags/{quote(tag)}"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "ai-lubricant-marketplace",
+    }
+
+    async with _http_session() as session:
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                text = await resp.text()
+                raise GitClientError(f"get_release_by_tag {tag} failed: HTTP {resp.status} {text[:300]}")
+            return await resp.json()
+
+
+async def get_latest_release(owner: str, repo: str, token: str = "") -> dict | None:
+    """获取 latest Release（公开仓库可不传 token）。"""
+    from ..git_clients import _http_session
+
+    url = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/releases/latest"
+    headers = {"Accept": "application/vnd.github.v3+json", "User-Agent": "ai-lubricant-marketplace"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+
+    async with _http_session() as session:
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                text = await resp.text()
+                raise GitClientError(f"get_latest_release failed: HTTP {resp.status} {text[:300]}")
+            return await resp.json()

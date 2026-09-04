@@ -458,6 +458,19 @@ async def _reconcile_mobile_release() -> None:
     await _on_mobile_release_event("__all__", {})
 
 
+async def _on_device_control_release_event(_name: str | None, _payload: dict) -> None:
+    """设备控制 App 发行版本广播：从 PG 重载快照（与节点/移动端同构）。"""
+    try:
+        import device_control_release_catalog
+        await device_control_release_catalog.reload_from_db()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 设备控制 App 发行快照重载失败: {exc}")
+
+
+async def _reconcile_device_control_release() -> None:
+    await _on_device_control_release_event("__all__", {})
+
+
 async def _on_tokenizer_vocab_event(repo: str | None, _payload: dict) -> None:
     """词表更新广播：失效本实例缓存并从 PG 重载该 repo，保证估算口径一致。"""
     if not repo:
@@ -512,13 +525,14 @@ def register_all() -> None:
         (runtime_sync.EVENT_CHANNEL_CATALOG, _on_channel_catalog_event),
         (runtime_sync.EVENT_NODE_RELEASE, _on_node_release_event),
         (runtime_sync.EVENT_MOBILE_RELEASE, _on_mobile_release_event),
+        (runtime_sync.EVENT_DEVICE_CONTROL_RELEASE, _on_device_control_release_event),
         (runtime_sync.EVENT_TOKENIZER_VOCAB, _on_tokenizer_vocab_event),
     )
     for event_type, handler in registrations:
         handlers = runtime_sync._handlers.get(event_type, [])
         if handler not in handlers:
             runtime_sync.register_handler(event_type, handler)
-    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_api_keys, _reconcile_main_config, _reconcile_header_templates, _reconcile_model_rule_templates, _reconcile_channel_catalog, _reconcile_node_release, _reconcile_mobile_release, _reconcile_tokenizer_vocabs):
+    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_api_keys, _reconcile_main_config, _reconcile_header_templates, _reconcile_model_rule_templates, _reconcile_channel_catalog, _reconcile_node_release, _reconcile_mobile_release, _reconcile_device_control_release, _reconcile_tokenizer_vocabs):
         if reconciler not in runtime_sync._reconcilers:
             runtime_sync.register_reconciler(reconciler)
     logger.info("[runtime_handlers] 已注册全部同步 handler 与对账回调")

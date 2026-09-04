@@ -23,8 +23,10 @@ from typing import Any
 
 from .validator import (
     MARKET_INDEX_SCHEMA,
+    identify_device_control_asset,
     identify_mobile_asset,
     identify_node_asset,
+    validate_device_control_release,
     validate_mobile_release,
     validate_node_release,
 )
@@ -159,4 +161,43 @@ def render_mobile_release(manifests: list[dict]) -> tuple[dict, list[str]]:
         if store_url:
             payload["ios"] = {"version": version, "store_url": store_url}
     errors = validate_mobile_release(payload) if best_manifest is not None else []
+    return payload, errors
+
+
+def render_device_control_release(manifests: list[dict]) -> tuple[dict, list[str]]:
+    """device-control-releases/version.json：返回 ``(payload, errors)``。
+
+    与移动端同构但独立 schema/命名：取全局版本号最大的 published manifest，
+    只投影 Android APK（设备控制被控端只有 Android，无 iOS）。
+    """
+    payload: dict = {
+        "schema": "ai-lubricant.device-control-release/v1",
+        "version": "", "version_notes": "", "assets": [], "updated_at": _now(),
+    }
+    best_manifest: dict | None = None
+    for manifest in manifests:
+        if not isinstance(manifest, dict):
+            continue
+        if manifest.get("status") != "published":
+            continue
+        version = str(manifest.get("version") or "")
+        if best_manifest is None or _version_sort_key(version) > _version_sort_key(str(best_manifest.get("version") or "")):
+            best_manifest = manifest
+
+    if best_manifest is not None:
+        version = str(best_manifest.get("version") or "")
+        assets = []
+        for asset in (best_manifest.get("assets") or []):
+            if not isinstance(asset, dict):
+                continue
+            if not identify_device_control_asset(asset.get("filename")):
+                continue
+            assets.append({**asset, "version": version})
+        payload.update({
+            "version": version,
+            "version_notes": str(best_manifest.get("version_notes") or ""),
+            "release_tag": str(best_manifest.get("release_tag") or ""),
+            "assets": assets,
+        })
+    errors = validate_device_control_release(payload) if best_manifest is not None else []
     return payload, errors

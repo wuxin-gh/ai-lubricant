@@ -400,6 +400,14 @@ async def lifespan(_app: FastAPI):
     await mobile_release_catalog.load_snapshot()
     mobile_release_task = asyncio.create_task(mobile_release_catalog.sync_loop(), name="mobile-release-sync")
 
+    # 设备控制 App（被控端）发行版本快照：与移动端同构，先加载 DB 上次快照，再后台
+    # 预同步 GitHub device-control-releases/version.json；「添加设备」弹框据此拿下载直链。
+    import device_control_release_catalog
+    await device_control_release_catalog.load_snapshot()
+    device_control_release_task = asyncio.create_task(
+        device_control_release_catalog.sync_loop(), name="device-control-release-sync"
+    )
+
     # 外部榜单候选池：默认关闭的 opt-in 同步。循环内部先查开关，未配置市场管理或
     # 未打开 leaderboard_sync_enabled 的部署只是空转复查配置，不抓取、不写库。
     from monkeycode_compat.marketplace import leaderboard_sync

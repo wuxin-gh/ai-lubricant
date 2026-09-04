@@ -28,13 +28,20 @@ from loguru import logger
 
 from . import config as mp_config
 from .github import MarketplaceGitHub
-from .render import render_index, render_marker, render_mobile_release, render_node_release
+from .render import (
+    render_device_control_release,
+    render_index,
+    render_marker,
+    render_mobile_release,
+    render_node_release,
+)
 from .validator import item_path, index_path, safe_item_id
 
 # 根 marker 与发行投影的仓库路径（与 routes 常量一致，迁到此处成为发布侧唯一权威）。
 MARKER_PATH = "marketplace.json"
 NODE_RELEASE_PATH = "node-releases/version.json"
 MOBILE_RELEASE_PATH = "mobile-releases/version.json"
+DEVICE_CONTROL_RELEASE_PATH = "device-control-releases/version.json"
 
 _WAKE_POLL_SECONDS = 1.0        # enqueue 唤醒之外的兜底轮询
 _STALE_REQUEUE_SECONDS = 60.0   # stale pushing 检查周期
@@ -189,7 +196,12 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
         if item_id and item_id != "*":
             by_item[item_id] = job
     current_ids = await store.list_item_ids(module)
-    top = "node-releases" if module == "node-versions" else "mobile-releases" if module == "mobile-versions" else ""
+    top = (
+        "node-releases" if module == "node-versions"
+        else "mobile-releases" if module == "mobile-versions"
+        else "device-control-releases" if module == "device-control-versions"
+        else ""
+    )
     for item_id, job in by_item.items():
         safe = safe_item_id(item_id.replace("/", "."))
         if not safe:
@@ -262,6 +274,22 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
                 await mobile_release_catalog.apply_release(payload)
             except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
                 pass
+    elif module == "device-control-versions":
+        manifests = await store.list_manifests(module, include_hidden=True)
+        payload, errors = render_device_control_release(manifests)
+        if errors:
+            raise RuntimeError("device-control version.json 渲染失败: " + "; ".join(errors))
+        await client.write_json(
+            DEVICE_CONTROL_RELEASE_PATH, payload,
+            f"market(device-control-versions): version.json -> {payload.get('version') or 'empty'}",
+        )
+        # 同进程设备控制 App 快照立即生效（与移动端同构）。
+        if payload.get("version"):
+            try:
+                import device_control_release_catalog
+                await device_control_release_catalog.apply_release(payload)
+            except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
+                pass
 
     # ⑤ 本进程消费缓存失效：写完立即可读（外部部署读仓库 raw 有 CDN 传播延迟，
     # 由各自 TTL 收敛，语义不变）。
@@ -284,7 +312,7 @@ async def _delete_item_files(client: MarketplaceGitHub, module: str, item_id: st
     if not safe:
         return
     await client.delete_file(item_path(module, safe), f"market({module}): delete {item_id}")
-    if module not in ("node-versions", "mobile-versions"):
+    if module not in ("node-versions", "mobile-versions", "device-control-versions"):
         return
     for asset in (manifest.get("assets") or []):
         if isinstance(asset, dict) and str(asset.get("repo_path") or "").strip():
@@ -299,7 +327,11 @@ async def _delete_item_files(client: MarketplaceGitHub, module: str, item_id: st
                 )
     version = str(manifest.get("version") or "")
     if version:
-        top = "node-releases" if module == "node-versions" else "mobile-releases"
+        top = (
+            "node-releases" if module == "node-versions"
+            else "mobile-releases" if module == "mobile-versions"
+            else "device-control-releases"
+        )
         try:
             await client.delete_file(
                 f"{top}/{version}/manifest.json", f"market({module}): delete release manifest {item_id}"
