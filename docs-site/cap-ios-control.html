@@ -35,7 +35,7 @@
 <tr><td>WDA 签名</td><td>Mac 上用 Xcode 手工签名，7 天过期重签</td><td>上传签名材料一次，服务端自动签名/安装/续期</td></tr>
 <tr><td>跨平台</td><td>必须 macOS + Xcode</td><td>go-ios 纯 Go 签名，Linux/Windows/Mac 均可</td></tr>
 <tr><td>多设备</td><td>每台设备单独配置、单独启动</td><td>一个节点自动管理多台 iPhone</td></tr>
-<tr><td>续期监控</td><td>手工记日历，到期前手动重签</td><td>14 天前自动提醒，点击「续期」一键完成</td></tr>
+<tr><td>续期监控</td><td>手工记日历，到期前手动重签</td><td>14 天前自动续签，无需人工操作</td></tr>
 </tbody>
 </table></div>
 
@@ -140,9 +140,9 @@
 <h3>4. 自动续期监控</h3>
 <p>节点监控 mobileprovision 到期时间：</p>
 <ul>
-<li>14 天前：WDA 状态变为「将过期」，用户点击「续期」触发 renew job</li>
+<li>14 天前：WDA 状态变为「将过期」，服务端定时扫描自动派发 renew job（无需人工点击）</li>
 <li>Renew job 流程：复用证书 ID（不重新创建证书）→ 仅重建 profile → 重签 → 重装 → 重启 runner → 验证成功才切换（失败保留旧 WDA）</li>
-<li>过期后：WDA 状态变为「已过期」，必须重新准备或续期</li>
+<li>过期后：WDA 状态变为「已过期」，扫描器对终端错误发通知（如签名配置被删）；用户仍可手动「立即续期」兜底</li>
 </ul>
 
 <h3>5. 多设备管理</h3>

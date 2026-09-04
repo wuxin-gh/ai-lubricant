@@ -393,6 +393,56 @@ class NodeClient:
         """Query WDA job status from registry snapshot."""
         return await self._rpc("GetIosWdaJobStatus", {"nodeId": node_id, "jobId": job_id})
 
+    # ── generic node builds (project-page「构建」tab) ─────────────────────────
+
+    async def start_node_build(
+        self,
+        node_id: str,
+        build_id: str,
+        *,
+        recipe_kind: str,
+        source_url: str,
+        source_ref: str = "",
+        steps: list[str] | None = None,
+        artifact_glob: str = "",
+        upload_url: str = "",
+        upload_token: str = "",
+        timeout_seconds: int = 0,
+        artifact_name: str = "",
+        artifact_version: str = "",
+    ) -> dict[str, Any]:
+        """Dispatch a build job to a node that mounts the build runner.
+
+        Returns after the node acks receipt (not completion); progress streams
+        back as NodeBuildEvent/result frames the data side polls via
+        get_node_build_status.
+        """
+        return await self._rpc(
+            "StartNodeBuild",
+            {
+                "nodeId": node_id,
+                "buildId": build_id,
+                "recipeKind": recipe_kind,
+                "sourceUrl": source_url,
+                "sourceRef": source_ref,
+                "steps": list(steps or []),
+                "artifactGlob": artifact_glob,
+                "uploadUrl": upload_url,
+                "uploadToken": upload_token,
+                "timeoutSeconds": int(timeout_seconds or 0),
+                "artifactName": artifact_name,
+                "artifactVersion": artifact_version,
+            },
+        )
+
+    async def get_node_build_status(self, node_id: str, build_id: str) -> dict[str, Any]:
+        """Query build status from registry snapshot."""
+        return await self._rpc("GetNodeBuildStatus", {"nodeId": node_id, "buildId": build_id})
+
+    async def cancel_node_build(self, node_id: str, build_id: str) -> dict[str, Any]:
+        """Cancel a running build."""
+        return await self._rpc("CancelNodeBuild", {"nodeId": node_id, "buildId": build_id})
+
     async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
 

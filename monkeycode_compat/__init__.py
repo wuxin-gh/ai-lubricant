@@ -116,6 +116,7 @@ def mount_routes(app) -> bool:
         from .routes_node_bootstrap import router as node_bootstrap_router
         from .routes_builtin_tools import router as builtin_tools_router
         from .routes_ios import router as ios_router
+        from .routes_build import router as project_build_router, upload_router as project_build_upload_router
         from .routes_project_prompts import (
             admin_router as project_prompts_admin_router,
             user_router as project_prompts_user_router,
@@ -160,6 +161,9 @@ def mount_routes(app) -> bool:
         app.include_router(node_bootstrap_router)
         app.include_router(builtin_tools_router)
         app.include_router(ios_router)
+        # 项目页「构建」tab：用户路由 + 节点产物公开上传（token 鉴权）。
+        app.include_router(project_build_router)
+        app.include_router(project_build_upload_router)
         app.include_router(project_prompts_admin_router)
         app.include_router(project_prompts_user_router)
         app.include_router(resource_references_router)

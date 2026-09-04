@@ -408,6 +408,14 @@ async def lifespan(_app: FastAPI):
         device_control_release_catalog.sync_loop(), name="device-control-release-sync"
     )
 
+    # WDA 自动续签扫描器：每 6h 扫一遍已认领 iOS 设备，到期窗口内自动派发 renew
+    # job（护栏：data.ios.last_auto_renew_at 12h 防风暴 + running snapshot 幂等）。
+    # compat 关闭时循环内部自查退出。
+    from monkeycode_compat import ios_auto_renew
+    ios_wda_renew_task = asyncio.create_task(
+        ios_auto_renew.sync_loop(), name="ios-wda-auto-renew"
+    )
+
     # 外部榜单候选池：默认关闭的 opt-in 同步。循环内部先查开关，未配置市场管理或
     # 未打开 leaderboard_sync_enabled 的部署只是空转复查配置，不抓取、不写库。
     from monkeycode_compat.marketplace import leaderboard_sync
@@ -733,6 +741,12 @@ async def lifespan(_app: FastAPI):
         mobile_release_task.cancel()
         try:
             await mobile_release_task
+        except asyncio.CancelledError:
+            pass
+    if ios_wda_renew_task:
+        ios_wda_renew_task.cancel()
+        try:
+            await ios_wda_renew_task
         except asyncio.CancelledError:
             pass
     if leaderboard_sync_task:

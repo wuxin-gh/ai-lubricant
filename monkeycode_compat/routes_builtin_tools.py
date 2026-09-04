@@ -321,8 +321,8 @@ async def claim_ios_device(
         raise HTTPException(status_code=403, detail="您无权访问此节点")
 
     # Conflict check: is this UDID already claimed by anyone?
-    existing = await builtin_tool_store.list_builtin_tool_resources(
-        owner_user_id=None, resource_type="device", limit=1000
+    existing = await builtin_tool_store.list_resources(
+        owner_user_id=None, resource_type="device"
     )
     for res in existing:
         info = (res.get("data") or {}).get("device_info") or {}
