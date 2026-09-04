@@ -1,0 +1,239 @@
+"""project_service.scan_stack_profile 服务层测试。
+
+仿 tests/test_project_tree_blob.py：tortoise sqlite 内存库 + monkeypatch
+git_clients 的 fetch_tree/fetch_blob，不打真实网络。覆盖：正常扫描落库、
+无凭据降级、树接口失败降级、cnb 浅树回退逐层下钻、_project_dict 携带 stack。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import uuid
+from dataclasses import dataclass
+
+import pytest
+import pytest_asyncio
+
+_proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _proj not in sys.path:
+    sys.path.insert(0, _proj)
+
+from monkeycode_compat import git_clients
+from monkeycode_compat.models_project import Project
+from monkeycode_compat.project_service import project_service
+
+
+@pytest_asyncio.fixture
+async def tortoise_db():
+    from tortoise import Tortoise
+
+    await Tortoise.init(
+        db_url="sqlite://:memory:",
+        modules={
+            "monkeycode_compat": [
+                "monkeycode_compat.models_git",
+                "monkeycode_compat.models_project",
+            ]
+        },
+    )
+    await Tortoise.generate_schemas()
+    try:
+        yield
+    finally:
+        await Tortoise.close_connections()
+
+
+@pytest.fixture(autouse=True)
+def neutralize_prefetch(monkeypatch):
+    from monkeycode_compat import git_service
+
+    monkeypatch.setattr(
+        git_service.git_service, "_prefetch_repositories", lambda *_a, **_k: None
+    )
+
+
+async def _make_identity(user_id, platform="github", token="ghp_tok", **kw):
+    from monkeycode_compat.models_git import GitIdentity
+
+    return await GitIdentity.create(
+        id=uuid.uuid4(),
+        user_id=uuid.UUID(user_id),
+        platform=platform,
+        access_token=token,
+        **kw,
+    )
+
+
+async def _make_project(user_id, identity_id, **kw):
+    return await Project.create(
+        id=uuid.uuid4(),
+        user_id=uuid.UUID(user_id),
+        name="stack-test",
+        git_identity_id=uuid.UUID(identity_id),
+        **kw,
+    )
+
+
+@dataclass
+class _FakeEntry:
+    path: str
+    mode: int
+
+
+def _fake_tree(entries):
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        if path:
+            return []
+        return entries
+    return fetch_tree
+
+
+_BLOB_TEXTS = {
+    "requirements.txt": "fastapi==0.104\nuvicorn\n",
+}
+
+
+def _fake_blobs(texts=None):
+    store = texts if texts is not None else _BLOB_TEXTS
+
+    async def fetch_blob(platform, full_name, opts, *, path, ref=""):
+        if path not in store:
+            return None
+        import base64
+
+        return git_clients.Blob(content=base64.b64encode(store[path].encode()).decode())
+    return fetch_blob
+
+
+@pytest.mark.asyncio
+async def test_scan_stack_profile_persists_profile(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id), repo_url="https://github.com/o/r")
+
+    entries = [
+        _FakeEntry("requirements.txt", git_clients._MODE_REGULAR),
+        _FakeEntry("main.py", git_clients._MODE_REGULAR),
+        _FakeEntry("app", git_clients._MODE_DIRECTORY),
+        _FakeEntry("app/api.py", git_clients._MODE_REGULAR),
+    ]
+    monkeypatch.setattr(git_clients, "fetch_tree", _fake_tree(entries))
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs())
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    assert profile is not None
+    assert profile["primary_language"] == "python"
+    assert "fastapi" in profile["frameworks"]
+
+    reloaded = await Project.get(id=project.id)
+    assert reloaded.stack_profile["schema"] == "ai-lubricant.stack-profile/v1"
+    assert reloaded.stack_profile["primary_language"] == "python"
+
+
+@pytest.mark.asyncio
+async def test_scan_stack_profile_no_repo_context(tortoise_db):
+    # 无凭据/无 repo_url → 优雅记 error，不抛。
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner, token=None)
+    project = await _make_project(owner, str(identity.id))
+    profile = await project_service.scan_stack_profile(str(project.id))
+    assert profile["error"] == "no_repo_context"
+    reloaded = await Project.get(id=project.id)
+    assert reloaded.stack_profile["error"] == "no_repo_context"
+
+
+@pytest.mark.asyncio
+async def test_scan_stack_profile_tree_error_recorded(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id), repo_url="https://github.com/o/r")
+
+    async def boom(*_a, **_k):
+        raise git_clients.GitClientError("upstream 500")
+
+    monkeypatch.setattr(git_clients, "fetch_tree", boom)
+    profile = await project_service.scan_stack_profile(str(project.id))
+    assert "upstream 500" in profile["error"]
+    reloaded = await Project.get(id=project.id)
+    assert reloaded.stack_profile["error"]
+
+
+@pytest.mark.asyncio
+async def test_scan_stack_profile_cnb_shallow_tree_walk(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner, platform="cnb")
+    project = await _make_project(owner, str(identity.id), repo_url="https://cnb.cool/o/r")
+
+    calls: list[tuple[str, bool]] = []
+
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        calls.append((path, recursive))
+        if not path:
+            return [
+                _FakeEntry("src", git_clients._MODE_DIRECTORY),
+                _FakeEntry("requirements.txt", git_clients._MODE_REGULAR),
+            ]
+        return [
+            _FakeEntry("src/api.py", git_clients._MODE_REGULAR),
+            _FakeEntry("src/deep", git_clients._MODE_DIRECTORY),
+        ]
+
+    monkeypatch.setattr(git_clients, "fetch_tree", fetch_tree)
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs())
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    # 触发了第二层下钻（cnb 平台 + 浅树），且结果标 truncated。
+    assert ("src", False) in calls
+    assert profile["truncated"] is True
+    assert profile["primary_language"] == "python"
+
+
+@pytest.mark.asyncio
+async def test_scan_stack_profile_gitmodules_marks_truncated(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id), repo_url="https://github.com/o/r")
+
+    entries = [
+        _FakeEntry(".gitmodules", git_clients._MODE_REGULAR),
+        _FakeEntry("main.go", git_clients._MODE_REGULAR),
+    ]
+    monkeypatch.setattr(git_clients, "fetch_tree", _fake_tree(entries))
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs({}))
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    # 子模块 v1 不扫，但 .gitmodules 在场时提示结果不含子模块。
+    assert profile["truncated"] is True
+    assert profile["primary_language"] == "go"
+
+
+@pytest.mark.asyncio
+async def test_project_dict_carries_stack(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id), repo_url="https://github.com/o/r")
+
+    entries = [_FakeEntry("package.json", git_clients._MODE_REGULAR)]
+    monkeypatch.setattr(git_clients, "fetch_tree", _fake_tree(entries))
+    monkeypatch.setattr(
+        git_clients, "fetch_blob",
+        _fake_blobs({"package.json": '{"dependencies":{"vue":"3"}}'}),
+    )
+    await project_service.scan_stack_profile(str(project.id))
+
+    # enrich 需要 User/Task 等未注册模型，与本测试目的（_project_dict 带 stack）无关。
+    from monkeycode_compat import project_service as ps_mod
+
+    async def passthrough(rows):
+        return rows
+
+    monkeypatch.setattr(ps_mod, "_enrich_project_rows", passthrough)
+    data = await ps_mod.project_service.get_project(owner, str(project.id))
+    assert data["stack"] is not None
+    assert "vue" in data["stack"]["frameworks"]
+
+
+@pytest.mark.asyncio
+async def test_scan_missing_project_returns_none(tortoise_db):
+    assert await project_service.scan_stack_profile(str(uuid.uuid4())) is None
+    assert await project_service.scan_stack_profile("not-a-uuid") is None
