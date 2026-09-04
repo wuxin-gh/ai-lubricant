@@ -160,16 +160,19 @@ def _ensure_binary_script(kind: str, config: dict | None = None) -> str:
         lines += [
             f'  member="$(echo "{archive_binary_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
             f'  url="$(echo "{url_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
-            '  if ! curl -fsSL "$url" -o "$tmp/asset"; then',
+            '  echo "[tunnel] downloading %s from $url" >&2' % kind,
+            '  if ! curl -fSL "$url" -o "$tmp/asset"; then',
             '    echo "[tunnel] download %s failed: $url" >&2; exit 127;' % kind,
             '  fi',
+            '  echo "[tunnel] extracting %s" >&2' % kind,
             '  tar -xzf "$tmp/asset" -C "$tmp"',
             '  mv "$tmp/$member" "$target"',
         ]
     else:
         lines += [
             f'  url="$(echo "{url_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
-            '  if ! curl -fsSL "$url" -o "$tmp/asset"; then',
+            '  echo "[tunnel] downloading %s from $url" >&2' % kind,
+            '  if ! curl -fSL "$url" -o "$tmp/asset"; then',
             '    echo "[tunnel] download %s failed: $url" >&2; exit 127;' % kind,
             '  fi',
             '  mv "$tmp/asset" "$target"',
@@ -181,6 +184,7 @@ def _ensure_binary_script(kind: str, config: dict | None = None) -> str:
         # Verify the downloaded binary matches the configured digest before
         # activating it. Prefer sha256sum, fall back to shasum -a 256 (macOS).
         lines += [
+            '  echo "[tunnel] verifying %s checksum" >&2' % kind,
             '  sha_cmd="sha256sum"; command -v sha256sum >/dev/null 2>&1 || sha_cmd="shasum -a 256"',
             f'  actual="$($sha_cmd "$target" | awk \'{{print $1}}\')"',
             f'  if [ "$actual" != "{expected_sha}" ]; then',
@@ -188,6 +192,7 @@ def _ensure_binary_script(kind: str, config: dict | None = None) -> str:
             '  fi',
         ]
     lines += [
+        '  echo "[tunnel] %s binary ready: $target" >&2' % kind,
         '  rm -rf "$tmp"',
         'fi',
     ]
@@ -242,6 +247,19 @@ async def dispatch_runtime_to_node(
             env = {}
     else:
         raise RuntimeError(f"unsupported tunnel runtime kind {kind!r}")
+
+    # Resolve proxy for node-side binary downloads.
+    proxy_config_id = (scheme.config or {}).get("proxy_config_id")
+    if proxy_config_id:
+        from .nodes_service import NodesService
+        proxy_fields = await NodesService().resolved_proxy_fields_for(proxy_config_id)
+        proxy_mode = proxy_fields.get("proxyMode") or proxy_fields.get("proxy_mode")
+        if proxy_mode == "network":
+            proxy_url = proxy_fields.get("proxyUrl") or proxy_fields.get("proxy_url") or ""
+            if proxy_url:
+                env["HTTPS_PROXY"] = proxy_url
+                env["HTTP_PROXY"] = proxy_url
+                env["ALL_PROXY"] = proxy_url
 
     from .node_client import get_local_node_client
 

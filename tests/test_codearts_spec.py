@@ -276,6 +276,140 @@ def test_poll_device_flow_accepts_optional_auth_context(channel_cls):
     assert "auth_context" in params
 
 
+def _fake_sts_token(user_name: str = "hid_42z_q_f4hqn5gzr") -> str:
+    """造一个形态贴合华为云 STS token 的串：base64(头部字节 + JSON 载荷 + 签名)。"""
+    import base64 as _b64
+    import json as _json
+
+    payload = _json.dumps({
+        "access": "HST3WMZYH7Q8S1Q473B8",
+        "issued_at": 1788338040512,
+        "methods": ["token"],
+        "user": {
+            "domain": {"id": "129423727a434ed9b9be5024793a9e5a", "name": user_name},
+            "id": "004740bbe5ff44f99d605cd23e91c122",
+            "name": user_name,
+            "user_type": 17,
+        },
+    }, separators=(",", ":")).encode("utf-8")
+    raw = b"\x82\ncn-north-4P\xda" + payload + b"\x8aU(\xca\x89\xd5F\x90 e\xe8^\x8e\xbc_"
+    return _b64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def test_identity_recovered_from_sts_token_when_exchange_omits_user_name(channel_cls, monkeypatch):
+    """直回调换码响应不带 user_name → 从 STS token 载荷解出账号名，不再落占位名。
+
+    回归：admin 的 _finalize_authorized_auth 缺 user_name 时会用「{渠道名}-user」
+    建号（实测落成 codearts-agent-user），账号列表里根本认不出是哪个华为云账号。
+    """
+    import json as _json
+
+    token = _fake_sts_token()
+    captured: dict = {}
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            # 上游只回凭证，不回 user_id / user_name / domain_id
+            return _json.dumps({
+                "refresh_token": "rt",
+                "credentials": {
+                    "access_key_id": "AK", "secret_access_key": "SK",
+                    "security_token": token, "expiration": "2030-01-01T00:00:00Z",
+                },
+            })
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            captured["form"] = dict(data or {})
+            return FakeResponse()
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    p = channel_cls(username="u", password="")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k: FakeSession())
+
+    outcome = _run(p.handle_loopback_callback(
+        {"code": "auth-code"},
+        {"ticket_id": "t" * 32, "code_verifier": "verifier-value", "port": 8001}))
+
+    data = outcome["account_data"]
+    assert data["user_name"] == "hid_42z_q_f4hqn5gzr"      # 从 token 补出来的
+    assert data["user_id"] == "004740bbe5ff44f99d605cd23e91c122"
+    assert data["domain_id"] == "129423727a434ed9b9be5024793a9e5a"
+    assert data["security_token"] == token
+
+
+def test_upstream_user_name_wins_over_token_payload(channel_cls, monkeypatch):
+    """ticket 通道回了 user_name 就用它，不被 token 载荷覆盖。"""
+    import json as _json
+
+    token = _fake_sts_token("from-token")
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            return _json.dumps({
+                "user_name": "from-upstream", "user_id": "uid-upstream",
+                "refresh_token": "rt",
+                "credentials": {"access_key_id": "AK", "secret_access_key": "SK",
+                                "security_token": token, "expiration": "2030-01-01T00:00:00Z"},
+            })
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, *_a, **_kw): return FakeResponse()
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    p = channel_cls(username="u", password="")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k: FakeSession())
+
+    outcome = _run(p.handle_loopback_callback(
+        {"code": "c"}, {"code_verifier": "v", "port": 8001}))
+    assert outcome["account_data"]["user_name"] == "from-upstream"
+    assert outcome["account_data"]["user_id"] == "uid-upstream"
+
+
+def test_malformed_security_token_does_not_break_authorization(channel_cls, monkeypatch):
+    """token 不是预期格式时只是补不出账号名，不能抛异常阻断落库。"""
+    import json as _json
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            return _json.dumps({
+                "credentials": {"access_key_id": "AK", "secret_access_key": "SK",
+                                "security_token": "not-a-valid-sts-token",
+                                "expiration": "2030-01-01T00:00:00Z"},
+            })
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, *_a, **_kw): return FakeResponse()
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    p = channel_cls(username="u", password="")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k: FakeSession())
+
+    outcome = _run(p.handle_loopback_callback(
+        {"code": "c"}, {"code_verifier": "v", "port": 8001}))
+    assert outcome["status"] == "authorized"
+    assert "user_name" not in outcome["account_data"]
+
+
 def test_source_keeps_protocol_landmarks():
     """协议关键串在位（防重构时把上游端点/签名算法改跑偏）。"""
     for token in ("/api/v2/chat/completions", "snap-manager/v1/login/ticket",

@@ -577,6 +577,34 @@ class ProjectService:
         opts = git_service._build_repo_options(identity)
         return platform, full_name, opts
 
+    @staticmethod
+    def _match_submodule_path(submodule_map: dict[str, dict], path: str) -> tuple[dict, str] | None:
+        """Locate the submodule owning ``path``, plus the path inside it.
+
+        An exact match means the submodule root (inner path ``""``). A longer
+        path must be separated by ``/`` so ``nodes-extra`` never matches the
+        submodule ``nodes``. The longest matching prefix wins, so a submodule
+        nested inside another still resolves to the innermost one.
+        """
+        target = (path or "").strip("/")
+        if not target:
+            return None
+        best: tuple[dict, str] | None = None
+        best_len = -1
+        for sub_path, info in submodule_map.items():
+            key = (sub_path or "").strip("/")
+            if not key:
+                continue
+            if target == key:
+                inner = ""
+            elif target.startswith(key + "/"):
+                inner = target[len(key) + 1:]
+            else:
+                continue
+            if len(key) > best_len:
+                best, best_len = (info, inner), len(key)
+        return best
+
     async def get_tree(
         self,
         user_id: str,
@@ -600,42 +628,51 @@ class ProjectService:
         if ctx is None:
             return []
         platform, full_name, opts = ctx
+        # 请求的路径可能落在一个子模块里。子模块的仓库地址就写在父仓库的
+        # .gitmodules 里，父项目的 git 凭据同样可用，所以直接拿那个地址去 git
+        # 平台拉树 —— 不需要子模块被注册成平台项目，也不需要额外鉴权：调用方
+        # 已经能读父仓库，就能读它自己声明的子模块。
+        sub_prefix = ""
+        sub_ref = ref
+        if (path or "").strip("/"):
+            submodule_map = await self._resolve_submodule_map(
+                project, ref=ref, user_id=user_id, role=role
+            )
+            matched = self._match_submodule_path(submodule_map, path)
+            if matched is not None:
+                info, inner = matched
+                sub_full_name = _derive_full_name(info.get("url"))
+                if sub_full_name:
+                    full_name = sub_full_name
+                    sub_prefix = (info.get("path") or "").strip("/")
+                    # 子模块的分支只认它自己声明的；父仓库的 ref 在子模块里
+                    # 通常不存在，传过去只会 404。
+                    sub_ref = str(info.get("branch") or "")
+                    path = inner
         try:
             entries = await git_clients.fetch_tree(
-                platform, full_name, opts, ref=ref, path=path, recursive=recursive
+                platform, full_name, opts, ref=sub_ref, path=path, recursive=recursive
             )
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] get tree failed: platform={} project_id={} error={}",
+                "[monkeycode-compat] get tree failed: platform={} full_name={} project_id={} error={}",
                 platform,
+                full_name,
                 project.id,
                 exc,
             )
             return []
-        # 子模块条目（gitlink）本身不带子树：把 .gitmodules 解析出的关联项目
-        # 名/url/branch 直接挂到这些条目上返回，前端点子模块就能像普通目录一样
-        # 用条目自带的 project_id 展开它的根树，不需要再单独拉一份 submodules。
-        # 只有本层真的出现子模块才去读 .gitmodules，普通目录不额外发请求。
-        has_submodule = any(e.mode == git_clients._MODE_SUBMODULE for e in entries)
-        submodule_map = (
-            await self._resolve_submodule_map(project, ref=ref, user_id=user_id, role=role)
-            if has_submodule else {}
-        )
-        result: list[dict] = []
-        for entry in entries:
-            data = entry.to_dict()
-            sub = submodule_map.get(entry.path) if entry.mode == git_clients._MODE_SUBMODULE else None
-            if sub is not None:
-                if sub.get("project_id"):
-                    data["project_id"] = sub["project_id"]
-                if sub.get("project_name"):
-                    data["project_name"] = sub["project_name"]
-                if sub.get("url"):
-                    data["url"] = sub["url"]
-                if sub.get("branch"):
-                    data["branch"] = sub["branch"]
-            result.append(data)
-        return result
+        # 子模块内部的条目 path 是相对子模块仓库的，补回子模块前缀，前端拿到的
+        # 就是一棵连续的树（同一套 path 语义，点下一层还能再传回来）。
+        if sub_prefix:
+            result: list[dict] = []
+            for entry in entries:
+                data = entry.to_dict()
+                inner_path = str(data.get("path") or "").strip("/")
+                data["path"] = f"{sub_prefix}/{inner_path}" if inner_path else sub_prefix
+                result.append(data)
+            return result
+        return [e.to_dict() for e in entries]
 
     async def get_blob(
         self,

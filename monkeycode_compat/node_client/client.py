@@ -286,6 +286,67 @@ class NodeClient:
             },
         )
 
+    async def ios_discover(self, node_id: str) -> dict[str, Any]:
+        """Request an ios_host to enumerate its attached iOS devices."""
+        return await self._rpc("IosDiscover", {"nodeId": node_id})
+
+    async def ios_claim_device(
+        self, node_id: str, udid: str, device_label: str, pairing_code: str
+    ) -> dict[str, Any]:
+        """Claim an iOS device using a one-time pairing code."""
+        return await self._rpc(
+            "IosClaimDevice",
+            {
+                "nodeId": node_id,
+                "udid": udid,
+                "deviceLabel": device_label,
+                "pairingCode": pairing_code,
+            },
+        )
+
+    async def ios_release_device(
+        self, node_id: str, device_id: str, udid: str, *, delete_credential: bool = False
+    ) -> dict[str, Any]:
+        """Release a claimed iOS device and optionally delete its credential."""
+        return await self._rpc(
+            "IosReleaseDevice",
+            {
+                "nodeId": node_id,
+                "deviceId": device_id,
+                "udid": udid,
+                "deleteCredential": delete_credential,
+            },
+        )
+
+    async def ios_configure_device(
+        self,
+        node_id: str,
+        device_id: str,
+        udid: str,
+        config_revision: int,
+        *,
+        transport: str = "",
+        wda_bundle_id: str = "",
+        xctest_config_name: str = "",
+    ) -> dict[str, Any]:
+        """Push WDA/transport configuration to a claimed iOS device."""
+        return await self._rpc(
+            "IosConfigureDevice",
+            {
+                "nodeId": node_id,
+                "deviceId": device_id,
+                "udid": udid,
+                "configRevision": config_revision,
+                "transport": transport,
+                "wdaBundleId": wda_bundle_id,
+                "xctestConfigName": xctest_config_name,
+            },
+        )
+
+    async def get_ios_devices(self, node_id: str) -> dict[str, Any]:
+        """Retrieve the cached device inventory for one ios_host node."""
+        return await self._rpc("GetIosDevices", {"nodeId": node_id})
+
     async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
 

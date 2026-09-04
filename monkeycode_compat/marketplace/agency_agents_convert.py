@@ -386,6 +386,59 @@ def write_outputs(out_dir: Path, manifest_by_id: dict[str, dict]) -> dict[str, P
     return {"package": package_path, "manifests_dir": manifests_dir}
 
 
+def _manifest_to_leaderboard_item(manifest: dict, source_name: str) -> dict:
+    """prompts manifest → 候选池条目（marketplace_leaderboard_items）。
+
+    统一源模型：每个配置一个 source，全部落候选池表走同一条草稿→发布流水线。
+    字段映射：board 固定 prompts（形态榜）；division/label → categories；repo_full_name
+    取 manifest id 去掉 publisher 前缀的路径段（UNIQUE(source, board, repo_full_name)
+    的一部分，保证逐条唯一）；正文进 install_spec.prompt.content。
+    """
+    publisher = "agency-agents-zh" if source_name == "agency-agents-zh" else "agency-agents"
+    prefix = publisher + "."
+    item_id = str(manifest.get("id") or "")
+    rel = item_id[len(prefix):] if item_id.startswith(prefix) else item_id
+    repo_full_name = rel.replace(".", "/") or item_id
+    resource = manifest.get("resource") or {}
+    return {
+        "source": source_name,
+        "board": "prompts",
+        "repo_full_name": repo_full_name,
+        "repo_url": str(manifest.get("source_url") or ""),
+        "description": str(manifest.get("summary") or ""),
+        "stars": 0,
+        "forks": 0,
+        "language": "",
+        "topics": list(manifest.get("tags") or []),
+        "upstream_category": str(manifest.get("category") or ""),
+        "use_cases": [],
+        "name": str(manifest.get("name") or ""),
+        "display_name": str(manifest.get("display_name") or manifest.get("name") or ""),
+        "publisher": publisher,
+        "version": str(manifest.get("version") or "1.0.0"),
+        "categories": [str(manifest.get("category") or "")],
+        "tags": list(manifest.get("tags") or []),
+        "target_module": "prompt",
+        "target_modules": ["prompt"],
+        "install_spec": {
+            "prompt": {
+                "content": str(resource.get("content") or ""),
+                "providers": list(resource.get("providers") or DEFAULT_PROVIDERS),
+            },
+        },
+        "external_data": {
+            "source": source_name,
+            "board": "prompts",
+            "repo_full_name": repo_full_name,
+            "repo_url": str(manifest.get("source_url") or ""),
+            "description": str(manifest.get("summary") or ""),
+            "raw": manifest,
+        },
+        "installable": True,
+        "labels": [],
+    }
+
+
 async def sync_agency_agents(
     *, ref: str = DEFAULT_REF, flush: bool = False, dry_run: bool = False,
     repo: str = SOURCE_REPO,
@@ -413,20 +466,30 @@ async def sync_agency_agents(
                       "detail": f"dry-run：转换 {report['converted']} 条（未落库）"}
             result_store.update({"ran_at": started, "ok": not report["failed"], "detail": result["detail"]})
             return result
-        # 直连导入链路（merge 逐条 upsert，digest 相同的重跑不产生变更）。
-        from .routes import import_data
+        # 落库：统一进候选池表（marketplace_leaderboard_items），source 标本源——
+        # 与 Agent-Leaderboard 同一条流水线（草稿→核对→发布），来源筛选即 source 列。
+        # ON CONFLICT 只刷 external_data，重同步不冲掉管理员改过的资源字段。
+        import marketplace_leaderboard_store as lb_store
 
-        import_result = await import_data(build_import_package(manifest_by_id))
+        source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
+        written = 0
+        import_failed: list[dict] = []
+        for item_id, manifest in manifest_by_id.items():
+            try:
+                await lb_store.upsert_item(_manifest_to_leaderboard_item(manifest, source_name))
+                written += 1
+            except Exception as exc:  # noqa: BLE001 — 单条失败不影响其余
+                import_failed.append({"id": item_id, "errors": [str(exc)[:200]]})
         result = {
             **report,
             "ref": ref,
             "dry_run": False,
             "ran_at": started,
-            "written": import_result.get("count", 0),
-            "import_failed": import_result.get("failed", []),
+            "written": written,
+            "import_failed": import_failed,
             "detail": (
-                f"同步 {report['converted']} 条，导入 {import_result.get('count', 0)} 条"
-                + (f"；{len(import_result.get('failed', []))} 条导入失败" if import_result.get("failed") else "")
+                f"同步 {report['converted']} 条，入库 {written} 条"
+                + (f"；{len(import_failed)} 条失败" if import_failed else "")
             ),
         }
         result_store.update({"ran_at": started, "ok": not report["failed"], "detail": result["detail"]})

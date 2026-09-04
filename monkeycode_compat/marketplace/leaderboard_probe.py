@@ -362,14 +362,52 @@ def normalize_skill_install_spec(spec: dict | None) -> dict:
     return {**spec, "skill": canonical}
 
 
+def derive_target_modules_from_probe(probe: dict) -> list[str]:
+    """从探针证据推导分类（安装形态）。PURE。
+
+    - .mcp.json / mcp.json / README npx|uvx 提示 → mcp
+    - .claude-plugin/marketplace.json → plugin
+    - SKILL.md / .cursor rules / AGENTS.md / .cursorrules → skill
+    - package.json bin / pyproject [project.scripts] → mcp（npx/uvx 派生，较弱但合理）
+
+    与 classify()（board+category 关键词）互补：classify 是同步时零网络先验，探针是
+    网络后验（能看到真实文件树）。手动添加的草稿 classify("manual") 常推不出分类，
+    全靠这里回填；同步条目则用它补 classify 漏掉的形态。
+    """
+    files = probe.get("files") if isinstance(probe.get("files"), dict) else {}
+    tree_paths = [str(p).lower() for p in (probe.get("tree_paths") or [])]
+    modules: list[str] = []
+
+    def _add(module: str) -> None:
+        if module not in modules:
+            modules.append(module)
+
+    if isinstance(files.get(".mcp.json"), dict) or isinstance(files.get("mcp.json"), dict):
+        _add("mcp")
+    if isinstance(files.get(".claude-plugin/marketplace.json"), dict):
+        _add("plugin")
+    if any(p.endswith("skill.md") or p.endswith("agents.md") or p.endswith(".cursorrules")
+           or (".cursor/rules/" in p and p.endswith(".mdc")) for p in tree_paths):
+        _add("skill")
+    hints = probe.get("hints") if isinstance(probe.get("hints"), dict) else {}
+    if hints.get("npx") or hints.get("uvx"):
+        _add("mcp")
+    # package.json bin / pyproject scripts 也是 mcp 启动证据（npx/uvx）
+    pkg = files.get("package.json")
+    if isinstance(pkg, dict) and pkg.get("bin"):
+        _add("mcp")
+    return modules
+
+
 async def attach_probe(item: dict) -> dict:
     """对榜单 item 跑探针：结果落 ``external_data.probe``，派生 spec 合并进 item。
 
     合并口径（**只填能填的键**）：install_spec 按 evidence 键合并（prompt 等已有
     键保留；skill/plugin 仅在 item 尚无该键时填——新条目首次入池即带全量，已入池
     行资源字段冻结、重派生走「同步」按钮）；launch_spec 仅在现值无有效 kind（空或
-    none）时填，不覆盖 agent/人工结果。失败容错：探针异常 → probe={"error":...}，
-    已有 spec 一律不动。返回原 item。
+    none）时填，不覆盖 agent/人工结果。**分类（target_modules）也回填**：探针发现的
+    形态（skill/mcp/plugin）并入现有分类，解决了手动添加草稿 classify 推不出、分类
+    为空的问题。失败容错：探针异常 → probe={"error":...}，已有 spec 一律不动。返回原 item。
     """
     external = item.get("external_data") if isinstance(item.get("external_data"), dict) else {}
     full_name = str(external.get("repo_full_name") or item.get("repo_full_name") or "").strip().strip("/")
@@ -402,4 +440,12 @@ async def attach_probe(item: dict) -> dict:
     if derived["launch_spec"] and str(current.get("kind") or "").strip() in ("", "none"):
         item["launch_spec"] = derived["launch_spec"]
         probe["launch_source"] = derived["launch_source"]
+
+    # 分类回填：探针发现的形态并入（保序去重）；有则置 installable。
+    probe_modules = derive_target_modules_from_probe(probe)
+    if probe_modules:
+        merged_modules = list(dict.fromkeys([m for m in modules if m] + probe_modules))
+        item["target_modules"] = merged_modules
+        item["target_module"] = merged_modules[0]
+        item["installable"] = True
     return item

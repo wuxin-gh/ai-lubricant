@@ -152,48 +152,88 @@ async def ensure_binary(kind: str, config: dict | None = None) -> Path:
 
     target = cache_dir() / binary_name(kind)
     if target.exists() and os.access(target, os.X_OK):
+        logger.debug("[tunnel] {} binary already cached: {}", kind, target)
         return target
 
     on_path = shutil.which(kind)
     if on_path:
+        logger.debug("[tunnel] {} binary found on PATH: {}", kind, on_path)
         return Path(on_path)
 
     url, archive, member = resolve_source(kind, config)
     expected_sha = str((config or {}).get("binary_sha256") or "").strip().lower()
     target.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("[tunnel] fetching {} for the main service: {}", kind, url)
+
+    # Resolve proxy from environment (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY).
+    proxy_url = _resolve_proxy_from_env(url)
+    if proxy_url:
+        logger.info("[tunnel] fetching {} for main service via proxy: {}", kind, url)
+    else:
+        logger.info("[tunnel] fetching {} for main service (direct): {}", kind, url)
 
     # Download + unpack in a temp dir, then atomically move into place so a
     # crashed download never leaves a half-written binary in the cache.
-    with tempfile.TemporaryDirectory(prefix="mc-tunnel-") as tmp:
-        tmp_dir = Path(tmp)
-        asset = tmp_dir / "asset"
-        await _download(url, asset)
-        if expected_sha:
-            actual = await asyncio.to_thread(_sha256, asset)
-            if actual != expected_sha:
-                raise BinaryError(
-                    f"{kind} checksum mismatch: {actual} != {expected_sha}"
-                )
-        extracted = await asyncio.to_thread(
-            _unpack, asset, tmp_dir, archive, member, kind
-        )
-        _make_executable(extracted)
-        # os.replace is atomic within a filesystem; the temp dir may be on a
-        # different one, so copy then replace.
-        staged = target.with_name(target.name + ".partial")
-        await asyncio.to_thread(shutil.copy2, extracted, staged)
-        _make_executable(staged)
-        os.replace(staged, target)
+    import time
+    start_time = time.time()
+    try:
+        with tempfile.TemporaryDirectory(prefix="mc-tunnel-") as tmp:
+            tmp_dir = Path(tmp)
+            asset = tmp_dir / "asset"
+            await _download(url, asset, proxy_url)
+            elapsed = time.time() - start_time
+            size_mb = asset.stat().st_size / (1024 * 1024)
+            logger.info("[tunnel] {} download complete: {:.2f} MB in {:.1f}s", kind, size_mb, elapsed)
+            if expected_sha:
+                logger.debug("[tunnel] verifying {} checksum", kind)
+                actual = await asyncio.to_thread(_sha256, asset)
+                if actual != expected_sha:
+                    raise BinaryError(
+                        f"{kind} checksum mismatch: {actual} != {expected_sha}"
+                    )
+                logger.debug("[tunnel] {} checksum verified", kind)
+            extracted = await asyncio.to_thread(
+                _unpack, asset, tmp_dir, archive, member, kind
+            )
+            _make_executable(extracted)
+            # os.replace is atomic within a filesystem; the temp dir may be on a
+            # different one, so copy then replace.
+            staged = target.with_name(target.name + ".partial")
+            await asyncio.to_thread(shutil.copy2, extracted, staged)
+            _make_executable(staged)
+            os.replace(staged, target)
+        logger.info("[tunnel] {} binary ready: {}", kind, target)
+    except Exception as exc:
+        elapsed = time.time() - start_time
+        logger.error("[tunnel] {} download failed after {:.1f}s: {}", kind, elapsed, exc)
+        raise
 
     return target
 
 
-async def _download(url: str, dest: Path) -> None:
+def _resolve_proxy_from_env(url: str) -> str | None:
+    """Resolve proxy URL from environment variables for the given URL.
+
+    Checks HTTPS_PROXY for https:// URLs, HTTP_PROXY for http://, and ALL_PROXY
+    as a fallback. Returns None if no proxy is configured.
+    """
+    url_lower = url.lower()
+    is_https = url_lower.startswith("https://")
+
+    # Check scheme-specific proxy first, then ALL_PROXY fallback.
+    proxy_var = "HTTPS_PROXY" if is_https else "HTTP_PROXY"
+    proxy_url = os.environ.get(proxy_var, "").strip()
+    if not proxy_url:
+        proxy_url = os.environ.get("ALL_PROXY", "").strip()
+
+    return proxy_url if proxy_url else None
+
+
+async def _download(url: str, dest: Path, proxy: str | None = None) -> None:
+    """Download ``url`` to ``dest``, optionally via ``proxy``."""
     timeout = aiohttp.ClientTimeout(total=_DOWNLOAD_TIMEOUT)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as response:
+            async with session.get(url, proxy=proxy) as response:
                 if response.status >= 400:
                     raise BinaryError(f"download {url} returned HTTP {response.status}")
                 with dest.open("wb") as handle:

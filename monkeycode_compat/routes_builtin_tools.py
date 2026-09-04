@@ -265,6 +265,130 @@ async def create_device_pairing_resource(body: MintPairingCodeReq, user: User = 
     return {"code": code, "ttl": ttl}
 
 
+# ── iOS device management (role ios_host) ───────────────────────────────────────
+@router.get("/resources/ios-hosts")
+async def list_ios_hosts(user: User = Depends(get_current_user)) -> dict:
+    """List available iOS host nodes the user can access."""
+    from .nodes_service import list_my_nodes
+
+    all_nodes = await list_my_nodes(user.id)
+    hosts = [n for n in all_nodes if n.get("role") == "ios_host"]
+    return {"ios_hosts": hosts}
+
+
+@router.get("/resources/ios-hosts/{node_id}/devices")
+async def list_ios_devices(node_id: str, user: User = Depends(get_current_user)) -> dict:
+    """Retrieve the cached device inventory for one ios_host node."""
+    from .nodes_service import user_can_use_node
+    from .node_client import get_node_client
+
+    if not await user_can_use_node(user.id, node_id):
+        raise HTTPException(status_code=403, detail="您无权访问此节点")
+
+    client = get_node_client()
+    try:
+        return await client.get_ios_devices(node_id)
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail=exc.message) from exc
+        if exc.code == "permission_denied":
+            raise HTTPException(status_code=403, detail=exc.message) from exc
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
+
+@router.post("/resources/ios-claims")
+async def claim_ios_device(
+    body: dict,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Claim an iOS device: mint a pairing code, dispatch claim frame, wait for ack."""
+    from .nodes_service import user_can_use_node
+    from .node_client import get_node_client
+    import mcp_builtin.device_control.store as dc_store
+    from server import builtin_tool_store
+
+    node_id = (body.get("node_id") or "").strip()
+    udid = (body.get("udid") or "").strip()
+    label = (body.get("label") or "").strip()
+    if not node_id or not udid:
+        raise HTTPException(status_code=400, detail="node_id and udid are required")
+
+    if not await user_can_use_node(user.id, node_id):
+        raise HTTPException(status_code=403, detail="您无权访问此节点")
+
+    # Conflict check: is this UDID already claimed by anyone?
+    existing = await builtin_tool_store.list_builtin_tool_resources(
+        owner_user_id=None, resource_type="device", limit=1000
+    )
+    for res in existing:
+        info = (res.get("data") or {}).get("device_info") or {}
+        ios_info = (res.get("data") or {}).get("ios") or {}
+        if ios_info.get("udid") == udid:
+            raise HTTPException(status_code=409, detail=f"UDID {udid} 已被认领")
+
+    # Mint a one-time pairing code
+    try:
+        code, ttl = await dc_store.mint_pairing_code_for_owner(str(user.id), label)
+    except dc_store.RedisUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # Dispatch the claim frame
+    client = get_node_client()
+    try:
+        result = await client.ios_claim_device(node_id, udid, label, code)
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail=exc.message) from exc
+        if exc.code == "permission_denied":
+            raise HTTPException(status_code=403, detail=exc.message) from exc
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        if exc.code == "deadline_exceeded":
+            raise HTTPException(status_code=504, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
+    return result
+
+
+@router.post("/resources/{resource_id}/release-device")
+async def release_ios_device(resource_id: int, user: User = Depends(get_current_user)) -> dict:
+    """Release a claimed iOS device: dispatch release frame, stop the node-side goroutine."""
+    from .node_client import get_node_client
+
+    resource = await _owned_resource(resource_id, user, resource_type="device")
+    data = resource.get("data") or {}
+    ios_info = data.get("ios") or {}
+    device_id = data.get("device_id") or ""
+    udid = ios_info.get("udid") or ""
+    node_id = ios_info.get("node_id") or ""
+
+    if not node_id or not udid:
+        raise HTTPException(
+            status_code=400, detail="此设备不是 iOS 设备或缺少节点绑定信息"
+        )
+
+    client = get_node_client()
+    try:
+        await client.ios_release_device(node_id, device_id, udid, delete_credential=True)
+    except client.NodeServerUnavailable:
+        pass  # node offline: the device is already disconnected
+    except client.RPCError:
+        pass  # node-side failure: still revoke the resource
+
+    # Revoke the device resource (same as the existing Android path)
+    from server import builtin_tool_store
+
+    await builtin_tool_store.revoke_device(resource_id)
+    await _resync_builtin("device-control")
+    return {"resource_id": resource_id, "device_id": device_id}
+
+
 @router.post("/resources/{resource_id}/revoke-device")
 async def revoke_device_resource(resource_id: int, user: User = Depends(get_current_user)) -> dict:
     """解除设备资源配对：清 token 并让在线连接收到 close 4003。"""

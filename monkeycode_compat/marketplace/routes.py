@@ -1649,6 +1649,7 @@ async def consumer_leaderboard(
 async def list_leaderboard_items(
     board: str | None = None,
     status: str | None = None,
+    source: str | None = None,
     target_module: str | None = None,
     installable: bool | None = None,
     launch_status: str | None = None,
@@ -1660,7 +1661,7 @@ async def list_leaderboard_items(
     import marketplace_leaderboard_store as store
 
     items = await store.list_items(
-        board=board, status=status, target_module=target_module,
+        board=board, status=status, source=source, target_module=target_module,
         installable=installable, launch_status=launch_status,
         query=q, limit=limit, offset=offset,
     )

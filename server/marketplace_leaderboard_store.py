@@ -219,6 +219,7 @@ async def list_items(
     *,
     board: str | None = None,
     status: str | None = None,
+    source: str | None = None,
     target_module: str | None = None,
     installable: bool | None = None,
     launch_status: str | None = None,
@@ -238,6 +239,10 @@ async def list_items(
     if status:
         args.append(status)
         where.append(f"status = ${len(args)}")
+    if source:
+        # 来源筛选：agent-leaderboard（榜单同步）vs manual（手动添加）
+        args.append(source)
+        where.append(f"source = ${len(args)}")
     if target_module:
         # 分类是多选数组：命中即算（一条既是 mcp 又是 skill 的项在两个模块 tab 都该出现）
         args.append(json.dumps([str(target_module)]))

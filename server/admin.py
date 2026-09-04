@@ -4071,6 +4071,23 @@ def _provider_account_schema(name: str, cfg: dict) -> dict:
     return _normalize_account_schema(name, cfg, schema)
 
 
+def _provider_display_name(provider_class, fallback: str) -> str:
+    """渠道的中文展示名：spec 的 ``account_schema()["display_name"]``，取不到回落渠道 id。
+
+    回调落地页给用户看，显示「华为云 CodeArts Agent」比内部 id ``codearts-agent`` 可读。
+    schema 求值可能抛（作者写挂了），失败不能影响回调结果渲染。
+    """
+    try:
+        schema_fn = getattr(provider_class, "account_schema", None)
+        if schema_fn:
+            display = (schema_fn() or {}).get("display_name")
+            if isinstance(display, str) and display.strip():
+                return display.strip()
+    except Exception as e:  # noqa: BLE001 - 展示名取不到不算错，回落 id
+        logger.debug(f"[admin] display_name 取用失败 provider={fallback}: {e}")
+    return fallback
+
+
 _AUTH_CALLBACK_AUTO_CLOSE_SECONDS = 60
 
 
@@ -4759,18 +4776,19 @@ async def _process_loopback_params(params: dict, only_provider: str | None = Non
             record["status"] = "authorized"
             record["account_data"] = outcome.get("account_data") or {}
             await _set_account_auth_state(state, record)
+            display = _provider_display_name(provider_class, provider_name)
             try:
                 account = await _finalize_authorized_auth(provider_name, state, record)
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[admin] loopback finalize failed provider={provider_name} state={state}: {e}")
-                return {"kind": "error", "provider": provider_name,
+                return {"kind": "error", "provider": display,
                         "message": f"授权完成但写账号失败：{e}", "status_code": 500}
-            return {"kind": "authorized", "provider": provider_name,
+            return {"kind": "authorized", "provider": display,
                     "message": "账号授权成功，已写入账号列表",
                     "username": account.get("username") or ""}
 
         if status == "error":
-            return {"kind": "error", "provider": provider_name,
+            return {"kind": "error", "provider": _provider_display_name(provider_class, provider_name),
                     "message": str(outcome.get("error") or "授权失败"), "status_code": 400}
 
         logger.warning(f"[admin] loopback callback unknown outcome provider={provider_name} state={state}: {outcome!r}")

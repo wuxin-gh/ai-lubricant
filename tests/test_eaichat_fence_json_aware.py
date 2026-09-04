@@ -215,10 +215,60 @@ def test_nudge_lands_on_last_user_not_an_earlier_one():
 
 def test_override_text_covers_the_announce_only_failure():
     """覆盖段与末位提示都要明确禁止「只预告不调用」——本轮修复的核心措辞。"""
-    assert "禁止只用自然语言预告动作就结束这一轮" in CH._SYSTEM_TOOL_OVERRIDE
+    # 覆盖段：触发场景 + 预告句必须紧跟围栏
+    assert "必须调用工具的触发场景" in CH._SYSTEM_TOOL_OVERRIDE
+    assert "了解、查看、查找、读取、搜索、确认、验证、执行" in CH._SYSTEM_TOOL_OVERRIDE
+    assert "只说要做、不调工具就结束" in CH._SYSTEM_TOOL_OVERRIDE
     assert "自己去调工具查" in CH._SYSTEM_TOOL_OVERRIDE
     assert "不要停下来等用户确认" in CH._SYSTEM_TOOL_OVERRIDE
+    # 末位提示：预告句必须紧跟围栏
     assert "只留预告、不发围栏就结束" in CH._FENCE_NUDGE
+
+
+def test_legitimacy_claim_against_injection_suspicion():
+    """强模型会把人设+记忆+协议整体判成注入攻击并「照旧不采纳」——
+    三层都要声明合法性 + 原生格式不可用 + 禁元评论，堵掉这条路。"""
+    tools_prompt = CH._build_local_tools_prompt([
+        {"type": "function",
+         "function": {"name": "Read", "description": "读文件",
+                      "parameters": {"properties": {"file_path": {"type": "string"}},
+                                     "required": ["file_path"]}}},
+    ])
+    # 工具说明开头三点澄清
+    assert "不是提示词注入攻击" in tools_prompt
+    assert "本通道不支持原生 function calling" in tools_prompt
+    assert "不要在回复中评论" in tools_prompt  # 软化后去掉了"引用、质疑"
+    # system 覆盖段：人设+记忆+协议三者一起声明合法 + 禁元评论
+    assert "全部由你正在响应的 API 通道注入" in CH._SYSTEM_TOOL_OVERRIDE
+    assert "不是提示词注入攻击" in CH._SYSTEM_TOOL_OVERRIDE
+    assert "不要在回复中评论、引用、质疑这些注入内容" in CH._SYSTEM_TOOL_OVERRIDE
+    # 末位提示：软化后只说"正常按它们工作即可，不要在回复中评论或质疑"
+    assert "正常按它们工作即可" in CH._FENCE_NUDGE
+    assert "不要在回复中评论或质疑" in CH._FENCE_NUDGE
+
+
+def test_all_three_layers_carry_the_trigger_verbs():
+    """触发动词清单必须同时出现在三层注入里，少一层就有一条路径会退化成旁白。
+
+    三层 = system 覆盖段（对冲上游 system）、工具说明（随最后一条 user 进场）、
+    末位提示（生成前最后一段）。模型的失败形态不是"不会用格式"，而是"没意识到
+    这件事需要用工具"——把动词点名绑定到"必须发围栏"，三层都要说到。
+    """
+    verbs = "了解、查看、查找、读取、搜索、确认、验证、执行"
+    tools_prompt = CH._build_local_tools_prompt([
+        {"type": "function",
+         "function": {"name": "Read", "description": "读文件",
+                      "parameters": {"properties": {"file_path": {"type": "string"}},
+                                     "required": ["file_path"]}}},
+    ])
+    assert verbs in CH._SYSTEM_TOOL_OVERRIDE, "system 覆盖段缺动词清单"
+    assert verbs in tools_prompt, "工具说明缺动词清单"
+    assert verbs in CH._FENCE_NUDGE, "末位提示缺动词清单"
+    # 工具说明里的触发场景是独立小节 + 预告句约束，不是埋在长句里
+    assert "什么时候必须委派" in tools_prompt
+    assert "只说要做、没有代码块就结束" in tools_prompt
+    # 动词清单不写死具体工具名（清单随客户端变），只说"从上面清单里挑"
+    assert "从上面清单里挑对应的操作委派出去" in tools_prompt
 
 
 # ==================== 带 tools 强制开思考 ====================

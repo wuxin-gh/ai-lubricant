@@ -121,9 +121,11 @@ def _parse_skill_zip(data: bytes) -> tuple[str, str, str]:
 
 
 async def sync_agentscope() -> dict:
-    """同步 agentscope 技能源：分页拉列表 → 逐个下载 zip → 转 manifest → 落库。
+    """同步 agentscope 技能源：分页拉列表 → 逐个下载 zip → 转候选池条目 → 落库。
 
-    落库走 marketplace_store.upsert_item（merge 模式，已存在的 revision+1）。
+    统一源模型：落 ``marketplace_leaderboard_items``，source='agentscope'，与
+    Agent-Leaderboard / agency-agents 同一条草稿→发布流水线，来源筛选即 source 列。
+    ON CONFLICT 只刷 external_data，重同步不冲掉管理员改过的资源字段。
     """
     global _last_result
     ran_at = _now_iso()
@@ -131,38 +133,55 @@ async def sync_agentscope() -> dict:
         items = await _fetch_all_skills()
         converted = 0
         failed: list[dict] = []
+        import marketplace_leaderboard_store as lb_store
+
         for it in items:
             skill_id = str(it.get("id") or "")
             code = str(it.get("skill_code") or skill_id)
             try:
                 zip_data = await _gh_get_bytes(f"{BASE}/api/v1/skills/{skill_id}/download")
                 name, description, content = _parse_skill_zip(zip_data)
-                manifest = {
-                    "id": f"agentscope.{code}",
-                    "kind": "skill",
+                category = str(it.get("category_label") or "")
+                tags = [str(t) for t in (it.get("tags") or []) if str(t).strip()]
+                summary = description or str(it.get("description") or "")
+                await lb_store.upsert_item({
+                    "source": "agentscope",
+                    "board": "skills",
+                    "repo_full_name": f"agentscope/{code}",
+                    "repo_url": f"{BASE}/skills/{skill_id}",
+                    "description": summary,
+                    "stars": 0,
+                    "forks": 0,
+                    "language": "",
+                    "topics": tags,
+                    "upstream_category": category,
+                    "use_cases": [],
                     "name": name or code,
                     "display_name": name or code,
-                    "summary": description or str(it.get("description") or ""),
                     "publisher": "agentscope",
-                    "category": str(it.get("category_label") or "未分类"),
-                    "tags": list(it.get("tags") or []),
                     "version": DEFAULT_VERSION,
-                    "status": "published",
-                    "source_url": f"{BASE}/skills/{skill_id}",
-                    "resource": {
-                        "type": "skill_package",
-                        "source": "agentscope",
-                        "url": f"{BASE}/api/v1/skills/{skill_id}/download",
-                        "entry": "SKILL.md",
+                    "categories": [category] if category else [],
+                    "tags": tags,
+                    "target_module": "skill",
+                    "target_modules": ["skill"],
+                    "install_spec": {
+                        "skill": {
+                            "install_method": "github_clone",
+                            "ref": "main",
+                            "entries": [{"name": name or code, "path": "", "entry": "SKILL.md", "editors": ["claude"]}],
+                        },
                     },
-                }
-                errors = validate_manifest(MODULE, manifest)
-                if errors:
-                    failed.append({"id": skill_id, "code": code, "errors": errors})
-                    continue
-                # 落库：走 marketplace_store.upsert_item
-                import marketplace_store as store
-                await store.upsert_item(MODULE, manifest)
+                    "external_data": {
+                        "source": "agentscope",
+                        "board": "skills",
+                        "repo_full_name": f"agentscope/{code}",
+                        "repo_url": f"{BASE}/skills/{skill_id}",
+                        "description": summary,
+                        "raw": it,
+                    },
+                    "installable": True,
+                    "labels": [],
+                })
                 converted += 1
             except Exception as exc:  # noqa: BLE001
                 failed.append({"id": skill_id, "code": code, "errors": [str(exc)[:200]]})
