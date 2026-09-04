@@ -2244,6 +2244,7 @@ async def consumer_leaderboard(
     target_module: str | None = None,
     board: str | None = None,
     installable: bool | None = None,
+    stack_tag: str | None = None,
     q: str = "",
     limit: int = 100,
     offset: int = 0,
@@ -2253,12 +2254,14 @@ async def consumer_leaderboard(
     不鉴权——榜单是公开发现物。``installable=false`` 的条目（开发框架、研究程序、
     awesome 目录）也会出现,但前端只渲染成「仅浏览」卡片(跳 GitHub,无安装入口)。
     未配同步或没有已发布条目时返回空列表,不报错。
+    ``stack_tag`` 按技术栈 tag 过滤（python/typescript/web_frontend…）。
     """
     import marketplace_leaderboard_store as store
 
     items = await store.list_published_for_consumer(
         target_module=target_module, board=board,
-        installable=installable, query=q, limit=limit, offset=offset,
+        installable=installable, stack_tag=stack_tag,
+        query=q, limit=limit, offset=offset,
     )
     return {"items": items, "count": len(items)}
 
@@ -2277,6 +2280,7 @@ async def list_leaderboard_items(
     target_module: str | None = None,
     installable: bool | None = None,
     launch_status: str | None = None,
+    stack_tag: str | None = None,
     q: str = "",
     limit: int = 200,
     offset: int = 0,
@@ -2286,7 +2290,7 @@ async def list_leaderboard_items(
 
     items = await store.list_items(
         board=board, status=status, source=source, target_module=target_module,
-        installable=installable, launch_status=launch_status,
+        installable=installable, launch_status=launch_status, stack_tag=stack_tag,
         query=q, limit=limit, offset=offset,
     )
     return {

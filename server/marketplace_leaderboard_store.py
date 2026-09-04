@@ -22,7 +22,8 @@ from typing import Any
 
 _TIME_KEYS = ("first_synced_at", "last_synced_at", "published_at", "upstream_updated_at")
 _JSON_KEYS = ("topics", "use_cases", "labels", "launch_spec", "admin_overrides",
-              "target_modules", "install_spec", "external_data", "categories", "tags")
+              "target_modules", "install_spec", "external_data", "categories", "tags",
+              "stack", "stack_tags")
 
 # 我们市场只有这四种安装形态。外部榜单的 board 是「主题」，与之不等价：
 # 一个 skills 榜的仓库可能是插件包，一个 mcp 榜的仓库可能只是 awesome 目录。
@@ -167,16 +168,19 @@ async def upsert_item(item: dict) -> dict | None:
                 language, topics, upstream_category, use_cases,
                 name, display_name, publisher, version, categories, tags,
                 target_module, target_modules, install_spec, external_data,
+                stack, stack_tags,
                 installable, labels, upstream_rank, display_rank, sort_order,
                 upstream_updated_at
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,
                 $12,$13,$14,$15,$16::jsonb,$17::jsonb,
-                $18,$19::jsonb,$20::jsonb,$21::jsonb,
-                $22,$23::jsonb,$24,$25,$26,$27
+                $18,$19::jsonb,$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,
+                $24,$25::jsonb,$26,$27,$28,$29
             )
             ON CONFLICT (source, board, repo_full_name) DO UPDATE SET
                 external_data = EXCLUDED.external_data,
+                stack = EXCLUDED.stack,
+                stack_tags = EXCLUDED.stack_tags,
                 repo_url = EXCLUDED.repo_url,
                 stars = EXCLUDED.stars,
                 forks = EXCLUDED.forks,
@@ -205,6 +209,8 @@ async def upsert_item(item: dict) -> dict | None:
             json.dumps(modules),
             json.dumps(item.get("install_spec") or {}),
             json.dumps(item.get("external_data") or {}),
+            json.dumps(item.get("stack") or {}),
+            json.dumps(item.get("stack_tags") or []),
             bool(item.get("installable", True)),
             json.dumps(item.get("labels") or []),
             rank,
@@ -223,6 +229,7 @@ async def list_items(
     target_module: str | None = None,
     installable: bool | None = None,
     launch_status: str | None = None,
+    stack_tag: str | None = None,
     query: str = "",
     limit: int = 200,
     offset: int = 0,
@@ -247,6 +254,10 @@ async def list_items(
         # 分类是多选数组：命中即算（一条既是 mcp 又是 skill 的项在两个模块 tab 都该出现）
         args.append(json.dumps([str(target_module)]))
         where.append(f"target_modules @> ${len(args)}::jsonb")
+    if stack_tag:
+        # 技术栈 tag 命中即算（stack_tags 是扁平小写数组，GIN 索引支撑）。
+        args.append(json.dumps([str(stack_tag)]))
+        where.append(f"stack_tags @> ${len(args)}::jsonb")
     if installable is not None:
         args.append(installable)
         where.append(f"installable = ${len(args)}")
@@ -301,6 +312,7 @@ _CONSUMER_FIELDS = (
     "name, display_name, publisher, version, categories, tags, "
     "target_module, target_modules, installable, "
     "launch_spec, install_spec, "
+    "stack, stack_tags, "
     "sort_order, upstream_updated_at, published_at"
 )
 
@@ -310,6 +322,7 @@ async def list_published_for_consumer(
     target_module: str | None = None,
     board: str | None = None,
     installable: bool | None = None,
+    stack_tag: str | None = None,
     query: str = "",
     limit: int = 100,
     offset: int = 0,
@@ -326,6 +339,10 @@ async def list_published_for_consumer(
         # 与管理端同口径：多选数组命中即算
         args.append(json.dumps([str(target_module)]))
         where.append(f"target_modules @> ${len(args)}::jsonb")
+    if stack_tag:
+        # 与管理端同口径：技术栈 tag 命中即算
+        args.append(json.dumps([str(stack_tag)]))
+        where.append(f"stack_tags @> ${len(args)}::jsonb")
     if board:
         args.append(board)
         where.append(f"board = ${len(args)}")

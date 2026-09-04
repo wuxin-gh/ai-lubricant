@@ -1372,6 +1372,19 @@ class PostgresClient:
                 "ALTER TABLE marketplace_leaderboard_items "
                 "ALTER COLUMN upstream_category TYPE VARCHAR(200)"
             )
+            # 技术栈识别（规则引擎，与 mc_projects.stack_profile 同源）：
+            # - stack 完整 profile JSONB（探针 attach_probe 写入）
+            # - stack_tags 扁平小写数组（主语言+框架+形态），专供 @> 过滤，
+            #   与完整 profile 分离避免大 JSONB 扫描。空数组 = 未扫/未识别。
+            await conn.execute(
+                "ALTER TABLE marketplace_leaderboard_items "
+                "ADD COLUMN IF NOT EXISTS stack JSONB NOT NULL DEFAULT '{}'::jsonb, "
+                "ADD COLUMN IF NOT EXISTS stack_tags JSONB NOT NULL DEFAULT '[]'::jsonb"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mlb_stack_tags "
+                "ON marketplace_leaderboard_items USING GIN (stack_tags jsonb_path_ops)"
+            )
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_mlb_sort ON marketplace_leaderboard_items(sort_order)"
             )

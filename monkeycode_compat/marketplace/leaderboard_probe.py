@@ -194,6 +194,9 @@ async def probe_repo_shape(full_name: str, ref: str = "main") -> dict:
         "fetched_at": _now_iso(),
         "tree_count": len(blob_paths),
         "truncated": truncated,
+        # 全部文件路径（封顶）：技术栈识别 detect_stack 靠扩展名分布统计语言，
+        # relevant（只含 manifest/README/skill 形态）不够用，需全量 blob 路径。
+        "blob_paths": blob_paths[:_MAX_RELEVANT_PATHS],
         "tree_paths": relevant,
         "files": files,
         "hints": hints,
@@ -254,7 +257,10 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
         elif lower_base == "agents.md":
             name = PurePosixPath(parent).name if parent else repo_short
             _ensure(parent, "AGENTS.md", name, ["codex", "opencode"])
-    if ".cursorrules" in lower:
+    # 根 .cursorrules（旧版 cursor 规则文件）→ cursor entry。按全量 blob 路径
+    # 判存在性（与 probe_repo_shape 的 lower 同源：整路径小写键）。
+    blob_paths = probe.get("blob_paths") or probe.get("tree_paths") or []
+    if ".cursorrules" in {str(p).lower() for p in blob_paths}:
         _ensure(".cursor/rules", ".cursorrules", repo_short, ["cursor"])
     return list(groups.values())
 
@@ -408,6 +414,9 @@ async def attach_probe(item: dict) -> dict:
     none）时填，不覆盖 agent/人工结果。**分类（target_modules）也回填**：探针发现的
     形态（skill/mcp/plugin）并入现有分类，解决了手动添加草稿 classify 推不出、分类
     为空的问题。失败容错：探针异常 → probe={"error":...}，已有 spec 一律不动。返回原 item。
+
+    技术栈识别（stack/stack_tags）在同一探针内顺带做——喂探针已抓的文件给共享
+    引擎，零新增网络；失败只记 probe.stack_error，不影响 spec 派生与发布。
     """
     external = item.get("external_data") if isinstance(item.get("external_data"), dict) else {}
     full_name = str(external.get("repo_full_name") or item.get("repo_full_name") or "").strip().strip("/")
@@ -419,6 +428,41 @@ async def attach_probe(item: dict) -> dict:
     item["external_data"] = external
     if probe.get("error"):
         return item
+
+    # 技术栈识别：把探针已抓的树路径与文件喂共享引擎（detect_stack 的
+    # fetch_text 只查 files 字典，零新增网络）。files 里 JSON manifest 存的是
+    # 已解析对象，喂引擎前序列化回文本；探测预算没抓到的清单引擎拿不到，
+    # 识别偏保守但不假（框架弱识别是已知限制，扩 _ROOT_MANIFESTS 即自动受益）。
+    # 放在 spec 派生之前：识别只读 probe，先算好，派生失败也不丢 stack。
+    try:
+        from ..stack_detector import detect_stack, stack_tags
+
+        probe_files = probe.get("files") if isinstance(probe.get("files"), dict) else {}
+        probe_paths = [str(p) for p in (probe.get("blob_paths") or []) if p]
+
+        async def _probe_fetch_text(path: str) -> str | None:
+            value = probe_files.get(path)
+            if isinstance(value, str):
+                return value
+            if isinstance(value, dict):
+                # too_large 标记没有可解析文本。
+                if value.get("too_large"):
+                    return None
+                try:
+                    return json.dumps(value)
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        profile = await detect_stack(
+            probe_paths,
+            _probe_fetch_text,
+            truncated_hint=bool(probe.get("truncated")),
+        )
+        item["stack"] = profile
+        item["stack_tags"] = stack_tags(profile)
+    except Exception as exc:  # noqa: BLE001 — 技术栈识别失败不影响主链路
+        probe["stack_error"] = str(exc)[:500]
 
     modules = item.get("target_modules")
     if not isinstance(modules, list):
