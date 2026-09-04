@@ -414,6 +414,8 @@ async def test_create_managed_tunnel_rolls_back_tunnel_on_dns_failure(monkeypatc
             "GET /token": "tok-abc",
             "PUT /configurations": {"config": {}},
             "POST /dns_records": cf.CloudflareError("zone not found"),
+            # dns create failure now triggers a reclaim lookup; no match found
+            "GET /dns_records": [],
             "DELETE /cfd_tunnel": {},
         },
         calls,
@@ -426,6 +428,142 @@ async def test_create_managed_tunnel_rolls_back_tunnel_on_dns_failure(monkeypatc
         )
     deletes = [c for c in calls if c["method"] == "DELETE"]
     assert len(deletes) == 1 and "tun-999" in deletes[0]["url"]
+
+
+@pytest.mark.asyncio
+async def test_create_managed_tunnel_reclaims_existing_tunnel_on_name_conflict(monkeypatch):
+    """409 "name already taken" (crashed prior run) → reclaim, don't fail.
+
+    A prior run can create the tunnel on Cloudflare but crash before recording
+    its id locally; the retry must look the tunnel up by name and reuse it.
+    """
+    calls: list = []
+    _fake_cf_requests(
+        monkeypatch,
+        {
+            "POST /cfd_tunnel": cf.CloudflareError(
+                "POST .../cfd_tunnel returned HTTP 409: code 1013, "
+                "You already have a tunnel with this name"
+            ),
+            "GET /token": "connector-token-abc",
+            "PUT /configurations": {"config": {}},
+            "POST /dns_records": {"id": "dns-456"},
+            # the list call: live namesake first, then a deleted namesake
+            "GET /cfd_tunnel": [
+                {"id": "tun-live", "name": "mc-b1", "deleted_at": None},
+                {"id": "tun-gone", "name": "mc-b1", "deleted_at": "2024-01-01"},
+            ],
+        },
+        calls,
+    )
+    out = await cf.create_managed_tunnel(
+        api_token="tok", account_id="acc", zone_id="zone",
+        tunnel_name="mc-b1", hostname="app.example.com",
+        service="http://127.0.0.1:8000",
+    )
+    assert out == {
+        "tunnel_id": "tun-live", "dns_record_id": "dns-456",
+        "token": "connector-token-abc",
+    }
+    assert any(
+        c["method"] == "GET" and "cfd_tunnel?name=mc-b1" in c["url"] for c in calls
+    )
+    # the reclaimed tunnel predates this call — nothing was deleted
+    assert not [c for c in calls if c["method"] == "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_create_managed_tunnel_name_conflict_without_live_match_reraises(monkeypatch):
+    """A 409 with no live namesake to reclaim surfaces the original error."""
+    calls: list = []
+    _fake_cf_requests(
+        monkeypatch,
+        {
+            "POST /cfd_tunnel": cf.CloudflareError("returned HTTP 409: code 1013"),
+            "GET /cfd_tunnel": [{"id": "tun-other", "name": "someone-elses"}],
+        },
+        calls,
+    )
+    with pytest.raises(cf.CloudflareError):
+        await cf.create_managed_tunnel(
+            api_token="tok", account_id="acc", zone_id="zone",
+            tunnel_name="mc-b2", hostname="app.example.com",
+            service="http://127.0.0.1:8000",
+        )
+    # nothing was created here, so there is nothing to roll back
+    assert not [c for c in calls if c["method"] == "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_create_managed_tunnel_keeps_reclaimed_tunnel_on_later_failure(monkeypatch):
+    """A later-step failure must only roll back tunnels created in this call."""
+    calls: list = []
+    _fake_cf_requests(
+        monkeypatch,
+        {
+            "POST /cfd_tunnel": cf.CloudflareError("returned HTTP 409: name taken"),
+            "GET /token": "tok-abc",
+            "PUT /configurations": {"config": {}},
+            "POST /dns_records": cf.CloudflareError("zone not found"),
+            "GET /dns_records": [],
+            "GET /cfd_tunnel": [{"id": "tun-live", "name": "mc-b3", "deleted_at": None}],
+        },
+        calls,
+    )
+    with pytest.raises(cf.CloudflareError):
+        await cf.create_managed_tunnel(
+            api_token="tok", account_id="acc", zone_id="zone",
+            tunnel_name="mc-b3", hostname="app.example.com",
+            service="http://127.0.0.1:8000",
+        )
+    # the pre-existing tunnel survived the failure
+    assert not [c for c in calls if c["method"] == "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_create_dns_record_reuses_existing_cname_for_same_tunnel(monkeypatch):
+    """DNS "already exists" from a crashed prior run → reuse our own CNAME."""
+    calls: list = []
+    _fake_cf_requests(
+        monkeypatch,
+        {
+            "POST /dns_records": cf.CloudflareError("record already exists"),
+            "GET /dns_records": [
+                {"id": "dns-1", "type": "CNAME", "name": "app.example.com",
+                 "content": "tun-9.cfargotunnel.com"},
+                {"id": "dns-2", "type": "CNAME", "name": "app.example.com",
+                 "content": "other-tun.cfargotunnel.com"},
+            ],
+        },
+        calls,
+    )
+    out = await cf.create_dns_record(
+        api_token="tok", zone_id="zone", tunnel_id="tun-9",
+        hostname="app.example.com",
+    )
+    assert out == "dns-1"
+    assert "name=app.example.com" in calls[1]["url"]
+
+
+@pytest.mark.asyncio
+async def test_create_dns_record_foreign_cname_is_not_reclaimed(monkeypatch):
+    """A CNAME pointing at someone else's tunnel must surface the original error."""
+    _fake_cf_requests(
+        monkeypatch,
+        {
+            "POST /dns_records": cf.CloudflareError("record already exists"),
+            "GET /dns_records": [
+                {"id": "dns-2", "type": "CNAME", "name": "app.example.com",
+                 "content": "someone-else.cfargotunnel.com"},
+            ],
+        },
+        [],
+    )
+    with pytest.raises(cf.CloudflareError):
+        await cf.create_dns_record(
+            api_token="tok", zone_id="zone", tunnel_id="tun-9",
+            hostname="app.example.com",
+        )
 
 
 @pytest.mark.asyncio

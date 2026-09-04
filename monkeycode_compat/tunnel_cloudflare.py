@@ -25,8 +25,10 @@ token kept out of the message.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
+from loguru import logger
 
 _API_BASE = "https://api.cloudflare.com/client/v4"
 _HTTP_TIMEOUT = 30.0
@@ -121,22 +123,73 @@ async def configure_managed_tunnel(
 async def create_dns_record(
     *, api_token: str, zone_id: str, tunnel_id: str, hostname: str
 ) -> str:
-    """Create one proxied CNAME for a binding and return its record id."""
-    dns = await _request(
-        "POST",
-        f"{_API_BASE}/zones/{zone_id}/dns_records",
-        api_token=api_token,
-        json_body={
-            "type": "CNAME",
-            "name": hostname,
-            "content": f"{tunnel_id}.{_CFARGO_SUFFIX}",
-            "proxied": True,
-        },
-    )
-    record_id = str(dns.get("id") or "")
-    if not record_id:
-        raise CloudflareError("create DNS record: response missing record id")
-    return record_id
+    """Create one proxied CNAME for a binding and return its record id.
+
+    Self-healing: a prior provisioning run may have created the record but
+    crashed before recording its id, so a retry gets an "already exists"
+    error. In that case the existing record is looked up and reused — but
+    only when it already points at ``tunnel_id``; a record aimed elsewhere
+    still surfaces the original error.
+    """
+    payload = {
+        "type": "CNAME",
+        "name": hostname,
+        "content": f"{tunnel_id}.{_CFARGO_SUFFIX}",
+        "proxied": True,
+    }
+    try:
+        dns = await _request(
+            "POST",
+            f"{_API_BASE}/zones/{zone_id}/dns_records",
+            api_token=api_token,
+            json_body=payload,
+        )
+        record_id = str(dns.get("id") or "")
+        if not record_id:
+            raise CloudflareError("create DNS record: response missing record id")
+        return record_id
+    except CloudflareError:
+        record_id = await _find_dns_record_for_tunnel(
+            api_token=api_token, zone_id=zone_id, hostname=hostname, tunnel_id=tunnel_id
+        )
+        if not record_id:
+            raise
+        logger.info(
+            "[tunnel] dns record for {} already exists, reusing {}", hostname, record_id
+        )
+        return record_id
+
+
+async def _find_dns_record_for_tunnel(
+    *, api_token: str, zone_id: str, hostname: str, tunnel_id: str
+) -> str:
+    """Return the id of the live CNAME ``hostname -> tunnel_id.cfargotunnel.com``.
+
+    Used to reclaim a record a prior run created but never recorded. Returns
+    ``""`` when no exact match exists or the lookup itself fails.
+    """
+    try:
+        records = await _request(
+            "GET",
+            f"{_API_BASE}/zones/{zone_id}/dns_records?name={quote(hostname)}",
+            api_token=api_token,
+        )
+    except CloudflareError:
+        return ""
+    wanted = f"{tunnel_id}.{_CFARGO_SUFFIX}".lower()
+    for record in records if isinstance(records, list) else []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("type") or "").upper() != "CNAME":
+            continue
+        if str(record.get("name") or "").lower() != hostname.lower():
+            continue
+        if str(record.get("content") or "").lower() != wanted:
+            continue
+        found = str(record.get("id") or "")
+        if found:
+            return found
+    return ""
 
 
 async def delete_dns_record(
@@ -173,16 +226,35 @@ async def create_managed_tunnel(
     binding's ``provider_ref`` for later teardown. On any partial failure the
     already-created tunnel is best-effort deleted before re-raising so we do not
     leak a half-provisioned tunnel.
+
+    Self-healing: if the create POST fails because a tunnel with that name
+    already exists (HTTP 409 / code 1013 — a prior run created it but crashed
+    before recording its id), the existing tunnel is looked up by name and
+    reused instead of failing. Tunnel names are unique per account, so a name
+    match is authoritative.
     """
-    result = await _request(
-        "POST",
-        f"{_API_BASE}/accounts/{account_id}/cfd_tunnel",
-        api_token=api_token,
-        json_body={"name": tunnel_name, "config_src": "cloudflare"},
-    )
-    tunnel_id = str(result.get("id") or "")
-    if not tunnel_id:
-        raise CloudflareError("create tunnel: response missing tunnel id")
+    created_here = False
+    try:
+        result = await _request(
+            "POST",
+            f"{_API_BASE}/accounts/{account_id}/cfd_tunnel",
+            api_token=api_token,
+            json_body={"name": tunnel_name, "config_src": "cloudflare"},
+        )
+        tunnel_id = str(result.get("id") or "")
+        if not tunnel_id:
+            raise CloudflareError("create tunnel: response missing tunnel id")
+        created_here = True
+    except CloudflareError:
+        tunnel_id = await _find_tunnel_by_name(
+            api_token=api_token, account_id=account_id, tunnel_name=tunnel_name
+        )
+        if not tunnel_id:
+            raise
+        logger.info(
+            "[tunnel] tunnel {!r} already exists on cloudflare, reclaiming {}",
+            tunnel_name, tunnel_id,
+        )
 
     try:
         token = await _request(
@@ -207,11 +279,44 @@ async def create_managed_tunnel(
             hostname=hostname,
         )
     except CloudflareError:
-        # Roll back the tunnel so a failure does not leak a dangling tunnel.
-        await _delete_tunnel_quiet(api_token, account_id, tunnel_id)
+        # Roll back only a tunnel this call created. A reclaimed tunnel
+        # predates us; deleting it on a transient later-step failure would
+        # discard the resource the previous run meant to keep.
+        if created_here:
+            await _delete_tunnel_quiet(api_token, account_id, tunnel_id)
         raise
 
     return {"tunnel_id": tunnel_id, "dns_record_id": dns_record_id, "token": token}
+
+
+async def _find_tunnel_by_name(
+    *, api_token: str, account_id: str, tunnel_name: str
+) -> str:
+    """Return the id of the live (non-deleted) tunnel named ``tunnel_name``.
+
+    Used to reclaim a tunnel a prior provisioning run created but never
+    recorded locally. Returns ``""`` when none exists or the lookup fails.
+    """
+    try:
+        tunnels = await _request(
+            "GET",
+            f"{_API_BASE}/accounts/{account_id}/cfd_tunnel"
+            f"?name={quote(tunnel_name)}&per_page=100",
+            api_token=api_token,
+        )
+    except CloudflareError:
+        return ""
+    for tunnel in tunnels if isinstance(tunnels, list) else []:
+        if not isinstance(tunnel, dict):
+            continue
+        if str(tunnel.get("name") or "") != tunnel_name:
+            continue
+        if tunnel.get("deleted_at") or tunnel.get("is_deleted"):
+            continue
+        found = str(tunnel.get("id") or "")
+        if found:
+            return found
+    return ""
 
 
 async def delete_managed_tunnel(
