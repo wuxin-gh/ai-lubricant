@@ -237,3 +237,104 @@ async def test_project_dict_carries_stack(tortoise_db, monkeypatch):
 async def test_scan_missing_project_returns_none(tortoise_db):
     assert await project_service.scan_stack_profile(str(uuid.uuid4())) is None
     assert await project_service.scan_stack_profile("not-a-uuid") is None
+
+
+# ── 路由层（TestClient + dependency_overrides，仿 test_project_tree_blob.py）──
+def _make_test_client(monkeypatch):
+    from fastapi import FastAPI
+
+    import monkeycode_compat.routes_project as routes_project
+    from monkeycode_compat.deps import get_current_user
+
+    class _User:
+        id = uuid.uuid4()
+        role = "user"
+
+    app = FastAPI()
+    app.include_router(routes_project.router)
+    app.dependency_overrides[get_current_user] = lambda: _User()
+    return routes_project, app
+
+
+def test_route_get_stack_200(monkeypatch):
+    routes_project, app = _make_test_client(monkeypatch)
+    stack = {"schema": "ai-lubricant.stack-profile/v1", "primary_language": "python"}
+
+    async def fake_get_project(user_id, project_id, *, role=None):
+        return {"id": project_id, "stack": stack}
+
+    monkeypatch.setattr(routes_project.project_service, "get_project", fake_get_project)
+    resp = __import__("fastapi.testclient", fromlist=["TestClient"]).TestClient(app).get(
+        f"/api/v1/users/projects/{uuid.uuid4()}/stack"
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"stack": stack}
+
+
+def test_route_get_stack_null_and_404(monkeypatch):
+    routes_project, app = _make_test_client(monkeypatch)
+
+    async def missing(user_id, project_id, *, role=None):
+        return None
+
+    async def unscanned(user_id, project_id, *, role=None):
+        return {"id": project_id, "stack": None}
+
+    client = __import__("fastapi.testclient", fromlist=["TestClient"]).TestClient(app)
+    monkeypatch.setattr(routes_project.project_service, "get_project", missing)
+    assert client.get("/api/v1/users/projects/p/stack").status_code == 404
+
+    # 已访问但未扫描（null = 未扫/扫描中/失败）→ 200 + stack: null。
+    monkeypatch.setattr(routes_project.project_service, "get_project", unscanned)
+    resp = client.get("/api/v1/users/projects/p/stack")
+    assert resp.status_code == 200
+    assert resp.json() == {"stack": None}
+
+
+def test_route_rescan_scans_and_audits(monkeypatch):
+    routes_project, app = _make_test_client(monkeypatch)
+    profile = {"schema": "ai-lubricant.stack-profile/v1", "primary_language": "go"}
+
+    async def fake_get_project(user_id, project_id, *, role=None):
+        return {"id": project_id, "stack": None}
+
+    async def fake_scan(project_id):
+        return profile
+
+    audits: list[tuple] = []
+
+    async def fake_audit(request, user, action, **kw):
+        audits.append(action)
+
+    monkeypatch.setattr(routes_project.project_service, "get_project", fake_get_project)
+    monkeypatch.setattr(routes_project.project_service, "scan_stack_profile", fake_scan)
+    monkeypatch.setattr(routes_project, "audit_user_action", fake_audit)
+    client = __import__("fastapi.testclient", fromlist=["TestClient"]).TestClient(app)
+    resp = client.post(f"/api/v1/users/projects/{uuid.uuid4()}/stack/rescan")
+    assert resp.status_code == 200
+    assert resp.json() == {"stack": profile}
+    assert audits == ["project.stack.rescan"]
+
+
+def test_route_create_triggers_spawn_scan(monkeypatch):
+    routes_project, app = _make_test_client(monkeypatch)
+    project_id = str(uuid.uuid4())
+
+    async def fake_create(user_id, req):
+        return {"id": project_id, "name": req.get("name")}
+
+    spawned: list[str] = []
+    monkeypatch.setattr(routes_project.project_service, "create_project", fake_create)
+    monkeypatch.setattr(routes_project, "audit_user_action", _noop_audit)
+    monkeypatch.setattr(routes_project, "_spawn_stack_scan",
+                        lambda pid: spawned.append(pid))
+    client = __import__("fastapi.testclient", fromlist=["TestClient"]).TestClient(app)
+    resp = client.post("/api/v1/users/projects", json={"name": "t"})
+    assert resp.status_code == 200
+    assert resp.json()["id"] == project_id
+    # 建项目即触发异步扫描，且不影响响应契约。
+    assert spawned == [project_id]
+
+
+async def _noop_audit(*_a, **_k):
+    return None
