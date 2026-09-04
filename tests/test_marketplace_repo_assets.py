@@ -580,6 +580,177 @@ def test_device_control_upload_transfer_writes_apk_into_release(monkeypatch, tmp
     upload_jobs.cleanup_job(job_id)
 
 
+# ── 资源中心代理下载（/consumer/download/*）───────────────────────────────────
+
+
+async def _drain_body(response) -> bytes:
+    chunks: list[bytes] = []
+    async for chunk in response.body_iterator:
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+class _FakeProxyResp:
+    """OutboundResponse 形态：status/headers/iter_any/__aexit__。"""
+
+    def __init__(self, status: int = 200, body: bytes = b"", headers: dict | None = None):
+        self.status = status
+        self.headers = headers or {}
+        self._body = body
+        self.closed = False
+
+    async def iter_any(self):
+        yield self._body
+
+    async def __aexit__(self, *a):
+        self.closed = True
+        return False
+
+
+class _FakeProxyManager:
+    def __init__(self, resp: _FakeProxyResp):
+        self.resp = resp
+        self.calls: list[dict] = []
+
+    async def request(self, *, url, method="GET", headers=None, timeout=None, proxy_config_id=None, **kw):
+        self.calls.append({"url": url, "proxy_config_id": proxy_config_id, "method": method})
+        return self.resp
+
+
+def _snapshot_with_android(download_url: str) -> dict:
+    return {
+        "version": "260608", "version_notes": "note", "release_tag": "mobile-v260608",
+        "assets": [{
+            "filename": "ai-lubricant-260608-android.apk", "platform": "android", "format": "apk",
+            "download_url": download_url, "digest": _SHA, "size_bytes": 10,
+        }],
+        "updated_at": "", "stale": False,
+    }
+
+
+def test_consumer_proxy_download_streams_release_asset(monkeypatch):
+    """/consumer/download/mobile-android：服务端经资源中心代理拉 Release 资产流式回传，
+    透传 Content-Length / Content-Disposition——手机不需要直连 GitHub。"""
+    from monkeycode_compat.marketplace import routes as mp_routes
+    import mobile_release_catalog as mrc
+    import providers.proxy_manager as pm
+
+    url = "https://github.com/test/repo/releases/download/mobile-v260608/ai-lubricant-260608-android.apk"
+
+    async def fake_latest():
+        return _snapshot_with_android(url)
+
+    async def fake_refresh(publish=True):
+        return _snapshot_with_android(url)
+
+    monkeypatch.setattr(mrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(mrc, "refresh", fake_refresh)
+
+    mgr = _FakeProxyManager(_FakeProxyResp(body=b"PK-apk-apk", headers={"Content-Length": "10"}))
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: mgr)
+
+    response = asyncio.run(mp_routes.consumer_download_mobile_android())
+    assert response.media_type == "application/vnd.android.package-archive"
+    assert response.headers["content-disposition"] == 'attachment; filename="ai-lubricant-260608-android.apk"'
+    assert response.headers["content-length"] == "10"
+    assert asyncio.run(_drain_body(response)) == b"PK-apk-apk"
+    assert mgr.calls[0]["url"] == url
+    assert mgr.calls[0]["method"] == "GET"
+
+
+def test_consumer_proxy_download_device_control_streams(monkeypatch):
+    """/consumer/download/device-control-android：被控端 APK 同口径代理下载。"""
+    from monkeycode_compat.marketplace import routes as mp_routes
+    import device_control_release_catalog as dcrc
+    import providers.proxy_manager as pm
+
+    url = "https://github.com/test/repo/releases/download/device-control-v0.1.0/device-control-0.1.0-android.apk"
+    snapshot = _snapshot_with_android(url)
+    snapshot["release_tag"] = "device-control-v0.1.0"
+    snapshot["assets"][0]["filename"] = "device-control-0.1.0-android.apk"
+    snapshot["assets"][0]["size_bytes"] = 6
+
+    async def fake_latest():
+        return snapshot
+
+    async def fake_refresh(publish=True):
+        return snapshot
+
+    monkeypatch.setattr(dcrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(dcrc, "refresh", fake_refresh)
+
+    resp = _FakeProxyResp(body=b"PK-dc!", headers={})  # 上游 chunked：Content-Length 用 size_bytes 兜底
+    mgr = _FakeProxyManager(resp)
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: mgr)
+
+    response = asyncio.run(mp_routes.consumer_download_device_control_android())
+    assert response.headers["content-length"] == "6"
+    assert response.headers["content-disposition"] == 'attachment; filename="device-control-0.1.0-android.apk"'
+    assert asyncio.run(_drain_body(response)) == b"PK-dc!"
+    assert resp.closed  # 流读完上游连接已归还
+
+
+def test_consumer_proxy_download_without_release_returns_404(monkeypatch):
+    """快照空且刷新仍空：404（手机端据此提示未发布，而不是拿到 HTML 错误页）。"""
+    from fastapi import HTTPException
+
+    from monkeycode_compat.marketplace import routes as mp_routes
+    import mobile_release_catalog as mrc
+
+    async def fake_latest():
+        return {"version": "", "assets": []}
+
+    async def fake_refresh(publish=True):
+        return {"version": "", "assets": []}
+
+    monkeypatch.setattr(mrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(mrc, "refresh", fake_refresh)
+
+    try:
+        asyncio.run(mp_routes.consumer_download_mobile_android())
+        raised, status = False, 0
+    except HTTPException as exc:
+        raised, status = True, exc.status_code
+    assert raised and status == 404
+
+
+def test_consumer_version_includes_proxy_download_url(monkeypatch):
+    """/consumer/mobile-version 与 /consumer/device-control-version 都带代理下载路径；
+    未发布时为空串（客户端回落 download_url / 显示未发布）。"""
+    from monkeycode_compat.marketplace import routes as mp_routes
+    import mobile_release_catalog as mrc
+    import device_control_release_catalog as dcrc
+
+    url = "https://github.com/test/repo/releases/download/mobile-v260608/ai-lubricant-260608-android.apk"
+
+    async def fake_latest():
+        return _snapshot_with_android(url)
+
+    async def fake_refresh(publish=True):
+        return _snapshot_with_android(url)
+
+    async def empty_latest():
+        return {"version": "", "assets": []}
+
+    async def empty_refresh(publish=True):
+        return {"version": "", "assets": []}
+
+    monkeypatch.setattr(mrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(mrc, "refresh", fake_refresh)
+    payload = asyncio.run(mp_routes.consumer_mobile_version())
+    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/mobile-android"
+
+    monkeypatch.setattr(mrc, "get_latest_release", empty_latest)
+    monkeypatch.setattr(mrc, "refresh", empty_refresh)
+    payload = asyncio.run(mp_routes.consumer_mobile_version())
+    assert payload["android"]["proxy_download_url"] == ""
+
+    monkeypatch.setattr(dcrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(dcrc, "refresh", fake_refresh)
+    payload = asyncio.run(mp_routes.consumer_device_control_version())
+    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/device-control-android"
+
+
 # ── 移动端 URL 模式（外链 APK 不入仓，绕开 GitHub API 大文件限制） ─────────────
 
 
