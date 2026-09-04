@@ -157,9 +157,11 @@ def _ensure_binary_script(kind: str, config: dict | None = None) -> str:
         # {os}/{arch} placeholders in url/member are substituted on the node
         # (it detects its own platform); sed handles it portably on POSIX sh
         # (dash has no ${var//...}).
+        # TUNNEL_URL_PREFIX (url_prefix 模式代理) 会整体改写下载地址。
         lines += [
             f'  member="$(echo "{archive_binary_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
             f'  url="$(echo "{url_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
+            '  if [ -n "$TUNNEL_URL_PREFIX" ]; then url="$TUNNEL_URL_PREFIX/$url"; fi',
             '  echo "[tunnel] downloading %s from $url" >&2' % kind,
             '  if ! curl -fSL "$url" -o "$tmp/asset"; then',
             '    echo "[tunnel] download %s failed: $url" >&2; exit 127;' % kind,
@@ -171,6 +173,7 @@ def _ensure_binary_script(kind: str, config: dict | None = None) -> str:
     else:
         lines += [
             f'  url="$(echo "{url_template}" | sed "s/{{os}}/$os/g" | sed "s/{{arch}}/$arch/g")"',
+            '  if [ -n "$TUNNEL_URL_PREFIX" ]; then url="$TUNNEL_URL_PREFIX/$url"; fi',
             '  echo "[tunnel] downloading %s from $url" >&2' % kind,
             '  if ! curl -fSL "$url" -o "$tmp/asset"; then',
             '    echo "[tunnel] download %s failed: $url" >&2; exit 127;' % kind,
@@ -248,18 +251,36 @@ async def dispatch_runtime_to_node(
     else:
         raise RuntimeError(f"unsupported tunnel runtime kind {kind!r}")
 
-    # Resolve proxy for node-side binary downloads.
-    proxy_config_id = (scheme.config or {}).get("proxy_config_id")
-    if proxy_config_id:
-        from .nodes_service import NodesService
-        proxy_fields = await NodesService().resolved_proxy_fields_for(proxy_config_id)
-        proxy_mode = proxy_fields.get("proxyMode") or proxy_fields.get("proxy_mode")
-        if proxy_mode == "network":
-            proxy_url = proxy_fields.get("proxyUrl") or proxy_fields.get("proxy_url") or ""
-            if proxy_url:
-                env["HTTPS_PROXY"] = proxy_url
-                env["HTTP_PROXY"] = proxy_url
-                env["ALL_PROXY"] = proxy_url
+    # 下载代理跟随目标节点自身的常驻绑定（节点记录的 proxy_config_id）——
+    # 节点详情「环境」里选的那条出口代理，与节点升级走同一套。
+    # 主服务目标（__main__）没有节点记录，走 tunnel_binaries 的资源中心代理。
+    resolved_node = (runtime.target_id or "").strip()
+    if resolved_node and resolved_node != "__main__":
+        try:
+            from .nodes_service import NodesService
+
+            node = await NodesService().get_node_if_exists(resolved_node)
+            node_proxy_id = str((node or {}).get("proxy_config_id") or "").strip()
+            if node_proxy_id:
+                proxy_fields = await NodesService().resolved_proxy_fields_for(node_proxy_id)
+                mode = proxy_fields.get("proxy_mode") or proxy_fields.get("proxyMode") or ""
+                proxy_url = str(proxy_fields.get("proxy_url") or proxy_fields.get("proxyUrl") or "")
+                if mode == "network" and proxy_url:
+                    env["HTTPS_PROXY"] = proxy_url
+                    env["HTTP_PROXY"] = proxy_url
+                    env["ALL_PROXY"] = proxy_url
+                elif mode == "url_prefix":
+                    prefix = str(
+                        proxy_fields.get("proxy_url_prefix")
+                        or proxy_fields.get("proxyUrlPrefix")
+                        or ""
+                    ).rstrip("/")
+                    if prefix:
+                        env["TUNNEL_URL_PREFIX"] = prefix
+        except Exception:  # noqa: BLE001 - proxy resolve must not block dispatch
+            logger.debug(
+                "[tunnel] node proxy resolve failed for {}", resolved_node, exc_info=True
+            )
 
     from .node_client import get_local_node_client
 

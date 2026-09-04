@@ -164,10 +164,20 @@ async def ensure_binary(kind: str, config: dict | None = None) -> Path:
     expected_sha = str((config or {}).get("binary_sha256") or "").strip().lower()
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resolve proxy from environment (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY).
-    proxy_url = _resolve_proxy_from_env(url)
-    if proxy_url:
-        logger.info("[tunnel] fetching {} for main service via proxy: {}", kind, url)
+    # 主服务没有节点记录，下载代理跟随资源中心配置的代理池条目
+    # （mp_config.settings.proxy_id，与市场/榜单同一条出网链路）。
+    proxy_fields = await _resource_center_proxy_fields()
+    proxy_mode = proxy_fields.get("proxy_mode") or ""
+    if proxy_mode == "network":
+        logger.info(
+            "[tunnel] fetching {} for main service via network proxy (resource-center): {}",
+            kind, url,
+        )
+    elif proxy_mode == "url_prefix":
+        logger.info(
+            "[tunnel] fetching {} for main service via url-prefix proxy (resource-center): {}",
+            kind, url,
+        )
     else:
         logger.info("[tunnel] fetching {} for main service (direct): {}", kind, url)
 
@@ -179,7 +189,7 @@ async def ensure_binary(kind: str, config: dict | None = None) -> Path:
         with tempfile.TemporaryDirectory(prefix="mc-tunnel-") as tmp:
             tmp_dir = Path(tmp)
             asset = tmp_dir / "asset"
-            await _download(url, asset, proxy_url)
+            await _download(url, asset, proxy_fields)
             elapsed = time.time() - start_time
             size_mb = asset.stat().st_size / (1024 * 1024)
             logger.info("[tunnel] {} download complete: {:.2f} MB in {:.1f}s", kind, size_mb, elapsed)
@@ -210,30 +220,49 @@ async def ensure_binary(kind: str, config: dict | None = None) -> Path:
     return target
 
 
-def _resolve_proxy_from_env(url: str) -> str | None:
-    """Resolve proxy URL from environment variables for the given URL.
+async def _resource_center_proxy_fields() -> dict:
+    """Resolve the resource-center proxy pool entry into proxy_* fields.
 
-    Checks HTTPS_PROXY for https:// URLs, HTTP_PROXY for http://, and ALL_PROXY
-    as a fallback. Returns None if no proxy is configured.
+    The main service has no node record, so its tunnel-binary download follows
+    the resource center's configured proxy (``mp_config.settings.proxy_id``) —
+    the same egress the marketplace/leaderboard uses. Returns ``{}`` (direct)
+    when unset, unknown, or resolution fails; the download never 500s on proxy
+    misconfiguration.
     """
-    url_lower = url.lower()
-    is_https = url_lower.startswith("https://")
+    try:
+        from .marketplace import config as mp_config
+        proxy_id = (mp_config.settings.proxy_id or "").strip()
+        if not proxy_id:
+            return {}
+        from node_upgrade_targets import resolve_proxy, UpgradeTargetError
+        return await resolve_proxy(proxy_id)
+    except Exception as exc:  # noqa: BLE001 - download must degrade to direct
+        logger.debug("[tunnel] resource-center proxy resolve failed: {}", exc)
+        return {}
 
-    # Check scheme-specific proxy first, then ALL_PROXY fallback.
-    proxy_var = "HTTPS_PROXY" if is_https else "HTTP_PROXY"
-    proxy_url = os.environ.get(proxy_var, "").strip()
-    if not proxy_url:
-        proxy_url = os.environ.get("ALL_PROXY", "").strip()
 
-    return proxy_url if proxy_url else None
+async def _download(url: str, dest: Path, proxy_fields: dict | None = None) -> None:
+    """Download ``url`` to ``dest`` through the resolved proxy fields.
 
+    ``network`` mode → aiohttp ``proxy=``; ``url_prefix`` mode → rewrite the
+    URL to ``<prefix>/<url>`` (mirrors :func:`node_upgrade_targets.probe_asset`);
+    empty/``direct`` → bare GET.
+    """
+    proxy_fields = proxy_fields or {}
+    mode = proxy_fields.get("proxy_mode") or ""
+    request_kwargs: dict = {}
+    target = url
+    if mode == "url_prefix":
+        prefix = str(proxy_fields.get("proxy_url_prefix") or "").rstrip("/")
+        if prefix:
+            target = f"{prefix}/{url.lstrip('/')}"
+    elif mode == "network":
+        request_kwargs["proxy"] = proxy_fields.get("proxy_url")
 
-async def _download(url: str, dest: Path, proxy: str | None = None) -> None:
-    """Download ``url`` to ``dest``, optionally via ``proxy``."""
     timeout = aiohttp.ClientTimeout(total=_DOWNLOAD_TIMEOUT)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, proxy=proxy) as response:
+            async with session.get(target, **request_kwargs) as response:
                 if response.status >= 400:
                     raise BinaryError(f"download {url} returned HTTP {response.status}")
                 with dest.open("wb") as handle:
