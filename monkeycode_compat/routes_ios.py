@@ -1,0 +1,258 @@
+"""iOS WDA job 路由（Stage 3）：签名配置/产物管理 + WDA job 调度。
+
+用户上传签名配置（asc p8 / p12+mobileprovision）和 WDA artifact，服务端托管；
+job 路由发起 prepare/renew/reinstall，轮询 job 进度，取消 job。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from pydantic import BaseModel
+
+from .deps import get_current_user
+from .models import User
+
+router = APIRouter(prefix="/api/v1/users/ios", tags=["ios-management"])
+
+
+class CreateSigningProfileReq(BaseModel):
+    name: str
+    kind: str  # "asc" or "p12"
+    # For asc: p8_key, key_id, issuer_id, team_id
+    # For p12: p12_base64, p12_password, mobileprovision_base64
+    secret_data: dict[str, Any]
+
+
+class CreateWdaArtifactReq(BaseModel):
+    name: str
+    version: str = ""
+
+
+class WdaJobRequest(BaseModel):
+    device_id: str
+    action: str  # "prepare", "renew", "reinstall"
+    signing_profile_id: int | None = None
+    artifact_id: int | None = None
+    wda_bundle_id: str = "com.facebook.WebDriverAgentRunner.xctrunner"
+    xctest_config_name: str = ""
+
+
+async def _owned_device(resource_id: int, user: User) -> dict:
+    import builtin_tool_store as store
+
+    resource = await store.get_resource(resource_id, owner_user_id=str(user.id))
+    if resource is None or resource.get("resource_type") != "device":
+        raise HTTPException(status_code=404, detail="设备不存在")
+    return resource
+
+
+# ── 签名配置管理 ──────────────────────────────────────────────────────────────
+
+@router.post("/signing-profiles")
+async def create_signing_profile(body: CreateSigningProfileReq, user: User = Depends(get_current_user)) -> dict:
+    """上传签名配置（asc p8 或 p12+mobileprovision）。"""
+    from server import ios_store
+
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="签名配置名称必填")
+    if body.kind not in ("asc", "p12"):
+        raise HTTPException(status_code=400, detail="kind 必须是 asc 或 p12")
+
+    # Validate required fields
+    if body.kind == "asc":
+        required = {"p8_key", "key_id", "issuer_id", "team_id"}
+        missing = required - set(body.secret_data.keys())
+        if missing:
+            raise HTTPException(status_code=400, detail=f"ASC 配置缺少字段: {', '.join(missing)}")
+    elif body.kind == "p12":
+        required = {"p12_base64", "p12_password", "mobileprovision_base64"}
+        missing = required - set(body.secret_data.keys())
+        if missing:
+            raise HTTPException(status_code=400, detail=f"P12 配置缺少字段: {', '.join(missing)}")
+
+    try:
+        profile = await ios_store.create_signing_profile(
+            str(user.id), body.name.strip(), body.kind, body.secret_data
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return profile
+
+
+@router.get("/signing-profiles")
+async def list_signing_profiles(user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户的所有签名配置（不含 secret_data）。"""
+    from server import ios_store
+
+    profiles = await ios_store.list_signing_profiles(str(user.id))
+    return {"profiles": profiles}
+
+
+@router.delete("/signing-profiles/{profile_id}")
+async def delete_signing_profile(profile_id: int, user: User = Depends(get_current_user)) -> dict:
+    """删除签名配置。"""
+    from server import ios_store
+
+    deleted = await ios_store.delete_signing_profile(profile_id, str(user.id))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="签名配置不存在")
+    return {"deleted": True}
+
+
+# ── WDA 产物管理 ──────────────────────────────────────────────────────────────
+
+@router.post("/wda-artifacts")
+async def upload_wda_artifact(
+    file: UploadFile = File(...),
+    name: str = "",
+    version: str = "",
+    user: User = Depends(get_current_user),
+) -> dict:
+    """上传 WDA artifact（.ipa 文件），计算 sha256，存储并去重。"""
+    from server import ios_store
+
+    if not file.filename or not file.filename.endswith(".ipa"):
+        raise HTTPException(status_code=400, detail="仅支持 .ipa 文件")
+
+    # Read and hash the file
+    content = await file.read()
+    sha256 = hashlib.sha256(content).hexdigest()
+
+    # Check if artifact with this sha256 already exists
+    existing = await ios_store.get_wda_artifact_by_sha256(sha256)
+    if existing:
+        return existing
+
+    # Store the file
+    storage_dir = os.environ.get("IOS_ARTIFACT_STORAGE_DIR", "/tmp/ios-artifacts")
+    os.makedirs(storage_dir, exist_ok=True)
+    storage_path = os.path.join(storage_dir, f"{sha256}.ipa")
+    with open(storage_path, "wb") as f:
+        f.write(content)
+
+    artifact_name = name.strip() or file.filename
+    artifact = await ios_store.create_wda_artifact(
+        str(user.id), artifact_name, version, sha256, len(content), storage_path
+    )
+    return artifact
+
+
+@router.get("/wda-artifacts")
+async def list_wda_artifacts(user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户可见的所有 WDA artifacts（包括全局共享的）。"""
+    from server import ios_store
+
+    artifacts = await ios_store.list_wda_artifacts(str(user.id))
+    return {"artifacts": artifacts}
+
+
+@router.delete("/wda-artifacts/{artifact_id}")
+async def delete_wda_artifact(artifact_id: int, user: User = Depends(get_current_user)) -> dict:
+    """删除 WDA artifact（仅自己上传的）。"""
+    from server import ios_store
+
+    deleted = await ios_store.delete_wda_artifact(artifact_id, str(user.id))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="产物不存在或无权删除")
+    return {"deleted": True}
+
+
+# ── WDA Job 调度 ──────────────────────────────────────────────────────────────
+
+@router.post("/devices/{resource_id}/wda/prepare")
+async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
+    """发起 WDA 准备 job：下载产物 → 签名 → 安装 → 启动。"""
+    from .node_client import get_node_client
+    from server import ios_store
+
+    device = await _owned_device(resource_id, user)
+    data = device.get("data") or {}
+    ios_info = data.get("ios") or {}
+    node_id = ios_info.get("node_id")
+    udid = ios_info.get("udid")
+
+    if not node_id or not udid:
+        raise HTTPException(status_code=400, detail="设备缺少 iOS 节点绑定信息")
+
+    # Fetch signing profile secret (one-time dispatch)
+    signing_secret = None
+    if body.signing_profile_id:
+        profile = await ios_store.get_signing_profile_secret(body.signing_profile_id, str(user.id))
+        if not profile:
+            raise HTTPException(status_code=404, detail="签名配置不存在")
+        signing_secret = profile.get("secret_data") or {}
+
+    # Fetch artifact metadata
+    artifact = None
+    if body.artifact_id:
+        artifact = await ios_store.get_wda_artifact(body.artifact_id)
+        if not artifact:
+            raise HTTPException(status_code=404, detail="WDA 产物不存在")
+
+    # TODO: Dispatch NodeIosWdaJob frame to node_id with signing_secret + artifact
+    # For now, return a stub response
+    return {
+        "job_id": f"job-{resource_id}-prepare",
+        "device_id": data.get("device_id"),
+        "action": body.action,
+        "status": "queued",
+    }
+
+
+@router.post("/devices/{resource_id}/wda/renew")
+async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
+    """发起 WDA 续期 job：复用证书 ID 只重建 profile → 重签 → 重装 → 验证。"""
+    device = await _owned_device(resource_id, user)
+    # TODO: Similar to prepare, but with action="renew"
+    return {
+        "job_id": f"job-{resource_id}-renew",
+        "device_id": device.get("data", {}).get("device_id"),
+        "action": "renew",
+        "status": "queued",
+    }
+
+
+@router.post("/devices/{resource_id}/wda/reinstall")
+async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
+    """发起 WDA 重装 job：使用现有签名材料重新安装。"""
+    device = await _owned_device(resource_id, user)
+    # TODO: Similar to prepare, but with action="reinstall"
+    return {
+        "job_id": f"job-{resource_id}-reinstall",
+        "device_id": device.get("data", {}).get("device_id"),
+        "action": "reinstall",
+        "status": "queued",
+    }
+
+
+@router.get("/devices/{resource_id}/wda/jobs/{job_id}")
+async def get_wda_job_status(resource_id: int, job_id: str, user: User = Depends(get_current_user)) -> dict:
+    """查询 WDA job 状态（轮询端点）。"""
+    await _owned_device(resource_id, user)
+    # TODO: Query job snapshot from registry or persistent storage
+    return {
+        "job_id": job_id,
+        "status": "running",
+        "stage": "signing",
+        "percent": 50,
+        "message": "正在签名 WDA...",
+    }
+
+
+@router.post("/devices/{resource_id}/wda/jobs/{job_id}/cancel")
+async def cancel_wda_job(resource_id: int, job_id: str, user: User = Depends(get_current_user)) -> dict:
+    """取消运行中的 WDA job。"""
+    device = await _owned_device(resource_id, user)
+    data = device.get("data") or {}
+    ios_info = data.get("ios") or {}
+    node_id = ios_info.get("node_id")
+
+    if not node_id:
+        raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
+
+    # TODO: Dispatch NodeIosJobCancel frame
+    return {"job_id": job_id, "cancelled": True}

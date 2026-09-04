@@ -2351,6 +2351,53 @@ class PostgresClient:
                 END $$;
             """)
 
+            # ── iOS 签名配置（Stage 3：WDA 自动签名/续签） ──
+            # 签名材料（App Store Connect p8 key / 手动 p12+mobileprovision）服务端托管，
+            # job 启动时经 TLS NodeConnect 一次性下发到节点，签完删除。secret_data 存敏感
+            # 字段，永不回显（GET 响应只返 id/name/kind/created_at，不含 secret_data）。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS ios_signing_profiles (
+                    id BIGSERIAL PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kind VARCHAR(16) NOT NULL,
+                    secret_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    CHECK (kind IN ('asc', 'p12'))
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ios_signing_profiles_owner "
+                "ON ios_signing_profiles(owner_user_id)"
+            )
+
+            # ── iOS WDA 产物库（Stage 3：预构建 WDA artifact 托管与复用） ──
+            # 用户/管理员上传预构建的 WebDriverAgent .ipa（未签名），服务端存储并计算
+            # sha256，所有节点引用下载+校验。artifact 不含签名（签名一律走 go-ios ASC
+            # 路径或手动 p12，任意 OS 均可），避免把 Apple 凭据绑在构建机上。
+            # owner_user_id 控制可见性（团队共享产物由管理员上传，owner 置空表全局可见）。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS ios_wda_artifacts (
+                    id BIGSERIAL PRIMARY KEY,
+                    owner_user_id TEXT,
+                    name TEXT NOT NULL,
+                    version TEXT NOT NULL DEFAULT '',
+                    sha256 TEXT NOT NULL,
+                    size_bytes BIGINT NOT NULL DEFAULT 0,
+                    storage_path TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(sha256)
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ios_wda_artifacts_owner "
+                "ON ios_wda_artifacts(owner_user_id)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ios_wda_artifacts_sha256 "
+                "ON ios_wda_artifacts(sha256)"
+            )
+
     @classmethod
     async def create_attachment_tables(cls):
         """Agent 附件资源表——见 attachment_store.py。
