@@ -161,11 +161,38 @@ async def delete_wda_artifact(artifact_id: int, user: User = Depends(get_current
     return {"deleted": True}
 
 
+@router.get("/wda-artifacts/{artifact_id}/download")
+async def download_wda_artifact(artifact_id: int, user: User = Depends(get_current_user)):
+    """下载 WDA artifact .ipa 文件（节点调用）。"""
+    from fastapi.responses import FileResponse
+    from server import ios_store
+
+    artifact = await ios_store.get_wda_artifact(artifact_id)
+    if not artifact:
+        raise HTTPException(status_code=404, detail="产物不存在")
+
+    # Check visibility: user's own or global (owner_user_id NULL)
+    owner_id = artifact.get("owner_user_id")
+    if owner_id and owner_id != str(user.id):
+        raise HTTPException(status_code=403, detail="无权访问此产物")
+
+    storage_path = artifact.get("storage_path")
+    if not storage_path or not os.path.exists(storage_path):
+        raise HTTPException(status_code=404, detail="产物文件不存在")
+
+    return FileResponse(
+        storage_path,
+        media_type="application/octet-stream",
+        filename=f"{artifact.get('name', 'wda')}.ipa",
+    )
+
+
 # ── WDA Job 调度 ──────────────────────────────────────────────────────────────
 
 @router.post("/devices/{resource_id}/wda/prepare")
 async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
     """发起 WDA 准备 job：下载产物 → 签名 → 安装 → 启动。"""
+    import uuid
     from .node_client import get_node_client
     from server import ios_store
 
@@ -174,78 +201,190 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     ios_info = data.get("ios") or {}
     node_id = ios_info.get("node_id")
     udid = ios_info.get("udid")
+    device_id = data.get("device_id")
 
-    if not node_id or not udid:
+    if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少 iOS 节点绑定信息")
 
     # Fetch signing profile secret (one-time dispatch)
-    signing_secret = None
+    signing_profile = None
     if body.signing_profile_id:
         profile = await ios_store.get_signing_profile_secret(body.signing_profile_id, str(user.id))
         if not profile:
             raise HTTPException(status_code=404, detail="签名配置不存在")
-        signing_secret = profile.get("secret_data") or {}
+        signing_profile = {
+            "kind": profile.get("kind"),
+            "secret_data": profile.get("secret_data"),
+        }
 
     # Fetch artifact metadata
     artifact = None
     if body.artifact_id:
-        artifact = await ios_store.get_wda_artifact(body.artifact_id)
-        if not artifact:
+        art = await ios_store.get_wda_artifact(body.artifact_id)
+        if not art:
             raise HTTPException(status_code=404, detail="WDA 产物不存在")
+        # Construct download URL (node will fetch from server)
+        from mcp.api import _runtime_public_base
+        base = _runtime_public_base()
+        download_url = f"{base}/api/v1/users/ios/wda-artifacts/{art['id']}/download"
+        artifact = {
+            "id": art["id"],
+            "sha256": art["sha256"],
+            "download_url": download_url,
+            "size_bytes": art["size_bytes"],
+        }
 
-    # TODO: Dispatch NodeIosWdaJob frame to node_id with signing_secret + artifact
-    # For now, return a stub response
+    # Generate job_id
+    job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
+
+    # Dispatch job to node
+    client = get_node_client()
+    try:
+        result = await client.ios_start_wda_job(
+            node_id,
+            job_id,
+            udid,
+            device_id,
+            action="prepare",
+            artifact=artifact,
+            signing_profile=signing_profile,
+            wda_bundle_id=body.wda_bundle_id,
+            xctest_config_name=body.xctest_config_name,
+        )
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail=exc.message) from exc
+        if exc.code == "permission_denied":
+            raise HTTPException(status_code=403, detail=exc.message) from exc
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        if exc.code == "deadline_exceeded":
+            raise HTTPException(status_code=504, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
     return {
-        "job_id": f"job-{resource_id}-prepare",
-        "device_id": data.get("device_id"),
-        "action": body.action,
-        "status": "queued",
+        "job_id": job_id,
+        "device_id": device_id,
+        "action": "prepare",
+        "status": "accepted",
     }
 
 
 @router.post("/devices/{resource_id}/wda/renew")
 async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
     """发起 WDA 续期 job：复用证书 ID 只重建 profile → 重签 → 重装 → 验证。"""
+    import uuid
+    from .node_client import get_node_client
+    from server import ios_store
+
     device = await _owned_device(resource_id, user)
-    # TODO: Similar to prepare, but with action="renew"
+    data = device.get("data") or {}
+    ios_info = data.get("ios") or {}
+    node_id = ios_info.get("node_id")
+    udid = ios_info.get("udid")
+    device_id = data.get("device_id")
+
+    if not node_id or not udid or not device_id:
+        raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
+
+    # Fetch signing profile if provided
+    signing_profile = None
+    if body.signing_profile_id:
+        profile = await ios_store.get_signing_profile_secret(body.signing_profile_id, str(user.id))
+        if not profile:
+            raise HTTPException(status_code=404, detail="签名配置不存在")
+        signing_profile = {
+            "kind": profile.get("kind"),
+            "secret_data": profile.get("secret_data"),
+        }
+
+    job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
+
+    client = get_node_client()
+    try:
+        result = await client.ios_start_wda_job(
+            node_id,
+            job_id,
+            udid,
+            device_id,
+            action="renew",
+            artifact=None,  # renew reuses existing artifact
+            signing_profile=signing_profile,
+            wda_bundle_id=body.wda_bundle_id,
+            xctest_config_name=body.xctest_config_name,
+        )
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        if exc.code == "deadline_exceeded":
+            raise HTTPException(status_code=504, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
     return {
-        "job_id": f"job-{resource_id}-renew",
-        "device_id": device.get("data", {}).get("device_id"),
+        "job_id": job_id,
+        "device_id": device_id,
         "action": "renew",
-        "status": "queued",
+        "status": "accepted",
     }
 
 
 @router.post("/devices/{resource_id}/wda/reinstall")
 async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
     """发起 WDA 重装 job：使用现有签名材料重新安装。"""
+    import uuid
+    from .node_client import get_node_client
+
     device = await _owned_device(resource_id, user)
-    # TODO: Similar to prepare, but with action="reinstall"
+    data = device.get("data") or {}
+    ios_info = data.get("ios") or {}
+    node_id = ios_info.get("node_id")
+    udid = ios_info.get("udid")
+    device_id = data.get("device_id")
+
+    if not node_id or not udid or not device_id:
+        raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
+
+    job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
+
+    client = get_node_client()
+    try:
+        result = await client.ios_start_wda_job(
+            node_id,
+            job_id,
+            udid,
+            device_id,
+            action="reinstall",
+            artifact=None,
+            signing_profile=None,  # reinstall reuses cached credentials
+            wda_bundle_id=body.wda_bundle_id,
+            xctest_config_name=body.xctest_config_name,
+        )
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        if exc.code == "deadline_exceeded":
+            raise HTTPException(status_code=504, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
     return {
-        "job_id": f"job-{resource_id}-reinstall",
-        "device_id": device.get("data", {}).get("device_id"),
+        "job_id": job_id,
+        "device_id": device_id,
         "action": "reinstall",
-        "status": "queued",
+        "status": "accepted",
     }
 
 
 @router.get("/devices/{resource_id}/wda/jobs/{job_id}")
 async def get_wda_job_status(resource_id: int, job_id: str, user: User = Depends(get_current_user)) -> dict:
     """查询 WDA job 状态（轮询端点）。"""
-    await _owned_device(resource_id, user)
-    # TODO: Query job snapshot from registry or persistent storage
-    return {
-        "job_id": job_id,
-        "status": "running",
-        "stage": "signing",
-        "percent": 50,
-        "message": "正在签名 WDA...",
-    }
+    from .node_client import get_node_client
 
-
-@router.post("/devices/{resource_id}/wda/jobs/{job_id}/cancel")
-async def cancel_wda_job(resource_id: int, job_id: str, user: User = Depends(get_current_user)) -> dict:
-    """取消运行中的 WDA job。"""
     device = await _owned_device(resource_id, user)
     data = device.get("data") or {}
     ios_info = data.get("ios") or {}
@@ -254,5 +393,41 @@ async def cancel_wda_job(resource_id: int, job_id: str, user: User = Depends(get
     if not node_id:
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
 
-    # TODO: Dispatch NodeIosJobCancel frame
-    return {"job_id": job_id, "cancelled": True}
+    client = get_node_client()
+    try:
+        snapshot = await client.get_ios_wda_job_status(node_id, job_id)
+        return snapshot
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail=exc.message) from exc
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+
+
+@router.post("/devices/{resource_id}/wda/jobs/{job_id}/cancel")
+async def cancel_wda_job(resource_id: int, job_id: str, user: User = Depends(get_current_user)) -> dict:
+    """取消运行中的 WDA job。"""
+    from .node_client import get_node_client
+
+    device = await _owned_device(resource_id, user)
+    data = device.get("data") or {}
+    ios_info = data.get("ios") or {}
+    node_id = ios_info.get("node_id")
+
+    if not node_id:
+        raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
+
+    client = get_node_client()
+    try:
+        result = await client.ios_cancel_wda_job(node_id, job_id)
+        return result
+    except client.NodeServerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except client.RPCError as exc:
+        if exc.code == "failed_precondition":
+            raise HTTPException(status_code=412, detail=exc.message) from exc
+        raise HTTPException(status_code=500, detail=exc.message) from exc
+

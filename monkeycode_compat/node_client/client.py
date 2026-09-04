@@ -347,6 +347,43 @@ class NodeClient:
         """Retrieve the cached device inventory for one ios_host node."""
         return await self._rpc("GetIosDevices", {"nodeId": node_id})
 
+    async def ios_start_wda_job(
+        self,
+        node_id: str,
+        job_id: str,
+        udid: str,
+        device_id: str,
+        action: str,
+        *,
+        artifact: dict[str, Any] | None = None,
+        signing_profile: dict[str, Any] | None = None,
+        wda_bundle_id: str = "",
+        xctest_config_name: str = "",
+    ) -> dict[str, Any]:
+        """Dispatch a WDA job (prepare/renew/reinstall) to an ios_host node."""
+        return await self._rpc(
+            "IosStartWdaJob",
+            {
+                "nodeId": node_id,
+                "jobId": job_id,
+                "udid": udid,
+                "deviceId": device_id,
+                "action": action,
+                "artifact": artifact,
+                "signingProfile": signing_profile,
+                "wdaBundleId": wda_bundle_id,
+                "xctestConfigName": xctest_config_name,
+            },
+        )
+
+    async def ios_cancel_wda_job(self, node_id: str, job_id: str) -> dict[str, Any]:
+        """Cancel a running WDA job."""
+        return await self._rpc("IosCancelWdaJob", {"nodeId": node_id, "jobId": job_id})
+
+    async def get_ios_wda_job_status(self, node_id: str, job_id: str) -> dict[str, Any]:
+        """Query WDA job status from registry snapshot."""
+        return await self._rpc("GetIosWdaJobStatus", {"nodeId": node_id, "jobId": job_id})
+
     async def self_upgrade_node(self, node_id: str, *, target: dict | None = None) -> dict[str, Any]:
         return await self._rpc("SelfUpgradeNode", {"nodeId": node_id, "target": target})
 
