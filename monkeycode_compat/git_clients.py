@@ -990,27 +990,44 @@ async def _gitlab_fetch_tree(
     full_name: str, opts: RepositoryOptions, *, ref: str, path: str, recursive: bool
 ) -> list[TreeEntry]:
     base = _gitlab_api_base(opts.base_url)
-    params: dict[str, Any] = {"per_page": _FETCH_ALL_PAGE_SIZE}
-    if ref:
-        params["ref"] = ref
-    if path:
-        params["path"] = path.strip("/")
-    if recursive:
-        params["recursive"] = "true"
-    body, _ = await _get_json(
-        f"{base}/projects/{_gitlab_project_id(full_name)}/repository/tree",
-        headers=_gitlab_headers(opts.token, opts.is_oauth),
-        params=params,
-    )
-    return [
-        TreeEntry(
-            name=item.get("name") or "",
-            path=item.get("path") or "",
-            mode=_gitlab_mode(item.get("type", ""), item.get("mode", "")),
-            sha=item.get("id") or "",
+    url = f"{base}/projects/{_gitlab_project_id(full_name)}/repository/tree"
+    # 树列表分页：翻到取空或 _MAX_FETCH_ALL_PAGES 上限（gitlab 同样每页
+    # _FETCH_ALL_PAGE_SIZE 条，只取第一页会漏掉后面的源码/清单）。
+    out: list[TreeEntry] = []
+    prev_first_id = ""
+    for page in range(1, _MAX_FETCH_ALL_PAGES + 1):
+        params: dict[str, Any] = {"per_page": _FETCH_ALL_PAGE_SIZE, "page": page}
+        if ref:
+            params["ref"] = ref
+        if path:
+            params["path"] = path.strip("/")
+        if recursive:
+            params["recursive"] = "true"
+        body, _ = await _get_json(
+            url,
+            headers=_gitlab_headers(opts.token, opts.is_oauth),
+            params=params,
         )
-        for item in _as_list(body)
-    ]
+        batch = _as_list(body)
+        if not batch:
+            break
+        # 服务端不认分页、每页回相同首条 id 时止步（防死循环）。
+        first_id = str(batch[0].get("id") or "") if isinstance(batch[0], dict) else ""
+        if page > 1 and first_id == prev_first_id:
+            break
+        out.extend(
+            TreeEntry(
+                name=item.get("name") or "",
+                path=item.get("path") or "",
+                mode=_gitlab_mode(item.get("type", ""), item.get("mode", "")),
+                sha=item.get("id") or "",
+            )
+            for item in batch
+        )
+        prev_first_id = first_id
+        if len(batch) != _FETCH_ALL_PAGE_SIZE:
+            break
+    return out
 
 
 async def _gitea_fetch_tree(
@@ -1019,19 +1036,37 @@ async def _gitea_fetch_tree(
     base = _gitea_api_base(opts.base_url)
     headers = _gitea_headers(opts.token)
     if recursive:
-        body, _ = await _get_json(
-            f"{base}/repos/{full_name}/git/trees/{quote(ref or 'HEAD', safe='')}",
-            headers=headers,
-            params={"recursive": "true", "per_page": _FETCH_ALL_PAGE_SIZE},
-        )
-        entries = body.get("tree") if isinstance(body, dict) else None
+        # 递归树分页（每页 _FETCH_ALL_PAGE_SIZE）：gitea 1.26+ 的 git/trees 接口
+        # 真分页，单页只回 100 条且按路径序——只取第一页会漏掉排在后面的大
+        # 批源码/清单。翻到取空或 _MAX_FETCH_ALL_PAGES 上限为止。
+        url = f"{base}/repos/{full_name}/git/trees/{quote(ref or 'HEAD', safe='')}"
         prefix = path.strip("/")
-        return [
-            _git_tree_entry_to_tree(item)
-            for item in (entries or [])
-            if isinstance(item, dict)
-            and (not prefix or str(item.get("path", "")).startswith(prefix + "/"))
-        ]
+        out: list[TreeEntry] = []
+        prev_first_sha = ""
+        for page in range(1, _MAX_FETCH_ALL_PAGES + 1):
+            body, _ = await _get_json(
+                url,
+                headers=headers,
+                params={"recursive": "true", "per_page": _FETCH_ALL_PAGE_SIZE, "page": page},
+            )
+            entries = body.get("tree") if isinstance(body, dict) else None
+            if not entries:
+                break
+            # 老版 gitea 无视分页参数整树返回：条目超过单页上限说明这就是全树；
+            # 翻页后首条 sha 没变说明服务端不认 page——都别重复抓同一页。
+            first_sha = str(entries[0].get("sha") or "") if isinstance(entries[0], dict) else ""
+            if page > 1 and first_sha == prev_first_sha:
+                break
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if prefix and not str(item.get("path", "")).startswith(prefix + "/"):
+                    continue
+                out.append(_git_tree_entry_to_tree(item))
+            prev_first_sha = first_sha
+            if len(entries) != _FETCH_ALL_PAGE_SIZE:
+                break
+        return out
     params: dict[str, Any] = {}
     if ref:
         params["ref"] = ref
@@ -1049,19 +1084,37 @@ async def _gitee_fetch_tree(
     base = _gitee_api_base(opts.base_url)
     headers = {"Accept": "application/json"}
     if recursive:
-        body, _ = await _get_json(
-            f"{base}/repos/{full_name}/git/trees/{quote(ref or 'master', safe='')}",
-            headers=headers,
-            params={"access_token": opts.token, "recursive": 1},
-        )
-        entries = body.get("tree") if isinstance(body, dict) else None
+        # 递归树同样分页：翻到取空或 _MAX_FETCH_ALL_PAGES 上限（对齐 gitea）。
+        url = f"{base}/repos/{full_name}/git/trees/{quote(ref or 'master', safe='')}"
         prefix = path.strip("/")
-        return [
-            _git_tree_entry_to_tree(item)
-            for item in (entries or [])
-            if isinstance(item, dict)
-            and (not prefix or str(item.get("path", "")).startswith(prefix + "/"))
-        ]
+        out: list[TreeEntry] = []
+        prev_first_sha = ""
+        for page in range(1, _MAX_FETCH_ALL_PAGES + 1):
+            body, _ = await _get_json(
+                url,
+                headers=headers,
+                params={
+                    "access_token": opts.token, "recursive": 1,
+                    "per_page": _FETCH_ALL_PAGE_SIZE, "page": page,
+                },
+            )
+            entries = body.get("tree") if isinstance(body, dict) else None
+            if not entries:
+                break
+            # 同 gitea：老版 gitee 无视分页参数整树返回时不重复翻页。
+            first_sha = str(entries[0].get("sha") or "") if isinstance(entries[0], dict) else ""
+            if page > 1 and first_sha == prev_first_sha:
+                break
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if prefix and not str(item.get("path", "")).startswith(prefix + "/"):
+                    continue
+                out.append(_git_tree_entry_to_tree(item))
+            prev_first_sha = first_sha
+            if len(entries) != _FETCH_ALL_PAGE_SIZE:
+                break
+        return out
     params: dict[str, Any] = {"access_token": opts.token}
     if ref:
         params["ref"] = ref
