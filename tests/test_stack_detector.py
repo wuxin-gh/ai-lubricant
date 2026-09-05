@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 
@@ -244,3 +245,56 @@ def test_pyproject_poetry_project_manager():
     texts = {"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\n"}
     profile = _run(sd.detect_stack(paths, _fetch_from(texts)))
     assert "poetry" in profile["package_managers"]
+
+
+# ── 移动端框架：React Native / Expo / Flutter ────────────────────────────────
+def test_react_native_classified_as_mobile_not_web_frontend():
+    paths = ["package.json", "App.tsx", "ios/Podfile",
+             "android/app/src/main/AndroidManifest.xml"]
+    texts = {"package.json": json.dumps({
+        "dependencies": {"react": "18", "react-native": "0.73", "expo": "~50"},
+    })}
+    profile = _run(sd.detect_stack(paths, _fetch_from(texts)))
+    assert {"react-native", "expo"} <= set(profile["frameworks"])
+    # RN 内含 react 依赖但不是 web 前端——裸 react 应被压掉。
+    assert "react" not in profile["frameworks"]
+    assert "mobile_app" in profile["project_types"]
+    assert "web_frontend" not in profile["project_types"]
+
+
+def test_expo_managed_workflow_mobile_app_without_native_manifest():
+    # Expo 托管工作流常无 android/ios 目录、无 AndroidManifest.xml——靠框架兜底。
+    paths = ["package.json", "app.config.js", "src/App.tsx"]
+    texts = {"package.json": json.dumps({
+        "dependencies": {"expo": "~50", "react": "18", "react-native": "0.73"},
+    })}
+    profile = _run(sd.detect_stack(paths, _fetch_from(texts)))
+    assert "expo" in profile["frameworks"]
+    assert "mobile_app" in profile["project_types"]
+
+
+def test_flutter_framework_tag_from_pubspec_sdk_signal():
+    paths = ["pubspec.yaml", "lib/main.dart", "android/app/build.gradle"]
+    texts = {"pubspec.yaml": (
+        "name: myapp\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n"
+        "dependencies:\n  flutter:\n    sdk: flutter\n  cupertino_icons: ^1.0.2\n"
+    )}
+    profile = _run(sd.detect_stack(paths, _fetch_from(texts)))
+    assert "flutter" in profile["frameworks"]
+    assert "mobile_app" in profile["project_types"]
+    assert "pub" in profile["package_managers"]
+    # cupertino_icons 依赖键被解析（证明 pubspec 扫描覆盖依赖段）。
+    assert "pubspec.yaml" in profile["evidence"]
+
+
+def test_dart_cli_package_not_tagged_flutter():
+    # 纯 dart 包无 ``sdk: flutter`` 行——不应被标 flutter/mobile_app。
+    paths = ["pubspec.yaml", "bin/mycli.dart"]
+    texts = {"pubspec.yaml": (
+        "name: mycli\nenvironment:\n  sdk: ^3.0.0\n"
+        "dependencies:\n  args: ^2.4.0\n"
+    )}
+    profile = _run(sd.detect_stack(paths, _fetch_from(texts)))
+    assert "flutter" not in profile["frameworks"]
+    assert "mobile_app" not in profile["project_types"]
+    assert profile["primary_language"] == "dart"

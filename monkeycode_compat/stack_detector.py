@@ -28,8 +28,9 @@ from typing import Any, Awaitable, Callable
 PROFILE_SCHEMA = "ai-lubricant.stack-profile/v1"
 
 # ---- 输入边界 -------------------------------------------------------------
-# 上游树接口（gitlab/gitea）单页 100 条且无翻页循环（git_clients._FETCH_ALL_PAGE_SIZE），
-# 超过该数即视为「树可能被静默截断」——语言分布仍可用，但嵌套清单可能漏检。
+# gitlab/gitea 递归树有服务端分页（git_clients 已翻页至 _MAX_FETCH_ALL_PAGES）；
+# 路径数达到该阈值仍提示「结果可能不完整」——超巨仓库翻页有上限，语言分布
+# 可用但嵌套清单可能漏检。
 _TRUNCATION_PATH_HINT = 100
 # 取内容预算上限（与项目扫描侧 fetch_blob 的 HTTP 次数一致；超出即 truncated）。
 _MAX_FETCH_BUDGET_DEFAULT = 12
@@ -103,6 +104,10 @@ _FRAMEWORK_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("rails", ("Gemfile",), ("rails",)),
     ("laravel", ("composer.json",), ("laravel",)),
     ("symfony", ("composer.json",), ("symfony",)),
+    # 移动端（React Native / Expo / Flutter）
+    ("react-native", ("package.json",), ("react-native",)),
+    ("expo", ("package.json",), ("expo",)),
+    ("flutter", ("pubspec.yaml",), ("flutter",)),
 )
 
 # 框架 → 项目形态的归类（形态推断用，不直接展示）。
@@ -112,6 +117,7 @@ _BACKEND_FRAMEWORKS = {
 }
 _FRONTEND_FRAMEWORKS = {"react", "vue", "next", "nuxt", "svelte", "astro"}
 _DESKTOP_FRAMEWORKS = {"electron", "tauri"}
+_MOBILE_FRAMEWORKS = {"react-native", "expo", "flutter"}
 
 # 文件名常量避免散落魔法字符串。
 _NAME_GEMFILE = "Gemfile"
@@ -233,6 +239,26 @@ def _extract_dep_tokens(basename: str, text: str) -> tuple[set[str], set[str]]:
     elif basename == "Gemfile":
         for match in re.finditer(r"^\s*gem\s+['\"]([\w\-.]+)['\"]", text, re.IGNORECASE | re.MULTILINE):
             exact.add(match.group(1).lower())
+    elif basename == "pubspec.yaml":
+        # stdlib 无 YAML 解析器：按缩进扫 dependencies/dev_dependencies 段的
+        # 依赖键（「段名:」顶格起段、两空格起键）；``sdk: flutter`` 只出现在
+        # Flutter 项目里，命中即注入 flutter 依赖 token（框架规则据此归
+        # mobile_app，纯 dart CLI 包无此行不会误中）。
+        section = ""
+        for raw in text.splitlines():
+            line = raw.rstrip()
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not line[:1].isspace():
+                section = stripped.rstrip(":").lower()
+                continue
+            if section in ("dependencies", "dev_dependencies"):
+                m = re.match(r"^[\t ]+([\w\-.]+)\s*:", line)
+                if m:
+                    exact.add(m.group(1).lower())
+        if re.search(r"sdk:\s*['\"]?flutter\b", text, re.IGNORECASE):
+            exact.add("flutter")
     # pom.xml / build.gradle(.kts)：不归一，原文小写即子串域。
     return exact, set()
 
@@ -316,6 +342,11 @@ async def detect_stack(
                 frameworks.append(name)
                 break
     framework_set = set(frameworks)
+    # React Native/Expo 项目 package.json 里必带 react 依赖，但形态是移动
+    # app 不是 web 前端——压掉裸 react，避免误标 web_frontend。
+    if "react-native" in framework_set or "expo" in framework_set:
+        framework_set.discard("react")
+        frameworks = [f for f in frameworks if f != "react"]
 
     # ---- 语言分布
     counts: dict[str, int] = {}
@@ -357,12 +388,17 @@ async def detect_stack(
         project_types.append("web_backend")
     if framework_set & _FRONTEND_FRAMEWORKS:
         project_types.append("web_frontend")
-    if ("pubspec.yaml" in presence) or ("podfile" in presence) \
-            or ("androidmanifest.xml" in presence) or any(
-                # .xcodeproj 是目录：调用方常只传文件路径，按路径段识别。
-                ".xcodeproj/" in p.lower() or p.lower().endswith(".xcodeproj")
-                for p in paths[:_MAX_PATHS_FOR_EXT_COUNT]
-            ):
+    # 移动端框架（Expo 托管工作流常无 AndroidManifest.xml，靠框架兜底）。
+    if framework_set & _MOBILE_FRAMEWORKS:
+        project_types.append("mobile_app")
+    # 原生工程证据：iOS 的 Podfile/.xcodeproj、Android 的 AndroidManifest.xml。
+    # 注意 pubspec.yaml 不再单独触发——纯 dart 包也有 pubspec，只有命中
+    # flutter 框架（sdk: flutter）才是移动 app。
+    if ("podfile" in presence) or ("androidmanifest.xml" in presence) or any(
+        # .xcodeproj 是目录：调用方常只传文件路径，按路径段识别。
+        ".xcodeproj/" in p.lower() or p.lower().endswith(".xcodeproj")
+        for p in paths[:_MAX_PATHS_FOR_EXT_COUNT]
+    ):
         project_types.append("mobile_app")
     if framework_set & _DESKTOP_FRAMEWORKS:
         project_types.append("desktop")
