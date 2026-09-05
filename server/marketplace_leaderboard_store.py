@@ -405,7 +405,7 @@ async def create_manual_item(item: dict) -> tuple[dict | None, bool]:
     return row, True
 
 
-async def update_curation(item_id: int, patch: dict) -> dict | None:
+async def update_curation(item_id: int, patch: dict, *, require_verified: bool = False) -> dict | None:
     """管理员收口：资源字段编辑（与市场资源同一套）+ 安装配置 + 状态。
 
     字段直接写列：同步遇到已存在条目时只更新 external_data，不碰资源字段，
@@ -414,6 +414,8 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
     ``status`` 支持 draft/published/hidden：选 published 时执行与批量发布相同
     的分类校验/兜底（installable 且无分类 → 按 external_data 的 board/上游分类
     推导；仍推不出 → 报错）。hidden = 下架但保留（消费侧只读 published）。
+
+    ``require_verified`` 透传给发布兜底的 MCP launch_spec 门禁（软/硬）。
 
     ``sort_order`` 是资源中心排序索引：数字 = 固定位置；null/空 = 清掉（排最后按热度）。
     """

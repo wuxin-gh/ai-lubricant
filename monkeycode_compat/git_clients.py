@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -242,6 +243,20 @@ class Webhook:
 # transport failure or a non-2xx response. The message is always
 # ``f"{method} {url} returned HTTP {status}: {truncated body}"`` — no headers,
 # so a token carried in an ``Authorization`` header cannot appear in it.
+
+
+@asynccontextmanager
+async def _http_session() -> aiohttp.ClientSession:
+    """Context manager yielding a session with the module default timeout.
+
+    MarketplaceGitHub (``github.py``) uses this for release/asset operations
+    instead of the low-level ``_get_json`` etc. (those four handle errors
+    internally; release operations need finer control over 404/422 status).
+    Tests patch ``aiohttp.ClientSession`` to mock network access.
+    """
+    timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        yield session
 
 
 def _short_body(body: Any) -> str:

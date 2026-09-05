@@ -143,11 +143,11 @@ print(response.choices[0].message.content)
 ## 社区交流
 
 欢迎加入交流群反馈问题与使用心得。
-进群领更多免费主流国产大模型资源福利吧
+进群领更多免费资源信息，包括主流国产大模型、内网穿透、域名等等
 
 | 🐧 QQ 交流群 | 💬 微信交流群 |
 | :---: | :---: |
-| <img src="docs-site/assets/screenshots/community/qq-group.png" alt="QQ 交流群二维码" width="250" /> | <img src="docs-site/assets/screenshots/community/wechat-group.png" alt="微信交流群二维码" width="320" /> |
+| <img src="docs-site/assets/screenshots/community/qq-group.png" alt="QQ 交流群二维码" width="250" height="312" /> | <img src="docs-site/assets/screenshots/community/wechat-group.png" alt="微信交流群二维码" width="250" height="312" /> |
 
 ## 鸣谢
 

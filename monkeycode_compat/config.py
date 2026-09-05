@@ -199,11 +199,23 @@ def _derive_main_database_url() -> str:
     because all compat tables are additive ``mc_*`` tables that never clash with
     the main service tables. Returns "" if the main postgres config cannot be
     resolved (compat layer then stays disabled).
+
+    The Tortoise/asyncpg pool defaults to ``maxsize=5`` when the DSN carries no
+    ``maxsize`` query param — a silent cap independent of
+    ``POSTGRES_POOL_MAX_SIZE``. The main service's asyncpg pool reads that env
+    via ``get_postgres_pool_limits()``; without forwarding it here, every
+    ``mc_*`` query routed through Tortoise contends for 5 connections while the
+    raw ``PostgresClient`` pool sits at 20–100. Forward the same limits onto the
+    DSN so both pools share one configured ceiling (caveat: Tortoise parses these
+    only when ``AI_LUBRICANT_DATABASE_URL`` is not explicitly set — an explicit
+    URL still wins and must carry its own ``?maxsize=`` if a larger pool is
+    intended).
     """
     try:
-        from bootstrap_config import get_postgres_config
+        from bootstrap_config import get_postgres_config, get_postgres_pool_limits
 
         pg = get_postgres_config()
+        limits = get_postgres_pool_limits()
     except Exception:
         return ""
     user = quote(str(pg["user"]), safe="")
@@ -211,7 +223,10 @@ def _derive_main_database_url() -> str:
     host = pg["host"]
     port = pg["port"]
     database = pg["database"]
-    return f"asyncpg://{user}:{password}@{host}:{port}/{database}"
+    base = f"asyncpg://{user}:{password}@{host}:{port}/{database}"
+    # Tortoise reads ?maxsize=/?minsize= (see AsyncpgDBClient.__init__); without
+    # these it falls back to maxsize=5/minsize=1 regardless of the main pool.
+    return f"{base}?maxsize={limits['max_size']}&minsize={limits['min_size']}"
 
 
 def load_settings() -> MonkeyCodeCompatSettings:

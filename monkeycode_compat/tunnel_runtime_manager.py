@@ -265,6 +265,10 @@ async def _reconcile_runtime_locked(
     await runtime.refresh_from_db()
     scheme = scheme or await TunnelScheme.get_or_none(id=runtime.scheme_id)
     if scheme is None or not scheme.enabled:
+        # Disabled/deleted scheme: stop the running client too — marking the
+        # runtime failed while leaving the process up would keep the tunnel
+        # live against the admin's intent.
+        await _stop_runtime(runtime)
         runtime.runtime_status = "failed"
         runtime.error = "scheme missing or disabled"
         await runtime.save(update_fields=["runtime_status", "error", "updated_at"])

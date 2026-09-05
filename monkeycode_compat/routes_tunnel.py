@@ -130,6 +130,8 @@ class BindingReq(BaseModel):
     local_host: str = "127.0.0.1"
     # cloudflared managed 模式必填:相对方案根域名的子域名(如 app)。
     subdomain: str | None = None
+    # 用户备注,列表显示。可空。
+    description: str | None = None
 
 
 async def _require_project_write(user: User, project_id: str) -> None:
@@ -157,7 +159,7 @@ async def create_project_tunnel(
         row = await tunnel_service.create_binding(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
-            subdomain=body.subdomain,
+            subdomain=body.subdomain, description=body.description,
             project_id=project_id,
         )
     except TunnelServiceError as exc:
@@ -209,7 +211,7 @@ async def create_tunnel(
         row = await tunnel_service.create_binding(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
-            subdomain=body.subdomain,
+            subdomain=body.subdomain, description=body.description,
             project_id=None,
         )
     except TunnelServiceError as exc:
@@ -235,7 +237,7 @@ async def update_tunnel(
             str(user.id), binding_id,
             scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
-            subdomain=body.subdomain,
+            subdomain=body.subdomain, description=body.description,
         )
     except TunnelServiceError as exc:
         raise _to_http(exc) from exc
@@ -316,7 +318,7 @@ async def create_node_tunnel(
         row = await tunnel_service.create_binding(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
-            subdomain=body.subdomain,
+            subdomain=body.subdomain, description=body.description,
             project_id=None,
         )
     except TunnelServiceError as exc:

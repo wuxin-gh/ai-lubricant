@@ -149,10 +149,21 @@ def _b64(text: str) -> str:
 
 
 async def _stub_blob(monkeypatch, module, text: str):
-    async def fake_get_blob(user_id, project_id, *, role=None, path, ref=""):
-        return {"content": _b64(text), "is_binary": False, "sha": "x"}
+    """Stub ``git_clients.fetch_blob`` so _resolve_submodule_map sees the
+    .gitmodules content without network access.
 
-    monkeypatch.setattr(module.project_service, "get_blob", fake_get_blob)
+    _resolve_submodule_map must NOT go through get_blob（那会因 path 非空
+    再触发子模块识别，死递归），所以这里的桩打在 git_clients 层。
+    """
+
+    async def fake_fetch_blob(platform, full_name, opts, *, path, ref=""):
+        from monkeycode_compat.git_clients import Blob
+
+        if path == ".gitmodules":
+            return Blob(content=_b64(text), is_binary=False, sha="x", size=len(text))
+        return None
+
+    monkeypatch.setattr(module.git_clients, "fetch_blob", fake_fetch_blob)
 
 
 @pytest.mark.asyncio

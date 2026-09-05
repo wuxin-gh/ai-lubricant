@@ -21,7 +21,8 @@ def test_leaderboard_sync_disabled_by_default():
     """没配过的部署必须是关的——绝大多数部署不该去抓外部榜单。"""
     cfg = _normalize({})
     assert cfg["leaderboard_sync_enabled"] is False
-    assert cfg["leaderboard_launch_agent_id"] == 0
+    # 专用 agent 配置已移除（探针替代）；确认字段不再出现
+    assert "leaderboard_launch_agent_id" not in cfg
 
 
 def test_leaderboard_sync_enabled_only_when_explicitly_true():

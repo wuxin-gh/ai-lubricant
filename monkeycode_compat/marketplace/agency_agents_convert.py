@@ -66,18 +66,20 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _FRONT_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):[ \t]*(.*)$")
 _SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
-_last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步"}
-_last_result_zh: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步"}
+_last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步", "logs": []}
+_last_result_zh: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步", "logs": []}
+# 实时进度：同步进行中由前端轮询 last-sync 端点读取。
+_progress: dict[str, Any] = {"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""}
 
 
 def last_result() -> dict[str, Any]:
-    """上次同步结果（英文源）。"""
-    return dict(_last_result)
+    """上次同步结果（英文源）+ 实时进度。"""
+    return {**_last_result, "progress": dict(_progress)}
 
 
 def last_result_zh() -> dict[str, Any]:
-    """上次同步结果（中文源）。"""
-    return dict(_last_result_zh)
+    """上次同步结果（中文源）+ 实时进度。"""
+    return {**_last_result_zh, "progress": dict(_progress)}
 
 
 # ── 源获取：tarball 一次拿全仓，逐文件 raw 要 270+ 个请求 ──────────────────
@@ -449,37 +451,55 @@ async def sync_agency_agents(
     dry_run=True 只转换+校验不落库（管理端先看报告再真同步）。结果存模块级
     ``_last_result`` 供回显；异常向上抛（路由层转 502），但失败也记进 _last_result。
     """
-    global _last_result, _last_result_zh
+    global _last_result, _last_result_zh, _progress
     started = datetime.now(timezone.utc).isoformat()
     result_store = _last_result_zh if repo != SOURCE_REPO else _last_result
+    logs: list[dict[str, str]] = []
+
+    def _log(phase: str, detail: str) -> None:
+        logs.append({"ts": datetime.now(timezone.utc).isoformat(), "phase": phase, "detail": detail})
+
+    # 进入同步态：实时进度可见
+    _progress.update({"running": True, "phase": "fetch", "current": 0, "total": 0, "current_item": ""})
+
     try:
+        _log("fetch", f"拉取 tarball {SOURCE_OWNER}/{repo}@{ref}")
         files = await fetch_source(ref, flush, repo=repo)
+        _log("fetch_ok", f"拿到 {len(files)} 个文件（含 divisions.json + agent .md）")
+        _log("convert", "开始转换 frontmatter → manifest")
+        _progress.update({"phase": "convert"})
         report = convert(
             files, ref=ref, divisions_filter=None,
             version=DEFAULT_VERSION, providers=list(DEFAULT_PROVIDERS),
             repo=repo,
         )
         manifest_by_id = report.pop("manifests")
+        _log("convert_ok", f"转换 {report['converted']} 条，校验失败 {len(report['failed'])}，跳过 {len(report['skipped'])}")
         if dry_run:
-            result = {**report, "ref": ref, "dry_run": True,
-                      "ran_at": started,
-                      "detail": f"dry-run：转换 {report['converted']} 条（未落库）"}
-            result_store.update({"ran_at": started, "ok": not report["failed"], "detail": result["detail"]})
+            detail = f"dry-run：转换 {report['converted']} 条（未落库）"
+            result = {**report, "ref": ref, "dry_run": True, "ran_at": started, "detail": detail}
+            result_store.update({"ran_at": started, "ok": not report["failed"], "detail": detail, "logs": logs})
             return result
-        # 落库：统一进候选池表（marketplace_leaderboard_items），source 标本源——
-        # 与 Agent-Leaderboard 同一条流水线（草稿→核对→发布），来源筛选即 source 列。
-        # ON CONFLICT 只刷 external_data，重同步不冲掉管理员改过的资源字段。
         import marketplace_leaderboard_store as lb_store
 
         source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
         written = 0
         import_failed: list[dict] = []
-        for item_id, manifest in manifest_by_id.items():
+        _log("upsert", f"逐条写入候选池（source={source_name}，board=prompts）")
+        _progress.update({"phase": "upsert", "total": len(manifest_by_id)})
+        for idx, (item_id, manifest) in enumerate(manifest_by_id.items(), start=1):
+            _progress.update({"current": idx, "current_item": item_id})
             try:
                 await lb_store.upsert_item(_manifest_to_leaderboard_item(manifest, source_name))
                 written += 1
             except Exception as exc:  # noqa: BLE001 — 单条失败不影响其余
                 import_failed.append({"id": item_id, "errors": [str(exc)[:200]]})
+                _log("upsert_fail", f"{item_id}: {str(exc)[:150]}")
+        detail = (
+            f"同步 {report['converted']} 条，入库 {written} 条"
+            + (f"；{len(import_failed)} 条失败" if import_failed else "")
+        )
+        _log("done", detail)
         result = {
             **report,
             "ref": ref,
@@ -487,13 +507,14 @@ async def sync_agency_agents(
             "ran_at": started,
             "written": written,
             "import_failed": import_failed,
-            "detail": (
-                f"同步 {report['converted']} 条，入库 {written} 条"
-                + (f"；{len(import_failed)} 条失败" if import_failed else "")
-            ),
+            "detail": detail,
+            "logs": logs,
         }
-        result_store.update({"ran_at": started, "ok": not report["failed"], "detail": result["detail"]})
+        result_store.update({"ran_at": started, "ok": not report["failed"], "detail": detail, "logs": logs})
         return result
     except Exception as exc:  # noqa: BLE001 — 失败也留痕，供回显
-        result_store.update({"ran_at": started, "ok": False, "detail": f"同步失败：{exc}"[:300]})
+        _log("error", str(exc)[:200])
+        result_store.update({"ran_at": started, "ok": False, "detail": f"同步失败：{exc}"[:300], "logs": logs})
         raise
+    finally:
+        _progress.update({"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""})

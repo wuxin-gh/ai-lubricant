@@ -710,6 +710,97 @@ async def test_reconcile_still_retries_transient_failures(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_scheme_bumps_runtime_revisions_for_hot_restart(db, monkeypatch):
+    """Editing a scheme's config must invalidate running clients.
+
+    update_scheme bumps config_revision on every desired-running runtime of
+    the scheme so the reconciler's liveness guards (is_live revision match /
+    node inventory revision match) see the processes as stale and restart
+    them with the new config — the hot-push contract update_scheme's comment
+    has always claimed.
+    """
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="cf", kind="cloudflared",
+        config={"mode": "managed", "api_token": "t", "account_id": "a",
+                "zone_id": "z", "domain": "example.com"},
+        enabled=True,
+    )
+    from monkeycode_compat.models_tunnel import TunnelRuntime
+
+    running_rt = await TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key="k1", kind="cloudflared",
+        desired_state="running", runtime_status="running", config_revision=3,
+    )
+    stopped_rt = await TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="node-1",
+        runtime_key="k2", kind="cloudflared",
+        desired_state="stopped", runtime_status="stopped", config_revision=3,
+    )
+
+    async def fake_notify(*, runtime_id=None, target_id=None):
+        return None
+
+    monkeypatch.setattr(
+        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+    )
+
+    await svc.update_scheme(
+        str(scheme.user_id), str(scheme.id),
+        config={**scheme.config, "api_token": "t2"},
+    )
+    refreshed_run = await TunnelRuntime.get(id=running_rt.id)
+    assert refreshed_run.config_revision == 4, "desired-running runtime must be invalidated"
+    refreshed_stopped = await TunnelRuntime.get(id=stopped_rt.id)
+    assert refreshed_stopped.config_revision == 3, "stopped runtime picks up config on next start; no need to bump"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stops_process_when_scheme_disabled(db, monkeypatch):
+    """A disabled scheme must stop the running client, not just mark failed."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="cf", kind="cloudflared",
+        config={"mode": "managed", "api_token": "t", "account_id": "a",
+                "zone_id": "z", "domain": "example.com"},
+        enabled=False,
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key="k", kind="cloudflared",
+        desired_state="running", runtime_status="running",
+    )
+    stopped: list = []
+
+    async def fake_stop(runtime_arg):
+        stopped.append(1)
+
+    monkeypatch.setattr(rm, "_stop_runtime", fake_stop)
+
+    out = await rm.reconcile_runtime(runtime, scheme)
+    assert stopped, "disabling a scheme must stop its running client"
+    assert out.runtime_status == "failed"
+    assert "disabled" in (out.error or "")
+
+
+def test_is_live_guards_on_revision():
+    """The supervisor's is_live must treat a revision bump as not-live."""
+    from monkeycode_compat.tunnel_supervisor import LocalTunnelSupervisor
+
+    sup = LocalTunnelSupervisor()
+    key = "rt-1"
+    sup._procs[key] = SimpleNamespace(returncode=None)  # fake healthy process
+    sup._revisions[key] = 5
+    assert sup.is_live(key, 5) is True
+    # Same process, but the reconciler (or update_scheme) bumped the revision:
+    # the config it runs is stale, so it must be restarted.
+    assert sup.is_live(key, 6) is False
+    # Unknown runtime / dead process are not live either.
+    assert sup.is_live("other", 1) is False
+    sup._procs[key].returncode = 1
+    assert sup.is_live(key, 5) is False
+
+
+@pytest.mark.asyncio
 async def test_delete_managed_tunnel_removes_dns_then_tunnel(monkeypatch):
     calls: list = []
     _fake_cf_requests(
@@ -1134,6 +1225,38 @@ async def test_create_binding_returns_pending_and_notifies(db, monkeypatch):
     assert row["client_status"] == "pending"
     assert row["desired_state"] == "running"
     assert notified and notified[0]["target_id"] == svc.MAIN_SERVICE_TARGET
+
+
+@pytest.mark.asyncio
+async def test_create_binding_managed_surfaces_public_addr_at_create(db, monkeypatch):
+    """A managed cloudflared binding's public address is the user-chosen hostname
+    behind Cloudflare's edge — fully known at create time. It must be returned
+    immediately so the list shows the URL instead of "地址生成中…" while the
+    runtime asynchronously provisions DNS + starts the connector.
+    """
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="cf-managed", kind="cloudflared",
+        config={
+            "mode": "managed", "api_token": "tok", "account_id": "acc",
+            "zone_id": "zone", "domain": "comic.xin",
+        },
+        enabled=True,
+    )
+
+    async def fake_notify(*, runtime_id=None, target_id=None):
+        return None
+
+    monkeypatch.setattr(
+        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+    )
+
+    row = await svc.create_binding(
+        str(scheme.user_id), scheme_id=str(scheme.id),
+        node_id=svc.MAIN_SERVICE_TARGET, local_port=8000, subdomain="cccc",
+    )
+    assert row["hostname"] == "cccc.comic.xin"
+    assert row["public_addr"] == "https://cccc.comic.xin"
+    assert row["client_status"] == "pending"
 
 
 @pytest.mark.asyncio

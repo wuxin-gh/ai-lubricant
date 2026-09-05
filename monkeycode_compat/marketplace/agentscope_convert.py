@@ -33,11 +33,13 @@ MODULE = "skills"
 DEFAULT_VERSION = "1.0.0"
 
 _FETCH_TIMEOUT = aiohttp.ClientTimeout(total=120)
-_last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步"}
+_last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步", "logs": []}
+# 实时进度：同步进行中由前端轮询 last-sync 端点读取。
+_progress: dict[str, Any] = {"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""}
 
 
 def last_result() -> dict[str, Any]:
-    return dict(_last_result)
+    return {**_last_result, "progress": dict(_progress)}
 
 
 def _now_iso() -> str:
@@ -127,23 +129,39 @@ async def sync_agentscope() -> dict:
     Agent-Leaderboard / agency-agents 同一条草稿→发布流水线，来源筛选即 source 列。
     ON CONFLICT 只刷 external_data，重同步不冲掉管理员改过的资源字段。
     """
-    global _last_result
+    global _last_result, _progress
     ran_at = _now_iso()
+    logs: list[dict[str, str]] = []
+
+    def _log(phase: str, detail: str) -> None:
+        logs.append({"ts": _now_iso(), "phase": phase, "detail": detail})
+
+    # 进入同步态：实时进度可见
+    _progress.update({"running": True, "phase": "init", "current": 0, "total": 0, "current_item": ""})
+
     try:
+        _log("fetch_list", f"分页拉取 {BASE}/api/v1/skills")
+        _progress.update({"phase": "fetch_list", "current_item": ""})
         items = await _fetch_all_skills()
+        _log("fetch_list_ok", f"拉到 {len(items)} 个技能")
+        _progress.update({"phase": "download", "total": len(items)})
         converted = 0
         failed: list[dict] = []
         import marketplace_leaderboard_store as lb_store
 
-        for it in items:
+        _log("download_loop", f"逐个下载 zip + 解析 SKILL.md + 写候选池")
+        for idx, it in enumerate(items, start=1):
             skill_id = str(it.get("id") or "")
             code = str(it.get("skill_code") or skill_id)
+            _progress.update({"current": idx, "current_item": code})
             try:
+                _log("download", f"[{idx}/{len(items)}] {code}：下载 zip")
                 zip_data = await _gh_get_bytes(f"{BASE}/api/v1/skills/{skill_id}/download")
                 name, description, content = _parse_skill_zip(zip_data)
                 category = str(it.get("category_label") or "")
                 tags = [str(t) for t in (it.get("tags") or []) if str(t).strip()]
                 summary = description or str(it.get("description") or "")
+                _log("upsert", f"[{idx}/{len(items)}] {code}：写入候选池（分类={category or '未分类'}）")
                 await lb_store.upsert_item({
                     "source": "agentscope",
                     "board": "skills",
@@ -185,10 +203,15 @@ async def sync_agentscope() -> dict:
                 converted += 1
             except Exception as exc:  # noqa: BLE001
                 failed.append({"id": skill_id, "code": code, "errors": [str(exc)[:200]]})
+                _log("fail", f"[{idx}/{len(items)}] {code}：{str(exc)[:150]}")
             await asyncio.sleep(0.5)  # 限速
         detail = f"同步 {converted} 条，失败 {len(failed)} 条"
-        _last_result = {"ran_at": ran_at, "ok": True, "detail": detail}
-        return {"converted": converted, "failed": failed[:20], "ran_at": ran_at, "detail": detail}
+        _log("done", detail)
+        _last_result.update({"ran_at": ran_at, "ok": True, "detail": detail, "logs": logs})
+        return {"converted": converted, "failed": failed[:20], "ran_at": ran_at, "detail": detail, "logs": logs}
     except Exception as exc:  # noqa: BLE001
-        _last_result = {"ran_at": ran_at, "ok": False, "detail": str(exc)[:200]}
+        _log("error", str(exc)[:200])
+        _last_result.update({"ran_at": ran_at, "ok": False, "detail": str(exc)[:200], "logs": logs})
         raise
+    finally:
+        _progress.update({"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""})

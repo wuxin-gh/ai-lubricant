@@ -32,6 +32,7 @@ class LocalTunnelSupervisor:
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._watchers: dict[str, asyncio.Task] = {}
         self._readers: dict[str, list[asyncio.Task]] = {}
+        self._revisions: dict[str, int] = {}
         self._conf_dir: Path | None = None
         self._started = False
 
@@ -85,6 +86,7 @@ class LocalTunnelSupervisor:
 
         proc = await self._spawn(binary, args, env)
         self._procs[key] = proc
+        self._revisions[key] = revision
         runtime.pid = proc.pid
         runtime.run_id = f"tunnel-runtime:{runtime.id}"
         await runtime.save(update_fields=["pid", "run_id", "updated_at"])
@@ -108,6 +110,7 @@ class LocalTunnelSupervisor:
         if watcher:
             watcher.cancel()
         proc = self._procs.pop(key, None)
+        self._revisions.pop(key, None)
         if proc is None or proc.returncode is not None:
             return
         with contextlib.suppress(ProcessLookupError):
@@ -126,13 +129,16 @@ class LocalTunnelSupervisor:
         Used by the reconciler's fallback scan to skip restarting a healthy
         process. The revision guard ensures a pending reconfigure (the
         reconciler bumped config_revision but has not called start_runtime
-        yet) is treated as not-live so the reconfigure proceeds.
+        yet, or update_scheme bumped it to force a hot restart) is treated as
+        not-live so the reconfigure proceeds.
         """
         key = str(runtime_id)
         proc = self._procs.get(key)
         if proc is None:
             return False
-        return proc.returncode is None
+        if proc.returncode is not None:
+            return False
+        return self._revisions.get(key) == revision
 
     async def _pump(
         self,
@@ -225,6 +231,7 @@ async def _prepare_managed(
 
     for binding in bindings:
         refs = dict(binding.provider_ref or {})
+        changed = False
         if not refs.get("dns_record_id"):
             refs["dns_record_id"] = await cf.create_dns_record(
                 api_token=api_token,
@@ -233,7 +240,16 @@ async def _prepare_managed(
                 hostname=str(binding.hostname or ""),
             )
             binding.provider_ref = refs
-            await binding.save(update_fields=["provider_ref", "updated_at"])
+            changed = True
+        # Backfill the public address for managed bindings that lack it (e.g.
+        # ones created before create_binding surfaced it). The address is fully
+        # determined by the hostname, so this self-heals existing rows on the
+        # next reconcile instead of leaving "地址生成中…" forever.
+        if not binding.public_addr and binding.hostname:
+            binding.public_addr = f"https://{binding.hostname}"
+            changed = True
+        if changed:
+            await binding.save(update_fields=["provider_ref", "public_addr", "updated_at"])
 
     await cf.configure_managed_tunnel(
         api_token=api_token,

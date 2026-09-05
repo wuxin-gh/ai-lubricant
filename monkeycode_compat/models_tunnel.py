@@ -72,6 +72,9 @@ class TunnelBinding(Model):
     local_host = fields.CharField(max_length=128, default="127.0.0.1")
     local_port = fields.IntField()
 
+    # User-entered note shown in the list (e.g. "线上预览"). Optional, nullable.
+    description = fields.TextField(null=True)
+
     # cloudflared managed: resolved FQDN composed from binding subdomain +
     # scheme domain. frpc/npc/quick do not use this column.
     hostname = fields.CharField(max_length=255, null=True)

@@ -28,9 +28,10 @@ import uuid
 from typing import Any
 
 from loguru import logger
+from tortoise.expressions import F
 
 from .masking import mask_secret
-from .models_tunnel import TunnelBinding, TunnelScheme
+from .models_tunnel import TunnelBinding, TunnelScheme, TunnelRuntime
 from .tunnel_allocator import AllocationError, allocate, release
 
 KINDS = ("frpc", "cloudflared", "npc")
@@ -200,6 +201,7 @@ def _binding_dict(row: TunnelBinding) -> dict:
         "node_id": row.node_id,
         "local_host": row.local_host,
         "local_port": row.local_port,
+        "description": row.description,
         "hostname": row.hostname,
         "public_addr": row.public_addr,
         "allocated_value": row.allocated_value,
@@ -257,7 +259,15 @@ async def update_scheme(
         row.enabled = bool(enabled)
     await row.save()
     # Config or enabled-state change: the runtime service must re-render and
-    # restart affected clients. Wake it; never block on the result here.
+    # restart affected clients. Bump every desired-running runtime's
+    # config_revision so the reconciler's liveness guards (in-process is_live
+    # revision match + node inventory revision match) treat the running
+    # processes as stale and restart them with the new config. Stopped runtimes
+    # pick up the new config on next start anyway, so they're left alone. Then
+    # wake it; never block on the result here.
+    await TunnelRuntime.filter(
+        scheme_id=row.id, desired_state="running"
+    ).update(config_revision=F("config_revision") + 1)
     from .tunnel_notify import notify_tunnel_changed
 
     await notify_tunnel_changed(target_id=None)
@@ -351,6 +361,7 @@ async def create_binding(
     local_host: str = "127.0.0.1",
     subdomain: str | None = None,
     project_id: str | None = None,
+    description: str | None = None,
 ) -> dict:
     """Create a binding and return pending; the runtime service starts the client.
 
@@ -372,6 +383,7 @@ async def create_binding(
 
     config = scheme.config or {}
     hostname: str | None = None
+    public_addr_override: str | None = None
     if scheme.kind == "cloudflared" and (config.get("mode") or "quick").strip() == "managed":
         domain = str(config.get("domain") or "").strip().lower().rstrip(".")
         if not domain:
@@ -382,6 +394,11 @@ async def create_binding(
         if str(config.get("zone_id") or "").strip() == "":
             raise TunnelServiceError("invalid_argument", "cloudflared managed scheme missing zone_id")
         hostname = _compose_hostname(subdomain or "", domain)
+        # A managed tunnel's public address is the user-chosen hostname behind
+        # Cloudflare's TLS-terminating edge. It is fully determined at create
+        # time, so surface it now — otherwise the list shows "地址生成中…" until
+        # the runtime happens to provision DNS, which can take seconds or fail.
+        public_addr_override = f"https://{hostname}"
 
     try:
         alloc = await allocate(scheme)
@@ -404,8 +421,9 @@ async def create_binding(
         node_id=resolved_node,
         local_host=local_host or "127.0.0.1",
         local_port=int(local_port),
+        description=(description or "").strip() or None,
         hostname=hostname,
-        public_addr=alloc.get("public_addr"),
+        public_addr=public_addr_override or alloc.get("public_addr"),
         allocated_value=alloc.get("allocated_value"),
         desired_state="running",
         client_status="pending",
@@ -433,6 +451,7 @@ async def update_binding(
     local_port: int,
     local_host: str = "127.0.0.1",
     subdomain: str | None = None,
+    description: str | None = None,
 ) -> dict:
     """Edit a binding's mutable fields; runtime reconciles asynchronously.
 
@@ -481,19 +500,22 @@ async def update_binding(
                 "scheme has no domain configured; edit the scheme and set its root domain first",
             )
         new_hostname = _compose_hostname(subdomain or "", domain)
+        # Keep the advertised address in sync with the (possibly new) hostname.
+        row.public_addr = f"https://{new_hostname}"
         if new_hostname != row.hostname:
             await _drop_binding_dns(row, scheme)
 
     row.node_id = resolved_node
     row.local_host = local_host or "127.0.0.1"
     row.local_port = int(local_port)
+    row.description = (description or "").strip() or None
     row.hostname = new_hostname
     row.desired_state = "running"
     row.client_status = "pending"
     row.error = None
     await row.save(update_fields=[
-        "node_id", "local_host", "local_port", "hostname",
-        "desired_state", "client_status", "error", "updated_at",
+        "node_id", "local_host", "local_port", "hostname", "public_addr",
+        "description", "desired_state", "client_status", "error", "updated_at",
     ])
     logger.info(
         "[tunnel] binding updated: id={} node={} local={}:{} hostname={}",

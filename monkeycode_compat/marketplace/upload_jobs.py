@@ -162,7 +162,14 @@ def mark_done(job_id: str) -> None:
 
 
 def reset_failed_for_retry(job_id: str) -> bool:
-    """重试：把 failed 文件标回 pending，返回是否有可重试的文件。"""
+    """重试：把 failed 文件标回 pending，返回是否有可重试的文件。
+
+    覆盖两种场景：
+    - 常规：某些文件 GitHub 传失败 → 标回 pending，重新传
+    - 特殊：所有文件都 done 但 store.upsert_item 失败（孤儿资产）→ 不需要重传文件，
+      直接重跑 finalizing。此时没有 failed 文件，但 job.status=failed，标回 to_github
+      让 _run_github_transfer 再跑一遍，已 done 的文件会被跳过。
+    """
     job = _jobs.get(job_id)
     if job is None:
         return False
@@ -172,6 +179,9 @@ def reset_failed_for_retry(job_id: str) -> bool:
             f["state"] = "pending"
             f["error"] = ""
             any_reset = True
+    # 所有文件 done 但 job 整体 failed（store 写入失败）：也允许重试
+    if not any_reset and job.get("status") == "failed":
+        any_reset = True
     if any_reset:
         job["status"] = "to_github"
         job["phase"] = "to_github"
