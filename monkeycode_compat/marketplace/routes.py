@@ -371,10 +371,11 @@ async def consumer_mobile_version() -> dict:
 async def consumer_device_control_version() -> dict:
     """设备控制 App（被控端）版本信息：消费侧视图，供「添加设备」弹框拿下载直链。
 
-    与 ``/consumer/mobile-version`` 同构且同样公开（APK 直链本就公开）。只有
-    Android；下载地址指向独立仓库 ai-lubricant-device-control 的 Release 资产。
-    ``android.proxy_download_url`` 是服务端代理下载的站内路径——客户端不一定要
-    能直连 GitHub，优先走它。
+    与 ``/consumer/mobile-version`` 同构且同样公开（APK/IPA 直链本就公开）。
+    Android 为 APK、iOS 为侧载 IPA（不上 App Store，由 iOS 宿主节点安装）；
+    下载地址指向独立仓库 ai-lubricant-device-control 的 Release 资产。
+    ``android/ios.proxy_download_url`` 是服务端代理下载的站内路径（带平台参数）——
+    客户端不一定要能直连 GitHub，优先走它。
     """
     import device_control_release_catalog as dcrc
 
@@ -384,21 +385,26 @@ async def consumer_device_control_version() -> dict:
             snapshot = await dcrc.refresh(publish=False)
         except Exception:
             pass
-    android = dcrc.select_android_asset(snapshot) or {}
+
+    def _platform_block(platform: str) -> dict:
+        asset = dcrc.select_asset(snapshot, platform) or {}
+        return {
+            "version": str(asset.get("version") or snapshot.get("version") or ""),
+            "download_url": str(asset.get("download_url") or ""),
+            "proxy_download_url": (
+                f"/api/v1/marketplace/consumer/download/device-control/{platform}"
+                if asset.get("download_url") else ""
+            ),
+            "digest": str(asset.get("digest") or ""),
+            "size_bytes": int(asset.get("size_bytes") or 0),
+        }
+
     return {
         "version": str(snapshot.get("version") or ""),
         "version_notes": str(snapshot.get("version_notes") or ""),
         "release_tag": str(snapshot.get("release_tag") or ""),
-        "android": {
-            "version": str(android.get("version") or snapshot.get("version") or ""),
-            "download_url": str(android.get("download_url") or ""),
-            "proxy_download_url": (
-                "/api/v1/marketplace/consumer/download/device-control-android"
-                if android.get("download_url") else ""
-            ),
-            "digest": str(android.get("digest") or ""),
-            "size_bytes": int(android.get("size_bytes") or 0),
-        },
+        "android": _platform_block("android"),
+        "ios": _platform_block("ios"),
         "updated_at": str(snapshot.get("updated_at") or ""),
         "stale": bool(snapshot.get("stale")),
     }
@@ -416,7 +422,10 @@ def _proxy_download_path(module: str) -> str:
     return f"/api/v1/marketplace/consumer/download/{module}"
 
 
-async def _proxy_stream_release_asset(url: str, *, filename: str, fallback_size: int = 0) -> StreamingResponse:
+async def _proxy_stream_release_asset(
+    url: str, *, filename: str, media_type: str = "application/vnd.android.package-archive",
+    fallback_size: int = 0,
+) -> StreamingResponse:
     """服务端经市场代理出网拉取发行资产，流式回传客户端（浏览器/手机）。
 
     透传上游 Content-Length（缺失时用发布时记录的 size_bytes 兜底，手机下载进度条
@@ -455,7 +464,7 @@ async def _proxy_stream_release_asset(url: str, *, filename: str, fallback_size:
             headers["Content-Length"] = str(fallback_size)
         return StreamingResponse(
             stream(),
-            media_type="application/vnd.android.package-archive",
+            media_type=media_type,
             headers=headers,
         )
     except BaseException:
@@ -464,36 +473,63 @@ async def _proxy_stream_release_asset(url: str, *, filename: str, fallback_size:
         raise
 
 
-async def _proxy_download_android_apk(catalog_module: str) -> StreamingResponse:
-    """``/consumer/download/{mobile-android|device-control-android}`` 共用实现。"""
-    if catalog_module == "mobile-android":
-        import mobile_release_catalog as mrc
+# 设备控制 App 按「设备类型」分发：android→APK / ios→IPA（侧载包）。
+# 移动控制端只有 Android，沿用固定 mobile-android 路径。
+_DC_PROXY_MEDIA_TYPES = {
+    "android": "application/vnd.android.package-archive",
+    "ios": "application/octet-stream",
+}
 
-        snapshot = await mrc.get_latest_release()
-        if not snapshot.get("version") and not snapshot.get("assets"):
-            try:
-                snapshot = await mrc.refresh(publish=False)
-            except Exception:
-                pass
-        android = mrc.select_android_asset(snapshot) or {}
-        default_name = f"ai-lubricant-{snapshot.get('version')}-android.apk"
-    else:
-        import device_control_release_catalog as dcrc
 
-        snapshot = await dcrc.get_latest_release()
-        if not snapshot.get("version") and not snapshot.get("assets"):
-            try:
-                snapshot = await dcrc.refresh(publish=False)
-            except Exception:
-                pass
-        android = dcrc.select_android_asset(snapshot) or {}
-        default_name = f"device-control-{snapshot.get('version')}-android.apk"
+async def _proxy_download_mobile_android_apk() -> StreamingResponse:
+    """``/consumer/download/mobile-android`` 实现：移动控制端 APK（目前只有 Android）。"""
+    import mobile_release_catalog as mrc
+
+    snapshot = await mrc.get_latest_release()
+    if not snapshot.get("version") and not snapshot.get("assets"):
+        try:
+            snapshot = await mrc.refresh(publish=False)
+        except Exception:
+            pass
+    android = mrc.select_android_asset(snapshot) or {}
     url = str(android.get("download_url") or "")
     if not url:
         raise HTTPException(status_code=404, detail="暂未发布 Android 安装包")
-    filename = str(android.get("filename") or "").replace('"', "") or default_name
+    filename = str(android.get("filename") or "").replace('"', "") or f"ai-lubricant-{snapshot.get('version')}-android.apk"
     return await _proxy_stream_release_asset(
-        url, filename=filename, fallback_size=int(android.get("size_bytes") or 0)
+        url, filename=filename, media_type="application/vnd.android.package-archive",
+        fallback_size=int(android.get("size_bytes") or 0),
+    )
+
+
+async def _proxy_download_device_control(platform: str) -> StreamingResponse:
+    """``/consumer/download/device-control/{platform}`` 实现：按设备类型取资产。
+
+    platform=android 取 APK、platform=ios 取 IPA；其余值 404。
+    """
+    import device_control_release_catalog as dcrc
+
+    if platform not in _DC_PROXY_MEDIA_TYPES:
+        raise HTTPException(status_code=404, detail=f"不支持的设备类型：{platform}")
+    snapshot = await dcrc.get_latest_release()
+    if not snapshot.get("version") and not snapshot.get("assets"):
+        try:
+            snapshot = await dcrc.refresh(publish=False)
+        except Exception:
+            pass
+    asset = dcrc.select_asset(snapshot, platform) or {}
+    url = str(asset.get("download_url") or "")
+    if not url:
+        label = "Android" if platform == "android" else "iOS"
+        raise HTTPException(status_code=404, detail=f"暂未发布 {label} 安装包")
+    default_ext = "apk" if platform == "android" else "ipa"
+    filename = (
+        str(asset.get("filename") or "").replace('"', "")
+        or f"device-control-{snapshot.get('version')}-{platform}.{default_ext}"
+    )
+    return await _proxy_stream_release_asset(
+        url, filename=filename, media_type=_DC_PROXY_MEDIA_TYPES[platform],
+        fallback_size=int(asset.get("size_bytes") or 0),
     )
 
 
@@ -503,13 +539,23 @@ async def consumer_download_mobile_android() -> StreamingResponse:
 
     App 内「检查更新」与「关于 → 下载最新安装包」都走这里；手机不需要能直连 GitHub。
     """
-    return await _proxy_download_android_apk("mobile-android")
+    return await _proxy_download_mobile_android_apk()
+
+
+@router.get("/consumer/download/device-control/{platform}")
+async def consumer_download_device_control(platform: str) -> StreamingResponse:
+    """设备控制 App（被控端）按设备类型代理下载：「添加设备」弹框的下载按钮走这里。
+
+    platform=android 拉 APK、platform=ios 拉 IPA；URL 取自 catalog 快照发布时
+    落库的直链（非用户输入，无 SSRF 面），端点公开——添加设备前就要能下载。
+    """
+    return await _proxy_download_device_control(platform)
 
 
 @router.get("/consumer/download/device-control-android")
 async def consumer_download_device_control_android() -> StreamingResponse:
-    """设备控制 App（被控端，Android）APK 代理下载：「添加设备」弹框的下载按钮走这里。"""
-    return await _proxy_download_android_apk("device-control-android")
+    """旧路径别名（向已部署客户端兼容）：等价于 ``/device-control/android``。"""
+    return await _proxy_download_device_control("android")
 
 
 # ── source config（仓库源 / 同步策略 / 代理）─────────────────────────────────
@@ -1672,12 +1718,14 @@ async def upload_device_control_version(
     download_url: str = Form(""),
     _: User = Depends(_require_admin),
 ) -> dict:
-    """第①阶段：收 APK 或外链地址、识别、暂存，起后台第②阶段发布到独立仓库 Release。
+    """第①阶段：收 APK/IPA 或外链地址、识别、暂存，起后台第②阶段发布到独立仓库 Release。
 
     两种模式二选一（与移动端同口径）：
-    - 文件模式：拖 APK 进来，第②阶段把二进制上传到 ai-lubricant-device-control 仓库
-      的 GitHub Release（tag ``device-control-v<version>``），asset 记 ``download_url``。
-    - URL 模式：填外部下载地址，第②阶段只下载校验 sha256，manifest 记 ``download_url``。
+    - 文件模式：拖 APK/IPA 进来，第②阶段把二进制上传到 ai-lubricant-device-control
+      仓库的 GitHub Release（tag ``device-control-v<version>``），asset 记 ``download_url``。
+      Android（``-android.apk``）与 iOS 侧载包（``-ios.ipa``）可分次上传，同版本自动合并。
+    - URL 模式：填外部下载地址，平台从 URL 文件名识别，第②阶段只下载校验 sha256，
+      manifest 记 ``download_url``。
 
     立即返回 ``{job_id}``，前端轮询 ``/admin/device-control-versions/upload/{job_id}``。
     """
@@ -1698,13 +1746,14 @@ async def upload_device_control_version(
     has_files = bool(files)
     has_url = bool(download_url)
     if has_files and has_url:
-        raise HTTPException(status_code=400, detail="不能同时上传 APK 文件与填写外部下载地址，请二选一")
+        raise HTTPException(status_code=400, detail="不能同时上传安装包文件与填写外部下载地址，请二选一")
     if not has_files and not has_url:
-        raise HTTPException(status_code=400, detail="必须上传 APK 文件，或填写外部 APK 下载地址")
+        raise HTTPException(status_code=400, detail="必须上传安装包文件，或填写外部安装包下载地址")
 
     if has_url:
         if not is_https_url(download_url):
-            raise HTTPException(status_code=400, detail="APK 下载地址必须是 HTTPS URL")
+            raise HTTPException(status_code=400, detail="安装包下载地址必须是 HTTPS URL")
+        # 与校验器同口径：禁止带 token/sig 等可能含凭据的 query 字段入库。
         from .validator import _FORBIDDEN_QUERY_KEYS, _url_query
         leaked = [k for k in _url_query(download_url) if any(n in k.lower() for n in _FORBIDDEN_QUERY_KEYS)]
         if leaked:
@@ -1712,10 +1761,17 @@ async def upload_device_control_version(
                 status_code=400,
                 detail=f"下载地址不得携带可能含 token 的 query 字段: {sorted(set(leaked))}",
             )
+        # URL 文件名必须符合命名契约（device-control-<版本>-android.apk / -ios.ipa）：
+        # 被控端同时支持两个平台，平台只能从文件名识别，无法猜测，故要求文件名可识别。
         from urllib.parse import unquote
-        basename = unquote(download_url.rstrip("/").rsplit("/", 1)[-1]) if "/" in download_url else ""
+        basename = unquote(download_url.rstrip("/").rsplit("/", 1)[-1].split("?", 1)[0]) if "/" in download_url else ""
         url_ident = identify_device_control_asset(basename) if basename else {}
-        if url_ident and url_ident["version"] != version:
+        if not url_ident:
+            raise HTTPException(
+                status_code=400,
+                detail="下载地址文件名必须为 device-control-<版本>-android.apk 或 device-control-<版本>-ios.ipa（用于识别平台）",
+            )
+        if url_ident["version"] != version:
             raise HTTPException(
                 status_code=400,
                 detail=f"下载地址文件名版本「{url_ident['version']}」与填写的版本「{version}」不一致",
@@ -1728,12 +1784,17 @@ async def upload_device_control_version(
     job_id = upload_jobs.create_job(version, [])
 
     if has_url:
+        content_type = (
+            "application/vnd.android.package-archive"
+            if url_ident["platform"] == "android" else "application/octet-stream"
+        )
         files_meta.append({
-            "filename": f"device-control-{version}-android.apk",
-            "platform": "android", "format": "apk",
+            # 文件名即 URL basename：识别出的平台/格式与之一致，下游直接沿用。
+            "filename": basename,
+            "platform": url_ident["platform"], "format": url_ident["format"],
             "role": "device-control-app", "arch": "universal",
             "size": 0, "tmp_path": "",
-            "content_type": "application/vnd.android.package-archive",
+            "content_type": content_type,
             "source": "url", "download_url": download_url,
         })
     else:
@@ -1746,7 +1807,8 @@ async def upload_device_control_version(
                 upload_jobs.cleanup_job(job_id)
                 raise HTTPException(
                     status_code=400,
-                    detail=f"无法识别文件「{filename or '(空)'}」；文件名必须为 device-control-<版本>-android.apk",
+                    detail=(f"无法识别文件「{filename or '(空)'}」；文件名必须为"
+                            "device-control-<版本>-android.apk 或 device-control-<版本>-ios.ipa"),
                 )
             if ident["version"] != version:
                 upload_jobs.cleanup_job(job_id)
@@ -1777,7 +1839,10 @@ async def upload_device_control_version(
                 "filename": filename, "platform": ident["platform"], "format": ident["format"],
                 "role": "device-control-app", "arch": "universal",
                 "size": size, "tmp_path": out_path,
-                "content_type": upload.content_type or "application/vnd.android.package-archive",
+                "content_type": upload.content_type or (
+                    "application/vnd.android.package-archive" if ident["platform"] == "android"
+                    else "application/octet-stream"
+                ),
             })
 
     job = upload_jobs.get_job(job_id)
@@ -1801,10 +1866,11 @@ def _device_control_url_asset(f: dict, digest: str, size: int) -> dict:
 
 
 async def _run_device_control_github_transfer(job_id: str) -> None:
-    """第②阶段后台任务：把 APK 发布到独立仓库 GitHub Release，manifest 落 store。
+    """第②阶段后台任务：把 APK/IPA 发布到独立仓库 GitHub Release，manifest 落 store。
 
     文件模式：创建 ai-lubricant-device-control 仓库的 Release（tag ``device-control-v<version>``），
-    上传 APK 作为 Release asset，manifest 记 ``download_url``（browser_download_url）。
+    上传 APK/IPA 作为 Release asset，manifest 记 ``download_url``（browser_download_url）。
+    同版本分次上传 Android/iOS 时按 platform 合并 assets。
     URL 模式：下载外链校验 sha256，asset 只记 ``download_url``。
     两种模式都只把 manifest 落 store，仓库 version.json 镜像由 publisher 异步推送。
     """
@@ -1893,7 +1959,10 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
                         token=release_repo.github_token,
                         filename=f["filename"],
                         content=data,
-                        content_type=f.get("content_type") or "application/vnd.android.package-archive",
+                        content_type=f.get("content_type") or (
+                            "application/vnd.android.package-archive" if f.get("platform") == "android"
+                            else "application/octet-stream"
+                        ),
                     )
                     new_assets.append(_device_control_release_asset(
                         f, asset_resp, "sha256:" + hashlib.sha256(data).hexdigest(), f["size"],
@@ -1914,13 +1983,14 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
         for asset in new_assets:
             by_key[asset["platform"]] = asset
         merged_assets = list(by_key.values())
+        platforms = sorted({str(a.get("platform")) for a in merged_assets if a.get("platform")})
         manifest = {
             "schema": DEVICE_CONTROL_VERSION_SCHEMA, "id": item_id,
             "kind": "device_control_app_version",
             "name": "device-control", "display_name": f"设备控制 App {version}", "version": version,
             "version_notes": version_notes, "status": status,
             "assets": merged_assets, "release_tag": tag,
-            "category": "device-control-app", "tags": ["device-control", "android"],
+            "category": "device-control-app", "tags": ["device-control", *platforms],
         }
         errors = validate_manifest("device-control-versions", manifest)
         if errors:

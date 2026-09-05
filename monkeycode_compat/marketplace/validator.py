@@ -408,8 +408,9 @@ def validate_mobile_release(data: Any) -> list[str]:
 
 
 # ── 设备控制 App 发行资产识别与校验 ──────────────────────────────────────
-# device-control-<version>-android.apk（被控端 App，独立于移动端控制 App）
-_DEVICE_CONTROL_ASSET_RE = re.compile(r"^device-control-(\d[\w.-]*)-android\.apk$")
+# Android：device-control-<version>-android.apk
+# iOS：device-control-<version>-ios.ipa（侧载包，被控端不上 App Store）
+_DEVICE_CONTROL_ASSET_RE = re.compile(r"^device-control-(\d[\w.-]*)-(android\.apk|ios\.ipa)$")
 
 
 def _is_device_control_version(value: str) -> bool:
@@ -421,12 +422,15 @@ def _is_device_control_version(value: str) -> bool:
 def identify_device_control_asset(filename: str) -> dict:
     """按命名规范识别设备控制 App 发行资产。
 
-    只认 Android APK：device-control-<version>-android.apk
+    只认两种：device-control-<version>-android.apk / device-control-<version>-ios.ipa
     """
     match = _DEVICE_CONTROL_ASSET_RE.match((filename or "").strip())
     if not match:
         return {}
-    return {"platform": "android", "version": match.group(1), "format": "apk"}
+    suffix = match.group(2)
+    if suffix == "android.apk":
+        return {"platform": "android", "version": match.group(1), "format": "apk"}
+    return {"platform": "ios", "version": match.group(1), "format": "ipa"}
 
 
 def validate_device_control_assets(assets: Any) -> list[str]:
@@ -444,7 +448,7 @@ def validate_device_control_assets(assets: Any) -> list[str]:
         if not ident:
             errors.append(
                 f"assets[{index}].filename 不符合设备控制 App 命名规范"
-                f"（应为 device-control-<版本>-android.apk）"
+                f"（应为 device-control-<版本>-android.apk 或 device-control-<版本>-ios.ipa）"
             )
             continue
         if asset.get("platform") != ident["platform"]:

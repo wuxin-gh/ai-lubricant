@@ -4,7 +4,8 @@
 市场管理页上传/删除版本时写这份文件；本模块定期从 GitHub raw 拉取并缓存到
 PostgreSQL，让「添加设备」弹框不必每次都打 GitHub。
 
-只有 Android APK（无 iOS），与移动端控制 App 分离管理（控制端 vs 被控端）。
+Android 为 APK、iOS 为侧载 IPA（被控端不上 App Store，由 iOS 宿主节点经
+go-ios 安装）；与移动端控制 App 分离管理（控制端 vs 被控端）。
 远端失败时保留最后一次成功快照并标记 ``stale``。
 """
 from __future__ import annotations
@@ -56,7 +57,7 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
     raw 更快，也避开 raw/CDN 短暂传播延迟。多实例通过 runtime_sync 广播后从 DB 重载。
 
     payload 里的 asset 带仓库相对路径 ``repo_path``（入仓存储）；落库前按消费侧
-    平台渲染出绝对 ``download_url``，下游（select_android_asset/添加设备弹框）零改动。
+    平台渲染出绝对 ``download_url``，下游（select_asset/添加设备弹框）零改动。
     """
     global _snapshot
     from monkeycode_compat.marketplace import urls
@@ -88,12 +89,22 @@ def _raw_url() -> str:
     return urls.consumer_raw_url("device-control-releases/version.json")
 
 
-def select_android_asset(latest: dict[str, Any]) -> dict[str, Any] | None:
-    """从 version.json 选出 Android APK 资产；没有返回 None。"""
+def select_asset(latest: dict[str, Any], platform: str) -> dict[str, Any] | None:
+    """从 version.json 选出指定平台（android=APK / ios=IPA）的资产；没有返回 None。"""
     for asset in (latest.get("assets") or []):
-        if isinstance(asset, dict) and asset.get("platform") == "android":
+        if isinstance(asset, dict) and asset.get("platform") == platform:
             return asset
     return None
+
+
+def select_android_asset(latest: dict[str, Any]) -> dict[str, Any] | None:
+    """从 version.json 选出 Android APK 资产；没有返回 None。"""
+    return select_asset(latest, "android")
+
+
+def select_ios_asset(latest: dict[str, Any]) -> dict[str, Any] | None:
+    """从 version.json 选出 iOS IPA 资产；没有返回 None。"""
+    return select_asset(latest, "ios")
 
 
 def _clean_version(value: Any) -> str:

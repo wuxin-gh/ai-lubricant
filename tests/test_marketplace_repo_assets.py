@@ -580,6 +580,94 @@ def test_device_control_upload_transfer_writes_apk_into_release(monkeypatch, tmp
     upload_jobs.cleanup_job(job_id)
 
 
+def test_device_control_ios_ipa_publishes_and_merges_by_platform(monkeypatch, tmp_path):
+    """iOS 发布：IPA 走同一 Release（tag device-control-v<版本>）；同版本分次上传
+    Android/iOS 时按 platform 合并，manifest tags 带上两个平台。"""
+    from monkeycode_compat.marketplace import upload_jobs
+    from monkeycode_compat.marketplace import routes as mp_routes
+    from monkeycode_compat.marketplace import github as mp_github
+    from monkeycode_compat.marketplace import release_repos
+    from monkeycode_compat.marketplace.validator import (
+        identify_device_control_asset,
+        validate_device_control_assets,
+    )
+    import marketplace_store as store
+
+    # 识别与校验：android.apk / ios.ipa 两种命名，平台互斥不重复。
+    assert identify_device_control_asset("device-control-0.2.0-ios.ipa") == {
+        "platform": "ios", "version": "0.2.0", "format": "ipa",
+    }
+    assert identify_device_control_asset("device-control-0.2.0-android.apk") == {
+        "platform": "android", "version": "0.2.0", "format": "apk",
+    }
+    assert identify_device_control_asset("device-control-0.2.0-ios.apk") == {}
+    assert validate_device_control_assets([
+        {"filename": "device-control-0.2.0-android.apk", "platform": "android", "format": "apk",
+         "download_url": "https://github.com/x/y/releases/download/t/a.apk", "digest": _SHA, "size_bytes": 6},
+        {"filename": "device-control-0.2.0-ios.ipa", "platform": "ios", "format": "ipa",
+         "download_url": "https://github.com/x/y/releases/download/t/a.ipa", "digest": _SHA, "size_bytes": 7},
+    ]) == []
+
+    monkeypatch.setattr(upload_jobs, "tmp_dir", lambda job_id: str(tmp_path / job_id))
+    files = [{
+        "filename": "device-control-0.2.0-ios.ipa", "role": "device-control-app",
+        "platform": "ios", "arch": "universal", "format": "ipa", "data": b"IPA-dc",
+    }]
+    job_id = _make_upload_job("0.2.0", files)
+
+    uploaded: dict[str, bytes] = {}
+
+    async def fake_get_release_by_tag(owner, repo, token, tag):
+        # 同版本已发过 android：Release 已存在（复用，不新建）。
+        return {"upload_url": "https://uploads.github.com/repos/test/repo/releases/9/assets{?name,label}",
+                "assets": [{"name": "device-control-0.2.0-android.apk"}]}
+
+    async def fake_upload_release_asset(upload_url, token, filename, content, content_type="application/octet-stream"):
+        uploaded[filename] = content
+        return {"browser_download_url": f"https://github.com/test/repo/releases/download/device-control-v0.2.0/{filename}", "size": len(content)}
+
+    monkeypatch.setattr(mp_github, "get_release_by_tag", fake_get_release_by_tag)
+
+    async def fail_create_release(*a, **kw):
+        raise AssertionError("Release 已存在，不应新建")
+
+    monkeypatch.setattr(mp_github, "create_release", fail_create_release)
+    monkeypatch.setattr(mp_github, "upload_release_asset", fake_upload_release_asset)
+    monkeypatch.setattr(mp_routes, "_client", lambda: _FakeRepoClient())
+    monkeypatch.setattr(release_repos, "load_device_control_release_repo", lambda: release_repos.ReleaseRepoSettings(
+        repo_url="https://github.com/wuxin-gh/ai-lubricant-device-control",
+        github_owner="wuxin-gh", github_repo="ai-lubricant-device-control", github_token="t",
+    ))
+
+    stored: dict = {}
+    # store 里已有同版本的 android 资产（上一轮上传）。
+    android_asset = {
+        "filename": "device-control-0.2.0-android.apk", "platform": "android", "format": "apk",
+        "download_url": "https://github.com/test/repo/releases/download/device-control-v0.2.0/device-control-0.2.0-android.apk",
+        "digest": _SHA, "size_bytes": 6,
+    }
+    stored[("device-control-versions", "device-control-0.2.0")] = {"manifest": {
+        "schema": "ai-lubricant.device-control-version/v1", "id": "device-control-0.2.0",
+        "kind": "device_control_app_version", "name": "device-control", "display_name": "设备控制 App 0.2.0",
+        "version": "0.2.0", "version_notes": "note", "status": "published",
+        "assets": [android_asset], "release_tag": "device-control-v0.2.0",
+        "category": "device-control-app", "tags": ["device-control", "android"],
+    }}
+    monkeypatch.setattr(store, "get_item", _fake_store_get_item(stored))
+    monkeypatch.setattr(store, "upsert_item", _fake_store_upsert_item(stored))
+
+    asyncio.run(mp_routes._run_device_control_github_transfer(job_id))
+
+    assert upload_jobs.get_job(job_id)["status"] == "done", upload_jobs.get_job(job_id)
+    assert uploaded["device-control-0.2.0-ios.ipa"] == b"IPA-dc"
+    manifest = stored[("device-control-versions", "device-control-0.2.0")]["manifest"]
+    by_platform = {a["platform"]: a for a in manifest["assets"]}
+    assert set(by_platform) == {"android", "ios"}
+    assert by_platform["ios"]["download_url"].endswith("device-control-0.2.0-ios.ipa")
+    assert manifest["tags"] == ["device-control", "android", "ios"]
+    upload_jobs.cleanup_job(job_id)
+
+
 # ── 资源中心代理下载（/consumer/download/*）───────────────────────────────────
 
 
@@ -659,7 +747,8 @@ def test_consumer_proxy_download_streams_release_asset(monkeypatch):
 
 
 def test_consumer_proxy_download_device_control_streams(monkeypatch):
-    """/consumer/download/device-control-android：被控端 APK 同口径代理下载。"""
+    """/consumer/download/device-control/{platform}：被控端 APK 走 platform=android，
+    同口径代理下载；旧路径 device-control-android 仍是它的别名。"""
     from monkeycode_compat.marketplace import routes as mp_routes
     import device_control_release_catalog as dcrc
     import providers.proxy_manager as pm
@@ -683,11 +772,63 @@ def test_consumer_proxy_download_device_control_streams(monkeypatch):
     mgr = _FakeProxyManager(resp)
     monkeypatch.setattr(pm, "get_proxy_manager", lambda: mgr)
 
-    response = asyncio.run(mp_routes.consumer_download_device_control_android())
+    response = asyncio.run(mp_routes.consumer_download_device_control("android"))
+    assert response.media_type == "application/vnd.android.package-archive"
     assert response.headers["content-length"] == "6"
     assert response.headers["content-disposition"] == 'attachment; filename="device-control-0.1.0-android.apk"'
     assert asyncio.run(_drain_body(response)) == b"PK-dc!"
     assert resp.closed  # 流读完上游连接已归还
+    # 旧固定路径别名仍指向 android。
+    legacy = asyncio.run(mp_routes.consumer_download_device_control_android())
+    assert legacy.headers["content-disposition"] == 'attachment; filename="device-control-0.1.0-android.apk"'
+
+
+def test_consumer_proxy_download_device_control_ios_ipa(monkeypatch):
+    """/consumer/download/device-control/ios：设备类型参数选 iOS 侧载 IPA，
+    media_type 用通用字节流，文件名/兜底长度取发布记录。"""
+    from monkeycode_compat.marketplace import routes as mp_routes
+    import device_control_release_catalog as dcrc
+    import providers.proxy_manager as pm
+
+    url = "https://github.com/test/repo/releases/download/device-control-v0.1.0/device-control-0.1.0-ios.ipa"
+    snapshot = _snapshot_with_android(url)
+    snapshot["assets"][0] = {
+        "filename": "device-control-0.1.0-ios.ipa", "platform": "ios", "format": "ipa",
+        "download_url": url, "digest": _SHA, "size_bytes": 42,
+    }
+
+    async def fake_latest():
+        return snapshot
+
+    async def fake_refresh(publish=True):
+        return snapshot
+
+    monkeypatch.setattr(dcrc, "get_latest_release", fake_latest)
+    monkeypatch.setattr(dcrc, "refresh", fake_refresh)
+
+    resp = _FakeProxyResp(body=b"IPA!", headers={"Content-Length": "4"})
+    mgr = _FakeProxyManager(resp)
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: mgr)
+
+    response = asyncio.run(mp_routes.consumer_download_device_control("ios"))
+    assert response.media_type == "application/octet-stream"
+    assert response.headers["content-length"] == "4"
+    assert response.headers["content-disposition"] == 'attachment; filename="device-control-0.1.0-ios.ipa"'
+    assert asyncio.run(_drain_body(response)) == b"IPA!"
+    # 未发布该平台时不误回另一平台的包；未知平台 404。
+    snapshot["assets"] = [snapshot["assets"][0].copy() | {"platform": "android", "filename": "device-control-0.1.0-android.apk"}]
+    try:
+        asyncio.run(mp_routes.consumer_download_device_control("ios"))
+        raised, status = False, 0
+    except Exception as exc:
+        raised, status = True, getattr(exc, "status_code", 0)
+    assert raised and status == 404
+    try:
+        asyncio.run(mp_routes.consumer_download_device_control("harmonyos"))
+        raised, status = False, 0
+    except Exception as exc:
+        raised, status = True, getattr(exc, "status_code", 0)
+    assert raised and status == 404
 
 
 def test_consumer_proxy_download_without_release_returns_404(monkeypatch):
@@ -748,7 +889,10 @@ def test_consumer_version_includes_proxy_download_url(monkeypatch):
     monkeypatch.setattr(dcrc, "get_latest_release", fake_latest)
     monkeypatch.setattr(dcrc, "refresh", fake_refresh)
     payload = asyncio.run(mp_routes.consumer_device_control_version())
-    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/device-control-android"
+    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/device-control/android"
+    # device-control 现在带 ios 块（侧载 IPA，与 android 同字段）；未发布 iOS 时 download_url 为空。
+    assert "ios" in payload
+    assert payload["ios"]["proxy_download_url"] == ""
 
 
 # ── 移动端 URL 模式（外链 APK 不入仓，绕开 GitHub API 大文件限制） ─────────────
