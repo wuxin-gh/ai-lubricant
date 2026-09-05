@@ -4,7 +4,7 @@
 
 - 语言：扩展名计数分布 → 占比 → 主语言（树被截断时的清单回退）
 - 框架：根清单文件内容里的依赖指纹（requirements/pyproject/package.json/go.mod…）
-- 项目形态：web 前后端 / 移动 app / 桌面 / 库 / CLI / 容器化
+- 项目形态：web 前后端 / 移动（ios/android/mobile_app）/ 桌面 / 库 / CLI / 容器化
 - truncated：路径数超阈值（上游树分页静默截断的边界）或取数预算耗尽时提示
   「结果可能不完整」，宁可警告不静默漏判
 
@@ -388,17 +388,25 @@ async def detect_stack(
         project_types.append("web_backend")
     if framework_set & _FRONTEND_FRAMEWORKS:
         project_types.append("web_frontend")
-    # 移动端框架（Expo 托管工作流常无 AndroidManifest.xml，靠框架兜底）。
-    if framework_set & _MOBILE_FRAMEWORKS:
-        project_types.append("mobile_app")
-    # 原生工程证据：iOS 的 Podfile/.xcodeproj、Android 的 AndroidManifest.xml。
-    # 注意 pubspec.yaml 不再单独触发——纯 dart 包也有 pubspec，只有命中
-    # flutter 框架（sdk: flutter）才是移动 app。
-    if ("podfile" in presence) or ("androidmanifest.xml" in presence) or any(
-        # .xcodeproj 是目录：调用方常只传文件路径，按路径段识别。
+    # 移动端：原生工程证据进一步区分 ios / android 平台（RN/Flutter 两端
+    # 目录都有 → 双标签）；Expo 托管工作流常无原生目录，靠框架兜底成泛化的
+    # mobile_app。iOS：Podfile/.xcodeproj/.xcworkspace/.storyboard/.xib；
+    # Android：AndroidManifest.xml（所有 android 工程必有）。
+    # 注意 pubspec.yaml 不单独触发——纯 dart 包也有 pubspec。
+    android = "androidmanifest.xml" in presence
+    ios = ("podfile" in presence) or any(
+        # .xcodeproj/.xcworkspace 是目录：调用方常只传文件路径，按路径段识别。
         ".xcodeproj/" in p.lower() or p.lower().endswith(".xcodeproj")
+        or ".xcworkspace/" in p.lower() or p.lower().endswith(".xcworkspace")
+        or p.lower().endswith((".storyboard", ".xib"))
         for p in paths[:_MAX_PATHS_FOR_EXT_COUNT]
-    ):
+    )
+    if ios or android:
+        if ios:
+            project_types.append("ios")
+        if android:
+            project_types.append("android")
+    elif framework_set & _MOBILE_FRAMEWORKS:
         project_types.append("mobile_app")
     if framework_set & _DESKTOP_FRAMEWORKS:
         project_types.append("desktop")
