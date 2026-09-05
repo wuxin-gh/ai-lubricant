@@ -25,6 +25,7 @@ nodes/runtime/javascript/dist/
 
 # local scratch / runtime artifacts
 .chrome-tmp/
+.chrome-footer-check/
 _cr_profile/
 logs/
 _real_shot.png
@@ -50,8 +51,9 @@ dist/
 .codegraph/
 .opencode/
 
-# 本地脚本工具（个人临时脚本，不入库）
-script/
+# 本地脚本工具（个人临时脚本，不入库）；publish_github.sh 是标准发布工具，例外入库
+script/*
+!script/publish_github.sh
 scripts/
 # agency-agents 转换脚本的源缓存与产物（script/convert_agency_agents.py 可重建）
 data/agency-agents-src/

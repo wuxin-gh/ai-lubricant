@@ -1169,6 +1169,6 @@ class Config:
         return defaults
 
 
-# 兼容旧代码
+# 兼容旧代码（tool_url 已无使用方；默认值不再指向内网地址）
 is_debug = Config.is_debug()
-tool_url = os.getenv("TOOL_URL", "http://10.31.2.56:14828")
+tool_url = os.getenv("TOOL_URL", "")
