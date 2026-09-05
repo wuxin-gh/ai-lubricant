@@ -273,6 +273,13 @@ async def _reconcile_runtime_locked(
         else:
             await _start_node(runtime, scheme, bindings, revision)
     except Exception as exc:  # noqa: BLE001
+        # Surface the real provisioning failure to the log — without this the
+        # reconciler swallows the exception into runtime.error (DB only), so the
+        # admin sees only the symptom (e.g. a reclaim INFO line) every 45s tick
+        # and never the cause (DNS 403, bad token, spawn failure, ...).
+        logger.error(
+            "[tunnel] runtime {} start failed: {}", runtime.id, exc
+        )
         runtime.runtime_status = "failed"
         runtime.error = str(exc)[:500]
         await runtime.save(update_fields=["runtime_status", "error", "updated_at"])

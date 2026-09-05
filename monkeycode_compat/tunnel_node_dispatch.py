@@ -510,6 +510,9 @@ async def _dispatch_cloudflared_managed(binding: TunnelBinding, scheme: TunnelSc
             }
             provisioned_now = True
     except cf.CloudflareError as exc:
+        logger.warning(
+            "[tunnel] binding {} cloudflare provisioning failed: {}", binding.id, exc
+        )
         binding.client_status = "failed"
         binding.error = f"cloudflare provisioning failed: {exc}"[:500]
         return

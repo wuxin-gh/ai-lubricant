@@ -148,11 +148,19 @@ async def create_dns_record(
         if not record_id:
             raise CloudflareError("create DNS record: response missing record id")
         return record_id
-    except CloudflareError:
+    except CloudflareError as exc:
         record_id = await _find_dns_record_for_tunnel(
             api_token=api_token, zone_id=zone_id, hostname=hostname, tunnel_id=tunnel_id
         )
         if not record_id:
+            if "HTTP 403" in str(exc):
+                # The account-level tunnel endpoints succeeded, so the token is
+                # active — a 403 here means the zone-scoped DNS permission is
+                # missing. Say so instead of the bare "Authentication error".
+                raise CloudflareError(
+                    f"{exc} (the API token likely lacks Zone->DNS->Edit "
+                    "permission for this zone)"
+                ) from exc
             raise
         logger.info(
             "[tunnel] dns record for {} already exists, reusing {}", hostname, record_id
