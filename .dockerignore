@@ -38,8 +38,8 @@ build/AiLubricant/
 .tmp-guard-test/
 
 # 运行时产物（无 git 跟踪内容，由 docker-compose 命名卷持久化，不烘焙进镜像）。
-# 注意 data/ 不排除：data/agent-resources 技能归档与 data/agents 示例数据是
-# git 跟踪的种子内容，需随镜像发布（命名卷首次挂载时会从镜像拷入）。
+# 注意 data/ 不排除：本地构建时 data/agent-resources 技能归档与 data/agents
+# 示例数据仍在构建上下文里随镜像拷入（data/ 已不入 git，仅本地使用）。
 logs/
 deleted_backups/
 agent/attachments/

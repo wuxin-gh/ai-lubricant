@@ -1,8 +1,0 @@
-# Agent Memory Index
-
-## SOP
-- **Browser Sop**: sop/browser_sop.md
-- **Goal Hive Sop**: sop/goal_hive_sop.md
-- **Memory Management Sop**: sop/memory_management_sop.md
-- **Readme**: sop/README.md
-- **Scheduled Task Sop**: sop/scheduled_task_sop.md

@@ -55,9 +55,8 @@ dist/
 script/*
 !script/publish_github.sh
 scripts/
-# agency-agents 转换脚本的源缓存与产物（script/convert_agency_agents.py 可重建）
-data/agency-agents-src/
-data/agency-agents-prompts/
+# data/ 全部为本地使用的数据（运行时记忆/技能归档/内置 SOP/市场转换缓存），不入库不上传
+data/
 # 本地虚拟环境与 Cloudflare Pages 本地状态（可重建，不入库）
 .venv/
 .wrangler/
