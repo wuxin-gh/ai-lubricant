@@ -69,15 +69,15 @@ ensure_remote() { # $1=仓库路径 $2=URL
     fi)
 }
 
-require_clean() { # $1=仓库路径（用于报错信息）
-  if [ -n "$(git status --porcelain)" ]; then
-    echo "✗ $1 有未提交改动，请先提交或贮藏后再发布。" >&2
+require_clean() { # $1=仓库路径 $2=名称（用于报错信息）
+  if [ -n "$(git -C "$1" status --porcelain)" ]; then
+    echo "✗ $2 有未提交改动，请先提交或贮藏后再发布。" >&2
     exit 1
   fi
 }
 
 # ── 第 0 步：主仓工作树必须干净 ───────────────────────────────────────────
-require_clean "主仓"
+require_clean . "主仓"
 
 # ── 第 1 步：各 submodule —— 当前 HEAD 树发布为 GitHub main ────────────────
 declare -A PUB_SHA
@@ -86,36 +86,34 @@ for path in node_server nodes user-frontend mobile device-control; do
   url="${GH_BASE}/${repo}.git"
   ensure_remote "$path" "$url"
 
-  (
-    cd "$path"
-    require_clean "$path"
-    orig_branch="$(git rev-parse --abbrev-ref HEAD)"
+  require_clean "$path" "$path"
+  orig_branch="$(git -C "$path" rev-parse --abbrev-ref HEAD)"
 
-    if git show-ref --verify --quiet "refs/heads/${PUB}"; then
-      # 已有发布分支：把当前 HEAD 的树重放到发布分支之上（新快照 commit）
-      git checkout -q "$PUB"
-      git read-tree --reset -u "$orig_branch"
-    else
-      # 首次发布：orphan 分支，无任何历史
-      git checkout -q --orphan "$PUB"
-      git rm -rq --cached . 2>/dev/null || true
-      git add -A
-    fi
+  if git -C "$path" show-ref --verify --quiet "refs/heads/${PUB}"; then
+    # 已有发布分支：把当前 HEAD 的树重放到发布分支之上（新快照 commit）
+    git -C "$path" checkout -q "$PUB"
+    git -C "$path" read-tree --reset -u "$orig_branch"
+  else
+    # 首次发布：orphan 分支，无任何历史
+    git -C "$path" checkout -q --orphan "$PUB"
+    git -C "$path" rm -rq --cached . 2>/dev/null || true
+    git -C "$path" add -A
+  fi
 
-    if git diff --cached --quiet; then
-      echo "· $path 快照无变化，跳过 commit"
-    else
-      git commit -qm "release snapshot from ${orig_branch} @ $(git rev-parse --short "$orig_branch")"
-    fi
-    PUB_SHA[$path]="$(git rev-parse HEAD)"
+  if git -C "$path" diff --cached --quiet; then
+    echo "· $path 快照无变化，跳过 commit"
+  else
+    git -C "$path" commit -qm "release snapshot from ${orig_branch} @ $(git -C "$path" rev-parse --short "$orig_branch")"
+  fi
+  # 注意：必须在子 shell 外赋值，否则 PUB_SHA 不出 {} 范围（历史 bug：曾用 ( ... ) 包裹整个块致变量丢失）
+  PUB_SHA[$path]="$(git -C "$path" rev-parse HEAD)"
 
-    push_with_retry "$REMOTE" "${PUB}:main"
-    if [ -n "$RELEASE_TAG" ]; then
-      git tag -f "$RELEASE_TAG" "$PUB"
-      push_with_retry -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
-    fi
-    git checkout -q "$orig_branch"
-  )
+  ( cd "$path" && push_with_retry "$REMOTE" "${PUB}:main" )
+  if [ -n "$RELEASE_TAG" ]; then
+    git -C "$path" tag -f "$RELEASE_TAG" "$PUB"
+    ( cd "$path" && push_with_retry -f "$REMOTE" "refs/tags/${RELEASE_TAG}" )
+  fi
+  git -C "$path" checkout -q "$orig_branch"
 done
 
 # ── 第 2 步：主仓 —— 组装发布快照（改 .gitmodules + submodule 指针）──────
@@ -160,6 +158,7 @@ if [ -n "$RELEASE_TAG" ]; then
 fi
 
 git checkout -q master
+git submodule sync --quiet 2>/dev/null || true
 git submodule update --init --quiet
 for path in node_server nodes user-frontend mobile device-control; do
   (cd "$path" && git remote set-url "$REMOTE" "${GH_BASE}/${SUBS[$path]}.git" 2>/dev/null || true)
