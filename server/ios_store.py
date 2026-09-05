@@ -1,9 +1,11 @@
-"""iOS 签名配置与 WDA 产物存储（Stage 3）。
+"""iOS 签名配置存储（Stage 3）。
 
 签名材料（App Store Connect p8 / p12+mobileprovision）服务端托管，job 启动时
 经 TLS NodeConnect 一次性下发到节点；secret_data 永不回显（GET 仅返 id/name/kind）。
 
-WDA artifact 由用户/管理员上传，sha256 去重，全节点共享。
+WDA 产物不再单独入库——prepare 时从市场 device-control iOS 发行版解析 GitHub
+Release 直链，宿主节点经自身出口代理下载后重签安装（见 routes_ios.prepare_wda）。
+``ios_wda_artifacts`` 表保留建表语句以防已部署库报错，但已无 API/store 引用。
 """
 from __future__ import annotations
 
@@ -103,104 +105,4 @@ async def delete_signing_profile(profile_id: int, owner_user_id: str) -> bool:
             profile_id,
             owner_user_id,
         )
-        return result.split()[-1] != "0"
-
-
-async def create_wda_artifact(
-    owner_user_id: str | None,
-    name: str,
-    version: str,
-    sha256: str,
-    size_bytes: int,
-    storage_path: str,
-) -> dict:
-    """Create a WDA artifact record (owner_user_id=None for global artifacts)."""
-    async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO ios_wda_artifacts (owner_user_id, name, version, sha256, size_bytes, storage_path)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (sha256) DO UPDATE SET
-                name = EXCLUDED.name,
-                version = EXCLUDED.version,
-                size_bytes = EXCLUDED.size_bytes,
-                storage_path = EXCLUDED.storage_path
-            RETURNING id, owner_user_id, name, version, sha256, size_bytes, storage_path, created_at
-            """,
-            owner_user_id,
-            name,
-            version,
-            sha256,
-            size_bytes,
-            storage_path,
-        )
-        return dict(row)
-
-
-async def get_wda_artifact(artifact_id: int) -> dict | None:
-    """Retrieve one WDA artifact by id."""
-    async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT id, owner_user_id, name, version, sha256, size_bytes, storage_path, created_at
-            FROM ios_wda_artifacts
-            WHERE id = $1
-            """,
-            artifact_id,
-        )
-        return dict(row) if row else None
-
-
-async def get_wda_artifact_by_sha256(sha256: str) -> dict | None:
-    """Retrieve one WDA artifact by sha256."""
-    async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT id, owner_user_id, name, version, sha256, size_bytes, storage_path, created_at
-            FROM ios_wda_artifacts
-            WHERE sha256 = $1
-            """,
-            sha256,
-        )
-        return dict(row) if row else None
-
-
-async def list_wda_artifacts(owner_user_id: str | None = None) -> list[dict]:
-    """List WDA artifacts (owner_user_id=None returns all visible to the user)."""
-    async with PostgresClient.pool.acquire() as conn:
-        if owner_user_id is not None:
-            rows = await conn.fetch(
-                """
-                SELECT id, owner_user_id, name, version, sha256, size_bytes, storage_path, created_at
-                FROM ios_wda_artifacts
-                WHERE owner_user_id = $1 OR owner_user_id IS NULL
-                ORDER BY created_at DESC
-                """,
-                owner_user_id,
-            )
-        else:
-            rows = await conn.fetch(
-                """
-                SELECT id, owner_user_id, name, version, sha256, size_bytes, storage_path, created_at
-                FROM ios_wda_artifacts
-                WHERE owner_user_id IS NULL
-                ORDER BY created_at DESC
-                """
-            )
-        return [dict(r) for r in rows]
-
-
-async def delete_wda_artifact(artifact_id: int, owner_user_id: str | None = None) -> bool:
-    """Delete a WDA artifact (owner_user_id=None allows admin deletion)."""
-    async with PostgresClient.pool.acquire() as conn:
-        if owner_user_id is not None:
-            result = await conn.execute(
-                "DELETE FROM ios_wda_artifacts WHERE id = $1 AND owner_user_id = $2",
-                artifact_id,
-                owner_user_id,
-            )
-        else:
-            result = await conn.execute(
-                "DELETE FROM ios_wda_artifacts WHERE id = $1", artifact_id
-            )
         return result.split()[-1] != "0"

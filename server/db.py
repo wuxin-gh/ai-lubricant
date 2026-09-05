@@ -2389,11 +2389,11 @@ class PostgresClient:
                 "ON ios_signing_profiles(owner_user_id)"
             )
 
-            # ── iOS WDA 产物库（Stage 3：预构建 WDA artifact 托管与复用） ──
-            # 用户/管理员上传预构建的 WebDriverAgent .ipa（未签名），服务端存储并计算
-            # sha256，所有节点引用下载+校验。artifact 不含签名（签名一律走 go-ios ASC
-            # 路径或手动 p12，任意 OS 均可），避免把 Apple 凭据绑在构建机上。
-            # owner_user_id 控制可见性（团队共享产物由管理员上传，owner 置空表全局可见）。
+            # ── iOS WDA 产物库（已下线，保留建表防已部署库报错） ──
+            # WDA 产物不再单独入库：prepare_wda 改从市场 device-control iOS 发行版
+            # 解析 GitHub Release 直链 + sha256，宿主节点经自身出口代理下载后重签
+            # 安装（见 routes_ios.prepare_wda / routes_build）。本表已无 API/store 引用，
+            # 仅保留 CREATE TABLE IF NOT EXISTS 以兼容已部署库；存量数据可后续手动清理。
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS ios_wda_artifacts (
                     id BIGSERIAL PRIMARY KEY,
