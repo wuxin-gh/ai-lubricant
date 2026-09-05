@@ -46,6 +46,19 @@ GITEA_PREFIX="${GITEA_PREFIX:-$(git remote get-url origin | sed 's#ai-lubricant\
 
 # ── 工具函数 ──────────────────────────────────────────────────────────────
 
+push_with_retry() { # $@ = git push 参数。GitHub 连接常被代理/网络重置，重试至多 5 次。
+  local attempt=1
+  until git push "$@"; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 5 ]; then
+      echo "✗ 推送重试 5 次仍失败：git push $*" >&2
+      return 1
+    fi
+    echo "· 推送失败（第 $((attempt - 1)) 次），5 秒后重试…" >&2
+    sleep 5
+  done
+}
+
 ensure_remote() { # $1=仓库路径 $2=URL
   local path="$1" url="$2"
   (cd "$path"
@@ -96,10 +109,10 @@ for path in node_server nodes user-frontend mobile device-control; do
     fi
     PUB_SHA[$path]="$(git rev-parse HEAD)"
 
-    git push "$REMOTE" "${PUB}:main"
+    push_with_retry "$REMOTE" "${PUB}:main"
     if [ -n "$RELEASE_TAG" ]; then
       git tag -f "$RELEASE_TAG" "$PUB"
-      git push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
+      push_with_retry -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
     fi
     git checkout -q "$orig_branch"
   )
@@ -139,11 +152,11 @@ else
 fi
 
 # ── 第 3 步：推送 + 恢复开发状态 ──────────────────────────────────────────
-git push "$REMOTE" "${PUB}:main"
+push_with_retry "$REMOTE" "${PUB}:main"
 
 if [ -n "$RELEASE_TAG" ]; then
   git tag -f "$RELEASE_TAG" "$PUB"
-  git push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
+  push_with_retry -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
 fi
 
 git checkout -q master
