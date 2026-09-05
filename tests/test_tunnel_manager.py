@@ -8,6 +8,8 @@ from __future__ import annotations
 import shutil
 import subprocess
 import uuid
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -15,6 +17,7 @@ import pytest_asyncio
 from tortoise import Tortoise
 from monkeycode_compat import tunnel_allocator as alloc
 from monkeycode_compat import tunnel_node_dispatch as dispatch
+from monkeycode_compat import tunnel_runtime_manager as rm
 from monkeycode_compat import tunnel_service as svc
 from monkeycode_compat import tunnel_cloudflare as cf
 from monkeycode_compat.models_tunnel import TunnelBinding, TunnelScheme
@@ -521,49 +524,189 @@ async def test_create_managed_tunnel_keeps_reclaimed_tunnel_on_later_failure(mon
 
 
 @pytest.mark.asyncio
-async def test_create_dns_record_reuses_existing_cname_for_same_tunnel(monkeypatch):
-    """DNS "already exists" from a crashed prior run → reuse our own CNAME."""
+async def test_create_dns_record_reclaims_stale_managed_record(monkeypatch):
+    """Our own stale record at the hostname (carrying our marker) → delete + recreate."""
     calls: list = []
-    _fake_cf_requests(
-        monkeypatch,
-        {
-            "POST /dns_records": cf.CloudflareError("record already exists"),
-            "GET /dns_records": [
-                {"id": "dns-1", "type": "CNAME", "name": "app.example.com",
-                 "content": "tun-9.cfargotunnel.com"},
-                {"id": "dns-2", "type": "CNAME", "name": "app.example.com",
-                 "content": "other-tun.cfargotunnel.com"},
-            ],
-        },
-        calls,
-    )
+    state = {"first_post_failed": False}
+
+    async def fake_request(method, url, *, api_token, json_body=None):
+        calls.append({"method": method, "url": url, "body": json_body})
+        if method == "POST" and "/dns_records" in url:
+            if not state["first_post_failed"]:
+                state["first_post_failed"] = True
+                raise cf.CloudflareError("record already exists", status=400)
+            return {"id": "dns-new"}  # the retry create succeeds
+        if method == "GET" and "/dns_records" in url:
+            return [{"id": "dns-old", "type": "CNAME", "name": "app.example.com",
+                     "content": "tun-9.cfargotunnel.com",
+                     "comment": "mc-tunnel-managed"}]
+        if method == "DELETE" and "/dns_records" in url:
+            return {}
+        raise AssertionError(f"unstubbed call {method} {url}")
+
+    monkeypatch.setattr(cf, "_request", fake_request)
     out = await cf.create_dns_record(
         api_token="tok", zone_id="zone", tunnel_id="tun-9",
         hostname="app.example.com",
     )
-    assert out == "dns-1"
-    assert "name=app.example.com" in calls[1]["url"]
+    assert out == "dns-new"
+    assert [c["method"] for c in calls] == ["POST", "GET", "DELETE", "POST"]
+    # the stale record was deleted before the recreate
+    assert "dns-old" in calls[2]["url"]
+    # every record we create is tagged with the managed marker
+    assert calls[3]["body"]["comment"] == "mc-tunnel-managed"
 
 
 @pytest.mark.asyncio
-async def test_create_dns_record_foreign_cname_is_not_reclaimed(monkeypatch):
-    """A CNAME pointing at someone else's tunnel must surface the original error."""
-    _fake_cf_requests(
-        monkeypatch,
-        {
-            "POST /dns_records": cf.CloudflareError("record already exists"),
-            "GET /dns_records": [
-                {"id": "dns-2", "type": "CNAME", "name": "app.example.com",
-                 "content": "someone-else.cfargotunnel.com"},
-            ],
-        },
-        [],
-    )
-    with pytest.raises(cf.CloudflareError):
+async def test_create_dns_record_user_record_is_not_clobbered(monkeypatch):
+    """A user-created record at the hostname must surface a permanent error."""
+    calls: list = []
+
+    async def fake_request(method, url, *, api_token, json_body=None):
+        calls.append({"method": method, "url": url})
+        if method == "POST" and "/dns_records" in url:
+            raise cf.CloudflareError("record already exists", status=400)
+        if method == "GET" and "/dns_records" in url:
+            return [{"id": "dns-user", "type": "A", "name": "app.example.com",
+                     "content": "1.2.3.4", "comment": "my own app"}]
+        raise AssertionError(f"unstubbed call {method} {url}")
+
+    monkeypatch.setattr(cf, "_request", fake_request)
+    with pytest.raises(cf.CloudflareError) as exc_info:
         await cf.create_dns_record(
             api_token="tok", zone_id="zone", tunnel_id="tun-9",
             hostname="app.example.com",
         )
+    assert "occupied by a user-created" in str(exc_info.value)
+    assert cf.is_permanent_error(exc_info.value)
+    # we never deleted the user's record
+    assert not [c for c in calls if c["method"] == "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_create_dns_record_403_is_annotated_and_permanent(monkeypatch):
+    """A DNS 403 (token lacks zone DNS permission) gets a cause hint + permanent."""
+
+    async def fake_request(method, url, *, api_token, json_body=None):
+        raise cf.CloudflareError(
+            f"{method} {url} returned HTTP 403: Authentication error", status=403
+        )
+
+    monkeypatch.setattr(cf, "_request", fake_request)
+    with pytest.raises(cf.CloudflareError) as exc_info:
+        await cf.create_dns_record(
+            api_token="tok", zone_id="zone", tunnel_id="tun-9",
+            hostname="app.example.com",
+        )
+    assert "Zone->DNS->Edit" in str(exc_info.value)
+    assert cf.is_permanent_error(exc_info.value)
+
+
+# ── permanent provisioning failures are not auto-retried ───────────────────
+
+
+def test_permanent_provisioning_error_classifies_cf_api_errors_only():
+    assert rm._permanent_provisioning_error("POST .../dns_records returned HTTP 403: ...")
+    assert rm._permanent_provisioning_error("GET .../token returned HTTP 401: ...")
+    assert rm._permanent_provisioning_error("POST .../cfd_tunnel returned HTTP 404: ...")
+    assert rm._permanent_provisioning_error(
+        "hostname cccc.comic.xin is occupied by a user-created DNS record (A)"
+    )
+    # client-runtime stderr failures must NOT count — they may self-recover
+    assert not rm._permanent_provisioning_error("connection refused")
+    assert not rm._permanent_provisioning_error("authentication failed")
+    assert not rm._permanent_provisioning_error("client exited code=1")
+    assert not rm._permanent_provisioning_error("download failed: timeout")
+    assert not rm._permanent_provisioning_error(None)
+    assert not rm._permanent_provisioning_error("")
+
+
+def test_config_changed_since_gates_retry_on_admin_action():
+    failure = datetime(2026, 9, 5, 8, 49, 39)
+    runtime = SimpleNamespace(updated_at=failure)
+    scheme = SimpleNamespace(updated_at=failure)
+    binding = SimpleNamespace(updated_at=failure)
+
+    # nothing touched after the failure → skip
+    assert not rm._config_changed_since(runtime, scheme, [binding])
+
+    # a member binding edited after the failure (e.g. start click) → retry
+    assert rm._config_changed_since(
+        runtime, scheme, [SimpleNamespace(updated_at=failure + timedelta(seconds=1))]
+    )
+
+    # the scheme edited after the failure (e.g. token fixed) → retry
+    assert rm._config_changed_since(
+        runtime, SimpleNamespace(updated_at=failure + timedelta(seconds=1)), [binding]
+    )
+
+    # never attempted (no failure timestamp) → always retry
+    assert rm._config_changed_since(SimpleNamespace(updated_at=None), scheme, [])
+
+
+@pytest.mark.asyncio
+async def test_reconcile_skips_permanent_failure_until_config_changes(db, monkeypatch):
+    """A permanent provisioning failure must not be re-attempted every tick."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="cf", kind="cloudflared",
+        config={"mode": "managed", "api_token": "t", "account_id": "a",
+                "zone_id": "z", "domain": "example.com"},
+        enabled=True,
+    )
+    await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        hostname="app.example.com", desired_state="running", client_status="failed",
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key="k", kind="cloudflared",
+        desired_state="running", runtime_status="failed",
+        error="POST .../dns_records returned HTTP 403: Authentication error",
+    )
+    started: list = []
+
+    async def fail_start(*args, **kwargs):
+        started.append(1)
+
+    monkeypatch.setattr(rm, "_start_local", fail_start)
+
+    out = await rm.reconcile_runtime(runtime, scheme)
+    assert not started, "permanent failure must not re-attempt start"
+    assert out.runtime_status == "failed"
+    refreshed = await rm.TunnelRuntime.get(id=runtime.id)
+    assert refreshed.config_revision == 0, "skip must not bump the revision"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_still_retries_transient_failures(db, monkeypatch):
+    """Non-permanent failures keep the existing retry-every-tick behavior."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="cf", kind="cloudflared",
+        config={"mode": "managed", "api_token": "t", "account_id": "a",
+                "zone_id": "z", "domain": "example.com"},
+        enabled=True,
+    )
+    await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        hostname="app.example.com", desired_state="running", client_status="failed",
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key="k", kind="cloudflared",
+        desired_state="running", runtime_status="failed",
+        error="client exited code=1: connection refused",
+    )
+    started: list = []
+
+    async def fake_start(*args, **kwargs):
+        started.append(1)
+
+    monkeypatch.setattr(rm, "_start_local", fake_start)
+
+    await rm.reconcile_runtime(runtime, scheme)
+    assert started, "transient failure must still be retried"
 
 
 @pytest.mark.asyncio

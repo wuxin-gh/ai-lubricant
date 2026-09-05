@@ -36,7 +36,31 @@ _CFARGO_SUFFIX = "cfargotunnel.com"
 
 
 class CloudflareError(Exception):
-    """A Cloudflare API call failed (network error or non-2xx response)."""
+    """A Cloudflare API call failed (network error or non-2xx response).
+
+    ``status`` is the HTTP status when the failure came from a response, and
+    ``None`` for transport-level failures — callers use it to tell a
+    deterministic permission/conflict error (retrying never helps) from a
+    transient network/5xx one.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def is_permanent_error(exc: Exception) -> bool:
+    """Would retrying this failure ever succeed without admin action?
+
+    401/403/404 are auth/permission/not-found — deterministic. 409 is only
+    surfaced when a *user-created* record holds the hostname (our own 409s are
+    reclaimed inside the create helpers and never escape). Everything else
+    (network errors, 5xx, 429) is transient and worth retrying.
+    """
+    status = getattr(exc, "status", None)
+    if status in (401, 403, 404, 409):
+        return True
+    return "occupied by a user-created" in str(exc)
 
 
 def _headers(api_token: str) -> dict[str, str]:
@@ -76,7 +100,8 @@ async def _request(
                 text = await resp.text()
                 if resp.status >= 400:
                     raise CloudflareError(
-                        f"{method} {url} returned HTTP {resp.status}: {text[:300]}"
+                        f"{method} {url} returned HTTP {resp.status}: {text[:300]}",
+                        status=resp.status,
                     )
                 try:
                     body = await resp.json(content_type=None)
@@ -120,84 +145,120 @@ async def configure_managed_tunnel(
     )
 
 
+# Every DNS record we create carries this comment. It marks ownership: when a
+# create finds the hostname taken, records bearing this comment (or pointing at
+# our tunnel) are ours to delete and recreate; anything else was created by the
+# zone's admin by hand and must never be touched — surface an error instead.
+_MANAGED_COMMENT = "mc-tunnel-managed"
+
+
 async def create_dns_record(
     *, api_token: str, zone_id: str, tunnel_id: str, hostname: str
 ) -> str:
     """Create one proxied CNAME for a binding and return its record id.
 
-    Self-healing: a prior provisioning run may have created the record but
-    crashed before recording its id, so a retry gets an "already exists"
-    error. In that case the existing record is looked up and reused — but
-    only when it already points at ``tunnel_id``; a record aimed elsewhere
-    still surfaces the original error.
+    The record is tagged with :data:`_MANAGED_COMMENT` so a later collision can
+    be resolved by ownership:
+
+    * create fails, a record with our comment (or pointing at ``tunnel_id``)
+      exists → delete ours and create a fresh one (self-heal after a crashed
+      prior run left a stale record behind);
+    * create fails, only user-created records exist → raise a permanent error;
+      we never clobber a hand-made record;
+    * create fails, the zone can't even be read (e.g. the token lacks DNS
+      permission) → raise the original error, annotated when it looks like a
+      permission gap.
     """
     payload = {
         "type": "CNAME",
         "name": hostname,
         "content": f"{tunnel_id}.{_CFARGO_SUFFIX}",
         "proxied": True,
+        "comment": _MANAGED_COMMENT,
     }
     try:
-        dns = await _request(
-            "POST",
-            f"{_API_BASE}/zones/{zone_id}/dns_records",
-            api_token=api_token,
-            json_body=payload,
-        )
-        record_id = str(dns.get("id") or "")
-        if not record_id:
-            raise CloudflareError("create DNS record: response missing record id")
-        return record_id
+        return await _post_dns_record(api_token, zone_id, payload)
     except CloudflareError as exc:
-        record_id = await _find_dns_record_for_tunnel(
-            api_token=api_token, zone_id=zone_id, hostname=hostname, tunnel_id=tunnel_id
-        )
-        if not record_id:
-            if "HTTP 403" in str(exc):
-                # The account-level tunnel endpoints succeeded, so the token is
-                # active — a 403 here means the zone-scoped DNS permission is
-                # missing. Say so instead of the bare "Authentication error".
-                raise CloudflareError(
-                    f"{exc} (the API token likely lacks Zone->DNS->Edit "
-                    "permission for this zone)"
-                ) from exc
-            raise
-        logger.info(
-            "[tunnel] dns record for {} already exists, reusing {}", hostname, record_id
-        )
-        return record_id
+        try:
+            records = await _list_dns_records(
+                api_token=api_token, zone_id=zone_id, hostname=hostname
+            )
+        except CloudflareError:
+            raise _annotate_dns_error(exc) from exc
+
+        ours = [r for r in records if _is_ours(r, tunnel_id)]
+        if ours:
+            for record in ours:
+                await delete_dns_record(
+                    api_token=api_token,
+                    zone_id=zone_id,
+                    dns_record_id=str(record.get("id") or ""),
+                )
+            logger.info(
+                "[tunnel] replaced {} stale managed dns record(s) for {}",
+                len(ours), hostname,
+            )
+            return await _post_dns_record(api_token, zone_id, payload)
+
+        if records:
+            types = ", ".join(sorted({str(r.get("type") or "?") for r in records}))
+            raise CloudflareError(
+                f"hostname {hostname} is occupied by a user-created DNS record "
+                f"({types}); delete it in the Cloudflare dashboard or choose "
+                "another subdomain",
+                status=409,
+            )
+        # Nothing occupies the name and the create still failed — original error.
+        raise _annotate_dns_error(exc) from exc
 
 
-async def _find_dns_record_for_tunnel(
-    *, api_token: str, zone_id: str, hostname: str, tunnel_id: str
-) -> str:
-    """Return the id of the live CNAME ``hostname -> tunnel_id.cfargotunnel.com``.
+async def _post_dns_record(api_token: str, zone_id: str, payload: dict) -> str:
+    dns = await _request(
+        "POST",
+        f"{_API_BASE}/zones/{zone_id}/dns_records",
+        api_token=api_token,
+        json_body=payload,
+    )
+    record_id = str(dns.get("id") or "")
+    if not record_id:
+        raise CloudflareError("create DNS record: response missing record id")
+    return record_id
 
-    Used to reclaim a record a prior run created but never recorded. Returns
-    ``""`` when no exact match exists or the lookup itself fails.
+
+async def _list_dns_records(
+    *, api_token: str, zone_id: str, hostname: str
+) -> list[dict]:
+    result = await _request(
+        "GET",
+        f"{_API_BASE}/zones/{zone_id}/dns_records?name={quote(hostname)}",
+        api_token=api_token,
+    )
+    return [r for r in (result if isinstance(result, list) else []) if isinstance(r, dict)]
+
+
+def _is_ours(record: dict, tunnel_id: str) -> bool:
+    """Is this record ours to delete?
+
+    Ours iff it carries our managed comment, or its content points at this
+    runtime's tunnel (covers records created before the comment existed).
     """
-    try:
-        records = await _request(
-            "GET",
-            f"{_API_BASE}/zones/{zone_id}/dns_records?name={quote(hostname)}",
-            api_token=api_token,
+    comment = record.get("comment")
+    if isinstance(comment, dict):  # some API shapes wrap the text in an object
+        comment = comment.get("comment") or ""
+    if _MANAGED_COMMENT in str(comment or ""):
+        return True
+    return str(record.get("content") or "").lower() == f"{tunnel_id}.{_CFARGO_SUFFIX}".lower()
+
+
+def _annotate_dns_error(exc: CloudflareError) -> CloudflareError:
+    """Attach the likely cause to a bare DNS create failure."""
+    if "HTTP 403" in str(exc):
+        return CloudflareError(
+            f"{exc} (the API token likely lacks Zone->DNS->Edit permission "
+            "for this zone)",
+            status=exc.status,
         )
-    except CloudflareError:
-        return ""
-    wanted = f"{tunnel_id}.{_CFARGO_SUFFIX}".lower()
-    for record in records if isinstance(records, list) else []:
-        if not isinstance(record, dict):
-            continue
-        if str(record.get("type") or "").upper() != "CNAME":
-            continue
-        if str(record.get("name") or "").lower() != hostname.lower():
-            continue
-        if str(record.get("content") or "").lower() != wanted:
-            continue
-        found = str(record.get("id") or "")
-        if found:
-            return found
-    return ""
+    return exc
 
 
 async def delete_dns_record(

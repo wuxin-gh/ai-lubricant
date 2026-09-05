@@ -222,6 +222,43 @@ async def reconcile_runtime(runtime: TunnelRuntime, scheme: TunnelScheme | None 
             await _release_lease(runtime)
 
 
+def _permanent_provisioning_error(error: str | None) -> bool:
+    """Was this a provisioning failure retrying cannot fix?
+
+    Matches only Cloudflare-API-shaped errors (auth/permission/not-found/
+    hostname-occupied-by-user). Client-runtime stderr failures ("connection
+    refused" etc. from cloudflared/frpc itself) deliberately do NOT match —
+    those may recover on their own and keep the existing retry behavior.
+    """
+    if not error:
+        return False
+    markers = ("HTTP 401", "HTTP 403", "HTTP 404", "occupied by a user-created")
+    return any(marker in str(error) for marker in markers)
+
+
+def _config_changed_since(
+    runtime: TunnelRuntime, scheme: TunnelScheme | None, bindings: list[TunnelBinding]
+) -> bool:
+    """Did the admin touch the scheme or a member binding after our last fail?
+
+    ``runtime.updated_at`` moves on every reconcile attempt, so a failed
+    attempt always stamps the runtime newer than the inputs that caused it.
+    Only a later scheme/binding edit (or a fresh start click, which bumps the
+    binding) moves an input past that stamp — exactly the "something changed,
+    worth retrying" signal.
+    """
+    failure_at = runtime.updated_at
+    if failure_at is None:
+        return True  # never attempted
+    latest = scheme.updated_at if scheme is not None else None
+    for binding in bindings:
+        if binding.updated_at is not None and (latest is None or binding.updated_at > latest):
+            latest = binding.updated_at
+    if latest is None:
+        return False
+    return latest > failure_at
+
+
 async def _reconcile_runtime_locked(
     runtime: TunnelRuntime, scheme: TunnelScheme | None = None
 ) -> TunnelRuntime:
@@ -236,6 +273,21 @@ async def _reconcile_runtime_locked(
 
     # Per-binding runtimes whose single member was soft-deleted get torn
     # down here so the empty runtime can be dropped below.
+    # Don't auto-retry a permanent provisioning failure every tick — the
+    # reconciler would just re-walk the same auth/permission/occupied-hostname
+    # error forever. Resume only when the admin actually changed something
+    # (scheme or member binding updated after the failure; a fresh "start"
+    # click bumps the binding's updated_at, so manual retry still works).
+    # Transient failures (network/5xx) keep retrying.
+    if (
+        runtime.runtime_status == "failed"
+        and _permanent_provisioning_error(runtime.error)
+    ):
+        bindings = await desired_bindings(runtime)
+        if not _config_changed_since(runtime, scheme, bindings):
+            await project_runtime(runtime, bindings)
+            return runtime
+
     await _reclaim_deleted_members(runtime, scheme)
 
     bindings = await desired_bindings(runtime)

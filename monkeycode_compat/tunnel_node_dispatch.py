@@ -515,6 +515,13 @@ async def _dispatch_cloudflared_managed(binding: TunnelBinding, scheme: TunnelSc
         )
         binding.client_status = "failed"
         binding.error = f"cloudflare provisioning failed: {exc}"[:500]
+        # A permanent failure (auth/permission/hostname-occupied-by-user) will
+        # never succeed on the next 45s tick; raise so the runtime reconciler
+        # marks this runtime failed and stops auto-retrying until the admin
+        # changes the scheme/binding. Transient errors are swallowed so the
+        # reconciler keeps retrying as before.
+        if cf.is_permanent_error(exc):
+            raise
         return
 
     binding.provider_ref = provider_ref
