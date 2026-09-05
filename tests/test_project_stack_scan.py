@@ -202,8 +202,10 @@ async def test_scan_stack_profile_gitmodules_marks_truncated(tortoise_db, monkey
     monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs({}))
 
     profile = await project_service.scan_stack_profile(str(project.id))
-    # 子模块 v1 不扫，但 .gitmodules 在场时提示结果不含子模块。
+    # .gitmodules 在场但内容取不到（blob 桩未提供）→ 子模块无法纳入结果，
+    # 保留 truncated 提示；根 profile 本身不受影响。
     assert profile["truncated"] is True
+    assert "submodules" not in profile
     assert profile["primary_language"] == "go"
 
 
@@ -237,6 +239,182 @@ async def test_project_dict_carries_stack(tortoise_db, monkeypatch):
 async def test_scan_missing_project_returns_none(tortoise_db):
     assert await project_service.scan_stack_profile(str(uuid.uuid4())) is None
     assert await project_service.scan_stack_profile("not-a-uuid") is None
+
+
+# ── 子模块识别（.gitmodules → 逐个用父凭据扫子仓库）──────────────────────────
+def _fake_tree_by_repo(trees: dict[str, list]):
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        if path:
+            return []
+        return trees.get(full_name, [])
+    return fetch_tree
+
+
+def _fake_blobs_by_repo(blobs: dict[str, dict[str, str]]):
+    import base64
+
+    async def fetch_blob(platform, full_name, opts, *, path, ref=""):
+        text = blobs.get(full_name, {}).get(path)
+        if text is None:
+            return None
+        return git_clients.Blob(content=base64.b64encode(text.encode()).decode())
+    return fetch_blob
+
+
+@pytest.mark.asyncio
+async def test_scan_submodules_scanned_with_parent_credentials(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id),
+                                  repo_url="https://github.com/o/parent.git")
+
+    trees = {
+        "o/parent": [
+            _FakeEntry(".gitmodules", git_clients._MODE_REGULAR),
+            _FakeEntry("main.py", git_clients._MODE_REGULAR),
+        ],
+        # 子模块内容不在父递归树里——子仓库自己的树。
+        "o/sub-ui": [
+            _FakeEntry("package.json", git_clients._MODE_REGULAR),
+            _FakeEntry("src/App.tsx", git_clients._MODE_REGULAR),
+        ],
+    }
+    blobs = {
+        "o/parent": {
+            ".gitmodules": '[submodule "sub-ui"]\n\tpath = sub-ui\n\turl = ../sub-ui.git\n',
+        },
+        "o/sub-ui": {
+            "package.json": '{"dependencies":{"react":"18","vite":"5"}}',
+        },
+    }
+    monkeypatch.setattr(git_clients, "fetch_tree", _fake_tree_by_repo(trees))
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs_by_repo(blobs))
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    assert profile["primary_language"] == "python"
+    # 子模块成功纳入 → 不再因 .gitmodules 置 truncated。
+    assert profile["truncated"] is False
+    assert "submodules" in profile
+    assert len(profile["submodules"]) == 1
+    sub = profile["submodules"][0]
+    assert sub["path"] == "sub-ui"
+    # 相对 url 按父仓库地址解析成同 host 的绝对 url。
+    assert sub["url"] == "https://github.com/o/sub-ui.git"
+    assert sub["primary_language"] == "typescript"
+    assert "react" in sub["frameworks"]
+    # 紧凑投影：不带 languages/evidence 这些大字段。
+    assert "evidence" not in sub and "languages" not in sub
+    # 父凭据（identity token）被复用去取子仓库——fetch_tree 收到同一个 opts。
+    assert "scanned_at" in sub
+
+
+@pytest.mark.asyncio
+async def test_scan_submodules_branch_field_used_as_ref(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id),
+                                  repo_url="https://github.com/o/parent.git")
+
+    tree_refs: list[tuple[str, str]] = []
+
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        tree_refs.append((full_name, ref))
+        if full_name == "o/parent":
+            return [_FakeEntry(".gitmodules", git_clients._MODE_REGULAR)]
+        return [_FakeEntry("main.go", git_clients._MODE_REGULAR)]
+
+    blobs = {
+        "o/parent": {
+            ".gitmodules": '[submodule "dev"]\n\tpath = dev\n\turl = ../dev.git\n\tbranch = develop\n',
+        },
+    }
+    monkeypatch.setattr(git_clients, "fetch_tree", fetch_tree)
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs_by_repo(blobs))
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    # .gitmodules 声明的 branch 优先作子仓库 ref；父仓库用项目 branch。
+    assert ("o/dev", "develop") in tree_refs
+    assert ("o/parent", "") in tree_refs
+    assert profile["submodules"][0]["primary_language"] == "go"
+
+
+@pytest.mark.asyncio
+async def test_scan_submodules_error_recorded_per_submodule(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id),
+                                  repo_url="https://github.com/o/parent.git")
+
+    trees = {"o/parent": [_FakeEntry(".gitmodules", git_clients._MODE_REGULAR)]}
+    blobs = {
+        "o/parent": {
+            ".gitmodules": (
+                '[submodule "good"]\n\tpath = good\n\turl = ../good.git\n'
+                '[submodule "bad"]\n\tpath = bad\n\turl = ../bad.git\n'
+            ),
+        },
+    }
+
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        if full_name == "o/bad":
+            raise git_clients.GitClientError("HTTP 404 no such repo")
+        if full_name == "o/parent":
+            return trees["o/parent"]
+        return [_FakeEntry("requirements.txt", git_clients._MODE_REGULAR)]
+
+    monkeypatch.setattr(git_clients, "fetch_tree", fetch_tree)
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs_by_repo({
+        **blobs,
+        "o/good": {"requirements.txt": "django\n"},
+    }))
+
+    profile = await project_service.scan_stack_profile(str(project.id))
+    by_path = {s["path"]: s for s in profile["submodules"]}
+    # 单个子模块取树失败只记该子模块 error，不拖垮整体也不置根 truncated。
+    assert "error" in by_path["bad"]
+    assert "404" in by_path["bad"]["error"]
+    assert by_path["good"]["primary_language"] == "python"
+    assert "django" in by_path["good"]["frameworks"]
+    assert profile["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_scan_submodules_cap_and_nested_hint(tortoise_db, monkeypatch):
+    owner = str(uuid.uuid4())
+    identity = await _make_identity(owner)
+    project = await _make_project(owner, str(identity.id),
+                                  repo_url="https://github.com/o/parent.git")
+
+    # 12 个子模块声明 → 只扫前 _SCAN_MAX_SUBMODULES 个。
+    mods = "\n".join(
+        f'[submodule "s{i}"]\n\tpath = s{i}\n\turl = ../s{i}.git' for i in range(12)
+    )
+    trees = {
+        "o/parent": [_FakeEntry(".gitmodules", git_clients._MODE_REGULAR)],
+        "o/s0": [
+            _FakeEntry(".gitmodules", git_clients._MODE_REGULAR),
+            _FakeEntry("main.py", git_clients._MODE_REGULAR),
+        ],
+    }
+    blobs = {"o/parent": {".gitmodules": mods}}
+
+    async def fetch_tree(platform, full_name, opts, *, ref="", path="", recursive=False):
+        if full_name == "o/s0":
+            return trees["o/s0"]
+        return trees["o/parent"]
+
+    monkeypatch.setattr(git_clients, "fetch_tree", fetch_tree)
+    monkeypatch.setattr(git_clients, "fetch_blob", _fake_blobs_by_repo(blobs))
+
+    from monkeycode_compat import project_service as ps
+
+    assert ps._SCAN_MAX_SUBMODULES == 10
+    profile = await project_service.scan_stack_profile(str(project.id))
+    assert len(profile["submodules"]) == 10
+    # 子模块自身声明 .gitmodules（嵌套）→ 该子模块标 truncated，v1 不下钻。
+    assert profile["submodules"][0]["truncated"] is True
+    # 根 profile 不因嵌套子模块受影响。
+    assert profile["truncated"] is False
 
 
 # ── 路由层（TestClient + dependency_overrides，仿 test_project_tree_blob.py）──

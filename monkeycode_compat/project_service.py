@@ -43,6 +43,9 @@ _PROJECT_TASKS_LIMIT = 10
 _SCAN_WALK_BREADTH = 40
 _SCAN_MAX_PATHS = 20_000
 _SCAN_MAX_MANIFEST_BYTES = 256 * 1024
+# 子模块扫描数量上限——防 .gitmodules 声明巨量子模块把扫描拖垮；每个子模块
+# 自带 1 次取树 + ≤_MAX_FETCH_BUDGET_DEFAULT 次清单取数的预算自律。
+_SCAN_MAX_SUBMODULES = 10
 
 
 def _decode_blob_text(content_b64: str | None) -> str | None:
@@ -630,8 +633,10 @@ class ProjectService:
         """对项目根仓库跑规则识别，结果落 ``stack_profile`` 列。
 
         **绝不抛**（调用方是 fire-and-forget 任务/同步重扫路由）：上游失败只
-        记 ``{"schema", "error"}`` 进列，下次重扫覆盖。只扫根仓库——子模块
-        v1 不递归，``.gitmodules`` 存在时在 profile 里记 truncated 提示。
+        记 ``{"schema", "error"}`` 进列，下次重扫覆盖。根仓库扫完后再对
+        ``.gitmodules`` 声明的每个子模块单独跑识别（一层，不递归嵌套子
+        模块），结果挂 ``profile["submodules"]``；``.gitmodules`` 读不到时
+        置 truncated 提示「子模块未纳入本结果」。
 
         取数链路全部复用仓库读取基础设施：``_resolve_repo_context`` 解析平台
         凭据，``git_clients.fetch_tree`` 递归取树，``fetch_blob`` 按预算取
@@ -654,30 +659,10 @@ class ProjectService:
         platform, full_name, opts = ctx
         ref = project.branch or ""
 
-        truncated_hint = False
         try:
-            entries = await git_clients.fetch_tree(
-                platform, full_name, opts, ref=ref, path="", recursive=True
+            profile, paths = await self._detect_repo_stack(
+                platform=platform, full_name=full_name, opts=opts, ref=ref
             )
-            # cnb/atomgit 的树接口不递归（fetch_tree 一次 GET 返回单层）：
-            # 检测到浅树就有界逐层下钻（深度 2 / 广度 40），结果标 truncated。
-            if platform in ("cnb", "atomgit") and not any(
-                "/" in str(e.path or "") for e in entries
-            ):
-                shallow = entries
-                entries = list(entries)
-                for top in shallow[:_SCAN_WALK_BREADTH]:
-                    if top.mode != git_clients._MODE_DIRECTORY:
-                        continue
-                    try:
-                        sub = await git_clients.fetch_tree(
-                            platform, full_name, opts, ref=ref,
-                            path=str(top.path or ""), recursive=False,
-                        )
-                    except git_clients.GitClientError:
-                        continue
-                    entries.extend(sub[:_SCAN_WALK_BREADTH])
-                truncated_hint = True
         except git_clients.GitClientError as exc:
             profile = {"schema": stack_detector.PROFILE_SCHEMA, "error": str(exc)[:500],
                        "scanned_at": datetime.now(timezone.utc).isoformat()}
@@ -689,8 +674,62 @@ class ProjectService:
             )
             return profile
 
+        # .gitmodules 在场即对每个子模块仓库单独跑识别（父项目凭据可读同 host
+        # 的子仓库）。子模块内容不在父递归树里（gitlink 是 commit 类型条目），
+        # 必须各取其树；结果挂 profile["submodules"]。读不到 .gitmodules 时
+        # 保留 truncated 提示「子模块未纳入本结果」。
+        if any(p == ".gitmodules" for p in paths):
+            submodules, sub_ok = await self._scan_submodules(
+                project, platform=platform, full_name=full_name, opts=opts, parent_ref=ref
+            )
+            if submodules:
+                profile["submodules"] = submodules
+            if not sub_ok:
+                profile["truncated"] = True
+        project.stack_profile = profile
+        await project.save(update_fields=["stack_profile"])
+        return profile
+
+    async def _detect_repo_stack(
+        self,
+        *,
+        platform: str,
+        full_name: str,
+        opts: "git_clients.RepositoryOptions",
+        ref: str,
+    ) -> tuple[dict, list[str]]:
+        """单仓库取树+取清单+跑识别（根仓库与子模块扫描共用的内核）。
+
+        返回 ``(profile, 根仓库路径清单)``。cnb/atomgit 浅树有界逐层下钻
+        并标 truncated；``GitClientError`` 向上抛由调用方决定语义：根仓库
+        失败记 ``profile.error``，子模块失败记该子模块 ``error``。子模块
+        不再递归其自身的 ``.gitmodules``——嵌套子模块由调用方标 truncated。
+        """
+        truncated_hint = False
+        entries = await git_clients.fetch_tree(
+            platform, full_name, opts, ref=ref, path="", recursive=True
+        )
+        # cnb/atomgit 的树接口不递归（fetch_tree 一次 GET 返回单层）：
+        # 检测到浅树就有界逐层下钻（深度 2 / 广度 40），结果标 truncated。
+        if platform in ("cnb", "atomgit") and not any(
+            "/" in str(e.path or "") for e in entries
+        ):
+            shallow = entries
+            entries = list(entries)
+            for top in shallow[:_SCAN_WALK_BREADTH]:
+                if top.mode != git_clients._MODE_DIRECTORY:
+                    continue
+                try:
+                    sub = await git_clients.fetch_tree(
+                        platform, full_name, opts, ref=ref,
+                        path=str(top.path or ""), recursive=False,
+                    )
+                except git_clients.GitClientError:
+                    continue
+                entries.extend(sub[:_SCAN_WALK_BREADTH])
+            truncated_hint = True
+
         paths = [str(e.path) for e in entries if e.mode == git_clients._MODE_REGULAR][:_SCAN_MAX_PATHS]
-        truncated_hint = truncated_hint or any(p == ".gitmodules" for p in paths)
 
         async def _fetch_text(path: str) -> str | None:
             try:
@@ -699,15 +738,85 @@ class ProjectService:
                 return None
             if blob is None or blob.is_binary:
                 return None
-            raw = _decode_blob_text(blob.content)
-            if raw is None:
-                return None
-            return raw
+            return _decode_blob_text(blob.content)
 
         profile = await stack_detector.detect_stack(paths, _fetch_text, truncated_hint=truncated_hint)
-        project.stack_profile = profile
-        await project.save(update_fields=["stack_profile"])
-        return profile
+        return profile, paths
+
+    async def _scan_submodules(
+        self,
+        project: Project,
+        *,
+        platform: str,
+        full_name: str,
+        opts: "git_clients.RepositoryOptions",
+        parent_ref: str,
+    ) -> tuple[list[dict], bool]:
+        """读 ``.gitmodules`` 并对每个子模块仓库单独跑识别（复用父项目凭据）。
+
+        相对 url（``../x.git``）按父仓库地址解析后与父仓库同 host 同账号——
+        父 token 天然可读；绝对 url 指向异 host 时平台不匹配会取树失败，按
+        子模块逐个记 ``error`` 不拖垮整体。返回 ``(子模块结果列表, 是否读到
+        .gitmodules)``；``.gitmodules`` 不可读 → ``([], False)`` 让调用方
+        置 truncated 提示。每个结果项是紧凑投影（不含 languages/evidence，
+        控 JSONB 体积）：``{path, name, url, primary_language, frameworks,
+        project_types, package_managers, containers, truncated, scanned_at}``
+        或失败时 ``{path, name, url, error, scanned_at}``。
+        """
+        try:
+            blob = await git_clients.fetch_blob(
+                platform, full_name, opts, path=".gitmodules", ref=parent_ref
+            )
+        except git_clients.GitClientError as exc:
+            logger.warning(
+                "[monkeycode-compat] stack scan .gitmodules failed: platform={} project_id={} error={}",
+                platform, project.id, exc,
+            )
+            return [], False
+        if blob is None:
+            return [], False
+        text = _decode_blob_text(blob.content)
+        if not text:
+            # 读到 .gitmodules 但内容为空/解不开——视作无子模块，不提示。
+            return [], True
+        sections = parse_gitmodules(text)
+        if not sections:
+            return [], True
+        results: list[dict] = []
+        for section in sections[:_SCAN_MAX_SUBMODULES]:
+            url = _resolve_submodule_url(project.repo_url, section["url"])
+            sub_full_name = _derive_full_name(url)
+            entry: dict = {
+                "path": section["path"],
+                "name": section.get("name") or section["path"],
+                "url": url,
+            }
+            if not sub_full_name:
+                results.append({**entry, "error": "unresolvable_url",
+                               "scanned_at": datetime.now(timezone.utc).isoformat()})
+                continue
+            sub_ref = section.get("branch") or ""
+            try:
+                sub_profile, sub_paths = await self._detect_repo_stack(
+                    platform=platform, full_name=sub_full_name, opts=opts, ref=sub_ref
+                )
+            except git_clients.GitClientError as exc:
+                results.append({**entry, "error": str(exc)[:500],
+                               "scanned_at": datetime.now(timezone.utc).isoformat()})
+                continue
+            # 子模块自身声明 .gitmodules（嵌套子模块）——v1 不再下钻，标 truncated。
+            nested_hint = any(p == ".gitmodules" for p in sub_paths)
+            results.append({
+                **entry,
+                "primary_language": sub_profile.get("primary_language", ""),
+                "frameworks": sub_profile.get("frameworks", []),
+                "project_types": sub_profile.get("project_types", []),
+                "package_managers": sub_profile.get("package_managers", []),
+                "containers": sub_profile.get("containers", []),
+                "truncated": bool(sub_profile.get("truncated") or nested_hint),
+                "scanned_at": sub_profile.get("scanned_at", ""),
+            })
+        return results, True
 
     async def get_tree(
         self,
@@ -869,13 +978,30 @@ class ProjectService:
         Returns a dict keyed by submodule tree path; each value carries
         ``path``/``name``/``url``/``branch`` and, when matched, ``project_id``
         and ``project_name``. Reused by :meth:`list_submodules` (returns the
-        values) and :meth:`get_tree` (enriches SUBMODULE entries so the frontend
-        can expand a submodule in-place with no separate lookup).
+        values) and :meth:`get_tree`/:meth:`get_blob` (to route submodule paths
+        to the submodule's own repo).
+
+        直接走 ``git_clients.fetch_blob`` 读 ``.gitmodules``，**不经过**
+        :meth:`get_blob`：get_blob 会因为 path 非空再调本方法做子模块识别，
+        而 ``.gitmodules`` 本身不在任何子模块下，那样只会无限递归。
         """
-        blob = await self.get_blob(
-            user_id, str(project.id), role=role, path=".gitmodules", ref=ref
-        )
-        content = str((blob or {}).get("content") or "")
+        ctx = await self._resolve_repo_context(project)
+        if ctx is None:
+            return {}
+        platform, full_name, opts = ctx
+        try:
+            blob = await git_clients.fetch_blob(
+                platform, full_name, opts, path=".gitmodules", ref=ref
+            )
+        except git_clients.GitClientError as exc:
+            logger.warning(
+                "[monkeycode-compat] fetch .gitmodules failed: platform={} project_id={} error={}",
+                platform,
+                project.id,
+                exc,
+            )
+            return {}
+        content = str((blob.to_dict() if blob else {}).get("content") or "")
         if not content:
             return {}
         try:
