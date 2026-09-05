@@ -35,7 +35,7 @@ from .node_client.terminal import proxy_terminal, request_terminals
 from .node_client.tunnel import TunnelResponse, request_session_tunnel
 from .task_service import task_service
 
-router = APIRouter(prefix="/api/v1/users/tasks", tags=["monkeycode-task-workspace"])
+router = APIRouter(prefix="/api/v1/users/tasks", tags=["user-platform-task-workspace"])
 
 # WebSocket close codes (4xxx = application-defined), mirroring routes_nodes_terminal.
 _CLOSE_UNAUTHORIZED = 4401

@@ -119,7 +119,7 @@ def _merge_named(base: list[dict] | None, overlay: list[dict]) -> list[dict]:
 async def _review_mcp_entry(event: ProjectWebhookEvent) -> dict | None:
     try:
         import builtin_tool_store
-        from monkeycode_compat import config as compat_config
+        from user_platform import config as compat_config
 
         _row, token = await builtin_tool_store.issue_token(
             "agent", str(event.id), display_token=False

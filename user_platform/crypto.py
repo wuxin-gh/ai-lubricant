@@ -3,7 +3,7 @@
 Uses the ``bcrypt`` library directly rather than ``passlib``: passlib 1.7.4
 reads ``bcrypt.__about__.__version__`` which was removed in bcrypt 5.x, and its
 ``detect_wrap_bug`` probe crashes on bcrypt 5. The bcrypt library is
-byte-compatible with the MonkeyCode Go side (``golang.org/x/crypto/bcrypt``),
+byte-compatible with the upstream Go side (``golang.org/x/crypto/bcrypt``),
 so ``$2a$``/``$2b$`` hashes verify across both implementations.
 
 bcrypt only hashes the first 72 bytes of a password. We reject longer inputs

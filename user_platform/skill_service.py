@@ -1,11 +1,11 @@
 """Agent skill / plugin domain service (user-facing listing).
 
-The MonkeyCode user surface exposes ``/api/v1/skills`` and ``/api/v1/plugins``
+The upstream user surface exposes ``/api/v1/skills`` and ``/api/v1/plugins``
 as read-oriented catalogs: skills/plugins are synced from git repos by an
 external worker, versioned, and delivered by scope (global/team/user). This
 service provides the read/list side scoped to the caller.
 
-Scope resolution mirrors MonkeyCode: a user sees global resources, their team's
+Scope resolution mirrors upstream: a user sees global resources, their team's
 resources, and their own. Sync/upload/version-activation depend on object
 storage + a sync worker and are layered on later; this slice is storage-read.
 

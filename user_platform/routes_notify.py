@@ -1,6 +1,6 @@
 """C-side notify domain routes (``/api/v1/users/notify``).
 
-Mirrors the MonkeyCode notify handler contract: notification channels,
+Mirrors the upstream notify handler contract: notification channels,
 subscriptions, the static event-type catalogue, and test delivery. Access
 control (owner / privileged) lives in ``notify_service``. The channel ``secret``
 is masked in responses; outbound delivery lives in ``notify_dispatch``.
@@ -24,7 +24,7 @@ from .deps import audit_user_action, get_current_user
 from .models import User
 from .notify_service import notify_service
 
-router = APIRouter(prefix="/api/v1/users/notify", tags=["monkeycode-notify"])
+router = APIRouter(prefix="/api/v1/users/notify", tags=["user-platform-notify"])
 
 
 def _ok(data: Any = None, message: str = "") -> dict:

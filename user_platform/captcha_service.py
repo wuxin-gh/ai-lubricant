@@ -1,6 +1,6 @@
 """Self-hosted cap.js proof-of-work CAPTCHA backend.
 
-The vendored MonkeyCode frontend uses the ``@cap.js/widget`` (SHA-256 PoW
+The vendored upstream frontend uses the ``@cap.js/widget`` (SHA-256 PoW
 CAPTCHA). The widget talks to a self-hosted backend via two POST endpoints:
 
 * ``POST {apiEndpoint}challenge`` -> ``{"challenge": {c, s, d}, "token": ...,
@@ -203,7 +203,7 @@ class CaptchaService:
             try:
                 await redis.delete(key)
             except Exception:
-                logger.debug("[monkeycode-compat] captcha token delete failed", exc_info=True)
+                logger.debug("[user-platform] captcha token delete failed", exc_info=True)
         return True
 
 

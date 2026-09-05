@@ -515,7 +515,7 @@ class WebhookService:
                 ]
             )
         logger.info(
-            "[monkeycode-compat] webhook enabled: project={} platform={} hook_id={}",
+            "[user-platform] webhook enabled: project={} platform={} hook_id={}",
             project.id, platform, hook_id,
         )
         return _webhook_dict(row)
@@ -746,7 +746,7 @@ class WebhookService:
         row.last_error = None
         await row.save(update_fields=["callback_url", "last_error", "updated_at"])
         logger.info(
-            "[monkeycode-compat] webhook callback resynced: project={} url={}",
+            "[user-platform] webhook callback resynced: project={} url={}",
             project.id, new_url,
         )
         return _webhook_dict(row)
@@ -784,7 +784,7 @@ class WebhookService:
                 # orphaned platform hook can be cleaned up manually.
                 if "HTTP 404" not in str(exc):
                     logger.warning(
-                        "[monkeycode-compat] webhook delete failed: project={} error={}",
+                        "[user-platform] webhook delete failed: project={} error={}",
                         project.id, exc,
                     )
         await row.delete()

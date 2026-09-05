@@ -17,7 +17,7 @@ from .deps import get_current_user
 from .models import User
 from .notify_service import notify_service
 
-router = APIRouter(prefix="/api/v1/users/notifications", tags=["monkeycode-user-notifications"])
+router = APIRouter(prefix="/api/v1/users/notifications", tags=["user-platform-user-notifications"])
 
 
 class UserNotificationRuleReq(BaseModel):

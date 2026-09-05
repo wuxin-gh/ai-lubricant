@@ -29,10 +29,10 @@ async def db():
     await Tortoise.init(
         db_url="sqlite://:memory:",
         modules={
-            "monkeycode_compat": [
-                "monkeycode_compat.models",
-                "monkeycode_compat.models_project",
-                "monkeycode_compat.models_task",
+            "user_platform": [
+                "user_platform.models",
+                "user_platform.models_project",
+                "user_platform.models_task",
             ]
         },
         use_tz=False,
@@ -45,14 +45,14 @@ async def db():
 
 
 async def _make_user(name: str, email: str) -> uuid.UUID:
-    from monkeycode_compat.models import User
+    from user_platform.models import User
 
     user = await User.create(id=uuid.uuid4(), name=name, email=email)
     return user.id
 
 
 async def _make_project(user_id: uuid.UUID, name: str) -> uuid.UUID:
-    from monkeycode_compat.models_project import Project
+    from user_platform.models_project import Project
 
     project = await Project.create(id=uuid.uuid4(), user_id=user_id, name=name)
     return project.id
@@ -60,9 +60,9 @@ async def _make_project(user_id: uuid.UUID, name: str) -> uuid.UUID:
 
 @pytest.mark.asyncio
 async def test_list_projects_enriches_creator_requirement_and_task_counts(db):
-    from monkeycode_compat.models_project import ProjectIssue
-    from monkeycode_compat.models_task import ProjectTask, Task
-    from monkeycode_compat.project_service import project_service
+    from user_platform.models_project import ProjectIssue
+    from user_platform.models_task import ProjectTask, Task
+    from user_platform.project_service import project_service
 
     owner_id = await _make_user("张三", "zhangsan@example.com")
     other_id = await _make_user("李四", "lisi@example.com")
@@ -123,9 +123,9 @@ async def test_list_projects_enriches_creator_requirement_and_task_counts(db):
 
 @pytest.mark.asyncio
 async def test_list_projects_creator_none_when_owner_soft_deleted(db):
-    from monkeycode_compat.models import User
-    from monkeycode_compat.models_project import Project
-    from monkeycode_compat.project_service import project_service
+    from user_platform.models import User
+    from user_platform.models_project import Project
+    from user_platform.project_service import project_service
 
     owner = await User.create(id=uuid.uuid4(), name="软删", email="gone@example.com")
     await Project.create(id=uuid.uuid4(), user_id=owner.id, name="孤儿项目")
@@ -143,7 +143,7 @@ async def test_list_projects_creator_none_when_owner_soft_deleted(db):
 
 @pytest.mark.asyncio
 async def test_list_projects_empty_page_skips_enrichment(db):
-    from monkeycode_compat.project_service import project_service
+    from user_platform.project_service import project_service
 
     # No projects at all → empty page returned without enrichment queries.
     result = await project_service.list_projects(
@@ -155,7 +155,7 @@ async def test_list_projects_empty_page_skips_enrichment(db):
 
 @pytest.mark.asyncio
 async def test_list_projects_pagination_preserved(db):
-    from monkeycode_compat.project_service import project_service
+    from user_platform.project_service import project_service
 
     owner_id = await _make_user("分页", "page@example.com")
     for i in range(3):
@@ -179,8 +179,8 @@ async def test_list_projects_pagination_preserved(db):
 
 @pytest.mark.asyncio
 async def test_list_projects_normal_user_scoped_to_owned_and_collab(db):
-    from monkeycode_compat.models_project import ProjectCollaborator
-    from monkeycode_compat.project_service import project_service
+    from user_platform.models_project import ProjectCollaborator
+    from user_platform.project_service import project_service
 
     owner_id = await _make_user("所有者", "owner@example.com")
     viewer_id = await _make_user("访客", "viewer@example.com")
@@ -204,9 +204,9 @@ async def test_list_projects_normal_user_scoped_to_owned_and_collab(db):
 @pytest.mark.asyncio
 async def test_route_adds_editor_count_from_bulk_summaries(db, monkeypatch):
     """The route must derive editor_count from the existing bulk helper in one call."""
-    from monkeycode_compat import routes_project
-    from monkeycode_compat.models import User
-    from monkeycode_compat.models_project import Project
+    from user_platform import routes_project
+    from user_platform.models import User
+    from user_platform.models_project import Project
 
     owner = await User.create(id=uuid.uuid4(), name="路由", email="route@example.com")
     project1 = await Project.create(id=uuid.uuid4(), user_id=owner.id, name="带编辑器")

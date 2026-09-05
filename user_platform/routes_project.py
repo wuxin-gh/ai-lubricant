@@ -1,6 +1,6 @@
 """C-side project domain routes (``/api/v1/users/projects``).
 
-Mirrors the MonkeyCode project handler contract: projects + nested issues,
+Mirrors the upstream project handler contract: projects + nested issues,
 collaborators and issue comments. Access control (owner / collaborator /
 privileged) lives in ``project_service``. Storage only — never touches the
 model request pipeline.
@@ -28,7 +28,7 @@ from .routes_editors import (
 )
 from db import PostgresClient
 
-router = APIRouter(prefix="/api/v1/users/projects", tags=["monkeycode-projects"])
+router = APIRouter(prefix="/api/v1/users/projects", tags=["user-platform-projects"])
 
 # 技术栈扫描的后台任务引用表（仿 channel_import_jobs._tasks）：asyncio 只持弱
 # 引用，fire-and-forget 不留引用可能被 GC 中途丢弃；done_callback 自清理。

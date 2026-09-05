@@ -52,9 +52,9 @@ async def _group_team_id(group_id: str) -> str | None:
         return None
 
 # Admin-global node control plane.
-admin_router = APIRouter(prefix="/api/v1/admin", tags=["monkeycode-nodes-admin"])
+admin_router = APIRouter(prefix="/api/v1/admin", tags=["user-platform-nodes-admin"])
 # Team self-service node surface.
-team_router = APIRouter(prefix="/api/v1/teams", tags=["monkeycode-nodes-team"])
+team_router = APIRouter(prefix="/api/v1/teams", tags=["user-platform-nodes-team"])
 
 
 # ── request bodies ──────────────────────────────────────────────────────────

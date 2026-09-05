@@ -23,7 +23,7 @@ from .models import User
 from .node_client.tools import PRESET_APPROVAL_CATALOG, _segment_command_key, _split_shell_command, _tokens
 from . import shell_approval_service
 
-router = APIRouter(prefix="/api/v1/users/shell-approval", tags=["monkeycode-user-shell-approval"])
+router = APIRouter(prefix="/api/v1/users/shell-approval", tags=["user-platform-user-shell-approval"])
 
 _SHELL_FLAVORS = ("posix", "powershell", "cmd", "unknown")
 _MAX_KEY_LEN = 64

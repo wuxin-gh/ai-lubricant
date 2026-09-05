@@ -13,7 +13,7 @@ from .models import User
 from .team_models_service import team_models_service
 from .team_users_service import team_users_service
 
-router = APIRouter(tags=["monkeycode-team-models"])
+router = APIRouter(tags=["user-platform-team-models"])
 
 
 # ── models ────────────────────────────────────────────────────────────────────

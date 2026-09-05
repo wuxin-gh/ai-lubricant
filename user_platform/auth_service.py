@@ -71,7 +71,7 @@ class AuthService:
             role=role,
             status=status,
         )
-        logger.info("[monkeycode-compat] user created id={} email={}", user.id, email)
+        logger.info("[user-platform] user created id={} email={}", user.id, email)
         return _to_authed(user)
 
     async def password_login(self, email: str, password: str) -> tuple[AuthedUser, str]:

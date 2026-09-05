@@ -1,10 +1,10 @@
-"""Optional MonkeyCode compatibility services (data service only).
+"""Optional upstream compatibility services (data service only).
 
 The compatibility layer is disabled by default and must never become a hard
 runtime dependency of the model request pipeline. It runs inside the data
 service (``main.py``). The node control service is a separate, self-contained
 package (:mod:`node_server`) that shares no Python code with this one; the data
-service reaches it only over HTTP through :mod:`monkeycode_compat.node_client`.
+service reaches it only over HTTP through :mod:`user_platform.node_client`.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ async def init() -> bool:
     if not settings.enabled:
         return False
     if not settings.database_url:
-        logger.warning("[monkeycode-compat] enabled but database URL is empty; skipped")
+        logger.warning("[user-platform] enabled but database URL is empty; skipped")
         return False
 
     try:
@@ -42,7 +42,7 @@ async def init() -> bool:
 
             await ensure_builtin_sops()
         except Exception:
-            logger.exception("[monkeycode-compat] built-in SOP provisioning failed")
+            logger.exception("[user-platform] built-in SOP provisioning failed")
         from .webhook_review_worker import webhook_review_worker
 
         await webhook_review_worker.start()
@@ -50,10 +50,10 @@ async def init() -> bool:
 
         await task_runtime_worker.start()
         _initialized = True
-        logger.info("[monkeycode-compat] initialized")
+        logger.info("[user-platform] initialized")
         return True
     except Exception:
-        logger.exception("[monkeycode-compat] initialization failed; main service continues")
+        logger.exception("[user-platform] initialization failed; main service continues")
         return False
 
 
@@ -73,7 +73,7 @@ async def close() -> None:
 
         await close_database()
     except Exception:
-        logger.exception("[monkeycode-compat] shutdown failed")
+        logger.exception("[user-platform] shutdown failed")
     finally:
         _initialized = False
 
@@ -208,7 +208,7 @@ def mount_routes(app) -> bool:
                 )
             )
         except Exception:
-            logger.exception("[monkeycode-compat] remote node proxy setup failed")
+            logger.exception("[user-platform] remote node proxy setup failed")
 
         # Preserve Connect server-stream framing while forwarding
         # FollowNodeSession to the control process.
@@ -262,12 +262,12 @@ def mount_routes(app) -> bool:
                 ),
             )
         except Exception:
-            logger.exception("[monkeycode-compat] follow proxy mount failed")
+            logger.exception("[user-platform] follow proxy mount failed")
 
-        logger.info("[monkeycode-compat] platform routes mounted")
+        logger.info("[user-platform] platform routes mounted")
         return True
     except Exception:
-        logger.exception("[monkeycode-compat] route mount failed; main service continues")
+        logger.exception("[user-platform] route mount failed; main service continues")
         return False
 
 

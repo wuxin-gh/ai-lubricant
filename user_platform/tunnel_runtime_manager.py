@@ -129,7 +129,7 @@ def _now_plus(seconds: int) -> datetime:
 def _compat_conn():
     from tortoise import Tortoise
 
-    return Tortoise.get_connection("monkeycode_compat")
+    return Tortoise.get_connection("user_platform")
 
 
 def is_grouped(scheme: TunnelScheme) -> bool:

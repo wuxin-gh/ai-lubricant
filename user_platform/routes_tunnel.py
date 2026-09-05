@@ -24,7 +24,7 @@ from .project_service import project_service
 from . import tunnel_service
 from .tunnel_service import TunnelServiceError
 
-router = APIRouter(prefix="/api/v1/users", tags=["monkeycode-tunnels"])
+router = APIRouter(prefix="/api/v1/users", tags=["user-platform-tunnels"])
 
 
 def _to_http(exc: TunnelServiceError) -> HTTPException:

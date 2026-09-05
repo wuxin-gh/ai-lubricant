@@ -120,7 +120,7 @@ async def publish_once() -> dict[str, Any]:
 def _emit_publish_failed(module: str, error: str) -> None:
     """达上限/本轮失败都发站内提醒的轻量包装；通知系统不可用时静默。"""
     try:
-        from monkeycode_compat.notify_core import emit_notification_background
+        from user_platform.notify_core import emit_notification_background
 
         emit_notification_background(
             "marketplace.publish_failed",

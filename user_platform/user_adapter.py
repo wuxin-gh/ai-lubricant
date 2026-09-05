@@ -26,7 +26,7 @@ async def ensure_system_user() -> SystemUser:
         },
     )
     if created:
-        logger.info("[monkeycode-compat] system user created id={}", user_id)
+        logger.info("[user-platform] system user created id={}", user_id)
     return user
 
 
@@ -59,6 +59,6 @@ async def seed_bootstrap_admin() -> None:
             role="admin",
             status="active",
         )
-        logger.info("[monkeycode-compat] bootstrap admin created email={}", email)
+        logger.info("[user-platform] bootstrap admin created email={}", email)
     except ValueError as exc:
-        logger.warning("[monkeycode-compat] bootstrap admin skipped: {}", exc)
+        logger.warning("[user-platform] bootstrap admin skipped: {}", exc)

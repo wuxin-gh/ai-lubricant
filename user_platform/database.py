@@ -13,31 +13,31 @@ from .config import settings
 # Compatibility models live in their own namespace to avoid clashing with the
 # main service tables. Only additive ``mc_*`` tables are generated here.
 MODEL_MODULES = [
-    "monkeycode_compat.models",
-    "monkeycode_compat.models_task",
-    "monkeycode_compat.models_project",
-    "monkeycode_compat.models_git",
-    "monkeycode_compat.models_skill",
-    "monkeycode_compat.models_notify",
-    "monkeycode_compat.models_team_admin",
-    "monkeycode_compat.models_resources",
-    "monkeycode_compat.models_webhook",
-    "monkeycode_compat.models_webhook_event",
-    "monkeycode_compat.models_review",
-    "monkeycode_compat.models_tunnel",
-    "monkeycode_compat.models_environment",
+    "user_platform.models",
+    "user_platform.models_task",
+    "user_platform.models_project",
+    "user_platform.models_git",
+    "user_platform.models_skill",
+    "user_platform.models_notify",
+    "user_platform.models_team_admin",
+    "user_platform.models_resources",
+    "user_platform.models_webhook",
+    "user_platform.models_webhook_event",
+    "user_platform.models_review",
+    "user_platform.models_tunnel",
+    "user_platform.models_environment",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
 ]
-APP_LABEL = "monkeycode_compat"
+APP_LABEL = "user_platform"
 
 _TORTOISE_CONFIG = {
-    "connections": {"monkeycode_compat": settings.database_url},
+    "connections": {"user_platform": settings.database_url},
     "apps": {
         APP_LABEL: {
             "models": MODEL_MODULES,
-            "default_connection": "monkeycode_compat",
+            "default_connection": "user_platform",
         }
     },
 }
@@ -48,7 +48,7 @@ async def init_database() -> None:
     from tortoise import Tortoise
 
     config = dict(_TORTOISE_CONFIG)
-    config["connections"] = {"monkeycode_compat": settings.database_url}
+    config["connections"] = {"user_platform": settings.database_url}
     # _enable_global_fallback: FastAPI runs lifespan (where init() runs) in a
     # background task, but request handlers run in a different task with no
     # ContextVar link. The global fallback lets the compat layers' Tortoise
@@ -79,7 +79,7 @@ async def init_database() -> None:
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
-    logger.debug("[monkeycode-compat] tortoise schemas ready")
+    logger.debug("[user-platform] tortoise schemas ready")
 
 
 async def _drop_retired_agent_skill_storage() -> None:
@@ -95,7 +95,7 @@ async def _drop_retired_agent_skill_storage() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     rows = await conn.execute_query_dict(
         "SELECT table_name FROM information_schema.tables "
         "WHERE table_name = 'mc_agent_skill_bindings'"
@@ -103,7 +103,7 @@ async def _drop_retired_agent_skill_storage() -> None:
     if not rows:
         return
     await conn.execute_script("DROP TABLE IF EXISTS mc_agent_skill_bindings CASCADE;")
-    logger.info("[monkeycode-compat] dropped retired table mc_agent_skill_bindings")
+    logger.info("[user-platform] dropped retired table mc_agent_skill_bindings")
 
 
 async def _ensure_additive_columns() -> None:
@@ -129,7 +129,7 @@ async def _ensure_additive_columns() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     # Tortoise.apps is an ``Apps`` object (not a plain dict); iterate via
     # ``.items()`` and pick our compat app's model map.
     app_models: dict = {}
@@ -164,7 +164,7 @@ async def _ensure_additive_columns() -> None:
                 f'ALTER TABLE "{table}" ADD COLUMN "{column}" {sql_type} NULL;'
             )
             logger.info(
-                "[monkeycode-compat] added missing column {}.{} ({})",
+                "[user-platform] added missing column {}.{} ({})",
                 table,
                 column,
                 sql_type,
@@ -182,7 +182,7 @@ async def _ensure_task_event_message_index() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     rows = await conn.execute_query_dict(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_name = 'mc_task_events'"
@@ -221,7 +221,7 @@ async def _ensure_task_event_seq_sequence() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     rows = await conn.execute_query_dict(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_name = 'mc_task_events'"
@@ -252,7 +252,7 @@ async def _migrate_project_issue_workflow() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     rows = await conn.execute_query_dict(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_name = 'mc_project_issues'"
@@ -274,7 +274,7 @@ async def _migrate_project_issue_workflow() -> None:
         UPDATE mc_project_issues SET status = 'unassigned' WHERE status = 'open';
         """
     )
-    logger.debug("[monkeycode-compat] project issue workflow migration ready")
+    logger.debug("[user-platform] project issue workflow migration ready")
 
 
 async def _migrate_task_bootstrap() -> None:
@@ -287,7 +287,7 @@ async def _migrate_task_bootstrap() -> None:
     """
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     rows = await conn.execute_query_dict(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'mc_tasks'"
     )
@@ -304,14 +304,14 @@ async def _migrate_task_bootstrap() -> None:
             WHERE provider_thread_id IS NOT NULL;
         """
     )
-    logger.debug("[monkeycode-compat] task bootstrap migration ready")
+    logger.debug("[user-platform] task bootstrap migration ready")
 
 
 async def _migrate_tunnel_runtime() -> None:
     """Backfill desired state and runtime rows for pre-runtime tunnel bindings."""
     from tortoise import Tortoise
 
-    conn = Tortoise.get_connection("monkeycode_compat")
+    conn = Tortoise.get_connection("user_platform")
     tables = await conn.execute_query_dict(
         "SELECT table_name FROM information_schema.tables "
         "WHERE table_name IN ('mc_tunnel_bindings','mc_tunnel_runtimes')"
@@ -335,7 +335,7 @@ async def _migrate_tunnel_runtime() -> None:
          WHERE delete_requested IS NULL;
         """
     )
-    logger.debug("[monkeycode-compat] tunnel runtime migration ready")
+    logger.debug("[user-platform] tunnel runtime migration ready")
 
 
 async def close_database() -> None:

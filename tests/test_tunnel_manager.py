@@ -15,12 +15,12 @@ import pytest
 import pytest_asyncio
 
 from tortoise import Tortoise
-from monkeycode_compat import tunnel_allocator as alloc
-from monkeycode_compat import tunnel_node_dispatch as dispatch
-from monkeycode_compat import tunnel_runtime_manager as rm
-from monkeycode_compat import tunnel_service as svc
-from monkeycode_compat import tunnel_cloudflare as cf
-from monkeycode_compat.models_tunnel import TunnelBinding, TunnelScheme
+from user_platform import tunnel_allocator as alloc
+from user_platform import tunnel_node_dispatch as dispatch
+from user_platform import tunnel_runtime_manager as rm
+from user_platform import tunnel_service as svc
+from user_platform import tunnel_cloudflare as cf
+from user_platform.models_tunnel import TunnelBinding, TunnelScheme
 
 
 @pytest_asyncio.fixture
@@ -28,11 +28,11 @@ async def db():
     """In-memory sqlite so allocate()'s _used_ports query can run."""
     await Tortoise.init(
         config={
-            "connections": {"monkeycode_compat": "sqlite://:memory:"},
+            "connections": {"user_platform": "sqlite://:memory:"},
             "apps": {
-                "monkeycode_compat": {
-                    "models": ["monkeycode_compat.models_tunnel"],
-                    "default_connection": "monkeycode_compat",
+                "user_platform": {
+                    "models": ["user_platform.models_tunnel"],
+                    "default_connection": "user_platform",
                 }
             },
         },
@@ -725,7 +725,7 @@ async def test_update_scheme_bumps_runtime_revisions_for_hot_restart(db, monkeyp
                 "zone_id": "z", "domain": "example.com"},
         enabled=True,
     )
-    from monkeycode_compat.models_tunnel import TunnelRuntime
+    from user_platform.models_tunnel import TunnelRuntime
 
     running_rt = await TunnelRuntime.create(
         id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
@@ -742,7 +742,7 @@ async def test_update_scheme_bumps_runtime_revisions_for_hot_restart(db, monkeyp
         return None
 
     monkeypatch.setattr(
-        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_notify
     )
 
     await svc.update_scheme(
@@ -784,7 +784,7 @@ async def test_reconcile_stops_process_when_scheme_disabled(db, monkeypatch):
 
 def test_is_live_guards_on_revision():
     """The supervisor's is_live must treat a revision bump as not-live."""
-    from monkeycode_compat.tunnel_supervisor import LocalTunnelSupervisor
+    from user_platform.tunnel_supervisor import LocalTunnelSupervisor
 
     sup = LocalTunnelSupervisor()
     key = "rt-1"
@@ -896,7 +896,7 @@ async def test_managed_dispatch_passes_token_via_env_not_argv(monkeypatch):
             started.update({"node_id": node_id, "args": args, "env": env or {}})
 
     monkeypatch.setattr(
-        "monkeycode_compat.node_client.get_local_node_client", lambda: FakeClient()
+        "user_platform.node_client.get_local_node_client", lambda: FakeClient()
     )
     # Monitoring the run needs a live loop consumer; stub it out.
     monkeypatch.setattr(dispatch, "_monitor_tool_run", lambda *a, **k: _noop())
@@ -930,7 +930,7 @@ def test_frpc_group_toml_contains_multiple_proxies():
 
 
 def test_runtime_key_groups_frpc_but_not_quick():
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
 
     frpc = _scheme("frpc", {})
     quick = _scheme("cloudflared", {"mode": "quick"})
@@ -939,14 +939,14 @@ def test_runtime_key_groups_frpc_but_not_quick():
 
 
 def test_runtime_key_keeps_npc_per_binding_until_verified():
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
 
     npc = _scheme("npc", {})
     assert rm.runtime_key(npc, "node-a", "b1") != rm.runtime_key(npc, "node-a", "b2")
 
 
 def test_readiness_parser():
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
 
     assert rm._readiness("frpc", "login to server success") == "ready"
     assert rm._readiness("cloudflared", "Registered tunnel connection") == "ready"
@@ -957,7 +957,7 @@ def test_readiness_parser():
 @pytest.mark.asyncio
 async def test_runtime_event_revision_fences_late_exit(monkeypatch):
     """EXITED from a replaced process must not mark the current revision failed."""
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
 
     runtime = type("Runtime", (), {
         "config_revision": 2,
@@ -974,7 +974,7 @@ async def test_runtime_event_revision_fences_late_exit(monkeypatch):
 
 
 def test_quick_and_npc_remain_per_binding_runtime():
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
 
     quick = _scheme("cloudflared", {"mode": "quick"})
     npc = _scheme("npc", {})
@@ -1015,7 +1015,7 @@ def test_resolve_project_node_requires_live_task(monkeypatch):
     import asyncio
 
     monkeypatch.setattr(
-        "monkeycode_compat.models_task.ProjectTask.filter",
+        "user_platform.models_task.ProjectTask.filter",
         classmethod(lambda cls, **k: _q([])),
     )
     with pytest.raises(svc.TunnelServiceError) as exc:
@@ -1034,15 +1034,15 @@ def test_resolve_project_node_picks_node(monkeypatch):
 
     task = _TaskRow(uuid.uuid4(), "exec-node-7")
     monkeypatch.setattr(
-        "monkeycode_compat.models_task.ProjectTask.filter",
+        "user_platform.models_task.ProjectTask.filter",
         classmethod(lambda cls, **k: _q([type("R", (), {"task_id": task.id})()])),
     )
     monkeypatch.setattr(
-        "monkeycode_compat.models_task.Task.filter",
+        "user_platform.models_task.Task.filter",
         classmethod(lambda cls, **k: _q([task])),
     )
     monkeypatch.setattr(
-        "monkeycode_compat.models_task.TaskNodeBinding.get_or_none",
+        "user_platform.models_task.TaskNodeBinding.get_or_none",
         classmethod(lambda cls, **k: _awaitable(None)),
     )
     resolved = asyncio.run(
@@ -1075,7 +1075,7 @@ async def test_main_service_target_dispatches_locally(monkeypatch):
         called["binding"] = str(b.id)
         return None
 
-    import monkeycode_compat.tunnel_runtime_manager as runtime_manager
+    import user_platform.tunnel_runtime_manager as runtime_manager
     monkeypatch.setattr(runtime_manager, "reconcile_binding", fake_reconcile)
 
     await dispatch.dispatch_binding(binding, scheme)
@@ -1086,7 +1086,7 @@ async def test_main_service_target_dispatches_locally(monkeypatch):
 
 
 def test_binaries_pick_windows_zip(monkeypatch):
-    import monkeycode_compat.tunnel_binaries as bins
+    import user_platform.tunnel_binaries as bins
     monkeypatch.setattr(bins.platform, "system", lambda: "Windows")
     monkeypatch.setattr(bins.platform, "machine", lambda: "AMD64")
     url, archive, member = bins.resolve_source("frpc")
@@ -1096,7 +1096,7 @@ def test_binaries_pick_windows_zip(monkeypatch):
 
 
 def test_binaries_pick_linux_targz(monkeypatch):
-    import monkeycode_compat.tunnel_binaries as bins
+    import user_platform.tunnel_binaries as bins
     monkeypatch.setattr(bins.platform, "system", lambda: "Linux")
     monkeypatch.setattr(bins.platform, "machine", lambda: "x86_64")
     url, archive, member = bins.resolve_source("frpc")
@@ -1106,7 +1106,7 @@ def test_binaries_pick_linux_targz(monkeypatch):
 
 
 def test_binaries_cloudflared_is_bare_binary(monkeypatch):
-    import monkeycode_compat.tunnel_binaries as bins
+    import user_platform.tunnel_binaries as bins
     monkeypatch.setattr(bins.platform, "system", lambda: "Linux")
     monkeypatch.setattr(bins.platform, "machine", lambda: "aarch64")
     url, archive, member = bins.resolve_source("cloudflared")
@@ -1116,7 +1116,7 @@ def test_binaries_cloudflared_is_bare_binary(monkeypatch):
 
 
 def test_binaries_binary_name_has_exe_on_windows(monkeypatch):
-    import monkeycode_compat.tunnel_binaries as bins
+    import user_platform.tunnel_binaries as bins
     monkeypatch.setattr(bins.platform, "system", lambda: "Windows")
     monkeypatch.setattr(bins.platform, "machine", lambda: "AMD64")
     assert bins.binary_name("frpc") == "frpc.exe"
@@ -1126,7 +1126,7 @@ def test_binaries_binary_name_has_exe_on_windows(monkeypatch):
 
 def test_binaries_custom_url_override(monkeypatch):
     """An operator mirror URL is substituted with platform tokens."""
-    import monkeycode_compat.tunnel_binaries as bins
+    import user_platform.tunnel_binaries as bins
     monkeypatch.setattr(bins.platform, "system", lambda: "Linux")
     monkeypatch.setattr(bins.platform, "machine", lambda: "x86_64")
     url, _archive, _member = bins.resolve_source(
@@ -1165,7 +1165,7 @@ async def test_managed_restart_reuses_existing_tunnel(monkeypatch):
             started.update({"env": env or {}, "args": args})
 
     monkeypatch.setattr(
-        "monkeycode_compat.node_client.get_local_node_client", lambda: FakeClient()
+        "user_platform.node_client.get_local_node_client", lambda: FakeClient()
     )
     monkeypatch.setattr(dispatch, "_monitor_tool_run", lambda *a, **k: _noop())
 
@@ -1184,8 +1184,8 @@ async def test_stop_binding_enters_runtime_reconciler(monkeypatch):
     binding.node_id = svc.MAIN_SERVICE_TARGET
     binding.scheme_id = uuid.uuid4()
     called: dict = {}
-    import monkeycode_compat.tunnel_runtime_manager as runtime_manager
-    import monkeycode_compat.tunnel_node_dispatch as tnd
+    import user_platform.tunnel_runtime_manager as runtime_manager
+    import user_platform.tunnel_node_dispatch as tnd
 
     async def fake_desired(b, scheme, desired):
         called["desired"] = desired
@@ -1215,7 +1215,7 @@ async def test_create_binding_returns_pending_and_notifies(db, monkeypatch):
         notified.append({"runtime_id": runtime_id, "target_id": target_id})
 
     monkeypatch.setattr(
-        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_notify
     )
 
     row = await svc.create_binding(
@@ -1247,7 +1247,7 @@ async def test_create_binding_managed_surfaces_public_addr_at_create(db, monkeyp
         return None
 
     monkeypatch.setattr(
-        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_notify
     )
 
     row = await svc.create_binding(
@@ -1278,7 +1278,7 @@ async def test_delete_binding_marks_soft_delete_and_notifies(db, monkeypatch):
         notified.append({"runtime_id": runtime_id, "target_id": target_id})
 
     monkeypatch.setattr(
-        "monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_notify
     )
 
     result = await svc.delete_binding(str(scheme.user_id), str(binding.id))
@@ -1331,7 +1331,7 @@ async def test_update_binding_changes_port_and_node(db, monkeypatch):
     async def fake_notify(*, runtime_id=None, target_id=None):
         notified.append({"runtime_id": runtime_id, "target_id": target_id})
 
-    monkeypatch.setattr("monkeycode_compat.tunnel_notify.notify_tunnel_changed", fake_notify)
+    monkeypatch.setattr("user_platform.tunnel_notify.notify_tunnel_changed", fake_notify)
     result = await svc.update_binding(
         str(scheme.user_id), str(binding.id), scheme_id=str(scheme.id),
         node_id="node-new", local_host="10.0.0.7", local_port=9000,
@@ -1367,7 +1367,7 @@ async def test_update_binding_managed_subdomain_rebuilds_dns(db, monkeypatch):
 
     monkeypatch.setattr(cf, "delete_dns_record", fake_delete_dns_record)
     monkeypatch.setattr(
-        "monkeycode_compat.tunnel_notify.notify_tunnel_changed",
+        "user_platform.tunnel_notify.notify_tunnel_changed",
         lambda **kwargs: _noop(),
     )
     result = await svc.update_binding(
@@ -1404,7 +1404,7 @@ async def test_update_binding_rejects_scheme_change(db):
 @pytest.mark.asyncio
 async def test_lease_no_owner_always_acquires(db):
     """Single-replica / tests: no owner configured → claim always succeeds."""
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
     runtime = await rm.TunnelRuntime.create(
         id=uuid.uuid4(), scheme_id=uuid.uuid4(), target_id="__main__",
         runtime_key="k", kind="frpc",
@@ -1416,7 +1416,7 @@ async def test_lease_no_owner_always_acquires(db):
 @pytest.mark.asyncio
 async def test_lease_second_owner_cannot_steal_live_lease(db, monkeypatch):
     """A live lease held by another owner blocks this process from acquiring it."""
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
     rm.configure_lease(owner="replica-A", ttl_seconds=60)
     try:
         runtime = await rm.TunnelRuntime.create(
@@ -1434,7 +1434,7 @@ async def test_lease_second_owner_cannot_steal_live_lease(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_lease_expired_can_be_taken_over(db, monkeypatch):
     """An expired lease is acquirable by a different owner (crash recovery)."""
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
     from datetime import timedelta
     rm.configure_lease(owner="replica-A", ttl_seconds=60)
     try:
@@ -1455,7 +1455,7 @@ async def test_lease_expired_can_be_taken_over(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_release_lease_lets_other_owner_acquire(db):
     """Releasing our lease lets a different process immediately take over."""
-    import monkeycode_compat.tunnel_runtime_manager as rm
+    import user_platform.tunnel_runtime_manager as rm
     rm.configure_lease(owner="replica-A", ttl_seconds=60)
     try:
         runtime = await rm.TunnelRuntime.create(
@@ -1494,7 +1494,7 @@ async def test_notify_payload_has_no_secrets(db, monkeypatch):
     monkeypatch.setattr(
         "tortoise.Tortoise.get_connection", lambda _name: _FakeConn()
     )
-    from monkeycode_compat import tunnel_notify as tn
+    from user_platform import tunnel_notify as tn
     await tn.notify_tunnel_changed(runtime_id=str(scheme.id), target_id="__main__")
     assert captured
     assert "SECRET-TOKEN-VALUE" not in captured[-1]

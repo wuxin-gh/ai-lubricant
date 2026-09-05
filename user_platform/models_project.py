@@ -1,10 +1,10 @@
 """Tortoise models for the project domain (``mc_*`` tables only).
 
-Mirror the MonkeyCode ent schema for projects, issues, collaborators and issue
+Mirror the upstream ent schema for projects, issues, collaborators and issue
 comments. Storage only; multi-user isolation is enforced by ``user_id`` in the
 service layer.
 
-Enums (from MonkeyCode consts):
+Enums (from upstream consts):
 * ProjectIssueType:             requirement | bug
 * ProjectIssueStatus:           requirement and bug use separate state flows
 * ProjectIssuePriority:         1 | 2 | 3   (default 2)

@@ -2,7 +2,7 @@
 
 Kept free of any ORM/tortoise import so it can be unit-tested without a
 database and reused by ``auth_service`` without pulling extra deps. Mirrors the
-validation MonkeyCode applies before persisting a user.
+validation upstream applies before persisting a user.
 """
 from __future__ import annotations
 

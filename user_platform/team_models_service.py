@@ -1,6 +1,6 @@
 """Team models + login-methods domain service (storage only).
 
-Pure storage + configuration for the MonkeyCode team-admin surface. This layer
+Pure storage + configuration for the upstream team-admin surface. This layer
 never touches the VM runtime. Secrets never leave in cleartext:
 ``TeamModel.api_key`` is masked via ``mask_key`` and ``TeamOIDCConfig.client_secret``
 is reduced to a boolean presence flag (``has_client_secret``).

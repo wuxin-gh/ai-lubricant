@@ -21,7 +21,7 @@ from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
 from agent import conversation_store, scene_context
 # 审批超时中止本轮的信号异常（仅 stdlib 依赖，模块级导入无循环风险）。
-from monkeycode_compat.node_client.approvals import ApprovalDenied, ApprovalTimeout
+from user_platform.node_client.approvals import ApprovalDenied, ApprovalTimeout
 
 if TYPE_CHECKING:
     from agent.agent_main import GenericAgent
@@ -188,16 +188,16 @@ async def _collect_attachment_media(
 
 # ── 调用者鉴权 ────────────────────────────────────────────────────────
 # 一套 /agent/* 接口同时服务两类调用者：
-#   - C 端用户（monkeycode session cookie）：get_agent_caller 返回其 user_id(str)，
+#   - C 端用户（user_platform session cookie）：get_agent_caller 返回其 user_id(str)，
 #     数据按 user_id 隔离（只看/管自己的 + 平台公共 Agent）。
 #   - 管理员（/admin/login 换取的 Bearer token）：返回 None，不过滤，保持旧行为。
 # 两者都拿不到 → 401。
 
 async def _resolve_user_from_session() -> str | None:
-    """从 monkeycode C 端 session cookie 解析当前用户 id；无则 None。"""
+    """从 user_platform C 端 session cookie 解析当前用户 id；无则 None。"""
     try:
         from admin import _current_user_cookie
-        from monkeycode_compat.session import session_store, USER_SESSION_COOKIE
+        from user_platform.session import session_store, USER_SESSION_COOKIE
         cookie = _current_user_cookie.get(None)
         if not cookie:
             return None
@@ -239,7 +239,7 @@ async def _resolve_agent_owner(caller: str | None) -> str:
     """
     if caller is not None:
         return caller
-    from monkeycode_compat.deps import _ensure_emergency_admin
+    from user_platform.deps import _ensure_emergency_admin
     admin = await _ensure_emergency_admin()
     return str(admin.id)
 
@@ -247,7 +247,7 @@ async def _resolve_agent_owner(caller: str | None) -> str:
 async def _resolve_team_id_safe(user_id: str) -> str | None:
     """解析用户所属 team；失败返回 None（不阻断建 agent）。"""
     try:
-        from monkeycode_compat.deps import resolve_team_id
+        from user_platform.deps import resolve_team_id
         return await resolve_team_id(user_id)
     except Exception:
         return None
@@ -1032,7 +1032,7 @@ async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
     if result.endswith("0"):
         raise HTTPException(404, f"Agent {agent_id} not found")
     try:
-        from monkeycode_compat.models_skill import AgentSopBinding
+        from user_platform.models_skill import AgentSopBinding
 
         await AgentSopBinding.filter(agent_id=agent_id).delete()
     except Exception as exc:  # noqa: BLE001 - main Agent deletion remains authoritative
@@ -1282,7 +1282,7 @@ async def _provision_marketplace_mcp(agent_id: int, caller: str | None) -> None:
     """Grant the reserved marketplace MCP only from the admin conversation flow."""
     if caller is not None:
         # C-side admin sessions resolve to a user id; verify the actual role.
-        from monkeycode_compat.models import User
+        from user_platform.models import User
 
         user = await User.get_or_none(id=caller)
         if user is None or user.role != "admin" or user.is_deleted or user.is_blocked:
@@ -1741,7 +1741,7 @@ async def _stream_conversation_turn(
             node_id = ((conv.get("chat_settings") or {}).get("node_id") or "").strip()
             node_shell_batch = None
             if node_id:
-                from monkeycode_compat.node_client.tools import register_node_shell_exec
+                from user_platform.node_client.tools import register_node_shell_exec
 
                 # 终端绑定：命令注入浏览器当前连着的那个 PTY，工作目录用页面正在看的
                 # 目录（模型不自己选 cwd）。没有 terminal_id 时工具直接报错，不退回
@@ -1753,7 +1753,7 @@ async def _stream_conversation_turn(
                 # allow-list and keep the normal one-time confirmation flow.
                 auto_allow_keys: set[str] | None = None
                 try:
-                    from monkeycode_compat.shell_approval_service import list_node_auto_allow_keys
+                    from user_platform.shell_approval_service import list_node_auto_allow_keys
 
                     auto_allow_keys = await list_node_auto_allow_keys(node_id, shell_flavor)
                 except Exception:  # noqa: BLE001 — policy must never break sending
@@ -2176,7 +2176,7 @@ async def _caller_authorized_for_node(caller: str | None, node_id: str) -> bool:
     if caller is None:
         return True  # 管理员
     try:
-        from monkeycode_compat.nodes_service import nodes_service
+        from user_platform.nodes_service import nodes_service
         binding = await nodes_service.user_can_use_node(str(caller), node_id)
         return binding is not None
     except Exception:  # noqa: BLE001 — 授权失败按拒绝处理
@@ -2186,8 +2186,8 @@ async def _caller_authorized_for_node(caller: str | None, node_id: str) -> bool:
 async def _node_shell_flavor(node_id: str) -> str:
     """Derive the terminal shell from trusted node telemetry, failing closed."""
     try:
-        from monkeycode_compat.node_client.client import get_local_node_client
-        from monkeycode_compat.shell_approval_service import infer_node_shell_flavor
+        from user_platform.node_client.client import get_local_node_client
+        from user_platform.shell_approval_service import infer_node_shell_flavor
 
         rows = await get_local_node_client().list_nodes()
         node = next((row for row in rows if row.get("node_id") == node_id), None)
@@ -2203,7 +2203,7 @@ async def _node_available_for_host_exec(node_id: str) -> bool:
     capability is ``terminal`` (interactive shell), not ``host_exec``.
     """
     try:
-        from monkeycode_compat.node_client.client import get_local_node_client
+        from user_platform.node_client.client import get_local_node_client
 
         rows = await get_local_node_client().list_nodes()
         node = next((row for row in rows if row.get("node_id") == node_id), None)
@@ -2227,7 +2227,7 @@ async def resolve_approval(
     caller: str | None = Depends(get_agent_caller),
 ) -> dict:
     _require_ch()
-    from monkeycode_compat.node_client.approvals import approval_registry
+    from user_platform.node_client.approvals import approval_registry
 
     conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
@@ -2274,7 +2274,7 @@ async def list_approvals(
 ) -> dict:
     """Pending confirmations for a conversation (reconnect recovery)."""
     _require_ch()
-    from monkeycode_compat.node_client.approvals import approval_registry
+    from user_platform.node_client.approvals import approval_registry
 
     conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
@@ -2484,7 +2484,7 @@ async def _resolve_group_system_key(api_key_id: int, caller: str) -> dict | None
     import/查询失败都吞成 None，不影响自有 key 的既有路径。
     """
     try:
-        from monkeycode_compat.routes import resolve_system_api_key_for_user
+        from user_platform.routes import resolve_system_api_key_for_user
     except Exception:
         return None
     try:
@@ -2695,7 +2695,7 @@ async def list_available_mcp(caller: str | None = Depends(get_agent_caller)) -> 
     upstream_items: list[dict] = []
 
     # 注：mcp_service_users 表的 user_id 引用 mcp_users.id（INTEGER），与 C 端 session 的
-    # monkeycode user_id（UUID）不是同一个用户模型。此处 admin 段不做按用户授权过滤，
+    # user_platform user_id（UUID）不是同一个用户模型。此处 admin 段不做按用户授权过滤，
     # 返回所有 user_id IS NULL 且 enabled 的管理端服务；per-user 授权在此处无意义。
     for svc in all_services:
         name = str(svc.get("name") or "")

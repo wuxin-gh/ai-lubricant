@@ -1,4 +1,4 @@
-"""Contract tests for the optional MonkeyCode compatibility layer.
+"""Contract tests for the optional upstream compatibility layer.
 
 These tests do not require a real database: they only assert that the module
 imports cleanly when the optional deps are missing, and that the config
@@ -40,7 +40,7 @@ def test_compat_disabled_by_default(monkeypatch):
         "AI_LUBRICANT_USER_ADAPTER_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
-    import monkeycode_compat.config as cfg
+    import user_platform.config as cfg
 
     importlib.reload(cfg)
     assert cfg.settings.enabled is False
@@ -50,7 +50,7 @@ def test_compat_disabled_by_default(monkeypatch):
 def test_system_user_id_is_deterministic(monkeypatch):
     _isolate_from_real_env(monkeypatch)
     monkeypatch.delenv("AI_LUBRICANT_SYSTEM_USER_ID", raising=False)
-    import monkeycode_compat.config as cfg
+    import user_platform.config as cfg
 
     importlib.reload(cfg)
     assert cfg.settings.system_user_id == "00000000-0000-0000-0000-000000000001"
@@ -61,7 +61,7 @@ def test_legacy_env_names_still_enable_compat(monkeypatch):
     _isolate_from_real_env(monkeypatch)
     monkeypatch.setenv("MONKEYCODE_COMPAT_ENABLED", "true")
     monkeypatch.setenv("MONKEYCODE_SYSTEM_USER_EMAIL", "ops@example.com")
-    import monkeycode_compat.config as cfg
+    import user_platform.config as cfg
 
     importlib.reload(cfg)
     assert cfg.settings.enabled is True
@@ -73,7 +73,7 @@ def test_conflicting_new_and_legacy_env_raises(monkeypatch):
     _isolate_from_real_env(monkeypatch)
     monkeypatch.setenv("AI_LUBRICANT_COMPAT_ENABLED", "false")
     monkeypatch.setenv("MONKEYCODE_COMPAT_ENABLED", "true")
-    import monkeycode_compat.config as cfg
+    import user_platform.config as cfg
 
     with pytest.raises(RuntimeError, match="MONKEYCODE_COMPAT_ENABLED"):
         importlib.reload(cfg)

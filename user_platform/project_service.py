@@ -4,7 +4,7 @@ Storage + access control for the project surface. Multi-user isolation is
 enforced by ``user_id``: a project is accessible to its owner, to collaborators
 (``mc_project_collaborators``), and to privileged (admin) callers.
 Write access on issues/comments additionally requires owner or read_write
-collaborator role, mirroring the MonkeyCode contract.
+collaborator role, mirroring the upstream contract.
 
 This layer is storage only — it never touches the model request pipeline.
 """
@@ -669,7 +669,7 @@ class ProjectService:
             project.stack_profile = profile
             await project.save(update_fields=["stack_profile"])
             logger.warning(
-                "[monkeycode-compat] stack scan tree failed: platform={} full_name={} project_id={} error={}",
+                "[user-platform] stack scan tree failed: platform={} full_name={} project_id={} error={}",
                 platform, full_name, project.id, exc,
             )
             return profile
@@ -769,7 +769,7 @@ class ProjectService:
             )
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] stack scan .gitmodules failed: platform={} project_id={} error={}",
+                "[user-platform] stack scan .gitmodules failed: platform={} project_id={} error={}",
                 platform, project.id, exc,
             )
             return [], False
@@ -868,7 +868,7 @@ class ProjectService:
             )
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] get tree failed: platform={} full_name={} project_id={} error={}",
+                "[user-platform] get tree failed: platform={} full_name={} project_id={} error={}",
                 platform,
                 full_name,
                 project.id,
@@ -930,7 +930,7 @@ class ProjectService:
             blob = await git_clients.fetch_blob(platform, full_name, opts, path=path, ref=sub_ref)
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] get blob failed: platform={} full_name={} project_id= error={}",
+                "[user-platform] get blob failed: platform={} full_name={} project_id= error={}",
                 platform,
                 full_name,
                 project.id,
@@ -995,7 +995,7 @@ class ProjectService:
             )
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] fetch .gitmodules failed: platform={} project_id={} error={}",
+                "[user-platform] fetch .gitmodules failed: platform={} project_id={} error={}",
                 platform,
                 project.id,
                 exc,

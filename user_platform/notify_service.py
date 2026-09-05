@@ -36,7 +36,7 @@ NOTIFY_CENTER_NAME = "通知中心"
 
 # Static notify event catalogue. Each entry carries a one-level ``category`` and
 # an ``owner_scope`` ("platform" = admin-only, "user" = configurable on the
-# user-side console). Legacy MonkeyCode types (task.*/vm.*/quota.*) are kept so
+# user-side console). Legacy upstream types (task.*/vm.*/quota.*) are kept so
 # existing subscriptions and history do not break; new typed events are added
 # alongside them (spec: preserve prior events, don't discard).
 NOTIFY_EVENT_TYPES = (
@@ -340,7 +340,7 @@ class NotifyService:
         """Make the channel's single subscription row match ``event_types``.
 
         The UI models events as a property *of the channel* (there is no
-        subscription screen), while storage keeps the MonkeyCode two-table shape.
+        subscription screen), while storage keeps the upstream two-table shape.
         Collapsing to one row per channel keeps both true without the UI ever
         having to know about subscriptions.
         """

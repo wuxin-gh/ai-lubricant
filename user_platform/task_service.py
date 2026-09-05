@@ -238,7 +238,7 @@ async def _validate_models_for_key(
     """
     from rate_limiter import ModelClientPool
     from model_catalog import is_internal_model_id
-    # 根 config 模块，不是 monkeycode_compat.config（后者是 settings）。
+    # 根 config 模块，不是 user_platform.config（后者是 settings）。
     import config as gateway_config
 
     cleaned: list[str] = []
@@ -525,7 +525,7 @@ async def _task_principal_view(task: Task) -> dict | None:
     try:
         params = await mcp_plugin_store.list_principal_params(task.mcp_user_id)
     except Exception:
-        logger.exception("[monkeycode-compat] task {} principal view failed", task.id)
+        logger.exception("[user-platform] task {} principal view failed", task.id)
         params = []
     return {
         "principal_id": int(task.mcp_user_id),
@@ -863,7 +863,7 @@ class TaskService:
         client = get_local_node_client()
         if not client.enabled:
             logger.info(
-                "[monkeycode-compat] task {} created (storage only; node server disabled)",
+                "[user-platform] task {} created (storage only; node server disabled)",
                 task.id,
             )
             result = await _task_detail(task)
@@ -951,7 +951,7 @@ class TaskService:
                 )
             except Exception:
                 logger.exception(
-                    "[monkeycode-compat] task {} initial input persist failed", task.id
+                    "[user-platform] task {} initial input persist failed", task.id
                 )
         # Fire-and-forget, strongly referenced (see _PENDING_CREATE_DISPATCHES):
         # the caller's request loop ends here, nothing else holds this task.
@@ -968,7 +968,7 @@ class TaskService:
                 pass
             except Exception as exc:  # noqa: BLE001 — background boundary
                 logger.opt(exception=exc).error(
-                    "[monkeycode-compat] task {} deferred dispatch crashed", task.id
+                    "[user-platform] task {} deferred dispatch crashed", task.id
                 )
 
         bg.add_done_callback(_finish)
@@ -1059,7 +1059,7 @@ class TaskService:
                         pushed_first_turn = claim in ("received", "running", "completed")
                 except Exception:
                     logger.exception(
-                        "[monkeycode-compat] task {} initial input push failed", task.id
+                        "[user-platform] task {} initial input push failed", task.id
                     )
             # ``processing`` means "the agent is working on a turn", which is what
             # the UI renders as 运行中. A dispatched-but-idle session is NOT that:
@@ -1099,7 +1099,7 @@ class TaskService:
             # Control plane unreachable at the transport layer: retryable. Make
             # it visible while keeping the task pending so manual start / first
             # message / the recovery worker can dispatch once it returns.
-            logger.info("[monkeycode-compat] task {} dispatch deferred: {}", task.id, exc)
+            logger.info("[user-platform] task {} dispatch deferred: {}", task.id, exc)
             await self._mark_dispatch_failed(task, str(exc) or "节点控制面暂不可用")
             await self._disable_task_mcp_principal(task)
         except RPCError as exc:
@@ -1109,7 +1109,7 @@ class TaskService:
             # not approved, cannot run the session — is a permanent rejection.
             retryable = exc.code == Code.UNAVAILABLE
             logger.info(
-                "[monkeycode-compat] task {} dispatch {} (code={}): {}",
+                "[user-platform] task {} dispatch {} (code={}): {}",
                 task.id, "deferred" if retryable else "rejected", exc.code, exc,
             )
             await self._disable_task_mcp_principal(task)
@@ -1119,7 +1119,7 @@ class TaskService:
                 terminal=not retryable,
             )
         except Exception as exc:
-            logger.exception("[monkeycode-compat] task {} orchestration failed", task.id)
+            logger.exception("[user-platform] task {} orchestration failed", task.id)
             await self._disable_task_mcp_principal(task)
             await self._mark_dispatch_failed(task, str(exc) or "派发异常", terminal=True)
         if (getattr(task, "workspace_state", "") or "") == "dispatch_failed" and (
@@ -1157,7 +1157,7 @@ class TaskService:
                 client_message_id__not_isnull=True,
             ).update(delivery_status="cancelled", failure_reason="dispatch_failed")
         except Exception:  # noqa: BLE001 — diagnostics must not mask the failure path
-            logger.exception("[monkeycode-compat] task {} cancel pending first turn failed", task.id)
+            logger.exception("[user-platform] task {} cancel pending first turn failed", task.id)
 
     @staticmethod
     def _emit_task_created(task: Task) -> None:
@@ -1207,7 +1207,7 @@ class TaskService:
 
             await Config.refresh_api_keys_cache()
         except Exception as exc:
-            logger.warning("[monkeycode-compat] API Key 快照刷新失败: {}", exc)
+            logger.warning("[user-platform] API Key 快照刷新失败: {}", exc)
 
     @staticmethod
     def _api_key_response(key_copy: dict) -> dict:
@@ -1321,7 +1321,7 @@ class TaskService:
         try:
             await self._persist_submodule_allowlist(task, repo_url, (repo.get("branch") or "").strip())
         except Exception:  # noqa: BLE001
-            logger.exception("[monkeycode-compat] task {} submodule allowlist build failed", task.id)
+            logger.exception("[user-platform] task {} submodule allowlist build failed", task.id)
 
     async def _persist_submodule_allowlist(self, task: Task, repo_url: str, branch: str) -> None:
         """Derive the ``.gitmodules`` submodule allowlist and store it for the proxy.
@@ -1366,7 +1366,7 @@ class TaskService:
             )
         except git_clients.GitClientError as exc:
             logger.info(
-                "[monkeycode-compat] task {} .gitmodules fetch failed (submodule proxy disabled): {}",
+                "[user-platform] task {} .gitmodules fetch failed (submodule proxy disabled): {}",
                 task.id, exc,
             )
             return
@@ -1403,7 +1403,7 @@ class TaskService:
             await Task.filter(id=task.id).update(config_snapshot=snapshot)
         except Exception:  # noqa: BLE001 - the main clone must not depend on this
             logger.exception(
-                "[monkeycode-compat] task {} submodule allowlist persist failed", task.id
+                "[user-platform] task {} submodule allowlist persist failed", task.id
             )
 
     async def _build_association_env(self, req: dict, task: Task) -> list[dict]:
@@ -1651,7 +1651,7 @@ class TaskService:
             await Task.filter(id=task.id).update(config_snapshot=snapshot)
         except Exception:  # noqa: BLE001
             logger.exception(
-                "[monkeycode-compat] task {} runtime error persist failed", task.id
+                "[user-platform] task {} runtime error persist failed", task.id
             )
 
     @staticmethod
@@ -1682,7 +1682,7 @@ class TaskService:
             )
         except Exception:  # noqa: BLE001
             logger.exception(
-                "[monkeycode-compat] task {} runtime stage clear failed", task.id
+                "[user-platform] task {} runtime stage clear failed", task.id
             )
 
     async def _dispatch_persisted_task_runtime(self, task: Task) -> str:
@@ -1733,14 +1733,14 @@ class TaskService:
                         raise
                     stale_handle = True
                     logger.info(
-                        "[monkeycode-compat] task {} handle {} stale (binding gone); re-dispatching",
+                        "[user-platform] task {} handle {} stale (binding gone); re-dispatching",
                         current.id, existing,
                     )
                 else:
                     if isinstance(probe_ack, dict) and probe_ack.get("ok") is False:
                         stale_handle = True
                         logger.info(
-                            "[monkeycode-compat] task {} handle {} stale (node ack not ok: {}); re-dispatching",
+                            "[user-platform] task {} handle {} stale (node ack not ok: {}); re-dispatching",
                             current.id, existing,
                             (probe_ack.get("error") or "").strip() or "node reported failure",
                         )
@@ -1852,7 +1852,7 @@ class TaskService:
                 # recovery worker doesn't loop on it forever.
                 retryable = exc.code == Code.UNAVAILABLE
                 logger.info(
-                    "[monkeycode-compat] task {} delayed dispatch {} (code={}): {}",
+                    "[user-platform] task {} delayed dispatch {} (code={}): {}",
                     current.id, "deferred" if retryable else "rejected", exc.code, exc,
                 )
                 await self._disable_task_mcp_principal(current)
@@ -1864,7 +1864,7 @@ class TaskService:
                 raise ValueError("node_server_unavailable" if retryable else "runtime_dispatch_failed") from exc
             except Exception as exc:
                 logger.exception(
-                    "[monkeycode-compat] task {} delayed dispatch failed", current.id
+                    "[user-platform] task {} delayed dispatch failed", current.id
                 )
                 await self._disable_task_mcp_principal(current)
                 await self._mark_dispatch_failed(current, str(exc) or "派发异常", terminal=True)
@@ -1930,13 +1930,13 @@ class TaskService:
             return
         try:
             import builtin_tool_store
-            from monkeycode_compat.config import settings
+            from user_platform.config import settings
 
             _row, token = await builtin_tool_store.issue_token(
                 "agent", str(task.id), display_token=False
             )
         except Exception:
-            logger.exception("[monkeycode-compat] issue-workflow token issuance failed")
+            logger.exception("[user-platform] issue-workflow token issuance failed")
             return
         base = (getattr(settings, "server_url", "") or "").rstrip("/")
         if not base:
@@ -1999,7 +1999,7 @@ class TaskService:
                         await mcp_plugin_store.set_services_for_mcp_user(existing, service_ids)
                     except Exception:
                         logger.exception(
-                            "[monkeycode-compat] task {} principal service refresh failed", task.id
+                            "[user-platform] task {} principal service refresh failed", task.id
                         )
                 if builtin_params:
                     await self._apply_task_builtin_tool_params(existing, builtin_params, owner)
@@ -2015,7 +2015,7 @@ class TaskService:
             )
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} principal create failed", task.id
+                "[user-platform] task {} principal create failed", task.id
             )
             return
         if service_ids:
@@ -2023,7 +2023,7 @@ class TaskService:
                 await mcp_plugin_store.set_services_for_mcp_user(principal_id, service_ids)
             except Exception:
                 logger.exception(
-                    "[monkeycode-compat] task {} principal service assign failed", task.id
+                    "[user-platform] task {} principal service assign failed", task.id
                 )
         if builtin_params:
             await self._apply_task_builtin_tool_params(principal_id, builtin_params, owner)
@@ -2032,7 +2032,7 @@ class TaskService:
             await task.save(update_fields=["mcp_user_id", "updated_at"])
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} mcp_user_id persist failed", task.id
+                "[user-platform] task {} mcp_user_id persist failed", task.id
             )
 
     @staticmethod
@@ -2068,7 +2068,7 @@ class TaskService:
             )
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task principal {} builtin tool params failed", principal_id
+                "[user-platform] task principal {} builtin tool params failed", principal_id
             )
 
     async def _task_mcp_service_ids(self, task: Task) -> list[int]:
@@ -2135,7 +2135,7 @@ class TaskService:
             await mcp_plugin_store.set_principal_enabled(principal_id, False)
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} principal disable failed", task.id
+                "[user-platform] task {} principal disable failed", task.id
             )
 
     async def _enable_task_mcp_principal(self, task: Task) -> None:
@@ -2154,7 +2154,7 @@ class TaskService:
             await mcp_plugin_store.set_principal_enabled(principal_id, True)
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} principal enable failed", task.id
+                "[user-platform] task {} principal enable failed", task.id
             )
 
     async def _delete_task_mcp_principal(self, task: Task) -> None:
@@ -2168,7 +2168,7 @@ class TaskService:
             await mcp_plugin_store.delete_mcp_principal(principal_id)
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} principal delete failed", task.id
+                "[user-platform] task {} principal delete failed", task.id
             )
         task.mcp_user_id = None
 
@@ -2190,7 +2190,7 @@ class TaskService:
                 await self._refresh_api_key_snapshot()
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} api key park failed", task.id
+                "[user-platform] task {} api key park failed", task.id
             )
 
     async def _resume_task_api_key(self, task: Task) -> None:
@@ -2209,7 +2209,7 @@ class TaskService:
                 await self._refresh_api_key_snapshot()
         except Exception:
             logger.exception(
-                "[monkeycode-compat] task {} api key resume failed", task.id
+                "[user-platform] task {} api key resume failed", task.id
             )
 
     async def update_task(
@@ -2273,7 +2273,7 @@ class TaskService:
                     )
                 except Exception:
                     logger.exception(
-                        "[monkeycode-compat] task {} principal service replace failed",
+                        "[user-platform] task {} principal service replace failed",
                         task.id,
                     )
             else:
@@ -2325,7 +2325,7 @@ class TaskService:
         try:
             await client.delete_node_session(session_id)
         except Exception:
-            logger.exception("[monkeycode-compat] task {} runtime stop failed", task.id)
+            logger.exception("[user-platform] task {} runtime stop failed", task.id)
             raise
         task.node_session_id = None
         if task.workspace_state == "pending":
@@ -2355,7 +2355,7 @@ class TaskService:
                     await client.delete_node_session(session_id)
                 except Exception:
                     logger.exception(
-                        "[monkeycode-compat] task {} session delete failed", task_id
+                        "[user-platform] task {} session delete failed", task_id
                     )
         if lease is not None:
             await ReviewNodeLease.filter(id=lease.id).delete()
@@ -2428,7 +2428,7 @@ class TaskService:
         already know how to dispatch from.
         """
         logger.info(
-            "[monkeycode-compat] task {} node session {} is stale ({}); clearing handle",
+            "[user-platform] task {} node session {} is stale ({}); clearing handle",
             task.id, session_id, reason,
         )
         await Task.filter(id=task.id, node_session_id=session_id).update(node_session_id=None)
@@ -2757,7 +2757,7 @@ class TaskService:
             except Exception:
                 # 消息已经送达；标题是展示元数据，回填失败不能把成功的
                 # 首条对话报告成失败。下次消息/刷新仍可再次尝试补齐。
-                logger.warning("[monkeycode-compat] failed to backfill title for task {}", task.id)
+                logger.warning("[user-platform] failed to backfill title for task {}", task.id)
         if task.status != "processing":
             prev = task.status
             task.status = "processing"
@@ -2935,7 +2935,7 @@ class TaskService:
                 if await gateway_config.Config.api_key_allows_model(api_key, candidate):
                     return candidate
         except Exception:
-            logger.warning("[monkeycode-compat] task {} default model resolve failed", task.id)
+            logger.warning("[user-platform] task {} default model resolve failed", task.id)
         return ""
 
     async def task_events(self, user_id: str, task_id: str, *, role: str | None = None):
@@ -3092,7 +3092,7 @@ class TaskService:
             )
         except Exception:  # noqa: BLE001
             logger.debug(
-                "[monkeycode-compat] status history {} {}→{} for task {} not recorded",
+                "[user-platform] status history {} {}→{} for task {} not recorded",
                 field, frm or "?", to_val, task_id,
             )
 
@@ -3288,7 +3288,7 @@ class TaskService:
             )
         except Exception:
             # Persistence must never break the live stream.
-            logger.exception("[monkeycode-compat] task {} event persist failed", task_id)
+            logger.exception("[user-platform] task {} event persist failed", task_id)
 
     async def list_task_events(
         self,
@@ -3407,7 +3407,7 @@ class TaskService:
         except Exception:  # noqa: BLE001
             # fetch_by_logical_ids already degrades internally; this is the
             # backstop so a replay never fails outright on a content-store fault.
-            logger.exception("[monkeycode-compat] task {} frame content load failed", task_id)
+            logger.exception("[user-platform] task {} frame content load failed", task_id)
             return {}
         merged: dict[str, dict] = {}
         for logical, frames in grouped.items():
@@ -3460,7 +3460,7 @@ class TaskService:
     ) -> dict:
         """List request logs attributed to a Task the caller owns.
 
-        Ownership is resolved through the Task ledger (monkeycode_compat
+        Ownership is resolved through the Task ledger (user_platform
         connection); the request_logs rows themselves are read from the main
         PostgresClient pool by the immutable ``task_id`` snapshot written at
         request time. Legacy editor-attributed rows are surfaced through the
@@ -3546,7 +3546,7 @@ class TaskService:
                 await client.configure_node_session_llm(node_session_id, llm)
             except Exception:
                 logger.exception(
-                    "[monkeycode-compat] task {} key rotation node-config failed; rolling back",
+                    "[user-platform] task {} key rotation node-config failed; rolling back",
                     task.id,
                 )
                 if new_key_id is not None:

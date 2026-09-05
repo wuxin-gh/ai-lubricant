@@ -1,6 +1,6 @@
 """C-side git domain routes (``/api/v1/users/git-identities`` + ``/git-bots``).
 
-Mirrors the MonkeyCode git handler contract for identities and bots. Access
+Mirrors the upstream git handler contract for identities and bots. Access
 control + secret masking live in ``git_service``. Storage only — never touches
 the model request pipeline.
 
@@ -21,9 +21,9 @@ from .git_clients import GitClientError
 from .models import User
 
 identity_router = APIRouter(
-    prefix="/api/v1/users/git-identities", tags=["monkeycode-git-identities"]
+    prefix="/api/v1/users/git-identities", tags=["user-platform-git-identities"]
 )
-bot_router = APIRouter(prefix="/api/v1/users/git-bots", tags=["monkeycode-git-bots"])
+bot_router = APIRouter(prefix="/api/v1/users/git-bots", tags=["user-platform-git-bots"])
 
 
 class AddIdentityReq(BaseModel):

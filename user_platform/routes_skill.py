@@ -38,9 +38,9 @@ from .models_skill import (
 from .skill_service import _plugin_dict, _skill_dict, skill_service
 
 # NOTE: these live at /api/v1/skills and /api/v1/plugins (not under /users),
-# matching the MonkeyCode route groups.
-skill_router = APIRouter(prefix="/api/v1/skills", tags=["monkeycode-skills"])
-plugin_router = APIRouter(prefix="/api/v1/plugins", tags=["monkeycode-plugins"])
+# matching the upstream route groups.
+skill_router = APIRouter(prefix="/api/v1/skills", tags=["user-platform-skills"])
+plugin_router = APIRouter(prefix="/api/v1/plugins", tags=["user-platform-plugins"])
 
 _MAX_IMPORT_BYTES = 20 * 1024 * 1024
 _MAX_REDIRECTS = 3

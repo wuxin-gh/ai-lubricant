@@ -1,7 +1,7 @@
 """Shared message delivery-status state machine.
 
 This is the single source of truth for ``mc_task_events.delivery_status``
-transitions. Both the gateway (``monkeycode_compat.task_service``) and the
+transitions. Both the gateway (``user_platform.task_service``) and the
 node control service (``node_server.task_message_status``) import from here
 so the transition table can never drift between the two processes.
 

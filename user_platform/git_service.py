@@ -25,10 +25,10 @@ from .models_git import GitBot, GitIdentity
 
 _PRIVILEGED_ROLES = {"admin"}
 
-# Repository-listing pagination bounds (parity with MonkeyCode).
+# Repository-listing pagination bounds (parity with upstream).
 _DEFAULT_REPO_PAGE_SIZE = 20
 _MAX_REPO_PAGE_SIZE = 100
-# Repository result cache TTL: 7 days (matches MonkeyCode's go-cache expiry).
+# Repository result cache TTL: 7 days (matches upstream's go-cache expiry).
 _REPO_CACHE_TTL = 7 * 24 * 3600
 # Bounded prefetch timeout so CRUD never waits on a slow upstream Git API.
 _PREFETCH_TIMEOUT = 60
@@ -44,7 +44,7 @@ def _normalize_repo_page_size(size: int) -> int:
 class _RepoCache:
     """Process-local repository result cache with a fixed TTL.
 
-    Mirrors MonkeyCode's in-process go-cache: full lists are keyed by
+    Mirrors upstream's in-process go-cache: full lists are keyed by
     ``user:identity``; paginated results add ``:page:<keyword>:<page>:<size>``.
     ``flush`` bypasses lookup and overwrites the entry. Entries expire after
     :data:`_REPO_CACHE_TTL` seconds. Not shared across processes — a best-effort
@@ -178,7 +178,7 @@ class GitService:
         When ``page > 0`` the repository list is server-side paginated and the
         response carries ``repo_page_info`` ({total_count, has_next_page}); when
         ``page == 0`` the full list is returned with no ``repo_page_info`` (parity
-        with MonkeyCode). Upstream failures are logged (without secrets) and the
+        with upstream). Upstream failures are logged (without secrets) and the
         masked identity is returned with an empty repository list rather than
         failing the whole request. Returns ``None`` only when the identity is
         absent or inaccessible (→ 404 at the route).
@@ -240,7 +240,7 @@ class GitService:
         except git_clients.GitClientError as exc:
             # Never include the token; identify by platform + identity id only.
             logger.warning(
-                "[monkeycode-compat] list repositories failed: platform={} identity_id={} error={}",
+                "[user-platform] list repositories failed: platform={} identity_id={} error={}",
                 platform,
                 identity.id,
                 exc,
@@ -252,7 +252,7 @@ class GitService:
     def _prefetch_repositories(self, identity: GitIdentity) -> None:
         """Warm the full-list cache in the background (bounded, best-effort).
 
-        Mirrors MonkeyCode's post-add/update prefetch: never blocks CRUD, never
+        Mirrors upstream's post-add/update prefetch: never blocks CRUD, never
         raises into the caller. A missing event loop (sync call site) is a no-op.
         """
         async def _run() -> None:
@@ -263,7 +263,7 @@ class GitService:
                 )
             except Exception:  # noqa: BLE001 — prefetch is strictly best-effort
                 logger.debug(
-                    "[monkeycode-compat] repo prefetch skipped: identity_id={}", identity.id
+                    "[user-platform] repo prefetch skipped: identity_id={}", identity.id
                 )
 
         try:
@@ -359,7 +359,7 @@ class GitService:
             branches = await git_clients.fetch_branches(platform, repo_full_name, opts)
         except git_clients.GitClientError as exc:
             logger.warning(
-                "[monkeycode-compat] list branches failed: platform={} identity_id={} error={}",
+                "[user-platform] list branches failed: platform={} identity_id={} error={}",
                 platform,
                 identity.id,
                 exc,
@@ -411,7 +411,7 @@ class GitService:
         changed.append("updated_at")
         await identity.save(update_fields=changed)
         # Credentials/base_url/org may have changed → drop stale cached repos and
-        # re-warm the cache in the background (matches MonkeyCode's Update).
+        # re-warm the cache in the background (matches upstream's Update).
         _repo_cache.invalidate(str(identity.user_id), str(identity.id))
         self._prefetch_repositories(identity)
         return True

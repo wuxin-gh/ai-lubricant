@@ -1,4 +1,4 @@
-"""Tortoise models for the MonkeyCode team-administration domain (``mc_*`` only).
+"""Tortoise models for the upstream team-administration domain (``mc_*`` only).
 
 These back the team management surface (``/api/v1/teams/*``): login methods
 (OIDC/OAuth), audit log, skills, and the group link tables nodes use to scope

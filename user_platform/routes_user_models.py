@@ -1,6 +1,6 @@
 """C-side user model routes (``/api/v1/users/models``).
 
-The vendored MonkeyCode frontend (mobile + console data-provider) calls these
+The vendored upstream frontend (mobile + console data-provider) calls these
 under the ``/api/v1/users/*`` prefix, while the storage/service layer is shared
 with the team-admin surface (``/api/v1/teams/models``). Rather than fork the
 logic, these routes are thin delegations onto the existing
@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from .deps import get_current_team_id
 from .team_models_service import team_models_service
 
-models_router = APIRouter(prefix="/api/v1/users/models", tags=["monkeycode-user-models"])
+models_router = APIRouter(prefix="/api/v1/users/models", tags=["user-platform-user-models"])
 
 
 # ── models ──────────────────────────────────────────────────────────────────

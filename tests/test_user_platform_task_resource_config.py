@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from monkeycode_compat import routes_task
-from monkeycode_compat import task_service as task_service_module
-from monkeycode_compat.task_service import (
+from user_platform import routes_task
+from user_platform import task_service as task_service_module
+from user_platform.task_service import (
     TaskService,
     _merge_mcp_config,
     _redact_resource_config,
@@ -242,7 +242,7 @@ async def test_service_id_binding_resolves_wire_spec(monkeypatch):
     """{service_id} 绑定 → 读 mcp_services 行 + 授权校验 → 节点可用的 wire spec。"""
     import mcp_plugin_store
     import db as db_module
-    from monkeycode_compat import resource_reference_service as rrs
+    from user_platform import resource_reference_service as rrs
 
     async def can_use(*, user_id, service_id, groups=None):
         return user_id == "user-1" and service_id == 42
@@ -283,7 +283,7 @@ async def test_service_id_binding_resolves_wire_spec(monkeypatch):
 async def test_service_id_binding_rejects_unauthorized(monkeypatch):
     """未授权的服务 → 明确报错，绝不静默丢弃或透传浏览器摘要。"""
     import mcp_plugin_store
-    from monkeycode_compat import resource_reference_service as rrs
+    from user_platform import resource_reference_service as rrs
 
     async def can_use(*, user_id, service_id, groups=None):
         return False
@@ -304,7 +304,7 @@ async def test_service_id_binding_rejects_disabled_service(monkeypatch):
     """已停用的服务不可挂载（mcp_not_ready），与团队引用口径一致。"""
     import mcp_plugin_store
     import db as db_module
-    from monkeycode_compat import resource_reference_service as rrs
+    from user_platform import resource_reference_service as rrs
 
     async def can_use(*, user_id, service_id, groups=None):
         return True

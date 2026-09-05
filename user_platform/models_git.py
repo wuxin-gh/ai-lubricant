@@ -1,11 +1,11 @@
 """Tortoise models for the git domain (``mc_*`` tables only).
 
-Mirror the MonkeyCode ent schema for git identities, bots and git tasks.
+Mirror the upstream ent schema for git identities, bots and git tasks.
 Storage only; multi-user isolation is enforced by ``user_id`` in the service
 layer. Secret fields (access_token / oauth_refresh_token / secret_token) are
 NEVER returned in API responses — the service layer masks them.
 
-Enums (from MonkeyCode consts):
+Enums (from upstream consts):
 * GitPlatform: github | gitlab | gitea | gitee | codeup | cnb | atomgit
 """
 from __future__ import annotations

@@ -19,8 +19,8 @@ import aiohttp
 from loguru import logger
 
 from db import PostgresClient
-from monkeycode_compat.marketplace import config as mp_config
-from monkeycode_compat.marketplace.validator import validate_node_release
+from user_platform.marketplace import config as mp_config
+from user_platform.marketplace.validator import validate_node_release
 
 SNAPSHOT_KEY = "node_release_snapshot"
 MAX_FILE_BYTES = 256 * 1024
@@ -59,7 +59,7 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
     平台渲染出绝对 ``download_url``，下游（select/coverage/升级帧）零改动。
     """
     global _snapshot
-    from monkeycode_compat.marketplace import urls
+    from user_platform.marketplace import urls
 
     errors = validate_node_release(urls.normalize_release_assets(copy.deepcopy(release)))
     if errors:
@@ -83,7 +83,7 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
 
 
 def _raw_url() -> str:
-    from monkeycode_compat.marketplace import urls
+    from user_platform.marketplace import urls
 
     return urls.consumer_raw_url("node-releases/version.json")
 
@@ -164,7 +164,7 @@ def node_upgrade_status(
     进入可比空间，本兜底就不再生效。
     """
     # 复用市场校验器对发布号格式的判定，避免本模块重复正则。
-    from monkeycode_compat.marketplace.validator import _NODE_VERSION_RE
+    from user_platform.marketplace.validator import _NODE_VERSION_RE
 
     def _is_release_tag(v: str) -> bool:
         return bool(_NODE_VERSION_RE.match((v or "").strip()))
@@ -253,7 +253,7 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
             # 入仓资产的 repo_path 按消费侧平台（github/gitee）渲染绝对 download_url，
             # 再交给校验——校验器与下游永远看到合法 HTTPS 地址；旧资产（Release 直链
             # 时代）无 repo_path，保留原 download_url。
-            from monkeycode_compat.marketplace import urls
+            from user_platform.marketplace import urls
 
             data = urls.normalize_release_assets(data)
             errors = validate_node_release(data)
@@ -275,7 +275,7 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
                 await runtime_sync.publish(runtime_sync.EVENT_NODE_RELEASE, "__all__")
             if next_version and previous_version and next_version != previous_version:
                 # 只在已知旧版本后发现一个不同的新版本时触发；首次启动加载不制造假通知。
-                from monkeycode_compat.notify_core import emit_notification_background
+                from user_platform.notify_core import emit_notification_background
                 emit_notification_background(
                     "node.new_version",
                     params={

@@ -17,8 +17,8 @@ from .deps import audit_user_action, get_current_user, resolve_team_id
 from .models import User
 from .node_client import get_local_node_client
 
-router = APIRouter(prefix="/api/v1/users/editors", tags=["monkeycode-editors"])
-admin_router = APIRouter(prefix="/api/v1/teams/editors", tags=["monkeycode-editor-admin"])
+router = APIRouter(prefix="/api/v1/users/editors", tags=["user-platform-editors"])
+admin_router = APIRouter(prefix="/api/v1/teams/editors", tags=["user-platform-editor-admin"])
 
 
 def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> list[dict]:

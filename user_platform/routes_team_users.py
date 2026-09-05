@@ -1,7 +1,7 @@
 """Team users / groups / audit routes (``/api/v1/teams``).
 
 Pure-CRUD team-admin surface: platform users, team groups and the audit log.
-These endpoints mirror the MonkeyCode team handler contract so the ported
+These endpoints mirror the upstream team handler contract so the ported
 frontend behaves identically. They never touch ``/admin/*`` or the ``/v1/*``
 model pipeline, and never run any VM/orchestration runtime.
 
@@ -24,7 +24,7 @@ from .models_task import Task, TaskUsageStat
 from .session import USER_SESSION_COOKIE, session_store
 from .team_users_service import team_users_service
 
-router = APIRouter(prefix="/api/v1/teams", tags=["monkeycode-team-users"])
+router = APIRouter(prefix="/api/v1/teams", tags=["user-platform-team-users"])
 
 
 async def require_team_admin(user: User = Depends(get_current_user)) -> User:
@@ -148,7 +148,7 @@ async def dashboard(
 ) -> dict:
     """Team manager dashboard summary for ``/manager/overview``.
 
-    The frontend expects the MonkeyCode ``TeamDashboardResp`` shape. Keep this
+    The frontend expects the upstream ``TeamDashboardResp`` shape. Keep this
     endpoint storage-only: aggregate existing team/project/task/usage rows, and
     return empty arrays rather than failing when optional usage data is absent.
     """

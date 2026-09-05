@@ -285,7 +285,7 @@ async def sync_loop() -> None:
     from .config import settings
 
     if not settings.enabled:
-        logger.info("[ios-auto-renew] monkeycode-compat disabled; scanner idle")
+        logger.info("[ios-auto-renew] user-platform disabled; scanner idle")
         return
     logger.info("[ios-auto-renew] scanner started (interval=%ds)", SCAN_INTERVAL_SECONDS)
     while True:

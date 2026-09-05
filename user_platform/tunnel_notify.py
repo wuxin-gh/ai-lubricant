@@ -46,7 +46,7 @@ async def notify_tunnel_changed(
     try:
         from tortoise import Tortoise
 
-        conn = Tortoise.get_connection("monkeycode_compat")
+        conn = Tortoise.get_connection("user_platform")
         # pg_notify(text, text) is a regular function, so $1/$2 parameter
         # binding works and keeps the payload out of the SQL string.
         await conn.execute_query_dict(

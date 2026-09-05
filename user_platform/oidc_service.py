@@ -339,7 +339,7 @@ class OidcService:
             if created_user:
                 await user.delete()
             raise
-        logger.info("[monkeycode-compat] login method linked user={} team={} platform={}", user.id, team_id, platform)
+        logger.info("[user-platform] login method linked user={} team={} platform={}", user.id, team_id, platform)
         return user
 
 

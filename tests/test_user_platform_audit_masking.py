@@ -1,7 +1,7 @@
 """Unit tests for the team-audit secret masking helper.
 
 These are pure-function tests (no DB/redis): they only exercise
-``monkeycode_compat.team_users_service._mask_secrets``, the redaction applied
+``user_platform.team_users_service._mask_secrets``, the redaction applied
 before an ``mc_audits`` row is written. The contract:
 
 * plaintext-credential keys (``password`` / ``new_password`` /
@@ -12,7 +12,7 @@ before an ``mc_audits`` row is written. The contract:
 """
 from __future__ import annotations
 
-from monkeycode_compat.team_users_service import _mask_secrets
+from user_platform.team_users_service import _mask_secrets
 
 
 def test_masks_top_level_password_keys_only():

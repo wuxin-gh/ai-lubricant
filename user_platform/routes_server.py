@@ -1,8 +1,8 @@
-"""Public server/runtime metadata required by the MonkeyCode user portal.
+"""Public server/runtime metadata required by the upstream user portal.
 
 The vendored frontend requests this endpoint before authentication to determine
 SaaS/private edition behavior. It uses the original generated Go client, so the
-response intentionally keeps MonkeyCode's ``{code, message, data}`` envelope
+response intentionally keeps upstream's ``{code, message, data}`` envelope
 rather than the plain REST responses used by the endpoint-map adapter.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ import os
 
 from fastapi import APIRouter, Request
 
-router = APIRouter(prefix="/api/v1/server", tags=["monkeycode-server"])
+router = APIRouter(prefix="/api/v1/server", tags=["user-platform-server"])
 
 
 def _version() -> str:

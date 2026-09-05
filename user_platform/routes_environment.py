@@ -24,7 +24,7 @@ from .environment_service import EnvironmentError
 from .models import User
 from . import system_env_service
 
-router = APIRouter(prefix="/api/v1/teams", tags=["monkeycode-environments"])
+router = APIRouter(prefix="/api/v1/teams", tags=["user-platform-environments"])
 
 
 _STATUS_BY_CODE = {

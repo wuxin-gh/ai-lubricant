@@ -1,6 +1,6 @@
 """C-side user platform routes (``/api/v1/users``).
 
-These endpoints mirror the MonkeyCode user auth contract so the ported
+These endpoints mirror the upstream user auth contract so the ported
 frontend behaves identically. They are mounted only when the compatibility
 layer is enabled, live under their own prefix, and never touch ``/admin/*``
 or the ``/v1/*`` model pipeline.
@@ -27,7 +27,7 @@ from .models_team_admin import TeamOIDCConfig
 from .oidc_service import OIDCError, oidc_service
 from .session import USER_SESSION_COOKIE, session_store
 
-router = APIRouter(prefix="/api/v1/users", tags=["monkeycode-users"])
+router = APIRouter(prefix="/api/v1/users", tags=["user-platform"])
 
 
 async def _require_captcha(token: str | None) -> None:
@@ -150,7 +150,7 @@ async def register(body: RegisterReq, response: Response) -> UserResp:
 async def status(request: Request) -> dict:
     """Soft auth: returns login state without forcing a 401.
 
-    The generated MonkeyCode client expects the Go ``web.Resp`` envelope
+    The generated upstream client expects the Go ``web.Resp`` envelope
     ``{code, message, data}`` with ``code === 0`` on success, and reads
     ``data.user`` (DomainTeamUserInfo shape). We match that so the portal's
     runtime provider resolves the session correctly.
@@ -322,7 +322,7 @@ async def member_list(user: User = Depends(get_current_user)) -> list[UserResp]:
 
 
 # ---------------------------------------------------------------------------
-# Runtime keys (our replacement for MonkeyCode's llmproxy ModelApiKey).
+# Runtime keys (our replacement for upstream's llmproxy ModelApiKey).
 #
 # A runtime key is an ordinary row in the main ``api_keys`` table, additionally
 # tagged with ``user_id`` (+ optional ``vm_id``). The model pipeline treats it

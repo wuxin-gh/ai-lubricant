@@ -105,15 +105,15 @@ def apply_overrides(data: dict) -> dict:
 
 
 def _normalize_skill_install_spec(spec):
-    """install_spec.skill 收口成 entries 形态——委托 monkeycode_compat 探针模块的唯一实现。
+    """install_spec.skill 收口成 entries 形态——委托 user_platform 探针模块的唯一实现。
 
     store 保持零模块级依赖（风格对齐 resource_mirror_store），这里函数内晚 import；
-    monkeycode_compat 不可用时退化为原样返回（读侧降级不炸，写侧同样安全）。
+    user_platform 不可用时退化为原样返回（读侧降级不炸，写侧同样安全）。
     """
     if not isinstance(spec, dict):
         return {} if spec is None else spec
     try:
-        from monkeycode_compat.marketplace.leaderboard_probe import normalize_skill_install_spec
+        from user_platform.marketplace.leaderboard_probe import normalize_skill_install_spec
     except Exception:  # noqa: BLE001 — 导入失败时旧行照读，不挡消费侧
         return spec
     return normalize_skill_install_spec(spec)

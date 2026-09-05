@@ -9,9 +9,9 @@
 """
 from __future__ import annotations
 
-import monkeycode_compat.marketplace.leaderboard_sync as sync
-import monkeycode_compat.marketplace.leaderboard_launch_agent as launch_agent
-from monkeycode_compat.marketplace.source_config import _normalize
+import user_platform.marketplace.leaderboard_sync as sync
+import user_platform.marketplace.leaderboard_launch_agent as launch_agent
+from user_platform.marketplace.source_config import _normalize
 
 
 # ── 配置：默认关闭 ────────────────────────────────────────────────────────────

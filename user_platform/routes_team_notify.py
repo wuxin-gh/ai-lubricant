@@ -30,7 +30,7 @@ from .models import User
 from .notify_service import notify_service
 from .team_users_service import team_users_service
 
-router = APIRouter(prefix="/api/v1/teams/notify", tags=["monkeycode-team-notify"])
+router = APIRouter(prefix="/api/v1/teams/notify", tags=["user-platform-team-notify"])
 
 _NOT_FOUND = "渠道不存在或无权访问"
 

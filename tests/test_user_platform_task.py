@@ -19,8 +19,8 @@ def _reload_with(monkeypatch, **overrides):
     """Patch the loaded data settings with agent_compose_* overrides."""
     from dataclasses import replace
 
-    import monkeycode_compat.config as cfg
-    import monkeycode_compat.node_client.client as client_mod
+    import user_platform.config as cfg
+    import user_platform.node_client.client as client_mod
 
     monkeypatch.setattr(
         cfg,

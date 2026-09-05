@@ -1,4 +1,4 @@
-"""Environment-driven configuration for the optional MonkeyCode compatibility layer."""
+"""Environment-driven configuration for the optional upstream compatibility layer."""
 from __future__ import annotations
 
 import os
@@ -93,7 +93,7 @@ def _default_gateway_origin() -> str:
 
 
 @dataclass(frozen=True)
-class MonkeyCodeCompatSettings:
+class UserPlatformSettings:
     enabled: bool
     database_url: str
     user_adapter_enabled: bool
@@ -229,13 +229,13 @@ def _derive_main_database_url() -> str:
     return f"{base}?maxsize={limits['max_size']}&minsize={limits['min_size']}"
 
 
-def load_settings() -> MonkeyCodeCompatSettings:
+def load_settings() -> UserPlatformSettings:
     database_url = _resolve("AI_LUBRICANT_DATABASE_URL", "", legacy_name="MONKEYCODE_DATABASE_URL")
     if not database_url:
         # No dedicated URL configured: reuse the main service's PostgreSQL
         # database (additive mc_* tables only).
         database_url = _derive_main_database_url()
-    return MonkeyCodeCompatSettings(
+    return UserPlatformSettings(
         enabled=_resolve_bool("AI_LUBRICANT_COMPAT_ENABLED", legacy_name="MONKEYCODE_COMPAT_ENABLED"),
         database_url=database_url,
         user_adapter_enabled=_resolve_bool("AI_LUBRICANT_USER_ADAPTER_ENABLED", legacy_name="MONKEYCODE_USER_ADAPTER_ENABLED"),
@@ -268,7 +268,7 @@ def load_settings() -> MonkeyCodeCompatSettings:
 settings = load_settings()
 
 
-def reload_settings() -> MonkeyCodeCompatSettings:
+def reload_settings() -> UserPlatformSettings:
     """Re-read configuration and rebind the module-level ``settings``.
 
     Call after mutating ``.env`` at runtime (e.g. the agent-compose server config

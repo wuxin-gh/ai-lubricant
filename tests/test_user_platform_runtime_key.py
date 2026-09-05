@@ -60,7 +60,7 @@ def test_api_key_row_without_user_vm_is_unchanged():
 
 
 def test_mask_key_never_leaks_full_key():
-    from monkeycode_compat.masking import mask_key
+    from user_platform.masking import mask_key
 
     masked = mask_key("sk-abcdef1234567890")
     assert "1234567890" not in masked

@@ -4,7 +4,7 @@ The task surface splits its storage by what the data *is*: PostgreSQL
 ``mc_task_events`` holds state and index (delivery status machine, ordering
 ``seq``, the ``logical_event_id`` join key), and ClickHouse ``task_messages``
 holds the conversation content itself, appended one row per runtime frame. See
-:class:`monkeycode_compat.models_task.TaskEvent` for why the split exists.
+:class:`user_platform.models_task.TaskEvent` for why the split exists.
 
 Two processes write that table, and they deliberately share no code: the node
 control plane has its own facade (``node_server/task_message_store.py`` — it

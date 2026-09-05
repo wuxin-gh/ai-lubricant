@@ -32,7 +32,7 @@ from .deps import get_current_user
 from .models import User
 from .session import USER_SESSION_COOKIE, session_store
 
-router = APIRouter(tags=["monkeycode-nodes-admin"])
+router = APIRouter(tags=["user-platform-nodes-admin"])
 
 # WebSocket close codes (4xxx = application-defined).
 _CLOSE_UNAUTHORIZED = 4401

@@ -31,8 +31,8 @@ from .deps import client_meta, get_current_user
 from .models import User
 from .node_client import get_local_node_client
 
-router = APIRouter(prefix="/api/v1/admin/nodes", tags=["monkeycode-nodes-admin"])
-team_router = APIRouter(prefix="/api/v1/teams/my-nodes", tags=["monkeycode-nodes-team"])
+router = APIRouter(prefix="/api/v1/admin/nodes", tags=["user-platform-nodes-admin"])
+team_router = APIRouter(prefix="/api/v1/teams/my-nodes", tags=["user-platform-nodes-team"])
 
 # File operations that change the node host filesystem — audited on the user
 # surface (reads are not: listing a directory is not a state change).

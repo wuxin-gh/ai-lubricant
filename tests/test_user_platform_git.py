@@ -8,7 +8,7 @@ from __future__ import annotations
 
 
 def test_mask_secret_never_leaks_full_value():
-    from monkeycode_compat.masking import mask_secret
+    from user_platform.masking import mask_secret
 
     masked = mask_secret("ghp_abcdefghijklmnop")
     assert "abcdefghijklmnop" not in masked
@@ -17,7 +17,7 @@ def test_mask_secret_never_leaks_full_value():
 
 
 def test_mask_secret_short_and_empty():
-    from monkeycode_compat.masking import mask_secret
+    from user_platform.masking import mask_secret
 
     # Short secrets must not reveal any tail.
     assert mask_secret("short") == "***"
@@ -26,7 +26,7 @@ def test_mask_secret_short_and_empty():
 
 
 def test_has_secret_flag():
-    from monkeycode_compat.masking import has_secret
+    from user_platform.masking import has_secret
 
     assert has_secret("anything") is True
     assert has_secret("") is False

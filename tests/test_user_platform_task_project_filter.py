@@ -25,8 +25,8 @@ async def db():
     await Tortoise.init(
         db_url="sqlite://:memory:",
         modules={
-            "monkeycode_compat": [
-                "monkeycode_compat.models_task",
+            "user_platform": [
+                "user_platform.models_task",
             ]
         },
         use_tz=False,
@@ -40,7 +40,7 @@ async def db():
 
 async def _seed(user_id: uuid.UUID, project_id: uuid.UUID, other_project_id: uuid.UUID):
     """Create one task in project, one in the other project, one unlinked."""
-    from monkeycode_compat.models_task import ProjectTask, Task
+    from user_platform.models_task import ProjectTask, Task
 
     in_project = await Task.create(
         id=uuid.uuid4(), user_id=user_id, kind="develop", content="in project",
@@ -72,7 +72,7 @@ async def test_list_tasks_filtered_by_project_for_normal_user(db):
     other_id = uuid.uuid4()
     in_project, in_other, unlinked = await _seed(user_id, project_id, other_id)
 
-    from monkeycode_compat.task_service import task_service
+    from user_platform.task_service import task_service
 
     result = await task_service.list_tasks(
         str(user_id), role="individual", page=1, page_size=50, project_id=str(project_id)
@@ -92,7 +92,7 @@ async def test_list_tasks_admin_cross_user_but_project_filtered(db):
     other_id = uuid.uuid4()
     in_project, in_other, unlinked = await _seed(owner, project_id, other_id)
 
-    from monkeycode_compat.task_service import task_service
+    from user_platform.task_service import task_service
 
     # Admin sees across users, but the project filter still applies.
     result = await task_service.list_tasks(
@@ -110,7 +110,7 @@ async def test_list_tasks_without_project_keeps_legacy_behavior(db):
     other_id = uuid.uuid4()
     await _seed(user_id, project_id, other_id)
 
-    from monkeycode_compat.task_service import task_service
+    from user_platform.task_service import task_service
 
     # No project_id → every visible task returned (legacy behavior).
     result = await task_service.list_tasks(str(user_id), role="admin", page=1, page_size=50)
@@ -121,7 +121,7 @@ async def test_list_tasks_without_project_keeps_legacy_behavior(db):
 async def test_list_tasks_invalid_project_id_returns_empty(db):
     user_id = uuid.uuid4()
 
-    from monkeycode_compat.task_service import task_service
+    from user_platform.task_service import task_service
 
     result = await task_service.list_tasks(
         str(user_id), role="admin", page=1, page_size=50, project_id="not-a-uuid"
@@ -137,7 +137,7 @@ async def test_list_tasks_filters_statuses_and_paginates(db):
     other_id = uuid.uuid4()
     await _seed(user_id, project_id, other_id)
 
-    from monkeycode_compat.task_service import task_service
+    from user_platform.task_service import task_service
 
     result = await task_service.list_tasks(
         str(user_id), role="individual", page=1, page_size=50,

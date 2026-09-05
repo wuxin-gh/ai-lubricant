@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import re
 
-from monkeycode_compat import nodes_service
-from monkeycode_compat.nodes_service import render_install_bat, render_install_script
+from user_platform import nodes_service
+from user_platform.nodes_service import render_install_bat, render_install_script
 from node_server import scripts
 
 
@@ -329,7 +329,7 @@ def test_public_install_routes_pull_release_and_embed_github_urls(monkeypatch):
     from starlette.testclient import TestClient
 
     import node_release_catalog
-    from monkeycode_compat import routes_node_bootstrap
+    from user_platform import routes_node_bootstrap
 
     router = routes_node_bootstrap.router
 

@@ -463,7 +463,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'intelligent'")
-            # MonkeyCode 平台归属（可空）：user_id 绑定 C 端用户；vm_id 绑定临时下发 key 的虚拟机。
+            # upstream 平台归属（可空）：user_id 绑定 C 端用户；vm_id 绑定临时下发 key 的虚拟机。
             # 仅作归属/审计标记，不参与路由/限流/预占；未绑定的存量 key 全部为 NULL，行为不变。
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id TEXT")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS vm_id TEXT")
@@ -488,7 +488,7 @@ class PostgresClient:
             # 父 Key 选择器里。
             #
             # group_id 无外键：本表由 PostgresClient.init 建立，而 mc_team_groups 由稍后的
-            # monkeycode_compat.init 建（compat 关闭时根本不存在），跨层硬外键无法成立。
+            # user_platform.init 建（compat 关闭时根本不存在），跨层硬外键无法成立。
             # 分组删除时的级联由 team_users_service.delete_group 显式调用清理。
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS api_key_groups (
@@ -4203,7 +4203,7 @@ class PostgresClient:
         cls, task_id: str, *, limit: int = 100, offset: int = 0
     ) -> dict:
         """List request history written against a Task. Ownership is verified by the
-        caller (the Task joins live on the monkeycode_compat connection, not here)."""
+        caller (the Task joins live on the user_platform connection, not here)."""
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         async with cls.pool.acquire() as conn:
@@ -5331,7 +5331,7 @@ class PostgresClient:
         """删除某分组的全部 Key 授权。分组被删时调用。
 
         没有真外键可依赖（api_keys 由 PostgresClient 建表，mc_team_groups 由
-        monkeycode_compat 的 Tortoise 建表，且 compat 关闭时根本不存在——跨库
+        user_platform 的 Tortoise 建表，且 compat 关闭时根本不存在——跨库
         DDL 顺序不可控），所以孤儿清理必须显式做。
         """
         gid = str(group_id).strip()
@@ -6960,7 +6960,7 @@ class PostgresClient:
 
     @classmethod
     async def issue_runtime_api_key(cls, data: dict) -> dict:
-        """签发一枚绑定 user_id / vm_id 的运行时 Key（对应 MonkeyCode 的 ModelApiKey）。
+        """签发一枚绑定 user_id / vm_id 的运行时 Key（对应 upstream 的 ModelApiKey）。
 
         复用 api_keys 表：主链路把它当普通 Key 处理，只是额外带上 user/vm 归属。
         既有筛选/限流字段沿用 add_api_key 默认值，可由入参覆盖。VM 侧下发的临时 Key

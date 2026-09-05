@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from .captcha_service import captcha_service
 
-router = APIRouter(prefix="/api/v1/public/captcha", tags=["monkeycode-captcha"])
+router = APIRouter(prefix="/api/v1/public/captcha", tags=["user-platform-captcha"])
 
 
 class RedeemReq(BaseModel):

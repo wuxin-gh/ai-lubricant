@@ -1,6 +1,6 @@
 """C-side task domain routes (``/api/v1/users/tasks``).
 
-Mirrors the MonkeyCode task handler contract so the ported frontend behaves
+Mirrors the upstream task handler contract so the ported frontend behaves
 identically. Storage + orchestration weaving lives in ``task_service``; the
 VM/agent runtime is external (agent-compose) and disabled by default, so task
 creation degrades to storage-only cleanly.
@@ -24,7 +24,7 @@ from .node_client.errors import RPCError
 from .resource_reference_service import resolve_prompt_for_user, resolve_reference_specs
 from .task_service import task_service
 
-router = APIRouter(prefix="/api/v1/users/tasks", tags=["monkeycode-tasks"])
+router = APIRouter(prefix="/api/v1/users/tasks", tags=["user-platform-tasks"])
 
 _TASK_STATUSES = {"pending", "processing", "finished", "error"}
 

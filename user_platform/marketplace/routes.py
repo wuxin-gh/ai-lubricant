@@ -344,6 +344,15 @@ async def consumer_mobile_version() -> dict:
             pass
     android = mrc.select_android_asset(snapshot) or {}
     ios = snapshot.get("ios") if isinstance(snapshot.get("ios"), dict) else {}
+    # 尾段带真实文件名：忽略 Content-Disposition 的手机浏览器按 URL 尾段
+    # 命名文件，落到正确的 .apk 文件名而不是裸 ``android``。
+    android_filename = str(android.get("filename") or "").replace('"', "").replace("/", "")
+    android_proxy = ""
+    if android.get("download_url"):
+        android_proxy = (
+            f"/api/v1/marketplace/consumer/download/mobile-android/{android_filename}"
+            if android_filename else "/api/v1/marketplace/consumer/download/mobile-android"
+        )
     return {
         "version": str(snapshot.get("version") or ""),
         "version_notes": str(snapshot.get("version_notes") or ""),
@@ -351,10 +360,7 @@ async def consumer_mobile_version() -> dict:
         "android": {
             "version": str(android.get("version") or snapshot.get("version") or ""),
             "download_url": str(android.get("download_url") or ""),
-            "proxy_download_url": (
-                "/api/v1/marketplace/consumer/download/mobile-android"
-                if android.get("download_url") else ""
-            ),
+            "proxy_download_url": android_proxy,
             "digest": str(android.get("digest") or ""),
             "size_bytes": int(android.get("size_bytes") or 0),
         },
@@ -388,13 +394,17 @@ async def consumer_device_control_version() -> dict:
 
     def _platform_block(platform: str) -> dict:
         asset = dcrc.select_asset(snapshot, platform) or {}
+        # 尾段带真实文件名：忽略 Content-Disposition 的手机浏览器按 URL 尾段
+        # 命名文件，落到正确的 .apk/.ipa 文件名而不是裸 ``platform``。
+        filename = str(asset.get("filename") or "").replace('"', "").replace("/", "")
+        proxy = ""
+        if asset.get("download_url"):
+            base = f"/api/v1/marketplace/consumer/download/device-control/{platform}"
+            proxy = f"{base}/{filename}" if filename else base
         return {
             "version": str(asset.get("version") or snapshot.get("version") or ""),
             "download_url": str(asset.get("download_url") or ""),
-            "proxy_download_url": (
-                f"/api/v1/marketplace/consumer/download/device-control/{platform}"
-                if asset.get("download_url") else ""
-            ),
+            "proxy_download_url": proxy,
             "digest": str(asset.get("digest") or ""),
             "size_bytes": int(asset.get("size_bytes") or 0),
         }
@@ -534,20 +544,27 @@ async def _proxy_download_device_control(platform: str) -> StreamingResponse:
 
 
 @router.get("/consumer/download/mobile-android")
-async def consumer_download_mobile_android() -> StreamingResponse:
+@router.get("/consumer/download/mobile-android/{filename}")
+async def consumer_download_mobile_android(filename: str = "") -> StreamingResponse:
     """移动控制端（Android）APK 代理下载：与 ``/consumer/mobile-version`` 同源公开。
 
     App 内「检查更新」与「关于 → 下载最新安装包」都走这里；手机不需要能直连 GitHub。
+    尾段 ``filename`` 仅装饰：忽略 Content-Disposition 的手机浏览器按 URL 尾段
+    命名文件，带真实 APK 文件名的链接存下来就是正确文件名。
     """
     return await _proxy_download_mobile_android_apk()
 
 
 @router.get("/consumer/download/device-control/{platform}")
-async def consumer_download_device_control(platform: str) -> StreamingResponse:
+@router.get("/consumer/download/device-control/{platform}/{filename}")
+async def consumer_download_device_control(platform: str, filename: str = "") -> StreamingResponse:
     """设备控制 App（被控端）按设备类型代理下载：「添加设备」弹框的下载按钮走这里。
 
     platform=android 拉 APK、platform=ios 拉 IPA；URL 取自 catalog 快照发布时
     落库的直链（非用户输入，无 SSRF 面），端点公开——添加设备前就要能下载。
+    尾段 ``filename`` 仅装饰：部分手机浏览器忽略 Content-Disposition、按 URL
+    尾段命名文件，带真实 APK/IPA 文件名的链接存下来就是正确文件名；不带的
+    旧客户端走无尾段路径，行为不变。
     """
     return await _proxy_download_device_control(platform)
 

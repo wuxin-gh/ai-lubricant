@@ -12,14 +12,14 @@ import pytest
 
 sys.path.insert(0, "server")
 
-from monkeycode_compat.marketplace import publisher  # noqa: E402
-from monkeycode_compat.marketplace.render import (  # noqa: E402
+from user_platform.marketplace import publisher  # noqa: E402
+from user_platform.marketplace.render import (  # noqa: E402
     render_index,
     render_marker,
     render_mobile_release,
     render_node_release,
 )
-from monkeycode_compat.marketplace.validator import index_summary  # noqa: E402
+from user_platform.marketplace.validator import index_summary  # noqa: E402
 
 
 # ── render_index / render_marker ─────────────────────────────────────────────
@@ -175,7 +175,7 @@ def invalidate_spy(monkeypatch):
         def invalidate_marker():
             calls.append("marker")
 
-    import monkeycode_compat.marketplace.consumer_cache as cc
+    import user_platform.marketplace.consumer_cache as cc
 
     monkeypatch.setattr(cc, "invalidate", _CC.invalidate)
     monkeypatch.setattr(cc, "invalidate_marker", _CC.invalidate_marker)

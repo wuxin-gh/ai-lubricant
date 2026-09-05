@@ -10,8 +10,8 @@ from typing import Any
 
 import builtin_tool_store
 from mcp_runtime.plugin_loader import PluginContext, PluginRegistrar, current_request_token
-from monkeycode_compat.marketplace import config as mp_config
-from monkeycode_compat.marketplace.routes import (
+from user_platform.marketplace import config as mp_config
+from user_platform.marketplace.routes import (
     catalog,
     delete_item,
     export,
@@ -25,8 +25,8 @@ from monkeycode_compat.marketplace.routes import (
     batch_delete_channel_templates,
     upsert,
 )
-from monkeycode_compat.marketplace.validator import validate_manifest
-from monkeycode_compat.models import User
+from user_platform.marketplace.validator import validate_manifest
+from user_platform.models import User
 
 
 async def _admin() -> User:
@@ -204,7 +204,7 @@ async def _leaderboard_update(args: dict, _ctx: PluginContext) -> dict:
     patch = args.get("patch")
     if not isinstance(patch, dict) or not patch:
         raise ValueError("patch 必须是非空对象")
-    from monkeycode_compat.marketplace.source_config import get_source_config_async
+    from user_platform.marketplace.source_config import get_source_config_async
     source = await get_source_config_async()
     row = await store.update_curation(
         _item_id(args), patch,
@@ -218,7 +218,7 @@ async def _leaderboard_update(args: dict, _ctx: PluginContext) -> dict:
 async def _leaderboard_publish(args: dict, _ctx: PluginContext) -> dict:
     user = await _admin()
     import marketplace_leaderboard_store as store
-    from monkeycode_compat.marketplace.source_config import get_source_config_async
+    from user_platform.marketplace.source_config import get_source_config_async
 
     source = await get_source_config_async()
     return await store.publish_items(
@@ -271,7 +271,7 @@ async def _leaderboard_sync_field(args: dict, _ctx: PluginContext) -> dict:
     """
     await _admin()
     import marketplace_leaderboard_store as store
-    from monkeycode_compat.marketplace import leaderboard_probe
+    from user_platform.marketplace import leaderboard_probe
 
     field = str(args.get("field") or "").strip()
     if field not in _SYNC_FIELD_VALUES:
@@ -334,7 +334,7 @@ async def _leaderboard_add_github(args: dict, _ctx: PluginContext) -> dict:
     已存在时返回既有条目并标 created=false，不报错。
     """
     await _admin()
-    from monkeycode_compat.marketplace import leaderboard_sync
+    from user_platform.marketplace import leaderboard_sync
     import marketplace_leaderboard_store as store
 
     raw = str(args.get("repo") or "").strip().removeprefix("https://github.com/").strip("/")
@@ -357,7 +357,7 @@ async def _leaderboard_add_github(args: dict, _ctx: PluginContext) -> dict:
         raise ValueError("无法解析仓库标识")
     # 手动添加也跑确定性探针（与同步链路同一份 attach_probe）：仓库有 .mcp.json/SKILL.md
     # 等结构化清单时 install_spec/launch_spec 直接派生。探针失败不挡创建。
-    from monkeycode_compat.marketplace import leaderboard_probe
+    from user_platform.marketplace import leaderboard_probe
     item = await leaderboard_probe.attach_probe(item)
     row, created = await store.create_manual_item(item)
     if row is None:
@@ -368,7 +368,7 @@ async def _leaderboard_add_github(args: dict, _ctx: PluginContext) -> dict:
 async def _leaderboard_verify(args: dict, _ctx: PluginContext) -> dict:
     """重新验证一条条目的 launch_spec（可选 install_spec），写回 verified/failed。"""
     await _admin()
-    from monkeycode_compat.marketplace import leaderboard_verify
+    from user_platform.marketplace import leaderboard_verify
 
     return await leaderboard_verify.verify_item(
         _item_id(args), include_install=bool(args.get("include_install", False)),

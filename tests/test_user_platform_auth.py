@@ -1,11 +1,11 @@
-"""Phase A auth-domain tests for the MonkeyCode compatibility layer.
+"""Phase A auth-domain tests for the upstream compatibility layer.
 
 These tests avoid a real database/redis. They cover:
 
 * bcrypt password hashing round-trip and cross-compat hash shape;
 * the critical safety property that ``mount_routes`` is a no-op when the
   compat layer is disabled (main service must never be affected);
-* session key construction (hash key + lookup key) matching MonkeyCode.
+* session key construction (hash key + lookup key) matching upstream.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import importlib
 
 
 def test_bcrypt_round_trip():
-    from monkeycode_compat import crypto
+    from user_platform import crypto
 
     hashed = crypto.hash_password("s3cret-pw")
     assert hashed.startswith("$2")  # $2a$/$2b$
@@ -22,7 +22,7 @@ def test_bcrypt_round_trip():
 
 
 def test_bcrypt_verify_rejects_empty_and_overlong():
-    from monkeycode_compat import crypto
+    from user_platform import crypto
 
     assert crypto.verify_password("", "$2b$12$" + "a" * 53) is False
     assert crypto.verify_password("x", "") is False
@@ -32,7 +32,7 @@ def test_bcrypt_verify_rejects_empty_and_overlong():
 
 def test_verify_go_style_2a_hash():
     """A ``$2a$`` hash produced by the Go side must verify in Python."""
-    from monkeycode_compat import crypto
+    from user_platform import crypto
 
     # bcrypt hash of "secret" with $2a$ ident (cost 10).
     go_hash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
@@ -46,10 +46,10 @@ def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
     monkeypatch.delenv("AI_LUBRICANT_COMPAT_ENABLED", raising=False)
     # Isolate from the real .env, which may enable compat locally.
     monkeypatch.delenv("MONKEYCODE_COMPAT_ENABLED", raising=False)
-    import monkeycode_compat.config as cfg
+    import user_platform.config as cfg
 
     importlib.reload(cfg)
-    import monkeycode_compat as compat
+    import user_platform as compat
 
     importlib.reload(compat)
 
@@ -64,7 +64,7 @@ def test_mount_routes_noop_when_disabled(monkeypatch, tmp_path):
 
 
 def test_session_key_construction():
-    from monkeycode_compat import session
+    from user_platform import session
 
     assert session._hash_key("ai_lubricant_session", "uid-1") == "ai_lubricant_session:uid-1"
     assert (
@@ -78,7 +78,7 @@ def test_session_key_construction():
 def test_validate_new_credentials_rejects_invalid_email():
     """Email/password validation is tortoise-free (own module) — no DB needed."""
     import pytest
-    from monkeycode_compat.validation import validate_new_credentials
+    from user_platform.validation import validate_new_credentials
 
     with pytest.raises(ValueError, match="invalid_email"):
         validate_new_credentials("not-an-email", "strongpw")
@@ -86,7 +86,7 @@ def test_validate_new_credentials_rejects_invalid_email():
 
 def test_validate_new_credentials_rejects_weak_password():
     import pytest
-    from monkeycode_compat.validation import validate_new_credentials
+    from user_platform.validation import validate_new_credentials
 
     with pytest.raises(ValueError, match="weak_password"):
         validate_new_credentials("a@b.com", "123")
@@ -94,6 +94,6 @@ def test_validate_new_credentials_rejects_weak_password():
 
 def test_validate_new_credentials_normalizes_email():
     """A valid email is trimmed + lowercased so lookups are canonical."""
-    from monkeycode_compat.validation import validate_new_credentials
+    from user_platform.validation import validate_new_credentials
 
     assert validate_new_credentials("  User@Example.COM ", "strongpw") == "user@example.com"

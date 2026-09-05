@@ -1,7 +1,7 @@
 """MCP principal / grants / service-users / runtime-settings / market-settings。
 
 管理端 principal（owner_user_id IS NULL，平台级）+ 服务↔用户授权 + 连接展示设置。
-用户侧 principal 路由在 monkeycode_compat/routes_mcp_principals.py（owner_user_id=用户）。
+用户侧 principal 路由在 user_platform/routes_mcp_principals.py（owner_user_id=用户）。
 两套共用 mcp_plugin_store 的 principal 函数族，下一步合并。
 """
 from __future__ import annotations

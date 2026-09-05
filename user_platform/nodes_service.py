@@ -62,7 +62,7 @@ def _default_node_bin_candidates() -> list[Path]:
     multi-platform builds), then the legacy in-repo ``node-bin``, then a
     sibling standalone clone of the nodes repo.
     """
-    # monkeycode_compat/ → ai-lubricant/
+    # user_platform/ → ai-lubricant/
     ai_lubricant_root = Path(__file__).resolve().parent.parent
     return [
         ai_lubricant_root / "nodes" / "dist",

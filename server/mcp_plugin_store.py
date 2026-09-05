@@ -1108,7 +1108,7 @@ async def enrich_principal_descriptions(principals: list[dict]) -> list[dict]:
     desc_by_principal: dict[int, str] = {}
     async with PostgresClient.pool.acquire() as conn:
         if task_ids:
-            # mc_tasks 与 mcp_users 同库（monkeycode_compat 的 Tortoise 表建在同一 PG）。
+            # mc_tasks 与 mcp_users 同库（user_platform 的 Tortoise 表建在同一 PG）。
             try:
                 rows = await conn.fetch(
                     "SELECT mcp_user_id, content FROM mc_tasks "
@@ -1484,7 +1484,7 @@ async def _user_group_ids(user_id: str | None) -> list[str]:
     if not user_id:
         return []
     try:
-        from monkeycode_compat.models import TeamGroupMember
+        from user_platform.models import TeamGroupMember
     except Exception:  # noqa: BLE001 — compat 层未启用时无分组概念
         return []
     try:

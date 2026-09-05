@@ -1,6 +1,6 @@
 """Team users / groups / audit domain service (pure CRUD).
 
-Backs the MonkeyCode team-admin surface (``/api/v1/teams/*``) for platform
+Backs the upstream team-admin surface (``/api/v1/teams/*``) for platform
 users, team groups and the audit log. Everything here is storage only — it
 never touches the model request pipeline or any VM/orchestration runtime.
 
@@ -30,7 +30,7 @@ from .models_team_admin import Audit, TeamSkill
 from .session import USER_SESSION_COOKIE, session_store
 from .validation import normalize_email
 
-logger = logging.getLogger("monkeycode_compat.audit")
+logger = logging.getLogger("user_platform.audit")
 
 # Password rules for generated + user-chosen passwords.
 _GENERATED_PASSWORD_LEN = 12
@@ -650,7 +650,7 @@ class TeamUsersService:
                 user_agent=(user_agent[:512] if user_agent else None),
             )
         except Exception:
-            logger.exception("[monkeycode-compat] audit write failed: %s", operation)
+            logger.exception("[user-platform] audit write failed: %s", operation)
 
     async def list_audits(
         self,
@@ -759,7 +759,7 @@ class TeamUsersService:
                         }
                     )
             except Exception:
-                logger.exception("[monkeycode-compat] operation_logs merge failed")
+                logger.exception("[user-platform] operation_logs merge failed")
 
         # ── merge + paginate the combined stream (newest first) ───────────────
         merged.sort(key=lambda a: (a.get("created_at") or 0), reverse=True)

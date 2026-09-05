@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from monkeycode_compat import system_env_service
-from monkeycode_compat.system_env_service import SystemEnvError
+from user_platform import system_env_service
+from user_platform.system_env_service import SystemEnvError
 
 NODE_ID = "node-sys-1"
 USER_ID = str(uuid.uuid4())
@@ -85,7 +85,7 @@ class _FakeRow:
 
 def _install_nodes(monkeypatch, fake):
     """system_env_service 里 nodes_service 是函数内延迟 import，故打模块属性。"""
-    from monkeycode_compat import nodes_service as nodes_module
+    from user_platform import nodes_service as nodes_module
 
     monkeypatch.setattr(nodes_module, "nodes_service", fake)
 
@@ -214,7 +214,7 @@ async def test_install_passes_resolved_spec_and_overwrite(monkeypatch):
         return [{"name": "resolved-skill", "source": "archive", "url": "http://x/fetch"}]
 
     monkeypatch.setattr(
-        "monkeycode_compat.resource_reference_service.resolve_reference_specs", resolve
+        "user_platform.resource_reference_service.resolve_reference_specs", resolve
     )
 
     touched = await system_env_service.install_to_system_env(
@@ -240,7 +240,7 @@ async def test_install_rejects_unresolvable_resource(monkeypatch):
         return []
 
     monkeypatch.setattr(
-        "monkeycode_compat.resource_reference_service.resolve_reference_specs", resolve
+        "user_platform.resource_reference_service.resolve_reference_specs", resolve
     )
     with pytest.raises(SystemEnvError) as exc:
         await system_env_service.install_to_system_env(
@@ -311,7 +311,7 @@ async def test_archive_uses_stable_market_id_and_creates_reference(monkeypatch):
     reference_id = uuid.uuid4()
     seen: dict = {}
 
-    from monkeycode_compat import system_env_upload
+    from user_platform import system_env_upload
 
     monkeypatch.setattr(system_env_upload, "base_url", lambda: "http://console")
     monkeypatch.setattr(

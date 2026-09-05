@@ -43,7 +43,7 @@ from .nodes_service import (
     resolve_node_binary,
 )
 
-router = APIRouter(prefix="/api/v1/public/nodes", tags=["monkeycode-nodes-public"])
+router = APIRouter(prefix="/api/v1/public/nodes", tags=["user-platform-nodes-public"])
 
 # Node image build artifacts served to the docker/docker-compose one-click
 # installer so it can `docker build` the shared agent image locally (no registry

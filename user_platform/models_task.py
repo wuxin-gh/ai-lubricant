@@ -1,11 +1,11 @@
 """Tortoise models for the task domain (``mc_*`` tables only).
 
-These mirror the MonkeyCode ent schema for the coding-agent task surface so the
+These mirror the upstream ent schema for the coding-agent task surface so the
 ported handlers behave identically. They are storage only: the VM/agent runtime
 itself lives in the external ``agent-compose`` service and is not implemented
 here. The task rows record orchestration metadata + attribution (``user_id``).
 
-Enums (from MonkeyCode consts):
+Enums (from upstream consts):
 * TaskType:    develop | design | review
 * TaskSubType: generate_docs | generate_requirement | generate_design |
                generate_tasklist | execute_task | pr_review | diagnose_bug |
@@ -29,7 +29,7 @@ class Task(Model):
     """A coding-agent task = the 'conversation' unit of the platform.
 
     Message history is NOT stored here (it lives in the external log store on
-    the MonkeyCode side); this row only holds orchestration metadata + summary.
+    the upstream side); this row only holds orchestration metadata + summary.
     """
 
     id = fields.UUIDField(pk=True)

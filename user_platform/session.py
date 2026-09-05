@@ -98,7 +98,7 @@ class SessionStore:
             # so prefix the key manually to hit the same key hset wrote.
             await redis.hdel(redis.get_key(_hash_key(name, uid)), [cookie])
         except Exception:
-            logger.debug("[monkeycode-compat] session hdel failed", exc_info=True)
+            logger.debug("[user-platform] session hdel failed", exc_info=True)
         await redis.delete(_lookup_key(name, cookie))
 
     async def delete_user_sessions(self, name: str, uid: str) -> int:
@@ -117,7 +117,7 @@ class SessionStore:
             # manual prefix used by delete().
             cookies = await redis.hgetall(redis.get_key(hash_key))
         except Exception:
-            logger.debug("[monkeycode-compat] user session hgetall failed", exc_info=True)
+            logger.debug("[user-platform] user session hgetall failed", exc_info=True)
             return 0
         if not cookies:
             return 0
@@ -131,12 +131,12 @@ class SessionStore:
             try:
                 await redis.delete(_lookup_key(name, cookie))
             except Exception:
-                logger.debug("[monkeycode-compat] session lookup delete failed", exc_info=True)
+                logger.debug("[user-platform] session lookup delete failed", exc_info=True)
             count += 1
         try:
             await redis.delete(redis.get_key(hash_key))
         except Exception:
-            logger.debug("[monkeycode-compat] session hash delete failed", exc_info=True)
+            logger.debug("[user-platform] session hash delete failed", exc_info=True)
         return count
 
 

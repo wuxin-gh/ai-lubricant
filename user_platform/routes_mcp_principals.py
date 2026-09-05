@@ -14,7 +14,7 @@ from mcp.api_common import (
 from .deps import get_current_user
 from .models import User
 
-router = APIRouter(prefix="/api/v1/users/mcp-principals", tags=["monkeycode-mcp-principals"])
+router = APIRouter(prefix="/api/v1/users/mcp-principals", tags=["user-platform-mcp-principals"])
 
 
 class CreatePrincipalReq(BaseModel):

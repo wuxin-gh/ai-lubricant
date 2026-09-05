@@ -14,7 +14,7 @@ from .deps import audit_user_action, get_current_user
 from .models import User
 from .webhook_service import webhook_service
 
-router = APIRouter(prefix="/api/v1/users/projects", tags=["monkeycode-project-webhooks"])
+router = APIRouter(prefix="/api/v1/users/projects", tags=["user-platform-project-webhooks"])
 
 
 class EnableWebhookReq(BaseModel):

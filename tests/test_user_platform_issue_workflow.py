@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from monkeycode_compat.project_service import (
+from user_platform.project_service import (
     ISSUE_TRANSITIONS,
     IssueTransitionError,
     _ASSIGN_PLANS,

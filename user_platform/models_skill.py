@@ -1,6 +1,6 @@
 """Tortoise models for the agent skill/plugin/rule domain (``mc_*`` tables only).
 
-Mirror the MonkeyCode ent schema for agent resources (skills, plugins, rules)
+Mirror the upstream ent schema for agent resources (skills, plugins, rules)
 with their version + repo entities. These resources are synced from git repos,
 activated by version, and delivered by scope (global/team/user).
 
@@ -8,7 +8,7 @@ Storage only; scope isolation (global/team/user) is enforced in the service
 layer. The actual git-sync worker + object-storage packaging live outside this
 repo (agent-compose / agentresource) and are not implemented here.
 
-Enums (from MonkeyCode consts / ent):
+Enums (from upstream consts / ent):
 * scope_type:  global | team | user
 * source_type: github | upload | bare | npm (plugin repos also allow npm)
 """

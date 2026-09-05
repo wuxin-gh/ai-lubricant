@@ -24,6 +24,9 @@ _tasks: dict[str, asyncio.Task] = {}
 
 # 临时文件 30 分钟后连同 job 一起清，避免无限增长。
 _TTL_SECONDS = 30 * 60
+# 惰性 sweep 节流：get_job 被前端 2s 轮询高频调用，sweep 每 60s 至多跑一次。
+_SWEEP_INTERVAL = 60.0
+_last_sweep_at: float = 0.0
 
 
 def _now() -> float:
@@ -74,7 +77,19 @@ def create_job(version: str, files_meta: list[dict]) -> str:
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
+    _maybe_sweep()
     return _jobs.get(job_id)
+
+
+def _maybe_sweep() -> None:
+    """get_job 惰性触发 sweep（60s 节流）。本模块无独立后台任务——前端轮询天然
+    高频打 get_job，顺路清理即可；无上传活动时残留几条终态 job 无害。"""
+    global _last_sweep_at
+    now = _now()
+    if now - _last_sweep_at < _SWEEP_INTERVAL:
+        return
+    _last_sweep_at = now
+    sweep_expired()
 
 
 def set_files(job_id: str, files_meta: list[dict]) -> None:
@@ -222,9 +237,20 @@ def cleanup_job(job_id: str) -> None:
 
 
 def sweep_expired() -> None:
-    """清掉超时的 job 及其临时目录。由后台任务定期调。"""
+    """清掉超时的 job 及其临时目录（get_job 惰性触发，见 _maybe_sweep）。
+
+    仍活着的转传任务不杀：2GB APK / URL 模式下载超 30 分钟是合法长任务，杀了会让
+    前端永远等不到终态。只回收终态（done/failed）或任务已死/从未起过的过期 job。
+    """
     now = _now()
-    expired = [jid for jid, j in _jobs.items() if now - j["created_at"] > _TTL_SECONDS]
+    expired = []
+    for jid, j in _jobs.items():
+        if now - j["created_at"] <= _TTL_SECONDS:
+            continue
+        t = _tasks.get(jid)
+        if t is not None and not t.done():
+            continue
+        expired.append(jid)
     for jid in expired:
         cleanup_job(jid)
         _jobs.pop(jid, None)

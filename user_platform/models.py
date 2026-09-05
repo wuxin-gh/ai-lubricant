@@ -5,7 +5,7 @@ These tables are intentionally separate from the main service schema:
 * They never shadow ``users``, ``request_logs``, ``api_keys``, ``provider_*``
   or ``model_*`` from the main service.
 * They only store compatibility/audit metadata required by the optional
-  MonkeyCode platform surface.
+  upstream platform surface.
 """
 from __future__ import annotations
 
@@ -42,10 +42,10 @@ class SystemUser(Model):
 # ---------------------------------------------------------------------------
 # Phase A: multi-user authentication domain (C-side platform users).
 #
-# These tables back the MonkeyCode user-facing platform. They are fully
+# These tables back the upstream user-facing platform. They are fully
 # independent from the main service's single admin token and from the main
 # ``api_keys``/``users`` tables. Field shapes intentionally mirror the
-# MonkeyCode ent schema so ported handlers behave identically.
+# upstream ent schema so ported handlers behave identically.
 #
 # Roles (consts.UserRole): individual | subaccount | admin | gittask
 # Status (consts.UserStatus): active | inactive | banded
@@ -60,7 +60,7 @@ class User(Model):
     name = fields.CharField(max_length=255)
     email = fields.CharField(max_length=255, null=True)
     avatar_url = fields.CharField(max_length=512, null=True)
-    # bcrypt hash (passlib), byte-compatible with MonkeyCode's crypto.HashPassword.
+    # bcrypt hash (passlib), byte-compatible with upstream's crypto.HashPassword.
     password = fields.CharField(max_length=255, null=True)
     role = fields.CharField(max_length=32, default="individual")
     status = fields.CharField(max_length=32, default="active")

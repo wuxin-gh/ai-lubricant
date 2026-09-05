@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from .deps import get_current_user
 from .models import User
 
-router = APIRouter(prefix="/api/v1/users/builtin-tools", tags=["monkeycode-builtin-tools"])
+router = APIRouter(prefix="/api/v1/users/builtin-tools", tags=["user-platform-builtin-tools"])
 
 
 class CreateCdpClientReq(BaseModel):

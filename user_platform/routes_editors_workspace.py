@@ -41,7 +41,7 @@ from .node_client.client import get_local_node_client
 from .node_client.errors import Code, NodeServerUnavailable, RPCError
 from .node_client.tunnel import request_session_tunnel
 
-router = APIRouter(prefix="/api/v1/users/editors", tags=["monkeycode-editor-workspace"])
+router = APIRouter(prefix="/api/v1/users/editors", tags=["user-platform-editor-workspace"])
 
 # WebSocket close codes (4xxx = application-defined), mirroring routes_nodes_terminal.
 _CLOSE_UNAUTHORIZED = 4401

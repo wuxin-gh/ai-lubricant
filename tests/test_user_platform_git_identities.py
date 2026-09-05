@@ -1,4 +1,4 @@
-"""Tests for the MonkeyCode-compat git-identity repository listing.
+"""Tests for the upstream-compat git-identity repository listing.
 
 Two layers are covered:
 
@@ -26,7 +26,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from monkeycode_compat import git_clients
+from user_platform import git_clients
 
 
 # ── git_clients: pagination helper ───────────────────────────────────────────
@@ -307,7 +307,7 @@ async def tortoise_db():
 
     await Tortoise.init(
         db_url="sqlite://:memory:",
-        modules={"monkeycode_compat": ["monkeycode_compat.models_git"]},
+        modules={"user_platform": ["user_platform.models_git"]},
     )
     await Tortoise.generate_schemas()
     try:
@@ -318,7 +318,7 @@ async def tortoise_db():
 
 @pytest.fixture(autouse=True)
 def clear_repo_cache(monkeypatch):
-    from monkeycode_compat import git_service
+    from user_platform import git_service
 
     # Neutralize the fire-and-forget prefetch by default: left live it schedules
     # a real upstream Git call on the test loop that outlives the per-test mock
@@ -330,7 +330,7 @@ def clear_repo_cache(monkeypatch):
 
 
 async def _make_identity(platform="github", token="ghp_tok", **kw):
-    from monkeycode_compat.models_git import GitIdentity
+    from user_platform.models_git import GitIdentity
 
     return await GitIdentity.create(
         id=uuid.uuid4(),
@@ -343,7 +343,7 @@ async def _make_identity(platform="github", token="ghp_tok", **kw):
 
 @pytest.mark.asyncio
 async def test_get_identity_appends_paginated_repos(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
 
@@ -370,7 +370,7 @@ async def test_get_identity_appends_paginated_repos(tortoise_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_identity_full_list_has_no_page_info(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
     monkeypatch.setattr(
@@ -386,7 +386,7 @@ async def test_get_identity_full_list_has_no_page_info(tortoise_db, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_get_identity_swallows_upstream_error(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
 
@@ -403,7 +403,7 @@ async def test_get_identity_swallows_upstream_error(tortoise_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_identity_size_normalized(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
     seen = {}
@@ -426,7 +426,7 @@ async def test_get_identity_size_normalized(tortoise_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_repo_cache_hit_and_flush_bypass(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
     calls = {"n": 0}
@@ -448,7 +448,7 @@ async def test_repo_cache_hit_and_flush_bypass(tortoise_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_update_invalidates_repo_cache(tortoise_db, monkeypatch):
-    from monkeycode_compat import git_clients as gc, git_service
+    from user_platform import git_clients as gc, git_service
 
     identity = await _make_identity()
     calls = {"n": 0}
@@ -472,7 +472,7 @@ async def test_update_invalidates_repo_cache(tortoise_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_identity_ownership_denied(tortoise_db):
-    from monkeycode_compat import git_service
+    from user_platform import git_service
 
     identity = await _make_identity()
     other_user = str(uuid.uuid4())
@@ -495,8 +495,8 @@ def test_route_get_identity_forwards_query_and_returns_contract(monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    import monkeycode_compat.routes_git as routes_git
-    from monkeycode_compat.deps import get_current_user
+    import user_platform.routes_git as routes_git
+    from user_platform.deps import get_current_user
 
     identity_id = str(uuid.uuid4())
     captured: dict = {}
