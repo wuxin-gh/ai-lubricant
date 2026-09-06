@@ -1140,6 +1140,20 @@ async def device_ws(websocket: WebSocket, service_name: str):
                 await ctx.close(proto.CLOSE_STALE, "connection ended")
             except Exception:
                 pass
+            # 断连即落库 last_seen：网页据此展示「最后在线」，不依赖 worker 内存
+            # 快照。last_error 不在这里造——app 下次 register 会带人话断开原因
+            # （网络错误/心跳超时/…）全量覆盖，比服务端猜 close code 准。
+            # 失败只记日志——收尾路径绝不能反过来把连接清理也拖崩。
+            try:
+                import builtin_tool_store
+                from datetime import datetime, timezone
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                await builtin_tool_store.update_device_runtime(
+                    ctx.resource_id,
+                    last_seen_at=now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[device-control] persist disconnect state failed: {exc}")
 
 
 async def _device_register(raw: str, websocket: WebSocket, driver) -> Any:
@@ -1181,6 +1195,9 @@ async def _device_register(raw: str, websocket: WebSocket, driver) -> Any:
     caps_raw = frame.get("capabilities")
     capabilities = [str(c) for c in caps_raw if isinstance(c, str)] if isinstance(caps_raw, list) else []
     device_info = frame.get("device_info") if isinstance(frame.get("device_info"), dict) else {}
+    # detail 是 _resource_value 的扁平化 dict，顶层带 id（builtin_tool_resources.id）。
+    # 断连/device_status 事件落库运行态时要按这行定位。
+    resource_id = detail.get("id")
 
     session_id = proto.new_id("ses_")
     send_lock = asyncio.Lock()
@@ -1204,6 +1221,7 @@ async def _device_register(raw: str, websocket: WebSocket, driver) -> Any:
         device_info=device_info,
         send=send,
         close=close,
+        resource_id=int(resource_id) if resource_id is not None else None,
     )
     # spec §4：认证通过后回 registered 帧，把协商参数（心跳间隔/超时、session_id、
     # 接受的能力）下发给设备。设备收到后才认为握手完成、可开始收 call。
@@ -1214,6 +1232,20 @@ async def _device_register(raw: str, websocket: WebSocket, driver) -> Any:
         server_time=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         accepted_capabilities=capabilities,
     ))
+    # register 成功即把 app 上报的 device_info（版本/系统/机型/无障碍开关/上次
+    # 断连原因）落库：driver 内存快照只活在 worker 进程里，落库后设备离线/服务重启
+    # 网页仍能展示。app 端每次重连现造，这里全量覆盖即可。失败只记日志——握手已
+    # 成功，不能因为落库抖动把设备踢掉。
+    try:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        await builtin_tool_store.update_device_runtime(
+            int(resource_id),
+            device_info=device_info,
+            last_seen_at=now,
+            last_error_at=now,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[device-control] persist register state failed: {exc}")
     return ctx
 
 
@@ -1274,6 +1306,22 @@ async def _device_handle_event(frame: dict, ctx) -> None:
         caps = frame.get("capabilities")
         if isinstance(caps, list):
             ctx.set_capabilities([str(c) for c in caps if isinstance(c, str)])
+    elif kind == proto.EVENT_DEVICE_STATUS:
+        # app 会话内上报的设备态（无障碍开关变化等）：merge 进 ctx.device_info
+        # （网页走内存快照立即看到）+ 落库（离线/重启后仍在）。未知字段忽略。
+        data = frame.get("data")
+        if isinstance(data, dict):
+            info = dict(ctx.device_info or {})
+            info.update({str(k): v for k, v in data.items()})
+            ctx.device_info = info
+            try:
+                import builtin_tool_store
+                if ctx.resource_id is not None:
+                    await builtin_tool_store.update_device_runtime(
+                        ctx.resource_id, device_info=info,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[device-control] persist device_status failed: {exc}")
     elif kind == proto.EVENT_CONTROL_REVOKED:
         # 设备侧主动关控制权（spec §9）：当不可控直到下次 register。
         await ctx.close(1000, "control revoked on device")

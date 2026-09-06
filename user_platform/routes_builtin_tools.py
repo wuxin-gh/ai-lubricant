@@ -238,6 +238,7 @@ async def list_devices_resource(user: User = Depends(get_current_user)) -> dict:
     except Exception:
         live_rows = []
     live_by_id = {str(r.get("device_id") or ""): r for r in live_rows or []}
+    from datetime import datetime, timezone
     for resource in resources:
         live = live_by_id.get(str(resource.get("device_id") or "")) or {}
         info = live.get("device_info") or resource.get("device_info") or {}
@@ -245,6 +246,15 @@ async def list_devices_resource(user: User = Depends(get_current_user)) -> dict:
         resource["platform"] = str(info.get("platform") or ("ios" if info.get("node_id") else "android"))
         resource["online"] = bool(live)
         resource["capabilities"] = live.get("capabilities") or []
+        # 在线设备的「最后在线」用内存里心跳刷新的 last_seen（epoch 秒，每帧都 touch），
+        # 离线设备没 live，落库的 last_seen_at（断连时刻）兜底——两层拼接出准点的时间。
+        live_last_seen = live.get("last_seen")
+        if isinstance(live_last_seen, (int, float)):
+            resource["last_seen_at"] = datetime.fromtimestamp(
+                live_last_seen, timezone.utc,
+            ).isoformat(timespec="seconds")
+        # last_error / last_error_at 由 _resource_value 把 data JSONB 扁平化到顶层，
+        # 已自带，无需在此再拼。node_id 同理。
         node_id = str(info.get("node_id") or "")
         if node_id:
             resource["node_id"] = node_id
