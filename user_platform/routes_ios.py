@@ -20,9 +20,10 @@ router = APIRouter(prefix="/api/v1/users/ios", tags=["ios-management"])
 
 class CreateSigningProfileReq(BaseModel):
     name: str
-    kind: str  # "asc" or "p12"
+    kind: str  # "asc" | "p12" | "presigned"
     # For asc: p8_key, key_id, issuer_id, team_id
     # For p12: p12_base64, p12_password, mobileprovision_base64
+    # For presigned: no secret_data required (the host skips signing entirely)
     secret_data: dict[str, Any]
 
 
@@ -32,6 +33,57 @@ class WdaJobRequest(BaseModel):
     signing_profile_id: int | None = None
     wda_bundle_id: str = "com.facebook.WebDriverAgentRunner.xctrunner"
     xctest_config_name: str = ""
+
+
+async def _resolve_market_wda_asset() -> dict:
+    """从市场 device-control iOS 发行版解析 WDA 产物（GitHub Release 直链 + sha256）。
+
+    prepare / renew / reinstall 都走这条：节点收到 artifact 后才下载校验
+    （artifact=None 会在节点侧 artifact_missing 即停）。市场产物由宿主节点
+    经自身出口代理下载。
+
+    raises HTTPException(412) when the market has no iOS asset / no url+digest.
+    """
+    from server import device_control_release_catalog as dcrc
+
+    snapshot = await dcrc.get_latest_release()
+    asset = dcrc.select_asset(snapshot, "ios")
+    if asset is None:
+        raise HTTPException(
+            status_code=412,
+            detail="市场尚未发布 WDA iOS 产物（需运营方先在 device-control-versions 上传 iOS 包）",
+        )
+    digest = str(asset.get("digest") or "")
+    # 市场侧 digest 形如 "sha256:<hex>"，剥前缀给节点 Fetch 比对
+    sha256 = digest[7:] if digest.lower().startswith("sha256:") else digest
+    if not sha256 or not asset.get("download_url"):
+        raise HTTPException(status_code=412, detail="市场 iOS 产物缺少下载地址或校验值")
+    return {
+        "sha256": sha256,
+        "download_url": asset.get("download_url"),
+        "size_bytes": asset.get("size_bytes"),
+        "version": str(asset.get("version") or snapshot.get("version") or ""),
+    }
+
+
+async def _resolve_signing_profile(
+    profile_id: int | None, owner_user_id: str, *, fallback_binding_id=None
+) -> dict | None:
+    """取签名配置（含 secret_data），renew/reinstall 未显式传时回退到 binding。"""
+    from server import ios_store
+
+    effective_id = profile_id
+    if effective_id is None and fallback_binding_id is not None:
+        effective_id = fallback_binding_id
+    if not effective_id:
+        return None
+    profile = await ios_store.get_signing_profile_secret(int(effective_id), owner_user_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="签名配置不存在")
+    return {
+        "kind": profile.get("kind"),
+        "secret_data": profile.get("secret_data"),
+    }
 
 
 async def _persist_wda_binding(resource_id: int, ios_info: dict, *, signing_profile_id: int | None, wda_version: str | None = None) -> None:
@@ -73,15 +125,15 @@ async def _owned_device(resource_id: int, user: User) -> dict:
 
 @router.post("/signing-profiles")
 async def create_signing_profile(body: CreateSigningProfileReq, user: User = Depends(get_current_user)) -> dict:
-    """上传签名配置（asc p8 或 p12+mobileprovision）。"""
+    """上传签名配置（asc p8 / p12+mobileprovision / presigned 已签名直装）。"""
     from server import ios_store
 
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="签名配置名称必填")
-    if body.kind not in ("asc", "p12"):
-        raise HTTPException(status_code=400, detail="kind 必须是 asc 或 p12")
+    if body.kind not in ("asc", "p12", "presigned"):
+        raise HTTPException(status_code=400, detail="kind 必须是 asc / p12 / presigned")
 
-    # Validate required fields
+    # Validate required fields (presigned carries no credential).
     if body.kind == "asc":
         required = {"p8_key", "key_id", "issuer_id", "team_id"}
         missing = required - set(body.secret_data.keys())
@@ -133,7 +185,6 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     """
     import uuid
     from .node_client import get_node_client
-    from server import ios_store
 
     device = await _owned_device(resource_id, user)
     data = device.get("data") or {}
@@ -148,37 +199,14 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     # Fetch signing profile secret (one-time dispatch)
     signing_profile = None
     if body.signing_profile_id:
-        profile = await ios_store.get_signing_profile_secret(body.signing_profile_id, str(user.id))
-        if not profile:
-            raise HTTPException(status_code=404, detail="签名配置不存在")
-        signing_profile = {
-            "kind": profile.get("kind"),
-            "secret_data": profile.get("secret_data"),
-        }
+        signing_profile = await _resolve_signing_profile(
+            body.signing_profile_id, str(user.id)
+        )
 
     # 产物从市场 device-control iOS 发行版解析（GitHub Release 直链 + sha256），
-    # 宿主节点经自身出口代理下载——没有单独的产物库。
-    from server import device_control_release_catalog as dcrc
-
-    snapshot = await dcrc.get_latest_release()
-    asset = dcrc.select_asset(snapshot, "ios")
-    if asset is None:
-        raise HTTPException(
-            status_code=412,
-            detail="市场尚未发布 WDA iOS 产物（需运营方先在 device-control-versions 上传 iOS 包）",
-        )
-    digest = str(asset.get("digest") or "")
-    # 市场侧 digest 形如 "sha256:<hex>"，剥前缀给节点 Fetch 比对
-    sha256 = digest[7:] if digest.lower().startswith("sha256:") else digest
-    if not sha256 or not asset.get("download_url"):
-        raise HTTPException(status_code=412, detail="市场 iOS 产物缺少下载地址或校验值")
-    wda_version = str(asset.get("version") or snapshot.get("version") or "")
-    artifact = {
-        "sha256": sha256,
-        "download_url": asset.get("download_url"),
-        "size_bytes": asset.get("size_bytes"),
-        "version": wda_version,
-    }
+    # 宿主节点经自身出口代理下载——没有单独的产物库。presigned 一样走这条：
+    # 节点跳过签名直接安装（市场 iOS 包须为已签名版本，见 IosSigningProfileDialog 提示）。
+    artifact = await _resolve_market_wda_asset()
 
     # Generate job_id
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
@@ -215,7 +243,7 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
         resource_id,
         ios_info,
         signing_profile_id=body.signing_profile_id,
-        wda_version=wda_version,
+        wda_version=artifact.get("version"),
     )
 
     return {
@@ -228,10 +256,14 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
 
 @router.post("/devices/{resource_id}/wda/renew")
 async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
-    """发起 WDA 续期 job：复用证书 ID 只重建 profile → 重签 → 重装 → 验证。"""
+    """发起 WDA 续期 job：重新下载市场产物 → 用签名配置重签 → 重装 → 验证。
+
+    renew 与 prepare 走同一条产物解析路径（节点不留存上次产物，artifact=None
+    会在节点侧 artifact_missing 即停）。签名配置未显式传时回退到 prepare 时
+    落库的绑定（自动续签依赖此路径）。
+    """
     import uuid
     from .node_client import get_node_client
-    from server import ios_store
 
     device = await _owned_device(resource_id, user)
     data = device.get("data") or {}
@@ -244,20 +276,13 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
 
     # 续期时若未显式传 signing_profile_id，回退到 prepare 时落库的绑定（自动续签依赖此路径）。
-    effective_profile_id = body.signing_profile_id
-    if effective_profile_id is None:
-        effective_profile_id = ios_info.get("signing_profile_id")
-
-    # Fetch signing profile if provided
-    signing_profile = None
-    if effective_profile_id:
-        profile = await ios_store.get_signing_profile_secret(int(effective_profile_id), str(user.id))
-        if not profile:
-            raise HTTPException(status_code=404, detail="签名配置不存在")
-        signing_profile = {
-            "kind": profile.get("kind"),
-            "secret_data": profile.get("secret_data"),
-        }
+    signing_profile = await _resolve_signing_profile(
+        body.signing_profile_id,
+        str(user.id),
+        fallback_binding_id=ios_info.get("signing_profile_id"),
+    )
+    # renew 复用市场同一产物（re-sign with a fresh profile, same artifact）。
+    artifact = await _resolve_market_wda_asset()
 
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
@@ -269,7 +294,7 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
             udid,
             device_id,
             action="renew",
-            artifact=None,  # renew reuses existing artifact
+            artifact=artifact,
             signing_profile=signing_profile,
             wda_bundle_id=body.wda_bundle_id,
             xctest_config_name=body.xctest_config_name,
@@ -293,7 +318,11 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
 
 @router.post("/devices/{resource_id}/wda/reinstall")
 async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(get_current_user)) -> dict:
-    """发起 WDA 重装 job：使用现有签名材料重新安装。"""
+    """发起 WDA 重装 job：重新下载市场产物 → 用绑定签名配置重签 → 重装 → 验证。
+
+    reinstall 同样需要产物 + 签名（节点不留存上次签名材料，每次 job 由服务端
+    下发）。签名配置回退到 prepare 时落库的绑定。
+    """
     import uuid
     from .node_client import get_node_client
 
@@ -307,6 +336,13 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
     if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
 
+    signing_profile = await _resolve_signing_profile(
+        body.signing_profile_id,
+        str(user.id),
+        fallback_binding_id=ios_info.get("signing_profile_id"),
+    )
+    artifact = await _resolve_market_wda_asset()
+
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
     client = get_node_client()
@@ -317,8 +353,8 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
             udid,
             device_id,
             action="reinstall",
-            artifact=None,
-            signing_profile=None,  # reinstall reuses cached credentials
+            artifact=artifact,
+            signing_profile=signing_profile,
             wda_bundle_id=body.wda_bundle_id,
             xctest_config_name=body.xctest_config_name,
         )
