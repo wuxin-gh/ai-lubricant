@@ -6314,11 +6314,24 @@ app.include_router(mcp_router)
 # MCP Runtime 合并进主程序：SSE 网关（对外，token 鉴权）+ 管理 API（各路由自带
 # _require_admin）。原独立子进程（supervisor + 127.0.0.1:8003 回环）已退役，
 # 改为进程内挂载；插件在主 lifespan 里 restore_active_plugins() 注册进 registry 内存单例。
+from fastapi import WebSocket as _FastApiWebSocket
 from mcp_runtime.sse_gateway import router as mcp_runtime_sse_router
+from mcp_runtime.sse_gateway import device_ws as _device_ws_handler
 from mcp_runtime.admin_api import router as mcp_runtime_admin_router
 
 app.include_router(mcp_runtime_sse_router)
 app.include_router(mcp_runtime_admin_router)
+
+
+@app.websocket("/ws/device")
+async def _device_ws_root_alias(websocket: _FastApiWebSocket):
+    """旧版 app 拨的是 `ws://host/ws/device`（无 `/mcp` 前缀），而真实路由在
+    `/mcp/device-control/ws/device`——路径不匹配，app 永远 403、卡在「连接中」。
+    这里挂一条根级别名兜底到同一 handler，旧 app 不重装、重启服务即连。
+    新版 app 已改拨规范路径，本别名仅为存量兼容。
+    """
+    await _device_ws_handler(websocket, "device-control")
+
 
 # 资源镜像（skill / 插件）：服务端把市场资源 clone 成 tar.gz 存档，节点按 digest
 # 命中缓存后按需拉取。fetch 端点不走 admin 鉴权（节点用 mirror token），其余管理
