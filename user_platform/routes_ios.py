@@ -17,6 +17,11 @@ from .models import User
 
 router = APIRouter(prefix="/api/v1/users/ios", tags=["ios-management"])
 
+# WDA runner 的官方默认 bundle id。付费（ASC / 他人 P12）可直接用；免费 personal-team
+# 的描述文件只覆盖使用者自己在 Xcode 创建的 App ID——prepare 时必须传使用者自己的
+# bundle id（节点重签会把 app id 改写成它，profile 不匹配则安装失败）。
+DEFAULT_WDA_BUNDLE_ID = "com.facebook.WebDriverAgentRunner.xctrunner"
+
 
 class CreateSigningProfileReq(BaseModel):
     name: str
@@ -31,7 +36,9 @@ class WdaJobRequest(BaseModel):
     device_id: str
     action: str  # "prepare", "renew", "reinstall"
     signing_profile_id: int | None = None
-    wda_bundle_id: str = "com.facebook.WebDriverAgentRunner.xctrunner"
+    # 留空 = 回退 prepare 落库的绑定值（renew / 自动续签不传）；再没有才用
+    # WDA 官方默认。免费签名（自备 P12）在 prepare 时必须传使用者自己的 App ID。
+    wda_bundle_id: str = ""
     xctest_config_name: str = ""
 
 
@@ -86,13 +93,33 @@ async def _resolve_signing_profile(
     }
 
 
-async def _persist_wda_binding(resource_id: int, ios_info: dict, *, signing_profile_id: int | None, wda_version: str | None = None) -> None:
-    """把本次 prepare 用的签名配置/WDA 市场版本落进 device.data.ios。
+def _resolve_wda_bundle_id(body_value: str | None, ios_info: dict) -> str:
+    """bundle id 解析优先级：本次显式传入 > prepare 落库绑定 > WDA 官方默认。
 
-    自动续签（ios_auto_renew）靠这个字段知道「用哪套签名配置给哪台设备的
-    WDA 续期」；不落库就只能每次要用户手选。wda_version 只是记录便于排查
-    （prepare 用的市场 device-control iOS 版本），renew 本身复用设备上已装的
-    产物（artifact=None）。
+    renew / 自动续签不带 bundle id（WdaJobRequest 默认空串），必须回退绑定值——
+    免费签名的设备装的是使用者自己的 bundle id，回落官方默认会重签+启动失败。
+    """
+    explicit = (body_value or "").strip()
+    if explicit:
+        return explicit
+    bound = str((ios_info or {}).get("wda_bundle_id") or "").strip()
+    return bound or DEFAULT_WDA_BUNDLE_ID
+
+
+async def _persist_wda_binding(
+    resource_id: int,
+    ios_info: dict,
+    *,
+    signing_profile_id: int | None,
+    wda_version: str | None = None,
+    wda_bundle_id: str | None = None,
+) -> None:
+    """把本次 prepare 用的签名配置/WDA 市场版本/bundle id 落进 device.data.ios。
+
+    自动续签（ios_auto_renew）靠 signing_profile_id 知道「用哪套签名配置续期」，
+    靠 wda_bundle_id 知道「签成哪个 app id」（免费签名是使用者自己的 id，renew
+    不带值必须从这里回退，不能回落官方默认）。wda_version 只是记录便于排查
+    （prepare 用的市场 device-control iOS 版本）。
     best-effort：落库失败不阻塞 job（job 已派发，回滚无意义），只记日志。
     """
     import builtin_tool_store as store
@@ -102,6 +129,8 @@ async def _persist_wda_binding(resource_id: int, ios_info: dict, *, signing_prof
         payload["signing_profile_id"] = int(signing_profile_id)
     if wda_version:
         payload["wda_version"] = str(wda_version)
+    if wda_bundle_id:
+        payload["wda_bundle_id"] = str(wda_bundle_id)
     try:
         await store.update_resource(resource_id, {"ios": payload})
     except Exception:  # noqa: BLE001
@@ -211,6 +240,10 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     # Generate job_id
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
+    # bundle id：prepare 显式传入（免费签名须为使用者自己的 App ID），解析完落库，
+    # renew / 自动续签不带值时从绑定回退。
+    wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
+
     # Dispatch job to node
     client = get_node_client()
     try:
@@ -222,7 +255,7 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
             action="prepare",
             artifact=artifact,
             signing_profile=signing_profile,
-            wda_bundle_id=body.wda_bundle_id,
+            wda_bundle_id=wda_bundle_id,
             xctest_config_name=body.xctest_config_name,
         )
     except client.NodeServerUnavailable as exc:
@@ -238,12 +271,13 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
             raise HTTPException(status_code=504, detail=exc.message) from exc
         raise HTTPException(status_code=500, detail=exc.message) from exc
 
-    # 落库签名配置绑定：自动续签据此决定用哪套配置（A1）。
+    # 落库签名配置绑定：自动续签据此决定用哪套配置（A1）+ 续期沿用同一 bundle id。
     await _persist_wda_binding(
         resource_id,
         ios_info,
         signing_profile_id=body.signing_profile_id,
         wda_version=artifact.get("version"),
+        wda_bundle_id=wda_bundle_id,
     )
 
     return {
@@ -286,6 +320,9 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
 
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
+    # bundle id 从绑定回退：renew 不带值（自动续签也不带），落到 prepare 时存的使用者 id。
+    wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
+
     client = get_node_client()
     try:
         result = await client.ios_start_wda_job(
@@ -296,7 +333,7 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
             action="renew",
             artifact=artifact,
             signing_profile=signing_profile,
-            wda_bundle_id=body.wda_bundle_id,
+            wda_bundle_id=wda_bundle_id,
             xctest_config_name=body.xctest_config_name,
         )
     except client.NodeServerUnavailable as exc:
@@ -345,6 +382,8 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
 
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
+    wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
+
     client = get_node_client()
     try:
         result = await client.ios_start_wda_job(
@@ -355,7 +394,7 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
             action="reinstall",
             artifact=artifact,
             signing_profile=signing_profile,
-            wda_bundle_id=body.wda_bundle_id,
+            wda_bundle_id=wda_bundle_id,
             xctest_config_name=body.xctest_config_name,
         )
     except client.NodeServerUnavailable as exc:
