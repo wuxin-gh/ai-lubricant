@@ -83,6 +83,7 @@ def _entry_dict(row: NodeSystemEnvEntry) -> dict[str, Any]:
         "name": row.name,
         "version": row.version or "",
         "provider": row.provider or "",
+        "readers": [r for r in (row.readers or "").split(",") if r],
         "path": row.path or "",
         "description": row.description or "",
         "platform_managed": bool(row.platform_managed),
@@ -148,6 +149,9 @@ async def refresh_system_env(user_id: str, node_id: str, *, provider: str = "") 
         if not name:
             continue
         kind = str(item.get("kind") or "").strip().lower() or ENV_RESOURCE_SKILL
+        readers = ",".join(
+            sorted({str(r).strip() for r in (item.get("readers") or []) if str(r).strip()})
+        )
         rows.append(
             await NodeSystemEnvEntry.create(
                 id=uuid.uuid4(),
@@ -156,6 +160,7 @@ async def refresh_system_env(user_id: str, node_id: str, *, provider: str = "") 
                 name=name[:255],
                 version=str(item.get("version") or "")[:64],
                 provider=str(item.get("provider") or "")[:32],
+                readers=readers[:64],
                 path=str(item.get("path") or "")[:512],
                 description=str(item.get("description") or "")[:1024],
                 platform_managed=bool(item.get("platform_managed")),

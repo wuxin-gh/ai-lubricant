@@ -168,10 +168,16 @@ class NodeSystemEnvEntry(Model):
     kind = fields.CharField(max_length=16)  # skill | plugin | mcp
     name = fields.CharField(max_length=255)
     version = fields.CharField(max_length=64, default="")
-    # Provider whose discovery path this was found under; empty for the
-    # provider-neutral .agents tree and for the shared ~/.mcp.json. MCP rows
-    # carry the editor whose config file declared them (claude/codex/gemini).
+    # Provider whose discovery path this was found under — i.e. which editor's
+    # own config/directory declared it. Empty only for the .agents standard tree
+    # (no single owner); ~/.mcp.json is claude's project-level config, so MCP
+    # rows always carry an editor here.
     provider = fields.CharField(max_length=32, default="")
+    # Editors that would actually LOAD this entry in a system-env session,
+    # comma-joined ("" for rows reported by a node predating the field). The
+    # node owns this fact — it knows the scan targets and the runtime read
+    # rules — and the console groups its per-editor tabs by it.
+    readers = fields.CharField(max_length=64, default="")
     # HOME-relative path, so the console can explain where an entry came from.
     path = fields.CharField(max_length=512, default="")
     # Best-effort human description (SKILL.md frontmatter / plugin manifest);
