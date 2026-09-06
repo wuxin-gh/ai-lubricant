@@ -169,10 +169,14 @@ class NodeSystemEnvEntry(Model):
     name = fields.CharField(max_length=255)
     version = fields.CharField(max_length=64, default="")
     # Provider whose discovery path this was found under; empty for the
-    # provider-neutral .agents tree and for MCP.
+    # provider-neutral .agents tree and for the shared ~/.mcp.json. MCP rows
+    # carry the editor whose config file declared them (claude/codex/gemini).
     provider = fields.CharField(max_length=32, default="")
     # HOME-relative path, so the console can explain where an entry came from.
     path = fields.CharField(max_length=512, default="")
+    # Best-effort human description (SKILL.md frontmatter / plugin manifest);
+    # empty is normal — MCP configs carry none.
+    description = fields.CharField(max_length=1024, default="")
     platform_managed = fields.BooleanField(default=False)
     # Set once a local resource has been archived into the platform library, so
     # the UI can show 已入库 and other nodes/environments can reuse it.

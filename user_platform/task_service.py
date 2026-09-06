@@ -2973,7 +2973,7 @@ class TaskService:
                     if updated:
                         from tortoise.connection import connections
 
-                        await connections.get("default").execute_query(
+                        await connections.get("user_platform").execute_query(
                             "UPDATE mc_tasks SET completed_at=now() WHERE id=$1 AND completed_at IS NULL",
                             [task.id],
                         )
@@ -3048,7 +3048,7 @@ class TaskService:
         """
         from tortoise.connection import connections
 
-        rows = await connections.get("default").execute_query_dict(
+        rows = await connections.get("user_platform").execute_query_dict(
             "SELECT nextval('mc_task_events_seq')"
         )
         return int(rows[0]["nextval"])
