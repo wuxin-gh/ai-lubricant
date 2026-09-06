@@ -214,7 +214,8 @@ bin="$root/bin/node-ios"
 mkdir -p "$root/bin"
 echo "downloading node-ios ($os/$arch) ..."
 curl -fsSL "$url" -o "$bin.tmp"
-[ -z "$sha" ] || echo "$sha  $bin.tmp" | sha256sum -c - >/dev/null 2>&1 || shasum -a 256 -c - >/dev/null 2>&1 || {{ echo "checksum mismatch"; rm -f "$bin.tmp"; exit 1; }}
+# macOS 没有 sha256sum（自带 shasum -a 256）；两个都试，都不行才报校验失败。
+[ -z "$sha" ] || echo "$sha  $bin.tmp" | sha256sum -c - >/dev/null 2>&1 || echo "$sha  $bin.tmp" | shasum -a 256 -c - >/dev/null 2>&1 || {{ echo "checksum mismatch"; rm -f "$bin.tmp"; exit 1; }}
 mv "$bin.tmp" "$bin"
 chmod +x "$bin"
 echo "node-ios installed: $bin"

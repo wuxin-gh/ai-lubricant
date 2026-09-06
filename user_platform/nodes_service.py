@@ -684,11 +684,20 @@ root="$HOME/.agent-compose"
 mkdir -p "$bindir" "$root"
 binary="$bindir/{binary_name}"
 
+# Portable SHA-256: macOS 没有 sha256sum（自带 shasum -a 256）；两个都没有就报错。
+# 之前直接调 sha256sum，在 Mac 上 `set -e` + `$(sha256sum …)` 命令替换直接把脚本
+# 跪在「line 77: sha256sum: command not found」，下载校验这步整段走不下去。
+sha256() {{
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{{print $1}}';
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{{print $1}}';
+  else echo "error: 无 sha256 工具（sha256sum/shasum 都没有）" >&2; return 1; fi
+}}
+
 echo "downloading {binary_name} ($os/$arch) ..."
 download "$url" "$binary"
 chmod +x "$binary"
 if [ -n "$sha" ]; then
-  actual="$(sha256sum "$binary" | awk '{{print $1}}')"
+  actual="$(sha256 "$binary")"
   if [ "$actual" != "$sha" ]; then
     echo "error: 下载校验失败 ($actual != $sha)" >&2
     exit 1
@@ -713,7 +722,7 @@ rm -rf "$rt_stage"
 echo "downloading agent-compose runtime (universal) ..."
 download "$rt_url" "$rt_archive"
 if [ -n "$rt_sha" ]; then
-  actual="$(sha256sum "$rt_archive" | awk '{{print $1}}')"
+  actual="$(sha256 "$rt_archive")"
   if [ "$actual" != "$rt_sha" ]; then
     echo "error: agent-compose runtime 下载校验失败 ($actual != $rt_sha)" >&2
     rm -f "$rt_archive"
@@ -774,7 +783,8 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 UNIT
-  sed -i "s#__ROOT__#$root#g" "$HOME/.config/systemd/user/agent-compose-node.service"
+  sed -i.bak "s#__ROOT__#$root#g" "$HOME/.config/systemd/user/agent-compose-node.service"
+  rm -f "$HOME/.config/systemd/user/agent-compose-node.service.bak"
   systemctl --user daemon-reload
   systemctl --user enable --now agent-compose-node.service
   echo "installed and started the agent-compose-node systemd user service."
