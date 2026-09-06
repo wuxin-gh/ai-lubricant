@@ -679,11 +679,6 @@ if [ -z "$url" ]; then
   exit 1
 fi
 
-bindir="${{AGENT_COMPOSE_NODE_BIN_DIR:-$HOME/.agent-compose/bin}}"
-root="$HOME/.agent-compose"
-mkdir -p "$bindir" "$root"
-binary="$bindir/{binary_name}"
-
 # Portable SHA-256: macOS 没有 sha256sum（自带 shasum -a 256）；两个都没有就报错。
 # 之前直接调 sha256sum，在 Mac 上 `set -e` + `$(sha256sum …)` 命令替换直接把脚本
 # 跪在「line 77: sha256sum: command not found」，下载校验这步整段走不下去。
@@ -692,6 +687,31 @@ sha256() {{
   elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{{print $1}}';
   else echo "error: 无 sha256 工具（sha256sum/shasum 都没有）" >&2; return 1; fi
 }}
+
+# 安装目录：默认 $HOME/.agent-compose（bin/ state/ work/ 三个子目录都落在它下面）。
+# 有 tty 时交互提示，回车=用默认；无 tty（curl|bash 管道、ssh -c、cron 等无控制
+# 终端的自动化场景）走默认。AGENT_COMPOSE_NODE_HOME 环境变量可绕过提示（自动化用），
+# 优先级：env > 输入 > 默认。docker / docker-compose 形态不走本分支，只 standalone 提示。
+default_root="$HOME/.agent-compose"
+if [ -n "${{AGENT_COMPOSE_NODE_HOME:-}}" ]; then
+  root="${{AGENT_COMPOSE_NODE_HOME%/}}"
+else
+  root="$default_root"
+  # 同时检查可读可写 + 用 read 自身成败兜底：有的环境 -r /dev/tty 为真但实际无控制
+  # 终端（如本仓库的 bash 工具沙箱），printf/read 会失败——此时不要卡住，落回默认。
+  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf "安装目录（回车用默认 %s）: " "$default_root" >/dev/tty 2>/dev/null || true
+    _answer=""
+    IFS= read -r _answer </dev/tty 2>/dev/null || _answer=""
+    [ -n "$_answer" ] && root="${{_answer%/}}"
+  fi
+fi
+[ -n "$root" ] || root="$default_root"
+bindir="${{AGENT_COMPOSE_NODE_BIN_DIR:-$root/bin}}"
+state_dir="${{AGENT_COMPOSE_NODE_STATE_DIR:-$root/state}}"
+work_root="${{AGENT_COMPOSE_NODE_WORK_ROOT:-$root/work}}"
+mkdir -p "$bindir" "$state_dir" "$work_root"
+binary="$bindir/{binary_name}"
 
 echo "downloading {binary_name} ($os/$arch) ..."
 download "$url" "$binary"
@@ -706,14 +726,14 @@ fi
 
 # Install the universal agent-compose-runtime archive (node-runtime.tar.gz,
 # platform-independent) before the first register. pack-release.sh creates a
-# tar.gz whose top-level directory is exactly ``runtime/``; extract it into Go's
-# stateDir ($XDG_CONFIG_HOME/agent-compose/node or ~/.config/agent-compose/node)
-# so RuntimeDir() sees runtime/dist/cli.js.
+# tar.gz whose top-level directory is exactly ``runtime/``; extract it into the
+# install root's state/ subdir so RuntimeDir() (= stateDir/runtime) sees
+# runtime/dist/cli.js. stateDir 由 launcher 导出的 AGENT_COMPOSE_NODE_STATE_DIR
+# 指向 $root/state，与这里解压位置一致。
 if [ -z "$rt_url" ]; then
   echo "error: 当前没有已发布的 agent-compose runtime（node-runtime.tar.gz），请在市场管理页上传该通用包" >&2
   exit 1
 fi
-state_dir="${{AGENT_COMPOSE_NODE_STATE_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/agent-compose/node}}"
 mkdir -p "$state_dir"
 rt_archive="$state_dir/runtime.tar.gz.new"
 rt_stage="$state_dir/runtime-stage.new"
@@ -754,17 +774,24 @@ pkill -f "$bindir/agent-compose-node-management" 2>/dev/null || true
 
 # Persist the single set of credentials and take the host-wide lock. --install-only
 # saves the config and exits; the launcher below owns staying in the foreground.
+# --work-root 一并落盘：work 目录由安装时的选择决定（默认 $root/work），重启后
+# 节点从持久化 config.WorkRoot 读回，不会漂回 ~/.cache。
 echo "saving node configuration..."
-"$binary" --install --install-only --yes --server "$SERVER" --node-id "$NODE_ID" --secret "$NODE_SECRET"
+"$binary" --install --install-only --yes --server "$SERVER" --node-id "$NODE_ID" --secret "$NODE_SECRET" --work-root "$work_root"
 
 # One secret-free launcher. Reinstalling with a different role overwrites it so the
-# single daemon entry always runs the current node.
+# single daemon entry always runs the current node. __STATE_DIR__ 占位符在安装时
+# sed 注入：state 目录不走持久化 config（Go 侧读 AGENT_COMPOSE_NODE_STATE_DIR 环境变量），
+# 所以 launcher 必须导出它，systemd/crontab 拉起的进程才有正确的 state 落点。
 cat > "$root/start-node.sh" <<'LAUNCHER'
 #!/usr/bin/env bash
 set -euo pipefail
 # Fixed Agent Compose node launcher. Credentials are read from the saved config.
+export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"
 exec "$(dirname "$0")/bin/{binary_name}"
 LAUNCHER
+sed -i.bak "s#__STATE_DIR__#$state_dir#g" "$root/start-node.sh"
+rm -f "$root/start-node.sh.bak"
 chmod +x "$root/start-node.sh"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show >/dev/null 2>&1; then
@@ -804,6 +831,12 @@ else
   echo "agent-compose node started (log: $root/node.log)."
   echo "  launcher: $root/start-node.sh"
 fi
+echo ""
+echo "agent-compose node installed to: $root"
+echo "  binary : $bindir/{binary_name}"
+echo "  config : $state_dir/config.json"
+echo "  runtime: $state_dir/runtime/dist/cli.js"
+echo "  work   : $work_root (task workspaces)"
 """
 
 

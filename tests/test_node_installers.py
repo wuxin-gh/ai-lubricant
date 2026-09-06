@@ -224,11 +224,26 @@ def test_unix_standalone_persists_config_and_has_fixed_launcher():
         agent_image="example/node:latest",
     )
     assert "--install --install-only --yes" in body
-    assert 'root="$HOME/.agent-compose"' in body
+    # 交互式安装目录提示：默认 ~/.agent-compose，回车=用默认，tty 才提示；
+    # AGENT_COMPOSE_NODE_HOME env 绕过提示（自动化）。docker 形态不走这段。
+    assert 'default_root="$HOME/.agent-compose"' in body
+    assert "安装目录（回车用默认" in body
+    assert 'read -r _answer </dev/tty' in body
+    assert "${AGENT_COMPOSE_NODE_HOME" in body    # work_root 落盘进持久化 config，重启不漂回 ~/.cache
+    assert '--work-root "$work_root"' in body
     assert 'start-node.sh' in body
     assert "agent-compose-node.service" in body
     assert "@reboot" in body
-    assert "exec \"$(dirname \"$0\")/bin/node-execution\"" in body
+    # launcher 导出 AGENT_COMPOSE_NODE_STATE_DIR（state 目录不走持久化 config，
+    # Go 侧读环境变量，所以 launcher 必须导出），占位符 sed 注入实际路径。
+    assert 'export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"' in body
+    assert 's#__STATE_DIR__#$state_dir#g' in body
+    assert 'exec "$(dirname "$0")/bin/node-execution"' in body
+    # 安装目录选择把 bin/state/work 都收到一个根下（默认 ~/.agent-compose）。
+    assert 'state_dir="${AGENT_COMPOSE_NODE_STATE_DIR:-$root/state}"' in body
+    assert 'work_root="${AGENT_COMPOSE_NODE_WORK_ROOT:-$root/work}"' in body
+    # 末尾打印实际落点
+    assert "agent-compose node installed to: $root" in body
 
 
 def test_one_click_docker_uses_fixed_container_name():
