@@ -939,6 +939,34 @@ class PostgresClient:
             await conn.execute("ALTER TABLE agent_scheduled_tasks ADD COLUMN IF NOT EXISTS model VARCHAR(200)")
             # 脚本型任务没有 prompt：放宽 NOT NULL，让 task_kind='script' 也能建。
             await conn.execute("ALTER TABLE agent_scheduled_tasks ALTER COLUMN task_prompt DROP NOT NULL")
+            # ── 定时任务执行记录：每次执行一行（历史），不再只有 last_* 单快照 ──
+            # triggered_by: scheduler（APScheduler 到点）| manual（立即运行）| heal（脚本报错后的 AI 自愈）。
+            # status: running | completed | failed | blocked（未授权拒跑）| aborted。
+            # conversation_id: prompt/heal 执行落 ClickHouse 的对话 id（前端回放 Agent 对话）；
+            #   脚本任务、CH 未启用时为 NULL。stdout/stderr 写入时截断，防止长输出撑爆。
+            # 保留策略：每任务保留最近 200 条（scheduler 启动清理 + 每日一次）。
+            # job_id 级联删除：删任务连执行记录一起删。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS agent_scheduled_task_runs (
+                    id BIGSERIAL PRIMARY KEY,
+                    job_id INT NOT NULL REFERENCES agent_scheduled_tasks(id) ON DELETE CASCADE,
+                    run_at TIMESTAMPTZ DEFAULT now(),
+                    task_kind TEXT,
+                    triggered_by TEXT,
+                    status TEXT,
+                    exit_code INT,
+                    stdout TEXT,
+                    stderr TEXT,
+                    result_text TEXT,
+                    conversation_id TEXT,
+                    duration_ms INT,
+                    error TEXT,
+                    created_at TIMESTAMPTZ DEFAULT now()
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scheduled_runs_job ON agent_scheduled_task_runs(job_id, run_at DESC)"
+            )
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS agent_config (
                     key TEXT PRIMARY KEY,

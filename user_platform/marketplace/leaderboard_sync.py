@@ -301,10 +301,14 @@ def to_item(board: str, repo: dict, rank: int | None = None) -> dict | None:
 
 
 async def fetch_repo_metadata(full_name: str) -> dict:
-    """手动添加：查单个 GitHub 仓库的元数据。出站同 ``_fetch_board``（经 proxy_manager）。"""
+    """手动添加：查单个 GitHub 仓库的元数据。出站同 ``_fetch_board``（经 proxy_manager），
+    走本源专属 ``leaderboard_proxy_id``（留空回落全局 ``proxy_id``），与 sync_once 同口径。
+    """
     from providers.proxy_manager import get_proxy_manager
+    from .source_config import get_source_config_async, effective_proxy_id
 
-    proxy_id = mp_config.settings.proxy_id or None
+    source = await get_source_config_async()
+    proxy_id = effective_proxy_id(source, "leaderboard_proxy_id")
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-lubricant-leaderboard-sync"}
     token = mp_config.settings.github_token
     if token:
@@ -313,7 +317,7 @@ async def fetch_repo_metadata(full_name: str) -> dict:
     manager = get_proxy_manager()
     url = f"https://api.github.com/repos/{full_name}"
     resp = await manager.request(
-        url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=proxy_id
+        url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=(proxy_id or None)
     )
     if resp.status >= 400:
         raise RuntimeError(f"GET repo {full_name} HTTP {resp.status}")

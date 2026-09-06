@@ -782,6 +782,12 @@ class TaskService:
         # ``pending → …`` transition has something to hang off and a trail read
         # never has to infer "it must have started at pending".
         await self._record_status_transition(task.id, "status", "pending", reason="create_task")
+        # 创建即绑定 task principal（对齐 Agent 创建即建 principal 的管理模型）：
+        # 详情页的 MCP 权限编辑器在任务尚未派发时就有 principal 可配，不必等首次
+        # 派发。幂等——后续派发/恢复路径的 _ensure_task_mcp_principal 调用退化为
+        # services/enabled 刷新，不会覆盖编辑器写入的 params（死字段守卫）。
+        # best-effort：失败不阻断创建，派发路径会再尝试补建。
+        await self._ensure_task_mcp_principal(task)
         # ProjectTask binding (model/git/branch/cli). Stored regardless of
         # whether the session is actually dispatched. Image binding was removed:
         # the runtime is now a chosen node, not a server-defined image, so

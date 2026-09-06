@@ -16,7 +16,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from agent.config import AgentConfig
-from agent.context_manager import rebuild_history_messages, attach_tool_result
+from agent.context_manager import rebuild_history_messages, attach_tool_result, _collect_attachment_media
 from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
 from agent import conversation_store, scene_context
@@ -101,89 +101,10 @@ def _attachment_target(root: str, conv_id: str, filename: str) -> tuple[str, Pat
     return relative, target
 
 
-# ── Agent → 用户 文件/图片展示（outbound，区别于上面的用户上传 inbound）──────
-# Agent 通过 ask_user(attachments) 把工作区文件 / 公网 URL / base64 二进制交给
-# 用户展示；二进制经 attachment_store 落成 attachment。这里把工具/问题事件里的
-# 附件形状结果抽成消息 media part 并认领归属——形状驱动，不认工具名。
-
-async def _media_part_from_result(
-    data: Any, sink: list[dict[str, Any]], caller: str | None, conv_id: str,
-) -> None:
-    """一个「附件形状」的结果 dict → media part + 认领归属。
-
-    形状驱动，不认工具名：任何工具的返回只要带 ``kind=url|attachment``，就抽成
-    media part。这样 show_file / ask_user / 未来任何产出媒体的工具共用一套逻辑，
-    不必每加一个工具就在这里加一个 if 分支。
-
-    - ``url``：公网 URL，直接透传成 media part（带 url，无 attachment_id）。
-    - ``attachment``：经 attachment_store 登记的，带 attachment_id；同时把未认领
-      的附件认领给当前会话用户（caller），context_ref=conv_id。仅 owner=NULL 时
-      认领，防越权抢占。
-
-    media part 统一 ``type:"attachment"``，客户端按 mime_type 决定内联图片
-    还是下载卡。
-    """
-    if not isinstance(data, dict):
-        return
-    kind = data.get("kind")
-    mime = str(data.get("mime_type") or "")
-    if kind == "url":
-        url = data.get("url")
-        if not url:
-            return
-        part = {
-            "type": "attachment",
-            "url": url,
-            "name": data.get("name"),
-            "mime_type": mime,
-        }
-    elif kind == "attachment":
-        attachment_id = data.get("id") or data.get("attachment_id")
-        if attachment_id is None:
-            return
-        part = {
-            "type": "attachment",
-            "attachment_id": attachment_id,
-            "name": data.get("name"),
-            "mime_type": mime,
-            "size": data.get("size"),
-            "status": data.get("status"),
-            "expires_at": data.get("expires_at"),
-        }
-        if caller:
-            try:
-                import attachment_store
-                await attachment_store.claim_for_owner(int(attachment_id), caller, context_ref=conv_id)
-            except Exception:  # noqa: BLE001 — 认领失败不阻断对话
-                logger.warning(
-                    "[attachment] claim failed id={} caller={}", attachment_id, caller, exc_info=True,
-                )
-    else:
-        return
-    # 去重：同一 attachment_id / url 只保留一张卡（流里重连回放可能重复到达）。
-    key = part.get("attachment_id") or part.get("url")
-    if not any((p.get("attachment_id") or p.get("url")) == key for p in sink):
-        sink.append(part)
-
-
-async def _collect_attachment_media(
-    event: dict, sink: list[dict[str, Any]], caller: str | None, conv_id: str,
-) -> None:
-    """工具结果事件 → media part(s)。
-
-    两种载荷形状都收，与工具名无关：
-
-    - 结果自身就是附件（``kind=url|attachment``）—— 旧 show_file 的形状。
-    - 结果带 ``media`` 列表（每项一个附件形状）—— ask_user 的形状。
-    """
-    data = event.get("data")
-    if not isinstance(data, dict):
-        return
-    await _media_part_from_result(data, sink, caller, conv_id)
-    media = data.get("media")
-    if isinstance(media, list):
-        for item in media:
-            await _media_part_from_result(item, sink, caller, conv_id)
+# ── Agent → 用户 文件/图片展示（outbound media）──────────────────────────
+# _media_part_from_result / _collect_attachment_media 已移到 agent.context_manager，
+# 与定时任务路径（agent/scheduler.py 的 on_event）共用，避免两边各抄一份漂移。
+# 这里直接 import 使用，不再重复定义。
 
 
 # ── 调用者鉴权 ────────────────────────────────────────────────────────
@@ -3053,6 +2974,38 @@ async def approve_scheduled_task_script(job_id: int, caller: str | None = Depend
     if not ok:
         raise HTTPException(status_code=400, detail="not a script task or no script to approve")
     return {"approved": True, "id": job_id}
+
+
+@router.get("/scheduled-tasks/{job_id}/runs")
+async def list_scheduled_task_runs(
+    job_id: int,
+    limit: int = Query(50, ge=1, le=100),
+    cursor: int | None = None,
+    caller: str | None = Depends(get_agent_caller),
+) -> list[dict]:
+    """某定时任务的执行记录列表（run_at 倒序）。详情走单条 runs/{run_id}。"""
+    scheduler = _get_scheduler()
+    if caller is not None and not await scheduler.job_owned_by(job_id, caller):
+        raise HTTPException(status_code=404, detail="scheduled task not found")
+    return await scheduler.list_runs(job_id, limit=limit, cursor=cursor)
+
+
+@router.get("/scheduled-tasks/{job_id}/runs/{run_id}")
+async def get_scheduled_task_run(
+    job_id: int, run_id: int, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """单条执行记录全字段（含 stdout/stderr/conversation_id）。
+
+    prompt/heal 执行的 Agent 对话不在此返回：前端拿 conversation_id 走既有
+    /conversations/{conv_id} 系列端点渲染（归属 = 任务 owner 建会话时已写入）。
+    """
+    scheduler = _get_scheduler()
+    if caller is not None and not await scheduler.job_owned_by(job_id, caller):
+        raise HTTPException(status_code=404, detail="scheduled task not found")
+    run = await scheduler.get_run(run_id)
+    if not run or int(run.get("job_id") or 0) != int(job_id):
+        raise HTTPException(status_code=404, detail="run not found")
+    return run
 
 
 # ---------------------------------------------------------------------------
