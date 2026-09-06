@@ -22,6 +22,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import aiohttp
+from loguru import logger
 
 from . import config as mp_config
 from .validator import validate_manifest
@@ -31,6 +32,7 @@ PAGE_SIZE = 20
 MAX_PAGES = 100  # 硬上限：2000 个技能足够
 MODULE = "skills"
 DEFAULT_VERSION = "1.0.0"
+ALL_EDITORS = ["claude", "codex", "opencode", "cursor", "gemini"]
 
 _FETCH_TIMEOUT = aiohttp.ClientTimeout(total=120)
 _last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步", "logs": []}
@@ -186,7 +188,7 @@ async def sync_agentscope() -> dict:
                         "skill": {
                             "install_method": "github_clone",
                             "ref": "main",
-                            "entries": [{"name": name or code, "path": "", "entry": "SKILL.md", "editors": ["claude"]}],
+                            "entries": [{"name": name or code, "path": "", "entry": "SKILL.md", "editors": list(ALL_EDITORS)}],
                         },
                     },
                     "external_data": {
@@ -205,13 +207,59 @@ async def sync_agentscope() -> dict:
                 failed.append({"id": skill_id, "code": code, "errors": [str(exc)[:200]]})
                 _log("fail", f"[{idx}/{len(items)}] {code}：{str(exc)[:150]}")
             await asyncio.sleep(0.5)  # 限速
+        ok = not failed
         detail = f"同步 {converted} 条，失败 {len(failed)} 条"
         _log("done", detail)
-        _last_result.update({"ran_at": ran_at, "ok": True, "detail": detail, "logs": logs})
+        _last_result.update({"ran_at": ran_at, "ok": ok, "detail": detail, "logs": logs})
+        # 执行记录落 DB（重启后面板仍能看到最新一份日志）+ 上次同步时间随配置持久化。
+        try:
+            import marketplace_sync_run_store
+            from .source_config import record_source_sync
+            await marketplace_sync_run_store.record_run(
+                "agentscope", ok=ok, detail=detail, logs=logs, run_by="manual",
+                counts={"converted": converted, "failed": len(failed)},
+            )
+            await record_source_sync("agentscope", ran_at)
+        except Exception:  # noqa: BLE001 — 记录失败不影响同步结果
+            pass
         return {"converted": converted, "failed": failed[:20], "ran_at": ran_at, "detail": detail, "logs": logs}
     except Exception as exc:  # noqa: BLE001
         _log("error", str(exc)[:200])
         _last_result.update({"ran_at": ran_at, "ok": False, "detail": str(exc)[:200], "logs": logs})
+        try:
+            import marketplace_sync_run_store
+            from .source_config import record_source_sync
+            await marketplace_sync_run_store.record_run("agentscope", ok=False, detail=str(exc)[:200], logs=logs, run_by="manual")
+            await record_source_sync("agentscope", ran_at)
+        except Exception:  # noqa: BLE001
+            pass
         raise
     finally:
         _progress.update({"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""})
+
+
+async def sync_loop() -> None:
+    """后台定时同步。开关关闭时空转（每小时复查配置，便于热开启）。
+
+    与 leaderboard_sync.sync_loop 同款 asyncio 后台循环；已在跑时由
+    ``_progress.running`` 挡掉，不并发跑。
+    """
+    import asyncio
+
+    from .source_config import get_source_config_async
+
+    while True:
+        try:
+            cfg = await get_source_config_async()
+            if bool(cfg.get("agentscope_enabled")):
+                hours = int(cfg.get("agentscope_interval_hours") or 24)
+                if not _progress.get("running"):
+                    await sync_agentscope()
+                await asyncio.sleep(max(1, hours) * 3600)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 循环不能因一次失败退出
+            logger.warning("[agentscope] sync_loop error: {}", exc)
+        # 未启用 / 出错：每小时复查一次配置（热开启），不空跑同步。
+        await asyncio.sleep(3600)

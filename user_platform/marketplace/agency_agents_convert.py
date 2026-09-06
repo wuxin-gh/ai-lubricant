@@ -11,9 +11,10 @@ description）加一段 markdown 正文，**正文本身就是完整提示词**�
 
 - tarball 拉取走 proxy_manager（codeload 主路 / api tarball 备路，与
   ``leaderboard_sync`` 同一条出网链路），出网受限部署也能同步；
-- ``sync_agency_agents`` 直连市场导入链路（``normalize_import_body`` 同构的
-  导入包 → ``routes.import_data``，merge 模式），273 条提示词直接进 prompts 池，
-  不再需要人工下载 import-prompts.json 手动导入。
+- ``sync_agency_agents`` 逐条落 ``marketplace_leaderboard_items`` 候选池
+  （source=agency-agents / agency-agents-zh，**draft**，需管理端显式发布才对
+  用户可见）。早期直写 prompts 模块（``routes.import_data``）的实现已废弃——
+  那批 status=published 的旧行见 ``script/purge_orphaned_marketplace_items.py``。
 
 字段映射（与脚本一致，勿改口径）：
 
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from loguru import logger
 
 from . import config as mp_config
 from .validator import MARKET_EXPORT_SCHEMA, validate_manifest
@@ -47,7 +49,7 @@ SOURCE_REPO = "agency-agents"
 DEFAULT_REF = "3c9588880b7cafaec325a104899fd8bbe27e7d72"
 MODULE = "prompts"
 DEFAULT_VERSION = "1.0.0"
-DEFAULT_PROVIDERS = ["claude", "codex", "opencode", "cursor"]
+DEFAULT_PROVIDERS = ["claude", "codex", "opencode", "cursor", "gemini"]
 
 # CONTRIBUTING.md：divisions.json 是 division 集合的唯一真相源。非 division 的
 # 顶层目录（convert 产物 / playbook / 示例 / CI 脚本）不是 agent 源，全部跳过。
@@ -99,10 +101,11 @@ def _is_agent_path(rel: str) -> bool:
     return parts[-1].lower() != "readme.md"
 
 
-async def _fetch_tarball(ref: str, repo: str = SOURCE_REPO) -> bytes:
+async def _fetch_tarball(ref: str, repo: str = SOURCE_REPO, *, proxy_id: str = "") -> bytes:
     """整仓 tarball，经 proxy_manager（codeload 主路，api.github 备路；各重试 3 次）。
 
     ``repo`` 默认英文源；中文源传 ``jnMetaCode/agency-agents-zh``。
+    ``proxy_id``：本源专用代理（留空回落全局 ``proxy_id``）。
     """
     import asyncio
 
@@ -113,13 +116,14 @@ async def _fetch_tarball(ref: str, repo: str = SOURCE_REPO) -> bytes:
         f"https://api.github.com/repos/{SOURCE_OWNER}/{repo}/tar/{ref}",
     ]
     manager = get_proxy_manager()
+    pid = proxy_id or mp_config.settings.proxy_id or None
     last_err: Exception | None = None
     for url in urls:
         for attempt in range(3):
             try:
                 resp = await manager.request(
                     url=url, method="GET", headers={"User-Agent": UserAgent},
-                    timeout=_FETCH_TIMEOUT, proxy_config_id=mp_config.settings.proxy_id or None,
+                    timeout=_FETCH_TIMEOUT, proxy_config_id=pid,
                 )
                 if resp.status == 404:
                     # ref 不存在，重试没有意义，换下一条 URL。
@@ -167,10 +171,11 @@ def _cache_file(ref: str, repo: str = SOURCE_REPO) -> Path:
     return CACHE_DIR / f"{repo_slug}-{safe}.json"
 
 
-async def fetch_source(ref: str, flush: bool, *, repo: str = SOURCE_REPO) -> dict[str, str]:
+async def fetch_source(ref: str, flush: bool, *, repo: str = SOURCE_REPO, proxy_id: str = "") -> dict[str, str]:
     """带缓存的源读取（网络走 proxy_manager）。sha ref 永久复用；分支 ref 一小时内复用。
 
     ``repo`` 默认英文源；中文源传 ``jnMetaCode/agency-agents-zh``，缓存按 repo 分文件。
+    ``proxy_id``：本源专用代理（留空回落全局 ``proxy_id``）。
     """
     import asyncio
 
@@ -183,7 +188,7 @@ async def fetch_source(ref: str, flush: bool, *, repo: str = SOURCE_REPO) -> dic
                 return cached["files"]
         except (ValueError, KeyError, OSError):
             pass  # 缓存坏了就当没有，重新拉
-    data = await _fetch_tarball(ref, repo=repo)
+    data = await _fetch_tarball(ref, repo=repo, proxy_id=proxy_id)
     files = _extract_source(data)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     await asyncio.to_thread(
@@ -453,18 +458,25 @@ async def sync_agency_agents(
     """
     global _last_result, _last_result_zh, _progress
     started = datetime.now(timezone.utc).isoformat()
+    source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
     result_store = _last_result_zh if repo != SOURCE_REPO else _last_result
     logs: list[dict[str, str]] = []
 
     def _log(phase: str, detail: str) -> None:
         logs.append({"ts": datetime.now(timezone.utc).isoformat(), "phase": phase, "detail": detail})
 
+    # 本源专用代理（留空回落全局 proxy_id）。
+    from .source_config import get_source_config_async, effective_proxy_id, record_source_sync
+    source_cfg = await get_source_config_async()
+    own_proxy_key = "agency_agents_zh_proxy_id" if repo != SOURCE_REPO else "agency_agents_proxy_id"
+    proxy_id = effective_proxy_id(source_cfg, own_proxy_key)
+
     # 进入同步态：实时进度可见
     _progress.update({"running": True, "phase": "fetch", "current": 0, "total": 0, "current_item": ""})
 
     try:
         _log("fetch", f"拉取 tarball {SOURCE_OWNER}/{repo}@{ref}")
-        files = await fetch_source(ref, flush, repo=repo)
+        files = await fetch_source(ref, flush, repo=repo, proxy_id=proxy_id)
         _log("fetch_ok", f"拿到 {len(files)} 个文件（含 divisions.json + agent .md）")
         _log("convert", "开始转换 frontmatter → manifest")
         _progress.update({"phase": "convert"})
@@ -482,7 +494,6 @@ async def sync_agency_agents(
             return result
         import marketplace_leaderboard_store as lb_store
 
-        source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
         written = 0
         import_failed: list[dict] = []
         _log("upsert", f"逐条写入候选池（source={source_name}，board=prompts）")
@@ -500,6 +511,7 @@ async def sync_agency_agents(
             + (f"；{len(import_failed)} 条失败" if import_failed else "")
         )
         _log("done", detail)
+        ok = not report["failed"]
         result = {
             **report,
             "ref": ref,
@@ -510,11 +522,61 @@ async def sync_agency_agents(
             "detail": detail,
             "logs": logs,
         }
-        result_store.update({"ran_at": started, "ok": not report["failed"], "detail": detail, "logs": logs})
+        result_store.update({"ran_at": started, "ok": ok, "detail": detail, "logs": logs})
+        # 执行记录落 DB（重启后面板仍能看到最新一份日志）+ 上次同步时间随配置持久化。
+        try:
+            import marketplace_sync_run_store
+            await marketplace_sync_run_store.record_run(
+                source_name, ok=ok, detail=detail, logs=logs, run_by="manual",
+                counts={"converted": report["converted"], "written": written, "failed": len(import_failed)},
+            )
+            await record_source_sync(source_name, started)
+        except Exception:  # noqa: BLE001 — 记录失败不影响同步结果
+            pass
         return result
     except Exception as exc:  # noqa: BLE001 — 失败也留痕，供回显
         _log("error", str(exc)[:200])
         result_store.update({"ran_at": started, "ok": False, "detail": f"同步失败：{exc}"[:300], "logs": logs})
+        try:
+            import marketplace_sync_run_store
+            await marketplace_sync_run_store.record_run(
+                source_name, ok=False, detail=f"同步失败：{exc}"[:300], logs=logs, run_by="manual",
+            )
+            await record_source_sync(source_name, started)
+        except Exception:  # noqa: BLE001
+            pass
         raise
     finally:
         _progress.update({"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""})
+
+
+async def sync_loop(repo: str = SOURCE_REPO) -> None:
+    """后台定时同步。开关关闭时空转（每小时复查配置，便于热开启）。
+
+    与 leaderboard_sync.sync_loop 同款 asyncio 后台循环（不是进程/cron）：每
+    ``interval_hours`` 跑一次 ``sync_agency_agents(repo=...)``。同源已在跑时由
+    ``_progress.running`` 挡掉（sync_agency_agents 内部判重），不并发跑。
+    """
+    import asyncio
+    from .source_config import get_source_config_async
+    from .source_config import _SOURCE_KEYS  # noqa: F401 — 仅复用 source 名映射
+
+    source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
+    while True:
+        try:
+            cfg = await get_source_config_async()
+            enabled = bool(cfg.get("agency_agents_zh_enabled")) if repo != SOURCE_REPO \
+                else bool(cfg.get("agency_agents_enabled"))
+            if enabled:
+                hours = int(cfg.get("agency_agents_zh_interval_hours")
+                            if repo != SOURCE_REPO else cfg.get("agency_agents_interval_hours") or 24)
+                if not _progress.get("running"):
+                    await sync_agency_agents(repo=repo)
+                await asyncio.sleep(max(1, hours) * 3600)
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 循环不能因一次失败退出
+            logger.warning("[{}] sync_loop error: {}", source_name, exc)
+        # 未启用 / 出错：每小时复查一次配置（热开启），不空跑同步。
+        await asyncio.sleep(3600)

@@ -62,6 +62,23 @@ def _node_asset(filename="node-execution-linux-amd64", **over) -> dict:
     return base
 
 
+def _node_manifest(version, *, status="published", test=False, role="execution",
+                   filename=None, arch="amd64") -> dict:
+    fn = filename or f"node-execution-linux-{arch}"
+    return {
+        "schema": "ai-lubricant.node-version/v1", "id": f"node-suite-{version}",
+        "kind": "node_program_version", "name": "node-suite", "display_name": "n",
+        "version": version, "version_notes": "n", "status": status, "test_version": test,
+        "assets": [_node_asset(filename=fn, role=role, arch=arch)],
+        "release_tag": f"node-suite-{version}", "category": "node-suite", "tags": [],
+    }
+
+
+def _node_row(manifest: dict) -> dict:
+    return {"manifest": manifest, "summary": index_summary("node-versions", manifest),
+            "status": manifest["status"]}
+
+
 def test_render_node_release_excludes_draft_and_test():
     manifests = [
         {"status": "published", "test_version": False, "version": "1.0.0",
@@ -278,3 +295,89 @@ def test_publish_module_node_versions_renders_version_json(invalidate_spy, monke
     version_json = client.json_files["node-releases/version.json"]
     assert version_json["version"] == "1.0.0"
     assert all("repo_path" in a for a in version_json["assets"])
+
+
+def test_render_node_release_includes_test_only_when_include_test():
+    """仓库那份（include_test=False）排除测试版；writable 本地快照那份纳入。"""
+    manifests = [
+        {"status": "published", "test_version": False, "version": "1.0.0",
+         "version_notes": "n", "release_tag": "t",
+         "assets": [_node_asset()]},
+        {"status": "published", "test_version": True, "version": "3.0.0",
+         "version_notes": "t", "release_tag": "t3",
+         "assets": [_node_asset(filename="node-execution-linux-arm64", arch="arm64")]},
+    ]
+    payload, errors = render_node_release(manifests)
+    assert errors == []
+    assert payload["version"] == "1.0.0"
+    assert all(a["arch"] != "arm64" for a in payload["assets"])
+
+    payload_t, errors_t = render_node_release(manifests, include_test=True)
+    assert errors_t == []
+    assert payload_t["version"] == "3.0.0"
+    assert "arm64" in {a["arch"] for a in payload_t["assets"]}
+
+
+def test_publish_node_versions_skips_mirror_for_draft_and_test(invalidate_spy, monkeypatch):
+    """草稿/测试版不进公开仓库：item 文件、per-version manifest、索引都不含；
+    只有「已发布且非测试版」才镜像。只读部署读仓库 raw 因此感知不到测试版。"""
+    pub = _node_manifest("1.0.0")
+    draft = _node_manifest("2.0.0", status="draft")
+    test = _node_manifest("3.0.0", test=True, arch="arm64")
+    store = _FakeStore({
+        ("node-versions", "node-suite-1.0.0"): _node_row(pub),
+        ("node-versions", "node-suite-2.0.0"): _node_row(draft),
+        ("node-versions", "node-suite-3.0.0"): _node_row(test),
+    })
+    client = _FakeGitClient()
+    monkeypatch.setattr(publisher, "_client", lambda: client)
+    jobs = [
+        {"id": 1, "module": "node-versions", "item_id": "node-suite-1.0.0", "action": "upsert", "payload": {}},
+        {"id": 2, "module": "node-versions", "item_id": "node-suite-2.0.0", "action": "upsert", "payload": {}},
+        {"id": 3, "module": "node-versions", "item_id": "node-suite-3.0.0", "action": "upsert", "payload": {}},
+    ]
+    asyncio.run(publisher._publish_module_locked(store, client, "node-versions", jobs))
+
+    # 已发布：item 文件 + per-version manifest 都写。
+    assert "modules/node-versions/items/node-suite-1.0.0.json" in client.json_files
+    assert "node-releases/1.0.0/manifest.json" in client.json_files
+    # 草稿/测试：不镜像 item 文件，不写 per-version manifest。
+    assert "modules/node-versions/items/node-suite-2.0.0.json" not in client.json_files
+    assert "modules/node-versions/items/node-suite-3.0.0.json" not in client.json_files
+    assert "node-releases/2.0.0/manifest.json" not in client.json_files
+    assert "node-releases/3.0.0/manifest.json" not in client.json_files
+    # 仓库索引只含已发布（草稿/测试被过滤）。
+    index = client.json_files["modules/node-versions/index.json"]
+    assert [it["id"] for it in index["items"]] == ["node-suite-1.0.0"]
+    # 仓库 version.json 只含已发布版本。
+    assert client.json_files["node-releases/version.json"]["version"] == "1.0.0"
+
+
+def test_publish_node_versions_local_apply_includes_test_when_writable(invalidate_spy, monkeypatch):
+    """writable 部署：publisher 给本进程快照 apply 的那份把测试版当正常版纳入
+    （include_test=True），而写仓库的那份仍 exclude test。"""
+    import user_platform.marketplace.config as config
+    import node_release_catalog as nrc
+
+    monkeypatch.setattr(config.MarketplaceSettings, "writable", property(lambda self: True))
+    pub = _node_manifest("1.0.0")
+    test = _node_manifest("3.0.0", test=True, arch="arm64")
+    store = _FakeStore({
+        ("node-versions", "node-suite-1.0.0"): _node_row(pub),
+        ("node-versions", "node-suite-3.0.0"): _node_row(test),
+    })
+    client = _FakeGitClient()
+    monkeypatch.setattr(publisher, "_client", lambda: client)
+    applied: list[dict] = []
+
+    async def _capture(release, **kwargs):
+        applied.append(release)
+
+    monkeypatch.setattr(nrc, "apply_release", _capture)
+    job = {"id": 1, "module": "node-versions", "item_id": "node-suite-3.0.0", "action": "upsert", "payload": {}}
+    asyncio.run(publisher._publish_module_locked(store, client, "node-versions", [job]))
+
+    # 仓库那份 exclude test：version=1.0.0。
+    assert client.json_files["node-releases/version.json"]["version"] == "1.0.0"
+    # 本地 apply 那份 include test：3.0.0（测试版）当正常版纳入，version=3.0.0。
+    assert applied and applied[0]["version"] == "3.0.0"

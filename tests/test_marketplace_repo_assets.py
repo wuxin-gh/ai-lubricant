@@ -879,7 +879,10 @@ def test_consumer_version_includes_proxy_download_url(monkeypatch):
     monkeypatch.setattr(mrc, "get_latest_release", fake_latest)
     monkeypatch.setattr(mrc, "refresh", fake_refresh)
     payload = asyncio.run(mp_routes.consumer_mobile_version())
-    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/mobile-android"
+    # 尾段带真实 APK 文件名：忽略 Content-Disposition 的手机浏览器按 URL 尾段命名文件。
+    assert payload["android"]["proxy_download_url"] == (
+        "/api/v1/marketplace/consumer/download/mobile-android/ai-lubricant-260608-android.apk"
+    )
 
     monkeypatch.setattr(mrc, "get_latest_release", empty_latest)
     monkeypatch.setattr(mrc, "refresh", empty_refresh)
@@ -889,7 +892,9 @@ def test_consumer_version_includes_proxy_download_url(monkeypatch):
     monkeypatch.setattr(dcrc, "get_latest_release", fake_latest)
     monkeypatch.setattr(dcrc, "refresh", fake_refresh)
     payload = asyncio.run(mp_routes.consumer_device_control_version())
-    assert payload["android"]["proxy_download_url"] == "/api/v1/marketplace/consumer/download/device-control/android"
+    assert payload["android"]["proxy_download_url"] == (
+        "/api/v1/marketplace/consumer/download/device-control/android/ai-lubricant-260608-android.apk"
+    )
     # device-control 现在带 ios 块（侧载 IPA，与 android 同字段）；未发布 iOS 时 download_url 为空。
     assert "ios" in payload
     assert payload["ios"]["proxy_download_url"] == ""

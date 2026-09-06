@@ -41,7 +41,6 @@ beautifulsoup4>=4.14.3
 
 # Optional upstream compatibility layer (Tortoise ORM + ClickHouse payload).
 # Imported lazily and disabled by feature flags; absence does not affect the
-# main service when MONKEYCODE_COMPAT_ENABLED is unset.
 tortoise-orm[asyncpg]==1.1.7
 clickhouse-connect>=0.8
 # C-side user auth password hashing. Uses the bcrypt library directly (not

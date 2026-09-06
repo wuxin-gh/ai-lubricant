@@ -767,6 +767,25 @@ async def unpublish_items(item_ids: list[int]) -> list[int]:
     return [int(r["id"]) for r in rows]
 
 
+async def delete_items(item_ids: list[int]) -> list[int]:
+    """从候选池批量硬删除（管理端批量删除按钮）。发布过的行也一并删除——
+    已发布条目删除后用户侧市场立即不可见（消费视图只读本表）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool or not item_ids:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            DELETE FROM marketplace_leaderboard_items
+             WHERE id = ANY($1::bigint[])
+            RETURNING id
+            """,
+            item_ids,
+        )
+    return [int(r["id"]) for r in rows]
+
+
 async def purge_all() -> int:
     """清空整个候选池（DELETE 全表）。破坏性操作——旧模型（admin_overrides/rank）数据
     与新设计不匹配时用，清空后重新同步即按新模型 + 探针重新派生。调用方必须二次确认。

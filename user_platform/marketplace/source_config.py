@@ -57,6 +57,9 @@ _STRING_KEYS = (
     "consumer_repo_url", "consumer_branch", "consumer_platform",
     # 外部榜单同步：源仓库与要同步的 board 列表（留空回落内置默认）。
     "leaderboard_repo", "leaderboard_boards",
+    # 各内容源出网代理（留空回落上面的 proxy_id 全局代理）：
+    # agentscope 是公开国内 API，不单独配代理，恒走全局；其余三个源可各自指定。
+    "leaderboard_proxy_id", "agency_agents_proxy_id", "agency_agents_zh_proxy_id",
 )
 
 
@@ -102,7 +105,37 @@ def _normalize(data: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         as_hours = AGENTSCOPE_INTERVAL_HOURS
     merged["agentscope_interval_hours"] = max(1, min(720, as_hours))
+    # 最近一次同步时间（同步收尾时由 record_source_sync 写入，跟配置同一 blob）。
+    # 内存 _last_result 重启即失，这里持久化让面板重启后仍能显示「上次 X 时间同步过」。
+    for _k in (
+        "leaderboard_last_sync_at", "agency_agents_last_sync_at",
+        "agency_agents_zh_last_sync_at", "agentscope_last_sync_at",
+    ):
+        merged[_k] = str(raw.get(_k) or "").strip()
     return merged
+
+
+# source → 本源专用 proxy_id 字段名 / last_sync_at 字段名 / 同步记录名（与 sync_run_store 对齐）。
+_SOURCE_KEYS: dict[str, tuple[str, str]] = {
+    "agent-leaderboard": ("leaderboard_proxy_id", "leaderboard_last_sync_at"),
+    "agency-agents": ("agency_agents_proxy_id", "agency_agents_last_sync_at"),
+    "agency-agents-zh": ("agency_agents_zh_proxy_id", "agency_agents_zh_last_sync_at"),
+    "agentscope": ("", "agentscope_last_sync_at"),  # agentscope 不单独配代理，恒走全局
+}
+
+
+def effective_proxy_id(source: dict[str, Any], source_key: str) -> str:
+    """源专用代理（留空）→ 回落全局 ``proxy_id``。返回 ""=直连。"""
+    own = str(source.get(source_key) or "").strip() if source_key else ""
+    return own or str(source.get("proxy_id") or "").strip()
+
+
+async def record_source_sync(source: str, ran_at_iso: str) -> None:
+    """同步收尾时把「上次同步时间」写进配置 blob（跟其余配置字段同表）。"""
+    if source not in _SOURCE_KEYS:
+        return
+    last_key = _SOURCE_KEYS[source][1]
+    await update_source_config({last_key: ran_at_iso})
 
 
 def _read_config_blob() -> dict[str, Any]:
@@ -240,6 +273,15 @@ def public_view(source: dict[str, Any], resolved: dict[str, Any]) -> dict[str, A
         "agency_agents_zh_ref": source.get("agency_agents_zh_ref") or "",
         "agentscope_enabled": bool(source.get("agentscope_enabled")),
         "agentscope_interval_hours": int(source.get("agentscope_interval_hours") or AGENTSCOPE_INTERVAL_HOURS),
+        # 各源出网代理：留空回落 proxy_id 全局（effective_proxy_id 计算；agentscope 无此字段恒走全局）
+        "leaderboard_proxy_id": source.get("leaderboard_proxy_id") or "",
+        "agency_agents_proxy_id": source.get("agency_agents_proxy_id") or "",
+        "agency_agents_zh_proxy_id": source.get("agency_agents_zh_proxy_id") or "",
+        # 各源最近一次同步时间（同步收尾由 record_source_sync 写入，与配置同 blob 持久化）
+        "leaderboard_last_sync_at": source.get("leaderboard_last_sync_at") or "",
+        "agency_agents_last_sync_at": source.get("agency_agents_last_sync_at") or "",
+        "agency_agents_zh_last_sync_at": source.get("agency_agents_zh_last_sync_at") or "",
+        "agentscope_last_sync_at": source.get("agentscope_last_sync_at") or "",
         "default_leaderboard_repo": DEFAULT_LEADERBOARD_REPO,
         "default_leaderboard_boards": DEFAULT_LEADERBOARD_BOARDS,
         "effective": resolved,

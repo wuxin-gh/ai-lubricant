@@ -90,6 +90,7 @@ def _maybe_sweep() -> None:
         return
     _last_sweep_at = now
     sweep_expired()
+    sweep_orphan_dirs()
 
 
 def set_files(job_id: str, files_meta: list[dict]) -> None:
@@ -212,9 +213,22 @@ def set_task(job_id: str, task: asyncio.Task) -> None:
     _tasks[job_id] = task
 
 
+_UPLOAD_TMP_BASE: str | None = None
+
+
+def _tmp_base() -> str:
+    """上传暂存根目录：默认系统 temp（Windows 即 C:\\Users\\<u>\\AppData\\Local\\Temp），
+    可用 ``AI_LUBRICANT_UPLOAD_TMPDIR`` 指向空间更足的盘——节点发行文件单文件上限 2GB，
+    C 盘 temp 常装不下。首次调用后缓存，进程内不再变。"""
+    global _UPLOAD_TMP_BASE
+    if _UPLOAD_TMP_BASE is None:
+        _UPLOAD_TMP_BASE = (os.environ.get("AI_LUBRICANT_UPLOAD_TMPDIR") or "").strip() or tempfile.gettempdir()
+    return _UPLOAD_TMP_BASE
+
+
 def tmp_dir(job_id: str) -> str:
     """每个 job 一个临时目录，存放第①阶段收到的文件。"""
-    return os.path.join(tempfile.gettempdir(), f"ai-lubricant-upload-{job_id}")
+    return os.path.join(_tmp_base(), f"ai-lubricant-upload-{job_id}")
 
 
 def tmp_path_for(job_id: str, filename: str) -> str:
@@ -234,6 +248,31 @@ def cleanup_job(job_id: str) -> None:
                     break
     except Exception:
         pass
+
+
+def sweep_orphan_dirs() -> None:
+    """回收暂存根目录里残留的 ``ai-lubricant-upload-*`` 孤儿目录。
+
+    内存态 ``_jobs`` 进程重启即空：写盘半截崩溃 / kill / 断流未清的暂存目录，在
+    ``_jobs`` 里查不到对应 job_id 就是孤儿。_maybe_sweep（每 60s）+ lifespan 启动
+    各调一次，避免半截文件把磁盘慢慢吃满。活着的 job（仍在 _jobs 里）跳过。
+    """
+    base = _tmp_base()
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return
+    import shutil
+    for name in entries:
+        if not name.startswith("ai-lubricant-upload-"):
+            continue
+        jid = name[len("ai-lubricant-upload-"):]
+        if jid in _jobs:
+            continue
+        try:
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+        except OSError:
+            pass
 
 
 def sweep_expired() -> None:

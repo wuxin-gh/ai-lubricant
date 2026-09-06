@@ -1395,6 +1395,23 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_rank ON marketplace_leaderboard_items(display_rank)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_repo ON marketplace_leaderboard_items(repo_full_name)")
 
+            # ── marketplace_sync_runs：各内容源同步任务的执行记录（每次运行一行）──
+            # 解决三件事：重启后 last-sync 回显有据可查（不再只有内存）、最新同步时间
+            # 随配置一起展示、执行日志跨重启保留最近一份。source 一源一行Upsert（
+            # ON CONFLICT (source) DO UPDATE），只留最新一次，不无限增长。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS marketplace_sync_runs (
+                    source VARCHAR(40) PRIMARY KEY,  -- agent-leaderboard|agency-agents|agency-agents-zh|agentscope
+                    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    finished_at TIMESTAMPTZ,
+                    ok BOOLEAN,                     -- NULL=进行中
+                    detail TEXT NOT NULL DEFAULT '',
+                    logs JSONB NOT NULL DEFAULT '[]'::jsonb,  -- [{ts,phase,detail}] 最近一次执行日志
+                    run_by VARCHAR(20) NOT NULL DEFAULT 'schedule',  -- schedule|manual
+                    counts JSONB NOT NULL DEFAULT '{}'::jsonb      -- converted/written/failed 等摘要
+                )
+            """)
+
             # ── marketplace_items / marketplace_publish_jobs：市场条目编辑真相源 + 发布 outbox ──
             # 市场管理页的 CRUD 不再同步写 GitHub（每次 write = GET sha + PUT，经代理
             # 单次 RTT 1-3s，保存一条模板要 7-9 次串行 RTT），改为事务写 PG 立即返回，

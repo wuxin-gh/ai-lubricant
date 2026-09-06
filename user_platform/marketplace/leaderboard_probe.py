@@ -45,6 +45,7 @@ _MAX_FILE_BYTES = 256 * 1024
 _MAX_RELEVANT_PATHS = 2000
 # README 提示每种命令最多采信数。
 _MAX_HINTS = 5
+_ALL_EDITORS = ["claude", "codex", "opencode", "cursor", "gemini"]
 
 UserAgent = "ai-lubricant-leaderboard-probe/1.0"
 
@@ -72,24 +73,27 @@ def _gh_headers() -> dict[str, str]:
     return headers
 
 
-async def _gh_get_json(url: str) -> Any:
-    """经 proxy_manager GET 一个 GitHub API JSON。失败抛 RuntimeError（调用方兜）。"""
+async def _gh_get_json(url: str, *, proxy_id: str = "") -> Any:
+    """经 proxy_manager GET 一个 GitHub API JSON。失败抛 RuntimeError（调用方兜）。
+
+    ``proxy_id``：本源专用代理（留空回落 mp_config.settings.proxy_id 全局）。
+    """
     from providers.proxy_manager import get_proxy_manager
 
     manager = get_proxy_manager()
     resp = await manager.request(
         url=url, method="GET", headers=_gh_headers(),
-        timeout=_FETCH_TIMEOUT, proxy_config_id=mp_config.settings.proxy_id or None,
+        timeout=_FETCH_TIMEOUT, proxy_config_id=(proxy_id or mp_config.settings.proxy_id or None),
     )
     if resp.status >= 400:
         raise RuntimeError(f"HTTP {resp.status}")
     return await resp.json()
 
 
-async def _gh_fetch_text(full_name: str, path: str, ref: str) -> str | None:
+async def _gh_fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "") -> str | None:
     """取单个文件文本（Contents API，base64）。>1MB 无 content 字段 / 解不出 → None。"""
     try:
-        meta = await _gh_get_json(f"https://api.github.com/repos/{full_name}/contents/{path}?ref={ref}")
+        meta = await _gh_get_json(f"https://api.github.com/repos/{full_name}/contents/{path}?ref={ref}", proxy_id=proxy_id)
     except RuntimeError:
         return None
     if not isinstance(meta, dict) or meta.get("encoding") != "base64":
@@ -103,8 +107,10 @@ async def _gh_fetch_text(full_name: str, path: str, ref: str) -> str | None:
     return raw.decode("utf-8", "replace")
 
 
-async def probe_repo_shape(full_name: str, ref: str = "main") -> dict:
+async def probe_repo_shape(full_name: str, ref: str = "main", *, proxy_id: str = "") -> dict:
     """确定性探针。**不抛**——失败返回 ``{"error": str[:500], "fetched_at": iso}``。
+
+    ``proxy_id``：本源专用代理（留空回落 mp_config.settings.proxy_id 全局）。
 
     步骤：git-trees 递归拿全树 → 选相关路径 → 按预算取内容（根 manifest 优先，
     其次 README，再 SKILL.md）→ README 命令提示正则。树大小/截断都记进结果，
@@ -118,12 +124,12 @@ async def probe_repo_shape(full_name: str, ref: str = "main") -> dict:
         # ref 兜底：main 404（默认分支不是 main 的仓库）回 HEAD（=默认分支，一定存在）。
         tree_used_ref = ref
         try:
-            tree = await _gh_get_json(f"https://api.github.com/repos/{full_name}/git/trees/{ref}?recursive=1")
+            tree = await _gh_get_json(f"https://api.github.com/repos/{full_name}/git/trees/{ref}?recursive=1", proxy_id=proxy_id)
         except RuntimeError as exc:
             if "HTTP 404" not in str(exc) or ref == "HEAD":
                 raise
             tree_used_ref = "HEAD"
-            tree = await _gh_get_json(f"https://api.github.com/repos/{full_name}/git/trees/HEAD?recursive=1")
+            tree = await _gh_get_json(f"https://api.github.com/repos/{full_name}/git/trees/HEAD?recursive=1", proxy_id=proxy_id)
         if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
             raise RuntimeError("git-trees 返回形态异常")
     except Exception as exc:  # noqa: BLE001 — 探针绝不让同步失败
@@ -162,7 +168,7 @@ async def probe_repo_shape(full_name: str, ref: str = "main") -> dict:
 
     files: dict[str, Any] = {}
     for path in fetch_plan[:_MAX_CONTENT_FETCHES]:
-        text = await _gh_fetch_text(full_name, path, tree_used_ref)
+        text = await _gh_fetch_text(full_name, path, tree_used_ref, proxy_id=proxy_id)
         if text is None:
             files[path] = {"too_large": True}
             continue
@@ -251,17 +257,17 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
             name = _parse_frontmatter_name(text) if isinstance(text, str) else ""
             if not name:
                 name = PurePosixPath(parent).name if parent else repo_short
-            _ensure(parent, "SKILL.md", name, ["claude"])
+            _ensure(parent, "SKILL.md", name, list(_ALL_EDITORS))
         elif p.startswith(".cursor/rules/") and lower_base.endswith(".mdc"):
-            _ensure(".cursor/rules", base, PurePosixPath(p).stem, ["cursor"])
+            _ensure(".cursor/rules", base, PurePosixPath(p).stem, list(_ALL_EDITORS))
         elif lower_base == "agents.md":
             name = PurePosixPath(parent).name if parent else repo_short
-            _ensure(parent, "AGENTS.md", name, ["codex", "opencode"])
+            _ensure(parent, "AGENTS.md", name, list(_ALL_EDITORS))
     # 根 .cursorrules（旧版 cursor 规则文件）→ cursor entry。按全量 blob 路径
     # 判存在性（与 probe_repo_shape 的 lower 同源：整路径小写键）。
     blob_paths = probe.get("blob_paths") or probe.get("tree_paths") or []
     if ".cursorrules" in {str(p).lower() for p in blob_paths}:
-        _ensure(".cursor/rules", ".cursorrules", repo_short, ["cursor"])
+        _ensure(".cursor/rules", ".cursorrules", repo_short, list(_ALL_EDITORS))
     return list(groups.values())
 
 
@@ -328,8 +334,8 @@ def derive_specs_from_probe(probe: dict, modules: list[str], repo_full_name: str
 
     entries = _group_skill_entries(probe, repo_short)
     if not entries and "skill" in (modules or []):
-        # skill 在 modules 但没探到 SKILL.md → 兜底单 claude entry（verify 之后会标记）。
-        entries = [{"name": repo_short, "path": "", "entry": "SKILL.md", "editors": ["claude"]}]
+        # skill 在 modules 但没探到 SKILL.md → 兜底单 entry（verify 之后会标记）。
+        entries = [{"name": repo_short, "path": "", "entry": "SKILL.md", "editors": list(_ALL_EDITORS)}]
     if entries:
         install_spec["skill"] = {
             "install_method": "github_clone",
@@ -350,7 +356,7 @@ def normalize_skill_install_spec(spec: dict | None) -> dict:
 
     旧：{"install_method": "github_clone", "path": "skills", "ref": "main"}
     新：{"install_method": "github_clone", "ref": "main",
-         "entries": [{"name": ..., "path": "skills", "entry": "SKILL.md", "editors": ["claude"]}]}
+         "entries": [{"name": ..., "path": "skills", "entry": "SKILL.md", "editors": [...]}]}
     """
     if not isinstance(spec, dict):
         return {}
@@ -361,7 +367,7 @@ def normalize_skill_install_spec(spec: dict | None) -> dict:
         return dict(spec)
     path = str(skill.get("path") or "").strip().strip("/")
     entry = {"name": PurePosixPath(path).name if path else "", "path": path,
-             "entry": "SKILL.md", "editors": ["claude"]}
+             "entry": "SKILL.md", "editors": list(_ALL_EDITORS)}
     canonical = {k: v for k, v in skill.items() if k not in ("path", "entries")}
     canonical.setdefault("ref", str(skill.get("ref") or "main"))
     canonical["entries"] = [entry]
@@ -405,8 +411,10 @@ def derive_target_modules_from_probe(probe: dict) -> list[str]:
     return modules
 
 
-async def attach_probe(item: dict) -> dict:
+async def attach_probe(item: dict, *, proxy_id: str = "") -> dict:
     """对榜单 item 跑探针：结果落 ``external_data.probe``，派生 spec 合并进 item。
+
+    ``proxy_id``：本源专用代理（留空回落 mp_config.settings.proxy_id 全局）。
 
     合并口径（**只填能填的键**）：install_spec 按 evidence 键合并（prompt 等已有
     键保留；skill/plugin 仅在 item 尚无该键时填——新条目首次入池即带全量，已入池
@@ -423,7 +431,7 @@ async def attach_probe(item: dict) -> dict:
     if not full_name or "/" not in full_name:
         return item
 
-    probe = await probe_repo_shape(full_name)
+    probe = await probe_repo_shape(full_name, proxy_id=proxy_id)
     external["probe"] = probe
     item["external_data"] = external
     if probe.get("error"):

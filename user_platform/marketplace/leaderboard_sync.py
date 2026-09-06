@@ -55,10 +55,15 @@ _MAX_BYTES = 32 * 1024 * 1024  # 上游单个 board 文件最大 ~16MB
 
 _lock = asyncio.Lock()
 _last_result: dict[str, Any] = {"ran_at": "", "ok": None, "detail": "从未同步"}
+# 执行状态（内存即可，重启即失）：重复点击 / 定时循环重复触发时由路由据此返回 409。
+# 进度字段供前端 status 端点轮询；finished_at/ok/detailed logs 由 sync_run_store 落 DB。
+_progress: dict[str, Any] = {
+    "running": False, "phase": "", "current": 0, "total": 0, "current_item": "",
+}
 
 
 def last_result() -> dict[str, Any]:
-    return dict(_last_result)
+    return {**_last_result, "progress": dict(_progress)}
 
 
 async def _settings() -> dict[str, Any]:
@@ -84,26 +89,26 @@ def _repo(source: dict[str, Any]) -> str:
     return str(source.get("leaderboard_repo") or DEFAULT_LEADERBOARD_REPO).strip()
 
 
-async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str) -> Any:
+async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str, *, proxy_id: str = "") -> Any:
     """取一个 board 的 JSON。
 
     走 GitHub Contents/Blobs API 而不是 raw：raw 在部分网络下不可达，而 API 主机
     通常可达；Contents API 对超过 ~1MB 的文件只回 sha，需要再取 blob（board 文件
-    普遍 1–16MB，所以这条分支是常态而非兜底）。出站统一经 proxy_manager，
-    代理取资源中心配置的 ``proxy_id``（与市场读写同源）。
+    普遍 1–16MB，所以这条分支是常态而非兜底）。出站统一经 proxy_manager，代理取
+    本源专用 ``leaderboard_proxy_id``（留空回落全局 ``proxy_id``）。
     """
     from providers.proxy_manager import get_proxy_manager
 
-    proxy_id = mp_config.settings.proxy_id or None
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-lubricant-leaderboard-sync"}
     token = mp_config.settings.github_token
     if token:
         headers["Authorization"] = f"token {token}"
 
+    pid = proxy_id or None
     manager = get_proxy_manager()
     url = f"https://api.github.com/repos/{repo}/contents/{path}?ref=main"
     resp = await manager.request(
-        url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=proxy_id
+        url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=pid
     )
     if resp.status >= 400:
         raise RuntimeError(f"GET {path} HTTP {resp.status}")
@@ -117,7 +122,7 @@ async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str) -> 
         raise RuntimeError(f"{path}: no content and no sha")
     blob_url = f"https://api.github.com/repos/{repo}/git/blobs/{blob_sha}"
     resp = await manager.request(
-        url=blob_url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=proxy_id
+        url=blob_url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=pid
     )
     if resp.status >= 400:
         raise RuntimeError(f"GET blob {blob_sha[:8]} HTTP {resp.status}")
@@ -341,13 +346,21 @@ def manual_item(full_name: str, meta: dict) -> dict | None:
     return _assemble_item("manual", "manual", repo, None, classify("manual", repo))
 
 
-async def sync_once() -> dict[str, Any]:
-    """跑一次全量同步。关闭时直接返回，不建连接、不写库。"""
+async def sync_once(run_by: str = "schedule") -> dict[str, Any]:
+    """跑一次全量同步。关闭时直接返回，不建连接、不写库。
+
+    ``run_by``：schedule=定时循环触发；manual=管理端「立即同步」。只进执行记录，不影响行为。
+    """
     global _last_result
 
     if not await is_enabled():
         result = {"ok": False, "skipped": True, "detail": "外部榜单同步未启用"}
         return result
+
+    # 执行状态（内存）：已在跑直接返回，不排队不重复跑。路由层也拦一次，这里是
+    # 兜底（定时循环与手动点击共用本函数）。
+    if _progress.get("running"):
+        return {"ok": False, "skipped": True, "detail": "已有同步在运行中"}
 
     import marketplace_leaderboard_store as store
 
@@ -356,62 +369,97 @@ async def sync_once() -> dict[str, Any]:
     boards = resolve_boards(source)
     if not boards:
         return {"ok": False, "skipped": True, "detail": "未配置要同步的 board"}
+    # 本源专用代理（留空回落全局 proxy_id）；探针出网同源。
+    from .source_config import effective_proxy_id
+    proxy_id = effective_proxy_id(source, "leaderboard_proxy_id")
 
-    async with _lock:
-        total = 0
-        per_board: dict[str, int] = {}
-        errors: list[str] = []
-        async with aiohttp.ClientSession(timeout=_FETCH_TIMEOUT) as session:
-            for board in boards:
-                path = BOARD_FILES[board]
-                try:
-                    payload = await _fetch_board(session, repo, path)
-                except Exception as exc:  # noqa: BLE001 — 单 board 失败不拖垮其余
-                    errors.append(f"{board}: {exc}")
-                    logger.warning("[leaderboard] fetch {} failed: {}", board, exc)
-                    continue
-                repos = payload.get("repos") if isinstance(payload, dict) else None
-                if not isinstance(repos, list):
-                    errors.append(f"{board}: 上游没有 repos[]")
-                    continue
-                count = 0
-                # board 文件里 repos[] 的顺序就是上游名次（1=榜首）；跳过的坏条目照样
-                # 占位——名次反映文件里的真实位置，不因解析失败而前移。
-                for position, entry in enumerate(repos, start=1):
-                    if not isinstance(entry, dict):
-                        continue
-                    item = to_item(board, entry, position)
-                    if item is None:
-                        continue
+    _progress.update({"running": True, "phase": "fetch", "current": 0, "total": 0, "current_item": ""})
+    logs: list[dict[str, str]] = []
+
+    def _log(phase: str, text: str) -> None:
+        logs.append({"ts": datetime.now(timezone.utc).isoformat(), "phase": phase, "detail": text})
+
+    try:
+        async with _lock:
+            total = 0
+            per_board: dict[str, int] = {}
+            errors: list[str] = []
+            async with aiohttp.ClientSession(timeout=_FETCH_TIMEOUT) as session:
+                for board in boards:
+                    path = BOARD_FILES[board]
+                    _log("fetch", f"拉取 board {board}（{path}）")
+                    _progress.update({"phase": "fetch", "current_item": board})
                     try:
-                        # 确定性 repo-shape 探针（.mcp.json/SKILL.md/插件 manifest/README 提示）：
-                        # 结果落 external_data.probe（ON CONFLICT 随重同步保鲜），派生 spec 只填
-                        # 新条目尚无的键——已有行资源字段仍冻结，重派生走「同步」按钮。探针失败
-                        # 不挡同步（attach_probe 内部兜错）。
-                        from . import leaderboard_probe
-                        item = await leaderboard_probe.attach_probe(item)
-                        await store.upsert_item(item)
-                        count += 1
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"{board}/{item['repo_full_name']}: {exc}")
-                per_board[board] = count
-                total += count
-                logger.info("[leaderboard] {} synced {} repos", board, count)
+                        payload = await _fetch_board(session, repo, path, proxy_id=proxy_id)
+                    except Exception as exc:  # noqa: BLE001 — 单 board 失败不拖垮其余
+                        errors.append(f"{board}: {exc}")
+                        _log("fail", f"{board}: {exc}")
+                        logger.warning("[leaderboard] fetch {} failed: {}", board, exc)
+                        continue
+                    repos = payload.get("repos") if isinstance(payload, dict) else None
+                    if not isinstance(repos, list):
+                        errors.append(f"{board}: 上游没有 repos[]")
+                        _log("fail", f"{board}: 上游没有 repos[]")
+                        continue
+                    count = 0
+                    _progress.update({"phase": "upsert", "total": len(repos), "current": 0})
+                    # board 文件里 repos[] 的顺序就是上游名次（1=榜首）；跳过的坏条目照样
+                    # 占位——名次反映文件里的真实位置，不因解析失败而前移。
+                    for position, entry in enumerate(repos, start=1):
+                        if not isinstance(entry, dict):
+                            continue
+                        item = to_item(board, entry, position)
+                        if item is None:
+                            continue
+                        _progress.update({
+                            "current": position, "current_item": f"{board}/{item['repo_full_name']}",
+                        })
+                        try:
+                            # 确定性 repo-shape 探针（.mcp.json/SKILL.md/插件 manifest/README 提示）：
+                            # 结果落 external_data.probe（ON CONFLICT 随重同步保鲜），派生 spec 只填
+                            # 新条目尚无的键——已有行资源字段仍冻结，重派生走「同步」按钮。探针失败
+                            # 不挡同步（attach_probe 内部兜错）。
+                            from . import leaderboard_probe
+                            item = await leaderboard_probe.attach_probe(item, proxy_id=proxy_id)
+                            await store.upsert_item(item)
+                            count += 1
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(f"{board}/{item['repo_full_name']}: {exc}")
+                            _log("fail", f"{board}/{item['repo_full_name']}: {str(exc)[:150]}")
+                    per_board[board] = count
+                    total += count
+                    _log("board_done", f"{board}：同步 {count} 条")
+                    logger.info("[leaderboard] {} synced {} repos", board, count)
 
-        ran_at = datetime.now(timezone.utc).isoformat()
-        ok = total > 0 and not errors
-        detail = f"同步 {total} 条（{', '.join(f'{k}:{v}' for k, v in per_board.items()) or '无'}）"
-        if errors:
-            detail += f"；{len(errors)} 项失败"
-        _last_result = {"ran_at": ran_at, "ok": ok, "detail": detail}
-        return {
-            "ok": ok,
-            "total": total,
-            "per_board": per_board,
-            "errors": errors[:20],
-            "ran_at": ran_at,
-            "detail": detail,
-        }
+            ran_at = datetime.now(timezone.utc).isoformat()
+            ok = total > 0 and not errors
+            detail = f"同步 {total} 条（{', '.join(f'{k}:{v}' for k, v in per_board.items()) or '无'}）"
+            if errors:
+                detail += f"；{len(errors)} 项失败"
+            _log("done", detail)
+            _last_result = {"ran_at": ran_at, "ok": ok, "detail": detail}
+            # 执行记录落 DB（重启后面板仍能看到最新一份日志）+ 上次同步时间随配置持久化。
+            try:
+                import marketplace_sync_run_store
+                await marketplace_sync_run_store.record_run(
+                    "agent-leaderboard", ok=ok, detail=detail, logs=logs,
+                    run_by=run_by,
+                    counts={"total": total, "per_board": per_board, "errors": len(errors)},
+                )
+                from .source_config import record_source_sync
+                await record_source_sync("agent-leaderboard", ran_at)
+            except Exception as exc:  # noqa: BLE001 — 记录失败不影响同步结果
+                logger.warning("[leaderboard] record run failed: {}", exc)
+            return {
+                "ok": ok,
+                "total": total,
+                "per_board": per_board,
+                "errors": errors[:20],
+                "ran_at": ran_at,
+                "detail": detail,
+            }
+    finally:
+        _progress.update({"running": False, "phase": "", "current": 0, "total": 0, "current_item": ""})
 
 
 async def sync_loop() -> None:

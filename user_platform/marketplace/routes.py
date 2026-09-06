@@ -41,6 +41,11 @@ from .source_config import (
     public_view,
     update_source_config,
 )
+from .community_config import (
+    get_community_config_async,
+    public_view as community_public_view,
+    update_community_config,
+)
 from .validator import (
     MARKET_EXPORT_SCHEMA,
     MARKET_INDEX_SCHEMA,
@@ -282,6 +287,11 @@ async def consumer_item(module: str, item: str) -> dict:
         alt = item.replace(".", "/")
         row = await store.get_item(module, item) or await store.get_item(module, alt)
         if row is None or not isinstance(row.get("manifest"), dict):
+            raise HTTPException(status_code=404, detail="item not found")
+        # 与消费侧索引同口径：只放行 published。草稿/hidden 单条也不能漏给用户
+        # （否则知道 item_id 就能直取未发布的 manifest，包括 agency-agents 这类
+        # 同步落库即 draft 的源）。
+        if str(row.get("status") or "") != "published":
             raise HTTPException(status_code=404, detail="item not found")
         return row["manifest"]
     from . import consumer_cache
@@ -632,6 +642,34 @@ async def update_source_config_route(
     except Exception:
         pass
     return {"ok": True, **public_view(source, _effective_view())}
+
+
+# ── 社区运营配置（技术交流群 + 社区通知）────────────────────────────────────
+# 与市场仓库无关：公开读挂 router 常驻可用（admin_router 会被 _require_market_writable
+# 在未配 token 时 404，社区配置不该吃这个门禁）；写路径复用平台管理员登录。
+
+
+@router.get("/community-config")
+async def get_community_config_public() -> dict:
+    """用户控制台「技术交流群 / 社区信息」弹窗的数据源，无鉴权（对齐 /status）。"""
+    return community_public_view(await get_community_config_async())
+
+
+@router.get("/admin/community-config")
+async def get_community_config_route(_: User = Depends(_require_admin)) -> dict:
+    """管理端读取社区运营配置（与公开视图同形）。"""
+    return community_public_view(await get_community_config_async())
+
+
+@router.put("/admin/community-config")
+async def update_community_config_route(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """保存社区运营配置：``groups`` / ``notice`` 整段替换，未传的不动。"""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="配置必须是对象")
+    config = await update_community_config(body)
+    return {"ok": True, **community_public_view(config)}
 
 
 # ── admin: read ───────────────────────────────────────────────────────────────
@@ -1110,15 +1148,24 @@ async def upload_node_version(
         seen.add(key)
         out_path = upload_jobs.tmp_path_for(job_id, filename)
         size = 0
-        with open(out_path, "wb") as fh:
-            while chunk := await upload.read(1024 * 1024):
-                size += len(chunk)
-                if size > max_bytes:
-                    upload_jobs.cleanup_job(job_id)
-                    raise HTTPException(status_code=413, detail=f"单文件不能超过 2GB（GitHub Release 资产上限）：{filename}")
-                fh.write(chunk)
-                received += len(chunk)
-                upload_jobs.set_received(job_id, received)
+        try:
+            with open(out_path, "wb") as fh:
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        upload_jobs.cleanup_job(job_id)
+                        raise HTTPException(status_code=413, detail=f"单文件不能超过 2GB（GitHub Release 资产上限）：{filename}")
+                    fh.write(chunk)
+                    received += len(chunk)
+                    upload_jobs.set_received(job_id, received)
+        except HTTPException:
+            raise
+        except OSError as exc:
+            # 写盘失败（含 errno 28 磁盘满）必须清掉半截文件，否则留在 temp 里把盘吃满。
+            upload_jobs.cleanup_job(job_id)
+            if exc.errno == 28:
+                raise HTTPException(status_code=507, detail=f"磁盘空间不足，无法暂存上传文件：{filename}") from exc
+            raise HTTPException(status_code=500, detail=f"写入上传文件失败：{exc}") from exc
         if size == 0:
             upload_jobs.cleanup_job(job_id)
             raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
@@ -1429,16 +1476,25 @@ async def upload_mobile_version(
             seen.add(ident["platform"])
             out_path = upload_jobs.tmp_path_for(job_id, filename)
             size = 0
-            with open(out_path, "wb") as fh:
-                while True:
-                    chunk = await upload.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > max_bytes:
-                        upload_jobs.cleanup_job(job_id)
-                        raise HTTPException(status_code=413, detail=f"文件过大（>2GB，GitHub Release 资产上限）：{filename}")
-                    fh.write(chunk)
+            try:
+                with open(out_path, "wb") as fh:
+                    while True:
+                        chunk = await upload.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            upload_jobs.cleanup_job(job_id)
+                            raise HTTPException(status_code=413, detail=f"文件过大（>2GB，GitHub Release 资产上限）：{filename}")
+                        fh.write(chunk)
+            except HTTPException:
+                raise
+            except OSError as exc:
+                # 写盘失败（含 errno 28 磁盘满）必须清掉半截文件，否则留在 temp 里把盘吃满。
+                upload_jobs.cleanup_job(job_id)
+                if exc.errno == 28:
+                    raise HTTPException(status_code=507, detail=f"磁盘空间不足，无法暂存上传文件：{filename}") from exc
+                raise HTTPException(status_code=500, detail=f"写入上传文件失败：{exc}") from exc
             if size == 0:
                 upload_jobs.cleanup_job(job_id)
                 raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
@@ -1839,16 +1895,25 @@ async def upload_device_control_version(
             seen.add(ident["platform"])
             out_path = upload_jobs.tmp_path_for(job_id, filename)
             size = 0
-            with open(out_path, "wb") as fh:
-                while True:
-                    chunk = await upload.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > max_bytes:
-                        upload_jobs.cleanup_job(job_id)
-                        raise HTTPException(status_code=413, detail=f"文件过大（>2GB）：{filename}")
-                    fh.write(chunk)
+            try:
+                with open(out_path, "wb") as fh:
+                    while True:
+                        chunk = await upload.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            upload_jobs.cleanup_job(job_id)
+                            raise HTTPException(status_code=413, detail=f"文件过大（>2GB）：{filename}")
+                        fh.write(chunk)
+            except HTTPException:
+                raise
+            except OSError as exc:
+                # 写盘失败（含 errno 28 磁盘满）必须清掉半截文件，否则留在 temp 里把盘吃满。
+                upload_jobs.cleanup_job(job_id)
+                if exc.errno == 28:
+                    raise HTTPException(status_code=507, detail=f"磁盘空间不足，无法暂存上传文件：{filename}") from exc
+                raise HTTPException(status_code=500, detail=f"写入上传文件失败：{exc}") from exc
             if size == 0:
                 upload_jobs.cleanup_job(job_id)
                 raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
@@ -2251,29 +2316,50 @@ async def resync_from_repo(_: User = Depends(_require_admin)) -> dict:
 async def sync_agency_agents_route(
     body: dict = Body(default={}), _: User = Depends(_require_admin)
 ) -> dict:
-    """手动同步 agency-agents 提示词源到市场 prompts 模块（merge）。
+    """手动同步 agency-agents（后台异步执行，立即返回）。
 
-    body: ``{"ref": "<commit-sha 或 branch>", "flush": true, "dry_run": false}``。
-    默认 pinned commit；``flush`` 忽略缓存重拉 tarball；``dry_run`` 只转换+校验不落库。
-    出网经 proxy_manager（与榜单同步同一链路），出网失败返回 502。
+    前端轮询 ``GET /admin/marketplace/agency-agents/last-sync`` 看实时进度+日志。
     """
     from . import agency_agents_convert
 
+    if agency_agents_convert._progress.get("running"):
+        raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
     ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
     flush = bool(body.get("flush"))
     dry = bool(body.get("dry_run"))
-    try:
-        return await agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry)
-    except Exception as exc:  # noqa: BLE001 — 出网/解析失败要给人话
-        raise HTTPException(status_code=502, detail=f"agency-agents 同步失败：{exc}") from exc
+    asyncio.create_task(agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry))
+    return {"started": True, "detail": "同步已启动，轮询 last-sync 看进度"}
 
 
 @admin_router.get("/admin/marketplace/agency-agents/last-sync")
 async def agency_agents_last_sync_route(_: User = Depends(_require_admin)) -> dict:
-    """上次同步结果（ran_at / ok / detail），管理端回显用。"""
-    from . import agency_agents_convert
+    """上次同步结果 + 实时进度（同步进行中）。
 
-    return agency_agents_convert.last_result()
+    内存态优先（有实时进度）；进程刚重启内存为「从未同步」时回落 DB 执行记录
+    （marketplace_sync_runs 最新一行），保证面板重启后仍显示最近一次的日志。
+    """
+    from . import agency_agents_convert
+    memory = agency_agents_convert.last_result()
+    if memory.get("ran_at"):
+        return memory
+    return await _sync_run_fallback("agency-agents", memory)
+
+
+async def _sync_run_fallback(source: str, memory: dict) -> dict:
+    """DB 执行记录 → last-sync 端点形态。进程刚重启、内存为「从未同步」时用它。"""
+    import marketplace_sync_run_store
+
+    row = await marketplace_sync_run_store.latest_run(source)
+    if not row:
+        return memory
+    return {
+        "ran_at": row.get("finished_at") or row.get("started_at") or "",
+        "ok": row.get("ok"),
+        "detail": row.get("detail") or "",
+        "logs": row.get("logs") or [],
+        "run_by": row.get("run_by") or "",
+        "progress": memory.get("progress") or {},
+    }
 
 
 # ── agency-agents-zh（中文社区版，同款换仓库）──
@@ -2282,41 +2368,52 @@ async def agency_agents_last_sync_route(_: User = Depends(_require_admin)) -> di
 async def sync_agency_agents_zh_route(
     body: dict = Body(default={}), _: User = Depends(_require_admin)
 ) -> dict:
-    """手动同步 agency-agents-zh 提示词源（中文社区版）。与 agency-agents 同构。"""
+    """手动同步 agency-agents-zh（后台异步执行，立即返回）。"""
     from . import agency_agents_convert
 
+    if agency_agents_convert._progress.get("running"):
+        raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
     ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
     flush = bool(body.get("flush"))
     dry = bool(body.get("dry_run"))
-    try:
-        return await agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry, repo="jnMetaCode/agency-agents-zh")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"agency-agents-zh 同步失败：{exc}") from exc
+    asyncio.create_task(agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry, repo="jnMetaCode/agency-agents-zh"))
+    return {"started": True, "detail": "同步已启动，轮询 last-sync 看进度"}
 
 
 @admin_router.get("/admin/marketplace/agency-agents-zh/last-sync")
 async def agency_agents_zh_last_sync_route(_: User = Depends(_require_admin)) -> dict:
+    """上次同步结果（中文源）+ 实时进度。内存为空回落 DB 执行记录（同英文源口径）。"""
     from . import agency_agents_convert
-    return agency_agents_convert.last_result_zh()
+    memory = agency_agents_convert.last_result_zh()
+    if memory.get("ran_at"):
+        return memory
+    return await _sync_run_fallback("agency-agents-zh", memory)
 
 
 # ── agentscope（公开 API 技能源）──
 
 @admin_router.post("/admin/marketplace/agentscope/sync")
 async def sync_agentscope_route(_: User = Depends(_require_admin)) -> dict:
-    """手动同步 agentscope 技能源（公开 API，无需鉴权）。"""
+    """手动同步 agentscope 技能源（后台异步执行，立即返回）。
+
+    前端轮询 ``GET /admin/marketplace/agentscope/last-sync`` 看实时进度+日志。
+    """
     from . import agentscope_convert
 
-    try:
-        return await agentscope_convert.sync_agentscope()
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"agentscope 同步失败：{exc}") from exc
+    if agentscope_convert._progress.get("running"):
+        raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
+    asyncio.create_task(agentscope_convert.sync_agentscope())
+    return {"started": True, "detail": "同步已启动，轮询 last-sync 看进度"}
 
 
 @admin_router.get("/admin/marketplace/agentscope/last-sync")
 async def agentscope_last_sync_route(_: User = Depends(_require_admin)) -> dict:
+    """上次同步结果 + 实时进度。内存为空回落 DB 执行记录。"""
     from . import agentscope_convert
-    return agentscope_convert.last_result()
+    memory = agentscope_convert.last_result()
+    if memory.get("ran_at"):
+        return memory
+    return await _sync_run_fallback("agentscope", memory)
 
 
 # ── consumer: 外部榜单发现视图 ──────────────────────────────────────────────
@@ -2390,11 +2487,18 @@ async def list_leaderboard_items(
 
 @admin_router.get("/admin/leaderboard/status")
 async def leaderboard_status(_: User = Depends(_require_admin)) -> dict:
-    """同步开关与上次结果。未启用时前端据此显示引导而不是空列表。"""
+    """同步开关与上次结果（含实时进度）。未启用时前端据此显示引导而不是空列表。
+
+    ``last_sync``：内存态（带 progress）；进程刚重启内存为空时回落 DB 执行记录，
+    保证面板重启后仍能看到最近一次的日志与时间。
+    """
     from . import leaderboard_sync
     import marketplace_leaderboard_store as store
 
     source = await get_source_config_async()
+    last_sync = leaderboard_sync.last_result()
+    if not last_sync.get("ran_at"):
+        last_sync = await _sync_run_fallback("agent-leaderboard", last_sync)
     return {
         "enabled": await leaderboard_sync.is_enabled(),
         "configured": bool(source.get("leaderboard_sync_enabled")),
@@ -2402,7 +2506,7 @@ async def leaderboard_status(_: User = Depends(_require_admin)) -> dict:
         "repo": source.get("leaderboard_repo") or leaderboard_sync.DEFAULT_LEADERBOARD_REPO,
         "boards": leaderboard_sync.resolve_boards(source),
         "launch_agent_id": int(source.get("leaderboard_launch_agent_id") or 0),
-        "last_sync": leaderboard_sync.last_result(),
+        "last_sync": last_sync,
         "draft_count": await store.count_items(status="draft"),
         "published_count": await store.count_items(status="published"),
     }
@@ -2456,13 +2560,19 @@ async def create_leaderboard_item(
 
 @admin_router.post("/admin/leaderboard/sync", status_code=202)
 async def trigger_leaderboard_sync(_: User = Depends(_require_admin)) -> dict:
-    """手动触发一次同步。仍然只写草稿，不发布任何条目。"""
+    """手动触发一次同步（后台异步执行，立即返回）。仍然只写草稿，不发布任何条目。
+
+    前端轮询 ``GET /admin/leaderboard/status`` 的 ``last_sync.progress`` 看实时进度；
+    执行中重复点击 → 409（执行状态在内存 `_progress.running`，重启即失）。
+    """
     from . import leaderboard_sync
 
     if not await leaderboard_sync.is_enabled():
         raise HTTPException(status_code=409, detail="外部榜单同步未启用，请先在市场管理的外部榜单配置里打开")
-    result = await leaderboard_sync.sync_once()
-    return result
+    if leaderboard_sync._progress.get("running"):
+        raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
+    asyncio.create_task(leaderboard_sync.sync_once(run_by="manual"))
+    return {"started": True, "detail": "同步已启动，轮询 status 端点看进度"}
 
 
 @admin_router.patch("/admin/leaderboard/items/{item_id}")
@@ -2536,6 +2646,24 @@ async def unpublish_leaderboard_items(
         raise HTTPException(status_code=400, detail="请至少选择一个条目")
     reverted = await store.unpublish_items(ids)
     return {"unpublished": reverted, "count": len(reverted)}
+
+
+@admin_router.post("/admin/leaderboard/delete")
+async def delete_leaderboard_items(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """批量硬删除候选池条目。**破坏性**——行直接删掉（含已发布条目，用户侧立即
+    不可见）；上游榜单再次同步会把同名仓库重新拉回来当草稿。"""
+    import marketplace_leaderboard_store as store
+
+    raw_ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="ids 必须是非空数组")
+    ids = [int(r) for r in raw_ids if str(r).strip().isdigit()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个条目")
+    removed = await store.delete_items(ids)
+    return {"deleted": removed, "count": len(removed)}
 
 
 @admin_router.post("/admin/leaderboard/purge")

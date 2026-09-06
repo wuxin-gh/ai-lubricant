@@ -423,6 +423,20 @@ async def lifespan(_app: FastAPI):
         leaderboard_sync.sync_loop(), name="leaderboard-sync"
     )
 
+    # 内容源定时同步（agency-agents / agency-agents-zh / agentscope）：与 leaderboard
+    # 同款 asyncio 后台循环。各源的 enabled/interval_hours 在市场管理配置里；默认全关，
+    # 未打开时空转每小时复查，不抓取。已在跑时由模块级 _progress.running 挡重入。
+    from user_platform.marketplace import agency_agents_convert, agentscope_convert
+    agency_agents_sync_task = asyncio.create_task(
+        agency_agents_convert.sync_loop(), name="agency-agents-sync"
+    )
+    agency_agents_zh_sync_task = asyncio.create_task(
+        agency_agents_convert.sync_loop(repo="jnMetaCode/agency-agents-zh"), name="agency-agents-zh-sync"
+    )
+    agentscope_sync_task = asyncio.create_task(
+        agentscope_convert.sync_loop(), name="agentscope-sync"
+    )
+
     # 消费侧市场读缓存：索引与根 marker 后台预热，单条 manifest read-through；
     # 管理端写路径立即失效。首轮即预热，启动不阻塞（冷启动首请求与现拉行为一致）。
     from user_platform.marketplace import consumer_cache
@@ -442,6 +456,15 @@ async def lifespan(_app: FastAPI):
     marketplace_publisher_task = asyncio.create_task(
         marketplace_publisher.worker_loop(), name="marketplace-publisher"
     )
+
+    # 回收上次进程崩溃/重启遗留的上传暂存目录：第①阶段收文件写盘半截就崩，
+    # cleanup_job 没被调用，2GB 的半截文件留在 temp 里把磁盘吃满。内存 _jobs
+    # 重启即空，孤儿目录只能靠启动时扫一遍暂存根目录回收（运行时再由 _maybe_sweep 兜底）。
+    try:
+        from user_platform.marketplace import upload_jobs
+        upload_jobs.sweep_orphan_dirs()
+    except Exception:
+        logger.exception("[upload-jobs] orphan temp sweep failed")
 
     # Tokenizer 词表版本检查：只发 HEAD 比对 ETag 并记录状态，绝不自动下载。
     # 词表可达数十 MB，而估算函数在请求热路径上，下载必须由管理员手动触发。
@@ -753,6 +776,24 @@ async def lifespan(_app: FastAPI):
         leaderboard_sync_task.cancel()
         try:
             await leaderboard_sync_task
+        except asyncio.CancelledError:
+            pass
+    if agency_agents_sync_task:
+        agency_agents_sync_task.cancel()
+        try:
+            await agency_agents_sync_task
+        except asyncio.CancelledError:
+            pass
+    if agency_agents_zh_sync_task:
+        agency_agents_zh_sync_task.cancel()
+        try:
+            await agency_agents_zh_sync_task
+        except asyncio.CancelledError:
+            pass
+    if agentscope_sync_task:
+        agentscope_sync_task.cancel()
+        try:
+            await agentscope_sync_task
         except asyncio.CancelledError:
             pass
     if consumer_cache_task:

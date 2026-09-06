@@ -37,7 +37,7 @@ def _base_item(**kw):
 
 
 async def _fake_probe(result):
-    async def fake(full_name, ref="main"):
+    async def fake(full_name, ref="main", *, proxy_id=""):
         return result
     return fake
 

@@ -72,11 +72,13 @@ def render_marker(modules_present: list[str] | set[str]) -> dict:
     }
 
 
-def render_node_release(manifests: list[dict]) -> tuple[dict, list[str]]:
+def render_node_release(manifests: list[dict], *, include_test: bool = False) -> tuple[dict, list[str]]:
     """node-releases/version.json：返回 ``(payload, errors)``。
 
-    草稿与测试版本排除——它们能在市场管理里看，但不该让线上节点自动认为需要升级。
-    无可用版本仍渲染空 schema 文件，让消费侧区分「暂无版本」与「仓库不是市场」。
+    草稿永远排除；测试版（``test_version``）默认排除——仓库镜像与只读部署消费侧都
+    不该感知到测试版。writable 部署的本进程快照以 ``include_test=True`` 渲染，把
+    测试版当正常版纳入升级链路（「配置了市场管理」即视为正常版）。无可用版本仍
+    渲染空 schema 文件，让消费侧区分「暂无版本」与「仓库不是市场」。
     """
     payload: dict = {
         "schema": "ai-lubricant.node-release/v1",
@@ -87,7 +89,9 @@ def render_node_release(manifests: list[dict]) -> tuple[dict, list[str]]:
     for manifest in manifests:
         if not isinstance(manifest, dict):
             continue
-        if manifest.get("status") != "published" or manifest.get("test_version"):
+        if manifest.get("status") != "published":
+            continue
+        if manifest.get("test_version") and not include_test:
             continue
         version = str(manifest.get("version") or "")
         version_key = _version_sort_key(version)

@@ -20,7 +20,7 @@
 - `cap-llm-server.html`：免费模型监控、模型列表自动更新、渠道标签、多协议链路、多种冻结、六种选路、8 种速率限制、自定义测试与上游拒绝；含 Cloudflare Workers URL 代理说明
 - `cap-code-channel.html`：自定义代码渠道的场景索引、钩子速查、类级开关、统一帧、样例与常见错误
 - `cap-agent.html`：主/子 Agent、定时任务、终端 Agent、浏览器与网页内 Agent、邮箱 Agent、记忆增强
-- `cap-editor.html`：Claude Code/Codex/OpenCode/Cursor/Gemini 接入、多环境选择、代码 Review、多 task 隔离
+- `cap-editor.html`：Claude Code/Codex/OpenCode/Cursor/Gemini 接入、三种执行环境（隔离/共用/系统）、代码 Review、会话隔离
 - `cap-node.html`：一键连接 Agent、三角色、无需 SSH、Agent 安全控制、PTY/host exec/文件/代理出口
 - `cap-mobile.html`：任务跟踪、新建任务与远程操控、语音转写、附件、预签名直传、下载升级
 - `cap-browser.html`：把真实 Chrome 交给 Agent 与编辑器、12 个 CDP 工具、网页内 Agent、两类 token 隔离

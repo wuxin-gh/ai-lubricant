@@ -209,24 +209,36 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
         payload = job.get("payload") or {}
         if item_id in current_ids:
             row = await store.get_item(module, item_id)
-            if row and isinstance(row.get("manifest"), dict):
-                manifest = row["manifest"]
+            manifest = row["manifest"] if row and isinstance(row.get("manifest"), dict) else None
+            # 只镜像「已发布且非测试版」：草稿不记录到市场；测试版记录在 store（writable
+            # 部署把它当正常版），但绝不进公开仓库——只读部署读仓库 raw，不该感知到
+            # 测试版的存在。draft/test 若此前以 published 身份镜像过（改状态回退），
+            # 这里把它的仓库文件一并删掉。GitHub Release 资产不受影响（在独立发行
+            # 仓库，且 test 仍要供 writable 部署下载）。
+            if manifest and str(manifest.get("status") or "") == "published" and not manifest.get("test_version"):
                 await client.write_json(
                     item_path(module, safe), manifest,
                     f"market({module}): publish {item_id}",
                 )
-                # 发行版本另有一份 per-version release manifest（上传链路旧职责迁来），
-                # draft/published 都镜像——消费侧 version.json 投影才负责排除 draft。
+                # 发行版本另有一份 per-version release manifest（上传链路旧职责迁来）。
                 if top and str(manifest.get("version") or ""):
                     await client.write_json(
                         f"{top}/{manifest['version']}/manifest.json", manifest,
                         f"market({module}): release {item_id}",
                     )
+            else:
+                await _delete_item_files(client, module, item_id, manifest or payload.get("manifest") or {})
         else:
             await _delete_item_files(client, module, item_id, payload.get("manifest") or {})
 
-    # ② index：从 store 当前 summaries 渲染。
-    summaries = await store.list_summaries(module)
+    # ② index：从 store 当前 summaries 渲染，只含「已发布且非测试版」——
+    # 仓库索引是外部只读部署的感知面，草稿/测试版不能出现在里面。
+    summaries = [
+        s for s in await store.list_summaries(module)
+        if isinstance(s, dict)
+        and str(s.get("status") or "") == "published"
+        and not s.get("test_version")
+    ]
     await client.write_json(
         index_path(module, mp_config.settings.index_name),
         render_index(module, summaries),
@@ -248,16 +260,26 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
             MARKER_PATH, render_marker(modules_present), "market: update root marker",
         )
 
-    # ④ node/mobile 版本投影：草稿/测试版本不进 version.json（升级链路只认已发布）。
+    # ④ node/mobile 版本投影：草稿永远不进 version.json；测试版不进仓库
+    # （只读部署读仓库 raw 不该感知），但 writable 部署本进程快照把它当正常版纳入。
     if module == "node-versions":
         manifests = await store.list_manifests(module, include_hidden=True)
-        payload, errors = render_node_release(manifests)
+        # 仓库那份永远 exclude test（include_test=False）；本进程快照按 writable 决定。
+        payload, errors = render_node_release(manifests, include_test=False)
         if errors:
             raise RuntimeError("version.json 渲染失败: " + "; ".join(errors))
         await client.write_json(
             NODE_RELEASE_PATH, payload,
             f"market(node-versions): version.json -> {payload.get('version') or 'empty'}",
         )
+        # 本进程节点快照立即生效（与 mobile/device-control 同款 apply）。
+        local_payload, _ = render_node_release(manifests, include_test=mp_config.settings.writable)
+        if local_payload.get("version"):
+            try:
+                import node_release_catalog
+                await node_release_catalog.apply_release(local_payload)
+            except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
+                pass
     elif module == "mobile-versions":
         manifests = await store.list_manifests(module, include_hidden=True)
         payload, errors = render_mobile_release(manifests)

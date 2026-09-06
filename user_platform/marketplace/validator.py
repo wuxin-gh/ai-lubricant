@@ -645,7 +645,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
         if not isinstance(providers, list) or not providers:
             errors.append("resource.providers 至少需要一个编辑器类型")
         else:
-            allowed = {"claude", "codex", "opencode", "cursor"}
+            allowed = {"claude", "codex", "opencode", "cursor", "gemini"}
             unknown = [p for p in providers if p not in allowed]
             if unknown:
                 errors.append(f"resource.providers 仅允许 {sorted(allowed)}")
@@ -660,7 +660,7 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
                     errors.append(f"resource.target_files 仅允许 {sorted(allowed_files)}")
         compatibility = manifest.get("compatibility")
         if isinstance(compatibility, dict) and isinstance(compatibility.get("providers"), list):
-            allowed = {"claude", "codex", "opencode", "cursor"}
+            allowed = {"claude", "codex", "opencode", "cursor", "gemini"}
             unknown = [p for p in compatibility["providers"] if p not in allowed]
             if unknown:
                 errors.append(f"compatibility.providers 仅允许 {sorted(allowed)}")
