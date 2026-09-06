@@ -1355,6 +1355,10 @@ async def device_pair(request: Request) -> dict:
     无鉴权——配对码本身就是凭证。返回 ``{device_id, token, protocol_version}``，
     token 明文只此一次返回；DB 只存 sha256。403 对「不存在 / 过期 / 已用」不做区分
     （spec 要求），App 据此统一提示。
+
+    body 可带 ``device_info``（App 配对时一并上报的本机信息：app 版本 / 系统 / 机型 /
+    无障碍开关 / 内网 IP）。落到设备记录的 device_info——网页在配对完成那一刻就能
+    展示手机信息，不必等 WS register；WS register 时会再刷新一次（带上 last_error）。
     """
     try:
         body = await request.json()
@@ -1365,6 +1369,7 @@ async def device_pair(request: Request) -> dict:
     code = str(body.get("code") or "").strip()
     if not code:
         raise HTTPException(400, "code is required")
+    device_info = body.get("device_info") if isinstance(body.get("device_info"), dict) else None
 
     import builtin_tool_store
     from mcp_builtin.device_control import store as dc_store
@@ -1386,10 +1391,14 @@ async def device_pair(request: Request) -> dict:
             legacy = await builtin_tool_store.get_resource(int(instance_part))
             if legacy is not None:
                 owner_user_id = str(legacy.get("owner_user_id") or owner_user_id)
-        resource, device_id, token = await builtin_tool_store.create_device(owner_user_id, label)
+        resource, device_id, token = await builtin_tool_store.create_device(
+            owner_user_id, label, device_info=device_info,
+        )
     else:
         # 旧 payload 是裸实例 id——迁移前签出的码仍要能兑换。
-        resource, device_id, token = await builtin_tool_store.create_device(instance_part or "0", label)
+        resource, device_id, token = await builtin_tool_store.create_device(
+            instance_part or "0", label, device_info=device_info,
+        )
     # 把新凭据立刻推给活着的 driver，否则刚配对的设备要等下次 admin reload 才能连上。
     driver = _device_driver()
     if driver is not None:
