@@ -1111,12 +1111,26 @@ async def device_ws(websocket: WebSocket, service_name: str):
         return
 
     await websocket.accept()
+    # [req] 中间件只记 HTTP，WebSocket 握手在日志里是黑的——排障时手机 WS 到底
+    # 有没有拨进来无从判断。这里 accept 一打就记一行：远程地址 + 服务名，把 WS
+    # 连接的「到没到」从日志盲区捞出来。下方 _device_register 的 auth failed /
+    # registered 后续行据此串得起来。
+    client_addr = "-"
+    try:
+        client = websocket.client
+        if client is not None:
+            client_addr = f"{client.host}:{client.port}"
+    except Exception:
+        client_addr = "?"
+    logger.info(f"[device-control] ws open from {client_addr}")
+    _ws_opened_at = asyncio.get_event_loop().time()
     ctx = None
     try:
         try:
             first = await asyncio.wait_for(websocket.receive_text(), timeout=proto.REGISTER_TIMEOUT_S)
         except asyncio.TimeoutError:
             # spec §4.1：10s 内没收到 register → close 4008。区别于「发了坏帧」的协议错误。
+            logger.info(f"[device-control] ws end {client_addr} close=4008 (no register within 10s)")
             await websocket.close(code=proto.CLOSE_REGISTER_TIMEOUT, reason="no register within deadline")
             return
         if len(first.encode("utf-8")) > proto.MAX_FRAME_BYTES:
@@ -1124,6 +1138,7 @@ async def device_ws(websocket: WebSocket, service_name: str):
             return
         ctx = await _device_register(first, websocket, driver)
         if ctx is None:
+            logger.info(f"[device-control] ws end {client_addr} (register rejected)")
             return  # 握手失败已按 spec close
         await driver.register(ctx)
         await _device_read_loop(websocket, ctx, driver)
@@ -1132,6 +1147,11 @@ async def device_ws(websocket: WebSocket, service_name: str):
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"[device-control] ws error: {exc}")
     finally:
+        # 收尾日志：存活时长 + 是否进过 register。串起 ws open → (auth failed|registered)
+        # → ws end 三段，手机拨号在哪一跳断的，服务端日志即可定位。
+        _alive = asyncio.get_event_loop().time() - _ws_opened_at
+        _tag = getattr(ctx, "device_id", None) or client_addr
+        logger.info(f"[device-control] ws end {_tag} alive={_alive:.1f}s")
         if ctx is not None:
             # 旧连接的 read loop 走到这里收尾；unregister 仅在 ctx 仍是当前登记的那条时摘。
             driver.unregister(ctx)
