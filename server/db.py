@@ -4232,6 +4232,45 @@ class PostgresClient:
         return {"total": int(total or 0), "rows": [dict(row) for row in rows]}
 
     @classmethod
+    async def task_request_token_stats(cls, task_id: str) -> dict:
+        """Aggregate billing tokens across the request_logs attributed to a Task.
+
+        request_logs is where the model gateway actually persists per-request
+        usage (prompt/completion/total + model). The mc_task_usage_stats table
+        the stats endpoint used to read was an aggregate nobody ever wrote, so
+        totals were 0 forever; this reads the same source as the 请求日志 panel.
+        The per-model breakdown lets the header show which model burned what.
+        """
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT coalesce(sum(prompt_tokens), 0) AS input_tokens,
+                    coalesce(sum(completion_tokens), 0) AS output_tokens,
+                    coalesce(sum(total_tokens), 0) AS total_tokens
+                    FROM request_logs WHERE task_id=$1""",
+                task_id,
+            )
+            models = await conn.fetch(
+                """SELECT coalesce(nullif(model, ''), 'unknown') AS model,
+                    coalesce(sum(total_tokens), 0) AS total_tokens, count(*) AS requests
+                    FROM request_logs WHERE task_id=$1
+                    GROUP BY 1 ORDER BY 2 DESC""",
+                task_id,
+            )
+        return {
+            "input_tokens": int(row["input_tokens"] or 0),
+            "output_tokens": int(row["output_tokens"] or 0),
+            "total_tokens": int(row["total_tokens"] or 0),
+            "by_model": [
+                {
+                    "model": m["model"],
+                    "total_tokens": int(m["total_tokens"]),
+                    "requests": int(m["requests"]),
+                }
+                for m in models
+            ],
+        }
+
+    @classmethod
     async def get_task_request_log_detail(
         cls, log_id: int, task_id: str
     ) -> dict | None:

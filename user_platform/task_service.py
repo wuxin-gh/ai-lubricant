@@ -3442,12 +3442,13 @@ class TaskService:
         task = await self._owned_task(user_id, task_id, role)
         if task is None:
             return {}
-        rows = await TaskUsageStat.filter(task_id=task.id)
-        return {
-            "input_tokens": sum(r.input_tokens for r in rows),
-            "output_tokens": sum(r.output_tokens for r in rows),
-            "total_tokens": sum(r.total_tokens for r in rows),
-        }
+        # Read from request_logs (the gateway's billing ledger) rather than
+        # mc_task_usage_stats: that aggregate table is never written, so the
+        # detail header showed 0 tokens forever. Same source the 请求日志 panel
+        # already reads; also returns a per-model breakdown for the header.
+        from db import PostgresClient
+
+        return await PostgresClient.task_request_token_stats(str(task.id))
 
     async def list_task_request_logs(
         self,
