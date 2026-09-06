@@ -231,15 +231,15 @@ async def _validate_models_for_key(
 ) -> tuple[list[str], str | None]:
     """校验一批模型名是否可被指定 API Key 执行。
 
-    收口任务/编辑器写入边界：模型必须非内部 id、当前可供给、且落在该 Key 的
-    白/黑名单内。任一不合法直接抛 ValueError，避免任务先落库、节点启动后才
-    在网关推理阶段失败。返回过滤后的合法模型列表与激活模型（激活模型若非法
-    回退到首个合法模型，全空时为 None）。
+    收口任务/编辑器写入边界：模型必须落在该 Key 当前可选集合内。可选集合统一
+    取 ``ModelClientPool.get_models_response(api_key=...)`` —— 这正是 /chat/models
+    给前端 keyModels 列表用的同一个函数（含自定义模型组、按白/黑名单与可供给性
+    过滤）。校验与 UI 同源，组名与真实模型一视同仁，不会出现「UI 列得出、校验
+    拒绝」的漂移（曾因组名不在 available_model_ids() 里被拒，导致不限制任务首
+    次切模型报「目标模型不在任务可用范围内」）。返回过滤后的合法模型列表与激
+    活模型（激活模型若非法回退到首个合法模型，全空时为 None）。
     """
     from rate_limiter import ModelClientPool
-    from model_catalog import is_internal_model_id
-    # 根 config 模块，不是 user_platform.config（后者是 settings）。
-    import config as gateway_config
 
     cleaned: list[str] = []
     seen: set[str] = set()
@@ -250,27 +250,27 @@ async def _validate_models_for_key(
         seen.add(name)
         cleaned.append(name)
 
-    if api_key_id is None:
-        # 无执行 Key 的草稿不做 Key 级过滤，但仍拒绝内部 id 与不可供给模型，
-        # 避免将来派发时才暴露问题。
-        available = ModelClientPool.available_model_ids()
-        legal = [m for m in cleaned if not is_internal_model_id(m) and m in available]
-    else:
+    if not cleaned:
+        return [], active_model or None
+
+    # 解析明文 Key：草稿（无父 Key）传 None，get_models_response 不做 Key 级过滤，
+    # 仍按可供给性 + 内部 id 过滤。有 Key 时从 DB 取明文（仅校验用，不落库）。
+    api_key: str | None = None
+    if api_key_id is not None:
         from db import PostgresClient
 
         key_row = await PostgresClient.get_api_key_by_id(int(api_key_id))
         if not key_row or key_row.get("disabled") or not str(key_row.get("key") or "").strip():
             raise ValueError("parent_api_key_invalid")
         api_key = str(key_row["key"])
-        legal = [
-            m for m in cleaned
-            if not is_internal_model_id(m)
-            and m in ModelClientPool.available_model_ids()
-            and await gateway_config.Config.api_key_allows_model(api_key, m)
-        ]
 
-    if not cleaned:
-        return [], active_model or None
+    resp = await ModelClientPool.get_models_response(api_key=api_key)
+    selectable = {
+        str(m.get("id") or "")
+        for m in (resp.get("data") or [])
+        if isinstance(m, dict) and m.get("id")
+    }
+    legal = [m for m in cleaned if m in selectable]
     if not legal:
         raise ValueError("model_not_available_for_key")
     # 激活模型必须落在合法集合内，否则回退到首项。
@@ -2855,7 +2855,10 @@ class TaskService:
         snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
         if snapshot and model_id not in snapshot:
             raise ValueError("model_not_available_for_key")
-        validate_key = task.api_key_id or task.parent_api_key_id
+        # 校验 Key 的归属：快照为空（不限制）= 候选目录来自父 Key —— 与创建/添加
+        # 同源；此时子 Key 白名单只是创建时继承的副本，不该反过来当边界。快照非
+        # 空才落到子 Key（它已被收窄为已添加集合）。
+        validate_key = (task.parent_api_key_id or task.api_key_id) if not snapshot else (task.api_key_id or task.parent_api_key_id)
         models = [model_id] + [m for m in snapshot if m != model_id]
         models, resolved = await _validate_models_for_key(
             validate_key, models, active_model=model_id
