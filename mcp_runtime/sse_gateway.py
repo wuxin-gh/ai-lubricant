@@ -79,12 +79,17 @@ def _extract_token(request: Request) -> str:
 
 
 # 内置工具服务名 → 该服务鉴权所需的 principal param key。
-# principal 带这个 param 就代表能操作该服务的一个具体资源（CDP 客户端 / 邮箱账户 / 设备）。
-_BUILTIN_SERVICE_PARAM_KEY = {
-    "cdp-bridge": "cdp_client_id",
-    "mail": "mail_account_id",
-    "device-control": "device_id",
-}
+# 声明源在 mcp_builtin.catalog.BuiltinServiceSpec.required_param；本映射在模块加载时
+# 从 catalog 派生，sse_gateway / 派发器 / 前端编辑器统一读它，不再各处手写。
+def _load_builtin_param_key() -> dict[str, str]:
+    try:
+        from mcp_builtin.catalog import BUILTIN_SERVICE_SPECS
+        return {spec.name: spec.required_param for spec in BUILTIN_SERVICE_SPECS if spec.required_param}
+    except Exception:
+        return {}
+
+
+_BUILTIN_SERVICE_PARAM_KEY = _load_builtin_param_key()
 
 # 内置工具服务名 → 该服务可操作的一级资源类型。
 _BUILTIN_SERVICE_RESOURCE_TYPE = {
@@ -95,28 +100,24 @@ _BUILTIN_SERVICE_RESOURCE_TYPE = {
 }
 
 
-# （旧名称不再暴露；保留 issue-workflow 的空集合仅为文档兼容。）
-
-def _principal_has_service_param(params: list[dict], service_name: str) -> bool:
-    """principal 是否带该服务所需的操作 param（cdp-bridge→cdp_client_id 等）。
-
-    内置工具服务按 param 判权；普通自定义 MCP 服务不在此判（走 mcp_service_users），
-    这里对它们返回 False，由 _check_service_auth 的 service/identity 分支处理。
-    """
-    required = _BUILTIN_SERVICE_PARAM_KEY.get(service_name)
-    if not required:
-        return False
-    return any(str(p.get("param_key") or "") == required for p in (params or []))
-
-
 async def _check_service_auth(service_name: str, token: str) -> None:
-    """服务开启鉴权时校验 token；不通过抛 HTTPException(401/403)。
+    """校验 token；不通过抛 HTTPException(401/403)。
 
     统一走 builtin_tool_store.resolve_token：token → 解析授权目标。
     - 外部 MCP：token 绑 service_id，解析出的服务名必须与本次 service_name 一致。
     - 内置工具（cdp-bridge/mail/device-control）：token 绑 resource_id，资源类型必须
       与本次服务对应（cdp_client/mail_account/device）。会话/设备归属再由各自
       连接层按 resource id / device_id 隔离。
+    - principal / identity token：按 mcp_grants 的 service 行判权——principal 被授权
+      该服务即放行；具体操作哪个 CDP 客户端 / 邮箱账户 / 设备由插件 driver 读
+      principal 的 param grant 收窄（无 grant = 该 owner 名下全部 enabled 实例，
+      见 cdp_bridge_plugin / mail_plugin / device_control_plugin 的 _resolve_*_id）。
+      网关不做「有没有 param」的前置拦截，校验下沉到工具侧。
+
+    鉴权一律强制（不再看服务的 auth_enabled 开关）：MCP 网关是所有服务的统一
+    安全边界，「auth_enabled=false 匿名放行」曾让拿到 SSE 地址的任何人直连资源，
+    且造成 agent 侧按 DB 列跳过 token 收集 vs 网关强制要求的两边口径不一致（401）。
+    auth_enabled 列/ctx 字段降级为仅展示。
     """
     plugin = registry.get(service_name)
     if not plugin:
@@ -125,8 +126,7 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     if not ctx.enabled:
         raise HTTPException(503, "该 MCP 服务已停用")
     if service_name == "marketplace-status":
-        # 市场工具永远要求本次 Agent 对话签发的用户身份 token；不能被服务配置里的
-        # auth_enabled=false 放宽成匿名访问。
+        # 市场工具永远要求本次 Agent 对话签发的用户身份 token。
         if not token:
             raise HTTPException(401, "市场管理 MCP 需要管理员身份 token")
         import builtin_tool_store
@@ -136,8 +136,6 @@ async def _check_service_auth(service_name: str, token: str) -> None:
         if (resolved.get("token") or {}).get("target_type") == "user":
             return
         raise HTTPException(403, "市场管理 MCP 需要用户身份 token")
-    if not ctx.auth_enabled:
-        return  # 未开启鉴权，放行（保持向后兼容）
     if not token:
         raise HTTPException(401, "该 MCP 服务已开启访问控制，请提供 token")
 
@@ -146,11 +144,19 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     if not resolved:
         raise HTTPException(403, "token 未被授权访问该 MCP 服务")
     kind = resolved["kind"]
-    if kind == "principal":
+
+    async def _granted_via_service(principal_id: int) -> bool:
+        """principal 被授权该服务（mcp_grants 的 service 行）即放行，不分内置/自定义。"""
         import mcp_plugin_store
 
+        svc = await mcp_plugin_store.get_service_by_name(service_name)
+        if not svc or svc.get("id") is None:
+            return False
+        return await mcp_plugin_store.mcp_user_granted_service(int(principal_id), int(svc["id"]))
+
+    if kind == "principal":
         principal_id = (resolved.get("target") or {}).get("id")
-        if _principal_has_service_param(await mcp_plugin_store.list_principal_params(int(principal_id)), service_name):
+        if await _granted_via_service(int(principal_id)):
             return
     elif kind == "service":
         if resolved["target"].get("name") == service_name:
@@ -160,26 +166,41 @@ async def _check_service_auth(service_name: str, token: str) -> None:
         if want_type and resolved["target"].get("resource_type") in want_type:
             return
     elif kind == "identity":
-        # Agent identity token is not itself a resource grant. Resolve the Agent's
-        # explicitly bound MCP principal, then authorize through that principal.
+        # identity token：解到使用方身份（agent/task）→ 其绑定的 principal → service grant。
+        # 内置工具的实例范围（哪个浏览器/邮箱/设备）由插件 driver 读 principal 的 param
+        # grant 收窄；网关只判「能不能用这个服务」。
         token_meta = resolved.get("token") or {}
         target_type = token_meta.get("target_type")
         target_id = token_meta.get("target_id")
-        if target_type == "agent" and target_id and str(target_id).isdigit():
-            import mcp_plugin_store
+        import mcp_plugin_store
 
+        principal_id: int | None = None
+        if target_type == "agent" and target_id and str(target_id).isdigit():
             principal_id = await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
-            if principal_id is not None:
-                if _principal_has_service_param(await mcp_plugin_store.list_principal_params(principal_id), service_name):
-                    return
-        # Session-scoped internal tools (e.g. issue-workflow) use an identity
-        # token. The plugin itself narrows target_type/target_id to one task and
-        # derives the issue from that task, so the gateway only verifies that
-        # this is an authenticated identity and leaves object-level authorization
-        # to the adapter.
-        if service_name in {"issue-workflow", "marketplace-status"}:
-            target_type = (resolved.get("token") or {}).get("target_type")
+        elif target_type == "task" and target_id:
+            # task identity token（任务派发的内置/sse MCP 走网关用）：解 task → 其 principal。
+            # 替代 issue-workflow 旧实现拿 "agent" 类型装 task id 的 hack。
+            from user_platform.task_service import Task
+            try:
+                task_row = await Task.filter(id=str(target_id)).first()
+            except Exception:
+                task_row = None
+            if task_row is not None:
+                principal_id = getattr(task_row, "mcp_user_id", None)
+        if principal_id is not None and await _granted_via_service(principal_id):
+            return
+        # Session-scoped internal tools (issue-workflow / review-result) use an
+        # identity token. The plugin itself narrows target_type/target_id to one
+        # task / one review event and derives the issue from that task, so the
+        # gateway only verifies that this is an authenticated identity and leaves
+        # object-level authorization to the adapter.
+        if service_name in {"issue-workflow", "review-result", "marketplace-status"}:
             if service_name == "issue-workflow" and target_type in ("agent", "node"):
+                return
+            if service_name == "review-result" and target_type == "agent":
+                # token 的 target_id 是 webhook event id（issue_token("agent", event.id)），
+                # 不是 agents 行 id——上面的 principal 反查必然落空；对象级授权由
+                # review_result_plugin._scope 按 event 收口。
                 return
             if service_name == "marketplace-status" and target_type == "user":
                 return

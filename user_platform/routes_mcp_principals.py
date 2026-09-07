@@ -38,6 +38,15 @@ SetTokenStatusReq = SetPrincipalTokenStatusReq
 ReplaceParamsReq = ReplacePrincipalParamsReq
 
 
+class GrantReq(BaseModel):
+    grant_key: str
+    grant_value: str
+
+
+class ReplaceGrantsReq(BaseModel):
+    grants: list[GrantReq]
+
+
 def _bad_request(exc: Exception) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc) or "请求参数无效")
 
@@ -66,7 +75,12 @@ async def runtime_address(user: User = Depends(get_current_user)) -> dict:
 
 @router.get("/authorization/options")
 async def authorization_options(user: User = Depends(get_current_user)) -> dict:
-    """返回当前用户可授权的个人 MCP、CDP 浏览器和邮箱账户。"""
+    """返回当前用户可授权的个人 MCP、CDP 浏览器和邮箱账户。
+
+    前端 grants 编辑器据此动态渲染：services 区按 kind 标灰 stdio（执行器未实装），
+    instances 区按 param_kinds 目录（从 mcp_services.required_param 派生，单一声明源
+    在 mcp_builtin.catalog）动态渲染 param 类型，不再前端硬编码 PARAM_KINDS。
+    """
     import builtin_tool_store
     import mcp_plugin_store
 
@@ -83,6 +97,9 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
             "description": item.get("description") or "",
             "tool_count": item.get("tool_count") or 0,
             "transport": item.get("transport") or "",
+            "kind": item.get("kind") or "stdio",
+            "required_param": item.get("required_param") or "",
+            "stdio": (item.get("kind") or "stdio") == "stdio",
             "children": [],
         }
         for item in services if item.get("enabled", True)
@@ -99,7 +116,10 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
             "name": resource.get("name") or resource.get("display_name") or str(resource["id"]),
             "children": [],
         })
-    return {"resources": resources}
+    # param_kinds 目录：从所有可见服务的 required_param 去重派生，配展示标签。
+    # 标签映射在 mcp_plugin_store（_PARAM_DETAIL_TYPE 同源），避免前端再硬编码一份。
+    param_kinds = mcp_plugin_store.param_kind_catalog()
+    return {"resources": resources, "param_kinds": param_kinds}
 
 
 @router.get("/instance-authorizations")
@@ -236,3 +256,44 @@ async def replace_params(
     # param 变了要重下发，确保活跃 driver 的客户端/邮箱资源与刚校验过的参数一致。
     await _resync_builtin_principals()
     return {"params": params}
+
+
+# ── 统一授权端点（mcp_grants）──
+# service 行（grant_key='service'）+ param 行（cdp_client_id 等）一次提交，替代
+# 旧 params 端点（仅 param）。param 端点保留兼容旧前端过渡，新前端走 grants。
+
+@router.get("/{principal_id}/grants")
+async def list_grants(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    import mcp_plugin_store as store
+
+    # 读取口径与 list_params 一致：自有 principal 或 agent/task 可管理 principal 都可读。
+    if await store.get_manageable_mcp_principal(principal_id, str(user.id)) is None:
+        raise HTTPException(status_code=404, detail="MCP 用户不存在")
+    return {"grants": await store.list_principal_grants(principal_id)}
+
+
+@router.put("/{principal_id}/grants")
+async def replace_grants(
+    principal_id: int, body: ReplaceGrantsReq, user: User = Depends(get_current_user),
+) -> dict:
+    import mcp_plugin_store as store
+
+    # 写入口径与 replace_params 对齐。
+    if await store.get_owned_mcp_principal(principal_id, str(user.id)) is None:
+        manageable = await store.get_manageable_mcp_principal(principal_id, str(user.id))
+        if manageable is None:
+            raise HTTPException(status_code=404, detail="MCP 用户不存在")
+        if manageable.get("usage_type") not in _USER_WRITABLE_MANAGEABLE_TYPES:
+            raise HTTPException(status_code=403, detail="平台 MCP 用户只能在管理端修改")
+    payload: list[dict[str, Any]] = [item.model_dump() for item in body.grants]
+    try:
+        grants = await store.set_principal_grants(
+            principal_id, payload, owner_user_id=str(user.id),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="MCP 用户不存在") from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    # param 变了要重下发，确保活跃 driver 的客户端/邮箱资源与刚校验过的参数一致。
+    await _resync_builtin_principals()
+    return {"grants": grants}
