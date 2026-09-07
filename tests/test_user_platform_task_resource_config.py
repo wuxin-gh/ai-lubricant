@@ -140,17 +140,27 @@ async def test_resolve_rejects_unauthorized_resource_id(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_dedups_by_name(monkeypatch):
-    async def fake_resolve(user_id, team_id, resource_type, bindings, *, request_base_url=""):
-        # Resolver returns two entries with the same name (e.g. id + explicit).
-        return [{"name": "dup", "url": "https://a"}, {"name": "dup", "url": "https://b"}]
+    async def fake_normalize(user_id, team_id, bindings):
+        # normalize 返回服务绑定（service_id / resource_id），按绑定键去重。
+        seen = set()
+        out = []
+        for b in bindings:
+            key = str(b.get("service_id") or b.get("resource_id") or b.get("name") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"service_id": 1} if not b.get("resource_id") else dict(b))
+        return out
 
-    monkeypatch.setattr(routes_task, "resolve_reference_specs", fake_resolve)
+    from user_platform.resource_reference_service import normalize_mcp_bindings
+
+    monkeypatch.setattr(routes_task, "normalize_mcp_bindings", fake_normalize)
     monkeypatch.setattr(routes_task, "resolve_team_id", _fake_team_id)
 
-    req = {"mcp_config": [{"name": "dup"}]}
+    req = {"mcp_config": [{"name": "dup"}, {"name": "dup"}]}
     patch = await routes_task._resolve_task_resource_configs(_user(), req, _request())
-    assert len(patch["mcp_config"]) == 1
-    assert patch["mcp_config"][0]["url"] == "https://a"  # first wins
+    assert len(patch["mcp_config"]) == 1  # 同服务两条 = 一条绑定
+    assert patch["mcp_config"][0] == {"service_id": 1}
 
 
 # ---- audit: only counts, never full wire specs ---------------------------

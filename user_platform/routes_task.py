@@ -21,7 +21,11 @@ from .deps import audit_user_action, get_current_user, resolve_team_id
 from .models import User
 from .models_task import Task
 from .node_client.errors import RPCError
-from .resource_reference_service import resolve_prompt_for_user, resolve_reference_specs
+from .resource_reference_service import (
+    normalize_mcp_bindings,
+    resolve_prompt_for_user,
+    resolve_reference_specs,
+)
 from .task_service import task_service
 
 router = APIRouter(prefix="/api/v1/users/tasks", tags=["user-platform-tasks"])
@@ -212,9 +216,12 @@ async def _resolve_task_resource_configs(
     mcp_explicit = req.get("mcp_config")
     if isinstance(mcp_explicit, list) and mcp_explicit:
         try:
-            patch["mcp_config"] = _dedup_by_name(await resolve_reference_specs(
-                str(user.id), team_id, "mcp", mcp_explicit, request_base_url=base_url,
-            ))
+            # 任务行不落 wire spec——mcp_config 以服务绑定形态进 task_service
+            # （_sync_task_mcp_service_grants → principal service grants），
+            # 派发时 _principal_mcp_specs 现造安全 spec（密钥不下发节点）。
+            patch["mcp_config"] = await normalize_mcp_bindings(
+                str(user.id), team_id, mcp_explicit,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=403, detail=f"资源未授权或配置无效: {exc}") from exc
     return patch

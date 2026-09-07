@@ -209,7 +209,25 @@ async def _resolve_legacy_review_config(hook: ProjectWebhook, project: Project) 
         if node_id and node_id not in node_ids:
             node_ids.append(node_id)
         skills = _merge_named(skills, list(editor.get("skill_config") or []))
-        mcps = _merge_named(mcps, list(editor.get("mcp_config") or []))
+        # editor 行的 mcp_config 现在存服务绑定（service_id/resource_id），不是
+        # wire spec。按绑定归一（normalize 校验授权），落 hook 的也是绑定形态——
+        # 派发时经 create_task 的 mcp_config → grants 正常链路。
+        if editor.get("mcp_config"):
+            try:
+                from .resource_reference_service import normalize_mcp_bindings
+                from .deps import resolve_team_id as _resolve_team_id
+
+                mcps = _merge_named(
+                    mcps,
+                    await normalize_mcp_bindings(
+                        str(project.user_id),
+                        await _resolve_team_id(str(project.user_id)),
+                        list(editor.get("mcp_config") or []),
+                    ),
+                )
+            except ValueError:
+                # 单个 editor 的绑定失效（服务删了/授权没了）不阻断整个迁移。
+                pass
         plugins = _merge_named(plugins, list(editor.get("plugin_config") or []))
         if fallback_key_id is None and editor.get("api_key_id"):
             fallback_key_id = int(editor["api_key_id"])
@@ -360,7 +378,11 @@ async def execute_claude_delegate(
             "review_event_id": str(event.id),
         },
         "_session_skills": _merge_named(hook.review_skill_config, [_OCR_SKILL]),
-        "_session_mcps": _merge_named(hook.review_mcp_config, mcp_overlay),
+        # MCP 绑定交给 task_service 的正常 grants 链路（mcp_config → service grants，
+        # 派发时 _principal_mcp_specs 现造安全 spec）；只有 review-specific overlay
+        # 是已经带身份 token 的 session spec，留在 _session_mcps。
+        "mcp_config": list(hook.review_mcp_config or []),
+        "_session_mcps": list(mcp_overlay),
         "_session_plugins": list(hook.review_plugin_config or []),
     }
     try:

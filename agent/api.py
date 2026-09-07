@@ -542,7 +542,7 @@ async def reconcile_agent_mcp_principals() -> dict[str, int]:
         if current is not None and current != new_id:
             rebound += 1
             # 旧 principal 仅当无任何 agent 引用、且没有外部接入授权时才删——
-            # 避免误删用户正在用的 external 身份（有 mcp_service_users 授权说明在用）。
+            # 避免误删用户正在用的 external 身份（有 mcp_grants 授权说明在用）。
             async with PostgresClient.pool.acquire() as conn:
                 in_use = await conn.fetchval(
                     "SELECT 1 FROM agents WHERE mcp_user_id=$1 AND id<>$2 LIMIT 1",
