@@ -438,7 +438,15 @@ async def normalize_mcp_bindings(
                 raise ValueError(f"mcp_service_not_found:{service_id_raw}")
             if not await mcp_plugin_store.can_use_service(user_id=str(user_id), service_id=service_id):
                 raise ValueError(f"mcp_not_authorized:{service_id}")
-            out.append({"service_id": service_id})
+            out.append({
+                "service_id": service_id,
+                # 工具类选择的实例绑定（创建弹框「选工具后勾选实例」）：param_key=
+                # required_param（cdp_client_id 等），param_values=资源 id 字符串列表。
+                # 透传给 task_service 的 grants 写入；空/缺省 = 不收窄（默认全量）。
+                **({"param_key": str(binding["param_key"])} if binding.get("param_key") else {}),
+                **({"param_values": [str(v) for v in binding["param_values"]]}
+                   if isinstance(binding.get("param_values"), list) and binding["param_values"] else {}),
+            })
             continue
         resource_id = str(binding.get("resource_id") or binding.get("id") or "")
         if resource_id and resource_id in allowed:

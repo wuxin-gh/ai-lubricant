@@ -2157,13 +2157,17 @@ class TaskService:
         return specs
 
     async def _sync_task_mcp_service_grants(self, task: Task, mcp_payload: object) -> None:
-        """Translate an mcp_config request payload into principal service grants.
+        """Translate an mcp_config request payload into principal grants.
 
-        接受两种形态（create/update 两条路都会遇到）：routes_task 已解析的
-        wire specs（带 name）和内部调用方直传的原始绑定（带 service_id）。
-        只写 service 行（set_services_for_mcp_user 不动 param 行），详情页权限
-        编辑器写入的实例绑定不受任务配置更新影响。空列表合法——撤全部服务
-        授权。Best-effort：失败记日志不阻断主流程。
+        接受两种形态（create/update 两条路都会遇到）：routes_task 归一后的
+        服务绑定（``{service_id}`` 或 ``{service_id, param_key, param_values}``——
+        创建弹框「选工具后勾选实例」携带的实例绑定）和内部调用方直传的已解析
+        spec（带 name）。service 行逐条写入；带 param_key 的条目把 param_values
+        写成 param 行（多值=多实例，缺省=不收窄默认全量）。
+
+        用 set_principal_grants 全量替换：创建弹框是任务 principal 授权的唯一
+        编辑入口（详情页编辑器已下线），全量替换即所见即所得。空列表合法——
+        撤全部授权。Best-effort：失败记日志不阻断主流程。
         """
         if not isinstance(mcp_payload, list):
             return
@@ -2171,22 +2175,69 @@ class TaskService:
         if not principal_id:
             return
         try:
-            service_ids = await self._mcp_service_ids_from_specs(mcp_payload)
+            import mcp_plugin_store
+
+            grants: list[dict] = []
+            seen_services: set[int] = set()
+            for entry in mcp_payload:
+                if not isinstance(entry, dict):
+                    continue
+                # ① 直接绑定形态：{service_id[, param_key, param_values]}。
+                sid_raw = entry.get("service_id")
+                if sid_raw is not None and str(sid_raw).strip():
+                    try:
+                        sid = int(sid_raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if sid not in seen_services:
+                        seen_services.add(sid)
+                        grants.append({"grant_key": mcp_plugin_store.GRANT_SERVICE_KEY,
+                                       "grant_value": str(sid)})
+                    param_key = str(entry.get("param_key") or "").strip()
+                    param_values = entry.get("param_values")
+                    if param_key and isinstance(param_values, list) and param_values:
+                        for value in param_values:
+                            value = str(value).strip()
+                            if value:
+                                grants.append({"grant_key": param_key, "grant_value": value})
+                    continue
+                # ② 已解析 spec 形态（带 name）：按 name 反查 service id（issue-workflow
+                # 等 session overlay 不在目录里，跳过）。
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                service = await mcp_plugin_store.get_service_by_name(name)
+                if not service or service.get("id") is None:
+                    continue
+                sid = int(service["id"])
+                if sid not in seen_services:
+                    seen_services.add(sid)
+                    grants.append({"grant_key": mcp_plugin_store.GRANT_SERVICE_KEY,
+                                   "grant_value": str(sid)})
+            if not grants and not mcp_payload:
+                # 没有绑定也没有存量要清（principal 是新建的），跳过 DB 往返。
+                return
+            owner = str(task.user_id)
+            try:
+                await mcp_plugin_store.set_principal_grants(
+                    int(principal_id), grants, owner_user_id=owner,
+                )
+            except LookupError:
+                raise
+            except ValueError:
+                # param 校验失败（资源不存在/无权）通常是弹框与服务端资源状态
+                # 竞态。降级为只写 service 行，保证任务还能派发（默认全量语义）。
+                logger.warning(
+                    "[user-platform] task {} param grants rejected, falling back to service-only",
+                    task.id,
+                )
+                service_only = [g for g in grants if g["grant_key"] == mcp_plugin_store.GRANT_SERVICE_KEY]
+                await mcp_plugin_store.set_principal_grants(
+                    int(principal_id), service_only, owner_user_id=owner,
+                )
         except Exception:
             logger.exception(
                 "[user-platform] task {} mcp payload translation failed", task.id
-            )
-            return
-        if not service_ids and not mcp_payload:
-            # 没有绑定也没有存量要清（principal 是新建的），跳过 DB 往返。
-            return
-        import mcp_plugin_store
-
-        try:
-            await mcp_plugin_store.set_services_for_mcp_user(int(principal_id), service_ids)
-        except Exception:
-            logger.exception(
-                "[user-platform] task {} principal service grants write failed", task.id
             )
 
     async def _task_mcp_service_ids(self, task: Task) -> list[int]:
@@ -2970,34 +3021,36 @@ class TaskService:
     async def switch_task_model(
         self, user_id: str, task_id: str, model_id: str, *, role: str | None = None
     ) -> dict:
-        """Switch the active model of a Task's explicitly-added model set.
+        """Switch the active model (the one handed to the runtime next turn).
 
-        快照非空 = 只能在已添加集合内切换；集合外目标直接失败，绝不静默回退
-        （静默回退曾导致接口 200、toast 成功，但实际模型和 UI 都没变）。快照为空
-        = 不限制，首次切换即以该模型建立集合并同步收窄任务子 Key 白名单。
+        切换只换「下一轮下发给运行时的是哪个模型」，不改任务能用哪些模型——
+        下拉列表的口径是父 Key 目录，由 /chat/models 提供，与本函数无关。目标
+        模型按父 Key（创建时的归属）校验：合法就直接切到头部，不必预先加入任
+        何集合；原快照成员保留在后（顺序不变），只是不再拿快照当切换边界——
+        曾要求目标先经「添加模型」进集合，切一次就把 UI 列表塌缩成集合本身，
+        用户视角即「选过一次列表就只剩它了」。子 Key 白名单始终同步为整个快照，
+        保证运行时按当前模型推理不被 Key 名单拦下。
         """
         task = await self._owned_task_or_raise(user_id, task_id, role)
         model_id = (model_id or "").strip()
         if not model_id:
             raise ValueError("model_required")
         snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
-        if snapshot and model_id not in snapshot:
-            raise ValueError("model_not_available_for_key")
-        # 校验 Key 的归属：快照为空（不限制）= 候选目录来自父 Key —— 与创建/添加
-        # 同源；此时子 Key 白名单只是创建时继承的副本，不该反过来当边界。快照非
-        # 空才落到子 Key（它已被收窄为已添加集合）。
-        validate_key = (task.parent_api_key_id or task.api_key_id) if not snapshot else (task.api_key_id or task.parent_api_key_id)
-        models = [model_id] + [m for m in snapshot if m != model_id]
-        models, resolved = await _validate_models_for_key(
-            validate_key, models, active_model=model_id
+        # 校验永远对父 Key（目录归属）：目录里列得出的就该切得过。子 Key 白名单
+        # 只是快照的执行投影，不能反过来当边界。
+        validate_key = task.parent_api_key_id or task.api_key_id
+        # 只校验目标本身：带上快照成员会让历史成员（如父 Key 目录后来移除了它）
+        # 连坐导致整个切换被拒——切到 X 不该被无关的 Y 是否仍合法影响。
+        _, resolved = await _validate_models_for_key(
+            validate_key, [model_id], active_model=model_id
         )
-        # _validate_models_for_key 会在目标被过滤时回退 legal[0]；switch 不能把
-        # 这种回退当成功。
         if resolved != model_id:
             raise ValueError("model_not_available_for_key")
+        # 目标进头部（活跃），旧成员保序跟在后面：白名单是并集，活跃模型取头部。
+        models = [model_id] + [m for m in snapshot if m != model_id]
         task.models_snapshot = models
         await task.save(update_fields=["models_snapshot", "updated_at"])
-        if not snapshot and task.api_key_id:
+        if task.api_key_id:
             from db import PostgresClient
 
             await PostgresClient.update_task_key_model_whitelist(int(task.api_key_id), models)
