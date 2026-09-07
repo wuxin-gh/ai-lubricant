@@ -603,7 +603,7 @@ async def switch_task_model(
         detail = {
             "task_not_found": "任务不存在",
             "model_required": "请选择一个模型",
-            "model_not_available_for_key": "目标模型不在任务可用范围内，请先通过「添加模型」加入",
+            "model_not_available_for_key": "目标模型当前不可用：不在所属 API Key 的可用范围内，或该模型暂无可用渠道供给",
             "parent_api_key_invalid": "任务 API Key 不可用，无法校验模型",
         }.get(reason, "切换模型失败")
         raise HTTPException(status_code=status, detail=detail) from exc
