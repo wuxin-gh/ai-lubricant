@@ -25,10 +25,9 @@ DEFAULT_WDA_BUNDLE_ID = "com.facebook.WebDriverAgentRunner.xctrunner"
 
 class CreateSigningProfileReq(BaseModel):
     name: str
-    kind: str  # "asc" | "p12" | "presigned"
+    kind: str  # "asc" | "p12"
     # For asc: p8_key, key_id, issuer_id, team_id
     # For p12: p12_base64, p12_password, mobileprovision_base64
-    # For presigned: no secret_data required (the host skips signing entirely)
     secret_data: dict[str, Any]
 
 
@@ -154,15 +153,15 @@ async def _owned_device(resource_id: int, user: User) -> dict:
 
 @router.post("/signing-profiles")
 async def create_signing_profile(body: CreateSigningProfileReq, user: User = Depends(get_current_user)) -> dict:
-    """上传签名配置（asc p8 / p12+mobileprovision / presigned 已签名直装）。"""
+    """上传签名配置（asc p8 / p12+mobileprovision）。"""
     from server import ios_store
 
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="签名配置名称必填")
-    if body.kind not in ("asc", "p12", "presigned"):
-        raise HTTPException(status_code=400, detail="kind 必须是 asc / p12 / presigned")
+    if body.kind not in ("asc", "p12"):
+        raise HTTPException(status_code=400, detail="kind 必须是 asc / p12")
 
-    # Validate required fields (presigned carries no credential).
+    # Validate required fields.
     if body.kind == "asc":
         required = {"p8_key", "key_id", "issuer_id", "team_id"}
         missing = required - set(body.secret_data.keys())
@@ -233,8 +232,7 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
         )
 
     # 产物从市场 device-control iOS 发行版解析（GitHub Release 直链 + sha256），
-    # 宿主节点经自身出口代理下载——没有单独的产物库。presigned 一样走这条：
-    # 节点跳过签名直接安装（市场 iOS 包须为已签名版本，见 IosSigningProfileDialog 提示）。
+    # 宿主节点经自身出口代理下载——没有单独的产物库，节点重签后安装。
     artifact = await _resolve_market_wda_asset()
 
     # Generate job_id

@@ -17,13 +17,12 @@ from server.db import PostgresClient
 async def create_signing_profile(
     owner_user_id: str, name: str, kind: str, secret_data: dict[str, Any]
 ) -> dict:
-    """Create an iOS signing profile (asc / p12 / presigned).
+    """Create an iOS signing profile (asc / p12).
 
     kind='asc': secret_data must contain {p8_key, key_id, issuer_id, team_id}
     kind='p12': secret_data must contain {p12_base64, p12_password, mobileprovision_base64}
-    kind='presigned': no credentials; the host skips signing (free Apple ID path)
     """
-    if kind not in ("asc", "p12", "presigned"):
+    if kind not in ("asc", "p12"):
         raise ValueError(f"Invalid signing profile kind: {kind}")
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
