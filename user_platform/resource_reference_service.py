@@ -220,6 +220,8 @@ async def resolve_reference_specs(
     bindings: list[dict] | None,
     *,
     request_base_url: str = "",
+    identity_token: str | None = None,
+    gateway_base_url: str = "",
 ) -> list[dict]:
     """Resolve editor binding ids into complete, server-trusted wire specs.
 
@@ -234,6 +236,15 @@ async def resolve_reference_specs(
     - legacy full wire specs without ``resource_id``/``service_id`` — pass
       through for compatibility during migration; a reference-looking UUID is
       rejected.
+
+    ``identity_token``/``gateway_base_url`` switch MCP spec production into the
+    kind-aware gateway mode: non-stdio services are proxied through the local
+    SSE gateway (``{gateway_base_url}/mcp/{name}/sse?token={identity_token}``)
+    and upstream credentials never leave the server. Without an identity token
+    the resolver keeps emitting the legacy full spec (``url`` + ``headers`` from
+    the ``mcp_services`` row) so the not-yet-migrated callers (editor session
+    path) keep working — that shape is produced by ``_legacy_full_wire_spec``
+    and is scheduled to disappear with the editor migration.
     """
     import mcp_plugin_store
     from db import PostgresClient
@@ -256,7 +267,11 @@ async def resolve_reference_specs(
                 row = await conn.fetchrow("SELECT * FROM mcp_services WHERE id=$1 AND enabled=true", service_id)
             if not row:
                 raise ValueError(f"mcp_not_ready:{service_id}")
-            resolved.append(_mcp_service_wire_spec(dict(row)))
+            resolved.append(_mcp_service_wire_spec(
+                dict(row),
+                identity_token=identity_token,
+                gateway_base_url=gateway_base_url,
+            ))
             continue
 
         resource_id = str(binding.get("resource_id") or binding.get("id") or "")
@@ -310,19 +325,93 @@ async def resolve_reference_specs(
             if not row:
                 raise ValueError(f"mcp_not_ready:{resource_id}")
             service = dict(row)
-            resolved.append(_mcp_service_wire_spec(service, name=name))
+            resolved.append(_mcp_service_wire_spec(
+                service,
+                name=name,
+                identity_token=identity_token,
+                gateway_base_url=gateway_base_url,
+            ))
     return resolved
 
 
-def _mcp_service_wire_spec(service: dict, *, name: str = "") -> dict:
+def mcp_service_is_stdio(service: dict) -> bool:
+    """Classify an ``mcp_services`` row: does the node spawn it locally?
+
+    stdio 形态（kind='stdio' 或 transport='stdio'）的进程由节点在本地拉起，
+    spec 必须带 command/args/env_template；其余形态（builtin/custom/sse/
+    node_hosted 非 stdio）一律经服务端 SSE 网关代理，节点只拿网关地址。
+    两个判据都查：旧行只填了 transport，新行才有 kind。
+    """
+    kind = str(service.get("kind") or "").strip().lower()
+    transport = str(service.get("transport") or "").strip().lower()
+    return kind == "stdio" or transport == "stdio"
+
+
+def _mcp_service_wire_spec(
+    service: dict,
+    *,
+    name: str = "",
+    identity_token: str | None = None,
+    gateway_base_url: str = "",
+) -> dict:
     """Build the node-side MCP wire spec from an ``mcp_services`` row.
 
     One constructor for both binding shapes (team reference and direct
     ``service_id``) so a node always receives the same fields — transport plus
-    the command/url it actually needs. The dialog used to submit the browser's
-    own summary of an MCP (id/display_name/tool_count and nothing else), which
-    the server persisted verbatim: a spec with no transport and no command,
-    useless on the node.
+    the command/url it actually needs.
+
+    kind-aware（Phase 3）：上游密钥绝不下发给节点。
+
+    - stdio 行：节点本地 spawn，保留 command/args/env_template 产出；
+      ``headers`` 恒为空（stdio 没有 HTTP 头，行里的 headers 只会白白泄露）。
+    - 非 stdio 行 + ``identity_token``：产出网关代理 spec——
+      ``type='remote'``/``transport='sse'``、url 指向本服务
+      ``{gateway_base_url}/mcp/{name}/sse?token={identity_token}``、headers
+      清空、command/args/env 清空。上游 url/Bearer 留在服务端，节点侧零改动
+      （spec 字段集合不变，只是值换了）。
+    - 非 stdio 行 + 无 ``identity_token``：迁移期兜底走
+      ``_legacy_full_wire_spec``（编辑器线尚未迁移，调用方还没法传 token）。
+    """
+    svc_name = str(service.get("name") or name or "")
+    if mcp_service_is_stdio(service):
+        return {
+            "name": svc_name,
+            "type": "stdio",
+            "transport": str(service.get("transport") or "stdio"),
+            "command": service.get("command") or "",
+            "args": list(service.get("args") or []),
+            "env": dict(service.get("env_template") or {}),
+            "url": service.get("url") or "",
+            "headers": {},
+        }
+    if identity_token:
+        if not str(gateway_base_url or "").strip():
+            # 半接线的调用方 bug：带了身份 token 却没给网关基址。宁可在这里
+            # 明确报错，也不产出带 None token 或相对路径的废 spec。
+            raise ValueError("gateway_base_url_required")
+        base = str(gateway_base_url).strip().rstrip("/")
+        return {
+            "name": svc_name,
+            "type": "remote",
+            "transport": "sse",
+            "command": "",
+            "args": [],
+            "env": {},
+            "url": f"{base}/mcp/{svc_name}/sse?token={identity_token}",
+            "headers": {},
+        }
+    # 迁移期兼容：未迁移的调用方（编辑器会话线）拿到的仍是旧全量 spec。
+    return _legacy_full_wire_spec(service, name=name)
+
+
+def _legacy_full_wire_spec(service: dict, *, name: str = "") -> dict:
+    """Deprecated: copy the row's own url/headers into the node spec.
+
+    密钥泄露形态——非 stdio 服务的 ``mcp_services.url``/``headers`` 常含上游
+    Bearer，直接下发给节点等于把上游凭证交出去。只保留给迁移期诊断/兼容：
+    ``resolve_reference_specs`` 在调用方未传 ``identity_token`` 时兜底用它
+    （编辑器线迁移完成后删除），新代码一律走
+    ``_mcp_service_wire_spec(identity_token=...)`` 的网关代理形态。
     """
     return {
         "name": service.get("name") or name,

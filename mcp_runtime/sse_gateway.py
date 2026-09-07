@@ -195,7 +195,9 @@ async def _check_service_auth(service_name: str, token: str) -> None:
         # gateway only verifies that this is an authenticated identity and leaves
         # object-level authorization to the adapter.
         if service_name in {"issue-workflow", "review-result", "marketplace-status"}:
-            if service_name == "issue-workflow" and target_type in ("agent", "node"):
+            if service_name == "issue-workflow" and target_type in ("agent", "node", "task"):
+                # task：任务派发的 issue-workflow overlay 现签 issue_token("task", task.id)
+                # （替代旧实现拿 "agent" 类型装 task id 的 hack），插件按 target_id 收口到该任务。
                 return
             if service_name == "review-result" and target_type == "agent":
                 # token 的 target_id 是 webhook event id（issue_token("agent", event.id)），

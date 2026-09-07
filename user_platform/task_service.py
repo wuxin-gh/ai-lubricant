@@ -497,12 +497,47 @@ async def _task_detail(task: Task) -> dict:
     detail = await _enrich_task_summary(task, _task_summary(task))
     detail["content"] = task.content
     detail["log_store"] = task.log_store
-    detail["mcp_config"] = _redact_resource_config(task.mcp_config)
+    # mcp_config 改从 principal grants 派生（名字/transport 列表，无密钥）；
+    # 退役的 mcp_config 列不再作为 DTO 来源。
+    detail["mcp_config"] = await _task_mcp_grant_summary(task)
     detail["skill_config"] = _redact_resource_config(task.skill_config)
     detail["plugin_config"] = _redact_resource_config(task.plugin_config)
     detail["mcp_overlay"] = _redact_resource_config(task.mcp_overlay_json)
     detail["mcp_principal"] = await _task_principal_view(task)
     return detail
+
+
+async def _task_mcp_grant_summary(task: Task) -> list[dict]:
+    """Detail-DTO MCP list derived from the task principal's grants.
+
+    名称 + 生效 transport（stdio=节点本地 spawn；其余=经服务端网关代理的
+    sse），无 url/token/env 等任何密钥字段——前端选择器据此渲染与 diff，
+    真正的 wire spec 在派发时按 grants 现生成。
+    """
+    principal_id = getattr(task, "mcp_user_id", None)
+    if not principal_id:
+        return []
+    import mcp_plugin_store
+    from .resource_reference_service import mcp_service_is_stdio
+
+    try:
+        service_ids = await mcp_plugin_store.list_services_for_mcp_user(int(principal_id))
+    except Exception:
+        logger.exception("[user-platform] task {} grant summary read failed", task.id)
+        return []
+    out: list[dict] = []
+    for service_id in service_ids:
+        try:
+            service = await mcp_plugin_store.get_service(int(service_id))
+        except Exception:
+            continue
+        if not service or not service.get("enabled"):
+            continue
+        out.append({
+            "name": str(service.get("name") or ""),
+            "transport": "stdio" if mcp_service_is_stdio(service) else "sse",
+        })
+    return out
 
 
 async def _task_principal_view(task: Task) -> dict | None:
@@ -511,7 +546,10 @@ async def _task_principal_view(task: Task) -> dict | None:
     The principal is a normal ``usage_type='task'`` mcp_user. The task surface
     only shows its id/enabled flag and grants — never the token, not even a
     hint. Management (enable/disable/grant edit) happens through the task
-    lifecycle, not through this DTO.
+    lifecycle and the detail-page MCP permission editor, not through this DTO.
+
+    Phase 3：grants 全景展示——service 行（授权服务集）+ param 行（实例绑
+    定，多值语义）。不再从 mcp_config 列派生任何内容。
     """
     if not task.mcp_user_id:
         return None
@@ -523,21 +561,30 @@ async def _task_principal_view(task: Task) -> dict | None:
         # Stale binding or principal removed out-of-band: surface nothing.
         return None
     try:
-        params = await mcp_plugin_store.list_principal_params(task.mcp_user_id)
+        grants = await mcp_plugin_store.list_principal_grants(task.mcp_user_id)
     except Exception:
         logger.exception("[user-platform] task {} principal view failed", task.id)
-        params = []
+        grants = []
+    services: list[int] = []
+    params: list[dict] = []
+    for grant in grants:
+        key = str(grant.get("grant_key") or "")
+        value = str(grant.get("grant_value") or "")
+        if not key or not value:
+            continue
+        if key == mcp_plugin_store.GRANT_SERVICE_KEY:
+            try:
+                services.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        else:
+            params.append({"param_key": key, "param_value": value})
     return {
         "principal_id": int(task.mcp_user_id),
         "usage_type": "task",
         "enabled": bool(principal.get("enabled")),
-        "params": [
-            {
-                "param_key": p.get("param_key"),
-                "param_value": p.get("param_value"),
-            }
-            for p in params
-        ],
+        "service_ids": services,
+        "params": params,
     }
 
 
@@ -732,10 +779,11 @@ class TaskService:
         # Public callers may select reviewed resources explicitly. Keep the
         # internal underscore keys authoritative for trusted worker overlays,
         # while mapping the public fields into the same node-session shape.
+        # ``mcp_config`` 不再映射进 _session_mcps：派发层改从 task principal 的
+        # grants 推导（见 _principal_mcp_specs），请求负载翻译成 grants 写入。
         req = dict(req)
         for public_key, internal_key in (
             ("skill_config", "_session_skills"),
-            ("mcp_config", "_session_mcps"),
             ("plugin_config", "_session_plugins"),
         ):
             items = req.get(public_key)
@@ -768,7 +816,8 @@ class TaskService:
                 "env_id": (req.get("env_id") or "").strip() or None,
                 "env_name": (req.get("env_name") or "").strip() or None,
             },
-            mcp_config=list(req.get("mcp_config") or []) if isinstance(req.get("mcp_config"), list) else [],
+            # mcp_config 列退役（Phase 3）：不再持久化 wire specs，任务 MCP 的
+            # 真相源是 task principal 的 mcp_grants。ORM 字段留到 Phase 4 清理。
             skill_config=list(req.get("skill_config") or []) if isinstance(req.get("skill_config"), list) else [],
             plugin_config=list(req.get("plugin_config") or []) if isinstance(req.get("plugin_config"), list) else [],
             environment_snapshot=req.get("environment") or None,
@@ -784,10 +833,14 @@ class TaskService:
         await self._record_status_transition(task.id, "status", "pending", reason="create_task")
         # 创建即绑定 task principal（对齐 Agent 创建即建 principal 的管理模型）：
         # 详情页的 MCP 权限编辑器在任务尚未派发时就有 principal 可配，不必等首次
-        # 派发。幂等——后续派发/恢复路径的 _ensure_task_mcp_principal 调用退化为
-        # services/enabled 刷新，不会覆盖编辑器写入的 params（死字段守卫）。
+        # 派发。Phase 3 起 _ensure 只保证「存在 + 启用」，grants 由下一行的请求负
+        # 载翻译与权限编辑器写入，派发/恢复路径不会重算覆盖。
         # best-effort：失败不阻断创建，派发路径会再尝试补建。
         await self._ensure_task_mcp_principal(task)
+        # mcp_config 请求负载（{service_id}/{resource_id} 绑定或已解析 spec）
+        # → principal grants（service 行）写入。grants 是单一真相源，task.mcp_config
+        # 列已退役不再写。best-effort：principal 未建成时跳过，派发路径会再尝试。
+        await self._sync_task_mcp_service_grants(task, req.get("mcp_config"))
         # ProjectTask binding (model/git/branch/cli). Stored regardless of
         # whether the session is actually dispatched. Image binding was removed:
         # the runtime is now a chosen node, not a server-defined image, so
@@ -1016,6 +1069,15 @@ class TaskService:
 
         try:
             await self._rewrite_repo_for_git_proxy(req, task)
+            # session mcps 改从 principal grants 推导（kind-aware 网关 spec / stdio
+            # command 行），不再抄 task.mcp_config 的全量 wire specs（含上游密钥）。
+            # req 里已有的 _session_mcps（内部调用方，如 webhook review）作为 base，
+            # 同名时 grants 派生的安全 spec 胜出；仅 base 独有的条目（会话内工具）
+            # 原样保留。
+            req["_session_mcps"] = _merge_mcp_config(
+                req.get("_session_mcps") if isinstance(req.get("_session_mcps"), list) else None,
+                await self._principal_mcp_specs(task),
+            )
             session = self._build_session(req, task)
             assoc_env = await self._build_association_env(req, task)
             if assoc_env:
@@ -1024,8 +1086,9 @@ class TaskService:
                 # instead of living in .git/config.
                 session["env"] = assoc_env
             await self._attach_issue_workflow_mcp(task, req, session)
-            # 任务侧创建一个普通 task principal，并把任务选中的 MCP service 授权给它。
-            # mcp_users 不反向存 task 关系；task.mcp_user_id 是使用方持有的绑定。
+            # 派发前确保 principal「存在 + 启用」。grants 已在 create_task 从请求
+            # 负载翻译写入（_sync_task_mcp_service_grants），这里不重算不覆盖；
+            # mcp_users 不反向存 task 关系，task.mcp_user_id 是使用方持有的绑定。
             await self._ensure_task_mcp_principal(task)
             resp = await client.dispatch_session(node_id, session)
             if resp.get("accepted") is not True:
@@ -1822,7 +1885,9 @@ class TaskService:
                     "branch": binding.branch if binding else "",
                 },
                 "_session_skills": list(current.skill_config or []),
-                "_session_mcps": list(current.mcp_config or []),
+                # mcp_config 列已退役：恢复派发的 mcps 一并从 principal grants
+                # 推导（与首次派发同一真相源），legacy 行的 grants 在创建时已同步。
+                "_session_mcps": await self._principal_mcp_specs(current),
                 "_session_plugins": list(current.plugin_config or []),
             }
             req["_session_llm"] = await self._task_llm_config(
@@ -1936,15 +2001,22 @@ class TaskService:
             return
         try:
             import builtin_tool_store
-            from user_platform.config import settings
+            from . import config
 
+            # task identity token：网关 identity 分支按 target_type='task' 反查
+            # Task.mcp_user_id → principal 判权，替代拿 "agent" 类型装 task id
+            # 的旧 hack。注意：sse_gateway 的 issue-workflow 特判目前只放行
+            # ("agent","node")，task 类型需网关侧同步放行（另一条线，串行做）。
             _row, token = await builtin_tool_store.issue_token(
-                "agent", str(task.id), display_token=False
+                "task", str(task.id), display_token=False
             )
         except Exception:
             logger.exception("[user-platform] issue-workflow token issuance failed")
             return
-        base = (getattr(settings, "server_url", "") or "").rstrip("/")
+        # 基址用 gateway_public_url（节点可达的本数据服务源，/mcp/* 挂在同一
+        # 进程）。旧写法读 settings.server_url——该属性不存在，base 恒为空导致
+        # issue-workflow 从未真正挂上，属笔误级死代码。
+        base = (config.settings.gateway_public_url or "").strip().rstrip("/")
         if not base:
             return
         entry = {
@@ -1972,7 +2044,12 @@ class TaskService:
         return task
 
     async def _ensure_task_mcp_principal(self, task: Task) -> None:
-        """Create the task-scoped MCP principal and grant it the task's MCPs.
+        """Ensure the task-scoped MCP principal exists and is enabled.
+
+        Phase 3 收敛：授权（service 行 / param 行）的真相源是 mcp_grants，由
+        create/update 的 ``_sync_task_mcp_service_grants`` 和详情页 MCP 权限编辑
+        器写入；本函数不再从 task.mcp_config / extra.builtin_tool_params 重算
+        同步——那会在每次派发/恢复时覆盖编辑器改过的 grants（同步死写）。
 
         The principal is an ordinary ``usage_type='task'`` mcp_user: same token
         hash + grant auth path as agent/external, only invisible + lifecycle-
@@ -1980,43 +2057,21 @@ class TaskService:
         on ``Task.mcp_user_id``. The token plaintext is never returned to any
         task DTO/frontend. Best-effort: a failure here must not abort dispatch —
         the task still runs; the principal is simply absent.
-
-        ``extra.builtin_tool_params`` (``[{param_key, param_value}]`` naming a
-        builtin resource row id — cdp_client_id / mail_account_id / device_id)
-        binds the task principal to the user's specific builtin tool instances;
-        ``set_principal_params`` re-validates ownership server-side, so a stale
-        or foreign id fails the binding without granting anything.
         """
         import mcp_plugin_store
 
-        owner = str(task.user_id)
-        service_ids = await self._task_mcp_service_ids(task)
-        builtin_params = self._task_builtin_tool_params(task)
         existing = getattr(task, "mcp_user_id", None)
         if existing:
             usage = await mcp_plugin_store.get_mcp_principal_usage_type(existing)
-            if usage != "task":
-                # Stale id pointing at a non-task row: drop the binding and
-                # mint a fresh task principal below.
-                task.mcp_user_id = None
-            elif service_ids or builtin_params:
-                if service_ids:
-                    try:
-                        await mcp_plugin_store.set_services_for_mcp_user(existing, service_ids)
-                    except Exception:
-                        logger.exception(
-                            "[user-platform] task {} principal service refresh failed", task.id
-                        )
-                if builtin_params:
-                    await self._apply_task_builtin_tool_params(existing, builtin_params, owner)
+            if usage == "task":
                 await mcp_plugin_store.set_principal_enabled(existing, True)
                 return
-            else:
-                await mcp_plugin_store.set_principal_enabled(existing, True)
-                return
+            # Stale id pointing at a non-task row: drop the binding and
+            # mint a fresh task principal below.
+            task.mcp_user_id = None
         try:
             principal_id = await mcp_plugin_store.create_task_mcp_principal(
-                owner, f"task-{str(task.id)[:8]}",
+                str(task.user_id), f"task-{str(task.id)[:8]}",
                 description=f"task principal for {task.id}",
             )
         except Exception:
@@ -2024,15 +2079,6 @@ class TaskService:
                 "[user-platform] task {} principal create failed", task.id
             )
             return
-        if service_ids:
-            try:
-                await mcp_plugin_store.set_services_for_mcp_user(principal_id, service_ids)
-            except Exception:
-                logger.exception(
-                    "[user-platform] task {} principal service assign failed", task.id
-                )
-        if builtin_params:
-            await self._apply_task_builtin_tool_params(principal_id, builtin_params, owner)
         task.mcp_user_id = principal_id
         try:
             await task.save(update_fields=["mcp_user_id", "updated_at"])
@@ -2041,56 +2087,129 @@ class TaskService:
                 "[user-platform] task {} mcp_user_id persist failed", task.id
             )
 
-    @staticmethod
-    def _task_builtin_tool_params(task: Task) -> list[dict]:
-        """Read the task's builtin tool instance bindings off ``extra``."""
-        extra = getattr(task, "extra", None)
-        raw = extra.get("builtin_tool_params") if isinstance(extra, dict) else None
-        if not isinstance(raw, list):
-            return []
-        out: list[dict] = []
-        for entry in raw:
-            if not isinstance(entry, dict):
-                continue
-            key = str(entry.get("param_key") or "").strip()
-            value = str(entry.get("param_value") or "").strip()
-            if key and value:
-                out.append({"param_key": key, "param_value": value})
-        return out
+    async def _principal_mcp_specs(self, task: Task) -> list[dict]:
+        """Derive the node-side MCP specs from the task principal's grants.
 
-    @staticmethod
-    async def _apply_task_builtin_tool_params(principal_id: int, params: list[dict], owner: str) -> None:
-        """Bind builtin tool instances to the task principal (best-effort).
+        Phase 3 单一真相源：读 principal 的 service grants（mcp_grants 的
+        ``grant_key='service'`` 行），每个授权服务按 kind 走
+        ``resource_reference_service._mcp_service_wire_spec``——非 stdio（builtin/
+        custom/sse/node_hosted）产出网关代理 url + task identity token，上游
+        密钥不下发；stdio 保留 command/args/env_template 由节点本地 spawn。
+        param grants（cdp_client_id 等实例绑定）不在此展开：网关在请求时按
+        token → principal → param grant 收窄实例范围。
 
-        ``set_principal_params`` verifies each value names an enabled
-        ``builtin_tool_resources`` row owned by ``owner`` — an invalid or
-        foreign id raises and only that binding is absent, never the dispatch.
+        task identity token 每次派发现签（display_token=False，长时效语义）；
+        吊销靠 principal 禁用（_disable_task_mcp_principal / _enable_task_mcp_principal
+        生命周期闭环），不吊单个 token。Best-effort：单条服务推导失败只丢该条，
+        不影响其余 MCP 与派发本身。
         """
+        principal_id = getattr(task, "mcp_user_id", None)
+        if not principal_id:
+            return []
         import mcp_plugin_store
 
         try:
-            await mcp_plugin_store.set_principal_params(
-                int(principal_id), params, owner_user_id=owner,
-            )
+            service_ids = await mcp_plugin_store.list_services_for_mcp_user(int(principal_id))
         except Exception:
             logger.exception(
-                "[user-platform] task principal {} builtin tool params failed", principal_id
+                "[user-platform] task {} principal service grants read failed", task.id
+            )
+            return []
+        if not service_ids:
+            return []
+        from . import config
+        from .resource_reference_service import _mcp_service_wire_spec, mcp_service_is_stdio
+
+        base = (config.settings.gateway_public_url or "").strip().rstrip("/")
+        specs: list[dict] = []
+        identity_token: str | None = None
+        for service_id in service_ids:
+            try:
+                service = await mcp_plugin_store.get_service(int(service_id))
+            except Exception:
+                logger.exception(
+                    "[user-platform] task {} granted service {} read failed",
+                    task.id, service_id,
+                )
+                continue
+            if not service or not service.get("enabled"):
+                continue
+            if mcp_service_is_stdio(service):
+                specs.append(_mcp_service_wire_spec(service))
+                continue
+            if identity_token is None:
+                try:
+                    import builtin_tool_store
+
+                    _row, identity_token = await builtin_tool_store.issue_token(
+                        "task", str(task.id), display_token=False,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[user-platform] task {} identity token issuance failed", task.id
+                    )
+                    identity_token = ""
+            if not identity_token or not base:
+                continue
+            specs.append(_mcp_service_wire_spec(
+                service, identity_token=identity_token, gateway_base_url=base,
+            ))
+        return specs
+
+    async def _sync_task_mcp_service_grants(self, task: Task, mcp_payload: object) -> None:
+        """Translate an mcp_config request payload into principal service grants.
+
+        接受两种形态（create/update 两条路都会遇到）：routes_task 已解析的
+        wire specs（带 name）和内部调用方直传的原始绑定（带 service_id）。
+        只写 service 行（set_services_for_mcp_user 不动 param 行），详情页权限
+        编辑器写入的实例绑定不受任务配置更新影响。空列表合法——撤全部服务
+        授权。Best-effort：失败记日志不阻断主流程。
+        """
+        if not isinstance(mcp_payload, list):
+            return
+        principal_id = getattr(task, "mcp_user_id", None)
+        if not principal_id:
+            return
+        try:
+            service_ids = await self._mcp_service_ids_from_specs(mcp_payload)
+        except Exception:
+            logger.exception(
+                "[user-platform] task {} mcp payload translation failed", task.id
+            )
+            return
+        if not service_ids and not mcp_payload:
+            # 没有绑定也没有存量要清（principal 是新建的），跳过 DB 往返。
+            return
+        import mcp_plugin_store
+
+        try:
+            await mcp_plugin_store.set_services_for_mcp_user(int(principal_id), service_ids)
+        except Exception:
+            logger.exception(
+                "[user-platform] task {} principal service grants write failed", task.id
             )
 
     async def _task_mcp_service_ids(self, task: Task) -> list[int]:
-        """Resolve the task's MCP config into authorized service ids.
+        """Legacy: derive authorized service ids from the retired mcp_config column.
 
-        The persisted ``mcp_config`` carries server-trusted wire specs (already
-        filtered by ``resolve_reference_specs`` against the user's authorization),
-        so every entry is one the user is authorized to use. Specs carrying an
-        explicit ``service_id`` (the direct mcp_services binding the create-task
-        dialog sends for builtin/admin/personal MCPs) map straight through;
-        reference-resolved entries map by the spec ``name``. Issue-workflow
-        overlay entries are local session servers and are skipped (they are not
-        ``mcp_services`` rows).
+        mcp_config 列已退役（Phase 3 不再写，Phase 4 删除）；保留本入口仅为
+        迁移期诊断与既有契约测试。新代码一律走
+        ``_mcp_service_ids_from_specs``（请求负载）或 grants（已落库授权）。
+        """
+        return await self._mcp_service_ids_from_specs(
+            getattr(task, "mcp_config", None) or []
+        )
 
-        服务级授权走 mcp_service_users（principal ↔ service）；principal 的内置工具
-        资源绑定（CDP 客户端 / 邮箱账户）走 mcp_user_params，与此无关。
+    @staticmethod
+    async def _mcp_service_ids_from_specs(specs: object) -> list[int]:
+        """Resolve MCP config entries (specs or raw bindings) into service ids.
+
+        Entries carrying an explicit ``service_id`` (the direct mcp_services
+        binding the create-task dialog sends for builtin/admin/personal MCPs)
+        map straight through; resolved specs map by the spec ``name``. Names
+        that are not catalog services (issue-workflow and other per-task
+        overlays, local session servers) are skipped — they ride the session
+        directly, no authorization needed.
         """
         import mcp_plugin_store
 
@@ -2106,8 +2225,7 @@ class TaskService:
                 seen.add(service_id)
                 service_ids.append(service_id)
 
-        mcp_config = getattr(task, "mcp_config", None) or []
-        for spec in list(mcp_config):
+        for spec in list(specs or []):
             if not isinstance(spec, dict):
                 continue
             direct_id = spec.get("service_id")
@@ -2120,7 +2238,8 @@ class TaskService:
             service = await mcp_plugin_store.get_service_by_name(name)
             if not service:
                 # issue-workflow and other per-task overlays are not catalog
-                # services; they ride the session directly, no authorization needed.
+                # services; they ride the session directly, no authorization
+                # needed.
                 continue
             _collect(service["id"])
         return service_ids
@@ -2223,12 +2342,15 @@ class TaskService:
     ) -> dict | None:
         """Patch task metadata and/or resource config; hot-resync live runtime.
 
-        Resource configs (``mcp_config``/``skill_config``/``plugin_config``)
-        are persisted as the authoritative base before any resync attempt, so a
-        runtime that is offline, stopping, or restarting still picks up the new
-        config on its next dispatch/restart. A live runtime receives the new
-        config through ``apply_node_session_*`` without a restart; the MCP base
-        is merged with the task's per-task overlay so issue-workflow survives.
+        Resource configs (``skill_config``/``plugin_config``) are persisted as
+        the authoritative base before any resync attempt, so a runtime that is
+        offline, stopping, or restarting still picks up the new config on its
+        next dispatch/restart. ``mcp_config`` no longer persists — it is
+        translated into principal service grants (the single source of truth);
+        a live runtime receives the newly granted set through
+        ``apply_node_session_mcps`` (specs regenerated from grants, merged with
+        the task's per-task overlay so issue-workflow survives) without a
+        restart.
         """
         task = await self._owned_task(user_id, task_id, role)
         if task is None:
@@ -2251,8 +2373,14 @@ class TaskService:
             snapshot["reasoning_effort"] = str(fields["reasoning_effort"] or "")
             task.config_snapshot = snapshot
             changed.append("config_snapshot")
+        # Resource configs are persisted as the authoritative base before any
+        # resync attempt, so a runtime that is offline, stopping, or restarting
+        # still picks up the new config on its next dispatch/restart. A live
+        # runtime receives the new config through ``apply_node_session_*``
+        # without a restart. mcp_config 不在此列：该列退役，任务 MCP 的真相源
+        # 是 principal grants，由下方 grant 写入段处理。
         resource_keys = ("mcp_config", "skill_config", "plugin_config")
-        for key in resource_keys:
+        for key in ("skill_config", "plugin_config"):
             if key in fields:
                 value = fields[key]
                 setattr(
@@ -2265,27 +2393,16 @@ class TaskService:
         if changed:
             changed.append("updated_at")
             await task.save(update_fields=changed)
-        # MCP config changed: atomically replace the task principal's authorized
-        # services so the principal stays in lock-step with the task's resolved
-        # references. This re-runs the same owner-resolved path used at create time.
+        # MCP config changed: translate the request payload into principal
+        # service grants (the retired mcp_config column is never written).
+        # Empty list is a legal clear-all. The translation accepts both the
+        # resolved specs (routes_task runs the resolver before update) and raw
+        # {service_id} bindings from internal callers.
         if "mcp_config" in fields:
-            if task.mcp_user_id:
-                import mcp_plugin_store
-
-                service_ids = await self._task_mcp_service_ids(task)
-                try:
-                    await mcp_plugin_store.set_services_for_mcp_user(
-                        task.mcp_user_id, service_ids,
-                    )
-                except Exception:
-                    logger.exception(
-                        "[user-platform] task {} principal service replace failed",
-                        task.id,
-                    )
-            else:
-                # No principal yet (task was storage-only at create): mint one
-                # now that MCP config has been set.
-                await self._ensure_task_mcp_principal(task)
+            # No principal yet (legacy row created storage-only before the
+            # create-time principal existed): mint one so grants have a home.
+            await self._ensure_task_mcp_principal(task)
+            await self._sync_task_mcp_service_grants(task, fields.get("mcp_config"))
         # Hot-resync only the config fields the caller actually changed, and
         # only against a live runtime. Stopped/errored tasks keep the persisted
         # config; it takes effect on the next restart.
@@ -2303,9 +2420,14 @@ class TaskService:
                 overlay = list(task.mcp_overlay_json or [])
                 try:
                     if "mcp_config" in config_changed:
+                        # 与派发同源：从 grants 现生成 kind-aware spec（网关 url +
+                        # task identity token / stdio command 行），merge per-task
+                        # overlay（issue-workflow 等）后热下发。
                         await client.apply_node_session_mcps(
                             node_session_id,
-                            _merge_mcp_config(task.mcp_config, overlay),
+                            _merge_mcp_config(
+                                await self._principal_mcp_specs(task), overlay,
+                            ),
                         )
                     if "skill_config" in config_changed:
                         await client.apply_node_session_skills(
