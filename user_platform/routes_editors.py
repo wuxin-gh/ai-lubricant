@@ -44,14 +44,50 @@ def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> li
 def _issue_workflow_mcp_entry(token: str) -> dict:
     from .config import settings
 
-    base = (settings.server_url or "").rstrip("/")
+    base = (settings.gateway_public_url or "").rstrip("/")
     if not base:
-        raise RuntimeError("未配置 issue-workflow MCP 服务地址")
+        raise RuntimeError("未配置 issue-workflow MCP 服务地址（gateway_public_url）")
     return {
         "name": "issue-workflow",
         "type": "sse",
         "url": f"{base}/mcp/issue-workflow/sse?token={token}",
     }
+
+
+async def _resolve_editor_mcps(editor: dict, request: Request, mcp_overlay: list[dict]) -> list[dict]:
+    """把编辑器行存的 MCP 绑定列表解析成节点可用的安全 wire spec（现签 user
+    identity token），并 merge per-session overlay（issue-workflow 等）。
+
+    编辑器无 principal：mcp_config 列存的是服务绑定（service_id/resource_id），
+    不是 spec。派发时现造 spec + 现签 token（不落库，token 明文只此一次下发节点）。
+    overlay 已是 spec 形态（issue-workflow 自带 token），同名录出。空绑定短路
+    （不签 token 不查库——编辑器没勾 MCP 是常态，别为它签 token）。
+    """
+    mcp_overlay = mcp_overlay or []
+    if not (editor.get("mcp_config") or []) and not mcp_overlay:
+        return []
+    if not (editor.get("mcp_config") or []):
+        return list(mcp_overlay)
+
+    from .config import settings
+    from .resource_reference_service import resolve_reference_specs
+
+    base = (settings.gateway_public_url or _editor_gateway_endpoint(request)).rstrip("/")
+    # MCP 网关挂在 /mcp/...（不是 /v1/...）；_editor_gateway_endpoint 兜底带 /v1 尾巴，剥掉。
+    base = base.removesuffix("/v1")
+    # user identity token：editor 会话用 user 型（网关 identity 分支 sse 走 can_use_service、
+    # 内置走插件 owner 全量）。现签不落库，session 生命周期内有效。
+    import builtin_tool_store
+    _row, identity_token = await builtin_tool_store.issue_token(
+        "user", str(editor.get("owner_user_id") or ""), display_token=False,
+    )
+    team_id = await resolve_team_id(str(editor.get("owner_user_id") or ""))
+    specs = await resolve_reference_specs(
+        str(editor.get("owner_user_id") or ""), team_id, "mcp",
+        editor.get("mcp_config") or [],
+        identity_token=identity_token, gateway_base_url=base,
+    )
+    return _merge_mcp_config(specs, mcp_overlay)
 
 
 async def _require_admin(user: User = Depends(get_current_user)) -> User:
@@ -346,6 +382,13 @@ async def create_editor(
 ) -> dict:
     try:
         payload = _validated_editor_create_payload(body)
+        # 编辑器行落绑定（service_id/resource_id），不落 wire spec / token。
+        if payload.get("mcp_config"):
+            team_id = await resolve_team_id(str(user.id))
+            from .resource_reference_service import normalize_mcp_bindings
+            payload["mcp_config"] = await normalize_mcp_bindings(
+                str(user.id), team_id, payload["mcp_config"],
+            )
         result = await PostgresClient.create_editor_only(
             {"owner_user_id": str(user.id), **payload}
         )
@@ -398,7 +441,11 @@ async def update_editor(
     # 通过服务端 resolver 校验并解析新引用；持久化前先拒绝未授权的 resource_id。
     team_id = await resolve_team_id(str(user.id))
     try:
-        from .resource_reference_service import resolve_prompt_for_user, resolve_reference_specs
+        from .resource_reference_service import (
+            normalize_mcp_bindings,
+            resolve_prompt_for_user,
+            resolve_reference_specs,
+        )
 
         base_url = str(request.base_url).rstrip("/")
         if "skill_config" in patch:
@@ -410,8 +457,9 @@ async def update_editor(
                 str(user.id), team_id, "plugin", patch["plugin_config"], request_base_url=base_url,
             )
         if "mcp_config" in patch:
-            patch["mcp_config"] = await resolve_reference_specs(
-                str(user.id), team_id, "mcp", patch["mcp_config"], request_base_url=base_url,
+            # 编辑器行落绑定（service_id/resource_id），不落 wire spec / token。
+            patch["mcp_config"] = await normalize_mcp_bindings(
+                str(user.id), team_id, patch["mcp_config"],
             )
         if "prompt_id" in patch and (patch.get("prompt_id") or "").strip():
             prompt = await resolve_prompt_for_user(
@@ -463,9 +511,10 @@ async def update_editor(
                 continue
             try:
                 if "mcp_config" in patch:
+                    # 绑定列表 → 安全 spec（现签 user token）+ overlay merge。
                     await client.apply_node_session_mcps(
                         node_session_id,
-                        _merge_mcp_config(updated.get("mcp_config") or [], sess.get("mcp_overlay_json") or []),
+                        await _resolve_editor_mcps(updated, request, sess.get("mcp_overlay_json") or []),
                     )
                 if "skill_config" in patch:
                     await client.apply_node_session_skills(node_session_id, updated.get("skill_config") or [])
@@ -649,7 +698,7 @@ async def _create_editor_session_core(
             raise HTTPException(status_code=503, detail=f"需求/bug MCP 权限签发失败: {exc}") from exc
     try:
         llm_config = await _editor_llm_config(editor, request, active_model, session)
-        mcps = _merge_mcp_config(editor.get("mcp_config") or [], mcp_overlay)
+        mcps = await _resolve_editor_mcps(editor, request, mcp_overlay)
         dispatch = await get_local_node_client().dispatch_session(
             editor.get("node_id"),
             {

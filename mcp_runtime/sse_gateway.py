@@ -189,6 +189,17 @@ async def _check_service_auth(service_name: str, token: str) -> None:
                 principal_id = getattr(task_row, "mcp_user_id", None)
         if principal_id is not None and await _granted_via_service(principal_id):
             return
+        if target_type == "user" and target_id:
+            # editor 会话的 user identity token：无 principal，按用户级授权判权——
+            # sse/custom 服务走 can_use_service（与编辑器 create/update 校验同源）；
+            # 内置工具服务直接放行——实例范围（哪个浏览器/邮箱/设备）由插件 driver
+            # resolve_identity_to_principal 返回 None → 走 owner 全量路径收窄。
+            svc = await mcp_plugin_store.get_service_by_name(service_name)
+            if svc and svc.get("id") is not None:
+                if await mcp_plugin_store.can_use_service(
+                    user_id=str(target_id), service_id=int(svc["id"]),
+                ):
+                    return
         # Session-scoped internal tools (issue-workflow / review-result) use an
         # identity token. The plugin itself narrows target_type/target_id to one
         # task / one review event and derives the issue from that task, so the

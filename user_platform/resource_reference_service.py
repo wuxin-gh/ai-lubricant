@@ -404,6 +404,73 @@ def _mcp_service_wire_spec(
     return _legacy_full_wire_spec(service, name=name)
 
 
+async def normalize_mcp_bindings(
+    user_id: str,
+    team_id: str,
+    bindings: list[dict] | None,
+) -> list[dict]:
+    """把 MCP 绑定列表规范化成可安全持久化的绑定形态（service_id / resource_id），
+
+    编辑器会话无 principal，服务选择直接落 editor 行的 mcp_config 列；落 spec（含
+    网关 token 或上游密钥）等于把凭证写进 DB，不安全。本函数只做授权校验 + 归一：
+
+    - ``{service_id}`` 直绑：校验 can_use_service，原样保留。
+    - ``{resource_id}`` 团队引用：校验可见，原样保留。
+    - legacy 全量 spec（带 name 但无 service_id/resource_id）：按 name 反查 mcp_services
+      行，转成 ``{service_id}``；查不到或未授权 → 报错（拒绝静默落垃圾 spec）。
+    - 纯无名 / 既非绑定又非 spec → 报错。
+
+    不产 wire spec、不签 token——那两步在派发/hot-resync 时现做（见
+    resolve_reference_specs + identity_token）。
+    """
+    import mcp_plugin_store
+
+    allowed = {row["id"]: row for row in await visible_references(user_id, team_id, "mcp")}
+    out: list[dict] = []
+    for binding in bindings or []:
+        if not isinstance(binding, dict):
+            continue
+        service_id_raw = binding.get("service_id")
+        if service_id_raw is not None and str(service_id_raw).strip():
+            try:
+                service_id = int(service_id_raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"mcp_service_not_found:{service_id_raw}")
+            if not await mcp_plugin_store.can_use_service(user_id=str(user_id), service_id=service_id):
+                raise ValueError(f"mcp_not_authorized:{service_id}")
+            out.append({"service_id": service_id})
+            continue
+        resource_id = str(binding.get("resource_id") or binding.get("id") or "")
+        if resource_id and resource_id in allowed:
+            out.append({"resource_id": resource_id})
+            continue
+        # legacy 全量 spec：按 name 反查成 service_id 绑定（迁移旧数据用）。
+        name = str(binding.get("name") or "").strip()
+        if name:
+            service = await mcp_plugin_store.get_service_by_name(name)
+            if not service or service.get("id") is None:
+                raise ValueError(f"mcp_service_not_found_by_name:{name}")
+            sid = int(service["id"])
+            if not await mcp_plugin_store.can_use_service(user_id=str(user_id), service_id=sid):
+                raise ValueError(f"mcp_not_authorized:{sid}")
+            out.append({"service_id": sid})
+            continue
+        if resource_id:
+            # resource_id 形态但不在可见集合 → 显式拒绝，不静默落垃圾。
+            raise ValueError(f"resource_not_granted:{resource_id}")
+        raise ValueError("mcp_binding_invalid:missing service_id/resource_id/name")
+    # 去重（同 service_id 多次 = 一条）。
+    seen: set[str] = set()
+    deduped: list[dict] = []
+    for b in out:
+        key = f"{b.get('service_id') or b.get('resource_id')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(b)
+    return deduped
+
+
 def _legacy_full_wire_spec(service: dict, *, name: str = "") -> dict:
     """Deprecated: copy the row's own url/headers into the node spec.
 
