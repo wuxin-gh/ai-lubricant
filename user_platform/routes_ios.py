@@ -7,6 +7,7 @@ prepare/renew/reinstall，轮询 job 进度，取消 job。
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -29,6 +30,13 @@ class CreateSigningProfileReq(BaseModel):
     # For asc: p8_key, key_id, issuer_id, team_id
     # For p12: p12_base64, p12_password, mobileprovision_base64
     secret_data: dict[str, Any]
+
+
+class UpdateSigningProfileReq(BaseModel):
+    name: str
+    # 提供 = 整包替换材料（p12 需两个文件都传 + 密码）；省略 = 只改名、保留现有材料。
+    # p12 材料过期后原地换（id 不变），设备绑定 signing_profile_id 链不断。
+    secret_data: dict[str, Any] | None = None
 
 
 class WdaJobRequest(BaseModel):
@@ -151,9 +159,57 @@ async def _owned_device(resource_id: int, user: User) -> dict:
 
 # ── 签名配置管理 ──────────────────────────────────────────────────────────────
 
+
+def _enrich_profile(row: dict, *, now: datetime | None = None) -> dict:
+    """剥掉 secret_data 并计算签名配置的展示元数据（status/expiry/team_id）。
+
+    p12 现解析 secret_data 里的 mobileprovision：ExpirationDate 决定 status
+    （已过期 / ≤3天即将过期 / 可用；存量脏数据解析失败回退 unknown）；asc 的 p8
+    无自然过期，恒 valid。服务端统一算，前端只渲染不重复日期逻辑。
+    """
+    from server import ios_store
+
+    kind = str(row.get("kind") or "")
+    out: dict[str, Any] = {
+        "id": row.get("id"),
+        "owner_user_id": row.get("owner_user_id"),
+        "name": row.get("name"),
+        "kind": kind,
+        "created_at": row.get("created_at"),
+        "expires_at": None,
+        "team_id": None,
+        "profile_name": None,
+        "status": "valid",
+    }
+    secret = row.get("secret_data") or {}
+    if kind == "asc":
+        out["team_id"] = str(secret.get("team_id") or "") or None
+        return out
+    if kind != "p12":
+        return out
+    meta = ios_store.parse_mobileprovision_metadata(
+        str(secret.get("mobileprovision_base64") or "")
+    )
+    if meta is None:
+        out["status"] = "unknown"
+        return out
+    out["expires_at"] = meta["expires_at"]
+    out["team_id"] = meta["team_id"] or None
+    out["profile_name"] = meta["profile_name"] or None
+    exp = datetime.fromisoformat(meta["expires_at"])
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    if now > exp:
+        out["status"] = "expired"
+    elif now + timedelta(days=3) >= exp:
+        out["status"] = "expiring"
+    return out
+
+
 @router.post("/signing-profiles")
 async def create_signing_profile(body: CreateSigningProfileReq, user: User = Depends(get_current_user)) -> dict:
-    """上传签名配置（asc p8 / p12+mobileprovision）。"""
+    """上传签名配置（asc p8 / p12+mobileprovision），返回富化展示元数据。"""
     from server import ios_store
 
     if not body.name.strip():
@@ -167,11 +223,23 @@ async def create_signing_profile(body: CreateSigningProfileReq, user: User = Dep
         missing = required - set(body.secret_data.keys())
         if missing:
             raise HTTPException(status_code=400, detail=f"ASC 配置缺少字段: {', '.join(missing)}")
-    elif body.kind == "p12":
+    else:  # p12
         required = {"p12_base64", "p12_password", "mobileprovision_base64"}
         missing = required - set(body.secret_data.keys())
         if missing:
             raise HTTPException(status_code=400, detail=f"P12 配置缺少字段: {', '.join(missing)}")
+        # 入门口拦脏数据：mobileprovision 必须可解析（之后列表 status 恒可算；
+        # 存量脏数据行由 _enrich_profile 回退 unknown，不再兜底入库）。
+        if (
+            ios_store.parse_mobileprovision_metadata(
+                str(body.secret_data.get("mobileprovision_base64") or "")
+            )
+            is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="mobileprovision 无法解析，可能不是有效的描述文件",
+            )
 
     try:
         profile = await ios_store.create_signing_profile(
@@ -179,16 +247,64 @@ async def create_signing_profile(body: CreateSigningProfileReq, user: User = Dep
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return profile
+    # store 返回行不含 secret_data——把本次材料塞回内存供富化（不落响应）。
+    profile["secret_data"] = body.secret_data
+    return _enrich_profile(profile)
 
 
 @router.get("/signing-profiles")
 async def list_signing_profiles(user: User = Depends(get_current_user)) -> dict:
-    """列出当前用户的所有签名配置（不含 secret_data）。"""
+    """列出当前用户的所有签名配置（含 status/expiry，绝不含 secret_data）。"""
     from server import ios_store
 
-    profiles = await ios_store.list_signing_profiles(str(user.id))
-    return {"profiles": profiles}
+    rows = await ios_store.list_signing_profiles(str(user.id), include_secret=True)
+    return {"profiles": [_enrich_profile(r) for r in rows]}
+
+
+@router.put("/signing-profiles/{profile_id}")
+async def update_signing_profile(
+    profile_id: int, body: UpdateSigningProfileReq, user: User = Depends(get_current_user)
+) -> dict:
+    """更新签名配置：只改名，或原地整包替换材料（id 不变）。
+
+    p12 材料过期后只能原地换——删了重建会换 id，设备绑定的 signing_profile_id
+    会立即失效（自动续签报 signing_profile_missing）。asc 同理（key 被吊销换新）。
+    """
+    from server import ios_store
+
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="签名配置名称必填")
+
+    existing = await ios_store.get_signing_profile(profile_id, str(user.id))
+    if not existing:
+        raise HTTPException(status_code=404, detail="签名配置不存在")
+
+    secret_data = body.secret_data
+    if secret_data is not None:
+        kind = str(existing.get("kind") or "")
+        if kind == "asc":
+            required = {"p8_key", "key_id", "issuer_id", "team_id"}
+        else:
+            required = {"p12_base64", "p12_password", "mobileprovision_base64"}
+        missing = required - set(secret_data.keys())
+        if missing:
+            raise HTTPException(status_code=400, detail=f"配置缺少字段: {', '.join(missing)}")
+        if kind == "p12" and (
+            ios_store.parse_mobileprovision_metadata(
+                str(secret_data.get("mobileprovision_base64") or "")
+            )
+            is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="mobileprovision 无法解析，可能不是有效的描述文件",
+            )
+
+    updated = await ios_store.update_signing_profile(profile_id, str(user.id), name, secret_data)
+    if not updated:
+        raise HTTPException(status_code=404, detail="签名配置不存在")
+    return _enrich_profile(updated)
 
 
 @router.delete("/signing-profiles/{profile_id}")
