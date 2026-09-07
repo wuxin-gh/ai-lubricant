@@ -218,6 +218,16 @@ class NodeClient:
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
         return await self._rpc("ManageEditor", {"nodeId": node_id, "editor": editor, "action": action})
 
+    async def install_host_tool(
+        self, node_id: str, tool: str, *, target: dict | None = None
+    ) -> dict[str, Any]:
+        """InstallHostTool：让在线节点安装宿主级运行依赖（当前仅 nodejs）。
+
+        下载 URL/sha/代理三字段与 runtime 升级的 ``target`` 同构，由数据侧
+        （node_upgrade_targets.resolve_proxy + 版本/镜像配置）解析好再下发。
+        """
+        return await self._rpc("InstallHostTool", {"nodeId": node_id, "tool": tool, "target": target})
+
     async def list_node_environments(self, node_id: str) -> list[dict[str, Any]]:
         """List the named shared environments owned by a node (server ledger)."""
         resp = await self._rpc("ListNodeEnvironments", {"nodeId": node_id})

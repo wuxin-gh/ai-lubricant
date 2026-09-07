@@ -76,6 +76,7 @@ async def init_database() -> None:
     # index be created. Existing DBs are idempotent via IF NOT EXISTS.
     await _ensure_task_event_message_index()
     await _ensure_task_event_seq_sequence()
+    await _migrate_system_env_identity()
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
@@ -197,6 +198,57 @@ async def _ensure_task_event_message_index() -> None:
         "ON mc_task_events (task_id, client_message_id) "
         "WHERE client_message_id IS NOT NULL;"
     )
+
+
+async def _migrate_system_env_identity() -> None:
+    """Widen the system-env snapshot's unique key to include ``provider``.
+
+    The node reports MCP entries keyed (provider, name) on purpose — the same
+    server name in two editors' configs is two capabilities, because each
+    runtime loads its own definition — but the table's old constraint was
+    UNIQUE (node_id, kind, name). An operator with e.g. a mis-nested
+    ``mcpServers`` key in two editors' configs therefore failed refresh with a
+    duplicate-key 500. Swap the stale 3-column constraint for the model's
+    4-column one. No cleanup pass is needed: rows unique on the narrower key
+    are trivially unique on the wider one. Idempotent by matching constraint
+    *definitions*, not names — Tortoise generates a different hash per field
+    set, and fresh databases already get the 4-column one from the model.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    table = "mc_node_system_env_entries"
+    exists = await conn.execute_query_dict(
+        "SELECT 1 FROM information_schema.tables WHERE table_name = $1", [table]
+    )
+    if not exists:
+        return  # table not created yet; generate_schemas will build it with the model's key
+    constraints = await conn.execute_query_dict(
+        "SELECT conname AS name, pg_get_constraintdef(oid) AS def "
+        "FROM pg_constraint "
+        f"WHERE conrelid = to_regclass('{table}') AND contype = 'u'"
+    )
+
+    def columns(defn: str) -> set[str]:
+        inner = defn[defn.find("(") + 1 : defn.rfind(")")]
+        return {c.strip().strip('"') for c in inner.split(",")}
+
+    for row in constraints:
+        if columns(row["def"]) == {"node_id", "kind", "name"}:
+            await conn.execute_script(f'ALTER TABLE {table} DROP CONSTRAINT "{row["name"]}";')
+            logger.info(
+                "[user-platform] dropped stale system-env unique constraint {}",
+                row["name"],
+            )
+    if not any(
+        columns(row["def"]) == {"node_id", "kind", "provider", "name"}
+        for row in constraints
+    ):
+        await conn.execute_script(
+            f"ALTER TABLE {table} ADD CONSTRAINT uid_mc_node_sys_env_provider "
+            "UNIQUE (node_id, kind, provider, name);"
+        )
+        logger.info("[user-platform] system-env snapshot key widened to include provider")
 
 
 async def _ensure_task_event_seq_sequence() -> None:

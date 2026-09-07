@@ -33,6 +33,7 @@ from typing import Any
 import aiohttp
 
 from . import config as mp_config
+from ..git_clients import github_rate_limit_message, is_rate_limit_error
 
 _FETCH_TIMEOUT = aiohttp.ClientTimeout(total=60)
 # git-trees 递归返回量封顶：超出只标 truncated 照解析（部分树也认得出 SKILL.md/.mcp.json）。
@@ -78,6 +79,17 @@ async def _gh_get_json(url: str, *, proxy_id: str = "") -> Any:
 
     ``proxy_id``：本源专用代理（留空回落 mp_config.settings.proxy_id 全局）。
     """
+    return await get_json(url, proxy_id=proxy_id)
+
+
+async def get_json(url: str, *, proxy_id: str = "") -> Any:
+    """Public wrapper of the probe's GitHub GET (same proxy + token path).
+
+    For new callers outside the probe that need a one-off GitHub API read with
+    the marketplace's outbound proxy and optional ``MARKETPLACE_GITHUB_TOKEN``
+    (e.g. resolving the HEAD commit sha when pinning a reference). Raises
+    ``RuntimeError(f"HTTP {status}")`` on ``>= 400`` so callers can branch on 404.
+    """
     from providers.proxy_manager import get_proxy_manager
 
     manager = get_proxy_manager()
@@ -86,15 +98,36 @@ async def _gh_get_json(url: str, *, proxy_id: str = "") -> Any:
         timeout=_FETCH_TIMEOUT, proxy_config_id=(proxy_id or mp_config.settings.proxy_id or None),
     )
     if resp.status >= 400:
+        text = await resp.text()
+        rate_limited = github_rate_limit_message(resp, text)
+        if rate_limited:
+            raise RuntimeError(rate_limited)
         raise RuntimeError(f"HTTP {resp.status}")
     return await resp.json()
 
 
+async def fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "") -> str | None:
+    """Public wrapper of the probe's single-file Contents API fetch.
+
+    Used by the 项目提示词 GitHub 识别 flow to pull a recognized prompt file's
+    text (AGENTS.md / markdown) into the prompt editor once, on explicit user
+    action — the prompt stores inline content by design. Same 256KB cap and
+    proxy/token path as the probe itself.
+    """
+    return await _gh_fetch_text(full_name, path, ref, proxy_id=proxy_id)
+
+
 async def _gh_fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "") -> str | None:
-    """取单个文件文本（Contents API，base64）。>1MB 无 content 字段 / 解不出 → None。"""
+    """取单个文件文本（Contents API，base64）。>1MB 无 content 字段 / 解不出 → None。
+
+    限流错误向上重抛（不再吞成 None）：配额耗尽时继续逐文件拉取只会徒增 403，
+    由 probe_repo_shape 统一兜成 ``{"error": ...}`` 停住本轮探测。
+    """
     try:
         meta = await _gh_get_json(f"https://api.github.com/repos/{full_name}/contents/{path}?ref={ref}", proxy_id=proxy_id)
-    except RuntimeError:
+    except RuntimeError as exc:
+        if is_rate_limit_error(exc):
+            raise
         return None
     if not isinstance(meta, dict) or meta.get("encoding") != "base64":
         return None

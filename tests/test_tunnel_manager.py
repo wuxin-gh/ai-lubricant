@@ -62,7 +62,13 @@ def _binding(local_port=8000, allocated="30001") -> TunnelBinding:
     b.local_host = "127.0.0.1"
     b.local_port = local_port
     b.allocated_value = allocated
+    b.proxy_name = None
+    b.remote_port = None
     return b
+
+
+async def fake_noop_notify(*, runtime_id=None, target_id=None):
+    return None
 
 
 # ── config validation ──────────────────────────────────────────────────────
@@ -77,6 +83,23 @@ def test_validate_frpc_requires_server_addr():
 def test_validate_frpc_requires_port_range():
     with pytest.raises(svc.TunnelServiceError):
         svc._validate_scheme_config("frpc", {"server_addr": "h", "port_range": [1]})
+
+
+def test_validate_frpc_port_range_now_optional():
+    """port_range 选填:不写或写零值 [0, 0] 都视为「不限端口」。"""
+    cfg = {"server_addr": "h"}
+    svc._validate_scheme_config("frpc", cfg)  # no raise, key stays absent
+    assert "port_range" not in cfg
+    cfg = {"server_addr": "h", "port_range": [0, 0]}
+    svc._validate_scheme_config("frpc", cfg)  # stale [0,0] self-heals → dropped
+    assert "port_range" not in cfg
+
+
+def test_validate_frpc_rejects_inverted_port_range():
+    with pytest.raises(svc.TunnelServiceError):
+        svc._validate_scheme_config(
+            "frpc", {"server_addr": "h", "port_range": [30100, 30000]}
+        )
 
 
 def test_validate_cloudflared_quick_ok():
@@ -214,6 +237,61 @@ async def test_allocate_frpc_picks_first_free_port(db):
 
 
 @pytest.mark.asyncio
+async def test_allocate_without_port_range_is_rejected(db):
+    """Range-less scheme never auto-allocates; the binding must name its port."""
+    scheme = _scheme("frpc", {"server_addr": "10.0.0.8"})
+    with pytest.raises(alloc.AllocationError) as exc:
+        await alloc.allocate(scheme)
+    assert "port_range" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_allocate_treats_stale_zero_range_as_unset(db):
+    """A stored [0, 0] (old front-end empty submission) behaves like no range."""
+    scheme = _scheme("frpc", {"server_addr": "10.0.0.8", "port_range": [0, 0]})
+    with pytest.raises(alloc.AllocationError):
+        await alloc.allocate(scheme)
+
+
+@pytest.mark.asyncio
+async def test_create_binding_on_rangeless_scheme_requires_remote_port(db, monkeypatch):
+    """Create without remote_port on a range-less scheme is invalid_argument."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000},
+        enabled=True,
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    with pytest.raises(svc.TunnelServiceError) as exc:
+        await svc.create_binding(
+            str(scheme.user_id), scheme_id=str(scheme.id),
+            node_id=svc.MAIN_SERVICE_TARGET, local_port=8000,
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_binding_on_rangeless_scheme_with_remote_port_ok(db, monkeypatch):
+    """A range-less scheme works fine when every binding names its port."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "domain": "t.example.com"},
+        enabled=True,
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    row = await svc.create_binding(
+        str(scheme.user_id), scheme_id=str(scheme.id),
+        node_id=svc.MAIN_SERVICE_TARGET, local_port=8000, remote_port=12345,
+    )
+    assert row["public_addr"] == "t.example.com:12345"
+    assert row["allocated_value"] is None
+
+
+@pytest.mark.asyncio
 async def test_allocate_frpc_prefers_public_domain(db):
     """Public display uses domain; client connection still uses server_addr."""
     scheme = _scheme(
@@ -301,6 +379,194 @@ def test_npc_conf_contains_vkey_when_token_set():
 def test_npc_conf_omits_vkey_when_no_token():
     conf = dispatch._npc_conf(_binding(), _scheme("npc", {"server_addr": "nps", "server_port": 8024}))
     assert "vkey=" not in conf
+
+
+# ── frpc user + proxy name / remote_port overrides ─────────────────────────
+
+
+def test_frpc_toml_emits_user_when_set():
+    conf = dispatch._frpc_group_toml(
+        [_binding()],
+        _scheme("frpc", {"server_addr": "h", "server_port": 7000, "user": "ops"}),
+    )
+    assert 'user = "ops"' in conf
+
+
+def test_frpc_toml_omits_user_when_absent():
+    conf = dispatch._frpc_group_toml(
+        [_binding()],
+        _scheme("frpc", {"server_addr": "h", "server_port": 7000}),
+    )
+    assert "user =" not in conf
+
+
+def test_frpc_toml_uses_proxy_name_override():
+    b = _binding()
+    b.proxy_name = "web"
+    conf = dispatch._frpc_group_toml([b], _scheme("frpc", {"server_addr": "h", "server_port": 7000}))
+    assert 'name = "web"' in conf
+    assert f'tunnel-{b.id}' not in conf
+
+
+def test_frpc_toml_falls_back_to_tunnel_id_name():
+    conf = dispatch._frpc_group_toml([_binding()], _scheme("frpc", {"server_addr": "h", "server_port": 7000}))
+    assert 'name = "tunnel-' in conf
+
+
+def test_frpc_toml_uses_remote_port_override():
+    b = _binding(allocated="30001")
+    b.remote_port = 40000
+    conf = dispatch._frpc_group_toml([b], _scheme("frpc", {"server_addr": "h", "server_port": 7000}))
+    assert "remotePort = 40000" in conf
+    assert "remotePort = 30001" not in conf
+
+
+def test_npc_conf_uses_remote_port_override():
+    b = _binding(allocated="30001")
+    b.remote_port = 40000
+    conf = dispatch._npc_conf(b, _scheme("npc", {"server_addr": "nps", "server_port": 8024}))
+    assert "remote_port=40000" in conf
+    assert "remote_port=30001" not in conf
+
+
+def test_validate_frpc_accepts_safe_user():
+    cfg = {"server_addr": "h", "port_range": [1, 2], "user": "ops.name-1"}
+    svc._validate_scheme_config("frpc", cfg)
+    assert cfg["user"] == "ops.name-1"
+
+
+def test_validate_frpc_rejects_bad_user_charset():
+    with pytest.raises(svc.TunnelServiceError):
+        svc._validate_scheme_config(
+            "frpc", {"server_addr": "h", "port_range": [1, 2], "user": 'ops"; rm'}
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_binding_with_remote_port_skips_allocation(db, monkeypatch):
+    """An explicit remote_port is the deterministic address; no pool allocation."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+
+    async def fail_allocate(_scheme):
+        raise AssertionError("allocate must not run with an explicit remote_port")
+
+    monkeypatch.setattr(svc, "allocate", fail_allocate)
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    row = await svc.create_binding(
+        str(scheme.user_id), scheme_id=str(scheme.id),
+        node_id=svc.MAIN_SERVICE_TARGET, local_port=8000,
+        proxy_name="web", remote_port=40000,
+    )
+    assert row["remote_port"] == 40000
+    assert row["proxy_name"] == "web"
+    assert row["allocated_value"] is None
+    assert row["public_addr"] == "h:40000"
+
+
+@pytest.mark.asyncio
+async def test_create_binding_remote_port_collision_rejected(db, monkeypatch):
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+    await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        allocated_value="40000", desired_state="running",
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    with pytest.raises(svc.TunnelServiceError) as exc:
+        await svc.create_binding(
+            str(scheme.user_id), scheme_id=str(scheme.id),
+            node_id=svc.MAIN_SERVICE_TARGET, local_port=8001, remote_port=40000,
+        )
+    assert exc.value.code == "in_use"
+
+
+@pytest.mark.asyncio
+async def test_create_binding_proxy_name_collision_rejected(db, monkeypatch):
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+    await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        proxy_name="web", desired_state="running",
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    with pytest.raises(svc.TunnelServiceError) as exc:
+        await svc.create_binding(
+            str(scheme.user_id), scheme_id=str(scheme.id),
+            node_id=svc.MAIN_SERVICE_TARGET, local_port=8001, proxy_name="web",
+        )
+    assert exc.value.code == "in_use"
+
+
+@pytest.mark.asyncio
+async def test_update_binding_remote_port_recomputes_public_addr(db, monkeypatch):
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={
+            "server_addr": "h", "server_port": 7000, "port_range": [30000, 30010],
+            "domain": "tunnel.example.com",
+        },
+        enabled=True,
+    )
+    binding = await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        allocated_value="30000", public_addr="tunnel.example.com:30000",
+        desired_state="running", client_status="running",
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    result = await svc.update_binding(
+        str(scheme.user_id), str(binding.id), scheme_id=str(scheme.id),
+        node_id="__main__", local_port=8000, remote_port=41000,
+    )
+    assert result["remote_port"] == 41000
+    assert result["allocated_value"] is None
+    assert result["public_addr"] == "tunnel.example.com:41000"
+
+
+@pytest.mark.asyncio
+async def test_update_binding_empty_remote_port_keeps_current(db, monkeypatch):
+    """Edit with no remote_port keeps the pool allocation and its address."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+    binding = await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        allocated_value="30000", public_addr="h:30000",
+        desired_state="running", client_status="running",
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    result = await svc.update_binding(
+        str(scheme.user_id), str(binding.id), scheme_id=str(scheme.id),
+        node_id="__main__", local_port=9000,
+    )
+    assert result["remote_port"] is None
+    assert result["allocated_value"] == "30000"
+    assert result["public_addr"] == "h:30000"
 
 
 def test_ensure_binary_script_uses_configured_url_and_sha():

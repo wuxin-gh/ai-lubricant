@@ -31,7 +31,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from ..git_clients import GitClientError, _HTTP_TIMEOUT
+from ..git_clients import GitClientError, _HTTP_TIMEOUT, github_rate_limit_message
 from .config import MarketplaceSettings
 
 # ── 进程内读缓存 ──────────────────────────────────────────────────────────────
@@ -173,7 +173,9 @@ class MarketplaceGitHub:
         if resp.status >= 400:
             if resp.status == 404:
                 _cache_put(key, None, "")
-            raise GitClientError(f"GET {path} returned HTTP {resp.status}")
+                raise GitClientError(f"GET {path} returned HTTP 404")
+            text = await resp.text()
+            _raise_github_error(resp, f"GET {path} returned HTTP {resp.status}", text)
         body = await resp.json()
         if not isinstance(body, dict) or body.get("type") != "file":
             raise GitClientError(f"{path} 不是文件")
@@ -204,7 +206,8 @@ class MarketplaceGitHub:
         if resp.status == 404:
             return None
         if resp.status >= 400:
-            raise GitClientError(f"GET {path} returned HTTP {resp.status}")
+            text = await resp.text()
+            _raise_github_error(resp, f"GET {path} returned HTTP {resp.status}", text)
         body = await resp.json()
         if not isinstance(body, dict) or body.get("type") != "file":
             raise GitClientError(f"{path} 不是文件")
@@ -231,7 +234,7 @@ class MarketplaceGitHub:
         )
         if resp.status >= 400:
             text = await resp.text()
-            raise GitClientError(f"PUT {path} returned HTTP {resp.status}: {text[:300]}")
+            _raise_github_error(resp, f"PUT {path} returned HTTP {resp.status}: {text[:300]}", text)
         _cache_invalidate(_cache_key(self._settings, path))
 
     async def write_bytes(self, path: str, data: bytes, message: str) -> None:
@@ -258,7 +261,7 @@ class MarketplaceGitHub:
         )
         if resp.status >= 400:
             text = await resp.text()
-            raise GitClientError(f"PUT {path} returned HTTP {resp.status}: {text[:300]}")
+            _raise_github_error(resp, f"PUT {path} returned HTTP {resp.status}: {text[:300]}", text)
         _cache_invalidate(_cache_key(self._settings, path))
 
     async def delete_file(self, path: str, message: str) -> bool:
@@ -275,7 +278,7 @@ class MarketplaceGitHub:
         resp = await self._request("DELETE", url, headers=_headers(self._settings.github_token), json_body=body)
         if resp.status >= 400 and resp.status != 404:
             text = await resp.text()
-            raise GitClientError(f"DELETE {path} returned HTTP {resp.status}: {text[:300]}")
+            _raise_github_error(resp, f"DELETE {path} returned HTTP {resp.status}: {text[:300]}", text)
         if resp.status < 400:
             _cache_invalidate(_cache_key(self._settings, path))
         return resp.status < 400
@@ -284,6 +287,18 @@ class MarketplaceGitHub:
 # ── GitHub Releases API ────────────────────────────────────────────────────────
 # 程序发行（节点、移动端 App、设备控制 App）使用独立仓库的 GitHub Releases 存储二进制，
 # 不再入仓（git blob）。以下函数操作 Releases API，创建 Release、上传 assets。
+
+
+def _raise_github_error(resp: Any, fallback: str, body: str = "") -> None:
+    """限流→直白原因 + 恢复时间；其余按调用方给的文案抛。
+
+    限流消息以 ``RATE_LIMIT_PREFIX`` 开头，调用方无需自行拼接。
+    """
+    rate_limited = github_rate_limit_message(resp, body)
+    if rate_limited:
+        raise GitClientError(rate_limited)
+    raise GitClientError(fallback)
+
 
 
 async def create_release(
@@ -326,7 +341,7 @@ async def create_release(
         ) as resp:
             if resp.status not in (200, 201):
                 text = await resp.text()
-                raise GitClientError(f"create_release failed: HTTP {resp.status} {text[:300]}")
+                _raise_github_error(resp, f"create_release failed: HTTP {resp.status} {text[:300]}", text)
             return await resp.json()
 
 
@@ -360,7 +375,7 @@ async def upload_release_asset(
         "User-Agent": "ai-lubricant-marketplace",
     }
 
-    async def _post() -> tuple[int, dict | str]:
+    async def _post() -> tuple[int, Any, Any]:
         async with _http_session() as session:
             async with session.post(
                 url,
@@ -369,20 +384,20 @@ async def upload_release_asset(
                 timeout=aiohttp.ClientTimeout(total=300),
             ) as resp:
                 if resp.status not in (200, 201):
-                    return resp.status, await resp.text()
-                return resp.status, await resp.json()
+                    return resp.status, await resp.text(), resp
+                return resp.status, await resp.json(), resp
 
-    status, payload = await _post()
+    status, payload, resp = await _post()
     if status == 422:
         # 同名 asset 已存在：删旧传新（找不到 release/asset 就原样报错）。
         ids = _parse_release_ids(base_url)
         if ids is not None:
             owner, repo, release_id = ids
             if await _delete_release_asset_by_name(owner, repo, token, release_id, filename):
-                status, payload = await _post()
+                status, payload, resp = await _post()
     if status not in (200, 201):
-        raise GitClientError(f"upload_release_asset {filename} failed: HTTP {status} {str(payload)[:300]}")
-    return payload  # type: ignore[return-value]
+        _raise_github_error(resp, f"upload_release_asset {filename} failed: HTTP {status} {str(payload)[:300]}", str(payload))
+    return payload
 
 
 def _parse_release_ids(base_url: str) -> tuple[str, str, str] | None:
@@ -418,7 +433,7 @@ async def get_release_by_id(owner: str, repo: str, token: str, release_id: str) 
                 return None
             if resp.status != 200:
                 text = await resp.text()
-                raise GitClientError(f"get_release_by_id {release_id} failed: HTTP {resp.status} {text[:300]}")
+                _raise_github_error(resp, f"get_release_by_id {release_id} failed: HTTP {resp.status} {text[:300]}", text)
             return await resp.json()
 
 
@@ -466,7 +481,7 @@ async def get_release_by_tag(owner: str, repo: str, token: str, tag: str) -> dic
                 return None
             if resp.status != 200:
                 text = await resp.text()
-                raise GitClientError(f"get_release_by_tag {tag} failed: HTTP {resp.status} {text[:300]}")
+                _raise_github_error(resp, f"get_release_by_tag {tag} failed: HTTP {resp.status} {text[:300]}", text)
             return await resp.json()
 
 
@@ -485,5 +500,5 @@ async def get_latest_release(owner: str, repo: str, token: str = "") -> dict | N
                 return None
             if resp.status != 200:
                 text = await resp.text()
-                raise GitClientError(f"get_latest_release failed: HTTP {resp.status} {text[:300]}")
+                _raise_github_error(resp, f"get_latest_release failed: HTTP {resp.status} {text[:300]}", text)
             return await resp.json()

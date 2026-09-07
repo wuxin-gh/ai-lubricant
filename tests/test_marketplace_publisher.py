@@ -381,3 +381,97 @@ def test_publish_node_versions_local_apply_includes_test_when_writable(invalidat
     assert client.json_files["node-releases/version.json"]["version"] == "1.0.0"
     # 本地 apply 那份 include test：3.0.0（测试版）当正常版纳入，version=3.0.0。
     assert applied and applied[0]["version"] == "3.0.0"
+
+
+# ── 榜单推送（module=leaderboard 走 outbox，worker 不碰 GitHub） ───────────────
+
+
+def _install_leaderboard(monkeypatch, results: dict[int, dict]):
+    """publish_items 桩：item_id -> {'bucket': published|skipped|failed}。"""
+    import marketplace_leaderboard_store as lb
+    import user_platform.marketplace.source_config as sc
+
+    calls: list[tuple] = []
+
+    async def fake_publish_items(item_ids, *, operator, require_verified=False):
+        calls.append((tuple(item_ids), operator, require_verified))
+        out: dict[str, list] = {"published": [], "skipped": [], "failed": []}
+        for i in item_ids:
+            r = results.get(i)
+            if r is None:
+                continue
+            out[r["bucket"]].append(r.get("payload", i))
+        return out
+
+    async def fake_source():
+        return {"leaderboard_require_verified": True}
+
+    monkeypatch.setattr(lb, "publish_items", fake_publish_items)
+    monkeypatch.setattr(sc, "get_source_config_async", fake_source)
+    return calls
+
+
+def test_publish_leaderboard_splits_done_and_failed(monkeypatch):
+    """逐 job 收口：published/skipped 归 done（幂等），failed 带 job_id 与首个原因；
+    require_verified 从榜单 source 配置读取并透传。"""
+    results = {
+        1: {"bucket": "published"},
+        2: {"bucket": "skipped"},
+        3: {"bucket": "failed", "payload": {"id": 3, "error": "上游未给出安装形态"}},
+    }
+    calls = _install_leaderboard(monkeypatch, results)
+    jobs = [
+        {"id": 11, "item_id": "1", "payload": {"operator": "admin"}},
+        {"id": 12, "item_id": "2", "payload": {}},
+        {"id": 13, "item_id": "3", "payload": {}},
+    ]
+    status, error, done, failed = asyncio.run(publisher.publish_leaderboard(jobs))
+    assert status == "ok"
+    assert sorted(done) == [11, 12]
+    assert failed == [13]
+    assert "上游未给出安装形态" in error
+    # 有 failed 也有 done：整体不算 failed（单条失败不影响其余条目），下轮只重试 failed。
+    assert calls and calls[0][2] is True  # require_verified 透传
+
+
+def test_publish_leaderboard_all_failed(monkeypatch):
+    results = {5: {"bucket": "failed", "payload": {"id": 5, "error": "门禁不过"}}}
+    _install_leaderboard(monkeypatch, results)
+    status, error, done, failed = asyncio.run(
+        publisher.publish_leaderboard([{"id": 15, "item_id": "5", "payload": {}}])
+    )
+    assert status == "failed"
+    assert done == []
+    assert failed == [15]
+    assert "门禁不过" in error
+
+
+def test_publish_once_routes_leaderboard_module(monkeypatch):
+    """module=leaderboard 的 job 走 publish_leaderboard 分支，不进 GitHub 渲染路径。"""
+    import marketplace_store as ms
+
+    jobs = [{"id": 11, "module": "leaderboard", "item_id": "1", "payload": {}}]
+    done_ids: list[int] = []
+    failed_calls: list[tuple] = []
+
+    async def fake_claim(limit):
+        return jobs
+
+    async def fake_mark_done(ids):
+        done_ids.extend(ids)
+
+    async def fake_mark_failed(ids, error):
+        failed_calls.append((ids, error))
+
+    async def fake_publish_leaderboard(module_jobs):
+        return ("ok", "", [j["id"] for j in module_jobs], [])
+
+    monkeypatch.setattr(ms, "claim_pending", fake_claim)
+    monkeypatch.setattr(ms, "mark_done", fake_mark_done)
+    monkeypatch.setattr(ms, "mark_failed", fake_mark_failed)
+    monkeypatch.setattr(publisher, "publish_leaderboard", fake_publish_leaderboard)
+
+    summary = asyncio.run(publisher.publish_once())
+    assert done_ids == [11]
+    assert failed_calls == []
+    assert summary["modules"]["leaderboard"]["status"] == "ok"

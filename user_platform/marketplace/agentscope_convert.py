@@ -162,7 +162,10 @@ async def sync_agentscope() -> dict:
                 name, description, content = _parse_skill_zip(zip_data)
                 category = str(it.get("category_label") or "")
                 tags = [str(t) for t in (it.get("tags") or []) if str(t).strip()]
-                summary = description or str(it.get("description") or "")
+                # 描述优先 API 列表里的 description（平台侧干净单行简介）；SKILL.md 的
+                # frontmatter description 可能是 YAML 多行块标量（description: | / >），
+                # naive 逐行解析会拆出 "|" 这种垃圾，只作兜底。
+                summary = str(it.get("description") or "").strip() or description
                 _log("upsert", f"[{idx}/{len(items)}] {code}：写入候选池（分类={category or '未分类'}）")
                 await lb_store.upsert_item({
                     "source": "agentscope",
@@ -186,8 +189,8 @@ async def sync_agentscope() -> dict:
                     "target_modules": ["skill"],
                     "install_spec": {
                         "skill": {
-                            "install_method": "github_clone",
-                            "ref": "main",
+                            "install_method": "direct_url",
+                            "download_url": f"{BASE}/api/v1/skills/{skill_id}/download",
                             "entries": [{"name": name or code, "path": "", "entry": "SKILL.md", "editors": list(ALL_EDITORS)}],
                         },
                     },

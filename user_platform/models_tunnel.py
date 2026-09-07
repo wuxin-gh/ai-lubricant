@@ -82,8 +82,14 @@ class TunnelBinding(Model):
     # Public address allocated from the scheme config. Null for cloudflared
     # quick mode until the client reports its trycloudflare domain.
     public_addr = fields.CharField(max_length=255, null=True)
-    # Allocated port (frpc/npc), for recycling on close.
+    # Allocated port (frpc/npc), for recycling on close. Null when the binding
+    # carries a user-chosen remote_port instead of an auto-allocated one.
     allocated_value = fields.CharField(max_length=128, null=True)
+    # User-chosen overrides (frpc/npc, optional): frpc proxy name in the
+    # generated config (falls back to "tunnel-{id}") and remote port (falls
+    # back to allocated_value from the scheme's port range).
+    proxy_name = fields.CharField(max_length=128, null=True)
+    remote_port = fields.IntField(null=True)
 
     # Per-binding provider resources (managed cloudflared: dns_record_id).
     # The shared tunnel_id belongs to TunnelRuntime.provider_ref.

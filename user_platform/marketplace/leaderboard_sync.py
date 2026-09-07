@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -25,6 +26,7 @@ import aiohttp
 from loguru import logger
 
 from . import config as mp_config
+from ..git_clients import github_rate_limit_message, is_rate_limit_error
 from .source_config import (
     DEFAULT_LEADERBOARD_BOARDS,
     DEFAULT_LEADERBOARD_REPO,
@@ -111,6 +113,10 @@ async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str, *, 
         url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=pid
     )
     if resp.status >= 400:
+        text = await resp.text()
+        rate_limited = github_rate_limit_message(resp, text)
+        if rate_limited:
+            raise RuntimeError(rate_limited)
         raise RuntimeError(f"GET {path} HTTP {resp.status}")
     meta = await resp.json()
     if not isinstance(meta, dict):
@@ -125,6 +131,10 @@ async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str, *, 
         url=blob_url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=pid
     )
     if resp.status >= 400:
+        text = await resp.text()
+        rate_limited = github_rate_limit_message(resp, text)
+        if rate_limited:
+            raise RuntimeError(rate_limited)
         raise RuntimeError(f"GET blob {blob_sha[:8]} HTTP {resp.status}")
     blob = await resp.json()
     content = blob.get("content") if isinstance(blob, dict) else None
@@ -143,6 +153,65 @@ def _parse_ts(value: Any) -> datetime | None:
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
+        return None
+
+
+# ── 探针复用与预算护栏 ───────────────────────────────────────────────────────
+# 探针（git-trees + contents，每条 1-10 次 API）是配额大头：一轮全量同步轻易打穿
+# 认证 5000 次/小时，把上传/发布挤成 403。三道防线：没变化的条目零网络复用上轮
+# 探针；探针前查免费端点 /rate_limit，余量不足只同步元数据；真撞限流由熔断停轮。
+
+
+def _probe_reuse_max_age_days() -> float:
+    """探针复用的年龄上限（天）。0 = 永不复用、每轮全量重探（兜底逃生门）。"""
+    try:
+        return max(0.0, float(os.getenv("LEADERBOARD_PROBE_MAX_AGE_DAYS", "7")))
+    except ValueError:
+        return 7.0
+
+
+def _probe_min_budget() -> int:
+    """探针前要求的最小 API 余量；低于则本轮不新探（元数据同步照常）。"""
+    try:
+        return max(0, int(os.getenv("LEADERBOARD_PROBE_MIN_BUDGET", "500")))
+    except ValueError:
+        return 500
+
+
+def _probe_reusable(hint: dict | None, external: dict) -> bool:
+    """上轮探针能否零网络复用：上游 ``updated_at`` 没变 + 探针健康 + 未超龄。
+
+    探针结果是 repo 状态的纯函数——上游没动就没有信息可刷新；上游真动而榜单
+    ``updated_at`` 滞后的，由年龄上限兜底（超龄强制重探）。
+    """
+    if not isinstance(hint, dict):
+        return False
+    if hint.get("probe_error"):
+        return False  # 上轮探针失败（含限流）的条目永远重试
+    if _probe_reuse_max_age_days() <= 0:
+        return False
+    ts = _parse_ts(hint.get("fetched_at"))
+    if ts is None:
+        return False
+    if (datetime.now(timezone.utc) - ts).total_seconds() > _probe_reuse_max_age_days() * 86400:
+        return False
+    return str(hint.get("upstream_updated_at") or "") == str(external.get("upstream_updated_at") or "")
+
+
+async def _probe_budget_remaining(proxy_id: str) -> int | None:
+    """查 GitHub core 配额余量。``/rate_limit`` 是免费端点（不计配额）。
+
+    读不到（网络/代理异常）返回 None——视作「不预检」，探针照常（熔断仍兜底）。
+    """
+    from . import leaderboard_probe
+
+    try:
+        data = await leaderboard_probe.get_json("https://api.github.com/rate_limit", proxy_id=proxy_id)
+    except Exception:  # noqa: BLE001 — 预检失败不挡同步
+        return None
+    try:
+        return int(((data or {}).get("resources") or {}).get("core", {}).get("remaining"))
+    except (TypeError, ValueError, AttributeError):
         return None
 
 
@@ -320,6 +389,10 @@ async def fetch_repo_metadata(full_name: str) -> dict:
         url=url, method="GET", headers=headers, timeout=_FETCH_TIMEOUT, proxy_config_id=(proxy_id or None)
     )
     if resp.status >= 400:
+        text = await resp.text()
+        rate_limited = github_rate_limit_message(resp, text)
+        if rate_limited:
+            raise RuntimeError(rate_limited)
         raise RuntimeError(f"GET repo {full_name} HTTP {resp.status}")
     meta = await resp.json()
     if not isinstance(meta, dict):
@@ -388,6 +461,22 @@ async def sync_once(run_by: str = "schedule") -> dict[str, Any]:
             total = 0
             per_board: dict[str, int] = {}
             errors: list[str] = []
+            rate_limited_msg = ""
+            reused = probed = budget_skipped = 0
+            # 探针预算预检：/rate_limit 免费端点。余量不足时本轮只同步元数据
+            # （有旧 probe 由 upsert 保留规则原样带回），探针留给下轮——避免把
+            # 配额烧在批量探测上，把额度留给真正需要的上传/发布。
+            probe_budget_ok = True
+            remaining = await _probe_budget_remaining(proxy_id)
+            if remaining is not None and remaining < _probe_min_budget():
+                probe_budget_ok = False
+                _log(
+                    "skip",
+                    f"GitHub API 余量 {remaining}（阈值 {_probe_min_budget()}），本轮跳过新探针只同步元数据",
+                )
+                logger.warning("[leaderboard] probe budget low: remaining {}", remaining)
+            # 复用快照：上轮探针的轻量投影，零网络复用判定依据。
+            probe_reuse = await store.load_probe_reuse_hints()
             async with aiohttp.ClientSession(timeout=_FETCH_TIMEOUT) as session:
                 for board in boards:
                     path = BOARD_FILES[board]
@@ -399,6 +488,9 @@ async def sync_once(run_by: str = "schedule") -> dict[str, Any]:
                         errors.append(f"{board}: {exc}")
                         _log("fail", f"{board}: {exc}")
                         logger.warning("[leaderboard] fetch {} failed: {}", board, exc)
+                        if is_rate_limit_error(exc):
+                            rate_limited_msg = str(exc)
+                            break
                         continue
                     repos = payload.get("repos") if isinstance(payload, dict) else None
                     if not isinstance(repos, list):
@@ -418,28 +510,71 @@ async def sync_once(run_by: str = "schedule") -> dict[str, Any]:
                         _progress.update({
                             "current": position, "current_item": f"{board}/{item['repo_full_name']}",
                         })
+                        external = item["external_data"]
+                        hint = probe_reuse.get((item["source"], board, item["repo_full_name"]))
+                        prev_stack = hint.get("stack") or {} if isinstance(hint, dict) else {}
+                        prev_tags = hint.get("stack_tags") or [] if isinstance(hint, dict) else []
+                        hit_rate_limit = ""
                         try:
-                            # 确定性 repo-shape 探针（.mcp.json/SKILL.md/插件 manifest/README 提示）：
-                            # 结果落 external_data.probe（ON CONFLICT 随重同步保鲜），派生 spec 只填
-                            # 新条目尚无的键——已有行资源字段仍冻结，重派生走「同步」按钮。探针失败
-                            # 不挡同步（attach_probe 内部兜错）。
                             from . import leaderboard_probe
-                            item = await leaderboard_probe.attach_probe(item, proxy_id=proxy_id)
+                            if _probe_reusable(hint, external):
+                                # 上游没变 + 上轮探针健康且未超龄：零网络复用。probe 本体
+                                # 不带进 external_data——upsert ON CONFLICT 保留规则把行里旧
+                                # probe 自动移植；stack/tags 顺带带回写列。
+                                item["stack"] = prev_stack
+                                item["stack_tags"] = prev_tags
+                                reused += 1
+                            elif not probe_budget_ok:
+                                # 预算不足：旧 probe 由 upsert 保留规则带回（宁 stale 勿丢），
+                                # stack 带回；新条目本轮不探，下轮自动补。
+                                item["stack"] = prev_stack
+                                item["stack_tags"] = prev_tags
+                                budget_skipped += 1
+                            else:
+                                item = await leaderboard_probe.attach_probe(item, proxy_id=proxy_id)
+                                probed += 1
+                                # 探针撞限流：错误标记是瞬态故障，pop 掉再落库——让 upsert
+                                # 保留规则留住行里旧 probe，stack 用 hint 里的旧值兜住。
+                                new_probe = (item.get("external_data") or {}).get("probe")
+                                if isinstance(new_probe, dict) and is_rate_limit_error(str(new_probe.get("error") or "")):
+                                    hit_rate_limit = str(new_probe.get("error"))
+                                    item["external_data"].pop("probe", None)
+                                    item["stack"] = prev_stack
+                                    item["stack_tags"] = prev_tags
                             await store.upsert_item(item)
                             count += 1
                         except Exception as exc:  # noqa: BLE001
                             errors.append(f"{board}/{item['repo_full_name']}: {exc}")
                             _log("fail", f"{board}/{item['repo_full_name']}: {str(exc)[:150]}")
+                        # 限流熔断：配额已耗尽——后面的探针每条还要打 1-10 次 API，继续只会
+                        # 徒增 403 并可能触发滥用检测。停掉本轮探测：已 upsert 的保留，未探的
+                        # 行 external_data.probe 维持上轮结果（下轮自动补）；执行记录给一条带
+                        # 恢复时间的直白原因。
+                        if hit_rate_limit:
+                            rate_limited_msg = hit_rate_limit
+                            skipped = len(repos) - position
+                            msg = f"{board}: {rate_limited_msg}；跳过剩余 {skipped} 条探针（已有数据保留，下轮自动补）"
+                            errors.append(msg)
+                            _log("fail", msg)
+                            break
                     per_board[board] = count
                     total += count
+                    if rate_limited_msg:
+                        break
                     _log("board_done", f"{board}：同步 {count} 条")
                     logger.info("[leaderboard] {} synced {} repos", board, count)
 
             ran_at = datetime.now(timezone.utc).isoformat()
             ok = total > 0 and not errors
             detail = f"同步 {total} 条（{', '.join(f'{k}:{v}' for k, v in per_board.items()) or '无'}）"
+            probe_stat = f"探针复用 {reused}、新探 {probed}"
+            if budget_skipped:
+                probe_stat += f"、配额不足跳过 {budget_skipped}"
+            detail += f"；{probe_stat}"
             if errors:
                 detail += f"；{len(errors)} 项失败"
+            if rate_limited_msg:
+                detail += f"；因 {rate_limited_msg} 提前结束"
             _log("done", detail)
             _last_result = {"ran_at": ran_at, "ok": ok, "detail": detail}
             # 执行记录落 DB（重启后面板仍能看到最新一份日志）+ 上次同步时间随配置持久化。

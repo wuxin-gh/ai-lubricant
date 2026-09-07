@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from loguru import logger
+from tortoise.transactions import in_transaction
 
 from .models_environment import (
     ENV_RESOURCE_MCP,
@@ -128,6 +129,15 @@ async def refresh_system_env(user_id: str, node_id: str, *, provider: str = "") 
     resource the operator deleted must disappear here rather than linger. The
     ``archived_reference_id`` of surviving entries is carried over, because
     "already in the library" is a fact about the platform, not about the disk.
+
+    Two concurrent refreshes of the same node (double-click, or the
+    post-install refresh racing a manual one) would interleave delete-all and
+    insert-all and collide on the unique key — so the whole replacement runs
+    under a per-node advisory lock inside one transaction: the second caller
+    blocks until the first commits, then re-reads the now-fresh ``previous``
+    and replaces it in turn. The node's report identity is
+    (kind, provider, name); the unique key matches, so an operator with the
+    same server name in two editors' configs lands as two rows, not a 500.
     """
     await _require_node(user_id, node_id)
     from .nodes_service import nodes_service
@@ -135,39 +145,49 @@ async def refresh_system_env(user_id: str, node_id: str, *, provider: str = "") 
     result = await nodes_service.inspect_system_env(node_id, provider)
     observed = [item for item in (result.get("installed") or []) if isinstance(item, dict)]
 
-    previous = await NodeSystemEnvEntry.filter(node_id=node_id)
-    archived_by_key = {
-        (row.kind, row.name): row.archived_reference_id
-        for row in previous
-        if row.archived_reference_id
-    }
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    await NodeSystemEnvEntry.filter(node_id=node_id).delete()
     rows: list[NodeSystemEnvEntry] = []
-    for item in observed:
-        name = str(item.get("name") or "").strip()
-        if not name:
-            continue
-        kind = str(item.get("kind") or "").strip().lower() or ENV_RESOURCE_SKILL
-        readers = ",".join(
-            sorted({str(r).strip() for r in (item.get("readers") or []) if str(r).strip()})
+    # Module-level import so tests can stub the transaction context (they run
+    # without a live Tortoise connection).
+    async with in_transaction(connection_name="user_platform") as conn:
+        # hashtext→int4 advisory lock, transaction-scoped: released on commit,
+        # so it never outlives the snapshot swap even on error.
+        await conn.execute_query(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            [f"system-env-refresh:{node_id}"],
         )
-        rows.append(
-            await NodeSystemEnvEntry.create(
-                id=uuid.uuid4(),
-                node_id=node_id,
-                kind=kind,
-                name=name[:255],
-                version=str(item.get("version") or "")[:64],
-                provider=str(item.get("provider") or "")[:32],
-                readers=readers[:64],
-                path=str(item.get("path") or "")[:512],
-                description=str(item.get("description") or "")[:1024],
-                platform_managed=bool(item.get("platform_managed")),
-                archived_reference_id=archived_by_key.get((kind, name)),
-                reported_at=now,
+        previous = await NodeSystemEnvEntry.filter(node_id=node_id).using_db(conn)
+        archived_by_key = {
+            (row.kind, row.name): row.archived_reference_id
+            for row in previous
+            if row.archived_reference_id
+        }
+        await NodeSystemEnvEntry.filter(node_id=node_id).using_db(conn).delete()
+        for item in observed:
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            kind = str(item.get("kind") or "").strip().lower() or ENV_RESOURCE_SKILL
+            readers = ",".join(
+                sorted({str(r).strip() for r in (item.get("readers") or []) if str(r).strip()})
             )
-        )
+            rows.append(
+                await NodeSystemEnvEntry.create(
+                    using_db=conn,
+                    id=uuid.uuid4(),
+                    node_id=node_id,
+                    kind=kind,
+                    name=name[:255],
+                    version=str(item.get("version") or "")[:64],
+                    provider=str(item.get("provider") or "")[:32],
+                    readers=readers[:64],
+                    path=str(item.get("path") or "")[:512],
+                    description=str(item.get("description") or "")[:1024],
+                    platform_managed=bool(item.get("platform_managed")),
+                    archived_reference_id=archived_by_key.get((kind, name)),
+                    reported_at=now,
+                )
+            )
     return [_entry_dict(row) for row in rows]
 
 

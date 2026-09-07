@@ -204,28 +204,25 @@ async def _leaderboard_update(args: dict, _ctx: PluginContext) -> dict:
     patch = args.get("patch")
     if not isinstance(patch, dict) or not patch:
         raise ValueError("patch 必须是非空对象")
-    from user_platform.marketplace.source_config import get_source_config_async
-    source = await get_source_config_async()
-    row = await store.update_curation(
-        _item_id(args), patch,
-        require_verified=bool(source.get("leaderboard_require_verified")),
-    )
+    # 编辑不含发布：status 在 update_curation 里被忽略（发布走 _leaderboard_publish）。
+    row = await store.update_curation(_item_id(args), patch)
     if row is None:
         raise ValueError("榜单条目不存在")
     return row
 
 
 async def _leaderboard_publish(args: dict, _ctx: PluginContext) -> dict:
+    """推送发布（异步队列）：立即入队返回 queued/skipped，worker 校验门禁后翻 published。
+
+    与 HTTP 端点同口径；agent 侧要拿最终结果需轮询榜单条目状态。
+    """
     user = await _admin()
     import marketplace_leaderboard_store as store
-    from user_platform.marketplace.source_config import get_source_config_async
 
-    source = await get_source_config_async()
-    return await store.publish_items(
-        _item_ids(args),
-        operator=str(getattr(user, "id", "") or "admin"),
-        require_verified=bool(source.get("leaderboard_require_verified")),
+    enqueued, skipped = await store.enqueue_publish_jobs(
+        _item_ids(args), operator=str(getattr(user, "id", "") or "admin"),
     )
+    return {"queued": enqueued, "skipped": skipped, "requested": len(enqueued) + len(skipped)}
 
 
 async def _leaderboard_unpublish(args: dict, _ctx: PluginContext) -> dict:

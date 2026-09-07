@@ -85,10 +85,27 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
     import mcp_plugin_store
 
     owner = str(user.id)
-    services = [
-        item for item in await mcp_plugin_store.list_services_by_user(owner)
-        if item.get("name") != "marketplace-status"
-    ]
+    # services 段三来源：平台 builtin（cdp-bridge/mail/device-control 等全员可用）+
+    # 管理端配置（user_id IS NULL，enabled）+ 个人服务（user_id=自己）。与 agent 侧
+    # list_available_mcp 的三分组口径一致，前端添加式选择器据此展示全量可选项。
+    seen_service_ids: set[int] = set()
+    all_services = await mcp_plugin_store.list_services()
+    services: list[dict] = []
+    for item in all_services:
+        if item.get("name") == "marketplace-status" or not item.get("enabled", True):
+            continue
+        is_builtin = bool(item.get("builtin")) or (item.get("kind") or "") == "builtin"
+        svc_owner = item.get("user_id")
+        if not (is_builtin or svc_owner is None or str(svc_owner) == owner):
+            continue
+        # 管理端服务仍按用户授权过滤（个人/内置全员可见，管理服务需 can_use_service）。
+        if not is_builtin and svc_owner is None:
+            if not await mcp_plugin_store.can_use_service(user_id=owner, service_id=int(item["id"])):
+                continue
+        if int(item["id"]) in seen_service_ids:
+            continue
+        seen_service_ids.add(int(item["id"]))
+        services.append(item)
     resources: list[dict] = [
         {
             "resource_kind": "service", "resource_id": item["id"],
@@ -100,9 +117,15 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
             "kind": item.get("kind") or "stdio",
             "required_param": item.get("required_param") or "",
             "stdio": (item.get("kind") or "stdio") == "stdio",
+            # 来源标签（前端卡片徽章）：builtin=内置 / admin=平台 / upstream=个人。
+            "source": (
+                "builtin" if (item.get("builtin") or (item.get("kind") or "") == "builtin")
+                else "upstream" if str(item.get("user_id") or "") == owner
+                else "admin"
+            ),
             "children": [],
         }
-        for item in services if item.get("enabled", True)
+        for item in services
     ]
     for resource in await builtin_tool_store.list_resources(owner_user_id=owner):
         if resource.get("resource_type") not in ("cdp_client", "mail_account", "device"):

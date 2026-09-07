@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .deps import get_current_team_id, get_current_user
+from . import github_recognize
 from .marketplace import config as marketplace_config
 from .marketplace.github import MarketplaceGitHub
 from .marketplace.validator import item_path, safe_item_id, validate_manifest
@@ -135,6 +136,60 @@ async def delete_resource_reference(
     if not deleted:
         raise HTTPException(404, "resource reference not found")
     return _envelope({"deleted": True})
+
+
+@router.post("/references/from-github")
+async def create_reference_from_github(
+    body: dict = Body(...),
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """引用一个 GitHub 仓库为团队资源引用（服务器零拷贝）。
+
+    与 ``POST /references`` 不同，这里不要求仓库已进市场——直接用探针产
+    出的坐标建引用。坐标服务端再探一次（不信任客户端字段，与
+    resolve_reference_specs 同一纪律）。节点交付时按 ``install_method``：
+    skill → ``git clone`` GitHub；plugin → 取 archive zip。服务器不留字节。
+
+    Body: ``{"repo": "owner/repo 或 URL", "ref": "分支|commit",
+    "kind": "skill"|"plugin", "entry_index": 0}``。``ref`` 为 commit sha 即
+    钉死；分支则每次 setup 拉最新。
+    """
+    repo_input = str(body.get("repo") or "").strip()
+    if not repo_input:
+        raise HTTPException(400, "请输入 GitHub 仓库地址")
+    kind = str(body.get("kind") or "").strip().lower()
+    if kind not in ("skill", "plugin"):
+        raise HTTPException(400, "kind 只能是 skill 或 plugin")
+    ref = str(body.get("ref") or "").strip()
+    recognized = await github_recognize.recognize_repo(repo_input, ref=ref)
+    if recognized.get("error"):
+        raise HTTPException(422, recognized["error"])
+    full_name = recognized["repo_full_name"]
+    use_ref = recognized["ref"]
+    version = recognized.get("head_sha") or use_ref
+    install_spec = recognized.get("install_spec") or {}
+    if kind == "skill":
+        entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
+        entry = github_recognize.pick_skill_entry(entries, body.get("entry_index"))
+        if entry is None:
+            raise HTTPException(422, "未在该仓库识别到 SKILL.md / AGENTS.md / .cursor 规则")
+        manifest = github_recognize.build_skill_manifest(full_name, use_ref, entry, version=version)
+        module = "skills"
+    else:
+        plugin_spec = install_spec.get("plugin") or {}
+        if not plugin_spec:
+            raise HTTPException(422, "未在该仓库识别到 .claude-plugin/marketplace.json")
+        manifest = github_recognize.build_plugin_manifest(full_name, use_ref, plugin_spec, version=version)
+        module = "plugins"
+    try:
+        row = await references.upsert_reference(
+            team_id, manifest, market_module=module, created_by=str(user.id),
+            owned_entity_type="market_resource", owned_entity_id=manifest["id"],
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _envelope(row, "已引用（GitHub 直连，服务器不存字节）")
 
 
 @router.get("/groups/{group_id}/{resource_type}")

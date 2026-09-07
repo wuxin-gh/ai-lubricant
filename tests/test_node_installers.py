@@ -368,10 +368,14 @@ def test_public_install_routes_pull_release_and_embed_github_urls(monkeypatch):
     async def _bootstrap(node_id):
         return {"node_id": node_id, "secret": "JBSWY3DPEHPK3PXP",
                 "server_url": "https://nodes.example.test", "role": "execution",
-                "startup_method": "standalone"}
+                "startup_method": "standalone", "proxy_config_id": "proxy-test"}
+
+    async def _proxy_fields(_proxy_config_id):
+        return {"proxy_mode": "url_prefix", "proxy_url_prefix": "https://mirror.example.test"}
 
     monkeypatch.setattr(node_release_catalog, "get_latest_release", lambda: _async(release))
     monkeypatch.setattr(routes_node_bootstrap, "get_node_bootstrap", _bootstrap)
+    monkeypatch.setattr(routes_node_bootstrap.nodes_service, "resolved_proxy_fields_for", _proxy_fields)
 
     app = FastAPI()
     app.include_router(router)
@@ -381,6 +385,10 @@ def test_public_install_routes_pull_release_and_embed_github_urls(monkeypatch):
     assert sh.status_code == 200
     assert "https://github.com/o/r/d/node-execution-linux-amd64" in sh.text
     assert "/api/v1/public/nodes/binaries/" not in sh.text
+    # 节点绑定的代理必须烘进脚本：直连 GitHub 在多数网络会无限挂起下载。
+    assert "PROXY_MODE='url_prefix'" in sh.text
+    assert "PROXY_URL_PREFIX='https://mirror.example.test'" in sh.text
+    assert 'url="${PROXY_URL_PREFIX%/}/${url#/}"' in sh.text
 
     async def _mgmt_bootstrap(node_id):
         return {**await _bootstrap(node_id), "role": "management"}

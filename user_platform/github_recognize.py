@@ -1,0 +1,231 @@
+"""GitHub repo recognition: probe a repo and build reference manifests.
+
+Wraps :mod:`user_platform.marketplace.leaderboard_probe` (the repo-shape
+识别 we already wrote) so the add-MCP/Skill/Plugin/项目提示词 flows can offer
+"从 GitHub 识别" without re-implementing probing. **代码做引用, 不做复制** —
+the probe is *called*, not duplicated, and the manifests built here hold only
+GitHub coordinates (repo / ref / path / entry); no file bytes are copied.
+
+The probe's ``install_spec`` shape (entries / download_url) is mapped into the
+manifest shape :func:`resource_reference_service.resolve_reference_specs`
+reads at delivery time — so a reference created from these coords resolves
+through the existing ``install_method=github_clone`` (node ``git clone``) or
+archive-zip path with **no new node-side code**.
+"""
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from .marketplace import config as mp_config
+from .marketplace import leaderboard_probe
+
+
+# ── URL parsing ──────────────────────────────────────────────────────────────
+
+def parse_github_input(value: str) -> tuple[str, str, str]:
+    """Turn user input into ``(full_name, ref, path)``.
+
+    Accepts ``owner/repo``, ``https://github.com/owner/repo[.git]``,
+    ``.../tree/<ref>[/sub/path]``, ``.../blob/<ref>/<file>``,
+    ``git@github.com:owner/repo.git``. ``ref``/``path`` are empty when absent.
+    Returns ``("", "", "")`` when the input is not a GitHub repo — callers turn
+    that into a 400. Only GitHub is recognized: the probe's fetch layer is
+    hardcoded to ``api.github.com``.
+    """
+    s = (value or "").strip()
+    if not s:
+        return "", "", ""
+    # SSH form git@github.com:owner/repo.git → normalize to https URL.
+    if s.startswith("git@"):
+        _, _, rest = s.partition(":")
+        s = f"https://github.com/{rest}"
+    parts = urlsplit(s)
+    if parts.scheme and parts.netloc:
+        host = parts.netloc.lower()
+        if "@" in host:  # strip user:pass@
+            host = host.rpartition("@")[2]
+        if host not in ("github.com", "www.github.com"):
+            return "", "", ""
+        seg = parts.path or ""
+    else:
+        # Shorthand: "owner/repo[/tree/ref/...]" with no scheme.
+        seg = (parts.path or s)
+    if seg.endswith(".git"):
+        seg = seg[:-4]
+    seg = seg.strip("/")
+    crumbs = [unquote(c) for c in seg.split("/") if c]
+    if len(crumbs) < 2:
+        return "", "", ""
+    full_name = f"{crumbs[0]}/{crumbs[1]}"
+    ref = ""
+    sub_path = ""
+    # /tree/<ref>[/...] or /blob/<ref>/<file> or /commit/<sha>
+    if len(crumbs) >= 4 and crumbs[2] in ("tree", "blob", "commit"):
+        ref = crumbs[3]
+        if len(crumbs) > 4:
+            sub_path = "/".join(crumbs[4:])
+    return full_name, ref, sub_path
+
+
+async def _head_sha(full_name: str, ref: str, *, proxy_id: str = "") -> str:
+    """Resolve the commit sha ``ref`` points at, for the pin-to-commit option.
+
+    A 40-hex ``ref`` is already a commit. A branch name resolves via
+    ``branches/{ref}``; a tag or commit via ``commits/{ref}``. Empty ``ref``
+    falls back to the repo's default branch. Returns ``""`` on any failure
+    (non-fatal — the caller just keeps the branch ref instead of pinning).
+    """
+    ref = (ref or "").strip()
+    if len(ref) == 40 and all(c in "0123456789abcdef" for c in ref.lower()):
+        return ref
+    proxy_id = proxy_id or mp_config.settings.proxy_id or ""
+    try:
+        if ref:
+            try:
+                data = await leaderboard_probe.get_json(
+                    f"https://api.github.com/repos/{full_name}/branches/{ref}",
+                    proxy_id=proxy_id,
+                )
+                commit = data.get("commit") if isinstance(data, dict) else None
+                if isinstance(commit, dict) and commit.get("sha"):
+                    return str(commit["sha"])
+            except RuntimeError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
+            # Not a branch → try commits/{ref} (tags + commits).
+            data = await leaderboard_probe.get_json(
+                f"https://api.github.com/repos/{full_name}/commits/{ref}",
+                proxy_id=proxy_id,
+            )
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                return str(data[0].get("sha") or "")
+            if isinstance(data, dict):
+                return str(data.get("sha") or "")
+        else:
+            repo = await leaderboard_probe.get_json(
+                f"https://api.github.com/repos/{full_name}", proxy_id=proxy_id,
+            )
+            default_branch = str(repo.get("default_branch") or "") if isinstance(repo, dict) else ""
+            if not default_branch:
+                return ""
+            data = await leaderboard_probe.get_json(
+                f"https://api.github.com/repos/{full_name}/branches/{default_branch}",
+                proxy_id=proxy_id,
+            )
+            commit = data.get("commit") if isinstance(data, dict) else None
+            if isinstance(commit, dict) and commit.get("sha"):
+                return str(commit["sha"])
+    except Exception:
+        return ""
+    return ""
+
+
+# ── Probe + normalize ────────────────────────────────────────────────────────
+
+async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
+    """Probe a GitHub repo and return a normalized preview. Never raises.
+
+    Output: ``{repo_full_name, ref, head_sha, kinds, modules, install_spec,
+    launch_spec, skill_entries, summary, error}``. ``error`` is ``""`` on
+    success. Pure preview — nothing is persisted; the caller decides 引用 vs
+    安装 and either creates a reference (§build_*_manifest) or imports a zip.
+    """
+    full_name, parsed_ref, _path = parse_github_input(repo_input)
+    if not full_name:
+        return {"error": "请输入 GitHub 仓库地址（owner/repo 或完整 URL）", "repo_full_name": ""}
+    use_ref = (ref or parsed_ref or "main").strip()
+    proxy_id = mp_config.settings.proxy_id or ""
+    probe = await leaderboard_probe.probe_repo_shape(full_name, use_ref, proxy_id=proxy_id)
+    if probe.get("error"):
+        return {"repo_full_name": full_name, "ref": use_ref, "error": probe["error"]}
+    modules = leaderboard_probe.derive_target_modules_from_probe(probe)
+    specs = leaderboard_probe.derive_specs_from_probe(probe, modules, full_name)
+    head_sha = await _head_sha(full_name, use_ref, proxy_id=proxy_id)
+    install_spec = specs.get("install_spec") or {}
+    skill_entries = (install_spec.get("skill") or {}).get("entries") or []
+    kinds = [m for m in ("skill", "plugin", "mcp") if m in modules]
+    summary = {
+        "tree_count": probe.get("tree_count") or 0,
+        "truncated": bool(probe.get("truncated")),
+        "hit_files": list((probe.get("files") or {}).keys()),
+        "hints": probe.get("hints") or {},
+    }
+    return {
+        "repo_full_name": full_name,
+        "ref": use_ref,
+        "head_sha": head_sha,
+        "kinds": kinds,
+        "modules": modules,
+        "install_spec": install_spec,
+        "launch_spec": specs.get("launch_spec") or {},
+        "skill_entries": skill_entries,
+        "summary": summary,
+        "error": "",
+    }
+
+
+# ── Manifest builders (shape resolve_reference_specs reads) ─────────────────
+
+def _market_id(full_name: str, sub: str) -> str:
+    base = f"github:{full_name}"
+    return f"{base}:{sub.strip('/')}" if sub.strip("/") else base
+
+
+def build_skill_manifest(full_name: str, ref: str, entry: dict, *, version: str = "") -> dict:
+    """Skill manifest → resolve_reference_specs skill branch → node ``git clone``.
+
+    ``install_method=github_clone`` (top-level) makes ``should_skip_mirror`` True,
+    so the node gets ``{source:"github", url, path, ref}`` and clones at setup
+    time. ``path`` is the entry's parent dir (probe's ``entry.path``); the node
+    locates the skill there. Server holds zero bytes.
+    """
+    entry = entry or {}
+    path = str(entry.get("path") or "").strip().strip("/")
+    name = str(entry.get("name") or full_name.split("/")[-1])
+    clone_url = f"https://github.com/{full_name}.git"
+    return {
+        "id": _market_id(full_name, path),
+        "name": name,
+        "display_name": name,
+        "version": version or ref,
+        "install_method": "github_clone",
+        "source": "github",
+        "source_url": clone_url,
+        "resource": {
+            "source": "github",
+            "url": clone_url,
+            "path": path,
+            "ref": ref,
+        },
+    }
+
+
+def build_plugin_manifest(full_name: str, ref: str, plugin_spec: dict, *, version: str = "") -> dict:
+    """Plugin manifest → resolve_reference_specs plugin branch → node fetches zip.
+
+    resolve reads ``download_url`` + ``version``. If the probe filled
+    ``install_spec.plugin`` (a ``.claude-plugin/marketplace.json`` repo) use it;
+    otherwise synthesize the branch archive zip URL.
+    """
+    plugin_spec = plugin_spec or {}
+    download_url = str(plugin_spec.get("download_url") or "")
+    if not download_url:
+        download_url = f"https://github.com/{full_name}/archive/refs/heads/{ref}.zip"
+    name = str(plugin_spec.get("provider") or full_name.split("/")[-1])
+    return {
+        "id": _market_id(full_name, ""),
+        "name": name,
+        "display_name": name,
+        "version": version or ref,
+        "download_url": download_url,
+        "resource": {},
+    }
+
+
+def pick_skill_entry(entries: list[dict], entry_index: int | None) -> dict | None:
+    """Select one skill entry by index (default 0). None if the list is empty."""
+    if not entries:
+        return None
+    idx = entry_index if isinstance(entry_index, int) and 0 <= entry_index < len(entries) else 0
+    return entries[idx]

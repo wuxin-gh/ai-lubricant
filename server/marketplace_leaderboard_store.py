@@ -119,6 +119,24 @@ def _normalize_skill_install_spec(spec):
     return normalize_skill_install_spec(spec)
 
 
+def _as_modules_list(value) -> list[str]:
+    """行里的 target_modules 收口成字符串数组。
+
+    asyncpg 把 JSONB 解码成 str（见 row_to_dict 的 _JSON_KEYS 处理）——直接
+    ``list(str)`` 会把 ``'["skill"]'`` 逐字符拆碎再写回 jsonb（历史 bug：发布后
+    target_modules 变成单字符数组，消费侧 @> 永不命中）。这里统一兜：str 先
+    json.loads；list 元素逐个 str；其余形态回 []。
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(m).strip() for m in value if str(m).strip()]
+
+
 def row_to_dict(row) -> dict:
     data = dict(row)
     for key in _TIME_KEYS:
@@ -150,6 +168,11 @@ async def upsert_item(item: dict) -> dict | None:
 
     旧上游列（description/stars/topics/use_cases 等）仍随 INSERT 写入、随
     CONFLICT 刷新，保持列表/搜索可用——它们只是 external_data 的投影缓存。
+
+    **probe 保留规则**：传入 external_data 带 ``probe`` 键 → 用新值（探针网络
+    重探/错误标记都属此类）；**不带** → 行里旧 probe 原样移植进新 external_data。
+    探针复用（上游没变零网络跳过）、预算跳过、限流恢复三条路径都不带 probe 键，
+    由这一条 SQL 保证「不提供新探针就绝不丢旧探针」。
     """
     from db import PostgresClient
 
@@ -178,7 +201,13 @@ async def upsert_item(item: dict) -> dict | None:
                 $24,$25::jsonb,$26,$27,$28,$29
             )
             ON CONFLICT (source, board, repo_full_name) DO UPDATE SET
-                external_data = EXCLUDED.external_data,
+                external_data = CASE
+                    WHEN EXCLUDED.external_data ? 'probe' THEN EXCLUDED.external_data
+                    WHEN marketplace_leaderboard_items.external_data->'probe' IS NULL
+                        THEN EXCLUDED.external_data
+                    ELSE jsonb_set(EXCLUDED.external_data, '{probe}',
+                                  marketplace_leaderboard_items.external_data->'probe')
+                END,
                 stack = EXCLUDED.stack,
                 stack_tags = EXCLUDED.stack_tags,
                 repo_url = EXCLUDED.repo_url,
@@ -219,6 +248,53 @@ async def upsert_item(item: dict) -> dict | None:
             item.get("upstream_updated_at"),
         )
     return row_to_dict(row) if row else None
+
+
+async def load_probe_reuse_hints() -> dict[tuple[str, str, str], dict]:
+    """探针复用决策所需的轻量投影：``{(source, board, repo_full_name) -> hint}``。
+
+    hint = ``{"probe_error": str|None, "fetched_at": str, "upstream_updated_at":
+    str|None, "stack": dict, "stack_tags": list}``。同步用它判断哪些条目可以零网络
+    复用上轮探针。**刻意不查 probe 本体**（带 files 可达数百 KB/条）——复用条目
+    的 external_data 不带 probe 键，:func:`upsert_item` 的保留规则会在 SQL 侧把
+    行里旧 probe 自动移植进新 external_data。stack/stack_tags 很小（识别结果
+    摘要），随查询带回供复用路径写列。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {}
+
+    def _loads(value, default):
+        # asyncpg 回 JSONB 为 str；行里旧数据可能是 {} / [] 字面量。
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except (TypeError, ValueError):
+                return default
+        return value if value is not None else default
+
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT source, board, repo_full_name,
+                   external_data->'probe'->>'error' AS probe_error,
+                   external_data->'probe'->>'fetched_at' AS probe_fetched_at,
+                   external_data->>'upstream_updated_at' AS upstream_updated_at,
+                   stack, stack_tags
+            FROM marketplace_leaderboard_items
+            """
+        )
+    out: dict[tuple[str, str, str], dict] = {}
+    for row in rows:
+        out[(row["source"], row["board"], row["repo_full_name"])] = {
+            "probe_error": row["probe_error"],
+            "fetched_at": row["probe_fetched_at"],
+            "upstream_updated_at": row["upstream_updated_at"],
+            "stack": _loads(row["stack"], {}) or {},
+            "stack_tags": _loads(row["stack_tags"], []) or [],
+        }
+    return out
 
 
 async def list_items(
@@ -405,17 +481,16 @@ async def create_manual_item(item: dict) -> tuple[dict | None, bool]:
     return row, True
 
 
-async def update_curation(item_id: int, patch: dict, *, require_verified: bool = False) -> dict | None:
-    """管理员收口：资源字段编辑（与市场资源同一套）+ 安装配置 + 状态。
+async def update_curation(item_id: int, patch: dict) -> dict | None:
+    """管理员收口：资源字段编辑（与市场资源同一套）+ 安装配置。**不含发布。**
 
     字段直接写列：同步遇到已存在条目时只更新 external_data，不碰资源字段，
     所以不再需要 admin_overrides 间接层（列即最终值）。
 
-    ``status`` 支持 draft/published/hidden：选 published 时执行与批量发布相同
-    的分类校验/兜底（installable 且无分类 → 按 external_data 的 board/上游分类
-    推导；仍推不出 → 报错）。hidden = 下架但保留（消费侧只读 published）。
-
-    ``require_verified`` 透传给发布兜底的 MCP launch_spec 门禁（软/硬）。
+    ``status`` 不再从这里改（patch 里带了一律忽略——旧客户端误传也只是保存）。
+    发布走显式推送：先 ``enqueue_publish_jobs`` 入队，publisher worker 校验发布
+    门禁（分类兜底 + MCP launch_spec 门禁，与批量发布 ``publish_items`` 同一口径）
+    后才翻 published；撤回走 ``unpublish_items``。
 
     ``sort_order`` 是资源中心排序索引：数字 = 固定位置；null/空 = 清掉（排最后按热度）。
     """
@@ -505,16 +580,9 @@ async def update_curation(item_id: int, patch: dict, *, require_verified: bool =
                 raise ValueError("排序需为非负整数")
             args.append(sort_value)
             sets.append(f"sort_order = ${len(args)}")
-    if "status" in patch:
-        status = str(patch.get("status") or "").strip().lower()
-        if status not in ("draft", "published", "hidden"):
-            raise ValueError(f"unsupported status: {status}")
-        args.append(status)
-        sets.append(f"status = ${len(args)}")
-        if status == "published":
-            sets.append("published_at = now()")
-        else:
-            sets.append("published_at = NULL")
+    # ``status`` 一律忽略：发布是显式推送动作（enqueue_publish_jobs → worker 门禁 →
+    # 翻状态），编辑保存绝不静默发布。旧客户端 patch 里的 status 到这里即丢弃。
+    dropped_status = "status" in patch
 
     if not sets:
         return await get_item(item_id)
@@ -524,45 +592,11 @@ async def update_curation(item_id: int, patch: dict, *, require_verified: bool =
             f"UPDATE marketplace_leaderboard_items SET {', '.join(sets)} WHERE id=${len(args)} RETURNING *",
             *args,
         )
-    if row is not None and str(row["status"]) == "published":
-        row = await _ensure_publishable_modules(conn, row, require_verified=require_verified)
-    return row_to_dict(row) if row else None
-
-
-async def _ensure_publishable_modules(conn, row, *, require_verified: bool = False) -> Any:
-    """发布兜底：installable 且分类为空 → 按 external_data 的 board/上游分类推导一次；
-    仍推不出则报错（用户侧不知道往哪个模块装）。推出的分类随发布落库。
-
-    分类落定后再过 MCP launch_spec 门禁（软/硬由 require_verified 控制）——
-    与批量发布 ``publish_items`` 同一口径。"""
-    modules = row["target_modules"] if "target_modules" in row.keys() else None
-    module_list = list(modules or [])
-    if not module_list and row["target_module"]:
-        module_list = [row["target_module"]]
-    if not row["installable"] or module_list:
-        gate_err = _launch_spec_publish_gate(row, module_list, require_verified)
-        if gate_err:
-            raise ValueError(gate_err)
-        return row
-    external = row["external_data"] if "external_data" in row.keys() else None
-    if isinstance(external, str):
-        try:
-            external = json.loads(external)
-        except (TypeError, ValueError):
-            external = {}
-    board = str((external or {}).get("board") or row["board"] or "")
-    upstream_category = str((external or {}).get("upstream_category") or "")
-    module_list = derive_target_modules(board, upstream_category)
-    if not module_list:
-        raise ValueError("上游未给出安装形态，请先在分类里勾选，或改为仅浏览")
-    await conn.execute(
-        "UPDATE marketplace_leaderboard_items SET target_module=$2, target_modules=$3::jsonb WHERE id=$1",
-        row["id"], module_list[0], json.dumps(module_list),
-    )
-    row = dict(row)
-    row["target_module"] = module_list[0]
-    row["target_modules"] = module_list
-    return row
+    result = row_to_dict(row) if row else None
+    if result is not None and dropped_status:
+        # 明确告知旧调用方：状态字段不再从编辑链路生效（静默吞掉容易误判保存成功=已发布）。
+        result["status_change_ignored"] = True
+    return result
 
 
 async def set_launch_spec(
@@ -630,13 +664,13 @@ def _launch_spec_publish_gate(row, modules: list[str], require_verified: bool) -
         if not row.get("installable", True):
             return None
         row_modules = row.get("target_modules") if "target_modules" in row.keys() else None
-        module_list = list(row_modules or []) if row_modules is not None else list(modules or [])
+        module_list = _as_modules_list(row_modules) if row_modules is not None else _as_modules_list(modules)
         spec = row.get("launch_spec") if "launch_spec" in row.keys() else None
         status = row.get("launch_spec_status") if "launch_spec_status" in row.keys() else ""
     else:
         if not getattr(row, "installable", True):
             return None
-        module_list = list(modules or [])
+        module_list = _as_modules_list(modules)
         spec = None
         status = ""
     if "mcp" not in module_list:
@@ -693,11 +727,13 @@ async def publish_items(
             if row["status"] == "published":
                 skipped.append(item_id)
                 continue
-            # fetchrow 桩可能是普通 dict（缺新列），用 .get 兜底取多选数组
+            # fetchrow 桩可能是普通 dict（缺新列），用 .get 兜底取多选数组；
+            # asyncpg 回 JSONB str —— _as_modules_list 统一收口（list(str) 逐字符拆散
+            # 是历史 bug：发布后 target_modules 变单字符数组，消费侧 @> 永不命中）。
             row_modules = row["target_modules"] if "target_modules" in row.keys() else None
-            modules = list(row_modules or [])
+            modules = _as_modules_list(row_modules)
             if not modules and row["target_module"]:
-                modules = [row["target_module"]]
+                modules = [str(row["target_module"]).strip()] if str(row["target_module"]).strip() else []
             if row["installable"] and not modules:
                 # 空分类不拦发布：从 external_data（唯一上游真相）推一次并落库；
                 # 老数据行可能只有列值，兜底用列。
@@ -765,6 +801,44 @@ async def unpublish_items(item_ids: list[int]) -> list[int]:
             item_ids,
         )
     return [int(r["id"]) for r in rows]
+
+
+async def enqueue_publish_jobs(item_ids: list[int], *, operator: str = "") -> tuple[list[int], list[int]]:
+    """把一批榜单条目入队推送（outbox dirty 标记），返回 ``(enqueued, skipped)``。
+
+    与市场资源共用 ``marketplace_publish_jobs``（module='leaderboard'）：publisher
+    worker 认领后逐条走 ``publish_items`` 的校验/门禁再翻 published，失败指数退避
+    重试。发布语义从「编辑保存即发布」改为「显式推送」——编辑只落表，这里才是
+    对用户可见的关口。
+
+    已 published 的条目不重复入队（幂等），归入 skipped；不存在的 id 也进 skipped
+    （推送时才发现不存在只会白烧一次重试）。重复入队由 outbox 的 pending 唯一索引
+    收口：同条目 pending 已有 job 时仅刷新 payload/available_at。
+    """
+    import marketplace_store
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return [], list(item_ids)
+    enqueued: list[int] = []
+    skipped: list[int] = []
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            for item_id in item_ids:
+                row = await conn.fetchrow(
+                    "SELECT id, status FROM marketplace_leaderboard_items WHERE id=$1",
+                    item_id,
+                )
+                if row is None or str(row["status"]) == "published":
+                    skipped.append(item_id)
+                    continue
+                await marketplace_store._enqueue(
+                    conn, "leaderboard", str(item_id), "publish", {"operator": operator},
+                )
+                enqueued.append(item_id)
+    if enqueued:
+        marketplace_store.notify_publisher()
+    return enqueued, skipped
 
 
 async def delete_items(item_ids: list[int]) -> list[int]:

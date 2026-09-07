@@ -132,6 +132,10 @@ class BindingReq(BaseModel):
     subdomain: str | None = None
     # 用户备注,列表显示。可空。
     description: str | None = None
+    # frpc 代理名覆盖(选填,留空生成 tunnel-<id>)。
+    proxy_name: str | None = None
+    # 远端端口覆盖(frpc/npc,选填;留空从方案端口段自动分配)。
+    remote_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 async def _require_project_write(user: User, project_id: str) -> None:
@@ -160,6 +164,7 @@ async def create_project_tunnel(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
             subdomain=body.subdomain, description=body.description,
+            proxy_name=body.proxy_name, remote_port=body.remote_port,
             project_id=project_id,
         )
     except TunnelServiceError as exc:
@@ -212,6 +217,7 @@ async def create_tunnel(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
             subdomain=body.subdomain, description=body.description,
+            proxy_name=body.proxy_name, remote_port=body.remote_port,
             project_id=None,
         )
     except TunnelServiceError as exc:
@@ -238,6 +244,7 @@ async def update_tunnel(
             scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
             subdomain=body.subdomain, description=body.description,
+            proxy_name=body.proxy_name, remote_port=body.remote_port,
         )
     except TunnelServiceError as exc:
         raise _to_http(exc) from exc
@@ -319,6 +326,7 @@ async def create_node_tunnel(
             str(user.id), scheme_id=body.scheme_id, node_id=body.node_id,
             local_port=body.local_port, local_host=body.local_host,
             subdomain=body.subdomain, description=body.description,
+            proxy_name=body.proxy_name, remote_port=body.remote_port,
             project_id=None,
         )
     except TunnelServiceError as exc:

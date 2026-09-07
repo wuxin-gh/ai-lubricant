@@ -77,6 +77,9 @@ class CreateExecutionNodeReq(BaseModel):
     startup_method: str = "docker"
     node_name: str | None = None
     image: str | None = None
+    # 该节点绑定的出口代理池条目 id（空 = 直连）。落进节点记录 + install bootstrap，
+    # 节点从 GitHub 下载安装/升级二进制走它；与 admin onboard 同口径。
+    proxy_config_id: str = ""
 
 
 class PutNodeShellApprovalReq(BaseModel):
@@ -106,6 +109,9 @@ _REASON_STATUS = {
     "node_not_bound": 404,
     "node_id_required": 400,
     "no_manage_rights": 403,
+    # 数据侧 select/解析类错误，与控制面 RPC 同名代码对齐（412/400）。
+    "failed_precondition": 412,
+    "invalid_argument": 400,
 }
 
 # In-process NodeService RPCError code → HTTP status (Connect's canonical map).
@@ -454,6 +460,32 @@ async def admin_install_node_editor(
     return await _guard(nodes_service.manage_editor(node_id, editor, "install"))
 
 
+@admin_router.post("/nodes/{node_id}/host-tools/{tool}/install")
+async def admin_install_node_host_tool(
+    node_id: str, tool: str, request: Request, _: User = Depends(_require_admin)
+) -> dict:
+    """在该节点上安装宿主级运行依赖（当前仅 nodejs：Node.js + npm）。
+
+    环境面板/审批弹窗的「安装」按钮走这里。下载在节点上经其出口代理执行，
+    控制面守卫与编辑器安装同口径（在线即可，不要求已审批——审批门禁本身
+    就卡在缺 Node.js 上）。
+    """
+    body: dict = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.install_host_tool(
+            node_id,
+            tool,
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
 @admin_router.post("/nodes/{node_id}/editors/{editor}/upgrade")
 async def admin_upgrade_node_editor(
     node_id: str, editor: str, _: User = Depends(_require_admin)
@@ -717,6 +749,18 @@ async def team_install_node_editor(
     return await _guard(nodes_service.manage_editor(node_id, editor, "install"))
 
 
+@team_router.post("/nodes/{node_id}/host-tools/{tool}/install")
+async def team_install_node_host_tool(
+    node_id: str, tool: str, user: User = Depends(get_current_user)
+) -> dict:
+    """成员侧同一安装能力：节点装 Node.js/npm（权限口径与编辑器安装一致）。"""
+    if tool != "nodejs":
+        raise HTTPException(status_code=400, detail="不支持该宿主工具")
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.install_host_tool(node_id, tool))
+
+
 @team_router.post("/nodes/{node_id}/tools/{tool}/install")
 async def team_install_node_tool(
     node_id: str, tool: str, user: User = Depends(get_current_user)
@@ -746,6 +790,7 @@ async def team_install_node_tool(
 async def team_create_execution_node(
     group_id: str,
     body: CreateExecutionNodeReq,
+    request: Request,
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
     return await _guard(
@@ -754,6 +799,8 @@ async def team_create_execution_node(
             startup_method=body.startup_method,
             node_name=body.node_name,
             image=body.image,
+            proxy_config_id=body.proxy_config_id,
+            server_url=_node_server_url(request),
         )
     )
 

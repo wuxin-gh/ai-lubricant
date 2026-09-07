@@ -64,7 +64,12 @@ def _client() -> MarketplaceGitHub:
 
 
 async def worker_loop() -> None:
-    """常驻循环：等唤醒/超时 → 发布一轮；定期把 stale pushing 回队。"""
+    """常驻循环：等唤醒/超时 → 发布一轮；定期把 stale pushing 回队。
+
+    启动条件 ``settings.writable``（GitHub token）——榜单推送（module=leaderboard）
+    只碰 PG、不需要 GitHub，但市场管理页本就只在 writable 部署可用，榜单推送
+    不会有「无 token 但要用」的部署形态，跟着同一开关即可。
+    """
     if not mp_config.settings.writable:
         logger.info("[marketplace-publisher] not writable, worker idle")
         return
@@ -104,6 +109,20 @@ async def publish_once() -> dict[str, Any]:
         by_module.setdefault(str(job.get("module") or ""), []).append(job)
     summary: dict[str, Any] = {"claimed": len(jobs), "modules": {}}
     for module, module_jobs in by_module.items():
+        if module == "leaderboard":
+            # 榜单推送不走 GitHub：worker 逐条跑 publish_items 的校验/门禁后翻
+            # published。失败复用同一 outbox 状态机（退避重试→达上限 failed+通知）。
+            status, error, done_ids, failed_ids = await publish_leaderboard(module_jobs)
+            if done_ids:
+                await store.mark_done(done_ids)
+            if failed_ids:
+                terminal = await store.mark_failed(failed_ids, error or "unknown error")
+                if terminal:
+                    _emit_publish_failed(module, error or "unknown error")
+            summary["modules"][module] = {
+                "status": status, "error": error, "jobs": len(done_ids) + len(failed_ids),
+            }
+            continue
         status, error = await publish_module(module, module_jobs)
         ids = [int(j["id"]) for j in module_jobs if j.get("id") is not None]
         if status == "ok":
@@ -117,8 +136,47 @@ async def publish_once() -> dict[str, Any]:
     return summary
 
 
+async def publish_leaderboard(jobs: list[dict]) -> tuple[str, str, list[int], list[int]]:
+    """榜单推送：逐条跑 ``publish_items``（校验+门禁+翻状态），按 job 收口。
+
+    返回 ``(status, error, done_ids, failed_ids)``：任一条 failed 记入
+    ``failed_ids``（worker 走退避重试），其余 published/skipped 归 done。单条失败
+    不影响其余条目——与 publish_items 的批量语义一致。job 的 ``item_id`` 即榜单
+    条目 id；payload.operator 透传发布人。
+    """
+    import marketplace_leaderboard_store as lb_store
+    from .source_config import get_source_config_async
+
+    source = await get_source_config_async()
+    require_verified = bool(source.get("leaderboard_require_verified"))
+    done_ids: list[int] = []
+    failed_ids: list[int] = []
+    first_error = ""
+    for job in jobs:
+        try:
+            item_id = int(str(job.get("item_id") or "0"))
+        except (TypeError, ValueError):
+            item_id = 0
+        job_id = int(job.get("id") or 0)
+        if not item_id or not job_id:
+            continue
+        operator = str((job.get("payload") or {}).get("operator") or "publisher")
+        result = await lb_store.publish_items(
+            [item_id], operator=operator, require_verified=require_verified,
+        )
+        if result["failed"]:
+            failed_ids.append(job_id)
+            first_error = first_error or str(result["failed"][0].get("error") or "unknown error")
+        else:
+            # published 或 skipped（推送间隙已被别处发布）：job 都算完成，幂等。
+            done_ids.append(job_id)
+    status = "failed" if failed_ids and not done_ids else ("ok" if done_ids else "failed")
+    return status, first_error, done_ids, failed_ids
+
+
 def _emit_publish_failed(module: str, error: str) -> None:
     """达上限/本轮失败都发站内提醒的轻量包装；通知系统不可用时静默。"""
+    label = "榜单推送" if module == "leaderboard" else f"市场发布（{module}）"
     try:
         from user_platform.notify_core import emit_notification_background
 
@@ -128,7 +186,7 @@ def _emit_publish_failed(module: str, error: str) -> None:
             owner_type="platform",
             severity="warning",
             source="marketplace_publisher",
-            message=f"市场发布失败（{module}）：{(error or '')[:200]}",
+            message=f"{label}失败：{(error or '')[:200]}",
         )
     except Exception:  # noqa: BLE001 - 通知失败不影响发布状态机
         pass

@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import base64
 import re
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -462,6 +464,62 @@ def _parse_link_header(value: str) -> dict[str, str]:
         if match:
             links[match.group(2)] = match.group(1)
     return links
+
+
+# ---- GitHub rate-limit detection -------------------------------------------
+# GitHub 限流有两类：primary（认证用户默认 5000 次/小时滚动窗口，403 +
+# "API rate limit exceeded for user ID ..."）与 secondary（请求过于密集触发
+# 滥用检测，403/429 + Retry-After）。原始报错是一大段 JSON，看不出原因也不知
+# 道要等多久；这里统一识别成「直白原因 + 恢复时刻」。消息固定以
+# RATE_LIMIT_PREFIX 开头，上层（leaderboard 同步循环等）用 is_rate_limit_error
+# 识别后即可停止继续发无谓的 403 请求。
+RATE_LIMIT_PREFIX = "GitHub API 限流"
+
+
+def is_rate_limit_error(message: Any) -> bool:
+    """消息是否为限流错误（由 :func:`github_rate_limit_message` 生成）。"""
+    return RATE_LIMIT_PREFIX in str(message or "")
+
+
+def github_rate_limit_message(resp: Any, body: str = "") -> str | None:
+    """识别 GitHub 限流响应并给出直白原因与恢复时间；非限流返回 ``None``。
+
+    401/403 凭证错误、404 等不归限流管的响应一律返回 ``None``，调用方走既有
+    的通用报错。恢复时刻读 ``X-RateLimit-Reset``（epoch 秒）或 ``Retry-After``
+    （相对秒）；代理层把两个头都剥掉时只给原因不给时间（仍比裸 JSON 强）。
+    """
+    status = getattr(resp, "status", 0)
+    if status not in (403, 429):
+        return None
+    headers = getattr(resp, "headers", None)
+    remaining = _header_value(headers, "X-RateLimit-Remaining")
+    low = str(body or "").lower()
+    primary = remaining == "0" or "rate limit exceeded" in low
+    secondary = status == 429 or "secondary rate limit" in low or "abuse detection" in low
+    if not (primary or secondary):
+        return None
+    now = time.time()
+    reset_at: float | None = None
+    retry_after = _header_value(headers, "Retry-After")
+    if retry_after.isdigit():
+        reset_at = now + int(retry_after)
+    if reset_at is None:
+        reset_epoch = _header_value(headers, "X-RateLimit-Reset")
+        if reset_epoch.isdigit():
+            reset_at = float(reset_epoch)
+    limit = _header_value(headers, "X-RateLimit-Limit")
+    if secondary and not primary:
+        reason = "请求过于密集，触发二级限流（secondary rate limit）"
+    else:
+        reason = f"配额 {limit or 5000} 次/小时已用尽"
+    if reset_at is None:
+        return f"{RATE_LIMIT_PREFIX}：{reason}，请稍后重试"
+    when = datetime.fromtimestamp(reset_at)
+    today = datetime.now()
+    clock = when.strftime("%H:%M") if when.date() == today.date() else when.strftime("%m-%d %H:%M")
+    wait_min = int(max(0, reset_at - now) // 60)
+    wait = f"还有 {wait_min} 分钟" if wait_min < 60 else f"还有 {wait_min // 60} 小时 {wait_min % 60} 分"
+    return f"{RATE_LIMIT_PREFIX}：{reason}，预计 {clock} 恢复（{wait}）"
 
 
 def _normalize_base(input_url: str, fallback_host: str) -> tuple[str, str]:

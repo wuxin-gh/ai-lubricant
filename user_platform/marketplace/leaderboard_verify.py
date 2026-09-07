@@ -22,6 +22,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from ..git_clients import github_rate_limit_message
+
 _VERIFY_TIMEOUT_SECONDS = 30
 
 
@@ -54,6 +56,13 @@ async def _head_ok(url: str, *, headers: dict | None = None) -> tuple[bool, str]
         return False, f"请求失败: {exc}"
     if resp.status in (200, 301, 302, 204):
         return True, ""
+    try:
+        text = await resp.text()
+    except Exception:  # noqa: BLE001
+        text = ""
+    rate_limited = github_rate_limit_message(resp, text)
+    if rate_limited:
+        return False, rate_limited
     return False, f"HTTP {resp.status}"
 
 

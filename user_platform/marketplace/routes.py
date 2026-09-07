@@ -2319,12 +2319,16 @@ async def sync_agency_agents_route(
     """手动同步 agency-agents（后台异步执行，立即返回）。
 
     前端轮询 ``GET /admin/marketplace/agency-agents/last-sync`` 看实时进度+日志。
+    ref 优先级：body > 配置 ``agency_agents_ref`` > 内置基线 commit。
     """
     from . import agency_agents_convert
+    from .source_config import get_source_config_async
 
     if agency_agents_convert._progress.get("running"):
         raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
-    ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
+    cfg = await get_source_config_async()
+    ref = (str(body.get("ref") or "").strip() or str(cfg.get("agency_agents_ref") or "").strip()
+           or agency_agents_convert.DEFAULT_REF)
     flush = bool(body.get("flush"))
     dry = bool(body.get("dry_run"))
     asyncio.create_task(agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry))
@@ -2368,12 +2372,20 @@ async def _sync_run_fallback(source: str, memory: dict) -> dict:
 async def sync_agency_agents_zh_route(
     body: dict = Body(default={}), _: User = Depends(_require_admin)
 ) -> dict:
-    """手动同步 agency-agents-zh（后台异步执行，立即返回）。"""
+    """手动同步 agency-agents-zh（后台异步执行，立即返回）。
+
+    ref 优先级：body > 配置 ``agency_agents_zh_ref`` > 中文源 main 分支。
+    （fork 与英文源历史分叉，英文基线 commit 在 fork 里不存在——之前用英文
+    DEFAULT_REF 兜底导致每次 404。）
+    """
     from . import agency_agents_convert
+    from .source_config import get_source_config_async
 
     if agency_agents_convert._progress.get("running"):
         raise HTTPException(status_code=409, detail="已有同步在运行中，请等当前任务完成")
-    ref = str(body.get("ref") or "").strip() or agency_agents_convert.DEFAULT_REF
+    cfg = await get_source_config_async()
+    ref = (str(body.get("ref") or "").strip() or str(cfg.get("agency_agents_zh_ref") or "").strip()
+           or agency_agents_convert.DEFAULT_ZH_REF)
     flush = bool(body.get("flush"))
     dry = bool(body.get("dry_run"))
     asyncio.create_task(agency_agents_convert.sync_agency_agents(ref=ref, flush=flush, dry_run=dry, repo="jnMetaCode/agency-agents-zh"))
@@ -2579,15 +2591,14 @@ async def trigger_leaderboard_sync(_: User = Depends(_require_admin)) -> dict:
 async def update_leaderboard_item(
     item_id: int, body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
-    """管理员收口归类/可安装性/标签/启动方式/名次。不含发布——发布是独立动作。"""
+    """管理员收口归类/可安装性/标签/启动方式/名次。**不含发布**——发布是独立的
+    推送动作（POST /publish 入队，worker 校验门禁后翻状态）。patch 里的 ``status``
+    在 store 层被忽略：编辑保存绝不静默发布。"""
     import marketplace_leaderboard_store as store
 
-    source = await get_source_config_async()
-    require_verified = bool(source.get("leaderboard_require_verified"))
     try:
         row = await store.update_curation(
             item_id, body if isinstance(body, dict) else {},
-            require_verified=require_verified,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2596,16 +2607,16 @@ async def update_leaderboard_item(
     return row
 
 
-@admin_router.post("/admin/leaderboard/publish")
+@admin_router.post("/admin/leaderboard/publish", status_code=202)
 async def publish_leaderboard_items(
     body: dict = Body(...), user: User = Depends(_require_admin)
 ) -> dict:
-    """批量发布（也用于单条：传一个 id）。
+    """批量推送发布（也用于单条：传一个 id）。**入队即返回**，后台 worker 逐条校验。
 
-    逐条校验后放行：已发布的算 skipped（幂等），声明可装但未归类的进 failed 并说明
-    原因，互不影响。发布 = 用户侧可见；仅浏览条目也能发布，只是没有安装入口。
-    MCP launch_spec 门禁（软+开关）：可安装且分类含 mcp 的条目至少 filled 才放行，
-    ``leaderboard_require_verified`` 开时要求 verified。
+    校验语义与旧同步发布一致（publish_items：已发布幂等 skipped、可装无分类先从
+    上游推导、MCP launch_spec 门禁软/硬由 ``leaderboard_require_verified`` 控制），
+    但执行移到 publisher worker——门禁不过的条目进 failed 带原因，指数退避自动
+    重试，达上限置 failed 供管理页手动重试（发布队列面板 module=leaderboard 可见）。
     """
     import marketplace_leaderboard_store as store
 
@@ -2622,13 +2633,18 @@ async def publish_leaderboard_items(
             ids.append(value)
     if not ids:
         raise HTTPException(status_code=400, detail="请至少选择一个条目")
-    source = await get_source_config_async()
-    require_verified = bool(source.get("leaderboard_require_verified"))
-    result = await store.publish_items(
+    enqueued, skipped = await store.enqueue_publish_jobs(
         ids, operator=str(getattr(user, "username", "") or user.id),
-        require_verified=require_verified,
     )
-    return {**result, "requested": len(ids), "count": len(result["published"])}
+    if not enqueued:
+        # 全部已发布/不存在：无 job 可跑，直接把幂等结果回给前端（仍是 202 语义）。
+        return {"queued": [], "skipped": skipped, "requested": len(ids), "detail": "所选条目均已是发布态，无需推送"}
+    return {
+        "queued": enqueued,
+        "skipped": skipped,
+        "requested": len(ids),
+        "detail": f"已提交推送 {len(enqueued)} 项，发布队列处理中（校验不过的条目会带原因进失败列表）",
+    }
 
 
 @admin_router.post("/admin/leaderboard/unpublish")

@@ -127,6 +127,13 @@ class UserPlatformSettings:
     # Optional full execution image for Review-capable Docker nodes. Ordinary
     # nodes keep using agent_compose_agent_image; the Review config page opts in.
     node_review_image: str
+    # Host-tool install source (环境面板「安装 Node.js」按钮): which Node.js
+    # LTS the server hands to nodes, and the dist mirror the archive URLs are
+    # built from. China deployments point the mirror at npmmirror.com/mirrors/node.
+    # Archives are fetched by the NODE through its own egress proxy (same route
+    # as self/runtime upgrade), not by the server.
+    agent_compose_nodejs_version: str
+    agent_compose_nodejs_mirror: str
     # In-process NodeService server (the Python reimplementation of the
     # agent-compose daemon's node control plane). Enabled by default when the
     # compatibility layer is enabled; the env switch remains an emergency
@@ -247,6 +254,8 @@ def load_settings() -> UserPlatformSettings:
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),
         agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", ""),
         agent_compose_agent_image=_resolve("AGENT_COMPOSE_AGENT_IMAGE", "ai-lubricant-node:local"),
+        agent_compose_nodejs_version=_resolve("AGENT_COMPOSE_NODEJS_VERSION", "22.17.0"),
+        agent_compose_nodejs_mirror=_resolve("AGENT_COMPOSE_NODEJS_MIRROR", "https://nodejs.org/dist"),
         node_review_image=_resolve("AI_LUBRICANT_NODE_REVIEW_IMAGE", "ai-lubricant-node-review:local", legacy_name="MONKEYCODE_NODE_REVIEW_IMAGE"),
         node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", default=True),
         node_credential_encryption_key=_resolve_first(("NODE_CREDENTIAL_ENCRYPTION_KEY",), ""),

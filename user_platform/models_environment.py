@@ -161,6 +161,13 @@ class NodeSystemEnvEntry(Model):
     Unlike the shared-tier table this DOES carry MCP rows — display only, because
     writing the operator's MCP config would leak per-task credentials into a
     directory other things read.
+
+    Identity is (node_id, kind, provider, name): the node reports MCP entries
+    keyed (provider, name) on purpose — the same server name in two editors'
+    configs is two capabilities, because each runtime loads its own definition
+    — so ``provider`` must be part of the unique key or such a report dies on
+    insert. File kinds can never collide across providers (the node merges
+    same-name files into one row), so the wider key costs nothing there.
     """
 
     id = fields.UUIDField(pk=True)
@@ -191,5 +198,5 @@ class NodeSystemEnvEntry(Model):
 
     class Meta:
         table = "mc_node_system_env_entries"
-        unique_together = (("node_id", "kind", "name"),)
+        unique_together = (("node_id", "kind", "provider", "name"),)
         indexes = (("node_id",),)

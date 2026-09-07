@@ -122,6 +122,7 @@ def mount_routes(app) -> bool:
             user_router as project_prompts_user_router,
         )
         from .routes_resources import router as resource_references_router
+        from .routes_github_recognize import router as github_recognize_router
         from .routes_environment import router as environment_router
         from .system_env_upload import router as system_env_upload_router
         from .routes_shell_approval import router as shell_approval_router
@@ -167,6 +168,7 @@ def mount_routes(app) -> bool:
         app.include_router(project_prompts_admin_router)
         app.include_router(project_prompts_user_router)
         app.include_router(resource_references_router)
+        app.include_router(github_recognize_router)
         app.include_router(shell_approval_router)
         app.include_router(tunnel_router)
 

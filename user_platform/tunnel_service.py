@@ -53,6 +53,10 @@ _SECRET_KEYS = ("token", "api_token", "credentials")
 # hyphen. A domain is one or more labels joined by dots (max 253 total).
 _DNS_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 
+# frpc client `user` (scheme config) and frpc proxy names (binding override):
+# plain TOML-safe identifiers, no quotes/whitespace/control characters.
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
+
 
 class TunnelServiceError(Exception):
     def __init__(self, code: str, message: str):
@@ -120,12 +124,38 @@ def _validate_scheme_config(kind: str, config: dict[str, Any]) -> None:
     if kind in ("frpc", "npc"):
         if not (config.get("server_addr") or "").strip():
             raise TunnelServiceError("invalid_argument", "server_addr is required")
-        rng = config.get("port_range") or []
-        if len(rng) != 2 or not all(isinstance(x, int) for x in rng):
-            raise TunnelServiceError("invalid_argument", "port_range must be [lo:int, hi:int]")
+        # port_range is now optional: a scheme without one does no port-range
+        # restriction — each binding must then carry its own remote_port. A
+        # half/zero value like [0, 0] is treated as "unset" and dropped so the
+        # old front-end's empty-submission form self-heals; a real two-int
+        # range is validated in place.
+        rng = config.get("port_range")
+        if rng and any(rng):
+            if not isinstance(rng, list) or len(rng) != 2 or not all(isinstance(x, int) for x in rng):
+                raise TunnelServiceError("invalid_argument", "port_range must be [lo:int, hi:int]")
+            lo, hi = int(rng[0]), int(rng[1])
+            if lo <= 0 or hi < lo:
+                raise TunnelServiceError("invalid_argument", f"invalid port_range [{lo}, {hi}]")
+        elif "port_range" in config:
+            del config["port_range"]
         # domain is optional for frpc/npc — a public-facing name for display.
         if str(config.get("domain") or "").strip():
             config["domain"] = _normalize_domain(str(config["domain"]))
+        # frpc only: an optional client `user` (TOML top-level). It also prefixes
+        # proxy names as `user.name`. npc's [common] has no user field, so the
+        # override is validated/kept only for frpc.
+        if kind == "frpc":
+            user = str(config.get("user") or "").strip()
+            if user:
+                if not _SAFE_NAME.match(user):
+                    raise TunnelServiceError(
+                        "invalid_argument",
+                        "user may only contain letters, digits, '.', '_' or '-'",
+                    )
+                config["user"] = user
+            elif "user" in config:
+                # empty string → drop the key so it is not echoed back.
+                del config["user"]
     elif kind == "cloudflared":
         mode = (config.get("mode") or "quick").strip()
         if mode not in ("quick", "managed"):
@@ -180,6 +210,68 @@ def _merge_masked_secrets(kind: str, incoming: dict, stored: dict | None) -> dic
     return merged
 
 
+def _public_host(scheme: TunnelScheme) -> str:
+    """The public-facing host for a frpc/npc binding address (domain or addr)."""
+    config = scheme.config or {}
+    return str(config.get("domain") or "").strip() or str(config.get("server_addr") or "")
+
+
+def _effective_allocated(row: TunnelBinding) -> int | None:
+    """The binding's auto-allocated port as an int, if it has one."""
+    try:
+        return int(row.allocated_value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_proxy_name(value: str) -> str:
+    """Strip + validate a frpc proxy name override; return the cleaned name."""
+    name = (value or "").strip()
+    if not _SAFE_NAME.match(name):
+        raise TunnelServiceError(
+            "invalid_argument",
+            "proxy name may only contain letters, digits, '.', '_' or '-'",
+        )
+    return name
+
+
+async def _port_in_use(
+    scheme_id, port: int, *, exclude_binding_id=None
+) -> bool:
+    """Is ``port`` already claimed by another live binding of this scheme?
+
+    A port is claimed either via auto-allocation (``allocated_value``) or as a
+    user-chosen ``remote_port`` override. ``exclude_binding_id`` skips the
+    binding being edited so its own current port never blocks the update.
+    """
+    rows = await TunnelBinding.filter(scheme_id=scheme_id).only(
+        "id", "allocated_value", "remote_port"
+    )
+    target = str(port)
+    for row in rows:
+        if exclude_binding_id is not None and str(row.id) == str(exclude_binding_id):
+            continue
+        if str(row.allocated_value or "") == target:
+            return True
+        if row.remote_port and int(row.remote_port) == port:
+            return True
+    return False
+
+
+async def _proxy_name_in_use(
+    scheme_id, name: str, *, exclude_binding_id=None
+) -> bool:
+    """Is ``name`` already taken by another live binding's proxy name?"""
+    rows = await TunnelBinding.filter(
+        scheme_id=scheme_id, proxy_name=name
+    ).only("id")
+    for row in rows:
+        if exclude_binding_id is not None and str(row.id) == str(exclude_binding_id):
+            continue
+        return True
+    return False
+
+
 def _scheme_dict(row: TunnelScheme) -> dict:
     return {
         "id": str(row.id),
@@ -202,6 +294,8 @@ def _binding_dict(row: TunnelBinding) -> dict:
         "local_host": row.local_host,
         "local_port": row.local_port,
         "description": row.description,
+        "proxy_name": row.proxy_name,
+        "remote_port": row.remote_port,
         "hostname": row.hostname,
         "public_addr": row.public_addr,
         "allocated_value": row.allocated_value,
@@ -362,6 +456,8 @@ async def create_binding(
     subdomain: str | None = None,
     project_id: str | None = None,
     description: str | None = None,
+    proxy_name: str | None = None,
+    remote_port: int | None = None,
 ) -> dict:
     """Create a binding and return pending; the runtime service starts the client.
 
@@ -372,6 +468,11 @@ async def create_binding(
     runtime side. The HTTP response is always ``pending`` — actual process
     start, Cloudflare API, node RPC, and binary download happen asynchronously
     in the standalone runtime service, never in this request.
+
+    frpc/npc bindings may override the generated proxy: an explicit
+    ``remote_port`` skips port-range allocation (``public_addr`` then is
+    ``<public host>:<remote_port>``), and ``proxy_name`` (frpc only) replaces
+    the generated ``tunnel-<id>`` proxy name in the client config.
     """
     scheme = await TunnelScheme.get_or_none(
         id=uuid.UUID(scheme_id), enabled=True, user_id=uuid.UUID(user_id)
@@ -399,11 +500,46 @@ async def create_binding(
         # time, so surface it now — otherwise the list shows "地址生成中…" until
         # the runtime happens to provision DNS, which can take seconds or fail.
         public_addr_override = f"https://{hostname}"
+        # cloudflared has no proxy-name/remote-port concept; ignore overrides.
+        proxy_name = None
+        remote_port = None
 
-    try:
-        alloc = await allocate(scheme)
-    except AllocationError as exc:
-        raise TunnelServiceError("allocation_failed", str(exc)) from exc
+    # frpc/npc overrides: validate + dedupe before touching the allocator.
+    clean_proxy_name: str | None = None
+    clean_remote_port: int | None = None
+    if scheme.kind in ("frpc", "npc"):
+        if proxy_name and scheme.kind == "frpc":
+            clean_proxy_name = _validate_proxy_name(proxy_name)
+            if await _proxy_name_in_use(scheme.id, clean_proxy_name):
+                raise TunnelServiceError(
+                    "in_use", f"proxy name {clean_proxy_name!r} already used in this scheme"
+                )
+        if remote_port:
+            clean_remote_port = int(remote_port)
+            if not 1 <= clean_remote_port <= 65535:
+                raise TunnelServiceError("invalid_argument", "remote_port must be 1-65535")
+            if await _port_in_use(scheme.id, clean_remote_port):
+                raise TunnelServiceError(
+                    "in_use", f"remote port {clean_remote_port} already used in this scheme"
+                )
+        elif not (config.get("port_range") or []):
+            # No user port and no scheme port range to auto-allocate from.
+            raise TunnelServiceError(
+                "invalid_argument",
+                "该方案未配置端口段,创建代理时必须填写远端端口",
+            )
+
+    if clean_remote_port:
+        # User-chosen port: deterministic address, no pool allocation.
+        public_addr = public_addr_override or f"{_public_host(scheme)}:{clean_remote_port}"
+        allocated_value = None
+    else:
+        try:
+            alloc = await allocate(scheme)
+        except AllocationError as exc:
+            raise TunnelServiceError("allocation_failed", str(exc)) from exc
+        public_addr = public_addr_override or alloc.get("public_addr")
+        allocated_value = alloc.get("allocated_value")
 
     resolved_node = (node_id or "").strip()
     if not resolved_node:
@@ -422,15 +558,18 @@ async def create_binding(
         local_host=local_host or "127.0.0.1",
         local_port=int(local_port),
         description=(description or "").strip() or None,
+        proxy_name=clean_proxy_name,
+        remote_port=clean_remote_port,
         hostname=hostname,
-        public_addr=public_addr_override or alloc.get("public_addr"),
-        allocated_value=alloc.get("allocated_value"),
+        public_addr=public_addr,
+        allocated_value=allocated_value,
         desired_state="running",
         client_status="pending",
     )
     logger.info(
-        "[tunnel] binding created: id={} scheme={} node={} local={}:{} hostname={} public={}",
+        "[tunnel] binding created: id={} scheme={} node={} local={}:{} hostname={} public={} name={} remote_port={}",
         row.id, scheme.kind, resolved_node, row.local_host, row.local_port, hostname, row.public_addr,
+        clean_proxy_name, clean_remote_port,
     )
     # Wake the runtime service to start the client. Never block the HTTP
     # request on process spawn / Cloudflare API / node RPC — return pending.
@@ -452,15 +591,23 @@ async def update_binding(
     local_host: str = "127.0.0.1",
     subdomain: str | None = None,
     description: str | None = None,
+    proxy_name: str | None = None,
+    remote_port: int | None = None,
 ) -> dict:
     """Edit a binding's mutable fields; runtime reconciles asynchronously.
 
     Immutable: ``scheme_id`` (runtime groups by target×scheme, so cross-scheme
-    migration is delete+create). Mutable: target node, local host/port, and the
-    cloudflared managed subdomain. A managed subdomain change rebuilds that
-    binding's DNS record on the next runtime reconcile: we drop the old
-    ``dns_record_id`` here so ``_prepare_managed`` creates a fresh one for the
-    new hostname. Never blocks the HTTP request on Cloudflare or process restart.
+    migration is delete+create). Mutable: target node, local host/port, the
+    cloudflared managed subdomain, and the frpc/npc proxy overrides. A managed
+    subdomain change rebuilds that binding's DNS record on the next runtime
+    reconcile: we drop the old ``dns_record_id`` here so ``_prepare_managed``
+    creates a fresh one for the new hostname. Never blocks the HTTP request on
+    Cloudflare or process restart.
+
+    ``remote_port`` empty means "keep the current port" (auto-allocated or
+    previous override); a value that differs from the current effective port
+    re-validates uniqueness, clears the pool allocation, and recomputes the
+    advertised address. ``proxy_name`` is always written (empty → cleared).
     """
     row = await TunnelBinding.get_or_none(
         id=uuid.UUID(binding_id), user_id=uuid.UUID(user_id)
@@ -510,16 +657,50 @@ async def update_binding(
     row.local_port = int(local_port)
     row.description = (description or "").strip() or None
     row.hostname = new_hostname
+
+    # frpc/npc proxy overrides. Empty remote_port = keep current; an explicit
+    # change re-checks uniqueness and recomputes the public address.
+    if scheme.kind in ("frpc", "npc"):
+        if proxy_name and scheme.kind == "frpc":
+            clean_name = _validate_proxy_name(proxy_name)
+            if clean_name != (row.proxy_name or "") and await _proxy_name_in_use(
+                scheme.id, clean_name, exclude_binding_id=row.id
+            ):
+                raise TunnelServiceError(
+                    "in_use", f"proxy name {clean_name!r} already used in this scheme"
+                )
+            row.proxy_name = clean_name
+        elif scheme.kind == "frpc":
+            row.proxy_name = None
+        if remote_port:
+            port = int(remote_port)
+            if not 1 <= port <= 65535:
+                raise TunnelServiceError("invalid_argument", "remote_port must be 1-65535")
+            current_effective = row.remote_port or _effective_allocated(row)
+            if port != current_effective:
+                if await _port_in_use(scheme.id, port, exclude_binding_id=row.id):
+                    raise TunnelServiceError(
+                        "in_use", f"remote port {port} already used in this scheme"
+                    )
+                row.remote_port = port
+                row.allocated_value = None
+                row.public_addr = f"{_public_host(scheme)}:{port}"
+        elif not row.remote_port:
+            # No override given and none stored: keep the pool allocation.
+            pass
+
     row.desired_state = "running"
     row.client_status = "pending"
     row.error = None
     await row.save(update_fields=[
         "node_id", "local_host", "local_port", "hostname", "public_addr",
-        "description", "desired_state", "client_status", "error", "updated_at",
+        "description", "proxy_name", "remote_port",
+        "desired_state", "client_status", "error", "updated_at",
     ])
     logger.info(
-        "[tunnel] binding updated: id={} node={} local={}:{} hostname={}",
+        "[tunnel] binding updated: id={} node={} local={}:{} hostname={} name={} remote_port={}",
         row.id, resolved_node, row.local_host, row.local_port, row.hostname,
+        row.proxy_name, row.remote_port,
     )
     from .tunnel_notify import notify_tunnel_changed
 

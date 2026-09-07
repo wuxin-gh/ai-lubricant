@@ -1363,6 +1363,59 @@ class NodesService:
         client = get_local_node_client()
         return await client.manage_editor(node_id, editor, action)
 
+    async def install_host_tool(
+        self, node_id: str, tool: str, *, proxy_config_id: str = ""
+    ) -> dict:
+        """让在线节点安装宿主级运行依赖（当前仅 Node.js，含 npm）。
+
+        环境面板 / 审批弹窗的「安装」按钮走这里。节点进程无需 root：装的是
+        nodejs.org 官方归档，解压进节点自管 tools 目录并把该 bin 目录前置进
+        节点进程 PATH（节点端 InstallHostTool 帧处理），审批硬门禁缺 node/npm
+        时也能点——控制面守卫与 manage_editor 同口径（在线即可，不卡审批）。
+
+        下载 URL 由服务端按节点上报的 os/arch 拼（``agent_compose_nodejs_*``
+        配置版本与镜像）；节点用自己绑定的出口代理拉归档。sha256 留空——节点端
+        会顺手抓同目录 SHASUMS256.txt 校验。
+        """
+        node = await self.get_node_if_exists(node_id)
+        if node is None:
+            raise NodesServiceError("not_found", f"节点 {node_id} 不存在")
+        caps = node.get("capabilities") or {}
+        os_name = str(caps.get("os") or "").strip()
+        arch = str(caps.get("arch") or "").strip()
+        if not os_name or not arch:
+            raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择 Node.js 归档")
+
+        # 没显式传代理就用节点常驻绑定；再空才直连（与 upgrade_node 同规则）。
+        chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")
+        from node_upgrade_targets import resolve_proxy
+
+        try:
+            proxy_fields = await resolve_proxy(chosen_proxy_id)
+        except Exception as exc:
+            raise NodesServiceError("invalid_argument", str(exc)) from exc
+
+        version = (config.settings.agent_compose_nodejs_version or "").strip()
+        mirror = (config.settings.agent_compose_nodejs_mirror or "https://nodejs.org/dist").rstrip("/")
+        if not version or not mirror:
+            raise NodesServiceError("failed_precondition", "服务端未配置 Node.js 版本/镜像")
+        # nodejs.org 命名：linux/darwin 用 node-vX-os-arch.tar.gz（顶层包一层目录）；
+        # Windows 是 node-vX-win-arch.zip（归档根即安装根）。
+        if os_name == "windows":
+            archive = f"node-v{version}-win-{arch}.zip"
+        elif os_name in ("linux", "darwin"):
+            archive = f"node-v{version}-{os_name}-{arch}.tar.gz"
+        else:
+            raise NodesServiceError("invalid_argument", f"不支持在 {os_name} 节点上安装 Node.js")
+        target = {
+            "target_version": version,
+            "download_url": f"{mirror}/v{version}/{archive}",
+            "sha256": "",
+            **proxy_fields,
+        }
+        client = get_local_node_client()
+        return await client.install_host_tool(node_id, tool, target=target)
+
     # ── 共享环境：node_server 只做「下发 + 回报磁盘事实」，不持台账 ──────────────
     # 用户级台账（哪些环境、各自的资源集）在 environment_service，这里只把
     # create/remove/sync/inspect 透传给 node-server 控制面。
@@ -1831,6 +1884,8 @@ class NodesService:
         startup_method: str = "docker",
         node_name: str | None = None,
         image: str | None = None,
+        proxy_config_id: str = "",
+        server_url: str = "",
     ) -> dict:
         """Launch a new execution node owned by the group's management node.
 
@@ -1854,6 +1909,7 @@ class NodesService:
             node_name=node_name,
             manager_node_id=manager_node_id,
             labels={"guest_image": image} if image else None,
+            proxy_config_id=proxy_config_id,
         )
         new_node_id = result.get("node_id")
         if new_node_id:
@@ -1867,6 +1923,25 @@ class NodesService:
                     "node_name": (result.get("node") or {}).get("node_name") or new_node_id,
                 },
             )
+        # Persist a bootstrap record so the public install.sh endpoint also works
+        # for this node (manual reinstall / a manager that cannot auto-launch):
+        # it carries the chosen egress proxy, matching the admin onboard route.
+        # Best-effort like the admin path — Redis being down must not fail the
+        # group node creation itself.
+        if new_node_id and result.get("secret"):
+            try:
+                await save_node_bootstrap(
+                    new_node_id,
+                    secret=result["secret"],
+                    server_url=server_url,
+                    role="execution",
+                    startup_method=startup_method,
+                    proxy_config_id=proxy_config_id,
+                )
+            except Exception:
+                logger.warning(
+                    "[nodes] failed to save team node bootstrap for {}", new_node_id, exc_info=True
+                )
         return result
 
     async def delete_group_execution_node(

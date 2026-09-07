@@ -78,18 +78,22 @@ def _frpc_group_toml(bindings: list[TunnelBinding], scheme: TunnelScheme) -> str
         f'serverAddr = "{cfg.get("server_addr", "")}"',
         f'serverPort = {int(cfg.get("server_port", 0) or 0)}',
     ]
+    user = str(cfg.get("user") or "").strip()
+    if user:
+        lines.append(f'user = "{user}"')
     token = cfg.get("token", "")
     if token:
         lines.append(f'auth.token = "{token}"')
     for binding in bindings:
+        name = (binding.proxy_name or "").strip() or f"tunnel-{binding.id}"
         lines.extend([
             "",
             "[[proxies]]",
-            f'name = "tunnel-{binding.id}"',
+            f'name = "{name}"',
             'type = "tcp"',
             f'localIP = "{binding.local_host}"',
             f'localPort = {int(binding.local_port)}',
-            f'remotePort = {int(binding.allocated_value)}',
+            f'remotePort = {int(binding.remote_port or binding.allocated_value or 0)}',
         ])
     return "\n".join(lines) + "\n"
 
@@ -116,7 +120,7 @@ def _npc_conf(binding: TunnelBinding, scheme: TunnelScheme) -> str:
     lines.append("")
     lines.append("[tcp]")
     lines.append(f'local_port={int(binding.local_port)}')
-    lines.append(f'remote_port={int(binding.allocated_value)}')
+    lines.append(f'remote_port={int(binding.remote_port or binding.allocated_value or 0)}')
     return "\n".join(lines) + "\n"
 
 

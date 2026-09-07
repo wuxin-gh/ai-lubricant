@@ -45,8 +45,14 @@ from .validator import MARKET_EXPORT_SCHEMA, validate_manifest
 
 SOURCE_OWNER = "msitarzewski"
 SOURCE_REPO = "agency-agents"
-# 用户指定的基线 commit；换基线走 sync_agency_agents(ref=...)。
+# 英文源：用户指定的基线 commit；换基线走 sync_agency_agents(ref=...)。
 DEFAULT_REF = "3c9588880b7cafaec325a104899fd8bbe27e7d72"
+# 中文源（jnMetaCode/agency-agents-zh）与英文源历史分叉——英文源的 pinned sha 在
+# fork 里不存在（404 实证），所以中文源默认跟它自己的 main 分支（社区源持续更新，
+# 跟分支合理；分支 ref 走 1 小时 TTL 缓存）。要钉死某次翻译基线用 config 的
+# agency_agents_zh_ref 传 sha。
+ZH_REPO = "jnMetaCode/agency-agents-zh"
+DEFAULT_ZH_REF = "main"
 MODULE = "prompts"
 DEFAULT_VERSION = "1.0.0"
 DEFAULT_PROVIDERS = ["claude", "codex", "opencode", "cursor", "gemini"]
@@ -104,16 +110,26 @@ def _is_agent_path(rel: str) -> bool:
 async def _fetch_tarball(ref: str, repo: str = SOURCE_REPO, *, proxy_id: str = "") -> bytes:
     """整仓 tarball，经 proxy_manager（codeload 主路，api.github 备路；各重试 3 次）。
 
-    ``repo`` 默认英文源；中文源传 ``jnMetaCode/agency-agents-zh``。
-    ``proxy_id``：本源专用代理（留空回落全局 ``proxy_id``）。
+    ``repo`` 默认英文源（``agency-agents``）；中文源传 ``jnMetaCode/agency-agents-zh``。
+    两个源 owner 不同（英文 msitarzewski / 中文 jnMetaCode），所以这里按 ``owner/repo``
+    整串拆 owner，不假设 ``SOURCE_OWNER``。``proxy_id`` 留空回落全局。
     """
     import asyncio
 
     from providers.proxy_manager import get_proxy_manager
 
+    # repo 两种形态："agency-agents"（name-only，英文源默认）或
+    # "jnMetaCode/agency-agents-zh"（owner/name，中文源——owner 与英文源不同）。
+    # 拆成 (owner, name)：name-only 回落 SOURCE_OWNER。
+    text = str(repo).strip()
+    if "/" in text:
+        owner, name = (part.strip() for part in text.split("/", 1))
+    else:
+        owner, name = SOURCE_OWNER, (text or SOURCE_REPO)
+    full_repo = f"{owner}/{name}"
     urls = [
-        f"https://codeload.github.com/{SOURCE_OWNER}/{repo}/tar.gz/{ref}",
-        f"https://api.github.com/repos/{SOURCE_OWNER}/{repo}/tar/{ref}",
+        f"https://codeload.github.com/{owner}/{name}/tar.gz/{ref}",
+        f"https://api.github.com/repos/{owner}/{name}/tar/{ref}",
     ]
     manager = get_proxy_manager()
     pid = proxy_id or mp_config.settings.proxy_id or None
@@ -137,7 +153,7 @@ async def _fetch_tarball(ref: str, repo: str = SOURCE_REPO, *, proxy_id: str = "
                 last_err = exc
             if attempt < 2:
                 await asyncio.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"拉取 {SOURCE_OWNER}/{SOURCE_REPO}@{ref} 失败: {last_err}")
+    raise RuntimeError(f"拉取 {full_repo}@{ref} 失败: {last_err}")
 
 
 def _extract_source(data: bytes) -> dict[str, str]:
@@ -447,19 +463,23 @@ def _manifest_to_leaderboard_item(manifest: dict, source_name: str) -> dict:
 
 
 async def sync_agency_agents(
-    *, ref: str = DEFAULT_REF, flush: bool = False, dry_run: bool = False,
+    *, ref: str = "", flush: bool = False, dry_run: bool = False,
     repo: str = SOURCE_REPO,
 ) -> dict[str, Any]:
     """服务端同步：拉源 → 转换 → merge 进市场 prompts 模块。返回 report。
 
-    ``repo`` 默认英文源（agency-agents）；中文源传 ``agency-agents-zh``。
-    dry_run=True 只转换+校验不落库（管理端先看报告再真同步）。结果存模块级
-    ``_last_result`` 供回显；异常向上抛（路由层转 502），但失败也记进 _last_result。
+    ``repo`` 默认英文源（agency-agents）；中文源传 ``jnMetaCode/agency-agents-zh``。
+    ``ref`` 留空按源取默认：英文源=基线 commit（DEFAULT_REF）；中文源=其 main 分支
+    （DEFAULT_ZH_REF——fork 与英文源历史分叉，英文 sha 在 fork 里不存在）。dry_run=True
+    只转换+校验不落库。结果存模块级 ``_last_result`` 供回显；异常向上抛（路由层转
+    502），但失败也记进 _last_result 与 sync_runs。
     """
     global _last_result, _last_result_zh, _progress
     started = datetime.now(timezone.utc).isoformat()
-    source_name = "agency-agents-zh" if repo != SOURCE_REPO else "agency-agents"
-    result_store = _last_result_zh if repo != SOURCE_REPO else _last_result
+    is_zh = "agency-agents-zh" in str(repo)
+    source_name = "agency-agents-zh" if is_zh else "agency-agents"
+    result_store = _last_result_zh if is_zh else _last_result
+    ref = str(ref or "").strip() or (DEFAULT_ZH_REF if is_zh else DEFAULT_REF)
     logs: list[dict[str, str]] = []
 
     def _log(phase: str, detail: str) -> None:
@@ -468,7 +488,7 @@ async def sync_agency_agents(
     # 本源专用代理（留空回落全局 proxy_id）。
     from .source_config import get_source_config_async, effective_proxy_id, record_source_sync
     source_cfg = await get_source_config_async()
-    own_proxy_key = "agency_agents_zh_proxy_id" if repo != SOURCE_REPO else "agency_agents_proxy_id"
+    own_proxy_key = "agency_agents_zh_proxy_id" if is_zh else "agency_agents_proxy_id"
     proxy_id = effective_proxy_id(source_cfg, own_proxy_key)
 
     # 进入同步态：实时进度可见
