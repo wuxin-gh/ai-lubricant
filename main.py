@@ -728,7 +728,23 @@ async def lifespan(_app: FastAPI):
 
     loop_lag_probe = asyncio.create_task(_loop_lag_probe(), name="loop-lag-probe")
 
+    # 局域网发现（UDP 广播应答，见 lan_discovery.py / docs/lan-discovery.md）。
+    # 失败只 warning 不阻断启动；loopback HTTP bind 时自动抑制响应。
+    try:
+        from lan_discovery import start_lan_discovery
+
+        await start_lan_discovery()
+    except Exception:
+        logger.exception("[lan-discovery] startup failed; main service continues")
+
     yield
+
+    try:
+        from lan_discovery import stop_lan_discovery
+
+        await stop_lan_discovery()
+    except Exception:
+        logger.exception("[lan-discovery] shutdown failed")
 
     if orphan_reservation_reaper:
         orphan_reservation_reaper.cancel()
