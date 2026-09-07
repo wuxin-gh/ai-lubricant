@@ -4,10 +4,17 @@
 入库——prepare 时从市场 device-control iOS 发行版解析（GitHub Release 直链 +
 sha256），宿主节点经自身出口代理下载后重签安装。job 路由发起
 prepare/renew/reinstall，轮询 job 进度，取消 job。
+
+第三种签名方式 ``apple_id``（免费 Apple ID 全自动，2026-09 移植 iPASide 引擎到
+服务端）：两步登录端点（login → verify-2fa，密码绝不落库）+ 派发前物化——
+apple_id 配置现算成 p12 形状 secret_data 走既有派发链，节点零改动。
 """
 from __future__ import annotations
 
+import asyncio
+import secrets as _secrets
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -45,8 +52,62 @@ class WdaJobRequest(BaseModel):
     signing_profile_id: int | None = None
     # 留空 = 回退 prepare 落库的绑定值（renew / 自动续签不传）；再没有才用
     # WDA 官方默认。免费签名（自备 P12）在 prepare 时必须传使用者自己的 App ID。
+    # apple_id 配置免传：服务端按团队域作用域自动派生，前端隐藏此输入。
     wda_bundle_id: str = ""
     xctest_config_name: str = ""
+
+
+class AppleIdLoginReq(BaseModel):
+    name: str = ""
+    email: str
+    # 密码只在请求体内走一遭（2FA 完成需重发，引擎设计如此），绝不落库/落日志。
+    password: str
+    # 原地更新已有配置（重新登录）：id 不变，设备绑定的 signing_profile_id 链不断。
+    profile_id: int | None = None
+
+
+class AppleIdVerify2faReq(BaseModel):
+    login_token: str
+    email: str
+    password: str
+    code: str
+    profile_id: int | None = None
+
+
+# ── Apple ID 登录中间态（进程内 TTL dict，仿 _BUILD_META 模式）────────────────
+# login 成功但需 2FA 时，把 pending（adsid/idms——不含密码）暂存 10 分钟，
+# login_token 是随机 token。多 worker 部署下 2FA 必须打回同一 worker——单进程
+# 部署（本项目现状）无此问题。
+_APPLE_2FA_TTL_SECONDS = 10 * 60
+_APPLE_2FA_PENDING: dict[str, dict[str, Any]] = {}
+
+
+def _prune_apple_2fa_pending(now: datetime) -> None:
+    expired = [
+        token
+        for token, entry in _APPLE_2FA_PENDING.items()
+        if (entry.get("expires_at") or now) < now
+    ]
+    for token in expired:
+        _APPLE_2FA_PENDING.pop(token, None)
+
+
+def _load_apple_engine() -> Any:
+    """惰性加载 Apple ID 签名引擎（apple_signing 包）。
+
+    依赖（Anisette / srp）缺失时 503 降级——不影响 asc / p12 既有路径。
+    返回 SimpleNamespace(gsa, developer, provision)；测试 monkeypatch 本函数
+    注入假引擎。
+    """
+    try:
+        from .apple_signing import developer as apple_developer
+        from .apple_signing import gsa as apple_gsa
+        from .apple_signing import provision as apple_provision
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Apple ID 签名引擎不可用（依赖未安装）：{exc}"
+        ) from exc
+    return SimpleNamespace(gsa=apple_gsa, developer=apple_developer, provision=apple_provision)
 
 
 async def _resolve_market_wda_asset() -> dict:
@@ -83,7 +144,11 @@ async def _resolve_market_wda_asset() -> dict:
 async def _resolve_signing_profile(
     profile_id: int | None, owner_user_id: str, *, fallback_binding_id=None
 ) -> dict | None:
-    """取签名配置（含 secret_data），renew/reinstall 未显式传时回退到 binding。"""
+    """取签名配置（含 secret_data + id），renew/reinstall 未显式传时回退到 binding。
+
+    返回的 dict 里带 id：apple_id 物化层要按 id 加锁串行 + 回写刷新的材料。
+    （p12/asc 原样派发，多出的 id 键节点侧忽略。）
+    """
     from server import ios_store
 
     effective_id = profile_id
@@ -95,6 +160,7 @@ async def _resolve_signing_profile(
     if not profile:
         raise HTTPException(status_code=404, detail="签名配置不存在")
     return {
+        "id": profile.get("id"),
         "kind": profile.get("kind"),
         "secret_data": profile.get("secret_data"),
     }
@@ -185,6 +251,15 @@ def _enrich_profile(row: dict, *, now: datetime | None = None) -> dict:
     if kind == "asc":
         out["team_id"] = str(secret.get("team_id") or "") or None
         return out
+    if kind == "apple_id":
+        # 会话过期标记（物化失败时置 true）驱动「需重新登录」徽章；登录有效时
+        # expires_at 展示缓存描述文件的到期（自动续签会刷新它，无 expiring 态）。
+        out["team_id"] = str(secret.get("team_id") or "") or None
+        profile = secret.get("profile") or {}
+        out["expires_at"] = str(profile.get("expires_at") or "") or None
+        if secret.get("session_expired"):
+            out["status"] = "expired"
+        return out
     if kind != "p12":
         return out
     meta = ios_store.parse_mobileprovision_metadata(
@@ -269,6 +344,7 @@ async def update_signing_profile(
 
     p12 材料过期后只能原地换——删了重建会换 id，设备绑定的 signing_profile_id
     会立即失效（自动续签报 signing_profile_missing）。asc 同理（key 被吊销换新）。
+    apple_id 只能改名或走重新登录端点（材料是 Apple 侧签发的，手改必坏）。
     """
     from server import ios_store
 
@@ -283,6 +359,11 @@ async def update_signing_profile(
     secret_data = body.secret_data
     if secret_data is not None:
         kind = str(existing.get("kind") or "")
+        if kind == "apple_id":
+            raise HTTPException(
+                status_code=400,
+                detail="Apple ID 配置只能通过重新登录更新（材料由 Apple 侧签发）",
+            )
         if kind == "asc":
             required = {"p8_key", "key_id", "issuer_id", "team_id"}
         else:
@@ -316,6 +397,289 @@ async def delete_signing_profile(profile_id: int, user: User = Depends(get_curre
     if not deleted:
         raise HTTPException(status_code=404, detail="签名配置不存在")
     return {"deleted": True}
+
+
+# ── Apple ID 登录（两步：login → verify-2fa）──────────────────────────────────
+
+
+def _apple_secret_from_session(session: dict[str, Any]) -> dict[str, Any]:
+    """gsa 会话产物 → apple_id secret_data 骨架（密码绝不在内）。"""
+    return {
+        "email": session.get("email"),
+        "adsid": session.get("adsid"),
+        "idms_token": session.get("GsIdmsToken"),
+        "auth_token": session.get("auth_token"),
+        "auth_token_expiry": session.get("auth_token_expiry"),
+        "session_expired": False,
+        # cert / app_id / profile 由物化时 ensure_signing_assets 写入
+    }
+
+
+async def _apple_persist_secret(
+    engine: Any, secret: dict[str, Any], session: dict[str, Any], *, user: User,
+    name: str, profile_id: int | None
+) -> dict:
+    """登录/2FA 成功后的落库路径：捕团队信息（首次）→ 新建或原地更新配置。
+
+    team_id 在登录时尽力捕获（失败不阻塞——物化时 ensure 会兜底 listTeams）；
+    重新登录（profile_id 给到）保留既有 cert/profile 缓存（旧会话签发的材料
+    在新会话下仍可用，团队一致时无需重签发），只换 session token。
+    """
+    from server import ios_store
+
+    if not secret.get("team_id"):
+        try:
+            teams = await asyncio.to_thread(
+                engine.developer.list_teams,
+                {"adsid": secret["adsid"], "auth_token": secret["auth_token"]},
+            )
+            if teams:
+                secret["team_id"] = str(teams[0].get("teamId") or "")
+                secret["team_name"] = str(teams[0].get("name") or "")
+        except Exception:  # noqa: BLE001 — 团队信息只是锦上添花，物化时兜底
+            pass
+
+    if profile_id:
+        existing = await ios_store.get_signing_profile_secret(profile_id, str(user.id))
+        if not existing:
+            raise HTTPException(status_code=404, detail="签名配置不存在")
+        if str(existing.get("kind") or "") != "apple_id":
+            raise HTTPException(status_code=400, detail="该配置不是 Apple ID 类型")
+        old_secret = existing.get("secret_data") or {}
+        # 保留旧 cert/app_id/profile 缓存（团队相同时材料仍有效）。
+        for carry_key in ("cert", "app_id", "profile", "team_id", "team_name"):
+            if old_secret.get(carry_key) and not secret.get(carry_key):
+                secret[carry_key] = old_secret[carry_key]
+        updated = await ios_store.update_signing_profile(
+            profile_id, str(user.id), name or str(existing.get("name") or ""), secret
+        )
+        row = {**updated, "secret_data": secret}
+    else:
+        try:
+            row = await ios_store.create_signing_profile(
+                str(user.id), name or (secret.get("email") or "Apple ID"), "apple_id", secret
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        row["secret_data"] = secret
+    return _enrich_profile(row)
+
+
+async def _apple_finalize_login(
+    engine: Any, result: dict[str, Any], *, user: User, name: str, profile_id: int | None
+) -> dict:
+    """begin_login/complete_2fa 成功结果 → 持久化 + 富化响应。"""
+    secret = _apple_secret_from_session(result["session"])
+    profile = await _apple_persist_secret(
+        engine, secret, result["session"], user=user, name=name, profile_id=profile_id
+    )
+    return {"status": "authenticated", "profile": profile}
+
+
+def _apple_engine_error_to_http(exc: Exception) -> HTTPException:
+    """引擎错误 → HTTP 状态（GsaError 用户可纠正 400；其余依赖/网络 503）。"""
+    from .apple_signing.errors import AnisetteError, EngineError, GsaError
+
+    if isinstance(exc, GsaError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, AnisetteError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, EngineError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=502, detail=f"Apple 服务请求失败: {exc}")
+
+
+@router.post("/signing-profiles/apple-id/login")
+async def apple_id_login(body: AppleIdLoginReq, user: User = Depends(get_current_user)) -> dict:
+    """Apple ID 登录第一步：SRP 认证；无 2FA 直接建配置，有 2FA 返回 login_token。
+
+    密码只在请求体内走一遭（引擎用完即弃）；2FA 完成时**前端要再发一遍密码**
+    （complete_2fa 内部重新 SRP 认证拿 fresh session，引擎设计如此——绝不缓存）。
+    """
+    engine = _load_apple_engine()
+    email = body.email.strip()
+    if not email or not body.password:
+        raise HTTPException(status_code=400, detail="Apple ID 邮箱与密码必填")
+
+    if body.profile_id:
+        from server import ios_store
+
+        existing = await ios_store.get_signing_profile(body.profile_id, str(user.id))
+        if not existing:
+            raise HTTPException(status_code=404, detail="签名配置不存在")
+        if str(existing.get("kind") or "") != "apple_id":
+            raise HTTPException(status_code=400, detail="该配置不是 Apple ID 类型")
+
+    try:
+        result = await asyncio.to_thread(engine.gsa.begin_login, email, body.password)
+    except Exception as exc:  # noqa: BLE001 — 引擎错误统一映射 HTTP
+        raise _apple_engine_error_to_http(exc) from exc
+
+    if result.get("status") == "2fa_required":
+        now = datetime.now(timezone.utc)
+        _prune_apple_2fa_pending(now)
+        token = _secrets.token_urlsafe(24)
+        _APPLE_2FA_PENDING[token] = {
+            **result["pending"],
+            "owner_user_id": str(user.id),
+            "expires_at": now + timedelta(seconds=_APPLE_2FA_TTL_SECONDS),
+        }
+        return {
+            "status": "2fa_required",
+            "method": result.get("method"),
+            "login_token": token,
+        }
+    return await _apple_finalize_login(
+        engine, result, user=user, name=body.name.strip(), profile_id=body.profile_id
+    )
+
+
+@router.post("/signing-profiles/apple-id/verify-2fa")
+async def apple_id_verify_2fa(body: AppleIdVerify2faReq, user: User = Depends(get_current_user)) -> dict:
+    """Apple ID 登录第二步：提交受信设备验证码（密码随请求重发，见 login 端点 docstring）。
+
+    pending 用后即焚（pop）；login_token 错/过期/换人 400。
+    """
+    engine = _load_apple_engine()
+    entry = _APPLE_2FA_PENDING.pop(body.login_token, None)
+    if not entry or datetime.now(timezone.utc) >= entry["expires_at"]:
+        _prune_apple_2fa_pending(datetime.now(timezone.utc))
+        raise HTTPException(status_code=400, detail="登录会话已过期，请重新登录")
+    if entry.get("owner_user_id") != str(user.id):
+        raise HTTPException(status_code=403, detail="验证码不属于当前用户")
+    if str(entry.get("email") or "") != body.email.strip():
+        raise HTTPException(status_code=400, detail="邮箱与登录时不一致")
+
+    pending = {
+        "email": entry.get("email"),
+        "adsid": entry.get("adsid"),
+        "idms": entry.get("idms"),
+        "method": entry.get("method"),
+    }
+    try:
+        result = await asyncio.to_thread(
+            engine.gsa.complete_2fa, body.email.strip(), body.password, body.code.strip(), pending
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 码错时 pending 已被 pop——用户要重来整个登录（Apple 侧推送码也只一次）。
+        raise _apple_engine_error_to_http(exc) from exc
+    return await _apple_finalize_login(
+        engine, result, user=user, name="", profile_id=body.profile_id
+    )
+
+
+# ── apple_id 物化（派发前现算成 p12 形状，节点零改动）──────────────────────────
+
+# 每 profile 一把锁：并发派发同一 apple_id 配置时串行物化，防止双跑 Apple
+# 请求（配额敏感）+ secret 回写互踩。锁本身泄漏无妨（dict 有界：每配置一把）。
+_APPLE_MATERIALIZERS: dict[int, asyncio.Lock] = {}
+
+
+async def _materialize_apple_id(
+    signing_profile: dict | None,
+    *,
+    owner_user_id: str,
+    udid: str,
+    wda_bundle_id: str,
+) -> tuple[dict | None, str]:
+    """apple_id 配置 → (p12 形状派发材料, team-scoped bundle id)。
+
+    缓存命中（描述文件未到期+24h 缓冲、覆盖当前 UDID）时零 Apple 请求——
+    p12 从缓存证书本地组装（毫秒级）。缓存失效才 ensure_signing_assets（证书/
+    设备/App ID/描述文件全兜底）并回写 secret。非 apple_id 配置原样穿透。
+
+    会话失效（GsaError/DeveloperServicesError）→ secret.session_expired=true
+    回写 + 用户通知 + HTTP 412（重新登录后自动恢复；否则自动续签静默失败）。
+    """
+    if not signing_profile or str(signing_profile.get("kind") or "") != "apple_id":
+        return signing_profile, wda_bundle_id
+
+    from server import ios_store
+
+    engine = _load_apple_engine()
+    profile_id = int(signing_profile.get("id") or 0)
+    secret = dict(signing_profile.get("secret_data") or {})
+    lock = _APPLE_MATERIALIZERS.setdefault(profile_id, asyncio.Lock())
+
+    def _sync_materialize(secret: dict) -> tuple[dict, str]:
+        """同步块（asyncio.to_thread 里跑）：缓存命中直接组装，否则全量 ensure。"""
+        from .apple_signing.provision import (
+            build_dispatch_material,
+            cached_profile_usable,
+            ensure_signing_assets,
+            team_scoped_bundle_id,
+        )
+
+        team_id = str(secret.get("team_id") or "")
+        final_id = team_scoped_bundle_id(wda_bundle_id, team_id) if team_id else wda_bundle_id
+        if team_id and cached_profile_usable(secret, udid):
+            return build_dispatch_material(secret), final_id
+        session = {"adsid": secret.get("adsid"), "auth_token": secret.get("auth_token")}
+        ensure_signing_assets(
+            session, secret, udid=udid, bundle_id=final_id, team_id=team_id or None
+        )
+        return build_dispatch_material(secret), final_id
+
+    async with lock:
+        try:
+            material, final_id = await asyncio.to_thread(_sync_materialize, secret)
+        except Exception as exc:  # noqa: BLE001 — 分类：会话失效 vs 网络抖动
+            from .apple_signing.errors import AnisetteError, GsaError
+            from .apple_signing.developer import DeveloperServicesError
+
+            if isinstance(exc, (GsaError, DeveloperServicesError)):
+                # 会话/权限失效：标记 + 通知 + 412（网络类 AnisetteError 原样 503，
+                # 自动续签下一轮自然重试，不打扰用户）。
+                secret["session_expired"] = True
+                try:
+                    await ios_store.update_signing_profile_secret(profile_id, secret)
+                except Exception:  # noqa: BLE001 — 标记失败不影响本次报错
+                    pass
+                try:
+                    from .notify_core import emit_notification
+
+                    await emit_notification(
+                        "ios.wda.apple_session_expired",
+                        params={"profile_id": profile_id, "udid": udid},
+                        owner_type="user",
+                        owner_id=owner_user_id or None,
+                        severity="error",
+                        kind="ios",
+                        source="ios-wda-materialize",
+                        title="Apple ID 会话已过期",
+                        message=(
+                            "Apple ID 签名配置的登录会话已过期，自动续签已暂停。"
+                            "请到「资源 → 签名配置」重新登录该 Apple ID。"
+                        ),
+                        detail=str(exc),
+                        dedupe_key=f"ios-wda-apple-session-expired:{profile_id}",
+                        dedupe_window_seconds=12 * 3600,
+                    )
+                except Exception:  # noqa: BLE001 — 通知失败不影响报错
+                    pass
+                raise HTTPException(
+                    status_code=412,
+                    detail=f"Apple ID 会话已过期，请重新登录后重试（{exc}）",
+                ) from exc
+            if isinstance(exc, AnisetteError):
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(status_code=502, detail=f"Apple 签名材料准备失败: {exc}") from exc
+
+        # 成功：回写刷新后的 secret（新 profile 缓存/首次 cert/team 信息）。
+        # 比较旧值避免每次 prepare 都写库（缓存命中路径 secret 未变）。
+        if secret != (signing_profile.get("secret_data") or {}):
+            try:
+                await ios_store.update_signing_profile_secret(profile_id, secret)
+            except Exception:  # noqa: BLE001 — 回写失败不阻塞本次派发
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "[ios-wda] apple_id secret write-back failed (profile=%s)",
+                    profile_id,
+                    exc_info=True,
+                )
+
+    return {"kind": "p12", "secret_data": material}, final_id
 
 
 # ── WDA Job 调度 ──────────────────────────────────────────────────────────────
@@ -357,6 +721,12 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     # bundle id：prepare 显式传入（免费签名须为使用者自己的 App ID），解析完落库，
     # renew / 自动续签不带值时从绑定回退。
     wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
+
+    # apple_id：物化成 p12 形状 + 团队域作用域 bundle id（前端免传——从默认值
+    # 派生 base.TEAMID；绑定值落的是 final id，renew 回退穿透 team_scope）。
+    signing_profile, wda_bundle_id = await _materialize_apple_id(
+        signing_profile, owner_user_id=str(user.id), udid=udid, wda_bundle_id=wda_bundle_id
+    )
 
     # Dispatch job to node
     client = get_node_client()
@@ -437,6 +807,13 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
     # bundle id 从绑定回退：renew 不带值（自动续签也不带），落到 prepare 时存的使用者 id。
     wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
 
+    signing_profile, wda_bundle_id = await _materialize_apple_id(
+        signing_profile,
+        owner_user_id=str(user.id),
+        udid=udid,
+        wda_bundle_id=wda_bundle_id,
+    )
+
     client = get_node_client()
     try:
         result = await client.ios_start_wda_job(
@@ -497,6 +874,13 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
     job_id = f"wda-{resource_id}-{uuid.uuid4().hex[:8]}"
 
     wda_bundle_id = _resolve_wda_bundle_id(body.wda_bundle_id, ios_info)
+
+    signing_profile, wda_bundle_id = await _materialize_apple_id(
+        signing_profile,
+        owner_user_id=str(user.id),
+        udid=udid,
+        wda_bundle_id=wda_bundle_id,
+    )
 
     client = get_node_client()
     try:

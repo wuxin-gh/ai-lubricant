@@ -59,12 +59,14 @@ def parse_mobileprovision_metadata(base64_blob: str) -> dict[str, str] | None:
 async def create_signing_profile(
     owner_user_id: str, name: str, kind: str, secret_data: dict[str, Any]
 ) -> dict:
-    """Create an iOS signing profile (asc / p12).
+    """Create an iOS signing profile (asc / p12 / apple_id).
 
     kind='asc': secret_data must contain {p8_key, key_id, issuer_id, team_id}
     kind='p12': secret_data must contain {p12_base64, p12_password, mobileprovision_base64}
+    kind='apple_id': secret_data 只存 session token / cert / profile 缓存
+    （密码绝不落库）——由 routes_ios 的 Apple ID 登录端点构造，不经通用创建路由。
     """
-    if kind not in ("asc", "p12"):
+    if kind not in ("asc", "p12", "apple_id"):
         raise ValueError(f"Invalid signing profile kind: {kind}")
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -184,6 +186,22 @@ async def update_signing_profile(
                 secret_data,
             )
         return dict(row) if row else None
+
+
+async def update_signing_profile_secret(profile_id: int, secret_data: dict[str, Any]) -> bool:
+    """仅替换 secret_data（不动 name/created_at）。
+
+    apple_id 物化链专用：材料刷新（cert/profile 缓存）与 session_expired 标记
+    回写。调用方（routes_ios 物化层）已按 owner 取过该行，这里不再重复校验
+    owner——保持函数最小，避免把 owner 穿进派发材料 dict。
+    """
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute(
+            "UPDATE ios_signing_profiles SET secret_data = $2 WHERE id = $1",
+            profile_id,
+            secret_data,
+        )
+        return result.split()[-1] != "0"
 
 
 async def delete_signing_profile(profile_id: int, owner_user_id: str) -> bool:

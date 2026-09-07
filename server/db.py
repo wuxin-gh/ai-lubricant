@@ -2502,11 +2502,12 @@ class PostgresClient:
                     kind VARCHAR(16) NOT NULL,
                     secret_data JSONB NOT NULL DEFAULT '{}'::jsonb,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    CHECK (kind IN ('asc', 'p12', 'presigned'))
+                    CHECK (kind IN ('asc', 'p12', 'presigned', 'apple_id'))
                 )
             """)
-            # 已部署库的 CHECK 约束还是 ('asc','p12')——CREATE IF NOT EXISTS 不会
-            # 更新它，presigned 会被旧约束拒绝。幂等地换成含 presigned 的版本。
+            # 已部署库的 CHECK 约束还是旧列表——CREATE IF NOT EXISTS 不会更新它，
+            # 新 kind 会被旧约束拒绝。幂等地换成最新版本（apple_id = 免费 Apple ID
+            # 全自动签名，2026-09 移植 iPASide 引擎）。
             await conn.execute("""
                 DO $$ BEGIN
                     IF EXISTS (
@@ -2517,13 +2518,13 @@ class PostgresClient:
                                 (SELECT oid FROM pg_constraint
                                  WHERE conrelid = 'ios_signing_profiles'::regclass
                                    AND conname = 'ios_signing_profiles_kind_check')
-                              ) NOT LIKE '%presigned%'
+                              ) NOT LIKE '%apple_id%'
                     ) THEN
                         ALTER TABLE ios_signing_profiles
                             DROP CONSTRAINT ios_signing_profiles_kind_check;
                         ALTER TABLE ios_signing_profiles
                             ADD CONSTRAINT ios_signing_profiles_kind_check
-                            CHECK (kind IN ('asc', 'p12', 'presigned'));
+                            CHECK (kind IN ('asc', 'p12', 'presigned', 'apple_id'));
                     END IF;
                 END $$;
             """)

@@ -34,6 +34,14 @@ cryptography~=46.0.5
 asyncpg~=0.30.0
 apscheduler>=3.10.0,<4
 
+# Apple ID 免费签名引擎（移植自 iPASide，MIT）。Anisette 跑 Apple 自家便携库
+# 做设备 provisioning（机器级缓存稳定身份）；srp 实现 Apple 修改版 SRP-6a 登录；
+# certifi 在 tls.py 里和钉死的 Apple GSA CA 合成信任 bundle。缺失时路由 503
+# 降级（不影响 asc/p12 既有路径），故为「Optional」性质但写入主依赖保部署就位。
+Anisette>=1.2.4
+srp>=1.0.22
+certifi>=2024.1.1
+
 # Built-in cdp-bridge browser connector (vendored in mcp_builtin/cdp_bridge)
 simple-websocket-server>=0.4.4
 bottle>=0.13.4
