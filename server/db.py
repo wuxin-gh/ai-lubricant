@@ -1147,6 +1147,11 @@ class PostgresClient:
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_restarts INTEGER NOT NULL DEFAULT 0")
             await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS runtime_last_ping TIMESTAMPTZ")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_services_kind ON mcp_services(kind)")
+            # required_param：该服务鉴权所需的 principal param key（cdp-bridge→cdp_client_id
+            # 等）。空 = 不需 param 的服务（sse/custom 走 service grant；marketplace-status
+            # 等走 identity 特判）。声明源在 mcp_builtin.catalog.BuiltinServiceSpec，seed 时
+            # 落库，sse_gateway / 派发器 / 前端编辑器都读这列，不再各处手写映射。
+            await conn.execute("ALTER TABLE mcp_services ADD COLUMN IF NOT EXISTS required_param VARCHAR(64) DEFAULT ''")
 
             # ── 部署形态与安装编排（Phase 2）──
             # deploy_scope 是「这个 MCP 的进程在哪里跑、谁能连它」，由 transport 客观推导，
@@ -1705,6 +1710,17 @@ class PostgresClient:
                 await conn.execute("UPDATE mcp_services SET auth_enabled=TRUE WHERE auth_enabled=FALSE")
                 await conn.execute("INSERT INTO _mcp_migration_flags(key) VALUES('auth_default_enabled')")
 
+            # 鉴权一律强制：网关不再按 auth_enabled 放行匿名访问（该开关曾让拿到
+            # SSE 地址的任何人直连资源，且造成 agent 侧/网关两侧口径不一致致 401）。
+            # 再回填一次存量（上一段只跑一次，之后管理员可能又关过个别服务），把
+            # 被 admin 关成 FALSE 的行全部拉回 TRUE——admin 端点自此拒绝关闭。
+            _auth_forced = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='auth_force_enabled'"
+            )
+            if not _auth_forced:
+                await conn.execute("UPDATE mcp_services SET auth_enabled=TRUE WHERE auth_enabled=FALSE")
+                await conn.execute("INSERT INTO _mcp_migration_flags(key) VALUES('auth_force_enabled')")
+
             # ── MCP principal（mcp_users）token 哈希化与归属 ──
             # mcp_users 升级为 canonical MCP principal：保留 plaintext token 做过渡，
             # 运行时以 token_hash 为准；owner_user_id 标识所属平台用户（C 端用户 UUID）。
@@ -1855,6 +1871,64 @@ class PostgresClient:
             # 旧表删除。新建库不会再建这两张表。
             await conn.execute("DROP TABLE IF EXISTS mcp_principal_grant_children")
             await conn.execute("DROP TABLE IF EXISTS mcp_principal_grants")
+
+            # ── MCP principal 统一授权表（mcp_grants）──
+            # 合并 mcp_user_params（param 行）与 mcp_service_users（service 行）为单一授权形态：
+            #   grant_key='service'          → 服务级授权，grant_value=mcp_services.id（sse/custom
+            #                                类经网关判权、任务/agent 派发推导 spec 的依据）。
+            #   grant_key=param_key          → 实例绑定（cdp_client_id/mail_account_id/device_id），
+            #                                grant_value=builtin_tool_resources.id。
+            # 表是纯存储：UNIQUE 三列只防完全重复行，一个 principal 绑多个实例 = 多行，合法。
+            # 「绑几个 / 够不够 / 默认全量」是工具插件侧的校验语义，数据层不管。
+            # 注：表名避开历史 grant 树表（mcp_principal_grants，上方刚 DROP）。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_grants (
+                    id BIGSERIAL PRIMARY KEY,
+                    principal_id INTEGER NOT NULL REFERENCES mcp_users(id) ON DELETE CASCADE,
+                    grant_key VARCHAR(64) NOT NULL,
+                    grant_value VARCHAR(128) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE (principal_id, grant_key, grant_value)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_grants_principal ON mcp_grants(principal_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_grants_key ON mcp_grants(grant_key)")
+
+            # 一次性投影（幂等）：旧两表 → mcp_grants。此后旧表冻结（只读不写），Phase 2
+            # 把所有读写切到 mcp_grants 后删表。
+            _mcp_grants_v1 = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='mcp_grants_v1'"
+            )
+            if not _mcp_grants_v1:
+                async with conn.transaction():
+                    # ① param 行直拷（grant_key=param_key）。
+                    await conn.execute("""
+                        INSERT INTO mcp_grants(principal_id, grant_key, grant_value)
+                        SELECT principal_id, param_key, param_value FROM mcp_user_params
+                        ON CONFLICT (principal_id, grant_key, grant_value) DO NOTHING
+                    """)
+                    # ② service 行全拷（grant_key='service'，值=mcp_services.id）。含 builtin
+                    # 行：统一语义为「principal 挂了这个服务」，实例范围由 param 行另行收窄。
+                    await conn.execute("""
+                        INSERT INTO mcp_grants(principal_id, grant_key, grant_value)
+                        SELECT user_id, 'service', service_id::text FROM mcp_service_users
+                        ON CONFLICT (principal_id, grant_key, grant_value) DO NOTHING
+                    """)
+                    # ③ agent/task principal 的 param 行回填对应 builtin 服务的 service 行：
+                    # 旧模型里「有 cdp_client_id param」隐含「能用 cdp-bridge」，新模型把
+                    # 这层隐含显式化（param 只收窄实例，不隐含服务授权）。
+                    await conn.execute("""
+                        INSERT INTO mcp_grants(principal_id, grant_key, grant_value)
+                        SELECT g.principal_id, 'service', s.id::text
+                        FROM mcp_grants g
+                        JOIN mcp_services s
+                          ON s.required_param = g.grant_key AND s.builtin = TRUE
+                        WHERE g.grant_key <> 'service'
+                        ON CONFLICT (principal_id, grant_key, grant_value) DO NOTHING
+                    """)
+                await conn.execute(
+                    "INSERT INTO _mcp_migration_flags(key) VALUES('mcp_grants_v1') ON CONFLICT DO NOTHING"
+                )
 
 
             # ── agent_goal_states 表 ──
@@ -2106,13 +2180,14 @@ class PostgresClient:
                 (
                     spec.name, spec.display_name, spec.description,
                     spec.category, spec.version, spec.author, spec.docs_url,
+                    spec.required_param,
                 )
                 for spec in PERSISTED_BUILTIN_SERVICE_SPECS
             ]
-            for name, display_name, description, category, version, author, docs_url in builtin_services:
+            for name, display_name, description, category, version, author, docs_url, required_param in builtin_services:
                 await conn.execute("""
-                    INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url, kind)
-                    VALUES($1, $2, $3, $4, 'sse', '', true, false, 'system', $5, $6, '', $7, 'builtin')
+                    INSERT INTO mcp_services(name, display_name, description, category, transport, command, builtin, template, source, version, author, install_command, docs_url, kind, required_param)
+                    VALUES($1, $2, $3, $4, 'sse', '', true, false, 'system', $5, $6, '', $7, 'builtin', $8)
                     ON CONFLICT(name) DO UPDATE SET
                         display_name=EXCLUDED.display_name,
                         description=EXCLUDED.description,
@@ -2127,8 +2202,9 @@ class PostgresClient:
                         version=EXCLUDED.version,
                         author=EXCLUDED.author,
                         docs_url=EXCLUDED.docs_url,
+                        required_param=EXCLUDED.required_param,
                         updated_at=now()
-                """, name, display_name, description, category, version, author, docs_url)
+                """, name, display_name, description, category, version, author, docs_url, required_param)
 
             # ── 插入 MCP 市场精选目录（template=true，仅作为安装模板，需用户主动安装） ──
             catalog = [

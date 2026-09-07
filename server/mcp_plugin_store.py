@@ -1706,6 +1706,161 @@ async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, 
     return result
 
 
+# ── MCP principal 统一授权表（mcp_grants）──
+# 合并 mcp_user_params（param）与 mcp_service_users（service）的单一授权形态。
+# grant_key='service' → grant_value=mcp_services.id（服务级授权，sse/custom 判权、
+# 任务/agent 派发推导 spec 的依据）；grant_key=param_key（cdp_client_id 等）→
+# grant_value=builtin_tool_resources.id（实例绑定；多行=多实例，无行=工具侧默认全量）。
+# 表是纯存储：绑定几个、默认全量与否是插件侧校验语义，这里只读写行。
+
+GRANT_SERVICE_KEY = "service"
+
+
+def _grant_row_to_dict(row) -> dict:
+    d = dict(row)
+    if d.get("created_at") is not None:
+        d["created_at"] = d["created_at"].isoformat()
+    return d
+
+
+async def list_principal_grants(principal_id: int) -> list[dict]:
+    """返回 principal 的全部授权行 [{grant_key, grant_value, created_at}]。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT grant_key, grant_value, created_at FROM mcp_grants "
+            "WHERE principal_id=$1 ORDER BY grant_key, id",
+            int(principal_id),
+        )
+    return [_grant_row_to_dict(r) for r in rows]
+
+
+async def get_principal_grant_values(principal_id: int, key: str) -> list[str]:
+    """多值读取：principal 在某 grant_key 下的全部值（实例绑定的多客户端支持）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT grant_value FROM mcp_grants WHERE principal_id=$1 AND grant_key=$2 "
+            "ORDER BY id",
+            int(principal_id), str(key),
+        )
+    return [row["grant_value"] for row in rows]
+
+
+async def principal_has_service_grant(principal_id: int, service_id: int) -> bool:
+    """点查：principal 是否被授权该服务（mcp_grants 的 service 行）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT 1 FROM mcp_grants "
+            "WHERE principal_id=$1 AND grant_key=$2 AND grant_value=$3 LIMIT 1",
+            int(principal_id), GRANT_SERVICE_KEY, str(int(service_id)),
+        ) is not None
+
+
+async def set_principal_grants(
+    principal_id: int,
+    grants: list[dict],
+    *,
+    owner_user_id: str | None = None,
+) -> list[dict]:
+    """全量替换 principal 的授权行（service + param 一次提交）。
+
+    校验沿用 set_principal_params 的口径：
+      - grant_key='service' → grant_value 必须是 enabled 的 mcp_services.id；
+      - param 类 grant_key（cdp_client_id 等，_PARAM_DETAIL_TYPE 声明的）→ grant_value
+        必须是存在且（owner 给定时）归属正确的 enabled builtin_tool_resources 行。
+    principal 不存在抛 LookupError；校验失败抛 ValueError。service 行与 param 行同存
+    是合法形态（服务授权 + 实例收窄），param 行不再隐含 service 行。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    normalized: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in grants:
+        key = str(raw.get("grant_key") or "").strip()
+        value = str(raw.get("grant_value") or "").strip()
+        if not key or not value:
+            raise ValueError("grant_key/grant_value 不能为空")
+        if (key, value) in seen:
+            raise ValueError(f"重复的授权行: {key}={value}")
+        seen.add((key, value))
+        normalized.append((key, value))
+
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            if owner_user_id is None:
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM mcp_users WHERE id=$1", int(principal_id),
+                )
+            else:
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM mcp_users WHERE id=$1 "
+                    "AND (owner_user_id=$2 OR owner_user_id IS NULL)",
+                    int(principal_id), str(owner_user_id),
+                )
+            if not exists:
+                raise LookupError("MCP principal 不存在")
+
+            for key, value in normalized:
+                if key == GRANT_SERVICE_KEY:
+                    row = await conn.fetchrow(
+                        "SELECT 1 FROM mcp_services WHERE id=$1 AND enabled=TRUE",
+                        int(value),
+                    )
+                    if not row:
+                        raise ValueError(f"服务授权 {value} 指向的服务不存在或未启用")
+                    continue
+                detail_type = _PARAM_DETAIL_TYPE.get(key)
+                if detail_type is None:
+                    # 未知 param key：mcp_services.required_param 声明了它就放行
+                    # （builtin 服务行的 required_param 是合法 key 的目录源），
+                    # 否则拒绝，防手插任意 key。
+                    declared = await conn.fetchval(
+                        "SELECT 1 FROM mcp_services WHERE required_param=$1 AND builtin=TRUE LIMIT 1",
+                        key,
+                    )
+                    if not declared:
+                        raise ValueError(f"未知的 grant_key: {key}")
+                    continue
+                if owner_user_id is None:
+                    row = await conn.fetchrow(
+                        "SELECT 1 FROM builtin_tool_resources "
+                        "WHERE id=$1 AND resource_type=$2 "
+                        "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE",
+                        int(value), detail_type,
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        "SELECT 1 FROM builtin_tool_resources "
+                        "WHERE id=$1 AND resource_type=$2 "
+                        "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE "
+                        "AND owner_user_id=$3",
+                        int(value), detail_type, str(owner_user_id),
+                    )
+                if not row:
+                    raise ValueError(f"参数 {key}={value} 指向的资源不存在或无权访问")
+
+            await conn.execute("DELETE FROM mcp_grants WHERE principal_id=$1", int(principal_id))
+            for key, value in normalized:
+                await conn.execute(
+                    "INSERT INTO mcp_grants(principal_id, grant_key, grant_value) VALUES($1,$2,$3)",
+                    int(principal_id), key, value,
+                )
+    return await list_principal_grants(principal_id)
+
+
 async def list_mcp_users(*, mask_token: bool = True) -> list[dict]:
     from db import PostgresClient
 
@@ -2146,6 +2301,24 @@ async def list_services_for_mcp_user(user_id: int) -> list[int]:
             "SELECT service_id FROM mcp_service_users WHERE user_id=$1 ORDER BY service_id", user_id
         )
     return [row["service_id"] for row in rows]
+
+
+async def mcp_user_granted_service(user_id: int, service_id: int) -> bool:
+    """该 principal 是否被授权这个服务（mcp_service_users 点查）。
+
+    网关 _check_service_auth 对 custom/sse/stdio 服务按此判权——与 agent 侧
+    resolve_effective_services 的 granted_ids 同一真相源，保证「挂得上的服务
+    调得通、挂不上的调不通」。点查而非拉全列表：网关每请求都要过这里。
+    """
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT 1 FROM mcp_service_users WHERE user_id=$1 AND service_id=$2 LIMIT 1",
+            int(user_id), int(service_id),
+        )
+    return row is not None
 
 
 async def set_services_for_mcp_user(user_id: int, service_ids: list[int]) -> tuple[list[int], list[int]]:
