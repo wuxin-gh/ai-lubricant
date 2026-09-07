@@ -1930,6 +1930,19 @@ class PostgresClient:
                     "INSERT INTO _mcp_migration_flags(key) VALUES('mcp_grants_v1') ON CONFLICT DO NOTHING"
                 )
 
+            # 旧 MCP 授权表退役（Phase 4）：读写已全切 mcp_grants（统一授权表），
+            # 数据已在 mcp_grants_v1 迁移中投影完毕，删表。tasks.mcp_config 列保留
+            # 一版（历史 wire spec 里可能有旧密钥，等下版连列一起清）。
+            _mcp_old_tables_dropped = await conn.fetchval(
+                "SELECT key FROM _mcp_migration_flags WHERE key='mcp_old_tables_dropped'"
+            )
+            if not _mcp_old_tables_dropped:
+                await conn.execute("DROP TABLE IF EXISTS mcp_user_params")
+                await conn.execute("DROP TABLE IF EXISTS mcp_service_users")
+                await conn.execute(
+                    "INSERT INTO _mcp_migration_flags(key) VALUES('mcp_old_tables_dropped') ON CONFLICT DO NOTHING"
+                )
+
 
             # ── agent_goal_states 表 ──
             await conn.execute("""
