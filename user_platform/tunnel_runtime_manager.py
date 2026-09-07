@@ -203,12 +203,36 @@ async def project_runtime(runtime: TunnelRuntime, bindings: list[TunnelBinding] 
         ])
 
 
+async def invalidate_binding_runtime(
+    scheme: TunnelScheme, node_id: str, binding_id: str
+) -> None:
+    """Fence a runtime after a binding intent/config mutation.
+
+    This is needed for grouped clients (especially frpc): a matching node
+    inventory otherwise gets adopted with the old config and the removed or
+    stopped proxy remains inside the still-running process.
+    """
+    key = runtime_key(scheme, node_id, binding_id)
+    runtime = await TunnelRuntime.get_or_none(runtime_key=key)
+    if runtime is not None:
+        runtime.config_revision += 1
+        await runtime.save(update_fields=["config_revision", "updated_at"])
+
+
 async def reconcile_binding(binding: TunnelBinding, scheme: TunnelScheme) -> TunnelRuntime:
     runtime = await runtime_for_binding(binding, scheme)
     return await reconcile_runtime(runtime, scheme)
 
 
-async def reconcile_runtime(runtime: TunnelRuntime, scheme: TunnelScheme | None = None) -> TunnelRuntime:
+async def reconcile_runtime(
+    runtime: TunnelRuntime, scheme: TunnelScheme | None = None
+) -> TunnelRuntime:
+    """Reconcile one runtime from current DB state.
+
+    ``scheme`` is retained for call compatibility but deliberately never trusted:
+    a caller may have loaded it before an administrator disabled the scheme.
+    """
+    del scheme
     lock = _LOCKS[runtime.runtime_key]
     async with lock:
         if not await _acquire_lease(runtime):
@@ -217,7 +241,7 @@ async def reconcile_runtime(runtime: TunnelRuntime, scheme: TunnelScheme | None 
             logger.debug("[tunnel] lease held by another owner for {}", runtime.runtime_key)
             return runtime
         try:
-            return await _reconcile_runtime_locked(runtime, scheme)
+            return await _reconcile_runtime_locked(runtime)
         finally:
             await _release_lease(runtime)
 
@@ -259,19 +283,29 @@ def _config_changed_since(
     return latest > failure_at
 
 
-async def _reconcile_runtime_locked(
-    runtime: TunnelRuntime, scheme: TunnelScheme | None = None
-) -> TunnelRuntime:
+async def _reconcile_runtime_locked(runtime: TunnelRuntime) -> TunnelRuntime:
     await runtime.refresh_from_db()
-    scheme = scheme or await TunnelScheme.get_or_none(id=runtime.scheme_id)
+    # Always re-read the scheme from the DB instead of trusting a caller's
+    # copy: it may have been fetched before an enable-toggle landed, and
+    # reconciling with a stale enabled=True copy would restart a client the
+    # admin just disabled (the "switch flips back on" race). One extra query
+    # per reconcile is negligible; reconciles are low-frequency.
+    scheme = await TunnelScheme.get_or_none(id=runtime.scheme_id)
     if scheme is None or not scheme.enabled:
         # Disabled/deleted scheme: stop the running client too — marking the
         # runtime failed while leaving the process up would keep the tunnel
         # live against the admin's intent.
+        was_live = runtime.runtime_status in ("pending", "starting", "running")
         await _stop_runtime(runtime)
+        if was_live:
+            # Fence the killed client's late events (exited/stderr) so they
+            # cannot overwrite the disabled-scheme error below.
+            runtime.config_revision += 1
         runtime.runtime_status = "failed"
         runtime.error = "scheme missing or disabled"
-        await runtime.save(update_fields=["runtime_status", "error", "updated_at"])
+        await runtime.save(update_fields=[
+            "config_revision", "runtime_status", "error", "updated_at"
+        ])
         await project_runtime(runtime)
         return runtime
 
@@ -579,7 +613,10 @@ async def reconcile_all() -> None:
     Main-service processes never survive our process restart, so they are always
     respawned. Node runtimes first compare the node heartbeat inventory: a
     matching run_id+revision is adopted without interruption; a missing/stale
-    run is recreated. Unknown tunnel-runtime runs are stopped as orphans.
+    run is recreated. Adoption additionally requires the scheme to still exist
+    and be enabled — a disabled/deleted scheme's client is reconciled (stopped)
+    instead, so a disable landing mid-reconcile self-heals on the next scan.
+    Unknown tunnel-runtime runs are stopped as orphans.
 
     Newly created bindings (desired running, not yet delete_requested) that
     have no runtime row yet are materialized here so a NOTIFY that raced the
@@ -603,13 +640,16 @@ async def reconcile_all() -> None:
         if target_id == "__main__":
             for runtime in runtimes:
                 scheme = schemes_by_id.get(runtime.scheme_id)
-                if scheme is None:
+                if (
+                    scheme is not None and scheme.enabled
+                    and _local_runtime_live(runtime, scheme)
+                ):
+                    # Process still alive at the current revision under an
+                    # enabled scheme; do not restart on every fallback scan.
+                    # A disabled/deleted scheme (or a stale process) must fall
+                    # through and reconcile so the client gets stopped.
                     continue
-                if _local_runtime_live(runtime, scheme):
-                    # Process still alive at the current revision; do not restart
-                    # on every fallback scan.
-                    continue
-                asyncio.create_task(reconcile_runtime(runtime, scheme))
+                asyncio.create_task(reconcile_runtime(runtime))
             continue
         try:
             from .node_client import get_local_node_client
@@ -626,7 +666,18 @@ async def reconcile_all() -> None:
         expected_ids = {str(runtime.run_id or "") for runtime in runtimes}
         for runtime in runtimes:
             item = actual_by_id.get(str(runtime.run_id or ""))
-            if item and int(item.get("revision") or 0) == runtime.config_revision:
+            scheme = schemes_by_id.get(runtime.scheme_id)
+            if (
+                item
+                and int(item.get("revision") or 0) == runtime.config_revision
+                # A disabled scheme must never be adopted as healthy even when
+                # the process+revision still match: the stop pass below only
+                # sees rows whose desired_state="running", and disabling a
+                # scheme leaves that untouched — without this guard the client
+                # stays live until the next NOTIFY happens to reconcile it.
+                and scheme is not None
+                and scheme.enabled
+            ):
                 runtime.observed_revision = runtime.config_revision
                 runtime.pid = int(item.get("pid") or 0) or None
                 runtime.last_heartbeat_at = _now()
@@ -640,9 +691,7 @@ async def reconcile_all() -> None:
                 ])
                 await project_runtime(runtime)
             else:
-                scheme = schemes_by_id.get(runtime.scheme_id)
-                if scheme is not None:
-                    asyncio.create_task(reconcile_runtime(runtime, scheme))
+                asyncio.create_task(reconcile_runtime(runtime))
 
         # Stop orphaned grouped runtime processes no longer present in DB intent.
         for run_id in actual_by_id:
@@ -700,7 +749,7 @@ async def _reconcile_soft_deleted() -> None:
         runtime = await TunnelRuntime.get_or_none(runtime_key=key)
         if runtime is None:
             continue
-        asyncio.create_task(reconcile_runtime(runtime, scheme))
+        asyncio.create_task(reconcile_runtime(runtime))
 
 
 async def reconcile_target(target_id: str) -> None:

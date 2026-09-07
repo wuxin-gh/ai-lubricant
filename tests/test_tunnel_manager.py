@@ -5,6 +5,7 @@ port-range allocation, and the POSIX shell launcher scripts the node runs.
 """
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import uuid
@@ -1046,6 +1047,7 @@ async def test_reconcile_stops_process_when_scheme_disabled(db, monkeypatch):
     assert stopped, "disabling a scheme must stop its running client"
     assert out.runtime_status == "failed"
     assert "disabled" in (out.error or "")
+    assert out.config_revision == 1, "stopping a live client must fence its late events"
 
 
 def test_is_live_guards_on_revision():
@@ -1064,6 +1066,231 @@ def test_is_live_guards_on_revision():
     assert sup.is_live("other", 1) is False
     sup._procs[key].returncode = 1
     assert sup.is_live(key, 5) is False
+
+
+# ── binding membership changes must fence the group's rendered config ──────
+
+
+async def _frpc_group_fixture(db):
+    """One enabled frpc scheme + one running __main__ binding + its runtime."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+    binding = await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="__main__", local_host="127.0.0.1", local_port=8000,
+        allocated_value="30000", desired_state="running", client_status="running",
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key=f"__main__:{scheme.id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=3,
+    )
+    return scheme, binding, runtime
+
+
+@pytest.mark.asyncio
+async def test_stop_binding_fences_group_revision(db, monkeypatch):
+    """Stopping one binding invalidates the grouped frpc process.
+
+    Without the bump the reconciler's liveness guard adopts the healthy frpc
+    process and never re-renders its config — the stopped binding's proxy
+    keeps being forwarded (the "关不掉代理" bug).
+    """
+    scheme, binding, runtime = await _frpc_group_fixture(db)
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    await svc.stop_binding_service(str(scheme.user_id), str(binding.id))
+    refreshed = await rm.TunnelRuntime.get(id=runtime.id)
+    assert refreshed.config_revision == 4, "stop must fence the group config"
+
+
+@pytest.mark.asyncio
+async def test_start_binding_fences_group_revision(db, monkeypatch):
+    """Starting a binding must also fence: a running group only gains the new
+    member through a re-render, an adoption keeps it out forever."""
+    scheme, binding, runtime = await _frpc_group_fixture(db)
+    await TunnelBinding.filter(id=binding.id).update(
+        desired_state="stopped", client_status="stopped"
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    await svc.start_binding(str(scheme.user_id), str(binding.id))
+    refreshed = await rm.TunnelRuntime.get(id=runtime.id)
+    assert refreshed.config_revision == 4, "start must fence the group config"
+
+
+@pytest.mark.asyncio
+async def test_create_binding_fences_group_revision(db, monkeypatch):
+    """A second binding added to a healthy grouped runtime must fence it too."""
+    scheme, _binding, runtime = await _frpc_group_fixture(db)
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    await svc.create_binding(
+        str(scheme.user_id), scheme_id=str(scheme.id),
+        node_id="__main__", local_port=9000, remote_port=40000,
+    )
+    refreshed = await rm.TunnelRuntime.get(id=runtime.id)
+    assert refreshed.config_revision == 4, "create must fence the group config"
+
+
+@pytest.mark.asyncio
+async def test_delete_binding_fences_group_revision(db, monkeypatch):
+    scheme, binding, runtime = await _frpc_group_fixture(db)
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    await svc.delete_binding(str(scheme.user_id), str(binding.id))
+    refreshed = await rm.TunnelRuntime.get(id=runtime.id)
+    assert refreshed.config_revision == 4, "delete must fence the group config"
+
+
+@pytest.mark.asyncio
+async def test_update_binding_fences_old_and_new_node_groups(db, monkeypatch):
+    """Moving a binding between targets invalidates both groups."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000, "port_range": [30000, 30010]},
+        enabled=True,
+    )
+    binding = await TunnelBinding.create(
+        id=uuid.uuid4(), user_id=scheme.user_id, scheme_id=scheme.id,
+        node_id="node-old", local_host="127.0.0.1", local_port=8000,
+        allocated_value="30000", desired_state="running", client_status="running",
+    )
+    old_rt = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="node-old",
+        runtime_key=f"node-old:{scheme.id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=3,
+    )
+    new_rt = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="node-new",
+        runtime_key=f"node-new:{scheme.id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=7,
+    )
+    monkeypatch.setattr(
+        "user_platform.tunnel_notify.notify_tunnel_changed", fake_noop_notify
+    )
+    await svc.update_binding(
+        str(scheme.user_id), str(binding.id), scheme_id=str(scheme.id),
+        node_id="node-new", local_port=8000,
+    )
+    assert (await rm.TunnelRuntime.get(id=old_rt.id)).config_revision == 4
+    assert (await rm.TunnelRuntime.get(id=new_rt.id)).config_revision == 8
+
+
+# ── reconcile_all adoption guards ──────────────────────────────────────────
+
+
+async def _flush_spawned_reconciles():
+    """Await the reconcile tasks reconcile_all spawns via create_task."""
+    pending = asyncio.all_tasks() - {asyncio.current_task()}
+    if pending:
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_all_stops_disabled_scheme_despite_matching_inventory(db, monkeypatch):
+    """Regression: the node-scan adoption guard must check scheme.enabled.
+
+    A client restarted by a stale reconcile runs at the matching revision; the
+    old guard adopted it without looking at the scheme, so a disabled scheme's
+    proxy kept serving (the "开关关了又自动打开" bug).
+    """
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000},
+        enabled=False,
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="node-1",
+        runtime_key=f"node-1:{scheme.id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=5,
+    )
+    runtime.run_id = f"tunnel-runtime:{runtime.id}"
+    await runtime.save(update_fields=["run_id"])
+
+    class FakeNodeClient:
+        async def list_active_tool_runs(self, node_id):
+            return [{"run_id": runtime.run_id, "revision": 5, "pid": 4242}]
+
+    monkeypatch.setattr(
+        "user_platform.node_client.get_local_node_client", lambda: FakeNodeClient()
+    )
+    stopped: list = []
+
+    async def fake_stop(rt):
+        stopped.append(str(rt.id))
+
+    monkeypatch.setattr(rm, "_stop_runtime", fake_stop)
+
+    await rm.reconcile_all()
+    await _flush_spawned_reconciles()
+    assert stopped == [str(runtime.id)], (
+        "a disabled scheme's healthy-looking client must be stopped, not adopted"
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_all_stops_disabled_scheme_on_main_despite_live_process(db, monkeypatch):
+    """__main__ scan: liveness must not protect a disabled scheme's client."""
+    scheme = await TunnelScheme.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), name="frp", kind="frpc",
+        config={"server_addr": "h", "server_port": 7000},
+        enabled=False,
+    )
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=scheme.id, target_id="__main__",
+        runtime_key=f"__main__:{scheme.id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=5,
+    )
+    monkeypatch.setattr(rm, "_local_runtime_live", lambda rt, s: True)
+    stopped: list = []
+
+    async def fake_stop(rt):
+        stopped.append(str(rt.id))
+
+    monkeypatch.setattr(rm, "_stop_runtime", fake_stop)
+
+    await rm.reconcile_all()
+    await _flush_spawned_reconciles()
+    assert stopped == [str(runtime.id)]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_all_stops_runtime_of_deleted_scheme(db, monkeypatch):
+    """A runtime whose scheme row was deleted must be stopped, not skipped."""
+    orphan_scheme_id = uuid.uuid4()
+    runtime = await rm.TunnelRuntime.create(
+        id=uuid.uuid4(), scheme_id=orphan_scheme_id, target_id="node-1",
+        runtime_key=f"node-1:{orphan_scheme_id}", kind="frpc",
+        desired_state="running", runtime_status="running", config_revision=5,
+    )
+    runtime.run_id = f"tunnel-runtime:{runtime.id}"
+    await runtime.save(update_fields=["run_id"])
+
+    class FakeNodeClient:
+        async def list_active_tool_runs(self, node_id):
+            return [{"run_id": runtime.run_id, "revision": 5, "pid": 4242}]
+
+    monkeypatch.setattr(
+        "user_platform.node_client.get_local_node_client", lambda: FakeNodeClient()
+    )
+    stopped: list = []
+
+    async def fake_stop(rt):
+        stopped.append(str(rt.id))
+
+    monkeypatch.setattr(rm, "_stop_runtime", fake_stop)
+
+    await rm.reconcile_all()
+    await _flush_spawned_reconciles()
+    assert stopped == [str(runtime.id)]
 
 
 @pytest.mark.asyncio

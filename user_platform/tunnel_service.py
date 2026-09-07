@@ -571,6 +571,9 @@ async def create_binding(
         row.id, scheme.kind, resolved_node, row.local_host, row.local_port, hostname, row.public_addr,
         clean_proxy_name, clean_remote_port,
     )
+    # Fence the group so a healthy client re-renders to include this new
+    # member (a fresh scheme+target has no runtime row yet — no-op there).
+    await _fence_group_runtime(row, scheme)
     # Wake the runtime service to start the client. Never block the HTTP
     # request on process spawn / Cloudflare API / node RPC — return pending.
     from .tunnel_notify import notify_tunnel_changed
@@ -652,6 +655,8 @@ async def update_binding(
         if new_hostname != row.hostname:
             await _drop_binding_dns(row, scheme)
 
+    old_node = row.node_id
+
     row.node_id = resolved_node
     row.local_host = local_host or "127.0.0.1"
     row.local_port = int(local_port)
@@ -702,6 +707,11 @@ async def update_binding(
         row.id, resolved_node, row.local_host, row.local_port, row.hostname,
         row.proxy_name, row.remote_port,
     )
+    await _fence_group_runtime(row, scheme, node_id=resolved_node)
+    if old_node != resolved_node:
+        # Moving a binding must also invalidate the old group so it drops the
+        # member from that target's generated client configuration.
+        await _fence_group_runtime(row, scheme, node_id=old_node)
     from .tunnel_notify import notify_tunnel_changed
 
     await notify_tunnel_changed(
@@ -737,6 +747,25 @@ async def _drop_binding_dns(row: TunnelBinding, scheme: TunnelScheme) -> None:
     await row.save(update_fields=["provider_ref", "updated_at"])
 
 
+async def _fence_group_runtime(
+    binding: TunnelBinding, scheme: TunnelScheme, *, node_id: str | None = None
+) -> None:
+    """Bump the runtime's config_revision so a membership change is applied.
+
+    Grouped clients (especially frpc) render ALL member bindings into one
+    config file and one process. Stopping a single binding only flips its
+    desired_state; without this fence the reconciler adopts the still-running
+    process (revision matches the node inventory) and the stopped proxy stays
+    live inside the client — the "关不掉代理" symptom.
+
+    ``node_id`` overrides the binding's target, used when a binding moves
+    targets so BOTH the old and new groups are invalidated.
+    """
+    from .tunnel_runtime_manager import invalidate_binding_runtime
+
+    await invalidate_binding_runtime(scheme, node_id or binding.node_id, str(binding.id))
+
+
 async def start_binding(user_id: str, binding_id: str) -> dict:
     """Set one binding desired-running and return pending; runtime reconciles."""
     row = await TunnelBinding.get_or_none(
@@ -751,6 +780,7 @@ async def start_binding(user_id: str, binding_id: str) -> dict:
     row.client_status = "pending"
     row.error = None
     await row.save(update_fields=["desired_state", "client_status", "error", "updated_at"])
+    await _fence_group_runtime(row, scheme)
     from .tunnel_notify import notify_tunnel_changed
 
     await notify_tunnel_changed(
@@ -773,6 +803,7 @@ async def stop_binding_service(user_id: str, binding_id: str) -> dict:
     row.client_status = "pending"
     row.error = None
     await row.save(update_fields=["desired_state", "client_status", "error", "updated_at"])
+    await _fence_group_runtime(row, scheme)
     from .tunnel_notify import notify_tunnel_changed
 
     await notify_tunnel_changed(
@@ -799,6 +830,9 @@ async def delete_binding(user_id: str, binding_id: str) -> dict:
     await row.save(update_fields=[
         "desired_state", "delete_requested", "client_status", "error", "updated_at"
     ])
+    scheme = await TunnelScheme.get_or_none(id=row.scheme_id)
+    if scheme is not None:
+        await _fence_group_runtime(row, scheme)
     from .tunnel_notify import notify_tunnel_changed
 
     await notify_tunnel_changed(
