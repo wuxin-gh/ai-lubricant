@@ -42,9 +42,9 @@ def _merge_mcp_config(base: list[dict] | None, overlay: list[dict] | None) -> li
 
 
 def _issue_workflow_mcp_entry(token: str) -> dict:
-    from .config import settings
+    from .config import gateway_base_url_for_nodes, settings
 
-    base = (settings.gateway_public_url or "").rstrip("/")
+    base = gateway_base_url_for_nodes(settings)
     if not base:
         raise RuntimeError("未配置 issue-workflow MCP 服务地址（gateway_public_url）")
     return {
@@ -70,11 +70,14 @@ async def _resolve_editor_mcps(editor: dict, request: Request, mcp_overlay: list
         return list(mcp_overlay)
 
     from .config import settings
+    from .config import gateway_base_url_for_nodes
     from .resource_reference_service import resolve_reference_specs
 
-    base = (settings.gateway_public_url or _editor_gateway_endpoint(request)).rstrip("/")
-    # MCP 网关挂在 /mcp/...（不是 /v1/...）；_editor_gateway_endpoint 兜底带 /v1 尾巴，剥掉。
-    base = base.removesuffix("/v1")
+    # 节点可达的网关基址：显式配置 > 节点服务器 host 回退 > 请求 origin 兜底。
+    # gateway_base_url_for_nodes 处理「默认回环 + 远程节点」的组合；都拿不到
+    # （未配置且无请求可兜）再退 _editor_gateway_endpoint。
+    base = gateway_base_url_for_nodes(settings) or _editor_gateway_endpoint(request).removesuffix("/v1")
+    base = base.rstrip("/")
     # user identity token：editor 会话用 user 型（网关 identity 分支 sse 走 can_use_service、
     # 内置走插件 owner 全量）。现签不落库，session 生命周期内有效。
     import builtin_tool_store

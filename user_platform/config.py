@@ -91,6 +91,42 @@ def _default_gateway_origin() -> str:
     return f"http://127.0.0.1:{port}"
 
 
+def _is_loopback_host(hostname: str | None) -> bool:
+    return (hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+
+def gateway_base_url_for_nodes(settings: "UserPlatformSettings") -> str:
+    """节点可达的 MCP 网关基址（scheme://host[:port]，无尾斜杠）。
+
+    MCP 网关 spec 的 url 由服务端拼好下发给节点，节点**回连**平台——所以这个
+    基址必须是节点 dial 得到的地址，不是服务端自己的视角。默认值
+    （gateway_public_url 未配 → http://127.0.0.1:{port}）只在节点与服务端同机
+    时成立；远程节点连 127.0.0.1 会落到节点自己的回环上，SSE 静默连不上，
+    MCP 不加载。
+
+    回退启发式：当 gateway_public_url 是回环、而节点控制面公网地址
+    （node_server_public_url）是非回环，说明节点是远程的——用节点服务器的
+    host 替换回环 host（保留网关自己的端口，两个服务同机不同端口）。
+    显式配置了非回环的 gateway_public_url 时原样返回。
+    """
+    from urllib.parse import urlparse
+
+    base = (settings.gateway_public_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    gw = urlparse(base)
+    if not _is_loopback_host(gw.hostname):
+        return base
+    node_public = (settings.node_server_public_url or "").strip().rstrip("/")
+    if not node_public:
+        return base
+    node = urlparse(node_public)
+    if node.hostname and not _is_loopback_host(node.hostname):
+        port = f":{gw.port}" if gw.port else ""
+        return f"{node.scheme or 'http'}://{node.hostname}{port}"
+    return base
+
+
 
 @dataclass(frozen=True)
 class UserPlatformSettings:

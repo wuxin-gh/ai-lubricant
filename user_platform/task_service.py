@@ -2040,10 +2040,11 @@ class TaskService:
         except Exception:
             logger.exception("[user-platform] issue-workflow token issuance failed")
             return
-        # 基址用 gateway_public_url（节点可达的本数据服务源，/mcp/* 挂在同一
-        # 进程）。旧写法读 settings.server_url——该属性不存在，base 恒为空导致
-        # issue-workflow 从未真正挂上，属笔误级死代码。
-        base = (config.settings.gateway_public_url or "").strip().rstrip("/")
+        # 基址用节点可达的网关地址（gateway_base_url_for_nodes：远程节点场景
+        # 用 node_server_public_url 的 host 替换回环默认值）。旧写法读
+        # settings.server_url——该属性不存在，base 恒为空导致 issue-workflow
+        # 从未真正挂上，属笔误级死代码。
+        base = config.gateway_base_url_for_nodes(config.settings)
         if not base:
             return
         entry = {
@@ -2147,7 +2148,7 @@ class TaskService:
         from . import config
         from .resource_reference_service import _mcp_service_wire_spec, mcp_service_is_stdio
 
-        base = (config.settings.gateway_public_url or "").strip().rstrip("/")
+        base = config.gateway_base_url_for_nodes(config.settings)
         specs: list[dict] = []
         identity_token: str | None = None
         for service_id in service_ids:
