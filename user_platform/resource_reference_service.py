@@ -213,6 +213,14 @@ def should_skip_mirror(manifest: dict) -> bool:
     return str((manifest or {}).get("install_method") or "") == "github_clone"
 
 
+async def _team_is_admin(user_id: str, team_id: str) -> bool:
+    """团队管理员判定（新表 resolve 的可见性入口用）。"""
+    from .models import TeamMember
+
+    member = await TeamMember.get_or_none(team_id=_uuid(team_id), user_id=_uuid(user_id))
+    return bool(member and member.role == "admin")
+
+
 async def resolve_reference_specs(
     user_id: str,
     team_id: str,
@@ -225,10 +233,12 @@ async def resolve_reference_specs(
 ) -> list[dict]:
     """Resolve editor binding ids into complete, server-trusted wire specs.
 
-    Three binding shapes are accepted:
+    绑定按 key 分流（双轨过渡）：
 
-    - ``{resource_id}`` — a team resource reference (the canonical path; the
-      spec is rebuilt from the stored manifest, never from client fields).
+    - ``{reference_id}`` — 新表引用（统一资源池 resources/resource_references），
+      经 ``resource_store`` 解析；skills 集合可带 ``entries`` 按子技能过滤。
+    - ``{resource_id}`` — 旧表引用（mc_resource_references），走下方旧逻辑，
+      清数据退役后此分支随之删除。
     - ``{service_id}`` — a direct ``mcp_services`` binding (builtin / admin /
       personal SSE MCP picked by id in the create-task dialog). The caller must
       be authorized for that service (``mcp_plugin_store.can_use_service``);
@@ -249,9 +259,35 @@ async def resolve_reference_specs(
     import mcp_plugin_store
     from db import PostgresClient
 
-    allowed = {row["id"]: row for row in await visible_references(user_id, team_id, resource_type)}
-    resolved: list[dict] = []
+    # 绑定分流：reference_id → 新表；其余（resource_id / service_id / legacy）→ 旧链路。
+    new_bindings: list[dict] = []
+    old_bindings: list[dict] = []
     for binding in bindings or []:
+        if isinstance(binding, dict) and binding.get("reference_id"):
+            new_bindings.append(binding)
+        else:
+            old_bindings.append(binding)
+
+    resolved: list[dict] = []
+    if new_bindings:
+        import resource_store
+
+        is_admin = await _team_is_admin(user_id, team_id)
+        visible: list[dict] = []
+        if resource_type == "skill":
+            # 新表里 skill（单）与 skills（集合）都算技能，两类型并集可见。
+            for t in ("skill", "skills"):
+                visible.extend(await resource_store.visible_references(
+                    user_id, team_id, resource_type=t, is_admin=is_admin,
+                ))
+        else:
+            visible.extend(await resource_store.visible_references(
+                user_id, team_id, resource_type=resource_type, is_admin=is_admin,
+            ))
+        resolved.extend(await resource_store.resolve_specs(visible, new_bindings))
+
+    allowed = {row["id"]: row for row in await visible_references(user_id, team_id, resource_type)}
+    for binding in old_bindings:
         # Direct mcp_services binding (builtin / admin / personal).
         service_id_raw = binding.get("service_id")
         if service_id_raw is not None and str(service_id_raw).strip():

@@ -127,6 +127,51 @@ async def test_resolve_folds_collection_dict_bindings_with_entries(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_resolve_routes_reference_id_bindings_to_new_store(monkeypatch):
+    """{reference_id} 绑定路由到新表 resource_store（统一资源池）；旧 resource_id 走旧链路。"""
+    import resource_store as rstore
+    from user_platform import resource_reference_service as refsvc
+
+    async def fake_team_admin(user_id, team_id):
+        return False
+
+    async def fake_visible(user_id, team_id, *, resource_type=None, is_admin=False):
+        assert resource_type in ("skill", "skills")  # skill 主类型会连查 skills 集合
+        return [{
+            "id": "new-ref-1", "params": {}, "display_name": "", "version": "",
+            "resource": {
+                "resource_type": "skills",
+                "resource_data": {
+                    "clone_url": "https://github.com/o/r.git", "ref": "main",
+                    "entries": [{"name": "pdf", "path": "skills/pdf", "entry": "SKILL.md"}],
+                },
+                "source_data": {"repo_full_name": "o/r"}, "name": "o/r",
+                "display_name": "", "version": "",
+            },
+        }]
+
+    async def fake_specs(references, bindings, *, request_base_url=""):
+        assert bindings == [{"reference_id": "new-ref-1", "entries": ["pdf"]}]
+        return [{"name": "o/r/pdf", "source": "github", "url": "https://github.com/o/r.git",
+                 "path": "skills/pdf", "ref": "main"}]
+
+    async def no_refs(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(refsvc, "_team_is_admin", fake_team_admin)
+    monkeypatch.setattr(rstore, "visible_references", fake_visible)
+    monkeypatch.setattr(rstore, "resolve_specs", fake_specs)
+    monkeypatch.setattr(refsvc, "visible_references", no_refs)
+
+    specs = await refsvc.resolve_reference_specs(
+        "user-1", "team-1", "skill",
+        [{"reference_id": "new-ref-1", "entries": ["pdf"]}],
+    )
+    assert specs == [{"name": "o/r/pdf", "source": "github",
+                      "url": "https://github.com/o/r.git", "path": "skills/pdf", "ref": "main"}]
+
+
+@pytest.mark.asyncio
 async def test_resolve_merges_explicit_config_with_ids(monkeypatch):
     async def fake_resolve(user_id, team_id, resource_type, bindings, *, request_base_url=""):
         # Mirror the real resolver: resource_id refs become resolved specs,

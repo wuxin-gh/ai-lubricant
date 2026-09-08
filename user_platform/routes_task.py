@@ -210,10 +210,13 @@ async def _resolve_task_resource_configs(
         bindings: list[dict] = []
         for item in (extra.get(ids_key) or []):
             if isinstance(item, dict):
-                rid = str(item.get("resource_id") or "").strip()
+                # reference_id = 新表引用（统一资源池）；resource_id = 旧表引用。
+                rid = str(item.get("reference_id") or item.get("resource_id") or "").strip()
                 if not rid:
                     continue
-                binding = {"resource_id": rid}
+                binding = (
+                    {"reference_id": rid} if item.get("reference_id") else {"resource_id": rid}
+                )
                 entries = [str(e).strip() for e in (item.get("entries") or []) if str(e).strip()]
                 if entries:
                     binding["entries"] = entries
