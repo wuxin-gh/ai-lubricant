@@ -1511,11 +1511,18 @@ async def can_use_service(*, user_id: str | None, service_id: int, groups: list[
     gid_list = [str(g) for g in (groups if groups is not None else await _user_group_ids(user_id))]
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT user_id, group_ids FROM mcp_services WHERE id=$1",
+            "SELECT user_id, group_ids, builtin FROM mcp_services WHERE id=$1",
             int(service_id),
         )
     if not row:
         return False
+    if bool(row.get("builtin")):
+        # 内置工具（cdp-bridge/mail/device-control）是平台提供的能力，不需要
+        # 额外的 service grant 才能进入创建任务/编辑器的「添加 MCP」候选；真正
+        # 能操作哪些浏览器/邮箱/设备由工具插件读取 principal 的 param grants
+        # 校验。否则 authorization/options 虽然正确返回了内置工具，用户点选时
+        # 会在 normalize_mcp_bindings 这里被错误判成 mcp_not_authorized。
+        return True
     # 1. 自己的个人服务
     if row["user_id"] is not None and str(row["user_id"]) == str(user_id):
         return True
