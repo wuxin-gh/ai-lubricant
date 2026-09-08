@@ -1428,6 +1428,69 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_rank ON marketplace_leaderboard_items(display_rank)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mlb_repo ON marketplace_leaderboard_items(repo_full_name)")
 
+            # ── resources / resource_references：统一资源本体与团队引用 ──
+            # resources 只描述「资源是什么、来自哪里、如何交付」；团队参数与授权
+            # 不放在资源本体，避免同一资源被不同团队引用时互相覆盖。
+            # 先建空的新 schema，业务切换与旧数据清理在后续迁移阶段单独进行。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS resources (
+                    id BIGSERIAL PRIMARY KEY,
+                    resource_type VARCHAR(20) NOT NULL,
+                    resource_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    association JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    editors JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    source_type VARCHAR(30) NOT NULL,
+                    source_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    name VARCHAR(255) NOT NULL,
+                    display_name VARCHAR(255) NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    version VARCHAR(64) NOT NULL DEFAULT '',
+                    status VARCHAR(20) NOT NULL DEFAULT 'active',
+                    published_at TIMESTAMPTZ,
+                    published_by VARCHAR(100) NOT NULL DEFAULT '',
+                    sort_order INTEGER,
+                    probe_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    CONSTRAINT resources_resource_type_check CHECK (
+                        resource_type IN ('skills', 'skill', 'plugin', 'mcp', 'prompt')
+                    ),
+                    CONSTRAINT resources_source_type_check CHECK (
+                        source_type IN (
+                            'leaderboard_sync', 'manual', 'github_recognize',
+                            'personal_upload', 'market_mirror'
+                        )
+                    ),
+                    CONSTRAINT resources_status_check CHECK (
+                        status IN ('draft', 'published', 'active')
+                    )
+                )
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS resource_references (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    team_id UUID NOT NULL,
+                    resource_id BIGINT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                    params JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    display_name VARCHAR(255) NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    version VARCHAR(64) NOT NULL DEFAULT '',
+                    enabled BOOLEAN NOT NULL DEFAULT true,
+                    created_by UUID,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE (team_id, resource_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_type ON resources(resource_type)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_source ON resources(source_type)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_status ON resources(status)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_sort ON resources(sort_order)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_association ON resources USING GIN (association jsonb_path_ops)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_source_data ON resources USING GIN (source_data jsonb_path_ops)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_team ON resource_references(team_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_resource ON resource_references(resource_id)")
+
             # ── marketplace_sync_runs：各内容源同步任务的执行记录（每次运行一行）──
             # 解决三件事：重启后 last-sync 回显有据可查（不再只有内存）、最新同步时间
             # 随配置一起展示、执行日志跨重启保留最近一份。source 一源一行Upsert（
