@@ -241,7 +241,14 @@ def test_unix_standalone_persists_config_and_has_fixed_launcher():
     # install 步骤必须带同一个 STATE_DIR，否则凭据写到默认目录、launcher 读不到，
     # 节点启动即报「node is not installed on this machine」退出。
     assert 'AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --yes' in body
-    assert 'exec "$(dirname "$0")/bin/node-execution"' in body
+    # launcher 自愈：先 cd 到安装根再 exec（安装器替换/终端清理掉的 cwd 会让 bash
+    # 报 getcwd: cannot access parent directories），并显式打印 state/config 落点。
+    assert 'cd "$(dirname "$0")"' in body
+    assert 'config=$AGENT_COMPOSE_NODE_STATE_DIR/config.json' in body
+    assert 'config missing: $AGENT_COMPOSE_NODE_STATE_DIR/config.json' in body
+    assert 'exec "./bin/node-execution"' in body
+    # nohup 启动也固定从安装根起跑（后台任务继承的 cwd 可能已消失）。
+    assert '( cd "$root" && nohup ./start-node.sh >> ./node.log 2>&1 </dev/null & )' in body
     # 安装目录选择把 bin/state/work 都收到一个根下（默认 ~/.agent-compose）。
     assert 'state_dir="${AGENT_COMPOSE_NODE_STATE_DIR:-$root/state}"' in body
     assert 'work_root="${AGENT_COMPOSE_NODE_WORK_ROOT:-$root/work}"' in body

@@ -287,6 +287,32 @@ async def resolve_reference_specs(
         resource = manifest.get("resource") if isinstance(manifest.get("resource"), dict) else {}
         name = str(manifest.get("name") or reference.get("name") or reference["market_id"])
         if resource_type == "skill":
+            # 技能集合（type=skills / manifest.entries 在场）：一条引用展开成 N 个子
+            # 技能 spec。子技能名 ``repo_full_name/entry_name`` 跨仓库不冲突，也是
+            # 任务期 activeSkills 勾选的稳定标识。绑定可带 ``entries``（第二期的任务
+            # 勾选）按名过滤；环境同步/编辑器等不带 → 全量（= 引用整个集合）。
+            collection_entries = manifest.get("entries")
+            if isinstance(collection_entries, list) and collection_entries:
+                wanted = {str(e) for e in binding.get("entries") or [] if str(e).strip()}
+                base_url = manifest.get("source_url") or resource.get("url") or ""
+                base_ref = resource.get("ref") or ""
+                repo_url = str(base_url).split(".git", 1)[0].rstrip("/")
+                repo_short = repo_url.rsplit("/", 2)[-2:]
+                repo_label = "/".join(repo_short) if len(repo_short) == 2 else str(reference.get("name") or "")
+                for entry in collection_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_name = str(entry.get("name") or "")
+                    if wanted and entry_name not in wanted:
+                        continue
+                    resolved.append({
+                        "name": f"{repo_label}/{entry_name}" if repo_label else entry_name,
+                        "source": resource.get("source") or "github",
+                        "url": base_url,
+                        "path": str(entry.get("path") or ""),
+                        "ref": base_ref,
+                    })
+                continue
             spec = {
                 "name": name,
                 "source": resource.get("source") or "github",

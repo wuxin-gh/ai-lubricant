@@ -175,3 +175,36 @@ class NotifyEventState(Model):
         table = "mc_notify_event_states"
         unique_together = (("event_id", "fingerprint"),)
         indexes = (("event_id",),)
+
+
+class NotifyDevice(Model):
+    """A registered mobile device that can receive push notifications.
+
+    One user may bind multiple phones; each phone registers with a stable
+    ``device_key`` (generated once per install, kept in the app's local storage).
+    ``push_token`` is the Expo push token — sensitive: it is never returned by
+    the listing API (only a hint is) and never written to logs in plaintext.
+
+    The notify channel row (``NotifyChannel.kind='mobile_push'``,
+    ``target_id`` = device id) is what events bind to; this table is the
+    device-side state (token, platform, liveness, last delivery error).
+    """
+
+    id = fields.UUIDField(pk=True)
+    owner_id = fields.UUIDField()
+    device_key = fields.CharField(max_length=128)
+    name = fields.CharField(max_length=128, default="")
+    platform = fields.CharField(max_length=16, default="")  # android | ios
+    push_provider = fields.CharField(max_length=16, default="expo")
+    push_token = fields.TextField(default="")
+    app_version = fields.CharField(max_length=32, default="")
+    last_seen_at = fields.DatetimeField(null=True)
+    enabled = fields.BooleanField(default=True)
+    last_error = fields.TextField(default="")
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_notify_devices"
+        unique_together = (("owner_id", "device_key"),)
+        indexes = (("owner_id",), ("enabled", "last_seen_at"))

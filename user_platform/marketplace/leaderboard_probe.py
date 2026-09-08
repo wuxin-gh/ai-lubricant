@@ -444,6 +444,42 @@ def derive_target_modules_from_probe(probe: dict) -> list[str]:
     return modules
 
 
+def derive_primary_type(probe: dict, repo_full_name: str = "") -> str:
+    """单选主类型，优先级 ``skills > plugin > skill > mcp > prompt``。PURE。
+
+    与 :func:`derive_target_modules_from_probe`（多模块清单）互补：那个返回"仓库
+    能装成什么"的全部形态，这个返回"默认按哪种形态装"的唯一答案。一个仓库同时
+    是插件（``.claude-plugin/marketplace.json``）又含多个 skill（如 anthropics/skills）
+    时按 skills 走——集合形态更细，能让任务按子技能勾选。
+
+    判定（按优先级短路）：
+    - ``skills``：≥2 个**不同父目录**的 skill 条目（SKILL.md/AGENTS.md/.cursor 规则
+      按父目录去重——同目录多编辑器形态算一个技能）。
+    - ``plugin``：根 ``.claude-plugin/marketplace.json`` 在场（且 skill 条目 ≤1）。
+    - ``skill``：恰好 1 个 skill 条目。
+    - ``mcp``：launch_spec 有 kind（.mcp.json 或 README 唯一 npx/uvx 提示）。
+    - ``prompt``：命中 CLAUDE.md/AGENTS.md 提示词文件、且以上都没命中。
+    """
+    repo_short = repo_full_name.split("/")[-1] if repo_full_name else ""
+    entries = _group_skill_entries(probe, repo_short)
+    distinct_paths = {str(e.get("path") or "") for e in entries}
+    files = probe.get("files") if isinstance(probe.get("files"), dict) else {}
+    has_plugin = isinstance(files.get(".claude-plugin/marketplace.json"), dict)
+    launch, _ = _derive_launch_spec(probe)
+    if len(distinct_paths) >= 2:
+        return "skills"
+    if has_plugin:
+        return "plugin"
+    if entries:
+        return "skill"
+    if launch:
+        return "mcp"
+    tree_paths = [str(p).lower() for p in (probe.get("tree_paths") or [])]
+    if any(p.endswith("claude.md") or p.endswith("agents.md") for p in tree_paths):
+        return "prompt"
+    return ""
+
+
 async def attach_probe(item: dict, *, proxy_id: str = "") -> dict:
     """对榜单 item 跑探针：结果落 ``external_data.probe``，派生 spec 合并进 item。
 

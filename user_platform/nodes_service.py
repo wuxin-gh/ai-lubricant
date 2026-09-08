@@ -516,6 +516,11 @@ def render_install_script(
 # agent-compose node one-click installer ({role} · {method}).
 set -euo pipefail
 
+# curl | bash inherits the caller's cwd. If that directory was removed during a
+# reinstall, bash reports getcwd/cannot-access-parent-directories and later jobs
+# inherit the same invalid cwd. Start installation from the user's home instead.
+cd "${{HOME:-/}}" 2>/dev/null || cd /
+
 SERVER={q_server}
 NODE_ID={q_node}
 NODE_SECRET={q_secret}
@@ -622,6 +627,11 @@ echo "agent-compose node container '$CONTAINER' started (docker logs -f $CONTAIN
     return f"""#!/usr/bin/env bash
 # agent-compose node one-click installer ({role} · standalone).
 set -euo pipefail
+
+# curl | bash inherits the caller's cwd. If that directory was removed during a
+# reinstall, bash reports getcwd/cannot-access-parent-directories and later jobs
+# inherit the same invalid cwd. Start installation from the user's home instead.
+cd "${{HOME:-/}}" 2>/dev/null || cd /
 
 SERVER={q_server}
 NODE_ID={q_node}
@@ -792,9 +802,18 @@ AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --y
 cat > "$root/start-node.sh" <<'LAUNCHER'
 #!/usr/bin/env bash
 set -euo pipefail
+# A startup shell may inherit a cwd that the installer just replaced/removed. Bash
+# emits `getcwd: cannot access parent directories` before the node can log anything.
+# Move to a durable, known-existing directory before resolving launcher-relative paths.
+cd "$(dirname "$0")"
 # Fixed Agent Compose node launcher. Credentials are read from the saved config.
 export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"
-exec "$(dirname "$0")/bin/{binary_name}"
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] starting node: cwd=$PWD state=$AGENT_COMPOSE_NODE_STATE_DIR config=$AGENT_COMPOSE_NODE_STATE_DIR/config.json" >&2
+if [ ! -f "$AGENT_COMPOSE_NODE_STATE_DIR/config.json" ]; then
+  echo "node launcher: config missing: $AGENT_COMPOSE_NODE_STATE_DIR/config.json" >&2
+  exit 2
+fi
+exec "./bin/{binary_name}"
 LAUNCHER
 sed -i.bak "s#__STATE_DIR__#$state_dir#g" "$root/start-node.sh"
 rm -f "$root/start-node.sh.bak"
@@ -828,12 +847,16 @@ else
   # either way start the fixed launcher now in the background so the installer
   # can return instead of becoming the node process.
   if command -v crontab >/dev/null 2>&1; then
-    ( crontab -l 2>/dev/null | sed '/agent-compose-node/d'; echo "@reboot $root/start-node.sh >> $root/node.log 2>&1" ) | crontab -
+    ( crontab -l 2>/dev/null | sed '/agent-compose-node/d'; echo "@reboot cd $root && $root/start-node.sh >> $root/node.log 2>&1" ) | crontab -
     echo "installed an @reboot startup row."
   else
     echo "warning: neither systemd user services nor crontab are available; use $root/start-node.sh after reboot" >&2
   fi
-  nohup "$root/start-node.sh" >> "$root/node.log" 2>&1 &
+  # A background job inherits the installer's cwd. That cwd can disappear after a
+  # reinstall/terminal cleanup, which makes bash print `job-working-directory:
+  # getcwd: cannot access parent directories`. Start from the durable install root
+  # explicitly; start-node.sh repeats the cd before exec as a second guard.
+  ( cd "$root" && nohup ./start-node.sh >> ./node.log 2>&1 </dev/null & )
   echo "agent-compose node started (log: $root/node.log)."
   echo "  launcher: $root/start-node.sh"
 fi

@@ -100,6 +100,7 @@ def mount_routes(app) -> bool:
         from .routes_mcp_principals import router as mcp_principals_router
         from .routes_skill import skill_router, plugin_router
         from .routes_notify import router as notify_router
+        from .routes_notify_devices import router as notify_devices_router
         from .routes_user_notifications import router as user_notifications_router
         from .routes_team_notify import router as team_notify_router
         from .routes_server import router as server_router
@@ -145,6 +146,7 @@ def mount_routes(app) -> bool:
         app.include_router(skill_router)
         app.include_router(plugin_router)
         app.include_router(notify_router)
+        app.include_router(notify_devices_router)
         app.include_router(user_notifications_router)
         app.include_router(team_notify_router)
         app.include_router(team_users_router)

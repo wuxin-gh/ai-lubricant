@@ -74,6 +74,8 @@ _EVENT_TITLES = {
     # task (user-side)
     "task.created": "任务已创建",
     "task.ended": "任务已结束",
+    "task.failed": "任务失败",
+    "task.paused": "任务暂停",
     "task.idle": "任务停留",
     "task.deleted": "任务已删除",
 }
@@ -85,6 +87,7 @@ _TOPUP_INTERVAL = 30  # seconds between pending re-scans (drain catch-up + crash
 # ``notifications`` row (bell + app push) is written only when a configured
 # event binds a channel of this kind. Everything else is an outbound HTTP POST.
 NOTIFY_CENTER_KIND = "notify_center"
+MOBILE_PUSH_KIND = "mobile_push"
 
 _PENDING_BG: set[asyncio.Task] = set()
 
@@ -192,7 +195,7 @@ async def _match_channels(
         rows = await conn.fetch(
             "SELECT e.id AS event_id, e.effective_from, e.effective_to, "
             "e.daily_start, e.daily_end, e.trigger_condition, e.event_params, "
-            "c.id, c.kind, c.webhook_url, c.secret, c.headers "
+            "c.id, c.kind, c.webhook_url, c.secret, c.headers, c.target_id "
             "FROM mc_notify_events e "
             "JOIN mc_notify_event_channels ec ON ec.event_id = e.id "
             "JOIN mc_notify_channels c ON c.id = ec.channel_id "
@@ -393,6 +396,59 @@ async def _deliver_notify_center(
         raise RuntimeError("notification center write returned no row")
 
 
+async def _deliver_mobile_push(
+    channel_target_id: str | None,
+    event_type: str,
+    envelope: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Push one event to the device bound to a ``mobile_push`` channel.
+
+    Returns ``(send_status, error)`` — ``skipped`` when the device is
+    missing/disabled, ``success``/``failed`` from the Expo response. A
+    ``DeviceNotRegistered``-class response retires the device here so the next
+    event stop-matches it.
+    """
+    from .notify_push import (
+        build_push_payload,
+        disable_device,
+        load_device_by_channel,
+        send_expo_push,
+    )
+
+    device = await load_device_by_channel(channel_target_id)
+    if device is None:
+        return "skipped", "device missing or disabled"
+    token = device.get("push_token") or ""
+    if not token:
+        return "skipped", "no push token"
+    severity = str(envelope.get("severity") or params.get("severity") or "info")
+    title = envelope.get("title") or _EVENT_TITLES.get(event_type, event_type)
+    message = envelope.get("message") or ""
+    # Carry only the deep-link fields the app reads on tap — not the full
+    # envelope (it may contain request-log ids and internals the device never
+    # renders). Route is what the app uses to navigate on tap.
+    deep_link = {k: v for k, v in params.items() if k in (
+        "task_id", "task", "status", "result", "node_id", "provider",
+    )}
+    deep_link["event_type"] = event_type
+    # Tap takes the user to the task detail if this is a task event, else the
+    # notification center.
+    route = "/(tabs)/tasks"
+    if event_type.startswith("task") and params.get("task_id"):
+        route = f"/task/{params['task_id']}"
+    elif event_type.startswith("node"):
+        route = "/nodes"
+    deep_link["route"] = route
+    payload = build_push_payload(
+        token, title=str(title), body=str(message), data=deep_link, severity=severity,
+    )
+    result = await send_expo_push(payload)
+    if result.device_gone:
+        await disable_device(device.get("id"), result.error or "device gone")
+    return ("success" if result.ok else "failed", result.error)
+
+
 async def _consume_one(outbox_id: Any) -> None:
     """Push one outbox row to every matched channel, then finalize it.
 
@@ -443,6 +499,20 @@ async def _consume_one(outbox_id: Any) -> None:
                 error = str(exc) or exc.__class__.__name__
                 logs.append((channel_id, "failed", error))
                 logger.info("[notify] outbox {} notify-center write failed: {}", outbox_id, error)
+            continue
+        if kind == MOBILE_PUSH_KIND:
+            # Per-device push: transport lives in notify_push. A missing/disabled
+            # device is a skipped delivery, not a failure — send-log records it.
+            try:
+                push_status, push_error = await _deliver_mobile_push(
+                    ch.get("target_id"), row["event_type"], envelope, params
+                )
+                logs.append((channel_id, push_status, push_error))
+            except Exception as exc:  # noqa: BLE001
+                status = "failed"
+                error = str(exc) or exc.__class__.__name__
+                logs.append((channel_id, "failed", error))
+                logger.info("[notify] outbox {} mobile push failed: {}", outbox_id, error)
             continue
         if not webhook_url:
             logs.append((channel_id, "failed", "channel has no webhook_url"))

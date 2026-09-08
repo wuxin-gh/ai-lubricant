@@ -134,13 +134,16 @@ async def _repo_metadata(full_name: str, *, proxy_id: str = "") -> dict:
     return data if isinstance(data, dict) else {}
 
 
-async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
+async def recognize_repo(repo_input: str, *, ref: str = "", force_type: str = "") -> dict:
     """Probe a GitHub repo and return a normalized preview. Never raises.
 
-    Output: ``{repo_full_name, ref, head_sha, kinds, modules, install_spec,
-    launch_spec, skill_entries, summary, error}``. ``error`` is ``""`` on
-    success. Pure preview — nothing is persisted; the caller decides 引用 vs
-    安装 and either creates a reference (§build_*_manifest) or imports a zip.
+    Output: ``{repo_full_name, ref, head_sha, type, install_spec, launch_spec,
+    skill_entries, repo_meta, summary, error}``. ``type`` 是**单选主类型**
+    （skills|plugin|skill|mcp|prompt，优先级 skills>plugin>skill>mcp>prompt）；
+    ``force_type`` 非空时按用户所选类型重派生（重新识别）：类型证据不足时明确
+    报错而非静默降级。``skill_entries`` 是 skill 列表——type=skill 恰 1 项、
+    type=skills N 项（集合整包安装，任务期再按子技能勾选）。
+    ``error`` is ``""`` on success. Pure preview — nothing is persisted.
     """
     full_name, parsed_ref, _path = parse_github_input(repo_input)
     if not full_name:
@@ -160,7 +163,28 @@ async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
     head_sha = await _head_sha(full_name, use_ref, proxy_id=proxy_id)
     install_spec = specs.get("install_spec") or {}
     skill_entries = (install_spec.get("skill") or {}).get("entries") or []
-    kinds = [m for m in ("skill", "plugin", "mcp") if m in modules]
+    auto_type = leaderboard_probe.derive_primary_type(probe, full_name)
+    # 类型可由用户改选后「重新识别」：证据支持所选类型才放行，否则明确报错。
+    primary_type = auto_type
+    type_error = ""
+    force_type = (force_type or "").strip()
+    if force_type:
+        if force_type not in ("skills", "plugin", "skill", "mcp", "prompt"):
+            type_error = f"未知类型 {force_type}"
+        elif force_type == "skills" and len({str(e.get("path") or "") for e in skill_entries}) < 2:
+            type_error = "该仓库未识别到 ≥2 个技能条目，无法按「技能集」处理"
+        elif force_type == "plugin" and not install_spec.get("plugin"):
+            type_error = "该仓库未识别到 .claude-plugin/marketplace.json，无法按「插件」处理"
+        elif force_type == "skill" and not skill_entries:
+            type_error = "该仓库未识别到 SKILL.md / AGENTS.md / .cursor 规则"
+        elif force_type == "mcp" and not (specs.get("launch_spec") or {}).get("kind"):
+            type_error = "该仓库未识别到 MCP 启动证据（.mcp.json / README npx·uvx）"
+        elif force_type == "prompt":
+            tree_paths = [str(p).lower() for p in (probe.get("tree_paths") or [])]
+            if not any(p.endswith("claude.md") or p.endswith("agents.md") or p.endswith(".md") for p in tree_paths):
+                type_error = "该仓库未识别到 Markdown 提示词文件"
+        if not type_error:
+            primary_type = force_type
     summary = {
         "tree_count": probe.get("tree_count") or 0,
         "truncated": bool(probe.get("truncated")),
@@ -171,7 +195,8 @@ async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
         "repo_full_name": full_name,
         "ref": use_ref,
         "head_sha": head_sha,
-        "kinds": kinds,
+        "type": primary_type,
+        "auto_type": auto_type,
         "modules": modules,
         "install_spec": install_spec,
         "launch_spec": specs.get("launch_spec") or {},
@@ -184,7 +209,8 @@ async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
             "topics": [str(t) for t in (meta.get("topics") or [])][:12],
         },
         "summary": summary,
-        "error": "",
+        "type_error": type_error,
+        "error": type_error or "",
     }
 
 
@@ -240,6 +266,60 @@ def build_skill_manifest(
             "path": path,
             "ref": ref,
         },
+    }
+
+
+def build_skills_collection_manifest(
+    full_name: str,
+    ref: str,
+    entries: list[dict],
+    *,
+    version: str = "",
+    name: str = "",
+    display_name: str = "",
+    description: str = "",
+    pin_commit: str = "",
+) -> dict:
+    """技能集合（type=skills）manifest：一条 skill 引用带 entries 全量清单。
+
+    集合与单技能引用同池（resource_type="skill"），靠 manifest 区分：集合
+    ``resource.path=""``、带 ``entries``（skill 列表）；单技能 ``resource.path``
+    指向唯一条目、无 entries。``market_id`` 用仓库级（无子路径），与单技能的
+    ``github:owner/repo:子路径`` 互不冲突。resolve_reference_specs 见 entries
+    即按条目展开（第一期全量，第二期按任务勾选过滤）。``pin_commit`` 非空
+    （head_sha）时 ``resource.ref`` 钉到该 commit。
+    """
+    clone_url = f"https://github.com/{full_name}.git"
+    name = (name or full_name).strip()
+    use_ref = (pin_commit or ref).strip()
+    clean_entries = []
+    for entry in entries or []:
+        clean = {
+            "name": str(entry.get("name") or "").strip(),
+            "path": str(entry.get("path") or "").strip().strip("/"),
+            "entry": str(entry.get("entry") or "SKILL.md"),
+        }
+        if entry.get("editors"):
+            clean["editors"] = [str(e) for e in entry["editors"]]
+        if clean["name"] and clean["path"] not in ("", None):
+            clean_entries.append(clean)
+    return {
+        "id": _market_id(full_name, ""),
+        "name": name,
+        "display_name": (display_name or name).strip(),
+        "description": description,
+        "type": "skills",
+        "version": version or use_ref,
+        "install_method": "github_clone",
+        "source": "github",
+        "source_url": clone_url,
+        "resource": {
+            "source": "github",
+            "url": clone_url,
+            "path": "",
+            "ref": use_ref,
+        },
+        "entries": clean_entries,
     }
 
 

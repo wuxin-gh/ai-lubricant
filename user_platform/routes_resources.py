@@ -158,11 +158,12 @@ async def create_reference_from_github(
     repo_input = str(body.get("repo") or "").strip()
     if not repo_input:
         raise HTTPException(400, "请输入 GitHub 仓库地址")
-    kind = str(body.get("kind") or "").strip().lower()
-    if kind not in ("skill", "plugin"):
-        raise HTTPException(400, "kind 只能是 skill 或 plugin")
+    kind = str(body.get("kind") or body.get("type") or "").strip().lower()
+    if kind not in ("skills", "skill", "plugin"):
+        raise HTTPException(400, "kind 只能是 skills、skill 或 plugin")
     ref = str(body.get("ref") or "").strip()
-    recognized = await github_recognize.recognize_repo(repo_input, ref=ref)
+    force_type = kind
+    recognized = await github_recognize.recognize_repo(repo_input, ref=ref, force_type=force_type)
     if recognized.get("error"):
         raise HTTPException(422, recognized["error"])
     full_name = recognized["repo_full_name"]
@@ -172,7 +173,17 @@ async def create_reference_from_github(
     name_override = str(body.get("name") or "").strip()
     display_name_override = str(body.get("display_name") or "").strip()
     description_override = str(body.get("description") or "").strip()
-    if kind == "skill":
+    if kind == "skills":
+        entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
+        if len({str(e.get("path") or "") for e in entries}) < 2:
+            raise HTTPException(422, "未识别到可作为技能集合的多个技能条目")
+        manifest = github_recognize.build_skills_collection_manifest(
+            full_name, use_ref, entries, version=version,
+            name=name_override, display_name=display_name_override, description=description_override,
+            pin_commit=str(body.get("pin_commit") or "") if body.get("pin_commit") else "",
+        )
+        module = "skills"
+    elif kind == "skill":
         entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
         entry = github_recognize.pick_skill_entry(entries, body.get("entry_index"))
         if entry is None:

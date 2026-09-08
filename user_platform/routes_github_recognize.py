@@ -34,7 +34,8 @@ async def recognize_github_repo(
     if not repo_input:
         raise HTTPException(400, "请输入 GitHub 仓库地址")
     ref = str(body.get("ref") or "").strip()
-    result = await github_recognize.recognize_repo(repo_input, ref=ref)
+    force_type = str(body.get("type") or body.get("kind") or "").strip().lower()
+    result = await github_recognize.recognize_repo(repo_input, ref=ref, force_type=force_type)
     if result.get("error"):
         raise HTTPException(422, result["error"])
     return {"code": 0, "message": "ok", "data": result}

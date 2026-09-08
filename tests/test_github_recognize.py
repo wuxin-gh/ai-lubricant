@@ -1,15 +1,18 @@
 """Pure-function tests for the GitHub recognition helpers.
 
-No network: parse_github_input, build_*_manifest, pick_skill_entry. The probe
-itself (recognize_repo) hits GitHub and is covered by the recognize endpoint
-in plan verification #1, not here.
+No network: parse_github_input, build_*_manifest, pick_skill_entry, and the
+probe's derive_primary_type (fed with synthetic probe dicts). The probe itself
+(recognize_repo) hits GitHub and is covered by the recognize endpoint in plan
+verification, not here.
 """
 from user_platform.github_recognize import (
     build_plugin_manifest,
     build_skill_manifest,
+    build_skills_collection_manifest,
     parse_github_input,
     pick_skill_entry,
 )
+from user_platform.marketplace.leaderboard_probe import derive_primary_type
 
 
 def test_parse_github_input_accepts_owner_repo_shorthand():
@@ -112,3 +115,86 @@ def test_pick_skill_entry_empty_or_bad_index_returns_none_or_first():
     assert pick_skill_entry([], 0) is None
     # out-of-range index falls back to 0
     assert pick_skill_entry([{"name": "a"}], 99)["name"] == "a"
+
+
+# ── derive_primary_type：单选主类型（skills > plugin > skill > mcp > prompt）──
+
+def _probe(tree_paths, files=None, launch=None):
+    return {"tree_paths": tree_paths, "files": files or {}, "launch_spec": launch or {}}
+
+
+def test_primary_type_multi_dir_skills_beats_plugin():
+    """anthropics/skills 形态：多个子目录 SKILL.md + 插件清单 → skills（优先级）。"""
+    probe = _probe(
+        ["skills/pdf/SKILL.md", "skills/slides/SKILL.md", ".claude-plugin/marketplace.json"],
+        files={".claude-plugin/marketplace.json": {"plugins": []}},
+    )
+    assert derive_primary_type(probe, "anthropics/skills") == "skills"
+
+
+def test_primary_type_single_dir_multi_editor_is_skill_not_skills():
+    """同目录 SKILL.md + AGENTS.md（一个技能的多编辑器形态）→ skill，不是集合。"""
+    probe = _probe(["SKILL.md", "AGENTS.md"])
+    assert derive_primary_type(probe, "o/r") == "skill"
+
+
+def test_primary_type_plugin_when_one_entry_and_manifest():
+    probe = _probe(
+        ["SKILL.md", ".claude-plugin/marketplace.json"],
+        files={".claude-plugin/marketplace.json": {"plugins": []}},
+    )
+    assert derive_primary_type(probe, "o/r") == "plugin"
+
+
+def test_primary_type_mcp_from_launch_spec():
+    # _derive_launch_spec 从 files[".mcp.json"] 解析 servers，不从外部传 launch。
+    probe = _probe(
+        [".mcp.json"],
+        files={".mcp.json": {"mcpServers": {"s": {"command": "npx", "args": ["-y", "x"]}}}},
+    )
+    assert derive_primary_type(probe, "o/r") == "mcp"
+
+
+def test_primary_type_prompt_from_claude_md():
+    probe = _probe(["CLAUDE.md", "README.md"])
+    assert derive_primary_type(probe, "o/r") == "prompt"
+
+
+def test_primary_type_empty_when_nothing_recognized():
+    assert derive_primary_type(_probe(["README.md"]), "o/r") == ""
+
+
+# ── 集合 manifest ────────────────────────────────────────────────────────────
+
+def test_build_skills_collection_manifest_full_entries_and_default_name():
+    entries = [
+        {"name": "pdf", "path": "skills/pdf", "entry": "SKILL.md", "editors": ["claude"]},
+        {"name": "slides", "path": "skills/slides", "entry": "SKILL.md", "editors": ["claude"]},
+    ]
+    m = build_skills_collection_manifest("anthropics/skills", "main", entries)
+    assert m["type"] == "skills"
+    assert m["name"] == "anthropics/skills"  # 集合名默认用仓库全名
+    assert m["resource"] == {"source": "github", "url": "https://github.com/anthropics/skills.git", "path": "", "ref": "main"}
+    assert m["entries"][0]["name"] == "pdf"
+    assert len(m["entries"]) == 2
+    assert m["install_method"] == "github_clone"
+    assert m["id"] == "github:anthropics/skills"  # 仓库级 market_id，与单技能 github:o/r:子路径 互不冲突
+
+
+def test_build_skills_collection_manifest_pin_commit_overrides_ref():
+    entries = [{"name": "a", "path": "x/a", "entry": "SKILL.md"}]
+    m = build_skills_collection_manifest("o/r", "main", entries, pin_commit="abc1234def")
+    assert m["resource"]["ref"] == "abc1234def"  # 安装：钉 commit
+    assert m["version"] == "abc1234def"
+
+
+def test_build_skills_collection_manifest_overrides_and_filters_bad_entries():
+    entries = [
+        {"name": "good", "path": "x/good", "entry": "SKILL.md"},
+        {"name": "", "path": "x/noname", "entry": "SKILL.md"},  # 无名 → 剔除
+    ]
+    m = build_skills_collection_manifest("o/r", "main", entries, name="我的集合", description="描述")
+    assert m["name"] == "我的集合"
+    assert m["description"] == "描述"
+    assert len(m["entries"]) == 1
+    assert m["entries"][0]["name"] == "good"

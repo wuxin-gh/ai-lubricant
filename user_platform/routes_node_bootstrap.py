@@ -99,6 +99,20 @@ async def install_script(node_id: str, request: Request, method: str | None = No
     # 安装阶段节点未连上，无法收推送；把节点绑定的 proxy_config_id 解析成三字段
     # 烘焙进脚本。bootstrap 只存 id 引用，这里实时解析，代理池改动下次生效。
     proxy_fields = await nodes_service.resolved_proxy_fields_for(bootstrap.get("proxy_config_id") or "")
+    # 入驻排障主入口：一行看清烘给节点的拨号地址/代理/角色。节点连不上时先看这行——
+    # server_url 是回环（127.0.0.1）说明远程节点会拨到它自己；proxy 为空说明 GitHub
+    # 直连下载（部分网络会挂死在 downloading）。
+    from loguru import logger as _logger
+
+    _logger.info(
+        "[node-install] install.sh rendered: node_id={} role={} method={} server_url={} proxy_mode={} proxy_url={}",
+        node_id,
+        str(bootstrap.get("role") or ""),
+        str(bootstrap.get("startup_method") or ""),
+        str(bootstrap.get("server_url") or ""),
+        str(proxy_fields.get("proxy_mode") or "direct"),
+        str(proxy_fields.get("proxy_url") or proxy_fields.get("proxy_url_prefix") or ""),
+    )
     script = render_install_script(
         bootstrap,
         public_base_url=_public_base_url(request),

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import uuid
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
@@ -44,7 +46,9 @@ class TaskRepoReq(BaseModel):
 class TaskExtraConfig(BaseModel):
     project_id: str | None = None
     issue_id: str | None = None
-    skill_ids: list[str] | None = None
+    # 普通项传引用 id 字符串；技能集合传 {resource_id, entries:[子技能名…]}——
+    # resolve_reference_specs 按 entries 过滤，只下发勾选的子技能（缺省=全集合）。
+    skill_ids: list[Any] | None = None
     plugin_ids: list[str] | None = None
 
 
@@ -203,9 +207,21 @@ async def _resolve_task_resource_configs(
         ("skill_ids", "skill_config", "skill"),
         ("plugin_ids", "plugin_config", "plugin"),
     ):
-        bindings: list[dict] = [
-            {"resource_id": str(rid)} for rid in (extra.get(ids_key) or []) if rid
-        ]
+        bindings: list[dict] = []
+        for item in (extra.get(ids_key) or []):
+            if isinstance(item, dict):
+                rid = str(item.get("resource_id") or "").strip()
+                if not rid:
+                    continue
+                binding = {"resource_id": rid}
+                entries = [str(e).strip() for e in (item.get("entries") or []) if str(e).strip()]
+                if entries:
+                    binding["entries"] = entries
+                bindings.append(binding)
+            else:
+                rid = str(item or "").strip()
+                if rid:
+                    bindings.append({"resource_id": rid})
         explicit = req.get(public_key)
         if isinstance(explicit, list):
             bindings.extend(dict(item) for item in explicit if isinstance(item, dict))
@@ -257,8 +273,10 @@ async def _install_missing_env_resources(
     extra = payload.get("extra") or {}
     wanted: list[tuple[str, str]] = []
     for kind, key in (("skill", "skill_ids"), ("plugin", "plugin_ids")):
-        for rid in (extra.get(key) or []):
-            rid = str(rid or "").strip()
+        for item in (extra.get(key) or []):
+            # 集合绑定是 {resource_id, entries}：装整个集合进环境（entries 子集由
+            # active_skills 承担，见派发侧）；普通项是 id 字符串。
+            rid = str(item.get("resource_id") or "").strip() if isinstance(item, dict) else str(item or "").strip()
             if rid:
                 wanted.append((kind, rid))
     if not wanted:

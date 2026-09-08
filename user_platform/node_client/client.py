@@ -31,6 +31,9 @@ from .normalization import (
 # Connect frame small; 10 MiB total matches the browser-side cap.
 _MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024
 _MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024
+# Control-plane long operations wait for a node ack after a download/extract or
+# npm install. Keep this aligned with node_server.service.EDITOR_ACK_TIMEOUT.
+NODE_LONG_RPC_TIMEOUT = 620.0
 
 
 class NodeClient:
@@ -75,18 +78,24 @@ class NodeClient:
             "Authorization": f"Bearer {self._token}",
         }
 
-    async def _rpc(self, method: str, msg: dict | None = None) -> dict[str, Any]:
+    async def _rpc(
+        self, method: str, msg: dict | None = None, *, timeout: float | None = None
+    ) -> dict[str, Any]:
         """Call the control process using the Connect unary contract.
 
         Transport failures become ``NodeServerUnavailable`` so existing route
         guards map them to a bounded 503 and node listings degrade safely.
         Connect error envelopes preserve their domain code as ``RPCError``.
+
+        ``timeout`` overrides the global ``agent_compose_timeout`` for calls
+        that legitimately run long (node-side installs wait for an ack that
+        only arrives after the node finishes downloading/extracting).
         """
         self._require_remote()
         import aiohttp
 
         url = f"{self._base_url}/agentcompose.v2.NodeService/{method}"
-        timeout = aiohttp.ClientTimeout(total=self._timeout)
+        timeout = aiohttp.ClientTimeout(total=timeout or self._timeout)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(url, json=msg or {}, headers=self._headers()) as resp:
@@ -216,7 +225,13 @@ class NodeClient:
         return normalize_node_info(resp.get("node") or {})
 
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
-        return await self._rpc("ManageEditor", {"nodeId": node_id, "editor": editor, "action": action})
+        # 节点跑官方安装/升级命令（npm i -g …）可能数分钟；控制面 ack 窗口 600s，
+        # 数据面调用必须覆盖这个窗口，否则 30s 全局超时会先掐断 → 503「不可用」假象。
+        return await self._rpc(
+            "ManageEditor",
+            {"nodeId": node_id, "editor": editor, "action": action},
+            timeout=NODE_LONG_RPC_TIMEOUT,
+        )
 
     async def install_host_tool(
         self, node_id: str, tool: str, *, target: dict | None = None
@@ -225,8 +240,14 @@ class NodeClient:
 
         下载 URL/sha/代理三字段与 runtime 升级的 ``target`` 同构，由数据侧
         （node_upgrade_targets.resolve_proxy + 版本/镜像配置）解析好再下发。
+        节点下载 ~30MB 归档 + 解压 + 探测可能数分钟，控制面 ack 窗口 600s，
+        这里用同口径长超时，避免全局 30s 先掐断报假 503。
         """
-        return await self._rpc("InstallHostTool", {"nodeId": node_id, "tool": tool, "target": target})
+        return await self._rpc(
+            "InstallHostTool",
+            {"nodeId": node_id, "tool": tool, "target": target},
+            timeout=NODE_LONG_RPC_TIMEOUT,
+        )
 
     async def list_node_environments(self, node_id: str) -> list[dict[str, Any]]:
         """List the named shared environments owned by a node (server ledger)."""

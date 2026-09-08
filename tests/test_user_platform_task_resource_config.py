@@ -101,6 +101,32 @@ async def test_resolve_folds_skill_ids_into_config(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_resolve_folds_collection_dict_bindings_with_entries(monkeypatch):
+    """集合子技能勾选：skill_ids 里 {resource_id, entries} 原样下传给 resolve，
+    resolve 按 entries 过滤只下发勾中的子技能（第二期任务勾选链路）。"""
+    captured: list[dict] = []
+
+    async def fake_resolve(user_id, team_id, resource_type, bindings, *, request_base_url=""):
+        assert resource_type == "skill"
+        captured.extend(bindings)
+        return [{"name": b.get("resource_id"), "source": "github"} for b in bindings]
+
+    monkeypatch.setattr(routes_task, "resolve_reference_specs", fake_resolve)
+    monkeypatch.setattr(routes_task, "resolve_team_id", _fake_team_id)
+
+    req = {"extra": {"skill_ids": [
+        "sk-plain",
+        {"resource_id": "col-1", "entries": ["pdf", "slides"]},
+        {"resource_id": "col-2"},  # 集合不带 entries = 整个集合
+    ]}}
+    patch = await routes_task._resolve_task_resource_configs(_user(), req, _request())
+    assert {"resource_id": "sk-plain"} in captured
+    assert {"resource_id": "col-1", "entries": ["pdf", "slides"]} in captured
+    assert {"resource_id": "col-2"} in captured
+    assert len(patch["skill_config"]) == 3
+
+
+@pytest.mark.asyncio
 async def test_resolve_merges_explicit_config_with_ids(monkeypatch):
     async def fake_resolve(user_id, team_id, resource_type, bindings, *, request_base_url=""):
         # Mirror the real resolver: resource_id refs become resolved specs,
