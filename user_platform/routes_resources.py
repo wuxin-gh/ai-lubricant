@@ -350,6 +350,61 @@ async def create_reference_from_github_v2(
     return _envelope(reference, "已引用（新 schema：先落池再引用）")
 
 
+@router.get("/v2/references")
+async def list_references_v2(
+    resource_type: str | None = None,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """列团队引用（新表：resource_references JOIN resources，含本体投影）。
+
+    ``resource_type`` 兼容旧枚举：skill → 同时返回 skill 与 skills（集合）；
+    project_prompt → prompt。管理端语义：管理员全量、成员按分组授权——
+    走与 resolve 相同的可见性口径（TeamMember 角色 + resource_grants）。
+    """
+    import resource_store
+    from .resource_reference_service import _team_is_admin
+
+    requested = str(resource_type or "").strip()
+    types: list[str] = []
+    if requested:
+        base = {"project_prompt": "prompt"}.get(requested, requested)
+        types.append(base)
+        if base == "skill":
+            types.append("skills")
+    is_admin = await _team_is_admin(str(user.id), team_id)
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for t in (types or [None]):
+        for row in await resource_store.visible_references(
+            str(user.id), team_id, resource_type=t, is_admin=is_admin,
+        ):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                rows.append(row)
+    return _envelope(rows)
+
+
+@router.delete("/v2/references/{reference_id}")
+async def delete_reference_v2(
+    reference_id: str,
+    _: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """取消团队引用（新表）。有分组授权时 409（先撤授权再删）。"""
+    import resource_store
+
+    try:
+        deleted = await resource_store.delete_reference(team_id, reference_id)
+    except ValueError as exc:
+        if str(exc) == "reference_has_grants":
+            raise HTTPException(409, "资源仍分配给团队分组，请先撤销分配") from exc
+        raise
+    if not deleted:
+        raise HTTPException(404, "reference not found")
+    return _envelope({"deleted": True})
+
+
 @router.get("/groups/{group_id}/{resource_type}")
 async def list_group_resource_grants(
     group_id: str,
