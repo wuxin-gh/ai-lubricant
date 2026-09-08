@@ -518,11 +518,13 @@ async def set_group_grants(
     group_id: str,
     reference_ids: list[str],
     created_by: str | None = None,
+    resource_type: str | None = None,
 ) -> list[dict]:
-    """整组替换某分组的引用授权（先清后建，事务内）。返回该分组的引用列表。
+    """按类型整组替换分组的引用授权（事务内）。
 
-    reference_ids 必须都属于本团队；有不属于的直接 ValueError（不静默丢）。
-    """
+    ``resource_type`` 非空时只替换该资源类型，避免 Skills tab 保存时清掉插件/MCP
+    授权；为空时保留全量替换语义供明确的管理调用使用。reference_ids 必须都
+    属于本团队；不属于的直接 ValueError（不静默丢）。"""
     team_uuid = _uuid(team_id)
     group_uuid = _uuid(group_id)
     if team_uuid is None or group_uuid is None:
@@ -532,16 +534,38 @@ async def set_group_grants(
     async with pool.acquire() as conn:
         if wanted:
             rows = await conn.fetch(
-                "SELECT id FROM resource_references WHERE id = ANY($1::uuid[]) AND team_id=$2",
+                """
+                SELECT r.id, res.resource_type
+                FROM resource_references r
+                JOIN resources res ON res.id = r.resource_id
+                WHERE r.id = ANY($1::uuid[]) AND r.team_id=$2
+                """,
                 wanted, team_uuid,
             )
             if {r["id"] for r in rows} != set(wanted):
                 raise ValueError("reference_not_in_team")
+            if resource_type:
+                allowed_types = {"skill", "skills"} if resource_type == "skill" else {resource_type}
+                if any(r["resource_type"] not in allowed_types for r in rows):
+                    raise ValueError("reference_type_mismatch")
         async with conn.transaction():
-            await conn.execute(
-                "DELETE FROM resource_grants WHERE team_id=$1 AND group_id=$2",
-                team_uuid, group_uuid,
-            )
+            if resource_type:
+                # skill 主类型连带 skills 集合（同属技能维度，一并替换避免残留）。
+                type_scope = ["skill", "skills"] if resource_type == "skill" else [resource_type]
+                await conn.execute(
+                    """DELETE FROM resource_grants g
+                        WHERE g.team_id=$1 AND g.group_id=$2
+                        AND EXISTS (
+                            SELECT 1 FROM resource_references r JOIN resources res ON res.id = r.resource_id
+                            WHERE r.id = g.reference_id AND res.resource_type = ANY($3::text[])
+                        )""",
+                    team_uuid, group_uuid, type_scope,
+                )
+            else:
+                await conn.execute(
+                    "DELETE FROM resource_grants WHERE team_id=$1 AND group_id=$2",
+                    team_uuid, group_uuid,
+                )
             for rid in wanted:
                 await conn.execute(
                     "INSERT INTO resource_grants (team_id, group_id, reference_id, created_by)"
@@ -551,16 +575,23 @@ async def set_group_grants(
     return await list_group_references(team_id, group_id)
 
 
-async def list_group_references(team_id: str, group_id: str) -> list[dict]:
+async def list_group_references(
+    team_id: str, group_id: str, resource_type: str | None = None
+) -> list[dict]:
     """列某分组被授权的引用（含 resource 本体投影）。"""
     team_uuid = _uuid(team_id)
     group_uuid = _uuid(group_id)
     if team_uuid is None or group_uuid is None:
         return []
     pool = _pool()
+    where = ["g.team_id = $1", "g.group_id = $2", "r.enabled = true"]
+    args: list[Any] = [team_uuid, group_uuid]
+    if resource_type:
+        args.append(resource_type)
+        where.append(f"res.resource_type = ${len(args)}")
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT r.*, res.id AS resource_pk, res.resource_type, res.resource_data,
                    res.association, res.editors, res.source_type, res.source_data,
                    res.name AS res_name, res.display_name AS res_display_name,
@@ -569,10 +600,10 @@ async def list_group_references(team_id: str, group_id: str) -> list[dict]:
             FROM resource_grants g
             JOIN resource_references r ON r.id = g.reference_id
             JOIN resources res ON res.id = r.resource_id
-            WHERE g.team_id = $1 AND g.group_id = $2 AND r.enabled = true
+            WHERE {' AND '.join(where)}
             ORDER BY r.created_at DESC
             """,
-            team_uuid, group_uuid,
+            *args,
         )
     return [_row_with_resource(dict(row)) for row in rows]
 

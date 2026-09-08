@@ -1,6 +1,8 @@
 """Team-owned resource references and group grants."""
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .deps import get_current_team_id, get_current_user
@@ -403,6 +405,79 @@ async def delete_reference_v2(
     if not deleted:
         raise HTTPException(404, "reference not found")
     return _envelope({"deleted": True})
+
+
+@router.get("/v2/groups/{group_id}/references")
+async def list_group_references_v2(
+    group_id: str,
+    resource_type: str | None = None,
+    _: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """列分组被授权的 v2 引用（新表 resource_grants）。
+
+    ``resource_type`` 兼容旧枚举：skill → 同时返回 skill 与 skills（集合）；
+    project_prompt → prompt。管理端语义：管理员全量、成员按分组授权——
+    走与 resolve 相同的可见性口径（TeamMember 角色 + resource_grants）。
+    """
+    import resource_store
+    from .models import TeamGroup
+
+    # 验证分组是否存在于团队
+    try:
+        group_uuid = uuid.UUID(group_id)
+        team_uuid = uuid.UUID(team_id)
+    except Exception as exc:
+        raise HTTPException(404, "分组不存在") from exc
+    if await TeamGroup.get_or_none(id=group_uuid, team_id=team_uuid, is_deleted=False) is None:
+        raise HTTPException(404, "分组不存在")
+
+    # 获取分组授权的 v2 引用；如果 resource_type 为空或 skill，需合并 skills 集合
+    requested = str(resource_type or "").strip()
+    types: list[str] = []
+    if requested:
+        base = {"project_prompt": "prompt"}.get(requested, requested)
+        types.append(base)
+        if base == "skill":
+            types.append("skills")
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for t in types:
+        for row in await resource_store.list_group_references(team_id, group_id, resource_type=t):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                rows.append(row)
+    return _envelope(rows)
+
+
+@router.put("/v2/groups/{group_id}/references")
+async def set_group_references_v2(
+    group_id: str,
+    request: Request,
+    body: dict = Body(...),
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """按类型整组替换分组的 v2 引用授权（新表 resource_grants）。
+
+    Body: ``{"reference_ids": ["<uuid>", ...], "resource_type": "skill|plugin|..."}``。
+    ``resource_type`` 非空时只替换该类型（skill 同时覆盖 skills 集合），不会误清
+    其他类型的授权；缺省为全量替换。引用必须属于本团队，否则 409。
+    """
+    import resource_store
+
+    reference_ids = body.get("reference_ids") if isinstance(body.get("reference_ids"), list) else []
+    # 前端旧枚举 → 新表枚举（project_prompt→prompt；skill 覆盖 skill+skills）。
+    requested = str(body.get("resource_type") or "").strip()
+    store_type = {"project_prompt": "prompt"}.get(requested, requested) or None
+    rows = await resource_store.set_group_grants(
+        team_id=team_id,
+        group_id=group_id,
+        reference_ids=[str(v) for v in reference_ids],
+        created_by=str(user.id),
+        resource_type=store_type,
+    )
+    return _envelope(rows)
 
 
 @router.get("/groups/{group_id}/{resource_type}")
