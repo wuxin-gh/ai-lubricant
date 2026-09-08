@@ -1395,16 +1395,19 @@ class NodesService:
     async def install_host_tool(
         self, node_id: str, tool: str, *, proxy_config_id: str = ""
     ) -> dict:
-        """让在线节点安装宿主级运行依赖（当前仅 Node.js，含 npm）。
+        """让在线节点安装宿主级运行依赖（nodejs 归档安装 / xcode 检测引导）。
 
-        环境面板 / 审批弹窗的「安装」按钮走这里。节点进程无需 root：装的是
-        nodejs.org 官方归档，解压进节点自管 tools 目录并把该 bin 目录前置进
-        节点进程 PATH（节点端 InstallHostTool 帧处理），审批硬门禁缺 node/npm
-        时也能点——控制面守卫与 manage_editor 同口径（在线即可，不卡审批）。
+        环境面板 / 审批弹窗的「安装」按钮走这里。nodejs：节点进程无需 root，
+        装 nodejs.org 官方归档并前置 PATH（节点端 InstallHostTool 帧处理），
+        审批硬门禁缺 node/npm 时也能点——控制面守卫与 manage_editor 同口径
+        （在线即可，不卡审批）。xcode 是**检测型**工具：Xcode 为 App Store
+        专供（~7GB、Apple ID、交互式许可），节点无法自动下载——下发后节点只
+        做 xcodebuild 探测，已装则 ok，未装则 ack 带上「为什么不能自动装 + 手动
+        步骤」的原因，前端原样展示。
 
-        下载 URL 由服务端按节点上报的 os/arch 拼（``agent_compose_nodejs_*``
-        配置版本与镜像）；节点用自己绑定的出口代理拉归档。sha256 留空——节点端
-        会顺手抓同目录 SHASUMS256.txt 校验。
+        nodejs 的下载 URL 由服务端按节点上报的 os/arch 拼（
+        ``agent_compose_nodejs_*`` 配置版本与镜像）；节点用自己绑定的出口代理
+        拉归档。sha256 留空——节点端会顺手抓同目录 SHASUMS256.txt 校验。
         """
         node = await self.get_node_if_exists(node_id)
         if node is None:
@@ -1413,7 +1416,14 @@ class NodesService:
         os_name = str(caps.get("os") or "").strip()
         arch = str(caps.get("arch") or "").strip()
         if not os_name or not arch:
-            raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择 Node.js 归档")
+            raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择安装方式")
+
+        if tool == "xcode":
+            # 检测型：仅 macOS 节点可检，无归档 target，也不需要代理。
+            if os_name != "darwin":
+                raise NodesServiceError("invalid_argument", "Xcode 仅可安装在 macOS 节点上")
+            client = get_local_node_client()
+            return await client.install_host_tool(node_id, tool, target=None)
 
         # 没显式传代理就用节点常驻绑定；再空才直连（与 upgrade_node 同规则）。
         chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")

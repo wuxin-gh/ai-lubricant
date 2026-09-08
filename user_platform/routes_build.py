@@ -33,34 +33,36 @@ upload_router = APIRouter(prefix="/api/v1/public/nodes/build-artifacts", tags=["
 
 # ── WDA recipe（服务端预渲染，节点不感知 WDA 语义） ──────────────────────────
 #
-# Appium WebDriverAgent 固定源 + 固定 tag。⚠️ v2.5.5 是「待真机验证」占位——
-# 尚未在真实 mac 跑过，首次真机构建请按清单核对并回填：
-#   1. tag 可拉取（git ls-remote --tags 看 v2.5.5 是否存在/是否目标版）
-#   2. scheme 名是否为 WebDriverAgentRunner（xcodebuild -list 核对）
-#   3. 产物路径是否 build/Build/Products/*/*-iphonesimulator/WebDriverAgentRunner-Runner.app
-#      （Xcode 版本差异可能落在 DerivedData；必要时加 -derivedDataPath build 收敛）
-#   4. zip 后 unsigned.ipa 是否落在 srcDir（artifact_glob 按 here 找）
-# 有出入时改这里的 STEPS / GLOB 即可，不动架构。签名一律走 go-ios ASC 路径，
-# 所以这里 CODE_SIGN_* 全关。
+# Appium WebDriverAgent 固定源 + 固定 tag。v9.15.3 已验证存在（2026-09-08
+# git ls-remote）且含 WebDriverAgent.xcodeproj + 共享 scheme
+# WebDriverAgentRunner.xcscheme；产物为 WebDriverAgentRunner-Runner.app。
+# Mac 的 Xcode 过老带不动新 tag 时，换老 tag 只改 source_ref/artifact_version。
 #
 # build-for-testing 出 .xctestrun + .app；打 .ipa 只是 Payload 目录 zip。
-# glob 写宽一点兜底不同 Xcode 版本的 Debug/Release 子目录。
+# 真机构建三要素：
+#   - destination generic/platform=iOS（模拟器构建产 *-iphonesimulator，真机装不上）；
+#   - -derivedDataPath build 把产物收敛进工作区（默认 DerivedData 步骤 2 拷不到）；
+#   - 设备产物在 <Config>-iphoneos/ 下。
+# 有出入时改这里的 STEPS / GLOB 即可，不动架构。签名一律走 go-ios ASC 路径，
+# 所以这里 CODE_SIGN_* 全关。
 WDA_RECIPE = {
     "source_url": "https://github.com/appium/WebDriverAgent.git",
-    "source_ref": "v2.5.5",  # 待真机验证；真机跑通后按实际可用 tag 固化
+    "source_ref": "v9.15.3",
     "artifact_name": "wda-unsigned",
-    "artifact_version": "2.5.5",
+    "artifact_version": "9.15.3",
     "steps": [
         # 只编译不签名：CODE_SIGN_* 全关，签名一律走 go-ios ASC 路径（任意 OS 可签）。
         "xcodebuild build-for-testing "
         "-project WebDriverAgent.xcodeproj "
         "-scheme WebDriverAgentRunner "
-        "-destination 'generic/platform=iOS Simulator' "
+        "-destination 'generic/platform=iOS' "
+        "-derivedDataPath build "
         "CODE_SIGN_IDENTITY='' CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO",
-        "mkdir -p Payload && cp -r build/Build/Products/*/*-iphonesimulator/WebDriverAgentRunner-Runner.app Payload/",
+        # 设备构建产物在 <Config>-iphoneos/（模拟器构建才是 iphonesimulator）。
+        "mkdir -p Payload && cp -R build/Build/Products/*-iphoneos/WebDriverAgentRunner-Runner.app Payload/",
         "zip -qry unsigned.ipa Payload",
     ],
-    # zip 在 srcDir 产出 unsigned.ipa；写宽一点兜底产物路径差异。
+    # zip 在 srcDir 产出 unsigned.ipa。
     "artifact_glob": "unsigned.ipa",
     "timeout_seconds": 1800,  # 30 min：xcodebuild 首次编译较慢
 }
