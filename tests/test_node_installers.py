@@ -238,6 +238,9 @@ def test_unix_standalone_persists_config_and_has_fixed_launcher():
     # Go 侧读环境变量，所以 launcher 必须导出），占位符 sed 注入实际路径。
     assert 'export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"' in body
     assert 's#__STATE_DIR__#$state_dir#g' in body
+    # install 步骤必须带同一个 STATE_DIR，否则凭据写到默认目录、launcher 读不到，
+    # 节点启动即报「node is not installed on this machine」退出。
+    assert 'AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --yes' in body
     assert 'exec "$(dirname "$0")/bin/node-execution"' in body
     # 安装目录选择把 bin/state/work 都收到一个根下（默认 ~/.agent-compose）。
     assert 'state_dir="${AGENT_COMPOSE_NODE_STATE_DIR:-$root/state}"' in body

@@ -776,8 +776,14 @@ pkill -f "$bindir/agent-compose-node-management" 2>/dev/null || true
 # saves the config and exits; the launcher below owns staying in the foreground.
 # --work-root 一并落盘：work 目录由安装时的选择决定（默认 $root/work），重启后
 # 节点从持久化 config.WorkRoot 读回，不会漂回 ~/.cache。
+# AGENT_COMPOSE_NODE_STATE_DIR 必须与下面 launcher 导出的完全一致：凭据
+# config.json 写在 state 目录下（Go 侧 ConfigPath 与锁/owner 走同一个 stateDir
+# 解析）。不设时 install 写到默认 UserConfigDir（macOS 是
+# ~/Library/Application Support/agent-compose/node，Linux 是
+# ~/.config/agent-compose/node），而 launcher 拉起的进程读 $root/state —— 两边
+# 不一致时节点一启动就报「node is not installed on this machine」退出。
 echo "saving node configuration..."
-"$binary" --install --install-only --yes --server "$SERVER" --node-id "$NODE_ID" --secret "$NODE_SECRET" --work-root "$work_root"
+AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --yes --server "$SERVER" --node-id "$NODE_ID" --secret "$NODE_SECRET" --work-root "$work_root"
 
 # One secret-free launcher. Reinstalling with a different role overwrites it so the
 # single daemon entry always runs the current node. __STATE_DIR__ 占位符在安装时
