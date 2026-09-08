@@ -498,15 +498,143 @@ async def delete_reference(team_id: str, reference_id: str) -> bool:
         return False
     pool = _pool()
     async with pool.acquire() as conn:
-        # 有分组授权（旧 mc_resource_grants）仍挂着的引用不删——授权先撤，引用才能删。
+        # 有分组授权（resource_grants）仍挂着的引用不删——授权先撤，引用才能删。
         if await conn.fetchval(
-            "SELECT 1 FROM mc_resource_grants WHERE resource_id = $1::uuid LIMIT 1", ref_uuid
+            "SELECT 1 FROM resource_grants WHERE reference_id = $1::uuid LIMIT 1", ref_uuid
         ):
             raise ValueError("reference_has_grants")
         deleted = await conn.execute(
             "DELETE FROM resource_references WHERE id=$1 AND team_id=$2", ref_uuid, team_uuid
         )
     return deleted.endswith(" 1")
+
+
+# ── resource_grants：分组授权 ──────────────────────────────────────────────
+
+
+async def set_group_grants(
+    *,
+    team_id: str,
+    group_id: str,
+    reference_ids: list[str],
+    created_by: str | None = None,
+) -> list[dict]:
+    """整组替换某分组的引用授权（先清后建，事务内）。返回该分组的引用列表。
+
+    reference_ids 必须都属于本团队；有不属于的直接 ValueError（不静默丢）。
+    """
+    team_uuid = _uuid(team_id)
+    group_uuid = _uuid(group_id)
+    if team_uuid is None or group_uuid is None:
+        raise ValueError("invalid_team_or_group")
+    wanted = [rid for rid in (_uuid(r) for r in reference_ids) if rid is not None]
+    pool = _pool()
+    async with pool.acquire() as conn:
+        if wanted:
+            rows = await conn.fetch(
+                "SELECT id FROM resource_references WHERE id = ANY($1::uuid[]) AND team_id=$2",
+                wanted, team_uuid,
+            )
+            if {r["id"] for r in rows} != set(wanted):
+                raise ValueError("reference_not_in_team")
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM resource_grants WHERE team_id=$1 AND group_id=$2",
+                team_uuid, group_uuid,
+            )
+            for rid in wanted:
+                await conn.execute(
+                    "INSERT INTO resource_grants (team_id, group_id, reference_id, created_by)"
+                    " VALUES ($1, $2, $3, $4) ON CONFLICT (group_id, reference_id) DO NOTHING",
+                    team_uuid, group_uuid, rid, _uuid(created_by),
+                )
+    return await list_group_references(team_id, group_id)
+
+
+async def list_group_references(team_id: str, group_id: str) -> list[dict]:
+    """列某分组被授权的引用（含 resource 本体投影）。"""
+    team_uuid = _uuid(team_id)
+    group_uuid = _uuid(group_id)
+    if team_uuid is None or group_uuid is None:
+        return []
+    pool = _pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT r.*, res.id AS resource_pk, res.resource_type, res.resource_data,
+                   res.association, res.editors, res.source_type, res.source_data,
+                   res.name AS res_name, res.display_name AS res_display_name,
+                   res.description AS res_description, res.version AS res_version,
+                   res.status AS res_status, res.probe_data
+            FROM resource_grants g
+            JOIN resource_references r ON r.id = g.reference_id
+            JOIN resources res ON res.id = r.resource_id
+            WHERE g.team_id = $1 AND g.group_id = $2 AND r.enabled = true
+            ORDER BY r.created_at DESC
+            """,
+            team_uuid, group_uuid,
+        )
+    return [_row_with_resource(dict(row)) for row in rows]
+
+
+async def visible_references(
+    user_id: str, team_id: str, *, resource_type: str | None = None, is_admin: bool = False
+) -> list[dict]:
+    """用户可见的引用：团队管理员看全团队；普通成员看被授权分组的并集。
+
+    ``is_admin`` 由调用方（已解析团队角色）传入——本 store 不查团队成员表，
+    保持与 db 无关的纯资源语义。
+    """
+    if is_admin:
+        return await list_references(team_id, resource_type=resource_type)
+    team_uuid = _uuid(team_id)
+    user_uuid = _uuid(user_id)
+    if team_uuid is None or user_uuid is None:
+        return []
+    where = ["g.team_id = $1", "gm.user_id = $2", "r.enabled = true"]
+    args: list[Any] = [team_uuid, user_uuid]
+    if resource_type:
+        args.append(resource_type)
+        where.append(f"res.resource_type = ${len(args)}")
+    pool = _pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT DISTINCT ON (r.id)
+                   r.*, res.id AS resource_pk, res.resource_type, res.resource_data,
+                   res.association, res.editors, res.source_type, res.source_data,
+                   res.name AS res_name, res.display_name AS res_display_name,
+                   res.description AS res_description, res.version AS res_version,
+                   res.status AS res_status, res.probe_data
+            FROM resource_grants g
+            JOIN resource_references r ON r.id = g.reference_id
+            JOIN resources res ON res.id = r.resource_id
+            JOIN mc_team_group_members gm ON gm.group_id = g.group_id
+            WHERE {' AND '.join(where)}
+            """,
+            *args,
+        )
+    return [_row_with_resource(dict(row)) for row in rows]
+
+
+def _row_with_resource(data: dict) -> dict:
+    """把 JOIN 出来的扁平行拆成 reference dict + 内嵌 resource 投影。"""
+    resource = {
+        "id": data.pop("resource_pk"),
+        "resource_type": data.pop("resource_type"),
+        "resource_data": data.pop("resource_data"),
+        "association": data.pop("association"),
+        "editors": data.pop("editors"),
+        "source_type": data.pop("source_type"),
+        "source_data": data.pop("source_data"),
+        "name": data.pop("res_name"),
+        "display_name": data.pop("res_display_name"),
+        "description": data.pop("res_description"),
+        "version": data.pop("res_version"),
+        "status": data.pop("res_status"),
+        "probe_data": data.pop("probe_data"),
+    }
+    return reference_dict(data, resource=resource)
 
 
 # ── 解析（节点交付 wire spec：新表版 resolve）──────────────────────────────

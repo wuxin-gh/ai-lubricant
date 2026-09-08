@@ -1490,6 +1490,23 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_source_data ON resources USING GIN (source_data jsonb_path_ops)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_team ON resource_references(team_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_resource ON resource_references(resource_id)")
+            # 分组授权（新 schema 版）：旧 mc_resource_grants 的 FK 指向旧引用表，
+            # 新引用 UUID 无法插入；新表 FK resource_references，语义不变
+            # （reference_id → group_id，一个引用可授权多个分组）。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS resource_grants (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    team_id UUID NOT NULL,
+                    group_id UUID NOT NULL,
+                    reference_id UUID NOT NULL REFERENCES resource_references(id) ON DELETE CASCADE,
+                    created_by UUID,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE (group_id, reference_id)
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_grants_team ON resource_grants(team_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_grants_group ON resource_grants(group_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_grants_reference ON resource_grants(reference_id)")
 
             # ── marketplace_sync_runs：各内容源同步任务的执行记录（每次运行一行）──
             # 解决三件事：重启后 last-sync 回显有据可查（不再只有内存）、最新同步时间
