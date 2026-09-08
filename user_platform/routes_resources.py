@@ -212,6 +212,144 @@ async def create_reference_from_github(
     return _envelope(row, "已引用（GitHub 直连，服务器不存字节）")
 
 
+@router.post("/references/from-github-v2")
+async def create_reference_from_github_v2(
+    body: dict = Body(...),
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """Reference a GitHub repo (new schema: resources + resource_references).
+
+    Recognition first lands in the resources table (source_type=github_recognize,
+    upsert keyed by repo_full_name — re-recognition updates the same row), then the
+    reference FKs to it. This is the "先落池再引用" design: the pool row carries
+    type/data/association/editors; the reference carries params + version pin.
+
+    Body: ``{"repo", "ref", "kind": "skills"|"skill"|"plugin", "name",
+    "display_name", "description", "entry_index", "pin_commit" (head_sha)}``.
+    """
+    import resource_store
+
+    repo_input = str(body.get("repo") or "").strip()
+    if not repo_input:
+        raise HTTPException(400, "请输入 GitHub 仓库地址")
+    kind = str(body.get("kind") or body.get("type") or "").strip().lower()
+    if kind not in ("skills", "skill", "plugin"):
+        raise HTTPException(400, "kind 只能是 skills、skill 或 plugin")
+    ref = str(body.get("ref") or "").strip()
+    recognized = await github_recognize.recognize_repo(repo_input, ref=ref, force_type=kind)
+    if recognized.get("error"):
+        raise HTTPException(422, recognized["error"])
+
+    full_name = recognized["repo_full_name"]
+    use_ref = recognized["ref"]
+    head_sha = recognized.get("head_sha") or ""
+    install_spec = recognized.get("install_spec") or {}
+    name_override = str(body.get("name") or "").strip()
+    display_name_override = str(body.get("display_name") or "").strip()
+    description_override = str(body.get("description") or "").strip()
+    pin_commit = str(body.get("pin_commit") or "").strip()
+    clone_url = f"https://github.com/{full_name}.git"
+
+    if kind == "skills":
+        entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
+        if len({str(e.get("path") or "") for e in entries}) < 2:
+            raise HTTPException(422, "未识别到可作为技能集合的多个技能条目")
+        resource_type = "skills"
+        resource_data = {
+            "install_method": "github_clone",
+            "source": "github",
+            "ref": use_ref,
+            "clone_url": clone_url,
+            "entries": [
+                {
+                    "name": str(e.get("name") or ""),
+                    "path": str(e.get("path") or "").strip("/"),
+                    "entry": str(e.get("entry") or "SKILL.md"),
+                }
+                for e in entries
+            ],
+        }
+        association = [str(e.get("name") or "") for e in entries if e.get("name")]
+        editors: list[str] = []
+        for e in entries:
+            for ed in (e.get("editors") or []):
+                if ed and ed not in editors:
+                    editors.append(ed)
+        name = name_override or full_name
+    elif kind == "skill":
+        entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
+        entry = github_recognize.pick_skill_entry(entries, body.get("entry_index"))
+        if entry is None:
+            raise HTTPException(422, "未在该仓库识别到 SKILL.md / AGENTS.md / .cursor 规则")
+        resource_type = "skill"
+        resource_data = {
+            "install_method": "github_clone",
+            "source": "github",
+            "ref": use_ref,
+            "clone_url": clone_url,
+            "path": str(entry.get("path") or "").strip("/"),
+            "entry": str(entry.get("entry") or "SKILL.md"),
+        }
+        association = []
+        editors = [str(ed) for ed in (entry.get("editors") or [])]
+        name = name_override or str(entry.get("name") or full_name.split("/")[-1])
+    else:  # plugin
+        plugin_spec = install_spec.get("plugin") or {}
+        if not plugin_spec:
+            raise HTTPException(422, "未在该仓库识别到 .claude-plugin/marketplace.json")
+        resource_type = "plugin"
+        resource_data = {
+            "download_url": str(
+                plugin_spec.get("download_url")
+                or f"https://github.com/{full_name}/archive/refs/heads/{use_ref}.zip"
+            ),
+            "provider": str(plugin_spec.get("provider") or "claude"),
+            "entry": str(plugin_spec.get("entry") or ".claude-plugin/marketplace.json"),
+        }
+        association = []
+        provider = str(plugin_spec.get("provider") or "claude")
+        editors = [provider] if provider in ("claude", "codex", "opencode", "cursor", "gemini") else []
+        name = name_override or str(plugin_spec.get("provider") or full_name.split("/")[-1])
+
+    # 先落池：upsert resources 行（github_recognize 来源，按 repo_full_name 去重）。
+    # 不覆盖 status——识别永远不能替策展发布（与榜单 store 同一不变量）。
+    resource = await resource_store.upsert_resource_by_source(
+        "github_recognize", "repo_full_name", full_name,
+        {
+            "resource_type": resource_type,
+            "resource_data": resource_data,
+            "association": association,
+            "editors": editors,
+            "source_data": {
+                "repo_full_name": full_name,
+                "ref": use_ref,
+                "head_sha": head_sha,
+                "recognized_type": kind,
+            },
+            "name": name,
+            "display_name": display_name_override or name,
+            "description": description_override,
+            "version": head_sha or use_ref,
+        },
+    )
+
+    # 再引用：resource_references FK 池行；version 钉 commit（空=跟分支浮动）。
+    try:
+        reference = await resource_store.create_reference(
+            team_id=team_id,
+            resource_id=resource["id"],
+            params={},
+            display_name=display_name_override or name,
+            description=description_override,
+            version=pin_commit or "",
+            created_by=str(user.id),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _envelope(reference, "已引用（新 schema：先落池再引用）")
+
+
 @router.get("/groups/{group_id}/{resource_type}")
 async def list_group_resource_grants(
     group_id: str,
