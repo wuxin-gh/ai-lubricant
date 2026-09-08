@@ -129,7 +129,30 @@ async def _resolve_device_id(token: str, requested_device_id: Any = None) -> str
     return str(device_id)
 
 
-def _wrap(cmd: str) -> Callable[[dict, PluginContext], Awaitable[Any]]:
+def _coerce_args(args: dict, props: dict) -> dict:
+    """按工具 schema 把字符串化的标量矫正回 bool/int。
+
+    LLM 调 capability_call 时常把布尔/数字参数发成字符串（实测 ``include_screenshot:
+    "true"``、``max_nodes: "20"``），设备端按严格类型解析就当 false/缺省处理——
+    典型症状是「要了截图却没返回」。schema 声明 boolean/integer 的属性且值确实
+    可解析时就地矫正；解析不动（或 schema 没声明）则原样透传，交给设备自己拒绝。
+    """
+    out = dict(args)
+    for key, spec in (props or {}).items():
+        if not isinstance(spec, dict) or key not in out:
+            continue
+        value = out[key]
+        if not isinstance(value, str):
+            continue
+        declared = spec.get("type")
+        if declared == "boolean" and value.strip() in ("true", "false"):
+            out[key] = value.strip() == "true"
+        elif declared == "integer" and value.strip().lstrip("-").isdigit():
+            out[key] = int(value.strip())
+    return out
+
+
+def _wrap(cmd: str, props: dict | None = None) -> Callable[[dict, PluginContext], Awaitable[Any]]:
     """把一条 device-control 命令包成 runtime 工具 handler。
 
     解析请求 token → device_id（双 token 见上），调 driver.call 下发并等 call-response。
@@ -148,8 +171,9 @@ def _wrap(cmd: str) -> Callable[[dict, PluginContext], Awaitable[Any]]:
         # device_id 由 token 解析；调用方不必也不能自己挑设备（防越权）。
         device_id = await _resolve_device_id(token, args.get("device_id"))
         timeout_ms = args.get("timeout_ms")
-        # 剥掉路由用的元字段，剩下的作为命令 args 下发设备。
+        # 剥掉路由用的元字段，剩下的作为命令 args 下发设备（先按 schema 矫正类型）。
         cmd_args = {k: v for k, v in args.items() if k not in ("device_id", "timeout_ms")}
+        cmd_args = _coerce_args(cmd_args, props)
         result = await driver.call(device_id, cmd, cmd_args, timeout_ms)
         return result
 
@@ -334,7 +358,7 @@ def register(reg: PluginRegistrar) -> None:
             "type": "integer",
             "description": "设备侧响应预算（ms），默认 15000，上限 60000。",
         }
-        reg.tool(name=name, description=description, params=params)(_wrap(name))
+        reg.tool(name=name, description=description, params=params)(_wrap(name, props))
 
 
 def apply_config(ctx: PluginContext) -> None:

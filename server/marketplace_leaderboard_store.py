@@ -842,21 +842,30 @@ async def enqueue_publish_jobs(item_ids: list[int], *, operator: str = "") -> tu
 
 
 async def delete_items(item_ids: list[int]) -> list[int]:
-    """从候选池批量硬删除（管理端批量删除按钮）。发布过的行也一并删除——
-    已发布条目删除后用户侧市场立即不可见（消费视图只读本表）。"""
+    """从候选池批量硬删除（管理端批量/单条删除按钮）。发布过的行也一并删除——
+    已发布条目删除后用户侧市场立即不可见（消费视图只读本表）。
+
+    同事务清掉这些条目 pending/pushing 的 leaderboard 推送 job：行都删了，留着
+    job 只会让 worker 对着「条目不存在」空转重试、刷满失败列表。pushing 的 job
+    被抢删也安全——worker 随后 mark_done/mark_failed 命中 0 行即无操作。"""
     from db import PostgresClient
 
     if not PostgresClient.pool or not item_ids:
         return []
+    text_ids = [str(i) for i in item_ids]
     async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            DELETE FROM marketplace_leaderboard_items
-             WHERE id = ANY($1::bigint[])
-            RETURNING id
-            """,
-            item_ids,
-        )
+        async with conn.transaction():
+            # 先清 job 再删行：顺序无所谓，同事务保证「行没了 job 一定也清了」。
+            await conn.execute(
+                "DELETE FROM marketplace_publish_jobs"
+                " WHERE module='leaderboard' AND status IN ('pending','pushing')"
+                " AND item_id = ANY($1::text[])",
+                text_ids,
+            )
+            rows = await conn.fetch(
+                "DELETE FROM marketplace_leaderboard_items WHERE id = ANY($1::bigint[]) RETURNING id",
+                item_ids,
+            )
     return [int(r["id"]) for r in rows]
 
 

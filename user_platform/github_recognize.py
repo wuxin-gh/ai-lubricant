@@ -123,6 +123,17 @@ async def _head_sha(full_name: str, ref: str, *, proxy_id: str = "") -> str:
 
 # ── Probe + normalize ────────────────────────────────────────────────────────
 
+async def _repo_metadata(full_name: str, *, proxy_id: str = "") -> dict:
+    """Read lightweight repository metadata for editable recognition defaults."""
+    try:
+        data = await leaderboard_probe.get_json(
+            f"https://api.github.com/repos/{full_name}", proxy_id=proxy_id,
+        )
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
     """Probe a GitHub repo and return a normalized preview. Never raises.
 
@@ -134,8 +145,13 @@ async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
     full_name, parsed_ref, _path = parse_github_input(repo_input)
     if not full_name:
         return {"error": "请输入 GitHub 仓库地址（owner/repo 或完整 URL）", "repo_full_name": ""}
-    use_ref = (ref or parsed_ref or "main").strip()
     proxy_id = mp_config.settings.proxy_id or ""
+    # 先取仓库元数据：default_branch 让 use_ref 命中真实默认分支（master 仓库不会被
+    # main 404 拖累），description 给前端编辑表单预填；一次调用同时省掉 _head_sha 里
+    # 对 repos/{full_name} 的重复请求。
+    meta = await _repo_metadata(full_name, proxy_id=proxy_id)
+    default_branch = str(meta.get("default_branch") or "")
+    use_ref = (ref or parsed_ref or default_branch or "main").strip()
     probe = await leaderboard_probe.probe_repo_shape(full_name, use_ref, proxy_id=proxy_id)
     if probe.get("error"):
         return {"repo_full_name": full_name, "ref": use_ref, "error": probe["error"]}
@@ -160,9 +176,23 @@ async def recognize_repo(repo_input: str, *, ref: str = "") -> dict:
         "install_spec": install_spec,
         "launch_spec": specs.get("launch_spec") or {},
         "skill_entries": skill_entries,
+        "repo_meta": {
+            "description": str(meta.get("description") or ""),
+            "default_branch": default_branch,
+            "stars": _int_or_none(meta.get("stargazers_count")),
+            "homepage": str(meta.get("homepage") or ""),
+            "topics": [str(t) for t in (meta.get("topics") or [])][:12],
+        },
         "summary": summary,
         "error": "",
     }
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # ── Manifest builders (shape resolve_reference_specs reads) ─────────────────
@@ -172,22 +202,34 @@ def _market_id(full_name: str, sub: str) -> str:
     return f"{base}:{sub.strip('/')}" if sub.strip("/") else base
 
 
-def build_skill_manifest(full_name: str, ref: str, entry: dict, *, version: str = "") -> dict:
+def build_skill_manifest(
+    full_name: str,
+    ref: str,
+    entry: dict,
+    *,
+    version: str = "",
+    name: str = "",
+    display_name: str = "",
+    description: str = "",
+) -> dict:
     """Skill manifest → resolve_reference_specs skill branch → node ``git clone``.
 
     ``install_method=github_clone`` (top-level) makes ``should_skip_mirror`` True,
     so the node gets ``{source:"github", url, path, ref}`` and clones at setup
     time. ``path`` is the entry's parent dir (probe's ``entry.path``); the node
-    locates the skill there. Server holds zero bytes.
+    locates the skill there. Server holds zero bytes. ``name``/``display_name``/
+    ``description`` override the probe defaults with user-edited values.
     """
     entry = entry or {}
     path = str(entry.get("path") or "").strip().strip("/")
-    name = str(entry.get("name") or full_name.split("/")[-1])
+    fallback_name = str(entry.get("name") or full_name.split("/")[-1])
+    name = (name or fallback_name).strip()
     clone_url = f"https://github.com/{full_name}.git"
     return {
         "id": _market_id(full_name, path),
         "name": name,
-        "display_name": name,
+        "display_name": (display_name or name).strip(),
+        "description": description,
         "version": version or ref,
         "install_method": "github_clone",
         "source": "github",
@@ -201,22 +243,34 @@ def build_skill_manifest(full_name: str, ref: str, entry: dict, *, version: str 
     }
 
 
-def build_plugin_manifest(full_name: str, ref: str, plugin_spec: dict, *, version: str = "") -> dict:
+def build_plugin_manifest(
+    full_name: str,
+    ref: str,
+    plugin_spec: dict,
+    *,
+    version: str = "",
+    name: str = "",
+    display_name: str = "",
+    description: str = "",
+) -> dict:
     """Plugin manifest → resolve_reference_specs plugin branch → node fetches zip.
 
     resolve reads ``download_url`` + ``version``. If the probe filled
     ``install_spec.plugin`` (a ``.claude-plugin/marketplace.json`` repo) use it;
-    otherwise synthesize the branch archive zip URL.
+    otherwise synthesize the branch archive zip URL. Edited name/description
+    override the probe-derived defaults.
     """
     plugin_spec = plugin_spec or {}
     download_url = str(plugin_spec.get("download_url") or "")
     if not download_url:
         download_url = f"https://github.com/{full_name}/archive/refs/heads/{ref}.zip"
-    name = str(plugin_spec.get("provider") or full_name.split("/")[-1])
+    fallback_name = str(plugin_spec.get("provider") or full_name.split("/")[-1])
+    name = (name or fallback_name).strip()
     return {
         "id": _market_id(full_name, ""),
         "name": name,
-        "display_name": name,
+        "display_name": (display_name or name).strip(),
+        "description": description,
         "version": version or ref,
         "download_url": download_url,
         "resource": {},

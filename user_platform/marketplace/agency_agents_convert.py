@@ -161,6 +161,10 @@ def _extract_source(data: bytes) -> dict[str, str]:
 
     不用 extractall（tar 路径不可信），逐 member 读取后按白名单过滤；
     tarball 根目录是 ``<repo>-<ref>/``，剥掉首段。
+
+    divisions.json **不强制**：agency-agents-zh 没有（fork 分叉），缺失时由
+    ``_parse_divisions`` 按 agent 路径合成 division 集合——元文件缺失不再让整源
+    同步 0 条。真正的硬条件是至少有一个 agent .md。
     """
     files: dict[str, str] = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
@@ -176,8 +180,8 @@ def _extract_source(data: bytes) -> dict[str, str]:
             if handle is None:
                 continue
             files[rel] = handle.read().decode("utf-8", "replace")
-    if "divisions.json" not in files:
-        raise RuntimeError("tarball 里没有 divisions.json")
+    if not any(rel != "divisions.json" for rel in files):
+        raise RuntimeError("tarball 里没有任何 agent .md 文件")
     return files
 
 
@@ -311,6 +315,36 @@ def build_manifest(
     }
 
 
+def _synthesize_divisions(files: dict[str, str]) -> dict[str, dict]:
+    """中文社区源没有 divisions.json 时，从实际 agent 目录确定 division 集合。
+
+    agency-agents-zh 的 ``CATALOG.md`` 是结构化目录，但转换只需要 division key；
+    tarball 已按 ``<division>/<agent>.md`` 白名单筛过，直接从路径首段收集即可。
+    label 没有额外机器清单时回落目录名，保证单个坏文件不会拖垮整源。
+    """
+    divisions: dict[str, dict] = {}
+    for rel in files:
+        if rel == "divisions.json" or not _is_agent_path(rel):
+            continue
+        division = rel.split("/", 1)[0]
+        divisions.setdefault(division, {"label": division})
+    return divisions
+
+
+def _parse_divisions(files: dict[str, str], repo: str) -> dict[str, dict]:
+    """读取 divisions.json；中文源缺失时按 agent 路径合成，不能让一个元文件失败拖全量。"""
+    raw = files.get("divisions.json")
+    if raw:
+        try:
+            data = json.loads(raw)
+            divisions = data.get("divisions") or {}
+            if isinstance(divisions, dict) and divisions:
+                return divisions
+        except (TypeError, ValueError):
+            pass
+    return _synthesize_divisions(files)
+
+
 def convert(
     files: dict[str, str],
     *,
@@ -320,12 +354,13 @@ def convert(
     providers: list[str],
     repo: str = SOURCE_REPO,
 ) -> dict[str, dict]:
-    """转换全部 agent 文件。返回 report dict（不走异常通道，逐文件记录失败）。"""
-    divisions: dict[str, dict] = {}
-    try:
-        divisions = json.loads(files.get("divisions.json") or "{}").get("divisions") or {}
-    except ValueError:
-        pass
+    """转换全部 agent 文件。返回 report dict（不走异常通道，逐文件记录失败）。
+
+    divisions 优先读 divisions.json（英文源）；缺失/损坏时按 agent 路径合成
+    （agency-agents-zh 没有 divisions.json——fork 分叉删了，之前直接 raise 让
+    整源 0 条入库）。
+    """
+    divisions = _parse_divisions(files, repo)
 
     manifest_by_id: dict[str, dict] = {}
     failed: list[dict] = []

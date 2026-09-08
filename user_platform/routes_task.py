@@ -77,6 +77,11 @@ class CreateTaskReq(BaseModel):
     env_mode: str | None = None
     env_id: str | None = None
     env_name: str | None = None
+    # 共用/系统环境自带资源的激活子集（按环境清单里的名字）：仅激活列出的
+    # 技能/插件，其余环境已装项本次任务不启用。空/缺失 = 激活环境全部
+    # 已装项。skill 在节点侧真正生效；plugin 协议已下发但节点暂不消费。
+    active_skills: list[str] | None = None
+    active_plugins: list[str] | None = None
     skill_config: list[dict] | None = None
     mcp_config: list[dict] | None = None
     plugin_config: list[dict] | None = None
@@ -236,6 +241,87 @@ def _audit_resource_counts(req: dict) -> dict:
     return out
 
 
+async def _install_missing_env_resources(
+    user: User, payload: dict, request: Request
+) -> list[str]:
+    """「没有就安装」：勾选了环境里还没有的平台资源时，随任务创建真装进去。
+
+    shared → 加进共用环境配置并同步到节点（真安装、跨任务复用，环境维护同款路径）；
+    system → 经系统环境通道装进节点操作者本机（platform_managed，可在系统环境页卸载）。
+    隔离档不走这里（session 私有安装由派发时的 session spec 自带）。best-effort：
+    单条失败记为警告随响应返回，不阻断任务创建——任务照常派发，只是可能暂缺某资源。
+    """
+    env_mode = str(payload.get("env_mode") or "").strip().lower()
+    if env_mode not in ("shared", "system"):
+        return []
+    extra = payload.get("extra") or {}
+    wanted: list[tuple[str, str]] = []
+    for kind, key in (("skill", "skill_ids"), ("plugin", "plugin_ids")):
+        for rid in (extra.get(key) or []):
+            rid = str(rid or "").strip()
+            if rid:
+                wanted.append((kind, rid))
+    if not wanted:
+        return []
+
+    user_id = str(user.id)
+    team_id = await resolve_team_id(user_id)
+    base_url = str(request.base_url).rstrip("/")
+    warnings: list[str] = []
+    kind_label = {"skill": "技能", "plugin": "插件"}
+
+    if env_mode == "shared":
+        from .environment_service import (
+            EnvironmentError,
+            add_environment_resource,
+            sync_environment,
+        )
+
+        env_id = str(payload.get("env_id") or "").strip()
+        if not env_id:
+            return []
+        added = 0
+        for kind, rid in wanted:
+            try:
+                await add_environment_resource(
+                    user_id, env_id, kind=kind, resource_id=rid, team_id=team_id
+                )
+                added += 1
+            except EnvironmentError as exc:
+                if exc.code == "conflict":
+                    # 已在环境里：勾选页把它当环境自带处理过，无需再装。
+                    continue
+                warnings.append(f"{kind_label[kind]} {rid} 加入环境失败：{exc.message}")
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"资源 {rid} 加入环境失败：{exc}")
+        if added:
+            try:
+                await sync_environment(
+                    user_id, env_id, team_id=team_id, request_base_url=base_url
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"环境同步失败，新资源待手动同步：{exc}")
+        return warnings
+
+    # system 档：每条走系统环境增量安装（覆盖同名=false，已存在自动跳过不报错）。
+    from .system_env_service import SystemEnvError, install_to_system_env
+
+    node_id = str(payload.get("node_id") or "").strip()
+    if not node_id:
+        return []
+    for kind, rid in wanted:
+        try:
+            await install_to_system_env(
+                user_id, node_id, kind=kind, resource_id=rid,
+                overwrite=False, team_id=team_id, request_base_url=base_url,
+            )
+        except SystemEnvError as exc:
+            warnings.append(f"{kind_label[kind]} {rid} 安装到节点本机失败：{exc.message}")
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"资源 {rid} 安装到节点本机失败：{exc}")
+    return warnings
+
+
 @router.get("/legacy-session/{session_id}")
 async def resolve_legacy_task_session(
     session_id: str, user: User = Depends(get_current_user)
@@ -332,6 +418,13 @@ async def create_task(
     # Resolve resource references to trusted wire specs before persistence, so
     # unauthorized ids never reach the row or the node dispatch payload.
     payload.update(await _resolve_task_resource_configs(user, payload, request))
+    # 「没有就安装」：勾选了环境里还没有的平台资源（shared/system 档）时，先真装
+    # 进环境/节点本机再创建派发——任务启动时资源已就位。best-effort：失败记为
+    # 警告随响应返回，不阻断创建（任务照常派发，只是可能暂缺个别资源）。
+    try:
+        env_install_warnings = await _install_missing_env_resources(user, payload, request)
+    except Exception as exc:  # noqa: BLE001 — 安装链路的任何意外都不挡任务创建
+        env_install_warnings = [f"环境资源安装失败：{exc}"]
     # Resolve an optional project prompt. The dispatch session has no prompt
     # slot, so — matching the webhook review path — the granted prompt's content
     # is prepended to the task body. ``prompt_id`` itself is not persisted.
@@ -379,6 +472,8 @@ async def create_task(
             else 400
         )
         raise HTTPException(status_code=status_code, detail=detail) from exc
+    # 环境资源安装结果（成功无话，失败逐条警告）——前端创建后 toast 提示。
+    result["env_install_warnings"] = env_install_warnings
     # The create response may include a one-time plaintext ``api_key``; the
     # audit log must not retain it. Resource wire specs are also redacted —
     # only per-kind counts are audited.

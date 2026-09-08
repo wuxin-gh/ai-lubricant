@@ -233,6 +233,19 @@ async def _leaderboard_unpublish(args: dict, _ctx: PluginContext) -> dict:
     return {"unpublished": unpublished, "count": len(unpublished)}
 
 
+async def _leaderboard_delete(args: dict, _ctx: PluginContext) -> dict:
+    """从候选池硬删除条目（**不可恢复**，含已发布行——用户侧立即不可见）。
+
+    与 REST ``POST /admin/leaderboard/delete`` 同链路；关联的 pending 推送 job
+    随行一并清掉（见 store.delete_items）。
+    """
+    await _admin()
+    import marketplace_leaderboard_store as store
+
+    deleted = await store.delete_items(_item_ids(args))
+    return {"deleted": deleted, "count": len(deleted)}
+
+
 async def _leaderboard_set_sort(args: dict, _ctx: PluginContext) -> dict:
     await _admin()
     import marketplace_leaderboard_store as store
@@ -400,9 +413,10 @@ def register(reg: PluginRegistrar) -> None:
     # 只在市场管理场景的对话里临时获权，普通 Agent MCP 选择器不暴露（见 agent/api.list_available_mcp）。
     reg.tool(name="marketplace_leaderboard_list", description="查询外部榜单候选池（草稿+已发布），支持按榜单/状态/分类/可安装/启动方式状态过滤与搜索。", params={"type": "object", "properties": {"board": {"type": "string"}, "status": {"type": "string", "enum": ["draft", "published"]}, "target_module": _LEADERBOARD_MODULE, "installable": {"type": "boolean"}, "launch_status": {"type": "string", "enum": ["unfilled", "pending", "filled", "failed", "verified"]}, "q": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}})(_leaderboard_list)
     reg.tool(name="marketplace_leaderboard_get", description="读取一条榜单条目的完整字段（含 external_data 上游快照与安装配置）。", params={"type": "object", "properties": {"item_id": _ITEM_ID}, "required": ["item_id"]})(_leaderboard_get)
-    reg.tool(name="marketplace_leaderboard_update", description="修改榜单草稿的资源字段（名称/显示名/摘要/发布者/版本/子分类/标签/分类多选）与安装配置、状态；发布=状态选 published。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "patch": _OBJECT}, "required": ["item_id", "patch"]})(_leaderboard_update)
+    reg.tool(name="marketplace_leaderboard_update", description="修改榜单条目的资源字段（名称/显示名/摘要/发布者/版本/子分类/标签/分类多选）与安装配置。不含发布：patch 里的 status 会被忽略，发布用 marketplace_leaderboard_publish。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "patch": _OBJECT}, "required": ["item_id", "patch"]})(_leaderboard_update)
     reg.tool(name="marketplace_leaderboard_publish", description="批量发布榜单条目（对用户可见）。空分类会按上游榜单自动推导，推不出的条目报错返回原因。", params={"type": "object", "properties": {"item_ids": _ITEM_IDS}, "required": ["item_ids"]})(_leaderboard_publish)
     reg.tool(name="marketplace_leaderboard_unpublish", description="批量撤回榜单条目（回草稿，用户侧立即不可见）。", params={"type": "object", "properties": {"item_ids": _ITEM_IDS}, "required": ["item_ids"]})(_leaderboard_unpublish)
+    reg.tool(name="marketplace_leaderboard_delete", description="从候选池硬删除榜单条目（含已发布，用户侧立即不可见，**不可恢复**；上游榜单再次同步会把同名仓库重新拉回草稿）。", params={"type": "object", "properties": {"item_ids": _ITEM_IDS}, "required": ["item_ids"]})(_leaderboard_delete)
     reg.tool(name="marketplace_leaderboard_set_sort", description="设置榜单条目的排序（资源中心索引）；留空=null 取消固定，排最后按热度。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "sort_order": {"type": ["integer", "null"], "minimum": 0}}, "required": ["item_id"]})(_leaderboard_set_sort)
     reg.tool(name="marketplace_leaderboard_sync_field", description="把某个资源字段同步回上游值（从 external_data 派生）；分类按 board/上游分类重新推导。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "field": _SYNC_FIELD}, "required": ["item_id", "field"]})(_leaderboard_sync_field)
     reg.tool(name="marketplace_leaderboard_verify", description="重新验证一条榜单条目的启动方式（remote 握手 / stdio registry HEAD）与安装资源存在性，写回 verified/failed。", params={"type": "object", "properties": {"item_id": _ITEM_ID, "include_install": {"type": "boolean"}}, "required": ["item_id"]})(_leaderboard_verify)

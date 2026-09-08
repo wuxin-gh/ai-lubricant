@@ -186,6 +186,25 @@ def _derive_task_title(content: str) -> str:
     return text[:_TASK_TITLE_MAX_LEN]
 
 
+def _normalize_active_names(raw: Any) -> list[str] | None:
+    """Normalize an env-activation subset (active_skills/active_plugins).
+
+    Non-string/blank entries are dropped, order is kept, duplicates removed.
+    ``None``/empty input → ``None`` (means "activate everything the
+    environment has" downstream — an empty subset is not expressible).
+    """
+    if not isinstance(raw, list):
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        name = str(item or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out or None
+
+
 # Wire-spec keys that never leave the server through task DTOs. The persisted
 # columns carry the full specs for dispatch/resync; the API surface renders
 # only the display shape (name/type/source) so upstream MCP credentials, mirror
@@ -815,6 +834,10 @@ class TaskService:
                 "env_mode": (req.get("env_mode") or "").strip().lower() or None,
                 "env_id": (req.get("env_id") or "").strip() or None,
                 "env_name": (req.get("env_name") or "").strip() or None,
+                # 环境自带资源的激活子集（名字列表）。空/缺失 = 全激活；非空 =
+                # 只激活这些。写入边界见 _build_session 的 shared/system 分支。
+                "active_skills": _normalize_active_names(req.get("active_skills")),
+                "active_plugins": _normalize_active_names(req.get("active_plugins")),
             },
             # mcp_config 列退役（Phase 3）：不再持久化 wire specs，任务 MCP 的
             # 真相源是 task principal 的 mcp_grants。ORM 字段留到 Phase 4 清理。
@@ -1581,13 +1604,17 @@ class TaskService:
             session["envMode"] = env_mode
             if env_id:
                 session["envId"] = env_id
-            # Shared tier only: the task activates a SUBSET of the environment's
-            # installed resources. An empty/absent list means "everything the
-            # environment has" (the node enumerates it). These names never
-            # install or remove anything — that is the environment's job — they
-            # just pick what this run turns on, so a task deactivating a skill
-            # cannot uninstall it for other tasks on the same environment.
-            if env_mode == "shared":
+            # Shared AND system tiers: the task activates a SUBSET of the
+            # environment's installed resources. An empty/absent list means
+            # "everything the environment has" (the node enumerates it). These
+            # names never install or remove anything — that is the
+            # environment's job — they just pick what this run turns on, so a
+            # task deactivating a skill cannot uninstall it for other tasks on
+            # the same environment. System tier works the same way: the node
+            # narrows the operator's HOME skills with the same explicit-list
+            # rule (activeSkillNames does not branch on env_mode), it only
+            # refuses to WRITE into that HOME.
+            if env_mode in ("shared", "system"):
                 active_skills = cfg.get("active_skills")
                 active_plugins = cfg.get("active_plugins")
                 if isinstance(active_skills, list) and active_skills:

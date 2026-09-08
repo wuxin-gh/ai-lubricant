@@ -81,6 +81,27 @@ def test_build_plugin_manifest_synthesizes_archive_url_when_probe_found_no_manif
     assert m["download_url"] == "https://github.com/o/r/archive/refs/heads/main.zip"
 
 
+def test_build_skill_manifest_overrides_name_and_description():
+    """识别后用户可编辑名称/描述——编辑值必须覆盖探针默认值。"""
+    entry = {"name": "probed-name", "path": "", "entry": "SKILL.md", "editors": ["claude"]}
+    m = build_skill_manifest("o/r", "main", entry, name="我改的名", display_name="显示名", description="我改的描述")
+    assert m["name"] == "我改的名"
+    assert m["display_name"] == "显示名"
+    assert m["description"] == "我改的描述"
+    # 坐标不受 override 影响
+    assert m["resource"]["url"] == "https://github.com/o/r.git"
+    assert m["install_method"] == "github_clone"
+
+
+def test_build_plugin_manifest_overrides_name_and_description():
+    plugin_spec = {"download_url": "https://github.com/o/r/archive/refs/heads/main.zip", "provider": "claude"}
+    m = build_plugin_manifest("o/r", "main", plugin_spec, name="改名", description="新描述")
+    assert m["name"] == "改名"
+    assert m["display_name"] == "改名"
+    assert m["description"] == "新描述"
+    assert m["download_url"] == plugin_spec["download_url"]
+
+
 def test_pick_skill_entry_defaults_to_first():
     entries = [{"name": "a"}, {"name": "b"}]
     assert pick_skill_entry(entries, None)["name"] == "a"

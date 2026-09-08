@@ -26,6 +26,16 @@ def _task(env_mode: str | None, env_id: str | None) -> Task:
     return Task(id=uuid.uuid4(), config_snapshot=cfg)
 
 
+def _task_with(env_mode: str | None, env_id: str | None = None, **extra) -> Task:
+    cfg: dict = {}
+    if env_mode:
+        cfg["env_mode"] = env_mode
+    if env_id:
+        cfg["env_id"] = env_id
+    cfg.update(extra)
+    return Task(id=uuid.uuid4(), config_snapshot=cfg)
+
+
 def _live(online: bool = True, system_env: str | None = None) -> dict:
     """mirror nodes_service.node_live_info 的返回形状（normalize 后的 dict）。
 
@@ -62,6 +72,31 @@ def test_build_session_shared_without_env_id_is_rejected():
     """shared 必须带 env_id，否则派发到节点会被解析成空目录——在服务端就拦。"""
     with pytest.raises(ValueError, match="env_id"):
         TaskService()._build_session({"cli_name": "claude"}, _task("shared", None))
+
+
+def test_build_session_shared_active_skill_subset():
+    s = TaskService()._build_session(
+        {"cli_name": "claude"},
+        _task_with("shared", "prod", active_skills=["one", "two"], active_plugins=["plug"]),
+    )
+    assert s["activeSkills"] == ["one", "two"]
+    assert s["activePlugins"] == ["plug"]
+
+
+def test_build_session_system_active_skill_subset():
+    s = TaskService()._build_session(
+        {"cli_name": "claude"},
+        _task_with("system", active_skills=["operator-skill"]),
+    )
+    assert s["activeSkills"] == ["operator-skill"]
+
+
+def test_build_session_active_empty_means_environment_default():
+    s = TaskService()._build_session(
+        {"cli_name": "claude"},
+        _task_with("shared", "prod", active_skills=[]),
+    )
+    assert "activeSkills" not in s
 
 
 def test_build_session_rejects_unknown_mode():

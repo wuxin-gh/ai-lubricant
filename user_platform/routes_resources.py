@@ -169,18 +169,27 @@ async def create_reference_from_github(
     use_ref = recognized["ref"]
     version = recognized.get("head_sha") or use_ref
     install_spec = recognized.get("install_spec") or {}
+    name_override = str(body.get("name") or "").strip()
+    display_name_override = str(body.get("display_name") or "").strip()
+    description_override = str(body.get("description") or "").strip()
     if kind == "skill":
         entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
         entry = github_recognize.pick_skill_entry(entries, body.get("entry_index"))
         if entry is None:
             raise HTTPException(422, "未在该仓库识别到 SKILL.md / AGENTS.md / .cursor 规则")
-        manifest = github_recognize.build_skill_manifest(full_name, use_ref, entry, version=version)
+        manifest = github_recognize.build_skill_manifest(
+            full_name, use_ref, entry, version=version,
+            name=name_override, display_name=display_name_override, description=description_override,
+        )
         module = "skills"
     else:
         plugin_spec = install_spec.get("plugin") or {}
         if not plugin_spec:
             raise HTTPException(422, "未在该仓库识别到 .claude-plugin/marketplace.json")
-        manifest = github_recognize.build_plugin_manifest(full_name, use_ref, plugin_spec, version=version)
+        manifest = github_recognize.build_plugin_manifest(
+            full_name, use_ref, plugin_spec, version=version,
+            name=name_override, display_name=display_name_override, description=description_override,
+        )
         module = "plugins"
     try:
         row = await references.upsert_reference(

@@ -401,6 +401,67 @@ def test_publish_missing_item_reported_not_raised():
     assert result["failed"][0]["id"] == 42
 
 
+# ── 删除：连带清掉孤儿推送 job ─────────────────────────────────────────────────
+
+
+class _DeleteConn:
+    """delete_items 桩：记下事务内执行的两条 DELETE（job 清理 + 行删除），fetch 回行 id。"""
+
+    def __init__(self):
+        self.executed: list[tuple] = []
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+        return "DELETE 0"
+
+    async def fetch(self, sql, *args):
+        self.executed.append((sql, args))
+        # 行 DELETE 的参数是 bigint[]，回这些 id 模拟「都删成功了」。
+        ids = args[0] if args and isinstance(args[0], list) else []
+        return [{"id": i} for i in ids]
+
+    class _Tx:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def transaction(self):
+        return self._Tx()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def test_delete_items_clears_pending_push_jobs():
+    """删除条目要连带清掉 pending/pushing 的榜单推送 job：行都没了，留着 job
+    只会让 worker 对「条目不存在」空转重试、刷满失败列表。"""
+    import asyncio
+    import marketplace_leaderboard_store as store
+    from db import PostgresClient
+
+    conn = _DeleteConn()
+    original = PostgresClient.pool
+    PostgresClient.pool = _FakePool(conn)
+    try:
+        removed = asyncio.run(store.delete_items([1, 2]))
+    finally:
+        PostgresClient.pool = original
+    assert sorted(removed) == [1, 2]
+    job_deletes = [(sql, args) for sql, args in conn.executed if "marketplace_publish_jobs" in sql]
+    assert len(job_deletes) == 1, "应清一次孤儿 job"
+    sql, args = job_deletes[0]
+    assert "module='leaderboard'" in sql
+    assert "'pending'" in sql and "'pushing'" in sql
+    assert sorted(args[0]) == ["1", "2"]  # 文本 ids（job 表 item_id 是 text）
+    row_deletes = [sql for sql, _ in conn.executed if "marketplace_leaderboard_items" in sql and "DELETE" in sql]
+    assert len(row_deletes) == 1
+
+
 # ── 归类校验 ──────────────────────────────────────────────────────────────────
 
 
