@@ -19,6 +19,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from urllib.parse import urlparse
 
 from .node_client import NodeServerUnavailable, RPCError
 from .deps import client_meta, get_current_team_id, get_current_user
@@ -34,6 +35,12 @@ from .team_users_service import team_users_service
 from . import shell_approval_service
 from .node_client.tools import PRESET_APPROVAL_CATALOG
 from .routes_shell_approval import _normalize_shell, _validate_command_key
+
+from loguru import logger
+
+# 进程内一次性门闩：节点 dial-back URL 配成回环时只警告一次（每个 onboard 都会走这条路，
+# 但日志风暴无用），让"远程机器节点连不上"这类配置坑能被服务端日志直接定位。
+_LOOPBACK_DIALBACK_WARNED = False
 
 
 async def _group_team_id(group_id: str) -> str | None:
@@ -208,6 +215,18 @@ def _node_server_url(request: Request) -> str:
 
     configured = (config.settings.node_server_public_url or "").strip().rstrip("/")
     if configured:
+        # 远程节点用这个地址拨回控制面。配成 127.0.0.1/localhost 时，只有同机
+        # 节点能连（别的机器上 127.0.0.1 指向它自己）——远程节点会永远停在
+        # 「等待节点上线」。有显式配置就说明管理员在意这个值，回环几乎必是坑。
+        global _LOOPBACK_DIALBACK_WARNED
+        host = (urlparse(configured).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1", "") and not _LOOPBACK_DIALBACK_WARNED:
+            _LOOPBACK_DIALBACK_WARNED = True
+            logger.warning(
+                "[nodes] AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL 配成了回环地址 {}，"
+                "远程机器上的节点将拨到自己机器而永远连不上；如需远程节点接入，"
+                "请改为本机局域网/公网可达地址", configured,
+            )
         return configured
     # Derive from the request: scheme://host (host already includes any port).
     return f"{request.url.scheme}://{request.url.netloc}"
