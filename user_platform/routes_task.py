@@ -277,6 +277,13 @@ async def _install_missing_env_resources(
     wanted: list[tuple[str, str]] = []
     for kind, key in (("skill", "skill_ids"), ("plugin", "plugin_ids")):
         for item in (extra.get(key) or []):
+            # v2 引用绑定是 {reference_id, ...}：走 resolve_reference_specs 的
+            # 新表路径产出 skill_config/plugin_config 随 session payload 下发，
+            # 节点在 session setup 时直接 materialize（git clone / archive fetch）。
+            # 不能交给 add_environment_resource / install_to_system_env——那条路
+            # 验证旧 mc_resource_references 表，v2 引用 UUID 不在其中必报错。
+            if isinstance(item, dict) and item.get("reference_id"):
+                continue
             # 集合绑定是 {resource_id, entries}：装整个集合进环境（entries 子集由
             # active_skills 承担，见派发侧）；普通项是 id 字符串。
             rid = str(item.get("resource_id") or "").strip() if isinstance(item, dict) else str(item or "").strip()
