@@ -705,6 +705,34 @@ async def team_list_my_nodes(user: User = Depends(get_current_user)) -> dict:
     return await _guard(nodes_service.list_my_nodes(str(user.id)))
 
 
+@team_router.get("/proxies")
+async def team_list_proxies(user: User = Depends(get_current_user)) -> list[dict]:
+    """用户侧代理池精简视图：只返回 id+name+mode，不暴露 url/用户名/密码。
+
+    让有管理节点权限的成员在添加执行节点时选择下载代理；具体地址/凭据由服务端
+    解析后烘焙进 bootstrap，用户侧不需要也不该看到。
+    """
+    from config import CONFIG_STORE
+
+    try:
+        main_cfg = await CONFIG_STORE.read_main_async()
+    except Exception:
+        return []
+    proxies = main_cfg.get("proxies") if isinstance(main_cfg, dict) else []
+    if not isinstance(proxies, list):
+        return []
+    # 仅暴露 node 模式以外的（node 隧道对节点自身下载无意义，resolve_proxy 会拒绝）。
+    out: list[dict] = []
+    for p in proxies:
+        if not isinstance(p, dict):
+            continue
+        mode = str(p.get("mode") or "network").strip().lower()
+        if mode == "node":
+            continue
+        out.append({"id": p.get("id") or "", "name": (p.get("name") or "").strip(), "mode": mode})
+    return out
+
+
 @team_router.get("/groups/{group_id}/nodes")
 async def team_list_group_nodes(
     group_id: str, team_id: str = Depends(get_current_team_id)
