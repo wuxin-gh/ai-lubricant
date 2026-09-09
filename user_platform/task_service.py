@@ -1092,6 +1092,11 @@ class TaskService:
 
         try:
             await self._rewrite_repo_for_git_proxy(req, task)
+            # 派发前确保 principal「存在 + 启用」；创建时建失败的话在此补建，并
+            # 重放一次 grants（否则 _principal_mcp_specs 读到空，会话静默丢工具）。
+            await self._ensure_task_mcp_principal(task)
+            if req.get("mcp_config"):
+                await self._sync_task_mcp_service_grants(task, req.get("mcp_config"))
             # session mcps 改从 principal grants 推导（kind-aware 网关 spec / stdio
             # command 行），不再抄 task.mcp_config 的全量 wire specs（含上游密钥）。
             # req 里已有的 _session_mcps（内部调用方，如 webhook review）作为 base，
@@ -1109,10 +1114,6 @@ class TaskService:
                 # instead of living in .git/config.
                 session["env"] = assoc_env
             await self._attach_issue_workflow_mcp(task, req, session)
-            # 派发前确保 principal「存在 + 启用」。grants 已在 create_task 从请求
-            # 负载翻译写入（_sync_task_mcp_service_grants），这里不重算不覆盖；
-            # mcp_users 不反向存 task 关系，task.mcp_user_id 是使用方持有的绑定。
-            await self._ensure_task_mcp_principal(task)
             resp = await client.dispatch_session(node_id, session)
             if resp.get("accepted") is not True:
                 raise RuntimeError(resp.get("error") or "node rejected session")
@@ -2040,17 +2041,13 @@ class TaskService:
         except Exception:
             logger.exception("[user-platform] issue-workflow token issuance failed")
             return
-        # 基址用节点可达的网关地址（gateway_base_url_for_nodes：远程节点场景
-        # 用 node_server_public_url 的 host 替换回环默认值）。旧写法读
-        # settings.server_url——该属性不存在，base 恒为空导致 issue-workflow
-        # 从未真正挂上，属笔误级死代码。
-        base = config.gateway_base_url_for_nodes(config.settings)
-        if not base:
-            return
+        # 节点自拼形态：url 只发相对路径，节点拿服务端 hello 通告的网关 origin
+        # 自己拼绝对地址（task_service 不再依赖 gateway_public_url 配置）。
+        # 旧注释里「settings.server_url 笔误」的问题随之消亡——base 参数整体不传。
         entry = {
             "name": "issue-workflow",
             "type": "sse",
-            "url": f"{base}/mcp/issue-workflow/sse?token={token}",
+            "url": f"/mcp/issue-workflow/sse?token={token}",
         }
         # Keep per-task servers outside the user-managed base config. A later
         # resource PATCH merges this overlay back before resync, so it cannot
@@ -2148,7 +2145,17 @@ class TaskService:
         from . import config
         from .resource_reference_service import _mcp_service_wire_spec, mcp_service_is_stdio
 
-        base = config.gateway_base_url_for_nodes(config.settings)
+        # 节点自拼形态：默认（gateway_public_url 未显式配置非回环值）spec url
+        # 只发相对路径，节点用服务端 hello 通告的网关 origin 拼绝对地址——远程
+        # 节点不再拿到永远连不上的 127.0.0.1。管理员显式配置了对外网关地址的
+        # 部署保持绝对 URL 旧形态（他们明说了网关在哪）。
+        base = ""
+        explicit_origin = config._explicit_gateway_origin()
+        if explicit_origin:
+            from urllib.parse import urlparse
+
+            if not config._is_loopback_host(urlparse(explicit_origin).hostname):
+                base = explicit_origin
         specs: list[dict] = []
         identity_token: str | None = None
         for service_id in service_ids:
@@ -2177,7 +2184,14 @@ class TaskService:
                         "[user-platform] task {} identity token issuance failed", task.id
                     )
                     identity_token = ""
-            if not identity_token or not base:
+            if not identity_token:
+                # 不能静默吞掉——这是「工具选了但任务没挂上」的最常见根因
+                # （token 签发失败）。留 warning 让排障能从日志直接定位，
+                # 而不是对着空 mcps 猜。
+                logger.warning(
+                    "[user-platform] task {} granted service {} skipped: identity token issuance failed",
+                    task.id, service_id,
+                )
                 continue
             specs.append(_mcp_service_wire_spec(
                 service, identity_token=identity_token, gateway_base_url=base,
@@ -2229,7 +2243,29 @@ class TaskService:
                             if value:
                                 grants.append({"grant_key": param_key, "grant_value": value})
                     continue
-                # ② 已解析 spec 形态（带 name）：按 name 反查 service id（issue-workflow
+                # ② 团队/用户引用形态：{resource_id} 不携带 wire spec，更不能静默丢弃。
+                # 引用的 owned_entity_id 指向 mcp_services.id；先按当前用户的 team
+                # 可见引用校验归属，再把它归一成同一条 service grant。这样 shared
+                # 环境 MCP、团队市场 MCP、个人引用 MCP 与 service_id 工具走同一派发链。
+                resource_id = str(entry.get("resource_id") or "").strip()
+                if resource_id:
+                    from .resource_reference_service import visible_references
+                    team_id = await resolve_team_id(str(task.user_id))
+                    visible = await visible_references(str(task.user_id), team_id, "mcp")
+                    reference = next((row for row in visible if str(row.get("id")) == resource_id), None)
+                    owned_id = str((reference or {}).get("owned_entity_id") or "").strip()
+                    if not owned_id:
+                        logger.warning("[user-platform] task {} MCP reference {} has no owned service", task.id, resource_id)
+                        continue
+                    try:
+                        sid = int(owned_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if sid not in seen_services:
+                        seen_services.add(sid)
+                        grants.append({"grant_key": mcp_plugin_store.GRANT_SERVICE_KEY, "grant_value": str(sid)})
+                    continue
+                # ③ 已解析 spec 形态（带 name）：按 name 反查 service id（issue-workflow
                 # 等 session overlay 不在目录里，跳过）。
                 name = str(entry.get("name") or "").strip()
                 if not name:

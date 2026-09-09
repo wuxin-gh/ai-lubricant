@@ -427,10 +427,12 @@ def _mcp_service_wire_spec(
     - stdio 行：节点本地 spawn，保留 command/args/env_template 产出；
       ``headers`` 恒为空（stdio 没有 HTTP 头，行里的 headers 只会白白泄露）。
     - 非 stdio 行 + ``identity_token``：产出网关代理 spec——
-      ``type='remote'``/``transport='sse'``、url 指向本服务
-      ``{gateway_base_url}/mcp/{name}/sse?token={identity_token}``、headers
-      清空、command/args/env 清空。上游 url/Bearer 留在服务端，节点侧零改动
-      （spec 字段集合不变，只是值换了）。
+      ``type='remote'``/``transport='sse'``。url 形态二选一：
+      ``gateway_base_url`` 为空（节点自拼线）时发**相对路径**
+      ``/mcp/{name}/sse?token={identity_token}``，由节点拿服务端 hello 通告的
+      网关 origin 自己拼绝对地址（服务端零配置）；非空时按旧形态拼绝对
+      URL（显式配置了网关基址的部署）。headers/command/args/env 一律清空，
+      上游 url/Bearer 留在服务端。
     - 非 stdio 行 + 无 ``identity_token``：迁移期兜底走
       ``_legacy_full_wire_spec``（编辑器线尚未迁移，调用方还没法传 token）。
     """
@@ -447,11 +449,12 @@ def _mcp_service_wire_spec(
             "headers": {},
         }
     if identity_token:
-        if not str(gateway_base_url or "").strip():
-            # 半接线的调用方 bug：带了身份 token 却没给网关基址。宁可在这里
-            # 明确报错，也不产出带 None token 或相对路径的废 spec。
-            raise ValueError("gateway_base_url_required")
-        base = str(gateway_base_url).strip().rstrip("/")
+        base = str(gateway_base_url or "").strip().rstrip("/")
+        if base:
+            url = f"{base}/mcp/{svc_name}/sse?token={identity_token}"
+        else:
+            # 节点自拼形态：相对路径 + 节点侧 hello 通告的网关 origin。
+            url = f"/mcp/{svc_name}/sse?token={identity_token}"
         return {
             "name": svc_name,
             "type": "remote",
@@ -459,7 +462,7 @@ def _mcp_service_wire_spec(
             "command": "",
             "args": [],
             "env": {},
-            "url": f"{base}/mcp/{svc_name}/sse?token={identity_token}",
+            "url": url,
             "headers": {},
         }
     # 迁移期兼容：未迁移的调用方（编辑器会话线）拿到的仍是旧全量 spec。
@@ -512,7 +515,18 @@ async def normalize_mcp_bindings(
             continue
         resource_id = str(binding.get("resource_id") or binding.get("id") or "")
         if resource_id and resource_id in allowed:
-            out.append({"resource_id": resource_id})
+            reference = allowed[resource_id]
+            # 引用型 MCP 最终也必须落同一条 service grant：环境/团队/用户
+            # 引用只持有 reference id，派发阶段要按 owned_entity_id 找服务并现签
+            # task token；保留 resource_id 会在 grants 同步阶段丢失。
+            owned_id = reference.get("owned_entity_id")
+            try:
+                service_id = int(owned_id)
+            except (TypeError, ValueError):
+                raise ValueError(f"mcp_not_ready:{resource_id}")
+            if not await mcp_plugin_store.can_use_service(user_id=str(user_id), service_id=service_id):
+                raise ValueError(f"mcp_not_authorized:{service_id}")
+            out.append({"service_id": service_id})
             continue
         # legacy 全量 spec：按 name 反查成 service_id 绑定（迁移旧数据用）。
         name = str(binding.get("name") or "").strip()

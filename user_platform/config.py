@@ -95,6 +95,22 @@ def _is_loopback_host(hostname: str | None) -> bool:
     return (hostname or "") in ("127.0.0.1", "localhost", "::1")
 
 
+def _explicit_gateway_origin() -> str:
+    """管理员显式配置的网关 origin（AI_LUBRICANT_GATEWAY_PUBLIC_URL），未配返回 ""。
+
+    区别于 ``settings.gateway_public_url``（带回环默认值）：调用方用本函数判断
+    「绝对 URL 形态」是否成立——只有显式配置过才有绝对形态的意义，未配默认
+    回环值的部署一律走节点自拼（spec 发相对路径 + 节点拿 hello 通告的 origin）。
+    """
+    import os
+
+    for name in ("AI_LUBRICANT_GATEWAY_PUBLIC_URL", "MONKEYCODE_GATEWAY_PUBLIC_URL"):
+        raw = os.getenv(name)
+        if raw and raw.strip():
+            return raw.strip().rstrip("/")
+    return ""
+
+
 def gateway_base_url_for_nodes(settings: "UserPlatformSettings") -> str:
     """节点可达的 MCP 网关基址（scheme://host[:port]，无尾斜杠）。
 
