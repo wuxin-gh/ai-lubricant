@@ -124,13 +124,17 @@ async def resolve_nodejs_asset(
                 if response.status != 200:
                     raise UpgradeTargetError(
                         f"Node.js 镜像 SHASUMS256.txt 拉取失败：HTTP {response.status}"
-                        f"（{base}/v{wanted_version}）"
+                        f"（{base}/v{wanted_version}），请核对镜像/版本配置"
+                        f"（AGENT_COMPOSE_NODEJS_MIRROR/VERSION）或为节点绑定可用代理"
                     )
                 body = await response.text()
     except UpgradeTargetError:
         raise
     except Exception as exc:
-        raise UpgradeTargetError(f"Node.js 镜像 SHASUMS256.txt 拉取失败：{exc}") from exc
+        raise UpgradeTargetError(
+            f"Node.js 镜像 SHASUMS256.txt 拉取失败：{exc}，"
+            f"请核对镜像配置（AGENT_COMPOSE_NODEJS_MIRROR）或为节点绑定可用代理"
+        ) from exc
 
     sums: dict[str, str] = {}
     for line in body.splitlines():
