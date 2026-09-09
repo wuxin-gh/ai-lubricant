@@ -2607,6 +2607,74 @@ async def update_leaderboard_item(
     return row
 
 
+@admin_router.post("/admin/leaderboard/items/{item_id}/reprobe")
+async def reprobe_leaderboard_item(
+    item_id: int, body: dict = Body(default={}), _: User = Depends(_require_admin)
+) -> dict:
+    """按所选类型重跑探针并重派生安装配置（编辑弹框「重新识别」按钮）。
+
+    Body: ``{"type": "skills|skill|plugin|mcp|prompt"}``（空=自动判定）。重探
+    仓库 → 按该类型重派生 resource_type/resource_data(entries/install_spec 等价
+    形态) → 写回该条目；名称/描述/排序等管理员编辑过的资源字段**不动**。分类为
+    仅浏览(空 type)时只刷新探针证据不重派生形态。
+    """
+    import marketplace_leaderboard_store as store
+    from . import leaderboard_probe
+    from . import github_recognize
+
+    row = await store.get_item(item_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    repo_full_name = str(row.get("repo_full_name") or "")
+    if not repo_full_name or "/" not in repo_full_name:
+        raise HTTPException(status_code=422, detail="条目缺少仓库坐标，无法重识别")
+
+    force_type = str((body or {}).get("type") or "").strip().lower()
+    if force_type and force_type not in ("skills", "skill", "plugin", "mcp", "prompt"):
+        raise HTTPException(status_code=400, detail=f"未知类型 {force_type}")
+
+    # 与识别导入器同一链路：重探 + 按所选类型重派生（证据不足时明确报错）。
+    recognized = await github_recognize.recognize_repo(repo_full_name, force_type=force_type)
+    if recognized.get("error"):
+        raise HTTPException(status_code=422, detail=recognized["error"])
+
+    install_spec = recognized.get("install_spec") or {}
+    launch_spec = recognized.get("launch_spec") or {}
+    skill_entries = recognized.get("skill_entries") or (install_spec.get("skill") or {}).get("entries") or []
+    resource_type = recognized.get("type") or ""
+
+    patch: dict = {"target_modules": [resource_type] if resource_type else []}
+    if force_type in ("skills", "skill") or resource_type in ("skills", "skill"):
+        patch["install_spec"] = {
+            "skill": {
+                "install_method": "github_clone",
+                "ref": recognized.get("ref") or "main",
+                "entries": skill_entries,
+            }
+        }
+    elif force_type == "plugin" or resource_type == "plugin":
+        plugin_spec = install_spec.get("plugin") or {}
+        patch["install_spec"] = {
+            "plugin": {
+                "download_url": str(
+                    plugin_spec.get("download_url")
+                    or f"https://github.com/{repo_full_name}/archive/refs/heads/{recognized.get('ref') or 'main'}.zip"
+                ),
+                "provider": str(plugin_spec.get("provider") or "claude"),
+            }
+        }
+    elif resource_type == "mcp" and launch_spec.get("kind"):
+        patch["launch_spec"] = launch_spec
+
+    try:
+        updated = await store.update_curation(item_id, patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    return updated
+
+
 @admin_router.post("/admin/leaderboard/publish", status_code=202)
 async def publish_leaderboard_items(
     body: dict = Body(...), user: User = Depends(_require_admin)
