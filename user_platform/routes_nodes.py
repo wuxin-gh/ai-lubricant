@@ -757,6 +757,19 @@ async def team_unbind_group_node(
     return {"deleted": True}
 
 
+@team_router.post("/nodes/{node_id}/approve")
+async def team_approve_node(node_id: str, user: User = Depends(get_current_user)) -> dict:
+    """成员侧审批：对用户有权管理的节点放行审批。
+
+    权限口径与编辑器/Node.js 安装一致（``user_can_use_node`` 派生管理权：直接绑定
+    或经所属已绑定管理节点派生）。这让拥有管理节点权限的成员在用户侧完成执行
+    节点的「添加 → 自动拉起 → 审批」闭环，不必回管理端。
+    """
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.approve_node(node_id))
+
+
 @team_router.post("/nodes/{node_id}/editors/{editor}/install")
 async def team_install_node_editor(
     node_id: str, editor: str, user: User = Depends(get_current_user)
