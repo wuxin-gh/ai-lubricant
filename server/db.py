@@ -1453,7 +1453,7 @@ class PostgresClient:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     CONSTRAINT resources_resource_type_check CHECK (
-                        resource_type IN ('skills', 'skill', 'plugin', 'mcp', 'prompt')
+                        resource_type IN ('skills', 'skill', 'plugin', 'mcp', 'prompt', 'unknown')
                     ),
                     CONSTRAINT resources_source_type_check CHECK (
                         source_type IN (
@@ -1490,6 +1490,14 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_source_data ON resources USING GIN (source_data jsonb_path_ops)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_team ON resource_references(team_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resource_references_resource ON resource_references(resource_id)")
+            # 榜单迁入统一资源池后 resource_type 允许 'unknown'（仅浏览/未定类条目——
+            # 外部榜单 frameworks/research/awesome 目录无安装形态）。旧库 CHECK 已建，
+            # drop 重加保证扩容生效（幂等）。
+            await conn.execute("ALTER TABLE resources DROP CONSTRAINT IF EXISTS resources_resource_type_check")
+            await conn.execute(
+                "ALTER TABLE resources ADD CONSTRAINT resources_resource_type_check"
+                " CHECK (resource_type IN ('skills','skill','plugin','mcp','prompt','unknown'))"
+            )
             # 分组授权（新 schema 版）：旧 mc_resource_grants 的 FK 指向旧引用表，
             # 新引用 UUID 无法插入；新表 FK resource_references，语义不变
             # （reference_id → group_id，一个引用可授权多个分组）。
