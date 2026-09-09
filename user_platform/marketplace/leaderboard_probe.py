@@ -44,6 +44,8 @@ _RAW_TIMEOUT = aiohttp.ClientTimeout(total=15)
 _MAX_TREE_ENTRIES = 100_000
 # 单仓 Contents 内容请求封顶（优先级：根 manifest > README > SKILL.md）。
 _MAX_CONTENT_FETCHES = 8
+# 技能集说明补齐：raw 直链多取的 SKILL.md 数量上限（60 个子技能足够覆盖常见集合）。
+_MAX_SKILL_DESC_FETCHES = 60
 # 单个文件参与解析的字节上限；超出标 too_large，不浪费内存。
 _MAX_FILE_BYTES = 256 * 1024
 # 存进 external_data.probe 的相关路径封顶（探针只存与派生有关的路径，不存全树）。
@@ -287,6 +289,16 @@ async def probe_repo_shape(full_name: str, ref: str = "main", *, proxy_id: str =
         else:  # pyproject.toml / README / SKILL.md 存原文（hints 提示 / frontmatter name 提取用）
             files[path] = text
 
+    # 技能集说明补齐：fetch_plan 的 8 个内容名额被 manifest/README 占掉后，多数
+    # SKILL.md 拿不到 frontmatter description。用 raw 直链（不占 API 配额）把剩下
+    # 的 SKILL.md 补进来——只给 name/description 解析用，不参与 hints/manifest 派生。
+    # raw 不可达（cooldown）或 404 时跳过：该条目说明留空，不阻塞探针。
+    extra_skill = [p for p in skill_paths if p not in files][:_MAX_SKILL_DESC_FETCHES]
+    for path in extra_skill:
+        text = await fetch_raw_text(full_name, path, tree_used_ref, proxy_id=proxy_id)
+        if text is not None:
+            files[path] = text
+
     hints: dict[str, list[dict]] = {"npx": [], "uvx": [], "docker": []}
     readme_text = files.get(readme_path) if readme_path and isinstance(files.get(readme_path), str) else ""
     if readme_text:
@@ -330,6 +342,44 @@ def _parse_frontmatter_name(text: str) -> str:
     return ""
 
 
+_SKILL_ENTRY_DESC_RE = re.compile(r"^description:[ \t]*(.*)$", re.MULTILINE)
+
+
+def _parse_frontmatter_description(text: str) -> str:
+    """极简 frontmatter description 提取：单行值或块标量（``|-``/``>`` 折叠）。
+
+    只认顶层的 ``description:``（缩进行跳过，避免嵌套字段误命中）。块标量取
+    后续缩进行按序拼接（不严格重 YAML 折叠语义，够展示用）。>200 字截断。
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    lines = text.replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith((" ", "\t", "-")):
+            continue
+        m = _SKILL_ENTRY_DESC_RE.match(line)
+        if not m:
+            continue
+        value = (m.group(1) or "").strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            return value[1:-1][:200]
+        if value not in ("|-", "|", ">", ">-", "|-", ">", ""):
+            return value[:200] if value else ""
+        # 块标量：收集后续缩进行直到回到顶层。
+        block: list[str] = []
+        for cont in lines[i + 1:]:
+            if not cont.strip():
+                block.append("")
+                continue
+            if cont.startswith((" ", "\t")):
+                block.append(cont.strip())
+            else:
+                break
+        joined = " ".join(part for part in block if part)
+        return joined[:200]
+    return ""
+
+
 def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
     """从探针文件树分出 skill entries（含 editors 维度）。
 
@@ -348,16 +398,19 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
     repo_short = repo_short or ""
     groups: dict[tuple[str, str], dict] = {}
 
-    def _ensure(path: str, entry: str, name: str, editors: list[str]) -> None:
+    def _ensure(path: str, entry: str, name: str, editors: list[str], description: str = "") -> None:
         key = (path, entry)
         existing = groups.get(key)
         if existing is None:
             groups[key] = {"name": name or repo_short, "path": path, "entry": entry,
-                           "editors": list(editors)}
+                           "editors": list(editors), "description": description}
             return
         for editor in editors:
             if editor not in existing["editors"]:
                 existing["editors"].append(editor)
+        # 多形态文件命中同一条目（SKILL.md + .mdc）：说明取第一个非空。
+        if description and not existing.get("description"):
+            existing["description"] = description
 
     for p in probe.get("tree_paths") or []:
         base = PurePosixPath(p).name
@@ -366,9 +419,10 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
         if lower_base == "skill.md":
             text = files.get(p)
             name = _parse_frontmatter_name(text) if isinstance(text, str) else ""
+            desc = _parse_frontmatter_description(text) if isinstance(text, str) else ""
             if not name:
                 name = PurePosixPath(parent).name if parent else repo_short
-            _ensure(parent, "SKILL.md", name, list(_ALL_EDITORS))
+            _ensure(parent, "SKILL.md", name, list(_ALL_EDITORS), desc)
         elif p.startswith(".cursor/rules/") and lower_base.endswith(".mdc"):
             # 归一 path=""（仓库根）：.cursor/rules 不是技能目录，是根技能的
             # cursor 形态；entry 用 .mdc 文件名与 SKILL.md/AGENTS.md 区分开。

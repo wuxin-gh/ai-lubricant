@@ -264,7 +264,11 @@ def _association_for(resource_type: str, resource_data: dict) -> list[str]:
 
 
 def _editors_for(resource_type: str, resource_data: dict) -> list[str]:
-    """从 entries/provider 推导 resources.editors，并集。"""
+    """从 entries/provider 推导 resources.editors，并集。
+
+    plugin：适用客户端多选落 ``resource_data.editors``（数组）；旧单值形态回落
+    ``provider`` 包成数组——读写两侧都兼容。
+    """
     if resource_type in ("skill", "skills"):
         entries = resource_data.get("entries") if resource_type == "skills" else [resource_data]
         out: list[str] = []
@@ -273,6 +277,11 @@ def _editors_for(resource_type: str, resource_data: dict) -> list[str]:
                 if str(editor) not in out:
                     out.append(str(editor))
         return out
+    editors = resource_data.get("editors")
+    if isinstance(editors, list) and editors:
+        out = [str(e) for e in editors if str(e).strip()]
+        if out:
+            return out
     provider = str(resource_data.get("provider") or "")
     return [provider] if provider else []
 
@@ -509,7 +518,11 @@ async def list_items(
         where.append(f"source_data->>'launch_spec_status' = ${len(args)}")
     if query.strip():
         args.append(f"%{query.strip().lower()}%")
-        where.append(f"(lower(name) LIKE ${len(args)} OR lower(description) LIKE ${len(args)})")
+        # 同消费侧：子技能名命中技能集行（association 展平子串）。
+        where.append(
+            f"(lower(name) LIKE ${len(args)} OR lower(description) LIKE ${len(args)}"
+            f" OR lower(association::text) LIKE ${len(args)})"
+        )
     args.extend([max(1, min(1000, limit)), max(0, offset)])
     sql = (
         "SELECT * FROM resources"
@@ -553,8 +566,14 @@ async def list_published_for_consumer(
     where = ["status = 'published'", "source_type IN ('leaderboard_sync', 'manual')"]
     args: list[Any] = []
     if target_module:
-        args.append(target_module)
-        where.append(f"resource_type = ${len(args)}")
+        # 消费侧 Skill tab 混排单 skill 与 skills 集合（集合=一行卡片，子技能在
+        # association 里搜/勾）——前端只发 skill，这里扩成两值。admin 侧分类筛选
+        # 走 list_items 的精确匹配（有独立的 skills 选项），不受影响。
+        if target_module == "skill":
+            where.append("resource_type IN ('skill', 'skills')")
+        else:
+            args.append(target_module)
+            where.append(f"resource_type = ${len(args)}")
     if stack_tag:
         args.append(json.dumps([str(stack_tag)]))
         where.append(f"source_data->'stack_tags' @> ${len(args)}::jsonb")
@@ -566,7 +585,12 @@ async def list_published_for_consumer(
         where.append(f"(source_data->>'installable')::boolean = ${len(args)}")
     if query.strip():
         args.append(f"%{query.strip().lower()}%")
-        where.append(f"(lower(name) LIKE ${len(args)} OR lower(description) LIKE ${len(args)})")
+        # 搜子技能名（association JSONB 数组展平后子串匹配）：搜 "docx" 能命中
+        # anthropics/skills 技能集这一行，不需要把集合拆成 N 行。
+        where.append(
+            f"(lower(name) LIKE ${len(args)} OR lower(description) LIKE ${len(args)}"
+            f" OR lower(association::text) LIKE ${len(args)})"
+        )
     args.extend([max(1, min(500, limit)), max(0, offset)])
     sql = (
         "SELECT * FROM resources"
@@ -614,17 +638,19 @@ async def create_manual_item(item: dict) -> tuple[dict | None, bool]:
 
 
 async def update_curation(item_id: int, patch: dict) -> dict | None:
-    """管理员收口（资源字段编辑 + 安装配置；**不含发布**，status 恒忽略）。
+    """管理员收口（资源字段编辑 + 安装配置 + 状态直改）。
 
     列字段（resource_type/name/…/resource_data/sort_order）走 sets；榜单专属字段
     （categories/tags/installable/launch_spec）合并进 source_data，一次 UPDATE 落库。
+    ``status`` 接受 draft|published|hidden——编辑弹框直接翻状态的捷径（与列表页
+    发布队列/批量撤回并存）；非发布队列路径翻 published 只翻状态不进 GitHub 推送
+    （榜单发布 worker 的市场镜像同步仍是独立动作）。
     """
     pool = _pool()
     sets: list[str] = []
     args: list[Any] = []
     source_data_patch: dict[str, Any] = {}
     resource_type_for_update: str | None = None
-
     def _set_col(column: str, value, jsonb: bool = False) -> None:
         args.append(json.dumps(value, ensure_ascii=False) if jsonb else value)
         sets.append(f"{column} = ${len(args)}" + ("::jsonb" if jsonb else ""))
@@ -706,7 +732,15 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         args.append(json.dumps(source_data_patch, ensure_ascii=False))
         sets.append(f"source_data = source_data || ${len(args)}::jsonb")
 
-    dropped_status = "status" in patch
+    if "status" in patch:        # 编辑弹框直接翻状态（与列表页发布队列/撤回并存的捷径）：
+        # draft|published|hidden；published 时补 published_at（已发布过不重置）。
+        new_status = str(patch.get("status") or "").strip()
+        if new_status not in ("draft", "published", "hidden"):
+            raise ValueError(f"unsupported status: {new_status}")
+        _set_col("status", new_status)
+        if new_status == "published":
+            sets.append("published_at = COALESCE(published_at, now())")
+
     if not sets:
         return await get_item(item_id)
     args.append(item_id)
@@ -717,8 +751,6 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
             *args,
         )
     result = _resource_to_item(_decode_row(row)) if row else None
-    if result is not None and dropped_status:
-        result["status_change_ignored"] = True
     return result
 
 
