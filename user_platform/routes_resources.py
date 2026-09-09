@@ -227,8 +227,9 @@ async def create_reference_from_github_v2(
     reference FKs to it. This is the "先落池再引用" design: the pool row carries
     type/data/association/editors; the reference carries params + version pin.
 
-    Body: ``{"repo", "ref", "kind": "skills"|"skill"|"plugin", "name",
-    "display_name", "description", "entry_index", "pin_commit" (head_sha)}``.
+    Body: ``{"repo", "ref", "kind": "skills"|"skill"|"plugin"|"mcp", "name",
+    "display_name", "description", "entry_index", "pin_commit", "params"}``.
+    ``params`` is team-private MCP connection configuration.
     """
     import resource_store
 
@@ -236,8 +237,8 @@ async def create_reference_from_github_v2(
     if not repo_input:
         raise HTTPException(400, "请输入 GitHub 仓库地址")
     kind = str(body.get("kind") or body.get("type") or "").strip().lower()
-    if kind not in ("skills", "skill", "plugin"):
-        raise HTTPException(400, "kind 只能是 skills、skill 或 plugin")
+    if kind not in ("skills", "skill", "plugin", "mcp"):
+        raise HTTPException(400, "kind 只能是 skills、skill、plugin 或 mcp")
     ref = str(body.get("ref") or "").strip()
     recognized = await github_recognize.recognize_repo(repo_input, ref=ref, force_type=kind)
     if recognized.get("error"):
@@ -296,7 +297,7 @@ async def create_reference_from_github_v2(
         association = []
         editors = [str(ed) for ed in (entry.get("editors") or [])]
         name = name_override or str(entry.get("name") or full_name.split("/")[-1])
-    else:  # plugin
+    elif kind == "plugin":
         plugin_spec = install_spec.get("plugin") or {}
         if not plugin_spec:
             raise HTTPException(422, "未在该仓库识别到 .claude-plugin/marketplace.json")
@@ -313,6 +314,21 @@ async def create_reference_from_github_v2(
         provider = str(plugin_spec.get("provider") or "claude")
         editors = [provider] if provider in ("claude", "codex", "opencode", "cursor", "gemini") else []
         name = name_override or str(plugin_spec.get("provider") or full_name.split("/")[-1])
+    else:  # mcp
+        launch = recognized.get("launch_spec") or {}
+        mcp_kind = str(launch.get("kind") or "")
+        if mcp_kind not in ("stdio", "remote"):
+            raise HTTPException(422, "未在该仓库识别到 MCP 启动证据（.mcp.json / README npx·uvx）")
+        resource_type = "mcp"
+        # probe 的 launch_spec.env 是变量名列表（.mcp.json env 的键），展开成
+        # {name: ""} 占位字典——实值由团队引用 params 提供（_mcp_spec_from_params
+        # 的 params.env 优先覆盖）。remote 形态 env 恒为 {}，仅 stdio 有意义。
+        resource_data = github_recognize.build_mcp_resource_data(launch)
+        if not resource_data:
+            raise HTTPException(422, "未在该仓库识别到 MCP 启动证据（.mcp.json / README npx·uvx 提示）")
+        association = []
+        editors = []
+        name = name_override or full_name.split("/")[-1]
 
     # 先落池：upsert resources 行（github_recognize 来源，按 repo_full_name 去重）。
     # 不覆盖 status——识别永远不能替策展发布（与榜单 store 同一不变量）。
@@ -337,11 +353,13 @@ async def create_reference_from_github_v2(
     )
 
     # 再引用：resource_references FK 池行；version 钉 commit（空=跟分支浮动）。
+    # params 仅 mcp 用（团队私有 token/headers/env 连接凭证）；其余类型恒空。
+    raw_params = body.get("params") if isinstance(body.get("params"), dict) else {}
     try:
         reference = await resource_store.create_reference(
             team_id=team_id,
             resource_id=resource["id"],
-            params={},
+            params=raw_params if kind == "mcp" else {},
             display_name=display_name_override or name,
             description=description_override,
             version=pin_commit or "",

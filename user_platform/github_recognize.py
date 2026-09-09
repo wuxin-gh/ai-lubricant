@@ -363,3 +363,31 @@ def pick_skill_entry(entries: list[dict], entry_index: int | None) -> dict | Non
         return None
     idx = entry_index if isinstance(entry_index, int) and 0 <= entry_index < len(entries) else 0
     return entries[idx]
+
+
+def build_mcp_resource_data(launch_spec: dict | None) -> dict:
+    """launch_spec → v2 ``resources.resource_data`` for an MCP reference.
+
+    The probe's ``launch_spec`` carries the MCP launch config (kind=stdio →
+    command/args/env; kind=remote → url/transport). It lands verbatim in the
+    resource pool body; the team-private connection credentials (token/headers/
+    env values) live on ``resource_references.params`` instead and are merged
+    at resolve time (``_mcp_spec_from_params``).
+
+    One normalization: ``launch_spec.env`` is a *variable-name list* (the probe
+    iterates ``.mcp.json`` env dict keys), so it's expanded into ``{name: ""}``
+    placeholders — real values are team-private and supplied via ``params.env``.
+    """
+    launch = launch_spec or {}
+    kind = str(launch.get("kind") or "")
+    if kind not in ("stdio", "remote"):
+        return {}
+    launch_env = launch.get("env") if isinstance(launch.get("env"), list) else []
+    return {
+        "kind": kind,
+        "command": str(launch.get("command") or ""),
+        "args": [str(a) for a in (launch.get("args") or []) if str(a).strip()],
+        "env": {str(e).strip(): "" for e in launch_env if str(e).strip()},
+        "url": str(launch.get("url") or ""),
+        "transport": str(launch.get("transport") or ""),
+    }

@@ -756,6 +756,16 @@ def _mcp_spec_from_params(data: dict, params: dict, name: str) -> dict:
 
     与旧链路（mcp_services 行）产出的字段集合对齐：stdio → command/args/env；
     remote → url/transport（网关代理 token 由调用方叠加，本层不签发）。
+
+    ``params`` 是团队私有连接凭证：``token``（remote → ``Authorization: Bearer``，
+    与旧 mcp_services「前端传明文 token、后端组装 Bearer」口径一致）、
+    ``headers``（自定义头，已有 Authorization 不覆盖）、``env``（stdio 环境变量覆盖）、
+    ``url``/``transport``（remote 形态运行期覆盖本体）。
+
+    ``data.env`` 兼容两种形态：github_recognize 落池的是 ``{name: ""}`` 占位字典
+    （probe 的 launch_spec.env 是变量名列表，已在落池时归一）；榜单同步直存
+    launch_spec 时可能是变量名列表——这里也展开成 ``{name: ""}`` 兜底，绝不抛
+    ``dict(list)`` 的 ValueError。
     """
     kind = str(data.get("kind") or "")
     if kind == "stdio":
@@ -763,19 +773,52 @@ def _mcp_spec_from_params(data: dict, params: dict, name: str) -> dict:
             "name": name,
             "type": "stdio",
             "transport": "stdio",
-            "command": data.get("command") or "",
-            "args": list(data.get("args") or []),
-            "env": dict(params.get("env") or data.get("env") or {}),
+            "command": str(data.get("command") or ""),
+            "args": [str(a) for a in (data.get("args") or []) if str(a).strip()],
+            "env": _mcp_env_dict(params.get("env"), data.get("env")),
             "url": "",
             "headers": {},
         }
+    headers = _mcp_headers(params)
     return {
         "name": name,
         "type": "remote",
-        "transport": params.get("transport") or data.get("transport") or "sse",
+        "transport": str(params.get("transport") or data.get("transport") or "sse"),
         "command": "",
         "args": [],
         "env": {},
-        "url": params.get("url") or data.get("url") or "",
-        "headers": dict(params.get("headers") or {}),
+        "url": str(params.get("url") or data.get("url") or ""),
+        "headers": headers,
     }
+
+
+def _mcp_env_dict(params_env: Any, data_env: Any) -> dict:
+    """params.env（优先）与 data.env 合并成 ``{name: value}`` 字典。
+
+    - dict → 字符串化键值；
+    - list → probe 的变量名列表，展开成 ``{name: ""}``（值由 params 提供，本层兜底空）。
+    params.env 覆盖 data.env 同名键（团队私有值优先于池行占位）。
+    """
+    base: dict[str, str] = {}
+    if isinstance(data_env, dict):
+        base = {str(k): str(v) for k, v in data_env.items()}
+    elif isinstance(data_env, list):
+        base = {str(e).strip(): "" for e in data_env if str(e).strip()}
+    if isinstance(params_env, dict):
+        for k, v in params_env.items():
+            base[str(k)] = str(v)
+    elif isinstance(params_env, list):
+        for e in params_env:
+            if str(e).strip():
+                base[str(e).strip()] = ""
+    return base
+
+
+def _mcp_headers(params: dict) -> dict:
+    """params.headers + params.token → 节点头。token 组装成 ``Authorization: Bearer``
+    （与旧 mcp_services 一致），已有 Authorization 不覆盖。"""
+    headers = {str(k): str(v) for k, v in (params.get("headers") or {}).items()}
+    token = str(params.get("token") or "").strip()
+    if token and "Authorization" not in headers and "authorization" not in headers:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
