@@ -272,6 +272,13 @@ def test_one_click_docker_uses_fixed_container_name():
         agent_image="example/node:latest",
         execution_assets=exec_assets,
         management_assets=mgmt_assets,
+        runtime_assets={
+            ("linux", "amd64"): {
+                "version": "20260828-1118",
+                "url": "https://github.com/e/d/node-runtime.tar.gz",
+                "sha256": "e" * 64,
+            },
+        },
     )
     # Host-wide uniqueness: role does not appear in the container name.
     assert 'CONTAINER="agent-compose-node"' in body
@@ -289,6 +296,15 @@ def test_one_click_docker_uses_fixed_container_name():
     assert "AGENT_COMPOSE_AGENT_IMAGE=" in body
     # Missing-platform error path exists (empty URL → clear error, no mirror fallback).
     assert "当前没有支持 linux/" in body
+    # 镜像 bake runtime：docker 形态首次 build 下载通用 runtime 归档并 docker build，
+    # Dockerfile 把它解压进镜像 state 目录，装齐编辑器 CLI。镜像存在即跳过。
+    assert "RT_URL='https://github.com/e/d/node-runtime.tar.gz'" in body
+    assert "RT_SHA='" + "e" * 64 + "'" in body
+    assert 'download "$RT_URL" "$build_dir/node-runtime.tar.gz"' in body
+    assert 'sha256sum "$build_dir/node-runtime.tar.gz"' in body
+    assert "bakes runtime + editor CLIs" in body
+    # 第二次（镜像存在）跳过下载与 build。
+    assert "already present; skipping build" in body
 
 
 def test_server_templates_use_fixed_persisted_entries():
