@@ -92,13 +92,26 @@ def _repo(source: dict[str, Any]) -> str:
 
 
 async def _fetch_board(session: aiohttp.ClientSession, repo: str, path: str, *, proxy_id: str = "") -> Any:
-    """取一个 board 的 JSON。
-
-    走 GitHub Contents/Blobs API 而不是 raw：raw 在部分网络下不可达，而 API 主机
-    通常可达；Contents API 对超过 ~1MB 的文件只回 sha，需要再取 blob（board 文件
-    普遍 1–16MB，所以这条分支是常态而非兜底）。出站统一经 proxy_manager，代理取
-    本源专用 ``leaderboard_proxy_id``（留空回落全局 ``proxy_id``）。
+    """取一个 board 的 JSON。**raw 直链优先**（CDN、不占 api.github.com 配额），
+    raw 拿不到再走 Contents/Blobs API——raw 在部分网络下不可达，API 主机通常
+    可达，兜底是常态而非异常。Contents API 对超过 ~1MB 的文件只回 sha，需要再
+    取 blob（board 文件普遍 1–16MB）。出站统一经 proxy_manager，代理取本源专用
+    ``leaderboard_proxy_id``（留空回落全局 ``proxy_id``）。
     """
+    # raw 优先：路径 + main 分支已知，board JSON 可大（>1MB Contents API 就要走
+    # 两跳 blob），raw 一跳直出且不占 5000/h 配额。
+    from . import leaderboard_probe
+
+    raw = await leaderboard_probe.fetch_raw_text(
+        repo, path, "main", proxy_id=proxy_id, max_bytes=_MAX_BYTES,
+        timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT.total or 120),
+    )
+    if raw is not None:
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"{path}: raw 内容不是合法 JSON: {exc}") from exc
+
     from providers.proxy_manager import get_proxy_manager
 
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-lubricant-leaderboard-sync"}

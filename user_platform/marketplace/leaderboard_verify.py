@@ -159,6 +159,8 @@ async def verify_install_spec(item: dict) -> dict:
 
     skill = install.get("skill") if isinstance(install.get("skill"), dict) else None
     if isinstance(skill, dict) and isinstance(skill.get("entries"), list):
+        from . import leaderboard_probe
+
         for entry in skill["entries"]:
             if not isinstance(entry, dict):
                 continue
@@ -168,7 +170,20 @@ async def verify_install_spec(item: dict) -> dict:
             if not full_name or not full_path:
                 result["skill"].append({"name": entry.get("name"), "ok": False, "error": "路径不完整"})
                 continue
-            ok, err = await _head_ok(f"https://api.github.com/repos/{full_name}/contents/{full_path}?ref={ref}")
+            # raw 直链优先（不占 API 配额）；raw 失败再用 Contents API 确认，兼容私有仓
+            # 或 raw CDN 异常。ref 为 HEAD/空等无法由 raw 稳定解析的情况直接走 API。
+            if ref in ("", "HEAD"):
+                ok, err = await _head_ok(
+                    f"https://api.github.com/repos/{full_name}/contents/{full_path}?ref={ref}"
+                )
+            else:
+                ok, err = await _head_ok(
+                    leaderboard_probe.raw_content_url(full_name, ref, full_path)
+                )
+                if not ok:
+                    ok, err = await _head_ok(
+                        f"https://api.github.com/repos/{full_name}/contents/{full_path}?ref={ref}"
+                    )
             result["skill"].append({"name": entry.get("name"), "ok": ok, "error": err})
 
     all_ok = (result["plugin"] is None or result["plugin"]["ok"]) and all(s["ok"] for s in result["skill"])

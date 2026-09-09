@@ -2,9 +2,10 @@
 
 上游榜单只给仓库元数据（README/stars/topics），不是可安装清单——之前
 install_spec/launch_spec 靠 agent 猜 README，猜对了能装、猜错了只是卡片好看
-（"能看不可用"）。探测做的事：用 GitHub git-trees/Contents API（经
-proxy_manager，与 ``leaderboard_sync`` 同一条出网链路）扫仓库文件树，按命中
-生成**确定性** spec，不靠猜：
+（"能看不可用"）。探测做的事：用 GitHub git-trees API（经 proxy_manager，与 ``leaderboard_sync``
+同一条出网链路）扫仓库文件树，按命中生成**确定性** spec，不靠猜。文件内容读取
+（README/SKILL.md/manifest）优先走 ``raw.githubusercontent.com`` 直链——CDN
+不占 api.github.com 5000/h 配额；raw 拿不到（私有仓/raw 不可达）才回 Contents API：
 
 - ``.mcp.json`` / ``mcp.json`` → launch_spec（stdio command/args 或 remote url）
 - ``.claude-plugin/marketplace.json`` → plugin install_spec
@@ -26,6 +27,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any
@@ -36,6 +38,8 @@ from . import config as mp_config
 from ..git_clients import github_rate_limit_message, is_rate_limit_error
 
 _FETCH_TIMEOUT = aiohttp.ClientTimeout(total=60)
+# raw 超时收紧：CDN 正常时秒回，不可达时不让每个文件都白等一整个 API 级超时。
+_RAW_TIMEOUT = aiohttp.ClientTimeout(total=15)
 # git-trees 递归返回量封顶：超出只标 truncated 照解析（部分树也认得出 SKILL.md/.mcp.json）。
 _MAX_TREE_ENTRIES = 100_000
 # 单仓 Contents 内容请求封顶（优先级：根 manifest > README > SKILL.md）。
@@ -64,6 +68,23 @@ _SKILL_ENTRY_NAME_RE = re.compile(r"^name:[ \t]*(.+)$", re.MULTILINE)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def raw_content_url(full_name: str, ref: str, path: str) -> str:
+    """公开仓库单文件的 raw 直链（CDN，不占 api.github.com 5000/h 配额）。
+
+    raw 不带 token（只读公开内容）、无 base64 包装、无 1MB 内联限制——Contents
+    API 的三个坑一次全免。ref/path 均需 URL 编码（分支名可带 ``/``、路径可带
+    特殊字符）。
+    """
+    from urllib.parse import quote
+
+    owner, _, repo = full_name.partition("/")
+    return (
+        f"https://raw.githubusercontent.com/{quote(owner, safe='')}/"
+        f"{quote(repo, safe='')}/{quote(ref or 'main', safe='')}/"
+        f"{quote(str(path).lstrip('/'), safe='/')}"
+    )
 
 
 def _gh_headers() -> dict[str, str]:
@@ -107,7 +128,7 @@ async def get_json(url: str, *, proxy_id: str = "") -> Any:
 
 
 async def fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "") -> str | None:
-    """Public wrapper of the probe's single-file Contents API fetch.
+    """Public wrapper of the probe's single-file fetch（raw 优先，Contents API 兜底）.
 
     Used by the 项目提示词 GitHub 识别 flow to pull a recognized prompt file's
     text (AGENTS.md / markdown) into the prompt editor once, on explicit user
@@ -117,12 +138,64 @@ async def fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "")
     return await _gh_fetch_text(full_name, path, ref, proxy_id=proxy_id)
 
 
+# raw 不可达时短暂停用（进程内）：避免每个文件都先等一次 raw 超时再回 API。
+_RAW_DISABLE_SECS = 120
+_raw_disabled_until = 0.0
+
+
+async def fetch_raw_text(
+    full_name: str, path: str, ref: str, *,
+    proxy_id: str = "", max_bytes: int = _MAX_FILE_BYTES,
+    timeout: aiohttp.ClientTimeout | None = None,
+) -> str | None:
+    """raw.githubusercontent.com 直读单文件（不计 API 配额）。拿不到返回 None。
+
+    None 的含义是「raw 这条路没走通」，调用方自行决定兜底（如回 Contents API）：
+    - 404：文件/仓库/私有仓不可读——Contents API 带 token 还能再试一次（树里已
+      确认路径存在，raw 404 多半是私有仓或 CDN 异常，不该当真缺失）；
+    - 网络失败/5xx：raw 在本网络不可达，停用 120 秒后其余文件直接跳过 raw，
+      不再逐个等超时。
+    ref 为空或 ``HEAD`` 时 raw 无法解析（raw 只收具体分支/tag/sha），直接 None。
+    ``max_bytes`` 覆盖单文件字节上限（榜单 board JSON 1-16MB，远超探针默认 256KB）；
+    ``timeout`` 默认收紧到 15s（CDN 秒回），大文件调用方可放宽（board 走 120s）。
+    """
+    global _raw_disabled_until
+    ref = (ref or "").strip()
+    if ref in ("", "HEAD") or not full_name or "/" not in full_name:
+        return None
+    if time.monotonic() < _raw_disabled_until:
+        return None
+    from providers.proxy_manager import get_proxy_manager
+
+    try:
+        resp = await get_proxy_manager().request(
+            url=raw_content_url(full_name, ref, path), method="GET", headers=_gh_headers(),
+            timeout=timeout or _RAW_TIMEOUT, proxy_config_id=(proxy_id or mp_config.settings.proxy_id or None),
+        )
+    except Exception:  # noqa: BLE001 — raw 不可达，回 API
+        _raw_disabled_until = time.monotonic() + _RAW_DISABLE_SECS
+        return None
+    if resp.status == 200:
+        body = await resp.read()
+        if len(body) > max_bytes:
+            return None
+        return body.decode("utf-8", "replace")
+    if resp.status != 404:
+        # 403/5xx 等：raw 异常，停用一会儿再试（404 是正常答案，不停用）。
+        _raw_disabled_until = time.monotonic() + _RAW_DISABLE_SECS
+    return None
+
+
 async def _gh_fetch_text(full_name: str, path: str, ref: str, *, proxy_id: str = "") -> str | None:
-    """取单个文件文本（Contents API，base64）。>1MB 无 content 字段 / 解不出 → None。
+    """取单个文件文本。**raw 直链优先**（CDN、不占 5000/h 配额），拿不到再走
+    Contents API（base64，私有仓带 token）。>上限无 content 字段 / 解不出 → None。
 
     限流错误向上重抛（不再吞成 None）：配额耗尽时继续逐文件拉取只会徒增 403，
     由 probe_repo_shape 统一兜成 ``{"error": ...}`` 停住本轮探测。
     """
+    raw_text = await fetch_raw_text(full_name, path, ref, proxy_id=proxy_id)
+    if raw_text is not None:
+        return raw_text
     try:
         meta = await _gh_get_json(f"https://api.github.com/repos/{full_name}/contents/{path}?ref={ref}", proxy_id=proxy_id)
     except RuntimeError as exc:

@@ -37,6 +37,9 @@ class _Resp:
     async def json(self):
         return self._payload
 
+    async def read(self):
+        return self._text.encode("utf-8", "replace")
+
 
 class _RespCM:
     def __init__(self, resp: _Resp):
@@ -203,9 +206,13 @@ def test_probe_get_json_non_rate_limit_keeps_http_status(monkeypatch):
 def test_fetch_text_reraises_rate_limit(monkeypatch):
     from user_platform.marketplace import leaderboard_probe as lp
 
+    async def fake_raw(full_name, path, ref, *, proxy_id="", max_bytes=lp._MAX_FILE_BYTES):
+        return None  # raw 未命中 → 落 Contents API
+
     async def fake_get_json(url, *, proxy_id=""):
         raise RuntimeError(f"{RATE_LIMIT_PREFIX}：配额 5000 次/小时已用尽")
 
+    monkeypatch.setattr(lp, "fetch_raw_text", fake_raw)
     monkeypatch.setattr(lp, "_gh_get_json", fake_get_json)
     with pytest.raises(RuntimeError) as ei:
         asyncio.run(lp._gh_fetch_text("o/r", "README.md", "main"))
@@ -215,11 +222,78 @@ def test_fetch_text_reraises_rate_limit(monkeypatch):
 def test_fetch_text_swallows_non_rate_limit_errors(monkeypatch):
     from user_platform.marketplace import leaderboard_probe as lp
 
+    async def fake_raw(full_name, path, ref, *, proxy_id="", max_bytes=lp._MAX_FILE_BYTES):
+        return None  # raw 未命中 → 落 Contents API
+
     async def fake_get_json(url, *, proxy_id=""):
         raise RuntimeError("HTTP 404")
 
+    monkeypatch.setattr(lp, "fetch_raw_text", fake_raw)
     monkeypatch.setattr(lp, "_gh_get_json", fake_get_json)
     assert asyncio.run(lp._gh_fetch_text("o/r", "README.md", "main")) is None
+
+
+def test_fetch_text_prefers_raw_and_skips_api(monkeypatch):
+    """raw 命中时 _gh_fetch_text 直接返回，绝不碰 Contents API（省配额）。"""
+    from user_platform.marketplace import leaderboard_probe as lp
+
+    async def fake_raw(full_name, path, ref, *, proxy_id="", max_bytes=lp._MAX_FILE_BYTES):
+        return "# hello from raw"
+
+    async def boom_get_json(url, *, proxy_id=""):
+        raise AssertionError("raw 命中后不应再调 Contents API")
+
+    monkeypatch.setattr(lp, "fetch_raw_text", fake_raw)
+    monkeypatch.setattr(lp, "_gh_get_json", boom_get_json)
+    assert asyncio.run(lp._gh_fetch_text("o/r", "README.md", "main")) == "# hello from raw"
+
+
+def test_raw_fetch_text_returns_text_on_200(monkeypatch):
+    """raw 200 → 文本；不占 api.github.com（URL 打的是 raw.githubusercontent.com）。"""
+    from user_platform.marketplace import leaderboard_probe as lp
+    import providers.proxy_manager as pm
+
+    seen = {}
+
+    class _Manager:
+        async def request(self, *, url, **kwargs):
+            seen["url"] = url
+            return _Resp(200, text="SKILL body")
+
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: _Manager())
+    monkeypatch.setattr(lp, "_raw_disabled_until", 0.0, raising=False)
+    out = asyncio.run(lp.fetch_raw_text("o/r", "SKILL.md", "main"))
+    assert out == "SKILL body"
+    assert seen["url"].startswith("https://raw.githubusercontent.com/o/r/main/")
+
+
+def test_raw_fetch_text_none_on_404(monkeypatch):
+    """raw 404 → None（调用方回 Contents API，不当真缺失）。"""
+    from user_platform.marketplace import leaderboard_probe as lp
+    import providers.proxy_manager as pm
+
+    class _Manager:
+        async def request(self, **kwargs):
+            return _Resp(404, text="not found")
+
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: _Manager())
+    monkeypatch.setattr(lp, "_raw_disabled_until", 0.0, raising=False)
+    assert asyncio.run(lp.fetch_raw_text("o/r", "missing.md", "main")) is None
+
+
+def test_raw_fetch_text_skipped_for_head_ref(monkeypatch):
+    """ref=HEAD/空 raw 解析不了 → 直接 None，连请求都不发。"""
+    from user_platform.marketplace import leaderboard_probe as lp
+    import providers.proxy_manager as pm
+
+    class _Manager:
+        async def request(self, **kwargs):
+            raise AssertionError("HEAD/空 ref 不应发 raw 请求")
+
+    monkeypatch.setattr(pm, "get_proxy_manager", lambda: _Manager())
+    monkeypatch.setattr(lp, "_raw_disabled_until", 0.0, raising=False)
+    assert asyncio.run(lp.fetch_raw_text("o/r", "README.md", "HEAD")) is None
+    assert asyncio.run(lp.fetch_raw_text("o/r", "README.md", "")) is None
 
 
 # ── 榜单同步：限流熔断 ──────────────────────────────────────────────────────
