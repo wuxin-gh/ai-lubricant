@@ -54,6 +54,7 @@ _MAX_CHANNELS_PER_EVENT = 20
 _EVENT_TITLES = {
     "task.created": "任务已创建",
     "task.ended": "任务已结束",
+    "task.paused": "任务暂停",
     "vm.expiring_soon": "虚拟机即将到期",
     "quota.refreshed": "配额已刷新",
     "quota.basic_exhausted": "基础配额已耗尽",

@@ -808,7 +808,49 @@ class NotifyService:
     # Events enabled by default for a user's first registered phone. Deliberately
     # the terminal/attention-worthy ones — not task.created (you just tapped the
     # button, a push for it is noise).
-    DEFAULT_PUSH_EVENT_TYPES = ("task.ended", "task.failed", "task.paused", "node.online")
+    DEFAULT_PUSH_EVENT_TYPES = ("task.ended", "task.paused", "node.online")
+    # Same set, bound to the in-app notify_center channel. This is the "simple
+    # mode" default: even with no push device registered, these events still
+    # land in the notifications table and the app polls them when open.
+    DEFAULT_APP_EVENT_TYPES = ("task.ended", "task.paused", "node.online")
+
+    async def ensure_default_app_notifications(self, user_id: str) -> None:
+        """One-time provisioning of the user's in-app (notify_center) defaults.
+
+        On the first call (no user-scope events of these types exist) this
+        creates one ``NotifyEvent`` per default type and binds it to the user's
+        auto-provisioned notify_center channel — so task terminal/pause and
+        node-online events land in ``notifications`` even with no phone
+        registered. Idempotent: once created, it never re-touches bindings, so
+        a user who turned an event off in the settings screen stays off.
+        """
+        oid = _maybe_uuid(user_id)
+        if oid is None:
+            return
+        channel = await self.ensure_notify_center_channel(user_id, "user")
+        if channel is None:
+            return
+        for event_type in self.DEFAULT_APP_EVENT_TYPES:
+            existing = await NotifyEvent.filter(
+                owner_type="user", owner_id=oid, event_type=event_type
+            ).first()
+            if existing is not None:
+                continue  # never re-subscribe what the user chose to manage
+            event = await NotifyEvent.create(
+                id=uuid.uuid4(),
+                owner_type="user",
+                owner_id=oid,
+                name=next(
+                    (e["name"] for e in NOTIFY_EVENT_TYPES if e["type"] == event_type),
+                    event_type,
+                ),
+                event_type=event_type,
+                category="task" if event_type.startswith("task") else "node",
+                status="active",
+            )
+            await NotifyEventChannel.get_or_create(
+                event_id=event.id, channel_id=channel.id, defaults={"enabled": True}
+            )
 
     @staticmethod
     def _device_dict(d: NotifyDevice) -> dict:
@@ -1017,42 +1059,53 @@ class NotifyService:
         return True
 
     async def list_push_rules(self, user_id: str) -> dict:
-        """Event catalogue + each event's mobile-device bindings, for the
-        notification settings screen.
+        """Event catalogue + each event's in-app state and mobile-device bindings.
 
-        Return shape: ``{"events": [{type,name,category,devices:[{id,name}]}, …]}``
-        — an event with an empty ``devices`` list pushes nowhere. Only
-        ``owner_scope='user'`` events are offered (platform events never reach
-        a phone).
+        ``app_enabled`` is the notify_center binding (on = the event lands in
+        the app's notification history; the simple-mode default).
+        ``devices`` is the per-device mobile_push binding set (empty when remote
+        push is off or no device is targeted). Only ``owner_scope='user'`` events
+        are offered (platform events never reach a phone or the user history).
         """
+        await self.ensure_default_app_notifications(user_id)
         oid = _maybe_uuid(user_id)
         if oid is None:
             return {"events": []}
-        # The user's device channels (what a mobile binding can point at).
+        center = await self.ensure_notify_center_channel(user_id, "user")
+
+        # All user-scope channels: notify_center (in-app) + mobile_push (devices).
         channels = await NotifyChannel.filter(
-            owner_id=oid, owner_type="user", kind=MOBILE_PUSH_KIND
+            owner_id=oid, owner_type="user"
         ).all()
-        device_by_channel = {str(c.id): c for c in channels}
-        # Which events are bound to which of those channels.
+        center_id = center.id if center else None
+        device_channels = [c for c in channels if c.kind == MOBILE_PUSH_KIND]
+        device_by_channel = {str(c.id): c for c in device_channels}
+
         bindings = await NotifyEventChannel.filter(
             channel_id__in=[c.id for c in channels], enabled=True
         ).all()
         event_ids = {b.event_id for b in bindings}
-        events = []
-        if event_ids:
-            events = await NotifyEvent.filter(id__in=list(event_ids)).all()
+        events = await NotifyEvent.filter(id__in=list(event_ids)).all() if event_ids else []
         event_type_by_id = {e.id: e.event_type for e in events}
-        bound: dict[str, list[dict]] = {}
+
+        app_on: set[str] = set()
+        device_bindings: dict[str, list[dict]] = {}
         for b in bindings:
             event_type = event_type_by_id.get(b.event_id)
-            channel = device_by_channel.get(str(b.channel_id))
-            if not event_type or channel is None:
+            if not event_type:
                 continue
-            bound.setdefault(event_type, []).append({
-                "id": channel.target_id or "",
-                "name": channel.name,
-                "channel_id": str(channel.id),
-            })
+            if center_id is not None and b.channel_id == center_id:
+                app_on.add(event_type)
+            else:
+                ch = device_by_channel.get(str(b.channel_id))
+                if ch is None:
+                    continue
+                device_bindings.setdefault(event_type, []).append({
+                    "id": ch.target_id or "",
+                    "name": ch.name,
+                    "channel_id": str(ch.id),
+                })
+
         catalogue = [
             {"type": e["type"], "name": e["name"], "category": e["category"]}
             for e in NOTIFY_EVENT_TYPES
@@ -1060,65 +1113,63 @@ class NotifyService:
         ]
         return {
             "events": [
-                {**entry, "devices": bound.get(entry["type"], [])}
+                {**entry, "app_enabled": entry["type"] in app_on,
+                 "devices": device_bindings.get(entry["type"], [])}
                 for entry in catalogue
             ],
             "devices": [
                 {"id": c.target_id or "", "name": c.name, "channel_id": str(c.id),
                  "enabled": c.enabled}
-                for c in channels
+                for c in device_channels
             ],
         }
 
-    async def replace_push_rules(self, user_id: str, rules: dict) -> dict:
-        """Atomically replace the user's event→device push bindings.
+    async def replace_push_rules(self, user_id: str, payload: dict) -> dict:
+        """Replace the user's event bindings: in-app (notify_center) toggle +
+        per-device mobile_push targeting.
 
-        ``rules`` shape: ``{"bindings": {event_type: [device_id, …]}}`` — each
-        event type maps to the devices it should push to (empty/missing =
-        unsubscribed). Device ids are validated against the caller's own
-        devices; event types against the user-scope catalogue. Existing
-        webhook/notify-center bindings are untouched (this only manages
-        ``mobile_push`` bindings).
+        ``payload`` shape::
+
+            {"app": {event_type: bool}, "bindings": {event_type: [device_id]}}
+
+        Both maps are optional; only the ones present are rewritten. An event
+        turned on in ``app`` lands in the in-app history; turned off stops
+        recording new rows. ``bindings`` controls mobile_push targeting and is
+        only meaningful once a phone is registered (remote push). Device ids
+        are validated against the caller's own devices; event types against the
+        user-scope catalogue.
         """
         oid = _maybe_uuid(user_id)
         if oid is None:
             raise ValueError("user id 无效")
-        bindings = rules.get("bindings") if isinstance(rules, dict) else None
-        if not isinstance(bindings, dict):
-            raise ValueError("bindings 必须是 {event_type: [device_id]} 映射")
+        app_map = payload.get("app") if isinstance(payload, dict) else None
+        bindings = payload.get("bindings") if isinstance(payload, dict) else None
 
+        channels = await NotifyChannel.filter(
+            owner_id=oid, owner_type="user"
+        ).all()
+        center = await self.ensure_notify_center_channel(user_id, "user")
+        center_id = center.id if center else None
+        device_channels = [c for c in channels if c.kind == MOBILE_PUSH_KIND]
+        push_channel_ids = {c.id for c in device_channels}
         devices = await NotifyDevice.filter(owner_id=oid).all()
         device_ids = {d.id for d in devices}
-        # channel per device (a device without a channel cannot be bound).
-        channels = await NotifyChannel.filter(
-            owner_id=oid, owner_type="user", kind=MOBILE_PUSH_KIND
-        ).all()
-        channel_by_target = {c.target_id: c for c in channels if c.target_id}
+        channel_by_target = {c.target_id: c for c in device_channels if c.target_id}
 
-        wanted: dict[str, list[NotifyChannel]] = {}
-        for raw_type, raw_ids in bindings.items():
-            event_type = str(raw_type or "").strip()
-            if not self._event_allowed(event_type, "user"):
-                continue  # silently drop platform/unknown events
-            targets: list[NotifyChannel] = []
-            for raw_id in raw_ids or []:
-                did = _maybe_uuid(raw_id)
-                if did is not None and did in device_ids:
-                    channel = channel_by_target.get(str(did))
-                    if channel is not None:
-                        targets.append(channel)
-            if targets:
-                wanted[event_type] = targets
+        # Collect the full set of event types touched by either map.
+        wanted_types: set[str] = set()
+        if isinstance(app_map, dict):
+            wanted_types.update(k for k in app_map if self._event_allowed(str(k), "user"))
+        if isinstance(bindings, dict):
+            wanted_types.update(k for k in bindings if self._event_allowed(str(k), "user"))
 
-        # Load every user-owned event of interest, creating the missing ones
-        # lazily (a binding without an event row would never match in the
-        # worker — the event definition is the matcher's source of truth).
-        existing_events = await NotifyEvent.filter(
-            owner_type="user", owner_id=oid,
-            event_type__in=list(wanted.keys()),
-        ).all()
-        event_by_type = {e.event_type: e for e in existing_events}
-        for event_type in wanted:
+        # Lazily create the missing event rows (the worker matches on the event
+        # definition row — a binding without an event row never fires).
+        existing = await NotifyEvent.filter(
+            owner_type="user", owner_id=oid, event_type__in=list(wanted_types),
+        ).all() if wanted_types else []
+        event_by_type = {e.event_type: e for e in existing}
+        for event_type in wanted_types:
             if event_type in event_by_type:
                 continue
             event_by_type[event_type] = await NotifyEvent.create(
@@ -1134,21 +1185,49 @@ class NotifyService:
                 status="active",
             )
 
-        push_channel_ids = {c.id for c in channels}
-        # Drop all existing mobile-push bindings, then write the wanted set.
-        all_bindings = await NotifyEventChannel.filter(
-            channel_id__in=list(push_channel_ids)
-        ).all()
-        for b in all_bindings:
-            await b.delete()
-        for event_type, targets in wanted.items():
-            event = event_by_type[event_type]
-            for channel in targets:
-                await NotifyEventChannel.get_or_create(
-                    event_id=event.id, channel_id=channel.id, defaults={"enabled": True}
-                )
-        # Also drop events the user fully unsubscribed from (bound set became
-        # empty) — leave the event row itself (other channel kinds may bind it).
+        # Rewrite the app (notify_center) bindings for events in the app map.
+        if isinstance(app_map, dict) and center_id is not None:
+            existing_app = await NotifyEventChannel.filter(
+                channel_id=center_id,
+                event_id__in=[e.id for e in event_by_type.values()],
+            ).all() if event_by_type else []
+            have_by_event = {b.event_id: b for b in existing_app}
+            for event_type, raw_flag in app_map.items():
+                if not self._event_allowed(str(event_type), "user"):
+                    continue
+                event = event_by_type[event_type]
+                want = bool(raw_flag)
+                existing_binding = have_by_event.get(event.id)
+                if want and existing_binding is None:
+                    await NotifyEventChannel.create(
+                        event_id=event.id, channel_id=center_id, enabled=True,
+                    )
+                elif not want and existing_binding is not None:
+                    await existing_binding.delete()
+
+        # Rewrite mobile_push device bindings for events in the bindings map.
+        if isinstance(bindings, dict):
+            # Drop all existing mobile-push bindings, then write the wanted set.
+            old_push = await NotifyEventChannel.filter(
+                channel_id__in=list(push_channel_ids)
+            ).all() if push_channel_ids else []
+            for b in old_push:
+                await b.delete()
+            for event_type, raw_ids in bindings.items():
+                if not self._event_allowed(str(event_type), "user"):
+                    continue
+                event = event_by_type[event_type]
+                for raw_id in raw_ids or []:
+                    did = _maybe_uuid(raw_id)
+                    if did is None or did not in device_ids:
+                        continue
+                    ch = channel_by_target.get(str(did))
+                    if ch is None:
+                        continue
+                    await NotifyEventChannel.get_or_create(
+                        event_id=event.id, channel_id=ch.id, defaults={"enabled": True}
+                    )
+
         return await self.list_push_rules(user_id)
 
 

@@ -166,7 +166,22 @@ async def _match_channels(
     event parameters, and trigger conditions are all evaluated before the
     event→channel binding is used. The old subscription-rule table is not read
     here; it remains only as a compatibility table for already deployed data.
+
+    For user-side default events, provision the in-app notify-center binding
+    before matching. This makes the simple mobile mode work for existing users
+    even if they never opened the notification settings page: the first task
+    terminal/pause or node-online event creates the defaults, then the same
+    occurrence is matched and written to ``notifications``. Provisioning is
+    idempotent and never re-subscribes an event the user previously disabled.
     """
+    if owner_type == "user" and event_type in ("task.ended", "task.paused", "node.online"):
+        try:
+            from .notify_service import notify_service
+
+            await notify_service.ensure_default_app_notifications(str(owner_id or ""))
+        except Exception:  # noqa: BLE001 — notification setup cannot break outbox drain
+            logger.exception("[notify] ensure user app defaults failed for {}", owner_id)
+
     from datetime import datetime, timezone
 
     from db import PostgresClient

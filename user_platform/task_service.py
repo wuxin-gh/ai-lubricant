@@ -2583,6 +2583,25 @@ class TaskService:
         # Stop = temporary pause: tear down the live runtime, then disable the
         # task principal so its MCP grants cannot be used while the task is idle.
         await self._disable_task_mcp_principal(task)
+        # Fire the task.paused notification (user default in the mobile notify
+        # catalogue). Backgrounded: a hanging webhook must not delay the stop.
+        from .notify_core import emit_notification_background
+
+        emit_notification_background(
+            "task.paused",
+            params={
+                "task_id": str(task.id),
+                "task": task.title or (task.content or "")[:80],
+                "status": task.status,
+                "provider": task.provider,
+            },
+            owner_type="user",
+            owner_id=str(task.user_id),
+            severity="warn",
+            kind="task",
+            source="task_service",
+            message=f"任务「{task.title or (task.content or '')[:40]}」已暂停",
+        )
         return True
 
     async def delete_task(self, user_id: str, task_id: str, *, role: str | None = None) -> bool:
