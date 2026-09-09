@@ -55,6 +55,14 @@ def _pool():
     return PostgresClient.pool
 
 
+async def _get_resource_type(pool, item_id: int) -> str | None:
+    """读当前行的 resource_type（patch 不改分类时，install_spec 拆包要用它）。"""
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT resource_type FROM resources WHERE id=$1", item_id,
+        )
+
+
 # ── 纯工具（与旧 store 同名同口径，供外部继续 import）─────────────────────
 
 
@@ -219,15 +227,31 @@ def _resource_data_for_item(resource_type: str, install_spec: dict, launch_spec:
 
 
 def _install_spec_for_item(resource_type: str, resource_data: dict) -> dict:
-    """新 resources.resource_data → 旧榜单 API/前端期望的包裹 install_spec。"""
+    """新 resources.resource_data → 旧榜单 API/前端期望的包裹 install_spec。
+
+    兼容修 bug 前的坏行：update_curation 曾把包裹形态 ``{"skill": {...}}`` 原样
+    落进 resource_data，读回来会再包一层（前端 entries 读不到）。这里发现双层
+    壳就地剥掉——坏行读侧自动恢复，无需人工修库。
+    """
     if not isinstance(resource_data, dict):
         return {}
     if resource_type in ("skill", "skills"):
-        return {"skill": dict(resource_data)}
+        data = dict(resource_data)
+        # 剥旧坏行的双层壳：{"skill": {...}} / {"plugin": ...} / {"prompt": ...}。
+        inner = next((data[k] for k in ("skill", "plugin", "prompt") if isinstance(data.get(k), dict)), None)
+        if isinstance(inner, dict) and any(k in inner for k in ("entries", "install_method", "download_url", "content", "path", "ref")):
+            data = dict(inner)
+        return {"skill": data}
     if resource_type == "plugin":
-        return {"plugin": dict(resource_data)}
+        data = dict(resource_data)
+        if isinstance(data.get("plugin"), dict):
+            data = dict(data["plugin"])
+        return {"plugin": data}
     if resource_type == "prompt":
-        return {"prompt": dict(resource_data)}
+        data = dict(resource_data)
+        if isinstance(data.get("prompt"), dict):
+            data = dict(data["prompt"])
+        return {"prompt": data}
     return {}
 
 
@@ -599,6 +623,7 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
     sets: list[str] = []
     args: list[Any] = []
     source_data_patch: dict[str, Any] = {}
+    resource_type_for_update: str | None = None
 
     def _set_col(column: str, value, jsonb: bool = False) -> None:
         args.append(json.dumps(value, ensure_ascii=False) if jsonb else value)
@@ -615,7 +640,8 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         if invalid:
             raise ValueError(f"unsupported target_module: {', '.join(invalid)}")
         # 清空分类 = 仅浏览：落 unknown（CHECK 不允许空串）。
-        _set_col("resource_type", modules[0] if modules else "unknown")
+        resource_type_for_update = modules[0] if modules else "unknown"
+        _set_col("resource_type", resource_type_for_update)
     if "categories" in patch:
         cats = patch.get("categories")
         if not isinstance(cats, list):
@@ -647,9 +673,22 @@ async def update_curation(item_id: int, patch: dict) -> dict | None:
         spec = patch.get("install_spec")
         if spec is not None and not isinstance(spec, dict):
             raise ValueError("install_spec must be an object")
-        if isinstance(spec, dict):
-            spec = _normalize_skill_install_spec(spec)
-        _set_col("resource_data", spec or {}, jsonb=True)
+        # resource_data 存**拆包**形态（与 upsert_item/_resource_data_for_item 同口径）：
+        # 调用方（编辑弹框/重新识别）送的是包裹形态 {"skill": {...entries}}，这里按
+        # 生效类型拆掉外壳再落列——否则读侧 _install_spec_for_item 会再包一层成
+        # {"skill": {"skill": ...}}，前端 entries 永远读不到（识别结果"没变化"的根因）。
+        effective_type = resource_type_for_update
+        if effective_type is None:
+            existing_type = await _get_resource_type(pool, item_id)
+            effective_type = existing_type or ""
+        # skill 旧单对象形态先收口成 entries（normalize 接受包裹形态，幂等）。
+        spec = _normalize_skill_install_spec(spec if isinstance(spec, dict) else {}) or {}
+        resource_data = _resource_data_for_item(effective_type, spec, {})
+        _set_col("resource_data", resource_data, jsonb=True)
+        # 派生列随 resource_data 一并刷新：技能集的子技能列表（association，搜索用）
+        # 与适用编辑器（editors）——否则列表/搜索侧仍显示旧集合内容。
+        _set_col("association", _association_for(effective_type, resource_data), jsonb=True)
+        _set_col("editors", _editors_for(effective_type, resource_data), jsonb=True)
     if "sort_order" in patch:
         raw = patch.get("sort_order")
         if raw is None or str(raw).strip() == "":
