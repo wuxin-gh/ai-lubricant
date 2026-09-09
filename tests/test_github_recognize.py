@@ -138,6 +138,25 @@ def test_primary_type_single_dir_multi_editor_is_skill_not_skills():
     assert derive_primary_type(probe, "o/r") == "skill"
 
 
+def test_primary_type_root_skill_with_cursor_rules_is_skill_not_skills():
+    """obra/superpowers 形态：根 SKILL.md + AGENTS.md + .cursor/rules/*.mdc 都是
+    同一个根技能的多编辑器形态，.cursor/rules 归一到根目录，判 skill 不是 skills。"""
+    probe = _probe([
+        "SKILL.md", "AGENTS.md",
+        ".cursor/rules/main.mdc", ".cursor/rules/extra.mdc",
+    ])
+    assert derive_primary_type(probe, "obra/superpowers") == "skill"
+
+
+def test_group_skill_entries_cursor_rules_normalized_to_root():
+    """.cursor/rules/*.mdc 的 path 归一到 ""（不是 .cursor/rules），避免顶成多目录集合。"""
+    from user_platform.marketplace.leaderboard_probe import _group_skill_entries
+
+    probe = _probe(["SKILL.md", ".cursor/rules/main.mdc"])
+    entries = _group_skill_entries(probe, "superpowers")
+    assert {e["path"] for e in entries} == {""}, entries
+
+
 def test_primary_type_plugin_when_one_entry_and_manifest():
     probe = _probe(
         ["SKILL.md", ".claude-plugin/marketplace.json"],

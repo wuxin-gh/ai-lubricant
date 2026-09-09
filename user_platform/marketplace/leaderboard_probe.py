@@ -265,6 +265,11 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
     - .cursor/rules/*.mdc（+ 旧版根 .cursorrules）→ cursor entry。
     - AGENTS.md（任意深度）→ codex+opencode entry，按父目录分组。
     同 (path, entry) 被多规则产出 → editors 并集保序去重。
+
+    ``.cursor/rules`` 的 path 归一到 ``""``（仓库根）：它不是技能目录，而是根技能
+    的 cursor 形态文件——若保留 ``.cursor/rules`` 当独立父目录，根目录 skill +
+    cursor 规则会被 :func:`derive_primary_type` 误判成"多目录技能集合"（如
+    obra/superpowers：根 SKILL.md + AGENTS.md + .cursor/rules/*.mdc）。
     """
     files = probe.get("files") if isinstance(probe.get("files"), dict) else {}
     repo_short = repo_short or ""
@@ -292,15 +297,18 @@ def _group_skill_entries(probe: dict, repo_short: str) -> list[dict]:
                 name = PurePosixPath(parent).name if parent else repo_short
             _ensure(parent, "SKILL.md", name, list(_ALL_EDITORS))
         elif p.startswith(".cursor/rules/") and lower_base.endswith(".mdc"):
-            _ensure(".cursor/rules", base, PurePosixPath(p).stem, list(_ALL_EDITORS))
+            # 归一 path=""（仓库根）：.cursor/rules 不是技能目录，是根技能的
+            # cursor 形态；entry 用 .mdc 文件名与 SKILL.md/AGENTS.md 区分开。
+            _ensure("", f".cursor/rules/{base}", PurePosixPath(p).stem, list(_ALL_EDITORS))
         elif lower_base == "agents.md":
             name = PurePosixPath(parent).name if parent else repo_short
             _ensure(parent, "AGENTS.md", name, list(_ALL_EDITORS))
     # 根 .cursorrules（旧版 cursor 规则文件）→ cursor entry。按全量 blob 路径
-    # 判存在性（与 probe_repo_shape 的 lower 同源：整路径小写键）。
+    # 判存在性（与 probe_repo_shape 的 lower 同源：整路径小写键）。path 同样
+    # 归一 ""（根技能的形态文件，不当独立技能）。
     blob_paths = probe.get("blob_paths") or probe.get("tree_paths") or []
     if ".cursorrules" in {str(p).lower() for p in blob_paths}:
-        _ensure(".cursor/rules", ".cursorrules", repo_short, list(_ALL_EDITORS))
+        _ensure("", ".cursorrules", repo_short, list(_ALL_EDITORS))
     return list(groups.values())
 
 
