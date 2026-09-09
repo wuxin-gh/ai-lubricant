@@ -140,6 +140,41 @@ async def delete_resource_reference(
     return _envelope({"deleted": True})
 
 
+@router.post("/v2/references/from-resource")
+async def create_reference_from_resource(
+    body: dict = Body(...),
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """引用已有资源池行，不重复执行 GitHub 识别。"""
+    import resource_store
+
+    raw_id = body.get("resource_id")
+    try:
+        resource_id = int(raw_id)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "invalid_resource_id") from None
+    resource = await resource_store.get_resource(resource_id)
+    if not resource:
+        raise HTTPException(404, "resource_not_found")
+    if str(resource.get("status") or "") != "published":
+        raise HTTPException(409, "resource_not_published")
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    try:
+        reference = await resource_store.create_reference(
+            team_id=team_id,
+            resource_id=resource_id,
+            params=params,
+            display_name=str(resource.get("display_name") or resource.get("name") or ""),
+            description=str(resource.get("description") or ""),
+            version=str(resource.get("version") or ""),
+            created_by=str(user.id),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _envelope(reference, "已引用")
+
+
 @router.post("/references/from-github")
 async def create_reference_from_github(
     body: dict = Body(...),
