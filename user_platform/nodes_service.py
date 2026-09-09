@@ -497,9 +497,11 @@ def render_install_script(
     # _collect_install_assets 里指向同一份，取 linux/amd64 即代表全体；一个 URL
     # 一个 sha 烘焙进脚本，不再按平台分列 RT_URL_*。
     rt_entry = runtime_assets.get(("linux", "amd64")) or runtime_assets.get(("linux", "arm64")) or {}
+    q_rt_url = _sh_squote(str(rt_entry.get("url") or ""))
+    q_rt_sha = _sh_squote(str(rt_entry.get("sha256") or ""))
     rt_lines = "\n".join([
-        f'RT_URL={_sh_squote(str(rt_entry.get("url") or ""))}',
-        f'RT_SHA={_sh_squote(str(rt_entry.get("sha256") or ""))}',
+        f'RT_URL={q_rt_url}',
+        f'RT_SHA={q_rt_sha}',
     ])
     docker_exec_lines = _platform_lines("linux", execution_assets)
     docker_mgmt_lines = _platform_lines("linux", management_assets, prefix="MGMT_")
@@ -552,6 +554,9 @@ download() {{
 # version covers that platform.
 {docker_exec_lines}
 {docker_mgmt_lines}
+# Universal runtime archive is baked into the image on the first build.
+RT_URL={q_rt_url}
+RT_SHA={q_rt_sha}
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is required for the {method} method" >&2
@@ -575,6 +580,10 @@ if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMA
     echo "error: 当前没有支持 linux/$arch 的节点发行版本，请在市场管理页上传该平台版本" >&2
     exit 1
   fi
+  if [ -z "$RT_URL" ]; then
+    echo "error: 当前没有已发布的 agent-compose runtime，无法构建完整节点镜像" >&2
+    exit 1
+  fi
 
   build_dir="$(mktemp -d)"
   trap 'rm -rf "$build_dir"' EXIT
@@ -582,12 +591,26 @@ if [ "${{AGENT_COMPOSE_NODE_REBUILD:-}}" = "1" ] || ! docker image inspect "$IMA
   echo "downloading node binaries (linux/$arch) ..."
   download "$exec_url" "$build_dir/node-execution"
   download "$mgmt_url" "$build_dir/agent-compose-node-management"
+  # 镜像 bake runtime：Dockerfile 会把通用 node-runtime.tar.gz 解压进镜像 state 目录并
+  # 装齐编辑器 CLI，执行节点首次注册即带 runtime_version/providers，不卡审批门禁。
+  # 与二进制同一条 download()（同代理同镜像源），校验失败即中止 build。
+  echo "downloading agent-compose runtime (universal) ..."
+  download "$RT_URL" "$build_dir/node-runtime.tar.gz"
+  if [ -n "$RT_SHA" ]; then
+    # docker 形态只在 Linux 宿主机构建，sha256sum 必有（standalone 的 portable
+    # sha256() 定义在本分支之后，这里直接用）。
+    _rt_actual="$(sha256sum "$build_dir/node-runtime.tar.gz" | awk '{{print $1}}')"
+    if [ "$_rt_actual" != "$RT_SHA" ]; then
+      echo "error: agent-compose runtime 下载校验失败 ($_rt_actual != $RT_SHA)" >&2
+      exit 1
+    fi
+  fi
   # Dockerfile/entrypoint are served by ai-lubricant (not GitHub release assets),
   # so they deliberately stay direct to BASE; the proxy only routes GitHub.
   curl -fsSL "$BASE/api/v1/public/nodes/docker/Dockerfile" -o "$build_dir/Dockerfile"
   curl -fsSL "$BASE/api/v1/public/nodes/docker/entrypoint.sh" -o "$build_dir/entrypoint.sh"
 
-  echo "building node image $IMAGE ..."
+  echo "building node image $IMAGE (bakes runtime + editor CLIs; first build may take minutes) ..."
   docker build -t "$IMAGE" "$build_dir"
   rm -rf "$build_dir"
   trap - EXIT
@@ -1405,9 +1428,11 @@ class NodesService:
         做 xcodebuild 探测，已装则 ok，未装则 ack 带上「为什么不能自动装 + 手动
         步骤」的原因，前端原样展示。
 
-        nodejs 的下载 URL 由服务端按节点上报的 os/arch 拼（
-        ``agent_compose_nodejs_*`` 配置版本与镜像）；节点用自己绑定的出口代理
-        拉归档。sha256 留空——节点端会顺手抓同目录 SHASUMS256.txt 校验。
+        nodejs 的下载地址不再凭命名规则拼接（Go 的 GOARCH 是 amd64，Node 官方
+        归档叫 x64，拼出来必 404），而是调镜像真实清单解析：拉
+        ``{mirror}/v{version}/SHASUMS256.txt``（nodejs.org/npmmirror 布局一致
+        的权威文件列表），按节点 os/arch 挑出确实存在的归档名并取 sha256
+        （节点端就不再抓 SHASUMS 兜底）。解析经节点将使用的同一条代理路线。
         """
         node = await self.get_node_if_exists(node_id)
         if node is None:
@@ -1427,7 +1452,7 @@ class NodesService:
 
         # 没显式传代理就用节点常驻绑定；再空才直连（与 upgrade_node 同规则）。
         chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")
-        from node_upgrade_targets import resolve_proxy
+        from node_upgrade_targets import UpgradeTargetError, resolve_nodejs_asset, resolve_proxy
 
         try:
             proxy_fields = await resolve_proxy(chosen_proxy_id)
@@ -1438,18 +1463,14 @@ class NodesService:
         mirror = (config.settings.agent_compose_nodejs_mirror or "https://nodejs.org/dist").rstrip("/")
         if not version or not mirror:
             raise NodesServiceError("failed_precondition", "服务端未配置 Node.js 版本/镜像")
-        # nodejs.org 命名：linux/darwin 用 node-vX-os-arch.tar.gz（顶层包一层目录）；
-        # Windows 是 node-vX-win-arch.zip（归档根即安装根）。
-        if os_name == "windows":
-            archive = f"node-v{version}-win-{arch}.zip"
-        elif os_name in ("linux", "darwin"):
-            archive = f"node-v{version}-{os_name}-{arch}.tar.gz"
-        else:
-            raise NodesServiceError("invalid_argument", f"不支持在 {os_name} 节点上安装 Node.js")
+        try:
+            asset = await resolve_nodejs_asset(mirror, version, os_name, arch, proxy_fields)
+        except UpgradeTargetError as exc:
+            raise NodesServiceError("invalid_argument", str(exc)) from exc
         target = {
             "target_version": version,
-            "download_url": f"{mirror}/v{version}/{archive}",
-            "sha256": "",
+            "download_url": asset["download_url"],
+            "sha256": asset["sha256"],
             **proxy_fields,
         }
         client = get_local_node_client()
