@@ -2619,8 +2619,7 @@ async def reprobe_leaderboard_item(
     仅浏览(空 type)时只刷新探针证据不重派生形态。
     """
     import marketplace_leaderboard_store as store
-    from . import leaderboard_probe
-    from . import github_recognize
+    from .. import github_recognize
 
     row = await store.get_item(item_id)
     if row is None:
