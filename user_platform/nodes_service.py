@@ -1444,11 +1444,12 @@ class NodesService:
             raise NodesServiceError("invalid_argument", "节点尚未上报 os/arch，无法选择安装方式")
 
         if tool == "xcode":
-            # 检测型：仅 macOS 节点可检，无归档 target，也不需要代理。
+            # 异步任务模式（2026-09 定稿）：解析 xcodereleases 目录 → .xip 直链
+            # → 下发 HostToolJob 帧，节点后台下载/解压/激活，进度经事件帧轮询。
+            # 旧的同步 InstallHostTool 检测仍可用，但不再是主入口。
             if os_name != "darwin":
                 raise NodesServiceError("invalid_argument", "Xcode 仅可安装在 macOS 节点上")
-            client = get_local_node_client()
-            return await client.install_host_tool(node_id, tool, target=None)
+            return await self.start_xcode_install_job(node_id, proxy_config_id=proxy_config_id)
 
         # 没显式传代理就用节点常驻绑定；再空才直连（与 upgrade_node 同规则）。
         chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")
@@ -1475,6 +1476,79 @@ class NodesService:
         }
         client = get_local_node_client()
         return await client.install_host_tool(node_id, tool, target=target)
+
+    # ── 异步 Xcode 安装任务（xcodereleases 目录解析 + HostToolJob 帧下发） ──────
+
+    async def start_xcode_install_job(
+        self, node_id: str, *, target_version: str = "", proxy_config_id: str = ""
+    ) -> dict:
+        """启动一次 Xcode 自动安装任务（异步任务模式，立即返回 job_id）。
+
+        版本与 .xip 直链在服务端解析（xcodereleases.com 目录，TTL 缓存）：
+        target_version 为空时取配置默认（XCODE_TARGET_VERSION，默认 latest =
+        最新非 beta 且兼容节点 macOS 的版本）。代理选择与 nodejs 安装同规则：
+        显式 proxy_config_id > 节点常驻绑定 > 直连。job_id 由数据侧铸造
+        （前缀 htj-），节点受理 ack 后立刻返回，进度/结果走事件与 result 帧，
+        前端用 get_xcode_install_job 轮询、cancel_xcode_install_job 取消。
+        """
+        node = await self.get_node_if_exists(node_id)
+        if node is None:
+            raise NodesServiceError("not_found", f"节点 {node_id} 不存在")
+        caps = node.get("capabilities") or {}
+        if str(caps.get("os") or "").strip().lower() != "darwin":
+            raise NodesServiceError("invalid_argument", "Xcode 仅可安装在 macOS 节点上")
+
+        chosen_proxy_id = (proxy_config_id or "").strip() or str(node.get("proxy_config_id") or "")
+        from node_upgrade_targets import resolve_proxy
+        from . import xcode_releases
+
+        try:
+            proxy_fields = await resolve_proxy(chosen_proxy_id)
+        except Exception as exc:
+            raise NodesServiceError("invalid_argument", str(exc)) from exc
+
+        desired = (target_version or "").strip() or str(
+            config.settings.xcode_target_version or "latest"
+        )
+        try:
+            target = await xcode_releases.resolve(desired, proxy_fields=proxy_fields)
+        except xcode_releases.XcodeReleasesError as exc:
+            raise NodesServiceError("invalid_argument", str(exc)) from exc
+
+        job_id = f"htj-{uuid.uuid4().hex[:12]}"
+        client = get_local_node_client()
+        result = await client.start_host_tool_job(
+            node_id,
+            job_id,
+            tool="xcode",
+            target_version=target["target_version"],
+            download_url=target["download_url"],
+            download_size_bytes=int(target.get("download_size_bytes") or 0),
+            sha256="",
+            timeout_seconds=0,
+            **proxy_fields,
+        )
+        return {
+            "node_id": node_id,
+            "job_id": job_id,
+            "status": result.get("status") or "accepted",
+            "target_version": target["target_version"],
+            "download_url": target["download_url"],
+            "download_size_bytes": target.get("download_size_bytes") or 0,
+            "requires_macos": target.get("requires_macos") or "",
+            "beta": bool(target.get("beta")),
+            "stale": bool(target.get("stale")),
+        }
+
+    async def get_xcode_install_job(self, node_id: str, job_id: str) -> dict:
+        """轮询 Xcode 安装任务快照（控制面内存快照，转发）。"""
+        client = get_local_node_client()
+        return await client.get_host_tool_job_status(node_id, job_id)
+
+    async def cancel_xcode_install_job(self, node_id: str, job_id: str) -> dict:
+        """请求取消运行中的 Xcode 安装任务（节点在阶段边界协作取消）。"""
+        client = get_local_node_client()
+        return await client.cancel_host_tool_job(node_id, job_id)
 
     # ── 共享环境：node_server 只做「下发 + 回报磁盘事实」，不持台账 ──────────────
     # 用户级台账（哪些环境、各自的资源集）在 environment_service，这里只把

@@ -505,6 +505,49 @@ async def admin_install_node_host_tool(
     )
 
 
+# ── 异步 Xcode 安装任务（host-tools/xcode/jobs 三件套；与 sync install 并存） ──
+
+@admin_router.post("/nodes/{node_id}/host-tools/xcode/jobs")
+async def admin_start_node_xcode_install(
+    node_id: str, request: Request, _: User = Depends(_require_admin)
+) -> dict:
+    """启动一次 Xcode 自动安装任务，立即返回 job_id（节点后台执行）。
+
+    body 可选 target_version（"latest" 或显式版本号）与 proxy_config_id；
+    缺省取配置默认。进度用 GET .../jobs/{job_id} 轮询，取消用 POST cancel。
+    """
+    body: dict = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.start_xcode_install_job(
+            node_id,
+            target_version=str(body.get("target_version") or ""),
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
+@admin_router.get("/nodes/{node_id}/host-tools/xcode/jobs/{job_id}")
+async def admin_get_node_xcode_install(
+    node_id: str, job_id: str, _: User = Depends(_require_admin)
+) -> dict:
+    """轮询 Xcode 安装任务快照（stage/percent/字节/日志尾/终态）。"""
+    return await _guard(nodes_service.get_xcode_install_job(node_id, job_id))
+
+
+@admin_router.post("/nodes/{node_id}/host-tools/xcode/jobs/{job_id}/cancel")
+async def admin_cancel_node_xcode_install(
+    node_id: str, job_id: str, _: User = Depends(_require_admin)
+) -> dict:
+    """请求取消运行中的 Xcode 安装任务（节点在阶段边界协作取消）。"""
+    return await _guard(nodes_service.cancel_xcode_install_job(node_id, job_id))
+
+
 @admin_router.post("/nodes/{node_id}/editors/{editor}/upgrade")
 async def admin_upgrade_node_editor(
     node_id: str, editor: str, _: User = Depends(_require_admin)
