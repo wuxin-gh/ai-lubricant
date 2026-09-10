@@ -364,7 +364,7 @@ async def _create_plugin_import(
         await resource.save(update_fields=["is_deleted", "updated_at"])
         await repo.save(update_fields=["is_deleted", "updated_at"])
         raise
-    return _plugin_dict(resource)
+    return _plugin_dict(resource, repo)
 
 
 @skill_router.get("")
@@ -613,7 +613,8 @@ async def update_plugin(plugin_id: str, payload: ResourcePatch, user: User = Dep
     for key, value in payload.model_dump(exclude_none=True).items():
         setattr(row, key, value)
     await row.save()
-    return _plugin_dict(row)
+    repo = await AgentPluginRepo.get_or_none(id=row.repo_id)
+    return _plugin_dict(row, repo)
 
 
 @plugin_router.delete("/{plugin_id}")
