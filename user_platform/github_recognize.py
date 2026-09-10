@@ -299,6 +299,12 @@ def build_skills_collection_manifest(
             "path": str(entry.get("path") or "").strip().strip("/"),
             "entry": str(entry.get("entry") or "SKILL.md"),
         }
+        # 子技能描述（SKILL.md frontmatter description）：探针已抓到，但这里必须
+        # 显式带进来——否则集合展开的子技能卡片只能显示 path，读不出该技能
+        # 到底是干什么的。
+        sub_desc = str(entry.get("description") or "").strip()
+        if sub_desc:
+            clean["description"] = sub_desc
         if entry.get("editors"):
             clean["editors"] = [str(e) for e in entry["editors"]]
         if clean["name"] and clean["path"] not in ("", None):

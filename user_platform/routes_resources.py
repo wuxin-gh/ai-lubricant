@@ -304,6 +304,9 @@ async def create_reference_from_github_v2(
                     "name": str(e.get("name") or ""),
                     "path": str(e.get("path") or "").strip("/"),
                     "entry": str(e.get("entry") or "SKILL.md"),
+                    # 子技能描述（frontmatter）随集合入池：展开勾选时卡片显示描述而非路径。
+                    **({"description": str(e.get("description") or "").strip()}
+                       if str(e.get("description") or "").strip() else {}),
                 }
                 for e in entries
             ],
