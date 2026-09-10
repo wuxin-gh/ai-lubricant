@@ -272,14 +272,15 @@ async def resolve_reference_specs(
     v2_visible: list[dict] | None = None
 
     async def _load_v2_visible() -> list[dict]:
-        """新表（统一资源池）可见引用；skill 收 skill+skills 集合并集。懒加载一次。"""
+        """新表（统一资源池）可见引用；skill 收 skill+skills+plugin 容器并集。懒加载一次。"""
         nonlocal v2_visible
         if v2_visible is None:
             import resource_store
 
             is_admin = await _team_is_admin(user_id, team_id)
             rows: list[dict] = []
-            types = ("skill", "skills") if resource_type == "skill" else (resource_type,)
+            # skill 通道混排：单 skill + 存量 skills 集合 + plugin 容器（带 entries）。
+            types = ("skill", "skills", "plugin") if resource_type == "skill" else (resource_type,)
             for t in types:
                 rows.extend(await resource_store.visible_references(
                     user_id, team_id, resource_type=t, is_admin=is_admin,
@@ -347,10 +348,10 @@ async def resolve_reference_specs(
         resource = manifest.get("resource") if isinstance(manifest.get("resource"), dict) else {}
         name = str(manifest.get("name") or reference.get("name") or reference["market_id"])
         if resource_type == "skill":
-            # 技能集合（type=skills / manifest.entries 在场）：一条引用展开成 N 个子
-            # 技能 spec。子技能名 ``repo_full_name/entry_name`` 跨仓库不冲突，也是
-            # 任务期 activeSkills 勾选的稳定标识。绑定可带 ``entries``（第二期的任务
-            # 勾选）按名过滤；环境同步/编辑器等不带 → 全量（= 引用整个集合）。
+            # 插件容器（manifest.entries 在场，含存量 skills 集合引用）：一条引用
+            # 展开成 N 个子技能 spec。子技能名 ``repo_full_name/entry_name`` 跨仓库
+            # 不冲突，也是任务期 activeSkills 勾选的稳定标识。绑定可带 ``entries``
+            # （任务期勾选）按名过滤；环境同步/编辑器等不带 → 全量。
             collection_entries = manifest.get("entries")
             if isinstance(collection_entries, list) and collection_entries:
                 wanted = {str(e) for e in binding.get("entries") or [] if str(e).strip()}
@@ -398,6 +399,30 @@ async def resolve_reference_specs(
                     pass
             resolved.append(spec)
         elif resource_type == "plugin":
+            # 容器插件（manifest.entries 在场）：与技能集合同一展开逻辑——技能勾选
+            # 按子技能 git clone；无 entries 的纯 zip 插件走 download_url 整包。
+            collection_entries = manifest.get("entries")
+            if isinstance(collection_entries, list) and collection_entries:
+                wanted = {str(e) for e in binding.get("entries") or [] if str(e).strip()}
+                base_url = manifest.get("source_url") or resource.get("url") or ""
+                base_ref = resource.get("ref") or ""
+                repo_url = str(base_url).split(".git", 1)[0].rstrip("/")
+                repo_short = repo_url.rsplit("/", 2)[-2:]
+                repo_label = "/".join(repo_short) if len(repo_short) == 2 else str(reference.get("name") or "")
+                for entry in collection_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_name = str(entry.get("name") or "")
+                    if wanted and entry_name not in wanted:
+                        continue
+                    resolved.append({
+                        "name": f"{repo_label}/{entry_name}" if repo_label else entry_name,
+                        "source": resource.get("source") or "github",
+                        "url": base_url,
+                        "path": str(entry.get("path") or ""),
+                        "ref": base_ref,
+                    })
+                continue
             resolved.append({
                 "name": name,
                 "url": manifest.get("download_url") or resource.get("url") or manifest.get("source_url") or "",
