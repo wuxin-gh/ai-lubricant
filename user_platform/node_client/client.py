@@ -233,6 +233,19 @@ class NodeClient:
             timeout=NODE_LONG_RPC_TIMEOUT,
         )
 
+    async def refresh_node_labels(self, node_id: str) -> dict[str, Any]:
+        """RefreshNodeLabels：让在线节点重新探测全部能力标签并回传快照。
+
+        节点侧重跑注册时同一套探测（编辑器/host tool 版本、机器信息、
+        运维者标签），控制面 ack 窗口 45s（探测预算 30s + 往返余量）；
+        这里用长超时覆盖，避免全局 30s 先掐断报假 503。
+        """
+        return await self._rpc(
+            "RefreshNodeLabels",
+            {"nodeId": node_id},
+            timeout=NODE_LONG_RPC_TIMEOUT,
+        )
+
     async def install_host_tool(
         self, node_id: str, tool: str, *, target: dict | None = None
     ) -> dict[str, Any]:
