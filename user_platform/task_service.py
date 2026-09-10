@@ -1622,6 +1622,11 @@ class TaskService:
                     session["activeSkills"] = [str(s) for s in active_skills if str(s).strip()]
                 if isinstance(active_plugins, list) and active_plugins:
                     session["activePlugins"] = [str(s) for s in active_plugins if str(s).strip()]
+        # Platform-level task prompt (all env tiers). The node writes it to
+        # stateRoot/agents/system-prompts/system-prompt.txt; the runtime splices
+        # it into the provider's systemContext every turn (hot-switch, no
+        # restart). Empty = no prompt injected (the node skips the write).
+        session["systemPrompt"] = str(cfg.get("system_prompt") or "")
         # Internal callers (webhook review, issue workflow) may attach a reviewed
         # capability bundle. Public CreateTaskReq does not expose these underscore
         # keys, so an API client cannot inject arbitrary skill/MCP endpoints.
@@ -1834,7 +1839,18 @@ class TaskService:
                         current.id, existing,
                     )
                 else:
-                    if isinstance(probe_ack, dict) and probe_ack.get("ok") is False:
+                    # ``ok=false`` is the proto3 bool default, so Connect JSON
+                    # (json_format.MessageToDict, omitting zero-value fields)
+                    # serializes a not-ok ack as ``{"error": ...}`` with NO ``ok``
+                    # key. A ``is False`` check never fires on that body, the dead
+                    # handle is trusted as healthy, and the next turn is sent to a
+                    # session the node already dropped ("session input dropped:
+                    # unknown session") — the message row sticks at ``dispatching``,
+                    # the task at ``processing``, and the page spins "generating"
+                    # forever. Treat anything that is not an explicit ``ok=true``
+                    # as stale: the non-default ``true`` is always present on the
+                    # wire, so a live ack still short-circuits here.
+                    if isinstance(probe_ack, dict) and probe_ack.get("ok") is not True:
                         stale_handle = True
                         logger.info(
                             "[user-platform] task {} handle {} stale (node ack not ok: {}); re-dispatching",
@@ -2504,6 +2520,30 @@ class TaskService:
                     if isinstance(value, list) else [],
                 )
                 changed.append(key)
+        # 编辑技能/插件勾选 → 同步 config_snapshot.active_skills/active_plugins。
+        # 创建时（见 create_task）写了一次 active_skills/active_plugins，之后编辑
+        # 只改 skill_config/plugin_config 列、不更新 config_snapshot，导致重启重派
+        # 拿到的是旧名单。这里从新落库的 skill_config/plugin_config 提取名字写回
+        # （spec 的 "name" 即节点侧 activeSkills 的稳定标识，见 resolve_reference_specs）。
+        # 空列表 = 不收窄 = 全量（与 _build_session shared/system 分支语义一致）；
+        # isolated 任务也写，只是该档不读 active_*。仅在对应字段传入时更新，否则不
+        # 动 config_snapshot，避免覆盖 reasoning_effort 等其他键的并发改动。
+        if "skill_config" in fields or "plugin_config" in fields:
+            snapshot = dict(task.config_snapshot or {}) if isinstance(task.config_snapshot, dict) else {}
+            if "skill_config" in fields:
+                snapshot["active_skills"] = [
+                    str(s.get("name"))
+                    for s in (task.skill_config or [])
+                    if isinstance(s, dict) and str(s.get("name") or "").strip()
+                ]
+            if "plugin_config" in fields:
+                snapshot["active_plugins"] = [
+                    str(s.get("name"))
+                    for s in (task.plugin_config or [])
+                    if isinstance(s, dict) and str(s.get("name") or "").strip()
+                ]
+            task.config_snapshot = snapshot
+            changed.append("config_snapshot")
         resync: dict[str, list[str]] = {"applied": [], "failed": [], "skipped": []}
         if changed:
             changed.append("updated_at")
