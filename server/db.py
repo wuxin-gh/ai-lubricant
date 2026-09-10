@@ -1522,7 +1522,7 @@ class PostgresClient:
             # ON CONFLICT (source) DO UPDATE），只留最新一次，不无限增长。
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS marketplace_sync_runs (
-                    source VARCHAR(40) PRIMARY KEY,  -- agent-leaderboard|agency-agents|agency-agents-zh|agentscope
+                    source VARCHAR(40) PRIMARY KEY,  -- agent-leaderboard|agency-agents|agency-agents-zh|agentscope|skillhub
                     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     finished_at TIMESTAMPTZ,
                     ok BOOLEAN,                     -- NULL=进行中
@@ -2588,6 +2588,33 @@ class PostgresClient:
                     ALTER TABLE builtin_tool_tokens
                         ADD CONSTRAINT builtin_tool_tokens_target_exclusive_check
                         CHECK (resource_id IS NULL OR service_id IS NULL);
+                END $$;
+            """)
+            # target_type 白名单扩 'task'：任务级 MCP identity token 走
+            # target_type='task' + target_id=task.id，网关 resolve_identity_to_principal
+            # 按 task → tasks.mcp_user_id 反查 principal 收口判权（替代旧 "agent"
+            # 类型装 task id 的 hack）。建表时这条 CHECK 还没有 'task'，已部署库的
+            # 旧约束拒绝写入——task_service._principal_mcp_specs 里 issue_token 整条
+            # 链路（签发 → 网关反查）都认 'task'，唯独 DB CHECK 是半成品。CREATE IF
+            # NOT EXISTS 不更新存量约束，幂等 drop+add 成最新列表。
+            await conn.execute("""
+                DO $$ BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.table_constraints
+                        WHERE table_name = 'builtin_tool_tokens'
+                          AND constraint_name = 'builtin_tool_tokens_target_type_check'
+                          AND pg_get_constraintdef(
+                                (SELECT oid FROM pg_constraint
+                                 WHERE conrelid = 'builtin_tool_tokens'::regclass
+                                   AND conname = 'builtin_tool_tokens_target_type_check')
+                              ) NOT LIKE '%task%'
+                    ) THEN
+                        ALTER TABLE builtin_tool_tokens
+                            DROP CONSTRAINT builtin_tool_tokens_target_type_check;
+                        ALTER TABLE builtin_tool_tokens
+                            ADD CONSTRAINT builtin_tool_tokens_target_type_check
+                            CHECK (target_type IN ('agent', 'node', 'user', 'external', 'task'));
+                    END IF;
                 END $$;
             """)
 
