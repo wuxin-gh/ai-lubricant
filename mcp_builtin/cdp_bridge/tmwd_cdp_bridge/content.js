@@ -282,6 +282,47 @@ async function handle(el) {
     });
   }
 
+  // --- 等桥接连上（重试按钮在桥接断开时的体验）---
+  // 点「重试」时若桥接未连上（SW 刚被这次点击唤醒、connectWS 还在握手，或服务端
+  // 还没回来），立刻发请求只会被「连接未就绪」吃掉——用户看到的就是「点了没反应」。
+  // waitForBridgeReady 让这次点击变成「等重连，连上自动续跑」；轮询为主，
+  // bridge_status_push 的 connected 广播到达时立即唤醒，避免干等下一个轮询点。
+  const _bridgeReadyWaiters = [];
+  function notifyBridgeReady() {
+    const waiters = _bridgeReadyWaiters.splice(0);
+    for (const fn of waiters) { try { fn(); } catch (_) { /* ignore */ } }
+  }
+  function bridgeConnected() {
+    return getBridgeStatus().then((status) => !!(status && status.connected)).catch(() => false);
+  }
+  function waitForBridgeReady(timeoutMs = 30000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const started = Date.now();
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        // 无论以何种方式结束都摘掉广播唤醒钩子，防泄漏。
+        const i = _bridgeReadyWaiters.indexOf(onReady);
+        if (i >= 0) _bridgeReadyWaiters.splice(i, 1);
+        resolve(value);
+      };
+      const onReady = () => finish(true);
+      const stopWaiting = () => finish(false);
+      const poll = async () => {
+        if (!state.open || state.sending) { stopWaiting(); return; }
+        if (await bridgeConnected()) { onReady(); return; }
+        if (Date.now() - started >= timeoutMs) { stopWaiting(); return; }
+        timer = setTimeout(poll, 2000);
+      };
+      _bridgeReadyWaiters.push(onReady);
+      // 先给 SW 半秒（这次点击本身可能就是唤醒源，连接刚起）；之后 2s 一查。
+      timer = setTimeout(poll, 500);
+    });
+  }
+
   // 接收 background 转发的对话回帧。
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.cmd !== 'chat_frame' || !msg.data) return;
@@ -296,6 +337,8 @@ async function handle(el) {
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.cmd !== 'bridge_status_push' || !msg.status) return;
     updateBridgeIndicator(msg.status);
+    // 连上：先唤醒所有「等桥接」的等待者（重试按钮的自动续跑），再走面板恢复。
+    if (msg.status.connected) notifyBridgeReady();
     // SW 刚连上：若面板开着但还没会话内容，触发 openFlow 重拉 agents 并恢复
     // 上次会话。若此刻已有一个 openFlow 在跑（_resuming=true），挂起 _pendingResume，
     // 那个 openFlow 跑完的 finally 会据此再跑一次——避免"加载时 SW 没连→空
@@ -376,8 +419,14 @@ async function handle(el) {
       // 不带 tabId：background 用 sender.tab.id 即当前标签页。
       chrome.runtime.sendMessage({ cmd, reqId, ...payload }, (resp) => {
         if (!resp || !resp.ok) {
-          onEvent({ type: 'error', message: (resp && resp.error) || '连接未就绪，请检查 Ai Lubricant 服务与客户端 Token' });
-          done({ type: 'error', message: (resp && resp.error) || 'channel unavailable' });
+          // background 的内部错误原文是英文（'bridge websocket is not authenticated'），
+          // 直接透传进气泡对用户不可读——统一翻成面板口径的中文。
+          const raw = (resp && resp.error) || '';
+          const text = raw === 'bridge websocket is not authenticated'
+            ? '桥接连接已断开，请稍后重试'
+            : (raw || '连接未就绪，请检查 Ai Lubricant 服务与客户端 Token');
+          onEvent({ type: 'error', message: text });
+          done({ type: 'error', message: text });
         }
       });
     });
@@ -1815,14 +1864,36 @@ async function handle(el) {
 
   // 重试最后一条失败的 assistant 消息。
   //
-  // 两条路径，取决于服务端到底有没有这轮对话：
+  // 三条路径，取决于服务端到底有没有这轮对话：
   // - 有 conversationId → chat_retry，服务端复用同一条消息、用上一条 user 消息重跑。
   // - 没有 → 这轮在建连阶段就失败了（连接超时那类），服务端既没有会话也没有消息行，
   //   chat_retry 无从下手；此时按首发重发原来那句 user 文本。之前这里直接 return，
   //   于是按钮点了没有任何请求发出。
+  // - 桥接断开/SW 刚被唤醒：先等重连再继续（waitForBridgeReady），否则这次点击会被
+  //   「连接未就绪」吃掉——面板上表现为「点了重试没反应」，只能再点一次碰运气。
+  let _bridgeRetryWaiting = false;
   async function onRetry(message) {
-    if (state.sending || !message) return;
+    if (state.sending || !message || _bridgeRetryWaiting) return;
     if (message.role !== 'assistant' || message.status !== 'error') return;
+    const convAtClick = state.conversationId;
+
+    // 桥接未连上：等重连后续跑这次重试，等待期间 hint 提示；面板关闭/用户先发了
+    // 新消息/切了会话则放弃（waitForBridgeReady 内部按 state.open/sending 判定）。
+    // 60s 上限：Chrome ≥120 把 chrome.alarms 最小间隔钳到 30s，SW 挂起后的
+    // probe 重连一个周期就要 ~30s，30s 上限会在重连前一瞬超时。
+    if (!(await bridgeConnected())) {
+      if (_bridgeRetryWaiting) return;
+      _bridgeRetryWaiting = true;
+      els.hint.textContent = '桥接连接断开，等待重连后自动重试…';
+      const ready = await waitForBridgeReady(60000);
+      _bridgeRetryWaiting = false;
+      if (!state.open || state.sending || state.conversationId !== convAtClick) { els.hint.textContent = ''; return; }
+      if (!ready) {
+        els.hint.textContent = '桥接连接未恢复，请稍后再点重试';
+        return;
+      }
+      els.hint.textContent = '';
+    }
 
     if (!state.conversationId) {
       // 原始 user 文本取该 assistant 之前最近的一条 user 消息。
@@ -1841,6 +1912,12 @@ async function handle(el) {
     let messageId = message.id;
     if (messageId == null) {
       const data = await sendChat('chat_load_conversation', { conversationId: state.conversationId }, () => {});
+      // 回查失败（桥接抖动/服务端 5xx）与「确实没有可重试的消息」要分开：
+      // 前者把原因写进 hint，别再误导成「找不到可重试的消息」。
+      if (data && data.type === 'error') {
+        els.hint.textContent = data.message || '会话回查失败，请稍后重试';
+        return;
+      }
       const rows = (data && data.messages) || [];
       for (let i = rows.length - 1; i >= 0; i -= 1) {
         if (rows[i].role === 'assistant' && rows[i].status === 'error') { messageId = rows[i].id; break; }
