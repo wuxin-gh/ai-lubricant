@@ -211,7 +211,14 @@ async def sync_skillhub(
                     display = str(it.get("name") or "").strip() or name or slug
                     version = str(it.get("version") or "").strip() or DEFAULT_VERSION
                     stars = int(it.get("stars") or 0)
-                    homepage = str(it.get("homepage") or "").strip() or f"https://skillhub.cn/skills/{quote_plus(slug)}"
+                    # 项目跳转：站点详情路径 /skills/{namespace.handle}/{slug}（无命名空间
+                    # 则 /skills/{slug}），与站点 SPA 路由一致。API 的 homepage 字段是
+                    # api.skillhub.cn 域（浏览器打开 405），不能用作跳转链接。
+                    ns_handle = str(ns.get("handle") or "").strip()
+                    repo_url = (
+                        f"https://skillhub.cn/skills/{quote_plus(ns_handle)}/{quote_plus(slug)}"
+                        if ns_handle else f"https://skillhub.cn/skills/{quote_plus(slug)}"
+                    )
                     _log("upsert", f"[{idx}/{total}] {slug}：写入候选池（分类={category or '未分类'}）")
                     await lb_store.upsert_item({
                         # 本源 install_spec 从当轮 zip 确定性派生，恒为新鲜识别值
@@ -220,7 +227,7 @@ async def sync_skillhub(
                         "source": "skillhub",
                         "board": "skills",
                         "repo_full_name": f"skillhub/{code}",
-                        "repo_url": homepage,
+                        "repo_url": repo_url,
                         "description": summary,
                         "stars": stars,
                         "forks": 0,
@@ -247,7 +254,7 @@ async def sync_skillhub(
                             "source": "skillhub",
                             "board": "skills",
                             "repo_full_name": f"skillhub/{code}",
-                            "repo_url": homepage,
+                            "repo_url": repo_url,
                             "description": summary,
                             "raw": it,
                         },

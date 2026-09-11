@@ -46,6 +46,12 @@ from .community_config import (
     public_view as community_public_view,
     update_community_config,
 )
+from .node_ip_config import (
+    get_node_ip_config_async,
+    public_view as node_ip_public_view,
+    update_node_ip_config,
+)
+from ..node_client import NodeServerUnavailable, get_local_node_client
 from .validator import (
     MARKET_EXPORT_SCHEMA,
     MARKET_INDEX_SCHEMA,
@@ -632,6 +638,56 @@ async def update_community_config_route(
         raise HTTPException(status_code=400, detail="配置必须是对象")
     config = await update_community_config(body)
     return {"ok": True, **community_public_view(config)}
+
+
+# ── 节点公网 IP 探测备份（市场管理 → 节点公网 IP tab）──────────────────────────
+# 与市场仓库无关、与「全局配置 → 节点全局」互不关联：这里只存一份备份 URL 列表，
+# 全局配置仍是节点在用的唯一真相源。挂 ``router``（非 ``admin_router``）以避开
+# ``_require_market_writable`` 门禁，仅 ``_require_admin``——与 community-config 同口径。
+
+
+async def _current_global_ip_lookup_config() -> dict[str, Any] | None:
+    """读取节点当前在用的公网 IP 探测配置（全局配置真相源），供前端 diff。
+
+    控制面不可达时返回 ``None``（节点列表/全局配置 tab 同口径降级，不抛）。
+    """
+    try:
+        client = get_local_node_client()
+        if not client.enabled:
+            return None
+        return await client.get_public_ip_lookup_config()
+    except NodeServerUnavailable:
+        return None
+    except Exception:  # noqa: BLE001 - diff 是辅助展示，控制面任何异常都降级为空
+        return None
+
+
+@router.get("/admin/node-ip-config")
+async def get_node_ip_config_route(_: User = Depends(_require_admin)) -> dict:
+    """读取节点 IP 备份 + 当前全局在用列表（``global``）供前端 diff。
+
+    ``global`` 为 ``None`` 表示控制面不可达——前端按「无法比较」处理，不阻断编辑。
+    """
+    view = node_ip_public_view(await get_node_ip_config_async())
+    view["global"] = await _current_global_ip_lookup_config()
+    return view
+
+
+@router.put("/admin/node-ip-config")
+async def update_node_ip_config_route(
+    body: dict = Body(...), _: User = Depends(_require_admin)
+) -> dict:
+    """保存节点 IP 备份（``ipv4_urls`` / ``ipv6_urls`` 各自全量替换，未传不动）。
+
+    只落市场备份 blob，**不**下发、**不**动全局配置——与全局配置 tab 互不关联。
+    要把备份导入全局配置见前端「同步市场数据」按钮（走既有 node-global PUT）。
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="配置必须是对象")
+    config = await update_node_ip_config(body)
+    view = node_ip_public_view(config)
+    view["global"] = await _current_global_ip_lookup_config()
+    return {"ok": True, **view}
 
 
 # ── admin: read ───────────────────────────────────────────────────────────────
@@ -2814,6 +2870,96 @@ async def verify_leaderboard_item(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@admin_router.get("/admin/leaderboard/items/{item_id}/download")
+async def download_leaderboard_item_route(item_id: int, _: User = Depends(_require_admin)):
+    """下载候选条目的安装数据——给管理员实测下载地址是否有效。
+
+    - skill 直接下载（direct_url，如 skillhub/agentscope zip）：服务端经
+      proxy_manager 拉上游回传（与同步同一出网链路），上游文件名优先；
+    - plugin 容器：取第一个带 download_url 的子技能；
+    - prompt：回传正文为 .md；
+    - 其余（仅浏览 / github_clone 无直链 / mcp 仓库）→ 404 说明没有可下载数据。
+    失败（上游 4xx/5xx、超时）→ 502 带上游状态，前端 toast 显示具体原因。
+    """
+    import re as _re
+    from urllib.parse import unquote as _unquote
+
+    import aiohttp as _aiohttp
+    from fastapi.responses import Response as _Response
+
+    import marketplace_leaderboard_store as store
+    from providers.proxy_manager import get_proxy_manager
+
+    item = await store.get_item(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    spec = item.get("install_spec") if isinstance(item.get("install_spec"), dict) else {}
+    skill = spec.get("skill") if isinstance(spec.get("skill"), dict) else None
+    plugin = spec.get("plugin") if isinstance(spec.get("plugin"), dict) else None
+    prompt = spec.get("prompt") if isinstance(spec.get("prompt"), dict) else None
+
+    download_url = ""
+    if skill:
+        download_url = str(skill.get("download_url") or "").strip()
+    if not download_url and plugin:
+        # 容器：取第一个带 download_url 的子技能（验证链路可用即可）
+        for entry in (plugin.get("entries") or []):
+            if isinstance(entry, dict) and str(entry.get("download_url") or "").strip():
+                download_url = str(entry["download_url"]).strip()
+                break
+
+    display = str(item.get("display_name") or item.get("name") or item.get("repo_full_name") or "item").strip()
+    safe_name = _re.sub(r'[\\/:*?"<>|\r\n]', "_", display)[:80] or "item"
+
+    if download_url:
+        manager = get_proxy_manager()
+        try:
+            resp = await manager.request(
+                url=download_url, method="GET",
+                headers={"Accept": "application/zip, application/octet-stream, */*"},
+                timeout=_aiohttp.ClientTimeout(total=180),
+                proxy_config_id=mp_config.settings.proxy_id or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"下载上游失败：{str(exc)[:200]}") from exc
+        if resp.status >= 400:
+            snippet = (await resp.read())[:300].decode("utf-8", "replace").strip()
+            raise HTTPException(
+                status_code=502,
+                detail=f"上游 HTTP {resp.status}（下载地址不可用）" + (f"：{snippet[:150]}" if snippet else ""),
+            )
+        data = await resp.read()
+        # 文件名：上游 Content-Disposition 优先，回落展示名
+        fname = safe_name + ".zip"
+        cd = resp.headers.get("Content-Disposition") or ""
+        m = _re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)\"?", cd)
+        if m:
+            try:
+                candidate = _unquote(m.group(1)).strip()
+                if candidate:
+                    fname = _re.sub(r'[\\/:*?"<>|\r\n]', "_", candidate)[:120]
+            except Exception:  # noqa: BLE001 — 文件名解析失败回落展示名
+                pass
+        return _Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    if prompt is not None:
+        content = str(prompt.get("content") or "")
+        return _Response(
+            content=content.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"'},
+        )
+
+    raise HTTPException(
+        status_code=404,
+        detail="该条目没有可直接下载的安装数据（仅浏览 / git 克隆类 / 无直链）",
+    )
 
 
 def _parse_recognize_body(body: dict) -> tuple[list[int], int | None, str]:
