@@ -441,6 +441,31 @@ async function handle(el) {
     try { chrome.storage.local.set({ [AGENT_STORAGE_KEY]: Number(id) || null }); } catch (_) { /* ignore */ }
   }
 
+  // --- ask_user 附件直链的绝对化 ---
+  // 服务端给的附件签名直链是相对路径（/agent/attachments/...），挂在本页面里会被
+  // 解析成当前网站的地址。主服务与桥接 WS 同源（同 host:port），从 background 的
+  // 桥接配置里取 ws 地址换算成 http origin 即可。面板打开时预热一次。
+  let _serverOrigin = null; // null=未取过；''=取过但没有
+  function primeServerOrigin() {
+    if (_serverOrigin !== null) return;
+    try {
+      chrome.runtime.sendMessage({ cmd: 'bridge_config_get' }, (resp) => {
+        const bridgeUrl = resp && resp.data && resp.data.bridgeUrl;
+        try {
+          _serverOrigin = new URL(String(bridgeUrl || '').replace(/^ws:/i, 'http:').replace(/^wss:/i, 'https:')).origin;
+        } catch (_) { _serverOrigin = ''; }
+      });
+    } catch (_) { _serverOrigin = ''; }
+  }
+  function absolutizeMediaUrl(src) {
+    if (!src) return '';
+    if (/^(https?:)?\/\//i.test(src)) return src;
+    // origin 还没取到（极早期事件）：返回空，渲染端降级为文件名 chip；done 后
+    // 的下一次 renderMessages 会带上已缓存的 origin 补齐图片。
+    if (!_serverOrigin) return '';
+    return _serverOrigin + src;
+  }
+
   // --- 按 tabId 的会话级持久化（整页导航后面板/会话恢复用）---
   // session_key 在网关侧是 "{client_id}:{tabId}"，导航不换 tab，key 稳定；这里按
   // tabId 存「面板是否开着 + 当前 conversationId + 选中 agent」，导航重注入后恢复。
@@ -573,6 +598,15 @@ async function handle(el) {
         .retry-hint{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--tmwd-muted);padding:3px 0}
         .msg-retry{margin-top:6px;align-self:flex-start;padding:3px 10px;font-size:12px;line-height:1.6;border:1px solid var(--tmwd-border);border-radius:6px;background:rgba(148,163,184,.1);color:var(--tmwd-fg);cursor:pointer}
         .msg-retry:hover{color:var(--tmwd-primary);border-color:var(--tmwd-primary);background:var(--tmwd-primary-soft)}
+        /* ask_user 候选答案快捷回复：一行可换行的 chip 按钮，点击即作为下一条消息发送 */
+        .q-cands{display:flex;flex-wrap:wrap;gap:6px}
+        .q-cand{padding:4px 10px;font-size:12px;line-height:1.5;border:1px solid var(--tmwd-border-strong);border-radius:999px;background:var(--tmwd-bg);color:var(--tmwd-fg);cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:all .14s ease}
+        .q-cand:hover{border-color:var(--tmwd-primary);color:var(--tmwd-primary);background:var(--tmwd-primary-soft)}
+        /* ask_user 附件：图片内联大图（点击新标签页看原图），非图片/无法直链的降级为文件名 chip */
+        .q-media{display:flex;flex-direction:column;gap:6px}
+        .q-media img{max-width:100%;max-height:240px;border:1px solid var(--tmwd-border);border-radius:9px;display:block;cursor:pointer;background:var(--tmwd-body)}
+        .q-media .qm-chip{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;max-width:100%;padding:4px 10px;font-size:11.5px;border:1px solid var(--tmwd-border);border-radius:8px;background:var(--tmwd-body);color:var(--tmwd-muted);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .q-media .qm-chip:hover{border-color:var(--tmwd-primary);color:var(--tmwd-primary)}
         .spinner{width:12px;height:12px;border:2px solid rgba(148,163,184,.35);border-top-color:#64748b;border-radius:50%;animation:tmwd-spin .7s linear infinite;flex:0 0 auto}
         @keyframes tmwd-spin{to{transform:rotate(360deg)}}
         .empty{align-self:center;margin:auto;display:flex;flex-direction:column;align-items:center;gap:12px;color:var(--tmwd-muted);text-align:center;font-size:12.5px;max-width:250px}
@@ -1069,6 +1103,7 @@ async function handle(el) {
   // 面板打开流程：拉可选 agent → 有记忆且仍可用则直接进聊天，否则进首屏选择。
   // 若本 tab 存过进行中的会话（导航重注入场景），直接恢复该会话历史。
   async function openFlow() {
+    primeServerOrigin(); // ask_user 附件直链绝对化要用主服务 origin，先预热缓存
     await refreshAgents();
     if (!state.agents.length) { showPicker(); return; }
     if (!state.selectedAgent) {
@@ -1259,6 +1294,12 @@ async function handle(el) {
             if (isLastMsg) lastStreamingTextEl = null;
           } else if (p.type === 'approval' && p.approval) {
             bubble.appendChild(renderApprovalCard(p.approval));
+            if (isLastMsg) lastStreamingTextEl = null;
+          } else if (p.type === 'candidates' && Array.isArray(p.candidates)) {
+            bubble.appendChild(renderCandidates(p.candidates));
+            if (isLastMsg) lastStreamingTextEl = null;
+          } else if (p.type === 'media' && p.media) {
+            bubble.appendChild(renderMedia(p.media));
             if (isLastMsg) lastStreamingTextEl = null;
           }
         }
@@ -1451,6 +1492,56 @@ async function handle(el) {
     return card;
   }
 
+  // ask_user 候选答案：点击直接作为下一条用户消息发送（onSend 自带 sending/
+  // agent 选择守卫；question 事件后必跟 done，sending 已复位）。
+  function renderCandidates(candidates) {
+    const wrap = document.createElement('div');
+    wrap.className = 'q-cands';
+    for (const text of candidates) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'q-cand';
+      btn.textContent = text;
+      btn.title = text;
+      btn.addEventListener('click', () => {
+        if (state.sending) return;
+        els.input.value = text;
+        onSend();
+      });
+      wrap.appendChild(btn);
+    }
+    return wrap;
+  }
+
+  // ask_user 附件：图片内联（点击新标签页看原图；页面 CSP 拦不掉顶级导航），
+  // 加载失败或无直链时降级为文件名 chip，绝不显示破图。
+  function renderMedia(m) {
+    const wrap = document.createElement('div');
+    wrap.className = 'q-media';
+    const isImg = /^image\//i.test(m.mime || '') || (!m.mime && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(m.name || ''));
+    const abs = absolutizeMediaUrl(m.src || '');
+    const chip = () => {
+      const c = document.createElement('button');
+      c.type = 'button';
+      c.className = 'qm-chip';
+      c.textContent = m.name || '附件';
+      if (abs) c.addEventListener('click', () => { try { window.open(abs, '_blank', 'noopener'); } catch (_) { /* ignore */ } });
+      wrap.appendChild(c);
+    };
+    if (isImg && abs) {
+      const img = document.createElement('img');
+      img.alt = m.name || '附件图片';
+      img.loading = 'lazy';
+      img.addEventListener('click', () => { try { window.open(abs, '_blank', 'noopener'); } catch (_) { /* ignore */ } });
+      img.addEventListener('error', () => { wrap.innerHTML = ''; chip(); });
+      img.src = abs;
+      wrap.appendChild(img);
+    } else {
+      chip();
+    }
+    return wrap;
+  }
+
   function resolveApproval(approval, result) {
     approval.state = 'resolving';
     renderMessages();
@@ -1560,7 +1651,10 @@ async function handle(el) {
         // id = agent_loop 的 tool_call_id；tool_result 回帧带同一个 id，跨轮用它精确匹配。
         const call = { id: ev.id, name: ev.name, args: typeof ev.args === 'string' ? ev.args : JSON.stringify(ev.args), status: 'running', result: undefined, index: ev.index };
         assistant.toolCalls.push(call);
-        assistant.parts.push({ type: 'tool', call });
+        // ask_user 不渲染成工具卡：它的输出（问题正文/候选/附件）由紧随其后的
+        // question 事件以「向用户提问」的形态呈现，再挂一张 ask_user JSON 工具卡
+        // 只会把同一个问题重复显示一遍。仍进 toolCalls 供 tool_result 按 id 配对。
+        if (call.name !== 'ask_user') assistant.parts.push({ type: 'tool', call });
         renderMessages();
       } else if (ev.type === 'tool_result') {
         // agent_loop 的 index 是「本轮第几个 tool_call」，跨轮会重置成 0，不能当
@@ -1580,6 +1674,37 @@ async function handle(el) {
           call = assistant.toolCalls.find((c) => c.status === 'running') || null;
         }
         if (call) { call.status = 'done'; call.result = ev.data; }
+        renderMessages();
+      } else if (ev.type === 'question') {
+        // ask_user 的提问不是普通工具调用：问题正文 + 候选答案 + 附件都要按
+        // 「Agent 向用户提问」呈现，而不是只留一张 ask_user 工具卡（历史缺陷：
+        // question 事件被完全忽略，问题正文一个字都不显示）。
+        const data = (ev.data && typeof ev.data === 'object') ? ev.data : {};
+        const q = String(data.question || ev.message || '');
+        if (q) {
+          // 正文并入消息与末段 text part（与 content 增量同型）；流式期间保持
+          // textContent，done 后由重渲染切 markdown。
+          assistant.content = (assistant.content || '') + (assistant.content ? '\n\n' : '') + q;
+          const last = assistant.parts[assistant.parts.length - 1];
+          if (last && last.type === 'text') last.text += (last.text ? '\n\n' : '') + q;
+          else assistant.parts.push({ type: 'text', text: q });
+        }
+        const cands = Array.isArray(data.candidates)
+          ? data.candidates.filter((c) => typeof c === 'string' && c.trim()) : [];
+        if (cands.length) assistant.parts.push({ type: 'candidates', candidates: cands });
+        const media = Array.isArray(data.media) ? data.media : [];
+        for (const item of media) {
+          if (!item || typeof item !== 'object') continue;
+          const src = item.kind === 'url'
+            ? String(item.url || '')
+            : absolutizeMediaUrl(String(item.content_url || ''));
+          assistant.parts.push({
+            type: 'media',
+            media: { src, name: String(item.name || ''), mime: String(item.mime_type || '') },
+          });
+        }
+        // 问题后不再有正文流式增量：末段 text 直写引用交给本次整树渲染重建。
+        assistant._lastTextEl = null;
         renderMessages();
       } else if (ev.type === 'retry') {
         assistant.retryHint = retryHintText(ev);
@@ -1859,13 +1984,24 @@ async function handle(el) {
       if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
         m.tool_calls.forEach((tc, i) => {
           const result = Array.isArray(m.tool_results) ? m.tool_results[i] : undefined;
+          const resultData = result && result.data !== undefined ? result.data : result;
           const call = {
             name: tc.name || '',
             args: typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}),
             status: tc.status || 'done',
-            result: result && result.data !== undefined ? result.data : result,
+            result: resultData,
             index: i,
           };
+          if (call.name === 'ask_user') {
+            // ask_user 不回放成普通工具卡（与实时流同口径）：问题正文已在 m.content
+            // （服务端 question 事件并入正文落库），这里只补候选快捷回复与附件。
+            const q = resultData && typeof resultData === 'object' ? resultData : {};
+            const candidates = Array.isArray(q.candidates)
+              ? q.candidates.filter((c) => typeof c === 'string' && c.trim()) : [];
+            if (candidates.length) parts.push({ type: 'candidates', candidates });
+            toolCalls.push(call);
+            return;
+          }
           toolCalls.push(call);
           // 历史回放没有逐段顺序信息：工具在前、正文在后（保持旧观感）。
           parts.push({ type: 'tool', call });
@@ -1875,6 +2011,17 @@ async function handle(el) {
       // assistant 的 parts，用户正文走 m.content 兜底路径。给用户消息塞 text part 会让
       // hasTextInParts 判真却又不渲染，导致重载后用户气泡只剩「你」头、正文消失。
       if (m.content && m.role === 'assistant') parts.push({ type: 'text', text: m.content });
+      // ask_user 附件的回放载体：media 列的 attachment part 由服务端现签直链
+      // （content_url，相对路径需绝对化），url part 直接透传公网地址。
+      if (m.role === 'assistant' && Array.isArray(m.media)) {
+        for (const item of m.media) {
+          if (!item || typeof item !== 'object') continue;
+          const src = item.kind === 'url'
+            ? String(item.url || '')
+            : absolutizeMediaUrl(String(item.content_url || item.url || ''));
+          parts.push({ type: 'media', media: { src, name: String(item.name || ''), mime: String(item.mime_type || '') } });
+        }
+      }
       out.push({
         id: m.id,
         role: m.role,
