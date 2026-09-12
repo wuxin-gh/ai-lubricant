@@ -15,7 +15,12 @@ x-logging: &logging
 
 # 三个 app 服务共享同一镜像（build 一次，image 复用），以及 restart/init/日志/网络。
 x-app-base: &app-base
-  build: .
+  build:
+    context: .
+    # Docker Hub 基础镜像前缀，国内部署经 MIRROR_MODE=cn 的 DOCKER_REGISTRY_PREFIX
+    # 注入（空 = 直连 Docker Hub）。传入 Dockerfile 的 FROM 前缀化 arg。
+    args:
+      DOCKER_REGISTRY_PREFIX: "${DOCKER_REGISTRY_PREFIX:-}"
   image: ai-lubricant:${TAG:-local}
   restart: unless-stopped
   init: true
@@ -38,7 +43,8 @@ x-db-env: &db-env
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Docker Hub 前缀国内加速（MIRROR_MODE=cn 时 DOCKER_REGISTRY_PREFIX 非空）。
+    image: ${DOCKER_REGISTRY_PREFIX:-}postgres:16-alpine
     container_name: ai-lubricant-postgres
     restart: unless-stopped
     logging: *logging
@@ -63,7 +69,7 @@ services:
       - ai-lubricant-net
 
   redis:
-    image: redis:7-alpine
+    image: ${DOCKER_REGISTRY_PREFIX:-}redis:7-alpine
     container_name: ai-lubricant-redis
     restart: unless-stopped
     logging: *logging
@@ -87,7 +93,7 @@ services:
   # 与 upstream 兼容层无关：mc_* 表全在 postgres 里。默认不启动。
   # 启用：设置 CLICKHOUSE_REQUEST_PAYLOAD_ENABLED=true 后 docker compose --profile clickhouse up -d
   clickhouse:
-    image: clickhouse/clickhouse-server:24-alpine
+    image: ${DOCKER_REGISTRY_PREFIX:-}clickhouse/clickhouse-server:24-alpine
     container_name: ai-lubricant-clickhouse
     restart: unless-stopped
     logging: *logging
