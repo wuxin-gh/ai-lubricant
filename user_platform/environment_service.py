@@ -257,7 +257,8 @@ async def add_environment_resource(
             import resource_store
 
             is_admin = await _team_is_admin(user_id, team_id)
-            types = ("skill", "skills") if kind == "skill" else (kind,)
+            # skill 通道混排：单 skill + 存量 skills 集合 + plugin 容器（带 entries）。
+            types = ("skill", "skills", "plugin") if kind == "skill" else (kind,)
             for t in types:
                 v2_rows = await resource_store.visible_references(
                     user_id, team_id, resource_type=t, is_admin=is_admin,

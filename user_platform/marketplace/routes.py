@@ -51,7 +51,6 @@ from .node_ip_config import (
     public_view as node_ip_public_view,
     update_node_ip_config,
 )
-from ..node_client import NodeServerUnavailable, get_local_node_client
 from .validator import (
     MARKET_EXPORT_SCHEMA,
     MARKET_INDEX_SCHEMA,
@@ -641,36 +640,17 @@ async def update_community_config_route(
 
 
 # ── 节点公网 IP 探测备份（市场管理 → 节点公网 IP tab）──────────────────────────
-# 与市场仓库无关、与「全局配置 → 节点全局」互不关联：这里只存一份备份 URL 列表，
+# 与市场仓库无关、与「全局配置 → 节点网络」互不关联：这里只存一份备份 URL 列表，
 # 全局配置仍是节点在用的唯一真相源。挂 ``router``（非 ``admin_router``）以避开
 # ``_require_market_writable`` 门禁，仅 ``_require_admin``——与 community-config 同口径。
-
-
-async def _current_global_ip_lookup_config() -> dict[str, Any] | None:
-    """读取节点当前在用的公网 IP 探测配置（全局配置真相源），供前端 diff。
-
-    控制面不可达时返回 ``None``（节点列表/全局配置 tab 同口径降级，不抛）。
-    """
-    try:
-        client = get_local_node_client()
-        if not client.enabled:
-            return None
-        return await client.get_public_ip_lookup_config()
-    except NodeServerUnavailable:
-        return None
-    except Exception:  # noqa: BLE001 - diff 是辅助展示，控制面任何异常都降级为空
-        return None
+# diff 与「同步市场数据」按钮在全局配置 → 节点网络 tab 内（那里拿节点在用配置与
+# 本备份比对），本接口不读 node_server，只返回备份 + 内置默认。
 
 
 @router.get("/admin/node-ip-config")
 async def get_node_ip_config_route(_: User = Depends(_require_admin)) -> dict:
-    """读取节点 IP 备份 + 当前全局在用列表（``global``）供前端 diff。
-
-    ``global`` 为 ``None`` 表示控制面不可达——前端按「无法比较」处理，不阻断编辑。
-    """
-    view = node_ip_public_view(await get_node_ip_config_async())
-    view["global"] = await _current_global_ip_lookup_config()
-    return view
+    """读取节点 IP 备份 + 内置默认列表（供市场 tab 编辑与全局配置 tab diff）。"""
+    return node_ip_public_view(await get_node_ip_config_async())
 
 
 @router.put("/admin/node-ip-config")
@@ -680,14 +660,12 @@ async def update_node_ip_config_route(
     """保存节点 IP 备份（``ipv4_urls`` / ``ipv6_urls`` 各自全量替换，未传不动）。
 
     只落市场备份 blob，**不**下发、**不**动全局配置——与全局配置 tab 互不关联。
-    要把备份导入全局配置见前端「同步市场数据」按钮（走既有 node-global PUT）。
+    要把备份导入全局配置见全局配置 → 节点网络 tab 的「同步市场数据」按钮。
     """
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="配置必须是对象")
     config = await update_node_ip_config(body)
-    view = node_ip_public_view(config)
-    view["global"] = await _current_global_ip_lookup_config()
-    return {"ok": True, **view}
+    return {"ok": True, **node_ip_public_view(config)}
 
 
 # ── admin: read ───────────────────────────────────────────────────────────────

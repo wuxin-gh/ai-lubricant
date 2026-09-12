@@ -802,8 +802,9 @@ async def team_list_proxies(user: User = Depends(get_current_user)) -> list[dict
         if not isinstance(p, dict):
             continue
         mode = str(p.get("mode") or "network").strip().lower()
-        if mode == "node":
-            continue
+        # direct 模式允许选择：用户可能明确要求 Apple ID 登录走服务端直连。
+        # node 模式也暴露给前端：Apple ID 登录可经节点隧道出网；节点二进制下载
+        # 那侧仍由 resolve_proxy 拒绝 node 模式（两条用途正交）。
         out.append({"id": p.get("id") or "", "name": (p.get("name") or "").strip(), "mode": mode})
     return out
 

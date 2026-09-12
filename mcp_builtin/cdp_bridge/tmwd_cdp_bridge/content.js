@@ -577,6 +577,7 @@ async function handle(el) {
     shadow = host.attachShadow({ mode: 'open' });
     const ICON = {
       send: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></svg>',
+      stop: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>',
       plus: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>',
       list: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
       close: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
@@ -1397,6 +1398,8 @@ async function handle(el) {
 
       // 重载后接管的进行中回复（本地无事件流，state.sending=false）：给一个手动
       // 拉取按钮。自动轮询已在跑，但用户想立刻看进度时不必等下一个周期。
+      // 停止按钮与发送中同源：服务端任务仍在跑（_CONV_TASKS 有值），此刻直接
+      // 发新消息只会吃 409；要停必须走 chat_abort。
       if (!isUser && streaming && isLastMsg && !state.sending && state.conversationId) {
         const refresh = document.createElement('button');
         refresh.type = 'button';
@@ -1404,6 +1407,28 @@ async function handle(el) {
         refresh.textContent = '刷新进度';
         refresh.addEventListener('click', () => { void refreshCurrentSession(); });
         bubble.appendChild(refresh);
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'msg-retry';
+        stopBtn.textContent = '停止';
+        stopBtn.title = '中止服务端仍在执行的这一轮';
+        stopBtn.addEventListener('click', () => {
+          stopBtn.disabled = true;
+          stopBtn.textContent = '停止中…';
+          // 复用 onAbort 的收尾轮询：abort 后服务端把消息落成 error「已中止」，
+          // 下一拍轮询/刷新会把终态拉回来。这里不占 state.sending（本来就 false），
+          // 所以只发 abort + 静等服务端收尾，超时后恢复按钮。
+          // 同样加 2s race：sendChat 只在回帧到达时 resolve，桥接半死时会永久挂起。
+          Promise.race([
+            sendChat('chat_abort', { conversationId: state.conversationId }, () => {}),
+            new Promise((r) => setTimeout(r, 2000)),
+          ]).catch(() => {}).then(() => {
+            stopBtn.disabled = false;
+            stopBtn.textContent = '停止';
+            void refreshCurrentSession();
+          });
+        });
+        bubble.appendChild(stopBtn);
       }
 
       row.appendChild(bubble);
@@ -1811,6 +1836,8 @@ async function handle(el) {
   }
 
   async function onSend() {
+    // 执行中按钮已是「停止」：本轮点按 = 中止服务端 agent 任务，不发新消息。
+    if (state.sending) { void onAbort(); return; }
     const text = els.input.value.trim();
     if (!text || state.sending || !state.selectedAgent) return;
     // 本地即将接管活跃事件流：停掉重载后可能残留的续看轮询，避免与 live 增量打架。
@@ -1849,6 +1876,48 @@ async function handle(el) {
       goalObjective: state.goalObjective,
       goalBudgetMinutes: state.goalBudgetMinutes,
     }, makeStreamHandler(assistant));
+  }
+
+  // 停止按钮：取消正在跑的一轮。服务端链路是 chat_abort → sse_gateway
+  // （取消本 runtime 的转发任务 + 通知主服务取消 run_agent）→ 给原流 reqId 补发
+  // chat_aborted。终止帧到达时 makeStreamHandler 的 aborted 分支负责收尾；
+  // 这里在 abort 请求回来后给流 3s 收尾窗口，没等到（SSE 已死等）就地解锁兜底，
+  // 绝不把面板卡死在 sending。
+  let _stopPending = false;
+  async function onAbort() {
+    if (!state.sending || _stopPending) return;
+    const convAtClick = state.conversationId;
+    if (!convAtClick) { els.hint.textContent = '尚未建立会话，无可停止的任务'; return; }
+    _stopPending = true;
+    els.hint.textContent = '正在停止…';
+    try {
+      // sendChat 只在回帧到达时 resolve；桥接半死不活时回帧永远不来，
+      // 不加超时这里会无限挂起（sending 卡死、按钮永远是停止态）。2s 后
+      // 无论结果如何都进入本地收尾轮询。
+      await Promise.race([
+        sendChat('chat_abort', { conversationId: convAtClick }, () => {}),
+        new Promise((r) => setTimeout(r, 2000)),
+      ]).catch(() => { /* 连接可能已断：走下面的兜底解锁 */ });
+      const deadline = Date.now() + 3000;
+      while (state.sending && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (state.conversationId !== convAtClick) break; // 期间切了会话，交还新会话
+      }
+      if (state.sending && state.conversationId === convAtClick) {
+        const m = state.messages[state.messages.length - 1];
+        if (m && m.role === 'assistant' && m.status === 'streaming') {
+          finalizeAssistant(m, 'error');
+          m.status = 'error';
+          m.parts.push({ type: 'text', text: '（已中止）' });
+          renderMessages();
+        }
+        setSending(false);
+      }
+    } finally {
+      // 任何异常路径都保证解锁，否则按钮永远卡在「停止」且再也点不动。
+      _stopPending = false;
+      if (els.hint.textContent === '正在停止…') els.hint.textContent = '';
+    }
   }
 
   // 把一条失败的 assistant 消息复位成「正在流」，供两条重试路径共用。
@@ -1965,7 +2034,24 @@ async function handle(el) {
   // --- 会话管理：新建 / 列表 / 载入 ---
   function setSending(sending) {
     state.sending = sending;
-    if (els.send) els.send.disabled = sending || !state.selectedAgent;
+    if (els.send) {
+      if (sending) {
+        // 执行中：发送按钮变身「停止」按钮（红底方块）。模型可能长时间自主跑
+        // 工具，必须给用户随时中止的出口——服务端 abort 链路（chat_abort →
+        // gateway → agent 任务 cancel）一直都在，此前只是面板没入口。
+        els.send.disabled = false;
+        els.send.classList.add('stop');
+        els.send.innerHTML = els.ICON.stop;
+        els.send.title = '停止执行';
+        els.send.setAttribute('aria-label', '停止执行');
+      } else {
+        els.send.classList.remove('stop');
+        els.send.innerHTML = els.ICON.send;
+        els.send.title = '发送';
+        els.send.setAttribute('aria-label', '发送');
+        els.send.disabled = !state.selectedAgent;
+      }
+    }
     // 流式提示放在模型 pill 右侧（不再占用 hint 行），发送中显示、结束即隐。
     if (els.streamTip) els.streamTip.classList.toggle('show', !!sending);
   }

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,56 @@ _CLI_TO_PROVIDER = {
     "cursor": "cursor",
 }
 _DEFAULT_PROVIDER = "claude"
+
+# Claude Code CLI 内置模型别名表（从 claude.exe 二进制 strings 提取）。
+# 这些名字经过 Claude Code 时会被静默替换为对应的完整型号名（如 opus →
+# claude-opus-4-8），导致网关收到的 model 与用户选择的自定义模型组名不符，
+# 路由到错误渠道。provider=claude 的任务必须拒绝这些名字，引导用户改组名
+# 或为模型组添加不冲突的别名（如 custom-opus）后选择别名。
+_CLAUDE_RESERVED_EXACT = frozenset({"opus", "sonnet", "haiku", "fast", "cheap", "fable", "mythos"})
+_CLAUDE_RESERVED_RE = re.compile(
+    r"^(opus|sonnet|haiku|fable|mythos)\s+(\d+(\.\d+)?|preview)$",
+    re.IGNORECASE,
+)
+
+# 用户可见的错误文案。routes_task 把 ValueError("claude_reserved_model_alias")
+# 映射成 400 + 这个 detail。
+_CLAUDE_RESERVED_MODEL_HINT = (
+    "该模型名「{name}」是 Claude Code 内置别名，经过 Claude Code 会被自动替换为"
+    " claude-opus/sonnet 等完整型号名，导致请求路由到错误渠道。"
+    "请将该自定义模型组改名为不冲突的名字（如 custom-opus），"
+    "或为该模型组添加一个不冲突的别名后在任务中选择该别名。"
+)
+
+
+def _is_claude_reserved_model_alias(name: str) -> bool:
+    """Return True when ``name`` collides with a Claude Code builtin model alias.
+
+    Covers bare aliases (opus/sonnet/haiku/fast/cheap/fable/mythos) and
+    version-qualified variants (opus 4.8, sonnet 4.6, haiku 4.5, …).
+    Full model IDs like ``claude-opus-4-8`` or ``glm-5.2`` are NOT affected.
+    """
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    if n in _CLAUDE_RESERVED_EXACT:
+        return True
+    return bool(_CLAUDE_RESERVED_RE.match(n))
+
+
+def _reject_claude_reserved_models(provider: str, models: list[str] | None) -> None:
+    """Raise ValueError if a claude-provider task uses a reserved alias.
+
+    Non-claude providers are not affected — the alias substitution only
+    happens inside the Claude Code CLI.
+    """
+    if (provider or "").strip().lower() != "claude":
+        return
+    for name in models or []:
+        if _is_claude_reserved_model_alias(name):
+            raise ValueError(
+                f"claude_reserved_model_alias:{name}"
+            )
 
 # Keep fire-and-forget create dispatches strongly referenced until they finish.
 # asyncio only holds weak references to tasks, so a long plugin/skill download
@@ -775,6 +826,9 @@ class TaskService:
             models_list,
             active_model=(req.get("model_id") or (models_list[0] if models_list else None)),
         )
+        _reject_claude_reserved_models(provider, validated_models)
+        if validated_model is not None and _is_claude_reserved_model_alias(validated_model):
+            raise ValueError(f"claude_reserved_model_alias:{validated_model}")
         req = dict(req)
         req["models"] = validated_models or None
         if validated_model is not None:
@@ -1937,6 +1991,19 @@ class TaskService:
             req["_session_llm"] = await self._task_llm_config(
                 req, current, str(key_row["key"])
             )
+            # 诊断日志：恢复派发的模型值全貌（快照/激活/session.model/llm.model）。
+            # 线上"任务跑错模型"或"停止后重发 403"先看这条：DB 里的值此刻是什么。
+            _llm = req["_session_llm"] if isinstance(req["_session_llm"], dict) else {}
+            logger.info(
+                "[user-platform] task-model redispatch task={} provider={} node={} "
+                "models_snapshot={} binding.model_id={} session.model_id='{}' "
+                "session.model='{}' llm.model='{}' bound_thread='{}'",
+                current.id, current.provider, node_id,
+                list(current.models_snapshot or []) if isinstance(current.models_snapshot, list) else [],
+                model_id, req.get("model_id") or "", str(current.models_snapshot[0]) if isinstance(current.models_snapshot, list) and current.models_snapshot else "",
+                str(_llm.get("model") or ""),
+                str(getattr(current, "provider_thread_id", None) or "") or "<unbound>",
+            )
 
             try:
                 await self._rewrite_repo_for_git_proxy(req, current)
@@ -2605,6 +2672,15 @@ class TaskService:
         client = get_local_node_client()
         if not client.enabled:
             return
+        # 诊断日志：停止前任务的关键状态。thread 绑定刻意保留（stop=暂停不是销毁，
+        # 恢复后 runtime 应 resume 原 thread）；这条日志让"停止→重发 403 thread
+        # mismatch"能直接对出 DB 保存的 thread 与 runtime 新带的 thread 差在哪。
+        logger.info(
+            "[user-platform] task-stop task={} node_session_id='{}' provider_thread_id='{}' "
+            "first_request_seen={} workspace_state='{}'",
+            task.id, session_id, str(task.provider_thread_id or "") or "<unbound>",
+            bool(task.first_request_seen), task.workspace_state,
+        )
         try:
             await client.delete_node_session(session_id)
         except Exception:
@@ -2963,6 +3039,16 @@ class TaskService:
                 llm = await self._task_llm_config(
                     {"model_id": active_model}, task, str(key_row["key"])
                 )
+        # 诊断日志：本轮投递的模型值与来源。线上任何"任务实际跑的不是所选模型"
+        # 的报告，先用这条日志核对投递帧里的 model 与任务快照头部是否一致。
+        _llm_model = str((llm or {}).get("model") or "") if isinstance(llm, dict) else ""
+        logger.info(
+            "[user-platform] task-model dispatch task={} provider={} snapshot={} "
+            "active_model='{}' llm.model='{}' client_message_id={} attempt={}",
+            task.id, task.provider,
+            list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else [],
+            active_model, _llm_model, client_message_id, delivery_attempt,
+        )
         try:
             result = await client.send_session_input(
                 node_session_id,
@@ -3169,6 +3255,7 @@ class TaskService:
         )
         if resolved != model_id:
             raise ValueError("model_not_available_for_key")
+        _reject_claude_reserved_models(task.provider, [model_id])
         # 目标进头部（活跃），旧成员保序跟在后面：白名单是并集，活跃模型取头部。
         models = [model_id] + [m for m in snapshot if m != model_id]
         task.models_snapshot = models
@@ -3199,6 +3286,7 @@ class TaskService:
             raise ValueError("model_required")
         validate_key = task.parent_api_key_id or task.api_key_id
         legal, _ = await _validate_models_for_key(validate_key, candidates, active_model=None)
+        _reject_claude_reserved_models(task.provider, legal)
         snapshot = list(task.models_snapshot or []) if isinstance(task.models_snapshot, list) else []
         merged = list(snapshot)
         for model in legal:
