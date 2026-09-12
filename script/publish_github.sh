@@ -93,15 +93,17 @@ ensure_proxy() {
 }
 
 # snapshot_parent <path>：该仓上一次快照 commit SHA（优先远端 main tip，回退本地分支，再回退空=首次）
+# 注意：stdout 只允许输出 SHA 本身（调用方用 $() 捕获）；人类提示一律走 stderr，
+# 否则多行提示混进 parent 会污染下游 rev-parse/commit-tree。
 snapshot_parent() {
   local p="$1" parent=""
   if fetch_with_retry "$p" main && [ -n "$(git -C "$p" rev-parse --verify -q FETCH_HEAD)" ]; then
     parent="$(git -C "$p" rev-parse FETCH_HEAD)"
   elif git -C "$p" rev-parse --verify -q "refs/heads/${PUB}" >/dev/null 2>&1; then
     parent="$(git -C "$p" rev-parse "$PUB")"
-    echo "· $p：github/main 拉不到，用本地 $PUB 当父快照（${parent:0:8}）"
+    echo "· $p：github/main 拉不到，用本地 $PUB 当父快照（${parent:0:8}）" >&2
   else
-    echo "· $p：首次发布，orphan 快照（不带历史）"
+    echo "· $p：首次发布，orphan 快照（不带历史）" >&2
   fi
   echo "$parent"
 }
@@ -116,22 +118,27 @@ diff_summary() {
   fi
 }
 
-# publish_snapshot <path> <parent> <tree> <msg>：树不变→跳过；否则 commit-tree 造快照 + 推 main + 标签。
-# 输出新快照 SHA（跳过时输出 parent）。
+# publish_snapshot <path> <parent> <tree> <msg>：树不变→复用上次快照；否则 commit-tree 造新快照。
+# 无论是否出新 commit，都 (a) 刷新本地 public-snapshot 指针 (b) 打当天标签——内容没变的
+# 仓（如移动端当天无改动）仍要拿到当天的 v<日期> 标签。仅在新 commit 时才推 main:main。
+# 输出新快照 SHA（复用/跳过时输出 parent）。人类提示走 stderr，stdout 只给 SHA。
 publish_snapshot() {
-  local p="$1" parent="$2" tree="$3" msg="$4" new="" PARENT_FLAGS=()
-  if [ -n "$parent" ] && [ "$tree" = "$(git -C "$p" rev-parse -q --verify "${parent}^{tree}")" ]; then
-    echo "· $p 快照无变化，跳过 commit"
+  local p="$1" parent="$2" tree="$3" msg="$4" new="" PARENT_FLAGS=() made_commit=0
+  if [ -n "$parent" ] && [ "$tree" = "$(git -C "$p" rev-parse -q --verify "${parent}^{tree}" 2>/dev/null)" ]; then
+    echo "· $p 快照无变化，复用上次快照" >&2
     new="$parent"
   else
     if [ -n "$parent" ]; then PARENT_FLAGS=(-p "$parent"); fi
     new="$(git -C "$p" commit-tree "$tree" "${PARENT_FLAGS[@]}" -m "$msg")"
-    git -C "$p" branch -f "$PUB" "$new"
+    made_commit=1
+  fi
+  git -C "$p" branch -f "$PUB" "$new"
+  if [ "$made_commit" = "1" ]; then
     push_with_retry git -C "$p" push "$REMOTE" "$PUB:main"
-    if [ "$NO_TAG" != "1" ]; then
-      git -C "$p" tag -f "$RELEASE_TAG" "$new"
-      push_with_retry git -C "$p" push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
-    fi
+  fi
+  if [ "$NO_TAG" != "1" ]; then
+    git -C "$p" tag -f "$RELEASE_TAG" "$new"
+    push_with_retry git -C "$p" push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
   fi
   echo "$new"
 }
