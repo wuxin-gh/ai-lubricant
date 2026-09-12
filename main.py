@@ -57,7 +57,9 @@ from db import PostgresClient
 from request_log_writer import request_log_writer
 
 
-_LOG_DIR = Path(__file__).resolve().parent / "logs"
+# 文件日志目录。默认仓库内 logs/；releases+current 布局下经 LOG_DIR 指到跨版本
+# 共享目录（shared/logs），避免随旧 release 被 GC 清掉。
+_LOG_DIR = Path(os.environ.get("LOG_DIR") or Path(__file__).resolve().parent / "logs")
 _file_log_sink_id = None
 
 
