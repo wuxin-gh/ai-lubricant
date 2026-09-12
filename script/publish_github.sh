@@ -3,6 +3,7 @@
 #
 # 这条命令做什么（全程不切分支、不碰工作树，多会话并行共享 worktree 时安全）：
 #   0. 预检：GitHub 代理自配；自愈老脚本残留（子仓卡在 public-snapshot 分支）。
+#   0.5 构建前端 dist 并随库发布（部署机一键升级从公开仓 clone，免构建部署）。
 #   1. 六仓（主仓+5 子仓）自动提交在途改动并推内网 origin；内网落后别机则报错退出。
 #   2. 每个子仓：用 HEAD 的树 + 上一次快照为父，git commit-tree 直接造新快照
 #      commit，推 github main + 标签。纯 plumbing——零 checkout、零分支切换。
@@ -151,6 +152,20 @@ done
 if [ "$(git symbolic-ref --short HEAD 2>/dev/null || true)" = "$PUB" ]; then
   git checkout -q master
   echo "· 自愈：主仓从 $PUB 切回 master（老脚本残留）"
+fi
+
+# ── 第 0.5 步：构建前端产物（dist 随库）──────────────────────────────────
+# 升级链路在部署机上 git clone GitHub 公开仓（--recurse-submodules），部署机没有
+# Node 工具链——前端产物必须随库发布。放在 DIRTY 检测之前，dist 变动才能被第 1 步
+# 的自动提交带上。直跑 vite（绕开 tsc -b 的存量报错），edition 与 pnpm build 默认
+# 一致（online）。SKIP_FRONTEND_BUILD=1 跳过（应急用：保留上次构建的 dist）。
+if [ "${SKIP_FRONTEND_BUILD:-0}" != "1" ]; then
+  echo "=== 0.5/3 构建前端 dist（随库发布） ==="
+  (
+    cd user-frontend &&
+    pnpm install --frozen-lockfile &&
+    pnpm exec vite build --mode online
+  ) || { echo "✗ 前端构建失败，中止发布（可 SKIP_FRONTEND_BUILD=1 应急跳过）" >&2; exit 1; }
 fi
 
 ALL_REPOS=("${SUBS[@]}" .)
