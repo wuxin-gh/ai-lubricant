@@ -132,12 +132,15 @@ publish_snapshot() {
     new="$(git -C "$p" commit-tree "$tree" "${PARENT_FLAGS[@]}" -m "$msg")"
     made_commit=1
   fi
-  git -C "$p" branch -f "$PUB" "$new"
+  git -C "$p" branch -f "$PUB" "$new" 1>&2
   if [ "$made_commit" = "1" ]; then
     push_with_retry git -C "$p" push "$REMOTE" "$PUB:main"
   fi
   if [ "$NO_TAG" != "1" ]; then
-    git -C "$p" tag -f "$RELEASE_TAG" "$new"
+    # tag -f 在 force 更新已存在 tag 时往 stdout 打印 "Updated tag ... (was ...)"，
+    # 会污染本函数 stdout（调用方用 $() 只期望 SHA）。重定向到 stderr：提示仍上屏，
+    # stdout 保持干净只输出最后那行 echo "$new"。
+    git -C "$p" tag -f "$RELEASE_TAG" "$new" 1>&2
     push_with_retry git -C "$p" push -f "$REMOTE" "refs/tags/${RELEASE_TAG}"
   fi
   echo "$new"
