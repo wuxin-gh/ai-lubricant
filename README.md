@@ -59,15 +59,14 @@ cp .env.example .env
 # 生成失败，节点页报「未配置控制面」）
 git pull --recurse-submodules && git submodule update --init --recursive
 
-# 3. 生成跨容器共享密钥（NODE_CONTROL_TOKEN / NODE_CREDENTIAL_ENCRYPTION_KEY /
-#    AGENT_ATTACHMENT_SIGNING_KEY），compose 创建容器前必须固定，否则主服务与
-#    node-server 取不到一致的 token，节点页报「未配置控制面 .../token」
-python script/init_compose_env.py
-
-# 4. 启动（PostgreSQL、Redis 由 Compose 自带，无需单独安装）
+# 3. 启动（无需手动生成密钥：compose 内置 env-init 一次性服务，会在任何
+#    容器创建前把 NODE_CONTROL_TOKEN / NODE_CREDENTIAL_ENCRYPTION_KEY /
+#    AGENT_ATTACHMENT_SIGNING_KEY 自动写进宿主 .env；也可提前手动执行
+#    python script/init_compose_env.py，幂等）
+# （PostgreSQL、Redis 由 Compose 自带，无需单独安装）
 docker compose up -d --build
 
-# 5. 初始化数据库（幂等，可重复执行）
+# 4. 初始化数据库（幂等，可重复执行）
 docker compose exec ai-lubricant python server/init_db.py
 ```
 

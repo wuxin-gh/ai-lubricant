@@ -58,6 +58,24 @@ x-db-env: &db-env
   REDIS_PORT: "6379"
 
 services:
+  # 一次性密钥初始化：所有容器创建之前把 NODE_CONTROL_TOKEN /
+  # NODE_CREDENTIAL_ENCRYPTION_KEY / AGENT_ATTACHMENT_SIGNING_KEY 写进宿主 .env
+  # （init_compose_env.py 原地 write_text，不走 rename——单文件 bind mount 上
+  # rename 必报 EBUSY）。写好后 node-server 首启发现 token 已存在，不再走
+  # 「生成→写回 .env」路径，从根上避开 dotenv_loader 写回失败的拒启。
+  env-init:
+    image: ai-lubricant:${TAG:-local}
+    pull_policy: never
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - |
+        test -f /app/.env || { echo 'ERROR: 宿主 .env 不存在——先 cp .env.example .env 再 docker compose up'; exit 1; }
+        exec python script/init_compose_env.py
+    volumes:
+      - ./.env:/app/.env
+
   postgres:
     # Docker Hub 前缀国内加速（MIRROR_MODE=cn 时 DOCKER_REGISTRY_PREFIX 非空）。
     image: ${DOCKER_REGISTRY_PREFIX:-}postgres:16-alpine
@@ -81,6 +99,11 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    # 挂在 env-init 之后：三个 app 服务又都依赖 postgres 健康，于是全链路
+    # 都在密钥写进 .env 之后才启动。
+    depends_on:
+      env-init:
+        condition: service_completed_successfully
     networks:
       - ai-lubricant-net
 
@@ -92,6 +115,9 @@ services:
     security_opt:
       - no-new-privileges:true
     command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    depends_on:
+      env-init:
+        condition: service_completed_successfully
     volumes:
       - ./data/redis_data:/data
     ports:
