@@ -162,4 +162,6 @@ print(response.choices[0].message.content)
 
 GitHub 发布使用 [`script/publish_github.sh`](script/publish_github.sh) 生成快照。内部开发仓库保留完整历史，公开仓库只接收选定版本的发布快照。
 
+并发会话在途、需要只发布已提交内容时，加 `COMMITTED_ONLY=1`：仅 `user-frontend/dist` 会被定向构建并提交，其余工作树脏改动原样保留不纳入快照（前端除 dist 外必须干净，否则中止；或配合 `SKIP_FRONTEND_BUILD=1` 直接发布当前各仓 HEAD）。
+
 独立 submodule 具有自己的许可证和归属声明，使用或再分发时必须同时遵守各自目录中的 LICENSE、NOTICE 以及上游项目要求。根目录 [`NOTICE`](NOTICE) 记录本仓库与独立组件的来源边界。
