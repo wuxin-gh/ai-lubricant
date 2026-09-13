@@ -108,8 +108,10 @@ class PostgresClient:
                     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
-            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS billing_mode TEXT NOT NULL DEFAULT 'token'")
-            await conn.execute("ALTER TABLE provider_configs ADD COLUMN IF NOT EXISTS error_rate_threshold REAL NOT NULL DEFAULT 0.3")
+            # provider_configs 建表（表体已含 billing_mode/error_rate_threshold 两列），
+            # 建表后再跑幂等 ADD COLUMN 兜底老库升级。此前这里有两行前置 ALTER——
+            # 空库上表还不存在，ALTER 先于 CREATE 执行直接抛 UndefinedTableError，
+            # 全新部署起不来（老库表已存在所以侥幸通过）。
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_configs (
                     name TEXT PRIMARY KEY,
