@@ -74,8 +74,10 @@ class PostgresClient:
         await cls.remove_legacy_account_rpd_overrides()
         await cls.migrate_freeze_policy_data()
         await cls.migrate_freeze_object_period_data()
-        await cls.migrate_orphan_agents_owner()
-        await cls.migrate_orphan_scheduled_tasks_owner()
+        # 孤儿 agent/定时任务归属迁移（migrate_orphan_*）依赖兼容层的 mc_users 表，
+        # 而该表由 user_platform.init() 在 PostgresClient.init() 之后才创建。放在这里
+        # 会让全新部署 + 兼容层开启时因 mc_users 不存在而启动失败。改由 main.py 在
+        # user_platform.init() 之后显式调用（见 main.py lifespan）。
         logger.info("postgres 连接成功")
 
     @classmethod
@@ -8870,6 +8872,12 @@ class PostgresClient:
             return
         owner = cls._ORPHAN_OWNER_USER_ID
         async with cls.pool.acquire() as conn:
+            # mc_users 由兼容层（user_platform）建表。兼容层关闭时该表永不存在，
+            # 或建表尚未执行；不存在即按本函数约定「owner 不存在则跳过」，不抛
+            # UndefinedTableError 阻断启动。
+            if await conn.fetchval("SELECT to_regclass('public.mc_users')") is None:
+                logger.warning("[migrate] mc_users table absent; skip orphan agents reparent")
+                return
             exists = await conn.fetchval(
                 "SELECT 1 FROM mc_users WHERE id::text=$1 AND is_deleted=FALSE", owner
             )
@@ -8914,6 +8922,18 @@ class PostgresClient:
 
             # 2) 剩余孤儿（无 agent_id 或 Agent 本身也是平台 Agent）挂到配置 owner
             owner = cls._ORPHAN_OWNER_USER_ID
+            # mc_users 由兼容层建表；表不存在（兼容层关闭或建表尚未执行）即按约定
+            # 「owner 不存在则跳过」，不抛 UndefinedTableError 阻断启动。
+            if await conn.fetchval("SELECT to_regclass('public.mc_users')") is None:
+                remaining = await conn.fetchval(
+                    "SELECT COUNT(*) FROM agent_scheduled_tasks WHERE user_id IS NULL"
+                )
+                if remaining:
+                    logger.warning(
+                        "[migrate] %s orphan scheduled tasks remain; mc_users table absent",
+                        remaining,
+                    )
+                return
             exists = await conn.fetchval(
                 "SELECT 1 FROM mc_users WHERE id::text=$1 AND is_deleted=FALSE", owner
             )
