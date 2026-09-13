@@ -63,6 +63,12 @@ class PostgresClient:
         if lightweight:
             logger.info("postgres 连接成功 (lightweight: 跳过回填/规范化/迁移)")
             return
+        # 全新部署兜底：app_config 无 main 行时写入空主配置。主配置真相源在 DB
+        # （CONFIG_STORE.refresh_cache 要求该行存在），421fc880 把它从 config.json 迁
+        # 到 DB 后，全新库再没有任何路径会写它——不兜底则 init_shared_services 里
+        # 的 CONFIG_STORE.init 必抛 ConfigurationError 阻断启动。空配置由管理端首次
+        # 保存补全；老库已存在 main 行时幂等跳过。
+        await cls.ensure_main_config()
         await cls._normalize_legacy_usage_tokens()
         await cls.migrate_provider_configs_from_app_config(delete_legacy=True)
         await cls.migrate_provider_models_from_legacy_columns()
@@ -2948,6 +2954,20 @@ class PostgresClient:
         if isinstance(value, str):
             return json.loads(value)
         return dict(value)
+
+    @classmethod
+    async def ensure_main_config(cls) -> None:
+        """确保 app_config['main'] 存在，缺则写入空主配置。
+
+        主配置（渠道/模型组/API Key 等的真相源）历史上由 config.json 迁移而来；迁移到
+        DB 后（421fc880）全新库无任何路径会写它，而 CONFIG_STORE.refresh_cache 要求
+        该行存在，缺则抛 ConfigurationError 阻断启动。空配置由管理端首次保存补全。
+        幂等：已存在不动。
+        """
+        if await cls.get_config("main") is not None:
+            return
+        await cls.set_config("main", {})
+        logger.warning("[init] app_config['main'] 缺失，已写入空主配置；请通过管理端完成初始配置")
 
     @classmethod
     async def set_config(cls, key: str, data: dict):
