@@ -61,9 +61,11 @@ dist/
 
 # 本地脚本工具（个人临时脚本，不入库）；publish_github.sh 是标准发布工具，例外入库；
 # probe_apple_gsa.sh 是 Apple ID 登录出口的诊断脚本（多机部署用），例外入库
+# native_launch.sh 是无 Docker 原生启动入口（见 native_deps/），例外入库
 script/*
 !script/publish_github.sh
 !script/probe_apple_gsa.sh
+!script/native_launch.sh
 scripts/
 # data/ 全部为本地使用的数据（运行时记忆/技能归档/内置 SOP/市场转换缓存），不入库不上传
 data/
