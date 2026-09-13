@@ -148,7 +148,7 @@ services:
       # 局域网发现通告的 HTTP 端口 = 宿主映射端口（手机从容器外连，不是容器内 8001）。
       LAN_DISCOVERY_HTTP_PORT: "${AI_LUBRICANT_HOST_PORT:-3006}"
       # 主服务调用节点控制面（编辑器工作区、终端、任务下发等 user_platform 路由都走它）。
-      AGENT_COMPOSE_BASE_URL: http://node-server:8003
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://node-server:8003}"
       NODE_CONTROL_TOKEN: "${NODE_CONTROL_TOKEN:-}"
       # ClickHouse 数据源（可选；未启用时主链路照常运行，仅跳过 payload 双写）。
       CLICKHOUSE_ADDR: clickhouse:8123
@@ -234,7 +234,7 @@ services:
     environment:
       <<: *db-env
       # 节点穿透经独立 node-server 控制面下发。
-      AGENT_COMPOSE_BASE_URL: http://node-server:8003
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://node-server:8003}"
       NODE_CONTROL_TOKEN: "${NODE_CONTROL_TOKEN:-}"
       TUNNEL_RUNTIME_HOST: 0.0.0.0
       TUNNEL_RUNTIME_PORT: "8004"
