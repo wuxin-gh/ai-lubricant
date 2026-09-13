@@ -51,7 +51,7 @@ docker compose up -d                  # postgres + redis + ai-lubricant + node-s
 docker compose --profile clickhouse up -d
 ```
 
-compose 内 `ai-lubricant` 与 `node-server` 共用同一镜像（`build: .`），分别 `CMD python main.py` / `python -m node_server`，PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（两容器读同一文件）。
+compose 内 `ai-lubricant` / `node-server` / `tunnel-server` 共用同一镜像 `ai-lubricant:<TAG>`：**只由 `ai-lubricant` 服务 `build:` 一次**，另两个服务仅 `image:` 引用（`pull_policy: never`）——避免同 tag 并行构建互踩、以及被当成远程镜像去 pull。三者分别 `CMD python main.py` / `python -m node_server` / `python -m tunnel_server`，PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（容器读同一文件）。
 
 端口映射：宿主 `3006 → 8001`（数据服务）、`8003 → 8003`（控制服务）、`15432 → 5432`（PG）、`6479 → 6379`（Redis）。
 

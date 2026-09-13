@@ -14,13 +14,14 @@ x-logging: &logging
     max-file: "3"
 
 # 三个 app 服务共享同一镜像（build 一次，image 复用），以及 restart/init/日志/网络。
-x-app-base: &app-base
-  build:
-    context: .
-    # Docker Hub 基础镜像前缀，国内部署经 MIRROR_MODE=cn 的 DOCKER_REGISTRY_PREFIX
-    # 注入（空 = 直连 Docker Hub）。传入 Dockerfile 的 FROM 前缀化 arg。
-    args:
-      DOCKER_REGISTRY_PREFIX: "${DOCKER_REGISTRY_PREFIX:-}"
+#
+# 只由 ai-lubricant 服务持有 build:（产出 ai-lubricant:<TAG> 这个 tag）；node-server /
+# tunnel-server 只声明 image: 引用同一 tag。三个服务都带 build: 时 compose 会对同一
+# tag 并行构建三次，互相报 "image already exists"；两个纯引用服务在本地无该 tag 时
+# 会被当远程镜像去 pull（daemon 加速器回 403）。镜像存在后 compose 复用，不重复构建。
+x-app-image: &app-image
+  # 镜像 tag 由 ai-lubricant 的 build 产出；另两个服务只引用（去掉 build: 避免同 tag
+  # 并行构建冲突与被误当远程镜像 pull）。
   image: ai-lubricant:${TAG:-local}
   restart: unless-stopped
   init: true
@@ -29,6 +30,14 @@ x-app-base: &app-base
   logging: *logging
   networks:
     - ai-lubricant-net
+
+# 主服务独有：build 定义（Docker Hub 基础镜像前缀，国内部署经 MIRROR_MODE=cn 的
+# DOCKER_REGISTRY_PREFIX 注入；空 = 直连 Docker Hub）。
+x-app-build: &app-build
+  build:
+    context: .
+    args:
+      DOCKER_REGISTRY_PREFIX: "${DOCKER_REGISTRY_PREFIX:-}"
 
 # app 服务共用的 DB/Redis 内网连接（指向 compose 内服务名，覆盖 env.ini/.env 里的默认）。
 x-db-env: &db-env
@@ -123,8 +132,9 @@ services:
       - ai-lubricant-net
 
   # 数据服务（含 Agent 运行时）：对外 API、管理接口、Agent 与 MCP runtime。
+  # 唯一持有 build: 的服务——产出共享镜像 tag，node-server/tunnel-server 复用。
   ai-lubricant:
-    <<: *app-base
+    <<: [*app-image, *app-build]
     container_name: ai-lubricant
     ports:
       - "${AI_LUBRICANT_HOST_PORT:-3006}:8001"
@@ -183,8 +193,11 @@ services:
   # 独立节点控制面：接收 execution/management 节点的 h2c NodeConnect，并提供
   # tunnel-server 使用的 Start/Stop/ListActiveToolRuns 控制接口。
   node-server:
-    <<: *app-base
+    <<: *app-image
     container_name: ai-lubricant-node-server
+    # 镜像 tag 由 ai-lubricant 的 build 产出，永不远程拉取（避免 compose 在 build
+    # 完成前把它当远程引用去 HEAD，白等加速器 403）。
+    pull_policy: never
     command: ["python", "-m", "node_server"]
     environment:
       <<: *db-env
@@ -212,8 +225,10 @@ services:
   # mc_tunnel_* 表与 node_server，但生命周期完全独立。默认只部署一个实例（多副本
   # 依赖 TunnelRuntime 的 DB 租约避免重复 stop/start）。
   tunnel-server:
-    <<: *app-base
+    <<: *app-image
     container_name: ai-lubricant-tunnel-server
+    # 同 node-server：镜像由 ai-lubricant 的 build 产出，永不远程拉取。
+    pull_policy: never
     command: ["python", "-m", "tunnel_server"]
     stop_grace_period: 30s
     environment:
