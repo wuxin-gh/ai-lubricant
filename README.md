@@ -51,8 +51,13 @@ cd ai-lubricant
 # 2. 配置环境
 cp .env.example .env
 # 至少修改：POSTGRES_PASSWORD（强密码）、
-# AI_LUBRICANT_COMPAT_ENABLED=true（管理端与用户门户必需）、
 # AI_LUBRICANT_BOOTSTRAP_ADMIN_EMAIL / AI_LUBRICANT_BOOTSTRAP_ADMIN_PASSWORD
+# （登录账号密码；兼容层/控制面 token 等其余键已默认或自动生成，无需手配）
+
+# 已部署升级时：主仓与子模块必须一起更新，只 pull 主仓会让 node_server 等子
+# 模块停在旧代码（历史坑：node_server 的 .env 写回修复没进镜像，token 自动
+# 生成失败，节点页报「未配置控制面」）
+git pull --recurse-submodules && git submodule update --init --recursive
 
 # 3. 生成跨容器共享密钥（NODE_CONTROL_TOKEN / NODE_CREDENTIAL_ENCRYPTION_KEY /
 #    AGENT_ATTACHMENT_SIGNING_KEY），compose 创建容器前必须固定，否则主服务与
