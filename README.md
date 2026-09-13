@@ -73,7 +73,7 @@ docker compose exec ai-lubricant python server/init_db.py
 | 8004 | Tunnel Runtime，仅 Compose 内网可达，不对外发布 |
 | 8123 / 9000 | ClickHouse（可选，`--profile clickhouse` 启用） |
 
-数据持久化：PostgreSQL、Redis 与主服务的 Agent 运行时数据（记忆/工作区/SOP/技能归档）、附件、删除前备份、资源镜像、日志、隧道二进制缓存分别落在独立命名卷中，`docker compose down` 保留全部数据；**除非已确认备份完成，否则不要执行 `docker compose down -v`**。备份示例：
+数据持久化：PostgreSQL、Redis 与主服务的 Agent 运行时数据（记忆/工作区/SOP/技能归档）、附件、删除前备份、资源镜像、日志、隧道二进制缓存分别 bind mount 到宿主 `./data/` 下的独立子目录（`pg_data`/`redis_data`/`ai_data` 等，已 gitignore），`docker compose down` 保留全部数据（`down -v` 也不影响 bind mount 数据，清数据 = 直接删对应子目录）。备份示例：
 
 ```bash
 docker compose exec -T postgres pg_dump -U ai_lubricant -d ai-lubricant -Fc > ai-lubricant.dump

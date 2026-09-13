@@ -1,9 +1,9 @@
 # docker-compose.yml — Ai Lubricant 私有化部署编排
 #
-# 五个服务：postgres / redis（数据依赖，持久化到命名卷）、ai-lubricant（数据服务，
+# 五个服务：postgres / redis（数据依赖）、ai-lubricant（数据服务，
 # 含 Agent 运行时）、node-server（节点控制面）、tunnel-server（内网穿透运行时）。
 # ClickHouse 可选（profile: clickhouse）。主服务的 Agent 记忆、附件、SOP、资源镜像、
-# 日志等运行时状态均落在命名卷中，`docker compose down` 保留数据；`down -v` 才删除。
+# 日志等运行时状态均 bind mount 到宿主 ./data/ 下（已 gitignore），数据随目录保留。
 
 # ---- 复用锚点 ----
 # 日志轮转：默认 json-file 无上限，长跑会撑满磁盘；统一限制单文件 10m、保留 3 个。
@@ -65,7 +65,7 @@ services:
       - POSTGRES_DB=${POSTGRES_DATABASE:-ai-lubricant}
       - TZ=Asia/Shanghai
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - ./data/pg_data:/var/lib/postgresql/data
     ports:
       # 左侧为 host 端口（仅本机调试用；生产建议从对外映射里去掉）。
       - "${POSTGRES_PORT:-15432}:5432"
@@ -86,7 +86,7 @@ services:
       - no-new-privileges:true
     command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
     volumes:
-      - redis_data:/data
+      - ./data/redis_data:/data
     ports:
       # 左侧为 host 端口（仅本机调试用；生产建议从对外映射里去掉）。
       - "${REDIS_PORT:-6479}:6379"
@@ -119,7 +119,7 @@ services:
         soft: 262144
         hard: 262144
     volumes:
-      - clickhouse_data:/var/lib/clickhouse
+      - ./data/clickhouse_data:/var/lib/clickhouse
     ports:
       - "8123:8123"
       - "9000:9000"
@@ -161,15 +161,15 @@ services:
       # Agent 记忆与工作区：data/agents/<id>/{memory,workspace,temp}，以及
       # data/agent-resources（Skill/插件归档）、data/agent-sops（SOP 正文，管理端可编辑）、
       # data/generic-agent-memory（legacy 迁移源）。
-      - ai_data:/app/data
+      - ./data/ai_data:/app/data
       # 上传附件对象存储（server/attachment_store.py，30 天 TTL + 90 天宽限）。
-      - ai_attachments:/app/agent/attachments
+      - ./data/ai_attachments:/app/agent/attachments
       # 删除渠道/账号前自动写入的 JSON 备份（server/admin.py）。
-      - ai_deleted_backups:/app/deleted_backups
+      - ./data/ai_deleted_backups:/app/deleted_backups
       # 管理端触发的资源镜像 tar.gz（节点拉取源，server/resources_api.py）。
-      - ai_resource_mirrors:/app/static/resource_mirrors
+      - ./data/ai_resource_mirrors:/app/static/resource_mirrors
       # 主服务文件日志（loguru 按天轮转、保留 30 天）。
-      - ai_logs:/app/logs
+      - ./data/ai_logs:/app/logs
       # 服务会回写 /app/.env（如自动生成的 AGENT_ATTACHMENT_SIGNING_KEY）；
       # 挂载宿主文件使其跨容器重建存续。需先 `cp .env.example .env`。
       - ./.env:/app/.env
@@ -246,7 +246,7 @@ services:
       # frpc/cloudflared/npc 二进制下载缓存，跨重建复用（user_platform/tunnel_binaries.py）。
       MC_TUNNEL_BIN_DIR: /data/mc-tunnel-bins
     volumes:
-      - ai_tunnel_bins:/data/mc-tunnel-bins
+      - ./data/ai_tunnel_bins:/data/mc-tunnel-bins
     expose:
       - "8004"
     depends_on:
@@ -268,19 +268,6 @@ networks:
   ai-lubricant-net:
     driver: bridge
 
-volumes:
-  pg_data:
-  redis_data:
-  clickhouse_data:
-  # Agent 运行时数据（记忆/工作区/SOP/技能归档）。
-  ai_data:
-  # 附件对象存储。
-  ai_attachments:
-  # 删除前备份。
-  ai_deleted_backups:
-  # 资源镜像 tar.gz。
-  ai_resource_mirrors:
-  # 主服务文件日志。
-  ai_logs:
-  # 隧道客户端二进制缓存（tunnel-server）。
-  ai_tunnel_bins:
+# 持久化不使用命名卷：所有运行时目录 bind mount 到宿主 ./data/ 下（data/ 已
+# gitignore），数据直接落宿主文件系统，便于查看/备份/迁移；`docker compose down -v`
+# 也不再涉及这些数据（清数据 = 直接删 ./data/ 对应子目录）。
