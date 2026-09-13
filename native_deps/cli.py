@@ -33,29 +33,34 @@ def _env_file() -> Path:
 
 
 async def cmd_provision(args: argparse.Namespace) -> int:
+    env_file = _env_file()
+    lifecycle.ensure_security_keys(env_file)
     cfg = await lifecycle.ensure_all()
-    lifecycle.write_env_file(_env_file(), lifecycle.env_updates(cfg))
+    lifecycle.write_env_file(env_file, lifecycle.env_updates(cfg))
     print(f"postgres: {cfg.postgres_exe}")
     print(f"redis:    {cfg.redis_exe}")
     if cfg.clickhouse_enabled:
         print(f"clickhouse: {cfg.clickhouse_exe}")
-    print(f"env file: {_env_file()}")
+    print(f"env file: {env_file}")
     return 0
 
 
 async def cmd_up(args: argparse.Namespace) -> int:
+    env_file = _env_file()
+    lifecycle.ensure_security_keys(env_file)
     cfg = await lifecycle.ensure_all()
-    lifecycle.write_env_file(_env_file(), lifecycle.env_updates(cfg))
+    lifecycle.write_env_file(env_file, lifecycle.env_updates(cfg))
     deps = lifecycle.DepsRuntime(cfg)
     if not await deps.start_all():
         logger.error("[native-deps] dependency startup failed; aborting")
         deps.stop_all()
         return 1
 
-    # Reload .env so the app processes inherit the resolved connection keys.
+    # Reload .env so the app processes inherit the resolved connection keys
+    # and the freshly generated control-plane token.
     from dotenv import load_dotenv
 
-    load_dotenv(dotenv_path=_env_file(), override=True)
+    load_dotenv(dotenv_path=env_file, override=True)
 
     stopping = {"flag": False}
 
@@ -105,8 +110,10 @@ async def cmd_down(args: argparse.Namespace) -> int:
 async def cmd_supervisord_conf(args: argparse.Namespace) -> int:
     from . import supervisord_config
 
+    env_file = _env_file()
+    lifecycle.ensure_security_keys(env_file)
     cfg = await lifecycle.ensure_all()
-    lifecycle.write_env_file(_env_file(), lifecycle.env_updates(cfg))
+    lifecycle.write_env_file(env_file, lifecycle.env_updates(cfg))
     conf = supervisord_config.generate(cfg)
     print(f"supervisord config: {conf}")
     print(f"run: supervisord -c {conf} -n")

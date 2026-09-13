@@ -111,7 +111,62 @@ def env_updates(cfg: DepsConfig) -> dict[str, str]:
             "CLICKHOUSE_PASSWORD": "",
             "CLICKHOUSE_REQUEST_PAYLOAD_ENABLED": "true",
         })
+    # Control-plane wiring for the native single-host shapes: the main service
+    # reaches node_server over loopback, and the shared token must be identical
+    # in both processes (node_server reads the same .env). Without these the
+    # node page reports "未配置控制面 agent_compose_base_url/token".
+    updates.update({
+        "AGENT_COMPOSE_BASE_URL": "http://127.0.0.1:8003",
+        "NODE_CONTROL_HOST": "127.0.0.1",
+        "NODE_CONTROL_PORT": "8003",
+        "AGENT_COMPOSE_NODE_SERVER_ENABLED": "true",
+        "TUNNEL_RUNTIME_ENABLED": "true",
+        "AI_LUBRICANT_COMPAT_ENABLED": "true",
+    })
     return updates
+
+
+def _generate_token() -> str:
+    """Mirror desktop/env_bootstrap + node_server/wiring (secrets.token_urlsafe(32))."""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+def _generate_master_key() -> str:
+    """Mirror node_server/wiring (secrets.token_hex(32)). Non-rotatable."""
+    import secrets
+
+    return secrets.token_hex(32)
+
+
+def ensure_security_keys(env_file: Path) -> None:
+    """Generate + persist the shared control-plane secrets once.
+
+    ``NODE_CONTROL_TOKEN`` must be identical in main and node_server; generating
+    it here (idempotent, append-if-missing) lets the native shapes skip
+    ``desktop.env_bootstrap`` while still giving both processes the same value.
+    ``NODE_CREDENTIAL_ENCRYPTION_KEY`` is non-rotatable; ``AGENT_ATTACHMENT_SIGNING_KEY``
+    mirrors attachment_signing.ensure_signing_key.
+    """
+    keys: dict[str, str] = {}
+    if not os.environ.get("NODE_CONTROL_TOKEN"):
+        keys["NODE_CONTROL_TOKEN"] = _generate_token()
+    if not os.environ.get("NODE_CREDENTIAL_ENCRYPTION_KEY"):
+        keys["NODE_CREDENTIAL_ENCRYPTION_KEY"] = _generate_master_key()
+    if not os.environ.get("AGENT_ATTACHMENT_SIGNING_KEY"):
+        import secrets
+
+        keys["AGENT_ATTACHMENT_SIGNING_KEY"] = secrets.token_urlsafe(48)
+    if not keys:
+        return
+    write_env_file(env_file, keys)
+    # write_env_file only sets os.environ for keys absent from the file; the
+    # generated values were just appended so they are absent from the in-memory
+    # existing-dict — set them explicitly so the current process (and children
+    # spawned right after) see them without a re-read.
+    for key, value in keys.items():
+        os.environ[key] = value
 
 
 def write_env_file(env_file: Path, updates: dict[str, str]) -> None:

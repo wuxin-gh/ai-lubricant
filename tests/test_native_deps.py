@@ -47,6 +47,15 @@ def test_env_updates_includes_pg_and_redis_keys():
     assert "CLICKHOUSE_ADDR" not in updates
 
 
+def test_env_updates_includes_control_plane_defaults():
+    """Native single-host shapes must wire main→node_server without env_bootstrap."""
+    updates = lifecycle.env_updates(DepsConfig())
+    assert updates["AGENT_COMPOSE_BASE_URL"] == "http://127.0.0.1:8003"
+    assert updates["NODE_CONTROL_HOST"] == "127.0.0.1"
+    assert updates["NODE_CONTROL_PORT"] == "8003"
+    assert updates["AI_LUBRICANT_COMPAT_ENABLED"] == "true"
+
+
 def test_env_updates_includes_clickhouse_only_when_enabled():
     no_ch = DepsConfig(clickhouse_enabled=False)
     assert "CLICKHOUSE_ADDR" not in lifecycle.env_updates(no_ch)
@@ -78,3 +87,20 @@ def test_write_env_file_is_idempotent_and_respects_existing(tmp_path):
     # Existing key preserved, new key appended exactly once.
     assert text.count("POSTGRES_HOST=external.example") == 1
     assert text.count("REDIS_HOST=127.0.0.1") == 1
+
+
+def test_ensure_security_keys_generates_and_persists_once(tmp_path, monkeypatch):
+    """Token must be stable across calls so main + node_server read the same value."""
+    monkeypatch.delenv("NODE_CONTROL_TOKEN", raising=False)
+    monkeypatch.delenv("NODE_CREDENTIAL_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("AGENT_ATTACHMENT_SIGNING_KEY", raising=False)
+    env = tmp_path / ".env"
+    lifecycle.ensure_security_keys(env)
+    first = env.read_text(encoding="utf-8")
+    assert "NODE_CONTROL_TOKEN=" in first
+    assert "NODE_CREDENTIAL_ENCRYPTION_KEY=" in first
+    assert "AGENT_ATTACHMENT_SIGNING_KEY=" in first
+    # Second call is a no-op (keys already in os.environ from the first call).
+    env.write_text("", encoding="utf-8")
+    lifecycle.ensure_security_keys(env)
+    assert env.read_text(encoding="utf-8") == ""
