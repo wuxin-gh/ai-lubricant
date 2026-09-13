@@ -44,10 +44,13 @@
 cp .env.example .env
 #   至少填 [marketplace] repo_url（可选）、确认 node_control_token（两进程同值即可，留空自动生成）
 
-# 2. 一键起依赖 + 两进程
+# 2. 生成 compose 启动前必须固定的共享密钥（NODE_CONTROL_TOKEN 等）
+python script/init_compose_env.py
+
+# 3. 一键起依赖 + 两进程
 docker compose up -d                  # postgres + redis + ai-lubricant + node-server
 
-# 3.（可选）启用 ClickHouse
+# 4.（可选）启用 ClickHouse
 docker compose --profile clickhouse up -d
 ```
 
