@@ -275,14 +275,23 @@ async def create_device_pairing_resource(body: MintPairingCodeReq, user: User = 
     return {"code": code, "ttl": ttl}
 
 
-# ── iOS device management (role ios_host) ───────────────────────────────────────
+# ── iOS device management (capability ios_mgmt) ─────────────────────────────────
+# Hosts are selected by the *capability*, not the role: iOS device management
+# needs go-ios + usbmuxd on the host, so any node advertising ios_mgmt can serve
+# it — an execution node on a Mac/Windows box with an iPhone attached, as well
+# as the dedicated node-ios binary (role=ios_host).
+def _is_ios_host(node: dict) -> bool:
+    """True when a list_my_nodes row advertises iOS device management."""
+    return ((node.get("capabilities") or {}).get("ios_mgmt") == "true")
+
+
 @router.get("/resources/ios-hosts")
 async def list_ios_hosts(user: User = Depends(get_current_user)) -> dict:
     """List available iOS host nodes the user can access."""
     from .nodes_service import nodes_service
 
     my_nodes = (await nodes_service.list_my_nodes(user.id)).get("nodes") or []
-    hosts = [n for n in my_nodes if n.get("role") == "ios_host"]
+    hosts = [n for n in my_nodes if _is_ios_host(n)]
     return {"ios_hosts": hosts}
 
 
@@ -301,7 +310,7 @@ async def scan_all_ios_devices(user: User = Depends(get_current_user)) -> dict:
     from .nodes_service import nodes_service
 
     my_nodes = (await nodes_service.list_my_nodes(user.id)).get("nodes") or []
-    hosts = [n for n in my_nodes if n.get("role") == "ios_host"]
+    hosts = [n for n in my_nodes if _is_ios_host(n)]
     client = get_node_client()
 
     async def _one(host: dict) -> dict:
@@ -338,7 +347,7 @@ async def list_all_ios_devices(user: User = Depends(get_current_user)) -> dict:
     from .nodes_service import nodes_service
 
     my_nodes = (await nodes_service.list_my_nodes(user.id)).get("nodes") or []
-    hosts = [n for n in my_nodes if n.get("role") == "ios_host"]
+    hosts = [n for n in my_nodes if _is_ios_host(n)]
 
     async def _one(host: dict) -> dict:
         node_id = str(host.get("node_id") or "")
