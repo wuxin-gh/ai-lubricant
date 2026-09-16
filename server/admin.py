@@ -4784,21 +4784,30 @@ async def oauth_loopback_callback(request: Request):
 
 @router.post("/providers/{name}/accounts/auth/replay")
 async def replay_provider_account_auth(name: str, data: dict, token: str = Header(None, alias="Authorization")):
-    """手工补投回调地址：把浏览器地址栏里的整条 URL 粘回来，当作那次本机回调处理。
+    """手工补投：把浏览器地址栏里的整条 URL（或控制台复制的凭证块）粘回来补投那次授权。
 
     跨机部署时上游回调落在用户自己机器的 127.0.0.1 上（那台机器没有本服务，页面打不开），
     但地址栏里的参数是完整的（code / secret / redirect 都在）。管理员复制整条地址粘进
     管理端，服务端按与 ``GET /oauth/callback`` 完全相同的「认领 → 换码 / 回填」逻辑补投。
     只处理本渠道的会话；与 ticket 轮询双通道幂等（_finalize_authorized_auth 有 completed 护栏）。
+
+    除 URL 外还接受**非 URL 载荷**（渠道让用户从浏览器控制台复制凭证块时用）：``{``/``[``
+    开头的粘贴跳过 query 解析（JSON 里的 base64 ``=`` 会被 parse_qs 切碎），以空 ``params``
+    + 原文 ``callback_url`` 交给渠道钩子自行识别。解析不出参数的粘贴同样交给钩子——裸
+    token 这类载荷本来就没有 query，由知道「本会话在等什么」的渠道判定比在这里拦更准
+    （拦掉只会让用户拿到一个与实情无关的报错）。
     """
     admin_token = await _require_admin(token)
     raw = data.get("callback_url") if isinstance(data, dict) else None
-    params = _parse_callback_url_params(raw)
-    if not params:
-        raise HTTPException(status_code=400, detail="回调地址里没有可识别的参数，请粘贴浏览器地址栏的完整 URL")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        raise HTTPException(status_code=400, detail="请粘贴回调地址或渠道提示的凭证内容")
+    # JSON 载荷别喂给 parse_qs（base64 '=' 会被切成垃圾键）；其余照常解析，解析不出就
+    # 空 params 透传，由渠道钩子按自己的会话类型判定认领与否。
+    params = {} if text[:1] in ("{", "[") else _parse_callback_url_params(text)
     # 整条 URL 也透传给渠道钩子：需要 fragment（#token=…）或非常规参数的 spec 自己解析。
     result = await _process_loopback_params(
-        params, only_provider=name, callback_url=raw if isinstance(raw, str) else "")
+        params, only_provider=name, callback_url=text)
     kind = result["kind"]
     logger.info(f"[admin] auth/replay provider={name} kind={kind} keys={sorted(params)}")
     if kind == "authorized":
@@ -5466,13 +5475,28 @@ async def detect_custom_provider_input(data: dict, token: str = Header(None, ali
     return await _detect_quick_custom_provider(data.get("raw", ""))
 
 
-@router.post("/custom-providers")
-async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
-    user_id, is_admin = await _require_admin_or_user(token)
+async def _create_provider_from_config(
+    data: dict,
+    *,
+    token: str,
+    is_admin: bool = True,
+    user_id: str | None = None,
+    existing_names: set[str] | None = None,
+    log_action: str = "create_provider",
+) -> dict:
+    """从原始建渠道 payload 建一个渠道，返回 ``{"ok": True, "name": name}``。
 
+    覆盖「内置模板 / 自定义」两条分支 → 名称生成 → 配置归一化 → base_url 校验 →
+    整份写渠道 → 模型批量写 → 限流策略种子 → 运行时加载 → 审计 → 通知。
+
+    ``create_custom_provider`` 与外部渠道批量导入共用此实现，避免两条创建路径漂移。
+    ``existing_names`` 传可变集合时：既省掉每个渠道一次 ``get_providers()`` 往返，
+    也保证**批内**名称唯一——否则一批同名渠道会并发穿过 ``_auto_generate_name``。
+    """
     builtin_type = (data.get("builtin_type") or "").strip()
-    existing_configs = await config.Config.get_providers()
-    existing_names = set(existing_configs.keys()) | set(ModelClientPool.get_provider_names())
+    if existing_names is None:
+        existing_configs = await config.Config.get_providers()
+        existing_names = set(existing_configs.keys()) | set(ModelClientPool.get_provider_names())
     remark = (data.get("remark") or "").strip()
 
     if builtin_type:
@@ -5534,7 +5558,7 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
     })
     clear_policy_cache(name)
     await _load_provider_runtime(name, cfg)
-    await _log_operation(token, "create_provider", "provider", name, None, cfg)
+    await _log_operation(token, log_action, "provider", name, None, cfg)
     from user_platform.notify_core import emit_notification_background
     emit_notification_background(
         "channel.created",
@@ -5543,7 +5567,16 @@ async def create_custom_provider(data: dict, token: str = Header(None, alias="Au
         severity="info",
         dedupe_key=f"channel.created:{name}",
     )
+    existing_names.add(name)
     return {"ok": True, "name": name}
+
+
+@router.post("/custom-providers")
+async def create_custom_provider(data: dict, token: str = Header(None, alias="Authorization")):
+    user_id, is_admin = await _require_admin_or_user(token)
+    return await _create_provider_from_config(
+        data, token=token, is_admin=is_admin, user_id=user_id,
+    )
 
 
 @router.post("/custom-providers/upstream-models")

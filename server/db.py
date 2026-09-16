@@ -8552,6 +8552,16 @@ class PostgresClient:
                 "extra_config": extra_config,
                 "enabled": True if enabled is None else bool(enabled),
             }
+        if isinstance(item, str):
+            # 裸字符串是「上下游同名」的模型 id。必须单独判，否则会落进下面的序列分支：
+            # 字符串本身是序列，"gpt-4o" 会被拆成 ("g", "p") —— 静默写坏模型名。
+            model_id = item.strip()
+            return {
+                "upstream_model_id": model_id,
+                "model_id": model_id,
+                "extra_config": {},
+                "enabled": True,
+            }
         upstream_id = str(item[0] if len(item) > 0 else "").strip()
         model_id = str(item[1] if len(item) > 1 else upstream_id).strip() or upstream_id
         return {
