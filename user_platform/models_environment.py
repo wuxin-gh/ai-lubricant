@@ -55,6 +55,14 @@ ENV_RESOURCE_MCP = "mcp"
 ENV_RESOURCE_PLUGIN = "plugin"
 ENV_RESOURCE_KINDS = (ENV_RESOURCE_SKILL, ENV_RESOURCE_MCP, ENV_RESOURCE_PLUGIN)
 
+# How a session's working tree is materialized. ``shared`` is the historic
+# per-session clone; ``worktree`` shares one checkout across the environment's
+# tasks. Kept as plain strings (not a DB enum) so a node that predates the
+# feature simply ignores the tag it does not know.
+WORKSPACE_MODE_SHARED = "shared"
+WORKSPACE_MODE_WORKTREE = "worktree"
+WORKSPACE_MODES = (WORKSPACE_MODE_SHARED, WORKSPACE_MODE_WORKTREE)
+
 
 class TaskEnvironment(Model):
     """One user-owned environment: a project's landing on one node.
@@ -86,6 +94,15 @@ class TaskEnvironment(Model):
     # Lifecycle gate. False revokes this environment's git credential and
     # refuses new sessions; the checkout on disk is left alone.
     enabled = fields.BooleanField(default=True)
+    # How a session's working tree is materialized on the node:
+    #   ``shared``   — the session clones its own tree (the historic behavior).
+    #   ``worktree`` — the environment holds ONE durable checkout and each task
+    #                  gets a git worktree cut from it, so the object database
+    #                  (and the clone transfer) is paid for once per environment
+    #                  instead of once per task.
+    # Only meaningful with a bound project; without one there is no repository to
+    # share.
+    workspace_mode = fields.CharField(max_length=16, default=WORKSPACE_MODE_SHARED)
     # Set when the environment's working tree is a directory the node did NOT
     # create (a path the operator already had). Delete then unbinds instead of
     # removing the tree — deleting a user's own checkout would be data loss.

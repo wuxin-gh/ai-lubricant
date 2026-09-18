@@ -914,6 +914,7 @@ class TaskService:
                 "resource": req.get("resource"),
                 "reasoning_effort": str(req.get("reasoning_effort") or "medium"),
                 "env_mode": (req.get("env_mode") or "").strip().lower() or None,
+                "workspace_mode": (req.get("workspace_mode") or "").strip().lower() or None,
                 "env_id": (req.get("env_id") or "").strip() or None,
                 "env_name": (req.get("env_name") or "").strip() or None,
                 # 环境自带资源的激活子集（名字列表）。空/缺失 = 全激活；非空 =
@@ -1174,6 +1175,11 @@ class TaskService:
 
         try:
             await self._rewrite_repo_for_git_proxy(req, task)
+            # Environment-backed workspace: when the task's environment is set to
+            # the worktree mode, the node gets a shared checkout to cut from
+            # instead of cloning per task. Must run AFTER the proxy rewrite — it
+            # replaces the per-task credential with the environment's.
+            await self._apply_environment_workspace(req, task)
             # 派发前确保 principal「存在 + 启用」；创建时建失败的话在此补建，并
             # 重放一次 grants（否则 _principal_mcp_specs 读到空，会话静默丢工具）。
             await self._ensure_task_mcp_principal(task)
@@ -1498,6 +1504,77 @@ class TaskService:
         except Exception:  # noqa: BLE001
             logger.exception("[user-platform] task {} submodule allowlist build failed", task.id)
 
+    async def _apply_environment_workspace(self, req: dict, task: Task) -> None:
+        """Point a worktree-mode task at its environment's shared checkout.
+
+        Two things change for such a task, and both are needed:
+
+        * **Tags.** ``workspace_mode`` + ``env_id`` tell the node to cut a git
+          worktree from the environment's checkout instead of cloning its own.
+          Carried as tags rather than new proto fields so an older node simply
+          ignores them and keeps its historic behavior.
+        * **Credential.** The clone URL becomes an *environment*-scoped proxy
+          token, not the task's. That is what makes the checkout durable: it
+          outlives any single task, and its credential is revoked by disabling
+          the environment rather than by the task ending.
+
+        A no-op unless the task's environment exists, is enabled, is bound to a
+        project, and asks for the worktree mode — every other shape keeps the
+        historic per-task clone untouched.
+
+        Failure codes (machine-readable, surfaced via the dispatch failure path):
+        ``environment_disabled`` / ``environment_has_no_project`` /
+        ``environment_project_has_no_repo``.
+        """
+        cfg = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
+        env_id = str(cfg.get("env_id") or "").strip()
+        if not env_id or not isinstance(req.get("repo"), dict):
+            return
+        env_uuid = _maybe_uuid(env_id)
+        if env_uuid is None:
+            return
+
+        from .models_environment import (
+            WORKSPACE_MODE_WORKTREE,
+            TaskEnvironment,
+        )
+        from .models_project import Project
+
+        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=task.user_id)
+        if env is None or not env.enabled:
+            # A disabled environment must not silently fall back to a per-task
+            # clone: that would look like the environment "worked" while quietly
+            # ignoring the setting the operator just turned off.
+            if env is not None:
+                raise ValueError("environment_disabled")
+            return
+        if str(env.workspace_mode or "") != WORKSPACE_MODE_WORKTREE:
+            return
+        if env.project_id is None:
+            raise ValueError("environment_has_no_project")
+
+        project = await Project.get_or_none(id=env.project_id)
+        repo_url = str((project.repo_url if project else "") or "").strip()
+        if not repo_url:
+            raise ValueError("environment_project_has_no_repo")
+
+        # Replace the task credential with the environment's. The task token
+        # would work for the first clone and then die with the task, leaving the
+        # shared checkout unable to fetch — which defeats the point.
+        if repo_url.startswith(("https://", "http://")) and (
+            await self._effective_git_identity_id(task.id)
+        ) is not None:
+            req["repo"]["repo_url"] = environment_git_proxy_url(str(env.id), repo_url)
+            for credential_field in ("username", "password", "token"):
+                req["repo"].pop(credential_field, None)
+
+        tags = req.get("_session_tags")
+        if not isinstance(tags, dict):
+            tags = {}
+        tags["workspace_mode"] = WORKSPACE_MODE_WORKTREE
+        tags["env_id"] = str(env.id)
+        req["_session_tags"] = tags
+
     async def _persist_submodule_allowlist(self, task: Task, repo_url: str, branch: str) -> None:
         """Derive the ``.gitmodules`` submodule allowlist and store it for the proxy.
 
@@ -1670,7 +1747,7 @@ class TaskService:
             "projectId": str((req.get("extra") or {}).get("project_id") or ""),
             "provider": provider,
             "interactive": True,
-            "tags": {},
+            "tags": dict(req.get("_session_tags") or {}),
         }
         # Execution-environment isolation tier. Stored on the task's
         # config_snapshot at create time. The node refuses env_mode=system
