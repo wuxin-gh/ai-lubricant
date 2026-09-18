@@ -53,6 +53,7 @@ from .models_environment import (
     TaskEnvironmentInstalled,
     TaskEnvironmentResource,
 )
+from .models_project import Project
 
 
 class EnvironmentError(Exception):
@@ -89,6 +90,16 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         "name": row.name,
         "description": row.description or None,
         "node_id": row.node_id,
+        "project_id": str(row.project_id) if row.project_id else None,
+        # Lifecycle gate, enforced live by the git proxy: disabling revokes this
+        # environment's git credential on its next request, and re-enabling
+        # restores the same token (nothing is reissued).
+        "enabled": bool(row.enabled),
+        # Non-empty means the working tree is a directory the node did NOT create,
+        # so deleting the environment unbinds instead of removing it.
+        "external_path": row.external_path or None,
+        "submodule_paths": list(row.submodule_paths or []),
+        "init_commands": list(row.init_commands or []),
         "revision": int(row.revision or 0),
         "synced_revision": int(row.synced_revision or 0),
         # A configured-but-unsynced environment is the normal state right after an
@@ -137,12 +148,28 @@ async def get_environment(user_id: str, env_id: str) -> TaskEnvironment:
 
 
 async def create_environment(
-    user_id: str, *, node_id: str, name: str, description: str | None = None
+    user_id: str,
+    *,
+    node_id: str,
+    name: str,
+    description: str | None = None,
+    project_id: str | None = None,
+    external_path: str | None = None,
+    init_commands: list[str] | None = None,
 ) -> dict:
-    """Create a shared environment. The id is database-generated.
+    """Create an environment. The id is database-generated.
 
     The id — not the name — is what tasks carry and what the node derives its
     local directory from, so renaming later never moves anything on disk.
+
+    ``project_id`` binds the environment to a project, which is what gives it a
+    repository and a git identity to clone with. It is optional so an
+    environment can still be created for its HOME/resources alone (the historic
+    shape, and what every pre-existing row is).
+
+    ``external_path`` marks the working tree as a directory the node did NOT
+    create — an operator's own checkout. That is a delete-semantics decision,
+    not a cosmetic one: see :func:`delete_environment`.
     """
     node = str(node_id or "").strip()
     label = str(name or "").strip()
@@ -153,29 +180,132 @@ async def create_environment(
     user_uuid = _uuid(user_id, field="user_id")
     if await TaskEnvironment.filter(user_id=user_uuid, node_id=node, name=label).exists():
         raise EnvironmentError("conflict", f"该节点上已有同名环境「{label}」")
+
+    bound_project: uuid.UUID | None = None
+    submodule_paths: list[str] = []
+    if project_id:
+        bound_project = _uuid(project_id, field="project_id")
+        # Ownership is checked here rather than trusted from the request: binding
+        # an environment to someone else's project would hand this environment
+        # that project's git identity at clone time.
+        project = await Project.get_or_none(id=bound_project, user_id=user_uuid)
+        if project is None:
+            raise EnvironmentError("not_found", "项目不存在或无权访问")
+        if not (project.repo_url or "").strip():
+            raise EnvironmentError(
+                "invalid_argument", "该项目未配置仓库地址，无法作为环境的代码来源"
+            )
+        # Derived once, at bind time, from the project's own .gitmodules — the
+        # git proxy reads it to decide whether an ``r/<path>`` request is a
+        # submodule this environment's repo actually declared.
+        try:
+            submodule_paths = await _project_submodule_paths(project)
+        except Exception:  # noqa: BLE001 — a probe failure must not block creation
+            logger.exception("[env] submodule allowlist build failed for project {}", bound_project)
+
     row = await TaskEnvironment.create(
         id=uuid.uuid4(),
         user_id=user_uuid,
         node_id=node,
+        project_id=bound_project,
         name=label,
         description=(description or "").strip() or None,
+        external_path=(external_path or "").strip() or None,
+        submodule_paths=submodule_paths,
+        init_commands=[str(c) for c in (init_commands or []) if str(c).strip()],
     )
     # Provision the directory eagerly when the node is reachable. An offline node
     # is not an error: the row exists, and the directory is created on first use
     # (resolveHome mkdirs it) or on the next sync.
-    try:
-        from .nodes_service import nodes_service
+    #
+    # An external_path is deliberately NOT provisioned: that directory already
+    # exists and belongs to the operator, so there is nothing to create and
+    # nothing we may write.
+    if not row.external_path:
+        try:
+            from .nodes_service import nodes_service
 
-        await nodes_service.manage_environment(node, str(row.id), "create")
-    except Exception as exc:  # noqa: BLE001
-        logger.info("[env] provision deferred for {} on {}: {}", row.id, node, exc)
+            await nodes_service.manage_environment(node, str(row.id), "create")
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[env] provision deferred for {} on {}: {}", row.id, node, exc)
     return _env_dict(row)
 
 
+async def _project_submodule_paths(project: Any) -> list[str]:
+    """Same-host submodule paths the project's ``.gitmodules`` declares.
+
+    Mirrors ``TaskService._persist_submodule_allowlist``: fetch ``.gitmodules``
+    through the project's own git identity, keep only submodules whose host
+    matches the parent's (a different host cannot be served by the proxy), and
+    return the host-relative paths.
+
+    Best-effort by design: a repo without submodules, an unreachable host, or a
+    malformed file all yield ``[]``, which only means the proxy refuses ``r/``
+    requests for submodules — the main clone is unaffected.
+    """
+    import base64 as _base64
+    from urllib.parse import urlparse
+
+    from . import git_clients
+    from .git_service import git_service
+    from .project_service import _derive_full_name, _resolve_submodule_url, parse_gitmodules
+
+    repo_url = str(project.repo_url or "").strip()
+    identity_id = getattr(project, "git_identity_id", None)
+    if not repo_url or identity_id is None:
+        return []
+    identity = await git_service.load_identity_for_read(str(identity_id))
+    if identity is None or not identity.access_token:
+        return []
+    platform = (identity.platform or "").lower()
+    if not git_clients.supports_platform(platform):
+        return []
+    full_name = _derive_full_name(repo_url)
+    if not full_name:
+        return []
+    try:
+        blob = await git_clients.fetch_blob(
+            platform, full_name, git_service._build_repo_options(identity),
+            path=".gitmodules", ref=str(project.branch or ""),
+        )
+    except git_clients.GitClientError:
+        return []
+    if blob is None or not blob.content:
+        return []
+    try:
+        text = _base64.b64decode(blob.content, validate=True).decode("utf-8", errors="replace")
+    except (ValueError, UnicodeDecodeError):
+        return []
+
+    parent = urlparse(repo_url)
+    parent_authority = f"{parent.scheme.lower()}://{parent.netloc.lower()}"
+    paths: list[str] = []
+    for section in parse_gitmodules(text):
+        parsed = urlparse(_resolve_submodule_url(repo_url, section["url"]))
+        if f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" != parent_authority:
+            continue
+        sub_path = (parsed.path or "").strip("/")
+        if sub_path:
+            paths.append(sub_path)
+    return sorted(set(paths))
+
+
 async def update_environment(
-    user_id: str, env_id: str, *, name: str | None = None, description: str | None = None
+    user_id: str,
+    env_id: str,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    enabled: bool | None = None,
+    init_commands: list[str] | None = None,
 ) -> dict:
-    """Rename / re-describe an environment. Does not touch the node."""
+    """Rename / re-describe / enable / disable. Does not touch the node.
+
+    ``enabled`` is a pure state flip: the git proxy re-reads this row on every
+    request, so disabling takes effect immediately and re-enabling restores the
+    SAME token. Nothing on the node has to change, which is why this stays a
+    metadata-only operation.
+    """
     row = await get_environment(user_id, env_id)
     if name is not None:
         label = str(name).strip()
@@ -188,6 +318,10 @@ async def update_environment(
         row.name = label
     if description is not None:
         row.description = str(description).strip() or None
+    if enabled is not None:
+        row.enabled = bool(enabled)
+    if init_commands is not None:
+        row.init_commands = [str(c) for c in init_commands if str(c).strip()]
     await row.save()
     return _env_dict(row)
 
@@ -198,20 +332,36 @@ async def delete_environment(user_id: str, env_id: str) -> dict:
     The node call comes first so a failure leaves the row (and its id) intact —
     dropping the row while the directory survives would orphan real disk with no
     way to reach it from the UI.
+
+    An ``external_path`` environment is the exception: its working tree is a
+    directory the node did NOT create (the operator's own checkout), so the
+    directory is never removed — only the binding is. Deleting a user's own
+    working tree because they detached an environment from it would be data
+    loss, and unrecoverable.
     """
     row = await get_environment(user_id, env_id)
-    from .nodes_service import nodes_service
+    external = bool((row.external_path or "").strip())
 
-    try:
-        await nodes_service.manage_environment(row.node_id, str(row.id), "remove")
-    except Exception as exc:  # noqa: BLE001
-        raise EnvironmentError(
-            "failed_precondition", f"节点未能删除环境目录：{exc}"
-        ) from exc
+    if not external:
+        from .nodes_service import nodes_service
+
+        try:
+            await nodes_service.manage_environment(row.node_id, str(row.id), "remove")
+        except Exception as exc:  # noqa: BLE001
+            raise EnvironmentError(
+                "failed_precondition", f"节点未能删除环境目录：{exc}"
+            ) from exc
+
     await TaskEnvironmentResource.filter(env_id=row.id).delete()
     await TaskEnvironmentInstalled.filter(env_id=row.id).delete()
     await row.delete()
-    return {"deleted": True, "id": str(row.id)}
+    return {
+        "deleted": True,
+        "id": str(row.id),
+        # Reported so the UI can say the checkout was left in place rather than
+        # silently implying it was cleaned up.
+        "kept_external_path": row.external_path if external else None,
+    }
 
 
 # ── resource set (the user's configured skill/MCP/plugin list) ────────────────

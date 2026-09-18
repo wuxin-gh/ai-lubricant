@@ -57,20 +57,48 @@ ENV_RESOURCE_KINDS = (ENV_RESOURCE_SKILL, ENV_RESOURCE_MCP, ENV_RESOURCE_PLUGIN)
 
 
 class TaskEnvironment(Model):
-    """One user-owned shared environment.
+    """One user-owned environment: a project's landing on one node.
 
-    ``id`` is database-generated and is what the task carries as its ``env_id``;
-    the node derives its own local directory from it, so renaming ``name`` never
-    moves anything on disk. ``node_id`` is the node whose disk holds this
-    environment's HOME: the resource set is portable data, but an installed
-    toolchain is not, so an environment is pinned to the node it was created on.
+    An environment is the durable half of the old "shared tier": it owns the
+    working tree, the resource set, and the git credential scope, while sessions
+    come and go on top of it. ``node_id`` pins it to the node whose disk holds
+    the checkout — the resource set is portable data, but an installed toolchain
+    and a cloned repo are not.
+
+    ``project_id`` is what the environment is *of*. It is nullable only so rows
+    predating this field keep working; an environment without a project has no
+    repository, which is exactly the pre-project behavior.
+
+    ``enabled`` is the lifecycle gate, and it is enforced live rather than by
+    invalidating anything: the git proxy checks this row on every request (see
+    ``node_server.git_proxy._resolve``), so disabling an environment revokes its
+    git access immediately and re-enabling restores it — no token reissue.
     """
 
     id = fields.UUIDField(pk=True)
     user_id = fields.UUIDField()
     node_id = fields.CharField(max_length=128)
+    # The project this environment is a landing of. NULL = no repository bound
+    # (legacy rows, and environments used only for their HOME/resources).
+    project_id = fields.UUIDField(null=True)
     name = fields.CharField(max_length=255)
     description = fields.TextField(null=True)
+    # Lifecycle gate. False revokes this environment's git credential and
+    # refuses new sessions; the checkout on disk is left alone.
+    enabled = fields.BooleanField(default=True)
+    # Set when the environment's working tree is a directory the node did NOT
+    # create (a path the operator already had). Delete then unbinds instead of
+    # removing the tree — deleting a user's own checkout would be data loss.
+    external_path = fields.TextField(null=True)
+    # Same-host submodule paths the project's ``.gitmodules`` declares, in
+    # ``owner/repo.git`` form. Derived once at bind time and read by the git
+    # proxy to decide whether an ``r/<path>`` request is a submodule this
+    # environment's repo actually declared — the proxy never trusts a
+    # node-supplied list. Mirrors ``mc_tasks.config_snapshot.submodule_paths``.
+    submodule_paths = fields.JSONField(default=list)
+    # Per-environment init commands (dependency links, config copies). Run once
+    # when the working tree is first prepared; see the plan doc §5.
+    init_commands = fields.JSONField(default=list)
     # Bumped on every resource-set edit. The node reports back the revision it
     # last synced so the page can say "配置已改，待同步".
     revision = fields.BigIntField(default=0)
@@ -85,7 +113,7 @@ class TaskEnvironment(Model):
     class Meta:
         table = "mc_task_environments"
         unique_together = (("user_id", "node_id", "name"),)
-        indexes = (("user_id",), ("node_id",))
+        indexes = (("user_id",), ("node_id",), ("project_id",))
 
 
 class TaskEnvironmentResource(Model):

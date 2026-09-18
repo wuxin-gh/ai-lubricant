@@ -136,15 +136,20 @@ def _git_proxy_control_token() -> str:
     return (config.settings.node_control_token or "").strip()
 
 
-def _git_proxy_token(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str = _GIT_PROXY_MODE_RO) -> str:
+def _git_proxy_token(principal_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str = _GIT_PROXY_MODE_RO) -> str:
     """Stateless signed token the node embeds as the clone URL's userinfo.
 
-    Format: ``<task_id>.<scope>.<mode>.<sig>`` where ``sig`` is the first 32 hex
-    chars of ``HMAC-SHA256(node_control_token, "git-proxy:<task_id>:<scope>:<mode>")``.
+    Format: ``<id>.<scope>.<mode>.<sig>`` where ``sig`` is the first 32 hex
+    chars of ``HMAC-SHA256(node_control_token, "git-proxy:<id>:<scope>:<mode>")``.
     The proxy verifies ``sig`` against the same formula (see
     ``node_server.git_proxy._sign``). The 4-segment shape supersedes the old
-    2-segment ``<task_id>.<sig>``; old tokens fail validation after deploy, which
+    2-segment ``<id>.<sig>``; old tokens fail validation after deploy, which
     is fine — a re-dispatch re-mints with the new shape.
+
+    ``principal_id`` is a Task id (per-task credential) or an Environment id
+    (per-environment credential, for a checkout that outlives any single task).
+    Both are UUIDs, so nothing here distinguishes them; the proxy picks the
+    resolution path by which table holds the id.
     """
     import hashlib
     import hmac
@@ -154,14 +159,14 @@ def _git_proxy_token(task_id: str, scope: str = _GIT_PROXY_SCOPE_MAIN, mode: str
     mode = mode if mode in (_GIT_PROXY_MODE_RO, _GIT_PROXY_MODE_RW) else _GIT_PROXY_MODE_RO
     digest = hmac.new(
         key,
-        f"{_GIT_PROXY_DOMAIN}:{task_id}:{scope}:{mode}".encode("utf-8"),
+        f"{_GIT_PROXY_DOMAIN}:{principal_id}:{scope}:{mode}".encode("utf-8"),
         hashlib.sha256,
     )
-    return f"{task_id}.{scope}.{mode}.{digest.hexdigest()[:32]}"
+    return f"{principal_id}.{scope}.{mode}.{digest.hexdigest()[:32]}"
 
 
 def _git_proxy_url(
-    task_id: str,
+    principal_id: str,
     scope: str = _GIT_PROXY_SCOPE_MAIN,
     mode: str = _GIT_PROXY_MODE_RO,
     *,
@@ -183,7 +188,7 @@ def _git_proxy_url(
     (see :func:`project_service.parse_gitmodules` + the proxy's ``r/`` route).
     """
     origin = _git_proxy_origin()
-    token = _git_proxy_token(task_id, scope, mode)
+    token = _git_proxy_token(principal_id, scope, mode)
     suffix = _GIT_PROXY_PATH
     if repo_path:
         suffix = f"{suffix}/r/{repo_path}"
@@ -200,6 +205,28 @@ def _host_relative_path(repo_url: str) -> str:
     parsed = urlparse(repo_url.strip())
     path = (parsed.path or "").strip("/")
     return path
+
+
+def environment_git_proxy_url(env_id: str, repo_url: str) -> str:
+    """Clone URL an environment's long-lived checkout uses.
+
+    Same proxy, same token shape as a task's — only the id differs (an
+    environment id instead of a task id), which is what lets ONE checkout serve
+    every task that runs on the environment. ``rw`` because an environment's
+    working tree is where work is committed and pushed from.
+
+    Raises when the proxy is not configured: a private repo has no other way to
+    authenticate, and shipping a credential-less URL would fail at the node with
+    an opaque git error instead of naming the missing deployment setting.
+    """
+    if not _git_proxy_origin():
+        raise ValueError("git_proxy_origin_missing")
+    if not _git_proxy_control_token():
+        raise ValueError("git_proxy_token_missing")
+    return _git_proxy_url(
+        str(env_id), _GIT_PROXY_SCOPE_MAIN, _GIT_PROXY_MODE_RW,
+        repo_path=_host_relative_path(repo_url),
+    )
 
 
 @dataclass

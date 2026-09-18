@@ -60,11 +60,25 @@ class CreateEnvReq(BaseModel):
     node_id: str
     name: str
     description: str | None = None
+    # Binds the environment to a project, which is what gives it a repository
+    # and a git identity. Optional: an environment can still exist for its
+    # HOME/resources alone (the historic shape).
+    project_id: str | None = None
+    # The working tree is a directory the node did NOT create (an operator's own
+    # checkout). Deleting the environment then unbinds instead of removing it.
+    external_path: str | None = None
+    # Commands run once when the working tree is first prepared (dependency
+    # links, config copies).
+    init_commands: list[str] | None = None
 
 
 class UpdateEnvReq(BaseModel):
     name: str | None = None
     description: str | None = None
+    # Lifecycle gate. Disabling revokes the environment's git credential on its
+    # next request and refuses new sessions; re-enabling restores the same token.
+    enabled: bool | None = None
+    init_commands: list[str] | None = None
 
 
 class AddEnvResourceReq(BaseModel):
@@ -90,13 +104,16 @@ async def list_environments(
 
 @router.post("/environments")
 async def create_environment(body: CreateEnvReq, user: User = Depends(get_current_user)) -> dict:
-    """Create a shared environment (id is database-generated)."""
+    """Create an environment (id is database-generated)."""
     return await _guard(
         environment_service.create_environment(
             str(user.id),
             node_id=body.node_id,
             name=body.name,
             description=body.description,
+            project_id=body.project_id,
+            external_path=body.external_path,
+            init_commands=body.init_commands,
         )
     )
 
@@ -116,17 +133,33 @@ async def get_environment(env_id: str, user: User = Depends(get_current_user)) -
 async def update_environment(
     env_id: str, body: UpdateEnvReq, user: User = Depends(get_current_user)
 ) -> dict:
-    """Rename / re-describe. The id (and the node-side directory) never moves."""
+    """Rename / re-describe / enable / disable.
+
+    The id (and the node-side directory) never moves. ``enabled`` is enforced
+    live by the git proxy rather than by invalidating anything, so disabling
+    revokes this environment's git access on its next request and re-enabling
+    restores the same token.
+    """
     return await _guard(
         environment_service.update_environment(
-            str(user.id), env_id, name=body.name, description=body.description
+            str(user.id),
+            env_id,
+            name=body.name,
+            description=body.description,
+            enabled=body.enabled,
+            init_commands=body.init_commands,
         )
     )
 
 
 @router.delete("/environments/{env_id}")
 async def delete_environment(env_id: str, user: User = Depends(get_current_user)) -> dict:
-    """Delete the environment and its node-side directory."""
+    """Delete the environment.
+
+    Its node-side directory is removed too — unless the environment points at an
+    ``external_path`` (a checkout the node did not create), in which case only
+    the binding is dropped and the directory is left untouched.
+    """
     return await _guard(environment_service.delete_environment(str(user.id), env_id))
 
 
