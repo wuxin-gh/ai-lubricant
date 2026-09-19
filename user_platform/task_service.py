@@ -122,6 +122,31 @@ _GIT_PROXY_SCOPE_MAIN = "main"
 _GIT_PROXY_MODE_RO = "ro"
 _GIT_PROXY_MODE_RW = "rw"
 
+# 私有仓库 clone 只能经服务端 git proxy 鉴权。缺前置配置时这两条会从
+# ``_rewrite_repo_for_git_proxy`` 抛上来，经 dispatch 失败路径落进 dispatch_error。
+# 文案直说缺哪个环境变量：这是运维能改的部署配置，不该变成一句「派发异常」。
+_GIT_PROXY_CONFIG_HINT = {
+    "git_proxy_origin_missing": "私有仓库需要服务端 git 代理，但未配置控制面公网地址（AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL）",
+    "git_proxy_token_missing": "私有仓库需要服务端 git 代理，但未配置控制面共享令牌（NODE_CONTROL_TOKEN）",
+    "environment_disabled": "环境已禁用，无法在其上运行任务",
+    "environment_has_no_project": "环境设为工作区模式但未绑定项目，无法建立共享检出",
+    "environment_project_has_no_repo": "环境绑定的项目没有仓库地址，无法建立共享检出",
+}
+
+
+def _dispatch_failure_text(exc: Exception) -> str:
+    """把派发路径上的异常翻成一句能读的原因。
+
+    默认 ``str(exc)`` 对 ``ValueError("git_proxy_origin_missing")`` 这种机器码
+    只会显示成裸的标识符，用户看不懂。已知的机器码在这里翻成人话；其余原样透出
+    （多数是运行时/节点的原文，本身已可读）。
+    """
+    raw = str(exc) or ""
+    hint = _GIT_PROXY_CONFIG_HINT.get(raw.strip())
+    if hint:
+        return f"{hint}，请联系管理员"
+    return raw or "派发异常"
+
 
 def _git_proxy_origin() -> str:
     from . import config
@@ -914,7 +939,6 @@ class TaskService:
                 "resource": req.get("resource"),
                 "reasoning_effort": str(req.get("reasoning_effort") or "medium"),
                 "env_mode": (req.get("env_mode") or "").strip().lower() or None,
-                "workspace_mode": (req.get("workspace_mode") or "").strip().lower() or None,
                 "env_id": (req.get("env_id") or "").strip() or None,
                 "env_name": (req.get("env_name") or "").strip() or None,
                 # 环境自带资源的激活子集（名字列表）。空/缺失 = 全激活；非空 =
@@ -1302,7 +1326,9 @@ class TaskService:
         except Exception as exc:
             logger.exception("[user-platform] task {} orchestration failed", task.id)
             await self._disable_task_mcp_principal(task)
-            await self._mark_dispatch_failed(task, str(exc) or "派发异常", terminal=True)
+            await self._mark_dispatch_failed(
+                task, _dispatch_failure_text(exc), terminal=True
+            )
         if (getattr(task, "workspace_state", "") or "") == "dispatch_failed" and (
             getattr(task, "status", "") or "") == "error":
             # Terminal dispatch failure: the pre-persisted first turn (deferred
@@ -1480,15 +1506,24 @@ class TaskService:
         # authenticates with keys, not a URL credential, so leave it untouched.
         if not repo_url.startswith(("https://", "http://")):
             return
-        if not _git_proxy_origin():
-            return
-        # No shared control token ⇒ the proxy keys its HMAC on an empty secret
-        # and refuses (503). Keep the existing direct-clone behavior instead of
-        # shipping a URL the node can't use.
-        if not _git_proxy_control_token():
-            return
+        # An identity-less repo is a PUBLIC repo: a direct clone is the correct
+        # behavior (there is no credential to inject), not a degradation.
         if await self._effective_git_identity_id(task.id) is None:
             return
+        # From here on the repo is PRIVATE and we have a credential for it, so the
+        # proxy is the only path that can authenticate the clone. The three
+        # preconditions below used to `return` silently — which left a private
+        # clone to run with no credential, and git then either failed opaquely or
+        # (on a host with a credential helper) prompted for an account/password.
+        # Raise instead, naming the exact missing piece: this is a deployment
+        # misconfiguration an operator can fix, and the message is what reaches
+        # dispatch_error / the task page.
+        if not _git_proxy_origin():
+            raise ValueError("git_proxy_origin_missing")
+        if not _git_proxy_control_token():
+            # No shared control token ⇒ the proxy keys its HMAC on an empty secret
+            # and refuses (503). Shipping the URL anyway would fail at the node.
+            raise ValueError("git_proxy_token_missing")
         rewritten = dict(repo)
         rewritten["repo_url"] = _git_proxy_url(
             str(task.id), _GIT_PROXY_SCOPE_MAIN, _GIT_PROXY_MODE_RW,
@@ -1521,10 +1556,6 @@ class TaskService:
         A no-op unless the task's environment exists, is enabled, is bound to a
         project, and asks for the worktree mode — every other shape keeps the
         historic per-task clone untouched.
-
-        Failure codes (machine-readable, surfaced via the dispatch failure path):
-        ``environment_disabled`` / ``environment_has_no_project`` /
-        ``environment_project_has_no_repo``.
         """
         cfg = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
         env_id = str(cfg.get("env_id") or "").strip()
@@ -2112,6 +2143,10 @@ class TaskService:
 
             try:
                 await self._rewrite_repo_for_git_proxy(req, current)
+                # Re-dispatch must apply the same environment-workspace rewrite as the
+                # first dispatch — without it, a re-dispatched worktree task falls
+                # back to a per-task clone, defeating the shared-checkout point.
+                await self._apply_environment_workspace(req, current)
                 session = self._build_session(req, current)
                 assoc_env = await self._build_association_env(req, current)
                 if assoc_env:
