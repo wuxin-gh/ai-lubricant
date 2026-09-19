@@ -176,3 +176,93 @@ async def test_disabled_environment_refuses_worktree(tortoise_db):
             await service._apply_environment_workspace(req, task)
     finally:
         monkeypatch.undo()
+
+
+# ── external mode: adopt a directory that already exists on the node ────────
+
+
+def _ext_env_kwargs(user_uuid, **overrides):
+    """An external-path environment: no project, an adopted directory."""
+    base = dict(
+        id=uuid.uuid4(),
+        user_id=user_uuid,
+        node_id="node-1",
+        project_id=None,
+        name="env-ext",
+        workspace_mode="external",
+        external_path="/home/op/my-checkout",
+    )
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.asyncio
+async def test_external_env_emits_external_tags(tortoise_db):
+    """An external-path env points the node at the adopted directory directly.
+
+    No credential is rewritten: the tree already exists and carries its own git
+    state, so there is nothing to clone and no token to mint. The tags are what
+    the node's external-workdir code reads off the session spec.
+    """
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(**_ext_env_kwargs(uuid.UUID(user_id)))
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "external"
+    assert tags["env_id"] == str(env.id)
+    assert tags["external_workdir"] == "/home/op/my-checkout"
+    # The repo URL is left untouched: the node must NOT be handed a credential
+    # it has no reason to use, and an old node that ignores the tag would clone
+    # with whatever the task came with — which is correct for a fallback.
+    assert req["repo"]["repo_url"] == "https://github.com/o/r.git"
+
+
+@pytest.mark.asyncio
+async def test_external_env_disabled_refuses(tortoise_db):
+    """A disabled external env must refuse — not silently adopt then run."""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        **_ext_env_kwargs(uuid.UUID(user_id), enabled=False)
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    with pytest.raises(ValueError, match="environment_disabled"):
+        await service._apply_environment_workspace(req, task)
+
+
+@pytest.mark.asyncio
+async def test_external_env_with_worktree_mode_is_conflict(tortoise_db):
+    """external_path + workspace_mode=worktree cannot coexist.
+
+    worktree would have to fetch into the operator's tree — the one thing
+    adoption promises not to do. This row shape is refused at creation too;
+    this test guards the dispatch path against a hand-edited row.
+    """
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        **_ext_env_kwargs(
+            uuid.UUID(user_id), workspace_mode="worktree",
+        )
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    with pytest.raises(ValueError, match="environment_worktree_external_conflict"):
+        await service._apply_environment_workspace(req, task)

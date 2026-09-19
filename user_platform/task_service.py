@@ -131,6 +131,8 @@ _GIT_PROXY_CONFIG_HINT = {
     "environment_disabled": "环境已禁用，无法在其上运行任务",
     "environment_has_no_project": "环境设为工作区模式但未绑定项目，无法建立共享检出",
     "environment_project_has_no_repo": "环境绑定的项目没有仓库地址，无法建立共享检出",
+    "environment_worktree_external_conflict": "环境同时启用了 worktree 与外部目录，两者不能共存",
+    "environment_external_path_missing": "环境指向的外部目录在节点上不存在",
 }
 
 
@@ -1566,6 +1568,7 @@ class TaskService:
             return
 
         from .models_environment import (
+            WORKSPACE_MODE_EXTERNAL,
             WORKSPACE_MODE_WORKTREE,
             TaskEnvironment,
         )
@@ -1578,6 +1581,23 @@ class TaskService:
             # ignoring the setting the operator just turned off.
             if env is not None:
                 raise ValueError("environment_disabled")
+            return
+        if str(env.external_path or "").strip():
+            # Adopted checkout: the node runs in a directory that already exists.
+            # No clone and no credential — the tree carries its own git state.
+            # worktree mode is refused at creation and again here, because the
+            # shared-checkout machinery would have to mutate the operator's tree
+            # (fetch/checkout/worktree add) — exactly what adoption promises not
+            # to do.
+            if str(env.workspace_mode or "") == WORKSPACE_MODE_WORKTREE:
+                raise ValueError("environment_worktree_external_conflict")
+            tags = req.get("_session_tags")
+            if not isinstance(tags, dict):
+                tags = {}
+            tags["workspace_mode"] = WORKSPACE_MODE_EXTERNAL
+            tags["env_id"] = str(env.id)
+            tags["external_workdir"] = str(env.external_path).strip()
+            req["_session_tags"] = tags
             return
         if str(env.workspace_mode or "") != WORKSPACE_MODE_WORKTREE:
             return

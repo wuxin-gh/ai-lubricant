@@ -43,6 +43,17 @@ _MAX_READ_BYTES = 1024 * 1024
 _MAX_WINDOWS_WRITE_BYTES = 1024
 _MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
+# Git-repo scan (environment adoption): bounded by depth, result count and a
+# prune list — a scan is a user click, not a filesystem walk. The prune list is
+# dependency/build output only; a real checkout never lives inside one.
+_GIT_REPO_SCAN_MAX_DEPTH = 5
+_GIT_REPO_SCAN_DEFAULT_DEPTH = 3
+_GIT_REPO_SCAN_MAX_REPOS = 50
+_SCAN_PRUNE_DIRS = (
+    "node_modules", ".venv", "venv", ".tox", "__pycache__", "site-packages",
+    ".cache", "target", "dist", "build",
+)
+
 
 class HostFileRequest(BaseModel):
     path: str = "/"
@@ -394,6 +405,174 @@ async def node_host_file(
     return await _do_host_file(node_id, req)
 
 
+def _scan_prune_expression() -> str:
+    """The ``-name a -o -name b`` chain shared by both scan commands."""
+    return " -o ".join(f"-name {shlex.quote(name)}" for name in _SCAN_PRUNE_DIRS)
+
+
+def _posix_git_repo_scan_command(root: str, depth: int) -> str:
+    """List git working trees under ``root``, bounded and pruned.
+
+    ``-prune`` on the dependency directories keeps the walk off
+    ``node_modules``-shaped trees (the difference between milliseconds and
+    minutes). ``.git`` itself is pruned too so its object store is never
+    enumerated, and it is printed whether it is a directory (a normal clone)
+    or a file (a worktree/submodule checkout) — either way its parent is a
+    working tree worth listing.
+
+    GNU/BSD 都支持的写法：不用 ``-printf``（macOS find 没有）；``-maxdepth``
+    两者皆有；``\\( ... \\)`` 分组加显式 ``-print``（出现显式动作后 find 不再
+    隐式打印）。超时由调用方给的 ``timeout_ms`` 兜底。
+    """
+    qroot = shlex.quote(root)
+    prune = _scan_prune_expression()
+    return (
+        f"find {qroot} -maxdepth {depth} "
+        f"\\( -type d \\( {prune} \\) \\) -prune -o -name .git -prune -print 2>/dev/null"
+    )
+
+
+def _windows_git_repo_scan_command(root: str, depth: int) -> str:
+    """PowerShell equivalent of :func:`_posix_git_repo_scan_command`.
+
+    Enumerates ``.git`` entries (dir or file — a worktree's ``.git`` is a file)
+    with a depth-bounded manual walk, pruning the same dependency directories.
+    ``-Force`` is required or hidden entries like ``.git`` are skipped.
+    """
+    prune = ",".join(f"'{name}'" for name in _SCAN_PRUNE_DIRS)
+    body = (
+        _ps_path_assignment(root)
+        + f"$max={depth};$prune=@({prune});$out=New-Object System.Collections.ArrayList;"
+        + "function Walk([string]$d,[int]$level){"
+        + "if($level -gt $max){return};"
+        + "$items=@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue);"
+        + "foreach($i in $items){"
+        + "if($i.Name -eq '.git'){[void]$out.Add($d);continue};"
+        + "if($i.PSIsContainer -and ($prune -notcontains $i.Name)){Walk $i.FullName ($level+1)}"
+        + "}};"
+        + "Walk $p 0;"
+        + "[pscustomobject]@{repos=@($out)}|ConvertTo-Json -Depth 4 -Compress"
+    )
+    return _powershell_command(body)
+
+
+def _parse_posix_scan(stdout: str) -> list[str]:
+    """Turn ``find``'s ``.../.git`` lines into the parent working-tree paths."""
+    repos: list[str] = []
+    for line in (stdout or "").splitlines():
+        entry = line.strip()
+        if not entry.endswith("/.git"):
+            continue
+        parent = entry[: -len("/.git")]
+        if parent:
+            repos.append(parent)
+    return repos
+
+
+def _parse_windows_scan(result: dict[str, Any]) -> list[str]:
+    payload = _json_output(result)
+    raw = payload.get("repos")
+    if not isinstance(raw, list):
+        return []
+    repos: list[str] = []
+    for item in raw:
+        try:
+            repos.append(_native_to_windows_path(str(item or "")))
+        except (TypeError, ValueError):
+            continue
+    return repos
+
+
+class GitRepoScanReq(BaseModel):
+    """Scan parameters. ``root`` defaults to the node's HOME when empty."""
+
+    root: str = ""
+    depth: int = _GIT_REPO_SCAN_DEFAULT_DEPTH
+
+
+async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]:
+    """List git working trees under a node directory. Authorization is the caller's job.
+
+    Empty ``root`` means the node's own HOME — the directory a user's own
+    checkouts actually live in, and the only one we can guess safely. Scanning
+    from ``/`` is never done implicitly: it is slow and it reads directories
+    the caller may have no business seeing.
+    """
+    client, is_windows = await _node_is_windows(node_id)
+    depth = max(1, min(int(req.depth or _GIT_REPO_SCAN_DEFAULT_DEPTH), _GIT_REPO_SCAN_MAX_DEPTH))
+
+    root = (req.root or "").strip()
+    if not root:
+        try:
+            home = await client.host_exec(
+                node_id,
+                _powershell_command("[Console]::Out.Write((Get-Location).Path)")
+                if is_windows
+                else "printf '%s' \"$HOME\"",
+                cwd="",
+                max_output_bytes=8192,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if error := _host_exec_error(home):
+            raise HTTPException(status_code=400, detail=error)
+        raw_home = str(home.get("stdout") or "").strip()
+        if not raw_home:
+            raise HTTPException(status_code=502, detail="节点返回了空用户目录")
+        if is_windows:
+            try:
+                root = _native_to_windows_path(raw_home)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=502, detail="节点返回了无效用户目录") from exc
+        else:
+            root = _path(raw_home)
+
+    if is_windows:
+        virtual = _windows_path(root)[0]
+        command = _windows_git_repo_scan_command(_windows_path(root)[1] or "C:\\", depth)
+    else:
+        virtual = _path(root)
+        command = _posix_git_repo_scan_command(virtual, depth)
+
+    try:
+        # A scan is bounded by depth and pruned, but a deep tree on a slow disk
+        # still needs a real budget: give it a minute, not the 2-minute default.
+        result = await client.host_exec(
+            node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=1_000_000
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if error := _host_exec_error(result):
+        raise HTTPException(status_code=400, detail=error)
+
+    repos = _parse_windows_scan(result) if is_windows else _parse_posix_scan(str(result.get("stdout") or ""))
+    # A repo nested inside another repo's tree would be listed twice; the
+    # shallowest is the one worth adopting, so keep unique paths and drop any
+    # path that sits under another listed path.
+    unique = sorted(set(repos))
+    top: list[str] = []
+    for path in unique:
+        if any(path != other and path.startswith(other.rstrip("/") + "/") for other in unique):
+            continue
+        top.append(path)
+    truncated = len(top) > _GIT_REPO_SCAN_MAX_REPOS
+    return {
+        "root": virtual,
+        "depth": depth,
+        "repos": top[:_GIT_REPO_SCAN_MAX_REPOS],
+        "truncated": truncated,
+    }
+
+
+@router.post("/{node_id}/git-repos")
+async def node_git_repo_scan(
+    node_id: str, req: GitRepoScanReq, user: User = Depends(_require_admin)
+) -> dict[str, Any]:
+    """List git working trees under a node directory (admin surface)."""
+    del user
+    return await _do_git_repo_scan(node_id, req)
+
+
 @team_router.post("/{node_id}/files")
 async def user_node_host_file(
     node_id: str,
@@ -409,6 +588,22 @@ async def user_node_host_file(
             request, user, node_id, op, {"path": req.path, "destination": req.destination or ""}
         )
     return result
+
+
+@team_router.post("/{node_id}/git-repos")
+async def user_node_git_repo_scan(
+    node_id: str,
+    req: GitRepoScanReq,
+    user: User = Depends(_require_node_access),
+) -> dict[str, Any]:
+    """List git working trees under a node directory (user surface).
+
+    Read-only: nothing is written, so it is not audited. The caller must hold a
+    grant for this node and the node must be approved, online and a real client
+    — the same gate the file browser and terminal use, since a scan reads the
+    node's disk just as the file browser does.
+    """
+    return await _do_git_repo_scan(node_id, req)
 
 
 def _upload_destination(is_windows: bool, directory: str, filename: str) -> tuple[str, str]:

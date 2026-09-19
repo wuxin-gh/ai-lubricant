@@ -141,6 +141,107 @@ async def test_create_rejects_project_without_repo(tortoise_db):
     assert exc.value.code == "invalid_argument"
 
 
+# ── workspace mode ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_create_defaults_to_shared_mode(tortoise_db):
+    """No mode given = the historic per-session clone, not a silent worktree."""
+    env = await env_service.create_environment(
+        str(uuid.uuid4()), node_id=NODE_ID, name="plain"
+    )
+    assert env["workspace_mode"] == "shared"
+
+
+@pytest.mark.asyncio
+async def test_create_worktree_requires_project(tortoise_db):
+    """The shared checkout is cloned FROM the project — without one every task
+    would fail at dispatch, so it is refused at creation instead."""
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="wt-no-proj", workspace_mode="worktree"
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_worktree_with_project(tortoise_db):
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id)
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="wt", project_id=str(project.id),
+        workspace_mode="worktree",
+    )
+    assert env["workspace_mode"] == "worktree"
+    assert env["project_id"] == str(project.id)
+
+
+@pytest.mark.asyncio
+async def test_create_external_requires_absolute_path(tortoise_db):
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="ext-rel",
+            workspace_mode="external", external_path="rel/checkout",
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_external_requires_path(tortoise_db):
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="ext-nopath",
+            workspace_mode="external",
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_external_refuses_project_binding(tortoise_db):
+    """An external tree brings its own git state; a bound project would mint a
+    credential with no consumer, so the combination is refused."""
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id)
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            user_id, node_id=NODE_ID, name="ext-proj",
+            workspace_mode="external", external_path="/home/op/repo",
+            project_id=str(project.id),
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_external_succeeds_without_project(tortoise_db):
+    env = await env_service.create_environment(
+        str(uuid.uuid4()), node_id=NODE_ID, name="ext-ok",
+        workspace_mode="external", external_path="/home/op/repo",
+    )
+    assert env["workspace_mode"] == "external"
+    assert env["external_path"] == "/home/op/repo"
+    assert env["project_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_external_path_in_shared_mode(tortoise_db):
+    """external_path only means something in external mode; storing it in
+    shared mode would flip delete semantics for a tree nobody adopted."""
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="shared-extpath",
+            external_path="/home/op/repo",
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_unknown_mode(tortoise_db):
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="weird", workspace_mode="bogus"
+        )
+    assert exc.value.code == "invalid_argument"
+
+
 # ── lifecycle gate ──────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -172,7 +273,8 @@ async def test_enabled_is_untouched_when_not_passed(tortoise_db):
 async def test_delete_external_path_keeps_the_tree(tortoise_db, monkeypatch):
     user_id = str(uuid.uuid4())
     env = await env_service.create_environment(
-        user_id, node_id=NODE_ID, name="ext", external_path="/home/op/my-project"
+        user_id, node_id=NODE_ID, name="ext", workspace_mode="external",
+        external_path="/home/op/my-project",
     )
 
     calls: list[tuple] = []

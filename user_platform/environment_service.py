@@ -34,6 +34,7 @@ so environments never store, and shared HOMEs never see, a credential.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -49,6 +50,10 @@ from .models_environment import (
     ENV_TIER_SHARED,
     ENV_TIER_SYSTEM,
     ENV_TIERS,
+    WORKSPACE_MODE_EXTERNAL,
+    WORKSPACE_MODE_SHARED,
+    WORKSPACE_MODE_WORKTREE,
+    WORKSPACE_MODES,
     TaskEnvironment,
     TaskEnvironmentInstalled,
     TaskEnvironmentResource,
@@ -70,6 +75,28 @@ def _uuid(value: str, *, field: str = "id") -> uuid.UUID:
         return uuid.UUID(str(value))
     except (TypeError, ValueError):
         raise EnvironmentError("invalid_argument", f"{field} 不是合法 UUID")
+
+
+def _is_absolute_node_path(value: str) -> bool:
+    """A node-side absolute path, on either platform.
+
+    The value decides a working directory on the node's disk, so a relative
+    path (resolved against whatever the node's cwd happens to be) or one that
+    escapes via ``..`` must be refused here, not discovered by the session.
+    Windows paths are ``D:\\...``; POSIX paths start with ``/``. The virtual
+    ``/D:/...`` form the file browser uses is accepted too.
+    """
+    raw = (value or "").strip()
+    if not raw or "\x00" in raw:
+        return False
+    posixish = raw.replace("\\", "/")
+    if any(part == ".." for part in posixish.split("/")):
+        return False
+    if posixish.startswith("/"):
+        if re.match(r"^/[A-Za-z]:/", posixish):  # virtual Windows form /C:/...
+            return True
+        return not raw.startswith("//")  # UNC stays invalid in the virtual form
+    return bool(re.match(r"^[A-Za-z]:[/\\]", raw))  # D:\... or D:/...
 
 
 def normalize_tier(value: str | None) -> str:
@@ -98,6 +125,11 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         # Non-empty means the working tree is a directory the node did NOT create,
         # so deleting the environment unbinds instead of removing it.
         "external_path": row.external_path or None,
+        # How a session's working tree is materialized: shared (per-session
+        # clone) / worktree (shared checkout, per-task worktree) / external
+        # (run inside external_path). The page renders the mode and, for
+        # worktree, warns that the first session pays the clone.
+        "workspace_mode": str(row.workspace_mode or WORKSPACE_MODE_SHARED),
         "submodule_paths": list(row.submodule_paths or []),
         "init_commands": list(row.init_commands or []),
         "revision": int(row.revision or 0),
@@ -154,6 +186,7 @@ async def create_environment(
     name: str,
     description: str | None = None,
     project_id: str | None = None,
+    workspace_mode: str | None = None,
     external_path: str | None = None,
     init_commands: list[str] | None = None,
 ) -> dict:
@@ -166,6 +199,10 @@ async def create_environment(
     repository and a git identity to clone with. It is optional so an
     environment can still be created for its HOME/resources alone (the historic
     shape, and what every pre-existing row is).
+
+    ``workspace_mode`` picks how a session's working tree is materialized:
+    ``shared`` (per-session clone), ``worktree`` (one shared checkout, per-task
+    worktree — needs a project), or ``external`` (run inside ``external_path``).
 
     ``external_path`` marks the working tree as a directory the node did NOT
     create — an operator's own checkout. That is a delete-semantics decision,
@@ -180,6 +217,34 @@ async def create_environment(
     user_uuid = _uuid(user_id, field="user_id")
     if await TaskEnvironment.filter(user_id=user_uuid, node_id=node, name=label).exists():
         raise EnvironmentError("conflict", f"该节点上已有同名环境「{label}」")
+
+    mode = str(workspace_mode or "").strip().lower() or WORKSPACE_MODE_SHARED
+    if mode not in WORKSPACE_MODES:
+        raise EnvironmentError("invalid_argument", f"未知的工作区模式：{mode}")
+    adopted = (external_path or "").strip()
+    if mode == WORKSPACE_MODE_EXTERNAL:
+        if not adopted:
+            raise EnvironmentError(
+                "invalid_argument", "采用外部目录时必须给出目录路径（external_path）"
+            )
+        if not _is_absolute_node_path(adopted):
+            raise EnvironmentError("invalid_argument", "外部目录必须是绝对路径")
+        if project_id:
+            # A project would let the git proxy mint tokens for a repo the tree
+            # may not even be — and external mode never clones, so the binding
+            # would be a credential with no consumer. Refuse rather than store a
+            # setting that means nothing.
+            raise EnvironmentError(
+                "invalid_argument", "采用外部目录的环境不需要绑定项目（树已带自己的 git 状态）"
+            )
+    elif adopted:
+        raise EnvironmentError(
+            "invalid_argument", "external_path 只在工作区模式为 external 时有意义"
+        )
+    elif mode == WORKSPACE_MODE_WORKTREE and not project_id:
+        # The shared checkout is cloned FROM the project; without one there is
+        # nothing to clone and every task would fail at dispatch.
+        raise EnvironmentError("invalid_argument", "worktree 模式必须先绑定项目")
 
     bound_project: uuid.UUID | None = None
     submodule_paths: list[str] = []
@@ -210,7 +275,8 @@ async def create_environment(
         project_id=bound_project,
         name=label,
         description=(description or "").strip() or None,
-        external_path=(external_path or "").strip() or None,
+        workspace_mode=mode,
+        external_path=adopted or None,
         submodule_paths=submodule_paths,
         init_commands=[str(c) for c in (init_commands or []) if str(c).strip()],
     )

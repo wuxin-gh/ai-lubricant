@@ -61,7 +61,8 @@ ENV_RESOURCE_KINDS = (ENV_RESOURCE_SKILL, ENV_RESOURCE_MCP, ENV_RESOURCE_PLUGIN)
 # feature simply ignores the tag it does not know.
 WORKSPACE_MODE_SHARED = "shared"
 WORKSPACE_MODE_WORKTREE = "worktree"
-WORKSPACE_MODES = (WORKSPACE_MODE_SHARED, WORKSPACE_MODE_WORKTREE)
+WORKSPACE_MODE_EXTERNAL = "external"
+WORKSPACE_MODES = (WORKSPACE_MODE_SHARED, WORKSPACE_MODE_WORKTREE, WORKSPACE_MODE_EXTERNAL)
 
 
 class TaskEnvironment(Model):
@@ -100,8 +101,13 @@ class TaskEnvironment(Model):
     #                  gets a git worktree cut from it, so the object database
     #                  (and the clone transfer) is paid for once per environment
     #                  instead of once per task.
-    # Only meaningful with a bound project; without one there is no repository to
-    # share.
+    #   ``external`` — the environment adopts a directory that already exists on
+    #                  the node (``external_path``); sessions run directly in it
+    #                  and nothing is cloned. Only meaningful together with
+    #                  ``external_path``; mutually exclusive with ``worktree``,
+    #                  which would have to fetch into the operator's tree.
+    # ``shared``/``worktree`` need a bound project; ``external`` does not (the
+    # tree is already there, carrying its own git state).
     workspace_mode = fields.CharField(max_length=16, default=WORKSPACE_MODE_SHARED)
     # Set when the environment's working tree is a directory the node did NOT
     # create (a path the operator already had). Delete then unbinds instead of

@@ -62,11 +62,19 @@ class CreateEnvReq(BaseModel):
     description: str | None = None
     # Binds the environment to a project, which is what gives it a repository
     # and a git identity. Optional: an environment can still exist for its
-    # HOME/resources alone (the historic shape).
+    # HOME/resources alone (the historic shape), and an external-path
+    # environment needs no project (the tree carries its own git state).
     project_id: str | None = None
     # The working tree is a directory the node did NOT create (an operator's own
     # checkout). Deleting the environment then unbinds instead of removing it.
+    # Required when workspace_mode is "external"; refused otherwise.
     external_path: str | None = None
+    # How sessions get a working tree:
+    #   "shared"   — each session clones its own (default, historic).
+    #   "worktree" — one durable checkout, per-task worktree; needs a project.
+    #   "external" — run in external_path directly; needs external_path, and a
+    #                project is optional (the tree is already there).
+    workspace_mode: str | None = None
     # Commands run once when the working tree is first prepared (dependency
     # links, config copies).
     init_commands: list[str] | None = None
@@ -112,6 +120,7 @@ async def create_environment(body: CreateEnvReq, user: User = Depends(get_curren
             name=body.name,
             description=body.description,
             project_id=body.project_id,
+            workspace_mode=body.workspace_mode,
             external_path=body.external_path,
             init_commands=body.init_commands,
         )
