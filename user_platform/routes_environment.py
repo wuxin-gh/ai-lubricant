@@ -96,16 +96,22 @@ class AddEnvResourceReq(BaseModel):
 
 @router.get("/environments")
 async def list_environments(
-    node_id: str | None = None, user: User = Depends(get_current_user)
+    node_id: str | None = None,
+    project_id: str | None = None,
+    user: User = Depends(get_current_user),
 ) -> dict:
-    """The caller's shared environments, optionally narrowed to one node.
+    """The caller's shared environments, optionally narrowed.
 
-    The task-creation flow passes ``node_id``: an environment's HOME lives on the
-    node it was created on, so environments from other nodes cannot host the task.
+    Two callers, two filters: the task-creation flow passes ``node_id`` (an
+    environment's HOME lives on the node it was created on, so environments from
+    other nodes cannot host the task), while the project workspace passes
+    ``project_id`` (an environment is a project's landing on a node).
     """
     return {
         "environments": await _guard(
-            environment_service.list_environments(str(user.id), node_id=node_id or "")
+            environment_service.list_environments(
+                str(user.id), node_id=node_id or "", project_id=project_id or ""
+            )
         )
     }
 

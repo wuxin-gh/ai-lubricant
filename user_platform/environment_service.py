@@ -156,16 +156,27 @@ def _resource_dict(row: TaskEnvironmentResource) -> dict[str, Any]:
 # ── environment CRUD ─────────────────────────────────────────────────────────
 
 
-async def list_environments(user_id: str, *, node_id: str = "") -> list[dict]:
-    """List the caller's shared environments, optionally for one node only.
+async def list_environments(
+    user_id: str, *, node_id: str = "", project_id: str = ""
+) -> list[dict]:
+    """List the caller's shared environments, optionally narrowed.
 
-    The task-creation flow filters by node: an environment's HOME lives on the
-    node it was created on, so an environment from another node cannot host this
-    task.
+    Two callers, two filters:
+
+    * The task-creation flow passes ``node_id``: an environment's HOME lives on
+      the node it was created on, so an environment from another node cannot
+      host this task.
+    * The project workspace passes ``project_id``: an environment is a project's
+      landing on a node, so that page lists the ones belonging to the project it
+      is showing.
+
+    Both empty lists everything the caller owns.
     """
     query = TaskEnvironment.filter(user_id=_uuid(user_id, field="user_id"))
     if str(node_id or "").strip():
         query = query.filter(node_id=str(node_id).strip())
+    if str(project_id or "").strip():
+        query = query.filter(project_id=_uuid(project_id, field="project_id"))
     rows = await query.order_by("name")
     return [_env_dict(row) for row in rows]
 
@@ -206,7 +217,9 @@ async def create_environment(
 
     ``external_path`` marks the working tree as a directory the node did NOT
     create — an operator's own checkout. That is a delete-semantics decision,
-    not a cosmetic one: see :func:`delete_environment`.
+    not a cosmetic one: see :func:`delete_environment`. An external environment
+    may still bind a project (it files the environment under that project); it
+    simply never clones, so no repository URL is required for it.
     """
     node = str(node_id or "").strip()
     label = str(name or "").strip()
@@ -229,14 +242,6 @@ async def create_environment(
             )
         if not _is_absolute_node_path(adopted):
             raise EnvironmentError("invalid_argument", "外部目录必须是绝对路径")
-        if project_id:
-            # A project would let the git proxy mint tokens for a repo the tree
-            # may not even be — and external mode never clones, so the binding
-            # would be a credential with no consumer. Refuse rather than store a
-            # setting that means nothing.
-            raise EnvironmentError(
-                "invalid_argument", "采用外部目录的环境不需要绑定项目（树已带自己的 git 状态）"
-            )
     elif adopted:
         raise EnvironmentError(
             "invalid_argument", "external_path 只在工作区模式为 external 时有意义"
@@ -256,17 +261,25 @@ async def create_environment(
         project = await Project.get_or_none(id=bound_project, user_id=user_uuid)
         if project is None:
             raise EnvironmentError("not_found", "项目不存在或无权访问")
-        if not (project.repo_url or "").strip():
+        # An adopted tree is already on disk and is never cloned, so it needs no
+        # repository URL and mints no credential. The binding is what files the
+        # environment under its project on the project page — requiring a repo
+        # here would refuse a perfectly valid "this existing checkout is that
+        # project's landing" case.
+        if mode == WORKSPACE_MODE_EXTERNAL:
+            pass
+        elif not (project.repo_url or "").strip():
             raise EnvironmentError(
                 "invalid_argument", "该项目未配置仓库地址，无法作为环境的代码来源"
             )
-        # Derived once, at bind time, from the project's own .gitmodules — the
-        # git proxy reads it to decide whether an ``r/<path>`` request is a
-        # submodule this environment's repo actually declared.
-        try:
-            submodule_paths = await _project_submodule_paths(project)
-        except Exception:  # noqa: BLE001 — a probe failure must not block creation
-            logger.exception("[env] submodule allowlist build failed for project {}", bound_project)
+        else:
+            # Derived once, at bind time, from the project's own .gitmodules — the
+            # git proxy reads it to decide whether an ``r/<path>`` request is a
+            # submodule this environment's repo actually declared.
+            try:
+                submodule_paths = await _project_submodule_paths(project)
+            except Exception:  # noqa: BLE001 — a probe failure must not block creation
+                logger.exception("[env] submodule allowlist build failed for project {}", bound_project)
 
     row = await TaskEnvironment.create(
         id=uuid.uuid4(),

@@ -196,18 +196,59 @@ async def test_create_external_requires_path(tortoise_db):
 
 
 @pytest.mark.asyncio
-async def test_create_external_refuses_project_binding(tortoise_db):
-    """An external tree brings its own git state; a bound project would mint a
-    credential with no consumer, so the combination is refused."""
+async def test_create_external_can_bind_project(tortoise_db):
+    """An adopted tree is still a project's landing on a node.
+
+    Binding is what files the environment under its project on the project page,
+    so it is allowed — external mode simply never clones, which is why the
+    binding mints no credential and requires no repo URL.
+    """
     user_id = str(uuid.uuid4())
     project = await _make_project(user_id)
-    with pytest.raises(EnvironmentError) as exc:
-        await env_service.create_environment(
-            user_id, node_id=NODE_ID, name="ext-proj",
-            workspace_mode="external", external_path="/home/op/repo",
-            project_id=str(project.id),
-        )
-    assert exc.value.code == "invalid_argument"
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="ext-proj",
+        workspace_mode="external", external_path="/home/op/repo",
+        project_id=str(project.id),
+    )
+    assert env["workspace_mode"] == "external"
+    assert env["external_path"] == "/home/op/repo"
+    assert env["project_id"] == str(project.id)
+
+
+@pytest.mark.asyncio
+async def test_create_external_binds_project_without_repo(tortoise_db):
+    """The tree is already on disk, so a repo URL is not needed to adopt it.
+
+    Requiring one would refuse the valid "this existing checkout is that
+    project's landing" case for a project whose remote is not configured here.
+    """
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id, repo_url="")
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="ext-norepo",
+        workspace_mode="external", external_path="/home/op/repo",
+        project_id=str(project.id),
+    )
+    assert env["project_id"] == str(project.id)
+
+
+@pytest.mark.asyncio
+async def test_list_environments_filters_by_project(tortoise_db):
+    """The project page lists the environments that landed for ITS project."""
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id)
+    other = await _make_project(user_id, repo_url="https://github.com/o/other.git")
+
+    await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="mine", project_id=str(project.id)
+    )
+    await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="theirs", project_id=str(other.id)
+    )
+    await env_service.create_environment(user_id, node_id=NODE_ID, name="unbound")
+
+    rows = await env_service.list_environments(user_id, project_id=str(project.id))
+    assert [r["name"] for r in rows] == ["mine"]
 
 
 @pytest.mark.asyncio
