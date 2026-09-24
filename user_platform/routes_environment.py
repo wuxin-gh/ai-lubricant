@@ -75,6 +75,11 @@ class CreateEnvReq(BaseModel):
     #   "external" — run in external_path directly; needs external_path, and a
     #                project is optional (the tree is already there).
     workspace_mode: str | None = None
+    # The editor this environment runs: claude / codex / opencode.
+    provider: str | None = None
+    # Whether the editor's own HOME/config lives in this environment (true,
+    # default) or is the node operator's real one (false).
+    isolated: bool | None = None
     # Commands run once when the working tree is first prepared (dependency
     # links, config copies).
     init_commands: list[str] | None = None
@@ -128,6 +133,8 @@ async def create_environment(body: CreateEnvReq, user: User = Depends(get_curren
             project_id=body.project_id,
             workspace_mode=body.workspace_mode,
             external_path=body.external_path,
+            provider=body.provider,
+            isolated=body.isolated,
             init_commands=body.init_commands,
         )
     )

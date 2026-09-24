@@ -42,6 +42,7 @@ from typing import Any
 from loguru import logger
 
 from .models_environment import (
+    ENV_PROVIDERS,
     ENV_RESOURCE_KINDS,
     ENV_RESOURCE_MCP,
     ENV_RESOURCE_PLUGIN,
@@ -130,6 +131,14 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         # (run inside external_path). The page renders the mode and, for
         # worktree, warns that the first session pays the clone.
         "workspace_mode": str(row.workspace_mode or WORKSPACE_MODE_SHARED),
+        # Which editor this environment runs. Empty only for rows predating the
+        # field; the page renders it as the environment's "编辑器".
+        "provider": str(row.provider or ""),
+        # Isolated = the editor's own HOME/config (skills, plugins, login state)
+        # lives in this environment's directory; false = it runs against the node
+        # operator's real HOME. This is what the historic three-tier enum
+        # collapsed into.
+        "isolated": bool(row.isolated),
         "submodule_paths": list(row.submodule_paths or []),
         "init_commands": list(row.init_commands or []),
         "revision": int(row.revision or 0),
@@ -199,9 +208,16 @@ async def create_environment(
     project_id: str | None = None,
     workspace_mode: str | None = None,
     external_path: str | None = None,
+    provider: str | None = None,
+    isolated: bool | None = None,
     init_commands: list[str] | None = None,
 ) -> dict:
     """Create an environment. The id is database-generated.
+
+    An environment is four things fixed together: which node it lands on, which
+    editor runs there, where its working tree comes from, and whether the
+    editor's own HOME/config is isolated into the environment or shared with the
+    node operator.
 
     The id — not the name — is what tasks carry and what the node derives its
     local directory from, so renaming later never moves anything on disk.
@@ -220,6 +236,10 @@ async def create_environment(
     not a cosmetic one: see :func:`delete_environment`. An external environment
     may still bind a project (it files the environment under that project); it
     simply never clones, so no repository URL is required for it.
+
+    ``provider`` is the editor (claude / codex / opencode). ``isolated`` decides
+    whether that editor's HOME and config live in this environment's directory
+    (default) or are the node operator's real ones.
     """
     node = str(node_id or "").strip()
     label = str(name or "").strip()
@@ -250,6 +270,16 @@ async def create_environment(
         # The shared checkout is cloned FROM the project; without one there is
         # nothing to clone and every task would fail at dispatch.
         raise EnvironmentError("invalid_argument", "worktree 模式必须先绑定项目")
+
+    # The editor. Refused when unknown rather than stored: this decides which
+    # CLI runs and which config paths it reads, so a typo would silently produce
+    # an environment that runs a different tool than the one asked for.
+    editor = str(provider or "").strip().lower()
+    if editor and editor not in ENV_PROVIDERS:
+        raise EnvironmentError("invalid_argument", f"不支持的编辑器：{editor}")
+    # Whether the editor's HOME/config is its own. Default true (a clean slate),
+    # which is also what every pre-existing row was.
+    env_isolated = True if isolated is None else bool(isolated)
 
     bound_project: uuid.UUID | None = None
     submodule_paths: list[str] = []
@@ -290,6 +320,8 @@ async def create_environment(
         description=(description or "").strip() or None,
         workspace_mode=mode,
         external_path=adopted or None,
+        provider=editor,
+        isolated=env_isolated,
         submodule_paths=submodule_paths,
         init_commands=[str(c) for c in (init_commands or []) if str(c).strip()],
     )

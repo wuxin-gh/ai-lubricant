@@ -64,6 +64,11 @@ WORKSPACE_MODE_WORKTREE = "worktree"
 WORKSPACE_MODE_EXTERNAL = "external"
 WORKSPACE_MODES = (WORKSPACE_MODE_SHARED, WORKSPACE_MODE_WORKTREE, WORKSPACE_MODE_EXTERNAL)
 
+# Editor providers an environment can be built for. Mirrors the node runtime's
+# runner set; an environment is "one editor's landing on one node", so this is
+# what decides which CLI actually runs and which config paths it reads.
+ENV_PROVIDERS = ("claude", "codex", "opencode")
+
 
 class TaskEnvironment(Model):
     """One user-owned environment: a project's landing on one node.
@@ -113,6 +118,17 @@ class TaskEnvironment(Model):
     # create (a path the operator already had). Delete then unbinds instead of
     # removing the tree — deleting a user's own checkout would be data loss.
     external_path = fields.TextField(null=True)
+    # The editor this environment runs: claude / codex / opencode. Empty for
+    # legacy rows (predating the field); an environment without a provider is
+    # resolved by the task at dispatch, but the environment page can only manage
+    # a single editor's config, so newly created rows always carry one.
+    provider = fields.CharField(max_length=32, default="")
+    # Whether the editor's own HOME/config (skills, plugins, login state) is
+    # isolated into the environment's own directory (true) or runs against the
+    # node operator's real HOME (false). The historic three-tier enum collapses
+    # onto this: isolated=true is the old "shared" tier (per-env HOME),
+    # isolated=false is the old "system" tier (operator HOME).
+    isolated = fields.BooleanField(default=True)
     # Same-host submodule paths the project's ``.gitmodules`` declares, in
     # ``owner/repo.git`` form. Derived once at bind time and read by the git
     # proxy to decide whether an ``r/<path>`` request is a submodule this

@@ -865,6 +865,31 @@ class TaskService:
         node_id = (req.get("node_id") or "").strip()
         wants_dispatch = bool(node_id)
 
+        # 环境是任务运行形态的单一真相源。一个环境把「哪台节点、哪个编辑器、隔离还
+        # 是不隔离」三件事钉死了（见 models_environment.TaskEnvironment），任务快照
+        # 只记录它用了哪个环境。请求里另带的 node/provider 在有环境时一律让位——
+        # 三者各说各话正是之前"四不像"的根源。
+        env_ref = str(req.get("env_id") or "").strip()
+        env_mode_override: str | None = None
+        if env_ref:
+            from .models_environment import TaskEnvironment
+
+            env_uuid = _maybe_uuid(env_ref)
+            env_row = (
+                await TaskEnvironment.get_or_none(id=env_uuid, user_id=uuid.UUID(user_id))
+                if env_uuid is not None
+                else None
+            )
+            if env_row is not None:
+                # 节点跟着环境走：检出就在那台机器上，换节点等于没有代码。
+                node_id = str(env_row.node_id or "").strip() or node_id
+                wants_dispatch = bool(node_id)
+                if str(env_row.provider or "").strip():
+                    provider = str(env_row.provider).strip().lower()
+                # 隔离与否决定编辑器的 HOME 落在哪：隔离 = 环境自己的目录（旧
+                # shared 档），不隔离 = 节点操作者的真实 HOME（旧 system 档）。
+                env_mode_override = "shared" if env_row.isolated else "system"
+
         # A runnable Task must carry a parent key so it can mint its own child
         # key. No parent key ⇒ storage/draft only; node dispatch is refused.
         if wants_dispatch and not parent_api_key_id:
@@ -940,7 +965,7 @@ class TaskService:
                 "system_prompt": req.get("system_prompt"),
                 "resource": req.get("resource"),
                 "reasoning_effort": str(req.get("reasoning_effort") or "medium"),
-                "env_mode": (req.get("env_mode") or "").strip().lower() or None,
+                "env_mode": env_mode_override or (req.get("env_mode") or "").strip().lower() or None,
                 "env_id": (req.get("env_id") or "").strip() or None,
                 "env_name": (req.get("env_name") or "").strip() or None,
                 # 环境自带资源的激活子集（名字列表）。空/缺失 = 全激活；非空 =

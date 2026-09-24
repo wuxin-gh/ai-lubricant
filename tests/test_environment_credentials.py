@@ -283,6 +283,45 @@ async def test_create_rejects_unknown_mode(tortoise_db):
     assert exc.value.code == "invalid_argument"
 
 
+# ── editor + isolation ──────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_create_records_provider_and_defaults_isolated(tortoise_db):
+    """An environment names its editor and, by default, isolates its HOME.
+
+    Isolation is the default because a clean slate is the safe shape: nothing
+    the environment does can reach the node operator's own config.
+    """
+    env = await env_service.create_environment(
+        str(uuid.uuid4()), node_id=NODE_ID, name="c", provider="claude"
+    )
+    assert env["provider"] == "claude"
+    assert env["isolated"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_records_non_isolated(tortoise_db):
+    """isolated=false is the old "system" tier: the editor runs against the
+    node operator's real HOME, reusing the tooling already installed there."""
+    env = await env_service.create_environment(
+        str(uuid.uuid4()), node_id=NODE_ID, name="sys",
+        provider="codex", isolated=False,
+    )
+    assert env["provider"] == "codex"
+    assert env["isolated"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_unknown_provider(tortoise_db):
+    """The provider decides which CLI runs, so a typo is refused rather than
+    stored — otherwise the environment silently runs a different tool."""
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="bad", provider="emacs"
+        )
+    assert exc.value.code == "invalid_argument"
+
+
 # ── lifecycle gate ──────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
