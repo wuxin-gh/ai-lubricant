@@ -410,38 +410,65 @@ def _scan_prune_expression() -> str:
     return " -o ".join(f"-name {shlex.quote(name)}" for name in _SCAN_PRUNE_DIRS)
 
 
-def _posix_git_repo_scan_command(root: str, depth: int) -> str:
-    """List git working trees under ``root``, bounded and pruned.
+# 扫描标准位置：用户要求「进来自动扫一次、扫系统的」，所以不给 root 时扫的是
+# HOME + 常见的代码目录（有就扫，没有就让 find 静默跳过）。这些都是约定俗成放
+# 检出的地方；用户的 checkout 99% 落在其中之一。绝不隐式扫 `/`——那既慢又会读
+# 到不该看的目录。
+_STANDARD_SCAN_SUBDIRS = (
+    "projects", "code", "work", "repos", "src", "dev", "git",
+    "workspace", "workspace/projects", "Documents/GitHub",
+)
+
+
+def _standard_scan_roots(home: str) -> list[str]:
+    """HOME itself plus the conventional project directories under it."""
+    base = home.rstrip("/")
+    roots = [home]
+    for sub in _STANDARD_SCAN_SUBDIRS:
+        roots.append(f"{base}/{sub}")
+    return roots
+
+
+def _posix_git_repo_scan_command(roots: list[str], depth: int) -> str:
+    """List git working trees under each of ``roots``, bounded and pruned.
 
     ``-prune`` on the dependency directories keeps the walk off
     ``node_modules``-shaped trees (the difference between milliseconds and
     minutes). ``.git`` itself is pruned too so its object store is never
     enumerated, and it is printed whether it is a directory (a normal clone)
     or a file (a worktree/submodule checkout) — either way its parent is a
-    working tree worth listing.
+    working tree worth listing. find 接受多个起点，不存在的起点报错但已被
+    ``2>/dev/null`` 吞掉，所以缺目录的标准位置不会变成一次失败。
 
     GNU/BSD 都支持的写法：不用 ``-printf``（macOS find 没有）；``-maxdepth``
     两者皆有；``\\( ... \\)`` 分组加显式 ``-print``（出现显式动作后 find 不再
     隐式打印）。超时由调用方给的 ``timeout_ms`` 兜底。
     """
-    qroot = shlex.quote(root)
+    qroots = " ".join(shlex.quote(r) for r in roots)
     prune = _scan_prune_expression()
     return (
-        f"find {qroot} -maxdepth {depth} "
+        f"find {qroots} -maxdepth {depth} "
         f"\\( -type d \\( {prune} \\) \\) -prune -o -name .git -prune -print 2>/dev/null"
     )
 
 
-def _windows_git_repo_scan_command(root: str, depth: int) -> str:
+def _windows_git_repo_scan_command(roots: list[str], depth: int) -> str:
     """PowerShell equivalent of :func:`_posix_git_repo_scan_command`.
 
     Enumerates ``.git`` entries (dir or file — a worktree's ``.git`` is a file)
     with a depth-bounded manual walk, pruning the same dependency directories.
-    ``-Force`` is required or hidden entries like ``.git`` are skipped.
+    ``-Force`` is required or hidden entries like ``.git`` are skipped. 多个起
+    点逐个解码进 ``$roots`` 后依次 Walk；不存在的起点 Get-ChildItem 静默报错，
+    不影响其他起点。
     """
     prune = ",".join(f"'{name}'" for name in _SCAN_PRUNE_DIRS)
+    decode_roots = "".join(
+        "$roots+=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
+        f"{_ps_data(root)}'));"
+        for root in roots
+    )
     body = (
-        _ps_path_assignment(root)
+        f"$roots=@();{decode_roots}"
         + f"$max={depth};$prune=@({prune});$out=New-Object System.Collections.ArrayList;"
         + "function Walk([string]$d,[int]$level){"
         + "if($level -gt $max){return};"
@@ -450,7 +477,7 @@ def _windows_git_repo_scan_command(root: str, depth: int) -> str:
         + "if($i.Name -eq '.git'){[void]$out.Add($d);continue};"
         + "if($i.PSIsContainer -and ($prune -notcontains $i.Name)){Walk $i.FullName ($level+1)}"
         + "}};"
-        + "Walk $p 0;"
+        + "foreach($r in $roots){Walk $r 0};"
         + "[pscustomobject]@{repos=@($out)}|ConvertTo-Json -Depth 4 -Compress"
     )
     return _powershell_command(body)
@@ -484,25 +511,43 @@ def _parse_windows_scan(result: dict[str, Any]) -> list[str]:
 
 
 class GitRepoScanReq(BaseModel):
-    """Scan parameters. ``root`` defaults to the node's HOME when empty."""
+    """Scan parameters.
+
+    ``root`` empty (the normal case) means "scan the standard locations": the
+    node's HOME plus the conventional project directories under it. A non-empty
+    ``root`` narrows the scan to that one directory — that is what the directory
+    browser sends when the user navigates somewhere specific.
+    """
 
     root: str = ""
     depth: int = _GIT_REPO_SCAN_DEFAULT_DEPTH
 
 
 async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]:
-    """List git working trees under a node directory. Authorization is the caller's job.
+    """List git working trees on a node. Authorization is the caller's job.
 
-    Empty ``root`` means the node's own HOME — the directory a user's own
-    checkouts actually live in, and the only one we can guess safely. Scanning
-    from ``/`` is never done implicitly: it is slow and it reads directories
-    the caller may have no business seeing.
+    With no ``root`` this scans the standard places a person keeps checkouts
+    (HOME and the usual project directories under it) so the caller gets a
+    usable list without having to know or type any path — that is the whole
+    point of the feature. Scanning from ``/`` is never done implicitly: it is
+    slow and it reads directories the caller may have no business seeing.
     """
     client, is_windows = await _node_is_windows(node_id)
     depth = max(1, min(int(req.depth or _GIT_REPO_SCAN_DEFAULT_DEPTH), _GIT_REPO_SCAN_MAX_DEPTH))
 
     root = (req.root or "").strip()
-    if not root:
+    if root:
+        # A specific directory: scan exactly it.
+        if is_windows:
+            native = _windows_path(root)[1] or "C:\\"
+            virtual = _windows_path(root)[0]
+            command = _windows_git_repo_scan_command([native], depth)
+        else:
+            virtual = _path(root)
+            command = _posix_git_repo_scan_command([virtual], depth)
+    else:
+        # No directory given: scan the standard locations. The node's HOME is
+        # read first because every candidate path is derived from it.
         try:
             home = await client.host_exec(
                 node_id,
@@ -521,18 +566,18 @@ async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]
             raise HTTPException(status_code=502, detail="节点返回了空用户目录")
         if is_windows:
             try:
-                root = _native_to_windows_path(raw_home)
+                native_home = ntpath.normpath(raw_home)
+                virtual = _native_to_windows_path(native_home)
             except (TypeError, ValueError) as exc:
                 raise HTTPException(status_code=502, detail="节点返回了无效用户目录") from exc
+            roots = [native_home] + [
+                ntpath.join(native_home, *sub.split("/")) for sub in _STANDARD_SCAN_SUBDIRS
+            ]
+            command = _windows_git_repo_scan_command(roots, depth)
         else:
-            root = _path(raw_home)
-
-    if is_windows:
-        virtual = _windows_path(root)[0]
-        command = _windows_git_repo_scan_command(_windows_path(root)[1] or "C:\\", depth)
-    else:
-        virtual = _path(root)
-        command = _posix_git_repo_scan_command(virtual, depth)
+            virtual = _path(raw_home)
+            roots = _standard_scan_roots(virtual)
+            command = _posix_git_repo_scan_command(roots, depth)
 
     try:
         # A scan is bounded by depth and pruned, but a deep tree on a slow disk
