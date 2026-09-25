@@ -72,6 +72,101 @@ def test_dedupe_nested_keeps_shallowest():
     assert _dedupe_nested(["/b", "/a", "/a/sub"]) == ["/a", "/b"]
 
 
+# ── Windows 分支 ────────────────────────────────────────────────────────────
+#
+# Windows 命令之前只做了静态检查、没真跑，结果漏了一个真 bug：claude 那条用
+# ConvertFrom-Json 取 projects 键，而 Windows 路径只差大小写（D:/x 与 d:/x），
+# PowerShell 的 JSON 解析大小写不敏感，直接抛 DuplicateKeysInJsonString，
+# 命令以退出码 1 失败 → 前端看到空列表。所以这里真跑 PowerShell。
+
+def _run_windows(provider: str, userprofile: str) -> subprocess.CompletedProcess:
+    command = _editor_project_command(provider, is_windows=True, home=userprofile)
+    assert command is not None
+    env = {**os.environ, "USERPROFILE": userprofile}
+    return subprocess.run(
+        ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+    )
+
+
+pytestmark_windows = pytest.mark.skipif(
+    sys.platform != "win32", reason="需要真 PowerShell"
+)
+
+
+@pytestmark_windows
+def test_claude_windows_survives_case_duplicate_keys(tmp_path):
+    """大小写只差的两个路径不能让整条命令失败。
+
+    ``ConvertFrom-Json`` 会把它当重复键抛异常——这正是线上"claude 项目全空"
+    的根因。改用正则后必须仍然工作，且这类重复会被合并成一条。
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text(json.dumps({
+        "projects": {
+            "D:/code/model-api": {"history": []},
+            "d:/code/model-api": {"history": []},
+            "D:/code/other": {"history": []},
+        },
+    }), encoding="utf-8")
+
+    result = _run_windows("claude", str(home))
+    assert result.returncode == 0, result.stderr
+    lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
+    joined = "\n".join(lines).lower()
+    assert "d:/code/model-api" in joined
+    assert "d:/code/other" in joined
+    # 大小写重复合并成一条（PowerShell 的 Sort-Object -Unique 本就大小写不敏感）。
+    assert len([l for l in lines if l.lower().startswith("d:/code/model-api")]) == 1
+
+
+@pytestmark_windows
+def test_claude_windows_missing_config_is_empty(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    result = _run_windows("claude", str(home))
+    assert [l for l in result.stdout.splitlines() if l.strip()] == []
+
+
+@pytestmark_windows
+def test_codex_windows_reads_cwd_and_drops_temp(tmp_path):
+    home = tmp_path / "home"
+    day = home / ".codex" / "sessions" / "2026" / "05" / "21"
+    day.mkdir(parents=True)
+    (day / "rollout-1.jsonl").write_text(
+        '{"payload":{"cwd":"D:\\\\code\\\\model-api"}}\n', encoding="utf-8"
+    )
+    (day / "rollout-2.jsonl").write_text(
+        '{"payload":{"cwd":"C:\\\\Users\\\\op\\\\AppData\\\\Local\\\\Temp\\\\tmp.x"}}\n',
+        encoding="utf-8",
+    )
+
+    result = _run_windows("codex", str(home))
+    joined = result.stdout
+    assert "model-api" in joined
+    assert "tmp.x" not in joined
+
+
+@pytestmark_windows
+def test_opencode_windows_reads_worktree(tmp_path):
+    """node:sqlite 的警告走 stderr 且带非 0 退出码，但 stdout 的数据必须拿到。"""
+    home = tmp_path / "home"
+    db_dir = home / ".local" / "share" / "opencode"
+    db_dir.mkdir(parents=True)
+    conn = sqlite3.connect(db_dir / "opencode.db")
+    conn.execute("CREATE TABLE project (id TEXT, worktree TEXT)")
+    conn.executemany(
+        "INSERT INTO project VALUES (?, ?)", [("a", "D:/code/notice"), ("g", "/")]
+    )
+    conn.commit()
+    conn.close()
+
+    result = _run_windows("opencode", str(home))
+    # 退出码可以是 1（实验性警告），stdout 才是信号——服务端也只看 stdout。
+    assert "D:/code/notice" in result.stdout
+
+
 # ── 目录浏览：指定目录时扫该目录 ────────────────────────────────────────────
 
 def test_directory_scan_finds_repos_and_skips_noise(tmp_path):

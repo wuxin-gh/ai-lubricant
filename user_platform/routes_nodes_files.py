@@ -462,13 +462,18 @@ _EDITOR_PROJECT_COMMANDS_POSIX: dict[str, str] = {
 
 # 每个编辑器的 Windows 提取命令（PowerShell）。
 _EDITOR_PROJECT_COMMANDS_WINDOWS: dict[str, str] = {
-    # claude：读 .claude.json 并取 projects 的键名。用 ConvertFrom-Json 而不是
-    # 正则——这是 JSON，正则取键名在值里出现同形字符串时会误判。
+    # claude：与 POSIX 同一套正则，直接从原文提取 projects 的键。**不能用
+    # ConvertFrom-Json**：Windows 路径只差大小写（D:/x 与 d:/x），而 PowerShell
+    # 的 JSON 解析是大小写不敏感的，会把它们当重复键抛
+    # DuplicateKeysInJsonString，整个命令以退出码 1 失败——实测踩过。
+    # Sort-Object -Unique 默认也是大小写不敏感，正好把这类重复合并掉。
     "claude": (
         "$f=Join-Path $env:USERPROFILE '.claude.json';"
         "if(Test-Path -LiteralPath $f){"
-        "$j=Get-Content -LiteralPath $f -Raw -Encoding UTF8|ConvertFrom-Json;"
-        "if($j.projects){$j.projects.PSObject.Properties.Name}}"
+        "[regex]::Matches([IO.File]::ReadAllText($f),"
+        "'\"(/[A-Za-z][^\"]*|[A-Za-z]:[\\\\/\"][^\"]*)\"\\s*:\\s*\\{')"
+        "|ForEach-Object{$_.Groups[1].Value.Replace('\\\\','\\').Replace('/','/')}"
+        "|Sort-Object -Unique}"
     ),
     # codex：扫 session 记录的 cwd 字段。
     "codex": (
@@ -479,7 +484,8 @@ _EDITOR_PROJECT_COMMANDS_WINDOWS: dict[str, str] = {
         "$m=[regex]::Match((Get-Content -LiteralPath $_.FullName -TotalCount 1 -ErrorAction SilentlyContinue),"
         "'\"cwd\":\"([^\"]*)\"');"
         "if($m.Success){$m.Groups[1].Value.Replace('\\\\','\\')}}"
-        "|Where-Object{$_ -notmatch '\\\\(Temp|tmp)\\\\'}}"
+        "|Where-Object{$_ -notmatch '\\\\(Temp|tmp)\\\\'}"
+        "|Sort-Object -Unique}"
     ),
     # opencode：同样读 sqlite，用 node:sqlite。
     "opencode": (
@@ -712,8 +718,14 @@ async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    # 编辑器没跑过 = 记录不存在 = 命令报错/无输出，这不是失败，是"空"。
-    stdout = "" if _host_exec_error(result) else str(result.get("stdout") or "")
+    # 退出码在这里没有意义，只看 stdout：
+    #   * grep 找不到东西时退出 1——而"该编辑器没在这台节点上开过项目"正是靠这个
+    #     表达的，那是正常的空，不是失败；
+    #   * node 的 sqlite 是实验特性，会把警告写到 stderr 并带非 0 码，但 stdout
+    #     的数据是好的。
+    # 所以记录读不到 = 空列表。若把它当错误，前端只会看到一片空，分不清是
+    # "没有记录"还是"读失败了"。
+    stdout = str(result.get("stdout") or "")
     candidates = [line for line in stdout.splitlines() if line.strip()]
     repos: list[str] = []
     for raw in candidates:
