@@ -54,6 +54,12 @@ _SCAN_PRUNE_DIRS = (
     ".cache", "target", "dist", "build",
 )
 
+# Editors we know how to enumerate projects for. Each one keeps its own record
+# of the directories it has been run in, and only that record is authoritative:
+# scanning a generic ``~/projects`` would list directories no editor ever
+# opened, and would show a Claude project while the user picked Codex.
+_SCAN_PROVIDERS = ("claude", "codex", "opencode", "cursor", "gemini", "dsh")
+
 
 class HostFileRequest(BaseModel):
     path: str = "/"
@@ -410,23 +416,95 @@ def _scan_prune_expression() -> str:
     return " -o ".join(f"-name {shlex.quote(name)}" for name in _SCAN_PRUNE_DIRS)
 
 
-# 扫描标准位置：用户要求「进来自动扫一次、扫系统的」，所以不给 root 时扫的是
-# HOME + 常见的代码目录（有就扫，没有就让 find 静默跳过）。这些都是约定俗成放
-# 检出的地方；用户的 checkout 99% 落在其中之一。绝不隐式扫 `/`——那既慢又会读
-# 到不该看的目录。
-_STANDARD_SCAN_SUBDIRS = (
-    "projects", "code", "work", "repos", "src", "dev", "git",
-    "workspace", "workspace/projects", "Documents/GitHub",
-)
+# ── 编辑器自己的项目记录 ─────────────────────────────────────────────────────
+#
+# 「节点上已有哪些项目」这件事，只有编辑器自己知道：每个编辑器都留了一份它
+# 在哪些目录里跑过的记录。所以扫描读的是那份记录，不是去猜 ~/projects 之类的
+# 通用目录（那会列出没人打开过的目录），也不是反解 slug（那有歧义）。
+#
+# 各编辑器的记录位置（本仓库实测）：
+#
+#   claude   ~/.claude.json 的 ``projects`` 键 —— 真实路径，正斜杠形式
+#   codex    ~/.codex/sessions/**/rollout-*.jsonl 首行 payload.cwd
+#   opencode ~/.local/share/opencode/opencode.db 的 project.worktree（sqlite）
+#   cursor   ~/.cursor/projects/<slug>/          —— 只有转义目录名，本机无实例
+#   gemini   无项目历史（只有 settings.json）
+#   dsh      $DSH_HOME（默认 ~/.dsh），暂无已知格式
+#
+# 拿不到真实路径的（cursor/gemini/dsh）返回空列表，由前端引导去「浏览目录」，
+# 而不是拿一个转义目录名冒充路径——那会存进环境、派发时才发现跑不了。
+
+# 每个编辑器的 POSIX 提取命令：输出逐行一个绝对路径。
+# ``HOOME`` 占位由调用方替换成已 quote 的 HOME，避免每个片段自己拼引号。
+_EDITOR_PROJECT_COMMANDS_POSIX: dict[str, str] = {
+    # claude：全局配置里的 projects 键就是真实路径，纯文本即可取出；不读
+    # projects/<slug>/（那是转义目录名，反解有歧义），也不读取其中的 jsonl。
+    "claude": (
+        r"""grep -oE '"(/[A-Za-z][^"]*|[A-Za-z]:[\\/][^"]*)"[[:space:]]*:[[:space:]]*\{' """
+        r"""__HOME__/.claude.json 2>/dev/null | sed 's/"//g; s/[[:space:]]*:[[:space:]]*{$//'"""
+    ),
+    # codex：session 记录首行的 payload.cwd。临时目录是噪音，过滤掉。
+    "codex": (
+        r"""grep -rhoE '"cwd":"[^"]*"' __HOME__/.codex/sessions 2>/dev/null """
+        r"""| sed 's/^"cwd":"//; s/"$//; s#\\\\#/#g' """
+        r"""| grep -vE '/(Temp|tmp)/|/var/folders/' """
+    ),
+    # opencode：项目表在 sqlite 里。节点上通常没有 sqlite3 命令，故用 node 的
+    # 内置 node:sqlite（v22+）读——节点自己就跑 node，一定有。
+    "opencode": (
+        r"""node -e 'const{DatabaseSync}=require("node:sqlite");"""
+        r"""const p=process.env.HOME+"/.local/share/opencode/opencode.db";"""
+        r"""try{const d=new DatabaseSync(p);"""
+        r"""for(const r of d.prepare("SELECT worktree FROM project WHERE worktree IS NOT NULL").all())"""
+        r"""if(r.worktree&&r.worktree!=="/")console.log(r.worktree)}catch(e){}' 2>/dev/null"""
+    ),
+}
+
+# 每个编辑器的 Windows 提取命令（PowerShell）。
+_EDITOR_PROJECT_COMMANDS_WINDOWS: dict[str, str] = {
+    # claude：读 .claude.json 并取 projects 的键名。用 ConvertFrom-Json 而不是
+    # 正则——这是 JSON，正则取键名在值里出现同形字符串时会误判。
+    "claude": (
+        "$f=Join-Path $env:USERPROFILE '.claude.json';"
+        "if(Test-Path -LiteralPath $f){"
+        "$j=Get-Content -LiteralPath $f -Raw -Encoding UTF8|ConvertFrom-Json;"
+        "if($j.projects){$j.projects.PSObject.Properties.Name}}"
+    ),
+    # codex：扫 session 记录的 cwd 字段。
+    "codex": (
+        "$root=Join-Path $env:USERPROFILE '.codex\\sessions';"
+        "if(Test-Path -LiteralPath $root){"
+        "Get-ChildItem -LiteralPath $root -Recurse -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue"
+        "|ForEach-Object{"
+        "$m=[regex]::Match((Get-Content -LiteralPath $_.FullName -TotalCount 1 -ErrorAction SilentlyContinue),"
+        "'\"cwd\":\"([^\"]*)\"');"
+        "if($m.Success){$m.Groups[1].Value.Replace('\\\\','\\')}}"
+        "|Where-Object{$_ -notmatch '\\\\(Temp|tmp)\\\\'}}"
+    ),
+    # opencode：同样读 sqlite，用 node:sqlite。
+    "opencode": (
+        "node -e \"const{DatabaseSync}=require('node:sqlite');"
+        "const p=process.env.USERPROFILE+'\\\\.local\\\\share\\\\opencode\\\\opencode.db';"
+        "try{const d=new DatabaseSync(p);"
+        "for(const r of d.prepare('SELECT worktree FROM project WHERE worktree IS NOT NULL').all())"
+        "if(r.worktree&&r.worktree!=='/')console.log(r.worktree)}catch(e){}\" 2>$null"
+    ),
+}
 
 
-def _standard_scan_roots(home: str) -> list[str]:
-    """HOME itself plus the conventional project directories under it."""
-    base = home.rstrip("/")
-    roots = [home]
-    for sub in _STANDARD_SCAN_SUBDIRS:
-        roots.append(f"{base}/{sub}")
-    return roots
+def _editor_project_command(provider: str, *, is_windows: bool, home: str) -> str | None:
+    """该编辑器列出「它开过哪些项目目录」的命令；不认识编辑器时返回 None。
+
+    ``home`` 是节点上的用户目录（POSIX 形式或原生 Windows 形式），由调用方先
+    探测——各编辑器的记录都挂在它下面。
+    """
+    table = _EDITOR_PROJECT_COMMANDS_WINDOWS if is_windows else _EDITOR_PROJECT_COMMANDS_POSIX
+    template = table.get(str(provider or "").strip().lower())
+    if template is None:
+        return None
+    if is_windows:
+        return _powershell_command(template)
+    return template.replace("__HOME__", shlex.quote(home))
 
 
 def _posix_git_repo_scan_command(roots: list[str], depth: int) -> str:
@@ -513,31 +591,53 @@ def _parse_windows_scan(result: dict[str, Any]) -> list[str]:
 class GitRepoScanReq(BaseModel):
     """Scan parameters.
 
-    ``root`` empty (the normal case) means "scan the standard locations": the
-    node's HOME plus the conventional project directories under it. A non-empty
-    ``root`` narrows the scan to that one directory — that is what the directory
-    browser sends when the user navigates somewhere specific.
+    ``provider`` is the editor whose own project record is read — that record is
+    what makes the list meaningful (and what keeps a Codex pick from listing
+    Claude's projects). ``root`` empty means "list what that editor has opened";
+    a non-empty ``root`` scans exactly that directory instead, which is what the
+    directory browser sends once the user navigates somewhere specific.
     """
 
+    provider: str = ""
     root: str = ""
     depth: int = _GIT_REPO_SCAN_DEFAULT_DEPTH
 
 
-async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]:
-    """List git working trees on a node. Authorization is the caller's job.
+def _normalize_scanned_path(raw: str, *, is_windows: bool) -> str | None:
+    """Normalize one path a node reported into the virtual form we hand back.
 
-    With no ``root`` this scans the standard places a person keeps checkouts
-    (HOME and the usual project directories under it) so the caller gets a
-    usable list without having to know or type any path — that is the whole
-    point of the feature. Scanning from ``/`` is never done implicitly: it is
-    slow and it reads directories the caller may have no business seeing.
+    Both editors record native paths (``D:/code/x`` or ``C:\\code\\x``); the API
+    speaks the virtual form (``/D:/code/x``). Anything that is not an absolute
+    path is dropped rather than guessed at.
+    """
+    value = (raw or "").strip().strip('"')
+    if not value:
+        return None
+    try:
+        if is_windows:
+            return _native_to_windows_path(value.replace("/", "\\"))
+        return _path(value)
+    except (HTTPException, TypeError, ValueError):
+        return None
+
+
+async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]:
+    """List the project directories an editor has opened on a node.
+
+    Authorization is the caller's job. With a ``provider`` this reads that
+    editor's own record of the directories it ran in — the only authoritative
+    source, and the thing that makes the result editor-specific. Without one (or
+    for an editor with no usable record) the result is empty and the caller
+    should fall back to browsing the filesystem.
+
+    A non-empty ``root`` short-circuits all of that: scan exactly that directory
+    for git working trees, which is what the directory browser asks for.
     """
     client, is_windows = await _node_is_windows(node_id)
     depth = max(1, min(int(req.depth or _GIT_REPO_SCAN_DEFAULT_DEPTH), _GIT_REPO_SCAN_MAX_DEPTH))
 
     root = (req.root or "").strip()
     if root:
-        # A specific directory: scan exactly it.
         if is_windows:
             native = _windows_path(root)[1] or "C:\\"
             virtual = _windows_path(root)[0]
@@ -545,68 +645,105 @@ async def _do_git_repo_scan(node_id: str, req: GitRepoScanReq) -> dict[str, Any]
         else:
             virtual = _path(root)
             command = _posix_git_repo_scan_command([virtual], depth)
-    else:
-        # No directory given: scan the standard locations. The node's HOME is
-        # read first because every candidate path is derived from it.
         try:
-            home = await client.host_exec(
-                node_id,
-                _powershell_command("[Console]::Out.Write((Get-Location).Path)")
-                if is_windows
-                else "printf '%s' \"$HOME\"",
-                cwd="",
-                max_output_bytes=8192,
+            result = await client.host_exec(
+                node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=1_000_000
             )
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        if error := _host_exec_error(home):
+        if error := _host_exec_error(result):
             raise HTTPException(status_code=400, detail=error)
-        raw_home = str(home.get("stdout") or "").strip()
-        if not raw_home:
-            raise HTTPException(status_code=502, detail="节点返回了空用户目录")
-        if is_windows:
-            try:
-                native_home = ntpath.normpath(raw_home)
-                virtual = _native_to_windows_path(native_home)
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=502, detail="节点返回了无效用户目录") from exc
-            roots = [native_home] + [
-                ntpath.join(native_home, *sub.split("/")) for sub in _STANDARD_SCAN_SUBDIRS
-            ]
-            command = _windows_git_repo_scan_command(roots, depth)
-        else:
-            virtual = _path(raw_home)
-            roots = _standard_scan_roots(virtual)
-            command = _posix_git_repo_scan_command(roots, depth)
+        repos = (
+            _parse_windows_scan(result)
+            if is_windows
+            else _parse_posix_scan(str(result.get("stdout") or ""))
+        )
+        return {
+            "root": virtual,
+            "depth": depth,
+            "repos": _dedupe_nested(repos),
+            "truncated": False,
+            "source": "directory",
+        }
+
+    provider = str(req.provider or "").strip().lower()
+    if provider not in _SCAN_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"不支持的编辑器：{provider or '(空)'}")
+
+    # 各编辑器的记录都挂在用户目录下，先探测它。探测失败不报错——多数编辑器
+    # 的记录本来就可能不存在（没跑过），空列表才是正确结果。
+    try:
+        home_res = await client.host_exec(
+            node_id,
+            _powershell_command("[Console]::Out.Write($env:USERPROFILE)")
+            if is_windows
+            else "printf '%s' \"$HOME\"",
+            cwd="",
+            max_output_bytes=8192,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    raw_home = str(home_res.get("stdout") or "").strip()
+    if not raw_home:
+        raise HTTPException(status_code=502, detail="节点返回了空用户目录")
+    if is_windows:
+        try:
+            virtual_home = _native_to_windows_path(ntpath.normpath(raw_home))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail="节点返回了无效用户目录") from exc
+    else:
+        virtual_home = _path(raw_home)
+
+    command = _editor_project_command(provider, is_windows=is_windows, home=virtual_home)
+    if command is None:
+        # 该编辑器没有已知的项目记录格式（cursor/gemini/dsh 目前如此）。空列表 +
+        # 让前端引导去浏览目录，好过拿转义目录名冒充路径。
+        return {
+            "root": virtual_home,
+            "depth": depth,
+            "repos": [],
+            "truncated": False,
+            "source": "editor",
+        }
 
     try:
-        # A scan is bounded by depth and pruned, but a deep tree on a slow disk
-        # still needs a real budget: give it a minute, not the 2-minute default.
         result = await client.host_exec(
             node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=1_000_000
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if error := _host_exec_error(result):
-        raise HTTPException(status_code=400, detail=error)
+    # 编辑器没跑过 = 记录不存在 = 命令报错/无输出，这不是失败，是"空"。
+    stdout = "" if _host_exec_error(result) else str(result.get("stdout") or "")
+    candidates = [line for line in stdout.splitlines() if line.strip()]
+    repos: list[str] = []
+    for raw in candidates:
+        normalized = _normalize_scanned_path(raw, is_windows=is_windows)
+        if normalized:
+            repos.append(normalized)
+    unique = _dedupe_nested(repos)
+    truncated = len(unique) > _GIT_REPO_SCAN_MAX_REPOS
+    return {
+        "root": virtual_home,
+        "depth": depth,
+        "repos": unique[:_GIT_REPO_SCAN_MAX_REPOS],
+        "truncated": truncated,
+        "source": "editor",
+    }
 
-    repos = _parse_windows_scan(result) if is_windows else _parse_posix_scan(str(result.get("stdout") or ""))
-    # A repo nested inside another repo's tree would be listed twice; the
-    # shallowest is the one worth adopting, so keep unique paths and drop any
-    # path that sits under another listed path.
-    unique = sorted(set(repos))
+
+def _dedupe_nested(paths: list[str]) -> list[str]:
+    """Unique paths, dropping any that sits under another listed path.
+
+    A repo nested inside another repo's tree would otherwise be listed twice;
+    the shallowest is the one worth adopting.
+    """
+    unique = sorted(set(paths))
     top: list[str] = []
     for path in unique:
         if any(path != other and path.startswith(other.rstrip("/") + "/") for other in unique):
             continue
         top.append(path)
-    truncated = len(top) > _GIT_REPO_SCAN_MAX_REPOS
-    return {
-        "root": virtual,
-        "depth": depth,
-        "repos": top[:_GIT_REPO_SCAN_MAX_REPOS],
-        "truncated": truncated,
-    }
+    return top
 
 
 @router.post("/{node_id}/git-repos")

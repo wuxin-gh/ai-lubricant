@@ -1,26 +1,47 @@
-"""Git-repo scan: the find output is parsed into working-tree paths.
+"""编辑器项目记录扫描：各编辑器自己的记录 → 真实项目路径列表。
 
-The scan command itself runs on the node via host_exec (covered manually); what
-this locks down is the contract between that command's output and the list the
-wizard adopts — the parent of any ``.git`` entry is a working tree, and nothing
-else.
+扫描命令在节点上通过 host_exec 跑；这里锁定的是「命令 → 路径列表」这段契约，
+以及几个关键取舍：
+
+* 只有编辑器自己的记录是权威的——扫通用 ``~/projects`` 会列出没人打开过的目录，
+  也分不清是哪个编辑器的。
+* 路径取记录里的真实 cwd，不反解转义目录名（``d--code-ai-lubricant`` 有歧义）。
+* 没有已知记录格式的编辑器返回空，而不是拿目录名冒充路径。
 """
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import subprocess
 import sys
+
+import pytest
 
 _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
 from user_platform.routes_nodes_files import (  # noqa: E402
+    _dedupe_nested,
+    _editor_project_command,
     _parse_posix_scan,
     _posix_git_repo_scan_command,
-    _standard_scan_roots,
 )
 
+BASH = ["bash", "-c"]
+
+
+def _run_posix(provider: str, home: str) -> list[str]:
+    """把某编辑器的命令在假 HOME 下真跑一遍，返回逐行输出。"""
+    command = _editor_project_command(provider, is_windows=False, home=home)
+    assert command is not None
+    env = {**os.environ, "HOME": home}
+    result = subprocess.run(BASH + [command], capture_output=True, text=True, env=env)
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+# ── find 输出 → 工作树路径 ──────────────────────────────────────────────────
 
 def test_parse_posix_scan_strips_git_suffix():
     out = (
@@ -37,8 +58,7 @@ def test_parse_posix_scan_ignores_non_git_lines():
     # A permission-denied line from find (stderr is redirected, but a line that
     # does not end in /.git must never be treated as a repo).
     out = "find: '/root/secret': Permission denied\n/home/op/repo/.git\n"
-    repos = _parse_posix_scan(out)
-    assert repos == ["/home/op/repo"]
+    assert _parse_posix_scan(out) == ["/home/op/repo"]
 
 
 def test_parse_posix_scan_empty():
@@ -46,62 +66,121 @@ def test_parse_posix_scan_empty():
     assert _parse_posix_scan(None) == []  # type: ignore[arg-type]
 
 
-# ── 自动扫描的标准位置 ──────────────────────────────────────────────────────
-
-def test_standard_roots_cover_home_and_conventional_dirs():
-    """不给 root 时扫的是 HOME + 约定俗成的代码目录。
-
-    用户不该被要求填任何路径：进来自动扫一次，结果直接挑。所以标准位置必须包含
-    HOME 本身（checkout 可能就在顶层）和几个最常见放项目的目录。
-    """
-    roots = _standard_scan_roots("/home/op")
-    assert roots[0] == "/home/op"
-    assert "/home/op/projects" in roots
-    assert "/home/op/code" in roots
-    # 每个衍生路径都以 HOME 为前缀，不会跑到别处去。
-    assert all(r.startswith("/home/op") for r in roots)
+def test_dedupe_nested_keeps_shallowest():
+    """嵌套在另一条里的重复项要丢掉，留最浅的那个（那才值得采用）。"""
+    assert _dedupe_nested(["/a/repo", "/a/repo/sub"]) == ["/a/repo"]
+    assert _dedupe_nested(["/b", "/a", "/a/sub"]) == ["/a", "/b"]
 
 
-def test_scan_command_finds_standard_and_skips_noise(tmp_path):
-    """真跑一次 find：HOME 深度内的都命中，标准位置够到更深的，噪音不误报。
+# ── 目录浏览：指定目录时扫该目录 ────────────────────────────────────────────
 
-    HOME 本身是扫描根，所以 HOME 下 maxdepth 内的仓库——包括不在标准子目录里的
-    ——都应该出现（宁可多给可选项，不能漏）。标准子目录的价值是够到**更深**的
-    checkout：从 HOME 起算超深度、但从该子目录起算在深度内的那种。
-    """
-    home = tmp_path / "home"
-    for rel in ("projects/alpha", "shallow/loose", "unrelated/gamma"):
-        (home / rel / ".git").mkdir(parents=True)
-    # 从 HOME 起算 .git 在深度 5（超出 maxdepth 4），但从 projects 起算只有深度 4。
-    (home / "projects/team/sub/deeprepo/.git").mkdir(parents=True)
-    (home / "projects/alpha/node_modules/nested/.git").mkdir(parents=True)
+def test_directory_scan_finds_repos_and_skips_noise(tmp_path):
+    """给了具体 root 时扫该目录下的 git 工作树，依赖目录里的 .git 要剪掉。"""
+    root = tmp_path / "work"
+    for rel in ("alpha", "nested/beta"):
+        (root / rel / ".git").mkdir(parents=True)
+    (root / "alpha/node_modules/dep/.git").mkdir(parents=True)
 
-    command = _posix_git_repo_scan_command(_standard_scan_roots(str(home)), 4)
-    stdout = subprocess.run(
-        ["bash", "-c", command], capture_output=True, text=True
-    ).stdout
-    # Windows 上跑 Git Bash 时 relpath 用反斜杠，断言前归一成分隔符无关的形态。
-    found = {os.path.relpath(p, home).replace(os.sep, "/") for p in _parse_posix_scan(stdout)}
+    command = _posix_git_repo_scan_command([str(root)], 4)
+    stdout = subprocess.run(BASH + [command], capture_output=True, text=True).stdout
+    found = {os.path.relpath(p, root).replace(os.sep, "/") for p in _parse_posix_scan(stdout)}
 
-    # HOME 根下深度内的都命中。
-    assert "projects/alpha" in found
-    assert "shallow/loose" in found
-    assert "unrelated/gamma" in found
-    # 深层 checkout 靠标准子目录够到——这正是 _STANDARD_SCAN_SUBDIRS 存在的意义。
-    assert "projects/team/sub/deeprepo" in found
-    # node_modules 里的 .git 必须被剪掉。
+    assert "alpha" in found
+    assert "nested/beta" in found
     assert not any("node_modules" in name for name in found)
 
 
-def test_scan_command_tolerates_missing_roots(tmp_path):
-    """标准位置里大多数目录并不存在；find 对不存在的起点报错，但不能影响结果。
+# ── claude：读 ~/.claude.json 的 projects 键 ────────────────────────────────
 
-    实际 HOME 下通常只有一两个候选目录存在，缺的那些必须静默跳过（stderr 已重
-    定向），否则一次正常扫描会变成一次失败。
-    """
+def test_claude_reads_projects_keys(tmp_path):
+    """claude 的真实路径就在 .claude.json 的 projects 键里，不需要反解 slug。"""
     home = tmp_path / "home"
-    (home / "projects/only/.git").mkdir(parents=True)
-    command = _posix_git_repo_scan_command(_standard_scan_roots(str(home)), 4)
-    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
-    found = {os.path.relpath(p, home).replace(os.sep, "/") for p in _parse_posix_scan(result.stdout)}
-    assert found == {"projects/only"}
+    home.mkdir()
+    (home / ".claude.json").write_text(json.dumps({
+        "projects": {
+            "D:/code/ai-lubricant": {"history": []},
+            "C:/Users/op/Downloads": {"history": []},
+        },
+        "other": {"notaproject": "x"},
+    }), encoding="utf-8")
+
+    lines = _run_posix("claude", str(home))
+    joined = "\n".join(lines)
+    assert "D:/code/ai-lubricant" in joined
+    assert "C:/Users/op/Downloads" in joined
+
+
+def test_claude_missing_config_is_empty(tmp_path):
+    """没跑过 claude 的节点没有 .claude.json——空列表，不是报错。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    assert _run_posix("claude", str(home)) == []
+
+
+# ── codex：读 sessions 里的 cwd，滤掉临时目录 ───────────────────────────────
+
+def test_codex_reads_session_cwd_and_drops_temp(tmp_path):
+    """codex 的 session 记录带真实 cwd；临时目录是噪音，要滤掉。"""
+    home = tmp_path / "home"
+    day = home / ".codex" / "sessions" / "2026" / "05" / "21"
+    day.mkdir(parents=True)
+    (day / "rollout-1.jsonl").write_text(
+        '{"type":"session_meta","payload":{"cwd":"D:\\\\code\\\\model-api"}}\n',
+        encoding="utf-8",
+    )
+    (day / "rollout-2.jsonl").write_text(
+        '{"type":"session_meta","payload":{"cwd":"C:\\\\Users\\\\op\\\\AppData\\\\Local\\\\Temp\\\\tmp.x"}}\n',
+        encoding="utf-8",
+    )
+
+    lines = _run_posix("codex", str(home))
+    joined = "\n".join(lines)
+    assert "model-api" in joined
+    assert "tmp.x" not in joined
+
+
+# ── opencode：读 sqlite 的 project.worktree ─────────────────────────────────
+
+@pytest.mark.skipif(
+    subprocess.run(["bash", "-c", "command -v node"], capture_output=True).returncode != 0,
+    reason="需要 node 运行 node:sqlite",
+)
+def test_opencode_reads_worktree_from_sqlite(tmp_path):
+    """opencode 的项目在 sqlite 里；节点上通常没有 sqlite3 命令，故走 node:sqlite。"""
+    home = tmp_path / "home"
+    db_dir = home / ".local" / "share" / "opencode"
+    db_dir.mkdir(parents=True)
+    db = db_dir / "opencode.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE project (id TEXT, worktree TEXT)")
+    conn.executemany(
+        "INSERT INTO project VALUES (?, ?)",
+        [("a", "D:/code/notice"), ("global", "/"), ("b", "D:/code/model-api")],
+    )
+    conn.commit()
+    conn.close()
+
+    lines = _run_posix("opencode", str(home))
+    assert "D:/code/notice" in lines
+    assert "D:/code/model-api" in lines
+    # 根目录不是项目。
+    assert "/" not in lines
+
+
+# ── 没有已知记录格式的编辑器：返回 None（前端引导去浏览目录） ──────────────
+
+@pytest.mark.parametrize("provider", ["cursor", "gemini", "dsh", "nonexistent", ""])
+def test_editors_without_a_record_have_no_command(provider):
+    """cursor/gemini/dsh 目前没有可用的项目记录格式。
+
+    返回 None 是刻意的：宁可空列表 + 引导浏览目录，也不拿转义目录名冒充路径
+    （那会存进环境，派发时才发现跑不了）。
+    """
+    assert _editor_project_command(provider, is_windows=False, home="/home/op") is None
+    assert _editor_project_command(provider, is_windows=True, home="C:\\op") is None
+
+
+def test_known_editors_have_commands_on_both_platforms():
+    for provider in ("claude", "codex", "opencode"):
+        assert _editor_project_command(provider, is_windows=False, home="/home/op")
+        assert _editor_project_command(provider, is_windows=True, home="C:\\op")
