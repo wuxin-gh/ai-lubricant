@@ -426,15 +426,32 @@ async def _migrate_environment_defaults() -> None:
         UPDATE mc_task_environments SET isolated = true WHERE isolated IS NULL;
         """
     )
-    # 按定义找唯一索引再删，而不是硬编码名字：Tortoise 生成的名字带哈希，跨
-    # 版本/跨库不稳定。三列的唯一索引是那个 (user_id, node_id, name) 约束的产物。
+    # 按定义找唯一的那条再删，而不是硬编码名字：Tortoise 生成的名字带哈希，跨
+    # 版本/跨库不稳定。同一约束可能是「表约束」（pg_constraint，得 ALTER DROP
+    # CONSTRAINT）也可能是「裸唯一索引」（pg_indexes，得 DROP INDEX），且
+    # DROP INDEX 作用在受约束支撑的索引上会直接报错——所以两种都查、各走各的。
+    wanted = ("user_id", "node_id", "name")
+    constraints = await conn.execute_query_dict(
+        "SELECT conname, pg_get_constraintdef(oid) AS d FROM pg_constraint "
+        "WHERE conrelid = 'mc_task_environments'::regclass AND contype = 'u'"
+    )
+    for con in constraints:
+        definition = (con.get("d") or "").lower()
+        if all(col in definition for col in wanted):
+            await conn.execute_script(
+                f'ALTER TABLE mc_task_environments DROP CONSTRAINT IF EXISTS "{con["conname"]}"'
+            )
+            logger.info(
+                "[user-platform] dropped env name-unique constraint {}", con["conname"]
+            )
     indexes = await conn.execute_query_dict(
         "SELECT indexname, indexdef FROM pg_indexes "
-        "WHERE tablename = 'mc_task_environments' AND indexdef ILIKE 'CREATE UNIQUE INDEX%'"
+        "WHERE tablename = 'mc_task_environments' "
+        "AND indexdef ILIKE 'CREATE UNIQUE INDEX%'"
     )
     for idx in indexes:
         definition = (idx.get("indexdef") or "").lower()
-        if "user_id" in definition and "node_id" in definition and "name" in definition:
+        if all(col in definition for col in wanted):
             await conn.execute_script(f'DROP INDEX IF EXISTS "{idx["indexname"]}"')
             logger.info(
                 "[user-platform] dropped env name-unique index {}", idx["indexname"]
