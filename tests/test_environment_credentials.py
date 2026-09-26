@@ -484,3 +484,76 @@ def test_isolation_is_not_a_request_field():
     from user_platform.routes_environment import CreateEnvReq
 
     assert "isolated" not in CreateEnvReq.model_fields
+
+
+# ── 老行（加列之前建的）────────────────────────────────────────────────────
+#
+# workspace_mode / enabled / isolated 都是表建好之后才加的列，ADD COLUMN 给已有
+# 行填的是 NULL。这一组锁住"老行必须跟新行一样可用"，因为线上真踩过：
+# enabled=NULL 被当成"已禁用"、mode=NULL 让前端把共用环境当成 system 档。
+
+
+@pytest.mark.asyncio
+async def test_legacy_row_with_null_columns_is_still_usable(tortoise_db):
+    """老行（三列全 NULL）不能被当成"已禁用"，且档位要能归一。
+
+    用一个只有 `_env_dict` 会读的字段的最小对象代替真实行：造 NULL 的行要绕过
+    ORM（字段上挂着 MaxLengthValidator，写 None 会被它拦下），而线上这些行是
+    ALTER TABLE ADD COLUMN 留下的 NULL，唯一测得到的就是这段归一逻辑本身。
+    """
+    from types import SimpleNamespace
+
+    from user_platform import environment_service as env_service
+
+    row = SimpleNamespace(
+        id=uuid.uuid4(),
+        name="legacy",
+        description=None,
+        node_id=NODE_ID,
+        project_id=None,
+        enabled=None,
+        external_path=None,
+        workspace_mode=None,
+        provider=None,
+        submodule_paths=[],
+        init_commands=[],
+        revision=0,
+        synced_revision=0,
+        last_synced_at=None,
+        last_sync_error=None,
+    )
+    data = env_service._env_dict(row)
+
+    # enabled 为 NULL 时 `not None` 是 True——老代码据此报"已禁用"，派发直接拒绝。
+    assert data["enabled"] is True
+    # 档位与隔离必须同源：都按兜底后的 shared 算，不能一个 shared 一个 false。
+    assert data["workspace_mode"] == "shared"
+    assert data["isolated"] is True
+
+
+@pytest.mark.asyncio
+async def test_duplicate_names_are_allowed(tortoise_db):
+    """名字只是标签，id 才是身份——同名不该挡人。
+
+    约束是「同用户+同节点+同名」，而列表按项目过滤：一个 project_id 为空的老环境
+    在项目页永远看不见，却照样挡住建环境（线上 409「已有同名环境」而用户看不到它）。
+    """
+    user_id = str(uuid.uuid4())
+    first = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="same"
+    )
+    second = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="same"
+    )
+    assert first["id"] != second["id"]
+    rows = await env_service.list_environments(user_id)
+    assert len([r for r in rows if r["name"] == "same"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_rename_to_an_existing_name_is_allowed(tortoise_db):
+    user_id = str(uuid.uuid4())
+    await env_service.create_environment(user_id, node_id=NODE_ID, name="a")
+    other = await env_service.create_environment(user_id, node_id=NODE_ID, name="b")
+    renamed = await env_service.update_environment(user_id, other["id"], name="a")
+    assert renamed["name"] == "a"

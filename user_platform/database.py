@@ -80,6 +80,7 @@ async def init_database() -> None:
     await _migrate_project_issue_workflow()
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
+    await _migrate_environment_defaults()
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -388,6 +389,57 @@ async def _migrate_tunnel_runtime() -> None:
         """
     )
     logger.debug("[user-platform] tunnel runtime migration ready")
+
+
+async def _migrate_environment_defaults() -> None:
+    """Backfill environment columns that predate their rows, and drop the old
+    ``(user_id, node_id, name)`` unique index.
+
+    ``workspace_mode`` / ``enabled`` were added to a populated table, so every
+    pre-existing environment holds NULL for them. ``not None`` is True in Python,
+    which made those rows report as *disabled* (dispatch then refused them), and
+    an empty mode made the frontend treat a shared environment as the system
+    tier — which cleared the user's selection the moment they picked it.
+
+    The unique index is dropped because a name is a label, not an identity: the
+    environment's id is what names its node directory. Keeping it meant a user
+    could be blocked by "已有同名环境" for an environment they cannot see (a
+    legacy row with no project_id never shows on any project page).
+
+    Idempotent: the backfill only touches NULLs, and the drop uses IF EXISTS.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    rows = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_name = 'mc_task_environments'"
+    )
+    if not rows:
+        return
+    await conn.execute_script(
+        """
+        UPDATE mc_task_environments SET enabled = true WHERE enabled IS NULL;
+        UPDATE mc_task_environments
+           SET workspace_mode = 'shared'
+         WHERE workspace_mode IS NULL OR BTRIM(workspace_mode) = '';
+        UPDATE mc_task_environments SET isolated = true WHERE isolated IS NULL;
+        """
+    )
+    # 按定义找唯一索引再删，而不是硬编码名字：Tortoise 生成的名字带哈希，跨
+    # 版本/跨库不稳定。三列的唯一索引是那个 (user_id, node_id, name) 约束的产物。
+    indexes = await conn.execute_query_dict(
+        "SELECT indexname, indexdef FROM pg_indexes "
+        "WHERE tablename = 'mc_task_environments' AND indexdef ILIKE 'CREATE UNIQUE INDEX%'"
+    )
+    for idx in indexes:
+        definition = (idx.get("indexdef") or "").lower()
+        if "user_id" in definition and "node_id" in definition and "name" in definition:
+            await conn.execute_script(f'DROP INDEX IF EXISTS "{idx["indexname"]}"')
+            logger.info(
+                "[user-platform] dropped env name-unique index {}", idx["indexname"]
+            )
+    logger.debug("[user-platform] environment defaults migration ready")
 
 
 async def close_database() -> None:

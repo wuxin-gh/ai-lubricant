@@ -181,7 +181,10 @@ class TaskEnvironment(Model):
 
     class Meta:
         table = "mc_task_environments"
-        unique_together = (("user_id", "node_id", "name"),)
+        # 名字不再唯一：id 才是身份（节点目录按 id 派生），名字只是标签。曾经的
+        # (user_id, node_id, name) 唯一约束会跟「按项目过滤的列表」打架——用户会被
+        # 一个自己看不见的环境挡住（旧行的 project_id 为空，在任何项目页都不出现）。
+        # 历史索引由启动迁移删除（见 database._migrate_environment_defaults）。
         indexes = (("user_id",), ("node_id",), ("project_id",))
 
 

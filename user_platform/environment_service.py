@@ -115,6 +115,11 @@ def normalize_tier(value: str | None) -> str:
 
 
 def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
+    # 工作区模式先归一，再拿它推隔离——两个字段必须同源。曾经这里一个兜
+    # ``shared``、另一个兜空串，于是老行（workspace_mode 为 NULL）会显示成
+    # 「shared」却被算成「不隔离」，选中它时前端把档位切成 system，紧接着那条
+    # 「非 shared 就清空 env_id」的规则把用户刚选的环境抹掉。
+    mode = str(row.workspace_mode or WORKSPACE_MODE_SHARED)
     return {
         "id": str(row.id),
         "name": row.name,
@@ -124,15 +129,19 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         # Lifecycle gate, enforced live by the git proxy: disabling revokes this
         # environment's git credential on its next request, and re-enabling
         # restores the same token (nothing is reissued).
-        "enabled": bool(row.enabled),
+        #
+        # ``is not False`` rather than the truthy value: ``enabled`` is a column
+        # added after the table existed, so rows predating it hold NULL — and
+        # ``not None`` is True in Python, which used to report every legacy
+        # environment as disabled (and made dispatch refuse it outright).
+        "enabled": row.enabled is not False,
         # Non-empty means the working tree is a directory the node did NOT create,
         # so deleting the environment unbinds instead of removing it.
         "external_path": row.external_path or None,
         # How a session's working tree is materialized: shared (per-session
         # clone) / worktree (shared checkout, per-task worktree) / external
-        # (run inside external_path). The page renders the mode and, for
-        # worktree, warns that the first session pays the clone.
-        "workspace_mode": str(row.workspace_mode or WORKSPACE_MODE_SHARED),
+        # (run inside external_path) / fresh (clone into external_path).
+        "workspace_mode": mode,
         # Which editor this environment runs. Empty only for rows predating the
         # field; the page renders it as the environment's "编辑器".
         "provider": str(row.provider or ""),
@@ -140,7 +149,7 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         # lives in this environment's directory; false = it runs against the node
         # operator's real HOME. **Derived from the workspace mode**, not a second
         # user-facing choice — see models_environment.resolve_isolated.
-        "isolated": resolve_isolated(str(row.workspace_mode or "")),
+        "isolated": resolve_isolated(mode),
         "submodule_paths": list(row.submodule_paths or []),
         "init_commands": list(row.init_commands or []),
         "revision": int(row.revision or 0),
@@ -245,8 +254,10 @@ async def create_environment(
     if not label:
         raise EnvironmentError("invalid_argument", "环境名不能为空")
     user_uuid = _uuid(user_id, field="user_id")
-    if await TaskEnvironment.filter(user_id=user_uuid, node_id=node, name=label).exists():
-        raise EnvironmentError("conflict", f"该节点上已有同名环境「{label}」")
+    # 名字不参与唯一性：id 才是环境的身份（节点目录按 id 派生），名字只是标签。
+    # 曾经这里按「同节点同名」拒绝，但列表是按项目过滤的——一个 project_id 为空的
+    # 老环境会挡住用户，而用户在那个页面上根本看不见它。重名不再挡人，页面各自
+    # 靠 id/节点区分。
 
     mode = str(workspace_mode or "").strip().lower() or WORKSPACE_MODE_SHARED
     if mode not in WORKSPACE_MODES:
@@ -426,10 +437,7 @@ async def update_environment(
         label = str(name).strip()
         if not label:
             raise EnvironmentError("invalid_argument", "环境名不能为空")
-        if label != row.name and await TaskEnvironment.filter(
-            user_id=row.user_id, node_id=row.node_id, name=label
-        ).exists():
-            raise EnvironmentError("conflict", f"该节点上已有同名环境「{label}」")
+        # 改名同样不做重名校验：名字只是标签，身份是 id。见 create_environment。
         row.name = label
     if description is not None:
         row.description = str(description).strip() or None
