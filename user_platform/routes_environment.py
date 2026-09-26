@@ -67,19 +67,20 @@ class CreateEnvReq(BaseModel):
     project_id: str | None = None
     # The working tree is a directory the node did NOT create (an operator's own
     # checkout). Deleting the environment then unbinds instead of removing it.
-    # Required when workspace_mode is "external"; refused otherwise.
+    # Required when workspace_mode is "external"; refused otherwise. Also
+    # required for "fresh" — it is where the clone lands.
     external_path: str | None = None
-    # How sessions get a working tree:
-    #   "shared"   — each session clones its own (default, historic).
-    #   "worktree" — one durable checkout, per-task worktree; needs a project.
-    #   "external" — run in external_path directly; needs external_path, and a
-    #                project is optional (the tree is already there).
+    # The working directory, i.e. ONE decision (not two):
+    #   "external" — 导入：用节点上已有的目录（操作者的），配置跟着全局
+    #                → 不隔离。需要 external_path，不 clone。
+    #   "fresh"    — 新建：把项目 clone 到指定目录，配置自己一份 → 隔离。
+    #                需要 external_path + project_id。
+    #   "shared" / "worktree" — 历史形态（平台托管目录，隔离）。
+    # 「是否隔离」由它推导（models_environment.resolve_isolated），不是第二个
+    # 用户可选项——目录是谁的，配置就跟着谁。
     workspace_mode: str | None = None
     # The editor this environment runs: claude / codex / opencode.
     provider: str | None = None
-    # Whether the editor's own HOME/config lives in this environment (true,
-    # default) or is the node operator's real one (false).
-    isolated: bool | None = None
     # Commands run once when the working tree is first prepared (dependency
     # links, config copies).
     init_commands: list[str] | None = None
@@ -134,7 +135,6 @@ async def create_environment(body: CreateEnvReq, user: User = Depends(get_curren
             workspace_mode=body.workspace_mode,
             external_path=body.external_path,
             provider=body.provider,
-            isolated=body.isolated,
             init_commands=body.init_commands,
         )
     )

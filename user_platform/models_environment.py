@@ -62,7 +62,34 @@ ENV_RESOURCE_KINDS = (ENV_RESOURCE_SKILL, ENV_RESOURCE_MCP, ENV_RESOURCE_PLUGIN)
 WORKSPACE_MODE_SHARED = "shared"
 WORKSPACE_MODE_WORKTREE = "worktree"
 WORKSPACE_MODE_EXTERNAL = "external"
-WORKSPACE_MODES = (WORKSPACE_MODE_SHARED, WORKSPACE_MODE_WORKTREE, WORKSPACE_MODE_EXTERNAL)
+# 「新建」：目录是全新的，由节点 clone 到用户指定的路径。与 ``external``（导入 =
+# 用节点上已有的目录）构成同一个概念的两面——见 :func:`resolve_isolated`。
+WORKSPACE_MODE_FRESH = "fresh"
+WORKSPACE_MODES = (
+    WORKSPACE_MODE_SHARED,
+    WORKSPACE_MODE_WORKTREE,
+    WORKSPACE_MODE_EXTERNAL,
+    WORKSPACE_MODE_FRESH,
+)
+
+
+def resolve_isolated(workspace_mode: str) -> bool:
+    """这个环境是否隔离，由目录是谁的直接决定——不是第二个独立选项。
+
+    环境就是「一个工作目录 + 一套编辑器配置」，目录的归属决定了配置的归属：
+
+    * ``fresh``（新建）—— 目录由我们 clone 出来，配置也给我们自己一套（隔离）。
+    * ``external``（导入）—— 目录是节点操作者自己的 checkout，配置跟着他的全局
+      走（不隔离）；把操作者的代码配成一套独立配置才别扭。
+    * ``shared``/``worktree``（历史形态）—— 平台托管的目录，配置也归环境（隔离）。
+
+    单一真相源：建环境时不必传隔离，读环境时也不必再问。字段本身保留只为历史
+    数据，任何新写入都以本函数为准。
+    """
+    mode = str(workspace_mode or "").strip().lower()
+    if mode == WORKSPACE_MODE_EXTERNAL:
+        return False
+    return mode != ""  # shared / worktree / fresh 都隔离
 
 # Editor providers an environment can be built for. Mirrors the node runtime's
 # runner set; an environment is "one editor's landing on one node", so this is
@@ -125,9 +152,12 @@ class TaskEnvironment(Model):
     provider = fields.CharField(max_length=32, default="")
     # Whether the editor's own HOME/config (skills, plugins, login state) is
     # isolated into the environment's own directory (true) or runs against the
-    # node operator's real HOME (false). The historic three-tier enum collapses
-    # onto this: isolated=true is the old "shared" tier (per-env HOME),
-    # isolated=false is the old "system" tier (operator HOME).
+    # node operator's real HOME (false).
+    #
+    # **Derived, never chosen**: a stored copy of :func:`resolve_isolated`'s
+    # answer, written at create time so old rows stay readable. Every read path
+    # recomputes it (the field exists for the historic three-tier data, which
+    # stored the tier instead of the reason).
     isolated = fields.BooleanField(default=True)
     # Same-host submodule paths the project's ``.gitmodules`` declares, in
     # ``owner/repo.git`` form. Derived once at bind time and read by the git

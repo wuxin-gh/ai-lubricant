@@ -52,9 +52,11 @@ from .models_environment import (
     ENV_TIER_SYSTEM,
     ENV_TIERS,
     WORKSPACE_MODE_EXTERNAL,
+    WORKSPACE_MODE_FRESH,
     WORKSPACE_MODE_SHARED,
     WORKSPACE_MODE_WORKTREE,
     WORKSPACE_MODES,
+    resolve_isolated,
     TaskEnvironment,
     TaskEnvironmentInstalled,
     TaskEnvironmentResource,
@@ -136,9 +138,9 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         "provider": str(row.provider or ""),
         # Isolated = the editor's own HOME/config (skills, plugins, login state)
         # lives in this environment's directory; false = it runs against the node
-        # operator's real HOME. This is what the historic three-tier enum
-        # collapsed into.
-        "isolated": bool(row.isolated),
+        # operator's real HOME. **Derived from the workspace mode**, not a second
+        # user-facing choice — see models_environment.resolve_isolated.
+        "isolated": resolve_isolated(str(row.workspace_mode or "")),
         "submodule_paths": list(row.submodule_paths or []),
         "init_commands": list(row.init_commands or []),
         "revision": int(row.revision or 0),
@@ -209,15 +211,22 @@ async def create_environment(
     workspace_mode: str | None = None,
     external_path: str | None = None,
     provider: str | None = None,
-    isolated: bool | None = None,
     init_commands: list[str] | None = None,
 ) -> dict:
     """Create an environment. The id is database-generated.
 
-    An environment is four things fixed together: which node it lands on, which
-    editor runs there, where its working tree comes from, and whether the
-    editor's own HOME/config is isolated into the environment or shared with the
-    node operator.
+    An environment is three things fixed together: which node it lands on, which
+    editor runs there, and where its working directory comes from. **Whether the
+    editor's config is isolated is NOT a fourth choice** — it follows from the
+    directory's owner (:func:`models_environment.resolve_isolated`):
+
+    * ``external``（导入）— the directory already belongs to the node operator,
+      so their global config is used. ``external_path`` is required.
+    * ``fresh``（新建）— the directory is ours to create; the project's repo is
+      cloned into ``external_path`` and the editor gets its own config.
+      ``external_path`` + ``project_id`` are required.
+    * ``shared``/``worktree`` — the historic shapes; platform-owned directory,
+      isolated config.
 
     The id — not the name — is what tasks carry and what the node derives its
     local directory from, so renaming later never moves anything on disk.
@@ -227,19 +236,7 @@ async def create_environment(
     environment can still be created for its HOME/resources alone (the historic
     shape, and what every pre-existing row is).
 
-    ``workspace_mode`` picks how a session's working tree is materialized:
-    ``shared`` (per-session clone), ``worktree`` (one shared checkout, per-task
-    worktree — needs a project), or ``external`` (run inside ``external_path``).
-
-    ``external_path`` marks the working tree as a directory the node did NOT
-    create — an operator's own checkout. That is a delete-semantics decision,
-    not a cosmetic one: see :func:`delete_environment`. An external environment
-    may still bind a project (it files the environment under that project); it
-    simply never clones, so no repository URL is required for it.
-
-    ``provider`` is the editor (claude / codex / opencode). ``isolated`` decides
-    whether that editor's HOME and config live in this environment's directory
-    (default) or are the node operator's real ones.
+    ``provider`` is the editor (claude / codex / opencode).
     """
     node = str(node_id or "").strip()
     label = str(name or "").strip()
@@ -255,16 +252,24 @@ async def create_environment(
     if mode not in WORKSPACE_MODES:
         raise EnvironmentError("invalid_argument", f"未知的工作区模式：{mode}")
     adopted = (external_path or "").strip()
-    if mode == WORKSPACE_MODE_EXTERNAL:
+    if mode in (WORKSPACE_MODE_EXTERNAL, WORKSPACE_MODE_FRESH):
+        # 两条路都要一个目录路径：导入 = 用这个已有的目录；新建 = 把代码 clone
+        # 到这个（还不存在的）目录。
         if not adopted:
             raise EnvironmentError(
-                "invalid_argument", "采用外部目录时必须给出目录路径（external_path）"
+                "invalid_argument",
+                "采用已有目录时必须给出目录路径（external_path）"
+                if mode == WORKSPACE_MODE_EXTERNAL
+                else "新建时必须给出要落到哪个目录（external_path）",
             )
         if not _is_absolute_node_path(adopted):
-            raise EnvironmentError("invalid_argument", "外部目录必须是绝对路径")
+            raise EnvironmentError("invalid_argument", "目录必须是绝对路径")
+        if mode == WORKSPACE_MODE_FRESH and not project_id:
+            # 新建要把项目的仓库 clone 进去；没有项目就没有代码可拉。
+            raise EnvironmentError("invalid_argument", "新建环境必须先绑定项目")
     elif adopted:
         raise EnvironmentError(
-            "invalid_argument", "external_path 只在工作区模式为 external 时有意义"
+            "invalid_argument", "external_path 只在导入/新建模式下有意义"
         )
     elif mode == WORKSPACE_MODE_WORKTREE and not project_id:
         # The shared checkout is cloned FROM the project; without one there is
@@ -277,9 +282,8 @@ async def create_environment(
     editor = str(provider or "").strip().lower()
     if editor and editor not in ENV_PROVIDERS:
         raise EnvironmentError("invalid_argument", f"不支持的编辑器：{editor}")
-    # Whether the editor's HOME/config is its own. Default true (a clean slate),
-    # which is also what every pre-existing row was.
-    env_isolated = True if isolated is None else bool(isolated)
+    # 隔离与否不是用户选的第二个开关，是目录归属的推论——单一真相源。
+    env_isolated = resolve_isolated(mode)
 
     bound_project: uuid.UUID | None = None
     submodule_paths: list[str] = []

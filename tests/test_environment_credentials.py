@@ -289,8 +289,8 @@ async def test_create_rejects_unknown_mode(tortoise_db):
 async def test_create_records_provider_and_defaults_isolated(tortoise_db):
     """An environment names its editor and, by default, isolates its HOME.
 
-    Isolation is the default because a clean slate is the safe shape: nothing
-    the environment does can reach the node operator's own config.
+    Isolation is the default because a platform-owned directory gets its own
+    config — nothing it installs reaches the node operator's own setup.
     """
     env = await env_service.create_environment(
         str(uuid.uuid4()), node_id=NODE_ID, name="c", provider="claude"
@@ -300,15 +300,52 @@ async def test_create_records_provider_and_defaults_isolated(tortoise_db):
 
 
 @pytest.mark.asyncio
-async def test_create_records_non_isolated(tortoise_db):
-    """isolated=false is the old "system" tier: the editor runs against the
-    node operator's real HOME, reusing the tooling already installed there."""
-    env = await env_service.create_environment(
-        str(uuid.uuid4()), node_id=NODE_ID, name="sys",
-        provider="codex", isolated=False,
+async def test_isolation_follows_the_directory_not_a_second_choice(tortoise_db):
+    """隔离不是用户选的第二个开关，是目录归属的推论。
+
+    导入（external）= 目录是操作者自己的 → 配置跟着他的全局 → 不隔离；
+    新建（fresh）= 目录归我们 → 自己一份配置 → 隔离。
+    这是「导入/新建」与「隔离与否」其实是同一个决定的那条不变量。
+    """
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id)
+
+    imported = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="imported",
+        workspace_mode="external", external_path="/home/op/repo",
     )
-    assert env["provider"] == "codex"
-    assert env["isolated"] is False
+    assert imported["isolated"] is False
+
+    fresh = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="fresh",
+        workspace_mode="fresh", external_path="/home/op/new-project",
+        project_id=str(project.id),
+    )
+    assert fresh["isolated"] is True
+
+
+@pytest.mark.asyncio
+async def test_create_fresh_requires_project(tortoise_db):
+    """新建要把项目的仓库 clone 进去；没有项目就没有代码可拉。"""
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            str(uuid.uuid4()), node_id=NODE_ID, name="fresh-no-proj",
+            workspace_mode="fresh", external_path="/home/op/new-project",
+        )
+    assert exc.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_create_fresh_requires_absolute_path(tortoise_db):
+    user_id = str(uuid.uuid4())
+    project = await _make_project(user_id)
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.create_environment(
+            user_id, node_id=NODE_ID, name="fresh-rel",
+            workspace_mode="fresh", external_path="relative/dir",
+            project_id=str(project.id),
+        )
+    assert exc.value.code == "invalid_argument"
 
 
 @pytest.mark.asyncio
@@ -421,3 +458,29 @@ def test_environment_token_signature_differs_from_task_token():
     env_sig = task_service_module._git_proxy_token(ident, "main", "rw").split(".")[-1]
     other_sig = task_service_module._git_proxy_token(ident, "main", "ro").split(".")[-1]
     assert env_sig != other_sig
+
+
+def test_route_request_model_matches_create_environment():
+    """CreateEnvReq 接受的每个参数，create_environment 都必须真的收。
+
+    这是踩过的坑：隔离从独立参数改成由 workspace_mode 推导后，路由仍在传
+    ``isolated=``，而服务函数已删掉该形参——建环境会直接 TypeError 500。字段
+    漂移在类型系统里静默，只有真发一次请求才炸，所以在这里用签名对一次账。
+    """
+    import inspect
+
+    from user_platform.routes_environment import CreateEnvReq
+    from user_platform.environment_service import create_environment
+
+    accepted = set(inspect.signature(create_environment).parameters)
+    # node_id/name 之外的字段由 pydantic 模型声明；模型里有的，服务层必须能收。
+    declared = set(CreateEnvReq.model_fields) - {"node_id", "name"}
+    missing = declared - accepted
+    assert not missing, f"路由声明了服务层不收的参数：{sorted(missing)}"
+
+
+def test_isolation_is_not_a_request_field():
+    """隔离不是请求参数——它是 workspace_mode 的推论，不该能从外面指定。"""
+    from user_platform.routes_environment import CreateEnvReq
+
+    assert "isolated" not in CreateEnvReq.model_fields

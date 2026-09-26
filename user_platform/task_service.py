@@ -888,7 +888,13 @@ class TaskService:
                     provider = str(env_row.provider).strip().lower()
                 # 隔离与否决定编辑器的 HOME 落在哪：隔离 = 环境自己的目录（旧
                 # shared 档），不隔离 = 节点操作者的真实 HOME（旧 system 档）。
-                env_mode_override = "shared" if env_row.isolated else "system"
+                # 隔离与否是从工作区模式推出来的（目录是谁的，配置就跟着谁），
+                # 不是环境行上那个可以各说各话的旧布尔。
+                from .models_environment import resolve_isolated
+
+                env_mode_override = (
+                    "shared" if resolve_isolated(str(env_row.workspace_mode or "")) else "system"
+                )
 
         # A runnable Task must carry a parent key so it can mint its own child
         # key. No parent key ⇒ storage/draft only; node dispatch is refused.
@@ -1653,6 +1659,7 @@ class TaskService:
 
         from .models_environment import (
             WORKSPACE_MODE_EXTERNAL,
+            WORKSPACE_MODE_FRESH,
             WORKSPACE_MODE_WORKTREE,
             TaskEnvironment,
         )
@@ -1665,6 +1672,30 @@ class TaskService:
             # ignoring the setting the operator just turned off.
             if env is not None:
                 raise ValueError("environment_disabled")
+            return
+        if str(env.workspace_mode or "") == WORKSPACE_MODE_FRESH:
+            # 新建：把项目的仓库 clone 到用户选定的目录（还不存在），会话就在那儿
+            # 跑。与「导入」是同一个概念的另一面——那边目录已存在、不 clone。
+            if env.project_id is None:
+                raise ValueError("environment_has_no_project")
+            project = await Project.get_or_none(id=env.project_id)
+            repo_url = str((project.repo_url if project else "") or "").strip()
+            if not repo_url:
+                raise ValueError("environment_project_has_no_repo")
+            # 环境级凭据：这份 checkout 要活过单个任务，任务令牌做不到。
+            if repo_url.startswith(("https://", "http://")) and (
+                await self._effective_git_identity_id(task.id)
+            ) is not None:
+                req["repo"]["repo_url"] = environment_git_proxy_url(str(env.id), repo_url)
+                for credential_field in ("username", "password", "token"):
+                    req["repo"].pop(credential_field, None)
+            tags = req.get("_session_tags")
+            if not isinstance(tags, dict):
+                tags = {}
+            tags["workspace_mode"] = WORKSPACE_MODE_FRESH
+            tags["env_id"] = str(env.id)
+            tags["external_workdir"] = str(env.external_path).strip()
+            req["_session_tags"] = tags
             return
         if str(env.external_path or "").strip():
             # Adopted checkout: the node runs in a directory that already exists.

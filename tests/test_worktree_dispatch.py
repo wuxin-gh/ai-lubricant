@@ -362,3 +362,75 @@ async def test_dispatch_sync_failure_does_not_block(tortoise_db, monkeypatch):
 
     # 不抛异常 = 不阻断派发。
     await TaskService()._sync_environment_for_dispatch(task)
+
+
+@pytest.mark.asyncio
+async def test_fresh_env_clones_into_chosen_dir(tortoise_db):
+    """新建：目录由我们 clone 出来，所以需要环境级凭据和 fresh 标签。
+
+    导入（external）不 clone、不给凭据——树已经在那儿；新建正相反，凭据就是
+    为这一份全新检出服务的。这条测试锁住两者在派发层的关键差异。
+    """
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+    from user_platform.models_git import GitIdentity
+    from user_platform.models_project import Project
+
+    identity = await GitIdentity.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), platform="github", access_token="ghp_tok"
+    )
+    project = await Project.create(
+        id=PROJECT_ID, user_id=uuid.UUID(user_id), name="proj", platform="github",
+        repo_url="https://github.com/o/r.git", git_identity_id=identity.id,
+    )
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        project_id=project.id, name="fresh-env",
+        workspace_mode="fresh", external_path="/home/op/new-project",
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+
+    class _Query:
+        def __init__(self, row):
+            self._row = row
+
+        async def first(self):
+            return self._row
+
+    binding = SimpleNamespace(git_identity_id=identity.id, project_id=project.id)
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(
+            task_service_module.ProjectTask, "filter",
+            lambda **kw: SimpleNamespace(order_by=lambda _f: _Query(binding)),
+        )
+        service = TaskService()
+        req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+
+        await service._apply_environment_workspace(req, task)
+
+        tags = req["_session_tags"]
+        assert tags["workspace_mode"] == "fresh"
+        assert tags["env_id"] == str(env.id)
+        assert tags["external_workdir"] == "/home/op/new-project"
+        # 新建要 clone，所以必须拿到环境级凭据；导入则恰恰不需要。
+        assert f"{env.id}.main.rw." in req["repo"]["repo_url"]
+        assert "token" not in req["repo"]
+    finally:
+        monkeypatch.undo()
+
+
+def test_isolation_is_derived_from_the_directory():
+    """隔离不是第二个选项——目录是谁的，配置就跟着谁（单一真相源）。"""
+    from user_platform.models_environment import (
+        WORKSPACE_MODE_EXTERNAL,
+        WORKSPACE_MODE_FRESH,
+        WORKSPACE_MODE_WORKTREE,
+        resolve_isolated,
+    )
+
+    assert resolve_isolated(WORKSPACE_MODE_FRESH) is True
+    assert resolve_isolated(WORKSPACE_MODE_WORKTREE) is True
+    assert resolve_isolated(WORKSPACE_MODE_EXTERNAL) is False
