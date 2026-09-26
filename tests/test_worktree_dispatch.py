@@ -266,3 +266,99 @@ async def test_external_env_with_worktree_mode_is_conflict(tortoise_db):
     req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
     with pytest.raises(ValueError, match="environment_worktree_external_conflict"):
         await service._apply_environment_workspace(req, task)
+
+
+async def _fake_team_id(_user_id: str) -> str:
+    """resolve_team_id 是协程；测试里给它一个确定值。"""
+    return "team-1"
+
+
+# ── 会话同步：派发前把待同步的环境资源补装 ──────────────────────────────────
+#
+# 环境的资源是「期望状态」，装到节点是另一回事，两者靠 revision 对账。之前只有
+# 环境页上的「同步」按钮会补装，所以「在环境页加了插件但没点同步，直接开会话」
+# 会让会话静默跑在缺能力的环境里。这两个用例锁住派发时的兜底行为。
+
+
+@pytest.mark.asyncio
+async def test_dispatch_syncs_environment_when_revision_is_ahead(tortoise_db, monkeypatch):
+    """revision 领先 synced_revision = 有待同步的资源 → 派发前装一次。"""
+    from user_platform import environment_service as env_service
+    from user_platform.models_environment import TaskEnvironment
+
+    user_id = str(uuid.uuid4())
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        name="env", revision=3, synced_revision=1,
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+
+    calls: list[tuple] = []
+
+    async def _record(user, env_id, *, team_id, request_base_url=""):
+        calls.append((user, env_id, team_id))
+        return {}
+
+    monkeypatch.setattr(env_service, "sync_environment", _record)
+    monkeypatch.setattr("user_platform.deps.resolve_team_id", _fake_team_id)
+
+    await TaskService()._sync_environment_for_dispatch(task)
+    assert calls == [(user_id, str(env.id), "team-1")]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_sync_when_already_synced(tortoise_db, monkeypatch):
+    """已同步就不该再走一轮网络往返——revision 机制存在的意义正在于此。"""
+    from user_platform import environment_service as env_service
+    from user_platform.models_environment import TaskEnvironment
+
+    user_id = str(uuid.uuid4())
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        name="env", revision=2, synced_revision=2,
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+
+    calls: list[tuple] = []
+
+    async def _record(*a, **kw):
+        calls.append(a)
+        return {}
+
+    monkeypatch.setattr(env_service, "sync_environment", _record)
+    await TaskService()._sync_environment_for_dispatch(task)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_sync_failure_does_not_block(tortoise_db, monkeypatch):
+    """同步失败不该让会话起不来：缺一个 skill 远好过一个跑不起来的任务。
+
+    错误由 sync_environment 落到 last_sync_error，页面看得到；下次派发还会再试
+    （revision 依旧领先）。
+    """
+    from user_platform import environment_service as env_service
+    from user_platform.environment_service import EnvironmentError
+    from user_platform.models_environment import TaskEnvironment
+
+    user_id = str(uuid.uuid4())
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        name="env", revision=5, synced_revision=0,
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+
+    async def _boom(*a, **kw):
+        raise EnvironmentError("failed_precondition", "节点离线")
+
+    monkeypatch.setattr(env_service, "sync_environment", _boom)
+    monkeypatch.setattr("user_platform.deps.resolve_team_id", _fake_team_id)
+
+    # 不抛异常 = 不阻断派发。
+    await TaskService()._sync_environment_for_dispatch(task)

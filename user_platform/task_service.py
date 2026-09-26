@@ -1231,6 +1231,11 @@ class TaskService:
             # instead of cloning per task. Must run AFTER the proxy rewrite — it
             # replaces the per-task credential with the environment's.
             await self._apply_environment_workspace(req, task)
+            # 会话同步：环境上配了但还没下发到节点的资源（插件/skill），在派发前补
+            # 一次真装。没有这一步，用户在环境页加了资源却忘了点「同步」，会话就
+            # 静默地在缺能力的环境里跑——那是「我明明加了插件，任务里没有」的根因。
+            # 放在 workspace 之后：两者都读同一个环境行，先确定环境可用再谈资源。
+            await self._sync_environment_for_dispatch(task)
             # 派发前确保 principal「存在 + 启用」；创建时建失败的话在此补建，并
             # 重放一次 grants（否则 _principal_mcp_specs 读到空，会话静默丢工具）。
             await self._ensure_task_mcp_principal(task)
@@ -1503,6 +1508,60 @@ class TaskService:
             if project is not None and project.git_identity_id:
                 return project.git_identity_id
         return None
+
+    async def _sync_environment_for_dispatch(self, task: Task) -> None:
+        """派发前，把环境上改过但还没下发的资源真装到节点（会话同步）。
+
+        环境的资源是「期望状态」，装到节点是另一回事，两者靠 revision 对账：
+        ``revision > synced_revision`` 就是待同步。只有环境页上的「同步」按钮会
+        补装，所以只在环境页加了插件却没点同步就直接开会话——会话跑在缺那份
+        能力的环境里，而页面上明明写着「已添加」。这一步让会话自己兜底：派发时
+        发现待同步就先装一次，装完 ``synced_revision`` 跟上，待同步标记自然消失。
+
+        只在待同步时才做：revision 机制存在的意义就是跳过这一轮网络往返，不该
+        每次开任务都重装一遍。失败不阻断派发——缺一个 skill 远比一个能跑的任务
+        好接受，且 ``sync_environment`` 已把错误落到 ``last_sync_error``，页面照
+        样看得到，下次派发还会再试（因为 revision 依旧领先）。
+        """
+        cfg = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
+        env_id = str(cfg.get("env_id") or "").strip()
+        if not env_id:
+            return
+        env_uuid = _maybe_uuid(env_id)
+        if env_uuid is None:
+            return
+
+        from .environment_service import EnvironmentError, sync_environment
+        from .models_environment import TaskEnvironment
+
+        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=task.user_id)
+        if env is None or not env.enabled:
+            return
+        if int(env.revision or 0) <= int(env.synced_revision or 0):
+            return
+
+        try:
+            from .config import gateway_base_url_for_nodes, settings
+            from .deps import resolve_team_id
+
+            team_id = await resolve_team_id(str(task.user_id))
+            await sync_environment(
+                str(task.user_id),
+                str(env.id),
+                team_id=team_id,
+                request_base_url=gateway_base_url_for_nodes(settings),
+            )
+        except EnvironmentError as exc:
+            # 环境页的 sync 路径同款处理：错误已落在 last_sync_error，可见可重试。
+            logger.warning(
+                "[user-platform] env sync on dispatch task={} env={} failed: {}",
+                task.id, env.id, exc.message,
+            )
+        except Exception as exc:  # noqa: BLE001 - 同步失败不该让会话起不来
+            logger.exception(
+                "[user-platform] env sync on dispatch task={} env={} error: {}",
+                task.id, env.id, exc,
+            )
 
     async def _rewrite_repo_for_git_proxy(self, req: dict, task: Task) -> None:
         """Rewrite a private-repo task's clone URL to the server-side git proxy.
@@ -2192,6 +2251,9 @@ class TaskService:
                 # first dispatch — without it, a re-dispatched worktree task falls
                 # back to a per-task clone, defeating the shared-checkout point.
                 await self._apply_environment_workspace(req, current)
+                # 与首次派发同款：重派发也要先把环境上待同步的资源补装，否则恢复
+                # 的任务会在缺能力的环境里继续跑。
+                await self._sync_environment_for_dispatch(current)
                 session = self._build_session(req, current)
                 assoc_env = await self._build_association_env(req, current)
                 if assoc_env:
