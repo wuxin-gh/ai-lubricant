@@ -172,7 +172,7 @@ def test_guidelines_and_tools_prompt_prefix_user(mod):
     # 顺序：准则 ... 工具清单 ... query ... 末位提示
     assert content.index("【本会话准则】") < content.index("TOOLS_PROMPT_X")
     assert content.index("TOOLS_PROMPT_X") < content.index("帮我改这个函数")
-    assert content.index("帮我改这个函数") < content.index("末位提示")
+    assert content.index("帮我改这个函数") < content.index("末位指令")
     # 编辑器指纹不随 system 带进来。
     assert "Claude Code" not in content
 
@@ -186,8 +186,8 @@ def test_nudge_lands_on_last_user_not_earlier(mod):
     ]
     out = mod._normalize_messages_for_duck(_P(), msgs, "TP")
     users = [m for m in out if m.get("role") == "user"]
-    assert "末位提示" not in _texts(users[0]), "不能钉在早先那轮 user 上"
-    assert "末位提示" in _texts(users[-1])
+    assert "末位指令" not in _texts(users[0]), "不能钉在早先那轮 user 上"
+    assert "末位指令" in _texts(users[-1])
     assert "第二轮" in _texts(users[-1])
 
 
@@ -210,16 +210,51 @@ def test_content_parts_user_keeps_original_parts(mod):
     assert parts[0]["type"] == "text" and parts[0]["text"].startswith("【本会话准则】")
     assert any(p.get("text") == "原始问题" for p in parts)
     assert any(p.get("type") == "image_url" for p in parts), "图片 part 不能被拍平丢掉"
-    assert parts[-1]["type"] == "text" and "末位提示" in parts[-1]["text"]
+    assert parts[-1]["type"] == "text" and "末位指令" in parts[-1]["text"]
 
 
 def test_guidelines_cover_announce_only_failure(mod):
-    """准则与末位提示都要明确禁止「只预告不调用」——对齐 eaichat 的核心措辞。"""
+    """准则与末位指令都要明确禁止「只预告不调用」——对齐 eaichat 的核心措辞。"""
     assert "必须调用工具的触发场景" in mod._SESSION_GUIDELINES
     assert "了解、查看、查找、读取、搜索、确认、验证、执行" in mod._SESSION_GUIDELINES
     assert "只说要做、不调工具就结束" in mod._SESSION_GUIDELINES
     assert "自己去调工具查" in mod._SESSION_GUIDELINES
-    assert "只留预告、不发围栏就结束" in mod._FENCE_NUDGE
+    # 反编造条款：实时外部数据必须靠工具查，不许凭记忆作答。
+    assert "不许凭记忆编造外部事实" in mod._SESSION_GUIDELINES
+    assert "实时外部数据" in mod._SESSION_GUIDELINES
+    # 末位指令块（首轮分支）同样钉住格式与反编造。
+    tail = mod._build_tail_directive("查一下今天天气", after_tool_result=False)
+    assert "只留预告、不发围栏就结束" in tail
+    assert "凭印象直接作答就是编造" in tail
+
+
+def test_tail_directive_first_turn_vs_after_tool(mod):
+    """末位指令分首轮/续轮两支：首轮钉「直接起围栏」，续轮钉「够了收尾 / 不够继续调」。"""
+    first = mod._build_tail_directive("查一下今天天气", after_tool_result=False)
+    assert "还没执行过任何操作" in first
+    assert "直接以 tool_function 围栏开头" in first
+    assert "刚收到上一轮工具的执行结果" not in first
+
+    cont = mod._build_tail_directive("查一下今天天气", after_tool_result=True)
+    assert "刚收到上一轮工具的执行结果" in cont
+    assert "工具结果已经够回答用户了" in cont
+    # 两支都带任务锚点。
+    assert "查一下今天天气" in first and "查一下今天天气" in cont
+
+
+def test_tail_directive_lands_last_user_with_tool_history(mod):
+    """有 role=tool 历史时走续轮分支，末位指令仍钉在最后一条 user 上。"""
+    msgs = [
+        {"role": "user", "content": "查天气"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "get_weather", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "get_weather", "content": "25度晴"},
+    ]
+    out = mod._normalize_messages_for_duck(_P(), msgs, "TP")
+    users = [m for m in out if m.get("role") == "user"]
+    assert "刚收到上一轮工具的执行结果" in _texts(users[-1])
+    assert "查天气" in _texts(users[-1])  # 任务锚点取原始第一条 user
 
 
 def test_tools_prompt_has_trigger_verbs_and_three_point_clarification(mod):
@@ -341,10 +376,17 @@ def test_stream_chat_declares_channel_parse_and_names(mod):
 
 
 # ==================== 带 tools 强制开思考 ====================
+# duck.ai 上游 reasoningEffort 只支持 none/low 两档（Duck2api capReasoningEffort 佐证），
+# medium/high 会被 schema 拒收（400 ERR_BAD_REQUEST）。
 
 
 def test_thinking_forced_on_when_tools_present(mod):
-    assert mod._resolve_reasoning_effort("gpt-5.6-luna", {}, True) == "medium"
+    assert mod._resolve_reasoning_effort("gpt-5.6-luna", {}, True) == "low"
+
+
+def test_thinking_forced_even_when_client_says_none(mod):
+    """带 tools 强制开推理（治预告句失败），客户端传 none 也覆盖。"""
+    assert mod._resolve_reasoning_effort("gpt-5.6-luna", {"reasoning_effort": "none"}, True) == "low"
 
 
 def test_thinking_not_forced_for_model_without_think_mode(mod):
@@ -353,13 +395,16 @@ def test_thinking_not_forced_for_model_without_think_mode(mod):
 
 def test_thinking_untouched_when_no_tools(mod):
     assert mod._resolve_reasoning_effort("gpt-5.6-luna", {"reasoning_effort": "none"}, False) == "none"
-    assert mod._resolve_reasoning_effort("gpt-5.6-luna", {"reasoning_effort": "high"}, False) == "high"
 
 
-def test_thinking_effort_mapping(mod):
+def test_thinking_effort_capped_to_low(mod):
+    """medium/high/xhigh 一律压到 low——上游只认 none/low，透传会 400。"""
+    assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "low"}, False) == "low"
+    assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "medium"}, False) == "low"
+    assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "high"}, False) == "low"
+    assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "xhigh"}, False) == "low"
     assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "minimal"}, False) == "none"
-    assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "xhigh"}, False) == "high"
-    assert mod._resolve_reasoning_effort("grok-3", {"thinking_enabled": True}, False) == "medium"
+    assert mod._resolve_reasoning_effort("grok-3", {"thinking_enabled": True}, False) == "low"
 
 
 # ==================== 自动反爬头（对齐 Duck2api：三个头免粘贴） ====================
