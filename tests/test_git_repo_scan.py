@@ -279,3 +279,72 @@ def test_known_editors_have_commands_on_both_platforms():
     for provider in ("claude", "codex", "opencode"):
         assert _editor_project_command(provider, is_windows=False, home="/home/op")
         assert _editor_project_command(provider, is_windows=True, home="C:\\op")
+
+
+# ── 会话扫描：按工作目录筛 + 只扫近 N 天 ────────────────────────────────────
+#
+# 三条约束，都是"不要全量"来的：只扫已登记项目的工作目录、只扫近 N 天、只推元信息。
+# 路径归一在 Python 做（shell 里转义层数对不齐，实测踩过两次），命令只负责输出
+# ``<会话id>\t<时间戳>\t<cwd原始值>``。
+
+def test_session_matches_workdir_normalizes_forms():
+    """D:\\x、/D:/x、d:/x 都指同一个目录；worktree 子目录也算在环境之下。"""
+    from user_platform.routes_nodes_files import _session_matches_workdir as matches
+
+    assert matches("D:\\\\code\\\\proj", "D:/code/proj")
+    assert matches("D:\\\\code\\\\proj", "/D:/code/proj")
+    assert matches("D:\\\\code\\\\proj\\\\worktrees\\\\task-1", "D:/code/proj")
+    assert matches("D:\\\\Code\\\\Proj", "d:/code/proj")
+    assert not matches("D:\\\\code\\\\proj-other", "D:/code/proj")
+    assert matches("D:\\\\code\\\\x", "")
+
+
+def test_session_matches_workdir_posix_is_case_sensitive():
+    """/home/Op 和 /home/op 是两个目录——大小写不敏感只适用于带盘符的 Windows 路径。"""
+    from user_platform.routes_nodes_files import _session_matches_workdir as matches
+
+    assert matches("/home/op/repo", "/home/op/repo")
+    assert not matches("/home/Op/repo", "/home/op/repo")
+
+
+def test_parse_editor_sessions_filters_by_workdir():
+    """解析时按工作目录筛；脏行容忍；同 id 留较新的时间。"""
+    from user_platform.routes_nodes_files import _parse_editor_sessions as parse
+
+    stdout = (
+        "aaa\t1789000000\tD:\\\\code\\\\proj\n"
+        "bbb\t1789000001\tD:\\\\code\\\\other\n"
+        "garbage line without tabs\n"
+        "ccc\tnot-a-number\tD:\\\\code\\\\proj\n"
+        "aaa\t1789000002\tD:\\\\code\\\\proj\n"
+    )
+    rows = parse(stdout, "D:/code/proj")
+    assert [(r["session_id"], r["updated_at"]) for r in rows] == [
+        ("aaa", 1789000002),
+    ]
+
+
+def test_session_command_emits_cwd_column(tmp_path):
+    """命令输出第三列是 cwd 原始值——过滤在 Python 做，不在 shell 里。"""
+    from user_platform.routes_nodes_files import _posix_session_command
+
+    home = tmp_path / "home"
+    proj = home / ".claude" / "projects" / "D--code--proj"
+    proj.mkdir(parents=True)
+    (proj / "sess-1.jsonl").write_text(
+        '{"type":"x"}\n{"cwd":"D:\\\\code\\\\proj"}\n', encoding="utf-8"
+    )
+
+    command = _posix_session_command(
+        "claude", home=str(home), workdir="", since=1700000000
+    )
+    assert command is not None
+    stdout = subprocess.run(
+        ["bash", "-c", command], capture_output=True, text=True
+    ).stdout
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    assert len(lines) == 1
+    parts = lines[0].split("\t")
+    assert parts[0] == "sess-1"
+    assert parts[1].strip().isdigit()
+    assert "code" in parts[2] and "proj" in parts[2]

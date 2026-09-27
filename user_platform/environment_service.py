@@ -719,3 +719,93 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
     detail["extras"] = extras
     return detail
 
+
+# ── environment sessions (list + reconcile) ──────────────────────────────────
+#
+# 会话 tab 读的是库，不是节点：页面要的是「这个环境上跑过哪些会话」，那是历史，
+# 不是一次实时查询。库里的记录从节点同步过来——节点是事实来源（会话真的跑在它
+# 上面），服务器记录只是发过的指令。对账时节点上报的补进来、服务器有而节点没有
+# 的标为已结束，绝不反向覆盖。
+
+
+async def list_environment_sessions(user_id: str, env_id: str) -> list[dict]:
+    """这个环境上跑过的会话（服务器记录），按最近更新倒序。"""
+    row = await get_environment(user_id, env_id)
+    from node_server.store import ACNodeSession
+
+    rows = await ACNodeSession.filter(env_id=str(row.id)).order_by("-updated_at")
+    return [
+        {
+            "session_id": r.session_id,
+            "provider": r.provider or "",
+            "title": "",
+            "status": "running" if str(r.status or "").lower() in ("running", "active") else "ended",
+            "synced_at": r.updated_at.isoformat() if r.updated_at else None,
+        }
+        for r in rows
+    ]
+
+
+async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
+    """与节点对账：节点上报它实际的会话，服务器据此更新记录。
+
+    **节点为准**：节点多出来的补进库，库里有而节点没有的标为已结束（不删——历史
+    要留）。返回更新后的列表 + 本次改动条数。
+
+    范围限制（都是「不要全量」来的）：只扫该环境绑定的项目、近 7 天；只推元信息，
+    消息内容不入库（点开时才拉）。
+    """
+    from datetime import datetime, timezone
+
+    from node_server.store import ACNodeSession
+
+    row = await get_environment(user_id, env_id)
+    provider = str(row.provider or "").strip().lower()
+
+    # 读节点上编辑器的真实会话记录。节点只读不写——会话历史是编辑器自己的事。
+    from .nodes_service import nodes_service
+
+    try:
+        reported = await nodes_service.list_environment_sessions(
+            row.node_id, str(row.id), provider,
+            workdir=str(row.external_path or "").strip(), days=7,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise EnvironmentError("failed_precondition", f"节点不可用：{exc}") from exc
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    seen: set[str] = set()
+    changed = 0
+    for item in reported:
+        session_id = str(item.get("session_id") or "").strip()
+        if not session_id:
+            continue
+        seen.add(session_id)
+        existing = await ACNodeSession.get_or_none(session_id=session_id)
+        if existing is None:
+            await ACNodeSession.create(
+                session_id=session_id,
+                node_id=row.node_id,
+                env_id=str(row.id),
+                provider=str(item.get("provider") or provider or ""),
+                status="running",
+            )
+            changed += 1
+        elif str(existing.status or "") != "running" or str(existing.env_id or "") != str(row.id):
+            existing.status = "running"
+            existing.env_id = str(row.id)
+            existing.updated_at = now
+            await existing.save()
+            changed += 1
+
+    # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
+    stale = await ACNodeSession.filter(env_id=str(row.id)).exclude(session_id__in=list(seen))
+    for record in stale:
+        if str(record.status or "") != "ended":
+            record.status = "ended"
+            record.updated_at = now
+            await record.save()
+            changed += 1
+
+    return {"sessions": await list_environment_sessions(user_id, env_id), "changed": changed}
+

@@ -22,6 +22,7 @@ import ntpath
 import posixpath
 import re
 import shlex
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -434,6 +435,177 @@ def _scan_prune_expression() -> str:
 # 拿不到真实路径的（cursor/gemini/dsh）返回空列表，由前端引导去「浏览目录」，
 # 而不是拿一个转义目录名冒充路径——那会存进环境、派发时才发现跑不了。
 
+# 每个编辑器的「列会话」命令：输出逐行 ``<会话id>\t<最后修改时间(epoch秒)>``。
+#
+# 三条约束，都是"不要全量"来的：
+#
+# 1. **按工作目录筛**。会话记录挂在编辑器的 HOME 下，但一个 HOME 里可能有该编辑器
+#    跑过的**所有**项目。不隔离环境的 HOME 就是节点操作者的真实 HOME——不筛就会
+#    把他别的项目的历史当成"这个环境的会话"。用前缀匹配（而不是相等）：worktree
+#    模式下会话跑在 ``envs/<id>/worktrees/<task>``，也在环境之下。
+# 2. **只要近 N 天**。更早的会话不扫——历史越久越没用，而扫描成本随文件数线性涨。
+# 3. **节点只读**。会话历史是编辑器自己的事（它写就写、不写就不写），节点不写任何
+#    会话状态，只去读编辑器留下的记录——跟「列项目」同一套来源。
+#
+# 时间戳两种形态都试：GNU 用 ``stat -c %Y``、BSD/macOS 用 ``stat -f %m``（本仓库的
+# BSD 兼容纪律）。
+
+def _posix_cwd_probe(file_var: str) -> str:
+    """把 ``$<file_var>`` 头部里的会话 cwd 取出来，放进 ``$cwd``（**原样**，不加工）。
+
+    刻意不在 shell 里做路径归一或比较：反斜杠要穿过「Python 字符串 → shell → 参数
+    展开/sed」三层转义，实测每一层都可能被吃掉（先是 ``unterminated 's' command``，
+    后是替换静默失效）。所以这里只做纯粹的取字符串，路径语义全部交给 Python——
+    那边能写测试，也就不用跟转义层数搏斗。
+    """
+    return (
+        f"""raw=$(head -c 4000 "${file_var}" 2>/dev/null """
+        f"""| grep -oE '"cwd":"[^"]*"' | head -1); """
+        f"""raw=${{raw#*'"cwd":"'}}; cwd=${{raw%%'"'*}}; """
+    )
+
+
+def _posix_session_command(provider: str, *, home: str, workdir: str, since: int) -> str | None:
+    """POSIX 下该编辑器的列会话命令；不认识的编辑器返回 None。
+
+    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>``（cwd 仅文件型编辑器有）。**不在这里
+    按工作目录筛**——过滤由 Python 做，见 :func:`_session_matches_workdir`。
+    """
+    qhome = shlex.quote(home)
+    if provider == "claude":
+        # claude：一个 <会话id>.jsonl 就是一个会话，文件名即 id；cwd 在文件里。
+        return (
+            f"for d in {qhome}/.claude/projects/*/; do "
+            f'[ -d "$d" ] || continue; '
+            f'probe=$(ls "$d"*.jsonl 2>/dev/null | head -1); '
+            f'[ -n "$probe" ] || continue; '
+            + _posix_cwd_probe("probe")
+            + f'for f in "$d"*.jsonl; do '
+            f'[ -f "$f" ] || continue; '
+            f's=$(basename "$f" .jsonl); '
+            f't=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); '
+            f'[ "$t" -ge {int(since)} ] || continue; '
+            f"""printf '%s\\t%s\\t%s\\n' "$s" "$t" "$cwd"; done; done 2>/dev/null"""
+        )
+    if provider == "codex":
+        # codex：rollout-<时间>-<uuid>.jsonl，取文件名末尾的 uuid；cwd 在首行 payload 里。
+        return (
+            f"""find {qhome}/.codex/sessions -name 'rollout-*.jsonl' 2>/dev/null | while read -r f; do """
+            + _posix_cwd_probe("f")
+            + f"""t=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); """
+            f'[ "$t" -ge {int(since)} ] || continue; '
+            f"""s=$(basename "$f" .jsonl); s=${{s##*-}}; """
+            f"""printf '%s\\t%s\\t%s\\n' "$s" "$t" "$cwd"; done"""
+        )
+    if provider == "opencode":
+        # opencode：会话在 sqlite 的 session 表，它自带 directory 列（真路径，无反斜杠
+        # 转义问题）。节点上没有 sqlite3 命令，走 node:sqlite。
+        return (
+            "node -e 'const{DatabaseSync}=require(\"node:sqlite\");"
+            f'const home={json.dumps(home)};const since={int(since)};'
+            'try{const d=new DatabaseSync(home+"/.local/share/opencode/opencode.db");'
+            'for(const r of d.prepare("SELECT id, time_updated, directory FROM session WHERE time_updated >= ?").all(since*1000))'
+            'console.log(r.id+"\\t"+Math.floor((r.time_updated||0)/1000)+"\\t"+(r.directory||""))'
+            "}catch(e){}' 2>/dev/null"
+        )
+    return None
+
+
+def _session_matches_workdir(raw_cwd: str, workdir: str) -> bool:
+    """这条会话记录属不属于该工作目录。
+
+    两侧都要归一：编辑器记录里是 JSON 转义的原生路径（``C:\\\\Users\\\\x``，读出来
+    是 ``C:\\Users\\x``），环境的 ``external_path`` 可能是 ``D:\\code\\x`` 或虚拟形式
+    ``/D:/code/x``。归一后按**前缀**匹配（不是相等）：worktree 模式下会话跑在
+    ``<workdir>/worktrees/<task>``，也在环境之下。
+
+    ``workdir`` 为空（环境没绑目录）时不筛——那是不隔离环境的兜底，宁可多给也不
+    漏掉本该属于这个环境的会话。
+    """
+    target = _normalize_workdir_for_match(workdir)
+    if not target:
+        return True
+    candidate = _normalize_workdir_for_match(raw_cwd)
+    if not candidate:
+        return False
+    # 大小写：**只有 Windows 路径**（带盘符）不区分——同一个目录可能被记成
+    # ``D:/Code`` 或 ``d:/code``。POSIX 路径区分大小写，无脑小写会把
+    # ``/home/Op`` 和 ``/home/op`` 当成同一个目录。
+    if re.match(r"^[A-Za-z]:/", target):
+        target, candidate = target.lower(), candidate.lower()
+    return candidate == target or candidate.startswith(target + "/")
+
+
+def _windows_session_command(provider: str, *, home: str, workdir: str, since: int) -> str | None:
+    """Windows(PowerShell) 下该编辑器的列会话命令；不认识的编辑器返回 None。
+
+    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>``，工作目录过滤由 Python 做（见
+    :func:`_session_matches_workdir`）——PowerShell 里的字符串比较同样会踩大小写
+    敏感的坑，不如统一到一处。
+    """
+    if provider == "claude":
+        body = (
+            "$since=" + str(int(since)) + ";"
+            "$root=Join-Path " + _ps_literal(home) + " '.claude\\projects';"
+            "if(Test-Path -LiteralPath $root){"
+            "Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue|ForEach-Object{"
+            "$probe=Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -ErrorAction SilentlyContinue|Select-Object -First 1;"
+            "if(-not $probe){return};"
+            "$m=[regex]::Match([IO.File]::ReadAllText($probe.FullName),'\"cwd\":\"([^\"]*)\"');"
+            "$cwd='';if($m.Success){$cwd=$m.Groups[1].Value};"
+            "Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -ErrorAction SilentlyContinue|ForEach-Object{"
+            "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
+            "if($t -ge $since){Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd)}}}}"
+        )
+        return _powershell_command(body)
+    if provider == "codex":
+        body = (
+            "$since=" + str(int(since)) + ";"
+            "$root=Join-Path " + _ps_literal(home) + " '.codex\\sessions';"
+            "if(Test-Path -LiteralPath $root){"
+            "Get-ChildItem -LiteralPath $root -Recurse -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue|ForEach-Object{"
+            "$m=[regex]::Match([IO.File]::ReadAllText($_.FullName),'\"cwd\":\"([^\"]*)\"');"
+            "$cwd='';if($m.Success){$cwd=$m.Groups[1].Value};"
+            "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
+            "if($t -lt $since){return};"
+            "$id=[regex]::Match($_.BaseName,'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$');"
+            "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd)}}}"
+        )
+        return _powershell_command(body)
+    if provider == "opencode":
+        body = (
+            "node -e \"const{DatabaseSync}=require('node:sqlite');"
+            "const home=process.env.USERPROFILE;"
+            "const since=Number(process.argv[1]);"
+            "try{const d=new DatabaseSync(home+'\\\\.local\\\\share\\\\opencode\\\\opencode.db');"
+            "for(const r of d.prepare('SELECT id,time_updated,directory FROM session WHERE time_updated>=?').all(since*1000))"
+            "console.log(r.id+'\\t'+Math.floor((r.time_updated||0)/1000)+'\\t'+(r.directory||''))}catch(e){}\" "
+            + str(int(since)) + " 2>$null"
+        )
+        return _powershell_command(body)
+    return None
+
+
+def _ps_literal(value: str) -> str:
+    """PowerShell 单引号字符串字面量（内部的单引号翻倍转义）。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _editor_session_command(
+    provider: str, *, is_windows: bool, home: str, workdir: str, since: int
+) -> str | None:
+    """该编辑器列出「这个工作目录下、近 ``since`` 以来」的会话；不认识则 None。
+
+    ``home`` 是**编辑器实际用的 HOME**：隔离环境传环境目录（``envs/<env_id>``），
+    不隔离环境传节点操作者的真实用户目录。``workdir`` 是环境的工作目录，用来把
+    该 HOME 下**别的**项目的会话排除掉。
+    """
+    name = str(provider or "").strip().lower()
+    if is_windows:
+        return _windows_session_command(name, home=home, workdir=workdir, since=since)
+    return _posix_session_command(name, home=home, workdir=workdir, since=since)
+
+
 # 每个编辑器的 POSIX 提取命令：输出逐行一个绝对路径。
 # ``HOOME`` 占位由调用方替换成已 quote 的 HOME，避免每个片段自己拼引号。
 _EDITOR_PROJECT_COMMANDS_POSIX: dict[str, str] = {
@@ -756,6 +928,138 @@ def _dedupe_nested(paths: list[str]) -> list[str]:
             continue
         top.append(path)
     return top
+
+
+def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any]]:
+    """把 ``<会话id>\\t<epoch秒>[\\t<cwd>]`` 逐行解析成会话记录，并按工作目录筛。
+
+    容忍脏行（编辑器可能往 stdout 写警告）：一行至少要两段、第二段是整数才算。
+    会话 id 去重时保留较新的时间——同一个会话被列两次只可能是记录重复。
+
+    按工作目录筛在**这里**做而不是在命令里：路径归一的转义层数在 shell 里太难对齐
+    （实测踩过两次），放到 Python 有测试兜着。
+    """
+    by_id: dict[str, int] = {}
+    for line in (stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        session_id = parts[0].strip()
+        if not session_id:
+            continue
+        try:
+            updated = int(parts[1].strip())
+        except (TypeError, ValueError):
+            continue
+        raw_cwd = parts[2].strip() if len(parts) > 2 else ""
+        if not _session_matches_workdir(raw_cwd, workdir):
+            continue
+        if session_id not in by_id or updated > by_id[session_id]:
+            by_id[session_id] = updated
+    return [
+        {"session_id": sid, "updated_at": updated}
+        for sid, updated in sorted(by_id.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+
+
+def _normalize_workdir_for_match(value: str) -> str:
+    """把工作目录归一成「正斜杠、无盘符前导斜杠」的形式，供 shell 前缀匹配。
+
+    两侧形式天然不一致，必须在比较前对齐：
+
+    * 编辑器记录里是 JSON 转义的原生路径（``C:\\\\Users\\\\x``，读出来是
+      ``C:\\Users\\x``），先把双反斜杠压成单的，再转正斜杠；
+    * 环境的 ``external_path`` 是用户输入的原样，可能是 ``D:\\code\\x`` 或虚拟形式
+      ``/D:/code/x``。
+
+    统一成 ``D:/code/x``：反斜杠转正斜杠，Windows 虚拟形式的前导斜杠去掉。POSIX
+    路径本来就是这个形态，不受影响。
+    """
+    raw = str(value or "").strip().replace("\\\\", "\\").replace("\\", "/")
+    if re.match(r"^/[A-Za-z]:", raw):
+        raw = raw[1:]
+    return raw.rstrip("/") or raw
+
+
+class EnvSessionScanReq(BaseModel):
+    """扫某个环境的会话。
+
+    ``provider`` 决定读哪个编辑器的记录，``env_id`` 决定读哪个 HOME（隔离环境是
+    环境自己的目录，不隔离是操作者真实 HOME），``workdir`` 把该 HOME 下**别的**
+    项目的会话排除掉，``days`` 只扫最近 N 天——更久的会话不扫，服务器也不存。
+    全部由调用方给出，节点不猜。
+    """
+
+    provider: str = ""
+    env_id: str = ""
+    workdir: str = ""
+    days: int = 7
+
+
+async def _do_env_session_scan(node_id: str, req: EnvSessionScanReq) -> dict[str, Any]:
+    """列出某个环境、工作目录下、近 N 天的会话。**节点只读，不写任何东西。**
+
+    会话历史是编辑器自己的事——它写就写、不写就不写。节点做的是去**读**编辑器
+    留下的记录（跟「列项目」同一套来源），所以这里既不需要新 proto 帧，也不需要
+    节点持久化任何会话状态。
+
+    隔离与否决定记录在哪个 HOME 下：隔离环境用 ``envs/<env_id>``（那本身就是编辑器
+    的 HOME），不隔离环境用节点操作者的真实用户目录。
+    """
+    client, is_windows = await _node_is_windows(node_id)
+    provider = str(req.provider or "").strip().lower()
+    if provider not in _SCAN_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"不支持的编辑器：{provider or '(空)'}")
+    env_id = str(req.env_id or "").strip()
+    workdir = _normalize_workdir_for_match(req.workdir)
+    days = max(1, min(int(req.days or 7), 90))
+    since = int(time.time()) - days * 86400
+
+    # 环境 HOME：隔离环境就是节点上那个环境目录；不隔离则退回操作者 HOME。
+    # 环境目录由节点自己算：``work_root`` 是节点上报的 capability（见
+    # nodes/common/agent/client.go 的 capabilityLabels），``envs/<env_id>`` 是
+    # 节点的内部布局——服务端不猜、不拼，只读节点报的事实。拿不到就走操作者 HOME。
+    home = ""
+    if env_id:
+        try:
+            from .nodes_service import nodes_service
+
+            home = await nodes_service.environment_home_path(node_id, env_id)
+        except Exception:  # noqa: BLE001 — 拿不到就走操作者 HOME
+            home = ""
+    if not home:
+        try:
+            res = await client.host_exec(
+                node_id,
+                _powershell_command("[Console]::Out.Write($env:USERPROFILE)")
+                if is_windows
+                else "printf '%s' \"$HOME\"",
+                cwd="",
+                max_output_bytes=8192,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        home = str(res.get("stdout") or "").strip()
+        if not home:
+            raise HTTPException(status_code=502, detail="节点返回了空用户目录")
+
+    command = _editor_session_command(
+        provider, is_windows=is_windows, home=home, workdir=workdir, since=since
+    )
+    if command is None:
+        # 该编辑器没有已知的会话记录格式——空列表，不猜。
+        return {"sessions": [], "home": home}
+
+    try:
+        result = await client.host_exec(
+            node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=1_000_000
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    # 退出码在这里没有意义（grep 找不到东西就退 1），只看 stdout——跟列项目同款。
+    # 工作目录过滤在解析时做（见 _parse_editor_sessions），不在命令里。
+    sessions = _parse_editor_sessions(str(result.get("stdout") or ""), workdir)
+    return {"sessions": sessions, "home": home}
 
 
 @router.post("/{node_id}/git-repos")

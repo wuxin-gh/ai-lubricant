@@ -255,6 +255,38 @@ async def refresh_environment_inventory(
     }
 
 
+@router.get("/environments/{env_id}/sessions")
+async def list_environment_sessions(
+    env_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """This environment's sessions, read from OUR ledger — not from the node.
+
+    The page wants history, not a live query, so the list is served from what a
+    sync already recorded. Run the sync route to refresh it from the node.
+    """
+    return {
+        "sessions": await _guard(
+            environment_service.list_environment_sessions(str(user.id), env_id)
+        )
+    }
+
+
+@router.post("/environments/{env_id}/sessions/sync")
+async def sync_environment_sessions(
+    env_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """Reconcile the session ledger against the node.
+
+    The node is authoritative: it reports the sessions its editor actually has
+    (read from the editor's own records — we never write session state), and the
+    ledger follows — new ones are added, ones the node no longer has are marked
+    ended rather than deleted.
+    """
+    return await _guard(
+        environment_service.sync_environment_sessions(str(user.id), env_id)
+    )
+
+
 # ── system environment (the node operator's real HOME) ────────────────────────
 # Node-addressed, not environment-addressed: the system tier has no environment
 # row, so these hang off /nodes/{node_id} instead of /environments/{env_id}.

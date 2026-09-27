@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -1683,6 +1684,95 @@ class NodesService:
         """回报节点上该环境 HOME 里物理装了哪些 skill/plugin，供服务端做差异。"""
         client = get_local_node_client()
         return await client.inspect_environment(node_id, env_id)
+
+    async def list_environment_sessions(
+        self, node_id: str, env_id: str, provider: str, workdir: str = "", days: int = 7
+    ) -> list[dict]:
+        """读节点上该环境里编辑器的真实会话记录（只读，节点不写任何东西）。
+
+        会话历史是编辑器自己的事——它写就写、不写就不写。这里做的是去读它留下的
+        记录（跟「列项目」同一套来源），不新增 proto 帧、不要求节点持久化状态。
+
+        三条范围限制，都是「不要全量」来的：
+          * 按 **workdir** 筛 —— 一个 HOME 下可能有该编辑器跑过的所有项目，不筛
+            就会把操作者别的项目历史当成这个环境的会话（不隔离环境尤其明显）；
+          * 只要近 **days** 天 —— 更久的会话不扫；
+          * 只推元信息 —— 消息内容不入库，点开时才拉。
+
+        ``workdir`` 为空时不筛（不隔离环境没绑目录时的兜底）。
+        """
+        from .routes_nodes_files import (
+            _editor_session_command,
+            _parse_editor_sessions,
+        )
+
+        provider = str(provider or "").strip().lower()
+        if not provider:
+            return []
+        days = max(1, min(int(days or 7), 90))
+        since = int(time.time()) - days * 86400
+
+        home = await self.environment_home_path(node_id, env_id)
+        is_windows = await self.node_is_windows(node_id)
+        if not home:
+            # 拿不到环境目录（不隔离环境本来就以操作者 HOME 为 HOME，或节点没报
+            # work_root）——退回操作者 HOME。
+            home = await self.node_user_home(node_id, is_windows)
+
+        client = get_local_node_client()
+        command = _editor_session_command(
+            provider, is_windows=is_windows, home=home, workdir=workdir, since=since
+        )
+        if command is None:
+            return []
+        try:
+            result = await client.host_exec(
+                node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=1_000_000
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise NodesServiceError(f"节点扫描会话失败：{exc}") from exc
+        # 退出码在这里没有意义（grep 找不到东西就退 1），只看 stdout。
+        return _parse_editor_sessions(str(result.get("stdout") or ""), workdir)
+
+    async def environment_home_path(self, node_id: str, env_id: str) -> str:
+        """节点上某个环境的 HOME 目录（节点事实，不猜）。
+
+        隔离环境就是 ``<work_root>/envs/<env_id>``——``work_root`` 是节点上报的
+        capability（见 nodes/common/agent/client.go 的 capabilityLabels），
+        ``envs/<env_id>`` 是节点的内部布局。拿不到就返回空串，调用方回退到
+        操作者 HOME（不隔离的环境本来就没有环境目录）。
+        """
+        node = await self.get_node_if_exists(node_id)
+        caps = (node.get("capabilities") or {}) if isinstance(node, dict) else {}
+        work_root = str(caps.get("work_root") or "").strip()
+        if not work_root or not str(env_id or "").strip():
+            return ""
+        env_id = str(env_id).strip()
+        if any(part in ("", ".", "..") for part in env_id.replace("\\", "/").split("/")):
+            return ""
+        return f"{work_root.rstrip('/\\\\')}/envs/{env_id}"
+
+    async def node_is_windows(self, node_id: str) -> bool:
+        """该节点是不是 Windows 宿主（决定下发 POSIX 还是 PowerShell 命令）。"""
+        node = await self.get_node_if_exists(node_id)
+        caps = (node.get("capabilities") or {}) if isinstance(node, dict) else {}
+        return str(caps.get("os") or "").strip().lower() == "windows"
+
+    async def node_user_home(self, node_id: str, is_windows: bool) -> str:
+        """节点上的用户目录。拿不到返回空串（调用方据此跳过扫描，不猜路径）。"""
+        client = get_local_node_client()
+        try:
+            result = await client.host_exec(
+                node_id,
+                "[Console]::Out.Write($env:USERPROFILE)"
+                if is_windows
+                else "printf '%s' \"$HOME\"",
+                cwd="",
+                max_output_bytes=8192,
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        return str(result.get("stdout") or "").strip()
 
     # ── 系统内置环境（节点操作者的真实 HOME）────────────────────────────────
     # 与上面共用环境的三个方法平行，但不带 env_id：一个节点只有一个操作者 HOME，
