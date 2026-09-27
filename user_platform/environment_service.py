@@ -729,18 +729,37 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
 
 
 async def list_environment_sessions(user_id: str, env_id: str) -> list[dict]:
-    """这个环境上跑过的会话（服务器记录），按最近更新倒序。"""
-    row = await get_environment(user_id, env_id)
-    from node_server.store import ACNodeSession
+    """这个环境上跑过的会话（服务器记录），按最近更新倒序。
 
-    rows = await ACNodeSession.filter(env_id=str(row.id)).order_by("-updated_at")
+    直接发 raw SQL 而不是用 Tortoise 模型：``mc_ac_node_sessions`` 由控制面
+    （``node_server``）注册，数据进程**故意**不注册它（见 user_platform/database.py
+    的说明）——注册了会在两个进程里各持一份模型定义。这里跟
+    ``node_client/session_bindings.py`` 同款，走共享池读。
+    """
+    row = await get_environment(user_id, env_id)
+    return await _read_env_sessions(str(row.id))
+
+
+async def _read_env_sessions(env_id: str) -> list[dict]:
+    """按 env_id 读会话账本（raw SQL）。池不可用时返回空列表。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT session_id, provider, status, updated_at "
+            "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC",
+            env_id,
+        )
     return [
         {
-            "session_id": r.session_id,
-            "provider": r.provider or "",
+            "session_id": str(r["session_id"]),
+            "provider": str(r["provider"] or ""),
             "title": "",
-            "status": "running" if str(r.status or "").lower() in ("running", "active") else "ended",
-            "synced_at": r.updated_at.isoformat() if r.updated_at else None,
+            # 节点只报「活着/已结束」，账本里存的就是这两档。
+            "status": "running" if str(r["status"] or "").lower() in ("running", "active") else "ended",
+            "synced_at": r["updated_at"].isoformat() if r["updated_at"] else None,
         }
         for r in rows
     ]
@@ -754,12 +773,15 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
 
     范围限制（都是「不要全量」来的）：只扫该环境绑定的项目、近 7 天；只推元信息，
     消息内容不入库（点开时才拉）。
+
+    同样走 raw SQL：``mc_ac_node_sessions`` 归控制面注册，数据进程不注册它。
     """
     from datetime import datetime, timezone
 
-    from node_server.store import ACNodeSession
+    from db import PostgresClient
 
     row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
     provider = str(row.provider or "").strip().lower()
 
     # 读节点上编辑器的真实会话记录。节点只读不写——会话历史是编辑器自己的事。
@@ -767,45 +789,65 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
 
     try:
         reported = await nodes_service.list_environment_sessions(
-            row.node_id, str(row.id), provider,
+            row.node_id, env_key, provider,
             workdir=str(row.external_path or "").strip(), days=7,
         )
     except Exception as exc:  # noqa: BLE001
         raise EnvironmentError("failed_precondition", f"节点不可用：{exc}") from exc
 
+    if not PostgresClient.pool:
+        raise EnvironmentError("failed_precondition", "数据库连接池不可用")
+
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    seen: set[str] = set()
+    seen = [str(item.get("session_id") or "").strip() for item in reported]
+    seen = [s for s in seen if s]
+
+    def _affected(tag: str) -> int:
+        # asyncpg 回 ``INSERT 1`` / ``UPDATE 3``；按空格后取数，别用 endswith("1")
+        # ——那会把 "UPDATE 11" 当成 1。
+        try:
+            return int(str(tag or "").rsplit(" ", 1)[-1])
+        except (IndexError, ValueError):
+            return 0
+
     changed = 0
-    for item in reported:
-        session_id = str(item.get("session_id") or "").strip()
-        if not session_id:
-            continue
-        seen.add(session_id)
-        existing = await ACNodeSession.get_or_none(session_id=session_id)
-        if existing is None:
-            await ACNodeSession.create(
-                session_id=session_id,
-                node_id=row.node_id,
-                env_id=str(row.id),
-                provider=str(item.get("provider") or provider or ""),
-                status="running",
+    async with PostgresClient.pool.acquire() as conn:
+        for item in reported:
+            session_id = str(item.get("session_id") or "").strip()
+            if not session_id:
+                continue
+            tag = await conn.execute(
+                "INSERT INTO mc_ac_node_sessions "
+                "(session_id, node_id, env_id, provider, status, created_at, updated_at) "
+                "VALUES ($1, $2, $3, $4, 'running', $5, $6) "
+                "ON CONFLICT (session_id) DO UPDATE "
+                "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
+                "    status='running', updated_at=$6 "
+                "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
+                "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id",
+                session_id, row.node_id, env_key,
+                str(item.get("provider") or provider or ""), now, now,
             )
-            changed += 1
-        elif str(existing.status or "") != "running" or str(existing.env_id or "") != str(row.id):
-            existing.status = "running"
-            existing.env_id = str(row.id)
-            existing.updated_at = now
-            await existing.save()
-            changed += 1
+            changed += _affected(tag)
+        # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
+        #
+        # 时间戳与「不在列表里」都用可移植的写法，而不是 ``now()`` 和
+        # ``= ANY($n::text[])``：后两者是 asyncpg/PG 专属，测试里就没法用 sqlite
+        # 真跑这段 SQL（而真跑才有意义——冲突跳过、按环境筛、只标不删，都在 SQL 里）。
+        # ``seen`` 是近 7 天该环境的会话数，展开成占位符列表的规模完全可控。
+        stale_sql = (
+            "UPDATE mc_ac_node_sessions SET status='ended', updated_at=$1 "
+            "WHERE env_id=$2 AND status IS DISTINCT FROM 'ended'"
+        )
+        stale_params: list = [now, env_key]
+        if seen:
+            stale_sql += " AND session_id NOT IN (" + ", ".join(
+                f"${n}" for n in range(3, 3 + len(seen))
+            ) + ")"
+            stale_params.extend(seen)
+        # 节点一个会话都没报时不加 NOT IN：条件恒真，该环境的会话全标结束。
+        tag = await conn.execute(stale_sql, *stale_params)
+        changed += _affected(tag)
 
-    # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
-    stale = await ACNodeSession.filter(env_id=str(row.id)).exclude(session_id__in=list(seen))
-    for record in stale:
-        if str(record.status or "") != "ended":
-            record.status = "ended"
-            record.updated_at = now
-            await record.save()
-            changed += 1
-
-    return {"sessions": await list_environment_sessions(user_id, env_id), "changed": changed}
+    return {"sessions": await _read_env_sessions(env_key), "changed": changed}
 

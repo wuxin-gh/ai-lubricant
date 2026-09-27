@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+from datetime import datetime
 
 import pytest
 import pytest_asyncio
@@ -557,3 +558,274 @@ async def test_rename_to_an_existing_name_is_allowed(tortoise_db):
     other = await env_service.create_environment(user_id, node_id=NODE_ID, name="b")
     renamed = await env_service.update_environment(user_id, other["id"], name="a")
     assert renamed["name"] == "a"
+
+
+# ── 环境会话账本（读 + 与节点对账）─────────────────────────────────────────
+#
+# mc_ac_node_sessions 归控制面注册，数据进程故意不注册它的 Tortoise 模型——所以
+# 这里的读写真走 raw SQL。曾经我用 Tortoise 模型查它，一调就
+# ConfigurationError: default_connection ... cannot be None（线上 500 的根因）。
+#
+# 假池存在的唯一理由是驱动差异（asyncpg vs sqlite），不是被测行为：占位符形状、
+# 时间戳类型。SQL 本身是真跑的——「冲突就跳过」「按环境筛」「只标不删」这些行为
+# 都写在 SQL 里，不真跑就等于没测。生产 SQL 也因此刻意避开了 ``now()`` 和
+# ``= ANY($n::text[])`` 这类 asyncpg 专属写法。
+
+_SESSION_DDL = (
+    "CREATE TABLE IF NOT EXISTS mc_ac_node_sessions ("
+    " session_id VARCHAR(128) PRIMARY KEY,"
+    " node_id VARCHAR(128) NOT NULL DEFAULT '',"
+    " env_id VARCHAR(128) NOT NULL DEFAULT '',"
+    " provider VARCHAR(64) NOT NULL DEFAULT '',"
+    " status VARCHAR(32) NOT NULL DEFAULT '',"
+    " created_at TIMESTAMP, updated_at TIMESTAMP)"
+)
+
+
+def _to_sqlite(sql: str, args: tuple) -> tuple[str, list]:
+    """``$1`` 占位 → sqlite 的 ``?``，参数按出现顺序摊平（同一个 ``$n`` 可以重复出现）。"""
+    import re as _re
+
+    params: list = []
+
+    def _take(match):
+        value = args[int(match.group(1)) - 1]
+        # sqlite3 的 datetime 适配器在 3.12 已弃用，索性自己转成文本。
+        params.append(value.isoformat(" ") if isinstance(value, datetime) else value)
+        return "?"
+
+    return _re.sub(r"\$(\d+)", _take, sql), params
+
+
+def _as_asyncpg_row(row: dict) -> dict:
+    """sqlite 把时间戳读成字符串，asyncpg 读成 datetime——生产代码按 datetime 用。"""
+    for key in ("created_at", "updated_at"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            row[key] = datetime.fromisoformat(value)
+    return row
+
+
+class _FakeLedgerConn:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def fetch(self, sql, *args):
+        query, params = _to_sqlite(sql, args)
+        rows = await self._conn.execute_query_dict(query, params)
+        return [_as_asyncpg_row(dict(r)) for r in rows]
+
+    async def execute(self, sql, *args):
+        query, params = _to_sqlite(sql, args)
+        changed, _rows = await self._conn.execute_query(query, params)
+        return f"UPDATE {changed}"
+
+
+class _Acquire:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def acquire(self):
+        return _Acquire(self._conn)
+
+
+async def _fake_ledger_pool(monkeypatch):
+    """建出会话账本表，把假池装进 ``PostgresClient.pool``，返回底层连接供播种。
+
+    连接从模型上取而不是 ``Tortoise.get_connection("user_platform")``：fixture 走
+    ``db_url=`` 形态，连接别名是 ``default``，``user_platform`` 只是 app 名——拿
+    别名去查连接必然 ConfigurationError。（顺带：池用 monkeypatch 装，测试结束
+    自动还原，别把假池留给别的用例。）
+    """
+    import db as db_module
+    from user_platform.models_environment import TaskEnvironment
+
+    conn = TaskEnvironment._meta.db
+    await conn.execute_script(_SESSION_DDL)
+    monkeypatch.setattr(db_module.PostgresClient, "pool", _FakePool(_FakeLedgerConn(conn)))
+    return conn
+
+
+async def _seed_session(conn, session_id: str, env_id: str, status: str = "running"):
+    await conn.execute_query(
+        "INSERT INTO mc_ac_node_sessions "
+        "(session_id, node_id, env_id, provider, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'claude', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [session_id, NODE_ID, env_id, status],
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_env_sessions_reads_the_ledger(tortoise_db, monkeypatch):
+    """列表读的是库里的账本，不是现场去问节点。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "s-1", env["id"])
+
+    from user_platform import nodes_service as nodes_service_module
+
+    async def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("列表不该去问节点")
+
+    monkeypatch.setattr(
+        nodes_service_module.nodes_service, "list_environment_sessions", _must_not_run
+    )
+
+    rows = await env_service.list_environment_sessions(user_id, env["id"])
+    assert [r["session_id"] for r in rows] == ["s-1"]
+    assert rows[0]["status"] == "running"
+    assert rows[0]["provider"] == "claude"
+    assert rows[0]["synced_at"]  # 时间戳能取出来（asyncpg 给 datetime，不是字符串）
+
+
+@pytest.mark.asyncio
+async def test_list_env_sessions_is_scoped_to_the_environment(tortoise_db, monkeypatch):
+    """别的环境的会话不能串进来。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    mine = await env_service.create_environment(user_id, node_id=NODE_ID, name="mine")
+    other = await env_service.create_environment(user_id, node_id=NODE_ID, name="other")
+    await _seed_session(conn, "s-mine", mine["id"])
+    await _seed_session(conn, "s-other", other["id"])
+
+    rows = await env_service.list_environment_sessions(user_id, mine["id"])
+    assert [r["session_id"] for r in rows] == ["s-mine"]
+
+
+@pytest.mark.asyncio
+async def test_list_env_sessions_reads_local_when_the_pool_is_down(tortoise_db, monkeypatch):
+    """池没起来时给空列表，不是 500——页面开得出来，只是没有历史。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    assert await env_service.list_environment_sessions(user_id, env["id"]) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_treats_the_node_as_authority(tortoise_db, monkeypatch):
+    """对账以节点为准：节点报的补进来，节点没有的标为已结束（不删）。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    # 库里有一条节点已经不报的旧会话。
+    await _seed_session(conn, "gone", env["id"])
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "fresh"}])
+
+    result = await env_service.sync_environment_sessions(user_id, env["id"])
+    by_id = {r["session_id"]: r for r in result["sessions"]}
+    assert by_id["fresh"]["status"] == "running"   # 节点有的补进来
+    assert by_id["gone"]["status"] == "ended"       # 节点没有的标结束
+    assert len(by_id) == 2                          # 但没有删掉它
+    assert result["changed"] == 2                   # 一条新增 + 一条标结束
+
+
+@pytest.mark.asyncio
+async def test_sync_is_idempotent(tortoise_db, monkeypatch):
+    """同一份节点报告再对一次账，不该有任何改动。
+
+    两个条件都要锁住，缺任何一个都会让「每次刷新白刷一批 updated_at」：
+
+    * 节点仍在报的那条 —— 靠 upsert 末尾的 ``WHERE ... IS DISTINCT FROM``。没有它，
+      每点一次同步所有在线会话的时间戳都被推成当下，页面顺序跟着乱跳。
+    * 节点不再报、已经标过结束的那条 —— 靠结束更新里的 ``status IS DISTINCT FROM
+      'ended'``。没有它，每次都把它重标一遍，``changed`` 永远不为 0。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "old", env["id"], status="ended")
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1"}])
+
+    first = await env_service.sync_environment_sessions(user_id, env["id"])
+    assert first["changed"] == 1            # 只有 s-1 是新增；old 已经是 ended
+    second = await env_service.sync_environment_sessions(user_id, env["id"])
+    assert second["changed"] == 0           # 两条都跳到各自的条件外
+    assert len(second["sessions"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_sync_touches_only_this_environments_sessions(tortoise_db, monkeypatch):
+    """对账不能把别的环境的会话标成结束——即便节点这次什么都没报。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    mine = await env_service.create_environment(user_id, node_id=NODE_ID, name="mine")
+    other = await env_service.create_environment(user_id, node_id=NODE_ID, name="other")
+    await _seed_session(conn, "s-other", other["id"])
+
+    _patch_node_sessions(monkeypatch, [])
+
+    await env_service.sync_environment_sessions(user_id, mine["id"])
+
+    rows = await env_service.list_environment_sessions(user_id, other["id"])
+    assert [r["status"] for r in rows] == ["running"]
+
+
+@pytest.mark.asyncio
+async def test_sync_ends_everything_when_the_node_reports_nothing(tortoise_db, monkeypatch):
+    """节点一个会话都不认了（记录被清掉/换了 HOME），库里的全标结束。
+
+    这条走的是「``seen`` 为空、不加 NOT IN」那条分支——曾经写成
+    ``= ANY($2::text[])`` 时，空数组在 PG 上是假、在别处是语法错，正是要锁住的
+    边界。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "a", env["id"])
+    await _seed_session(conn, "b", env["id"])
+
+    _patch_node_sessions(monkeypatch, [])
+
+    result = await env_service.sync_environment_sessions(user_id, env["id"])
+    assert {r["status"] for r in result["sessions"]} == {"ended"}
+    assert len(result["sessions"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_sync_refuses_when_the_node_is_unreachable(tortoise_db, monkeypatch):
+    """节点连不上就报错，不能把「读不到」当成「已经结束」——那会把会话全标死。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "s-1", env["id"])
+
+    from user_platform import nodes_service as nodes_service_module
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(
+        nodes_service_module.nodes_service, "list_environment_sessions", _boom
+    )
+
+    with pytest.raises(EnvironmentError):
+        await env_service.sync_environment_sessions(user_id, env["id"])
+
+    rows = await env_service.list_environment_sessions(user_id, env["id"])
+    assert [r["status"] for r in rows] == ["running"]  # 原始记录没被误标
+
+
+def _patch_node_sessions(monkeypatch, reported: list[dict]) -> None:
+    """把节点上报的会话钉死成给定列表（对账的另一半输入）。"""
+    from user_platform import nodes_service as nodes_service_module
+
+    async def _report(_node, _env, _provider, workdir="", days=7):
+        return list(reported)
+
+    monkeypatch.setattr(
+        nodes_service_module.nodes_service, "list_environment_sessions", _report
+    )
+

@@ -81,6 +81,7 @@ async def init_database() -> None:
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
     await _migrate_environment_defaults()
+    await _ensure_node_session_env_column()
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -457,6 +458,39 @@ async def _migrate_environment_defaults() -> None:
                 "[user-platform] dropped env name-unique index {}", idx["indexname"]
             )
     logger.debug("[user-platform] environment defaults migration ready")
+
+
+async def _ensure_node_session_env_column() -> None:
+    """Add ``env_id`` to the node session ledger (the environment's session tab).
+
+    ``mc_ac_node_sessions`` belongs to the control service — the data process
+    deliberately does NOT register its Tortoise model (see the note in
+    ``MODEL_MODULES``), so the generic additive-column pass skips it. The data
+    service still reads/writes that table directly, and the environment session
+    tab needs ``env_id`` to filter by environment, so the column is ensured here
+    too.
+
+    ``IF NOT EXISTS`` keeps this safe alongside the control service's own
+    reconciliation: whichever process starts first creates it, the other's is a
+    no-op. Without it the session tab would 500 until the control plane
+    restarted, which is an avoidable deployment-order hazard.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    rows = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_name = 'mc_ac_node_sessions'"
+    )
+    if not rows:
+        return
+    await conn.execute_script(
+        "ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS env_id VARCHAR(128) NOT NULL DEFAULT '';"
+    )
+    await conn.execute_script(
+        "CREATE INDEX IF NOT EXISTS idx_mc_ac_node_sessions_env ON mc_ac_node_sessions(env_id);"
+    )
+    logger.debug("[user-platform] node session env_id column ready")
 
 
 async def close_database() -> None:
