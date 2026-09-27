@@ -1735,22 +1735,48 @@ class NodesService:
         return _parse_editor_sessions(str(result.get("stdout") or ""), workdir)
 
     async def environment_home_path(self, node_id: str, env_id: str) -> str:
-        """节点上某个环境的 HOME 目录（节点事实，不猜）。
+        """节点上某个环境的 HOME 目录。**只对隔离环境成立**，其余一律空串。
 
-        隔离环境就是 ``<work_root>/envs/<env_id>``——``work_root`` 是节点上报的
-        capability（见 nodes/common/agent/client.go 的 capabilityLabels），
-        ``envs/<env_id>`` 是节点的内部布局。拿不到就返回空串，调用方回退到
-        操作者 HOME（不隔离的环境本来就没有环境目录）。
+        隔离环境（shared/worktree/fresh）的编辑器就住在 ``<work_root>/envs/<env_id>``
+        —— ``work_root`` 是节点上报的 capability（见 nodes/common/agent/client.go 的
+        capabilityLabels），``envs/<env_id>`` 是节点的内部布局。
+
+        不隔离环境（external，目录是操作者自己的 checkout）用的本来就是操作者的
+        全局配置，编辑器跑在他的真实 HOME 下，**没有「环境目录」这回事**——返回空串，
+        调用方回退操作者 HOME。这个判断必须跟派发时算 env_mode 用同一个真相源
+        （``resolve_isolated``，task_service 那边是
+        ``"shared" if resolve_isolated(mode) else "system"``）：external 在节点上是
+        ``system`` 档、HOME 就是 ``os.UserHomeDir()``。两边各判各的就会错位——实测
+        踩过：节点升上来开始上报 ``work_root`` 之后，external 环境的会话扫描被打到
+        ``envs/<env_id>``（编辑器从没在那儿写过任何记录），列表恒空。
+
+        隔离环境也只在节点报了 ``work_root`` 时才给路径；拿不到就空串回退，不猜。
         """
+        env_key = str(env_id or "").strip()
+        if not env_key:
+            return ""
+        if any(part in ("", ".", "..") for part in env_key.replace("\\", "/").split("/")):
+            return ""
+
+        from .models_environment import TaskEnvironment, resolve_isolated
+
+        try:
+            env_pk = uuid.UUID(env_key)
+        except ValueError:
+            return ""  # 不是合法环境 id，谈不上环境目录
+        row = await TaskEnvironment.get_or_none(id=env_pk)
+        if row is None or str(row.node_id or "") != str(node_id or ""):
+            # 环境不存在、或压根不在这个节点上——别把 A 节点的目录当 B 节点的用。
+            return ""
+        if not resolve_isolated(str(row.workspace_mode or "")):
+            return ""  # external：编辑器用的是操作者 HOME，见上。
+
         node = await self.get_node_if_exists(node_id)
         caps = (node.get("capabilities") or {}) if isinstance(node, dict) else {}
         work_root = str(caps.get("work_root") or "").strip()
-        if not work_root or not str(env_id or "").strip():
+        if not work_root:
             return ""
-        env_id = str(env_id).strip()
-        if any(part in ("", ".", "..") for part in env_id.replace("\\", "/").split("/")):
-            return ""
-        return f"{work_root.rstrip('/\\\\')}/envs/{env_id}"
+        return f"{work_root.rstrip('/\\')}/envs/{env_key}"
 
     async def node_is_windows(self, node_id: str) -> bool:
         """该节点是不是 Windows 宿主（决定下发 POSIX 还是 PowerShell 命令）。"""

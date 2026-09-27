@@ -27,6 +27,7 @@ if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
 from user_platform import environment_service as env_service
+from user_platform import nodes_service
 from user_platform import task_service as task_service_module
 from user_platform.environment_service import EnvironmentError
 
@@ -399,13 +400,11 @@ async def test_delete_external_path_keeps_the_tree(tortoise_db, monkeypatch):
     monkeypatch.setattr(
         env_service, "get_environment", env_service.get_environment
     )
-    from user_platform import nodes_service as nodes_service_module
-
     async def _record(node_id, env_id, action):
         calls.append((node_id, env_id, action))
         return {}
 
-    monkeypatch.setattr(nodes_service_module.nodes_service, "manage_environment", _record)
+    monkeypatch.setattr(nodes_service.nodes_service, "manage_environment", _record)
 
     result = await env_service.delete_environment(user_id, env["id"])
     # The operator's own checkout must survive: removing it would be data loss.
@@ -419,13 +418,11 @@ async def test_delete_managed_env_removes_the_directory(tortoise_db, monkeypatch
     env = await env_service.create_environment(user_id, node_id=NODE_ID, name="managed")
 
     calls: list[tuple] = []
-    from user_platform import nodes_service as nodes_service_module
-
     async def _record(node_id, env_id, action):
         calls.append((node_id, env_id, action))
         return {}
 
-    monkeypatch.setattr(nodes_service_module.nodes_service, "manage_environment", _record)
+    monkeypatch.setattr(nodes_service.nodes_service, "manage_environment", _record)
 
     result = await env_service.delete_environment(user_id, env["id"])
     assert calls == [(NODE_ID, env["id"], "remove")]
@@ -690,13 +687,11 @@ async def test_list_env_sessions_reads_the_ledger(tortoise_db, monkeypatch):
     env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
     await _seed_session(conn, "s-1", env["id"])
 
-    from user_platform import nodes_service as nodes_service_module
-
     async def _must_not_run(*_args, **_kwargs):
         raise AssertionError("列表不该去问节点")
 
     monkeypatch.setattr(
-        nodes_service_module.nodes_service, "list_environment_sessions", _must_not_run
+        nodes_service.nodes_service, "list_environment_sessions", _must_not_run
     )
 
     rows = await env_service.list_environment_sessions(user_id, env["id"])
@@ -818,13 +813,11 @@ async def test_sync_refuses_when_the_node_is_unreachable(tortoise_db, monkeypatc
     env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
     await _seed_session(conn, "s-1", env["id"])
 
-    from user_platform import nodes_service as nodes_service_module
-
     async def _boom(*_args, **_kwargs):
         raise RuntimeError("connection refused")
 
     monkeypatch.setattr(
-        nodes_service_module.nodes_service, "list_environment_sessions", _boom
+        nodes_service.nodes_service, "list_environment_sessions", _boom
     )
 
     with pytest.raises(EnvironmentError):
@@ -836,12 +829,137 @@ async def test_sync_refuses_when_the_node_is_unreachable(tortoise_db, monkeypatc
 
 def _patch_node_sessions(monkeypatch, reported: list[dict]) -> None:
     """把节点上报的会话钉死成给定列表（对账的另一半输入）。"""
-    from user_platform import nodes_service as nodes_service_module
-
     async def _report(_node, _env, _provider, workdir="", days=7):
         return list(reported)
 
     monkeypatch.setattr(
-        nodes_service_module.nodes_service, "list_environment_sessions", _report
+        nodes_service.nodes_service, "list_environment_sessions", _report
     )
 
+
+
+# ── 环境 HOME：只有隔离环境才有「环境目录」─────────────────────────────────
+#
+# 这一段锁的是一个会让会话列表恒空的真实回归。
+#
+# 服务端派发时按 resolve_isolated 决定 env_mode（shared 或 system，见
+# task_service），节点据此选 HOME：system = 操作者真实 HOME，
+# shared = <work_root>/envs/<env_id>。扫描也必须按同一个 resolve_isolated 选
+# HOME——曾经它无条件返回 <work_root>/envs/<env_id>，于是节点升到会报 work_root
+# 的版本之后，external 环境的扫描被打到「编辑器从没写过任何记录」的目录，
+# 列表恒空（操作者 HOME 下明明有三十多条）。
+
+_WORK_ROOT = r"C:\Users\op\agent-compose-node"
+
+
+def _patch_node_caps(monkeypatch, *, work_root=_WORK_ROOT):
+    """把节点能力桩成「报了/没报 work_root」两种状态。"""
+    caps = {"work_root": work_root} if work_root else {}
+
+    async def _fake(_node_id):
+        return {"id": NODE_ID, "capabilities": caps}
+
+    monkeypatch.setattr(nodes_service.nodes_service, "get_node_if_exists", _fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,expect_env_dir",
+    # external 是导入——目录是操作者自己的 checkout，编辑器用他的全局配置，
+    # 也就是他的 HOME，根本没有环境目录这回事（空串 → 调用方回退操作者 HOME）。
+    # 其余三档都是我们自己的目录，配置也归环境。
+    [("external", False), ("shared", True), ("worktree", True), ("fresh", True)],
+)
+async def test_env_home_only_for_isolated_modes(tortoise_db, monkeypatch, mode, expect_env_dir):
+    """隔离档给环境目录，external 给空串（调用方回退操作者 HOME）。"""
+    _patch_node_caps(monkeypatch)
+    user_id = str(uuid.uuid4())
+    kwargs = {"workspace_mode": mode}
+    if mode in ("external", "fresh"):
+        kwargs["external_path"] = r"D:\code\proj"
+    if mode in ("fresh", "worktree"):
+        # 这两档要从项目仓库 clone，必须先绑项目（create 会直接拒）。
+        kwargs["project_id"] = str((await _make_project(user_id)).id)
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", **kwargs
+    )
+
+    home = await nodes_service.nodes_service.environment_home_path(NODE_ID, env["id"])
+    if expect_env_dir:
+        assert home == f"{_WORK_ROOT}/envs/{env['id']}"
+    else:
+        assert home == ""  # external：调用方据此回退操作者 HOME，而不是空扫
+
+
+@pytest.mark.asyncio
+async def test_env_home_never_reported_means_fallback(tortoise_db, monkeypatch):
+    """节点没报 work_root（旧程序）时给空串——宁可退到操作者 HOME，也不猜路径。"""
+    _patch_node_caps(monkeypatch, work_root="")
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", workspace_mode="shared"
+    )
+    assert await nodes_service.nodes_service.environment_home_path(NODE_ID, env["id"]) == ""
+
+
+@pytest.mark.asyncio
+async def test_env_home_refuses_env_from_another_node(tortoise_db, monkeypatch):
+    """环境在 A 节点，别拿 A 的目录当 B 的去扫。"""
+    _patch_node_caps(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id="node-elsewhere", name="e", workspace_mode="shared"
+    )
+    assert await nodes_service.nodes_service.environment_home_path(NODE_ID, env["id"]) == ""
+
+
+@pytest.mark.asyncio
+async def test_env_home_rejects_a_non_uuid_env_id(tortoise_db, monkeypatch):
+    """目录名由 env_id 派生，非 UUID（或带路径分隔）的一律不拼。"""
+    _patch_node_caps(monkeypatch)
+    assert await nodes_service.nodes_service.environment_home_path(NODE_ID, "../../etc") == ""
+    assert await nodes_service.nodes_service.environment_home_path(NODE_ID, "") == ""
+    assert await nodes_service.nodes_service.environment_home_path(NODE_ID, "not-a-uuid") == ""
+
+
+@pytest.mark.asyncio
+async def test_scan_falls_back_to_the_operators_home_for_external(tortoise_db, monkeypatch):
+    """不隔离环境的扫描读的是操作者 HOME——这条断言钉死「回退确实发生了」。
+
+    external 档 environment_home_path 返回空，list_environment_sessions 必须因此
+    改走 node_user_home，而不是拿空字符串去拼命令（那样命令照发、静默返回空，
+    看起来像「节点上没有会话」，最难查）。
+    """
+    _patch_node_caps(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e",
+        workspace_mode="external", external_path=r"D:\code\proj", provider="claude",
+    )
+
+    seen = {}
+
+    async def _user_home(_node_id, _is_windows):
+        seen["home"] = r"C:\Users\op"
+        return r"C:\Users\op"
+
+    class _Client:
+        async def host_exec(self, node_id, command, **kwargs):
+            seen["command"] = command
+            return {"stdout": ""}
+
+    async def _is_windows(_node_id):
+        return False
+
+    monkeypatch.setattr(nodes_service.nodes_service, "node_user_home", _user_home)
+    monkeypatch.setattr(nodes_service, "get_local_node_client", lambda: _Client())
+    monkeypatch.setattr(nodes_service.nodes_service, "node_is_windows", _is_windows)
+
+    await nodes_service.nodes_service.list_environment_sessions(
+        NODE_ID, env["id"], "claude", workdir=r"D:\code\proj"
+    )
+
+    assert seen.get("home") == r"C:\Users\op", seen.get("command", "")[:200]
+    # 命令要真的以操作者 HOME 为根（不是空串、不是 envs/<id>）
+    assert r"C:\Users\op" in seen["command"]
+    assert "envs" not in seen["command"]
