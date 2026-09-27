@@ -798,7 +798,9 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
     if not PostgresClient.pool:
         raise EnvironmentError("failed_precondition", "数据库连接池不可用")
 
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    # 保留 tzinfo：账本两列都是 timestamptz，给 asyncpg 一个 naive datetime 会被
+    # 当成本地时间解读，而这些值本该是 UTC（控制面写的就是 UTC）。
+    now = datetime.now(timezone.utc)
     seen = [str(item.get("session_id") or "").strip() for item in reported]
     seen = [s for s in seen if s]
 
@@ -816,17 +818,27 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
             session_id = str(item.get("session_id") or "").strip()
             if not session_id:
                 continue
+            # 每一列都得写：这张表是控制面建的，除了 editor_id 那几个可空列，其余
+            # 全是 NOT NULL 且**没有库级默认值**（默认值在它的模型层）。少给一列就
+            # 是 NotNullViolation——而对账扫的是磁盘上编辑器自己的会话记录，那些
+            # 归属信息（哪个任务、什么模型）我们根本不知道，只能留空。
+            #
+            # 只写我们确实知道的：环境绑的项目 + 会话属于哪个环境。冲突时也不碰
+            # 这些（下面的 SET 只改 env_id/provider/status/updated_at），所以控制面
+            # 派发时写好的 task_id/model 不会被对账抹掉。
             tag = await conn.execute(
                 "INSERT INTO mc_ac_node_sessions "
-                "(session_id, node_id, env_id, provider, status, created_at, updated_at) "
-                "VALUES ($1, $2, $3, $4, 'running', $5, $6) "
+                "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
+                " provider, model, mode, status, env_id, "
+                " applied_revision, effective_revision, created_at, updated_at) "
+                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, 0, 0, $6, $6) "
                 "ON CONFLICT (session_id) DO UPDATE "
                 "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
                 "    status='running', updated_at=$6 "
                 "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
                 "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id",
-                session_id, row.node_id, env_key,
-                str(item.get("provider") or provider or ""), now, now,
+                session_id, row.node_id, str(row.project_id or ""),
+                str(item.get("provider") or provider or ""), env_key, now,
             )
             changed += _affected(tag)
         # 库里有、节点上没有的 = 已经结束。只改状态，不删行。

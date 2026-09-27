@@ -571,14 +571,28 @@ async def test_rename_to_an_existing_name_is_allowed(tortoise_db):
 # 都写在 SQL 里，不真跑就等于没测。生产 SQL 也因此刻意避开了 ``now()`` 和
 # ``= ANY($n::text[])`` 这类 asyncpg 专属写法。
 
+# 账本表照抄控制面的真实 schema（连接生产库核对过），包括它的最坏之处：除了
+# ``editor_*``/``task_id``/``env_id`` 那几列可空，其余全是 NOT NULL 且**没有库级
+# 默认值**——默认值写在 node_server 的模型层，DDL 里没有。曾经测试自建的表给这些
+# 列都挂了 ``NOT NULL DEFAULT ''``，于是 INSERT 漏给六列照样过，一上生产就是
+# NotNullViolation。测试表比被测 SQL 宽松，等于没测。
 _SESSION_DDL = (
     "CREATE TABLE IF NOT EXISTS mc_ac_node_sessions ("
-    " session_id VARCHAR(128) PRIMARY KEY,"
-    " node_id VARCHAR(128) NOT NULL DEFAULT '',"
-    " env_id VARCHAR(128) NOT NULL DEFAULT '',"
-    " provider VARCHAR(64) NOT NULL DEFAULT '',"
-    " status VARCHAR(32) NOT NULL DEFAULT '',"
-    " created_at TIMESTAMP, updated_at TIMESTAMP)"
+    " session_id VARCHAR(128) NOT NULL PRIMARY KEY,"
+    " node_id VARCHAR(128) NOT NULL,"
+    " project_id VARCHAR(128) NOT NULL,"
+    " provider VARCHAR(64) NOT NULL,"
+    " model VARCHAR(128) NOT NULL,"
+    " mode VARCHAR(64) NOT NULL,"
+    " status VARCHAR(32) NOT NULL,"
+    " applied_revision INTEGER NOT NULL,"
+    " effective_revision INTEGER NOT NULL,"
+    " created_at TIMESTAMP NOT NULL,"
+    " updated_at TIMESTAMP NOT NULL,"
+    " editor_id VARCHAR(128),"
+    " editor_session_id VARCHAR(128),"
+    " task_id VARCHAR(128),"
+    " env_id VARCHAR(128))"
 )
 
 
@@ -658,11 +672,13 @@ async def _fake_ledger_pool(monkeypatch):
 
 
 async def _seed_session(conn, session_id: str, env_id: str, status: str = "running"):
+    """按控制面派发时写的字段形状播种一条会话（NOT NULL 的列全给值，env_id 指明归属）。"""
     await conn.execute_query(
         "INSERT INTO mc_ac_node_sessions "
-        "(session_id, node_id, env_id, provider, status, created_at, updated_at) "
-        "VALUES (?, ?, ?, 'claude', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-        [session_id, NODE_ID, env_id, status],
+        "(session_id, node_id, project_id, provider, model, mode, status, "
+        " applied_revision, effective_revision, created_at, updated_at, env_id) "
+        "VALUES (?, ?, ?, 'claude', '', '', ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+        [session_id, NODE_ID, "", status, env_id],
     )
 
 

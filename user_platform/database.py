@@ -474,6 +474,12 @@ async def _ensure_node_session_env_column() -> None:
     reconciliation: whichever process starts first creates it, the other's is a
     no-op. Without it the session tab would 500 until the control plane
     restarted, which is an avoidable deployment-order hazard.
+
+    The index is created only when the column has none: the control plane's own
+    ``env_id`` index (``idx_mc_ac_node__env_id_*``, named by Tortoise) is usually
+    already there, and a second index on the same column would just cost a write
+    on every session row. An earlier version of this migration created one
+    unconditionally, so this also drops that stray when it is what we find.
     """
     from tortoise import Tortoise
 
@@ -487,9 +493,19 @@ async def _ensure_node_session_env_column() -> None:
     await conn.execute_script(
         "ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS env_id VARCHAR(128) NOT NULL DEFAULT '';"
     )
-    await conn.execute_script(
-        "CREATE INDEX IF NOT EXISTS idx_mc_ac_node_sessions_env ON mc_ac_node_sessions(env_id);"
+    indexed = await conn.execute_query_dict(
+        "SELECT indexname, indexdef FROM pg_indexes "
+        "WHERE tablename = 'mc_ac_node_sessions' AND indexdef LIKE '%(env_id)%'"
     )
+    names = {str(row.get("indexname") or "") for row in indexed}
+    if "idx_mc_ac_node_sessions_env" in names:
+        # 我们自己的那份重复索引；控制面已经建过一个覆盖同列的，留着只多付写入。
+        await conn.execute_script("DROP INDEX IF EXISTS idx_mc_ac_node_sessions_env;")
+        names.discard("idx_mc_ac_node_sessions_env")
+    if not names:
+        await conn.execute_script(
+            "CREATE INDEX IF NOT EXISTS idx_mc_ac_node_sessions_env ON mc_ac_node_sessions(env_id);"
+        )
     logger.debug("[user-platform] node session env_id column ready")
 
 
