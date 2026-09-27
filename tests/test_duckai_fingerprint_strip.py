@@ -15,7 +15,10 @@ duck.ai 不收 role=system（发 system 直接 400），框架把 system 内容�
 5. 有 tools_prompt 时：准则 + 工具说明拼在最后一条 user 前，末位提示钉在末尾；
 6. content parts 形态：原 part 保留，前言前置、末位提示后置；
 7. 围栏解析：JSON 感知闭合、入参工具名校验、截断救援；
-8. 带 tools 强制开思考。
+8. 带 tools 强制开思考；
+9. 自动反爬头（对齐 Duck2api）：journey/signals 自动生成、账号字段优先覆盖、
+   fe_version 首页指纹抓取/缓存/失败不抛、headers 钩子保持同步；
+10. fetch_models 动态列表解析 + 缓存 + 失败回落内置兜底表。
 
 specs/ 在 .gitignore 内、由使用者自持，文件不存在时整个模块跳过。
 """
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from base64 import b64decode
 from pathlib import Path
 
 import pytest
@@ -356,3 +360,151 @@ def test_thinking_effort_mapping(mod):
     assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "minimal"}, False) == "none"
     assert mod._resolve_reasoning_effort("grok-3", {"reasoning_effort": "xhigh"}, False) == "high"
     assert mod._resolve_reasoning_effort("grok-3", {"thinking_enabled": True}, False) == "medium"
+
+
+# ==================== 自动反爬头（对齐 Duck2api：三个头免粘贴） ====================
+
+
+class _AutoP:
+    """带全部账号字段的替身（_duck_headers 会读这些属性）。"""
+
+    base_url = ""
+    user_agent = ""
+    cookie = ""
+
+    def __init__(self, **kw):
+        self.vqd_hash = kw.get("vqd_hash", "VQD")
+        self.fe_signals = kw.get("fe_signals", "")
+        self.fe_version = kw.get("fe_version", "")
+        self.ddg_journey_id = kw.get("ddg_journey_id", "")
+
+
+def test_headers_auto_fill_when_account_fields_empty(mod):
+    """只填 vqd_hash：journey 随机 32hex、signals 可解的埋点 JSON、version 缺省省略。"""
+    h = mod._duck_headers(_AutoP())
+    assert h["x-vqd-hash-1"] == "VQD"
+    assert len(h["x-ddg-journey-id"]) == 32
+    payload = json.loads(b64decode(h["x-fe-signals"]))
+    assert [e["name"] for e in payload["events"]] == [
+        "onboarding_impression", "action", "onboarding_finish", "startNewChat_free",
+    ]
+    assert payload["events"][1]["trusted"] is True
+    assert "x-fe-version" not in h  # 无缓存无账号字段 -> 省略（不伪造）
+
+
+def test_headers_account_fields_override_auto(mod):
+    """账号字段填了以账号字段为准（人工兜底通道）。"""
+    h = mod._duck_headers(_AutoP(fe_signals="SIG", fe_version="VER", ddg_journey_id="J1"))
+    assert h["x-fe-signals"] == "SIG"
+    assert h["x-fe-version"] == "VER"
+    assert h["x-ddg-journey-id"] == "J1"
+
+
+def test_headers_journey_id_regenerated_per_call(mod):
+    """journey id 每次请求新随机（对齐真实浏览器会话埋点）。"""
+    assert mod._duck_headers(_AutoP())["x-ddg-journey-id"] != mod._duck_headers(_AutoP())["x-ddg-journey-id"]
+
+
+def test_headers_hook_stays_sync(mod):
+    """headers 钩子必须保持同步：框架 _adapter_headers 直接 hook(...) 不 await，
+    async 会把 coroutine 当 dict 返回。"""
+    out = mod.DuckAIChannel.headers(_AutoP(), {}, {})
+    assert isinstance(out, dict) and out["x-vqd-hash-1"] == "VQD"
+
+
+# ==================== fe_version 解析（缓存 / 抓取 / 失败不抛） ====================
+
+
+class _FakeResp:
+    def __init__(self, status=200, body=""):
+        self.status, self._body = status, body
+
+    async def text(self):
+        return self._body
+
+
+class _FakeCtx:
+    def __init__(self, resp):
+        self._resp = resp
+
+    async def __aenter__(self):
+        return self._resp
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _fake_session(resp):
+    class _S:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def request(self, *a, **k):
+            return _FakeCtx(resp)
+
+    return _S()
+
+
+class _NetP(_AutoP):
+    """带出网能力与代理属性的替身（_resolve_fe_version / fetch_models 用）。"""
+
+    proxy = None
+
+    def __init__(self, resp, **kw):
+        super().__init__(**kw)
+        self._resp = resp
+
+    def _make_session(self):
+        return _fake_session(self._resp)
+
+
+def test_resolve_fe_version_parses_homepage_fingerprint(mod):
+    mod._fe_version_cache.update(value="", ts=0)
+    p = _NetP(_FakeResp(200, '<html data-version-tag="serp_1" data-version-sha="sha_1">'))
+    value = _run(mod._resolve_fe_version(p))
+    assert value == "serp_1-sha_1"
+    # 命中缓存后第二次取同值（不重新抓）。
+    assert _run(mod._resolve_fe_version(p)) == "serp_1-sha_1"
+
+
+def test_resolve_fe_version_account_field_first(mod):
+    p = _NetP(_FakeResp(500, ""), fe_version="MANUAL")
+    assert _run(mod._resolve_fe_version(p)) == "MANUAL"
+
+
+def test_resolve_fe_version_never_raises_on_failure(mod):
+    mod._fe_version_cache.update(value="", ts=0)
+    p = _NetP(_FakeResp(500, "boom"))
+    assert _run(mod._resolve_fe_version(p)) == ""
+
+
+def _run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+# ==================== fetch_models 动态列表 + 兜底 ====================
+
+
+def test_fetch_models_parses_upstream_and_caches(mod):
+    mod._models_cache.update(items=None, ts=0)
+    body = '{"models":[{"id":"gpt-5.6-luna","provider":"openai"},{"id":"","provider":"x"}]}'
+    out = _run(mod.DuckAIChannel.fetch_models(_NetP(_FakeResp(200, body))))
+    assert [x["id"] for x in out] == ["gpt-5.6-luna"]  # 空 id 过滤
+    assert out[0]["owned_by"] == "openai"
+    # 缓存命中：换成必失败的上游仍返回缓存列表。
+    cached = _run(mod.DuckAIChannel.fetch_models(_NetP(_FakeResp(500, ""))))
+    assert [x["id"] for x in cached] == ["gpt-5.6-luna"]
+
+
+def test_fetch_models_falls_back_to_builtin(mod):
+    mod._models_cache.update(items=None, ts=0)
+    out = _run(mod.DuckAIChannel.fetch_models(_NetP(_FakeResp(500, ""))))
+    assert len(out) == len(mod._DUCK_MODELS)
+    image = [x for x in out if x["id"] == "gpt-image-2"][0]
+    assert image["output_modalities"] == ["image"]
+
