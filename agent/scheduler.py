@@ -398,12 +398,28 @@ async def _scheduled_run(
                 # ask_user 在无人值守场景必然没人答，但问题本身要留在历史里。
                 data = event.get("data") if isinstance(event.get("data"), dict) else {}
                 q = str(data.get("question") or event.get("message") or "")
+                fold_offset = len(collected_content)
                 if q:
                     collected_content = f"{collected_content}\n\n{q}".strip("\n")
                 await _collect_attachment_media(event, collected_media, owner_str, conversation_id)
                 await _persist_progress()
             elif etype == "done" and isinstance(event.get("usage"), dict):
                 collected_usage = event["usage"]
+            # 无人值守轮次也广播：管理员/所有者从任何入口打开这条会话都能实时旁观。
+            # 与 api.py / cdp_chat_service 同口径（content/reasoning/question 带 offset）。
+            out = dict(event)
+            if etype in ("content", "reasoning"):
+                _txt = str(event.get("text") or "")
+                _acc = collected_content if etype == "content" else collected_reasoning
+                out["offset"] = max(0, len(_acc) - len(_txt))
+            elif etype == "question":
+                out["offset"] = fold_offset
+            try:
+                from agent import conversation_hub
+
+                await conversation_hub.publish(conversation_id, out)
+            except Exception:  # noqa: BLE001 — 广播失败不影响定时任务本身
+                pass
 
     try:
         result = await agent.run_task(

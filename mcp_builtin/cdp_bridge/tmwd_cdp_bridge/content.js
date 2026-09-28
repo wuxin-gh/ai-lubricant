@@ -33,9 +33,16 @@
     if (document.hidden) setTimeout(run, 120);
     else requestAnimationFrame(run);
   }
+  // 返回「注销函数」：调用方主动收起节点（关弹卡/下拉）时必须注销守卫，否则
+  // 守卫看到节点脱离文档会立刻挂回来——弹框「点取消也关不掉」就是这个漏的。
   window.__tmwdMountGuard = function (get, mount) {
-    guards.push({ get, mount, windowStart: Date.now(), count: 0 });
+    const entry = { get, mount, windowStart: Date.now(), count: 0 };
+    guards.push(entry);
     schedule();
+    return function release() {
+      const i = guards.indexOf(entry);
+      if (i >= 0) guards.splice(i, 1);
+    };
   };
   new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
   // 软导航与标签页切回：DOM 变更观察偶有漏网（先清空、后异步渲染），补一层兜底。
@@ -242,6 +249,669 @@ async function handle(el) {
     el.textContent = JSON.stringify({ ok: false, error: e.message });
   }
 }
+
+// --- 密码管理器：登录捕获 / 保存弹卡 / 候选填充 / 随机生成 ---
+// 仅顶层框架（v1 不支持跨域 iframe 内的登录表单）。移植自 hubix，协议改走本插件
+// 已鉴权桥接 WS（pwd_* 帧）。明文密码只在浏览器内与 WS 帧中存在，不进 chat 消息流。
+(function(){
+  if (window.self !== window.top) return;
+  if (window.__tmwdPwdInit) return;
+  window.__tmwdPwdInit = true;
+
+  const PWD_PENDING_KEY = 'cdpPwdPending';
+  const PWD_PROMPTED_KEY = 'cdpPwdPrompted';
+  // 最近一次生成的随机密码（按站点记）。用户在页面上生成后若没复制就关掉了下拉，
+  // 可回插件 popup 的「本次生成」里找回。会话级存储：浏览器重启即清。
+  const PWD_LASTGEN_KEY = 'cdpPwdLastGen';
+  const PWD_CAPTURE_MAX_AGE = 30000;
+  const PWD_SUCCESS_CHECK_DELAY = 1200;
+  const PWD_SUCCESS_RECHECK_DELAY = 1500;
+  const PWD_PROMPTED_TTL = 30 * 60 * 1000;
+  const PWD_CARD_HOST_ID = 'tmwd-pwd-card';
+  const PWD_SUGGEST_HOST_ID = 'tmwd-pwd-suggest';
+
+  // 状态（提前声明，避免函数引用 TDZ）
+  let pendingLogin = null;
+  let loginAttemptKey = null;
+  let loginPromptShown = false;
+  let loginCheckTimer = null;
+  let lastUrl = location.href;
+
+  const USERNAME_INPUT_TYPES = new Set(['text', 'email', 'tel', 'search', 'url', 'number']);
+  const USERNAME_HINT_RE = /(user|login|email|mail|account|acct|phone|mobile|name|账号|帐号|账户|用户名|邮箱|手机号|手机)/i;
+  const PASSWORD_HINT_RE = /(pass|pwd|password|密码)/i;
+  const LOGIN_ACTION_RE = /(登录|登陆|log\s*in|sign\s*in|submit|进入|继续|下一步)/i;
+  const LOGIN_ERROR_RE = /(密码错误|账号错误|帐号错误|账户错误|用户名或密码|账号或密码|帐号或密码|登录失败|登陆失败|log\s*in\s*fail|sign\s*in\s*fail|login\s*failed|invalid\s*(password|credentials|username|account)|wrong\s*password|incorrect\s*(password|credentials|username)|用户不存在|账户不存在)/i;
+  const LOGIN_SUCCESS_TEXT_RE = /(登录成功|登陆成功|欢迎回来|欢迎您|欢迎登录|log\s*in\s*success|signed\s*in|退出登录|sign\s*out|log\s*out|个人中心|我的账户|注销|登出|切换账号)/i;
+  const LOGIN_SUCCESS_URL_RE = /(home|dashboard|overview|profile|account|welcome|index|success|portal|console|admin|user\/|me\b|mine|main)/i;
+  const LOGIN_PATH_RE = /(login|signin|sign-in|auth|logon|log-on|登陆|登录)/i;
+
+  function isUsernameInput(input) {
+    if (!input || input.tagName !== 'INPUT' || input.disabled || input.readOnly) return false;
+    const type = String(input.type || '').toLowerCase();
+    if (type === 'password') return false;
+    if (!USERNAME_INPUT_TYPES.has(type)) return false;
+    const ac = String(input.getAttribute('autocomplete') || '').toLowerCase();
+    if (/(username|email|tel)/i.test(ac)) return true;
+    if (/(new-password|current-password)/i.test(ac)) return false;
+    const haystack = [input.name, input.id, input.getAttribute('aria-label'), input.placeholder].join(' ');
+    if (PASSWORD_HINT_RE.test(haystack)) return false;
+    if (USERNAME_HINT_RE.test(haystack)) return true;
+    return type === 'email' || type === 'tel';
+  }
+  function isCandidateUsernameInput(input) {
+    if (!input || input.tagName !== 'INPUT' || input.disabled || input.readOnly) return false;
+    const type = String(input.type || '').toLowerCase();
+    if (!USERNAME_INPUT_TYPES.has(type)) return false;
+    const haystack = [input.name, input.id, input.getAttribute('aria-label'), input.placeholder].join(' ');
+    return !PASSWORD_HINT_RE.test(haystack);
+  }
+  function isPasswordInput(input) {
+    return !!input && input.tagName === 'INPUT' && String(input.type || '').toLowerCase() === 'password';
+  }
+  function findLoginScope() {
+    for (const form of document.querySelectorAll('form')) {
+      let username = null, password = null;
+      for (const inp of form.querySelectorAll('input')) {
+        if (!password && isPasswordInput(inp)) password = inp;
+        else if (!username && isUsernameInput(inp)) username = inp;
+      }
+      if (username && password) return { form, username, password };
+    }
+    const pwdInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isPasswordInput);
+    if (!pwdInputs.length) return null;
+    const password = pwdInputs[0];
+    const container = password.closest('div, section, article, fieldset, dialog, [role="dialog"], [role="form"]') || document.body;
+    let username = container ? container.querySelector('input') : null;
+    if (username && !isUsernameInput(username)) username = null;
+    if (!username) {
+      const all = Array.from(document.querySelectorAll('input'));
+      for (let i = all.indexOf(password) - 1; i >= 0; i--) {
+        if (isUsernameInput(all[i])) { username = all[i]; break; }
+      }
+    }
+    return username ? { form: null, username, password } : null;
+  }
+  function findPasswordFieldFor(input) {
+    if (!input) return null;
+    const form = input.closest('form');
+    if (form) { const pwd = form.querySelector('input[type="password"]'); if (isPasswordInput(pwd)) return pwd; }
+    const container = input.closest('div, section, article, fieldset, dialog, [role="dialog"], [role="form"]');
+    if (container) { const pwd = container.querySelector('input[type="password"]'); if (isPasswordInput(pwd)) return pwd; }
+    return null;
+  }
+  function looksLikeLoginButton(el) {
+    if (!el) return false;
+    if (el.tagName === 'INPUT' && /submit|button/i.test(el.type || '') && LOGIN_ACTION_RE.test(String(el.value || ''))) return true;
+    if (el.tagName === 'BUTTON') {
+      if (String(el.type || '').toLowerCase() === 'submit') return true;
+      if (LOGIN_ACTION_RE.test([el.textContent, el.getAttribute('title'), el.getAttribute('aria-label')].join(' '))) return true;
+    }
+    return false;
+  }
+  function getFormData(scope) {
+    if (!scope) return { username: '', password: '' };
+    let username = scope.username ? String(scope.username.value || '') : '';
+    const password = scope.password ? String(scope.password.value || '') : '';
+    if (!username) {
+      const root = scope.form || document;
+      const alt = root.querySelector ? root.querySelector('input') : null;
+      if (alt && isUsernameInput(alt) && alt.value) username = String(alt.value);
+    }
+    return { username, password };
+  }
+
+  for (const evt of ['pageshow', 'popstate', 'hashchange']) {
+    window.addEventListener(evt, () => { lastUrl = location.href; }, true);
+  }
+  function safeUrl(href) { try { return new URL(href); } catch (_) { return null; } }
+  function inferLoginSuccess() {
+    const currentUrl = window.location.href;
+    const referenceUrl = (pendingLogin && pendingLogin.url) || lastUrl;
+    const old = safeUrl(referenceUrl);
+    const now = safeUrl(currentUrl);
+    const bodyText = ((document.body && document.body.innerText) || '').substring(0, 4000);
+    if (LOGIN_ERROR_RE.test(bodyText)) return false;           // 错误文案一票否决
+    if (LOGIN_SUCCESS_TEXT_RE.test(bodyText)) return true;
+    if (old && now && old.origin === now.origin) {
+      const query = now.search + '#' + now.hash;
+      if (LOGIN_ERROR_RE.test(query)) return false;
+      if (old.pathname !== now.pathname) {
+        if (LOGIN_PATH_RE.test(old.pathname) && !LOGIN_PATH_RE.test(now.pathname)) return true;
+        if (LOGIN_SUCCESS_URL_RE.test(now.pathname)) return true;
+      }
+      if (old.href !== now.href && !LOGIN_PATH_RE.test(now.pathname)) return true;
+    }
+    const loginScope = findLoginScope();
+    if (!loginScope) return !LOGIN_PATH_RE.test((now && now.pathname) || '');
+    return false; // 没有明确成功信号不当成功（保守）
+  }
+
+  // --- 30 分钟同凭据去重（指纹存 chrome.storage.session，profile 级共享）---
+  function credentialFingerprint(username, password, originHint) {
+    const origin = originHint || window.location.origin;
+    const raw = `${origin}|${username}|${password}`;
+    let hash = 0;
+    for (let i = 0; i < raw.length; i++) hash = ((hash << 5) - hash + raw.charCodeAt(i)) | 0;
+    return `${origin}|${username}|${hash}`;
+  }
+  function loadPromptedKeys(cb) {
+    chrome.storage.session.get([PWD_PROMPTED_KEY], (r) => cb((r && r[PWD_PROMPTED_KEY]) || {}));
+  }
+  function markCredentialPrompted(fingerprint) {
+    loadPromptedKeys((map) => {
+      map = map || {};
+      map[fingerprint] = Date.now();
+      const cutoff = Date.now() - PWD_PROMPTED_TTL;
+      for (const k of Object.keys(map)) if (map[k] < cutoff) delete map[k];
+      chrome.storage.session.set({ [PWD_PROMPTED_KEY]: map });
+    });
+  }
+  function wasCredentialPrompted(fingerprint, cb) {
+    loadPromptedKeys((map) => {
+      const ts = map && map[fingerprint];
+      cb(!!ts && (Date.now() - ts) < PWD_PROMPTED_TTL);
+    });
+  }
+
+  // --- 待存登录态持久化（跨整页跳转）---
+  function setPendingSession(data) { chrome.storage.session.set({ [PWD_PENDING_KEY]: data }); }
+  function loadPendingSession(cb) { chrome.storage.session.get([PWD_PENDING_KEY], (r) => cb((r && r[PWD_PENDING_KEY]) || null)); }
+  // 记录本次生成的随机密码，供 popup「本次生成」回看。按站点存最近一条，
+  // 保留 10 分钟（用户当下没复制才有意义，久了就是过期垃圾）。
+  const PWD_LASTGEN_TTL = 10 * 60 * 1000;
+  function recordGeneratedPassword(password) {
+    if (!password) return;
+    try {
+      chrome.storage.session.get([PWD_LASTGEN_KEY], (r) => {
+        const map = (r && r[PWD_LASTGEN_KEY]) || {};
+        map[currentSiteHost()] = { password, at: Date.now() };
+        // 顺手清掉过期项，避免 session 存储无限增长
+        const now = Date.now();
+        for (const host of Object.keys(map)) {
+          if (!map[host] || now - (map[host].at || 0) > PWD_LASTGEN_TTL) delete map[host];
+        }
+        chrome.storage.session.set({ [PWD_LASTGEN_KEY]: map });
+      });
+    } catch (_) { /* session 存储不可用时静默：只是回看便利，不该影响生成 */ }
+  }
+  function clearPendingLogin() {
+    if (loginCheckTimer) { clearTimeout(loginCheckTimer); loginCheckTimer = null; }
+    pendingLogin = null;
+    loginAttemptKey = null;
+    loginPromptShown = false;
+    setPendingSession(null);
+  }
+  function capturePendingLogin(username, password) {
+    if (!username || !password) return;
+    const key = `${window.location.origin}|${username}|${password}`;
+    if (loginAttemptKey === key && pendingLogin) return;
+    loginAttemptKey = key;
+    loginPromptShown = false;
+    pendingLogin = { username, password, domain: currentSiteHost(), url: window.location.href, capturedAt: Date.now() };
+    setPendingSession(pendingLogin);
+    scheduleSuccessCheck(PWD_SUCCESS_CHECK_DELAY);
+  }
+  function scheduleSuccessCheck(delay) {
+    if (loginCheckTimer) clearTimeout(loginCheckTimer);
+    loginCheckTimer = setTimeout(() => {
+      loginCheckTimer = null;
+      if (!pendingLogin) return;
+      if (Date.now() - pendingLogin.capturedAt > PWD_CAPTURE_MAX_AGE) { clearPendingLogin(); return; }
+      if (inferLoginSuccess()) tryPromptSave(pendingLogin);
+      else scheduleSuccessCheck(PWD_SUCCESS_RECHECK_DELAY);
+    }, delay);
+  }
+  function tryPromptSave(captured) {
+    if (loginPromptShown) return;
+    loginPromptShown = true;
+    const fp = credentialFingerprint(captured.username, captured.password, captured.domain);
+    wasCredentialPrompted(fp, (already) => {
+      if (already) { clearPendingLogin(); return; }
+      markCredentialPrompted(fp); // 标记在弹卡前——取消也抑制
+      doPromptSave(captured);
+    });
+  }
+  async function doPromptSave(captured) {
+    const { username, password, domain, url } = captured;
+    const resp = await sendPwdRequest('pwd_list', { domain });
+    const entries = (resp && resp.ok && resp.entries) || [];
+    const existing = entries.find((e) => e.username === username);
+    let mode = 'save';
+    if (existing) {
+      // 已有同账号记录：**先比密码是否真的变了**，没变就静默跳过——
+      // 否则每次登录都问「更新登录信息？」，用户烦。
+      const cur = await sendPwdRequest('pwd_get', { id: existing.id });
+      const stored = (cur && cur.ok && cur.entry && cur.entry.password) || '';
+      if (stored && stored === password) {
+        clearPendingLogin();
+        return; // 一模一样，不打扰
+      }
+      mode = 'update';
+    }
+    showSaveConfirm(username, domain, password, mode, async (result) => {
+      if (!result) { clearPendingLogin(); return; }
+      const finalUsername = (result.username || username).trim();
+      const finalPassword = result.password || password;
+      if (!finalUsername) { clearPendingLogin(); return; }
+      const saveResp = await sendPwdRequest('pwd_save', { domain, username: finalUsername, password: finalPassword, url });
+      if (saveResp && saveResp.ok) {
+        // 先关弹框，再在右下角短暂提示「已保存」——用户确认后立刻收起，
+        // 不要停留在弹框上等 2 秒。离线保存（未连服务端）存的是本地缓存，
+        // 重连后由 background 自动补送，文案要说清楚免得用户以为同步完了。
+        closeSaveCard();
+        showSavedToast(saveResp.offline ? '已保存到本地，联网后自动同步' : '密码已保存');
+      }
+      else { setSaveStatus('保存失败：' + ((saveResp && saveResp.error) || '操作失败'), false); }
+    });
+    clearPendingLogin();
+  }
+
+  // 保存成功提示：独立 Shadow host，`all:initial` 隔离页面 CSS（与弹卡同款做法），
+  // 3 秒后自消。文案是固定串，无用户数据。
+  function showSavedToast(text) {
+    const host = document.createElement('div');
+    host.id = 'tmwd-pwd-toast';
+    host.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = '.toast{position:fixed;right:20px;bottom:20px;pointer-events:auto;'
+      + 'background:#18a058;color:#fff;font:600 13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;'
+      + 'padding:10px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(18,24,38,.24);'
+      + 'opacity:0;transform:translateY(6px);transition:opacity .18s ease,transform .18s ease;}'
+      + '.toast.on{opacity:1;transform:none;}';
+    const box = document.createElement('div');
+    box.className = 'toast';
+    box.textContent = text;
+    shadow.append(style, box);
+    (document.body || document.documentElement).appendChild(host);
+    requestAnimationFrame(() => box.classList.add('on'));
+    setTimeout(() => {
+      box.classList.remove('on');
+      setTimeout(() => host.remove(), 220);
+    }, 2600);
+  }
+
+  // --- 右下角保存弹卡（Shadow DOM，全部节点 createElement+textContent 防 XSS）---
+  let pwdCardHost = null;
+  let pwdCardEls = {};
+  let pwdCardOnConfirm = null;
+  let pwdCardAutoDismissTimer = null;
+  // 弹卡的「注销守卫」句柄。closeSaveCard 必须先 release，否则 SPA 重挂守卫
+  // 看到节点脱离文档会立刻挂回来——弹框点取消/保存都关不掉。
+  let pwdCardReleaseGuard = null;
+  function mountPwdCardHost() {
+    if (pwdCardHost && pwdCardHost.parentNode) return;
+    if (!pwdCardHost) {
+      pwdCardHost = document.createElement('div');
+      pwdCardHost.id = PWD_CARD_HOST_ID;
+      pwdCardHost.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+      const shadow = pwdCardHost.attachShadow({ mode: 'open' });
+      const style = document.createElement('style');
+      style.textContent = `
+        :host{ --tmwd-primary:#b45309; --tmwd-primary-hover:#92400e; --tmwd-primary-fg:#fff;
+          --tmwd-bg:#fff; --tmwd-fg:#0f172a; --tmwd-muted:#94a3b8; --tmwd-border:rgba(15,23,42,.10); --tmwd-border-strong:rgba(15,23,42,.22); }
+        @media (prefers-color-scheme: dark){ :host{ --tmwd-primary:#4ade80; --tmwd-primary-hover:#22c55e; --tmwd-primary-fg:#0d1117;
+          --tmwd-bg:#161b22; --tmwd-fg:#e6edf3; --tmwd-muted:#8b949e; --tmwd-border:rgba(240,246,252,.10); --tmwd-border-strong:rgba(240,246,252,.22); } }
+        @keyframes tmwd-pwd-slide{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+        .card{position:fixed;bottom:20px;right:20px;width:340px;max-width:calc(100vw - 40px);display:flex;flex-direction:column;gap:9px;
+          padding:16px 18px;background:var(--tmwd-bg);border:1px solid var(--tmwd-border);border-radius:14px;
+          box-shadow:0 12px 32px rgba(15,23,42,.20),0 4px 10px rgba(15,23,42,.08);pointer-events:auto;
+          font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:var(--tmwd-fg);animation:tmwd-pwd-slide .22s ease}
+        .title{font-weight:650;font-size:14px}
+        .domain{font-size:12px;color:var(--tmwd-muted)}
+        .flabel{display:block;font-size:12px;color:var(--tmwd-muted);margin-bottom:3px}
+        .input{width:100%;padding:7px 9px;border:1px solid var(--tmwd-border);border-radius:7px;background:var(--tmwd-bg);color:var(--tmwd-fg);font:inherit;font-size:13px;box-sizing:border-box}
+        .input:focus{outline:none;border-color:var(--tmwd-primary)}
+        .actions{display:flex;gap:8px;justify-content:flex-end;margin-top:2px}
+        .btn{padding:6px 14px;border-radius:8px;border:1px solid var(--tmwd-border);background:var(--tmwd-bg);color:var(--tmwd-fg);cursor:pointer;font:inherit;font-size:13px}
+        .btn:hover{border-color:var(--tmwd-border-strong)}
+        .btn.cancel{background:#f5f5f5}
+        @media (prefers-color-scheme: dark){ .btn.cancel{background:#21262d} }
+        .btn.ok{background:var(--tmwd-primary);color:var(--tmwd-primary-fg);border-color:var(--tmwd-primary)}
+        .btn.ok:hover{background:var(--tmwd-primary-hover)}
+        .btn:disabled{opacity:.5;cursor:not-allowed}
+        .status{font-size:12px;min-height:16px}
+        .status.err{color:#b91c1c}
+        .status.ok{color:var(--tmwd-primary)}
+      `;
+      shadow.appendChild(style);
+      const card = document.createElement('div'); card.className = 'card';
+      const title = document.createElement('div'); title.className = 'title'; card.appendChild(title);
+      const domainEl = document.createElement('div'); domainEl.className = 'domain'; card.appendChild(domainEl);
+      const ul = document.createElement('label'); ul.className = 'flabel'; ul.textContent = '用户名 / 账号名';
+      const ui = document.createElement('input'); ui.className = 'input'; ui.type = 'text'; ul.appendChild(ui); card.appendChild(ul);
+      const pl = document.createElement('label'); pl.className = 'flabel'; pl.textContent = '密码';
+      const pi = document.createElement('input'); pi.className = 'input'; pi.type = 'password'; pl.appendChild(pi); card.appendChild(pl);
+      const status = document.createElement('div'); status.className = 'status'; card.appendChild(status);
+      const actions = document.createElement('div'); actions.className = 'actions';
+      const cancel = document.createElement('button'); cancel.className = 'btn cancel'; cancel.textContent = '取消'; cancel.type = 'button';
+      const ok = document.createElement('button'); ok.className = 'btn ok'; ok.type = 'button';
+      actions.appendChild(cancel); actions.appendChild(ok); card.appendChild(actions);
+      shadow.appendChild(card);
+      pwdCardEls = { title, domain: domainEl, username: ui, password: pi, status, ok, cancel };
+      ui.addEventListener('input', () => { ok.disabled = !ui.value.trim(); });
+      cancel.addEventListener('click', () => closeSaveCard());
+      ok.addEventListener('click', () => {
+        if (ok.disabled) return;
+        const cb = pwdCardOnConfirm; pwdCardOnConfirm = null;
+        if (cb) cb({ username: ui.value.trim(), password: pi.value });
+      });
+      pi.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ok.click(); } });
+    }
+    document.documentElement.appendChild(pwdCardHost);
+    // SPA 重渲染 detach 后复用同一节点，输入值不丢。重复挂时先释放旧守卫避免累积。
+    if (pwdCardReleaseGuard) { try { pwdCardReleaseGuard(); } catch (_) {} pwdCardReleaseGuard = null; }
+    if (window.__tmwdMountGuard) pwdCardReleaseGuard = window.__tmwdMountGuard(() => pwdCardHost, mountPwdCardHost);
+  }
+  function showSaveConfirm(username, domain, password, mode, onConfirm) {
+    removeSuggestions();
+    mountPwdCardHost();
+    pwdCardEls.title.textContent = mode === 'update' ? '更新登录信息？' : '保存登录信息？';
+    pwdCardEls.domain.textContent = '域名：' + domain;
+    pwdCardEls.username.value = username || '';
+    pwdCardEls.password.value = password || '';
+    pwdCardEls.ok.textContent = mode === 'update' ? '更新' : '保存';
+    pwdCardEls.ok.disabled = !String(username || '').trim();
+    pwdCardEls.status.textContent = '';
+    pwdCardEls.status.className = 'status';
+    pwdCardOnConfirm = onConfirm;
+    try { pwdCardEls.username.focus(); pwdCardEls.username.select(); } catch (_) {}
+    if (pwdCardAutoDismissTimer) clearTimeout(pwdCardAutoDismissTimer);
+    pwdCardAutoDismissTimer = setTimeout(() => { if (pwdCardHost && pwdCardHost.parentNode) closeSaveCard(true); }, 30000);
+  }
+  function setSaveStatus(msg, isOk) {
+    if (!pwdCardEls.status) return;
+    pwdCardEls.status.textContent = msg || '';
+    pwdCardEls.status.className = 'status ' + (isOk ? 'ok' : 'err');
+    if (!isOk && pwdCardEls.ok) pwdCardEls.ok.disabled = false; // 失败允许重试
+  }
+  function closeSaveCard(autoDismissed) {
+    if (pwdCardAutoDismissTimer) { clearTimeout(pwdCardAutoDismissTimer); pwdCardAutoDismissTimer = null; }
+    // 先注销重挂守卫，否则移除节点会触发守卫把它挂回来——弹框关不掉的根因。
+    if (pwdCardReleaseGuard) { try { pwdCardReleaseGuard(); } catch (_) {} pwdCardReleaseGuard = null; }
+    if (pwdCardHost && pwdCardHost.parentNode) pwdCardHost.parentNode.removeChild(pwdCardHost);
+    if (autoDismissed && pwdCardOnConfirm) { const cb = pwdCardOnConfirm; pwdCardOnConfirm = null; cb(null); }
+    else pwdCardOnConfirm = null;
+  }
+
+  // --- 候选下拉 + 随机生成（同时只存在一个下拉）---
+  let suggestHost = null;
+  let suppressSuggestUntil = 0;
+  let suggestSeq = 0;
+  let suggestTargetInput = null;
+  function removeSuggestions() {
+    suggestSeq++; // 让在途回调失效
+    if (suggestHost && suggestHost.parentNode) suggestHost.parentNode.removeChild(suggestHost);
+    suggestHost = null;
+  }
+  function setInputValue(input, value) {
+    if (!input) return;
+    const proto = input.constructor && input.constructor.prototype;
+    const setter = (proto && Object.getOwnPropertyDescriptor(proto, 'value') || {}).set
+      || (Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value') || {}).set;
+    if (setter) setter.call(input, value); else input.value = value;
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: value }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  // 站点标识用 location.host（含非默认端口）而非 hostname——否则
+  // 127.0.0.1:7890 与 127.0.0.1:8080 会被当成同一站点，密码互相串台。
+  // 默认端口（http:80 / https:443）在 location.host 里本就省略，故正常站点不受影响。
+  function currentSiteHost() {
+    const host = String(window.location.host || '').toLowerCase();
+    return host || String(window.location.hostname || '').toLowerCase();
+  }
+  function normalizeHost(value) {
+    const s = String(value || '').trim().replace(/^[a-z]+:\/\//i, '').replace(/^www\./i, '');
+    const i = s.indexOf('/');
+    // 去掉默认端口，让 example.com:443 与 example.com 视为同一站点
+    return (i >= 0 ? s.slice(0, i) : s).toLowerCase().replace(/:(80|443)$/, '');
+  }
+  // 端口拆出来：sub.example.com:8080 → ['sub.example.com', '8080']
+  function splitHostPort(value) {
+    const s = normalizeHost(value);
+    const i = s.lastIndexOf(':');
+    if (i < 0) return [s, ''];
+    return [s.slice(0, i), s.slice(i + 1)];
+  }
+  function matchesCurrentDomain(pwdDomain) {
+    const a = normalizeHost(pwdDomain), b = normalizeHost(currentSiteHost());
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // 子域放宽仅在端口一致时才适用，否则 a.com:8080 会匹配到 a.com:9090
+    const [aHost, aPort] = splitHostPort(a);
+    const [bHost, bPort] = splitHostPort(b);
+    if (aPort !== bPort) return false;
+    return aHost.endsWith('.' + bHost) || bHost.endsWith('.' + aHost);
+  }
+  function positionDropdown(list, inputElement) {
+    if (!list || !inputElement) return;
+    const r = inputElement.getBoundingClientRect();
+    const w = Math.min(360, Math.max(220, r.width));
+    const spaceBelow = window.innerHeight - r.bottom;
+    const showBelow = spaceBelow >= 220 || spaceBelow >= window.innerHeight - r.top;
+    list.style.left = r.left + 'px';
+    list.style.width = w + 'px';
+    if (showBelow) { list.style.top = (r.bottom + 4) + 'px'; list.style.bottom = 'auto'; }
+    else { list.style.top = 'auto'; list.style.bottom = (window.innerHeight - r.top + 4) + 'px'; }
+  }
+  function createSuggestHost() {
+    removeSuggestions();
+    const host = document.createElement('div');
+    host.id = PWD_SUGGEST_HOST_ID;
+    host.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .list{position:fixed;pointer-events:auto;background:#fff;color:#0f172a;border:1px solid rgba(15,23,42,.12);
+        border-radius:10px;box-shadow:0 10px 26px rgba(15,23,42,.18);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+        max-height:260px;overflow-y:auto;min-width:220px}
+      @media (prefers-color-scheme: dark){ .list{background:#161b22;color:#e6edf3;border-color:rgba(240,246,252,.12)} }
+      .item{padding:8px 12px;cursor:pointer;display:flex;flex-direction:column;gap:2px}
+      .item:hover{background:rgba(180,83,9,.08)}
+      @media (prefers-color-scheme: dark){ .item:hover{background:rgba(74,222,128,.12)} }
+      .item+.item{border-top:1px solid rgba(15,23,42,.06)}
+      .u{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .h{font-size:11px;color:#94a3b8}
+    `;
+    shadow.appendChild(style);
+    const list = document.createElement('div'); list.className = 'list';
+    shadow.appendChild(list);
+    document.documentElement.appendChild(host);
+    suggestHost = host;
+    return list;
+  }
+  function fillLoginForm(username, password) {
+    let scope = findLoginScope();
+    if (!scope && suggestTargetInput) {
+      const p = findPasswordFieldFor(suggestTargetInput);
+      if (p) scope = { username: suggestTargetInput, password: p };
+    }
+    if (!scope) return false;
+    if (scope.username) setInputValue(scope.username, username);
+    if (scope.password) setInputValue(scope.password, password);
+    return true;
+  }
+  function maybeShowSuggestions(input) {
+    if (Date.now() < suppressSuggestUntil) return;
+    const scope = findLoginScope();
+    const passwordInput = findPasswordFieldFor(input) || (scope && scope.username === input ? scope.password : null);
+    const strict = isUsernameInput(input);
+    const relaxed = isCandidateUsernameInput(input) && !!passwordInput;
+    if (!strict && !relaxed) { removeSuggestions(); return; }
+    suggestTargetInput = input;
+    const seq = ++suggestSeq;
+    sendPwdRequest('pwd_list', { domain: currentSiteHost() }).then((resp) => {
+      if (seq !== suggestSeq || document.activeElement !== input) return;
+      let entries = (resp && resp.ok && resp.entries) || [];
+      const finish = (list) => {
+        const q = String(input.value || '').trim().toLowerCase();
+        if (q) list = list.filter((e) => String(e.username || '').toLowerCase().includes(q));
+        renderSuggestions(list, input, passwordInput);
+      };
+      if (entries.length) { finish(entries); return; }
+      // 精确域无果 → 全量查 + 客户端归一化匹配
+      sendPwdRequest('pwd_list', {}).then((r2) => {
+        if (seq !== suggestSeq || document.activeElement !== input) return;
+        finish(((r2 && r2.ok && r2.entries) || []).filter(matchesCurrentDomain));
+      });
+    });
+  }
+  function renderSuggestions(entries, input, passwordInput) {
+    if (!entries.length) { removeSuggestions(); return; }
+    const mode = passwordInput ? 'full' : 'username-only';
+    const list = createSuggestHost();
+    for (const entry of entries) {
+      const item = document.createElement('div'); item.className = 'item';
+      const u = document.createElement('div'); u.className = 'u'; u.textContent = entry.username || ''; item.appendChild(u);
+      const h = document.createElement('div'); h.className = 'h'; h.textContent = mode === 'full' ? '点击填充' : '点击填入账号'; item.appendChild(h);
+      item.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+      item.addEventListener('click', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        suppressSuggestUntil = Date.now() + 600;
+        removeSuggestions();
+        if (mode === 'username-only') { setInputValue(input, entry.username || ''); return; }
+        sendPwdRequest('pwd_get', { id: entry.id }).then((r) => {
+          if (r && r.ok && r.entry) fillLoginForm(entry.username || '', r.entry.password || '');
+        });
+      });
+      list.appendChild(item);
+    }
+    positionDropdown(list, input);
+  }
+  function renderGeneratePreview(passwordInput, pwd) {
+    recordGeneratedPassword(pwd); // 每次预览即记录，用户没点「使用」也能回 popup 找回
+    const list = createSuggestHost();
+    const prev = document.createElement('div'); prev.className = 'item';
+    const code = document.createElement('div'); code.className = 'u'; code.textContent = pwd; prev.appendChild(code);
+    const useIt = document.createElement('div'); useIt.className = 'h'; useIt.textContent = '点击使用此密码'; prev.appendChild(useIt);
+    prev.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+    prev.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      suppressSuggestUntil = Date.now() + 600;
+      removeSuggestions();
+      setInputValue(passwordInput, pwd);
+    });
+    list.appendChild(prev);
+    const regen = document.createElement('div'); regen.className = 'item';
+    const rl = document.createElement('div'); rl.className = 'u'; rl.textContent = '🔄 重新生成'; regen.appendChild(rl);
+    regen.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+    regen.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      renderGeneratePreview(passwordInput, (typeof tmwdGeneratePassword === 'function') ? tmwdGeneratePassword(16) : '');
+    });
+    list.appendChild(regen);
+    positionDropdown(list, passwordInput);
+  }
+  function showGenerateDropdown(passwordInput) {
+    const list = createSuggestHost();
+    const item = document.createElement('div'); item.className = 'item';
+    const u = document.createElement('div'); u.className = 'u'; u.textContent = '🎲 生成随机密码'; item.appendChild(u);
+    item.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+    item.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      renderGeneratePreview(passwordInput, (typeof tmwdGeneratePassword === 'function') ? tmwdGeneratePassword(16) : '');
+    });
+    list.appendChild(item);
+    positionDropdown(list, passwordInput);
+  }
+
+  // --- 请求助手（仿 sendChat：reqId 多路复用 + 12s 超时）---
+  const pwdReqListeners = new Map(); // reqId -> cb(data)
+  function sendPwdRequest(cmd, payload) {
+    return new Promise((resolve) => {
+      const reqId = 'pwd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; pwdReqListeners.delete(reqId); resolve(v); } };
+      pwdReqListeners.set(reqId, (data) => {
+        if (!data) return done({ ok: false, error: '操作失败' });
+        if (data.type === 'pwd_error') return done({ ok: false, error: data.message || '操作失败' });
+        if (data.type === 'pwd_list_result') return done({ ok: true, entries: data.entries || [], offline: !!data.offline });
+        if (data.type === 'pwd_get_result') return done({ ok: true, entry: data.entry || null, offline: !!data.offline });
+        if (data.type === 'pwd_save_result') return done({ ok: true, entry: data.entry || null, offline: !!data.offline });
+        if (data.type === 'pwd_delete_result') return done({ ok: true, id: data.id, offline: !!data.offline });
+        done({ ok: false, error: '操作失败' });
+      });
+      chrome.runtime.sendMessage({ cmd, reqId, ...payload }, (resp) => {
+        if (!resp || !resp.ok) done({ ok: false, error: (resp && resp.error) || '连接未就绪，请检查 Ai Lubricant 服务与客户端 Token' });
+      });
+      setTimeout(() => done({ ok: false, error: '请求超时，请稍后重试' }), 12000);
+    });
+  }
+
+  // --- 捕获触发（submit / 登录按钮点击 / 密码框回车）---
+  document.addEventListener('submit', (e) => {
+    if (e.target && e.target.tagName === 'FORM') {
+      const scope = findLoginScope();
+      if (scope && scope.password && e.target.contains(scope.password)) {
+        const { username, password } = getFormData(scope);
+        removeSuggestions(); capturePendingLogin(username, password);
+      }
+    }
+  }, true);
+  document.addEventListener('click', (e) => {
+    const target = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a, [role="button"]') : null;
+    if (looksLikeLoginButton(target)) {
+      const scope = findLoginScope();
+      if (scope) {
+        const { username, password } = getFormData(scope);
+        if (password) { removeSuggestions(); capturePendingLogin(username, password); }
+      }
+    }
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const scope = findLoginScope();
+    if (scope && scope.password && e.target === scope.password) {
+      const { username, password } = getFormData(scope);
+      removeSuggestions(); capturePendingLogin(username, password);
+    }
+  }, true);
+
+  // --- 候选 / 生成下拉触发 ---
+  document.addEventListener('focus', (e) => {
+    const t = e.target;
+    if (!t || t.tagName !== 'INPUT') return;
+    if (isUsernameInput(t)) { maybeShowSuggestions(t); return; }
+    if (isPasswordInput(t)) showGenerateDropdown(t);
+  }, true);
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t && t.tagName === 'INPUT' && isUsernameInput(t) && suggestHost) maybeShowSuggestions(t);
+  }, true);
+  document.addEventListener('mousedown', (e) => {
+    if (suggestHost && e.composedPath && !e.composedPath().includes(suggestHost)) removeSuggestions();
+  }, true);
+
+  // 启动时读回待存登录态（跨整页跳转场景）
+  loadPendingSession((stored) => {
+    if (stored && stored.capturedAt && (Date.now() - stored.capturedAt) <= PWD_CAPTURE_MAX_AGE) {
+      pendingLogin = stored;
+      loginAttemptKey = null;
+      scheduleSuccessCheck(PWD_SUCCESS_CHECK_DELAY + 800);
+    } else if (stored) {
+      clearPendingLogin();
+    }
+  });
+
+  // 服务端回帧：按 reqId 派发给等待中的请求
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.cmd !== 'pwd_frame' || !msg.data) return;
+    const cb = pwdReqListeners.get(String(msg.data.reqId));
+    if (cb) cb(msg.data);
+  });
+
+  // 截图隐藏：与面板的监听共存，这里不 sendResponse / 不 return true（面板拥有响应权）。
+  // 弹卡含明文账号名 + 真实密码框，Page.captureScreenshot 会把 Shadow DOM 合进 base64
+  // 回传 agent，必须隐藏。
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg) return;
+    const hide = msg.cmd === 'hide_panel_for_screenshot';
+    const show = msg.cmd === 'show_panel_after_screenshot';
+    if (!hide && !show) return;
+    for (const el of [pwdCardHost, suggestHost]) if (el) el.style.display = hide ? 'none' : '';
+  });
+})();
 })();
 
 // --- 网页侧 Agent 对话面板 ---
@@ -324,11 +994,72 @@ async function handle(el) {
   }
 
   // 接收 background 转发的对话回帧。
+  // 两类帧：
+  //  - 一次性应答（reqId）：chat_agents / chat_send_ok / chat_load_conversation …
+  //  - 会话广播（conversationId、无 reqId）：agent 一轮运行的实时事件。它们由服务端
+  //    按会话扇给所有正在看它的标签页——「发起方」不再有特权，谁订阅谁看到同一条序列。
+  // 面板自己维护「我现在在看哪条会话」，只消费它。
+  let _watchedConvId = '';
+  let _liveSink = null; // 当前活跃的流处理（发起的那轮 / 载入后待续看的尾消息）
+
+  function setWatchedConversation(convId) {
+    const next = String(convId || '');
+    if (next === _watchedConvId) return;
+    const prev = _watchedConvId;
+    _watchedConvId = next;
+    // 退订/订阅都尽力而为：SW 不在时静默失败，重连广播会再触发一次 watch。
+    if (prev) {
+      try { chrome.runtime.sendMessage({ cmd: 'chat_unwatch', conversationId: prev }, () => { void chrome.runtime.lastError; }); } catch (_) { /* ignore */ }
+    }
+    if (next) {
+      try { chrome.runtime.sendMessage({ cmd: 'chat_watch', conversationId: next }, () => { void chrome.runtime.lastError; }); } catch (_) { /* ignore */ }
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.cmd !== 'chat_frame' || !msg.data) return;
+    // 服务端主动推的「可操作 agent 变了」：无 reqId，不进 reqListeners 派发，
+    // 直接刷新面板列表（服务端改了 cdp_client 的 agent_ids 后不必重开面板）。
+    if (msg.data.type === 'chat_agents_changed') {
+      void onAgentsChanged();
+      return;
+    }
+    // 会话广播：conversationId 无 reqId 的实时事件交给当前流；只看正在看的那条。
+    if (msg.data.type === 'chat_event' && msg.data.conversationId && !msg.data.reqId) {
+      if (String(msg.data.conversationId) !== _watchedConvId) return;
+      const ev = msg.data.event;
+      if (!ev) return;
+      if (!_liveSink) _liveSink = ensureLiveSink();
+      if (!_liveSink) return;
+      _liveSink(ev);
+      if (ev.type === 'done' || ev.type === 'error' || ev.type === 'aborted') _liveSink = null;
+      return;
+    }
     const cb = reqListeners.get(String(msg.data.reqId));
     if (cb) cb(msg.data);
   });
+
+  // 没有主动 sink 时（刚载入历史、服务端已在跑），尾条 assistant 若还是 streaming，
+  // 就把历史消息对象接到流上续看——与「重载后续看」是同一条路径，只是事件实时了。
+  function ensureLiveSink() {
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.role === 'assistant' && last.status === 'streaming') {
+      return makeStreamHandler(last);
+    }
+    return null;
+  }
+
+  // agent 列表变更后的就地刷新：picker 开着就重渲染；当前选中的 agent 已被移除
+  // 就清空选择退回 picker（否则会对着一个已不可用的 agent 发消息）。
+  async function onAgentsChanged() {
+    if (!state.open) return;
+    await refreshAgents();
+    if (state.view === 'picker') { showPicker(); return; }
+    if (state.selectedAgent && !state.agents.some((a) => a.id === state.selectedAgent)) {
+      state.selectedAgent = null;
+      showPicker();
+    }
+  }
 
   // 接收 SW 主动推送的桥接状态：连上/断开/认证失败时 background 广播，
   // 徽标实时跟上，无需刷新页面或点徽标才重查。
@@ -402,6 +1133,9 @@ async function handle(el) {
         } else if (frame.type === 'chat_aborted') {
           onEvent({ type: 'aborted' });
           done({ type: 'aborted' });
+        } else if (frame.type === 'chat_send_ok') {
+          // 发送受理：本轮事件改由会话泵按 conversationId 广播，这里只回执受理结果。
+          done({ conversationId: frame.conversationId || '', assistantMessageId: frame.assistantMessageId });
         } else if (frame.type === 'chat_agents') {
           done(frame.agents || []);
         } else if (frame.type === 'chat_models') {
@@ -915,7 +1649,7 @@ async function handle(el) {
     shadow.getElementById('close').addEventListener('click', () => togglePanel(false));
     shadow.getElementById('drawerClose').addEventListener('click', () => toggleDrawer(false));
     shadow.getElementById('clearChat').addEventListener('click', () => { if (!state.sending) startFreshSession(); });
-    els.switchAgent.addEventListener('click', () => { if (!state.sending) showPicker(); });
+    els.switchAgent.addEventListener('click', () => { if (!state.sending) showPicker(true); });
     els.send.addEventListener('click', onSend);
     const autoGrow = () => { const t = els.input; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 150) + 'px'; };
     els.input.addEventListener('input', autoGrow);
@@ -1189,10 +1923,15 @@ async function handle(el) {
   }
 
   // 首屏：正文区渲染 agent 卡片列表；隐藏输入区。
-  function showPicker() {
+  // refresh=true（切换 Agent 按钮）时先重拉一次：服务端刚改过该客户端的可控制
+  // agent 列表，面板开着时内存里的 state.agents 是旧的，不重拉就永远显示旧列表。
+  async function showPicker(refresh) {
     state.view = 'picker';
     if (els.footer) els.footer.style.display = 'none';
     els.body.innerHTML = '';
+    if (refresh) {
+      try { await refreshAgents(); } catch (_) { /* 拉不到就用现有列表渲染 */ }
+    }
     const wrap = document.createElement('div');
     wrap.className = 'picker';
     const head = document.createElement('div'); head.className = 'picker-head'; head.textContent = '选择一个 Agent';
@@ -1503,11 +2242,12 @@ async function handle(el) {
   function renderApprovalCard(approval) {
     const card = document.createElement('div');
     card.className = 'approval-card' + (approval.state === 'pending' || approval.state === 'resolving' ? ' open' : '');
+    const isFileWrite = approval.toolName === 'file_write' || approval.toolName === 'file_patch';
     const head = document.createElement('div');
     head.className = 'ac-head';
     head.innerHTML =
       '<span class="ac-icon">' + els.ICON.shield + '</span>' +
-      '<span class="ac-name">代码执行审批</span>' +
+      '<span class="ac-name">' + (isFileWrite ? '文件写入审批' : '代码执行审批') + '</span>' +
       '<span class="ac-state ' + (approval.state || 'pending') + '"></span>';
     const stateLabel = {
       pending: '待裁决', resolving: '提交中…', allowed: '已允许',
@@ -1524,22 +2264,67 @@ async function handle(el) {
       msg.textContent = approval.message;
       body.appendChild(msg);
     }
-    // 逐条展示要执行的代码，让人核对后再放行。
-    const runs = Array.isArray(approval.runs) ? approval.runs : [];
-    for (const r of runs) {
-      const lang = String((r && r.type) || 'code');
-      const code = String((r && r.code) || '');
-      const wrap = document.createElement('div');
-      wrap.className = 'ac-run';
-      const tag = document.createElement('div');
-      tag.className = 'tc-label';
-      tag.textContent = lang;
-      const block = document.createElement('pre');
-      block.className = 'ac-code';
-      block.textContent = code;
-      wrap.appendChild(tag);
-      wrap.appendChild(block);
-      body.appendChild(wrap);
+    if (isFileWrite) {
+      // 越界写入：逐条给出「写到哪、为什么越界、写的是什么」，人核对完再放行。
+      const writes = Array.isArray(approval.writes) ? approval.writes : [];
+      for (const w of writes) {
+        const wrap = document.createElement('div');
+        wrap.className = 'ac-run';
+        const tag = document.createElement('div');
+        tag.className = 'tc-label';
+        tag.textContent = String((w && w.tool) || 'file_write') + '：' + String((w && w.path) || '')
+          + '（越界：' + String((w && w.reason) || '未知') + '）';
+        wrap.appendChild(tag);
+        if (w && w.tool === 'file_patch') {
+          const before = document.createElement('div');
+          before.className = 'ac-msg';
+          before.textContent = '替换前 ' + String(w.old_bytes || 0) + 'B sha256:' + String(w.old_sha256 || '')
+            + (w.old_truncated ? '（预览已截断）' : '');
+          wrap.appendChild(before);
+          const oldBlock = document.createElement('pre');
+          oldBlock.className = 'ac-code';
+          oldBlock.textContent = String(w.old_preview || '');
+          wrap.appendChild(oldBlock);
+          const after = document.createElement('div');
+          after.className = 'ac-msg';
+          after.textContent = '替换后 ' + String(w.new_bytes || 0) + 'B sha256:' + String(w.new_sha256 || '')
+            + (w.new_truncated ? '（预览已截断）' : '');
+          wrap.appendChild(after);
+          const newBlock = document.createElement('pre');
+          newBlock.className = 'ac-code';
+          newBlock.textContent = String(w.new_preview || '');
+          wrap.appendChild(newBlock);
+        } else if (w) {
+          const meta = document.createElement('div');
+          meta.className = 'ac-msg';
+          meta.textContent = String(w.mode || 'overwrite') + ' · ' + String(w.bytes || 0) + 'B sha256:'
+            + String(w.content_sha256 || '') + (w.truncated ? '（预览已截断）' : '');
+          wrap.appendChild(meta);
+          const block = document.createElement('pre');
+          block.className = 'ac-code';
+          block.textContent = String(w.preview || '');
+          wrap.appendChild(block);
+        }
+        body.appendChild(wrap);
+      }
+    } else {
+      // 逐条展示要执行的代码，让人核对后再放行。
+      const runs = Array.isArray(approval.runs) ? approval.runs : [];
+      for (const r of runs) {
+        const lang = String((r && r.type) || 'code');
+        const code = String((r && r.code) || '');
+        const wrap = document.createElement('div');
+        wrap.className = 'ac-run';
+        const tag = document.createElement('div');
+        tag.className = 'tc-label';
+        tag.textContent = lang;
+        const block = document.createElement('pre');
+        block.className = 'ac-code';
+        block.textContent = code;
+        wrap.appendChild(tag);
+        wrap.appendChild(block);
+        body.appendChild(wrap);
+      }
     }
     card.appendChild(body);
 
@@ -1706,6 +2491,14 @@ async function handle(el) {
       }
       if (ev.type === 'content') {
         const txt = ev.text || '';
+        // 快照-增量对齐：快照里的 collected_content 永远是权威前缀。晚加入的观察者
+        // 载入历史后可能收到中途重叠的增量，offset < 当前长度 = 已含 → 跳过；
+        // 缺口（>）→ 错过中间段，整页重拉一次对齐。
+        if (ev.offset !== undefined) {
+          const cur = (assistant.content || '').length;
+          if (ev.offset < cur) return;
+          if (ev.offset > cur) { void refreshCurrentSession(); return; }
+        }
         assistant.content = (assistant.content || '') + txt;
         const last = assistant.parts[assistant.parts.length - 1];
         if (last && last.type === 'text') {
@@ -1784,7 +2577,7 @@ async function handle(el) {
         assistant.retryHint = retryHintText(ev);
         renderMessages();
       } else if (ev.type === 'confirmation_required') {
-        // 服务端 code_run 的一次性审批：弹卡让人核对代码并放行/拒绝。
+        // 服务端一次性审批：code_run 弹代码、file_write 弹越界写入的文件与正文。
         // 本轮 agent 会 await 裁决，裁决后才继续吐事件，所以卡片必须可操作。
         const cid = ev.confirmation_id;
         if (cid) {
@@ -1794,7 +2587,9 @@ async function handle(el) {
             const approval = {
               confirmationId: cid,
               commandHash: ev.command_hash || '',
+              toolName: ev.tool_name || 'code_run',
               runs: Array.isArray(meta.runs) ? meta.runs : [],
+              writes: Array.isArray(meta.writes) ? meta.writes : [],
               message: ev.message || '',
               expiresAt: Number(ev.expires_at) || 0,
               state: 'pending', // pending → resolving → allowed / denied / expired
@@ -1864,7 +2659,16 @@ async function handle(el) {
   // 发一轮 chat_send。onSend 与「没有会话可重试」时的 onRetry 共用：后者要重发
   // 原来那句 user 文本，参数必须和首发完全一致，否则重试会换掉模型/模式。
   function dispatchTurn(text, assistant) {
-    sendChat('chat_send', {
+    // 发送与受理已分离：sendChat 只等 chat_send_ok 这一帧回执；本轮事件由会话泵
+    // 按 conversationId 广播，经 _liveSink 喂进同一个 handler（终止帧后自动摘 sink）。
+    const handler = makeStreamHandler(assistant);
+    const route = (ev) => {
+      if (!ev) return;
+      handler(ev);
+      if (ev.type === 'done' || ev.type === 'error' || ev.type === 'aborted') _liveSink = null;
+    };
+    _liveSink = route;
+    void sendChat('chat_send', {
       agentId: state.selectedAgent,
       content: text,
       conversationId: state.conversationId,
@@ -1875,7 +2679,19 @@ async function handle(el) {
       mode: state.mode,
       goalObjective: state.goalObjective,
       goalBudgetMinutes: state.goalBudgetMinutes,
-    }, makeStreamHandler(assistant));
+    }, route).then((ack) => {
+      // 受理前就失败（409/无权/桥接断）→ sendChat 已把 error 喂给 route 收尾；
+      // 这里不改会话与订阅。
+      if (!ack || ack.type === 'error' || ack.conversationId === undefined) return;
+      const convId = String(ack.conversationId || state.conversationId || '');
+      if (convId) {
+        if (convId !== state.conversationId) {
+          state.conversationId = convId;
+          writePanelState({ conversationId: convId, agentId: state.selectedAgent });
+        }
+        setWatchedConversation(convId);
+      }
+    });
   }
 
   // 停止按钮：取消正在跑的一轮。服务端链路是 chat_abort → sse_gateway
@@ -1940,10 +2756,25 @@ async function handle(el) {
   //   于是按钮点了没有任何请求发出。
   // - 桥接断开/SW 刚被唤醒：先等重连再继续（waitForBridgeReady），否则这次点击会被
   //   「连接未就绪」吃掉——面板上表现为「点了重试没反应」，只能再点一次碰运气。
+  //
+  // 重试链路的两个超时。sendChat 只在回帧到达时 resolve，桥接半死时它永久挂起：
+  // 一次挂起就把 state.sending 锁在 true，之后点重试被首个守卫静默吃掉，面板表现
+  // 成「点了没反应」。查询类请求一次往返就该回来；重试流只卡「首个事件」——一旦有
+  // 事件到达就是正常长流，agent 跑多久都行。
+  const RETRY_QUERY_TIMEOUT_MS = 8000;
+  const RETRY_FIRST_FRAME_TIMEOUT_MS = 45000;
   let _bridgeRetryWaiting = false;
+
   async function onRetry(message) {
-    if (state.sending || !message || _bridgeRetryWaiting) return;
-    if (message.role !== 'assistant' || message.status !== 'error') return;
+    // 每个提前返回都写 hint：这个按钮原先有一批静默 return，用户看到的就是「点了
+    // 没反应」，连为什么都不知道。
+    if (!message) return;
+    if (_bridgeRetryWaiting) { els.hint.textContent = '正在等待桥接重连…'; return; }
+    if (state.sending) { els.hint.textContent = '正在执行中，请等本轮结束再重试'; return; }
+    if (message.role !== 'assistant' || message.status !== 'error') {
+      els.hint.textContent = '这条消息已不是失败态，无需重试';
+      return;
+    }
     const convAtClick = state.conversationId;
 
     // 桥接未连上：等重连后续跑这次重试，等待期间 hint 提示；面板关闭/用户先发了
@@ -1951,11 +2782,16 @@ async function handle(el) {
     // 60s 上限：Chrome ≥120 把 chrome.alarms 最小间隔钳到 30s，SW 挂起后的
     // probe 重连一个周期就要 ~30s，30s 上限会在重连前一瞬超时。
     if (!(await bridgeConnected())) {
-      if (_bridgeRetryWaiting) return;
       _bridgeRetryWaiting = true;
       els.hint.textContent = '桥接连接断开，等待重连后自动重试…';
-      const ready = await waitForBridgeReady(60000);
-      _bridgeRetryWaiting = false;
+      let ready = false;
+      try {
+        ready = await waitForBridgeReady(60000);
+      } finally {
+        // try/finally：等待期间任何异常都不能让这个标志永久留真，否则之后每次点击
+        // 都在上面的守卫里静默返回，按钮彻底变摆设。
+        _bridgeRetryWaiting = false;
+      }
       if (!state.open || state.sending || state.conversationId !== convAtClick) { els.hint.textContent = ''; return; }
       if (!ready) {
         els.hint.textContent = '桥接连接未恢复，请稍后再点重试';
@@ -1980,7 +2816,17 @@ async function handle(el) {
     // live 消息是前端对象没有真实 id：回查会话，取后端最后一条 error assistant 的 id。
     let messageId = message.id;
     if (messageId == null) {
-      const data = await sendChat('chat_load_conversation', { conversationId: state.conversationId }, () => {});
+      els.hint.textContent = '正在查询可重试的消息…';
+      // 回查是「一次往返」请求，加超时：桥接半死时 sendChat 永不 resolve，这个 await
+      // 会永久挂起，界面上一点变化都没有（就是「点了没反应」）。null = 超时。
+      const data = await Promise.race([
+        sendChat('chat_load_conversation', { conversationId: state.conversationId }, () => {}),
+        new Promise((r) => setTimeout(() => r(null), RETRY_QUERY_TIMEOUT_MS)),
+      ]);
+      if (data === null) {
+        els.hint.textContent = '会话回查超时（桥接未响应），请稍后再点重试';
+        return;
+      }
       // 回查失败（桥接抖动/服务端 5xx）与「确实没有可重试的消息」要分开：
       // 前者把原因写进 hint，别再误导成「找不到可重试的消息」。
       if (data && data.type === 'error') {
@@ -1995,10 +2841,27 @@ async function handle(el) {
       message.id = messageId;
     }
     resetForRetry(message);
+    els.hint.textContent = '已发起重试，等待响应…';
+    // 看门狗只盯「首个事件」：桥接半死时一个事件都到不了，sendChat 永不 resolve，
+    // state.sending 卡死、面板锁住。首个事件一到就撤销，之后是正常长流。
+    const handler = makeStreamHandler(message);
+    let watchdog = setTimeout(() => {
+      watchdog = null;
+      if (!state.sending || message.status !== 'streaming') return;
+      finalizeAssistant(message, 'error');
+      message.status = 'error';
+      message.parts.push({ type: 'text', text: '重试请求超时（桥接未响应），请稍后再试' });
+      setSending(false);
+      renderMessages();
+      els.hint.textContent = '重试请求超时，请稍后再点重试';
+    }, RETRY_FIRST_FRAME_TIMEOUT_MS);
     sendChat('chat_retry', {
       conversationId: state.conversationId,
       messageId,
-    }, makeStreamHandler(message));
+    }, (ev) => {
+      if (watchdog !== null) { clearTimeout(watchdog); watchdog = null; els.hint.textContent = ''; }
+      handler(ev);
+    });
   }
 
   // 手动拉一次当前会话最新状态（重载后接管进行中回复时用）。不动会话/agent 选择，
@@ -2007,6 +2870,7 @@ async function handle(el) {
     const convId = state.conversationId;
     if (!convId || state.sending) return;
     stopStreamWatch();
+    _liveSink = null; // 整页替换后旧消息对象不再是消息流尾条，sink 由 ensureLiveSink 重建
     const data = await sendChat('chat_load_conversation', { conversationId: convId }, () => {});
     if (state.conversationId !== convId || state.sending) return;
     if (data && data.type === 'error') {
@@ -2063,6 +2927,8 @@ async function handle(el) {
     state.messages = [];
     state.lastUsage = null;
     writePanelState({ conversationId: '' });
+    _liveSink = null;
+    setWatchedConversation('');
     setSending(false);
     renderMessages();
     renderUsage();
@@ -2250,6 +3116,10 @@ async function handle(el) {
     }
     state.conversationId = data.conversation.id || convId;
     writePanelState({ conversationId: state.conversationId, agentId: state.selectedAgent });
+    // 切到这条会话 = 换订阅：先摘旧 sink（历史已整体替换，旧对象不再是消息流尾条），
+    // 再向服务端登记观察者；若本轮仍在跑，尾条 streaming 消息会被 ensureLiveSink 接上。
+    _liveSink = null;
+    setWatchedConversation(state.conversationId);
     // Agent 跟随会话，避免历史会话与当前所选 agent 错配；换 agent 要重拉模型列表。
     if (data.conversation.agent_id && state.agents.some(a => a.id === data.conversation.agent_id)) {
       if (state.selectedAgent !== data.conversation.agent_id) {

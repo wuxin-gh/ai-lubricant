@@ -1,5 +1,7 @@
 // background.js - Ai Lubricant 浏览器助手
 try { importScripts('config.js'); } catch (_) {}
+// 密码管理器本地缓存（离线读写 + AES-GCM 静态加密），只在 SW 里用。
+try { importScripts('pwd_cache.js'); } catch (_) {}
 
 // 聊天面板按 tabId 存的会话恢复状态（cdpPanel:<tabId>）要给 content script 读写，
 // session storage 默认只允许扩展页面访问，这里放开到 untrusted contexts。
@@ -146,6 +148,11 @@ async function handleExtMessage(msg, sender) {
     };
     await chrome.storage.local.set(nextConfig);
     await chrome.storage.local.remove('bridgeToken');
+    // 换了客户端 token = 换了服务端 owner，上一个账号的密码缓存必须清掉，
+    // 否则离线时会把别人的密码填进表单。
+    if (nextConfig.clientToken !== bridgeConfig.clientToken) {
+      try { await pwdCacheClear(); } catch (_) { /* 缓存不可用则无需清 */ }
+    }
     reprovisionRequired = !nextConfig.clientToken;
     await loadBridgeConfig();
     authError = null;
@@ -183,6 +190,9 @@ async function handleExtMessage(msg, sender) {
         }
         const tab = await chrome.tabs.create({ url, active: msg.active !== false });
         return { ok: true, data: { id: tab.id, url: tab.url, title: tab.title, windowId: tab.windowId } };
+      } else if (msg.method === 'close') {
+        await chrome.tabs.remove(Number(msg.tabId));
+        return { ok: true, data: { id: msg.tabId } };
       } else {
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
         const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
@@ -224,11 +234,17 @@ async function handleExtMessage(msg, sender) {
     } catch (e) { return { ok: false, error: e.message }; }
   }
   // 网页侧对话面板：经已鉴权的 cdp WS 通道代理到服务端 agent。
+  // chat_watch/chat_unwatch：面板把某会话切到前台/切走，登记或摘除本标签页的观察者
+  // 身份（见 _assembleChatFrame），同时透传服务端起/撤该会话的事件泵。
   if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_retry' || msg.cmd === 'chat_abort'
       || msg.cmd === 'chat_list_conversations' || msg.cmd === 'chat_new_conversation'
       || msg.cmd === 'chat_load_conversation' || msg.cmd === 'chat_list_models'
-      || msg.cmd === 'chat_resolve_approval') {
+      || msg.cmd === 'chat_resolve_approval' || msg.cmd === 'chat_watch' || msg.cmd === 'chat_unwatch') {
     return await sendChatFrame(msg, sender);
+  }
+  // 密码管理器：经同一已鉴权 WS 通道代理（帧含明文，绝不落日志）。
+  if (msg.cmd === 'pwd_list' || msg.cmd === 'pwd_get' || msg.cmd === 'pwd_save' || msg.cmd === 'pwd_delete') {
+    return await sendPwdFrame(msg, sender);
   }
 
   return { ok: false, error: 'Unknown cmd: ' + msg.cmd };
@@ -237,6 +253,39 @@ async function handleExtMessage(msg, sender) {
 // --- 网页侧 Agent 对话面板（经 WS 通道代理） ---
 // reqId 关联请求与回帧；按 reqId → tabId 记录待投递目标，收到回帧时转发给对应标签页。
 const _chatReqs = new Map(); // reqId -> tabId
+
+// 会话观察者：convId → 正在看该会话的 tabId 集合。
+// 服务端把 agent 事件按 conversationId 广播过来（无 reqId），由这里扇给所有打开
+// 它的标签页——发起方与旁观方看到同一条序列。纯内存路由表：面板切走/标签页关闭
+// 即摘除，重开重新登记；任何丢失都由面板自己重连+重拉历史兜底。
+const _convWatchers = new Map(); // convId -> Set<tabId>
+
+function addConvWatcher(convId, tabId) {
+  if (!convId || tabId == null) return;
+  let set = _convWatchers.get(convId);
+  if (!set) { set = new Set(); _convWatchers.set(convId, set); }
+  set.add(Number(tabId));
+}
+
+function removeConvWatcher(convId, tabId) {
+  const set = _convWatchers.get(convId);
+  if (!set) return;
+  set.delete(Number(tabId));
+  if (!set.size) _convWatchers.delete(convId);
+}
+
+function fanoutChatEvent(data) {
+  const set = _convWatchers.get(String(data.conversationId || ""));
+  if (!set || !set.size) return;
+  for (const tabId of Array.from(set)) {
+    chrome.tabs.sendMessage(tabId, { cmd: 'chat_frame', data }).catch(() => {
+      set.delete(tabId); // 标签页已关/不可注入：顺手摘掉，不留死订阅
+    });
+  }
+}
+
+// 断连/重连后，服务端的泵（挂在这条 WS 上）随之没了，但本表的登记还在——
+// 面板收到重连广播会重新 chat_watch（见 content.js），这里不需要额外动作。
 
 // 建连/握手窗口内到达的聊天帧排队：SW 常被「点重试/发消息」这枚消息本身唤醒——
 // top-level 的 connectWS() 才刚开始握手，handleExtMessage 却已同步执行到
@@ -360,8 +409,19 @@ function _assembleChatFrame(msg, sender) {
     frame.agentId = msg.agentId;
     frame.title = msg.title || '';
   }
+  if (msg.cmd === 'chat_send' || msg.cmd === 'chat_retry') {
+    // 发起方也是该会话的观察者：不额外等一次 chat_watch 往返，事件从第一轮起
+    // 就能扇到它（新会话 conversationId 为空，由下面的 chat_send_ok 补登记）。
+    addConvWatcher(String(msg.conversationId || ''), tabId);
+  }
   if (msg.cmd === 'chat_load_conversation') {
     frame.conversationId = msg.conversationId || '';
+  }
+  if (msg.cmd === 'chat_watch' || msg.cmd === 'chat_unwatch') {
+    frame.conversationId = msg.conversationId || '';
+    // 本地观察者登记与转发同步做：服务端随后广播的 chat_event 才能扇到这个 tab。
+    if (msg.cmd === 'chat_watch') addConvWatcher(frame.conversationId, tabId);
+    else removeConvWatcher(frame.conversationId, tabId);
   }
   if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_list_conversations') {
     // 仅取列表，无需额外字段。
@@ -375,12 +435,30 @@ function forwardChatFrameToTab(data) {
   chrome.tabs.sendMessage(Number(tabId), { cmd: 'chat_frame', data }).catch(() => {
     // 标签页可能已关闭/不可注入，清理即可。
   });
-  // 一次性应答帧（会话列表 / 新建 / 载入）与流终止帧都要清理映射，避免累积。
-  const ONE_SHOT = ['chat_agents', 'chat_models', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded', 'chat_approval_resolved'];
+  // 新建会话的第一轮：chat_send 时 conversationId 为空，到这里凭 ack 的真实 ID
+  // 补登观察者，这样服务端事件泵广播的后续事件就能扇到发起标签页。
+  if (data.type === 'chat_send_ok' && data.conversationId) {
+    addConvWatcher(String(data.conversationId), tabId);
+  }
+  // 一次性应答帧（列表/新建/载入/发送受理/订阅受理）与流终止帧都要清理映射，
+  // 避免累积。chat_send_ok 现在就是「本轮已受理」的 ack——发送与订阅分离后，
+  // 事件不再挂在这个 reqId 上，而是按 conversationId 扇出。
+  const ONE_SHOT = ['chat_agents', 'chat_models', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded', 'chat_approval_resolved', 'chat_send_ok', 'chat_watch_ok', 'chat_unwatch_ok'];
   if (data.type === 'chat_error' || data.type === 'chat_aborted' ||
       ONE_SHOT.includes(data.type) ||
       (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
     _chatReqs.delete(String(data.reqId));
+  }
+}
+
+// 服务端改了某客户端的可操作 agent 列表时主动推送：广播给所有可注入标签页，
+// content.js 收到后若面板开着就重拉一次 picker 列表。
+async function broadcastChatAgentsChanged() {
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  const payload = { cmd: 'chat_frame', data: { type: 'chat_agents_changed' } };
+  for (const t of tabs) {
+    if (!isScriptable(t.url)) continue;
+    chrome.tabs.sendMessage(t.id, payload).catch(() => { /* tab 不可注入/已关，忽略 */ });
   }
 }
 
@@ -399,6 +477,386 @@ function failPendingChatRequests(message) {
   _chatReqs.clear();
 }
 
+// --- 密码管理器（经 WS 通道代理，reqId 多路复用） ---
+// 与 chat 同形，但回复目标有两种：content script（sender.tab.id）与 popup
+// （长期 port，popup 没有 sender.tab）。全部 pwd 回帧都是一次性：投递后即摘映射。
+// ⚠ 帧负载含明文密码：本段不得 console.log 任何 frame/data 内容。
+// 在途表存 { target, frame }：连接在回帧前断掉时，写要能回退成本地 pending（见
+// failPwdInFlight），只留 target 就没法重放这次写。
+const _pwdReqs = new Map(); // reqId -> { target, frame }
+// pwd_list 请求的 domain（服务端回帧不带 domain，合并本地镜像时要用它判断范围）。
+const _pwdReqDomains = new Map(); // reqId -> domain
+
+const _pwdFrameQueue = []; // { reqId, frame, target, cacheFallback, timer }
+const PWD_QUEUE_TIMEOUT_MS = 8000;
+// 离线读的宽限：服务端不可达时不让用户干等满 8s——超过这个时间还没发出去就用本地
+// 缓存应答。服务端活着时通常几十毫秒内就 flush 了，正常路径不受影响。
+const PWD_OFFLINE_READ_GRACE_MS = 1500;
+let _pwdQueueTimer = null;
+
+function _pwdReplyTarget(sender) {
+  if (sender && sender._pwdPort) return { kind: 'port', port: sender._pwdPort };
+  const tabId = sender && sender.tab ? sender.tab.id : null;
+  return tabId != null ? { kind: 'tab', tabId } : null;
+}
+
+function deliverPwdFrame(target, data) {
+  if (!target) return;
+  if (target.kind === 'port') {
+    try { target.port.postMessage({ cmd: 'pwd_frame', data }); } catch (_) { /* popup 已关，忽略 */ }
+    return;
+  }
+  chrome.tabs.sendMessage(Number(target.tabId), { cmd: 'pwd_frame', data }).catch(() => { /* 标签页可能已关 */ });
+}
+
+function _assemblePwdFrame(msg) {
+  const reqId = String(msg.reqId || ('pwd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
+  const frame = { type: msg.cmd, reqId };
+  if (msg.cmd === 'pwd_list') {
+    if (msg.domain) frame.domain = String(msg.domain);
+  }
+  if (msg.cmd === 'pwd_get' || msg.cmd === 'pwd_delete') {
+    frame.id = msg.id;
+  }
+  if (msg.cmd === 'pwd_save') {
+    frame.domain = String(msg.domain || '');
+    frame.username = String(msg.username || '');
+    frame.password = String(msg.password || '');
+    frame.url = String(msg.url || '');
+  }
+  return { reqId, frame };
+}
+
+function _clearPwdQueueItemTimer(item) {
+  if (item && item.timer !== null && item.timer !== undefined) {
+    clearTimeout(item.timer);
+    item.timer = null;
+  }
+}
+
+// cacheFallback: () => 回帧对象或 Promise<回帧对象>。仅在「排队后迟迟发不出去」
+// （服务端不可达）时启用；连上后正常发帧，本地缓存只作镜像。
+function queuePwdFrame(reqId, frame, target, cacheFallback) {
+  const item = { reqId, frame, target, cacheFallback: cacheFallback || null, timer: null, deadline: 0 };
+  if (item.cacheFallback) {
+    // 握手/连接还在推进时不抢答：缓存是旧镜像，能等到在线答案就等。只有「连接
+    // 迟迟起不来」才回退，上限是排队的 8s 兜底。
+    item.deadline = Date.now() + PWD_QUEUE_TIMEOUT_MS;
+    const arm = () => {
+      item.timer = setTimeout(() => {
+        item.timer = null;
+        const i = _pwdFrameQueue.indexOf(item);
+        if (i < 0) return; // 已经发出去或已被收尾
+        if ((connecting || ws) && Date.now() < item.deadline) { arm(); return; }
+        _pwdFrameQueue.splice(i, 1);
+        _pwdReqDomains.delete(String(item.reqId));
+        Promise.resolve()
+          .then(() => item.cacheFallback())
+          .then((data) => { if (data) deliverPwdFrame(item.target, data); })
+          .catch(() => { /* 缓存也不可用：静默，调用方 12s 超时兜底 */ });
+      }, PWD_OFFLINE_READ_GRACE_MS);
+    };
+    arm();
+  }
+  _pwdFrameQueue.push(item);
+  if (_pwdQueueTimer === null) {
+    _pwdQueueTimer = setTimeout(() => {
+      _pwdQueueTimer = null;
+      if (!authenticated) failPwdFrameQueue('桥接连接已断开，请稍后重试');
+      else flushPwdFrameQueue();
+    }, PWD_QUEUE_TIMEOUT_MS);
+  }
+}
+
+function flushPwdFrameQueue() {
+  while (_pwdFrameQueue.length) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !authenticated) return; // 还没就绪：继续排队等
+    const item = _pwdFrameQueue.shift();
+    _clearPwdQueueItemTimer(item);
+    _pwdReqs.set(item.reqId, { target: item.target, frame: item.frame });
+    try {
+      ws.send(JSON.stringify(item.frame));
+    } catch (e) {
+      _pwdReqs.delete(item.reqId);
+      deliverPwdFrame(item.target, { type: 'pwd_error', reqId: item.reqId, message: '桥接连接已断开，请稍后重试' });
+    }
+  }
+  if (_pwdQueueTimer !== null) { clearTimeout(_pwdQueueTimer); _pwdQueueTimer = null; }
+}
+
+function failPwdFrameQueue(message) {
+  while (_pwdFrameQueue.length) {
+    const item = _pwdFrameQueue.shift();
+    _clearPwdQueueItemTimer(item);
+    deliverPwdFrame(item.target, { type: 'pwd_error', reqId: item.reqId, message });
+  }
+  if (_pwdQueueTimer !== null) { clearTimeout(_pwdQueueTimer); _pwdQueueTimer = null; }
+}
+
+// 删掉一条记录时，把队列里还没发出去的、同凭据的保存帧一并撤销。
+// 否则「离线保存 → 离线删除 → 重连」会把刚删掉的条目又保存回服务端
+// （保存帧先于删除帧 flush）。同凭据的请求对用户而言只有一个有效结果：删除。
+function _purgeQueuedPwdSaves(domain, username) {
+  const wantDomain = String(domain || '').trim().toLowerCase();
+  const wantUser = String(username || '');
+  if (!wantDomain || !wantUser) return 0;
+  let purged = 0;
+  for (let i = _pwdFrameQueue.length - 1; i >= 0; i--) {
+    const item = _pwdFrameQueue[i];
+    const frame = item && item.frame;
+    if (!frame || frame.type !== 'pwd_save') continue;
+    if (String(frame.domain || '').trim().toLowerCase() !== wantDomain) continue;
+    if (String(frame.username || '') !== wantUser) continue;
+    _pwdFrameQueue.splice(i, 1);
+    _clearPwdQueueItemTimer(item);
+    purged++;
+  }
+  return purged;
+}
+
+// ── 本地镜像：服务端回帧 → 加密缓存（离线读写的依据） ──────────────────────
+// 无论有没有在途 target 都要跑：重连补同步（syncPwdCache）发的帧没有 target，
+// 它的回帧同样要把本地待同步行提升成服务端正式行。
+function _mirrorPwdFrame(data) {
+  if (!_pwdCacheReady()) return;
+  if (!data || typeof data.type !== 'string') return;
+  if (data.ok === false || data.type === 'pwd_error') {
+    const reqId = String(data.reqId || '');
+    _pwdReqDomains.delete(reqId); // 失败的请求不再有回帧，别留悬挂的域记录
+    // 补同步被服务端**明确**拒绝（配额超限 / 校验不过 / 记录不存在）：停掉重试，
+    // 本地行保留可用——否则每次重连都重发同一条永远失败的写，徒增日志与流量。
+    if (_pwdSyncReqs.has(reqId)) {
+      const marker = _pwdSyncReqs.get(reqId);
+      _pwdSyncReqs.delete(reqId);
+      if (marker) {
+        if (marker.kind === 'save') void pwdCacheDropPending(marker.id).catch(() => {});
+        else if (marker.kind === 'delete') void pwdCacheDropTombstone(marker.id).catch(() => {});
+      }
+    }
+    return;
+  }
+  if (data.type === 'pwd_list_result') {
+    const reqId = String(data.reqId || '');
+    const domain = _pwdReqDomains.get(reqId);
+    _pwdReqDomains.delete(reqId);
+    void pwdCacheMergeList(data.entries, domain).catch(() => {});
+    return;
+  }
+  if (data.type === 'pwd_get_result' && data.entry) {
+    void pwdCacheUpsert(data.entry).catch(() => {});
+    return;
+  }
+  if (data.type === 'pwd_save_result' && data.entry) {
+    // 服务端确认：把本地临时行（离线保存时建的负数 id）换成真 id 并清 pending。
+    void pwdCacheUpsert(data.entry, { confirmed: true }).catch(() => {});
+    return;
+  }
+  if (data.type === 'pwd_delete_result' && data.id !== undefined && data.id !== null) {
+    void Promise.all([
+      pwdCacheRemove(data.id),
+      pwdCacheDropTombstone(data.id),
+    ]).catch(() => {});
+  }
+}
+
+// 离线读回帧（service worker 无法连服务端时用本地镜像应答）。
+function _pwdCacheReady() {
+  // pwd_cache.js 没加载（importScripts 失败）时这些标识符是 undefined——
+  // 一律降级回纯在线路径，绝不因为缓存模块缺失把 sendPwdFrame 抛炸。
+  return typeof pwdCacheStorageOk === 'function' && pwdCacheStorageOk();
+}
+
+function _offlinePwdFrame(frame) {
+  if (!_pwdCacheReady()) return null;
+  if (frame.type === 'pwd_list') {
+    return pwdCacheList(frame.domain).then((entries) => ({
+      type: 'pwd_list_result', reqId: frame.reqId, ok: true, entries, offline: true,
+    }));
+  }
+  if (frame.type === 'pwd_get') {
+    return pwdCacheGet(frame.id).then((entry) => (
+      entry && entry.password
+        ? { type: 'pwd_get_result', reqId: frame.reqId, ok: true, entry, offline: true }
+        // 只缓存过 meta、没取过明文：明确报错，别让上层以为拿到空密码是「无密码」。
+        : { type: 'pwd_error', reqId: frame.reqId, ok: false, offline: true, message: '离线中，本机未缓存该密码的明文；联网后可查看' }
+    ));
+  }
+  return null;
+}
+
+function sendPwdFrame(msg, sender) {
+  const target = _pwdReplyTarget(sender);
+  if (!target) return { ok: false, error: 'no reply target' };
+  const ready = Boolean(ws && ws.readyState === WebSocket.OPEN && authenticated);
+  if (!ready) {
+    // 未就绪一律排队等 auth_ok 续发（8s 兜底），**不要**在这里判「没在连就失败」：
+    // SW 被这条 pwd 消息唤醒时，顶层 connectWS() 是 async 且正 await
+    // loadBridgeConfig()，此刻 connecting 仍是 false、ws 仍是 null——
+    // 旧逻辑会把这种正常唤醒窗口误判成「未认证」而直接失败（用户点保存报
+    // "bridge websocket is not authenticated"）。主动踢一次连接，再排队。
+    if (!connecting && !(ws && ws.readyState <= WebSocket.OPEN)) {
+      try { void connectWS(); } catch (_) { /* 连接失败由 8s 兜底定时器收尾 */ }
+    }
+    const { reqId, frame } = _assemblePwdFrame(msg);
+    if (frame.type === 'pwd_list') _pwdReqDomains.set(reqId, frame.domain || '');
+    if (frame.type === 'pwd_save' && _pwdCacheReady()) {
+      // 离线保存先落本地（pending）并立刻回执——服务端不可达时用户也能存下密码。
+      // 同时照常排队补发：连上了就由 _mirrorPwdFrame 的 pwd_save_result 提升为正式行。
+      return pwdCacheSaveOffline(frame).then((entry) => {
+        queuePwdFrame(reqId, frame, target);
+        if (!entry) return { ok: true, reqId, queued: true }; // 缓存不可用：仍走在线路径
+        deliverPwdFrame(target, {
+          type: 'pwd_save_result', reqId, ok: true, offline: true, entry: pwdCacheMeta(entry),
+        });
+        return { ok: true, reqId, offline: true };
+      }).catch(() => {
+        queuePwdFrame(reqId, frame, target);
+        return { ok: true, reqId, queued: true };
+      });
+    }
+    if (frame.type === 'pwd_delete' && _pwdCacheReady()) {
+      // 离线删除：本地立即生效 + 记 tombstone 供重连补发（本地临时行无需补发）。
+      // 还要撤销同凭据的在途保存帧，否则重连后保存先 flush 把刚删的条目又建出来。
+      return (async () => {
+        const existing = await pwdCacheGet(frame.id).catch(() => null);
+        const isTemp = Number(frame.id) < 0;
+        if (existing) _purgeQueuedPwdSaves(existing.domain, existing.username);
+        await pwdCacheRemove(frame.id).catch(() => {});
+        if (!isTemp) {
+          await pwdCacheAddTombstone(frame.id).catch(() => {});
+          queuePwdFrame(reqId, frame, target); // 真实 id：补发服务端删除
+        }
+        deliverPwdFrame(target, {
+          type: 'pwd_delete_result', reqId, ok: true, offline: true, id: frame.id,
+        });
+        return { ok: true, reqId, offline: true };
+      })();
+    }
+    // 读：先排队等在线；1.5s 内发不出去则由 queuePwdFrame 的 cacheFallback 用缓存应答。
+    queuePwdFrame(reqId, frame, target, _offlinePwdFrame.bind(null, frame));
+    return { ok: true, reqId, queued: true };
+  }
+  const { reqId, frame } = _assemblePwdFrame(msg);
+  if (frame.type === 'pwd_list') _pwdReqDomains.set(reqId, frame.domain || '');
+  _pwdReqs.set(reqId, { target, frame });
+  if (_pwdReqs.size > 200) { // 清理过期 reqId，防 SW 长跑内存累积
+    _pwdReqs.delete(_pwdReqs.keys().next().value);
+  }
+  try {
+    ws.send(JSON.stringify(frame));
+  } catch (e) {
+    _pwdReqs.delete(reqId);
+    return { ok: false, error: '桥接连接已断开，请稍后重试' };
+  }
+  return { ok: true, reqId };
+}
+
+function forwardPwdFrame(data) {
+  const reqId = String(data.reqId || '');
+  _mirrorPwdFrame(data); // 先镜像：补同步的回帧没有 target，也要落缓存
+  const item = _pwdReqs.get(reqId);
+  if (!item) return;
+  _pwdReqs.delete(reqId); // pwd 回帧全部一次性
+  deliverPwdFrame(item.target, data);
+}
+
+// 在途请求还没等到回帧连接就断了：写回退成本地 pending（重连补同步），读回退缓存，
+// 两者都兜不住才回错误帧。绝不静默丢请求。
+async function failPwdInFlight(item, reqId, message) {
+  if (!item) return;
+  const frame = item.frame || {};
+  try {
+    if (frame.type === 'pwd_save' && _pwdCacheReady()) {
+      const entry = await pwdCacheSaveOffline(frame);
+      if (entry) {
+        deliverPwdFrame(item.target, {
+          type: 'pwd_save_result', reqId, ok: true, offline: true, entry: pwdCacheMeta(entry),
+        });
+        return;
+      }
+    } else if (frame.type === 'pwd_delete' && _pwdCacheReady()) {
+      await Promise.all([
+        pwdCacheRemove(frame.id).catch(() => {}),
+        pwdCacheAddTombstone(frame.id).catch(() => {}),
+      ]);
+      deliverPwdFrame(item.target, {
+        type: 'pwd_delete_result', reqId, ok: true, offline: true, id: frame.id,
+      });
+      return;
+    } else {
+      const cached = await _offlinePwdFrame(frame);
+      if (cached) { deliverPwdFrame(item.target, cached); return; }
+    }
+  } catch (_) { /* 缓存不可用：落回下面的错误帧 */ }
+  deliverPwdFrame(item.target, { type: 'pwd_error', reqId, message });
+}
+
+function failPendingPwdRequests(message) {
+  if (_pwdReqs.size === 0) return;
+  const entries = Array.from(_pwdReqs.entries());
+  _pwdReqs.clear();
+  for (const [reqId, item] of entries) {
+    void failPwdInFlight(item, reqId, message);
+  }
+}
+
+// ── 重连补同步：把离线期间落本地的写补送服务端 ──────────────────────────────
+// 这些帧没有 target（不经用户请求发起），回帧走 _mirrorPwdFrame 的镜像分支：
+// save 命中 (domain,username) 提升为服务端行并清 pending，delete 摘 tombstone。
+// 值记 { kind, id }：服务端**明确拒绝**（配额超限/校验不过）时据此停止重试，
+// 否则每次重连都会重发同一条永远失败的写。
+const _pwdSyncReqs = new Map(); // reqId -> { kind: 'save' | 'delete', id }
+
+function _pwdSyncSend(frame, kind, id) {
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return false;
+  const reqId = 'pwd_sync_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  frame.reqId = reqId;
+  _pwdSyncReqs.set(reqId, { kind, id });
+  if (_pwdSyncReqs.size > 200) _pwdSyncReqs.delete(_pwdSyncReqs.keys().next().value);
+  try {
+    socket.send(JSON.stringify(frame));
+    return true;
+  } catch (_) {
+    _pwdSyncReqs.delete(reqId);
+    return false;
+  }
+}
+
+// auth_ok 后调用。只在缓存可用（pwd_cache.js 已加载且能加解密）时工作。
+// 服务端按 (owner,domain,username) upsert、按 id 删除，都是幂等的，重连多发无害。
+async function syncPwdCache() {
+  if (!_pwdCacheReady()) return;
+  let pending = [];
+  let tombstones = [];
+  try {
+    pending = await pwdCachePending();
+    tombstones = await pwdCacheTombstones();
+  } catch (_) { return; } // 缓存不可用（key 丢失/存储失败）：跳过补同步，不阻断连接
+  for (const entry of pending) {
+    if (!_pwdSyncSend({
+      type: 'pwd_save', domain: entry.domain, username: entry.username,
+      password: entry.password || '', url: entry.url || '',
+    }, 'save', entry.id)) return; // 连接又断了：剩下的下次重连再补
+  }
+  for (const id of tombstones) {
+    if (!_pwdSyncSend({ type: 'pwd_delete', id }, 'delete', id)) return;
+  }
+}
+
+// popup 没有 sender.tab：经 name='pwd' 的长期 port 收发密码帧，复用同一张
+// 派发表（handleExtMessage），因此 pwd_* 的校验与 sendPwdFrame 只有一份。
+try {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== 'pwd') return;
+    port.onMessage.addListener((msg) => {
+      handleExtMessage(msg, { _pwdPort: port }).then((resp) => {
+        try { port.postMessage({ cmd: 'pwd_ack', reqId: msg && msg.reqId, resp }); } catch (_) { /* popup 已关 */ }
+      });
+    });
+  });
+} catch (_) {}
+
 // 断连收尾：onclose 与 pong 判死（keepalive 强杀半开连接）共用。置 ws=null 后
 // 晚到的 onclose 会被 isCurrent() 幂等挡掉；返回被关闭的 socket 供调用方 close。
 function markDisconnected() {
@@ -409,6 +867,7 @@ function markDisconnected() {
   lastFrameAt = 0;
   chrome.alarms.clear('tmwd-ws-keepalive');
   failPendingChatRequests('桥接连接已断开，请稍后重试');
+  failPendingPwdRequests('桥接连接已断开，请稍后重试'); // 密码保存卡在断连时也要给用户可见失败
   failChatFrameQueue('桥接连接已断开，请稍后重试'); // 握手中排队未发的帧同样失败掉
   void loadBridgeConfig().then(() => {
     void broadcastBridgeStatus(); // 断开了：推给所有 tab，徽标变灰/认证中
@@ -484,6 +943,23 @@ function shouldKeepRequest(cap, url) {
   return String(url || '').includes(cap.urlPattern);
 }
 
+// push 模式：把一条抓到的请求推给服务端（site runner 用它 await 特定响应，
+// 不必轮询 net_get）。仅当 cap.push 且连接可用时发；发送失败静默——拉取路径仍在。
+function pushNetEvent(cap, req) {
+  if (!cap || !cap.push || !cap.captureId) return;
+  if (!req || req._pushed) return;
+  req._pushed = true;
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return;
+  try {
+    socket.send(JSON.stringify({
+      type: 'net_event',
+      captureId: cap.captureId,
+      request: publicRequest(req),
+    }));
+  } catch (_) { /* 连接已断：等待方靠超时兜底 */ }
+}
+
 function ensureRequest(cap, requestId) {
   let req = cap.requests.get(requestId);
   if (!req) {
@@ -551,7 +1027,11 @@ function handleDebuggerEvent(source, method, params) {
     req.finished = true;
     if (!req._finished) {
       req._finished = true;
-      readResponseBody(Number(tabId), cap, requestId).finally(() => updateCaptureBanner(tabId, true));
+      // push 在拿到响应体之后发：等待方要的是 body，先发空壳没有意义。
+      readResponseBody(Number(tabId), cap, requestId).finally(() => {
+        updateCaptureBanner(tabId, true);
+        pushNetEvent(cap, req);
+      });
     }
   } else if (method === 'Network.loadingFailed') {
     const req = cap.requests.get(requestId);
@@ -562,6 +1042,8 @@ function handleDebuggerEvent(source, method, params) {
     req.failed = true;
     req.errorText = params.errorText || '';
     req.canceled = !!params.canceled;
+    // 失败也要推：否则等待方要等到超时才收场，分不清「没发请求」和「请求失败」。
+    pushNetEvent(cap, req);
   } else {
     return;
   }
@@ -598,6 +1080,10 @@ async function handleNetStart(msg, sender) {
     requests: new Map(),
     urlPattern: String(msg.urlPattern || ''),
     lastBannerUpdate: 0,
+    // push 模式：每条抓到的请求实时推给服务端（site runner 的 await 通道）。
+    // 默认关，net_get 拉取路径不受影响。
+    push: !!msg.push,
+    captureId: String(msg.captureId || ''),
   };
   netCaptures.set(key, cap);
   try {
@@ -1034,6 +1520,8 @@ async function connectWS() {
         alreadyConnectedBackoff = 0; // 重连成功，清空退避计数
         await sendReadyFrames(socket);
         flushChatFrameQueue(); // 握手期间排队的聊天帧现在续发（面板重试/首发不再被唤醒竞态吃掉）
+        flushPwdFrameQueue(); // 密码保存帧同样续发（断连期间点保存的请求在此落地）
+        void syncPwdCache(); // 离线期间落本地的写在此补送服务端（幂等 upsert / delete）
         void broadcastBridgeStatus(); // 连上了：推给所有 tab，徽标变绿
         return;
       }
@@ -1058,7 +1546,24 @@ async function connectWS() {
         return;
       }
       if (data && typeof data.type === 'string' && data.type.startsWith('chat_')) {
+        // 服务端主动推的「该客户端的可操作 agent 变了」：无 reqId，不进 reqId 映射，
+        // 直接广播给所有可注入 tab，让开着面板的页面立刻重拉 agent 列表。
+        if (data.type === 'chat_agents_changed') {
+          void broadcastChatAgentsChanged();
+          return;
+        }
+        // 会话事件（服务端按 conversationId 广播、不带 reqId）→ 扇给该会话的
+        // 全部观察者标签页；其余是单请求回帧（chat_send_ok / chat_error / 快照），
+        // 仍按 reqId 定向回发起它的标签页。
+        if (data.type === 'chat_event' && data.conversationId && !data.reqId) {
+          fanoutChatEvent(data);
+          return;
+        }
         forwardChatFrameToTab(data);
+        return;
+      }
+      if (data && typeof data.type === 'string' && data.type.startsWith('pwd_')) {
+        forwardPwdFrame(data);
         return;
       }
       if (data.id && data.code) {

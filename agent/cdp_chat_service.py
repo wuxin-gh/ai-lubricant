@@ -4,11 +4,12 @@ These endpoints are called only by mcp_runtime (via X-Internal-Token), not by br
 The CDP identity is injected by the authenticated runtime connection; chat frames
 never carry credentials. Endpoints enforce:
 - CDP client exists / enabled
-- requested agent is in the client's operable agent_ids
+- requested agent is authorized for the client (agent 侧 cdp_client_id grant)
 - client identity is coherent and conversations remain client-owned
 
-网页对话由 CDP 客户端驱动（会话池按 client_id 隔离）；可操作 agent 由该客户端的
-agent_ids 决定（未选则不允许操作）。这与 agent 侧绑定的 MCP 用户相互独立。
+网页对话由 CDP 客户端驱动（会话池按 client_id 隔离）；可操作 agent 由 agent 侧
+grants 决定（绑定 principal 带该 cdp_client_id param 的 agent）。这与 agent 侧
+绑定的 MCP 用户相互独立。
 
 会话归属按 client_id，不按 session_key：session_key 里的 tabId 随标签页关闭失效，
 拿它做归属会让用户换标签页后既看不到也续不了自己的历史（数据仍在，只是被滤掉）。
@@ -44,7 +45,7 @@ from agent.api import (
 from user_platform.node_client.approvals import ApprovalDenied, ApprovalTimeout
 from agent.config import AgentConfig
 from agent.context_manager import rebuild_history_messages, attach_tool_result, _collect_attachment_media
-from agent import conversation_store, scene_context
+from agent import conversation_hub, conversation_store, scene_context
 
 
 router = APIRouter(prefix="/agent/client", tags=["agent-client"])
@@ -57,11 +58,11 @@ def _require_internal(authorization: str | None, internal_token: str | None) -> 
 
 
 async def _require_chat_client(client_id: str | None) -> list[int]:
-    """校验发起对话的 CDP 客户端存在且已启用，返回其**实际可操作** agent_ids。
+    """校验发起对话的 CDP 客户端存在且已启用，返回其**可操作** agent_ids。
 
     网页对话改由 CDP 客户端驱动：门槛是「client 启用且可操作 agent 非空」，
-    不再依赖 mcp_users.chat_enabled。返回集 = 客户端勾选的 agent_ids ∩ 绑定
-    principal 带该 cdp_client_id param 的 agent（后者才是真能驱动这个浏览器的）。
+    不再依赖 mcp_users.chat_enabled。返回集 = 绑定 principal 带该 cdp_client_id
+    param 的 agent（唯一真相源，见 mcp_plugin_store.list_agents_for_cdp_client）。
     与面板 chat_list_agents 同源，避免「列表里没有但仍能发消息」。
     """
     import mcp_plugin_store
@@ -69,11 +70,12 @@ async def _require_chat_client(client_id: str | None) -> list[int]:
     cid = (client_id or "").strip()
     if not cid:
         raise HTTPException(status_code=401, detail="missing cdp client identity")
-    selected = await mcp_plugin_store.get_cdp_client_agent_ids(cid)
-    if selected is None:
+    # 存在性探针（None=客户端不存在/已停用），与「存在但没授权任何 agent」区分开：
+    # 前者 401（身份无效），后者 403（无权操作）。
+    if await mcp_plugin_store.get_cdp_client_agent_ids(cid) is None:
         raise HTTPException(status_code=401, detail="invalid cdp client identity")
-    authorized = await mcp_plugin_store.list_agent_ids_authorized_for_cdp_client(cid)
-    agent_ids = [aid for aid in selected if aid in authorized]
+    agents = await mcp_plugin_store.list_agents_for_cdp_client(cid)
+    agent_ids = [int(a["id"]) for a in agents]
     if not agent_ids:
         raise HTTPException(status_code=403, detail="no operable agent for this client")
     return agent_ids
@@ -109,7 +111,7 @@ class ClientSendMessageRequest(BaseModel):
     # 对话级覆盖（面板输入区选择）。None = 本轮不改，沿用会话已存值/Agent 默认。
     model: str | None = None
     reasoning_effort: str | None = None
-    # auto：与 interact 同执行流程（免审批范围待定，见 agent-mode-menu.tsx 注释）。
+    # auto：与 interact 同执行流程，但审批全部自动放行（不弹审批卡）。
     mode: Literal["interact", "plan", "goal", "auto"] = "interact"
     goal_config: ClientGoalConfig | None = None
 
@@ -194,6 +196,38 @@ async def client_list_models(
     return {"data": out, "default_model": default_model}
 
 
+@router.get("/skills")
+async def client_list_skills(
+    agent_id: int,
+    x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
+    x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
+    authorization: str | None = Header(None),
+) -> dict:
+    """面板 `/` 技能列表：与用户端 GET /agent/agents/{id}/skills 同口径。
+
+    运行时聚合 SOP 目录 + 生效 MCP 服务，只回名字/描述；正文在 turn 组装时
+    按需内联。CDP 无登录 caller，鉴权靠 internal token + client 可操作集。
+    """
+    _require_internal(authorization, x_internal_token)
+    client_id = (x_cdp_client_id or "").strip()
+    agent_ids = await _require_chat_client(client_id)
+    agent = await _require_client_agent(agent_ids, int(agent_id))
+
+    from agent.skill_slash import build_catalog
+
+    catalog = await build_catalog(agent_id, mcp_user_id=agent.get("mcp_user_id"))
+    return {"skills": [
+        {
+            "kind": it.kind,
+            "name": it.name,
+            "display_name": it.display_name or it.name,
+            "description": it.description,
+            "enabled": it.enabled,
+        }
+        for it in catalog.items
+    ]}
+
+
 def _merge_question_into_content(content: str, event: dict) -> str:
     """Append an ask_user question to the persisted assistant text."""
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
@@ -251,13 +285,14 @@ async def _run_cdp_conversation_turn(
     effective_effort: str | None,
     conv_model: str,
     client_id: str = "",
-) -> StreamingResponse:
-    """CDP 网页对话一轮 agent 运行 + SSE 回投。client_send_message 与
-    client_retry_message 共用：前者新建 user+assistant 占位后调用，后者复用既有
-    失败 assistant 消息（reset 为 streaming）后调用。history 由 get_messages 读取
-    并排除 assistant_msg_id，两种入口上下文构建同形。
+) -> dict[str, Any]:
+    """CDP 网页对话一轮 agent 运行：事件走 conversation_hub 广播，立即返回。
+
+    client_send_message 与 client_retry_message 共用：前者新建 user+assistant 占位后
+    调用，后者复用既有失败 assistant 消息（reset 为 streaming）后调用。实时事件由
+    订阅该会话的各条通道消费（本会话的发起标签页、同 client 的其它标签页、控制台、
+    手机），而不再是本次响应的单消费者。
     """
-    queue: asyncio.Queue = asyncio.Queue()
     collected_tool_calls: list[dict[str, Any]] = []
     collected_tool_results: list[Any] = []
     collected_usage: dict[str, Any] | None = None
@@ -266,8 +301,8 @@ async def _run_cdp_conversation_turn(
     collected_media: list[dict[str, Any]] = []
     _last_persist_ts = 0.0  # 节流：正文/思考高频到达时最多每 1.5s 落一次中间态。
 
-    # 先把 conversation_id 发给扩展，便于后续 abort / 多轮。
-    await queue.put({"type": "conversation", "conversation_id": conv_id})
+    # conversation_id 不再经事件流首帧下发：send 的 JSON 响应直接携带它，
+    # 面板/网关凭它登记会话订阅，事件序列里不再需要这一帧。
 
     # 网页对话没有 C 端 session，只有 X-Cdp-Client-Id：反查客户端所属用户，
     # 作为本轮 AI 副作用（如建定时任务）的归属人与 ask_user 附件的认领人。
@@ -307,6 +342,8 @@ async def _run_cdp_conversation_turn(
     async def on_event(event: dict):
         nonlocal collected_usage, collected_reasoning, collected_content
         etype = event.get("type")
+        # question 折叠进正文**之前**的长度，供订阅端与快照判重（见下方 publish 处）。
+        question_offset: int | None = None
         if etype == "tool_call":
             collected_tool_calls.append({
                 # 见 agent/api.py 同处：id 是回放时还原 role=tool 配对的唯一依据。
@@ -342,6 +379,7 @@ async def _run_cdp_conversation_turn(
             # 同口径），否则网页面板只见一张 ask_user 工具卡、看不到问题本身；
             # 刷新后历史回放也只会剩工具卡。附件抽成 media part 并认领给客户端
             # 所属用户，回读会话时经 _sign_media_urls 现签直链。
+            question_offset = len(collected_content)
             collected_content = _merge_question_into_content(collected_content, event)
             await _collect_attachment_media(event, collected_media, client_owner, conv_id)
             await checkpoint()
@@ -350,7 +388,17 @@ async def _run_cdp_conversation_turn(
             _sign_question_media(event)
         elif etype == "done" and isinstance(event.get("usage"), dict):
             collected_usage = event["usage"]
-        await queue.put(event)
+        # 广播给该会话的全部订阅者（发起标签页、同 client 其它标签页、控制台、
+        # 手机）。content/reasoning 带 offset 供订阅端与快照对齐（与 api.py 同口径）。
+        out = dict(event)
+        out["message_id"] = assistant_msg_id
+        if etype in ("content", "reasoning"):
+            _txt = str(event.get("text") or "")
+            _acc = collected_content if etype == "content" else collected_reasoning
+            out["offset"] = max(0, len(_acc) - len(_txt))
+        elif etype == "question" and question_offset is not None:
+            out["offset"] = question_offset
+        await conversation_hub.publish(conv_id, out)
 
     async def run_agent():
         ga = None
@@ -391,11 +439,48 @@ async def _run_cdp_conversation_turn(
                     reasoning_effort=effective_effort,
                 )
             effective_model = getattr(llm, "model", "") or ""
+            # 技能激活（/名字 标记）：与用户端 agent/api.py 同口径，从会话历史
+            # 推导激活集并填进 ga，让 _ensure_resources 把对应 MCP 服务/SOP 从
+            # 指针提升为全文内联。失败只降级为无技能，不阻断网页对话。
+            try:
+                from agent.skill_slash import apply_skill_activations
+
+                await apply_skill_activations(
+                    ga,
+                    conv_id=conv_id,
+                    agent_id=agent_id,
+                    mcp_user_id=getattr(config, "mcp_user_id", None),
+                    history=history,
+                )
+            except Exception as exc:  # noqa: BLE001 — 技能推导失败不影响本轮发送
+                logger.warning("[skill] activation failed agent=%s conv=%s: %s", agent_id, conv_id, exc)
             tools, skill_index = await ga._ensure_resources()
+            # auto 执行模式：与用户端 agent/api.py 同口径，预扫全部自动放行。
+            # mode_eff 的 plan/goal 分支在下方（只改 system prompt），这里先解析
+            # 审批口径供两个 batch 构造使用。
+            auto_approve = (mode or "interact").lower() == "auto"
+            # 越界写入审批：与用户端 agent/api.py 同口径，且与 code_run 的开关解耦——
+            # 「浏览器对话不能用 code_run」不代表「可以静默越界写文件」，所以无论
+            # browser_code_run_enabled 是否打开，file_write/file_patch 的沙箱边界都走
+            # 审批卡（工作区内写入不经过它）。
+            from agent.file_write_approval import FileWriteApprovalBatch
+
+            file_write_batch = FileWriteApprovalBatch(
+                conversation_id=conv_id,
+                agent_id=int(agent_id or 0),
+                caller=client_owner,
+                emit=on_event,
+                security=tools.context.security,
+                timeout_seconds=int(getattr(config, "approval_timeout_seconds", 0) or 0),
+                auto_approve=auto_approve,
+            )
+            tools.set_file_write_approval(file_write_batch)
+
             # code_run 审批协调器：与用户端 agent/api.py send_message 同口径。
             # Agent 级开关（agents.browser_code_run_enabled，默认关）没开时不挂
             # 协调器，code_run 直接 denied 并在文案里提示开启配置——开关的语义是
             # 「浏览器对话根本不能用 code_run」，不是「能用但要审批」。
+            code_run_batch = None
             if bool(agent.get("browser_code_run_enabled")):
                 from agent.code_run_approval import CodeRunApprovalBatch
 
@@ -407,11 +492,9 @@ async def _run_cdp_conversation_turn(
                     caller=client_owner,
                     emit=on_event,
                     timeout_seconds=approval_timeout,
+                    auto_approve=auto_approve,
                 )
                 tools.set_code_run_approval(code_run_batch)
-
-                async def _prepare_tool_batch(tool_calls: list[dict]) -> None:
-                    await code_run_batch.prepare(tool_calls)
             else:
                 tools.set_code_run_denial(
                     "code_run 在浏览器对话中被禁用：该 Agent 未开启「允许浏览器执行 code_run」。"
@@ -419,9 +502,10 @@ async def _run_cdp_conversation_turn(
                     "在此之前请改用其它方式完成任务，不要反复调用 code_run。"
                 )
 
-                async def _prepare_tool_batch(tool_calls: list[dict]) -> None:
-                    # 开关关闭时无需审批预处理；保留空实现以维持 on_tool_batch 契约。
-                    return None
+            async def _prepare_tool_batch(tool_calls: list[dict]) -> None:
+                if code_run_batch is not None:
+                    await code_run_batch.prepare(tool_calls)
+                await file_write_batch.prepare(tool_calls)
 
             # 注入 GA 的 L1 memory index / [Available Capabilities] / SOP 指引，
             # 与用户端 agent/api.py send_message 同口径——CDP 路径此前漏了，
@@ -549,12 +633,12 @@ async def _run_cdp_conversation_turn(
                 usage=collected_usage or None,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except asyncio.CancelledError:
             await conversation_store.update_message(
                 assistant_msg_id, status="error", error="已中止", reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except ApprovalDenied:
             # 用户主动拒绝不是故障：正常收尾，不发 error，也绝不把 denied 工具结果
             # 喂回模型继续跑。审批卡已由面板自己翻成「已拒绝」。on_tool_batch 在
@@ -570,7 +654,7 @@ async def _run_cdp_conversation_turn(
                 usage=collected_usage or None,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except ApprovalTimeout as timeout_exc:
             # 审批超时：本轮就此结束，不把「被拒绝」喂回模型跑下一轮。已流出的正文/
             # 工具调用由 checkpoint 落过库，刷新后能看到停在哪一步。
@@ -585,15 +669,15 @@ async def _run_cdp_conversation_turn(
                 error=error_text,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "error", "message": error_text})
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "error", "message": error_text})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except Exception as e:
             error_text = "".join(traceback.format_exception_only(type(e), e)).strip()
             await conversation_store.update_message(
                 assistant_msg_id, status="error", error=error_text, reasoning=collected_reasoning,
             )
-            await queue.put({"type": "error", "message": error_text})
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "error", "message": error_text})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         finally:
             # A chat turn owns CDP tabs through its per-agent MCP manager. Release
             # deterministically on normal completion, abort, or task failure; TTL
@@ -607,18 +691,12 @@ async def _run_cdp_conversation_turn(
 
     task = asyncio.create_task(run_agent())
     _CONV_TASKS[conv_id] = task
-
-    async def event_generator():
-        try:
-            while True:
-                event = await queue.get()
-                if event.get("type") == "end":
-                    break
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-        finally:
-            _CONV_TASKS.pop(conv_id, None)
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=_stream_headers())
+    # _CONV_TASKS 的摘除跟着任务生命周期（旧实现挂在 SSE generator 的 finally，
+    # 现在 POST 不再持有连接）。
+    task.add_done_callback(
+        lambda t, cid=conv_id: _CONV_TASKS.pop(cid, None) if _CONV_TASKS.get(cid) is t else None
+    )
+    return {"conversation_id": conv_id, "assistant_message_id": assistant_msg_id, "status": "streaming"}
 
 
 @router.post("/messages")

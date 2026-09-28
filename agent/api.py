@@ -19,7 +19,7 @@ from agent.config import AgentConfig
 from agent.context_manager import rebuild_history_messages, attach_tool_result, _collect_attachment_media
 from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
-from agent import conversation_store, scene_context
+from agent import conversation_hub, conversation_store, scene_context
 # 审批超时中止本轮的信号异常（仅 stdlib 依赖，模块级导入无循环风险）。
 from user_platform.node_client.approvals import ApprovalDenied, ApprovalTimeout
 
@@ -708,8 +708,31 @@ async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller
 
 @router.get("/agents/{agent_id}/skills")
 async def get_agent_skills(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """Deprecated: the platform Skill catalog was removed; agents use SOPs."""
-    return {"skills": []}
+    """技能目录（对话输入框 `/` 弹层用）：运行时聚合 SOP 目录 + 生效 MCP 服务。
+
+    只回名字/描述，不回正文——正文在 turn 组装时按需内联进 system prompt。
+    鉴权与 GET /agent/agents/{id}/sops 同口径（owner 或平台 agent）。
+    """
+    from db import PostgresClient
+    from agent.skill_slash import build_catalog
+
+    row = await PostgresClient.get_agent(agent_id)
+    if not row:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    owner = row.get("user_id")
+    if caller is not None and owner is not None and str(owner) != str(caller):
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    catalog = await build_catalog(agent_id, mcp_user_id=row.get("mcp_user_id"))
+    return {"skills": [
+        {
+            "kind": it.kind,
+            "name": it.name,
+            "display_name": it.display_name or it.name,
+            "description": it.description,
+            "enabled": it.enabled,
+        }
+        for it in catalog.items
+    ]}
 
 
 @router.get("/agents/{agent_id}/sops")
@@ -1143,9 +1166,10 @@ class SendMessageRequest(BaseModel):
     # GA chapter6 execution modes. interact = one-shot Q&A (default).
     # plan = complex-task planning (plan_sop, plan.md). goal = open objective +
     # time budget driven by Guardian until budget/turns exhausted.
-    # auto = 与 interact 同样的执行流程，只是审批门槛放宽：命中该执行节点
-    # 管理员维护的免审名单（auto_allow_keys）的只读命令不再弹卡。code_run 在
-    # auto 下仍然必审（服务端执行代码，没有分级风险判定之前不放行）。
+    # auto = 与 interact 同样的执行流程，但审批全部自动放行：node_shell_exec /
+    # code_run / 越界 file_write 三类审批卡都不弹，直接执行（审计仍记录）。
+    # 等价于 Claude Code 的 bypassPermissions / Codex 的 danger-full-access，
+    # 是用户显式选择的高权限模式。
     mode: Literal["interact", "plan", "goal", "auto"] = "interact"
     goal_config: GoalConfig | None = None
 
@@ -1491,7 +1515,7 @@ async def upload_chat_conversation_attachment(
     return result
 
 
-async def _stream_conversation_turn(
+async def _start_conversation_turn(
     *,
     conv: dict,
     conv_id: str,
@@ -1503,18 +1527,15 @@ async def _stream_conversation_turn(
     terminal_context: Any,
     max_turns: int | None,
     turn_reasoning_effort: str | None,
-) -> StreamingResponse:
-    """运行一次 agent 对话轮并把事件以 SSE 流回投。
+) -> dict[str, Any]:
+    """异步启动一轮 agent 运行，事件走 conversation_hub 广播，立即返回占位结果。
 
     send_message 与 retry_message 共用本函数：前者新建 user+assistant 占位后调用，
-    后者复用既有失败 assistant 消息（reset 为 streaming）后调用。assistant_msg_id
-    决定本轮写回的目标消息；history 由 get_messages 读取并排除 assistant_msg_id，
-    两种入口的上下文构建因此同形。mode/goal_config/terminal_context/max_turns
-    由调用方按入口语义传入（retry 固定 interact / 无 goal / 无 terminal_context）。
+    后者复用既有失败 assistant 消息（reset 为 streaming）后调用。事件消费改由
+    GET /conversations/{id}/events（或外部中继）接管，三端同一条序列。
     """
     from db import PostgresClient
 
-    queue: asyncio.Queue = asyncio.Queue()
     collected_tool_calls: list[dict[str, Any]] = []
     collected_tool_results: list[Any] = []
     collected_media: list[dict[str, Any]] = []
@@ -1549,6 +1570,9 @@ async def _stream_conversation_turn(
         nonlocal collected_usage, collected_reasoning, collected_content, _last_persist_ts
         # 主 agent 工具调用落库，供历史回放显示；子 agent 事件只实时展示，不混入主轮次。
         etype = event.get("type")
+        # question 事件的 offset：折叠进正文**之前**的长度。晚加入的订阅端快照里
+        # 可能已含这段问题文本（checkpoint 已落库），靠 offset 判重。
+        question_offset: int | None = None
         if etype == "tool_call":
             collected_tool_calls.append({
                 # id 是 assistant.tool_calls 与 role=tool 的唯一相关性键。agent_loop
@@ -1589,6 +1613,7 @@ async def _stream_conversation_turn(
             # ask_user 把问题并入正文展示，同时作为检查点立即落库。
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
             q = str(data.get("question") or event.get("message") or "")
+            question_offset = len(collected_content)
             if q:
                 collected_content = f"{collected_content}\n\n{q}".strip("\n")
             # ask_user 的 media 与工具结果同一套形状驱动收集 + 认领；否则刷新后历史
@@ -1597,7 +1622,21 @@ async def _stream_conversation_turn(
             await _persist_progress()
         elif etype == "done" and isinstance(event.get("usage"), dict):
             collected_usage = event["usage"]
-        await queue.put(event)
+        # 广播给该会话的全部订阅者（发起方与旁观方消费同一条序列）。原先的局部
+        # asyncio.Queue 只服务本次 HTTP 响应，是「谁发起谁看得到」的根因。
+        # content/reasoning/question 是"会改正文"的事件，带 offset 供订阅端与快照
+        # 对齐：快照里的 collected_content 永远是权威前缀，offset < 快照长度 = 已含
+        # → 跳过；== 快照长度 → 应用；> → 说明缺了中间段，订阅端整页重拉。
+        out = dict(event)
+        # 归属的 assistant 消息：旁观方没有「本轮创建的那条本地占位」，只能靠 id 对上。
+        out["message_id"] = assistant_msg_id
+        if etype in ("content", "reasoning"):
+            _txt = str(event.get("text") or "")
+            _acc = collected_content if etype == "content" else collected_reasoning
+            out["offset"] = max(0, len(_acc) - len(_txt))
+        elif etype == "question" and question_offset is not None:
+            out["offset"] = question_offset
+        await conversation_hub.publish(conv_id, out)
 
     async def run_agent():
         agent = None
@@ -1658,7 +1697,27 @@ async def _stream_conversation_turn(
             # 配置先解析：审批超时是 per-Agent 配置，下面建 node shell / code_run 两个
             # 审批批次时都要用。_ensure_config 幂等（已解析则直接返回缓存）。
             config = await agent._ensure_config()
+            # 技能激活（/名字 标记）：从会话历史推导激活集并填进 agent，让
+            # _ensure_resources 把对应 MCP 服务/SOP 从指针提升为全文内联。
+            # 历史在上方 get_messages 已取好，这里传引用避免二次查询；失败只
+            # 降级为无技能，绝不阻断发送。
+            try:
+                from agent.skill_slash import apply_skill_activations
+
+                await apply_skill_activations(
+                    agent,
+                    conv_id=conv_id,
+                    agent_id=agent_id,
+                    mcp_user_id=getattr(config, "mcp_user_id", None),
+                    history=history,
+                )
+            except Exception as exc:  # noqa: BLE001 — 技能推导失败不影响本轮发送
+                logger.warning("[skill] activation failed agent=%s: %s", agent_id, exc)
             approval_timeout = int(getattr(config, "approval_timeout_seconds", 0) or 0)
+            # auto 执行模式：预扫全部自动放行，审批卡不弹。与 plan/goal 的 system
+            # prompt 增值互斥（auto 只改审批口径，不改执行语义），故在构造三个审批
+            # 批次前先解析，传入 auto_approve；下方 mode_eff 仍按原顺序处理 plan/goal。
+            auto_approve = (mode or "interact").lower() == "auto"
             node_id = ((conv.get("chat_settings") or {}).get("node_id") or "").strip()
             node_shell_batch = None
             if node_id:
@@ -1690,6 +1749,7 @@ async def _stream_conversation_turn(
                     shell_flavor=shell_flavor,
                     auto_allow_keys=auto_allow_keys,
                     timeout_seconds=approval_timeout,
+                    auto_approve=auto_approve,
                 )
             # 注入事件出口：子 agent spawn 时把 subagent_* 事件透传回主对话 SSE 流。
             agent.set_event_sink(on_event)
@@ -1708,6 +1768,7 @@ async def _stream_conversation_turn(
             effective_model = getattr(llm, "model", "") or ""
             tools, skill_index = await agent._ensure_resources()
             from agent.code_run_approval import CodeRunApprovalBatch
+            from agent.file_write_approval import FileWriteApprovalBatch
 
             code_run_batch = CodeRunApprovalBatch(
                 conversation_id=conv_id,
@@ -1715,8 +1776,22 @@ async def _stream_conversation_turn(
                 caller=caller,
                 emit=on_event,
                 timeout_seconds=approval_timeout,
+                auto_approve=auto_approve,
             )
             tools.set_code_run_approval(code_run_batch)
+            # 越界写入审批：file_write/file_patch 撞 allowed_roots / denied_patterns
+            # 时弹一张卡（工作区内写入不经过它，行为不变）。与 code_run 同一批预扫，
+            # 合并进 _prepare_tool_batch；无人值守入口不挂它 → fail closed。
+            file_write_batch = FileWriteApprovalBatch(
+                conversation_id=conv_id,
+                agent_id=int(agent_id or 0),
+                caller=caller,
+                emit=on_event,
+                security=tools.context.security,
+                timeout_seconds=approval_timeout,
+                auto_approve=auto_approve,
+            )
+            tools.set_file_write_approval(file_write_batch)
             if skill_index:
                 effective_system_prompt = f"{effective_system_prompt}\n\n{skill_index}".strip()
             # The history was assembled before resource initialization. Refresh or
@@ -1781,6 +1856,7 @@ async def _stream_conversation_turn(
 
             async def _prepare_tool_batch(tool_calls: list[dict]) -> None:
                 await code_run_batch.prepare(tool_calls)
+                await file_write_batch.prepare(tool_calls)
                 if node_shell_batch is not None:
                     await node_shell_batch.prepare(tool_calls)
 
@@ -1851,7 +1927,7 @@ async def _stream_conversation_turn(
                 usage=collected_usage or None,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except asyncio.CancelledError:
             await conversation_store.update_message(
                 assistant_msg_id,
@@ -1860,7 +1936,7 @@ async def _stream_conversation_turn(
                 error="已中止",
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except ApprovalDenied:
             # 用户主动拒绝不是故障：正常结束本轮，不发 error 事件，也绝不把 denied
             # 工具结果喂回模型继续跑。审批卡已由 resolveApproval 翻成「已拒绝」。
@@ -1877,7 +1953,7 @@ async def _stream_conversation_turn(
                 usage=collected_usage or None,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except ApprovalTimeout as timeout_exc:
             # 审批超时：本轮就此结束，不把「被拒绝」喂回模型跑下一轮。已流出的正文/
             # 工具调用由 _persist_progress 落过库，刷新后能看到停在哪一步。
@@ -1892,8 +1968,8 @@ async def _stream_conversation_turn(
                 error=error_text,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "error", "message": error_text})
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "error", "message": error_text})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         except Exception as e:
             error_text = "".join(traceback.format_exception_only(type(e), e)).strip()
             await conversation_store.update_message(
@@ -1903,8 +1979,8 @@ async def _stream_conversation_turn(
                 error=error_text,
                 reasoning=collected_reasoning,
             )
-            await queue.put({"type": "error", "message": error_text})
-            await queue.put({"type": "end"})
+            await conversation_hub.publish(conv_id, {"type": "error", "message": error_text})
+            await conversation_hub.publish(conv_id, {"type": "end"})
         finally:
             try:
                 manager = getattr(agent, "_mcp_manager", None)
@@ -1915,18 +1991,60 @@ async def _stream_conversation_turn(
 
     task = asyncio.create_task(run_agent())
     _CONV_TASKS[conv_id] = task
+    # 旧实现里 _CONV_TASKS 由 SSE event_generator 的 finally 摘除；现在事件改走
+    # conversation_hub 扇出、POST 不再持有连接，摘除必须跟着任务生命周期走。
+    task.add_done_callback(
+        lambda t, cid=conv_id: _CONV_TASKS.pop(cid, None) if _CONV_TASKS.get(cid) is t else None
+    )
+    return {"assistant_message_id": assistant_msg_id, "status": "streaming"}
 
-    async def event_generator():
+
+def _conversation_events_response(conv_id: str) -> StreamingResponse:
+    """对话事件订阅流：首帧权威快照，其后实时增量，终态自动收口。
+
+    - 首帧 ``snapshot``：``get_messages`` 的全量权威状态（快照即权威，客户端渲染
+      以它为基底）。
+    - 之后逐帧转发 conversation_hub 广播的实时事件（content/reasoning 带 offset，
+      工具卡按 id 幂等）。
+    - 终态帧（done/error）之后补一帧 ``end`` 并收口——客户端据此重订阅拿下一轮。
+      连接的存续、重连、历史补拉全部是客户端的职责，服务端不记任何订阅状态。
+
+    快照在**订阅之后**读取：快照已含的增量靠 offset 去重（前缀性质），快照没含的
+    在环形缓冲里一定还有……不，本模块刻意不缓存事件——缺的段由客户端整页重拉。
+    """
+
+    async def event_stream():
+        queue = conversation_hub.subscribe(conv_id)
         try:
+            messages = await conversation_store.get_messages(conv_id)
+            # 首帧快照：连接此刻的权威状态。订阅在读取之前完成，两者之间到达的增量
+            # 靠 offset 与快照前缀对齐，不会出现「订阅到了但快照里没有」的缺口。
+            yield f"data: {json.dumps({'type': 'snapshot', 'messages': messages}, ensure_ascii=False)}\n\n"
             while True:
                 event = await queue.get()
                 if event.get("type") == "end":
+                    # 一轮收口：关连接。发起方的读循环就此退出（loading 落定）；
+                    # 旁观方重订阅拿下一轮（快照先给全量，无状态可丢）。
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     break
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         finally:
-            _CONV_TASKS.pop(conv_id, None)
+            conversation_hub.unsubscribe(conv_id, queue)
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=_stream_headers())
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_stream_headers())
+
+
+@router.get("/conversations/{conv_id}/events")
+async def stream_conversation_events(
+    conv_id: str,
+    caller: str | None = Depends(get_agent_caller),
+) -> StreamingResponse:
+    """订阅一条对话的实时事件流（多订阅者：发起方与旁观方同一条序列）。"""
+    _require_ch()
+    conv = await conversation_store.get_conversation_owned(caller, conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return _conversation_events_response(conv_id)
 
 
 @router.post("/conversations/{conv_id}/messages")
@@ -1979,7 +2097,7 @@ async def send_message(conv_id: str, request: SendMessageRequest, caller: str | 
         title = request.content[:30] + ("..." if len(request.content) > 30 else "")
         await conversation_store.update_conversation(conv_id, title=title)
 
-    return await _stream_conversation_turn(
+    return await _start_conversation_turn(
         conv=conv,
         conv_id=conv_id,
         assistant_msg_id=assistant_msg_id,
@@ -2071,7 +2189,7 @@ async def retry_message(
         else None
     )
 
-    return await _stream_conversation_turn(
+    return await _start_conversation_turn(
         conv=conv,
         conv_id=conv_id,
         assistant_msg_id=int(message_id),

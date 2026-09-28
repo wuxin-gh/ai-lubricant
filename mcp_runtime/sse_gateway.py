@@ -30,6 +30,8 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.responses import StreamingResponse
 from loguru import logger
 
+from cryptography.exceptions import InvalidTag  # noqa: E402 —— 仅密码帧用于「密钥已变更」判定
+
 from mcp_builtin.device_control import protocol as proto
 from mcp_builtin.device_control.driver import DeviceContext
 from .registry import registry
@@ -97,6 +99,7 @@ _BUILTIN_SERVICE_RESOURCE_TYPE = {
     "mail": {"mail_account"},
     "issue-workflow": set(),
     "device-control": {"device"},
+    "site-runner": {"site"},
 }
 
 
@@ -399,6 +402,20 @@ class _ExtWsAdapter:
         except Exception:
             # 发送失败（连接已断等）静默：driver 的超时轮询会兜底。
             pass
+
+    def post_message(self, payload: str) -> None:
+        """向该连接 fire-and-forget 投递一帧，**不阻塞调用线程**。
+
+        send_message 会 ``.result(timeout=10)`` 等待，适合 driver 同步 exec 的往返；
+        但「配置变更 → 通知所有已连接浏览器刷新 agent 列表」这类广播如果在事件
+        循环线程里调用会死锁（在自己循环上 .result() 永远排不上），所以这里只把
+        协程调度进连接所属的 loop 就返回，发送失败静默（连接已断则客户端重连后
+        自然重拉一次列表）。
+        """
+        try:
+            asyncio.run_coroutine_threadsafe(self._ws.send_text(payload), self._loop)
+        except Exception:
+            pass
     def close_auth(self, code: int, reason: str) -> None:
         # 可能从两种上下文被调用：
         # - driver 工作线程（execute_js 等）：跨线程，用 run_coroutine_threadsafe 并等待。
@@ -419,31 +436,43 @@ class _ExtWsAdapter:
             pass
 
 
-def _is_chat_frame(raw: str) -> bool:
-    """聊天帧与 cdp driver 帧复用同一条扩展 WebSocket，按 type 前缀分流。"""
-    try:
-        return str(json.loads(raw).get("type") or "").startswith("chat_")
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return False
+def _frame_type(raw: str) -> str:
+    """取扩展帧的 type；非 JSON 或非对象返回空串。
 
-
-def _is_ping_frame(raw: str) -> bool:
-    """扩展 keepalive 探活帧（background 每 ~24s 发一次）。必须回 pong：
-    半开连接上 ws.send 永远本地成功，扩展只能靠「发了 ping 却收不到任何回帧」判死。"""
+    原先 ping/chat 各解析一次，再加 net_event 就是每帧三次 parse。收敛成一次。
+    """
     try:
-        return json.loads(raw).get("type") == "ping"
+        data = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return False
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("type") or "")
 
 
 async def _route_ext_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter", driver) -> None:
-    """已认证扩展连接的逐帧分发：探活 / 聊天 / cdp driver 帧。"""
-    if _is_ping_frame(raw):
+    """已认证扩展连接的逐帧分发：探活 / 聊天 / 抓包推送 / cdp driver 帧。"""
+    frame_type = _frame_type(raw)
+    if frame_type == "ping":
         await _send_ws_protocol(websocket, "pong")
         return
-    if _is_chat_frame(raw):
+    if frame_type.startswith("chat_"):
         await _handle_chat_frame(raw, websocket, adapter, driver)
         return
+    if frame_type.startswith("pwd_"):
+        await _handle_pwd_frame(raw, websocket, adapter)
+        return
+    if frame_type == "net_event":
+        # 站点引擎的抓包推送（browser_network_start push=true）。投递成功即消费掉；
+        # 未注册的 captureId 返回 False，落回 driver 帧路径（拉取式抓包不受影响）。
+        from mcp_builtin.site_runner import capture as site_capture
+
+        try:
+            frame = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if site_capture.deliver(frame):
+            return
     await asyncio.to_thread(driver.ingest_message, raw, adapter)
 
 
@@ -480,6 +509,114 @@ def _owned_chat_page(driver, adapter: _ExtWsAdapter, session_key: str):
     return page
 
 
+# ── 浏览器插件密码管理器帧 ────────────────────────────────────────────────────
+
+async def _send_pwd_frame(websocket: WebSocket, payload: dict) -> None:
+    await websocket.send_text(json.dumps(payload, ensure_ascii=False))
+
+
+async def _send_pwd_error(websocket: WebSocket, req_id: str, message: str) -> None:
+    await _send_pwd_frame(
+        websocket, {"type": "pwd_error", "reqId": req_id, "ok": False, "message": message}
+    )
+
+
+def _pwd_int_id(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+# 存储层 ValueError code → 用户可读中文（口径见 browser_password_store）。
+_PWD_VALUE_ERRORS = {
+    "domain_required": "域名无效",
+    "username_required": "账号不能为空",
+    "password_required": "密码不能为空",
+    "password_too_long": "密码过长",
+    "username_too_long": "账号过长",
+    "domain_too_long": "域名过长",
+    "password_quota_exceeded": "保存的密码数量已达上限（500 条）",
+    "duplicate_entry": "该站点下已存在同名账号记录",
+    "invalid_blob": "记录无法解密（服务端密钥已变更）",
+    "unsupported_blob_version": "记录无法解密（服务端密钥已变更）",
+}
+
+
+async def _handle_pwd_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter") -> None:
+    """处理浏览器插件密码管理器帧（list/get/save/delete）。
+
+    身份只取自已鉴权连接（client_id → owner_user_id），帧内任何身份字段一律
+    忽略——同 ``_chat_identity`` 口径，防止页面伪造 owner 读写他人密码。
+
+    ⚠ 帧负载含明文密码：本函数内除 ``logger.exception`` 外**不得记录任何 payload
+    内容**，也不得把 ``raw`` / ``frame`` 交给 logger。
+    """
+    try:
+        frame = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    if not isinstance(frame, dict):
+        return
+    req_id = str(frame.get("reqId") or "")
+    if not req_id:
+        return
+
+    client_id = str(adapter._client_id or "")
+    if not client_id:
+        await _send_pwd_error(websocket, req_id, "连接身份无效")
+        return
+
+    import mcp_plugin_store
+
+    owner = await mcp_plugin_store.get_cdp_client_owner_user_id(client_id)
+    if not owner:
+        await _send_pwd_error(websocket, req_id, "该客户端未绑定用户，无法使用密码管理")
+        return
+
+    import browser_password_store as pwd_store
+
+    kind = str(frame.get("type") or "")
+    try:
+        if kind == "pwd_list":
+            entries = await pwd_store.list_passwords(owner, frame.get("domain") or None)
+            await _send_pwd_frame(websocket, {"type": "pwd_list_result", "reqId": req_id, "ok": True, "entries": entries})
+        elif kind == "pwd_get":
+            entry = await pwd_store.get_password(owner, _pwd_int_id(frame.get("id")))
+            if entry is None:
+                await _send_pwd_error(websocket, req_id, "记录不存在")
+            else:
+                await _send_pwd_frame(websocket, {"type": "pwd_get_result", "reqId": req_id, "ok": True, "entry": entry})
+        elif kind == "pwd_save":
+            entry = await pwd_store.upsert_password(
+                owner,
+                domain=frame.get("domain") or "",
+                username=frame.get("username") or "",
+                password=frame.get("password") or "",
+                url=frame.get("url") or "",
+                # 插件侧自动保存 → browser；网页端编辑走 REST（见 routes_browser_passwords）
+                source="browser",
+            )
+            await _send_pwd_frame(websocket, {"type": "pwd_save_result", "reqId": req_id, "ok": True, "entry": entry})
+        elif kind == "pwd_delete":
+            entry_id = _pwd_int_id(frame.get("id"))
+            if not await pwd_store.delete_password(owner, entry_id):
+                await _send_pwd_error(websocket, req_id, "记录不存在")
+            else:
+                await _send_pwd_frame(websocket, {"type": "pwd_delete_result", "reqId": req_id, "ok": True, "id": entry_id})
+        else:
+            await _send_pwd_error(websocket, req_id, "不支持的密码管理操作")
+    except ValueError as exc:
+        await _send_pwd_error(websocket, req_id, _PWD_VALUE_ERRORS.get(str(exc), "参数无效"))
+    except InvalidTag:
+        # 密钥已轮换 / 密文被篡改：给出可操作提示而非通用失败。
+        await _send_pwd_error(websocket, req_id, "记录无法解密（服务端密钥已变更）")
+    except Exception:
+        # 不记录 payload（含明文密码）；仅记异常栈。
+        logger.exception("[cdp-bridge] pwd frame failed")
+        await _send_pwd_error(websocket, req_id, "密码管理操作失败，请稍后重试")
+
+
 async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdapter, driver=None) -> None:
     """处理网页侧 Agent 对话帧，身份仅来自已认证 CDP WebSocket。"""
     try:
@@ -495,7 +632,7 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
 
     identity = _chat_identity(adapter, frame)
     client_id = identity["client_id"]
-    # 网页对话由 CDP 客户端驱动：可选 agent = 该客户端的 agent_ids（未选则不允许操作）。
+    # 网页对话由 CDP 客户端驱动：可选 agent = 授权了该客户端的 agent（agent 侧 grants）。
     if not client_id:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "连接身份无效"})
         return
@@ -508,6 +645,25 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
 
     if kind == "chat_list_models":
         await _proxy_chat_list_models(frame, identity, websocket)
+        return
+
+    if kind == "chat_watch":
+        # 面板把某会话切到前台 → 确保该会话的泵在跑。快照由面板自己走
+        # chat_load_conversation（已有路径），这里不重复拉一次历史。
+        conv_id = str(frame.get("conversationId") or "").strip()
+        if not conv_id:
+            await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId is required"})
+            return
+        _ensure_conversation_pump(websocket, conv_id)
+        await _send_chat_frame(websocket, {"type": "chat_watch_ok", "reqId": req_id, "conversationId": conv_id})
+        return
+
+    if kind == "chat_unwatch":
+        # 该 WS 上已无标签页看这个会话 → 撤泵。只是在释放订阅，不涉及任何状态恢复。
+        conv_id = str(frame.get("conversationId") or "").strip()
+        if conv_id:
+            drop_conversation_pump(websocket, conv_id)
+        await _send_chat_frame(websocket, {"type": "chat_unwatch_ok", "reqId": req_id, "conversationId": conv_id})
         return
 
     if kind == "chat_abort":
@@ -573,18 +729,6 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
     task.add_done_callback(lambda _: _CHAT_TASKS.pop(req_id, None))
 
 
-def _is_connect_phase_error(exc: BaseException) -> bool:
-    """异常是否发生在「请求还没送到 agent」的建连阶段。
-
-    只有建连失败才能安全重发：POST body 根本没到主服务，agent 没起过这一轮，
-    重试不会让已经执行过的工具再跑一遍。读流中途断开不算 —— 那时 agent 可能
-    已经调过浏览器工具了。
-    """
-    import aiohttp
-
-    return isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError))
-
-
 def _relay_failure_message(exc: BaseException) -> str:
     """把内部异常转成给网页用户看的话术。
 
@@ -602,155 +746,97 @@ def _relay_failure_message(exc: BaseException) -> str:
     return "对话服务异常，请稍后重试"
 
 
-def _upstream_error_message(status: int, body: str) -> str:
-    """把 agent 端点的 4xx/5xx 响应体转成给页面看的话术。
+# ── 会话事件泵：conversation_hub → 扩展 WS ────────────────────────────────────
+#
+# 一条扩展 WS 对每个会话最多一个泵；泵把 hub 广播的事件转成带 conversationId 的
+# chat_event 帧发回扩展（不带 reqId —— 它不绑定某一次请求，由扩展侧按
+# convWatchers 扇给所有正在看该会话的标签页）。
+#
+# 生命周期只跟着连接走：WS 断开 / 发送失败 → 泵退出并退订；面板不再看某会话时
+# 由 chat_unwatch 主动撤泵。服务端不记「这个连接欠了哪些事件」——断线客户端自己
+# 重连 + 重拉历史（chat_watch 的首帧快照）。
+_CONV_PUMPS: dict[tuple[int, str], asyncio.Task] = {}
 
-    响应体可能是 FastAPI 的 ``{"detail": ...}``，也可能是裸文本。取出其中人类
-    可读的那段后再统一擦掉 URL —— 上游文案里也可能嵌内部地址，不能原样回投。
-    """
-    text = ""
+
+def _ensure_conversation_pump(websocket: WebSocket, conv_id: str) -> None:
+    key = (id(websocket), conv_id)
+    task = _CONV_PUMPS.get(key)
+    if task is not None and not task.done():
+        return
+    task = asyncio.create_task(_conversation_pump(websocket, conv_id))
+    _CONV_PUMPS[key] = task
+    task.add_done_callback(
+        lambda t, k=key: _CONV_PUMPS.pop(k, None) if _CONV_PUMPS.get(k) is t else None
+    )
+
+
+def drop_conversation_pump(websocket: WebSocket, conv_id: str) -> None:
+    """撤掉某会话的泵（该 WS 上已无标签页在看它）。"""
+    task = _CONV_PUMPS.pop((id(websocket), conv_id), None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _conversation_pump(websocket: WebSocket, conv_id: str) -> None:
+    from agent import conversation_hub
+
+    queue = conversation_hub.subscribe(conv_id)
     try:
-        parsed = json.loads(body)
-    except (TypeError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict):
-        for key in ("message", "detail", "error"):
-            value = parsed.get(key)
-            if isinstance(value, str) and value.strip():
-                text = value.strip()
-                break
-            if isinstance(value, dict) and isinstance(value.get("message"), str):
-                text = str(value["message"]).strip()
-                break
-    elif isinstance(body, str):
-        text = body.strip()
-    if not text:
-        return f"对话服务返回错误（HTTP {status}），请稍后重试"
-    return re.sub(r"https?://[^\s,'\"]+", "内部服务", text)[:300]
-
-
-async def _relay_agent_sse(url: str, headers: dict, payload: dict | None, req_id: str, websocket: WebSocket) -> None:
-    """POST 主服务的 agent SSE 端点，逐事件回投到扩展 WebSocket。
-
-    收尾策略（稳健优先）：
-    - agent 流正常结束会带 ``done``/``error`` 事件，收到即回投并返回。
-    - 若底层 chunked 传输被截断（aiohttp 抛 ClientPayloadError/TransferEncodingError）
-      或流在没有终止事件的情况下自然 EOF：只要已经收到过内容，就补发一个合成
-      ``done`` 事件，让面板正常收尾而不是把传输层抖动当成对话失败。
-    - 只有在「一个字节都没读到」时才按错误回传，避免把 agent 输出丢给用户。
-    - 任何路径都保证最终有且只有一个终止帧（done/error），面板才能解锁。
-
-    建连阶段失败（连不上/连接超时）会自动重发几次：那时 POST body 还没到主服务，
-    agent 没起过这一轮，重发不会让已执行的工具重跑。一旦读到过任何事件就不再
-    重发 —— agent 已经在干活了，重发会产生第二轮副作用。
-
-    回投给页面的错误文案一律走 _relay_failure_message / _upstream_error_message
-    归一，异常原文只进服务端日志（原文含回环地址与内部路径）。
-
-    chat_send 与 chat_retry 共用：两者的事件流形态相同，只有 URL/payload 不同。
-    """
-    import aiohttp
-
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
-
-    saw_terminal = False   # 收到过 agent 明确的 done/error 事件
-    saw_any_event = False  # 收到过任何可解析事件（含 conversation/content/...）
-
-    async def _emit_event(event: dict) -> bool:
-        """回投一个 agent 事件；返回 True 表示这是终止事件（done/error）。"""
-        nonlocal saw_any_event
-        saw_any_event = True
-        await _send_chat_frame(websocket, {"type": "chat_event", "reqId": req_id, "event": event})
-        return event.get("type") in {"done", "error"}
-
-    max_attempts = 3
-    backoff = 0.5
-    for attempt in range(1, max_attempts + 1):
+        while True:
+            event = await queue.get()
+            await _send_chat_frame(
+                websocket,
+                {"type": "chat_event", "conversationId": conv_id, "event": event},
+            )
+    except Exception:  # noqa: BLE001 — 连接断开/发送失败：泵退出，不留任何状态
+        pass
+    finally:
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, headers=headers, json=payload) as response:
-                    if response.status >= 400:
-                        detail = await response.text()
-                        logger.warning(f"[cdp-chat] agent 端点 {url} 返回 HTTP {response.status}: {detail[:500]}")
-                        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _upstream_error_message(response.status, detail)})
-                        return
-                    buffer = ""
-                    try:
-                        async for chunk in response.content.iter_any():
-                            buffer += chunk.decode("utf-8", errors="replace")
-                            lines = buffer.split("\n")
-                            buffer = lines.pop()
-                            for line in lines:
-                                if not line.startswith("data: "):
-                                    continue
-                                try:
-                                    event = json.loads(line[6:])
-                                except json.JSONDecodeError:
-                                    continue
-                                if await _emit_event(event):
-                                    saw_terminal = True
-                                    return
-                    except (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError) as exc:
-                        # chunked 传输被截断（"Not enough data for satisfy transfer length
-                        # header." 即属此类）。已读到内容 → 按正常收尾补 done；否则才算失败。
-                        if not saw_any_event:
-                            logger.warning(f"[cdp-chat] agent 流在读到任何事件前中断（{url}）: {exc!r}")
-                            await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
-                            return
-                    # EOF：flush 尾部缓冲里可能残留的最后一条完整 data 行。
-                    tail = buffer.strip()
-                    if tail.startswith("data: "):
-                        try:
-                            event = json.loads(tail[6:])
-                        except json.JSONDecodeError:
-                            event = None
-                        if event is not None and await _emit_event(event):
-                            saw_terminal = True
-                            return
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            if saw_terminal:
-                return
-            if attempt < max_attempts and not saw_any_event and _is_connect_phase_error(exc):
-                logger.warning(f"[cdp-chat] 连接 agent 服务失败（第 {attempt}/{max_attempts} 次，{backoff}s 后重试）: {exc!r}")
-                await asyncio.sleep(backoff)
-                backoff *= 2
-                continue
-            logger.warning(f"[cdp-chat] 转发 agent 流失败（{url}）: {exc!r}")
-            await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
-            return
-        break
-
-    # 流结束但 agent 没发终止事件（自然 EOF / 截断后已有内容）：补一个 done 收尾，
-    # 面板据此解锁，不把传输层抖动误报成对话错误。
-    if not saw_terminal:
-        await _send_chat_frame(websocket, {"type": "chat_event", "reqId": req_id, "event": {"type": "done"}})
+            conversation_hub.unsubscribe(conv_id, queue)
+        except Exception:  # noqa: BLE001
+            pass
 
 
-def _agent_internal_headers(identity: dict) -> dict | None:
-    """构造调主服务 CDP agent 端点的内部鉴权头；未配置 token 返回 None。"""
-    import os
+async def _post_chat_turn(
+    path: str, identity: dict, payload: dict | None, req_id: str, websocket: WebSocket,
+    conv_hint: str = "",
+) -> str:
+    """POST 发起一轮（发送与订阅已分离：响应是 JSON，事件走会话泵）。
 
-    internal_token = os.environ.get("AGENT_INTERNAL_TOKEN", "")
-    if not internal_token:
-        return None
-    return {
-        "X-Internal-Token": internal_token,
-        "X-Cdp-Client-Id": identity["client_id"],
-        "X-Cdp-Client-Alias": identity["client_alias"],
-        "X-Cdp-Session-Key": identity["session_key"],
-    }
+    成功 → 回 chat_send_ok{conversationId, assistantMessageId} 并确保该会话的泵在跑；
+    失败 → 把 detail 透回 chat_error（409=本轮执行中、403=无权、404=会话不存在）。
+    返回 conversation_id（失败为空串）。
+    """
+    status, data = await _agent_internal_request("POST", path, identity, json_body=payload)
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return ""
+    if status >= 400 or not isinstance(data, dict):
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if isinstance(detail, str) and detail:
+            message = detail
+        elif detail is not None:
+            message = json.dumps(detail, ensure_ascii=False)
+        else:
+            message = f"agent service HTTP {status}"
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": message})
+        return ""
+    conv_id = str(data.get("conversation_id") or conv_hint or "")
+    await _send_chat_frame(websocket, {
+        "type": "chat_send_ok",
+        "reqId": req_id,
+        "conversationId": conv_id,
+        "assistantMessageId": data.get("assistant_message_id"),
+    })
+    if conv_id:
+        _ensure_conversation_pump(websocket, conv_id)
+    return conv_id
 
 
 async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket: WebSocket) -> None:
-    """发起一轮网页对话：组装 payload 后交 _relay_agent_sse 回投事件。"""
+    """发起一轮网页对话：组装 payload 后 POST 启动；事件由会话泵广播。"""
     req_id = str(frame["reqId"])
     agent_base = _AGENT_INTERNAL_BASE
-    headers = _agent_internal_headers(identity)
-    if headers is None:
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
-        return
     payload = {
         "agent_id": frame["agentId"],
         "content": frame["content"],
@@ -777,24 +863,26 @@ async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket:
             "objective": objective,
             "budget_seconds": max(60, int(minutes * 60)),
         }
-    await _relay_agent_sse(f"{agent_base}/agent/client/messages", headers, payload, req_id, websocket)
+    await _post_chat_turn(
+        f"{agent_base}/agent/client/messages",
+        identity, payload, req_id, websocket,
+        conv_hint=str(frame.get("conversationId") or ""),
+    )
 
 
 async def _proxy_chat_retry(frame: dict, identity: dict, websocket: WebSocket) -> None:
-    """重试一条失败的 assistant 消息：调主服务 retry 端点，事件流与 send 同形。"""
+    """重试一条失败的 assistant 消息：POST 启动新一轮，事件由会话泵广播。"""
     req_id = str(frame["reqId"])
     agent_base = _AGENT_INTERNAL_BASE
-    headers = _agent_internal_headers(identity)
-    if headers is None:
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
-        return
     conv_id = str(frame.get("conversationId") or "").strip()
     message_id = frame.get("messageId")
     if not conv_id or message_id is None:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId and messageId are required"})
         return
-    url = f"{agent_base}/agent/client/conversations/{conv_id}/messages/{message_id}/retry"
-    await _relay_agent_sse(url, headers, None, req_id, websocket)
+    await _post_chat_turn(
+        f"{agent_base}/agent/client/conversations/{conv_id}/messages/{message_id}/retry",
+        identity, None, req_id, websocket, conv_hint=conv_id,
+    )
 
 
 
