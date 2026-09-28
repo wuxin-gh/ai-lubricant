@@ -948,3 +948,170 @@ async def rename_environment_session(
             return item
     raise EnvironmentError("not_found", "该会话不在此环境")
 
+
+
+# 账本 task_id 的瞬时占位值：一次采用正在进行中。不是任务 id，绝不返回给页面。
+_ADOPT_CLAIM = "__adopting__"
+
+
+async def adopt_environment_session(
+    user_id: str,
+    env_id: str,
+    session_id: str,
+    *,
+    parent_api_key_id: int | None = None,
+    model_id: str | None = None,
+    mode: str | None = None,
+) -> dict:
+    """二次同步：把一条外部编辑器会话**采用成平台任务**。
+
+    为什么需要第二次同步：第一段同步只搬会话元信息（id/标题/状态）——它不花什么
+    成本，列表才有东西可看。要「编辑」某条会话就得给它一个平台身份：任务。任务
+    才有 Key/模型/事件流/计费归属，也才会出现在项目任务列表里。
+
+    三条关键约束：
+
+    1. **桥接 id 空间**。平台任务的 ledger session_id 就是 ``mc_tasks.id``，而扫上来
+       的外部会话是编辑器自己的 uuid——两套 id。链接落在 ``Task.source_editor_session_id``
+       （legacy-session 那条既有链路），账本 ``task_id`` 只是这一页的跳转缓存。
+    2. **续接原会话**。派发时带 ``_session_tags["resume_thread_id"]``，节点据此把
+       编辑器 thread 指回原会话；不带的话节点会开一个全新会话，上下文就丢了。
+    3. **不跑首轮**。``content`` 留空——create_task 明确支持空内容的交互式等待任务
+       （派发后等用户在详情页输入）。把标题当 content 传进去会变成真的第一条消息，
+       采用一次就烧一轮。
+
+    幂等：同一条会话重复采用返回同一个任务（先看账本 task_id，再看 Task 表，
+    两处都命中不了才新建）；并发双击由账本上的原子抢占挡住，不会出现两个任务。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise EnvironmentError("failed_precondition", "数据库连接池不可用")
+
+    row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
+    session_key = str(session_id or "").strip()
+    if not session_key:
+        raise EnvironmentError("invalid_argument", "session_id 不能为空")
+    # 任务必须归属项目——「进项目任务列表」的前提。环境没绑项目就没有归属可言。
+    if row.project_id is None:
+        raise EnvironmentError(
+            "failed_precondition", "该环境未绑定项目，先把环境挂到项目下再同步会话"
+        )
+
+    async with PostgresClient.pool.acquire() as conn:
+        ledger = await conn.fetchrow(
+            "SELECT session_id, provider, status, title, platform_name, task_id "
+            "FROM mc_ac_node_sessions WHERE session_id=$1 AND env_id=$2",
+            session_key, env_key,
+        )
+        if ledger is None:
+            raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
+
+        existing_task = str(ledger["task_id"] or "").strip()
+        if existing_task and existing_task != _ADOPT_CLAIM:
+            return {"task_id": existing_task, "reused": True}
+        if existing_task == _ADOPT_CLAIM:
+            raise EnvironmentError("failed_precondition", "该会话正在同步中，请稍后刷新")
+
+    # 账本 task_id 不是唯一真相：它是这一页的跳转缓存，清过库/老行都可能空着。
+    # 权威链接是 Task.source_editor_session_id（legacy-session 那条既有链路用的
+    # 就是它），所以空的时候按它反查一次，别重复建任务。
+    from .models_task import Task
+
+    adopted = (
+        await Task.filter(source_editor_session_id=session_key, deleted_at=None)
+        .order_by("-created_at")
+        .first()
+    )
+    if adopted is not None:
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id=$1 "
+                "WHERE session_id=$2 AND env_id=$3 AND (task_id IS NULL OR task_id='')",
+                str(adopted.id), session_key, env_key,
+            )
+        return {"task_id": str(adopted.id), "reused": True}
+
+    async with PostgresClient.pool.acquire() as conn:
+        # 原子抢占：只有一个请求能把空位填上占位符，双击的另一个拿到 0 行 → 上面
+        # 的「正在同步中」分支。占位符不是任务 id，成功/失败都要覆盖掉。
+        claimed = _affected_rowcount(
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id=$1 "
+                "WHERE session_id=$2 AND env_id=$3 "
+                "AND (task_id IS NULL OR task_id='')",
+                _ADOPT_CLAIM, session_key, env_key,
+            )
+        )
+        if not claimed:
+            raise EnvironmentError("failed_precondition", "该会话正在同步中，请稍后刷新")
+
+    try:
+        provider = str(ledger["provider"] or row.provider or "").strip().lower()
+        display = _session_display_name(
+            str(ledger["platform_name"] or ""), str(ledger["title"] or ""), session_key
+        )
+        from .task_service import task_service
+
+        created = await task_service.create_task(
+            user_id,
+            {
+                # 空 content = 交互式等待任务（见 docstring 第 3 条）。
+                "content": "",
+                "node_id": str(row.node_id or ""),
+                "provider": provider,
+                "cli_name": provider,
+                "env_id": env_key,
+                "env_name": row.name,
+                "model_id": (model_id or None),
+                "mode": (mode or None),
+                "parent_api_key_id": parent_api_key_id,
+                "extra": {"project_id": str(row.project_id)},
+                # 外部会话 uuid —— 落 Task.source_editor_session_id，
+                # 也是 legacy-session 那条既有反查链路的键。
+                "editor_session_id": session_key,
+                # 续接提示：节点 runtime 用它把 provider thread 指回原会话。
+                "_session_tags": {"resume_thread_id": session_key},
+            },
+            defer_dispatch=True,
+        )
+        task_id = str(created.get("id") or created.get("task_id") or "").strip()
+        if not task_id:
+            raise EnvironmentError("failed_precondition", "同步失败：未返回任务 id")
+        task_pk = _uuid(task_id, field="task_id")
+
+        # 任务名用会话显示名补齐：content 为空 → create_task 那侧派生不出标题，
+        # 列表里会是个无名任务。
+        from .models_task import Task
+
+        await Task.filter(id=task_pk).update(title=display[:120])
+
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id=$1 "
+                "WHERE session_id=$2 AND env_id=$3 AND task_id=$4",
+                task_id, session_key, env_key, _ADOPT_CLAIM,
+            )
+    except EnvironmentError:
+        # 释放抢占，否则这条会话永远卡在占位符上，再也同步不了。
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id='' "
+                "WHERE session_id=$1 AND env_id=$2 AND task_id=$3",
+                session_key, env_key, _ADOPT_CLAIM,
+            )
+        raise
+    except Exception as exc:
+        # 同上释放；create_task 的 ValueError（parent_api_key_required 等）在这里
+        # 包成 EnvironmentError——调用方（路由/前端）只认这一种错误类型，裸
+        # ValueError 会被当成 500。
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id='' "
+                "WHERE session_id=$1 AND env_id=$2 AND task_id=$3",
+                session_key, env_key, _ADOPT_CLAIM,
+            )
+        raise EnvironmentError("failed_precondition", f"同步失败：{exc}") from exc
+
+    return {"task_id": task_id, "reused": False}

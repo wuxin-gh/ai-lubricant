@@ -47,6 +47,7 @@ async def tortoise_db():
                 "user_platform.models_git",
                 "user_platform.models_project",
                 "user_platform.models_environment",
+                "user_platform.models_task",
             ]
         },
     )
@@ -630,6 +631,10 @@ class _FakeLedgerConn:
         rows = await self._conn.execute_query_dict(query, params)
         return [_as_asyncpg_row(dict(r)) for r in rows]
 
+    async def fetchrow(self, sql, *args):
+        rows = await self.fetch(sql, *args)
+        return rows[0] if rows else None
+
     async def execute(self, sql, *args):
         query, params = _to_sqlite(sql, args)
         changed, _rows = await self._conn.execute_query(query, params)
@@ -1118,3 +1123,172 @@ def test_parse_editor_sessions_carries_the_title_column():
     assert by_id["aaa"]["title"] == "新标题"
     assert by_id["bbb"]["title"] == ""
     assert "ccc" not in by_id                             # 别的项目被 workdir 筛掉
+
+
+# ── 二次同步 = 采用成任务（adopt）───────────────────────────────────────────
+#
+# 第一段同步只搬元信息；要「编辑」某条会话必须给它平台身份（任务）。这里锁的是
+# 采用的四条契约：payload 形状（续接提示、项目归属、空内容）、幂等、抢占释放、
+# 无项目拒绝。create_task 太重，用假实现替身——测的是 adopt 自己的编排。
+
+
+class _FakeTaskService:
+    """替身：真建一行 Task（带上 source_editor_session_id），记下收到的 req。
+
+    必须真建行：adopt 的幂等兜底是「账本 task_id 空了就按 Task.source_editor_session_id
+    反查」——替身要是不落库，反查永远落空，测试就没锁到那条链路。
+    """
+
+    def __init__(self):
+        self.calls: list[tuple[dict, bool]] = []
+        self.error: Exception | None = None
+        # True = 返回 {"id": ""}（不落库）：模拟「create 成功但没带回 id」，
+        # adopt 内部走 EnvironmentError 分支——那是释放抢占的另一条路径。
+        self.empty_id = False
+
+    async def create_task(self, user_id, req, *, defer_dispatch=False):
+        self.calls.append((dict(req), defer_dispatch))
+        if self.error is not None:
+            raise self.error
+        if self.empty_id:
+            return {"id": "", "status": "pending"}
+        from user_platform.models_task import Task
+
+        row = await Task.create(
+            id=uuid.uuid4(),
+            user_id=uuid.UUID(user_id),
+            kind="develop",
+            title="占位",
+            content=str(req.get("content") or ""),
+            status="pending",
+            provider=str(req.get("provider") or ""),
+            node_id=str(req.get("node_id") or "") or None,
+            workspace_key=f"task_{uuid.uuid4().hex}",
+            source_editor_session_id=str(req.get("editor_session_id") or "") or None,
+        )
+        return {"id": str(row.id), "status": "pending"}
+
+
+def _patch_task_service(monkeypatch) -> _FakeTaskService:
+    import user_platform.task_service as ts_mod
+
+    fake = _FakeTaskService()
+    monkeypatch.setattr(ts_mod.task_service, "create_task", fake.create_task)
+    return fake
+
+
+async def _adopt_target(monkeypatch, *, with_project=True):
+    """建「环境 + 账本里的一条会话」，返回 (owner_id, env, fake_task_service)。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    owner = str(uuid.uuid4())
+    kwargs = {}
+    if with_project:
+        kwargs["project_id"] = str((await _make_project(owner)).id)
+    env = await env_service.create_environment(owner, node_id=NODE_ID, name="e", **kwargs)
+    await _seed_session(conn, "ext-1", env["id"])
+    fake = _patch_task_service(monkeypatch)
+    return owner, env, fake
+
+
+@pytest.mark.asyncio
+async def test_adopt_creates_a_waiting_task_with_resume_hint(tortoise_db, monkeypatch):
+    """payload 形状：空 content、editor_session_id、续接 tag、项目归属、defer。"""
+    owner, env, fake = await _adopt_target(monkeypatch)
+
+    result = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7, model_id="m-1"
+    )
+    assert result["reused"] is False
+    assert fake.calls, "create_task 没被调用"
+    req, defer = fake.calls[0]
+    assert defer is True                       # 采用不跑首轮，等用户输入
+    assert req["content"] == ""                # 空 = 交互式等待任务
+    assert req["editor_session_id"] == "ext-1"
+    assert req["env_id"] == env["id"]
+    assert req["parent_api_key_id"] == 7
+    assert req["model_id"] == "m-1"
+    assert req["_session_tags"]["resume_thread_id"] == "ext-1"   # 续接提示
+    assert req["extra"]["project_id"]          # 进项目任务列表的钥匙
+
+    # 账本行已回填真实任务 id —— 再点一次是幂等返回（列表据此决定行点击是
+    # 跳任务页还是再弹采用框）。
+    again = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7
+    )
+    assert again == {"task_id": result["task_id"], "reused": True}
+
+
+@pytest.mark.asyncio
+async def test_adopt_is_idempotent_via_the_task_table(tortoise_db, monkeypatch):
+    """账本 task_id 被清过（历史脏数据）时，靠 Task 表反查兜底，不重复建任务。"""
+    owner, env, fake = await _adopt_target(monkeypatch)
+    first = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7
+    )
+
+    import db as db_module
+
+    async with db_module.PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE mc_ac_node_sessions SET task_id='' WHERE session_id='ext-1'"
+        )
+
+    second = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7
+    )
+    assert second == {"task_id": first["task_id"], "reused": True}
+    assert len(fake.calls) == 1               # 没有第二次 create_task
+
+
+@pytest.mark.asyncio
+async def test_adopt_failure_releases_the_claim(tortoise_db, monkeypatch):
+    """create_task 失败必须释放抢占，否则这条会话永远卡在占位符上。"""
+    owner, env, fake = await _adopt_target(monkeypatch)
+    fake.error = ValueError("parent_api_key_required")
+
+    with pytest.raises(EnvironmentError):
+        await env_service.adopt_environment_session(
+            owner, env["id"], "ext-1", parent_api_key_id=7
+        )
+
+    # 释放后可以重试：这次成功（先把替身的报错关掉）。
+    fake.error = None
+    second = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7
+    )
+    assert second["reused"] is False
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_an_environment_without_a_project(tortoise_db, monkeypatch):
+    """任务必须归属项目——没有归属，「进项目任务列表」就无从谈起。"""
+    _owner, env, _fake = await _adopt_target(monkeypatch, with_project=False)
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.adopt_environment_session(
+            _owner, env["id"], "ext-1", parent_api_key_id=7
+        )
+    assert exc.value.code == "failed_precondition"
+
+
+
+@pytest.mark.asyncio
+async def test_adopt_releases_the_claim_on_internal_error(tortoise_db, monkeypatch):
+    """EnvironmentError 分支的释放：create_task 没带回 id 时，抢占同样要放掉。
+
+    释放有两条路径（ValueError 包装 / EnvironmentError 直抛），变异验证发现
+    只测前者时后者的释放代码漏网——去掉它测试照样绿。这条补上那个洞。
+    """
+    owner, env, fake = await _adopt_target(monkeypatch)
+    fake.empty_id = True
+
+    with pytest.raises(EnvironmentError):
+        await env_service.adopt_environment_session(
+            owner, env["id"], "ext-1", parent_api_key_id=7
+        )
+
+    # 释放后可以重试：这次正常返回。
+    fake.empty_id = False
+    second = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1", parent_api_key_id=7
+    )
+    assert second["reused"] is False

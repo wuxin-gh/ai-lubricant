@@ -292,6 +292,14 @@ class RenameSessionReq(BaseModel):
     platform_name: str = ""
 
 
+class AdoptSessionReq(BaseModel):
+    # 派发必需的父 Key；没有它 create_task 只能建草稿，无法落到节点。
+    parent_api_key_id: int
+    model_id: str | None = None
+    # Provider/editor 原生档位；空 = 编辑器默认。
+    mode: str | None = None
+
+
 @router.patch("/environments/{env_id}/sessions/{session_id}")
 async def rename_environment_session(
     env_id: str,
@@ -308,6 +316,32 @@ async def rename_environment_session(
     return await _guard(
         environment_service.rename_environment_session(
             str(user.id), env_id, session_id, body.platform_name
+        )
+    )
+
+
+@router.post("/environments/{env_id}/sessions/{session_id}/adopt")
+async def adopt_environment_session(
+    env_id: str,
+    session_id: str,
+    body: AdoptSessionReq,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Second-stage sync: turn one synced session into a platform task.
+
+    Stage 1 (``/sync``) brings in the cheap metadata so the list has something to
+    show; stage 2 gives ONE session a platform identity — a Task with its own
+    key/model/event trail, which is what makes it show up in the project's task
+    list. Idempotent: re-adopting returns the same task.
+    """
+    return await _guard(
+        environment_service.adopt_environment_session(
+            str(user.id),
+            env_id,
+            session_id,
+            parent_api_key_id=body.parent_api_key_id,
+            model_id=body.model_id,
+            mode=body.mode,
         )
     )
 
