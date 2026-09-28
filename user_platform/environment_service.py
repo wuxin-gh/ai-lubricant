@@ -976,9 +976,15 @@ async def adopt_environment_session(
        （legacy-session 那条既有链路），账本 ``task_id`` 只是这一页的跳转缓存。
     2. **续接原会话**。派发时带 ``_session_tags["resume_thread_id"]``，节点据此把
        编辑器 thread 指回原会话；不带的话节点会开一个全新会话，上下文就丢了。
+       提示只在**建任务当场**的派发里有效（``_build_session`` 的 tags 来自请求，
+       不落 config_snapshot），所以这里不能用 defer 之外的懒派发。
     3. **不跑首轮**。``content`` 留空——create_task 明确支持空内容的交互式等待任务
        （派发后等用户在详情页输入）。把标题当 content 传进去会变成真的第一条消息，
        采用一次就烧一轮。
+    4. **Key 与模型留空**。同步时不逼用户选 Key：没给父 Key 就走
+       ``_allow_keyless_dispatch``，平台不铸子 Key、不下发 llm 配置，节点上的编辑器
+       用它自己的登录态跑（外部目录档本来就是操作者自己的 HOME）。claude 的 llm
+       只走进程环境变量、绝不写 ``~/.claude``，所以用户在节点上直接开的对话不受影响。
 
     幂等：同一条会话重复采用返回同一个任务（先看账本 task_id，再看 Task 表，
     两处都命中不了才新建）；并发双击由账本上的原子抢占挡住，不会出现两个任务。
@@ -1067,6 +1073,8 @@ async def adopt_environment_session(
                 "model_id": (model_id or None),
                 "mode": (mode or None),
                 "parent_api_key_id": parent_api_key_id,
+                # 没选 Key 也要能同步：让 create_task 放行无 Key 派发（见其守卫）。
+                "_allow_keyless_dispatch": not parent_api_key_id,
                 "extra": {"project_id": str(row.project_id)},
                 # 外部会话 uuid —— 落 Task.source_editor_session_id，
                 # 也是 legacy-session 那条既有反查链路的键。
@@ -1115,3 +1123,36 @@ async def adopt_environment_session(
         raise EnvironmentError("failed_precondition", f"同步失败：{exc}") from exc
 
     return {"task_id": task_id, "reused": False}
+
+
+async def adopt_environment_sessions(
+    user_id: str,
+    env_id: str,
+    session_ids: list[str],
+    *,
+    parent_api_key_id: int | None = None,
+    model_id: str | None = None,
+    mode: str | None = None,
+) -> dict:
+    """批量二次同步：把选中的多条会话一次都采用成平台任务。
+
+    逐条走 :func:`adopt_environment_session`（它自带幂等与抢占），一条失败不连累
+    其余——用户勾了 10 条里有 1 条环境没绑项目，不该让另外 9 条白点。返回按
+    ``adopted`` / ``failed`` 分组，页面据此决定 toast 的口吻。
+    """
+    adopted: list[dict] = []
+    failed: list[dict] = []
+    for raw in session_ids or []:
+        session_key = str(raw or "").strip()
+        if not session_key:
+            continue
+        try:
+            result = await adopt_environment_session(
+                user_id, env_id, session_key,
+                parent_api_key_id=parent_api_key_id, model_id=model_id, mode=mode,
+            )
+        except EnvironmentError as exc:
+            failed.append({"session_id": session_key, "error": exc.message})
+            continue
+        adopted.append({"session_id": session_key, **result})
+    return {"adopted": adopted, "failed": failed}

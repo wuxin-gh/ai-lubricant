@@ -1260,6 +1260,45 @@ async def test_adopt_failure_releases_the_claim(tortoise_db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_adopt_without_a_key_dispatches_keyless(tortoise_db, monkeypatch):
+    """同步不逼用户选 Key：没给父 Key 就要放行无 Key 派发。
+
+    否则 create_task 抛 parent_api_key_required，用户点了没反应——这条锁的就是
+    「设为空」这个要求本身。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    _owner, env, fake = await _adopt_target(monkeypatch)
+
+    result = await env_service.adopt_environment_session(_owner, env["id"], "ext-1")
+
+    assert result["reused"] is False
+    req, _defer = fake.calls[0]
+    assert req["parent_api_key_id"] is None
+    assert req["_allow_keyless_dispatch"] is True
+    # 选了 Key 时不该再开这个口子（守卫只对「留空」生效）
+    await _seed_session(conn, "ext-2", env["id"])
+    await env_service.adopt_environment_session(_owner, env["id"], "ext-2", parent_api_key_id=9)
+    assert fake.calls[1][0]["_allow_keyless_dispatch"] is False
+
+
+@pytest.mark.asyncio
+async def test_batch_adopts_reports_per_session_outcome(tortoise_db, monkeypatch):
+    """批量：一条失败（会话不在此环境）不能连累其余，页面要能分开报。"""
+    owner, env, _fake = await _adopt_target(monkeypatch)
+    conn = await _fake_ledger_pool(monkeypatch)
+    await _seed_session(conn, "ext-2", env["id"])
+
+    result = await env_service.adopt_environment_sessions(
+        owner, env["id"], ["ext-1", "ext-2", "not-here"]
+    )
+
+    assert {a["session_id"] for a in result["adopted"]} == {"ext-1", "ext-2"}
+    assert len({a["task_id"] for a in result["adopted"]}) == 2   # 两条各自一个任务
+    assert [f["session_id"] for f in result["failed"]] == ["not-here"]
+    assert result["failed"][0]["error"]
+
+
+@pytest.mark.asyncio
 async def test_adopt_refuses_an_environment_without_a_project(tortoise_db, monkeypatch):
     """任务必须归属项目——没有归属，「进项目任务列表」就无从谈起。"""
     _owner, env, _fake = await _adopt_target(monkeypatch, with_project=False)

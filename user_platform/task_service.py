@@ -488,6 +488,23 @@ _RUNTIME_STAGE_TOTAL = len(_RUNTIME_STAGES) - 1
 RUNTIME_STAGE_READY = "running"
 
 
+def _status_frame(task: Task, status: str) -> dict:
+    """Build the SSE frame announcing a task status change.
+
+    Carries the same fields the detail DTO does for the state machines the badge
+    renders, so the page can update the badge in place instead of re-fetching the
+    whole detail. Emitted alongside the runtime event that caused the transition
+    (never persisted — the durable record is ``mc_task_status_history``).
+    """
+    return {
+        "kind": "status",
+        "status": status,
+        "task_id": str(task.id),
+        "workspace_state": getattr(task, "workspace_state", "") or "",
+        "runtime_stage": _task_runtime_stage(task),
+    }
+
+
 def _task_runtime_stage(task: Task) -> dict | None:
     """Project the node-reported bring-up step for the task DTO.
 
@@ -898,7 +915,12 @@ class TaskService:
 
         # A runnable Task must carry a parent key so it can mint its own child
         # key. No parent key ⇒ storage/draft only; node dispatch is refused.
-        if wants_dispatch and not parent_api_key_id:
+        #
+        # 例外：``_allow_keyless_dispatch`` —— 采用外部编辑器会话时（环境会话
+        # 「同步为任务」）用户明确不选 Key，让节点上的编辑器用它自己的登录态跑
+        # （老流程）。此时不铸子 Key、不下发 llm 配置，编辑器按自己的 ~/.claude
+        # 走；平台侧只承载任务记录与续接提示。
+        if wants_dispatch and not parent_api_key_id and not req.get("_allow_keyless_dispatch"):
             raise ValueError("parent_api_key_required")
 
         # 写入边界校验：父 Key 存在时，models 与激活 model_id 必须落在该 Key
@@ -1914,8 +1936,7 @@ class TaskService:
             "provider": provider,
             "interactive": True,
             "tags": dict(req.get("_session_tags") or {}),
-        }
-        # Execution-environment isolation tier. Stored on the task's
+        }        # Execution-environment isolation tier. Stored on the task's
         # config_snapshot at create time. The node refuses env_mode=system
         # unless it opted in; shared requires env_id and the node resolves it to
         # a local dir. Empty/isolated is the historic default (per-session home).
@@ -3151,9 +3172,18 @@ class TaskService:
                     delivery_attempt=attempt, failure_reason="runtime_unavailable",
                 )
                 raise
-            await self._deliver_turn(
-                task, node_session_id, content, client_message_id, attempt, title_candidate,
-            )
+            try:
+                await self._deliver_turn(
+                    task, node_session_id, content, client_message_id, attempt, title_candidate,
+                )
+            except ValueError:
+                # 投递前的前置校验失败（如子 Key 解析不到）。与恢复失败同款：消息行
+                # 标 failed 保留原因，同 ID 可再试，别留下一条永远 pending 的行。
+                await self._transition_message_status(
+                    task.id, client_message_id, "failed",
+                    delivery_attempt=attempt, failure_reason="deliver_precondition_failed",
+                )
+                raise
         return self._message_ack(task, client_message_id, "dispatching", attempt)
 
     def _message_ack(
@@ -3312,11 +3342,38 @@ class TaskService:
             from db import PostgresClient
 
             key_row = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
+            if not (key_row and key_row.get("key")):
+                # The row is read from the gateway's in-memory snapshot, which a
+                # write in another process may not have refreshed yet. Retry once
+                # through an explicit reload before concluding the key is gone.
+                await self._refresh_api_key_snapshot()
+                key_row = await PostgresClient.get_api_key_by_id(int(task.api_key_id))
             if key_row and key_row.get("key"):
                 # 把已解析的默认模型传下去，保证本帧 model 与 llm.model 完全一致。
                 llm = await self._task_llm_config(
                     {"model_id": active_model}, task, str(key_row["key"])
                 )
+            else:
+                # A task with an api_key_id MUST deliver its own child key. Sending
+                # `llm=None` used to look harmless — the node falls back to its own
+                # session mirror — but that mirror is whatever the LAST successful
+                # configure planted, so a turn delivered after a snapshot miss
+                # authenticated as the previous key (observed as "the request log
+                # shows the parent key"). Fail loudly instead: the send route maps
+                # this to a retryable 503 and the message row records the reason.
+                raise ValueError("task_api_key_unavailable")
+        # 诊断日志：本轮投递**用哪把 Key**。这是「请求日志里显示的是父 Key」的
+        # 唯一直接证据——上面所有分支都读 task.api_key_id，但只有打出来才能确认
+        # 它此刻到底指向哪一行（父 Key 的 id 会与 parent_api_key_id 相同）。
+        # 与下面那条 model 日志分开打：Key 的排查不该被模型值混淆。
+        logger.info(
+            "[user-platform] task-key dispatch task={} task.api_key_id={} "
+            "task.parent_api_key_id={} resolved_key_id={} resolved_scope='{}' "
+            "resolved_parent_id={} llm.apiKey_set={}",
+            task.id, task.api_key_id, task.parent_api_key_id,
+            (key_row or {}).get("id"), (key_row or {}).get("scope"),
+            (key_row or {}).get("parent_id"), bool(llm and llm.get("apiKey")),
+        )
         # 诊断日志：本轮投递的模型值与来源。线上任何"任务实际跑的不是所选模型"
         # 的报告，先用这条日志核对投递帧里的 model 与任务快照头部是否一致。
         _llm_model = str((llm or {}).get("model") or "") if isinstance(llm, dict) else ""
@@ -3668,6 +3725,12 @@ class TaskService:
                         # finished/error parks the task child key too: the LLM
                         # gateway must refuse it until the task resumes.
                         await self._park_task_api_key(task)
+                        # Push the new status to the follower immediately. Without
+                        # this the badge only advanced when the page re-fetched the
+                        # detail on the result frame — a visible lag on a task that
+                        # just ended, and no signal at all for the states in
+                        # between.
+                        yield _status_frame(task, terminal_status)
                 elif kind == "error" and task.status != "error":
                     prev_status = task.status
                     updated = await Task.filter(
@@ -3681,6 +3744,21 @@ class TaskService:
                         )
                         await self._disable_task_mcp_principal(task)
                         await self._park_task_api_key(task)
+                        yield _status_frame(task, "error")
+                # A turn starting/ending is what "运行中" means. The runtime
+                # reports it as a structured frame with this event_type; forward
+                # it as a status update so the badge tracks the real turn
+                # boundary instead of waiting for the terminal result.
+                elif kind == "structured" and str(event.get("event_type") or "") == "agent_turn_started":
+                    if task.status != "processing":
+                        prev_status = task.status
+                        task.status = "processing"
+                        await Task.filter(id=task.id).update(status="processing")
+                        await self._record_status_transition(
+                            task.id, "status", "processing", frm=prev_status,
+                            reason="turn started",
+                        )
+                    yield _status_frame(task, "processing")
                 yield event
                 if kind == "result":
                     return
@@ -3691,9 +3769,16 @@ class TaskService:
             # than retrying forever with no visible reason. Not persisted to
             # ``mc_task_events`` — it is a transport condition, not a runtime
             # event; the generator yields it straight to the SSE serializer.
+            #
+            # ``transport: True`` marks it as an infrastructure condition rather
+            # than a conversation turn failing. The page uses it to disable the
+            # composer and show the reason in its own banner, instead of dropping
+            # a red error card into the transcript — a card there reads as "this
+            # turn failed", which is both wrong and impossible to reply to.
             yield {
                 "kind": "error",
                 "message": "节点控制面暂不可用，请确认节点服务已启动后重试",
+                "transport": True,
             }
             return
         except RPCError as exc:

@@ -293,10 +293,19 @@ class RenameSessionReq(BaseModel):
 
 
 class AdoptSessionReq(BaseModel):
-    # 派发必需的父 Key；没有它 create_task 只能建草稿，无法落到节点。
-    parent_api_key_id: int
+    # 同步**不要求**选 Key/模型（用户明确要求留空）：不给就让节点上的编辑器用它
+    # 自己的登录态跑（老流程，claude 的 llm 只走进程环境变量、不写 ~/.claude）。
+    parent_api_key_id: int | None = None
     model_id: str | None = None
     # Provider/editor 原生档位；空 = 编辑器默认。
+    mode: str | None = None
+
+
+class AdoptSessionsReq(BaseModel):
+    """批量采用：勾中多少条就一次提交多少条。"""
+    session_ids: list[str]
+    parent_api_key_id: int | None = None
+    model_id: str | None = None
     mode: str | None = None
 
 
@@ -339,6 +348,30 @@ async def adopt_environment_session(
             str(user.id),
             env_id,
             session_id,
+            parent_api_key_id=body.parent_api_key_id,
+            model_id=body.model_id,
+            mode=body.mode,
+        )
+    )
+
+
+@router.post("/environments/{env_id}/sessions/adopt-batch")
+async def adopt_environment_sessions(
+    env_id: str,
+    body: AdoptSessionsReq,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Batch second-stage sync: adopt the selected sessions into tasks at once.
+
+    Each one is adopted independently — one bad session (e.g. environment without
+    a project) must not waste the user's selection of the other nine. The response
+    groups them as ``adopted`` / ``failed`` so the page can say what happened.
+    """
+    return await _guard(
+        environment_service.adopt_environment_sessions(
+            str(user.id),
+            env_id,
+            body.session_ids,
             parent_api_key_id=body.parent_api_key_id,
             model_id=body.model_id,
             mode=body.mode,

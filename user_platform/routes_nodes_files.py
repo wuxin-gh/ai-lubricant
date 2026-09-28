@@ -591,6 +591,15 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
     # 50MB 上限：超了就不取标题（读出来对用户也没有信息量，而代价是扫描卡住）。
     size_guard = "$_.Length -le 52428800"
     if provider == "claude":
+        # 两个坑，都是踩了才补的：
+        #
+        # 1. 正则字符类里别写 ``\r\n``——Python 侧 ``"...\"\\r\\n..."``（或这里
+        #    写成 `[^\"\r\n]`）进 PS 后是**字面 CR/LF**，单引号字符串当场跨行，
+        #    PS 解析器直接 MissingEndCurlyBrace、整条命令失败 → 扫描 0 行。
+        #    jsonl 一行一条记录，``[^"]`` 已经够了；标题值里的 ``\n`` 是转义后的
+        #    两个字符，不会真的换行。
+        # 2. ``if(GUARD){...}`` 必须在 Write-Output **之前**闭合：否则写输出会落
+        #    进 GUARD 里，>50MB 的 jsonl 连会话行都不出。
         body = (
             "$since=" + str(int(since)) + ";"
             "$root=Join-Path " + _ps_literal(home) + " '.claude\\projects';"
@@ -605,10 +614,11 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "if($t -ge $since){"
             "$title='';if(" + size_guard + "){"
             "$txt=[IO.File]::ReadAllText($_.FullName);"
-            "$ms=[regex]::Matches($txt,'\"lastPrompt\":\"[^\"\r\n]{1,300}');"
+            "$ms=[regex]::Matches($txt,'\"lastPrompt\":\"[^\"]{1,300}');"
             "if($ms.Count -gt 0){$title=($ms[$ms.Count-1].Value -replace '^\"lastPrompt\":\"','')}"
-            "else{$mc=[regex]::Match($txt,'\"content\":\"(?!<system-reminder>)[^\"\r\n]{1,300}');"
+            "else{$mc=[regex]::Match($txt,'\"content\":\"(?!<system-reminder>)[^\"]{1,300}');"
             "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}}"
+            "}"   # 关掉 GUARD：标题取不到/文件超限都照样出这一行
             "Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}}"
         )
         return _powershell_command(body)
@@ -624,7 +634,7 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "if($t -lt $since){return};"
             "$id=[regex]::Match($_.BaseName,'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$');"
             "$title='';if($id.Success -and " + size_guard + "){"
-            "$mm=[regex]::Match([IO.File]::ReadAllText($_.FullName),'\"type\":\"user_message\",\"message\":\"[^\"\r\n]{1,300}');"
+            "$mm=[regex]::Match([IO.File]::ReadAllText($_.FullName),'\"type\":\"user_message\",\"message\":\"[^\"]{1,300}');"
             "if($mm.Success){$title=($mm.Value -replace '^.*\"message\":\"','')}}"
             "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}"
         )
