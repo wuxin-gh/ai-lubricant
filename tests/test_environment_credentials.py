@@ -963,3 +963,40 @@ async def test_scan_falls_back_to_the_operators_home_for_external(tortoise_db, m
     # 命令要真的以操作者 HOME 为根（不是空串、不是 envs/<id>）
     assert r"C:\Users\op" in seen["command"]
     assert "envs" not in seen["command"]
+
+
+@pytest.mark.asyncio
+async def test_node_user_home_wraps_powershell(tortoise_db, monkeypatch):
+    """Windows 上取操作者 HOME 必须包 ``_powershell_command``。
+
+    host_exec 默认走节点的本地 shell（Windows 上是 cmd.exe），裸发 PowerShell
+    片段会被 cmd 当成路径解析，回 "The filename, directory name, or volume
+    label syntax is incorrect."、stdout 为空——而这里又把异常和空输出都吞成空串，
+    于是「节点没有 HOME」和「命令根本没跑对」看起来一模一样。实测踩过：不隔离
+    环境的会话扫描拿不到兜底 HOME，列表恒空。
+    """
+    seen = {}
+
+    class _Client:
+        async def host_exec(self, node_id, command, **kwargs):
+            seen["command"] = command
+            return {"stdout": r"C:\Users\op"}
+
+    monkeypatch.setattr(nodes_service, "get_local_node_client", lambda: _Client())
+
+    home = await nodes_service.nodes_service.node_user_home(NODE_ID, True)
+    assert home == r"C:\Users\op"
+    # 必须走 -EncodedCommand（cmd.exe 里直接跑 PowerShell 语法必死）
+    assert "-EncodedCommand" in seen["command"]
+
+
+@pytest.mark.asyncio
+async def test_node_user_home_returns_empty_on_failure(tortoise_db, monkeypatch):
+    """节点连不上时给空串，调用方据此跳过扫描——不抛、不猜。"""
+
+    class _Client:
+        async def host_exec(self, node_id, command, **kwargs):
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(nodes_service, "get_local_node_client", lambda: _Client())
+    assert await nodes_service.nodes_service.node_user_home(NODE_ID, True) == ""

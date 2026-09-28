@@ -1785,12 +1785,22 @@ class NodesService:
         return str(caps.get("os") or "").strip().lower() == "windows"
 
     async def node_user_home(self, node_id: str, is_windows: bool) -> str:
-        """节点上的用户目录。拿不到返回空串（调用方据此跳过扫描，不猜路径）。"""
+        """节点上的用户目录。拿不到返回空串（调用方据此跳过扫描，不猜路径）。
+
+        PowerShell 片段必须经 ``_powershell_command`` 包一层：host_exec 默认走节点
+        的本地 shell（Windows 上是 cmd.exe），裸发 ``[Console]::Out.Write(...)``
+        会被 cmd 当成路径解析，回一句 "The filename, directory name, or volume
+        label syntax is incorrect."、stdout 是空——而这里又把异常和空输出都吞成
+        空串，于是「节点没有 HOME」和「命令根本没跑对」看起来一模一样。实测踩过：
+        不隔离环境的会话扫描拿不到兜底 HOME，列表恒空。
+        """
+        from .routes_nodes_files import _powershell_command
+
         client = get_local_node_client()
         try:
             result = await client.host_exec(
                 node_id,
-                "[Console]::Out.Write($env:USERPROFILE)"
+                _powershell_command("[Console]::Out.Write($env:USERPROFILE)")
                 if is_windows
                 else "printf '%s' \"$HOME\"",
                 cwd="",
