@@ -438,6 +438,13 @@ async def update_conversation(conv_id: str, **fields) -> dict:
     if not updates:
         return conv
     conv.update(updates)
+    # 同 update_message：agent_conversations 里 title/system_prompt/model/status/kind
+    # 都是非 Nullable String，调用方传 None 会绕过 .get 的默认值直接把 None 带进
+    # insert 行。llm_model_id/agent_id/user_id/cdp_client_id 是 Nullable，保持原样。
+    for _k, _default in (("title", ""), ("system_prompt", ""), ("model", ""),
+                         ("status", "active"), ("kind", "agent")):
+        if conv.get(_k) is None:
+            conv[_k] = _default
     async with _lock:
         ver = _next_version()
         now = _now_ch()
@@ -587,6 +594,17 @@ async def update_message(message_id: int, **fields) -> None:
         return
     msg = _msg_row_to_dict(rows[0])
     msg.update(updates)
+    # agent_messages 除 error 外全部列都是非 Nullable（建表见 integrations/
+    # clickhouse.py:436）。而调用方表达「清空这个字段」的写法就是传 None——两条重试
+    # 路径都传 model=None/error=None/usage=None。显式传了 None 的键是**存在**的，
+    # 下面 msg.get(k, default) 的默认值根本不参与，None 会一路带进 insert 行，
+    # ClickHouse 直接 DataError: Invalid None value in non-Nullable column。
+    # 这里按列类型归一；error 是 Nullable(String)，None 合法，不动。
+    msg["content"] = msg.get("content") or ""
+    msg["status"] = msg.get("status") or "done"
+    msg["model"] = msg.get("model") or ""
+    if msg.get("turn_number") is None:
+        msg["turn_number"] = 0
     async with _lock:
         ver = _next_version()
     tc = json.dumps(msg.get("tool_calls"), ensure_ascii=False) if msg.get("tool_calls") else ""
