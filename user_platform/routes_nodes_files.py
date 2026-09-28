@@ -465,11 +465,50 @@ def _posix_cwd_probe(file_var: str) -> str:
     )
 
 
+def _posix_title_probe(file_var: str) -> str:
+    """把 ``$<file_var>`` 里的会话标题取出来放进 ``$title``（原样，清洗在 Python 做）。
+
+    标题**不是**编辑器的现成字段——三家都得从记录里派生（本机实盘核对过）：
+
+    * claude：jsonl 里没有 title/summary（``"summary"`` 的命中全是工具 schema 的
+      属性名）。最近一次用户提问在 ``last-prompt`` 记录里，而它写在**文件尾部**
+      （单文件可达数十条，取最后一条才是"当前在聊什么"），所以读 ``tail -c``。
+      没有 lastPrompt（会话还没走到那一步）再回退首条用户消息（``head -c``，跳过
+      ``<system-reminder>`` 那条——它是环境提示不是人说的话）。
+    * codex：rollout 首行 ``session_meta`` 只有 base_instructions，没标题；标题在
+      第一条 ``user_message`` 的 ``message`` 里，用 ``head -c`` 取（``grep -m1``
+      命中即停，成本上限就是"到首条用户消息的距离"，实测约 45KB）。
+
+    与 cwd 探针同理：不在 shell 里做转义/裁剪，只负责把原始值捞进变量；换行、制表、
+    超长、占位标题都在 :func:`environment_service._clean_session_title` 统一收。
+    读不到就是空串（``head/tail`` 对不存在的文件静默失败），下游落兜底名
+    （``会话 <id前8>``），绝不渲染裸 uuid。
+    """
+    return (
+        f"""title=$(tail -c 60000 "${file_var}" 2>/dev/null """
+        f"""| grep -oE '"lastPrompt":"[^"]{{1,300}}' | tail -1); """
+        f"""title=${{title#*'"lastPrompt":"'}}; """
+        f"""if [ -z "$title" ]; then title=$(head -c 20000 "${file_var}" 2>/dev/null """
+        f"""| grep -oE '"content":"[^"]{{1,300}}' | grep -v '"content":"<system-reminder>' | head -1); """
+        f"""title=${{title#*'"content":"'}}; fi; """
+    )
+
+
+def _posix_codex_title_probe(file_var: str) -> str:
+    """:func:`_posix_title_probe` 的 codex 版：首条 user_message 的 message 字段。"""
+    return (
+        f"""title=$(head -c 200000 "${file_var}" 2>/dev/null """
+        f"""| grep -m1 -oE '"type":"user_message","message":"[^"]{{1,300}}' ); """
+        f"""title=${{title##*'"message":"'}}; """
+    )
+
+
 def _posix_session_command(provider: str, *, home: str, workdir: str, since: int) -> str | None:
     """POSIX 下该编辑器的列会话命令；不认识的编辑器返回 None。
 
-    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>``（cwd 仅文件型编辑器有）。**不在这里
-    按工作目录筛**——过滤由 Python 做，见 :func:`_session_matches_workdir`。
+    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>\\t<标题原始值>``（cwd/标题仅文件型编辑器
+    有，opencode 两列都来自 sqlite）。**不在这里按工作目录筛**——过滤由 Python 做，
+    见 :func:`_session_matches_workdir`。
     """
     qhome = shlex.quote(home)
     if provider == "claude":
@@ -485,7 +524,8 @@ def _posix_session_command(provider: str, *, home: str, workdir: str, since: int
             f's=$(basename "$f" .jsonl); '
             f't=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); '
             f'[ "$t" -ge {int(since)} ] || continue; '
-            f"""printf '%s\\t%s\\t%s\\n' "$s" "$t" "$cwd"; done; done 2>/dev/null"""
+            + _posix_title_probe("f")
+            + f"""printf '%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title"; done; done 2>/dev/null"""
         )
     if provider == "codex":
         # codex：rollout-<时间>-<uuid>.jsonl，取文件名末尾的 uuid；cwd 在首行 payload 里。
@@ -494,18 +534,20 @@ def _posix_session_command(provider: str, *, home: str, workdir: str, since: int
             + _posix_cwd_probe("f")
             + f"""t=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); """
             f'[ "$t" -ge {int(since)} ] || continue; '
-            f"""s=$(basename "$f" .jsonl); s=${{s##*-}}; """
-            f"""printf '%s\\t%s\\t%s\\n' "$s" "$t" "$cwd"; done"""
+            + _posix_codex_title_probe("f")
+            + f"""s=$(basename "$f" .jsonl); s=${{s##*-}}; """
+            f"""printf '%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title"; done"""
         )
     if provider == "opencode":
         # opencode：会话在 sqlite 的 session 表，它自带 directory 列（真路径，无反斜杠
-        # 转义问题）。节点上没有 sqlite3 命令，走 node:sqlite。
+        # 转义问题），也**自带 title 列**（实测有真标题，如 "Install and configure
+        # oh-my-openagent"）——只有这一家的标题是现成的。
         return (
             "node -e 'const{DatabaseSync}=require(\"node:sqlite\");"
             f'const home={json.dumps(home)};const since={int(since)};'
             'try{const d=new DatabaseSync(home+"/.local/share/opencode/opencode.db");'
-            'for(const r of d.prepare("SELECT id, time_updated, directory FROM session WHERE time_updated >= ?").all(since*1000))'
-            'console.log(r.id+"\\t"+Math.floor((r.time_updated||0)/1000)+"\\t"+(r.directory||""))'
+            'for(const r of d.prepare("SELECT id, time_updated, directory, title FROM session WHERE time_updated >= ?").all(since*1000))'
+            'console.log(r.id+"\\t"+Math.floor((r.time_updated||0)/1000)+"\\t"+(r.directory||"")+"\\t"+(r.title||""))'
             "}catch(e){}' 2>/dev/null"
         )
     return None
@@ -539,10 +581,15 @@ def _session_matches_workdir(raw_cwd: str, workdir: str) -> bool:
 def _windows_session_command(provider: str, *, home: str, workdir: str, since: int) -> str | None:
     """Windows(PowerShell) 下该编辑器的列会话命令；不认识的编辑器返回 None。
 
-    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>``，工作目录过滤由 Python 做（见
-    :func:`_session_matches_workdir`）——PowerShell 里的字符串比较同样会踩大小写
-    敏感的坑，不如统一到一处。
+    输出 ``<会话id>\\t<时间戳>\\t<cwd原始值>\\t<标题原始值>``，工作目录过滤由 Python
+    做（见 :func:`_session_matches_workdir`）——PowerShell 里的字符串比较同样会踩
+    大小写敏感的坑，不如统一到一处。
+
+    标题同样在 shell 里只做"捞原始值"，但比 POSIX 侧多一道**大小守卫**：这里不是
+    tail/head 而是 ``ReadAllText`` 整文件读，17MB 以上的 jsonl 会让扫描卡住。
     """
+    # 50MB 上限：超了就不取标题（读出来对用户也没有信息量，而代价是扫描卡住）。
+    size_guard = "$_.Length -le 52428800"
     if provider == "claude":
         body = (
             "$since=" + str(int(since)) + ";"
@@ -555,7 +602,14 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "$cwd='';if($m.Success){$cwd=$m.Groups[1].Value};"
             "Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -ErrorAction SilentlyContinue|ForEach-Object{"
             "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
-            "if($t -ge $since){Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd)}}}}"
+            "if($t -ge $since){"
+            "$title='';if(" + size_guard + "){"
+            "$txt=[IO.File]::ReadAllText($_.FullName);"
+            "$ms=[regex]::Matches($txt,'\"lastPrompt\":\"[^\"\r\n]{1,300}');"
+            "if($ms.Count -gt 0){$title=($ms[$ms.Count-1].Value -replace '^\"lastPrompt\":\"','')}"
+            "else{$mc=[regex]::Match($txt,'\"content\":\"(?!<system-reminder>)[^\"\r\n]{1,300}');"
+            "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}}"
+            "Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}}"
         )
         return _powershell_command(body)
     if provider == "codex":
@@ -569,7 +623,10 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
             "if($t -lt $since){return};"
             "$id=[regex]::Match($_.BaseName,'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$');"
-            "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd)}}}"
+            "$title='';if($id.Success -and " + size_guard + "){"
+            "$mm=[regex]::Match([IO.File]::ReadAllText($_.FullName),'\"type\":\"user_message\",\"message\":\"[^\"\r\n]{1,300}');"
+            "if($mm.Success){$title=($mm.Value -replace '^.*\"message\":\"','')}}"
+            "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}"
         )
         return _powershell_command(body)
     if provider == "opencode":
@@ -578,8 +635,8 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "const home=process.env.USERPROFILE;"
             "const since=Number(process.argv[1]);"
             "try{const d=new DatabaseSync(home+'\\\\.local\\\\share\\\\opencode\\\\opencode.db');"
-            "for(const r of d.prepare('SELECT id,time_updated,directory FROM session WHERE time_updated>=?').all(since*1000))"
-            "console.log(r.id+'\\t'+Math.floor((r.time_updated||0)/1000)+'\\t'+(r.directory||''))}catch(e){}\" "
+            "for(const r of d.prepare('SELECT id,time_updated,directory,title FROM session WHERE time_updated>=?').all(since*1000))"
+            "console.log(r.id+'\\t'+Math.floor((r.time_updated||0)/1000)+'\\t'+(r.directory||'')+'\\t'+(r.title||''))}catch(e){}\" "
             + str(int(since)) + " 2>$null"
         )
         return _powershell_command(body)
@@ -931,15 +988,16 @@ def _dedupe_nested(paths: list[str]) -> list[str]:
 
 
 def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any]]:
-    """把 ``<会话id>\\t<epoch秒>[\\t<cwd>]`` 逐行解析成会话记录，并按工作目录筛。
+    """把 ``<会话id>\\t<epoch秒>[\\t<cwd>[\\t<标题>]]`` 逐行解析成会话记录，并按工作目录筛。
 
     容忍脏行（编辑器可能往 stdout 写警告）：一行至少要两段、第二段是整数才算。
     会话 id 去重时保留较新的时间——同一个会话被列两次只可能是记录重复。
 
     按工作目录筛在**这里**做而不是在命令里：路径归一的转义层数在 shell 里太难对齐
-    （实测踩过两次），放到 Python 有测试兜着。
+    （实测踩过两次），放到 Python 有测试兜着。标题列原样带出（清洗在对账入库时做，
+    见 :func:`environment_service._clean_session_title`），同 id 保留较新一条的标题。
     """
-    by_id: dict[str, int] = {}
+    by_id: dict[str, tuple[int, str]] = {}
     for line in (stdout or "").splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
@@ -954,11 +1012,14 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
         raw_cwd = parts[2].strip() if len(parts) > 2 else ""
         if not _session_matches_workdir(raw_cwd, workdir):
             continue
-        if session_id not in by_id or updated > by_id[session_id]:
-            by_id[session_id] = updated
+        # 标题在第 4 列；只到 3 列的旧输出按无标题处理。
+        title = parts[3].strip() if len(parts) > 3 else ""
+        known = by_id.get(session_id)
+        if known is None or updated > known[0]:
+            by_id[session_id] = (updated, title)
     return [
-        {"session_id": sid, "updated_at": updated}
-        for sid, updated in sorted(by_id.items(), key=lambda kv: kv[1], reverse=True)
+        {"session_id": sid, "updated_at": updated, "title": title}
+        for sid, (updated, title) in sorted(by_id.items(), key=lambda kv: kv[1][0], reverse=True)
     ]
 
 

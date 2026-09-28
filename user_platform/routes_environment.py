@@ -287,6 +287,31 @@ async def sync_environment_sessions(
     )
 
 
+class RenameSessionReq(BaseModel):
+    # 平台会话名称：空串 = 清除改名，回退显示节点同步来的标题。
+    platform_name: str = ""
+
+
+@router.patch("/environments/{env_id}/sessions/{session_id}")
+async def rename_environment_session(
+    env_id: str,
+    session_id: str,
+    body: RenameSessionReq,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Set the platform-side display name for one synced session.
+
+    This is the ONLY writer of ``platform_name`` — the node reconcile never
+    touches it, so a user rename survives every later sync. Empty clears the
+    override and the row falls back to the node-synced title.
+    """
+    return await _guard(
+        environment_service.rename_environment_session(
+            str(user.id), env_id, session_id, body.platform_name
+        )
+    )
+
+
 # ── system environment (the node operator's real HOME) ────────────────────────
 # Node-addressed, not environment-addressed: the system tier has no environment
 # row, so these hang off /nodes/{node_id} instead of /environments/{env_id}.

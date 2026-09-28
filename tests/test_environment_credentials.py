@@ -589,7 +589,11 @@ _SESSION_DDL = (
     " editor_id VARCHAR(128),"
     " editor_session_id VARCHAR(128),"
     " task_id VARCHAR(128),"
-    " env_id VARCHAR(128))"
+    " env_id VARCHAR(128),"
+    # 会话标题来自节点对账；platform_name 是用户在平台改的名字，二者只进这
+    # 一列各自的写者（对账写 title、改名接口写 platform_name），互不覆盖。
+    " title VARCHAR(512) NOT NULL,"
+    " platform_name VARCHAR(512) NOT NULL)"
 )
 
 
@@ -673,8 +677,10 @@ async def _seed_session(conn, session_id: str, env_id: str, status: str = "runni
     await conn.execute_query(
         "INSERT INTO mc_ac_node_sessions "
         "(session_id, node_id, project_id, provider, model, mode, status, "
-        " applied_revision, effective_revision, created_at, updated_at, env_id) "
-        "VALUES (?, ?, ?, 'claude', '', '', ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+        " applied_revision, effective_revision, created_at, updated_at, env_id, "
+        " title, platform_name) "
+        "VALUES (?, ?, ?, 'claude', '', '', ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, "
+        " '', '')",
         [session_id, NODE_ID, "", status, env_id],
     )
 
@@ -1000,3 +1006,115 @@ async def test_node_user_home_returns_empty_on_failure(tortoise_db, monkeypatch)
 
     monkeypatch.setattr(nodes_service, "get_local_node_client", lambda: _Client())
     assert await nodes_service.nodes_service.node_user_home(NODE_ID, True) == ""
+
+
+# ── 标题与平台会话名称（title / platform_name 两列的分权）───────────────────
+#
+# 对账只拥有 title（节点报什么写什么）；platform_name 的写者只有改名接口。
+# 少了任何一边的保护，结果都是用户改的名字被下一次同步冲掉，或列表显示裸 uuid。
+
+
+@pytest.mark.asyncio
+async def test_sync_writes_title_and_rename_survives_resync(tortoise_db, monkeypatch):
+    """对账覆盖 title，但绝不碰 platform_name；display_name 平台名优先。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1", "title": "第一次的标题"}])
+    first = await env_service.sync_environment_sessions(user_id, env["id"])
+    by_id = {r["session_id"]: r for r in first["sessions"]}
+    assert by_id["s-1"]["title"] == "第一次的标题"
+    assert by_id["s-1"]["platform_name"] == ""
+    assert by_id["s-1"]["display_name"] == "第一次的标题"   # 没改名 → 用同步来的
+
+    renamed = await env_service.rename_environment_session(
+        user_id, env["id"], "s-1", "我的名字"
+    )
+    assert renamed["platform_name"] == "我的名字"
+    assert renamed["display_name"] == "我的名字"
+    assert renamed["title"] == "第一次的标题"               # 底层标题还在
+
+    # 节点后来报了个新标题：title 要跟上，platform_name 必须原地不动。
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1", "title": "第二次的标题"}])
+    second = await env_service.sync_environment_sessions(user_id, env["id"])
+    by_id = {r["session_id"]: r for r in second["sessions"]}
+    assert by_id["s-1"]["title"] == "第二次的标题"
+    assert by_id["s-1"]["platform_name"] == "我的名字"
+    assert by_id["s-1"]["display_name"] == "我的名字"
+
+
+@pytest.mark.asyncio
+async def test_rename_clearing_falls_back_to_title(tortoise_db, monkeypatch):
+    """改名传空串 = 清除，回退显示同步来的标题——不是显示空字符串。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1", "title": "同步来的标题"}])
+    await env_service.sync_environment_sessions(user_id, env["id"])
+    await env_service.rename_environment_session(user_id, env["id"], "s-1", "自定义")
+    cleared = await env_service.rename_environment_session(
+        user_id, env["id"], "s-1", ""
+    )
+    assert cleared["platform_name"] == ""
+    assert cleared["display_name"] == "同步来的标题"
+
+
+@pytest.mark.asyncio
+async def test_display_name_falls_back_without_title(tortoise_db, monkeypatch):
+    """节点没给标题（旧输出/读不到）时兜底「会话 <短id>」——绝不裸 uuid。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "01234567-rest", "title": ""}])
+    result = await env_service.sync_environment_sessions(user_id, env["id"])
+    row = result["sessions"][0]
+    assert row["title"] == ""
+    assert row["display_name"] == "会话 01234567"
+
+
+@pytest.mark.asyncio
+async def test_rename_refuses_a_session_from_another_environment(tortoise_db, monkeypatch):
+    """改名按环境限权：别的环境的会话 id 不能借道这里改。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    mine = await env_service.create_environment(user_id, node_id=NODE_ID, name="mine")
+    other = await env_service.create_environment(user_id, node_id=NODE_ID, name="other")
+    await _seed_session(conn, "s-other", other["id"], status="ended")
+
+    with pytest.raises(EnvironmentError) as exc:
+        await env_service.rename_environment_session(
+            user_id, mine["id"], "s-other", "越权"
+        )
+    assert exc.value.code == "not_found"
+
+
+def test_clean_session_title():
+    """TSV 生死线：标题里的 TAB/换行必须换成空格；占位标题按没有处理。"""
+    from user_platform.environment_service import _clean_session_title as clean
+
+    assert clean("  含\t制表\n换行  ") == "含 制表 换行"
+    assert clean("x" * 500) == "x" * 200
+    assert clean("") == ""
+    assert clean("New session - 2026-05-12T14:59:45.372Z") == ""
+    assert clean("new session") == ""          # 大小写不敏感
+    assert clean("研究一下创空间") == "研究一下创空间"
+
+
+def test_parse_editor_sessions_carries_the_title_column():
+    """第 4 列是标题；旧 3 列输出按无标题；同 id 去重保留较新一条的标题。"""
+    from user_platform.routes_nodes_files import _parse_editor_sessions as parse
+
+    stdout = (
+        "aaa\t1789000000\tD:\\code\\proj\t旧标题\n"
+        "aaa\t1789000002\tD:\\code\\proj\t新标题\n"
+        "bbb\t1789000001\tD:\\code\\proj\n"          # 旧客户端：只有 3 列
+        "ccc\t1789000003\tD:\\code\\other\t别的项目\n"
+    )
+    rows = parse(stdout, "D:/code/proj")
+    by_id = {r["session_id"]: r for r in rows}
+    assert by_id["aaa"]["title"] == "新标题"
+    assert by_id["bbb"]["title"] == ""
+    assert "ccc" not in by_id                             # 别的项目被 workdir 筛掉

@@ -17,6 +17,7 @@ MODEL_MODULES = [
     "user_platform.models_task",
     "user_platform.models_project",
     "user_platform.models_git",
+    "user_platform.models_note",
     "user_platform.models_skill",
     "user_platform.models_notify",
     "user_platform.models_team_admin",
@@ -26,6 +27,7 @@ MODEL_MODULES = [
     "user_platform.models_review",
     "user_platform.models_tunnel",
     "user_platform.models_environment",
+    "user_platform.models_studio",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
@@ -81,7 +83,7 @@ async def init_database() -> None:
     await _migrate_task_bootstrap()
     await _migrate_tunnel_runtime()
     await _migrate_environment_defaults()
-    await _ensure_node_session_env_column()
+    await _ensure_node_session_ledger_columns()
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -460,15 +462,15 @@ async def _migrate_environment_defaults() -> None:
     logger.debug("[user-platform] environment defaults migration ready")
 
 
-async def _ensure_node_session_env_column() -> None:
-    """Add ``env_id`` to the node session ledger (the environment's session tab).
+async def _ensure_node_session_ledger_columns() -> None:
+    """Add the data service's own columns to the node session ledger.
 
-    ``mc_ac_node_sessions`` belongs to the control service — the data process
-    deliberately does NOT register its Tortoise model (see the note in
-    ``MODEL_MODULES``), so the generic additive-column pass skips it. The data
-    service still reads/writes that table directly, and the environment session
-    tab needs ``env_id`` to filter by environment, so the column is ensured here
-    too.
+    Today that's ``env_id`` (the environment's session tab filter) plus
+    ``title``/``platform_name`` (display names). ``mc_ac_node_sessions`` belongs
+    to the control service — the data process deliberately does NOT register its
+    Tortoise model (see the note in ``MODEL_MODULES``), so the generic
+    additive-column pass skips it. The data service still reads/writes that
+    table directly, so the columns it owns are ensured here too.
 
     ``IF NOT EXISTS`` keeps this safe alongside the control service's own
     reconciliation: whichever process starts first creates it, the other's is a
@@ -490,9 +492,17 @@ async def _ensure_node_session_env_column() -> None:
     )
     if not rows:
         return
-    await conn.execute_script(
-        "ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS env_id VARCHAR(128) NOT NULL DEFAULT '';"
-    )
+    for column, sql_type in (
+        ("env_id", "VARCHAR(128)"),
+        # 会话标题来自节点对账；platform_name 是用户在平台改的名字，二者只进这
+        # 一列各自的写者（对账写 title、改名接口写 platform_name），互不覆盖。
+        ("title", "VARCHAR(512)"),
+        ("platform_name", "VARCHAR(512)"),
+    ):
+        await conn.execute_script(
+            f"ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS "
+            f"{column} {sql_type} NOT NULL DEFAULT '';"
+        )
     indexed = await conn.execute_query_dict(
         "SELECT indexname, indexdef FROM pg_indexes "
         "WHERE tablename = 'mc_ac_node_sessions' AND indexdef LIKE '%(env_id)%'"
@@ -506,7 +516,7 @@ async def _ensure_node_session_env_column() -> None:
         await conn.execute_script(
             "CREATE INDEX IF NOT EXISTS idx_mc_ac_node_sessions_env ON mc_ac_node_sessions(env_id);"
         )
-    logger.debug("[user-platform] node session env_id column ready")
+    logger.debug("[user-platform] node session ledger columns ready")
 
 
 async def close_database() -> None:

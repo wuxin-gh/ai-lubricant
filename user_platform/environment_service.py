@@ -740,6 +740,44 @@ async def list_environment_sessions(user_id: str, env_id: str) -> list[dict]:
     return await _read_env_sessions(str(row.id))
 
 
+def _affected_rowcount(tag: str) -> int:
+    """从驱动的状态标签里取受影响行数（asyncpg ``INSERT 1`` / ``UPDATE 3``）。
+
+    按空格后取数，别用 ``endswith("1")``——那会把 ``UPDATE 11`` 当成 1。
+    """
+    try:
+        return int(str(tag or "").rsplit(" ", 1)[-1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _clean_session_title(raw: str) -> str:
+    """把节点报来的标题收成能安全展示的一行。
+
+    - 换行/制表符换空格（列表是 TSV 输出的，标题里的 TAB 会把列挤错位）；
+    - 截到 200 字（列是 VARCHAR(512)，但没人想在列表里看一整段 prompt）；
+    - opencode 把占位标题当没有——`New session - 2026-05-12T14:59:45.372Z`
+      这类对用户没有信息量，留着还不如落兜底名。
+    """
+    text = re.sub(r"[\t\r\n]+", " ", str(raw or "")).strip()
+    if re.match(r"^New session( |\s*$| - )", text, re.IGNORECASE):
+        return ""
+    return text[:200]
+
+
+def _session_display_name(platform_name: str, title: str, session_id: str) -> str:
+    """列表显示名：平台改过名就用它，否则用节点同步来的标题。
+
+    兜底刻意给「会话 <短id>」而不是裸 uuid（第 1 条要求）——完整 id 仍在第二行的
+    小字里，排查用。
+    """
+    if platform_name:
+        return platform_name
+    if title:
+        return title
+    return f"会话 {str(session_id)[:8]}"
+
+
 async def _read_env_sessions(env_id: str) -> list[dict]:
     """按 env_id 读会话账本（raw SQL）。池不可用时返回空列表。"""
     from db import PostgresClient
@@ -748,21 +786,31 @@ async def _read_env_sessions(env_id: str) -> list[dict]:
         return []
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT session_id, provider, status, updated_at "
+            "SELECT session_id, provider, status, updated_at, title, platform_name, task_id "
             "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC",
             env_id,
         )
-    return [
-        {
-            "session_id": str(r["session_id"]),
+    out = []
+    for r in rows:
+        # NULL 容错：这两列若由控制面先建（它按模型加列、写的是 NULL），读出来是
+        # None 而不是 ''。
+        title = str(r["title"] or "").strip()
+        platform_name = str(r["platform_name"] or "").strip()
+        session_id = str(r["session_id"])
+        out.append({
+            "session_id": session_id,
             "provider": str(r["provider"] or ""),
-            "title": "",
-            # 节点只报「活着/已结束」，账本里存的就是这两档。
+            # 三个都给：title/platform_name 让页面能区分「同步来的」和「用户改的」
+            # （改名输入框要预填的是 platform_name，占位提示用的是 title）。
+            "title": title,
+            "platform_name": platform_name,
+            "display_name": _session_display_name(platform_name, title, session_id),
             "status": "running" if str(r["status"] or "").lower() in ("running", "active") else "ended",
             "synced_at": r["updated_at"].isoformat() if r["updated_at"] else None,
-        }
-        for r in rows
-    ]
+            # 非空 = 这条已被二次同步成平台任务，页面据此决定行点击是跳转还是弹采用框。
+            "task_id": str(r["task_id"] or "").strip(),
+        })
+    return out
 
 
 async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
@@ -805,12 +853,7 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
     seen = [s for s in seen if s]
 
     def _affected(tag: str) -> int:
-        # asyncpg 回 ``INSERT 1`` / ``UPDATE 3``；按空格后取数，别用 endswith("1")
-        # ——那会把 "UPDATE 11" 当成 1。
-        try:
-            return int(str(tag or "").rsplit(" ", 1)[-1])
-        except (IndexError, ValueError):
-            return 0
+        return _affected_rowcount(tag)
 
     changed = 0
     async with PostgresClient.pool.acquire() as conn:
@@ -823,22 +866,28 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
             # 是 NotNullViolation——而对账扫的是磁盘上编辑器自己的会话记录，那些
             # 归属信息（哪个任务、什么模型）我们根本不知道，只能留空。
             #
-            # 只写我们确实知道的：环境绑的项目 + 会话属于哪个环境。冲突时也不碰
-            # 这些（下面的 SET 只改 env_id/provider/status/updated_at），所以控制面
-            # 派发时写好的 task_id/model 不会被对账抹掉。
+            # 只写我们确实知道的：环境绑的项目 + 会话属于哪个环境 + 标题。冲突时也
+            # 不碰这些（下面的 SET 只改 env_id/provider/title/status/updated_at），
+            # 所以控制面派发时写好的 task_id/model 不会被对账抹掉。
+            #
+            # ``platform_name`` 明确不进 INSERT 的值（给 ''）也绝不进 SET：那是用户
+            # 在平台起的名字，写者只有改名接口。对账只拥有 ``title``。
+            title = _clean_session_title(str(item.get("title") or ""))
             tag = await conn.execute(
                 "INSERT INTO mc_ac_node_sessions "
                 "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
-                " provider, model, mode, status, env_id, "
+                " provider, model, mode, status, env_id, title, platform_name, "
                 " applied_revision, effective_revision, created_at, updated_at) "
-                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, 0, 0, $6, $6) "
+                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, $6, '', "
+                " 0, 0, $7, $7) "
                 "ON CONFLICT (session_id) DO UPDATE "
                 "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
-                "    status='running', updated_at=$6 "
+                "    title=EXCLUDED.title, status='running', updated_at=$7 "
                 "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
-                "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id",
+                "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id "
+                "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title",
                 session_id, row.node_id, str(row.project_id or ""),
-                str(item.get("provider") or provider or ""), env_key, now,
+                str(item.get("provider") or provider or ""), env_key, title, now,
             )
             changed += _affected(tag)
         # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
@@ -862,4 +911,40 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
         changed += _affected(tag)
 
     return {"sessions": await _read_env_sessions(env_key), "changed": changed}
+
+
+async def rename_environment_session(
+    user_id: str, env_id: str, session_id: str, platform_name: str
+) -> dict:
+    """写平台会话名称（用户改名）。**唯一**写 ``platform_name`` 的入口。
+
+    节点对账只拥有 ``title``；这条写在 ``platform_name`` 上，所以改名天然活得过
+    任何后续对账。空串 = 清除改名，列表回退显示节点同步来的标题。会话必须真的挂
+    在这个环境上（env_id 一致才允许写）——别处的会话 id 不能借道这里改名。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise EnvironmentError("failed_precondition", "数据库连接池不可用")
+    name = str(platform_name or "").strip()[:200]
+    session_key = str(session_id or "").strip()
+    if not session_key:
+        raise EnvironmentError("invalid_argument", "session_id 不能为空")
+
+    # 归属校验走环境行：确认这个环境是 caller 的，而不是 caller 指哪改哪。
+    row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
+    async with PostgresClient.pool.acquire() as conn:
+        tag = await conn.execute(
+            "UPDATE mc_ac_node_sessions SET platform_name=$1 "
+            "WHERE session_id=$2 AND env_id=$3",
+            name, session_key, env_key,
+        )
+    if _affected_rowcount(tag) == 0:
+        raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
+    sessions = await _read_env_sessions(env_key)
+    for item in sessions:
+        if item["session_id"] == session_key:
+            return item
+    raise EnvironmentError("not_found", "该会话不在此环境")
 
