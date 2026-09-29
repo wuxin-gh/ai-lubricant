@@ -643,17 +643,45 @@ async def sync_environment(
 
 
 async def refresh_environment_inventory(user_id: str, env_id: str) -> list[dict]:
-    """Ask the node what is on disk and replace the stored inventory with it.
+    """扫这个环境的 HOME 里物理装了什么，整表替换存下来。
 
-    Wholesale replacement is the point: the inventory is a snapshot of observed
-    state, so a resource removed on the node must disappear here too rather than
-    linger as a stale row.
+    整表替换是重点：inventory 是「观察到的状态」的快照，节点上删掉的资源这里必须
+    跟着消失，不能留一行陈旧记录说它还装着。
+
+    **为什么不走控制面的 InspectEnvironment 帧**：那一帧在节点侧只会看
+    ``<work_root>/envs/<env_id>/.agents``，而外部目录档（system 档）的编辑器跑的
+    是**操作者真实 HOME**——那个 envs 目录是空的，于是一个装着三个技能、四个插件的
+    环境回报「什么都没有」，页面资源 tab 全空。HOME 该是哪个只有数据服务知道
+    （``environment_home_path`` 按 ``resolve_isolated`` 判，外部档回退
+    ``node_user_home``），所以这里自己下发扫描命令：节点零改动、不用重打包。
+
+    MCP 不在这里——它从来不是磁盘文件，每个任务用自己 principal 的 token 现解析，
+    所以「装了没装」对它不适用（详情页一律显示「配置」）。
     """
-    row = await get_environment(user_id, env_id)
     from .nodes_service import nodes_service
+    from .node_client import get_local_node_client
+    from .routes_nodes_files import _inventory_scan_command, _parse_inventory_scan
 
-    result = await nodes_service.inspect_environment(row.node_id, str(row.id))
-    observed = [item for item in (result.get("installed") or []) if isinstance(item, dict)]
+    row = await get_environment(user_id, env_id)
+    home = await nodes_service.environment_home_path(row.node_id, str(row.id))
+    is_windows = await nodes_service.node_is_windows(row.node_id)
+    if not home:
+        home = await nodes_service.node_user_home(row.node_id, is_windows)
+    if not home:
+        raise EnvironmentError("failed_precondition", "无法定位该环境的 HOME（节点未上报）")
+
+    try:
+        result = await get_local_node_client().host_exec(
+            row.node_id,
+            _inventory_scan_command(home=home, is_windows=is_windows),
+            cwd="",
+            timeout_ms=30_000,
+            max_output_bytes=1_000_000,
+        )
+    except Exception as exc:  # noqa: BLE001 — 节点不可达是运行常态，报可诊断的错
+        raise EnvironmentError("failed_precondition", f"扫描节点环境目录失败：{exc}") from exc
+
+    observed = _parse_inventory_scan(str(result.get("stdout") or ""))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     await TaskEnvironmentInstalled.filter(env_id=row.id).delete()
     for item in observed:

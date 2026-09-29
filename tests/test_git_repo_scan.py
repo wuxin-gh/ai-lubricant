@@ -348,3 +348,64 @@ def test_session_command_emits_cwd_column(tmp_path):
     assert parts[0] == "sess-1"
     assert parts[1].strip().isdigit()
     assert "code" in parts[2] and "proj" in parts[2]
+
+
+# ── 环境资源盘点（inventory）：数据服务自己扫，HOME 由服务端解析 ──────────────
+#
+# 控制面的 InspectEnvironment 帧只会看 <work_root>/envs/<env_id>/.agents，
+# 而外部目录档的编辑器跑在操作者真实 HOME 上（envs/<id> 是空目录）——于是装着
+# 三个技能四个插件的环境回报「什么都没有」。这里锁住扫描命令的输出协议与解析。
+
+def test_parse_inventory_scan_dedupes_and_prefers_versioned_json():
+    """`.agents/plugins` 目录和 installed_plugins.json 会重合；同名只留带版本的。"""
+    import base64 as _b64
+    import json as _json
+
+    from user_platform.routes_nodes_files import _parse_inventory_scan as parse
+
+    payload = _b64.b64encode(_json.dumps({
+        "plugins": {"superpowers@mk": [{"version": "5.1.0"}]},
+    }).encode()).decode()
+    stdout = "\n".join([
+        "skill\tcomputer-use",
+        "skill\torca-cli",
+        "plugin\tsuperpowers",
+        "PLUGINJSON\t" + payload,
+    ])
+    rows = parse(stdout)
+    by_key = {(r["kind"], r["name"]): r for r in rows}
+    assert by_key[("skill", "computer-use")]["version"] == ""
+    # 同名插件两条来源，JSON 那份带版本胜出（不重复、不丢版本）
+    assert by_key[("plugin", "superpowers")]["version"] == "5.1.0"
+    assert len(rows) == 3
+
+
+def test_parse_inventory_scan_tolerates_garbage():
+    """坏 base64 / 未知 kind / 缺列的脏行：跳过，不抛（节点上文件可能是任何形态）。"""
+    from user_platform.routes_nodes_files import _parse_inventory_scan as parse
+
+    stdout = "\n".join([
+        "PLUGINJSON\t@@not base64@@",
+        "unknown\tsomething",
+        "skill",
+        "skill\t",
+        "skill\tgood",
+    ])
+    assert parse(stdout) == [{"kind": "skill", "name": "good", "version": ""}]
+
+
+def test_inventory_command_is_balanced_and_single_line():
+    """PS 脚本花括号必须配平（不配平 = 整条命令挂掉、扫描静默返 0 条）；
+    base64 输出压成一行（JSON 里的换行会破坏行协议）。"""
+    import base64 as _b64
+
+    from user_platform.routes_nodes_files import _inventory_scan_command as cmd
+
+    ps = cmd(home=r"C:\Users\op", is_windows=True)
+    script = _b64.b64decode(ps.split(" ")[-1]).decode("utf-16le")
+    assert script.count("{") == script.count("}"), script
+    assert "-EncodedCommand" in ps
+    posix = cmd(home="/home/op", is_windows=False)
+    assert "tr -d" in posix          # 压平 base64 的 76 列换行
+    assert "/home/op/.claude/skills" in posix
+    assert "/home/op/.claude/plugins/installed_plugins.json" in posix

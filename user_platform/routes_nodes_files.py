@@ -715,6 +715,100 @@ def _session_transcript_command(
     )
 
 
+def _inventory_scan_command(*, home: str, is_windows: bool) -> str:
+    """列出这个环境 HOME 里**物理存在**的技能/插件，输出 ``kind<TAB>name``。
+
+    数据服务自己扫，不走控制面的 InspectEnvironment 帧——那帧在节点侧**只会看
+    ``<work_root>/envs/<env_id>/.agents``**（execution/environments.go:300），而
+    外部目录档（system 档）的编辑器跑在**操作者真实 HOME** 上，`envs/<env_id>`
+    根本是空目录，报回 0 条。这跟会话扫描踩过的是同一个 HOME 错配：HOME 由
+    数据服务解析（``environment_home_path`` → ``node_user_home`` 回退链），节点
+    只负责读它拿到的那个目录。
+
+    扫三个来源，都是"节点上真实存在的东西"：
+
+    * ``<home>/.agents/{skills,plugins}`` —— 平台同步管理的布局；
+    * ``<home>/.claude/skills`` —— 编辑器原生技能目录（操作者手装的也在这里）；
+    * ``<home>/.claude/plugins/installed_plugins.json`` —— 原生插件**带版本**的
+      唯一权威来源（``<home>/.claude/plugins/`` 下面是 cache/marketplaces，直接
+      列目录会把缓存目录当成插件名）。整文件 base64 输出、服务端解 JSON：
+      JSON 里的换行会破坏行协议，base64 是唯一安全的传法。
+
+    ``.claude/plugins`` 下的 marketplaces/cache **不列**——那是仓库缓存不是插件。
+    """
+    if is_windows:
+        body = (
+            "$h=" + _ps_literal(home) + ";"
+            "foreach($sub in @('.agents\\skills','.claude\\skills')){"
+            "$d=Join-Path $h $sub;"
+            "if(Test-Path -LiteralPath $d){Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue"
+            '|ForEach-Object{Write-Output ("skill"+[char]9+$_.Name)}}}'
+            "foreach($sub in @('.agents\\plugins')){"
+            "$d=Join-Path $h $sub;"
+            "if(Test-Path -LiteralPath $d){Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue"
+            '|ForEach-Object{Write-Output ("plugin"+[char]9+$_.Name)}}}'
+            "$f=Join-Path $h '.claude\\plugins\\installed_plugins.json';"
+            "if(Test-Path -LiteralPath $f){"
+            "Write-Output ('PLUGINJSON'+[char]9+[Convert]::ToBase64String([IO.File]::ReadAllBytes($f)))}"
+        )
+        return _powershell_command(body)
+
+    qhome = shlex.quote(home)
+    # POSIX：两段 for 循环 + base64。`tr -d '\n'` 同时盖住 GNU 和 BSD 的 base64
+    # 默认 76 列换行——不压平它，base64 会把一行拆成多行、行协议当场失效。
+    return (
+        "for d in " + qhome + "/.agents/skills " + qhome + "/.claude/skills; do "
+        '[ -d "$d" ] || continue; '
+        'for e in "$d"/*/; do [ -d "$e" ] || continue; '
+        'printf \'skill\\t%s\\n\' "$(basename "$e")"; done; done; '
+        'd=' + qhome + '/.agents/plugins; [ -d "$d" ] && for e in "$d"/*/; do '
+        '[ -d "$e" ] || continue; printf \'plugin\\t%s\\n\' "$(basename "$e")"; done; '
+        'f=' + qhome + '/.claude/plugins/installed_plugins.json; '
+        '[ -f "$f" ] && printf \'PLUGINJSON\\t%s\\n\' "$(base64 < "$f" | tr -d \'\\n\')"'
+    )
+
+
+def _parse_inventory_scan(stdout: str) -> list[dict]:
+    """把 :func:`_inventory_scan_command` 的输出还原成 entries。
+
+    去重按 ``(kind, name)``：一个插件可能同时以 `.agents/plugins` 目录和
+    ``installed_plugins.json`` 两种来源出现（平台同步写前者、原生装写后者），
+    两边都留会让列表里出现同名两条。``installed_plugins.json`` 带版本，优先它。
+    """
+    import base64 as _b64
+    import json as _json
+
+    out: dict[tuple[str, str], dict] = {}
+    for line in (stdout or "").splitlines():
+        line = line.strip("\r")
+        if not line:
+            continue
+        if line.startswith("PLUGINJSON\t"):
+            payload = line[len("PLUGINJSON\t"):].strip()
+            try:
+                raw = _b64.b64decode(payload.encode("ascii"), validate=True)
+                data = _json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001 — 坏文件：跳过插件清单，不影响技能
+                continue
+            for full_name, installs in (data.get("plugins") or {}).items():
+                name = str(full_name).split("@", 1)[0].strip()
+                version = ""
+                if isinstance(installs, list) and installs and isinstance(installs[0], dict):
+                    version = str(installs[0].get("version") or "")
+                if name:
+                    out[("plugin", name)] = {"kind": "plugin", "name": name, "version": version}
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        kind, name = parts[0].strip(), parts[1].strip()
+        if kind not in ("skill", "plugin") or not name:
+            continue
+        # 已有带版本的条目（插件 JSON）不被空版本覆盖。
+        out.setdefault((kind, name), {"kind": kind, "name": name, "version": parts[2].strip() if len(parts) > 2 else ""})
+    return list(out.values())
+
+
 def _editor_session_command(
     provider: str, *, is_windows: bool, home: str, workdir: str, since: int
 ) -> str | None:
