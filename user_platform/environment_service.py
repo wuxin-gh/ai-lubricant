@@ -981,7 +981,7 @@ async def get_session_transcript(
         tail_lines=max(10, min(int(tail_lines or 80), 400)),
     )
     if command is None:
-        # opencode 的历史在 sqlite，不是文件——详情页降级为只显信息。
+        # 未知编辑器：详情页降级为只显信息，不报错。
         return {"session": _session_meta(row, session_key, provider), "messages": [], "unsupported": True}
 
     client = get_local_node_client()
@@ -993,7 +993,9 @@ async def get_session_transcript(
         raise EnvironmentError("failed_precondition", f"读取会话历史失败：{exc}") from exc
 
     messages, truncated = _parse_transcript_lines(
-        str(result.get("stdout") or ""), limit=max(5, min(int(tail_lines or 80), 200))
+        str(result.get("stdout") or ""),
+        limit=max(5, min(int(tail_lines or 80), 200)),
+        provider=provider,
     )
     meta = _session_meta(row, session_key, provider)
     meta["has_history"] = bool(messages)

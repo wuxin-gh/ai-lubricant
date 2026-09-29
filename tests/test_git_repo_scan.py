@@ -348,3 +348,88 @@ def test_session_command_emits_cwd_column(tmp_path):
     assert parts[0] == "sess-1"
     assert parts[1].strip().isdigit()
     assert "code" in parts[2] and "proj" in parts[2]
+
+
+# ── 会话详情的转录解析：三家编辑器形态完全不同 ──────────────────────────────
+#
+# codex 的对话不在顶层 type，而是 event_msg 里 payload.type=user_message/agent_message；
+# opencode 走 node:sqlite 出 TSV，不是 NDJSON；claude 才是顶层 type=user|assistant。
+# 用一套 claude 形状的 parser 去解另外两家 = 详情页永远「没有历史」。
+
+
+def test_parse_transcript_codex_reads_event_msg_not_top_level():
+    import json
+
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    lines = [
+        json.dumps({"timestamp": "T1", "type": "event_msg",
+                    "payload": {"type": "task_started"}}),                       # 非对话，跳
+        json.dumps({"timestamp": "T2", "type": "event_msg",
+                    "payload": {"type": "user_message", "message": "帮我查个 bug"}}),
+        json.dumps({"timestamp": "T3", "type": "event_msg",
+                    "payload": {"type": "agent_message", "message": "找到了，在这里"}}),
+        json.dumps({"timestamp": "T4", "type": "response_item",
+                    "payload": {"type": "message", "role": "developer",
+                                "content": [{"type": "input_text",
+                                             "text": "<permissions instructions>xxx"}]}}),  # 工具流，跳
+    ]
+    msgs, trunc = parse("\n".join(lines), 60, "codex")
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+    assert msgs[0]["text"] == "帮我查个 bug"
+    assert msgs[0]["time"] == "T2"
+    assert trunc is False
+
+
+def test_parse_transcript_opencode_tsv():
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    stdout = (
+        "user\t第一个问题\t1789000000\n"
+        "assistant\t第一段回答\n"          # 无 ts 列也要能解
+        "bogus\t不该出现\n"
+        "assistant\t\n"                    # 空正文丢掉
+    )
+    msgs, _ = parse(stdout, 60, "opencode")
+    assert [(m["role"], m["text"]) for m in msgs] == [
+        ("user", "第一个问题"), ("assistant", "第一段回答"),
+    ]
+    assert msgs[0]["time"] == "1789000000"
+
+
+def test_parse_transcript_claude_blocks_and_wrappers():
+    import json
+
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    lines = [
+        json.dumps({"type": "user", "message": {"content": "真实提问"}}),
+        json.dumps({"type": "user", "message": {"content": "<system-reminder>环境提示</system-reminder>"}}),
+        json.dumps({"type": "assistant", "isSidechain": True,
+                    "message": {"content": [{"type": "text", "text": "子代理话"}]}}),
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "思考块"},
+            {"type": "text", "text": "正文"},
+            {"type": "tool_use", "name": "Read"},
+        ]}}),
+        json.dumps({"type": "last-prompt", "lastPrompt": "不是对话"}),
+    ]
+    msgs, _ = parse("\n".join(lines), 60, "claude")
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+    assert msgs[1]["text"] == "正文\n[调用工具 Read]"
+
+
+def test_session_transcript_command_opencode_sql_is_base64():
+    """SQL 必须 base64：PS 双引号串里嵌 'role' 的引号会撞 SELECT 的引号，
+    脚本提前终止（实测 char:309 报 Missing 错）。"""
+    import base64
+
+    from user_platform.routes_nodes_files import _session_transcript_command
+
+    cmd = _session_transcript_command(
+        "opencode", is_windows=True, home=r"C:\Users\op", session_id="ses_x", tail_lines=40
+    )
+    script = base64.b64decode(cmd.split(" ")[-1]).decode("utf-16le")
+    assert "Buffer.from(process.argv[2],'base64')" in script
+    assert "json_extract" not in script          # 明文 SQL 绝不能出现在命令行里
+    assert ".local\share\opencode\opencode.db" in script

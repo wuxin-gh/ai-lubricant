@@ -670,8 +670,9 @@ def _session_transcript_command(
     * claude：``{home}/.claude/projects/*/{session_id}.jsonl``——slug 目录名是
       cwd 转义出来的，反解有歧义，所以按文件名找，不按目录拼。
     * codex：``{home}/.codex/sessions/**/rollout-<ts>-{session_id}.jsonl``。
-    * opencode：会话在 sqlite 的 message/part 表里，不是文件——先不支持，详情页
-      显示"该编辑器暂不支持读取历史"。
+    * opencode：消息在 ``{home}/.local/share/opencode/opencode.db`` 的 message+
+      part 两张表（data 是 JSON，role 在 message、正文在 part 的 type=text 块），
+      走 node:sqlite 出 ``role<TAB>text`` 行——解析器对 TSV 形态兼容。
 
     返回 None = 该编辑器暂不支持读历史（详情页降级为只显信息，不报错）。
     """
@@ -697,6 +698,30 @@ def _session_transcript_command(
                 "if($f){Get-Content -LiteralPath $f.FullName -Tail " + str(tail) + "}"
             )
             return _powershell_command(body)
+        if name == "opencode":
+            # SQL 走 base64 当 argv：PS 双引号串里嵌未转义 " 会让脚本提前终止
+            # （SQL 字面量 'role' 的引号撞上 "SELECT" 的引号，实测 char:309 报错）。
+            # base64 是唯一能穿过 shell/PS/node 三层转义的干净传法。
+            import base64 as _b64
+            sql = (
+                "SELECT json_extract(m.data,'$.role') r,"
+                "json_extract(p.data,'$.text') t "
+                "FROM part p JOIN message m ON m.id=p.message_id "
+                "WHERE p.session_id=? "
+                "AND json_extract(p.data,'$.type') IN ('text','input_text','output_text') "
+                "ORDER BY p.time_created DESC LIMIT ?"
+            )
+            sql_b64 = _b64.b64encode(sql.encode("utf-8")).decode("ascii")
+            db_path = home + "\\.local\\share\\opencode\\opencode.db"
+            body = (
+                "node -e \"const{DatabaseSync}=require('node:sqlite');"
+                "const d=new DatabaseSync(process.argv[1]);"
+                "try{const s=Buffer.from(process.argv[2],'base64').toString('utf8');"
+                "const rows=d.prepare(s).all(process.argv[3]," + str(tail) + ");"
+                "rows.reverse();for(const r of rows)if(r.t)console.log(r.r+'\t'+r.t)}catch(e){}\" "
+                + _ps_literal(db_path) + " " + _ps_literal(sql_b64) + " " + _ps_literal(sid)
+            )
+            return _powershell_command(body)
         return None
     # POSIX（BSD 便携）：find 支持 -name，head/tail 都是标准工具。
     if name == "claude":
@@ -705,8 +730,30 @@ def _session_transcript_command(
     elif name == "codex":
         base = home.rstrip("/") + "/.codex/sessions"
         pattern = "*" + sid + ".jsonl"
-    else:
-        return None
+    elif name == "opencode":
+        import base64 as _b64
+        sql = (
+            "SELECT json_extract(m.data,'$.role') r,"
+            "json_extract(p.data,'$.text') t, p.time_created c "
+            "FROM part p JOIN message m ON m.id=p.message_id "
+            "WHERE p.session_id=? "
+            "AND json_extract(p.data,'$.type') IN ('text','input_text','output_text') "
+            "ORDER BY p.time_created DESC LIMIT ?"
+        )
+        sql_b64 = _b64.b64encode(sql.encode("utf-8")).decode("ascii")
+        db_path = home.rstrip("/") + "/.local/share/opencode/opencode.db"
+        script = (
+            'const{DatabaseSync}=require("node:sqlite");'
+            "const d=new DatabaseSync(process.argv[1]);"
+            "try{const s=Buffer.from(process.argv[2],'base64').toString('utf8');"
+            "const rows=d.prepare(s).all(process.argv[3]," + str(tail) + ");"
+            'rows.reverse();for(const r of rows)if(r.t)console.log(r.r+"\t"+r.t.replace(/\n/g," ")+"\t"+Math.floor(r.c/1000))}catch(e){}'
+        )
+        return (
+            "node -e " + shlex.quote(script) + " "
+            + shlex.quote(db_path) + " " + shlex.quote(sql_b64) + " " + shlex.quote(sid)
+            + " 2>/dev/null"
+        )
     qhome = shlex.quote(base)
     qpat = shlex.quote(pattern)
     return (
@@ -1090,17 +1137,22 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
     ]
 
 
-def _parse_transcript_lines(raw: str, limit: int) -> tuple[list[dict], bool]:
+def _parse_transcript_lines(raw: str, limit: int, provider: str = "claude") -> tuple[list[dict], bool]:
     """把会话记录文件的 NDJSON 尾部解析成对话消息。
 
-    编辑器的 jsonl 是事件流，不是对话流——一行一个事件，type 有 user/assistant/
-    summary/last-prompt/attachment/file-history-snapshot…。这里只留真正对话：
+    两家编辑器的记录形态**不同**（本机各开过真实会话核对过），按 provider 分流：
 
-    * ``type=user|assistant`` 且带 ``message`` 的行；
-    * 跳过系统包装（内容以 ``<system-reminder>``/``<total_tokens>`` 开头的）；
-    * 跳过子代理 sidechain（``isSidechain``），只留主对话线程；
-    * assistant 的 content 是块数组：text 拼接为正文，tool_use 压缩成一行标注
-      （详情页是"看懂聊了什么"，不是复刻完整事件流）。
+    * **claude**：一行一个事件，顶层 ``type=user|assistant`` 且带 ``message``；
+      content 是字符串或块数组（text/tool_use/tool_result/thinking）。还有
+      summary/last-prompt/attachment/file-history-snapshot 等非对话行，以及
+      ``isSidechain`` 标记的子代理线程——都不进对话流。
+    * **codex**：顶层 ``type=event_msg``，真正的对话在 ``payload.type`` 里：
+      ``user_message`` / ``agent_message`` 各带一个 ``message`` 字符串。顶层
+      ``response_item`` 是原始工具流（还带 <permissions>/<environment_context>
+      包装），塞进来只会淹没正文，不取。
+
+    共同规则：跳过系统包装（内容以 ``<system-reminder>``/``<total_tokens>``/
+    ``<environment_context>``/``<permissions `` 开头的）；文本截 4000 字/条。
 
     tail 是**按行**截的（``tail -n``），首行可能是被截断的半条 JSON——解析失败
     直接跳过。返回 (messages, truncated)：truncated = 行数达到上限，说明还有更早
@@ -1108,17 +1160,63 @@ def _parse_transcript_lines(raw: str, limit: int) -> tuple[list[dict], bool]:
     """
     import json as _json
 
+    name = str(provider or "").strip().lower()
     out: list[dict] = []
     seen_more = False
     lines = [line for line in (raw or "").splitlines() if line.strip()]
     if len(lines) >= limit:
         seen_more = True
+
+    def _wrap(text: str) -> bool:
+        return (
+            not text
+            or text.startswith(("<system-reminder>", "<total_tokens>", "<environment_context>", "<permissions "))
+        )
+
     for line in lines:
+        # opencode 走 node:sqlite 出 TSV（不是 NDJSON）：`role<TAB>text[<TAB>ts]`。
+        # 它是唯一非 JSON 的一路，先按 TSV 试，试不出再当 JSON。
+        if name == "opencode" and "\t" in line:
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0] in ("user", "assistant"):
+                text = str(parts[1]).strip()
+                if _wrap(text):
+                    continue
+                ts = ""
+                if len(parts) > 2 and parts[2].strip().isdigit():
+                    ts = str(int(parts[2].strip()))
+                out.append({"role": parts[0], "text": text[:4000], "time": ts})
+                continue
+
         try:
             obj = _json.loads(line)
         except ValueError:
             continue
-        if not isinstance(obj, dict) or obj.get("isSidechain"):
+        if not isinstance(obj, dict):
+            continue
+
+        if name == "codex":
+            # codex：event_msg/{user_message,agent_message}，payload.message 是正文。
+            if str(obj.get("type") or "") != "event_msg":
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            inner = str(payload.get("type") or "")
+            if inner == "user_message":
+                role = "user"
+            elif inner == "agent_message":
+                role = "assistant"
+            else:
+                continue
+            text = str(payload.get("message") or "").strip()
+            if _wrap(text):
+                continue
+            out.append({"role": role, "text": text[:4000], "time": str(obj.get("timestamp") or "")})
+            continue
+
+        # claude（默认）：顶层 type=user|assistant 且带 message。
+        if obj.get("isSidechain"):
             continue
         msg_type = str(obj.get("type") or "")
         if msg_type not in ("user", "assistant"):
@@ -1144,7 +1242,7 @@ def _parse_transcript_lines(raw: str, limit: int) -> tuple[list[dict], bool]:
                 # 是思考块——详情页的诉求是"看懂聊了什么"，全塞进来只会淹没正文。
             text = "\n".join(p for p in parts if p)
         text = text.strip()
-        if not text or text.startswith("<system-reminder>") or text.startswith("<total_tokens>"):
+        if _wrap(text):
             continue
         out.append({
             "role": msg_type,
