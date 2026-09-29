@@ -913,6 +913,77 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
     return {"sessions": await _read_env_sessions(env_key), "changed": changed}
 
 
+async def get_session_transcript(
+    user_id: str, env_id: str, session_id: str, *, tail_lines: int = 80
+) -> dict:
+    """读一条外部会话的**部分历史**（会话详情页用）。
+
+    历史是编辑器自己写在本机的记录（jsonl），平台只在用户点开详情时**读尾部**
+    ——不导入、不入库。这么做的原因：详情页要的是"这个会话最近聊了什么"，
+    全量导入既慢（十几 MB 的文件）又会把平台的事件流和编辑器的记录搅在一起。
+
+    返回 ``{session: 元信息, messages: [{role,text,time}], truncated}``。messages
+    的 role 是 ``user``/``assistant``，文本截断到 4000 字/条，系统包装
+    （system-reminder / 工具结果包装）不进对话流。
+    """
+    from .nodes_service import nodes_service
+    from .routes_nodes_files import (
+        _parse_transcript_lines,
+        _session_transcript_command,
+    )
+    from .node_client import get_local_node_client
+
+    row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
+    session_key = str(session_id or "").strip()
+    provider = str(row.provider or "").strip().lower()
+
+    home = await nodes_service.environment_home_path(row.node_id, env_key)
+    is_windows = await nodes_service.node_is_windows(row.node_id)
+    if not home:
+        home = await nodes_service.node_user_home(row.node_id, is_windows)
+    if not home:
+        raise EnvironmentError("failed_precondition", "无法定位该环境的 HOME（节点未上报）")
+
+    command = _session_transcript_command(
+        provider, is_windows=is_windows, home=home, session_id=session_key,
+        tail_lines=max(10, min(int(tail_lines or 80), 400)),
+    )
+    if command is None:
+        # opencode 的历史在 sqlite，不是文件——详情页降级为只显信息。
+        return {"session": _session_meta(row, session_key, provider), "messages": [], "unsupported": True}
+
+    client = get_local_node_client()
+    try:
+        result = await client.host_exec(
+            row.node_id, command, cwd="", timeout_ms=30_000, max_output_bytes=2_000_000
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise EnvironmentError("failed_precondition", f"读取会话历史失败：{exc}") from exc
+
+    messages, truncated = _parse_transcript_lines(
+        str(result.get("stdout") or ""), limit=max(5, min(int(tail_lines or 80), 200))
+    )
+    meta = _session_meta(row, session_key, provider)
+    meta["has_history"] = bool(messages)
+    return {"session": meta, "messages": messages, "truncated": truncated}
+
+
+def _session_meta(row: TaskEnvironment, session_id: str, provider: str) -> dict:
+    """会话详情页的元信息块：归属（环境/节点/编辑器）+ 目录来源。"""
+    mode = str(row.workspace_mode or "")
+    return {
+        "session_id": session_id,
+        "env_id": str(row.id),
+        "env_name": row.name,
+        "node_id": row.node_id,
+        "provider": provider,
+        "workspace_mode": mode,
+        "isolated": resolve_isolated(mode),
+        "external_path": row.external_path or None,
+    }
+
+
 async def rename_environment_session(
     user_id: str, env_id: str, session_id: str, platform_name: str
 ) -> dict:

@@ -658,6 +658,63 @@ def _ps_literal(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _session_transcript_command(
+    provider: str, *, is_windows: bool, home: str, session_id: str, tail_lines: int = 80
+) -> str | None:
+    """读某个会话记录文件的**尾部 N 行**（NDJSON，最近的在文件末尾）。
+
+    会话详情页的「部分历史」来源：只拿尾部，不全量——jsonl 可能十几 MB，详情页
+    要的是"最近聊了什么"，不是整个文件。先定位文件再取尾部，一步完成（两次
+    host_exec 会翻倍往返）。
+
+    * claude：``{home}/.claude/projects/*/{session_id}.jsonl``——slug 目录名是
+      cwd 转义出来的，反解有歧义，所以按文件名找，不按目录拼。
+    * codex：``{home}/.codex/sessions/**/rollout-<ts>-{session_id}.jsonl``。
+    * opencode：会话在 sqlite 的 message/part 表里，不是文件——先不支持，详情页
+      显示"该编辑器暂不支持读取历史"。
+
+    返回 None = 该编辑器暂不支持读历史（详情页降级为只显信息，不报错）。
+    """
+    sid = str(session_id or "").strip()
+    if not sid or not str(home or "").strip():
+        return None
+    name = str(provider or "").strip().lower()
+    tail = int(tail_lines)
+    if is_windows:
+        if name == "claude":
+            body = (
+                "$f=Get-ChildItem -LiteralPath " + _ps_literal(home + "\\.claude\\projects")
+                + " -Recurse -Filter " + _ps_literal(sid + ".jsonl")
+                + " -ErrorAction SilentlyContinue|Select-Object -First 1;"
+                "if($f){Get-Content -LiteralPath $f.FullName -Tail " + str(tail) + "}"
+            )
+            return _powershell_command(body)
+        if name == "codex":
+            body = (
+                "$f=Get-ChildItem -LiteralPath " + _ps_literal(home + "\\.codex\\sessions")
+                + " -Recurse -Filter " + _ps_literal("*" + sid + ".jsonl")
+                + " -ErrorAction SilentlyContinue|Select-Object -First 1;"
+                "if($f){Get-Content -LiteralPath $f.FullName -Tail " + str(tail) + "}"
+            )
+            return _powershell_command(body)
+        return None
+    # POSIX（BSD 便携）：find 支持 -name，head/tail 都是标准工具。
+    if name == "claude":
+        base = home.rstrip("/") + "/.claude/projects"
+        pattern = sid + ".jsonl"
+    elif name == "codex":
+        base = home.rstrip("/") + "/.codex/sessions"
+        pattern = "*" + sid + ".jsonl"
+    else:
+        return None
+    qhome = shlex.quote(base)
+    qpat = shlex.quote(pattern)
+    return (
+        f"f=$(find {qhome} -name {qpat} -print 2>/dev/null | head -1); "
+        f'[ -n "$f" ] && tail -n {tail} "$f" 2>/dev/null'
+    )
+
+
 def _editor_session_command(
     provider: str, *, is_windows: bool, home: str, workdir: str, since: int
 ) -> str | None:
@@ -1031,6 +1088,73 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
         {"session_id": sid, "updated_at": updated, "title": title}
         for sid, (updated, title) in sorted(by_id.items(), key=lambda kv: kv[1][0], reverse=True)
     ]
+
+
+def _parse_transcript_lines(raw: str, limit: int) -> tuple[list[dict], bool]:
+    """把会话记录文件的 NDJSON 尾部解析成对话消息。
+
+    编辑器的 jsonl 是事件流，不是对话流——一行一个事件，type 有 user/assistant/
+    summary/last-prompt/attachment/file-history-snapshot…。这里只留真正对话：
+
+    * ``type=user|assistant`` 且带 ``message`` 的行；
+    * 跳过系统包装（内容以 ``<system-reminder>``/``<total_tokens>`` 开头的）；
+    * 跳过子代理 sidechain（``isSidechain``），只留主对话线程；
+    * assistant 的 content 是块数组：text 拼接为正文，tool_use 压缩成一行标注
+      （详情页是"看懂聊了什么"，不是复刻完整事件流）。
+
+    tail 是**按行**截的（``tail -n``），首行可能是被截断的半条 JSON——解析失败
+    直接跳过。返回 (messages, truncated)：truncated = 行数达到上限，说明还有更早
+    的对话没显示。
+    """
+    import json as _json
+
+    out: list[dict] = []
+    seen_more = False
+    lines = [line for line in (raw or "").splitlines() if line.strip()]
+    if len(lines) >= limit:
+        seen_more = True
+    for line in lines:
+        try:
+            obj = _json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or obj.get("isSidechain"):
+            continue
+        msg_type = str(obj.get("type") or "")
+        if msg_type not in ("user", "assistant"):
+            continue
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                block_type = str(block.get("type") or "")
+                if block_type == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif block_type == "tool_use":
+                    parts.append(f"[调用工具 {block.get('name') or '?'}]")
+                # tool_result / thinking 不进对话流：前者是工具的输出回显，后者
+                # 是思考块——详情页的诉求是"看懂聊了什么"，全塞进来只会淹没正文。
+            text = "\n".join(p for p in parts if p)
+        text = text.strip()
+        if not text or text.startswith("<system-reminder>") or text.startswith("<total_tokens>"):
+            continue
+        out.append({
+            "role": msg_type,
+            "text": text[:4000],
+            "time": str(obj.get("timestamp") or ""),
+        })
+    if len(out) > limit:
+        out = out[-limit:]
+        seen_more = True
+    return out, seen_more
 
 
 def _normalize_workdir_for_match(value: str) -> str:

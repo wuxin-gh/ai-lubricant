@@ -379,6 +379,25 @@ async def adopt_environment_sessions(
     )
 
 
+@router.get("/environments/{env_id}/sessions/{session_id}/transcript")
+async def get_session_transcript(
+    env_id: str,
+    session_id: str,
+    tail_lines: int = 80,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Session detail: the session's own info + a slice of its recent history.
+
+    History is read from the editor's own records on the node at open time —
+    never imported, never stored. ``tail_lines`` is bounded server-side.
+    """
+    return await _guard(
+        environment_service.get_session_transcript(
+            str(user.id), env_id, session_id, tail_lines=tail_lines
+        )
+    )
+
+
 # ── system environment (the node operator's real HOME) ────────────────────────
 # Node-addressed, not environment-addressed: the system tier has no environment
 # row, so these hang off /nodes/{node_id} instead of /environments/{env_id}.
