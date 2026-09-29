@@ -487,6 +487,10 @@ async def create_task(
             "model_not_available_for_key": "所选模型不在父 API Key 的可用范围内",
             "不支持的选择策略": "不支持的 API Key 选择策略",
             "codex_bootstrap_required": "Codex 任务需预注册客户端实例与首条内容",
+            # 私有仓库的 clone 只能经服务端 git proxy 鉴权。这两条是部署配置缺失，
+            # 直说缺什么，而不是让用户面对一个要求手输账号密码的 git。
+            "git_proxy_origin_missing": "私有仓库需要服务端 git 代理，但未配置控制面公网地址（AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL），请联系管理员",
+            "git_proxy_token_missing": "私有仓库需要服务端 git 代理，但未配置控制面共享令牌（NODE_CONTROL_TOKEN），请联系管理员",
         }
         # 子 Key 白名单越权消息是动态的（带越权项列表），消息本身即面向用户，
         # 直接透出。
@@ -675,6 +679,10 @@ async def send_task_message(
             "runtime_dispatch_conflict": "任务运行时启动冲突，请刷新后重试",
             "runtime_dispatch_failed": "任务运行时派发失败，请查看任务详情中的派发错误",
             "content_required": "消息不能为空",
+            # 私有仓库的 clone 只能经服务端 git proxy 鉴权；缺配置时直说缺什么，
+            # 而不是让用户面对一个要求手输账号密码的 git。
+            "git_proxy_origin_missing": "私有仓库需要服务端 git 代理，但未配置控制面公网地址（AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL），请联系管理员",
+            "git_proxy_token_missing": "私有仓库需要服务端 git 代理，但未配置控制面共享令牌（NODE_CONTROL_TOKEN），请联系管理员",
         }.get(reason, "消息发送失败")
         raise HTTPException(status_code=status, detail=detail) from exc
     except RPCError as exc:
@@ -929,34 +937,56 @@ async def stream_task_events(task_id: str, user: User = Depends(get_current_user
     import json as _json
     from fastapi.responses import StreamingResponse
 
+    from agent import realtime
+    from user_platform.task_service import acquire_task_follower, release_task_follower
+
     # Resolve ownership/runtime before opening the response so invalid tasks get
     # a normal HTTP status instead of a late error inside an SSE stream.
+    # （与 task_events 的开头同两条检查，但这里不驱动生成器——驱动是共享
+    # follower 的职责，本路由只消费它扇进 hub 的同一序列。）
     try:
-        events = task_service.task_events(str(user.id), task_id, role=user.role)
-        first = await events.__anext__()
+        task = await task_service._owned_task_or_raise(str(user.id), task_id, user.role)
+        await task_service._live_node_session_id(task)
     except ValueError as exc:
         reason = str(exc)
         status = 404 if reason == "task_not_found" else 409
         detail = "任务不存在" if status == 404 else "任务当前没有可用运行时"
         raise HTTPException(status_code=status, detail=detail) from exc
-    except StopAsyncIteration:
-        first = None
+
+    # 与统一 WS 共享同一个驱动者（一个任务一条 node 流）：首帧持久化历史
+    # （/events/history 最新页）供回放，之后增量走 hub——与 WS 订阅者同一条
+    # 序列，不再有「谁发起谁看得到」。
+    try:
+        page = await task_service.list_task_events(
+            str(user.id), task_id, limit=200, role=user.role
+        )
+        history = page.get("rows") or []
+    except Exception:  # noqa: BLE001 — 历史读失败不阻断 live 流
+        history = []
+
+    await acquire_task_follower(task_id, str(user.id), user.role)
+    queue = realtime.subscribe("task", task_id)
 
     async def event_generator():
-        yield ": ok\n\n"
         try:
-            if first is not None:
-                kind = first.get("kind")
-                name = "agent_event" if kind == "structured" else kind or "message"
-                yield f"event: {name}\ndata: {_json.dumps(first, ensure_ascii=False)}\n\n"
-            async for event in events:
+            yield ": ok\n\n"
+            for row in history:
+                yield f"event: message\ndata: {_json.dumps(row, ensure_ascii=False)}\n\n"
+            while True:
+                frame = await queue.get()
+                if frame.get("type") == "lagged":
+                    # 慢消费者被摘：让页面自己重连拉历史，不喂半截流。
+                    yield "event: error\ndata: {\"message\": \"事件积压，请刷新页面重试\"}\n\n"
+                    return
+                event = frame.get("event") or {}
                 kind = event.get("kind")
                 name = "agent_event" if kind == "structured" else kind or "message"
                 yield f"event: {name}\ndata: {_json.dumps(event, ensure_ascii=False)}\n\n"
                 if kind == "result":
-                    break
-        except Exception as exc:  # noqa: BLE001
-            yield f"event: error\ndata: {_json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
+                    return
+        finally:
+            realtime.unsubscribe("task", task_id, queue)
+            release_task_follower(task_id)
 
     return StreamingResponse(
         event_generator(),

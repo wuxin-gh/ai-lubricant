@@ -362,6 +362,14 @@ async def realtime(websocket: WebSocket):
         queue = subs.pop(key, None)
         if queue is not None:
             unsubscribe(key[0], key[1], queue)
+        if key[0] == "task":
+            # 引用计数：最后一个退订收线共享 follower。
+            try:
+                from user_platform.task_service import release_task_follower
+
+                release_task_follower(key[1])
+            except Exception:  # noqa: BLE001
+                pass
 
     async def handle_subscribe(msg: dict) -> None:
         ref = msg.get("ref")
@@ -385,6 +393,14 @@ async def realtime(websocket: WebSocket):
         # 快照带 seq，之后 event 从 seq+1 起 → 快照与增量无空窗。
         queue = subscribe(channel, target)
         subs[key] = queue
+        if channel == "task":
+            # 任务频道是拉取式生成器：没有驱动者就没有事件。首个订阅者拉起共享
+            # follower（一个任务一条 node 流），最后一个退订由 drop_subscription 收线。
+            from user_platform.task_service import acquire_task_follower
+
+            await acquire_task_follower(
+                target, str(principal.get("id") or ""), principal.get("role"),
+            )
         data, seq = await snapshot(channel, target, principal)
         if data is None:
             drop_subscription(key)

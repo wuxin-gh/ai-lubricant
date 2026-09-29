@@ -4363,4 +4363,64 @@ def _maybe_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
+# ── 任务频道的共享 follower ──────────────────────────────────────────────
+# 一个任务同时只能有一个 ``task_events`` 驱动者：多端订阅（SSE / 统一 WS）都要
+# 能看到事件，但同一个任务若被驱动两次，同一条事件会在统一 hub 上重复扇出、
+# transport 行也会重复落库。引用计数：首个订阅者拉起，最后一个退订收线。
+_task_followers: dict[str, dict[str, Any]] = {}
+
+
+async def acquire_task_follower(task_id: str, user_id: str, role: str | None) -> None:
+    """为 ``task_id`` 争取一个共享驱动者；已有活着的就只加引用。"""
+    entry = _task_followers.get(task_id)
+    if entry is None:
+        entry = {"refs": 0, "task": None}
+        _task_followers[task_id] = entry
+    entry["refs"] += 1
+    if entry["task"] is None or entry["task"].done():
+        entry["task"] = asyncio.create_task(_drive_task_follower(task_id, user_id, role))
+
+
+def release_task_follower(task_id: str) -> None:
+    """退订一个任务频道；引用归零即收线（不留无人看的 node 流）。"""
+    entry = _task_followers.get(task_id)
+    if entry is None:
+        return
+    entry["refs"] -= 1
+    if entry["refs"] <= 0:
+        task = entry.get("task")
+        _task_followers.pop(task_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+
+async def _drive_task_follower(task_id: str, user_id: str, role: str | None) -> None:
+    """驱动 task_events 并把每个事件扇到统一 hub（channel="task"）。"""
+    try:
+        async for event in task_service.task_events(user_id, task_id, role=role):
+            try:
+                from agent import realtime
+
+                await realtime.publish("task", task_id, event)
+            except Exception:  # noqa: BLE001 — 扇出失败不影响事件本身
+                pass
+    except asyncio.CancelledError:
+        raise
+    except ValueError as exc:
+        # runtime_not_bound / task_not_found：live 流起不来。订阅方已经拿到
+        # 历史快照，这里补一条可见的错误帧而不是静默收线（§3.3 错误必达）。
+        try:
+            from agent import realtime
+
+            await realtime.publish("task", task_id, {"kind": "error", "payload": {"message": str(exc)}})
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:
+        logger.exception("[task-follower] {} 驱动失败", task_id)
+    finally:
+        entry = _task_followers.get(task_id)
+        if entry is not None and entry.get("task") is asyncio.current_task():
+            entry["task"] = None
+
+
 task_service = TaskService()

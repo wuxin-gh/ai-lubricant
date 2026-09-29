@@ -19,7 +19,7 @@ from agent.config import AgentConfig
 from agent.context_manager import rebuild_history_messages, attach_tool_result, _collect_attachment_media
 from agent.memory import MemorySystem
 from agent.tools import ToolContext, ToolRegistry
-from agent import conversation_hub, conversation_store, scene_context
+from agent import conversation_hub, conversation_store, realtime, scene_context
 # 审批超时中止本轮的信号异常（仅 stdlib 依赖，模块级导入无循环风险）。
 from user_platform.node_client.approvals import ApprovalDenied, ApprovalTimeout
 
@@ -385,6 +385,8 @@ async def update_config(config_update: dict[str, Any]) -> dict[str, Any]:
     merged = _AGENT_CONFIG.to_dict()
     merged.update(config_update)
     _AGENT_CONFIG = AgentConfig.from_dict(merged)
+    # 调度闸门不再有主配置总开关（agent.scheduler_enabled 已删）：调度意图只来自
+    # per-agent 开关（/agents CRUD 里 _ensure_scheduler_running）和任务创建/启用。
     return _AGENT_CONFIG.to_dict()
 
 
@@ -652,6 +654,7 @@ async def create_agent(request: CreateAgentRequest, caller: str | None = Depends
         result["mcp_token"] = mcp_token
     except Exception as exc:  # noqa: BLE001
         logger.warning("[mcp] issue agent token failed agent=%s: %s", agent_id, exc)
+    _ensure_scheduler_running(request.scheduler_enabled)
     return result
 
 
@@ -959,6 +962,7 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
         )
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
+    _ensure_scheduler_running(request.scheduler_enabled)
     return await _agent_row_to_dict(row)
 
 
@@ -2471,6 +2475,9 @@ async def append_chat_message(conv_id: str, request: AppendChatMessageRequest, c
     if conv.get("title") == "新对话" and request.role == "user" and request.content:
         title = request.content[:30] + ("..." if len(request.content) > 30 else "")
         await conversation_store.update_conversation(conv_id, title=title)
+    # 聊天会话没有会话级流（/chat/send 是无状态 POST-SSE，不绑 conv_id），所以
+    # 这里的实时信号就是「消息变了」：旁观端收到后重拉历史即可，形态与快照对齐。
+    await realtime.publish("chat", conv_id, {"type": "message_appended", "message": msg})
     return msg
 
 
@@ -2483,6 +2490,7 @@ async def delete_chat_message(conv_id: str, message_id: int, caller: str | None 
     deleted = await conversation_store.delete_message(int(message_id))
     if not deleted:
         raise HTTPException(status_code=404, detail="message not found")
+    await realtime.publish("chat", conv_id, {"type": "message_deleted", "message_id": int(message_id)})
     return {"deleted": True}
 
 
@@ -2907,8 +2915,19 @@ async def chat_media(request: ChatMediaRequest, caller: str | None = Depends(get
 # ── 定时任务管理 ─────────────────────────────────────────────────────
 
 def _get_scheduler():
-    from agent.scheduler import AgentScheduler
-    return AgentScheduler()
+    """REST 管理端点统一走进程内共享单例——此前每次 new AgentScheduler，job 注册进
+    一个从未 start 的一次性实例（APScheduler 对未启动实例 add_job 静默挂 _pending_jobs），
+    任务写库成功却永不执行。"""
+    from agent.scheduler import get_agent_scheduler
+
+    return get_agent_scheduler()
+
+
+def _ensure_scheduler_running(requested_enabled: bool | None) -> None:
+    """见 agent.runner.ensure_scheduler_running：开了调度意图就幂等拉起调度器。"""
+    from agent.runner import ensure_scheduler_running
+
+    ensure_scheduler_running(requested_enabled)
 
 
 @router.get("/scheduled-tasks")
@@ -2958,6 +2977,8 @@ async def create_scheduled_task(request: CreateScheduledTaskRequest, caller: str
     )
     if not job_id:
         raise HTTPException(status_code=500, detail="failed to create scheduled task")
+    # 创建即意图：任务 enabled 时确保调度器已在跑（闸门关着也不会静默不执行）。
+    _ensure_scheduler_running(request.enabled)
     return {
         "id": job_id,
         "name": request.name,
@@ -3001,6 +3022,8 @@ async def update_scheduled_task(job_id: int, request: UpdateScheduledTaskRequest
         )
     if not row:
         raise HTTPException(status_code=404, detail="scheduled task not found")
+    # 任务仍 enabled 即要求调度器在跑（创建/启用意图同款，见 _ensure_scheduler_running）。
+    _ensure_scheduler_running(bool(row["enabled"]))
 
     # 如果更新了 cron 或 enabled，重新注册到 APScheduler。
     # 用 build_trigger（支持 daily/every_N 等 repeat 关键字）+ 传函数对象 _execute_job，
@@ -3090,6 +3113,7 @@ async def toggle_scheduled_task(job_id: int, caller: str | None = Depends(get_ag
         except Exception:
             pass
 
+    _ensure_scheduler_running(new_enabled)
     return {"id": job_id, "enabled": new_enabled}
 
 

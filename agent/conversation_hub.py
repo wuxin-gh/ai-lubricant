@@ -48,7 +48,16 @@ def unsubscribe(conv_id: str, queue: asyncio.Queue) -> None:
 
 
 async def publish(conv_id: str, event: dict) -> None:
-    """把一个事件投递给该会话的全部订阅者。非阻塞：满队即丢该订阅者。"""
+    """把一个事件投递给该会话的全部订阅者。非阻塞：满队即丢该订阅者。
+
+    同时转发给统一实时网关（``agent/realtime``，channel="agent"）：WS 订阅者
+    与这里的 SSE 订阅者消费的是**同一条业务序列**，不是两条独立流。转发在
+    本模块做而不是 15 个生产点各加一行——一处一行（方案 §10-2）。
+    """
+    from agent import realtime
+
+    await realtime.publish("agent", conv_id, event)
+
     subs = _watchers.get(conv_id)
     if not subs:
         return
