@@ -28,6 +28,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response, StreamingResponse, JSONResponse, FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware, GZipResponder as _GZipResponder
 from loguru import logger
 import config
 import model_catalog
@@ -36,7 +38,12 @@ from channel import chat_protocols_from_legacy, _LEGACY_CHAT_KEYS
 from admin import router as admin_router, loopback_router as admin_loopback_router
 from providers import CustomProvider, EdgeOneAIProvider
 from providers.cloudflare import CloudflareProvider
-from providers.base import IncompleteStreamError, EmptyNonStreamResponseError, normalize_upstream_error_message
+from providers.base import (
+    IncompleteStreamError,
+    EmptyNonStreamResponseError,
+    is_output_intercepted_error,
+    normalize_upstream_error_message,
+)
 from proxy_utils import runtime_accounts, to_manager_config
 from providers.proxy_manager import (
     get_proxy_manager,
@@ -82,8 +89,7 @@ def _configure_file_logging() -> None:
     )
 from usage_utils import normalize_usage, usage_value, estimate_usage, fill_usage_with_estimate, set_tokenizer_rules_getter, estimate_request_part_tokens, estimate_request_part_tokens as _estimate_request_part_tokens, estimate_input_tokens, estimate_input_token_parts, request_input_parts, estimate_request_tokens
 from shared_init import init_shared_services
-from agent.config import AgentConfig
-from agent.runner import AgentTaskRunner
+from agent.runner import AgentTaskRunner, scheduler_wanted
 import attempt_builder
 import retry_policy
 from request_reservations import ApiKeyReservation, CandidateReservation
@@ -231,6 +237,28 @@ async def _migrate_deprecated_builtin_channels(provider_configs: dict) -> None:
             logger.error(f"渠道 {provider_name} 下架迁移写回失败: {exc}")
 
 
+async def _site_keepalive_loop() -> None:
+    """站点服务窗口保活循环。
+
+    池内标签页长时间不操作会被浏览器丢弃（Chrome 内存回收、供应商会话超时）。
+    本循环按固定节奏遍历已拉起的池，池自己判断哪些 slot 到期该保活（见
+    ``SitePool.keepalive_tick``——它跳过忙的 slot，绝不与正在执行的调用抢标签页）。
+
+    只处理内存里已存在的池：没有站点在跑时每轮只是一次空遍历。
+    """
+    interval = max(15, int(os.environ.get("SITE_KEEPALIVE_TICK_SECONDS", "60")))
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            from mcp_builtin.site_runner import pool as site_pool
+
+            await site_pool.registry.keepalive_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[site-keepalive] cycle failed: {}", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """应用生命周期"""
@@ -245,6 +273,14 @@ async def lifespan(_app: FastAPI):
         attachment_signing.ensure_signing_key()
     except Exception:
         logger.exception("[attachment] signing key bootstrap failed; signed URLs will fall back to login-state")
+
+    # 浏览器插件密码管理器的列加密密钥：缺失即生成随机值并写回 .env（或回退从
+    # AGENT_ATTACHMENT_SIGNING_KEY 派生）。缺密钥会让已存密码无法解密，不静默降级。
+    try:
+        import browser_password_crypto
+        browser_password_crypto.ensure_password_key()
+    except Exception:
+        logger.exception("[browser-password] encryption key bootstrap failed; saved passwords will be unavailable")
 
     await init_shared_services()
     try:
@@ -453,6 +489,14 @@ async def lifespan(_app: FastAPI):
         skillhub_convert.sync_loop(), name="skillhub-sync"
     )
 
+    # 模型元数据自动导入：扫描缺元数据的运行时模型，按来源顺序精确匹配目录
+    # （llm-metadata → OpenRouter → models.dev）批量补齐。默认关闭，循环内部
+    # 自查配置，未开启只空转复查（每 5 分钟热开启）。
+    import model_metadata_auto_import
+    model_metadata_auto_import_task = asyncio.create_task(
+        model_metadata_auto_import.sync_loop(), name="model-metadata-auto-import"
+    )
+
     # 消费侧市场读缓存：索引与根 marker 后台预热，单条 manifest read-through；
     # 管理端写路径立即失效。首轮即预热，启动不阻塞（冷启动首请求与现拉行为一致）。
     from user_platform.marketplace import consumer_cache
@@ -594,13 +638,16 @@ async def lifespan(_app: FastAPI):
 
     logger.info("服务启动完成")
 
-    # 启动定时任务调度器
+    # 启动定时任务调度器。闸门 = agent.runner.scheduler_wanted()：任一 Agent 开了
+    # 「定时任务」开关，或库里存在 enabled 的定时任务。原主配置 agent.scheduler_enabled
+    # 总开关已删——它没有任何 UI 入口、默认 false，只会让定时任务静默失效。
     try:
-        main_cfg = await config.CONFIG_STORE.read_main_async() if hasattr(config.CONFIG_STORE, "read_main_async") else config.Config._load()
-        agent_cfg = AgentConfig.from_dict(main_cfg.get("agent", {}))
+        if await scheduler_wanted():
+            AgentTaskRunner.start()
+        else:
+            logger.info("无定时任务调度意图（无 Agent 开启定时任务且无 enabled 任务），调度器不启动")
     except Exception:
-        agent_cfg = AgentConfig()
-    AgentTaskRunner.start(config=agent_cfg)
+        logger.exception("定时任务调度器启动失败")
 
     # GA chapter6.1/6.3 后台 worker：reflect 脚本热重载 + 自主 TODO 闲置触发。
     # 每个 enabled Agent 一个 ReflectWorker（无脚本即空转），autonomous_enabled 的
@@ -612,10 +659,11 @@ async def lifespan(_app: FastAPI):
         logger.exception("[agent-bg] orchestrator start failed; reflect/autonomous unavailable")
 
     # 启动 device_code 授权中央扫描器
-    from admin import start_auth_scanner, stop_auth_scanner, start_daily_auth_refresh, stop_daily_auth_refresh
+    from admin import start_auth_scanner, stop_auth_scanner, start_account_action_scheduler, stop_account_action_scheduler
     await start_auth_scanner()
-    # 启动每日 10:00 授权定时刷新（SCHEDULED_REFRESH=True 的渠道，如 atomcode / 声明了 refresh_auth 的代码渠道）
-    await start_daily_auth_refresh()
+    # 启动账号动作调度器（签到 / 同步额度 / refresh_auth 定时刷新；
+    # 频率由渠道「账号动作」面板配置，daily/minutes/hours 三档）
+    await start_account_action_scheduler()
 
     # MCP Runtime 已合并进主程序：进程内恢复活动插件（builtin 常驻 + custom 热加载），
     # 注册进 registry 内存单例。不再拉起独立子进程/回环。失败不阻断主服务启动。
@@ -743,6 +791,39 @@ async def lifespan(_app: FastAPI):
                 )
 
     loop_lag_probe = asyncio.create_task(_loop_lag_probe(), name="loop-lag-probe")
+    # 创空间节点保活：免费档创空间闲置会休眠（官方文档「若实例一段时间未使用后，
+    # 将进入休眠」），节点随之掉线。循环只对**离线**的创空间节点打一次公开地址
+    # 探针把它叫醒——在线节点不打，否则等于抵消平台省资源的设计。
+    # 无创空间部署时该循环空转（每轮一次 DB 查询），代价可忽略。
+    studio_keepalive_task: asyncio.Task | None = None
+    try:
+        from user_platform.studio_deploy import keepalive_loop
+
+        studio_keepalive_task = asyncio.create_task(keepalive_loop(), name="studio-keepalive")
+    except Exception:
+        logger.exception("[studio] keepalive loop startup failed; main service continues")
+
+    # 节点载体（创空间 / AutoClaw 沙箱 / 自定义载体）：
+    # ① 灌出厂 spec —— DB 缺行才灌（运营改过的不覆盖）；坏出厂文件跳过并告警。
+    # ② 共享保活循环 —— 只对 keepalive_policy=timed 的绑定按各自 interval 唤醒。
+    # 与上面的 studio 保活循环**并存**：创空间载体 spec 化（Phase 3）之后前者退休，
+    # 在此之前两套各管各的绑定，互不影响。
+    try:
+        from user_platform.carrier_service import keepalive_loop as carrier_keepalive_loop
+        from user_platform.carrier_service import seed_builtin_specs
+
+        asyncio.create_task(seed_builtin_specs(), name="carrier-seed")
+        carrier_keepalive_task: asyncio.Task | None = asyncio.create_task(
+            carrier_keepalive_loop(), name="carrier-keepalive"
+        )
+    except Exception:
+        carrier_keepalive_task = None
+        logger.exception("[carrier] keepalive loop startup failed; main service continues")
+
+    # 站点服务窗口保活：池内标签页长时间不操作会被浏览器丢弃（Chrome 内存回收、
+    # 供应商会话超时），站点定义的 keepalive.js 定期在池内空闲 tab 上跑一次维持
+    # 登录态。只处理已拉起的池，无站点时该循环空转（每轮一次内存遍历）。
+    site_keepalive_task = asyncio.create_task(_site_keepalive_loop(), name="site-keepalive")
 
     # 局域网发现（UDP 广播应答，见 lan_discovery.py / docs/lan-discovery.md）。
     # 失败只 warning 不阻断启动；loopback HTTP bind 时自动抑制响应。
@@ -773,6 +854,30 @@ async def lifespan(_app: FastAPI):
         try:
             await loop_lag_probe
         except asyncio.CancelledError:
+            pass
+    if studio_keepalive_task:
+        studio_keepalive_task.cancel()
+        try:
+            await studio_keepalive_task
+        except asyncio.CancelledError:
+            pass
+    if carrier_keepalive_task:
+        carrier_keepalive_task.cancel()
+        try:
+            await carrier_keepalive_task
+        except asyncio.CancelledError:
+            pass
+    if site_keepalive_task:
+        site_keepalive_task.cancel()
+        try:
+            await site_keepalive_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            from mcp_builtin.site_runner import pool as _site_pool
+
+            await _site_pool.registry.drop_all()
+        except Exception:  # noqa: BLE001 — 收尾失败不阻断停机
             pass
     if attachment_sweeper:
         attachment_sweeper.cancel()
@@ -828,6 +933,12 @@ async def lifespan(_app: FastAPI):
             await agentscope_sync_task
         except asyncio.CancelledError:
             pass
+    if model_metadata_auto_import_task:
+        model_metadata_auto_import_task.cancel()
+        try:
+            await model_metadata_auto_import_task
+        except asyncio.CancelledError:
+            pass
     if consumer_cache_task:
         consumer_cache_task.cancel()
         try:
@@ -877,7 +988,7 @@ async def lifespan(_app: FastAPI):
     import runtime_sync
     await _shutdown_step("runtime_sync", runtime_sync.stop())
     await _shutdown_step("auth_scanner", stop_auth_scanner())
-    await _shutdown_step("daily_auth_refresh", stop_daily_auth_refresh())
+    await _shutdown_step("account_action_scheduler", stop_account_action_scheduler())
     await _shutdown_step("agent_task_runner", AgentTaskRunner.stop())
     try:
         from agent.background_workers import AgentBackgroundOrchestrator
@@ -949,6 +1060,89 @@ async def _capture_user_session_cookie(request, call_next):
     except Exception:
         pass
     return response
+
+
+# ── 前端产物缓存策略 + 静态压缩 ─────────────────────────────────────────────
+# 打包后 JS/CSS/字体全带内容 hash，旧构建的文件会被直接删掉，而 index.html
+# 本身不带 hash。若 HTML 被浏览器按启发式缓存复用，旧页面就会去请求已经消失
+# 的 hash 文件 —— 懒加载分块 404 → React.lazy 抛错 → 没有 ErrorBoundary 时
+# 整棵树卸载 = 白屏（线上日志里出现过整批 index-B4gZWLc9.js 404）。
+# 因此：HTML 必须回源校验；带 hash 的 assets 可以长缓存；其余静态短缓存。
+_HASHED_ASSET_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+
+
+@app.middleware("http")
+async def _frontend_cache_control(request, call_next):
+    response = await call_next(request)
+    try:
+        path = request.url.path
+        if path.startswith("/admin-static/"):
+            if path.endswith(".html"):
+                # 打包一次换一次内容，必须让浏览器每次都回源拿最新版。
+                policy = "no-cache"
+            elif "/assets/" in path and _HASHED_ASSET_RE.search(path.split("?")[0]):
+                # 文件名自带内容指纹，变了就是新 URL，可以放心存一年。
+                policy = "public, max-age=31536000, immutable"
+            else:
+                # iconfont.js / 验证码 wasm 等无指纹静态：短缓存，便于更新。
+                policy = "public, max-age=3600"
+            response.headers["Cache-Control"] = policy
+        elif response.headers.get("content-type", "").startswith("text/html"):
+            # SPA 回退（/console、/ops/... 等直接刷新拿到的也是 index.html）。
+            response.headers["Cache-Control"] = "no-cache"
+    except Exception:
+        pass
+    return response
+
+
+_GZIP_CONTENT_TYPES = (
+    "text/",
+    "application/javascript",
+    "application/json",
+    "application/manifest+json",
+    "application/xml",
+    "image/svg+xml",
+)
+
+
+class _TypedGZipResponder(_GZipResponder):
+    """按 Content-Type 决定是否 gzip。
+
+    Starlette 自带的 GZipMiddleware 会无差别压缩，而 SSE（text/event-stream）
+    的事件会被攒进 gzip 缓冲再 flush，长对话事件流会被延迟/打散；已带
+    content-encoding 的响应也不该二次压缩。这两种情况都在 response.start 上
+    一次性判定为「直通」。
+    """
+
+    async def send_with_gzip(self, message):
+        await super().send_with_gzip(message)
+        if message["type"] == "http.response.start" and not self.content_encoding_set:
+            ct = Headers(raw=self.initial_message["headers"]).get("content-type", "").lower()
+            # SSE 命中 text/ 前缀也必须排除：事件流被 gzip 攒批会延迟长对话输出。
+            compressible = ct.startswith(_GZIP_CONTENT_TYPES) and not ct.startswith("text/event-stream")
+            if not compressible:
+                # 置 True 即走进 Starlette 的「已有编码 → 原样透传」分支。
+                self.content_encoding_set = True
+
+
+class _SelectiveGZipMiddleware(_GZipMiddleware):
+    """文本类响应 gzip：首屏 3MB 的 JS/CSS/HTML 压到 1/4 左右；SSE 直通。"""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("accept-encoding", "").lower():
+            responder = _TypedGZipResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+            await responder(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# 放在 CORS 之前 add：Starlette 后加的在更外层，这样 CORS（含预检短路）
+# 仍是最外层，gzip 只处理真正回源的响应。
+app.add_middleware(
+    _SelectiveGZipMiddleware,
+    minimum_size=1024,
+    compresslevel=6,
+)
 
 
 # CORS：/api/v1/users/* 等 C 端接口挂在主 app 上。原生客户端不受 CORS 限制，
@@ -2223,6 +2417,9 @@ def _build_channel_attempt_log(
             # 客户端在上游已服务后断开（status=cancelled 但 200+token 已产出）：
             # 由 _finalize_failed_attempt 设置，让取消不再被误读为上游失败。
             "termination_reason": route_info.get("termination_reason") or "",
+            # 命中「异常输出拦截」的规则名（status=output_intercepted 时非空），
+            # 让详情页不必从 error 文案里抠规则名。
+            "intercepted_by": route_info.get("intercepted_by") or "",
         },
         "channel_retry_attempts": list(route_info.get("channel_retry_attempts") or []),
         "error": error,
@@ -2611,7 +2808,7 @@ async def _handle_attempt_failure(
                 client_request_body=client_request_body,
                 attempt_start=attempt_start,
                 attempt_stream_summary=attempt_stream_summary,
-                status="empty_non_stream" if isinstance(error, EmptyNonStreamResponseError) else "error",
+                status=_attempt_failure_status(error),
             )
         else:
             route_info = dict(route_info)
@@ -3272,7 +3469,10 @@ def _response_has_content(data: dict) -> bool:
                 continue
             msg = choice.get("message") or choice.get("delta")
             if isinstance(msg, dict):
-                if msg.get("content") or msg.get("tool_calls") or msg.get("reasoning_content") or msg.get("reasoning"):
+                # thinking 与 reasoning 同为真实模型输出：非流式响应只带思考、
+                # 正文为空时不能判成空响应（口径与 _has_first_token_content 对齐）。
+                if (msg.get("content") or msg.get("tool_calls") or msg.get("reasoning_content")
+                        or msg.get("reasoning") or msg.get("thinking")):
                     return True
     if isinstance(data.get("content"), (list, str)) and data["content"]:
         return True
@@ -3383,6 +3583,19 @@ def _intercepted_by_output_rule(content: str) -> str | None:
     return None
 
 
+def _attempt_failure_status(error: Exception) -> str:
+    """一次 attempt 失败落到请求日志的 status：命中「异常输出拦截」时单列
+    ``output_intercepted``，不再和真空响应（``empty_non_stream``）混为一谈。
+
+    两者都走同一套换候选重试语义（同为 IncompleteStreamError/EmptyNonStreamResponseError），
+    仅日志口径区分：拦截命中说明上游其实回了完整正文、只是命中了规则；空响应才是
+    真的没有内容。
+    """
+    if is_output_intercepted_error(error):
+        return "output_intercepted"
+    return "empty_non_stream" if isinstance(error, EmptyNonStreamResponseError) else "error"
+
+
 def _validate_upstream_usage_payload(payload, stream: bool = False, had_content: bool = False) -> None:
     payload_has_content = had_content
     zero_usage_payloads: list[dict] = []
@@ -3446,15 +3659,22 @@ def _chunk_has_stream_content(chunk) -> bool:
                 continue
             delta = choice.get("delta") or {}
             if isinstance(delta, dict):
-                if delta.get("content") or delta.get("tool_calls") or delta.get("reasoning_content") or delta.get("reasoning"):
+                # thinking 系列与 reasoning 同属真实输出；口径与 _has_first_token_content 对齐，
+                # 避免 reasoning-only 的 OpenAI 形态 delta 被判成空流。
+                if (delta.get("content") or delta.get("tool_calls") or delta.get("reasoning_content")
+                        or delta.get("reasoning") or delta.get("thinking")):
                     return True
         obj_type = obj.get("type", "")
         if not isinstance(obj_type, str):
             obj_type = ""
         if "content_block_delta" in obj_type:
             delta = obj.get("delta") or {}
-            if isinstance(delta, dict) and (delta.get("text") or delta.get("partial_json") is not None):
-                return True
+            if isinstance(delta, dict):
+                # thinking_delta 是真实模型输出：纯思考（正文为空）是合法响应，不能
+                # 因为 content 为空就判成空流——否则 reasoning-only 报文会被误判
+                # zero completion 空响应，并连带冻结账号。
+                if delta.get("text") or delta.get("thinking") or delta.get("partial_json") is not None:
+                    return True
         if "content_block_start" in obj_type:
             cb = obj.get("content_block") or {}
             if isinstance(cb, dict):
@@ -3462,7 +3682,14 @@ def _chunk_has_stream_content(chunk) -> bool:
                     return True
                 if cb.get("type") == "text" and cb.get("text"):
                     return True
+                # 少数上游把整段思考放在 start 块里；thinking 非空才算内容，空块不算，
+                # 保持「纯结构帧不判有输出」的既有语义。
+                if cb.get("type") == "thinking" and cb.get("thinking"):
+                    return True
         if obj_type in ("response.output_text.delta", "response.output_item.added"):
+            return True
+        # Responses 协议的思考增量同理：reasoning-only 流也是真实输出。
+        if obj_type in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta") and obj.get("delta"):
             return True
     return False
 
@@ -4852,6 +5079,17 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             route_info["public_model_id"] = public_model_id
             route_info["upstream_model_id"] = upstream_model_id
             route_info["response_model"] = client_response_model
+            # 诊断日志：一次请求的四种模型身份与渠道映射结果。线上任何「任务选了模型
+            # X 但实际跑的是 Y」「多个模型塌成一个」的报告，先用这条核对——
+            # requested 是客户端要的、routed 是路由后的公开名、upstream 是真正发给
+            # 上游的 id。upstream == routed 说明该渠道没有配这个模型的映射行
+            # （Channel.resolve_upstream_id 找不到就原样返回），而不是映射写错了。
+            logger.info(
+                "[gateway] model-identity task_id={} provider={} requested='{}' routed='{}' "
+                "upstream='{}' response='{}'",
+                route_info.get("task_id") or "-", provider_name or "-",
+                model, public_model_id, upstream_model_id, client_response_model or "-",
+            )
 
             attempt_kwargs = attempt_builder.build_attempt_body(kwargs)
             attempt.request_body = attempt_kwargs
@@ -4996,7 +5234,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     raise IncompleteStreamError(
                         f"output intercepted by rule: {hit_rule}", "output_intercepted"
                     )
-                raise EmptyNonStreamResponseError(f"output intercepted by rule: {hit_rule}")
+                raise EmptyNonStreamResponseError(
+                    f"output intercepted by rule: {hit_rule}", code="output_intercepted"
+                )
             if stream and buffered_stream_chunks:
                 for buffered_chunk in buffered_stream_chunks:
                     if not (isinstance(buffered_chunk, dict) and "_last_route_info" in buffered_chunk):
@@ -5206,7 +5446,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     client_request_body=client_request_body, attempt_start=candidate_started_at,
                     duration_ms_override=_channel_retry_total_duration(channel_attempts),
                     success=False,
-                    status="empty_non_stream" if isinstance(e, EmptyNonStreamResponseError) else "error",
+                    status=_attempt_failure_status(e),
                     response_body=None, error=route_info.get("error") or str(e), usage=None,
                 )
                 # 外层换候选：消耗一个候选名额，下一轮重新选路。
@@ -5225,7 +5465,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 request_headers=request_headers, client_request_path=client_request_path,
                 client_request_body=client_request_body, attempt_start=candidate_started_at,
                 duration_ms_override=_channel_retry_total_duration(channel_attempts),
-                success=False, status="error", response_body=None,
+                success=False, status=_attempt_failure_status(e), response_body=None,
                 error=route_info.get("error") or str(e), usage=None,
             )
             break
@@ -6468,6 +6708,12 @@ async def audio_speech(request: Request, authorization: Optional[str] = Header(N
 from agent.api import router as agent_router
 
 app.include_router(agent_router)
+
+# 统一实时网关：一条 WS 承载 agent/chat/task 等业务频道的订阅与发送。
+# 与既有 SSE 端点并存（纯新增），客户端逐端切换后再删旧通道。
+from agent.realtime import router as agent_realtime_router
+
+app.include_router(agent_realtime_router)
 
 from agent.llm_config_api import router as agent_llm_config_router
 
