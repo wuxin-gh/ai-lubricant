@@ -261,9 +261,18 @@ async def publish(channel: str, target: str, event: dict) -> int:
     for queue in tuple(subs):
         try:
             if queue.qsize() >= _QUEUE_SIZE - 1:
-                # 慢消费者：摘掉它，再把 lagged 塞进预留的空格。
-                # pump 下次醒来会发现自己已被摘除，把 lagged 转发出站。
+                # 溢出：摘掉订阅者、清空积压、只留 lagged。
+                #
+                # 「清空」不是可选的：泵读到积压里的普通帧就会发现自己已被摘除而
+                # 退出，那帧躺在队尾的 lagged 永远轮不到——客户端也就永远不知道
+                # 自己落后、不会重拉快照。而且 lagged 的语义本就是「你跟不上了，
+                # 以快照为准」，中间那批事件留着也没有意义。
                 subs.discard(queue)
+                while True:
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
                 queue.put_nowait({"type": "lagged", "channel": channel, "target": target})
                 continue
             queue.put_nowait(frame)
@@ -523,6 +532,25 @@ async def _pump_to_outbox(channel: str, target: str, queue: asyncio.Queue, outbo
         subs = _watchers.get(key)
         return subs is not None and queue in subs
 
+    def _flush_lagged_then_return() -> None:
+        """已摘除：扫队列捞出唯一的 lagged 帧转出去，再退出。
+
+        publish 摘除时已把积压清空、只留一帧 lagged；但泵可能先读到积压里的
+        普通帧——那种情况下 lagged 还躺在队尾，必须在退出前把它捞出来，否则
+        客户端永远收不到「你落后了，去重拉快照」（§3.3 lagged 必达）。
+        """
+        while True:
+            try:
+                leftover = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if leftover.get("type") == "lagged":
+                try:
+                    outbox.put_nowait(leftover)
+                except asyncio.QueueFull:
+                    pass
+                return
+
     try:
         while True:
             try:
@@ -539,6 +567,7 @@ async def _pump_to_outbox(channel: str, target: str, queue: asyncio.Queue, outbo
                     pass
                 return
             if not _watched():
+                _flush_lagged_then_return()
                 return
             try:
                 outbox.put_nowait(frame)
