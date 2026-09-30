@@ -467,12 +467,21 @@ async def _ensure_node_session_ledger_columns() -> None:
     """Add the data service's own columns to the node session ledger.
 
     Today that's ``env_id`` (the environment's session tab filter),
-    ``title``/``platform_name`` (display names) and ``last_activity_at`` (when
-    the session last talked on the node). ``mc_ac_node_sessions`` belongs
+    ``title``/``platform_name`` (display names), ``last_activity_at`` (when the
+    session last talked on the node) and ``transcript`` (the session's imported
+    conversation — see below). ``mc_ac_node_sessions`` belongs
     to the control service — the data process deliberately does NOT register its
     Tortoise model (see the note in ``MODEL_MODULES``), so the generic
     additive-column pass skips it. The data service still reads/writes that
     table directly, so the columns it owns are ensured here too.
+
+    ``transcript`` is deliberately **not** mirrored into the control plane's
+    ``ACNodeSession`` model. The conversation content is the display copy of
+    what the editor writes on the node, and only the data service reads or
+    writes it; keeping it out of the control plane's model means its
+    ``row.save()`` (which rewrites every field the model knows) can never
+    blank it, and its session fetches never drag a multi-MB JSON blob along.
+    Shape: ``{"items": [NormalizedItem…], "head": bool, "window_lines": int}``.
 
     ``IF NOT EXISTS`` keeps this safe alongside the control service's own
     reconciliation: whichever process starts first creates it, the other's is a
@@ -505,6 +514,13 @@ async def _ensure_node_session_ledger_columns() -> None:
         # 会话列表要展示的是用户关心的"这个会话什么时候还在聊"，可为空
         # （控制面派发建的那批行没有节点扫描结果）。
         ("last_activity_at", "TIMESTAMPTZ NULL"),
+        # 会话历史的**显示副本**：导入过哪些条目、读到节点文件的哪一行、有没有到顶。
+        # 节点是内容的唯一来源，这列只是同步/导入时留下的副本——详情页"永远先读库"
+        # 靠的就是它。绝不进控制面模型（见 docstring），写者只有导入接口。
+        # 存 TEXT 而不是 JSONB：asyncpg 对 JSONB 会自动 json 编解码、sqlite 根本没有
+        # 这个类型，同一句 SQL 在两边读出的 Python 类型不一样。显式 dumps/loads 才能
+        # 让测试里那段 SQL 真跑通。
+        ("transcript", "TEXT NULL"),
     ):
         await conn.execute_script(
             f"ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS "

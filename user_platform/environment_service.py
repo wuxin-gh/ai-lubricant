@@ -34,6 +34,7 @@ so environments never store, and shared HOMEs never see, a credential.
 """
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -677,7 +678,7 @@ async def _resolved_specs(
 
 async def sync_environment(
     user_id: str, env_id: str, *, team_id: str, request_base_url: str = "",
-    include_sessions: bool = True,
+    include_sessions: bool = True, import_content: bool = False,
 ) -> dict:
     """一次性同步这个环境的**全部**数据：技能/插件/MCP 清单 + 会话记录。
 
@@ -690,6 +691,10 @@ async def sync_environment(
 
     同步时间落在 ``last_synced_at``，概览 tab 展示它。MCP 不参与文件下发（节点
     从不写 ~/.mcp.json），它只是清单里的一类，读回来即可。
+
+    ``import_content`` 是把会话**内容**也拉一份显示副本——只有「同步数据」按钮
+    要它（路由显式传 True）。加减资源走 :func:`_dispatch_and_refresh`，那要的是
+    清单被节点接受，不必为每个会话多跑一趟节点。
     """
     row = await get_environment(user_id, env_id)
     if resolve_isolated(str(row.workspace_mode or "")):
@@ -721,9 +726,12 @@ async def sync_environment(
     except Exception as exc:  # noqa: BLE001
         logger.info("[env] inventory refresh after sync failed for {}: {}", env_id, exc)
     # 会话账本对账：和资源一起同步，页面上会话列表与资源列表同时是最新。
+    # import_content：内容副本也一起拉（只有「同步数据」按钮会传 True）。
     if include_sessions:
         try:
-            await sync_environment_sessions(user_id, env_id)
+            await sync_environment_sessions(
+                user_id, env_id, include_content=import_content
+            )
         except Exception as exc:  # noqa: BLE001
             logger.info("[env] session sync failed for {}: {}", env_id, exc)
     return _env_dict(row)
@@ -1031,14 +1039,17 @@ async def _read_env_sessions(
     return out, int(total or 0)
 
 
-async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
+async def sync_environment_sessions(
+    user_id: str, env_id: str, *, include_content: bool = False
+) -> dict:
     """与节点对账：节点上报它实际的会话，服务器据此更新记录。
 
     **节点为准**：节点多出来的补进库，库里有而节点没有的标为已结束（不删——历史
     要留）。返回更新后的列表 + 本次改动条数。
 
-    范围限制（都是「不要全量」来的）：只扫该环境绑定的项目、近 7 天；只推元信息，
-    消息内容不入库（点开时才拉）。
+    范围限制（都是「不要全量」来的）：只扫该环境绑定的项目、近 7 天；元信息每次
+    都对账，**消息内容**只在 ``include_content`` 时导入一份尾部副本——那是
+    「同步数据」按钮的事，加减资源时不重复跑（每次多 N 趟节点往返）。
 
     同样走 raw SQL：``mc_ac_node_sessions`` 归控制面注册，数据进程不注册它。
     """
@@ -1147,6 +1158,24 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
         tag = await conn.execute(stale_sql, *stale_params)
         changed += _affected(tag)
 
+    # 内容副本：对刚对账到的会话各拉一段尾部入库，这样「同步数据」之后详情页
+    # 首屏就有东西可看（而不是空库 + 等轮询）。并发限 4——逐个串行会把同步
+    # 拖成分钟级，全放开又会把节点控制面压满。失败只记日志：对账已经成功，
+    # 内容拉不到不该让整次同步变红。
+    if include_content and seen:
+        import asyncio as _asyncio
+
+        semaphore = _asyncio.Semaphore(4)
+
+        async def _one(sid: str) -> None:
+            async with semaphore:
+                try:
+                    await import_env_session_items(user_id, env_key, sid, mode="tail")
+                except Exception as exc:  # noqa: BLE001 — 单条失败不牵连别的会话
+                    logger.info("[env] transcript import failed for {}:{}", sid, exc)
+
+        await _asyncio.gather(*(_one(sid) for sid in seen))
+
     sessions, total = await _read_env_sessions(env_key, limit=50, offset=0)
     return {
         # 返回第一页（重列后页面回到顶部是自然的）+ 总数，让页脚一次就对。
@@ -1160,11 +1189,11 @@ async def sync_environment_session(
     user_id: str, env_id: str, session_id: str
 ) -> dict:
     """**单独**同步一条会话：重扫节点上该编辑器的会话记录，只更新这一行的
-    标题/状态/最后活动时间——不动其他行。
+    标题/状态/最后活动时间——不动其他行。顺带把内容副本拉一段尾部入库。
 
     详情页的「同步」按钮走这里：用户在看某条会话时它可能还在节点上继续跑，
-    点一下把最新状态拉过来（历史本身由 transcript 接口现读，不入库）。
-    节点不再报这条 = 它结束了，标 ended（不删，历史要留）。
+    点一下把最新状态 + 最新内容都拉过来。节点不再报这条 = 它结束了，标 ended
+    （不删，历史要留）。
     """
     from datetime import datetime, timezone
 
@@ -1237,6 +1266,12 @@ async def sync_environment_session(
                 activity,
             )
 
+    # 内容副本：这一条会话的尾部一并入库，详情页「同步」按钮一次拿到状态 + 内容。
+    try:
+        await import_env_session_items(user_id, env_key, session_key, mode="tail")
+    except Exception as exc:  # noqa: BLE001 — 元信息已更新，内容拉不到不该让同步失败
+        logger.info("[env] transcript import failed for {}:{}", session_key, exc)
+
     sessions, _total = await _read_env_sessions(env_key)
     for item in sessions:
         if item["session_id"] == session_key:
@@ -1244,31 +1279,145 @@ async def sync_environment_session(
     raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
 
 
-async def get_session_transcript(
-    user_id: str, env_id: str, session_id: str, *, tail_lines: int = 80,
+# ── 会话历史：显示副本 ────────────────────────────────────────────────────
+#
+# 节点是会话内容的**唯一来源**（编辑器自己的 jsonl / sqlite），库里
+# ``mc_ac_node_sessions.transcript`` 只是同步/导入时留下的**显示副本**：
+# ``{"items": [...], "head": bool, "window_lines": int}``。
+#
+# 详情页因此**永远只读库**——节点控制面一抖（host_exec 超时）不该让详情页打不开。
+# 想拿到新内容只有两条路，且都先写库再把新条目还给调用方：
+#
+# * ``import_env_session_items(mode="tail")`` —— 轮询/同步用，读节点尾部一段；
+# * ``import_env_session_items(mode="history")`` —— 用户点「查看历史」，把窗口
+#   调大去够更早的行。
+#
+# 顺序保证靠两件事实：节点记录只在**末尾追加**（jsonl append-only / sqlite 只增），
+# 因此「窗口」永远是文件的一段**后缀**；已存条目是**连续的一段文件区间**。所以
+# 合并 = ``existing 中已滑出窗口的（更早） + 本次窗口的顺序输出``，两端都不需要排序。
+
+_TAIL_WINDOW_DEFAULT = 400      # 轮询/同步：读尾部 400 行（够渲染，也够几分钟轮询）
+_TAIL_WINDOW_MAX = 6000         # 「查看历史」的窗口上限：45MB 级文件再大就撞 host_exec 输出上限
+_HISTORY_GROW = 800             # 每次点「查看历史」往前多够多少行
+
+def _empty_transcript() -> dict[str, Any]:
+    """空副本每次现造——共享一个常量会暴露同一个 list 实例，被原地 append 就污染全局。"""
+    return {"items": [], "head": False, "window_lines": 0}
+
+
+async def _read_transcript_store(env_id: str, session_id: str) -> dict:
+    """读账本里那条会话的显示副本。**只读库**，不碰节点。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {"items": [], "head": False, "window_lines": 0}
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT transcript FROM mc_ac_node_sessions "
+            "WHERE session_id=$1 AND env_id=$2",
+            session_id, env_id,
+        )
+    raw = row["transcript"] if row is not None else None
+    if not raw:
+        return _empty_transcript()
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):  # 半截/手改坏的 JSON 当没导入过，别让详情页 500
+        return _empty_transcript()
+    if not isinstance(data, dict):
+        return _empty_transcript()
+    items = data.get("items")
+    return {
+        "items": [it for it in items if isinstance(it, dict)] if isinstance(items, list) else [],
+        "head": bool(data.get("head")),
+        "window_lines": int(data.get("window_lines") or 0),
+    }
+
+
+async def _write_transcript_store(
+    env_id: str, session_id: str, *, items: list[dict], head: bool, window_lines: int,
+) -> None:
+    """写回显示副本。命中 0 行 = 这条会话不在本环境，说明调用方没先对账过。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise EnvironmentError("failed_precondition", "数据库连接池不可用")
+    payload = json.dumps(
+        {"items": items, "head": bool(head), "window_lines": int(window_lines)},
+        ensure_ascii=False,
+    )
+    async with PostgresClient.pool.acquire() as conn:
+        tag = await conn.execute(
+            "UPDATE mc_ac_node_sessions SET transcript=$1 "
+            "WHERE session_id=$2 AND env_id=$3",
+            payload, session_id, env_id,
+        )
+    if _affected_rowcount(tag) == 0:
+        raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
+
+
+async def import_env_session_items(
+    user_id: str,
+    env_id: str,
+    session_id: str,
+    *,
+    mode: str = "tail",
+    window_lines: int = 0,
 ) -> dict:
-    """读一条外部会话的**部分历史**（会话详情页用）。
+    """读节点一段会话记录 → **先入库** → 返回本次新增的条目。
 
-    历史是编辑器自己写在本机的记录（jsonl），平台只在用户点开详情时**读尾部**
-    ——不导入、不入库。这么做的原因：详情页要的是"这个会话最近聊了什么"，
-    全量导入既慢（十几 MB 的文件）又会把平台的事件流和编辑器的记录搅在一起。
+    前端轮询（``mode="tail"``，约 2.5s 一次）与「查看历史」（``mode="history"``）
+    都走这里，所以它既是增量导入的唯一入口，也是把内容放进库的唯一写者。
 
-    返回 ``{session: 元信息, items: NormalizedItem[], truncated}``。items 与任务
-    对话的条目同形状（``user_input``/``agent_message``/``reasoning``/``tool_call``，
-    工具调用与结果同 id 供 reduceItems 合并），所以详情页直接复用任务渲染管线。
-    文本截断到 4000 字/条，系统包装（system-reminder 等）不进对话流。
+    返回 ``{before, after, total, head, window_lines, unsupported}``：
+    ``before`` 是**比已存最老条目还早**的新条目（历史加载，调用方前置）、
+    ``after`` 是比已存最新条目还新的新条目（轮询增量，调用方追加）。两者互斥——
+    已存条目是连续一段文件区间，任何新条目只会出现在这一段的左边或右边。
+
+    未知编辑器不报错，回 ``unsupported`` 让详情页降级成只显信息。
     """
     from .nodes_service import nodes_service
     from .routes_nodes_files import (
+        _item_fingerprint,
         _parse_transcript_lines,
         _session_transcript_command,
+        _stable_item_id,
     )
     from .node_client import get_local_node_client
 
     row = await get_environment(user_id, env_id)
     env_key = str(row.id)
     session_key = str(session_id or "").strip()
+    if not session_key:
+        raise EnvironmentError("invalid_argument", "session_id 不能为空")
     provider = str(row.provider or "").strip().lower()
+
+    store = await _read_transcript_store(env_key, session_key)
+    existing: list[dict] = store["items"]
+
+    # 窗口。规则有两条，都是为了**不丢内容**：
+    #
+    # 1. tail 轮询的窗口必须**盖住已存的那一段**（+一段余量）。节点文件在两次轮询
+    #    之间长出的行数如果超过窗口，中间那段既不在已存里、也不在新窗口里，就会
+    #    被永久跳过。让窗口随已存增长，新窗口永远与已存重叠。
+    # 2. history 要够更早，所以比已存窗口再大一段；窗口只增不减，否则轮询过一次
+    #    后 history 反而够不着更早的行了。
+    stored_lines = int(store["window_lines"] or 0)
+    if int(window_lines or 0) > 0:
+        window = int(window_lines)
+    elif mode == "history":
+        window = min(stored_lines + _HISTORY_GROW, _TAIL_WINDOW_MAX)
+    else:
+        window = min(max(_TAIL_WINDOW_DEFAULT, stored_lines + _TAIL_WINDOW_DEFAULT),
+                     _TAIL_WINDOW_MAX)
+    window = max(1, window)
+    at_max = window >= _TAIL_WINDOW_MAX
+    if mode == "history" and (store["head"] or at_max):
+        # 已经读到文件最早（或窗口撞到上限还没读到头）——如实回没有新东西，
+        # 不假装还能继续往前。前端据此收掉「查看历史」按钮。
+        return {"before": [], "after": [], "total": len(existing),
+                "head": store["head"], "window_lines": store["window_lines"],
+                "unsupported": False}
 
     home = await nodes_service.environment_home_path(row.node_id, env_key)
     is_windows = await nodes_service.node_is_windows(row.node_id)
@@ -1277,43 +1426,138 @@ async def get_session_transcript(
     if not home:
         raise EnvironmentError("failed_precondition", "无法定位该环境的 HOME（节点未上报）")
 
-    # 窗口：读这个会话记录的**尾部 N 行**。翻更早的历史 = 前端把窗口调大重拉
-    # （新窗口是旧窗口的超集），不用 offset 去猜"第几条"——记录是按行取的，而
-    # 一条 assistant 帧能产出多条 item，行数和条数对不上，偏移必然漂。
-    page = max(10, min(int(tail_lines or 80), 2000))
     command = _session_transcript_command(
         provider, is_windows=is_windows, home=home, session_id=session_key,
-        tail_lines=page,
+        tail_lines=window,
     )
     if command is None:
-        # 未知编辑器：详情页降级为只显信息，不报错。
-        return {"session": _session_meta(row, session_key, provider), "items": [],
-                "has_more": False, "unsupported": True}
+        return {"before": [], "after": [], "total": len(existing),
+                "head": True, "window_lines": store["window_lines"],
+                "unsupported": True}
 
-    client = get_local_node_client()
     try:
-        result = await client.host_exec(
-            row.node_id, command, cwd="", timeout_ms=30_000, max_output_bytes=2_000_000
+        result = await get_local_node_client().host_exec(
+            row.node_id, command, cwd="", timeout_ms=60_000, max_output_bytes=16_000_000
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — 节点不可达是常态，别冒成 500
         raise EnvironmentError("failed_precondition", f"读取会话历史失败：{exc}") from exc
 
     stdout = str(result.get("stdout") or "")
     raw_lines = [ln for ln in stdout.splitlines() if ln.strip()]
-    items, _hit_cap = _parse_transcript_lines(
-        stdout, limit=max(page, 50), provider=provider,
+    # limit 交给行数而**不是**截断条目：窗口内一条 assistant 帧能出多条 item，
+    # 拿 window 当条目上限会把窗口尾部截掉。
+    parsed, _cap = _parse_transcript_lines(stdout, limit=max(window * 4, 200), provider=provider)
+
+    # 改写稳定 id（工具用裸 call_id，消息用内容指纹），再按指纹去重。
+    normalized: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        fp = _item_fingerprint(item)
+        if fp in seen:
+            continue
+        seen.add(fp)
+        stable = dict(item)
+        stable["id"] = _stable_item_id(item, fp)
+        normalized.append((fp, stable))
+    existing_fps = {_item_fingerprint(it) for it in existing}
+
+    # 窗口是文件的一段后缀 → 已存里落在窗口**之外**的一定更早，保序留在最前；
+    # 窗口内的按文件顺序输出。这样合并结果天然连续，不用按时间戳排序（秒级时间
+    # 做不稳排，工具开/闭帧还会撞同一秒）。
+    window_fps = {fp for fp, _ in normalized}
+    older = [it for it in existing if _item_fingerprint(it) not in window_fps]
+    merged = older + [it for _, it in normalized]
+
+    added = [it for fp, it in normalized if fp not in existing_fps]
+    if existing and mode == "history" and added:
+        # 已存是连续区间 → 新条目只可能出现在它的左端或右端（不可能钻进中间）。
+        # 用「在 merged 中的位置」判断，比时间戳稳得多：一次遍历拿到每个条目的下标，
+        # existing 的位置区间即 [first, last]，区间外的新条目按左右分到 before/after。
+        positions: dict[int, int] = {}          # id(item) -> merged 下标
+        existing_positions: list[int] = []
+        for i, it in enumerate(merged):
+            positions[id(it)] = i
+            if _item_fingerprint(it) in existing_fps:
+                existing_positions.append(i)
+        first_existing = min(existing_positions)
+        last_existing = max(existing_positions)
+        before, after = [], []
+        for it in added:
+            idx = positions[id(it)]
+            if idx < first_existing:
+                before.append(it)
+            elif idx > last_existing:
+                after.append(it)
+            # 落在 existing 中间理论上不会发生（existing 连续）；真发生就既不前也不后，
+            # 属于并发导入的竞争，交给下一轮对齐，不在这里猜。
+    else:
+        before, after = [], added
+
+    # 窗口只增不减；读满窗口而文件比窗口长 → 还没到最早。
+    head = bool(store["head"]) or (len(raw_lines) < window)
+    await _write_transcript_store(
+        env_key, session_key, items=merged, head=head,
+        window_lines=max(store["window_lines"], window),
     )
+    return {
+        "before": before, "after": after, "total": len(merged),
+        "head": head, "window_lines": window, "unsupported": False,
+    }
+
+
+async def get_session_transcript(
+    user_id: str,
+    env_id: str,
+    session_id: str,
+    *,
+    limit: int = 60,
+    before_idx: int | None = None,
+) -> dict:
+    """读一条会话的**已导入历史**（会话详情页用）——**只读库，绝不碰节点**。
+
+    这是详情页"永远先读库"的那一步：节点抖动、会话刚同步没内容、编辑器不认，
+    这里都只回库里的东西（空就空），不会像以前那样直接去节点现读、一超时就 500。
+    要拉新内容由调用方显式调 :func:`import_env_session_items`。
+
+    ``before_idx`` 是调用方**已持有的最老条目**的绝对下标（独占上界），于是本页取
+    ``items[before_idx-limit : before_idx]``；不传则取最新一段。返回带 ``total`` /
+    ``oldest_idx`` / ``has_more``（前面还有）/ ``head``（节点文件是否已读到最早，
+    决定要不要显示「查看历史」）。
+
+    items 与任务对话同形状（``user_input``/``agent_message``/``reasoning``/
+    ``tool_call``，工具开闭帧同 id 供 ``reduceItems`` 合并），详情页复用任务渲染管线。
+    """
+    row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
+    session_key = str(session_id or "").strip()
+    provider = str(row.provider or "").strip().lower()
+
+    store = await _read_transcript_store(env_key, session_key)
+    items: list[dict] = store["items"]
+    total = len(items)
+
+    size = max(1, min(int(limit or 60), 500))
+    end = total if before_idx is None else max(0, min(int(before_idx), total))
+    start = max(0, end - size)
+
     meta = _session_meta(row, session_key, provider)
-    meta["has_history"] = bool(items)
+    meta["has_history"] = total > 0
     # 这一串记录里最后出现的模型名——顶部只读输入区显示"这个会话用的什么模型"。
     for item in reversed(items):
         if item.get("model"):
             meta["model"] = str(item["model"])
             break
-    # has_more = 窗口读满了（更早大概还有）。它只是个**提示**：前端再拉一次
-    # 若条数不再增长就当作到底，把那层兜底写在前端——行数与条数对不上，
-    # 服务端在这儿说死"还有"会卡在空翻页上。
-    return {"session": meta, "items": items, "has_more": len(raw_lines) >= page}
+
+    return {
+        "session": meta,
+        "items": items[start:end],
+        "total": total,
+        "oldest_idx": start,
+        "has_more": start > 0,
+        # head=True = 节点文件的最早一条已在库里，「查看历史」没有更多可加载。
+        # 空库且从未导过 → False（先给按钮），由首次 tail 导入去校准。
+        "head": bool(store["head"]) if total else False,
+    }
 
 
 def _session_meta(row: TaskEnvironment, session_id: str, provider: str) -> dict:

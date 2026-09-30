@@ -1145,6 +1145,62 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
     ]
 
 
+def _item_fingerprint(item: dict) -> str:
+    """一条会话记录的**内容指纹**——导入去重的键。
+
+    **刻意不含** ``item["id"]`` / ``logical_event_id``：codex 的消息条目用的是解析器
+    自增 counter（``t0``/``t1``…），窗口从 400 行调到 800 行时同一条消息会拿到
+    **不同的 id**——拿它去重，历史就会整段重复入库。所以指纹只取"内容本身"里跨
+    窗口不变的字段：类型 + 阶段 + 事件种类 + 秒级时间 + 正文/标题/工具输入输出。
+
+    工具的开帧与闭帧 ``phase``/``input``/``output`` 不同 → 指纹不同 → 各存一行
+    （正是前端 ``reduceItems`` 要吃的两条帧）；同一窗口重复读 → 指纹一致 → 跳过。
+
+    已知边界：正文截到 500 字、时间只到秒，所以**同一秒内完全相同的两段正文**会
+    判成同一条。会话记录里这就是重复，解析器本来也已把它们并掉，接受。
+    """
+    import hashlib
+
+    def _part(value, limit: int) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value[:limit]
+        return repr(value)[:limit]
+
+    fields = (
+        str(item.get("type") or ""),
+        str(item.get("phase") or ""),
+        str(item.get("event_kind") or ""),
+        str(item.get("created_at") if item.get("created_at") is not None else ""),
+        _part(item.get("text"), 500),
+        _part(item.get("title"), 200),
+        _part(item.get("tool_name"), 200),
+        _part(item.get("input"), 300),
+        _part(item.get("output"), 300),
+    )
+    return hashlib.sha256("\x1f".join(fields).encode("utf-8")).hexdigest()[:40]
+
+
+def _stable_item_id(item: dict, fingerprint: str) -> str:
+    """返回给前端的稳定 id。
+
+    ``reduceItems`` 是按 ``item.id`` **就地合并**的，所以这个 id 必须满足两件事：
+    同一条消息跨窗口永不变（否则重复气泡），工具的开帧与闭帧必须**相同**（否则
+    一张卡永远转圈）。
+
+    * ``tool_call``：用 ``logical_event_id``——它就是 ``call_id``/``tool_use_id``/
+      ``callID``，三家都是原生稳定 id，且开闭帧同源。
+    * 其余（消息/推理）：用 ``env:{指纹}``。codex 消息没有原生 id，counter 又会
+      漂，指纹是唯一既稳定又唯一的来源。
+    """
+    if str(item.get("type") or "") == "tool_call":
+        logical = str(item.get("logical_event_id") or "").strip()
+        if logical:
+            return logical[:200]
+    return f"env:{fingerprint}"
+
+
 def _transcript_epoch(value) -> int | None:
     """会话记录里的时间戳 → epoch 秒。ISO 串 / 数字（秒或毫秒）都收。"""
     from datetime import datetime

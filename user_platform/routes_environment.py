@@ -245,13 +245,19 @@ async def sync_environment(
 ) -> dict:
     """Install the configured set onto the node — the real install/uninstall.
 
+    This is the page's one 「同步数据」 button: it also reconciles the session
+    ledger AND imports a tail copy of each session's conversation
+    (``import_content=True``), so the session tab has something to show right
+    after a sync instead of an empty list until someone opens a detail page.
+
     ``request_base_url`` is needed because a mirrored skill resolves to a
     server-hosted archive URL the node fetches back from us.
     """
     base = str(request.base_url).rstrip("/")
     return await _guard(
         environment_service.sync_environment(
-            str(user.id), env_id, team_id=team_id, request_base_url=base
+            str(user.id), env_id, team_id=team_id, request_base_url=base,
+            import_content=True,
         )
     )
 
@@ -421,18 +427,52 @@ async def adopt_environment_sessions(
 async def get_session_transcript(
     env_id: str,
     session_id: str,
-    tail_lines: int = 80,
+    limit: int = Query(60, ge=1, le=500),
+    before_idx: int | None = Query(None, ge=0),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """Session detail: the session's own info + a window of its history.
+    """Session detail: the session's own info + a window of its IMPORTED history.
 
-    History is read from the editor's own records on the node at open time —
-    never imported, never stored. ``tail_lines`` is the window size and is
-    bounded server-side: the detail page grows it to reach the first turn.
+    **Reads our ledger only — never the node.** The node is the content's
+    authority, but the detail page must open even when the node control plane is
+    unreachable; what it shows is the copy a previous sync/import stored.
+    ``before_idx`` pages backward through that copy. To pull NEW content the
+    caller explicitly hits ``/import`` — that is the only node-touching route.
     """
     return await _guard(
         environment_service.get_session_transcript(
-            str(user.id), env_id, session_id, tail_lines=tail_lines
+            str(user.id), env_id, session_id, limit=limit, before_idx=before_idx
+        )
+    )
+
+
+class ImportTranscriptReq(BaseModel):
+    # "tail" = poll for new content at the end (the detail page's live loop);
+    # "history" = widen the window to reach older turns (the 查看历史 button).
+    mode: str = "tail"
+    # 0 = 让服务端按 mode 定窗口（tail 用默认段、history 用"已存窗口 + 一段"）。
+    window_lines: int = 0
+
+
+@router.post("/environments/{env_id}/sessions/{session_id}/import")
+async def import_env_session_transcript(
+    env_id: str,
+    session_id: str,
+    body: ImportTranscriptReq,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Read the node's session record → **store it** → return what is new.
+
+    This is the only route that touches the node for conversation content, and
+    it always writes the ledger BEFORE answering, so the reader (the DB-only
+    transcript route) sees the same items the caller just got. ``before`` /
+    ``after`` split the new items into "older than what we had" (history load,
+    prepend) and "newer" (tail poll, append).
+    """
+    return await _guard(
+        environment_service.import_env_session_items(
+            str(user.id), env_id, session_id,
+            mode=body.mode, window_lines=body.window_lines,
         )
     )
 

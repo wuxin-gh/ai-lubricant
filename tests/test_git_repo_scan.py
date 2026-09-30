@@ -591,3 +591,50 @@ def test_session_transcript_command_opencode_sql_is_base64():
     assert "Buffer.from(process.argv[2],'base64')" in script
     assert "json_extract" not in script          # 明文 SQL 绝不能出现在命令行里
     assert ".local\share\opencode\opencode.db" in script
+
+
+def test_item_fingerprint_ignores_volatile_parser_ids():
+    """指纹是导入去重的键——**不能**含解析器给的 id。
+
+    codex 的消息条目 id 是自增 counter（``t0``/``t1``…），窗口从 400 行调到 800 行
+    时同一条消息会拿到不同的 counter。指纹若含 id，历史就会整段重复入库。
+    """
+    from user_platform.routes_nodes_files import _item_fingerprint
+
+    base = {"type": "agent_message", "text": "回答", "created_at": 1790762400,
+            "event_kind": "message", "phase": "complete"}
+    # 同一内容、不同解析器 id（counter 漂了）→ 指纹必须一致。
+    assert _item_fingerprint({**base, "id": "t0"}) == _item_fingerprint({**base, "id": "t7"})
+    # 内容变了 → 指纹变。
+    assert _item_fingerprint({**base, "id": "t0"}) != _item_fingerprint({**base, "text": "别的话"})
+
+
+def test_item_fingerprint_separates_tool_frames():
+    """工具开帧与闭帧是**两条**独立条目（各存一行，前端合并成一张卡）。"""
+    from user_platform.routes_nodes_files import _item_fingerprint
+
+    open_frame = {"type": "tool_call", "logical_event_id": "toolu_1", "phase": "start",
+                  "status": "running", "tool_name": "Bash", "input": {"command": "ls"}}
+    close_frame = {"type": "tool_call", "logical_event_id": "toolu_1", "phase": "complete",
+                   "status": "done", "tool_name": "Bash", "output": "a.txt"}
+    assert _item_fingerprint(open_frame) != _item_fingerprint(close_frame)
+
+
+def test_stable_item_id_is_native_for_tools_and_fingerprint_for_messages():
+    """返回给前端的 id 必须稳定：工具用裸 call_id（开闭帧同 id → 合并成一张卡），
+    消息用内容指纹（codex 没有原生 id，counter 又会漂）。"""
+    from user_platform.routes_nodes_files import _item_fingerprint, _stable_item_id
+
+    tool = {"type": "tool_call", "logical_event_id": "toolu_9", "phase": "complete"}
+    fp = _item_fingerprint(tool)
+    assert _stable_item_id(tool, fp) == "toolu_9"
+
+    # 工具的开帧与闭帧即使指纹不同，返回 id 也必须相同。
+    tool_open = {"type": "tool_call", "logical_event_id": "toolu_9", "phase": "start"}
+    assert _stable_item_id(tool_open, _item_fingerprint(tool_open)) == "toolu_9"
+
+    msg = {"type": "agent_message", "text": "你好", "created_at": 1}
+    mid = _stable_item_id(msg, _item_fingerprint(msg))
+    assert mid.startswith("env:")
+    # 同一内容两次调用 → 同一 id（跨窗口不变，前端不会重复渲染）。
+    assert mid == _stable_item_id(msg, _item_fingerprint(msg))

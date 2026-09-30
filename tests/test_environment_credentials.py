@@ -597,7 +597,10 @@ _SESSION_DDL = (
     " platform_name VARCHAR(512) NOT NULL,"
     # 会话最后一次在节点上活动的时间（对账从节点扫描结果写入），可空——
     # 控制面派发建的行还没被对账过时就是 NULL。
-    " last_activity_at TIMESTAMP)"
+    " last_activity_at TIMESTAMP,"
+    # 会话历史的显示副本（导入接口写的 JSON 串：{items, head, window_lines}）。
+    # 与生产同形：数据面 raw SQL 读写，控制面模型里没有这一列。
+    " transcript TEXT)"
 )
 
 
@@ -748,53 +751,402 @@ async def test_list_env_sessions_reads_local_when_the_pool_is_down(tortoise_db, 
     }
 
 
-@pytest.mark.asyncio
-async def test_get_session_transcript_returns_items_for_task_renderer(tortoise_db, monkeypatch):
-    """详情接口必须回 ``items``（任务渲染管线吃的字段名）。
+def _patch_transcript_node(monkeypatch, lines: list[str]) -> dict:
+    """把「读会话记录」这条节点通路钉成给定行，返回 ``{"n", "lines"}`` 状态盒。
 
-    曾经后端回 ``messages``、前端读 ``res.items``——解析得再对页面也永远是
-    「没有读到历史记录」。这条钉住前后端契约：键名 + NormalizedItem 形状。
+    ``n`` 是被调了几次（**导入**接口允许碰节点，**读**接口一次都不许碰——这正是
+    "详情永远先读库"的可执行定义）；``lines`` 可在两次导入之间改写，模拟节点文件
+    在轮询间隙里长出了新内容。
     """
     import json
 
+    async def _home(*_a, **_k):
+        return r"C:\Users\op"
+
+    async def _none(*_a, **_k):
+        return None
+
+    async def _win(*_a, **_k):
+        return True
+
+    monkeypatch.setattr(nodes_service.nodes_service, "environment_home_path", _home)
+    monkeypatch.setattr(nodes_service.nodes_service, "node_is_windows", _win)
+    monkeypatch.setattr(nodes_service.nodes_service, "node_user_home", _none)
+
+    box = {"n": 0, "lines": list(lines)}
+
+    class _FakeClient:
+        async def host_exec(self, *_a, **_k):
+            box["n"] += 1
+            return {"stdout": "\n".join(box["lines"]), "stderr": "", "exit_code": 0}
+
+    from user_platform import node_client
+
+    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _FakeClient())
+    return box
+
+
+@pytest.mark.asyncio
+async def test_get_session_transcript_reads_the_ledger_not_the_node(tortoise_db, monkeypatch):
+    """详情永远先读库——历史是导入时留下的**副本**，读接口一趟节点都不发。
+
+    这条钉住本次修的根本问题：以前 ``get_session_transcript`` 自己 host_exec 到节点
+    现读 jsonl，节点控制面一超时（实测 WinError 121 信号灯超时）整个详情页就打不开。
+    内容的事实来源仍是节点，但那是**导入**接口的事；读必须只认库。
+
+    顺带钉住前后端契约（键名 ``items``）与规范条目形状（运行时同源的字段词表）。
+    """
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
     user_id = str(uuid.uuid4())
     env = await env_service.create_environment(
         user_id, node_id=NODE_ID, name="e", provider="claude"
     )
-
-    async def _home(*_args, **_kwargs):
-        return r"C:\Users\op"
-
-    async def _is_windows(*_args, **_kwargs):
-        return True
-
-    monkeypatch.setattr(nodes_service.nodes_service, "environment_home_path", _home)
-    monkeypatch.setattr(nodes_service.nodes_service, "node_is_windows", _is_windows)
+    await _seed_session(conn, "sid-1", env["id"])
 
     line = json.dumps({
         "type": "assistant",
         "timestamp": "2026-09-30T10:00:00Z",
         "message": {"content": [{"type": "text", "text": "你好"}]},
     })
+    _patch_transcript_node(monkeypatch, [line])
 
-    class _FakeClient:
-        async def host_exec(self, *_args, **_kwargs):
-            return {"stdout": line, "stderr": "", "exit_code": 0}
+    stored = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+    assert [i["text"] for i in stored["after"]] == ["你好"]
 
+    # 读接口不许再碰节点：把客户端换成"敢调就炸"。
     from user_platform import node_client
 
-    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _FakeClient())
+    def _boom():
+        raise AssertionError("transcript 读接口不该碰节点")
+
+    monkeypatch.setattr(node_client, "get_local_node_client", _boom)
 
     out = await env_service.get_session_transcript(user_id, env["id"], "sid-1")
     assert "items" in out and "messages" not in out
     # 规范条目 = 运行时 claudeMessageToItems 同源字段：status 是 SDK 词汇 done，
     # 带 logical_event_id/event_kind/phase，前端 itemToRootMessage 直接吃。
-    assert out["items"] == [{
-        "id": "0", "type": "agent_message", "text": "你好",
+    item = out["items"][0]
+    assert item == {
+        "id": item["id"], "type": "agent_message", "text": "你好",
         "logical_event_id": "0", "event_kind": "message",
         "phase": "complete", "status": "done", "created_at": 1790762400,
-    }]
+    }
+    # 消息条目没有原生稳定 id（这行连 uuid 都没有，解析器给的是 counter "0"），
+    # 所以入库时换成内容指纹派生的 id——跨窗口不变，前端才不会重复渲染。
+    assert str(item["id"]).startswith("env:")
     assert out["session"]["has_history"] is True
+    assert out["total"] == 1
+    # 1 行 < 请求窗口 10 → 文件已经读完，没有更早的的历史。
+    assert out["head"] is True
+
+
+@pytest.mark.asyncio
+async def test_transcript_import_is_idempotent_across_windows(tortoise_db, monkeypatch):
+    """同一窗口重导不产生重复；窗口变大时只补更早的那些。
+
+    去重键是**内容指纹**，不是解析器给的 id——codex 的消息 id 是自增 counter，
+    窗口从 10 行变 20 行时同一条消息会拿到不同 counter，拿 id 去重历史就整段重复。
+    """
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    def _line(i: int) -> str:
+        return json.dumps({
+            "type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+            "message": {"content": [{"type": "text", "text": f"第{i}条"}]},
+        })
+
+    _patch_transcript_node(monkeypatch, [_line(i) for i in range(5)])
+    first = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+    assert len(first["after"]) == 5
+
+    again = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+    assert again["after"] == []          # 一行都不该新增
+    assert again["total"] == 5           # 库里也没变多
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=60)
+    assert [i["text"] for i in out["items"]] == [f"第{i}条" for i in range(5)]
+    assert len({i["id"] for i in out["items"]}) == 5   # 没有重复气泡的隐患
+
+
+@pytest.mark.asyncio
+async def test_transcript_poll_appends_only_new_tail(tortoise_db, monkeypatch):
+    """轮询增量：文件长出新的尾部 → 只返回新条目放进 ``after``，旧的不动。"""
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    def _line(i: int) -> str:
+        return json.dumps({
+            "type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+            "message": {"content": [{"type": "text", "text": f"第{i}条"}]},
+        })
+
+    calls = _patch_transcript_node(monkeypatch, [_line(i) for i in range(3)])
+    await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+
+    # 会话继续聊：节点上多出第 3、4 条。
+    calls["lines"][:] = [_line(i) for i in range(5)]
+    grown = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+    assert [i["text"] for i in grown["after"]] == ["第3条", "第4条"]
+    assert grown["before"] == []         # 轮询不该带出更早的
+    assert grown["total"] == 5
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=60)
+    assert [i["text"] for i in out["items"]] == [f"第{i}条" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_transcript_history_loads_older_and_reports_head(tortoise_db, monkeypatch):
+    """「查看历史」把窗口调大 → 更早的条目进 ``before``；读到文件头就不再假装还有。"""
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    def _line(i: int) -> str:
+        return json.dumps({
+            "type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+            "message": {"content": [{"type": "text", "text": f"第{i}条"}]},
+        })
+
+    all_lines = [_line(i) for i in range(10)]
+
+    # 第一次只够到尾部 4 行（窗口小）→ head 必须是 False：前面还有更早的。
+    calls = _patch_transcript_node(monkeypatch, all_lines[-4:])
+    tail = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=4
+    )
+    assert [i["text"] for i in tail["after"]] == [f"第{i}条" for i in range(6, 10)]
+    assert tail["head"] is False
+
+    first_page = await env_service.get_session_transcript(
+        user_id, env["id"], "sid-1", limit=4
+    )
+    assert first_page["has_more"] is False   # 库里已经翻到头了
+    assert first_page["head"] is False       # 但节点上还有更早 → 该出「查看历史」按钮
+
+    # 点「查看历史」：窗口自动变大，够到更早的 6 条，且这次读到文件头。
+    calls["lines"][:] = all_lines
+    hist = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="history"
+    )
+    assert [i["text"] for i in hist["before"]] == [f"第{i}条" for i in range(6)]
+    assert hist["after"] == []
+    assert hist["total"] == 10
+    assert hist["head"] is True
+
+    # 再到头之后继续点：如实说没有新东西，不要空转。
+    again = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="history"
+    )
+    assert again["before"] == [] and again["after"] == []
+
+    whole = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=60)
+    assert [i["text"] for i in whole["items"]] == [f"第{i}条" for i in range(10)]
+    assert whole["head"] is True
+
+
+@pytest.mark.asyncio
+async def test_transcript_pages_the_copy_by_cursor(tortoise_db, monkeypatch):
+    """库里副本的向上翻页用绝对下标游标；翻完 has_more=False，而不是报错。"""
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+            "message": {"content": [{"type": "text", "text": f"第{i}条"}]},
+        }) for i in range(6)
+    ])
+    await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+
+    page1 = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=2)
+    assert [i["text"] for i in page1["items"]] == ["第4条", "第5条"]
+    assert page1["oldest_idx"] == 4 and page1["has_more"] is True
+
+    page2 = await env_service.get_session_transcript(
+        user_id, env["id"], "sid-1", limit=2, before_idx=page1["oldest_idx"]
+    )
+    assert [i["text"] for i in page2["items"]] == ["第2条", "第3条"]
+    assert page2["oldest_idx"] == 2 and page2["has_more"] is True
+
+    last = await env_service.get_session_transcript(
+        user_id, env["id"], "sid-1", limit=2, before_idx=page2["oldest_idx"]
+    )
+    assert [i["text"] for i in last["items"]] == ["第0条", "第1条"]
+    assert last["oldest_idx"] == 0 and last["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_transcript_keeps_tool_frames_under_one_id(tortoise_db, monkeypatch):
+    """工具开帧与闭帧必须**同 id**：前端 reduceItems 按 id 并成一张卡，
+    否则那张卡会永远转圈。同时它们是两条独立条目（指纹不同）。
+    """
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+            "message": {"content": [{"type": "tool_use", "id": "toolu_9",
+                                     "name": "Bash", "input": {"command": "ls"}}]},
+        }),
+        json.dumps({
+            "type": "user", "uuid": "u2", "timestamp": 1790762401,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_9",
+                                     "content": "a.txt"}]},
+        }),
+    ])
+    await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=10
+    )
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1")
+    assert [i["id"] for i in out["items"]] == ["toolu_9", "toolu_9"]
+    assert [i["phase"] for i in out["items"]] == ["start", "complete"]
+    assert out["items"][1]["output"] == "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_transcript_import_survives_codex_counter_ids(tortoise_db, monkeypatch):
+    """codex 消息没有原生 id，解析器给的是自增 counter——窗口变大时它会漂。
+
+    这条钉住：**绝不能**把 counter 当返回 id 或去重键。窗口从 4 行放大到 8 行，
+    同一条消息的 counter 变了，库里必须还是 4 条、且 id 不变。
+    """
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="codex"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    def _line(i: int) -> str:
+        return json.dumps({
+            "type": "event_msg", "timestamp": f"2026-09-30T10:00:{i:02d}Z",
+            "payload": {"type": "agent_message", "message": f"回答{i}"},
+        })
+
+    all_lines = [_line(i) for i in range(8)]
+    calls = _patch_transcript_node(monkeypatch, all_lines[-4:])
+    first = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=4
+    )
+    ids_before = [i["id"] for i in first["after"]]
+    assert len(ids_before) == 4
+
+    # 同样的 4 条，counter 全变（窗口从文件头数起）。
+    calls["lines"][:] = all_lines[-4:]
+    again = await env_service.import_env_session_items(
+        user_id, env["id"], "sid-1", mode="tail", window_lines=4
+    )
+    assert again["after"] == []
+    assert again["total"] == 4
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1")
+    assert [i["id"] for i in out["items"]] == ids_before   # id 没被 counter 漂掉
+
+
+@pytest.mark.asyncio
+async def test_transcript_empty_ledger_shows_nothing_without_the_node(tortoise_db, monkeypatch):
+    """没导过的会话：读接口给空列表 + head=False，不发节点请求。
+
+    以前这条会直接去节点现读，于是"节点不可达"变成了详情页整块报错；现在页面照常
+    打得开，只是没有历史，并由 ``head=False`` 让「查看历史」按钮成为唯一入口。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-none", env["id"])
+
+    from user_platform import node_client
+
+    def _boom():
+        raise AssertionError("库里没内容时读接口也不该碰节点")
+
+    monkeypatch.setattr(node_client, "get_local_node_client", _boom)
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-none")
+    assert out["items"] == []
+    assert out["total"] == 0
+    assert out["has_more"] is False
+    assert out["head"] is False
+    assert out["session"]["has_history"] is False
+
+
+@pytest.mark.asyncio
+async def test_sync_sessions_imports_content_only_when_asked(tortoise_db, monkeypatch):
+    """「同步数据」把内容也拉一份；加减资源不该为每个会话多跑一趟节点。"""
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "sid-a", "title": "甲"}])
+    line = json.dumps({
+        "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+        "message": {"content": [{"type": "text", "text": "甲的内容"}]},
+    })
+    calls = _patch_transcript_node(monkeypatch, [line])
+
+    await env_service.sync_environment_sessions(user_id, env["id"])
+    assert calls["n"] == 0                       # 默认不导内容
+    plain = await env_service.get_session_transcript(user_id, env["id"], "sid-a")
+    assert plain["items"] == []
+
+    await env_service.sync_environment_sessions(user_id, env["id"], include_content=True)
+    assert calls["n"] == 1                       # 同步数据：每个会话一趟
+    seeded = await env_service.get_session_transcript(user_id, env["id"], "sid-a")
+    assert [i["text"] for i in seeded["items"]] == ["甲的内容"]
 
 
 @pytest.mark.asyncio
@@ -1760,82 +2112,10 @@ async def test_sync_one_session_marks_ended_when_node_dropped_it(tortoise_db, mo
     assert await env_service.list_environment_sessions(user_id, env["id"]) is not None
 
 
-@pytest.mark.asyncio
-async def test_transcript_window_growth_walks_back_to_first_turn(monkeypatch):
-    """历史翻页用**窗口增长**：新窗口是旧的超集，条数不再增长 = 到底。
+# 历史翻页的旧契约（读接口自己连节点、靠 tail_lines 窗口增长）已被
+# "详情永远先读库" 取代，等价的语义由 test_transcript_history_loads_older_and_reports_head
+# 与 test_transcript_pages_the_copy_by_cursor 钉住。
 
-    不用 offset/skip——记录按行取，一条 assistant 帧能产多条 item，行与条对不上，
-    按条数偏移必然漂。这条锁住"调大窗口能拿到更早、且内容是超集"，以及窗口没
-    读满时 has_more=False（说明已经到第一条）。
-    """
-    import json
-    from user_platform import node_client
-
-    user_id = str(uuid.uuid4())
-
-    async def _home(*_a, **_k):
-        return None
-
-    async def _uh(*_a, **_k):
-        return r"C:\Users\op"
-
-    async def _win(*_a, **_k):
-        return True
-
-    monkeypatch.setattr(env_service, "get_environment", _fake_env)
-    monkeypatch.setattr(
-        "user_platform.nodes_service.nodes_service.environment_home_path", _home)
-    monkeypatch.setattr(
-        "user_platform.nodes_service.nodes_service.node_user_home", _uh)
-    monkeypatch.setattr(
-        "user_platform.nodes_service.nodes_service.node_is_windows", _win)
-
-    lines = [
-        json.dumps({"type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
-                    "message": {"model": "claude-x",
-                                "content": [{"type": "text", "text": f"第{i}条"}]}})
-        for i in range(5)
-    ]
-    raw = "\n".join(lines)
-    truncated_raw = "\n".join(lines[-2:])
-
-    class _FakeClient:
-        async def host_exec(self, *_a, **_k):
-            return {"stdout": raw, "stderr": "", "exit_code": 0}
-
-    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _FakeClient())
-
-    page1 = await env_service.get_session_transcript(
-        user_id, "env-1", "sid", tail_lines=10)
-    assert [i["text"] for i in page1["items"]] == [f"第{i}条" for i in range(5)]
-    assert page1["session"]["model"] == "claude-x"
-    assert page1["has_more"] is False   # 行数(5) < 请求(10) → 读不满，已到最早
-
-    class _FullClient:
-        async def host_exec(self, *_a, **_k):
-            return {"stdout": raw, "stderr": "", "exit_code": 0}
-
-    # 读满窗口（行数 == 请求行数）→ has_more=True：提示还有更早
-    full_raw = "\n".join(lines * 2)   # 10 行
-    class _Filled:
-        async def host_exec(self, *_a, **_k):
-            return {"stdout": full_raw, "stderr": "", "exit_code": 0}
-    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _Filled())
-    page2 = await env_service.get_session_transcript(
-        user_id, "env-1", "sid", tail_lines=10)
-    assert page2["has_more"] is True   # 10 行读满了 10 的请求 → 更早大概还有
-
-
-async def _fake_env(*_a, **_k):
-    class _Row:
-        id = "env-1"
-        node_id = NODE_ID
-        provider = "claude"
-        workspace_mode = "shared"
-        name = "e"
-        external_path = None
-        project_id = None
-    return _Row()
 
 async def _fake_env(*_a, **_k):
     class _Row:
