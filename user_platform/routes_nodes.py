@@ -75,6 +75,12 @@ class OnboardNodeReq(BaseModel):
     manager_node_id: str | None = None  # execution role only; empty = synthetic manager
     labels: dict[str, str] | None = None
     proxy_config_id: str = ""  # 该节点绑定的出口代理池条目；空=直连
+    # 该节点要拨号的服务端地址（含端口）。空 = 用全局配置/请求 origin 兜底。
+    #
+    # 为什么要按节点单独指定：同一个服务端下不同节点网络位置不同——局域网里的
+    # 节点该拨内网地址，跑在公网托管平台（创空间等）的节点该拨公网地址，一个全局
+    # 值满足不了两边。前端预填当前服务地址+节点端口，用户可改。
+    server_address: str = ""
 
 
 class BindNodeReq(BaseModel):
@@ -218,12 +224,17 @@ async def admin_list_nodes(status: str | None = None, _: User = Depends(_require
     return await _guard(nodes_service.list_nodes(status))
 
 
-def _node_server_url(request: Request) -> str:
+def _node_server_url(request: Request, explicit: str = "") -> str:
     """Public origin a remote node agent dials back to.
 
-    Prefers the configured ``node_server_public_url`` (set behind a reverse
-    proxy / for a stable console URL); otherwise derives it from the current
-    request origin so a single-host deployment needs no extra config.
+    Priority: **per-node explicit** > configured ``node_server_public_url`` >
+    request origin.
+
+    The per-node value is authoritative because one global address cannot serve
+    every node: a node inside the LAN must dial the LAN address, while a node on
+    a public hosting platform (ModelScope Studio etc.) must dial a publicly
+    reachable one. The console prefills the current origin + control port so the
+    common case needs no typing.
 
     Note this is the DIAL-BACK origin, not the control-plane address: the node
     control process is separate (``python -m node_server``), and this data
@@ -232,6 +243,14 @@ def _node_server_url(request: Request) -> str:
     surface HTTP 503.
     """
     from . import config
+
+    # 节点自带的地址优先。只补协议、剥尾斜杠，不做别的猜测——用户可能填
+    # ``192.168.1.5:8003`` 或 ``node.example.com:8003``。
+    node_specific = (explicit or "").strip().rstrip("/")
+    if node_specific:
+        if not node_specific.lower().startswith(("http://", "https://")):
+            node_specific = "http://" + node_specific
+        return node_specific
 
     configured = (config.settings.node_server_public_url or "").strip().rstrip("/")
     if configured:
@@ -276,7 +295,7 @@ async def admin_onboard_node(
             await save_node_bootstrap(
                 result["node_id"],
                 secret=result["secret"],
-                server_url=_node_server_url(request),
+                server_url=_node_server_url(request, body.server_address),
                 role=(result.get("node") or {}).get("role") or body.role,
                 startup_method=(result.get("node") or {}).get("startup_method") or body.startup_method,
                 proxy_config_id=body.proxy_config_id,

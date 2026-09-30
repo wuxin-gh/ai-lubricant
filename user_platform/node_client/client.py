@@ -755,6 +755,16 @@ class NodeClient:
         timeout_ms: int = 0,
         max_output_bytes: int = 0,
     ) -> dict[str, Any]:
+        # 载体 on_demand 唤醒（可选钩子）：节点离线且绑了 on_demand 载体时，
+        # 先让载体唤醒再下发（AI 沙箱可能要重跑安装）。普通节点/失败一律不阻断——
+        # 命令该失败就按控制面的 UNAVAILABLE 语义失败，不让载体异常冒泡成 host_exec 错。
+        try:
+            from ..carrier_service import ensure_node_awake_maybe
+
+            await ensure_node_awake_maybe(node_id)
+        except Exception:  # noqa: BLE001 - 载体层不可用（单测/早期启动）完全跳过
+            pass
+
         # 节点按请求自带的 timeout_ms 执行（默认 2 分钟、硬顶 10 分钟），
         # 数据面超时必须覆盖该预算 + 往返余量，否则长命令会被 30s 全局默认
         # 掐断（节点还在跑），报假 503。与 install_host_tool 同口径。
