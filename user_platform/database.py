@@ -28,6 +28,7 @@ MODEL_MODULES = [
     "user_platform.models_tunnel",
     "user_platform.models_environment",
     "user_platform.models_studio",
+    "user_platform.models_carrier",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
@@ -465,8 +466,9 @@ async def _migrate_environment_defaults() -> None:
 async def _ensure_node_session_ledger_columns() -> None:
     """Add the data service's own columns to the node session ledger.
 
-    Today that's ``env_id`` (the environment's session tab filter) plus
-    ``title``/``platform_name`` (display names). ``mc_ac_node_sessions`` belongs
+    Today that's ``env_id`` (the environment's session tab filter),
+    ``title``/``platform_name`` (display names) and ``last_activity_at`` (when
+    the session last talked on the node). ``mc_ac_node_sessions`` belongs
     to the control service — the data process deliberately does NOT register its
     Tortoise model (see the note in ``MODEL_MODULES``), so the generic
     additive-column pass skips it. The data service still reads/writes that
@@ -493,15 +495,20 @@ async def _ensure_node_session_ledger_columns() -> None:
     if not rows:
         return
     for column, sql_type in (
-        ("env_id", "VARCHAR(128)"),
+        ("env_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
         # 会话标题来自节点对账；platform_name 是用户在平台改的名字，二者只进这
         # 一列各自的写者（对账写 title、改名接口写 platform_name），互不覆盖。
-        ("title", "VARCHAR(512)"),
-        ("platform_name", "VARCHAR(512)"),
+        ("title", "VARCHAR(512) NOT NULL DEFAULT ''"),
+        ("platform_name", "VARCHAR(512) NOT NULL DEFAULT ''"),
+        # 会话在节点上**最后一次活动**的时间（编辑器记录里最后一条的时间）。
+        # 与 updated_at 不同：那列是账本行被碰的时间（派发/对账都会写），
+        # 会话列表要展示的是用户关心的"这个会话什么时候还在聊"，可为空
+        # （控制面派发建的那批行没有节点扫描结果）。
+        ("last_activity_at", "TIMESTAMPTZ NULL"),
     ):
         await conn.execute_script(
             f"ALTER TABLE mc_ac_node_sessions ADD COLUMN IF NOT EXISTS "
-            f"{column} {sql_type} NOT NULL DEFAULT '';"
+            f"{column} {sql_type};"
         )
     indexed = await conn.execute_query_dict(
         "SELECT indexname, indexdef FROM pg_indexes "

@@ -594,7 +594,10 @@ _SESSION_DDL = (
     # 会话标题来自节点对账；platform_name 是用户在平台改的名字，二者只进这
     # 一列各自的写者（对账写 title、改名接口写 platform_name），互不覆盖。
     " title VARCHAR(512) NOT NULL,"
-    " platform_name VARCHAR(512) NOT NULL)"
+    " platform_name VARCHAR(512) NOT NULL,"
+    # 会话最后一次在节点上活动的时间（对账从节点扫描结果写入），可空——
+    # 控制面派发建的行还没被对账过时就是 NULL。
+    " last_activity_at TIMESTAMP)"
 )
 
 
@@ -634,6 +637,13 @@ class _FakeLedgerConn:
     async def fetchrow(self, sql, *args):
         rows = await self.fetch(sql, *args)
         return rows[0] if rows else None
+
+    async def fetchval(self, sql, *args):
+        # 列表分页的 COUNT(*) 走这里；取第一行第一列，空结果给 0。
+        row = await self.fetchrow(sql, *args)
+        if not row:
+            return 0
+        return next(iter(row.values()))
 
     async def execute(self, sql, *args):
         query, params = _to_sqlite(sql, args)
@@ -705,8 +715,10 @@ async def test_list_env_sessions_reads_the_ledger(tortoise_db, monkeypatch):
         nodes_service.nodes_service, "list_environment_sessions", _must_not_run
     )
 
-    rows = await env_service.list_environment_sessions(user_id, env["id"])
+    page = await env_service.list_environment_sessions(user_id, env["id"])
+    rows = page["sessions"]
     assert [r["session_id"] for r in rows] == ["s-1"]
+    assert page["total"] == 1
     assert rows[0]["status"] == "running"
     assert rows[0]["provider"] == "claude"
     assert rows[0]["synced_at"]  # 时间戳能取出来（asyncpg 给 datetime，不是字符串）
@@ -722,7 +734,7 @@ async def test_list_env_sessions_is_scoped_to_the_environment(tortoise_db, monke
     await _seed_session(conn, "s-mine", mine["id"])
     await _seed_session(conn, "s-other", other["id"])
 
-    rows = await env_service.list_environment_sessions(user_id, mine["id"])
+    rows = (await env_service.list_environment_sessions(user_id, mine["id"]))["sessions"]
     assert [r["session_id"] for r in rows] == ["s-mine"]
 
 
@@ -731,7 +743,9 @@ async def test_list_env_sessions_reads_local_when_the_pool_is_down(tortoise_db, 
     """池没起来时给空列表，不是 500——页面开得出来，只是没有历史。"""
     user_id = str(uuid.uuid4())
     env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
-    assert await env_service.list_environment_sessions(user_id, env["id"]) == []
+    assert await env_service.list_environment_sessions(user_id, env["id"]) == {
+        "sessions": [], "total": 0
+    }
 
 
 @pytest.mark.asyncio
@@ -840,7 +854,7 @@ async def test_sync_touches_only_this_environments_sessions(tortoise_db, monkeyp
 
     await env_service.sync_environment_sessions(user_id, mine["id"])
 
-    rows = await env_service.list_environment_sessions(user_id, other["id"])
+    rows = (await env_service.list_environment_sessions(user_id, other["id"]))["sessions"]
     assert [r["status"] for r in rows] == ["running"]
 
 
@@ -883,7 +897,7 @@ async def test_sync_refuses_when_the_node_is_unreachable(tortoise_db, monkeypatc
     with pytest.raises(EnvironmentError):
         await env_service.sync_environment_sessions(user_id, env["id"])
 
-    rows = await env_service.list_environment_sessions(user_id, env["id"])
+    rows = (await env_service.list_environment_sessions(user_id, env["id"]))["sessions"]
     assert [r["status"] for r in rows] == ["running"]  # 原始记录没被误标
 
 
@@ -1066,6 +1080,54 @@ async def test_node_user_home_returns_empty_on_failure(tortoise_db, monkeypatch)
 #
 # 对账只拥有 title（节点报什么写什么）；platform_name 的写者只有改名接口。
 # 少了任何一边的保护，结果都是用户改的名字被下一次同步冲掉，或列表显示裸 uuid。
+
+
+@pytest.mark.asyncio
+async def test_sync_writes_last_activity_from_node_epoch(tortoise_db, monkeypatch):
+    """节点报的 epoch（编辑器记录里最后一条的时间）写进 last_activity_at——
+    列表展示的就是它，不是「行什么时候被对账过」（synced_at）。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [
+        {"session_id": "s-1", "title": "a", "updated_at": 1790762400},
+        {"session_id": "s-2", "title": "b"},  # 老扫描命令没给时间 → 留空
+    ])
+    result = await env_service.sync_environment_sessions(user_id, env["id"])
+    by_id = {r["session_id"]: r for r in result["sessions"]}
+    assert by_id["s-1"]["last_activity_at"] is not None
+    assert by_id["s-1"]["last_activity_at"].startswith("2026")  # epoch → 可读时间
+    assert by_id["s-2"]["last_activity_at"] is None
+
+    # 列表接口也带得出来
+    page = await env_service.list_environment_sessions(user_id, env["id"])
+    listed = {r["session_id"]: r for r in page["sessions"]}
+    assert listed["s-1"]["last_activity_at"] == by_id["s-1"]["last_activity_at"]
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_paginates_by_offset(tortoise_db, monkeypatch):
+    """列表分页：limit/offset 切片，total 是该环境总数（不受分页影响）。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    for i in range(5):
+        await _seed_session(conn, f"s-{i}", env["id"])
+
+    page1 = await env_service.list_environment_sessions(user_id, env["id"], limit=2, offset=0)
+    assert len(page1["sessions"]) == 2
+    assert page1["total"] == 5            # 总数不受分页影响
+
+    page2 = await env_service.list_environment_sessions(user_id, env["id"], limit=2, offset=2)
+    assert len(page2["sessions"]) == 2
+    assert page2["total"] == 5
+
+    # 两页不重叠、合起来是 5 条里的 4 条（不假设同秒写入的相对顺序）
+    ids1 = {r["session_id"] for r in page1["sessions"]}
+    ids2 = {r["session_id"] for r in page2["sessions"]}
+    assert ids1 & ids2 == set()
+    assert ids1 | ids2 <= {f"s-{i}" for i in range(5)}
 
 
 @pytest.mark.asyncio

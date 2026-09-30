@@ -15,7 +15,7 @@ activates and never touches these rows — see ``task_service._build_session``.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from . import environment_service
@@ -257,18 +257,24 @@ async def refresh_environment_inventory(
 
 @router.get("/environments/{env_id}/sessions")
 async def list_environment_sessions(
-    env_id: str, user: User = Depends(get_current_user)
+    env_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user: User = Depends(get_current_user),
 ) -> dict:
     """This environment's sessions, read from OUR ledger — not from the node.
 
     The page wants history, not a live query, so the list is served from what a
     sync already recorded. Run the sync route to refresh it from the node.
+
+    Paginated: the list scrolls page by page, ``total`` lets the footer say how
+    many more are left.
     """
-    return {
-        "sessions": await _guard(
-            environment_service.list_environment_sessions(str(user.id), env_id)
+    return await _guard(
+        environment_service.list_environment_sessions(
+            str(user.id), env_id, limit=limit, offset=offset
         )
-    }
+    )
 
 
 @router.post("/environments/{env_id}/sessions/sync")

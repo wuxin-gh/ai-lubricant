@@ -759,8 +759,13 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
 # 的标为已结束，绝不反向覆盖。
 
 
-async def list_environment_sessions(user_id: str, env_id: str) -> list[dict]:
-    """这个环境上跑过的会话（服务器记录），按最近更新倒序。
+async def list_environment_sessions(
+    user_id: str, env_id: str, *, limit: int = 50, offset: int = 0
+) -> dict:
+    """这个环境上跑过的会话（服务器记录），按最近更新倒序——**分页**。
+
+    列表是滚动翻页的：每页只多拉 ``limit`` 条，``total`` 让页脚能说"还有多少"。
+    一次性把几十上百个会话全查出来没有意义——页面一次只显示一页的量。
 
     直接发 raw SQL 而不是用 Tortoise 模型：``mc_ac_node_sessions`` 由控制面
     （``node_server``）注册，数据进程**故意**不注册它（见 user_platform/database.py
@@ -768,7 +773,10 @@ async def list_environment_sessions(user_id: str, env_id: str) -> list[dict]:
     ``node_client/session_bindings.py`` 同款，走共享池读。
     """
     row = await get_environment(user_id, env_id)
-    return await _read_env_sessions(str(row.id))
+    limit = max(1, min(int(limit or 50), 200))
+    offset = max(0, int(offset or 0))
+    sessions, total = await _read_env_sessions(str(row.id), limit=limit, offset=offset)
+    return {"sessions": sessions, "total": total}
 
 
 def _affected_rowcount(tag: str) -> int:
@@ -809,18 +817,44 @@ def _session_display_name(platform_name: str, title: str, session_id: str) -> st
     return f"会话 {str(session_id)[:8]}"
 
 
-async def _read_env_sessions(env_id: str) -> list[dict]:
-    """按 env_id 读会话账本（raw SQL）。池不可用时返回空列表。"""
+def _iso_time(value) -> str | None:
+    """时间列统一成 ISO 串。asyncpg 给 datetime，sqlite/别的驱动可能直接给
+    字符串——展示层只认字符串，别让调用方猜。"""
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+async def _read_env_sessions(
+    env_id: str, *, limit: int | None = None, offset: int = 0
+) -> tuple[list[dict], int]:
+    """按 env_id 读会话账本（raw SQL），返回（当前页, 该环境总数）。
+
+    分页在 SQL 里做：列表只在滚动到时多拉一页，不给整表。池不可用时返回空列表。
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
-        return []
+        return [], 0
     async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT session_id, provider, status, updated_at, title, platform_name, task_id "
-            "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC",
-            env_id,
+        total = await conn.fetchval(
+            "SELECT COUNT(*) FROM mc_ac_node_sessions WHERE env_id=$1", env_id
         )
+        if limit is None:
+            rows = await conn.fetch(
+                "SELECT session_id, provider, status, updated_at, title, platform_name, "
+                " task_id, last_activity_at "
+                "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC",
+                env_id,
+            )
+        else:
+            rows = await conn.fetch(
+                "SELECT session_id, provider, status, updated_at, title, platform_name, "
+                " task_id, last_activity_at "
+                "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC "
+                "LIMIT $2 OFFSET $3",
+                env_id, int(limit), int(offset),
+            )
     out = []
     for r in rows:
         # NULL 容错：这两列若由控制面先建（它按模型加列、写的是 NULL），读出来是
@@ -828,6 +862,7 @@ async def _read_env_sessions(env_id: str) -> list[dict]:
         title = str(r["title"] or "").strip()
         platform_name = str(r["platform_name"] or "").strip()
         session_id = str(r["session_id"])
+        activity = r["last_activity_at"]
         out.append({
             "session_id": session_id,
             "provider": str(r["provider"] or ""),
@@ -837,11 +872,14 @@ async def _read_env_sessions(env_id: str) -> list[dict]:
             "platform_name": platform_name,
             "display_name": _session_display_name(platform_name, title, session_id),
             "status": "running" if str(r["status"] or "").lower() in ("running", "active") else "ended",
-            "synced_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            "synced_at": _iso_time(r["updated_at"]),
+            # 会话在节点上最后一次活动的时间（编辑器记录里最后一条的时间）——列表
+            # 展示的是它，不是"行什么时候被对账过"。控制面派发、还没被对账的行为空。
+            "last_activity_at": _iso_time(activity),
             # 非空 = 这条已被二次同步成平台任务，页面据此决定行点击是跳转还是弹采用框。
             "task_id": str(r["task_id"] or "").strip(),
         })
-    return out
+    return out, int(total or 0)
 
 
 async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
@@ -903,22 +941,41 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
             #
             # ``platform_name`` 明确不进 INSERT 的值（给 ''）也绝不进 SET：那是用户
             # 在平台起的名字，写者只有改名接口。对账只拥有 ``title``。
+            #
+            # ``last_activity_at`` 是节点报的**会话最后一次活动**（编辑器记录里最后
+            # 一条的时间），不是"行什么时候被碰的"（那是 updated_at，派发也会写）。
+            # 列表页展示的就是它。节点没给（旧扫描命令）就留 NULL。
             title = _clean_session_title(str(item.get("title") or ""))
+            try:
+                activity_epoch = int(item.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                activity_epoch = 0
+            activity = (
+                datetime.fromtimestamp(activity_epoch, tz=timezone.utc)
+                if activity_epoch > 0 else None
+            )
             tag = await conn.execute(
                 "INSERT INTO mc_ac_node_sessions "
                 "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
                 " provider, model, mode, status, env_id, title, platform_name, "
-                " applied_revision, effective_revision, created_at, updated_at) "
+                " applied_revision, effective_revision, created_at, updated_at, "
+                " last_activity_at) "
                 "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, $6, '', "
-                " 0, 0, $7, $7) "
+                " 0, 0, $7, $7, $8) "
                 "ON CONFLICT (session_id) DO UPDATE "
                 "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
-                "    title=EXCLUDED.title, status='running', updated_at=$7 "
+                "    title=EXCLUDED.title, status='running', updated_at=$7, "
+                "    last_activity_at=EXCLUDED.last_activity_at "
                 "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
                 "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id "
-                "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title",
+                "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title "
+                # 只有时间变新了也要写：同一会话持续在聊，标题/状态都没动，
+                # 不加这条对账就会把"最新活动时间"冻在第一次写入的那一刻。
+                "   OR mc_ac_node_sessions.last_activity_at IS DISTINCT "
+                "      FROM EXCLUDED.last_activity_at",
                 session_id, row.node_id, str(row.project_id or ""),
                 str(item.get("provider") or provider or ""), env_key, title, now,
+                activity,
             )
             changed += _affected(tag)
         # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
@@ -941,7 +998,13 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
         tag = await conn.execute(stale_sql, *stale_params)
         changed += _affected(tag)
 
-    return {"sessions": await _read_env_sessions(env_key), "changed": changed}
+    sessions, total = await _read_env_sessions(env_key, limit=50, offset=0)
+    return {
+        # 返回第一页（重列后页面回到顶部是自然的）+ 总数，让页脚一次就对。
+        "sessions": sessions,
+        "total": total,
+        "changed": changed,
+    }
 
 
 async def get_session_transcript(
@@ -1047,7 +1110,7 @@ async def rename_environment_session(
         )
     if _affected_rowcount(tag) == 0:
         raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
-    sessions = await _read_env_sessions(env_key)
+    sessions, _ = await _read_env_sessions(env_key)
     for item in sessions:
         if item["session_id"] == session_key:
             return item
