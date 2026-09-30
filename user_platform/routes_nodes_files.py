@@ -1188,32 +1188,128 @@ def _wrap_text(text: str) -> bool:
     )
 
 
+def _tool_step_summary(tool_name: str, tool_input) -> str | None:
+    """卡片副标题——运行时 ``toolStepSummary``（runners/claude.ts）的 Python 同款。
+
+    词表必须与那边一致：预览卡片的标题行和任务页长得一样靠的就是它（模型的
+    description、操作对象的路径/命令/正则）。改这里先改那边，别单方面加词。
+    """
+    if not isinstance(tool_input, dict):
+        return None
+
+    def _s(value) -> str:
+        return value if isinstance(value, str) else ""
+
+    description = _s(tool_input.get("description"))
+    if description:
+        return description
+    path = _s(tool_input.get("file_path")) or _s(tool_input.get("notebook_path"))
+    pattern = _s(tool_input.get("pattern"))
+    if tool_name in ("Read", "Edit", "MultiEdit", "Write", "NotebookEdit"):
+        return path or None
+    if tool_name == "Bash":
+        return _s(tool_input.get("command")) or None
+    if tool_name in ("Grep", "Glob"):
+        return (f"{pattern} · {path}" if pattern and path else pattern) or None
+    if tool_name == "WebFetch":
+        return _s(tool_input.get("url")) or None
+    if tool_name == "WebSearch":
+        return _s(tool_input.get("query")) or None
+    if tool_name == "Task":
+        return _s(tool_input.get("description")) or None
+    return None
+
+
+def _msg_item(item_id, item_type: str, text: str, ts: int | None, event_kind: str) -> dict:
+    """对话/思考条目——任务持久化层的规范形状（task_service 写 user_input、
+    运行时发 agent_message/reasoning 的同一套字段）。"""
+    item = {
+        "id": str(item_id), "type": item_type, "text": text,
+        "logical_event_id": str(item_id), "event_kind": event_kind,
+        "phase": "complete", "status": "done", "created_at": ts,
+    }
+    if item_type == "user_input":
+        # user_input 在持久化层是极简三件套（{id, type, text}），renderer 只吃
+        # 这三个；保持和写入侧一致、少即是多。
+        item.pop("logical_event_id")
+        item.pop("event_kind")
+        item.pop("phase")
+        item.pop("status")
+    return item
+
+
+def _tool_item(
+    tool_id: str,
+    *,
+    title: str,
+    phase: str,
+    status: str,
+    tool_input=None,
+    output=None,
+    summary: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """工具调用条目（开帧或闭帧）。
+
+    与运行时 ``claudeMessageToItems`` 同构：开帧带 title/input/status=running，
+    闭帧稀疏但**必须**带 title/tool_name/logical_event_id（错过开帧的下游消费者
+    才能路由）；错误闭帧 phase=error、status=failed。
+    """
+    item = {
+        "id": str(tool_id), "type": "tool_call",
+        "title": title, "tool_name": title,
+        "logical_event_id": str(tool_id), "event_kind": "tool",
+        "phase": phase, "status": status, "created_at": ts,
+    }
+    if tool_input is not None:
+        item["input"] = tool_input
+    # output 保持**原样**（字符串或内容块数组）——运行时就存 rawBlock.content，
+    # 前端 outputText()/buildToolMeta 两边都吃得下；空值不发，免得闭帧把开帧的
+    # 已有字段盖成空（mergeItems 只跳过 None 与空串，不跳过空数组）。
+    if output is not None and output != "" and output != [] and output != {}:
+        item["output"] = output
+    if summary:
+        item["summary"] = summary
+    return item
+
+
 def _parse_transcript_lines(
     raw: str, limit: int, provider: str = "claude"
 ) -> tuple[list[dict], bool]:
-    """把会话记录解析成**与任务事件同形状**的条目（``NormalizedItem``）。
+    """把会话记录解析成**任务管线吃的规范条目**（NormalizedItem）。
+
+    「规范」不是"我看着差不多"，而是逐字段对齐那两个权威生产者：节点运行时
+    ``runners/claude.ts`` 的 ``claudeMessageToItems``（实时帧）与
+    ``task_service``/``task_message_store`` 的持久化条目（回放帧）。词表：
+
+    * ``type``：``user_input`` / ``agent_message`` / ``reasoning`` / ``tool_call``
+    * ``status``：**``running`` / ``done`` / ``failed``**（运行时的 SDK 词汇；
+      前端 ``mapStatus`` 才翻译成 ``in_progress``/``completed``——别直接写后者）
+    * ``logical_event_id`` / ``event_kind``(``message``/``reasoning``/``tool``) /
+      ``phase``(``start``/``complete``/``error``) / ``tool_name``：路由与合并用的
+      canonical 字段，稀疏闭帧也必须带
+    * 工具 id 用**裸 id**（``tool_use_id`` / ``call_id`` / ``callID``），不自己加
+      前缀；开帧与闭帧同 id，由 ``reduceItems`` 按 id 并成一张卡
+    * ``summary``：``_tool_step_summary``（运行时同名函数的 Python 同款）
 
     为什么不是 ``{role,text}`` 那种简化形状：详情页要和任务详情**长得一样**（工具卡
     能展开、有输入输出），而任务那侧已经有整套渲染（``reduceItems`` +
     ``itemToRootMessage`` + ``TimelineRow``/``MessageBody``）。这里直接产出它吃的
     形状，前端不用再写一层映射。
 
-    条目类型：``user_input`` / ``agent_message`` / ``reasoning`` / ``tool_call``。
-    工具调用与它的结果**共用同一个 id**（``tool-<id>``）：前端 reducer 靠 id 把后到
-    的结果并到先到的调用上——这正是运行时线上那套帧的约定。
-
     规格差异（本机三家真实会话都核对过）：
 
     * **claude**：一行一事件，顶层 ``type=user|assistant``，content 是块数组
-      （text / thinking / tool_use / tool_result）。``isSidechain`` 是子代理线程，
-      不进主对话。
+      （text / thinking / tool_use / tool_result）；消息 id 用 ``uuid:index``
+      （运行时同款）。``isSidechain`` 是子代理线程，不进主对话。
     * **codex**：两代格式并存——老版对话在 ``event_msg`` 的 ``payload.type``
       （user_message / agent_message），新版只有 ``response_item`` 的 message
       （role=user/assistant；developer 是注入指令）。同一条两边都落一份且成对
       相邻，按相邻文本去重。工具是 function_call / function_call_output（外加
       apply_patch 走的 custom_tool_call*，都靠 ``call_id`` 配对）。
     * **opencode**：由 node:sqlite 出每行 ``role<TAB>type<TAB>base64(part json)``
-      ——base64 是因为 part 的 JSON 里有换行，会破坏行协议。
+      ——base64 是因为 part 的 JSON 里有换行，会破坏行协议。DB 里一个 tool part
+      就是终态，故发**单条**完整条目（开帧字段 + output），不拆两帧。
 
     ``tail`` 按行截，首行可能是半条 JSON——解析失败跳过。返回 (items, truncated)。
     """
@@ -1228,6 +1324,9 @@ def _parse_transcript_lines(
         seen_more = True
     counter = [0]
     last_src, last_text = "", ""  # codex 双格式成对落盘的相邻去重锚点
+    # 工具名表：闭帧（tool_result / function_call_output）只有 id，名字从开帧
+    # 恢复——运行时同理（toolNamesById），闭帧缺名字就成了无标题空卡。
+    tool_names: dict[str, str] = {}
 
     def _codex_dup(src: str, text: str) -> bool:
         """codex 新老格式各记一次同一条消息且成对相邻：文本相同、来源不同 = 另一半
@@ -1260,32 +1359,38 @@ def _parse_transcript_lines(
             ts = _transcript_epoch(part.get("time") or part.get("time_created"))
             if ts is None and len(parts) > 3 and parts[3].strip().isdigit():
                 ts = int(parts[3].strip())
+            item_id = str(part.get("id") or "").strip()
             if ptype == "text":
                 text = str(part.get("text") or "").strip()
                 if _wrap_text(text):
                     continue
-                _push({
-                    "type": "user_input" if role == "user" else "agent_message",
-                    "text": text, "created_at": ts,
-                })
+                _push(_msg_item(
+                    item_id or counter[0],
+                    "user_input" if role == "user" else "agent_message",
+                    text, ts, "message",
+                ))
             elif ptype == "reasoning":
                 text = str(part.get("text") or "").strip()
                 if text:
-                    _push({"type": "reasoning", "text": text, "created_at": ts})
+                    _push(_msg_item(item_id or counter[0], "reasoning", text, ts, "reasoning"))
             elif ptype == "tool":
+                # DB 里一个 part 就是终态 → 单条完整条目（不拆开帧/闭帧）。
                 state = part.get("state") if isinstance(part.get("state"), dict) else {}
-                status = str(state.get("status") or "")
-                output = state.get("output")
-                _push({
-                    "id": "tool-%s" % (part.get("callID") or part.get("id") or counter[0]),
-                    "type": "tool_call",
-                    "title": str(part.get("tool") or ""),
-                    "input": state.get("input"),
-                    "summary": str(state.get("title") or "") or None,
-                    "output": output if output not in (None, "") else None,
-                    "status": "in_progress" if status in ("pending", "running", "") else "completed",
-                    "created_at": ts,
-                })
+                db_status = str(state.get("status") or "")
+                status = {"completed": "done", "error": "failed"}.get(db_status, "running")
+                tool_input = state.get("input")
+                title = str(part.get("tool") or "")
+                _push(_tool_item(
+                    str(part.get("callID") or part.get("id") or counter[0]),
+                    title=title, phase="complete" if status == "done" else "start",
+                    status=status, tool_input=tool_input,
+                    output=state.get("output"),
+                    # opencode 自带的 state.title 是它的一步说明；缺了再按 claude
+                    # 词表推（小写工具名会落空，回落到卡片默认标题）。
+                    summary=str(state.get("title") or "")
+                    or _tool_step_summary(title, tool_input),
+                    ts=ts,
+                ))
             continue
 
         try:
@@ -1309,23 +1414,25 @@ def _parse_transcript_lines(
                 if inner in ("user_message", "agent_message"):
                     text = str(payload.get("message") or "").strip()
                     if not _wrap_text(text) and not _codex_dup("ev", text):
-                        _push({
-                            "type": "user_input" if inner == "user_message" else "agent_message",
-                            "text": text, "created_at": ts,
-                        })
+                        _push(_msg_item(
+                            counter[0],
+                            "user_input" if inner == "user_message" else "agent_message",
+                            text, ts, "message",
+                        ))
                 elif inner == "agent_reasoning":
                     text = str(payload.get("text") or "").strip()
                     if text and not _codex_dup("ev", text):
-                        _push({"type": "reasoning", "text": text, "created_at": ts})
+                        _push(_msg_item(counter[0], "reasoning", text, ts, "reasoning"))
             elif top == "response_item":
                 if inner == "message" and str(payload.get("role") or "") in ("user", "assistant"):
                     # developer/system role 是注入的指令（permissions/skills），不进对话流
                     text = str(_transcript_text(payload.get("content")) or "").strip()
                     if not _wrap_text(text) and not _codex_dup("ri", text):
-                        _push({
-                            "type": "user_input" if payload.get("role") == "user" else "agent_message",
-                            "text": text, "created_at": ts,
-                        })
+                        _push(_msg_item(
+                            counter[0],
+                            "user_input" if payload.get("role") == "user" else "agent_message",
+                            text, ts, "message",
+                        ))
                 elif inner == "reasoning":
                     text = str(
                         _transcript_text(payload.get("content"))
@@ -1333,7 +1440,7 @@ def _parse_transcript_lines(
                         or ""
                     ).strip()
                     if text and not _codex_dup("ri", text):
-                        _push({"type": "reasoning", "text": text, "created_at": ts})
+                        _push(_msg_item(counter[0], "reasoning", text, ts, "reasoning"))
                 elif inner in ("function_call", "custom_tool_call"):
                     call_id = str(payload.get("call_id") or "")
                     if inner == "function_call":
@@ -1346,21 +1453,35 @@ def _parse_transcript_lines(
                                 parsed = {"arguments": args}
                     else:  # custom_tool_call（apply_patch 等）：input 是原样文本
                         parsed = {"input": payload.get("input")}
-                    _push({
-                        "id": "tool-%s" % (call_id or counter[0]), "type": "tool_call",
-                        "title": str(payload.get("name") or ""),
-                        "input": parsed,
-                        "status": "completed" if payload.get("status") == "completed"
-                        else "in_progress",
-                        "created_at": ts,
-                    })
+                    tool_name = str(payload.get("name") or "")
+                    if call_id:
+                        tool_names[call_id] = tool_name
+                    # custom_tool_call 自带终态（status=completed）→ 直接发 done/
+                    # complete；function_call 无终态标记 → running/start。
+                    done = payload.get("status") == "completed"
+                    _push(_tool_item(
+                        call_id or counter[0],
+                        title=tool_name,
+                        phase="complete" if done else "start",
+                        status="done" if done else "running",
+                        tool_input=parsed,
+                        # function_call 的 arguments 解析失败时是 {"arguments": ...}
+                        # 这种包装 dict，词表推不出 summary 就落 None。
+                        summary=_tool_step_summary(tool_name, parsed)
+                        if isinstance(parsed, dict) and "input" not in parsed else None,
+                        ts=ts,
+                    ))
                 elif inner in ("function_call_output", "custom_tool_call_output"):
                     call_id = str(payload.get("call_id") or "")
-                    _push({
-                        "id": "tool-%s" % (call_id or counter[0]), "type": "tool_call",
-                        "output": _transcript_text(payload.get("output")) or None,
-                        "status": "completed", "created_at": ts,
-                    })
+                    _push(_tool_item(
+                        call_id or counter[0],
+                        # 闭帧必须带名字（错过开帧的消费者才能路由）——运行时从
+                        # toolNamesById 恢复，这里同款。
+                        title=tool_names.get(call_id, ""), phase="complete",
+                        status="done",
+                        output=_transcript_text(payload.get("output")) or None,
+                        ts=ts,
+                    ))
             continue
 
         # ── claude（默认） ──
@@ -1372,39 +1493,60 @@ def _parse_transcript_lines(
         message = obj.get("message")
         if not isinstance(message, dict):
             continue
+        # 运行时用 uuid:index 作消息块 id（同一 assistant 帧里 text/thinking 多块
+        # 要互不撞）。jsonl 顶层就有 uuid，取来复用——和 claude.ts 的 id 同源。
+        msg_uuid = str(obj.get("uuid") or "")
         content = message.get("content")
         blocks = content if isinstance(content, list) else (
             [{"type": "text", "text": content}] if isinstance(content, str) else []
         )
-        for block in blocks:
+        for index, block in enumerate(blocks):
             if not isinstance(block, dict):
                 continue
             btype = str(block.get("type") or "")
+            block_id = f"{msg_uuid}:{index}" if msg_uuid else counter[0]
             if btype == "text":
                 text = str(block.get("text") or "").strip()
                 if _wrap_text(text):
                     continue
-                _push({
-                    "type": "user_input" if top == "user" else "agent_message",
-                    "text": text, "created_at": ts,
-                })
+                _push(_msg_item(
+                    block_id,
+                    "user_input" if top == "user" else "agent_message",
+                    text, ts, "message",
+                ))
             elif btype == "thinking":
                 text = str(block.get("thinking") or "").strip()
                 if text:
-                    _push({"type": "reasoning", "text": text, "created_at": ts})
+                    _push(_msg_item(block_id, "reasoning", text, ts, "reasoning"))
             elif btype == "tool_use":
-                _push({
-                    "id": "tool-%s" % (block.get("id") or counter[0]), "type": "tool_call",
-                    "title": str(block.get("name") or ""),
-                    "input": block.get("input"), "status": "in_progress", "created_at": ts,
-                })
+                tool_id = str(block.get("id") or block_id)
+                tool_name = str(block.get("name") or "")
+                if tool_id:
+                    tool_names[tool_id] = tool_name
+                tool_input = block.get("input")
+                if not isinstance(tool_input, dict):
+                    tool_input = {}
+                _push(_tool_item(
+                    tool_id, title=tool_name, phase="start", status="running",
+                    tool_input=tool_input,
+                    summary=_tool_step_summary(tool_name, tool_input),
+                    ts=ts,
+                ))
             elif btype == "tool_result":
-                _push({
-                    "id": "tool-%s" % (block.get("tool_use_id") or counter[0]),
-                    "type": "tool_call",
-                    "output": _transcript_text(block.get("content")) or None,
-                    "status": "completed", "created_at": ts,
-                })
+                tool_id = str(block.get("tool_use_id") or "")
+                if not tool_id:
+                    continue  # 没法配对的开帧，丢了它（合并对不上也没法渲染）
+                is_error = block.get("is_error") is True
+                _push(_tool_item(
+                    tool_id,
+                    # 闭帧名字从开帧恢复——运行时用 toolNamesById 同款
+                    title=tool_names.get(tool_id, ""),
+                    phase="error" if is_error else "complete",
+                    status="failed" if is_error else "done",
+                    # 原样 content（字符串或块数组），运行时不拍平
+                    output=block.get("content"),
+                    ts=ts,
+                ))
 
     if len(out) > limit:
         out = out[-limit:]

@@ -381,13 +381,24 @@ def test_parse_transcript_codex_reads_event_msg_not_top_level():
     ]
     items, trunc = parse("\n".join(lines), 60, "codex")
     # 对话在 event_msg 里（顶层 type 不是 role），工具是 response_item 的
-    # call/function_call_output——靠 call_id 配成同一张卡。
+    # call/function_call_output——靠 call_id 配成同一张卡。词表对齐运行时：
+    # status=running/done，工具 id 用裸 call_id，event_kind/phase/tool_name 齐全。
     assert [i["type"] for i in items] == ["user_input", "agent_message", "tool_call", "tool_call"]
-    assert items[0]["text"] == "帮我查个 bug"
-    assert items[0]["id"] != items[2]["id"]
-    assert items[2]["id"] == items[3]["id"] == "tool-call_1"
-    assert items[2]["input"] == {"cmd": "ls"} and items[2]["status"] == "in_progress"
-    assert items[3]["output"] == "a.txt" and items[3]["status"] == "completed"
+    assert items[0] == {
+        "id": "0", "type": "user_input", "text": "帮我查个 bug", "created_at": None,
+    }
+    assert items[2]["id"] == items[3]["id"] == "call_1"  # 裸 id，无前缀
+    assert items[2] == {
+        "id": "call_1", "type": "tool_call", "title": "shell", "tool_name": "shell",
+        "logical_event_id": "call_1", "event_kind": "tool", "phase": "start",
+        "status": "running", "input": {"cmd": "ls"}, "created_at": None,
+    }
+    # 闭帧稀疏，但名字从开帧 tool_names 表恢复、canonical 字段齐全
+    assert items[3] == {
+        "id": "call_1", "type": "tool_call", "title": "shell", "tool_name": "shell",
+        "logical_event_id": "call_1", "event_kind": "tool", "phase": "complete",
+        "output": "a.txt", "status": "done", "created_at": None,
+    }
     assert trunc is False
 
 
@@ -425,9 +436,16 @@ def test_parse_transcript_codex_new_format_response_item_only():
         "user_input", "agent_message", "reasoning", "tool_call", "tool_call",
     ]
     assert items[0]["text"] == "1.1111"
-    assert items[3]["id"] == items[4]["id"] == "tool-call_p1"
-    assert items[3]["title"] == "apply_patch" and items[3]["input"] == {"input": "*** Begin Patch\n..."}
-    assert items[4]["output"] == "done" and items[4]["status"] == "completed"
+    assert items[3]["id"] == items[4]["id"] == "call_p1"
+    # custom_tool_call 自带终态 → 开帧即 complete/done
+    assert items[3] == {
+        "id": "call_p1", "type": "tool_call", "title": "apply_patch",
+        "tool_name": "apply_patch", "logical_event_id": "call_p1",
+        "event_kind": "tool", "phase": "complete", "status": "done",
+        "input": {"input": "*** Begin Patch\n..."}, "created_at": None,
+    }
+    assert items[4]["output"] == "done" and items[4]["status"] == "done"
+    assert items[4]["title"] == "apply_patch"   # 闭帧名字从开帧恢复
 
 
 def test_parse_transcript_codex_dual_format_pairs_dedup():
@@ -464,7 +482,7 @@ def test_parse_transcript_codex_dual_format_pairs_dedup():
     ]
 
 
-
+def test_parse_transcript_opencode_base64_rows():
     """opencode 走 node:sqlite 出 `role<TAB>type<TAB>base64(part json)<TAB>ts`：
     part 的 JSON 里有换行，不 base64 会把行协议拆碎。"""
     import base64
@@ -503,10 +521,12 @@ def test_parse_transcript_opencode_tool_row_builds_card():
     line = "assistant\ttool\t%s\t1789000060" % base64.b64encode(
         json.dumps(part).encode("utf-8")).decode()
     items, _ = parse(line, 60, "opencode")
+    # opencode 一个 tool part 就是终态 → 单条完整条目，status=running/done/failed。
     assert items == [{
-        "id": "tool-c1", "type": "tool_call", "title": "bash",
-        "input": {"cmd": "ls"}, "summary": None, "output": "a.txt",
-        "status": "completed", "created_at": 1789000060,
+        "id": "c1", "type": "tool_call", "title": "bash", "tool_name": "bash",
+        "logical_event_id": "c1", "event_kind": "tool", "phase": "complete",
+        "status": "done", "input": {"cmd": "ls"}, "output": "a.txt",
+        "created_at": 1789000060,
     }]
 
 
@@ -533,17 +553,28 @@ def test_parse_transcript_claude_blocks_and_wrappers():
         json.dumps({"type": "last-prompt", "lastPrompt": "不是对话"}),
     ]
     items, _ = parse("\n".join(lines), 60, "claude")
-    # 产出任务同款 NormalizedItem：文本/思考/工具调用各自成条，
-    # 工具结果与调用共用 tool-<id>——前端 reducer 据此并成一张卡。
+    # 产出任务规范 NormalizedItem：消息块 id 用 uuid:index（运行时同源），
+    # status 是 SDK 词汇 running/done/failed，工具结果与调用共用裸 tool_use_id。
     assert [i["type"] for i in items] == [
         "user_input", "reasoning", "agent_message", "tool_call", "tool_call",
     ]
-    assert items[0]["text"] == "真实提问"
-    assert items[0]["created_at"] == 1790762400          # ISO → epoch 秒
+    assert items[0] == {"id": "0", "type": "user_input", "text": "真实提问",
+                        "created_at": 1790762400}   # ISO → epoch 秒
     assert items[2]["text"] == "正文"
-    assert items[3]["id"] == items[4]["id"] == "tool-tu_1"
-    assert items[3]["title"] == "Read" and items[3]["status"] == "in_progress"
-    assert items[4]["output"] == "文件内容" and items[4]["status"] == "completed"
+    assert items[3]["id"] == items[4]["id"] == "tu_1"   # 裸 id
+    # 开帧：canonical 字段 + summary（Read 的词表是 file_path）
+    assert items[3] == {
+        "id": "tu_1", "type": "tool_call", "title": "Read", "tool_name": "Read",
+        "logical_event_id": "tu_1", "event_kind": "tool", "phase": "start",
+        "status": "running", "input": {"file_path": "a.py"},
+        "summary": "a.py", "created_at": 1790762405,
+    }
+    # 闭帧：稀疏但带名字与 canonical 字段；错误结果走 phase=error/status=failed
+    assert items[4] == {
+        "id": "tu_1", "type": "tool_call", "title": "Read", "tool_name": "Read",
+        "logical_event_id": "tu_1", "event_kind": "tool", "phase": "complete",
+        "output": "文件内容", "status": "done", "created_at": None,
+    }
 
 
 def test_session_transcript_command_opencode_sql_is_base64():

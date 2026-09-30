@@ -773,9 +773,12 @@ async def test_get_session_transcript_returns_items_for_task_renderer(tortoise_d
 
     out = await env_service.get_session_transcript(user_id, env["id"], "sid-1")
     assert "items" in out and "messages" not in out
+    # 规范条目 = 运行时 claudeMessageToItems 同源字段：status 是 SDK 词汇 done，
+    # 带 logical_event_id/event_kind/phase，前端 itemToRootMessage 直接吃。
     assert out["items"] == [{
-        "id": "t0", "type": "agent_message", "text": "你好",
-        "created_at": 1790762400,
+        "id": "0", "type": "agent_message", "text": "你好",
+        "logical_event_id": "0", "event_kind": "message",
+        "phase": "complete", "status": "done", "created_at": 1790762400,
     }]
     assert out["session"]["has_history"] is True
 
