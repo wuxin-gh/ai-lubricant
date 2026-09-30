@@ -369,32 +369,145 @@ def test_parse_transcript_codex_reads_event_msg_not_top_level():
                     "payload": {"type": "user_message", "message": "帮我查个 bug"}}),
         json.dumps({"timestamp": "T3", "type": "event_msg",
                     "payload": {"type": "agent_message", "message": "找到了，在这里"}}),
-        json.dumps({"timestamp": "T4", "type": "response_item",
-                    "payload": {"type": "message", "role": "developer",
-                                "content": [{"type": "input_text",
-                                             "text": "<permissions instructions>xxx"}]}}),  # 工具流，跳
+        json.dumps({"timestamp": "T4", "type": "event_msg",
+                    "payload": {"type": "agent_message",
+                                "message": "<permissions instructions>xxx"}}),   # 包装，跳
+        json.dumps({"timestamp": "T5", "type": "response_item",
+                    "payload": {"type": "function_call", "call_id": "call_1",
+                                "name": "shell", "arguments": '{"cmd":"ls"}'}}),
+        json.dumps({"timestamp": "T6", "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": "call_1",
+                                "output": "a.txt"}}),
     ]
-    msgs, trunc = parse("\n".join(lines), 60, "codex")
-    assert [m["role"] for m in msgs] == ["user", "assistant"]
-    assert msgs[0]["text"] == "帮我查个 bug"
-    assert msgs[0]["time"] == "T2"
+    items, trunc = parse("\n".join(lines), 60, "codex")
+    # 对话在 event_msg 里（顶层 type 不是 role），工具是 response_item 的
+    # call/function_call_output——靠 call_id 配成同一张卡。
+    assert [i["type"] for i in items] == ["user_input", "agent_message", "tool_call", "tool_call"]
+    assert items[0]["text"] == "帮我查个 bug"
+    assert items[0]["id"] != items[2]["id"]
+    assert items[2]["id"] == items[3]["id"] == "tool-call_1"
+    assert items[2]["input"] == {"cmd": "ls"} and items[2]["status"] == "in_progress"
+    assert items[3]["output"] == "a.txt" and items[3]["status"] == "completed"
     assert trunc is False
 
 
-def test_parse_transcript_opencode_tsv():
+def test_parse_transcript_codex_new_format_response_item_only():
+    """2026-09 起的新版 codex 不再写 event_msg user/agent_message，对话只在
+    response_item message 里；注入内容（AGENTS.md / environment_context /
+    turn_aborted、developer role）必须滤掉。"""
+    import json
+
     from user_platform.routes_nodes_files import _parse_transcript_lines as parse
 
-    stdout = (
-        "user\t第一个问题\t1789000000\n"
-        "assistant\t第一段回答\n"          # 无 ts 列也要能解
-        "bogus\t不该出现\n"
-        "assistant\t\n"                    # 空正文丢掉
-    )
-    msgs, _ = parse(stdout, 60, "opencode")
-    assert [(m["role"], m["text"]) for m in msgs] == [
-        ("user", "第一个问题"), ("assistant", "第一段回答"),
+    def msg(role: str, text: str) -> str:
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text",
+                         "text": text}]}})
+
+    lines = [
+        msg("developer", "<permissions instructions>xxx"),
+        msg("user", "# AGENTS.md instructions\n\n<INSTRUCTIONS>注入的指令</INSTRUCTIONS>"),
+        msg("user", "<environment_context>\n  <cwd>D:\\code\\x</cwd>\n</environment_context>"),
+        msg("user", "1.1111"),
+        msg("assistant", "2.2222"),
+        json.dumps({"timestamp": "T1", "type": "response_item", "payload": {
+            "type": "reasoning", "summary": [],
+            "content": [{"type": "reasoning_text", "text": "先想一下"}]}}),
+        json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "call_id": "call_p1", "name": "apply_patch",
+            "status": "completed", "input": "*** Begin Patch\n..."}}),
+        json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "call_id": "call_p1", "output": "done"}}),
     ]
-    assert msgs[0]["time"] == "1789000000"
+    items, _ = parse("\n".join(lines), 60, "codex")
+    assert [i["type"] for i in items] == [
+        "user_input", "agent_message", "reasoning", "tool_call", "tool_call",
+    ]
+    assert items[0]["text"] == "1.1111"
+    assert items[3]["id"] == items[4]["id"] == "tool-call_p1"
+    assert items[3]["title"] == "apply_patch" and items[3]["input"] == {"input": "*** Begin Patch\n..."}
+    assert items[4]["output"] == "done" and items[4]["status"] == "completed"
+
+
+def test_parse_transcript_codex_dual_format_pairs_dedup():
+    """老格式同一句话在 response_item 与 event_msg 各落一次（user: RI→EV，
+    assistant: EV→RI），成对相邻；两条相同但隔开的提问则都要保留。"""
+    import json
+
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    def ri(role: str, text: str) -> str:
+        return json.dumps({"type": "response_item", "payload": {
+            "type": "message", "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text",
+                         "text": text}]}})
+
+    lines = [
+        ri("user", "介绍下自己"),
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                                                     "message": "介绍下自己"}}),
+        json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                                                     "message": "好的"}}),
+        ri("assistant", "好的"),
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                                                     "message": "<turn_aborted>\n中断了</turn_aborted>"}}),
+        ri("user", "继续"),
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "继续"}}),
+        ri("user", "继续"),      # 用户又发了一次「继续」——上一条不是它的重复对，保留
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "继续"}}),
+    ]
+    items, _ = parse("\n".join(lines), 60, "codex")
+    assert [(i["type"], i["text"]) for i in items] == [
+        ("user_input", "介绍下自己"), ("agent_message", "好的"),
+        ("user_input", "继续"), ("user_input", "继续"),
+    ]
+
+
+
+    """opencode 走 node:sqlite 出 `role<TAB>type<TAB>base64(part json)<TAB>ts`：
+    part 的 JSON 里有换行，不 base64 会把行协议拆碎。"""
+    import base64
+    import json
+
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    def row(role: str, ptype: str, part: dict, ts: int | None = None) -> str:
+        b64 = base64.b64encode(json.dumps(part, ensure_ascii=False).encode("utf-8")).decode()
+        cells = [role, ptype, b64] + ([str(ts)] if ts else [])
+        return "\t".join(cells)
+
+    lines = [
+        row("user", "text", {"text": "第一个问题"}, 1789000000),
+        row("assistant", "text", {"text": "第一段回答"}),        # 无 ts 列也要能解
+        row("bogus", "text", {"text": "不该出现"}),              # 非 user/assistant 丢掉
+        row("assistant", "text", {"text": "  "}),                # 空正文丢掉
+        row("assistant", "text", {"text": "<system-reminder>提示</system-reminder>"}),  # 包装
+    ]
+    items, _ = parse("\n".join(lines), 60, "opencode")
+    assert [(i["type"], i.get("text")) for i in items] == [
+        ("user_input", "第一个问题"), ("agent_message", "第一段回答"),
+    ]
+    assert items[0]["created_at"] == 1789000000
+    assert items[1]["created_at"] is None
+
+
+def test_parse_transcript_opencode_tool_row_builds_card():
+    import base64
+    import json
+
+    from user_platform.routes_nodes_files import _parse_transcript_lines as parse
+
+    part = {"tool": "bash", "callID": "c1",
+            "state": {"status": "completed", "input": {"cmd": "ls"}, "output": "a.txt"}}
+    line = "assistant\ttool\t%s\t1789000060" % base64.b64encode(
+        json.dumps(part).encode("utf-8")).decode()
+    items, _ = parse(line, 60, "opencode")
+    assert items == [{
+        "id": "tool-c1", "type": "tool_call", "title": "bash",
+        "input": {"cmd": "ls"}, "summary": None, "output": "a.txt",
+        "status": "completed", "created_at": 1789000060,
+    }]
 
 
 def test_parse_transcript_claude_blocks_and_wrappers():
@@ -403,20 +516,34 @@ def test_parse_transcript_claude_blocks_and_wrappers():
     from user_platform.routes_nodes_files import _parse_transcript_lines as parse
 
     lines = [
-        json.dumps({"type": "user", "message": {"content": "真实提问"}}),
+        json.dumps({"type": "user", "timestamp": "2026-09-30T10:00:00Z",
+                    "message": {"content": "真实提问"}}),
         json.dumps({"type": "user", "message": {"content": "<system-reminder>环境提示</system-reminder>"}}),
         json.dumps({"type": "assistant", "isSidechain": True,
                     "message": {"content": [{"type": "text", "text": "子代理话"}]}}),
-        json.dumps({"type": "assistant", "message": {"content": [
-            {"type": "thinking", "thinking": "思考块"},
-            {"type": "text", "text": "正文"},
-            {"type": "tool_use", "name": "Read"},
-        ]}}),
+        json.dumps({"type": "assistant", "timestamp": "2026-09-30T10:00:05Z",
+                    "message": {"content": [
+                        {"type": "thinking", "thinking": "思考块"},
+                        {"type": "text", "text": "正文"},
+                        {"type": "tool_use", "id": "tu_1", "name": "Read",
+                         "input": {"file_path": "a.py"}},
+                    ]}}),
+        json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "文件内容"}]}}),
         json.dumps({"type": "last-prompt", "lastPrompt": "不是对话"}),
     ]
-    msgs, _ = parse("\n".join(lines), 60, "claude")
-    assert [m["role"] for m in msgs] == ["user", "assistant"]
-    assert msgs[1]["text"] == "正文\n[调用工具 Read]"
+    items, _ = parse("\n".join(lines), 60, "claude")
+    # 产出任务同款 NormalizedItem：文本/思考/工具调用各自成条，
+    # 工具结果与调用共用 tool-<id>——前端 reducer 据此并成一张卡。
+    assert [i["type"] for i in items] == [
+        "user_input", "reasoning", "agent_message", "tool_call", "tool_call",
+    ]
+    assert items[0]["text"] == "真实提问"
+    assert items[0]["created_at"] == 1790762400          # ISO → epoch 秒
+    assert items[2]["text"] == "正文"
+    assert items[3]["id"] == items[4]["id"] == "tool-tu_1"
+    assert items[3]["title"] == "Read" and items[3]["status"] == "in_progress"
+    assert items[4]["output"] == "文件内容" and items[4]["status"] == "completed"
 
 
 def test_session_transcript_command_opencode_sql_is_base64():

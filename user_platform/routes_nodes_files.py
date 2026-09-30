@@ -687,7 +687,7 @@ def _session_transcript_command(
                 "$f=Get-ChildItem -LiteralPath " + _ps_literal(home + "\\.claude\\projects")
                 + " -Recurse -Filter " + _ps_literal(sid + ".jsonl")
                 + " -ErrorAction SilentlyContinue|Select-Object -First 1;"
-                "if($f){Get-Content -LiteralPath $f.FullName -Tail " + str(tail) + "}"
+                "if($f){Get-Content -LiteralPath $f.FullName -Encoding UTF8 -Tail " + str(tail) + "}"
             )
             return _powershell_command(body)
         if name == "codex":
@@ -695,20 +695,20 @@ def _session_transcript_command(
                 "$f=Get-ChildItem -LiteralPath " + _ps_literal(home + "\\.codex\\sessions")
                 + " -Recurse -Filter " + _ps_literal("*" + sid + ".jsonl")
                 + " -ErrorAction SilentlyContinue|Select-Object -First 1;"
-                "if($f){Get-Content -LiteralPath $f.FullName -Tail " + str(tail) + "}"
+                "if($f){Get-Content -LiteralPath $f.FullName -Encoding UTF8 -Tail " + str(tail) + "}"
             )
             return _powershell_command(body)
         if name == "opencode":
-            # SQL 走 base64 当 argv：PS 双引号串里嵌未转义 " 会让脚本提前终止
-            # （SQL 字面量 'role' 的引号撞上 "SELECT" 的引号，实测 char:309 报错）。
-            # base64 是唯一能穿过 shell/PS/node 三层转义的干净传法。
+            # SQL 与 DB 路径都走 base64/argv（PS 双引号串里嵌 SQL 的引号会让脚本
+            # 提前终止，实测 char:309）；每行输出 role<TAB>ptype<TAB>base64(part json)
+            # <TAB>ts —— part 的 JSON 里有换行，base64 才不会破坏行协议。
             import base64 as _b64
             sql = (
-                "SELECT json_extract(m.data,'$.role') r,"
-                "json_extract(p.data,'$.text') t "
+                "SELECT json_extract(m.data,'$.role') role,"
+                "json_extract(p.data,'$.type') ptype,"
+                "p.data AS pdata, p.time_created AS ts "
                 "FROM part p JOIN message m ON m.id=p.message_id "
                 "WHERE p.session_id=? "
-                "AND json_extract(p.data,'$.type') IN ('text','input_text','output_text') "
                 "ORDER BY p.time_created DESC LIMIT ?"
             )
             sql_b64 = _b64.b64encode(sql.encode("utf-8")).decode("ascii")
@@ -718,7 +718,10 @@ def _session_transcript_command(
                 "const d=new DatabaseSync(process.argv[1]);"
                 "try{const s=Buffer.from(process.argv[2],'base64').toString('utf8');"
                 "const rows=d.prepare(s).all(process.argv[3]," + str(tail) + ");"
-                "rows.reverse();for(const r of rows)if(r.t)console.log(r.r+'\t'+r.t)}catch(e){}\" "
+                "rows.reverse();"
+                "for(const r of rows){if(!r.pdata)continue;"
+                "const b=Buffer.from(String(r.pdata),'utf8').toString('base64');"
+                "console.log((r.role||'')+'\t'+(r.ptype||'')+'\t'+b+'\t'+Math.floor((r.ts||0)/1000))}}catch(e){}\" "
                 + _ps_literal(db_path) + " " + _ps_literal(sql_b64) + " " + _ps_literal(sid)
             )
             return _powershell_command(body)
@@ -733,11 +736,11 @@ def _session_transcript_command(
     elif name == "opencode":
         import base64 as _b64
         sql = (
-            "SELECT json_extract(m.data,'$.role') r,"
-            "json_extract(p.data,'$.text') t, p.time_created c "
+            "SELECT json_extract(m.data,'$.role') role,"
+            "json_extract(p.data,'$.type') ptype,"
+            "p.data AS pdata, p.time_created AS ts "
             "FROM part p JOIN message m ON m.id=p.message_id "
             "WHERE p.session_id=? "
-            "AND json_extract(p.data,'$.type') IN ('text','input_text','output_text') "
             "ORDER BY p.time_created DESC LIMIT ?"
         )
         sql_b64 = _b64.b64encode(sql.encode("utf-8")).decode("ascii")
@@ -747,7 +750,10 @@ def _session_transcript_command(
             "const d=new DatabaseSync(process.argv[1]);"
             "try{const s=Buffer.from(process.argv[2],'base64').toString('utf8');"
             "const rows=d.prepare(s).all(process.argv[3]," + str(tail) + ");"
-            'rows.reverse();for(const r of rows)if(r.t)console.log(r.r+"\t"+r.t.replace(/\n/g," ")+"\t"+Math.floor(r.c/1000))}catch(e){}'
+            "rows.reverse();"
+            "for(const r of rows){if(!r.pdata)continue;"
+            "const b=Buffer.from(String(r.pdata),'utf8').toString('base64');"
+            'console.log((r.role||"")+"\t"+(r.ptype||"")+"\t"+b+"\t"+Math.floor((r.ts||0)/1000))}}catch(e){}'
         )
         return (
             "node -e " + shlex.quote(script) + " "
@@ -824,7 +830,7 @@ _EDITOR_PROJECT_COMMANDS_WINDOWS: dict[str, str] = {
         "if(Test-Path -LiteralPath $root){"
         "Get-ChildItem -LiteralPath $root -Recurse -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue"
         "|ForEach-Object{"
-        "$m=[regex]::Match((Get-Content -LiteralPath $_.FullName -TotalCount 1 -ErrorAction SilentlyContinue),"
+        "$m=[regex]::Match((Get-Content -LiteralPath $_.FullName -Encoding UTF8 -TotalCount 1 -ErrorAction SilentlyContinue),"
         "'\"cwd\":\"([^\"]*)\"');"
         "if($m.Success){$m.Groups[1].Value.Replace('\\\\','\\')}}"
         "|Where-Object{$_ -notmatch '\\\\(Temp|tmp)\\\\'}"
@@ -1137,27 +1143,81 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
     ]
 
 
-def _parse_transcript_lines(raw: str, limit: int, provider: str = "claude") -> tuple[list[dict], bool]:
-    """把会话记录文件的 NDJSON 尾部解析成对话消息。
+def _transcript_epoch(value) -> int | None:
+    """会话记录里的时间戳 → epoch 秒。ISO 串 / 数字（秒或毫秒）都收。"""
+    from datetime import datetime
 
-    两家编辑器的记录形态**不同**（本机各开过真实会话核对过），按 provider 分流：
+    if isinstance(value, (int, float)):
+        return int(value / 1000) if value > 10_000_000_000 else int(value)
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return _transcript_epoch(int(raw))
+    try:
+        return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
 
-    * **claude**：一行一个事件，顶层 ``type=user|assistant`` 且带 ``message``；
-      content 是字符串或块数组（text/tool_use/tool_result/thinking）。还有
-      summary/last-prompt/attachment/file-history-snapshot 等非对话行，以及
-      ``isSidechain`` 标记的子代理线程——都不进对话流。
-    * **codex**：顶层 ``type=event_msg``，真正的对话在 ``payload.type`` 里：
-      ``user_message`` / ``agent_message`` 各带一个 ``message`` 字符串。顶层
-      ``response_item`` 是原始工具流（还带 <permissions>/<environment_context>
-      包装），塞进来只会淹没正文，不取。
 
-    共同规则：跳过系统包装（内容以 ``<system-reminder>``/``<total_tokens>``/
-    ``<environment_context>``/``<permissions `` 开头的）；文本截 4000 字/条。
+def _transcript_text(value) -> str:
+    """工具输出/结果可能是字符串或块数组，统一成文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for block in value:
+            if isinstance(block, dict):
+                if isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif isinstance(block.get("content"), str):
+                    parts.append(block["content"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(p for p in parts if p)
+    if isinstance(value, dict) and isinstance(value.get("text"), str):
+        return value["text"]
+    return ""
 
-    tail 是**按行**截的（``tail -n``），首行可能是被截断的半条 JSON——解析失败
-    直接跳过。返回 (messages, truncated)：truncated = 行数达到上限，说明还有更早
-    的对话没显示。
+
+def _wrap_text(text: str) -> bool:
+    """系统包装（不是人说的话）——别进对话流。"""
+    return not text or text.startswith(
+        ("<system-reminder>", "<total_tokens>", "<environment_context>", "<permissions ",
+         "<turn_aborted>", "# AGENTS.md instructions")
+    )
+
+
+def _parse_transcript_lines(
+    raw: str, limit: int, provider: str = "claude"
+) -> tuple[list[dict], bool]:
+    """把会话记录解析成**与任务事件同形状**的条目（``NormalizedItem``）。
+
+    为什么不是 ``{role,text}`` 那种简化形状：详情页要和任务详情**长得一样**（工具卡
+    能展开、有输入输出），而任务那侧已经有整套渲染（``reduceItems`` +
+    ``itemToRootMessage`` + ``TimelineRow``/``MessageBody``）。这里直接产出它吃的
+    形状，前端不用再写一层映射。
+
+    条目类型：``user_input`` / ``agent_message`` / ``reasoning`` / ``tool_call``。
+    工具调用与它的结果**共用同一个 id**（``tool-<id>``）：前端 reducer 靠 id 把后到
+    的结果并到先到的调用上——这正是运行时线上那套帧的约定。
+
+    规格差异（本机三家真实会话都核对过）：
+
+    * **claude**：一行一事件，顶层 ``type=user|assistant``，content 是块数组
+      （text / thinking / tool_use / tool_result）。``isSidechain`` 是子代理线程，
+      不进主对话。
+    * **codex**：两代格式并存——老版对话在 ``event_msg`` 的 ``payload.type``
+      （user_message / agent_message），新版只有 ``response_item`` 的 message
+      （role=user/assistant；developer 是注入指令）。同一条两边都落一份且成对
+      相邻，按相邻文本去重。工具是 function_call / function_call_output（外加
+      apply_patch 走的 custom_tool_call*，都靠 ``call_id`` 配对）。
+    * **opencode**：由 node:sqlite 出每行 ``role<TAB>type<TAB>base64(part json)``
+      ——base64 是因为 part 的 JSON 里有换行，会破坏行协议。
+
+    ``tail`` 按行截，首行可能是半条 JSON——解析失败跳过。返回 (items, truncated)。
     """
+    import base64 as _b64
     import json as _json
 
     name = str(provider or "").strip().lower()
@@ -1166,27 +1226,67 @@ def _parse_transcript_lines(raw: str, limit: int, provider: str = "claude") -> t
     lines = [line for line in (raw or "").splitlines() if line.strip()]
     if len(lines) >= limit:
         seen_more = True
+    counter = [0]
+    last_src, last_text = "", ""  # codex 双格式成对落盘的相邻去重锚点
 
-    def _wrap(text: str) -> bool:
-        return (
-            not text
-            or text.startswith(("<system-reminder>", "<total_tokens>", "<environment_context>", "<permissions "))
-        )
+    def _codex_dup(src: str, text: str) -> bool:
+        """codex 新老格式各记一次同一条消息且成对相邻：文本相同、来源不同 = 另一半
+        （重复）；来源相同则可能是用户又发了一遍同样的话，保留并更新锚点。"""
+        nonlocal last_src, last_text
+        if text == last_text and src != last_src:
+            return True
+        last_src, last_text = src, text
+        return False
+
+    def _push(item: dict) -> None:
+        item.setdefault("id", "t%d" % counter[0])
+        item["id"] = str(item["id"])
+        out.append(item)
+        counter[0] += 1
 
     for line in lines:
-        # opencode 走 node:sqlite 出 TSV（不是 NDJSON）：`role<TAB>text[<TAB>ts]`。
-        # 它是唯一非 JSON 的一路，先按 TSV 试，试不出再当 JSON。
-        if name == "opencode" and "\t" in line:
+        # ── opencode：role<TAB>type<TAB>base64(json) ──
+        if name == "opencode":
             parts = line.split("\t")
-            if len(parts) >= 2 and parts[0] in ("user", "assistant"):
-                text = str(parts[1]).strip()
-                if _wrap(text):
-                    continue
-                ts = ""
-                if len(parts) > 2 and parts[2].strip().isdigit():
-                    ts = str(int(parts[2].strip()))
-                out.append({"role": parts[0], "text": text[:4000], "time": ts})
+            if len(parts) < 3:
                 continue
+            role, ptype = parts[0].strip(), parts[1].strip()
+            if role not in ("user", "assistant"):
+                continue  # 只有这两类角色进对话流（工具/系统行走 part 类型，不靠 role）
+            try:
+                part = _json.loads(_b64.b64decode(parts[2].strip()).decode("utf-8"))
+            except Exception:  # noqa: BLE001 — 坏行跳过
+                continue
+            ts = _transcript_epoch(part.get("time") or part.get("time_created"))
+            if ts is None and len(parts) > 3 and parts[3].strip().isdigit():
+                ts = int(parts[3].strip())
+            if ptype == "text":
+                text = str(part.get("text") or "").strip()
+                if _wrap_text(text):
+                    continue
+                _push({
+                    "type": "user_input" if role == "user" else "agent_message",
+                    "text": text, "created_at": ts,
+                })
+            elif ptype == "reasoning":
+                text = str(part.get("text") or "").strip()
+                if text:
+                    _push({"type": "reasoning", "text": text, "created_at": ts})
+            elif ptype == "tool":
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                status = str(state.get("status") or "")
+                output = state.get("output")
+                _push({
+                    "id": "tool-%s" % (part.get("callID") or part.get("id") or counter[0]),
+                    "type": "tool_call",
+                    "title": str(part.get("tool") or ""),
+                    "input": state.get("input"),
+                    "summary": str(state.get("title") or "") or None,
+                    "output": output if output not in (None, "") else None,
+                    "status": "in_progress" if status in ("pending", "running", "") else "completed",
+                    "created_at": ts,
+                })
+            continue
 
         try:
             obj = _json.loads(line)
@@ -1194,61 +1294,118 @@ def _parse_transcript_lines(raw: str, limit: int, provider: str = "claude") -> t
             continue
         if not isinstance(obj, dict):
             continue
+        ts = _transcript_epoch(obj.get("timestamp"))
 
+        # ── codex ──
+        # 两代记录格式并存：老版把对话写进 event_msg（user_message/agent_message），
+        # 新版只有 response_item message（role=user/assistant）。同一条消息两边都会
+        # 落一次、文本相同且**成对相邻**（user: RI→EV，assistant: EV→RI），所以与上
+        # 一条正文相同就跳过——既不重复，也不误伤隔开的两次相同提问。
         if name == "codex":
-            # codex：event_msg/{user_message,agent_message}，payload.message 是正文。
-            if str(obj.get("type") or "") != "event_msg":
-                continue
-            payload = obj.get("payload")
-            if not isinstance(payload, dict):
-                continue
+            top = str(obj.get("type") or "")
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
             inner = str(payload.get("type") or "")
-            if inner == "user_message":
-                role = "user"
-            elif inner == "agent_message":
-                role = "assistant"
-            else:
-                continue
-            text = str(payload.get("message") or "").strip()
-            if _wrap(text):
-                continue
-            out.append({"role": role, "text": text[:4000], "time": str(obj.get("timestamp") or "")})
+            if top == "event_msg":
+                if inner in ("user_message", "agent_message"):
+                    text = str(payload.get("message") or "").strip()
+                    if not _wrap_text(text) and not _codex_dup("ev", text):
+                        _push({
+                            "type": "user_input" if inner == "user_message" else "agent_message",
+                            "text": text, "created_at": ts,
+                        })
+                elif inner == "agent_reasoning":
+                    text = str(payload.get("text") or "").strip()
+                    if text and not _codex_dup("ev", text):
+                        _push({"type": "reasoning", "text": text, "created_at": ts})
+            elif top == "response_item":
+                if inner == "message" and str(payload.get("role") or "") in ("user", "assistant"):
+                    # developer/system role 是注入的指令（permissions/skills），不进对话流
+                    text = str(_transcript_text(payload.get("content")) or "").strip()
+                    if not _wrap_text(text) and not _codex_dup("ri", text):
+                        _push({
+                            "type": "user_input" if payload.get("role") == "user" else "agent_message",
+                            "text": text, "created_at": ts,
+                        })
+                elif inner == "reasoning":
+                    text = str(
+                        _transcript_text(payload.get("content"))
+                        or _transcript_text(payload.get("summary"))
+                        or ""
+                    ).strip()
+                    if text and not _codex_dup("ri", text):
+                        _push({"type": "reasoning", "text": text, "created_at": ts})
+                elif inner in ("function_call", "custom_tool_call"):
+                    call_id = str(payload.get("call_id") or "")
+                    if inner == "function_call":
+                        args = payload.get("arguments")
+                        parsed = None
+                        if isinstance(args, str):
+                            try:
+                                parsed = _json.loads(args)
+                            except ValueError:
+                                parsed = {"arguments": args}
+                    else:  # custom_tool_call（apply_patch 等）：input 是原样文本
+                        parsed = {"input": payload.get("input")}
+                    _push({
+                        "id": "tool-%s" % (call_id or counter[0]), "type": "tool_call",
+                        "title": str(payload.get("name") or ""),
+                        "input": parsed,
+                        "status": "completed" if payload.get("status") == "completed"
+                        else "in_progress",
+                        "created_at": ts,
+                    })
+                elif inner in ("function_call_output", "custom_tool_call_output"):
+                    call_id = str(payload.get("call_id") or "")
+                    _push({
+                        "id": "tool-%s" % (call_id or counter[0]), "type": "tool_call",
+                        "output": _transcript_text(payload.get("output")) or None,
+                        "status": "completed", "created_at": ts,
+                    })
             continue
 
-        # claude（默认）：顶层 type=user|assistant 且带 message。
+        # ── claude（默认） ──
         if obj.get("isSidechain"):
             continue
-        msg_type = str(obj.get("type") or "")
-        if msg_type not in ("user", "assistant"):
+        top = str(obj.get("type") or "")
+        if top not in ("user", "assistant"):
             continue
         message = obj.get("message")
         if not isinstance(message, dict):
             continue
         content = message.get("content")
-        text = ""
-        if isinstance(content, str):
-            text = content
-        elif isinstance(content, list):
-            parts: list[str] = []
-            for block in content:
-                if not isinstance(block, dict):
+        blocks = content if isinstance(content, list) else (
+            [{"type": "text", "text": content}] if isinstance(content, str) else []
+        )
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            if btype == "text":
+                text = str(block.get("text") or "").strip()
+                if _wrap_text(text):
                     continue
-                block_type = str(block.get("type") or "")
-                if block_type == "text":
-                    parts.append(str(block.get("text") or ""))
-                elif block_type == "tool_use":
-                    parts.append(f"[调用工具 {block.get('name') or '?'}]")
-                # tool_result / thinking 不进对话流：前者是工具的输出回显，后者
-                # 是思考块——详情页的诉求是"看懂聊了什么"，全塞进来只会淹没正文。
-            text = "\n".join(p for p in parts if p)
-        text = text.strip()
-        if _wrap(text):
-            continue
-        out.append({
-            "role": msg_type,
-            "text": text[:4000],
-            "time": str(obj.get("timestamp") or ""),
-        })
+                _push({
+                    "type": "user_input" if top == "user" else "agent_message",
+                    "text": text, "created_at": ts,
+                })
+            elif btype == "thinking":
+                text = str(block.get("thinking") or "").strip()
+                if text:
+                    _push({"type": "reasoning", "text": text, "created_at": ts})
+            elif btype == "tool_use":
+                _push({
+                    "id": "tool-%s" % (block.get("id") or counter[0]), "type": "tool_call",
+                    "title": str(block.get("name") or ""),
+                    "input": block.get("input"), "status": "in_progress", "created_at": ts,
+                })
+            elif btype == "tool_result":
+                _push({
+                    "id": "tool-%s" % (block.get("tool_use_id") or counter[0]),
+                    "type": "tool_call",
+                    "output": _transcript_text(block.get("content")) or None,
+                    "status": "completed", "created_at": ts,
+                })
+
     if len(out) > limit:
         out = out[-limit:]
         seen_more = True
