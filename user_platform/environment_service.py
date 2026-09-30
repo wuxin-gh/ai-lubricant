@@ -676,38 +676,56 @@ async def _resolved_specs(
 
 
 async def sync_environment(
-    user_id: str, env_id: str, *, team_id: str, request_base_url: str = ""
+    user_id: str, env_id: str, *, team_id: str, request_base_url: str = "",
+    include_sessions: bool = True,
 ) -> dict:
-    """Install the configured skill/plugin set onto the node (real install).
+    """一次性同步这个环境的**全部**数据：技能/插件/MCP 清单 + 会话记录。
 
-    On success the environment records the revision it synced, so the page stops
-    showing 待同步. A failure is persisted as ``last_sync_error`` instead of only
-    being raised: an install that silently did nothing is exactly the failure
-    mode that leaves a user staring at a task without the capability they picked.
+    页面上只有一个「同步数据」按钮——拆成"同步资源/同步会话"两个入口让用户自己
+    拼是不合理的，两边本来就是同一份节点事实：
+
+    * 隔离档：把配置的 skill/plugin 下发安装到节点（按期望集 prune，不多不少）
+    * 两档都做：重读节点事实（清单。不隔离档读系统环境那份）刷新显示副本
+    * 两档都做：与节点对账会话账本（节点报它实际跑了哪些会话）
+
+    同步时间落在 ``last_synced_at``，概览 tab 展示它。MCP 不参与文件下发（节点
+    从不写 ~/.mcp.json），它只是清单里的一类，读回来即可。
     """
     row = await get_environment(user_id, env_id)
-    skills, plugins = await _resolved_specs(
-        user_id, team_id, row, request_base_url=request_base_url
-    )
-    from .nodes_service import nodes_service
+    if resolve_isolated(str(row.workspace_mode or "")):
+        skills, plugins = await _resolved_specs(
+            user_id, team_id, row, request_base_url=request_base_url
+        )
+        from .nodes_service import nodes_service
 
-    target_revision = int(row.revision or 0)
-    try:
-        await nodes_service.sync_environment(row.node_id, str(row.id), skills, plugins)
-    except Exception as exc:  # noqa: BLE001
-        row.last_sync_error = str(exc)[:1000]
-        await row.save()
-        raise EnvironmentError("failed_precondition", f"同步失败：{exc}") from exc
-    row.synced_revision = target_revision
+        target_revision = int(row.revision or 0)
+        try:
+            await nodes_service.sync_environment(
+                row.node_id, str(row.id), skills, plugins
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 落库而不是只抛：装了个寂寞（用户点了同步但能力没装上）是最难查的
+            # 失败形态，页面要能显示它。
+            row.last_sync_error = str(exc)[:1000]
+            await row.save()
+            raise EnvironmentError("failed_precondition", f"同步失败：{exc}") from exc
+        row.synced_revision = target_revision
+
     row.last_synced_at = datetime.now(timezone.utc).replace(tzinfo=None)
     row.last_sync_error = None
     await row.save()
-    # Refresh the observed side immediately so the page reflects reality without
-    # a second manual step.
+    # 资源清单：重读节点事实（显示副本），失败不该让整个同步失败——会话可能同步
+    # 成功了，而清单只是暂时读不到节点。
     try:
         await refresh_environment_inventory(user_id, env_id)
     except Exception as exc:  # noqa: BLE001
         logger.info("[env] inventory refresh after sync failed for {}: {}", env_id, exc)
+    # 会话账本对账：和资源一起同步，页面上会话列表与资源列表同时是最新。
+    if include_sessions:
+        try:
+            await sync_environment_sessions(user_id, env_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[env] session sync failed for {}: {}", env_id, exc)
     return _env_dict(row)
 
 

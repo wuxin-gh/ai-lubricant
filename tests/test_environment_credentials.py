@@ -1131,6 +1131,53 @@ async def test_list_sessions_paginates_by_offset(tortoise_db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_sync_environment_covers_resources_and_sessions_together(tortoise_db, monkeypatch):
+    """「同步数据」一次覆盖全量：下发技能/插件 + 重读清单 + 对账会话 + 记时间。
+
+    用户口径：页面上只有一个同步按钮，拆成"资源/会话"两个入口让人自己拼不合理。
+    这条锁住 sync_environment 的编排顺序与 last_synced_at 落库。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "gone", env["id"])
+
+    # 节点报了一条新会话
+    _patch_node_sessions(monkeypatch, [{"session_id": "fresh"}])
+
+    # _resolved_specs 会被 resource_reference_service 走真链路（无引用 → 空集），
+    # 节点 sync 也会因为没有控制面连接而失败——隔离档无技能时不调它（无技能/插件
+    # 就跳过下发，这正是编排的一部分）。
+    # 节点下发（隔离档即使期望集为空也要调——prune 语义：删掉最后一个技能时
+    # 也得下发一次才能把它从节点上卸掉）。这里桩掉，测的是编排不是节点。
+    synced: list[tuple] = []
+
+    async def _fake_node_sync(node_id, env_id, skills, plugins):
+        synced.append((node_id, env_id, skills, plugins))
+        return {}
+    monkeypatch.setattr(
+        nodes_service.nodes_service, "sync_environment", _fake_node_sync)
+
+    called = {"inventory": 0}
+
+    async def _fake_inventory(user, env_id):
+        called["inventory"] += 1
+        return []
+    monkeypatch.setattr(env_service, "refresh_environment_inventory", _fake_inventory)
+
+    out = await env_service.sync_environment(user_id, env["id"], team_id="t")
+    assert synced and synced[0][0] == NODE_ID      # 隔离档下发了（空集也下发）
+    assert called["inventory"] == 1
+    assert out["last_synced_at"] is not None        # 同步时间落库（概览 tab 显示它）
+
+    # 会话也对账了：fresh 进来、gone 结束
+    rows = (await env_service.list_environment_sessions(user_id, env["id"]))["sessions"]
+    by_id = {r["session_id"]: r for r in rows}
+    assert by_id["fresh"]["status"] == "running"
+    assert by_id["gone"]["status"] == "ended"
+
+
+@pytest.mark.asyncio
 async def test_sync_writes_title_and_rename_survives_resync(tortoise_db, monkeypatch):
     """对账覆盖 title，但绝不碰 platform_name；display_name 平台名优先。"""
     conn = await _fake_ledger_pool(monkeypatch)
