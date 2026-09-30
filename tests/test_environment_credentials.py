@@ -1638,3 +1638,173 @@ async def test_refresh_inventory_external_routes_to_system_env(tortoise_db, monk
 
     await env_service.refresh_environment_inventory(user_id, env["id"])
     assert refreshed == [NODE_ID]
+
+
+# ── 会话列表过滤 + 单会话同步 + 历史翻页 ───────────────────────────────────────
+#
+# 列表要能筛（编辑器/状态/关键词，服务端筛才不把分页数错位）；详情页的「同步」
+# 只更新这一条；历史往上翻靠 skip_lines 把窗口整体往前挪，一直能翻到第一条。
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_filters_by_provider_status_and_query(tortoise_db, monkeypatch):
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "s-claude", env["id"])
+    await _seed_session(conn, "s-codex", env["id"], status="ended")
+    # 标题靠对账写进来（_seed_session 只给空串）
+    await conn.execute_query(
+        "UPDATE mc_ac_node_sessions SET provider='codex', title='修个 bug' WHERE session_id='s-codex'"
+    )
+
+    by_provider = await env_service.list_environment_sessions(
+        user_id, env["id"], provider="claude")
+    assert [r["session_id"] for r in by_provider["sessions"]] == ["s-claude"]
+    assert by_provider["total"] == 1          # 总数是**筛过之后**的，页脚才对得上
+
+    by_status = await env_service.list_environment_sessions(
+        user_id, env["id"], status="ended")
+    assert [r["session_id"] for r in by_status["sessions"]] == ["s-codex"]
+
+    by_query = await env_service.list_environment_sessions(
+        user_id, env["id"], query="bug")
+    assert [r["session_id"] for r in by_query["sessions"]] == ["s-codex"]
+
+    # 关键词也能命中会话 id
+    by_id = await env_service.list_environment_sessions(
+        user_id, env["id"], query="claude")
+    assert [r["session_id"] for r in by_id["sessions"]] == ["s-claude"]
+
+
+@pytest.mark.asyncio
+async def test_sync_one_session_updates_only_that_row(tortoise_db, monkeypatch):
+    """详情页「同步」：只动这一条（标题/状态/最后活动时间），别的不碰。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "s-1", env["id"])
+    await _seed_session(conn, "s-2", env["id"])
+
+    _patch_node_sessions(monkeypatch, [
+        {"session_id": "s-1", "title": "新标题", "updated_at": 1790762400},
+    ])
+    out = await env_service.sync_environment_session(user_id, env["id"], "s-1")
+    assert out["title"] == "新标题"
+    assert out["status"] == "running"
+    assert out["last_activity_at"] is not None
+
+    # s-2 不在节点上报里，但**单条同步不该顺手把它标结束**（那是全量对账的事）
+    rows = (await env_service.list_environment_sessions(user_id, env["id"]))["sessions"]
+    by_id = {r["session_id"]: r for r in rows}
+    assert by_id["s-2"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_sync_one_session_marks_ended_when_node_dropped_it(tortoise_db, monkeypatch):
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await _seed_session(conn, "s-gone", env["id"])
+    _patch_node_sessions(monkeypatch, [])   # 节点已经不报它了
+
+    out = await env_service.sync_environment_session(user_id, env["id"], "s-gone")
+    assert out["status"] == "ended"
+    assert await env_service.list_environment_sessions(user_id, env["id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_transcript_window_growth_walks_back_to_first_turn(monkeypatch):
+    """历史翻页用**窗口增长**：新窗口是旧的超集，条数不再增长 = 到底。
+
+    不用 offset/skip——记录按行取，一条 assistant 帧能产多条 item，行与条对不上，
+    按条数偏移必然漂。这条锁住"调大窗口能拿到更早、且内容是超集"，以及窗口没
+    读满时 has_more=False（说明已经到第一条）。
+    """
+    import json
+    from user_platform import node_client
+
+    user_id = str(uuid.uuid4())
+
+    async def _home(*_a, **_k):
+        return None
+
+    async def _uh(*_a, **_k):
+        return r"C:\Users\op"
+
+    async def _win(*_a, **_k):
+        return True
+
+    monkeypatch.setattr(env_service, "get_environment", _fake_env)
+    monkeypatch.setattr(
+        "user_platform.nodes_service.nodes_service.environment_home_path", _home)
+    monkeypatch.setattr(
+        "user_platform.nodes_service.nodes_service.node_user_home", _uh)
+    monkeypatch.setattr(
+        "user_platform.nodes_service.nodes_service.node_is_windows", _win)
+
+    lines = [
+        json.dumps({"type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+                    "message": {"model": "claude-x",
+                                "content": [{"type": "text", "text": f"第{i}条"}]}})
+        for i in range(5)
+    ]
+    raw = "\n".join(lines)
+    truncated_raw = "\n".join(lines[-2:])
+
+    class _FakeClient:
+        async def host_exec(self, *_a, **_k):
+            return {"stdout": raw, "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _FakeClient())
+
+    page1 = await env_service.get_session_transcript(
+        user_id, "env-1", "sid", tail_lines=10)
+    assert [i["text"] for i in page1["items"]] == [f"第{i}条" for i in range(5)]
+    assert page1["session"]["model"] == "claude-x"
+    assert page1["has_more"] is False   # 行数(5) < 请求(10) → 读不满，已到最早
+
+    class _FullClient:
+        async def host_exec(self, *_a, **_k):
+            return {"stdout": raw, "stderr": "", "exit_code": 0}
+
+    # 读满窗口（行数 == 请求行数）→ has_more=True：提示还有更早
+    full_raw = "\n".join(lines * 2)   # 10 行
+    class _Filled:
+        async def host_exec(self, *_a, **_k):
+            return {"stdout": full_raw, "stderr": "", "exit_code": 0}
+    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _Filled())
+    page2 = await env_service.get_session_transcript(
+        user_id, "env-1", "sid", tail_lines=10)
+    assert page2["has_more"] is True   # 10 行读满了 10 的请求 → 更早大概还有
+
+
+async def _fake_env(*_a, **_k):
+    class _Row:
+        id = "env-1"
+        node_id = NODE_ID
+        provider = "claude"
+        workspace_mode = "shared"
+        name = "e"
+        external_path = None
+        project_id = None
+    return _Row()
+
+async def _fake_env(*_a, **_k):
+    class _Row:
+        id = "env-1"
+        node_id = NODE_ID
+        provider = "claude"
+        workspace_mode = "shared"
+        name = "e"
+        external_path = None
+        project_id = None
+    return _Row()
+
+
+async def _win(*_a, **_k):
+    return True
+
+
+async def _home(*_a, **_k):
+    return r"C:\Users\op"

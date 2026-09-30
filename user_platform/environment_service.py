@@ -860,12 +860,14 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
 
 
 async def list_environment_sessions(
-    user_id: str, env_id: str, *, limit: int = 50, offset: int = 0
+    user_id: str, env_id: str, *, limit: int = 50, offset: int = 0,
+    provider: str = "", status: str = "", query: str = "",
 ) -> dict:
-    """这个环境上跑过的会话（服务器记录），按最近更新倒序——**分页**。
+    """这个环境上跑过的会话（服务器记录），按最近活动倒序——**分页 + 过滤**。
 
     列表是滚动翻页的：每页只多拉 ``limit`` 条，``total`` 让页脚能说"还有多少"。
-    一次性把几十上百个会话全查出来没有意义——页面一次只显示一页的量。
+    过滤三项：``provider``（编辑器）、``status``（running/ended）、``query``
+    （标题/平台名/会话 id 关键词）——会话一多要能筛，不是从几十条里翻。
 
     直接发 raw SQL 而不是用 Tortoise 模型：``mc_ac_node_sessions`` 由控制面
     （``node_server``）注册，数据进程**故意**不注册它（见 user_platform/database.py
@@ -875,7 +877,10 @@ async def list_environment_sessions(
     row = await get_environment(user_id, env_id)
     limit = max(1, min(int(limit or 50), 200))
     offset = max(0, int(offset or 0))
-    sessions, total = await _read_env_sessions(str(row.id), limit=limit, offset=offset)
+    sessions, total = await _read_env_sessions(
+        str(row.id), limit=limit, offset=offset,
+        provider=provider, status=status, query=query,
+    )
     return {"sessions": sessions, "total": total}
 
 
@@ -926,35 +931,58 @@ def _iso_time(value) -> str | None:
 
 
 async def _read_env_sessions(
-    env_id: str, *, limit: int | None = None, offset: int = 0
+    env_id: str, *, limit: int | None = None, offset: int = 0,
+    provider: str = "", status: str = "", query: str = "",
 ) -> tuple[list[dict], int]:
     """按 env_id 读会话账本（raw SQL），返回（当前页, 该环境总数）。
 
     分页在 SQL 里做：列表只在滚动到时多拉一页，不给整表。池不可用时返回空列表。
+    过滤三项（编辑器/状态/关键词）同样进 SQL——在 Python 里筛会把分页数错位。
     """
     from db import PostgresClient
 
     if not PostgresClient.pool:
         return [], 0
+    # 动态条件：$1 固定是 env_id，过滤参数从 $2 起递增，LIMIT/OFFSET 接在最后。
+    where = ["env_id=$1"]
+    params: list = [env_id]
+    idx = 2
+    prov = str(provider or "").strip()
+    if prov:
+        where.append(f"provider=${idx}")
+        params.append(prov)
+        idx += 1
+    st = str(status or "").strip()
+    if st:
+        where.append(f"status=${idx}")
+        params.append(st)
+        idx += 1
+    q = str(query or "").strip()
+    if q:
+        # LOWER(...) LIKE LOWER(...) 而不是 ILIKE：ILIKE 是 PG 专有，测试用 sqlite
+        # 真跑这段 SQL 时会直接语法错——而"真跑"正是这段逻辑唯一有意义的验证方式。
+        where.append(
+            f"(LOWER(title) LIKE LOWER(${idx}) OR LOWER(platform_name) LIKE LOWER(${idx})"
+            f" OR LOWER(session_id) LIKE LOWER(${idx}))"
+        )
+        params.append(f"%{q}%")
+        idx += 1
+    where_sql = " AND ".join(where)
     async with PostgresClient.pool.acquire() as conn:
         total = await conn.fetchval(
-            "SELECT COUNT(*) FROM mc_ac_node_sessions WHERE env_id=$1", env_id
+            f"SELECT COUNT(*) FROM mc_ac_node_sessions WHERE {where_sql}", *params
+        )
+        base = (
+            "SELECT session_id, provider, status, updated_at, title, platform_name, "
+            " task_id, last_activity_at, model "
+            f"FROM mc_ac_node_sessions WHERE {where_sql} ORDER BY updated_at DESC"
         )
         if limit is None:
-            rows = await conn.fetch(
-                "SELECT session_id, provider, status, updated_at, title, platform_name, "
-                " task_id, last_activity_at "
-                "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC",
-                env_id,
-            )
+            rows = await conn.fetch(base, *params)
         else:
-            rows = await conn.fetch(
-                "SELECT session_id, provider, status, updated_at, title, platform_name, "
-                " task_id, last_activity_at "
-                "FROM mc_ac_node_sessions WHERE env_id=$1 ORDER BY updated_at DESC "
-                "LIMIT $2 OFFSET $3",
-                env_id, int(limit), int(offset),
-            )
+            sql = f"{base} LIMIT ${idx} OFFSET ${idx + 1}"
+            params.extend([int(limit), int(offset)])
+            rows = await conn.fetch(sql, *params)
     out = []
     for r in rows:
         # NULL 容错：这两列若由控制面先建（它按模型加列、写的是 NULL），读出来是
@@ -976,6 +1004,9 @@ async def _read_env_sessions(
             # 会话在节点上最后一次活动的时间（编辑器记录里最后一条的时间）——列表
             # 展示的是它，不是"行什么时候被对账过"。控制面派发、还没被对账的行为空。
             "last_activity_at": _iso_time(activity),
+            # 控制面派发时写的模型名；节点扫描来的会话这条为空（详情页顶部只读
+            # 输入区显示的模型以会话历史里最后一条助手消息的 model 为准）。
+            "model": str(r["model"] or "").strip(),
             # 非空 = 这条已被二次同步成平台任务，页面据此决定行点击是跳转还是弹采用框。
             "task_id": str(r["task_id"] or "").strip(),
         })
@@ -1107,8 +1138,96 @@ async def sync_environment_sessions(user_id: str, env_id: str) -> dict:
     }
 
 
+async def sync_environment_session(
+    user_id: str, env_id: str, session_id: str
+) -> dict:
+    """**单独**同步一条会话：重扫节点上该编辑器的会话记录，只更新这一行的
+    标题/状态/最后活动时间——不动其他行。
+
+    详情页的「同步」按钮走这里：用户在看某条会话时它可能还在节点上继续跑，
+    点一下把最新状态拉过来（历史本身由 transcript 接口现读，不入库）。
+    节点不再报这条 = 它结束了，标 ended（不删，历史要留）。
+    """
+    from datetime import datetime, timezone
+
+    from db import PostgresClient
+
+    row = await get_environment(user_id, env_id)
+    env_key = str(row.id)
+    session_key = str(session_id or "").strip()
+    if not session_key:
+        raise EnvironmentError("invalid_argument", "session_id 不能为空")
+    provider = str(row.provider or "").strip().lower()
+
+    from .nodes_service import nodes_service
+
+    try:
+        reported = await nodes_service.list_environment_sessions(
+            row.node_id, env_key, provider,
+            workdir=str(row.external_path or "").strip(), days=7,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise EnvironmentError("failed_precondition", f"节点不可用：{exc}") from exc
+
+    if not PostgresClient.pool:
+        raise EnvironmentError("failed_precondition", "数据库连接池不可用")
+
+    now = datetime.now(timezone.utc)
+    hit = next(
+        (item for item in reported
+         if str(item.get("session_id") or "").strip() == session_key),
+        None,
+    )
+    async with PostgresClient.pool.acquire() as conn:
+        if hit is None:
+            # 节点上没有了：这条结束了。只改状态，不删行。
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET status='ended', updated_at=$2 "
+                "WHERE session_id=$1",
+                session_key, now,
+            )
+        else:
+            title = _clean_session_title(str(hit.get("title") or ""))
+            try:
+                activity_epoch = int(hit.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                activity_epoch = 0
+            activity = (
+                datetime.fromtimestamp(activity_epoch, tz=timezone.utc)
+                if activity_epoch > 0 else None
+            )
+            # 与全量对账同一条 upsert：platform_name 绝不进 SET（写者只有改名接口）。
+            await conn.execute(
+                "INSERT INTO mc_ac_node_sessions "
+                "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
+                " provider, model, mode, status, env_id, title, platform_name, "
+                " applied_revision, effective_revision, created_at, updated_at, "
+                " last_activity_at) "
+                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, $6, '', "
+                " 0, 0, $7, $7, $8) "
+                "ON CONFLICT (session_id) DO UPDATE "
+                "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
+                "    title=EXCLUDED.title, status='running', updated_at=$7, "
+                "    last_activity_at=EXCLUDED.last_activity_at "
+                "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
+                "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id "
+                "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title "
+                "   OR mc_ac_node_sessions.last_activity_at IS DISTINCT "
+                "      FROM EXCLUDED.last_activity_at",
+                session_key, row.node_id, str(row.project_id or ""),
+                str(hit.get("provider") or provider or ""), env_key, title, now,
+                activity,
+            )
+
+    sessions, _total = await _read_env_sessions(env_key)
+    for item in sessions:
+        if item["session_id"] == session_key:
+            return item
+    raise EnvironmentError("not_found", "该会话不在此环境（先与节点同步一次）")
+
+
 async def get_session_transcript(
-    user_id: str, env_id: str, session_id: str, *, tail_lines: int = 80
+    user_id: str, env_id: str, session_id: str, *, tail_lines: int = 80,
 ) -> dict:
     """读一条外部会话的**部分历史**（会话详情页用）。
 
@@ -1140,13 +1259,18 @@ async def get_session_transcript(
     if not home:
         raise EnvironmentError("failed_precondition", "无法定位该环境的 HOME（节点未上报）")
 
+    # 窗口：读这个会话记录的**尾部 N 行**。翻更早的历史 = 前端把窗口调大重拉
+    # （新窗口是旧窗口的超集），不用 offset 去猜"第几条"——记录是按行取的，而
+    # 一条 assistant 帧能产出多条 item，行数和条数对不上，偏移必然漂。
+    page = max(10, min(int(tail_lines or 80), 2000))
     command = _session_transcript_command(
         provider, is_windows=is_windows, home=home, session_id=session_key,
-        tail_lines=max(10, min(int(tail_lines or 80), 400)),
+        tail_lines=page,
     )
     if command is None:
         # 未知编辑器：详情页降级为只显信息，不报错。
-        return {"session": _session_meta(row, session_key, provider), "items": [], "unsupported": True}
+        return {"session": _session_meta(row, session_key, provider), "items": [],
+                "has_more": False, "unsupported": True}
 
     client = get_local_node_client()
     try:
@@ -1156,14 +1280,22 @@ async def get_session_transcript(
     except Exception as exc:  # noqa: BLE001
         raise EnvironmentError("failed_precondition", f"读取会话历史失败：{exc}") from exc
 
-    items, truncated = _parse_transcript_lines(
-        str(result.get("stdout") or ""),
-        limit=max(5, min(int(tail_lines or 80), 200)),
-        provider=provider,
+    stdout = str(result.get("stdout") or "")
+    raw_lines = [ln for ln in stdout.splitlines() if ln.strip()]
+    items, _hit_cap = _parse_transcript_lines(
+        stdout, limit=max(page, 50), provider=provider,
     )
     meta = _session_meta(row, session_key, provider)
     meta["has_history"] = bool(items)
-    return {"session": meta, "items": items, "truncated": truncated}
+    # 这一串记录里最后出现的模型名——顶部只读输入区显示"这个会话用的什么模型"。
+    for item in reversed(items):
+        if item.get("model"):
+            meta["model"] = str(item["model"])
+            break
+    # has_more = 窗口读满了（更早大概还有）。它只是个**提示**：前端再拉一次
+    # 若条数不再增长就当作到底，把那层兜底写在前端——行数与条数对不上，
+    # 服务端在这儿说死"还有"会卡在空翻页上。
+    return {"session": meta, "items": items, "has_more": len(raw_lines) >= page}
 
 
 def _session_meta(row: TaskEnvironment, session_id: str, provider: str) -> dict:

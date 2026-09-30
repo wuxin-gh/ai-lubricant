@@ -665,7 +665,9 @@ def _session_transcript_command(
 
     会话详情页的「部分历史」来源：只拿尾部，不全量——jsonl 可能十几 MB，详情页
     要的是"最近聊了什么"，不是整个文件。先定位文件再取尾部，一步完成（两次
-    host_exec 会翻倍往返）。
+    host_exec 会翻倍往返）。要更早的历史就把这个窗口调大（见
+    :func:`environment_service.get_session_transcript`），不做 OFFSET——记录按行
+    取，而一条 assistant 帧能产出多条 item，行与条对不上，偏移必然漂。
 
     * claude：``{home}/.claude/projects/*/{session_id}.jsonl``——slug 目录名是
       cwd 转义出来的，反解有歧义，所以按文件名找，不按目录拼。
@@ -1220,7 +1222,10 @@ def _tool_step_summary(tool_name: str, tool_input) -> str | None:
     return None
 
 
-def _msg_item(item_id, item_type: str, text: str, ts: int | None, event_kind: str) -> dict:
+def _msg_item(
+    item_id, item_type: str, text: str, ts: int | None, event_kind: str,
+    model: str = "",
+) -> dict:
     """对话/思考条目——任务持久化层的规范形状（task_service 写 user_input、
     运行时发 agent_message/reasoning 的同一套字段）。"""
     item = {
@@ -1235,6 +1240,10 @@ def _msg_item(item_id, item_type: str, text: str, ts: int | None, event_kind: st
         item.pop("event_kind")
         item.pop("phase")
         item.pop("status")
+    elif model:
+        # 助手消息带模型名（运行时的 claudeMessageToItems 同款）——详情页顶部的
+        # 只读输入区显示"这个会话用的什么模型"，靠的就是它。
+        item["model"] = model
     return item
 
 
@@ -1323,6 +1332,7 @@ def _parse_transcript_lines(
     if len(lines) >= limit:
         seen_more = True
     counter = [0]
+    turn_model = [""]  # codex：最近一条 turn_context 的模型名，盖给之后的助手消息
     last_src, last_text = "", ""  # codex 双格式成对落盘的相邻去重锚点
     # 工具名表：闭帧（tool_result / function_call_output）只有 id，名字从开帧
     # 恢复——运行时同理（toolNamesById），闭帧缺名字就成了无标题空卡。
@@ -1406,9 +1416,14 @@ def _parse_transcript_lines(
         # 新版只有 response_item message（role=user/assistant）。同一条消息两边都会
         # 落一次、文本相同且**成对相邻**（user: RI→EV，assistant: EV→RI），所以与上
         # 一条正文相同就跳过——既不重复，也不误伤隔开的两次相同提问。
+        # turn_context 行带当轮模型名（payload.model）：取来盖在助手消息上，详情页
+        # 顶部的只读输入区显示"这个会话用的什么模型"靠的就是它。
         if name == "codex":
             top = str(obj.get("type") or "")
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            if top == "turn_context":
+                turn_model[0] = str(payload.get("model") or "").strip()
+                continue
             inner = str(payload.get("type") or "")
             if top == "event_msg":
                 if inner in ("user_message", "agent_message"):
@@ -1418,6 +1433,7 @@ def _parse_transcript_lines(
                             counter[0],
                             "user_input" if inner == "user_message" else "agent_message",
                             text, ts, "message",
+                            model=turn_model[0] if inner == "agent_message" else "",
                         ))
                 elif inner == "agent_reasoning":
                     text = str(payload.get("text") or "").strip()
@@ -1432,6 +1448,7 @@ def _parse_transcript_lines(
                             counter[0],
                             "user_input" if payload.get("role") == "user" else "agent_message",
                             text, ts, "message",
+                            model=turn_model[0] if payload.get("role") == "assistant" else "",
                         ))
                 elif inner == "reasoning":
                     text = str(
@@ -1496,6 +1513,9 @@ def _parse_transcript_lines(
         # 运行时用 uuid:index 作消息块 id（同一 assistant 帧里 text/thinking 多块
         # 要互不撞）。jsonl 顶层就有 uuid，取来复用——和 claude.ts 的 id 同源。
         msg_uuid = str(obj.get("uuid") or "")
+        # 模型名在 message.model（运行时把它盖在每条助手块上，详情页顶部只读输入区
+        # 显示"这个会话用的什么模型"）。用户帧没有。
+        block_model = str(message.get("model") or "").strip() if top == "assistant" else ""
         content = message.get("content")
         blocks = content if isinstance(content, list) else (
             [{"type": "text", "text": content}] if isinstance(content, str) else []
@@ -1512,7 +1532,7 @@ def _parse_transcript_lines(
                 _push(_msg_item(
                     block_id,
                     "user_input" if top == "user" else "agent_message",
-                    text, ts, "message",
+                    text, ts, "message", model=block_model,
                 ))
             elif btype == "thinking":
                 text = str(block.get("thinking") or "").strip()

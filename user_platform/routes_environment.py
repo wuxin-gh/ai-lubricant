@@ -273,6 +273,9 @@ async def list_environment_sessions(
     env_id: str,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    provider: str = Query(""),
+    status: str = Query(""),
+    q: str = Query(""),
     user: User = Depends(get_current_user),
 ) -> dict:
     """This environment's sessions, read from OUR ledger — not from the node.
@@ -280,13 +283,29 @@ async def list_environment_sessions(
     The page wants history, not a live query, so the list is served from what a
     sync already recorded. Run the sync route to refresh it from the node.
 
-    Paginated: the list scrolls page by page, ``total`` lets the footer say how
-    many more are left.
+    Paginated + filterable: ``provider`` / ``status`` / ``q`` (title, platform
+    name or session id substring). ``total`` counts the FILTERED set, so the
+    footer agrees with what the list is showing.
     """
     return await _guard(
         environment_service.list_environment_sessions(
-            str(user.id), env_id, limit=limit, offset=offset
+            str(user.id), env_id, limit=limit, offset=offset,
+            provider=provider, status=status, query=q,
         )
+    )
+
+
+@router.post("/environments/{env_id}/sessions/{session_id}/sync")
+async def sync_environment_session(
+    env_id: str, session_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """Re-read ONE session from the node (the detail page's 同步 button).
+
+    Reconciles just this row's title/status/last-activity — the rest of the list
+    is untouched. A session the node no longer reports is marked ended.
+    """
+    return await _guard(
+        environment_service.sync_environment_session(str(user.id), env_id, session_id)
     )
 
 
@@ -405,10 +424,11 @@ async def get_session_transcript(
     tail_lines: int = 80,
     user: User = Depends(get_current_user),
 ) -> dict:
-    """Session detail: the session's own info + a slice of its recent history.
+    """Session detail: the session's own info + a window of its history.
 
     History is read from the editor's own records on the node at open time —
-    never imported, never stored. ``tail_lines`` is bounded server-side.
+    never imported, never stored. ``tail_lines`` is the window size and is
+    bounded server-side: the detail page grows it to reach the first turn.
     """
     return await _guard(
         environment_service.get_session_transcript(
