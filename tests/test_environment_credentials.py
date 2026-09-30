@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
@@ -1442,3 +1442,199 @@ async def test_adopt_releases_the_claim_on_internal_error(tortoise_db, monkeypat
         owner, env["id"], "ext-1", parent_api_key_id=7
     )
     assert second["reused"] is False
+
+
+# ── 环境资源：节点为准、单列表、操作即下发 ─────────────────────────────────────
+#
+# 用户口径："数据本身就是以节点为准，服务器只是一个副本，所有操作都是下发到节点
+# 去处理的，服务器只是显示使用。" 曾有配置行(extras)/节点快照两块，现在合成一份：
+# 隔离档 = 配置行 + 节点状态，不隔离档 = 系统环境那份（同一个 HOME 同一份数据）。
+
+from user_platform.models_environment import (  # noqa: E402
+    NodeSystemEnvEntry,
+    TaskEnvironmentInstalled,
+    TaskEnvironmentResource,
+)
+
+
+def _utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+@pytest.mark.asyncio
+async def test_detail_isolated_is_one_list_without_extras(tortoise_db):
+    """隔离档：一个列表；extras 字段整个没了。状态按节点扫描 diff 出来。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    await TaskEnvironmentResource.create(
+        id=uuid.uuid4(), env_id=env["id"], kind="skill",
+        resource_id=uuid.uuid4(), name="sk-1", version="1.0")
+    await TaskEnvironmentResource.create(
+        id=uuid.uuid4(), env_id=env["id"], kind="skill",
+        resource_id=uuid.uuid4(), name="sk-2", version="")
+    await TaskEnvironmentResource.create(
+        id=uuid.uuid4(), env_id=env["id"], kind="mcp",
+        resource_id=uuid.uuid4(), name="mcp-1", version="")
+    # 节点只报了 sk-1：sk-2 是 pending（还没装上），mcp 永远是 config
+    await TaskEnvironmentInstalled.create(
+        id=uuid.uuid4(), env_id=env["id"], kind="skill", name="sk-1",
+        version="1.0", reported_at=_utcnow())
+
+    detail = await env_service.environment_detail(user_id, env["id"])
+    assert "extras" not in detail
+    states = {r["name"]: r["state"] for r in detail["resources"]}
+    assert states == {"sk-1": "installed", "sk-2": "pending", "mcp-1": "config"}
+
+
+@pytest.mark.asyncio
+async def test_detail_external_reads_the_node_truth(tortoise_db, monkeypatch):
+    """不隔离档：详情直接读系统环境那份（NodeSystemEnvEntry），不养第二份快照；
+    removable 按 platform_managed——操作者本机装的只能看不能删。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e",
+        workspace_mode="external", external_path="D:/code/x")
+
+    async def _fake_node_detail(_user, _node):
+        return {"resources": {
+            "skill": [{"id": "e1", "name": "本机技能", "version": "", "platform_managed": False}],
+            "plugin": [{"id": "e2", "name": "平台插件", "version": "2.0", "platform_managed": True}],
+            "mcp": [],
+        }}
+    monkeypatch.setattr(
+        "user_platform.system_env_service.system_env_detail", _fake_node_detail)
+
+    detail = await env_service.environment_detail(user_id, env["id"])
+    by_name = {r["name"]: r for r in detail["resources"]}
+    assert by_name["平台插件"]["removable"] is True
+    assert by_name["本机技能"]["removable"] is False
+    assert all(r["state"] == "installed" for r in detail["resources"])
+
+
+@pytest.mark.asyncio
+async def test_add_isolated_writes_row_and_dispatches_now(tortoise_db, monkeypatch):
+    """隔离档添加 = 写配置行 + **立即**下发（不再有"待同步"中间态）；
+    MCP 是配置不是文件，没有下发步骤。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    rid = uuid.uuid4()
+
+    async def _fake_visible(_user, _team, _kind):
+        return [{"id": str(rid), "name": "技能A", "display_name": "技能A", "version": "1.0"}]
+    monkeypatch.setattr(
+        "user_platform.resource_reference_service.visible_references", _fake_visible)
+
+    dispatched: list[str] = []
+
+    async def _fake_dispatch(user, env_id, *, team_id, request_base_url=""):
+        dispatched.append(env_id)
+    monkeypatch.setattr(env_service, "_dispatch_and_refresh", _fake_dispatch)
+
+    out = await env_service.add_environment_resource(
+        user_id, env["id"], kind="skill", resource_id=str(rid), team_id="t")
+    assert out["name"] == "技能A"
+    assert dispatched == [env["id"]]
+
+    mid = uuid.uuid4()
+
+    async def _fake_visible_mcp(_user, _team, _kind):
+        return [{"id": str(mid), "name": "m", "display_name": "m", "version": ""}]
+    monkeypatch.setattr(
+        "user_platform.resource_reference_service.visible_references", _fake_visible_mcp)
+    await env_service.add_environment_resource(
+        user_id, env["id"], kind="mcp", resource_id=str(mid), team_id="t")
+    assert dispatched == [env["id"]]   # MCP 没触发下发
+
+
+@pytest.mark.asyncio
+async def test_add_external_installs_to_system_env(tortoise_db, monkeypatch):
+    """不隔离档添加 = 走系统环境安装（同一个 HOME），不写环境配置行；
+    MCP 在不隔离档没有下发通道（节点不写操作者 ~/.mcp.json），明确拒绝。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e",
+        workspace_mode="external", external_path="D:/code/x")
+    captured: dict = {}
+
+    async def _fake_install(user, node_id, *, kind, resource_id, overwrite, team_id,
+                            request_base_url=""):
+        captured.update(node_id=node_id, kind=kind, resource_id=resource_id)
+        return []
+    monkeypatch.setattr("user_platform.system_env_service.install_to_system_env", _fake_install)
+
+    rid = uuid.uuid4()
+    await env_service.add_environment_resource(
+        user_id, env["id"], kind="skill", resource_id=str(rid), team_id="t")
+    assert captured == {"node_id": NODE_ID, "kind": "skill", "resource_id": str(rid)}
+    assert await TaskEnvironmentResource.filter(env_id=env["id"]).count() == 0
+
+    with pytest.raises(EnvironmentError):
+        await env_service.add_environment_resource(
+            user_id, env["id"], kind="mcp", resource_id=str(rid), team_id="t")
+
+
+@pytest.mark.asyncio
+async def test_remove_isolated_deletes_row_and_prunes(tortoise_db, monkeypatch):
+    """隔离档删除 = 删配置行 + 立即下发 prune（节点按期望集把文件卸掉）。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+    row = await TaskEnvironmentResource.create(
+        id=uuid.uuid4(), env_id=env["id"], kind="plugin",
+        resource_id=uuid.uuid4(), name="p-1", version="")
+    dispatched: list[str] = []
+
+    async def _fake_dispatch(user, env_id, *, team_id, request_base_url=""):
+        dispatched.append(env_id)
+    monkeypatch.setattr(env_service, "_dispatch_and_refresh", _fake_dispatch)
+
+    out = await env_service.remove_environment_resource(user_id, env["id"], str(row.id))
+    assert out["name"] == "p-1"
+    assert dispatched == [env["id"]]
+    assert await TaskEnvironmentResource.filter(id=row.id).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_remove_external_uses_node_entry(tortoise_db, monkeypatch):
+    """不隔离档的 entry_id 是 NodeSystemEnvEntry 的行，删除走系统环境卸载。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e",
+        workspace_mode="external", external_path="D:/code/x")
+    entry = await NodeSystemEnvEntry.create(
+        id=uuid.uuid4(), node_id=NODE_ID, kind="skill", name="本机技能",
+        platform_managed=True, reported_at=_utcnow())
+    calls: dict = {}
+
+    async def _fake_remove(user, node_id, *, kind, name):
+        calls.update(node_id=node_id, kind=kind, name=name)
+        return {"removed": True}
+    monkeypatch.setattr("user_platform.system_env_service.remove_from_system_env", _fake_remove)
+
+    out = await env_service.remove_environment_resource(user_id, env["id"], str(entry.id))
+    assert calls == {"node_id": NODE_ID, "kind": "skill", "name": "本机技能"}
+    assert out["deleted"] is True
+
+    # 别的节点的行不能借这个环境删掉
+    other = await NodeSystemEnvEntry.create(
+        id=uuid.uuid4(), node_id="node-elsewhere", kind="skill", name="x",
+        reported_at=_utcnow())
+    with pytest.raises(EnvironmentError):
+        await env_service.remove_environment_resource(user_id, env["id"], str(other.id))
+
+
+@pytest.mark.asyncio
+async def test_refresh_inventory_external_routes_to_system_env(tortoise_db, monkeypatch):
+    """刷新副本按档位分流：不隔离档刷的是系统环境那份，不是环境快照。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e",
+        workspace_mode="external", external_path="D:/code/x")
+    refreshed: list[str] = []
+
+    async def _fake_refresh(user, node_id, **_kwargs):
+        refreshed.append(node_id)
+        return []
+    monkeypatch.setattr("user_platform.system_env_service.refresh_system_env", _fake_refresh)
+
+    await env_service.refresh_environment_inventory(user_id, env["id"])
+    assert refreshed == [NODE_ID]

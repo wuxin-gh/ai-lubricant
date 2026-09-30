@@ -45,10 +45,15 @@ async def _guard(coro):
     """
     from .node_client import NodeServerUnavailable
     from .node_client.errors import RPCError
+    from .system_env_service import SystemEnvError
 
     try:
         return await coro
     except EnvironmentError as exc:
+        raise HTTPException(status_code=_STATUS_BY_CODE.get(exc.code, 400), detail=exc.message)
+    except SystemEnvError as exc:
+        # 不隔离档的 add/remove 复用系统环境服务（install/remove），它抛
+        # SystemEnvError；映射与 EnvironmentError 同口径（404/403/400）。
         raise HTTPException(status_code=_STATUS_BY_CODE.get(exc.code, 400), detail=exc.message)
     except NodeServerUnavailable as exc:
         raise HTTPException(status_code=503, detail=f"节点控制面不可用：{exc}")
@@ -198,28 +203,36 @@ async def list_environment_resources(env_id: str, user: User = Depends(get_curre
 async def add_environment_resource(
     env_id: str,
     body: AddEnvResourceReq,
+    request: Request,
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
-    """Add a granted skill/MCP/plugin to the environment's configured set.
-
-    Bumps the environment revision, so the page shows 待同步 until the next sync
-    actually installs it on the node.
+    """Add a granted skill/MCP/plugin to the environment — installed on the node
+    immediately (not "待同步 until the next sync"). The node is the source of
+    truth; the page refreshes right after to show reality.
     """
+    base = str(request.base_url).rstrip("/")
     return await _guard(
         environment_service.add_environment_resource(
-            str(user.id), env_id, kind=body.kind, resource_id=body.resource_id, team_id=team_id
+            str(user.id), env_id, kind=body.kind, resource_id=body.resource_id,
+            team_id=team_id, request_base_url=base,
         )
     )
 
 
 @router.delete("/environments/{env_id}/resources/{entry_id}")
 async def remove_environment_resource(
-    env_id: str, entry_id: str, user: User = Depends(get_current_user)
+    env_id: str,
+    entry_id: str,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
 ) -> dict:
-    """Remove a resource from the environment (uninstalled on the next sync)."""
+    """Remove a resource from the environment — uninstalled on the node
+    immediately (prune for isolated, file-delete for system tier)."""
     return await _guard(
-        environment_service.remove_environment_resource(str(user.id), env_id, entry_id)
+        environment_service.remove_environment_resource(
+            str(user.id), env_id, entry_id, team_id=team_id
+        )
     )
 
 

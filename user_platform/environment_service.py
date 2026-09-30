@@ -504,17 +504,42 @@ async def list_environment_resources(user_id: str, env_id: str) -> list[dict]:
 
 
 async def add_environment_resource(
-    user_id: str, env_id: str, *, kind: str, resource_id: str, team_id: str
+    user_id: str, env_id: str, *, kind: str, resource_id: str, team_id: str,
+    request_base_url: str = "",
 ) -> dict:
-    """Add one granted resource to an environment's configured set.
+    """Add one granted resource to an environment — **installed on the node now**.
 
     The reference must be visible to this user (same rule tasks follow), so an
-    environment cannot smuggle in a resource the user was never granted. Adding
-    bumps ``revision``, which is what makes the page show 待同步.
+    environment cannot smuggle in a resource the user was never granted.
+
+    节点是唯一真相，平台只是副本：所以这里不只是写一行配置，而是立刻把变更下发
+    到节点（隔离档 sync_environment 按期望集 prune，不隔离档走系统环境安装），
+    然后重读节点事实。下发失败就把错误抛出去——不留在"待同步"里骗人。
     """
     row = await get_environment(user_id, env_id)
     kind = _normalize_kind(kind)
     rid = _uuid(resource_id, field="resource_id")
+    mode = str(row.workspace_mode or "").strip().lower()
+
+    if not resolve_isolated(mode):
+        # 不隔离档：环境的 HOME 就是操作者 HOME，跟节点系统环境面板同一份数据。
+        # 走系统环境安装路径（它会自己重读节点），不碰 TaskEnvironmentResource
+        # ——那份配置行对不隔离档没有意义（资源本来就活在操作者 HOME 里）。
+        if kind == ENV_RESOURCE_MCP:
+            # 节点不写操作者本机 MCP 配置（~/.mcp.json 是编辑器自己的），所以
+            # 这里没有"下发安装"这一步；本机已有的 MCP 自动生效。
+            raise EnvironmentError(
+                "invalid_argument",
+                "不隔离环境的 MCP 跟随节点操作者本机配置（~/.mcp.json），平台不下发；"
+                "本机已有的会自动生效",
+            )
+        from .system_env_service import install_to_system_env
+
+        await install_to_system_env(
+            user_id, str(row.node_id), kind=kind, resource_id=str(rid),
+            overwrite=False, team_id=team_id, request_base_url=request_base_url,
+        )
+        return {"kind": kind, "resource_id": str(rid), "state": "installed"}
 
     from .resource_reference_service import visible_references
 
@@ -555,25 +580,69 @@ async def add_environment_resource(
     )
     row.revision = int(row.revision or 0) + 1
     await row.save()
+    # MCP 不是文件（节点只读 ~/.mcp.json，从不写它），所以没有"下发安装"这一步；
+    # 它由任务派发时按 principal 现解析合并——配置行就是它的全部事实。
+    if kind != ENV_RESOURCE_MCP:
+        await _dispatch_and_refresh(user_id, env_id, team_id=team_id,
+                                    request_base_url=request_base_url)
     return _resource_dict(created)
 
 
-async def remove_environment_resource(user_id: str, env_id: str, entry_id: str) -> dict:
-    """Remove one resource from the environment's configured set.
+async def remove_environment_resource(
+    user_id: str, env_id: str, entry_id: str, *, team_id: str = ""
+) -> dict:
+    """Remove one resource from the environment — **uninstalled on the node now**.
 
-    This is a real uninstall intent (the next sync prunes it from the node), as
-    opposed to a task deactivating a resource for one run.
+    节点为准，按档位分流（entry_id 的空间不同）：
+
+    * 不隔离档：列表来自系统环境（``NodeSystemEnvEntry``，同一个 HOME 同一份
+      数据），entry_id 是它的行——卸的是节点上的文件（只有平台装的可卸，
+      操作者本机装的节点会拒绝，错误照实抛）。
+    * 隔离档：entry_id 是环境配置行，删行后立即按期望集 prune 下发到节点。
+
+    MCP（配置行）两边都不动文件——它由任务派发时解析，删行即可。
     """
     row = await get_environment(user_id, env_id)
+    mode = str(row.workspace_mode or "").strip().lower()
+
+    if not resolve_isolated(mode):
+        from .models_environment import NodeSystemEnvEntry
+        from .system_env_service import remove_from_system_env
+
+        node_entry = await NodeSystemEnvEntry.get_or_none(
+            id=_uuid(entry_id, field="entry_id")
+        )
+        if node_entry is None or str(node_entry.node_id) != str(row.node_id):
+            raise EnvironmentError("not_found", "该资源不在此环境的节点上")
+        if node_entry.kind == ENV_RESOURCE_MCP:
+            raise EnvironmentError(
+                "invalid_argument", "MCP 跟随节点操作者本机配置，平台不下发删除"
+            )
+        kind, name = node_entry.kind, node_entry.name
+        await remove_from_system_env(user_id, str(row.node_id), kind=kind, name=name)
+        return {"deleted": True, "kind": kind, "name": name}
+
     entry = await TaskEnvironmentResource.get_or_none(
         id=_uuid(entry_id, field="entry_id"), env_id=row.id
     )
     if entry is None:
         raise EnvironmentError("not_found", "该资源不在环境中")
+    kind, name = entry.kind, entry.name or ""
     await entry.delete()
     row.revision = int(row.revision or 0) + 1
     await row.save()
-    return {"deleted": True, "id": str(entry.id)}
+    if kind != ENV_RESOURCE_MCP:
+        await _dispatch_and_refresh(user_id, env_id, team_id=team_id)
+    return {"deleted": True, "id": str(entry.id), "kind": kind, "name": name}
+
+
+async def _dispatch_and_refresh(
+    user_id: str, env_id: str, *, team_id: str, request_base_url: str = ""
+) -> None:
+    """把环境的期望集下发到节点，然后重读节点事实。失败就抛，不留"待同步"。"""
+    await sync_environment(
+        user_id, env_id, team_id=team_id, request_base_url=request_base_url
+    )
 
 
 # ── sync + inventory (desired state → node, node → observed state) ────────────
@@ -643,44 +712,36 @@ async def sync_environment(
 
 
 async def refresh_environment_inventory(user_id: str, env_id: str) -> list[dict]:
-    """扫这个环境的 HOME 里物理装了什么，整表替换存下来。
+    """重读节点事实，更新显示副本。
 
-    整表替换是重点：inventory 是「观察到的状态」的快照，节点上删掉的资源这里必须
-    跟着消失，不能留一行陈旧记录说它还装着。
+    两档数据源不同（详情页读哪张表，这里就刷哪张）：
 
-    **按隔离档分流两套扫描**（HOME 一样，但节点侧扫描的目录对不上）：
-
-    * 隔离档（shared/worktree/fresh）的编辑器跑在 ``<work_root>/envs/<env_id>``，
-      这正是控制面 ``inspect_environment`` 帧扫的目录（``.agents/skills``、
-      ``.agents/plugins``），用现成的那条；
-    * 外部档（system）的编辑器跑在**操作者真实 HOME**——节点侧那条只看 envs 目录，
-      会报 0 条。**外部档的 HOME 就是操作者 HOME**，所以这里复用系统环境那条
-      ``inspect_system_env`` 扫描：它覆盖 ``~/.agents``、``~/.claude/skills``、
-      ``installed_plugins.json`` 和 ``~/.mcp.json``，正好把 MCP 也带进来（MCP 不是
-      磁盘文件，别的路径拿不到）。
-
-    MCP 也只在这里出现（作为观察到的「装了」），平台侧仍不把它当配置——配置由任务
-    自己 principal 现解析，详情页里 MCP 行仍是「配置」。
+    * 隔离档（fresh/shared/worktree）：节点 ``inspect_environment`` 扫该环境
+      HOME 的 ``.agents/{skills,plugins}``，整表替换 ``TaskEnvironmentInstalled``
+      （快照——节点上删掉的平台这边必须跟着消失）。
+    * 不隔离档（external）：环境的 HOME 就是操作者 HOME，事实在
+      ``NodeSystemEnvEntry``（跟节点系统环境面板同一份），走 ``refresh_system_env``
+      ——不再往环境快照里写第二份（两份副本各刷各的必然对不上）。
     """
     from .models_environment import resolve_isolated
-    from .nodes_service import nodes_service
     from .node_client import get_local_node_client
 
     row = await get_environment(user_id, env_id)
-    use_system_scan = not resolve_isolated(str(row.workspace_mode or ""))
+    mode = str(row.workspace_mode or "").strip().lower()
+    if not resolve_isolated(mode):
+        from .system_env_service import refresh_system_env
+
+        await refresh_system_env(user_id, str(row.node_id))
+        return []
+
     try:
-        if use_system_scan:
-            result = await nodes_service.inspect_system_env(row.node_id, "")
-        else:
-            result = await get_local_node_client().inspect_environment(row.node_id, str(row.id))
+        result = await get_local_node_client().inspect_environment(row.node_id, str(row.id))
     except Exception as exc:  # noqa: BLE001 — 节点不可达是运行常态，报可诊断的错
         raise EnvironmentError("failed_precondition", f"扫描节点环境目录失败：{exc}") from exc
 
     observed = [item for item in (result.get("installed") or []) if isinstance(item, dict)]
     # 去重必须按 **(kind, name)**——表上的唯一键就是 (env_id, kind, name)，不含
-    # provider。inspect_system_env 在每个编辑器上各扫一遍，同一个名字会出现多条
-    # （claude 的 .claude.json 里有台叫 mcpServers 的服务器、codex 也可能有同名
-    # 条目），不去重就撞唯一键抛 500。provider 只是扫描来源、不入库，所以留第一条。
+    # provider。同一个名字被多个来源报到两次时留第一条，不去重会撞唯一键抛 500。
     deduped: dict[tuple[str, str], dict] = {}
     for item in observed:
         kind = str(item.get("kind") or "").strip() or ENV_RESOURCE_SKILL
@@ -703,14 +764,66 @@ async def refresh_environment_inventory(user_id: str, env_id: str) -> list[dict]
 
 
 async def environment_detail(user_id: str, env_id: str) -> dict:
-    """Environment + its configured set + what the node reported, already diffed.
+    """Environment + its configured set.
 
-    Each configured skill/plugin is labelled ``installed`` or ``pending``; entries
-    the node reported with no configured counterpart are ``extra`` (installed by
-    hand from a maintenance shell). MCP rows are always ``config`` — they are
-    never on disk, so "installed" does not apply to them.
+    Single list of resources: for isolated environments, each configured skill/plugin
+    is labelled ``installed`` (node saw it) or ``pending`` (not on disk yet).
+    For system (external) environments, we read directly from NodeSystemEnvEntry —
+    the operator's HOME inventory — so there is no "extras" split; database and node
+    are the same source of truth. MCP rows are always ``config`` — they are never
+    on disk, so "installed" does not apply to them.
+
+    No more "configured vs extra" split: all operations go to the node immediately,
+    and we refresh right after to show reality. The page shows what the node has,
+    period.
     """
     row = await get_environment(user_id, env_id)
+    mode = str(row.workspace_mode or "").strip().lower()
+    is_isolated = resolve_isolated(mode)
+
+    if not is_isolated:
+        # 不隔离档：直接读系统环境表（跟节点系统环境面板同一个 HOME 同一份数据），
+        # 不再自己养 TaskEnvironmentInstalled 快照。环境自己的 MCP 配置行（任务
+        # 派发时解析，不落盘）也并进同一个列表——它们是"这个环境的资源"，只是
+        # 生效时机在派发。
+        from .system_env_service import system_env_detail
+
+        try:
+            node_detail = await system_env_detail(user_id, str(row.node_id or ""))
+        except Exception as exc:  # noqa: BLE001 — 节点不可用/未授权时详情页仍要能开
+            logger.info("[env] system env detail unavailable for {}: {}", row.node_id, exc)
+            node_detail = {"resources": {}}
+
+        mcp_rows = {
+            str(e.name): e
+            for e in await TaskEnvironmentResource.filter(env_id=row.id, kind=ENV_RESOURCE_MCP)
+        }
+        resources: list[dict] = [
+            _resource_dict(e) | {"state": "config", "removable": True}
+            for e in mcp_rows.values()
+        ]
+        seen_mcp = set(mcp_rows)
+        for kind in (ENV_RESOURCE_SKILL, ENV_RESOURCE_PLUGIN, ENV_RESOURCE_MCP):
+            for entry in node_detail.get("resources", {}).get(kind, []) or []:
+                if kind == ENV_RESOURCE_MCP and str(entry.get("name") or "") in seen_mcp:
+                    continue  # 平台配置行已覆盖同名 MCP，不重复列
+                resources.append({
+                    "id": str(entry.get("id") or ""),
+                    "kind": kind,
+                    "resource_id": "",
+                    "name": str(entry.get("name") or ""),
+                    "version": str(entry.get("version") or ""),
+                    "state": "installed",
+                    # platform_managed = 平台装的（可卸）；操作者本机装的只能看
+                    "removable": bool(entry.get("platform_managed"))
+                    and kind in (ENV_RESOURCE_SKILL, ENV_RESOURCE_PLUGIN),
+                })
+        detail_dict = _env_dict(row)
+        detail_dict["resources"] = resources
+        return detail_dict
+
+    # 隔离档：列表 = 配置行 + 状态从节点扫描结果取（installed/pending）。
+    # extras/"未配置"整个删掉——所有操作即下发，不存在"节点上有但平台没配"的显示。
     configured = await TaskEnvironmentResource.filter(env_id=row.id).order_by("kind", "name")
     installed = await TaskEnvironmentInstalled.filter(env_id=row.id)
 
@@ -718,7 +831,6 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
         (item.kind, item.name): item for item in installed
     }
     resources: list[dict] = []
-    matched: set[tuple[str, str]] = set()
     for entry in configured:
         item = _resource_dict(entry)
         if entry.kind == ENV_RESOURCE_MCP:
@@ -728,26 +840,14 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
             continue
         key = (entry.kind, entry.name)
         if key in observed:
-            matched.add(key)
             item["state"] = "installed"
             item["installed_version"] = observed[key].version or ""
         else:
             item["state"] = "pending"
         resources.append(item)
 
-    extras = [
-        {
-            "kind": key[0],
-            "name": key[1],
-            "version": item.version or "",
-            "state": "extra",
-        }
-        for key, item in observed.items()
-        if key not in matched
-    ]
     detail = _env_dict(row)
     detail["resources"] = resources
-    detail["extras"] = extras
     return detail
 
 
