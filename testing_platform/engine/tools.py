@@ -1,0 +1,442 @@
+"""工具注册表 + 内置工具骨架（06 §3 / 01 §4.2）。
+
+步骤按 `type` 分发到工具：
+
+| 步骤 type | 工具 |
+|---|---|
+| `request` | `http` |
+| `wait`    | `wait` |
+| `check`   | `assert`（独立断言步） |
+| `page`    | `browser` —— **不实现**，stub 报「未注册」 |
+| `android` / `ios` | `device_control` —— **不实现**，stub |
+| `custom`  | `tool_ref` 指向的自定义工具 —— **不实现**，stub |
+
+工具用 `@register_tool` 装饰器注册；每个工具是
+`async def run(step, ctx) -> ToolResult`（也可写同步，框架用 maybe_await 适配）。
+
+`ToolResult` 统一承载：
+- `response`：供 `{{response.*}}` 引用（http 返回 {status, headers, body}）
+- `result`：供 `{{result.*}}` 引用（工具自报的额外产物）
+- `evidence`：证据（04 §1.4，截图/日志/网络包等）
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from .aio import maybe_await
+from .errors import StepParamsError, ToolExecutionError, ToolNotRegisteredError
+from .variables import ExecutionContext, eval_expression
+
+# ── 工具结果 ────────────────────────────────────────────────────
+@dataclass
+class ToolResult:
+    """一次工具调用的产物。"""
+
+    response: Any = None                     # → {{response.*}}
+    result: Any = None                       # → {{result.*}}
+    evidence: list[dict] = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+
+    @staticmethod
+    def of(response: Any = None, result: Any = None, **meta: Any) -> "ToolResult":
+        return ToolResult(response=response, result=result, meta=meta)
+
+
+# ── 注册表 ──────────────────────────────────────────────────────
+@dataclass
+class Tool:
+    name: str
+    params_schema: dict
+    run: Callable[[dict, ExecutionContext], Any]
+    description: str = ""
+    #: 该工具覆盖的步骤类型（step.type → tool）
+    step_types: tuple[str, ...] = ()
+
+
+class ToolRegistry:
+    """工具注册表：`register_tool` 注册，`get(name)` 取，`run(name, step, ctx)` 执行。"""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def register(
+        self,
+        name: Optional[str] = None,
+        *,
+        params_schema: Optional[dict] = None,
+        description: str = "",
+        step_types: Optional[tuple[str, ...]] = None,
+    ):
+        """`@register_tool("http")` 装饰器。"""
+
+        def deco(func: Callable[..., Any]) -> Callable[..., Any]:
+            tool_name = name or func.__name__
+            doc = (func.__doc__ or "").strip()
+            brief = doc.splitlines()[0] if doc else ""
+            self._tools[tool_name] = Tool(
+                name=tool_name,
+                params_schema=params_schema or {},
+                run=func,
+                description=description or brief,
+                step_types=tuple(step_types or ()),
+            )
+            return func
+
+        return deco
+
+    def add(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool:
+        try:
+            return self._tools[name]
+        except KeyError:
+            raise ToolNotRegisteredError(
+                f"工具未注册：{name!r}（已注册：{self.names() or ['无']}）"
+            ) from None
+
+    def has(self, name: str) -> bool:
+        return name in self._tools
+
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
+    def for_step_type(self, step_type: str) -> Optional[Tool]:
+        for tool in self._tools.values():
+            if step_type in tool.step_types:
+                return tool
+        return None
+
+    async def run(self, tool_name: str, step: dict, ctx: ExecutionContext) -> ToolResult:
+        """执行工具（同步/异步统一适配），并把产物归一为 ToolResult。"""
+        tool = self.get(tool_name)
+        outcome = await maybe_await(tool.run(step, ctx))
+        if outcome is None:
+            return ToolResult()
+        if isinstance(outcome, ToolResult):
+            return outcome
+        if isinstance(outcome, dict):
+            if {"response", "result", "evidence", "meta"} & set(outcome):
+                return ToolResult(
+                    response=outcome.get("response"),
+                    result=outcome.get("result"),
+                    evidence=list(outcome.get("evidence") or []),
+                    meta=dict(outcome.get("meta") or {}),
+                )
+            return ToolResult(response=outcome)
+        return ToolResult(response=outcome)
+
+
+# ── 进程默认注册表 ──────────────────────────────────────────────
+# 注意：装饰器在模块导入期间就执行注册，因此这里只建**空**注册表，
+# 内置工具在导入各 *Tool 函数时由装饰器逐个注册进来；
+# `build_default_registry()` 另建全新注册表供测试隔离使用。
+_DEFAULT_REGISTRY: Optional[ToolRegistry] = None
+
+
+def default_registry() -> ToolRegistry:
+    global _DEFAULT_REGISTRY
+    if _DEFAULT_REGISTRY is None:
+        _DEFAULT_REGISTRY = ToolRegistry()
+    return _DEFAULT_REGISTRY
+
+
+def register_tool(
+    name: Optional[str] = None,
+    *,
+    params_schema: Optional[dict] = None,
+    description: str = "",
+    step_types: Optional[tuple[str, ...]] = None,
+):
+    """模块级装饰器：注册工具到进程默认注册表。"""
+    return default_registry().register(
+        name, params_schema=params_schema, description=description, step_types=step_types
+    )
+
+
+# ── 内置工具：http ──────────────────────────────────────────────
+@register_tool(
+    "http",
+    step_types=("request",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]},
+            "url": {"type": "string"},
+            "headers": {"type": "object"},
+            "body": {},
+            "params": {"type": "object"},
+            "timeout": {"type": "number"},
+            "transport": {"type": "object"},   # 传输层合并结果（common_headers / path_rewrite）
+        },
+        "required": ["method", "url"],
+    },
+)
+async def http_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """HTTP 请求工具：method / url / headers / body → {status, headers, body}。
+
+    `params` 已被执行器解析过变量；这里只做请求构造与发送。
+    `httpx` 存在时真发请求；缺失时抛 ToolExecutionError（骨架不静默）。
+    """
+    params = step.get("params") or {}
+    method = str(params.get("method", "GET")).upper()
+    url = params.get("url")
+    if not url:
+        raise StepParamsError("http 步骤缺少 params.url")
+    headers = dict(params.get("headers") or {})
+    body = params.get("body")
+    query = params.get("params")
+    timeout = float(params.get("timeout", 30))
+
+    # 传输层公共头（auth 注入后由执行器写入 ctx.auth，这里合并 common_headers）
+    transport = params.get("transport") or {}
+    for key, value in (transport.get("common_headers") or {}).items():
+        headers.setdefault(key, value)
+    if transport.get("path_rewrite") and isinstance(url, str):
+        url = _apply_path_rewrite(url, transport["path_rewrite"])
+
+    request = {
+        "method": method,
+        "url": url,
+        "headers": headers,
+        "params": query,
+        "body": body,
+        "timeout": timeout,
+    }
+    started = time.monotonic()
+    status, resp_headers, resp_body = await _send_http(request)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    response = {
+        "status": status,
+        "headers": resp_headers,
+        "body": resp_body,
+        "elapsed_ms": elapsed_ms,
+    }
+    return ToolResult(
+        response=response,
+        result={"status": status, "elapsed_ms": elapsed_ms},
+        evidence=[{"kind": "network", "meta": {**request, "status": status}}],
+        meta={"elapsed_ms": elapsed_ms},
+    )
+
+
+def _apply_path_rewrite(url: str, rules: dict) -> str:
+    for prefix, replacement in rules.items():
+        if prefix in url:
+            return url.replace(prefix, str(replacement), 1)
+    return url
+
+
+async def _send_http(request: dict) -> tuple[int, dict, Any]:
+    """真正发送 HTTP。用 httpx（异步）；未安装则报错（不静默返回假数据）。"""
+    try:
+        import httpx  # 局部 import：只在真正发请求时依赖
+    except ImportError as exc:  # pragma: no cover - 环境相关
+        raise ToolExecutionError(
+            "http 工具需要 httpx（异步 HTTP 客户端），当前环境未安装",
+            details={"url": request["url"]},
+        ) from exc
+
+    body = request.get("body")
+    kwargs: dict[str, Any] = {
+        "headers": request.get("headers") or None,
+        "params": request.get("params") or None,
+        "timeout": request.get("timeout", 30),
+    }
+    if isinstance(body, (dict, list)):
+        kwargs["json"] = body
+    elif body is not None:
+        kwargs["content"] = body if isinstance(body, (bytes, str)) else str(body)
+
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.request(request["method"], request["url"], **kwargs)
+    except Exception as exc:  # 网络异常统一包成 ToolExecutionError
+        raise ToolExecutionError(f"http 请求失败：{exc}", details={"url": request["url"]}) from exc
+
+    text = resp.text
+    parsed: Any = text
+    content_type = resp.headers.get("content-type", "")
+    if "json" in content_type:
+        try:
+            parsed = resp.json()
+        except ValueError:
+            parsed = text
+    return resp.status_code, dict(resp.headers), parsed
+
+
+# ── 内置工具：wait ──────────────────────────────────────────────
+@register_tool(
+    "wait",
+    step_types=("wait",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "seconds": {"type": "number"},
+            "until_cond": {"type": "string"},   # 轮询条件，满足即返回
+            "interval": {"type": "number"},
+            "timeout": {"type": "number"},
+        },
+    },
+)
+async def wait_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """等待工具：`seconds` 固定等待；`until_cond` 轮询条件（默认 0.5s 间隔，超时 30s）。"""
+    params = step.get("params") or {}
+    seconds = params.get("seconds")
+    until = params.get("until_cond") or params.get("until")
+    started = time.monotonic()
+
+    if until:
+        interval = float(params.get("interval", 0.5))
+        timeout = float(params.get("timeout", 30))
+        last_error: Optional[Exception] = None
+        while True:
+            try:
+                if eval_expression(until, ctx.resolver):
+                    elapsed = int((time.monotonic() - started) * 1000)
+                    return ToolResult.of(result={"waited_ms": elapsed, "satisfied": True})
+            except Exception as exc:  # 条件暂不可求值 → 继续等（变量可能尚未产出）
+                last_error = exc
+            if time.monotonic() - started >= timeout:
+                raise ToolExecutionError(
+                    f"wait 条件超时（{timeout}s 未满足）：{until!r}",
+                    details={"until": until, "last_error": str(last_error) if last_error else None},
+                )
+            await asyncio.sleep(interval)
+
+    delay = float(seconds if seconds is not None else 0)
+    if delay < 0:
+        raise StepParamsError(f"wait.seconds 不能为负：{delay}")
+    await asyncio.sleep(delay)
+    elapsed = int((time.monotonic() - started) * 1000)
+    return ToolResult.of(result={"waited_ms": elapsed, "satisfied": True})
+
+
+# ── 内置工具：assert（独立断言步）───────────────────────────────
+@register_tool(
+    "assert",
+    step_types=("check",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "checks": {"type": "array"},          # 断言列表（与 post_checks 同构）
+            "value": {},                          # 被断言的实际值（可选，缺省用当前 response）
+        },
+    },
+)
+async def assert_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """独立断言步：对 `params.value`（缺省取当前 response）跑 `params.checks`。
+
+    断言执行与失败上抛交给执行器（执行器持有断言注册表与 CheckError 语义），
+    这里只把「被断言的实际值」整理好返回，并声明 `defer_checks=True`。
+    """
+    params = step.get("params") or {}
+    actual = params.get("value", ctx.response)
+    checks = params.get("checks") or step.get("post_checks") or []
+    if not checks:
+        raise StepParamsError("check 步骤必须提供 params.checks（或步骤级 post_checks）")
+    return ToolResult(
+        response=actual,
+        result={"checks": checks},
+        meta={"defer_checks": True, "actual": actual, "checks": checks},
+    )
+
+
+# ── 未实现步骤类型的 stub ───────────────────────────────────────
+#: 明确「不实现」的步骤类型 → 工具名（调用即报未注册，不静默降级）
+UNIMPLEMENTED_STEP_TYPES: dict[str, str] = {
+    "page": "browser",
+    "mobile": "device_control",
+    "android": "device_control",
+    "ios": "device_control",
+    "custom": "__custom_tool__",
+    "sql": "db",
+    "ws": "ws",
+}
+
+
+def resolve_tool_for_step(step: dict, registry: Optional[ToolRegistry] = None) -> str:
+    """把步骤解析为工具名。
+
+    优先级：
+    1. 步骤显式给了 `tool` 字段（design §19.1 的交换格式）且该工具已注册 → 直接用它
+    2. 步骤 `type` 映射到工具（01 §4.2）
+    3. 未实现/未注册的类型 → 返回其工具名，调用时统一报「未注册」
+
+    `custom` 类型取 `params.tool_ref`；`script` 类型需要方法注册表（骨架未接入）。
+    """
+    registry = registry or default_registry()
+    explicit_tool = step.get("tool")
+    if explicit_tool and registry.has(str(explicit_tool)):
+        return str(explicit_tool)
+
+    step_type = step.get("type")
+    if step_type == "script":
+        method_ref = step.get("method_ref") or (step.get("params") or {}).get("method_ref")
+        if method_ref:
+            from .errors import MethodNotRegisteredError
+
+            raise MethodNotRegisteredError(f"方法脚本未注册：{method_ref}（引擎 v1 未接入方法注册表）")
+        raise StepParamsError("script 步骤缺少 method_ref（06 §6.2：method_ref 指向方法脚本）")
+    if step_type == "custom":
+        tool_ref = (step.get("params") or {}).get("tool_ref") or step.get("tool_ref")
+        if not tool_ref:
+            raise StepParamsError("custom 步骤缺少 params.tool_ref")
+        return tool_ref
+    tool = registry.for_step_type(step_type)
+    if tool is not None:
+        return tool.name
+    # 未注册 → 若属于已知未实现类型，返回其工具名以给出更明确的报错
+    return UNIMPLEMENTED_STEP_TYPES.get(step_type, str(step_type))
+
+
+def build_default_registry() -> ToolRegistry:
+    """内置工具注册表（http / wait / assert）。"""
+    registry = ToolRegistry()
+    registry.add(
+        Tool(
+            name="http",
+            params_schema={},
+            run=http_tool,
+            description="HTTP 请求",
+            step_types=("request",),
+        )
+    )
+    registry.add(
+        Tool(
+            name="wait",
+            params_schema={},
+            run=wait_tool,
+            description="等待",
+            step_types=("wait",),
+        )
+    )
+    registry.add(
+        Tool(
+            name="assert",
+            params_schema={},
+            run=assert_tool,
+            description="独立断言步",
+            step_types=("check",),
+        )
+    )
+    return registry
+
+
+__all__ = [
+    "ToolResult",
+    "Tool",
+    "ToolRegistry",
+    "default_registry",
+    "register_tool",
+    "build_default_registry",
+    "http_tool",
+    "wait_tool",
+    "assert_tool",
+    "resolve_tool_for_step",
+    "UNIMPLEMENTED_STEP_TYPES",
+]
