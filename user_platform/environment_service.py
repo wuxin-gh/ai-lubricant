@@ -953,9 +953,10 @@ async def get_session_transcript(
     ——不导入、不入库。这么做的原因：详情页要的是"这个会话最近聊了什么"，
     全量导入既慢（十几 MB 的文件）又会把平台的事件流和编辑器的记录搅在一起。
 
-    返回 ``{session: 元信息, messages: [{role,text,time}], truncated}``。messages
-    的 role 是 ``user``/``assistant``，文本截断到 4000 字/条，系统包装
-    （system-reminder / 工具结果包装）不进对话流。
+    返回 ``{session: 元信息, items: NormalizedItem[], truncated}``。items 与任务
+    对话的条目同形状（``user_input``/``agent_message``/``reasoning``/``tool_call``，
+    工具调用与结果同 id 供 reduceItems 合并），所以详情页直接复用任务渲染管线。
+    文本截断到 4000 字/条，系统包装（system-reminder 等）不进对话流。
     """
     from .nodes_service import nodes_service
     from .routes_nodes_files import (
@@ -982,7 +983,7 @@ async def get_session_transcript(
     )
     if command is None:
         # 未知编辑器：详情页降级为只显信息，不报错。
-        return {"session": _session_meta(row, session_key, provider), "messages": [], "unsupported": True}
+        return {"session": _session_meta(row, session_key, provider), "items": [], "unsupported": True}
 
     client = get_local_node_client()
     try:
@@ -992,14 +993,14 @@ async def get_session_transcript(
     except Exception as exc:  # noqa: BLE001
         raise EnvironmentError("failed_precondition", f"读取会话历史失败：{exc}") from exc
 
-    messages, truncated = _parse_transcript_lines(
+    items, truncated = _parse_transcript_lines(
         str(result.get("stdout") or ""),
         limit=max(5, min(int(tail_lines or 80), 200)),
         provider=provider,
     )
     meta = _session_meta(row, session_key, provider)
-    meta["has_history"] = bool(messages)
-    return {"session": meta, "messages": messages, "truncated": truncated}
+    meta["has_history"] = bool(items)
+    return {"session": meta, "items": items, "truncated": truncated}
 
 
 def _session_meta(row: TaskEnvironment, session_id: str, provider: str) -> dict:

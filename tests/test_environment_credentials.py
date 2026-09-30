@@ -735,6 +735,52 @@ async def test_list_env_sessions_reads_local_when_the_pool_is_down(tortoise_db, 
 
 
 @pytest.mark.asyncio
+async def test_get_session_transcript_returns_items_for_task_renderer(tortoise_db, monkeypatch):
+    """详情接口必须回 ``items``（任务渲染管线吃的字段名）。
+
+    曾经后端回 ``messages``、前端读 ``res.items``——解析得再对页面也永远是
+    「没有读到历史记录」。这条钉住前后端契约：键名 + NormalizedItem 形状。
+    """
+    import json
+
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+
+    async def _home(*_args, **_kwargs):
+        return r"C:\Users\op"
+
+    async def _is_windows(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(nodes_service.nodes_service, "environment_home_path", _home)
+    monkeypatch.setattr(nodes_service.nodes_service, "node_is_windows", _is_windows)
+
+    line = json.dumps({
+        "type": "assistant",
+        "timestamp": "2026-09-30T10:00:00Z",
+        "message": {"content": [{"type": "text", "text": "你好"}]},
+    })
+
+    class _FakeClient:
+        async def host_exec(self, *_args, **_kwargs):
+            return {"stdout": line, "stderr": "", "exit_code": 0}
+
+    from user_platform import node_client
+
+    monkeypatch.setattr(node_client, "get_local_node_client", lambda: _FakeClient())
+
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1")
+    assert "items" in out and "messages" not in out
+    assert out["items"] == [{
+        "id": "t0", "type": "agent_message", "text": "你好",
+        "created_at": 1790762400,
+    }]
+    assert out["session"]["has_history"] is True
+
+
+@pytest.mark.asyncio
 async def test_sync_treats_the_node_as_authority(tortoise_db, monkeypatch):
     """对账以节点为准：节点报的补进来，节点没有的标为已结束（不删）。"""
     conn = await _fake_ledger_pool(monkeypatch)
