@@ -108,7 +108,7 @@ async def deploy_node_to_studio(
     并重新上线一次。
     """
     try:
-        return await studio_service.deploy_node(
+        result = await studio_service.deploy_node(
             node_id=node_id,
             repo_url=body.repo_url,
             studio_name=body.studio_name,
@@ -127,6 +127,16 @@ async def deploy_node_to_studio(
         )
     except studio_service.StudioDeployError as exc:
         raise _guard_error(exc) from exc
+    # 部署成功 → 补挂载体绑定（幂等）：进入载体统一定标（保活由载体共享循环
+    # 接管，旧循环因互斥自动跳过它）。失败不挂——没有账本行的绑定只会让
+    # 保活每轮白报「无创空间部署记录」。
+    try:
+        from .carrier_service import ensure_studio_binding
+
+        await ensure_studio_binding(node_id)
+    except Exception:  # noqa: BLE001 - 绑定补挂失败不影响部署本身
+        pass
+    return result
 
 
 @admin_router.get("/studios/options")
@@ -171,6 +181,13 @@ async def keepalive_studio_node(node_id: str, _: object = Depends(_require_admin
 async def delete_studio_deployment(node_id: str, _: object = Depends(_require_admin)) -> dict:
     """删除部署账本。**不动创空间仓库**——仓库是用户资产，删文件请在创空间侧操作。"""
     removed = await studio_service.delete_deployment(node_id)
+    # 摘掉载体绑定（缺行不报错）：节点不再受载体循环管了。
+    try:
+        from .carrier_service import remove_studio_binding
+
+        await remove_studio_binding(node_id)
+    except Exception:  # noqa: BLE001 - 摘绑失败不影响删除本身
+        pass
     return {"deleted": removed, "node_id": node_id}
 
 
@@ -204,9 +221,17 @@ async def teardown_studio_node(node_id: str, body: StopStudioReq, _: object = De
     ``manual_steps`` 里如实返回。
     """
     try:
-        return await studio_service.teardown_studio(node_id, access_token=body.token)
+        result = await studio_service.teardown_studio(node_id, access_token=body.token)
     except studio_service.StudioDeployError as exc:
         raise _guard_error(exc) from exc
+    # 下线即不再保活：摘掉载体绑定（缺行不报错）。
+    try:
+        from .carrier_service import remove_studio_binding
+
+        await remove_studio_binding(node_id)
+    except Exception:  # noqa: BLE001 - 摘绑失败不影响下线本身
+        pass
+    return result
 
 
 @admin_router.get("/nodes/{node_id}/studio/progress")

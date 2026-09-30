@@ -1068,10 +1068,88 @@ async def probe_node_state(row, token: str) -> str:
     return str(state or "").strip()
 
 
-async def _keepalive_tick() -> None:
-    import asyncio
+async def keepalive_one(row, *, online: bool) -> dict:
+    """单个创空间节点的保活（**旧 tick 与载体 spec 共用这一份实现**）。
 
+    抽出来是为了「创空间包成载体 spec」（Phase 3）时不出现两套口径：载体 spec 的
+    ``keepalive`` 钩子直接调它，旧循环也调它——行为天然一致，不会一边唤醒一边不唤醒。
+
+    ``online=True``：节点在线 ⇒ 容器在跑（节点进程就跑在那个容器里），不必再打一次
+    API 确认——这正是原设计跳过在线节点的原因（省配额）。只更新探针时间，不写假状态。
+
+    ``online=False``：探状态 → 落库 → 明确「不接活」（Sleeping/Stopped）才唤醒；
+    构建/部署中按兵不动（重复 deploy 会叠加构建）；Running 但节点离线只告警不重建
+    （重建盖症状 + 烧构建配额，处置交人工）。
+
+    返回 ``{ok, note}``（ok 只表达「这次保活是否有结论」，不是「节点在线」）。
+    """
     from . import studio_api as sa
+
+    if online:
+        await record_status(row, {"ok": True})
+        return {"ok": True, "note": "在线"}
+
+    token = open_token(row.access_token_enc)
+    if not token:
+        # 没有令牌就查不了状态，也唤醒不了。跳过（不是错误：令牌缺失由部署阶段就
+        # 提示过，这里再刷日志没意义）。
+        return {"ok": False, "note": "缺少 ModelScope 令牌，请重新部署一次"}
+    try:
+        owner, repo_name = parse_studio_ref(row.repo_url)
+    except ValueError as exc:
+        return {"ok": False, "note": f"仓库地址无效：{exc}"}
+
+    probe = await probe_studio_status(repo_url=row.repo_url, token=token)
+    # 落库：离线节点的真实状态（Sleeping / BuildFailed / …）。
+    await record_status(row, probe)
+
+    if not probe["ok"]:
+        logger.info("[studio] {} status unknown: {}", row.node_id, probe["error"])
+        return {"ok": False, "note": f"查不到创空间状态：{probe['error']}"}
+
+    status = probe["status"]
+    if status in ("Sleeping", "Stopped"):
+        try:
+            await sa.deploy(owner, repo_name, token=token)
+            logger.info("[studio] {} was {} — deploy triggered to wake it", row.node_id, status)
+            return {"ok": True, "note": f"创空间{probe['label']}，已触发上线唤醒"}
+        except Exception as exc:  # noqa: BLE001 — 唤醒失败下轮再试
+            logger.warning("[studio] {} wake deploy failed", row.node_id, exc_info=True)
+            return {"ok": False, "note": f"创空间{probe['label']}，唤醒失败：{exc}"}
+
+    if status == "Running":
+        # **容器 Running ≠ 节点进程活着**。health.js 是独立进程，一直在伺服 7860，
+        # 所以 node-execution 卡死了容器照样报 Running——拿容器状态当存活判断
+        # 会把「进程已死」当成「一切正常」。这里改问节点自己。
+        #
+        # **不自动重建**：重建只是把症状盖掉、绕过人工判断，还会烧用户的构建
+        # 配额（构建本身坏掉时更会反复白建）。这里只如实记账 + 告警，处置权
+        # 交给运维——面板上「重新部署」按钮是显式的，人看过了才该按。
+        node_state = await probe_node_state(row, token)
+        if node_state == "connected":
+            # 容器 Running + 节点自报 connected，控制面却把它判成离线 ——
+            # 两侧对不上，问题在控制面的存活上报，不在节点容器。
+            logger.warning(
+                "[studio] {} 容器 Running 且节点自报 connected，但控制面显示离线"
+                "（hb={}）——疑似存活上报/心跳口径问题，非节点问题",
+                row.node_id, row.last_keepalive_at,
+            )
+            return {"ok": False, "note": "容器 Running 且节点自报 connected，但控制面显示离线"
+                                        "（疑似存活上报/心跳口径问题）"}
+        logger.warning(
+            "[studio] {} 容器 Running 但节点自报 state={}（控制面离线）"
+            "——进程没连上或已卡死。请到创空间页面看运行日志，或在面板手动重新部署",
+            row.node_id, node_state or "探不到",
+        )
+        return {"ok": False, "note": f"容器 Running 但节点自报 {node_state or '探不到'}"
+                                     "（进程没连上或已卡死），请到创空间看日志或手动重新部署"}
+
+    logger.info("[studio] {} status={}（{}）", row.node_id, status, probe["label"])
+    return {"ok": True, "note": f"创空间状态：{probe['label']}"}
+
+
+async def _keepalive_tick() -> None:
+    from .models_carrier import NodeCarrierBinding
     from .models_studio import StudioDeployment
     from .nodes_service import get_local_node_client
 
@@ -1083,6 +1161,15 @@ async def _keepalive_tick() -> None:
     except Exception:  # noqa: BLE001 — 控制面不可用时无法判断在线，整轮跳过
         logger.debug("[studio] keepalive: node list unavailable, skipping tick", exc_info=True)
         return
+
+    # Phase 3 互斥：**有载体绑定的行归载体共享循环管**（modelscope_studio spec 的
+    # keepalive 与本函数共用 keepalive_one，口径一致）。这里继续兜底**没有绑定**的行
+    # ——绑定补挂漏了某个节点时它不会失保活。两边都跑同一节点才会双重 deploy（叠加
+    # 构建烧配额），互斥就是防这个。
+    try:
+        bound = set(await NodeCarrierBinding.filter().values_list("node_id", flat=True))
+    except Exception:  # noqa: BLE001 - 载体层不可用（表未建/单测）时退回全量旧循环
+        bound = set()
 
     # 节点已经被我们这边删掉了，台账里连一行都没有 → 账本剩下的只是**孤儿**：
     # 那个创空间跟我们的关系早就断了，没有节点会往里拨号，探活/唤醒都毫无意义。
@@ -1098,69 +1185,11 @@ async def _keepalive_tick() -> None:
     }
 
     for row in rows:
+        if row.node_id in bound:
+            continue
         if row.node_id not in known:
             continue
-        # 节点在线 ⇒ 容器在跑（节点进程就跑在那个容器里）——不必再打一次 API 确认，
-        # 这正是原设计跳过在线节点的原因（省配额）。只更新探针时间，不写假状态。
-        if row.node_id in online:
-            await record_status(row, {"ok": True})
-            continue
-
-        token = open_token(row.access_token_enc)
-        if not token:
-            # 没有令牌就查不了状态，也唤醒不了。跳过（不是错误：令牌缺失由部署
-            # 阶段就提示过，这里再刷日志没意义）。
-            continue
         try:
-            owner, repo_name = parse_studio_ref(row.repo_url)
-        except ValueError:
-            continue
-
-        probe = await probe_studio_status(repo_url=row.repo_url, token=token)
-        # 落库：离线节点的真实状态（Sleeping / BuildFailed / …）。
-        await record_status(row, probe)
-
-        if not probe["ok"]:
-            logger.info("[studio] {} status unknown: {}", row.node_id, probe["error"])
-            continue
-
-        status = probe["status"]
-        # 只有明确「不接活」才唤醒；构建/部署中别叠加（重复 deploy 会重复构建）。
-        if status in ("Sleeping", "Stopped"):
-            try:
-                await sa.deploy(owner, repo_name, token=token)
-                logger.info(
-                    "[studio] {} was {} — deploy triggered to wake it",
-                    row.node_id, status,
-                )
-            except Exception:  # noqa: BLE001 — 唤醒失败下轮再试
-                logger.warning(
-                    "[studio] {} wake deploy failed", row.node_id, exc_info=True,
-                )
-        elif status == "Running":
-            # **容器 Running ≠ 节点进程活着**。health.js 是独立进程，一直在伺服 7860，
-            # 所以 node-execution 卡死了容器照样报 Running——拿容器状态当存活判断
-            # 会把「进程已死」当成「一切正常」。这里改问节点自己。
-            #
-            # **不自动重建**：重建只是把症状盖掉、绕过人工判断，还会烧用户的构建
-            # 配额（构建本身坏掉时更会反复白建）。这里只如实记账 + 告警，处置权
-            # 交给运维——面板上「重新部署」按钮是显式的，人看过了才该按。
-            node_state = await probe_node_state(row, token)
-            if node_state == "connected":
-                # 容器 Running + 节点自报 connected，控制面却把它判成离线 ——
-                # 两侧对不上，问题在控制面的存活上报，不在节点容器。
-                logger.warning(
-                    "[studio] {} 容器 Running 且节点自报 connected，但控制面显示离线"
-                    "（hb={}）——疑似存活上报/心跳口径问题，非节点问题",
-                    row.node_id, row.last_keepalive_at,
-                )
-            else:
-                logger.warning(
-                    "[studio] {} 容器 Running 但节点自报 state={}（控制面离线）"
-                    "——进程没连上或已卡死。请到创空间页面看运行日志，或在面板手动重新部署",
-                    row.node_id, node_state or "探不到",
-                )
-        else:
-            logger.info(
-                "[studio] {} status={}（{}）", row.node_id, status, probe["label"],
-            )
+            await keepalive_one(row, online=row.node_id in online)
+        except Exception:  # noqa: BLE001 - 单节点失败不影响整轮
+            logger.warning("[studio] keepalive {} failed", row.node_id, exc_info=True)

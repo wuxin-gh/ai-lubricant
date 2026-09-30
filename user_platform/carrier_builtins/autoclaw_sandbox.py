@@ -302,7 +302,11 @@ async def _write_script(ctx, provider: str, model: str, username: str,
 async def _bump_attempts(ctx, attempts: int, err: str) -> None:
     """记账 attempts / 最近错误（best-effort，失败不阻断保活本身）。"""
     try:
-        from .models_carrier import NodeCarrierBinding
+        # ⚠ 必须绝对导入：spec 源码由 carrier_loader exec 在 `__name__=carrier_spec_*`
+        # 的裸命名空间里，不在任何包内——相对导入（from .models_carrier …）必然
+        # ImportError，而这里的 except 会把失败静默吞掉，表现为 attempts 永远不落库
+        #（keepalive 的「重跑 3 次后交人工」上限形同虚设）。
+        from user_platform.models_carrier import NodeCarrierBinding
 
         await NodeCarrierBinding.filter(pk=ctx.node_id).update(
             bootstrap_attempts=attempts, bootstrap_last_error=(err or "")[:500])

@@ -186,6 +186,68 @@ def test_autoclaw_builtin_tail_int():
 
 # ── 上游偶发的有界重试（第三方 AI 会 502，不能整发作废）─────────────────────────
 
+def test_builtin_specs_have_no_relative_imports():
+    """出厂 spec 里**禁止相对导入**——exec 命名空间不在任何包内，`from .x import y`
+    必然 ImportError；而钩子里的 try/except 会把失败静默吞掉，表现为记账/落库永远
+    不生效（2026-09-30 实证：_bump_attempts 的 bootstrap_attempts 从未写进 DB，
+    keepalive 的「重跑 3 次后交人工」上限形同虚设）。必须写绝对导入。"""
+    import re as _re
+    from pathlib import Path as _Path
+
+    builtins_dir = (
+        _Path(__file__).resolve().parent.parent / "user_platform" / "carrier_builtins"
+    )
+    if not builtins_dir.is_dir():
+        pytest.skip("carrier_builtins 目录缺失")
+    offenders = []
+    for path in sorted(builtins_dir.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        for lineno, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), start=1):
+            if _re.match(r"\s*from\s+\.(\s|\.|\w|$)", line):
+                offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+    assert not offenders, "出厂 spec 出现相对导入（exec 后必然失败）：" + "; ".join(offenders)
+
+
+def test_autoclaw_bump_attempts_persists_through_exec_namespace(monkeypatch):
+    """_bump_attempts 走 exec 出来的类也必须真的落库（相对导入静默失败的回归）。"""
+    import types as _t
+
+    from user_platform.carrier_builtins import autoclaw_sandbox as mod
+    from user_platform import models_carrier
+
+    updates: list[dict] = []
+
+    class _FakeQS:
+        # Tortoise 的 Model.filter() 是**同步**的（返回 QuerySet），只有 .update() 才
+        # 是协程——桩写成 async def 会让 .update 打在协程上，AttributeError 被
+        # _bump_attempts 的 except 吞掉，测试变成假失败。
+        calls: list = []
+
+        @classmethod
+        def filter(cls, **kw):
+            cls.calls.append(kw)
+
+            async def _update(**fields):
+                updates.append(fields)
+                return 1
+
+            return _t.SimpleNamespace(update=_update)
+
+    monkeypatch.setattr(models_carrier, "NodeCarrierBinding", _FakeQS)
+
+    class _Ctx:
+        node_id = "node-x"
+        binding = _t.SimpleNamespace(bootstrap_attempts=0, bootstrap_last_error="")
+
+    ctx = _Ctx()
+    asyncio.run(mod._bump_attempts(ctx, 2, "boom"))
+    assert _FakeQS.calls == [{"pk": "node-x"}]
+    assert updates == [{"bootstrap_attempts": 2, "bootstrap_last_error": "boom"}]
+    assert ctx.binding.bootstrap_attempts == 2
+
+
 def test_autoclaw_retry_classifier():
     from user_platform.carrier_builtins.autoclaw_sandbox import _is_retryable
 
@@ -363,15 +425,23 @@ def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
     stale = _Row("autoclaw_sandbox", "<old builtin source>", "0" * 40, True)
 
     class _Model:
-        calls: list = []
+        # 桩按 name 存行：builtin 目录里有多个 spec，对所有 name 返回同一行会让
+        # 第二个 spec 把上一个的 source 覆盖掉，断言就对不上了。
+        rows: dict = {"autoclaw_sandbox": stale}
+        created: list = []
 
         @classmethod
         async def get_or_none(cls, **kw):
-            return stale
+            return cls.rows.get(kw.get("name"))
 
         @classmethod
         async def create(cls, **kw):
-            raise AssertionError("已存在行时不该走 create")
+            # 「有行时不该走 create」只对 autoclaw_sandbox 断言；其它出厂 spec 是
+            # 新行，走 create 正常。
+            if kw.get("name") == "autoclaw_sandbox":
+                raise AssertionError("已存在行时不该走 create")
+            cls.created.append(kw["name"])
+            return _Row(kw["name"], kw["source"], kw["sha1"], True)
 
     monkeypatch.setattr(models_carrier, "NodeCarrierSpec", _Model)
     monkeypatch.setattr("user_platform.models_carrier.NodeCarrierSpec", _Model)
@@ -384,12 +454,12 @@ def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
 
     # ② 运营改过的行（builtin=False）→ 绝不覆盖
     edited = _Row("autoclaw_sandbox", "# 运营改的版本", "1" * 40, False)
-    edited.source, edited.sha1 = "# 运营改的版本", "1" * 40
 
     class _ModelEdited(_Model):
         @classmethod
         async def get_or_none(cls, **kw):
-            return edited
+            # 只有 autoclaw_sandbox 有行；modelscope_studio 缺行走 create
+            return edited if kw.get("name") == "autoclaw_sandbox" else None
 
     monkeypatch.setattr(models_carrier, "NodeCarrierSpec", _ModelEdited)
     monkeypatch.setattr("user_platform.models_carrier.NodeCarrierSpec", _ModelEdited)
@@ -403,10 +473,242 @@ def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
     class _ModelFresh(_Model):
         @classmethod
         async def get_or_none(cls, **kw):
-            return fresh
+            # 只有 autoclaw_sandbox 有行；modelscope_studio 缺行走 create
+            return fresh if kw.get("name") == "autoclaw_sandbox" else None
 
     monkeypatch.setattr(models_carrier, "NodeCarrierSpec", _ModelFresh)
     monkeypatch.setattr("user_platform.models_carrier.NodeCarrierSpec", _ModelFresh)
     asyncio.run(cs.seed_builtin_specs())
     assert fresh.saved == 0, "sha1 未变不该重写"
+
+
+# ── Phase 3：创空间包成载体 spec（只测逻辑，不碰生产数据）───────────────────────
+
+def _load_studio_spec():
+    from pathlib import Path as _P
+
+    from user_platform.carrier_loader import invalidate_cache, load_carrier_class
+
+    path = (_P(__file__).resolve().parent.parent
+            / "user_platform" / "carrier_builtins" / "modelscope_studio.py")
+    if not path.exists():
+        pytest.skip("modelscope_studio spec 缺失")
+    invalidate_cache("modelscope_studio")
+    return load_carrier_class("modelscope_studio", path.read_text(encoding="utf-8"))
+
+
+def test_studio_spec_loads():
+    cls = _load_studio_spec()
+    m = cls.MANIFEST
+    assert m["name"] == "modelscope_studio"
+    assert m["role_supported"] == ["execution"]
+    d = m["default_keepalive"]
+    assert d["policy"] == KEEPALIVE_TIMED
+    assert int(d["interval_minutes"]) == 5
+    assert set(hook_names(cls)) >= {"provision", "bootstrap", "keepalive", "status", "teardown"}
+
+
+def _patch_studio(monkeypatch, *, row, nodes, keepalive_one):
+    """把 spec 依赖的三处打桩：账本行、控制面 list_nodes、keepalive_one。"""
+    from user_platform import models_studio, studio_deploy
+    from user_platform.node_client import client as ncc
+
+    async def _get_or_none(**kw):
+        return row
+
+    async def _list_nodes(self):
+        return nodes
+
+    monkeypatch.setattr(models_studio.StudioDeployment, "get_or_none", staticmethod(_get_or_none))
+    monkeypatch.setattr(studio_deploy, "keepalive_one", keepalive_one)
+    monkeypatch.setattr(ncc.NodeClient, "list_nodes", _list_nodes)
+
+
+def test_studio_keepalive_delegates_to_keepalive_one(monkeypatch):
+    """spec 的 keepalive 必须**委派**给 studio_deploy.keepalive_one（与旧循环同一份实现）。"""
+    cls = _load_studio_spec()
+    seen: dict = {}
+
+    class _Row:
+        node_id = "node-s"
+        repo_url = "https://www.modelscope.cn/studios/o/r.git"
+
+    async def fake_keepalive_one(row, *, online: bool):
+        seen["online"] = online
+        return {"ok": True, "note": "在线" if online else "已处理"}
+
+    _patch_studio(monkeypatch, row=_Row(),
+                  nodes=[{"node_id": "node-s", "online": True, "connected": True}],
+                  keepalive_one=fake_keepalive_one)
+
+    import types as _t
+    out = asyncio.run(cls.keepalive(_t.SimpleNamespace(node_id="node-s")))
+    assert out["note"] == "在线"
+    assert seen.get("online") is True
+
+
+def test_studio_keepalive_skips_orphan_without_probing(monkeypatch):
+    """孤儿（账本有创空间、台账没节点）必须**不探活**——否则每轮白烧 ModelScope 配额。"""
+    cls = _load_studio_spec()
+    probed: list = []
+
+    class _Row:
+        node_id = "node-gone"
+        repo_url = "https://www.modelscope.cn/studios/o/r.git"
+
+    async def fake_keepalive_one(row, *, online: bool):
+        probed.append(online)
+        return {"ok": True, "note": "x"}
+
+    _patch_studio(monkeypatch, row=_Row(),
+                  nodes=[{"node_id": "node-other", "online": False}],
+                  keepalive_one=fake_keepalive_one)
+
+    import types as _t
+    out = asyncio.run(cls.keepalive(_t.SimpleNamespace(node_id="node-gone")))
+    assert probed == [], "孤儿不该走 keepalive_one（探活/唤醒）"
+    assert "不在台账" in out["note"] and out["ok"] is True
+
+
+def test_studio_keepalive_no_deployment_row(monkeypatch):
+    """没有创空间部署记录（账本被删）→ 明确报出来，不抛异常打断整轮保活。"""
+    cls = _load_studio_spec()
+
+    async def fake_keepalive_one(row, *, online: bool):  # pragma: no cover
+        raise AssertionError("无账本行时不该走到 keepalive_one")
+
+    _patch_studio(monkeypatch, row=None, nodes=[], keepalive_one=fake_keepalive_one)
+    import types as _t
+    out = asyncio.run(cls.keepalive(_t.SimpleNamespace(node_id="node-x")))
+    assert out["ok"] is False and "无创空间部署记录" in out["note"]
+
+
+def test_studio_keepalive_control_plane_down_is_not_a_crash(monkeypatch):
+    """控制面不可用：本轮跳过并回 ok=False，不能抛（旧 tick 也是整轮跳过）。"""
+    cls = _load_studio_spec()
+    from user_platform import models_studio
+    from user_platform.node_client import client as ncc
+
+    class _Row:
+        node_id = "node-s"
+        repo_url = "https://www.modelscope.cn/studios/o/r.git"
+
+    async def fake_get_or_none(**kw):
+        return _Row()
+
+    async def boom(self):
+        raise RuntimeError("control plane down")
+
+    monkeypatch.setattr(models_studio.StudioDeployment, "get_or_none", staticmethod(fake_get_or_none))
+    monkeypatch.setattr(ncc.NodeClient, "list_nodes", boom)
+    import types as _t
+    out = asyncio.run(cls.keepalive(_t.SimpleNamespace(node_id="node-s")))
+    assert out["ok"] is False and "控制面不可用" in out["note"]
+
+
+def test_studio_binding_helpers_are_idempotent(monkeypatch):
+    """ensure/remove 绑定：ensure 已有则不重复建；remove 缺行不报错。"""
+    import types as _t
+
+    from user_platform import carrier_service as cs
+    from user_platform import models_carrier
+
+    created: list = []
+
+    class _B:
+        def __init__(self, node_id, carrier_name="modelscope_studio"):
+            self.node_id, self.carrier_name = node_id, carrier_name
+
+    existing = _B("node-a")
+
+    async def fake_get_or_none(**kw):
+        return existing if kw.get("node_id") == "node-a" else None
+
+    async def fake_create(**kw):
+        created.append(kw)
+        return _B(kw["node_id"])
+
+    deleted: list = []
+
+    class _QS:
+        @classmethod
+        def filter(cls, **kw):
+            deleted.append(kw)
+
+            async def _do_delete():
+                return 1
+            return _t.SimpleNamespace(delete=_do_delete)
+
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "get_or_none", staticmethod(fake_get_or_none))
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "create", staticmethod(fake_create))
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "filter",
+                        classmethod(lambda cls, **kw: _QS.filter(**kw)))
+
+    asyncio.run(cs.ensure_studio_binding("node-a"))
+    assert created == [], "已有绑定不该重复建"
+    asyncio.run(cs.ensure_studio_binding("node-b"))
+    assert len(created) == 1 and created[0]["carrier_name"] == "modelscope_studio"
+    assert created[0]["keepalive_policy"] == KEEPALIVE_TIMED
+    asyncio.run(cs.remove_studio_binding("node-a"))
+    assert deleted == [{"node_id": "node-a"}]
+
+
+def test_studio_tick_skips_bound_rows(monkeypatch):
+    """旧 tick 与载体循环**互斥**：有绑定的行必须跳过（否则双重 deploy 叠加构建）。"""
+    from user_platform import models_carrier, models_studio, nodes_service, studio_deploy
+
+    class _Row:
+        def __init__(self, node_id):
+            self.node_id = node_id
+            self.repo_url = "https://www.modelscope.cn/studios/o/r.git"
+
+    studio_rows = [_Row("node-bound"), _Row("node-free")]
+    called: list = []
+
+    # Tortoise QuerySet 是 awaitable，await 返回模型列表。桩要模拟这个行为。
+    class _QuerySet:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        def __await__(self):
+            # 返回一个协程，yield 出 rows
+            async def _():
+                return self.rows
+            return _().__await__()
+
+        @classmethod
+        def filter(cls, **kw):
+            return cls(studio_rows)
+
+        def exclude(self, **kw):
+            return self  # 简化：exclude 不真过滤
+
+    class _BoundQS:
+        @classmethod
+        async def values_list(cls, *a, **kw):
+            return ["node-bound"]
+
+    async def fake_keepalive_one(row, *, online: bool):
+        called.append(row.node_id)
+        return {"ok": True, "note": ""}
+
+    async def fake_list_nodes(self):
+        return [{"node_id": "node-bound", "online": False},
+                {"node_id": "node-free", "online": False}]
+
+    monkeypatch.setattr(models_studio.StudioDeployment, "filter", _QuerySet.filter)
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "filter",
+                        classmethod(lambda cls, **kw: _BoundQS))
+    monkeypatch.setattr(studio_deploy, "keepalive_one", fake_keepalive_one)
+    monkeypatch.setattr(nodes_service, "get_local_node_client",
+                        lambda: type("C", (), {"list_nodes": fake_list_nodes})())
+
+    asyncio.run(studio_deploy._keepalive_tick())
+    assert called == ["node-free"], f"有绑定的行不该再跑：{called}"
 

@@ -411,6 +411,79 @@ def _sha1(source: str) -> str:
     return hashlib.sha1((source or "").encode("utf-8")).hexdigest()
 
 
+async def sync_studio_bindings() -> int:
+    """Phase 3 迁移：给**已有创空间部署**补挂载体绑定（缺行才补，不覆盖）。
+
+    ``StudioDeployment`` 有行但 ``NodeCarrierBinding`` 没有 → 补一条
+    ``carrier_name=modelscope_studio``、``keepalive_policy=timed``（对齐旧循环的
+    5 分钟节奏）。补挂之后旧保活循环跳过这些行（互斥，见 ``_keepalive_tick``），
+    由载体共享循环用 ``modelscope_studio`` spec 的 ``keepalive`` 接管——同一份
+    ``keepalive_one`` 实现，行为不变。
+
+    只补**台账里还存在的节点**：孤儿（节点已删、创空间仓库还在）不补绑定——
+    补了载体循环也会因节点不在台账而跳过，白占一行。返回补挂数量。
+    """
+    from .models_carrier import NodeCarrierBinding
+    from .models_studio import StudioDeployment
+    from .node_client.client import get_local_node_client
+
+    studio_rows = await StudioDeployment.filter().exclude(repo_url="").all()
+    if not studio_rows:
+        return 0
+    try:
+        live = await get_local_node_client().list_nodes()
+    except Exception as exc:  # noqa: BLE001 - 控制面不可用则无从判 known，本轮不补
+        logger.info("[carrier] sync_studio_bindings: node list unavailable, skip: {}", exc)
+        return 0
+    known = {str(n.get("node_id") or "") for n in (live or [])}
+
+    created = 0
+    for row in studio_rows:
+        if row.node_id not in known:
+            continue
+        if await NodeCarrierBinding.get_or_none(node_id=row.node_id) is not None:
+            continue
+        await NodeCarrierBinding.create(
+            node_id=row.node_id,
+            carrier_name="modelscope_studio",
+            config={},
+            keepalive_policy=KEEPALIVE_TIMED,
+            keepalive_interval_minutes=5,
+        )
+        created += 1
+        logger.info("[carrier] backfilled studio binding for {}", row.node_id)
+    if created:
+        logger.info("[carrier] backfilled {} studio binding(s)", created)
+    return created
+
+
+async def ensure_studio_binding(node_id: str) -> None:
+    """创空间部署成功后补挂一条载体绑定（幂等，已有则不动）。
+
+    这样新部署的创空间节点立刻进入载体统一定标（保活由载体共享循环接管，
+    旧循环因互斥自动跳过它）。
+    """
+    from .models_carrier import NodeCarrierBinding
+
+    row = await NodeCarrierBinding.get_or_none(node_id=node_id)
+    if row is not None:
+        return
+    await NodeCarrierBinding.create(
+        node_id=node_id,
+        carrier_name="modelscope_studio",
+        config={},
+        keepalive_policy=KEEPALIVE_TIMED,
+        keepalive_interval_minutes=5,
+    )
+
+
+async def remove_studio_binding(node_id: str) -> None:
+    """删除创空间部署账本时同步摘掉载体绑定（缺行不报错）。"""
+    from .models_carrier import NodeCarrierBinding
+
+    await NodeCarrierBinding.filter(node_id=node_id).delete()
+
+
 async def load_spec(name: str) -> type:
     """从 DB 取 spec 源码并加载（sha1 未变则走 loader 缓存，不重复 exec）。"""
     from .models_carrier import NodeCarrierSpec

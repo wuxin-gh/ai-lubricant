@@ -806,13 +806,16 @@ async def lifespan(_app: FastAPI):
     # 节点载体（创空间 / AutoClaw 沙箱 / 自定义载体）：
     # ① 灌出厂 spec —— DB 缺行才灌（运营改过的不覆盖）；坏出厂文件跳过并告警。
     # ② 共享保活循环 —— 只对 keepalive_policy=timed 的绑定按各自 interval 唤醒。
-    # 与上面的 studio 保活循环**并存**：创空间载体 spec 化（Phase 3）之后前者退休，
-    # 在此之前两套各管各的绑定，互不影响。
+    # Phase 3 之后创空间节点也在这里管（modelscope_studio spec 的 keepalive 与旧
+    # 循环共用同一份 keepalive_one，行为不变）；旧 studio 循环只兜底**没有绑定**的
+    # 创空间行（互斥见 _keepalive_tick），全部补挂绑定后它自然空转。
     try:
         from user_platform.carrier_service import keepalive_loop as carrier_keepalive_loop
-        from user_platform.carrier_service import seed_builtin_specs
+        from user_platform.carrier_service import seed_builtin_specs, sync_studio_bindings
 
         asyncio.create_task(seed_builtin_specs(), name="carrier-seed")
+        # Phase 3 迁移：给已有创空间补挂载体绑定（缺行才补，孤儿不补）
+        asyncio.create_task(sync_studio_bindings(), name="carrier-studio-sync")
         carrier_keepalive_task: asyncio.Task | None = asyncio.create_task(
             carrier_keepalive_loop(), name="carrier-keepalive"
         )
