@@ -298,12 +298,23 @@ def reset() -> None:
 # ── 快照 ────────────────────────────────────────────────────────────────
 
 
+# 已接入的频道。方案 §10-3 逐个收编 cdp/terminal/device/voice，未接入前对其
+# subscribe/send 明确回 501——不能落进 snapshot 的 None 分支回成
+# 「500 快照读取失败」，那会把「还没接」误导成「读挂了」。
+_WIRED_CHANNELS = frozenset({"agent", "chat", "task"})
+_KNOWN_CHANNELS = frozenset({"agent", "chat", "task", "cdp", "device", "terminal", "voice"})
+
+
 async def snapshot(channel: str, target: str, principal: dict[str, Any]) -> tuple[list | dict | None, int]:
     """取订阅时刻的权威状态 + 当前 seq。失败返回 (None, seq)。
 
     带 ``principal`` 是因为任务频道的快照读取要走任务侧的归属校验
     （``list_task_events`` 内部 ``_owned_task`` 比对 user_id/role）。
     """
+    if channel not in _KNOWN_CHANNELS:
+        raise _ActionError(422, f"未知频道: {channel}")
+    if channel not in _WIRED_CHANNELS:
+        raise _ActionError(501, f"频道尚未接入: {channel}")
     seq = current_seq(channel, target)
     try:
         if channel in ("agent", "chat"):
@@ -323,6 +334,8 @@ async def snapshot(channel: str, target: str, principal: dict[str, Any]) -> tupl
                 role=principal.get("role"),
             )
             return page.get("rows") or [], seq
+    except _ActionError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("[realtime] snapshot {}:{} 失败: {}", channel, target, exc)
     return None, seq
@@ -410,7 +423,12 @@ async def realtime(websocket: WebSocket):
             await acquire_task_follower(
                 target, str(principal.get("id") or ""), principal.get("role"),
             )
-        data, seq = await snapshot(channel, target, principal)
+        try:
+            data, seq = await snapshot(channel, target, principal)
+        except _ActionError as exc:
+            drop_subscription(key)
+            await reply({"type": "error", "ref": ref, "code": exc.code, "message": exc.message})
+            return
         if data is None:
             drop_subscription(key)
             await reply({"type": "error", "ref": ref, "code": 500, "message": "快照读取失败"})
@@ -682,6 +700,9 @@ async def dispatch_action(
             reason = str(exc)
             code = 404 if "not_found" in reason else (409 if "runtime" in reason else 503)
             raise _ActionError(code, reason) from exc
+    if channel in _KNOWN_CHANNELS:
+        # 已知但还没收编的频道（§10-3 的用户）：明确 501，别回成「未知频道」。
+        raise _ActionError(501, f"频道尚未接入: {channel}")
     raise _ActionError(422, f"未知频道: {channel}")
 
 

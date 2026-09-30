@@ -254,12 +254,18 @@ def test_重复_subscribe_同一_target_回_resumed_ack(client):
 
 
 def test_断线即连接级退订不留残余(client):
+    import time
+
     with client.websocket_connect("/agent/realtime") as ws:
         ws.receive_json()
         ws.send_json({"type": "subscribe", "ref": "s1", "channel": "agent", "target": "c1"})
         ws.receive_json()
         assert realtime.watcher_count("agent", "c1") == 1
-    # 出上下文 = 连接关闭
+    # 出上下文 = 连接关闭。退订发生在服务端事件循环的 finally 里，与本线程的
+    # 断言是两个方向跑的——直接断言会偶发抢跑，轮询等它收敛。
+    deadline = time.monotonic() + 2.0
+    while realtime.watcher_count("agent", "c1") != 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert realtime.watcher_count("agent", "c1") == 0, "断线必须连接级退订"
 
 
@@ -282,3 +288,53 @@ def test_慢消费者_lagged_帧真的到达客户端(client):
         assert got_lagged, "溢出必须收到 lagged"
         # 溢出后订阅者被摘掉，后续 publish 不再投递
         assert realtime.watcher_count("agent", "c1") == 0
+
+
+# ── 频道门禁：未接入的频道必须明确 501，未知频道 422（不能误导成 500 读挂）──
+# 用真实 snapshot（_WIRED_CHANNELS 门禁在里头），但放行 authorize——否则无库环境
+# cdp 分支的 get_cdp_client_owner_user_id 会先回 403，测不到门禁本身。
+
+
+@pytest.fixture()
+def gated_client(monkeypatch):
+    async def fake_resolve(_ws):
+        return {"kind": "user", "id": "u1", "role": "individual", "client_id": "cli-1"}
+
+    async def allow(_channel, _target, _principal):
+        return True, 0, ""
+
+    monkeypatch.setattr(realtime, "resolve_principal", fake_resolve)
+    monkeypatch.setattr(realtime, "authorize", allow)
+    with TestClient(app) as c:
+        yield c
+
+
+def test_未接入频道_subscribe_回_501_不建订阅(gated_client):
+    """§10-3 未收编频道（cdp/device/terminal/voice）订阅要回明确的「尚未接入」，
+    而不是落进 snapshot 的 None 分支被误报成「500 快照读取失败」。"""
+    with gated_client.websocket_connect("/agent/realtime") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "subscribe", "ref": "s1", "channel": "cdp", "target": "cli-1"})
+        err = ws.receive_json()
+        assert err["type"] == "error" and err["ref"] == "s1" and err["code"] == 501
+        assert "尚未接入" in err["message"]
+        assert realtime.watcher_count("cdp", "cli-1") == 0, "门禁失败不留订阅"
+
+
+def test_未知频道_subscribe_回_422(gated_client):
+    with gated_client.websocket_connect("/agent/realtime") as ws:
+        ws.receive_json()
+        ws.send_json({"type": "subscribe", "ref": "s1", "channel": "bogus", "target": "x"})
+        err = ws.receive_json()
+        assert err["type"] == "error" and err["code"] == 422 and "未知频道" in err["message"]
+
+
+def test_未接入频道_send_回_501(gated_client):
+    with gated_client.websocket_connect("/agent/realtime") as ws:
+        ws.receive_json()
+        ws.send_json({
+            "type": "send", "ref": "r1", "channel": "device", "target": "dev-1",
+            "action": "tap", "payload": {},
+        })
+        err = ws.receive_json()
+        assert err["type"] == "error" and err["ref"] == "r1" and err["code"] == 501
