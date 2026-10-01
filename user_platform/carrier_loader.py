@@ -76,18 +76,26 @@ def _has_public_callable(spec: type) -> bool:
     return False
 
 
-def _find_spec_class(namespace: dict) -> type | None:
-    """在 exec 后的命名空间里找唯一载体 spec 类。
+def _is_spec_class(value: type, module_name: str) -> bool:
+    """是否为「本源码里定义的载体 spec 类」。
 
-    只认本源码里定义（``__module__`` 匹配）且带公开方法的类——注入的 helper 类
-    ``__module__`` 不同，天然排除。
+    判据：``__module__`` 匹配（排除注入的 helper）+ 带 ``MANIFEST`` **或**公开方法。
+    以前只用「带公开方法」——但 ``deploy_mode='manual'`` 的纯声明式 spec（可管理/
+    分组容器）只有 MANIFEST、没有钩子，会被误判成「未定义 spec 类」。
     """
+    if getattr(value, "__module__", None) != module_name:
+        return False
+    if isinstance(getattr(value, "MANIFEST", None), dict):
+        return True
+    return _has_public_callable(value)
+
+
+def _find_spec_class(namespace: dict) -> type | None:
+    """在 exec 后的命名空间里找唯一载体 spec 类。"""
     module_name = namespace.get("__name__")
     candidates = [
         value for value in namespace.values()
-        if isinstance(value, type)
-        and getattr(value, "__module__", None) == module_name
-        and _has_public_callable(value)
+        if isinstance(value, type) and _is_spec_class(value, module_name)
     ]
     if not candidates:
         return None
@@ -152,15 +160,34 @@ def validate_manifest(manifest: Any, name: str) -> dict:
     """校验 ``MANIFEST`` 是个可用的字典，返回它。
 
     前端要靠它渲染表单与 Tab，缺了就把错误抛给管理端，别让运营在页面上撞空。
+
+    除了 name/label 必填，还校验「声明式 UI」那几组键的形状（类型不对就报，别让
+    前端渲染时才炸）：``manager_fields`` / ``child_tabs`` / ``detail_tabs`` /
+    ``movable`` / ``requires_client`` / ``deploy_mode``。
     """
     if not isinstance(manifest, dict):
         raise CarrierSpecError(f"载体 {name!r} 的 MANIFEST 必须是 dict")
     for key in ("name", "label"):
         if not str(manifest.get(key) or "").strip():
             raise CarrierSpecError(f"载体 {name!r} 的 MANIFEST 缺少 {key!r}")
-    fields = manifest.get("fields")
-    if fields is not None and not isinstance(fields, list):
-        raise CarrierSpecError(f"载体 {name!r} 的 MANIFEST.fields 必须是 list")
+    for key in ("fields", "manager_fields"):
+        value = manifest.get(key)
+        if value is not None and not isinstance(value, list):
+            raise CarrierSpecError(f"载体 {name!r} 的 MANIFEST.{key} 必须是 list")
+    for key in ("child_tabs", "detail_tabs"):
+        value = manifest.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            raise CarrierSpecError(f"载体 {name!r} 的 MANIFEST.{key} 必须是 list")
+        for item in value:
+            if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                raise CarrierSpecError(
+                    f"载体 {name!r} 的 MANIFEST.{key} 每项必须是含 name 的 dict")
+    mode = manifest.get("deploy_mode")
+    if mode is not None and mode not in ("carrier", "manual"):
+        raise CarrierSpecError(
+            f"载体 {name!r} 的 MANIFEST.deploy_mode 只能是 carrier/manual（得到 {mode!r}）")
     return manifest
 
 
@@ -168,6 +195,9 @@ def load_carrier_class(name: str, source: str) -> type:
     """exec 载体源码，返回带 ``MANIFEST`` + ``_hooks`` 的 spec 类。
 
     与 ``load_code_provider_class`` 一样按 ``(name, sha1(source))`` 缓存。
+
+    ``deploy_mode='manual'`` 的 spec（纯声明式：可管理 / 分组容器）**不要求载体
+    钩子**——它们只是把 UI 形状声明出来，没有 provision/bootstrap 可跑。
     """
     if not source or not source.strip():
         raise CarrierSpecError(f"载体 {name!r} 的源码为空")
@@ -193,19 +223,21 @@ def load_carrier_class(name: str, source: str) -> type:
             f"可用钩子：{', '.join(ALL_HOOKS)}"
         )
 
-    missing = [h for h in REQUIRED_HOOKS if not hasattr(spec, h)]
+    manifest = validate_manifest(getattr(spec, "MANIFEST"), name)
+    manual = manifest.get("deploy_mode") == "manual"
+    required = ("MANIFEST",) if manual else REQUIRED_HOOKS
+    missing = [h for h in required if not hasattr(spec, h)]
     if missing:
         raise CarrierSpecError(f"载体 {name!r} 缺少必需钩子：{', '.join(missing)}")
 
-    manifest = validate_manifest(getattr(spec, "MANIFEST"), name)
     hooks = _normalize_hooks(spec)
-    if not any(h in hooks for h in ("provision", "bootstrap")):
+    if not manual and not any(h in hooks for h in ("provision", "bootstrap")):
         raise CarrierSpecError(f"载体 {name!r} 缺少 provision/bootstrap 实现")
 
     _CLASS_CACHE[name] = (source_hash, spec)
     logger.info(
-        "[carrier] loaded spec {} sha1={} hooks={}", name, source_hash[:12],
-        ",".join(sorted(hooks)),
+        "[carrier] loaded spec {} sha1={} mode={} hooks={}", name, source_hash[:12],
+        manifest.get("deploy_mode") or "carrier", ",".join(sorted(hooks)),
     )
     return spec
 

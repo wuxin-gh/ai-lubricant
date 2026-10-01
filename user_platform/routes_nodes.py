@@ -506,8 +506,40 @@ async def admin_set_node_capacity(
 async def admin_move_node(
     node_id: str, body: MoveNodeReq, _: User = Depends(_require_admin)
 ) -> dict:
-    """把执行节点挪到 body.manager_node_id 指定的管理节点下。"""
+    """把执行节点挪到 body.manager_node_id 指定的管理节点下。
+
+    **spec ``movable=False`` 的类型拒绝移动**（后端是最终防线，不能只在前端藏按钮）：
+    如创空间子节点依赖其管理节点的 ModelScope 令牌，挪走就失凭据。
+    """
+    await _guard_move_movable(node_id)
     return await _guard(nodes_service.move_node(node_id, body.manager_node_id))
+
+
+async def _guard_move_movable(node_id: str) -> None:
+    """按「当前所属管理节点」的 spec ``movable`` 决定能否移动。缺 spec/无绑定 → 放行。"""
+    from fastapi import HTTPException
+
+    try:
+        from .models_carrier import NodeCarrierBinding
+        from .carrier_service import load_spec_for_binding
+
+        child = await NodeCarrierBinding.get_or_none(node_id=node_id)
+        if child is None or not str(child.manager_node_id or "").strip():
+            return  # 没有管理节点归属（老节点/独立执行节点）：不拦
+        mgr = await NodeCarrierBinding.get_or_none(node_id=child.manager_node_id)
+        if mgr is None:
+            return
+        spec = await load_spec_for_binding(mgr)
+        manifest = dict(getattr(spec, "MANIFEST", {}) or {})
+        if manifest.get("movable") is False:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该类型管理节点（{manifest.get('label') or mgr.carrier_name}）的子节点"
+                       f"不支持移动到其它管理节点（spec movable=False）")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - 载体层不可用时不拦（普通节点移动照常）
+        return
 
 
 @admin_router.post("/nodes/{node_id}/editors/{editor}/install")

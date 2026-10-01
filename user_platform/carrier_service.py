@@ -35,9 +35,10 @@ from .carrier_loader import (
     load_carrier_class,
 )
 
-# 内置载体 spec 源码目录。**不是 specs/**（那一整棵被 .gitignore，出厂默认会丢），
-# 放在包内随代码入库；DB 里没有对应行时启动灌一份。
-_BUILTIN_DIR = Path(__file__).resolve().parent / "carrier_builtins"
+# 内置载体 spec 源码目录。**在 specs/carriers/**（specs/ 整棵被 .gitignore）：载体 spec
+# 与代码渠道 spec 同一口径——都是「本地管理、DB 是真源」，不进 git。DB 没有对应行时
+# 启动灌一份出厂默认。
+_BUILTIN_DIR = Path(__file__).resolve().parent.parent / "specs" / "carriers"
 
 # 与 models_carrier 保持一致（避免在 service 层反向依赖 model 模块的循环 import）。
 KEEPALIVE_OFF = "off"
@@ -350,7 +351,7 @@ async def resolve_server_url(node_id: str, explicit: str = "") -> str:
 # ════════════════════════════════════════════════════════════════════════════
 
 async def seed_builtin_specs() -> int:
-    """从 ``carrier_builtins/`` 灌出厂 spec。
+    """从 ``specs/carriers/`` 灌出厂 spec。
 
     两种情况会动 DB 行：
     ① **缺行** → 插入（新载体上线）。
@@ -540,17 +541,24 @@ async def resolve_spec(
         from .models_carrier import NodeCarrierBinding
 
         mgr = await NodeCarrierBinding.get_or_none(node_id=manager_node_id)
-        mgr_source = str(getattr(mgr, "source", "") or "").strip() if mgr else ""
-        if not mgr_source:
-            raise CarrierError(
-                f"管理节点 {manager_node_id} 没有载体代码（子节点 {node_id} 无法 provisioning）"
-            )
-        try:
-            return load_carrier_class(f"custom:{manager_node_id}", mgr_source)
-        except CarrierSpecError as exc:
-            raise CarrierError(
-                f"管理节点 {manager_node_id} 的载体代码加载失败: {exc}"
-            ) from exc
+        if mgr is None:
+            raise CarrierError(f"管理节点 {manager_node_id} 不存在（子节点 {node_id} 无法 provisioning）")
+        mgr_source = str(getattr(mgr, "source", "") or "").strip()
+        if mgr_source:
+            # 自定义管理节点：贴的代码就在管理节点行上
+            try:
+                return load_carrier_class(f"custom:{manager_node_id}", mgr_source)
+            except CarrierSpecError as exc:
+                raise CarrierError(
+                    f"管理节点 {manager_node_id} 的载体代码加载失败: {exc}"
+                ) from exc
+        # 内置载体的管理节点（创空间 / 沙箱…）：source 为空，按 carrier_name 查出厂 spec
+        mgr_carrier = str(getattr(mgr, "carrier_name", "") or "").strip()
+        if mgr_carrier and mgr_carrier != "custom":
+            return await load_spec(mgr_carrier)
+        raise CarrierError(
+            f"管理节点 {manager_node_id} 既没有载体代码也没有载体名（子节点 {node_id} 无法 provisioning）"
+        )
 
     return await load_spec(carrier_name)
 
@@ -758,7 +766,7 @@ async def keepalive_now(node_id: str) -> dict:
     binding = await NodeCarrierBinding.get_or_none(node_id=node_id)
     if binding is None:
         raise CarrierError(f"节点 {node_id} 没有载体绑定")
-    if str(getattr(binding, "source", "") or "").strip():
+    if bool(getattr(binding, "is_manager", False)):
         return {"node_id": node_id, "carrier": binding.carrier_name, "ok": True,
                 "note": "该节点是管理节点（无宿主），保活对象是它名下的子节点"}
     spec = await load_spec_for_binding(binding)
@@ -842,9 +850,9 @@ async def keepalive_loop() -> None:
             rows = await NodeCarrierBinding.filter(keepalive_policy=KEEPALIVE_TIMED)
             now = _utcnow()
             for row in rows:
-                # 管理节点自己没有宿主（passive），它的 source 非空意味着它是载体代码
-                # 持有者——保活对象是它名下的子节点，对它跑 keepalive 无意义。
-                if str(getattr(row, "source", "") or "").strip():
+                # 管理节点自己没有宿主（is_manager=True）——保活对象是它名下的
+                # 子节点，对它跑 keepalive 无意义。
+                if bool(getattr(row, "is_manager", False)):
                     continue
                 last = row.last_keepalive_at
                 if last is not None and last.tzinfo is None:
@@ -913,95 +921,348 @@ async def ensure_node_awake_maybe(node_id: str) -> bool:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 自定义管理节点（type=custom）：创建 / 源码 / 子节点
+# 虚拟管理节点：增删改查 + 子节点管理 + 动态选项
 # ════════════════════════════════════════════════════════════════════════════
 
-async def create_custom_manager(
-    node_id: str,
+async def list_node_managers() -> list[dict]:
+    """列出所有虚拟管理节点（is_manager=True），带 spec label 与子节点在线态。"""
+    from .models_carrier import NodeCarrierBinding
+
+    rows = await NodeCarrierBinding.filter(is_manager=True).order_by("created_at")
+    children = await NodeCarrierBinding.filter(is_manager=False, manager_node_id__not="")
+    children_by_mgr: dict[str, list] = {}
+    for c in children:
+        children_by_mgr.setdefault(c.manager_node_id, []).append(c.node_id)
+    out: list[dict] = []
+    for m in rows:
+        out.append({
+            "manager_id": m.node_id,
+            "name": m.name,
+            "carrier_name": m.carrier_name,
+            "config": dict(m.config or {}),
+            "keepalive_policy": m.keepalive_policy,
+            "keepalive_interval_minutes": m.keepalive_interval_minutes,
+            "children_count": len(children_by_mgr.get(m.node_id, [])),
+            "child_node_ids": children_by_mgr.get(m.node_id, []),
+            "created_at": m.created_at.isoformat() if m.created_at else "",
+        })
+    return out
+
+
+async def create_node_manager(
     *,
-    source: str = "",
+    name: str = "",
+    spec_name: str = "",
     config: dict | None = None,
     keepalive_policy: str = KEEPALIVE_ON_DEMAND,
     keepalive_interval_minutes: int = 8,
+    source: str = "",
 ) -> dict:
-    """给一个已入驻的 passive_management 节点挂上载体代码，成为「自定义管理节点」。
+    """创建虚拟管理节点（合成 id ``mgr-<uuid>``，**不进控制面节点台账**）。
 
-    前置条件：``node_id`` 必须是控制面台账里的 passive_management（无凭证、
-    onboard 即 approved、永不拨号——它本身不需要宿主，只通过接口管子节点）。
-    本函数只写载体绑定行（代码 + 参数 + 保活策略），不碰控制面。
+    ``spec_name`` 决定它的 spec（入参/子节点入驻 tab/详情页 tab）；``source`` 非空
+    表示自定义载体（贴码），此时 spec_name 固定 "custom"。
+
+    前置：spec 能加载；``requires_client=True`` 的 spec（manageable）拒绝——那种走
+    真实节点 onboard，不在这里建虚拟行。
     """
+    import uuid
+
     from .models_carrier import NodeCarrierBinding
 
-    if not (source or "").strip():
-        raise CarrierError("自定义管理节点必须贴载体代码（source 不能为空）")
-    # 先校验代码能加载（早失败，别等子节点部署时才炸）
-    try:
-        load_carrier_class(f"custom:{node_id}", source)
-    except CarrierSpecError as exc:
-        raise CarrierError(f"载体代码加载失败: {exc}") from exc
+    if keepalive_policy not in (KEEPALIVE_OFF, KEEPALIVE_ON_DEMAND, KEEPALIVE_TIMED):
+        raise CarrierError("keepalive_policy 取值非法")
 
-    binding, _ = await NodeCarrierBinding.get_or_create(
-        node_id=node_id,
-        defaults={
-            "carrier_name": "custom",
-            "config": dict(config or {}),
-            "keepalive_policy": keepalive_policy,
-            "keepalive_interval_minutes": keepalive_interval_minutes,
-            "source": source,
-            "manager_node_id": "",
-        },
+    if (source or "").strip():
+        # 自定义贴码：先加载校验，carrier_name 固定 custom
+        try:
+            load_carrier_class("custom:preview", source)
+        except CarrierSpecError as exc:
+            raise CarrierError(f"载体代码加载失败: {exc}") from exc
+        manifest = {}
+        carrier_name = "custom"
+    else:
+        spec = await load_spec(spec_name)
+        manifest = dict(getattr(spec, "MANIFEST", {}) or {})
+        carrier_name = spec_name
+        if manifest.get("requires_client"):
+            raise CarrierError(
+                f"载体 {spec_name} 需要真实客户端（requires_client），不能建成虚拟管理节点")
+
+    mgr_id = f"mgr-{uuid.uuid4().hex}"
+    await NodeCarrierBinding.create(
+        node_id=mgr_id,
+        carrier_name=carrier_name,
+        config=dict(config or {}),
+        is_manager=True,
+        name=(name or "").strip() or str(manifest.get("label") or carrier_name),
+        source=(source or "").strip(),
+        manager_node_id="",
+        keepalive_policy=keepalive_policy,
+        keepalive_interval_minutes=keepalive_interval_minutes,
     )
-    binding.carrier_name = "custom"
-    binding.config = dict(config or {})
-    binding.source = source
-    binding.manager_node_id = ""
-    binding.keepalive_policy = keepalive_policy
-    binding.keepalive_interval_minutes = keepalive_interval_minutes
-    await binding.save()
-    return {"node_id": node_id, "carrier": "custom", "ok": True,
-            "note": "自定义管理节点已创建（代码已校验可加载）"}
+    return {"manager_id": mgr_id, "carrier_name": carrier_name, "ok": True}
 
 
-async def get_custom_manager_source(node_id: str) -> dict:
-    """读自定义管理节点的代码 + 参数（详情弹框的「代码」Tab 用）。"""
+async def get_node_manager(manager_id: str) -> dict:
     from .models_carrier import NodeCarrierBinding
 
-    binding = await NodeCarrierBinding.get_or_none(node_id=node_id)
-    if binding is None or not str(getattr(binding, "source", "") or "").strip():
-        return {"node_id": node_id, "has_source": False, "source": "", "config": {}}
-    return {"node_id": node_id, "has_source": True,
-            "source": binding.source, "config": dict(binding.config or {}),
-            "keepalive_policy": binding.keepalive_policy,
-            "keepalive_interval_minutes": binding.keepalive_interval_minutes}
+    m = await NodeCarrierBinding.get_or_none(node_id=manager_id, is_manager=True)
+    if m is None:
+        raise CarrierError(f"管理节点 {manager_id} 不存在")
+    return {
+        "manager_id": m.node_id, "name": m.name, "carrier_name": m.carrier_name,
+        "config": dict(m.config or {}), "source": m.source or "",
+        "keepalive_policy": m.keepalive_policy,
+        "keepalive_interval_minutes": m.keepalive_interval_minutes,
+        "created_at": m.created_at.isoformat() if m.created_at else "",
+    }
 
 
-async def put_custom_manager_source(
-    node_id: str, *, source: str, config: dict | None = None,
+async def update_node_manager(
+    manager_id: str,
+    *,
+    name: str | None = None,
+    config: dict | None = None,
+    source: str | None = None,
     keepalive_policy: str | None = None,
     keepalive_interval_minutes: int | None = None,
 ) -> dict:
-    """更新自定义管理节点的代码 + 参数（改完即热更新：sha1 缓存键带 node_id）。"""
     from .models_carrier import NodeCarrierBinding
 
-    binding = await NodeCarrierBinding.get_or_none(node_id=node_id)
-    if binding is None:
-        raise CarrierError(f"节点 {node_id} 没有载体绑定（先创建自定义管理节点）")
+    m = await NodeCarrierBinding.get_or_none(node_id=manager_id, is_manager=True)
+    if m is None:
+        raise CarrierError(f"管理节点 {manager_id} 不存在")
     if source is not None:
-        try:
-            load_carrier_class(f"custom:{node_id}", source)
-        except CarrierSpecError as exc:
-            raise CarrierError(f"载体代码加载失败: {exc}") from exc
-        binding.source = source
+        if (source or "").strip():
+            try:
+                load_carrier_class(f"custom:{manager_id}", source)
+            except CarrierSpecError as exc:
+                raise CarrierError(f"载体代码加载失败: {exc}") from exc
+            m.carrier_name = "custom"
+        m.source = (source or "").strip()
+    if name is not None:
+        m.name = (name or "").strip() or m.name
     if config is not None:
-        binding.config = dict(config)
+        m.config = dict(config)
     if keepalive_policy is not None:
         if keepalive_policy not in (KEEPALIVE_OFF, KEEPALIVE_ON_DEMAND, KEEPALIVE_TIMED):
             raise CarrierError("keepalive_policy 取值非法")
-        binding.keepalive_policy = keepalive_policy
+        m.keepalive_policy = keepalive_policy
     if keepalive_interval_minutes is not None:
-        binding.keepalive_interval_minutes = max(1, min(int(keepalive_interval_minutes), 1440))
-    await binding.save()
-    return {"node_id": node_id, "ok": True, "note": "已更新（子节点下次部署/保活即用新代码）"}
+        m.keepalive_interval_minutes = max(1, min(int(keepalive_interval_minutes), 1440))
+    await m.save()
+    return {"manager_id": manager_id, "ok": True}
+
+
+async def delete_node_manager(manager_id: str) -> dict:
+    """删虚拟管理节点。有子节点时拒绝（报子节点数），不级联。"""
+    from .models_carrier import NodeCarrierBinding
+
+    m = await NodeCarrierBinding.get_or_none(node_id=manager_id, is_manager=True)
+    if m is None:
+        raise CarrierError(f"管理节点 {manager_id} 不存在")
+    children = await NodeCarrierBinding.filter(is_manager=False, manager_node_id=manager_id)
+    if children:
+        raise CarrierError(
+            f"管理节点 {manager_id} 名下有 {len(children)} 个子节点，先删子节点再删管理节点")
+    await m.delete()
+    return {"manager_id": manager_id, "ok": True, "deleted": True}
+
+
+async def list_manager_children(manager_id: str) -> list[dict]:
+    """子节点列表 + 监控摘要：在线态（控制面）+ 各子节点的保活记录。"""
+    from .models_carrier import NodeCarrierBinding
+    from .node_client.client import get_local_node_client
+
+    m = await NodeCarrierBinding.get_or_none(node_id=manager_id, is_manager=True)
+    if m is None:
+        raise CarrierError(f"管理节点 {manager_id} 不存在")
+    children = await NodeCarrierBinding.filter(manager_node_id=manager_id, is_manager=False)
+    try:
+        live = await get_local_node_client().list_nodes()
+    except Exception:  # noqa: BLE001 - 控制面不可用在线态全 False
+        live = []
+    by_id = {str(n.get("node_id")): n for n in (live or [])}
+    out: list[dict] = []
+    for c in children:
+        live_row = by_id.get(c.node_id)
+        out.append({
+            "node_id": c.node_id,
+            "carrier_name": c.carrier_name,
+            "online": bool((live_row or {}).get("online") or (live_row or {}).get("connected")),
+            "node_name": (live_row or {}).get("node_name") or "",
+            "status": (live_row or {}).get("status") or "",
+            "deploy_status": c.deploy_status,
+            "last_keepalive_at": c.last_keepalive_at.isoformat() if c.last_keepalive_at else "",
+            "last_keepalive_ok": c.last_keepalive_ok,
+            "last_keepalive_note": c.last_keepalive_note or "",
+        })
+    return out
+
+
+async def add_manager_child(
+    manager_id: str,
+    *,
+    node_name: str = "",
+    server_address: str = "",
+    config: dict | None = None,
+) -> dict:
+    """在虚拟管理节点名下加一个执行节点：onboard → 写 bootstrap → 用管理节点代码
+    部署（后台等拨回）。立即返回，进度看 ``GET /node-managers/{id}/children``。"""
+    from .models_carrier import NodeCarrierBinding
+    from .node_client.client import get_local_node_client
+    from .nodes_service import save_node_bootstrap
+
+    m = await NodeCarrierBinding.get_or_none(node_id=manager_id, is_manager=True)
+    if m is None:
+        raise CarrierError(f"管理节点 {manager_id} 不存在")
+
+    client = get_local_node_client()
+    onboarded = await client.onboard_node(
+        role="execution",
+        startup_method="standalone",
+        node_name=(node_name or "").strip() or None,
+        manager_node_id=manager_id,
+    )
+    child_id = str(onboarded.get("node_id") or "")
+    secret = str(onboarded.get("secret") or "")
+    if not child_id or not secret:
+        raise CarrierError(f"入驻未返回 node_id/secret：{list(onboarded)}")
+
+    server_url = (server_address or "").strip() or str((m.config or {}).get("server_address") or "")
+    if server_url:
+        try:
+            await save_node_bootstrap(
+                child_id, secret=secret, server_url=server_url,
+                role="execution", startup_method="standalone")
+        except Exception:  # noqa: BLE001 - Redis 不可用走台账兜底
+            logger.debug("[carrier] child bootstrap record skipped (redis unavailable)")
+
+    async def _run():
+        try:
+            result = await deploy_child_node(
+                child_id, manager_id, config=config, server_url=server_url, role="execution")
+            if not result.get("ok"):
+                logger.warning("[carrier] child {} deploy failed at {}: {}",
+                               child_id, result.get("stage"), result.get("error"))
+        except Exception:  # noqa: BLE001
+            logger.exception("[carrier] child {} deploy crashed", child_id)
+
+    asyncio.create_task(_run(), name=f"carrier-child-{child_id}")
+    return {"node_id": child_id, "manager_id": manager_id, "started": True}
+
+
+async def delete_manager_child(manager_id: str, child_id: str) -> dict:
+    """删子节点：撤销控制面节点 + 清载体绑定 + 清创空间账本（若有）。"""
+    from .models_carrier import NodeCarrierBinding
+    from .node_client.client import get_local_node_client
+
+    child = await NodeCarrierBinding.get_or_none(node_id=child_id, manager_node_id=manager_id)
+    if child is not None:
+        await child.delete()
+    # 清创空间账本（若这个子节点是创空间部署）
+    try:
+        from .models_studio import StudioDeployment
+
+        sd = await StudioDeployment.get_or_none(node_id=child_id)
+        if sd is not None:
+            await sd.delete()
+    except Exception:  # noqa: BLE001
+        pass
+    # 控制面撤销（节点行可能 pending 或已审批）
+    try:
+        await get_local_node_client().delete_node(child_id)
+    except Exception:  # noqa: BLE001 - 控制面不可用/已删，都算成功
+        logger.debug("[carrier] delete child {} from control plane failed: ignoring", child_id)
+    return {"node_id": child_id, "manager_id": manager_id, "ok": True, "deleted": True}
+
+
+# ── options_source 注册表：动态下拉选项 → 统一 {label, value} ───────────────────
+
+async def resolve_spec_options(
+    spec_name: str, key: str, *, config: dict | None = None,
+    options_param: dict | None = None,
+) -> dict:
+    """按 options_source 解析某字段的可选项，返回 ``{options, error}``。
+
+    前端只关心 ``[{label, value}]``；``error`` 非空说明这组选项拉取失败（前端
+    显示为禁用 + 提示，不炸整个表单——对齐 studio 的 list_studio_options 容错）。
+    """
+    spec = await load_spec(spec_name)
+    fields = dict(getattr(spec, "MANIFEST", {}) or {}).get("fields") or []
+    for f in fields:
+        if str(f.get("key") or "") != key:
+            continue
+        src = str(f.get("options_source") or "").strip()
+        if not src:
+            return {"options": (f.get("options") or []), "error": ""}
+        handler = _OPTIONS_SOURCES.get(src)
+        if handler is None:
+            return {"options": [], "error": f"未注册的选项源 {src!r}"}
+        try:
+            return await handler(dict(config or {}), dict(options_param or f.get("options_param") or {}))
+        except Exception as exc:  # noqa: BLE001
+            return {"options": [], "error": f"选项源 {src} 解析失败: {exc}"}
+    return {"options": [], "error": f"spec {spec_name} 没有字段 {key!r}"}
+
+
+async def _studio_hardware_options(config: dict, params: dict) -> dict:
+    from . import studio_service
+
+    data = await studio_service.list_studio_options(
+        token=str(config.get("access_token") or ""),
+        sdk_type=str(params.get("sdk_type") or "docker"))
+    return {
+        "options": [{"label": h.get("name") or "", "value": h.get("name") or ""}
+                    for h in (data.get("hardware") or [])],
+        "error": "；".join(data.get("errors") or []),
+    }
+
+
+async def _studio_base_image_options(config: dict, params: dict) -> dict:
+    from . import studio_service
+
+    data = await studio_service.list_studio_options(
+        token=str(config.get("access_token") or ""))
+    return {
+        "options": [{"label": b.get("name") or "", "value": b.get("name") or ""}
+                    for b in (data.get("base_images") or [])],
+        "error": "；".join(data.get("errors") or []),
+    }
+
+
+async def _studio_sdk_version_options(config: dict, params: dict) -> dict:
+    from . import studio_service
+
+    data = await studio_service.list_studio_options(
+        token=str(config.get("access_token") or ""))
+    return {
+        "options": [{"label": v.get("version") or "", "value": v.get("version") or ""}
+                    for v in (data.get("sdk_versions") or [])],
+        "error": "；".join(data.get("errors") or []),
+    }
+
+
+async def _studio_sdk_mode_options(config: dict, params: dict) -> dict:
+    from . import studio_service
+
+    data = await studio_service.list_studio_options(
+        token=str(config.get("access_token") or ""))
+    return {
+        "options": [{"label": str(m.get("label") or m.get("sdk_type") or ""),
+                     "value": str(m.get("sdk_type") or "")}
+                    for m in (data.get("sdk_modes") or [])],
+        "error": "；".join(data.get("errors") or []),
+    }
+
+
+_OPTIONS_SOURCES = {
+    "studio.hardware": _studio_hardware_options,
+    "studio.base_images": _studio_base_image_options,
+    "studio.sdk_versions": _studio_sdk_version_options,
+    "studio.sdk_modes": _studio_sdk_mode_options,
+}
 
 
 async def deploy_child_node(
@@ -1012,17 +1273,25 @@ async def deploy_child_node(
     server_url: str = "",
     role: str = "execution",
 ) -> dict:
-    """在自定义管理节点下部署一个子执行节点。
+    """在管理节点下部署一个子执行节点。
 
     代码与参数（保活策略/间隔）都从管理节点继承；子节点自己的 config 只做覆盖。
+    管理节点可以是：① 贴了代码的自定义管理节点（source 非空）；② 绑了内置载体的
+    管理节点（如创空间，carrier_name=modelscope_studio）。两者的 spec 都由
+    ``resolve_spec`` 顺回指解析。
     """
     from .models_carrier import NodeCarrierBinding
 
     mgr = await NodeCarrierBinding.get_or_none(node_id=manager_node_id)
-    if mgr is None or not str(getattr(mgr, "source", "") or "").strip():
-        raise CarrierError(f"管理节点 {manager_node_id} 不是自定义管理节点（没有载体代码）")
+    if mgr is None:
+        raise CarrierError(f"管理节点 {manager_node_id} 不存在")
+    has_source = bool(str(getattr(mgr, "source", "") or "").strip())
+    has_builtin = bool(str(getattr(mgr, "carrier_name", "") or "").strip()) \
+        and str(mgr.carrier_name) != "custom"
+    if not has_source and not has_builtin:
+        raise CarrierError(f"管理节点 {manager_node_id} 没有载体（既无代码也无内置载体名）")
     return await deploy_carrier_node(
-        node_id, "custom",
+        node_id, str(mgr.carrier_name or "custom"),
         config=config, server_url=server_url, role=role,
         keepalive_policy=mgr.keepalive_policy,
         keepalive_interval_minutes=int(mgr.keepalive_interval_minutes or 8),

@@ -5,12 +5,15 @@
 2. ``models_carrier``：保活策略取值（前端/路由共用的三选一）。
 3. ``carrier_service`` 的 ctx 契约：install prompt 是两发命令、可字节对账。
 
-载体 spec 源码在 ``user_platform/carrier_builtins/``（**不在 specs/**——那棵被
-.gitignore，出厂默认会丢），所以这些 spec 总是可测的。
+载体 spec 源码在 ``specs/carriers/``（specs/ 整棵被 .gitignore——载体 spec 与代码
+渠道 spec 同一口径：本地管理、DB 真源，出厂默认灌库时落一份）。测试直接按文件
+路径读它们（见 :func:`_spec_path` / :func:`_spec_module`），不经包导入。
 """
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +31,28 @@ from user_platform.models_carrier import (
     KEEPALIVE_ON_DEMAND,
     KEEPALIVE_TIMED,
 )
+
+_SPECS_DIR = Path(__file__).resolve().parent.parent / "specs" / "carriers"
+
+
+def _spec_path(name: str) -> Path:
+    """出厂载体 spec 文件路径（specs/carriers/<name>.py）。"""
+    return _SPECS_DIR / f"{name}.py"
+
+
+def _spec_module(name: str):
+    """把 specs/carriers/<name>.py 作为模块加载一次，返回模块对象（取模块级函数用）。
+
+    spec 源码里有 ``from user_platform.models_carrier import …`` 这类**绝对导入**，
+    所以不能用简单 exec——用 importlib 按文件加载，让它跑在一个真模块命名空间里。
+    （相对导入在 exec 命名空间里必然 ImportError，但绝对导入在这里可用。）
+    """
+    path = _spec_path(name)
+    spec = importlib.util.spec_from_file_location(f"carriers_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
 
 GOOD_SPEC = """
 class DemoCarrier:
@@ -152,12 +177,9 @@ def test_manifest_validation():
 # ── 内置 spec：AutoClaw 沙箱载体 ────────────────────────────────────────────────
 
 def test_autoclaw_builtin_spec_loads():
-    path = (
-        __import__("pathlib").Path(__file__).resolve().parent.parent
-        / "user_platform" / "carrier_builtins" / "autoclaw_sandbox.py"
-    )
+    path = _spec_path("autoclaw_sandbox")
     if not path.exists():
-        pytest.skip("carrier_builtins 缺失")
+        pytest.skip("specs/carriers/autoclaw_sandbox.py 缺失（本地管理）")
     invalidate_cache("autoclaw_sandbox")
     cls = load_carrier_class("autoclaw_sandbox", path.read_text(encoding="utf-8"))
     m = cls.MANIFEST
@@ -176,12 +198,12 @@ def test_autoclaw_builtin_spec_loads():
 
 
 def test_autoclaw_builtin_tail_int():
-    from user_platform.carrier_builtins.autoclaw_sandbox import _tail_int
+    mod = _spec_module("autoclaw_sandbox")
 
-    assert _tail_int("6728 /tmp/node-install.sh") == 6728
-    assert _tail_int("执行完毕，输出为\n  6728 /tmp/x\n") == 6728
-    assert _tail_int("") == -1
-    assert _tail_int("没有数字这行") == -1
+    assert mod._tail_int("6728 /tmp/node-install.sh") == 6728
+    assert mod._tail_int("执行完毕，输出为\n  6728 /tmp/x\n") == 6728
+    assert mod._tail_int("") == -1
+    assert mod._tail_int("没有数字这行") == -1
 
 
 # ── 上游偶发的有界重试（第三方 AI 会 502，不能整发作废）─────────────────────────
@@ -192,15 +214,11 @@ def test_builtin_specs_have_no_relative_imports():
     不生效（2026-09-30 实证：_bump_attempts 的 bootstrap_attempts 从未写进 DB，
     keepalive 的「重跑 3 次后交人工」上限形同虚设）。必须写绝对导入。"""
     import re as _re
-    from pathlib import Path as _Path
 
-    builtins_dir = (
-        _Path(__file__).resolve().parent.parent / "user_platform" / "carrier_builtins"
-    )
-    if not builtins_dir.is_dir():
-        pytest.skip("carrier_builtins 目录缺失")
+    if not _SPECS_DIR.is_dir():
+        pytest.skip("specs/carriers 目录缺失")
     offenders = []
-    for path in sorted(builtins_dir.glob("*.py")):
+    for path in sorted(_SPECS_DIR.glob("*.py")):
         if path.name.startswith("_"):
             continue
         for lineno, line in enumerate(
@@ -214,7 +232,7 @@ def test_autoclaw_bump_attempts_persists_through_exec_namespace(monkeypatch):
     """_bump_attempts 走 exec 出来的类也必须真的落库（相对导入静默失败的回归）。"""
     import types as _t
 
-    from user_platform.carrier_builtins import autoclaw_sandbox as mod
+    mod = _spec_module("autoclaw_sandbox")
     from user_platform import models_carrier
 
     updates: list[dict] = []
@@ -249,7 +267,8 @@ def test_autoclaw_bump_attempts_persists_through_exec_namespace(monkeypatch):
 
 
 def test_autoclaw_retry_classifier():
-    from user_platform.carrier_builtins.autoclaw_sandbox import _is_retryable
+    mod = _spec_module("autoclaw_sandbox")
+    _is_retryable = mod._is_retryable
 
     # 上游 5xx / 网络 / 超时 → 可重试（E2E 实测的 502 就在这类）
     assert _is_retryable(RuntimeError(
@@ -272,7 +291,7 @@ def test_autoclaw_retry_classifier():
 
 def test_autoclaw_chat_retries_transient_then_succeeds(monkeypatch):
     """502 重来、4xx 不重来；成功那次的正文原样返回。"""
-    from user_platform.carrier_builtins import autoclaw_sandbox as mod
+    mod = _spec_module("autoclaw_sandbox")
 
     # 退避压到 0：测的是「重不重试」，不是「等多久」
     monkeypatch.setattr(mod, "_RETRY_BASE_DELAY", 0.0)
@@ -375,12 +394,20 @@ def test_load_spec_inline_source_resolves_without_db():
 
 
 def test_carrier_manager_routes_registered():
+    """虚拟管理节点路由：全套 CRUD + 子节点 + options；老自定义路由已删。"""
     from user_platform.routes_carriers import admin_router
 
     got = {r.path for r in admin_router.routes}
-    assert "/api/v1/admin/nodes/{node_id}/carrier/custom" in got
-    assert "/api/v1/admin/nodes/{node_id}/carrier/source" in got
-    assert "/api/v1/admin/nodes/{manager_node_id}/carrier/children" in got
+    for path in ("/api/v1/admin/node-managers",
+                 "/api/v1/admin/node-managers/{manager_id}",
+                 "/api/v1/admin/node-managers/{manager_id}/children",
+                 "/api/v1/admin/node-managers/{manager_id}/children/{child_id}",
+                 "/api/v1/admin/node-carriers/specs/{name}/options"):
+        assert path in got, f"缺少 {path}"
+    # 老「把代码挂到真实节点」的路由已删（不建真实管理节点）
+    assert "/api/v1/admin/nodes/{node_id}/carrier/custom" not in got
+    assert "/api/v1/admin/nodes/{node_id}/carrier/source" not in got
+    assert "/api/v1/admin/nodes/{manager_node_id}/carrier/children" not in got
 
 
 def test_resolve_spec_source_priority_over_carrier_name():
@@ -396,6 +423,220 @@ def test_resolve_spec_source_priority_over_carrier_name():
     assert cls.MANIFEST["name"] == "demo"
 
 
+# ── 虚拟管理节点 + spec 声明式 UI ──────────────────────────────────────────────
+
+def test_manual_spec_loads_without_carrier_hooks():
+    """deploy_mode='manual' 的纯声明式 spec（可管理/分组容器）**不要求载体钩子**。"""
+    from user_platform.carrier_loader import load_carrier_class as _load
+
+    base = _SPECS_DIR
+    for name, requires_client in (("manageable", True), ("grouping", False)):
+        invalidate_cache(name)
+        cls = _load(name, (base / f"{name}.py").read_text(encoding="utf-8"))
+        m = cls.MANIFEST
+        assert m["deploy_mode"] == "manual"
+        assert m["requires_client"] is requires_client
+        # 没有载体钩子也不算错（manual 模式）
+        assert set(hook_names(cls)) == set()
+
+
+def test_manifest_declares_ui_schema():
+    """四个出厂 spec 都声明了 manager_fields / child_tabs / detail_tabs / movable。"""
+    from user_platform.carrier_loader import load_carrier_class as _load
+
+    base = _SPECS_DIR
+    expect = {
+        "manageable": (0, 1, True),
+        "grouping": (0, 1, True),
+        "modelscope_studio": (1, 1, False),   # token 归管理节点；子节点锁死不可移动
+        "autoclaw_sandbox": (3, 1, True),
+    }
+    for name, (n_mgr_fields, n_child_tabs, movable) in expect.items():
+        invalidate_cache(name)
+        cls = _load(name, (base / f"{name}.py").read_text(encoding="utf-8"))
+        m = cls.MANIFEST
+        assert len(m.get("manager_fields") or []) == n_mgr_fields, name
+        assert len(m.get("child_tabs") or []) == n_child_tabs, name
+        assert m.get("movable") is movable, name
+        # child_tabs 每项要有 name/label/kind
+        for t in m["child_tabs"]:
+            assert t.get("name") and t.get("label") and t.get("kind"), (name, t)
+
+
+def test_manifest_validation_rejects_bad_ui_schema():
+    """声明式 UI 键形状错 → 400 级错误（别让前端渲染时才炸）。"""
+    from user_platform.carrier_loader import validate_manifest as _v
+
+    ok = {"name": "x", "label": "y", "child_tabs": [{"name": "a", "label": "A"}]}
+    assert _v(ok, "x") is ok
+
+    with pytest.raises(CarrierSpecError):
+        _v({"name": "x", "label": "y", "child_tabs": [{"label": "无 name"}]}, "x")
+    with pytest.raises(CarrierSpecError):
+        _v({"name": "x", "label": "y", "manager_fields": "not-a-list"}, "x")
+    with pytest.raises(CarrierSpecError):
+        _v({"name": "x", "label": "y", "deploy_mode": "weird"}, "x")
+
+
+def _builtin_class(name: str):
+    """从 specs/carriers/ 加载出厂 spec 类（绕开 DB，测试用）。"""
+    from user_platform.carrier_loader import load_carrier_class as _load
+
+    path = _spec_path(name)
+    invalidate_cache(name)
+    return _load(name, path.read_text(encoding="utf-8"))
+
+
+def _patch_load_spec(monkeypatch):
+    """把 carrier_service.load_spec 换成「从出厂文件加载」，避免测试碰 DB。"""
+    from user_platform import carrier_service as cs
+
+    async def fake_load_spec(name: str):
+        return _builtin_class(name)
+
+    monkeypatch.setattr(cs, "load_spec", fake_load_spec)
+
+
+def test_resolve_spec_manager_points_to_builtin_spec(monkeypatch):
+    """子节点回指**内置载体**的管理节点（source 为空）也能解析出 spec。
+
+    回归：旧实现强制要求 mgr.source 非空 → 创空间/分组容器这类内置 spec 管理节点
+    的子节点直接报错「没有载体代码」。
+    """
+    import types as _t
+
+    from user_platform import carrier_service as cs
+    from user_platform import models_carrier
+
+    _patch_load_spec(monkeypatch)
+    mgr = _t.SimpleNamespace(node_id="mgr-1", carrier_name="modelscope_studio", source="")
+
+    async def fake_get_or_none(**kw):
+        return mgr if kw.get("node_id") == "mgr-1" else None
+
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "get_or_none",
+                        staticmethod(fake_get_or_none))
+    cls = asyncio.run(cs.resolve_spec(manager_node_id="mgr-1", node_id="node-c"))
+    assert cls.MANIFEST["name"] == "modelscope_studio"
+
+
+def test_create_node_manager_rejects_requires_client_spec(monkeypatch):
+    """requires_client=True 的 spec（可管理）不能建成虚拟管理节点。"""
+    from user_platform import carrier_service as cs
+
+    _patch_load_spec(monkeypatch)
+    with pytest.raises(cs.CarrierError, match="requires_client"):
+        asyncio.run(cs.create_node_manager(spec_name="manageable"))
+
+
+def test_resolve_spec_options_registry(monkeypatch):
+    """options_source 注册表：未注册的 key 回 error 不炸；静态 options 直通。"""
+    import types as _t
+
+    from user_platform import carrier_service as cs
+
+    spec_src = """
+class OptCarrier:
+    MANIFEST = {"name": "opt", "label": "选项载体", "fields": [
+        {"key": "static", "label": "静态", "type": "select",
+         "options": [{"label": "甲", "value": "a"}]},
+        {"key": "dyn", "label": "动态", "type": "select", "options_source": "nope.missing"},
+    ]}
+    @classmethod
+    async def provision(cls, ctx): return None
+    @classmethod
+    async def bootstrap(cls, ctx): return {}
+"""
+    from user_platform.carrier_loader import load_carrier_class as _load
+
+    invalidate_cache("opt")
+    cls = _load("opt", spec_src)
+
+    async def fake_load_spec(name: str):
+        return cls
+
+    monkeypatch.setattr(cs, "load_spec", fake_load_spec)
+
+    got = asyncio.run(cs.resolve_spec_options("opt", "static"))
+    assert got["options"] == [{"label": "甲", "value": "a"}] and got["error"] == ""
+    bad = asyncio.run(cs.resolve_spec_options("opt", "dyn"))
+    assert bad["options"] == [] and "未注册的选项源" in bad["error"]
+    missing = asyncio.run(cs.resolve_spec_options("opt", "not_a_field"))
+    assert missing["options"] == [] and "没有字段" in missing["error"]
+
+
+def test_create_node_manager_writes_virtual_row(monkeypatch):
+    """创建虚拟管理节点：合成 id mgr-*、is_manager=True、不调控制面。"""
+    from user_platform import carrier_service as cs
+    from user_platform import models_carrier
+
+    _patch_load_spec(monkeypatch)
+    created: list = []
+
+    class _B:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    async def fake_create(**kw):
+        created.append(kw)
+        return _B(**kw)
+
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "create", staticmethod(fake_create))
+    out = asyncio.run(cs.create_node_manager(
+        name="我的创空间", spec_name="modelscope_studio",
+        config={"access_token": "t"}, keepalive_policy=KEEPALIVE_TIMED,
+        keepalive_interval_minutes=5))
+    assert out["manager_id"].startswith("mgr-")
+    assert created and created[0]["is_manager"] is True
+    assert created[0]["carrier_name"] == "modelscope_studio"
+    assert created[0]["node_id"] == out["manager_id"]
+    assert created[0]["name"] == "我的创空间"
+
+
+def test_delete_node_manager_refuses_with_children(monkeypatch):
+    """有子节点时删管理节点 → 拒绝并报子节点数（不级联）。"""
+    from user_platform import carrier_service as cs
+    from user_platform import models_carrier
+
+    class _M:
+        node_id = "mgr-1"
+
+    async def fake_get_or_none(**kw):
+        return _M()
+
+    class _QS:
+        def filter(self, **kw):
+            return self
+
+        def __await__(self):
+            async def _():
+                return [object(), object()]   # 2 个子节点
+            return _().__await__()
+
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "get_or_none", staticmethod(fake_get_or_none))
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "filter",
+                        classmethod(lambda cls, **kw: _QS()))
+    with pytest.raises(cs.CarrierError, match="2 个子节点"):
+        asyncio.run(cs.delete_node_manager("mgr-1"))
+
+
+def test_keepalive_now_skips_manager_rows(monkeypatch):
+    """keepalive_now 对 is_manager=True 行直接返回（管理节点无宿主）。"""
+    import types as _t
+
+    from user_platform import carrier_service as cs
+    from user_platform import models_carrier
+
+    mgr = _t.SimpleNamespace(node_id="mgr-1", carrier_name="grouping", is_manager=True)
+
+    async def fake_get_or_none(**kw):
+        return mgr
+
+    monkeypatch.setattr(models_carrier.NodeCarrierBinding, "get_or_none", staticmethod(fake_get_or_none))
+    out = asyncio.run(cs.keepalive_now("mgr-1"))
+    assert out["ok"] is True and "管理节点" in out["note"]
+
+
 def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
     """出厂行（builtin=True）sha1 过期 → 更新；运营改过的（builtin=False）→ 不动。
 
@@ -408,7 +649,7 @@ def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
 
     builtin_path = cs._BUILTIN_DIR / "autoclaw_sandbox.py"
     if not builtin_path.exists():
-        pytest.skip("carrier_builtins/autoclaw_sandbox.py 缺失")
+        pytest.skip("specs/carriers/autoclaw_sandbox.py 缺失")
     file_source = builtin_path.read_text(encoding="utf-8")
     file_sha1 = _hashlib.sha1(file_source.encode()).hexdigest()
 
@@ -485,12 +726,9 @@ def test_seed_builtin_specs_updates_stale_builtin_row(monkeypatch):
 # ── Phase 3：创空间包成载体 spec（只测逻辑，不碰生产数据）───────────────────────
 
 def _load_studio_spec():
-    from pathlib import Path as _P
-
     from user_platform.carrier_loader import invalidate_cache, load_carrier_class
 
-    path = (_P(__file__).resolve().parent.parent
-            / "user_platform" / "carrier_builtins" / "modelscope_studio.py")
+    path = _spec_path("modelscope_studio")
     if not path.exists():
         pytest.skip("modelscope_studio spec 缺失")
     invalidate_cache("modelscope_studio")

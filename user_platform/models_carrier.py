@@ -47,14 +47,25 @@ class NodeCarrierBinding(Model):
     # 载体专属配置。创空间：{repo_url, access_token_enc, arch, sdk_type, hardware…}；
     # AI 沙箱：{provider, username, region, model, tunnel_address…}。
     # 凭据类键由载体 spec 自行加密（口径同 StudioDeployment 的 seal_token）。
+    #
+    # 管理节点行上存的是**管理节点级**参数（如创空间 token）——子节点不存凭据，
+    # 部署/保活时从管理节点继承（见 carrier_service.deploy_child_node）。
     config = fields.JSONField(default=dict)
 
-    # ── 自定义管理节点（type=custom）专属 ──────────────────────────────────────
-    # 贴的载体源码（**只在该节点是自定义管理节点时非空**）。放在绑定行而不是
+    # ── 虚拟管理节点（is_manager=True）────────────────────────────────────────
+    # 管理节点**不进控制面节点台账**（mc_ac_nodes）：它没有客户端、不拨号、无凭据，
+    # 真实建一行是纯脏数据。这里用合成 id ``mgr-<uuid>`` 存一行绑定即代表它存在。
+    # 子节点的 manager_node_id 直接写这个合成 id——控制面不校验外键，分组授权按
+    # id 查也不需要它在节点表里。
+    is_manager = fields.BooleanField(default=False)
+    # 显示名（虚拟管理节点用；真实节点行的名字在控制面台账里）。
+    name = fields.CharField(max_length=64, default="")
+    # 贴的载体源码（**只在该管理节点是自定义载体时非空**）。放在绑定行而不是
     # NodeCarrierSpec 表里：一个管理节点一份代码，改它只影响这个管理节点名下的
     # 子节点，不会串到别的管理节点——载体代码是**这个管理节点的**属性。
     source = fields.TextField(default="")
-    # 子节点回指其自定义管理节点。空 = 该行是管理节点自己（或普通载体绑定）。
+    # 子节点回指其管理节点（虚拟管理节点的合成 id，或老真实管理节点的 node_id）。
+    # 空 = 该行是管理节点自己（is_manager=True）或普通载体绑定。
     # keepalive 时要顺着它找到「管理节点的代码 + 参数」来跑，所以子节点行不存代码。
     manager_node_id = fields.CharField(max_length=64, default="")
 

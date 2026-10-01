@@ -223,47 +223,154 @@ async def teardown_carrier(node_id: str, _: object = Depends(_require_admin)) ->
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 自定义管理节点（type=custom）：把载体代码挂在**管理节点**上
+# 虚拟管理节点：不建真实节点，只存一行绑定（合成 id mgr-<uuid>）
 # ════════════════════════════════════════════════════════════════════════════
 
-class CustomManagerReq(BaseModel):
-    """新建/更新自定义管理节点的载体代码与参数。
+class ManagerCreateReq(BaseModel):
+    """新建虚拟管理节点。
 
-    ``source`` 是贴的载体 spec（普通类 + MANIFEST + 异步钩子）；``config`` 是参数
-    （provider / model / server_address 等，按 MANIFEST.fields 填）。服务端**先校验
-    代码能加载**再落库，避免把坏代码写进生产。
+    ``spec_name`` 决定它的 spec（入参 / 子节点入驻 tab / 详情页 tab）；``source``
+    非空表示自定义贴码（此时 spec_name 固定 "custom"）。``config`` 是**管理节点级**
+    参数（如创空间 token）——子节点不存凭据，部署/保活时从管理节点继承。
     """
-    source: str
+    name: str = ""
+    spec_name: str = ""
     config: dict | None = None
     keepalive_policy: str = "on_demand"
     keepalive_interval_minutes: int = 8
+    source: str = ""
 
 
-class CustomManagerCodeReq(BaseModel):
-    """详情弹框「代码」Tab 的保存体（只改代码/参数，不动策略）。"""
-    source: str
+class ManagerUpdateReq(BaseModel):
+    name: str | None = None
     config: dict | None = None
+    source: str | None = None
     keepalive_policy: str | None = None
     keepalive_interval_minutes: int | None = None
 
 
-class ChildNodeReq(BaseModel):
-    """在自定义管理节点下加一个执行节点。"""
+class ManagerChildReq(BaseModel):
+    """在虚拟管理节点下加一个执行节点（只填节点级字段，token 从管理节点继承）。"""
     node_name: str = ""
-    server_url: str = ""
+    server_address: str = ""
     config: dict | None = None
-    manager_node_id: str = ""
+
+
+class CarrierPreviewReq(BaseModel):
+    """贴一段载体代码 → 校验 + 返回 MANIFEST（不落库）。"""
+    source: str
+
+
+@admin_router.get("/node-managers")
+async def list_node_managers(_: object = Depends(_require_admin)) -> dict:
+    """列虚拟管理节点（含 spec label、子节点数与 id 列表）。"""
+    try:
+        return {"managers": await carrier_service.list_node_managers()}
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.post("/node-managers")
+async def create_node_manager(
+    body: ManagerCreateReq, _: object = Depends(_require_admin),
+) -> dict:
+    """新建虚拟管理节点（不调控制面，即建即用）。"""
+    try:
+        return await carrier_service.create_node_manager(
+            name=body.name, spec_name=body.spec_name, config=body.config or {},
+            keepalive_policy=body.keepalive_policy,
+            keepalive_interval_minutes=body.keepalive_interval_minutes,
+            source=body.source,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.get("/node-managers/{manager_id}")
+async def get_node_manager(manager_id: str, _: object = Depends(_require_admin)) -> dict:
+    try:
+        return await carrier_service.get_node_manager(manager_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.put("/node-managers/{manager_id}")
+async def update_node_manager(
+    manager_id: str, body: ManagerUpdateReq, _: object = Depends(_require_admin),
+) -> dict:
+    """改名称/参数/代码/保活策略（代码改完即热更新）。"""
+    try:
+        return await carrier_service.update_node_manager(
+            manager_id, name=body.name, config=body.config, source=body.source,
+            keepalive_policy=body.keepalive_policy,
+            keepalive_interval_minutes=body.keepalive_interval_minutes,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.delete("/node-managers/{manager_id}")
+async def delete_node_manager(manager_id: str, _: object = Depends(_require_admin)) -> dict:
+    """删虚拟管理节点（有子节点时拒绝）。"""
+    try:
+        return await carrier_service.delete_node_manager(manager_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.get("/node-managers/{manager_id}/children")
+async def list_manager_children(manager_id: str, _: object = Depends(_require_admin)) -> dict:
+    """子节点列表 + 监控摘要（在线态 + 保活记录）。"""
+    try:
+        return {"children": await carrier_service.list_manager_children(manager_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.post("/node-managers/{manager_id}/children")
+async def add_manager_child(
+    manager_id: str, body: ManagerChildReq, _: object = Depends(_require_admin),
+) -> dict:
+    """加子节点：onboard → 写 bootstrap → 用管理节点的载体 provisioning（后台跑）。"""
+    try:
+        return await carrier_service.add_manager_child(
+            manager_id, node_name=body.node_name,
+            server_address=body.server_address, config=body.config or {})
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.delete("/node-managers/{manager_id}/children/{child_id}")
+async def delete_manager_child(
+    manager_id: str, child_id: str, _: object = Depends(_require_admin),
+) -> dict:
+    """删子节点：撤销控制面节点 + 清载体绑定 + 清创空间账本（若有）。"""
+    try:
+        return await carrier_service.delete_manager_child(manager_id, child_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
+
+
+@admin_router.get("/node-carriers/specs/{name}/options")
+async def get_spec_field_options(
+    name: str, key: str, _: object = Depends(_require_admin),
+) -> dict:
+    """解析某字段的 options_source → 统一 ``{options: [{label,value}], error}``。
+
+    前端不认识创空间等具体实现：字段声明 options_source，服务端注册表把它映射到
+    真实函数（如 studio.hardware → list_studio_options）。
+    """
+    try:
+        return await carrier_service.resolve_spec_options(name, key)
+    except Exception as exc:  # noqa: BLE001
+        raise _guard(exc)
 
 
 @admin_router.post("/node-carriers/preview")
 async def preview_carrier_source(
-    body: CustomManagerCodeReq, _: object = Depends(_require_admin),
+    body: CarrierPreviewReq, _: object = Depends(_require_admin),
 ) -> dict:
-    """贴一段载体代码 → 校验 + 返回 MANIFEST（前端据此渲染参数表单）。
-
-    不落库、不影响任何节点：管理端建/改自定义管理节点时先 preview，拿到 MANIFEST.fields
-    渲染参数输入框，再提交保存。
-    """
+    """贴一段载体代码 → 校验 + 返回 MANIFEST（前端据此渲染参数表单）。不落库。"""
     try:
         cls = load_carrier_class("preview", body.source)
     except CarrierSpecError as exc:
@@ -277,112 +384,3 @@ async def preview_carrier_source(
     }
     return {"ok": True, "manifest": manifest}
 
-
-@admin_router.post("/nodes/{node_id}/carrier/custom")
-async def create_custom_carrier_manager(
-    node_id: str, body: CustomManagerReq, _: object = Depends(_require_admin),
-) -> dict:
-    """把载体代码挂到这个管理节点上（type=custom）。
-
-    管理节点本身没有宿主、不拨号（passive_management）：它的职责是通过这段代码
-    去外部（AutoClaw 沙箱 / 创空间 / …）创建并保活它名下的执行节点。
-    """
-    try:
-        return await carrier_service.create_custom_manager(
-            node_id,
-            source=body.source,
-            config=body.config or {},
-            keepalive_policy=body.keepalive_policy,
-            keepalive_interval_minutes=body.keepalive_interval_minutes,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise _guard(exc)
-
-
-@admin_router.get("/nodes/{node_id}/carrier/source")
-async def get_custom_carrier_source(
-    node_id: str, _: object = Depends(_require_admin),
-) -> dict:
-    """读自定义管理节点的载体代码（详情弹框「代码」Tab）。"""
-    try:
-        return await carrier_service.get_custom_manager_source(node_id)
-    except Exception as exc:  # noqa: BLE001
-        raise _guard(exc)
-
-
-@admin_router.put("/nodes/{node_id}/carrier/source")
-async def put_custom_carrier_source(
-    node_id: str, body: CustomManagerCodeReq, _: object = Depends(_require_admin),
-) -> dict:
-    """保存载体代码（改完即热更新：sha1 缓存键带 node_id）。"""
-    try:
-        return await carrier_service.put_custom_manager_source(
-            node_id,
-            source=body.source,
-            config=body.config,
-            keepalive_policy=body.keepalive_policy,
-            keepalive_interval_minutes=body.keepalive_interval_minutes,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise _guard(exc)
-
-
-@admin_router.post("/nodes/{manager_node_id}/carrier/children")
-async def create_carrier_child_node(
-    manager_node_id: str, body: ChildNodeReq, _: object = Depends(_require_admin),
-) -> dict:
-    """在自定义管理节点下加一个执行节点：入驻 → 用管理节点的代码 provisioning → 等拨回。
-
-    立刻返回（后台跑，可到分钟级）；进度看 ``GET /nodes/{child_id}/carrier``。
-    """
-    from loguru import logger
-
-    from .node_client.client import get_local_node_client
-    from .nodes_service import save_node_bootstrap
-
-    try:
-        client = get_local_node_client()
-        onboarded = await client.onboard_node(
-            role="execution",
-            startup_method="standalone",
-            node_name=(body.node_name or "").strip() or None,
-            manager_node_id=manager_node_id,
-        )
-        node_id = str(onboarded.get("node_id") or "")
-        secret = str(onboarded.get("secret") or "")
-        if not node_id or not secret:
-            raise HTTPException(status_code=502, detail=f"入驻未返回 node_id/secret：{list(onboarded)}")
-        # 拨回地址：请求显式 > 管理节点 config.server_address
-        from .models_carrier import NodeCarrierBinding
-
-        mgr = await NodeCarrierBinding.get_or_none(node_id=manager_node_id)
-        server_url = (body.server_url or "").strip() or str((mgr.config or {}).get("server_address") or "") \
-            if mgr else (body.server_url or "").strip()
-        if server_url:
-            try:
-                await save_node_bootstrap(
-                    node_id, secret=secret, server_url=server_url,
-                    role="execution", startup_method="standalone",
-                )
-            except Exception:  # noqa: BLE001 - Redis 不可用时载体走台账兜底
-                logger.debug("[carrier] child bootstrap record skipped (redis unavailable)")
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise _guard(exc)
-
-    async def _run():
-        try:
-            result = await carrier_service.deploy_child_node(
-                node_id, manager_node_id,
-                config=body.config or {}, server_url=server_url, role="execution",
-            )
-            if not result.get("ok"):
-                logger.warning("[carrier] child {} deploy failed at {}: {}",
-                               node_id, result.get("stage"), result.get("error"))
-        except Exception:  # noqa: BLE001 - 后台任务异常只落日志（进度行已记 failed）
-            logger.exception("[carrier] child {} deploy crashed", node_id)
-
-    asyncio.create_task(_run(), name=f"carrier-child-{node_id}")
-    return {"node_id": node_id, "manager_node_id": manager_node_id, "started": True,
-            "note": "已受理；轮询 GET /nodes/{child_id}/carrier 看进度"}
