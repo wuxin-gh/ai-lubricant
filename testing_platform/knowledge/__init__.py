@@ -31,6 +31,7 @@ from .models import (
     TestProfile,
     create_tables_via_pg,
 )
+from .service import list_anchors, list_items
 
 __all__ = [
     "DDL",
@@ -48,4 +49,6 @@ __all__ = [
     "TestProfile",
     "UpsertStats",
     "create_tables_via_pg",
+    "list_anchors",
+    "list_items",
 ]

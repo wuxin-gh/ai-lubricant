@@ -9,9 +9,18 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
 * **只暴露已实现的模块** —— 每个方法都是对既有确定性模块的一层薄包装：
   ``knowledge.*`` → :mod:`testing_platform.knowledge`；
   ``script.validate`` → :mod:`testing_platform.quality`；
-  ``case.*`` / ``scenario.*`` → :mod:`testing_platform.assets`；
-  ``run.execute`` → :mod:`testing_platform.engine`；``tool.list`` → 引擎工具注册表。
+  ``case.*`` / ``scenario.*`` / ``task.list`` → :mod:`testing_platform.assets`
+  / :mod:`testing_platform.tasks`；
+  ``run.*`` → :mod:`testing_platform.tasks`（执行结果查询）+
+  :mod:`testing_platform.engine`（``run.execute``）；
+  ``report.*`` → :mod:`testing_platform.reports`；
+  ``bug.list`` → :mod:`testing_platform.defects`；
+  ``tool.list`` → 引擎工具注册表。
 * **未实现的方法不注册**（下方 "待实现" 清单），调用方看到的就是真实能力边界。
+* **查询类（list/get）方法** —— 前端页面取数用（``report.list`` /
+  ``report.get`` / ``run.list`` / ``run.get`` / ``case.list`` / ``case.get`` /
+  ``scenario.list`` / ``task.list`` / ``bug.list`` / ``knowledge.list``）
+  均为 ``kind="read"`` 薄包装，按 ``project_id`` 过滤。
 * **全异步**：``handler`` 是 ``async def handler(params: Mapping) -> Any``。
 * 每个方法声明 ``name / params_schema / returns_schema / kind / handler``；
   ``params_schema`` 是 **JSON Schema 子集**（既是入参校验依据，也直接充当
@@ -52,13 +61,19 @@ from ..assets import (
     AssetNotFoundError,
     AssetValidationError,
     CASE_EDITABLE_FIELDS,
+    CASE_STATUSES,
     ChangeReasonRequiredError,
     create_case,
     create_scenario,
     create_steps,
+    get_case,
     get_scenario_full,
+    list_cases,
+    list_scenarios,
+    SCENARIO_STATUSES,
     update_case,
 )
+from ..defects import list_bugs
 from ..engine import (
     ExecutionContext,
     EngineError,
@@ -66,8 +81,25 @@ from ..engine import (
     default_assertion_registry,
     default_tool_registry,
 )
-from ..knowledge import GraphifyAdapter, GraphifyNotInstalled
+from ..knowledge import (
+    GraphifyAdapter,
+    GraphifyNotInstalled,
+    list_items as knowledge_list_items,
+)
 from ..quality import ValidationResult, validate as validate_scenario
+from ..reports import (
+    REPORT_STATUSES,
+    ReportNotFoundError,
+    get_report,
+    list_reports,
+)
+from ..tasks import (
+    RUN_STATUSES,
+    TASK_STATUSES,
+    get_run,
+    list_runs,
+    list_tasks,
+)
 
 # ── 方法性质（design §17.1 的「性质」列）────────────────────────
 METHOD_KINDS: tuple[str, ...] = ("read", "write", "execute")
@@ -209,6 +241,8 @@ def _translate_error(exc: BaseException) -> MethodError:
     if isinstance(exc, ChangeReasonRequiredError):
         return MethodError(str(exc), code="change_reason_required")
     if isinstance(exc, AssetNotFoundError):
+        return MethodError(str(exc), code="not_found")
+    if isinstance(exc, ReportNotFoundError):
         return MethodError(str(exc), code="not_found")
     if isinstance(exc, AssetValidationError):  # ValueError 子类，含枚举越界/缺必填
         return MethodError(str(exc), code="invalid_request")
@@ -813,6 +847,321 @@ async def tool_list(params: Mapping[str, Any]) -> dict:
             item["params_schema"] = dict(tool.params_schema or {})
         tools.append(item)
     return {"tools": tools, "count": len(tools)}
+
+
+# ── 文档化（list/get 的模型行 → JSON 文档；id/时间统一 str）──────
+def _iso(value: Any) -> Optional[str]:
+    """datetime → ISO 字符串（None 透传）。"""
+    return value.isoformat() if value is not None else None
+
+
+def _scenario_document(scenario: Any) -> dict:
+    """场景行 → 列表文档（轻量；全文走 ``scenario.get``）。"""
+    return {
+        "id": str(scenario.id),
+        "code": scenario.code,
+        "project_id": str(scenario.project_id),
+        "name": scenario.name,
+        "purpose": scenario.purpose,
+        "exec_mode": scenario.exec_mode,
+        "status": scenario.status,
+        "version": scenario.version,
+    }
+
+
+def _report_document(report: Any) -> dict:
+    """报告行 → JSON 文档（快照原样携带，生成时定版）。"""
+    return {
+        "id": str(report.id),
+        "code": report.code,
+        "project_id": str(report.project_id),
+        "run_id": str(report.run_id),
+        "task_id": str(report.task_id) if report.task_id else None,
+        "title": report.title,
+        "test_version": report.test_version,
+        "env_id": str(report.env_id) if report.env_id else None,
+        "status": report.status,
+        "generator": report.generator,
+        "generated_at": _iso(report.generated_at),
+        "created_at": _iso(report.created_at),
+        "snapshot": dict(report.snapshot or {}),
+    }
+
+
+def _run_document(run: Any) -> dict:
+    """运行行 → JSON 文档（``mc_test_run``，04 §1.1）。"""
+    return {
+        "id": str(run.id),
+        "code": run.code,
+        "project_id": str(run.project_id),
+        "task_id": str(run.task_id) if run.task_id else None,
+        "trigger": run.trigger,
+        "env_id": str(run.env_id) if run.env_id else None,
+        "global_params": dict(run.global_params or {}),
+        "scenario_ids": list(run.scenario_ids or []),
+        "status": run.status,
+        "summary": dict(run.summary) if run.summary else None,
+        "started_at": _iso(run.started_at),
+        "finished_at": _iso(run.finished_at),
+        "created_at": _iso(run.created_at),
+    }
+
+
+def _task_document(task: Any) -> dict:
+    """任务行 → JSON 文档（``mc_test_task``，02 §2）。"""
+    return {
+        "id": str(task.id),
+        "code": task.code,
+        "project_id": str(task.project_id),
+        "title": task.title,
+        "purpose": task.purpose,
+        "exec_type": task.exec_type,
+        "exec_mode": task.exec_mode,
+        "status": task.status,
+        "schedule": dict(task.schedule) if task.schedule else None,
+        "version": task.version,
+        "created_at": _iso(task.created_at),
+        "updated_at": _iso(task.updated_at),
+    }
+
+
+# ── report.list —— 列报告（读）──────────────────────────────────
+@register_method(
+    "report.list",
+    kind="read",
+    description="按项目列测试报告（可按 status/run_id 收窄），最新在前。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(REPORT_STATUSES)},
+            "run_id": {"type": "string", "description": "按来源运行过滤"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"reports": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def report_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.reports.list_reports`。"""
+    rows = await list_reports(
+        params["project_id"],
+        status=params.get("status"),
+        run_id=params.get("run_id"),
+    )
+    return {"reports": [_report_document(row) for row in rows], "count": len(rows)}
+
+
+# ── report.get —— 取报告（读）───────────────────────────────────
+@register_method(
+    "report.get",
+    kind="read",
+    description="取单个报告（含生成时定版的 snapshot，直接读不回查 run）。",
+    params_schema={
+        "type": "object",
+        "properties": {"report_id": {"type": "string", "description": "报告 UUID"}},
+        "required": ["report_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "snapshot": {"type": "object"}},
+    },
+)
+async def report_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.reports.get_report`（不存在 → not_found）。"""
+    return _report_document(await get_report(params["report_id"]))
+
+
+# ── run.list —— 列运行（读）─────────────────────────────────────
+@register_method(
+    "run.list",
+    kind="read",
+    description="按项目列运行（可按 task_id/status 收窄），最新在前。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "task_id": {"type": "string", "description": "按任务过滤"},
+            "status": {"type": "string", "enum": list(RUN_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"runs": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def run_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.list_runs`。"""
+    rows = await list_runs(
+        params["project_id"],
+        task_id=params.get("task_id"),
+        status=params.get("status"),
+    )
+    return {"runs": [_run_document(row) for row in rows], "count": len(rows)}
+
+
+# ── run.get —— 取运行（读）──────────────────────────────────────
+@register_method(
+    "run.get",
+    kind="read",
+    description="取单次运行（状态/汇总/场景清单；场景级结果走 run 表关联查询）。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string", "description": "运行 UUID"}},
+        "required": ["run_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "status": {"type": "string"}},
+    },
+)
+async def run_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.get_run`（不存在 → not_found）。"""
+    return _run_document(await get_run(params["run_id"]))
+
+
+# ── case.list —— 列用例（读）────────────────────────────────────
+@register_method(
+    "case.list",
+    kind="read",
+    description="按项目列用例（可按 status 收窄），code 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(CASE_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"cases": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def case_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_cases`。"""
+    rows = await list_cases(params["project_id"], status=params.get("status"))
+    return {"cases": [_case_document(row) for row in rows], "count": len(rows)}
+
+
+# ── case.get —— 取用例（读）─────────────────────────────────────
+@register_method(
+    "case.get",
+    kind="read",
+    description="取单个用例（业务字段全文；关联场景走用例↔场景链接表）。",
+    params_schema={
+        "type": "object",
+        "properties": {"case_id": {"type": "string", "description": "用例 UUID"}},
+        "required": ["case_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "code": {"type": "string"}},
+    },
+)
+async def case_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_case`（不存在 → not_found）。"""
+    return _case_document(await get_case(params["case_id"]))
+
+
+# ── scenario.list —— 列场景（读）────────────────────────────────
+@register_method(
+    "scenario.list",
+    kind="read",
+    description="按项目列场景（可按 status 收窄），code 升序；全文走 scenario.get。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(SCENARIO_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"scenarios": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def scenario_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_scenarios`。"""
+    rows = await list_scenarios(params["project_id"], status=params.get("status"))
+    return {"scenarios": [_scenario_document(row) for row in rows], "count": len(rows)}
+
+
+# ── task.list —— 列任务（读）────────────────────────────────────
+@register_method(
+    "task.list",
+    kind="read",
+    description="按项目列测试任务（可按 status 收窄），code 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(TASK_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"tasks": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def task_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.list_tasks`。"""
+    rows = await list_tasks(params["project_id"], status=params.get("status"))
+    return {"tasks": [_task_document(row) for row in rows], "count": len(rows)}
+
+
+# ── bug.list —— 列缺陷（读）─────────────────────────────────────
+@register_method(
+    "bug.list",
+    kind="read",
+    description="列项目下测试发现的 bug（issue_type=bug 的 ProjectIssue + 测试 ext 组合）。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string", "description": "项目 UUID"}},
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"bugs": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def bug_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.list_bugs`（返回已是 JSON 文档列表）。"""
+    rows = await list_bugs(params["project_id"])
+    return {"bugs": rows, "count": len(rows)}
+
+
+# ── knowledge.list —— 列知识条目（读）───────────────────────────
+@register_method(
+    "knowledge.list",
+    kind="read",
+    description="按项目列知识条目（可按 kind 收窄）；按锚点定位查内容用 knowledge.query。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "kind": {
+                "type": "string",
+                "description": "知识条目类型（rationale/component/dependency/rule/api/db_table/...）",
+            },
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"items": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def knowledge_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.knowledge.list_items`。"""
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    rows = await knowledge_list_items(project_id, kind=params.get("kind"))
+    return {"items": [_item_document(row) for row in rows], "count": len(rows)}
 
 
 __all__ = [

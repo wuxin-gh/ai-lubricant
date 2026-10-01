@@ -2,8 +2,8 @@
 
 覆盖（纯测试，sqlite::memory:，模式照 ``tests/test_assets_model.py``）：
 
-1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``bug.*`` /
-   ``report.*`` / ``craft.*`` / ``scenario.generate`` …）**不在**表里。
+1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``bug.create`` 等
+   写路径 / ``craft.*`` / ``scenario.generate`` …）**不在**表里。
 2. ``mcp.list_tools()`` 产出的工具定义符合 MCP 形态（name/description/inputSchema）。
 3. ``mcp.call_tool("script.validate", …)`` 分发正确、返回结构化校验结果。
 4. ``mcp.call_tool("case.update", …)`` 缺 ``change_reason`` → **结构化错误**（变更门，不抛穿）。
@@ -11,6 +11,8 @@
 6. ``knowledge.ingest`` 只测「注册存在 + 参数校验」——**不真跑** Graphify
    （子进程慢且依赖隔离 venv）。
 7. HTTP 路由骨架的两种形态（且未被挂载到 main）。
+8. 查询类 list/get 方法（report/run/case/scenario/task/bug/knowledge）：
+   空库返回空集、建数据后返回正确文档、缺失 id → not_found。
 
 运行：``python -m pytest tests/test_surface_methods.py -q``
 """
@@ -39,13 +41,23 @@ from testing_platform.surface.methods import (  # noqa: E402
 #: 已实现、应当注册的方法（= 能力面当前真实边界，多一个都算发明）。
 IMPLEMENTED = {
     "knowledge.query",
+    "knowledge.list",
     "knowledge.ingest",
     "script.validate",
     "case.create",
     "case.update",
+    "case.list",
+    "case.get",
     "scenario.create",
     "scenario.get",
+    "scenario.list",
     "run.execute",
+    "run.list",
+    "run.get",
+    "task.list",
+    "bug.list",
+    "report.list",
+    "report.get",
     "tool.list",
 }
 
@@ -71,7 +83,12 @@ NOT_IMPLEMENTED = {
 
 @pytest_asyncio.fixture
 async def tortoise_db():
-    """sqlite::memory:，注册知识 + 资产两侧模型（能力面跨这两个域读写）。"""
+    """sqlite::memory:，注册能力面跨域读写所需模型。
+
+    覆盖知识 / 资产 / 任务与运行 / 报告 / 缺陷扩展域 + 平台 ``ProjectIssue``
+    （``bug.list`` 读侧组合 ``mc_project_issues``）。app label 统一
+    ``testing_platform``（与各模型 ``Meta.app`` 一致）。
+    """
     from tortoise import Tortoise
 
     await Tortoise.init(
@@ -80,7 +97,13 @@ async def tortoise_db():
             "testing_platform": [
                 "testing_platform.assets.models",
                 "testing_platform.knowledge.models",
-            ]
+                "testing_platform.tasks.models",
+                "testing_platform.reports.models",
+                "testing_platform.defects.models",
+            ],
+            "user_platform": [
+                "user_platform.models_project",
+            ],
         },
     )
     await Tortoise.generate_schemas()
@@ -537,3 +560,317 @@ async def test_api_handler_dispatch(tortoise_db):
     with pytest.raises(HTTPException) as bad:
         await api.call_method_http("script.validate", principal, {"params": {}})
     assert bad.value.status_code == 422
+
+
+# ── 8) 查询类 list/get 方法：注册 + 空库 + 建数据后返回正确 ──────
+def test_query_methods_are_registered_as_read():
+    query_names = {
+        "report.list",
+        "report.get",
+        "run.list",
+        "run.get",
+        "case.list",
+        "case.get",
+        "scenario.list",
+        "task.list",
+        "bug.list",
+        "knowledge.list",
+    }
+    for name in query_names:
+        assert methods.has_method(name), f"{name} 未注册"
+        assert methods.get_method(name).kind == "read", f"{name} 应为 read"
+
+    # 缺失 id 的 get 方法必须带 required 主键参数
+    for name, required in [
+        ("report.get", "report_id"),
+        ("run.get", "run_id"),
+        ("case.get", "case_id"),
+    ]:
+        schema = methods.get_method(name).params_schema
+        assert required in schema["required"], f"{name} 缺必填参数 {required}"
+
+
+@pytest.mark.asyncio
+async def test_report_list_and_get(tortoise_db):
+    from testing_platform.reports.models import TestReport
+
+    pid = uuid.uuid4()
+    # 空库 → []
+    empty = await mcp.call_tool("report.list", {"project_id": str(pid)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"reports": [], "count": 0}
+
+    # 建数据 → 列表返回文档（snapshot 原样）
+    run_id = uuid.uuid4()
+    report = await TestReport.create(
+        id=uuid.uuid4(),
+        code="RPT-0001",
+        project_id=pid,
+        run_id=run_id,
+        title="支付冒烟",
+        status="ready",
+        generator="auto",
+        snapshot={"overview": {"total": 3, "pass": 3}},
+    )
+    listed = await mcp.call_tool("report.list", {"project_id": str(pid)})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["reports"][0]
+    assert doc["id"] == str(report.id)
+    assert doc["code"] == "RPT-0001"
+    assert doc["project_id"] == str(pid)
+    assert doc["run_id"] == str(run_id)
+    assert doc["status"] == "ready"
+    assert doc["snapshot"] == {"overview": {"total": 3, "pass": 3}}
+
+    # get → 单文档
+    got = await mcp.call_tool("report.get", {"report_id": str(report.id)})
+    assert got["isError"] is False
+    assert got["structuredContent"]["id"] == str(report.id)
+    assert got["structuredContent"]["snapshot"]["overview"]["total"] == 3
+
+    # 缺失 → not_found（不抛穿）
+    missing = await mcp.call_tool("report.get", {"report_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_run_list_and_get(tortoise_db):
+    from testing_platform.tasks.models import TestRun
+
+    pid = uuid.uuid4()
+    empty = await mcp.call_tool("run.list", {"project_id": str(pid)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"runs": [], "count": 0}
+
+    run = await TestRun.create(
+        id=uuid.uuid4(),
+        code="RUN-0001",
+        project_id=pid,
+        trigger="manual",
+        status="pending",
+        scenario_ids=["SCN-0001"],
+        global_params={"base_url": "https://staging.example"},
+    )
+    listed = await mcp.call_tool("run.list", {"project_id": str(pid)})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["runs"][0]
+    assert doc["id"] == str(run.id)
+    assert doc["code"] == "RUN-0001"
+    assert doc["status"] == "pending"
+    assert doc["trigger"] == "manual"
+    assert doc["scenario_ids"] == ["SCN-0001"]
+
+    # 状态过滤
+    filtered = await mcp.call_tool(
+        "run.list", {"project_id": str(pid), "status": "done"}
+    )
+    assert filtered["structuredContent"] == {"runs": [], "count": 0}
+
+    got = await mcp.call_tool("run.get", {"run_id": str(run.id)})
+    assert got["isError"] is False
+    assert got["structuredContent"]["id"] == str(run.id)
+    assert got["structuredContent"]["global_params"]["base_url"] == "https://staging.example"
+
+    missing = await mcp.call_tool("run.get", {"run_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_case_list_and_get(tortoise_db):
+    pid, me = str(uuid.uuid4()), str(uuid.uuid4())
+    empty = await mcp.call_tool("case.list", {"project_id": pid})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"cases": [], "count": 0}
+
+    created = await mcp.call_tool(
+        "case.create",
+        {
+            "project_id": pid,
+            "title": "用户下单全流程",
+            "confirm_source": "user_confirm",
+            "created_by": me,
+            "expected": {"status": 201},
+            "priority": "P1",
+            "status": "active",
+        },
+    )
+    assert created["isError"] is False
+    case_id = created["structuredContent"]["id"]
+
+    listed = await mcp.call_tool("case.list", {"project_id": pid})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["cases"][0]
+    assert doc["id"] == case_id
+    assert doc["code"] == "TC-0001"
+    assert doc["title"] == "用户下单全流程"
+    assert doc["priority"] == "P1"
+    assert doc["status"] == "active"
+
+    got = await mcp.call_tool("case.get", {"case_id": case_id})
+    assert got["isError"] is False
+    assert got["structuredContent"]["id"] == case_id
+
+    missing = await mcp.call_tool("case.get", {"case_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_scenario_list(tortoise_db):
+    pid = str(uuid.uuid4())
+    empty = await mcp.call_tool("scenario.list", {"project_id": pid})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"scenarios": [], "count": 0}
+
+    made = await mcp.call_tool(
+        "scenario.create",
+        {
+            "project_id": pid,
+            "name": "下单主流程",
+            "purpose": "冒烟",
+            "exec_mode": "script_only",
+            "status": "active",
+            "steps": [
+                {
+                    "step_key": "create_order",
+                    "seq": 10,
+                    "type": "request",
+                    "params": {"method": "POST", "url": "{{env.base_url}}/orders"},
+                    "post_checks": [{"type": "status_code", "expected": 201}],
+                }
+            ],
+        },
+    )
+    assert made["isError"] is False
+
+    listed = await mcp.call_tool("scenario.list", {"project_id": pid})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["scenarios"][0]
+    assert doc["id"] == made["structuredContent"]["id"]
+    assert doc["code"] == "SCN-0001"
+    assert doc["name"] == "下单主流程"
+    assert doc["exec_mode"] == "script_only"
+    assert doc["status"] == "active"
+
+    # 状态过滤
+    filtered = await mcp.call_tool("scenario.list", {"project_id": pid, "status": "archived"})
+    assert filtered["structuredContent"] == {"scenarios": [], "count": 0}
+
+
+@pytest.mark.asyncio
+async def test_task_list(tortoise_db):
+    from testing_platform.tasks.models import TestTask
+
+    pid = uuid.uuid4()
+    empty = await mcp.call_tool("task.list", {"project_id": str(pid)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"tasks": [], "count": 0}
+
+    task = await TestTask.create(
+        id=uuid.uuid4(),
+        code="TASK-0001",
+        project_id=pid,
+        title="夜间回归",
+        exec_type="manual",
+        exec_mode="script_only",
+        status="enabled",
+        created_by=uuid.uuid4(),
+    )
+    listed = await mcp.call_tool("task.list", {"project_id": str(pid)})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["tasks"][0]
+    assert doc["id"] == str(task.id)
+    assert doc["code"] == "TASK-0001"
+    assert doc["title"] == "夜间回归"
+    assert doc["exec_type"] == "manual"
+    assert doc["status"] == "enabled"
+
+
+@pytest.mark.asyncio
+async def test_bug_list(tortoise_db):
+    from testing_platform.defects.models import TestBugExt
+    from user_platform.models_project import ProjectIssue
+
+    pid = uuid.uuid4()
+    empty = await mcp.call_tool("bug.list", {"project_id": str(pid)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"bugs": [], "count": 0}
+
+    # 直插 ProjectIssue(issue_type=bug) + 测试 ext（读侧组合）
+    issue = await ProjectIssue.create(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        project_id=pid,
+        issue_type="bug",
+        status="unassigned",
+        title="下单接口 500",
+        priority=1,
+        tags=["payment"],
+    )
+    await TestBugExt.create(
+        id=uuid.uuid4(),
+        issue_id=issue.id,
+        fingerprint="FP-aaaaaaaaaaaaaaaa",
+        repro={"steps": ["POST /orders"], "env": "staging", "rate": 1},
+        from_run_id=uuid.uuid4(),
+    )
+    listed = await mcp.call_tool("bug.list", {"project_id": str(pid)})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["bugs"][0]
+    assert doc["id"] == str(issue.id)
+    assert doc["title"] == "下单接口 500"
+    assert doc["status"] == "unassigned"
+    assert doc["ext"]["fingerprint"] == "FP-aaaaaaaaaaaaaaaa"
+
+
+@pytest.mark.asyncio
+async def test_knowledge_list(tortoise_db):
+    from testing_platform.knowledge.models import KnowledgeItem
+
+    pid = uuid.uuid4()
+    empty = await mcp.call_tool("knowledge.list", {"project_id": str(pid)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"items": [], "count": 0}
+
+    await KnowledgeItem.create(
+        id=uuid.uuid4(),
+        project_id=pid,
+        kind="rule",
+        key="RULE-77",
+        title="对账规则",
+        content={"rule": "T+1 对账"},
+        status="confirmed",
+    )
+    listed = await mcp.call_tool("knowledge.list", {"project_id": str(pid)})
+    assert listed["isError"] is False
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    item = body["items"][0]
+    assert item["key"] == "RULE-77"
+    assert item["kind"] == "rule"
+    assert item["status"] == "confirmed"
+
+    # kind 过滤
+    filtered = await mcp.call_tool(
+        "knowledge.list", {"project_id": str(pid), "kind": "rationale"}
+    )
+    assert filtered["structuredContent"] == {"items": [], "count": 0}
+
+    # 非法 UUID → invalid_params
+    bad = await mcp.call_tool("knowledge.list", {"project_id": "not-a-uuid"})
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["code"] == "invalid_params"
