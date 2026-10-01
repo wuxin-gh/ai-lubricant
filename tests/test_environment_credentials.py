@@ -2000,6 +2000,58 @@ async def test_seed_history_writes_task_event_rows(tortoise_db, monkeypatch):
     assert rows[1].created_at.strftime("%Y-%m-%d %H:%M:%S") == "2026-09-30 10:00:01"
 
 
+@pytest.mark.asyncio
+async def test_seeded_history_is_renderable_by_the_task_page(tortoise_db, monkeypatch):
+    """端到端：种子写进去的行，经 ``list_task_events``（任务页真读路径）原样吐回，
+    形状就是前端 ``rowToItem``/``reduceItems`` 吃的那份——否则任务页照样空白。
+
+    这条把"行写进去了"和"页面能渲染"之间那环补上：以前只验了写入，没验读出。
+    """
+    from user_platform.models_task import Task
+    from user_platform.task_service import task_service as real_ts
+
+    counter = {"n": 0}
+
+    async def _seq(_task_id):
+        counter["n"] += 1
+        return counter["n"]
+
+    monkeypatch.setattr(real_ts, "_next_event_seq", _seq)
+
+    user_id = str(uuid.uuid4())
+    task = await Task.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), kind="develop",
+        title="t", content="", status="pending", provider="claude",
+        workspace_key=f"task_{uuid.uuid4().hex}",
+    )
+
+    items = [
+        {"id": "env:q", "type": "user_input", "text": "问题",
+         "logical_event_id": "env:q", "created_at": 1790762400},
+        {"id": "env:a", "type": "agent_message", "text": "回答",
+         "logical_event_id": "env:a", "event_kind": "message", "phase": "complete",
+         "status": "done", "model": "claude-x", "created_at": 1790762402},
+    ]
+    await real_ts.seed_history_from_items(task.id, items)
+
+    # 任务页的真读路径——list_task_events 是 /events/history 背后的那个调用。
+    page = await real_ts.list_task_events(user_id, str(task.id), limit=50)
+    rows = page["rows"]
+    assert len(rows) == 2
+    # oldest-first（list_task_events 内部反转过），顺序 = 种子顺序。
+    assert [r["payload"]["item"]["text"] for r in rows] == ["问题", "回答"]
+    # 前端 rowToItem 只认这几样：payload.item（NormalizedItem）、
+    # logical_event_id（id 兜底）、created_at（ISO 串，给消息时间）。
+    for r in rows:
+        assert isinstance(r["payload"], dict)
+        assert isinstance(r["payload"].get("item"), dict)
+        assert r["logical_event_id"]
+        assert r["created_at"]            # ISO 串，不是 None
+        assert r["kind"] == "item"        # 内联 payload，不进 ClickHouse
+    # 工具卡合并的前提：id 稳定。两条消息各自唯一、互不撞。
+    assert len({r["logical_event_id"] for r in rows}) == 2
+
+
 # ── 环境资源：节点为准、单列表、操作即下发 ─────────────────────────────────────
 #
 # 用户口径："数据本身就是以节点为准，服务器只是一个副本，所有操作都是下发到节点
