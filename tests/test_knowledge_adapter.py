@@ -60,9 +60,12 @@ def _graphify_venv() -> str | None:
 async def tortoise_db():
     from tortoise import Tortoise
 
+    # app label 与其余测试文件统一为 "models"：Tortoise 注册表是进程级单例，
+    # 混用 "knowledge"/"models" 会在同进程串跑时互相覆盖 schema（实测
+    # knowledge + surface 一起跑时 upsert 断言失败，单独跑通过）。
     await Tortoise.init(
         db_url="sqlite::memory:",
-        modules={"knowledge": ["testing_platform.knowledge.models"]},
+        modules={"models": ["testing_platform.knowledge.models"]},
     )
     await Tortoise.generate_schemas()
     try:
