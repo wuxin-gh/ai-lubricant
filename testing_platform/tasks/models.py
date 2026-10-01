@@ -220,6 +220,7 @@ class TestTask(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_task"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("project_id", "status"))
@@ -250,6 +251,7 @@ class TestRun(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_run"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("task_id",), ("status",))
@@ -278,6 +280,7 @@ class TestRunScenario(Model):
     started_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_run_scenario"
         indexes = (("run_id",), ("scenario_id",))
 
@@ -308,6 +311,7 @@ class TestStepResult(Model):
     started_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_step_result"
         indexes = (("run_scenario_id",),)
 
@@ -332,6 +336,7 @@ class TestEvidence(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_evidence"
         indexes = (("run_scenario_id",), ("step_result_id",))
 

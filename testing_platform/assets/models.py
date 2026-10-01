@@ -239,6 +239,7 @@ class TestTag(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_tag"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("category",))
@@ -272,6 +273,7 @@ class TestCase(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_case"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("status",))
@@ -288,6 +290,7 @@ class TestCaseTag(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_case_tag"
         unique_together = (("case_id", "tag_id"),)
         indexes = (("case_id",), ("tag_id",))
@@ -310,6 +313,7 @@ class TestCaseScenario(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_case_scenario"
         unique_together = (("case_id", "scenario_id"),)
         indexes = (("case_id",), ("scenario_id",))
@@ -341,6 +345,7 @@ class TestScenario(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_scenario"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("status",))
@@ -361,7 +366,7 @@ class TestScenarioStep(Model):
     # 锁定为 ``scenario_id``（§4 字段名）。``step.scenario_id`` 取裸 UUID，
     # ``step.scenario`` 取关联模型 —— 标准 Tortoise idiom。
     scenario = fields.ForeignKeyField(
-        "models.TestScenario",
+        "testing_platform.TestScenario",
         related_name="steps",
         on_delete=fields.CASCADE,
         source_field="scenario_id",
@@ -381,6 +386,7 @@ class TestScenarioStep(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_scenario_step"
         unique_together = (("scenario_id", "step_key"),)
         indexes = (("scenario_id",),)
@@ -406,6 +412,7 @@ class TestChangeRecord(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_change_record"
         indexes = (("entity_type", "entity_id"),)
 

@@ -142,6 +142,7 @@ class KnowledgeItem(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_knowledge_item"
         unique_together = (("project_id", "kind", "key"),)
         indexes = (("project_id",), ("kind",), ("source_id",), ("anchor_id",))
@@ -170,6 +171,7 @@ class KnowledgeAnchor(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_knowledge_anchor"
         # Stable identity — do NOT derive from extractor ids (they embed lines).
         unique_together = (("project_id", "kind", "path", "symbol"),)
@@ -206,6 +208,7 @@ class KnowledgeEdge(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_knowledge_edge"
         unique_together = (
             ("project_id", "relation", "from_kind", "from_id", "to_kind", "to_id"),
@@ -234,6 +237,7 @@ class TestProfile(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_profile"
         indexes = (("anchor_id",), ("project_id",))
 

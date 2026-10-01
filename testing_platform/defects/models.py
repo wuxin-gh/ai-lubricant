@@ -175,6 +175,7 @@ class TestBugExt(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_bug_ext"
         unique_together = (("issue_id",),)
         indexes = (("fingerprint",),)
@@ -205,6 +206,7 @@ class TestBugRootCause(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_bug_root_cause"
         indexes = (("issue_id",), ("classification",))
 
@@ -229,6 +231,7 @@ class TestBugPattern(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_bug_pattern"
         unique_together = (("symptom_pattern",),)
         indexes = (("root_cause_kind",),)

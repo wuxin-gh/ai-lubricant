@@ -27,7 +27,7 @@ async def tortoise_db():
     # 先 init assets 模型（任务依赖用例/场景关联表）
     await Tortoise.init(
         db_url="sqlite::memory:",
-        modules={"models": ["testing_platform.assets.models", "testing_platform.tasks.models"]},
+        modules={"testing_platform": ["testing_platform.assets.models", "testing_platform.tasks.models"]},
     )
     await Tortoise.generate_schemas()
     try:

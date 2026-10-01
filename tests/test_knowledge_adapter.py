@@ -65,7 +65,7 @@ async def tortoise_db():
     # knowledge + surface 一起跑时 upsert 断言失败，单独跑通过）。
     await Tortoise.init(
         db_url="sqlite::memory:",
-        modules={"models": ["testing_platform.knowledge.models"]},
+        modules={"testing_platform": ["testing_platform.knowledge.models"]},
     )
     await Tortoise.generate_schemas()
     try:

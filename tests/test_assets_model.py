@@ -60,7 +60,7 @@ async def tortoise_db():
 
     await Tortoise.init(
         db_url="sqlite::memory:",
-        modules={"models": ["testing_platform.assets.models"]},
+        modules={"testing_platform": ["testing_platform.assets.models"]},
     )
     await Tortoise.generate_schemas()
     try:

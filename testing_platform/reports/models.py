@@ -76,6 +76,7 @@ class TestReport(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_report"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("run_id",), ("task_id",))

@@ -101,6 +101,7 @@ class TestWorkflowDef(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_workflow_def"
 
 
@@ -126,6 +127,7 @@ class TestWorkflowRun(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
+        app = "testing_platform"
         table = "mc_test_workflow_run"
         indexes = (("workflow_def_id",), ("status",))
 

@@ -28,7 +28,7 @@ async def tortoise_db():
     await Tortoise.init(
         db_url="sqlite::memory:",
         modules={
-            "models": [
+            "testing_platform": [
                 "testing_platform.knowledge.models",
                 "testing_platform.assets.models",
                 "testing_platform.tasks.models",
