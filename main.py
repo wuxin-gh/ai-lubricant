@@ -4859,6 +4859,21 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     api_key_parent_id = kwargs.pop("api_key_parent_id", None)
     client_request_body = kwargs.pop("client_request_body", None)
     request_protocol = kwargs.pop("request_protocol", None)
+    # 重试遥测回调（可选）：agent 链路把它随请求带上，网关在每次重试决策点调用它，
+    # 让对话界面能显示「重试中 第N次」。网关自身仍是静默重试——回调只做 UI 提示，
+    # 不改变控制流，也不向 agent 主循环冒泡为错误。
+    on_retry = kwargs.pop("on_retry", None)
+
+    async def _notify_retry(scope: str, attempt: int, mx: int, err, provider=None, account=None) -> None:
+        if on_retry is None:
+            return
+        try:
+            await on_retry({
+                "attempt": int(attempt), "max": int(mx), "reason": str(err),
+                "scope": scope, "provider": str(provider or ""), "account": str(account or ""),
+            })
+        except Exception:  # noqa: BLE001 — 遥测回调失败绝不能影响重试主流程
+            pass
 
     client = None
     account_client = None
@@ -5417,6 +5432,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     yield {"_last_route_info": last_route_info}
                 inner_index += 1
                 reuse_candidate = True
+                await _notify_retry("inner_retry", inner_index + 1, inner_limit, e, provider_name, username)
                 logger.info(
                     f"[重试调度._chat_with_retry] 渠道内层同账号重试 provider={provider_name}, "
                     f"account={username}, 第{inner_index + 1}/{inner_limit}次: {e}"
@@ -5455,6 +5471,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 # 外层换候选：消耗一个候选名额，下一轮重新选路。
                 outer_index += 1
                 reuse_candidate = False
+                await _notify_retry("candidate_switch", outer_index + 1, total_attempts, e, provider_name, username)
                 continue
             # _handle_attempt_failure deliberately skips finalization above so each
             # terminal branch can decide its own status.  The fall-through branch
@@ -6774,6 +6791,15 @@ try:
     user_platform.mount_routes(app)
 except Exception:
     logger.exception("[user-platform] mount skipped")
+
+# AI 测试平台能力面（/api/v1/testing，design §17）。与 user_platform 同样
+# lazy + 容错：import/挂载失败只记日志，绝不阻断主服务与 /v1 管线。
+# 前缀已在 _API_PREFIXES 的 /api 下，不会被 SPA 回退吞掉。
+try:
+    from testing_platform.surface.api import router as testing_router
+    app.include_router(testing_router)
+except Exception:
+    logger.exception("[testing-platform] mount skipped")
 
 
 # ── 前端 SPA 静态资源与路由回退 ──────────────────────────────────────────

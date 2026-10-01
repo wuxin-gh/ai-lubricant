@@ -35,13 +35,33 @@ MODEL_MODULES = [
 ]
 APP_LABEL = "user_platform"
 
+# AI 测试平台模型（design §14.1：测试是本服务内的独立能力域，共用 PG/Redis/通知
+# 基础设施，但模型独立 app label——FK 引用走 "testing_platform.X"，与 user_platform
+# 解耦）。表前缀 mc_test_* / mc_knowledge_*，与既有 mc_* 表同库共存。
+TESTING_MODEL_MODULES = [
+    "testing_platform.assets.models",
+    "testing_platform.tasks.models",
+    "testing_platform.reports.models",
+    "testing_platform.workflow.models",
+    "testing_platform.defects.models",
+    "testing_platform.knowledge.models",
+]
+TESTING_APP_LABEL = "testing_platform"
+
 _TORTOISE_CONFIG = {
     "connections": {"user_platform": settings.database_url},
     "apps": {
         APP_LABEL: {
             "models": MODEL_MODULES,
             "default_connection": "user_platform",
-        }
+        },
+        # 测试域共用 user_platform 的 PG 连接（default_connection 指向同库），
+        # 但 app label 独立——FK 在本 app 内自洽，跨 app 只用裸 UUID 列
+        # （如 defects.issue_id 指 mc_project_issues 不做 FK 关联）。
+        TESTING_APP_LABEL: {
+            "models": TESTING_MODEL_MODULES,
+            "default_connection": "user_platform",
+        },
     },
 }
 
