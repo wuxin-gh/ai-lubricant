@@ -1,0 +1,539 @@
+"""能力面（surface）测试 —— design §17 工具方法 + MCP + HTTP 骨架。
+
+覆盖（纯测试，sqlite::memory:，模式照 ``tests/test_assets_model.py``）：
+
+1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``bug.*`` /
+   ``report.*`` / ``craft.*`` / ``scenario.generate`` …）**不在**表里。
+2. ``mcp.list_tools()`` 产出的工具定义符合 MCP 形态（name/description/inputSchema）。
+3. ``mcp.call_tool("script.validate", …)`` 分发正确、返回结构化校验结果。
+4. ``mcp.call_tool("case.update", …)`` 缺 ``change_reason`` → **结构化错误**（变更门，不抛穿）。
+5. ``mcp.call_tool`` 未知方法 → 结构化错误。
+6. ``knowledge.ingest`` 只测「注册存在 + 参数校验」——**不真跑** Graphify
+   （子进程慢且依赖隔离 venv）。
+7. HTTP 路由骨架的两种形态（且未被挂载到 main）。
+
+运行：``python -m pytest tests/test_surface_methods.py -q``
+"""
+from __future__ import annotations
+
+import os
+import sys
+import uuid
+
+import pytest
+import pytest_asyncio
+
+_PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJ not in sys.path:
+    sys.path.insert(0, _PROJ)
+
+from testing_platform.surface import mcp, methods  # noqa: E402
+from testing_platform.surface.methods import (  # noqa: E402
+    METHOD_KINDS,
+    MethodError,
+    MethodNotFoundError,
+    MethodParamError,
+    MethodRegistry,
+)
+
+#: 已实现、应当注册的方法（= 能力面当前真实边界，多一个都算发明）。
+IMPLEMENTED = {
+    "knowledge.query",
+    "knowledge.ingest",
+    "script.validate",
+    "case.create",
+    "case.update",
+    "scenario.create",
+    "scenario.get",
+    "run.execute",
+    "tool.list",
+}
+
+#: design §17.1 列了但对应模块未建 —— 必须**不**注册。
+NOT_IMPLEMENTED = {
+    "question.raise",
+    "question.resolve",
+    "knowledge.profile",
+    "case.confirm",
+    "scenario.generate",
+    "scenario.validate",
+    "scenario.update",
+    "tool.register",
+    "run.status",
+    "run.result",
+    "bug.create",
+    "bug.triage",
+    "bug.root_cause",
+    "craft.load",
+    "report.generate",
+}
+
+
+@pytest_asyncio.fixture
+async def tortoise_db():
+    """sqlite::memory:，注册知识 + 资产两侧模型（能力面跨这两个域读写）。"""
+    from tortoise import Tortoise
+
+    await Tortoise.init(
+        db_url="sqlite::memory:",
+        modules={
+            "models": [
+                "testing_platform.assets.models",
+                "testing_platform.knowledge.models",
+            ]
+        },
+    )
+    await Tortoise.generate_schemas()
+    try:
+        yield
+    finally:
+        await Tortoise.close_connections()
+
+
+# ── 1) 注册表边界：只暴露已实现的，未实现的一律不在 ──────────────
+def test_registry_exposes_only_implemented_methods():
+    names = set(methods.default_method_registry().names())
+    assert names == IMPLEMENTED, f"注册表与实际能力边界不符：多={names - IMPLEMENTED} 少={IMPLEMENTED - names}"
+
+    for missing in NOT_IMPLEMENTED:
+        assert missing not in names, f"未实现的方法被发明了：{missing}"
+    assert not methods.has_method("question.raise")
+
+
+def test_every_method_declares_its_contract():
+    for spec in methods.list_methods():
+        assert spec.kind in METHOD_KINDS, f"{spec.name} kind 非法：{spec.kind}"
+        assert isinstance(spec.params_schema, dict) and spec.params_schema.get("type") == "object"
+        assert isinstance(spec.returns_schema, dict)
+        assert callable(spec.handler)
+        assert spec.description, f"{spec.name} 缺描述"
+
+
+def test_method_kinds_match_design_seventeen():
+    expected = {
+        "knowledge.query": "read",
+        "knowledge.ingest": "write",
+        "script.validate": "read",
+        "case.create": "write",
+        "case.update": "write",
+        "scenario.create": "write",
+        "scenario.get": "read",
+        "run.execute": "execute",
+        "tool.list": "read",
+    }
+    assert {name: methods.get_method(name).kind for name, _ in expected.items()} == expected
+
+
+def test_duplicate_registration_is_rejected():
+    reg = MethodRegistry()
+
+    @reg.register("a.one", kind="read")
+    async def _one(params):
+        return {"ok": True}
+
+    with pytest.raises(ValueError):
+        @reg.register("a.one", kind="read")
+        async def _dup(params):
+            return {}
+
+
+@pytest.mark.asyncio
+async def test_invoke_rejects_unknown_and_mistyped_params():
+    reg = MethodRegistry()
+
+    @reg.register(
+        "x.echo",
+        kind="read",
+        params_schema={
+            "type": "object",
+            "properties": {"text": {"type": "string"}, "times": {"type": "integer"}},
+            "required": ["text"],
+        },
+    )
+    async def _echo(params):
+        return {"text": params["text"] * int(params.get("times", 1))}
+
+    assert (await reg.invoke("x.echo", {"text": "ab", "times": 2}))["text"] == "abab"
+
+    with pytest.raises(MethodNotFoundError):
+        await reg.invoke("x.nope", {})
+    with pytest.raises(MethodParamError) as missing:
+        await reg.invoke("x.echo", {})
+    assert missing.value.code == "invalid_params"
+    assert missing.value.details["missing"] == ["text"]
+    with pytest.raises(MethodParamError):
+        await reg.invoke("x.echo", {"text": "a", "times": "many"})
+    with pytest.raises(MethodParamError) as extra:
+        await reg.invoke("x.echo", {"text": "a", "typo_field": 1})
+    assert extra.value.details["unknown"] == ["typo_field"]
+
+
+@pytest.mark.asyncio
+async def test_invoke_translates_domain_errors_to_method_errors():
+    """业务异常（如变更门）在注册表里归一成 MethodError，协议层无需认识各域类型。"""
+    reg = MethodRegistry()
+
+    @reg.register("x.gate", kind="write")
+    async def _gate(params):
+        from testing_platform.assets import ChangeReasonRequiredError
+
+        raise ChangeReasonRequiredError("change_reason 必填")
+
+    with pytest.raises(MethodError) as excinfo:
+        await reg.invoke("x.gate", {})
+    assert excinfo.value.code == "change_reason_required"
+
+
+# ── 2) MCP 工具面形态 ───────────────────────────────────────────
+def test_list_tools_has_mcp_tool_shape():
+    tools = mcp.list_tools()
+    assert len(tools) == len(IMPLEMENTED)
+    for tool in tools:
+        assert set(tool) >= {"name", "description", "inputSchema"}
+        assert isinstance(tool["name"], str) and tool["name"]
+        assert isinstance(tool["description"], str) and tool["description"]
+        schema = tool["inputSchema"]
+        assert isinstance(schema, dict)
+        assert schema["type"] == "object"
+        assert isinstance(schema.get("properties"), dict)
+        required = schema.get("required")
+        if required is not None:
+            assert isinstance(required, list) and set(required) <= set(schema["properties"])
+
+
+def test_list_tools_carries_kind_annotation():
+    by_name = {t["name"]: t for t in mcp.list_tools()}
+    assert by_name["run.execute"]["annotations"]["kind"] == "execute"
+    assert by_name["knowledge.query"]["inputSchema"]["required"] == ["project_id"]
+    assert by_name["tool.list"]["inputSchema"]["type"] == "object"
+
+
+def test_list_tools_names_are_exactly_the_registry():
+    assert {t["name"] for t in mcp.list_tools()} == set(methods.default_method_registry().names())
+    assert "question.raise" not in {t["name"] for t in mcp.list_tools()}
+
+
+# ── 3) call_tool 分发 ──────────────────────────────────────────
+GOOD_SCENARIO = {
+    "code": "SCN-0001",
+    "name": "下单主流程",
+    "local_vars": {"order_id": None},
+    "flow": {},
+    "steps": [
+        {
+            "step_key": "create_order",
+            "seq": 10,
+            "type": "request",
+            "params": {"method": "POST", "url": "{{env.base_url}}/api/v1/orders"},
+            "post_checks": [{"type": "status_code", "expected": 201}],
+            "post_cond": ["{{local.order_id}} = {{response.body.data.order_id}}"],
+        },
+        {
+            "step_key": "verify_order",
+            "seq": 20,
+            "type": "request",
+            "params": {"method": "GET", "url": "{{env.base_url}}/api/v1/orders/{{local.order_id}}"},
+            "post_checks": [{"type": "status_code", "expected": 200}],
+        },
+    ],
+}
+
+BAD_SCENARIO = {
+    "code": "SCN-BAD",
+    "name": "缺后置校验",
+    "steps": [
+        {
+            "step_key": "hit",
+            "seq": 10,
+            "type": "request",
+            "params": {"method": "GET", "url": "https://hardcoded.example/x"},
+        }
+    ],
+}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_script_validate_returns_structured_result():
+    ok = await mcp.call_tool("script.validate", {"scenario": GOOD_SCENARIO})
+    assert ok["isError"] is False
+    body = ok["structuredContent"]
+    assert body["valid"] is True, body["issues"]
+    assert body["issues"] == []
+
+    bad = await mcp.call_tool("script.validate", {"scenario": BAD_SCENARIO})
+    assert bad["isError"] is False  # 校验不过 ≠ 调用失败（门禁结论在 result 里）
+    issues = bad["structuredContent"]["issues"]
+    assert bad["structuredContent"]["valid"] is False
+    rules = {i["rule"] for i in issues}
+    assert "R5_post_checks_required" in rules
+    assert "R12_no_hardcoded_env" in rules
+    for issue in issues:
+        assert set(issue) == {"path", "rule", "msg", "severity", "hint"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_script_validate_rejects_missing_scenario():
+    out = await mcp.call_tool("script.validate", {})
+    assert out["isError"] is True
+    assert out["structuredContent"]["code"] == "invalid_params"
+    assert "scenario" in out["structuredContent"]["details"]["missing"]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_script_validate_method_whitelist():
+    """给出 methods 白名单后，未登记的 method_ref 触发规则 8（框架裁判）。"""
+    scenario = {
+        "code": "SCN-M",
+        "name": "调不存在的方法",
+        "steps": [
+            {
+                "step_key": "sign",
+                "seq": 10,
+                "type": "script",
+                "method_ref": "base.crypto.nope",
+                "params": {},
+                "post_checks": [{"type": "status_code", "expected": 200}],
+            }
+        ],
+    }
+    with_ref = await mcp.call_tool(
+        "script.validate", {"scenario": scenario, "methods": ["base.crypto.sign"]}
+    )
+    assert with_ref["structuredContent"]["valid"] is False
+    assert "R8_method_ref_exists" in {i["rule"] for i in with_ref["structuredContent"]["issues"]}
+
+    without_ref = await mcp.call_tool("script.validate", {"scenario": scenario})
+    assert "R8_method_ref_exists" not in {
+        i["rule"] for i in without_ref["structuredContent"]["issues"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_call_tool_tool_list():
+    out = await mcp.call_tool("tool.list", {})
+    assert out["isError"] is False
+    names = {t["name"] for t in out["structuredContent"]["tools"]}
+    assert {"http", "wait", "assert"} <= names
+
+
+# ── 4) 变更门：case.update 缺 change_reason → 结构化错误，不抛穿 ──
+@pytest.mark.asyncio
+async def test_call_tool_case_update_without_change_reason_is_structured_error(tortoise_db):
+    pid, me = str(uuid.uuid4()), str(uuid.uuid4())
+    created = await mcp.call_tool(
+        "case.create",
+        {
+            "project_id": pid,
+            "title": "用户下单全流程",
+            "confirm_source": "user_confirm",
+            "created_by": me,
+            "expected": {"status": 201},
+        },
+    )
+    assert created["isError"] is False
+    case_id = created["structuredContent"]["id"]
+    assert created["structuredContent"]["code"] == "TC-0001"
+
+    # 缺 change_reason —— 变更门拦截，且**不抛穿**协议面
+    blocked = await mcp.call_tool("case.update", {"case_id": case_id, "title": "改标题"})
+    assert blocked["isError"] is True
+    err = blocked["structuredContent"]
+    assert err["code"] == "change_reason_required"
+    assert "change_reason" in err["message"]
+
+    # 带 reason —— 通过，version 递增
+    allowed = await mcp.call_tool(
+        "case.update",
+        {"case_id": case_id, "change_reason": "口径按业务文档纠正", "title": "新标题"},
+    )
+    assert allowed["isError"] is False
+    assert allowed["structuredContent"]["version"] == 2
+    assert allowed["structuredContent"]["title"] == "新标题"
+
+    # 未知用例 —— not_found 结构化错误
+    missing = await mcp.call_tool(
+        "case.update", {"case_id": str(uuid.uuid4()), "change_reason": "试试", "title": "x"}
+    )
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_case_create_enums_are_enforced(tortoise_db):
+    pid, me = str(uuid.uuid4()), str(uuid.uuid4())
+    bad = await mcp.call_tool(
+        "case.create",
+        {"project_id": pid, "title": "T", "confirm_source": "guesswork", "created_by": me},
+    )
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["code"] == "invalid_params"
+    assert bad["structuredContent"]["details"]["field"] == "confirm_source"
+
+
+@pytest.mark.asyncio
+async def test_scenario_create_then_get_roundtrip(tortoise_db):
+    pid = str(uuid.uuid4())
+    made = await mcp.call_tool(
+        "scenario.create",
+        {
+            "project_id": pid,
+            "name": "下单主流程",
+            "local_vars": {"order_id": None},
+            "steps": [
+                {
+                    "step_key": "create_order",
+                    "seq": 10,
+                    "type": "request",
+                    "params": {"method": "POST", "url": "{{env.base_url}}/orders"},
+                    "post_checks": [{"type": "status_code", "expected": 201}],
+                }
+            ],
+        },
+    )
+    assert made["isError"] is False
+    doc = made["structuredContent"]
+    assert doc["code"] == "SCN-0001"
+    assert [s["step_key"] for s in doc["steps"]] == ["create_order"]
+
+    fetched = await mcp.call_tool("scenario.get", {"scenario_id": doc["code"]})
+    assert fetched["isError"] is False
+    assert fetched["structuredContent"]["id"] == doc["id"]
+
+    absent = await mcp.call_tool("scenario.get", {"scenario_id": "SCN-9999"})
+    assert absent["isError"] is True
+    assert absent["structuredContent"]["code"] == "not_found"
+
+
+# ── 5) 未知方法 ────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_call_tool_unknown_method_is_structured_error():
+    out = await mcp.call_tool("question.raise", {"content": "这里该返回什么？"})
+    assert out["isError"] is True
+    err = out["structuredContent"]
+    assert err["code"] == "method_not_found"
+    assert "question.raise" in err["message"]
+    assert "script.validate" in err["message"]  # 报错里带上已注册清单，便于 agent 自救
+
+
+@pytest.mark.asyncio
+async def test_call_tool_content_block_is_json_text():
+    out = await mcp.call_tool("tool.list", {})
+    block = out["content"][0]
+    assert block["type"] == "text"
+    import json
+
+    assert json.loads(block["text"])["count"] == out["structuredContent"]["count"]
+
+
+# ── 6) knowledge：query 读写 + ingest 只测注册与参数校验 ────────
+@pytest.mark.asyncio
+async def test_knowledge_query_by_kind_and_anchor(tortoise_db):
+    from testing_platform.knowledge.models import KnowledgeAnchor, KnowledgeItem
+
+    pid = uuid.uuid4()
+    anchor = await KnowledgeAnchor.create(
+        id=uuid.uuid4(), project_id=pid, kind="function", path="svc/pay.py", symbol="refund"
+    )
+    await KnowledgeItem.create(
+        id=uuid.uuid4(),
+        project_id=pid,
+        kind="rationale",
+        key="svc/pay.py::refund",
+        title="退款需幂等",
+        content={"statement": "退款需幂等"},
+        status="confirmed",
+        anchor_id=anchor.id,
+    )
+    await KnowledgeItem.create(
+        id=uuid.uuid4(),
+        project_id=pid,
+        kind="rule",
+        key="RULE-77",
+        title="对账规则",
+        content={"rule": "T+1 对账"},
+        status="candidate",
+    )
+
+    by_kind = await mcp.call_tool("knowledge.query", {"project_id": str(pid), "kind": "rule"})
+    assert by_kind["isError"] is False
+    assert [i["key"] for i in by_kind["structuredContent"]["items"]] == ["RULE-77"]
+
+    by_anchor = await mcp.call_tool(
+        "knowledge.query",
+        {"project_id": str(pid), "anchor": {"path": "svc/pay.py", "symbol": "refund"}},
+    )
+    items = by_anchor["structuredContent"]["items"]
+    assert [i["key"] for i in items] == ["svc/pay.py::refund"]
+    assert items[0]["anchor_id"] == str(anchor.id)
+
+    none = await mcp.call_tool(
+        "knowledge.query", {"project_id": str(pid), "anchor": {"path": "nope.py"}}
+    )
+    assert none["structuredContent"] == {"items": [], "count": 0}
+
+    bad = await mcp.call_tool("knowledge.query", {"project_id": "not-a-uuid"})
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["code"] == "invalid_params"
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ingest_is_registered_and_validates_params():
+    """**不真跑** Graphify（子进程 + 隔离 venv，慢且环境相关）：只验注册与参数校验。"""
+    spec = methods.get_method("knowledge.ingest")
+    assert spec.kind == "write"
+    assert set(spec.params_schema["required"]) == {"project_id", "project_path"}
+
+    missing = await mcp.call_tool("knowledge.ingest", {"project_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "invalid_params"
+    assert "project_path" in missing["structuredContent"]["details"]["missing"]
+
+    typo = await mcp.call_tool(
+        "knowledge.ingest", {"project_id": "p", "project_path": "/tmp/x", "dry_rn": True}
+    )
+    assert typo["isError"] is True
+    assert typo["structuredContent"]["details"]["unknown"] == ["dry_rn"]
+
+
+@pytest.mark.asyncio
+async def test_run_execute_scenario_missing_is_structured_error(tortoise_db):
+    """run.execute 走引擎：场景不存在时引擎不抛穿，产出 status=error 的结果。"""
+    out = await mcp.call_tool("run.execute", {"scenario_id": "SCN-404"})
+    assert out["isError"] is False
+    body = out["structuredContent"]
+    assert body["status"] == "error"
+    assert body["error"]["kind"] == "scenario_not_found"
+
+
+# ── 7) HTTP 路由骨架：两条路由存在，且未被挂载 ──────────────────
+def test_api_router_shape_without_mounting():
+    from testing_platform.surface import api
+
+    paths = {r.path for r in api.router.routes}
+    assert paths == {"/api/v1/testing/methods/{method_name}", "/api/v1/testing/tools"}
+    by_path = {r.path: r for r in api.router.routes}
+    assert by_path["/api/v1/testing/tools"].methods == {"GET"}
+    assert "POST" in by_path["/api/v1/testing/methods/{method_name}"].methods
+
+
+@pytest.mark.asyncio
+async def test_api_handler_dispatch(tortoise_db):
+    """直调路由协程（不起服务），确认鉴权占位放行 + 错误映射。"""
+    from fastapi import HTTPException
+
+    from testing_platform.surface import api
+
+    principal = await api.require_surface_principal()
+    assert principal.user_id
+
+    ok = await api.call_method_http("tool.list", principal, {})
+    assert ok["ok"] is True and "tools" in ok["result"]
+
+    with pytest.raises(HTTPException) as excinfo:
+        await api.call_method_http("question.raise", principal, {})
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.detail["code"] == "method_not_found"
+
+    with pytest.raises(HTTPException) as bad:
+        await api.call_method_http("script.validate", principal, {"params": {}})
+    assert bad.value.status_code == 422

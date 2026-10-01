@@ -1,0 +1,833 @@
+"""能力面 · 工具方法注册表（design §17.1「原子能力」）。
+
+**本模块是测试域对外唯一出口的最底层**：每个方法是一个原子可调用单元，
+MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
+（:mod:`testing_platform.surface.api`）都只是它的**协议适配层**，不含业务逻辑。
+
+设计约束（design §6.2「Agent 抽象」/ §17.1）：
+
+* **只暴露已实现的模块** —— 每个方法都是对既有确定性模块的一层薄包装：
+  ``knowledge.*`` → :mod:`testing_platform.knowledge`；
+  ``script.validate`` → :mod:`testing_platform.quality`；
+  ``case.*`` / ``scenario.*`` → :mod:`testing_platform.assets`；
+  ``run.execute`` → :mod:`testing_platform.engine`；``tool.list`` → 引擎工具注册表。
+* **未实现的方法不注册**（下方 "待实现" 清单），调用方看到的就是真实能力边界。
+* **全异步**：``handler`` 是 ``async def handler(params: Mapping) -> Any``。
+* 每个方法声明 ``name / params_schema / returns_schema / kind / handler``；
+  ``params_schema`` 是 **JSON Schema 子集**（既是入参校验依据，也直接充当
+  MCP ``inputSchema``），``kind`` ∈ ``read | write | execute``。
+
+调用约定::
+
+    from testing_platform.surface import methods
+    result = await methods.call_method("tool.list", {})     # 直接调用，异常抛穿
+    spec   = methods.get_method("script.validate")
+
+---- 待实现（design §17.1 已列，对应模块未建，故**不注册**）----
+
+=================================================================  ==========
+方法                                                                 等什么
+=================================================================  ==========
+``knowledge.profile``                                               测试画像模块（mc_test_profile 读写）
+``question.raise`` / ``question.resolve``                            疑问域（mc_test_question）
+``case.confirm``                                                     用例确认门（用户确认流）
+``scenario.generate``                                                场景生成工作流（LLM 角色，非确定性）
+``scenario.update``                                                  变更传导接线（service 已具备，走 UI 时再接）
+``tool.register``                                                    自定义工具评审流（mc_test_custom_tool）
+``run.status`` / ``run.result``                                      执行调度（mc_test_run 生命周期）
+``bug.create`` / ``bug.triage`` / ``bug.root_cause``                  缺陷域（复用 ProjectIssue + ext）
+``craft.load``                                                       沉淀域（mc_test_craft_asset）
+``report.generate``                                                  报告域（mc_test_report）
+=================================================================  ==========
+"""
+from __future__ import annotations
+
+import inspect
+import uuid as _uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Callable, Mapping, Optional
+
+from ..assets import (
+    AssetNotFoundError,
+    AssetValidationError,
+    CASE_EDITABLE_FIELDS,
+    ChangeReasonRequiredError,
+    create_case,
+    create_scenario,
+    create_steps,
+    get_scenario_full,
+    update_case,
+)
+from ..engine import (
+    ExecutionContext,
+    EngineError,
+    ScenarioExecutor,
+    default_assertion_registry,
+    default_tool_registry,
+)
+from ..knowledge import GraphifyAdapter, GraphifyNotInstalled
+from ..quality import ValidationResult, validate as validate_scenario
+
+# ── 方法性质（design §17.1 的「性质」列）────────────────────────
+METHOD_KINDS: tuple[str, ...] = ("read", "write", "execute")
+
+
+# ── 错误模型（协议层只认这三种，各域异常在 invoke 里归一）────────
+class MethodError(Exception):
+    """能力面错误基类：携带稳定的 ``code`` 供 MCP/HTTP 判定。"""
+
+    code = "method_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        if code:
+            self.code = code
+        self.details: dict[str, Any] = dict(details or {})
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "message": str(self), "details": self.details}
+
+
+class MethodNotFoundError(MethodError):
+    """方法未注册（也不代表"以后会有"——未实现的方法本就不注册）。"""
+
+    code = "method_not_found"
+
+
+class MethodParamError(MethodError):
+    """入参未过 ``params_schema``（必填缺失 / 类型不符 / 未知字段）。"""
+
+    code = "invalid_params"
+
+
+# ── 入参校验（JSON Schema 子集，无三方依赖）──────────────────────
+_TYPE_PREDICATES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "object": lambda v: isinstance(v, Mapping),
+    "array": lambda v: isinstance(v, (list, tuple)),
+    "null": lambda v: v is None,
+}
+
+
+def _type_ok(value: Any, declared: Any) -> bool:
+    """``declared`` 可是字符串或字符串列表（如 ``["string","null"]``）。"""
+    names = declared if isinstance(declared, (list, tuple)) else [declared]
+    return any(_TYPE_PREDICATES.get(str(n), lambda _v: True)(value) for n in names)
+
+
+def validate_params(schema: Optional[Mapping[str, Any]], params: Mapping[str, Any]) -> None:
+    """按简版 schema 校验入参；不过即抛 :class:`MethodParamError`。
+
+    规则（够用即止）：``required`` 必填、``properties`` 类型/``enum`` 校验、
+    未在 ``properties`` 声明的字段一律拒绝（``additionalProperties: true``
+    可放行）——多余字段多是拼错，早报早好。
+    """
+    schema = schema or {}
+    params = dict(params or {})
+
+    missing = [key for key in schema.get("required") or () if key not in params]
+    if missing:
+        raise MethodParamError(
+            f"缺少必填参数：{missing}", details={"missing": sorted(missing)}
+        )
+
+    props: Mapping[str, Any] = schema.get("properties") or {}
+    allow_extra = bool(schema.get("additionalProperties", False))
+    unknown = [key for key in params if key not in props]
+    if unknown and not allow_extra:
+        raise MethodParamError(
+            f"未知参数：{sorted(unknown)}（可用：{sorted(props)}）",
+            details={"unknown": sorted(unknown), "allowed": sorted(props)},
+        )
+
+    for key, value in params.items():
+        spec = props.get(key)
+        if not isinstance(spec, Mapping) or value is None:
+            continue
+        declared = spec.get("type")
+        if declared is not None and not _type_ok(value, declared):
+            raise MethodParamError(
+                f"参数 {key!r} 类型不符：期望 {declared}，实际 {type(value).__name__}",
+                details={"field": key, "expected": declared, "actual": type(value).__name__},
+            )
+        allowed = spec.get("enum")
+        if allowed and value not in allowed:
+            raise MethodParamError(
+                f"参数 {key!r} 取值非法：{value!r}（可选：{list(allowed)}）",
+                details={"field": key, "enum": list(allowed)},
+            )
+
+
+# ── 方法描述 ────────────────────────────────────────────────────
+@dataclass
+class Method:
+    """一个工具方法的声明 + 实现。
+
+    :param name: 稳定名（``domain.verb``，MCP 工具名 / HTTP 路径段）
+    :param kind: ``read | write | execute``（design §17.1「性质」列）
+    :param params_schema: JSON Schema 子集（校验 + MCP ``inputSchema``）
+    :param returns_schema: 返回结构简版说明（描述性，不做校验）
+    :param handler: ``async def handler(params) -> Any``
+    """
+
+    name: str
+    kind: str
+    handler: Callable[[Mapping[str, Any]], Any]
+    params_schema: dict = field(default_factory=dict)
+    returns_schema: dict = field(default_factory=dict)
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind not in METHOD_KINDS:
+            raise ValueError(f"method {self.name!r} 的 kind 非法：{self.kind!r}（{METHOD_KINDS}）")
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "description": self.description,
+            "params_schema": self.params_schema,
+            "returns_schema": self.returns_schema,
+        }
+
+
+# ── 各域异常 → 能力面错误码（协议层免于认识每个域）───────────────
+def _translate_error(exc: BaseException) -> MethodError:
+    """把各域异常归一成 :class:`MethodError`（保留信息，不吞）。"""
+    if isinstance(exc, MethodError):
+        return exc
+    if isinstance(exc, ChangeReasonRequiredError):
+        return MethodError(str(exc), code="change_reason_required")
+    if isinstance(exc, AssetNotFoundError):
+        return MethodError(str(exc), code="not_found")
+    if isinstance(exc, AssetValidationError):  # ValueError 子类，含枚举越界/缺必填
+        return MethodError(str(exc), code="invalid_request")
+    if isinstance(exc, GraphifyNotInstalled):
+        return MethodError(str(exc), code="extractor_unavailable")
+    if isinstance(exc, EngineError):
+        return MethodError(str(exc), code="engine_error", details=exc.to_dict())
+    if isinstance(exc, (ValueError, LookupError)):
+        return MethodError(str(exc), code="invalid_request")
+    return MethodError(f"{type(exc).__name__}: {exc}", code="internal_error")
+
+
+# ── 注册表 ──────────────────────────────────────────────────────
+class MethodRegistry:
+    """工具方法注册表：``register`` 注册，``get`` 取，``invoke`` 执行。"""
+
+    def __init__(self) -> None:
+        self._methods: dict[str, Method] = {}
+
+    def register(
+        self,
+        name: str,
+        *,
+        kind: str,
+        params_schema: Optional[Mapping[str, Any]] = None,
+        returns_schema: Optional[Mapping[str, Any]] = None,
+        description: str = "",
+    ):
+        """``@register("knowledge.query", kind="read")`` 装饰器。"""
+
+        def deco(func: Callable[[Mapping[str, Any]], Any]) -> Callable[[Mapping[str, Any]], Any]:
+            doc = (func.__doc__ or "").strip()
+            brief = doc.splitlines()[0] if doc else ""
+            self.add(
+                Method(
+                    name=name,
+                    kind=kind,
+                    handler=func,
+                    params_schema=dict(params_schema or {}),
+                    returns_schema=dict(returns_schema or {}),
+                    description=description or brief,
+                )
+            )
+            return func
+
+        return deco
+
+    def add(self, method: Method) -> None:
+        if method.name in self._methods:
+            raise ValueError(f"方法重复注册：{method.name!r}")
+        self._methods[method.name] = method
+
+    def get(self, name: str) -> Method:
+        try:
+            return self._methods[name]
+        except KeyError:
+            raise MethodNotFoundError(
+                f"方法未注册：{name!r}（已注册：{self.names() or ['无']}）"
+            ) from None
+
+    def has(self, name: str) -> bool:
+        return name in self._methods
+
+    def names(self) -> list[str]:
+        return sorted(self._methods)
+
+    def all(self) -> list[Method]:
+        return [self._methods[name] for name in self.names()]
+
+    async def invoke(self, name: str, params: Optional[Mapping[str, Any]] = None) -> Any:
+        """校验入参 → 执行 handler（同步/异步统一适配）→ 归一域异常。"""
+        method = self.get(name)
+        arguments = dict(params or {})
+        validate_params(method.params_schema, arguments)
+        try:
+            outcome = method.handler(arguments)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return outcome
+        except MethodError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 —— 归一成能力面错误（不吞信息）
+            raise _translate_error(exc) from exc
+
+
+# ── 进程默认注册表 ──────────────────────────────────────────────
+_DEFAULT_REGISTRY: Optional[MethodRegistry] = None
+
+
+def default_method_registry() -> MethodRegistry:
+    global _DEFAULT_REGISTRY
+    if _DEFAULT_REGISTRY is None:
+        _DEFAULT_REGISTRY = MethodRegistry()
+    return _DEFAULT_REGISTRY
+
+
+def register_method(
+    name: str,
+    *,
+    kind: str,
+    params_schema: Optional[Mapping[str, Any]] = None,
+    returns_schema: Optional[Mapping[str, Any]] = None,
+    description: str = "",
+):
+    """模块级装饰器：注册方法到进程默认注册表（同 engine ``register_tool``）。"""
+    return default_method_registry().register(
+        name,
+        kind=kind,
+        params_schema=params_schema,
+        returns_schema=returns_schema,
+        description=description,
+    )
+
+
+def get_method(name: str) -> Method:
+    return default_method_registry().get(name)
+
+
+def has_method(name: str) -> bool:
+    return default_method_registry().has(name)
+
+
+def list_methods() -> list[Method]:
+    return default_method_registry().all()
+
+
+async def call_method(name: str, params: Optional[Mapping[str, Any]] = None) -> Any:
+    """调用默认注册表里的方法（异常抛穿；协议层用 mcp/api 的封装）。"""
+    return await default_method_registry().invoke(name, params)
+
+
+# ── 序列化（协议层用；方法本身可返回富对象）──────────────────────
+def to_jsonable(value: Any) -> Any:
+    """把方法返回值转成 JSON 可写形态（UUID/datetime → str，``to_dict`` 对象展平）。"""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (_uuid.UUID,)):
+        return str(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(k): to_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [to_jsonable(v) for v in value]
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return to_jsonable(to_dict())
+    return str(value)
+
+
+def _uuid_of(value: Any, *, field_name: str) -> _uuid.UUID:
+    try:
+        return _uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise MethodParamError(
+            f"{field_name} 不是合法 UUID：{value!r}", details={"field": field_name}
+        ) from exc
+
+
+# ════════════════════════════════════════════════════════════════
+# 已实现的工具方法（design §17.1）
+# ════════════════════════════════════════════════════════════════
+
+# ── knowledge.query —— 按锚点/kind 查 mc_knowledge_item（读）────
+@register_method(
+    "knowledge.query",
+    kind="read",
+    description="按项目 + 锚点/类型查知识条目（mc_knowledge_item）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "kind": {
+                "type": "string",
+                "description": "知识条目类型（rationale/component/dependency/rule/api/db_table/...）",
+            },
+            "key": {"type": "string", "description": "稳定键，精确匹配"},
+            "status": {"type": "string", "enum": ["candidate", "confirmed", "stale"]},
+            "anchor_id": {"type": "string", "description": "代码锚点 UUID"},
+            "anchor": {
+                "type": "object",
+                "description": "按锚点定位（path/symbol/kind 任一或多个），命中锚点后取其知识条目",
+            },
+            "limit": {"type": "integer", "description": "返回上限，默认 50"},
+            "offset": {"type": "integer", "description": "偏移，默认 0"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"items": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def knowledge_query(params: Mapping[str, Any]) -> dict:
+    """按锚点/kind 查知识条目（09-knowledge-system.md §3/§4）。"""
+    from ..knowledge.models import KnowledgeAnchor, KnowledgeItem
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    query = KnowledgeItem.filter(project_id=project_id)
+
+    if params.get("kind"):
+        query = query.filter(kind=params["kind"])
+    if params.get("key"):
+        query = query.filter(key=params["key"])
+    if params.get("status"):
+        query = query.filter(status=params["status"])
+    if params.get("anchor_id"):
+        query = query.filter(anchor_id=_uuid_of(params["anchor_id"], field_name="anchor_id"))
+
+    anchor = params.get("anchor")
+    if anchor:
+        anchor_query = KnowledgeAnchor.filter(project_id=project_id)
+        if isinstance(anchor, Mapping):
+            if anchor.get("path"):
+                anchor_query = anchor_query.filter(path=anchor["path"])
+            if anchor.get("symbol"):
+                anchor_query = anchor_query.filter(symbol=anchor["symbol"])
+            if anchor.get("kind"):
+                anchor_query = anchor_query.filter(kind=anchor["kind"])
+        else:  # 字符串：按 path 或 symbol 命中其一
+            from tortoise.expressions import Q
+
+            anchor_query = anchor_query.filter(Q(path=str(anchor)) | Q(symbol=str(anchor)))
+        anchor_ids = [row.id for row in await anchor_query]
+        if not anchor_ids:
+            return {"items": [], "count": 0}
+        query = query.filter(anchor_id__in=anchor_ids)
+
+    limit = int(params.get("limit", 50))
+    offset = int(params.get("offset", 0))
+    rows = await query.order_by("kind", "key").limit(limit).offset(offset)
+
+    return {"items": [_item_document(row) for row in rows], "count": len(rows)}
+
+
+def _item_document(row: Any) -> dict:
+    """知识条目行 → JSON 文档（不含 extractor 指纹，那是溯源不是内容）。"""
+    return {
+        "id": str(row.id),
+        "kind": row.kind,
+        "key": row.key,
+        "title": row.title,
+        "content": dict(row.content or {}),
+        "status": row.status,
+        "confidence": row.confidence,
+        "anchor_id": str(row.anchor_id) if row.anchor_id else None,
+        "version": row.version,
+    }
+
+
+# ── knowledge.ingest —— 从源抽取结构化知识（写）────────────────
+@register_method(
+    "knowledge.ingest",
+    kind="write",
+    description="跑抽取器（Graphify）→ 映射 → 幂等 upsert 到 mc_knowledge_*（过知识门）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID（知识归属）"},
+            "project_path": {"type": "string", "description": "被抽取的代码库根目录"},
+            "venv": {"type": "string", "description": "隔离的 Graphify venv（缺省读 GRAPHIFY_VENV）"},
+            "dry_run": {"type": "boolean", "description": "只抽取/映射不落库（默认 false）"},
+        },
+        "required": ["project_id", "project_path"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "anchors": {"type": "integer"},
+            "edges": {"type": "integer"},
+            "persisted": {"type": "boolean"},
+        },
+    },
+)
+async def knowledge_ingest(params: Mapping[str, Any]) -> dict:
+    """抽取 → 映射 → 幂等入库（adapter ``run`` → ``parse`` → ``upsert``）。"""
+    project_id = params["project_id"]
+    adapter = GraphifyAdapter(venv=params.get("venv"))
+    extraction = await adapter.run(params["project_path"])
+
+    summary: dict[str, Any] = {
+        "project_id": str(project_id),
+        "project_path": extraction.project_path,
+        "extractor_version": extraction.version,
+        "duration_s": extraction.duration_s,
+        "nodes": len(extraction.nodes),
+        "anchors": extraction.graph.anchor_count,
+        "rationales": extraction.graph.rationale_count,
+        "edges": len(extraction.edges),
+        "dropped_edges": extraction.graph.dropped_edges,
+    }
+    if params.get("dry_run"):
+        summary["persisted"] = False
+        return summary
+
+    stats = await adapter.upsert(project_id, extraction.nodes, extraction.edges)
+    summary["persisted"] = True
+    summary["stats"] = {
+        "created": stats.created,
+        "updated": stats.updated,
+        "unchanged": stats.unchanged,
+        "edges_dropped": stats.edges_dropped,
+        "idempotent_rerun": stats.is_idempotent_rerun,
+    }
+    return summary
+
+
+# ── script.validate —— 校验场景（读）────────────────────────────
+@register_method(
+    "script.validate",
+    kind="read",
+    description="对一个场景文档跑确定性校验规则（07 校验门），返回 ValidationResult。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario": {"type": "object", "description": "场景文档（含 steps/flow/local_vars）"},
+            "methods": {
+                "type": "array",
+                "description": "已注册的方法引用白名单（rule 8）；缺省则不校验方法引用",
+            },
+            "unregistered_as_hallucination": {
+                "type": "boolean",
+                "description": "未注册步骤类型是否额外记 A4 幻觉（默认 false）",
+            },
+        },
+        "required": ["scenario"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"valid": {"type": "boolean"}, "issues": {"type": "array"}},
+    },
+)
+async def script_validate(params: Mapping[str, Any]) -> ValidationResult:
+    """纯函数校验（无 IO）：工具/断言用引擎默认注册表，方法白名单由调用方给出。"""
+    methods = params.get("methods")
+    method_registry = {str(ref): True for ref in methods} if methods else None
+    return validate_scenario(
+        params["scenario"],
+        default_tool_registry(),
+        default_assertion_registry(),
+        method_registry,
+        unregistered_as_hallucination=bool(params.get("unregistered_as_hallucination", False)),
+    )
+
+
+# ── case.create —— 建用例（写，过确认门）────────────────────────
+@register_method(
+    "case.create",
+    kind="write",
+    description="建用例（业务视角：数据 + 场景引用 + 标签，不含步骤）；confirm_source 必填（确认门）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "title": {"type": "string"},
+            "confirm_source": {
+                "type": "string",
+                "enum": ["debug", "doc", "user_confirm"],
+                "description": "创建依据（§5.1：调试/文档/用户确认）",
+            },
+            "created_by": {"type": "string", "description": "设计者 UUID（= 责任人）"},
+            "intent": {"type": "string"},
+            "preconditions": {"type": "object"},
+            "expected": {"type": "object"},
+            "dataset_id": {"type": "string"},
+            "confirm_ref": {"type": "object", "description": "确认依据（question_id/文档/调试记录）"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "automation_status": {
+                "type": "string",
+                "enum": ["not_automated", "in_progress", "automated", "broken"],
+            },
+            "status": {
+                "type": "string",
+                "enum": ["draft", "pending_confirmation", "active", "deprecated", "archived"],
+            },
+        },
+        "required": ["project_id", "title", "confirm_source", "created_by"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def case_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_case`（code 自动 ``TC-xxxx``）。"""
+    case = await create_case(
+        project_id=params["project_id"],
+        title=params["title"],
+        confirm_source=params["confirm_source"],
+        created_by=params["created_by"],
+        intent=params.get("intent"),
+        preconditions=params.get("preconditions"),
+        expected=params.get("expected"),
+        dataset_id=params.get("dataset_id"),
+        confirm_ref=params.get("confirm_ref"),
+        priority=params.get("priority"),
+        automation_status=params.get("automation_status", "not_automated"),
+        status=params.get("status", "draft"),
+    )
+    return _case_document(case)
+
+
+def _case_document(case: Any) -> dict:
+    return {
+        "id": str(case.id),
+        "code": case.code,
+        "project_id": str(case.project_id),
+        "title": case.title,
+        "intent": case.intent,
+        "preconditions": dict(case.preconditions or {}),
+        "expected": dict(case.expected or {}),
+        "confirm_source": case.confirm_source,
+        "confirm_ref": dict(case.confirm_ref or {}),
+        "priority": case.priority,
+        "automation_status": case.automation_status,
+        "status": case.status,
+        "version": case.version,
+    }
+
+
+# ── case.update —— 改用例（写，变更门强制）──────────────────────
+@register_method(
+    "case.update",
+    kind="write",
+    description="改用例：**必须**带 change_reason（变更门，design §15.12），并写 mc_test_change_record。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "case_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object", "description": "受影响下游 + 同步状态（用例→场景传导）"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "title": {"type": "string"},
+            "intent": {"type": "string"},
+            "preconditions": {"type": "object"},
+            "expected": {"type": "object"},
+            "dataset_id": {"type": "string"},
+            "confirm_source": {"type": "string", "enum": ["debug", "doc", "user_confirm"]},
+            "confirm_ref": {"type": "object"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "automation_status": {
+                "type": "string",
+                "enum": ["not_automated", "in_progress", "automated", "broken"],
+            },
+            "status": {
+                "type": "string",
+                "enum": ["draft", "pending_confirmation", "active", "deprecated", "archived"],
+            },
+        },
+        "required": ["case_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def case_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_case`；``change_reason`` 缺失即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "case.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in CASE_EDITABLE_FIELDS}
+    case = await update_case(
+        params["case_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **values,
+    )
+    return _case_document(case)
+
+
+# ── scenario.create —— 建场景（写）──────────────────────────────
+@register_method(
+    "scenario.create",
+    kind="write",
+    description="建场景（实现视角：步骤集合 + 局部变量），可选一次写入 steps；返回组装好的场景全文。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string"},
+            "purpose": {"type": "string"},
+            "transport_id": {"type": "string"},
+            "env_id": {"type": "string"},
+            "local_vars": {"type": "object"},
+            "flow": {"type": "object"},
+            "exec_mode": {"type": "string", "enum": ["script_only", "hybrid", "ai_only"]},
+            "status": {
+                "type": "string",
+                "enum": ["draft", "verified", "active", "broken", "archived"],
+            },
+            "code": {"type": "string"},
+            "steps": {"type": "array", "description": "步骤数组（§4，可选，逐条过 create_steps 校验）"},
+        },
+        "required": ["project_id", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def scenario_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`create_scenario` + :func:`create_steps`（code 自动 ``SCN-xxxx``）。"""
+    scenario = await create_scenario(
+        project_id=params["project_id"],
+        name=params["name"],
+        purpose=params.get("purpose"),
+        transport_id=params.get("transport_id"),
+        env_id=params.get("env_id"),
+        local_vars=params.get("local_vars"),
+        flow=params.get("flow"),
+        exec_mode=params.get("exec_mode", "script_only"),
+        status=params.get("status", "draft"),
+        code=params.get("code"),
+    )
+    steps = params.get("steps")
+    if steps:
+        await create_steps(scenario.id, steps)
+    return await get_scenario_full(scenario.id)
+
+
+# ── scenario.get —— 取场景全文（读）────────────────────────────
+@register_method(
+    "scenario.get",
+    kind="read",
+    description="取场景全文（场景 + 按 seq 排好的步骤 + flow/local_vars + 反向 case_ids）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+        },
+        "required": ["scenario_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "steps": {"type": "array"}}},
+)
+async def scenario_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_scenario_full`。"""
+    return await get_scenario_full(params["scenario_id"])
+
+
+# ── run.execute —— 执行测试（执行，确定性）──────────────────────
+@register_method(
+    "run.execute",
+    kind="execute",
+    description="确定性执行一个场景（引擎直接跑，不走 AI，同步等结果）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+            "envs": {"type": "array", "description": "环境继承链文档 [{\"id\",\"parent_id\",\"vars\"}]"},
+            "exec_mode": {"type": "string", "enum": ["script_only", "hybrid", "ai_only"]},
+            "case_refs": {"type": "array", "description": "本次执行关联的用例 id（写入结果）"},
+            "dataset_row": {"type": "object", "description": "数据集当前行（{{data.*}}）"},
+            "local": {"type": "object", "description": "初始局部变量"},
+            "env": {"type": "object", "description": "初始环境变量（任务级覆盖，优先于场景 env_id）"},
+        },
+        "required": ["scenario_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"status": {"type": "string"}, "steps": {"type": "array"}},
+    },
+)
+async def run_execute(params: Mapping[str, Any]) -> dict:
+    """构造 ``ScenarioExecutor``（PG 场景加载器）执行并返回 ``ScenarioResult`` 文档。"""
+    from ..assets import PgScenarioLoader
+
+    executor = ScenarioExecutor(PgScenarioLoader(), envs=params.get("envs") or [])
+    ctx = ExecutionContext()
+    ctx.exec_mode = params.get("exec_mode", "script_only")
+    ctx.case_refs = list(params.get("case_refs") or [])
+    ctx.dataset_row = dict(params.get("dataset_row") or {}) or None
+    if params.get("local"):
+        ctx.resolver.set_scope("local", params["local"])
+    if params.get("env"):
+        ctx.resolver.set_scope("env", params["env"])
+
+    result = await executor.execute(params["scenario_id"], ctx)
+    return result.to_dict()
+
+
+# ── tool.list —— 列已注册工具（读）──────────────────────────────
+@register_method(
+    "tool.list",
+    kind="read",
+    description="列出引擎已注册的工具（内置 http/wait/assert；未实现类型不在此列）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "include_schemas": {"type": "boolean", "description": "是否带 params_schema（默认 true）"},
+        },
+    },
+    returns_schema={"type": "object", "properties": {"tools": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def tool_list(params: Mapping[str, Any]) -> dict:
+    """引擎 ``ToolRegistry`` 的只读投影（设计「对 AI 固定」的可见面）。"""
+    registry = default_tool_registry()
+    include_schemas = bool(params.get("include_schemas", True))
+    tools: list[dict] = []
+    for name in registry.names():
+        tool = registry.get(name)
+        item: dict[str, Any] = {
+            "name": tool.name,
+            "description": tool.description or "",
+            "step_types": list(tool.step_types),
+        }
+        if include_schemas:
+            item["params_schema"] = dict(tool.params_schema or {})
+        tools.append(item)
+    return {"tools": tools, "count": len(tools)}
+
+
+__all__ = [
+    "METHOD_KINDS",
+    "Method",
+    "MethodError",
+    "MethodNotFoundError",
+    "MethodParamError",
+    "MethodRegistry",
+    "call_method",
+    "default_method_registry",
+    "get_method",
+    "has_method",
+    "list_methods",
+    "register_method",
+    "to_jsonable",
+    "validate_params",
+]
