@@ -1655,6 +1655,12 @@ class _FakeTaskService:
         # True = 返回 {"id": ""}（不落库）：模拟「create 成功但没带回 id」，
         # adopt 内部走 EnvironmentError 分支——那是释放抢占的另一条路径。
         self.empty_id = False
+        # adopt 把已导入历史灌进任务轨迹时收到的 (task_id, items)。
+        self.seeded: list[tuple[str, list[dict]]] = []
+
+    async def seed_history_from_items(self, task_id, items):
+        self.seeded.append((str(task_id), list(items)))
+        return len(items)
 
     async def create_task(self, user_id, req, *, defer_dispatch=False):
         self.calls.append((dict(req), defer_dispatch))
@@ -1684,14 +1690,22 @@ def _patch_task_service(monkeypatch) -> _FakeTaskService:
 
     fake = _FakeTaskService()
     monkeypatch.setattr(ts_mod.task_service, "create_task", fake.create_task)
+    monkeypatch.setattr(
+        ts_mod.task_service, "seed_history_from_items", fake.seed_history_from_items
+    )
     return fake
 
 
 async def _adopt_target(monkeypatch, *, with_project=True):
-    """建「环境 + 账本里的一条会话」，返回 (owner_id, env, fake_task_service)。"""
+    """建「环境 + 账本里的一条会话」，返回 (owner_id, env, fake_task_service)。
+
+    必须带 ``provider``：adopt 会在 transcript 副本为空时先向节点导入一段历史再
+    灌进任务轨迹，而导入要靠 provider 定位会话文件——没有 provider 就退化成
+    「未知编辑器」，导入空转、任务轨迹也就空了。
+    """
     conn = await _fake_ledger_pool(monkeypatch)
     owner = str(uuid.uuid4())
-    kwargs = {}
+    kwargs = {"provider": "claude"}
     if with_project:
         kwargs["project_id"] = str((await _make_project(owner)).id)
     env = await env_service.create_environment(owner, node_id=NODE_ID, name="e", **kwargs)
@@ -1841,6 +1855,149 @@ async def test_adopt_releases_the_claim_on_internal_error(tortoise_db, monkeypat
         owner, env["id"], "ext-1", parent_api_key_id=7
     )
     assert second["reused"] is False
+
+
+@pytest.mark.asyncio
+async def test_adopt_seeds_the_task_conversation_with_imported_history(tortoise_db, monkeypatch):
+    """「同步为任务」必须把已导入的历史灌进任务轨迹——否则任务页是空的。
+
+    用户点「同步为任务」之前往往刚在环境详情看过对话；跳到任务页却一片空白，
+    会被理解为"历史丢了"。这条钉住：adopt 时库里那份 transcript 副本被原样灌进
+    任务的事件轨迹；库里还没有时先向节点导入一段再灌。
+    """
+    import json
+
+    owner, env, fake = await _adopt_target(monkeypatch)
+
+    _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+            "message": {"content": [{"type": "text", "text": "历史消息"}]},
+        }),
+    ])
+    await env_service.import_env_session_items(
+        owner, env["id"], "ext-1", mode="tail", window_lines=10
+    )
+
+    result = await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    assert result["reused"] is False
+    assert fake.seeded, "seed_history_from_items 没被调用"
+    seeded_task_id, seeded_items = fake.seeded[0]
+    assert seeded_task_id == result["task_id"]
+    assert [i["text"] for i in seeded_items] == ["历史消息"]
+
+
+@pytest.mark.asyncio
+async def test_adopt_imports_then_seeds_when_the_copy_is_empty(tortoise_db, monkeypatch):
+    """库里还没这份历史时，adopt 先向节点要一段再灌——不让用户先手动同步一次。"""
+    import json
+
+    owner, env, fake = await _adopt_target(monkeypatch)
+    box = _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+            "message": {"content": [{"type": "text", "text": "临时拉的"}]},
+        }),
+    ])
+
+    await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    assert box["n"] >= 1                     # 确实去节点拉了一段
+    assert [i["text"] for i in fake.seeded[0][1]] == ["临时拉的"]
+
+
+@pytest.mark.asyncio
+async def test_adopt_never_reseeds_a_task_that_already_has_history(tortoise_db, monkeypatch):
+    """任务已经聊过就不许再灌——否则历史会被重复插进已有对话中间。
+
+    「同步为任务」是幂等的（重复点返回同一任务），自愈补灌必须只在**空任务**上做。
+    """
+    import json
+
+    owner, env, fake = await _adopt_target(monkeypatch)
+    _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+            "message": {"content": [{"type": "text", "text": "历史"}]},
+        }),
+    ])
+    await env_service.import_env_session_items(
+        owner, env["id"], "ext-1", mode="tail", window_lines=10
+    )
+    first = await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    assert len(fake.seeded) == 1
+
+    # 模拟用户在任务页发了一条消息 → 任务有对话了。
+    from user_platform.models_task import TaskEvent
+
+    await TaskEvent.create(
+        id=uuid.uuid4(), task_id=uuid.UUID(first["task_id"]), seq=999,
+        kind="item", event_type="user_input", logical_event_id="user:999",
+        payload={"item": {"id": "user:999", "type": "user_input", "text": "我发的"}},
+    )
+
+    # 再点一次 adopt：幂等返回同一任务，且**不再**灌历史。
+    again = await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    assert again["reused"] is True
+    assert again["task_id"] == first["task_id"]
+    assert len(fake.seeded) == 1     # 没有第二次灌入
+
+
+@pytest.mark.asyncio
+async def test_seed_history_writes_task_event_rows(tortoise_db, monkeypatch):
+    """真种子方法：把 NormalizedItem 落成 kind='item' 的 TaskEvent 行，
+    形状与运行时事件一致（envelope 包裹 + canonical 字段透传）。
+
+    ``_next_event_seq`` 走 PG 序列，sqlite 上没有 ``nextval``——按单调计数器打桩，
+    这样测的是**行形状**（本用例的目的），序列本身有它自己的保证。
+    """
+    from user_platform.models_task import Task, TaskEvent
+    from user_platform.task_service import task_service as real_ts
+
+    counter = {"n": 0}
+
+    async def _seq(_task_id):
+        counter["n"] += 1
+        return counter["n"]
+
+    monkeypatch.setattr(real_ts, "_next_event_seq", _seq)
+
+    user_id = str(uuid.uuid4())
+    task = await Task.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), kind="develop",
+        title="t", content="", status="pending", provider="claude",
+        workspace_key=f"task_{uuid.uuid4().hex}",
+    )
+
+    items = [
+        {"id": "env:aaa", "type": "user_input", "text": "问题",
+         "logical_event_id": "env:aaa", "created_at": 1790762400},
+        {"id": "toolu_1", "type": "tool_call", "title": "Bash", "tool_name": "Bash",
+         "logical_event_id": "toolu_1", "event_kind": "tool", "phase": "complete",
+         "status": "done", "output": "ok", "created_at": 1790762401},
+        {"id": "env:bbb", "type": "agent_message", "text": "回答",
+         "logical_event_id": "env:bbb", "event_kind": "message", "phase": "complete",
+         "status": "done", "model": "claude-x", "created_at": 1790762402},
+    ]
+    written = await real_ts.seed_history_from_items(task.id, items)
+    assert written == 3
+
+    rows = await TaskEvent.filter(task_id=task.id).order_by("seq")
+    assert len(rows) == 3
+    seqs = [r.seq for r in rows]
+    assert seqs == sorted(seqs) and len(set(seqs)) == 3   # 顺序 = 导入顺序
+    # kind='item'（内联 payload，不进 ClickHouse）；canonical 字段透传。
+    assert all(r.kind == "item" for r in rows)
+    tool_row = rows[1]
+    assert tool_row.logical_event_id == "toolu_1"
+    payload = tool_row.payload
+    assert payload["item"]["tool_name"] == "Bash"
+    assert payload["event_kind"] == "tool" and payload["phase"] == "complete"
+    # 读路径吃的形状：payload.item 是 NormalizedItem 本体。
+    assert payload["item"]["type"] == "tool_call"
+    # created_at 用条目自身时间戳（1790762401 = 2026-09-30T10:00:01Z），不是"现在"
+    # ——否则整段历史在任务页都显示"刚刚"。列是朴素 TIMESTAMP，按朴素值比，
+    # 别调 .timestamp()（那会把朴素值当本地时区解释，UTC+8 下必然偏 8 小时）。
+    assert rows[1].created_at.strftime("%Y-%m-%d %H:%M:%S") == "2026-09-30 10:00:01"
 
 
 # ── 环境资源：节点为准、单列表、操作即下发 ─────────────────────────────────────

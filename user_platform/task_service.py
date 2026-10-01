@@ -3854,6 +3854,72 @@ class TaskService:
                 field, frm or "?", to_val, task_id,
             )
 
+    async def seed_history_from_items(
+        self, task_id: uuid.UUID, items: list[dict]
+    ) -> int:
+        """把一份**已导入的外部会话历史**灌进任务的对话轨迹。
+
+        采用外部编辑器会话（环境会话「同步为任务」）时调用。那条会话的对话早就
+        发生了，平台只是刚给它一个任务身份；不灌的话任务详情页是空的——用户点了
+        「同步为任务」却看到一片空白，会以为历史丢了。
+
+        与 :meth:`_persist_user_input_item` 同款落库形状，但有三点不同：
+
+        * 内容是**内联**的（``kind='item'`` + payload），不进 ClickHouse——这是
+          历史回放，不是运行时事件，没有"内容与索引分家"的必要；
+        * 条目原样来自环境 transcript 的显示副本，已经是 NormalizedItem，id 也已
+          是稳定 id（工具 ``call_id`` / 消息 ``env:指纹``），前端 ``reduceItems``
+          直接吃，不需要再归一；
+        * ``seq`` 走 ``mc_task_events_seq``，与运行时同源——用户之后发的第一条消息、
+          agent 的新回复都会排在它后面，顺序天然正确。
+
+        best-effort：单条失败只记日志，不阻断采用（历史显示不全好过采用失败）。
+        返回写入条数。
+        """
+        from .models_task import TaskEvent
+
+        written = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                seq = await self._next_event_seq(task_id)
+                logical = str(item.get("id") or f"seed:{seq}")[:128]
+                envelope: dict[str, Any] = {
+                    "item": item,
+                    "agent_id": "",
+                    "runtime_seq": seq,
+                    "logical_event_id": logical,
+                }
+                # 透传 canonical 字段：读路径与前端都按它们路由（工具名、阶段、
+                # 状态），缺了工具卡会退化成无标题。
+                for key in ("event_kind", "tool_name", "phase", "status"):
+                    value = item.get(key)
+                    if value:
+                        envelope[key] = value
+                # 用条目自身的时间戳，让"多久前"对得上——否则整段历史都显示"刚刚"。
+                # Tortoise 的 auto_now_add 只在值为 None 时才填，显式给值会保留。
+                epoch = item.get("created_at")
+                created_at = (
+                    datetime.fromtimestamp(int(epoch), tz=UTC).replace(tzinfo=None)
+                    if isinstance(epoch, (int, float)) and epoch else None
+                )
+                await TaskEvent.create(
+                    id=uuid.uuid4(),
+                    task_id=task_id,
+                    seq=seq,
+                    kind="item",
+                    event_type=str(item.get("type") or "agent_message")[:64],
+                    logical_event_id=logical,
+                    payload=envelope,
+                    delivery_attempt=1,
+                    **({"created_at": created_at} if created_at else {}),
+                )
+                written += 1
+            except Exception as exc:  # noqa: BLE001 — 历史显示不全好过采用失败
+                logger.info("[task] seed history item skipped for {}: {}", task_id, exc)
+        return written
+
     async def _persist_user_input_item(
         self,
         task_id: uuid.UUID,

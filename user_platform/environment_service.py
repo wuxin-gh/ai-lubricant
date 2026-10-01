@@ -1616,6 +1616,42 @@ async def rename_environment_session(
 _ADOPT_CLAIM = "__adopting__"
 
 
+async def _seed_task_history_if_blank(
+    user_id: str, env_id: str, session_key: str, task_id: str
+) -> None:
+    """把会话的已导入历史灌进任务轨迹——**只在任务还是空的时候**。
+
+    采用外部编辑器会话时，那条会话的对话早就发生了，平台只是刚给它一个任务身份。
+    不灌的话任务详情页一片空白，用户会以为"同步为任务"把历史弄丢了。
+
+    两个要点：
+
+    * **只在空任务上灌**：本修复之前采用出来的任务都是空的（老代码只建壳），用户
+      再点一次 adopt 会走 ``reused`` 早返回——这里顺手把它补上（自愈）。反过来，
+      已经聊过的任务绝不能再灌：那会把历史重复插进已有对话中间。
+    * **库里没有就先向节点要一段**：用户不必先手动同步一次。
+
+    best-effort：任何失败只记日志——历史显示不全，好过采用本身失败。
+    """
+    from .models_task import TaskEvent
+
+    try:
+        task_pk = _uuid(task_id, field="task_id")
+        if await TaskEvent.filter(task_id=task_pk).exists():
+            return  # 已经有对话（用户在任务页发过消息），绝不重复灌
+        store = await _read_transcript_store(env_id, session_key)
+        if not store["items"]:
+            await import_env_session_items(user_id, env_id, session_key, mode="tail")
+            store = await _read_transcript_store(env_id, session_key)
+        if not store["items"]:
+            return  # 节点上也没有内容（会话被清理/编辑器不认），如实留空
+        from .task_service import task_service
+
+        await task_service.seed_history_from_items(task_pk, store["items"])
+    except Exception as exc:  # noqa: BLE001 — 种子失败不该让采用失败
+        logger.info("[env] seed task history failed for {}: {}", task_id, exc)
+
+
 async def adopt_environment_session(
     user_id: str,
     env_id: str,
@@ -1678,6 +1714,7 @@ async def adopt_environment_session(
 
         existing_task = str(ledger["task_id"] or "").strip()
         if existing_task and existing_task != _ADOPT_CLAIM:
+            await _seed_task_history_if_blank(user_id, env_key, session_key, existing_task)
             return {"task_id": existing_task, "reused": True}
         if existing_task == _ADOPT_CLAIM:
             raise EnvironmentError("failed_precondition", "该会话正在同步中，请稍后刷新")
@@ -1699,6 +1736,7 @@ async def adopt_environment_session(
                 "WHERE session_id=$2 AND env_id=$3 AND (task_id IS NULL OR task_id='')",
                 str(adopted.id), session_key, env_key,
             )
+        await _seed_task_history_if_blank(user_id, env_key, session_key, str(adopted.id))
         return {"task_id": str(adopted.id), "reused": True}
 
     async with PostgresClient.pool.acquire() as conn:
@@ -1756,6 +1794,10 @@ async def adopt_environment_session(
         from .models_task import Task
 
         await Task.filter(id=task_pk).update(title=display[:120])
+
+        # 把已导入的历史灌进任务的对话轨迹：否则用户点「同步为任务」后看到的
+        # 是一片空白（任务才刚建，事件流里什么都没有），以为历史丢了。
+        await _seed_task_history_if_blank(user_id, env_key, session_key, task_id)
 
         async with PostgresClient.pool.acquire() as conn:
             await conn.execute(
