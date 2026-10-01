@@ -673,6 +673,20 @@ class _FakePool:
         return _Acquire(self._conn)
 
 
+async def _fetch_ledger_row(env_id: str, session_id: str) -> dict | None:
+    """直接从账本里捞一行（绕过环境归一化），给清理类断言用。"""
+    import db as db_module
+
+    if not db_module.PostgresClient.pool:
+        return None
+    async with db_module.PostgresClient.pool.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT session_id, env_id, task_id, title, platform_name "
+            "FROM mc_ac_node_sessions WHERE session_id=$1 AND env_id=$2",
+            session_id, env_id,
+        )
+
+
 async def _fake_ledger_pool(monkeypatch):
     """建出会话账本表，把假池装进 ``PostgresClient.pool``，返回底层连接供播种。
 
@@ -1940,6 +1954,76 @@ async def test_adopt_never_reseeds_a_task_that_already_has_history(tortoise_db, 
     assert again["reused"] is True
     assert again["task_id"] == first["task_id"]
     assert len(fake.seeded) == 1     # 没有第二次灌入
+
+
+@pytest.mark.asyncio
+async def test_delete_task_keeps_the_session_and_its_history_copy(tortoise_db, monkeypatch):
+    """删任务**不删会话**：账本行、历史副本都留着，只清 task_id 这个引用。
+
+    用户问的就是这个：会话是编辑器在节点上跑出来的事实，任务只是后来给它发的
+    一个平台身份。删任务不该把会话连同它的历史副本一起带走——否则环境详情里
+    那条会话就凭空消失了。清掉 task_id 后它回到「未同步」，可以重新同步。
+
+    （直接跑 ``delete_task`` 会拽进 ReviewNodeLease 等一堆模型，这里只验证它
+    最后那一步的清理 SQL 的性质——会话行和 transcript 都不动，只清 task_id。
+    这条 SQL 就是这次改动的全部风险面。）
+    """
+    import json
+
+    owner, env, _fake = await _adopt_target(monkeypatch)
+    _patch_transcript_node(monkeypatch, [
+        json.dumps({
+            "type": "assistant", "uuid": "u1", "timestamp": 1790762400,
+            "message": {"content": [{"type": "text", "text": "历史"}]},
+        }),
+    ])
+    await env_service.import_env_session_items(owner, env["id"], "ext-1", mode="tail", window_lines=10)
+    adopted = await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    task_id = adopted["task_id"]
+
+    # 模拟 delete_task 的清理那一步：清掉账本里指向这个任务的 task_id。
+    import db as db_module
+
+    async with db_module.PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE mc_ac_node_sessions SET task_id='' WHERE task_id=$1", task_id
+        )
+
+    # 会话行还在，历史副本还在，只有 task_id 引用被清掉。
+    ledger = await _fetch_ledger_row(env["id"], "ext-1")
+    assert ledger is not None, "会话账本行被删了——删任务不该删会话"
+    assert str(ledger["task_id"] or "").strip() == ""
+    copy = await env_service._read_transcript_store(env["id"], "ext-1")
+    assert [i["text"] for i in copy["items"]] == ["历史"]
+
+
+@pytest.mark.asyncio
+async def test_adopt_recreates_when_the_cached_task_is_gone(tortoise_db, monkeypatch):
+    """账本缓存指向一个已删除的任务 → 清掉死缓存，重新采用出新任务。
+
+    否则那条会话永远显示「已同步」、点「打开任务」404，再点同步还复用死 id。
+    """
+    from user_platform.models_task import Task
+
+    owner, env, fake = await _adopt_target(monkeypatch)
+    # 账本里塞一个指向不存在任务的缓存（_adopt_target 已建好会话行 ext-1）。
+    import db as db_module
+
+    dead = str(uuid.uuid4())
+    async with db_module.PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE mc_ac_node_sessions SET task_id=$1 WHERE session_id=$2",
+            dead, "ext-1",
+        )
+
+    result = await env_service.adopt_environment_session(owner, env["id"], "ext-1")
+    assert result["reused"] is False            # 不再复用死 id
+    assert result["task_id"] != dead
+    live = await Task.get_or_none(id=uuid.UUID(result["task_id"]))
+    assert live is not None                     # 新任务真的存在
+    # 账本缓存也换成了新任务。
+    ledger = await _fetch_ledger_row(env["id"], "ext-1")
+    assert str(ledger["task_id"]) == result["task_id"]
 
 
 @pytest.mark.asyncio

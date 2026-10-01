@@ -1714,8 +1714,21 @@ async def adopt_environment_session(
 
         existing_task = str(ledger["task_id"] or "").strip()
         if existing_task and existing_task != _ADOPT_CLAIM:
-            await _seed_task_history_if_blank(user_id, env_key, session_key, existing_task)
-            return {"task_id": existing_task, "reused": True}
+            # 跳转缓存可能指向一个已删除的任务（老版本删任务不清账本）：验证一下，
+            # 死了就清掉缓存，继续走下面的新建——别把死 id 当「已同步」返回。
+            from .models_task import Task
+
+            still_there = await Task.get_or_none(
+                id=_uuid(existing_task, field="task_id"), deleted_at=None
+            )
+            if still_there is not None:
+                await _seed_task_history_if_blank(user_id, env_key, session_key, existing_task)
+                return {"task_id": existing_task, "reused": True}
+            await conn.execute(
+                "UPDATE mc_ac_node_sessions SET task_id='' "
+                "WHERE session_id=$1 AND env_id=$2",
+                session_key, env_key,
+            )
         if existing_task == _ADOPT_CLAIM:
             raise EnvironmentError("failed_precondition", "该会话正在同步中，请稍后刷新")
 

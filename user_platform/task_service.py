@@ -3069,6 +3069,26 @@ class TaskService:
         # task. The occupation model is gone, but drop any leftover row so a
         # migrated DB does not keep stale rows around.
         await TaskNodeBinding.filter(task_id=task.id).delete()
+        # 采用链路的跳转缓存：环境会话账本里 task_id 指着这条任务的行要清掉，
+        # 否则环境页那行永远显示「已同步」、点「打开任务」404，再点同步还按
+        # Task.source_editor_session_id 反查（Task 行已删，反查落空——但账本上
+        # 的死 id 还在，缓存永远是坏的）。清掉 = 回到「未同步」，可以重新同步。
+        # 这只清**引用**：会话行本身和它的历史副本（transcript）都留着——会话
+        # 是编辑器在节点上跑出来的事实，删任务不删会话。
+        try:
+            from db import PostgresClient
+
+            if PostgresClient.pool:
+                async with PostgresClient.pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE mc_ac_node_sessions SET task_id='' "
+                        "WHERE task_id=$1",
+                        str(task.id),
+                    )
+        except Exception:
+            # 账本不可用（池没起/控制面表还没建）不该挡任务删除——那行缓存下次
+            # adopt 时也会按反查兜底。
+            logger.info("[user-platform] task {} ledger cleanup skipped", task.id)
         await task.delete()
         return True
 
