@@ -291,15 +291,15 @@ async def test_pg_loader_feeds_executor_http_stub(tortoise_db):
                     {"type": "status_code", "expected": 201},
                     {"type": "json_path", "path": "$.data.order_id", "operator": "not_null"},
                 ],
+                # post_cond：步骤产出写局部变量（§3.1 局部变量流转机制）
+                "post_cond": ["{{local.order_id}} = {{response.body.data.order_id}}"],
             },
             {
                 "step_key": "verify_order",
                 "seq": 20,
                 "type": "request",
-                "description": "查询订单",
-                # §4.1 步骤列无 post_cond（写局部变量是后续设计项），
-                # 故此处用静态 URL，只验证 loader→executor 的取数与排序。
-                "params": {"method": "GET", "url": "/api/v1/orders"},
+                "description": "查询订单（消费上一步写出的 local.order_id）",
+                "params": {"method": "GET", "url": "/api/v1/orders/{{local.order_id}}"},
                 "post_checks": [{"type": "status_code", "expected": 200}],
             },
         ],
@@ -317,9 +317,12 @@ async def test_pg_loader_feeds_executor_http_stub(tortoise_db):
     assert result.scenario_code == "SCN-0001"
     assert [s.step_key for s in result.steps] == ["create_order", "verify_order"]
     assert all(s.status == STEP_PASS for s in result.steps)
-    # DB 里声明的 local_vars 被展平后进 ctx（§3.1 声明 + 初值）
-    assert result.local_vars == {"order_id": None}
+    # DB 里声明的 local_vars 被展平后进 ctx（§3.1 声明 + 初值）；
+    # 步骤 post_cond 写出的值覆盖初值（局部变量流转打通）
+    assert result.local_vars == {"order_id": "ORD-1"}
     assert fake.calls[0]["url"] == "/api/v1/orders"
+    # 第二步消费了第一步写出的局部变量（{{local.order_id}} 已插值）
+    assert fake.calls[1]["url"] == "/api/v1/orders/ORD-1"
 
     # 场景不存在 → 引擎按 ScenarioNotFoundError 产出 status=error（不抛穿）
     missing = await executor.execute("SCN-9999", ExecutionContext())

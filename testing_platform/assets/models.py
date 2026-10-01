@@ -127,7 +127,9 @@ DDL = [
         description  TEXT,
         type         VARCHAR(32)  NOT NULL,
         params       JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        pre_cond     JSONB        NOT NULL DEFAULT '[]'::jsonb,
         post_checks  JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        post_cond    JSONB        NOT NULL DEFAULT '[]'::jsonb,
         on_error     VARCHAR(64),
         enabled      BOOLEAN      NOT NULL DEFAULT true,
         created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
@@ -370,7 +372,9 @@ class TestScenarioStep(Model):
     description = fields.TextField(null=True)  # 人读：这步在干啥
     type = fields.CharField(max_length=32)  # request|page|android|ios|wait|script|check|sql|ws|custom
     params = fields.JSONField(default=dict)  # 结构随 type 变，支持 {{变量}}/method_ref
+    pre_cond = fields.JSONField(default=list)  # 前置条件（断言列表）
     post_checks = fields.JSONField(default=list)  # 类型化后置校验
+    post_cond = fields.JSONField(default=list)  # 后置赋值→写局部变量（{{local.x}} = ...，§3.1 流转）
     on_error = fields.CharField(max_length=64, null=True)  # retry|reinit|evict|fail|skip|abort
     enabled = fields.BooleanField(default=True)
     created_at = fields.DatetimeField(auto_now_add=True)

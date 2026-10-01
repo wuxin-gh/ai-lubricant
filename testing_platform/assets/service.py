@@ -317,7 +317,9 @@ async def create_steps(scenario_id: Any, steps: Sequence[Mapping[str, Any]]) -> 
                 description=step.get("description"),
                 type=step_type,
                 params=dict(step.get("params") or {}),
+                pre_cond=list(step.get("pre_cond") or []),
                 post_checks=list(step.get("post_checks") or []),
+                post_cond=list(step.get("post_cond") or []),
                 on_error=step.get("on_error"),
                 enabled=enabled,
             )
@@ -434,7 +436,9 @@ def _step_document(step: TestScenarioStep) -> dict[str, Any]:
         "description": step.description or "",
         "type": step.type,
         "params": dict(step.params or {}),
+        "pre_cond": list(step.pre_cond or []),
         "post_checks": list(step.post_checks or []),
+        "post_cond": list(step.post_cond or []),
         "on_error": step.on_error,
         "enabled": bool(step.enabled),
     }

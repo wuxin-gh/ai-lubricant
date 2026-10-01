@@ -671,7 +671,7 @@ testing/                          # 测试域根（独立于 GA）
 > 用例↔场景多对多（§15.3 关联表），**不再用 case_ids[] 数组列**。
 
 **`mc_test_scenario_step`** — 步骤（类型化）
-`id, scenario_id, step_key(场景内唯一,被 flow 引用), seq(唯一顺序真相), name, description(步骤描述), type(request|page|android|ios|wait|script|check|sql|ws|custom), params(JSONB 结构随 type 变,支持{{变量}}/method_ref), post_checks(JSONB 类型化后置校验,必填≥1), on_error(retry|reinit|evict|fail|skip|abort), enabled`
+`id, scenario_id, step_key(场景内唯一,被 flow 引用), seq(唯一顺序真相), name, description(步骤描述), type(request|page|android|ios|wait|script|check|sql|ws|custom), params(JSONB 结构随 type 变,支持{{变量}}/method_ref), pre_cond(JSONB 前置条件), post_checks(JSONB 类型化后置校验,必填≥1), post_cond(JSONB 后置赋值→写局部变量,局部变量流转机制), on_error(retry|reinit|evict|fail|skip|abort), enabled`
 
 **`mc_test_transport`** — 传输层（鉴权/公共数据）
 `id, code, kind(http|ws), auth(JSONB 登录流程+re_login_on,凭据只存引用), common_headers, common_params, path_rewrite(JSONB), status, version`
