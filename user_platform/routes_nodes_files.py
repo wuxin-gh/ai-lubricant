@@ -691,8 +691,9 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "$ms=[regex]::Matches($txt,'\"lastPrompt\":\"[^\"]{1,300}');"
             "if($ms.Count -gt 0){$title=($ms[$ms.Count-1].Value -replace '^\"lastPrompt\":\"','')}"
             "else{$mc=[regex]::Match($txt,'\"content\":\"(?!<system-reminder>)[^\"]{1,300}');"
-            "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}"
+            "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}}"
             # 权限档：末条 permissionMode = 当前档；思考等级：末条 effort。
+            # 必须在 else 之外（lastPrompt 命中与否都要取），且仍在 GUARD 内。
             "$pms=[regex]::Matches($txt,'\"permissionMode\":\"[^\"]{1,40}');"
             "if($pms.Count -gt 0){$mode=($pms[$pms.Count-1].Value -replace '^\"permissionMode\":\"','')}"
             "$efs=[regex]::Matches($txt,'\"effort\":\"[^\"]{1,20}');"
@@ -712,7 +713,7 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
             "if($t -lt $since){return};"
             "$id=[regex]::Match($_.BaseName,'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$');"
-            "$title='';$mode='';$effort='';if($id.Success -and " + size_guard + "){"
+            "$title='';$mode='';$effort='';if(" + size_guard + "){"
             "$txt=[IO.File]::ReadAllText($_.FullName);"
             "$mm=[regex]::Match($txt,'\"type\":\"user_message\",\"message\":\"[^\"]{1,300}');"
             "if($mm.Success){$title=($mm.Value -replace '^.*\"message\":\"','')}"
@@ -722,6 +723,7 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "if($sm.Count -gt 0){$mode=($sm[$sm.Count-1].Groups[1].Value)}"
             "$efs=[regex]::Matches($txt,'\"effort\":\"[^\"]{1,20}');"
             "if($efs.Count -gt 0){$effort=($efs[$efs.Count-1].Value -replace '^\"effort\":\"','')}"
+            "}"   # 关掉 GUARD
             "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd+[char]9+$title+[char]9+$mode+[char]9+$effort)}}"
             "}"
         )
