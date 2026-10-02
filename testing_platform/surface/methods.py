@@ -9,18 +9,26 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
 * **只暴露已实现的模块** —— 每个方法都是对既有确定性模块的一层薄包装：
   ``knowledge.*`` → :mod:`testing_platform.knowledge`；
   ``script.validate`` → :mod:`testing_platform.quality`；
-  ``case.*`` / ``scenario.*`` / ``task.list`` → :mod:`testing_platform.assets`
-  / :mod:`testing_platform.tasks`；
-  ``run.*`` → :mod:`testing_platform.tasks`（执行结果查询）+
-  :mod:`testing_platform.engine`（``run.execute``）；
+  ``case.*`` / ``scenario.*`` / ``tag.*`` → :mod:`testing_platform.assets`；
+  ``task.*`` / ``run.list`` / ``run.get`` → :mod:`testing_platform.tasks`；
+  ``run.execute`` → :mod:`testing_platform.engine`（确定性执行）；
   ``report.*`` → :mod:`testing_platform.reports`；
-  ``bug.list`` → :mod:`testing_platform.defects`；
+  ``bug.create`` / ``bug.root_cause`` / ``bug.list`` → :mod:`testing_platform.defects`；
+  ``workflow.*`` → :mod:`testing_platform.workflow`（定义 + 运行记录 + 契约门）；
   ``tool.list`` → 引擎工具注册表。
 * **未实现的方法不注册**（下方 "待实现" 清单），调用方看到的就是真实能力边界。
 * **查询类（list/get）方法** —— 前端页面取数用（``report.list`` /
   ``report.get`` / ``run.list`` / ``run.get`` / ``case.list`` / ``case.get`` /
   ``scenario.list`` / ``task.list`` / ``bug.list`` / ``knowledge.list``）
   均为 ``kind="read"`` 薄包装，按 ``project_id`` 过滤。
+* **写类方法** —— 前端表单/Agent 落数据用（``case.create`` / ``case.update`` /
+  ``scenario.create`` / ``scenario.update`` / ``scenario.create_steps`` /
+  ``case.link_scenario`` / ``case.tag`` / ``tag.create`` / ``task.create`` /
+  ``task.update`` / ``task.enable`` / ``task.disable`` / ``task.run`` /
+  ``report.generate`` / ``bug.create`` / ``bug.root_cause`` /
+  ``workflow.start`` / ``workflow.complete``）均为 ``kind="write"`` 薄包装；
+  ``update_*`` 走变更门（``change_reason`` 必填），``run.execute`` 独为
+  ``kind="execute"``（真跑引擎）。
 * **全异步**：``handler`` 是 ``async def handler(params: Mapping) -> Any``。
 * 每个方法声明 ``name / params_schema / returns_schema / kind / handler``；
   ``params_schema`` 是 **JSON Schema 子集**（既是入参校验依据，也直接充当
@@ -32,7 +40,7 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
     result = await methods.call_method("tool.list", {})     # 直接调用，异常抛穿
     spec   = methods.get_method("script.validate")
 
----- 待实现（design §17.1 已列，对应模块未建，故**不注册**）----
+---- 待实现（design §17.1 已列，对应模块未建/未接线，故**不注册**）----
 
 =================================================================  ==========
 方法                                                                 等什么
@@ -41,12 +49,10 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
 ``question.raise`` / ``question.resolve``                            疑问域（mc_test_question）
 ``case.confirm``                                                     用例确认门（用户确认流）
 ``scenario.generate``                                                场景生成工作流（LLM 角色，非确定性）
-``scenario.update``                                                  变更传导接线（service 已具备，走 UI 时再接）
 ``tool.register``                                                    自定义工具评审流（mc_test_custom_tool）
 ``run.status`` / ``run.result``                                      执行调度（mc_test_run 生命周期）
-``bug.create`` / ``bug.triage`` / ``bug.root_cause``                  缺陷域（复用 ProjectIssue + ext）
+``bug.triage``                                                       失败分流接线（纯函数已在 defects.triage）
 ``craft.load``                                                       沉淀域（mc_test_craft_asset）
-``report.generate``                                                  报告域（mc_test_report）
 =================================================================  ==========
 """
 from __future__ import annotations
@@ -63,17 +69,30 @@ from ..assets import (
     CASE_EDITABLE_FIELDS,
     CASE_STATUSES,
     ChangeReasonRequiredError,
+    SCENARIO_EDITABLE_FIELDS,
+    SCENARIO_EXEC_MODES,
+    SCENARIO_STATUSES,
+    TAG_CATEGORIES,
     create_case,
     create_scenario,
     create_steps,
+    create_tag,
     get_case,
     get_scenario_full,
+    link_case_scenario,
     list_cases,
     list_scenarios,
-    SCENARIO_STATUSES,
+    tag_case,
     update_case,
+    update_scenario,
 )
-from ..defects import list_bugs
+from ..defects import (
+    DefectValidationError,
+    RootCauseEvidenceRequiredError,
+    attach_root_cause,
+    create_bug_from_failure,
+    list_bugs,
+)
 from ..engine import (
     ExecutionContext,
     EngineError,
@@ -88,18 +107,33 @@ from ..knowledge import (
 )
 from ..quality import ValidationResult, validate as validate_scenario
 from ..reports import (
+    REPORT_GENERATORS,
     REPORT_STATUSES,
     ReportNotFoundError,
+    generate_report,
     get_report,
     list_reports,
 )
 from ..tasks import (
     RUN_STATUSES,
+    RUN_TRIGGERS,
+    TASK_EDITABLE_FIELDS,
+    TASK_EXEC_MODES,
+    TASK_EXEC_TYPES,
     TASK_STATUSES,
+    create_task,
+    disable_task,
+    enable_task,
     get_run,
     list_runs,
     list_tasks,
+    run_task,
+    update_task,
 )
+
+# NOTE: ``..workflow`` 不在此处顶层导入 —— workflow.contract 反向依赖本模块的
+# ``_type_ok``（契约校验复用 JSON Schema 类型谓词），顶层导入会成环；故在
+# ``workflow.start`` / ``workflow.complete`` 的 handler 里懒加载。
 
 # ── 方法性质（design §17.1 的「性质」列）────────────────────────
 METHOD_KINDS: tuple[str, ...] = ("read", "write", "execute")
@@ -240,6 +274,11 @@ def _translate_error(exc: BaseException) -> MethodError:
         return exc
     if isinstance(exc, ChangeReasonRequiredError):
         return MethodError(str(exc), code="change_reason_required")
+    if isinstance(exc, RootCauseEvidenceRequiredError):
+        # 根因门：evidence_chain 空（自带 code=root_cause_evidence_required + details）
+        return MethodError(str(exc), code=exc.code, details=exc.details)
+    if isinstance(exc, DefectValidationError):  # ValueError 子类，缺陷入参不合法
+        return MethodError(str(exc), code="invalid_request")
     if isinstance(exc, AssetNotFoundError):
         return MethodError(str(exc), code="not_found")
     if isinstance(exc, ReportNotFoundError):
@@ -251,6 +290,12 @@ def _translate_error(exc: BaseException) -> MethodError:
     if isinstance(exc, EngineError):
         return MethodError(str(exc), code="engine_error", details=exc.to_dict())
     if isinstance(exc, (ValueError, LookupError)):
+        # LookupError 子类（WorkflowDefNotFoundError / WorkflowRunNotFoundError /
+        # DefectNotFoundError 等）归 not_found；AssetNotFoundError/ReportNotFoundError
+        # 已在上面单独认领。其余 ValueError 归 invalid_request（上游 create_issue 抛
+        # ValueError 也走这里）。
+        if isinstance(exc, LookupError) and not isinstance(exc, ValueError):
+            return MethodError(str(exc), code="not_found")
         return MethodError(str(exc), code="invalid_request")
     return MethodError(f"{type(exc).__name__}: {exc}", code="internal_error")
 
@@ -925,6 +970,44 @@ def _task_document(task: Any) -> dict:
     }
 
 
+def _tag_document(tag: Any) -> dict:
+    """标签行 → JSON 文档（``mc_test_tag``，01 §1）。"""
+    return {
+        "id": str(tag.id),
+        "code": tag.code,
+        "project_id": str(tag.project_id),
+        "name": tag.name,
+        "category": tag.category,
+        "description": tag.description,
+    }
+
+
+def _case_scenario_document(link: Any) -> dict:
+    """用例↔场景关联行 → JSON 文档（``mc_test_case_scenario``，01 §2.1）。"""
+    return {
+        "id": str(link.id),
+        "case_id": str(link.case_id),
+        "scenario_id": str(link.scenario_id),
+        "is_primary": bool(link.is_primary),
+        "order": int(link.order or 0),
+    }
+
+
+def _workflow_run_document(run: Any) -> dict:
+    """工作流运行行 → JSON 文档（``mc_test_workflow_run``，design §15.9）。"""
+    return {
+        "id": str(run.id),
+        "workflow_def_id": str(run.workflow_def_id),
+        "run_id": str(run.run_id) if run.run_id else None,
+        "input": dict(run.input or {}),
+        "output": dict(run.output or {}),
+        "status": run.status,
+        "agent_runtime": run.agent_runtime,
+        "created_at": _iso(run.created_at),
+        "updated_at": _iso(run.updated_at),
+    }
+
+
 # ── report.list —— 列报告（读）──────────────────────────────────
 @register_method(
     "report.list",
@@ -1162,6 +1245,502 @@ async def knowledge_list(params: Mapping[str, Any]) -> dict:
     project_id = _uuid_of(params["project_id"], field_name="project_id")
     rows = await knowledge_list_items(project_id, kind=params.get("kind"))
     return {"items": [_item_document(row) for row in rows], "count": len(rows)}
+
+
+# ════════════════════════════════════════════════════════════════
+# 写类方法（design §17.1：前端表单 / Agent 落数据；update_* 走变更门）
+# ════════════════════════════════════════════════════════════════
+
+# ── task.create —— 建任务（写）──────────────────────────────────
+@register_method(
+    "task.create",
+    kind="write",
+    description="建测试任务（02 §2：标签选例配置 + 执行类型 + 通知声明）；code 自动 TASK-xxxx。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "title": {"type": "string"},
+            "created_by": {"type": "string", "description": "创建者 UUID（= 责任人）"},
+            "purpose": {"type": "string", "description": "任务用途（这次跑为了验证什么）"},
+            "scenario_tags": {
+                "type": ["object", "array"],
+                "description": "标签选例组合 {all/any/none: [标签名]}（02 §3；也接受裸标签列表）",
+            },
+            "case_filter": {
+                "type": "object",
+                "description": "用例收窄 {module/priority/automation_status/status}",
+            },
+            "exec_type": {"type": "string", "enum": list(TASK_EXEC_TYPES)},
+            "schedule": {
+                "type": "object",
+                "description": "定时配置（exec_type=scheduled 必给；kind ∈ cron/interval/once）",
+            },
+            "env_id": {"type": "string", "description": "环境 UUID（05 计划，先留占位）"},
+            "global_params": {"type": "object", "description": "全局参数（所有场景共享）"},
+            "notify": {"type": "object", "description": "通知声明（只存不发；on/channels）"},
+            "exec_mode": {"type": "string", "enum": list(TASK_EXEC_MODES)},
+            "status": {"type": "string", "enum": list(TASK_STATUSES)},
+        },
+        "required": ["project_id", "title", "created_by"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def task_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.create_task`（code 自动 ``TASK-xxxx``）。"""
+    task = await create_task(
+        project_id=params["project_id"],
+        title=params["title"],
+        created_by=params["created_by"],
+        purpose=params.get("purpose"),
+        scenario_tags=params.get("scenario_tags"),
+        case_filter=params.get("case_filter"),
+        exec_type=params.get("exec_type", "manual"),
+        schedule=params.get("schedule"),
+        env_id=params.get("env_id"),
+        global_params=params.get("global_params"),
+        notify=params.get("notify"),
+        exec_mode=params.get("exec_mode", "script_only"),
+        status=params.get("status", "draft"),
+    )
+    return _task_document(task)
+
+
+# ── task.update —— 改任务（写，变更门强制）──────────────────────
+@register_method(
+    "task.update",
+    kind="write",
+    description="改测试任务：**必须**带 change_reason（变更门，design §15.12），写 mc_test_change_record。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object", "description": "受影响下游 + 同步状态（变更传导）"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "title": {"type": "string"},
+            "purpose": {"type": "string"},
+            "scenario_tags": {"type": ["object", "array"]},
+            "case_filter": {"type": "object"},
+            "exec_type": {"type": "string", "enum": list(TASK_EXEC_TYPES)},
+            "schedule": {"type": "object"},
+            "env_id": {"type": "string"},
+            "global_params": {"type": "object"},
+            "notify": {"type": "object"},
+            "exec_mode": {"type": "string", "enum": list(TASK_EXEC_MODES)},
+            "status": {"type": "string", "enum": list(TASK_STATUSES)},
+        },
+        "required": ["task_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def task_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.update_task`；``change_reason`` 缺失即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "task.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in TASK_EDITABLE_FIELDS}
+    task = await update_task(
+        params["task_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **values,
+    )
+    return _task_document(task)
+
+
+# ── task.enable / task.disable —— 启停任务（写，默认理由）────────
+@register_method(
+    "task.enable",
+    kind="write",
+    description="启用任务（draft/disabled → enabled；变更门默认理由「启用任务」）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（缺省「启用任务」）"},
+        },
+        "required": ["task_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def task_enable(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.enable_task`。"""
+    task = await enable_task(params["task_id"], change_reason=params.get("change_reason"))
+    return _task_document(task)
+
+
+@register_method(
+    "task.disable",
+    kind="write",
+    description="停用任务（enabled → disabled；定时/事件触发不再启动）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（缺省「停用任务」）"},
+        },
+        "required": ["task_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def task_disable(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.disable_task`。"""
+    task = await disable_task(params["task_id"], change_reason=params.get("change_reason"))
+    return _task_document(task)
+
+
+# ── task.run —— 启动一次运行（写：只建 pending run）──────────────
+@register_method(
+    "task.run",
+    kind="write",
+    description="启动一次运行（02 §8）：标签选例 → 建 pending run 行（**不真执行引擎**，执行由 run.execute/调度接手）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string"},
+            "trigger": {
+                "type": "string",
+                "enum": list(RUN_TRIGGERS),
+                "description": "触发方式（默认 manual）",
+            },
+            "env_id": {"type": "string", "description": "覆盖任务环境（缺省用任务 env_id）"},
+            "global_params_override": {
+                "type": "object",
+                "description": "叠加全局参数（优先于任务配置；本次快照）",
+            },
+            "scenario_ids_override": {
+                "type": "array",
+                "description": "跳过选例直接指定场景（事件触发增量用，v1 预留）",
+            },
+        },
+        "required": ["task_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def task_run(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.run_task`（返回 pending run 文档）。"""
+    run = await run_task(
+        params["task_id"],
+        trigger=params.get("trigger", "manual"),
+        env_id=params.get("env_id"),
+        global_params_override=params.get("global_params_override"),
+        scenario_ids_override=params.get("scenario_ids_override"),
+    )
+    return _run_document(run)
+
+
+# ── scenario.update —— 改场景（写，变更门强制）──────────────────
+@register_method(
+    "scenario.update",
+    kind="write",
+    description="改场景：**必须**带 change_reason（变更门）；AI 改完须重过校验门 + 重跑。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object", "description": "受影响下游 + 同步状态"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "name": {"type": "string"},
+            "purpose": {"type": "string"},
+            "transport_id": {"type": "string"},
+            "env_id": {"type": "string"},
+            "local_vars": {"type": "object"},
+            "flow": {"type": "object"},
+            "exec_mode": {"type": "string", "enum": list(SCENARIO_EXEC_MODES)},
+            "status": {"type": "string", "enum": list(SCENARIO_STATUSES)},
+        },
+        "required": ["scenario_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def scenario_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_scenario`；``change_reason`` 缺失即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "scenario.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in SCENARIO_EDITABLE_FIELDS}
+    scenario = await update_scenario(
+        params["scenario_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **values,
+    )
+    return _scenario_document(scenario)
+
+
+# ── scenario.create_steps —— 批量建步骤（写）────────────────────
+@register_method(
+    "scenario.create_steps",
+    kind="write",
+    description="给场景批量建步骤（§4：step_key 场景内唯一、seq 缺省续接 +10）；返回组装后的场景全文。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+            "steps": {
+                "type": "array",
+                "description": "步骤数组（step_key/type 必填；params/post_checks/pre_cond/on_error/enabled 可选）",
+            },
+        },
+        "required": ["scenario_id", "steps"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "steps": {"type": "array"}}},
+)
+async def scenario_create_steps(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_steps`，返回 ``get_scenario_full`` 全文。"""
+    await create_steps(params["scenario_id"], params["steps"])
+    return await get_scenario_full(params["scenario_id"])
+
+
+# ── case.link_scenario —— 用例↔场景关联（写，幂等）──────────────
+@register_method(
+    "case.link_scenario",
+    kind="write",
+    description="用例↔场景关联（§2.1，幂等）：is_primary 单主场景——置主时清掉同用例其它主标记。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "case_id": {"type": "string"},
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+            "is_primary": {"type": "boolean", "description": "是否主场景（默认 false）"},
+            "order": {"type": "integer", "description": "关联排列顺序（默认 0）"},
+        },
+        "required": ["case_id", "scenario_id"],
+    },
+    returns_schema={"type": "object", "properties": {"case_id": {"type": "string"}, "scenario_id": {"type": "string"}}},
+)
+async def case_link_scenario(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.link_case_scenario`（幂等，返回关联行文档）。"""
+    link = await link_case_scenario(
+        params["case_id"],
+        params["scenario_id"],
+        is_primary=bool(params.get("is_primary", False)),
+        order=int(params.get("order", 0)),
+    )
+    return _case_scenario_document(link)
+
+
+# ── case.tag —— 用例打标签（写，幂等）───────────────────────────
+@register_method(
+    "case.tag",
+    kind="write",
+    description="给用例打标签（§2.2，幂等：重复打标返回既有关联）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "case_id": {"type": "string"},
+            "tag_id": {"type": "string", "description": "标签 UUID"},
+        },
+        "required": ["case_id", "tag_id"],
+    },
+    returns_schema={"type": "object", "properties": {"case_id": {"type": "string"}, "tag_id": {"type": "string"}}},
+)
+async def case_tag(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.tag_case`（幂等）。"""
+    link = await tag_case(params["case_id"], params["tag_id"])
+    return {"case_id": str(link.case_id), "tag_id": str(link.tag_id)}
+
+
+# ── tag.create —— 建标签（写）───────────────────────────────────
+@register_method(
+    "tag.create",
+    kind="write",
+    description="建标签（§1：category 固定四类 purpose/priority/module/type；code 缺省取 name）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string"},
+            "category": {"type": "string", "enum": list(TAG_CATEGORIES)},
+            "code": {"type": "string", "description": "稳定键（缺省取 name）"},
+            "description": {"type": "string"},
+        },
+        "required": ["project_id", "name", "category"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def tag_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_tag`。"""
+    tag = await create_tag(
+        project_id=params["project_id"],
+        name=params["name"],
+        category=params["category"],
+        code=params.get("code"),
+        description=params.get("description"),
+    )
+    return _tag_document(tag)
+
+
+# ── report.generate —— 生成报告（写，生成时定版）────────────────
+@register_method(
+    "report.generate",
+    kind="write",
+    description="为一次运行生成报告（03 §2.1）：聚合结果表组装快照并落库（生成时定版，status=ready）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string", "description": "运行 UUID"},
+            "title": {"type": "string", "description": "缺省取任务标题 + 日期，再退 run code"},
+            "test_version": {"type": "string", "description": "缺省取 run.global_params.test_version/version"},
+            "env_id": {"type": "string", "description": "缺省取 run.env_id"},
+            "generator": {"type": "string", "enum": list(REPORT_GENERATORS), "description": "auto/manual（默认 auto）"},
+        },
+        "required": ["run_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def report_generate(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.reports.generate_report`（生成时快照，返回报告文档）。"""
+    report = await generate_report(
+        params["run_id"],
+        title=params.get("title"),
+        test_version=params.get("test_version"),
+        env_id=params.get("env_id"),
+        generator=params.get("generator", "auto"),
+    )
+    return _report_document(report)
+
+
+# ── bug.create —— 从失败建 bug（写，复用 ProjectIssue + ext）────
+@register_method(
+    "bug.create",
+    kind="write",
+    description="从失败执行建 bug（§21.3：bug=ProjectIssue(issue_type=bug)+测试 ext；同 fingerprint 去重归并）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "run_scenario_id": {"type": "string", "description": "来源执行行（mc_test_run_scenario.id）"},
+            "title": {"type": "string"},
+            "symptom": {"type": "string", "description": "症状描述 → issue.bug_reason"},
+            "fingerprint": {"type": "string", "description": "失败指纹（跨 run 去重键；缺省不去重）"},
+            "repro": {"type": "object", "description": "复现维度 steps/env/data/rate"},
+            "case_refs": {"type": "array", "description": "关联用例 id 列表"},
+            "scenario_refs": {"type": "array", "description": "关联场景 id 列表"},
+            "user_id": {"type": "string", "description": "平台用户（issue 归属）"},
+            "project_id": {"type": "string", "description": "所属项目"},
+            "from_run_id": {"type": "string", "description": "来源运行（mc_test_run.id），可选"},
+            "assignee_id": {"type": "string", "description": "指派给谁（平台 create_issue 要求必填）"},
+            "priority": {"type": "integer", "enum": [1, 2, 3], "description": "1/2/3（默认 2）"},
+            "tags": {"type": "array", "description": "追加标签（自动带 test_discovered 来源标记）"},
+            "summary": {"type": "string"},
+        },
+        "required": ["run_scenario_id", "title", "symptom", "user_id", "project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"issue_id": {"type": "string"}}},
+)
+async def bug_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.create_bug_from_failure`（返回 issue_id）。"""
+    issue_id = await create_bug_from_failure(
+        params["run_scenario_id"],
+        params["title"],
+        params["symptom"],
+        params.get("fingerprint"),
+        repro=params.get("repro"),
+        case_refs=params.get("case_refs"),
+        scenario_refs=params.get("scenario_refs"),
+        user_id=params["user_id"],
+        project_id=params["project_id"],
+        from_run_id=params.get("from_run_id"),
+        assignee_id=params.get("assignee_id"),
+        priority=params.get("priority", 2),
+        tags=params.get("tags"),
+        summary=params.get("summary"),
+    )
+    return {"issue_id": str(issue_id)}
+
+
+# ── bug.root_cause —— 挂根因（写，过根因门）─────────────────────
+@register_method(
+    "bug.root_cause",
+    kind="write",
+    description="给 bug 追加根因分析（1:N）：**根因门**——evidence_chain 为空即拒绝（design §18）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "issue_id": {"type": "string", "description": "bug（mc_project_issues.id）"},
+            "root_cause": {
+                "type": "object",
+                "description": (
+                    "根因字段（location/classification/attributed_commit/hypothesis/"
+                    "confidence/fix_suggestion/healing_suggestion/blast_radius/"
+                    "evidence_chain）；evidence_chain 必填非空（根因门）"
+                ),
+            },
+        },
+        "required": ["issue_id", "root_cause"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "evidence_chain": {"type": "array"}}},
+)
+async def bug_root_cause(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.attach_root_cause`（空 evidence_chain → 根因门拒）。"""
+    from ..defects.service import _root_cause_dict
+
+    row = await attach_root_cause(params["issue_id"], params["root_cause"])
+    return _root_cause_dict(row)
+
+
+# ── workflow.start —— 开工作流运行（写）─────────────────────────
+@register_method(
+    "workflow.start",
+    kind="write",
+    description="开一条工作流运行（§15.9）：status=pending；workflow_def_id 可传 role 名（如 coder → 内置定义）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "workflow_def_id": {
+                "type": "string",
+                "description": "定义 UUID 或角色名（planner/analyst/designer/coder/executor/debugger/reporter）",
+            },
+            "input": {"type": "object", "description": "角色输入（原样落 input JSONB；缺省 {}）"},
+            "linked_run_id": {"type": "string", "description": "关联的引擎执行运行（mc_test_run.id）"},
+            "agent_runtime": {"type": "string", "description": "由哪个 runtime 驱动（部署选择，可空）"},
+        },
+        "required": ["workflow_def_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def workflow_start(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.workflow.start_run`（懒导入，避免与 contract 成环）。"""
+    from ..workflow import start_run
+
+    run = await start_run(
+        params["workflow_def_id"],
+        params.get("input") or {},
+        linked_run_id=params.get("linked_run_id"),
+        agent_runtime=params.get("agent_runtime"),
+    )
+    return _workflow_run_document(run)
+
+
+# ── workflow.complete —— 收口产出（写，过契约校验）──────────────
+@register_method(
+    "workflow.complete",
+    kind="write",
+    description="工作流产出收口：先过契约校验（确定性，不调 LLM）→ done；不过 → failed 且问题落 output.issues。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string", "description": "工作流运行 UUID"},
+            "output": {"type": "object", "description": "角色产出（过该角色 output_schema 契约校验）"},
+        },
+        "required": ["run_id", "output"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def workflow_complete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.workflow.complete_run`（契约过 → done，不过 → failed）。"""
+    from ..workflow import complete_run
+
+    run = await complete_run(params["run_id"], params.get("output") or {})
+    return _workflow_run_document(run)
 
 
 __all__ = [

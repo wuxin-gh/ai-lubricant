@@ -2,8 +2,8 @@
 
 覆盖（纯测试，sqlite::memory:，模式照 ``tests/test_assets_model.py``）：
 
-1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``bug.create`` 等
-   写路径 / ``craft.*`` / ``scenario.generate`` …）**不在**表里。
+1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``craft.*`` /
+   ``scenario.generate`` …）**不在**表里（写类方法已实现，见 test_surface_writes.py）。
 2. ``mcp.list_tools()`` 产出的工具定义符合 MCP 形态（name/description/inputSchema）。
 3. ``mcp.call_tool("script.validate", …)`` 分发正确、返回结构化校验结果。
 4. ``mcp.call_tool("case.update", …)`` 缺 ``change_reason`` → **结构化错误**（变更门，不抛穿）。
@@ -39,6 +39,7 @@ from testing_platform.surface.methods import (  # noqa: E402
 )
 
 #: 已实现、应当注册的方法（= 能力面当前真实边界，多一个都算发明）。
+#: 写类方法的注册与真跑覆盖在 ``tests/test_surface_writes.py``。
 IMPLEMENTED = {
     "knowledge.query",
     "knowledge.list",
@@ -48,20 +49,35 @@ IMPLEMENTED = {
     "case.update",
     "case.list",
     "case.get",
+    "case.link_scenario",
+    "case.tag",
     "scenario.create",
+    "scenario.update",
+    "scenario.create_steps",
     "scenario.get",
     "scenario.list",
     "run.execute",
     "run.list",
     "run.get",
+    "task.create",
+    "task.update",
+    "task.enable",
+    "task.disable",
+    "task.run",
     "task.list",
+    "tag.create",
+    "bug.create",
+    "bug.root_cause",
     "bug.list",
+    "report.generate",
     "report.list",
     "report.get",
+    "workflow.start",
+    "workflow.complete",
     "tool.list",
 }
 
-#: design §17.1 列了但对应模块未建 —— 必须**不**注册。
+#: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
 NOT_IMPLEMENTED = {
     "question.raise",
     "question.resolve",
@@ -69,15 +85,11 @@ NOT_IMPLEMENTED = {
     "case.confirm",
     "scenario.generate",
     "scenario.validate",
-    "scenario.update",
     "tool.register",
     "run.status",
     "run.result",
-    "bug.create",
     "bug.triage",
-    "bug.root_cause",
     "craft.load",
-    "report.generate",
 }
 
 
