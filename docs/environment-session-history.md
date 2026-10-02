@@ -124,3 +124,55 @@ sha256(type | phase | event_kind | created_at秒 | text[:500]
   id）；内容指纹才稳。
 * **不要给控制面模型加 transcript 字段**：Tortoise 全字段 SELECT 会把控制面的会话
   列表拖垮内存；列只归数据面。
+
+---
+
+# 创建任务 / 同步为任务：统一参数模型
+
+## 两个入口共用一套参数
+
+| 参数 | 来源 | 创建任务 | 同步为任务(adopt) |
+|---|---|---|---|
+| 环境 | 用户选 | 选/建环境 | 取自被同步会话的环境 |
+| 会话模式（权限） | **节点会话同步** | 用户选（下拉） | 从账本只读带入 |
+| 思考等级 | **节点会话同步** | 用户选（下拉） | 从账本只读带入 |
+| 父 API Key | 用户选 | ✓ | ✓ |
+| 模型映射列表 | 用户选 | ✓ | ✓ |
+| API Key 限制 | 用户选 | ✓ | ✓ |
+
+差别只有两处：**创建任务建 worktree**（隔离环境默认就是 worktree，见
+`new-environment-form.tsx`）；**同步为任务不做任何节点动作**。
+
+## 会话模式/思考等级从节点会话读出来
+
+扫描会话时（`routes_nodes_files.py` 的 `_posix_session_command` /
+`_windows_session_command`）多输出第 5/6 列：
+
+| 编辑器 | 权限档（→ 平台 `mode`） | 思考等级（→ 平台 `reasoning_effort`） |
+|---|---|---|
+| claude | jsonl 的 `permissionMode`（default/plan/acceptEdits/bypassPermissions/auto） | assistant 帧顶层 `effort`（`max`→`xhigh`） |
+| codex | `turn_context` 的 `sandbox_policy.type`（read-only/workspace-write/danger-full-access） | `turn_context` 的 `effort`（codex 词表即平台词表） |
+| opencode | 读不到（`permission` 是规则数组非枚举） | 读不到 |
+
+值原样进账本 `mode` 列（复用已有列）+ `effort` 列。对账时**非空才写**——空扫描值
+（opencode/文件超限）永不覆盖已有值。
+
+## adopt 免派发（同步时零节点动作）
+
+`create_task(..., no_dispatch=True)`：任务行 + 子 Key + principal/grants 全部落库，
+但**不碰节点**。会话/工作区/运行时推迟到**首条消息的懒派发**
+（`_dispatch_persisted_task_runtime`）。
+
+**关键约束**：`resume_thread_id`（续接原编辑器会话）不落 `config_snapshot`，只在
+建任务当场的派发里有效。所以免派发后，懒派发必须从 `Task.source_editor_session_id`
+重建它——见 `task_service._attach_resume_tag`。**漏了这步，节点会开全新会话，原
+上下文丢失**（这是个曾经存在的 bug，免派发让它显形）。
+
+无 Key 的采用任务也能懒派发：`_dispatch_persisted_task_runtime` 只在「本来有 Key」
+时才强制它可用；从来没有 Key 是采用形态（节点用编辑器自己的登录态）。
+
+## 已废弃字段（只写不读，不再写）
+
+`Task.mode_capability_snapshot`、`Task.environment_snapshot`（列留空无害）、
+`CreateTaskReq.model_whitelist`（由 `models` 同源派生）、`AdoptSessionReq.mode`
+（改为从账本读）。**`mode_label` 仍在用，不删。**
