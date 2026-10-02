@@ -503,6 +503,74 @@ def _posix_codex_title_probe(file_var: str) -> str:
     )
 
 
+def _posix_claude_mode_probe(file_var: str) -> str:
+    """claude 的会话权限模式：``permissionMode``（每次切档写一行、部分 user 帧也带）。
+
+    取值（default/plan/acceptEdits/bypassPermissions/auto）正好是平台 mode 的取值集，
+    原样带出不做映射。先读文件尾部（最近一次档位=当前档），读不到回退首部
+    （只在开头设过一次的会话）——两次读都有界（60KB/4KB），不扫全文件。
+    """
+    return (
+        f"""mode=$(tail -c 60000 "${file_var}" 2>/dev/null | grep -oE '"permissionMode":"[^"]{{1,40}}' | tail -1); """
+        f"""mode=${{mode#*'"permissionMode":"'}}; """
+        f"""if [ -z "$mode" ]; then mode=$(head -c 4000 "${file_var}" 2>/dev/null """
+        f"""| grep -oE '"permissionMode":"[^"]{{1,40}}' | head -1); """
+        f"""mode=${{mode#*'"permissionMode":"'}}; fi; """
+    )
+
+
+def _posix_claude_effort_probe(file_var: str) -> str:
+    """claude 的思考等级：assistant 帧顶层的 ``effort``。
+
+    ``max`` 由 Python 侧归一成平台词汇 ``xhigh``（见 :func:`_normalize_effort`）。
+    同 mode 探针：先尾后首，读不到就是空串（前端显示「默认」）。
+    """
+    return (
+        f"""effort=$(tail -c 60000 "${file_var}" 2>/dev/null | grep -oE '"effort":"[^"]{{1,20}}' | tail -1); """
+        f"""effort=${{effort#*'"effort":"'}}; """
+        f"""if [ -z "$effort" ]; then effort=$(head -c 4000 "${file_var}" 2>/dev/null """
+        f"""| grep -oE '"effort":"[^"]{{1,20}}' | head -1); """
+        f"""effort=${{effort#*'"effort":"'}}; fi; """
+    )
+
+
+def _posix_codex_mode_probe(file_var: str) -> str:
+    """codex 的会话权限模式：``turn_context`` 的 ``sandbox_policy`` 的 type。
+
+    rollout 里每轮都写一遍 turn_context，档位全程一致（用户中途改才会变），取尾部那条
+    即可。``sandbox_policy`` 是嵌套对象（``"sandbox_policy":{"type":"workspace-write"...``），
+    不是老版本的扁平 ``sandbox_mode``。值 read-only/workspace-write/danger-full-access
+    正好是平台 codex mode 的取值集，原样带出。
+    """
+    return (
+        f"""tc=$(tail -c 40000 "${file_var}" 2>/dev/null | grep -m1 -oE '"type":"turn_context".{{0,4000}}'); """
+        f"""mode=$(printf '%s' "$tc" | grep -oE '"type":"(read-only|workspace-write|danger-full-access)"' | head -1); """
+        f"""mode=${{mode#*'"type":"'}}; mode=${{mode%"'"'}}; """
+    )
+
+
+def _posix_codex_effort_probe(file_var: str) -> str:
+    """codex 的思考等级：``turn_context`` 的 ``effort``（codex 词表已是
+    low/medium/high/xhigh，与平台一致，原样带出）。"""
+    return (
+        f"""tc=$(tail -c 40000 "${file_var}" 2>/dev/null | grep -m1 -oE '"type":"turn_context".{{0,4000}}'); """
+        f"""effort=$(printf '%s' "$tc" | grep -oE '"effort":"[^"]{{1,20}}' | head -1); """
+        f"""effort=${{effort#*'"effort":"'}}; """
+    )
+
+
+def _normalize_effort(raw: str) -> str:
+    """思考等级归一到平台词汇（low/medium/high/xhigh）。
+
+    claude 写 ``max``，平台词汇是 ``xhigh``；其余原样。不认识的值给空——
+    前端对空显示「默认」，不猜。
+    """
+    value = str(raw or "").strip().lower()
+    if value == "max":
+        return "xhigh"
+    return value if value in ("low", "medium", "high", "xhigh") else ""
+
+
 def _posix_session_command(provider: str, *, home: str, workdir: str, since: int) -> str | None:
     """POSIX 下该编辑器的列会话命令；不认识的编辑器返回 None。
 
@@ -525,7 +593,9 @@ def _posix_session_command(provider: str, *, home: str, workdir: str, since: int
             f't=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); '
             f'[ "$t" -ge {int(since)} ] || continue; '
             + _posix_title_probe("f")
-            + f"""printf '%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title"; done; done 2>/dev/null"""
+            + _posix_claude_mode_probe("f")
+            + _posix_claude_effort_probe("f")
+            + f"""printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title" "$mode" "$effort"; done; done 2>/dev/null"""
         )
     if provider == "codex":
         # codex：rollout-<时间>-<uuid>.jsonl，取文件名末尾的 uuid；cwd 在首行 payload 里。
@@ -535,8 +605,10 @@ def _posix_session_command(provider: str, *, home: str, workdir: str, since: int
             + f"""t=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0); """
             f'[ "$t" -ge {int(since)} ] || continue; '
             + _posix_codex_title_probe("f")
+            + _posix_codex_mode_probe("f")
+            + _posix_codex_effort_probe("f")
             + f"""s=$(basename "$f" .jsonl); s=${{s##*-}}; """
-            f"""printf '%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title"; done"""
+            f"""printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$s" "$t" "$cwd" "$title" "$mode" "$effort"; done"""
         )
     if provider == "opencode":
         # opencode：会话在 sqlite 的 session 表，它自带 directory 列（真路径，无反斜杠
@@ -547,7 +619,9 @@ def _posix_session_command(provider: str, *, home: str, workdir: str, since: int
             f'const home={json.dumps(home)};const since={int(since)};'
             'try{const d=new DatabaseSync(home+"/.local/share/opencode/opencode.db");'
             'for(const r of d.prepare("SELECT id, time_updated, directory, title FROM session WHERE time_updated >= ?").all(since*1000))'
-            'console.log(r.id+"\\t"+Math.floor((r.time_updated||0)/1000)+"\\t"+(r.directory||"")+"\\t"+(r.title||""))'
+            # 后两列 mode/effort 留空：opencode 的 session 没有权限档枚举（permission
+            # 是逐工具的规则数组）也没有思考等级，读不出就如实空着（前端显示默认）。
+            'console.log(r.id+"\\t"+Math.floor((r.time_updated||0)/1000)+"\\t"+(r.directory||"")+"\\t"+(r.title||"")+"\\t\\t")'
             "}catch(e){}' 2>/dev/null"
         )
     return None
@@ -612,14 +686,19 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "Get-ChildItem -LiteralPath $_.FullName -Filter '*.jsonl' -ErrorAction SilentlyContinue|ForEach-Object{"
             "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
             "if($t -ge $since){"
-            "$title='';if(" + size_guard + "){"
+            "$title='';$mode='';$effort='';if(" + size_guard + "){"
             "$txt=[IO.File]::ReadAllText($_.FullName);"
             "$ms=[regex]::Matches($txt,'\"lastPrompt\":\"[^\"]{1,300}');"
             "if($ms.Count -gt 0){$title=($ms[$ms.Count-1].Value -replace '^\"lastPrompt\":\"','')}"
             "else{$mc=[regex]::Match($txt,'\"content\":\"(?!<system-reminder>)[^\"]{1,300}');"
-            "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}}"
+            "if($mc.Success){$title=($mc.Value -replace '^\"content\":\"','')}"
+            # 权限档：末条 permissionMode = 当前档；思考等级：末条 effort。
+            "$pms=[regex]::Matches($txt,'\"permissionMode\":\"[^\"]{1,40}');"
+            "if($pms.Count -gt 0){$mode=($pms[$pms.Count-1].Value -replace '^\"permissionMode\":\"','')}"
+            "$efs=[regex]::Matches($txt,'\"effort\":\"[^\"]{1,20}');"
+            "if($efs.Count -gt 0){$effort=($efs[$efs.Count-1].Value -replace '^\"effort\":\"','')}"
             "}"   # 关掉 GUARD：标题取不到/文件超限都照样出这一行
-            "Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}}"
+            "Write-Output ($_.BaseName+[char]9+$t+[char]9+$cwd+[char]9+$title+[char]9+$mode+[char]9+$effort)}}}}"
         )
         return _powershell_command(body)
     if provider == "codex":
@@ -633,10 +712,18 @@ def _windows_session_command(provider: str, *, home: str, workdir: str, since: i
             "$t=[int][double]::Parse((Get-Date $_.LastWriteTimeUtc -UFormat %s));"
             "if($t -lt $since){return};"
             "$id=[regex]::Match($_.BaseName,'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$');"
-            "$title='';if($id.Success -and " + size_guard + "){"
-            "$mm=[regex]::Match([IO.File]::ReadAllText($_.FullName),'\"type\":\"user_message\",\"message\":\"[^\"]{1,300}');"
-            "if($mm.Success){$title=($mm.Value -replace '^.*\"message\":\"','')}}"
-            "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd+[char]9+$title)}}}"
+            "$title='';$mode='';$effort='';if($id.Success -and " + size_guard + "){"
+            "$txt=[IO.File]::ReadAllText($_.FullName);"
+            "$mm=[regex]::Match($txt,'\"type\":\"user_message\",\"message\":\"[^\"]{1,300}');"
+            "if($mm.Success){$title=($mm.Value -replace '^.*\"message\":\"','')}"
+            # 权限档 = turn_context 里 sandbox_policy 的 type（这三个值只在该语境出现）；
+            # 思考等级 = effort（codex 词表已与平台一致）。
+            "$sm=[regex]::Matches($txt,'\"type\":\"(read-only|workspace-write|danger-full-access)\"');"
+            "if($sm.Count -gt 0){$mode=($sm[$sm.Count-1].Groups[1].Value)}"
+            "$efs=[regex]::Matches($txt,'\"effort\":\"[^\"]{1,20}');"
+            "if($efs.Count -gt 0){$effort=($efs[$efs.Count-1].Value -replace '^\"effort\":\"','')}"
+            "if($id.Success){Write-Output ($id.Groups[1].Value+[char]9+$t+[char]9+$cwd+[char]9+$title+[char]9+$mode+[char]9+$effort)}}"
+            "}"
         )
         return _powershell_command(body)
     if provider == "opencode":
@@ -1110,7 +1197,8 @@ def _dedupe_nested(paths: list[str]) -> list[str]:
 
 
 def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any]]:
-    """把 ``<会话id>\\t<epoch秒>[\\t<cwd>[\\t<标题>]]`` 逐行解析成会话记录，并按工作目录筛。
+    """把 ``<会话id>\\t<epoch秒>[\\t<cwd>[\\t<标题>[\\t<权限档>[\\t<思考等级>]]]]`` 逐行解析成
+    会话记录，并按工作目录筛。
 
     容忍脏行（编辑器可能往 stdout 写警告）：一行至少要两段、第二段是整数才算。
     会话 id 去重时保留较新的时间——同一个会话被列两次只可能是记录重复。
@@ -1118,8 +1206,12 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
     按工作目录筛在**这里**做而不是在命令里：路径归一的转义层数在 shell 里太难对齐
     （实测踩过两次），放到 Python 有测试兜着。标题列原样带出（清洗在对账入库时做，
     见 :func:`environment_service._clean_session_title`），同 id 保留较新一条的标题。
+
+    第 5/6 列是**从会话记录里读出来的**权限档与思考等级（claude/codex 能读、opencode
+    读不到留空）——同步为任务时用它们预填任务参数，不让用户重选。思考等级经
+    :func:`_normalize_effort` 归一（claude 的 ``max`` → 平台词汇 ``xhigh``）。
     """
-    by_id: dict[str, tuple[int, str]] = {}
+    by_id: dict[str, tuple[int, str, str, str]] = {}
     for line in (stdout or "").splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
@@ -1134,14 +1226,19 @@ def _parse_editor_sessions(stdout: str, workdir: str = "") -> list[dict[str, Any
         raw_cwd = parts[2].strip() if len(parts) > 2 else ""
         if not _session_matches_workdir(raw_cwd, workdir):
             continue
-        # 标题在第 4 列；只到 3 列的旧输出按无标题处理。
+        # 标题在第 4 列；只到 3 列的旧输出按无标题处理。权限档/思考等级在第 5/6 列。
         title = parts[3].strip() if len(parts) > 3 else ""
+        mode = parts[4].strip() if len(parts) > 4 else ""
+        effort = _normalize_effort(parts[5].strip()) if len(parts) > 5 else ""
         known = by_id.get(session_id)
         if known is None or updated > known[0]:
-            by_id[session_id] = (updated, title)
+            by_id[session_id] = (updated, title, mode, effort)
     return [
-        {"session_id": sid, "updated_at": updated, "title": title}
-        for sid, (updated, title) in sorted(by_id.items(), key=lambda kv: kv[1][0], reverse=True)
+        {"session_id": sid, "updated_at": updated, "title": title,
+         "mode": mode, "effort": effort}
+        for sid, (updated, title, mode, effort) in sorted(
+            by_id.items(), key=lambda kv: kv[1][0], reverse=True
+        )
     ]
 
 

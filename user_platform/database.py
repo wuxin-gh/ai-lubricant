@@ -534,6 +534,11 @@ async def _ensure_node_session_ledger_columns() -> None:
         # 会话列表要展示的是用户关心的"这个会话什么时候还在聊"，可为空
         # （控制面派发建的那批行没有节点扫描结果）。
         ("last_activity_at", "TIMESTAMPTZ NULL"),
+        # 思考等级（low/medium/high/xhigh）——从节点会话记录里读出来的（claude
+        # 的 effort / codex 的 turn_context.effort）。同步为任务时用它预填任务参数，
+        # 不让用户重选。opencode 读不到 → 空串（前端显示「默认」）。
+        # 权限档复用已有的 mode 列（控制面派发时写、对账时非空才覆盖）。
+        ("effort", "VARCHAR(16) NOT NULL DEFAULT ''"),
         # 会话历史的**显示副本**：导入过哪些条目、读到节点文件的哪一行、有没有到顶。
         # 节点是内容的唯一来源，这列只是同步/导入时留下的副本——详情页"永远先读库"
         # 靠的就是它。绝不进控制面模型（见 docstring），写者只有导入接口。

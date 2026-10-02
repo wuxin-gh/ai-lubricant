@@ -1579,7 +1579,7 @@ class ProjectService:
         # Caller-selected runtime knobs pass straight through; mode validity is
         # checked against the node's advertised editor capabilities at dispatch.
         for key in (
-            "mode", "mode_label", "mode_capability_snapshot",
+            "mode", "mode_label",
             "model_id", "node_id", "cli_name", "git_identity_id",
             "parent_api_key_id", "usage_limit", "expires_at",
             "expected_client_id", "bootstrap_content",

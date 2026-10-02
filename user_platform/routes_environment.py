@@ -337,20 +337,33 @@ class RenameSessionReq(BaseModel):
 
 
 class AdoptSessionReq(BaseModel):
-    # 同步**不要求**选 Key/模型（用户明确要求留空）：不给就让节点上的编辑器用它
-    # 自己的登录态跑（老流程，claude 的 llm 只走进程环境变量、不写 ~/.claude）。
+    """同步为任务：会话模式/思考等级从节点会话同步来（不进请求体），父 Key/模型/限制由用户选。
+
+    没给父 Key 仍可同步（``_allow_keyless_dispatch``）：节点上的编辑器用它自己的登录态跑。
+    """
     parent_api_key_id: int | None = None
     model_id: str | None = None
-    # Provider/editor 原生档位；空 = 编辑器默认。
-    mode: str | None = None
+    # 模型映射列表（可选模型白名单，跑空=继承父 Key 全量）。
+    models: list[str] | None = None
+    # API Key 限制（不传=继承父 Key）。
+    usage_limit: dict | None = None
+    rate_limit: dict | None = None
+    expires_at: float | None = None
+    editor_provider_whitelist: list[str] | None = None
+    selection_strategy: str | None = None
 
 
 class AdoptSessionsReq(BaseModel):
-    """批量采用：勾中多少条就一次提交多少条。"""
+    """批量采用：勾中多少条就一次提交多少条。字段语义同 AdoptSessionReq。"""
     session_ids: list[str]
     parent_api_key_id: int | None = None
     model_id: str | None = None
-    mode: str | None = None
+    models: list[str] | None = None
+    usage_limit: dict | None = None
+    rate_limit: dict | None = None
+    expires_at: float | None = None
+    editor_provider_whitelist: list[str] | None = None
+    selection_strategy: str | None = None
 
 
 @router.patch("/environments/{env_id}/sessions/{session_id}")
@@ -385,7 +398,14 @@ async def adopt_environment_session(
     Stage 1 (``/sync``) brings in the cheap metadata so the list has something to
     show; stage 2 gives ONE session a platform identity — a Task with its own
     key/model/event trail, which is what makes it show up in the project's task
-    list. Idempotent: re-adopting returns the same task.
+    list. **No node action at all**: the task row + params are persisted and the
+    runtime is dispatched lazily on the first message. Idempotent: re-adopting
+    returns the same task.
+
+    Session mode (permission) and reasoning effort come from the node session
+    (the ledger's ``mode``/``effort``, read from the session record at scan
+    time) — never from the request. Parent key / model list / key limits are the
+    user's choices and come from the body.
     """
     return await _guard(
         environment_service.adopt_environment_session(
@@ -394,7 +414,12 @@ async def adopt_environment_session(
             session_id,
             parent_api_key_id=body.parent_api_key_id,
             model_id=body.model_id,
-            mode=body.mode,
+            models=body.models,
+            usage_limit=body.usage_limit,
+            rate_limit=body.rate_limit,
+            expires_at=body.expires_at,
+            editor_provider_whitelist=body.editor_provider_whitelist,
+            selection_strategy=body.selection_strategy,
         )
     )
 
@@ -418,7 +443,12 @@ async def adopt_environment_sessions(
             body.session_ids,
             parent_api_key_id=body.parent_api_key_id,
             model_id=body.model_id,
-            mode=body.mode,
+            models=body.models,
+            usage_limit=body.usage_limit,
+            rate_limit=body.rate_limit,
+            expires_at=body.expires_at,
+            editor_provider_whitelist=body.editor_provider_whitelist,
+            selection_strategy=body.selection_strategy,
         )
     )
 

@@ -128,7 +128,6 @@ class AssignIssueReq(BaseModel):
     cli_name: str | None = None
     mode: str | None = None
     mode_label: str | None = None
-    mode_capability_snapshot: dict | None = None
     git_identity_id: str | None = None
     assignee_id: str | None = None
     # 创建任务弹框里的可编辑内容和任务类型；服务端仍按 issue 类型校验角色映射。
@@ -157,7 +156,6 @@ class ConfirmIssueReq(BaseModel):
     cli_name: str | None = None
     mode: str | None = None
     mode_label: str | None = None
-    mode_capability_snapshot: dict | None = None
     git_identity_id: str | None = None
     parent_api_key_id: int | None = None
     usage_limit: dict | None = None

@@ -460,6 +460,25 @@ def _task_reasoning_effort(task: Task) -> str:
     return str(snapshot["reasoning_effort"] or "") if "reasoning_effort" in snapshot else "medium"
 
 
+def _attach_resume_tag(req: dict, task: Task) -> None:
+    """给派发请求补上「续接原编辑器会话」的提示。
+
+    采用外部会话（环境会话「同步为任务」）的任务，原会话的 uuid 落在
+    ``Task.source_editor_session_id``。这个提示**不进 config_snapshot**——它只在建任务
+    当场的派发里有效（见 adopt 的免派发语义），所以任何时候**重新派发**（懒派发 /
+    恢复派发 / 运行时重启）都必须在这里从 Task 行重建，否则节点会开一个全新会话，
+    原上下文就丢了。没采用过的任务（该字段为空）原样不加。
+    """
+    thread = str(getattr(task, "source_editor_session_id", None) or "").strip()
+    if not thread:
+        return
+    tags = req.get("_session_tags")
+    if not isinstance(tags, dict):
+        tags = {}
+    tags["resume_thread_id"] = thread
+    req["_session_tags"] = tags
+
+
 # Bring-up steps in execution order, with the words the UI shows. Keyed by the
 # short form stored in ``mc_tasks.runtime_stage`` (see node_server.task_stage
 # ``stage_key``). ``index``/``total`` let the page render "2/4" without the
@@ -851,7 +870,8 @@ class TaskService:
             return None
         return await _task_detail(task)
 
-    async def create_task(self, user_id: str, req: dict, *, defer_dispatch: bool = False) -> dict:
+    async def create_task(self, user_id: str, req: dict, *, defer_dispatch: bool = False,
+                          no_dispatch: bool = False) -> dict:
         """Persist a task; mint its child key; start the runtime when enabled.
 
         The row is created first so the task is always visible even if the
@@ -978,7 +998,8 @@ class TaskService:
             sub_type=req.get("sub_type") or None,
             mode=(req.get("mode") or None),
             mode_label=(req.get("mode_label") or None),
-            mode_capability_snapshot=req.get("mode_capability_snapshot") or None,
+            # mode_capability_snapshot / environment_snapshot 只写不读，已废弃不再写
+            # （列留空无害；Tortoise 不删列）。
             # 创建时没让用户起名：content 非空即首条对话，直接由它补齐任务名；
             # content 为空则留给详情页首条消息补齐（send_task_message）。
             title=(_derive_task_title(content) or None),
@@ -1005,7 +1026,6 @@ class TaskService:
             # 真相源是 task principal 的 mcp_grants。ORM 字段留到 Phase 4 清理。
             skill_config=list(req.get("skill_config") or []) if isinstance(req.get("skill_config"), list) else [],
             plugin_config=list(req.get("plugin_config") or []) if isinstance(req.get("plugin_config"), list) else [],
-            environment_snapshot=req.get("environment") or None,
             source_editor_id=(req.get("extra") or {}).get("editor_id"),
             source_editor_session_id=req.get("editor_session_id"),
             expected_client_id=expected_client_id,
@@ -1135,6 +1155,21 @@ class TaskService:
         binding_link = await nodes_service.user_can_use_node(user_id, node_id)
         if binding_link is None:
             raise ValueError("node_forbidden")
+
+        if no_dispatch:
+            # 采用外部会话（环境会话「同步为任务」）的形态：任务行 + 子 Key +
+            # principal/grants 全部落库，但**不碰节点**——同步时什么动作都不做
+            # （用户口径），会话/工作区/运行时全部推迟到首条消息的懒派发
+            # （``_dispatch_persisted_task_runtime``），那时才带着 resume 标签去
+            # 续接原会话。这让「同步为任务」变成秒级操作，不等 clone/装资源。
+            # 节点授权校验（user_can_use_node，纯 DB）已经过了；节点在线的
+            # system-env 校验推迟到真正派发时（那边同款守卫），采用本身不要求节点在线。
+            logger.info("[user-platform] task {} created (no dispatch; adopted)", task.id)
+            result = await _task_detail(task)
+            if api_key_copy:
+                result["api_key"] = self._api_key_response(api_key_copy)
+            return result
+
         await self._require_system_env_allowed(node_id, req.get("env_mode"))
 
         if defer_dispatch:
@@ -2242,18 +2277,21 @@ class TaskService:
             client = get_local_node_client()
             if not client.enabled:
                 raise ValueError("node_server_unavailable")
-            # Resume before the availability check below rejects a parked key:
-            # finished/error disabled it, and a retried error task reaches here
-            # through start / first-message / the recovery worker.
-            await self._resume_task_api_key(current)
-            if not current.api_key_id:
-                raise ValueError("task_api_key_unavailable")
-
             from db import PostgresClient
 
-            key_row = await PostgresClient.get_api_key_by_id(int(current.api_key_id))
-            if not key_row or key_row.get("disabled") or not key_row.get("key"):
-                raise ValueError("task_api_key_unavailable")
+            # 无 Key 的采用任务（外部会话用它自己的登录态跑，见 create_task 的
+            # _allow_keyless_dispatch）也要能懒派发：只在「本来有 Key」时才强制它
+            # 仍可用——有 Key 却失效是真错误；从来没有 Key 是采用形态，不构建 llm，
+            # 节点用编辑器自己的登录态。
+            key_row = None
+            if current.api_key_id:
+                # Resume before the availability check rejects a parked key:
+                # finished/error disabled it, and a retried error task reaches here
+                # through start / first-message / the recovery worker.
+                await self._resume_task_api_key(current)
+                key_row = await PostgresClient.get_api_key_by_id(int(current.api_key_id))
+                if not key_row or key_row.get("disabled") or not key_row.get("key"):
+                    raise ValueError("task_api_key_unavailable")
 
             binding = await ProjectTask.filter(task_id=current.id).order_by("created_at").first()
             model_id = ""
@@ -2280,9 +2318,16 @@ class TaskService:
                 "_session_mcps": await self._principal_mcp_specs(current),
                 "_session_plugins": list(current.plugin_config or []),
             }
-            req["_session_llm"] = await self._task_llm_config(
-                req, current, str(key_row["key"])
-            )
+            if key_row is not None:
+                req["_session_llm"] = await self._task_llm_config(
+                    req, current, str(key_row["key"])
+                )
+            # 采用任务（外部会话「同步为任务」）的重派发：把「续接原编辑器会话」的
+            # 提示补回来。这个 tag 不落 config_snapshot（只在建任务当场的派发里有效），
+            # 所以采用免派发后，首条消息的懒派发必须从这里重建——否则节点会开一个
+            # 全新会话，原上下文丢失。workspace_mode 由下面的
+            # _apply_environment_workspace 从环境行补，无需在此重复。
+            _attach_resume_tag(req, current)
             # 诊断日志：恢复派发的模型值全貌（快照/激活/session.model/llm.model）。
             # 线上"任务跑错模型"或"停止后重发 403"先看这条：DB 里的值此刻是什么。
             _llm = req["_session_llm"] if isinstance(req["_session_llm"], dict) else {}

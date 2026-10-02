@@ -582,6 +582,7 @@ _SESSION_DDL = (
     " provider VARCHAR(64) NOT NULL,"
     " model VARCHAR(128) NOT NULL,"
     " mode VARCHAR(64) NOT NULL,"
+    " effort VARCHAR(16) NOT NULL DEFAULT '',"
     " status VARCHAR(32) NOT NULL,"
     " applied_revision INTEGER NOT NULL,"
     " effective_revision INTEGER NOT NULL,"
@@ -681,7 +682,7 @@ async def _fetch_ledger_row(env_id: str, session_id: str) -> dict | None:
         return None
     async with db_module.PostgresClient.pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT session_id, env_id, task_id, title, platform_name "
+            "SELECT session_id, env_id, task_id, title, platform_name, mode, effort "
             "FROM mc_ac_node_sessions WHERE session_id=$1 AND env_id=$2",
             session_id, env_id,
         )
@@ -1649,6 +1650,82 @@ def test_parse_editor_sessions_carries_the_title_column():
     assert "ccc" not in by_id                             # 别的项目被 workdir 筛掉
 
 
+def test_parse_editor_sessions_carries_mode_and_effort_columns():
+    """第 5/6 列是从会话记录读出的权限档与思考等级；思考等级归一（max→xhigh）。
+
+    这两个值同步为任务时用来预填任务参数（不让用户重选）。旧 4 列输出按空处理。
+    """
+    from user_platform.routes_nodes_files import _parse_editor_sessions as parse
+
+    stdout = (
+        "aaa\t1789000000\tD:\\code\\proj\t标题\tacceptEdits\thigh\n"
+        "bbb\t1789000001\tD:\\code\\proj\t标题\tbypassPermissions\tmax\n"   # max→xhigh
+        "ccc\t1789000002\tD:\\code\\proj\t标题\n"                          # 旧 4 列：都空
+    )
+    by_id = {r["session_id"]: r for r in parse(stdout, "D:/code/proj")}
+    assert by_id["aaa"]["mode"] == "acceptEdits"
+    assert by_id["aaa"]["effort"] == "high"
+    assert by_id["bbb"]["effort"] == "xhigh"       # claude 的 max 归一到平台词汇
+    assert by_id["ccc"]["mode"] == "" and by_id["ccc"]["effort"] == ""
+
+
+def test_normalize_effort_keeps_only_platform_vocabulary():
+    """思考等级只认 low/medium/high/xhigh；max→xhigh；其它（含空）→ 空。"""
+    from user_platform.routes_nodes_files import _normalize_effort
+
+    assert _normalize_effort("max") == "xhigh"
+    assert _normalize_effort("HIGH") == "high"
+    assert _normalize_effort("medium") == "medium"
+    assert _normalize_effort("bogus") == ""
+    assert _normalize_effort("") == ""
+
+
+@pytest.mark.asyncio
+async def test_sync_persists_mode_and_effort_from_the_node_scan(tortoise_db, monkeypatch):
+    """对账把扫描来的权限档/思考等级写进账本；空扫描值不覆盖已有值。
+
+    权限档复用账本已有的 mode 列（控制面派发时也写），思考等级是新列 effort。
+    两个都是「非空才写」——opencode 读不到/文件超限时留空，不该把用户已经看到的
+    档位抹掉。
+    """
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [
+        {"session_id": "s-1", "mode": "acceptEdits", "effort": "high"},
+        {"session_id": "s-2", "mode": "", "effort": ""},          # 读不到 → 不写
+    ])
+    await env_service.sync_environment_sessions(user_id, env["id"])
+
+    row1 = await _fetch_ledger_row(env["id"], "s-1")
+    assert row1["mode"] == "acceptEdits"
+    assert row1["effort"] == "high"
+    # 列表也把它们带出来（前端 adopt 弹框要预填）。
+    sessions, _ = await env_service._read_env_sessions(env["id"])
+    by_id = {s["session_id"]: s for s in sessions}
+    assert by_id["s-1"]["mode"] == "acceptEdits" and by_id["s-1"]["effort"] == "high"
+    assert by_id["s-2"]["mode"] == "" and by_id["s-2"]["effort"] == ""
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_blank_mode_when_the_scan_reports_none(tortoise_db, monkeypatch):
+    """第二次对账没读到权限档时，不能把第一次读到的抹成空。"""
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e")
+
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1", "mode": "plan", "effort": "low"}])
+    await env_service.sync_environment_sessions(user_id, env["id"])
+    # 第二次：扫描读不到（模拟文件超限/opencode），但行还在。
+    _patch_node_sessions(monkeypatch, [{"session_id": "s-1", "mode": "", "effort": ""}])
+    await env_service.sync_environment_sessions(user_id, env["id"])
+
+    row = await _fetch_ledger_row(env["id"], "s-1")
+    assert row["mode"] == "plan"          # 空扫描值没有覆盖
+    assert row["effort"] == "low"
+
+
 # ── 二次同步 = 采用成任务（adopt）───────────────────────────────────────────
 #
 # 第一段同步只搬元信息；要「编辑」某条会话必须给它平台身份（任务）。这里锁的是
@@ -1665,6 +1742,8 @@ class _FakeTaskService:
 
     def __init__(self):
         self.calls: list[tuple[dict, bool]] = []
+        # 每次 create_task 收到的 no_dispatch（adopt 免派发时是 True）。
+        self.no_dispatch_calls: list[bool] = []
         self.error: Exception | None = None
         # True = 返回 {"id": ""}（不落库）：模拟「create 成功但没带回 id」，
         # adopt 内部走 EnvironmentError 分支——那是释放抢占的另一条路径。
@@ -1676,8 +1755,9 @@ class _FakeTaskService:
         self.seeded.append((str(task_id), list(items)))
         return len(items)
 
-    async def create_task(self, user_id, req, *, defer_dispatch=False):
+    async def create_task(self, user_id, req, *, defer_dispatch=False, no_dispatch=False):
         self.calls.append((dict(req), defer_dispatch))
+        self.no_dispatch_calls.append(no_dispatch)
         if self.error is not None:
             raise self.error
         if self.empty_id:
@@ -1730,7 +1810,16 @@ async def _adopt_target(monkeypatch, *, with_project=True):
 
 @pytest.mark.asyncio
 async def test_adopt_creates_a_waiting_task_with_resume_hint(tortoise_db, monkeypatch):
-    """payload 形状：空 content、editor_session_id、续接 tag、项目归属、defer。"""
+    """采用 payload 形状：空 content、editor_session_id、**免派发**、参数从两边来。
+
+    与旧行为的两处关键变化（用户口径：同步时不做任何节点动作）：
+
+    * 不再 ``defer_dispatch=True`` —— 改走 ``no_dispatch=True``，采用零节点往返
+      （会话/工作区/运行时推迟到首条消息的懒派发）；
+    * 不再把 ``resume_thread_id`` 放进 create req —— 它不落 config_snapshot，
+      采用不派发就没用，改由懒派发从 ``source_editor_session_id`` 重建。
+    * 会话模式/思考等级从**账本**取（不进请求体）；父 Key/模型/限制由用户选（进 req）。
+    """
     owner, env, fake = await _adopt_target(monkeypatch)
 
     result = await env_service.adopt_environment_session(
@@ -1739,13 +1828,18 @@ async def test_adopt_creates_a_waiting_task_with_resume_hint(tortoise_db, monkey
     assert result["reused"] is False
     assert fake.calls, "create_task 没被调用"
     req, defer = fake.calls[0]
-    assert defer is True                       # 采用不跑首轮，等用户输入
+    assert defer is False                  # 采用不派发（no_dispatch 才是它的语义）
+    assert fake.no_dispatch_calls == [True]  # 零节点动作
     assert req["content"] == ""                # 空 = 交互式等待任务
     assert req["editor_session_id"] == "ext-1"
     assert req["env_id"] == env["id"]
     assert req["parent_api_key_id"] == 7
     assert req["model_id"] == "m-1"
-    assert req["_session_tags"]["resume_thread_id"] == "ext-1"   # 续接提示
+    # 续接提示不再进 create req（用不上了），但 editor_session_id 是它重建的来源。
+    assert "_session_tags" not in req
+    # 模式/思考等级由服务端从账本填，不接受请求体里传。
+    assert req["mode"] is None            # 账本该行没扫到权限档（_seed_session 不写）
+    assert req["reasoning_effort"] is None
     assert req["extra"]["project_id"]          # 进项目任务列表的钥匙
 
     # 账本行已回填真实任务 id —— 再点一次是幂等返回（列表据此决定行点击是
@@ -1754,6 +1848,80 @@ async def test_adopt_creates_a_waiting_task_with_resume_hint(tortoise_db, monkey
         owner, env["id"], "ext-1", parent_api_key_id=7
     )
     assert again == {"task_id": result["task_id"], "reused": True}
+    assert len(fake.calls) == 1            # 幂等：不重复建任务
+
+
+@pytest.mark.asyncio
+async def test_adopt_passes_user_params_and_reads_mode_effort_from_ledger(tortoise_db, monkeypatch):
+    """采用的两类参数各走各的：用户选的进请求，会话模式/思考等级从账本读。
+
+    权限档/思考等级是节点会话记录里读出来的（扫描时写进账本 mode/effort 列），
+    采用时**从账本取**、不由用户选、也不进请求体；父 Key/模型映射/限制则由用户选。
+    """
+    owner, env, fake = await _adopt_target(monkeypatch)
+    # 先让这条会话在账本里带上扫描来的 mode/effort（模拟同步时写入）。
+    _patch_node_sessions(monkeypatch, [{
+        "session_id": "ext-1", "title": "标题", "mode": "acceptEdits", "effort": "high",
+    }])
+    await env_service.sync_environment_sessions(owner, env["id"])
+
+    result = await env_service.adopt_environment_session(
+        owner, env["id"], "ext-1",
+        parent_api_key_id=7, model_id="m-1",
+        models=["m-1", "m-2"], usage_limit={"max_requests": 5},
+        rate_limit={"requests_per_minute": 10}, expires_at=1800000000,
+        editor_provider_whitelist=["claude"], selection_strategy="intelligent",
+    )
+    assert result["reused"] is False
+    req, _defer = fake.calls[0]
+    # 从账本读的两个参数
+    assert req["mode"] == "acceptEdits"
+    assert req["reasoning_effort"] == "high"
+    # 用户选的参数原样透传
+    assert req["models"] == ["m-1", "m-2"]
+    assert req["usage_limit"] == {"max_requests": 5}
+    assert req["rate_limit"] == {"requests_per_minute": 10}
+    assert req["expires_at"] == 1800000000
+    assert req["editor_provider_whitelist"] == ["claude"]
+    assert req["selection_strategy"] == "intelligent"
+
+
+@pytest.mark.asyncio
+async def test_redispatch_rebuilds_the_resume_thread_hint(tortoise_db):
+    """重派发（懒派发/恢复）从 Task.source_editor_session_id 重建 resume 提示。
+
+    这是「采用免派发」能成立的前提：resume 提示不落 config_snapshot，采用时不派发
+    就没机会下发它；首条消息懒派发时必须从 Task 行把它补回来，否则节点开新会话、
+    原上下文丢失。
+    """
+    from user_platform.models_task import Task
+    from user_platform.task_service import _attach_resume_tag
+
+    user_id = str(uuid.uuid4())
+    adopted = await Task.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), kind="develop",
+        title="t", content="", status="pending", provider="claude",
+        workspace_key=f"task_{uuid.uuid4().hex}",
+        source_editor_session_id="ext-uuid-1",
+    )
+    req: dict = {}
+    _attach_resume_tag(req, adopted)
+    assert req["_session_tags"]["resume_thread_id"] == "ext-uuid-1"
+
+    # 不是采用来的任务：不加提示。
+    plain = await Task.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), kind="develop",
+        title="t", content="", status="pending", provider="claude",
+        workspace_key=f"task_{uuid.uuid4().hex}",
+    )
+    req2: dict = {}
+    _attach_resume_tag(req2, plain)
+    assert "_session_tags" not in req2
+
+    # 已有 tags 时合并而不是覆盖（workspace_mode 等由别处补，不能被抹掉）。
+    req3: dict = {"_session_tags": {"workspace_mode": "worktree"}}
+    _attach_resume_tag(req3, adopted)
+    assert req3["_session_tags"] == {"workspace_mode": "worktree", "resume_thread_id": "ext-uuid-1"}
 
 
 @pytest.mark.asyncio

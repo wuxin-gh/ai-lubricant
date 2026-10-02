@@ -101,7 +101,6 @@ class CreateTaskReq(BaseModel):
     mode: str | None = None
     mode_label: str | None = None
     reasoning_effort: str | None = None
-    mode_capability_snapshot: dict | None = None
     task_role: str | None = None
     # Canonical Task key lineage. A runnable Task must choose a parent API Key;
     # a ``scope='task'`` child is minted from it and bound to this Task. Codex
@@ -111,11 +110,10 @@ class CreateTaskReq(BaseModel):
     usage_limit: dict | None = None
     expires_at: float | None = None
     # 子 Key 收窄参数，复用既有 api_keys 列（不加新 schema）。省略(None)=继承父级；
-    # model_whitelist 与 models 同源——既写 models_snapshot(运行态菜单)又收窄子 Key
-    # 的 model_whitelist，让这把 Key 真正只允许所选模型。editor_provider_whitelist
+    # models 既写 models_snapshot(运行态菜单)又收窄子 Key 的 model_whitelist
+    # （create_task 内部同源处理，不在请求体里重复声明）。editor_provider_whitelist
     # 由前端「可用编辑器」单选映射而来。rate_limit 不做父子约束（按单 Key 计数）。
     rate_limit: dict | None = None
-    model_whitelist: list[str] | None = None
     editor_provider_whitelist: list[str] | None = None
     selection_strategy: str | None = None
     expected_client_id: str | None = None

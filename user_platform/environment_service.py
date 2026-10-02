@@ -1000,7 +1000,7 @@ async def _read_env_sessions(
         )
         base = (
             "SELECT session_id, provider, status, updated_at, title, platform_name, "
-            " task_id, last_activity_at, model "
+            " task_id, last_activity_at, model, mode, effort "
             f"FROM mc_ac_node_sessions WHERE {where_sql} ORDER BY updated_at DESC"
         )
         if limit is None:
@@ -1035,6 +1035,10 @@ async def _read_env_sessions(
             "model": str(r["model"] or "").strip(),
             # 非空 = 这条已被二次同步成平台任务，页面据此决定行点击是跳转还是弹采用框。
             "task_id": str(r["task_id"] or "").strip(),
+            # 权限档/思考等级：从节点会话记录读出（同步为任务时预填任务参数，不让
+            # 用户重选）。opencode 读不到 → 空串，前端显示「编辑器默认」/「默认」。
+            "mode": str(r["mode"] or "").strip(),
+            "effort": str(r["effort"] or "").strip(),
         })
     return out, int(total or 0)
 
@@ -1106,6 +1110,11 @@ async def sync_environment_sessions(
             # 一条的时间），不是"行什么时候被碰的"（那是 updated_at，派发也会写）。
             # 列表页展示的就是它。节点没给（旧扫描命令）就留 NULL。
             title = _clean_session_title(str(item.get("title") or ""))
+            # 权限档/思考等级从会话记录读出（扫描命令的第 5/6 列）。与 platform_name
+            # 同一纪律：**只在非空时写，空值永不覆盖已有值**——空只说明这次没读到
+            # （opencode 读不到/文件超限），不代表会话真回到了默认。
+            mode_meta = str(item.get("mode") or "").strip()[:64]
+            effort = str(item.get("effort") or "").strip()[:16]
             try:
                 activity_epoch = int(item.get("updated_at") or 0)
             except (TypeError, ValueError):
@@ -1119,23 +1128,30 @@ async def sync_environment_sessions(
                 "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
                 " provider, model, mode, status, env_id, title, platform_name, "
                 " applied_revision, effective_revision, created_at, updated_at, "
-                " last_activity_at) "
-                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, $6, '', "
-                " 0, 0, $7, $7, $8) "
+                " last_activity_at, effort) "
+                "VALUES ($1, $2, $3, '', '', '', $4, '', $5, 'running', $6, $7, '', "
+                " 0, 0, $8, $8, $9, $10) "
                 "ON CONFLICT (session_id) DO UPDATE "
                 "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
-                "    title=EXCLUDED.title, status='running', updated_at=$7, "
-                "    last_activity_at=EXCLUDED.last_activity_at "
+                "    title=EXCLUDED.title, status='running', updated_at=$8, "
+                "    last_activity_at=EXCLUDED.last_activity_at, "
+                "    mode=CASE WHEN EXCLUDED.mode <> '' THEN EXCLUDED.mode "
+                "             ELSE mc_ac_node_sessions.mode END, "
+                "    effort=CASE WHEN EXCLUDED.effort <> '' THEN EXCLUDED.effort "
+                "              ELSE mc_ac_node_sessions.effort END "
                 "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
                 "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id "
                 "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title "
                 # 只有时间变新了也要写：同一会话持续在聊，标题/状态都没动，
                 # 不加这条对账就会把"最新活动时间"冻在第一次写入的那一刻。
                 "   OR mc_ac_node_sessions.last_activity_at IS DISTINCT "
-                "      FROM EXCLUDED.last_activity_at",
+                "      FROM EXCLUDED.last_activity_at "
+                # 权限档/思考等级变了才动（且只在非空时判，空扫描值不该触发重写）。
+                "   OR (EXCLUDED.mode <> '' AND mc_ac_node_sessions.mode IS DISTINCT FROM EXCLUDED.mode) "
+                "   OR (EXCLUDED.effort <> '' AND mc_ac_node_sessions.effort IS DISTINCT FROM EXCLUDED.effort)",
                 session_id, row.node_id, str(row.project_id or ""),
-                str(item.get("provider") or provider or ""), env_key, title, now,
-                activity,
+                str(item.get("provider") or provider or ""), mode_meta, env_key, title, now,
+                activity, effort,
             )
             changed += _affected(tag)
         # 库里有、节点上没有的 = 已经结束。只改状态，不删行。
@@ -1235,6 +1251,8 @@ async def sync_environment_session(
             )
         else:
             title = _clean_session_title(str(hit.get("title") or ""))
+            mode_meta = str(hit.get("mode") or "").strip()[:64]
+            effort = str(hit.get("effort") or "").strip()[:16]
             try:
                 activity_epoch = int(hit.get("updated_at") or 0)
             except (TypeError, ValueError):
@@ -1249,21 +1267,27 @@ async def sync_environment_session(
                 "(session_id, node_id, project_id, task_id, editor_id, editor_session_id, "
                 " provider, model, mode, status, env_id, title, platform_name, "
                 " applied_revision, effective_revision, created_at, updated_at, "
-                " last_activity_at) "
-                "VALUES ($1, $2, $3, '', '', '', $4, '', '', 'running', $5, $6, '', "
-                " 0, 0, $7, $7, $8) "
+                " last_activity_at, effort) "
+                "VALUES ($1, $2, $3, '', '', '', $4, '', $5, 'running', $6, $7, '', "
+                " 0, 0, $8, $8, $9, $10) "
                 "ON CONFLICT (session_id) DO UPDATE "
                 "SET env_id=EXCLUDED.env_id, provider=EXCLUDED.provider, "
-                "    title=EXCLUDED.title, status='running', updated_at=$7, "
-                "    last_activity_at=EXCLUDED.last_activity_at "
+                "    title=EXCLUDED.title, status='running', updated_at=$8, "
+                "    last_activity_at=EXCLUDED.last_activity_at, "
+                "    mode=CASE WHEN EXCLUDED.mode <> '' THEN EXCLUDED.mode "
+                "             ELSE mc_ac_node_sessions.mode END, "
+                "    effort=CASE WHEN EXCLUDED.effort <> '' THEN EXCLUDED.effort "
+                "              ELSE mc_ac_node_sessions.effort END "
                 "WHERE mc_ac_node_sessions.status IS DISTINCT FROM 'running' "
                 "   OR mc_ac_node_sessions.env_id IS DISTINCT FROM EXCLUDED.env_id "
                 "   OR mc_ac_node_sessions.title IS DISTINCT FROM EXCLUDED.title "
                 "   OR mc_ac_node_sessions.last_activity_at IS DISTINCT "
-                "      FROM EXCLUDED.last_activity_at",
+                "      FROM EXCLUDED.last_activity_at "
+                "   OR (EXCLUDED.mode <> '' AND mc_ac_node_sessions.mode IS DISTINCT FROM EXCLUDED.mode) "
+                "   OR (EXCLUDED.effort <> '' AND mc_ac_node_sessions.effort IS DISTINCT FROM EXCLUDED.effort)",
                 session_key, row.node_id, str(row.project_id or ""),
-                str(hit.get("provider") or provider or ""), env_key, title, now,
-                activity,
+                str(hit.get("provider") or provider or ""), mode_meta, env_key, title, now,
+                activity, effort,
             )
 
     # 内容副本：这一条会话的尾部一并入库，详情页「同步」按钮一次拿到状态 + 内容。
@@ -1659,7 +1683,12 @@ async def adopt_environment_session(
     *,
     parent_api_key_id: int | None = None,
     model_id: str | None = None,
-    mode: str | None = None,
+    models: list[str] | None = None,
+    usage_limit: dict | None = None,
+    rate_limit: dict | None = None,
+    expires_at: float | None = None,
+    editor_provider_whitelist: list[str] | None = None,
+    selection_strategy: str | None = None,
 ) -> dict:
     """二次同步：把一条外部编辑器会话**采用成平台任务**。
 
@@ -1667,22 +1696,22 @@ async def adopt_environment_session(
     成本，列表才有东西可看。要「编辑」某条会话就得给它一个平台身份：任务。任务
     才有 Key/模型/事件流/计费归属，也才会出现在项目任务列表里。
 
-    三条关键约束：
+    四条关键约束：
 
     1. **桥接 id 空间**。平台任务的 ledger session_id 就是 ``mc_tasks.id``，而扫上来
        的外部会话是编辑器自己的 uuid——两套 id。链接落在 ``Task.source_editor_session_id``
        （legacy-session 那条既有链路），账本 ``task_id`` 只是这一页的跳转缓存。
-    2. **续接原会话**。派发时带 ``_session_tags["resume_thread_id"]``，节点据此把
-       编辑器 thread 指回原会话；不带的话节点会开一个全新会话，上下文就丢了。
-       提示只在**建任务当场**的派发里有效（``_build_session`` 的 tags 来自请求，
-       不落 config_snapshot），所以这里不能用 defer 之外的懒派发。
-    3. **不跑首轮**。``content`` 留空——create_task 明确支持空内容的交互式等待任务
-       （派发后等用户在详情页输入）。把标题当 content 传进去会变成真的第一条消息，
-       采用一次就烧一轮。
-    4. **Key 与模型留空**。同步时不逼用户选 Key：没给父 Key 就走
+    2. **续接原会话**。``_session_tags["resume_thread_id"]`` 让节点把编辑器 thread
+       指回原会话。这个 tag **不落 config_snapshot**，所以采用**不做任何派发**
+       （``no_dispatch``，见 4）——续接的提示由首条消息的懒派发从
+       ``Task.source_editor_session_id`` 重建（见 ``_dispatch_persisted_task_runtime``）。
+    3. **不跑首轮**。``content`` 留空——create_task 明确支持空内容的交互式等待任务。
+       把标题当 content 传进去会变成真的第一条消息，采用一次就烧一轮。
+    4. **参数来源分两类**（用户口径）：会话模式（权限）与思考等级**从节点会话同步**
+       （账本 ``mode``/``effort`` 列，扫描时从会话记录读出），不进请求体；父 API Key、
+       模型映射列表、API Key 限制由**用户选择**，从请求体透传。没给父 Key 仍走
        ``_allow_keyless_dispatch``，平台不铸子 Key、不下发 llm 配置，节点上的编辑器
-       用它自己的登录态跑（外部目录档本来就是操作者自己的 HOME）。claude 的 llm
-       只走进程环境变量、绝不写 ``~/.claude``，所以用户在节点上直接开的对话不受影响。
+       用它自己的登录态跑。
 
     幂等：同一条会话重复采用返回同一个任务（先看账本 task_id，再看 Task 表，
     两处都命中不了才新建）；并发双击由账本上的原子抢占挡住，不会出现两个任务。
@@ -1705,7 +1734,8 @@ async def adopt_environment_session(
 
     async with PostgresClient.pool.acquire() as conn:
         ledger = await conn.fetchrow(
-            "SELECT session_id, provider, status, title, platform_name, task_id "
+            "SELECT session_id, provider, status, title, platform_name, task_id, "
+            " mode, effort "
             "FROM mc_ac_node_sessions WHERE session_id=$1 AND env_id=$2",
             session_key, env_key,
         )
@@ -1783,19 +1813,29 @@ async def adopt_environment_session(
                 "cli_name": provider,
                 "env_id": env_key,
                 "env_name": row.name,
-                "model_id": (model_id or None),
-                "mode": (mode or None),
+                # 会话模式（权限）/思考等级：**从节点会话同步来**（账本列），不由用户选。
+                "mode": str(ledger["mode"] or "").strip() or None,
+                "reasoning_effort": str(ledger["effort"] or "").strip() or None,
+                # 用户选的：父 Key / 模型映射列表 / 限制。
                 "parent_api_key_id": parent_api_key_id,
-                # 没选 Key 也要能同步：让 create_task 放行无 Key 派发（见其守卫）。
+                "model_id": (model_id or None),
+                "models": models if models else None,
+                "usage_limit": usage_limit,
+                "rate_limit": rate_limit,
+                "expires_at": expires_at,
+                "editor_provider_whitelist": editor_provider_whitelist,
+                "selection_strategy": selection_strategy,
+                # 没选 Key 也要能同步：让 create_task 放行无 Key（见其守卫）。
                 "_allow_keyless_dispatch": not parent_api_key_id,
                 "extra": {"project_id": str(row.project_id)},
-                # 外部会话 uuid —— 落 Task.source_editor_session_id，
-                # 也是 legacy-session 那条既有反查链路的键。
+                # 外部会话 uuid —— 落 Task.source_editor_session_id，既是 legacy-session
+                # 那条既有反查链路的键，也是懒派发时重建 resume_thread_id 的来源。
                 "editor_session_id": session_key,
-                # 续接提示：节点 runtime 用它把 provider thread 指回原会话。
-                "_session_tags": {"resume_thread_id": session_key},
             },
-            defer_dispatch=True,
+            # 采用**不做任何节点动作**：只入库成任务 + 设参数。会话/工作区/运行时
+            # 全部推迟到首条消息的懒派发，那时才带着（从 source_editor_session_id
+            # 重建的）resume 提示去续接原会话。让「同步为任务」秒级完成。
+            no_dispatch=True,
         )
         task_id = str(created.get("id") or created.get("task_id") or "").strip()
         if not task_id:
@@ -1849,14 +1889,33 @@ async def adopt_environment_sessions(
     *,
     parent_api_key_id: int | None = None,
     model_id: str | None = None,
-    mode: str | None = None,
+    models: list[str] | None = None,
+    usage_limit: dict | None = None,
+    rate_limit: dict | None = None,
+    expires_at: float | None = None,
+    editor_provider_whitelist: list[str] | None = None,
+    selection_strategy: str | None = None,
 ) -> dict:
     """批量二次同步：把选中的多条会话一次都采用成平台任务。
 
     逐条走 :func:`adopt_environment_session`（它自带幂等与抢占），一条失败不连累
     其余——用户勾了 10 条里有 1 条环境没绑项目，不该让另外 9 条白点。返回按
     ``adopted`` / ``failed`` 分组，页面据此决定 toast 的口吻。
+
+    参数一批共用：会话模式/思考等级仍逐条从各自会话的账本行读（不共用），
+    父 Key/模型/限制是用户在弹框里选的一次性选择。
     """
+    # 用户选的那批参数对整批一致；mode/effort 由每条会话各自的账本行决定。
+    params = {
+        "parent_api_key_id": parent_api_key_id,
+        "model_id": model_id,
+        "models": models,
+        "usage_limit": usage_limit,
+        "rate_limit": rate_limit,
+        "expires_at": expires_at,
+        "editor_provider_whitelist": editor_provider_whitelist,
+        "selection_strategy": selection_strategy,
+    }
     adopted: list[dict] = []
     failed: list[dict] = []
     for raw in session_ids or []:
@@ -1864,10 +1923,7 @@ async def adopt_environment_sessions(
         if not session_key:
             continue
         try:
-            result = await adopt_environment_session(
-                user_id, env_id, session_key,
-                parent_api_key_id=parent_api_key_id, model_id=model_id, mode=mode,
-            )
+            result = await adopt_environment_session(user_id, env_id, session_key, **params)
         except EnvironmentError as exc:
             failed.append({"session_id": session_key, "error": exc.message})
             continue
