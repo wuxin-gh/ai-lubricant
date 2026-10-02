@@ -225,12 +225,24 @@ class PgResultWriter:
 
     async def write(self, result: ScenarioResult, ctx: ExecutionContext) -> None:
         try:
+            # 首选：主服务 asyncpg 池（服务进程内）。独立脚本/测试没有池时
+            # 回退 Tortoise ORM（模型在 tasks/models.py，与 bootstrap DDL 同列），
+            # 保证「执行→落库→报告」链路在任何宿主都通（04 §2）。
             from db import PostgresClient  # 服务端进程内
-        except ImportError:
-            return
-        pool = getattr(PostgresClient, "pool", None)
-        if pool is None:
-            return
+
+            pool = getattr(PostgresClient, "pool", None)
+            if pool is not None:
+                await self._write_asyncpg(result, ctx, pool)
+            else:
+                await self._write_tortoise(result, ctx)
+        except Exception as exc:  # 落库失败不影响执行判定
+            import logging
+
+            logging.getLogger(__name__).warning("[engine] 结果落库失败：%s", exc)
+
+    async def _write_asyncpg(self, result: ScenarioResult, ctx: ExecutionContext, pool: Any) -> None:
+        from db import PostgresClient  # 局部 import：本方法作用域内也要用
+
         redactor = ctx.redactor()
         import uuid as _uuid
 
@@ -242,51 +254,83 @@ class PgResultWriter:
             return _uuid.UUID(value) if _is_uuid(value) else value
 
         run_scenario_id = self.run_scenario_id or str(_uuid.uuid4())
-        try:
-            async with pool.acquire() as conn:
-                if self.auto_create_tables:
-                    await conn.execute(_BOOTSTRAP_DDL)
+        async with pool.acquire() as conn:
+            if self.auto_create_tables:
+                await conn.execute(_BOOTSTRAP_DDL)
+            await conn.execute(
+                """
+                INSERT INTO mc_test_run_scenario
+                    (id, run_id, scenario_id, case_refs, exec_mode, status, failure_kind, duration_ms, dataset_row)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+                """,
+                uid(run_scenario_id),
+                uid(self.run_id) if self.run_id else None,
+                str(result.scenario_id),
+                jb(ctx.case_refs or []),
+                ctx.exec_mode,
+                result.status,
+                None,
+                result.duration_ms,
+                jb(ctx.dataset_row),
+            )
+            for step in result.steps:
                 await conn.execute(
                     """
-                    INSERT INTO mc_test_run_scenario
-                        (id, run_id, scenario_id, case_refs, exec_mode, status, failure_kind, duration_ms, dataset_row)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+                    INSERT INTO mc_test_step_result
+                        (run_scenario_id, step_key, seq, type, status, attempt,
+                         expected, actual, diff, duration_ms, checks, evidence)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12::jsonb)
                     """,
                     uid(run_scenario_id),
-                    uid(self.run_id) if self.run_id else None,
-                    str(result.scenario_id),
-                    jb(ctx.case_refs or []),
-                    ctx.exec_mode,
-                    result.status,
-                    None,
-                    result.duration_ms,
-                    jb(ctx.dataset_row),
+                    step.step_key,
+                    str(step.seq),
+                    step.type,
+                    step.status,
+                    step.attempt,
+                    jb(step.expected),
+                    jb(step.actual),
+                    jb(step.diff),
+                    step.duration_ms,
+                    jb(step.checks),
+                    jb(step.evidence),
                 )
-                for step in result.steps:
-                    await conn.execute(
-                        """
-                        INSERT INTO mc_test_step_result
-                            (run_scenario_id, step_key, seq, type, status, attempt,
-                             expected, actual, diff, duration_ms, checks, evidence)
-                        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12::jsonb)
-                        """,
-                        uid(run_scenario_id),
-                        step.step_key,
-                        str(step.seq),
-                        step.type,
-                        step.status,
-                        step.attempt,
-                        jb(step.expected),
-                        jb(step.actual),
-                        jb(step.diff),
-                        step.duration_ms,
-                        jb(step.checks),
-                        jb(step.evidence),
-                    )
-        except Exception as exc:  # 落库失败不影响执行判定
-            import logging
 
-            logging.getLogger(__name__).warning("[engine] 结果落库失败：%s", exc)
+    async def _write_tortoise(self, result: ScenarioResult, ctx: ExecutionContext) -> None:
+        """Tortoise 回退：写 tasks/models.py 的 TestRunScenario/TestStepResult。"""
+        import uuid as _uuid
+
+        from ..tasks.models import TestRunScenario, TestStepResult
+
+        run_scenario_id = self.run_scenario_id or str(_uuid.uuid4())
+        # run_id 列 NOT NULL——无 run 归属时用哨兵 UUID（独立调试执行场景）。
+        run_uuid = (
+            _uuid.UUID(str(self.run_id))
+            if self.run_id and _is_uuid(str(self.run_id))
+            else _uuid.UUID(int=0)
+        )
+        await TestRunScenario.create(
+            id=run_scenario_id if _is_uuid(run_scenario_id) else _uuid.uuid4(),
+            run_id=run_uuid,
+            scenario_id=str(result.scenario_id),
+            case_refs=list(ctx.case_refs or []),
+            exec_mode=ctx.exec_mode,
+            status=result.status,
+            duration_ms=result.duration_ms,
+            dataset_row=ctx.dataset_row or {},
+        )
+        for step in result.steps:
+            await TestStepResult.create(
+                run_scenario_id=run_scenario_id if _is_uuid(run_scenario_id) else None,
+                step_key=step.step_key,
+                seq=str(step.seq),
+                type=step.type,
+                status=step.status,
+                attempt=step.attempt,
+                expected=step.expected if isinstance(step.expected, (dict, list)) else {"value": step.expected},
+                actual=step.actual if isinstance(step.actual, (dict, list)) else {"value": step.actual},
+                diff=step.diff if isinstance(step.diff, (dict, list)) else {"value": step.diff},
+                duration_ms=step.duration_ms,
+            )
 
 
 def _is_uuid(value: Any) -> bool:

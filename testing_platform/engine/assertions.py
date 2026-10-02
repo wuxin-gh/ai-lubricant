@@ -351,11 +351,13 @@ def _assert_json_path(actual: Any, params: dict) -> AssertionResult:
     if not found:
         return bad("字段不存在")
 
-    if operator == "eq":
+    # design §19.6 契约用 "equals"/"not_equals"，代码历史用 "eq"/"ne"——
+    # 两者都接受（等价别名），以文档词表为准（AI 生成按文档写）。
+    if operator in ("eq", "equals"):
         if _eq(value, expected):
             return AssertionResult.ok("json_path", value, expected)
         return bad("值不相等", {"path": path, "expected": expected, "actual": value})
-    if operator == "ne":
+    if operator in ("ne", "not_equals"):
         if not _eq(value, expected):
             return AssertionResult.ok("json_path", value, expected)
         return bad("值不应相等", {"path": path, "expected": expected, "actual": value})
