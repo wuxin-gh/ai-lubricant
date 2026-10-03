@@ -137,6 +137,13 @@ IMPLEMENTED = {
     "project.release.list",
     "project.release.diff",
     "project.graph.query",
+    # 阶段 2：双轨数据源 + 用例扫描（test-project-definition.md §八/§九）
+    "project.code.graph",
+    "source.fetch",
+    "source.list_raw",
+    "source.adapters",
+    "case.scan",
+    "knowledge.put",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。

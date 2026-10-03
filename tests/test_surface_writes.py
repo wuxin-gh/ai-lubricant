@@ -82,13 +82,19 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
     "project.source.update": "write",
     "project.source.delete": "write",
     "project.release.create": "write",
+    # 阶段 2：双轨数据源 + 用例扫描
+    "source.fetch": "write",
+    "case.scan": "write",
+    "knowledge.put": "write",
 }
 
 #: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3
 #: + 本轮前端缺口 4（question.list / case.scenarios / case.unlink_scenario / case.tags）
 #: + 测试项目域 19（project.* / git.* / source.* / code.* / release.* / graph.query）
-#: = 90（能力面当前真实边界）。
-EXPECTED_TOTAL = 90
+#: + 阶段 2 双轨数据源 6（project.code.graph / source.fetch / source.list_raw /
+#:   source.adapters / case.scan / knowledge.put）
+#: = 96（能力面当前真实边界）。
+EXPECTED_TOTAL = 96
 
 
 @pytest_asyncio.fixture

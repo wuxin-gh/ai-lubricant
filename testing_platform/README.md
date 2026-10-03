@@ -21,7 +21,7 @@
 testing_platform/
 ├── projects/     # 测试项目（整个项目维度的独立实体；git 配置 + 代码快照）
 ├── engine/       # 确定性执行引擎（场景→步骤→断言→结果）
-├── knowledge/    # 知识摄取（Graphify → 映射 → 幂等入库）
+├── knowledge/    # 知识摄取（Graphify + 双轨源 L1/L2 + 用例扫描 + agent 落地）
 ├── assets/       # 资产模型（用例/场景/步骤/标签）+ PG 场景加载器
 ├── quality/      # 校验器（脚本创建准则的机器强制）
 ├── surface/      # 能力面（工具方法 + MCP + HTTP 骨架）

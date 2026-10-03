@@ -138,9 +138,17 @@ from ..engine import (
     default_tool_registry,
 )
 from ..knowledge import (
+    BUILTIN_ADAPTERS,
+    CaseScanError,
     GraphifyAdapter,
     GraphifyNotInstalled,
+    KnowledgePutError,
+    SourceFetchError,
+    fetch_file as knowledge_fetch_file,
+    ingest_raw as knowledge_ingest_raw,
     list_items as knowledge_list_items,
+    put_items as knowledge_put_items,
+    scan_cases as knowledge_scan_cases,
 )
 from ..projects import (
     GIT_REF_TYPES,
@@ -169,6 +177,7 @@ from ..projects import (
     list_projects,
     list_releases,
     list_sources,
+    mark_source_synced,
     sync_all,
     update_git,
     update_project,
@@ -373,6 +382,8 @@ def _translate_error(exc: BaseException) -> MethodError:
     if isinstance(exc, ReportNotFoundError):
         return MethodError(str(exc), code="not_found")
     if isinstance(exc, AssetValidationError):  # ValueError 子类，含枚举越界/缺必填
+        return MethodError(str(exc), code="invalid_request")
+    if isinstance(exc, (SourceFetchError, CaseScanError, KnowledgePutError)):
         return MethodError(str(exc), code="invalid_request")
     if isinstance(exc, GraphifyNotInstalled):
         return MethodError(str(exc), code="extractor_unavailable")
@@ -744,6 +755,12 @@ async def script_validate(params: Mapping[str, Any]) -> ValidationResult:
             "dataset_id": {"type": "string"},
             "confirm_ref": {"type": "object", "description": "确认依据（question_id/文档/调试记录）"},
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "module": {"type": "string", "description": "所属模块（design §20.1）"},
+            "feature": {"type": "string", "description": "功能点"},
+            "test_type": {
+                "type": "string",
+                "enum": ["smoke", "functional", "boundary", "exception", "permission", "security", "compatibility"],
+            },
             "automation_status": {
                 "type": "string",
                 "enum": ["not_automated", "in_progress", "automated", "broken"],
@@ -770,6 +787,9 @@ async def case_create(params: Mapping[str, Any]) -> dict:
         dataset_id=params.get("dataset_id"),
         confirm_ref=params.get("confirm_ref"),
         priority=params.get("priority"),
+        module=params.get("module"),
+        feature=params.get("feature"),
+        test_type=params.get("test_type"),
         automation_status=params.get("automation_status", "not_automated"),
         status=params.get("status", "draft"),
     )
@@ -788,6 +808,9 @@ def _case_document(case: Any) -> dict:
         "confirm_source": case.confirm_source,
         "confirm_ref": dict(case.confirm_ref or {}),
         "priority": case.priority,
+        "module": case.module,
+        "feature": case.feature,
+        "test_type": case.test_type,
         "automation_status": case.automation_status,
         "status": case.status,
         "version": case.version,
@@ -2055,6 +2078,272 @@ def _anchor_reliability(row: Any) -> str:
         return "candidate"
     # 无 provenance 标记：Graphify 抽取的锚点默认 confirmed
     return "confirmed"
+
+
+# ── source.fetch —— 拉源内容进 L1（写，双轨）────────────────────
+@register_method(
+    "source.fetch",
+    kind="write",
+    description="**双轨数据源入口**：A 轨（builtin）给 path，平台确定性解析（json/csv/excel/word/xmind/text）；"
+                "B 轨（agent）由 agent 自己取内容后用 ingest_raw 把 bytes 交回。一律落 L1 原始层（幂等按 content_hash）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "source_id": {"type": "string", "description": "源配置 UUID（可空）"},
+            "kind": {"type": "string", "description": "product|tech|test（默认 product）"},
+            "adapter": {"type": "string", "enum": ["builtin", "agent"]},
+            "adapter_type": {"type": "string", "description": "excel|csv|json|jsonl|word|markdown|xmind|text|feishu|..."},
+            "path": {"type": "string", "description": "A 轨：服务端可见的文件路径"},
+            "content_base64": {"type": "string", "description": "B 轨：agent 取回的内容（base64）"},
+            "locator": {"type": "string", "description": "B 轨内容来源描述（URL/文档 id）"},
+            "title": {"type": "string"},
+        },
+        "required": ["project_id", "adapter", "adapter_type"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "content_hash": {"type": "string"}}},
+)
+async def source_fetch(params: Mapping[str, Any]) -> dict:
+    """A 轨文件 → :func:`fetch_file`；B 轨 agent 内容 → :func:`ingest_raw`。"""
+    import base64 as _b64
+
+    adapter = params["adapter"]
+    common = {
+        "project_id": params["project_id"],
+        "source_id": params.get("source_id"),
+        "kind": params.get("kind", "product"),
+        "adapter": adapter,
+        "adapter_type": params["adapter_type"],
+        "title": params.get("title"),
+        "provenance": {"via": "source.fetch", "adapter": adapter},
+    }
+    if adapter == "builtin":
+        path = params.get("path")
+        if not path:
+            raise MethodParamError("A 轨（builtin）必须给 path")
+        return await knowledge_fetch_file(
+            project_id=common["project_id"],
+            source_id=common["source_id"],
+            kind=common["kind"],
+            adapter_type=common["adapter_type"],
+            path=str(path),
+            title=params.get("title"),
+            provenance=common["provenance"],
+        )
+    # B 轨：agent 取内容，平台只负责落 L1
+    raw_b64 = params.get("content_base64")
+    if not raw_b64:
+        raise MethodParamError("B 轨（agent）必须给 content_base64（agent 自己取回内容再交进来）")
+    try:
+        data = _b64.b64decode(str(raw_b64), validate=False)
+    except (ValueError, TypeError) as exc:
+        raise MethodParamError(f"content_base64 解码失败：{exc}") from exc
+    return await knowledge_ingest_raw(
+        **{k: v for k, v in common.items() if k != "adapter"},
+        adapter="agent",
+        data=data,
+        locator=params.get("locator"),
+    )
+
+
+# ── case.scan —— 扫描用例源 → mc_test_case（写，确定性）──────────
+@register_method(
+    "case.scan",
+    kind="write",
+    description="**用例扫描**：读一份 L1 raw，确定性抽出用例并 upsert ``mc_test_case``。"
+                "列映射可按源配（config.column_map），中英列名自动识别；幂等键 (source_id, external_key)。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "raw_id": {"type": "string", "description": "mc_knowledge_raw UUID"},
+            "project_id": {"type": "string"},
+            "created_by": {"type": "string", "description": "用例责任人 UUID（确认门）"},
+            "column_map": {
+                "type": "object",
+                "description": "列名→规范字段映射（{\"用例标题\": \"title\", \"预期结果\": \"expected\"}）",
+            },
+        },
+        "required": ["raw_id", "project_id", "created_by"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"extracted": {"type": "integer"}, "created": {"type": "integer"},
+                       "updated": {"type": "integer"}, "unchanged": {"type": "integer"}},
+    },
+)
+async def case_scan(params: Mapping[str, Any]) -> dict:
+    return await knowledge_scan_cases(
+        raw_id=params["raw_id"],
+        project_id=params["project_id"],
+        column_map=params.get("column_map"),
+        created_by=params["created_by"],
+    )
+
+
+# ── source.list_raw —— 列 L1 原始快照（读）───────────────────────
+@register_method(
+    "source.list_raw",
+    kind="read",
+    description="列 L1 原始层快照（可按 source_id/kind 收窄），看每份内容的 hash/大小/解析情况。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "source_id": {"type": "string"},
+            "kind": {"type": "string", "description": "product|tech|test"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def source_list_raw(params: Mapping[str, Any]) -> dict:
+    from ..knowledge.models import KnowledgeRaw
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    qs = KnowledgeRaw.filter(project_id=project_id)
+    if params.get("source_id"):
+        qs = qs.filter(source_id=_uuid_of(params["source_id"], field_name="source_id"))
+    if params.get("kind"):
+        qs = qs.filter(kind=params["kind"])
+    rows = await qs.order_by("-fetched_at")
+    return {"items": [_raw_document(row) for row in rows], "count": len(rows)}
+
+
+def _raw_document(row: Any) -> dict:
+    """L1 raw 行 → 文档（大字段 content/content_text 不回传，只给摘要）。"""
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "source_id": str(row.source_id) if row.source_id else None,
+        "kind": row.kind,
+        "adapter": row.adapter,
+        "adapter_type": row.adapter_type,
+        "locator": row.locator,
+        "title": row.title,
+        "media_type": row.media_type,
+        "byte_size": row.byte_size,
+        "content_hash": row.content_hash,
+        "version": row.version,
+        "status": row.status,
+        "fetched_at": _iso(row.fetched_at),
+    }
+
+
+# ── knowledge.put —— agent 解析产物落 L2（写，B 轨落地）───────────
+@register_method(
+    "knowledge.put",
+    kind="write",
+    description="**B 轨落地**：agent 解析出的知识条目写进 L2（mc_knowledge_item），过锚点闸 + 可测闸。"
+                "AI 产出一律 status=candidate、置信度钳到 0.95——升 confirmed 需人工确认（AI 不裁判）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "source_id": {"type": "string", "description": "来源的 mc_test_project_source UUID（可空）"},
+            "raw_id": {"type": "string", "description": "内容出自哪份 L1 raw（写进 provenance）"},
+            "agent": {"type": "string", "description": "产出者标识（dsh / analyst 工作流…）"},
+            "items": {
+                "type": "array",
+                "description": "[{kind, key, title?, content, confidence?, anchors?:[{path,symbol,kind}], links?:[{to_kind,to_key,relation}]}]",
+            },
+        },
+        "required": ["project_id", "items"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"count": {"type": "integer"}, "created": {"type": "integer"},
+                       "gated": {"type": "array"}},
+    },
+)
+async def knowledge_put(params: Mapping[str, Any]) -> dict:
+    """agent 产出 → :func:`put_items`（幂等键 ``(project_id, kind, key)``）。"""
+    prov: dict[str, Any] = {}
+    if params.get("raw_id"):
+        prov["raw_id"] = str(params["raw_id"])
+    return await knowledge_put_items(
+        project_id=params["project_id"],
+        items=list(params["items"]),
+        source_id=params.get("source_id"),
+        provenance=prov or None,
+        agent=params.get("agent"),
+    )
+
+
+# ── source.adapters —— 列内置适配器（读，前端表单用）──────────────
+@register_method(
+    "source.adapters",
+    kind="read",
+    description="列 A 轨内置适配器支持的格式（B 轨不解析，由 agent 自取），供前端源配置表单选项。",
+    params_schema={"type": "object", "properties": {}},
+    returns_schema={"type": "object", "properties": {"builtin": {"type": "array"}}},
+)
+async def source_adapters(params: Mapping[str, Any]) -> dict:
+    return {
+        "builtin": sorted({k: v for k, v in BUILTIN_ADAPTERS.items()}.keys()),
+        "case_capable": ["excel", "csv", "json", "jsonl", "xmind"],
+        "agent_note": "B 轨（adapter=agent）平台不写解析器；source.fetch 只收 agent 取回的内容，"
+                      "解析后用 knowledge.put 落地（过锚点闸+可测闸）",
+    }
+
+
+# ── project.code.graph —— 代码源 → 图谱（execute，确定性全链路）────
+@register_method(
+    "project.code.graph",
+    kind="execute",
+    description="**图谱初始化/更新**：拉快照（幂等）→ Graphify 抽取 → 幂等入 mc_knowledge_* → 回写源水位。"
+                "这是「初始化图谱 / 更新图谱」的实现，全程确定性不调 LLM。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "git_id": {"type": "string", "description": "git 配置 UUID"},
+            "source_id": {"type": "string", "description": "关联的 code 源配置 UUID（可空，用于回写水位）"},
+            "venv": {"type": "string", "description": "隔离 Graphify venv（缺省读 GRAPHIFY_VENV）"},
+            "dry_run": {"type": "boolean", "description": "只抽取不落库"},
+        },
+        "required": ["git_id"],
+    },
+    returns_schema={"type": "object", "properties": {"anchors": {"type": "integer"}, "edges": {"type": "integer"}}},
+)
+async def project_code_graph(params: Mapping[str, Any]) -> dict:
+    """clone/fetch → Graphify → upsert → 回写 last_synced_at。"""
+    snap = await init_snapshot(params["git_id"])
+    git = await get_git(_uuid_of(params["git_id"], field_name="git_id"))
+
+    adapter = GraphifyAdapter(venv=params.get("venv"))
+    extraction = await adapter.run(snap["path"])
+    summary: dict[str, Any] = {
+        "project_id": snap["project_id"],
+        "git_id": str(git.id),
+        "repo_url": git.repo_url,
+        "snapshot_path": snap["path"],
+        "commit": snap["commit"],
+        "fresh_clone": snap["fresh_clone"],
+        "extractor_version": extraction.version,
+        "duration_s": extraction.duration_s,
+        "nodes": len(extraction.nodes),
+        "anchors": extraction.graph.anchor_count,
+        "edges": len(extraction.edges),
+        "dropped_edges": extraction.graph.dropped_edges,
+        "persisted": False,
+    }
+    if params.get("dry_run"):
+        return summary
+
+    stats = await adapter.upsert(snap["project_id"], extraction.nodes, extraction.edges)
+    summary["persisted"] = True
+    summary["stats"] = {
+        "created": stats.created, "updated": stats.updated,
+        "unchanged": stats.unchanged, "edges_dropped": stats.edges_dropped,
+        "idempotent_rerun": stats.is_idempotent_rerun,
+    }
+    if params.get("source_id"):
+        # 回写 code 源的同步水位（供图谱新鲜度/stale 判定）
+        await mark_source_synced(params["source_id"], result={
+            "git_id": str(git.id), "commit": snap["commit"],
+            "anchors": summary["anchors"], "edges": summary["edges"],
+            "extractor_version": extraction.version,
+        })
+    return summary
 
 
 # ════════════════════════════════════════════════════════════════

@@ -22,6 +22,13 @@ from .adapter import (
     ParsedGraph,
     UpsertStats,
 )
+from .case_scan import CaseScanError, extract_cases, scan_cases
+from .agent_ingest import (
+    AGENT_CONFIDENCE_CAP,
+    KnowledgePutError,
+    check_testability,
+    put_items,
+)
 from .graphify_runner import GraphifyNotInstalled, GraphifyRunner
 from .models import (
     DDL,
@@ -32,13 +39,24 @@ from .models import (
     KnowledgeAnchor,
     KnowledgeEdge,
     KnowledgeItem,
+    KnowledgeRaw,
     KnowledgeSource,
     TestProfile,
     create_tables_via_pg,
 )
 from .service import create_source, get_source, list_anchors, list_items, list_sources
+from .source_fetch import (
+    BUILTIN_ADAPTERS,
+    SourceFetchError,
+    fetch_file,
+    ingest_raw,
+    resolve_adapter_type,
+)
 
 __all__ = [
+    "AGENT_CONFIDENCE_CAP",
+    "BUILTIN_ADAPTERS",
+    "CaseScanError",
     "DDL",
     "ExtractionResult",
     "GraphifyAdapter",
@@ -51,17 +69,27 @@ __all__ = [
     "KnowledgeAnchor",
     "KnowledgeEdge",
     "KnowledgeItem",
+    "KnowledgePutError",
+    "KnowledgeRaw",
     "KnowledgeSource",
     "MappedEdge",
     "MappedNode",
     "NodeIdentity",
     "ParsedGraph",
+    "SourceFetchError",
     "TestProfile",
     "UpsertStats",
+    "check_testability",
     "create_source",
     "create_tables_via_pg",
+    "extract_cases",
+    "fetch_file",
     "get_source",
+    "ingest_raw",
     "list_anchors",
     "list_items",
     "list_sources",
+    "put_items",
+    "resolve_adapter_type",
+    "scan_cases",
 ]

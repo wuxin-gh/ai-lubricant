@@ -100,6 +100,29 @@ DDL = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS mc_knowledge_raw (
+        id           UUID PRIMARY KEY,
+        project_id   UUID         NOT NULL,
+        source_id    UUID,
+        kind         VARCHAR(16)  NOT NULL DEFAULT 'product',
+        adapter      VARCHAR(16)  NOT NULL DEFAULT 'builtin',
+        adapter_type VARCHAR(32)  NOT NULL DEFAULT 'custom',
+        locator      VARCHAR(512),
+        title        VARCHAR(512),
+        content      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        content_text TEXT,
+        media_type   VARCHAR(128),
+        byte_size    INTEGER      NOT NULL DEFAULT 0,
+        content_hash VARCHAR(64)  NOT NULL,
+        provenance   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        version      INTEGER      NOT NULL DEFAULT 1,
+        status       VARCHAR(16)  NOT NULL DEFAULT 'active',
+        fetched_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, source_id, content_hash)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS mc_test_profile (
         id               UUID PRIMARY KEY,
         project_id       UUID NOT NULL,
@@ -126,6 +149,9 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_knowledge_edge_from     ON mc_knowledge_edge(from_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_edge_to       ON mc_knowledge_edge(to_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_edge_relation ON mc_knowledge_edge(relation)",
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_raw_project  ON mc_knowledge_raw(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_raw_source   ON mc_knowledge_raw(source_id)",
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_raw_hash     ON mc_knowledge_raw(content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_test_profile_project   ON mc_test_profile(project_id)",
 ]
 
@@ -180,6 +206,46 @@ class KnowledgeSource(Model):
         app = "testing_platform"
         table = "mc_knowledge_source"
         indexes = (("project_id",), ("kind",), ("source_type",))
+
+
+class KnowledgeRaw(Model):
+    """L1 raw layer — immutable source snapshot + provenance (09 §2).
+
+    The *first* layer: whatever a source adapter pulled, verbatim, before any
+    parsing. Immutable by design — a new version is a **new row** (keyed on
+    ``(project_id, source_id, content_hash)``), so re-fetching identical content
+    is idempotent while changed content appends.
+
+    ``content`` holds structured payloads (JSON), ``content_text`` holds plain
+    text (markdown/csv/PRD prose). Small text lives in the DB; large binaries
+    stay in object storage with ``locator``/``media_type`` describing them —
+    the §12 #3 decision, applied per-row rather than as two code paths.
+    """
+
+    id = fields.UUIDField(pk=True)
+    project_id = fields.UUIDField()
+    source_id = fields.UUIDField(null=True)  # → mc_test_project_source
+    kind = fields.CharField(max_length=16, default="product")  # product|tech|test
+    adapter = fields.CharField(max_length=16, default="builtin")  # builtin|agent
+    adapter_type = fields.CharField(max_length=32, default="custom")
+    locator = fields.CharField(max_length=512, null=True)  # file path / URL / doc id
+    title = fields.CharField(max_length=512, null=True)
+    content = fields.JSONField(default=dict)
+    content_text = fields.TextField(null=True)
+    media_type = fields.CharField(max_length=128, null=True)
+    byte_size = fields.IntField(default=0)
+    content_hash = fields.CharField(max_length=64)
+    provenance = fields.JSONField(default=dict)
+    version = fields.IntField(default=1)
+    status = fields.CharField(max_length=16, default="active")  # active|superseded|archived
+    fetched_at = fields.DatetimeField(auto_now_add=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_knowledge_raw"
+        unique_together = (("project_id", "source_id", "content_hash"),)
+        indexes = (("project_id",), ("source_id",), ("content_hash",))
 
 
 class KnowledgeItem(Model):

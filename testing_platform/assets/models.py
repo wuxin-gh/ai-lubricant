@@ -107,6 +107,9 @@ DDL = [
         confirm_source    VARCHAR(32)  NOT NULL,
         confirm_ref       JSONB        NOT NULL DEFAULT '{}'::jsonb,
         priority          VARCHAR(8),
+        module            VARCHAR(128),
+        feature           VARCHAR(128),
+        test_type         VARCHAR(32),
         automation_status VARCHAR(32)  NOT NULL DEFAULT 'not_automated',
         status            VARCHAR(32)  NOT NULL DEFAULT 'draft',
         version           INTEGER      NOT NULL DEFAULT 1,
@@ -333,6 +336,15 @@ TAG_CATEGORIES: tuple[str, ...] = ("purpose", "priority", "module", "type")
 #: ``mc_test_case.confirm_source`` 枚举（§2，创建依据，必填）
 CASE_CONFIRM_SOURCES: tuple[str, ...] = ("debug", "doc", "user_confirm")
 
+#: ``mc_test_case.priority`` 枚举（design §20.1）
+CASE_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
+
+#: ``mc_test_case.test_type`` 测试类型（design §20.1）
+CASE_TEST_TYPES: tuple[str, ...] = (
+    "smoke", "functional", "boundary", "exception", "permission",
+    "security", "compatibility",
+)
+
 #: ``mc_test_case.status`` 状态机（§2）
 CASE_STATUSES: tuple[str, ...] = (
     "draft",
@@ -483,6 +495,9 @@ class TestCase(Model):
     confirm_source = fields.CharField(max_length=32)  # debug|doc|user_confirm（必填）
     confirm_ref = fields.JSONField(default=dict)  # question_id / 文档 / 调试记录
     priority = fields.CharField(max_length=8, null=True)  # P0-P3
+    module = fields.CharField(max_length=128, null=True)  # 所属模块（§20.1 用例字段补充）
+    feature = fields.CharField(max_length=128, null=True)  # 功能点
+    test_type = fields.CharField(max_length=32, null=True)  # 冒烟/功能/边界/异常/权限/安全/兼容
     automation_status = fields.CharField(max_length=32, default="not_automated")
     status = fields.CharField(max_length=32, default="draft")
     version = fields.IntField(default=1)

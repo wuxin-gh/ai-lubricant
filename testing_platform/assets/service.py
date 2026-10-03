@@ -28,7 +28,9 @@ from tortoise.exceptions import DoesNotExist
 from .models import (
     CASE_AUTOMATION_STATUSES,
     CASE_CONFIRM_SOURCES,
+    CASE_PRIORITIES,
     CASE_STATUSES,
+    CASE_TEST_TYPES,
     CHANGE_ENTITY_TYPES,
     CUSTOM_TOOL_SCOPES,
     CUSTOM_TOOL_STATUSES,
@@ -180,6 +182,9 @@ async def create_case(
     dataset_id: Optional[Any] = None,
     confirm_ref: Optional[Mapping[str, Any]] = None,
     priority: Optional[str] = None,
+    module: Optional[str] = None,
+    feature: Optional[str] = None,
+    test_type: Optional[str] = None,
     automation_status: str = "not_automated",
     status: str = "draft",
 ) -> TestCase:
@@ -201,7 +206,14 @@ async def create_case(
             confirm_source, CASE_CONFIRM_SOURCES, field="confirm_source", required=True
         ),
         confirm_ref=dict(confirm_ref or {}),
-        priority=priority,
+        priority=_validate_enum(priority, CASE_PRIORITIES, field="priority", required=False)
+        if priority is not None
+        else None,
+        module=module,
+        feature=feature,
+        test_type=_validate_enum(test_type, CASE_TEST_TYPES, field="test_type", required=False)
+        if test_type is not None
+        else None,
         automation_status=_validate_enum(
             automation_status, CASE_AUTOMATION_STATUSES, field="automation_status", required=False
         )
@@ -605,6 +617,9 @@ CASE_EDITABLE_FIELDS: tuple[str, ...] = (
     "confirm_source",
     "confirm_ref",
     "priority",
+    "module",
+    "feature",
+    "test_type",
     "automation_status",
     "status",
 )
@@ -674,6 +689,10 @@ def _normalize_case_values(values: Mapping[str, Any]) -> dict[str, Any]:
             value = _validate_enum(value, CASE_STATUSES, field=key, required=True)
         elif key == "automation_status":
             value = _validate_enum(value, CASE_AUTOMATION_STATUSES, field=key, required=True)
+        elif key == "priority" and value is not None:
+            value = _validate_enum(value, CASE_PRIORITIES, field=key, required=True)
+        elif key == "test_type" and value is not None:
+            value = _validate_enum(value, CASE_TEST_TYPES, field=key, required=True)
         elif key in {"preconditions", "expected", "confirm_ref"}:
             value = dict(value or {})
         elif key == "dataset_id":
