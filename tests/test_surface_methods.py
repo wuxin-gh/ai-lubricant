@@ -2,8 +2,9 @@
 
 覆盖（纯测试，sqlite::memory:，模式照 ``tests/test_assets_model.py``）：
 
-1. 注册表**只**暴露已实现的方法；未实现的（``knowledge.profile`` /
-   ``scenario.generate`` …）**不在**表里（写类方法已实现，见 test_surface_writes.py）。
+1. 注册表**只**暴露已实现的方法；未实现的（``scenario.validate``——校验器
+   以 ``script.validate`` 暴露，不另开名字）**不在**表里
+   （写类方法已实现，见 test_surface_writes.py）。
 2. ``mcp.list_tools()`` 产出的工具定义符合 MCP 形态（name/description/inputSchema）。
 3. ``mcp.call_tool("script.validate", …)`` 分发正确、返回结构化校验结果。
 4. ``mcp.call_tool("case.update", …)`` 缺 ``change_reason`` → **结构化错误**（变更门，不抛穿）。
@@ -144,18 +145,26 @@ IMPLEMENTED = {
     "source.adapters",
     "case.scan",
     "knowledge.put",
+    # 阶段 3/4/5：工作流断点收口 + 分析师编排 + 版本捕获/影响面 + 可靠性
+    "scenario.generate",
+    "bug.triage",
+    "run.status",
+    "run.result",
+    "case.confirm",
+    "knowledge.profile",
+    "tool.register",
+    "analyst.prepare",
+    "release.capture",
+    "release.impact",
+    "reliability.report",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
+#: 阶段 3/4/5 已把 knowledge.profile / case.confirm / scenario.generate /
+#: tool.register / run.status / run.result / bug.triage 全部实现并注册，
+#: 只剩 scenario.validate（校验器以 script.validate 暴露，不另开名字）。
 NOT_IMPLEMENTED = {
-    "knowledge.profile",
-    "case.confirm",
-    "scenario.generate",
     "scenario.validate",
-    "tool.register",
-    "run.status",
-    "run.result",
-    "bug.triage",
 }
 
 
@@ -200,7 +209,7 @@ def test_registry_exposes_only_implemented_methods():
 
     for missing in NOT_IMPLEMENTED:
         assert missing not in names, f"未实现的方法被发明了：{missing}"
-    assert not methods.has_method("knowledge.profile")
+    assert not methods.has_method("scenario.validate")
 
 
 def test_every_method_declares_its_contract():
@@ -313,7 +322,7 @@ def test_list_tools_carries_kind_annotation():
 
 def test_list_tools_names_are_exactly_the_registry():
     assert {t["name"] for t in mcp.list_tools()} == set(methods.default_method_registry().names())
-    assert "knowledge.profile" not in {t["name"] for t in mcp.list_tools()}
+    assert "scenario.validate" not in {t["name"] for t in mcp.list_tools()}
 
 
 # ── 3) call_tool 分发 ──────────────────────────────────────────
@@ -510,11 +519,11 @@ async def test_scenario_create_then_get_roundtrip(tortoise_db):
 # ── 5) 未知方法 ────────────────────────────────────────────────
 @pytest.mark.asyncio
 async def test_call_tool_unknown_method_is_structured_error():
-    out = await mcp.call_tool("knowledge.profile", {"content": "这里该返回什么？"})
+    out = await mcp.call_tool("scenario.validate", {"content": "这里该返回什么？"})
     assert out["isError"] is True
     err = out["structuredContent"]
     assert err["code"] == "method_not_found"
-    assert "knowledge.profile" in err["message"]
+    assert "scenario.validate" in err["message"]
     assert "script.validate" in err["message"]  # 报错里带上已注册清单，便于 agent 自救
 
 
@@ -633,7 +642,7 @@ async def test_api_handler_dispatch(tortoise_db):
     assert ok["ok"] is True and "tools" in ok["result"]
 
     with pytest.raises(HTTPException) as excinfo:
-        await api.call_method_http("knowledge.profile", principal, {})
+        await api.call_method_http("scenario.validate", principal, {})
     assert excinfo.value.status_code == 404
     assert excinfo.value.detail["code"] == "method_not_found"
 

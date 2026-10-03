@@ -124,6 +124,7 @@ from ..assets import (
     update_transport,
 )
 from ..defects import (
+    FAILURE_KINDS,
     DefectValidationError,
     RootCauseEvidenceRequiredError,
     attach_root_cause,
@@ -3945,6 +3946,639 @@ async def craft_load(params: Mapping[str, Any]) -> dict:
         scope=params.get("scope"),
     )
     return {"assets": [_craft_document(row) for row in rows], "count": len(rows)}
+
+
+# ════════════════════════════════════════════════════════════════
+# 阶段 3/4/5：补注册工作流断点 + 分析师编排 + 版本捕获 + 可靠性画像
+# ════════════════════════════════════════════════════════════════
+
+# ── scenario.generate —— coder 落地场景（写，过校验门）────────────
+@register_method(
+    "scenario.generate",
+    kind="write",
+    description="coder 角色落地：agent 产出场景 → **先过 script.validate 校验门**（确定性）→ 通过才建场景+步骤。"
+                "校验不过 → 返回 issues 不落库（AI 不裁判，框架裁判）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "scenario": {
+                "type": "object",
+                "description": "场景文档：{name, purpose?, exec_mode?, local_vars?, flow?, steps:[...]}",
+            },
+            "created_by": {"type": "string", "description": "创建者 UUID"},
+        },
+        "required": ["project_id", "scenario", "created_by"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"valid": {"type": "boolean"}, "id": {"type": "string"}, "issues": {"type": "array"}},
+    },
+)
+async def scenario_generate(params: Mapping[str, Any]) -> dict:
+    """agent 场景文档 → ``script.validate``（工具白名单 = 已注册方法 + 引擎工具）→ 落库。"""
+    from ..assets import create_scenario, create_steps
+
+    scenario_doc = dict(params["scenario"] or {})
+    steps = list(scenario_doc.get("steps") or [])
+
+    # 校验门：整份场景文档跑确定性规则（含步骤断言必填/工具白名单）。
+    # 白名单 = 引擎工具 ∪ 能力面方法名（agent 只能引用真实存在的东西）。
+    tool_names = set(default_tool_registry().names())
+    tool_names.update(m.name for m in list_methods())
+    validation = validate_scenario(
+        scenario_doc,
+        default_tool_registry(),
+        default_assertion_registry(),
+        tool_names,
+        unregistered_as_hallucination=True,
+    )
+    if not validation.valid:
+        return {"valid": False, "id": None, "issues": [i.to_dict() for i in validation.issues]}
+
+    scenario = await create_scenario(
+        project_id=params["project_id"],
+        name=scenario_doc.get("name") or scenario_doc.get("code") or "未命名场景",
+        purpose=scenario_doc.get("purpose"),
+        local_vars=scenario_doc.get("local_vars"),
+        flow=scenario_doc.get("flow"),
+        exec_mode=scenario_doc.get("exec_mode", "script_only"),
+        status=scenario_doc.get("status", "draft"),
+    )
+    if steps:
+        await create_steps(scenario.id, steps)
+    return {"valid": True, "id": str(scenario.id), "issues": []}
+
+
+# ── bug.triage —— 失败分流（写，确定性）──────────────────────────
+@register_method(
+    "bug.triage",
+    kind="write",
+    description="失败分流（design §04 §4）：failure_kind + 重跑结果 → 处理动作（纯函数，不调 LLM）。"
+                "product_bug 可顺带建 ProjectIssue(issue_type=bug)（fingerprint 去重）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "failure_kind": {"type": "string", "enum": list(FAILURE_KINDS)},
+            "retry_passed": {"type": "boolean", "description": "重跑一次即过 → 判 env_flaky"},
+            "run_scenario_id": {"type": "string", "description": "来源执行行（指纹上下文）"},
+            "error_signature": {"type": "string", "description": "错误签名（指纹用）"},
+            "step_type": {"type": "string", "description": "失败步骤类型（指纹用）"},
+            "response_diff": {"description": "响应 diff（指纹用）"},
+            "create_bug": {"type": "boolean", "description": "product_bug 时是否顺带建 bug（默认 false）"},
+            "title": {"type": "string", "description": "建 bug 时的标题"},
+            "symptom": {"type": "string", "description": "建 bug 时的症状"},
+            "user_id": {"type": "string"},
+            "project_id": {"type": "string"},
+            "run_id": {"type": "string"},
+        },
+        "required": ["failure_kind"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"action": {"type": "string"}, "counts_as_failure": {"type": "boolean"}},
+    },
+)
+async def bug_triage(params: Mapping[str, Any]) -> dict:
+    """确定性分流 → (可选)建 bug。返回动作 + 目标 + 指纹 + bug_id。"""
+    from ..defects import classify_failure, compute_fingerprint, create_bug_from_failure
+
+    outcome = classify_failure(params["failure_kind"], retry_passed=params.get("retry_passed"))
+    result: dict[str, Any] = {
+        "kind": outcome.kind,
+        "action": outcome.action,
+        "counts_as_failure": outcome.counts_as_failure,
+        "target": outcome.target,
+        "label": outcome.label,
+    }
+
+    rsid = params.get("run_scenario_id")
+    fp = None
+    if rsid:
+        fp = compute_fingerprint(
+            rsid,
+            params.get("error_signature"),
+            params.get("step_type"),
+            params.get("response_diff"),
+        )
+        result["fingerprint"] = fp
+
+    if outcome.kind == "product_bug" and params.get("create_bug"):
+        bug_id = await create_bug_from_failure(
+            rsid or str(_uuid.uuid4()),
+            title=params.get("title") or "测试失败（待 triage 补全）",
+            symptom=params.get("symptom") or params.get("error_signature") or "",
+            fingerprint=fp,
+            user_id=params.get("user_id"),
+            project_id=params.get("project_id"),
+            from_run_id=params.get("run_id"),
+        )
+        result["bug_id"] = bug_id
+        result["created_bug"] = True
+
+    return result
+
+
+# ── run.status —— 运行状态（读，薄包装）──────────────────────────
+@register_method(
+    "run.status",
+    kind="read",
+    description="查运行状态（mc_test_run 生命周期 + summary 摘要），轻量于 run.get。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string"}},
+        "required": ["run_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def run_status(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.get_run`，只回状态 + 摘要。"""
+    run = await get_run(_uuid_of(params["run_id"], field_name="run_id"))
+    return {
+        "id": str(run.id),
+        "code": run.code,
+        "project_id": str(run.project_id),
+        "status": run.status,
+        "summary": dict(run.summary or {}),
+        "trigger": run.trigger,
+        "started_at": _iso(run.started_at),
+        "finished_at": _iso(run.finished_at),
+    }
+
+
+# ── run.result —— 运行结果（读：运行 + 场景 + 步骤证据）───────────
+@register_method(
+    "run.result",
+    kind="read",
+    description="查运行完整结果：运行 + 每个场景 + 每步证据（design §04 §1）。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string"}},
+        "required": ["run_id"],
+    },
+    returns_schema={"type": "object", "properties": {"run": {"type": "object"}, "scenarios": {"type": "array"}}},
+)
+async def run_result(params: Mapping[str, Any]) -> dict:
+    """运行 + 场景 + 步骤证据，一次给齐（报告/调试器直接消费）。"""
+    run = await get_run(_uuid_of(params["run_id"], field_name="run_id"))
+    scenarios = await list_run_scenarios(run.id)
+    scenario_docs = []
+    for rs in scenarios:
+        steps = await list_step_results(rs.id)
+        scenario_docs.append({
+            "id": str(rs.id),
+            "scenario_id": str(rs.scenario_id),
+            "scenario_code": rs.scenario_code,
+            "status": rs.status,
+            "failure_kind": rs.failure_kind,
+            "duration_ms": rs.duration_ms,
+            "steps": [_step_result_document(s) for s in steps],
+        })
+    return {"run": _run_document(run), "scenarios": scenario_docs}
+
+
+# ── case.confirm —— 用例确认门（写，用户拍板）───────────────────
+@register_method(
+    "case.confirm",
+    kind="write",
+    description="**确认门**：把 pending_confirmation 的用例确认为 active（用户拍板），"
+                "confirm_ref 记 confirmed_by/at。只有用户可调——agent 不得自行跨过确认门。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "case_id": {"type": "string"},
+            "confirmed_by": {"type": "string", "description": "确认人 UUID"},
+            "note": {"type": "string", "description": "确认备注（可选）"},
+        },
+        "required": ["case_id", "confirmed_by"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def case_confirm(params: Mapping[str, Any]) -> dict:
+    """pending_confirmation → active，confirm_ref 记确认人。非 pending 状态拒绝。"""
+    from tortoise.exceptions import DoesNotExist
+
+    from ..assets.models import TestCase
+
+    case_id = _uuid_of(params["case_id"], field_name="case_id")
+    try:
+        case = await TestCase.get(id=case_id)
+    except DoesNotExist:
+        raise MethodError(f"用例不存在：{case_id!r}", code="not_found") from None
+    if case.status != "pending_confirmation":
+        raise MethodError(
+            f"用例当前 status={case.status}，只有 pending_confirmation 可确认",
+            code="invalid_request",
+        )
+    ref = dict(case.confirm_ref or {})
+    ref["confirmed_by"] = str(params["confirmed_by"])
+    if params.get("note"):
+        ref["confirm_note"] = str(params["note"])
+    case.status = "active"
+    case.confirm_ref = ref
+    await case.save()
+    return {"id": str(case.id), "status": case.status}
+
+
+# ── knowledge.profile —— 锚点测试画像（读，L4 纯派生）───────────
+@register_method(
+    "knowledge.profile",
+    kind="read",
+    description="锚点测试画像（design §15.1 L4）：该锚点承载哪些知识、被哪些条目覆盖、最近测试状态。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "anchor_id": {"type": "string"},
+        },
+        "required": ["project_id", "anchor_id"],
+    },
+    returns_schema={"type": "object", "properties": {"anchor": {"type": "object"}, "profile": {"type": "object"}}},
+)
+async def knowledge_profile(params: Mapping[str, Any]) -> dict:
+    """派生画像：从 mc_knowledge_edge 反向聚合该锚点的知识/覆盖。"""
+    from ..knowledge.models import KnowledgeAnchor, KnowledgeEdge, KnowledgeItem, TestProfile
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    anchor_id = _uuid_of(params["anchor_id"], field_name="anchor_id")
+    try:
+        anchor = await KnowledgeAnchor.get(project_id=project_id, id=anchor_id)
+    except Exception as exc:
+        raise MethodError(f"锚点不存在：{anchor_id!r}", code="not_found") from exc
+
+    outgoing = await KnowledgeEdge.filter(project_id=project_id, from_kind="anchor", from_id=anchor_id)
+    item_ids = [e.to_id for e in outgoing if e.to_kind == "item"]
+    items = await KnowledgeItem.filter(id__in=item_ids) if item_ids else []
+    incoming = await KnowledgeEdge.filter(project_id=project_id, to_kind="anchor", to_id=anchor_id)
+    covering_item_ids = [e.from_id for e in incoming if e.from_kind == "item"]
+    covering = await KnowledgeItem.filter(id__in=covering_item_ids) if covering_item_ids else []
+
+    profile, _ = await TestProfile.get_or_create(
+        project_id=project_id,
+        anchor_id=anchor_id,
+        defaults={
+            "rule_ids": [], "component_ids": [], "bug_pattern_ids": [],
+            "template_ids": [], "coverage_gaps": {}, "test_status": "green",
+        },
+    )
+    return {
+        "anchor": {
+            "id": str(anchor.id),
+            "kind": anchor.kind,
+            "path": anchor.path,
+            "symbol": anchor.symbol,
+            "label": anchor.label,
+            "content_hash": anchor.content_hash,
+            "confidence": 1.0,
+        },
+        "profile": {
+            "rule_ids": list(profile.rule_ids or []),
+            "component_ids": list(profile.component_ids or []),
+            "bug_pattern_ids": list(profile.bug_pattern_ids or []),
+            "template_ids": list(profile.template_ids or []),
+            "coverage_gaps": dict(profile.coverage_gaps or {}),
+            "last_tested_at": _iso(profile.last_tested_at),
+            "test_status": profile.test_status,
+            "items": [_item_document(i) for i in items],
+            "covering_items": [_item_document(i) for i in covering],
+        },
+    }
+
+
+# ── tool.register —— 自定义工具注册（写，走评审）────────────────
+@register_method(
+    "tool.register",
+    kind="write",
+    description="注册自定义工具（design §15.5）：入 status=review，**不自封 active**——"
+                "通过评审才升级（AI 不裁判：框架管门禁，人拍板）。impl_ref 指向场景或方法。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "code": {"type": "string", "description": "稳定 ID（custom:<code> 引用）"},
+            "purpose": {"type": "string", "description": "业务语义（这个工具解决什么问题）"},
+            "scope": {"type": "string", "enum": list(CUSTOM_TOOL_SCOPES)},
+            "signature": {"type": "object", "description": "输入/输出契约（JSONB）"},
+            "impl_ref": {
+                "type": "object",
+                "description": "实现指向：{kind:scenario,id} 或 {kind:method,full_ref}",
+            },
+        },
+        "required": ["project_id", "code"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def tool_register(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_custom_tool`，强制 status=review。"""
+    from ..assets.service import _custom_tool_document
+
+    row = await create_custom_tool(
+        project_id=params["project_id"],
+        code=params["code"],
+        scope=params.get("scope", "project"),
+        purpose=params.get("purpose"),
+        signature=params.get("signature"),
+        impl_ref=params.get("impl_ref"),
+        status="review",
+    )
+    return _custom_tool_document(row)
+
+
+# ── analyst.prepare —— PRD agent 摄取的确定性前半段（阶段 3）───
+@register_method(
+    "analyst.prepare",
+    kind="execute",
+    description="**B 轨 analyst 工作流的平台侧**：取源内容 → L1 → 开工作流运行（pending）→"
+                "给 agent 一段任务上下文（含 raw_id/源 id/字段契约）。agent 解析后调 knowledge.put 落地。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "source_id": {"type": "string", "description": "源配置 UUID（决定取哪份内容）"},
+            "raw_id": {"type": "string", "description": "也可直接指定已存在的 L1 raw"},
+            "adapter_type": {"type": "string", "description": "B 轨格式（feishu/dingtalk/zentao/custom）"},
+            "agent": {"type": "string", "description": "建议驱动的 agent 名（dsh/analyst）"},
+            "notes": {"type": "string", "description": "给 agent 的额外指令"},
+        },
+        "required": ["project_id", "source_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string"}, "raw_id": {"type": "string"}, "task": {"type": "object"}},
+    },
+)
+async def analyst_prepare(params: Mapping[str, Any]) -> dict:
+    """取内容（source.fetch）→ 开 analyst 工作流运行 → 组装 agent 任务上下文。"""
+    from ..workflow import start_run
+
+    project_id = params["project_id"]
+    source_id = params["source_id"]
+
+    if params.get("raw_id"):
+        fetch_result: dict[str, Any] = {"raw_id": params["raw_id"], "created": False}
+    else:
+        fetch_result = await _analyst_fetch_source(project_id, source_id, params)
+
+    run = await start_run(
+        "analyst",
+        {
+            "project_id": project_id,
+            "source_id": source_id,
+            "raw_id": fetch_result.get("raw_id"),
+            "notes": params.get("notes"),
+        },
+        agent_runtime=params.get("agent"),
+    )
+
+    task = {
+        "role": "analyst",
+        "run_id": str(run.id),
+        "raw_id": fetch_result.get("raw_id"),
+        "source_id": source_id,
+        "contract": {
+            "只抽事实": "不确定处进 gaps 而非编造",
+            "可测闸": "rule 需 condition+expected；requirement 需 acceptance；api_endpoint 需 method+path",
+            "置信度": "AI 产出 confidence ≤ 0.95，status 恒 candidate（升 confirmed 是人工决定）",
+            "落地": "解析结果调 knowledge.put（items: kind/key/title/content/confidence/anchors/links）",
+        },
+        "gaps": "不确定处调 question.raise（origin=product_uncertainty|design_doubt）",
+    }
+    if fetch_result.get("error"):
+        task["fetch_error"] = fetch_result["error"]
+    return {"run_id": str(run.id), "raw_id": fetch_result.get("raw_id"), "task": task}
+
+
+async def _analyst_fetch_source(project_id: Any, source_id: Any, params: Mapping[str, Any]) -> dict:
+    """从源配置取内容：builtin 有 path 走 fetch_file；B 轨给 agent 可读提示。"""
+    from ..projects import get_source
+
+    try:
+        source = await get_source(source_id)
+    except Exception:
+        source = None
+    adapter_type = params.get("adapter_type")
+    if source is not None:
+        adapter_type = source.adapter_type or adapter_type
+
+    if source is not None and source.adapter == "builtin":
+        config = source.config or {}
+        path = config.get("path")
+        if path:
+            return await knowledge_fetch_file(
+                project_id=project_id,
+                source_id=source_id,
+                kind="product" if source.kind == "prd" else source.kind,
+                adapter_type=adapter_type or "text",
+                path=str(path),
+                provenance={"via": "analyst.prepare", "source": source.name},
+            )
+        return {
+            "raw_id": None,
+            "created": False,
+            "error": f"源 {source.name} 是 builtin 但 config.path 为空；"
+                     "请先在源配置里给 path，或改用 agent 轨 + content_base64",
+        }
+    return {
+        "raw_id": None,
+        "created": False,
+        "error": f"B 轨源（{adapter_type or 'agent'}）：平台不写解析器也不取内容，"
+                 "由 agent 取回后调 source.fetch（content_base64）落 L1，再 knowledge.put 落地",
+    }
+
+
+# ── release.capture —— 版本指针自动采集（阶段 4）───────────────
+@register_method(
+    "release.capture",
+    kind="write",
+    description="**版本快照自动采集**：把当前各源水位（git ref / 源 last_synced_at + hash）"
+                "组装成 release 指针快照——不用手填，点了就锁版（幂等：同版本返回既有）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "version_code": {"type": "string", "description": "人工版本号（如 v1.2）"},
+            "note": {"type": "string"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["project_id", "version_code"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version_code": {"type": "string"}}},
+)
+async def release_capture(params: Mapping[str, Any]) -> dict:
+    """读当前 git 水位 + 源水位 → create_release（同版本已存在 → 返回既有）。"""
+    from ..projects import create_release, list_gits, list_sources
+    from ..projects.models import TestProjectRelease
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    version_code = str(params["version_code"])
+
+    existing = await TestProjectRelease.filter(project_id=project_id, version_code=version_code).first()
+    if existing is not None:
+        return _release_document(existing)
+
+    gits = await list_gits(project_id, status="active")
+    git_tags: list[dict[str, Any]] = [
+        {"git_id": str(git.id), "ref": git.ref_value or "main", "repo": git.name}
+        for git in gits
+    ]
+
+    sources = await list_sources(project_id)
+    prd_versions: list[dict[str, Any]] = []
+    case_versions: list[dict[str, Any]] = []
+    for src in sources:
+        result = src.last_sync_result or {}
+        entry = {
+            "source_id": str(src.id),
+            "ref": result.get("content_hash") or result.get("commit")
+                   or (src.last_synced_at.isoformat() if src.last_synced_at else "never"),
+            "synced_at": _iso(src.last_synced_at),
+        }
+        if src.kind == "prd":
+            prd_versions.append(entry)
+        elif src.kind == "case":
+            case_versions.append(entry)
+
+    release = await create_release(
+        project_id=project_id,
+        version_code=version_code,
+        git_tags=git_tags,
+        prd_versions=prd_versions,
+        case_versions=case_versions,
+        note=params.get("note"),
+        created_by=params.get("created_by"),
+    )
+    return _release_document(release)
+
+
+# ── release.impact —— 版本变更影响面（读，增量测试根基）─────────
+@register_method(
+    "release.impact",
+    kind="read",
+    description="**增量测试**：比较两个 release，报告哪些源变了 → 受影响知识条目/锚点/用例，"
+                "供回归选例（重测 changed 涉及的用例即可）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "base_release_id": {"type": "string"},
+            "head_release_id": {"type": "string"},
+            "include_cases": {"type": "boolean", "description": "是否回填受影响用例（默认 true）"},
+        },
+        "required": ["base_release_id", "head_release_id"],
+    },
+    returns_schema={"type": "object", "properties": {"diff": {"type": "object"}, "impact": {"type": "object"}}},
+)
+async def release_impact(params: Mapping[str, Any]) -> dict:
+    """diff_releases → 受影响知识条目（按 source_id）→ 锚点 → 用例。"""
+    from ..knowledge.models import KnowledgeAnchor, KnowledgeItem
+    from ..projects import diff_releases, get_release
+
+    base = await get_release(_uuid_of(params["base_release_id"], field_name="base_release_id"))
+    head = await get_release(_uuid_of(params["head_release_id"], field_name="head_release_id"))
+    diff = diff_releases(base, head)
+
+    changed_source_ids: set[str] = set()
+    for section in ("git_tags", "prd_versions", "case_versions"):
+        changed_source_ids.update(diff[section].get("changed_ids", []))
+        changed_source_ids.update(diff[section].get("removed", []))
+
+    affected_items: list[KnowledgeItem] = []
+    if changed_source_ids:
+        for item in await KnowledgeItem.filter(project_id=head.project_id):
+            prov = item.provenance or {}
+            src = prov.get("source_id") or (str(item.source_id) if item.source_id else None)
+            if src in changed_source_ids:
+                affected_items.append(item)
+
+    anchor_ids = {str(i.anchor_id) for i in affected_items if i.anchor_id}
+    anchor_rows = await KnowledgeAnchor.filter(id__in=list(anchor_ids)) if anchor_ids else []
+    anchors = [
+        {"id": str(a.id), "kind": a.kind, "path": a.path, "symbol": a.symbol, "label": a.label}
+        for a in anchor_rows
+    ]
+
+    cases: list[dict[str, Any]] = []
+    if params.get("include_cases", True):
+        from ..assets.models import TestCase
+
+        for c in await TestCase.filter(project_id=head.project_id):
+            ref = c.confirm_ref or {}
+            if ref.get("source_id") in changed_source_ids or ref.get("scan_scope") in {
+                f"source:{sid}" for sid in changed_source_ids
+            }:
+                cases.append({
+                    "id": str(c.id), "code": c.code, "title": c.title,
+                    "priority": c.priority, "status": c.status,
+                })
+
+    return {
+        "diff": diff,
+        "impact": {
+            "changed_source_ids": sorted(changed_source_ids),
+            "items": [_item_document(i) for i in affected_items],
+            "anchors": anchors,
+            "cases": cases,
+        },
+    }
+
+
+# ── reliability.report —— 可靠性仪表（读，阶段 5）───────────────
+@register_method(
+    "reliability.report",
+    kind="read",
+    description="可靠性仪表（阶段 5）：项目知识总览——confirmed/candidate/stale 分布、"
+                "锚定率、确定性与 agent 产出比、待确认清单（candidate 队列）。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"summary": {"type": "object"}, "candidates": {"type": "array"}}},
+)
+async def reliability_report(params: Mapping[str, Any]) -> dict:
+    """统计 knowledge_item 的 status/置信度分布 + candidate 清单（人工确认队列）。"""
+    from ..knowledge.models import KnowledgeAnchor, KnowledgeItem
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    items = await KnowledgeItem.filter(project_id=project_id)
+    anchors_count = await KnowledgeAnchor.filter(project_id=project_id).count()
+
+    deterministic_extractors = ("graphify", "builtin")
+    confirmed = candidate = stale = 0
+    deterministic = agent = 0
+    candidates: list[dict[str, Any]] = []
+    for i in items:
+        prov = i.provenance or {}
+        if i.status == "confirmed":
+            confirmed += 1
+        elif i.status == "candidate":
+            candidate += 1
+            candidates.append({
+                "id": str(i.id), "kind": i.kind, "key": i.key, "title": i.title,
+                "confidence": i.confidence,
+                "anchors": [str(i.anchor_id)] if i.anchor_id else [],
+                "gates": dict((i.content or {}).get("_gate", {})),
+            })
+        elif i.status == "stale":
+            stale += 1
+        if prov.get("extractor") in deterministic_extractors:
+            deterministic += 1
+        else:
+            agent += 1
+
+    return {
+        "summary": {
+            "project_id": str(project_id),
+            "items_total": len(items),
+            "anchors": anchors_count,
+            "confirmed": confirmed,
+            "candidate": candidate,
+            "stale": stale,
+            "deterministic": deterministic,
+            "agent_produced": agent,
+            "anchor_rate": round(anchors_count / len(items), 3) if items else 0.0,
+        },
+        "candidates": candidates,
+    }
 
 
 __all__ = [

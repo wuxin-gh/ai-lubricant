@@ -86,6 +86,12 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
     "source.fetch": "write",
     "case.scan": "write",
     "knowledge.put": "write",
+    # 阶段 3/4/5：工作流断点 + 确认门 + 工具评审 + 版本捕获
+    "scenario.generate": "write",
+    "bug.triage": "write",
+    "case.confirm": "write",
+    "tool.register": "write",
+    "release.capture": "write",
 }
 
 #: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3
@@ -93,8 +99,11 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #: + 测试项目域 19（project.* / git.* / source.* / code.* / release.* / graph.query）
 #: + 阶段 2 双轨数据源 6（project.code.graph / source.fetch / source.list_raw /
 #:   source.adapters / case.scan / knowledge.put）
-#: = 96（能力面当前真实边界）。
-EXPECTED_TOTAL = 96
+#: + 阶段 3/4/5 共 11（scenario.generate / bug.triage / run.status / run.result /
+#:   case.confirm / knowledge.profile / tool.register / analyst.prepare /
+#:   release.capture / release.impact / reliability.report）
+#: = 107（能力面当前真实边界）。
+EXPECTED_TOTAL = 107
 
 
 @pytest_asyncio.fixture
@@ -567,14 +576,7 @@ async def test_workflow_start_and_complete(tortoise_db):
 # ── 9) 未实现的方法依然不注册（边界不回退）───────────────────────
 def test_unimplemented_methods_still_not_registered():
     still_pending = {
-        "knowledge.profile",
-        "case.confirm",
-        "scenario.generate",
         "scenario.validate",
-        "tool.register",
-        "run.status",
-        "run.result",
-        "bug.triage",
     }
     names = set(methods.default_method_registry().names())
     for name in still_pending:
