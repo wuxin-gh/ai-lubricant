@@ -19,6 +19,7 @@
 
 ```
 testing_platform/
+├── projects/     # 测试项目（整个项目维度的独立实体；git 配置 + 代码快照）
 ├── engine/       # 确定性执行引擎（场景→步骤→断言→结果）
 ├── knowledge/    # 知识摄取（Graphify → 映射 → 幂等入库）
 ├── assets/       # 资产模型（用例/场景/步骤/标签）+ PG 场景加载器
@@ -87,6 +88,20 @@ res = validate(scenario_dict, default_tool_registry(), default_assertion_registr
 if not res.valid:
     for issue in res.issues:      # {path, rule, msg, severity, hint}
         print(issue.rule, issue.msg)
+```
+
+### 跑一个测试项目（项目域）
+
+```python
+from testing_platform.projects import create_project, create_git, init_snapshot
+
+proj  = await create_project(name="平台回归")                    # code 自动 TP-xxxx
+git   = await create_git(project_id=proj.id, name="backend",
+                         repo_url="https://github.com/x/y.git",
+                         ref_type="branch", ref_value="main",
+                         credential_ref={"kind": "env", "name": "GIT_TOKEN"})
+snap  = await init_snapshot(git.id)   # 克隆到快照目录（幂等：已有则 fetch+reset）
+print(snap["path"], snap["commit"])  # 项目**不拥有代码**，代码是按需拉的可丢弃快照
 ```
 
 ### 经能力面调用（agent 入口）

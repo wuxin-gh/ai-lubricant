@@ -39,6 +39,7 @@ APP_LABEL = "user_platform"
 # 基础设施，但模型独立 app label——FK 引用走 "testing_platform.X"，与 user_platform
 # 解耦）。表前缀 mc_test_* / mc_knowledge_*，与既有 mc_* 表同库共存。
 TESTING_MODEL_MODULES = [
+    "testing_platform.projects.models",
     "testing_platform.assets.models",
     "testing_platform.tasks.models",
     "testing_platform.reports.models",

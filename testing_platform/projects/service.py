@@ -1,0 +1,473 @@
+"""Test-project domain service — CRUD + release snapshot/diff.
+
+Thin layer over ``mc_test_project*`` (design ``test-project-definition.md`` §十).
+Code generation follows ``assets.service._next_code``: ``TP-0001`` is **project
+scoped** (the project's own sequence, not a child-of-a-parent sequence).
+
+Release diff is the incremental-testing foundation (§三 版本横切):
+two releases diff on ``git_tags`` / ``prd_versions`` / ``case_versions`` and
+report which pointers moved → which sources need re-fetch → which anchors stale.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional, Sequence
+from uuid import UUID as _UUID
+
+from tortoise.exceptions import DoesNotExist
+
+from .models import (
+    GIT_REF_TYPES,
+    GIT_STATUSES,
+    PROJECT_STATUSES,
+    SOURCE_ADAPTERS,
+    SOURCE_KINDS,
+    SOURCE_STATUSES,
+    SOURCE_SYNC_POLICIES,
+    TestProject,
+    TestProjectGit,
+    TestProjectRelease,
+    TestProjectSource,
+)
+
+PROJECT_CODE_PREFIX = "TP-"
+
+
+class ProjectNotFoundError(LookupError):
+    """测试项目不存在。"""
+
+
+class ProjectValidationError(ValueError):
+    """入参不合法（枚举/必填/冲突）。"""
+
+
+def _as_uuid(value: Any, *, field: str) -> _UUID:
+    if isinstance(value, _UUID):
+        return value
+    try:
+        return _UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ProjectValidationError(f"{field} 不是合法 UUID：{value!r}") from exc
+
+
+def _maybe_uuid(value: Any, *, field: str) -> Optional[_UUID]:
+    if value is None or value == "":
+        return None
+    return _as_uuid(value, field=field)
+
+
+def _validate_enum(value: Any, allowed: Sequence[str], *, field: str, required: bool) -> Any:
+    if value is None:
+        if required:
+            raise ProjectValidationError(f"{field} 必填（可选值：{'/'.join(allowed)}）")
+        return None
+    if value not in allowed:
+        raise ProjectValidationError(f"{field}={value!r} 不在允许集合 {list(allowed)} 内")
+    return value
+
+
+async def _next_project_code() -> str:
+    """``TP-`` + 4 位递增（**全平台序列**，不按子对象分段）。"""
+    codes = await TestProject.all().values_list("code", flat=True)
+    numbers = [int(c[len(PROJECT_CODE_PREFIX):]) for c in codes
+               if isinstance(c, str) and c.startswith(PROJECT_CODE_PREFIX)
+               and c[len(PROJECT_CODE_PREFIX):].isdigit()]
+    return f"{PROJECT_CODE_PREFIX}{(max(numbers) + 1) if numbers else 1:04d}"
+
+
+# ── 测试项目 ────────────────────────────────────────────────────
+async def create_project(
+    *,
+    name: str,
+    description: Optional[str] = None,
+    created_by: Any = None,
+    status: str = "active",
+    code: Optional[str] = None,
+) -> TestProject:
+    """建测试项目。``code`` 缺省取 ``TP-xxxx``（可显式给）。"""
+    if not name:
+        raise ProjectValidationError("测试项目 name 必填")
+    resolved_status = _validate_enum(status, PROJECT_STATUSES, field="status", required=False) or "active"
+    if code:
+        exists = await TestProject.filter(code=code).exists()
+        if exists:
+            raise ProjectValidationError(f"测试项目 code 已存在：{code!r}")
+    return await TestProject.create(
+        code=code or await _next_project_code(),
+        name=str(name),
+        description=description,
+        status=resolved_status,
+        created_by=_maybe_uuid(created_by, field="created_by"),
+    )
+
+
+async def get_project(project_id: Any) -> TestProject:
+    try:
+        return await TestProject.get(id=_as_uuid(project_id, field="project_id"))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"测试项目不存在：{project_id!r}") from None
+
+
+async def get_project_by_code(code: str) -> TestProject:
+    try:
+        return await TestProject.get(code=str(code))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"测试项目不存在：{code!r}") from None
+
+
+async def list_projects(*, status: Optional[str] = None) -> list[TestProject]:
+    qs = TestProject.all()
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("code")
+
+
+async def update_project(
+    project_id: Any,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    status: Optional[str] = None,
+    version: Optional[int] = None,
+    change_reason: Optional[str] = None,
+) -> TestProject:
+    """改测试项目。``status``/``version`` 变更走变更门（change_reason 必填）。"""
+    project = await get_project(project_id)
+    updates: dict[str, Any] = {}
+    if name is not None:
+        if not name:
+            raise ProjectValidationError("测试项目 name 不能为空")
+        updates["name"] = str(name)
+    if description is not None:
+        updates["description"] = description
+    if status is not None:
+        updates["status"] = _validate_enum(status, PROJECT_STATUSES, field="status", required=True)
+    if version is not None:
+        if int(version) < 1:
+            raise ProjectValidationError("version 必须 >= 1")
+        updates["version"] = int(version)
+
+    # 变更门：状态/版本这类结构性变更必须给出理由（design 变更必有因）
+    structural = (status is not None and status != project.status) or (
+        version is not None and int(version) != project.version
+    )
+    if structural and not change_reason:
+        raise ProjectValidationError("status/version 变更必须提供 change_reason")
+
+    for key, value in updates.items():
+        setattr(project, key, value)
+    if updates:
+        await project.save()
+    return project
+
+
+async def archive_project(project_id: Any, *, change_reason: Optional[str] = None) -> TestProject:
+    """归档测试项目（status=archived，不物理删除）。"""
+    return await update_project(project_id, status="archived", change_reason=change_reason)
+
+
+# ── git 配置 ────────────────────────────────────────────────────
+async def create_git(
+    *,
+    project_id: Any,
+    name: str,
+    repo_url: str,
+    ref_value: str,
+    ref_type: str = "branch",
+    credential_ref: Optional[Mapping[str, Any]] = None,
+    status: str = "active",
+) -> TestProjectGit:
+    """配 git 仓库（1-N）。``credential_ref`` 是引用（不存明文）。"""
+    if not name:
+        raise ProjectValidationError("git name 必填")
+    if not repo_url:
+        raise ProjectValidationError("git repo_url 必填")
+    pid = _as_uuid(project_id, field="project_id")
+    exists = await TestProjectGit.filter(project_id=pid, name=name).exists()
+    if exists:
+        raise ProjectValidationError(f"该项目下 git name 已存在：{name!r}")
+    return await TestProjectGit.create(
+        project_id=pid,
+        name=str(name),
+        repo_url=str(repo_url),
+        ref_type=_validate_enum(ref_type, GIT_REF_TYPES, field="ref_type", required=False) or "branch",
+        ref_value=str(ref_value or "main"),
+        credential_ref=dict(credential_ref or {}),
+        status=_validate_enum(status, GIT_STATUSES, field="status", required=False) or "active",
+    )
+
+
+async def get_git(git_id: Any) -> TestProjectGit:
+    try:
+        return await TestProjectGit.get(id=_as_uuid(git_id, field="git_id"))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"git 配置不存在：{git_id!r}") from None
+
+
+async def list_gits(
+    project_id: Any,
+    *,
+    status: Optional[str] = None,
+) -> list[TestProjectGit]:
+    qs = TestProjectGit.filter(project_id=_as_uuid(project_id, field="project_id"))
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("name")
+
+
+async def update_git(
+    git_id: Any,
+    *,
+    repo_url: Optional[str] = None,
+    ref_value: Optional[str] = None,
+    ref_type: Optional[str] = None,
+    credential_ref: Optional[Mapping[str, Any]] = None,
+    status: Optional[str] = None,
+) -> TestProjectGit:
+    git = await get_git(git_id)
+    if repo_url is not None:
+        if not repo_url:
+            raise ProjectValidationError("repo_url 不能为空")
+        git.repo_url = str(repo_url)
+    if ref_value is not None:
+        git.ref_value = str(ref_value)
+    if ref_type is not None:
+        git.ref_type = _validate_enum(ref_type, GIT_REF_TYPES, field="ref_type", required=True)
+    if credential_ref is not None:
+        git.credential_ref = dict(credential_ref)
+    if status is not None:
+        git.status = _validate_enum(status, GIT_STATUSES, field="status", required=True)
+    await git.save()
+    return git
+
+
+async def delete_git(git_id: Any) -> None:
+    git = await get_git(git_id)
+    await git.delete()
+
+
+# ── 源配置 ──────────────────────────────────────────────────────
+async def create_source(
+    *,
+    project_id: Any,
+    kind: str,
+    name: str,
+    adapter: str = "builtin",
+    adapter_type: str = "custom",
+    config: Optional[Mapping[str, Any]] = None,
+    sync_policy: str = "manual",
+    schedule: Optional[Mapping[str, Any]] = None,
+    status: str = "active",
+) -> TestProjectSource:
+    """配源（A/B 轨）。``kind`` 决定源性质，``adapter`` 决定轨道。"""
+    if not name:
+        raise ProjectValidationError("source name 必填")
+    pid = _as_uuid(project_id, field="project_id")
+    k = _validate_enum(kind, SOURCE_KINDS, field="kind", required=True)
+    exists = await TestProjectSource.filter(project_id=pid, kind=k, name=name).exists()
+    if exists:
+        raise ProjectValidationError(f"该项目下 {k} 源 name 已存在：{name!r}")
+    return await TestProjectSource.create(
+        project_id=pid,
+        kind=k,
+        adapter=_validate_enum(adapter, SOURCE_ADAPTERS, field="adapter", required=False) or "builtin",
+        adapter_type=str(adapter_type or "custom"),
+        name=str(name),
+        config=dict(config or {}),
+        sync_policy=_validate_enum(sync_policy, SOURCE_SYNC_POLICIES, field="sync_policy", required=False)
+        or "manual",
+        schedule=dict(schedule or {}),
+        status=_validate_enum(status, SOURCE_STATUSES, field="status", required=False) or "active",
+    )
+
+
+async def get_source(source_id: Any) -> TestProjectSource:
+    try:
+        return await TestProjectSource.get(id=_as_uuid(source_id, field="source_id"))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"源配置不存在：{source_id!r}") from None
+
+
+async def list_sources(
+    project_id: Any,
+    *,
+    kind: Optional[str] = None,
+    adapter: Optional[str] = None,
+    status: Optional[str] = None,
+) -> list[TestProjectSource]:
+    qs = TestProjectSource.filter(project_id=_as_uuid(project_id, field="project_id"))
+    if kind:
+        qs = qs.filter(kind=kind)
+    if adapter:
+        qs = qs.filter(adapter=adapter)
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("kind", "name")
+
+
+async def update_source(
+    source_id: Any,
+    *,
+    name: Optional[str] = None,
+    adapter: Optional[str] = None,
+    adapter_type: Optional[str] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    sync_policy: Optional[str] = None,
+    schedule: Optional[Mapping[str, Any]] = None,
+    status: Optional[str] = None,
+) -> TestProjectSource:
+    source = await get_source(source_id)
+    if name is not None:
+        if not name:
+            raise ProjectValidationError("source name 不能为空")
+        source.name = str(name)
+    if adapter is not None:
+        source.adapter = _validate_enum(adapter, SOURCE_ADAPTERS, field="adapter", required=True)
+    if adapter_type is not None:
+        source.adapter_type = str(adapter_type)
+    if config is not None:
+        source.config = dict(config)
+    if sync_policy is not None:
+        source.sync_policy = _validate_enum(sync_policy, SOURCE_SYNC_POLICIES, field="sync_policy", required=True)
+    if schedule is not None:
+        source.schedule = dict(schedule)
+    if status is not None:
+        source.status = _validate_enum(status, SOURCE_STATUSES, field="status", required=True)
+    await source.save()
+    return source
+
+
+async def delete_source(source_id: Any) -> None:
+    source = await get_source(source_id)
+    await source.delete()
+
+
+async def mark_source_synced(
+    source_id: Any,
+    *,
+    result: Mapping[str, Any],
+    status: str = "active",
+) -> TestProjectSource:
+    """同步后回写水位（``last_synced_at`` + ``last_sync_result``）。"""
+    from tortoise.timezone import now as _tz_now
+
+    source = await get_source(source_id)
+    source.last_synced_at = _tz_now()
+    source.last_sync_result = dict(result)
+    source.status = _validate_enum(status, SOURCE_STATUSES, field="status", required=False) or "active"
+    await source.save()
+    return source
+
+
+# ── 版本指针快照（release）───────────────────────────────────────
+async def create_release(
+    *,
+    project_id: Any,
+    version_code: str,
+    git_tags: Optional[Sequence[Mapping[str, Any]]] = None,
+    prd_versions: Optional[Sequence[Mapping[str, Any]]] = None,
+    case_versions: Optional[Sequence[Mapping[str, Any]]] = None,
+    note: Optional[str] = None,
+    created_by: Any = None,
+) -> TestProjectRelease:
+    """打版本（人工填 ``version_code``，各源指针快照）。"""
+    if not version_code:
+        raise ProjectValidationError("release version_code 必填")
+    pid = _as_uuid(project_id, field="project_id")
+    exists = await TestProjectRelease.filter(project_id=pid, version_code=str(version_code)).exists()
+    if exists:
+        raise ProjectValidationError(f"该项目下 version_code 已存在：{version_code!r}")
+    return await TestProjectRelease.create(
+        project_id=pid,
+        version_code=str(version_code),
+        git_tags=list(git_tags or []),
+        prd_versions=list(prd_versions or []),
+        case_versions=list(case_versions or []),
+        note=note,
+        created_by=_maybe_uuid(created_by, field="created_by"),
+    )
+
+
+async def get_release(release_id: Any) -> TestProjectRelease:
+    try:
+        return await TestProjectRelease.get(id=_as_uuid(release_id, field="release_id"))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"release 不存在：{release_id!r}") from None
+
+
+async def list_releases(project_id: Any) -> list[TestProjectRelease]:
+    return await TestProjectRelease.filter(
+        project_id=_as_uuid(project_id, field="project_id")
+    ).order_by("created_at")
+
+
+def _index_pointers(rows: Any, *, id_key: str) -> dict[str, Any]:
+    """把 ``[{id_key: X, value_key: V}]`` 索引成 ``{X: V}``（值键统一 ``ref``）。"""
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return {}
+    out: dict[str, Any] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        rid = row.get(id_key)
+        if rid is None:
+            continue
+        out[str(rid)] = row.get("ref")
+    return out
+
+
+def diff_releases(
+    base: TestProjectRelease,
+    head: TestProjectRelease,
+) -> dict[str, Any]:
+    """两个 release 的**版本指针 diff**（增量测试根基）。
+
+    三组指针（git_tags / prd_versions / case_versions）逐项比较，报告
+    ``added``（新出现）、``removed``（消失）、``changed``（指针变了）。
+    ``changed`` 的源 = 需要重新摄取 → 其锚点标 stale → 增量选例的输入。
+    """
+    def _norm(rows: Any, id_key: str) -> dict[str, Any]:
+        return _index_pointers(rows, id_key=id_key)
+
+    out: dict[str, Any] = {"base": base.version_code, "head": head.version_code,
+                           "git_tags": {}, "prd_versions": {}, "case_versions": {}}
+    for field_name, id_key in (("git_tags", "git_id"), ("prd_versions", "source_id"),
+                               ("case_versions", "source_id")):
+        b = _norm(getattr(base, field_name), id_key)
+        h = _norm(getattr(head, field_name), id_key)
+        changed = {k: {"from": b[k], "to": h[k]} for k in b.keys() & h.keys() if b[k] != h[k]}
+        out[field_name] = {
+            "added": sorted(h.keys() - b.keys()),
+            "removed": sorted(b.keys() - h.keys()),
+            "changed": changed,
+            "changed_ids": sorted(changed.keys()),
+        }
+    return out
+
+
+__all__ = [
+    "GIT_REF_TYPES",
+    "PROJECT_CODE_PREFIX",
+    "ProjectNotFoundError",
+    "ProjectValidationError",
+    "archive_project",
+    "create_git",
+    "create_project",
+    "create_release",
+    "create_source",
+    "delete_git",
+    "delete_source",
+    "diff_releases",
+    "get_git",
+    "get_project",
+    "get_project_by_code",
+    "get_release",
+    "get_source",
+    "list_gits",
+    "list_projects",
+    "list_releases",
+    "list_sources",
+    "mark_source_synced",
+    "update_git",
+    "update_project",
+    "update_source",
+]

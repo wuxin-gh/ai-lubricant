@@ -69,10 +69,26 @@ GAP_WRITE_METHODS: dict[str, str] = {
     "case.unlink_scenario": "write",
 }
 
+#: 测试项目域写方法（``test-project-definition.md`` §十；``project.code.*``
+#: 是真跑 git 的 ``execute``，不在此列）。
+PROJECT_WRITE_METHODS: dict[str, str] = {
+    "project.create": "write",
+    "project.update": "write",
+    "project.archive": "write",
+    "project.git.create": "write",
+    "project.git.update": "write",
+    "project.git.delete": "write",
+    "project.source.create": "write",
+    "project.source.update": "write",
+    "project.source.delete": "write",
+    "project.release.create": "write",
+}
+
 #: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3
-#: + 本轮前端缺口 4（question.list / case.scenarios / case.unlink_scenario / case.tags）= 71
-#: （能力面当前真实边界）。
-EXPECTED_TOTAL = 71
+#: + 本轮前端缺口 4（question.list / case.scenarios / case.unlink_scenario / case.tags）
+#: + 测试项目域 19（project.* / git.* / source.* / code.* / release.* / graph.query）
+#: = 90（能力面当前真实边界）。
+EXPECTED_TOTAL = 90
 
 
 @pytest_asyncio.fixture
@@ -113,7 +129,7 @@ async def tortoise_db():
 def test_new_write_methods_are_registered_with_valid_contract():
     names = set(methods.default_method_registry().names())
     assert len(names) == EXPECTED_TOTAL, f"注册表应为 {EXPECTED_TOTAL} 方法，实际 {len(names)}"
-    for name, kind in {**NEW_WRITE_METHODS, **GAP_WRITE_METHODS}.items():
+    for name, kind in {**NEW_WRITE_METHODS, **GAP_WRITE_METHODS, **PROJECT_WRITE_METHODS}.items():
         assert name in names, f"写方法未注册：{name}"
         spec = methods.get_method(name)
         assert spec.kind == kind, f"{name} 的 kind 应为 {kind}，实际 {spec.kind}"

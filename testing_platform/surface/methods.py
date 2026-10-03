@@ -142,6 +142,38 @@ from ..knowledge import (
     GraphifyNotInstalled,
     list_items as knowledge_list_items,
 )
+from ..projects import (
+    GIT_REF_TYPES,
+    GIT_STATUSES,
+    PROJECT_STATUSES,
+    SOURCE_ADAPTERS,
+    SOURCE_KINDS,
+    SOURCE_STATUSES,
+    SOURCE_SYNC_POLICIES,
+    ProjectNotFoundError,
+    ProjectValidationError,
+    archive_project,
+    create_git,
+    create_project,
+    create_release,
+    create_source,
+    delete_git,
+    delete_source,
+    diff_releases,
+    get_git,
+    get_project,
+    get_release,
+    get_source,
+    init_snapshot,
+    list_gits,
+    list_projects,
+    list_releases,
+    list_sources,
+    sync_all,
+    update_git,
+    update_project,
+    update_source,
+)
 from ..quality import (
     CRAFT_SCOPES,
     CRAFT_TARGETS,
@@ -1446,6 +1478,583 @@ async def knowledge_list(params: Mapping[str, Any]) -> dict:
     project_id = _uuid_of(params["project_id"], field_name="project_id")
     rows = await knowledge_list_items(project_id, kind=params.get("kind"))
     return {"items": [_item_document(row) for row in rows], "count": len(rows)}
+
+
+# ════════════════════════════════════════════════════════════════
+# 测试项目域（design test-project-definition.md §十）
+# ════════════════════════════════════════════════════════════════
+
+# ── project.create —— 建测试项目（写）───────────────────────────
+@register_method(
+    "project.create",
+    kind="write",
+    description="建测试项目（整个项目维度的独立实体，与 coding 零重合）。code 自动 TP-xxxx。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "项目名称（必填）"},
+            "description": {"type": "string"},
+            "created_by": {"type": "string", "description": "创建者 UUID"},
+            "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
+            "code": {"type": "string", "description": "显式 code（缺省 TP-xxxx）"},
+        },
+        "required": ["name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def project_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.projects.create_project`。"""
+    project = await create_project(
+        name=params["name"],
+        description=params.get("description"),
+        created_by=params.get("created_by"),
+        status=params.get("status", "active"),
+        code=params.get("code"),
+    )
+    return _project_document(project)
+
+
+# ── project.list —— 列测试项目（读）─────────────────────────────
+@register_method(
+    "project.list",
+    kind="read",
+    description="列测试项目（可按 status 收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
+        },
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_projects(status=params.get("status"))
+    return {"items": [_project_document(row) for row in rows], "count": len(rows)}
+
+
+# ── project.get —— 查测试项目（读）──────────────────────────────────
+@register_method(
+    "project.get",
+    kind="read",
+    description="查单个测试项目。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string", "description": "测试项目 UUID"}},
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_get(params: Mapping[str, Any]) -> dict:
+    row = await get_project(_uuid_of(params["project_id"], field_name="project_id"))
+    return {"item": _project_document(row)}
+
+
+# ── project.update —— 改测试项目（写，变更门）─────────────────────
+@register_method(
+    "project.update",
+    kind="write",
+    description="改测试项目。status/version 结构性变更必须给 change_reason（变更门）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
+            "version": {"type": "integer"},
+            "change_reason": {"type": "string"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_update(params: Mapping[str, Any]) -> dict:
+    row = await update_project(
+        params["project_id"],
+        name=params.get("name"),
+        description=params.get("description"),
+        status=params.get("status"),
+        version=params.get("version"),
+        change_reason=params.get("change_reason"),
+    )
+    return {"item": _project_document(row)}
+
+
+# ── project.archive —— 归档测试项目（写）───────────────────────────
+@register_method(
+    "project.archive",
+    kind="write",
+    description="归档测试项目（status=archived，不物理删除；需 change_reason）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "change_reason": {"type": "string"},
+        },
+        "required": ["project_id", "change_reason"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_archive(params: Mapping[str, Any]) -> dict:
+    row = await archive_project(params["project_id"], change_reason=params["change_reason"])
+    return {"item": _project_document(row)}
+
+
+# ── project.git.create —— 配 git（写）─────────────────────────────
+@register_method(
+    "project.git.create",
+    kind="write",
+    description="为测试项目配 git 仓库（1-N）。credential_ref 只存引用不存明文（env 变量名/identity id）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string", "description": "仓库名（如 backend）"},
+            "repo_url": {"type": "string", "description": "git 仓库 URL"},
+            "ref_type": {"type": "string", "enum": list(GIT_REF_TYPES)},
+            "ref_value": {"type": "string", "description": "分支名/tag/commit sha"},
+            "credential_ref": {"type": "object", "description": "凭据引用，如 {kind: env, name: GIT_TOKEN}"},
+        },
+        "required": ["project_id", "name", "repo_url", "ref_value"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}}},
+)
+async def project_git_create(params: Mapping[str, Any]) -> dict:
+    row = await create_git(
+        project_id=params["project_id"],
+        name=params["name"],
+        repo_url=params["repo_url"],
+        ref_type=params.get("ref_type", "branch"),
+        ref_value=params["ref_value"],
+        credential_ref=params.get("credential_ref"),
+    )
+    return _git_document(row)
+
+
+# ── project.git.list —— 列 git 配置（读）───────────────────────────
+@register_method(
+    "project.git.list",
+    kind="read",
+    description="列测试项目的 git 配置（可按 status 收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "status": {"type": "string", "enum": list(GIT_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_git_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_gits(_uuid_of(params["project_id"], field_name="project_id"), status=params.get("status"))
+    return {"items": [_git_document(row) for row in rows], "count": len(rows)}
+
+
+# ── project.git.update —— 改 git 配置（写）─────────────────────────
+@register_method(
+    "project.git.update",
+    kind="write",
+    description="改 git 配置（repo_url/ref/credential_ref/status）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "git_id": {"type": "string"},
+            "repo_url": {"type": "string"},
+            "ref_type": {"type": "string", "enum": list(GIT_REF_TYPES)},
+            "ref_value": {"type": "string"},
+            "credential_ref": {"type": "object"},
+            "status": {"type": "string", "enum": list(GIT_STATUSES)},
+        },
+        "required": ["git_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_git_update(params: Mapping[str, Any]) -> dict:
+    row = await update_git(
+        params["git_id"],
+        repo_url=params.get("repo_url"),
+        ref_type=params.get("ref_type"),
+        ref_value=params.get("ref_value"),
+        credential_ref=params.get("credential_ref"),
+        status=params.get("status"),
+    )
+    return {"item": _git_document(row)}
+
+
+# ── project.git.delete —— 删 git 配置（写）─────────────────────────
+@register_method(
+    "project.git.delete",
+    kind="write",
+    description="删除 git 配置。",
+    params_schema={
+        "type": "object",
+        "properties": {"git_id": {"type": "string"}},
+        "required": ["git_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def project_git_delete(params: Mapping[str, Any]) -> dict:
+    await delete_git(_uuid_of(params["git_id"], field_name="git_id"))
+    return {"deleted": True}
+
+
+# ── project.source.create —— 配源（写，A/B 轨）──────────────────────
+@register_method(
+    "project.source.create",
+    kind="write",
+    description="配知识源（A 轨内置适配器 builtin / B 轨 agent 通道）。kind=prd|case|code；sync_policy 决定触发。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "kind": {"type": "string", "enum": list(SOURCE_KINDS)},
+            "name": {"type": "string"},
+            "adapter": {"type": "string", "enum": list(SOURCE_ADAPTERS)},
+            "adapter_type": {"type": "string", "description": "excel|word|json|xmind|feishu|dingtalk|zentao|custom"},
+            "config": {"type": "object", "description": "源配置（路径/URL/接口参数）"},
+            "sync_policy": {"type": "string", "enum": list(SOURCE_SYNC_POLICIES)},
+            "schedule": {"type": "object", "description": "定时配置（sync_policy=scheduled 时用）"},
+        },
+        "required": ["project_id", "kind", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}}},
+)
+async def project_source_create(params: Mapping[str, Any]) -> dict:
+    row = await create_source(
+        project_id=params["project_id"],
+        kind=params["kind"],
+        name=params["name"],
+        adapter=params.get("adapter", "builtin"),
+        adapter_type=params.get("adapter_type", "custom"),
+        config=params.get("config"),
+        sync_policy=params.get("sync_policy", "manual"),
+        schedule=params.get("schedule"),
+    )
+    return _source_document(row)
+
+
+# ── project.source.list —— 列源配置（读）───────────────────────────
+@register_method(
+    "project.source.list",
+    kind="read",
+    description="列测试项目的源配置（可按 kind/adapter/status 收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "kind": {"type": "string", "enum": list(SOURCE_KINDS)},
+            "adapter": {"type": "string", "enum": list(SOURCE_ADAPTERS)},
+            "status": {"type": "string", "enum": list(SOURCE_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_source_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_sources(
+        _uuid_of(params["project_id"], field_name="project_id"),
+        kind=params.get("kind"),
+        adapter=params.get("adapter"),
+        status=params.get("status"),
+    )
+    return {"items": [_source_document(row) for row in rows], "count": len(rows)}
+
+
+# ── project.source.update —— 改源配置（写）─────────────────────────
+@register_method(
+    "project.source.update",
+    kind="write",
+    description="改源配置（轨道/类型/配置/同步策略/状态）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "source_id": {"type": "string"},
+            "name": {"type": "string"},
+            "adapter": {"type": "string", "enum": list(SOURCE_ADAPTERS)},
+            "adapter_type": {"type": "string"},
+            "config": {"type": "object"},
+            "sync_policy": {"type": "string", "enum": list(SOURCE_SYNC_POLICIES)},
+            "schedule": {"type": "object"},
+            "status": {"type": "string", "enum": list(SOURCE_STATUSES)},
+        },
+        "required": ["source_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_source_update(params: Mapping[str, Any]) -> dict:
+    row = await update_source(
+        params["source_id"],
+        name=params.get("name"),
+        adapter=params.get("adapter"),
+        adapter_type=params.get("adapter_type"),
+        config=params.get("config"),
+        sync_policy=params.get("sync_policy"),
+        schedule=params.get("schedule"),
+        status=params.get("status"),
+    )
+    return {"item": _source_document(row)}
+
+
+# ── project.source.delete —— 删源配置（写）─────────────────────────
+@register_method(
+    "project.source.delete",
+    kind="write",
+    description="删除源配置。",
+    params_schema={
+        "type": "object",
+        "properties": {"source_id": {"type": "string"}},
+        "required": ["source_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def project_source_delete(params: Mapping[str, Any]) -> dict:
+    await delete_source(_uuid_of(params["source_id"], field_name="source_id"))
+    return {"deleted": True}
+
+
+# ── project.code.init —— 拉取代码快照（写，确定性）─────────────────
+@register_method(
+    "project.code.init",
+    kind="execute",
+    description="拉取指定 git 配置的代码**快照**到本地工作区（clone 或 fetch+reset），供图谱抽取。",
+    params_schema={
+        "type": "object",
+        "properties": {"git_id": {"type": "string", "description": "git 配置 UUID"}},
+        "required": ["git_id"],
+    },
+    returns_schema={"type": "object", "properties": {"path": {"type": "string"}, "commit": {"type": "string"}}},
+)
+async def project_code_init(params: Mapping[str, Any]) -> dict:
+    return await init_snapshot(params["git_id"])
+
+
+# ── project.code.sync —— 同步项目下所有 git 快照（写，确定性）──────
+@register_method(
+    "project.code.sync",
+    kind="execute",
+    description="同步测试项目下所有 active git 配置的快照（幂等），返回每个仓库的 clone 结果。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"synced": {"type": "integer"}, "failed": {"type": "integer"}}},
+)
+async def project_code_sync(params: Mapping[str, Any]) -> dict:
+    return await sync_all(params["project_id"])
+
+
+# ── project.release.create —— 打版本（写）───────────────────────────
+@register_method(
+    "project.release.create",
+    kind="write",
+    description="打版本（人工填 version_code；git_tags/prd_versions/case_versions 是指针快照）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "version_code": {"type": "string", "description": "人工版本号，如 v1.2"},
+            "git_tags": {"type": "array", "description": "[{git_id, ref}]"},
+            "prd_versions": {"type": "array", "description": "[{source_id, ref}]"},
+            "case_versions": {"type": "array", "description": "[{source_id, ref}]"},
+            "note": {"type": "string"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["project_id", "version_code"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version_code": {"type": "string"}}},
+)
+async def project_release_create(params: Mapping[str, Any]) -> dict:
+    row = await create_release(
+        project_id=params["project_id"],
+        version_code=params["version_code"],
+        git_tags=params.get("git_tags"),
+        prd_versions=params.get("prd_versions"),
+        case_versions=params.get("case_versions"),
+        note=params.get("note"),
+        created_by=params.get("created_by"),
+    )
+    return _release_document(row)
+
+
+# ── project.release.list —— 列版本（读）──────────────────────────────
+@register_method(
+    "project.release.list",
+    kind="read",
+    description="列测试项目的版本指针快照。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_release_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_releases(_uuid_of(params["project_id"], field_name="project_id"))
+    return {"items": [_release_document(row) for row in rows], "count": len(rows)}
+
+
+# ── project.release.diff —— 版本间指针 diff（读，增量测试根基）──────
+@register_method(
+    "project.release.diff",
+    kind="read",
+    description="比较两个 release 的版本指针（git_tags/prd_versions/case_versions），报告 added/removed/changed。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "base_release_id": {"type": "string"},
+            "head_release_id": {"type": "string"},
+        },
+        "required": ["base_release_id", "head_release_id"],
+    },
+    returns_schema={"type": "object", "properties": {"diff": {"type": "object"}}},
+)
+async def project_release_diff(params: Mapping[str, Any]) -> dict:
+    base = await get_release(_uuid_of(params["base_release_id"], field_name="base_release_id"))
+    head = await get_release(_uuid_of(params["head_release_id"], field_name="head_release_id"))
+    return {"diff": diff_releases(base, head)}
+
+
+# ── project.graph.query —— 力导向图数据（读，阶段 5 前端）───────────
+@register_method(
+    "project.graph.query",
+    kind="read",
+    description="取测试项目的知识图谱力导向图数据：nodes（颜色=类型/透明度=可靠性）+ edges（锚点/条目之间）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "limit": {"type": "integer", "description": "节点上限，默认 500"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"nodes": {"type": "array"}, "edges": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_graph_query(params: Mapping[str, Any]) -> dict:
+    from ..knowledge.models import KnowledgeAnchor, KnowledgeEdge
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    limit = int(params.get("limit", 500))
+    anchors = await KnowledgeAnchor.filter(project_id=project_id).order_by("kind", "path", "symbol")
+    if len(anchors) > limit:
+        anchors = anchors[:limit]
+    anchor_ids = {str(a.id) for a in anchors}
+
+    # 只取两端都在节点集合内的边，避免悬挂引用
+    edges = await KnowledgeEdge.filter(project_id=project_id).order_by("from_id")
+    nodes = [
+        {
+            "id": str(a.id),
+            "kind": a.kind,
+            "label": a.label or a.symbol or a.path,
+            "path": a.path,
+            "symbol": a.symbol,
+            "reliability": _anchor_reliability(a),
+            "confidence": 1.0,
+        }
+        for a in anchors
+    ]
+    node_kind = {n["id"]: n["kind"] for n in nodes}
+    kept_edges = [
+        {
+            "id": str(e.id),
+            "source": str(e.from_id),
+            "target": str(e.to_id),
+            "relation": e.relation,
+            "confidence": e.confidence,
+        }
+        for e in edges
+        if str(e.from_id) in anchor_ids and str(e.to_id) in anchor_ids
+    ]
+    return {
+        "nodes": nodes,
+        "edges": kept_edges,
+        "count": len(nodes),
+        "meta": {"node_kinds": sorted({n["kind"] for n in nodes}), "edge_kinds": sorted({e["relation"] for e in kept_edges})},
+    }
+
+
+# ── 序列化辅助（项目域）──────────────────────────────────────────
+def _project_document(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "code": row.code,
+        "name": row.name,
+        "description": row.description,
+        "status": row.status,
+        "version": row.version,
+        "created_by": str(row.created_by) if row.created_by else None,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def _git_document(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "name": row.name,
+        "repo_url": row.repo_url,
+        "ref_type": row.ref_type,
+        "ref_value": row.ref_value,
+        "credential_ref": dict(row.credential_ref or {}),
+        "status": row.status,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def _source_document(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "kind": row.kind,
+        "adapter": row.adapter,
+        "adapter_type": row.adapter_type,
+        "name": row.name,
+        "config": dict(row.config or {}),
+        "sync_policy": row.sync_policy,
+        "schedule": dict(row.schedule or {}),
+        "last_synced_at": _iso(row.last_synced_at) if row.last_synced_at else None,
+        "last_sync_result": dict(row.last_sync_result or {}),
+        "status": row.status,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def _release_document(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "version_code": row.version_code,
+        "git_tags": list(row.git_tags or []),
+        "prd_versions": list(row.prd_versions or []),
+        "case_versions": list(row.case_versions or []),
+        "note": row.note,
+        "created_by": str(row.created_by) if row.created_by else None,
+        "created_at": _iso(row.created_at),
+    }
+
+
+def _anchor_reliability(row: Any) -> str:
+    """锚点可靠性（图谱透明度）：status 可来自 provenance 或默认 confirmed。
+
+    - deterministic 代码抽取 → ``confirmed``（实色）
+    - stale（内容 hash 变了没更新）→ ``stale``（红边）
+    - 其余 → ``candidate``（半透明）
+    """
+    prov = dict(row.provenance or {})
+    status = prov.get("status")
+    if status == "stale":
+        return "stale"
+    if status in ("confirmed", "extracted"):
+        return "confirmed"
+    if status == "candidate":
+        return "candidate"
+    # 无 provenance 标记：Graphify 抽取的锚点默认 confirmed
+    return "confirmed"
 
 
 # ════════════════════════════════════════════════════════════════

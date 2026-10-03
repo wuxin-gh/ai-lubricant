@@ -7,6 +7,8 @@
 | 文档 | 内容 |
 |---|---|
 | [`design.md`](./design.md) | **设计文档**：定位、理念、总体架构、知识体系、资产体系、能力体系、流程体系、质量体系、专项测试、数据治理；第二部分为技术设计 |
+| [`test-project-definition.md`](./test-project-definition.md) | **测试项目与知识引擎定案**（根设计，纠正"项目"三处理解偏差；双轨数据源/版本/release/力导向图/阶段划分） |
+| [`gap-audit.md`](./gap-audit.md) | 落地缺口审计（设计 34 表 vs 实际建表，逐项补齐记录） |
 
 ## 核心模型（一句话）
 
@@ -34,8 +36,20 @@
 | 07 | [校验器与门禁](./plans/07-validators-and-gates.md) | 校验规则、八道门禁落点 | 设计已定 |
 | 08 | [Agent 规则强制](./plans/08-agent-rule-enforcement.md) | **平台级底座**：如何让任意 agent 强制遵守规矩（四层防御） | 设计已定 |
 | 09 | [知识体系建设](./plans/09-knowledge-system.md) | **平台级底座**：工具即抽取器、四层存储、图谱、查询、保鲜 | 设计已定 |
+| 10 | [dsh 接入](./plans/10-dsh-integration.md) | 官方 Python SDK 实测（安装/API/工具走 MCP/环境坑） | 实测已入库 |
+| 11 | [测试项目域（阶段 1）](./plans/11-test-project-phase1.md) | 4 张新表 + 19 个方法 + 代码快照 + 图谱 query 的落地记录 | **已完成** |
 
 > 后续（用例生成、缺陷闭环、根因、沉淀回流）在方法层立住后另开计划。
+
+## 测试项目 · 阶段推进（见 [test-project-definition.md](./test-project-definition.md) §九）
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| **1** | 测试项目 CRUD + git 配置 + 代码源 init/sync + 图谱 query | **已完成**（4 张新表 + `project.*` 19 个方法 + `projects/` 模块 + 测试） |
+| 2 | 双轨数据源（内置 Excel/JSON + `source.fetch` 通道）+ 用例扫描 | 待做 |
+| 3 | PRD agent 摄取（analyst 工作流）+ 锚定 + 可靠性 | 待做 |
+| 4 | 版本 release + diff | 已铺数据模型（`mc_test_project_release` + `project.release.*`），diff 方法已实现；release 采集自动化待接 |
+| 5 | 力导向图前端 + 可靠性仪表 | 待做（`project.graph.query` 已喂数据） |
 
 ## 关键设计决策（已定，不再列为待确认）
 

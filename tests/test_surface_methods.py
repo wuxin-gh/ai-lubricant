@@ -117,6 +117,26 @@ IMPLEMENTED = {
     "craft.list",
     "craft.create",
     "craft.load",
+    # 测试项目域（test-project-definition.md §十：项目/git/源/release/图谱）
+    "project.create",
+    "project.list",
+    "project.get",
+    "project.update",
+    "project.archive",
+    "project.git.create",
+    "project.git.list",
+    "project.git.update",
+    "project.git.delete",
+    "project.source.create",
+    "project.source.list",
+    "project.source.update",
+    "project.source.delete",
+    "project.code.init",
+    "project.code.sync",
+    "project.release.create",
+    "project.release.list",
+    "project.release.diff",
+    "project.graph.query",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
@@ -146,6 +166,7 @@ async def tortoise_db():
         db_url="sqlite::memory:",
         modules={
             "testing_platform": [
+                "testing_platform.projects.models",
                 "testing_platform.assets.models",
                 "testing_platform.knowledge.models",
                 "testing_platform.quality.models",
@@ -1377,3 +1398,196 @@ async def test_env_var_list_masks_secrets(tortoise_db):
     missing = await mcp.call_tool("env.var.list", {"env_id": str(uuid.uuid4())})
     assert missing["isError"] is True
     assert missing["structuredContent"]["code"] == "not_found"
+
+
+# ════════════════════════════════════════════════════════════════
+# 测试项目域（test-project-definition.md §十）
+# ════════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_project_crud_and_git_config(tortoise_db):
+    """project.create/list/get/update/archive + git 配置 CRUD 全链路。"""
+    created = await mcp.call_tool(
+        "project.create", {"name": "平台回归", "description": "整个项目维度"}
+    )
+    assert created["isError"] is False, created["structuredContent"]
+    proj = created["structuredContent"]
+    assert proj["code"].startswith("TP-")
+    assert proj["status"] == "active"
+
+    pid = proj["id"]
+
+    # git 配置：credential_ref 只存引用
+    git = await mcp.call_tool(
+        "project.git.create",
+        {
+            "project_id": pid,
+            "name": "backend",
+            "repo_url": "https://github.com/x/y.git",
+            "ref_type": "branch",
+            "ref_value": "main",
+            "credential_ref": {"kind": "env", "name": "GIT_TOKEN"},
+        },
+    )
+    assert git["isError"] is False, git["structuredContent"]
+    git_id = git["structuredContent"]["id"]
+    assert git["structuredContent"]["credential_ref"] == {"kind": "env", "name": "GIT_TOKEN"}
+
+    # 同名冲突 → 结构化错误
+    dup = await mcp.call_tool(
+        "project.git.create",
+        {"project_id": pid, "name": "backend", "repo_url": "https://x", "ref_value": "main"},
+    )
+    assert dup["isError"] is True
+    assert dup["structuredContent"]["code"] == "invalid_request"
+
+    listed = await mcp.call_tool("project.git.list", {"project_id": pid})
+    assert listed["structuredContent"]["count"] == 1
+
+    updated = await mcp.call_tool(
+        "project.git.update", {"git_id": git_id, "ref_value": "release/1.2"}
+    )
+    assert updated["structuredContent"]["item"]["ref_value"] == "release/1.2"
+
+    # 项目 update：结构性变更（status）必须带 change_reason
+    no_reason = await mcp.call_tool(
+        "project.update", {"project_id": pid, "status": "archived"}
+    )
+    assert no_reason["isError"] is True
+
+    ok = await mcp.call_tool(
+        "project.update", {"project_id": pid, "status": "archived", "change_reason": "项目结项"}
+    )
+    assert ok["structuredContent"]["item"]["status"] == "archived"
+
+    # 不存在的项目 → not_found
+    missing = await mcp.call_tool("project.get", {"project_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_project_source_crud(tortoise_db):
+    """源配置：A/B 轨 + 同步策略 + 冲突校验。"""
+    proj = (await mcp.call_tool("project.create", {"name": "源项目"}))["structuredContent"]
+    pid = proj["id"]
+
+    src = await mcp.call_tool(
+        "project.source.create",
+        {
+            "project_id": pid,
+            "kind": "prd",
+            "name": "飞书 PRD",
+            "adapter": "agent",
+            "adapter_type": "feishu",
+            "config": {"doc_url": "https://feishu.cn/x"},
+            "sync_policy": "scheduled",
+            "schedule": {"kind": "cron", "expr": "0 9 * * *"},
+        },
+    )
+    assert src["isError"] is False, src["structuredContent"]
+    assert src["structuredContent"]["adapter"] == "agent"
+
+    # 同 kind+name 冲突
+    dup = await mcp.call_tool(
+        "project.source.create",
+        {"project_id": pid, "kind": "prd", "name": "飞书 PRD"},
+    )
+    assert dup["isError"] is True
+
+    listed = await mcp.call_tool("project.source.list", {"project_id": pid, "adapter": "agent"})
+    assert listed["structuredContent"]["count"] == 1
+
+    updated = await mcp.call_tool(
+        "project.source.update",
+        {"source_id": src["structuredContent"]["id"], "sync_policy": "manual"},
+    )
+    assert updated["structuredContent"]["item"]["sync_policy"] == "manual"
+
+    deleted = await mcp.call_tool(
+        "project.source.delete", {"source_id": src["structuredContent"]["id"]}
+    )
+    assert deleted["structuredContent"]["deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_project_release_and_diff(tortoise_db):
+    """release 指针快照 + 两版本 diff（增量测试根基）。"""
+    proj = (await mcp.call_tool("project.create", {"name": "版本项目"}))["structuredContent"]
+    pid = proj["id"]
+
+    r1 = (await mcp.call_tool(
+        "project.release.create",
+        {
+            "project_id": pid,
+            "version_code": "v1.0",
+            "git_tags": [{"git_id": "g1", "ref": "release/1.0"}],
+        },
+    ))["structuredContent"]
+    r2 = (await mcp.call_tool(
+        "project.release.create",
+        {
+            "project_id": pid,
+            "version_code": "v1.1",
+            "git_tags": [{"git_id": "g1", "ref": "release/1.1"}],
+            "case_versions": [{"source_id": "s1", "ref": "42"}],
+        },
+    ))["structuredContent"]
+
+    listed = await mcp.call_tool("project.release.list", {"project_id": pid})
+    assert listed["structuredContent"]["count"] == 2
+
+    diff = (await mcp.call_tool(
+        "project.release.diff",
+        {"base_release_id": r1["id"], "head_release_id": r2["id"]},
+    ))["structuredContent"]["diff"]
+    assert diff["base"] == "v1.0" and diff["head"] == "v1.1"
+    assert diff["git_tags"]["changed_ids"] == ["g1"]
+    assert diff["git_tags"]["changed"]["g1"] == {"from": "release/1.0", "to": "release/1.1"}
+    assert diff["case_versions"]["added"] == ["s1"]
+
+    # 重复 version_code → 结构化错误
+    dup = await mcp.call_tool(
+        "project.release.create", {"project_id": pid, "version_code": "v1.0"}
+    )
+    assert dup["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_project_graph_query(tortoise_db):
+    """图谱 query：锚点/边 → 力导向图数据；悬挂边被过滤。"""
+    from testing_platform.knowledge.models import KnowledgeAnchor, KnowledgeEdge
+
+    proj = (await mcp.call_tool("project.create", {"name": "图谱项目"}))["structuredContent"]
+    pid = uuid.UUID(proj["id"])
+    other = uuid.uuid4()
+
+    a1 = await KnowledgeAnchor.create(
+        project_id=pid, kind="function", path="a.py", symbol="f1", label="f1"
+    )
+    a2 = await KnowledgeAnchor.create(
+        project_id=pid, kind="class", path="b.py", symbol="C1", label="C1"
+    )
+    await KnowledgeAnchor.create(
+        project_id=other, kind="function", path="z.py", symbol="zzz", label="zzz"
+    )
+    e1 = await KnowledgeEdge.create(
+        project_id=pid, relation="calls",
+        from_kind="anchor", from_id=a1.id, to_kind="anchor", to_id=a2.id,
+    )
+    # 悬挂边：to 指向别的项目（不在节点集合）
+    await KnowledgeEdge.create(
+        project_id=pid, relation="calls",
+        from_kind="anchor", from_id=a1.id, to_kind="anchor", to_id=other,
+    )
+
+    out = (await mcp.call_tool("project.graph.query", {"project_id": proj["id"]}))[
+        "structuredContent"
+    ]
+    assert out["count"] == 2
+    node_ids = {n["id"] for n in out["nodes"]}
+    assert str(a1.id) in node_ids and str(a2.id) in node_ids
+    assert all(n["reliability"] in ("confirmed", "candidate", "stale") for n in out["nodes"])
+    # 只保留两端都在集合内的边
+    assert [str(e1.id)] == [e["id"] for e in out["edges"]]
+    assert out["meta"]["node_kinds"] == ["class", "function"]
