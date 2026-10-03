@@ -100,6 +100,8 @@ from ..assets import (
     get_scenario_full,
     get_transport,
     link_case_scenario,
+    list_case_scenarios_full,
+    list_case_tags,
     list_cases,
     list_custom_tools,
     list_datasets,
@@ -112,6 +114,7 @@ from ..assets import (
     list_transports,
     resolve_environment_vars,
     tag_case,
+    unlink_case_scenario,
     update_case,
     update_custom_tool,
     update_dataset,
@@ -145,10 +148,12 @@ from ..quality import (
     CRAFT_TYPES,
     QUESTION_ORIGINS,
     QUESTION_RESOLUTIONS,
+    QUESTION_STATUSES,
     QuestionBlockingError,
     ValidationResult,
     create_craft,
     list_craft,
+    list_questions,
     load_craft,
     raise_question as question_raise_service,
     resolve_question as question_resolve_service,
@@ -1745,6 +1750,69 @@ async def case_tag(params: Mapping[str, Any]) -> dict:
     return {"case_id": str(link.case_id), "tag_id": str(link.tag_id)}
 
 
+# ── case.scenarios —— 列用例↔场景关联（读，含场景详情）───────────
+@register_method(
+    "case.scenarios",
+    kind="read",
+    description="列某用例关联的场景（§2.1）：关联行 join 场景详情（code/name/status + is_primary/order），order 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {"case_id": {"type": "string", "description": "用例 UUID"}},
+        "required": ["case_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"links": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def case_scenarios(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_case_scenarios_full`。"""
+    rows = await list_case_scenarios_full(params["case_id"])
+    return {"links": rows, "count": len(rows)}
+
+
+# ── case.unlink_scenario —— 解除用例↔场景关联（写，幂等）─────────
+@register_method(
+    "case.unlink_scenario",
+    kind="write",
+    description="解除用例↔场景关联（§2.1，幂等：不存在不报错），返回删除行数。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "case_id": {"type": "string"},
+            "scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"},
+        },
+        "required": ["case_id", "scenario_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def case_unlink_scenario(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.unlink_case_scenario`（幂等）。"""
+    deleted = await unlink_case_scenario(params["case_id"], params["scenario_id"])
+    return {"deleted": int(deleted)}
+
+
+# ── case.tags —— 列用例已打标签（读）─────────────────────────────
+@register_method(
+    "case.tags",
+    kind="read",
+    description="列某用例已打标签（§2.2，join mc_test_tag），category/code 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {"case_id": {"type": "string", "description": "用例 UUID"}},
+        "required": ["case_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"tags": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def case_tags(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_case_tags`。"""
+    rows = await list_case_tags(params["case_id"])
+    return {"tags": [_tag_document(row) for row in rows], "count": len(rows)}
+
+
 # ── tag.create —— 建标签（写）───────────────────────────────────
 @register_method(
     "tag.create",
@@ -2730,6 +2798,30 @@ async def question_resolve(params: Mapping[str, Any]) -> dict:
         resolution_detail=params.get("resolution_detail"),
     )
     return _question_document(q)
+
+
+# ── question.list —— 列疑问（读）────────────────────────────────
+@register_method(
+    "question.list",
+    kind="read",
+    description="按项目列疑问（可按 status 收窄），created_at 倒序；前端疑问 Tab 与用例⚠️标取数用。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(QUESTION_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"questions": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def question_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.list_questions`。"""
+    rows = await list_questions(params["project_id"], status=params.get("status"))
+    return {"questions": [_question_document(row) for row in rows], "count": len(rows)}
 
 
 # ════════════════════════════════════════════════════════════════

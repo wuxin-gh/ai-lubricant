@@ -439,6 +439,40 @@ async def list_case_scenarios(case_id: Any) -> list[TestCaseScenario]:
     return await TestCaseScenario.filter(case_id=case.id).order_by("order", "scenario_id")
 
 
+async def list_case_scenarios_full(case_id: Any) -> list[dict[str, Any]]:
+    """用例↔场景关联 + 场景详情（§2.1）。
+
+    :func:`list_case_scenarios` 只返链接行（``TestCaseScenario``）；本函数把
+    关联行与 ``mc_test_scenario`` join 起来，每项同时携带链接语义
+    （``id/case_id/scenario_id/is_primary/order``）与场景展示字段
+    （``code/name/status``），供用例详情抽屉一次取全（免二次查场景列表）。
+    场景已删时场景字段置 ``None``（关联行仍在，不报错）。
+    """
+    case = await get_case(case_id)
+    links = await TestCaseScenario.filter(case_id=case.id).order_by("order", "scenario_id")
+    if not links:
+        return []
+    scenario_ids = [link.scenario_id for link in links]
+    scenarios = await TestScenario.filter(id__in=scenario_ids)
+    by_id = {row.id: row for row in scenarios}
+    documents: list[dict[str, Any]] = []
+    for link in links:
+        scenario = by_id.get(link.scenario_id)
+        documents.append(
+            {
+                "id": str(link.id),
+                "case_id": str(link.case_id),
+                "scenario_id": str(link.scenario_id),
+                "is_primary": bool(link.is_primary),
+                "order": int(link.order or 0),
+                "code": scenario.code if scenario else None,
+                "name": scenario.name if scenario else None,
+                "status": scenario.status if scenario else None,
+            }
+        )
+    return documents
+
+
 # ── 组装：引擎可读的场景文档 ─────────────────────────────────────
 def _step_document(step: TestScenarioStep) -> dict[str, Any]:
     """步骤行 → 引擎 step dict（``executor._normalize_steps`` 可读）。
@@ -1585,6 +1619,7 @@ __all__ = [
     "get_transport",
     "link_case_scenario",
     "list_case_scenarios",
+    "list_case_scenarios_full",
     "list_case_tags",
     "list_cases",
     "list_changes",

@@ -66,11 +66,13 @@ GAP_WRITE_METHODS: dict[str, str] = {
     "custom_tool.create": "write",
     "custom_tool.update": "write",
     "craft.create": "write",
+    "case.unlink_scenario": "write",
 }
 
-#: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3 = 67
+#: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3
+#: + 本轮前端缺口 4（question.list / case.scenarios / case.unlink_scenario / case.tags）= 71
 #: （能力面当前真实边界）。
-EXPECTED_TOTAL = 67
+EXPECTED_TOTAL = 71
 
 
 @pytest_asyncio.fixture

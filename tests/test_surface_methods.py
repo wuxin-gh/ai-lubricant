@@ -51,7 +51,10 @@ IMPLEMENTED = {
     "case.list",
     "case.get",
     "case.link_scenario",
+    "case.unlink_scenario",
     "case.tag",
+    "case.scenarios",
+    "case.tags",
     "scenario.create",
     "scenario.update",
     "scenario.create_steps",
@@ -105,6 +108,7 @@ IMPLEMENTED = {
     # 疑问（design §15.2：流程一等公民）
     "question.raise",
     "question.resolve",
+    "question.list",
     # 自定义工具（design §15.5：只拥有签名 + 指向）
     "custom_tool.list",
     "custom_tool.create",
@@ -144,6 +148,7 @@ async def tortoise_db():
             "testing_platform": [
                 "testing_platform.assets.models",
                 "testing_platform.knowledge.models",
+                "testing_platform.quality.models",
                 "testing_platform.tasks.models",
                 "testing_platform.reports.models",
                 "testing_platform.defects.models",
@@ -921,6 +926,202 @@ async def test_knowledge_list(tortoise_db):
     bad = await mcp.call_tool("knowledge.list", {"project_id": "not-a-uuid"})
     assert bad["isError"] is True
     assert bad["structuredContent"]["code"] == "invalid_params"
+
+
+# ── 11) 补齐前端缺失的 4 个方法：question.list / case.scenarios / ──
+#      case.unlink_scenario / case.tags —— 注册 + 真跑（建数据→查→解绑→再查）
+NEW_FRONTEND_METHODS: dict[str, str] = {
+    "question.list": "read",
+    "case.scenarios": "read",
+    "case.unlink_scenario": "write",
+    "case.tags": "read",
+}
+
+
+def test_new_frontend_methods_registered_with_valid_contract():
+    names = set(methods.default_method_registry().names())
+    for name, kind in NEW_FRONTEND_METHODS.items():
+        assert name in names, f"前端缺失方法未注册：{name}"
+        spec = methods.get_method(name)
+        assert spec.kind == kind, f"{name} 的 kind 应为 {kind}，实际 {spec.kind}"
+        schema = spec.params_schema
+        assert schema.get("type") == "object"
+        props = set(schema.get("properties") or {})
+        required = list(schema.get("required") or [])
+        assert required, f"{name} 至少应有一个必填参数"
+        assert set(required) <= props, f"{name} required={required} 不在 properties={sorted(props)} 内"
+        assert isinstance(spec.returns_schema, dict) and spec.returns_schema
+        assert spec.description, f"{name} 缺描述"
+
+
+def test_new_frontend_methods_required_params():
+    for name, required in [
+        ("question.list", "project_id"),
+        ("case.scenarios", "case_id"),
+        ("case.tags", "case_id"),
+    ]:
+        schema = methods.get_method(name).params_schema
+        assert schema["required"] == [required], f"{name} 必填参数应为 {required}"
+    # unlink 需 case_id + scenario_id 两个主键
+    assert set(methods.get_method("case.unlink_scenario").params_schema["required"]) == {
+        "case_id",
+        "scenario_id",
+    }
+
+
+@pytest.mark.asyncio
+async def test_question_list_orders_desc_and_filters_status(tortoise_db):
+    """question.list：按项目列疑问，created_at 倒序，status 可收窄。"""
+    pid = str(uuid.uuid4())
+
+    empty = await mcp.call_tool("question.list", {"project_id": pid})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"questions": [], "count": 0}
+
+    first = await mcp.call_tool(
+        "question.raise",
+        {"project_id": pid, "origin": "product_uncertainty", "content": "先提的疑问"},
+    )
+    assert first["isError"] is False
+    second = await mcp.call_tool(
+        "question.raise",
+        {"project_id": pid, "origin": "design_doubt", "content": "后提的疑问"},
+    )
+    assert second["isError"] is False
+    # 收敛第二条 → 只应出现在 resolved 过滤里
+    resolved = await mcp.call_tool(
+        "question.resolve", {"question_id": second["structuredContent"]["id"], "resolution": "doc"}
+    )
+    assert resolved["isError"] is False
+
+    # 显式错开 created_at（连建两条可能同微秒，倒序会退化成不稳定序）
+    from datetime import timezone
+
+    from testing_platform.quality.models import TestQuestion
+
+    await TestQuestion.filter(id=first["structuredContent"]["id"]).update(
+        created_at=datetime(2026, 10, 3, 10, 0, 0, tzinfo=timezone.utc)
+    )
+    await TestQuestion.filter(id=second["structuredContent"]["id"]).update(
+        created_at=datetime(2026, 10, 3, 10, 0, 5, tzinfo=timezone.utc)
+    )
+
+    listed = await mcp.call_tool("question.list", {"project_id": pid})
+    assert listed["isError"] is False, listed["structuredContent"]
+    body = listed["structuredContent"]
+    assert body["count"] == 2
+    # created_at 倒序：后提的在前
+    assert [q["id"] for q in body["questions"]] == [
+        second["structuredContent"]["id"],
+        first["structuredContent"]["id"],
+    ]
+    assert body["questions"][0]["status"] == "resolved"
+    assert body["questions"][1]["status"] == "open"
+    assert body["questions"][1]["content"] == "先提的疑问"
+
+    # status=open 过滤 → 只剩第一条
+    opened = await mcp.call_tool("question.list", {"project_id": pid, "status": "open"})
+    assert opened["structuredContent"]["count"] == 1
+    assert opened["structuredContent"]["questions"][0]["id"] == first["structuredContent"]["id"]
+
+    # 非法 status → invalid_params（枚举校验）
+    bad = await mcp.call_tool("question.list", {"project_id": pid, "status": "nope"})
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["code"] == "invalid_params"
+
+
+@pytest.mark.asyncio
+async def test_case_scenarios_and_unlink_roundtrip(tortoise_db):
+    """case.scenarios 返关联 + 场景详情；case.unlink_scenario 幂等解绑。"""
+    pid, me = str(uuid.uuid4()), str(uuid.uuid4())
+    case = await mcp.call_tool(
+        "case.create",
+        {"project_id": pid, "title": "下单", "confirm_source": "doc", "created_by": me},
+    )
+    case_id = case["structuredContent"]["id"]
+
+    # 空关联 → 空集
+    empty = await mcp.call_tool("case.scenarios", {"case_id": case_id})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"links": [], "count": 0}
+
+    scn = await mcp.call_tool(
+        "scenario.create",
+        {"project_id": pid, "name": "下单主流程", "status": "active"},
+    )
+    sid = scn["structuredContent"]["id"]
+    scn_code = scn["structuredContent"]["code"]
+
+    await mcp.call_tool(
+        "case.link_scenario", {"case_id": case_id, "scenario_id": sid, "is_primary": True, "order": 10}
+    )
+
+    listed = await mcp.call_tool("case.scenarios", {"case_id": case_id})
+    assert listed["isError"] is False, listed["structuredContent"]
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    link = body["links"][0]
+    assert link["case_id"] == case_id
+    assert link["scenario_id"] == sid
+    assert link["is_primary"] is True
+    assert link["order"] == 10
+    # join 出的场景详情
+    assert link["code"] == scn_code
+    assert link["name"] == "下单主流程"
+    assert link["status"] == "active"
+
+    # 解绑 → 删除 1 行；再查空
+    unlinked = await mcp.call_tool(
+        "case.unlink_scenario", {"case_id": case_id, "scenario_id": sid}
+    )
+    assert unlinked["isError"] is False, unlinked["structuredContent"]
+    assert unlinked["structuredContent"] == {"deleted": 1}
+    after = await mcp.call_tool("case.scenarios", {"case_id": case_id})
+    assert after["structuredContent"] == {"links": [], "count": 0}
+
+    # 幂等：再解绑一次 → deleted=0，不报错
+    again = await mcp.call_tool(
+        "case.unlink_scenario", {"case_id": case_id, "scenario_id": sid}
+    )
+    assert again["isError"] is False
+    assert again["structuredContent"] == {"deleted": 0}
+
+    # 未知用例 → not_found（不抛穿）
+    missing = await mcp.call_tool("case.scenarios", {"case_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_case_tags_lists_joined_tags(tortoise_db):
+    """case.tags：返回该用例已打标签（join mc_test_tag），category/code 升序。"""
+    pid, me = str(uuid.uuid4()), str(uuid.uuid4())
+    case = await mcp.call_tool(
+        "case.create",
+        {"project_id": pid, "title": "下单", "confirm_source": "doc", "created_by": me},
+    )
+    case_id = case["structuredContent"]["id"]
+
+    empty = await mcp.call_tool("case.tags", {"case_id": case_id})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"tags": [], "count": 0}
+
+    tag = await mcp.call_tool(
+        "tag.create", {"project_id": pid, "name": "smoke", "category": "purpose"}
+    )
+    tag_id = tag["structuredContent"]["id"]
+    await mcp.call_tool("case.tag", {"case_id": case_id, "tag_id": tag_id})
+
+    listed = await mcp.call_tool("case.tags", {"case_id": case_id})
+    assert listed["isError"] is False, listed["structuredContent"]
+    body = listed["structuredContent"]
+    assert body["count"] == 1
+    doc = body["tags"][0]
+    assert doc["id"] == tag_id
+    assert doc["name"] == "smoke"
+    assert doc["category"] == "purpose"
+    assert doc["project_id"] == pid
+
 
 
 # ── 9) 补齐资产缺失域的方法：注册 + kind + 契约形态 ──────────────
