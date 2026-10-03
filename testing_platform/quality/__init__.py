@@ -9,6 +9,8 @@
 - `validate(scenario, tools, assertions, methods=None)` —— 纯函数校验入口（07 §2/§4）
 - `ValidationRegistries` / `RegistryView` —— 注册表查询适配（07 §6 registry.py）
 - `STEP_TYPES` / `EPHEMERAL_SCOPES` / `KNOWN_SCOPES` —— 规则用到的枚举真相
+- 疑问 / 沉淀（design §15.2 / §15.6）—— `raise_question` / `resolve_question` /
+  `assert_not_blocked` / `create_craft` / `load_craft` 等（``.models`` / ``.service``）
 
 校验门（07 §5）落在「场景/步骤/方法入库」处：AI 生成后、编辑器保存后、导入后、
 存量回扫都跑同一套 `validate()`。
@@ -20,7 +22,35 @@ from .errors import (
     ValidationIssue,
     ValidationResult,
 )
+from .models import (
+    CRAFT_SCOPES,
+    CRAFT_STATUSES,
+    CRAFT_TARGETS,
+    CRAFT_TYPES,
+    QUESTION_ORIGINS,
+    QUESTION_RESOLUTIONS,
+    QUESTION_STATUSES,
+    CraftNotFoundError,
+    CraftValidationError,
+    QuestionBlockingError,
+    QuestionNotFoundError,
+    QuestionValidationError,
+    TestCraftAsset,
+    TestQuestion,
+)
 from .registry import RegistryView, ValidationRegistries
+from .service import (
+    assert_not_blocked,
+    create_craft,
+    get_question,
+    list_craft,
+    list_questions,
+    load_craft,
+    open_questions_for,
+    raise_question,
+    resolve_question,
+    update_craft,
+)
 from .validators import (
     CUSTOM_TOOL_PREFIX,
     EPHEMERAL_SCOPES,
@@ -40,5 +70,29 @@ __all__ = [
     "EPHEMERAL_SCOPES",
     "KNOWN_SCOPES",
     "CUSTOM_TOOL_PREFIX",
+    "CRAFT_SCOPES",
+    "CRAFT_STATUSES",
+    "CRAFT_TARGETS",
+    "CRAFT_TYPES",
+    "QUESTION_ORIGINS",
+    "QUESTION_RESOLUTIONS",
+    "QUESTION_STATUSES",
+    "CraftNotFoundError",
+    "CraftValidationError",
+    "QuestionBlockingError",
+    "QuestionNotFoundError",
+    "QuestionValidationError",
+    "TestCraftAsset",
+    "TestQuestion",
+    "assert_not_blocked",
+    "create_craft",
+    "get_question",
+    "list_craft",
+    "list_questions",
+    "load_craft",
+    "open_questions_for",
+    "raise_question",
+    "resolve_question",
+    "update_craft",
     "validate",
 ]

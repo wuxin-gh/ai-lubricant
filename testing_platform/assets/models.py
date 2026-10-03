@@ -16,6 +16,10 @@ Implements the tables defined in ``docs/ai-testing-platform/plans/01-asset-model
 ``mc_test_method_module`` 方法脚本模块（§5.1：base 基础库 / project 项目库）
 ``mc_test_method``        方法注册表（§5.1）
 ``mc_test_dataset``       数据集（§6 / design §15.4）
+``mc_test_environment``   测试环境（design §15.4 / 05：分层继承）
+``mc_test_env_variable``  环境变量（design §15.4 / 05：7 类型 + 密钥脱敏）
+``mc_test_custom_tool``   自定义工具（design §15.5：只拥有签名 + 指向）
+``mc_test_custom_tool_version`` 自定义工具版本快照（design §15.5）
 ``mc_test_change_record`` 变更记录（design §15.12，唯一版本机制）
 ======  ==========================================================
 
@@ -39,8 +43,38 @@ able to create the schema without Tortoise being initialized.
 """
 from __future__ import annotations
 
+import json as _json
+
 from tortoise import fields
 from tortoise.models import Model
+
+
+class JSONValueField(fields.JSONField):
+    """JSONB 字段，支持任意 JSON 原生值（**含顶层字符串**）。
+
+    Tortoise 内置 ``JSONField`` 把「Python str」一律当 **JSON 文本**处理：
+    裸字符串（``"https://x"``）既非法也无法无损存取。本字段把顶层字符串
+    编码成 JSON 字符串字面量（``json.dumps`` → ``"\"https://x\""``）——
+    存储是合法 JSON、读回解码成原生 ``str``，与 Postgres JSONB 的字符串
+    语义一致（环境变量 ``type=string`` 的值就存成带引号的 JSON 字符串）。
+
+    非 str 值（int/float/bool/list/dict）走内置路径（encoder 编码）。
+    """
+
+    def to_db_value(self, value, instance):  # type: ignore[override]
+        if isinstance(value, str):
+            return _json.dumps(value)
+        return super().to_db_value(value, instance)
+
+    def to_python_value(self, value):  # type: ignore[override]
+        if isinstance(value, str):
+            # DB 读回：值是本字段 json.dumps 过的 JSON 字符串字面量；
+            # 解码失败则原样返回（Python 侧直接赋的裸字符串）。
+            try:
+                return self.decoder(value)
+            except Exception:  # noqa: BLE001 —— 裸字符串原样保留
+                return value
+        return super().to_python_value(value)
 
 # --------------------------------------------------------------------------
 # Raw DDL mirroring the models below (for ``PostgresClient.pool`` deployments).
@@ -214,6 +248,64 @@ DDL = [
         UNIQUE (project_id, code)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_environment (
+        id           UUID PRIMARY KEY,
+        code         VARCHAR(128) NOT NULL,
+        name         VARCHAR(256) NOT NULL,
+        project_id   UUID         NOT NULL,
+        parent_id    UUID         REFERENCES mc_test_environment(id) ON DELETE SET NULL,
+        description  TEXT,
+        is_default   BOOLEAN      NOT NULL DEFAULT false,
+        status       VARCHAR(32)  NOT NULL DEFAULT 'active',
+        version      INTEGER      NOT NULL DEFAULT 1,
+        created_by   UUID,
+        created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_env_variable (
+        id          UUID PRIMARY KEY,
+        env_id      UUID         NOT NULL REFERENCES mc_test_environment(id) ON DELETE CASCADE,
+        key         VARCHAR(256) NOT NULL,
+        value       JSONB        NOT NULL DEFAULT 'null'::jsonb,
+        type        VARCHAR(16)  NOT NULL DEFAULT 'string',
+        is_secret   BOOLEAN      NOT NULL DEFAULT false,
+        version     INTEGER      NOT NULL DEFAULT 1,
+        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (env_id, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_custom_tool (
+        id          UUID PRIMARY KEY,
+        code        VARCHAR(128) NOT NULL,
+        project_id  UUID         NOT NULL,
+        scope       VARCHAR(16)  NOT NULL DEFAULT 'project',
+        purpose     TEXT,
+        signature   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        impl_ref    JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        status      VARCHAR(32)  NOT NULL DEFAULT 'draft',
+        version     INTEGER      NOT NULL DEFAULT 1,
+        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_custom_tool_version (
+        id            UUID PRIMARY KEY,
+        tool_id       UUID         NOT NULL REFERENCES mc_test_custom_tool(id) ON DELETE CASCADE,
+        version       INTEGER      NOT NULL,
+        snapshot      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        change_reason TEXT         NOT NULL,
+        created_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (tool_id, version)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_test_case_project     ON mc_test_case(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_tag_project      ON mc_test_tag(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_scenario_project ON mc_test_scenario(project_id)",
@@ -228,6 +320,11 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_test_method_module    ON mc_test_method(module_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_method_fullref   ON mc_test_method(full_ref)",
     "CREATE INDEX IF NOT EXISTS idx_test_dataset_project  ON mc_test_dataset(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_env_project      ON mc_test_environment(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_env_parent       ON mc_test_environment(parent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_env_var_env      ON mc_test_env_variable(env_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_project ON mc_test_custom_tool(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_ver_tool ON mc_test_custom_tool_version(tool_id)",
 ]
 
 #: ``mc_test_tag.category`` 枚举（§1 固定四类，design §15.3 决策 1）
@@ -292,6 +389,7 @@ CHANGE_ENTITY_TYPES: tuple[str, ...] = (
     "task",
     "transport",
     "dataset",
+    "environment",
 )
 
 #: ``mc_test_transport.kind`` 枚举（design §15.4）
@@ -317,6 +415,27 @@ METHOD_MODULE_STATUSES: tuple[str, ...] = (
     "deprecated",
     "archived",
 )
+
+#: ``mc_test_environment.status`` 状态机（05 §2.1：active/archived，归档不删）
+ENVIRONMENT_STATUSES: tuple[str, ...] = ("active", "archived")
+
+#: ``mc_test_env_variable.type`` 七类型（05 §2.2/§4：保持原生类型，
+#: ``{{env.port}}`` 是 int 就替换成 int）
+ENV_VARIABLE_TYPES: tuple[str, ...] = (
+    "string",
+    "int",
+    "float",
+    "boolean",
+    "json",
+    "list",
+    "dict",
+)
+
+#: ``mc_test_custom_tool.scope`` 枚举（design §15.5）
+CUSTOM_TOOL_SCOPES: tuple[str, ...] = ("project", "team")
+
+#: ``mc_test_custom_tool.status`` 状态机（design §15.5：draft|review|active|deprecated）
+CUSTOM_TOOL_STATUSES: tuple[str, ...] = ("draft", "review", "active", "deprecated")
 
 
 class TestTag(Model):
@@ -631,6 +750,141 @@ class TestDataset(Model):
         table = "mc_test_dataset"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",),)
+
+
+class TestEnvironment(Model):
+    """测试环境（design §15.4 / 05 §2.1）——**分层继承**，不是 TaskEnvironment。
+
+    ``parent_id`` 自引用：**基线(base) → 环境组 → 具体环境**（05 §3）。
+    ``null`` 表示根基线（无父）。子环境只配差异，公共变量在父级，
+    读取时**递归向上合并**（子覆盖父）——合并算法在
+    :func:`testing_platform.assets.service.resolve_environment_vars`。
+    **防循环继承**由 service 写入时校验（父链不得出现自身）。
+
+    ``is_default``：项目内默认环境（切换默认时 service 会清掉同项目其它默认）。
+    ``status`` = active/archived（05 §6：归档不删，标 archived）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=128)  # dev / staging / prod_sim
+    name = fields.CharField(max_length=256)
+    project_id = fields.UUIDField()
+    # 自引用父：Python 属性是 ``parent``（FK 关系对象），DB 列名经
+    # source_field 锁定为 ``parent_id``（05 §2.1 字段名）。null = 根基线。
+    parent = fields.ForeignKeyField(
+        "testing_platform.TestEnvironment",
+        related_name="children",
+        null=True,
+        on_delete=fields.SET_NULL,
+        source_field="parent_id",
+    )
+    description = fields.TextField(null=True)
+    is_default = fields.BooleanField(default=False)
+    status = fields.CharField(max_length=32, default="active")  # active|archived
+    version = fields.IntField(default=1)
+    created_by = fields.UUIDField(null=True)  # 人为管理（05 §2.1）
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_environment"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",), ("parent_id",))
+
+
+class TestEnvVariable(Model):
+    """环境变量（design §15.4 / 05 §2.2）——类型化 + 密钥脱敏。
+
+    ``value`` 存 JSONB 原生值（int 就是 int），``type`` 是七类型声明
+    （05 §4「保持原生类型」——``port > 8000`` 这类判断不能错）。
+    ``is_secret=true`` → 读取接口脱敏（``***`` / 末 4 位）、执行时服务端注入真值、
+    日志/报告/trace 一律脱敏（05 §5）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    env = fields.ForeignKeyField(
+        "testing_platform.TestEnvironment",
+        related_name="variables",
+        on_delete=fields.CASCADE,
+        source_field="env_id",
+    )
+    key = fields.CharField(max_length=256)
+    value = JSONValueField(null=True)  # 原生值（string/int/float/bool/json/list/dict）
+    type = fields.CharField(max_length=16, default="string")  # ENV_VARIABLE_TYPES 七类型
+    is_secret = fields.BooleanField(default=False)
+    version = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_env_variable"
+        unique_together = (("env_id", "key"),)
+        indexes = (("env_id",),)
+
+
+class TestCustomTool(Model):
+    """自定义工具（design §15.5）——**只拥有签名 + 指向，不拥有实现**。
+
+    ``impl_ref`` 只能指向公共场景（``mc_test_scenario``）或方法
+    （``mc_test_method.full_ref``），杜绝两处实现。
+    ``status`` = draft/review/active/deprecated（评审流）。
+    版本与变更理由统一走 ``mc_test_change_record`` + 本表 ``version``；
+    每次升级同时落 :class:`TestCustomToolVersion` 快照（design §15.5）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=128)
+    project_id = fields.UUIDField()
+    scope = fields.CharField(max_length=16, default="project")  # project|team
+    purpose = fields.TextField(null=True)  # 业务语义（这个工具解决什么问题）
+    signature = fields.JSONField(default=dict)  # 输入输出契约（JSONB）
+    impl_ref = fields.JSONField(default=dict)  # → scenario id 或 method.full_ref
+    status = fields.CharField(max_length=32, default="draft")  # draft|review|active|deprecated
+    version = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_custom_tool"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",), ("scope",))
+
+
+class TestCustomToolVersion(Model):
+    """自定义工具版本快照（design §15.5：``id, tool_id, version, snapshot, change_reason``）。
+
+    每次工具升级落一行 —— ``snapshot`` 是升级后的完整工具文档，
+    ``change_reason`` 即变更门理由，可据此回溯任意时刻的工具形态。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    tool = fields.ForeignKeyField(
+        "testing_platform.TestCustomTool",
+        related_name="versions",
+        on_delete=fields.CASCADE,
+        source_field="tool_id",
+    )
+    version = fields.IntField()
+    snapshot = fields.JSONField(default=dict)
+    change_reason = fields.TextField()
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_custom_tool_version"
+        unique_together = (("tool_id", "version"),)
+        indexes = (("tool_id",),)
 
 
 async def create_tables_via_pg() -> None:

@@ -53,8 +53,23 @@ NEW_WRITE_METHODS: dict[str, str] = {
     "workflow.complete": "write",
 }
 
-#: 旧 19 + 新 15 + 补齐资产缺失域 14 = 48（能力面当前真实边界）。
-EXPECTED_TOTAL = 48
+#: 本轮补齐缺口表的写方法 → 期望 kind（环境/疑问/自定义工具/沉淀）。
+GAP_WRITE_METHODS: dict[str, str] = {
+    "env.create": "write",
+    "env.update": "write",
+    "env.delete": "write",
+    "env.var.create": "write",
+    "env.var.update": "write",
+    "env.var.delete": "write",
+    "question.raise": "write",
+    "question.resolve": "write",
+    "custom_tool.create": "write",
+    "custom_tool.update": "write",
+    "craft.create": "write",
+}
+
+#: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 = 64（能力面当前真实边界）。
+EXPECTED_TOTAL = 64
 
 
 @pytest_asyncio.fixture
@@ -73,6 +88,7 @@ async def tortoise_db():
             "testing_platform": [
                 "testing_platform.assets.models",
                 "testing_platform.knowledge.models",
+                "testing_platform.quality.models",
                 "testing_platform.tasks.models",
                 "testing_platform.reports.models",
                 "testing_platform.defects.models",
@@ -90,11 +106,11 @@ async def tortoise_db():
         await Tortoise.close_connections()
 
 
-# ── 1) 注册表：15 个写方法全在，形态合法 ─────────────────────────
+# ── 1) 注册表：写方法全在，形态合法 ─────────────────────────────
 def test_new_write_methods_are_registered_with_valid_contract():
     names = set(methods.default_method_registry().names())
     assert len(names) == EXPECTED_TOTAL, f"注册表应为 {EXPECTED_TOTAL} 方法，实际 {len(names)}"
-    for name, kind in NEW_WRITE_METHODS.items():
+    for name, kind in {**NEW_WRITE_METHODS, **GAP_WRITE_METHODS}.items():
         assert name in names, f"写方法未注册：{name}"
         spec = methods.get_method(name)
         assert spec.kind == kind, f"{name} 的 kind 应为 {kind}，实际 {spec.kind}"
@@ -121,7 +137,7 @@ def test_write_methods_kind_annotation_reaches_mcp():
 # ── 2) 空参数 → 结构化 invalid_params（一个都不许抛穿）──────────
 @pytest.mark.asyncio
 async def test_empty_params_are_structured_invalid_params():
-    for name in NEW_WRITE_METHODS:
+    for name in {**NEW_WRITE_METHODS, **GAP_WRITE_METHODS}:
         out = await mcp.call_tool(name, {})
         assert out["isError"] is True, f"{name} 空参数应报错"
         err = out["structuredContent"]
@@ -526,8 +542,6 @@ async def test_workflow_start_and_complete(tortoise_db):
 # ── 9) 未实现的方法依然不注册（边界不回退）───────────────────────
 def test_unimplemented_methods_still_not_registered():
     still_pending = {
-        "question.raise",
-        "question.resolve",
         "knowledge.profile",
         "case.confirm",
         "scenario.generate",
@@ -536,7 +550,6 @@ def test_unimplemented_methods_still_not_registered():
         "run.status",
         "run.result",
         "bug.triage",
-        "craft.load",
     }
     names = set(methods.default_method_registry().names())
     for name in still_pending:

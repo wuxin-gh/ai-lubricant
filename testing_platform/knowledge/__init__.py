@@ -25,13 +25,18 @@ from .adapter import (
 from .graphify_runner import GraphifyNotInstalled, GraphifyRunner
 from .models import (
     DDL,
+    KNOWLEDGE_SOURCE_KINDS,
+    KNOWLEDGE_SOURCE_STATUSES,
+    KNOWLEDGE_SOURCE_TYPES,
+    KNOWLEDGE_SYNC_POLICIES,
     KnowledgeAnchor,
     KnowledgeEdge,
     KnowledgeItem,
+    KnowledgeSource,
     TestProfile,
     create_tables_via_pg,
 )
-from .service import list_anchors, list_items
+from .service import create_source, get_source, list_anchors, list_items, list_sources
 
 __all__ = [
     "DDL",
@@ -39,16 +44,24 @@ __all__ = [
     "GraphifyAdapter",
     "GraphifyNotInstalled",
     "GraphifyRunner",
+    "KNOWLEDGE_SOURCE_KINDS",
+    "KNOWLEDGE_SOURCE_STATUSES",
+    "KNOWLEDGE_SOURCE_TYPES",
+    "KNOWLEDGE_SYNC_POLICIES",
     "KnowledgeAnchor",
     "KnowledgeEdge",
     "KnowledgeItem",
+    "KnowledgeSource",
     "MappedEdge",
     "MappedNode",
     "NodeIdentity",
     "ParsedGraph",
     "TestProfile",
     "UpsertStats",
+    "create_source",
     "create_tables_via_pg",
+    "get_source",
     "list_anchors",
     "list_items",
+    "list_sources",
 ]

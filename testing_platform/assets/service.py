@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import json as _json
 import uuid as _uuid
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
@@ -29,6 +30,10 @@ from .models import (
     CASE_CONFIRM_SOURCES,
     CASE_STATUSES,
     CHANGE_ENTITY_TYPES,
+    CUSTOM_TOOL_SCOPES,
+    CUSTOM_TOOL_STATUSES,
+    ENV_VARIABLE_TYPES,
+    ENVIRONMENT_STATUSES,
     METHOD_MODULE_KINDS,
     METHOD_MODULE_STATUSES,
     SCENARIO_EXEC_MODES,
@@ -41,7 +46,11 @@ from .models import (
     TestCaseScenario,
     TestCaseTag,
     TestChangeRecord,
+    TestCustomTool,
+    TestCustomToolVersion,
     TestDataset,
+    TestEnvVariable,
+    TestEnvironment,
     TestMethod,
     TestMethodModule,
     TestScenario,
@@ -944,27 +953,632 @@ async def update_dataset(
     )
 
 
+# ── 环境管理（design §15.4 / 05：分层继承 + 密钥脱敏）────────────
+#: 密钥脱敏掩码（05 §5：读取接口脱敏）
+SECRET_MASK = "***"
+
+
+def mask_secret_value(value: Any) -> Any:
+    """密钥变量读取时脱敏：字符串保留末 4 位，其余一律 ``***``。
+
+    ``is_secret=true`` 的变量在**读取接口**返回脱敏形态（05 §5），
+    引擎执行时由服务端注入真值（本函数只用于读面/日志面）。
+    """
+    if isinstance(value, str) and value:
+        return f"{SECRET_MASK}{value[-4:]}"
+    return SECRET_MASK
+
+
+class EnvironmentCycleError(AssetValidationError):
+    """环境继承成环：父链出现自身（05 §3「防循环继承」）。
+
+    写入时校验（创建/修改 ``parent_id``），父链不得出现自身。
+    """
+
+
+class EnvironmentNotFoundError(AssetNotFoundError):
+    """环境不存在。"""
+
+
+ENVIRONMENT_EDITABLE_FIELDS: tuple[str, ...] = (
+    "code",
+    "name",
+    "description",
+    "parent_id",
+    "is_default",
+    "status",
+)
+
+
+async def create_environment(
+    *,
+    project_id: Any,
+    code: str,
+    name: str,
+    parent_id: Optional[Any] = None,
+    description: Optional[str] = None,
+    is_default: bool = False,
+    status: str = "active",
+    created_by: Optional[Any] = None,
+) -> TestEnvironment:
+    """建环境（05 §2.1）。``parent_id`` 空 = 根基线，非空 = 环境组/具体环境。
+
+    **防循环继承**：写入时从 ``parent_id`` 向上回溯，若父链出现
+    新建环境自身即拒绝（本函数新建无 id，故只校验父链本身不重复 +
+    父环境必须属于同一项目）。
+    """
+    pid = _as_uuid(project_id, field="project_id")
+    if not code:
+        raise AssetValidationError("环境 code 必填（dev / staging / prod_sim）")
+    if not name:
+        raise AssetValidationError("环境 name 必填")
+    env_status = _validate_enum(status, ENVIRONMENT_STATUSES, field="status", required=False) or "active"
+
+    parent: Optional[TestEnvironment] = None
+    if parent_id not in (None, ""):
+        parent = await get_environment(parent_id)
+        if str(parent.project_id) != str(pid):
+            raise AssetValidationError("环境父级必须属于同一项目（分层继承按项目隔离）")
+        # 父链本身不允许重复（新建环境还没有 id，只要父链无环即可）
+        await _assert_parent_chain_acyclic(parent, None)
+
+    env = await TestEnvironment.create(
+        project_id=pid,
+        code=str(code),
+        name=name,
+        parent=parent,
+        description=description,
+        is_default=bool(is_default),
+        status=env_status,
+        created_by=_maybe_uuid(created_by, field="created_by"),
+    )
+    if is_default:
+        await _clear_other_defaults(pid, exclude_id=env.id)
+    return env
+
+
+async def get_environment(env_id: Any) -> TestEnvironment:
+    """按 UUID 主键或 ``code`` 取环境。"""
+    lookup: dict[str, Any]
+    try:
+        lookup = {"id": _as_uuid(env_id, field="env_id")}
+    except AssetValidationError:
+        lookup = {"code": str(env_id)}
+    try:
+        return await TestEnvironment.get(**lookup)
+    except DoesNotExist:
+        raise EnvironmentNotFoundError(f"环境不存在：{env_id!r}") from None
+
+
+async def list_environments(
+    project_id: Any, *, status: Optional[str] = None, include_archived: bool = False
+) -> list[TestEnvironment]:
+    """按项目列环境（按 code 升序）。
+
+    ``status=None`` 默认只列 ``active``；要含 archived 传 ``include_archived=True``
+    或显式 ``status="archived"``。
+    """
+    pid = _as_uuid(project_id, field="project_id")
+    qs = TestEnvironment.filter(project_id=pid)
+    if status:
+        qs = qs.filter(status=_validate_enum(status, ENVIRONMENT_STATUSES, field="status", required=True))
+    elif not include_archived:
+        qs = qs.filter(status="active")
+    return await qs.order_by("code")
+
+
+async def _assert_parent_chain_acyclic(env: TestEnvironment, target_id: Any) -> None:
+    """从 ``env`` 沿 parent 链向上回溯，防成环（05 §3）。
+
+    ``target_id`` 是待写入环境的 id（修改时是自身 id）——若父链上出现
+    ``target_id`` 即 ``target_id`` 会变成自己的祖先 → 环。
+    """
+    seen: set[str] = set()
+    cur: Optional[TestEnvironment] = env
+    while cur is not None:
+        cur_id = str(cur.id)
+        if target_id is not None and cur_id == str(target_id):
+            raise EnvironmentCycleError(
+                f"环境继承成环被拒：父链出现自身 {target_id!r}（05 §3 防循环）"
+            )
+        if cur_id in seen:
+            raise EnvironmentCycleError(f"环境继承父链本身成环：{cur_id!r}")
+        seen.add(cur_id)
+        if cur.parent_id is None:
+            break
+        try:
+            cur = await TestEnvironment.get(id=cur.parent_id)
+        except DoesNotExist:
+            raise EnvironmentNotFoundError(
+                f"环境 {cur_id!r} 的父环境不存在：{cur.parent_id!r}"
+            ) from None
+
+
+async def _validate_new_parent(env: TestEnvironment, parent_id: Any) -> Optional[TestEnvironment]:
+    """更新 parent_id 时：解析父、校验同项目、校验不形成环。"""
+    if parent_id in (None, ""):
+        await _assert_parent_chain_acyclic(env, None)  # 只是清父，无环风险（仍校验父链完整）
+        return None
+    parent = await get_environment(parent_id)
+    if str(parent.project_id) != str(env.project_id):
+        raise AssetValidationError("环境父级必须属于同一项目（分层继承按项目隔离）")
+    await _assert_parent_chain_acyclic(parent, str(env.id))
+    return parent
+
+
+async def update_environment(
+    env_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    propagation: Optional[Mapping[str, Any]] = None,
+    rollback_ref: Optional[Any] = None,
+    **values: Any,
+) -> TestEnvironment:
+    """改环境（05 §6 编辑）。**变更门**：``change_reason`` 必填。
+
+    ``parent_id`` 变更会先做**防循环校验**（父链不得出现自身）。
+    """
+    env = await get_environment(env_id)
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "environment.update 必须提供 change_reason（design §15.12 变更门）"
+        )
+
+    # 白名单 + 归一化 + 防循环
+    allowed_set = set(ENVIRONMENT_EDITABLE_FIELDS)
+    unknown = [key for key in values if key not in allowed_set]
+    if unknown:
+        raise AssetValidationError(
+            f"环境不允许修改字段：{unknown}（可改：{sorted(allowed_set)}）"
+        )
+
+    clean: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "status":
+            value = _validate_enum(value, ENVIRONMENT_STATUSES, field=key, required=False)
+        elif key == "parent_id":
+            parent = await _validate_new_parent(env, value)
+            # Tortoise FK：setattr 时直接写 parent_id 列即可
+            clean["parent_id"] = parent.id if parent else None
+            continue
+        elif key == "is_default":
+            value = bool(value)
+        clean[key] = value
+
+    if not clean:
+        raise AssetValidationError("environment.update 未提供任何字段")
+
+    # 记旧默认，便于变更后重排
+    was_default = bool(env.is_default)
+    updated = await _apply_update(
+        env,
+        entity_type="environment",
+        allowed=ENVIRONMENT_EDITABLE_FIELDS,
+        values=clean,
+        change_reason=str(change_reason).strip(),
+        propagation=propagation,
+        rollback_ref=rollback_ref,
+    )
+    if values.get("is_default") and not was_default:
+        await _clear_other_defaults(env.project_id, exclude_id=env.id)
+    return updated
+
+
+async def _clear_other_defaults(project_id: Any, exclude_id: Any) -> None:
+    """同项目内其它环境的 is_default 清掉（默认环境项目内唯一）。"""
+    await (
+        TestEnvironment.filter(project_id=_as_uuid(project_id, field="project_id"))
+        .exclude(id=exclude_id)
+        .update(is_default=False)
+    )
+
+
+async def delete_environment(env_id: Any) -> int:
+    """删除环境（级联删变量；若作父级被引用则拒绝，需先改父）。"""
+    env = await get_environment(env_id)
+    children = await TestEnvironment.filter(parent_id=env.id).count()
+    if children:
+        raise AssetValidationError(
+            f"环境 {env.code!r} 仍是 {children} 个子环境的父级（分层继承），"
+            "请先迁移子环境的 parent_id 再删除"
+        )
+    return await TestEnvironment.filter(id=env.id).delete()
+
+
+# ── 环境变量（design §15.4 / 05 §2.2）───────────────────────────
+ENV_VARIABLE_EDITABLE_FIELDS: tuple[str, ...] = ("key", "value", "type", "is_secret")
+
+
+def _coerce_env_value(value: Any, var_type: str) -> Any:
+    """按类型声明校验/归一化变量值（05 §4「保持原生类型」）。
+
+    ``value`` 是 JSONB 原生值：int 就是 int、bool 就是 bool，绝不当字符串。
+    字符串的 JSONB 编码/解码由 :class:`~testing_platform.assets.models.JSONValueField`
+    负责（Tortoise 内置 JSONField 不支持顶层字符串）。
+    """
+    if value is None:
+        return None
+    if var_type == "string":
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise AssetValidationError(f"string 类型变量值不合法：{value!r}")
+        return str(value)
+    if var_type == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AssetValidationError(f"int 类型变量值必须是整数：{value!r}")
+        return int(value)
+    if var_type == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise AssetValidationError(f"float 类型变量值必须是数字：{value!r}")
+        return float(value)
+    if var_type == "boolean":
+        if not isinstance(value, bool):
+            raise AssetValidationError(f"boolean 类型变量值必须是布尔：{value!r}")
+        return bool(value)
+    if var_type == "list":
+        if not isinstance(value, (list, tuple)):
+            raise AssetValidationError(f"list 类型变量值必须是列表：{value!r}")
+        return list(value)
+    if var_type in ("json", "dict"):
+        if not isinstance(value, Mapping):
+            raise AssetValidationError(f"{var_type} 类型变量值必须是对象：{value!r}")
+        return _jsonify(dict(value))
+    raise AssetValidationError(f"未知变量类型：{var_type!r}")
+
+
+async def create_env_variable(
+    *,
+    env_id: Any,
+    key: str,
+    value: Any = None,
+    type: str = "string",
+    is_secret: bool = False,
+) -> TestEnvVariable:
+    """给环境建变量（05 §2.2）。``type`` 七类型之一；``value`` 保持原生类型。"""
+    env = await get_environment(env_id)
+    if not key:
+        raise AssetValidationError("环境变量 key 必填")
+    var_type = _validate_enum(type, ENV_VARIABLE_TYPES, field="type", required=True)
+    return await TestEnvVariable.create(
+        env=env,
+        key=str(key),
+        value=_coerce_env_value(value, var_type),
+        type=var_type,
+        is_secret=bool(is_secret),
+    )
+
+
+async def list_env_variables(env_id: Any, *, mask_secrets: bool = True) -> list[TestEnvVariable]:
+    """列某环境的变量。``mask_secrets=True``（默认）时密钥值脱敏（05 §5）。"""
+    env = await get_environment(env_id)
+    rows = await TestEnvVariable.filter(env_id=env.id).order_by("key")
+    if not mask_secrets:
+        return rows
+    for row in rows:
+        if row.is_secret:
+            row.value = mask_secret_value(row.value)
+    return rows
+
+
+async def update_env_variable(
+    var_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    **values: Any,
+) -> TestEnvVariable:
+    """改环境变量（05 §6 编辑变量）。``change_reason`` 可选（不强制变更门）。
+
+    变量层变更只递增 ``version``（design §15.12 的变更门只约束环境本体；
+    变量是叶子数据，按 §6「编辑变量」操作，不另写 change_record）。
+    """
+    try:
+        var = await TestEnvVariable.get(id=_as_uuid(var_id, field="var_id"))
+    except DoesNotExist:
+        raise AssetNotFoundError(f"环境变量不存在：{var_id!r}") from None
+
+    allowed_set = set(ENV_VARIABLE_EDITABLE_FIELDS)
+    unknown = [key for key in values if key not in allowed_set]
+    if unknown:
+        raise AssetValidationError(
+            f"环境变量不允许修改字段：{unknown}（可改：{sorted(allowed_set)}）"
+        )
+    if not values:
+        raise AssetValidationError("环境变量 update 未提供任何字段")
+
+    clean: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "type":
+            value = _validate_enum(value, ENV_VARIABLE_TYPES, field=key, required=True)
+        elif key == "value":
+            var_type = values.get("type") or var.type
+            value = _coerce_env_value(value, var_type)
+        clean[key] = value
+
+    for key, new_value in clean.items():
+        setattr(var, key, new_value)
+    var.version = int(var.version or 1) + 1
+    await var.save()
+    return var
+
+
+async def delete_env_variable(var_id: Any) -> int:
+    """删除环境变量，返回删除行数（0 = 不存在）。"""
+    try:
+        var = await TestEnvVariable.get(id=_as_uuid(var_id, field="var_id"))
+    except DoesNotExist:
+        return 0
+    return await TestEnvVariable.filter(id=var.id).delete()
+
+
+async def _environment_chain(env_id: Any) -> list[TestEnvironment]:
+    """环境继承链（根 → 叶，含自身），沿 ``parent_id`` 向上回溯（05 §3）。
+
+    顺带做**防循环**校验（数据损坏兜底）：链上同一 id 出现两次即成环。
+    """
+    chain: list[TestEnvironment] = []
+    seen: set[str] = set()
+    cur: Optional[TestEnvironment] = await get_environment(env_id)
+    while cur is not None:
+        cur_id = str(cur.id)
+        if cur_id in seen:
+            raise EnvironmentCycleError(
+                f"环境继承链成环：{' -> '.join(list(seen) + [cur_id])}（05 §3 防循环）"
+            )
+        seen.add(cur_id)
+        chain.append(cur)
+        if cur.parent_id is None:
+            break
+        try:
+            cur = await TestEnvironment.get(id=cur.parent_id)
+        except DoesNotExist:
+            raise EnvironmentNotFoundError(
+                f"环境 {cur_id!r} 的父环境不存在：{cur.parent_id!r}"
+            ) from None
+    chain.reverse()  # 根在前、叶在后（父先子后）
+    return chain
+
+
+async def resolve_environment_vars(
+    env_id: Any,
+    *,
+    mask_secrets: bool = True,
+) -> dict[str, Any]:
+    """**递归继承合并**（05 §3 / 06 §2.3）：父先子后，子覆盖父。
+
+    返回 ``{变量key: 值}`` —— 值保持**原生类型**（``{{env.port}}`` 是 int 就
+    是 int）。读取密钥变量时默认脱敏（``mask_secrets=True``，05 §5）。
+    """
+    chain = await _environment_chain(env_id)
+    merged: dict[str, Any] = {}
+    for env in chain:  # 父 → 子
+        for var in await TestEnvVariable.filter(env_id=env.id).order_by("key"):
+            value = var.value
+            if var.is_secret and mask_secrets:
+                value = mask_secret_value(value)
+            merged[var.key] = value
+    return merged
+
+
+async def get_env_chain_documents(env_id: Any) -> list[dict[str, Any]]:
+    """环境继承链 → 引擎 ``envs`` 参数形态（根 → 叶，06 §2.3）。"""
+    chain = await _environment_chain(env_id)
+    return [
+        {
+            "id": str(env.id),
+            "parent_id": str(env.parent_id) if env.parent_id else None,
+            "vars": {
+                v.key: (mask_secret_value(v.value) if v.is_secret else v.value)
+                for v in await TestEnvVariable.filter(env_id=env.id)
+            },
+        }
+        for env in chain
+    ]
+
+
+# ── 自定义工具（design §15.5：只拥有签名 + 指向）────────────────
+CUSTOM_TOOL_EDITABLE_FIELDS: tuple[str, ...] = (
+    "code",
+    "scope",
+    "purpose",
+    "signature",
+    "impl_ref",
+    "status",
+)
+
+
+def _validate_custom_tool_impl_ref(impl_ref: Any) -> dict[str, Any]:
+    """impl_ref 归一化：只能指向 mc_test_scenario 或 mc_test_method.full_ref。
+
+    design §15.5「只拥有签名 + 指向，不拥有实现」——杜绝两处实现。
+    形态：``{"kind": "scenario", "id": "..."}`` 或
+    ``{"kind": "method", "full_ref": "base.crypto.sign"}``。
+    """
+    if not impl_ref:
+        raise AssetValidationError("custom_tool impl_ref 必填（指向 scenario 或 method.full_ref）")
+    ref = dict(impl_ref)
+    kind = ref.get("kind")
+    if kind not in ("scenario", "method"):
+        raise AssetValidationError(
+            f"impl_ref.kind 必须是 scenario 或 method，实际 {kind!r}（design §15.5）"
+        )
+    if kind == "scenario":
+        if not ref.get("id"):
+            raise AssetValidationError("impl_ref=scenario 必须带 id")
+    else:
+        if not ref.get("full_ref"):
+            raise AssetValidationError("impl_ref=method 必须带 full_ref")
+    return ref
+
+
+async def create_custom_tool(
+    *,
+    project_id: Any,
+    code: str,
+    purpose: Optional[str] = None,
+    signature: Optional[Mapping[str, Any]] = None,
+    impl_ref: Optional[Mapping[str, Any]] = None,
+    scope: str = "project",
+    status: str = "draft",
+) -> TestCustomTool:
+    """建自定义工具（design §15.5）。``impl_ref`` 指向场景或方法（二选一）。"""
+    if not code:
+        raise AssetValidationError("自定义工具 code 必填")
+    return await TestCustomTool.create(
+        project_id=_as_uuid(project_id, field="project_id"),
+        code=str(code),
+        scope=_validate_enum(scope, CUSTOM_TOOL_SCOPES, field="scope", required=True),
+        purpose=purpose,
+        signature=_jsonify(dict(signature or {})),
+        impl_ref=_jsonify(_validate_custom_tool_impl_ref(impl_ref)),
+        status=_validate_enum(status, CUSTOM_TOOL_STATUSES, field="status", required=False) or "draft",
+    )
+
+
+async def get_custom_tool(tool_id: Any) -> TestCustomTool:
+    """按 UUID 主键或 ``code`` 取自定义工具。"""
+    lookup: dict[str, Any]
+    try:
+        lookup = {"id": _as_uuid(tool_id, field="tool_id")}
+    except AssetValidationError:
+        lookup = {"code": str(tool_id)}
+    try:
+        return await TestCustomTool.get(**lookup)
+    except DoesNotExist:
+        raise AssetNotFoundError(f"自定义工具不存在：{tool_id!r}") from None
+
+
+async def list_custom_tools(
+    project_id: Any,
+    *,
+    scope: Optional[str] = None,
+    status: Optional[str] = None,
+) -> list[TestCustomTool]:
+    """按项目列自定义工具（可按 scope/status 收窄），code 升序。"""
+    pid = _as_uuid(project_id, field="project_id")
+    qs = TestCustomTool.filter(project_id=pid)
+    if scope:
+        qs = qs.filter(scope=scope)
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("code")
+
+
+async def update_custom_tool(
+    tool_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    propagation: Optional[Mapping[str, Any]] = None,
+    rollback_ref: Optional[Any] = None,
+    **values: Any,
+) -> TestCustomTool:
+    """改自定义工具（design §15.5 / §15.12 变更门强制）。
+
+    每次升级落一行 :class:`TestCustomToolVersion` 快照（snapshot = 升级后的完整文档）。
+    """
+    tool = await get_custom_tool(tool_id)
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "custom_tool.update 必须提供 change_reason（design §15.12 变更门）"
+        )
+    allowed_set = set(CUSTOM_TOOL_EDITABLE_FIELDS)
+    unknown = [key for key in values if key not in allowed_set]
+    if unknown:
+        raise AssetValidationError(
+            f"自定义工具不允许修改字段：{unknown}（可改：{sorted(allowed_set)}）"
+        )
+
+    clean: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "scope":
+            value = _validate_enum(value, CUSTOM_TOOL_SCOPES, field=key, required=True)
+        elif key == "status":
+            value = _validate_enum(value, CUSTOM_TOOL_STATUSES, field=key, required=True)
+        elif key == "impl_ref":
+            value = _jsonify(_validate_custom_tool_impl_ref(value))
+        elif key in {"signature", "purpose"}:
+            value = _jsonify(dict(value)) if key == "signature" else value
+        clean[key] = value
+
+    if not clean:
+        raise AssetValidationError("custom_tool.update 未提供任何字段")
+
+    updated = await _apply_update(
+        tool,
+        entity_type="custom_tool",
+        allowed=CUSTOM_TOOL_EDITABLE_FIELDS,
+        values=clean,
+        change_reason=str(change_reason).strip(),
+        propagation=propagation,
+        rollback_ref=rollback_ref,
+    )
+    await TestCustomToolVersion.create(
+        tool=updated,
+        version=updated.version,
+        snapshot=_jsonify(_custom_tool_document(updated)),
+        change_reason=str(change_reason).strip(),
+    )
+    return updated
+
+
+def _custom_tool_document(tool: TestCustomTool) -> dict[str, Any]:
+    """自定义工具行 → JSON 文档（供版本快照/协议层返回）。"""
+    return {
+        "id": str(tool.id),
+        "code": tool.code,
+        "project_id": str(tool.project_id),
+        "scope": tool.scope,
+        "purpose": tool.purpose,
+        "signature": dict(tool.signature or {}),
+        "impl_ref": dict(tool.impl_ref or {}),
+        "status": tool.status,
+        "version": tool.version,
+    }
+
+
+async def list_custom_tool_versions(tool_id: Any) -> list[TestCustomToolVersion]:
+    """某工具的全部版本快照（旧 → 新）。"""
+    tool = await get_custom_tool(tool_id)
+    return await TestCustomToolVersion.filter(tool_id=tool.id).order_by("version")
+
+
 __all__ = [
     "AssetNotFoundError",
     "AssetValidationError",
     "CASE_CODE_PREFIX",
     "CASE_EDITABLE_FIELDS",
+    "CUSTOM_TOOL_EDITABLE_FIELDS",
+    "CUSTOM_TOOL_SCOPES",
+    "CUSTOM_TOOL_STATUSES",
     "ChangeReasonRequiredError",
     "DATASET_EDITABLE_FIELDS",
+    "ENV_VARIABLE_EDITABLE_FIELDS",
+    "ENV_VARIABLE_TYPES",
+    "ENVIRONMENT_EDITABLE_FIELDS",
+    "ENVIRONMENT_STATUSES",
+    "EnvironmentCycleError",
+    "EnvironmentNotFoundError",
     "SCENARIO_CODE_PREFIX",
     "SCENARIO_EDITABLE_FIELDS",
+    "SECRET_MASK",
     "TRANSPORT_EDITABLE_FIELDS",
     "create_case",
+    "create_custom_tool",
     "create_dataset",
+    "create_env_variable",
+    "create_environment",
     "create_method",
     "create_method_module",
     "create_scenario",
     "create_steps",
     "create_tag",
     "create_transport",
+    "delete_env_variable",
+    "delete_environment",
     "delete_transport",
     "get_case",
+    "get_custom_tool",
     "get_dataset",
+    "get_env_chain_documents",
+    "get_environment",
     "get_method_module",
     "get_scenario",
     "get_scenario_full",
@@ -974,19 +1588,28 @@ __all__ = [
     "list_case_tags",
     "list_cases",
     "list_changes",
+    "list_custom_tool_versions",
+    "list_custom_tools",
     "list_datasets",
+    "list_env_variables",
+    "list_environments",
     "list_method_modules",
     "list_methods",
     "list_scenarios",
     "list_steps",
     "list_tags",
     "list_transports",
+    "mask_secret_value",
     "record_change",
+    "resolve_environment_vars",
     "tag_case",
     "unlink_case_scenario",
     "untag_case",
     "update_case",
+    "update_custom_tool",
     "update_dataset",
+    "update_env_variable",
+    "update_environment",
     "update_scenario",
     "update_transport",
 ]

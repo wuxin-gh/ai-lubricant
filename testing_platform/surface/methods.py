@@ -46,13 +46,11 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
 方法                                                                 等什么
 =================================================================  ==========
 ``knowledge.profile``                                               测试画像模块（mc_test_profile 读写）
-``question.raise`` / ``question.resolve``                            疑问域（mc_test_question）
 ``case.confirm``                                                     用例确认门（用户确认流）
 ``scenario.generate``                                                场景生成工作流（LLM 角色，非确定性）
-``tool.register``                                                    自定义工具评审流（mc_test_custom_tool）
+``tool.register``                                                    自定义工具评审流（进阶，custom_tool.* 已落 CRUD）
 ``run.status`` / ``run.result``                                      执行调度（mc_test_run 生命周期）
 ``bug.triage``                                                       失败分流接线（纯函数已在 defects.triage）
-``craft.load``                                                       沉淀域（mc_test_craft_asset）
 =================================================================  ==========
 """
 from __future__ import annotations
@@ -68,8 +66,12 @@ from ..assets import (
     AssetValidationError,
     CASE_EDITABLE_FIELDS,
     CASE_STATUSES,
+    CUSTOM_TOOL_SCOPES,
+    CUSTOM_TOOL_STATUSES,
     ChangeReasonRequiredError,
     DATASET_EDITABLE_FIELDS,
+    ENV_VARIABLE_TYPES,
+    ENVIRONMENT_STATUSES,
     SCENARIO_EDITABLE_FIELDS,
     SCENARIO_EXEC_MODES,
     SCENARIO_STATUSES,
@@ -78,30 +80,41 @@ from ..assets import (
     TRANSPORT_KINDS,
     TRANSPORT_STATUSES,
     create_case,
+    create_custom_tool,
     create_dataset,
+    create_env_variable,
+    create_environment,
     create_method,
     create_method_module,
     create_scenario,
     create_steps,
     create_tag,
     create_transport,
+    delete_env_variable,
+    delete_environment,
     delete_transport,
     get_case,
-    get_dataset,
-    get_method_module,
+    get_env_chain_documents,
+    get_environment,
     get_scenario_full,
     get_transport,
     link_case_scenario,
     list_cases,
+    list_custom_tools,
     list_datasets,
+    list_environments,
     list_method_modules,
     list_methods,
     list_scenarios,
     list_tags,
     list_transports,
+    resolve_environment_vars,
     tag_case,
     update_case,
+    update_custom_tool,
     update_dataset,
+    update_env_variable,
+    update_environment,
     update_scenario,
     update_transport,
 )
@@ -124,7 +137,21 @@ from ..knowledge import (
     GraphifyNotInstalled,
     list_items as knowledge_list_items,
 )
-from ..quality import ValidationResult, validate as validate_scenario
+from ..quality import (
+    CRAFT_SCOPES,
+    CRAFT_TARGETS,
+    CRAFT_TYPES,
+    QUESTION_ORIGINS,
+    QUESTION_RESOLUTIONS,
+    QuestionBlockingError,
+    ValidationResult,
+    create_craft,
+    list_craft,
+    load_craft,
+    raise_question as question_raise_service,
+    resolve_question as question_resolve_service,
+    validate as validate_scenario,
+)
 from ..reports import (
     REPORT_GENERATORS,
     REPORT_STATUSES,
@@ -295,6 +322,9 @@ def _translate_error(exc: BaseException) -> MethodError:
         return MethodError(str(exc), code="change_reason_required")
     if isinstance(exc, RootCauseEvidenceRequiredError):
         # 根因门：evidence_chain 空（自带 code=root_cause_evidence_required + details）
+        return MethodError(str(exc), code=exc.code, details=exc.details)
+    if isinstance(exc, QuestionBlockingError):
+        # 阻塞门：实体被 open 疑问阻塞（自带 code=question_blocking + details）
         return MethodError(str(exc), code=exc.code, details=exc.details)
     if isinstance(exc, DefectValidationError):  # ValueError 子类，缺陷入参不合法
         return MethodError(str(exc), code="invalid_request")
@@ -2236,6 +2266,592 @@ async def dataset_update(params: Mapping[str, Any]) -> dict:
         **values,
     )
     return _dataset_document(dataset)
+
+
+# ════════════════════════════════════════════════════════════════
+# 环境管理（design §15.4 / 05：分层继承 + 7 类型变量 + 密钥脱敏）
+# ════════════════════════════════════════════════════════════════
+def _env_document(env: Any) -> dict:
+    """环境行 → JSON 文档（``mc_test_environment``，05 §2.1）。"""
+    return {
+        "id": str(env.id),
+        "code": env.code,
+        "name": env.name,
+        "project_id": str(env.project_id),
+        "parent_id": str(env.parent_id) if env.parent_id else None,
+        "description": env.description,
+        "is_default": bool(env.is_default),
+        "status": env.status,
+        "version": env.version,
+        "created_by": str(env.created_by) if env.created_by else None,
+        "created_at": _iso(env.created_at),
+        "updated_at": _iso(env.updated_at),
+    }
+
+
+def _env_var_document(var: Any) -> dict:
+    """环境变量行 → JSON 文档（``mc_test_env_variable``，05 §2.2）。
+
+    密钥变量值由 service 层 :func:`list_env_variables` 已脱敏；
+    这里只展平结构。
+    """
+    return {
+        "id": str(var.id),
+        "env_id": str(var.env_id),
+        "key": var.key,
+        "value": var.value,
+        "type": var.type,
+        "is_secret": bool(var.is_secret),
+        "version": var.version,
+        "updated_at": _iso(var.updated_at),
+    }
+
+
+# ── env.list —— 列环境（读）─────────────────────────────────────
+@register_method(
+    "env.list",
+    kind="read",
+    description="按项目列测试环境（design §15.4 / 05：分层继承；可按 status 收窄），code 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "status": {"type": "string", "enum": list(ENVIRONMENT_STATUSES)},
+            "include_archived": {
+                "type": "boolean",
+                "description": "默认只列 active；true 则含 archived（05 §6：归档不删）",
+            },
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"environments": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def env_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_environments`。"""
+    rows = await list_environments(
+        params["project_id"],
+        status=params.get("status"),
+        include_archived=bool(params.get("include_archived", False)),
+    )
+    return {"environments": [_env_document(row) for row in rows], "count": len(rows)}
+
+
+# ── env.create —— 建环境（写，分层继承）─────────────────────────
+@register_method(
+    "env.create",
+    kind="write",
+    description="建测试环境（05 §2.1）：parent_id 空=根基线，非空=子环境（分层继承）。is_default 自动互斥。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "code": {"type": "string", "description": "稳定 ID，如 dev / staging / prod_sim"},
+            "name": {"type": "string"},
+            "parent_id": {"type": "string", "description": "父环境 UUID 或 code（null=根基线）"},
+            "description": {"type": "string"},
+            "is_default": {"type": "boolean", "description": "是否项目默认（自动清掉同项目其它默认）"},
+            "status": {"type": "string", "enum": list(ENVIRONMENT_STATUSES)},
+            "created_by": {"type": "string", "description": "创建者 UUID（人为管理）"},
+        },
+        "required": ["project_id", "code", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def env_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_environment`。"""
+    env = await create_environment(
+        project_id=params["project_id"],
+        code=params["code"],
+        name=params["name"],
+        parent_id=params.get("parent_id"),
+        description=params.get("description"),
+        is_default=bool(params.get("is_default", False)),
+        status=params.get("status", "active"),
+        created_by=params.get("created_by"),
+    )
+    return _env_document(env)
+
+
+# ── env.update —— 改环境（写，**变更门**强制）────────────────────
+@register_method(
+    "env.update",
+    kind="write",
+    description="改测试环境：**必须**带 change_reason（design §15.12 变更门）；parent_id 变更会做防循环校验。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "env_id": {"type": "string", "description": "UUID 主键或 code"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "code": {"type": "string"},
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "parent_id": {"type": "string", "description": "新父环境（变更后做防循环校验）"},
+            "is_default": {"type": "boolean"},
+            "status": {"type": "string", "enum": list(ENVIRONMENT_STATUSES)},
+        },
+        "required": ["env_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def env_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_environment`；缺 ``change_reason`` 即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "env.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    env = await get_environment(params["env_id"])
+    env_id = env.id
+    await update_environment(
+        env_id,
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **{key: value for key, value in params.items() if key not in {
+            "env_id", "change_reason", "propagation", "rollback_ref"
+        }},
+    )
+    return _env_document(await get_environment(env_id))
+
+
+# ── env.delete —— 删环境（写）───────────────────────────────────
+@register_method(
+    "env.delete",
+    kind="write",
+    description="删除测试环境（仍作父级时拒绝；变量级联删；返回删除行数，0=不存在）。",
+    params_schema={
+        "type": "object",
+        "properties": {"env_id": {"type": "string", "description": "UUID 主键或 code"}},
+        "required": ["env_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def env_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_environment`。"""
+    deleted = await delete_environment(params["env_id"])
+    return {"deleted": int(deleted)}
+
+
+# ── env.var.create —— 建环境变量（写，7 类型 + 密钥脱敏）─────────
+@register_method(
+    "env.var.create",
+    kind="write",
+    description="给环境建变量（05 §2.2）：type 7 类型之一（string/int/float/boolean/json/list/dict），is_secret 走脱敏。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "env_id": {"type": "string", "description": "UUID 主键或 code"},
+            "key": {"type": "string", "description": "变量名（环境内唯一）"},
+            "value": {"description": "变量值（保持原生类型，05 §4）"},
+            "type": {"type": "string", "enum": list(ENV_VARIABLE_TYPES)},
+            "is_secret": {"type": "boolean", "description": "密钥变量（读取脱敏、执行注入）"},
+        },
+        "required": ["env_id", "key"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "key": {"type": "string"}}},
+)
+async def env_var_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_env_variable`。"""
+    var = await create_env_variable(
+        env_id=params["env_id"],
+        key=params["key"],
+        value=params.get("value"),
+        type=params.get("type", "string"),
+        is_secret=bool(params.get("is_secret", False)),
+    )
+    # 回读以拿真值（service create 返回的实例 value 已是原生）
+    return _env_var_document(var)
+
+
+# ── env.var.update —— 改环境变量（写）────────────────────────────
+@register_method(
+    "env.var.update",
+    kind="write",
+    description="改环境变量（key/value/type/is_secret）；version 递增。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "var_id": {"type": "string", "description": "变量 UUID"},
+            "change_reason": {"type": "string", "description": "变更理由（可选，落变更记录）"},
+            "key": {"type": "string"},
+            "value": {"description": "新值（按 type 校验）"},
+            "type": {"type": "string", "enum": list(ENV_VARIABLE_TYPES)},
+            "is_secret": {"type": "boolean"},
+        },
+        "required": ["var_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def env_var_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_env_variable`。"""
+    var = await update_env_variable(
+        params["var_id"],
+        change_reason=params.get("change_reason"),
+        **{key: value for key, value in params.items() if key in {
+            "key", "value", "type", "is_secret"
+        }},
+    )
+    return _env_var_document(var)
+
+
+# ── env.var.delete —— 删环境变量（写）───────────────────────────
+@register_method(
+    "env.var.delete",
+    kind="write",
+    description="删除环境变量，返回删除行数（0=不存在）。",
+    params_schema={
+        "type": "object",
+        "properties": {"var_id": {"type": "string", "description": "变量 UUID"}},
+        "required": ["var_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def env_var_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_env_variable`。"""
+    deleted = await delete_env_variable(params["var_id"])
+    return {"deleted": int(deleted)}
+
+
+# ── env.vars.resolve —— 继承合并读（读，核心功能）────────────────
+@register_method(
+    "env.vars.resolve",
+    kind="read",
+    description="**递归继承合并**（05 §3 / 06 §2.3）：父先子后，子覆盖父。返回 {key: 值}（原生类型；密钥脱敏）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "env_id": {"type": "string", "description": "UUID 主键或 code（从该环境向上合并）"},
+            "mask_secrets": {
+                "type": "boolean",
+                "description": "密钥变量是否脱敏（默认 true，05 §5）",
+            },
+        },
+        "required": ["env_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"vars": {"type": "object"}, "chain": {"type": "array"}},
+    },
+)
+async def env_vars_resolve(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.resolve_environment_vars` + 链文档。"""
+    mask = bool(params.get("mask_secrets", True))
+    vars_dict = await resolve_environment_vars(params["env_id"], mask_secrets=mask)
+    chain = await get_env_chain_documents(params["env_id"])
+    return {"vars": vars_dict, "chain": chain}
+
+
+# ════════════════════════════════════════════════════════════════
+# 疑问域（design §15.2：流程一等公民，未解决阻塞下游）
+# ════════════════════════════════════════════════════════════════
+def _question_document(q: Any) -> dict:
+    """疑问行 → JSON 文档（``mc_test_question``，§15.2）。"""
+    return {
+        "id": str(q.id),
+        "project_id": str(q.project_id),
+        "origin": q.origin,
+        "raised_by": q.raised_by,
+        "content": q.content,
+        "context": dict(q.context or {}),
+        "status": q.status,
+        "resolution": q.resolution,
+        "resolution_detail": dict(q.resolution_detail or {}),
+        "resolved_at": _iso(q.resolved_at),
+        "blocking_refs": list(q.blocking_refs or []),
+        "created_at": _iso(q.created_at),
+        "updated_at": _iso(q.updated_at),
+    }
+
+
+# ── question.raise —— 提出疑问（写，阻塞下游）───────────────────
+@register_method(
+    "question.raise",
+    kind="write",
+    description="提出疑问（design §15.2：未解决疑问阻塞下游）。origin 必填；blocking_refs 是被阻塞的用例/场景 id。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "origin": {"type": "string", "enum": list(QUESTION_ORIGINS)},
+            "content": {"type": "string", "description": "疑问正文（这条疑问到底在问什么）"},
+            "raised_by": {"type": "string", "description": "提出角色（analyst/designer/...）"},
+            "context": {"type": "object", "description": "发现位置 + 关联实体"},
+            "blocking_refs": {
+                "type": "array",
+                "description": "被阻塞的下游实体 id（用例/场景），未解决期间不得进下游",
+            },
+        },
+        "required": ["project_id", "origin", "content"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def question_raise(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.raise_question`。"""
+    q = await question_raise_service(
+        project_id=params["project_id"],
+        origin=params["origin"],
+        content=params["content"],
+        context=params.get("context"),
+        blocking_refs=params.get("blocking_refs"),
+        raised_by=params.get("raised_by"),
+    )
+    return _question_document(q)
+
+
+# ── question.resolve —— 收敛疑问（写，解除阻塞）─────────────────
+@register_method(
+    "question.resolve",
+    kind="write",
+    description="收敛疑问（design §15.2）：resolution 必填（debug/doc/user_confirm）+ detail 依据；状态 → resolved。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "question_id": {"type": "string"},
+            "resolution": {"type": "string", "enum": list(QUESTION_RESOLUTIONS)},
+            "resolution_detail": {"type": "object", "description": "收敛依据（调试记录/文档/用户确认）"},
+        },
+        "required": ["question_id", "resolution"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def question_resolve(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.resolve_question`；已 resolved 再 resolve 即报错。"""
+    q = await question_resolve_service(
+        params["question_id"],
+        resolution=params["resolution"],
+        resolution_detail=params.get("resolution_detail"),
+    )
+    return _question_document(q)
+
+
+# ════════════════════════════════════════════════════════════════
+# 自定义工具（design §15.5：只拥有签名 + 指向，不拥有实现）
+# ════════════════════════════════════════════════════════════════
+# :func:`tool.list` 已注册（引擎工具只读投影）；此处补 custom_tool.*
+
+# ── custom_tool.list —— 列自定义工具（读）────────────────────────
+@register_method(
+    "custom_tool.list",
+    kind="read",
+    description="按项目列自定义工具（design §15.5：scope=project/team，可收窄），code 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "scope": {"type": "string", "enum": list(CUSTOM_TOOL_SCOPES)},
+            "status": {"type": "string", "enum": list(CUSTOM_TOOL_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"tools": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def custom_tool_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_custom_tools`。"""
+    rows = await list_custom_tools(
+        params["project_id"],
+        scope=params.get("scope"),
+        status=params.get("status"),
+    )
+    from ..assets.service import _custom_tool_document
+
+    return {"tools": [_custom_tool_document(row) for row in rows], "count": len(rows)}
+
+
+# ── custom_tool.create —— 建自定义工具（写）──────────────────────
+@register_method(
+    "custom_tool.create",
+    kind="write",
+    description="建自定义工具（design §15.5）：impl_ref 必须指向 scenario 或 method.full_ref（不拥有实现）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "code": {"type": "string", "description": "稳定 ID"},
+            "scope": {"type": "string", "enum": list(CUSTOM_TOOL_SCOPES)},
+            "purpose": {"type": "string", "description": "业务语义（这个工具解决什么问题）"},
+            "signature": {"type": "object", "description": "输入输出契约（JSONB）"},
+            "impl_ref": {
+                "type": "object",
+                "description": "实现指向：{kind:scenario,id} 或 {kind:method,full_ref}",
+            },
+            "status": {"type": "string", "enum": list(CUSTOM_TOOL_STATUSES)},
+        },
+        "required": ["project_id", "code", "impl_ref"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def custom_tool_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_custom_tool`。"""
+    from ..assets.service import _custom_tool_document
+
+    tool = await create_custom_tool(
+        project_id=params["project_id"],
+        code=params["code"],
+        scope=params.get("scope", "project"),
+        purpose=params.get("purpose"),
+        signature=params.get("signature"),
+        impl_ref=params.get("impl_ref"),
+        status=params.get("status", "draft"),
+    )
+    return _custom_tool_document(tool)
+
+
+# ── custom_tool.update —— 改自定义工具（写，变更门 + 版本快照）────
+@register_method(
+    "custom_tool.update",
+    kind="write",
+    description="改自定义工具：**必须**带 change_reason（变更门）；同时落一行版本快照（mc_test_custom_tool_version）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "tool_id": {"type": "string", "description": "UUID 主键或 code"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "code": {"type": "string"},
+            "scope": {"type": "string", "enum": list(CUSTOM_TOOL_SCOPES)},
+            "purpose": {"type": "string"},
+            "signature": {"type": "object"},
+            "impl_ref": {"type": "object", "description": "新实现指向（scenario 或 method）"},
+            "status": {"type": "string", "enum": list(CUSTOM_TOOL_STATUSES)},
+        },
+        "required": ["tool_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def custom_tool_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_custom_tool`；缺 ``change_reason`` 即变更门拦截。"""
+    from ..assets.service import _custom_tool_document
+
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "custom_tool.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    tool = await update_custom_tool(
+        params["tool_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **{key: value for key, value in params.items() if key not in {
+            "tool_id", "change_reason", "propagation", "rollback_ref"
+        }},
+    )
+    return _custom_tool_document(tool)
+
+
+# ════════════════════════════════════════════════════════════════
+# 沉淀域（design §15.6：约定/模板/样例/校验器，按需加载）
+# ════════════════════════════════════════════════════════════════
+def _craft_document(asset: Any) -> dict:
+    """沉淀资产行 → JSON 文档（``mc_test_craft_asset``，§15.6）。"""
+    return {
+        "id": str(asset.id),
+        "type": asset.type,
+        "scope": asset.scope,
+        "target": asset.target,
+        "content": asset.content,
+        "version": asset.version,
+        "status": asset.status,
+        "created_at": _iso(asset.created_at),
+        "updated_at": _iso(asset.updated_at),
+    }
+
+
+# ── craft.list —— 列沉淀资产（读）───────────────────────────────
+@register_method(
+    "craft.list",
+    kind="read",
+    description="列沉淀资产（design §15.6：四件套 convention/template/sample/validator × scope × target）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": list(CRAFT_TYPES)},
+            "scope": {"type": "string", "enum": list(CRAFT_SCOPES)},
+            "target": {"type": "string", "enum": list(CRAFT_TARGETS)},
+            "status": {"type": "string"},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"assets": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def craft_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.list_craft`。"""
+    rows = await list_craft(
+        type=params.get("type"),
+        scope=params.get("scope"),
+        target=params.get("target"),
+        status=params.get("status"),
+    )
+    return {"assets": [_craft_document(row) for row in rows], "count": len(rows)}
+
+
+# ── craft.create —— 建沉淀资产（写）──────────────────────────────
+@register_method(
+    "craft.create",
+    kind="write",
+    description="建沉淀资产（design §15.6）：type/target 必填；content 结构化或文本；scope 决定加载层。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": list(CRAFT_TYPES)},
+            "target": {"type": "string", "enum": list(CRAFT_TARGETS)},
+            "scope": {"type": "string", "enum": list(CRAFT_SCOPES)},
+            "content": {"description": "资产内容（结构化对象或文本，JSONB）"},
+            "status": {"type": "string"},
+        },
+        "required": ["type", "target"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "type": {"type": "string"}}},
+)
+async def craft_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.create_craft`。"""
+    asset = await create_craft(
+        type=params["type"],
+        target=params["target"],
+        scope=params.get("scope", "project"),
+        content=params.get("content"),
+        status=params.get("status", "active"),
+    )
+    return _craft_document(asset)
+
+
+# ── craft.load —— 按需加载（读，按 type+target）─────────────────
+@register_method(
+    "craft.load",
+    kind="read",
+    description="**按需加载**沉淀资产（design §15.6）：按 type+target（+scope）取 active 资产，common→framework→project 排序。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": list(CRAFT_TYPES)},
+            "target": {"type": "string", "enum": list(CRAFT_TARGETS)},
+            "scope": {"type": "string", "enum": list(CRAFT_SCOPES)},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"assets": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def craft_load(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.quality.load_craft`（只返 active）。"""
+    rows = await load_craft(
+        type=params.get("type"),
+        target=params.get("target"),
+        scope=params.get("scope"),
+    )
+    return {"assets": [_craft_document(row) for row in rows], "count": len(rows)}
 
 
 __all__ = [

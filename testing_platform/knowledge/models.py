@@ -28,6 +28,21 @@ from tortoise.models import Model
 # --------------------------------------------------------------------------
 DDL = [
     """
+    CREATE TABLE IF NOT EXISTS mc_knowledge_source (
+        id              UUID PRIMARY KEY,
+        kind            VARCHAR(16)  NOT NULL,
+        name            VARCHAR(256) NOT NULL,
+        source_type     VARCHAR(32)  NOT NULL,
+        location        JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        sync_policy     VARCHAR(16)  NOT NULL DEFAULT 'on_demand',
+        project_id      UUID,
+        last_synced_at  TIMESTAMPTZ,
+        status          VARCHAR(16)  NOT NULL DEFAULT 'active',
+        created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS mc_knowledge_item (
         id            UUID PRIMARY KEY,
         project_id    UUID NOT NULL,
@@ -102,6 +117,8 @@ DDL = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_knowledge_item_project ON mc_knowledge_item(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_source_project ON mc_knowledge_source(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_source_kind    ON mc_knowledge_source(kind)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_item_kind     ON mc_knowledge_item(kind)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_anchor_project ON mc_knowledge_anchor(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_anchor_path    ON mc_knowledge_anchor(path)",
@@ -111,6 +128,58 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_knowledge_edge_relation ON mc_knowledge_edge(relation)",
     "CREATE INDEX IF NOT EXISTS idx_test_profile_project   ON mc_test_profile(project_id)",
 ]
+
+#: ``mc_knowledge_source.kind`` 知识源性质（design §15.1）
+KNOWLEDGE_SOURCE_KINDS: tuple[str, ...] = ("product", "tech", "test")
+
+#: ``mc_knowledge_source.source_type`` 源类型（design §15.1）
+KNOWLEDGE_SOURCE_TYPES: tuple[str, ...] = (
+    "prd",
+    "wiki",
+    "api_doc",
+    "codegraph",
+    "db_schema",
+    "case_lib",
+    "bug_lib",
+    "report_lib",
+)
+
+#: ``mc_knowledge_source.sync_policy`` 同步策略（design §15.1）
+KNOWLEDGE_SYNC_POLICIES: tuple[str, ...] = ("on_demand", "scheduled", "webhook")
+
+#: ``mc_knowledge_source.status`` 生命周期
+KNOWLEDGE_SOURCE_STATUSES: tuple[str, ...] = ("active", "paused", "archived")
+
+
+class KnowledgeSource(Model):
+    """L1 knowledge source registry (``design.md`` §15.1 / ``09-knowledge-system.md``).
+
+    A source is a *registered origin* of knowledge (PRD repo, wiki, OpenAPI
+    spec, Graphify codegraph, DB schema, case/bug/report library). ``location``
+    is a JSON descriptor (repo url / path / endpoint); ``sync_policy`` says how
+    it is refreshed (``on_demand`` / ``scheduled`` / ``webhook``).
+    ``last_synced_at`` is the freshness watermark downstream drift checks read.
+
+    ``mc_knowledge_item.source_id`` points here. Knowledge is a **platform-level
+    asset**, so the table carries no ``test`` prefix (design §15.1 命名修正).
+    """
+
+    id = fields.UUIDField(pk=True)
+    kind = fields.CharField(max_length=16)  # product|tech|test
+    name = fields.CharField(max_length=256)
+    source_type = fields.CharField(max_length=32)  # prd|wiki|api_doc|codegraph|db_schema|case_lib|bug_lib|report_lib
+    location = fields.JSONField(default=dict)  # 源位置描述（repo/path/endpoint）
+    sync_policy = fields.CharField(max_length=16, default="on_demand")  # on_demand|scheduled|webhook
+    project_id = fields.UUIDField(null=True)  # 归属项目（平台级源可为空）
+    last_synced_at = fields.DatetimeField(null=True)
+    status = fields.CharField(max_length=16, default="active")  # active|paused|archived
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_knowledge_source"
+        indexes = (("project_id",), ("kind",), ("source_type",))
 
 
 class KnowledgeItem(Model):

@@ -2,7 +2,7 @@
 
 覆盖（纯测试，sqlite::memory:，模式照 ``tests/test_assets_model.py``）：
 
-1. 注册表**只**暴露已实现的方法；未实现的（``question.*`` / ``craft.*`` /
+1. 注册表**只**暴露已实现的方法；未实现的（``knowledge.profile`` /
    ``scenario.generate`` …）**不在**表里（写类方法已实现，见 test_surface_writes.py）。
 2. ``mcp.list_tools()`` 产出的工具定义符合 MCP 形态（name/description/inputSchema）。
 3. ``mcp.call_tool("script.validate", …)`` 分发正确、返回结构化校验结果。
@@ -89,12 +89,30 @@ IMPLEMENTED = {
     "dataset.list",
     "dataset.create",
     "dataset.update",
+    # 环境管理（design §15.4 / 05：分层继承 + 7 类型变量 + 密钥脱敏）
+    "env.list",
+    "env.create",
+    "env.update",
+    "env.delete",
+    "env.var.create",
+    "env.var.update",
+    "env.var.delete",
+    "env.vars.resolve",
+    # 疑问（design §15.2：流程一等公民）
+    "question.raise",
+    "question.resolve",
+    # 自定义工具（design §15.5：只拥有签名 + 指向）
+    "custom_tool.list",
+    "custom_tool.create",
+    "custom_tool.update",
+    # 沉淀四件套（design §15.6）
+    "craft.list",
+    "craft.create",
+    "craft.load",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
 NOT_IMPLEMENTED = {
-    "question.raise",
-    "question.resolve",
     "knowledge.profile",
     "case.confirm",
     "scenario.generate",
@@ -103,7 +121,6 @@ NOT_IMPLEMENTED = {
     "run.status",
     "run.result",
     "bug.triage",
-    "craft.load",
 }
 
 
@@ -146,7 +163,7 @@ def test_registry_exposes_only_implemented_methods():
 
     for missing in NOT_IMPLEMENTED:
         assert missing not in names, f"未实现的方法被发明了：{missing}"
-    assert not methods.has_method("question.raise")
+    assert not methods.has_method("knowledge.profile")
 
 
 def test_every_method_declares_its_contract():
@@ -259,7 +276,7 @@ def test_list_tools_carries_kind_annotation():
 
 def test_list_tools_names_are_exactly_the_registry():
     assert {t["name"] for t in mcp.list_tools()} == set(methods.default_method_registry().names())
-    assert "question.raise" not in {t["name"] for t in mcp.list_tools()}
+    assert "knowledge.profile" not in {t["name"] for t in mcp.list_tools()}
 
 
 # ── 3) call_tool 分发 ──────────────────────────────────────────
@@ -456,11 +473,11 @@ async def test_scenario_create_then_get_roundtrip(tortoise_db):
 # ── 5) 未知方法 ────────────────────────────────────────────────
 @pytest.mark.asyncio
 async def test_call_tool_unknown_method_is_structured_error():
-    out = await mcp.call_tool("question.raise", {"content": "这里该返回什么？"})
+    out = await mcp.call_tool("knowledge.profile", {"content": "这里该返回什么？"})
     assert out["isError"] is True
     err = out["structuredContent"]
     assert err["code"] == "method_not_found"
-    assert "question.raise" in err["message"]
+    assert "knowledge.profile" in err["message"]
     assert "script.validate" in err["message"]  # 报错里带上已注册清单，便于 agent 自救
 
 
@@ -579,7 +596,7 @@ async def test_api_handler_dispatch(tortoise_db):
     assert ok["ok"] is True and "tools" in ok["result"]
 
     with pytest.raises(HTTPException) as excinfo:
-        await api.call_method_http("question.raise", principal, {})
+        await api.call_method_http("knowledge.profile", principal, {})
     assert excinfo.value.status_code == 404
     assert excinfo.value.detail["code"] == "method_not_found"
 
