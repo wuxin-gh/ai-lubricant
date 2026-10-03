@@ -29,17 +29,25 @@ from .models import (
     CASE_CONFIRM_SOURCES,
     CASE_STATUSES,
     CHANGE_ENTITY_TYPES,
+    METHOD_MODULE_KINDS,
+    METHOD_MODULE_STATUSES,
     SCENARIO_EXEC_MODES,
     SCENARIO_STATUSES,
     STEP_TYPES,
     TAG_CATEGORIES,
+    TRANSPORT_KINDS,
+    TRANSPORT_STATUSES,
     TestCase,
     TestCaseScenario,
     TestCaseTag,
     TestChangeRecord,
+    TestDataset,
+    TestMethod,
+    TestMethodModule,
     TestScenario,
     TestScenarioStep,
     TestTag,
+    TestTransport,
 )
 
 CASE_CODE_PREFIX = "TC-"
@@ -656,33 +664,329 @@ async def list_changes(
     ).order_by("-created_at")
 
 
+# ── 传输层 / 接口管理（design §15.4）──────────────────────────
+async def create_transport(
+    *,
+    project_id: Any,
+    code: str,
+    kind: str = "http",
+    auth: Optional[Mapping[str, Any]] = None,
+    common_headers: Optional[Mapping[str, Any]] = None,
+    common_params: Optional[Mapping[str, Any]] = None,
+    path_rewrite: Optional[Mapping[str, Any]] = None,
+    status: str = "draft",
+) -> TestTransport:
+    """建传输层（接口管理）。``code`` 是稳定 ID（接口导入用 ``endpoint_<method>_<path>``）。"""
+    if not code:
+        raise AssetValidationError("传输层 code 必填")
+    return await TestTransport.create(
+        project_id=_as_uuid(project_id, field="project_id"),
+        code=str(code),
+        kind=_validate_enum(kind, TRANSPORT_KINDS, field="kind", required=False) or "http",
+        auth=_jsonify(dict(auth or {})),
+        common_headers=_jsonify(dict(common_headers or {})),
+        common_params=_jsonify(dict(common_params or {})),
+        path_rewrite=_jsonify(dict(path_rewrite or {})),
+        status=_validate_enum(status, TRANSPORT_STATUSES, field="status", required=False) or "draft",
+    )
+
+
+async def get_transport(transport_id: Any) -> TestTransport:
+    """按 UUID 主键或 ``code`` 取传输层。"""
+    lookup: dict[str, Any]
+    try:
+        lookup = {"id": _as_uuid(transport_id, field="transport_id")}
+    except AssetValidationError:
+        lookup = {"code": str(transport_id)}
+    try:
+        return await TestTransport.get(**lookup)
+    except DoesNotExist:
+        raise AssetNotFoundError(f"传输层不存在：{transport_id!r}") from None
+
+
+async def list_transports(
+    project_id: Any, *, kind: Optional[str] = None, status: Optional[str] = None
+) -> list[TestTransport]:
+    """按项目列传输层（可按 kind/status 收窄），code 升序。"""
+    qs = TestTransport.filter(project_id=_as_uuid(project_id, field="project_id"))
+    if kind:
+        qs = qs.filter(kind=kind)
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("code")
+
+
+TRANSPORT_EDITABLE_FIELDS: tuple[str, ...] = (
+    "code",
+    "kind",
+    "auth",
+    "common_headers",
+    "common_params",
+    "path_rewrite",
+    "status",
+)
+
+
+async def update_transport(
+    transport_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    propagation: Optional[Mapping[str, Any]] = None,
+    rollback_ref: Optional[Any] = None,
+    **values: Any,
+) -> TestTransport:
+    """改传输层（变更门强制）。"""
+    transport = await get_transport(transport_id)
+    clean = _normalize_transport_values(values)
+    return await _apply_update(
+        transport,
+        entity_type="transport",
+        allowed=TRANSPORT_EDITABLE_FIELDS,
+        values=clean,
+        change_reason=change_reason,
+        propagation=propagation,
+        rollback_ref=rollback_ref,
+    )
+
+
+def _normalize_transport_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "kind":
+            value = _validate_enum(value, TRANSPORT_KINDS, field=key, required=True)
+        elif key == "status":
+            value = _validate_enum(value, TRANSPORT_STATUSES, field=key, required=True)
+        elif key in {"auth", "common_headers", "common_params", "path_rewrite"}:
+            value = _jsonify(dict(value or {}))
+        out[key] = value
+    return out
+
+
+async def delete_transport(transport_id: Any) -> int:
+    """删除传输层，返回删除行数（0 = 不存在）。"""
+    transport = await get_transport(transport_id)
+    return await TestTransport.filter(id=transport.id).delete()
+
+
+# ── 方法脚本模块 / 方法注册表（§5.1）───────────────────────────
+async def create_method_module(
+    *,
+    code: str,
+    kind: str = "base",
+    name: Optional[str] = None,
+    project_id: Optional[Any] = None,
+    description: Optional[str] = None,
+    source: str = "",
+    async_native: bool = False,
+    status: str = "draft",
+) -> TestMethodModule:
+    """建方法脚本模块。
+
+    ``kind=base`` 必须是全局（``project_id=None``）；``kind=project`` 必须绑项目——
+    基础库是平台提供的、项目库是项目特有的（§5.1 分类）。
+    """
+    if not code:
+        raise AssetValidationError("方法模块 code 必填（形如 base.crypto / proj.payment）")
+    module_kind = _validate_enum(kind, METHOD_MODULE_KINDS, field="kind", required=True)
+    pid = _maybe_uuid(project_id, field="project_id")
+    if module_kind == "base" and pid is not None:
+        raise AssetValidationError("kind=base 属平台基础库，project_id 必须为空（全局）")
+    if module_kind == "project" and pid is None:
+        raise AssetValidationError("kind=project 必须绑定 project_id")
+    return await TestMethodModule.create(
+        project_id=pid,
+        code=str(code),
+        kind=module_kind,
+        name=name or str(code),
+        description=description,
+        source=source or "",
+        async_native=bool(async_native),
+        status=_validate_enum(
+            status, METHOD_MODULE_STATUSES, field="status", required=False
+        )
+        or "draft",
+    )
+
+
+async def get_method_module(module_id: Any) -> TestMethodModule:
+    """按 UUID 主键或 ``code`` 取方法模块。"""
+    lookup: dict[str, Any]
+    try:
+        lookup = {"id": _as_uuid(module_id, field="module_id")}
+    except AssetValidationError:
+        lookup = {"code": str(module_id)}
+    try:
+        return await TestMethodModule.get(**lookup)
+    except DoesNotExist:
+        raise AssetNotFoundError(f"方法模块不存在：{module_id!r}") from None
+
+
+async def list_method_modules(
+    project_id: Optional[Any] = None, *, kind: Optional[str] = None
+) -> list[TestMethodModule]:
+    """列方法模块。``project_id=None`` 只列全局（base）模块；给定时列该项目 + 全局。"""
+    qs = TestMethodModule.all()
+    if project_id is not None:
+        pid = _as_uuid(project_id, field="project_id")
+        qs = qs.filter(models_q_project(pid))
+    elif kind == "base":
+        qs = qs.filter(project_id=None)
+    if kind:
+        qs = qs.filter(kind=kind)
+    return await qs.order_by("kind", "code")
+
+
+def models_q_project(pid: Any) -> Any:
+    """``project_id = pid OR project_id IS NULL``（全局 + 本项目）。"""
+    from tortoise.expressions import Q
+
+    return Q(project_id=pid) | Q(project_id=None)
+
+
+async def create_method(
+    *,
+    module_id: Any,
+    name: str,
+    signature: Optional[Mapping[str, Any]] = None,
+    full_ref: Optional[str] = None,
+    is_async: bool = False,
+    description: Optional[str] = None,
+) -> TestMethod:
+    """在模块内注册方法。``full_ref`` 缺省取 ``<module.code>.<name>``（§5.1）。"""
+    if not name:
+        raise AssetValidationError("方法 name 必填")
+    module = await get_method_module(module_id)
+    return await TestMethod.create(
+        module=module,
+        name=str(name),
+        full_ref=full_ref or f"{module.code}.{name}",
+        signature=_jsonify(dict(signature or {})),
+        is_async=bool(is_async),
+        description=description,
+    )
+
+
+async def list_methods(module_id: Optional[Any] = None) -> list[TestMethod]:
+    """列方法（可按模块收窄），``full_ref`` 升序。"""
+    qs = TestMethod.all()
+    if module_id is not None:
+        module = await get_method_module(module_id)
+        qs = qs.filter(module=module)
+    return await qs.order_by("full_ref")
+
+
+# ── 数据集（§6 / design §15.4）─────────────────────────────────
+async def create_dataset(
+    *,
+    project_id: Any,
+    code: str,
+    schema: Optional[Mapping[str, Any]] = None,
+    rows: Optional[Any] = None,
+) -> TestDataset:
+    """建数据集（参数化数据：schema 定义字段类型，rows 是多组数据）。"""
+    if not code:
+        raise AssetValidationError("数据集 code 必填")
+    return await TestDataset.create(
+        project_id=_as_uuid(project_id, field="project_id"),
+        code=str(code),
+        schema=_jsonify(dict(schema or {})),
+        rows=_jsonify(list(rows or [])),
+    )
+
+
+async def get_dataset(dataset_id: Any) -> TestDataset:
+    """按 UUID 主键或 ``code`` 取数据集。"""
+    lookup: dict[str, Any]
+    try:
+        lookup = {"id": _as_uuid(dataset_id, field="dataset_id")}
+    except AssetValidationError:
+        lookup = {"code": str(dataset_id)}
+    try:
+        return await TestDataset.get(**lookup)
+    except DoesNotExist:
+        raise AssetNotFoundError(f"数据集不存在：{dataset_id!r}") from None
+
+
+async def list_datasets(project_id: Any) -> list[TestDataset]:
+    """按项目列数据集，code 升序。"""
+    qs = TestDataset.filter(project_id=_as_uuid(project_id, field="project_id"))
+    return await qs.order_by("code")
+
+
+DATASET_EDITABLE_FIELDS: tuple[str, ...] = ("code", "schema", "rows")
+
+
+async def update_dataset(
+    dataset_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    propagation: Optional[Mapping[str, Any]] = None,
+    rollback_ref: Optional[Any] = None,
+    **values: Any,
+) -> TestDataset:
+    """改数据集（变更门强制）。"""
+    dataset = await get_dataset(dataset_id)
+    clean: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "schema":
+            value = _jsonify(dict(value or {}))
+        elif key == "rows":
+            value = _jsonify(list(value or []))
+        clean[key] = value
+    return await _apply_update(
+        dataset,
+        entity_type="dataset",
+        allowed=DATASET_EDITABLE_FIELDS,
+        values=clean,
+        change_reason=change_reason,
+        propagation=propagation,
+        rollback_ref=rollback_ref,
+    )
+
+
 __all__ = [
     "AssetNotFoundError",
     "AssetValidationError",
     "CASE_CODE_PREFIX",
     "CASE_EDITABLE_FIELDS",
     "ChangeReasonRequiredError",
+    "DATASET_EDITABLE_FIELDS",
     "SCENARIO_CODE_PREFIX",
     "SCENARIO_EDITABLE_FIELDS",
+    "TRANSPORT_EDITABLE_FIELDS",
     "create_case",
+    "create_dataset",
+    "create_method",
+    "create_method_module",
     "create_scenario",
     "create_steps",
     "create_tag",
+    "create_transport",
+    "delete_transport",
     "get_case",
+    "get_dataset",
+    "get_method_module",
     "get_scenario",
     "get_scenario_full",
+    "get_transport",
     "link_case_scenario",
     "list_case_scenarios",
     "list_case_tags",
     "list_cases",
     "list_changes",
+    "list_datasets",
+    "list_method_modules",
+    "list_methods",
     "list_scenarios",
     "list_steps",
     "list_tags",
+    "list_transports",
     "record_change",
     "tag_case",
     "unlink_case_scenario",
     "untag_case",
     "update_case",
+    "update_dataset",
     "update_scenario",
+    "update_transport",
 ]

@@ -66,6 +66,7 @@ IMPLEMENTED = {
     "task.run",
     "task.list",
     "tag.create",
+    "tag.list",
     "bug.create",
     "bug.root_cause",
     "bug.list",
@@ -75,6 +76,19 @@ IMPLEMENTED = {
     "workflow.start",
     "workflow.complete",
     "tool.list",
+    "transport.import_openapi",
+    "transport.list",
+    "transport.create",
+    "transport.get",
+    "transport.update",
+    "transport.delete",
+    "method_module.create",
+    "method_module.list",
+    "method.create",
+    "method.list",
+    "dataset.list",
+    "dataset.create",
+    "dataset.update",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
@@ -886,3 +900,83 @@ async def test_knowledge_list(tortoise_db):
     bad = await mcp.call_tool("knowledge.list", {"project_id": "not-a-uuid"})
     assert bad["isError"] is True
     assert bad["structuredContent"]["code"] == "invalid_params"
+
+
+# ── 9) 补齐资产缺失域的方法：注册 + kind + 契约形态 ──────────────
+#: 4 张缺失表 + 接口导入对应的能力面方法 → 期望 kind。
+NEW_ASSET_METHODS: dict[str, str] = {
+    "transport.import_openapi": "write",
+    "transport.list": "read",
+    "transport.create": "write",
+    "transport.get": "read",
+    "transport.update": "write",
+    "transport.delete": "write",
+    "method_module.create": "write",
+    "method_module.list": "read",
+    "method.create": "write",
+    "method.list": "read",
+    "dataset.list": "read",
+    "dataset.create": "write",
+    "dataset.update": "write",
+    "tag.list": "read",
+}
+
+
+def test_missing_asset_methods_are_registered_with_valid_contract():
+    names = set(methods.default_method_registry().names())
+    for name, kind in NEW_ASSET_METHODS.items():
+        assert name in names, f"缺失资产域方法未注册：{name}"
+        spec = methods.get_method(name)
+        assert spec.kind == kind, f"{name} 的 kind 应为 {kind}，实际 {spec.kind}"
+        assert spec.params_schema.get("type") == "object"
+        props = set(spec.params_schema.get("properties") or {})
+        required = list(spec.params_schema.get("required") or [])
+        assert set(required) <= props, f"{name} required 不在 properties 内"
+        assert isinstance(spec.returns_schema, dict) and spec.returns_schema
+        assert spec.description, f"{name} 缺描述"
+
+
+def test_import_openapi_method_accepts_spec_or_url():
+    """接口导入：spec（dict/字符串）与 spec_url 两种入口都在 schema 里声明。"""
+    schema = methods.get_method("transport.import_openapi").params_schema
+    assert schema["required"] == ["project_id"]
+    assert "spec" in schema["properties"]
+    assert "spec_url" in schema["properties"]
+    # spec 同时接受 object（已解析）与 string（粘贴文本）
+    assert set(schema["properties"]["spec"]["type"]) == {"object", "string"}
+
+
+@pytest.mark.asyncio
+async def test_transport_dataset_method_roundtrip(tortoise_db):
+    """transport/dataset 的 create→list→get 真跑（含接口导入后的可见性）。"""
+    pid = str(uuid.uuid4())
+
+    made = await mcp.call_tool(
+        "transport.create",
+        {"project_id": pid, "code": "endpoint_get_orders", "kind": "http", "auth": {"re_login_on": [401]}},
+    )
+    assert made["isError"] is False
+    assert made["structuredContent"]["code"] == "endpoint_get_orders"
+    assert made["structuredContent"]["auth"] == {"re_login_on": [401]}
+
+    listed = await mcp.call_tool("transport.list", {"project_id": pid})
+    assert listed["structuredContent"]["count"] == 1
+
+    got = await mcp.call_tool("transport.get", {"transport_id": "endpoint_get_orders"})
+    assert got["isError"] is False
+    assert got["structuredContent"]["id"] == made["structuredContent"]["id"]
+
+    # 变更门
+    blocked = await mcp.call_tool("transport.update", {"transport_id": "endpoint_get_orders", "kind": "ws"})
+    assert blocked["isError"] is True
+    assert blocked["structuredContent"]["code"] == "change_reason_required"
+
+    # dataset create → list
+    ds = await mcp.call_tool(
+        "dataset.create",
+        {"project_id": pid, "code": "order_dataset", "schema": {"product_id": "string"}, "rows": [{"product_id": "P1"}]},
+    )
+    assert ds["isError"] is False
+    assert ds["structuredContent"]["rows"] == [{"product_id": "P1"}]
+    ds_list = await mcp.call_tool("dataset.list", {"project_id": pid})
+    assert ds_list["structuredContent"]["count"] == 1

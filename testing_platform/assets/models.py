@@ -12,6 +12,10 @@ Implements the tables defined in ``docs/ai-testing-platform/plans/01-asset-model
 ``mc_test_case_scenario`` 用例↔场景 多对多（§2.1）
 ``mc_test_scenario``      场景——实现视角（§3，含 local_vars/flow）
 ``mc_test_scenario_step`` 步骤——类型化（§4）
+``mc_test_transport``     传输层/接口管理（design §15.4，含鉴权/公共数据）
+``mc_test_method_module`` 方法脚本模块（§5.1：base 基础库 / project 项目库）
+``mc_test_method``        方法注册表（§5.1）
+``mc_test_dataset``       数据集（§6 / design §15.4）
 ``mc_test_change_record`` 变更记录（design §15.12，唯一版本机制）
 ======  ==========================================================
 
@@ -149,6 +153,67 @@ DDL = [
         created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_transport (
+        id              UUID PRIMARY KEY,
+        code            VARCHAR(128) NOT NULL,
+        project_id      UUID         NOT NULL,
+        kind            VARCHAR(8)   NOT NULL DEFAULT 'http',
+        auth            JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        common_headers  JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        common_params   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        path_rewrite    JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        status          VARCHAR(32)  NOT NULL DEFAULT 'draft',
+        version         INTEGER      NOT NULL DEFAULT 1,
+        created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_method_module (
+        id            UUID PRIMARY KEY,
+        code          VARCHAR(128) NOT NULL,
+        project_id    UUID,
+        kind          VARCHAR(16)  NOT NULL,
+        name          VARCHAR(256) NOT NULL,
+        description   TEXT,
+        source        TEXT         NOT NULL DEFAULT '',
+        async_native  BOOLEAN      NOT NULL DEFAULT false,
+        status        VARCHAR(32)  NOT NULL DEFAULT 'draft',
+        version       INTEGER      NOT NULL DEFAULT 1,
+        created_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_method (
+        id          UUID PRIMARY KEY,
+        module_id   UUID         NOT NULL REFERENCES mc_test_method_module(id) ON DELETE CASCADE,
+        name        VARCHAR(128) NOT NULL,
+        full_ref    VARCHAR(256) NOT NULL,
+        signature   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        is_async    BOOLEAN      NOT NULL DEFAULT false,
+        description TEXT,
+        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (module_id, name)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_dataset (
+        id          UUID PRIMARY KEY,
+        code        VARCHAR(128) NOT NULL,
+        project_id  UUID         NOT NULL,
+        "schema"    JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        rows        JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        version     INTEGER      NOT NULL DEFAULT 1,
+        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_test_case_project     ON mc_test_case(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_tag_project      ON mc_test_tag(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_scenario_project ON mc_test_scenario(project_id)",
@@ -158,6 +223,11 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_test_cs_case          ON mc_test_case_scenario(case_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_cs_scenario      ON mc_test_case_scenario(scenario_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_change_entity    ON mc_test_change_record(entity_type, entity_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_transport_project ON mc_test_transport(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_module_project   ON mc_test_method_module(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_method_module    ON mc_test_method(module_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_method_fullref   ON mc_test_method(full_ref)",
+    "CREATE INDEX IF NOT EXISTS idx_test_dataset_project  ON mc_test_dataset(project_id)",
 ]
 
 #: ``mc_test_tag.category`` 枚举（§1 固定四类，design §15.3 决策 1）
@@ -210,13 +280,42 @@ STEP_TYPES: tuple[str, ...] = (
 )
 
 #: ``mc_test_change_record.entity_type`` 枚举（design §15.12）
+#: transport / dataset / method_module 都带 ``version``，其版本变更同走本表
+#: （design §15.3「版本机制统一」：一处版本真相，不另建 revision 表）。
 CHANGE_ENTITY_TYPES: tuple[str, ...] = (
     "case",
     "scenario",
     "method",
+    "method_module",
     "custom_tool",
     "knowledge_item",
     "task",
+    "transport",
+    "dataset",
+)
+
+#: ``mc_test_transport.kind`` 枚举（design §15.4）
+TRANSPORT_KINDS: tuple[str, ...] = ("http", "ws")
+
+#: ``mc_test_transport.status`` 状态机（design §15.4；沿用场景式生命周期）
+TRANSPORT_STATUSES: tuple[str, ...] = (
+    "draft",
+    "verified",
+    "active",
+    "broken",
+    "archived",
+)
+
+#: ``mc_test_method_module.kind`` 枚举（§5.1：base 平台基础库 / project 项目库）
+METHOD_MODULE_KINDS: tuple[str, ...] = ("base", "project")
+
+#: ``mc_test_method_module.status`` 状态机（design §15.5）
+METHOD_MODULE_STATUSES: tuple[str, ...] = (
+    "draft",
+    "verified",
+    "active",
+    "deprecated",
+    "archived",
 )
 
 
@@ -415,6 +514,123 @@ class TestChangeRecord(Model):
         app = "testing_platform"
         table = "mc_test_change_record"
         indexes = (("entity_type", "entity_id"),)
+
+
+class TestTransport(Model):
+    """传输层 / 接口管理（design §15.4）。
+
+    存连接方式 + 鉴权 + 公共数据，被多个场景复用（``scenario.transport_id``）。
+    ``auth`` 是 JSONB 登录流程 + ``re_login_on``（凭据只存引用，不存明文）；
+    ``path_rewrite`` 是路径替换规则（``{"/api/v1": "{{env.api_prefix}}/v1"}``）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=128)
+    project_id = fields.UUIDField()
+    kind = fields.CharField(max_length=8, default="http")  # http|ws
+    auth = fields.JSONField(default=dict)  # 登录流程 + re_login_on；凭据只存引用
+    common_headers = fields.JSONField(default=dict)
+    common_params = fields.JSONField(default=dict)
+    path_rewrite = fields.JSONField(default=dict)
+    status = fields.CharField(max_length=32, default="draft")
+    version = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_transport"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",),)
+
+
+class TestMethodModule(Model):
+    """方法脚本模块（§5.1）——Python 代码的唯一居所。
+
+    ``kind=base`` 平台基础库（请求管理/缓存/网页/Android/iOS/时间/随机/加解密），
+    ``project_id=null`` 表示全局；``kind=project`` 项目库绑项目。``source`` 存
+    Python 源码（design §15.5 / 01 §8 决策 2：DB text，不落对象存储）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=128)  # base.crypto / proj.payment
+    project_id = fields.UUIDField(null=True)  # null = 全局（base）
+    kind = fields.CharField(max_length=16)  # base|project
+    name = fields.CharField(max_length=256)
+    description = fields.TextField(null=True)
+    source = fields.TextField(default="")  # Python 源码
+    async_native = fields.BooleanField(default=False)  # 是否异步原生
+    status = fields.CharField(max_length=32, default="draft")
+    version = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_method_module"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",), ("kind",))
+
+
+class TestMethod(Model):
+    """方法注册表（§5.1）——模块内方法的签名登记。
+
+    ``full_ref`` 形如 ``base.crypto.sign``（被步骤 ``method_ref`` 引用）；
+    ``signature`` 是参数/返回契约（JSONB，供校验器与方法白名单核对）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    # Python 属性是 ``module``（FK 关系对象），DB 列名经 ``source_field``
+    # 锁定为 ``module_id``（§5.1 字段名）——同 TestScenarioStep.scenario 的 idiom。
+    module = fields.ForeignKeyField(
+        "testing_platform.TestMethodModule",
+        related_name="methods",
+        on_delete=fields.CASCADE,
+        source_field="module_id",
+    )
+    name = fields.CharField(max_length=128)  # 方法名，如 sign
+    full_ref = fields.CharField(max_length=256)  # base.crypto.sign
+    signature = fields.JSONField(default=dict)  # 参数/返回契约
+    is_async = fields.BooleanField(default=False)  # 同步/异步
+    description = fields.TextField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_method"
+        unique_together = (("module_id", "name"),)
+        indexes = (("module_id",), ("full_ref",))
+
+
+class TestDataset(Model):
+    """数据集（§6 / design §15.4）——参数化数据，一个场景可跑多组。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=128)
+    project_id = fields.UUIDField()
+    # ``schema`` 是保留关键字，属性用 ``schema`` 会踩 builtin 提示但合法；
+    # 为可读性用 source_field 锁定列名，属性名取 ``schema`` 直接对应 design 字段。
+    schema = fields.JSONField(default=dict)  # product_id: string ...
+    rows = fields.JSONField(default=list)  # [{...}, {...}]
+    version = fields.IntField(default=1)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_dataset"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",),)
 
 
 async def create_tables_via_pg() -> None:

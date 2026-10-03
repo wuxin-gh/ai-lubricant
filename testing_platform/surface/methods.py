@@ -69,22 +69,41 @@ from ..assets import (
     CASE_EDITABLE_FIELDS,
     CASE_STATUSES,
     ChangeReasonRequiredError,
+    DATASET_EDITABLE_FIELDS,
     SCENARIO_EDITABLE_FIELDS,
     SCENARIO_EXEC_MODES,
     SCENARIO_STATUSES,
     TAG_CATEGORIES,
+    TRANSPORT_EDITABLE_FIELDS,
+    TRANSPORT_KINDS,
+    TRANSPORT_STATUSES,
     create_case,
+    create_dataset,
+    create_method,
+    create_method_module,
     create_scenario,
     create_steps,
     create_tag,
+    create_transport,
+    delete_transport,
     get_case,
+    get_dataset,
+    get_method_module,
     get_scenario_full,
+    get_transport,
     link_case_scenario,
     list_cases,
+    list_datasets,
+    list_method_modules,
+    list_methods,
     list_scenarios,
+    list_tags,
+    list_transports,
     tag_case,
     update_case,
+    update_dataset,
     update_scenario,
+    update_transport,
 )
 from ..defects import (
     DefectValidationError,
@@ -982,6 +1001,71 @@ def _tag_document(tag: Any) -> dict:
     }
 
 
+def _transport_document(transport: Any) -> dict:
+    """传输层行 → JSON 文档（``mc_test_transport``，design §15.4 接口管理）。"""
+    return {
+        "id": str(transport.id),
+        "code": transport.code,
+        "project_id": str(transport.project_id),
+        "kind": transport.kind,
+        "auth": dict(transport.auth or {}),
+        "common_headers": dict(transport.common_headers or {}),
+        "common_params": dict(transport.common_params or {}),
+        "path_rewrite": dict(transport.path_rewrite or {}),
+        "status": transport.status,
+        "version": transport.version,
+        "created_at": _iso(transport.created_at),
+        "updated_at": _iso(transport.updated_at),
+    }
+
+
+def _method_module_document(module: Any) -> dict:
+    """方法脚本模块行 → JSON 文档（``mc_test_method_module``，§5.1）。"""
+    return {
+        "id": str(module.id),
+        "code": module.code,
+        "project_id": str(module.project_id) if module.project_id else None,
+        "kind": module.kind,
+        "name": module.name,
+        "description": module.description,
+        "source": module.source or "",
+        "async_native": bool(module.async_native),
+        "status": module.status,
+        "version": module.version,
+        "created_at": _iso(module.created_at),
+        "updated_at": _iso(module.updated_at),
+    }
+
+
+def _method_document(method: Any) -> dict:
+    """方法注册行 → JSON 文档（``mc_test_method``，§5.1）。"""
+    return {
+        "id": str(method.id),
+        "module_id": str(method.module_id),
+        "name": method.name,
+        "full_ref": method.full_ref,
+        "signature": dict(method.signature or {}),
+        "is_async": bool(method.is_async),
+        "description": method.description,
+        "created_at": _iso(method.created_at),
+        "updated_at": _iso(method.updated_at),
+    }
+
+
+def _dataset_document(dataset: Any) -> dict:
+    """数据集行 → JSON 文档（``mc_test_dataset``，§6 / design §15.4）。"""
+    return {
+        "id": str(dataset.id),
+        "code": dataset.code,
+        "project_id": str(dataset.project_id),
+        "schema": dict(dataset.schema or {}),
+        "rows": list(dataset.rows or []),
+        "version": dataset.version,
+        "created_at": _iso(dataset.created_at),
+        "updated_at": _iso(dataset.updated_at),
+    }
+
+
 def _case_scenario_document(link: Any) -> dict:
     """用例↔场景关联行 → JSON 文档（``mc_test_case_scenario``，01 §2.1）。"""
     return {
@@ -1741,6 +1825,417 @@ async def workflow_complete(params: Mapping[str, Any]) -> dict:
 
     run = await complete_run(params["run_id"], params.get("output") or {})
     return _workflow_run_document(run)
+
+
+# ════════════════════════════════════════════════════════════════
+# 补齐资产缺失域（design §15.4 / 01 §5.1/§6）：接口管理（transport）/
+# 方法脚本（method_module/method）/ 数据集（dataset）/ 标签列取 —— 前端缺的方法
+# ════════════════════════════════════════════════════════════════
+
+# ── tag.list —— 列标签（读）─────────────────────────────────────
+@register_method(
+    "tag.list",
+    kind="read",
+    description="按项目列标签（可按 category 收窄），供前端选例维度与打标用（01 §1）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "category": {"type": "string", "enum": list(TAG_CATEGORIES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"tags": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def tag_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_tags`。"""
+    rows = await list_tags(params["project_id"], category=params.get("category"))
+    return {"tags": [_tag_document(row) for row in rows], "count": len(rows)}
+
+
+# ── transport.* —— 接口管理（design §15.4：鉴权/公共数据/路径替换）──
+@register_method(
+    "transport.list",
+    kind="read",
+    description="按项目列传输层（接口管理，design §15.4；可按 kind/status 收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
+            "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"transports": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def transport_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_transports`。"""
+    rows = await list_transports(
+        params["project_id"], kind=params.get("kind"), status=params.get("status")
+    )
+    return {"transports": [_transport_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "transport.create",
+    kind="write",
+    description="建传输层/接口（design §15.4：kind + auth 登录流程 + 公共头/参数 + path_rewrite）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "code": {"type": "string", "description": "稳定 ID（如 endpoint_get_orders）"},
+            "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
+            "auth": {"type": "object", "description": "登录流程 + re_login_on（凭据只存引用）"},
+            "common_headers": {"type": "object"},
+            "common_params": {"type": "object"},
+            "path_rewrite": {"type": "object", "description": "路径替换 {原前缀: 新前缀}"},
+            "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+        },
+        "required": ["project_id", "code"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def transport_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_transport`。"""
+    transport = await create_transport(
+        project_id=params["project_id"],
+        code=params["code"],
+        kind=params.get("kind", "http"),
+        auth=params.get("auth"),
+        common_headers=params.get("common_headers"),
+        common_params=params.get("common_params"),
+        path_rewrite=params.get("path_rewrite"),
+        status=params.get("status", "draft"),
+    )
+    return _transport_document(transport)
+
+
+@register_method(
+    "transport.get",
+    kind="read",
+    description="取单个传输层（UUID 或 code；场景引用 transport_id 后回查）。",
+    params_schema={
+        "type": "object",
+        "properties": {"transport_id": {"type": "string", "description": "UUID 主键或 code"}},
+        "required": ["transport_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def transport_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_transport`。"""
+    return _transport_document(await get_transport(params["transport_id"]))
+
+
+@register_method(
+    "transport.update",
+    kind="write",
+    description="改传输层：**必须**带 change_reason（变更门，design §15.12）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "transport_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "code": {"type": "string"},
+            "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
+            "auth": {"type": "object"},
+            "common_headers": {"type": "object"},
+            "common_params": {"type": "object"},
+            "path_rewrite": {"type": "object"},
+            "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+        },
+        "required": ["transport_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def transport_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_transport`；缺 ``change_reason`` 即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "transport.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in TRANSPORT_EDITABLE_FIELDS}
+    transport = await update_transport(
+        params["transport_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **values,
+    )
+    return _transport_document(transport)
+
+
+@register_method(
+    "transport.delete",
+    kind="write",
+    description="删除传输层（接口管理；返回删除行数，0=不存在不报错）。",
+    params_schema={
+        "type": "object",
+        "properties": {"transport_id": {"type": "string", "description": "UUID 主键或 code"}},
+        "required": ["transport_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def transport_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_transport`。"""
+    deleted = await delete_transport(params["transport_id"])
+    return {"deleted": int(deleted)}
+
+
+@register_method(
+    "transport.import_openapi",
+    kind="write",
+    description=(
+        "导入 OpenAPI 3.0 规格（swagger/apifox）：**每个 endpoint 生成一条 transport**"
+        "（kind=http，auth 留空待填）；同 spec 重复导入 → 更新而非重建（幂等）。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "归属项目 UUID"},
+            "spec": {
+                "type": ["object", "string"],
+                "description": "OpenAPI 规格：已解析的 dict，或 JSON/YAML 文本（粘贴 spec 字符串入口）",
+            },
+            "spec_url": {
+                "type": "string",
+                "description": "规格 URL（与 spec 二选一；当前仅透传，未实现远程抓取）",
+            },
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "transports": {"type": "array"},
+            "count": {"type": "integer"},
+            "codes": {"type": "array"},
+        },
+    },
+)
+async def transport_import_openapi(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.importers.import_openapi`（spec 或 spec_url 两种入口）。"""
+    from ..importers import OpenAPIImportError, import_openapi
+
+    spec = params.get("spec")
+    if spec is None:
+        raise OpenAPIImportError(
+            "必须提供 spec（dict 或 JSON/YAML 字符串）；spec_url 远程抓取尚未实现"
+        )
+    rows = await import_openapi(spec, params["project_id"])
+    return {
+        "transports": [_transport_document(row) for row in rows],
+        "count": len(rows),
+        "codes": [row.code for row in rows],
+    }
+
+
+# ── method_module.* / method.* —— 方法脚本库（01 §5.1）────────────
+@register_method(
+    "method_module.create",
+    kind="write",
+    description="建方法脚本模块（§5.1：kind=base 全局基础库 / kind=project 项目库，source 存 Python 源码）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "description": "如 base.crypto / proj.payment"},
+            "kind": {"type": "string", "enum": ["base", "project"]},
+            "name": {"type": "string", "description": "缺省取 code"},
+            "project_id": {"type": "string", "description": "kind=project 必给；kind=base 必须为空（全局）"},
+            "description": {"type": "string"},
+            "source": {"type": "string", "description": "Python 源码（DB text，01 §8 决策 2）"},
+            "async_native": {"type": "boolean", "description": "是否异步原生（§5.2）"},
+            "status": {
+                "type": "string",
+                "enum": ["draft", "verified", "active", "deprecated", "archived"],
+            },
+        },
+        "required": ["code", "kind"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def method_module_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_method_module`。"""
+    module = await create_method_module(
+        code=params["code"],
+        kind=params["kind"],
+        name=params.get("name"),
+        project_id=params.get("project_id"),
+        description=params.get("description"),
+        source=params.get("source", ""),
+        async_native=params.get("async_native", False),
+        status=params.get("status", "draft"),
+    )
+    return _method_module_document(module)
+
+
+@register_method(
+    "method_module.list",
+    kind="read",
+    description="列方法脚本模块（给 project_id 则含全局 base + 本项目 project 库，§5.1）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID；缺省只列全局 base 模块"},
+            "kind": {"type": "string", "enum": ["base", "project"]},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"modules": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def method_module_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_method_modules`。"""
+    rows = await list_method_modules(params.get("project_id"), kind=params.get("kind"))
+    return {"modules": [_method_module_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "method.create",
+    kind="write",
+    description="在模块内注册方法（§5.1：full_ref 缺省取 <module.code>.<name>，signature 存参数/返回契约）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "module_id": {"type": "string", "description": "模块 UUID 或 code（如 base.crypto）"},
+            "name": {"type": "string", "description": "方法名，如 sign"},
+            "full_ref": {"type": "string", "description": "缺省 <module.code>.<name>"},
+            "signature": {"type": "object", "description": "参数/返回契约（JSONB）"},
+            "is_async": {"type": "boolean", "description": "同步/异步（§5.2）"},
+            "description": {"type": "string"},
+        },
+        "required": ["module_id", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "full_ref": {"type": "string"}}},
+)
+async def method_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_method`。"""
+    method = await create_method(
+        module_id=params["module_id"],
+        name=params["name"],
+        signature=params.get("signature"),
+        full_ref=params.get("full_ref"),
+        is_async=params.get("is_async", False),
+        description=params.get("description"),
+    )
+    return _method_document(method)
+
+
+@register_method(
+    "method.list",
+    kind="read",
+    description="列方法（可按 module_id 收窄；full_ref 升序，供步骤 method_ref 选方法，§5.1）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "module_id": {"type": "string", "description": "模块 UUID 或 code；缺省列全部"},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"methods": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def method_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_methods`。"""
+    rows = await list_methods(params.get("module_id"))
+    return {"methods": [_method_document(row) for row in rows], "count": len(rows)}
+
+
+# ── dataset.* —— 数据集（01 §6 / design §15.4）───────────────────
+@register_method(
+    "dataset.list",
+    kind="read",
+    description="按项目列数据集（code 升序，§6 / design §15.4）。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string", "description": "项目 UUID"}},
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"datasets": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def dataset_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_datasets`。"""
+    rows = await list_datasets(params["project_id"])
+    return {"datasets": [_dataset_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "dataset.create",
+    kind="write",
+    description="建数据集（§6：schema 定义字段类型，rows 是多组数据，供用例 {{data.*}} 参数化）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "code": {"type": "string"},
+            "schema": {"type": "object", "description": "字段类型定义 {product_id: string, ...}"},
+            "rows": {"type": "array", "description": "多组数据 [{...}, {...}]"},
+        },
+        "required": ["project_id", "code"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def dataset_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_dataset`。"""
+    dataset = await create_dataset(
+        project_id=params["project_id"],
+        code=params["code"],
+        schema=params.get("schema"),
+        rows=params.get("rows"),
+    )
+    return _dataset_document(dataset)
+
+
+@register_method(
+    "dataset.update",
+    kind="write",
+    description="改数据集：**必须**带 change_reason（变更门，design §15.12）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "dataset_id": {"type": "string", "description": "UUID 主键或 code"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "propagation": {"type": "object"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "code": {"type": "string"},
+            "schema": {"type": "object"},
+            "rows": {"type": "array"},
+        },
+        "required": ["dataset_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def dataset_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_dataset`；缺 ``change_reason`` 即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "dataset.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in DATASET_EDITABLE_FIELDS}
+    dataset = await update_dataset(
+        params["dataset_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        **values,
+    )
+    return _dataset_document(dataset)
 
 
 __all__ = [

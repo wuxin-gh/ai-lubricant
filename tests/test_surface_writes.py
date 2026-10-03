@@ -53,8 +53,8 @@ NEW_WRITE_METHODS: dict[str, str] = {
     "workflow.complete": "write",
 }
 
-#: 旧 19 + 新 15 = 34（能力面当前真实边界）。
-EXPECTED_TOTAL = 34
+#: 旧 19 + 新 15 + 补齐资产缺失域 14 = 48（能力面当前真实边界）。
+EXPECTED_TOTAL = 48
 
 
 @pytest_asyncio.fixture
