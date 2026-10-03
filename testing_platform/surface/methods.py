@@ -10,7 +10,8 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
   ``knowledge.*`` → :mod:`testing_platform.knowledge`；
   ``script.validate`` → :mod:`testing_platform.quality`；
   ``case.*`` / ``scenario.*`` / ``tag.*`` → :mod:`testing_platform.assets`；
-  ``task.*`` / ``run.list`` / ``run.get`` → :mod:`testing_platform.tasks`；
+  ``task.*`` / ``run.list`` / ``run.get`` / ``run.scenarios`` / ``run.steps``
+  → :mod:`testing_platform.tasks`；
   ``run.execute`` → :mod:`testing_platform.engine`（确定性执行）；
   ``report.*`` → :mod:`testing_platform.reports`；
   ``bug.create`` / ``bug.root_cause`` / ``bug.list`` → :mod:`testing_platform.defects`；
@@ -102,6 +103,7 @@ from ..assets import (
     list_cases,
     list_custom_tools,
     list_datasets,
+    list_env_variables,
     list_environments,
     list_method_modules,
     list_methods,
@@ -176,6 +178,7 @@ from ..tasks import (
     run_task,
     update_task,
 )
+from ..tasks.service import list_run_scenarios, list_step_results  # 执行层级查询
 
 # NOTE: ``..workflow`` 不在此处顶层导入 —— workflow.contract 反向依赖本模块的
 # ``_type_ok``（契约校验复用 JSON Schema 类型谓词），顶层导入会成环；故在
@@ -1001,6 +1004,43 @@ def _run_document(run: Any) -> dict:
     }
 
 
+def _run_scenario_document(row: Any) -> dict:
+    """场景级结果行 → JSON 文档（``mc_test_run_scenario``，04 §1.2）。"""
+    return {
+        "id": str(row.id),
+        "run_id": str(row.run_id) if row.run_id else None,
+        "scenario_id": row.scenario_id,
+        "case_refs": list(row.case_refs or []),
+        "exec_mode": row.exec_mode,
+        "status": row.status,
+        "failure_kind": row.failure_kind,
+        "duration_ms": row.duration_ms,
+        "healing": dict(row.healing) if row.healing else None,
+        "dataset_row": dict(row.dataset_row) if row.dataset_row else None,
+        "started_at": _iso(row.started_at),
+    }
+
+
+def _step_result_document(row: Any) -> dict:
+    """步骤级结果行 → JSON 文档（``mc_test_step_result``，04 §1.3）。"""
+    return {
+        "id": str(row.id),
+        "run_scenario_id": str(row.run_scenario_id) if row.run_scenario_id else None,
+        "step_key": row.step_key,
+        "seq": row.seq,
+        "type": row.type,
+        "status": row.status,
+        "attempt": row.attempt,
+        "expected": row.expected,
+        "actual": row.actual,
+        "diff": row.diff,
+        "duration_ms": row.duration_ms,
+        "checks": row.checks,
+        "evidence": row.evidence,
+        "started_at": _iso(row.started_at),
+    }
+
+
 def _task_document(task: Any) -> dict:
     """任务行 → JSON 文档（``mc_test_task``，02 §2）。"""
     return {
@@ -1218,6 +1258,48 @@ async def run_list(params: Mapping[str, Any]) -> dict:
 async def run_get(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.tasks.get_run`（不存在 → not_found）。"""
     return _run_document(await get_run(params["run_id"]))
+
+
+# ── run.scenarios —— 列场景级结果（读）───────────────────────────
+@register_method(
+    "run.scenarios",
+    kind="read",
+    description="列一次运行下的场景级结果（run → run_scenario 层级，04 §1.2），最新在前。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string", "description": "运行 UUID"}},
+        "required": ["run_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"scenarios": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def run_scenarios(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.list_run_scenarios`（不存在 run → not_found）。"""
+    rows = await list_run_scenarios(params["run_id"])
+    return {"scenarios": [_run_scenario_document(row) for row in rows], "count": len(rows)}
+
+
+# ── run.steps —— 列步骤级结果（读）───────────────────────────────
+@register_method(
+    "run.steps",
+    kind="read",
+    description="列一个场景结果下的步骤级结果（run_scenario → step_result 层级，04 §1.3），seq 升序。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_scenario_id": {"type": "string", "description": "场景结果 UUID"}},
+        "required": ["run_scenario_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"steps": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def run_steps(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.tasks.list_step_results`。"""
+    rows = await list_step_results(params["run_scenario_id"])
+    return {"steps": [_step_result_document(row) for row in rows], "count": len(rows)}
 
 
 # ── case.list —— 列用例（读）────────────────────────────────────
@@ -2515,6 +2597,27 @@ async def env_var_delete(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.assets.delete_env_variable`。"""
     deleted = await delete_env_variable(params["var_id"])
     return {"deleted": int(deleted)}
+
+
+# ── env.var.list —— 列环境变量（读，密钥脱敏）────────────────────
+@register_method(
+    "env.var.list",
+    kind="read",
+    description="列某环境的变量（05 §2.2/§5）：key 升序；is_secret 值脱敏为 ***+末4位。",
+    params_schema={
+        "type": "object",
+        "properties": {"env_id": {"type": "string", "description": "UUID 主键或 code"}},
+        "required": ["env_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"variables": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def env_var_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_env_variables`（默认脱敏，05 §5）。"""
+    rows = await list_env_variables(params["env_id"], mask_secrets=True)
+    return {"variables": [_env_var_document(row) for row in rows], "count": len(rows)}
 
 
 # ── env.vars.resolve —— 继承合并读（读，核心功能）────────────────

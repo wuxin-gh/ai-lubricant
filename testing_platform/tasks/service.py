@@ -49,6 +49,8 @@ from .models import (
     TASK_EXEC_TYPES,
     TASK_STATUSES,
     TestRun,
+    TestRunScenario,
+    TestStepResult,
     TestTask,
 )
 from .scheduler import next_fire
@@ -507,6 +509,38 @@ async def list_runs(project_id: Any, *, task_id: Optional[Any] = None, status: O
     return await qs.order_by("-created_at")
 
 
+# ── 运行层级查询（04 §1.2/§1.3：run → run_scenario → step_result）──
+async def list_run_scenarios(run_id: Any) -> list[TestRunScenario]:
+    """按 run 列场景级结果（04 §1.2），``started_at`` 倒序（最新在前）。
+
+    执行记录详情页 run → run_scenario 层级取数用。``run_id`` 不存在抛
+    :class:`TaskNotFoundError`（与 :func:`get_run` 一致，能力面归 not_found）。
+    """
+    run = await get_run(run_id)
+    return await TestRunScenario.filter(run_id=run.id).order_by("-started_at")
+
+
+async def list_step_results(run_scenario_id: Any) -> list[TestStepResult]:
+    """按 run_scenario 列步骤级结果（04 §1.3），``seq`` 升序。
+
+    ``seq`` 是 TEXT 列（引擎写 ``str(seq)``），字符串序会把 "10" 排在 "2"
+    前，故按整型值排序（非整型/None 排最后，与 reports.service 同款）。
+    """
+    rows = await TestStepResult.filter(
+        run_scenario_id=_as_uuid(run_scenario_id, field="run_scenario_id")
+    )
+    rows.sort(key=_step_seq_sort_key)
+    return rows
+
+
+def _step_seq_sort_key(row: TestStepResult) -> tuple[int, int]:
+    """seq 排序键：可解析整型的排前（按数值），其余排最后。"""
+    try:
+        return (0, int(str(row.seq)))
+    except (TypeError, ValueError):
+        return (1, 0)
+
+
 __all__ = [
     "CASE_FILTER_KEYS",
     "RUN_CODE_PREFIX",
@@ -523,7 +557,9 @@ __all__ = [
     "enable_task",
     "get_run",
     "get_task",
+    "list_run_scenarios",
     "list_runs",
+    "list_step_results",
     "list_tasks",
     "next_fire",
     "run_task",

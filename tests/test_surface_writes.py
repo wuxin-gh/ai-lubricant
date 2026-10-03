@@ -68,8 +68,9 @@ GAP_WRITE_METHODS: dict[str, str] = {
     "craft.create": "write",
 }
 
-#: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 = 64（能力面当前真实边界）。
-EXPECTED_TOTAL = 64
+#: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3 = 67
+#: （能力面当前真实边界）。
+EXPECTED_TOTAL = 67
 
 
 @pytest_asyncio.fixture

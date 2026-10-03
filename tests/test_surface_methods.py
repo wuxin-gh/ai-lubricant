@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+from datetime import datetime
 
 import pytest
 import pytest_asyncio
@@ -59,6 +60,8 @@ IMPLEMENTED = {
     "run.execute",
     "run.list",
     "run.get",
+    "run.scenarios",
+    "run.steps",
     "task.create",
     "task.update",
     "task.enable",
@@ -97,6 +100,7 @@ IMPLEMENTED = {
     "env.var.create",
     "env.var.update",
     "env.var.delete",
+    "env.var.list",
     "env.vars.resolve",
     # 疑问（design §15.2：流程一等公民）
     "question.raise",
@@ -997,3 +1001,178 @@ async def test_transport_dataset_method_roundtrip(tortoise_db):
     assert ds["structuredContent"]["rows"] == [{"product_id": "P1"}]
     ds_list = await mcp.call_tool("dataset.list", {"project_id": pid})
     assert ds_list["structuredContent"]["count"] == 1
+
+
+# ── 10) 执行记录层级（run → run_scenario → step_result）+ 环境变量列取 ──
+def test_run_hierarchy_and_env_var_list_are_read_methods():
+    """3 个新查询方法注册为 read，必填主键参数到位。"""
+    for name, required in [
+        ("run.scenarios", "run_id"),
+        ("run.steps", "run_scenario_id"),
+        ("env.var.list", "env_id"),
+    ]:
+        assert methods.has_method(name), f"{name} 未注册"
+        assert methods.get_method(name).kind == "read", f"{name} 应为 read"
+        schema = methods.get_method(name).params_schema
+        assert schema["type"] == "object"
+        assert schema["required"] == [required], f"{name} 必填参数应为 {required}"
+
+
+@pytest.mark.asyncio
+async def test_run_scenarios_and_steps(tortoise_db):
+    """run.scenarios 返场景级行（倒序）；run.steps 返步骤级行（seq 升序）。"""
+    from testing_platform.tasks.models import TestRun, TestRunScenario, TestStepResult
+
+    pid = uuid.uuid4()
+    run = await TestRun.create(
+        id=uuid.uuid4(),
+        code="RUN-0001",
+        project_id=pid,
+        trigger="manual",
+        status="done",
+        scenario_ids=["SCN-0001"],
+    )
+    # 两个场景结果（显式错开 started_at → 倒序可见）
+    rs_old = await TestRunScenario.create(
+        id=uuid.uuid4(),
+        run_id=run.id,
+        scenario_id="SCN-0001",
+        exec_mode="script_only",
+        status="pass",
+        duration_ms=120,
+        case_refs=[str(uuid.uuid4())],
+        dataset_row={"product_id": "P1"},
+        started_at=datetime(2026, 10, 3, 10, 0, 0),
+    )
+    rs_new = await TestRunScenario.create(
+        id=uuid.uuid4(),
+        run_id=run.id,
+        scenario_id="SCN-0002",
+        exec_mode="hybrid",
+        status="fail",
+        failure_kind="product_bug",
+        duration_ms=340,
+        started_at=datetime(2026, 10, 3, 10, 0, 5),
+    )
+    # 步骤结果（乱序插入，seq 应升序返回）
+    await TestStepResult.create(
+        id=uuid.uuid4(),
+        run_scenario_id=rs_new.id,
+        step_key="verify_order",
+        seq="20",
+        type="request",
+        status="fail",
+        attempt=2,
+        expected={"status_code": 200},
+        actual={"status_code": 500},
+        diff={"status_code": {"expected": 200, "actual": 500}},
+        duration_ms=80,
+    )
+    step_first = await TestStepResult.create(
+        id=uuid.uuid4(),
+        run_scenario_id=rs_new.id,
+        step_key="create_order",
+        seq="10",
+        type="request",
+        status="pass",
+        attempt=1,
+        duration_ms=40,
+    )
+
+    # run.scenarios → 倒序（最新 rs_new 在前）
+    out = await mcp.call_tool("run.scenarios", {"run_id": str(run.id)})
+    assert out["isError"] is False, out["structuredContent"]
+    body = out["structuredContent"]
+    assert body["count"] == 2
+    assert [d["scenario_id"] for d in body["scenarios"]] == ["SCN-0002", "SCN-0001"]
+    newest = body["scenarios"][0]
+    assert newest["id"] == str(rs_new.id)
+    assert newest["run_id"] == str(run.id)
+    assert newest["status"] == "fail"
+    assert newest["failure_kind"] == "product_bug"
+    assert newest["exec_mode"] == "hybrid"
+    assert newest["duration_ms"] == 340
+    oldest = body["scenarios"][1]
+    assert oldest["id"] == str(rs_old.id)
+    assert oldest["case_refs"] == list(rs_old.case_refs or [])
+    assert oldest["dataset_row"] == {"product_id": "P1"}
+
+    # run.steps → seq 升序（create_order 的 "10" 在 verify_order 的 "20" 前）
+    steps_out = await mcp.call_tool("run.steps", {"run_scenario_id": str(rs_new.id)})
+    assert steps_out["isError"] is False, steps_out["structuredContent"]
+    sbody = steps_out["structuredContent"]
+    assert sbody["count"] == 2
+    assert [s["step_key"] for s in sbody["steps"]] == ["create_order", "verify_order"]
+    assert [s["seq"] for s in sbody["steps"]] == ["10", "20"]
+    first = sbody["steps"][0]
+    assert first["id"] == str(step_first.id)
+    assert first["status"] == "pass"
+    assert first["type"] == "request"
+    assert first["duration_ms"] == 40
+    second = sbody["steps"][1]
+    assert second["attempt"] == 2
+    assert second["expected"] == {"status_code": 200}
+    assert second["actual"] == {"status_code": 500}
+    assert second["diff"] == {"status_code": {"expected": 200, "actual": 500}}
+
+    # 未知 run → not_found（不抛穿）
+    missing = await mcp.call_tool("run.scenarios", {"run_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
+
+    # 无步骤结果的 run_scenario → 空集（不报错）
+    empty = await mcp.call_tool("run.steps", {"run_scenario_id": str(rs_old.id)})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"steps": [], "count": 0}
+
+    # 非法 UUID → invalid_request（service 层 AssetValidationError，与 run.get 同口径）
+    bad = await mcp.call_tool("run.steps", {"run_scenario_id": "not-a-uuid"})
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["code"] == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_env_var_list_masks_secrets(tortoise_db):
+    """env.var.list 列变量，key 升序；is_secret 值脱敏为 ***+末4位。"""
+    pid = str(uuid.uuid4())
+    env = await mcp.call_tool(
+        "env.create", {"project_id": pid, "code": "dev", "name": "开发环境", "status": "active"}
+    )
+    assert env["isError"] is False, env["structuredContent"]
+    env_id = env["structuredContent"]["id"]
+
+    # 空环境 → 空集
+    empty = await mcp.call_tool("env.var.list", {"env_id": env_id})
+    assert empty["isError"] is False
+    assert empty["structuredContent"] == {"variables": [], "count": 0}
+
+    # 普通变量 + 密钥变量（直接落库，避免 create 回显真值干扰断言）
+    from testing_platform.assets.models import TestEnvVariable
+
+    await TestEnvVariable.create(
+        env_id=uuid.UUID(env_id), key="base_url", value="https://staging.example",
+        type="string", is_secret=False,
+    )
+    await TestEnvVariable.create(
+        env_id=uuid.UUID(env_id), key="api_key", value="sk-abcdef123456",
+        type="string", is_secret=True,
+    )
+
+    listed = await mcp.call_tool("env.var.list", {"env_id": env_id})
+    assert listed["isError"] is False, listed["structuredContent"]
+    body = listed["structuredContent"]
+    assert body["count"] == 2
+    # key 升序：api_key 在 base_url 前
+    assert [v["key"] for v in body["variables"]] == ["api_key", "base_url"]
+    by_key = {v["key"]: v for v in body["variables"]}
+    assert by_key["base_url"]["value"] == "https://staging.example"
+    assert by_key["base_url"]["is_secret"] is False
+    # 密钥：***+末4位（脱敏在 service 层，方法只展平）
+    assert by_key["api_key"]["value"] == "***3456"
+    assert by_key["api_key"]["is_secret"] is True
+    assert by_key["api_key"]["type"] == "string"
+
+    # 未知环境 → not_found（不抛穿）
+    missing = await mcp.call_tool("env.var.list", {"env_id": str(uuid.uuid4())})
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["code"] == "not_found"
