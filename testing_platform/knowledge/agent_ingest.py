@@ -225,11 +225,42 @@ async def put_items(
             "testable": testable,
             "_links": list(raw.get("links") or []),
             "_row": (row if existing is None else existing),
+            "_anchors": resolved,
         })
 
     # ── 第二遍：建边（此时同批 item 都已存在，item→item 引用可解析）──
     for doc in docs:
         doc["edges"] = await _put_links(pid, doc.pop("_row"), doc.pop("_links"))
+        # 锚点闸通过 → 自动建 item→anchor 的 grounded 边（覆盖矩阵的边）
+        doc["anchor_edges"] = await _put_anchor_edges(pid, doc["id"], doc.pop("_anchors"))
+
+    return {
+        "project_id": str(pid),
+        "items": docs,
+        "count": len(docs),
+        "created": created,
+        "updated": updated,
+        "unchanged": unchanged,
+        "gated": gated,
+        "note": "agent 产出落库为 candidate；升 confirmed 需人工确认（AI 不裁判）",
+    }
+
+
+async def _put_anchor_edges(pid: _UUID, item_id: str, anchors: Sequence[KnowledgeAnchor]) -> int:
+    """锚点闸通过 → 自动建 ``item --grounded_in--> anchor`` 边。
+
+    这是**覆盖矩阵的边**：条目声称"关于哪段代码"，解析成功就落成图边，
+    下游（release.impact / knowledge.profile / 覆盖缺口）直接读边，不再逐条查。
+    """
+    made = 0
+    for anchor in anchors:
+        await KnowledgeEdge.get_or_create(
+            project_id=pid, relation="grounded_in",
+            from_kind="item", from_id=_as_uuid(item_id, field="item_id"),
+            to_kind="anchor", to_id=anchor.id,
+        )
+        made += 1
+    return made
 
     return {
         "project_id": str(pid),

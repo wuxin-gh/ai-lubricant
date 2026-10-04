@@ -4348,6 +4348,91 @@ async def analyst_prepare(params: Mapping[str, Any]) -> dict:
     return {"run_id": str(run.id), "raw_id": fetch_result.get("raw_id"), "task": task}
 
 
+# ── analyst.commit —— analyst 自动收口（阶段 3 闭环）─────────────
+@register_method(
+    "analyst.commit",
+    kind="write",
+    description="**analyst 自动收口**：items 落地（knowledge.put，过闸）+ 用契约合法的产出"
+                "（knowledge_model/gaps）收口 prepare 开的那条工作流运行。agent 不用手拼 workflow.complete。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string", "description": "analyst.prepare 返回的工作流运行 UUID"},
+            "project_id": {"type": "string"},
+            "items": {
+                "type": "array",
+                "description": "agent 解析出的知识条目（同 knowledge.put items）",
+            },
+            "gaps": {
+                "type": "array",
+                "description": "缺口（不确定处；工作流契约必填，可空数组）",
+            },
+            "source_id": {"type": "string"},
+            "raw_id": {"type": "string"},
+            "agent": {"type": "string", "description": "产出者（dsh/analyst…）"},
+            "raise_questions": {
+                "type": "boolean",
+                "description": "gaps 是否顺带 question.raise 落库（origin=design_doubt，默认 false）",
+            },
+        },
+        "required": ["run_id", "project_id", "items", "gaps"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"workflow_status": {"type": "string"}, "put": {"type": "object"}},
+    },
+)
+async def analyst_commit(params: Mapping[str, Any]) -> dict:
+    """knowledge.put + workflow.complete（契约合法产出由本方法合成）。"""
+    from ..workflow import complete_run
+
+    items = list(params["items"] or [])
+    gaps = list(params["gaps"] or [])
+
+    put_result = await knowledge_put_items(
+        project_id=params["project_id"],
+        items=items,
+        source_id=params.get("source_id"),
+        provenance={"raw_id": params.get("raw_id")} if params.get("raw_id") else None,
+        agent=params.get("agent"),
+    )
+
+    # gaps → 疑问落库（一等公民；origin 缺 design_doubt，可后续 resolve）
+    if params.get("raise_questions") and gaps:
+        for gap in gaps:
+            await question_raise_service(
+                project_id=params["project_id"],
+                origin="design_doubt",
+                content=str(gap.get("content") if isinstance(gap, Mapping) else gap),
+                context=gap if isinstance(gap, Mapping) else {"gap": gap},
+                raised_by=params.get("agent") or "analyst",
+            )
+
+    # 契约合法产出（analyst output_schema 要 knowledge_model + gaps）
+    output = {
+        "knowledge_model": put_result.get("items") or [],
+        "gaps": gaps,
+        "put_summary": {
+            "created": put_result.get("created"),
+            "updated": put_result.get("updated"),
+            "unchanged": put_result.get("unchanged"),
+            "gated": put_result.get("gated"),
+        },
+    }
+    run = await complete_run(params["run_id"], output)
+    return {
+        "workflow_status": run.status,
+        "run_id": str(run.id),
+        "put": {
+            "created": put_result.get("created"),
+            "updated": put_result.get("updated"),
+            "unchanged": put_result.get("unchanged"),
+            "gated": put_result.get("gated"),
+        },
+        "issues": (run.output or {}).get("issues") if run.status == "failed" else None,
+    }
+
+
 async def _analyst_fetch_source(project_id: Any, source_id: Any, params: Mapping[str, Any]) -> dict:
     """从源配置取内容：builtin 有 path 走 fetch_file；B 轨给 agent 可读提示。"""
     from ..projects import get_source

@@ -93,6 +93,11 @@ class ChatSendRequest(BaseModel):
         None,
         description="当前测试项目 UUID —— 给 dsh 做上下文，工具调用时它就是 project_id",
     )
+    chat_session_id: Optional[str] = Field(
+        None,
+        description="平台侧会话 id（续聊传）；空且有 project_id 时后端新建会话并在首事件回传",
+    )
+    persist: bool = Field(True, description="落库会话/消息（best-effort，失败不影响对话）")
     stream: bool = Field(True, description="恒 true（SSE）；false 保留但同样走 SSE 形态")
 
 
@@ -125,7 +130,15 @@ def _build_prompt(
 
 @router.post("/send")
 async def chat_send(request: ChatSendRequest, authorization: Optional[str] = Header(None)):
-    """一轮对话：dsh 驱动 + on_notification → SSE 流。"""
+    """一轮对话：dsh 驱动 + on_notification → SSE 流（+ best-effort 落库）。
+
+    持久化语义（``persist=True`` 且有 ``project_id`` 时）：
+    * 首轮无 ``chat_session_id`` → 新建平台会话（首事件 ``{"type":"session","data":{id}}`` 回传 id）
+    * 用户消息 → ``role=user`` 落库；assistant 文本 → ``role=assistant``；
+      ``tool/call``/``tool/result`` → ``role=tool``（参数/结果摘要）
+    * ``done`` 回写 ``dsh_session_id``（跨轮续接键）
+    * 落库失败**绝不影响对话**（best-effort，记日志）
+    """
     caller = await _resolve_caller(authorization)
     api_key, _key_name = await _resolve_api_key(request.api_key_id, caller)
 
@@ -135,21 +148,68 @@ async def chat_send(request: ChatSendRequest, authorization: Optional[str] = Hea
 
     config = agent_runtime.build_config(api_key=api_key, model=request.model)
 
-    async def event_stream() -> AsyncIterator[str]:
+    # ── 平台会话（best-effort）──
+    chat_session_id: Optional[str] = None
+    dsh_session_id: Optional[str] = request.session_id
+    assistant_msg_id: Optional[str] = None
+    assistant_text: str = ""
+    if request.persist and request.project_id:
         try:
+            from ..chat import service as chat_svc
+
+            if request.chat_session_id:
+                session = await chat_svc.get_session(request.chat_session_id)
+                chat_session_id = str(session.id)
+                dsh_session_id = session.dsh_session_id or request.session_id
+            else:
+                session = await chat_svc.create_session(
+                    project_id=request.project_id,
+                    model=request.model or agent_runtime.DEFAULT_MODEL,
+                    api_key_id=request.api_key_id,
+                    created_by=caller or None,
+                )
+                chat_session_id = str(session.id)
+            await chat_svc.append_message(
+                chat_session_id, role="user", content=request.message or _build_prompt(request.messages, None),
+            )
+            assistant_msg = await chat_svc.append_message(
+                chat_session_id, role="assistant", content="", status="streaming",
+            )
+            assistant_msg_id = str(assistant_msg.id)
+        except Exception:  # noqa: BLE001 — 落库失败不影响对话
+            logger.exception("[testing-chat] persist setup failed (best-effort)")
+            chat_session_id = None
+
+    async def event_stream() -> AsyncIterator[str]:
+        nonlocal dsh_session_id, assistant_text
+        try:
+            if chat_session_id is not None:
+                yield f"data: {json.dumps({'type': 'session', 'data': {'id': chat_session_id}}, ensure_ascii=False)}\n\n"
             async for event in agent_runtime.stream_chat(
                 prompt=prompt,
                 config=config,
-                session_id=request.session_id,
+                session_id=dsh_session_id,
             ):
+                if chat_session_id is not None:
+                    await _persist_event(chat_session_id, event)
+                    if event.get("type") == "done":
+                        data = event.get("data") or {}
+                        if data.get("session_id"):
+                            dsh_session_id = str(data["session_id"])
+                            await _safe_attach(chat_session_id, dsh_session_id)
+                        if data.get("final_response"):
+                            assistant_text = str(data["final_response"])
+                            await _safe_update(assistant_msg_id, assistant_text, "done")
                 yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
             yield "data: [DONE]\n\n"
         except DshRuntimeError as exc:
+            await _safe_update(assistant_msg_id, assistant_text, "error")
             err = {"type": "error", "data": {"error": str(exc)}}
             yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as exc:  # noqa: BLE001 — SSE 兜底，不 500 掉整条流
             logger.exception("[testing-chat] stream failed")
+            await _safe_update(assistant_msg_id, assistant_text, "error")
             err = {"type": "error", "data": {"error": f"{type(exc).__name__}: {exc}"}}
             yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
@@ -160,6 +220,47 @@ async def chat_send(request: ChatSendRequest, authorization: Optional[str] = Hea
         "X-Accel-Buffering": "no",
     }
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
+
+
+async def _persist_event(chat_session_id: str, event: dict[str, Any]) -> None:
+    """把 dsh 事件落成消息（best-effort）。"""
+    try:
+        from ..chat import service as chat_svc
+
+        etype = event.get("type") or ""
+        data = event.get("data") or {}
+        if etype == "tool/call":
+            await chat_svc.append_tool_message(
+                chat_session_id, tool_name=str(data.get("name") or ""),
+                payload={"arguments": data.get("arguments")}, kind="call",
+            )
+        elif etype == "tool/result":
+            await chat_svc.append_tool_message(
+                chat_session_id, tool_name=str((data.get("message") or {}).get("source", {}).get("callId") or ""),
+                payload={"result": str(data)[:2000]}, kind="result",
+            )
+    except Exception:  # noqa: BLE001
+        logger.debug("[testing-chat] persist event failed", exc_info=True)
+
+
+async def _safe_update(message_id: Optional[str], content: str, status: str) -> None:
+    if not message_id:
+        return
+    try:
+        from ..chat import service as chat_svc
+
+        await chat_svc.update_message(message_id, content=content, status=status)
+    except Exception:  # noqa: BLE001
+        logger.debug("[testing-chat] update message failed", exc_info=True)
+
+
+async def _safe_attach(chat_session_id: str, dsh_session_id: str) -> None:
+    try:
+        from ..chat import service as chat_svc
+
+        await chat_svc.attach_dsh_session(chat_session_id, dsh_session_id)
+    except Exception:  # noqa: BLE001
+        logger.debug("[testing-chat] attach dsh session failed", exc_info=True)
 
 
 @router.get("/health")
@@ -180,6 +281,88 @@ async def chat_health() -> dict[str, Any]:
         "mcp_endpoint": "/api/v1/testing/mcp (POST JSON-RPC)",
         "dsh_home": agent_runtime.DEFAULT_DSH_HOME,
         "profile": agent_runtime.DEFAULT_PROFILE,
+    }
+
+
+# ── 会话持久化 REST（跨刷新/换设备续聊）───────────────────────────
+@router.get("/sessions")
+async def chat_list_sessions(
+    project_id: str,
+    status: Optional[str] = None,
+    limit: int = 50,
+    authorization: Optional[str] = Header(None),
+) -> dict[str, Any]:
+    """列某测试项目的对话会话（最近消息在前）。"""
+    await _resolve_caller(authorization)
+    from ..chat import service as chat_svc
+
+    rows = await chat_svc.list_sessions(project_id, status=status, limit=limit)
+    return {"sessions": [_session_document(r) for r in rows], "count": len(rows)}
+
+
+@router.get("/sessions/{session_id}")
+async def chat_get_session(session_id: str, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    """取会话详情 + 全部消息（回放用）。"""
+    await _resolve_caller(authorization)
+    from ..chat import service as chat_svc
+
+    session = await chat_svc.get_session(session_id)
+    messages = await chat_svc.list_messages(session_id)
+    return {
+        "session": _session_document(session),
+        "messages": [_message_document(m) for m in messages],
+    }
+
+
+@router.patch("/sessions/{session_id}")
+async def chat_rename_session(
+    session_id: str,
+    payload: dict[str, Any],
+    authorization: Optional[str] = Header(None),
+) -> dict[str, Any]:
+    """重命名会话。"""
+    await _resolve_caller(authorization)
+    from ..chat import service as chat_svc
+
+    session = await chat_svc.rename_session(session_id, str(payload.get("title") or ""))
+    return {"session": _session_document(session)}
+
+
+@router.delete("/sessions/{session_id}")
+async def chat_delete_session(session_id: str, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    """删除会话及其消息（仅限误建）。"""
+    await _resolve_caller(authorization)
+    from ..chat import service as chat_svc
+
+    await chat_svc.delete_session(session_id)
+    return {"deleted": True}
+
+
+def _session_document(session: Any) -> dict[str, Any]:
+    return {
+        "id": str(session.id),
+        "project_id": str(session.project_id),
+        "title": session.title,
+        "dsh_session_id": session.dsh_session_id,
+        "model": session.model,
+        "api_key_id": session.api_key_id,
+        "message_count": session.message_count,
+        "last_message_at": session.last_message_at.isoformat() if session.last_message_at else None,
+        "status": session.status,
+        "created_at": session.created_at.isoformat() if session.created_at else None,
+    }
+
+
+def _message_document(msg: Any) -> dict[str, Any]:
+    return {
+        "id": str(msg.id),
+        "seq": msg.seq,
+        "role": msg.role,
+        "content": msg.content,
+        "tool_name": msg.tool_name,
+        "tool_payload": dict(msg.tool_payload or {}),
+        "status": msg.status,
+        "created_at": msg.created_at.isoformat() if msg.created_at else None,
     }
 
 

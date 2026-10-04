@@ -92,6 +92,7 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
     "case.confirm": "write",
     "tool.register": "write",
     "release.capture": "write",
+    "analyst.commit": "write",
 }
 
 #: 旧 19 + 新 15 + 补齐资产缺失域 14 + 本轮缺口 16 + 执行层级/环境变量列表 3
@@ -99,11 +100,11 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #: + 测试项目域 19（project.* / git.* / source.* / code.* / release.* / graph.query）
 #: + 阶段 2 双轨数据源 6（project.code.graph / source.fetch / source.list_raw /
 #:   source.adapters / case.scan / knowledge.put）
-#: + 阶段 3/4/5 共 11（scenario.generate / bug.triage / run.status / run.result /
+#: + 阶段 3/4/5 共 12（scenario.generate / bug.triage / run.status / run.result /
 #:   case.confirm / knowledge.profile / tool.register / analyst.prepare /
-#:   release.capture / release.impact / reliability.report）
-#: = 107（能力面当前真实边界）。
-EXPECTED_TOTAL = 107
+#:   analyst.commit / release.capture / release.impact / reliability.report）
+#: = 108（能力面当前真实边界）。
+EXPECTED_TOTAL = 108
 
 
 @pytest_asyncio.fixture

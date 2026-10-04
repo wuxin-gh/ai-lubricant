@@ -154,6 +154,7 @@ IMPLEMENTED = {
     "knowledge.profile",
     "tool.register",
     "analyst.prepare",
+    "analyst.commit",
     "release.capture",
     "release.impact",
     "reliability.report",
@@ -622,13 +623,19 @@ def test_api_router_shape_without_mounting():
     from testing_platform.surface import api
 
     paths = {r.path for r in api.router.routes}
-    # 方法调用入口 + 工具列表 + MCP server（POST JSON-RPC + GET 自述）+ 对话后端（send + health）
+    # 方法调用入口 + 工具列表 + MCP server（POST JSON-RPC + GET 自述）
+    # + 对话后端（send + health + sessions 列表/详情）+ 源同步触发（sync/webhook/sync-due）
     assert paths == {
         "/api/v1/testing/methods/{method_name}",
         "/api/v1/testing/tools",
         "/api/v1/testing/mcp",
         "/api/v1/testing/chat/send",
         "/api/v1/testing/chat/health",
+        "/api/v1/testing/chat/sessions",
+        "/api/v1/testing/chat/sessions/{session_id}",
+        "/api/v1/testing/source/sync-due",
+        "/api/v1/testing/source/{source_id}/sync",
+        "/api/v1/testing/source/{source_id}/webhook",
     }
     by_path = {r.path: r for r in api.router.routes}
     assert by_path["/api/v1/testing/tools"].methods == {"GET"}

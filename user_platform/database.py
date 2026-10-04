@@ -47,6 +47,7 @@ TESTING_MODEL_MODULES = [
     "testing_platform.defects.models",
     "testing_platform.knowledge.models",
     "testing_platform.quality.models",
+    "testing_platform.chat.models",
 ]
 TESTING_APP_LABEL = "testing_platform"
 

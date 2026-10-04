@@ -93,9 +93,9 @@ async def list_tools_http(_principal: PrincipalDep) -> dict:
     return {"tools": list_tools()}
 
 
-# ── 子路由（MCP server + 对话后端）───────────────────────────────
-# 两个子路由带**相对前缀**（``/mcp`` / ``/chat``），include 进本 router 后
-# 落在 ``/api/v1/testing/mcp`` 与 ``/api/v1/testing/chat/*``——main.py 无需改动
+# ── 子路由（MCP server + 对话后端 + 源同步触发）──────────────────
+# 三个子路由带**相对前缀**（``/mcp`` / ``/chat`` / ``/source``），include 进本
+# router 后落在 ``/api/v1/testing/{mcp,chat,source}`` ——main.py 无需改动
 # （它已 include 本 router）。import 容错：任一子模块缺依赖（如 dsh SDK 未装）
 # 不影响其它路由与主服务。
 try:
@@ -115,6 +115,15 @@ except Exception:  # noqa: BLE001
     import logging as _logging
 
     _logging.getLogger(__name__).exception("[testing-surface] chat router skipped")
+
+try:
+    from .source_sync import router as _source_sync_router
+
+    router.include_router(_source_sync_router)
+except Exception:  # noqa: BLE001
+    import logging as _logging
+
+    _logging.getLogger(__name__).exception("[testing-surface] source-sync router skipped")
 
 
 __all__ = [
