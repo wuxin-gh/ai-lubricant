@@ -1521,6 +1521,10 @@ async def knowledge_list(params: Mapping[str, Any]) -> dict:
             "created_by": {"type": "string", "description": "创建者 UUID"},
             "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
             "code": {"type": "string", "description": "显式 code（缺省 TP-xxxx）"},
+            "coding_project_id": {
+                "type": "string",
+                "description": "关联的 coding 项目（桥，可选）——缺陷域 bug=ProjectIssue 经它解析",
+            },
         },
         "required": ["name"],
     },
@@ -1534,6 +1538,7 @@ async def project_create(params: Mapping[str, Any]) -> dict:
         created_by=params.get("created_by"),
         status=params.get("status", "active"),
         code=params.get("code"),
+        coding_project_id=params.get("coding_project_id"),
     )
     return _project_document(project)
 
@@ -1586,6 +1591,10 @@ async def project_get(params: Mapping[str, Any]) -> dict:
             "description": {"type": "string"},
             "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
             "version": {"type": "integer"},
+            "coding_project_id": {
+                "type": ["string", "null"],
+                "description": "关联的 coding 项目（桥）；传 null 解绑；不传则不动",
+            },
             "change_reason": {"type": "string"},
         },
         "required": ["project_id"],
@@ -1593,14 +1602,16 @@ async def project_get(params: Mapping[str, Any]) -> dict:
     returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
 )
 async def project_update(params: Mapping[str, Any]) -> dict:
-    row = await update_project(
-        params["project_id"],
-        name=params.get("name"),
-        description=params.get("description"),
-        status=params.get("status"),
-        version=params.get("version"),
-        change_reason=params.get("change_reason"),
-    )
+    kwargs: dict[str, Any] = {
+        "name": params.get("name"),
+        "description": params.get("description"),
+        "status": params.get("status"),
+        "version": params.get("version"),
+        "change_reason": params.get("change_reason"),
+    }
+    if "coding_project_id" in params:
+        kwargs["coding_project_id"] = params.get("coding_project_id")
+    row = await update_project(params["project_id"], **kwargs)
     return {"item": _project_document(row)}
 
 
@@ -2006,6 +2017,7 @@ def _project_document(row: Any) -> dict:
         "code": row.code,
         "name": row.name,
         "description": row.description,
+        "coding_project_id": str(row.coding_project_id) if row.coding_project_id else None,
         "status": row.status,
         "version": row.version,
         "created_by": str(row.created_by) if row.created_by else None,

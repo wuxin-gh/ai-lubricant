@@ -82,8 +82,13 @@ async def create_project(
     created_by: Any = None,
     status: str = "active",
     code: Optional[str] = None,
+    coding_project_id: Any = None,
 ) -> TestProject:
-    """建测试项目。``code`` 缺省取 ``TP-xxxx``（可显式给）。"""
+    """建测试项目。``code`` 缺省取 ``TP-xxxx``（可显式给）。
+
+    ``coding_project_id``：关联的 coding 项目（桥，可选——bug 域复用 ProjectIssue
+    时经它解析 coding 项目 id；design「将来 coding 作为子集接入」的现期形态）。
+    """
     if not name:
         raise ProjectValidationError("测试项目 name 必填")
     resolved_status = _validate_enum(status, PROJECT_STATUSES, field="status", required=False) or "active"
@@ -96,6 +101,7 @@ async def create_project(
         name=str(name),
         description=description,
         status=resolved_status,
+        coding_project_id=_maybe_uuid(coding_project_id, field="coding_project_id"),
         created_by=_maybe_uuid(created_by, field="created_by"),
     )
 
@@ -114,6 +120,17 @@ async def get_project_by_code(code: str) -> TestProject:
         raise ProjectNotFoundError(f"测试项目不存在：{code!r}") from None
 
 
+async def resolve_coding_project_id(test_project_id: Any) -> Optional[_UUID]:
+    """测试项目 → 关联的 coding 项目 id（桥，可能为 None）。
+
+    缺陷域（``bug = ProjectIssue``）复用平台 issue，必须挂在 coding 项目下；
+    测试项目经 ``coding_project_id`` 桥接。未关联时返回 ``None``，调用方决定
+    （当前是拒建 + 可读错误，见 ``defects.service.create_bug_from_failure``）。
+    """
+    project = await get_project(test_project_id)
+    return project.coding_project_id
+
+
 async def list_projects(*, status: Optional[str] = None) -> list[TestProject]:
     qs = TestProject.all()
     if status:
@@ -128,9 +145,14 @@ async def update_project(
     description: Optional[str] = None,
     status: Optional[str] = None,
     version: Optional[int] = None,
+    coding_project_id: Any = ...,
     change_reason: Optional[str] = None,
 ) -> TestProject:
-    """改测试项目。``status``/``version`` 变更走变更门（change_reason 必填）。"""
+    """改测试项目。``status``/``version`` 变更走变更门（change_reason 必填）。
+
+    ``coding_project_id``：显式传值则改桥（传 ``None`` 解绑）；不传则不动
+    （用 ``...`` 哨兵区分「没传」与「传 None 解绑」）。
+    """
     project = await get_project(project_id)
     updates: dict[str, Any] = {}
     if name is not None:
@@ -139,6 +161,8 @@ async def update_project(
         updates["name"] = str(name)
     if description is not None:
         updates["description"] = description
+    if coding_project_id is not ...:
+        updates["coding_project_id"] = _maybe_uuid(coding_project_id, field="coding_project_id")
     if status is not None:
         updates["status"] = _validate_enum(status, PROJECT_STATUSES, field="status", required=True)
     if version is not None:

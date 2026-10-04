@@ -172,6 +172,27 @@ async def test_release_diff(tortoise_db):
         await svc.create_release(project_id=proj.id, version_code="v1.0")
 
 
+# ── 5) coding 项目桥 ────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_coding_project_bridge(tortoise_db):
+    """create/update 带 coding_project_id；resolve 取桥；不传不动、传 None 解绑。"""
+    coding = uuid.uuid4()
+    proj = await svc.create_project(name="带桥", coding_project_id=coding)
+    assert await svc.resolve_coding_project_id(proj.id) == coding
+
+    # 不传 → 不动
+    await svc.update_project(proj.id, name="改名")
+    assert await svc.resolve_coding_project_id(proj.id) == coding
+
+    # 传 None → 解绑
+    await svc.update_project(proj.id, coding_project_id=None)
+    assert await svc.resolve_coding_project_id(proj.id) is None
+
+    # resolve 不存在的项目 → ProjectNotFoundError
+    with pytest.raises(svc.ProjectNotFoundError):
+        await svc.resolve_coding_project_id(uuid.uuid4())
+
+
 # ── 4) git_source：真实克隆 ─────────────────────────────────
 @pytest.mark.asyncio
 async def test_git_source_init_snapshot(tortoise_db):

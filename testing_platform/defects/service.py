@@ -59,6 +59,32 @@ def _as_uuid(value: Any, *, field: str) -> _uuid.UUID:
         raise DefectValidationError(f"{field} 不是合法 UUID：{value!r}") from exc
 
 
+async def _resolve_coding_project_id(test_project_id: Any) -> _uuid.UUID:
+    """测试项目 → 关联 coding 项目 id（桥）。未关联 → 拒，并给可读指引。
+
+    bug 复用 ``ProjectIssue(issue_type=bug)``（design 决策 #3），issue 必须挂在
+    coding 项目下；测试项目经 ``coding_project_id`` 桥接（design 二：coding 作子集）。
+    没配桥 → 明确报错，而不是拿测试项目 id 去撞 issue 表。
+
+    兜底：查不到测试项目（旧调用直接传 coding 项目 id）、或测试项目表在本部署
+    尚未建（Tortoise 配置错/缺表）→ 原样把入参当 coding 项目 id 用（向后兼容）。
+    """
+    from ..projects.service import ProjectNotFoundError, resolve_coding_project_id
+
+    try:
+        coding_id = await resolve_coding_project_id(test_project_id)
+    except ProjectNotFoundError:
+        return _as_uuid(test_project_id, field="project_id")
+    except Exception:  # noqa: BLE001 — 表缺失/连接未配等：退回直用入参（旧行为）
+        return _as_uuid(test_project_id, field="project_id")
+    if coding_id is None:
+        raise DefectValidationError(
+            "该测试项目未关联 coding 项目，无法建/列 bug（bug 复用 ProjectIssue）。"
+            "请在项目管理页给测试项目设置「关联 coding 项目」。"
+        )
+    return coding_id
+
+
 def _jsonify(value: Any) -> Any:
     """JSONB 可写形态：UUID 等转字符串，容器递归（assets 同款）。"""
     if isinstance(value, _uuid.UUID):
@@ -134,7 +160,7 @@ async def create_bug_from_failure(
         DefectValidationError: 入参不合法 / issue 创建被拒（权限或 project 不存在）。
     """
     uid = _as_uuid(user_id, field="user_id")
-    pid = _as_uuid(project_id, field="project_id")
+    pid = await _resolve_coding_project_id(project_id)
     clean_title = (title or "").strip()
     if not clean_title:
         raise DefectValidationError("bug title 必填")
@@ -322,8 +348,11 @@ async def list_bugs(project_id: Any) -> list[dict[str, Any]]:
 
     读 ``mc_project_issues``（issue_type=bug）JOIN ``mc_test_bug_ext``；
     服务层内部读，访问控制由调用方路由层负责。
+
+    ``project_id`` 接受**测试项目 id**（经 ``coding_project_id`` 桥解析）或
+    直接 coding 项目 id（向后兼容）。
     """
-    pid = _as_uuid(project_id, field="project_id")
+    pid = await _resolve_coding_project_id(project_id)
     issues = await ProjectIssue.filter(project_id=pid, issue_type="bug").order_by("-created_at")
     if not issues:
         return []

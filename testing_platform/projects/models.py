@@ -38,15 +38,16 @@ from tortoise.models import Model
 DDL = [
     """
     CREATE TABLE IF NOT EXISTS mc_test_project (
-        id           UUID PRIMARY KEY,
-        code         VARCHAR(32)  NOT NULL,
-        name         VARCHAR(256) NOT NULL,
-        description  TEXT,
-        status       VARCHAR(16)  NOT NULL DEFAULT 'active',
-        version      INTEGER      NOT NULL DEFAULT 1,
-        created_by   UUID,
-        created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        id                UUID PRIMARY KEY,
+        code              VARCHAR(32)  NOT NULL,
+        name              VARCHAR(256) NOT NULL,
+        description       TEXT,
+        coding_project_id UUID,
+        status            VARCHAR(16)  NOT NULL DEFAULT 'active',
+        version           INTEGER      NOT NULL DEFAULT 1,
+        created_by        UUID,
+        created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
         UNIQUE (code)
     )
     """,
@@ -125,12 +126,18 @@ SOURCE_SYNC_POLICIES: tuple[str, ...] = ("manual", "scheduled", "webhook")
 
 
 class TestProject(Model):
-    """测试项目（项目容器，全维度，与 coding 零重合）。"""
+    """测试项目（项目容器，全维度，与 coding 零重合）。
+
+    ``coding_project_id`` 是「将来 coding 作为子集接入」的桥（design 二）：测试域
+    发现的 bug 复用 ``ProjectIssue(issue_type=bug)``，挂在 coding 项目下，故测试项目
+    指向一个 coding 项目做桥。空表示尚未关联（bug 域会拒建）。
+    """
 
     id = fields.UUIDField(pk=True)
     code = fields.CharField(max_length=32, unique=True)  # TP-xxxx
     name = fields.CharField(max_length=256)
     description = fields.TextField(null=True)
+    coding_project_id = fields.UUIDField(null=True)  # → mc_project（design 二：桥）
     status = fields.CharField(max_length=16, default="active")  # active|archived
     version = fields.IntField(default=1)
     created_by = fields.UUIDField(null=True)
