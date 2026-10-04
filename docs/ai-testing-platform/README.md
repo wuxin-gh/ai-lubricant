@@ -40,6 +40,7 @@
 | 11 | [测试项目域（阶段 1）](./plans/11-test-project-phase1.md) | 4 张新表 + 19 个方法 + 代码快照 + 图谱 query 的落地记录 | **已完成** |
 | 12 | [双轨数据源 + 用例扫描（阶段 2）](./plans/12-source-dual-track.md) | A/B 轨 + L1 原始层 + 用例扫描 + agent 落地（过闸）的落地记录 | **已完成** |
 | 13 | [阶段 3/4/5 收口](./plans/13-phase-345-closeout.md) | 工作流断点 + 分析师编排 + 版本捕获/影响面 + 可靠性的落地记录 | **已完成** |
+| 14 | [前端可视化（阶段 5 前端）](./plans/14-frontend-visualization.md) | 测试项目管理页 + 力导向图谱页 + 可靠性仪表的落地记录 | **已完成** |
 
 > 后续（用例生成、缺陷闭环、根因、沉淀回流）在方法层立住后另开计划。
 
@@ -51,7 +52,7 @@
 | 2 | 双轨数据源（内置 Excel/JSON + `source.fetch` 通道）+ 用例扫描 | **已完成**（A 轨 7 格式 + B 轨 agent 通道 + `mc_knowledge_raw` L1 + `case.scan` + `knowledge.put`） |
 | 3 | PRD agent 摄取（analyst 工作流）+ 锚定 + 可靠性 | **已完成**（`analyst.prepare` 编排 + `knowledge.put` 过闸 + `reliability.report`） |
 | 4 | 版本 release + diff | **已完成**（`release.capture` 自动采集 + `release.diff` + `release.impact` 增量选例） |
-| 5 | 力导向图前端 + 可靠性仪表 | **后端数据已就位**（`project.graph.query` + `reliability.report`）；前端页面待建 |
+| 5 | 力导向图前端 + 可靠性仪表 | **已完成**（`/testing/graph` 力导向图 + `/testing/projects` 项目管理） |
 
 ## 关键设计决策（已定，不再列为待确认）
 
