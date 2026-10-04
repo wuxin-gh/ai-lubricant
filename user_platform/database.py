@@ -160,12 +160,15 @@ async def _ensure_additive_columns() -> None:
 
     conn = Tortoise.get_connection("user_platform")
     # Tortoise.apps is an ``Apps`` object (not a plain dict); iterate via
-    # ``.items()`` and pick our compat app's model map.
+    # ``.items()`` and pick our compat app's model map. **两个 app 都要补**：
+    # user_platform（mc_*）与 testing_platform（mc_test_*/mc_knowledge_*）——
+    # 测试域模型后加列同样不会被 generate_schemas 补上（曾漏：mc_test_project
+    # 加 coding_project_id 后建项目报 column does not exist）。
+    wanted_labels = {APP_LABEL, TESTING_APP_LABEL}
     app_models: dict = {}
     for label, model_map in Tortoise.apps.items():
-        if label == APP_LABEL:
-            app_models = model_map
-            break
+        if label in wanted_labels:
+            app_models.update(model_map)
     for model in app_models.values():
         meta = model._meta
         table = meta.db_table
