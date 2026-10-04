@@ -41,6 +41,7 @@
 | 12 | [双轨数据源 + 用例扫描（阶段 2）](./plans/12-source-dual-track.md) | A/B 轨 + L1 原始层 + 用例扫描 + agent 落地（过闸）的落地记录 | **已完成** |
 | 13 | [阶段 3/4/5 收口](./plans/13-phase-345-closeout.md) | 工作流断点 + 分析师编排 + 版本捕获/影响面 + 可靠性的落地记录 | **已完成** |
 | 14 | [前端可视化（阶段 5 前端）](./plans/14-frontend-visualization.md) | 测试项目管理页 + 力导向图谱页 + 可靠性仪表的落地记录 | **已完成** |
+| 15 | [dsh 接入 + MCP server + 对话](./plans/15-dsh-chat-mcp.md) | dsh 驱动 + Streamable HTTP MCP server（107 方法）+ 对话后端 SSE 的落地记录 | **已完成** |
 
 > 后续（用例生成、缺陷闭环、根因、沉淀回流）在方法层立住后另开计划。
 
