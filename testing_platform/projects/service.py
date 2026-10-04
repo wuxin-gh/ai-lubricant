@@ -74,6 +74,74 @@ async def _next_project_code() -> str:
     return f"{PROJECT_CODE_PREFIX}{(max(numbers) + 1) if numbers else 1:04d}"
 
 
+#: 已确保过的「后加列」集合（进程内缓存，避免每次调用都查库）。
+_ENSURED_COLUMNS: set[str] = set()
+
+
+async def ensure_bridge_column() -> None:
+    """确保 ``mc_test_project.coding_project_id`` 列存在（幂等，运行时自愈）。
+
+    背景：``Tortoise.generate_schemas(safe=True)`` 只建缺失的**表**，不 ALTER 已存在表
+    补新列。测试域是独立 app label，历史上不在 ``_ensure_additive_columns`` 的补列
+    范围内——已建库加 ``coding_project_id`` 后若不重启服务，建项目会报
+    ``column "coding_project_id" does not exist``。
+
+    这里在建/改项目前**幂等补列**（``ADD COLUMN IF NOT EXISTS``），让不重启也能用；
+    启动路径的 :func:`user_platform.database._ensure_additive_columns` 仍是兜底。
+    列已存在（或补列失败——如权限不足）都不阻断业务：真正缺列时后续查询会照常报错。
+    """
+    if "coding_project_id" in _ENSURED_COLUMNS:
+        return
+    try:
+        from tortoise import Tortoise
+
+        # 连接别名：生产（database.py 配的是 user_platform）；测试 db_url 用 default。
+        conn = None
+        for alias in ("user_platform", "default"):
+            try:
+                conn = Tortoise.get_connection(alias)
+                break
+            except Exception:  # noqa: BLE001 — 别名不存在（ConfigurationError/KeyError）
+                continue
+        if conn is None:
+            return
+
+        # 先探测列是否存在，再决定 ALTER —— 不用 `IF NOT EXISTS`（SQLite 不支持该语法，
+        # 会静默失败；PG 支持但两库统一走探测更稳）。探测按库方言走 information_schema
+        # 或 PRAGMA。
+        exists = await _column_exists(conn, "mc_test_project", "coding_project_id")
+        if not exists:
+            await conn.execute_script(
+                "ALTER TABLE mc_test_project ADD COLUMN coding_project_id UUID;"
+            )
+        # 只有**成功**才缓存（失败不缓存，下次继续试——避免一次锁/权限失败后永久不补）
+        _ENSURED_COLUMNS.add("coding_project_id")
+    except Exception:  # noqa: BLE001 — 表不存在/连接未就绪/权限不足都不该阻断业务
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "[testing-projects] ensure coding_project_id skipped", exc_info=True
+        )
+
+
+async def _column_exists(conn: Any, table: str, column: str) -> bool:
+    """跨库探测列是否存在（PG 用 information_schema；SQLite 用 PRAGMA）。"""
+    try:
+        rows = await conn.execute_query_dict(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = $1 AND column_name = $2",
+            [table, column],
+        )
+        if rows:
+            return True
+        # PG 查询成功但空 → 列确实不存在（但要排除「表在别的 schema」的极端情况：
+        # information_schema 默认只看 search_path，够用）。
+        return False
+    except Exception:  # noqa: BLE001 — SQLite 没有 information_schema
+        rows = await conn.execute_query_dict(f"PRAGMA table_info({table})")
+        return any(r.get("name") == column for r in rows)
+
+
 # ── 测试项目 ────────────────────────────────────────────────────
 async def create_project(
     *,
@@ -96,6 +164,7 @@ async def create_project(
         exists = await TestProject.filter(code=code).exists()
         if exists:
             raise ProjectValidationError(f"测试项目 code 已存在：{code!r}")
+    await ensure_bridge_column()
     return await TestProject.create(
         code=code or await _next_project_code(),
         name=str(name),
@@ -107,6 +176,7 @@ async def create_project(
 
 
 async def get_project(project_id: Any) -> TestProject:
+    await ensure_bridge_column()
     try:
         return await TestProject.get(id=_as_uuid(project_id, field="project_id"))
     except DoesNotExist:
@@ -132,6 +202,7 @@ async def resolve_coding_project_id(test_project_id: Any) -> Optional[_UUID]:
 
 
 async def list_projects(*, status: Optional[str] = None) -> list[TestProject]:
+    await ensure_bridge_column()
     qs = TestProject.all()
     if status:
         qs = qs.filter(status=status)
