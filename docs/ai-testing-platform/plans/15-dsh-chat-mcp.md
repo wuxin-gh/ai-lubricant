@@ -86,10 +86,9 @@ chat health/401/prompt 构造（含 project_id 注入）/路由挂载。
 cordis patch；profile 沿用 `sdk-minimal`（需已存在 `dsh_home/profiles/sdk-minimal`，
 探针用的是 `D:/pip-tmp/dsh-home`，生产可设 `TESTING_DSH_HOME` 指到常驻目录）。
 
-## 六、仍未做（如实记录）
+## 六、仍未做（已由 [16 号计划](./16-remaining-closeout.md) 收口）
 
-- **对话持久化**：session_id 由 dsh 维持在 dsh_home 内，平台侧未落 `mc_test_*` 表
-  （刷新页面丢 session——前端存内存）；要跨会话续聊需把 session_id 存 DB。
-- `sync_policy=scheduled` 的 cron / webhook 触发。
-- 锚点闸通过后自动建 `covered_by` 边。
-- analyst 工作流的自动收口（`analyst.prepare` 开了 pending 运行，agent 完成后需手动 `workflow.complete`）。
+- ~~**对话持久化**~~ → 已落 `mc_test_chat_session/_message` + 会话 REST（前端历史侧栏续聊）。
+- ~~`sync_policy=scheduled` 的 cron / webhook 触发~~ → 已落 `scheduler.py` + `source_sync.py`。
+- ~~锚点闸通过后自动建 `covered_by` 边~~ → 已在 `knowledge.put` 建 `grounded_in` 边。
+- ~~analyst 工作流的自动收口~~ → 已加 `analyst.commit`。
