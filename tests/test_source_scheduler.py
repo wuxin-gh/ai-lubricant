@@ -50,6 +50,12 @@ async def tortoise_db():
     try:
         yield
     finally:
+        # 调度器后台任务必须先停，否则跨测试事件循环会挂死 pytest
+        try:
+            from testing_platform import scheduler as _sched
+            await _sched.stop()
+        except Exception:
+            pass
         await Tortoise.close_connections()
 
 
@@ -227,10 +233,14 @@ async def test_sync_due_requires_auth(tortoise_db, surface_app):
 
 @pytest.mark.asyncio
 async def test_ensure_started_gate(tortoise_db):
-    """无定时源 → ensure_started 返回 False 且不拉后台任务；有定时源 → True。"""
+    """无定时源 → ensure_started 返回 False 且不拉后台任务；有定时源 → True 且幂等。
+
+    fixture 的 finally 会 ``stop()`` 掉后台任务（跨测试事件循环挂死的根因）。
+    """
     from testing_platform import scheduler as sched
 
-    await sched.stop()  # 清状态，避免其他用例污染
+    await sched.stop()
+    sched._started = False
 
     # 无源 → 不启动
     assert await sched.ensure_started() is False
@@ -243,10 +253,10 @@ async def test_ensure_started_gate(tortoise_db):
         sync_policy="scheduled", schedule={"kind": "interval", "minutes": 60},
     )
     assert await sched.ensure_started() is True
-    assert sched.SourceSyncScheduler._task is not None
+    task1 = sched.SourceSyncScheduler._task
+    assert task1 is not None
 
     # 幂等：第二次 ensure 不重复建任务
-    task1 = sched.SourceSyncScheduler._task
     assert await sched.ensure_started() is True
     assert sched.SourceSyncScheduler._task is task1
 
