@@ -58,7 +58,27 @@ analyst.commit({run_id, project_id, items, gaps, source_id?, agent?, raise_quest
 
 能力面 107 → 108。相关 292 例全绿。
 
-## 六、仍未做
+## 七、事后补修（前端选择器 + 建表迁移）
+
+**选择器位置纠正**：项目选择不是每个页头各放一个，而是**侧栏模式级**（对齐 coding
+的 ProjectSwitcher）——`TestingProjectSwitcher` 在下拉选择框 + 齿轮按钮；无选中项目
+时侧栏菜单整体不渲染；首次无测试项目时非管理页整页走引导创建（`/testing/projects`
+豁免，它就是创建入口）。详见 `14`/`15` 的后续提交。
+
+**建表迁移缺口**：`Tortoise.generate_schemas(safe=True)` **只建缺失的表，不 ALTER 已存在表补新列**。
+`mc_test_project` 加 `coding_project_id`（coding 桥）后，旧库建项目直接报
+`OperationalError: column "coding_project_id" does not exist`。
+
+根因：`_ensure_additive_columns` 原只遍历 `APP_LABEL`（`user_platform`）——
+测试平台是独立 app label（`testing_platform`），**从来没进过补列范围**。
+
+修：`wanted_labels = {APP_LABEL, TESTING_APP_LABEL}`，两个 app 的模型一并补列
+（缺表 / 缺 `SQL_TYPE` 仍跳过，语义不变）。**已建库重启服务即自动补列**，无需手工 DDL。
+
+> ⚠️ 新增测试域模型的列时记住：仅改 `models.py` 不够，生产旧库靠这个补列逻辑；
+> 若改动是**改类型/加约束**（不是加列），仍需手工迁移。
+
+## 八、仍未做
 
 - `covered_by` 的**用例侧**单向导出到开发侧 `ProjectIssue`（测试→开发只读）未做——
   `grounded_in` 边现在是「规则→锚点」，还没到「锚点→用例」的覆盖生成（阶段 3 的
