@@ -1180,6 +1180,20 @@ async def delete_manager_child(manager_id: str, child_id: str) -> dict:
 
 # ── options_source 注册表：动态下拉选项 → 统一 {label, value} ───────────────────
 
+def _iter_manifest_fields(manifest: dict):
+    """遍历 MANIFEST 里所有字段声明所在的位置。
+
+    ``options_source`` 不只在顶层 ``fields``——管理节点入参（``manager_fields``）与
+    子节点入驻字段（``child_tabs[].fields``）都可能带动态选项（如创空间的规格/镜像
+    在 child_tabs 里）。只查顶层会让这些字段的下拉必然报「没有字段 xxx」。
+    """
+    yield from (manifest.get("fields") or [])
+    yield from (manifest.get("manager_fields") or [])
+    for tab in (manifest.get("child_tabs") or []):
+        if isinstance(tab, dict):
+            yield from (tab.get("fields") or [])
+
+
 async def resolve_spec_options(
     spec_name: str, key: str, *, config: dict | None = None,
     options_param: dict | None = None,
@@ -1190,9 +1204,9 @@ async def resolve_spec_options(
     显示为禁用 + 提示，不炸整个表单——对齐 studio 的 list_studio_options 容错）。
     """
     spec = await load_spec(spec_name)
-    fields = dict(getattr(spec, "MANIFEST", {}) or {}).get("fields") or []
-    for f in fields:
-        if str(f.get("key") or "") != key:
+    manifest = dict(getattr(spec, "MANIFEST", {}) or {})
+    for f in _iter_manifest_fields(manifest):
+        if not isinstance(f, dict) or str(f.get("key") or "") != key:
             continue
         src = str(f.get("options_source") or "").strip()
         if not src:

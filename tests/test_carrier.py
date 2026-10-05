@@ -463,6 +463,27 @@ def test_manifest_declares_ui_schema():
             assert t.get("name") and t.get("label") and t.get("kind"), (name, t)
 
 
+def test_detail_tabs_new_shape():
+    """detail_tabs 新形态：is_home 概览带 + data 数据源 + fields 表达式 + panel 组件名。"""
+    from user_platform.carrier_loader import load_carrier_class as _load
+
+    for name in ("modelscope_studio", "autoclaw_sandbox", "grouping"):
+        invalidate_cache(name)
+        cls = _load(name, (_SPECS_DIR / f"{name}.py").read_text(encoding="utf-8"))
+        tabs = cls.MANIFEST.get("detail_tabs") or []
+        assert tabs, name
+        home = [t for t in tabs if t.get("is_home")]
+        assert len(home) == 1, f"{name}: 恰好一个 is_home 概览带"
+        assert home[0].get("data", {}).get("source"), f"{name}: 概览带要声明 data.source"
+        assert home[0].get("fields"), f"{name}: 概览带要有 fields"
+        for f in home[0]["fields"]:
+            assert f.get("label"), (name, f)
+        # 非 is_home 的 tab 走 panel（交互组件），不塞 fields
+        for t in tabs:
+            if not t.get("is_home"):
+                assert t.get("panel"), f"{name}: 非概览 tab 应声明 panel——{t}"
+
+
 def test_manifest_validation_rejects_bad_ui_schema():
     """声明式 UI 键形状错 → 400 级错误（别让前端渲染时才炸）。"""
     from user_platform.carrier_loader import validate_manifest as _v
@@ -476,6 +497,31 @@ def test_manifest_validation_rejects_bad_ui_schema():
         _v({"name": "x", "label": "y", "manager_fields": "not-a-list"}, "x")
     with pytest.raises(CarrierSpecError):
         _v({"name": "x", "label": "y", "deploy_mode": "weird"}, "x")
+
+
+def test_resolve_spec_options_finds_child_tab_fields(monkeypatch):
+    """options_source 在 child_tabs[].fields 里也要能找到（回归）。
+
+    创空间的规格/镜像/SDK 写在 child_tabs 里，旧实现只查顶层 fields → 必然
+    报「没有字段 hardware」，下拉永远拉不到。
+    """
+    from user_platform import carrier_service as cs
+
+    _patch_load_spec(monkeypatch)
+    # modelscope_studio 的 hardware 在 child_tabs[0].fields，options_source=studio.hardware
+    calls = {"n": 0}
+
+    async def fake_handler(config, params):
+        calls["n"] += 1
+        return {"options": [{"label": "cpu.basic", "value": "cpu.basic"}], "error": ""}
+
+    monkeypatch.setitem(cs._OPTIONS_SOURCES, "studio.hardware", fake_handler)
+    got = asyncio.run(cs.resolve_spec_options("modelscope_studio", "hardware"))
+    assert calls["n"] == 1, "child_tabs 里的字段应被找到并解析"
+    assert got["options"][0]["value"] == "cpu.basic"
+    # manager_fields 里的字段同样可解析
+    got2 = asyncio.run(cs.resolve_spec_options("autoclaw_sandbox", "provider"))
+    assert got2["error"] == "" and got2["options"] == []   # provider 是 text，无 options_source
 
 
 def _builtin_class(name: str):
