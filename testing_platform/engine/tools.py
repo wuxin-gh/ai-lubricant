@@ -7,6 +7,9 @@
 | `request` | `http` |
 | `wait`    | `wait` |
 | `check`   | `assert`（独立断言步） |
+| `ai_judge` | `ai_judge`（网关 LLM 判定，经 `ctx.ai` 通道） |
+| `agent_action` | `agent_action`（驱动平台 Agent 跑一轮） |
+| `agent_workflow` | `agent_workflow`（开工作流运行） |
 | `page`    | `browser` —— **不实现**，stub 报「未注册」 |
 | `android` / `ios` | `device_control` —— **不实现**，stub |
 | `custom`  | `tool_ref` 指向的自定义工具 —— **不实现**，stub |
@@ -394,8 +397,118 @@ def resolve_tool_for_step(step: dict, registry: Optional[ToolRegistry] = None) -
     return UNIMPLEMENTED_STEP_TYPES.get(step_type, str(step_type))
 
 
+# ── AI / agent 步骤工具（真执行，经 ctx.ai 通道）─────────────────
+#: 引擎不耦合 LLM：通道由 run.execute 注入 ExecutionContext.ai（见 engine/ai.py）。
+#: 命中而 ctx.ai 为空 → 报可读错误（提示执行需带 api_key_id + model），不假装通过。
+
+
+def _require_ai(ctx: ExecutionContext):
+    ai = getattr(ctx, "ai", None)
+    if ai is None:
+        raise ToolExecutionError(
+            "该步骤是 AI/agent 步骤，但本次执行未注入 AI 通道——"
+            "run.execute 需带 api_key_id（+ 可选 model）才能执行 ai_judge/agent_action/agent_workflow。"
+        )
+    return ai
+
+
+@register_tool(
+    "ai_judge",
+    step_types=("ai_judge",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "判断提示词（可含 {{}}，执行器已解析）"},
+            "expected": {"description": "期望结论（可空）"},
+            "context_refs": {"description": "上下文引用（可空）"},
+        },
+        "required": ["prompt"],
+    },
+)
+async def ai_judge_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """AI 判断步骤：交给网关 LLM 判定，返回 {passed, reason}。
+
+    判定结果作为步骤 actual，由步骤的 post_checks 机械裁定（AI 不直接判 pass/fail）。
+    """
+    ai = _require_ai(ctx)
+    params = step.get("params") or {}
+    prompt = params.get("prompt")
+    if not prompt:
+        raise StepParamsError("ai_judge 步骤缺少 params.prompt")
+    verdict = await ai.judge(
+        str(prompt), expected=params.get("expected"), context=params.get("context_refs"),
+    )
+    return ToolResult(
+        response=verdict,
+        result=verdict,
+        evidence=[{"kind": "ai_judge", "meta": {"prompt": str(prompt)[:500], "passed": verdict.get("passed")}}],
+        meta={"ai_judge": True},
+    )
+
+
+@register_tool(
+    "agent_action",
+    step_types=("agent_action",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "instruction": {"type": "string", "description": "给 Agent 的指令"},
+            "agent_id": {"type": "integer", "description": "平台 Agent id（可空，缺省用默认）"},
+        },
+        "required": ["instruction"],
+    },
+)
+async def agent_action_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """Agent 操作步骤：驱动一个平台 Agent 跑一轮任务，返回其产出。"""
+    ai = _require_ai(ctx)
+    params = step.get("params") or {}
+    instruction = params.get("instruction")
+    if not instruction:
+        raise StepParamsError("agent_action 步骤缺少 params.instruction")
+    agent_id = params.get("agent_id")
+    try:
+        agent_id = int(agent_id) if agent_id not in (None, "") else None
+    except (TypeError, ValueError):
+        raise StepParamsError(f"agent_action.agent_id 非法：{agent_id!r}")
+    outcome = await ai.act(str(instruction), agent_id=agent_id)
+    return ToolResult(
+        response=outcome,
+        result=outcome,
+        evidence=[{"kind": "agent_action", "meta": {"instruction": str(instruction)[:500]}}],
+        meta={"agent_action": True},
+    )
+
+
+@register_tool(
+    "agent_workflow",
+    step_types=("agent_workflow",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "workflow_id": {"type": "string", "description": "工作流定义 UUID 或 role 名（planner/coder/...）"},
+            "input_vars": {"type": "object", "description": "工作流输入（原样落 input）"},
+        },
+        "required": ["workflow_id"],
+    },
+)
+async def agent_workflow_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """Agent 工作流步骤：开一条工作流运行，返回 run_id/status。"""
+    ai = _require_ai(ctx)
+    params = step.get("params") or {}
+    workflow_id = params.get("workflow_id")
+    if not workflow_id:
+        raise StepParamsError("agent_workflow 步骤缺少 params.workflow_id")
+    outcome = await ai.run_workflow(str(workflow_id), params.get("input_vars"))
+    return ToolResult(
+        response=outcome,
+        result=outcome,
+        evidence=[{"kind": "agent_workflow", "meta": {"workflow_id": str(workflow_id)}}],
+        meta={"agent_workflow": True},
+    )
+
+
 def build_default_registry() -> ToolRegistry:
-    """内置工具注册表（http / wait / assert）。"""
+    """内置工具注册表（http / wait / assert + AI/agent 三类）。"""
     registry = ToolRegistry()
     registry.add(
         Tool(
@@ -424,6 +537,33 @@ def build_default_registry() -> ToolRegistry:
             step_types=("check",),
         )
     )
+    registry.add(
+        Tool(
+            name="ai_judge",
+            params_schema={},
+            run=ai_judge_tool,
+            description="AI 判断（网关 LLM 判定，经 ctx.ai 通道）",
+            step_types=("ai_judge",),
+        )
+    )
+    registry.add(
+        Tool(
+            name="agent_action",
+            params_schema={},
+            run=agent_action_tool,
+            description="Agent 操作（驱动平台 Agent 跑一轮任务）",
+            step_types=("agent_action",),
+        )
+    )
+    registry.add(
+        Tool(
+            name="agent_workflow",
+            params_schema={},
+            run=agent_workflow_tool,
+            description="Agent 工作流（开工作流运行）",
+            step_types=("agent_workflow",),
+        )
+    )
     return registry
 
 
@@ -437,6 +577,9 @@ __all__ = [
     "http_tool",
     "wait_tool",
     "assert_tool",
+    "ai_judge_tool",
+    "agent_action_tool",
+    "agent_workflow_tool",
     "resolve_tool_for_step",
     "UNIMPLEMENTED_STEP_TYPES",
 ]

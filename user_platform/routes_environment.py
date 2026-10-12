@@ -98,6 +98,10 @@ class UpdateEnvReq(BaseModel):
     # next request and refuses new sessions; re-enabling restores the same token.
     enabled: bool | None = None
     init_commands: list[str] | None = None
+    # 本环境的会话后台同步间隔（秒）。0 = 关闭，>0 = 专用间隔，缺省 = 跟随全局默认。
+    # 注意与 enabled 不同，这里的 None 是「不修改」，不是「跟随默认」——前端要把
+    # 「恢复跟随默认」和「关闭」区分开：前者不传本字段，后者传 0。
+    session_sync_interval: int | None = None
 
 
 class AddEnvResourceReq(BaseModel):
@@ -168,15 +172,28 @@ async def update_environment(
     restores the same token.
     """
     return await _guard(
-        environment_service.update_environment(
-            str(user.id),
-            env_id,
-            name=body.name,
-            description=body.description,
-            enabled=body.enabled,
-            init_commands=body.init_commands,
-        )
+        _update_environment(user.id, env_id, body)
     )
+
+
+async def _update_environment(user_id, env_id: str, body: UpdateEnvReq) -> dict:
+    """Translate the patch body into a service call.
+
+    ``session_sync_interval`` is tri-state in the model (null/0/>0) and the
+    service must also tell "client didn't touch the field" apart from "client
+    explicitly reset it to null". ``model_fields_set`` distinguishes them:
+    absent ⇒ pass the service's sentinel (don't touch); present (even as null)
+    ⇒ pass the value through, where null means "follow global default".
+    """
+    kwargs: dict = {
+        "name": body.name,
+        "description": body.description,
+        "enabled": body.enabled,
+        "init_commands": body.init_commands,
+    }
+    if "session_sync_interval" in body.model_fields_set:
+        kwargs["session_sync_interval"] = body.session_sync_interval
+    return await environment_service.update_environment(str(user_id), env_id, **kwargs)
 
 
 @router.delete("/environments/{env_id}")
@@ -262,6 +279,18 @@ async def sync_environment(
     )
 
 
+@router.post("/environments/{env_id}/provision")
+async def provision_environment(
+    env_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """重试环境准备（clone）——环境页「重试」按钮的落点。
+
+    clone 归环境这一侧（异步、页面可见、失败可重试）；任务派发不再兜底 clone，
+    所以失败的环境必须在环境页补。已在准备中时幂等返回当前状态。
+    """
+    return await _guard(environment_service.provision_environment(str(user.id), env_id))
+
+
 @router.post("/environments/{env_id}/inventory")
 async def refresh_environment_inventory(
     env_id: str, user: User = Depends(get_current_user)
@@ -343,6 +372,9 @@ class AdoptSessionReq(BaseModel):
     """
     parent_api_key_id: int | None = None
     model_id: str | None = None
+    # 模型映射统一 {main, slots}：main=主模型（claude=档名如 opus，其余=平台模型），
+    # slots=用途槽 {model, fallback_models[]}；读取时经 _migrate_model_mapping 兼容旧形状。
+    model_mapping: dict | None = None
     # 模型映射列表（可选模型白名单，跑空=继承父 Key 全量）。
     models: list[str] | None = None
     # API Key 限制（不传=继承父 Key）。
@@ -358,6 +390,7 @@ class AdoptSessionsReq(BaseModel):
     session_ids: list[str]
     parent_api_key_id: int | None = None
     model_id: str | None = None
+    model_mapping: dict | None = None
     models: list[str] | None = None
     usage_limit: dict | None = None
     rate_limit: dict | None = None
@@ -414,6 +447,7 @@ async def adopt_environment_session(
             session_id,
             parent_api_key_id=body.parent_api_key_id,
             model_id=body.model_id,
+            model_mapping=body.model_mapping,
             models=body.models,
             usage_limit=body.usage_limit,
             rate_limit=body.rate_limit,
@@ -443,6 +477,7 @@ async def adopt_environment_sessions(
             body.session_ids,
             parent_api_key_id=body.parent_api_key_id,
             model_id=body.model_id,
+            model_mapping=body.model_mapping,
             models=body.models,
             usage_limit=body.usage_limit,
             rate_limit=body.rate_limit,

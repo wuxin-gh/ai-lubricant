@@ -22,6 +22,7 @@ from .adapter import (
     ParsedGraph,
     UpsertStats,
 )
+from ._version_indexes import INDEX_DDL, ensure_version_indexes
 from .case_scan import CaseScanError, extract_cases, scan_cases
 from .agent_ingest import (
     AGENT_CONFIDENCE_CAP,

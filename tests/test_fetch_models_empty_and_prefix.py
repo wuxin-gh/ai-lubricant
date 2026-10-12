@@ -461,6 +461,108 @@ def _stub_client(username: str, *, disabled: bool, is_init: bool = True):
     return type("C", (), {"username": username, "disabled": disabled, "provider": provider})()
 
 
+# ------------------- 需求 4：本次拉取可不可信，只看失败标记 -------------------
+# 契约：请求与取值同在一个 try 里，任何一步抛异常都写 _last_fetch_models_error；
+# 没写标记就是正常返回，返回什么就按什么处理（空列表也照常对账、含全量下线）。
+# 判据绝不能退回「结果空不空」——那会把错误信封当空列表清空模型表。
+
+
+def _patch_refresh_simple(monkeypatch, provider, provider_rows):
+    """打桩 refresh_models 的 DB/缓存依赖，返回 (upserts, deletes)。"""
+    pool = _make_pool_with_provider(provider)
+    upserts, deletes = [], []
+
+    async def list_provider_models(cls, provider=None):
+        return list(provider_rows)
+
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None):
+        upserts.append((provider, upstream_model_id, model_id))
+        provider_rows.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id})
+
+    async def delete_provider_model(cls, provider, upstream_model_id):
+        deletes.append((provider, upstream_model_id))
+        return True
+
+    async def rebuild_model_response_cache(cls):
+        return None
+
+    monkeypatch.setattr(ModelClientPool, "get_provider_names", classmethod(lambda cls: ["prov"]))
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"prov": pool})
+    monkeypatch.setattr(rate_limiter.PostgresClient, "list_provider_models", classmethod(list_provider_models))
+    monkeypatch.setattr(rate_limiter.PostgresClient, "upsert_provider_model", classmethod(upsert_provider_model))
+    monkeypatch.setattr(rate_limiter.PostgresClient, "delete_provider_model", classmethod(delete_provider_model))
+    monkeypatch.setattr(ModelClientPool, "rebuild_model_response_cache", classmethod(rebuild_model_response_cache))
+    return upserts, deletes
+
+
+def test_refresh_empty_list_is_normal_and_removes_offline_models(monkeypatch):
+    """正常返回空列表 = 上游确实没有模型：照常对账，库里旧行全量下线。
+
+    这是与「拉取失败」的对照面——两者都表现为「拿到 0 个模型」，
+    但空列表必须清库，失败必须不动库。
+    """
+    class _Provider:
+        auto_update_models = True
+        _last_fetch_models_error = ""
+
+        async def fetch_upstream_model_list(self):
+            return []
+
+    rows = [{"provider": "prov", "upstream_model_id": "gone", "model_id": "gone"}]
+    upserts, deletes = _patch_refresh_simple(monkeypatch, _Provider(), rows)
+
+    asyncio.run(ModelClientPool.refresh_models())
+
+    assert upserts == []
+    assert ("prov", "gone") in deletes
+
+
+def test_refresh_failure_flag_skips_round_without_touching_db(monkeypatch):
+    """写了失败标记（接口报错/超时/异常/格式不符）→ 整轮不增、不改、不删。"""
+    class _Provider:
+        auto_update_models = True
+        # 失败标记由 fetch_upstream_model_list 内部写入；这里模拟它返回空 + 写标记
+        async def fetch_upstream_model_list(self):
+            self._last_fetch_models_error = "GET https://x/v1/models → HTTP 502"
+            return []
+
+    rows = [{"provider": "prov", "upstream_model_id": "kept", "model_id": "kept"}]
+    upserts, deletes = _patch_refresh_simple(monkeypatch, _Provider(), rows)
+
+    asyncio.run(ModelClientPool.refresh_models())
+
+    assert upserts == []
+    assert deletes == []
+    assert rows == [{"provider": "prov", "upstream_model_id": "kept", "model_id": "kept"}]
+
+
+def test_refresh_stale_error_flag_is_cleared_before_call(monkeypatch):
+    """上一轮残留的失败标记不污染本轮：调用前清标记，成功即正常对账。
+
+    代码渠道的 fetch_models 由作者实现，不一定成功时清空标记；若不清，
+    一次失败会让该渠道后续每一轮都被误判成失败、永久停止同步。
+    """
+    class _Provider:
+        auto_update_models = True
+        _last_fetch_models_error = "上一轮的旧错误"
+
+        async def fetch_upstream_model_list(self):
+            # 本次成功，且按约定清空标记（框架要求）
+            self._last_fetch_models_error = ""
+            return [{"id": "fresh"}]
+
+    upserts, deletes = _patch_refresh_simple(monkeypatch, _Provider(), [])
+
+    asyncio.run(ModelClientPool.refresh_models())
+
+    assert upserts == [("prov", "fresh", "fresh")]
+    assert deletes == []
+
+
+# ------------------- 需求 3（续）：get_initialized_provider -------------------
+
+
 def _real_pool(clients):
     from rate_limiter import ProviderPool
 

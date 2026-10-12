@@ -81,15 +81,6 @@ class UpdateMCPEnvVarsRequest(BaseModel):
     items: list[MCPEnvVar] = []
 
 
-class McpSopFile(BaseModel):
-    name: str
-    content: str
-
-
-class McpSopRequest(BaseModel):
-    files: list[McpSopFile] = []
-
-
 class ResourceMutationRequest(BaseModel):
     value: dict[str, Any]
     expected_revision: int | None = None
@@ -223,61 +214,6 @@ async def download_service_asset(service_name: str, asset_id: str):
         return StreamingResponse(io.BytesIO(data), media_type=mime, headers=headers)
 
     raise HTTPException(400, f"Unsupported asset kind: {kind}")
-
-
-# ── SOP：内置服务的 SOP markdown 在线读写（写回源 .md 文件） ──
-
-def _service_sop_dir(service_name: str) -> Path | None:
-    """内置服务的 sop 目录（与 manifest 同级）。"""
-    base = _service_manifest_dir(service_name)
-    if not base:
-        return None
-    return base / "sop"
-
-
-@router.get("/services/{service_name}/sop")
-async def get_service_sop(service_name: str, authorization: str | None = Header(None)) -> dict:
-    """读取内置服务 sop/*.md 文件内容。自定义服务返回空列表。"""
-    await _require_admin(authorization)
-    service = await mcp_plugin_store.get_service_by_name(service_name)
-    if not service:
-        raise HTTPException(404, f"MCP service '{service_name}' not found")
-    sop_dir = _service_sop_dir(service_name)
-    files: list[dict] = []
-    if sop_dir and sop_dir.is_dir():
-        for p in sorted(sop_dir.glob("*.md")):
-            files.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
-    return {"service_name": service_name, "files": files}
-
-
-@router.put("/services/{service_name}/sop")
-async def update_service_sop(service_name: str, payload: McpSopRequest, authorization: str | None = Header(None)) -> dict:
-    """写回 sop/*.md。仅允许覆盖已存在的文件，禁止新建/删除/路径穿越。"""
-    await _require_admin(authorization)
-    service = await mcp_plugin_store.get_service_by_name(service_name)
-    if not service:
-        raise HTTPException(404, f"MCP service '{service_name}' not found")
-    sop_dir = _service_sop_dir(service_name)
-    if not sop_dir or not sop_dir.is_dir():
-        raise HTTPException(400, f"Service '{service_name}' has no SOP directory")
-    updated: list[dict] = []
-    for f in payload.files:
-        name = (f.name or "").strip()
-        # 仅允许文件名：无路径分隔符、无 .. 。
-        if not name or "/" in name or "\\" in name or ".." in name:
-            raise HTTPException(400, f"Invalid SOP file name: {f.name!r}")
-        if not name.endswith(".md"):
-            raise HTTPException(400, f"SOP file must be .md: {name}")
-        target = (sop_dir / name).resolve()
-        sop_dir_resolved = sop_dir.resolve()
-        if not str(target).startswith(str(sop_dir_resolved)):
-            raise HTTPException(400, "Invalid SOP path")
-        if not target.is_file():
-            # 不允许新建文件，避免在仓库里凭空生成 .md。
-            raise HTTPException(404, f"SOP file not found: {name}")
-        target.write_text(f.content, encoding="utf-8")
-        updated.append({"name": name, "bytes": len(f.content.encode("utf-8"))})
-    return {"service_name": service_name, "updated": updated}
 
 
 # ── 配置资源（schema v2 contract）：list/read/create/update/delete/replace + rotate/revoke ──

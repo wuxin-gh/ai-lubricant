@@ -76,7 +76,8 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
     import agent.agent_loop as loop_mod
 
     async def _fake_runner(llm, *, system_prompt, user_input, handler, tools_schema,
-                           max_turns, on_event=None, on_tool_batch=None, initial_messages=None):
+                           max_turns, on_event=None, on_tool_batch=None, initial_messages=None,
+                           auto_compact=True):
         await on_event({"type": "content", "text": "先看页面"})
         await on_event({"type": "tool_call", "id": "c1", "name": "ask_user", "args": {}, "index": 0})
         await on_event({
@@ -169,6 +170,7 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
                 user_input="hi",
                 mode="interact",
                 goal_config=None,
+                ralph_config=None,
                 max_turns=2,
                 effective_effort=None,
                 conv_model="",

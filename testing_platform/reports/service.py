@@ -16,8 +16,8 @@
 
 ======  ==========================================================
 case    ``mc_test_run_scenario`` 经 ``case_refs`` 投影 → ``mc_test_case``
-bugs    复用 ``ProjectIssue(issue_type=bug)`` + ``mc_test_bug_ext``
-        （缺陷域在 server 侧，v1 未接 → 空数组，见 :func:`_collect_bugs`）
+bugs    测试域自持 ``mc_test_bug``（独立于 coding）
+        （v1 未接 → 空数组，见 :func:`_collect_bugs`）
 req     知识层 ``requirement`` 条目经 ``covered_by`` 边（03 §6 决策 3：
         未接知识层时该区域留空，见 :func:`_collect_requirements`）
 ======  ==========================================================
@@ -360,10 +360,9 @@ def _version_from_global_params(global_params: Any) -> Optional[str]:
 
 # ── bugs / requirements（03 §2：未接则空数组）───────────────────
 async def _collect_bugs(run: TestRun, scenario_rows: Sequence[TestRunScenario]) -> list[dict[str, Any]]:
-    """关联 Bug（03 §2）——复用 ``ProjectIssue(issue_type=bug)`` + ``mc_test_bug_ext``。
+    """关联 Bug（03 §2）——测试域自持 ``mc_test_bug``（独立于 coding）。
 
-    缺陷域在 server 侧、`mc_test_bug_ext` 尚未落库（design §15.8），v1 报告该
-    区域**留空**；接线后按 ``from_run_scenario_id`` 归集本 run 来源执行即可。
+    v1 报告该区域**留空**；接线后按 ``from_run_scenario_id`` 归集本 run 来源执行即可。
     """
     return []
 

@@ -58,7 +58,7 @@ async def test_tables_created(tortoise_db):
         assert await model.all().count() == 0
     assert pm.PROJECT_STATUSES == ("active", "archived")
     assert "commit" in pm.GIT_REF_TYPES
-    assert pm.SOURCE_KINDS == ("prd", "case", "code")
+    assert pm.SOURCE_KINDS == ("prd", "case", "code", "openapi")
     assert pm.SOURCE_ADAPTERS == ("builtin", "agent")
 
 
@@ -167,9 +167,78 @@ async def test_release_diff(tortoise_db):
     assert diff["git_tags"]["changed"]["g1"] == {"from": "release/1.0", "to": "release/1.1"}
     assert diff["case_versions"]["added"] == ["s1"]
 
-    # 重复版本号冲突
+
+# ── 3b) 版本一等实体（version）────────────────────────────────
+@pytest.mark.asyncio
+async def test_version_crud_and_initial(tortoise_db):
+    proj = await svc.create_project(name="版本实体项目")
+    g1 = await svc.create_git(project_id=proj.id, name="backend", repo_url="https://x/b.git", ref_value="main")
+    g2 = await svc.create_git(project_id=proj.id, name="frontend", repo_url="https://x/f.git", ref_value="main")
+
+    # 首个版本自动 is_initial=true，且首个仓缺省 is_primary=true
+    v1 = await svc.create_version(
+        project_id=proj.id,
+        version_code="v1.0",
+        repos=[{"git_id": str(g1.id), "ref": "main"}, {"git_id": str(g2.id), "ref": "develop"}],
+    )
+    assert v1.is_initial is True
+    assert v1.status == "draft"
+    assert v1.repos[0]["is_primary"] is True
+    assert v1.repos[1]["ref"] == "develop"
+    assert v1.repos[1]["is_primary"] is False
+
+    # 第二个版本 is_initial=false
+    v2 = await svc.create_version(
+        project_id=proj.id, version_code="v1.1",
+        repos=[{"git_id": str(g1.id), "ref": "release/1.1"}],
+    )
+    assert v2.is_initial is False
+
+    # version_code 冲突
     with pytest.raises(svc.ProjectValidationError):
-        await svc.create_release(project_id=proj.id, version_code="v1.0")
+        await svc.create_version(project_id=proj.id, version_code="v1.0", repos=[])
+
+    # repos[].git_id 不属于本项目 → 拒绝
+    with pytest.raises(svc.ProjectValidationError):
+        await svc.create_version(
+            project_id=proj.id, version_code="v1.2",
+            repos=[{"git_id": str(uuid.uuid4()), "ref": "main"}],
+        )
+
+    # is_primary 至多一项
+    with pytest.raises(svc.ProjectValidationError):
+        await svc.create_version(
+            project_id=proj.id, version_code="v1.3",
+            repos=[{"git_id": str(g1.id), "is_primary": True}, {"git_id": str(g2.id), "is_primary": True}],
+        )
+
+    listed = await svc.list_versions(proj.id)
+    assert [v.version_code for v in listed] == ["v1.0", "v1.1"]
+
+    # 改 repos 走变更门
+    with pytest.raises(svc.ProjectValidationError):
+        await svc.update_version(v2.id, repos=[{"git_id": str(g1.id), "ref": "hotfix"}])
+    updated = await svc.update_version(
+        v2.id, repos=[{"git_id": str(g1.id), "ref": "hotfix"}], change_reason="热修分支"
+    )
+    assert updated.repos[0]["ref"] == "hotfix"
+
+    await svc.delete_version(v2.id)
+    assert len(await svc.list_versions(proj.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_version_repo_ref_defaults_to_git_ref(tortoise_db):
+    """版本仓库项未给 ref 时，回落到该仓配置的 ref_value。"""
+    proj = await svc.create_project(name="默认 ref 项目")
+    g = await svc.create_git(project_id=proj.id, name="api", repo_url="https://x/a.git", ref_value="develop")
+    v = await svc.create_version(project_id=proj.id, version_code="v0.1", repos=[{"git_id": str(g.id)}])
+    assert v.repos[0]["ref"] == "develop"
+    assert v.repos[0]["ref_type"] == "branch"
+
+    # 重复版本号冲突（version 域）
+    with pytest.raises(svc.ProjectValidationError):
+        await svc.create_version(project_id=proj.id, version_code="v0.1", repos=[{"git_id": str(g.id)}])
 
 
 # ── 5) coding 项目桥 ────────────────────────────────────────

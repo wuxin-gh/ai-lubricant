@@ -103,8 +103,15 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #: + 阶段 3/4/5 共 12（scenario.generate / bug.triage / run.status / run.result /
 #:   case.confirm / knowledge.profile / tool.register / analyst.prepare /
 #:   analyst.commit / release.capture / release.impact / reliability.report）
-#: = 108（能力面当前真实边界）。
-EXPECTED_TOTAL = 108
+#: = 109（能力面当前真实边界）。
+#: + 版本一等实体 7（project.version.create/list/get/update/delete/build_graph/diff）
+#: + 仓库导入接口 1（transport.import_from_repo）+ AI 生成用例 1（case.generate）
+#: + 工作流状态查询 1（workflow.get）= 119。
+#: + 需求主脊 7（requirement.create/list/get/update/delete/trace
+#:   + project.radial_graph）= 126。
+#: + 远端分支列举 1（project.git.branches，修 main/master 分支报错）= 127。
+#: + AI 读仓库生成接口 1（transport.generate_from_repo）= 128。
+EXPECTED_TOTAL = 128
 
 
 @pytest_asyncio.fixture
@@ -453,17 +460,15 @@ async def test_report_generate_from_run(tortoise_db):
 # ── 7) bug.create（真建 + 指纹去重）+ bug.root_cause（根因门）────
 @pytest.mark.asyncio
 async def test_bug_create_and_root_cause_gate(tortoise_db):
-    from user_platform.models_project import Project
-
+    pid = str(uuid.uuid4())  # 测试项目 id（解耦：不再需要 coding Project）
     me = uuid.uuid4()
-    project = await Project.create(id=uuid.uuid4(), user_id=me, name="支付网关")
-    pid, assignee = str(project.id), str(uuid.uuid4())
+    assignee = str(uuid.uuid4())
     run_sid = str(uuid.uuid4())
 
     # 标题必填在 schema 层就拦
     no_title = await mcp.call_tool(
         "bug.create",
-        {"run_scenario_id": run_sid, "symptom": "500", "user_id": str(me), "project_id": pid},
+        {"run_scenario_id": run_sid, "symptom": "500", "project_id": pid},
     )
     assert no_title["isError"] is True
     assert no_title["structuredContent"]["code"] == "invalid_params"
@@ -484,8 +489,8 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
         },
     )
     assert created["isError"] is False, created["structuredContent"]
-    issue_id = created["structuredContent"]["issue_id"]
-    assert issue_id
+    bug_id = created["structuredContent"]["bug_id"]
+    assert bug_id
 
     # 同 fingerprint 再建 → 归并到同一 bug（去重）
     dedup = await mcp.call_tool(
@@ -501,16 +506,16 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
         },
     )
     assert dedup["isError"] is False
-    assert dedup["structuredContent"]["issue_id"] == issue_id
+    assert dedup["structuredContent"]["bug_id"] == bug_id
 
     listed = await mcp.call_tool("bug.list", {"project_id": pid})
     assert listed["structuredContent"]["count"] == 1
-    assert listed["structuredContent"]["bugs"][0]["id"] == issue_id
+    assert listed["structuredContent"]["bugs"][0]["id"] == bug_id
 
     # 根因门：空 evidence_chain → 结构化 root_cause_evidence_required
     blocked = await mcp.call_tool(
         "bug.root_cause",
-        {"issue_id": issue_id, "root_cause": {"classification": "logic", "hypothesis": "空口断言"}},
+        {"bug_id": bug_id, "root_cause": {"classification": "logic", "hypothesis": "空口断言"}},
     )
     assert blocked["isError"] is True, blocked["structuredContent"]
     err = blocked["structuredContent"]
@@ -521,7 +526,7 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
     allowed = await mcp.call_tool(
         "bug.root_cause",
         {
-            "issue_id": issue_id,
+            "bug_id": bug_id,
             "root_cause": {
                 "location": "api/orders.py:88",
                 "classification": "logic",
@@ -532,7 +537,7 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
     )
     assert allowed["isError"] is False, allowed["structuredContent"]
     rc = allowed["structuredContent"]
-    assert rc["issue_id"] == issue_id
+    assert rc["bug_id"] == bug_id
     assert rc["classification"] == "logic"
     assert rc["evidence_chain"] == [{"step": "create_order", "evidence": "500 response"}]
 

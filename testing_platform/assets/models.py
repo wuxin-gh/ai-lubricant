@@ -6,6 +6,7 @@ Implements the tables defined in ``docs/ai-testing-platform/plans/01-asset-model
 ======  ==========================================================
 表      说明
 ======  ==========================================================
+``mc_test_requirement``   需求（主脊：版本下挂需求，需求下挂用例/场景/接口/缺陷）
 ``mc_test_tag``           标签（§1）
 ``mc_test_case``          用例——业务视角（§2，**不含步骤**）
 ``mc_test_case_tag``      用例↔标签 多对多（§2.2）
@@ -103,12 +104,16 @@ DDL = [
         intent            TEXT,
         preconditions     JSONB        NOT NULL DEFAULT '{}'::jsonb,
         expected          JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        steps             JSONB        NOT NULL DEFAULT '[]'::jsonb,
         dataset_id        UUID,
         confirm_source    VARCHAR(32)  NOT NULL,
         confirm_ref       JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        origin            VARCHAR(32)  NOT NULL DEFAULT 'manual',
         priority          VARCHAR(8),
         module            VARCHAR(128),
         feature           VARCHAR(128),
+        version_id        UUID,
+        requirement_id    UUID,
         test_type         VARCHAR(32),
         automation_status VARCHAR(32)  NOT NULL DEFAULT 'not_automated',
         status            VARCHAR(32)  NOT NULL DEFAULT 'draft',
@@ -141,20 +146,22 @@ DDL = [
     """,
     """
     CREATE TABLE IF NOT EXISTS mc_test_scenario (
-        id           UUID PRIMARY KEY,
-        code         VARCHAR(32)  NOT NULL,
-        project_id   UUID         NOT NULL,
-        name         VARCHAR(512) NOT NULL,
-        purpose      TEXT,
-        transport_id UUID,
-        env_id       UUID,
-        local_vars   JSONB NOT NULL DEFAULT '{}'::jsonb,
-        flow         JSONB NOT NULL DEFAULT '{}'::jsonb,
-        exec_mode    VARCHAR(32)  NOT NULL DEFAULT 'script_only',
-        status       VARCHAR(32)  NOT NULL DEFAULT 'draft',
-        version      INTEGER      NOT NULL DEFAULT 1,
-        created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        id             UUID PRIMARY KEY,
+        code           VARCHAR(32)  NOT NULL,
+        project_id     UUID         NOT NULL,
+        name           VARCHAR(512) NOT NULL,
+        purpose        TEXT,
+        transport_id   UUID,
+        env_id         UUID,
+        version_id     UUID,
+        requirement_id UUID,
+        local_vars     JSONB NOT NULL DEFAULT '{}'::jsonb,
+        flow           JSONB NOT NULL DEFAULT '{}'::jsonb,
+        exec_mode      VARCHAR(32)  NOT NULL DEFAULT 'script_only',
+        status         VARCHAR(32)  NOT NULL DEFAULT 'draft',
+        version        INTEGER      NOT NULL DEFAULT 1,
+        created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
         UNIQUE (project_id, code)
     )
     """,
@@ -196,6 +203,9 @@ DDL = [
         code            VARCHAR(128) NOT NULL,
         project_id      UUID         NOT NULL,
         kind            VARCHAR(8)   NOT NULL DEFAULT 'http',
+        description     VARCHAR(512),
+        module          VARCHAR(128),
+        requirement_id  UUID,
         auth            JSONB        NOT NULL DEFAULT '{}'::jsonb,
         common_headers  JSONB        NOT NULL DEFAULT '{}'::jsonb,
         common_params   JSONB        NOT NULL DEFAULT '{}'::jsonb,
@@ -309,6 +319,27 @@ DDL = [
         UNIQUE (tool_id, version)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_requirement (
+        id                  UUID PRIMARY KEY,
+        code                VARCHAR(32)  NOT NULL,
+        project_id          UUID         NOT NULL,
+        version_id          UUID,
+        title               VARCHAR(512) NOT NULL,
+        description         TEXT,
+        acceptance_criteria JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        priority            VARCHAR(8),
+        module              VARCHAR(128),
+        origin              VARCHAR(32)  NOT NULL DEFAULT 'manual',
+        source_ref          JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        status              VARCHAR(32)  NOT NULL DEFAULT 'draft',
+        version             INTEGER      NOT NULL DEFAULT 1,
+        created_by          UUID,
+        created_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, code)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_test_case_project     ON mc_test_case(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_tag_project      ON mc_test_tag(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_scenario_project ON mc_test_scenario(project_id)",
@@ -319,6 +350,11 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_test_cs_scenario      ON mc_test_case_scenario(scenario_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_change_entity    ON mc_test_change_record(entity_type, entity_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_transport_project ON mc_test_transport(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_requirement_project ON mc_test_requirement(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_requirement_version ON mc_test_requirement(version_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_case_requirement    ON mc_test_case(requirement_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_scenario_requirement ON mc_test_scenario(requirement_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_transport_requirement ON mc_test_transport(requirement_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_module_project   ON mc_test_method_module(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_method_module    ON mc_test_method(module_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_method_fullref   ON mc_test_method(full_ref)",
@@ -339,10 +375,24 @@ CASE_CONFIRM_SOURCES: tuple[str, ...] = ("debug", "doc", "user_confirm")
 #: ``mc_test_case.priority`` 枚举（design §20.1）
 CASE_PRIORITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 
-#: ``mc_test_case.test_type`` 测试类型（design §20.1）
+#: ``mc_test_requirement.status`` 状态机
+REQUIREMENT_STATUSES: tuple[str, ...] = ("draft", "active", "deprecated", "archived")
+
+#: ``mc_test_requirement.origin`` 来源
+REQUIREMENT_ORIGINS: tuple[str, ...] = ("manual", "from_doc", "from_import")
+
+#: ``mc_test_case.test_type`` 测试类型。追加式扩展（原 7 类保留，零迁移）：
+#: 新增接口/UI/AI/性能——用户可理解的业务类型，与旧口径并存。
 CASE_TEST_TYPES: tuple[str, ...] = (
     "smoke", "functional", "boundary", "exception", "permission",
     "security", "compatibility",
+    "api", "ui", "ai", "performance",
+)
+
+#: ``mc_test_case.origin`` 来源（用例从哪来）。与 ``confirm_source``（该用例
+#: 的成立依据/确认门，debug|doc|user_confirm）语义正交：origin=内容出处。
+CASE_ORIGINS: tuple[str, ...] = (
+    "ai_generated", "manual", "from_history", "from_requirement",
 )
 
 #: ``mc_test_case.status`` 状态机（§2）
@@ -362,7 +412,9 @@ CASE_AUTOMATION_STATUSES: tuple[str, ...] = (
     "broken",
 )
 
-#: ``mc_test_scenario.exec_mode`` 三模（design §15.4）
+#: ``mc_test_scenario.exec_mode`` 三模——**已停用**（用户定版：执行语义下沉到步骤类型
+#: ai_judge/agent_action/agent_workflow）。列保留（存量行有值），create/update 不再写、
+#: 校验器不再查；SCENARIO_EXEC_MODES 仅作历史枚举保留，勿在新代码消费。
 SCENARIO_EXEC_MODES: tuple[str, ...] = ("script_only", "hybrid", "ai_only")
 
 #: ``mc_test_scenario.status`` 状态机（§3 / design 十六「脚本」）
@@ -386,6 +438,10 @@ STEP_TYPES: tuple[str, ...] = (
     "sql",
     "ws",
     "custom",
+    # AI/agent 步骤（执行侧先占位，run 到达时返回结构化 not_implemented）。
+    "ai_judge",
+    "agent_action",
+    "agent_workflow",
 )
 
 #: ``mc_test_change_record.entity_type`` 枚举（design §15.12）
@@ -398,6 +454,7 @@ CHANGE_ENTITY_TYPES: tuple[str, ...] = (
     "method_module",
     "custom_tool",
     "knowledge_item",
+    "requirement",
     "task",
     "transport",
     "dataset",
@@ -450,6 +507,44 @@ CUSTOM_TOOL_SCOPES: tuple[str, ...] = ("project", "team")
 CUSTOM_TOOL_STATUSES: tuple[str, ...] = ("draft", "review", "active", "deprecated")
 
 
+class TestRequirement(Model):
+    """需求（主脊）—— ``mc_test_requirement``。
+
+    需求是知识图谱的**中心**：版本下挂需求，需求下挂一切产出（用例/场景/接口/
+    缺陷/代码）。这样每条数据都知道"服务于哪个需求"，不乱。
+
+    - ``version_id``：需求归属版本（同项目不同版本需求不同）。
+    - ``acceptance_criteria``：验收标准（JSONB 数组）——需求的可测判据（可测闸要它）。
+    - ``source_ref``：溯源（哪份 PRD/文档/导入文件）。
+    - 用例/场景/接口/缺陷各自带 ``requirement_id`` 挂到本表（各表加列，非关联表）。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    code = fields.CharField(max_length=32)  # REQ-xxxx（项目内自增）
+    project_id = fields.UUIDField()
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version
+    title = fields.CharField(max_length=512)
+    description = fields.TextField(null=True)
+    acceptance_criteria = fields.JSONField(default=list)  # [{id?, text}] 验收标准
+    priority = fields.CharField(max_length=8, null=True)  # P0-P3
+    module = fields.CharField(max_length=128, null=True)  # 分组维度
+    origin = fields.CharField(max_length=32, default="manual")  # manual|from_doc|from_import
+    source_ref = fields.JSONField(default=dict)  # 溯源：{raw_id?, doc?, locator?}
+    status = fields.CharField(max_length=32, default="draft")  # draft|active|deprecated|archived
+    version = fields.IntField(default=1)
+    created_by = fields.UUIDField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_requirement"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",), ("version_id",), ("module",))
+
+
 class TestTag(Model):
     """标签（§1）。任务按标签选例，不直接选用例。
 
@@ -488,15 +583,21 @@ class TestCase(Model):
     code = fields.CharField(max_length=32)
     project_id = fields.UUIDField()
     title = fields.CharField(max_length=512)
-    intent = fields.TextField(null=True)  # 意图：一句话测什么
+    intent = fields.TextField(null=True)  # 意图/描述：一句话测什么
     preconditions = fields.JSONField(default=dict)  # 业务级前置条件
-    expected = fields.JSONField(default=dict)  # 业务级预期结果
-    dataset_id = fields.UUIDField(null=True)  # → mc_test_dataset（未建，占位）
+    expected = fields.JSONField(default=dict)  # 业务级预期结果（断言依据）
+    #: 测试步骤（业务视角自然语言步骤说明，每项 {seq, action, expected}）。
+    #: 与场景的可执行步骤分层：用例描述「怎么算过」，场景描述「怎么跑」。
+    steps = fields.JSONField(default=list)
+    dataset_id = fields.UUIDField(null=True)  # → mc_test_dataset
     confirm_source = fields.CharField(max_length=32)  # debug|doc|user_confirm（必填）
     confirm_ref = fields.JSONField(default=dict)  # question_id / 文档 / 调试记录
+    origin = fields.CharField(max_length=32, default="manual")  # 来源（ai_generated|manual|from_history|from_requirement）
     priority = fields.CharField(max_length=8, null=True)  # P0-P3
     module = fields.CharField(max_length=128, null=True)  # 所属模块（§20.1 用例字段补充）
     feature = fields.CharField(max_length=128, null=True)  # 功能点
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version（用例关联版本）
+    requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（挂到需求，主脊）
     test_type = fields.CharField(max_length=32, null=True)  # 冒烟/功能/边界/异常/权限/安全/兼容
     automation_status = fields.CharField(max_length=32, default="not_automated")
     status = fields.CharField(max_length=32, default="draft")
@@ -569,6 +670,8 @@ class TestScenario(Model):
     purpose = fields.TextField(null=True)
     transport_id = fields.UUIDField(null=True)  # → mc_test_transport（先留）
     env_id = fields.UUIDField(null=True)  # → mc_test_environment（先留）
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version
+    requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（主脊）
     local_vars = fields.JSONField(default=dict)  # 局部变量定义 + 初值
     flow = fields.JSONField(default=dict)  # 编排：conditions/early_exit/pre_scenarios
     exec_mode = fields.CharField(max_length=32, default="script_only")
@@ -664,6 +767,9 @@ class TestTransport(Model):
     code = fields.CharField(max_length=128)
     project_id = fields.UUIDField()
     kind = fields.CharField(max_length=8, default="http")  # http|ws
+    description = fields.CharField(max_length=512, null=True)  # 接口说明（导入时可为空，AI 可补全）
+    module = fields.CharField(max_length=128, null=True)  # 分组维度（思维导图/树）
+    requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（主脊）
     auth = fields.JSONField(default=dict)  # 登录流程 + re_login_on；凭据只存引用
     common_headers = fields.JSONField(default=dict)
     common_params = fields.JSONField(default=dict)
@@ -677,7 +783,7 @@ class TestTransport(Model):
         app = "testing_platform"
         table = "mc_test_transport"
         unique_together = (("project_id", "code"),)
-        indexes = (("project_id",),)
+        indexes = (("project_id",), ("module",))
 
 
 class TestMethodModule(Model):

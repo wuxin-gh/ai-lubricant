@@ -218,6 +218,26 @@ async def authorize(channel: str, target: str, principal: dict[str, Any]) -> tup
         except Exception:  # noqa: BLE001
             pass
         return False, 403, "无权访问该浏览器客户端"
+    if channel == "subagent":
+        # 子 agent 频道：target = child_id。主 agent（同进程，kind=service）可 send
+        # kill/send；客户端（kind=user）按**父会话归属**只读订阅子 agent 事件流——
+        # 归属经子 agent 的父 conv 判定（子 agent 的 conversation_id = 父 conv）。
+        if kind == "service":
+            return True, 0, ""
+        try:
+            from agent import realtime as _rt
+
+            conv_id = _rt.subagent_owner_conversation(target)
+            if conv_id:
+                from agent import conversation_store
+
+                conv = await conversation_store.get_conversation_owned(pid, conv_id)
+                if conv is not None:
+                    return True, 0, ""
+            return False, 403, "无权访问该子 agent"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[realtime] authorize subagent 失败: {}", exc)
+            return False, 500, "鉴权服务异常"
     # device / terminal / voice：本期只搭架子，默认放行（后续按各自归属收紧）。
     return True, 0, ""
 
@@ -293,6 +313,8 @@ def reset() -> None:
     """仅测试用：清空订阅表与 seq。"""
     _watchers.clear()
     _seqs.clear()
+    _subagent_tasks.clear()
+    _subagent_conversations.clear()
 
 
 # ── 快照 ────────────────────────────────────────────────────────────────
@@ -301,8 +323,48 @@ def reset() -> None:
 # 已接入的频道。方案 §10-3 逐个收编 cdp/terminal/device/voice，未接入前对其
 # subscribe/send 明确回 501——不能落进 snapshot 的 None 分支回成
 # 「500 快照读取失败」，那会把「还没接」误导成「读挂了」。
-_WIRED_CHANNELS = frozenset({"agent", "chat", "task"})
-_KNOWN_CHANNELS = frozenset({"agent", "chat", "task", "cdp", "device", "terminal", "voice"})
+_WIRED_CHANNELS = frozenset({"agent", "chat", "task", "subagent"})
+_KNOWN_CHANNELS = frozenset({"agent", "chat", "task", "subagent", "cdp", "device", "terminal", "voice"})
+
+
+# ── 子 agent 注册表（父→子 kill 的定位表）─────────────────────────────────
+# child_id (= request_logs.subagent_id / subagent/<id> 频道的 target) → asyncio.Task。
+# 子 agent 是同进程协程，父 spawn 时登记、退出时注销。kill 动作按此 cancel 任务。
+_subagent_tasks: dict[str, "asyncio.Task"] = {}
+# child_id → 父会话 conv_id。authorize 的 user 子频道按父 conv 归属校验。
+_subagent_conversations: dict[str, str] = {}
+
+
+def register_subagent(child_id: str, task, parent_conv_id: str = "") -> None:
+    """登记一个子 agent 的 asyncio.Task（父 spawn 时调用）。"""
+    if child_id and task is not None:
+        _subagent_tasks[str(child_id)] = task
+        if parent_conv_id:
+            _subagent_conversations[str(child_id)] = str(parent_conv_id)
+
+
+def unregister_subagent(child_id: str) -> None:
+    """注销子 agent（子的 _run_subagent_task 退出时调用）。"""
+    _subagent_tasks.pop(str(child_id), None)
+    _subagent_conversations.pop(str(child_id), None)
+
+
+def kill_subagent(child_id: str) -> bool:
+    """cancel 一个子 agent 的任务；返回是否命中。任务自身 finally 会发 subagent_end。"""
+    task = _subagent_tasks.get(str(child_id))
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
+
+
+def has_subagent(child_id: str) -> bool:
+    return str(child_id) in _subagent_tasks
+
+
+def subagent_owner_conversation(child_id: str) -> str:
+    """子 agent 的父会话 conv_id（authorize 用）；未知返回空串。"""
+    return _subagent_conversations.get(str(child_id), "")
 
 
 async def snapshot(channel: str, target: str, principal: dict[str, Any]) -> tuple[list | dict | None, int]:
@@ -320,7 +382,7 @@ async def snapshot(channel: str, target: str, principal: dict[str, Any]) -> tupl
         if channel in ("agent", "chat"):
             from agent import conversation_store
 
-            messages = await conversation_store.get_messages(target)
+            messages = await conversation_store.get_messages(target, timeline=True)
             return messages, seq
         if channel == "task":
             from user_platform import task_service as _ts
@@ -334,6 +396,10 @@ async def snapshot(channel: str, target: str, principal: dict[str, Any]) -> tupl
                 role=principal.get("role"),
             )
             return page.get("rows") or [], seq
+        if channel == "subagent":
+            # 子 agent 事件流是实时的（one-shot 子不落对话历史）：快照返回空，
+            # 客户端订阅后收后续 live 帧。子已结束则返回空 + 当前 seq。
+            return [], seq
     except _ActionError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -700,6 +766,16 @@ async def dispatch_action(
             reason = str(exc)
             code = 404 if "not_found" in reason else (409 if "runtime" in reason else 503)
             raise _ActionError(code, reason) from exc
+    if channel == "subagent":
+        # 子 agent 控制：Phase 1 只做 kill（cancel 子任务）。interrupt/send 留后续。
+        # 这是**用户/前端**发起的「停掉这个子 agent」——父 agent 在 one-shot 下正
+        # await 子，无法并发 kill 自己的子；父若要中止走 abort_conversation。
+        if action == "kill":
+            ok = kill_subagent(target)
+            if not ok:
+                raise _ActionError(404, f"子 agent 不存在或已结束: {target}")
+            return {"ok": True, "subagent_id": target, "killed": True}
+        raise _ActionError(422, f"未知动作: {action}")
     if channel in _KNOWN_CHANNELS:
         # 已知但还没收编的频道（§10-3 的用户）：明确 501，别回成「未知频道」。
         raise _ActionError(501, f"频道尚未接入: {channel}")

@@ -622,6 +622,10 @@ class ExecutionContext:
     case_refs: list = field(default_factory=list)
     dataset_row: Optional[dict] = None
     exec_mode: str = "script_only"
+    #: AI/agent 通道（ai_judge / agent_action / agent_workflow 步骤用）。
+    #: 引擎自身不耦合 LLM——通道由 ``run.execute`` 注入（与 ``result_writer`` 同模式）。
+    #: 缺省 None：命中 AI 步骤时报可读错误，提示执行时必须带 api_key_id + model。
+    ai: Any = None
 
     # -- 作用域快捷属性 --
     @property

@@ -353,6 +353,13 @@ async def reload_service_core(service_id: int) -> dict:
         await mcp_plugin_store.activate_version(int(version_id), tools_cache=tools_cache)
     else:
         await mcp_plugin_store.mark_runtime_status(service_id, "loaded", tools_cache=tools_cache)
+    # 管理端资源 API（MCP 市场里改 cdp_client 的 agent_ids 等）走的是这条 reload 链，
+    # 不经 resync_builtin_service——所以通知也要在这里发一次，否则已连接的浏览器
+    # 面板不会知道可操作 agent 列表变了。
+    if is_builtin and name == "cdp-bridge":
+        from .configuration import notify_cdp_agents_changed
+
+        notify_cdp_agents_changed()
     return {"ok": True, "status": "reloaded", "tools": len(plugin.tools)}
 
 

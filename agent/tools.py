@@ -4,8 +4,9 @@ Design: all tool methods can be sync or async. The execute() method
 auto-detects and handles both transparently — AI tools don't need to
 know the underlying implementation.
 
-Sync tools (code_run, file_*): work with blocking I/O directly.
-Async tools (memory_*, scheduler_*): await DB/IO operations.
+Sync tools (file_read, memory_*, scheduler_*): work with blocking I/O directly.
+Async tools (code_run, web_scan): run subprocesses/network on the event loop so
+a conversation abort (task.cancel) can land at a real await point and kill children.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import logging
 import mimetypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,9 +25,62 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent.config import AgentConfig
-from agent.scheduler import AgentScheduler
+from agent.jobs import JobRegistry
+from agent.tool_spill import SPILL_DIRNAME, spill_result
 
 logger = logging.getLogger(__name__)
+
+# No grace period for abort: a stop-button press must take the child down
+# immediately, not politely. The tree-kill helper handles both POSIX (killpg)
+# and Windows (taskkill /T) to reach grandchildren that hold pipe handles.
+
+async def _kill_subprocess_tree(proc: asyncio.subprocess.Process) -> None:
+    """Kill the child **and its descendants**. Never raises, never blocks the loop.
+
+    Why the whole tree: the foreground path wraps shell commands as
+    ``cmd /c …`` (Windows) / ``/bin/sh -c …`` (POSIX), and the real work runs
+    in a *grandchild*. Killing only the direct child leaves that grandchild
+    holding the inherited stdout/stderr pipe handles open — asyncio's
+    ``proc.wait()`` then never sees EOF and the abort blocks for the full grace
+    period. This is the difference between a stop button that lands instantly
+    and one that appears to do nothing.
+
+    POSIX: the child is spawned with ``start_new_session=True``, so its pgid ==
+    its pid and ``killpg`` reaches every descendant atomically and instantly.
+    Windows: ``taskkill /T`` walks the tree (``/F`` forces; SIGKILL-equivalent)
+    and takes ~1s wall-clock. It must complete **before** the direct
+    ``proc.kill()`` below — killing the parent first orphans the grandchild and
+    taskkill would then have no tree to walk. It runs as its own async subprocess
+    (not ``subprocess.run``) so that ~1s never freezes other conversations.
+    """
+    try:
+        if proc.returncode is not None:
+            return  # already reaped — nothing to kill
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.platform == "win32":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(killer.wait(), timeout=3)
+            except asyncio.TimeoutError:
+                pass
+        except Exception:  # noqa: BLE001 — teardown must never raise
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    # Belt-and-suspenders direct kill: after the tree-walk above it usually no-ops.
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class WorkspaceSecurity:
@@ -52,7 +107,19 @@ class WorkspaceSecurity:
         except (OSError, ValueError):
             return False
 
-    def resolve_path(self, rel_or_abs: str) -> Path:
+    def classify(self, rel_or_abs: str) -> tuple[Path, str]:
+        """Resolve a path and report why it breaks the sandbox, without raising.
+
+        Returns ``(resolved, reason)``; ``reason`` is ``""`` when the path is
+        inside the sandbox. The reason strings are the ones ``resolve_path``
+        embeds in its ``PermissionError``, so the two can never disagree about
+        what counts as a boundary crossing.
+
+        The non-raising form exists for the approval pre-scan: it has to ask
+        "would this write cross the boundary?" for every call in a turn without
+        tripping the exception path, and the answer must be exactly the one the
+        tool gets at execution time.
+        """
         p = Path(rel_or_abs)
         if not p.is_absolute():
             p = self._workspace_root / p
@@ -61,15 +128,17 @@ class WorkspaceSecurity:
         path_str = str(resolved).replace("\\", "/")
         for pattern in self._denied_patterns:
             if pattern.search(path_str):
-                raise PermissionError(
-                    f"Path '{rel_or_abs}' matches denied pattern '{pattern.pattern}'"
-                )
+                return resolved, f"matches denied pattern '{pattern.pattern}'"
 
         if not any(resolved.is_relative_to(root) for root in self._allowed_roots):
-            raise PermissionError(
-                f"Path '{rel_or_abs}' is outside allowed roots"
-            )
+            return resolved, "is outside allowed roots"
 
+        return resolved, ""
+
+    def resolve_path(self, rel_or_abs: str) -> Path:
+        resolved, reason = self.classify(rel_or_abs)
+        if reason:
+            raise PermissionError(f"Path '{rel_or_abs}' {reason}")
         return resolved
 
 
@@ -136,11 +205,21 @@ class ToolContext:
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
         self.security = WorkspaceSecurity(config)
+        # 会话级停止信号（协作式取消）：abort 端点置位后，agent loop 在每次 LLM
+        # 调用前/工具分发前检查它，code_run 在等待子进程时与它赛跑——置位即杀
+        # 子进程树并 raise。这让 task.cancel() 不必靠 await 点投递 CancelledError
+        # 才能停（被中间层吞掉或卡在同步子进程里时 cancel 永远等不到）。
+        # None 表示无停止通道（后台任务、子 agent 测试桩），相应检查直接跳过。
+        self.stop_event: asyncio.Event | None = None
+        self.conversation_id: str | None = None
 
-    def temp_dir(self) -> Path:
-        roots = self.config.allowed_roots
-        candidate = Path(roots[1]) if len(roots) > 1 else Path("agent/temp")
-        directory = candidate.resolve()
+    def run_dir(self) -> Path:
+        """code_run 的执行目录：直接用 Agent 自己的 workspace_root。
+
+        相对路径与 file_read/file_write 同根解析，跑出来的产物 Agent 下一步
+        就能读到，且天然按 Agent 隔离（不再共用全局 agent/temp）。
+        """
+        directory = Path(self.config.workspace_root or "agent/workspace").resolve()
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
@@ -157,23 +236,40 @@ class ToolRegistry:
         *,
         agent_id: int | None = None,
         owner_user_id: str | None = None,
+        is_subagent: bool = False,
     ) -> None:
         self.context = context
         self.agent_id = agent_id
+        # 子 agent 标记：_register_phase1 据此跳过 start_long_term_update（子只汇报，
+        # 父蒸馏）；spawn_subagent 由主 agent 在 _ensure_tools 里注册，子不注册。
+        self._is_subagent = bool(is_subagent)
         # 当前发起者（C 端用户 uid）：决定 AI 经 capability_call 建的定时任务等
         # 副作用产物的归属。对话路径传 caller，CDP 传客户端 owner，后台任务为 None
         # （由 add_job 兜底到 Agent owner）。
         self.owner_user_id = owner_user_id
         self._code_run_approval = None
+        # 子 agent 权限模式回调（is_subagent 时由 _run_subagent_task 注入）：
+        # 返回 "auto"（父 agent 自动批）/ "interactive"（上抛父对话流人工弹卡）。
+        # 主 agent 此字段为 None——主 agent 直接用 _code_run_approval 协调器。
+        self._subagent_permission_mode = None
         # Agent 级开关未开时的拒绝文案（CDP 网页对话读 agents.browser_code_run_enabled，
         # 未开就不挂审批协调器）。空串=用默认「需要交互审批」文案。
         self._code_run_denied_msg: str = ""
+        # 越出沙箱的 file_write/file_patch 的一次性审批协调器（撞 allowed_roots /
+        # denied_patterns 才用得上，工作区内写入不经过它）。
+        self._file_write_approval = None
+        self._file_write_denied_msg: str = ""
         self._mcp_runtime = None
         # Capability index produced by GenericAgent._attach_mcp_tools: each entry
         # describes one MCP service (name, methods, browser flag, sop_ref).
         self._capability_index: list[dict] = []
         # Name of the browser-class MCP service, if any (dynamic detection).
         self._browser_service: str | None = None
+        # Background-job registry for code_run(background=true). Scoped to this
+        # registry's run; closed in agent_runner_loop teardown. None only when a
+        # caller explicitly disables jobs (e.g. some test fixtures) — code_run's
+        # background branch then returns an error instead of spawning.
+        self.jobs: JobRegistry | None = JobRegistry()
         self.tools: dict[str, Callable] = {}
         self._schemas: dict[str, dict] = {}
         # Turn counter mirrored from the loop (dispatch sets it). Lets turn-gated
@@ -189,6 +285,14 @@ class ToolRegistry:
     def set_code_run_denial(self, msg: str) -> None:
         """设置 code_run 的禁用文案：不挂审批协调器时，denied 里带引导用户开配置的提示。"""
         self._code_run_denied_msg = msg
+
+    def set_file_write_approval(self, approval) -> None:
+        """挂上越界写入的一次性审批协调器（撞沙箱边界的 file_write/file_patch）。"""
+        self._file_write_approval = approval
+
+    def set_file_write_denial(self, msg: str) -> None:
+        """设置越界写入的拒绝文案：不挂协调器时（无人值守）denied 里的提示。"""
+        self._file_write_denied_msg = msg
 
     def set_mcp_runtime(
         self,
@@ -239,21 +343,51 @@ class ToolRegistry:
         # 每个结果都过预算裁剪：一个 20MB 的日志文件或一次全量 MCP 返回，
         # 在被回灌进 messages 之前就必须瘦身，否则 trim_messages 只能靠丢
         # 整条消息来救场。
-        return self._clamp(result)
+        return self._clamp(result, tool_name=name)
 
-    def _clamp(self, result: Any) -> Any:
+    def _clamp(self, result: Any, tool_name: str = "") -> Any:
         budget = max(
             _TOOL_RESULT_MIN_MAXLEN,
             _TOOL_RESULT_MAXLEN // max(1, self.current_tool_num),
         )
+        # Spill before eliding: oversized strings are saved whole to the agent
+        # workspace and replaced with a preview + locator, so the model can
+        # file_read the elided middle instead of losing it. Excluded tools
+        # (file_read) and failed spills fall through to plain clamping.
+        spill_dir = self._spill_dir()
+        if spill_dir is not None:
+            result = spill_result(
+                result,
+                spill_dir=spill_dir,
+                tool_name=tool_name,
+                budget=budget,
+            )
         return _clamp_result(result, budget)
+
+    def _spill_dir(self) -> str | None:
+        """Workspace-adjacent spill directory, or None when unavailable.
+
+        Uses the ToolContext workspace root (allowed_roots[0] when it exists), so
+        spilled files stay inside the same sandbox boundary the model can read.
+        """
+        try:
+            roots = self.context.config.allowed_roots
+            root = roots[0] if roots else self.context.config.workspace_root
+            if not root:
+                return None
+            return str(Path(root) / SPILL_DIRNAME)
+        except Exception:  # noqa: BLE001 - best-effort
+            return None
 
     def get_schema(self) -> list[dict]:
         return [self._schemas[name] for name in self.tools]
 
     def _register_phase1(self) -> None:
-        # GA's 9 atomic tools (names aligned with GA ch9). ``memory_read`` is gone:
+        # GA's atomic tools (names aligned with GA ch9). ``memory_read`` is gone:
         # the Agent's memory/ subtree is real files, read with file_read.
+        # 子 agent（is_subagent=True）少注册 start_long_term_update：子只汇报、父蒸馏，
+        # 子不应直接写共享 agent memory。spawn_subagent 由主 agent 在 _ensure_tools
+        # 里注册（子也不注册）——子想委派只能写进结果上报父，父决定。
         self.register("code_run", self._code_run, _CODE_RUN_SCHEMA)
         self.register("file_read", self._file_read, _FILE_READ_SCHEMA)
         self.register("file_write", self._file_write, _FILE_WRITE_SCHEMA)
@@ -262,17 +396,45 @@ class ToolRegistry:
         # exposes them as two independent tools).
         self.register("web", self._web, _WEB_SCHEMA)
         self.register("update_working_checkpoint", self._update_working_checkpoint, _UPDATE_WORKING_CHECKPOINT_SCHEMA)
-        self.register("start_long_term_update", self._start_long_term_update, _START_LONG_TERM_UPDATE_SCHEMA)
+        if not self._is_subagent:
+            self.register("start_long_term_update", self._start_long_term_update, _START_LONG_TERM_UPDATE_SCHEMA)
         self.register("ask_user", self._ask_user, _ASK_USER_SCHEMA)
         # Platform extension: one entry for dynamic MCP + scheduler.
         self.register("capability_call", self._capability_call, _CAPABILITY_CALL_SCHEMA)
+        # NOTE: background-process management is NOT a separate tool — it is
+        # code_run itself, operation=list/output/kill (same one-tool-plus-
+        # operation-enum convention as web). A standalone management tool would
+        # collide with the scheduler's job_id vocabulary.
+        # NOTE: Ralph is NOT a tool either — it is a driver-loop mode like goal
+        # (agent/guardian.py next_ralph_round + agent/ralph.py round helpers);
+        # a model-invoked tool would run its rounds inside one turn.
+        # NOTE: spawn_subagent 由 GenericAgent._ensure_tools 注册（需回调 agent），
+        # 不在此处注册；子 agent 永不注册它。
 
     # ------------------------------------------------------------------
     # Tool implementations
     # ------------------------------------------------------------------
 
-    def _code_run(self, args: dict) -> ToolResult:
-        """Execute approved Python or PowerShell code in a subprocess."""
+    async def _code_run(self, args: dict) -> ToolResult:
+        """Execute approved code, or manage background processes it started.
+
+        Two modes, chosen by ``operation``:
+        - omitted (default) → run ``code`` (foreground blocks; ``background=true``
+          spawns a tracked process and returns immediately). Requires approval.
+        - ``list`` / ``output`` / ``kill`` → manage this run's background
+          processes. These do NOT execute new code, so they skip the approval
+          gate (approving an already-approved process's control is meaningless).
+
+        Async so both branches are cancellable: the ``background=true`` branch can
+        await the spawn, and the foreground path runs an async subprocess whose
+        loop has real await points — a conversation stop-button (``task.cancel``)
+        can land there and kill the child instead of blocking on a pinned event
+        loop.
+        """
+        operation = str(args.get("operation") or "").strip().lower()
+        if operation:
+            return await self._code_run_manage(operation, args)
+
         if self._code_run_approval is None:
             return {
                 "status": "denied",
@@ -289,13 +451,30 @@ class ToolRegistry:
                 "confirmation_id": confirmation_id,
                 "msg": "code_run was not approved",
             }
-        code: str = args["code"]
+        code: str = args.get("code") or ""
+        if not code:
+            return {"status": "error", "msg": "code is required when running (omit operation, or pass a non-empty code)"}
         code_type: str = args.get("type", "python")
         timeout: int = args.get("timeout", 60)
         max_output: int = args.get("max_output_chars", 10000)
+        background: bool = bool(args.get("background"))
 
-        temp_dir = self.context.temp_dir()
+        run_dir = self.context.run_dir()
         started = time.monotonic()
+
+        # shell 类型：宿主系统原生 shell 跑一条命令（POSIX 用 /bin/sh，Windows 用
+        # cmd）。不像 python/powershell 走临时脚本文件——命令就是代码本身。给 agent
+        # 一个「一行命令」的最短路径，避免为了查文件存在/大小这类小事还写一整段 Python。
+        if code_type == "shell":
+            if sys.platform == "win32":
+                cmd = ["cmd", "/c", code]
+            else:
+                cmd = ["/bin/sh", "-c", code]
+            if background:
+                return await self._start_background(cmd, args, confirmation_id)
+            return await self._run_code_process(
+                cmd, args, confirmation_id, started, timeout, max_output,
+            )
 
         if code_type == "python":
             suffix = ".py"
@@ -313,7 +492,17 @@ class ToolRegistry:
         else:
             return {"status": "error", "msg": f"Unsupported code type: {code_type}"}
 
-        fd, tmp_path_str = tempfile.mkstemp(suffix=suffix, dir=str(temp_dir))
+        # Background python/powershell: the interpreter must be able to read the
+        # script after this call returns, so the temp file is NOT unlinked — the
+        # JobRegistry owns it for the process's lifetime (it lives in the Agent's
+        # workspace; foreground runs unlink theirs in the finally below).
+        if background and code_type in ("python", "powershell"):
+            fd, tmp_path_str = tempfile.mkstemp(suffix=suffix, dir=str(run_dir))
+            os.close(fd)
+            Path(tmp_path_str).write_text(code, encoding="utf-8")
+            return await self._start_background(build_cmd(Path(tmp_path_str)), args, confirmation_id)
+
+        fd, tmp_path_str = tempfile.mkstemp(suffix=suffix, dir=str(run_dir))
         os.close(fd)
         tmp_path = Path(tmp_path_str)
 
@@ -324,44 +513,176 @@ class ToolRegistry:
             else:
                 cmd = build_cmd(tmp_path)
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=str(temp_dir),
-                )
-                duration_ms = int((time.monotonic() - started) * 1000)
-                stdout = (proc.stdout or "")[:max_output]
-                stderr = (proc.stderr or "")[:max_output]
-                result = {
-                    "status": "ok",
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "exit_code": proc.returncode,
-                    "duration_ms": duration_ms,
-                    "confirmation_id": confirmation_id,
-                }
-                self._schedule_code_run_audit(args, confirmation_id, "executed", result)
-                return result
-            except subprocess.TimeoutExpired:
-                duration_ms = int((time.monotonic() - started) * 1000)
-                result = {
-                    "status": "timeout",
-                    "stdout": "",
-                    "stderr": f"Process timed out after {timeout}s",
-                    "exit_code": None,
-                    "duration_ms": duration_ms,
-                    "confirmation_id": confirmation_id,
-                }
-                self._schedule_code_run_audit(args, confirmation_id, "timeout", result)
-                return result
+            return await self._run_code_process(
+                cmd, args, confirmation_id, started, timeout, max_output,
+            )
         finally:
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+    async def _start_background(
+        self, cmd: list[str], args: dict, confirmation_id: str | None,
+    ) -> dict:
+        """Spawn an approved command as a background job (no timeout)."""
+        if self.jobs is None:
+            return {"status": "error", "msg": "background jobs are not available in this context"}
+        try:
+            job = await self.jobs.start(cmd, cwd=str(self.context.run_dir()))
+        except Exception as exc:  # noqa: BLE001 - surface spawn failure as a tool error
+            self._schedule_code_run_audit(args, confirmation_id, "error")
+            return {"status": "error", "msg": f"failed to start background job: {exc}"}
+        result = {
+            "status": "ok",
+            "background": True,
+            "process_id": job.job_id,
+            "cmd": " ".join(cmd)[:200],
+            "msg": (
+                "Background process started. Read its output with "
+                f"code_run(operation='output', process_id='{job.job_id}'), list "
+                "processes with code_run(operation='list'), and stop it with "
+                "code_run(operation='kill')."
+            ),
+            "confirmation_id": confirmation_id,
+        }
+        self._schedule_code_run_audit(args, confirmation_id, "executed", result)
+        return result
+
+    async def _run_code_process(
+        self, cmd: list[str], args: dict, confirmation_id: str | None,
+        started: float, timeout: int, max_output: int,
+    ) -> dict:
+        """Run an approved code_run subprocess and return a uniform result dict.
+
+        Shared by shell/python/powershell paths — the exact invocation differs per
+        interpreter, but the run/audit/timeout handling is identical. On timeout the
+        result is still audited so the approval registry can close out the turn.
+
+        Async rather than ``subprocess.run``: a synchronous subprocess run pins the
+        event loop for up to ``timeout`` seconds, during which the conversation's
+        abort request cannot even be dispatched — let alone deliver its cancel to
+        this task. Running the child on the loop keeps a stop-button press
+        answerable at a real await point, and lets this coroutine take the child
+        down with it instead of orphaning it.
+
+        The child is spawned with ``start_new_session=True`` (POSIX) or wrapped in
+        ``cmd /c`` (Windows). On POSIX we can kill the whole process group; on
+        Windows we spawn ``taskkill /T /F`` to reach descendants. Either way the
+        grandchild that holds the pipe handles dies instantly, so ``proc.wait()``
+        returns and the stop button feels snappy.
+        """
+        # Spawn as a new session (POSIX) so we can killpg the whole tree.
+        # Windows path doesn't need this because taskkill walks the tree anyway.
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(self.context.run_dir()),
+            start_new_session=sys.platform != "win32",
+        )
+        try:
+            stdout_b, stderr_b = await self._communicate_with_stop_check(
+                proc, timeout, confirmation_id, args
+            )
+        except asyncio.TimeoutError:
+            # subprocess.run(timeout=...) semantics: kill the tree (awaiting it —
+            # the turn is still healthy, correctness beats latency here) and
+            # report the timeout shape so the approval registry can close out.
+            await _kill_subprocess_tree(proc)
+            duration_ms = int((time.monotonic() - started) * 1000)
+            result = {
+                "status": "timeout",
+                "stdout": "",
+                "stderr": f"Process timed out after {timeout}s",
+                "exit_code": None,
+                "duration_ms": duration_ms,
+                "confirmation_id": confirmation_id,
+            }
+            self._schedule_code_run_audit(args, confirmation_id, "timeout", result)
+            return result
+        except asyncio.CancelledError:
+            # Stop/abort mid-execution. Kill the tree WITHOUT awaiting taskkill:
+            # taskkill takes ~1s and blocking the abort on it makes the stop
+            # button feel sluggish. It runs detached and finishes the kill in the
+            # background (no orphan leak); the sync proc.kill() below takes down
+            # the direct child immediately. Then re-raise so run_agent marks the
+            # message 已中止 and publishes aborted/end.
+            await _kill_subprocess_tree(proc)
+            raise
+        duration_ms = int((time.monotonic() - started) * 1000)
+        stdout = (stdout_b or b"").decode("utf-8", errors="replace")[:max_output]
+        stderr = (stderr_b or b"").decode("utf-8", errors="replace")[:max_output]
+        result = {
+            "status": "ok",
+            "stdout": stdout,
+            "stderr": stderr,
+            "exit_code": proc.returncode,
+            "duration_ms": duration_ms,
+            "confirmation_id": confirmation_id,
+        }
+        self._schedule_code_run_audit(args, confirmation_id, "executed", result)
+        return result
+
+    async def _communicate_with_stop_check(
+        self, proc: asyncio.subprocess.Process, timeout: int,
+        confirmation_id: str | None, args: dict,
+    ) -> tuple[bytes, bytes]:
+        """Wait for communicate(), racing against stop_event if set and timeout.
+
+        Returns (stdout, stderr) on success. Raises TimeoutError on timeout,
+        CancelledError when stop_event fires. Teardown (tree-kill) is left to
+        the caller's exception handlers — killing here too would double-kill.
+        The ``confirmation_id``/``args`` params are accepted for signature
+        symmetry with the caller but unused (audit runs at the caller).
+        """
+        del confirmation_id, args
+        # Race communicate() against stop_event if available. This is the
+        # "cooperative stop" part: the user hits stop → event.set() → we wake
+        # up and raise CancelledError → the caller kills the tree → run_agent
+        # marks 已中止. Without this race the stop only lands when the current
+        # subprocess finishes on its own (up to ``timeout`` seconds).
+        wait_tasks: list[asyncio.Task] = []
+        stop_task: asyncio.Task | None = None
+        if self.context.stop_event is not None:
+            stop_task = asyncio.create_task(self.context.stop_event.wait())
+            wait_tasks.append(stop_task)
+        comm_task = asyncio.create_task(proc.communicate())
+        wait_tasks.append(comm_task)
+        done, pending = await asyncio.wait(
+            wait_tasks, return_when=asyncio.FIRST_COMPLETED, timeout=timeout
+        )
+        for t in pending:
+            t.cancel()
+        if not done:
+            # Timeout (mirrors subprocess.run(timeout=...) → TimeoutExpired).
+            raise asyncio.TimeoutError("code_run subprocess timed out")
+        if stop_task is not None and stop_task in done:
+            # stop_event fired: signal abort; caller tree-kills.
+            raise asyncio.CancelledError("stop requested via cooperative event")
+        # communicate() won: unpack results
+        stdout_b, stderr_b = comm_task.result()
+        return stdout_b, stderr_b
+
+    async def _code_run_manage(self, operation: str, args: dict) -> ToolResult:
+        """Manage this run's background processes (code_run operation=list/output/kill).
+
+        These control processes code_run already approved and started, so they do
+        not re-enter the approval gate — approving the act of reading a running
+        process's output or stopping it would be meaningless.
+        """
+        if self.jobs is None:
+            return {"status": "error", "msg": "background processes are not available in this context"}
+        if operation == "list":
+            return self.jobs.list()
+        process_id = str(args.get("process_id") or "").strip()
+        if not process_id:
+            return {"status": "error", "msg": f"process_id is required for operation={operation}"}
+        if operation == "output":
+            return self.jobs.read(process_id, str(args.get("stream") or "stdout"))
+        if operation == "kill":
+            return await self.jobs.kill(process_id)
+        return {"status": "error", "msg": f"Unsupported code_run operation: {operation}"}
 
     def _schedule_code_run_audit(
         self, args: dict, confirmation_id: str | None, outcome: str,
@@ -462,14 +783,23 @@ class ToolRegistry:
         return result
 
     def _file_write(self, args: dict) -> ToolResult:
-        path = self.context.security.resolve_path(args["path"])
-        # memory/ is read-only via tools; long-term memory is written only by
-        # start_long_term_update through file_memory, never by ad-hoc file writes.
-        if self.context.security.is_memory_path(path):
+        # 用 classify 而不是 resolve_path：撞边界时不抛，而是把 resolved 和越界理由
+        # 都拿回来，交由审批协调器裁决（挂了就弹一张卡，没挂就 fail closed）。
+        path_str = str(args.get("path") or "")
+        resolved, reason = self.context.security.classify(path_str)
+        # memory/ 是结构性只读区，无视审批一律拒绝：长期记忆只能由 start_long_term_update
+        # 经 file_memory 写入，放开它会绕过「No Execution, No Memory」的护栏。
+        if self.context.security.is_memory_path(resolved):
             return {
                 "status": "error",
                 "msg": "memory/ 是只读区，请用 start_long_term_update 沉淀长期记忆",
             }
+        confirmation_id: str | None = None
+        if reason:
+            outcome, confirmation_id = self._check_write_approval("file_write", args, reason)
+            if outcome is not None:
+                return outcome
+        path = resolved
         content: str = args["content"]
         mode: str = args.get("mode", "overwrite")
 
@@ -482,16 +812,25 @@ class ToolRegistry:
             path.write_bytes(data)
         else:
             return {"status": "error", "msg": f"Invalid write mode: {mode}"}
+        if confirmation_id is not None:
+            self._schedule_write_audit("file_write", args, confirmation_id, "executed")
         return {"status": "ok", "bytes_written": len(data)}
 
     def _file_patch(self, args: dict) -> ToolResult:
-        path = self.context.security.resolve_path(args["path"])
-        if self.context.security.is_memory_path(path):
+        path_str = str(args.get("path") or "")
+        resolved, reason = self.context.security.classify(path_str)
+        if self.context.security.is_memory_path(resolved):
             return {
                 "status": "error",
                 "msg": "memory/ 是只读区，请用 start_long_term_update 沉淀长期记忆",
                 "replacements": 0,
             }
+        confirmation_id: str | None = None
+        if reason:
+            outcome, confirmation_id = self._check_write_approval("file_patch", args, reason)
+            if outcome is not None:
+                return outcome
+        path = resolved
         old_content: str = args["old_content"]
         new_content: str = args["new_content"]
 
@@ -508,7 +847,69 @@ class ToolRegistry:
             }
 
         path.write_text(text.replace(old_content, new_content), encoding="utf-8")
+        if confirmation_id is not None:
+            self._schedule_write_audit("file_patch", args, confirmation_id, "executed")
         return {"status": "ok", "replacements": 1}
+
+    def _check_write_approval(
+        self, tool_name: str, args: dict, reason: str
+    ) -> tuple[ToolResult | None, str | None]:
+        """越界写入的审批闸门。
+
+        返回 ``(拒绝结果, None)`` 表示工具应直接回这个结果、不落盘；``(None, cid)``
+        表示本次一次性授权放行（``cid`` 供执行后补审计；工作区内写入没有审批则为
+        ``(None, None)``）。
+
+        挂了协调器：``decision_for`` 命中 allow 才放行（本次一次性授权，由 agent_loop 的
+        on_tool_batch 预扫弹卡裁决）；deny 或 fail closed 都返回 denied 工具结果，不落盘。
+        没挂协调器（定时任务、没有事件出口的调用方）：fail closed，与 code_run 同口径。
+        """
+        approval = self._file_write_approval
+        if approval is None:
+            return {
+                "status": "denied",
+                "code": "approval_required",
+                "msg": self._file_write_denied_msg or (
+                    f"写入越出 Agent 工作区沙箱（{reason}），需要交互式审批后才能执行"
+                ),
+            }, None
+        outcome, confirmation_id = approval.decision_for(tool_name, args)
+        if outcome == "allow":
+            return None, confirmation_id
+        self._schedule_write_audit(tool_name, args, confirmation_id, "denied")
+        return {
+            "status": "denied",
+            "code": "approval_required",
+            "confirmation_id": confirmation_id,
+            "msg": f"写入越出 Agent 工作区沙箱（{reason}），本次未获授权",
+        }, None
+
+    def _schedule_write_audit(
+        self, tool_name: str, args: dict, confirmation_id: str | None, outcome: str
+    ) -> None:
+        """Record an audit row for a sandbox-crossing write (executed or denied).
+
+        越出 allowed_roots / 命中 denied_patterns 的写入是安全敏感动作，值得和 code_run
+        同等的可追溯性：谁授权的、写了什么路径、裁决了什么。正文不入库，只存摘要哈希
+        （与审批卡上回显给用户的一致，便于对账）。
+        """
+        try:
+            from agent.tool_audit import record_tool_audit
+
+            asyncio.get_running_loop().create_task(record_tool_audit(
+                agent_id=self.agent_id,
+                conversation_id=getattr(self._file_write_approval, "conversation_id", ""),
+                caller=getattr(self._file_write_approval, "caller", None),
+                tool_name=tool_name,
+                payload={
+                    "path": str(args.get("path") or ""),
+                    "mode": str(args.get("mode") or "overwrite") if tool_name == "file_write" else "patch",
+                },
+                approval_id=confirmation_id,
+                outcome=outcome,
+            ))
+        except RuntimeError:
+            pass
 
     async def _present_attachment(self, item: dict) -> ToolResult:
         """Register a workspace file or public URL for ``ask_user`` display.
@@ -577,7 +978,10 @@ class ToolRegistry:
         - ``scan``: read a URL. Default path is plain HTTP+text extraction. When
           a ``tab`` is given (or scan needs rendered state), route through the
           browser-class MCP service's DOM/text extraction if one is bound.
-        - ``execute``/``tabs``/``screenshot``: require a browser-class MCP service.
+        - every other operation (``execute``/``tabs``/``screenshot``/``navigate``/
+          ``open_tab``/``close_tab``/``switch_tab``/``focus_tab``/``batch``/``wait``/
+          ``network_*``): requires a browser-class MCP service and is routed by
+          :data:`_BROWSER_OPERATIONS`.
         """
         operation = str(args.get("operation") or "scan").strip().lower()
         if operation == "scan":
@@ -588,7 +992,7 @@ class ToolRegistry:
             if tab:
                 return await self._web_browser_scan(args)
             return await self._web_http_scan(args)
-        if operation in {"execute", "tabs", "screenshot"}:
+        if operation in _BROWSER_OPERATIONS:
             return await self._web_browser_call(operation, args)
         return {"status": "error", "msg": f"Unsupported web operation: {operation}"}
 
@@ -597,8 +1001,13 @@ class ToolRegistry:
 
         Mirrors GA's web_scan intent: never return raw HTML. Strip scripts,
         styles and tags, keep link anchors and visible text, cap output size.
+
+        Uses aiohttp rather than a blocking ``urllib.urlopen``: the fetch can sit
+        on the loop for up to ``timeout`` seconds, and a pinned loop would keep a
+        conversation stop-button from landing anywhere. Cancelling the task tears
+        the request down instead.
         """
-        import urllib.request
+        import aiohttp
         import html as html_mod
 
         url = str(args.get("url") or "").strip()
@@ -608,13 +1017,21 @@ class ToolRegistry:
             return {"status": "error", "msg": "url 必须是 http(s) 地址"}
         max_chars = int(args.get("max_chars") or 8000)
         timeout = int(args.get("timeout") or 20)
-        req = urllib.request.Request(url, headers={"User-Agent": "GenericAgent/1.0 web_scan"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                charset = resp.headers.get_content_charset() or "utf-8"
-                raw = resp.read(2 * 1024 * 1024)  # 2MB source cap
+            session_timeout = aiohttp.ClientTimeout(total=timeout)
+            async with aiohttp.ClientSession(
+                timeout=session_timeout,
+                headers={"User-Agent": "GenericAgent/1.0 web_scan"},
+            ) as sess:
+                async with sess.get(url) as resp:
+                    charset = resp.charset or "utf-8"
+                    # 2MB source cap — read only what we can surface.
+                    raw = await resp.content.read(2 * 1024 * 1024)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             return {"status": "error", "msg": f"请求失败：{type(exc).__name__}: {exc}"}
+        raw = raw or b""
         try:
             text = raw.decode(charset, errors="replace")
         except LookupError:
@@ -845,22 +1262,15 @@ class ToolRegistry:
                 "msg": "未配置浏览器 MCP 服务，请在 Agent 配置中绑定 CDP 类 MCP",
             }
         advertised = {str(n).lower(): str(n) for n in entry.get("method_names", [])}
-        tool_map = {
-            "execute": "evaluate_script",
-            "tabs": "list_tabs",
-            "screenshot": "capture_screenshot",
-        }
-        canonical = tool_map.get(operation, "evaluate_script")
-        aliases = {
-            "evaluate_script": {"browser_execute_js", "eval", "run_script", "evaluate"},
-            "list_tabs": {"browser_get_tabs", "get_tabs", "tabs"},
-            "capture_screenshot": {"browser_screenshot", "screenshot", "take_screenshot", "capturescreenshot"},
-        }
+        spec = _BROWSER_OPERATIONS.get(operation)
+        if spec is None:
+            return {"status": "error", "msg": f"Unsupported web operation: {operation}"}
+        canonical, alias_names, fallback_tab_arg = spec
         tool = advertised.get(canonical)
         if tool is None:
             # Tolerate minor naming variants across browser MCPs while preserving
             # the service's exact advertised method spelling.
-            tool = next((advertised[n] for n in aliases.get(canonical, ()) if n in advertised), None)
+            tool = next((advertised[n] for n in alias_names if n in advertised), None)
             if tool is None:
                 return {
                     "status": "error",
@@ -868,22 +1278,18 @@ class ToolRegistry:
                     "msg": f"浏览器 MCP 不提供 {canonical}，请绑定支持该能力的浏览器 MCP",
                 }
         namespaced = f"{entry['service']}__{tool}"
-        forward: dict = {}
         tool_key = str(tool).lower()
-        if "script" in args:
-            forward["script"] = args["script"]
-        if "url" in args:
-            forward["url"] = args["url"]
-        if "timeout" in args:
-            forward["timeout"] = args["timeout"]
+        forward: dict = {}
+        # Pass-through whitelist: only arguments the caller actually supplied are
+        # forwarded, so the MCP method's own defaults survive. `path` is deliberately
+        # absent — it addresses the local spill file, not the remote method.
+        for key in _WEB_FORWARD_ARGS:
+            if args.get(key) is not None:
+                forward[key] = args[key]
         tab = str(args.get("tab") or "").strip()
         if tab:
-            if tool_key in {"browser_execute_js", "browser_scan"}:
-                forward["switch_tab_id"] = tab
-            elif tool_key == "browser_screenshot":
-                forward["tab_id"] = tab
-            else:
-                forward["tab"] = tab
+            # Platform CDP names some tab arguments switch_tab_id, others tab_id.
+            forward[_WEB_TAB_ARGS.get(tool_key, fallback_tab_arg) or "tab"] = tab
         try:
             result = await self._mcp_runtime.call_tool(namespaced, forward)
             if operation == "screenshot":
@@ -1028,7 +1434,8 @@ class ToolRegistry:
     async def _capability_call(self, args: dict) -> ToolResult:
         """Route a capability by dotted name.
 
-        - ``scheduler.create|list|cancel|run_now`` → AgentScheduler.
+        - ``workflow.list|get|run`` → workflow store/service (launch only; a
+          workflow is a user-owned artifact, the model cannot create/edit it).
         - ``<service>.<method>`` → the Agent's bound MCP service (the service
           index is in the system prompt). On first use of an MCP service, a
           skeleton ``memory/sop/mcp/<service>_sop.md`` is generated and an L1
@@ -1042,12 +1449,12 @@ class ToolRegistry:
             return {"status": "error", "msg": "capability_call 的 args 必须是对象"}
 
         scope = name.split(".", 1)[0].lower()
-        if scope == "scheduler":
-            return await self._scheduler_dispatch(name, call_args)
+        if scope == "workflow":
+            return await self._workflow_dispatch(name, call_args)
 
         # MCP service.method
         if "." not in name:
-            return {"status": "error", "msg": f"未知的 capability: {name}（应为 <service>.<method> 或 scheduler.<action>）"}
+            return {"status": "error", "msg": f"未知的 capability: {name}（应为 <service>.<method> / workflow.<action>）"}
         service, method = name.split(".", 1)
         entry = next((e for e in self._capability_index if e.get("service") == service), None)
         if entry is None:
@@ -1091,85 +1498,95 @@ class ToolRegistry:
         return self._persist_binary_result(
             result, path_hint=str(call_args.get("path") or ""), default_stem=method,
         )
+    async def _workflow_dispatch(self, name: str, args: dict) -> ToolResult:
+        """workflow.list / get / run —— 模型对工作流**只能启动**。
 
-    async def _scheduler_dispatch(self, name: str, args: dict) -> ToolResult:
-        """scheduler.create / list / cancel / run_now / propose_script_fix（collapsed entry）。
+        工作流是**用户资产**（不再属于某个 Agent）：怎么执行由工作流自己的步骤
+        决定（每步自带浏览器/MCP/目标 Agent 的选择），模型不参与编排。所以这里
+        只留发现与启动三个动作：
 
-        ``approve_script`` 刻意**不在这里**：写 approved_hash 是人工授权动作，只开放给
-        REST（``POST /scheduled-tasks/{id}/approve-script``），AI 无从自我授权。
+        - ``list`` —— 当前用户可见的工作流（启动前找 def_id）；
+        - ``get`` —— 某条定义的图/入参/最近运行（决定怎么传 args）；
+        - ``run`` —— 启动一次运行（后台执行，返回 run_id）。
+
+        create/update/delete 已移除：授权一次人工动作的铁律不变——工作流能执行
+        code_run/写文件/驱动浏览器，建模它不能是模型自己的决定。
         """
+        from agent import workflow_store
+
         action = name.split(".", 1)[1].lower() if "." in name else ""
-        scheduler = AgentScheduler()
-        if action == "create":
-            cron_expr = str(args.get("cron_expression") or "").strip()
-            task_kind = str(args.get("task_kind") or "prompt").lower()
-            if not cron_expr or not str(args.get("name") or "").strip():
-                return {"status": "error", "msg": "scheduler.create 需要 name、cron_expression"}
-            if task_kind == "script":
-                if not str(args.get("script_code") or "").strip():
-                    return {"status": "error", "msg": "task_kind=script 需要 script_code"}
-            elif not str(args.get("task_prompt") or "").strip():
-                return {"status": "error", "msg": "task_kind=prompt 需要 task_prompt"}
-            try:
-                from agent.scheduler import build_trigger
-                build_trigger(cron_expr)
-            except Exception:
-                return {"status": "error", "msg": f"Invalid schedule expression: {cron_expr}"}
-            job_id = await scheduler.add_job(
-                name=args["name"],
-                cron_expression=cron_expr,
-                task_prompt=args.get("task_prompt"),
-                skill_id=args.get("skill_id"),
-                enabled=args.get("enabled", True),
-                agent_id=self.agent_id,
-                # 归属跟着「谁在用这个 Agent」：对话路径是 caller，CDP 是客户端 owner。
-                # 为 None 时 add_job 兜底查 agents.user_id——不落 user_id 会让用户态
-                # 列表把任务当平台行过滤掉，用户自己看不到自己让 AI 建的任务。
-                user_id=self.owner_user_id,
-                task_kind=task_kind,
-                script_code=args.get("script_code"),
-                script_type=str(args.get("script_type") or "python"),
-                script_timeout=int(args.get("script_timeout") or 300),
-                background=args.get("background"),
-                on_error=str(args.get("on_error") or "diagnose"),
-                # approved_hash 刻意不传：AI 建的脚本任务落库即处于未授权态，必须人工
-                # approve-script 才跑得起来。allow_ai_script_fix 同理只由人在 REST 设。
-            )
-            if not job_id:
-                return {"status": "error", "msg": "定时任务创建失败（数据库不可用或参数无效）"}
-            if task_kind == "script":
-                return {
-                    "status": "ok", "job_id": job_id,
-                    "msg": "脚本任务已创建，但未授权：需人工调 approve-script 后才会执行",
-                }
-            return {"status": "ok", "job_id": job_id}
+        owner = self.owner_user_id
+
+        async def _visible(row: dict | None) -> bool:
+            """def 是否对该用户可见：owner 匹配（管理员 owner=None 全可见）。"""
+            if not row:
+                return False
+            if owner is None:
+                return True
+            row_owner = row.get("user_id")
+            return row_owner is None or str(row_owner) == str(owner)
+
         if action == "list":
-            enabled = args.get("enabled")
-            if enabled is not None:
-                enabled = bool(enabled)
-            jobs = await scheduler.get_jobs(enabled=enabled)
-            return {"status": "ok", "jobs": jobs}
-        if action == "propose_script_fix":
+            rows = await workflow_store.list_defs(owner)
+            return {"status": "ok", "workflows": [
+                {"id": r["id"], "name": r["name"], "label": r.get("label", ""),
+                 "description": r.get("description", ""),
+                 "version": r["version"], "node_count": len((r.get("definition") or {}).get("nodes") or [])}
+                for r in rows
+            ]}
+        if action == "get":
             try:
-                job_id = int(args["job_id"])
-            except (KeyError, TypeError, ValueError):
-                return {"status": "error", "msg": "propose_script_fix 需要 job_id"}
-            return await scheduler.propose_script_fix(
-                job_id,
-                str(args.get("script_code") or ""),
-                str(args.get("reason") or ""),
-            )
-        if action == "cancel":
-            ok = await scheduler.cancel_job(int(args["job_id"]))
-            if ok:
-                return {"status": "ok", "msg": "Task disabled"}
-            return {"status": "error", "msg": f"Task {args['job_id']} not found or already disabled"}
-        if action == "run_now":
-            ok = await scheduler.run_now(int(args["job_id"]))
-            if ok:
-                return {"status": "ok", "msg": f"Task {args['job_id']} triggered for immediate execution"}
-            return {"status": "error", "msg": f"Enabled task {args['job_id']} not found"}
-        return {"status": "error", "msg": f"未知的 scheduler 动作: {action}"}
+                def_id = int(args.get("def_id"))
+            except (TypeError, ValueError):
+                return {"status": "error", "msg": "workflow.get 需要 def_id"}
+            row = await workflow_store.get_def(def_id, version=args.get("version"))
+            if not await _visible(row):
+                return {"status": "error", "msg": f"workflow {args.get('def_id')} not found"}
+            # PG 行带 datetime（created_at/updated_at）：不落成字符串的话，下游
+            # json.dumps 工具结果时会炸 "Object of type datetime is not JSON
+            # serializable"。这里先转成 JSON 安全的纯 dict。
+            safe = json.loads(json.dumps(dict(row), ensure_ascii=False, default=str))
+            return {"status": "ok", "workflow": safe}
+        if action == "run":
+            try:
+                def_id = int(args.get("def_id"))
+            except (TypeError, ValueError):
+                return {"status": "error", "msg": "workflow.run 需要 def_id"}
+            row = await workflow_store.get_def(def_id)
+            if not await _visible(row):
+                return {"status": "error", "msg": f"workflow {args.get('def_id')} not found"}
+            from agent import workflow_service
+
+            try:
+                run_id = await workflow_service.start_and_run(
+                    def_id,
+                    args=args.get("args") or {},
+                    version=args.get("version"),
+                    trigger="agent",
+                    caller=self.owner_user_id,
+                )
+            except ValueError as exc:
+                return {"status": "error", "msg": str(exc)}
+            return {
+                "status": "ok", "run_id": run_id,
+                "msg": (
+                    f"Workflow run {run_id} started in the background. Poll its "
+                    f"progress with workflow.get(run_id={run_id}) or wait for the "
+                    "completion message; do not re-run it."
+                ),
+            }
+        if action in ("create", "update", "delete"):
+            return {
+                "status": "error",
+                "code": "workflow_read_only_for_agent",
+                "msg": (
+                    f"workflow.{action} 不再对模型开放：工作流是用户资产，"
+                    "只能 workflow.list / get / run（启动一次已有工作流）。"
+                    "需要新建或改图，请让用户在工作流页面操作。"
+                ),
+            }
+        return {"status": "error", "msg": f"未知的 workflow 动作: {action}"}
+
 
     @staticmethod
     def _method_schema(entry: dict, method: str) -> Any:
@@ -1228,11 +1645,46 @@ class ToolRegistry:
         The system prompt advertises each service with an ``(SOP: ...)`` pointer; if the
         file only appeared after the first call, that pointer dangled exactly when the
         model most needed it — on the call it had no parameter information for.
+
+        Browser-class services are skipped: they are intentionally unadvertised (every
+        method lives behind a ``web`` operation), and an L1 ``mcp.<service>`` pointer
+        would lead the model straight back to the capability_call spelling this skips.
         """
         for entry in list(self._capability_index or []):
             service = entry.get("service")
-            if service:
-                await self._maybe_seed_mcp_sop(str(service), entry)
+            if not service:
+                continue
+            if entry.get("browser"):
+                self._retire_browser_service_sop(str(service))
+                continue
+            await self._maybe_seed_mcp_sop(str(service), entry)
+
+    def _retire_browser_service_sop(self, service: str) -> None:
+        """Drop the seeded usage SOP of an unadvertised browser-class service.
+
+        Browser services are hidden from every capability display, so an L1
+        ``mcp.<service>`` pointer would route the model straight back to the
+        capability_call spelling this hides. Deleting the file is enough: L1
+        rebuilt by ``ensure_agent_memory`` drops pointers whose target is gone.
+
+        Only the auto-generated skeleton is deleted. If the agent has distilled
+        real experience into it, the file (and its pointer) stay — accumulated
+        knowledge beats display tidiness, and the service remains callable.
+        """
+        if self.agent_id is None:
+            return
+        try:
+            from agent import file_memory as fm
+
+            path = fm.agent_sop_root(self.agent_id) / "mcp" / f"{service}_sop.md"
+            if not path.is_file():
+                return
+            body = path.read_text(encoding="utf-8", errors="replace")
+            experience = body.split("## Experience", 1)[-1].strip().lower() if "## Experience" in body else ""
+            if experience.startswith(("none yet", "暂无")) or not experience:
+                path.unlink()
+        except Exception as exc:  # noqa: BLE001 — retirement must never block the Agent
+            logger.debug("[sop] retire browser sop failed service=%s: %s", service, exc)
 
     async def _maybe_seed_mcp_sop(self, service: str, entry: dict) -> None:
         """Generate a skeleton MCP usage SOP with the service's parameter schemas.
@@ -1248,6 +1700,11 @@ class ToolRegistry:
         （人工/AI 沉淀的经验）原样保留。
         """
         if self.agent_id is None:
+            return
+        if entry.get("browser"):
+            # Unadvertised service: never (re)seed a pointer to it, even when the
+            # model reaches it through capability_call by an old habit.
+            self._retire_browser_service_sop(service)
             return
         try:
             from agent import file_memory as fm
@@ -1322,10 +1779,14 @@ class ToolRegistry:
             return
 
     async def _ask_user(self, args: dict) -> "StepOutcome":
-        """Interrupt execution to ask the user a question, optionally with
-        attachments (merged from the old ``show_file`` tool). Workspace files,
-        public URLs and inline base64 are registered as media the client renders
-        inline.
+        """Interrupt execution to ask the user questions, optionally with
+        attachments (merged from the old ``show_file`` tool).
+
+        Accepts the new multi-question shape (``questions``: [{question, options,
+        multi_select, allow_custom, recommended, reason}]) and normalizes the legacy
+        single-question shape (``question`` + ``candidates``) into one entry — a
+        model still calling the old shape must not break history or the panel.
+        Attachments register media the client renders inline next to the questions.
         """
         from agent.agent_loop import StepOutcome
 
@@ -1343,15 +1804,76 @@ class ToolRegistry:
                 # and only ever let public URLs through.
                 if result.get("kind"):
                     media.append(result)
+
+        questions = self._normalize_questions(args)
         return StepOutcome(
             data={
                 "status": "question",
-                "question": args.get("question") or "",
-                "candidates": args.get("candidates"),
+                # 多题（新形状）：questions[] 承载题干/选项/多选/推荐。
+                "questions": questions,
+                # 单题兼容字段：取第一题的题干与选项，旧面板/历史回放仍读它。
+                "question": questions[0].get("question") if questions else str(args.get("question") or ""),
+                "candidates": [o["label"] for o in questions[0].get("options", [])] if questions else [],
+                "candidates_raw": [dict(o) for o in questions[0].get("options", [])] if questions else [],
                 "media": media or None,
             },
             should_exit=True,
         )
+
+    @staticmethod
+    def _normalize_questions(args: dict) -> list[dict]:
+        """归一化 question/questions 两种形状 → ``questions`` 列表（每项至少含 question）。
+
+        兼容旧调用：只传 ``question`` + ``candidates`` 时合成单题；新调用传
+        ``questions``（每项可带 options/multi_select/allow_custom/recommended/reason）。
+        选项统一成 ``[{label, description?}]``（裸字符串也接受）。
+        """
+        def _opts(raw: Any) -> list[dict]:
+            out: list[dict] = []
+            if isinstance(raw, list):
+                for o in raw:
+                    if isinstance(o, str):
+                        out.append({"label": o})
+                    elif isinstance(o, dict) and str(o.get("label") or "").strip():
+                        entry = {"label": str(o["label"])}
+                        if o.get("description"):
+                            entry["description"] = str(o["description"])
+                        out.append(entry)
+            return out
+
+        raw_qs = args.get("questions")
+        out: list[dict] = []
+        if isinstance(raw_qs, list):
+            for item in raw_qs:
+                if not isinstance(item, dict):
+                    continue
+                q = str(item.get("question") or "").strip()
+                if not q:
+                    continue
+                entry: dict = {"question": q}
+                opts = _opts(item.get("options"))
+                if opts:
+                    entry["options"] = opts
+                if item.get("multi_select") is not None:
+                    entry["multi_select"] = bool(item["multi_select"])
+                if item.get("allow_custom") is not None:
+                    entry["allow_custom"] = bool(item["allow_custom"])
+                if item.get("recommended"):
+                    entry["recommended"] = str(item["recommended"])
+                if item.get("reason"):
+                    entry["reason"] = str(item["reason"])
+                out.append(entry)
+        if out:
+            return out
+        # 旧形状：question + candidates → 单题。
+        legacy_q = str(args.get("question") or "").strip()
+        if legacy_q:
+            entry = {"question": legacy_q}
+            opts = _opts(args.get("candidates"))
+            if opts:
+                entry["options"] = opts
+            out.append(entry)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1363,40 +1885,98 @@ _CODE_RUN_SCHEMA = {
     "function": {
         "name": "code_run",
         "description": (
-            "Execute Python or PowerShell in a subprocess. This is the only way to "
-            "observe real state: use it to probe the environment, run commands, verify "
-            "a change actually took effect, and produce the evidence that "
-            "start_long_term_update requires. Prefer it over asserting an outcome. "
-            "Requires a one-time interactive approval; a denied call returns "
-            "status=denied instead of running. Never use it to write files under "
-            "memory/ — that path is reserved for start_long_term_update."
+            "Execute a shell command, Python or PowerShell in a subprocess — and manage "
+            "the background processes it started. This is the only way to observe real "
+            "state: use it to probe the environment, run commands, verify a change "
+            "actually took effect, and produce the evidence that start_long_term_update "
+            "requires. Prefer it over asserting an outcome. Running new code requires a "
+            "one-time interactive approval; a denied call returns status=denied instead "
+            "of running. Never use it to write files under memory/ — that path is "
+            "reserved for start_long_term_update.\n"
+            "Pick the smallest form that does the job: a one-line command (check a file, "
+            "list a directory, probe a port) → type=shell; multi-step logic → type=python; "
+            "Windows-only shell work → type=powershell. The host OS is in "
+            "[Runtime Environment] in your system prompt — read it instead of probing it.\n"
+            "Long-running work: pass background=true to start a process without waiting "
+            "for it (returns a process_id immediately), then manage it with the operation "
+            "parameter — operation=list shows every background process in this run, "
+            "operation=output returns the NEW output since your last read of one process "
+            "(poll it in a loop while waiting), operation=kill stops one. Management "
+            "operations need no approval. Always kill processes you no longer need."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["list", "output", "kill"],
+                    "description": (
+                        "Manage background processes started earlier with "
+                        "background=true. list = all processes this run started; output = "
+                        "new output of one process (incremental, needs process_id); kill = "
+                        "terminate one process (needs process_id). Omit this parameter to "
+                        "run code instead."
+                    ),
+                },
                 "code": {
                     "type": "string",
                     "description": (
-                        "Complete, self-contained source. Print what you need to see: "
-                        "stdout/stderr are the only things returned."
+                        "The command (type=shell) or complete, self-contained source "
+                        "(type=python/powershell). Print what you need to see: "
+                        "stdout/stderr are the only things returned. Required unless "
+                        "operation is set."
                     ),
                 },
                 "type": {
                     "type": "string",
-                    "enum": ["python", "powershell"],
+                    "enum": ["shell", "python", "powershell"],
                     "default": "python",
-                    "description": "Interpreter. Use powershell only for Windows shell work.",
+                    "description": (
+                        "shell = one-line command run with the host's native shell "
+                        "(/bin/sh on POSIX, cmd on Windows); python = Python script "
+                        "(default); powershell = PowerShell. Use shell for simple "
+                        "commands; keep the default only when you actually wrote Python."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",
                     "default": 60,
                     "description": (
                         "Seconds before the process is killed and status=timeout is "
-                        "returned. Raise it for builds or installs."
+                        "returned. Raise it for builds or installs. Ignored when "
+                        "background=true (background processes have no timeout — stop "
+                        "them with operation=kill)."
                     ),
                 },
+                "background": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Start the command as a background process instead of waiting for "
+                        "it. Returns immediately with a process_id; manage it with the "
+                        "operation parameter. Use for long-running processes (servers, "
+                        "watchers, big installs) that would otherwise block the turn or "
+                        "hit the timeout."
+                    ),
+                },
+                "process_id": {
+                    "type": "string",
+                    "description": (
+                        "Target background process id (required for operation=output/kill). "
+                        "Returned by the background=true call that started it; "
+                        "operation=list shows all of them."
+                    ),
+                },
+                "stream": {
+                    "type": "string",
+                    "enum": ["stdout", "stderr"],
+                    "default": "stdout",
+                    "description": "Which stream to read for operation=output.",
+                },
             },
-            "required": ["code"],
+            # No globally-required field: `code` is required unless `operation`
+            # is set (the two modes are mutually exclusive), and
+            # `_code_run` enforces that contract explicitly.
         },
     },
 }
@@ -1492,34 +2072,237 @@ _FILE_PATCH_SCHEMA = {
     },
 }
 
+# One browser-class MCP method set is reachable through the `web` tool: every
+# operation the browser SOP describes maps to exactly one advertised method. The
+# entries are (canonical primitive, tolerated aliases, fallback tab argument name)
+# — aliases exist so a browser MCP that spells the primitive differently (GA-style
+# `evaluate_script` vs platform `browser_execute_js`) still resolves.
+_BROWSER_OPERATIONS: dict[str, tuple[str, tuple[str, ...], str]] = {
+    # 列浏览器：授权域可见性出口（模型据此知道能操作哪些浏览器、哪台是本会话绑定的）。
+    "clients": ("browser_clients", ("list_clients", "get_clients"), ""),
+    "execute": ("evaluate_script", ("browser_execute_js", "eval", "run_script", "evaluate"), "switch_tab_id"),
+    "tabs": ("list_tabs", ("browser_get_tabs", "get_tabs", "tabs"), ""),
+    "screenshot": ("capture_screenshot", ("browser_screenshot", "screenshot", "take_screenshot", "capturescreenshot"), "tab_id"),
+    "navigate": ("navigate", ("browser_navigate", "goto", "set_url"), ""),
+    "open_tab": ("open_tab", ("browser_open_tab", "new_tab"), ""),
+    "close_tab": ("close_tab", ("browser_close_tab",), "tab_id"),
+    "switch_tab": ("switch_tab", ("browser_switch_tab",), "tab_id"),
+    "focus_tab": ("focus_tab", ("browser_focus_tab", "activate_tab"), "tab_id"),
+    "batch": ("batch", ("browser_batch",), "tab_id"),
+    "wait": ("wait", ("browser_wait",), "switch_tab_id"),
+    # 网络监听三件套：canonical 是插件对外新名（watch/read/unwatch_network），
+    # 旧名 network_start/get/stop 保留为 alias —— 已装的旧版 cdp-bridge 插件仍
+    # 以旧名注册工具，两边都能解析；新名是「监听」语义，避免模型把 start 读成
+    # 「发起请求」而改用手写 JS hook 抓包。
+    "watch_network": ("watch_network", ("browser_watch_network", "browser_network_start"), "tab_id"),
+    "read_network": ("read_network", ("browser_read_network", "browser_network_get"), "tab_id"),
+    "unwatch_network": ("unwatch_network", ("browser_unwatch_network", "browser_network_stop"), "tab_id"),
+    # 旧 operation 名保留为同义入口（提示词/历史消息里可能仍出现），路由到同一实现。
+    "network_start": ("watch_network", ("browser_watch_network", "browser_network_start"), "tab_id"),
+    "network_get": ("read_network", ("browser_read_network", "browser_network_get"), "tab_id"),
+    "network_stop": ("unwatch_network", ("browser_unwatch_network", "browser_network_stop"), "tab_id"),
+    # 2FA 取码：按登录页 url / 域名匹配用户验证器的关联网站，回当前码 + 剩余秒。
+    # canonical 即 advertised 名（server.py 的函数名）；走 web(totp_code)。
+    "totp_code": ("browser_totp_code", ("browser_totp_code", "totp", "get_totp"), ""),
+}
+
+# Arguments forwarded verbatim to the browser MCP method when present. `path` is
+# absent on purpose: it names the local file the screenshot spills to, and the
+# platform CDP `browser_screenshot` does not accept it.
+# `no_monitor` is included: `execute` defaults to a full before/after HTML diff plus
+# a 450ms DOM-change monitor, which is pure overhead for a read-only probe (reading
+# location.href, a value, a node's text). Without this the model could not turn the
+# monitor off through `web` at all, so every trivial probe paid for a whole-page
+# snapshot + diff.
+_WEB_FORWARD_ARGS: tuple[str, ...] = (
+    "script", "url", "timeout", "new_window", "active",
+    "commands", "condition_js", "interval", "url_pattern", "no_monitor",
+    # client_id：在授权域内**选择**浏览器（web(clients) 列出的 id）。它不是凭据——
+    # 服务端按授权边界校验，模型传越界的 id 会被拒；不传则由会话绑定兜底。
+    "client_id",
+    # 监听读取的按需钻取：概要 → 精确取某条请求全量 / 某帧 payload / 按 url 过滤。
+    "search", "request_id", "frame_index",
+    # 2FA 取码：url（登录页）/ domain（裸域名）匹配用户验证器的关联网站。
+    "domain",
+)
+
+# Platform CDP tab argument names differ per method; the operation table's
+# fallback covers generic browser MCPs (which take plain `tab`).
+_WEB_TAB_ARGS: dict[str, str] = {
+    "browser_execute_js": "switch_tab_id",
+    "browser_scan": "switch_tab_id",
+    "browser_wait": "switch_tab_id",
+    "browser_screenshot": "tab_id",
+    "browser_switch_tab": "tab_id",
+    "browser_focus_tab": "tab_id",
+    "browser_close_tab": "tab_id",
+    "browser_batch": "tab_id",
+    "browser_watch_network": "tab_id",
+    "browser_read_network": "tab_id",
+    "browser_unwatch_network": "tab_id",
+    "browser_network_start": "tab_id",
+    "browser_network_get": "tab_id",
+    "browser_network_stop": "tab_id",
+}
+
 _WEB_SCHEMA = {
     "type": "function",
     "function": {
         "name": "web",
         "description": (
-            "Read or drive the web. Use operation=scan to fetch page text (plain HTTP, "
-            "no browser needed) — that is the right call for reading docs or checking a "
-            "public page. Use tabs/execute/screenshot to act inside the user's live "
-            "browser session: those need a bound browser-class MCP service and return "
-            "browser_mcp_not_configured when none is attached. Before scripting a live "
-            "page, read memory/sop/browser_sop.md — the element/click/navigation rules "
-            "there are not guessable."
+            "Read or drive the web. Pick the operation by WHAT YOU WANT, not by habit — "
+            "`execute` runs arbitrary JS and is the escape hatch, not the default:\n"
+            "- Which browsers can I operate / which one is this bound to → clients\n"
+            "- What tabs are open / what page am I on (URL, title) → tabs\n"
+            "- What does this page say (text/HTML) → scan [no browser needed for a plain URL]\n"
+            "- What does this page SEND (requests, WebSocket frames, SSE) → "
+            "watch_network → read_network → unwatch_network\n"
+            "- Click / type / fill / scroll / read a live DOM value → execute\n"
+            "- Go to another page → navigate (same site) | open_tab (only a new site/goal "
+            "the user asked for)\n"
+            "- Done with a tab you opened → close_tab (pass `tab`; never close the tab this "
+            "conversation is bound to unless the user asked)\n"
+            "- Wait for a condition → wait (server-side; better than a JS poll loop)\n"
+            "- See it → screenshot.\n"
+            "`client_id` selects a browser within your authorised set when this conversation "
+            "is not bound to a single one; `web(operation=clients)` lists the ids you may pass. "
+            "The bound browser is the default target; pass client_id only to switch.\n"
+            "reach for execute only when no dedicated operation fits: every execute pays a "
+            "full-page HTML snapshot + DOM diff unless you pass no_monitor=true, whereas "
+            "tabs/scan/watch_network are cheap and purpose-built. `scan` needs no browser "
+            "at all; every other operation needs a bound browser-class MCP service (else it "
+            "returns browser_mcp_not_configured). Pass `tab` to target a tab other than the "
+            "one this conversation is bound to. Before scripting a live page, read "
+            "memory/sop/browser_sop.md — the element/click/navigation rules there are not "
+            "guessable."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["scan", "execute", "tabs", "screenshot"],
+                    "enum": [
+                        "scan", "execute", "tabs", "screenshot",
+                        "navigate", "open_tab", "close_tab", "switch_tab", "focus_tab",
+                        "batch", "wait",
+                        "watch_network", "read_network", "unwatch_network",
+                        "clients", "totp_code",
+                    ],
                     "default": "scan",
                     "description": (
-                        "scan = fetch page text; tabs = list open browser tabs; "
-                        "execute = run JS in a tab; screenshot = capture a tab as PNG"
+                        "Choose by intent:\n"
+                        "clients — which browsers you may operate + which is bound (read-only; "
+                        "lists client_id, name, tabs, connection state)\n"
+                        "tabs — which tabs exist / which is active / its url+title (cheapest "
+                        "way to know where you are; never run JS just to read location.href)\n"
+                        "scan — the page's text/HTML (plain HTTP; no browser unless `tab` is given)\n"
+                        "watch_network / read_network / unwatch_network — subscribe to the page's "
+                        "real traffic: HTTP requests AND WebSocket frames AND SSE messages. This "
+                        "is the way to see what a page sends; do NOT hand-write fetch/XHR/"
+                        "WebSocket hooks in execute (page hooks miss sockets already open and "
+                        "cross-origin traffic)\n"
+                        "execute — run JS in a tab: click, type, fill, scroll, read a live DOM "
+                        "value. The escape hatch, not the default; pass no_monitor=true for a "
+                        "read-only probe\n"
+                        "navigate — load a URL in the CURRENT tab (same site); open_tab — only "
+                        "when the user named a new site/goal; close_tab — shut a tab you opened "
+                        "(pass `tab`); do NOT close the tab this conversation is bound to unless "
+                        "asked; switch_tab / focus_tab — retarget "
+                        "vs. bring to front; screenshot / batch / wait — capture / many CDP "
+                        "commands in one session / poll a condition server-side.\n"
+                        "totp_code — the current 2FA verification code for a login page, from "
+                        "the user's saved authenticator (matched by page url / `domain`). Use "
+                        "when a form asks for a 2FA / verification / authenticator code; empty "
+                        "result means the user hasn't linked that site — ask them to add it, "
+                        "never guess a code.\n"
+                        "Aliases: network_start/network_get/network_stop still resolve."
                     ),
                 },
-                "url": {"type": "string", "description": "Target URL (scan / execute / screenshot)"},
-                "tab": {"type": "string", "description": "Optional browser tab identifier; forces browser-class scan when set"},
-                "script": {"type": "string", "description": "JavaScript to execute (operation=execute)"},
+                "url": {
+                    "type": "string",
+                    "description": "Target URL (scan / navigate / open_tab)",
+                },
+                "tab": {
+                    "type": "string",
+                    "description": (
+                        "Tab to act on (all browser operations). Defaults to the tab "
+                        "this conversation is bound to"
+                    ),
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": (
+                        "Browser client ID, to select within your authorised set when several "
+                        "browsers are available. Defaults to the bound browser. Use "
+                        "operation=clients to list the ids you may pass here; an id outside "
+                        "your authorisation domain is rejected."
+                    ),
+                },
+                "script": {
+                    "type": "string",
+                    "description": "JavaScript to execute (operation=execute); `return` a value to get it back",
+                },
+                "no_monitor": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "operation=execute: skip the DOM-change monitor for a read-only probe",
+                },
+                "new_window": {
+                    "type": "boolean",
+                    "description": "Open in a new window (operation=open_tab)",
+                },
+                "active": {
+                    "type": "boolean",
+                    "description": "Open the new tab in the foreground (operation=open_tab)",
+                },
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "CDP commands to run in order, sharing one session (operation=batch)",
+                },
+                "condition_js": {
+                    "type": "string",
+                    "description": "JavaScript condition to poll (operation=wait)",
+                },
+                "interval": {
+                    "type": "number",
+                    "description": "Poll interval in seconds (operation=wait)",
+                },
+                "url_pattern": {
+                    "type": "string",
+                    "description": "Only capture requests matching this substring (operation=watch_network)",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": (
+                        "Bare site domain to match against an authenticator's linked sites "
+                        "(operation=totp_code), e.g. github.com. Use instead of url when no "
+                        "page URL is at hand."
+                    ),
+                },
+                "search": {
+                    "type": "string",
+                    "description": (
+                        "operation=read_network: return only rows whose URL contains this "
+                        "substring (filter before reading, instead of pulling everything)."
+                    ),
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": (
+                        "operation=read_network: fetch the FULL record (headers + response "
+                        "body) of this one request, by its requestId from the summary. Use "
+                        "this to drill into a single interesting request instead of pulling "
+                        "every body."
+                    ),
+                },
+                "frame_index": {
+                    "type": "integer",
+                    "description": (
+                        "operation=read_network: fetch the full payload of this WS/SSE frame "
+                        "(index from the summary's wsFrames)."
+                    ),
+                },
                 "path": {
                     "type": "string",
                     "description": (
@@ -1670,29 +2453,75 @@ _ASK_USER_SCHEMA = {
     "function": {
         "name": "ask_user",
         "description": (
-            "Ask the user a question, or show them something (a file, an "
-            "image, a screenshot). Use this whenever the user needs to see "
-            "something — a file you wrote, a screenshot another tool saved, "
-            "a fetched image. Pass `attachments` and the client renders it "
-            "inline next to the question. Note: calling this stops the run — "
-            "batch everything you want to ask or show into one call. Ask only "
-            "for what you cannot determine yourself (a preference, a "
-            "credential, a go/no-go on an irreversible step); anything "
-            "discoverable by file_read or code_run should be discovered, not "
-            "asked.\n"
-            "Each attachment takes a workspace `path` or a public `url`. To "
-            "show a screenshot from web(operation=screenshot) or any binary a "
-            "tool produced, pass the `path` that tool returned — it has "
-            "already been saved to disk for you. Do not invent a path or url "
-            "you have not verified exists."
+            "The single interaction point between you and the user for two purposes: "
+            "(1) clarify a requirement when key information is missing, the request is "
+            "ambiguous, or there are several reasonable implementation directions; and "
+            "(2) show a deliverable (a file, a screenshot, an image) by attaching it "
+            "next to the question.\n"
+            "Use it actively — this call ends the turn, so batch every question and "
+            "attachment you want to surface into one call.\n\n"
+            "Core rules\n"
+            "- Ask only when it matters: only ask when missing information would "
+            "materially change the outcome; never re-confirm what is already clear.\n"
+            "- Resolve the critical ambiguity first: prioritize questions that affect "
+            "architecture, business logic, implementation direction, or the final "
+            "result.\n"
+            "- One decision per question: each entry in `questions` focuses on one "
+            "core decision.\n"
+            "- Offer options: when several reasonable choices exist, give 2-5 mutually "
+            "exclusive options via `options`, each optionally described in "
+            "`description`. Allow a custom answer (`allow_custom`) unless a closed "
+            "set is truly required.\n"
+            "- Stay neutral: do not assume the user's preference and do not word "
+            "questions to steer them toward one option.\n"
+            "- Recommended defaults are not confirmation: for non-critical choices "
+            "you may mark a recommended option with `recommended` and explain in "
+            "`reason`, but a recommendation is not the user's decision — never treat "
+            "it as already chosen.\n"
+            "- Do not block work that can proceed: if the missing information does "
+            "not affect the parts you can do now, do those first, then ask.\n"
+            "- Respect the user's decision: once the user picks, follow it; never "
+            "re-ask the same question.\n\n"
+            "Showing a deliverable\n"
+            "- When you produced a file/screenshot/image the user should see, pass it "
+            "in `attachments` (a workspace `path` a tool returned, or a public `url`); "
+            "the client renders it inline next to the question.\n"
+            "- Only pass a `path`/`url` you have verified exists; never invent one."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "question": {"type": "string", "description": "The question or message to present to the user"},
-                "candidates": {"type": "array", "items": {"type": "string"}, "description": "Optional suggested answers"},
+                "questions": {
+                    "type": "array",
+                    "description": "One or more questions to ask in a single call. "
+                                    "Batch related decisions here to avoid multi-round back-and-forth.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "The question text — concise, specific, directly answerable."},
+                            "options": {
+                                "type": "array",
+                                "description": "2-5 mutually exclusive suggested answers. Omit only for genuinely open-ended questions.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string", "description": "A short option label the user picks."},
+                                        "description": {"type": "string", "description": "Optional one-line difference/reason this option matters."},
+                                    },
+                                    "required": ["label"],
+                                },
+                            },
+                            "multi_select": {"type": "boolean", "description": "Whether the user may pick more than one option. Default false."},
+                            "allow_custom": {"type": "boolean", "description": "Whether the user may type a custom answer instead of picking an option. Default true."},
+                            "recommended": {"type": "string", "description": "Optional: the label of the recommended option. A recommendation is not a pre-confirmation."},
+                            "reason": {"type": "string", "description": "Optional: why this option is recommended (shown with the recommendation)."},
+                        },
+                        "required": ["question"],
+                    },
+                },
                 "attachments": {
                     "type": "array",
+                    "description": "Deliverables to show inline next to the questions (files/screenshots/images). Shared across all questions in this call.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1705,7 +2534,80 @@ _ASK_USER_SCHEMA = {
                     },
                 },
             },
-            "required": ["question"],
+            "required": ["questions"],
+        },
+    },
+}
+
+# Spawn a fresh sub-agent. Registered only on the PARENT agent's registry
+# (GenericAgent._ensure_tools); a sub-agent's registry never registers it, so a
+# child cannot delegate further — it reports the need in its result and the
+# parent decides. The tool awaits the child's final answer (one-shot/foreground).
+_SPAWN_SUBAGENT_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "spawn_subagent",
+        "description": (
+            "Delegate a self-contained piece of work to a fresh sub-agent and wait "
+            "for its final answer. The child shares your tools, bound capabilities "
+            "(browser/MCP) and workspace rules, but starts with an EMPTY conversation "
+            "— it does not see this conversation, so pass a self-contained task (goal + "
+            "constraints + absolute file paths). Use it when: (a) a search or scan "
+            "would dump a lot of noise into THIS conversation (you keep the conclusion, "
+            "not the file dumps); (b) an independent verification is needed (the child "
+            "has no anchoring bias — better than checking your own work); (c) a sub-task "
+            "genuinely cannot see this conversation. Pass `role` to say what the child "
+            "is for (explore/verify/build) — it also picks the child's model and persona. "
+            "Pass `category` only to override the model tier (quick/deep/ultrabrain). "
+            "Never split one coherent task into sub-checks (that is one job in several "
+            "costumes); if you could do it faster with one file_read, do it yourself. "
+            "In supervisor mode delegation is the default action, not a last resort. "
+            "Returns the child's final text as the tool result."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": (
+                        "The self-contained task for the child: the goal in one or two "
+                        "sentences, the constraints it must respect, and absolute paths "
+                        "for any files it must read/write. It cannot see this conversation."
+                    ),
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["explore", "verify", "build", "general"],
+                    "description": (
+                        "What the child is for. explore = search/locate/read only, bring "
+                        "back findings with file:line (cheap-fast model). verify = "
+                        "independent adversarial review, output PASS/FAIL/PARTIAL with "
+                        "evidence (strong model). build = implement the change and verify "
+                        "it (mid model). general = no specialization (follows configured "
+                        "sub-agent model). Picks the child's model AND persona; omit "
+                        "only when none fits."
+                    ),
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["quick", "deep", "ultrabrain"],
+                    "description": (
+                        "Difficulty override for the child's model tier, used when no "
+                        "specific role fits or you want to bump the tier up/down for "
+                        "this one task. quick = trivial, deep = needs thought, "
+                        "ultrabrain = hardest. Takes precedence over role for model "
+                        "selection."
+                    ),
+                },
+                "model": {
+                    "type": "string",
+                    "description": (
+                        "Explicit model id override (escape hatch). Prefer role/category "
+                        "instead — the model list is deliberately kept out of your context."
+                    ),
+                },
+            },
+            "required": ["task"],
         },
     },
 }

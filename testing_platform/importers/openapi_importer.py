@@ -332,6 +332,30 @@ def _split_top_level(text: str) -> list[str]:
 # ════════════════════════════════════════════════════════════════
 # 导入：spec → transport 列表
 # ════════════════════════════════════════════════════════════════
+async def fetch_spec_url(url: str) -> str:
+    """抓取远程 OpenAPI 规格文本（定时导入用）。返回 JSON/YAML 文本。
+
+    用平台既有 aiohttp（``user_platform`` 依赖）——与 git_clients 同款出站方式。
+    失败抛 :class:`OpenAPIImportError`（含状态码，不含任何凭据）。
+    """
+    import aiohttp
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    raise OpenAPIImportError(
+                        f"抓取规格失败：HTTP {resp.status}（{url}）"
+                    )
+                return text
+    except OpenAPIImportError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 网络/超时统一成导入错误
+        raise OpenAPIImportError(f"抓取规格失败：{type(exc).__name__}: {exc}") from exc
+
+
 async def import_openapi(spec: Any, project_id: Any) -> list[TestTransport]:
     """把一份 OpenAPI 3.0 规格导入为传输层记录，返回导入的 ``TestTransport`` 列表。
 

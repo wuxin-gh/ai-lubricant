@@ -1,18 +1,13 @@
-"""缺陷域（``design §15.8`` + ``§21.3`` + ``plan 04 §4``）—— **复用 ProjectIssue，不另建 bug 表**。
+"""缺陷域 —— **测试域自持 bug，与 coding 平台彻底解耦**（用户定版）。
 
-本包是 AI 测试平台**缺陷侧**的测试域扩展源：bug 实体唯一是
-``user_platform.models_project.ProjectIssue(issue_type=bug)``（已有类型区分、
-bug 状态机、``reason_pending_confirmation`` 人工确认门、``bug_reason`` /
-``resolution_note``、评论）。测试只是 bug 的一种来源之一——**测试侧只补
-"挂在该 issue 上的分析产物"（扩展表），不建 ``mc_test_bug`` 本表**。
+⚠️ 旧设计（design §21.3「bug=ProjectIssue(issue_type=bug)，唯一实体，不建
+``mc_test_bug``」）**已被推翻**：测试缺陷不与 coding 项目共享 issue 流、不需要
+coding 项目桥。本包读写自己的 ``mc_test_bug`` 表（``project_id`` 直接是测试项目 id）。
 
 * :mod:`~testing_platform.defects.models` —— Tortoise 模型 + 等价 DDL
-  （``mc_test_bug_ext`` / ``mc_test_bug_root_cause`` / ``mc_test_bug_pattern``，
-  ``create_tables_via_pg()`` 兜底，模式同 assets/knowledge）。
-* :mod:`~testing_platform.defects.triage` —— 失败分流（纯函数/常量）：
-  ``failure_kind → 处理动作``映射 + 失败指纹去重。
-* :mod:`~testing_platform.defects.service` —— 建 bug（**复用
-  ``project_service.create_issue``**）/ 挂根因（过根因门）/ 读 bug / 沉淀模式。
+  （``mc_test_bug`` / ``mc_test_bug_root_cause`` / ``mc_test_bug_pattern``）。
+* :mod:`~testing_platform.defects.triage` —— 失败分流（纯函数/常量）。
+* :mod:`~testing_platform.defects.service` —— 建 bug / 挂根因（过根因门）/ 读 / 沉淀。
 
 对外表面::
 
@@ -24,24 +19,22 @@ bug 状态机、``reason_pending_confirmation`` 人工确认门、``bug_reason``
     outcome = classify_failure("product_bug")           # → 建 bug
     fp = compute_fingerprint(rsid, err, "request", diff)
     bug_id = await create_bug_from_failure(rsid, "下单 500", symptom, fp,
-                                           user_id=uid, project_id=pid)
+                                           project_id=test_project_id)
     await attach_root_cause(bug_id, {"classification": "null",
                                      "evidence_chain": [{"step": "create_order"}]})
-
-**不碰人工确认门**：``reason_pending_confirmation → reason_confirmed`` 由
-``project_service.confirm_issue`` 人工推进，本包不调。
 """
 from __future__ import annotations
 
 from .models import (
+    BUG_SEVERITIES,
+    BUG_STATUSES,
     DDL,
-    FORBIDDEN_TABLES,
     ROOT_CAUSE_CLASSIFICATIONS,
     DefectError,
     DefectNotFoundError,
     DefectValidationError,
     RootCauseEvidenceRequiredError,
-    TestBugExt,
+    TestBug,
     TestBugPattern,
     TestBugRootCause,
     create_tables_via_pg,
@@ -74,16 +67,17 @@ __all__ = [
     "ACTION_HANDOFF",
     "ACTION_MARK_FLAKY",
     "ACTION_SELF_HEAL",
+    "BUG_SEVERITIES",
+    "BUG_STATUSES",
     "DDL",
     "DefectError",
     "DefectNotFoundError",
     "DefectValidationError",
     "FAILURE_KINDS",
-    "FORBIDDEN_TABLES",
     "ROOT_CAUSE_CLASSIFICATIONS",
     "RootCauseEvidenceRequiredError",
     "TRIAGE_OUTCOMES",
-    "TestBugExt",
+    "TestBug",
     "TestBugPattern",
     "TestBugRootCause",
     "TriageOutcome",

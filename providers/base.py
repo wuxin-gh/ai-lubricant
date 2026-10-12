@@ -212,7 +212,20 @@ def _coerce_status_code(value, default: int) -> int:
         status_code = int(value)
     except (TypeError, ValueError):
         return default
-    return status_code if 400 <= status_code <= 599 else default
+    if not (400 <= status_code <= 599):
+        return default
+    # 上游/中间网关可能自报非标准 4xx（426 Upgrade Required、私有风控码等）。这类码
+    # 对下游没有可处理的语义，原样当成我方 HTTP 状态会把它一路透传到客户端；收敛为
+    # 上游异常（502），交给重试/换候选/最终 429 的既有收口。标准客户端错误码保留，
+    # 以便真正的参数错（invalid_request_error + param）仍能透传。
+    if 400 <= status_code < 500 and status_code not in _PASSTHROUGH_CLIENT_STATUS_CODES:
+        return default
+    return status_code
+
+
+# 允许从上游透传的 4xx 状态码（与 retry_policy.CLIENT_ERROR_STATUS_CODES 同一口径）。
+# 413 保留：上下文超限靠它触发 canonicalize → 400 + 固定 code，供客户端自动压缩重发。
+_PASSTHROUGH_CLIENT_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 413, 422, 429})
 
 
 def _openai_sse_error_exception(payload: dict) -> HTTPException | None:
@@ -318,9 +331,19 @@ class IncompleteStreamError(Exception):
 
 
 class EmptyNonStreamResponseError(Exception):
-    def __init__(self, message: str = "upstream returned empty non-stream response"):
+    def __init__(
+        self,
+        message: str = "upstream returned empty non-stream response",
+        code: str = "upstream_empty_non_stream_response",
+    ):
         super().__init__(message)
-        self.code = "upstream_empty_non_stream_response"
+        self.code = code
+
+
+def is_output_intercepted_error(error: Exception) -> bool:
+    """命中「异常输出拦截」规则抛出的失败（流式 IncompleteStreamError / 非流式
+    EmptyNonStreamResponseError），两者都带 ``code="output_intercepted"``。"""
+    return getattr(error, "code", None) == "output_intercepted"
 
 
 class BaseProvider(ABC):
@@ -500,6 +523,18 @@ class BaseProvider(ABC):
     async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
         return True
 
+    async def check_message_with_reason(self, model_id: str,
+                                        messages: list[dict] | None = None) -> tuple[bool, str]:
+        """同 :meth:`check_message`，但允许渠道带出拒绝原因 ``(False, reason)``。
+
+        reason 非空时由选路收口按 ``_REASON_TO_BUSINESS_CODE`` 映射业务码——例如渠道在
+        选路阶段复现出站请求体、判定「超出本渠道能吃下的输入体量」时传
+        ``"context_window_exceeded"``，客户端拿到 ``context_too_large``(400) 而不是误导性
+        的 ``quota_exhausted``(429)；reason 留空则调用点回退 ``provider_message_quota_exceeded``，
+        与旧 ``check_message`` 语义逐字节一致。默认实现委托 :meth:`check_message`。
+        """
+        return (bool(await self.check_message(model_id, messages)), "")
+
     async def record_message(self, model_id: str, messages: list[dict] | None = None) -> None:
         pass
 
@@ -609,8 +644,47 @@ class BaseProvider(ABC):
             return str(getattr(self, "protocol", None) or self.channel_protocol or "openai").lower()
         return str(self.channel_protocol or "openai").lower()
 
+    def resolve_chat_protocol_row(self, model_id: str | None = None,
+                                  kwargs: dict | None = None) -> dict | None:
+        """本次请求生效的对话协议行（唯一真相源）。
+
+        多协议行渠道里，"渠道级 protocol" 只等于**第一条 enabled 行**，不代表本次请求：
+        模型 `bailu-2.9-preview` 未绑定首行（anthropic）时会路由到后面的 chat 行，
+        此时 path/鉴权都已按 chat 行走，任何仍读渠道级 protocol 的判定都会分裂。
+        这里返回路由层钉住的那一行（`_endpoint_config`），没有时按模型重选。
+
+        单协议渠道 / 内置渠道返回 None —— 调用方回退 ``get_channel_protocol()``，
+        与改动前行为完全一致。
+        """
+        return None
+
+    def get_effective_channel_protocol(self, model_id: str | None = None,
+                                       kwargs: dict | None = None) -> str:
+        """本次请求生效的协议字符串：优先协议行，否则回退渠道级 protocol。
+
+        所有决定线格式（body 形态 / 响应解析器 / 直通判定）的地方都必须走这里，
+        不能再直接读 ``get_channel_protocol()``——那在多协议行渠道下会被首行污染。
+        """
+        row = self.resolve_chat_protocol_row(model_id, kwargs)
+        if isinstance(row, dict) and row.get("protocol"):
+            return str(row["protocol"]).lower()
+        return self.get_channel_protocol()
+
     def same_channel_protocol(self, protocol: str, raw_body: dict | None, marker: str) -> bool:
         return self.get_channel_protocol() == protocol and isinstance(raw_body, dict) and raw_body.get(marker) is not None
+
+    def same_protocol_for_request(self, protocol: str, raw_body: dict | None, marker: str,
+                                  model_id: str | None = None,
+                                  kwargs: dict | None = None) -> bool:
+        """按**本次生效的协议行**判定是否同协议直通。
+
+        与 ``same_channel_protocol`` 的区别只在协议来源：那个读渠道级首行，多协议行
+        渠道下会把「客户端 anthropic + 本次选中 chat 行」误判成同协议，于是原始
+        anthropic body 被直发到 chat 端点、OpenAI 回帧按 anthropic 事件名解析 →
+        满屏真实输出被判空流（IncompleteStreamError）并冻结账号。
+        """
+        return (self.get_effective_channel_protocol(model_id, kwargs) == protocol
+                and isinstance(raw_body, dict) and raw_body.get(marker) is not None)
 
     def format_channel_usage(self, usage: dict | None) -> dict | None:
         if self.get_channel_protocol() == "openai":
@@ -964,7 +1038,7 @@ class BaseProvider(ABC):
                             yield role_chunk
 
                         if thinking:
-                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking or ("```" in thinking and "name" in thinking):
+                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking or ("<" + "tool_calls") in thinking or ("```" in thinking and "name" in thinking):
                                 content = thinking + content
                             else:
                                 tc = make_openai_chunk(completion_id, model_id,
@@ -1205,7 +1279,12 @@ class BaseProvider(ABC):
             - 单个 ``{"_passthrough_anthropic": True, "body": {...}, "usage": {...}, "message_id": "..."}``
         """
         raw_body = kwargs.get("_raw_anthropic_body")
-        same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
+        # 直通判定必须按「本次选中的协议行」，不能读渠道级首行协议：
+        # 模型未绑定首行时路由会落到后面的 openai/chat 行，直通即把 anthropic
+        # body 发到 OpenAI 端点，回帧按 anthropic 事件名解析 → 满屏输出被判空流。
+        same_protocol = self.same_protocol_for_request(
+            "anthropic", raw_body, "messages", model_id, kwargs
+        )
 
         # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
         upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)
@@ -1289,7 +1368,10 @@ class BaseProvider(ABC):
         **kwargs
     ):
         raw_body = kwargs.get("_raw_responses_body")
-        same_protocol = self.same_channel_protocol("responses", raw_body, "input")
+        # 同 chat_anthropic：直通判定按本次协议行，不读渠道级首行。
+        same_protocol = self.same_protocol_for_request(
+            "responses", raw_body, "input", model_id, kwargs
+        )
 
         # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
         upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)

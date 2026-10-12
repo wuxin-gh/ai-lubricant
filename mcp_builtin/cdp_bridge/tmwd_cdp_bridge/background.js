@@ -2,6 +2,9 @@
 try { importScripts('config.js'); } catch (_) {}
 // 密码管理器本地缓存（离线读写 + AES-GCM 静态加密），只在 SW 里用。
 try { importScripts('pwd_cache.js'); } catch (_) {}
+// 浏览器出网代理引擎（Profile 模型 + chrome.proxy 应用/还原 + 租约）。
+// 独立于桥接业务，见 proxy.js 顶部注释与 docs/browser-proxy-design.md。
+try { importScripts('proxy.js'); } catch (_) {}
 
 // 聊天面板按 tabId 存的会话恢复状态（cdpPanel:<tabId>）要给 content script 读写，
 // session storage 默认只允许扩展页面访问，这里放开到 untrusted contexts。
@@ -160,11 +163,14 @@ async function handleExtMessage(msg, sender) {
     authenticated = false;
     const oldSocket = ws;
     ws = null;
-    socketEpoch++;
+    socketEpoch++; // 旧 socket（含正在握手的）全部作废，isCurrent() 会挡掉它们的回调
+    connecting = false; // 可能正有 connectWS await 在配置读取：不重置则下面这次调用被守卫吞掉、永不建连
     if (oldSocket) oldSocket.close();
     chrome.alarms.clear('tmwd-ws-probe');
     chrome.alarms.clear('tmwd-ws-keepalive');
     if (bridgeConfig.bridgeEnabled && bridgeConfig.clientToken) connectWS();
+    // 代理通道从 bridgeUrl 派生地址：配置变更后同步重连（独立 epoch，不碰控制通道）。
+    void resetProxyConn();
     return { ok: true, data: bridgeConfig };
   }
 
@@ -239,12 +245,37 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'chat_list_agents' || msg.cmd === 'chat_send' || msg.cmd === 'chat_retry' || msg.cmd === 'chat_abort'
       || msg.cmd === 'chat_list_conversations' || msg.cmd === 'chat_new_conversation'
       || msg.cmd === 'chat_load_conversation' || msg.cmd === 'chat_list_models'
-      || msg.cmd === 'chat_resolve_approval' || msg.cmd === 'chat_watch' || msg.cmd === 'chat_unwatch') {
+      || msg.cmd === 'chat_list_skills'
+      || msg.cmd === 'chat_resolve_approval' || msg.cmd === 'chat_watch' || msg.cmd === 'chat_unwatch'
+      || msg.cmd === 'chat_update_settings' || msg.cmd === 'chat_upload_attachment'
+      || msg.cmd === 'chat_compact') {
     return await sendChatFrame(msg, sender);
   }
   // 密码管理器：经同一已鉴权 WS 通道代理（帧含明文，绝不落日志）。
   if (msg.cmd === 'pwd_list' || msg.cmd === 'pwd_get' || msg.cmd === 'pwd_save' || msg.cmd === 'pwd_delete') {
     return await sendPwdFrame(msg, sender);
+  }
+  // iframe 内登录捕获 → 中转回顶层画保存卡（小 iframe 里画会挤变形）。
+  // 明文只走扩展内部通道：runtime→tabs frameId:0，不经页面消息广播，不跨 web origin。
+  // 立即回执 {ok:true}（真正的画卡由顶层异步跑），让 iframe 不走「中转失败」兜底。
+  if (msg.cmd === 'pwd_frame_capture') {
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId == null) return { ok: false, error: 'no tab' };
+    const cred = msg.cred || {};
+    chrome.tabs.sendMessage(Number(tabId), { cmd: 'pwd_show_save_card', cred },
+      { frameId: 0 }).catch(() => { /* 顶层不可达（chrome:// 等），iframe 侧走兜底 */ });
+    return { ok: true };
+  }
+  // 身份验证器（TOTP）：同一已鉴权 WS 通道。与密码不同——密钥永不下发到本机，
+  // 本机只拿「当前码 + 剩余秒数」，所以**没有离线镜像**，连不上服务端就如实报错。
+  if (msg.cmd === 'totp_list' || msg.cmd === 'totp_get' || msg.cmd === 'totp_by_domain'
+      || msg.cmd === 'totp_save' || msg.cmd === 'totp_delete'
+      || msg.cmd === 'totp_import' || msg.cmd === 'totp_export') {
+    return await sendTotpFrame(msg, sender);
+  }
+  // 浏览器出网代理（Profile 应用/还原/状态）：popup 与后续 WS 控制帧共用。
+  if (typeof msg.cmd === 'string' && msg.cmd.startsWith('proxy_')) {
+    return await handleProxyCommand(msg);
   }
 
   return { ok: false, error: 'Unknown cmd: ' + msg.cmd };
@@ -321,7 +352,7 @@ function flushChatFrameQueue() {
     } catch (e) {
       // 发送失败按断连口径回投 chat_error，别让面板永远等回帧。
       _chatReqs.delete(item.reqId);
-      _failChatFrame(item.reqId, item.tabId, '桥接连接已断开，请稍后重试');
+      _failChatFrame(item.reqId, item.tabId, '连接已断开，消息未发出；连上后重试即可');
     }
   }
   if (_chatQueueTimer !== null) { clearTimeout(_chatQueueTimer); _chatQueueTimer = null; }
@@ -333,7 +364,7 @@ function queueChatFrame(reqId, frame, tabId) {
   if (_chatQueueTimer === null) {
     _chatQueueTimer = setTimeout(() => {
       _chatQueueTimer = null;
-      if (!authenticated) failChatFrameQueue('桥接连接已断开，请稍后重试');
+      if (!authenticated) failChatFrameQueue('连接已断开，消息未发出；连上后重试即可');
       else flushChatFrameQueue();
     }, CHAT_QUEUE_TIMEOUT_MS);
   }
@@ -378,6 +409,8 @@ function _assembleChatFrame(msg, sender) {
     frame.content = msg.content;
     frame.conversationId = msg.conversationId || '';
     frame.clientName = msg.clientName || '';
+    // 面板协议版本：透传给服务端判断回执形态（见 content.js 的 panelV 注释）。
+    if (msg.panelV) frame.panelV = msg.panelV;
     if (msg.maxTurns) frame.maxTurns = msg.maxTurns;
     // 对话级覆盖：模型 / 思考等级 / 执行模式（goal 另带目标与预算）。
     if (msg.model) frame.model = msg.model;
@@ -392,8 +425,14 @@ function _assembleChatFrame(msg, sender) {
     // 重试一条失败的 assistant 消息：不带 content（服务端取上一条 user 消息）。
     frame.conversationId = msg.conversationId || '';
     frame.messageId = msg.messageId;
+    // 面板协议版本：与 chat_send 同口径透传。漏了它服务端 _proxy_chat_retry 会把
+    // panel_v 判成 0 < 2，回「扩展版本过旧」的 chat_error，新版面板被误判。
+    if (msg.panelV) frame.panelV = msg.panelV;
   }
   if (msg.cmd === 'chat_list_models') {
+    frame.agentId = msg.agentId;
+  }
+  if (msg.cmd === 'chat_list_skills') {
     frame.agentId = msg.agentId;
   }
   if (msg.cmd === 'chat_abort') {
@@ -415,6 +454,26 @@ function _assembleChatFrame(msg, sender) {
     addConvWatcher(String(msg.conversationId || ''), tabId);
   }
   if (msg.cmd === 'chat_load_conversation') {
+    frame.conversationId = msg.conversationId || '';
+    // 翻页：滚到顶部加载更早时面板带 cursor（服务端上一页返回的 next_cursor）。
+    if (msg.cursor != null) frame.cursor = msg.cursor;
+    if (msg.limit != null) frame.limit = msg.limit;
+  }
+  // 切换 mode/model/思考等级 → 立即持久化到会话（不再是「下一次发送才生效」）。
+  if (msg.cmd === 'chat_update_settings') {
+    frame.conversationId = msg.conversationId || '';
+    if (msg.mode) frame.mode = msg.mode;
+    if (msg.model) frame.model = msg.model;
+    if (msg.reasoningEffort !== undefined) frame.reasoningEffort = msg.reasoningEffort;
+  }
+  // 面板附件上传：base64 文件内容经已鉴权 WS 通道代理（大帧，见 gateway 卡 14MiB）。
+  if (msg.cmd === 'chat_upload_attachment') {
+    frame.conversationId = msg.conversationId || '';
+    frame.filename = msg.filename || '';
+    frame.content = msg.content || '';
+  }
+  // 手动压缩上下文：仅带会话 id（压缩范围由服务端从历史算）。
+  if (msg.cmd === 'chat_compact') {
     frame.conversationId = msg.conversationId || '';
   }
   if (msg.cmd === 'chat_watch' || msg.cmd === 'chat_unwatch') {
@@ -443,7 +502,7 @@ function forwardChatFrameToTab(data) {
   // 一次性应答帧（列表/新建/载入/发送受理/订阅受理）与流终止帧都要清理映射，
   // 避免累积。chat_send_ok 现在就是「本轮已受理」的 ack——发送与订阅分离后，
   // 事件不再挂在这个 reqId 上，而是按 conversationId 扇出。
-  const ONE_SHOT = ['chat_agents', 'chat_models', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded', 'chat_approval_resolved', 'chat_send_ok', 'chat_watch_ok', 'chat_unwatch_ok'];
+  const ONE_SHOT = ['chat_agents', 'chat_models', 'chat_conversations', 'chat_conversation_created', 'chat_conversation_loaded', 'chat_approval_resolved', 'chat_send_ok', 'chat_watch_ok', 'chat_unwatch_ok', 'chat_settings_ok', 'chat_attachment_uploaded', 'chat_compacted'];
   if (data.type === 'chat_error' || data.type === 'chat_aborted' ||
       ONE_SHOT.includes(data.type) ||
       (data.type === 'chat_event' && data.event && ['done', 'error'].includes(data.event.type))) {
@@ -562,7 +621,7 @@ function queuePwdFrame(reqId, frame, target, cacheFallback) {
   if (_pwdQueueTimer === null) {
     _pwdQueueTimer = setTimeout(() => {
       _pwdQueueTimer = null;
-      if (!authenticated) failPwdFrameQueue('桥接连接已断开，请稍后重试');
+      if (!authenticated) failPwdFrameQueue('连接已断开，密码未保存；连上后重试即可');
       else flushPwdFrameQueue();
     }, PWD_QUEUE_TIMEOUT_MS);
   }
@@ -578,7 +637,7 @@ function flushPwdFrameQueue() {
       ws.send(JSON.stringify(item.frame));
     } catch (e) {
       _pwdReqs.delete(item.reqId);
-      deliverPwdFrame(item.target, { type: 'pwd_error', reqId: item.reqId, message: '桥接连接已断开，请稍后重试' });
+      deliverPwdFrame(item.target, { type: 'pwd_error', reqId: item.reqId, message: '连接已断开，密码未保存；连上后重试即可' });
     }
   }
   if (_pwdQueueTimer !== null) { clearTimeout(_pwdQueueTimer); _pwdQueueTimer = null; }
@@ -746,7 +805,7 @@ function sendPwdFrame(msg, sender) {
     ws.send(JSON.stringify(frame));
   } catch (e) {
     _pwdReqs.delete(reqId);
-    return { ok: false, error: '桥接连接已断开，请稍后重试' };
+    return { ok: false, error: '连接已断开，密码未保存；连上后重试即可' };
   }
   return { ok: true, reqId };
 }
@@ -798,6 +857,158 @@ function failPendingPwdRequests(message) {
   for (const [reqId, item] of entries) {
     void failPwdInFlight(item, reqId, message);
   }
+}
+
+// --- 身份验证器（TOTP，经 WS 通道代理，reqId 多路复用） ---
+// 与 pwd 同形但**无离线镜像**：服务端回帧只含当前码（永不含密钥），本机没有可
+// 离线生成码的材料，连不上服务端就如实报错。回帧全部一次性：投递后即摘映射。
+// ⚠ totp_save 帧含明文密钥：本段不得 console.log 任何 frame/data 内容。
+const _totpReqs = new Map(); // reqId -> target
+const TOTP_QUEUE_TIMEOUT_MS = 8000;
+const _totpFrameQueue = []; // { reqId, frame, target, timer }
+let _totpQueueTimer = null;
+
+function _totpReplyTarget(sender) {
+  if (sender && sender._totpPort) return { kind: 'port', port: sender._totpPort };
+  const tabId = sender && sender.tab ? sender.tab.id : null;
+  return tabId != null ? { kind: 'tab', tabId } : null;
+}
+
+function deliverTotpFrame(target, data) {
+  if (!target) return;
+  if (target.kind === 'port') {
+    try { target.port.postMessage({ cmd: 'totp_frame', data }); } catch (_) { /* popup 已关，忽略 */ }
+    return;
+  }
+  chrome.tabs.sendMessage(Number(target.tabId), { cmd: 'totp_frame', data }).catch(() => { /* 标签页可能已关 */ });
+}
+
+function _assembleTotpFrame(msg) {
+  const reqId = String(msg.reqId || ('totp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
+  const frame = { type: msg.cmd, reqId };
+  if (msg.cmd === 'totp_list') {
+    if (msg.domain) frame.domain = String(msg.domain);
+  }
+  if (msg.cmd === 'totp_get' || msg.cmd === 'totp_delete') {
+    frame.id = msg.id;
+  }
+  if (msg.cmd === 'totp_by_domain') {
+    frame.domain = String(msg.domain || '');
+  }
+  if (msg.cmd === 'totp_save') {
+    // secret 可能是裸 base32 或整条 otpauth:// URI（服务端解析）。
+    frame.secret = String(msg.secret || '');
+    frame.issuer = String(msg.issuer || '');
+    frame.account = String(msg.account || '');
+    frame.label = String(msg.label || '');
+    frame.note = String(msg.note || '');
+    frame.url = String(msg.url || '');
+    if (msg.domains) frame.domains = msg.domains;
+    if (msg.digits) frame.digits = msg.digits;
+    if (msg.period) frame.period = msg.period;
+    if (msg.algorithm) frame.algorithm = msg.algorithm;
+  }
+  if (msg.cmd === 'totp_import') {
+    frame.content = String(msg.content || '');   // 每行一条 otpauth:// 的纯文本
+  }
+  if (msg.cmd === 'totp_export') {
+    frame.password = String(msg.password || ''); // 二次鉴权；含明文密钥的导出回帧
+  }
+  return { reqId, frame };
+}
+
+function _clearTotpQueueItemTimer(item) {
+  if (item && item.timer !== null && item.timer !== undefined) {
+    clearTimeout(item.timer);
+    item.timer = null;
+  }
+}
+
+// 未就绪时排队等 auth_ok 续发（8s 兜底）；与 pwd 队列同款但不带 cacheFallback
+// （TOTP 无本地镜像可回退，超时只有错误帧一条路）。
+function queueTotpFrame(reqId, frame, target) {
+  const item = { reqId, frame, target, timer: null };
+  _totpFrameQueue.push(item);
+  if (_totpQueueTimer === null) {
+    _totpQueueTimer = setTimeout(() => {
+      _totpQueueTimer = null;
+      if (!authenticated) failTotpFrameQueue('连接已断开，操作未完成；连上后重试即可');
+      else flushTotpFrameQueue();
+    }, TOTP_QUEUE_TIMEOUT_MS);
+  }
+}
+
+function flushTotpFrameQueue() {
+  while (_totpFrameQueue.length) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !authenticated) return;
+    const item = _totpFrameQueue.shift();
+    _clearTotpQueueItemTimer(item);
+    _totpReqs.set(item.reqId, item.target);
+    try {
+      ws.send(JSON.stringify(item.frame));
+    } catch (e) {
+      _totpReqs.delete(item.reqId);
+      deliverTotpFrame(item.target, { type: 'totp_error', reqId: item.reqId, message: '连接已断开，操作未完成；连上后重试即可' });
+    }
+  }
+  if (_totpQueueTimer !== null) { clearTimeout(_totpQueueTimer); _totpQueueTimer = null; }
+}
+
+function failTotpFrameQueue(message) {
+  while (_totpFrameQueue.length) {
+    const item = _totpFrameQueue.shift();
+    _clearTotpQueueItemTimer(item);
+    deliverTotpFrame(item.target, { type: 'totp_error', reqId: item.reqId, message });
+  }
+  if (_totpQueueTimer !== null) { clearTimeout(_totpQueueTimer); _totpQueueTimer = null; }
+}
+
+function sendTotpFrame(msg, sender) {
+  const target = _totpReplyTarget(sender);
+  if (!target) return { ok: false, error: 'no reply target' };
+  const ready = Boolean(ws && ws.readyState === WebSocket.OPEN && authenticated);
+  if (!ready) {
+    // 与 pwd 同款：SW 刚被唤醒时 connecting/ws 还没就位，别把唤醒窗口误判成
+    // 「未认证」直接失败——踢一次连接，排队等 auth_ok 续发。
+    if (!connecting && !(ws && ws.readyState <= WebSocket.OPEN)) {
+      try { void connectWS(); } catch (_) { /* 连接失败由 8s 兜底定时器收尾 */ }
+    }
+    const { reqId, frame } = _assembleTotpFrame(msg);
+    queueTotpFrame(reqId, frame, target);
+    return { ok: true, reqId, queued: true };
+  }
+  const { reqId, frame } = _assembleTotpFrame(msg);
+  _totpReqs.set(reqId, target);
+  if (_totpReqs.size > 200) {
+    _totpReqs.delete(_totpReqs.keys().next().value);
+  }
+  try {
+    ws.send(JSON.stringify(frame));
+  } catch (e) {
+    _totpReqs.delete(reqId);
+    return { ok: false, error: '连接已断开，操作未完成；连上后重试即可' };
+  }
+  return { ok: true, reqId };
+}
+
+function forwardTotpFrame(data) {
+  const reqId = String(data.reqId || '');
+  // _totpReqs 的值就是 target 本体（与 failPendingTotpRequests 同一约定）。
+  const target = _totpReqs.get(reqId);
+  if (!target) return;
+  _totpReqs.delete(reqId); // 回帧全部一次性
+  deliverTotpFrame(target, data);
+}
+
+// 在途 totp 请求断连收尾：无镜像可回退，只有错误帧一条路。
+function failPendingTotpRequests(message) {
+  if (_totpReqs.size === 0 && _totpFrameQueue.length === 0) return;
+  const entries = Array.from(_totpReqs.entries());
+  _totpReqs.clear();
+  for (const [reqId, target] of entries) {
+    deliverTotpFrame(target, { type: 'totp_error', reqId, message });
+  }
+  failTotpFrameQueue(message);
 }
 
 // ── 重连补同步：把离线期间落本地的写补送服务端 ──────────────────────────────
@@ -857,6 +1068,18 @@ try {
   });
 } catch (_) {}
 
+// 身份验证器 popup 通道（name='totp'）：与 pwd 同款长期 port（popup 无 sender.tab）。
+try {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== 'totp') return;
+    port.onMessage.addListener((msg) => {
+      handleExtMessage(msg, { _totpPort: port }).then((resp) => {
+        try { port.postMessage({ cmd: 'totp_ack', reqId: msg && msg.reqId, resp }); } catch (_) { /* popup 已关 */ }
+      });
+    });
+  });
+} catch (_) {}
+
 // 断连收尾：onclose 与 pong 判死（keepalive 强杀半开连接）共用。置 ws=null 后
 // 晚到的 onclose 会被 isCurrent() 幂等挡掉；返回被关闭的 socket 供调用方 close。
 function markDisconnected() {
@@ -866,9 +1089,10 @@ function markDisconnected() {
   connecting = false;
   lastFrameAt = 0;
   chrome.alarms.clear('tmwd-ws-keepalive');
-  failPendingChatRequests('桥接连接已断开，请稍后重试');
-  failPendingPwdRequests('桥接连接已断开，请稍后重试'); // 密码保存卡在断连时也要给用户可见失败
-  failChatFrameQueue('桥接连接已断开，请稍后重试'); // 握手中排队未发的帧同样失败掉
+  failPendingChatRequests('连接已断开，消息未发出；连上后重试即可');
+  failPendingPwdRequests('连接已断开，消息未发出；连上后重试即可'); // 密码保存卡在断连时也要给用户可见失败
+  failPendingTotpRequests('连接已断开，消息未发出；连上后重试即可');
+  failChatFrameQueue('连接已断开，消息未发出；连上后重试即可'); // 握手中排队未发的帧同样失败掉
   void loadBridgeConfig().then(() => {
     void broadcastBridgeStatus(); // 断开了：推给所有 tab，徽标变灰/认证中
     if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) return;
@@ -907,21 +1131,76 @@ async function detachDebugger(tabId, attachState) {
   try { await chrome.debugger.detach({ tabId }); } catch (_) {}
 }
 
-function publicRequest(req) {
-  const copy = { ...req };
-  delete copy._finished;
-  return copy;
+// 概要字段：只留定位一条请求所需的最小信息。body/headers 不进概要——AI 先看
+// 「有哪些请求、各自 method+url+status+mime+大小」，需要哪条再按 requestId 取全量。
+function publicRequestSummary(req) {
+  return {
+    requestId: req.requestId,
+    method: req.method || '',
+    url: req.url || '',
+    status: req.status,
+    type: req.type || '',
+    mimeType: req.mimeType || '',
+    durationMs: req.durationMs,
+    encodedDataLength: req.encodedDataLength || 0,
+    responseBodyLength: typeof req.responseBody === 'string' ? req.responseBody.length : null,
+    responseBodyTruncated: !!req.responseBodyTruncated,
+    responseBodyError: req.responseBodyError || null,
+  };
 }
 
+// 全量字段：AI 明确要某条请求的正文/头部时才取（按 requestId 精确命中，只回一条）。
+function publicRequestFull(req) {
+  return {
+    requestId: req.requestId,
+    method: req.method || '',
+    url: req.url || '',
+    status: req.status,
+    type: req.type || '',
+    mimeType: req.mimeType || '',
+    protocol: req.protocol || '',
+    initiator: req.initiator,
+    statusText: req.statusText,
+    remoteIPAddress: req.remoteIPAddress,
+    remotePort: req.remotePort,
+    encodedDataLength: req.encodedDataLength || 0,
+    durationMs: req.durationMs,
+    requestHeaders: req.requestHeaders || {},
+    responseHeaders: req.responseHeaders || {},
+    responseBody: req.responseBody || '',
+    responseBodyBase64Encoded: !!req.responseBodyBase64Encoded,
+    responseBodyTruncated: !!req.responseBodyTruncated,
+    responseBodyError: req.responseBodyError || null,
+  };
+}
+
+// 概要快照：默认只回 requestId 索引（url_pattern 过滤后）+ WS/SSE 帧概要，不把
+// 每条请求的 body/headers 灌给 AI。AI 需要全量时用 requestId 逐条取（见 handleNetGet）。
 function captureSummary(cap) {
-  const requests = Array.from(cap.requests.values()).map(publicRequest);
   return {
     capturing: cap.capturing,
     tabId: cap.tabId,
     startedAt: cap.startedAt,
     stoppedAt: cap.stoppedAt || null,
-    total: requests.length,
-    requests,
+    total: cap.requests.size,
+    requests: Array.from(cap.requests.values()).map(publicRequestSummary),
+    // WebSocket / SSE 帧概要：只回最近 50 帧的 {kind,event,requestId,url,方向,长度}，
+    // 不把帧 payload 一次性灌给 AI（payload 按需逐帧取）。
+    wsFrames: (cap.wsFrames || []).slice(-50).map(wsFrameSummary),
+    wsTotal: cap.wsTotal || 0,
+  };
+}
+
+function wsFrameSummary(frame) {
+  const payload = typeof frame.payload === 'string' ? frame.payload : (frame.data || '');
+  return {
+    kind: frame.kind,
+    event: frame.event,
+    requestId: frame.requestId,
+    url: frame.url || '',
+    opcode: frame.opcode,
+    name: frame.name,
+    length: typeof payload === 'string' ? payload.length : (payload ? String(payload).length : 0),
   };
 }
 
@@ -955,7 +1234,23 @@ function pushNetEvent(cap, req) {
     socket.send(JSON.stringify({
       type: 'net_event',
       captureId: cap.captureId,
-      request: publicRequest(req),
+      request: publicRequestFull(req),
+    }));
+  } catch (_) { /* 连接已断：等待方靠超时兜底 */ }
+}
+
+// push 模式：把一条 WS/SSE 帧推给服务端（site runner 等待方靠它拿明文帧，
+// 不必轮询 net_get）。pushNetEvent 同形：cap.push + captureId 校验，满队/断连静默。
+function pushWsEvent(cap, frame) {
+  if (!cap || !cap.push || !cap.captureId || !frame || frame._pushed) return;
+  frame._pushed = true;
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) return;
+  try {
+    socket.send(JSON.stringify({
+      type: 'net_event',
+      captureId: cap.captureId,
+      wsFrame: frame,
     }));
   } catch (_) { /* 连接已断：等待方靠超时兜底 */ }
 }
@@ -990,6 +1285,60 @@ function handleDebuggerEvent(source, method, params) {
   const cap = getCapture(tabId);
   if (!cap || !cap.capturing) return;
   const requestId = params && params.requestId;
+
+  // ── WebSocket / SSE 帧：独立通道，不走 requestId/requests map ──
+  // Network.enable 就会发这些事件（无需额外 domain），此前落进 else{return} 被
+  // 全部丢弃——聊天类 SPA 的核心链路是 WS/SSE，agent 试过 network_start 抓不到
+  // 帧，才学的手写 WebSocket.prototype hook。这里补齐后 watch_network 一个入口
+  // 就能拿全 HTTP + WS/SSE，不再需要注入页面 JS。
+  if (method === 'Network.webSocketCreated') {
+    if (cap.urlPattern && !String(params.url || '').includes(cap.urlPattern)) return;
+    cap.wsFrames.push({
+      kind: 'websocket', event: 'created', requestId: params.requestId,
+      url: params.url || '', initiator: params.initiator || null,
+      timestamp: params.timestamp || null,
+    });
+    cap.wsTotal++;
+    if (cap.push && cap.captureId) pushWsEvent(cap, cap.wsFrames[cap.wsFrames.length - 1]);
+    return;
+  }
+  if (method === 'Network.webSocketClosed') {
+    cap.wsFrames.push({
+      kind: 'websocket', event: 'closed', requestId: params && params.requestId,
+      timestamp: params && params.timestamp || null,
+    });
+    return;
+  }
+  if (method === 'Network.webSocketFrameSent' || method === 'Network.webSocketFrameReceived') {
+    const payload = params.response && params.response.payloadData || '';
+    cap.wsFrames.push({
+      kind: 'websocket',
+      event: method === 'Network.webSocketFrameSent' ? 'sent' : 'received',
+      requestId: params.requestId,
+      opcode: params.response && params.response.opcode,
+      // 帧数据可能很大：只保留尾部窗口，超限的整帧替换成截断标记。
+      payload: payload.length > NET_BODY_LIMIT ? payload.slice(0, NET_BODY_LIMIT) + '…[TRUNCATED]' : payload,
+      timestamp: params.timestamp || null,
+    });
+    cap.wsTotal++;
+    if (cap.wsFrames.length > 500) cap.wsFrames.splice(0, cap.wsFrames.length - 500);
+    if (cap.push && cap.captureId) pushWsEvent(cap, cap.wsFrames[cap.wsFrames.length - 1]);
+    updateCaptureBanner(tabId, false);
+    return;
+  }
+  if (method === 'Network.eventSourceMessageReceived') {
+    cap.wsFrames.push({
+      kind: 'sse', event: 'message',
+      requestId: params.requestId,
+      name: params.eventName || 'message', data: String(params.data || ''),
+      timestamp: params.timestamp || null,
+    });
+    cap.wsTotal++;
+    if (cap.wsFrames.length > 500) cap.wsFrames.splice(0, cap.wsFrames.length - 500);
+    if (cap.push && cap.captureId) pushWsEvent(cap, cap.wsFrames[cap.wsFrames.length - 1]);
+    return;
+  }
+
   if (!requestId) return;
 
   if (method === 'Network.requestWillBeSent') {
@@ -1078,6 +1427,10 @@ async function handleNetStart(msg, sender) {
     startedAt: Date.now(),
     stoppedAt: null,
     requests: new Map(),
+    // WebSocket / SSE 帧环形缓冲：只留最近 500 帧（见 handleDebuggerEvent），
+    // wsTotal 记总数不受缓冲上限影响，便于「抓到了但被挤掉」时仍能看出量级。
+    wsFrames: [],
+    wsTotal: 0,
     urlPattern: String(msg.urlPattern || ''),
     lastBannerUpdate: 0,
     // push 模式：每条抓到的请求实时推给服务端（site runner 的 await 通道）。
@@ -1103,11 +1456,61 @@ async function handleNetStart(msg, sender) {
   }
 }
 
+// 读抓包数据。默认只回**概要**（requestId 索引 + WS 帧概要），不灌 body/headers。
+// AI 拿到概要后按需深入：
+//   - requestId=xxx  → 精确取该请求的全量（headers + body）
+//   - frameIndex=n   → 取第 n 个 WS/SSE 帧的 payload
+//   - search=xxx     → 只回 url 含该子串的请求概要（概要级过滤，省得 AI 自己遍历）
+//   - full=true      → 兼容旧行为：全量返回（供需要一次性拿全的调用方，慎用）
 function handleNetGet(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
   const cap = getCapture(tabId);
-  if (!cap) return { ok: true, data: { capturing: false, tabId: Number(tabId), total: 0, requests: [] } };
+  if (!cap) return { ok: true, data: { capturing: false, tabId: Number(tabId), total: 0, requests: [], wsFrames: [], wsTotal: 0 } };
+
+  // 单条请求全量
+  if (msg.requestId) {
+    const req = cap.requests.get(String(msg.requestId));
+    if (!req) return { ok: false, error: 'requestId not found' };
+    return { ok: true, data: { capturing: cap.capturing, request: publicRequestFull(req) } };
+  }
+  // 单帧 payload
+  if (msg.frameIndex != null) {
+    const frames = cap.wsFrames || [];
+    const idx = Number(msg.frameIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= frames.length) {
+      return { ok: false, error: 'frameIndex out of range', frameCount: frames.length };
+    }
+    return { ok: true, data: { capturing: cap.capturing, frame: frames[idx], frameIndex: idx } };
+  }
+  // 概要级过滤
+  const search = String(msg.search || '');
+  if (search) {
+    const all = Array.from(cap.requests.values());
+    const matched = all.filter((r) => String(r.url || '').includes(search));
+    return {
+      ok: true,
+      data: {
+        capturing: cap.capturing,
+        tabId: cap.tabId,
+        total: matched.length,
+        totalAll: all.length,
+        search,
+        requests: matched.map(publicRequestSummary),
+      },
+    };
+  }
+  // 全量（兼容旧调用方）
+  if (msg.full) {
+    return {
+      ok: true,
+      data: {
+        ...captureSummary(cap),
+        requests: Array.from(cap.requests.values()).map(publicRequestFull),
+        wsFrames: cap.wsFrames || [],
+      },
+    };
+  }
   return { ok: true, data: captureSummary(cap) };
 }
 
@@ -1349,6 +1752,13 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       scheduleProbe(); // Server not up, keep probing
     }
   }
+  // 代理租约到期：还原出网路径（见 proxy.js）。独立分支，不碰桥接逻辑。
+  if (await onProxyLeaseAlarm(alarm)) return;
+  // 代理通道 keepalive/重连：独立 socket，与控制通道互不影响。
+  if (alarm.name === 'tmwd-proxy-keepalive') {
+    await onProxyKeepalive();
+    return;
+  }
 });
 
 function sendSocketFrame(socket, frame) {
@@ -1446,14 +1856,25 @@ async function sendReadyFrames(socket) {
 
 async function connectWS() {
   if (connecting || (ws && ws.readyState <= 1)) return;
+  // 占位必须先于任何 await：原先先 await loadBridgeConfig() 再置 connecting，两个
+  // 并发调用（SW 被消息唤醒时顶层 connectWS 正 await 配置读取，pwd/probe/onStartup
+  // 又各调一次）会同时穿过守卫、各建一条 WebSocket——后到那条撞 already_connected，
+  // 徽标一直显示「该客户端已在其他浏览器连接」，而先到那条成了没人认领的孤儿连接、
+  // 仍占着服务端会话槽，要等服务端空闲读超时(~60s)+客户端退避(最长110s)才放出来。
+  connecting = true;
   await loadBridgeConfig();
   if (!bridgeConfig.bridgeEnabled || !bridgeConfig.clientToken || reconnectBlocked) {
     connecting = false;
     return;
   }
-  connecting = true;
+  // await 期间可能已有别的调用建好/在建连接：二次守卫，仍然只允许一条 socket。
+  if (ws && ws.readyState <= 1) { connecting = false; return; }
   authenticated = false;
   authError = null;
+  // 开始拨号就推一次状态。SW 常被「点徽标/发消息」这枚消息唤醒，唤醒后各标签页的
+  // 徽标仍停在断开前的旧值，而原先下一次推送要等握手结束（成功或失败）才发生——
+  // 中间这段空窗在页面上就是「明明在服务端跑着，徽标却一直显示未连接」。
+  void broadcastBridgeStatus();
   const epoch = ++socketEpoch;
   lastFrameAt = Date.now(); // 连接期宽限：判死计时从建连起算，避免沿用旧值秒判
   console.log('[TMWD-WS] Connecting to', bridgeWsUrl);
@@ -1521,6 +1942,7 @@ async function connectWS() {
         await sendReadyFrames(socket);
         flushChatFrameQueue(); // 握手期间排队的聊天帧现在续发（面板重试/首发不再被唤醒竞态吃掉）
         flushPwdFrameQueue(); // 密码保存帧同样续发（断连期间点保存的请求在此落地）
+        flushTotpFrameQueue(); // 验证器帧续发（读码/保存，无离线镜像必须在线完成）
         void syncPwdCache(); // 离线期间落本地的写在此补送服务端（幂等 upsert / delete）
         void broadcastBridgeStatus(); // 连上了：推给所有 tab，徽标变绿
         return;
@@ -1560,6 +1982,10 @@ async function connectWS() {
           return;
         }
         forwardChatFrameToTab(data);
+        return;
+      }
+      if (data && typeof data.type === 'string' && data.type.startsWith('totp_')) {
+        forwardTotpFrame(data);
         return;
       }
       if (data && typeof data.type === 'string' && data.type.startsWith('pwd_')) {
@@ -1603,6 +2029,11 @@ async function connectWS() {
 connectWS();
 chrome.runtime.onStartup.addListener(() => connectWS());
 chrome.runtime.onInstalled.addListener(() => connectWS());
+// 代理状态对账：SW 重启后 chrome.proxy 的设置可能仍生效但我们丢了内存态，
+// 读本地镜像重放一遍（幂等）；租约已过期则还原。不阻塞桥接连接。
+reconcileProxyOnStartup();
+// 代理通道（数据面出口）独立连接：与控制通道平行，各自重连。
+connectProxyWS();
 
 // Sync tab list on changes
 async function sendTabsUpdate() {

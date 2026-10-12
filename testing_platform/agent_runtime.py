@@ -149,6 +149,52 @@ def build_config(
     return cfg
 
 
+# ── 用例生成专用网关参数（一键生成工作流）────────────────────────────────────
+#: 生成用例用的网关 base_url / model / key —— 可用 ``TESTING_GEN_*`` 覆盖。
+#: 未配时回落平台网关（``DEFAULT_BASE_URL``）+ 调用方传入的 api_key（按项目解析）。
+GEN_BASE_URL = os.environ.get("TESTING_GEN_BASE_URL", DEFAULT_BASE_URL)
+GEN_MODEL = os.environ.get("TESTING_GEN_MODEL", os.environ.get("TESTING_DSH_MODEL", "claude-sonnet-4-6"))
+GEN_API_KEY = os.environ.get("TESTING_GEN_API_KEY", "")
+
+
+class GenerationConfigError(DshRuntimeError):
+    """生成用例的网关参数缺失（无 key / 无 base_url）——显式报错，不静默。"""
+
+
+def build_generation_config(
+    *,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
+    mcp_token: Optional[str] = None,
+    mcp_url: Optional[str] = None,
+    cwd: Optional[str] = None,
+) -> DshConfig:
+    """构建「一键生成用例 / AI 读仓库生成接口」的 dsh 配置。
+
+    优先级：显式入参 > ``TESTING_GEN_*`` 环境变量 > 平台默认。
+    ``api_key`` 通常由调用方按项目 created_by 解析（复用 chat 的 api_key 语义）；
+    解析不到且环境也没配 → 抛 :class:`GenerationConfigError`（生成需密钥，不静默）。
+    ``cwd``：Agent 的工作目录（读仓库生成接口时设为**仓库快照目录**，让 Agent 能直接读代码）。
+    """
+    key = (api_key or GEN_API_KEY or "").strip()
+    if not key:
+        raise GenerationConfigError(
+            "生成需要模型密钥：请配置 TESTING_GEN_API_KEY，或确保项目创建者有可用 API Key"
+        )
+    cfg = DshConfig(
+        api_key=key,
+        base_url=(base_url or GEN_BASE_URL).strip(),
+        model=(model or GEN_MODEL).strip(),
+        mcp_url=mcp_url or DEFAULT_MCP_URL,
+        mcp_token=mcp_token,
+        cwd=cwd or DEFAULT_CWD,
+    )
+    patch_path = write_cordis_patch(mcp_url=cfg.mcp_url, mcp_token=mcp_token)
+    cfg.patches = (str(patch_path),)
+    return cfg
+
+
 # ── notification → SSE event ─────────────────────────────────────────────────
 
 def notification_to_event(notification: Any) -> dict[str, Any]:
@@ -312,9 +358,14 @@ __all__ = [
     "DEFAULT_MCP_URL",
     "DEFAULT_MODEL",
     "DEFAULT_PROFILE",
+    "GEN_API_KEY",
+    "GEN_BASE_URL",
+    "GEN_MODEL",
     "DshConfig",
     "DshRuntimeError",
+    "GenerationConfigError",
     "build_config",
+    "build_generation_config",
     "notification_to_event",
     "run_chat",
     "stream_chat",

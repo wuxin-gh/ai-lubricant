@@ -102,13 +102,149 @@
 `id, code(TP-xxxx), name, description, status(active|archived), version, created_by, created_at, updated_at`
 
 **`mc_test_project_git`**（git 配置，1-N）
-`id, project_id(FK), name(仓库名如 backend), repo_url, ref_type(branch|tag|commit), ref_value, credential_ref(JSONB 凭据引用不存明文), status, created_at`
+`id, project_id(FK), name(仓库名如 backend), repo_url, ref_type(branch|tag|commit), ref_value(可空——分支属于版本), credential_ref(JSONB 凭据引用不存明文), status, created_at`
 
 **`mc_test_project_source`**（源配置）
-`id, project_id(FK), kind(prd|case|code), adapter(builtin|agent) ←A/B轨, adapter_type(excel|word|json|xmind|feishu|dingtalk|zentao|custom), name, config(JSONB), sync_policy(manual|scheduled|webhook), schedule(JSONB), last_synced_at, status, created_at`
+`id, project_id(FK), kind(prd|case|code|openapi), adapter(builtin|agent) ←A/B轨, adapter_type(excel|word|json|xmind|feishu|dingtalk|zentao|custom), name, config(JSONB), sync_policy(manual|scheduled|webhook), schedule(JSONB), last_synced_at, status, created_at`
 
-**`mc_test_project_release`**（版本指针快照）
+**`mc_test_project_release`**（版本指针快照，**deprecated**）
 `id, project_id(FK), version_code(人工填 v1.2), git_tags(JSONB [{git_id,tag}]), prd_versions(JSONB), case_versions(JSONB), note, created_by, created_at`
 
+**`mc_test_project_version`**（版本一等实体）
+`id, project_id(FK), version_code(UNIQUE/项目), name, repos(JSONB [{git_id, ref_type, ref, is_primary, resolved_commit}]), is_initial(首版自动 true), status(draft|graph_built), note, created_by, created_at, updated_at`
+
+## 十一、版本一等实体（2026-10-08 流程修正）
+
+**用户点破的流程错误**：知识图谱应跟**版本**绑定，不是跟项目绑定。
+
+正确流程：
+
+```
+建项目 → 配可用仓库（项目只管"有哪些仓库"）
+       → 建版本（版本去选仓库分支，每仓各自 branch/tag/commit，多仓多选）
+       → 代码 diff → 生成该版本的知识图谱
+```
+
+* **项目**：只管仓库集合（`mc_test_project_git`）——不含分支。
+* **版本**（`mc_test_project_version`）：每仓选各自 ref；`is_primary=true` 的仓是主分支
+  （master/main，代表该版本的生成状态）；首版自动 `is_initial=true`（初始版本必然存在）。
+* **图谱按版本过滤**：`mc_knowledge_anchor/item/edge` 加 `version_id`（进唯一身份）；
+  构建时逐仓 `init_snapshot(ref_override)` → Graphify → `upsert(version_id)`，
+  resolved commit 回写版本行（可复现）。切版本 = 看那个版本的图谱；旧版本保留可查。
+* **用例/缺陷**：加 `module`（分组维度）+ `version_id`（关联版本）。
+* **入口**：侧栏项目选择器下方加「版本」下拉 + 齿轮（版本管理弹框）；项目管理页
+  （项目选择器旁齿轮）收编可用仓库配置 + Git 身份管理。
+
 **与 coding 项目零重合**，全新表；将来 coding 才作子集接入。
+
+
+## 十二、需求主脊（2026-10-09 流程修正）
+
+**用户点破的核心**：知识图谱应以**需求**为中心，而不是以代码为中心。现在图谱是代码
+符号力导向图（function/class/file + 调用边），看不出"这条数据是干啥的、属于哪个需求"。
+
+**同心分层**（从内到外）：
+
+```
+        需求描述 · 业务规则 · 代码 · 测试用例 · bug   ← 最外层（产出）
+                     需求点                        ← 第 3 层
+                      版本                         ← 第 2 层
+                  当前测试项目（平台）              ← 圆心
+```
+
+即 **项目 → 版本 → 需求 → {需求描述/业务规则/代码/用例/场景/接口/bug}**。用例页的
+思维导图也按同一分层显示。**一切挂到需求上，需求是主脊**——每条数据都知道"服务于哪个需求"。
+
+### 数据模型
+
+**`mc_test_requirement`**（需求，主脊）
+`id, code(REQ-xxxx/项目内自增), project_id, version_id(→ mc_test_project_version 归属版本), title, description, acceptance_criteria(JSONB [{text}] 验收标准=可测判据), priority(P0-P3), module(分组), origin(manual|from_doc|from_import), source_ref(JSONB 溯源), status(draft|active|deprecated|archived), version, created_by, created_at, updated_at`
+UNIQUE(project_id, code)；indexes(project_id, version_id, module)。
+
+### 挂接方式（各表加列，非关联表）
+
+`mc_test_case` / `mc_test_scenario` / `mc_test_transport` / `mc_test_bug` 各加
+`requirement_id UUID NULL` → 指向 `mc_test_requirement`。存量行 NULL（=未关联需求）。
+启动期 `_ensure_additive_columns` 自动补列。
+
+### 能力面
+
+* `requirement.create/list/get/update/delete`（update 走**变更门**：change_reason 必填）。
+* **`requirement.trace`**（读）：给一个需求 → 返回它挂的全部产出（用例/场景/接口/缺陷）。
+* **`project.radial_graph`**（读）：一次拉全项目分层数据 → `{project, versions[], requirements[], leaves[]}`，
+  供图谱页同心圆渲染。
+
+### 前端
+
+* **图谱页**：默认「需求图」（径向同心分层，`@xyflow/react` 手算极坐标：版本圈 r1 →
+  需求圈 r2 → 产出圈 r3）；保留「代码图」（力导向）作为可选视图。
+* **用例页**：视图切换（列表 / 思维导图），思维导图复用同一径向组件（项目→版本→需求→用例）。
+* **需求页**（`/testing/requirements`）：列表（按 module 分组 + 版本过滤）+ 新建/编辑弹框 +
+  详情抽屉（`requirement.trace`）。
+* 用例/场景/接口/缺陷的编辑弹框加「关联需求」下拉。
+
+
+## 十三、代码图谱 / 接口生成 / 分支（2026-10-09 澄清）
+
+### 代码图谱 = 挂版本（不挂需求）
+
+**澄清**：代码图谱（Graphify AST 抽取的锚点/条目/边）**归属版本**（`version_id`），
+**不挂需求**。这样"构建时不知道构建的是啥"有了答案：**它属于某个版本**——是"这个版本
+的代码里有什么"。需求是后加的意图层，通过**同版本**看到该版本的代码图谱。
+
+- **没有需求也能构建**（先有代码、后有需求是常态）。
+- 需求 → 版本 → 代码图谱：需求经 `version_id` **间接**关联到代码图谱，不需给锚点加
+  `requirement_id`。
+- 若将来要"需求↔代码符号"的精确映射，另建映射表由 AI 按需补（本轮不做）。
+
+### 「构建代码图谱」入口
+
+- 命名：**构建代码图谱**（不再叫"构建图谱"——那是知识图谱的歧义）。
+- 位置：从「版本管理弹框」**移到「知识图谱」页**（按钮针对**当前版本**）。
+- **可重复构建**：`project.version.build_graph` 逐仓 `init_snapshot` → Graphify →
+  `upsert(version_id)`，upsert 幂等（同锚点重复构建 = 更新），可多次重跑。
+
+### 「从仓库导入接口」= AI 读仓库生成
+
+**纠正**：不是"确定性扫描 + AI 补 description"，而是 **AI 读仓库为主体**。
+
+- 新方法 `transport.generate_from_repo`（execute，异步）：`init_snapshot` → 把 Agent
+  的**工作目录设为快照目录**（Agent 直接读代码）→ 驱动 Agent 读源码理解对外 HTTP
+  接口 → 经 MCP `transport.create/update` 落库（code 幂等）。
+- 方法论提示词：`testing_platform/prompts/interface_generation.md`。
+- 前端 `repo-import-dialog.tsx` 改为「AI 读仓库生成」（选当前版本 + 额外要求 →
+  轮询 `workflow.get`）。
+- OpenAPI 规格文件导入（`transport.import_openapi`）**保留**，作为独立的「以接口方式」
+  入口（用户：接口有"手工/规格"和"AI 读仓库"两种来源）。
+- `transport.import_from_repo`（确定性扫描器）保留为能力面方法，前端不再主推。
+
+### 远端分支下拉（修 "couldn't find remote ref main"）
+
+**根因**：版本仓库项的 `ref` 被硬编码兜底 `"main"`，远端默认分支是 `master` 时
+`git fetch origin main` 报 128。三处硬编码：`_normalize_version_repos`（`git.ref_value or "main"`）、
+前端表单（`git.ref_value || "main"`）、`_detect_default_branch` 兜底。
+
+**修法**：
+- 后端 `_normalize_version_repos` **不再兜底 "main"**——留空则 `init_snapshot`
+  探测远端默认分支。
+- 新读方法 `project.git.branches`（`git ls-remote --heads` + `--symref HEAD`）→
+  版本表单分支改成**远端真实分支下拉**，默认选远端默认分支。用户选的永远是远端存在的 ref。
+
+### ref 自愈（修存量脏数据）
+
+上两条只防"以后不再产生脏 ref"。**库里已有的脏 ref**（版本行 `repos` JSONB 里存着
+`main`、远端却是 `master`）仍会让 `git fetch origin main` 报 128。`init_snapshot`
+加自愈：
+
+- 拉 fast 前先 `ls-remote --heads --tags <url> <ref>` 校验 ref 真在远端；不在
+  （且非 sha 形态）→ 探测远端默认分支替换。
+- fetch 仍报 "couldn't find remote ref"（TOCTOU / 服务端差异）→ 再探一次默认分支重试。
+- 返回 `ref_corrected=True` + `requested_ref`；`project.version.build_graph` 据此把
+  **纠正后的 ref 写回版本行**——一次修好，之后 `ls-remote` 校验恒过。
+
+> ⚠️ 后端代码改动需**重启 Python 服务**才生效（dsh 子进程、FastAPI 进程都加载的是
+> 改动前的模块）。改了不重启 = 跑的还是会 128 的旧逻辑。
+
+
+
 

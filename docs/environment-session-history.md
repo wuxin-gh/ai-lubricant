@@ -96,6 +96,13 @@ sha256(type | phase | event_kind | created_at秒 | text[:500]
 （`max(400, stored_lines + 400)`）——两次轮询之间文件若长出超过余量的行数，中间
 那段就不会被跳过。`head` 在「读到的行数 < 窗口」时置 true（文件头已进窗口）。
 
+**窗口变大的副作用**：窗口随已存增长，就会把**更早的行**也新捞进窗口——它们是
+「更早的历史」，不是新输出。`before`/`after` 的切分**必须对 tail 也生效**（不能只给
+history）：按新条目在合并结果里相对已存区间的位置切开，左端归 `before`、右端归
+`after`。曾经 tail 分支把 `added` 整个塞进 `after`，前端轮询按增量追加到列表尾部 →
+每 2.5s 堆一段旧记录，几百条后 `reduceItems` + 重组件把详情页拖死。前端轮询只读
+`after`（忽略 `before`，那些条目已按正确位置入库，上翻 `loadOlder` 自然看得到）。
+
 ## 接口
 
 | 路由 | 作用 |
@@ -173,6 +180,9 @@ sha256(type | phase | event_kind | created_at秒 | text[:500]
 
 ## 已废弃字段（只写不读，不再写）
 
-`Task.mode_capability_snapshot`、`Task.environment_snapshot`（列留空无害）、
 `CreateTaskReq.model_whitelist`（由 `models` 同源派生）、`AdoptSessionReq.mode`
 （改为从账本读）。**`mode_label` 仍在用，不删。**
+
+`Task.mode_capability_snapshot`、`Task.environment_snapshot`、`Task.workspace_metadata`、
+`Task.workspace_source_task_id`、`Task.log_store` 已彻底删除（列 + DTO + 引用），
+不再保留空列。

@@ -8,6 +8,7 @@ task's — that is what makes the shared checkout durable past any single task.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import uuid
@@ -197,12 +198,41 @@ def _ext_env_kwargs(user_uuid, **overrides):
 
 
 @pytest.mark.asyncio
-async def test_external_env_emits_external_tags(tortoise_db):
-    """An external-path env points the node at the adopted directory directly.
+async def test_external_env_created_task_cuts_worktree_from_imported_checkout(tortoise_db):
+    """An ACTIVE task on an imported env cuts a worktree from the operator's tree.
 
-    No credential is rewritten: the tree already exists and carries its own git
-    state, so there is nothing to clone and no token to mint. The tags are what
-    the node's external-workdir code reads off the session spec.
+    Whether to cut is decided by the SESSION SOURCE, not the env mode: a task the
+    user creates gets an isolated worktree, while an adopted (synced) session
+    keeps its original working dir. For an imported env the shared checkout IS the
+    operator's directory, so the node cuts the worktree from it — no clone, and no
+    credential is minted (the tree already has its own git state).
+    """
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(**_ext_env_kwargs(uuid.UUID(user_id)))
+    task = _task()  # no source_editor_session_id → created, not adopted
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "worktree"
+    assert tags["env_id"] == str(env.id)
+    # The imported checkout is the shared checkout the worktree is cut from.
+    assert tags["external_workdir"] == "/home/op/my-checkout"
+    # No credential: the operator's tree carries its own git state.
+    assert req["repo"]["repo_url"] == "https://github.com/o/r.git"
+
+
+@pytest.mark.asyncio
+async def test_external_env_adopted_session_keeps_original_dir(tortoise_db):
+    """An ADOPTED session on an imported env must NOT cut a worktree.
+
+    "同步为任务" reuses the node's original session, so its working directory must
+    stay exactly where it was. The adopted marker is ``source_editor_session_id``.
     """
     user_id = str(uuid.uuid4())
     from user_platform.models_environment import TaskEnvironment
@@ -210,6 +240,7 @@ async def test_external_env_emits_external_tags(tortoise_db):
     env = await TaskEnvironment.create(**_ext_env_kwargs(uuid.UUID(user_id)))
     task = _task()
     task.user_id = uuid.UUID(user_id)
+    task.source_editor_session_id = "editor-sess-1"  # adopted
     task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
     service = TaskService()
     req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
@@ -219,10 +250,38 @@ async def test_external_env_emits_external_tags(tortoise_db):
     assert tags["workspace_mode"] == "external"
     assert tags["env_id"] == str(env.id)
     assert tags["external_workdir"] == "/home/op/my-checkout"
-    # The repo URL is left untouched: the node must NOT be handed a credential
-    # it has no reason to use, and an old node that ignores the tag would clone
-    # with whatever the task came with — which is correct for a fallback.
-    assert req["repo"]["repo_url"] == "https://github.com/o/r.git"
+
+
+@pytest.mark.asyncio
+async def test_external_env_windows_virtual_path_is_normalized(tortoise_db):
+    """A Windows external_path is dispatched in native form, not the virtual one.
+
+    The env page and the file browser store ``external_path`` in the virtual form
+    (``/D:/code/x``). The node decides whether to adopt with ``filepath.IsAbs``,
+    which on Windows is FALSE for that form — so the tag was silently ignored and
+    the session fell back to a per-task clone (the "session pulls the repo again"
+    bug). Dispatch must strip the virtual slash.
+    """
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        **_ext_env_kwargs(uuid.UUID(user_id), external_path="/D:/code/ai-lubricant")
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    # A created task on an imported env → worktree cut from the native path.
+    assert tags["workspace_mode"] == "worktree"
+    # Native form: the node accepts it, so the session adopts the directory
+    # instead of cloning.
+    assert tags["external_workdir"] == "D:/code/ai-lubricant"
+    assert not tags["external_workdir"].startswith("/")
 
 
 @pytest.mark.asyncio
@@ -244,28 +303,182 @@ async def test_external_env_disabled_refuses(tortoise_db):
 
 
 @pytest.mark.asyncio
-async def test_external_env_with_worktree_mode_is_conflict(tortoise_db):
-    """external_path + workspace_mode=worktree cannot coexist.
+async def test_external_path_wins_over_worktree_mode(tortoise_db):
+    """``external_path`` is the code directory; the mode label is not re-read here.
 
-    worktree would have to fetch into the operator's tree — the one thing
-    adoption promises not to do. This row shape is refused at creation too;
-    this test guards the dispatch path against a hand-edited row.
+    A row that somehow carries both ``external_path`` and ``workspace_mode=
+    "worktree"`` is refused at creation. If one exists (hand-edited / legacy),
+    dispatch must not blow up: the path is the fixed fact, so the task cuts its
+    worktree from that directory and clones nothing.
     """
     user_id = str(uuid.uuid4())
     from user_platform.models_environment import TaskEnvironment
 
     env = await TaskEnvironment.create(
-        **_ext_env_kwargs(
-            uuid.UUID(user_id), workspace_mode="worktree",
-        )
+        **_ext_env_kwargs(uuid.UUID(user_id), workspace_mode="worktree")
     )
     task = _task()
     task.user_id = uuid.UUID(user_id)
     task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
     service = TaskService()
     req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
-    with pytest.raises(ValueError, match="environment_worktree_external_conflict"):
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "worktree"
+    assert tags["external_workdir"] == "/home/op/my-checkout"
+    # The operator's tree carries its own git state — no credential minted.
+    assert req["repo"]["repo_url"] == "https://github.com/o/r.git"
+
+
+@pytest.mark.asyncio
+async def test_external_env_create_worktree_false_runs_in_place(tortoise_db):
+    """「创建 worktree」关掉：导入环境不切，直接在操作者的目录里跑。"""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(**_ext_env_kwargs(uuid.UUID(user_id)))
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id), "create_worktree": False}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "external"
+    assert tags["env_id"] == str(env.id)
+    assert tags["external_workdir"] == "/home/op/my-checkout"
+
+
+@pytest.mark.asyncio
+async def test_worktree_env_create_worktree_false_falls_back_to_task_clone(tortoise_db):
+    """「创建 worktree」关掉且环境是托管 clone：不碰共享检出，任务自己 clone
+    （历史行为）——不设任何 workspace 标签。"""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        project_id=PROJECT_ID, name="env", workspace_mode="worktree",
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id), "create_worktree": False}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+    assert "_session_tags" not in req
+
+
+@pytest.mark.asyncio
+async def test_synced_session_ignores_create_worktree_true(tortoise_db):
+    """同步会话不受开关影响：勾了也照样不切（原会话目录必须保持不变）。"""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(**_ext_env_kwargs(uuid.UUID(user_id)))
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.source_editor_session_id = "editor-sess-1"  # adopted
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id), "create_worktree": True}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    await service._apply_environment_workspace(req, task)
+
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "external"
+
+
+@pytest.mark.asyncio
+async def test_provisioning_env_refuses_dispatch(tortoise_db):
+    """A provisioning (clone in flight) env refuses dispatch — the clone belongs
+    to the env side, and the node only cuts worktrees (no on-demand clone)."""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        project_id=PROJECT_ID, name="env",
+        workspace_mode="worktree", provision_state="provisioning",
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    with pytest.raises(ValueError, match="environment_provisioning"):
         await service._apply_environment_workspace(req, task)
+
+
+@pytest.mark.asyncio
+async def test_failed_provision_env_refuses_dispatch(tortoise_db):
+    """A failed env refuses dispatch with its own code — the environment page is
+    where the failure is surfaced and retried, not the task path."""
+    user_id = str(uuid.uuid4())
+    from user_platform.models_environment import TaskEnvironment
+
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        project_id=PROJECT_ID, name="env",
+        workspace_mode="worktree", provision_state="failed",
+        provision_error="clone timeout",
+    )
+    task = _task()
+    task.user_id = uuid.UUID(user_id)
+    task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
+    with pytest.raises(ValueError, match="environment_provision_failed"):
+        await service._apply_environment_workspace(req, task)
+
+
+@pytest.mark.asyncio
+async def test_provision_retry_resets_state_and_runs(tortoise_db, monkeypatch):
+    """The env-page retry rebuilds the clone plan from the row and reruns it."""
+    from user_platform import environment_service as env_service
+    from user_platform.models_environment import TaskEnvironment
+    from user_platform.models_git import GitIdentity
+    from user_platform.models_project import Project
+
+    user_id = str(uuid.uuid4())
+    identity = await GitIdentity.create(
+        id=uuid.uuid4(), user_id=uuid.UUID(user_id), platform="github", access_token="ghp_tok"
+    )
+    project = await Project.create(
+        id=PROJECT_ID, user_id=uuid.UUID(user_id), name="proj", platform="github",
+        repo_url="https://github.com/o/r.git", branch="main", git_identity_id=identity.id,
+    )
+    env = await TaskEnvironment.create(
+        id=ENV_ID, user_id=uuid.UUID(user_id), node_id="node-1",
+        project_id=project.id, name="env",
+        workspace_mode="worktree", provision_state="failed",
+        provision_error="clone timeout",
+    )
+
+    calls: list[tuple] = []
+
+    async def _manage(node, env_id, action, *, git=None, target_path=""):
+        calls.append((node, env_id, action, git, target_path))
+        return {}
+
+    monkeypatch.setattr("user_platform.nodes_service.nodes_service.manage_environment", _manage)
+    monkeypatch.setattr(task_service_module, "_git_proxy_origin", lambda: ORIGIN)
+    monkeypatch.setattr(task_service_module, "_git_proxy_control_token", lambda: CONTROL_TOKEN)
+
+    result = await env_service.provision_environment(user_id, str(env.id))
+    assert result["provision_state"] == "provisioning"
+    # The background task runs the clone with the row-derived plan.
+    for _ in range(50):
+        if calls:
+            break
+        await asyncio.sleep(0.02)
+    assert len(calls) == 1
+    node, env_id, action, git, target_path = calls[0]
+    assert node == "node-1" and env_id == str(env.id) and action == "create"
+    assert f"{env.id}.main.rw." in git["url"]  # environment-scoped signed URL
+    assert git["branch"] == "main"
+    assert target_path == ""  # worktree mode → node's envRepoDir
 
 
 async def _fake_team_id(_user_id: str) -> str:
@@ -365,11 +578,15 @@ async def test_dispatch_sync_failure_does_not_block(tortoise_db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fresh_env_clones_into_chosen_dir(tortoise_db):
-    """新建：目录由我们 clone 出来，所以需要环境级凭据和 fresh 标签。
+async def test_fresh_env_cuts_worktree_from_its_dir(tortoise_db):
+    """A fresh env carries external_path → the task cuts from it, clones nothing.
 
-    导入（external）不 clone、不给凭据——树已经在那儿；新建正相反，凭据就是
-    为这一份全新检出服务的。这条测试锁住两者在派发层的关键差异。
+    Under the unified model the code directory is a fact of the environment row
+    (``external_path``), regardless of how it got there. ``fresh`` and
+    ``external`` differ only at environment CREATION (platform clone vs operator's
+    tree); at task dispatch both are "cut a worktree from this directory." So the
+    fresh tag is gone — a new task gets ``workspace_mode=worktree`` + the path, and
+    no clone credential is minted (the clone is env-creation's job, not the task's).
     """
     user_id = str(uuid.uuid4())
     from user_platform.models_environment import TaskEnvironment
@@ -391,35 +608,18 @@ async def test_fresh_env_clones_into_chosen_dir(tortoise_db):
     task = _task()
     task.user_id = uuid.UUID(user_id)
     task.config_snapshot = {"env_mode": "shared", "env_id": str(env.id)}
+    service = TaskService()
+    req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
 
-    class _Query:
-        def __init__(self, row):
-            self._row = row
+    await service._apply_environment_workspace(req, task)
 
-        async def first(self):
-            return self._row
-
-    binding = SimpleNamespace(git_identity_id=identity.id, project_id=project.id)
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        monkeypatch.setattr(
-            task_service_module.ProjectTask, "filter",
-            lambda **kw: SimpleNamespace(order_by=lambda _f: _Query(binding)),
-        )
-        service = TaskService()
-        req = {"repo": {"repo_url": "https://github.com/o/r.git"}, "extra": {}}
-
-        await service._apply_environment_workspace(req, task)
-
-        tags = req["_session_tags"]
-        assert tags["workspace_mode"] == "fresh"
-        assert tags["env_id"] == str(env.id)
-        assert tags["external_workdir"] == "/home/op/new-project"
-        # 新建要 clone，所以必须拿到环境级凭据；导入则恰恰不需要。
-        assert f"{env.id}.main.rw." in req["repo"]["repo_url"]
-        assert "token" not in req["repo"]
-    finally:
-        monkeypatch.undo()
+    tags = req["_session_tags"]
+    assert tags["workspace_mode"] == "worktree"
+    assert tags["env_id"] == str(env.id)
+    assert tags["external_workdir"] == "/home/op/new-project"
+    # external_path present → the clone is env-creation's job; the task clones
+    # nothing, so no environment-scoped credential is minted.
+    assert req["repo"]["repo_url"] == "https://github.com/o/r.git"
 
 
 def test_isolation_is_derived_from_the_directory():

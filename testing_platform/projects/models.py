@@ -14,9 +14,10 @@ Tables (defined verbatim in ``docs/ai-testing-platform/test-project-definition.m
 表      说明
 ======  ==========================================================
 ``mc_test_project``          测试项目（项目容器，全维度）
-``mc_test_project_git``      git 配置（1-N，URL/branch|tag|commit/凭据引用）
+``mc_test_project_git``      git 配置（1-N，URL/凭据引用）
 ``mc_test_project_source``   源配置（A/B 轨适配器 + 同步策略）
-``mc_test_project_release``  版本指针快照（人工版本号 + 各源版本指针）
+``mc_test_project_release``  版本指针快照（**deprecated** → version）
+``mc_test_project_version``  版本一等实体（仓库分支选择 + 图谱按版本过滤）
 ======  ==========================================================
 
 Conventions follow ``testing_platform/knowledge/models.py``:
@@ -99,10 +100,27 @@ DDL = [
         UNIQUE (project_id, version_code)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_project_version (
+        id           UUID PRIMARY KEY,
+        project_id   UUID         NOT NULL,
+        version_code VARCHAR(64)  NOT NULL,
+        name         VARCHAR(128),
+        repos        JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        is_initial   BOOLEAN      NOT NULL DEFAULT false,
+        status       VARCHAR(16)  NOT NULL DEFAULT 'draft',
+        note         TEXT,
+        created_by   UUID,
+        created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        UNIQUE (project_id, version_code)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_test_project_git_project    ON mc_test_project_git(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_project_source_project ON mc_test_project_source(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_project_source_kind    ON mc_test_project_source(kind)",
     "CREATE INDEX IF NOT EXISTS idx_test_project_release_project ON mc_test_project_release(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_project_version_project ON mc_test_project_version(project_id)",
 ]
 
 #: ``mc_test_project.status``
@@ -116,7 +134,7 @@ GIT_STATUSES: tuple[str, ...] = ("active", "paused", "archived")
 SOURCE_STATUSES: tuple[str, ...] = ("active", "paused", "archived")
 
 #: ``mc_test_project_source.kind`` — 源性质（与 mc_knowledge_source.kind 解耦）
-SOURCE_KINDS: tuple[str, ...] = ("prd", "case", "code")
+SOURCE_KINDS: tuple[str, ...] = ("prd", "case", "code", "openapi")
 
 #: ``mc_test_project_source.adapter`` — A 轨 builtin / B 轨 agent
 SOURCE_ADAPTERS: tuple[str, ...] = ("builtin", "agent")
@@ -196,7 +214,13 @@ class TestProjectSource(Model):
 
 
 class TestProjectRelease(Model):
-    """版本指针快照（人工版本号 + 各源版本指针，支持 release 间 diff）。"""
+    """版本指针快照（**deprecated**：新流程用 :class:`TestProjectVersion`）。
+
+    历史语义：打版本时把各源“当前指针”（git 分支名 / 数据源 content_hash）
+    冻结成 JSONB 数组，供 ``project.release.diff`` 增量测试用。存的是**分支名
+    而非 commit**，不可复现——新版本实体记录每仓 resolved commit，图谱按
+    版本过滤。表与方法保留，供存量数据兼容。
+    """
 
     id = fields.UUIDField(pk=True)
     project_id = fields.UUIDField()
@@ -211,6 +235,50 @@ class TestProjectRelease(Model):
     class Meta:
         app = "testing_platform"
         table = "mc_test_project_release"
+        unique_together = (("project_id", "version_code"),)
+        indexes = (("project_id",),)
+
+
+#: ``mc_test_project_version.status`` 版本状态机
+#: ``draft``——只配了仓库/分支，未构建图谱；``graph_built``——已生成版本知识图谱
+VERSION_STATUSES: tuple[str, ...] = ("draft", "graph_built")
+
+#: ``mc_test_project_version.repos[]`` 单仓项字段说明
+#: ``git_id``（关联 mc_test_project_git）、``ref_type``（branch|tag|commit）、
+#: ``ref``（分支名/tag/commit sha）、``is_primary``（主分支标记，最多一项）、
+#: ``resolved_commit``（构建图谱时解析出的 commit sha，可空）
+VERSION_REPO_FIELDS: tuple[str, ...] = ("git_id", "ref_type", "ref", "is_primary", "resolved_commit")
+
+
+class TestProjectVersion(Model):
+    """测试项目版本（一等实体）——**知识图谱按版本生成与过滤**。
+
+    流程（test-project-definition 修正版）：建项目 → 配可用仓库 → **建版本**。
+    项目只管“有哪些仓库”；版本去选仓库的分支（每仓各自 ref，多仓多选），
+    形成代码 diff → 生成该版本的知识图谱（``status=graph_built``）。
+
+    - ``repos``      ``[{"git_id","ref_type","ref","is_primary","resolved_commit"}]``
+      ``is_primary=true`` 的仓是主分支（master/main，代表该版本的生成状态）。
+    - ``is_initial`` 首个版本自动置 true（初始版本必然存在）。
+    - 知识表 ``mc_knowledge_anchor/item/edge.version_id`` 指向本表——
+      图谱查询按版本过滤，旧版本图谱保留可查。
+    """
+
+    id = fields.UUIDField(pk=True)
+    project_id = fields.UUIDField()
+    version_code = fields.CharField(max_length=64)  # v1.2
+    name = fields.CharField(max_length=128, null=True)
+    repos = fields.JSONField(default=list)  # 见 VERSION_REPO_FIELDS
+    is_initial = fields.BooleanField(default=False)
+    status = fields.CharField(max_length=16, default="draft")
+    note = fields.TextField(null=True)
+    created_by = fields.UUIDField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_project_version"
         unique_together = (("project_id", "version_code"),)
         indexes = (("project_id",),)
 

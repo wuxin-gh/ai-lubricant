@@ -136,15 +136,11 @@ class AssignIssueReq(BaseModel):
     sub_type: str | None = None
     task_type: str | None = None
     branch: str | None = None
-    skill_ids: list[str] | None = None
     parent_api_key_id: int | None = None
     usage_limit: dict | None = None
     expires_at: float | None = None
     expected_client_id: str | None = None
     bootstrap_content: str | None = None
-    skill_config: list[dict] | None = None
-    mcp_config: list[dict] | None = None
-    plugin_config: list[dict] | None = None
 
 
 class ConfirmIssueReq(BaseModel):

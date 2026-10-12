@@ -66,8 +66,8 @@ TRIAGE_OUTCOMES: dict[str, TriageOutcome] = {
         kind="product_bug",
         action=ACTION_CREATE_BUG,
         counts_as_failure=True,  # 真失败——建 bug
-        target="issue",
-        label="产品缺陷（断言合理但系统行为不符）→ 建 ProjectIssue(issue_type=bug)",
+        target="bug",
+        label="产品缺陷（断言合理但系统行为不符）→ 建测试域缺陷（mc_test_bug）",
     ),
     "case_outdated": TriageOutcome(
         kind="case_outdated",
@@ -195,7 +195,7 @@ def compute_fingerprint(
         ``run_scenario_id`` 是**调用上下文**（来源执行行），**不参与哈希**——
         否则跨 run 去重失效（同一场景多次执行会产生不同 run_scenario_id，
         若混入哈希则每次都判为新 bug，与"归并到同一 bug"的语义矛盾）。
-        来源执行记录在 :class:`~testing_platform.defects.models.TestBugExt`
+        来源执行记录在 :class:`~testing_platform.defects.models.TestBug`
         的 ``from_run_scenario_id`` 字段，与指纹分离。指纹须**跨 run 稳定**。
 
     Args:
@@ -205,7 +205,7 @@ def compute_fingerprint(
         response_diff: 响应 diff（断言库产出，dict/list/str 皆可）。
 
     Returns:
-        sha256 hex（64 字符）——与 ``mc_test_bug_ext.fingerprint`` 列宽对齐。
+        sha256 hex（64 字符）——与 ``mc_test_bug.fingerprint`` 列宽对齐。
     """
     payload = "|".join(
         (

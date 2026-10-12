@@ -61,6 +61,14 @@ ENV_RESOURCE_KINDS = (ENV_RESOURCE_SKILL, ENV_RESOURCE_MCP, ENV_RESOURCE_PLUGIN)
 # feature simply ignores the tag it does not know.
 WORKSPACE_MODE_SHARED = "shared"
 WORKSPACE_MODE_WORKTREE = "worktree"
+
+# ── provision_state：平台管理的代码目录（clone）备好了没有 ────────────────────
+# clone 属于**建环境**这一侧（异步跑、页面可见、失败可重试）；任务派发只切
+# worktree 不 clone，非 ready 的环境直接拒——环境没备好就不该接任务。
+PROVISION_READY = "ready"
+PROVISION_PROVISIONING = "provisioning"
+PROVISION_FAILED = "failed"
+PROVISION_STATES = (PROVISION_READY, PROVISION_PROVISIONING, PROVISION_FAILED)
 WORKSPACE_MODE_EXTERNAL = "external"
 # 「新建」：目录是全新的，由节点 clone 到用户指定的路径。与 ``external``（导入 =
 # 用节点上已有的目录）构成同一个概念的两面——见 :func:`resolve_isolated`。
@@ -94,7 +102,9 @@ def resolve_isolated(workspace_mode: str) -> bool:
 # Editor providers an environment can be built for. Mirrors the node runtime's
 # runner set; an environment is "one editor's landing on one node", so this is
 # what decides which CLI actually runs and which config paths it reads.
-ENV_PROVIDERS = ("claude", "codex", "opencode")
+# 与节点 runner 集合一致（nodes/runtime/javascript/src/runners）与前端
+# SUPPORTED_EDITORS（nodes/types.ts）同口径——少一个就会让该编辑器的环境建不出来。
+ENV_PROVIDERS = ("claude", "codex", "gemini", "opencode", "cursor", "dsh")
 
 
 class TaskEnvironment(Model):
@@ -168,6 +178,16 @@ class TaskEnvironment(Model):
     # Per-environment init commands (dependency links, config copies). Run once
     # when the working tree is first prepared; see the plan doc §5.
     init_commands = fields.JSONField(default=list)
+    # 平台管理的代码目录（worktree 模式的 envs/<id>/repo、fresh 模式的 external_path
+    # clone）备好了没有。clone 是**建环境**这一侧的事、异步跑：
+    #   provisioning — clone 在途（建环境后、重试后）
+    #   ready        — 目录可用（external/shared 没有可准备的，建好即 ready）
+    #   failed       — clone 失败，原因在 provision_error，可重试
+    # 派发闸门按它判定：非 ready 的环境不接任务（节点只切不 clone，见
+    # prepareWorktree）——clone 属于环境，任务路径不再兜底。
+    provision_state = fields.CharField(max_length=16, default="ready")
+    provision_error = fields.TextField(null=True)
+    provisioned_at = fields.DatetimeField(null=True)
     # Bumped on every resource-set edit. The node reports back the revision it
     # last synced so the page can say "配置已改，待同步".
     revision = fields.BigIntField(default=0)
@@ -176,6 +196,11 @@ class TaskEnvironment(Model):
     # Last sync error text (redacted), surfaced on the environment page so a
     # failed install is visible instead of silently missing.
     last_sync_error = fields.TextField(null=True)
+    # 本环境的会话后台同步间隔（秒）。NULL = 跟随全局默认
+    # （``settings.env_session_sync_interval``）；0 = 本环境关闭定时同步；
+    # >0 = 本环境专用间隔（覆盖全局）。纯显示副本的对账节奏，改动立即生效，
+    # 不影响节点、不影响手动「同步数据」按钮。
+    session_sync_interval = fields.IntField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 

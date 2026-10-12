@@ -49,9 +49,13 @@ except Exception:  # pragma: no cover - 引擎未初始化时降级（解耦，�
 
 
 # ── 常量（对齐 07 / 01 §4.2）─────────────────────────────────────
-#: 07 §2.2 规则 7：步骤类型 10 种枚举（01 §4.2）
+#: 07 §2.2 规则 7：步骤类型枚举（含 AI/agent 步骤，执行侧先占位）
 STEP_TYPES: frozenset[str] = frozenset(
-    {"request", "page", "android", "ios", "wait", "script", "check", "sql", "ws", "custom"}
+    {
+        "request", "page", "android", "ios", "wait", "script", "check",
+        "sql", "ws", "custom",
+        "ai_judge", "agent_action", "agent_workflow",
+    }
 )
 
 #: 07 §4 A4 / §2.2 规则 9：自定义工具白名单前缀（custom:xxx 属框架自定义工具）

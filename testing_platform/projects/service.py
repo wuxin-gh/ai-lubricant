@@ -23,10 +23,12 @@ from .models import (
     SOURCE_KINDS,
     SOURCE_STATUSES,
     SOURCE_SYNC_POLICIES,
+    VERSION_STATUSES,
     TestProject,
     TestProjectGit,
     TestProjectRelease,
     TestProjectSource,
+    TestProjectVersion,
 )
 
 PROJECT_CODE_PREFIX = "TP-"
@@ -266,12 +268,16 @@ async def create_git(
     project_id: Any,
     name: str,
     repo_url: str,
-    ref_value: str,
+    ref_value: Optional[str] = None,
     ref_type: str = "branch",
     credential_ref: Optional[Mapping[str, Any]] = None,
     status: str = "active",
 ) -> TestProjectGit:
-    """配 git 仓库（1-N）。``credential_ref`` 是引用（不存明文）。"""
+    """配 git 仓库（1-N）。``credential_ref`` 是引用（不存明文）。
+
+    ``ref_value`` 可选——**分支属于版本**，不属仓库配置；留空时快照层
+    自动探测远端默认分支（``git_source._detect_default_branch``）。
+    """
     if not name:
         raise ProjectValidationError("git name 必填")
     if not repo_url:
@@ -285,7 +291,7 @@ async def create_git(
         name=str(name),
         repo_url=str(repo_url),
         ref_type=_validate_enum(ref_type, GIT_REF_TYPES, field="ref_type", required=False) or "branch",
-        ref_value=str(ref_value or "main"),
+        ref_value=str(ref_value or ""),
         credential_ref=dict(credential_ref or {}),
         status=_validate_enum(status, GIT_STATUSES, field="status", required=False) or "active",
     )
@@ -453,7 +459,139 @@ async def mark_source_synced(
     return source
 
 
-# ── 版本指针快照（release）───────────────────────────────────────
+# ── 版本（一等实体）─────────────────────────────────────────────
+async def _normalize_version_repos(
+    repos: Optional[Sequence[Mapping[str, Any]]], *, project_id: Any
+) -> list[dict[str, Any]]:
+    """版本仓库项归一：校验 git_id 属于本项目、ref_type 枚举、is_primary 至多一项。
+
+    每仓各自选 ref（branch/tag/commit），多仓多选；``is_primary=true`` 的仓是
+    主分支（master/main，代表该版本的生成状态），至多一项，缺省落在首个仓。
+    """
+    if not repos:
+        return []
+    if not isinstance(repos, Sequence) or isinstance(repos, (str, bytes)):
+        raise ProjectValidationError("repos 必须是数组")
+    pid = _as_uuid(project_id, field="project_id")
+    # 一次性取本项目全部 git 行，用于校验归属（避免逐项 await 查询）
+    owned = {str(g.id): g for g in await list_gits(pid)}
+    out: list[dict[str, Any]] = []
+    seen_git_ids: set[str] = set()
+    for raw in repos:
+        if not isinstance(raw, Mapping):
+            continue
+        git_id = raw.get("git_id")
+        if not git_id:
+            raise ProjectValidationError("repos[].git_id 必填")
+        gid = str(git_id)
+        git = owned.get(gid)
+        if git is None:
+            raise ProjectValidationError(f"repos[].git_id 不属于本项目：{gid}")
+        if gid in seen_git_ids:
+            raise ProjectValidationError(f"repos[].git_id 重复：{gid}")
+        seen_git_ids.add(gid)
+        ref_type = _validate_enum(
+            raw.get("ref_type") or "branch", GIT_REF_TYPES, field="repos[].ref_type", required=False
+        ) or "branch"
+        ref = str(raw.get("ref") or "").strip()
+        # ref 留空**不兜底 "main"**——硬编码 main 会在远端默认分支是 master 时
+        # 让 ``git fetch origin main`` 报 128（couldn't find remote ref main）。
+        # 留空则 ``init_snapshot`` 探测远端默认分支（``_detect_default_branch``）。
+        out.append({
+            "git_id": gid,
+            "ref_type": ref_type,
+            "ref": ref,
+            "is_primary": bool(raw.get("is_primary")),
+            "resolved_commit": str(raw.get("resolved_commit") or "") or None,
+        })
+    primaries = [r for r in out if r["is_primary"]]
+    if len(primaries) > 1:
+        raise ProjectValidationError("is_primary 至多一项")
+    if out and not primaries:
+        out[0]["is_primary"] = True
+    return out
+
+
+async def create_version(
+    *,
+    project_id: Any,
+    version_code: str,
+    name: Optional[str] = None,
+    repos: Optional[Sequence[Mapping[str, Any]]] = None,
+    note: Optional[str] = None,
+    created_by: Any = None,
+) -> TestProjectVersion:
+    """建版本（一等实体）。首个版本自动 ``is_initial=true``。"""
+    if not version_code:
+        raise ProjectValidationError("version_code 必填")
+    pid = _as_uuid(project_id, field="project_id")
+    exists = await TestProjectVersion.filter(project_id=pid, version_code=str(version_code)).exists()
+    if exists:
+        raise ProjectValidationError(f"该项目下 version_code 已存在：{version_code!r}")
+    normalized = await _normalize_version_repos(repos, project_id=pid)
+    is_initial = not await TestProjectVersion.filter(project_id=pid).exists()
+    if is_initial and normalized:
+        normalized[0]["is_primary"] = True
+    return await TestProjectVersion.create(
+        project_id=pid,
+        version_code=str(version_code),
+        name=name,
+        repos=normalized,
+        is_initial=is_initial,
+        status="draft",
+        note=note,
+        created_by=_maybe_uuid(created_by, field="created_by"),
+    )
+
+
+async def get_version(version_id: Any) -> TestProjectVersion:
+    try:
+        return await TestProjectVersion.get(id=_as_uuid(version_id, field="version_id"))
+    except DoesNotExist:
+        raise ProjectNotFoundError(f"version 不存在：{version_id!r}") from None
+
+
+async def list_versions(project_id: Any) -> list[TestProjectVersion]:
+    return await TestProjectVersion.filter(
+        project_id=_as_uuid(project_id, field="project_id")
+    ).order_by("created_at")
+
+
+async def update_version(
+    version_id: Any,
+    *,
+    name: Optional[str] = None,
+    repos: Optional[Sequence[Mapping[str, Any]]] = None,
+    note: Optional[str] = None,
+    status: Optional[str] = None,
+    change_reason: Optional[str] = None,
+) -> TestProjectVersion:
+    """改版本。改了 repos（结构变更）走变更门（change_reason 必填）。
+
+    ``status`` 供图谱构建后回写（draft → graph_built），内部调用不强制理由。
+    """
+    version = await get_version(version_id)
+    if name is not None:
+        version.name = name
+    if note is not None:
+        version.note = note
+    if status is not None:
+        version.status = _validate_enum(status, VERSION_STATUSES, field="status", required=True)
+    if repos is not None:
+        normalized = await _normalize_version_repos(repos, project_id=version.project_id)
+        if normalized != version.repos and not change_reason:
+            raise ProjectValidationError("repos 变更必须提供 change_reason")
+        version.repos = normalized
+    await version.save()
+    return version
+
+
+async def delete_version(version_id: Any) -> None:
+    version = await get_version(version_id)
+    await version.delete()
+
+
+# ── 版本指针快照（release，deprecated）───────────────────────────
 async def create_release(
     *,
     project_id: Any,
@@ -549,20 +687,25 @@ __all__ = [
     "create_project",
     "create_release",
     "create_source",
+    "create_version",
     "delete_git",
     "delete_source",
+    "delete_version",
     "diff_releases",
     "get_git",
     "get_project",
     "get_project_by_code",
     "get_release",
     "get_source",
+    "get_version",
     "list_gits",
     "list_projects",
     "list_releases",
     "list_sources",
+    "list_versions",
     "mark_source_synced",
     "update_git",
     "update_project",
     "update_source",
+    "update_version",
 ]

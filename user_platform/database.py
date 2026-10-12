@@ -26,6 +26,7 @@ MODEL_MODULES = [
     "user_platform.models_webhook_event",
     "user_platform.models_review",
     "user_platform.models_tunnel",
+    "user_platform.models_ddns",
     "user_platform.models_environment",
     "user_platform.models_studio",
     "user_platform.models_carrier",
@@ -89,6 +90,19 @@ async def init_database() -> None:
     # model is intentionally no longer registered, so the table would otherwise
     # survive forever on upgraded installations. The Skill catalog stays.
     await _drop_retired_agent_skill_storage()
+    # Same treatment for the retired task-domain zombie tables (VM binding,
+    # exclusive node occupation, model-switch log, usage aggregate). Their
+    # models are no longer registered, so without this the tables linger on
+    # upgraded installs with stale rows nobody reads.
+    await _drop_retired_task_occupation_storage()
+    # Retired mc_tasks columns (dead storage the ORM no longer declares). Runs
+    # before generate_schemas like the table drops above.
+    await _drop_retired_task_columns()
+    # DDNS was reshaped from one table (credentials inside the record) into the
+    # provider → record two-level split. Runs BEFORE the additive pass, or that
+    # pass would add a nullable provider_id to the old table and the shape check
+    # below could no longer recognize it.
+    await _migrate_ddns_two_level()
     # Tortoise's generate_schemas never ALTERs existing tables, so columns added
     # to a model after the table was first created are missing. generate_schemas
     # would then abort the whole script on "column ... does not exist" when it
@@ -108,6 +122,18 @@ async def init_database() -> None:
     await _migrate_tunnel_runtime()
     await _migrate_environment_defaults()
     await _ensure_node_session_ledger_columns()
+    # Knowledge tables: partial unique indexes for version scoping (version_id NULL-safe).
+    # Runs after generate_schemas + additive columns, so version_id exists on both fresh
+    # and existing DBs; ensure_version_indexes is idempotent (IF NOT EXISTS).
+    try:
+        from tortoise import Tortoise as _T
+        from testing_platform.knowledge import ensure_version_indexes
+
+        dropped = await ensure_version_indexes(_T.get_connection("user_platform"))
+        if dropped:
+            logger.info("[user-platform] knowledge version indexes migrated, dropped: {}", dropped)
+    except Exception:
+        logger.exception("[user-platform] knowledge version index migration skipped")
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -133,6 +159,143 @@ async def _drop_retired_agent_skill_storage() -> None:
         return
     await conn.execute_script("DROP TABLE IF EXISTS mc_agent_skill_bindings CASCADE;")
     logger.info("[user-platform] dropped retired table mc_agent_skill_bindings")
+
+
+# Zombie task-domain tables: every one had no writer (or only a legacy cleanup
+# delete) and no live reader once the VM/occupation/usage-aggregate models were
+# retired. ``mc_task_model_switches`` (switch_task_model writes models_snapshot,
+# never this), ``mc_task_usage_stats`` (gateway never wrote it; the dashboard now
+# reads request_logs), ``mc_task_virtual_machines`` / ``mc_task_node_bindings``
+# (the exclusive-occupation model is gone; the node server enforces capacity).
+# The task_id columns are plain UUIDs with no inbound FK, so dropping cascades
+# nothing a live table depends on.
+_RETIRED_TASK_TABLES = (
+    "mc_task_model_switches",
+    "mc_task_usage_stats",
+    "mc_task_virtual_machines",
+    "mc_task_node_bindings",
+)
+
+
+async def _drop_retired_task_occupation_storage() -> None:
+    """Drop the retired task-domain zombie tables and their data.
+
+    Their models are no longer registered, so ``generate_schemas`` would never
+    recreate them — but on upgraded installations the old tables (and any stale
+    rows migrated in) would survive forever. Runs after Tortoise.init (needs the
+    connection) but before generate_schemas. The guard query keeps fresh
+    databases from paying a DROP on every boot; existing installs are cleaned
+    exactly once. Idempotent via IF EXISTS.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    placeholders = ", ".join(f"${i + 1}" for i in range(len(_RETIRED_TASK_TABLES)))
+    rows = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables "
+        f"WHERE table_name IN ({placeholders})",
+        list(_RETIRED_TASK_TABLES),
+    )
+    present = {row["table_name"] for row in rows}
+    if not present:
+        return
+    for table in _RETIRED_TASK_TABLES:
+        if table in present:
+            await conn.execute_script(f"DROP TABLE IF EXISTS {table} CASCADE;")
+    logger.info("[user-platform] dropped retired task tables: {}", ", ".join(sorted(present)))
+
+
+# Retired Task columns: dead storage the ORM no longer declares. Every one had
+# no live writer/reader at removal time (see models_task.Task for what stayed —
+# notably first_request_id / last_request_at, which the codex bootstrap binding
+# still writes, were deliberately KEPT).
+_RETIRED_TASK_COLUMNS = (
+    "workspace_source_task_id",
+    "workspace_metadata",
+    "environment_snapshot",
+    "mode_capability_snapshot",
+    "log_store",
+    "mcp_config",
+    "skill_config",
+    "plugin_config",
+)
+
+
+async def _drop_retired_task_columns() -> None:
+    """Drop retired mc_tasks columns that the ORM no longer declares.
+
+    ``generate_schemas`` never drops columns, so an upgraded install keeps them
+    forever as dead TOAST-bearing storage. Runs after Tortoise.init but before
+    generate_schemas — dropping here also means a fresh-then-migrated database
+    never pays a second DROP (idempotent via the information_schema guard).
+    The columns are plain NULLable fields with no constraint depending on them.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    table_rows = await conn.execute_query_dict(
+        "SELECT table_name FROM information_schema.tables WHERE table_name = 'mc_tasks'"
+    )
+    if not table_rows:
+        return
+    placeholders = ", ".join(f"${i + 1}" for i in range(len(_RETIRED_TASK_COLUMNS)))
+    col_rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'mc_tasks' "
+        f"AND column_name IN ({placeholders})",
+        list(_RETIRED_TASK_COLUMNS),
+    )
+    present = {row["column_name"] for row in col_rows}
+    if not present:
+        return
+    for column in _RETIRED_TASK_COLUMNS:
+        if column in present:
+            await conn.execute_script(f'ALTER TABLE "mc_tasks" DROP COLUMN IF EXISTS "{column}";')
+    logger.info("[user-platform] dropped retired task columns: {}", ", ".join(sorted(present)))
+
+
+async def _migrate_ddns_two_level() -> None:
+    """Reshape the pre-release single-table DDNS schema into provider → record.
+
+    ``mc_ddns_records`` first shipped (unreleased) with credentials inside the
+    record's ``config`` and no ``provider_id``. The model now splits credentials
+    onto :class:`DdnsProvider`. Neither ``generate_schemas`` nor the additive
+    pass can express that reshape — additive would only bolt on a *nullable*
+    ``provider_id`` and leave a half-migrated table whose rows carry credentials
+    in the wrong place.
+
+    So the old shape is detected (table present, ``provider_id`` absent) and
+    dropped; ``generate_schemas`` recreates it from the current model. No
+    released deployment ever had this table populated, so nothing user-created
+    is lost; a warning is logged when rows are actually discarded.
+
+    Runs BEFORE :func:`_ensure_additive_columns` (otherwise the additive pass
+    hides the old shape by adding the column first) and is idempotent via the
+    information_schema guard. Also called from ``tunnel_server`` so whichever
+    process starts first against a stale table reshapes it.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    columns = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'mc_ddns_records'"
+    )
+    if not columns:
+        return  # table absent → fresh database; generate_schemas builds the new shape
+    names = {row["column_name"] for row in columns}
+    if "provider_id" in names:
+        return  # already the two-level schema
+
+    rows = await conn.execute_query_dict("SELECT COUNT(*) AS n FROM mc_ddns_records")
+    count = int((rows or [{"n": 0}])[0]["n"] or 0)
+    await conn.execute_script("DROP TABLE IF EXISTS mc_ddns_records CASCADE;")
+    if count:
+        logger.warning(
+            "[user-platform] mc_ddns_records reshaped to provider→record; "
+            "discarded {} pre-release row(s)", count,
+        )
+    else:
+        logger.info("[user-platform] mc_ddns_records reshaped to the provider→record schema")
 
 
 async def _ensure_additive_columns() -> None:
@@ -454,6 +617,21 @@ async def _migrate_environment_defaults() -> None:
            SET workspace_mode = 'shared'
          WHERE workspace_mode IS NULL OR BTRIM(workspace_mode) = '';
         UPDATE mc_task_environments SET isolated = true WHERE isolated IS NULL;
+        """
+    )
+    # provision_state（列后加，NULL=老行）：external/shared 没有可准备的 clone，
+    # 直接 ready；worktree/fresh 标成 provisioning——服务启动的 recover_pending_provisions
+    # 会对它们做一次幂等验证/补 clone（节点侧目录已在就秒回）。不回填 ready：
+    # 「ready」是句实话，没验证过的老行不配。
+    await conn.execute_script(
+        """
+        UPDATE mc_task_environments SET provision_state = 'ready'
+         WHERE provision_state IS NULL
+           AND (workspace_mode IS NULL OR BTRIM(workspace_mode) = ''
+                OR workspace_mode IN ('shared', 'external'));
+        UPDATE mc_task_environments SET provision_state = 'provisioning'
+         WHERE provision_state IS NULL
+           AND workspace_mode IN ('worktree', 'fresh');
         """
     )
     # 按定义找唯一的那条再删，而不是硬编码名字：Tortoise 生成的名字带哈希，跨

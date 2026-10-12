@@ -14,6 +14,7 @@ in-memory SQLite with the environment/project/git models registered.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -520,6 +521,12 @@ async def test_legacy_row_with_null_columns_is_still_usable(tortoise_db):
         synced_revision=0,
         last_synced_at=None,
         last_sync_error=None,
+        # 同样是 ALTER ADD COLUMN 留下的 NULL：老行没有单独配间隔，跟随全局默认。
+        session_sync_interval=None,
+        # provision_state 也是列后加的 NULL：老行（无 clone 可验证）按 ready 处理。
+        provision_state=None,
+        provision_error=None,
+        provisioned_at=None,
     )
     data = env_service._env_dict(row)
 
@@ -528,6 +535,10 @@ async def test_legacy_row_with_null_columns_is_still_usable(tortoise_db):
     # 档位与隔离必须同源：都按兜底后的 shared 算，不能一个 shared 一个 false。
     assert data["workspace_mode"] == "shared"
     assert data["isolated"] is True
+    # 定时同步间隔的 NULL 必须原样报成 None（=跟随全局默认），不能塌成 0（=关闭）。
+    assert data["session_sync_interval"] is None
+    # provision_state 的 NULL 报成 ready：老行没有可准备的 clone，不该被派发闸门挡住。
+    assert data["provision_state"] == "ready"
 
 
 @pytest.mark.asyncio
@@ -932,6 +943,52 @@ async def test_transcript_poll_appends_only_new_tail(tortoise_db, monkeypatch):
 
     out = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=60)
     assert [i["text"] for i in out["items"]] == [f"第{i}条" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_transcript_poll_window_growth_does_not_append_older(tortoise_db, monkeypatch):
+    """回归：tail 轮询窗口随已存增长时，新捞进窗口的**更早历史**绝不能进 after。
+
+    这是「会话详情越看越卡、几百条」的根因：窗口从 400 涨到 800/1200…，每轮把更早
+    的行新捞进窗口；旧代码只在 ``mode == "history"`` 时按位置切分，tail 分支把这些
+    更早的条目整个塞进 ``after``，前端按增量追加到列表尾部 → 每 2.5s 堆一段旧记录，
+    几百条后 reduceItems + 重组件把页面拖死。修复后 tail 也按位置切分：左端归
+    ``before``（前端轮询只读 after，忽略它），只有右端新输出进 ``after``。
+    """
+    import json
+
+    conn = await _fake_ledger_pool(monkeypatch)
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="e", provider="claude"
+    )
+    await _seed_session(conn, "sid-1", env["id"])
+
+    def _line(i: int) -> str:
+        return json.dumps({
+            "type": "assistant", "uuid": f"u{i}", "timestamp": 1790762400 + i,
+            "message": {"content": [{"type": "text", "text": f"第{i}条"}]},
+        })
+
+    all_lines = [_line(i) for i in range(1200)]
+
+    # 第一轮 tail（不给 window_lines → 走默认窗口）只够到尾部一段，已存 = 那一段。
+    calls = _patch_transcript_node(monkeypatch, all_lines[-400:])
+    first = await env_service.import_env_session_items(user_id, env["id"], "sid-1", mode="tail")
+    first_after = len(first["after"])
+    assert first_after > 0
+
+    # 第二轮：文件一行没长，节点仍返回**整段**（模拟窗口变大后够到更多更早的行）。
+    # 修复前：这些更早的行会全进 after，列表越堆越多。修复后：after 必须为空。
+    calls["lines"][:] = all_lines
+    grown = await env_service.import_env_session_items(user_id, env["id"], "sid-1", mode="tail")
+    assert grown["after"] == []            # 一行新输出都没有
+    assert grown["total"] == 1200          # 更早的进库了，但不该被当成增量
+    # 更早的历史确实入库了（前端上翻 loadOlder 看得到），只是不冒充「新消息」。
+    out = await env_service.get_session_transcript(user_id, env["id"], "sid-1", limit=500)
+    assert out["total"] == 1200
+    assert out["items"][-1]["text"] == "第1199条"
+    assert out["has_more"] is True         # 前面还有更早的没返回（单次上限 500）
 
 
 @pytest.mark.asyncio
@@ -2596,3 +2653,470 @@ async def _win(*_a, **_k):
 
 async def _home(*_a, **_k):
     return r"C:\Users\op"
+
+
+# ── 环境会话后台同步 worker ──────────────────────────────────────────────────
+#
+# 固定间隔（非 cron）把每个环境的会话副本对账到节点。测试覆盖两处有判断的逻辑：
+# 「哪些会话该抓内容」（纯函数）与「一轮怎么编排」（stub 掉服务层调用）。
+
+
+def test_active_session_ids_picks_running_and_recently_ended():
+    from datetime import datetime, timedelta, timezone
+    from user_platform.session_sync_worker import _active_session_ids
+    now = datetime.now(timezone.utc)
+    interval = 300
+    recent = (now - timedelta(seconds=interval)).isoformat()
+    old = (now - timedelta(days=3)).isoformat()
+    sessions = [
+        {"session_id": "running-1", "status": "running", "last_activity_at": old},
+        {"session_id": "just-ended", "status": "ended", "last_activity_at": recent},
+        {"session_id": "long-ended", "status": "ended", "last_activity_at": old},
+        {"session_id": "no-ts", "status": "ended", "last_activity_at": None},
+        {"session_id": "", "status": "running"},
+    ]
+    picked = _active_session_ids(sessions, interval)
+    assert picked == ["running-1", "just-ended"]
+    assert "long-ended" not in picked
+    assert "" not in picked
+
+
+@pytest.mark.asyncio
+async def test_worker_round_reconciles_and_imports_active_sessions(tortoise_db, monkeypatch):
+    from user_platform import session_sync_worker as worker
+    import db as db_module
+    monkeypatch.setattr(db_module.PostgresClient, "pool", object())  # 池存在（服务层已 stub）
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(user_id, node_id=NODE_ID, name="e", provider="claude")
+    off = await env_service.create_environment(user_id, node_id=NODE_ID, name="off", provider="claude")
+    await env_service.update_environment(user_id, off["id"], enabled=False)
+    reconcile_calls = []
+    import_calls = []
+    async def _reconcile(uid, eid, **_kw):
+        reconcile_calls.append(eid)
+        return {"sessions": [
+            {"session_id": "s-running", "status": "running", "last_activity_at": None},
+            {"session_id": "s-old", "status": "ended", "last_activity_at": "2020-01-01T00:00:00+00:00"},
+        ], "total": 2, "changed": 0}
+    async def _import(uid, eid, sid, **_kw):
+        import_calls.append((eid, sid))
+        return {"before": [], "after": [], "total": 0, "head": True, "window_lines": 0, "unsupported": False}
+    monkeypatch.setattr(env_service, "sync_environment_sessions", _reconcile)
+    monkeypatch.setattr(env_service, "import_env_session_items", _import)
+    await worker._run_once(300)
+    assert reconcile_calls == [env["id"]]
+    assert import_calls == [(env["id"], "s-running")]
+
+
+@pytest.mark.asyncio
+async def test_worker_round_survives_a_failing_environment(tortoise_db, monkeypatch):
+    from user_platform import session_sync_worker as worker
+    import db as db_module
+    monkeypatch.setattr(db_module.PostgresClient, "pool", object())
+    user_id = str(uuid.uuid4())
+    await env_service.create_environment(user_id, node_id=NODE_ID, name="a", provider="claude")
+    await env_service.create_environment(user_id, node_id=NODE_ID, name="b", provider="claude")
+    calls = []
+    async def _reconcile(uid, eid, **_kw):
+        calls.append(eid)
+        if len(calls) == 1:
+            raise RuntimeError("node offline")
+        return {"sessions": [], "total": 0, "changed": 0}
+    monkeypatch.setattr(env_service, "sync_environment_sessions", _reconcile)
+    await worker._run_once(300)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_update_environment_persists_session_sync_interval(tortoise_db):
+    """概览 tab 的定时同步三态：0=关闭，N=专用间隔，不传=不改。"""
+    user_id = str(uuid.uuid4())
+    env = await env_service.create_environment(
+        user_id, node_id=NODE_ID, name="interval-env", provider="claude"
+    )
+    row = await env_service.get_environment(user_id, env["id"])
+    assert row.session_sync_interval is None  # 新环境跟随全局默认
+
+    updated = await env_service.update_environment(
+        user_id, env["id"], session_sync_interval=0
+    )
+    assert updated["session_sync_interval"] == 0
+
+    updated = await env_service.update_environment(
+        user_id, env["id"], session_sync_interval=60
+    )
+    assert updated["session_sync_interval"] == 60
+
+    # 不传 = 不改（_UNSET sentinel），不能把 0 / None 混成一个意思。
+    updated = await env_service.update_environment(user_id, env["id"], name="renamed")
+    assert updated["name"] == "renamed"
+    assert updated["session_sync_interval"] == 60
+
+    # 显式 null = 恢复跟随全局默认（路由按 model_fields_set 决定传不传）。
+    updated = await env_service.update_environment(
+        user_id, env["id"], session_sync_interval=None
+    )
+    assert updated["session_sync_interval"] is None
+
+
+def test_effective_interval_mapping():
+    """NULL=全局默认，0=关闭，N=专用间隔。"""
+    from user_platform.session_sync_worker import _effective_interval
+
+    assert _effective_interval(None, 300) == 300   # 跟随默认
+    assert _effective_interval(0, 300) == 0        # 本环境关闭
+    assert _effective_interval(60, 300) == 60      # 本环境专用（可比默认更短）
+    assert _effective_interval(-5, 300) == 0       # 非法负数按关闭处理
+
+
+@pytest.mark.asyncio
+async def test_worker_round_respects_per_env_interval(tortoise_db, monkeypatch):
+    """配了间隔的环境：第一轮跑，第二轮没到点要跳过；配 0 的环境不跑。"""
+    from user_platform import session_sync_worker as worker
+    import db as db_module
+    monkeypatch.setattr(db_module.PostgresClient, "pool", object())
+    worker._last_run.clear()
+    user_id = str(uuid.uuid4())
+    every = await env_service.create_environment(user_id, node_id=NODE_ID, name="every", provider="claude")
+    quiet = await env_service.create_environment(user_id, node_id=NODE_ID, name="quiet", provider="claude")
+    await env_service.update_environment(user_id, every["id"], session_sync_interval=0)
+    calls: list[str] = []
+
+    async def _reconcile(uid, eid, **_kw):
+        calls.append(eid)
+        return {"sessions": [], "total": 0, "changed": 0}
+
+    monkeypatch.setattr(env_service, "sync_environment_sessions", _reconcile)
+    try:
+        # 第一轮：enabled 的两个环境都跑（配 0 的跳过）。
+        await worker._run_once(300)
+        assert calls == [quiet["id"]]
+
+        # 第二轮：没到点（间隔 300 > 0 没过），quiet 不再跑。
+        calls.clear()
+        await worker._run_once(300)
+        assert calls == []
+
+        # 关掉 quiet（=0）后：仍然不跑，且不产生新调度记录。
+        await env_service.update_environment(user_id, quiet["id"], session_sync_interval=0)
+        calls.clear()
+        await worker._run_once(300)
+        assert calls == []
+    finally:
+        worker._last_run.clear()
+
+
+# ---------------------------------------------------------------------------
+# 模型映射（model_mapping）：规范化校验 + 派发翻译
+# ---------------------------------------------------------------------------
+
+def test_normalize_model_mapping_claude_roles():
+    """claude 映射：main=档名时不进平台模型校验值（它由 _normalize 单独判定）；
+    slots 里合法模型收口、空值剔除。"""
+    from user_platform.task_service import _mapping_model_values
+
+    raw = {
+        "main": "opus",
+        "slots": {
+            "sonnet": {"model": "gpt-5.2"},
+            "opus": {"model": ""},
+            "haiku": {"model": "haiku-4-5"},
+            "fable": {"model": None},
+        },
+    }
+    values = _mapping_model_values("claude", raw)
+    # claude main=档名（opus）不进校验值，只剩槽里非空的：gpt-5.2, haiku-4-5
+    assert values == ["gpt-5.2", "haiku-4-5"]
+
+
+def test_migrate_old_claude_mapping_to_main_slots():
+    """旧形状 roles/fallback → {main, slots}：main 取档名（不取 fallback 兜底名）。"""
+    from user_platform.task_service import _migrate_model_mapping
+
+    migrated = _migrate_model_mapping(
+        "claude",
+        {"fallback": "opus-callback", "roles": {"sonnet": "sonnet", "opus": "opus"}},
+    )
+    # 主模型是档名 opus（不是 fallback 的 opus-callback）
+    assert migrated["main"] == "opus"
+    assert migrated["slots"] == {"sonnet": {"model": "sonnet"}, "opus": {"model": "opus"}}
+
+
+@pytest.mark.asyncio
+async def test_normalize_model_mapping_rejects_model_outside_key(monkeypatch):
+    """映射里的模型不在父 Key 可执行集合内 → 报错（映射必须显式正确）。"""
+    from user_platform import task_service
+
+    async def _fake_validate(key_id, models, active_model=None):
+        # 真实实现只返回合法项；"not-allowed" 不在集合内 → 返回空，长度对不上即报错。
+        kept = [m for m in models if m == "gpt-5.2"]
+        return kept, (kept[0] if kept else (active_model or ""))
+
+    monkeypatch.setattr(task_service, "_validate_models_for_key", _fake_validate)
+    with pytest.raises(ValueError, match="model_not_available_for_key"):
+        await task_service._normalize_model_mapping("claude", {"main": "not-allowed", "slots": {}}, 7)
+
+
+@pytest.mark.asyncio
+async def test_normalize_model_mapping_list_providers_shape(monkeypatch):
+    """codex 目录 / opencode 模型表 / dsh 模型表 / gemini 单模型各自收口。"""
+    from user_platform import task_service
+
+    async def _fake_validate(key_id, models, active_model=None):
+        # 与真实实现同口径：只留合法项，并按首次出现去重。
+        legal = ["m1", "m2"]
+        kept: list[str] = []
+        for m in models:
+            if m in legal and m not in kept:
+                kept.append(m)
+        return kept, (kept[0] if kept else (active_model or ""))
+
+    monkeypatch.setattr(task_service, "_validate_models_for_key", _fake_validate)
+
+    codex = await task_service._normalize_model_mapping(
+        "codex",
+        {
+            "main": "m1",
+            "slots": {
+                "Fast": {"model": "m1"},
+                "m2": {"model": "m2"},
+            },
+        },
+        7,
+    )
+    assert codex == {"main": "m1", "slots": {"Fast": {"model": "m1"}, "m2": {"model": "m2"}}}
+
+    oc = await task_service._normalize_model_mapping(
+        "opencode", {"main": "m1", "slots": {"M": {"model": "m1"}}}, 7,
+    )
+    assert oc == {"main": "m1", "slots": {"M": {"model": "m1"}}}
+
+    gem = await task_service._normalize_model_mapping("gemini", {"main": "m2", "slots": {}}, 7)
+    assert gem == {"main": "m2", "slots": {}}
+    # 空/None 一律 None（当没配）
+    assert await task_service._normalize_model_mapping("claude", None, 7) is None
+
+
+@pytest.mark.asyncio
+async def test_apply_model_mapping_extra_keys_by_provider():
+    """_apply_model_mapping 把映射翻译成节点 extra 键（claude 角色/codex catalog/dsh 列表）。"""
+    from types import SimpleNamespace
+    from user_platform.task_service import TaskService
+
+    svc = TaskService.__new__(TaskService)
+
+    task = SimpleNamespace(id="t1", provider="claude")
+    extra: dict = {}
+    model = await TaskService._apply_model_mapping(
+        svc, task,
+        {"main": "opus", "slots": {"sonnet": {"model": "m-son"}, "haiku": {"model": "m-hai"}}},
+        "sk-test", extra, "m-default",
+    )
+    # 主模型 = 档名 opus（下发成 ANTHROPIC_MODEL），不再是 fallback 兜底
+    assert model == "opus"
+    assert extra["ANTHROPIC_MODEL"] == "opus"
+    assert extra["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "m-son"
+    assert extra["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "m-hai"
+    assert "ANTHROPIC_DEFAULT_OPUS_MODEL" not in extra  # 没配的档不写
+
+    task2 = SimpleNamespace(id="t2", provider="codex")
+    extra2: dict = {}
+    model2 = await TaskService._apply_model_mapping(
+        svc, task2,
+        {"main": "m-fb", "slots": {"Fast": {"model": "m1"}}},
+        "sk-test", extra2, "m-default",
+    )
+    assert model2 == "m-fb"
+    catalog = json.loads(extra2["CODEX_MODEL_CATALOG"])
+    assert catalog == [{"name": "Fast", "model": "m1", "context_window": 0}]
+
+    task3 = SimpleNamespace(id="t3", provider="dsh")
+    extra3: dict = {}
+    await TaskService._apply_model_mapping(
+        svc, task3,
+        {"main": "m-fb", "slots": {"M1": {"model": "m1"}, "M2": {"model": "m2"}}},
+        "sk-test", extra3, "m-default",
+    )
+    rows = json.loads(extra3["DSH_MODELS"])
+    assert [r["id"] for r in rows] == ["m1", "m2"]
+    assert rows[0]["contextWindow"] == 0  # 元数据取不到时 0，节点侧回落默认
+
+    # opencode：/model 菜单（OPENCODE_MODELS）+ OMO 槽表（OPENCODE_AGENT_CONFIG）。
+    # OMO 自己就是 agents / categories 两张独立表，一起进 OPENCODE_AGENT_CONFIG。
+    task5 = SimpleNamespace(id="t5", provider="opencode")
+    extra5: dict = {}
+    await TaskService._apply_model_mapping(
+        svc, task5,
+        {"main": "m-fb", "slots": {
+            "sisyphus": {"model": "m1", "fallback_models": ["m2"]},
+            "explore": {"model": "m2"},
+        }, "categories": {
+            "quick": {"model": "m2"},
+        }},
+        "sk-test", extra5, "m-default",
+    )
+    oc_models = json.loads(extra5["OPENCODE_MODELS"])
+    assert oc_models["m1"]["name"] == "sisyphus"
+    assert oc_models["m2"]["name"] == "quick"  # 两表的模型都进菜单
+    omo = json.loads(extra5["OPENCODE_AGENT_CONFIG"])
+    # OMO 槽值带 agent-compose/ provider 前缀，与节点写 opencode.json 的 provider id 一致。
+    assert omo["agents"]["sisyphus"]["model"] == "agent-compose/m1"
+    assert omo["agents"]["sisyphus"]["fallback_models"] == ["agent-compose/m2"]
+    assert omo["agents"]["explore"]["model"] == "agent-compose/m2"
+    assert omo["categories"]["quick"]["model"] == "agent-compose/m2"
+    # agents / categories 是分开的两张表，不合并。
+    assert "quick" not in omo["agents"]
+    assert "sisyphus" not in omo["categories"]
+
+    task4 = SimpleNamespace(id="t4", provider="gemini")
+    extra4: dict = {}
+    model4 = await TaskService._apply_model_mapping(
+        svc, task4, {"main": "m2", "slots": {}}, "sk-test", extra4, "m-default"
+    )
+    assert model4 == "m2" and extra4 == {}
+
+
+# ---------------------------------------------------------------------------
+# 创建任务配置缓存（TaskCreateDefaults）：读写 + 兜底必填
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_create_defaults_roundtrip(tortoise_db):
+    """缓存按 (用户, 项目, 编辑器) 存；同键再写是覆盖，不是插新行。"""
+    from user_platform.task_service import task_service
+
+    user_id = str(uuid.uuid4())
+    project_id = str(uuid.uuid4())
+
+    assert await task_service.get_create_defaults(user_id, project_id, "claude") == {}
+
+    saved = await task_service.save_create_defaults(
+        user_id, project_id, "claude",
+        {"parent_api_key_id": 7, "reasoning_effort": "high", "fallback": "m1"},
+    )
+    assert saved["parent_api_key_id"] == 7
+
+    # 读回一致
+    got = await task_service.get_create_defaults(user_id, project_id, "claude")
+    assert got["reasoning_effort"] == "high"
+
+    # 同键覆盖（不是新增一行）
+    await task_service.save_create_defaults(user_id, project_id, "claude", {"reasoning_effort": "low"})
+    got2 = await task_service.get_create_defaults(user_id, project_id, "claude")
+    assert got2 == {"reasoning_effort": "low"}
+
+    from user_platform.models_task import TaskCreateDefaults
+    rows = await TaskCreateDefaults.filter(user_id=uuid.UUID(user_id))
+    assert len(rows) == 1
+
+    # 不同 provider 是另一份
+    await task_service.save_create_defaults(user_id, project_id, "codex", {"reasoning_effort": "medium"})
+    assert (await task_service.get_create_defaults(user_id, project_id, "codex"))["reasoning_effort"] == "medium"
+    assert (await task_service.get_create_defaults(user_id, project_id, "claude"))["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_create_defaults_no_project_uses_zero_uuid(tortoise_db):
+    """无项目用零 UUID 占位：两次写同一份，不会因 NULL 不相等而插两行。"""
+    from user_platform.task_service import task_service
+    from user_platform.models_task import TaskCreateDefaults
+
+    user_id = str(uuid.uuid4())
+    await task_service.save_create_defaults(user_id, None, "claude", {"a": 1})
+    await task_service.save_create_defaults(user_id, None, "claude", {"a": 2})
+    rows = await TaskCreateDefaults.filter(user_id=uuid.UUID(user_id))
+    assert len(rows) == 1
+    assert (await task_service.get_create_defaults(user_id, None, "claude"))["a"] == 2
+
+
+@pytest.mark.asyncio
+async def test_model_mapping_fallback_required(monkeypatch):
+    """主模型必填：codex 缺 main → 抛 model_mapping_fallback_required；claude 缺 main 默认落 opus 档。"""
+    from user_platform import task_service
+
+    async def _fake_validate(key_id, models, active_model=None):
+        # 允许 opus（claude 默认档名）+ m1/m2（平台模型）。
+        kept = [m for m in models if m in ("opus", "sonnet", "m1", "m2")]
+        return kept, (kept[0] if kept else (active_model or ""))
+
+    monkeypatch.setattr(task_service, "_validate_models_for_key", _fake_validate)
+
+    # codex 没有 main（老 fallback 缺席）→ 必填报错
+    with pytest.raises(ValueError, match="model_mapping_fallback_required"):
+        await task_service._normalize_model_mapping("codex", {"catalog": [{"name": "N", "model": "m1"}]}, 7)
+    # claude 没给 main 时默认落 opus 档（用户口径：claude 主模型就是 opus 档）
+    ok_claude = await task_service._normalize_model_mapping("claude", {"roles": {"sonnet": "m1"}}, 7)
+    assert ok_claude == {"main": "opus", "slots": {"sonnet": {"model": "m1"}}}
+
+    # 有 main 就通过，且 slots 原样保留
+    ok = await task_service._normalize_model_mapping(
+        "claude", {"main": "sonnet", "slots": {"sonnet": {"model": "m2"}}}, 7
+    )
+    assert ok == {"main": "sonnet", "slots": {"sonnet": {"model": "m2"}}}
+    # gemini 单模型即 main：非法值抛错；空串=没配映射（返回 None，由前端门禁拦）
+    assert await task_service._normalize_model_mapping("gemini", {"main": "m1", "slots": {}}, 7) == {"main": "m1", "slots": {}}
+    assert await task_service._normalize_model_mapping("gemini", {"main": "", "slots": {}}, 7) is None
+    with pytest.raises(ValueError, match="model_not_available_for_key"):
+        await task_service._normalize_model_mapping("gemini", {"main": "not-in-key", "slots": {}}, 7)
+
+
+# ── task_stats：最新一条消息的用量，不是累计 ──────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_task_stats_returns_latest_message_usage_not_cumulative(tortoise_db):
+    """stats 端点返回**最新一条**带 usage 的消息，不是任务累计。
+
+    口径（用户 2026-10-11）：用户看这个数想知道「这轮上下文用了多少」，累计值
+    跑得越久越大、与当前这轮无关。断言取到的是最后一条（seq 最大的），不是求和。
+    """
+    from user_platform.models_task import Task, TaskEvent
+
+    user_id = uuid.uuid4()
+    task = await Task.create(
+        id=uuid.uuid4(), user_id=user_id, kind="task", content="hi",
+        provider="claude", status="pending",
+    )
+    # 三条 assistant 帧，各自带 usage；只有最后一条该被返回。
+    for seq, (inp, out) in enumerate([(100, 10), (200, 20), (300, 30)], start=1):
+        await TaskEvent.create(
+            id=uuid.uuid4(), task_id=task.id, seq=seq,
+            kind="item", event_type="agent_message", logical_event_id=f"m{seq}",
+            payload={"item": {
+                "id": f"m{seq}", "type": "agent_message", "text": "x",
+                "usage": {"input": inp, "output": out, "cache_read": 5,
+                          "cache_creation": 1, "total": inp + out + 6},
+                "model": "claude-opus-5",
+            }},
+        )
+    # 尾部一条没有 usage（工具调用）——必须跳过它继续往前找。
+    await TaskEvent.create(
+        id=uuid.uuid4(), task_id=task.id, seq=4,
+        kind="item", event_type="tool_call", logical_event_id="t4",
+        payload={"item": {"id": "t4", "type": "tool_call", "title": "Bash"}},
+    )
+
+    service = task_service_module.TaskService()
+    stats = await service._latest_message_usage(task.id)
+    assert stats["input_tokens"] == 300
+    assert stats["output_tokens"] == 30
+    assert stats["cache_read_tokens"] == 5
+    assert stats["total_tokens"] == 336
+    assert stats["model"] == "claude-opus-5"
+
+
+@pytest.mark.asyncio
+async def test_task_stats_empty_when_no_usage_anywhere(tortoise_db):
+    """没有任何带 usage 的帧 → 空对象（前端显示「暂无」，不编造 0 累计）。"""
+    from user_platform.models_task import Task, TaskEvent
+
+    task = await Task.create(
+        id=uuid.uuid4(), user_id=uuid.uuid4(), kind="task", content="hi",
+        provider="claude", status="pending",
+    )
+    await TaskEvent.create(
+        id=uuid.uuid4(), task_id=task.id, seq=1,
+        kind="item", event_type="user_input", logical_event_id="u1",
+        payload={"item": {"id": "u1", "type": "user_input", "text": "hi"}},
+    )
+    service = task_service_module.TaskService()
+    assert await service._latest_message_usage(task.id) == {}

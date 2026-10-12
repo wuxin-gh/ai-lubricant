@@ -1420,20 +1420,6 @@ class NodesService:
             return 0
         if deleted:
             logger.info("[nodes] removed {} binding(s) for deleted node {}", deleted, node_id)
-        # A node being hard-deleted/revoked may still carry a TaskNodeBinding
-        # (exclusive occupation) whose task never reached a terminal cleanup —
-        # e.g. the process died mid-dispatch. That zombie row would permanently
-        # pin node_id via unique(node_id) and block any re-registration reusing
-        # the same id. Drop them here alongside the group grants.
-        try:
-            from .models_task import TaskNodeBinding
-
-            stale = await TaskNodeBinding.filter(node_id=nid).delete()
-        except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
-            logger.warning("[nodes] cleanup task bindings for {} failed: {}", node_id, exc)
-            stale = 0
-        if stale:
-            logger.info("[nodes] removed {} stale TaskNodeBinding(s) for node {}", stale, node_id)
         return int(deleted or 0)
 
     async def delete_node(self, node_id: str) -> dict:
@@ -1668,10 +1654,21 @@ class NodesService:
     # ── 共享环境：node_server 只做「下发 + 回报磁盘事实」，不持台账 ──────────────
     # 用户级台账（哪些环境、各自的资源集）在 environment_service，这里只把
     # create/remove/sync/inspect 透传给 node-server 控制面。
-    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict:
-        """在节点上创建/删除一个共享环境目录（create 幂等；remove 回收磁盘）。"""
+    async def manage_environment(
+        self, node_id: str, env_id: str, action: str, git: dict | None = None,
+        target_path: str = "",
+    ) -> dict:
+        """在节点上创建/删除一个共享环境目录（create 幂等；remove 回收磁盘）。
+
+        ``git`` 给 create 时节点顺手把仓库 clone 好（分钟级），第一个任务只做
+        `git worktree add`。``target_path``：空 = clone 进环境共享检出（worktree
+        模式）；非空 = clone 进该绝对路径（fresh 模式，用户选定的 external_path）。
+        导入（external）模式 git/target_path 都不带——目录本就存在。
+        """
         client = get_local_node_client()
-        return await client.manage_environment(node_id, env_id, action)
+        return await client.manage_environment(
+            node_id, env_id, action, git=git, target_path=target_path
+        )
 
     async def sync_environment(
         self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]

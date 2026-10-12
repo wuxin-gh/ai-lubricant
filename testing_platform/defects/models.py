@@ -1,44 +1,34 @@
 """Tortoise models for the testing-platform **defect domain**.
 
-Implements the test-side extension tables defined in
-``docs/ai-testing-platform/design.md`` §15.8 (缺陷域) cross-checked against
-§21.3 (Bug 与 issue 的关系——**一个东西**) and §04 §4 (失败分流去重指纹):
+⚠️ **解耦改版（用户定版）**：测试缺陷与 coding 平台彻底无关——
+``mc_test_bug`` 是测试域**自己的缺陷实体**，`project_id` 直接是**测试项目 id**，
+**不需要也不再有任何 coding 项目桥**（``coding_project_id``）。
+
+（旧设计 design §21.3「bug=ProjectIssue(issue_type=bug)，唯一实体」已被推翻：
+测试缺陷不与 coding 项目共享 issue 流。见本会话对齐。）
 
 ======  ==========================================================
 表      说明
 ======  ==========================================================
-``mc_test_bug_ext``        bug 的测试侧扩展（1:1 挂在 ``mc_project_issues`` 上）
-``mc_test_bug_root_cause`` 根因分析（1:N，可迭代；过根因门）
-``mc_test_bug_pattern``    缺陷模式（沉淀回流，独立实体）
+``mc_test_bug``             测试缺陷主表（测试项目自持，独立于 coding）
+``mc_test_bug_root_cause``  根因分析（1:N 挂 bug，可迭代；过根因门）
+``mc_test_bug_pattern``     缺陷模式（沉淀回流，独立实体）
 ======  ==========================================================
 
-**核心约束（design §21.3）**：bug 与 issue 是**同一个东西**——
-``ProjectIssue(issue_type=bug)`` 已有类型区分、bug 状态机（含
-``reason_pending_confirmation`` 人工确认门）、``bug_reason`` / ``resolution_note``、
-评论。**测试只是 bug 的一种来源**，不是另一套 bug。因此本包**绝不建
-``mc_test_bug`` 本表**——bug 实体唯一是 ``mc_project_issues``（复用现有）。
-
-本包只补"挂在该 issue 上的分析产物"（关联/扩展表，非新 bug 实体）：
-
-* :class:`TestBugExt` —— 失败指纹/复现维度/来源执行（去重用）。
-* :class:`TestBugRootCause` —— 根因定位/分类/证据链/修复与自愈建议。
-* :class:`TestBugPattern` —— 症状→根因模式沉淀，``hit_count`` 累计命中。
-
-状态机、指派、评论全部**复用现有**（``user_platform.project_service`` /
-``user_platform.models_project.ProjectIssue``）——不再自定义。
-
-Conventions follow ``user_platform/models_project.py`` and the sibling
-``testing_platform/assets/models.py``:
+Conventions follow the sibling ``testing_platform/assets/models.py``:
 
 * ``id`` is a UUID primary key,
 * ``mc_`` table prefix,
 * JSONB payloads use ``JSONField``,
-* every ``issue_id`` points at ``mc_project_issues`` but stays a plain
-  ``UUIDField`` (跨包 FK 不在本包建)，由 service 层保证引用一致。
+* 无跨包 FK —— 由 service 层保证引用一致。
 
 The same tables are exposed to the raw asyncpg path used by the main service:
 ``DDL`` + :func:`create_tables_via_pg` keep a ``PostgresClient``-only
 deployment able to create the schema without Tortoise being initialized.
+
+**迁移**：``mc_test_bug`` / ``bug_id`` 列为新增；``_ensure_additive_columns``
+（user_platform/database.py）在启动时幂等补列。历史 coding 侧 bug 不迁移（清空重建）。
+``mc_test_bug_ext`` 旧表退役，字段并入 ``mc_test_bug``。
 """
 from __future__ import annotations
 
@@ -76,7 +66,7 @@ class DefectNotFoundError(DefectError, LookupError):
 
 
 # --------------------------------------------------------------------------
-# 枚举（design §15.8）
+# 枚举（design §15.8 保留 + 新增状态/严重度）
 # --------------------------------------------------------------------------
 #: ``mc_test_bug_root_cause.classification`` 根因分类（design §15.8 固定十类）
 ROOT_CAUSE_CLASSIFICATIONS: tuple[str, ...] = (
@@ -92,30 +82,60 @@ ROOT_CAUSE_CLASSIFICATIONS: tuple[str, ...] = (
     "flaky",
 )
 
+#: ``mc_test_bug.status`` 状态机（测试域自有，简化闭环）
+BUG_STATUSES: tuple[str, ...] = (
+    "open",
+    "triaged",
+    "fixed",
+    "verified",
+    "closed",
+    "rejected",
+)
+
+#: ``mc_test_bug.severity`` 严重度
+BUG_SEVERITIES: tuple[str, ...] = ("blocker", "critical", "major", "minor", "trivial")
+
 
 # --------------------------------------------------------------------------
 # Raw DDL mirroring the models below (for ``PostgresClient.pool`` deployments).
-# Order matters: ext 与 root_cause 都挂在 mc_project_issues 上（无本包内依赖），
-# pattern 独立。issue_id 不建 FK（跨包），由 service 层保证引用一致。
+# order: root_cause 依赖 bug（逻辑上，无硬 FK）。
 # --------------------------------------------------------------------------
 DDL = [
     """
-    CREATE TABLE IF NOT EXISTS mc_test_bug_ext (
-        id                    UUID PRIMARY KEY,
-        issue_id              UUID         NOT NULL UNIQUE,
-        fingerprint           VARCHAR(64),
-        repro                 JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        from_run_scenario_id  UUID,
-        from_run_id           UUID,
-        case_refs             JSONB        NOT NULL DEFAULT '[]'::jsonb,
-        scenario_refs         JSONB        NOT NULL DEFAULT '[]'::jsonb,
-        created_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
+    CREATE TABLE IF NOT EXISTS mc_test_bug (
+        id                   UUID PRIMARY KEY,
+        code                 VARCHAR(32)  NOT NULL,
+        project_id           UUID         NOT NULL,
+        title                VARCHAR(512) NOT NULL,
+        symptom              TEXT,
+        status               VARCHAR(32)  NOT NULL DEFAULT 'open',
+        severity             VARCHAR(32)  NOT NULL DEFAULT 'major',
+        priority             INTEGER      NOT NULL DEFAULT 2,
+        summary              TEXT,
+        resolution_note      TEXT,
+        fingerprint          VARCHAR(64),
+        repro                JSONB        NOT NULL DEFAULT '{}'::jsonb,
+        case_refs            JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        scenario_refs        JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        scenario_id          UUID,
+        from_run_scenario_id UUID,
+        from_run_id          UUID,
+        assignee_id          UUID,
+        created_by           UUID,
+        module               VARCHAR(128),
+        version_id           UUID,
+        requirement_id       UUID,
+        tags                 JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        created_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        closed_at            TIMESTAMPTZ
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS mc_test_bug_root_cause (
         id                  UUID PRIMARY KEY,
-        issue_id            UUID         NOT NULL,
+        bug_id              UUID,
+        issue_id            UUID,  -- legacy（旧 coding issue 桥）；本表已不用
         location            VARCHAR(512),
         classification      VARCHAR(32),
         attributed_commit   VARCHAR(64),
@@ -140,92 +160,106 @@ DDL = [
         updated_at           TIMESTAMPTZ  NOT NULL DEFAULT now()
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_test_bug_ext_fingerprint   ON mc_test_bug_ext(fingerprint)",
-    "CREATE INDEX IF NOT EXISTS idx_test_bug_ext_issue         ON mc_test_bug_ext(issue_id)",
-    "CREATE INDEX IF NOT EXISTS idx_test_bug_rc_issue          ON mc_test_bug_root_cause(issue_id)",
-    "CREATE INDEX IF NOT EXISTS idx_test_bug_rc_classification ON mc_test_bug_root_cause(classification)",
-    "CREATE INDEX IF NOT EXISTS idx_test_bug_pattern_kind      ON mc_test_bug_pattern(root_cause_kind)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_project   ON mc_test_bug(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_requirement ON mc_test_bug(requirement_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_fingerprint ON mc_test_bug(fingerprint)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_status     ON mc_test_bug(status)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_rc_bug     ON mc_test_bug_root_cause(bug_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_rc_class   ON mc_test_bug_root_cause(classification)",
+    "CREATE INDEX IF NOT EXISTS idx_test_bug_pattern_kind ON mc_test_bug_pattern(root_cause_kind)",
 ]
 
-#: 显式声明：本包**不建** ``mc_test_bug`` 本表（design §21.3 核心——bug 复用 ProjectIssue）。
-#: 测试据此断言。任何后续改动若往此列表加 ``mc_test_bug`` 即违背核心约束。
-FORBIDDEN_TABLES: tuple[str, ...] = ("mc_test_bug",)
 
+class TestBug(Model):
+    """测试缺陷主表（**测试项目自持，独立于 coding**）。
 
-class TestBugExt(Model):
-    """bug 的测试侧扩展（1:1 挂在 ``mc_project_issues`` 上）。
-
-    ``issue_id`` 唯一指向 ``mc_project_issues.id``（跨包不建 FK，由 service 保证）；
-    ``fingerprint`` 是失败指纹（design §04 §4：``hash(错误签名+步骤类型+响应 diff 特征)``），
-    用于**跨 run 去重**——同一签名归并到同一 bug，不重复建 issue；
-    ``repro`` 存复现维度（steps/env/data/rate）；``from_run_scenario_id`` /
-    ``from_run_id`` 记录来源执行；``case_refs`` / ``scenario_refs`` 记关联用例/场景。
+    ``project_id`` 是**测试项目 id**（不再桥接 coding 项目）；``code`` 形如
+    ``BUG-0001``（按 project 内 max+1，service 层生成）。``fingerprint`` 是失败指纹
+    （design §04 §4），跨 run 去重——同签名归并到同一 bug。
+    ``repro`` 存复现维度（steps/env/data/rate）；``case_refs``/``scenario_refs`` 记
+    关联用例/场景；``scenario_id``/``from_run_scenario_id``/``from_run_id`` 记来源执行。
+    ``root_causes`` 由 :class:`TestBugRootCause` 1:N 关联。
     """
 
     __test__ = False
 
     id = fields.UUIDField(pk=True)
-    issue_id = fields.UUIDField()  # → mc_project_issues.id（1:1，unique）
+    code = fields.CharField(max_length=32)  # BUG-0001
+    project_id = fields.UUIDField()  # → mc_test_project.id（测试项目，非 coding）
+    title = fields.CharField(max_length=512)
+    symptom = fields.TextField(null=True)  # 症状描述
+    status = fields.CharField(max_length=32, default="open")
+    severity = fields.CharField(max_length=32, default="major")
+    priority = fields.IntField(default=2)  # 1/2/3
+    summary = fields.TextField(null=True)
+    resolution_note = fields.TextField(null=True)
     fingerprint = fields.CharField(max_length=64, null=True)  # 失败指纹·去重
-    repro = fields.JSONField(default=dict)  # 复现维度: steps/env/data/rate
-    from_run_scenario_id = fields.UUIDField(null=True)  # 来源执行（mc_test_run_scenario.id）
-    from_run_id = fields.UUIDField(null=True)  # 来源运行（mc_test_run.id）
-    case_refs = fields.JSONField(default=list)  # 关联用例 id 列表
-    scenario_refs = fields.JSONField(default=list)  # 关联场景 id 列表
+    repro = fields.JSONField(default=dict)  # 复现维度 steps/env/data/rate
+    case_refs = fields.JSONField(default=list)
+    scenario_refs = fields.JSONField(default=list)
+    scenario_id = fields.UUIDField(null=True)  # 关联场景
+    from_run_scenario_id = fields.UUIDField(null=True)  # 来源执行
+    from_run_id = fields.UUIDField(null=True)  # 来源运行
+    assignee_id = fields.UUIDField(null=True)
+    created_by = fields.UUIDField(null=True)
+    module = fields.CharField(max_length=128, null=True)  # 所属功能模块（分组维度）
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version（缺陷关联版本）
+    requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（挂到需求，主脊）
+    tags = fields.JSONField(default=list)
     created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+    closed_at = fields.DatetimeField(null=True)
 
     class Meta:
         app = "testing_platform"
-        table = "mc_test_bug_ext"
-        unique_together = (("issue_id",),)
-        indexes = (("fingerprint",),)
+        table = "mc_test_bug"
+        unique_together = (("project_id", "code"),)
+        indexes = (("project_id",), ("fingerprint",), ("status",))
 
 
 class TestBugRootCause(Model):
-    """根因分析（1:N 挂在 issue 上，可迭代——每次诊断追加一行）。
+    """根因分析（1:N 挂 bug，可迭代——每次诊断追加一行）。
 
-    **根因门**（design §18）：``evidence_chain`` 为空则拒绝写入（service 层强制），
-    即每条根因结论必须带证据引用。``classification`` 取 :data:`ROOT_CAUSE_CLASSIFICATIONS`；
-    ``healing_suggestion`` 是脚本级自愈方向（hybrid 自愈预算内可自动应用）；
-    ``blast_radius`` 记受影响范围（模块/路径列表）。
+    **根因门**（design §18）：``evidence_chain`` 为空则拒绝写入（service 层强制）。
+    ``bug_id`` 指向 :class:`TestBug.id`。``issue_id`` 为 legacy 列（旧 coding 桥），
+    本版已不使用，留列避免破坏既有表。
     """
 
     __test__ = False
 
     id = fields.UUIDField(pk=True)
-    issue_id = fields.UUIDField()  # → mc_project_issues.id（1:N）
-    location = fields.CharField(max_length=512, null=True)  # 代码位置（file:line / module）
-    classification = fields.CharField(max_length=32, null=True)  # ROOT_CAUSE_CLASSIFICATIONS
-    attributed_commit = fields.CharField(max_length=64, null=True)  # 引入提交 sha
-    hypothesis = fields.TextField(null=True)  # 根因假设
-    confidence = fields.FloatField(null=True)  # 0.0-1.0
-    fix_suggestion = fields.TextField(null=True)  # 修复建议
-    healing_suggestion = fields.TextField(null=True)  # 脚本级自愈方向
-    blast_radius = fields.JSONField(default=list)  # 受影响范围
-    evidence_chain = fields.JSONField(default=list)  # 证据链（必填，根因门）
+    bug_id = fields.UUIDField()  # → mc_test_bug.id（1:N）
+    issue_id = fields.UUIDField(null=True)  # legacy（弃用）
+    location = fields.CharField(max_length=512, null=True)
+    classification = fields.CharField(max_length=32, null=True)
+    attributed_commit = fields.CharField(max_length=64, null=True)
+    hypothesis = fields.TextField(null=True)
+    confidence = fields.FloatField(null=True)
+    fix_suggestion = fields.TextField(null=True)
+    healing_suggestion = fields.TextField(null=True)
+    blast_radius = fields.JSONField(default=list)
+    evidence_chain = fields.JSONField(default=list)
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
         app = "testing_platform"
         table = "mc_test_bug_root_cause"
-        indexes = (("issue_id",), ("classification",))
+        indexes = (("bug_id",), ("classification",))
 
 
 class TestBugPattern(Model):
-    """缺陷模式（沉淀回流，独立实体——不挂在具体 issue 上）。
+    """缺陷模式（沉淀回流，独立实体——不挂在具体 bug 上）。
 
-    ``symptom_pattern`` 是症状签名（如 "断言 status_code 不符"），``root_cause_kind``
-    是常见根因分类；``hit_count`` 累计命中次数（service :func:`upsert_pattern` +1）。
-    运行结束 → 缺陷模式回流至此表，供后续预防与回归模板生成。
+    ``symptom_pattern`` 是症状签名；``hit_count`` 累计命中次数。
     """
 
     __test__ = False
 
     id = fields.UUIDField(pk=True)
-    symptom_pattern = fields.CharField(max_length=512)  # 症状签名（唯一）
-    root_cause_kind = fields.CharField(max_length=32)  # ROOT_CAUSE_CLASSIFICATIONS
-    prevention = fields.TextField(null=True)  # 预防建议
-    regression_template = fields.JSONField(default=dict)  # 回归模板（场景片段）
+    symptom_pattern = fields.CharField(max_length=512)
+    root_cause_kind = fields.CharField(max_length=32)
+    prevention = fields.TextField(null=True)
+    regression_template = fields.JSONField(default=dict)
     hit_count = fields.IntField(default=0)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -238,11 +272,7 @@ class TestBugPattern(Model):
 
 
 async def create_tables_via_pg() -> None:
-    """Create ``mc_test_bug_*`` tables through the platform raw PG client.
-
-    Used by deployments where Tortoise is not initialized (main service path).
-    Matches the platform convention ``from db import PostgresClient``.
-    """
+    """Create ``mc_test_bug*`` tables through the platform raw PG client."""
     from db import PostgresClient
 
     if not PostgresClient.pool:

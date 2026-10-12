@@ -56,12 +56,15 @@ from rate_limiter import (
     NoAvailableAccountError,
     begin_routing_timing,
     end_routing_timing,
+    begin_routing_request_ctx,
+    end_routing_request_ctx,
 )
 from limits.manager import LimitManager, begin_routing_redis_scope, end_routing_redis_scope, routing_redis_state
 from message_utils import anthropic_to_openai_messages, openai_to_anthropic_response, convert_stream_to_anthropic, responses_to_openai_messages, openai_to_responses_response, iter_sse_payloads
 from rd import JdbcClient
 from db import PostgresClient
 from request_log_writer import request_log_writer
+import compaction_detect
 
 
 # 文件日志目录。默认仓库内 logs/；releases+current 布局下经 LOG_DIR 指到跨版本
@@ -237,28 +240,6 @@ async def _migrate_deprecated_builtin_channels(provider_configs: dict) -> None:
             logger.error(f"渠道 {provider_name} 下架迁移写回失败: {exc}")
 
 
-async def _site_keepalive_loop() -> None:
-    """站点服务窗口保活循环。
-
-    池内标签页长时间不操作会被浏览器丢弃（Chrome 内存回收、供应商会话超时）。
-    本循环按固定节奏遍历已拉起的池，池自己判断哪些 slot 到期该保活（见
-    ``SitePool.keepalive_tick``——它跳过忙的 slot，绝不与正在执行的调用抢标签页）。
-
-    只处理内存里已存在的池：没有站点在跑时每轮只是一次空遍历。
-    """
-    interval = max(15, int(os.environ.get("SITE_KEEPALIVE_TICK_SECONDS", "60")))
-    while True:
-        try:
-            await asyncio.sleep(interval)
-            from mcp_builtin.site_runner import pool as site_pool
-
-            await site_pool.registry.keepalive_tick()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[site-keepalive] cycle failed: {}", exc)
-
-
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """应用生命周期"""
@@ -340,6 +321,10 @@ async def lifespan(_app: FastAPI):
             )
             await _conv_client.connect()
             await _conv_client.ensure_conversation_schema(ttl_days=365)
+            # Agent 对话时间线事件表（每帧一行，seq 有序）。与 agent_messages 同库、
+            # 借用同一客户端；agent_messages 继续作为投影（分页游标/envelope/LLM 上下文
+            # /无帧降级），本表是时间线顺序的唯一权威。见 agent/conversation_store。
+            await _conv_client.ensure_agent_message_events_schema(ttl_days=365)
             conversation_store.attach_client(_conv_client)
             await conversation_store.seed_message_id()
             logger.info("[conversation_store] ClickHouse ready, schema ensured")
@@ -383,7 +368,6 @@ async def lifespan(_app: FastAPI):
     try:
         from db import PostgresClient
         await PostgresClient.migrate_orphan_agents_owner()
-        await PostgresClient.migrate_orphan_scheduled_tasks_owner()
     except Exception:
         logger.exception("[startup] orphan owner reparent migration failed; main service continues")
 
@@ -394,6 +378,23 @@ async def lifespan(_app: FastAPI):
         await notify_core.start()
     except Exception:
         logger.exception("[notify] outbox worker start failed; outbound notifications unavailable")
+
+    # 环境会话后台同步 worker：固定间隔把每个环境的会话副本（元信息 + 活跃会话内容）
+    # 对账到节点。间隔 = settings.env_session_sync_interval（0 = 关闭）；失败只 log。
+    try:
+        from user_platform import session_sync_worker
+        await session_sync_worker.start()
+    except Exception:
+        logger.exception("[env-sync] session sync worker start failed; env session copies stay manual")
+
+    # 环境「代码目录」准备恢复：进程重启会丢掉在途的 clone task，这里把 provisioning
+    # 的环境重跑一遍（节点 clone 幂等，目录已在就秒回）。同时也是存量 worktree/fresh
+    # 环境的首次验证入口（迁移把它们标成 provisioning）。
+    try:
+        from user_platform import environment_service
+        await environment_service.recover_pending_provisions()
+    except Exception:
+        logger.exception("[env] provision recovery failed; stuck-provisioning environments stay failed")
 
     # Agent MCP principal 启动对账：保证每个 Agent 绑定 usage_type='agent' 的 principal，
     # 含历史 Agent 改绑到正确类型。在 mcp_users 表就绪后执行；失败只 log 不阻断启动。
@@ -463,6 +464,14 @@ async def lifespan(_app: FastAPI):
     from user_platform import ios_auto_renew
     ios_wda_renew_task = asyncio.create_task(
         ios_auto_renew.sync_loop(), name="ios-wda-auto-renew"
+    )
+
+    # iOS 设备自动扫描对账：每 30s 一轮，把「节点清单」与「服务端资源行」收敛到一致
+    # （节点明确报未认领→删陈旧行；拔线→标离线保留；插上→自动在线）。让「插上手机
+    # 自动显示在线」不再依赖用户手点扫描。
+    from user_platform import ios_device_reconcile
+    ios_reconcile_task = asyncio.create_task(
+        ios_device_reconcile.sync_loop(), name="ios-device-reconcile"
     )
 
     # 外部榜单候选池：默认关闭的 opt-in 同步。循环内部先查开关，未配置市场管理或
@@ -638,16 +647,26 @@ async def lifespan(_app: FastAPI):
 
     logger.info("服务启动完成")
 
-    # 启动定时任务调度器。闸门 = agent.runner.scheduler_wanted()：任一 Agent 开了
-    # 「定时任务」开关，或库里存在 enabled 的定时任务。原主配置 agent.scheduler_enabled
-    # 总开关已删——它没有任何 UI 入口、默认 false，只会让定时任务静默失效。
+    # 启动工作流调度器。闸门 = agent.runner.scheduler_wanted()：库里存在声明了
+    # 启用 cron 启动方式的工作流定义。定时任务（prompt/script 任务）面已删，
+    # cron 统一走工作流的「启动方式（triggers）」。
     try:
         if await scheduler_wanted():
             AgentTaskRunner.start()
         else:
-            logger.info("无定时任务调度意图（无 Agent 开启定时任务且无 enabled 任务），调度器不启动")
+            logger.info("无定时工作流（无启用 cron 启动方式），工作流调度器不启动")
     except Exception:
-        logger.exception("定时任务调度器启动失败")
+        logger.exception("工作流调度器启动失败")
+
+    # 服务重启时在跑的工作流 run：标记 interrupted 并按 def 的 retry_on_reboot
+    # （默认 true）从头重跑一遍（用户口径：正在跑 → 重跑；不兼容旧数据）。
+    try:
+        from agent import workflow_store
+        relaunched = await workflow_store.recover_interrupted_runs()
+        if relaunched:
+            logger.info("服务重启工作流恢复：%d 条在跑的 run 已重新启动", relaunched)
+    except Exception:
+        logger.exception("工作流重启恢复失败")
 
     # GA chapter6.1/6.3 后台 worker：reflect 脚本热重载 + 自主 TODO 闲置触发。
     # 每个 enabled Agent 一个 ReflectWorker（无脚本即空转），autonomous_enabled 的
@@ -752,6 +771,40 @@ async def lifespan(_app: FastAPI):
 
     attachment_sweeper = asyncio.create_task(_sweep_attachments(), name="attachment-sweeper")
 
+    # 会话运行时状态注册表空闲回收：逐出「空闲超 TTL 且非 busy 且无人订阅」的
+    # 内存实例（实例本身只有几百字节，TTL 是护栏不是救命的；写穿保证 DB 始终有
+    # 最新值，逐出后下次触碰从 DB 装回即收敛）。busy 判断除注册表自身标记外再并
+    # 入两个入口的 _CONV_TASKS，避免漏回收正在跑但忘打标记的会话。
+    session_state_sweeper: asyncio.Task | None = None
+
+    def _extra_session_busy(conv_id: str) -> bool:
+        for mod_name in ("agent.api", "agent.cdp_chat_service"):
+            try:
+                import importlib
+                tasks = getattr(importlib.import_module(mod_name), "_CONV_TASKS", None)
+                t = tasks.get(conv_id) if tasks else None
+                if t is not None and not t.done():
+                    return True
+            except Exception:  # noqa: BLE001 — 模块未导入/无该表按不 busy
+                continue
+        return False
+
+    async def _sweep_session_state() -> None:
+        interval = max(300, int(os.environ.get("SESSION_STATE_SWEEP_INTERVAL", "300")))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                from agent import conversation_state
+                conversation_state.sweep(ttl_seconds=1800.0, extra_busy=_extra_session_busy)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[session-state-sweeper] cycle failed: {}", exc)
+
+    session_state_sweeper = asyncio.create_task(
+        _sweep_session_state(), name="session-state-sweeper"
+    )
+
     orphan_reservation_reaper: asyncio.Task | None = None
 
     async def _reap_orphan_reservations_loop() -> None:
@@ -823,11 +876,6 @@ async def lifespan(_app: FastAPI):
         carrier_keepalive_task = None
         logger.exception("[carrier] keepalive loop startup failed; main service continues")
 
-    # 站点服务窗口保活：池内标签页长时间不操作会被浏览器丢弃（Chrome 内存回收、
-    # 供应商会话超时），站点定义的 keepalive.js 定期在池内空闲 tab 上跑一次维持
-    # 登录态。只处理已拉起的池，无站点时该循环空转（每轮一次内存遍历）。
-    site_keepalive_task = asyncio.create_task(_site_keepalive_loop(), name="site-keepalive")
-
     # 局域网发现（UDP 广播应答，见 lan_discovery.py / docs/lan-discovery.md）。
     # 失败只 warning 不阻断启动；loopback HTTP bind 时自动抑制响应。
     try:
@@ -870,22 +918,16 @@ async def lifespan(_app: FastAPI):
             await carrier_keepalive_task
         except asyncio.CancelledError:
             pass
-    if site_keepalive_task:
-        site_keepalive_task.cancel()
-        try:
-            await site_keepalive_task
-        except asyncio.CancelledError:
-            pass
-        try:
-            from mcp_builtin.site_runner import pool as _site_pool
-
-            await _site_pool.registry.drop_all()
-        except Exception:  # noqa: BLE001 — 收尾失败不阻断停机
-            pass
     if attachment_sweeper:
         attachment_sweeper.cancel()
         try:
             await attachment_sweeper
+        except asyncio.CancelledError:
+            pass
+    if session_state_sweeper:
+        session_state_sweeper.cancel()
+        try:
+            await session_state_sweeper
         except asyncio.CancelledError:
             pass
     if channel_catalog_task:
@@ -910,6 +952,12 @@ async def lifespan(_app: FastAPI):
         ios_wda_renew_task.cancel()
         try:
             await ios_wda_renew_task
+        except asyncio.CancelledError:
+            pass
+    if ios_reconcile_task:
+        ios_reconcile_task.cancel()
+        try:
+            await ios_reconcile_task
         except asyncio.CancelledError:
             pass
     if leaderboard_sync_task:
@@ -1023,6 +1071,11 @@ async def lifespan(_app: FastAPI):
         await _shutdown_step("notify_worker", notify_core.stop())
     except Exception:
         logger.exception("[notify] outbox worker shutdown failed")
+    try:
+        from user_platform import session_sync_worker
+        await _shutdown_step("env_sync_worker", session_sync_worker.stop())
+    except Exception:
+        logger.exception("[env-sync] session sync worker shutdown failed")
     await _shutdown_step("postgres", PostgresClient.close())
     from rd import JdbcClient as _JdbcClient
     await _shutdown_step("redis_pool", _JdbcClient.close(), timeout=5.0)
@@ -1402,17 +1455,25 @@ def _anthropic_error_type_for_status(status_code: int) -> str:
 @app.exception_handler(HTTPException)
 async def openai_http_exception_handler(request: Request, exc: HTTPException):
     detail = exc.detail
-    # 先做零 IO 的硬编码超限识别；只有命中时再按开关决定是否归一。普通错误读取开关
-    # 同样会触发 config store IO，故开关读取延迟到命中后。开关关掉则不归一、原样透传。
-    canonical = retry_policy.canonicalize_upstream_error(exc.status_code, detail)
-    if canonical is not None and config.Config.context_overflow_not_retryable_enabled():
-        # 超限统一出口：status=400、type=invalid_request_error、code/message 由分类查表固定，
-        # 不来自上游、不加前缀。上游原文只进日志（detail 里保留）。
-        if request.url.path in ("/v1/messages", "/messages"):
-            body = {"type": "error", "error": {"type": canonical.type, "message": canonical.message, "code": canonical.code}}
+    # 内部选路错误（NoAvailableAccountError）自带显式业务 code 与 400/429 分流，是内部
+    # 事实源——绝不能拿它的中文 detail 文案去撞上游超限特征表（否则「冷却 9 + 窗口 1」
+    # 这类混合原因会被 detail 里的窗口字样误判成超限 400）。其余错误走硬编码超限识别：
+    # 只有命中时再读开关（普通错误不增加 config store IO）；开关关掉则不归一、原样透传。
+    if not isinstance(exc, NoAvailableAccountError):
+        canonical = retry_policy.canonicalize_upstream_error(exc.status_code, detail)
+        if canonical is not None and config.Config.context_overflow_not_retryable_enabled():
+            # 超限统一出口：status=400、type=invalid_request_error、code/message 由分类查表固定，
+            # 不来自上游、不加前缀。上游原文只进日志（detail 里保留）。compact/suggested_action
+            # 是给第一方客户端（agent 面板/CDP）的机器可读信号：命中即触发/提示压缩。
+            if request.url.path in ("/v1/messages", "/messages"):
+                body = {"type": "error", "error": {
+                    "type": canonical.type, "message": canonical.message, "code": canonical.code,
+                    "compact": True, "suggested_action": "compact",
+                }}
+                return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
+            body = _openai_error(canonical.message, canonical.type, canonical.code)
+            body["error"].update({"compact": True, "suggested_action": "compact"})
             return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
-        body = _openai_error(canonical.message, canonical.type, canonical.code)
-        return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
         normalized_detail = dict(detail)
         normalized_error = dict(normalized_detail["error"])
@@ -1422,10 +1483,22 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
         return JSONResponse(normalized_detail, status_code=exc.status_code, headers=exc.headers)
     message = _error_message_from_detail(detail)
     extra = {}
+    response_status = exc.status_code
     if isinstance(exc, NoAvailableAccountError):
         code = getattr(exc, "code", None) or "no_available_account"
         message = TERMINAL_ERROR_MESSAGES.get(code, TERMINAL_ERROR_MESSAGES["no_available_account"])
         extra = {"kind": code, "code": code}
+        # 窗口超限是载荷/配置类问题，重试无意义：收口成 400 + context_too_large
+        # （与入口预检 _validate_context_budget 同码），客户端据此压缩/调整输入，
+        # 而不是按 429 退避重试空耗。
+        if code == "context_too_large":
+            response_status = 400
+            extra["retries"] = 0
+            extra["compact"] = True
+            extra["suggested_action"] = "compact"
+            message = TERMINAL_ERROR_MESSAGES.get("context_too_large") or (
+                "Your input exceeds the context window of the model. Please compact the conversation or adjust your input."
+            )
         retry_after = _retry_after_for_code(code)
         if retry_after:
             extra["retry_after"] = retry_after
@@ -1443,14 +1516,14 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
         except (TypeError, ValueError):
             pass
     if request.url.path in ("/v1/messages", "/messages"):
-        body = {"type": "error", "error": {"type": _anthropic_error_type_for_status(exc.status_code), "message": message}}
+        body = {"type": "error", "error": {"type": _anthropic_error_type_for_status(response_status), "message": message}}
         if extra:
             body["error"].update(extra)
-        return JSONResponse(body, status_code=exc.status_code, headers=headers or None)
-    body = _openai_error(message, _openai_error_type_for_status(exc.status_code), extra.get("code") or extra.get("kind"))
+        return JSONResponse(body, status_code=response_status, headers=headers or None)
+    body = _openai_error(message, _openai_error_type_for_status(response_status), extra.get("code") or extra.get("kind"))
     if extra:
         body["error"].update(extra)
-    return JSONResponse(body, status_code=exc.status_code, headers=headers or None)
+    return JSONResponse(body, status_code=response_status, headers=headers or None)
 
 
 @app.exception_handler(RequestValidationError)
@@ -1524,6 +1597,14 @@ def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict,
     if context_limit <= 0:
         return
     if not config.Config.context_token_detection_enabled():
+        return
+
+    # 压缩请求**必须跳过本地窗口预检**：它的 body 就是「即将超限的整段历史」，本地
+    # 估算拦在门口 = 压缩永远发不出去 = 超限死循环（客户端只会拿 400 反复尝试压缩再
+    # 被 400 拦下）。压缩链路的口径与选路层一致：关掉一切本地窗口判定，让**上游真实
+    # 窗口**裁决（见 _resolve_compress_candidates / rate_limiter 的 input_token_estimate=0）。
+    # 上游真报了超限，仍由 canonicalize 归一成 400 超限码，语义不变。
+    if compaction_detect.detect_compaction(body) is not None:
         return
 
     # 复用公共计算层（estimate_request_tokens），入口校验用 total_tokens 跟窗口比。
@@ -2374,6 +2455,7 @@ def _build_channel_attempt_log(
         "endpoint": client_request_path or "",
         "client_type": client_type,
         "session_id": route_info.get("session_id"),
+        "subagent_id": route_info.get("subagent_id"),
         "editor_id": route_info.get("editor_id"),
         "editor_session_id": route_info.get("editor_session_id"),
         "task_id": route_info.get("task_id"),
@@ -2423,6 +2505,12 @@ def _build_channel_attempt_log(
             # 命中「异常输出拦截」的规则名（status=output_intercepted 时非空），
             # 让详情页不必从 error 文案里抠规则名。
             "intercepted_by": route_info.get("intercepted_by") or "",
+            # 压缩识别：命中即 true（请求日志列表/详情在客户端列后打「压」标签）。
+            # compaction_client/compaction_source 记录是哪家客户端的哪种信号命中的
+            # （explicit=第一方显式标记；fingerprint=第三方文本指纹；client=命中标签）。
+            "is_compaction": bool(route_info.get("is_compaction")),
+            "compaction_client": (route_info.get("is_compaction") or {}).get("client") or "",
+            "compaction_source": (route_info.get("is_compaction") or {}).get("source") or "",
         },
         "channel_retry_attempts": list(route_info.get("channel_retry_attempts") or []),
         "error": error,
@@ -2453,11 +2541,17 @@ async def _acquire_client_with_routing_timing(
     request_protocol, provider_whitelist, provider_blacklist,
     account_whitelist, is_test, is_probe: bool = False, catalog_snapshot,
     token_estimate: int = 0, input_token_estimate: int = 0,
+    compression_candidates: list[str] | None = None,
+    request_ctx: dict | None = None,
 ) -> tuple:
     routing_timing: dict = {}
     route_started = time.monotonic()
     timing_token = begin_routing_timing(routing_timing)
     redis_token = begin_routing_redis_scope(routing_timing, token_estimate=token_estimate)
+    # 选路前把出站上下文（messages/tools/tool_choice——足够渠道在 check_message 里复现
+    # 自己实际发供应商的请求体）塞进任务级 ContextVar；reserve 阶段的 check_message 按需读。
+    # 作用域与 routing_timing 同（整个 acquire_client_with_provider 含 reserve），finally reset。
+    request_ctx_token = begin_routing_request_ctx(request_ctx)
     try:
         result = await ModelClientPool.acquire_client_with_provider(
             model, tried_accounts, messages, route, api_key,
@@ -2465,6 +2559,7 @@ async def _acquire_client_with_routing_timing(
             provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
             account_whitelist=account_whitelist, is_test=is_test, is_probe=is_probe,
             snapshot=catalog_snapshot, input_token_estimate=input_token_estimate,
+            compression_candidates=compression_candidates,
         )
         routing_timing["route_duration_ms"] = max(0, int((time.monotonic() - route_started) * 1000))
         redis_state = routing_redis_state()
@@ -2474,6 +2569,7 @@ async def _acquire_client_with_routing_timing(
                 routing_timing["redis_timeout_stage"] = redis_state["timeout_stage"]
         return result, routing_timing
     finally:
+        end_routing_request_ctx(request_ctx_token)
         end_routing_redis_scope(redis_token)
         end_routing_timing(timing_token)
 
@@ -2860,6 +2956,14 @@ async def _handle_attempt_failure(
     non_retryable_override = None
     if isinstance(error, HTTPException):
         non_retryable_override = _is_non_retryable_upstream_error(error)
+    # 出口是否会把本错误归一成 400+固定 code（canonical 命中且开关开启）。与
+    # _canonical_context_overflow_exception 同条件；仅此时 classify_failure 允许它
+    # 绕过状态码白名单，避免开关关闭时把上游 500/502 原样吐给客户端。
+    overflow_canonical_active = bool(
+        isinstance(error, HTTPException)
+        and retry_policy.canonicalize_upstream_error(error.status_code, error.detail) is not None
+        and config.Config.context_overflow_not_retryable_enabled()
+    )
     decision = retry_policy.classify_failure(retry_policy.FailureInput(
         is_http_exception=isinstance(error, HTTPException),
         status_code=error.status_code if isinstance(error, HTTPException) else None,
@@ -2870,6 +2974,7 @@ async def _handle_attempt_failure(
         candidates_remaining=retry_count < total_attempts - 1,
         upstream_started=client is not None,
         non_retryable_override=non_retryable_override,
+        overflow_canonical_active=overflow_canonical_active,
         transient_exception=_is_transient_request_exception(error),
         # 流式不完整响应（空流/零 completion，且尚未向客户端输出）与非流式空响应都视为
         # 候选渠道响应质量问题，允许切候选/同账号重试；已输出由 downstream_started 分支优先阻止。
@@ -3145,6 +3250,41 @@ def _apply_api_key_thinking(body: dict, thinking: dict, client_type: str, protoc
         or 1024
     )
     return _inject_thinking_for_protocol(body, mode, max_thinking_tokens, protocol)
+
+
+async def _resolve_compress_candidates(body: dict, api_key: str | None) -> tuple[list[str] | None, dict | None]:
+    """识别「上下文压缩」请求 → 返回 (压缩候选列表，识别命中信息)；非压缩/未配置返回 (None, None)。
+
+    与早期"改写 body.model"的方案不同：这里**不改写 body**，只把候选列表透传给选路层
+    （`_chat_with_retry_for_model` → `acquire_client_with_provider(compression_candidates=...)`），
+    让选路层按"窗口从大到小 + 关掉本地窗口过滤"挑一个发上游——上游用其真实窗口裁决，
+    不再因本地窗口估算把压缩打成 no_available_account。压缩模型配置从「被压缩的模型」
+    （自定义模型/模型策略/真实模型，model_groups 同表）上读，与 selection_strategy /
+    backup_group 同族，绝不写进模型元数据（避免污染 /v1/models）。
+
+    - 命中识别后剥离第一方保留键 ``_purpose``（绝不下发上游）。
+    - 压缩候选读 ``config.Config.get_model_group_compress_models``，空列表 = 未配置 = 当作非压缩走原模型。
+    - 第二返回值是 ``compaction_detect.detect_compaction`` 的命中 dict（{"client","marker","source"}），
+      与候选列表解耦——没配压缩模型也照常返回命中，供请求日志打「压缩」标记。
+    """
+    if not isinstance(body, dict):
+        return None, None
+    hit = compaction_detect.detect_compaction(body)
+    if not hit:
+        return None, None
+    # 剥离保留键，避免下发上游（responses 的原样透传路径会把它带出去）。
+    body.pop(compaction_detect.EXPLICIT_BODY_KEY, None)
+    requested_model = body.get("model")
+    if not requested_model:
+        return None, hit
+    candidates = await config.Config.get_model_group_compress_models(str(requested_model))
+    if not candidates:
+        return None, hit
+    logger.info(
+        "[compaction] armed compress route: client={} source={} model={} candidates={}",
+        hit["client"], hit["source"], requested_model, candidates,
+    )
+    return candidates, hit
 
 
 async def _prepare_client_request_body(body: dict, api_key: str | None, headers: dict | None, endpoint: str, protocol: str = "openai") -> tuple[dict, str]:
@@ -4298,6 +4438,18 @@ async def dispatch_entry(
         model, messages = await _validate_chat_request(body, api_key)
         full_kwargs = _build_protocol_kwargs(body, "openai", "openai")
 
+    # ── 上下文压缩 → 压缩选路 ──
+    # 命中「上下文压缩」且被压缩的模型配了压缩候选列表时，把候选列表透传给选路层，
+    # 让选路层「按窗口从大到小 + 关掉本地窗口过滤」挑一个压缩模型发上游（上游用真实窗口
+    # 裁决），而不是本地窗口估算把压缩打成 no_available_account。识别在 model 校验之后、
+    # orchestrator 之前：body 仍是客户端原协议（含识别锚点），改的是 full_kwargs 透传键。
+    # compaction_hit（识别命中信息，无论是否配了压缩模型）也透传，落 request_logs 打「压缩」标记。
+    compression_candidates, compaction_hit = await _resolve_compress_candidates(body, api_key)
+    if compression_candidates:
+        full_kwargs["compression_candidates"] = compression_candidates
+    if compaction_hit:
+        full_kwargs["_compaction_hit"] = compaction_hit
+
     stream = _request_stream_enabled(body)
     request_id = _new_request_id()
     if editor_request_context and editor_request_context.get("first_request"):
@@ -4607,10 +4759,17 @@ TERMINAL_ERROR_MESSAGES = {
     "concurrent_limit_exceeded":        "Concurrency limit exceeded; please retry later.",
     "quota_exhausted":                  "Upstream quota exhausted.",
     "no_available_account":              "No available account for the requested model.",
+    "context_too_large":                "Your input exceeds the context window of the model. Please compact the conversation or adjust your input.",
+    # 上游超限归一码（retry_policy.canonicalize_upstream_error 产出）。message 与归一表
+    # 固定文案同源，且必须带客户端可识别的锚点：Claude Code 靠 "prompt is too long"
+    # 触发自动压缩，OpenAI 系客户端靠 "context_length_exceeded"/"maximum context length"。
+    "context_length_exceeded":          "Your input exceeds the context window of the model. Please compact the conversation or adjust your input.",
+    "prompt_too_long":                  "prompt is too long: Please compact the conversation or adjust your input.",
+    "input_too_long":                   "Your input exceeds the context window of the model. Please compact the conversation or adjust your input.",
+    "model_context_limit":              "Your input exceeds the context window of the model. Please compact the conversation or adjust your input.",
+    "max_tokens_exceeded":              "max_tokens exceeds the remaining context window. Please compact the conversation or lower max_tokens.",
     "service_busy":                     "Service temporarily busy; please retry.",
     "retry_exhausted":                  "Request failed after retries.",
-    "upstream_exception":               "Upstream service error; please retry.",
-    "incomplete_response":              "Upstream returned an incomplete response.",
     "api_key_expired":                  "API key has expired.",
     "api_key_disabled":                 "API key has been disabled.",
     "api_key_invalid":                  "Invalid API key.",
@@ -4637,36 +4796,104 @@ def _retryable_client_error_detail(code: str, retries: int, upstream_status: int
 
 
 def _terminal_429_from_last_error(last_error: Exception | None, max_retries: int) -> tuple[str, int | None]:
-    """从最后一次失败推导 (code, upstream_status)。retry_after 由调用方按 code 决定。"""
+    """从最后一次失败推导 (code, upstream_status)。retry_after 由调用方按 code 决定。
+
+    架构口径：对客户端只有两类终态——400（请求不可继续）与 429（可重试，分类型）。
+    上游 5xx / 网络断 / 超时 / 空响应都是**内部事件**，只用于日志与冻结判定，耗尽后
+    一律归 `retry_exhausted`（429 的一个类型），不再发明 `upstream_exception` 这种
+    「其它」兜底码——它把性质完全不同的失败揉成一句，且诱导客户端重试永不成功的请求。
+
+    唯一例外：上下文/输入超限。中继常把它降级成 500/502、丢 code、用自己方言写文案，
+    attempt 级归一就可能漏接；走到耗尽说明重试已无意义，唯一有用的动作是让客户端压缩。
+    所以这里对**所有**错误类型（含渠道 spec 抛的原生异常、不完整流挂的上游原因）再做一次
+    零 IO 的超限识别，认出即归对应的超限 code，由调用方转 400——绝不落 429 让客户端空等。
+    判定优先级与 attempt 级一致：显式业务 code > 超限文案 > 状态码。
+    """
     if last_error is None:
         return "no_available_account", None
     # 改动 4 新增的 API-Key 级失败：detail dict 带 code，优先透传
     if isinstance(last_error, HTTPException):
         detail = last_error.detail
         if isinstance(detail, dict) and detail.get("code"):
+            # 候选窗口过滤归因（context_too_large）与其它业务码都原样透传；调用方按
+            # code 决定终态（超限码 → 400，其余 → 429）。
             return str(detail["code"]), last_error.status_code
+    # 选号/资源级失败：按 reason 映射的业务码（no_available_account/concurrent/quota/
+    # service_busy/rate_limit），重试无意义或按码决定，不在此改写。
     if isinstance(last_error, NoAvailableAccountError):
         return getattr(last_error, "code", None) or "no_available_account", None
+    # 超限识别：HTTPException 看 detail、原生异常看 str(e)、不完整流看挂载的上游原因。
+    # canonical_overflow_error 零 IO，只认超限类目（跳过 thinking_budget_invalid 这类
+    # 同样归一但与超限无关的参数错）。
+    status_hint = last_error.status_code if isinstance(last_error, HTTPException) else None
+    detail_hint = last_error.detail if isinstance(last_error, HTTPException) else str(last_error)
+    if isinstance(last_error, IncompleteStreamError) and getattr(last_error, "upstream_error", None):
+        upstream = last_error.upstream_error
+        if isinstance(upstream, HTTPException):
+            status_hint, detail_hint = upstream.status_code, upstream.detail
+        else:
+            detail_hint = f"{detail_hint} {upstream}"
+    canonical = retry_policy.canonical_overflow_error(status_hint, detail_hint)
+    if canonical is not None and config.Config.context_overflow_not_retryable_enabled():
+        return canonical.code, status_hint
+    # 空响应/不完整流：内部事件（换候选常能解决），耗尽归 retry_exhausted，不作对外码。
     if isinstance(last_error, (EmptyNonStreamResponseError, IncompleteStreamError)):
-        return getattr(last_error, "code", None) or "incomplete_response", None
+        return "retry_exhausted", None
     if isinstance(last_error, HTTPException):
         sc = last_error.status_code
         if sc == 429:
             return "rate_limit_exceeded", sc
-        return "upstream_exception", sc
+        # 401/403/404：账号失效/无权限/模型不存在——每个候选都返回它=没有可用账号，
+        # 重试永不成功，归 no_available_account（不在可重试集合，不挂 Retry-After）。
+        if sc in (401, 403, 404):
+            return "no_available_account", sc
+        # 5xx 及其它渠道 HTTP 错误：瞬时故障耗尽 → retry_exhausted。
+        return "retry_exhausted", sc
+    # 网络/传输/超时/停滞等原生异常：瞬时故障耗尽 → retry_exhausted。
     return "retry_exhausted", None
 
 
 # 哪些业务码建议客户端短退避重试（挂 Retry-After: 1）。配额/失效类不挂——重试无意义。
+# no_available_account 不在此：账号/模型不可用，重试永不成功。
+# retry_exhausted 在此：上游 5xx/网络/超时/空响应等瞬时事件耗尽，短退避后再试有意义。
+# 空响应不再单列 incomplete_response 对外码——它是内部事件，耗尽后归 retry_exhausted。
 _RETRYABLE_CODES = {
     "rate_limit_exceeded", "concurrent_limit_exceeded", "service_busy",
-    "retry_exhausted", "incomplete_response", "upstream_exception",
+    "retry_exhausted",
     "api_key_rate_limit_exceeded", "api_key_concurrent_limit_exceeded",
 }
 
 
 def _retry_after_for_code(code: str) -> int | None:
     return 1 if code in _RETRYABLE_CODES else None
+
+
+def _terminal_client_error(code: str, retries: int, upstream_status: int | None) -> HTTPException:
+    """重试耗尽后的终端 HTTPException：429（可重试，挂 Retry-After）或 400（请求不可继续）。
+
+    超限类 code 一律转 400 + 压缩提示，绝不落进 429：429 会被 Claude Code / SDK 内部退避
+    重试、并在耗尽后渲染成「API Error: Request rejected (429) · …」，客户端只会等不会压缩；
+    而输入超限时重发必然再失败，唯一有用的动作是压缩。终端各调用点（对话/媒体/TTS）统一
+    走本函数，避免「code 已归因成超限、状态码却还是 429」的分裂态。
+
+    detail 用标准 error 信封（不是 429 的 kind/code 平铺形状）：400 由出口 handler 直接
+    透传；超限开关开着时 handler 的 canonicalize 分支会把它再归一一次并补 compact 字段。
+    """
+    if retry_policy.overflow_code_of(code):
+        message = TERMINAL_ERROR_MESSAGES.get(code) or TERMINAL_ERROR_MESSAGES["context_too_large"]
+        detail = _openai_error(message, "invalid_request_error", code)
+        detail["error"].update({
+            "compact": True,
+            "suggested_action": "compact",
+            "retryable": False,
+            "upstream_status": upstream_status,
+            "retries": retries,
+        })
+        return HTTPException(status_code=400, detail=detail)
+    return HTTPException(
+        status_code=429,
+        detail=_retryable_client_error_detail(code, retries, upstream_status, _retry_after_for_code(code)),
+    )
 
 
 
@@ -4850,6 +5077,7 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     client_request_path = kwargs.pop("client_request_path", None)
     client_type = kwargs.pop("client_type", "unknown")
     session_id = kwargs.pop("session_id", None) or kwargs.pop("client_session_id", None)
+    subagent_id = kwargs.pop("subagent_id", None)
     editor_id = kwargs.pop("editor_id", None)
     editor_session_id = kwargs.pop("editor_session_id", None)
     task_id = kwargs.pop("task_id", None) or kwargs.pop("_task_id", None)
@@ -4859,21 +5087,18 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     api_key_parent_id = kwargs.pop("api_key_parent_id", None)
     client_request_body = kwargs.pop("client_request_body", None)
     request_protocol = kwargs.pop("request_protocol", None)
-    # 重试遥测回调（可选）：agent 链路把它随请求带上，网关在每次重试决策点调用它，
-    # 让对话界面能显示「重试中 第N次」。网关自身仍是静默重试——回调只做 UI 提示，
-    # 不改变控制流，也不向 agent 主循环冒泡为错误。
-    on_retry = kwargs.pop("on_retry", None)
-
-    async def _notify_retry(scope: str, attempt: int, mx: int, err, provider=None, account=None) -> None:
-        if on_retry is None:
-            return
-        try:
-            await on_retry({
-                "attempt": int(attempt), "max": int(mx), "reason": str(err),
-                "scope": scope, "provider": str(provider or ""), "account": str(account or ""),
-            })
-        except Exception:  # noqa: BLE001 — 遥测回调失败绝不能影响重试主流程
-            pass
+    # 压缩专用选路候选：非 None 时本次请求走「压缩候选列表 + 按窗口从大到小 + 关本地窗口过滤」。
+    # 必须在深拷贝 kwargs 进 attempt_kwargs（见 build_attempt_body）之前取出，避免透传上游。
+    compression_candidates = kwargs.pop("compression_candidates", None) or None
+    # 压缩识别命中信息（{"client","marker","source"}）：与是否配了压缩模型无关，只要识别为
+    # 压缩就带进来，落 routing_detail.is_compaction 让请求日志打「压」标签。同样必须在下发
+    # 前弹出——虽然出站 body 走 payload_keys 白名单不会带它，但 attempt_kwargs 还会被
+    # build_attempt_body 深拷贝进 request_body 落库/诊断，留着只会污染这两处。
+    compaction_hit = kwargs.pop("_compaction_hit", None) or None
+    # 网关内部选路重试（渠道内层同账号 / 换候选 / 组回退）是平台细节，绝不该冒泡到
+    # 对话 UI——之前 agent 链路传 on_retry 回调把「切换候选 xxx/yyy」漏到面板是架构
+    # 越界。GatewayLLMBridge 已不再传 on_retry；这里也不再 pop/调用，彻底切断这条线。
+    # 网关重试仍可在 RequestLogs 里查到（routing_detail.channel_retry_attempts）。
 
     client = None
     account_client = None
@@ -4919,7 +5144,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
         if not reuse_candidate:
             provider_name = None
             username = None
-        route_info = {"estimated_prompt_tokens": estimated_prompt_tokens}
+        # 每个 attempt 重建一次诊断槽。is_compaction 与候选无关，一并给到初始槽，
+        # 让「选路就失败、尚未走到 last_route_info 重建」的行也不丢压缩标记。
+        route_info = {"estimated_prompt_tokens": estimated_prompt_tokens, "is_compaction": compaction_hit}
         attempt_start = time.time()
         attempt_logged = False
         attempt_stream_summary = None
@@ -4955,6 +5182,9 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     catalog_snapshot=catalog_snapshot,
                     token_estimate=token_reservation_estimate,
                     input_token_estimate=estimated_prompt_tokens,
+                    compression_candidates=compression_candidates,
+                    request_ctx={"messages": messages, "tools": kwargs.get("tools"),
+                                 "tool_choice": kwargs.get("tool_choice")},
                 )
                 username = getattr(client, 'username', None)
                 candidate_reservation = CandidateReservation(
@@ -4991,6 +5221,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             route_info["_is_save_log"] = is_save_log
             route_info["client_type"] = client_type
             route_info["session_id"] = session_id
+            route_info["subagent_id"] = subagent_id
+            # 压缩识别命中（{"client","marker","source"}）：命中即落 routing_detail.is_compaction，
+            # 请求日志列表与详情据此在客户端列后打「压」标签。未命中为 None，不打标。
+            route_info["is_compaction"] = compaction_hit
             route_info["editor_id"] = editor_id
             route_info["editor_session_id"] = editor_session_id
             route_info["task_id"] = task_id
@@ -5432,7 +5666,6 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                     yield {"_last_route_info": last_route_info}
                 inner_index += 1
                 reuse_candidate = True
-                await _notify_retry("inner_retry", inner_index + 1, inner_limit, e, provider_name, username)
                 logger.info(
                     f"[重试调度._chat_with_retry] 渠道内层同账号重试 provider={provider_name}, "
                     f"account={username}, 第{inner_index + 1}/{inner_limit}次: {e}"
@@ -5471,7 +5704,6 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
                 # 外层换候选：消耗一个候选名额，下一轮重新选路。
                 outer_index += 1
                 reuse_candidate = False
-                await _notify_retry("candidate_switch", outer_index + 1, total_attempts, e, provider_name, username)
                 continue
             # _handle_attempt_failure deliberately skips finalization above so each
             # terminal branch can decide its own status.  The fall-through branch
@@ -5542,14 +5774,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
             last_route_info,
         )
     # 所有不可重试客户端错误已在 attempt 内原样抛出；走到这里的都是资源/上游暂时失败，
-    # 对客户端统一 429 + 英文业务码（真实 upstream_status 仍在 attempt 日志）。
+    # 对客户端统一 429 + 英文业务码（真实 upstream_status 仍在 attempt 日志）。超限归因
+    # （context_too_large 等）由 _terminal_client_error 转 400 + 压缩提示。
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    raise HTTPException(
-        status_code=429,
-        detail=_retryable_client_error_detail(
-            code, max_retries, upstream_status, _retry_after_for_code(code),
-        ),
-    )
+    raise _terminal_client_error(code, max_retries, upstream_status)
 
 
 async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
@@ -6338,8 +6566,7 @@ async def _media_generation_with_retry(
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    detail = _retryable_client_error_detail(code, max_retries, upstream_status, _retry_after_for_code(code))
-    raise HTTPException(status_code=429, detail=detail)
+    raise _terminal_client_error(code, max_retries, upstream_status)
 
 
 async def _tts_generation_with_retry(
@@ -6616,8 +6843,7 @@ async def _tts_generation_with_retry(
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    detail = _retryable_client_error_detail(code, max_retries, upstream_status, _retry_after_for_code(code))
-    raise HTTPException(status_code=429, detail=detail)
+    raise _terminal_client_error(code, max_retries, upstream_status)
 
 
 async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
@@ -6802,6 +7028,7 @@ except Exception:
     logger.exception("[testing-platform] mount skipped")
 
 
+
 # ── 前端 SPA 静态资源与路由回退 ──────────────────────────────────────────
 # 生产环境：将 user-frontend/dist 作为 SPA 资产目录暴露，并对未匹配的
 # 浏览器路径回退到 index.html，避免刷新 /console、/manager 等子路由时 404。
@@ -6812,7 +7039,9 @@ _ADMIN_DIST_DIR = BASE_DIR / "user-frontend" / "dist"
 _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
-_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc", "/oauth")
+# /auth 是 LobsterAI 环回回调路径（127.0.0.1:{port}/auth/callback，portal 登录页硬校验），
+# 不进这里会被 SPA catch-all 当页面吞掉，回调就变成前端页而非认领接口。
+_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc", "/oauth", "/authorize", "/auth")
 
 if _ADMIN_DIST_DIR.exists():
     app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")

@@ -115,6 +115,17 @@ async def run_source_sync(
                 })
             else:
                 result.update({"action": "skipped", "reason": "code 源 config.git_id 为空"})
+        elif source.kind == "openapi":
+            # openapi 源：定时重新拉 spec URL → 幂等导入接口（同 code 走确定性同步）。
+            url = source.config.get("url")
+            if url:
+                from .importers import fetch_spec_url, import_openapi
+
+                text = await fetch_spec_url(str(url))
+                rows = await import_openapi(text, source.project_id)
+                result.update({"action": "import_openapi", "endpoints": len(rows)})
+            else:
+                result.update({"action": "skipped", "reason": "openapi 源 config.url 为空"})
         else:
             result.update({
                 "action": "skipped",

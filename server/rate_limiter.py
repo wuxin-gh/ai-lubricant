@@ -106,6 +106,30 @@ def end_routing_timing(token) -> None:
     _ROUTING_TIMING.reset(token)
 
 
+# 请求级出站上下文：选路前由编排层 set（messages/tools/tool_choice——足够渠道复现
+# 自己实际发供应商的请求体），reserve 阶段的 check_message 按需读。渠道在**选路时**就能
+# 算出「这条请求发到我这儿到底多大」，超限即拒绝该候选、换下一个渠道/账号，全部候选都
+# 拒才按主因收口成业务码（见 _REASON_TO_BUSINESS_CODE 的 context_window_exceeded）。
+# 任务级 ContextVar（同 _ROUTING_TIMING 先例），请求结束由编排层 finally reset，不跨请求泄漏。
+_ROUTING_REQUEST_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "routing_request_ctx", default=None
+)
+
+
+def begin_routing_request_ctx(ctx: dict | None = None):
+    return _ROUTING_REQUEST_CTX.set(ctx if isinstance(ctx, dict) else {})
+
+
+def end_routing_request_ctx(token) -> None:
+    _ROUTING_REQUEST_CTX.reset(token)
+
+
+def current_routing_request_ctx() -> dict | None:
+    """当前请求的出站上下文；未 set（admin 只读预检、单测等）返回 None——
+    调用方据此退回老签名钩子调用，绝不拿半个上下文去猜渠道的出站形态。"""
+    return _ROUTING_REQUEST_CTX.get()
+
+
 def _routing_stage_started() -> float:
     return time.monotonic()
 
@@ -219,6 +243,10 @@ _REASON_TO_BUSINESS_CODE = {
     "selection_deadline": "no_available_account",
     "selection_exhausted": "no_available_account",
     "selection_returned_none": "no_available_account",
+    # 窗口超限是配置/载荷类问题，无重试意义：归专用码 context_too_large，由调用方
+    # 转 400（与入口预检 _validate_context_budget 同码），客户端据此调整输入或压缩，
+    # 而不是按 429 退避重试。
+    "context_window_exceeded": "context_too_large",
 }
 
 
@@ -807,14 +835,22 @@ class AccountClient:
         lease = result.lease
         if lease is None:
             return result
+        test_probe = bool(getattr(self, "_is_test", False))
         async with self._lock:
             if lease.local_fallback and self.concurrent_limit > 0 and self._in_flight >= self.concurrent_limit:
                 from limits.rules import LimitDecision, LimitReservation
                 return LimitReservation(None, LimitDecision(False, "concurrent_limit"))
             self._limit_leases[lease.lease_id] = lease
             self._lease_context.set((*self._lease_context.get(), lease.lease_id))
-            self._requests.append(time.time())
+            if not test_probe:
+                # 本地频次窗口是评分信号（也喂 last_request_at → 定时检测 skip_if_requested_within），
+                # 测试/探测不计入，避免一次手动测试把该账号下轮探测跳过、污染频率评分。
+                self._requests.append(time.time())
             self._in_flight += 1
+        if test_probe:
+            # 测试/探测只占并发：不写渠道侧 message 配额账本（预占侧 ledger 已在
+            # acquire_account 按 is_test 清零）。
+            return result
         try:
             await self.provider.record_message(model_id, messages)
         except BaseException:
@@ -2166,6 +2202,26 @@ class ModelClientPool:
             return rewritten
         return rewritten
 
+    @staticmethod
+    def _display_info_from_row(row: dict) -> dict:
+        """取上游模型行里 spec 声明的「其他信息」展示键（_ 前缀标量，如 _cost_multiplier）。
+
+        下划线前缀 = 展示专用快照：落进 extra_config 后不会进 apply_extra_config_overrides
+        的出站注入（出站侧跳过 _ 前缀），只给管理端「其他信息」列渲染。
+        """
+        return {
+            k: v for k, v in row.items()
+            if isinstance(k, str) and k.startswith("_") and isinstance(v, (str, int, float, bool))
+        }
+
+    @staticmethod
+    def _merge_display_extra(stored: dict | None, info: dict | None) -> dict:
+        """合并库内 extra_config 与上游最新展示键：用户设置（非下划线键）原样保留，
+        展示键整组换上游最新值（上游撤掉倍率时不残留旧快照）。"""
+        merged = {k: v for k, v in (stored or {}).items() if not str(k).startswith("_")}
+        merged.update(info or {})
+        return merged
+
     @classmethod
     def _build_upstream_model_rows(
         cls,
@@ -2191,6 +2247,12 @@ class ModelClientPool:
             # 落库用的目标名：规则搜到就改名，撞名无所谓（渠道允许多个同名）。
             rewritten_model_id = cls._resolve_target_model_id(
                 provider_name, upstream_id, public_model_id, tracked_map)
+            # 下划线前缀的展示键：spec 在模型条目顶层塞的、给管理端模型列表「其他信息」
+            # 列用的附加信息（如龙虾/loomy 的 _cost_multiplier、codebuddy/codearts 的
+            # _model_desc）。原样透传给前端，前端落库进 extra_config 快照；下划线前缀
+            # 避开 apply_extra_config_overrides 的出站注入（绝不污染发往上游的请求体）。
+            # 取值口径与定时同步落库共用 _display_info_from_row（两处必须是同一份定义）。
+            extra_info = cls._display_info_from_row(model)
             rows.append({
                 "upstream_model_id": upstream_id,
                 "model_id": rewritten_model_id,
@@ -2200,6 +2262,8 @@ class ModelClientPool:
                 "name": model.get("name") or public_model_id or upstream_id,
                 "tracked": upstream_id in tracked_map,
                 "current_model_id": rewritten_model_id,
+                # 展示键（spec 声明、框架透传、前端落 extra_config 快照；取不到就不显示）。
+                **extra_info,
                 # Provider implementations may expose the original upstream
                 # payload under raw; the base/custom provider path keeps it at
                 # the model root, so preserve that metadata instead of
@@ -2549,8 +2613,9 @@ class ModelClientPool:
     async def scheduled_test_loop(cls):
         """定时渠道检测：按各渠道 scheduled_test 配置到点跑一次 /accounts/test 同款流程。
 
-        走 is_probe 模式：与手动测试一样绕过选路/预占（冻结键不拦探测），但失败时按正常
-        请求语义记健康度 + 冻结。是否按新周期刷新已冻结对象的 TTL 由渠道级冻结策略
+        走 is_probe 模式：与手动测试一样照常占每账号并发槽位（只不写 RPM/TPM 账本、
+        冻结键不拦探测），失败时按正常请求语义记健康度 + 冻结。是否按新周期刷新已冻结对象的
+        TTL 由渠道级冻结策略
         freeze_policy.refresh_freeze_on_failure 在冻结写入点判定，与请求模式无关，本循环不再透传。
         成功会解除临时或永久冻结（clear_runtime_freeze_on_success），
         但绝不改账号 switch / 渠道 enabled；禁用对象不会进入定时检测。与 check_account_loop
@@ -3398,6 +3463,26 @@ class ModelClientPool:
                 return True
         return False
 
+    @staticmethod
+    def _reset_models_fetch_proxy_decision() -> None:
+        """拉模型前清掉上一次出站的代理决策——ContextVar 是 task 级的，
+        不清就会把同一 task 里更早的认证/探测出站当成「本次拉模型的代理」。"""
+        try:
+            from providers.proxy_manager import reset_outbound_proxy
+            reset_outbound_proxy()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _models_fetch_proxy_decision() -> dict | None:
+        """读取 ProxyManager 在真正出站前记下的代理决策（mode/proxy_config_id/前缀），
+        供管理端排查「改了账号代理，拉模型到底走没走代理」。未出站（静态列表）返回 None。"""
+        try:
+            from providers.proxy_manager import take_outbound_proxy
+            return take_outbound_proxy()
+        except Exception:
+            return None
+
     @classmethod
     async def fetch_provider_upstream_models(cls, provider_name: str) -> dict:
         """打上游拉全量模型列表，与 provider_models 表中该渠道已有行做 join，供管理端选择导入。
@@ -3449,16 +3534,18 @@ class ModelClientPool:
                 detail += f"，最后错误: {last_init_error}"
             raise HTTPException(status_code=503, detail=detail)
 
+        # 标记只代表本次调用的结果，调用前清掉上一轮残留。
+        client._last_fetch_models_error = ""
+        cls._reset_models_fetch_proxy_decision()
         models = await client.fetch_upstream_model_list()
         if not models:
             fetch_err = getattr(client, "_last_fetch_models_error", "") or ""
             if fetch_err:
-                # 上游真的请求失败（网络/HTTP 错误）：502
+                # 上游真的请求失败（网络/超时/HTTP 错误/格式不符）：502
                 logger.warning(f"[{provider_name}] 上游模型列表获取失败: {fetch_err}")
                 raise HTTPException(status_code=502, detail=f"上游模型列表获取失败: {fetch_err}")
-            # 上游返回 200 但无可导入模型（例如全部被策略过滤、或上游列表为空）：
-            # 返回空列表给前端，不报错，由前端提示“无可用模型”。
-            logger.info(f"[{provider_name}] 上游返回 200 但模型列表为空，返回空列表给前端")
+            # 上游正常返回空列表（本次没有模型）：返回空列表给前端，不报错。
+            logger.info(f"[{provider_name}] 上游返回空模型列表，返回空列表给前端")
             return {"provider": provider_name, "upstream_models": []}
 
         existing_rows = await PostgresClient.list_provider_models(provider_name)
@@ -3507,9 +3594,23 @@ class ModelClientPool:
                     client = await pool.get_initialized_provider()
                     if client is None:
                         continue
+                    # 标记只代表本次调用的结果，调用前清掉上一轮残留（代码渠道的
+                    # fetch_models 由作者实现，不一定成功时清空）。
+                    client._last_fetch_models_error = ""
+                    cls._reset_models_fetch_proxy_decision()
                     upstream = await client.fetch_upstream_model_list()
                 except Exception:
                     logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
+                    continue
+
+                # 本次拉取可不可信，只看渠道报的失败标记：请求/取值任一步抛异常都会写它。
+                # 有标记 = 本次不可信，整轮不增、不改、不删（一次网络抖动不该清空模型表）；
+                # 没标记 = 正常返回，返回什么就按什么处理，空列表也照常对账（含全量下线）。
+                fetch_err = getattr(client, "_last_fetch_models_error", "") or ""
+                if fetch_err:
+                    logger.warning(
+                        f"[{provider_name}] 上游模型列表拉取失败，跳过本轮同步（不增/不改/不删）: {fetch_err}"
+                    )
                     continue
 
                 existing = await PostgresClient.list_provider_models(provider_name)
@@ -3522,16 +3623,6 @@ class ModelClientPool:
                 # is_regex 是规则命中标记，regex_model_id 是替换后的名字。同步就是消费
                 # 这两个字段，不再自己重算一遍判定——预览看到的过滤与改名就是真正落库的。
                 rows = cls._build_upstream_model_rows(provider_name, upstream or [], existing_map)
-                if not rows:
-                    # 统一规则：只有真正解析出至少一个模型才允许做对账。
-                    # 请求失败、空响应、空列表、响应结构异常、列表项均无有效 ID，
-                    # 一律视为本次没有正常返回，整轮不增、不改、不删。
-                    fetch_err = getattr(client, "_last_fetch_models_error", "") or ""
-                    logger.warning(
-                        f"[{provider_name}] 上游未正常返回模型列表，跳过本轮同步（不增/不改/不删）"
-                        + (f": {fetch_err}" if fetch_err else "")
-                    )
-                    continue
                 upstream_ids = {row["upstream_model_id"] for row in rows}
                 # 规则就是过滤条件：is_regex=False 的行丢掉，留下的取 regex_model_id
                 # （替换后的名字）落库——deepseek-v4-flash-free 被规则搜到才留下并改名，
@@ -3555,12 +3646,20 @@ class ModelClientPool:
                     if targets[uid] != existing_map[uid]
                 }
 
+                # 每行上游展示键（_cost_multiplier 等）：to_add 落库时带进 extra_config，
+                # 否则定时同步新增的行「其他信息」永远空（手动导入路径是前端带 extra_config）。
+                info_by_uid = {row["upstream_model_id"]: cls._display_info_from_row(row) for row in rows}
+
                 for uid in to_add:
-                    await PostgresClient.upsert_provider_model(provider_name, uid, targets[uid])
-                for uid in to_update:
-                    # 改名沿用原行 extra_config（含行级 enabled 开关），不传会被 ON CONFLICT 清空。
                     await PostgresClient.upsert_provider_model(
-                        provider_name, uid, targets[uid], extra_config=existing_extra.get(uid) or {}
+                        provider_name, uid, targets[uid], extra_config=info_by_uid.get(uid) or {}
+                    )
+                for uid in to_update:
+                    # 改名沿用原行 extra_config（含行级 enabled 开关），不传会被 ON CONFLICT 清空；
+                    # 展示键（下划线键）趁机换成上游最新值，用户设置原样保留。
+                    await PostgresClient.upsert_provider_model(
+                        provider_name, uid, targets[uid],
+                        extra_config=cls._merge_display_extra(existing_extra.get(uid), info_by_uid.get(uid)),
                     )
                 for uid in to_remove:
                     await PostgresClient.delete_provider_model(provider_name, uid)
@@ -5109,6 +5208,7 @@ class ModelClientPool:
             "no_model_route": "模型未配置 provider_models 路由",
             "entry_provider_missing": "专用线路 provider 不在模型路由中",
             "model_tpm_limited": "模型达到 TPM 限制",
+            "context_window_exceeded": "预估输入超过模型上下文窗口",
             "operation_mismatch": "output_modalities 不匹配当前媒体操作",
             "group_provider_filtered": "模型组 provider 白/黑名单过滤",
             "api_key_provider_filtered": "API Key provider 白/黑名单过滤",
@@ -5241,12 +5341,14 @@ class ModelClientPool:
             is_probe: 定时检测模式，与 is_test 同样绕过冻结/冷却过滤（探测的目标正是异常账号），
                      但**尊重**账号 disabled / 渠道 enabled——禁用状态不进入检测周期。
                      二者在失败收口处区分：is_test 不冻结，is_probe 走正常冻结逻辑。
-            input_token_estimate: 本次请求预估输入 token（不含输出）。>0 时按渠道模型
-                     ``extra_config.max_context_tokens`` 过滤：预估输入超过该渠道模型声明的
-                     输入窗口上限则跳过该候选（该渠道装不下，发过去必然 400）。
+            input_token_estimate: 本次请求预估输入 token（不含输出）。>0 时按输入窗口上限过滤：
+                    渠道行 ``extra_config.max_context_tokens`` 优先，未声明时回落到模型元数据的
+                    ``max_context_tokens``。预估输入超过该上限则跳过该候选（该渠道装不下，
+                    发过去必然 400）；两处都取不到（<=0）表示未知，不过滤。
         """
         now = time.time()
         route_type = "route" if route else "smart"
+        snapshot = snapshot or model_catalog.current_snapshot()
         candidates = []
         tpm_limited_models = []
         skip_reasons: dict[str, int] = defaultdict(int)
@@ -5289,6 +5391,21 @@ class ModelClientPool:
                 skip_reasons["model_tpm_limited"] += 1
                 continue
 
+            # 输入窗口兜底上限：渠道行未声明 extra_config.max_context_tokens 时，回落到
+            # 模型元数据的 max_context_tokens（同一模型在元数据侧声明的上下文窗口）。按
+            # routed_model 取一次，候选行内复用；两处都取不到（0）表示未知，不过滤。
+            metadata_ctx_limit = 0
+            if input_token_estimate > 0:
+                metadata, _ = cls._metadata_for_model(
+                    routed_model,
+                    getattr(snapshot, "metadata", None) or {},
+                    getattr(snapshot, "group_metadata", None) or {},
+                )
+                try:
+                    metadata_ctx_limit = int(metadata.get("max_context_tokens") or 0)
+                except (TypeError, ValueError):
+                    metadata_ctx_limit = 0
+
             for provider_name, pool, model_route in model_candidates:
                 if not await _timed_routing_call(
                     "candidate_operation_check_ms",
@@ -5299,14 +5416,17 @@ class ModelClientPool:
                 upstream_model_id = model_route.get("upstream_model_id") or routed_model
 
                 # 输入窗口过滤：渠道模型在 extra_config 里声明的 max_context_tokens 是该
-                # 渠道模型的输入窗口上限。预估输入 token 超过它则跳过该候选（发过去必然
-                # context_too_large）。两值任一 <=0 表示「不限制/未知」，不过滤保持原行为。
+                # 渠道模型的输入窗口上限（渠道声明优先）；未声明时按模型元数据的
+                # max_context_tokens 兜底。预估输入 token 超过该上限则跳过该候选（发过去
+                # 必然 context_too_large）。两处都取不到（<=0）表示未知，不过滤。
                 if input_token_estimate > 0:
                     extra = model_route.get("extra_config") or {}
                     try:
                         ctx_limit = int(extra.get("max_context_tokens") or 0)
                     except (TypeError, ValueError):
                         ctx_limit = 0
+                    if ctx_limit <= 0:
+                        ctx_limit = metadata_ctx_limit
                     if ctx_limit > 0 and input_token_estimate > ctx_limit:
                         skip_reasons["context_window_exceeded"] += 1
                         continue
@@ -5562,6 +5682,49 @@ class ModelClientPool:
         return random.choice(candidates)
 
     @classmethod
+    async def _select_largest_context(cls, candidates: list[dict], messages: list[dict] | None, session_id: str | None = None) -> dict | None:
+        """压缩专用选路：按候选的对外输入窗口从大到小排序，取第一个。
+
+        复用既有选路尾部管线（候选已在 _collect_candidates 过完冻结/冷却/TPM 等可用性），
+        这里只决定「在所有可用的压缩模型里，优先用窗口最大的那个」——窗口越大越能装下整段
+        历史。窗口取该候选 routed_model 的对外窗口上限（渠道行 extra_config.max_context_tokens
+        优先，未声明回落模型元数据 max_context_tokens，与 _collect_candidates 的过滤口径一致）；
+        未知窗口（0）排在已知窗口之后。同窗口按优先级/权重兜底，避免完全平局。
+        """
+        if not candidates:
+            return None
+
+        # 取一次共享快照供 window_of 复用（避免每个候选各取一次）。
+        snap = model_catalog.current_snapshot()
+        meta_snapshot = {
+            "metadata": getattr(snap, "metadata", None) or {},
+            "group_metadata": getattr(snap, "group_metadata", None) or {},
+        }
+
+        def window_of(c: dict) -> int:
+            routed = c.get("routed_model") or ""
+            info = c.get("route_info") or {}
+            try:
+                extra = info.get("extra_config") or {}
+                cap = int(extra.get("max_context_tokens") or 0) if isinstance(extra, dict) else 0
+            except (TypeError, ValueError):
+                cap = 0
+            if cap > 0:
+                return cap
+            try:
+                metadata, _ = cls._metadata_for_model(
+                    routed, meta_snapshot.get("metadata") or {}, meta_snapshot.get("group_metadata") or {},
+                )
+                return int(metadata.get("max_context_tokens") or 0)
+            except Exception:  # noqa: BLE001
+                return 0
+
+        return sorted(
+            candidates,
+            key=lambda c: (-window_of(c), c["account_client"].priority, -c["account_client"].weight)
+        )[0]
+
+    @classmethod
     def _estimate_prompt_tokens(cls, messages: list[dict] | None, model_id: str = "") -> int:
         """估算 prompt token：复用主流程 tokenizer（按模型规则选 tiktoken），短请求退化为字符粗估避免开销。"""
         if not messages:
@@ -5677,25 +5840,16 @@ class ModelClientPool:
     async def _try_reserve(cls, candidate: dict, messages: list[dict] | None, *, is_test: bool = False, is_probe: bool = False, token_estimate: int = 0):
         """尝试占位，返回 ``(成功元组, LimitDecision)``。
 
-        手动测试（is_test）/ 定时检测（is_probe）**跳过预占阶段**：不调
-        ``reserve_with_decision`` / ``acquire_account``，因此不进入 Lua 预占脚本，
-        冻结键 ``limit:cooldown:{provider}:{account}`` 不再被检查——从结构上消灭
-        「测试反而把被测账号冻结」的 bug。候选直接绑定目标账号执行；失败后的冻结/
-        健康度差异在执行阶段失败收口处区分（is_test 不冻结，is_probe 走正常冻结）。
+        测试（is_test）/定时检测（is_probe）**同样走预占**：任何打到上游的请求都必须占
+        每账号并发槽位——并发已满时测试/探测会被拒（reason=concurrent_limit，按预占失败
+        换候选/收口），不再照发不误。预占内部按 ``_is_test`` 标记区分口径：只占并发，
+        不写 RPM/RPD/RPH/token 账本、不查冻结键（被测目标正是冻结/冷却中的账号），
+        「测试反而把被测账号冻结/耗额度」从结构上仍然不可能。失败后的冻结/健康度差异
+        在执行阶段失败收口处区分（is_test 不冻结，is_probe 走正常冻结）。
         """
         account_client = candidate["account_client"]
         account_client._is_test = is_test or is_probe
         reserve_started = _routing_stage_started()
-        # 测试/探测：跳过预占，直接绑定候选。不写并发/RPM/TPM 账本（配额暂不处理），
-        # CandidateReservation 在无 lease 时 commit/rollback/release 均优雅降级。
-        if is_test or is_probe:
-            provider_name = candidate["provider_name"]
-            account_client.last_route_info = candidate["route_info"]
-            try:
-                return (account_client.provider, provider_name, account_client), None
-            finally:
-                _record_routing_stage("account_reserve_ms", reserve_started)
-                account_client._is_test = False
         try:
             reserve_with_decision = getattr(account_client, "reserve_with_decision", None)
             if reserve_with_decision is not None:
@@ -5709,10 +5863,12 @@ class ModelClientPool:
                 now = time.time()
                 provider_name = candidate["provider_name"]
                 account_client.last_route_info = candidate["route_info"]
-                account_client._stats.record_pick(now)
-                cls._provider_recent_picks.setdefault(provider_name, []).append(now)
-                cls._provider_pick_history.append((now, provider_name))
-                cls._clean_provider_pick_history(now)
+                if not (is_test or is_probe):
+                    # 健康度/轮换信号只由真实流量驱动（与执行层「测试不改健康度」同口径）。
+                    account_client._stats.record_pick(now)
+                    cls._provider_recent_picks.setdefault(provider_name, []).append(now)
+                    cls._provider_pick_history.append((now, provider_name))
+                    cls._clean_provider_pick_history(now)
                 return (account_client.provider, provider_name, account_client), result.decision
             # 预占拒绝不再逐条打日志：拒绝原因已在 [模型组不可用] 汇总行按 reason 计数聚合，
             # 逐候选细节会刷屏且对排查无增益。需要时看汇总行的 reason 分布即可。
@@ -5904,12 +6060,18 @@ class ModelClientPool:
         is_probe: bool = False,
         snapshot=None,
         input_token_estimate: int = 0,
+        compression_candidates: list[str] | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型的可用客户端及提供商名称。
 
         渠道白/黑名单由调用方显式传入（``provider_whitelist`` / ``provider_blacklist``），
         选账号层不再从 api_key 内部推导。``account_whitelist`` / ``is_test`` / ``is_probe``
         为测试/探测专用。
+
+        ``compression_candidates``：非空时走**压缩专用选路**——候选模型改用此列表（来自被压缩
+        模型在 model_groups 上配置的 compress_models），跳过本地窗口过滤（让上游用其真实窗口
+        裁决，避免"装不下被打成 no_available_account"），并改用 _select_largest_context 按窗口
+        从大到小选。详见 dispatch_entry 的压缩识别与启用。
         """
         snapshot = snapshot or model_catalog.current_snapshot()
         exclude_accounts = exclude_accounts or []
@@ -5961,7 +6123,25 @@ class ModelClientPool:
             "fast_intelligent": cls._select_fast_intelligent,
         }
         select_fn = strategy_methods.get(strategy, cls._select_sequential)
+
+        # ── 压缩专用选路 ──
+        # 命中「上下文压缩」且该模型配了压缩模型列表时：候选模型改用压缩列表，跳过本地
+        # 窗口过滤（让上游用真实窗口裁决），改用「按窗口从大到小」的选择策略。其余可用性
+        # 过滤（冻结/冷却/TPM/账号白名单等）与普通路径完全一致，复用同一套 _collect_candidates。
+        if compression_candidates:
+            candidate_models = [
+                m for m in compression_candidates
+                if m and cls.has_model_route(m)
+            ]
+            if candidate_models:
+                is_group = False            # 压缩列表是扁平的真实模型列表，按单模型逐候选收集
+                group_whitelist, group_blacklist = (set(), set())
+                filter_nodes = [(set(), set())]
+                input_token_estimate = 0    # 关掉本地窗口过滤：让上游裁决
+                select_fn = cls._select_largest_context
+                strategy = "compression"
         # 仅智能策略读取当前 API Key 的 RPM 用量；其他策略不增加 Redis 查询。
+        # （压缩策略非 intelligent，volume_factor 保持 0.0。）
         volume_factor = await _timed_routing_call(
             "candidate_volume_factor_ms", cls._api_key_volume_factor(api_key)
         ) if strategy in {"intelligent", "fast_intelligent"} else 0.0
@@ -6122,7 +6302,17 @@ class ModelClientPool:
             cls._raise_no_available(model_id, operation, reasons)
         # 有候选但预占全部失败；按用户要求统一 429（不做 503）；
         # redis_uncertain / provider_not_initialized 用 service_busy code 区分。
-        reason_code = "service_busy" if reasons.get("redis_uncertain") or reasons.get("provider_not_initialized") else "no_available_account"
+        # context_window_exceeded 优先：请求体量超渠道能接受的输入上限（收集阶段的
+        # token 窗口过滤 + 预占阶段渠道 check_message 带出的字节闸都记这个 reason），
+        # 它是载荷问题、重试无意义——必须收口成 context_too_large/400（与入口预检同码，
+        # 见 _REASON_TO_BUSINESS_CODE），不能被下面的 no_available_account/429 覆盖掉，
+        # 否则客户端会按退避重试同一份必然超限的输入。
+        if reasons.get("context_window_exceeded"):
+            reason_code = "context_too_large"
+        elif reasons.get("redis_uncertain") or reasons.get("provider_not_initialized"):
+            reason_code = "service_busy"
+        else:
+            reason_code = "no_available_account"
         cls._raise_no_available(model_id, operation, reasons, code_override=reason_code)
 
     @classmethod
@@ -6157,21 +6347,27 @@ class ModelClientPool:
         is_probe: bool = False,
         snapshot=None,
         input_token_estimate: int = 0,
+        compression_candidates: list[str] | None = None,
     ) -> tuple[BaseProvider, str, AccountClient]:
         """获取模型客户端并保留账号并发占用，调用方需 release。
 
         渠道白/黑名单由调用方显式传入；``account_whitelist`` / ``is_test`` / ``is_probe`` 为
-        测试/探测专用。``is_probe``（定时检测）与 ``is_test`` 同样跳过选路预占，但失败时走与
+        测试/探测专用。``is_probe``（定时检测）与 ``is_test`` 同样**照常占每账号并发槽位**
+        （只是不写 RPM/TPM 账本、不查冻结键），并发已满时与正常请求一样被拒；失败时走与
         正常请求完全一致的冻结逻辑。
 
-        ``input_token_estimate``：本次请求的预估输入 token（不含输出），用于按渠道模型
-        ``extra_config.max_context_tokens`` 过滤候选。0 表示不做窗口过滤。
+        ``input_token_estimate``：本次请求的预估输入 token（不含输出），用于按输入窗口上限过滤候选：
+        渠道行 ``extra_config.max_context_tokens`` 优先，未声明时按模型元数据
+        ``max_context_tokens`` 兜底。0 表示不做窗口过滤。
+
+        ``compression_candidates``：非空时走压缩专用选路（见 _get_available_client_with_provider）。
         """
         return await cls._get_available_client_with_provider(
             model_id, exclude_accounts, messages, route, api_key, operation, session_id, request_protocol,
             provider_whitelist=provider_whitelist, provider_blacklist=provider_blacklist,
             account_whitelist=account_whitelist, is_test=is_test, is_probe=is_probe, snapshot=snapshot,
             input_token_estimate=input_token_estimate,
+            compression_candidates=compression_candidates,
         )
 
     @classmethod

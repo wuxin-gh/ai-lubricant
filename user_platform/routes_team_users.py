@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from .deps import client_meta as _client_meta, get_current_team_id, get_current_user
 from .models import TeamGroup, TeamGroupMember, TeamMember, User
 from .models_project import Project
-from .models_task import Task, TaskUsageStat
+from .models_task import Task
 from .session import USER_SESSION_COOKIE, session_store
 from .team_users_service import team_users_service
 
@@ -165,7 +165,11 @@ async def dashboard(
 
     projects = await Project.filter(user_id__in=user_ids) if user_ids else []
     tasks = await Task.filter(user_id__in=user_ids) if user_ids else []
-    usage_rows = await TaskUsageStat.filter(user_id__in=user_ids) if user_ids else []
+    # Per-task token accounting (mc_task_usage_stats) is retired storage — the
+    # gateway never wrote it, so the aggregate has always been empty and every
+    # token-derived metric below reads 0. Real usage now lives in request_logs;
+    # wiring the dashboard to it is a separate change, so keep the empty shape.
+    usage_rows: list[Any] = []
 
     project_total = len(projects)
     task_total = len(tasks)

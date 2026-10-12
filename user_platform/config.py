@@ -249,6 +249,9 @@ class UserPlatformSettings:
     # does not stall on python:3.11-slim / postgres / redis / npmjs.org.
     # Resolved into concrete addresses by ``mirror_settings()``.
     mirror_mode: str
+    # 环境会话后台同步的间隔（秒）。0 = 禁用——纯网关部署不开这个 worker。
+    # 固定间隔（非 cron）：会话副本只要追上节点即可，精度不需要 cron 语义。
+    env_session_sync_interval: int
 
     def mirror_settings(self) -> dict[str, str]:
         """Concrete domestic mirror addresses when ``MIRROR_MODE=cn``, else ``{}``.
@@ -379,6 +382,7 @@ def load_settings() -> UserPlatformSettings:
         webhook_public_origin=_resolve("AI_LUBRICANT_WEBHOOK_PUBLIC_ORIGIN", "", legacy_name="MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN"),
         review_project_max_concurrency=max(1, _resolve_int("AI_LUBRICANT_REVIEW_PROJECT_MAX_CONCURRENCY", 2, legacy_name="MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY")),
         mirror_mode=_resolve("MIRROR_MODE", ""),
+        env_session_sync_interval=max(0, _resolve_int("AI_LUBRICANT_ENV_SESSION_SYNC_INTERVAL", 300, legacy_name="MONKEYCODE_ENV_SESSION_SYNC_INTERVAL")),
     )
 
 

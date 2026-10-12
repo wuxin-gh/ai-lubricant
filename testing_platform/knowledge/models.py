@@ -23,6 +23,8 @@ from __future__ import annotations
 from tortoise import fields
 from tortoise.models import Model
 
+from ._version_indexes import INDEX_DDL  # 部分唯一索引定义（DDL 复用）
+
 # --------------------------------------------------------------------------
 # Raw DDL mirroring the models below (for ``PostgresClient.pool`` deployments).
 # --------------------------------------------------------------------------
@@ -46,6 +48,7 @@ DDL = [
     CREATE TABLE IF NOT EXISTS mc_knowledge_item (
         id            UUID PRIMARY KEY,
         project_id    UUID NOT NULL,
+        version_id    UUID,
         source_id     UUID,
         kind          VARCHAR(32)  NOT NULL,
         key           VARCHAR(512) NOT NULL,
@@ -58,14 +61,14 @@ DDL = [
         anchor_id     UUID,
         source_node_id VARCHAR(255),
         created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (project_id, kind, key)
+        updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS mc_knowledge_anchor (
         id              UUID PRIMARY KEY,
         project_id      UUID NOT NULL,
+        version_id      UUID,
         kind            VARCHAR(16)  NOT NULL,
         path            VARCHAR(1024) NOT NULL,
         symbol          VARCHAR(512) NOT NULL,
@@ -76,14 +79,14 @@ DDL = [
         provenance      JSONB NOT NULL DEFAULT '{}'::jsonb,
         source_node_id VARCHAR(255),
         created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (project_id, kind, path, symbol)
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS mc_knowledge_edge (
         id             UUID PRIMARY KEY,
         project_id       UUID NOT NULL,
+        version_id       UUID,
         relation        VARCHAR(32) NOT NULL,
         from_kind       VARCHAR(8) NOT NULL,
         from_id         UUID NOT NULL,
@@ -95,8 +98,7 @@ DDL = [
         source_location VARCHAR(32),
         content_hash    VARCHAR(64),
         created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-        UNIQUE (project_id, relation, from_kind, from_id, to_kind, to_id)
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
     """
@@ -153,7 +155,7 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_knowledge_raw_source   ON mc_knowledge_raw(source_id)",
     "CREATE INDEX IF NOT EXISTS idx_knowledge_raw_hash     ON mc_knowledge_raw(content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_test_profile_project   ON mc_test_profile(project_id)",
-]
+] + INDEX_DDL  # 部分唯一索引（versioned + legacy 两条），见 _version_indexes.py
 
 #: ``mc_knowledge_source.kind`` 知识源性质（design §15.1）
 KNOWLEDGE_SOURCE_KINDS: tuple[str, ...] = ("product", "tech", "test")
@@ -259,6 +261,7 @@ class KnowledgeItem(Model):
 
     id = fields.UUIDField(pk=True)
     project_id = fields.UUIDField()
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version（图谱按版本过滤）
     source_id = fields.UUIDField(null=True)  # → mc_knowledge_source (not built yet)
     kind = fields.CharField(max_length=32)  # rationale|concept|rule|component|api|db_table|...
     key = fields.CharField(max_length=512)
@@ -279,8 +282,11 @@ class KnowledgeItem(Model):
     class Meta:
         app = "testing_platform"
         table = "mc_knowledge_item"
-        unique_together = (("project_id", "kind", "key"),)
-        indexes = (("project_id",), ("kind",), ("source_id",), ("anchor_id",))
+        # 身份唯一性走**部分唯一索引**（见 knowledge/_version_indexes.py）：
+        # PG 的 UNIQUE 视 NULL 互异，version_id 可空（存量遗留），普通
+        # unique_together 无法对 NULL 去重。故此处不声明 unique_together，
+        # 由启动期迁移建两条部分索引（versioned + legacy）。
+        indexes = (("project_id",), ("kind",), ("source_id",), ("anchor_id",), ("version_id",))
 
 
 class KnowledgeAnchor(Model):
@@ -293,6 +299,7 @@ class KnowledgeAnchor(Model):
 
     id = fields.UUIDField(pk=True)
     project_id = fields.UUIDField()
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version
     kind = fields.CharField(max_length=16)  # function|class|file|endpoint|route|table
     path = fields.CharField(max_length=1024)  # repo-relative path, forward slashes
     symbol = fields.CharField(max_length=512)  # class/function name; "" for module/file anchors
@@ -308,9 +315,9 @@ class KnowledgeAnchor(Model):
     class Meta:
         app = "testing_platform"
         table = "mc_knowledge_anchor"
-        # Stable identity — do NOT derive from extractor ids (they embed lines).
-        unique_together = (("project_id", "kind", "path", "symbol"),)
-        indexes = (("project_id",), ("path",), ("kind",))
+        # 身份唯一性走部分唯一索引（NULL 安全的 versioned + legacy 两条），
+        # 见 knowledge/_version_indexes.py。故不声明 unique_together。
+        indexes = (("project_id",), ("path",), ("kind",), ("version_id",))
 
 
 class KnowledgeEdge(Model):
@@ -329,6 +336,7 @@ class KnowledgeEdge(Model):
 
     id = fields.UUIDField(pk=True)
     project_id = fields.UUIDField()
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version
     relation = fields.CharField(max_length=32)
     from_kind = fields.CharField(max_length=8)  # anchor|item
     from_id = fields.UUIDField()
@@ -345,10 +353,8 @@ class KnowledgeEdge(Model):
     class Meta:
         app = "testing_platform"
         table = "mc_knowledge_edge"
-        unique_together = (
-            ("project_id", "relation", "from_kind", "from_id", "to_kind", "to_id"),
-        )
-        indexes = (("project_id",), ("from_id",), ("to_id",), ("relation",))
+        # 身份唯一性走部分唯一索引（NULL 安全），见 knowledge/_version_indexes.py。
+        indexes = (("project_id",), ("from_id",), ("to_id",), ("relation",), ("version_id",))
 
 
 class TestProfile(Model):

@@ -34,6 +34,7 @@ so environments never store, and shared HOMEs never see, a credential.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -52,6 +53,9 @@ from .models_environment import (
     ENV_TIER_SHARED,
     ENV_TIER_SYSTEM,
     ENV_TIERS,
+    PROVISION_FAILED,
+    PROVISION_PROVISIONING,
+    PROVISION_READY,
     WORKSPACE_MODE_EXTERNAL,
     WORKSPACE_MODE_FRESH,
     WORKSPACE_MODE_SHARED,
@@ -63,6 +67,10 @@ from .models_environment import (
     TaskEnvironmentResource,
 )
 from .models_project import Project
+
+# 用于「客户端没碰这个字段」与「客户端显式把它设成 null」的区分。PATCH 语义：
+# 字段缺席 ≠ 字段为 null（前者不改，后者是「跟随全局默认」）。
+_UNSET = object()
 
 
 class EnvironmentError(Exception):
@@ -101,6 +109,71 @@ def _is_absolute_node_path(value: str) -> bool:
             return True
         return not raw.startswith("//")  # UNC stays invalid in the virtual form
     return bool(re.match(r"^[A-Za-z]:[/\\]", raw))  # D:\... or D:/...
+
+
+def node_native_path(value: str) -> str:
+    """Convert a node-side path into the form the node's own check accepts.
+
+    ``external_path`` is stored in the virtual form the file browser and repo
+    scan speak (``/D:/code/x``). The node decides whether to adopt a directory
+    with ``filepath.IsAbs``, which on Windows is **false** for the virtual form
+    (a leading slash makes it drive-relative) — so the node silently ignored the
+    adoption tag and fell back to a per-task clone, which is exactly the
+    "session pulls the repo again" bug. Strip the virtual leading slash so the
+    tag carries a path the node accepts (``D:/code/x``).
+
+    POSIX paths (``/home/x``) and already-native Windows paths (``D:\\x``) pass
+    through unchanged: only the ``/X:/...`` virtual form is rewritten. Pair with
+    :func:`_is_absolute_node_path`, which validates the input first.
+    """
+    raw = (value or "").strip()
+    if re.match(r"^/[A-Za-z]:", raw):
+        return raw[1:]
+    return raw
+
+
+async def _read_checkout_branch(node_id: str, path: str) -> str:
+    """读节点上某个 checkout **实际**所在的分支（导入环境的「当前分支」显示）。
+
+    用 ``host_exec`` 跑 ``git -C <path> rev-parse --abbrev-ref HEAD``，不新增 proto、
+    不需要重打包节点。节点离线 / 目录不是 git 仓库 / 命令失败都返回空串——这只是
+    详情页的一个展示字段，不该因为读不到就让环境详情打不开。
+    """
+    if not node_id or not _is_absolute_node_path(path):
+        return ""
+    from .node_client import get_local_node_client
+
+    client = get_local_node_client()
+    try:
+        # Windows 用 PowerShell 原生命令，POSIX 直接 git；路径经 shlex/引号处理。
+        from .routes_nodes_files import _powershell_command, _ps_path_assignment
+        import shlex
+
+        if str(path).startswith("/") and re.match(r"^/[A-Za-z]:/", path.replace("\\", "/")):
+            # 虚拟 Windows 形式 /C:/... → 原生 C:\...
+            native = path.replace("/", "\\").lstrip("\\")
+            command = _powershell_command(
+                _ps_path_assignment(native, "p")
+                + "& git -C $p rev-parse --abbrev-ref HEAD 2>$null"
+            )
+        elif re.match(r"^[A-Za-z]:[/\\]", path):
+            native = path.replace("/", "\\")
+            command = _powershell_command(
+                _ps_path_assignment(native, "p")
+                + "& git -C $p rev-parse --abbrev-ref HEAD 2>$null"
+            )
+        else:
+            command = f"git -C {shlex.quote(path)} rev-parse --abbrev-ref HEAD 2>/dev/null"
+        result = await client.host_exec(
+            node_id, command, cwd="", timeout_ms=15_000, max_output_bytes=8192
+        )
+    except Exception as exc:  # noqa: BLE001 — 展示字段，读不到就留空
+        logger.info("[env] branch read failed for {}:{}: {}", node_id, path, exc)
+        return ""
+    out = str(result.get("stdout") or "").strip().splitlines()
+    branch = out[-1].strip() if out else ""
+    # detached HEAD 时 git 返回 "HEAD"，不是有意义的显示值。
+    return "" if branch in ("", "HEAD") else branch
 
 
 def normalize_tier(value: str | None) -> str:
@@ -161,7 +234,29 @@ def _env_dict(row: TaskEnvironment) -> dict[str, Any]:
         "needs_sync": int(row.revision or 0) > int(row.synced_revision or 0),
         "last_synced_at": row.last_synced_at.isoformat() if row.last_synced_at else None,
         "last_sync_error": row.last_sync_error or None,
+        # 代码目录（clone）准备状态：建环境这一侧异步跑，页面据此显示
+        # 准备中/失败+重试/就绪。老行为 NULL（列后加）按 ready 处理。
+        "provision_state": str(row.provision_state or PROVISION_READY),
+        "provision_error": row.provision_error or None,
+        "provisioned_at": row.provisioned_at.isoformat() if row.provisioned_at else None,
+        # 本环境会话后台同步间隔（秒）：NULL=跟随全局默认，0=关闭，>0=专用间隔。
+        # 概览 tab 可改，服务端返回原始值，前端区分「跟随默认」和「显式关闭」。
+        "session_sync_interval": row.session_sync_interval,
+        # 全局默认间隔（秒）。前端在 session_sync_interval 为 NULL 时要显示
+        # 「跟随默认（每 N 分钟）」——只有这个值才能把「跟随默认」翻译成人能看懂
+        # 的秒数，否则用户不知道默认到底是多少。随环境详情一起返回，省一次请求。
+        "session_sync_default": _global_sync_default(),
     }
+
+
+def _global_sync_default() -> int:
+    """全局默认同步间隔（秒）；settings 读不到时兜底 300。"""
+    try:
+        from .config import settings
+
+        return max(0, int(getattr(settings, "env_session_sync_interval", 0) or 0))
+    except Exception:  # noqa: BLE001 — 配置异常不该让环境详情打不开
+        return 300
 
 
 def _resource_dict(row: TaskEnvironmentResource) -> dict[str, Any]:
@@ -299,6 +394,9 @@ async def create_environment(
 
     bound_project: uuid.UUID | None = None
     submodule_paths: list[str] = []
+    project_repo_url = ""
+    project_branch = ""
+    project_has_git_identity = False
     if project_id:
         bound_project = _uuid(project_id, field="project_id")
         # Ownership is checked here rather than trusted from the request: binding
@@ -307,6 +405,9 @@ async def create_environment(
         project = await Project.get_or_none(id=bound_project, user_id=user_uuid)
         if project is None:
             raise EnvironmentError("not_found", "项目不存在或无权访问")
+        project_repo_url = str(project.repo_url or "").strip()
+        project_branch = str(project.branch or "").strip()
+        project_has_git_identity = getattr(project, "git_identity_id", None) is not None
         # An adopted tree is already on disk and is never cloned, so it needs no
         # repository URL and mints no credential. The binding is what files the
         # environment under its project on the project page — requiring a repo
@@ -314,7 +415,7 @@ async def create_environment(
         # project's landing" case.
         if mode == WORKSPACE_MODE_EXTERNAL:
             pass
-        elif not (project.repo_url or "").strip():
+        elif not project_repo_url:
             raise EnvironmentError(
                 "invalid_argument", "该项目未配置仓库地址，无法作为环境的代码来源"
             )
@@ -341,21 +442,204 @@ async def create_environment(
         submodule_paths=submodule_paths,
         init_commands=[str(c) for c in (init_commands or []) if str(c).strip()],
     )
-    # Provision the directory eagerly when the node is reachable. An offline node
-    # is not an error: the row exists, and the directory is created on first use
-    # (resolveHome mkdirs it) or on the next sync.
+    # 建环境时把目录/代码准备好，让第一个任务不必等 clone（分钟级）。四种模式分治：
+    #   external（导入）——目录是操作者已有的，节点一个字节都不能动：不 mkdir、不 clone。
+    #   fresh（新建）  ——目录归我们但还不存在：clone 进用户选定的 external_path。
+    #   worktree      ——clone 进环境的共享检出（envRepoDir），任务从它切 worktree。
+    #   shared（历史） ——只建目录（mkdir），不 clone（历史形态，任务自带 clone）。
+    # 节点离线不是错误：行已落库，目录/代码在首次派发或下次同步时补。
     #
-    # An external_path is deliberately NOT provisioned: that directory already
-    # exists and belongs to the operator, so there is nothing to create and
-    # nothing we may write.
-    if not row.external_path:
-        try:
-            from .nodes_service import nodes_service
+    # 私有仓库走 environment_git_proxy_url（签名 URL，凭据由 proxy 持有），公共仓库
+    # 直接 clone。与 task 侧 `_apply_environment_workspace` 同口径。
+    #
+    # **clone 是环境这一侧的事，异步跑**：行落库后立即返回，clone 由后台任务执行
+    # （成功 ready / 失败 failed+原因，页面显示、可重试——见 provision_environment）。
+    # 无东西可准备的（external=操作者的目录；shared=历史形态；没绑项目）建好即 ready。
+    # proxy 未配置且是私有仓库 → 直接 failed：任务派发不再兜底 clone（节点只切不
+    # clone），这个环境就是备不好，报出来比留给派发时炸强。
+    git_spec: dict | None = None
+    target_path = ""
+    needs_provision = False
+    provision_skip_reason = ""
+    if mode == WORKSPACE_MODE_EXTERNAL:
+        provision_skip_reason = "external"  # 采用已有目录：什么都不建
+    elif mode in (WORKSPACE_MODE_FRESH, WORKSPACE_MODE_WORKTREE):
+        if not project_id:
+            # 建环境校验已挡（worktree/fresh 必须绑项目）；老代码路径防御。
+            provision_skip_reason = "no-project"
+        elif not project_repo_url:
+            provision_skip_reason = "no-repo"
+        else:
+            from .task_service import environment_git_proxy_url
 
-            await nodes_service.manage_environment(node, str(row.id), "create")
-        except Exception as exc:  # noqa: BLE001
-            logger.info("[env] provision deferred for {} on {}: {}", row.id, node, exc)
+            clone_url = project_repo_url
+            if project_repo_url.startswith(("https://", "http://")) and project_has_git_identity:
+                try:
+                    clone_url = environment_git_proxy_url(str(row.id), project_repo_url)
+                except ValueError as exc:
+                    # proxy 未配置且是私有仓库：环境备不好，直接置 failed+原因。
+                    # 不静默——静默留下的口子正是「建环境时没 clone、任务派发时
+                    # 再补」的兜底，而这个兜底已经删了（节点只切不 clone）。
+                    await TaskEnvironment.filter(id=row.id).update(
+                        provision_state=PROVISION_FAILED,
+                        provision_error=f"git 代理未配置：{exc}",
+                    )
+                    return _env_dict(await TaskEnvironment.get(id=row.id))
+            git_spec = {"url": clone_url, "branch": project_branch}
+            if mode == WORKSPACE_MODE_FRESH:
+                # fresh：clone 进用户选定的目录；worktree 留空 = 节点用 envRepoDir。
+                target_path = adopted
+            needs_provision = True
+    if needs_provision:
+        await TaskEnvironment.filter(id=row.id).update(provision_state=PROVISION_PROVISIONING)
+        asyncio.create_task(
+            _provision_environment_task(
+                str(row.id), node, git_spec, target_path,
+            ),
+            name=f"env-provision-{row.id}",
+        )
+        return _env_dict(await TaskEnvironment.get(id=row.id))
+    if provision_skip_reason:
+        logger.debug("[env] provision skipped for {} ({}), state stays ready", row.id, provision_skip_reason)
     return _env_dict(row)
+
+
+async def _provision_environment_task(
+    env_id: str, node_id: str, git_spec: dict | None, target_path: str
+) -> None:
+    """后台准备环境代码目录，结果写回环境行。建环境、重试、重启扫描共用这一份。
+
+    节点侧 ``manageEnvironment(create)`` 幂等（目录已存在即跳过 clone），所以重跑
+    安全。失败只记状态不抛出——这条 task 没有调用方。
+    """
+    from .nodes_service import nodes_service
+
+    try:
+        await nodes_service.manage_environment(
+            node_id, env_id, "create", git=git_spec, target_path=target_path
+        )
+    except Exception as exc:  # noqa: BLE001 — 后台 task，失败落到行上给人看
+        # 错误文本可能带签名 URL（git 代理 token 在 query 里），先洗再入库。
+        reason = _redact_provision_error(exc)
+        logger.warning("[env] provision failed for {}: {}", env_id, reason)
+        await TaskEnvironment.filter(id=env_id).update(
+            provision_state=PROVISION_FAILED, provision_error=reason
+        )
+        return
+    row = await TaskEnvironment.get_or_none(id=env_id)
+    if row is None:
+        # clone 跑完环境已被删除：别把行写回来，但节点上可能刚 mkdir/clone 出目录。
+        # 删环境的 manage_environment(remove) 与本 task 的 create 竞争，尽力收尾。
+        try:
+            await nodes_service.manage_environment(node_id, env_id, "remove")
+        except Exception:  # noqa: BLE001
+            logger.warning("[env] provision orphan cleanup failed for {}", env_id)
+        return
+    await TaskEnvironment.filter(id=env_id).update(
+        provision_state=PROVISION_READY,
+        provision_error=None,
+        provisioned_at=datetime.now(timezone.utc),
+    )
+    logger.info("[env] provisioned {}", env_id)
+
+
+def _redact_provision_error(exc: Exception) -> str:
+    """准备失败的文本，洗掉凭据：签名 clone URL 的 token 在 query 里。"""
+    text = str(exc) or exc.__class__.__name__
+    text = re.sub(r"://[^/@\s]*@", "://", text)  # scheme://user:token@ → scheme://
+    text = re.sub(r"[?&](token|access_token|sign|sig|auth)=[^&\s]+", r"?[redacted]", text, flags=re.I)
+    return text[:500]
+
+
+async def _env_git_spec(row: TaskEnvironment) -> tuple[dict | None, str]:
+    """从环境行重建 clone 计划：建环境与重试共用一份，别长出口径差异。
+
+    返回 ``(git_spec|None, target_path)``。``None`` = 没有东西可 clone（external /
+    shared / 没绑项目 / 项目没仓库）。私有仓库走环境级签名 URL（proxy 未配置
+    时 raise ValueError，由调用方转成 failed 状态）。
+    """
+    mode = str(row.workspace_mode or "").strip().lower()
+    if mode not in (WORKSPACE_MODE_FRESH, WORKSPACE_MODE_WORKTREE):
+        return None, ""
+    if row.project_id is None:
+        return None, ""
+    project = await Project.get_or_none(id=row.project_id)
+    repo_url = str((project.repo_url if project else "") or "").strip()
+    if not repo_url:
+        return None, ""
+    clone_url = repo_url
+    if repo_url.startswith(("https://", "http://")) and getattr(project, "git_identity_id", None) is not None:
+        from .task_service import environment_git_proxy_url
+
+        clone_url = environment_git_proxy_url(str(row.id), repo_url)
+    git_spec = {"url": clone_url, "branch": str((project.branch if project else "") or "").strip()}
+    target_path = ""
+    if mode == WORKSPACE_MODE_FRESH:
+        # 原生形式：节点用 filepath.IsAbs 判目录，虚拟形式在 Windows 上会被判成
+        # 相对路径（与派发 external_workdir 同口径）。
+        target_path = node_native_path(str(row.external_path or "").strip())
+    return git_spec, target_path
+
+
+async def provision_environment(user_id: str, env_id: str) -> dict:
+    """重试环境准备（页面「重试」按钮的落点）。
+
+    重新从环境行重建 clone 计划并跑一次——节点侧幂等，目录已在就是秒回。
+    已在准备中（provisioning）不重复起，直接返回当前状态。
+    """
+    row = await TaskEnvironment.get_or_none(id=_uuid(env_id, field="env_id"), user_id=_uuid(user_id))
+    if row is None:
+        raise EnvironmentError("not_found", "环境不存在")
+    if str(row.provision_state or PROVISION_READY) == PROVISION_PROVISIONING:
+        return _env_dict(row)
+    git_spec, target_path = await _env_git_spec(row)
+    if git_spec is None:
+        # 没有可 clone 的东西：直接判定就绪（external/shared/无项目都走这里）。
+        await TaskEnvironment.filter(id=row.id).update(
+            provision_state=PROVISION_READY, provision_error=None,
+            provisioned_at=datetime.now(timezone.utc),
+        )
+        return _env_dict(await TaskEnvironment.get(id=row.id))
+    await TaskEnvironment.filter(id=row.id).update(provision_state=PROVISION_PROVISIONING)
+    asyncio.create_task(
+        _provision_environment_task(str(row.id), str(row.node_id), git_spec, target_path),
+        name=f"env-provision-{row.id}",
+    )
+    return _env_dict(await TaskEnvironment.get(id=row.id))
+
+
+async def recover_pending_provisions() -> int:
+    """服务启动：把「准备中」的环境重跑一遍（进程重启丢了在途 task）。
+
+    迁移把存量 worktree/fresh 行也标成 provisioning，所以这里同时是给老环境做
+    首次验证/补 clone 的入口——节点 clone 幂等，目录已在就是秒回。返回重新起跑
+    的环境数。
+    """
+    rows = await TaskEnvironment.filter(provision_state=PROVISION_PROVISIONING)
+    started = 0
+    for row in rows:
+        try:
+            git_spec, target_path = await _env_git_spec(row)
+        except ValueError as exc:
+            await TaskEnvironment.filter(id=row.id).update(
+                provision_state=PROVISION_FAILED,
+                provision_error=_redact_provision_error(exc),
+            )
+            continue
+        if git_spec is None:
+            await TaskEnvironment.filter(id=row.id).update(
+                provision_state=PROVISION_READY, provision_error=None,
+                provisioned_at=datetime.now(timezone.utc),
+            )
+            continue
+        asyncio.create_task(
+            _provision_environment_task(str(row.id), str(row.node_id), git_spec, target_path),
+            name=f"env-provision-{row.id}",
+        )
+        started += 1
+    if started:
+        logger.info("[env] provision recovery restarted {} environment(s)", started)
+    return started
 
 
 async def _project_submodule_paths(project: Any) -> list[str]:
@@ -425,6 +709,7 @@ async def update_environment(
     description: str | None = None,
     enabled: bool | None = None,
     init_commands: list[str] | None = None,
+    session_sync_interval: int | None | object = _UNSET,
 ) -> dict:
     """Rename / re-describe / enable / disable. Does not touch the node.
 
@@ -432,6 +717,11 @@ async def update_environment(
     request, so disabling takes effect immediately and re-enabling restores the
     SAME token. Nothing on the node has to change, which is why this stays a
     metadata-only operation.
+
+    ``session_sync_interval``: ``_UNSET`` = client didn't touch the field;
+    ``None`` = client explicitly reset it to "follow the global default";
+    ``0`` = turn this environment's background session sync off;
+    ``>0`` = override with this many seconds.
     """
     row = await get_environment(user_id, env_id)
     if name is not None:
@@ -446,6 +736,15 @@ async def update_environment(
         row.enabled = bool(enabled)
     if init_commands is not None:
         row.init_commands = [str(c) for c in init_commands if str(c).strip()]
+    if session_sync_interval is not _UNSET:
+        # None = 跟随全局默认；0 = 关闭；>0 = 专用间隔。
+        if session_sync_interval is not None:
+            value = int(session_sync_interval)
+            if value < 0:
+                raise EnvironmentError("invalid_argument", "定时同步间隔不能为负数")
+            row.session_sync_interval = value
+        else:
+            row.session_sync_interval = None
     await row.save()
     return _env_dict(row)
 
@@ -846,6 +1145,14 @@ async def environment_detail(user_id: str, env_id: str) -> dict:
                 })
         detail_dict = _env_dict(row)
         detail_dict["resources"] = resources
+        # 导入（external）环境：显示节点上该 checkout **实际**所在的分支（读检出，
+        # 不是项目配置的分支——操作者可能已经在本地切走了）。其它不隔离档（system）
+        # 没有 checkout，空串。
+        detail_dict["checkout_branch"] = (
+            await _read_checkout_branch(str(row.node_id or ""), str(row.external_path or ""))
+            if mode == WORKSPACE_MODE_EXTERNAL
+            else ""
+        )
         return detail_dict
 
     # 隔离档：列表 = 配置行 + 状态从节点扫描结果取（installed/pending）。
@@ -1432,6 +1739,11 @@ async def import_env_session_items(
     elif mode == "history":
         window = min(stored_lines + _HISTORY_GROW, _TAIL_WINDOW_MAX)
     else:
+        # tail：窗口盖住已存区间 + 一段余量，保证两次轮询之间文件长出的内容
+        # 不会落在「已存之后、新窗口之前」的缝里被永久跳过（见上方不变量 1）。
+        # 但窗口增长本身**不是**列表越堆越多的原因——那来自下方 tail 分支把窗口
+        # 新暴露的更早历史当成 after 追加（已按位置切分修掉）。窗口随已存增长
+        # 只保证不丢中间段，代价是多解析几行，收敛在 _TAIL_WINDOW_MAX。
         window = min(max(_TAIL_WINDOW_DEFAULT, stored_lines + _TAIL_WINDOW_DEFAULT),
                      _TAIL_WINDOW_MAX)
     window = max(1, window)
@@ -1493,7 +1805,12 @@ async def import_env_session_items(
     merged = older + [it for _, it in normalized]
 
     added = [it for fp, it in normalized if fp not in existing_fps]
-    if existing and mode == "history" and added:
+    # 位置切分对 tail / history **都**成立（不能只给 history）：tail 的窗口随已存增长，
+    # 每轮都可能把更早的行新捞进窗口——那些是「更早的历史」，不是新输出。曾把它们
+    # 全塞进 after，前端按增量追加到列表尾部：几百条旧记录堆到底部、reduceItems +
+    # 重组件把详情页拖死。按位置切开后，左端（更早）归 before（前端轮询只读 after、
+    # 忽略 before，且它们已按正确位置入库，上翻 loadOlder 自然能看到）。
+    if existing and added:
         # 已存是连续区间 → 新条目只可能出现在它的左端或右端（不可能钻进中间）。
         # 用「在 merged 中的位置」判断，比时间戳稳得多：一次遍历拿到每个条目的下标，
         # existing 的位置区间即 [first, last]，区间外的新条目按左右分到 before/after。
@@ -1683,6 +2000,7 @@ async def adopt_environment_session(
     *,
     parent_api_key_id: int | None = None,
     model_id: str | None = None,
+    model_mapping: dict | None = None,
     models: list[str] | None = None,
     usage_limit: dict | None = None,
     rate_limit: dict | None = None,
@@ -1816,9 +2134,10 @@ async def adopt_environment_session(
                 # 会话模式（权限）/思考等级：**从节点会话同步来**（账本列），不由用户选。
                 "mode": str(ledger["mode"] or "").strip() or None,
                 "reasoning_effort": str(ledger["effort"] or "").strip() or None,
-                # 用户选的：父 Key / 模型映射列表 / 限制。
+                # 用户选的：父 Key / 模型映射 / 限制。
                 "parent_api_key_id": parent_api_key_id,
                 "model_id": (model_id or None),
+                "model_mapping": model_mapping or None,
                 "models": models if models else None,
                 "usage_limit": usage_limit,
                 "rate_limit": rate_limit,
@@ -1889,6 +2208,7 @@ async def adopt_environment_sessions(
     *,
     parent_api_key_id: int | None = None,
     model_id: str | None = None,
+    model_mapping: dict | None = None,
     models: list[str] | None = None,
     usage_limit: dict | None = None,
     rate_limit: dict | None = None,
@@ -1909,6 +2229,7 @@ async def adopt_environment_sessions(
     params = {
         "parent_api_key_id": parent_api_key_id,
         "model_id": model_id,
+        "model_mapping": model_mapping,
         "models": models,
         "usage_limit": usage_limit,
         "rate_limit": rate_limit,

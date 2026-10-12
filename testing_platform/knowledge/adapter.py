@@ -26,7 +26,7 @@ import hashlib
 import time
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Literal, Sequence
 
@@ -337,6 +337,9 @@ class GraphifyAdapter:
         project_id: str | uuid.UUID,
         nodes: Sequence[MappedNode],
         edges: Sequence[MappedEdge],
+        *,
+        version_id: str | uuid.UUID | None = None,
+        repo_name: str | None = None,
     ) -> UpsertStats:
         """Idempotent batch write keyed on *our* identity, never Graphify's id.
 
@@ -344,19 +347,29 @@ class GraphifyAdapter:
         anchor) → edges (endpoints resolve through the uuid maps built above).
         Uses Tortoise (the platform's ``mc_*`` convention); the connection must
         already be initialized with :mod:`testing_platform.knowledge.models`.
+
+        ``version_id``：图谱绑版本——知识表身份唯一性含 version_id，查询按版本
+        过滤（旧版本图谱保留可查）。``repo_name``：多仓时给 anchor path 加
+        ``{repo_name}/`` 前缀，防跨仓路径碰撞，同时记入 provenance。
         """
         from tortoise.transactions import in_transaction
 
         pid = uuid.UUID(str(project_id))
+        vid: uuid.UUID | None = uuid.UUID(str(version_id)) if version_id else None
         stats = UpsertStats()
         uid_to_pk: dict[str, uuid.UUID] = {}
+
+        if repo_name:
+            # 多仓合并：anchor path（含边端点 identity）统一加 ``{repo_name}/`` 前缀，
+            # 防跨仓同名路径碰撞。item 的 key 不动（其身份不带 path）。
+            nodes, edges = _prefix_repo(nodes, edges, repo_name)
 
         async with in_transaction():
             # ---- anchors ----
             anchor_recs: list[MappedNode] = self._dedupe(
                 n for n in nodes if n.node_type == "anchor"
             )
-            anchor_ids = await self._upsert_anchor_batch(pid, anchor_recs, stats)
+            anchor_ids = await self._upsert_anchor_batch(pid, anchor_recs, stats, version_id=vid)
             for rec in anchor_recs:
                 if rec.identity.uid in anchor_ids:
                     uid_to_pk[rec.identity.uid] = anchor_ids[rec.identity.uid]
@@ -365,7 +378,7 @@ class GraphifyAdapter:
             item_recs: list[MappedNode] = self._dedupe(
                 n for n in nodes if n.node_type == "item"
             )
-            item_ids = await self._upsert_item_batch(pid, item_recs, uid_to_pk, stats)
+            item_ids = await self._upsert_item_batch(pid, item_recs, uid_to_pk, stats, version_id=vid)
             for rec in item_recs:
                 if rec.identity.uid in item_ids:
                     uid_to_pk[rec.identity.uid] = item_ids[rec.identity.uid]
@@ -379,7 +392,7 @@ class GraphifyAdapter:
                     stats.edges_dropped += 1  # endpoint never made it into the batch
                     continue
                 resolved.append((e, src, dst))
-            await self._upsert_edge_batch(pid, resolved, stats)
+            await self._upsert_edge_batch(pid, resolved, stats, version_id=vid)
 
         return stats
 
@@ -643,12 +656,14 @@ class GraphifyAdapter:
         pid: uuid.UUID,
         records: Sequence[MappedNode],
         stats: UpsertStats,
+        *,
+        version_id: uuid.UUID | None = None,
     ) -> dict[str, uuid.UUID]:
         if not records:
             return {}
         existing = {
             (r.kind, r.path, r.symbol): r
-            for r in await KnowledgeAnchor.filter(project_id=pid)
+            for r in await KnowledgeAnchor.filter(project_id=pid, version_id=version_id)
         }
         ids: dict[str, uuid.UUID] = {}
         fresh: list[KnowledgeAnchor] = []
@@ -673,8 +688,8 @@ class GraphifyAdapter:
                     stats.anchors_unchanged += 1
             else:
                 row = KnowledgeAnchor(
-                    id=uuid.uuid4(), project_id=pid, kind=n.kind, path=n.path,
-                    symbol=n.symbol, **defaults,
+                    id=uuid.uuid4(), project_id=pid, version_id=version_id, kind=n.kind,
+                    path=n.path, symbol=n.symbol, **defaults,
                 )
                 fresh.append(row)
                 ids[n.identity.uid] = row.id
@@ -689,11 +704,14 @@ class GraphifyAdapter:
         records: Sequence[MappedNode],
         uid_to_pk: dict[str, uuid.UUID],
         stats: UpsertStats,
+        *,
+        version_id: uuid.UUID | None = None,
     ) -> dict[str, uuid.UUID]:
         if not records:
             return {}
         existing = {
-            (r.kind, r.key): r for r in await KnowledgeItem.filter(project_id=pid)
+            (r.kind, r.key): r
+            for r in await KnowledgeItem.filter(project_id=pid, version_id=version_id)
         }
         ids: dict[str, uuid.UUID] = {}
         fresh: list[KnowledgeItem] = []
@@ -723,7 +741,8 @@ class GraphifyAdapter:
                     stats.items_unchanged += 1
             else:
                 row = KnowledgeItem(
-                    id=uuid.uuid4(), project_id=pid, kind=n.kind, key=n.key, **defaults
+                    id=uuid.uuid4(), project_id=pid, version_id=version_id,
+                    kind=n.kind, key=n.key, **defaults
                 )
                 fresh.append(row)
                 ids[n.identity.uid] = row.id
@@ -737,12 +756,14 @@ class GraphifyAdapter:
         pid: uuid.UUID,
         records: Sequence[tuple[MappedEdge, uuid.UUID, uuid.UUID]],
         stats: UpsertStats,
+        *,
+        version_id: uuid.UUID | None = None,
     ) -> None:
         if not records:
             return
         existing = {
             (r.relation, r.from_kind, r.from_id, r.to_kind, r.to_id): r
-            for r in await KnowledgeEdge.filter(project_id=pid)
+            for r in await KnowledgeEdge.filter(project_id=pid, version_id=version_id)
         }
         fresh: list[KnowledgeEdge] = []
         for e, src, dst in records:
@@ -765,7 +786,8 @@ class GraphifyAdapter:
             else:
                 fresh.append(
                     KnowledgeEdge(
-                        id=uuid.uuid4(), project_id=pid, relation=e.relation,
+                        id=uuid.uuid4(), project_id=pid, version_id=version_id,
+                        relation=e.relation,
                         from_kind=ident[1], from_id=src, to_kind=ident[3], to_id=dst,
                         **defaults,
                     )
@@ -776,6 +798,37 @@ class GraphifyAdapter:
 
 
 # --------------------------------------------------------------------------
+def _prefix_repo(
+    nodes: Sequence[MappedNode], edges: Sequence[MappedEdge], repo_name: str
+) -> tuple[list[MappedNode], list[MappedEdge]]:
+    """多仓合并：给所有 anchor 的 ``path`` 加 ``{repo_name}/`` 前缀（node + edge 端点）。
+
+    anchor 身份含 path，跨仓同名路径（如两个仓都有 ``src/main.py``）会撞唯一键，
+    前缀把身份区分开。edge 端点的 identity 必须同步加，否则 ``uid`` 对不上。
+    provenance 记 ``repo_name`` 以便溯源。
+    """
+    def _pfx_ident(ident: NodeIdentity) -> NodeIdentity:
+        if ident.node_type != "anchor" or not ident.path or ident.path.startswith(f"{repo_name}/"):
+            return ident
+        return NodeIdentity(ident.node_type, ident.kind, f"{repo_name}/{ident.path}", ident.symbol, ident.key)
+
+    new_nodes: list[MappedNode] = []
+    for n in nodes:
+        if n.node_type == "anchor" and n.path and not n.path.startswith(f"{repo_name}/"):
+            prov = dict(n.provenance or {})
+            prov["repo_name"] = repo_name
+            new_nodes.append(replace(n, path=f"{repo_name}/{n.path}", provenance=prov))
+        else:
+            new_nodes.append(n)
+
+    new_edges: list[MappedEdge] = []
+    for e in edges:
+        new_edges.append(
+            replace(e, from_identity=_pfx_ident(e.from_identity), to_identity=_pfx_ident(e.to_identity))
+        )
+    return new_nodes, new_edges
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 

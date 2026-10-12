@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 # Hard requirement: never fall back to the project .venv / system python.
+# 读**惰性**化：模块导入时固化 env 会让「先 import 后 load_project_env()」的
+# 启动顺序悄悄拿到 None（表现为 GRAPHIFY_VENV is not set，即使 .env 里配了）。
 GRAPHIFY_VENV = os.environ.get("GRAPHIFY_VENV")
+
+
+def _graphify_venv() -> str | None:
+    """当前生效的隔离 venv 路径（环境优先，退回导入期快照）。"""
+    return os.environ.get("GRAPHIFY_VENV") or GRAPHIFY_VENV
 
 OUT_SUBDIR = "graphify-out"
 GRAPH_JSON = "graph.json"
@@ -44,7 +51,7 @@ class GraphifyRunError(RuntimeError):
 
 def _venv_python(venv: str | None = None) -> Path:
     """Resolve the isolated venv's Python interpreter."""
-    root = venv or GRAPHIFY_VENV
+    root = venv or _graphify_venv()
     if not root:
         raise GraphifyNotInstalled(_INSTALL_HINT)
     base = Path(root)

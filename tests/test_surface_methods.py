@@ -75,6 +75,7 @@ IMPLEMENTED = {
     "tag.create",
     "tag.list",
     "bug.create",
+    "bug.get",
     "bug.root_cause",
     "bug.list",
     "report.generate",
@@ -82,8 +83,10 @@ IMPLEMENTED = {
     "report.get",
     "workflow.start",
     "workflow.complete",
+    "workflow.get",
     "tool.list",
     "transport.import_openapi",
+    "transport.import_from_repo",
     "transport.list",
     "transport.create",
     "transport.get",
@@ -138,12 +141,21 @@ IMPLEMENTED = {
     "project.release.list",
     "project.release.diff",
     "project.graph.query",
+    # 版本一等实体（test-project-definition.md §十一）：仓库分支多选 + 图谱按版本
+    "project.version.create",
+    "project.version.list",
+    "project.version.get",
+    "project.version.update",
+    "project.version.delete",
+    "project.version.build_graph",
+    "project.version.diff",
     # 阶段 2：双轨数据源 + 用例扫描（test-project-definition.md §八/§九）
     "project.code.graph",
     "source.fetch",
     "source.list_raw",
     "source.adapters",
     "case.scan",
+    "case.generate",
     "knowledge.put",
     # 阶段 3/4/5：工作流断点收口 + 分析师编排 + 版本捕获/影响面 + 可靠性
     "scenario.generate",
@@ -158,6 +170,18 @@ IMPLEMENTED = {
     "release.capture",
     "release.impact",
     "reliability.report",
+    # 需求主脊（test-project-definition.md §十二）：需求实体 + 产出聚合 + 径向分层图
+    "requirement.create",
+    "requirement.list",
+    "requirement.get",
+    "requirement.update",
+    "requirement.delete",
+    "requirement.trace",
+    "project.radial_graph",
+    # 远端分支列举（版本表单分支下拉，修 main/master 报错）
+    "project.git.branches",
+    # AI 读仓库生成接口（替代确定性扫描）
+    "transport.generate_from_repo",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
@@ -903,28 +927,24 @@ async def test_task_list(tortoise_db):
 
 @pytest.mark.asyncio
 async def test_bug_list(tortoise_db):
-    from testing_platform.defects.models import TestBugExt
-    from user_platform.models_project import ProjectIssue
+    from testing_platform.defects.models import TestBug
 
     pid = uuid.uuid4()
     empty = await mcp.call_tool("bug.list", {"project_id": str(pid)})
     assert empty["isError"] is False
     assert empty["structuredContent"] == {"bugs": [], "count": 0}
 
-    # 直插 ProjectIssue(issue_type=bug) + 测试 ext（读侧组合）
-    issue = await ProjectIssue.create(
+    # 直插测试域自持 bug（mc_test_bug，project_id=测试项目 id）
+    await TestBug.create(
         id=uuid.uuid4(),
-        user_id=uuid.uuid4(),
+        code="BUG-0001",
         project_id=pid,
-        issue_type="bug",
-        status="unassigned",
         title="下单接口 500",
+        symptom="POST /orders 返回 500",
+        status="open",
+        severity="critical",
         priority=1,
-        tags=["payment"],
-    )
-    await TestBugExt.create(
-        id=uuid.uuid4(),
-        issue_id=issue.id,
+        tags=["payment", "test_discovered"],
         fingerprint="FP-aaaaaaaaaaaaaaaa",
         repro={"steps": ["POST /orders"], "env": "staging", "rate": 1},
         from_run_id=uuid.uuid4(),
@@ -934,10 +954,10 @@ async def test_bug_list(tortoise_db):
     body = listed["structuredContent"]
     assert body["count"] == 1
     doc = body["bugs"][0]
-    assert doc["id"] == str(issue.id)
     assert doc["title"] == "下单接口 500"
-    assert doc["status"] == "unassigned"
-    assert doc["ext"]["fingerprint"] == "FP-aaaaaaaaaaaaaaaa"
+    assert doc["status"] == "open"
+    assert doc["severity"] == "critical"
+    assert doc["fingerprint"] == "FP-aaaaaaaaaaaaaaaa"
 
 
 @pytest.mark.asyncio
@@ -1179,6 +1199,7 @@ async def test_case_tags_lists_joined_tags(tortoise_db):
 #: 4 张缺失表 + 接口导入对应的能力面方法 → 期望 kind。
 NEW_ASSET_METHODS: dict[str, str] = {
     "transport.import_openapi": "write",
+    "transport.import_from_repo": "execute",
     "transport.list": "read",
     "transport.create": "write",
     "transport.get": "read",
@@ -1192,6 +1213,16 @@ NEW_ASSET_METHODS: dict[str, str] = {
     "dataset.create": "write",
     "dataset.update": "write",
     "tag.list": "read",
+    # 需求主脊：需求实体 CRUD + 产出聚合 + 径向图数据源。
+    "requirement.create": "write",
+    "requirement.list": "read",
+    "requirement.get": "read",
+    "requirement.update": "write",
+    "requirement.delete": "write",
+    "requirement.trace": "read",
+    "project.radial_graph": "read",
+    "project.git.branches": "read",
+    "transport.generate_from_repo": "execute",
 }
 
 

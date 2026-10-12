@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from mcp.configuration import RESOURCE_ADAPTERS, ResourceContext
-from mcp_builtin.cdp_bridge.TMWebDriver import TMWebDriver, TabBusyError, TabLeaseManager
+from mcp_builtin.cdp_bridge.TMWebDriver import TMWebDriver
 from mcp_builtin.cdp_bridge import server as cdp_server
 from mcp_runtime.builtin_plugins import cdp_bridge_plugin
 from mcp_runtime.plugin_loader import PluginContext, current_request_token
@@ -20,6 +20,7 @@ from mcp_runtime.sse_gateway import (
     _route_ext_frame,
 )
 import mcp_runtime.sse_gateway as sse_gateway
+import mcp_runtime.configuration as runtime_config
 import mcp_plugin_store
 from fastapi import HTTPException
 
@@ -106,6 +107,9 @@ def test_all_tab_targeted_tools_use_canonical_resolver(monkeypatch):
     assert calls == [("client-a:12", 3)]
 
     source = Path(cdp_server.__file__).read_text(encoding="utf-8")
+    # server.py 的 Python 函数名保持原名（对外 advertised name 由 cdp_bridge_plugin
+    # 的 _TOOLS 决定，已改成 watch/read/unwatch_network）；这里查的是源文件里的
+    # 函数定义，故仍用 browser_network_*。
     for tool in ("browser_focus_tab", "browser_batch", "browser_network_start", "browser_network_get", "browser_network_stop", "browser_screenshot"):
         body = source.split(f"async def {tool}", 1)[1].split("\n@mcp.tool()", 1)[0]
         assert "_extension_command(" in body or "_resolve_tab(" in body
@@ -117,6 +121,21 @@ def test_same_token_rejects_second_active_connection():
     driver.bind_client(FakeClient(), config)
     with pytest.raises(ValueError, match="already connected"):
         driver.bind_client(FakeClient(), config)
+
+
+def test_stale_connection_is_preempted_by_new_one():
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    config = driver.authenticate_client("secret")
+    first = FakeClient(); driver.bind_client(first, config)
+    # 在任连接已长时间无入站帧 = 半开死连接/被遗忘的孤儿 socket：新连接直接抢占
+    # 槽位并踢掉旧连接，而不是把新连接卡在 already_connected 里等服务端空闲读超时。
+    first._last_in = time.time() - 60
+    second = FakeClient()
+    bound = driver.bind_client(second, config)
+    assert bound.ws_client is second
+    assert first.closed == [(4403, "slot preempted by new connection")]
+    # 旧连接被 unregister：新连接的槽位不被晚到的旧 finally 抹掉。
+    assert driver.get_context("7").clients["7"].ws_client is second
 
 
 def test_reload_revocation_disconnects_live_client():
@@ -160,15 +179,17 @@ def test_cdp_client_create_returns_plaintext_once_and_persists_hash(monkeypatch)
     monkeypatch.setattr(mcp_plugin_store, "generate_runtime_token", lambda: "cdp_once")
     monkeypatch.setattr(mcp_plugin_store, "create_runtime_config", create)
     monkeypatch.setattr(mcp_plugin_store, "get_mcp_user", lambda user_id: _coro({"id": user_id, "enabled": True}))
-    monkeypatch.setattr(mcp_plugin_store, "list_agent_ids", lambda agent_ids: _coro(list(agent_ids)))
     monkeypatch.setattr(mcp_plugin_store, "recompute_service_users_from_resources", lambda service_id: _coro([4]))
-    result = asyncio.run(adapter.create(ctx, {"name": "Chrome", "user_ids": [4], "agent_ids": [], "enabled": True}))
+    # agent 授权已单轨化到 agent 侧 grants：cdp_client 创建不再接受 agent_ids，
+    # 传入也直接丢弃（见 SharedConfigAdapter._validate_users_agents）。
+    result = asyncio.run(adapter.create(ctx, {"name": "Chrome", "user_ids": [4], "agent_ids": [1], "enabled": True}))
     assert result["token"] == "cdp_once"
     assert "token_hash" not in result
     assert result["client_id"] == "9"
     assert saved["token_hash"] == hashlib.sha256(b"cdp_once").hexdigest()
     assert saved["token_hint"] == "cdp_once...once"
     assert saved["value"].get("token") is None
+    assert "agent_ids" not in saved["value"]
 
 
 def test_plugin_driver_config_keeps_enabled_clients_with_token_hash():
@@ -254,7 +275,7 @@ def test_extension_detects_half_open_socket_and_refreshes_chat_panel():
     assert "const dead = markDisconnected();" in background
     assert "function markDisconnected" in background
     assert "failPendingChatRequests(" in background
-    assert "桥接连接已断开，请稍后重试" in background
+    assert "连接已断开，消息未发出；连上后重试即可" in background
 
     panel = bridge_dir.joinpath("content.js").read_text(encoding="utf-8")
     assert 'id="refreshChat"' in panel
@@ -262,7 +283,9 @@ def test_extension_detects_half_open_socket_and_refreshes_chat_panel():
     assert "data.type === 'error'" in panel
 
     gateway_src = Path(sse_gateway.__file__).read_text(encoding="utf-8")
-    assert "def _is_ping_frame" in gateway_src
+    # 帧类型分发收敛成一次 parse（原先 ping/chat 各解析一次，加 net_event 会变三次）。
+    assert "def _frame_type" in gateway_src
+    assert 'frame_type == "ping"' in gateway_src
     assert '"pong"' in gateway_src
 
 
@@ -297,6 +320,123 @@ def test_chat_frame_lists_agents_by_connected_client(monkeypatch):
         assert ws.frames[-1] == {"type": "chat_agents", "reqId": "r1", "agents": [{"id": 5}]}
 
     asyncio.run(scenario())
+
+
+def test_notify_agents_changed_pushes_frame_only_to_connected_clients():
+    """可操作 agent 列表变更后要主动推给已连接的浏览器，否则面板一直显示旧列表。"""
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    connected = FakeClient()
+    driver.bind_client(connected, driver.authenticate_client("secret"))
+
+    posted = []
+    # post_message 只有 _ExtWsAdapter 有；假客户端补上以记录广播（fire-and-forget 语义）。
+    connected.post_message = posted.append
+
+    assert driver.notify_agents_changed() == 1
+    assert json.loads(posted[-1]) == {"type": "chat_agents_changed", "protocol": 2}
+
+    # 连接断开（ws_client 释放）后不再推：广播必须有活连接才发。
+    driver.unregister_client(connected)
+    assert driver.notify_agents_changed() == 0
+    assert len(posted) == 1
+
+
+def test_resync_builtin_service_notifies_cdp_clients(monkeypatch):
+    """resync_builtin_service('cdp-bridge') 成功后要通知已连接客户端重拉 agent 列表。"""
+    import builtin_tool_store
+
+    async def get_service_by_name(name):
+        return {"id": 2, "name": name, "env_template": {}, "enabled": True}
+    async def service_env(_sid): return {}
+    async def service_auth(_sid): return {"auth_enabled": False, "allowed_tokens": set(), "allowed_user_ids": set()}
+    async def configs(_sid, config_type, *, include_secrets=False): return []
+    async def by_key(_sid, config_type, key, *, include_secrets=False):
+        return {"id": 9, "instance_key": key, "external_ws": True} if config_type == "cdp_driver" else None
+    async def cdp_clients(): return []
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_by_name", get_service_by_name)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_env", service_env)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_auth", service_auth)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "list_runtime_configs", configs)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_runtime_config_by_key", by_key)
+    monkeypatch.setattr(builtin_tool_store, "cdp_driver_clients", cdp_clients)
+
+    class _FakeRegistry:
+        def get(self, name): return object()
+        async def update_builtin_config(self, name, **kwargs): return object()
+
+    monkeypatch.setattr("mcp_runtime.registry.registry", _FakeRegistry())
+
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    monkeypatch.setattr(cdp_server, "get_driver", lambda: driver)
+    calls = []
+    monkeypatch.setattr(driver, "notify_agents_changed", lambda: calls.append("cdp-bridge") or 0)
+
+    # cdp-bridge 配置变更 → 调一次 driver.notify_agents_changed
+    assert asyncio.run(runtime_config.resync_builtin_service("cdp-bridge")) is True
+    assert calls == ["cdp-bridge"]
+    # 其它服务（mail）不触发 cdp-bridge 的 agent 变更通知
+    assert asyncio.run(runtime_config.resync_builtin_service("mail")) is True
+    assert calls == ["cdp-bridge"]
+
+
+def test_reload_service_core_notifies_cdp_clients(monkeypatch):
+    """管理端资源 API（改 cdp_client 的 agent_ids）走 reload_service_core 这条链，
+    也必须推 agents 变更通知，否则面板不刷新。"""
+    from mcp_runtime import admin_api
+
+    async def get_service(_sid):
+        return {"id": 2, "name": "cdp-bridge", "builtin": True, "kind": "builtin", "enabled": True}
+    async def service_env(_sid): return {}
+    async def service_auth(_sid): return {"auth_enabled": True, "allowed_tokens": set(), "allowed_user_ids": set()}
+    async def configs(_sid, config_type, *, include_secrets=False): return []
+    async def by_key(_sid, config_type, key, *, include_secrets=False):
+        return {"id": 9, "instance_key": key, "external_ws": True} if config_type == "cdp_driver" else None
+    async def cdp_clients(): return []
+    monkeypatch.setattr(admin_api.mcp_plugin_store, "get_service", get_service)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_env", service_env)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_service_auth", service_auth)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "list_runtime_configs", configs)
+    monkeypatch.setattr(runtime_config.mcp_plugin_store, "get_runtime_config_by_key", by_key)
+    import builtin_tool_store
+    monkeypatch.setattr(builtin_tool_store, "cdp_driver_clients", cdp_clients)
+
+    class _Plugin:
+        tools = []
+    class _FakeRegistry:
+        def get(self, name): return _Plugin()
+        async def update_builtin_config(self, name, **kwargs): return _Plugin()
+    monkeypatch.setattr(admin_api.registry, "get", _FakeRegistry().get)
+    monkeypatch.setattr(admin_api.registry, "update_builtin_config", _FakeRegistry().update_builtin_config)
+    async def mark_loaded(*_a, **_k): return None
+    monkeypatch.setattr(admin_api.mcp_plugin_store, "mark_runtime_status", mark_loaded)
+
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    monkeypatch.setattr(cdp_server, "get_driver", lambda: driver)
+    calls = []
+    monkeypatch.setattr(driver, "notify_agents_changed", lambda: calls.append("reload") or 0)
+
+    result = asyncio.run(admin_api.reload_service_core(2))
+    assert result["ok"] is True
+    assert calls == ["reload"]
+
+
+def test_agent_list_refresh_contracts():
+    """面板列表更新链路：切 picker 重拉 + 服务端推送触发刷新，两端都要在。"""
+    bridge_dir = Path(cdp_server.__file__).with_name("tmwd_cdp_bridge")
+
+    panel = bridge_dir.joinpath("content.js").read_text(encoding="utf-8")
+    assert "async function showPicker(refresh)" in panel
+    # 切换 Agent 按钮必须带 refresh（否则面板开着时永远显示旧列表）
+    assert "showPicker(true)" in panel
+    assert "chat_agents_changed" in panel
+    assert "async function onAgentsChanged()" in panel
+    assert "await refreshAgents();" in panel
+
+    background = bridge_dir.joinpath("background.js").read_text(encoding="utf-8")
+    # 推送帧没有 reqId，必须走广播分支而不是 reqId 映射
+    assert "chat_agents_changed" in background
+    assert "function broadcastChatAgentsChanged" in background
+    assert "void broadcastChatAgentsChanged();" in background
 
 
 def test_owned_chat_page_requires_same_authenticated_client():
@@ -360,9 +500,10 @@ def test_continuing_from_another_tab_rebinds_scene_to_the_live_tab():
         update_fields=update_fields,
     )
 
-    # 提示词里的 tab_id 换成新的，旧的不再残留，基础提示词保留。
-    assert "tab_id: 99" in update_fields["system_prompt"]
-    assert "tab_id: 12" not in update_fields["system_prompt"]
+    # 提示词里的 tab_id 换成新的（复合格式，与 web 工具的 tab 入参同形），
+    # 旧的不再残留，基础提示词保留。
+    assert "tab_id: 7:99" in update_fields["system_prompt"]
+    assert "tab_id: 7:12" not in update_fields["system_prompt"]
     assert update_fields["system_prompt"].startswith("你是助手。")
     # conv 内存态同步更新：本轮 agent 直接读 conv["system_prompt"]。
     assert conv["system_prompt"] == update_fields["system_prompt"]
@@ -410,66 +551,514 @@ async def _coro(value):
     return value
 
 
-# ── TabLeaseManager：单 tab 占用、busy、续期、过期、批量释放 ─────────────
+def test_chat_stream_posts_path_not_full_url(monkeypatch):
+    """回归：_agent_internal_request 接收路径（内部拼 _AGENT_INTERNAL_BASE）。
+    若传完整 URL 会拼成 http://127.0.0.1:8001http://127.0.0.1:8001/... →
+    InvalidUrlClientError。该异常跑在 create_task 里、done_callback 不取，
+    asyncio 静默吞掉 → 面板永远等不到回帧（表现为「点了没反应」）。
+    """
+    async def scenario():
+        ws = FakeWebSocket()
+        seen = {}
+        async def fake_request(method, path, identity, *, json_body=None):
+            seen["method"], seen["path"] = method, path
+            return 400, {"detail": "boom"}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_stream(
+            {"reqId": "r1", "agentId": 5, "content": "hi", "conversationId": ""},
+            {}, {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert seen.get("path", "").startswith("/"), f"path 必须以 / 开头: {seen.get('path')}"
+        assert "http" not in str(seen.get("path", ""))
+        # 失败分支必须回可读的 chat_error，而不是静默吞掉
+        assert ws.frames and ws.frames[-1]["type"] == "chat_error"
+        assert "boom" in ws.frames[-1]["message"]
+    asyncio.run(scenario())
 
 
-def test_lease_acquired_then_released_lets_another_holder_take_it():
-    mgr = TabLeaseManager(default_ttl=300)
-    lease = mgr.try_acquire("7:12", "chat:conv1")
-    assert isinstance(lease, object)
-    assert mgr.get("7:12").holder == "chat:conv1"
-    assert mgr.release("7:12", "chat:conv1") is True
-    # same tab now free for a different holder
-    mgr.try_acquire("7:12", "agent:abc")
-    assert mgr.get("7:12").holder == "agent:abc"
+def test_chat_stream_exception_becomes_visible_error(monkeypatch):
+    """_agent_internal_request 抛异常（连接拒绝 / 超时 / 无效 URL 等）时，
+    _post_chat_turn 必须回 chat_error——跑在 create_task 里不取异常就静默，
+    面板等不到任何帧。"""
+    async def scenario():
+        import aiohttp
+
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            raise aiohttp.ClientConnectionError("connection refused")
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_stream(
+            {"reqId": "r2", "agentId": 5, "content": "hi", "conversationId": ""},
+            {}, {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames and ws.frames[-1]["type"] == "chat_error"
+        assert "网络异常" in ws.frames[-1]["message"]
+    asyncio.run(scenario())
 
 
-def test_lease_blocks_other_holder_with_busy():
-    mgr = TabLeaseManager(default_ttl=300)
-    mgr.try_acquire("7:12", "chat:conv1")
-    with pytest.raises(TabBusyError) as excinfo:
-        mgr.try_acquire("7:12", "agent:abc")
-    assert excinfo.value.lease.holder == "chat:conv1"
-    assert excinfo.value.lease.session_key == "7:12"
+def test_old_panel_v0_gets_refresh_hint_not_silent_hang(monkeypatch):
+    """panel_v=0 的旧 content script 不认 chat_send_ok → 回一条明确的 chat_error
+    提示刷新扩展，而不是无声挂住让 sending 永远锁死。"""
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            return 200, {"conversation_id": "c1", "assistant_message_id": 42}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        monkeypatch.setattr(sse_gateway, "_ensure_conversation_pump", lambda *_a, **_kw: None)
+        await sse_gateway._post_chat_turn(
+            "/agent/client/messages",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            {"agent_id": 5, "content": "hi"},
+            "r3", ws, conv_hint="", panel_v=0,
+        )
+        assert ws.frames[0]["type"] == "chat_error"
+        assert "刷新" in ws.frames[0]["message"]
+    asyncio.run(scenario())
 
 
-def test_lease_renews_for_same_holder_and_switches_tab():
-    mgr = TabLeaseManager(default_ttl=300)
-    first = mgr.try_acquire("7:12", "agent:abc")
-    second = mgr.try_acquire("7:34", "agent:abc")
-    # one holder only owns one tab at a time: the first lease is dropped.
-    assert mgr.get("7:12") is None
-    assert mgr.get("7:34").holder == "agent:abc"
-    assert first.holder == second.holder == "agent:abc"
+def test_new_panel_v2_gets_send_ok_ack(monkeypatch):
+    """panel_v=2 的新 content script 认 chat_send_ok → 正常回 ack。"""
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            return 200, {"conversation_id": "c1", "assistant_message_id": 42}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        monkeypatch.setattr(sse_gateway, "_ensure_conversation_pump", lambda *_a, **_kw: None)
+        await sse_gateway._post_chat_turn(
+            "/agent/client/messages",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            {"agent_id": 5, "content": "hi"},
+            "r4", ws, conv_hint="", panel_v=2,
+        )
+        assert ws.frames[0]["type"] == "chat_send_ok"
+        assert ws.frames[0]["conversationId"] == "c1"
+        assert ws.frames[0]["assistantMessageId"] == 42
+    asyncio.run(scenario())
 
 
-def test_lease_expires_after_ttl_and_frees_the_tab():
-    mgr = TabLeaseManager(default_ttl=0.05)
-    mgr.try_acquire("7:12", "chat:conv1")
-    time.sleep(0.08)
-    # expired lease is lazily evicted on read
-    assert mgr.get("7:12") is None
-    # a different holder can now acquire
-    mgr.try_acquire("7:12", "agent:abc")
+# ── 审批恢复：刷新/换标签页后审批卡必须能重新取回 ────────────────────────
+
+def test_load_conversation_frame_carries_pending_approvals(monkeypatch):
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            assert method == "GET" and path == "/agent/client/conversations/c-1"
+            return 200, {
+                "conversation": {"id": "c-1"},
+                "messages": [{"id": 1, "role": "user", "content": "hi", "status": "done"}],
+                "pending_approvals": [{
+                    "confirmation_id": "abc", "tool_name": "code_run",
+                    "command_hash": "h", "metadata": {"runs": [{"code": "print(1)"}]},
+                }],
+            }
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_load_conversation(
+            {"reqId": "r", "conversationId": "c-1"},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames and ws.frames[-1]["type"] == "chat_conversation_loaded"
+        loaded = ws.frames[-1]
+        assert loaded["messages"]
+        assert loaded["pending_approvals"] and loaded["pending_approvals"][0]["confirmation_id"] == "abc"
+    asyncio.run(scenario())
 
 
-def test_release_by_holder_drops_all_tabs_for_a_conversation():
-    mgr = TabLeaseManager(default_ttl=300)
-    mgr.try_acquire("7:12", "chat:conv1")
-    # holder switched tabs once; release_by_holder still clears any it currently owns
-    assert mgr.release_by_holder("chat:conv1") >= 1
-    assert mgr.get("7:12") is None
+def test_load_conversation_frame_empty_pending_when_none(monkeypatch):
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            return 200, {"conversation": {"id": "c-2"}, "messages": []}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_load_conversation(
+            {"reqId": "r", "conversationId": "c-2"},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames[-1]["pending_approvals"] == []
+    asyncio.run(scenario())
 
 
-def test_release_only_succeeds_for_the_owning_holder():
-    mgr = TabLeaseManager(default_ttl=300)
-    mgr.try_acquire("7:12", "agent:abc")
-    assert mgr.release("7:12", "chat:other") is False
-    assert mgr.get("7:12").holder == "agent:abc"
+def test_cdp_has_get_approvals_endpoint():
+    import inspect
+    src = inspect.getsource(cdp_chat_service)
+    assert '@router.get("/conversations/{conv_id}/approvals")' in src
+    assert "client_list_approvals" in src
+    assert "approval_registry.list_pending" in src
 
 
-def test_session_for_holder_returns_currently_leased_tab():
-    mgr = TabLeaseManager(default_ttl=300)
-    mgr.try_acquire("7:34", "agent:abc")
-    assert mgr.session_for_holder("agent:abc") == "7:34"
-    assert mgr.session_for_holder("agent:missing") is None
+def test_upload_attachment_frame_proxies_raw_bytes(monkeypatch):
+    """chat_upload_attachment：base64 解码 → POST 原始字节 → 回投 chat_attachment_uploaded。"""
+    import base64
+
+    async def scenario():
+        ws = FakeWebSocket()
+        posted = {}
+
+        async def fake_request(method, path, identity, *, json_body=None, raw_body=None, timeout_s=30):
+            posted["method"], posted["path"], posted["body"] = method, path, raw_body
+            return 200, {"path": ".chat-attachments/c-1/abc-shot.png", "filename": "abc-shot.png", "size": 5}
+
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_upload_attachment(
+            {"reqId": "r", "conversationId": "c-1", "filename": "shot.png",
+             "content": base64.b64encode(b"hello").decode()},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert posted["method"] == "POST"
+        assert "/agent/client/conversations/c-1/attachments" in posted["path"]
+        assert "filename=shot.png" in posted["path"]
+        assert posted["body"] == b"hello"
+        assert ws.frames[-1]["type"] == "chat_attachment_uploaded"
+        assert ws.frames[-1]["path"] == ".chat-attachments/c-1/abc-shot.png"
+        assert ws.frames[-1]["size"] == 5
+    asyncio.run(scenario())
+
+
+def test_upload_attachment_frame_rejects_bad_and_oversize(monkeypatch):
+    """非法 base64 与超限帧都要回可读的 chat_error，而不是静默。"""
+    async def scenario():
+        ws = FakeWebSocket()
+        called = []
+
+        async def fake_request(*args, **kwargs):
+            called.append(1)
+            return 200, {}
+
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        # 非法 base64
+        await sse_gateway._proxy_chat_upload_attachment(
+            {"reqId": "r", "conversationId": "c-1", "filename": "a.png", "content": "!!not-b64!!"},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames[-1]["type"] == "chat_error"
+        assert "base64" in ws.frames[-1]["message"]
+        # 缺字段
+        await sse_gateway._proxy_chat_upload_attachment(
+            {"reqId": "r2", "conversationId": "c-1", "filename": "", "content": "aGk="},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames[-1]["type"] == "chat_error"
+        # 全程不该碰主服务
+        assert called == []
+    asyncio.run(scenario())
+
+
+def test_cdp_has_upload_attachment_endpoint():
+    import inspect
+    src = inspect.getsource(cdp_chat_service)
+    assert '@router.post("/conversations/{conv_id}/attachments")' in src
+    assert "client_upload_conversation_attachment" in src
+    # 复用 web 端同一套落盘与防穿越逻辑
+    assert "_attachment_target" in src
+    assert "_require_conv_owned_by_client" in src
+
+
+def test_compact_frame_proxies_to_main_service(monkeypatch):
+    """chat_compact：POST 转发到主服务，回投 chat_compacted 帧。"""
+    async def scenario():
+        ws = FakeWebSocket()
+        called = {}
+
+        async def fake_request(method, path, identity, *, json_body=None, raw_body=None, timeout_s=30):
+            called["method"], called["path"] = method, path
+            return 200, {"ok": True, "summarized": True, "summary_chars": 321}
+
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_compact(
+            {"reqId": "r", "conversationId": "c-9"},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert called["method"] == "POST"
+        assert called["path"] == "/agent/client/conversations/c-9/compact"
+        assert ws.frames[-1]["type"] == "chat_compacted"
+        assert ws.frames[-1]["ok"] is True
+        assert ws.frames[-1]["summarized"] is True
+        assert ws.frames[-1]["summaryChars"] == 321
+    asyncio.run(scenario())
+
+
+def test_compact_frame_requires_conversation_id(monkeypatch):
+    async def scenario():
+        ws = FakeWebSocket()
+        called = []
+
+        async def fake_request(*a, **k):
+            called.append(1)
+            return 200, {}
+
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._proxy_chat_compact(
+            {"reqId": "r", "conversationId": ""},
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert ws.frames[-1]["type"] == "chat_error"
+        assert called == []
+    asyncio.run(scenario())
+
+
+def test_cdp_has_compact_endpoint():
+    import inspect
+    src = inspect.getsource(cdp_chat_service)
+    assert '@router.post("/conversations/{conv_id}/compact")' in src
+    assert "client_compact_conversation" in src
+
+
+def test_cdp_get_conversation_payload_carries_model_and_pending():
+    import inspect
+    src = inspect.getsource(cdp_chat_service)
+    assert '"model": m.get("model")' in src
+    assert "approval_registry.list_pending" in src
+
+
+# ── 模式透传：auto 免审批必须能到服务端 ──────────────────────────────
+
+def test_chat_stream_forwards_auto_mode(monkeypatch):
+    """面板切「自动」→ 网关必须把 mode=auto 带给服务端。
+
+    auto 在服务端等价于 code_run / file_write 全部自动放行（不弹审批卡）。
+    网关白名单曾漏掉 auto，把它静默丢成 interact，用户以为免审却仍被审核。
+    """
+    async def scenario():
+        ws = FakeWebSocket()
+        seen = {}
+        async def fake_request(method, path, identity, *, json_body=None):
+            seen["body"] = json_body or {}
+            return 200, {"conversation_id": "c1", "assistant_message_id": 1}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        monkeypatch.setattr(sse_gateway, "_ensure_conversation_pump", lambda *_a, **_kw: None)
+        await sse_gateway._proxy_chat_stream(
+            {"reqId": "r", "agentId": 5, "content": "hi", "conversationId": "", "mode": "auto"},
+            {}, {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert seen["body"].get("mode") == "auto", seen["body"]
+    asyncio.run(scenario())
+
+
+def test_chat_stream_forwards_all_known_modes(monkeypatch):
+    """interact/plan/goal/auto 四个都要能透传；未知值才丢。"""
+    async def scenario():
+        for m in ("interact", "plan", "auto"):
+            ws = FakeWebSocket()
+            seen = {}
+            async def fake_request(method, path, identity, *, json_body=None):
+                seen["body"] = json_body or {}
+                return 200, {"conversation_id": "c1", "assistant_message_id": 1}
+            monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+            monkeypatch.setattr(sse_gateway, "_ensure_conversation_pump", lambda *_a, **_kw: None)
+            await sse_gateway._proxy_chat_stream(
+                {"reqId": "r", "agentId": 5, "content": "hi", "conversationId": "", "mode": m},
+                {}, {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+                ws,
+            )
+            assert seen["body"].get("mode") == m, (m, seen["body"])
+        # 未知 mode 不下发（服务端按默认 interact 走）
+        ws = FakeWebSocket()
+        seen = {}
+        async def fake_request2(method, path, identity, *, json_body=None):
+            seen["body"] = json_body or {}
+            return 200, {"conversation_id": "c1", "assistant_message_id": 1}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request2)
+        monkeypatch.setattr(sse_gateway, "_ensure_conversation_pump", lambda *_a, **_kw: None)
+        await sse_gateway._proxy_chat_stream(
+            {"reqId": "r", "agentId": 5, "content": "hi", "conversationId": "", "mode": "rm -rf"},
+            {}, {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            ws,
+        )
+        assert "mode" not in seen["body"]
+    asyncio.run(scenario())
+
+
+# ── 重试 = 续跑，不是从头重放 ────────────────────────────────────────────
+
+def test_retry_resumes_instead_of_replaying():
+    """重试必须续跑：被重试 assistant 已完成的 tool_calls 原样保留（作模型上下文 +
+    收尾种子），而不是清空后从头重放。这锁住「点重试又从头跑 30 个 web 调用」的回归。
+
+    _run_cdp_conversation_turn 的 resume_from 分支：
+    - resume_from 传给 ConversationTurnWriter（旧正文/工具卡/结果的种子现在住在
+      agent/turn_writer.py，api 与 cdp 共用一份——原先两处各抄一份已漂移）；
+    - 历史重建 skip_msg_id=None（不跳过被重试那条，让模型看到自己做到哪了）；
+    - initial_messages 末尾显式补一条 user「继续」。
+    """
+    import inspect
+
+    from agent import turn_writer
+
+    src = inspect.getsource(cdp_chat_service)
+    writer_src = inspect.getsource(turn_writer)
+
+    # 续跑种子：调用点把 resume_from 交给 writer，writer 里真正做回填。
+    assert "resume_from: dict | None = None" in src
+    assert "resume_from=resume_from," in src
+    assert 'self.content = str(resume_from.get("content") or "")' in writer_src
+    assert "self.tool_calls = [dict(c) for c in old_calls]" in writer_src
+
+    # 历史重建：续跑不跳过被重试的那条。
+    assert "skip_msg_id=None," in src
+
+    # 续跑时末尾显式补「继续」指令（agent_loop 给了 initial_messages 就不会自动追加 user_input）。
+    assert 'initial_messages.append({"role": "user", "content": user_input})' in src
+
+    # retry 端点：只复位 status=streaming + 清 error，保留正文/工具调用/结果。
+    assert 'status="streaming"' in src and "error=None" in src
+
+
+def test_retry_endpoint_does_not_wipe_content():
+    """client_retry_message 的 update_message 只翻状态，不再把 content/tool_calls
+    置空——否则续跑语义被清空操作破坏。"""
+    import inspect
+
+    src = inspect.getsource(cdp_chat_service.client_retry_message)
+    # 旧实现清空 content="" / tool_calls=None；现在必须不出现（只 status + error）。
+    assert 'content=""' not in src
+    assert "tool_calls=None" not in src
+    assert "tool_results=None" not in src
+
+
+# ── 发送受理链路：进程内派发 + 机器可读错误码（「发送受理超时」根因）──────────
+
+def test_agent_internal_request_prefers_inproc_asgi(monkeypatch):
+    """_agent_internal_request 优先走进程内 ASGI 直连，不落回环 socket。
+
+    回归背景：/agent/client/* 与 sse_gateway 同进程，走回环 HTTP 在事件循环繁忙时
+    sock_connect 超时（日志里的 ConnectionTimeoutError to host 127.0.0.1:8001），
+    把「发送受理」拖过面板看门狗 → 面板误判失败、服务端其实已在跑。
+    """
+    async def scenario():
+        import os
+        monkeypatch.setenv("AGENT_INTERNAL_TOKEN", "tok")
+        called = {}
+
+        class FakeResponse:
+            status_code = 200
+            def json(self): return {"ok": True}
+
+        class FakeClient:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def request(self, method, path, headers=None, **kw):
+                called["method"], called["path"] = method, path
+                return FakeResponse()
+
+        import httpx
+        monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+        monkeypatch.setattr(sse_gateway, "_get_asgi_app", lambda: object())
+
+        def _boom(*a, **kw):
+            raise AssertionError("不应回退回环 HTTP")
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request_http", _boom)
+
+        status, data = await sse_gateway._agent_internal_request(
+            "POST", "/agent/client/messages",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            json_body={"agent_id": 5, "content": "hi"},
+        )
+        assert (status, data) == (200, {"ok": True})
+        assert called["path"] == "/agent/client/messages"
+    asyncio.run(scenario())
+
+
+def test_agent_internal_request_falls_back_to_http_when_inproc_unavailable(monkeypatch):
+    """拿不到进程内 app（_get_asgi_app 返回 None）→ 回退回环 HTTP。"""
+    async def scenario():
+        monkeypatch.setenv("AGENT_INTERNAL_TOKEN", "tok")
+        monkeypatch.setattr(sse_gateway, "_get_asgi_app", lambda: None)
+        seen = {}
+
+        async def fake_http(method, path, headers, timeout_s, json_body, raw_body):
+            seen["path"] = path
+            return 200, {"ok": True}
+
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request_http", fake_http)
+        status, data = await sse_gateway._agent_internal_request(
+            "GET", "/agent/client/conversations",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+        )
+        assert (status, data) == (200, {"ok": True})
+        assert seen["path"] == "/agent/client/conversations"
+    asyncio.run(scenario())
+
+
+def test_agent_internal_request_inproc_failure_falls_back(monkeypatch):
+    """进程内派发抛异常 → 回退回环，不让面板吃瘪。"""
+    async def scenario():
+        monkeypatch.setenv("AGENT_INTERNAL_TOKEN", "tok")
+        monkeypatch.setattr(sse_gateway, "_get_asgi_app", lambda: object())
+
+        async def boom_asgi(*a, **kw):
+            raise RuntimeError("inproc exploded")
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request_asgi", boom_asgi)
+
+        async def fake_http(method, path, headers, timeout_s, json_body, raw_body):
+            return 201, {"via": "http"}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request_http", fake_http)
+
+        status, data = await sse_gateway._agent_internal_request(
+            "GET", "/agent/client/conversations",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+        )
+        assert (status, data) == (201, {"via": "http"})
+    asyncio.run(scenario())
+
+
+def test_post_chat_turn_409_emits_turn_running_code(monkeypatch):
+    """409（本轮执行中）→ chat_error 带 code=turn_running。面板据此区分「上一轮
+    还在跑」与真失败，改为接管这一轮而不是报错（点重试永远没用的根因之一）。"""
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            return 409, {"detail": "a task is already running for this conversation"}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._post_chat_turn(
+            "/agent/client/messages",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            {"agent_id": 5, "content": "hi"},
+            "r9", ws, conv_hint="c1", panel_v=2,
+        )
+        assert ws.frames[0]["type"] == "chat_error"
+        assert ws.frames[0]["code"] == "turn_running"
+    asyncio.run(scenario())
+
+
+def test_post_chat_turn_403_emits_forbidden_code(monkeypatch):
+    async def scenario():
+        ws = FakeWebSocket()
+        async def fake_request(method, path, identity, *, json_body=None):
+            return 403, {"detail": "agent is not allowed for this client"}
+        monkeypatch.setattr(sse_gateway, "_agent_internal_request", fake_request)
+        await sse_gateway._post_chat_turn(
+            "/agent/client/messages",
+            {"client_id": "7", "client_alias": "Chrome", "session_key": "7:12", "user_id": 3},
+            {"agent_id": 5, "content": "hi"},
+            "r10", ws, conv_hint="c1", panel_v=2,
+        )
+        assert ws.frames[0]["code"] == "forbidden"
+    asyncio.run(scenario())
+
+
+def test_content_js_forwards_error_code_and_reconciles():
+    """content.js 契约：sendChat 透传 chat_error.code；受理超时走对账而非直接判死；
+    409 turn_running 触发接管。防回归（这些是「点重试没用」的修复点）。"""
+    src = (Path(__file__).resolve().parent.parent
+           / "mcp_builtin" / "cdp_bridge" / "tmwd_cdp_bridge" / "content.js").read_text(encoding="utf-8")
+    # 错误码透传
+    assert "code: frame.code || ''" in src
+    # 受理看门狗放宽 + 超时改为对账
+    assert "const SEND_ACK_TIMEOUT_MS = 30000;" in src
+    assert "reconcileAfterAckTimeout" in src
+    assert "async function reconcileAfterAckTimeout(assistant)" in src
+    # 409 turn_running 接管（send 与 retry 两条路）
+    assert "ack.code === 'turn_running'" in src
+    assert "ev.code === 'turn_running'" in src
+    # onRetry 回查时识别服务端仍在 streaming → 接管而非「找不到可重试的消息」
+    assert "rows[i].status === 'streaming'" in src

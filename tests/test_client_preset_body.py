@@ -1071,8 +1071,14 @@ def test_openai_default_headers_match_opencode_client():
 
     headers = provider._headers()
 
-    assert headers["User-Agent"] == "opencode/1.16.2 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
-    assert headers["x-session-affinity"] == "ses_15d3045e0ffeMENYCSJKGFbI37"
+    assert headers["User-Agent"] == "opencode/1.18.31 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"
+    # 会话头每请求现场生成（真实客户端 ses_<12hex><14base62>），且 affinity 与
+    # x-session-id 恒为同一会话 ID（线上两个头都是小写）。
+    session_id = headers["x-session-affinity"]
+    assert session_id.startswith("ses_")
+    assert len(session_id) == len("ses_") + 12 + 14
+    assert headers["x-session-id"] == session_id
+    assert session_id != "ses_15d3045e0ffeMENYCSJKGFbI37"
 
 
 def test_context_management_body_does_not_add_beta_flag():

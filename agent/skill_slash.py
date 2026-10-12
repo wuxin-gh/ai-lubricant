@@ -5,8 +5,10 @@ r"""技能（Skill）斜杠命令支持 —— 运行时聚合、标记解析与
    内置原子工具（code_run/web/file_* 等 9 个）显式不进列表。
 2. 标记解析：行内任意位置匹配 `/(?P<tok>[\w\-·一-鿿]+)`，
    token 必须精确命中已知技能键，代码围栏内与 URL/路径不误伤。
-3. 激活推导：从 ClickHouse 会话历史 user 消息中扫标记并去重，
-   并入 GenericAgent._ensure_resources() 的 scene_services 内联通道。
+3. 激活时机：**只看当前这条消息**。技能是「用了就生效、不用就结束」的一次性
+   引用——上一条消息里的 /browser 不该影响这一条。命中后把技能的基础信息
+   （名字、说明、正文位置、关键参数）追加到**这条用户消息**里（见
+   :func:`build_skill_message_suffix`），不进 system prompt、不逐轮注入。
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ logger = logging.getLogger(__name__)
 SkillKind = Literal["sop", "mcp", "pkg"]
 
 _MAX_SKILL_PROMOTIONS = 5
-_MAX_SCENE_SOP_CHARS = 6000
+# 每条激活技能注入当前消息的字符上限（基础信息，不灌正文）。
+_MAX_SKILL_NOTE_CHARS = 600
 
 # 候选标记正则：要求斜杠前非单词/路径字符；匹配中英文、连字符、点。
 _CANDIDATE_RE = re.compile(
@@ -40,7 +43,8 @@ class SkillItem:
     display_name: str = "" # human-readable title for UI / prompt (empty → fall back to name)
     description: str = ""  # one-liner summary
     sop_id: str = ""       # catalog uuid or "private:<filename>"
-    service: str = ""      # MCP service name
+    service: str = ""      # MCP service name (kind == "mcp")
+    location: str = ""     # where the body lives for the model: "memory/sop/x" (kind == "sop")
     enabled: bool = True
 
 
@@ -113,6 +117,8 @@ async def build_catalog(
             display_name=str(row.get("name") or trigger),
             description=str(row.get("description") or ""),
             sop_id=str(row.get("id") or ""),
+            # 正文位置：L1 指针形状 memory/sop/<name>，让模型直接 file_read。
+            location=f"memory/sop/{Path(ref).name}",
         ))
 
     # 2. Effective MCP services (only granted + ready)
@@ -203,96 +209,108 @@ def parse_skill_tokens(text: str, catalog: SkillCatalog) -> list[str]:
 
 
 async def collect_activated_skills(
-    conv_id: str,
-    agent_id: int | None,
     *,
+    agent_id: int | None,
     mcp_user_id: int | None = None,
-    history: list[dict[str, Any]] | None = None,
     current_text: str | None = None,
     max_skills: int = _MAX_SKILL_PROMOTIONS,
     catalog: SkillCatalog | None = None,
 ) -> list[SkillItem]:
-    """Scan conversation user messages to derive the activated skill set for this turn.
+    """Derive the skills this turn activates, from **the current message only**.
 
-    Scans the full user-message history in chronological order. Returns up to
-    `max_skills` SkillItem instances, deduplicated preserving order of first appearance.
+    技能是「这一条消息里用了才生效」的一次性引用：只看 ``current_text``，不扫历史。
+    上一条消息里的 /browser 不应影响这一条；用户随时可以换用别的技能。返回至多
+    ``max_skills`` 个 SkillItem，按首次出现顺序去重。
     """
+    if not current_text:
+        return []
     catalog = catalog or await build_catalog(agent_id, mcp_user_id=mcp_user_id)
     if not catalog.by_name:
         return []
 
-    texts: list[str] = []
-    if history is None:
-        try:
-            from agent import conversation_store
-
-            history = await conversation_store.get_messages(conv_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[skill] get_messages failed conv=%s: %s", conv_id, exc)
-            history = []
-
-    for msg in history:
-        if (msg.get("role") or "") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str) and content:
-            texts.append(content)
-
-    if current_text:
-        texts.append(current_text)
-
     seen: set[str] = set()
     activated: list[SkillItem] = []
-    for text in texts:
-        for key in parse_skill_tokens(text, catalog):
-            if key in seen:
-                continue
-            seen.add(key)
-            item = catalog.by_name.get(key)
-            if item:
-                activated.append(item)
-                if len(activated) >= max_skills:
-                    return activated
-
+    for key in parse_skill_tokens(current_text, catalog):
+        if key in seen:
+            continue
+        seen.add(key)
+        item = catalog.by_name.get(key)
+        if item:
+            activated.append(item)
+            if len(activated) >= max_skills:
+                break
     return activated
 
 
-async def apply_skill_activations(
-    agent: Any,
-    *,
-    conv_id: str,
-    agent_id: int | None,
-    mcp_user_id: int | None = None,
-    history: list[dict[str, Any]] | None = None,
-    current_text: str | None = None,
-    max_skills: int = _MAX_SKILL_PROMOTIONS,
-) -> list[SkillItem]:
-    """Compute and apply skill activations to a GenericAgent before _ensure_resources.
+def _skill_note(item: SkillItem) -> str:
+    """One activated skill's basic info: name, one-liner, where the body is.
 
-    Sets `_skill_services` and `_skill_sops` on the agent instance so that
-    _ensure_resources inlines the corresponding full bodies into the prompt.
+    只给基础信息（名字、说明、正文位置）——正文本身由模型按需 file_read，
+    不在这里灌全文（技能正文可能很长，且多数轮次用不到全部）。
     """
-    activated = await collect_activated_skills(
-        conv_id,
-        agent_id,
-        mcp_user_id=mcp_user_id,
-        history=history,
-        current_text=current_text,
-        max_skills=max_skills,
-    )
-    agent._skill_services = tuple(
-        s.service for s in activated if s.kind == "mcp" and s.service
-    )
-    agent._skill_sops = tuple(
-        (s.sop_id, s.display_name or s.name)
-        for s in activated
-        if s.kind == "sop" and s.sop_id
-    )
-    if activated:
-        logger.info(
-            "[skill] activated conv=%s agent=%s: %s",
-            conv_id,
-            agent_id,
-            [s.name for s in activated],
-        )
-    return activated
+    title = item.display_name or item.name
+    parts = [f"/{item.name}"]
+    if title and title != item.name:
+        parts.append(f"（{title}）")
+    line = "".join(parts)
+    if item.description:
+        line += f"：{_short(item.description)}"
+    if item.kind == "mcp" and item.service:
+        line += f" [MCP 服务 {item.service}；用 capability_call 调用其方法]"
+    elif item.sop_id or item.location:
+        loc = item.location or item.sop_id
+        line += f" [SOP: {loc}，用 file_read 读取]"
+    return f"- {line}"
+
+
+def _short(text: str, limit: int = 200) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def build_skill_message_suffix(
+    items: list[SkillItem],
+) -> str:
+    """Render activated skills as a suffix appended to **the current user message**.
+
+    返回 "" 表示无激活。注入点是那条消息本身（option B）：技能随消息一次性
+    出现，下一条消息没提就自然结束——不写进 system prompt，也不逐轮重复。
+    """
+    if not items:
+        return ""
+    lines = [_skill_note(it) for it in items]
+    block = "[本轮技能]\n" + "\n".join(lines)
+    return block[:_MAX_SKILL_NOTE_CHARS]
+
+
+def append_to_last_user(messages: list[dict], suffix: str) -> bool:
+    """Append ``suffix`` to the last user-role message in ``messages``, in place.
+
+    The activation belongs to the request the user just sent, and ``messages``
+    is the per-turn LLM view rebuilt from storage — mutating it keeps the note
+    out of the database (the stored row holds the raw user text). Returns False
+    when there is no user message to attach to.
+    """
+    if not suffix or not messages:
+        return False
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, list):
+                # Multimodal content parts: append a text part.
+                content.append({"type": "text", "text": suffix})
+            else:
+                msg["content"] = f"{content or ''}\n\n{suffix}".strip()
+            return True
+    return False
+
+
+__all__ = [
+    "SkillItem",
+    "SkillCatalog",
+    "build_catalog",
+    "parse_skill_tokens",
+    "collect_activated_skills",
+    "build_skill_message_suffix",
+    "append_to_last_user",
+]

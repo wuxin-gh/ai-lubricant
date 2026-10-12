@@ -58,7 +58,7 @@ class FileWriteApprovalBatch:
         emit: EventSink | None,
         security,
         timeout_seconds: int = CONFIRMATION_TIMEOUT_SECONDS,
-        auto_approve: bool = False,
+        auto_approve: "bool | Callable[[], bool]" = False,
     ):
         self.conversation_id = conversation_id
         self.agent_id = agent_id
@@ -70,8 +70,14 @@ class FileWriteApprovalBatch:
         # auto 模式放行开关：用户显式选了「自动」执行模式时预扫直接记 allow、不弹卡。
         # 只影响本批越界写入的审批卡，memory/ 与 denied_patterns 的判定不在这里放开
         # （memory/ 由工具层硬拒，见 _needs_approval / tools.py）。
-        self.auto_approve = bool(auto_approve)
+        # 传 callable 时**每次 prepare 现取**（读会话活状态），让回合中途切 auto
+        # 立即生效；传 bool 时用快照（历史行为）。
+        self._auto_approve = auto_approve
         self._decisions: list[tuple[str, str, str | None]] = []
+
+    def _is_auto(self) -> bool:
+        aa = self._auto_approve
+        return bool(aa() if callable(aa) else aa)
 
     def _timeout(self) -> float | None:
         """wait_for 的 timeout：恰好 0 表示不过期（None＝永久等待）。"""
@@ -198,7 +204,7 @@ class FileWriteApprovalBatch:
             return
         # auto 模式：全部自动放行，不建审批卡也不等裁决（用户显式选择「自动」模式）。
         # emit=None（无人值守）时仍 fail closed，见 code_run 同口径。
-        if self.auto_approve and self.emit is not None:
+        if self._is_auto() and self.emit is not None:
             self._decisions = [(canonical, "allow", None) for _t, canonical, _args, _r in calls]
             return
         if self.emit is None:

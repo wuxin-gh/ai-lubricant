@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -44,9 +45,41 @@ router = APIRouter(prefix="/mcp", tags=["mcp-runtime-sse"])
 # 都不会发 TCP FIN，receive_text 会永久阻塞），主动关闭以触发 finally 里的
 # unregister_client 释放 client_id 槽位，让同一浏览器的正常重连能成功。
 _EXT_IDLE_TIMEOUT = 60
+# 泵向 WS 发送一帧的超时：客户端标签页节流/冻结时 asyncio 写缓冲过水位会让 send
+# 挂住，超时即撤泵——WS 不可靠传输，服务端不为它做送达保证。
+_CHAT_PUMP_SEND_TIMEOUT_S = 5.0
 # MCP Runtime 已并入主服务，CDP 网页对话的内部 HTTP 路由也挂在同一
 # FastAPI app 上。固定回环主服务端口，不再支持独立 Agent 服务地址。
+# 该地址仅作**回退**：正常走进程内 ASGI 直连（见 _get_asgi_app），拿不到 app
+# 或进程内派发失败时才回落到回环 HTTP。
 _AGENT_INTERNAL_BASE = "http://127.0.0.1:8001"
+
+# 进程内 ASGI 直连：/agent/client/* 与 sse_gateway 同进程、同事件循环，走回环
+# HTTP 要额外付一次 TCP 建连 + 每个请求新建 aiohttp ClientSession 的代价；事件
+# 循环繁忙时回环 sock_connect 还会超时（日志里的
+# ``ConnectionTimeoutError('Connection timeout to host http://127.0.0.1:8001/...')``），
+# 把「发送受理」拖过面板的受理看门狗 → 面板误判失败，而服务端其实已在跑。
+# httpx.ASGITransport 把请求直接交给同一个 app 处理，不落 socket、不排 accept
+# 队列。惰性取 app（main 已在本模块挂载前 import 完成，不存在循环导入）。
+# 置 CDP_CHAT_INPROC=0 可强制回退回环（排障用）。
+_ASGI_APP: Any = None
+_ASGI_APP_READY = False
+
+
+def _get_asgi_app() -> Any:
+    """惰性取主服务 app（进程内派发用）。取不到返回 None → 回退回环。"""
+    global _ASGI_APP, _ASGI_APP_READY
+    if _ASGI_APP_READY:
+        return _ASGI_APP
+    _ASGI_APP_READY = True
+    try:
+        import main as _main
+
+        _ASGI_APP = getattr(_main, "app", None)
+    except Exception as exc:  # noqa: BLE001 — 拿不到 app 就回退回环
+        logger.debug("[cdp-chat] 取主 app 失败，回退回环：%r", exc)
+        _ASGI_APP = None
+    return _ASGI_APP
 
 
 @dataclass
@@ -99,7 +132,6 @@ _BUILTIN_SERVICE_RESOURCE_TYPE = {
     "mail": {"mail_account"},
     "issue-workflow": set(),
     "device-control": {"device"},
-    "site-runner": {"site"},
 }
 
 
@@ -385,7 +417,7 @@ class _ExtWsAdapter:
     run_coroutine_threadsafe 回投到事件循环执行 ws.send_text。
     """
 
-    __slots__ = ("_ws", "_loop", "_token", "_user_id", "_client_id", "_client_alias")
+    __slots__ = ("_ws", "_loop", "_token", "_user_id", "_client_id", "_client_alias", "_last_in")
 
     def __init__(self, ws: WebSocket, loop: asyncio.AbstractEventLoop) -> None:
         self._ws = ws
@@ -394,6 +426,9 @@ class _ExtWsAdapter:
         self._user_id = None
         self._client_id = None
         self._client_alias = ""
+        # 最近一次收到本连接入站帧的时刻（bind_client 写初值、ext_session 逐帧刷新）。
+        # 供 bind_client 判定在任连接是不是半开死连接/被遗忘的孤儿 socket。
+        self._last_in = 0.0
 
     def send_message(self, payload: str) -> None:
         try:
@@ -462,10 +497,15 @@ async def _route_ext_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapt
     if frame_type.startswith("pwd_"):
         await _handle_pwd_frame(raw, websocket, adapter)
         return
+    if frame_type.startswith("totp_"):
+        await _handle_totp_frame(raw, websocket, adapter)
+        return
     if frame_type == "net_event":
-        # 站点引擎的抓包推送（browser_network_start push=true）。投递成功即消费掉；
-        # 未注册的 captureId 返回 False，落回 driver 帧路径（拉取式抓包不受影响）。
-        from mcp_builtin.site_runner import capture as site_capture
+        # 抓包推送（browser_watch_network push=true）：HTTP 请求在 frame["request"]，
+        # WebSocket/SSE 帧在 frame["wsFrame"]（site runner 的 await 通道按形状取用）。
+        # 投递成功即消费掉；未注册的 captureId 返回 False，落回 driver 帧路径
+        # （拉取式抓包不受影响）。
+        from mcp_builtin.cdp_bridge import net_capture as site_capture
 
         try:
             frame = json.loads(raw)
@@ -617,6 +657,225 @@ async def _handle_pwd_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdap
         await _send_pwd_error(websocket, req_id, "密码管理操作失败，请稍后重试")
 
 
+# ── 浏览器插件身份验证器（TOTP）帧 ────────────────────────────────────────────
+#
+# 与 pwd_ 帧同构，但**回帧永不含明文密钥**：扩展/网页只拿到 meta + 当前 6 位码 +
+# 剩余秒数（get/list_by_domain 才带码；list 只带 meta）。密钥的解密只发生在
+# totp_store 内部瞬时内存，任何出口都不外传——这是比密码库更严的口径。
+
+_TOTP_VALUE_ERRORS = {
+    "secret_required": "密钥不能为空",
+    "secret_invalid_base32": "密钥格式无效（需 base32，或粘贴完整 otpauth:// 链接）",
+    "account_required": "账号不能为空",
+    "domains_required": "至少关联一个网站域名",
+    "digits_unsupported": "验证码位数仅支持 6/7/8",
+    "period_unsupported": "翻转周期需在 15~300 秒之间",
+    "algorithm_unsupported": "算法仅支持 SHA1/SHA256/SHA512",
+    "totp_quota_exceeded": "保存的验证器数量已达上限（300 条）",
+    "duplicate_entry": "该站点下已存在同名账号的验证器",
+    "uri_required": "otpauth 链接不能为空",
+    "uri_not_otpauth": "不是 otpauth:// 链接",
+    "uri_not_totp": "仅支持 TOTP（时间型）验证器",
+    "invalid_blob": "记录无法解密（服务端密钥已变更）",
+    "unsupported_blob_version": "记录无法解密（服务端密钥已变更）",
+}
+
+
+async def _send_totp_frame(websocket: WebSocket, payload: dict) -> None:
+    await websocket.send_text(json.dumps(payload, ensure_ascii=False))
+
+
+async def _send_totp_error(websocket: WebSocket, req_id: str, message: str) -> None:
+    await _send_totp_frame(
+        websocket, {"type": "totp_error", "reqId": req_id, "ok": False, "message": message}
+    )
+
+
+def _totp_int_id(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter") -> None:
+    """处理浏览器插件身份验证器帧（list/get/save/delete/by_domain）。
+
+    身份只取自已鉴权连接（client_id → owner_user_id），帧内任何身份字段一律忽略
+    ——同 ``_handle_pwd_frame`` 口径，防止页面伪造 owner 读写他人验证器。
+
+    ⚠ 帧负载可能含明文密钥（``totp_save``）：本函数内除 ``logger.exception`` 外
+    **不得记录任何 payload 内容**，也不得把 ``raw`` / ``frame`` 交给 logger。
+    回帧永不含密钥。
+    """
+    try:
+        frame = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    if not isinstance(frame, dict):
+        return
+    req_id = str(frame.get("reqId") or "")
+    if not req_id:
+        return
+
+    client_id = str(adapter._client_id or "")
+    if not client_id:
+        await _send_totp_error(websocket, req_id, "连接身份无效")
+        return
+
+    import mcp_plugin_store
+
+    owner = await mcp_plugin_store.get_cdp_client_owner_user_id(client_id)
+    if not owner:
+        await _send_totp_error(websocket, req_id, "该客户端未绑定用户，无法使用身份验证器")
+        return
+
+    import totp_store as totp_svc
+    from totp_code import parse_otpauth
+
+    kind = str(frame.get("type") or "")
+    try:
+        if kind == "totp_list":
+            domain = frame.get("domain") or None
+            metas = await totp_svc.list_credentials(owner, domain)
+            # 密钥不出服务端 → 本机无法本地算码，列表直接带回「当前码 + 剩余秒」，
+            # popup 靠它渲染滚动验证码（翻转时重取，见 popup.js 的倒计时 tick）。
+            entries = []
+            for meta in metas:
+                full = await totp_svc.get_credential(owner, meta["id"])
+                entries.append(full or meta)
+            await _send_totp_frame(websocket, {"type": "totp_list_result", "reqId": req_id, "ok": True, "entries": entries})
+        elif kind == "totp_get":
+            entry = await totp_svc.get_credential(owner, _totp_int_id(frame.get("id")))
+            if entry is None:
+                await _send_totp_error(websocket, req_id, "记录不存在")
+            else:
+                await _send_totp_frame(websocket, {"type": "totp_get_result", "reqId": req_id, "ok": True, "entry": entry})
+        elif kind == "totp_by_domain":
+            entries = await totp_svc.find_by_domain(owner, frame.get("domain") or "")
+            await _send_totp_frame(websocket, {"type": "totp_codes_result", "reqId": req_id, "ok": True, "entries": entries})
+        elif kind == "totp_save":
+            secret = str(frame.get("secret") or "")
+            issuer = str(frame.get("issuer") or "")
+            account = str(frame.get("account") or "")
+            label = str(frame.get("label") or "")
+            digits = frame.get("digits") or 6
+            period = frame.get("period") or 30
+            algorithm = frame.get("algorithm") or "SHA1"
+            domains = frame.get("domains") or []
+            # 扩展扫到的是整条 otpauth:// URI：以解析结果为准，请求里的展示字段叠加。
+            if secret.strip().lower().startswith("otpauth://"):
+                parsed = parse_otpauth(secret)
+                issuer = issuer or parsed["issuer"]
+                account = account or parsed["account"]
+                label = label or parsed["label"]
+                digits, period, algorithm = parsed["digits"], parsed["period"], parsed["algorithm"]
+                secret = parsed["secret"]
+                if not domains:
+                    domains = [issuer.lower()] if issuer else []
+            entry = await totp_svc.upsert_credential(
+                owner,
+                secret=secret,
+                label=label, issuer=issuer, account=account,
+                domains=domains, note=str(frame.get("note") or ""),
+                url=str(frame.get("url") or ""),
+                digits=digits, period=period, algorithm=algorithm,
+                source="browser",
+            )
+            full = await totp_svc.get_credential(owner, entry["id"])
+            await _send_totp_frame(websocket, {"type": "totp_save_result", "reqId": req_id, "ok": True, "entry": full or entry})
+        elif kind == "totp_delete":
+            entry_id = _totp_int_id(frame.get("id"))
+            if not await totp_svc.delete_credential(owner, entry_id):
+                await _send_totp_error(websocket, req_id, "记录不存在")
+            else:
+                await _send_totp_frame(websocket, {"type": "totp_delete_result", "reqId": req_id, "ok": True, "id": entry_id})
+        elif kind == "totp_import":
+            # 批量导入（扩展 popup 选 .txt 后整包发来）：逐行解析 + upsert，回逐行结果。
+            # 与网页 /import 同一套存储层逻辑，source 恒标 browser（扩展侧动作）。
+            from totp_code import parse_otpauth
+
+            content = str(frame.get("content") or "")
+            if len(content) > 1_000_000:
+                await _send_totp_error(websocket, req_id, "导入内容过大（上限 1MB）")
+            else:
+                imported = overwritten = 0
+                errors = []
+                for idx, line in enumerate(content.splitlines(), start=1):
+                    raw = line.strip()
+                    if not raw or raw.startswith("#"):
+                        continue
+                    if not raw.lower().startswith("otpauth://"):
+                        if len(errors) < 20:
+                            errors.append({"line": idx, "reason": "不是 otpauth:// 链接"})
+                        continue
+                    try:
+                        parsed = parse_otpauth(raw)
+                    except ValueError as exc:
+                        if len(errors) < 20:
+                            errors.append({"line": idx, "reason": _TOTP_VALUE_ERRORS.get(str(exc), "该行无法解析")})
+                        continue
+                    try:
+                        existed = await totp_svc.credential_exists(owner, parsed["issuer"], parsed["account"])
+                        await totp_svc.upsert_credential(
+                            owner,
+                            secret=parsed["secret"], label=parsed["label"],
+                            issuer=parsed["issuer"], account=parsed["account"],
+                            domains=[parsed["issuer"].lower()] if parsed["issuer"] else [],
+                            note="", url="",
+                            digits=parsed["digits"], period=parsed["period"], algorithm=parsed["algorithm"],
+                            source="browser",
+                        )
+                        if existed:
+                            overwritten += 1
+                        else:
+                            imported += 1
+                    except ValueError as exc:
+                        if len(errors) < 20:
+                            errors.append({"line": idx, "reason": _TOTP_VALUE_ERRORS.get(str(exc), "该行无法保存")})
+                await _send_totp_frame(websocket, {
+                    "type": "totp_import_result", "reqId": req_id, "ok": True,
+                    "imported": imported, "overwritten": overwritten,
+                    "errors": errors, "error_count": sum(1 for _ in errors),
+                })
+                await totp_svc.audit_bulk(owner, action="import", detail_extra={
+                    "imported": imported, "errors": len(errors),
+                })
+        elif kind == "totp_export":
+            # 备份导出（扩展 popup）：与网页 /export 同口径——**必须账号密码二次鉴权**，
+            # 恒为本人数据，导出内容含明文密钥，本函数内不得记录 payload。
+            from totp_code import build_otpauth_uri
+
+            password = str(frame.get("password") or "")
+            if not await totp_svc.verify_owner_password(owner, password):
+                await _send_totp_error(websocket, req_id, "账号密码不正确，无法导出")
+            else:
+                rows = await totp_svc.export_credentials(owner)
+                lines = [
+                    build_otpauth_uri(
+                        issuer=r["issuer"], account=r["account"], secret=r["secret"],
+                        digits=r["digits"], period=r["period"], algorithm=r["algorithm"],
+                    )
+                    for r in rows
+                ]
+                content = "\n".join(lines) + ("\n" if lines else "")
+                await _send_totp_frame(websocket, {
+                    "type": "totp_export_result", "reqId": req_id, "ok": True,
+                    "count": len(lines), "content": content,
+                })
+                await totp_svc.audit_bulk(owner, action="export", detail_extra={"count": len(lines)})
+        else:
+            await _send_totp_error(websocket, req_id, "不支持的身份验证器操作")
+    except ValueError as exc:
+        await _send_totp_error(websocket, req_id, _TOTP_VALUE_ERRORS.get(str(exc), "参数无效"))
+    except InvalidTag:
+        await _send_totp_error(websocket, req_id, "记录无法解密（服务端密钥已变更）")
+    except Exception:
+        # 不记录 payload（可能含明文密钥）；仅记异常栈。
+        logger.exception("[cdp-bridge] totp frame failed")
+        await _send_totp_error(websocket, req_id, "身份验证器操作失败，请稍后重试")
+
+
 async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdapter, driver=None) -> None:
     """处理网页侧 Agent 对话帧，身份仅来自已认证 CDP WebSocket。"""
     try:
@@ -645,6 +904,10 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
 
     if kind == "chat_list_models":
         await _proxy_chat_list_models(frame, identity, websocket)
+        return
+
+    if kind == "chat_list_skills":
+        await _proxy_chat_list_skills(frame, identity, websocket)
         return
 
     if kind == "chat_watch":
@@ -680,6 +943,25 @@ async def _handle_chat_frame(raw: str, websocket: WebSocket, adapter: _ExtWsAdap
 
     if kind == "chat_load_conversation":
         await _proxy_chat_load_conversation(frame, identity, websocket)
+        return
+
+    if kind == "chat_update_settings":
+        await _proxy_chat_update_settings(frame, identity, websocket)
+        return
+
+    if kind == "chat_upload_attachment":
+        # 附件上传可能拖到 60s，作为后台任务跑，别堵住 WS 读循环（空闲读超时 +
+        # 其余会话帧都会被这一个上传卡住）。回帧按 reqId 关联，任务里自己发。
+        task = asyncio.create_task(_proxy_chat_upload_attachment(frame, identity, websocket))
+        _CHAT_TASKS[req_id] = task
+        task.add_done_callback(lambda _: _CHAT_TASKS.pop(req_id, None))
+        return
+
+    if kind == "chat_compact":
+        # 压缩要跑一次 LLM 摘要（数十秒），同样后台跑。
+        task = asyncio.create_task(_proxy_chat_compact(frame, identity, websocket))
+        _CHAT_TASKS[req_id] = task
+        task.add_done_callback(lambda _: _CHAT_TASKS.pop(req_id, None))
         return
 
     if kind == "chat_resolve_approval":
@@ -784,10 +1066,23 @@ async def _conversation_pump(websocket: WebSocket, conv_id: str) -> None:
     try:
         while True:
             event = await queue.get()
-            await _send_chat_frame(
-                websocket,
-                {"type": "chat_event", "conversationId": conv_id, "event": event},
-            )
+            # 发送加超时：客户端标签页被节流/冻结、手机进隧道时，asyncio 写缓冲过
+            # 水位会让 send 一直挂住（websockets 的 pause_writing 背压），泵就永久
+            # 卡在这一帧上——事件全堵在队列里，面板再也收不到东西。超时即撤泵：
+            # WS 本就是不可靠传输，客户端重连/重拉快照自愈，服务端不为它做送达保证。
+            try:
+                await asyncio.wait_for(
+                    _send_chat_frame(
+                        websocket,
+                        {"type": "chat_event", "conversationId": conv_id, "event": event},
+                    ),
+                    timeout=_CHAT_PUMP_SEND_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "[cdp-chat] 会话泵发送超时（客户端读不动），撤泵 conv={}", conv_id,
+                )
+                return
     except Exception:  # noqa: BLE001 — 连接断开/发送失败：泵退出，不留任何状态
         pass
     finally:
@@ -799,15 +1094,28 @@ async def _conversation_pump(websocket: WebSocket, conv_id: str) -> None:
 
 async def _post_chat_turn(
     path: str, identity: dict, payload: dict | None, req_id: str, websocket: WebSocket,
-    conv_hint: str = "",
+    conv_hint: str = "", *, panel_v: int = 0,
 ) -> str:
     """POST 发起一轮（发送与订阅已分离：响应是 JSON，事件走会话泵）。
 
     成功 → 回 chat_send_ok{conversationId, assistantMessageId} 并确保该会话的泵在跑；
     失败 → 把 detail 透回 chat_error（409=本轮执行中、403=无权、404=会话不存在）。
     返回 conversation_id（失败为空串）。
+
+    panel_v：发起面板的协议版本。旧版 content script（panel_v=0，发送与订阅分离
+    之前装的）不认 chat_send_ok，只会一直等 chat_event.done——事件改走会话泵后它
+    等不到任何帧，永远卡在 sending。对它回一条明确的 chat_error 提示刷新扩展，
+    而不是无声挂住。
     """
-    status, data = await _agent_internal_request("POST", path, identity, json_body=payload)
+    # 异常必须变可见：本函数跑在 _handle_chat_frame 起的 create_task 里，done_callback
+    # 只 pop 不取异常，任何抛出都会被 asyncio 记成 "Task exception was never
+    # retrieved" 后静默消失，面板则永远等不到回帧（表现为「点了没反应」）。
+    try:
+        status, data = await _agent_internal_request("POST", path, identity, json_body=payload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[cdp-chat] POST {path} 失败: {exc!r}")
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
+        return ""
     if status is None:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
         return ""
@@ -819,9 +1127,30 @@ async def _post_chat_turn(
             message = json.dumps(detail, ensure_ascii=False)
         else:
             message = f"agent service HTTP {status}"
-        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": message})
+        # 机器可读 code：面板据此区分「上一轮还在跑（409）」与普通失败——前者不是
+        # 真失败，是服务端已受理并仍在执行，面板应改为「接管这一轮」而不是报错。
+        code = ""
+        if status == 409:
+            code = "turn_running"
+        elif status == 403:
+            code = "forbidden"
+        elif status == 404:
+            code = "not_found"
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": message, "code": code})
         return ""
     conv_id = str(data.get("conversation_id") or conv_hint or "")
+    # 旧面板（panel_v < 2）：不认 chat_send_ok，事件也走会话泵它收不到 → 发了也是
+    # 白发，对面永远卡在 sending。回一条明确的 chat_error + 提示刷新，让用户知道
+    # 要更新扩展，而不是无声挂住。
+    if panel_v < 2:
+        await _send_chat_frame(websocket, {
+            "type": "chat_error", "reqId": req_id,
+            "message": "扩展版本过旧：发送与订阅已分离，请刷新页面让面板加载新版（chrome://extensions → 刷新 → 再刷新本页）",
+        })
+        # 仍起泵：旧面板收不到，但同浏览器的其它标签页（若已是新版）能看到这轮。
+        if conv_id:
+            _ensure_conversation_pump(websocket, conv_id)
+        return conv_id
     await _send_chat_frame(websocket, {
         "type": "chat_send_ok",
         "reqId": req_id,
@@ -836,7 +1165,6 @@ async def _post_chat_turn(
 async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket: WebSocket) -> None:
     """发起一轮网页对话：组装 payload 后 POST 启动；事件由会话泵广播。"""
     req_id = str(frame["reqId"])
-    agent_base = _AGENT_INTERNAL_BASE
     payload = {
         "agent_id": frame["agentId"],
         "content": frame["content"],
@@ -851,7 +1179,9 @@ async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket:
     if frame.get("reasoningEffort") is not None:
         payload["reasoning_effort"] = str(frame.get("reasoningEffort") or "")
     mode = str(frame.get("mode") or "interact").lower()
-    if mode in ("interact", "plan", "goal"):
+    # auto：与 interact 同执行流程，但服务端把所有审批自动放行（不弹卡）。漏了它
+    # 面板切「自动」也送不到服务端，永远落回 interact → 用户以为免审却仍被审核。
+    if mode in ("interact", "plan", "goal", "auto"):
         payload["mode"] = mode
     if mode == "goal":
         objective = str(frame.get("goalObjective") or "").strip()
@@ -864,24 +1194,25 @@ async def _proxy_chat_stream(frame: dict, user: dict, identity: dict, websocket:
             "budget_seconds": max(60, int(minutes * 60)),
         }
     await _post_chat_turn(
-        f"{agent_base}/agent/client/messages",
+        "/agent/client/messages",
         identity, payload, req_id, websocket,
         conv_hint=str(frame.get("conversationId") or ""),
+        panel_v=int(frame.get("panelV") or 0),
     )
 
 
 async def _proxy_chat_retry(frame: dict, identity: dict, websocket: WebSocket) -> None:
     """重试一条失败的 assistant 消息：POST 启动新一轮，事件由会话泵广播。"""
     req_id = str(frame["reqId"])
-    agent_base = _AGENT_INTERNAL_BASE
     conv_id = str(frame.get("conversationId") or "").strip()
     message_id = frame.get("messageId")
     if not conv_id or message_id is None:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId and messageId are required"})
         return
     await _post_chat_turn(
-        f"{agent_base}/agent/client/conversations/{conv_id}/messages/{message_id}/retry",
+        f"/agent/client/conversations/{conv_id}/messages/{message_id}/retry",
         identity, None, req_id, websocket, conv_hint=conv_id,
+        panel_v=int(frame.get("panelV") or 0),
     )
 
 
@@ -925,22 +1256,77 @@ def _internal_agent_headers(identity: dict, internal_token: str) -> dict:
     }
 
 
-async def _agent_internal_request(method: str, path: str, identity: dict, *, json_body: dict | None = None):
-    """向主服务进程内的 CDP Agent 端点发一次非流式请求，返回 (status, json_or_none)。
+async def _agent_internal_request(
+    method: str, path: str, identity: dict, *,
+    json_body: dict | None = None, raw_body: bytes | None = None, timeout_s: float = 30,
+):
+    """向同进程内的 CDP Agent 端点发一次非流式请求，返回 (status, json_or_none)。
+
+    优先走**进程内 ASGI 直连**（同 app、同事件循环，不落 socket）：/agent/client/*
+    与 sse_gateway 同进程，回环 HTTP 在事件循环繁忙时会 sock_connect 超时，把
+    「发送受理」拖过面板看门狗（根因见 _get_asgi_app 注释）。取不到 app 或进程内
+    派发失败才回落到回环 HTTP。
 
     未配置 internal token → (None, None)。网络/解析异常 → (status, None) 或 (None, None)。
+    raw_body 用于附件上传（原始字节 + 文件 mime），与 json_body 互斥。
     """
     import os
-    import aiohttp
 
-    base = _AGENT_INTERNAL_BASE
     internal_token = os.environ.get("AGENT_INTERNAL_TOKEN", "")
     if not internal_token:
         return None, None
     headers = _internal_agent_headers(identity, internal_token)
-    timeout = aiohttp.ClientTimeout(total=30, sock_connect=15)
+    if raw_body is not None:
+        headers = {**headers, "Content-Type": "application/octet-stream"}
+
+    if os.environ.get("CDP_CHAT_INPROC", "1") != "0":
+        app = _get_asgi_app()
+        if app is not None:
+            try:
+                return await _agent_internal_request_asgi(
+                    app, method, path, headers, timeout_s, json_body, raw_body,
+                )
+            except Exception as exc:  # noqa: BLE001 — 进程内失败回落回环，不让面板吃瘪
+                logger.debug("[cdp-chat] 进程内派发 %s %s 失败，回退回环：%r", method, path, exc)
+
+    return await _agent_internal_request_http(method, path, headers, timeout_s, json_body, raw_body)
+
+
+async def _agent_internal_request_asgi(
+    app: Any, method: str, path: str, headers: dict, timeout_s: float,
+    json_body: dict | None, raw_body: bytes | None,
+):
+    """进程内 ASGI 直连：httpx.ASGITransport 把请求交给同一个 app 处理。
+
+    不落 socket，故事件循环再忙也不会 sock_connect 超时。响应体仍按 JSON 解析
+    （失败 → None），与回环路径同契约。httpx 用 ``content=`` 传原始字节。
+    """
+    import httpx
+
+    transport = httpx.ASGITransport(app=app)
+    timeout = httpx.Timeout(timeout_s, connect=timeout_s)
+    kwargs: dict = {"content": raw_body} if raw_body is not None else {"json": json_body}
+    async with httpx.AsyncClient(transport=transport, base_url="http://internal", timeout=timeout) as client:
+        response = await client.request(method, path, headers=headers, **kwargs)
+        try:
+            data = response.json()
+        except Exception:  # noqa: BLE001
+            data = None
+        return response.status_code, data
+
+
+async def _agent_internal_request_http(
+    method: str, path: str, headers: dict, timeout_s: float,
+    json_body: dict | None, raw_body: bytes | None,
+):
+    """回环 HTTP 回退路径（进程内直连不可用/失败时）。aiohttp 用 ``data=`` 传字节。"""
+    import aiohttp
+
+    base = _AGENT_INTERNAL_BASE
+    kwargs: dict = {"data": raw_body} if raw_body is not None else {"json": json_body}
+    timeout = aiohttp.ClientTimeout(total=timeout_s, sock_connect=15)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.request(method, f"{base}{path}", headers=headers, json=json_body) as response:
+        async with session.request(method, f"{base}{path}", headers=headers, **kwargs) as response:
             status = response.status
             try:
                 data = await response.json()
@@ -975,6 +1361,34 @@ async def _proxy_chat_list_models(frame: dict, identity: dict, websocket: WebSoc
         "reqId": req_id,
         "models": data.get("data") or [],
         "defaultModel": data.get("default_model") or "",
+    })
+
+
+async def _proxy_chat_list_skills(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """列出该 agent 可用的技能目录（SOP + MCP），回投 chat_skills 帧。"""
+    req_id = str(frame.get("reqId") or "")
+    agent_id = frame.get("agentId")
+    if not isinstance(agent_id, int):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "agentId is required"})
+        return
+    try:
+        status, data = await _agent_internal_request(
+            "GET", f"/agent/client/skills?agent_id={agent_id}", identity
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[cdp-chat] 取技能列表失败: {exc!r}")
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent service HTTP {status}"})
+        return
+    await _send_chat_frame(websocket, {
+        "type": "chat_skills",
+        "reqId": req_id,
+        "skills": data.get("skills") or [],
     })
 
 
@@ -1026,8 +1440,19 @@ async def _proxy_chat_load_conversation(frame: dict, identity: dict, websocket: 
     if not conv_id:
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId is required"})
         return
+    # 按用户轮次分页：cursor（更早一页）/ limit 面板显式给了才带，默认服务端 7 轮。
+    query = ""
+    cursor = frame.get("cursor")
+    limit = frame.get("limit")
+    params: list[str] = []
+    if cursor is not None:
+        params.append(f"cursor={int(cursor)}")
+    if limit is not None:
+        params.append(f"limit={max(1, min(int(limit), 50))}")
+    if params:
+        query = "?" + "&".join(params)
     try:
-        status, data = await _agent_internal_request("GET", f"/agent/client/conversations/{conv_id}", identity)
+        status, data = await _agent_internal_request("GET", f"/agent/client/conversations/{conv_id}{query}", identity)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[cdp-chat] 载入会话 {conv_id} 失败: {exc!r}")
         await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
@@ -1043,6 +1468,145 @@ async def _proxy_chat_load_conversation(frame: dict, identity: dict, websocket: 
         "reqId": req_id,
         "conversation": data.get("conversation") or {},
         "messages": data.get("messages") or [],
+        # 翻页：面板滚到顶部加载更早时按 next_cursor 再拉。
+        "page": data.get("page") or {"next_cursor": None, "has_more": False},
+        # 未裁决的审批卡：审批是纯事件态、不入库，整页导航/刷新后原卡就丢了，
+        # agent 却仍在 await 这个裁决。载入会话时按会话回带，让面板恢复可操作卡。
+        "pending_approvals": data.get("pending_approvals") or [],
+    })
+
+
+async def _proxy_chat_upload_attachment(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """CDP 面板上传附件：base64 解码后 POST 原始字节到主服务，回投 chat_attachment_uploaded 帧。
+
+    扩展面板没有 web 的登录态（web 上传走 bearer key），鉴权靠已认证 WS 连接
+    的 client 身份 + 主服务的会话归属校验。10MiB 上限与服务端 _read_attachment_body
+    一致，超限直接拒（base64 膨胀约 33%，帧体积按 14MiB 卡）。
+    """
+    import base64
+
+    req_id = str(frame.get("reqId") or "")
+    conv_id = str(frame.get("conversationId") or "").strip()
+    filename = str(frame.get("filename") or "").strip()
+    b64 = str(frame.get("content") or "")
+    if not conv_id or not filename or not b64:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId, filename and content are required"})
+        return
+    if len(b64) > 14 * 1024 * 1024:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "附件不能超过 10 MiB"})
+        return
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:  # noqa: BLE001
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "附件内容不是合法的 base64"})
+        return
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "附件内容为空" if not raw else "附件不能超过 10 MiB"})
+        return
+    from urllib.parse import quote
+
+    try:
+        status, data = await _agent_internal_request(
+            "POST",
+            f"/agent/client/conversations/{conv_id}/attachments?filename={quote(filename)}",
+            identity, raw_body=raw, timeout_s=60,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[cdp-chat] 上传附件 {filename} 失败: {exc!r}")
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        detail = data.get("detail") if isinstance(data, dict) else None
+        message = detail if isinstance(detail, str) and detail else f"agent service HTTP {status}"
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": message})
+        return
+    await _send_chat_frame(websocket, {
+        "type": "chat_attachment_uploaded",
+        "reqId": req_id,
+        "path": data.get("path") or "",
+        "filename": data.get("filename") or filename,
+        "size": data.get("size") or 0,
+    })
+
+
+async def _proxy_chat_compact(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """CDP 面板手动压缩上下文：转发到主服务，回投 chat_compacted 帧。
+
+    压缩要跑一次 LLM 摘要（可能数十秒），作为后台任务跑，别堵住 WS 读循环。
+    """
+    req_id = str(frame.get("reqId") or "")
+    conv_id = str(frame.get("conversationId") or "").strip()
+    if not conv_id:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId is required"})
+        return
+    try:
+        status, data = await _agent_internal_request(
+            "POST", f"/agent/client/conversations/{conv_id}/compact", identity,
+            json_body={}, timeout_s=120,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[cdp-chat] 压缩会话 {conv_id} 失败: {exc!r}")
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        detail = data.get("detail") if isinstance(data, dict) else None
+        message = detail if isinstance(detail, str) and detail else f"agent service HTTP {status}"
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": message})
+        return
+    await _send_chat_frame(websocket, {
+        "type": "chat_compacted",
+        "reqId": req_id,
+        "ok": bool(data.get("ok")),
+        "summarized": bool(data.get("summarized")),
+        "summaryChars": int(data.get("summary_chars") or 0),
+    })
+
+
+async def _proxy_chat_update_settings(frame: dict, identity: dict, websocket: WebSocket) -> None:
+    """立即生效的对话级设置（mode/model/思考等级）：PATCH 转发，回投 chat_settings_ok。
+
+    mode 是会话状态、一改就生效：切到 auto 时服务端还会把在途 pending 审批一次性
+    放行（released_approvals 记放行条数，面板据此提示「已放行 n 个审批」）。
+    """
+    req_id = str(frame.get("reqId") or "")
+    conv_id = str(frame.get("conversationId") or "").strip()
+    if not conv_id:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "conversationId is required"})
+        return
+    body: dict = {}
+    if frame.get("mode"):
+        body["mode"] = str(frame["mode"])
+    if frame.get("model") is not None:
+        body["model"] = str(frame["model"])
+    if frame.get("reasoningEffort") is not None:
+        body["reasoning_effort"] = str(frame["reasoningEffort"])
+    try:
+        status, data = await _agent_internal_request(
+            "PATCH", f"/agent/client/conversations/{conv_id}/settings", identity, json_body=body,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[cdp-chat] 更新会话设置 {conv_id} 失败: {exc!r}")
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": _relay_failure_message(exc)})
+        return
+    if status is None:
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": "AGENT_INTERNAL_TOKEN is not configured"})
+        return
+    if status >= 400 or not isinstance(data, dict):
+        await _send_chat_frame(websocket, {"type": "chat_error", "reqId": req_id, "message": f"agent service HTTP {status}"})
+        return
+    await _send_chat_frame(websocket, {
+        "type": "chat_settings_ok",
+        "reqId": req_id,
+        "mode": data.get("mode"),
+        "model": data.get("model"),
+        "reasoningEffort": data.get("reasoning_effort"),
+        "releasedApprovals": int(data.get("released_approvals") or 0),
     })
 
 
@@ -1136,6 +1700,35 @@ async def _authenticate_ext_frame(raw: str, websocket: WebSocket, driver, adapte
     return True
 
 
+async def _authenticate_proxy_frame(raw: str, websocket: WebSocket, driver, adapter: _ExtWsAdapter) -> bool:
+    """代理通道握手：复用 auth protocol 2，但 bind_proxy（独立 slot，不抢控制通道）。
+
+    与 _authenticate_ext_frame 的唯一区别是 bind_proxy 替代 bind_client——同一
+    client_id 允许「控制通道 + 代理通道」两条连接并存（见 docs/browser-proxy-design.md §5.2）。
+    """
+    try:
+        frame = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        await _send_ws_protocol(websocket, "auth_error", code="invalid_json", message="first frame must be auth protocol 2")
+        return False
+    if frame.get("type") != "auth" or frame.get("protocol") != 2:
+        await _send_ws_protocol(websocket, "auth_error", code="protocol_required", message="auth protocol 2 required")
+        return False
+    token, client_id = str(frame.get("token") or ""), str(frame.get("client_id") or "")
+    config = driver.authenticate_client(token, client_id or None)
+    if not config:
+        await _send_ws_protocol(websocket, "auth_error", code="invalid_token", message="invalid or revoked CDP client token")
+        return False
+    try:
+        driver.bind_proxy(adapter, config)
+    except ValueError:
+        await _send_ws_protocol(websocket, "auth_error", code="already_connected", message="this token already has an active proxy connection")
+        return False
+    adapter._client_alias = str(config.get("name") or config["client_id"])
+    await _send_ws_protocol(websocket, "auth_ok", client_id=config["client_id"])
+    return True
+
+
 @router.websocket("/{service_name}/session")
 async def ext_session(websocket: WebSocket, service_name: str):
     """CDP extension WebSocket using mandatory explicit auth protocol 2.
@@ -1181,6 +1774,8 @@ async def ext_session(websocket: WebSocket, service_name: str):
                 raw = await asyncio.wait_for(websocket.receive_text(), timeout=_EXT_IDLE_TIMEOUT)
             except asyncio.TimeoutError:
                 break
+            # 收到帧=这条连接还活着；bind_client 据此判定是否抢占半开/孤儿槽位。
+            adapter._last_in = time.time()
             # Re-check the persisted hash snapshot on every frame so a runtime
             # reload after revoke/rotation invalidates the live connection.
             if not adapter._token or adapter._token not in driver.token_manager.clients_by_hash:
@@ -1195,6 +1790,299 @@ async def ext_session(websocket: WebSocket, service_name: str):
     finally:
         try:
             driver.unregister_client(adapter)
+        except Exception:
+            pass
+
+
+# 代理通道空闲读超时：出口请求的流式回传在首字节/长下载期间帧间隔可能很大
+# （大文件下载中途无帧是正常的），故远大于控制通道的 _EXT_IDLE_TIMEOUT=60。
+# 客户端代理 socket 每 ~24s 仍发 ping，正常情况下不会触顶。
+_PROXY_IDLE_TIMEOUT = 180
+
+
+async def _route_proxy_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter") -> None:
+    """代理通道逐帧分发：只认 ping 与 proxy_*，绝不进 _route_ext_frame。
+
+    独立读循环的意义：大块 proxy_chunk 流量不会挤到对话/CDP 帧的处理队列，
+    对话链路的 lagged 必达语义不受代理流量影响。
+    """
+    frame_type = _frame_type(raw)
+    if frame_type == "ping":
+        await _send_ws_protocol(websocket, "pong")
+        return
+    if frame_type.startswith("proxy_"):
+        await _handle_proxy_frame(raw, websocket, adapter)
+        return
+    # 未知帧：忽略（代理通道不处理任何业务帧）。
+
+
+async def _handle_proxy_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAdapter") -> None:
+    """处理扩展上行的 proxy_* 文本帧。
+
+    - proxy_status：扩展上报当前生效态（出版面）。
+    - proxy_head / proxy_end / proxy_error：数据面出口请求的回帧，喂给 BrowserConnectManager。
+    chunk 是二进制帧，经 _route_proxy_binary 处理（不走这里）。
+    """
+    try:
+        frame = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return
+    ftype = str(frame.get("type") or "")
+    if ftype == "proxy_status":
+        client_id = str(adapter._client_id or "")
+        if not client_id:
+            return
+        status = frame.get("status") or {}
+        _PROXY_STATUS[client_id] = {
+            "client_id": client_id,
+            "applied": bool(status.get("applied")),
+            "active_profile_id": str(status.get("activeProfileId") or ""),
+            "active_name": str(status.get("activeName") or ""),
+            "active_type": str(status.get("activeType") or ""),
+            "applied_by": str(status.get("appliedBy") or ""),
+            "lease_expires_at": int(status.get("leaseExpiresAt") or 0),
+            "level_of_control": str(status.get("levelOfControl") or ""),
+            "reported_at": time.time(),
+        }
+        return
+    # 同步上行：扩展把本地 Profile 全量推上来，覆盖服务端镜像（client_id 以连接身份为准）。
+    if ftype == "proxy_sync":
+        client_id = str(adapter._client_id or "")
+        req_id = str(frame.get("reqId") or "")
+        if not client_id:
+            return
+        import mcp_builtin.browser_proxy as bp
+        try:
+            result = await bp.sync_profiles_from_extension(
+                client_id,
+                frame.get("profiles") or [],
+                frame.get("deleted") or [],
+            )
+            await _send_ws_protocol(websocket, "proxy_sync_ack", reqId=req_id, ok=True, **result)
+        except Exception as exc:
+            logger.debug("proxy_sync from {} failed: {}", client_id, exc)
+            await _send_ws_protocol(websocket, "proxy_sync_ack", reqId=req_id, ok=False, error=str(exc))
+        return
+    # 「从另一个浏览器导入」第一步：拉同 owner 域内的浏览器列表 + 各自 Profile。
+    if ftype == "proxy_sources_request":
+        req_id = str(frame.get("reqId") or "")
+        client_id = str(adapter._client_id or "")
+        if not client_id:
+            return
+        import mcp_builtin.browser_proxy as bp
+        import mcp_plugin_store
+        browsers = []
+        try:
+            owner = await mcp_plugin_store.get_cdp_client_owner_user_id(client_id)
+            ids = await bp.list_owner_client_ids(owner) if owner else [client_id]
+            grouped = await bp.list_profiles_for_client_ids(ids)
+            # 附浏览器名（builtin_tool_resources.name），并标记哪台是本机。
+            name_by_id = await _cdp_client_names(ids)
+            for cid in ids:
+                browsers.append({
+                    "client_id": cid,
+                    "name": name_by_id.get(cid) or cid,
+                    "self": cid == client_id,
+                    "profiles": grouped.get(cid, []),
+                })
+        except Exception as exc:
+            logger.debug("proxy_sources_request failed: {}", exc)
+        await _send_ws_protocol(websocket, "proxy_sources", reqId=req_id, browsers=browsers)
+        return
+    # 数据面回帧（Phase 3）。
+    proxy_id = str(frame.get("proxyId") or "")
+    if not proxy_id:
+        return
+    from mcp_builtin.browser_proxy import deliver_proxy_head, deliver_proxy_end, deliver_proxy_error
+    if ftype == "proxy_head":
+        deliver_proxy_head(proxy_id, int(frame.get("status") or 0), frame.get("headers") or [])
+    elif ftype == "proxy_end":
+        deliver_proxy_end(proxy_id)
+    elif ftype == "proxy_error":
+        deliver_proxy_error(proxy_id, str(frame.get("message") or frame.get("code") or "error"))
+
+
+def _route_proxy_binary(data: bytes, adapter: "_ExtWsAdapter") -> None:
+    """代理通道二进制帧 = 数据面 chunk。帧头 [1 字节 idLen][proxyId][payload]。"""
+    if not data or len(data) < 2:
+        return
+    id_len = data[0]
+    if id_len <= 0 or 1 + id_len > len(data):
+        return
+    try:
+        proxy_id = data[1:1 + id_len].decode("utf-8", "replace")
+    except Exception:
+        return
+    payload = data[1 + id_len:]
+    from mcp_builtin.browser_proxy import deliver_proxy_chunk
+    deliver_proxy_chunk(proxy_id, payload)
+
+
+# 扩展代理运行态（内存，仅当前已连代理通道的 client）。管理端/Agent 只读。
+_PROXY_STATUS: dict[str, dict] = {}
+
+
+def get_proxy_status(client_id: str) -> dict | None:
+    """取某 client 最近一次上报的代理生效态。代理 socket 断开时调用方应视为不可知。"""
+    return _PROXY_STATUS.get(client_id)
+
+
+def list_proxy_status() -> list[dict]:
+    return list(_PROXY_STATUS.values())
+
+
+# Phase 1 出版面控制：管理端改活跃 Profile 后，服务端把激活意图下发给扩展。
+# 扩展自己应用（chrome.proxy）并回 proxy_status，服务端不直接持有 chrome.proxy。
+async def push_proxy_activate(client_id: str, *, profile: dict, lease_ms: int = 0, force: bool = False) -> bool:
+    """向指定 client 的代理通道下发「应用某 Profile」控制帧。连接在则返回 True。
+
+    真相源在服务端 Profile 库；这里把**完整 Profile 定义**随激活意图一起下发
+    （扩展 upsert 本地镜像后按 id 编译应用），保证「服务端存什么、浏览器生效什么」。
+    实际 chrome.proxy 生效由扩展做。
+    """
+    driver = _cdp_driver()
+    if driver is None:
+        return False
+    ws = driver.get_proxy_client(client_id)
+    if ws is None:
+        return False
+    frame = {
+        "type": "proxy_ctl",
+        "action": "activate",
+        "profileId": str((profile or {}).get("id") or ""),
+        "profiles": [profile] if profile else [],
+        "appliedBy": "admin",
+        "leaseMs": int(lease_ms or 0),
+        "force": bool(force),
+        "protocol": 2,
+    }
+    ws.post_message(json.dumps(frame, ensure_ascii=False))
+    return True
+
+
+async def push_proxy_restore(client_id: str) -> bool:
+    """向指定 client 下发「还原出网路径」控制帧。"""
+    driver = _cdp_driver()
+    if driver is None:
+        return False
+    ws = driver.get_proxy_client(client_id)
+    if ws is None:
+        return False
+    ws.post_message(json.dumps({"type": "proxy_ctl", "action": "restore", "protocol": 2}, ensure_ascii=False))
+    return True
+
+
+async def push_proxy_sync_profiles(client_id: str, profiles: list) -> bool:
+    """向指定 client 下发「全量 Profile 同步」控制帧。
+
+    用于双向同步的下行：服务端 Profile 库被管理端改动后，把该 client 的全量
+    列表推下去，扩展覆盖本地镜像。扩展上行同步（proxy_sync）走 _handle_proxy_frame。
+    """
+    driver = _cdp_driver()
+    if driver is None:
+        return False
+    ws = driver.get_proxy_client(client_id)
+    if ws is None:
+        return False
+    ws.post_message(json.dumps({
+        "type": "proxy_ctl",
+        "action": "sync_profiles",
+        "profiles": profiles or [],
+        "protocol": 2,
+    }, ensure_ascii=False))
+    return True
+
+
+def _cdp_client_names(client_ids: list[str]) -> dict[str, str]:
+    """读这些 client 的展示名。同步取自 driver 的 snapshot_contexts（name 在连接态里）。
+
+    未连/已断的 client 名字读不到，回落空名（调用方用 client_id 兜底显示）。
+    """
+    out: dict[str, str] = {}
+    try:
+        driver = _cdp_driver()
+        if driver is None:
+            return out
+        wanted = {str(c) for c in client_ids}
+        for ctx_row in driver.snapshot_contexts():
+            for client in ctx_row.get("clients", []):
+                cid = str(client.get("client_id") or "")
+                if cid in wanted:
+                    out[cid] = str(client.get("name") or "")
+    except Exception:
+        pass
+    return out
+
+
+def _cdp_driver():
+    try:
+        from mcp_builtin.cdp_bridge.server import get_driver
+        return get_driver()
+    except Exception:
+        return None
+
+
+@router.websocket("/{service_name}/ws/proxy")
+async def ext_proxy_session(websocket: WebSocket, service_name: str):
+    """CDP 扩展代理出口 WebSocket（独立于 /session 控制通道）。
+
+    协议复用 auth protocol 2，但绑定到 driver 的**代理 slot**（bind_proxy），
+    因此同一 client_id 的控制通道与代理通道互不抢占。代理通道只承载
+    proxy_* 数据帧与 ping（见 docs/browser-proxy-design.md §5）。
+    """
+    if service_name != "cdp-bridge":
+        await websocket.close(code=4404)
+        return
+    plugin = registry.get(service_name)
+    if not plugin or not plugin.ctx.enabled:
+        await websocket.close(code=4403, reason="service disabled")
+        return
+    if not plugin.ctx.auth_enabled:
+        await websocket.close(code=4403, reason="CDP Bridge requires MCP user authentication")
+        return
+    try:
+        from mcp_builtin.cdp_bridge.server import get_driver
+        driver = get_driver()
+    except Exception:
+        driver = None
+    if driver is None:
+        await websocket.close(code=4503)
+        return
+
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    adapter = _ExtWsAdapter(websocket, loop)
+    try:
+        first = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        if not await _authenticate_proxy_frame(first, websocket, driver, adapter):
+            await websocket.close(code=4401)
+            return
+        while True:
+            try:
+                message = await asyncio.wait_for(websocket.receive(), timeout=_PROXY_IDLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                break
+            # 代理通道混跑文本帧（控制/状态/head/end）与二进制帧（chunk）。
+            if message.get("type") == "websocket.disconnect":
+                break
+            adapter._last_in = time.time()
+            if not adapter._token or adapter._token not in driver.token_manager.clients_by_hash:
+                await _send_ws_protocol(websocket, "auth_error", code="revoked", message="client authorization revoked")
+                await websocket.close(code=4403)
+                return
+            text = message.get("text")
+            data = message.get("bytes")
+            if text is not None:
+                await _route_proxy_frame(text, websocket, adapter)
+            elif data is not None:
+                _route_proxy_binary(data, adapter)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            driver.unregister_proxy(adapter)
         except Exception:
             pass
 

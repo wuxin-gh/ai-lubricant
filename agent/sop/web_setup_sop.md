@@ -6,7 +6,7 @@ Prepare the browser automation environment before first use of the `web` tool's 
 
 ## Check availability
 
-Browser operations (`web` with `operation=execute`, `tabs`, `screenshot`, or `scan` with a `tab`) require a browser-class MCP service bound to the Agent. The system detects such services dynamically — never assume a service name. If none is bound, the tool returns `browser_mcp_not_configured`.
+Browser operations (`web` with any `operation` other than a plain HTTP `scan`) require a browser-class MCP service bound to the Agent. The system detects such services dynamically — never assume a service name. If none is bound, the tool returns `browser_mcp_not_configured`.
 
 ## Bind a browser MCP
 

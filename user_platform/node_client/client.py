@@ -335,11 +335,23 @@ class NodeClient:
         envs = resp.get("environments") or []
         return [e for e in envs if isinstance(e, dict)]
 
-    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict[str, Any]:
-        """Create ("create") or remove ("remove") a shared-environment directory."""
-        return await self._rpc(
-            "ManageNodeEnvironment", {"nodeId": node_id, "envId": env_id, "action": action}
-        )
+    async def manage_environment(
+        self, node_id: str, env_id: str, action: str, git: dict | None = None,
+        target_path: str = "",
+    ) -> dict[str, Any]:
+        """Create ("create") or remove ("remove") a shared-environment directory.
+
+        ``git`` 只在 create 时有意义：fresh/worktree 模式把项目仓库 clone 好，让
+        第一个任务只做 `git worktree add`（秒级）。``target_path``：空 = clone 进
+        环境共享检出（worktree 模式）；非空 = clone 进该绝对路径（fresh 模式）。
+        remove 与导入模式都不带这两者（目录本就存在/操作者自己的）。
+        """
+        payload = {"nodeId": node_id, "envId": env_id, "action": action}
+        if git:
+            payload["git"] = git
+        if target_path:
+            payload["target_path"] = target_path
+        return await self._rpc("ManageNodeEnvironment", payload)
 
     async def sync_environment(
         self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]

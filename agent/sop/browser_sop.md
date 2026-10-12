@@ -12,32 +12,54 @@ Use the least powerful web path that can finish the task. The single `web` tool 
 - `execute`: execute JavaScript in the active authorised browser tab through the browser-class MCP.
 - `tabs`: list available browser tabs through the browser-class MCP.
 - `screenshot`: capture a screenshot through the browser-class MCP.
+- `clients`: list the browsers (CDP clients) you may operate — each with `client_id`, name, connection state, its tabs, and which one this conversation is bound to. Read-only; call it before picking a `client_id` for other operations.
+- `navigate`: load a URL in the current tab.
+- `open_tab`: open a new tab (`url`, `new_window`, `active`).
+- `close_tab`: close a tab by id (pass `tab`). Use it to clean up a tab you opened once done with it. Do NOT close the tab this conversation is bound to unless the user asked — operations on a closed tab_id fail afterwards.
+- `switch_tab`: retarget the MCP's current tab without moving what the user sees.
+- `focus_tab`: bring a tab to the foreground (user-visible).
+- `batch`: run several CDP commands in one attached session, so later commands can reference earlier results.
+- `wait`: poll until `condition_js` returns a truthy value (background tabs are throttled — prefer this over a `setTimeout` loop).
+- `watch_network` / `read_network` / `unwatch_network`: subscribe to everything the tab sends and receives — HTTP requests **and WebSocket frames and SSE messages** (URL, method, headers, status, timing, bodies). **This is how to see what a page actually sends.** Read it before theorising, and **do not hand-write JS in `execute` to hook `fetch`/`XMLHttpRequest`/`WebSocket`** — those hooks miss sockets that were already open and cross-origin traffic. (`network_start`/`network_get`/`network_stop` are accepted aliases of these three.)
+- `totp_code`: get the current 2FA (TOTP / Google Authenticator) verification code for a site the user has saved in their authenticator. Pass `url` (the login page — its host is matched against the entry's linked domains) or `domain`. Returns entries with `code` + `secondsRemaining`. **Use it the moment a form asks for a two-factor / verification / authenticator / SMS-style code you do not have** — fetch the code, then fill it with `execute`. An empty result means the user has not linked that site: tell them to add it in the extension popup (🛡 icon) or web console, and **never invent or guess a code**.
+
+`client_id` selects a browser within your authorised set when several are available; `clients` lists the ids you may pass. A scene-bound conversation is pinned to one browser, so you normally do not pass `client_id`. An id outside your authorised set is rejected.
 
 1. For public/static content, start with `web(operation="scan", url="...")`. Do not launch a browser merely to read text.
 2. Use `web(operation="execute", script="...")` only when the task needs a live session, JavaScript-rendered state, navigation, login state or page interaction.
-3. Use `web(operation="tabs")` to inspect tabs before selecting one when the browser session is ambiguous.
-4. Before changing a live page, observe its current URL/state.
-5. **New task → new tab.** A fresh, independent task (a different site, an unrelated goal, anything that should not mutate the page the user is currently on) starts with `browser_open_tab(url)` — do not drive it in the current tab and pollute the user's open page session. Within that new task's own site, subsequent navigation still follows rule 6 (in-page clicks).
-6. To go to another page within the same task/site, prefer clicking an in-page link / element (via `web(operation="execute")`) over directly opening a URL (`browser_navigate`). Directly opening a new URL tears down the chat panel's page context; clicking keeps the page session and referrer intact. Use direct navigation only when no in-page link exists.
-7. Keep JavaScript small and reversible. After an action, inspect the returned result/page change before issuing the next action.
-8. Browser services are detected dynamically by their browser capability labels/primitives; do not assume a service name.
-9. `scan` with no `tab` remains usable without a browser MCP. `execute`, `tabs`, `screenshot`, and `scan` with a `tab` require a configured browser-class MCP. If unavailable, the tool returns `browser_mcp_not_configured`; ask the user to bind a CDP-capable MCP.
+3. Use `web(operation="tabs")` to inspect tabs before selecting one when the browser session is ambiguous. **It is also the cheapest way to read the current page's URL and title** — its result carries every tab's `url` / `title` plus `active_tab`. Never write `return {url: location.href, title: document.title}` through `execute` just to learn what page you are on: that pays a whole-page HTML snapshot + diff you did not need. Use `execute` for live DOM state you must actually read (a field's value, a node's text, `document.readyState` on a page not yet registered), and pass `no_monitor=true` when you only want the returned value.
+4. Before changing a live page, observe its current URL/state (cheapest: `tabs` already returns the active tab's URL; if you need deeper state, `scan` or `execute` with `no_monitor=true`).
+5. To go to another page within the same task/site, prefer clicking an in-page link / element (via `web(operation="execute")`) over directly opening a URL (`web(operation="navigate")`). Directly opening a new URL tears down the chat panel's page context; clicking keeps the page session and referrer intact. Use direct navigation only when no in-page link exists.
+6. Keep JavaScript small and reversible. After an action, inspect the returned result/page change before issuing the next action.
+7. Browser services are detected dynamically by their browser capability labels/primitives; do not assume a service name.
+8. `scan` with no `tab` remains usable without a browser MCP. Every other operation — and `scan` with a `tab` — requires a configured browser-class MCP. If unavailable, the tool returns `browser_mcp_not_configured`; ask the user to bind a CDP-capable MCP.
 
 ## New tab vs. in-page navigation
 
-`browser_open_tab(url, new_window=False, active=True)` opens a fresh tab (or window)
-through the extension's native `chrome.tabs.create`. Use it as the **entry point for
-any new task** — a different site, an unrelated objective, or work that must not
-touch the page the user is looking at. Driving a new task in the current tab mutates
-the user's open session (history, scroll, form state) and risks losing their context.
+**New task → new tab.** A fresh, independent task — a different site, an unrelated
+objective, or anything that should not mutate the page the user is currently on —
+starts with `web(operation="open_tab", url=...)` rather than being driven in the
+current tab, which would pollute the user's open page session (history, scroll,
+form state) and risk losing their context.
+
+`open_tab(url, new_window=False, active=True)` opens a fresh tab (or window) through
+the extension's native `chrome.tabs.create`.
 
 - A newly opened tab needs a moment to load and register as a session; its id may not
-  appear in `browser_get_tabs` immediately — wait briefly, then re-list.
+  appear in `web(operation="tabs")` immediately — wait briefly, then re-list.
 - Once the new tab is the working surface, navigate *within its site* by clicking
-  in-page elements (rule 6), not by opening further tabs.
-- `browser_navigate(url)` changes the URL of the current tab only; it is not a way
-  to start a new task. Reserve it for same-task URL changes where no in-page link
-  exists.
+  in-page elements (rule 5), not by opening further tabs.
+- When the task that justified the new tab is finished, clean it up with
+  `web(operation="close_tab", tab=...)` — the user's browser should not accumulate
+  tabs you opened. Never close the conversation-bound tab unless the user asked;
+  operations on a closed tab_id fail. Closing the last tab of a window closes
+  the window.
+- `web(operation="navigate", url=...)` changes the URL of the current tab only; it is
+  not a way to start a new task. Reserve it for same-task URL changes where no in-page
+  link exists.
+- `switch_tab` retargets which tab the MCP commands act on *without* moving the user's
+  view; `focus_tab` is the one that changes what the user sees. Reach for `switch_tab`
+  when the user should not be interrupted.
 
 ## Verified pitfalls (CDP bridge)
 
@@ -60,13 +82,44 @@ them is the usual cause of "the script ran but nothing happened".
   `input.files = dt.files` → dispatch `input` and `change`. Check `input.accept` first,
   and disambiguate multiple inputs by `accept` or container semantics.
 
+### Network capture — watch_network / read_network / unwatch_network
+
+To learn what a page actually sends (endpoint, headers, body, WebSocket frames, SSE
+messages), subscribe with `watch_network` instead of writing JS hooks.
+
+- **Why not `execute`:** a `fetch`/`XMLHttpRequest`/`WebSocket.prototype` hook you inject
+  only sees sockets created *after* it runs, misses cross-origin traffic that never
+  passes through `window`, and is transparent to page code that captures a reference to
+  the original function first. `watch_network` attaches the CDP debugger and observes
+  the network at the browser level — it sees everything, including connections opened
+  before you attach.
+- **Summary first, details on demand.** `read_network` returns a **summary** by default:
+  one row per request (requestId, method, url, status, mimeType, size) and WS/SSE frame
+  summaries (no payloads). Do NOT assume you got bodies. Drill in per need:
+  - `read_network(search="api/orders")` — only rows whose URL matches (filter before reading).
+  - `read_network(request_id="...")` — the ONE request's full record (headers + body).
+  - `read_network(frame_index=12)` — that one WS/SSE frame's payload.
+  This keeps tokens bounded: scan the summary to find the interesting request, then
+  fetch only that one in full. Never pull every body.
+- **Three-step lifecycle:** `watch_network` (starts, keeps the debugger attached and a
+  banner on the page) → `read_network` (poll what has arrived) → `unwatch_network`
+  (detach and return everything). Always `unwatch_network` when done — an abandoned
+  watch leaves the debugger attached and the banner visible to the user.
+- **Frame shape:** each summary row has `kind` (`websocket` | `sse`), `event`,
+  `requestId`, `url`, `length`; use `frame_index` to fetch the payload of a specific
+  frame. Use it to read a chat page's live traffic without touching page JS.
+- **Pattern filter:** pass `url_pattern` to `watch_network` to keep only traffic whose
+  URL contains that substring — cheap when the tab is chatty.
+- **Polling beats `setTimeout`:** background tabs are throttled; `read_network` runs
+  outside the page, so its timing is unaffected.
+
 ### Navigation
 
 - **Never navigate and then act in the same script.** After `location.href = ...` the
   execution context is destroyed and the rest of the script fails with
   `Inspected target navigated or closed`. Navigate, wait for load, then act in a second
   call.
-- Prefer clicking an in-page link over assigning `location.href` (see Tool rule 5).
+- Prefer clicking an in-page link over assigning `location.href` (see rule 5).
 
 ### CDP click sequence
 
@@ -107,13 +160,16 @@ them is the usual cause of "the script ran but nothing happened".
 
 ## Connection troubleshooting
 
-When browser operations fail, check in this order and only involve the user last:
+When browser operations fail, work through this checklist in order — most failures
+are one of the first three, and you can fix them yourself:
 
 1. Is the browser even running, and on a real page? Extensions do not load on
    `about:blank` and other internal pages.
 2. Is the bridge listener up on the host?
 3. Is the extension actually installed and enabled?
-4. Only if all three are fine, ask the user for help.
+4. If all three check out and the operation still fails, surface it to the user
+   with `ask_user` — include what you checked, the exact error, and what you need
+   from them (e.g. open the extension settings, restart the browser).
 
 ## Safety
 
@@ -128,5 +184,5 @@ After a successful, reusable browser workflow has been verified, call `start_lon
 
 ## Limitations
 
-- Browser operations (`execute`, `tabs`, `screenshot`, and `scan` with a `tab`) are unavailable when no browser-class MCP is bound; the tool returns `browser_mcp_not_configured`.
+- All browser operations other than a plain HTTP `scan` are unavailable when no browser-class MCP is bound; the tool returns `browser_mcp_not_configured`.
 - Plain HTTP `scan` does not execute JavaScript or access authenticated browser state.

@@ -38,7 +38,19 @@ def init_driver(clients: list[dict] | None = None, external_ws: bool = True) -> 
     global driver
     if driver is None:
         driver = TMWebDriver(clients=clients, external_ws=True)
+        _inject_browser_manager()
     return driver
+
+
+def _inject_browser_manager() -> None:
+    """把浏览器出口管理器注入 ProxyManager（browser 模式经代理通道 WS 转发）。"""
+    try:
+        from mcp_builtin.browser_proxy import get_browser_manager
+        from providers.proxy_manager import set_browser_manager
+        set_browser_manager(get_browser_manager())
+    except Exception:
+        # 注入失败不阻断 CDP bridge 初始化——browser 模式在真正出站时才报错。
+        pass
 
 
 def apply_config(clients: list[dict] | None = None) -> TMWebDriver:
@@ -52,11 +64,6 @@ def get_driver():
     if driver is None:
         raise RuntimeError("CDP bridge is not initialized by MCP runtime")
     return driver
-
-
-def release_holder(holder: str) -> int:
-    """Release all CDP tab leases held by ``holder`` (conversation/agent teardown)."""
-    return get_driver().release_holder(holder)
 
 
 def _get_token() -> str | None:
@@ -267,6 +274,31 @@ async def browser_open_tab(url: str = "", new_window: bool = False, active: bool
 
 
 @mcp.tool()
+async def browser_close_tab(tab_id: str) -> str:
+    """Close a tab by its ID.
+
+    Used by the site runner to evict a stuck or logged-out pooled tab before
+    opening a replacement. Closing the last tab of a window closes the window.
+
+    Args:
+        tab_id: Tab ID to close (from browser_get_tabs).
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        _ensure_sessions(d, token=token)
+        result = _extension_command(
+            d,
+            {"cmd": "tabs", "method": "close"},
+            tab_id=tab_id,
+            timeout=10,
+            token=token,
+        )
+        return json.dumps({"status": "success", "result": result}, ensure_ascii=False, default=str)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
 async def browser_batch(commands: list[dict[str, Any]], tab_id: str = "", timeout: float = 20) -> str:
     """Run multiple extension/CDP commands in one request.
 
@@ -351,19 +383,29 @@ async def browser_navigate(url: str) -> str:
 
 
 @mcp.tool()
-async def browser_network_start(tab_id: str = "", url_pattern: str = "") -> str:
-    """Start capturing network requests on a tab (persistent CDP Network listener).
+async def browser_network_start(tab_id: str = "", url_pattern: str = "", push: bool = False, capture_id: str = "") -> str:
+    """Start watching a tab's network traffic (persistent CDP Network listener).
 
-    Attaches the debugger and keeps it attached, streaming requests/responses
-    (including response bodies) into an in-browser buffer until stopped. While
-    capturing, a red "正在监听网络请求" banner is pinned to the top of the page;
+    Advertised to the Agent as ``browser_watch_network`` (the plugin's _TOOLS maps
+    the public name to this function). Attaches the debugger and keeps it attached,
+    buffering every HTTP request (URL, method, headers, status, timing, body) AND
+    every WebSocket frame and SSE message into an in-browser buffer until stopped.
+    While watching, a red "正在监听网络请求" banner is pinned to the top of the page;
     the user can stop it from there too.
 
     Args:
-        tab_id: Tab ID to capture (from browser_get_tabs). Uses active tab if empty.
-        url_pattern: Optional substring filter; only requests whose URL contains
-            this string are captured. Empty captures all requests.
+        tab_id: Tab ID to watch (from browser_get_tabs). Uses active tab if empty.
+        url_pattern: Optional substring filter; only requests/frames whose URL contains
+            this string are kept. Empty watches everything.
+        push: Also stream each matching request/frame to the server as a ``net_event``
+            WebSocket frame, tagged with capture_id. Used by the site runner to
+            await a specific response without polling; default off (pull via
+            browser_network_get) keeps the existing behaviour unchanged.
+        capture_id: Correlation id echoed back on every pushed ``net_event``.
+            Required when push is true.
     """
+    if push and not capture_id:
+        return json.dumps({"status": "error", "msg": "capture_id is required when push is enabled."}, ensure_ascii=False)
     token = _get_token()
     def _run():
         d = get_driver()
@@ -372,17 +414,31 @@ async def browser_network_start(tab_id: str = "", url_pattern: str = "") -> str:
             return json.dumps({"status": "error", "msg": "No browser tabs connected."}, ensure_ascii=False)
         target = tab_id or ctx.default_session_id
         cmd = {"cmd": "net_start", "urlPattern": url_pattern}
+        if push:
+            cmd["push"] = True
+            cmd["captureId"] = capture_id
         result = _extension_command(d, cmd, tab_id=target, timeout=15, token=token)
         return json.dumps({"status": "success", "capture": result}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 
 
 @mcp.tool()
-async def browser_network_get(tab_id: str = "") -> str:
-    """Fetch requests captured so far on a tab. Capture keeps running.
+async def browser_network_get(
+    tab_id: str = "",
+    search: str = "",
+    request_id: str = "",
+    frame_index: int = -1,
+) -> str:
+    """Read captured network traffic. Capture keeps running.
+
+    默认只回**概要**：每条请求一行（requestId / method / url / status / mime /
+    大小），不灌 body/headers——先看有哪些请求，需要哪条再深入。
 
     Args:
         tab_id: Tab ID to read (from browser_get_tabs). Uses active tab if empty.
+        search: 只回 URL 含该子串的请求概要（概要级过滤）。
+        request_id: 精确取该请求的全量（headers + response body），只回一条。
+        frame_index: 取第 N 个 WS/SSE 帧的完整 payload（概要里只给了长度）。
     """
     token = _get_token()
     def _run():
@@ -390,7 +446,14 @@ async def browser_network_get(tab_id: str = "") -> str:
         ctx = d.get_context(token)
         _ensure_sessions(d, token=token)
         target = tab_id or ctx.default_session_id
-        result = _extension_command(d, {"cmd": "net_get"}, tab_id=target, timeout=15, token=token)
+        cmd: dict[str, Any] = {"cmd": "net_get"}
+        if search:
+            cmd["search"] = search
+        if request_id:
+            cmd["requestId"] = request_id
+        if frame_index is not None and frame_index >= 0:
+            cmd["frameIndex"] = frame_index
+        result = _extension_command(d, cmd, tab_id=target, timeout=15, token=token)
         return json.dumps({"status": "success", "capture": result}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 
@@ -436,6 +499,76 @@ async def browser_screenshot(tab_id: str = "") -> str:
             return json.dumps({"status": "success", "format": "png", "base64": data['data']}, ensure_ascii=False)
         return json.dumps({"status": "success", "data": data}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
+async def browser_totp_code(url: str = "", domain: str = "") -> str:
+    """Get the current TOTP 2FA verification code(s) for a site (Google Authenticator style).
+
+    Looks up the caller's authenticator entries whose linked domains (关联网站) match
+    the given site, computes the current code server-side, and returns it with the
+    seconds remaining before it rotates. Use this when a login flow asks for a
+    two-factor / verification code, then fill it into the page — the secret itself
+    is never exposed, only the ephemeral code.
+
+    Args:
+        url: Page URL (preferred) — the hostname (+port) is matched against linked domains.
+        domain: Bare domain to match when no URL is at hand (e.g. "github.com").
+    """
+    from urllib.parse import urlparse
+
+    token = _get_token()
+    host = ""
+    if url:
+        try:
+            parsed = urlparse(url if "://" in url else f"https://{url}")
+            host = (parsed.hostname or "") + (f":{parsed.port}" if parsed.port else "")
+        except (ValueError, AttributeError):
+            host = ""
+    host = (host or domain or "").strip().lower()
+    if not host:
+        return json.dumps(
+            {"status": "error", "msg": "Provide url or domain to match against linked sites."},
+            ensure_ascii=False,
+        )
+
+    import mcp_plugin_store
+
+    owner = await mcp_plugin_store.get_cdp_client_owner_user_id(token or "")
+    if not owner:
+        return json.dumps(
+            {"status": "error", "msg": "This browser client is not bound to a user; no authenticator available."},
+            ensure_ascii=False,
+        )
+
+    import totp_store
+
+    try:
+        entries = await totp_store.find_by_domain(owner, host)
+    except RuntimeError:
+        return json.dumps({"status": "error", "msg": "Authenticator storage unavailable."}, ensure_ascii=False)
+    if not entries:
+        return json.dumps(
+            {"status": "success", "entries": [],
+             "msg": f"No TOTP authenticator is linked to '{host}'. The user can add one in the extension popup (🛡 icon) or the web console."},
+            ensure_ascii=False,
+        )
+    return json.dumps(
+        {
+            "status": "success",
+            "entries": [
+                {
+                    "id": e["id"],
+                    "issuer": e["issuer"],
+                    "account": e["account"],
+                    "code": e["code"],
+                    "secondsRemaining": e["secondsRemaining"],
+                }
+                for e in entries
+            ],
+        },
+        ensure_ascii=False,
+    )
 
 
 if __name__ == "__main__":

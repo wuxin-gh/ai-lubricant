@@ -243,10 +243,8 @@ async def test_update_requires_change_reason(tortoise_db):
         scenario.id,
         change_reason="场景改名，对齐实现用途",
         name="新场景名",
-        exec_mode="hybrid",
     )
     assert updated_scn.name == "新场景名"
-    assert updated_scn.exec_mode == "hybrid"
     assert updated_scn.version == 2
 
     records = await list_changes("case", case.id)
@@ -258,7 +256,6 @@ async def test_update_requires_change_reason(tortoise_db):
     assert len(scn_records) == 1
     assert scn_records[0].field_changes == {
         "name": {"from": "原场景名", "to": "新场景名"},
-        "exec_mode": {"from": "script_only", "to": "hybrid"},
     }
 
     # 直接调 record_change 也要求 reason

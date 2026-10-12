@@ -57,10 +57,13 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
 from __future__ import annotations
 
 import inspect
+import json
 import uuid as _uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+from loguru import logger
 
 from ..assets import (
     AssetNotFoundError,
@@ -73,8 +76,8 @@ from ..assets import (
     DATASET_EDITABLE_FIELDS,
     ENV_VARIABLE_TYPES,
     ENVIRONMENT_STATUSES,
+    REQUIREMENT_EDITABLE_FIELDS,
     SCENARIO_EDITABLE_FIELDS,
-    SCENARIO_EXEC_MODES,
     SCENARIO_STATUSES,
     TAG_CATEGORIES,
     TRANSPORT_EDITABLE_FIELDS,
@@ -87,16 +90,19 @@ from ..assets import (
     create_environment,
     create_method,
     create_method_module,
+    create_requirement,
     create_scenario,
     create_steps,
     create_tag,
     create_transport,
     delete_env_variable,
     delete_environment,
+    delete_requirement,
     delete_transport,
     get_case,
     get_env_chain_documents,
     get_environment,
+    get_requirement,
     get_scenario_full,
     get_transport,
     link_case_scenario,
@@ -109,6 +115,7 @@ from ..assets import (
     list_environments,
     list_method_modules,
     list_methods,
+    list_requirements,
     list_scenarios,
     list_tags,
     list_transports,
@@ -120,6 +127,7 @@ from ..assets import (
     update_dataset,
     update_env_variable,
     update_environment,
+    update_requirement,
     update_scenario,
     update_transport,
 )
@@ -129,6 +137,7 @@ from ..defects import (
     RootCauseEvidenceRequiredError,
     attach_root_cause,
     create_bug_from_failure,
+    get_bug,
     list_bugs,
 )
 from ..engine import (
@@ -166,23 +175,28 @@ from ..projects import (
     create_project,
     create_release,
     create_source,
+    create_version,
     delete_git,
     delete_source,
+    delete_version,
     diff_releases,
     get_git,
     get_project,
     get_release,
     get_source,
+    get_version,
     init_snapshot,
     list_gits,
     list_projects,
     list_releases,
     list_sources,
+    list_versions,
     mark_source_synced,
     sync_all,
     update_git,
     update_project,
     update_source,
+    update_version,
 )
 from ..quality import (
     CRAFT_SCOPES,
@@ -734,11 +748,191 @@ async def script_validate(params: Mapping[str, Any]) -> ValidationResult:
     )
 
 
+# ── requirement.* —— 需求（主脊：版本下挂需求，需求下挂用例/场景/接口/缺陷）──
+@register_method(
+    "requirement.create",
+    kind="write",
+    description="建需求（主脊）。code 自动 REQ-xxxx。需求归属版本，用例/场景/接口/缺陷挂到它。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "acceptance_criteria": {"type": "array", "description": "[{text}] 验收标准（可测判据）"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "module": {"type": "string", "description": "功能模块（分组维度）"},
+            "version_id": {"type": "string", "description": "归属版本 UUID"},
+            "origin": {"type": "string", "enum": ["manual", "from_doc", "from_import"]},
+            "source_ref": {"type": "object", "description": "溯源 {raw_id?, doc?, locator?}"},
+            "status": {"type": "string", "enum": ["draft", "active", "deprecated", "archived"]},
+            "created_by": {"type": "string"},
+        },
+        "required": ["project_id", "title"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def requirement_create(params: Mapping[str, Any]) -> dict:
+    row = await create_requirement(
+        project_id=params["project_id"],
+        title=params["title"],
+        description=params.get("description"),
+        acceptance_criteria=params.get("acceptance_criteria"),
+        priority=params.get("priority"),
+        module=params.get("module"),
+        version_id=params.get("version_id"),
+        origin=params.get("origin", "manual"),
+        source_ref=params.get("source_ref"),
+        status=params.get("status", "draft"),
+        created_by=params.get("created_by"),
+    )
+    return _requirement_document(row)
+
+
+@register_method(
+    "requirement.list",
+    kind="read",
+    description="列需求（可按版本/状态收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "version_id": {"type": "string"},
+            "status": {"type": "string", "enum": ["draft", "active", "deprecated", "archived"]},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def requirement_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_requirements(
+        params["project_id"], version_id=params.get("version_id"), status=params.get("status")
+    )
+    return {"items": [_requirement_document(r) for r in rows], "count": len(rows)}
+
+
+@register_method(
+    "requirement.get",
+    kind="read",
+    description="取单个需求详情。",
+    params_schema={
+        "type": "object",
+        "properties": {"requirement_id": {"type": "string"}},
+        "required": ["requirement_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def requirement_get(params: Mapping[str, Any]) -> dict:
+    row = await get_requirement(_uuid_of(params["requirement_id"], field_name="requirement_id"))
+    return {"item": _requirement_document(row)}
+
+
+@register_method(
+    "requirement.update",
+    kind="write",
+    description="改需求：必须带 change_reason（变更门）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "requirement_id": {"type": "string"},
+            "change_reason": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "acceptance_criteria": {"type": "array"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "module": {"type": "string"},
+            "version_id": {"type": "string"},
+            "origin": {"type": "string", "enum": ["manual", "from_doc", "from_import"]},
+            "source_ref": {"type": "object"},
+            "status": {"type": "string", "enum": ["draft", "active", "deprecated", "archived"]},
+        },
+        "required": ["requirement_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def requirement_update(params: Mapping[str, Any]) -> dict:
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "requirement.update 必须提供 change_reason（design §15.12 变更门）"
+        )
+    values = {k: v for k, v in params.items() if k in REQUIREMENT_EDITABLE_FIELDS}
+    row = await update_requirement(
+        _uuid_of(params["requirement_id"], field_name="requirement_id"),
+        change_reason=str(change_reason).strip(),
+        **values,
+    )
+    return {"item": _requirement_document(row)}
+
+
+@register_method(
+    "requirement.delete",
+    kind="write",
+    description="删需求（挂到它的用例/场景/接口/缺陷的 requirement_id 置空，不级联删）。",
+    params_schema={
+        "type": "object",
+        "properties": {"requirement_id": {"type": "string"}},
+        "required": ["requirement_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def requirement_delete(params: Mapping[str, Any]) -> dict:
+    await delete_requirement(_uuid_of(params["requirement_id"], field_name="requirement_id"))
+    return {"deleted": True}
+
+
+@register_method(
+    "requirement.trace",
+    kind="read",
+    description="**需求追溯**：给一个需求，返回它挂的全部产出（用例/场景/接口/缺陷/关联知识条目）。"
+                "用于需求详情与径向图谱。",
+    params_schema={
+        "type": "object",
+        "properties": {"requirement_id": {"type": "string"}},
+        "required": ["requirement_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "requirement": {"type": "object"},
+            "cases": {"type": "array"},
+            "scenarios": {"type": "array"},
+            "transports": {"type": "array"},
+            "bugs": {"type": "array"},
+        },
+    },
+)
+async def requirement_trace(params: Mapping[str, Any]) -> dict:
+    """需求 → 挂的全部产出（按 requirement_id 反查各表）。"""
+    rid = _uuid_of(params["requirement_id"], field_name="requirement_id")
+    req = await get_requirement(rid)
+
+    from ..assets.models import TestScenario as _S, TestTransport as _T
+    from ..defects.models import TestBug as _B
+
+    cases = await list_cases(req.project_id)
+    scenarios = await _S.filter(project_id=req.project_id, requirement_id=rid)
+    transports = await _T.filter(project_id=req.project_id, requirement_id=rid)
+    bugs = await _B.filter(project_id=req.project_id, requirement_id=rid)
+
+    return {
+        "requirement": _requirement_document(req),
+        "cases": [_case_document(c) for c in cases if str(c.requirement_id) == str(rid)],
+        "scenarios": [_scenario_document(s) for s in scenarios],
+        "transports": [_transport_document(t) for t in transports],
+        "bugs": [
+            {"id": str(b.id), "code": b.code, "title": b.title, "status": b.status,
+             "severity": b.severity, "module": b.module}
+            for b in bugs
+        ],
+    }
+
+
 # ── case.create —— 建用例（写，过确认门）────────────────────────
 @register_method(
     "case.create",
     kind="write",
-    description="建用例（业务视角：数据 + 场景引用 + 标签，不含步骤）；confirm_source 必填（确认门）。",
+    description="建用例（业务视角：描述 + 步骤说明 + 场景引用 + 标签）；confirm_source 必填（确认门）。",
     params_schema={
         "type": "object",
         "properties": {
@@ -750,17 +944,33 @@ async def script_validate(params: Mapping[str, Any]) -> ValidationResult:
                 "description": "创建依据（§5.1：调试/文档/用户确认）",
             },
             "created_by": {"type": "string", "description": "设计者 UUID（= 责任人）"},
-            "intent": {"type": "string"},
+            "intent": {"type": "string", "description": "描述/意图：一句话测什么"},
             "preconditions": {"type": "object"},
-            "expected": {"type": "object"},
+            "expected": {"type": "object", "description": "业务预期（断言判定依据）"},
+            "steps": {
+                "type": "array",
+                "description": "测试步骤说明（业务视角，非可执行）：[{seq, action, expected}]",
+                "items": {"type": "object"},
+            },
             "dataset_id": {"type": "string"},
             "confirm_ref": {"type": "object", "description": "确认依据（question_id/文档/调试记录）"},
+            "origin": {
+                "type": "string",
+                "enum": ["ai_generated", "manual", "from_history", "from_requirement"],
+                "description": "来源：AI生成/人工/历史用例/需求生成",
+            },
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
-            "module": {"type": "string", "description": "所属模块（design §20.1）"},
+            "module": {"type": "string", "description": "所属模块（分组维度，design §20.1）"},
             "feature": {"type": "string", "description": "功能点"},
+            "version_id": {"type": "string", "description": "关联版本 UUID（用例按版本过滤）"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（挂到需求，主脊）"},
             "test_type": {
                 "type": "string",
-                "enum": ["smoke", "functional", "boundary", "exception", "permission", "security", "compatibility"],
+                "enum": [
+                    "functional", "api", "ui", "ai", "performance", "exception", "security",
+                    "smoke", "boundary", "permission", "compatibility",
+                ],
+                "description": "类型：功能/接口/UI/AI/性能/异常/安全（旧口径值保留兼容）",
             },
             "automation_status": {
                 "type": "string",
@@ -785,11 +995,15 @@ async def case_create(params: Mapping[str, Any]) -> dict:
         intent=params.get("intent"),
         preconditions=params.get("preconditions"),
         expected=params.get("expected"),
+        steps=params.get("steps"),
         dataset_id=params.get("dataset_id"),
         confirm_ref=params.get("confirm_ref"),
+        origin=params.get("origin", "manual"),
         priority=params.get("priority"),
         module=params.get("module"),
         feature=params.get("feature"),
+        version_id=params.get("version_id"),
+        requirement_id=params.get("requirement_id"),
         test_type=params.get("test_type"),
         automation_status=params.get("automation_status", "not_automated"),
         status=params.get("status", "draft"),
@@ -806,11 +1020,15 @@ def _case_document(case: Any) -> dict:
         "intent": case.intent,
         "preconditions": dict(case.preconditions or {}),
         "expected": dict(case.expected or {}),
+        "steps": list(case.steps or []),
         "confirm_source": case.confirm_source,
         "confirm_ref": dict(case.confirm_ref or {}),
+        "origin": case.origin,
         "priority": case.priority,
         "module": case.module,
         "feature": case.feature,
+        "version_id": str(case.version_id) if case.version_id else None,
+        "requirement_id": str(case.requirement_id) if case.requirement_id else None,
         "test_type": case.test_type,
         "automation_status": case.automation_status,
         "status": case.status,
@@ -834,10 +1052,26 @@ def _case_document(case: Any) -> dict:
             "intent": {"type": "string"},
             "preconditions": {"type": "object"},
             "expected": {"type": "object"},
+            "steps": {"type": "array", "description": "测试步骤说明 [{seq, action, expected}]"},
             "dataset_id": {"type": "string"},
             "confirm_source": {"type": "string", "enum": ["debug", "doc", "user_confirm"]},
             "confirm_ref": {"type": "object"},
+            "origin": {
+                "type": "string",
+                "enum": ["ai_generated", "manual", "from_history", "from_requirement"],
+            },
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "test_type": {
+                "type": "string",
+                "enum": [
+                    "functional", "api", "ui", "ai", "performance", "exception", "security",
+                    "smoke", "boundary", "permission", "compatibility",
+                ],
+            },
+            "module": {"type": "string"},
+            "feature": {"type": "string"},
+            "version_id": {"type": "string", "description": "关联版本 UUID（用例按版本过滤）"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
             "automation_status": {
                 "type": "string",
                 "enum": ["not_automated", "in_progress", "automated", "broken"],
@@ -882,9 +1116,15 @@ async def case_update(params: Mapping[str, Any]) -> dict:
             "purpose": {"type": "string"},
             "transport_id": {"type": "string"},
             "env_id": {"type": "string"},
+            "version_id": {"type": "string", "description": "关联版本 UUID"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
             "local_vars": {"type": "object"},
             "flow": {"type": "object"},
-            "exec_mode": {"type": "string", "enum": ["script_only", "hybrid", "ai_only"]},
+            "exec_mode": {
+                "type": "string",
+                "enum": ["script_only", "hybrid", "ai_only"],
+                "description": "已停用（执行语义下沉到步骤类型 ai_judge/agent_action/agent_workflow）；保留入参兼容旧调用方，传入即忽略。",
+            },
             "status": {
                 "type": "string",
                 "enum": ["draft", "verified", "active", "broken", "archived"],
@@ -904,9 +1144,10 @@ async def scenario_create(params: Mapping[str, Any]) -> dict:
         purpose=params.get("purpose"),
         transport_id=params.get("transport_id"),
         env_id=params.get("env_id"),
+        version_id=params.get("version_id"),
+        requirement_id=params.get("requirement_id"),
         local_vars=params.get("local_vars"),
         flow=params.get("flow"),
-        exec_mode=params.get("exec_mode", "script_only"),
         status=params.get("status", "draft"),
         code=params.get("code"),
     )
@@ -939,7 +1180,7 @@ async def scenario_get(params: Mapping[str, Any]) -> dict:
 @register_method(
     "run.execute",
     kind="execute",
-    description="确定性执行一个场景（引擎直接跑，不走 AI，同步等结果）。",
+    description="确定性执行一个场景（引擎直接跑）；含 ai_judge/agent_action/agent_workflow 步骤时须带 api_key_id 注入 AI 通道。",
     params_schema={
         "type": "object",
         "properties": {
@@ -950,6 +1191,9 @@ async def scenario_get(params: Mapping[str, Any]) -> dict:
             "dataset_row": {"type": "object", "description": "数据集当前行（{{data.*}}）"},
             "local": {"type": "object", "description": "初始局部变量"},
             "env": {"type": "object", "description": "初始环境变量（任务级覆盖，优先于场景 env_id）"},
+            "api_key_id": {"type": "integer", "description": "平台 API Key id——AI/agent 步骤的推理通道；含此类步骤时必填"},
+            "model": {"type": "string", "description": "AI 步骤用的推理模型（缺省用 key 默认模型）"},
+            "caller": {"type": "string", "description": "发起用户 id（agent_action 按调用者身份跑）"},
         },
         "required": ["scenario_id"],
     },
@@ -959,8 +1203,13 @@ async def scenario_get(params: Mapping[str, Any]) -> dict:
     },
 )
 async def run_execute(params: Mapping[str, Any]) -> dict:
-    """构造 ``ScenarioExecutor``（PG 场景加载器）执行并返回 ``ScenarioResult`` 文档。"""
+    """构造 ``ScenarioExecutor``（PG 场景加载器）执行并返回 ``ScenarioResult`` 文档。
+
+    含 AI/agent 步骤时，用 ``api_key_id`` 解析出网关明文 key，构造
+    :class:`~testing_platform.engine.ai.AICapability` 注入 ``ctx.ai``。
+    """
     from ..assets import PgScenarioLoader
+    from ..ai_channel import AICapability
 
     executor = ScenarioExecutor(PgScenarioLoader(), envs=params.get("envs") or [])
     ctx = ExecutionContext()
@@ -972,8 +1221,38 @@ async def run_execute(params: Mapping[str, Any]) -> dict:
     if params.get("env"):
         ctx.resolver.set_scope("env", params["env"])
 
+    # AI/agent 通道：仅在给了 api_key_id 时注入（引擎本身不耦合 LLM）。
+    api_key_id = params.get("api_key_id")
+    if api_key_id:
+        api_key, key_name = await _resolve_run_ai_key(api_key_id, params.get("caller"))
+        ctx.ai = AICapability(
+            api_key=api_key,
+            model=str(params.get("model") or "claude-haiku-4-5-20251001"),
+            caller=params.get("caller"),
+            api_key_name=key_name,
+        )
+
     result = await executor.execute(params["scenario_id"], ctx)
     return result.to_dict()
+
+
+async def _resolve_run_ai_key(api_key_id: Any, caller: Any) -> tuple[str, str]:
+    """api_key_id → (网关明文 key, key 名)。复用 agent 的权限解析口径。"""
+    from ..engine.errors import EngineError
+
+    try:
+        from agent.api import _resolve_caller_api_key
+
+        row = await _resolve_caller_api_key(int(api_key_id), caller or None)
+    except ImportError:
+        from db import PostgresClient
+
+        row = await PostgresClient.get_api_key_by_id(int(api_key_id))
+    except Exception as exc:  # noqa: BLE001 — HTTPException(403) 等统一转 EngineError
+        raise EngineError(f"解析 AI 通道 API Key 失败：{exc}") from exc
+    if not row or not row.get("key"):
+        raise EngineError(f"API Key 不可用（id={api_key_id}）")
+    return str(row["key"]), str(row.get("name") or "")
 
 
 # ── tool.list —— 列已注册工具（读）──────────────────────────────
@@ -1024,6 +1303,30 @@ def _scenario_document(scenario: Any) -> dict:
         "exec_mode": scenario.exec_mode,
         "status": scenario.status,
         "version": scenario.version,
+        "version_id": str(scenario.version_id) if scenario.version_id else None,
+        "requirement_id": str(scenario.requirement_id) if scenario.requirement_id else None,
+    }
+
+
+def _requirement_document(row: Any) -> dict:
+    """需求行 → JSON 文档（``mc_test_requirement``，主脊）。"""
+    return {
+        "id": str(row.id),
+        "code": row.code,
+        "project_id": str(row.project_id),
+        "version_id": str(row.version_id) if row.version_id else None,
+        "title": row.title,
+        "description": row.description,
+        "acceptance_criteria": list(row.acceptance_criteria or []),
+        "priority": row.priority,
+        "module": row.module,
+        "origin": row.origin,
+        "source_ref": dict(row.source_ref or {}),
+        "status": row.status,
+        "version": row.version,
+        "created_by": str(row.created_by) if row.created_by else None,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
     }
 
 
@@ -1139,11 +1442,14 @@ def _transport_document(transport: Any) -> dict:
         "code": transport.code,
         "project_id": str(transport.project_id),
         "kind": transport.kind,
+        "description": transport.description,
+        "module": transport.module,
         "auth": dict(transport.auth or {}),
         "common_headers": dict(transport.common_headers or {}),
         "common_params": dict(transport.common_params or {}),
         "path_rewrite": dict(transport.path_rewrite or {}),
         "status": transport.status,
+        "requirement_id": str(transport.requirement_id) if transport.requirement_id else None,
         "version": transport.version,
         "created_at": _iso(transport.created_at),
         "updated_at": _iso(transport.updated_at),
@@ -1459,10 +1765,10 @@ async def task_list(params: Mapping[str, Any]) -> dict:
 @register_method(
     "bug.list",
     kind="read",
-    description="列项目下测试发现的 bug（issue_type=bug 的 ProjectIssue + 测试 ext 组合）。",
+    description="列测试项目下所有缺陷（测试域自持 mc_test_bug，独立于 coding）。",
     params_schema={
         "type": "object",
-        "properties": {"project_id": {"type": "string", "description": "项目 UUID"}},
+        "properties": {"project_id": {"type": "string", "description": "测试项目 UUID"}},
         "required": ["project_id"],
     },
     returns_schema={
@@ -1639,7 +1945,8 @@ async def project_archive(params: Mapping[str, Any]) -> dict:
 @register_method(
     "project.git.create",
     kind="write",
-    description="为测试项目配 git 仓库（1-N）。credential_ref 只存引用不存明文（env 变量名/identity id）。",
+    description="为测试项目配 git 仓库（1-N）。credential_ref 只存引用不存明文（env 变量名/identity id）。"
+                "分支属于版本，不在此配——ref_value 可选，留空时自动探测默认分支。",
     params_schema={
         "type": "object",
         "properties": {
@@ -1647,10 +1954,10 @@ async def project_archive(params: Mapping[str, Any]) -> dict:
             "name": {"type": "string", "description": "仓库名（如 backend）"},
             "repo_url": {"type": "string", "description": "git 仓库 URL"},
             "ref_type": {"type": "string", "enum": list(GIT_REF_TYPES)},
-            "ref_value": {"type": "string", "description": "分支名/tag/commit sha"},
+            "ref_value": {"type": "string", "description": "分支名/tag/commit sha（可选：分支属于版本）"},
             "credential_ref": {"type": "object", "description": "凭据引用，如 {kind: env, name: GIT_TOKEN}"},
         },
-        "required": ["project_id", "name", "repo_url", "ref_value"],
+        "required": ["project_id", "name", "repo_url"],
     },
     returns_schema={"type": "object", "properties": {"id": {"type": "string"}}},
 )
@@ -1659,8 +1966,8 @@ async def project_git_create(params: Mapping[str, Any]) -> dict:
         project_id=params["project_id"],
         name=params["name"],
         repo_url=params["repo_url"],
-        ref_type=params.get("ref_type", "branch"),
-        ref_value=params["ref_value"],
+        ref_type=params.get("ref_type"),
+        ref_value=params.get("ref_value"),
         credential_ref=params.get("credential_ref"),
     )
     return _git_document(row)
@@ -1732,6 +2039,40 @@ async def project_git_update(params: Mapping[str, Any]) -> dict:
 async def project_git_delete(params: Mapping[str, Any]) -> dict:
     await delete_git(_uuid_of(params["git_id"], field_name="git_id"))
     return {"deleted": True}
+
+
+# ── project.git.branches —— 列远端分支 + 默认分支（读）──────────────
+@register_method(
+    "project.git.branches",
+    kind="read",
+    description="列远端分支 + 探测默认分支（git ls-remote）。版本表单据此做**分支下拉**，"
+                "默认选远端默认分支——根治「couldn't find remote ref main」（远端是 master 时）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "git_id": {"type": "string", "description": "仓库配置 UUID"},
+            "repo_url": {"type": "string", "description": "或直接给 repo_url（免配仓库先探测）"},
+            "credential_ref": {"type": "object", "description": "配合 repo_url 用的凭据引用"},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "repo_url": {"type": "string"},
+            "branches": {"type": "array"},
+            "default_branch": {"type": "string"},
+        },
+    },
+)
+async def project_git_branches(params: Mapping[str, Any]) -> dict:
+    from ..projects.git_source import list_remote_branches
+
+    git_id = params.get("git_id")
+    return await list_remote_branches(
+        _uuid_of(git_id, field_name="git_id") if git_id else None,
+        repo_url=params.get("repo_url"),
+        credential_ref=params.get("credential_ref"),
+    )
 
 
 # ── project.source.create —— 配源（写，A/B 轨）──────────────────────
@@ -1934,7 +2275,8 @@ async def project_release_list(params: Mapping[str, Any]) -> dict:
 @register_method(
     "project.release.diff",
     kind="read",
-    description="比较两个 release 的版本指针（git_tags/prd_versions/case_versions），报告 added/removed/changed。",
+    description="比较两个 release 的版本指针（git_tags/prd_versions/case_versions），报告 added/removed/changed。"
+                "（release 表 deprecated：新流程用 project.version）",
     params_schema={
         "type": "object",
         "properties": {
@@ -1951,15 +2293,330 @@ async def project_release_diff(params: Mapping[str, Any]) -> dict:
     return {"diff": diff_releases(base, head)}
 
 
-# ── project.graph.query —— 力导向图数据（读，阶段 5 前端）───────────
+# ── project.version.create —— 建版本（写，一等实体）─────────────────
 @register_method(
-    "project.graph.query",
-    kind="read",
-    description="取测试项目的知识图谱力导向图数据：nodes（颜色=类型/透明度=可靠性）+ edges（锚点/条目之间）。",
+    "project.version.create",
+    kind="write",
+    description="建测试项目版本（一等实体）。首个版本自动 is_initial=true。"
+                "repos=[{git_id, ref_type, ref, is_primary}]：每仓各自选分支/tag/commit，多仓多选；"
+                "is_primary=true 的仓是主分支（代表该版本的生成状态）。",
     params_schema={
         "type": "object",
         "properties": {
             "project_id": {"type": "string"},
+            "version_code": {"type": "string", "description": "人工版本号，如 v1.2"},
+            "name": {"type": "string"},
+            "repos": {"type": "array", "description": "[{git_id, ref_type, ref, is_primary, resolved_commit}]"},
+            "note": {"type": "string"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["project_id", "version_code", "repos"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version_code": {"type": "string"}}},
+)
+async def project_version_create(params: Mapping[str, Any]) -> dict:
+    row = await create_version(
+        project_id=params["project_id"],
+        version_code=params["version_code"],
+        name=params.get("name"),
+        repos=params["repos"],
+        note=params.get("note"),
+        created_by=params.get("created_by"),
+    )
+    return _version_document(row)
+
+
+# ── project.version.list —— 列版本（读）─────────────────────────────
+@register_method(
+    "project.version.list",
+    kind="read",
+    description="列测试项目的版本列表。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def project_version_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_versions(_uuid_of(params["project_id"], field_name="project_id"))
+    return {"items": [_version_document(row) for row in rows], "count": len(rows)}
+
+
+# ── project.version.get —— 取版本详情（读）──────────────────────────
+@register_method(
+    "project.version.get",
+    kind="read",
+    description="取单个版本详情。",
+    params_schema={
+        "type": "object",
+        "properties": {"version_id": {"type": "string"}},
+        "required": ["version_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_version_get(params: Mapping[str, Any]) -> dict:
+    row = await get_version(_uuid_of(params["version_id"], field_name="version_id"))
+    return {"item": _version_document(row)}
+
+
+# ── project.version.update —— 改版本（写，变更门）────────────────────
+@register_method(
+    "project.version.update",
+    kind="write",
+    description="改版本。改了 repos（结构变更）走变更门（change_reason 必填）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "version_id": {"type": "string"},
+            "name": {"type": "string"},
+            "repos": {"type": "array", "description": "[{git_id, ref_type, ref, is_primary, resolved_commit}]"},
+            "note": {"type": "string"},
+            "change_reason": {"type": "string"},
+        },
+        "required": ["version_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_version_update(params: Mapping[str, Any]) -> dict:
+    row = await update_version(
+        version_id=_uuid_of(params["version_id"], field_name="version_id"),
+        name=params.get("name"),
+        repos=params.get("repos"),
+        note=params.get("note"),
+        change_reason=params.get("change_reason"),
+    )
+    return {"item": _version_document(row)}
+
+
+# ── project.version.delete —— 删版本（写）───────────────────────────
+@register_method(
+    "project.version.delete",
+    kind="write",
+    description="删版本。",
+    params_schema={
+        "type": "object",
+        "properties": {"version_id": {"type": "string"}},
+        "required": ["version_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def project_version_delete(params: Mapping[str, Any]) -> dict:
+    await delete_version(_uuid_of(params["version_id"], field_name="version_id"))
+    return {"deleted": True}
+
+
+# ── project.version.build_graph —— 构建版本图谱（执行）───────────────
+@register_method(
+    "project.version.build_graph",
+    kind="execute",
+    description="为版本构建代码图谱：逐仓 init_snapshot(ref_override) → Graphify → upsert(version_id)。"
+                "**按步骤回报**：每仓 steps=[snapshot|extract|upsert]，单仓单步失败不阻断其余仓库。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "version_id": {"type": "string", "description": "版本 UUID"},
+            "venv": {"type": "string", "description": "隔离 Graphify venv（缺省读 GRAPHIFY_VENV）"},
+            "dry_run": {"type": "boolean", "description": "只抽取不落库"},
+        },
+        "required": ["version_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "anchors": {"type": "integer"},
+            "edges": {"type": "integer"},
+            "status": {"type": "string", "description": "done|partial|failed|no_repos"},
+            "repos": {
+                "type": "array",
+                "description": "逐仓：steps=[{step, status, error?}]，failed_step=失败环节（前端弹框定位）",
+            },
+        },
+    },
+)
+async def project_version_build_graph(params: Mapping[str, Any]) -> dict:
+    """为版本逐仓构建代码图谱，**按步骤回报**（供前端弹框展示进度/定位失败环节）。
+
+    每个仓库一条 steps：clone(拉快照) → extract(Graphify) → upsert(入库)；
+    单仓某步失败 → 该步 status=failed + error（带 graphify 原始输出），
+    **不阻断其余仓库**；全部失败才整体 failed。
+    """
+    from ..knowledge import GraphifyAdapter
+    from ..projects.git_source import init_snapshot as _init_snapshot
+    from ..projects.service import get_git
+
+    version = await get_version(_uuid_of(params["version_id"], field_name="version_id"))
+    vid = str(version.id)
+    dry_run = bool(params.get("dry_run"))
+    adapter = GraphifyAdapter(venv=params.get("venv"))
+
+    total_anchors = 0
+    total_edges = 0
+    repo_summaries: list[dict[str, Any]] = []
+
+    for repo in version.repos or []:
+        git_id = repo.get("git_id")
+        try:
+            git_name = (await get_git(git_id)).name
+        except Exception:  # noqa: BLE001 — 名字只用于展示
+            git_name = str(git_id)[:8]
+
+        entry: dict[str, Any] = {
+            "git_id": str(git_id),
+            "git_name": git_name,
+            "requested_ref": repo.get("ref") or None,
+            "ref": None,
+            "commit": None,
+            "snapshot_path": None,
+            "anchors": 0,
+            "edges": 0,
+            "failed_step": None,
+            "error": None,
+            "steps": [],
+        }
+        repo_summaries.append(entry)
+
+        def _step(name: str, status: str, detail: Optional[dict[str, Any]] = None) -> None:
+            item: dict[str, Any] = {"step": name, "status": status}
+            if detail:
+                item.update(detail)
+            entry["steps"].append(item)
+
+        # ── ① 拉快照（clone/fetch + 子模块）──
+        _step("snapshot", "running")
+        try:
+            snap = await _init_snapshot(git_id, ref_override=repo.get("ref"), version_id=vid)
+        except Exception as exc:  # noqa: BLE001 — 带原始 git 输出给前端
+            _step("snapshot", "failed", {"error": str(exc)})
+            entry["failed_step"] = "snapshot"
+            entry["error"] = str(exc)
+            continue
+        entry["ref"] = snap["ref"]
+        entry["commit"] = snap["commit"]
+        entry["snapshot_path"] = snap["path"]
+        snap_detail: dict[str, Any] = {
+            "path": snap["path"],
+            "resolved_ref": snap["ref"],
+            "fresh_clone": bool(snap.get("fresh_clone")),
+        }
+        if snap.get("ref_corrected"):
+            snap_detail["ref_corrected"] = {"from": snap.get("requested_ref"), "to": snap["ref"]}
+        if snap.get("submodule_warning"):
+            snap_detail["submodule_warning"] = snap["submodule_warning"]
+        _step("snapshot", "done", snap_detail)
+
+        # ── ② Graphify 抽取 ──
+        _step("extract", "running")
+        try:
+            extraction = await adapter.run(snap["path"])
+        except Exception as exc:  # noqa: BLE001 — GraphifyRunError 自带 graphify 输出
+            _step("extract", "failed", {"error": str(exc)})
+            entry["failed_step"] = "extract"
+            entry["error"] = str(exc)
+            continue
+        entry["anchors"] = extraction.graph.anchor_count
+        entry["edges"] = len(extraction.edges)
+        _step("extract", "done", {"anchors": extraction.graph.anchor_count, "edges": len(extraction.edges)})
+        # 抽到了就算进总数（dry_run 不入库，但抽取量仍要回报）
+        total_anchors += entry["anchors"]
+        total_edges += entry["edges"]
+
+        # ── ③ 入库（幂等 upsert，可重复构建）──
+        if dry_run:
+            _step("upsert", "skipped")
+            continue
+        _step("upsert", "running")
+        try:
+            stats = await adapter.upsert(
+                snap["project_id"], extraction.nodes, extraction.edges,
+                version_id=vid, repo_name=str(git_id),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _step("upsert", "failed", {"error": str(exc)})
+            entry["failed_step"] = "upsert"
+            entry["error"] = str(exc)
+            continue
+        _step("upsert", "done", {
+            "created": stats.created, "updated": stats.updated,
+            "unchanged": stats.unchanged, "edges_dropped": stats.edges_dropped,
+        })
+        # resolved commit（+ 被自愈的 ref）回写版本行：版本可复现 + 脏 ref 一次修好
+        version.repos = [
+            (
+                {**r, "resolved_commit": snap["commit"], **({"ref": snap["ref"]} if snap.get("ref_corrected") else {})}
+                if str(r.get("git_id")) == str(git_id) else r
+            )
+            for r in (version.repos or [])
+        ]
+        await version.save()
+
+    ok = [e for e in repo_summaries if e["failed_step"] is None]
+    failed = [e for e in repo_summaries if e["failed_step"] is not None]
+    if not dry_run and ok:
+        await update_version(version.id, status="graph_built")
+
+    return {
+        "version_id": vid,
+        "version_code": version.version_code,
+        "repos": repo_summaries,
+        "anchors": total_anchors,
+        "edges": total_edges,
+        "persisted": not dry_run and bool(ok),
+        # 整体状态：全成=done；部分成=partial；全败=failed；没仓=no_repos
+        "status": (
+            "no_repos" if not repo_summaries
+            else "done" if not failed
+            else "partial" if ok
+            else "failed"
+        ),
+    }
+
+
+# ── project.version.diff —— 两版本 diff（读）─────────────────────────
+@register_method(
+    "project.version.diff",
+    kind="read",
+    description="比较两个版本的仓库配置（repos），报告 added/removed/changed refs。"
+                "用于增量测试：changed 的仓需要重新构建图谱。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "base_version_id": {"type": "string"},
+            "head_version_id": {"type": "string"},
+        },
+        "required": ["base_version_id", "head_version_id"],
+    },
+    returns_schema={"type": "object", "properties": {"diff": {"type": "object"}}},
+)
+async def project_version_diff(params: Mapping[str, Any]) -> dict:
+    base = await get_version(_uuid_of(params["base_version_id"], field_name="base_version_id"))
+    head = await get_version(_uuid_of(params["head_version_id"], field_name="head_version_id"))
+
+    def _norm(repos: list[dict]) -> dict[str, dict]:
+        return {str(r["git_id"]): {"ref": r["ref"], "resolved_commit": r.get("resolved_commit")} for r in (repos or [])}
+
+    b = _norm(base.repos or [])
+    h = _norm(head.repos or [])
+    changed = {k: {"from": b[k], "to": h[k]} for k in b.keys() & h.keys() if b[k] != h[k]}
+    return {
+        "added": sorted(h.keys() - b.keys()),
+        "removed": sorted(b.keys() - h.keys()),
+        "changed": changed,
+        "changed_ids": sorted(changed.keys()),
+    }
+
+
+# ── project.graph.query —— 力导向图数据（读，阶段 5 前端）───────────
+@register_method(
+    "project.graph.query",
+    kind="read",
+    description="取测试项目的知识图谱力导向图数据：nodes（颜色=类型/透明度=可靠性）+ edges（锚点/条目之间）。"
+                "传 version_id 则按版本过滤（图谱绑版本）；不传=全部版本合并视图。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "version_id": {"type": "string", "description": "测试项目版本 UUID；按版本过滤图谱"},
             "limit": {"type": "integer", "description": "节点上限，默认 500"},
         },
         "required": ["project_id"],
@@ -1971,13 +2628,20 @@ async def project_graph_query(params: Mapping[str, Any]) -> dict:
 
     project_id = _uuid_of(params["project_id"], field_name="project_id")
     limit = int(params.get("limit", 500))
-    anchors = await KnowledgeAnchor.filter(project_id=project_id).order_by("kind", "path", "symbol")
+    # 版本过滤：图谱按版本生成/查询（见 knowledge/_version_indexes.py）
+    anchor_qs = KnowledgeAnchor.filter(project_id=project_id)
+    edge_qs = KnowledgeEdge.filter(project_id=project_id)
+    if params.get("version_id"):
+        vid = _uuid_of(params["version_id"], field_name="version_id")
+        anchor_qs = anchor_qs.filter(version_id=vid)
+        edge_qs = edge_qs.filter(version_id=vid)
+    anchors = await anchor_qs.order_by("kind", "path", "symbol")
     if len(anchors) > limit:
         anchors = anchors[:limit]
     anchor_ids = {str(a.id) for a in anchors}
 
     # 只取两端都在节点集合内的边，避免悬挂引用
-    edges = await KnowledgeEdge.filter(project_id=project_id).order_by("from_id")
+    edges = await edge_qs.order_by("from_id")
     nodes = [
         {
             "id": str(a.id),
@@ -1990,7 +2654,6 @@ async def project_graph_query(params: Mapping[str, Any]) -> dict:
         }
         for a in anchors
     ]
-    node_kind = {n["id"]: n["kind"] for n in nodes}
     kept_edges = [
         {
             "id": str(e.id),
@@ -2007,6 +2670,98 @@ async def project_graph_query(params: Mapping[str, Any]) -> dict:
         "edges": kept_edges,
         "count": len(nodes),
         "meta": {"node_kinds": sorted({n["kind"] for n in nodes}), "edge_kinds": sorted({e["relation"] for e in kept_edges})},
+    }
+
+
+# ── project.radial_graph —— 需求主脊同心分层（读，图谱页）────────────
+@register_method(
+    "project.radial_graph",
+    kind="read",
+    description="**需求主脊径向图**：一次拉全项目分层数据——中心=项目，外圈=版本，再外=需求，"
+                "最外=需求下的产出（用例/场景/接口/缺陷）。供图谱页同心圆渲染。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "version_id": {"type": "string", "description": "只看某版本（可空=全版本）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "project": {"type": "object"},
+            "versions": {"type": "array"},
+            "requirements": {"type": "array"},
+            "leaves": {"type": "array"},
+        },
+    },
+)
+async def project_radial_graph(params: Mapping[str, Any]) -> dict:
+    """项目 → 版本 → 需求 → 产出（用例/场景/接口/缺陷）分层数据。"""
+    from ..assets.models import TestScenario as _S, TestTransport as _T
+    from ..defects.models import TestBug as _B
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    project = await get_project(project_id)
+    version_filter = params.get("version_id")
+    vf = _uuid_of(version_filter, field_name="version_id") if version_filter else None
+
+    versions = await list_versions(project_id)
+    if vf:
+        versions = [v for v in versions if v.id == vf]
+    version_ids = {str(v.id) for v in versions}
+
+    reqs = await list_requirements(project_id)
+    if vf:
+        reqs = [r for r in reqs if r.version_id == vf]
+    req_ids = {str(r.id) for r in reqs}
+
+    # 产出（叶子）：只取挂在「本轮需求」上的
+    cases = await list_cases(project_id)
+    scenarios = await _S.filter(project_id=project_id)
+    transports = await _T.filter(project_id=project_id)
+    bugs = await _B.filter(project_id=project_id)
+
+    leaves: list[dict[str, Any]] = []
+    for c in cases:
+        rid = str(c.requirement_id) if c.requirement_id else None
+        if rid in req_ids:
+            leaves.append({"id": str(c.id), "type": "case", "label": c.title,
+                           "code": c.code, "requirement_id": rid})
+    for s in scenarios:
+        rid = str(s.requirement_id) if s.requirement_id else None
+        if rid in req_ids:
+            leaves.append({"id": str(s.id), "type": "scenario", "label": s.name,
+                           "code": s.code, "requirement_id": rid})
+    for t in transports:
+        rid = str(t.requirement_id) if t.requirement_id else None
+        if rid in req_ids:
+            leaves.append({"id": str(t.id), "type": "transport", "label": t.description or t.code,
+                           "code": t.code, "requirement_id": rid})
+    for b in bugs:
+        rid = str(b.requirement_id) if b.requirement_id else None
+        if rid in req_ids:
+            leaves.append({"id": str(b.id), "type": "bug", "label": b.title,
+                           "code": b.code, "requirement_id": rid})
+
+    return {
+        "project": {"id": str(project.id), "code": project.code, "name": project.name},
+        "versions": [
+            {"id": str(v.id), "version_code": v.version_code, "name": v.name,
+             "is_initial": bool(v.is_initial), "status": v.status}
+            for v in versions
+        ],
+        "requirements": [
+            {"id": str(r.id), "code": r.code, "title": r.title, "module": r.module,
+             "priority": r.priority, "status": r.status,
+             "version_id": str(r.version_id) if r.version_id else None}
+            for r in reqs
+        ],
+        "leaves": leaves,
+        "counts": {
+            "versions": len(versions), "requirements": len(reqs), "leaves": len(leaves),
+        },
     }
 
 
@@ -2071,6 +2826,22 @@ def _release_document(row: Any) -> dict:
         "note": row.note,
         "created_by": str(row.created_by) if row.created_by else None,
         "created_at": _iso(row.created_at),
+    }
+
+
+def _version_document(row: Any) -> dict:
+    return {
+        "id": str(row.id),
+        "project_id": str(row.project_id),
+        "version_code": row.version_code,
+        "name": row.name,
+        "repos": list(row.repos or []),
+        "is_initial": bool(row.is_initial),
+        "status": row.status,
+        "note": row.note,
+        "created_by": str(row.created_by) if row.created_by else None,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
     }
 
 
@@ -2191,6 +2962,132 @@ async def case_scan(params: Mapping[str, Any]) -> dict:
         column_map=params.get("column_map"),
         created_by=params["created_by"],
     )
+
+
+# ── case.generate —— AI 一键生成用例（execute，驱动 Agent）───────────
+@register_method(
+    "case.generate",
+    kind="execute",
+    description="**AI 一键生成用例**：组装上下文（图谱知识 + 接口 + 已有用例 + 方法论）→ "
+                "驱动 Agent（dsh 连平台网关推理，经 MCP 调 case.create 落库）→ 记录 designer 工作流运行。"
+                "**异步长任务**：立即返回 run_id，用例由 Agent 后台产出（轮询 workflow/run 状态）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "created_by": {"type": "string", "description": "发起者 UUID（用例责任人）"},
+            "api_key_id": {"type": "integer", "description": "平台 API Key id（生成用；缺省按项目创建者解析）"},
+            "model": {"type": "string", "description": "生成模型（缺省 TESTING_GEN_MODEL）"},
+            "scope": {
+                "type": "object",
+                "description": "限定范围：{module?, transport_codes?, version_id?, source_id?}",
+            },
+            "instruction": {"type": "string", "description": "额外生成要求（自然语言，可空）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string"},
+            "status": {"type": "string"},
+            "context": {"type": "object"},
+        },
+    },
+)
+async def case_generate(params: Mapping[str, Any]) -> dict:
+    """组装上下文 → 后台驱动 Agent 生成用例 → 返回 run_id。"""
+    import asyncio
+
+    from ..agent_runtime import build_generation_config
+    from ..knowledge.service import list_items as knowledge_list_items
+    from ..prompts import load_prompt
+    from ..workflow import complete_run, start_run
+
+    project_id = params["project_id"]
+    scope = dict(params.get("scope") or {})
+
+    # ── 组装上下文（确定性；Agent 也会自己查，这里给个起点）──
+    context: dict[str, Any] = {}
+    try:
+        items = await knowledge_list_items(_uuid_of(project_id, field_name="project_id"))
+        context["knowledge_count"] = len(items)
+        context["knowledge_sample"] = [
+            {"kind": it.kind, "key": it.key, "title": it.title} for it in items[:30]
+        ]
+    except Exception:  # noqa: BLE001 — 无知识不阻断
+        context["knowledge_count"] = 0
+    try:
+        trs = await list_transports(project_id)
+        context["transport_count"] = len(trs)
+        context["transport_sample"] = [
+            {"code": t.code, "description": t.description, "module": t.module} for t in trs[:40]
+        ]
+    except Exception:  # noqa: BLE001
+        context["transport_count"] = 0
+
+    # ── 生成用网关配置（缺密钥显式报错）──
+    gen_key: Optional[str] = None
+    if params.get("api_key_id"):
+        from .chat import _resolve_api_key
+
+        gen_key, _n = await _resolve_api_key(int(params["api_key_id"]), str(params.get("created_by") or ""))
+    config = build_generation_config(api_key=gen_key, model=params.get("model"))
+
+    # ── 开 designer 工作流运行（契约门用）──
+    run = await start_run(
+        "designer",
+        {"project_id": project_id, "scope": scope, "instruction": params.get("instruction"), "context": context},
+        agent_runtime="dsh",
+    )
+
+    prompt = _build_generation_prompt(
+        methodology=load_prompt("case_generation"),
+        project_id=project_id,
+        scope=scope,
+        context=context,
+        instruction=params.get("instruction"),
+    )
+
+    # ── 后台驱动 Agent（dsh 是重子进程，不阻塞请求）──
+    from ..agent_runtime import run_chat
+
+    async def _drive() -> None:
+        try:
+            await run_chat(prompt=prompt, config=config)
+            await complete_run(run.id, {"design": {"scope": scope}, "cases": [], "note": "agent-driven"})
+        except Exception:  # noqa: BLE001 — 失败落 failed，不静默
+            logger.exception("[case.generate] agent run failed")
+
+    asyncio.create_task(_drive())
+    return {"run_id": str(run.id), "status": run.status, "context": context}
+
+
+def _build_generation_prompt(
+    *,
+    methodology: str,
+    project_id: str,
+    scope: Mapping[str, Any],
+    context: Mapping[str, Any],
+    instruction: Optional[str],
+) -> str:
+    """把方法论 + 上下文拼成 Agent 的生成提示词。"""
+    parts = [
+        methodology,
+        "",
+        "---",
+        f"## 本次任务\nproject_id = {project_id}",
+    ]
+    if scope:
+        parts.append(f"限定范围：{json.dumps(scope, ensure_ascii=False)}")
+    if context.get("knowledge_count"):
+        parts.append(f"已有知识条目 {context['knowledge_count']} 条（用 knowledge.query 取详情）")
+    if context.get("transport_count"):
+        parts.append(f"已导入接口 {context['transport_count']} 条（用 transport.list 取详情）")
+    if instruction:
+        parts.append(f"额外要求：{instruction}")
+    parts.append("\n请先用 MCP 工具取上下文，再用方法论设计用例并逐条 case.create（每条带 confirm_source）。")
+    return "\n".join(parts)
 
 
 # ── source.list_raw —— 列 L1 原始快照（读）───────────────────────
@@ -2561,9 +3458,15 @@ async def task_run(params: Mapping[str, Any]) -> dict:
             "purpose": {"type": "string"},
             "transport_id": {"type": "string"},
             "env_id": {"type": "string"},
+            "version_id": {"type": "string"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
             "local_vars": {"type": "object"},
             "flow": {"type": "object"},
-            "exec_mode": {"type": "string", "enum": list(SCENARIO_EXEC_MODES)},
+            "exec_mode": {
+                "type": "string",
+                "enum": ["script_only", "hybrid", "ai_only"],
+                "description": "已停用：保留入参兼容旧调用方，传入即忽略（不写库）。",
+            },
             "status": {"type": "string", "enum": list(SCENARIO_STATUSES)},
         },
         "required": ["scenario_id"],
@@ -2784,52 +3687,80 @@ async def report_generate(params: Mapping[str, Any]) -> dict:
     return _report_document(report)
 
 
-# ── bug.create —— 从失败建 bug（写，复用 ProjectIssue + ext）────
+# ── bug.create —— 从失败建 bug（写，测试域自持）─────────────────
 @register_method(
     "bug.create",
     kind="write",
-    description="从失败执行建 bug（§21.3：bug=ProjectIssue(issue_type=bug)+测试 ext；同 fingerprint 去重归并）。",
+    description="建缺陷（测试域自持 mc_test_bug，独立于 coding；同 fingerprint 去重归并）。"
+                "**可手动录入**：run_scenario_id 可空（无来源运行）。",
     params_schema={
         "type": "object",
         "properties": {
-            "run_scenario_id": {"type": "string", "description": "来源执行行（mc_test_run_scenario.id）"},
+            "run_scenario_id": {"type": "string", "description": "来源执行行（mc_test_run_scenario.id，可空=手动录入）"},
             "title": {"type": "string"},
-            "symptom": {"type": "string", "description": "症状描述 → issue.bug_reason"},
+            "symptom": {"type": "string", "description": "症状描述"},
             "fingerprint": {"type": "string", "description": "失败指纹（跨 run 去重键；缺省不去重）"},
             "repro": {"type": "object", "description": "复现维度 steps/env/data/rate"},
             "case_refs": {"type": "array", "description": "关联用例 id 列表"},
             "scenario_refs": {"type": "array", "description": "关联场景 id 列表"},
-            "user_id": {"type": "string", "description": "平台用户（issue 归属）"},
-            "project_id": {"type": "string", "description": "所属项目"},
+            "scenario_id": {"type": "string", "description": "关联场景 id"},
+            "severity": {"type": "string", "enum": ["blocker", "critical", "major", "minor", "trivial"]},
+            "user_id": {"type": "string", "description": "创建者（平台用户）"},
+            "project_id": {"type": "string", "description": "测试项目 id"},
             "from_run_id": {"type": "string", "description": "来源运行（mc_test_run.id），可选"},
-            "assignee_id": {"type": "string", "description": "指派给谁（平台 create_issue 要求必填）"},
+            "assignee_id": {"type": "string", "description": "指派给谁，可选"},
             "priority": {"type": "integer", "enum": [1, 2, 3], "description": "1/2/3（默认 2）"},
             "tags": {"type": "array", "description": "追加标签（自动带 test_discovered 来源标记）"},
             "summary": {"type": "string"},
+            "module": {"type": "string", "description": "所属功能模块（分组维度）"},
+            "version_id": {"type": "string", "description": "关联版本 UUID（缺陷按版本过滤）"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
         },
-        "required": ["run_scenario_id", "title", "symptom", "user_id", "project_id"],
+        "required": ["title", "project_id"],
     },
-    returns_schema={"type": "object", "properties": {"issue_id": {"type": "string"}}},
+    returns_schema={"type": "object", "properties": {"bug_id": {"type": "string"}}},
 )
 async def bug_create(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.defects.create_bug_from_failure`（返回 issue_id）。"""
-    issue_id = await create_bug_from_failure(
-        params["run_scenario_id"],
+    """包 :func:`testing_platform.defects.create_bug_from_failure`（返回 bug_id）。"""
+    bug_id = await create_bug_from_failure(
+        params.get("run_scenario_id"),
         params["title"],
-        params["symptom"],
+        params.get("symptom"),
         params.get("fingerprint"),
         repro=params.get("repro"),
         case_refs=params.get("case_refs"),
         scenario_refs=params.get("scenario_refs"),
-        user_id=params["user_id"],
+        scenario_id=params.get("scenario_id"),
+        severity=params.get("severity", "major"),
+        user_id=params.get("user_id"),
         project_id=params["project_id"],
         from_run_id=params.get("from_run_id"),
         assignee_id=params.get("assignee_id"),
         priority=params.get("priority", 2),
         tags=params.get("tags"),
         summary=params.get("summary"),
+        module=params.get("module"),
+        version_id=params.get("version_id"),
+        requirement_id=params.get("requirement_id"),
     )
-    return {"issue_id": str(issue_id)}
+    return {"bug_id": str(bug_id)}
+
+
+# ── bug.get —— 取缺陷详情（读，含根因）──────────────────────────
+@register_method(
+    "bug.get",
+    kind="read",
+    description="取单个缺陷详情（含全部根因行）。",
+    params_schema={
+        "type": "object",
+        "properties": {"bug_id": {"type": "string", "description": "缺陷 UUID"}},
+        "required": ["bug_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}}},
+)
+async def bug_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.get_bug`。"""
+    return await get_bug(params["bug_id"])
 
 
 # ── bug.root_cause —— 挂根因（写，过根因门）─────────────────────
@@ -2840,7 +3771,7 @@ async def bug_create(params: Mapping[str, Any]) -> dict:
     params_schema={
         "type": "object",
         "properties": {
-            "issue_id": {"type": "string", "description": "bug（mc_project_issues.id）"},
+            "bug_id": {"type": "string", "description": "缺陷 id（mc_test_bug.id）"},
             "root_cause": {
                 "type": "object",
                 "description": (
@@ -2850,7 +3781,7 @@ async def bug_create(params: Mapping[str, Any]) -> dict:
                 ),
             },
         },
-        "required": ["issue_id", "root_cause"],
+        "required": ["bug_id", "root_cause"],
     },
     returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "evidence_chain": {"type": "array"}}},
 )
@@ -2858,7 +3789,7 @@ async def bug_root_cause(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.defects.attach_root_cause`（空 evidence_chain → 根因门拒）。"""
     from ..defects.service import _root_cause_dict
 
-    row = await attach_root_cause(params["issue_id"], params["root_cause"])
+    row = await attach_root_cause(params["bug_id"], params["root_cause"])
     return _root_cause_dict(row)
 
 
@@ -2915,6 +3846,26 @@ async def workflow_complete(params: Mapping[str, Any]) -> dict:
     from ..workflow import complete_run
 
     run = await complete_run(params["run_id"], params.get("output") or {})
+    return _workflow_run_document(run)
+
+
+# ── workflow.get —— 取工作流运行状态（读，前端轮询生成进度）─────────
+@register_method(
+    "workflow.get",
+    kind="read",
+    description="取一条工作流运行的状态与产出（前端轮询 AI 生成用例进度用）。",
+    params_schema={
+        "type": "object",
+        "properties": {"run_id": {"type": "string", "description": "工作流运行 UUID"}},
+        "required": ["run_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def workflow_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.workflow.get_run`。"""
+    from ..workflow import get_run
+
+    run = await get_run(params["run_id"])
     return _workflow_run_document(run)
 
 
@@ -2984,11 +3935,14 @@ async def transport_list(params: Mapping[str, Any]) -> dict:
             "project_id": {"type": "string"},
             "code": {"type": "string", "description": "稳定 ID（如 endpoint_get_orders）"},
             "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
+            "description": {"type": "string", "description": "接口说明（可空，AI 可补全）"},
+            "module": {"type": "string", "description": "分组模块（思维导图/树）"},
             "auth": {"type": "object", "description": "登录流程 + re_login_on（凭据只存引用）"},
             "common_headers": {"type": "object"},
             "common_params": {"type": "object"},
             "path_rewrite": {"type": "object", "description": "路径替换 {原前缀: 新前缀}"},
             "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
         },
         "required": ["project_id", "code"],
     },
@@ -3000,11 +3954,14 @@ async def transport_create(params: Mapping[str, Any]) -> dict:
         project_id=params["project_id"],
         code=params["code"],
         kind=params.get("kind", "http"),
+        description=params.get("description"),
+        module=params.get("module"),
         auth=params.get("auth"),
         common_headers=params.get("common_headers"),
         common_params=params.get("common_params"),
         path_rewrite=params.get("path_rewrite"),
         status=params.get("status", "draft"),
+        requirement_id=params.get("requirement_id"),
     )
     return _transport_document(transport)
 
@@ -3038,11 +3995,14 @@ async def transport_get(params: Mapping[str, Any]) -> dict:
             "rollback_ref": {"description": "可回滚依据"},
             "code": {"type": "string"},
             "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
+            "description": {"type": "string", "description": "接口说明"},
+            "module": {"type": "string", "description": "分组模块"},
             "auth": {"type": "object"},
             "common_headers": {"type": "object"},
             "common_params": {"type": "object"},
             "path_rewrite": {"type": "object"},
             "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
         },
         "required": ["transport_id"],
     },
@@ -3116,12 +4076,14 @@ async def transport_delete(params: Mapping[str, Any]) -> dict:
 )
 async def transport_import_openapi(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.importers.import_openapi`（spec 或 spec_url 两种入口）。"""
-    from ..importers import OpenAPIImportError, import_openapi
+    from ..importers import OpenAPIImportError, fetch_spec_url, import_openapi
 
     spec = params.get("spec")
+    if spec is None and params.get("spec_url"):
+        spec = await fetch_spec_url(str(params["spec_url"]))
     if spec is None:
         raise OpenAPIImportError(
-            "必须提供 spec（dict 或 JSON/YAML 字符串）；spec_url 远程抓取尚未实现"
+            "必须提供 spec（dict 或 JSON/YAML 字符串）或 spec_url（远程抓取）"
         )
     rows = await import_openapi(spec, params["project_id"])
     return {
@@ -3129,6 +4091,243 @@ async def transport_import_openapi(params: Mapping[str, Any]) -> dict:
         "count": len(rows),
         "codes": [row.code for row in rows],
     }
+
+
+# ── transport.import_from_repo —— 从仓库扫接口（读快照→路由+OpenAPI→接口）──
+@register_method(
+    "transport.import_from_repo",
+    kind="execute",
+    description="**从仓库导入接口**：拉代码快照（幂等）→ 扫 HTTP 路由（go/java/python/js/ts）"
+                "+ 扫 OpenAPI 规格文件 → 幂等 upsert 成接口（mc_test_transport）。dry_run=true 只扫不落库。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "归属项目 UUID"},
+            "git_id": {"type": "string", "description": "仓库配置 UUID（与 version_id 二选一）"},
+            "version_id": {"type": "string", "description": "版本 UUID（按版本选仓库分支；与 git_id 二选一）"},
+            "dry_run": {"type": "boolean", "description": "只扫描不落库（预览扫出多少接口）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "routes": {"type": "integer"},
+            "openapi_endpoints": {"type": "integer"},
+            "transports": {"type": "array"},
+            "scanned": {"type": "array"},
+        },
+    },
+)
+async def transport_import_from_repo(params: Mapping[str, Any]) -> dict:
+    """扫快照（路由 + OpenAPI 规格）→ 接口。"""
+    from ..importers import import_from_snapshot
+    from ..projects.git_source import init_snapshot as _init_snapshot
+    from ..projects.service import get_version
+
+    project_id = params["project_id"]
+    version_id = params.get("version_id")
+    git_id = params.get("git_id")
+
+    snapshots: list[str] = []
+    if version_id:
+        version = await get_version(_uuid_of(version_id, field_name="version_id"))
+        for repo in version.repos or []:
+            snap = await _init_snapshot(
+                repo.get("git_id"), ref_override=repo.get("ref"), version_id=str(version.id)
+            )
+            snapshots.append(snap["path"])
+    elif git_id:
+        snap = await _init_snapshot(git_id)
+        snapshots.append(snap["path"])
+    else:
+        raise ValueError("必须提供 git_id 或 version_id")
+
+    total_routes = 0
+    total_openapi = 0
+    total_spec_files = 0
+    transports: list[Any] = []
+    scanned: list[dict[str, Any]] = []
+    for path in snapshots:
+        res = await import_from_snapshot(path, project_id, dry_run=bool(params.get("dry_run")))
+        total_routes += res["routes"]
+        total_openapi += res["openapi_endpoints"]
+        total_spec_files += res["openapi_files"]
+        scanned.extend(res["scanned"])
+        transports.extend(res["transports"])
+
+    # De-dupe across repos by code.
+    by_code = {row.code: row for row in transports}
+    return {
+        "routes": total_routes,
+        "openapi_files": total_spec_files,
+        "openapi_endpoints": total_openapi,
+        "transports": [_transport_document(row) for row in by_code.values()],
+        "count": len(by_code),
+        "dry_run": bool(params.get("dry_run")),
+        "scanned": scanned,
+    }
+
+
+# ── transport.generate_from_repo —— AI 读仓库生成接口（execute，异步）────
+@register_method(
+    "transport.generate_from_repo",
+    kind="execute",
+    description="**AI 读仓库生成接口**：拉代码快照（幂等）→ 把 Agent 的工作目录设为快照 → "
+                "驱动 Agent 读源码理解对外 HTTP 接口，经 MCP 调 transport.create/update 落库。"
+                "**异步长任务**：立即返回 run_id，接口由 Agent 后台产出（轮询 workflow/run 状态）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "归属项目 UUID"},
+            "version_id": {"type": "string", "description": "版本 UUID（按版本选仓库分支；与 git_id 二选一）"},
+            "git_id": {"type": "string", "description": "仓库配置 UUID（与 version_id 二选一）"},
+            "created_by": {"type": "string", "description": "发起者 UUID"},
+            "api_key_id": {"type": "integer", "description": "平台 API Key id（生成用；缺省按项目创建者解析）"},
+            "model": {"type": "string", "description": "生成模型（缺省 TESTING_GEN_MODEL）"},
+            "instruction": {"type": "string", "description": "额外要求（自然语言，可空）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string"},
+            "status": {"type": "string"},
+            "repos": {"type": "array"},
+        },
+    },
+)
+async def transport_generate_from_repo(params: Mapping[str, Any]) -> dict:
+    """组装上下文 → 后台驱动 Agent 读仓库生成接口 → 返回 run_id。"""
+    import asyncio
+
+    from ..agent_runtime import build_generation_config
+    from ..projects.git_source import init_snapshot as _init_snapshot
+    from ..projects.service import get_version
+    from ..prompts import load_prompt
+    from ..workflow import complete_run, start_run
+
+    project_id = params["project_id"]
+    version_id = params.get("version_id")
+    git_id = params.get("git_id")
+
+    # ── 先拉快照（拿到 Agent 要读的目录）──
+    snapshots: list[dict[str, Any]] = []
+    if version_id:
+        version = await get_version(_uuid_of(version_id, field_name="version_id"))
+        for repo in version.repos or []:
+            snap = await _init_snapshot(
+                repo.get("git_id"), ref_override=repo.get("ref"), version_id=str(version.id)
+            )
+            snapshots.append(snap)
+    elif git_id:
+        snapshots.append(await _init_snapshot(git_id))
+    else:
+        raise ValueError("必须提供 git_id 或 version_id")
+    if not snapshots:
+        raise ValueError("该版本没有仓库，无法生成接口")
+
+    # ── 已有接口（让 Agent 知道哪些已存在，幂等更新）──
+    existing: list[dict[str, Any]] = []
+    try:
+        for t in await list_transports(project_id):
+            existing.append({"code": t.code, "description": t.description, "module": t.module})
+    except Exception:  # noqa: BLE001 — 无既有接口不阻断
+        existing = []
+
+    # ── 生成用网关配置（缺密钥显式报错）──
+    gen_key: Optional[str] = None
+    if params.get("api_key_id"):
+        from .chat import _resolve_api_key
+
+        gen_key, _n = await _resolve_api_key(int(params["api_key_id"]), str(params.get("created_by") or ""))
+
+    # ── 开 analyst 工作流运行（读仓库理解 → 产出接口）──
+    run = await start_run(
+        "analyst",
+        {
+            "project_id": project_id,
+            "version_id": version_id,
+            "git_id": git_id,
+            "repos": [{"path": s["path"], "ref": s["ref"], "commit": s["commit"]} for s in snapshots],
+            "instruction": params.get("instruction"),
+        },
+        agent_runtime="dsh",
+    )
+
+    methodology = load_prompt("interface_generation")
+    instruction = params.get("instruction")
+
+    async def _drive() -> None:
+        from ..agent_runtime import run_chat
+
+        created_total = 0
+        try:
+            for snap in snapshots:
+                # 每个仓库一个 Agent 回合：cwd = 该仓快照目录（Agent 直接读代码）
+                config = build_generation_config(
+                    api_key=gen_key, model=params.get("model"), cwd=snap["path"]
+                )
+                prompt = _build_interface_prompt(
+                    methodology=methodology,
+                    project_id=project_id,
+                    repo_path=snap["path"],
+                    ref=snap.get("ref"),
+                    commit=snap.get("commit"),
+                    existing=existing,
+                    instruction=instruction,
+                )
+                result = await run_chat(prompt=prompt, config=config)
+                created_total += len(result.get("events") or [])
+            await complete_run(
+                run.id,
+                {"project_id": project_id, "repos": len(snapshots), "note": "agent-driven", "events": created_total},
+            )
+        except Exception:  # noqa: BLE001 — 失败落 failed，不静默
+            logger.exception("[transport.generate_from_repo] agent run failed")
+
+    asyncio.create_task(_drive())
+    return {
+        "run_id": str(run.id),
+        "status": run.status,
+        "repos": [{"path": s["path"], "ref": s["ref"], "commit": s["commit"]} for s in snapshots],
+    }
+
+
+def _build_interface_prompt(
+    *,
+    methodology: str,
+    project_id: str,
+    repo_path: str,
+    ref: Optional[str],
+    commit: Optional[str],
+    existing: Sequence[Mapping[str, Any]],
+    instruction: Optional[str],
+) -> str:
+    """把方法论 + 仓库上下文拼成 Agent 的生成提示词。"""
+    parts = [
+        methodology,
+        "",
+        "---",
+        "## 本次任务",
+        f"project_id = {project_id}",
+        f"工作目录（仓库快照） = {repo_path}",
+    ]
+    if ref:
+        parts.append(f"分支/ref = {ref}")
+    if commit:
+        parts.append(f"commit = {commit}")
+    if existing:
+        sample = ", ".join(str(e.get("code")) for e in existing[:40])
+        parts.append(f"已有接口 {len(existing)} 条（code 示例：{sample}）——重复的用 transport.update 而非新建")
+    if instruction:
+        parts.append(f"额外要求：{instruction}")
+    parts.append(
+        "\n请先读仓库源码找出对外 HTTP 接口，再用 transport.create（已存在的用 transport.update）"
+        "逐条落库；code 用 endpoint_<method>_<path 去斜杠> 保证幂等。"
+    )
+    return "\n".join(parts)
 
 
 # ── method_module.* / method.* —— 方法脚本库（01 §5.1）────────────

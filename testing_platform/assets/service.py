@@ -28,6 +28,7 @@ from tortoise.exceptions import DoesNotExist
 from .models import (
     CASE_AUTOMATION_STATUSES,
     CASE_CONFIRM_SOURCES,
+    CASE_ORIGINS,
     CASE_PRIORITIES,
     CASE_STATUSES,
     CASE_TEST_TYPES,
@@ -38,7 +39,8 @@ from .models import (
     ENVIRONMENT_STATUSES,
     METHOD_MODULE_KINDS,
     METHOD_MODULE_STATUSES,
-    SCENARIO_EXEC_MODES,
+    REQUIREMENT_ORIGINS,
+    REQUIREMENT_STATUSES,
     SCENARIO_STATUSES,
     STEP_TYPES,
     TAG_CATEGORIES,
@@ -55,6 +57,7 @@ from .models import (
     TestEnvironment,
     TestMethod,
     TestMethodModule,
+    TestRequirement,
     TestScenario,
     TestScenarioStep,
     TestTag,
@@ -63,6 +66,7 @@ from .models import (
 
 CASE_CODE_PREFIX = "TC-"
 SCENARIO_CODE_PREFIX = "SCN-"
+REQUIREMENT_CODE_PREFIX = "REQ-"
 
 #: 关联表中「主场景」互斥：同一用例同时只能有一条 is_primary=true。
 _PRIMARY_MARKER = "is_primary"
@@ -179,18 +183,24 @@ async def create_case(
     intent: Optional[str] = None,
     preconditions: Optional[Mapping[str, Any]] = None,
     expected: Optional[Mapping[str, Any]] = None,
+    steps: Optional[Sequence[Mapping[str, Any]]] = None,
     dataset_id: Optional[Any] = None,
     confirm_ref: Optional[Mapping[str, Any]] = None,
+    origin: str = "manual",
     priority: Optional[str] = None,
     module: Optional[str] = None,
     feature: Optional[str] = None,
+    version_id: Optional[Any] = None,
+    requirement_id: Optional[Any] = None,
     test_type: Optional[str] = None,
     automation_status: str = "not_automated",
     status: str = "draft",
 ) -> TestCase:
-    """建用例（业务视角：数据 + 场景引用 + 标签，**不含步骤**）。
+    """建用例（业务视角：数据 + 步骤说明 + 场景引用 + 标签）。
 
     ``confirm_source`` 必填（§2 创建依据，过确认门）；``code`` 自动 ``TC-xxxx``。
+    ``steps`` 是自然语言测试步骤说明（业务视角），与场景的可执行步骤分层。
+    ``module`` 是分组维度；``version_id`` 关联版本（图谱/用例按版本过滤）。
     """
     if not title:
         raise AssetValidationError("用例 title 必填")
@@ -201,16 +211,21 @@ async def create_case(
         intent=intent,
         preconditions=dict(preconditions or {}),
         expected=dict(expected or {}),
+        steps=_clean_case_steps(steps),
         dataset_id=_maybe_uuid(dataset_id, field="dataset_id"),
         confirm_source=_validate_enum(
             confirm_source, CASE_CONFIRM_SOURCES, field="confirm_source", required=True
         ),
         confirm_ref=dict(confirm_ref or {}),
+        origin=_validate_enum(origin or "manual", CASE_ORIGINS, field="origin", required=False)
+        or "manual",
         priority=_validate_enum(priority, CASE_PRIORITIES, field="priority", required=False)
         if priority is not None
         else None,
         module=module,
         feature=feature,
+        version_id=_maybe_uuid(version_id, field="version_id"),
+        requirement_id=_maybe_uuid(requirement_id, field="requirement_id"),
         test_type=_validate_enum(test_type, CASE_TEST_TYPES, field="test_type", required=False)
         if test_type is not None
         else None,
@@ -237,6 +252,135 @@ async def list_cases(project_id: Any, *, status: Optional[str] = None) -> list[T
     return await qs.order_by("code")
 
 
+# ── 需求（主脊）─────────────────────────────────────────────────
+async def create_requirement(
+    *,
+    project_id: Any,
+    title: str,
+    description: Optional[str] = None,
+    acceptance_criteria: Optional[Sequence[Any]] = None,
+    priority: Optional[str] = None,
+    module: Optional[str] = None,
+    version_id: Optional[Any] = None,
+    origin: str = "manual",
+    source_ref: Optional[Mapping[str, Any]] = None,
+    status: str = "draft",
+    created_by: Any = None,
+) -> TestRequirement:
+    """建需求（主脊）。``code`` 自动 ``REQ-xxxx``（项目内自增）。"""
+    if not title:
+        raise AssetValidationError("需求 title 必填")
+    pid = _as_uuid(project_id, field="project_id")
+    return await TestRequirement.create(
+        project_id=pid,
+        code=await _next_code(TestRequirement, pid, REQUIREMENT_CODE_PREFIX),
+        title=title,
+        description=description,
+        acceptance_criteria=list(acceptance_criteria or []),
+        priority=_validate_enum(priority, CASE_PRIORITIES, field="priority", required=False)
+        if priority is not None
+        else None,
+        module=module,
+        version_id=_maybe_uuid(version_id, field="version_id"),
+        origin=_validate_enum(origin or "manual", REQUIREMENT_ORIGINS, field="origin", required=False)
+        or "manual",
+        source_ref=dict(source_ref or {}),
+        status=_validate_enum(status, REQUIREMENT_STATUSES, field="status", required=False) or "draft",
+        created_by=_maybe_uuid(created_by, field="created_by"),
+    )
+
+
+async def get_requirement(requirement_id: Any) -> TestRequirement:
+    try:
+        return await TestRequirement.get(id=_as_uuid(requirement_id, field="requirement_id"))
+    except DoesNotExist:
+        raise AssetNotFoundError(f"需求不存在：{requirement_id!r}") from None
+
+
+async def list_requirements(
+    project_id: Any, *, version_id: Optional[Any] = None, status: Optional[str] = None
+) -> list[TestRequirement]:
+    qs = TestRequirement.filter(project_id=_as_uuid(project_id, field="project_id"))
+    if version_id:
+        qs = qs.filter(version_id=_as_uuid(version_id, field="version_id"))
+    if status:
+        qs = qs.filter(status=status)
+    return await qs.order_by("code")
+
+
+REQUIREMENT_EDITABLE_FIELDS: tuple[str, ...] = (
+    "title",
+    "description",
+    "acceptance_criteria",
+    "priority",
+    "module",
+    "version_id",
+    "origin",
+    "source_ref",
+    "status",
+)
+
+
+async def update_requirement(
+    requirement_id: Any,
+    *,
+    change_reason: Optional[str] = None,
+    propagation: Optional[Mapping[str, Any]] = None,
+    rollback_ref: Optional[Any] = None,
+    **values: Any,
+) -> TestRequirement:
+    """改需求（变更门强制）。"""
+    requirement = await get_requirement(requirement_id)
+    clean = _normalize_requirement_values(values)
+    return await _apply_update(
+        requirement,
+        entity_type="requirement",
+        allowed=REQUIREMENT_EDITABLE_FIELDS,
+        values=clean,
+        change_reason=change_reason,
+        propagation=propagation,
+        rollback_ref=rollback_ref,
+    )
+
+
+def _normalize_requirement_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in values.items():
+        if key == "status":
+            value = _validate_enum(value, REQUIREMENT_STATUSES, field=key, required=True)
+        elif key == "priority" and value is not None:
+            value = _validate_enum(value, CASE_PRIORITIES, field=key, required=True)
+        elif key == "origin":
+            value = _validate_enum(value or "manual", REQUIREMENT_ORIGINS, field=key, required=False) or "manual"
+        elif key == "acceptance_criteria":
+            value = list(value or [])
+        elif key == "source_ref":
+            value = dict(value or {})
+        elif key == "version_id":
+            value = _maybe_uuid(value, field=key)
+        out[key] = value
+    return out
+
+
+async def delete_requirement(requirement_id: Any) -> None:
+    """删需求：把挂到它的产出（用例/场景/接口/缺陷）的 ``requirement_id`` 置空，再删需求行。
+
+    不级联删产出——产出本身仍然有效，只是不再归属某个需求（前端显示为「未关联需求」）。
+    """
+    requirement = await get_requirement(requirement_id)
+    rid = requirement.id
+    await TestCase.filter(requirement_id=rid).update(requirement_id=None)
+    await TestScenario.filter(requirement_id=rid).update(requirement_id=None)
+    await TestTransport.filter(requirement_id=rid).update(requirement_id=None)
+    try:
+        from ..defects.models import TestBug as _B
+
+        await _B.filter(requirement_id=rid).update(requirement_id=None)
+    except Exception:  # noqa: BLE001 —— 缺陷域可选（表未建时忽略）
+        pass
+    await requirement.delete()
+
+
 # ── 场景（§3）────────────────────────────────────────────────────
 async def create_scenario(
     *,
@@ -245,13 +389,18 @@ async def create_scenario(
     purpose: Optional[str] = None,
     transport_id: Optional[Any] = None,
     env_id: Optional[Any] = None,
+    version_id: Optional[Any] = None,
+    requirement_id: Optional[Any] = None,
     local_vars: Optional[Mapping[str, Any]] = None,
     flow: Optional[Mapping[str, Any]] = None,
-    exec_mode: str = "script_only",
     status: str = "draft",
     code: Optional[str] = None,
 ) -> TestScenario:
-    """建场景（实现视角：步骤集合 + 局部变量）。``code`` 自动 ``SCN-xxxx``。"""
+    """建场景（实现视角：步骤集合 + 局部变量）。``code`` 自动 ``SCN-xxxx``。
+
+    ``exec_mode`` 三模**已停用**（用户定版：执行语义下沉到步骤类型
+    ai_judge/agent_action/agent_workflow）——不再写入，列走模型默认值。
+    """
     if not name:
         raise AssetValidationError("场景 name 必填")
     return await TestScenario.create(
@@ -261,12 +410,10 @@ async def create_scenario(
         purpose=purpose,
         transport_id=_maybe_uuid(transport_id, field="transport_id"),
         env_id=_maybe_uuid(env_id, field="env_id"),
+        version_id=_maybe_uuid(version_id, field="version_id"),
+        requirement_id=_maybe_uuid(requirement_id, field="requirement_id"),
         local_vars=dict(local_vars or {}),
         flow=dict(flow or {}),
-        exec_mode=_validate_enum(
-            exec_mode, SCENARIO_EXEC_MODES, field="exec_mode", required=False
-        )
-        or "script_only",
         status=_validate_enum(status, SCENARIO_STATUSES, field="status", required=False) or "draft",
     )
 
@@ -608,17 +755,45 @@ async def _apply_update(
     return instance
 
 
+def _clean_case_steps(steps: Optional[Sequence[Mapping[str, Any]]]) -> list[dict[str, Any]]:
+    """用例步骤说明归一：每项 ``{seq, action, expected}``（自然语言，非可执行）。
+
+    丢弃全空行；``seq`` 缺省按顺序补 1,2,3…；只保留这三个键（前端行模型对齐）。
+    """
+    if not steps:
+        return []
+    out: list[dict[str, Any]] = []
+    for i, raw in enumerate(steps):
+        if not isinstance(raw, Mapping):
+            continue
+        action = str(raw.get("action") or "").strip()
+        expected = str(raw.get("expected") or "").strip()
+        if not action and not expected:
+            continue
+        seq = raw.get("seq")
+        try:
+            seq = int(seq) if seq is not None else len(out) + 1
+        except (TypeError, ValueError):
+            seq = len(out) + 1
+        out.append({"seq": seq, "action": action, "expected": expected})
+    return out
+
+
 CASE_EDITABLE_FIELDS: tuple[str, ...] = (
     "title",
     "intent",
     "preconditions",
     "expected",
+    "steps",
     "dataset_id",
     "confirm_source",
     "confirm_ref",
+    "origin",
     "priority",
     "module",
     "feature",
+    "version_id",
+    "requirement_id",
     "test_type",
     "automation_status",
     "status",
@@ -629,9 +804,10 @@ SCENARIO_EDITABLE_FIELDS: tuple[str, ...] = (
     "purpose",
     "transport_id",
     "env_id",
+    "version_id",
+    "requirement_id",
     "local_vars",
     "flow",
-    "exec_mode",
     "status",
 )
 
@@ -693,9 +869,13 @@ def _normalize_case_values(values: Mapping[str, Any]) -> dict[str, Any]:
             value = _validate_enum(value, CASE_PRIORITIES, field=key, required=True)
         elif key == "test_type" and value is not None:
             value = _validate_enum(value, CASE_TEST_TYPES, field=key, required=True)
+        elif key == "origin":
+            value = _validate_enum(value or "manual", CASE_ORIGINS, field=key, required=False) or "manual"
+        elif key == "steps":
+            value = _clean_case_steps(value)
         elif key in {"preconditions", "expected", "confirm_ref"}:
             value = dict(value or {})
-        elif key == "dataset_id":
+        elif key in {"dataset_id", "version_id", "requirement_id"}:
             value = _maybe_uuid(value, field=key)
         out[key] = value
     return out
@@ -705,12 +885,13 @@ def _normalize_scenario_values(values: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in values.items():
         if key == "exec_mode":
-            value = _validate_enum(value, SCENARIO_EXEC_MODES, field=key, required=True)
-        elif key == "status":
+            # 三模已停用（执行语义下沉到步骤类型）——静默丢弃，不写库、不报错。
+            continue
+        if key == "status":
             value = _validate_enum(value, SCENARIO_STATUSES, field=key, required=True)
         elif key in {"local_vars", "flow"}:
             value = dict(value or {})
-        elif key in {"transport_id", "env_id"}:
+        elif key in {"transport_id", "env_id", "version_id", "requirement_id"}:
             value = _maybe_uuid(value, field=key)
         out[key] = value
     return out
@@ -732,6 +913,9 @@ async def create_transport(
     project_id: Any,
     code: str,
     kind: str = "http",
+    description: Optional[str] = None,
+    module: Optional[str] = None,
+    requirement_id: Optional[Any] = None,
     auth: Optional[Mapping[str, Any]] = None,
     common_headers: Optional[Mapping[str, Any]] = None,
     common_params: Optional[Mapping[str, Any]] = None,
@@ -745,6 +929,9 @@ async def create_transport(
         project_id=_as_uuid(project_id, field="project_id"),
         code=str(code),
         kind=_validate_enum(kind, TRANSPORT_KINDS, field="kind", required=False) or "http",
+        description=description,
+        module=module,
+        requirement_id=_maybe_uuid(requirement_id, field="requirement_id"),
         auth=_jsonify(dict(auth or {})),
         common_headers=_jsonify(dict(common_headers or {})),
         common_params=_jsonify(dict(common_params or {})),
@@ -781,6 +968,9 @@ async def list_transports(
 TRANSPORT_EDITABLE_FIELDS: tuple[str, ...] = (
     "code",
     "kind",
+    "description",
+    "module",
+    "requirement_id",
     "auth",
     "common_headers",
     "common_params",
@@ -820,6 +1010,8 @@ def _normalize_transport_values(values: Mapping[str, Any]) -> dict[str, Any]:
             value = _validate_enum(value, TRANSPORT_STATUSES, field=key, required=True)
         elif key in {"auth", "common_headers", "common_params", "path_rewrite"}:
             value = _jsonify(dict(value or {}))
+        elif key == "requirement_id":
+            value = _maybe_uuid(value, field=key)
         out[key] = value
     return out
 
@@ -1609,6 +1801,8 @@ __all__ = [
     "ENVIRONMENT_STATUSES",
     "EnvironmentCycleError",
     "EnvironmentNotFoundError",
+    "REQUIREMENT_CODE_PREFIX",
+    "REQUIREMENT_EDITABLE_FIELDS",
     "SCENARIO_CODE_PREFIX",
     "SCENARIO_EDITABLE_FIELDS",
     "SECRET_MASK",
@@ -1620,12 +1814,14 @@ __all__ = [
     "create_environment",
     "create_method",
     "create_method_module",
+    "create_requirement",
     "create_scenario",
     "create_steps",
     "create_tag",
     "create_transport",
     "delete_env_variable",
     "delete_environment",
+    "delete_requirement",
     "delete_transport",
     "get_case",
     "get_custom_tool",
@@ -1633,6 +1829,7 @@ __all__ = [
     "get_env_chain_documents",
     "get_environment",
     "get_method_module",
+    "get_requirement",
     "get_scenario",
     "get_scenario_full",
     "get_transport",
@@ -1649,6 +1846,7 @@ __all__ = [
     "list_environments",
     "list_method_modules",
     "list_methods",
+    "list_requirements",
     "list_scenarios",
     "list_steps",
     "list_tags",
@@ -1656,6 +1854,7 @@ __all__ = [
     "mask_secret_value",
     "record_change",
     "resolve_environment_vars",
+    "update_requirement",
     "tag_case",
     "unlink_case_scenario",
     "untag_case",

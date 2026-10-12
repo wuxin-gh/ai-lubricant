@@ -1,0 +1,84 @@
+{
+  "inputs": [
+    {
+      "key": "accounts",
+      "note": "inkstone 账户名（account_list 提供，只有账号名，绝无密码；密码由浏览器扩展账号选择自动填）"
+    }
+  ],
+  "triggers": [
+    {
+      "id": "daily",
+      "kind": "cron",
+      "cron": "0 10 * * *",
+      "label": "每日登录续期",
+      "enabled": true,
+      "params": {
+        "source": "account_list",
+        "url": "https://sso.openxlab.org.cn",
+        "multiple": true
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": "login",
+      "kind": "run_session",
+      "name": "SSO 登录（扩展账号选择，不碰密码）",
+      "agent_id": "any",
+      "sop": "登录 Intern InkStone（书生·科学智能平台）的 OpenXLab SSO，为账户 {$input.accounts.username} 取新 uaa-token。\n\n严格步骤（全程用 web 工具，client_id 用该账户配置；先 web(clients) 选一台 connected 的浏览器，所有 web 调用都带上 client_id）：\n1. web(open_tab, url=\"https://sso.openxlab.org.cn/authentication?clientId=dagw07mkg1bazlxzoy31&redirect=https%3A%2F%2Fdiscovery.intern-ai.org.cn%2Fchat\") 记下 tab。\n2. web(execute, script) 清 cookie + localStorage（SSO 双读，只清 cookie 会被残留 uaa-token 跳过登录页），记下 old_token 基线。\n3. web(navigate, 同上 url) 回登录页拿全新表单，稍等。\n4. web(execute) 切「密码登录」表单（默认微信扫码 → 点手机号/密码入口 → 点密码登录 tab），轮到密码框可见。\n5. web(execute) 探测 user/pass/submit 输入框（不用 run_js 探 tab 是否存在）。\n6. 选账号：web(execute) 聚焦用户名框（触发扩展 focusin 弹账号下拉 #tmwd-pwd-suggest，保持聚焦别 blur）；再 web(execute) 点下拉里 .u 文本 == {$input.accounts.username} 的 .item —— 扩展会同时填用户名+密码；等约 1 秒让异步填完。没匹配到就报失败、跳过、不重试。\n7. web(execute) 勾「阅读并同意协议」框（.login-agreement-checkbox-col，不是「7天免登录」），再 web(execute) 点登录按钮。\n8. web(wait, timeout=60) 等 cookie 出现 uaa-token 且 != old_token（防串号）；期间 web(execute) 顺带点一键验证码。滑块/点选文字验证码则报失败、不重试。\n9. web(execute) 读 cookie：uaa-token；若同时存在 refresh-token cookie 一并读出。\n\n最终只输出一行 JSON（无其它文字、绝不打印 token/密码原值之外的东西）：\n{\"access_token\": \"<uaa-token>\", \"token_expires_at\": \"<由JWT exp解出的ISO，可空>\", \"refresh_token\": \"<若上游给了刷新token则必填此项联动，否则省略>\"}",
+      "output_schema": {
+        "type": "object",
+        "required": ["result"],
+        "properties": {
+          "result": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "parse",
+      "kind": "code_run",
+      "name": "解析登录结果为凭据字段",
+      "type": "python",
+      "input_mapping": {
+        "raw": "$login.result"
+      },
+      "code": "import json\ntxt = (data.get('raw') or '').strip()\nif txt.startswith('```'):\n    txt = txt.strip('`')\n    txt = txt.split('json', 1)[-1].strip() if 'json' in txt[:12] else txt\nobj = {}\ntry:\n    obj = json.loads(txt)\nexcept Exception:\n    obj = {}\nif not isinstance(obj, dict) or not (obj.get('access_token') or '').strip():\n    raise SystemExit('登录未取到 access_token: ' + txt[:120])\nout = {'access_token': str(obj['access_token']).strip()}\nif (obj.get('refresh_token') or '').strip():\n    out['refresh_token'] = str(obj['refresh_token']).strip()\nif (obj.get('token_expires_at') or '').strip():\n    out['token_expires_at'] = str(obj['token_expires_at']).strip()\nresult = out",
+      "output_schema": {
+        "type": "object",
+        "required": ["access_token"],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "token_expires_at": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "store",
+      "kind": "cache",
+      "name": "存 Redis 供渠道 spec 读取",
+      "action": "set",
+      "key": "wf:inkstone:token:{$input.accounts.username}",
+      "value": "$parse",
+      "ttl": 1209600
+    }
+  ],
+  "edges": [
+    {
+      "source": "login",
+      "target": "parse"
+    },
+    {
+      "source": "parse",
+      "target": "store"
+    }
+  ]
+}

@@ -847,6 +847,12 @@ async def prepare_wda(resource_id: int, body: WdaJobRequest, user: User = Depend
     if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少 iOS 节点绑定信息")
 
+    # 在线门禁：设备离线就不派发。初始化需要手机插着且被 usbmuxd 识别，离线时
+    # 派发只会让 job 在流水线深处以 device_not_present 失败——在入口拦住并说清楚。
+    from .routes_builtin_tools import _ensure_ios_device_online
+
+    await _ensure_ios_device_online(ios_info, action="初始化")
+
     # Fetch signing profile secret (one-time dispatch)
     signing_profile = None
     if body.signing_profile_id:
@@ -940,6 +946,11 @@ async def renew_wda(resource_id: int, body: WdaJobRequest, user: User = Depends(
     if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
 
+    # 在线门禁：离线设备不派发（同 prepare）。
+    from .routes_builtin_tools import _ensure_ios_device_online
+
+    await _ensure_ios_device_online(ios_info, action="续期")
+
     # 续期时若未显式传 signing_profile_id，回退到 prepare 时落库的绑定（自动续签依赖此路径）。
     signing_profile = await _resolve_signing_profile(
         body.signing_profile_id,
@@ -1014,6 +1025,11 @@ async def reinstall_wda(resource_id: int, body: WdaJobRequest, user: User = Depe
 
     if not node_id or not udid or not device_id:
         raise HTTPException(status_code=400, detail="设备缺少节点绑定信息")
+
+    # 在线门禁：离线设备不派发（同 prepare）。
+    from .routes_builtin_tools import _ensure_ios_device_online
+
+    await _ensure_ios_device_online(ios_info, action="重装")
 
     signing_profile = await _resolve_signing_profile(
         body.signing_profile_id,

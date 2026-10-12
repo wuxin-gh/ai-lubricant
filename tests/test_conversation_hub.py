@@ -44,11 +44,15 @@ async def test_unsubscribe_removes_watcher():
 
 
 @pytest.mark.asyncio
-async def test_slow_subscriber_is_dropped_without_blocking():
-    """慢消费者满队即丢：publish 永不阻塞，agent 主循环不受假死客户端拖累。
+async def test_slow_subscriber_overflows_without_blocking(monkeypatch):
+    """慢消费者满队即丢最旧 delta，但订阅者保留并补发 reset：publish 永不阻塞，
+    agent 主循环不受假死客户端拖累；丢帧后客户端能收到 reset 信号去重拉补全。
 
-    快的持续取走 → 一个不丢；慢的从不取 → 队列满后被摘除，但 publish 照常返回。
+    工作区分支保留订阅者（不摘除）：只丢最旧 delta 腾位，并在下一帧前补一帧
+    reset（节流窗口可调）。快订阅者一个不丢；慢订阅者队列满后保留、reset 在前。
     """
+    # reset 节流窗口归零：测试里溢出后下一帧就补 reset，不等 3s。
+    monkeypatch.setattr(conversation_hub, "_RESET_MIN_INTERVAL_S", 0.0)
     slow = conversation_hub.subscribe("c1")
     fast = conversation_hub.subscribe("c1")
     total = conversation_hub._QUEUE_SIZE + 5
@@ -58,8 +62,20 @@ async def test_slow_subscriber_is_dropped_without_blocking():
         got.append((await fast.get())["text"])
 
     assert got == [str(i) for i in range(total)], "持续消费的订阅者不该丢任何事件"
-    assert conversation_hub.watcher_count("c1") == 1, "满队的订阅者已被摘除"
-    assert slow.qsize() == conversation_hub._QUEUE_SIZE, "被摘除时队列里就是满的那么多"
+    # 慢订阅者保留（不摘除）：溢出只丢最旧 delta，不踢连接。
+    assert conversation_hub.watcher_count("c1") == 2, "满队只丢 delta，订阅者保留"
+
+    # 溢出已登记 dirty；下一帧 publish 触发补发 reset，挤进慢队列（reset 在前）。
+    await conversation_hub.publish("c1", {"type": "content", "text": "tail"})
+    drained = []
+    while not slow.empty():
+        drained.append(slow.get_nowait())
+    types = [e.get("type") for e in drained]
+    assert "reset" in types, "丢帧后必须补发 reset 信号，客户端据此重拉补全"
+    assert types[0] == "reset", "reset 必须排在队首，优先于后续 delta/终态"
+    assert drained[-1].get("text") == "tail", "最新事件仍要送达（丢最旧、保最新）"
+    # 慢订阅者保留但队列被 reset+ 新事件覆盖，不再是满的 256 帧。
+    assert len(drained) >= 1, "慢订阅者至少收到一帧 reset"
 
 
 @pytest.mark.asyncio
@@ -77,7 +93,9 @@ async def test_events_response_snapshot_first_then_live_until_end(monkeypatch):
 
     conversation_hub.reset()
 
-    async def fake_get_messages(conv_id):
+    async def fake_get_messages(conv_id, *, timeline=False):
+        # 显示端点走 timeline=True（事件帧折叠）；LLM/种子路径走默认 False。
+        assert timeline is True, "SSE 首帧快照属于显示路径，必须折叠时间线"
         return [
             {"id": 1, "role": "user", "content": "hi"},
             {"id": 2, "role": "assistant", "content": "", "status": "streaming"},

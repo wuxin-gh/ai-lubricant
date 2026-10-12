@@ -606,7 +606,7 @@ testing/                          # 测试域根（独立于 GA）
 | **Git 客户端** | ✅ 正好 7 家（github/gitlab/gitea/gitee/codeup/cnb/atomgit） | `user_platform/git_clients.py` | 知识索引的 commit 快照拉取 |
 | **设备控制** | ✅ `Driver.call(cmd, args, timeout_ms)` **服务端异步直调**（不经 MCP 也可） | `mcp_builtin/device_control/driver.py` | 引擎的 `android`/`ios` 步骤直接调它 |
 | **浏览器通道** | ✅ cdp_bridge MCP + Python `CdpClient` | `mcp_sdk/cdp.py`、`mcp_builtin/cdp_bridge/` | 引擎的 `page` 步骤 |
-| **bug 生命周期** | ✅ `ProjectIssue(issue_type=bug)` + 状态机 + 人工确认门 | `user_platform/models_project.py`、`project_service.py` | 复用为 bug 唯一实体 |
+| **bug 生命周期** | ✅ `mc_test_bug`（测试域自持，状态机 `open→triaged→fixed→verified→closed/rejected`） | `testing_platform/defects/` | 与 coding 解耦，独立于 `ProjectIssue` |
 | **审计** | ✅ `record_tool_audit` + `agent_tool_audit_logs` 表 | `agent/guardian.py` | 强制层 L4 审计复用 |
 | **一次性审批卡** | ✅ `file_write_approval` / `code_run_approval` | `agent/file_write_approval.py` | 强制层逃生口（人批）范式 |
 | **存储惯例** | ✅ PG + Tortoise + UUID + `mc_` 表前缀 | 全平台 | 测试域表 `mc_test_*` 沿用 |
@@ -648,9 +648,11 @@ testing/                          # 测试域根（独立于 GA）
 
 ### 15.3 用例域
 
-**`mc_test_case`** — 用例（业务视角：数据 + 场景引用 + 标签；**不含步骤**）
-`id, code(TC-xxxx 稳定ID), project_id, title, intent, preconditions(JSONB), expected(JSONB), dataset_id(数据), confirm_source(debug|doc|user_confirm), confirm_ref(确认依据→question_id/文档/调试记录), priority, status(draft|pending_confirmation|active|deprecated|archived), version, created_by(设计者=责任人)`
-> 步骤属于场景（§15.4）；标签走关联表。
+**`mc_test_case`** — 用例（业务视角：描述 + 步骤说明 + 数据 + 场景引用 + 标签）
+`id, code(TC-xxxx 稳定ID), project_id, title, intent(描述), preconditions(JSONB 前置条件), expected(JSONB 业务预期=断言依据), steps(JSONB 测试步骤说明 [{seq,action,expected}] 自然语言), dataset_id(数据), confirm_source(debug|doc|user_confirm 确认依据), confirm_ref, origin(ai_generated|manual|from_history|from_requirement 来源), priority(P0-P3), module(功能模块=分组维度), feature, version_id(→ mc_test_project_version 关联版本), test_type(功能|接口|UI|AI|性能|异常|安全…), automation_status, status(draft|pending_confirmation|active|deprecated|archived), version, created_by(设计者=责任人)`
+> **修正（2026-10-06）**：用例补 `steps`（业务视角的**自然语言步骤说明**，与场景的可执行步骤分层——用例描述「怎么算过」，场景描述「怎么跑」）与 `origin`（内容来源，与 `confirm_source` 确认依据正交）。
+> `test_type` 枚举扩展为可理解的业务类型（functional/api/ui/ai/performance/exception/security，旧口径值保留兼容存量）。
+> 可执行步骤仍属场景（§15.4）；标签走关联表。
 
 **`mc_test_case_scenario`** — 用例↔场景（多对多）
 `id, case_id, scenario_id, is_primary(bool), order`
@@ -667,11 +669,13 @@ testing/                          # 测试域根（独立于 GA）
 > 修正：此前 design 用 `mc_test_script`，plans 已定 `mc_test_scenario`——同一东西两个名字。**统一为场景**；`mc_test_code` 已删（Code 层 v1 不开放，Python 代码统一住方法脚本 §15.5）。
 
 **`mc_test_scenario`** — 场景（步骤集合 + 局部变量）
-`id, code(SCN-xxxx), project_id, name, purpose, transport_id(鉴权/公共数据), env_id(默认环境,可被任务覆盖), local_vars(JSONB 局部变量定义+初值), flow(JSONB 条件/分支/提前结束/引用前置场景), exec_mode(script_only|hybrid|ai_only), status(draft|verified|active|broken|archived), version`
+`id, code(SCN-xxxx), project_id, name, purpose, transport_id(鉴权/公共数据), env_id(默认环境,可被任务覆盖), local_vars(JSONB 局部变量定义+初值), flow(JSONB 条件/分支/提前结束/引用前置场景), exec_mode(已停用), status(draft|verified|active|broken|archived), version`
 > 用例↔场景多对多（§15.3 关联表），**不再用 case_ids[] 数组列**。
+> **修正（2026-10-06）**：场景级三模 `exec_mode(script_only|hybrid|ai_only)` **已停用**——列保留兼容存量，create/update 不再写、校验不再查。执行语义下沉到**步骤类型**：新增 `ai_judge`(AI判断)/`agent_action`(Agent操作)/`agent_workflow`(Agent工作流)，由具体步骤声明性质，而非整场景一刀切。
+> **执行通道**：三类 AI 步骤由 ``run.execute`` 注入的 ``ctx.ai``（:mod:`testing_platform.ai_channel`）真跑——ai_judge 交网关 LLM 判定（判定结果作 actual，仍由步骤 post_checks 机械裁定，**AI 不直接判 pass/fail**）、agent_action 驱动平台 Agent、agent_workflow 开工作流运行。引擎包本身不 import agent/LLM（``test_engine_never_calls_llm`` 护栏），通道是注入的鸭子协议；执行含 AI 步骤的场景须给 ``run.execute`` 传 ``api_key_id``。
 
 **`mc_test_scenario_step`** — 步骤（类型化）
-`id, scenario_id, step_key(场景内唯一,被 flow 引用), seq(唯一顺序真相), name, description(步骤描述), type(request|page|android|ios|wait|script|check|sql|ws|custom), params(JSONB 结构随 type 变,支持{{变量}}/method_ref), pre_cond(JSONB 前置条件), post_checks(JSONB 类型化后置校验,必填≥1), post_cond(JSONB 后置赋值→写局部变量,局部变量流转机制), on_error(retry|reinit|evict|fail|skip|abort), enabled`
+`id, scenario_id, step_key(场景内唯一,被 flow 引用), seq(唯一顺序真相), name, description(步骤描述), type(request|page|android|ios|wait|script|check|sql|ws|custom|ai_judge|agent_action|agent_workflow), params(JSONB 结构随 type 变,支持{{变量}}/method_ref), pre_cond(JSONB 前置条件), post_checks(JSONB 类型化后置校验,必填≥1), post_cond(JSONB 后置赋值→写局部变量,局部变量流转机制), on_error(retry|reinit|evict|fail|skip|abort), enabled`
 
 **`mc_test_transport`** — 传输层（鉴权/公共数据）
 `id, code, kind(http|ws), auth(JSONB 登录流程+re_login_on,凭据只存引用), common_headers, common_params, path_rewrite(JSONB), status, version`
@@ -722,24 +726,23 @@ testing/                          # 测试域根（独立于 GA）
 **`mc_test_evidence`** — 证据
 `id, run_scenario_id, step_seq, kind(screenshot|log|network|trace|db_state|assertion_diff), uri(附件存储)`
 
-### 15.8 缺陷域（**复用 ProjectIssue，不另建 bug 表**）
+### 15.8 缺陷域（**测试域自持 `mc_test_bug`，与 coding 彻底解耦**）
 
-> **修正（2026-09-28）**：此前误建 `mc_test_bug` —— **重复建模**。bug 与 issue 是**同一个东西**：`ProjectIssue(issue_type=bug)` 已有类型区分、bug 状态机（含人工确认门）、`bug_reason`/`resolution_note`、评论。**测试只是 bug 的一种来源**，不是另一套 bug。
+> **修正（2026-10-06）**：推翻此前「bug = `ProjectIssue(issue_type=bug)`，复用 coding 实体」的决策。
+> 测试缺陷与 coding **没有任何关系**：测试项目不需要关联 coding 项目，缺陷不再混入 coding 的 issue 流。
+> 旧实现里建 bug 必须先给测试项目配 `coding_project_id` 桥，没配就建不了 bug——这是错误耦合，已移除。
 
-**bug 实体（唯一）**：`mc_project_issues`（复用现有）。测试发现 bug = 直接创建 `ProjectIssue(issue_type=bug)`。
-
-**测试域补充的是"挂在该 issue 上的分析产物"（关联表，非新 bug 实体）**：
-
-**`mc_test_bug_ext`** — bug 的测试侧扩展（1:1 挂在 issue 上）
-`issue_id(unique→mc_project_issues), fingerprint(失败指纹·去重), repro(JSONB 复现维度: steps/env/data/rate), from_run_scenario_id(来源执行), case_refs[](关联用例), scenario_refs[](关联场景)`
+**`mc_test_bug`** — 测试缺陷主表（**测试项目自持**）
+`id, code(BUG-xxxx), project_id(→mc_test_project 测试项目，非 coding), title, symptom, status(open|triaged|fixed|verified|closed|rejected), severity(blocker|critical|major|minor|trivial), priority(1|2|3), summary, resolution_note, fingerprint(失败指纹·去重), repro(JSONB 复现维度), case_refs[], scenario_refs[], scenario_id, from_run_scenario_id, from_run_id, assignee_id, created_by, tags[], created_at, updated_at, closed_at`
 
 **`mc_test_bug_root_cause`** — 根因分析（1:N，可迭代）
-`id, issue_id(→mc_project_issues), location(代码位置), classification(logic|boundary|concurrency|null|config|data|integration|requirement_ambiguity|regression|flaky), attributed_commit, hypothesis, confidence, fix_suggestion, healing_suggestion(脚本级自愈方向), blast_radius, evidence_chain(JSONB 证据链)`
+`id, bug_id(→mc_test_bug), location, classification(logic|boundary|concurrency|null|config|data|integration|requirement_ambiguity|regression|flaky), attributed_commit, hypothesis, confidence, fix_suggestion, healing_suggestion, blast_radius, evidence_chain(JSONB 证据链，根因门必填)`
 
 **`mc_test_bug_pattern`** — 缺陷模式（沉淀回流，独立实体）
 `id, symptom_pattern, root_cause_kind, prevention, regression_template, hit_count`
 
-> 状态机、指派、评论全部**复用现有**——不再自定义。
+> 旧 `mc_test_bug_ext`（挂 coding issue 的扩展表）**退役**，字段并入 `mc_test_bug` 主表。
+> 状态机由测试域自持（`open→triaged→fixed→verified→closed/rejected`），不再依赖 coding 的人工确认门。
 
 ### 15.9 工作流域
 
@@ -1165,27 +1168,30 @@ draft → pending_confirmation → active → deprecated → archived
 
 **流转维度**（现有）：`status_history(JSONB 状态+时间+操作人), assignee, assignee_history[], comments[]`（复用 `ProjectIssueComment`）
 
-### 21.3 Bug 与 issue 的关系（修正：**一个东西**）
+### 21.3 Bug 与 issue 的关系（修正：**彻底解耦，测试域自持**）
 
-**bug = `ProjectIssue(issue_type=bug)`，唯一实体，不另建。**
+> **再修正（2026-10-06）**：推翻「bug = `ProjectIssue(issue_type=bug)`，一个东西」的决策。
+> 测试缺陷与 coding 平台**没有任何关系**——它们不是同一个东西，不应混在 coding 的 issue 流里。
+
+**bug = `mc_test_bug`（测试域自持），`project_id` 直接是测试项目 id。**
 
 | 此前（错） | 修正后 |
 |---|---|
-| 另建 `mc_test_bug` + 单向导出到 ProjectIssue | **直接用 `ProjectIssue`**，测试只是 bug 的来源之一 |
-| 自定义 bug 状态机（new/triaging/...） | **复用现有 bug 状态机**（含 `reason_pending_confirmation` 人工确认门，天然满足根因门） |
-| 测试字段塞进新表 | 测试特有信息挂**扩展表**：`mc_test_bug_ext`（1:1：指纹/复现/来源）+ `mc_test_bug_root_cause`（1:N 根因）+ `mc_test_bug_pattern`（沉淀） |
+| bug = `ProjectIssue(issue_type=bug)`，测试项目经 `coding_project_id` 桥接 | **测试域自持 `mc_test_bug`**，`project_id` = 测试项目 id，**不需要 coding 桥** |
+| 复用 coding bug 状态机（含人工确认门） | 测试域自定义状态机：`open→triaged→fixed→verified→closed/rejected` |
+| 测试字段挂扩展表 `mc_test_bug_ext` | 字段并入 `mc_test_bug` 主表；`mc_test_bug_root_cause`（1:N 根因）+ `mc_test_bug_pattern`（沉淀）保留 |
 
 **测试发现 bug 的路径**：
 
 ```
 失败分流判 product_bug
-  → 建 ProjectIssue(issue_type=bug)  + mc_test_bug_ext（指纹/复现/来源执行）
-  → diagnose 流程填根因（mc_test_bug_root_cause）
-  → 走既有 reason_pending_confirmation 人工确认门
-  → fix 流程（复用现有）
+  → 建 mc_test_bug（指纹/复现/来源执行/关联用例场景）
+  → diagnose 流程填根因（mc_test_bug_root_cause，过根因门）
+  → 测试域状态机推进（open→triaged→fixed→verified→closed）
 ```
 
-**好处**：不重复建模；开发/测试看**同一个 bug**；状态机、指派、评论全部现成；不用做任何同步。
+**好处**：测试缺陷与 coding 完全解耦，不需要给测试项目配 coding 关联即可建 bug；两边互不干扰。
+`mc_test_bug_ext` 旧表退役（字段并入主表）。
 
 ---
 
