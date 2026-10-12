@@ -44,7 +44,7 @@
       "input_mapping": {
         "raw": "$login.result"
       },
-      "code": "import json\ntxt = (data.get('raw') or '').strip()\nif txt.startswith('```'):\n    txt = txt.strip('`')\n    txt = txt.split('json', 1)[-1].strip() if 'json' in txt[:12] else txt\nobj = {}\ntry:\n    obj = json.loads(txt)\nexcept Exception:\n    obj = {}\nif not isinstance(obj, dict) or not (obj.get('access_token') or '').strip():\n    raise SystemExit('登录未取到 access_token: ' + txt[:120])\nout = {'access_token': str(obj['access_token']).strip()}\nif (obj.get('refresh_token') or '').strip():\n    out['refresh_token'] = str(obj['refresh_token']).strip()\nif (obj.get('token_expires_at') or '').strip():\n    out['token_expires_at'] = str(obj['token_expires_at']).strip()\nresult = out",
+      "code": "import json\ntxt = (data.get('raw') or '').strip()\nif txt.startswith('```'):\n    txt = txt.strip('`')\n    txt = txt.split('json', 1)[-1].strip() if 'json' in txt[:12] else txt\nobj = {}\ntry:\n    obj = json.loads(txt)\nexcept Exception:\n    obj = {}\nif not isinstance(obj, dict) or not (obj.get('access_token') or '').strip():\n    # 不把原文带进报错（可能含 token）——只报格式问题\n    raise SystemExit('登录输出不是预期 JSON（缺 access_token 字段）')\nout = {'access_token': str(obj['access_token']).strip()}\nif (obj.get('refresh_token') or '').strip():\n    out['refresh_token'] = str(obj['refresh_token']).strip()\nif (obj.get('token_expires_at') or '').strip():\n    out['token_expires_at'] = str(obj['token_expires_at']).strip()\nresult = out",
       "output_schema": {
         "type": "object",
         "required": ["access_token"],
