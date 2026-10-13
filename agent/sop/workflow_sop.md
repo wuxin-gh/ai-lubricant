@@ -43,12 +43,17 @@ A definition is `{inputs?, nodes, edges?}`:
 Prefer deterministic kinds. Reserve `run_session` for steps that genuinely need
 an agent to think or explore; a fixed procedure is `code_run` / `run_mcp` / `web`.
 
-## Inputs: `$input.*` with declared sources
+## Inputs: declared, typed `$input.*`
 
-The definition declares an inputs table — `{key, note?}` per entry (the
-**declaration**, edited on the 开始 node). How each input is *supplied* is a
-per-launch-method decision (see 启动方式 below): the same key can come from a
-cron trigger's account-list sweep or from a manual run's explicit `args`.
+The definition declares an inputs table — `{key, type?, note?}` per entry (the
+**declaration**, edited on the 开始 node). `type` is one of `string` (default) /
+`number` / `boolean` / `json` / `array`: it decides how the run panel renders the
+field and how the value round-trips. Values you pass via `workflow.run`'s `args`
+are coerced to the declared type, so `"7"` for a `number` arrives as `7`; a value
+that cannot be read as its type fails the run with a clear message. How each
+input is *supplied* is a per-launch-method decision (see 启动方式 below): the same
+key can come from a cron trigger's account-list sweep or from a manual run's
+explicit `args` — which fill the declared inputs directly.
 
 Nodes reference inputs as `$input.key`:
 
@@ -85,19 +90,22 @@ they save, export and import with it. A run-time args object overrides a
 trigger's custom value key by key; pass `trigger_id` to select which trigger to
 launch with.
 
-## Terminal nodes (结束 / 失败)
+## Terminal node (结束，含失败处理)
 
-- **结束** — what happens when the run finishes `ok`/`partial`:
-  `{notify_template?, notify_channels?, notify_params?}`. Notifications reuse the
+**结束** is the single terminal — its panel merges the notification and the
+failure handling:
+
+- **通知** `{notify_template?, notify_channels?, notify_when?}`: reuse the
   platform's channels (`mc_notify_channels`, webhook/钉钉/飞书/站内…); the user
   multi-selects which to deliver to. The template is the message body and
   supports `{$workflow.name}`, `{$workflow.label}`, `{$run.id}`, `{$run.status}`,
-  `{$failed.node}`, `{$failed.error}`.
-- **失败** — what happens when the run fails: `{action, agent_id?}`.
-  `action` ∈ `none` (do nothing) | `notify` (deliver the end notification)
-  | `notify_retry_agent` (notify, then hand the failure context to the chosen
-  agent, which investigates and decides whether to re-run via `workflow.run` —
-  the workflow never loops on its own).
+  `{$failed.node}`, `{$failed.error}`. `notify_when` decides when it fires —
+  `success` (ok/partial only) | `failed` (failed only) | `always` (default).
+- **失败处理** `{agent_id?}`: a non-null `agent_id` = on a failed run, hand the
+  failure context (failed step, error) to that agent, which investigates and
+  decides whether to re-run via `workflow.run` — the workflow never loops on its
+  own. Null = no retry. (Whether a failure *notifies* is decided by
+  `notify_when`, not here.)
 
 ## Conditions on edges
 

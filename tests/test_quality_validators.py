@@ -629,3 +629,73 @@ def test_registry_assertion_missing_has_method(tools, assertions):
     assert not hasattr(assertions, "has")
     result = validate(_valid_scenario(), tools, assertions)
     assert result.valid  # 适配层成功查询已注册的 status_code/json_path
+
+
+# ── 流程控制成块合法性（R22_block_balance）+ 控制步骤 R5 豁免 ──
+def test_control_flow_if_else_end_if_valid(tools, assertions):
+    """完整 if/else/end_if 块 + 控制步骤豁免 R5 → 合法。"""
+    scn = {
+        "code": "SCN-CF", "name": "条件分支",
+        "local_vars": {"flag": None},
+        "steps": [
+            {"step_key": "i", "seq": 10, "type": "if", "params": {"condition": "{{local.flag}}"}},
+            {"step_key": "a", "seq": 20, "type": "request",
+             "params": {"method": "GET", "url": "{{env.base_url}}/a"},
+             "post_checks": [{"type": "status_code", "expected": 200}]},
+            {"step_key": "e", "seq": 30, "type": "else"},
+            {"step_key": "b", "seq": 40, "type": "request",
+             "params": {"method": "GET", "url": "{{env.base_url}}/b"},
+             "post_checks": [{"type": "status_code", "expected": 200}]},
+            {"step_key": "en", "seq": 50, "type": "end_if"},
+        ],
+    }
+    result = validate(scn, tools, assertions)
+    rules = {i.rule for i in result.issues}
+    assert "R22_block_balance" not in rules, [i.msg for i in result.issues if i.rule == "R22_block_balance"]
+    assert "R5_post_checks_required" not in rules, "控制步骤应豁免 R5"
+
+
+def test_control_flow_unmatched_end_if_errors(tools, assertions):
+    """没有对应 if 的 end_if → R22。"""
+    scn = {
+        "code": "SCN-CF", "name": "坏块",
+        "steps": [
+            {"step_key": "a", "seq": 10, "type": "request",
+             "params": {"method": "GET", "url": "{{env.base_url}}/a"},
+             "post_checks": [{"type": "status_code", "expected": 200}]},
+            {"step_key": "en", "seq": 20, "type": "end_if"},
+        ],
+    }
+    result = validate(scn, tools, assertions)
+    assert any(i.rule == "R22_block_balance" for i in result.issues), [i.msg for i in result.issues]
+
+
+def test_control_flow_unclosed_if_errors(tools, assertions):
+    """if 缺 end_if → R22。"""
+    scn = {
+        "code": "SCN-CF", "name": "未闭合",
+        "steps": [
+            {"step_key": "i", "seq": 10, "type": "if", "params": {"condition": "true"}},
+            {"step_key": "a", "seq": 20, "type": "request",
+             "params": {"method": "GET", "url": "{{env.base_url}}/a"},
+             "post_checks": [{"type": "status_code", "expected": 200}]},
+        ],
+    }
+    result = validate(scn, tools, assertions)
+    assert any(i.rule == "R22_block_balance" for i in result.issues)
+
+
+def test_control_flow_bare_else_without_if_errors(tools, assertions):
+    """else 不在 if 块内 → R22。"""
+    scn = {
+        "code": "SCN-CF", "name": "裸 else",
+        "steps": [
+            {"step_key": "e", "seq": 10, "type": "else"},
+            {"step_key": "a", "seq": 20, "type": "request",
+             "params": {"method": "GET", "url": "{{env.base_url}}/a"},
+             "post_checks": [{"type": "status_code", "expected": 200}]},
+            {"step_key": "en", "seq": 30, "type": "end_if"},
+        ],
+    }
+    result = validate(scn, tools, assertions)
+    assert any(i.rule == "R22_block_balance" for i in result.issues)

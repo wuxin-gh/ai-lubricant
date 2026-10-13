@@ -5,7 +5,7 @@ auto-detects and handles both transparently — AI tools don't need to
 know the underlying implementation.
 
 Sync tools (file_read, memory_*, scheduler_*): work with blocking I/O directly.
-Async tools (code_run, web_scan): run subprocesses/network on the event loop so
+Async tools (code_run, web): run subprocesses/network on the event loop so
 a conversation abort (task.cancel) can land at a real await point and kill children.
 """
 from __future__ import annotations
@@ -975,28 +975,34 @@ class ToolRegistry:
     async def _web(self, args: dict) -> ToolResult:
         """Unified web tool.
 
-        - ``scan``: read a URL. Default path is plain HTTP+text extraction. When
-          a ``tab`` is given (or scan needs rendered state), route through the
-          browser-class MCP service's DOM/text extraction if one is bound.
+        - ``read_page`` (alias ``scan``): take a page's readable text. Default path
+          is plain HTTP + text extraction. When a ``tab`` is given, route through
+          the browser-class MCP service's DOM/text extraction instead (rendered,
+          authenticated state).
         - every other operation (``execute``/``tabs``/``screenshot``/``navigate``/
           ``open_tab``/``close_tab``/``switch_tab``/``focus_tab``/``batch``/``wait``/
-          ``network_*``): requires a browser-class MCP service and is routed by
+          ``watch_traffic``/``poll_traffic``/``unwatch_traffic``/``fill_credential``/
+          ``totp_code``):
+          requires a browser-class MCP service and is routed by
           :data:`_BROWSER_OPERATIONS`.
         """
-        operation = str(args.get("operation") or "scan").strip().lower()
-        if operation == "scan":
-            # Public/static scan stays on the plain HTTP path by default even
+        operation = str(args.get("operation") or "read_page").strip().lower()
+        # ``scan`` was the original name and is a misnomer: it reads one page's
+        # text, neither searching by keyword nor monitoring traffic — every alias
+        # below keeps already-written prompts and saved workflows resolving.
+        if operation in ("read_page", "scan"):
+            # Public/static read stays on the plain HTTP path by default even
             # when a browser service happens to be bound. Supplying ``tab`` is
             # the explicit request for rendered/authenticated browser state.
             tab = str(args.get("tab") or "").strip()
             if tab:
-                return await self._web_browser_scan(args)
-            return await self._web_http_scan(args)
+                return await self._web_browser_scan(args, operation=operation)
+            return await self._web_http_scan(args, operation=operation)
         if operation in _BROWSER_OPERATIONS:
             return await self._web_browser_call(operation, args)
         return {"status": "error", "msg": f"Unsupported web operation: {operation}"}
 
-    async def _web_http_scan(self, args: dict) -> ToolResult:
+    async def _web_http_scan(self, args: dict, *, operation: str = "read_page") -> ToolResult:
         """Fetch a URL and return compressed semantic text (no browser).
 
         Mirrors GA's web_scan intent: never return raw HTML. Strip scripts,
@@ -1053,7 +1059,7 @@ class ToolRegistry:
         body = text[:max_chars]
         return {
             "status": "ok",
-            "operation": "scan",
+            "operation": operation,
             "url": url,
             "title": title[:200],
             "content": body,
@@ -1076,8 +1082,8 @@ class ToolRegistry:
                 return entry
         return None
 
-    async def _web_browser_scan(self, args: dict) -> ToolResult:
-        """Scan via the bound browser MCP (DOM/visibility-compressed text)."""
+    async def _web_browser_scan(self, args: dict, *, operation: str = "read_page") -> ToolResult:
+        """Read a live browser tab's rendered DOM/text (the ``tab`` branch of read_page)."""
         entry = self._resolve_browser_service()
         if entry is None:
             return {
@@ -1116,9 +1122,21 @@ class ToolRegistry:
                 call_args["script"] = "document.body.innerText"
         namespaced = f"{entry['service']}__{tool}"
         try:
-            return await self._mcp_runtime.call_tool(namespaced, call_args)
+            result = await self._mcp_runtime.call_tool(namespaced, call_args)
         except Exception as exc:
             return {"status": "error", "msg": f"{type(exc).__name__}: {exc}"}
+        if isinstance(result, dict):
+            # The tab branch reads the given tab only — a co-supplied ``url``
+            # is not fetched (browser_scan has no url parameter). Surface that
+            # instead of silently swallowing it.
+            if url and tab:
+                result.setdefault(
+                    "warning",
+                    f"url {url!r} ignored: a tab was given, so the tab's rendered DOM was read. "
+                    "To fetch a URL, omit tab; to read an open tab, omit url.",
+                )
+            result.setdefault("operation", operation)
+        return result
 
     # Result keys under which an MCP tool may hand back raw base64 bytes.
     _BINARY_RESULT_KEYS = ("base64", "data", "screenshot", "image")
@@ -2090,20 +2108,29 @@ _BROWSER_OPERATIONS: dict[str, tuple[str, tuple[str, ...], str]] = {
     "focus_tab": ("focus_tab", ("browser_focus_tab", "activate_tab"), "tab_id"),
     "batch": ("batch", ("browser_batch",), "tab_id"),
     "wait": ("wait", ("browser_wait",), "switch_tab_id"),
-    # 网络监听三件套：canonical 是插件对外新名（watch/read/unwatch_network），
-    # 旧名 network_start/get/stop 保留为 alias —— 已装的旧版 cdp-bridge 插件仍
-    # 以旧名注册工具，两边都能解析；新名是「监听」语义，避免模型把 start 读成
-    # 「发起请求」而改用手写 JS hook 抓包。
+    # 流量三件套：canonical 是 watch/poll/unwatch_traffic。「network」太虚（读起来像
+    # 整台机器的网络），而这套实际只看**这一个 tab 的收发**——HTTP 请求 + WebSocket
+    # 帧 + SSE 消息；「read_network」又与 read_page 抢 read 动词、还容易被读成「用网络
+    # 去读」。poll 才是这一步的真语义：从 watch 开着的缓冲里反复取增量。
+    # watch/read/unwatch_network 与 network_start/get/stop 全部保留为别名，已写的
+    # 提示词和已发布的工作流照常解析。
+    "watch_traffic": ("watch_network", ("browser_watch_network", "browser_network_start", "watch_network"), "tab_id"),
+    "poll_traffic": ("read_network", ("browser_read_network", "browser_network_get", "read_network"), "tab_id"),
+    "unwatch_traffic": ("unwatch_network", ("browser_unwatch_network", "browser_network_stop", "unwatch_network"), "tab_id"),
+    # 旧 operation 名保留为同义入口（提示词/历史消息里可能仍出现），路由到同一实现。
     "watch_network": ("watch_network", ("browser_watch_network", "browser_network_start"), "tab_id"),
     "read_network": ("read_network", ("browser_read_network", "browser_network_get"), "tab_id"),
     "unwatch_network": ("unwatch_network", ("browser_unwatch_network", "browser_network_stop"), "tab_id"),
-    # 旧 operation 名保留为同义入口（提示词/历史消息里可能仍出现），路由到同一实现。
     "network_start": ("watch_network", ("browser_watch_network", "browser_network_start"), "tab_id"),
     "network_get": ("read_network", ("browser_read_network", "browser_network_get"), "tab_id"),
     "network_stop": ("unwatch_network", ("browser_unwatch_network", "browser_network_stop"), "tab_id"),
     # 2FA 取码：按登录页 url / 域名匹配用户验证器的关联网站，回当前码 + 剩余秒。
     # canonical 即 advertised 名（server.py 的函数名）；走 web(totp_code)。
     "totp_code": ("browser_totp_code", ("browser_totp_code", "totp", "get_totp"), ""),
+    # 凭据填充：把已保存的 2FA 码 / 密码**直接敲进页面**——值走「服务端→扩展→DOM」，
+    # **绝不回给模型**（结果只有回执，无 code/password）。这是登录表单要密码/验证码时的
+    # 首选；totp_code 只在「你必须自己读到码」时用。canonical 即 server.py 的函数名。
+    "fill_credential": ("browser_fill_credential", ("browser_fill_credential", "fill_credential", "autofill"), "tab_id"),
 }
 
 # Arguments forwarded verbatim to the browser MCP method when present. `path` is
@@ -2124,6 +2151,9 @@ _WEB_FORWARD_ARGS: tuple[str, ...] = (
     "search", "request_id", "frame_index",
     # 2FA 取码：url（登录页）/ domain（裸域名）匹配用户验证器的关联网站。
     "domain",
+    # 凭据填充：kind（otp/password）/ account（多条目时按账户名选）/ selector（钉死字段）。
+    # 注意 value/密码**不在这里**——那些值从不经过模型。
+    "kind", "account", "selector",
 )
 
 # Platform CDP tab argument names differ per method; the operation table's
@@ -2143,6 +2173,7 @@ _WEB_TAB_ARGS: dict[str, str] = {
     "browser_network_start": "tab_id",
     "browser_network_get": "tab_id",
     "browser_network_stop": "tab_id",
+    "browser_fill_credential": "tab_id",
 }
 
 _WEB_SCHEMA = {
@@ -2154,10 +2185,13 @@ _WEB_SCHEMA = {
             "`execute` runs arbitrary JS and is the escape hatch, not the default:\n"
             "- Which browsers can I operate / which one is this bound to → clients\n"
             "- What tabs are open / what page am I on (URL, title) → tabs\n"
-            "- What does this page say (text/HTML) → scan [no browser needed for a plain URL]\n"
+            "- What does this page say (clean readable text) → read_page [no browser "
+            "needed for a plain URL; it neither searches by keyword nor monitors traffic]\n"
             "- What does this page SEND (requests, WebSocket frames, SSE) → "
-            "watch_network → read_network → unwatch_network\n"
+            "watch_traffic → poll_traffic → unwatch_traffic\n"
             "- Click / type / fill / scroll / read a live DOM value → execute\n"
+            "- A login form asks for a password / 2FA code → fill_credential (the value is "
+            "typed into the page and never returned to you)\n"
             "- Go to another page → navigate (same site) | open_tab (only a new site/goal "
             "the user asked for)\n"
             "- Done with a tab you opened → close_tab (pass `tab`; never close the tab this "
@@ -2169,12 +2203,12 @@ _WEB_SCHEMA = {
             "The bound browser is the default target; pass client_id only to switch.\n"
             "reach for execute only when no dedicated operation fits: every execute pays a "
             "full-page HTML snapshot + DOM diff unless you pass no_monitor=true, whereas "
-            "tabs/scan/watch_network are cheap and purpose-built. `scan` needs no browser "
-            "at all; every other operation needs a bound browser-class MCP service (else it "
-            "returns browser_mcp_not_configured). Pass `tab` to target a tab other than the "
-            "one this conversation is bound to. Before scripting a live page, read "
-            "memory/sop/browser_sop.md — the element/click/navigation rules there are not "
-            "guessable."
+            "tabs/read_page/watch_traffic are cheap and purpose-built. `read_page` on a plain "
+            "URL needs no browser at all; every other operation needs a bound browser-class "
+            "MCP service (else it returns browser_mcp_not_configured). Pass `tab` to target a "
+            "tab other than the one this conversation is bound to. Before scripting a live "
+            "page, read memory/sop/browser_sop.md — the element/click/navigation rules there "
+            "are not guessable."
         ),
         "parameters": {
             "type": "object",
@@ -2182,25 +2216,33 @@ _WEB_SCHEMA = {
                 "operation": {
                     "type": "string",
                     "enum": [
-                        "scan", "execute", "tabs", "screenshot",
+                        "read_page", "execute", "tabs", "screenshot",
                         "navigate", "open_tab", "close_tab", "switch_tab", "focus_tab",
                         "batch", "wait",
-                        "watch_network", "read_network", "unwatch_network",
-                        "clients", "totp_code",
+                        "watch_traffic", "poll_traffic", "unwatch_traffic",
+                        "clients", "fill_credential", "totp_code",
                     ],
-                    "default": "scan",
+                    "default": "read_page",
                     "description": (
                         "Choose by intent:\n"
                         "clients — which browsers you may operate + which is bound (read-only; "
                         "lists client_id, name, tabs, connection state)\n"
                         "tabs — which tabs exist / which is active / its url+title (cheapest "
                         "way to know where you are; never run JS just to read location.href)\n"
-                        "scan — the page's text/HTML (plain HTTP; no browser unless `tab` is given)\n"
-                        "watch_network / read_network / unwatch_network — subscribe to the page's "
-                        "real traffic: HTTP requests AND WebSocket frames AND SSE messages. This "
-                        "is the way to see what a page sends; do NOT hand-write fetch/XHR/"
-                        "WebSocket hooks in execute (page hooks miss sockets already open and "
-                        "cross-origin traffic)\n"
+                        "read_page — take a page's readable text: fetch a `url` (plain HTTP, "
+                        "no browser) or read a given `tab`'s rendered DOM; HTML noise "
+                        "(scripts/styles/comments/invisible elements) is stripped, anchors "
+                        "kept as `text (url)`, output truncated at `max_chars`. It NEVER "
+                        "searches by keyword and NEVER navigates; give both url and tab and "
+                        "it reads the tab, ignoring the url\n"
+                        "watch_traffic / poll_traffic / unwatch_traffic — subscribe to ONE "
+                        "tab's sends and receives: HTTP requests AND WebSocket frames AND "
+                        "SSE messages. watch starts (keeps the debugger attached + a banner "
+                        "on the page), poll repeatedly extracts what has arrived (summary "
+                        "first; drill in with search/request_id/frame_index), unwatch stops "
+                        "and returns everything. This is the way to see what a page sends; "
+                        "do NOT hand-write fetch/XHR/WebSocket hooks in execute (page hooks "
+                        "miss sockets already open and cross-origin traffic)\n"
                         "execute — run JS in a tab: click, type, fill, scroll, read a live DOM "
                         "value. The escape hatch, not the default; pass no_monitor=true for a "
                         "read-only probe\n"
@@ -2215,12 +2257,21 @@ _WEB_SCHEMA = {
                         "when a form asks for a 2FA / verification / authenticator code; empty "
                         "result means the user hasn't linked that site — ask them to add it, "
                         "never guess a code.\n"
-                        "Aliases: network_start/network_get/network_stop still resolve."
+                        "fill_credential — type a saved credential (2FA code OR password) "
+                        "STRAIGHT INTO the page: pass `kind` ('otp' / 'password') + `url` (or "
+                        "`domain`) + `account` when several entries exist. The value is resolved "
+                        "server-side, handed to the browser, and typed into the field — it is "
+                        "NEVER returned to you (the result is a receipt only). Prefer this "
+                        "whenever a login form asks for a password or a 2FA code; use totp_code "
+                        "only when you must *read* a code yourself.\n"
+                        "Aliases: scan (→read_page), watch_network/read_network/"
+                        "unwatch_network and network_start/network_get/network_stop "
+                        "(→the *_traffic trio) still resolve."
                     ),
                 },
                 "url": {
                     "type": "string",
-                    "description": "Target URL (scan / navigate / open_tab)",
+                    "description": "Target URL (read_page / navigate / open_tab)",
                 },
                 "tab": {
                     "type": "string",
@@ -2270,27 +2321,50 @@ _WEB_SCHEMA = {
                 },
                 "url_pattern": {
                     "type": "string",
-                    "description": "Only capture requests matching this substring (operation=watch_network)",
+                    "description": "Only capture requests matching this substring (operation=watch_traffic)",
                 },
                 "domain": {
                     "type": "string",
                     "description": (
                         "Bare site domain to match against an authenticator's linked sites "
-                        "(operation=totp_code), e.g. github.com. Use instead of url when no "
-                        "page URL is at hand."
+                        "(operation=totp_code / fill_credential), e.g. github.com. Use instead "
+                        "of url when no page URL is at hand."
+                    ),
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["otp", "password"],
+                    "description": (
+                        "operation=fill_credential: which credential to fill — 'otp' for a "
+                        "2FA / verification code, 'password' for a login password."
+                    ),
+                },
+                "account": {
+                    "type": "string",
+                    "description": (
+                        "operation=fill_credential: account / username to pick the right entry "
+                        "when the site has several saved (the result lists the options if you "
+                        "omit it and there is more than one)."
+                    ),
+                },
+                "selector": {
+                    "type": "string",
+                    "description": (
+                        "operation=fill_credential: optional CSS selector to pin the target "
+                        "field explicitly, when the auto-detection would pick the wrong one."
                     ),
                 },
                 "search": {
                     "type": "string",
                     "description": (
-                        "operation=read_network: return only rows whose URL contains this "
+                        "operation=poll_traffic: return only rows whose URL contains this "
                         "substring (filter before reading, instead of pulling everything)."
                     ),
                 },
                 "request_id": {
                     "type": "string",
                     "description": (
-                        "operation=read_network: fetch the FULL record (headers + response "
+                        "operation=poll_traffic: fetch the FULL record (headers + response "
                         "body) of this one request, by its requestId from the summary. Use "
                         "this to drill into a single interesting request instead of pulling "
                         "every body."
@@ -2299,7 +2373,7 @@ _WEB_SCHEMA = {
                 "frame_index": {
                     "type": "integer",
                     "description": (
-                        "operation=read_network: fetch the full payload of this WS/SSE frame "
+                        "operation=poll_traffic: fetch the full payload of this WS/SSE frame "
                         "(index from the summary's wsFrames)."
                     ),
                 },

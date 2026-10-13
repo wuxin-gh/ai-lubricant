@@ -322,7 +322,8 @@ class TMWebDriver:
     def resolve_session(self, session_id=None, token=None, *, require_active=True) -> Session:
         """Resolve a public composite key or an unambiguous legacy raw tab ID."""
         ctx = self.get_context(token)
-        requested = str(session_id) if session_id not in (None, "") else ctx.default_session_id
+        implicit = session_id in (None, "")
+        requested = str(session_id) if not implicit else ctx.default_session_id
         page = ctx.sessions.get(requested) if requested else None
         if page is None and requested and ":" not in requested:
             matches = [
@@ -335,6 +336,15 @@ class TMWebDriver:
             if matches:
                 page = matches[0]
         if page is None or (require_active and not page.is_active()):
+            # 隐式解析（没指名 session_id，只跟 default 走）而 default 死了：退而挑一个活跃页，
+            # 而不是直接抛「未连接」。关键场景：browser_open_tab 要经 default 页中继
+            # chrome.tabs.create——当 default 恰好是刚关掉/回收的 duck.ai 页时，若在这里抛，
+            # duckai 收割的「换页重试」里 open_tab 自己就 43ms 秒死，永远开不出新页 → 502。
+            # 显式指名了 session_id 的照旧抛，让上层（如 duckai _harvest_on_page 换页重试）感知该页已死。
+            if implicit and require_active:
+                for candidate in ctx.sessions.values():
+                    if candidate.is_active():
+                        return candidate
             raise ValueError(f"会话ID {requested} 未连接")
         return page
 
@@ -349,7 +359,13 @@ class TMWebDriver:
         try:
             page = self.resolve_session(requested_session, token)
         except ValueError:
-            if session_id not in (None, ""):
+            # 显式钉了某页（无论是 session_id 实参，还是 SiteServer._call 经
+            # current_session_id ContextVar 钉的）就该如实抛「该页未连接」，让上层
+            # （如 duckai _harvest_headers 的死页重试）走换页逻辑。只在**没有任何**
+            # 显式钉位（裸 agent 调用：session_id 空、ContextVar 也空）时，才退化到
+            # 「随便挑一个活跃页」——否则会静默劫持 active[0] 跑到别的 tab 上（串台），
+            # 把「钉死本次的页」的契约撕掉，进而收割到别的账号/别的站点的头。
+            if requested_session not in (None, ""):
                 raise
             active = [candidate for candidate in ctx.sessions.values() if candidate.is_active()]
             if not active: raise ValueError(f"会话ID {session_id or ctx.default_session_id} 未连接")

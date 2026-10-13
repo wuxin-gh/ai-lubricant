@@ -737,13 +737,10 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
     try:
         if kind == "totp_list":
             domain = frame.get("domain") or None
-            metas = await totp_svc.list_credentials(owner, domain)
-            # 密钥不出服务端 → 本机无法本地算码，列表直接带回「当前码 + 剩余秒」，
-            # popup 靠它渲染滚动验证码（翻转时重取，见 popup.js 的倒计时 tick）。
-            entries = []
-            for meta in metas:
-                full = await totp_svc.get_credential(owner, meta["id"])
-                entries.append(full or meta)
+            # 一次取表、同一时刻算码（list_with_codes）——替代 list_credentials +
+            # 逐条 get_credential 的 N+1。回帧带 code + **expiresAt（绝对失效时刻）**。
+            # 密钥不出服务端 → 本机无法本地算码，列表直接带回当前码。
+            entries = await totp_svc.list_with_codes(owner, domain)
             await _send_totp_frame(websocket, {"type": "totp_list_result", "reqId": req_id, "ok": True, "entries": entries})
         elif kind == "totp_get":
             entry = await totp_svc.get_credential(owner, _totp_int_id(frame.get("id")))
@@ -754,6 +751,37 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
         elif kind == "totp_by_domain":
             entries = await totp_svc.find_by_domain(owner, frame.get("domain") or "")
             await _send_totp_frame(websocket, {"type": "totp_codes_result", "reqId": req_id, "ok": True, "entries": entries})
+        elif kind == "totp_refresh_codes":
+            # 拉式批量刷（网页端/兜底用；扩展已走推模型）：只对这些 id 解密算码，
+            # 回 {id, code, expiresAt}——比 totp_list 全表重算轻。
+            ids = frame.get("ids") or []
+            if not isinstance(ids, list):
+                ids = []
+            ids = [i for i in (_totp_int_id(x) for x in ids) if i > 0][:200]
+            refreshed = []
+            for eid in ids:
+                entry = await totp_svc.get_credential(owner, eid)
+                if entry:  # 属于别人的 id 直接返回 None（无 oracle），静默跳过
+                    refreshed.append({
+                        "id": entry["id"],
+                        "code": entry.get("code", ""),
+                        "expiresAt": entry.get("expiresAt", 0),
+                    })
+            await _send_totp_frame(websocket, {"type": "totp_refresh_codes_result", "reqId": req_id, "ok": True, "entries": refreshed})
+        elif kind == "totp_subscribe":
+            # **推模型（服务端内存）**：订阅后服务端**立即**把内存里的列表（meta + code +
+            # expiresAt）推给这条连接，客户端不用等下一次翻转才见数。此后每次翻转，服务端
+            # 先刷新内存、再推给该 owner 的全部订阅者——订阅回帧与推送携带**同一份**数据
+            # （同一 expiresAt）。domain 空串 = 全部（「全部」页签）。
+            from mcp_runtime import totp_push
+
+            await totp_push.subscribe(adapter, owner, str(frame.get("domain") or ""))
+            await _send_totp_frame(websocket, {"type": "totp_subscribed", "reqId": req_id, "ok": True})
+        elif kind == "totp_unsubscribe":
+            from mcp_runtime import totp_push
+
+            totp_push.unsubscribe(adapter)
+            await _send_totp_frame(websocket, {"type": "totp_unsubscribed", "reqId": req_id, "ok": True})
         elif kind == "totp_save":
             secret = str(frame.get("secret") or "")
             issuer = str(frame.get("issuer") or "")
@@ -783,12 +811,43 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
                 source="browser",
             )
             full = await totp_svc.get_credential(owner, entry["id"])
+            # 增删改后**先刷新内存、再推**：所有开着的 popup 立刻看到新列表。
+            from mcp_runtime import totp_push
+
+            await totp_push.invalidate(owner)
             await _send_totp_frame(websocket, {"type": "totp_save_result", "reqId": req_id, "ok": True, "entry": full or entry})
+        elif kind == "totp_update":
+            # 编辑**展示字段**（站点/账号/关联网站/备注/URL/显示名）——**不改密钥**
+            # （换密钥 = 站点重新发二维码，走 totp_save/upsert）。按 id 定位，不新增行。
+            entry_id = _totp_int_id(frame.get("id"))
+            if entry_id <= 0:
+                await _send_totp_error(websocket, req_id, "记录不存在")
+            else:
+                meta = await totp_svc.update_credential(
+                    owner, entry_id,
+                    label=frame.get("label"),
+                    issuer=frame.get("issuer"),
+                    account=frame.get("account"),
+                    domains=frame.get("domains"),
+                    note=frame.get("note"),
+                    url=frame.get("url"),
+                )
+                if meta is None:
+                    await _send_totp_error(websocket, req_id, "记录不存在")
+                else:
+                    full = await totp_svc.get_credential(owner, entry_id)
+                    from mcp_runtime import totp_push
+
+                    await totp_push.invalidate(owner)
+                    await _send_totp_frame(websocket, {"type": "totp_update_result", "reqId": req_id, "ok": True, "entry": full or meta})
         elif kind == "totp_delete":
             entry_id = _totp_int_id(frame.get("id"))
             if not await totp_svc.delete_credential(owner, entry_id):
                 await _send_totp_error(websocket, req_id, "记录不存在")
             else:
+                from mcp_runtime import totp_push
+
+                await totp_push.invalidate(owner)
                 await _send_totp_frame(websocket, {"type": "totp_delete_result", "reqId": req_id, "ok": True, "id": entry_id})
         elif kind == "totp_import":
             # 批量导入（扩展 popup 选 .txt 后整包发来）：逐行解析 + upsert，回逐行结果。
@@ -821,6 +880,11 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
                             owner,
                             secret=parsed["secret"], label=parsed["label"],
                             issuer=parsed["issuer"], account=parsed["account"],
+                            # 域名：issuer 是**站点名**（"Google"）不是域名（"accounts.
+                            # google.com"），硬当域名存会让本站页签/agent 取码永远
+                            # 匹配不上。存 issuer 小写 token 仍值得做（host_matches_
+                            # domains 按 token 兜底匹配），但真实域名只能靠用户后续
+                            # 在「编辑」里补——导入文件里没有这信息，不编造。
                             domains=[parsed["issuer"].lower()] if parsed["issuer"] else [],
                             note="", url="",
                             digits=parsed["digits"], period=parsed["period"], algorithm=parsed["algorithm"],
@@ -831,16 +895,28 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
                         else:
                             imported += 1
                     except ValueError as exc:
+                        # account 空（该行 otpauth 没带账号）→ **跳过**而非失败：
+                        # 唯一键要有落点，但用户能从行号自己看出来缺了什么。文案区分。
+                        code = str(exc)
+                        reason = _TOTP_VALUE_ERRORS.get(code, "该行无法保存")
+                        if code == "account_required":
+                            reason = "该行没有账号（otpauth 缺 account），已跳过；可在添加后手动补"
                         if len(errors) < 20:
-                            errors.append({"line": idx, "reason": _TOTP_VALUE_ERRORS.get(str(exc), "该行无法保存")})
+                            errors.append({"line": idx, "reason": reason, "skipped": code == "account_required"})
                 await _send_totp_frame(websocket, {
                     "type": "totp_import_result", "reqId": req_id, "ok": True,
                     "imported": imported, "overwritten": overwritten,
                     "errors": errors, "error_count": sum(1 for _ in errors),
+                    # 区分「跳过」与「失败」：缺账号的行是数据本身没带，不是出错。
+                    "skipped_count": sum(1 for e in errors if e.get("skipped")),
                 })
                 await totp_svc.audit_bulk(owner, action="import", detail_extra={
                     "imported": imported, "errors": len(errors),
                 })
+                # 导入后**先刷新内存、再推**：所有开着的 popup 立刻看到新条目。
+                from mcp_runtime import totp_push
+
+                await totp_push.invalidate(owner)
         elif kind == "totp_export":
             # 备份导出（扩展 popup）：与网页 /export 同口径——**必须账号密码二次鉴权**，
             # 恒为本人数据，导出内容含明文密钥，本函数内不得记录 payload。
@@ -1788,6 +1864,12 @@ async def ext_session(websocket: WebSocket, service_name: str):
     except Exception:
         pass
     finally:
+        # 订阅清理必须先于/伴随注销：否则推送任务会继续对死 socket fire-and-forget。
+        try:
+            from mcp_runtime import totp_push
+            totp_push.drop_adapter(adapter)
+        except Exception:
+            pass
         try:
             driver.unregister_client(adapter)
         except Exception:

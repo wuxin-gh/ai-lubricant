@@ -150,7 +150,13 @@ async def _chmlfrp_frpc_ini(
 
     from .tunnel_panel_service import create_tunnel
 
-    tunnel_name = (binding.proxy_name or "").strip() or f"mc-{binding.id}"
+    # 面板对隧道名只允许字母/数字/下划线（实测报「隧道名不符合规范」），而
+    # binding.id 是 UUID（带连字符），所以默认名绝不能直接用它。这里生成一个
+    # 严格符合面板规则的名字：mc_<uuid 去连字符>。用户填了 proxy_name 时优先用它。
+    tunnel_name = (binding.proxy_name or "").strip() or f"mc_{str(binding.id).replace('-', '')}"
+    # 兜底:历史绑定可能存了带 `-`/`.` 的名字(当时的校验更宽松),直接传会被面板拒。
+    # 这里规范化成面板合法字符,让存量绑定能自愈,而不是永久失败。
+    tunnel_name = "".join(c if (c.isalnum() and c.isascii()) or c == "_" else "_" for c in tunnel_name) or "mc_tunnel"
     panel_node = (binding.panel_node or "").strip()
     if not panel_node:
         raise RuntimeError("chmlfrp binding requires a panel node (服务节点)")

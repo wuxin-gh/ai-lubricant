@@ -286,11 +286,21 @@ def plan_reconcile(
       first per key are deleted; sub-domains outside ``names`` are never touched.
 
     Returns ``{action, record, type, ip, id?}`` actions, action ∈ ``updated`` /
-    ``added`` / ``deleted`` (``id`` present for updated/deleted so the caller
-    can target the provider row). Pure: no I/O, so the delete/update semantics
-    are unit-testable without a provider.
+    ``added`` / ``deleted`` / ``adopted`` (``id`` present for every action except
+    ``added``). ``adopted`` means the exact ``(sub, type, value)`` triple already
+    exists but lies outside the manageable universe: the provider only stamps
+    the marker onto it and must not create a record, because providers reject a
+    fully duplicated triple (aliyun ``DomainRecordDuplicate``, Cloudflare the
+    same). Pure: no I/O, so the delete/update semantics are unit-testable
+    without a provider.
     """
     names_set = set(names)
+
+    def _sub(row: dict) -> str:
+        # DNS names are case-insensitive; providers may echo back a differently
+        # cased RR than the configured one. Normalize so an existing record is
+        # recognized as the same key (else the planner would add a duplicate).
+        return str(row.get("name") or "").strip().rstrip(".").lower()
 
     def _value(row: dict) -> str:
         return str(row.get("value") or row.get("content") or "")
@@ -299,6 +309,16 @@ def plan_reconcile(
         # "备注了的" — any non-empty remark marks a record as platform-managed.
         return bool(str(row.get("remark") or row.get("comment") or "").strip())
 
+    # Every provider row, manageable or not, indexed by its full triple — used
+    # to detect an existing but unmanaged record that already carries the
+    # desired value (the DomainRecordDuplicate case).
+    present: dict[tuple[str, str, str], dict] = {}
+    for row in existing:
+        ip_type = str(row.get("type") or "")
+        if ip_type not in ("A", "AAAA"):
+            continue
+        present.setdefault((_sub(row), ip_type, _value(row)), row)
+
     # Group the manageable existing rows by (sub, type). Duplicates within a key
     # are preserved so the extras can be deleted.
     groups: dict[tuple[str, str], list[dict]] = {}
@@ -306,20 +326,13 @@ def plan_reconcile(
         ip_type = str(row.get("type") or "")
         if ip_type not in ("A", "AAAA"):
             continue
-        sub = str(row.get("name") or "")
+        sub = _sub(row)
         if comment:
             if not _marked(row):
                 continue  # unmarked = user-created; never touch
         elif sub not in names_set:
             continue  # takeover only adopts the listed sub-domains
         groups.setdefault((sub, ip_type), []).append(row)
-
-    desired: dict[tuple[str, str], str] = {}
-    for sub in names:
-        if ipv4:
-            desired[(sub, "A")] = ipv4
-        if ipv6:
-            desired[(sub, "AAAA")] = ipv6
 
     desired: dict[tuple[str, str], str] = {}
     for sub in names:
@@ -348,7 +361,8 @@ def plan_reconcile(
                 plan.append({"action": "deleted", "record": sub, "type": ip_type,
                              "ip": _value(row), "id": str(row.get("id") or "")})
 
-    # Update / add: every desired key converges to one record with the current IP.
+    # Update / add / adopt: every desired key converges to one record with the
+    # current IP.
     for key, current in desired.items():
         sub, ip_type = key
         rows = groups.get(key)
@@ -357,6 +371,15 @@ def plan_reconcile(
             if _value(keep) != current:
                 plan.append({"action": "updated", "record": sub, "type": ip_type,
                              "ip": current, "id": str(keep.get("id") or "")})
+            continue
+        # Nothing manageable for this key. A same-value record that is merely
+        # unmanaged (marker mode: the user's own record already points here)
+        # must be adopted, not duplicated — providers reject the identical
+        # (name, type, value) triple outright.
+        same = present.get((sub, ip_type, current))
+        if same is not None:
+            plan.append({"action": "adopted", "record": sub, "type": ip_type,
+                         "ip": current, "id": str(same.get("id") or "")})
         else:
             plan.append({"action": "added", "record": sub, "type": ip_type, "ip": current})
     return plan
@@ -463,6 +486,15 @@ class CloudflareProvider:
                         f"/zones/{zone_id}/dns_records/{action['id']}", json=payload,
                     )
                     changes.append({"action": "updated", "record": full, "type": ip_type, "ip": ip})
+                elif action["action"] == "adopted":
+                    # An identical record already exists (no marker). A POST would
+                    # be rejected as a duplicate, so PUT the same content plus our
+                    # marker. Not a resolution change → not reported / notified.
+                    if self.comment:
+                        await self._request(
+                            session, "PUT",
+                            f"/zones/{zone_id}/dns_records/{action['id']}", json=payload,
+                        )
                 else:  # deleted
                     await self._request(
                         session, "DELETE",
@@ -492,7 +524,13 @@ class AliyunProvider:
 
     @staticmethod
     def _build_client(config: dict):
-        from aliyunsdkcore.client import AcsClient
+        try:
+            from aliyunsdkcore.client import AcsClient
+        except ImportError as exc:
+            raise DdnsSyncError(
+                "缺少阿里云 SDK（pip install aliyun-python-sdk-core "
+                "aliyun-python-sdk-alidns；Docker 部署需重建镜像）"
+            ) from exc
 
         return AcsClient(
             str(config.get("access_key_id") or ""),
@@ -508,13 +546,24 @@ class AliyunProvider:
     async def sync(self, ipv4: str | None, ipv6: str | None) -> list[dict]:
         if not self.config.get("access_key_id") or not self.config.get("access_key_secret"):
             raise DdnsSyncError("Aliyun 配置缺少 access_key_id 或 access_key_secret")
-        from aliyunsdkalidns.request.v20150109 import (
-            AddDomainRecordRequest,
-            DeleteDomainRecordRequest,
-            DescribeDomainRecordsRequest,
-            UpdateDomainRecordRemarkRequest,
-            UpdateDomainRecordRequest,
-        )
+        try:
+            from aliyunsdkalidns.request.v20150109 import (
+                AddDomainRecordRequest,
+                DeleteDomainRecordRequest,
+                DescribeDomainRecordsRequest,
+                UpdateDomainRecordRemarkRequest,
+                UpdateDomainRecordRequest,
+            )
+        except ImportError as exc:
+            # A missing dependency is an operator-actionable condition, not a
+            # code bug: name the package and both install paths (local venv vs
+            # a rebuilt image), so the record's error column says what to do
+            # instead of surfacing a bare ModuleNotFoundError.
+            raise DdnsSyncError(
+                "缺少阿里云 DNS SDK（"
+                "pip install aliyun-python-sdk-core aliyun-python-sdk-alidns；"
+                "Docker 部署需重建镜像后重启主服务与穿透服务）"
+            ) from exc
 
         loop = asyncio.get_event_loop()
         client = await loop.run_in_executor(None, self._build_client, self.config)
@@ -533,8 +582,11 @@ class AliyunProvider:
 
         existing = [
             {
-                "name": r.get("RR"),
-                "type": r.get("Type"),
+                # Aliyun RRs are case-insensitive: normalize so a hand-created
+                # "WWW" matches the configured "www" (otherwise the planner
+                # would add a second record and trip DomainRecordDuplicate).
+                "name": str(r.get("RR") or "").strip().rstrip(".").lower(),
+                "type": str(r.get("Type") or "").strip().upper(),
                 "value": r.get("Value"),
                 "remark": r.get("Remark"),
                 "id": str(r.get("RecordId") or ""),
@@ -575,6 +627,12 @@ class AliyunProvider:
                 # A brand-new record has no remark yet.
                 await _ensure_remark(str(resp.get("RecordId") or ""), "")
                 changes.append({"action": "added", "record": sub, "type": ip_type, "ip": ip})
+            elif kind == "adopted":
+                # An identical (RR, Type, Value) record already exists but is
+                # unmanaged: Add would fail with DomainRecordDuplicate, so just
+                # stamp the marker onto the existing record. No DNS change —
+                # this never shows up in the change list / notification.
+                await _ensure_remark(action["id"], (by_id.get(action["id"]) or {}).get("remark"))
             elif kind == "updated":
                 u_req = UpdateDomainRecordRequest.UpdateDomainRecordRequest()
                 u_req.set_RecordId(action["id"])

@@ -3070,66 +3070,44 @@ class ModelClientPool:
 
     @classmethod
     def _groups_index_from_loaded_data(cls, by_id: dict, default: dict, enabled_groups: dict) -> dict:
-        try:
-            default_max = int(default.get("max_tokens") or 0)
-        except (TypeError, ValueError):
-            default_max = 0
         groups_by_id: dict = {}
         for name, group in (enabled_groups or {}).items():
-            metadata_model = str(group.get("metadata_model") or "").strip()
-            best_record = by_id.get(metadata_model) if metadata_model else None
-            best_max = None
-            members = [m for m in group.get("models", []) if isinstance(m, str) and m]
-            if best_record is None:
-                for member in members:
-                    record = by_id.get(member)
-                    if not record:
-                        continue
-                    try:
-                        eff = int(record.get("max_tokens") or default_max or 0)
-                    except (TypeError, ValueError):
-                        eff = default_max
-                    if best_record is None or eff < best_max:
-                        best_record = record
-                        best_max = eff
-            if best_record is not None:
-                groups_by_id[name] = {k: v for k, v in best_record.items() if k != "model_id"}
-            # 别名继承同组 same best_record
+            computed = model_catalog.compute_group_metadata(
+                group.get("models"),
+                group.get("metadata_model"),
+                group.get("metadata_mode"),
+                by_id,
+                default,
+            )
+            if computed is None:
+                continue
+            groups_by_id[name] = dict(computed)
+            # 别名继承同组同一份元数据（重名先到先得）。
             for alias in group.get("aliases", []) or []:
                 if isinstance(alias, str) and alias and alias != name and alias not in groups_by_id:
-                    if best_record is not None:
-                        groups_by_id[alias] = {k: v for k, v in best_record.items() if k != "model_id"}
+                    groups_by_id[alias] = dict(computed)
         return groups_by_id
 
     @classmethod
-    def _apply_group_member_min_tokens_from_indices(cls, item: dict, members: list[str], by_id: dict, groups_by_id: dict) -> None:
+    def _apply_group_token_aggregate_from_indices(cls, item: dict, group: dict, members: list[str], by_id: dict, groups_by_id: dict) -> None:
+        # 按取值模式（min/max/avg/model）对 max_tokens / max_context_tokens 聚合；
+        # model 模式或 metadata_model 命中时直接用该真实模型原值，不聚合。
+        computed = model_catalog.compute_group_metadata(
+            members,
+            group.get("metadata_model"),
+            group.get("metadata_mode"),
+            by_id,
+        )
+        if not computed:
+            return
         for field in ("max_tokens", "max_context_tokens"):
-            values = []
-            for member in members:
-                metadata, _ = cls._metadata_for_model(member, by_id, groups_by_id)
-                try:
-                    value = int(metadata.get(field) or 0)
-                except (TypeError, ValueError):
-                    value = 0
-                if value > 0:
-                    values.append(value)
-            if values:
-                item[field] = min(values)
+            if computed.get(field) is not None:
+                item[field] = computed[field]
 
     @classmethod
-    async def _apply_group_member_min_tokens(cls, item: dict, members: list[str]) -> None:
-        for field in ("max_tokens", "max_context_tokens"):
-            values = []
-            for member in members:
-                metadata, _ = await get_model_metadata(member)
-                try:
-                    value = int(metadata.get(field) or 0)
-                except (TypeError, ValueError):
-                    value = 0
-                if value > 0:
-                    values.append(value)
-            if values:
-                item[field] = min(values)
+    async def _apply_group_token_aggregate(cls, item: dict, group: dict, members: list[str]) -> None:
+        by_id = {model_id: _mutable(record) for model_id, record in model_catalog.current_snapshot().metadata.items()}
+        cls._apply_group_token_aggregate_from_indices(item, group, members, by_id, {})
 
     @classmethod
     async def _build_models_from_routes(cls, snapshot=None) -> list[dict]:
@@ -3183,10 +3161,9 @@ class ModelClientPool:
                 item["remark"] = remark
                 item["name"] = remark
             cls._apply_metadata_from_indices(item, by_id, groups_by_id)
-            # 仅当未显式指定「模型元数据」来源时，才按成员逐字段取最小值；
-            # 显式指定时直接采用该模型的原值，不做最小值折算。
-            if not str(group.get("metadata_model") or "").strip():
-                    cls._apply_group_member_min_tokens_from_indices(item, members, by_id, groups_by_id)
+            # 按取值模式（min/max/avg/model）聚合 max_tokens / max_context_tokens。
+            # model 模式或 metadata_model 命中时直接用该真实模型原值。
+            cls._apply_group_token_aggregate_from_indices(item, group, members, by_id, groups_by_id)
             model_list.append(item)
         return model_list
 
@@ -3484,13 +3461,17 @@ class ModelClientPool:
             return None
 
     @classmethod
-    async def fetch_provider_upstream_models(cls, provider_name: str) -> dict:
+    async def fetch_provider_upstream_models(cls, provider_name: str, account_username: str = "") -> dict:
         """打上游拉全量模型列表，与 provider_models 表中该渠道已有行做 join，供管理端选择导入。
 
         每行同时返回：
           model_id = 套用改写规则后的短名（去 owner/ 前缀 + 规则替换）
           raw_model_id = 原始上游模型名（未经任何处理）
         前端可通过开关在两者间切换显示，无需重新拉取上游。
+
+        ``account_username`` 非空 = 只用这个账号（管理端「重新获取」按钮：上一步显示的
+        就是它，重取必须还用它，否则换号后拉到的列表与用户看到的账号名对不上）。
+        该账号取不到（禁用/初始化失败）时直接报错，不静默换号。
         """
         pool = cls.get_provider_pool(provider_name)
         if not pool:
@@ -3498,7 +3479,37 @@ class ModelClientPool:
         if not pool.clients:
             raise HTTPException(status_code=400, detail=f"渠道 '{provider_name}' 未配置任何账号")
 
-        client = await pool.get_initialized_provider()
+        wanted = (account_username or "").strip()
+        # 本次实际用来拉列表的账号：get_initialized_provider 是轮询挑号，调用方
+        # 无从预知，只能在这里回读。账号多的渠道排查「拉到的模型不对/少了」时，
+        # 前端要显示到底是哪个账号干的（备注优先，见 _account_display_name）。
+        used_username = ""
+        client = None
+        if wanted:
+            for c in pool.clients:
+                if str(c.username or "").strip() != wanted:
+                    continue
+                if not c.provider.is_init():
+                    try:
+                        await asyncio.wait_for(c.provider.init_auth(False), timeout=30)
+                    except asyncio.TimeoutError:
+                        raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 初始化超时，请稍后重试")
+                    except Exception as e:
+                        raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 初始化失败: {e}")
+                if not c.provider.is_init():
+                    raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 未完成初始化，请重新登录后再试")
+                c.auth_ok = True
+                c.auth_checked_at = time.time()
+                c.auth_error = ""
+                client = c.provider
+                used_username = str(c.username or "")
+                break
+            if client is None:
+                raise HTTPException(status_code=400, detail=f"渠道 '{provider_name}' 下找不到账号 '{wanted}'")
+        else:
+            client = await pool.get_initialized_provider()
+            if client is not None:
+                used_username = str(getattr(client, "username", "") or "")
         if client is None:
             # 定时 init 失败/被跳过（渠道禁用、账号 switch off、登录一次性失败）后池里可能没有
             # 已初始化账号；拉模型列表属 Path A（bypass 渠道/账号开关），先按需兜底初始化，
@@ -3514,6 +3525,7 @@ class ModelClientPool:
                         c.auth_checked_at = time.time()
                         c.auth_error = ""
                         client = c.provider
+                        used_username = str(c.username or "")
                         break
                 except asyncio.TimeoutError:
                     last_init_error = "初始化超时"
@@ -3546,7 +3558,7 @@ class ModelClientPool:
                 raise HTTPException(status_code=502, detail=f"上游模型列表获取失败: {fetch_err}")
             # 上游正常返回空列表（本次没有模型）：返回空列表给前端，不报错。
             logger.info(f"[{provider_name}] 上游返回空模型列表，返回空列表给前端")
-            return {"provider": provider_name, "upstream_models": []}
+            return {"provider": provider_name, "account": used_username, "upstream_models": []}
 
         existing_rows = await PostgresClient.list_provider_models(provider_name)
         # provider_models 行以 upstream_model_id 为键
@@ -3554,6 +3566,7 @@ class ModelClientPool:
 
         return {
             "provider": provider_name,
+            "account": used_username,
             "upstream_models": cls._build_upstream_model_rows(provider_name, models, tracked_map),
         }
 

@@ -9,6 +9,8 @@
         ctx = {**ctx0, local: scn.local_vars}
         for pre in scn.flow.pre_scenarios:  execute(pre, ctx)      # 前置场景，local 传递
         for step in scn.steps (order by seq):
+            # 流程控制步骤（if/else_if/else/end_if/break/end_scenario）走区域栈解释，
+            # 落在未命中分支里的普通步骤直接 skip（01 §4.2 扩展）
             if not eval_conditions(step, ctx): continue
             await step.run(ctx)                 # 类型化执行（工具分发）
             await run_post_checks(step, ctx)    # 后置校验（类型化）
@@ -34,7 +36,13 @@ from .errors import (
     ScenarioNotFoundError,
     StepParamsError,
 )
-from .tools import ToolRegistry, ToolResult, default_registry as default_tool_registry, resolve_tool_for_step
+from .tools import (
+    CONTROL_FLOW_TYPES,
+    ToolRegistry,
+    ToolResult,
+    default_registry as default_tool_registry,
+    resolve_tool_for_step,
+)
 from .variables import (
     ExecutionContext,
     apply_assignment,
@@ -468,8 +476,26 @@ class ScenarioExecutor:
 
         early_exit_rules = list(flow.get("early_exit") or doc.get("early_exit") or [])
         aborted = False
+        # 流程控制区域栈（01 §4.2 扩展：if/else_if/else/end_if/break/end_scenario）。
+        # 每帧对应一个打开的 if 块：``active``=当前分支是否执行、``matched``=本块是否已有命中分支。
+        branch_stack: list[dict[str, bool]] = []
 
-        for step in steps:
+        index = 0
+        while index < len(steps):
+            step = steps[index]
+            index += 1
+            step_type = str(step.get("type") or "")
+
+            # ── 流程控制步骤：区域栈解释，不分发工具 ──────────────────
+            if step_type in CONTROL_FLOW_TYPES:
+                if self._apply_control_flow(step_type, step, ctx, branch_stack, result):
+                    break  # end_scenario / 顶层 break → 场景提前结束
+                continue
+
+            # ── 普通步骤：先看是否落在未命中的分支里 ──────────────────
+            if not all(frame["active"] for frame in branch_stack):
+                result.steps.append(self._skipped_result(step, reason="条件分支未命中"))
+                continue
             if step.get("enabled", True) is False:
                 result.steps.append(self._skipped_result(step, reason="步骤已禁用"))
                 continue
@@ -756,6 +782,121 @@ class ScenarioExecutor:
         return list(conds or [])
 
     # ── 条件 / early_exit ───────────────────────────────────────
+    def _apply_control_flow(
+        self,
+        step_type: str,
+        step: Mapping[str, Any],
+        ctx: ExecutionContext,
+        stack: list[dict[str, bool]],
+        result: ScenarioResult,
+    ) -> bool:
+        """区域栈解释一条流程控制步骤（01 §4.2 扩展）。
+
+        - ``if``：求值 ``params.condition`` → 命中则进入活跃分支；
+        - ``else_if``：挂最近 ``if`` 帧，前面分支都未命中且父作用域活跃时才求值；
+        - ``else``：前面都未命中时活跃；
+        - ``end_if``：闭合最近 ``if`` 帧；
+        - ``break``：跳出当前 ``if`` 块（剩余步骤跳过直到其 ``end_if``；顶层 break 结束场景）；
+        - ``end_scenario``：立即结束整个场景（记 ``early_exit``，场景判定 pass）。
+
+        控制步骤是**结构性**的：忽略 ``enabled``（禁用判断块请禁用块内步骤），
+        也不参与 ``flow.conditions`` 的 enabled_keys 过滤（否则栈会失衡）。
+
+        :returns: True 表示场景应立即结束（end_scenario / 顶层 break）。
+        """
+        params = step.get("params") or {}
+        condition = params.get("condition")
+        if condition is None:
+            condition = step.get("when")
+        step_key = str(step.get("step_key"))
+
+        cond_error: Optional[dict] = None
+
+        def eval_cond(expr: Any) -> bool:
+            nonlocal cond_error
+            if expr is None or (isinstance(expr, str) and not expr.strip()):
+                return True
+            try:
+                return eval_expression(expr, ctx.resolver)
+            except EngineError as exc:
+                # 未定义变量/非法表达式：控制步骤在 _run_step 的 try/except 之外，
+                # 不炸主循环；按未命中处理，把错误挂到该控制步骤的结果上可见。
+                cond_error = exc.to_dict()
+                return False
+
+        if step_type == "if":
+            hit = all(f["active"] for f in stack) and eval_cond(condition)
+            stack.append({"active": hit, "matched": hit})
+            result.steps.append(self._control_result(step, hit, cond_error))
+            return False
+
+        if step_type in ("else_if", "else"):
+            if not stack:
+                result.steps.append(
+                    self._skipped_result(step, reason=f"{step_type} 缺少对应的 if 块")
+                )
+                return False
+            frame = stack[-1]
+            parent_active = all(f["active"] for f in stack[:-1])
+            if step_type == "else_if":
+                hit = parent_active and not frame["matched"] and eval_cond(condition)
+                if hit:
+                    frame["matched"] = True
+                frame["active"] = hit
+            else:  # else：父作用域活跃且前面都没命中 → 接管
+                frame["active"] = parent_active and not frame["matched"]
+                frame["matched"] = True
+            result.steps.append(self._control_result(step, frame["active"], cond_error))
+            return False
+
+        if step_type == "end_if":
+            if stack:
+                stack.pop()
+            result.steps.append(self._control_result(step, True))
+            return False
+
+        if step_type == "break":
+            # 可选 condition 门：条件不满足就不跳（继续留在当前分支）
+            if condition is not None and not eval_cond(condition):
+                result.steps.append(self._control_result(step, True, cond_error))
+                return False
+            if stack:
+                stack[-1]["active"] = False
+                stack[-1]["matched"] = True
+                result.steps.append(self._control_result(step, True))
+                return False
+            # 顶层 break：没有可跳出的块 → 等价结束场景剩余步骤
+            result.early_exit = {"after": step_key, "reason": "break", "when": condition}
+            result.steps.append(self._control_result(step, True))
+            return True
+
+        # end_scenario：立即结束整个场景
+        result.early_exit = {
+            "after": step_key,
+            "reason": params.get("reason") or "",
+            "when": condition,
+        }
+        result.steps.append(self._control_result(step, True))
+        return True
+
+    @staticmethod
+    def _control_result(
+        step: Mapping[str, Any], hit: bool, error: Optional[dict] = None
+    ) -> StepResult:
+        """流程控制步骤的结果行（不跑工具；命中=pass / 未命中=skipped）。
+
+        ``error``（如条件求值失败）挂到该行，便于报告里定位分支为什么没命中。
+        """
+        return StepResult(
+            step_key=str(step["step_key"]),
+            seq=step.get("seq"),
+            type=str(step.get("type")),
+            status=STEP_PASS if hit else STEP_SKIPPED,
+            description=step.get("description", ""),
+            skipped_reason=None if hit else "条件分支未命中",
+            error=error,
+        )
+
     def _eval_step_conditions(self, step: Mapping[str, Any], ctx: ExecutionContext) -> bool:
         """步骤级前置条件：`pre_cond` / `when` / `if`。"""
         conds = step.get("pre_cond") or step.get("pre_conditions")

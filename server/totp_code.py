@@ -101,6 +101,18 @@ def seconds_remaining(*, at: float | None = None, period: int = DEFAULT_PERIOD) 
     return step - (int(moment) % step)
 
 
+def expires_at(*, at: float | None = None, period: int = DEFAULT_PERIOD) -> int:
+    """本步的**绝对失效时刻**（epoch 秒，= 下一个 period 边界）。
+
+    出网一律用绝对时刻而不是「剩余秒数」：剩余秒要客户端自己从收到那刻起倒计时，
+    网络延迟 + 客户端与服务器时钟不一致会越读越偏；绝对时刻让客户端用
+    ``expiresAt - now`` 直接算，且订阅回帧与后续推送携带**同一个** expiresAt。
+    """
+    moment = at if at is not None else time.time()
+    step = int(period)
+    return (int(moment) // step + 1) * step
+
+
 def parse_otpauth(uri: str) -> dict:
     """``otpauth://`` URI → 结构化字段（供存储层直接落库、UI 直接回填）。
 

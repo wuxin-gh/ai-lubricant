@@ -181,6 +181,20 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'net_start') return await handleNetStart(msg, sender);
   if (msg.cmd === 'net_get') return handleNetGet(msg, sender);
   if (msg.cmd === 'net_stop') return await handleNetStop(msg, sender);
+  // 凭据填充（agent 触发）：把 cmd 转给目标 tab 的 content script，由它自己把
+  // 值敲进 DOM 并回执。密码明文由扩展本地解析，2FA 码由服务端算好随 cmd 下传——
+  // 两者都只经「服务端→扩展→DOM」，绝不回传给模型。请求/响应式：等 content
+  // 的 sendResponse。
+  if (msg.cmd === 'fill_credential') {
+    const tabId = msg.tabId;
+    if (tabId === undefined || tabId === null) return { ok: false, error: 'no tabId for fill_credential' };
+    try {
+      const resp = await chrome.tabs.sendMessage(Number(tabId), msg);
+      return resp || { ok: false, error: 'no response from tab' };
+    } catch (e) {
+      return { ok: false, error: 'tab not reachable: ' + (e && e.message ? e.message : String(e)) };
+    }
+  }
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'switch') {
@@ -267,9 +281,12 @@ async function handleExtMessage(msg, sender) {
     return { ok: true };
   }
   // 身份验证器（TOTP）：同一已鉴权 WS 通道。与密码不同——密钥永不下发到本机，
-  // 本机只拿「当前码 + 剩余秒数」，所以**没有离线镜像**，连不上服务端就如实报错。
+  // 本机只拿「当前码 + 绝对失效时刻 expiresAt」，所以**没有离线镜像**，连不上服务端
+  // 就如实报错。数据入口是服务端推送（totp_push，订阅即推内存快照）。
   if (msg.cmd === 'totp_list' || msg.cmd === 'totp_get' || msg.cmd === 'totp_by_domain'
-      || msg.cmd === 'totp_save' || msg.cmd === 'totp_delete'
+      || msg.cmd === 'totp_save' || msg.cmd === 'totp_update' || msg.cmd === 'totp_delete'
+      || msg.cmd === 'totp_refresh_codes'
+      || msg.cmd === 'totp_subscribe' || msg.cmd === 'totp_unsubscribe'
       || msg.cmd === 'totp_import' || msg.cmd === 'totp_export') {
     return await sendTotpFrame(msg, sender);
   }
@@ -860,7 +877,7 @@ function failPendingPwdRequests(message) {
 }
 
 // --- 身份验证器（TOTP，经 WS 通道代理，reqId 多路复用） ---
-// 与 pwd 同形但**无离线镜像**：服务端回帧只含当前码（永不含密钥），本机没有可
+// 与 pwd 同形，但**无离线镜像**：服务端回帧只含当前码（永不含密钥），本机没有可
 // 离线生成码的材料，连不上服务端就如实报错。回帧全部一次性：投递后即摘映射。
 // ⚠ totp_save 帧含明文密钥：本段不得 console.log 任何 frame/data 内容。
 const _totpReqs = new Map(); // reqId -> target
@@ -889,11 +906,28 @@ function _assembleTotpFrame(msg) {
   if (msg.cmd === 'totp_list') {
     if (msg.domain) frame.domain = String(msg.domain);
   }
-  if (msg.cmd === 'totp_get' || msg.cmd === 'totp_delete') {
+  if (msg.cmd === 'totp_get' || msg.cmd === 'totp_delete' || msg.cmd === 'totp_update') {
     frame.id = msg.id;
+  }
+  if (msg.cmd === 'totp_update') {
+    // 编辑展示字段（**不含 secret**）：只传要改的字段，服务端按 id 定位、不新增行。
+    if (msg.issuer !== undefined) frame.issuer = String(msg.issuer || '');
+    if (msg.account !== undefined) frame.account = String(msg.account || '');
+    if (msg.label !== undefined) frame.label = String(msg.label || '');
+    if (msg.note !== undefined) frame.note = String(msg.note || '');
+    if (msg.url !== undefined) frame.url = String(msg.url || '');
+    if (msg.domains !== undefined) frame.domains = msg.domains;
   }
   if (msg.cmd === 'totp_by_domain') {
     frame.domain = String(msg.domain || '');
+  }
+  if (msg.cmd === 'totp_subscribe') {
+    // 订阅翻转推送：空 domain = 全部。服务端立即回一份快照 + 之后每次翻转推 totp_push。
+    frame.domain = String(msg.domain || '');
+  }
+  if (msg.cmd === 'totp_refresh_codes') {
+    // 只刷到期码：批量 id，服务端仅对这些 id 解密算码（列表常驻、不整表重画）。
+    frame.ids = Array.isArray(msg.ids) ? msg.ids.map(Number).filter(Number.isFinite) : [];
   }
   if (msg.cmd === 'totp_save') {
     // secret 可能是裸 base32 或整条 otpauth:// URI（服务端解析）。
@@ -992,6 +1026,12 @@ function sendTotpFrame(msg, sender) {
 }
 
 function forwardTotpFrame(data) {
+  // 服务端主动推的帧（totp_push，无 reqId）：扇给所有开着的验证器 popup。
+  // 这是**唯一的数据入口**——订阅后服务端立即推内存快照（首帧），此后每次翻转推新码。
+  if (data && data.type === 'totp_push' && !data.reqId) {
+    broadcastTotpPush(data);
+    return;
+  }
   const reqId = String(data.reqId || '');
   // _totpReqs 的值就是 target 本体（与 failPendingTotpRequests 同一约定）。
   const target = _totpReqs.get(reqId);
@@ -1000,7 +1040,7 @@ function forwardTotpFrame(data) {
   deliverTotpFrame(target, data);
 }
 
-// 在途 totp 请求断连收尾：无镜像可回退，只有错误帧一条路。
+// 在途 totp 请求断连收尾：无离线算码能力，只有错误帧一条路。
 function failPendingTotpRequests(message) {
   if (_totpReqs.size === 0 && _totpFrameQueue.length === 0) return;
   const entries = Array.from(_totpReqs.entries());
@@ -1069,16 +1109,28 @@ try {
 } catch (_) {}
 
 // 身份验证器 popup 通道（name='totp'）：与 pwd 同款长期 port（popup 无 sender.tab）。
+// _totpPorts 登记所有活着的服务端推送目标：服务端每次翻转推来的无 reqId 帧
+// （totp_push）要扇给每个开着的 popup，不能按 reqId 定向（那是一次性请求用的）。
+const _totpPorts = new Set();
 try {
   chrome.runtime.onConnect.addListener((port) => {
     if (!port || port.name !== 'totp') return;
+    _totpPorts.add(port);
     port.onMessage.addListener((msg) => {
       handleExtMessage(msg, { _totpPort: port }).then((resp) => {
         try { port.postMessage({ cmd: 'totp_ack', reqId: msg && msg.reqId, resp }); } catch (_) { /* popup 已关 */ }
       });
     });
+    port.onDisconnect.addListener(() => { _totpPorts.delete(port); });
   });
 } catch (_) {}
+
+// 服务端主动推的 totp 帧（无 reqId）：扇给所有开着的验证器 popup。
+function broadcastTotpPush(data) {
+  for (const port of _totpPorts) {
+    try { port.postMessage({ cmd: 'totp_frame', data }); } catch (_) { _totpPorts.delete(port); }
+  }
+}
 
 // 断连收尾：onclose 与 pong 判死（keepalive 强杀半开连接）共用。置 ws=null 后
 // 晚到的 onclose 会被 isCurrent() 幂等挡掉；返回被关闭的 socket 供调用方 close。

@@ -107,10 +107,10 @@ async def update_def(
     # 携带到新版本行（用户显式配的属性，版本推进必须延续，除非本次显式改）。
     _SQL = (
         "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, retry_on_reboot) "
-        "SELECT name, COALESCE($3, label), COALESCE($4, description), user_id, "
+        "SELECT name, COALESCE($2, label), COALESCE($3, description), user_id, "
         "       (SELECT MAX(version) FROM workflow_defs WHERE name = t.name "
-        "         AND user_id IS NOT DISTINCT FROM t.user_id) + 1, $5::jsonb, "
-        "       COALESCE($6, t.retry_on_reboot) "
+        "         AND user_id IS NOT DISTINCT FROM t.user_id) + 1, $4::jsonb, "
+        "       COALESCE($5, t.retry_on_reboot) "
         "FROM workflow_defs t WHERE t.id=$1 RETURNING *"
     )
     last_exc: Exception | None = None
@@ -120,7 +120,7 @@ async def update_def(
                 exists = await conn.fetchval("SELECT 1 FROM workflow_defs WHERE id=$1", def_id)
                 if not exists:
                     raise ValueError(f"workflow not found: {def_id}")
-                row = await conn.fetchrow(_SQL, def_id, None, label, description, payload, retry_on_reboot)
+                row = await conn.fetchrow(_SQL, def_id, label, description, payload, retry_on_reboot)
             return dict(row)
         except Exception as exc:  # noqa: BLE001 - 只对唯一冲突重试，其余照抛
             from asyncpg.exceptions import UniqueViolationError

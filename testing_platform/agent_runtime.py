@@ -152,9 +152,24 @@ def build_config(
 # ── 用例生成专用网关参数（一键生成工作流）────────────────────────────────────
 #: 生成用例用的网关 base_url / model / key —— 可用 ``TESTING_GEN_*`` 覆盖。
 #: 未配时回落平台网关（``DEFAULT_BASE_URL``）+ 调用方传入的 api_key（按项目解析）。
+#: **读取惰性化**（与 GRAPHIFY_VENV 同坑）：模块导入期固化会吃掉「先 import 后
+#: load_project_env()」的场景——测试里 monkeypatch.setenv 也改不动快照值。
 GEN_BASE_URL = os.environ.get("TESTING_GEN_BASE_URL", DEFAULT_BASE_URL)
 GEN_MODEL = os.environ.get("TESTING_GEN_MODEL", os.environ.get("TESTING_DSH_MODEL", "claude-sonnet-4-6"))
 GEN_API_KEY = os.environ.get("TESTING_GEN_API_KEY", "")
+
+
+def _gen_api_key() -> str:
+    """当前生效的生成密钥（环境优先，退回导入期快照）。"""
+    return os.environ.get("TESTING_GEN_API_KEY") or GEN_API_KEY
+
+
+def _gen_base_url() -> str:
+    return (os.environ.get("TESTING_GEN_BASE_URL") or GEN_BASE_URL).strip()
+
+
+def _gen_model() -> str:
+    return (os.environ.get("TESTING_GEN_MODEL") or os.environ.get("TESTING_DSH_MODEL") or GEN_MODEL).strip()
 
 
 class GenerationConfigError(DshRuntimeError):
@@ -177,15 +192,15 @@ def build_generation_config(
     解析不到且环境也没配 → 抛 :class:`GenerationConfigError`（生成需密钥，不静默）。
     ``cwd``：Agent 的工作目录（读仓库生成接口时设为**仓库快照目录**，让 Agent 能直接读代码）。
     """
-    key = (api_key or GEN_API_KEY or "").strip()
+    key = (api_key or _gen_api_key() or "").strip()
     if not key:
         raise GenerationConfigError(
             "生成需要模型密钥：请配置 TESTING_GEN_API_KEY，或确保项目创建者有可用 API Key"
         )
     cfg = DshConfig(
         api_key=key,
-        base_url=(base_url or GEN_BASE_URL).strip(),
-        model=(model or GEN_MODEL).strip(),
+        base_url=(base_url or _gen_base_url()).strip(),
+        model=(model or _gen_model()).strip(),
         mcp_url=mcp_url or DEFAULT_MCP_URL,
         mcp_token=mcp_token,
         cwd=cwd or DEFAULT_CWD,

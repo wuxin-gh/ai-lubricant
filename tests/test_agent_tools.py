@@ -339,8 +339,11 @@ async def test_web_execute_without_browser_mcp_returns_not_configured(ga_registr
 
 @pytest.mark.asyncio
 async def test_web_scan_missing_url_errors(ga_registry: ToolRegistry) -> None:
-    result = await ga_registry.execute("web", {"operation": "scan"})
+    # both the canonical name and the legacy alias must demand a url
+    result = await ga_registry.execute("web", {"operation": "read_page"})
     assert result["status"] == "error"
+    legacy = await ga_registry.execute("web", {"operation": "scan"})
+    assert legacy["status"] == "error"
 
 
 @pytest.mark.asyncio
@@ -353,7 +356,7 @@ async def test_web_scan_defaults_to_http_even_with_browser_mcp(
     monkeypatch.setattr(ga_registry, "_web_browser_scan", browser)
     ga_registry._browser_service = "browser-service"
 
-    result = await ga_registry.execute("web", {"operation": "scan", "url": "https://example.com"})
+    result = await ga_registry.execute("web", {"operation": "read_page", "url": "https://example.com"})
 
     assert result["source"] == "http"
     http.assert_awaited_once()
@@ -444,26 +447,97 @@ async def test_web_routes_every_browser_operation(ga_registry: ToolRegistry) -> 
         {"condition_js": "!!ok", "interval": 0.2, "switch_tab_id": "tab-7"},
     )
 
-    # 新 operation 名（watch_network/read_network/unwatch_network）路由到新 MCP 名
-    await ga_registry.execute("web", {"operation": "watch_network", "tab": "tab-7", "url_pattern": "/api"})
+    # 新 operation 名（watch_traffic/poll_traffic/unwatch_traffic）路由到
+    # browser_* MCP 名（MCP advertised 名未改，模型看不到这层）
+    await ga_registry.execute("web", {"operation": "watch_traffic", "tab": "tab-7", "url_pattern": "/api"})
     runtime.call_tool.assert_awaited_with(
         "dynamic-browser__browser_watch_network",
         {"tab_id": "tab-7", "url_pattern": "/api"},
     )
 
-    await ga_registry.execute("web", {"operation": "read_network", "tab": "tab-7"})
+    await ga_registry.execute("web", {"operation": "poll_traffic", "tab": "tab-7"})
     runtime.call_tool.assert_awaited_with("dynamic-browser__browser_read_network", {"tab_id": "tab-7"})
 
-    await ga_registry.execute("web", {"operation": "unwatch_network", "tab": "tab-7"})
+    await ga_registry.execute("web", {"operation": "unwatch_traffic", "tab": "tab-7"})
     runtime.call_tool.assert_awaited_with("dynamic-browser__browser_unwatch_network", {"tab_id": "tab-7"})
 
-    # 旧 operation 名仍作为 alias 路由到同一实现（向后兼容已装的旧版插件，
-    # method_names 仍是旧名 browser_network_*）
+    # 旧 operation 名（watch/read/unwatch_network、network_*）仍作为 alias 路由到
+    # 同一实现——历史提示词/已保存工作流不许断
     runtime.call_tool.reset_mock()
+    await ga_registry.execute("web", {"operation": "watch_network", "tab": "tab-7", "url_pattern": "/api"})
+    runtime.call_tool.assert_awaited_with(
+        "dynamic-browser__browser_watch_network",
+        {"tab_id": "tab-7", "url_pattern": "/api"},
+    )
+    await ga_registry.execute("web", {"operation": "read_network", "tab": "tab-7"})
+    runtime.call_tool.assert_awaited_with("dynamic-browser__browser_read_network", {"tab_id": "tab-7"})
+    await ga_registry.execute("web", {"operation": "unwatch_network", "tab": "tab-7"})
+    runtime.call_tool.assert_awaited_with("dynamic-browser__browser_unwatch_network", {"tab_id": "tab-7"})
     await ga_registry.execute("web", {"operation": "network_start", "tab": "tab-7", "url_pattern": "/api"})
     runtime.call_tool.assert_awaited_with(
         "dynamic-browser__browser_watch_network",
         {"tab_id": "tab-7", "url_pattern": "/api"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_web_routes_fill_credential(ga_registry: ToolRegistry) -> None:
+    """`web(fill_credential)` must reach the browser MCP's browser_fill_credential,
+    forwarding only the *intent* (kind/url/domain/account/selector) — never a value.
+    The credential is resolved server-side and typed into the page; the model only
+    ever gets a receipt back (asserted separately in test_cdp_backend_core)."""
+    runtime = type("Runtime", (), {})()
+    runtime.call_tool = AsyncMock(return_value={"status": "ok", "filled": True})
+    ga_registry.set_mcp_runtime(
+        runtime,
+        capability_index=[{
+            "service": "dynamic-browser",
+            "browser": True,
+            "method_names": ["browser_fill_credential", "browser_totp_code"],
+            "methods": [],
+        }],
+        browser_service="dynamic-browser",
+    )
+
+    await ga_registry.execute(
+        "web", {"operation": "fill_credential", "kind": "otp", "url": "https://x.test", "tab": "tab-7"}
+    )
+    runtime.call_tool.assert_awaited_with(
+        "dynamic-browser__browser_fill_credential",
+        {"kind": "otp", "url": "https://x.test", "tab_id": "tab-7"},
+    )
+
+    # password kind with account disambiguation — still no value in the forwarded args.
+    runtime.call_tool.reset_mock()
+    await ga_registry.execute(
+        "web",
+        {"operation": "fill_credential", "kind": "password", "domain": "github.com",
+         "account": "me@x.test", "tab": "tab-7"},
+    )
+    runtime.call_tool.assert_awaited_with(
+        "dynamic-browser__browser_fill_credential",
+        {"kind": "password", "domain": "github.com", "account": "me@x.test", "tab_id": "tab-7"},
+    )
+
+    # method-name tolerance: a browser MCP that advertises `fill_credential` (not the
+    # platform's `browser_fill_credential`) still resolves through the alias tuple.
+    runtime.call_tool.reset_mock()
+    ga_registry.set_mcp_runtime(
+        runtime,
+        capability_index=[{
+            "service": "dynamic-browser",
+            "browser": True,
+            "method_names": ["fill_credential"],
+            "methods": [],
+        }],
+        browser_service="dynamic-browser",
+    )
+    await ga_registry.execute(
+        "web", {"operation": "fill_credential", "kind": "otp", "url": "https://x.test", "tab": "tab-7"}
+    )
+    runtime.call_tool.assert_awaited_with(
+        "dynamic-browser__fill_credential",
+        {"kind": "otp", "url": "https://x.test", "tab_id": "tab-7"},
     )
 
 

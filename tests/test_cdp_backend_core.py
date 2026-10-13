@@ -115,6 +115,59 @@ def test_all_tab_targeted_tools_use_canonical_resolver(monkeypatch):
         assert "_extension_command(" in body or "_resolve_tab(" in body
 
 
+def test_resolve_session_implicit_falls_back_when_default_is_dead():
+    """隐式 resolve_session(None) 遇到 default 页已死时退到别的活跃页，而不是抛「未连接」。
+
+    这正是 duck.ai 收割报 ``浏览器 1 收割异常: ValueError: 会话ID … 未连接 · 43ms`` 的根因：
+    browser_open_tab 要经 default 页中继 chrome.tabs.create，而 default 恰好是刚关掉的
+    duck.ai 页时，在 resolve_session 直接抛 → open_tab 43ms 秒死 → duckai「换页重试」永远
+    开不出新页 → 归一 502。这里必须退到仍在线的另一页把 tab 开出来。
+    """
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    client = FakeClient()
+    driver.bind_client(client, driver.authenticate_client("secret"))
+    driver.ingest_message(json.dumps({"type": "tabs_update", "tabs": [
+        {"id": 1944576787, "url": "https://duck.ai/", "title": "duck"},
+        {"id": 42, "url": "https://other.test/", "title": "other"},
+    ]}), client)
+    ctx = driver.get_context("7")
+    # 把 default 指到那张 duck.ai 页，再模拟它被关掉/回收（mark_disconnected）。
+    ctx.default_session_id = "7:1944576787"
+    ctx.sessions["7:1944576787"].mark_disconnected()
+
+    # 隐式（不指名 session_id）：default 死了 → 退到仍活跃的 7:42，不抛。
+    resolved = driver.resolve_session(token="7")
+    assert resolved.id == "7:42"
+
+    # 显式指名死页：仍如实抛「未连接」，好让上层（duckai _harvest_on_page）走换页重试。
+    with pytest.raises(ValueError, match="未连接"):
+        driver.resolve_session("7:1944576787", token="7")
+
+
+def test_execute_js_does_not_hijack_active_tab_when_pinned_tab_is_dead():
+    """钉了具体页（ContextVar/实参）而该页已死时必须抛，不能静默劫持 active[0] 跑到别的页。
+
+    否则 duckai「钉死本次的页，杜绝串台」的契约被撕——收割到别的账号/站点的头。
+    """
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    client = FakeClient()
+    driver.bind_client(client, driver.authenticate_client("secret"))
+    driver.ingest_message(json.dumps({"type": "tabs_update", "tabs": [
+        {"id": 1944576787, "url": "https://duck.ai/", "title": "duck"},
+        {"id": 42, "url": "https://other.test/", "title": "other"},
+    ]}), client)
+    from mcp_builtin.cdp_bridge.TMWebDriver import current_session_id
+    ctx = driver.get_context("7")
+    ctx.sessions["7:1944576787"].mark_disconnected()
+    tok = current_session_id.set("7:1944576787")
+    try:
+        # 钉的死页 + 还有另一张活跃页：旧逻辑会静默用 active[0]（串台），新逻辑抛。
+        with pytest.raises(ValueError, match="未连接"):
+            driver.execute_js("return 1", token="7")
+    finally:
+        current_session_id.reset(tok)
+
+
 def test_same_token_rejects_second_active_connection():
     driver = TMWebDriver(clients=[client_row()], external_ws=True)
     config = driver.authenticate_client("secret")
@@ -218,6 +271,65 @@ def test_tool_wrapper_routes_token_to_client_id(monkeypatch):
         current_request_token.reset(request_token)
     # client_row 默认 instance_key="7" → 解析出的 client_id 为 "7"。
     assert result == {"ok": True, "client_id": "7"}
+
+
+def test_fill_credential_is_advertised_and_routed_to_the_content_script():
+    """The three extension layers of fill_credential must stay wired:
+    the plugin advertises `browser_fill_credential`, background.js forwards the
+    command to the tab, and content.js fills it in place (never returning the value)."""
+    advertised = {name: fn for name, fn, _desc, _params in cdp_bridge_plugin._TOOLS}
+    assert advertised.get("browser_fill_credential") == "browser_fill_credential"
+    assert "browser_fill_credential" in cdp_bridge_plugin._load_cdp_bridge_tools()
+
+    bridge_dir = Path(cdp_server.__file__).with_name("tmwd_cdp_bridge")
+    background = bridge_dir.joinpath("background.js").read_text(encoding="utf-8")
+    assert "msg.cmd === 'fill_credential'" in background
+    assert "chrome.tabs.sendMessage(Number(tabId), msg)" in background
+
+    content = bridge_dir.joinpath("content.js").read_text(encoding="utf-8")
+    assert "msg.cmd !== 'fill_credential'" in content
+    assert "function handleFillCredential" in content
+    assert "function findOtpField" in content
+    # the password value is resolved inside the extension from its own store
+    assert "sendPwdRequest('pwd_get'" in content
+
+
+def test_fill_credential_receipt_never_carries_a_secret():
+    """`build_fill_receipt` is the one gate between the extension and the model.
+
+    Even when the extension echoes back the value it typed (a code / a password),
+    no secret-shaped key may survive into the receipt the model sees. This is the
+    invariant that lets fill_credential run without an approval gate."""
+    secret_shaped = {
+        "ok": True, "filled": True,
+        # hostile: a buggy extension nests the value inside `field`
+        "field": {"id": "otp", "type": "tel", "value": "123456", "code": "123456"},
+        # hostile: the extension echoes the value it typed
+        "code": "123456", "password": "hunter2", "value": "123456",
+        "secret": "JBSWY3DPEHPK3PXP", "secret_enc": "deadbeef",
+    }
+    otp = cdp_server.build_fill_receipt("otp", {"issuer": "GitHub", "account": "me", "expiresAt": 1700000021}, secret_shaped)
+    assert otp["filled"] is True and otp["kind"] == "otp"
+    assert otp["entry"] == {"issuer": "GitHub", "account": "me"}
+    assert otp["expiresAt"] == 1700000021
+    # the field survives but its secret-shaped keys do not (recursive scrub)
+    assert otp["field"] == {"id": "otp", "type": "tel"}
+    for key in ("code", "password", "value", "secret", "secret_enc"):
+        assert key not in otp
+        assert key not in otp.get("field", {})
+
+    pwd = cdp_server.build_fill_receipt(
+        "password", {"username": "me@x.test", "domain": "x.test"}, secret_shaped)
+    assert pwd["filled"] is True and pwd["kind"] == "password"
+    assert pwd["entry"] == {"username": "me@x.test", "domain": "x.test"}
+    for key in ("code", "password", "value", "secret", "secret_enc"):
+        assert key not in pwd
+
+    # failure path: an error reason survives, still no secret.
+    fail = cdp_server.build_fill_receipt("otp", None, {"ok": False, "filled": False, "error": "tab not reachable", "code": "999999"})
+    assert fail["status"] == "error" and fail["filled"] is False
+    assert fail["reason"] == "tab not reachable"
+    assert "code" not in fail
 
 
 def test_extension_contract_authenticates_before_tabs_and_removes_legacy_token():

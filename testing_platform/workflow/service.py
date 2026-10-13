@@ -179,6 +179,21 @@ async def get_run(run_id: Any) -> TestWorkflowRun:
     return await _get_run(run_id)
 
 
+async def fail_run(run_id: Any, error: Any) -> TestWorkflowRun:
+    """运行失败收口：``status=failed`` + ``output.error``（错误**必须留档**）。
+
+    后台 Agent（``case.generate`` / ``transport.generate_from_repo``）的异常
+    不能只写日志——否则 run 永远停在 pending，前端轮询到超时也拿不到原因。
+    """
+    run = await _get_run(run_id)
+    run.status = "failed"
+    out = dict(run.output or {})
+    out["error"] = str(error)[:8000]
+    run.output = out
+    await run.save()
+    return run
+
+
 async def list_runs(
     *,
     workflow_def_id: Any = None,

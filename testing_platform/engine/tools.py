@@ -351,6 +351,13 @@ async def assert_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
 
 # ── 未实现步骤类型的 stub ───────────────────────────────────────
 #: 明确「不实现」的步骤类型 → 工具名（调用即报未注册，不静默降级）
+#: 流程控制步骤类型（01 §4.2 扩展：判断/跳出/结束场景）。
+#: **由执行器主循环直接解释**（区域栈 if/else_if/else/end_if + break/end_scenario），
+#: 不分发工具、不需要后置校验——命中与否决定后续步骤是否执行。
+CONTROL_FLOW_TYPES: frozenset[str] = frozenset(
+    {"if", "else_if", "else", "end_if", "break", "end_scenario"}
+)
+
 UNIMPLEMENTED_STEP_TYPES: dict[str, str] = {
     "page": "browser",
     "mobile": "device_control",
@@ -373,6 +380,14 @@ def resolve_tool_for_step(step: dict, registry: Optional[ToolRegistry] = None) -
     `custom` 类型取 `params.tool_ref`；`script` 类型需要方法注册表（骨架未接入）。
     """
     registry = registry or default_registry()
+    # 流程控制步骤由执行器主循环直接解释，不分发工具（执行器已在调用前短路，
+    # 这里兜底给出可读错误，防止误把控制流当普通步骤丢进工具注册表）。
+    if step.get("type") in CONTROL_FLOW_TYPES:
+        from .errors import StepParamsError
+
+        raise StepParamsError(
+            f"流程控制步骤 {step.get('type')!r} 由执行器解释，不应分发到工具"
+        )
     explicit_tool = step.get("tool")
     if explicit_tool and registry.has(str(explicit_tool)):
         return str(explicit_tool)
@@ -582,4 +597,5 @@ __all__ = [
     "agent_workflow_tool",
     "resolve_tool_for_step",
     "UNIMPLEMENTED_STEP_TYPES",
+    "CONTROL_FLOW_TYPES",
 ]

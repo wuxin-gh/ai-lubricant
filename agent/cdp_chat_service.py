@@ -17,7 +17,7 @@ grants 决定（绑定 principal 带该 cdp_client_id param 的 agent）。这�
 
 场景预置走 ``agent.scene_context``：建会话时把稳定身份键（client_id + tab_id）一次性
 写进 conversation system_prompt，后续轮次不再重写。当前页面 URL/标题是易变内容，
-不进提示词——模型需要时用 web operation=scan/tabs 现取，避免沿用上一轮的旧快照。
+不进提示词——模型需要时用 web operation=read_page/tabs 现取，避免沿用上一轮的旧快照。
 换标签页续聊时 ``_rebind_conv_scene`` 把场景段重绑到本轮所在标签页，避免模型照着
 一个已经关掉的 tab_id 操作。
 """
@@ -876,7 +876,7 @@ async def client_send_message(
     agent = await _require_client_agent(agent_ids, int(request.agent_id))
 
     # 场景由服务端按入参归一（client_id + tab_id 是稳定身份键），提示词只在建会话时
-    # 写一次；当前页面 URL/标题是易变内容，不进提示词，模型需要时用 web scan/tabs 现取。
+    # 写一次；当前页面 URL/标题是易变内容，不进提示词，模型需要时用 web read_page/tabs 现取。
     scene = scene_context.normalize(cdp={
         "client_id": client_id,
         "session_key": session_key,
@@ -959,7 +959,7 @@ async def client_send_message(
         raise HTTPException(status_code=409, detail="a task is already running for this conversation")
 
     # 用户消息只存用户真正说的话：页面 URL/标题不再前置进正文（那会把易变快照
-    # 写进历史，且下一轮就过期）。模型要当前页面时用 web operation=scan/tabs 现取。
+    # 写进历史，且下一轮就过期）。模型要当前页面时用 web operation=read_page/tabs 现取。
     user_msg = await conversation_store.add_message(conv_id, "user", request.content)
     assistant_msg = await conversation_store.add_message(conv_id, "assistant", "", status="streaming")
     assistant_msg_id = assistant_msg["id"]

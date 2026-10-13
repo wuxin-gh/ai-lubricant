@@ -62,16 +62,22 @@ NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_sess
 # The only cache keys a workflow may touch start with this prefix (the remark
 # in the editor states it; the store layer enforces it again at run time).
 CACHE_KEY_PREFIX = "wf:"
+# Input declaration types (入参类型): how the run panel renders the field and
+# how the typed value round-trips. ``account_list`` inputs are array-typed.
+INPUT_TYPES = ("string", "number", "boolean", "json", "array")
 # Launch-method kinds (启动方式): only ``cron`` is user-declared. ``manual``
 # (the UI run button) and ``agent`` (launched via workflow.run) are implicit —
 # always available, never stored, drawn as fixed nodes above「开始」.
 TRIGGER_KINDS = ("cron",)
 # Trigger param sources: how a trigger supplies the run's inputs.
-# ``custom`` = a static JSON value merged into $args; ``account_list`` = resolve
-# the credential account list matching a URL (metadata only, never passwords).
-TRIGGER_PARAM_SOURCES = ("custom", "account_list")
-# Failure action (结束→失败节点的操作类型).
-FAILURE_ACTIONS = ("none", "notify", "notify_retry_agent")
+# ``agent`` = the launching agent passes them (``value`` is a fallback for the
+# unattended cron fire); ``custom`` = a static JSON value merged into $args;
+# ``account_list`` = resolve the credential account list matching a URL
+# (metadata only, never passwords).
+TRIGGER_PARAM_SOURCES = ("agent", "custom", "account_list")
+# When the 结束 notification fires (通知时机). Failure retry is configured
+# separately (failure.agent_id), so notification timing lives only here now.
+NOTIFY_WHEN = ("success", "failed", "always")
 # Cap on a notification template (chars) — a runaway template is a bug, not data.
 MAX_NOTIFY_TEMPLATE_CHARS = 2000
 # Node fields the engine owns; everything else on a node is that kind's params.
@@ -376,11 +382,14 @@ def validate_inputs(defn: dict) -> dict[str, dict]:
     """Validate the declared inputs table; return it keyed by input key.
 
     ``inputs`` is optional (absent/empty = no declared inputs, ``$input.*`` is
-    then illegal). Each entry is just ``{key, note?}`` — a **declaration** of
-    what the workflow expects (the 入参说明 the 开始 node edits). How an input
-    is *supplied* lives on the trigger (``triggers[].params``), not here: the
-    same workflow can take its accounts from a cron sweep or a manual override
-    without duplicating the declaration.
+    then illegal). Each entry is ``{key, type?, note?}`` — a **declaration** of
+    what the workflow expects (the 入参说明 the 开始 node edits). ``type`` drives
+    how the run panel renders the field and how the value round-trips (a string
+    the user typed stays a string, a number stays a number).
+
+    How an input is *supplied* lives on the trigger (``triggers[].params``),
+    not here: the same workflow can take its accounts from a cron sweep or a
+    manual override without duplicating the declaration.
     """
     raw = defn.get("inputs")
     if raw is None:
@@ -403,7 +412,78 @@ def validate_inputs(defn: dict) -> dict[str, dict]:
                 f"input {key!r}: 'source' no longer exists here; how an input is supplied "
                 f"is configured on each 启动方式 (triggers[].params)"
             )
-        out[key] = {"key": key, "note": str(spec.get("note") or "")}
+        type_ = str(spec.get("type") or "string").strip().lower()
+        if type_ not in INPUT_TYPES:
+            raise WorkflowDefError(f"input {key!r}: unknown type {type_!r} (expected one of {INPUT_TYPES})")
+        out[key] = {"key": key, "type": type_, "note": str(spec.get("note") or "")}
+    return out
+
+
+def coerce_inputs(defn: dict, values: dict) -> dict:
+    """Coerce ``values`` against the declared inputs table, key by key.
+
+    The declaration's ``type`` is the contract: a ``number`` reaching the engine
+    as a string (cron JSON, an Agent passing ``"7"``) becomes an int/float, a
+    ``boolean`` becomes a real bool. Undeclared keys pass through untouched —
+    ``$args`` carries extra args — and missing keys are simply absent so the
+    launch method's own default still applies.
+
+    Raises :class:`WorkflowDefError` when a value genuinely can't be read as its
+    declared type (``"abc"`` for a number); that is a caller error, not a
+    default-worthy blank.
+    """
+    table = validate_inputs(defn)
+    out: dict[str, Any] = {}
+    for key, raw in values.items():
+        spec = table.get(key)
+        if spec is None:
+            out[key] = raw
+            continue
+        t = spec.get("type") or "string"
+        if raw is None:
+            # 显式 null 就是调用方给的值，原样保留（丢掉会让 $input.<key> 变成
+            # "missing field"，那是引用错误而不是意图）。
+            out[key] = None
+            continue
+        if t == "string":
+            out[key] = raw if isinstance(raw, str) else str(raw)
+        elif t == "number":
+            if isinstance(raw, bool):
+                raise WorkflowDefError(f"input {key!r}: expected a number, got a boolean")
+            if isinstance(raw, (int, float)):
+                out[key] = raw
+            else:
+                try:
+                    s = str(raw).strip()
+                    out[key] = int(s) if re.fullmatch(r"[+-]?\d+", s) else float(s)
+                except ValueError:
+                    raise WorkflowDefError(f"input {key!r}: expected a number, got {raw!r}") from None
+        elif t == "boolean":
+            if isinstance(raw, bool):
+                out[key] = raw
+            elif str(raw).strip().lower() in ("true", "1", "yes", "on"):
+                out[key] = True
+            elif str(raw).strip().lower() in ("false", "0", "no", "off"):
+                out[key] = False
+            else:
+                raise WorkflowDefError(f"input {key!r}: expected a boolean, got {raw!r}")
+        elif t == "json":
+            out[key] = raw
+        elif t == "array":
+            if isinstance(raw, list):
+                out[key] = raw
+            elif isinstance(raw, str):
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    raise WorkflowDefError(f"input {key!r}: expected a JSON array") from None
+                if not isinstance(parsed, list):
+                    raise WorkflowDefError(f"input {key!r}: expected a JSON array")
+                out[key] = parsed
+            else:
+                raise WorkflowDefError(f"input {key!r}: expected a JSON array, got {type(raw).__name__}")
+        else:  # unreachable — validate_inputs already rejected the type
+            out[key] = raw
     return out
 
 
@@ -416,7 +496,7 @@ def validate_triggers(defn: dict) -> list[dict]:
 
     Each entry: ``{id, kind: "cron", label?, cron, enabled?, params?}``
     - ``cron`` required
-    - ``params``: ``{source: "custom"|"account_list", ...}``
+    - ``params``: ``{source: "agent"|"custom"|"account_list", ...}``
       - ``account_list`` → ``url`` (whose site's accounts are resolved at fire
         time; metadata only, never passwords) + ``multiple`` (true = 整张图按账号
         扇出 N 遍，每条 run 的 ``$input.accounts`` = 单个账号；false = 一条 run，
@@ -468,6 +548,8 @@ def validate_triggers(defn: dict) -> list[dict]:
             norm_params["url"] = url
             norm_params["multiple"] = bool(params.get("multiple"))
         else:
+            # custom / agent：静态值（object）。agent 来源时它只是定时触发（无 agent）
+            # 的兜底——真被 Agent 启动时 Agent 传的 args 覆盖。
             value = params.get("value")
             if value is None:
                 value = {}
@@ -486,18 +568,20 @@ def validate_triggers(defn: dict) -> list[dict]:
 
 
 def validate_end_failure(defn: dict) -> tuple[dict, dict]:
-    """Validate the 结束 (end) and 失败 (failure) terminal configs; return them.
+    """Validate the 结束 (end) terminal config — success/failure handling merged.
 
-    ``end`` — what happens when the run finishes successfully (``ok``/``partial``):
-    ``{notify_template?, notify_channels?, notify_params?}``. Notification reuses
-    the platform's channels (``mc_notify_channels``) — the user multi-selects
-    which ones to deliver to; the template is the message body (supports the
+    ``end`` — the notification: ``{notify_template?, notify_channels?,
+    notify_when?, notify_params?}``. Notification reuses the platform's channels
+    (``mc_notify_channels``); ``notify_when`` decides when it fires —
+    ``success`` (ok/partial only) | ``failed`` (failed only) | ``always``
+    (default: both). The template is the message body (supports the
     ``{$workflow.*}``/``{$run.*}``/``{$failed.*}`` placeholders).
 
-    ``failure`` — what happens when the run fails: ``{action, agent_id?}``.
-    ``action`` ∈ ``none`` (do nothing) | ``notify`` (deliver the end notification)
-    | ``notify_retry_agent`` (notify + hand the failure context to an agent, which
-    investigates and decides whether to re-run — the workflow does not loop).
+    ``failure`` — the failure handling, merged into the end panel: only
+    ``{agent_id?}``. A non-null ``agent_id`` = hand the failure context to that
+    agent, which investigates and decides whether to re-run (the workflow does
+    not loop). Null/absent = no retry. The old ``action`` field is rejected —
+    notification timing lives in ``notify_when`` now.
     """
     end = defn.get("end")
     if end is None:
@@ -515,9 +599,13 @@ def validate_end_failure(defn: dict) -> tuple[dict, dict]:
     template = str(end.get("notify_template") or "")
     if len(template) > MAX_NOTIFY_TEMPLATE_CHARS:
         raise WorkflowDefError(f"end.notify_template too long (max {MAX_NOTIFY_TEMPLATE_CHARS} chars)")
+    notify_when = str(end.get("notify_when") or "always").strip().lower()
+    if notify_when not in NOTIFY_WHEN:
+        raise WorkflowDefError(f"end.notify_when must be one of {NOTIFY_WHEN}")
     end_norm = {
         "notify_template": template,
         "notify_channels": [str(c).strip() for c in channels if str(c).strip()],
+        "notify_when": notify_when,
         "notify_params": params if isinstance(params, dict) else {},
     }
 
@@ -526,16 +614,19 @@ def validate_end_failure(defn: dict) -> tuple[dict, dict]:
         failure = {}
     if not isinstance(failure, dict):
         raise WorkflowDefError("failure must be an object")
-    action = str(failure.get("action") or "none").strip().lower()
-    if action not in FAILURE_ACTIONS:
-        raise WorkflowDefError(f"failure.action must be one of {FAILURE_ACTIONS}")
+    if failure.get("action") is not None:
+        raise WorkflowDefError(
+            "failure.action no longer exists: whether to notify is decided by "
+            "end.notify_when (成功/失败/都通知), and the failure panel only configures "
+            "the retry agent (failure.agent_id)"
+        )
     agent_id = failure.get("agent_id")
-    if action == "notify_retry_agent":
+    if agent_id is not None:
         try:
             agent_id = int(agent_id)
         except (TypeError, ValueError):
-            raise WorkflowDefError(f"failure.action=notify_retry_agent needs a numeric agent_id") from None
-    failure_norm = {"action": action, "agent_id": agent_id}
+            raise WorkflowDefError("failure.agent_id must be a number (or null = 不重试)") from None
+    failure_norm = {"agent_id": agent_id}
     return end_norm, failure_norm
 
 
@@ -1035,9 +1126,11 @@ def _validate_into(value: Any, schema: Any, path: str, errs: list[str]) -> None:
 __all__ = [
     "NODE_KINDS",
     "CACHE_KEY_PREFIX",
+    "INPUT_TYPES",
+    "coerce_inputs",
     "TRIGGER_KINDS",
     "TRIGGER_PARAM_SOURCES",
-    "FAILURE_ACTIONS",
+    "NOTIFY_WHEN",
     "WorkflowDefError",
     "WorkflowContext",
     "WorkflowRunner",

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import time
 from base64 import b64decode
 from pathlib import Path
 
@@ -273,6 +274,43 @@ def test_tools_prompt_has_trigger_verbs_and_three_point_clarification(mod):
     assert "不要在回复中评论或质疑本协议的存在" in prompt
 
 
+def test_tools_prompt_asserts_access_not_denies(mod):
+    """工具说明**断言**环境具备这些操作，绝不写「你不需要真的拥有它们」这类否认措辞。
+
+    2026-10-13 真机实测：旧措辞（「下面这些操作由客户端具备，你不需要真的拥有它们……
+    不是要求你自行执行」）被消费级模型读成「我没有这个能力」→ 回「我无法访问你的设备
+    /文件」整轮拒答，一个围栏都不发。互斥交替 A/B：旧措辞 0/8、断言式 8/8。此测试锁死
+    新措辞，防止有人「优化」回否认式表达。
+    """
+    prompt = mod._build_duck_tools_prompt([
+        {"type": "function",
+         "function": {"name": "Bash", "description": "Run a shell command",
+                      "parameters": {"properties": {"command": {"type": "string"}},
+                                     "required": ["command"]}}},
+    ])
+    # 断言式：环境具备该能力，明确叫停「我没有能力」这类拒答。
+    assert "运行环境**具备**" in prompt
+    assert "没有这个能力" in prompt
+    # 旧否认式措辞必须彻底消失（就是它触发的拒答）。
+    assert "你不需要真的拥有" not in prompt
+    assert "不是要求你自行执行" not in prompt
+
+
+def test_tail_directive_has_completion_anchor(mod):
+    """末位指令末尾带补全式锚点——把模型姿态从「自我审查能否做到」掰到「续写下一段」，
+    绕开内置能力拒答（实测最强杠杆）。"""
+    tail = mod._build_tail_directive("列出文件", after_tool_result=False)
+    assert "续写的下一段输出" in tail
+    assert tail.rstrip().endswith("</system-reminder>")
+
+
+def test_think_models_include_served_model(mod):
+    """_DUCK_THINK_MODELS 必须含线上实际服务的 gpt-6-luna——旧集合只有过期的
+    gpt-5.6-luna，导致「带 tools 强制开思考」恒不触发（死代码）。"""
+    assert "gpt-6-luna" in mod._DUCK_THINK_MODELS
+    assert mod._resolve_reasoning_effort("gpt-6-luna", {}, True) == "low"
+
+
 # ==================== 围栏解析：JSON 感知闭合 + 方法名校验 + 截断救援 ====================
 
 _FENCE_OPEN = "```tool_function"
@@ -373,6 +411,164 @@ def test_stream_chat_declares_channel_parse_and_names(mod):
     src = inspect.getsource(mod.DuckAIChannel.stream_chat)
     assert '_known_tool_names(kwargs.get("tools"))' in src
     assert getattr(mod.DuckAIChannel, "TOOL_PARSE_IN_CHANNEL", False) is True
+
+
+# ==================== 围栏解析对齐 eaichat：真实帧 fixture 全量回放 ====================
+# 上一轮把 eaichat 的成熟解析器整套移植进 duckai（bare/markerless/XML/多调用/接缝/
+# 吞反引号/值内裸引号）。eaichat 的 fixtures/ 是现网抓下来的真实坏帧，直接灌进 duckai
+# 的解析器做全量断言——比手写单测更守得住，移植面一改就红。specs/ 自持、缺目录跳过。
+
+_FIXTURE_DIR = Path(__file__).resolve().parent.parent / "specs" / "fixtures" / "eaichat"
+
+
+def _fixture_files():
+    if not _FIXTURE_DIR.exists():
+        return []
+    out = []
+    for p in sorted(_FIXTURE_DIR.glob("*.json")):
+        try:
+            fx = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if fx.get("protocol") != "anthropic":
+            out.append(p)
+    return out
+
+
+def _assert_arguments(args_obj: dict, spec: dict):
+    for k, v in (spec.get("arguments_equals") or {}).items():
+        assert args_obj.get(k) == v, f"参数 {k}={args_obj.get(k)!r} 期望 {v!r}"
+    ec = spec.get("arguments_contains")
+    if ec:
+        blob = json.dumps(args_obj, ensure_ascii=False)
+        assert ec in blob, f"参数不含 {ec!r}: {blob[:200]}"
+    ek = spec.get("arguments_keys")
+    if ek:
+        assert set(args_obj) == set(ek), f"参数键 {sorted(args_obj)} 期望 {sorted(ek)}"
+
+
+@pytest.mark.parametrize("fx_path", _fixture_files(), ids=lambda p: p.stem)
+def test_eaichat_fixture_replays_through_duckai(mod, fx_path):
+    fx = json.loads(fx_path.read_text(encoding="utf-8"))
+    exp = fx.get("expect", {})
+    frames = [d["content"] for d in fx.get("deltas", []) if d.get("content")]
+    names = tuple(fx.get("tools") or ()) or ("Grep", "Bash", "Read", "Write", "Edit")
+    text, calls = _replay(mod, frames, names=names)
+
+    want = exp.get("tool_calls") or []
+    assert len(calls) == len(want), (
+        f"{fx_path.name}: 期望 {len(want)} 个调用，实际 {len(calls)}；正文={text[:120]!r}")
+    for got, spec in zip(calls, want):
+        fn = got.get("function") or {}
+        assert fn.get("name") == spec["name"], f"{fn.get('name')} != {spec['name']}"
+        _assert_arguments(json.loads(fn.get("arguments") or "{}"), spec)
+
+    if "text" in exp:
+        assert text == exp["text"], f"{fx_path.name}: 正文 {text!r} 期望 {exp['text']!r}"
+    if exp.get("text_contains"):
+        assert exp["text_contains"] in text, f"{fx_path.name}: 正文缺 {exp['text_contains']!r}"
+    # 切成功的调用，其参数内容绝不能又漏成正文（半截 JSON 垃圾）。
+    for spec in want:
+        ec = spec.get("arguments_contains")
+        if ec:
+            assert ec not in text, f"{fx_path.name}: 参数内容泄漏成正文 {ec!r}"
+
+
+# ==================== 移植原语的定向单测（fixture 之外，表意更直白）====================
+
+
+def test_bare_open_marker_without_backticks(mod):
+    """网关吞掉开标记前三个反引号 → 实发 'tool_function<LF>{...}<LF>```'，仍须切出调用。"""
+    block = 'tool_function\n{"name": "Grep", "arguments": {"pattern": "x"}}\n```'
+    text, calls = _replay(mod, [block], names=["Grep"])
+    assert len(calls) == 1 and calls[0]["function"]["name"] == "Grep"
+    assert "tool_function" not in text and '"name"' not in text
+
+
+def test_bare_open_marker_only_function_tail(mod):
+    """更狠一档：连 'tool' 都被吞，只剩 '_function{...}'。"""
+    block = '_function{"name": "Bash", "arguments": {"command": "ls"}}\n```'
+    text, calls = _replay(mod, [block], names=["Bash"])
+    assert len(calls) == 1 and calls[0]["function"]["name"] == "Bash"
+    assert "_function" not in text
+
+
+def test_markerless_only_json_and_close(mod):
+    """开标记整丢，只剩裸 JSON + 闭合围栏 → 启发式救援成调用。"""
+    block = '{"name": "Read", "arguments": {"file_path": "a.py"}}\n```'
+    text, calls = _replay(mod, [block], names=["Read"])
+    assert len(calls) == 1 and calls[0]["function"]["name"] == "Read"
+    assert '"name"' not in text
+
+
+def test_multi_calls_in_one_block(mod):
+    """一个块里并排多个 {...}：全部切出（旧实现只取第一个，第二个漏成正文）。"""
+    block = ('```tool_function\n'
+             '{"name": "Read", "arguments": {"file_path": "a"}}\n'
+             '{"name": "Glob", "arguments": {"pattern": "**/.env"}}\n```')
+    text, calls = _replay(mod, [block], names=["Read", "Glob"])
+    assert [c["function"]["name"] for c in calls] == ["Read", "Glob"]
+    assert text == ""
+
+
+def test_missing_outer_brace_rescued(mod):
+    """块内 JSON 外层少一个 }（deepseek 系实测）：闭标到位即接缝救援补回，不留半截正文。"""
+    block = '```tool_function\n{"name": "Bash", "arguments": {"command": "ls"}\n```'
+    text, calls = _replay(mod, [block], names=["Bash"])
+    assert len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"])["command"] == "ls"
+    assert '"name"' not in text
+
+
+def test_stray_quote_after_number(mod):
+    """数字后多一个裸引号（"offset": 788"}}）：_repair_stray_quotes 救回合法 JSON。"""
+    block = ('```tool_function\n{"name": "Read", "arguments": {"file_path": "t.py", '
+             '"limit": 60, "offset": 788"}}\n```')
+    text, calls = _replay(mod, [block], names=["Read"])
+    assert len(calls) == 1
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args["offset"] == 788 and args["file_path"] == "t.py"
+
+
+def test_adjacent_fences_join_backticks_absorbed(mod):
+    """两块紧挨着（闭标+开标同一串 6 反引号）：两块都切出、正文不留孤立反引号碎片。"""
+    a = '{"name": "Grep", "arguments": {"pattern": "one"}}'
+    b = '{"name": "Grep", "arguments": {"pattern": "two"}}'
+    block = f"```tool_function\n{a}\n``````tool_function\n{b}\n```"
+    text, calls = _replay(mod, [block], names=["Grep"])
+    assert len(calls) == 2
+    assert [json.loads(c["function"]["arguments"])["pattern"] for c in calls] == ["one", "two"]
+    assert "`" not in text and "tool_function" not in text
+
+
+def test_xml_invoke_form_parsed(mod):
+    """模型按 XML 标签形态发调用（deepseek/glm 系）→ 切出调用与参数。
+
+    标签串用拼接构造（不写字面 </>），避免被内容审查当成真标签。
+    """
+    block = "".join([
+        "<", "tool_calls>",
+        "<", 'invoke name="Read">',
+        "<", "parameter name=", '"file_path">', "a.py",
+        "<", "/parameter>", "<", "/invoke>",
+        "<", "/tool_calls>",
+    ])
+    text, calls = _replay(mod, [block], names=["Read"])
+    assert len(calls) == 1 and calls[0]["function"]["name"] == "Read"
+    assert json.loads(calls[0]["function"]["arguments"])["file_path"] == "a.py"
+    assert "invoke" not in text
+
+
+def test_xml_wrong_tag_name_stays_text(mod):
+    """只认 <tool_calls> 这对标签；<tool_function> 形态不是我们的协议 → 原样透传正文。"""
+    block = "".join([
+        "<", "tool_function>\n",
+        '{"name": "Read", "arguments": {"file_path": "a.py"}}\n',
+        "<", "/tool_function>",
+    ])
+    text, calls = _replay(mod, [block], names=["Read"])
+    assert calls == []
+    assert "tool_function" in text
 
 
 # ==================== 带 tools 强制开思考 ====================
@@ -552,4 +748,144 @@ def test_fetch_models_falls_back_to_builtin(mod):
     assert len(out) == len(mod._DUCK_MODELS)
     image = [x for x in out if x["id"] == "gpt-image-2"][0]
     assert image["output_modalities"] == ["image"]
+
+
+# ==================== 账号动作 refresh_headers（每 10 分钟到绑定浏览器取头） ====================
+
+
+class _BrowserP(_NetP):
+    """带浏览器门的替身：记录 run_js / 开页 / 关页调用，收割走真 _harvest_headers。"""
+
+    def __init__(self, resp=None, login_client_id="brA", **kw):
+        # _AutoP 默认给 vqd_hash 塞了值（那是手工模式判据）——浏览器替身必须清空，
+        # 否则 perform_action / _build_request_headers 会当手工模式直接跳过收割。
+        kw.setdefault("vqd_hash", "")
+        super().__init__(resp or _FakeResp(500, ""), **kw)
+        self.login_client_id = login_client_id
+        self.js_calls: list[str] = []
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+        self.default_set: list[str] = []
+        self.found_tab = ""  # 空 = 没有现成页，需我们开（用完要关）
+
+    async def list_clients(self):
+        return [{"client_id": "brA", "connected": True}, {"client_id": "brB", "connected": True}]
+
+    async def find_tab(self, client_id, url_contains=""):
+        return self.found_tab
+
+    async def set_default_tab(self, client_id, session_key):
+        self.default_set.append(f"{client_id}:{session_key}")
+
+    async def open_tab(self, client_id, url="", *, active=False):
+        self.opened.append(client_id)
+        return f"sk-{client_id}"
+
+    async def close_tab(self, client_id, tab_id=""):
+        self.closed.append(client_id)
+
+    async def run_js(self, client_id, code, *, tab_id=""):
+        self.js_calls.append(code[:40])
+        if "duckaiHdr || null" in code:  # _READ_HOOK_JS
+            return {"x-vqd-hash-1": "VQD-REAL", "x-fe-signals": "SIG-REAL",
+                    "x-fe-version": "VER", "x-ddg-journey-id": "J", "user-agent": "UA-X"}
+        if "__duckOrigFetch" in code and "window.fetch =" in code and "return {ok: true}" in code and "delete" not in code:
+            return {"ok": True}  # _INSTALL_HOOK_JS
+        return {"ok": True}
+
+
+def _clear_creds(mod):
+    mod._CREDS.clear()
+    mod._REFRESH_LOCKS.clear()
+
+
+def test_account_schema_declares_refresh_headers_action(mod):
+    """account_schema 必须声明 10 分钟一次的 refresh_headers 动作（调度真相源=spec）。"""
+    actions = {a["id"]: a for a in mod.DuckAIChannel.account_schema()["account_actions"]}
+    assert "refresh_headers" in actions
+    default = actions["refresh_headers"]["default"]
+    assert default["enabled"] is True
+    assert (default["frequency_unit"], default["frequency_value"]) == ("minutes", 10)
+    # 徽标字段要在 ACCOUNT_FIELDS 里，否则热更新 hasattr 守卫会跳过写回。
+    assert actions["refresh_headers"]["display"]["value_field"] == "last_headers_refresh"
+    assert "last_headers_refresh" in mod.DuckAIChannel.ACCOUNT_FIELDS
+
+
+def test_perform_action_harvests_for_bound_browser(mod):
+    """无缓存 → 到账号绑的那台浏览器收割，返回徽标字段。"""
+    _clear_creds(mod)
+    p = _BrowserP(login_client_id="brA")
+    out = _run(mod.DuckAIChannel.perform_action(p, "refresh_headers", {}, {}))
+    assert "取头" in out["last_headers_refresh"]
+    ent = mod._CREDS["brA"]
+    assert ent["vqd"] == "VQD-REAL" and ent["fe_signals"] == "SIG-REAL" and ent["ua"] == "UA-X"
+    assert ent["client_id"] == "brA"
+    assert p.opened == ["brA"] and p.closed == ["brA"]  # 自开的页用完即关
+
+
+def test_perform_action_skips_when_cache_still_fresh(mod):
+    """缓存剩余寿命够 → 不去页面打字（省一次真提交）。"""
+    _clear_creds(mod)
+    mod._CREDS["brA"] = {"vqd": "V", "fe_signals": "S", "ua": "U", "journey": "J",
+                         "fe_version": "", "client_id": "brA",
+                         "expires_at": time.time() + mod._CREDS_REFRESH_GRACE_SECONDS + 1}
+    p = _BrowserP(login_client_id="brA")
+    out = _run(mod.DuckAIChannel.perform_action(p, "refresh_headers", {}, {}))
+    assert out == {}
+    assert p.js_calls == [] and p.opened == []
+
+
+def test_perform_action_skips_manual_mode(mod):
+    """手工模式（账号粘了 vqd_hash）没有浏览器可取 → 跳过，不报错。"""
+    _clear_creds(mod)
+    p = _BrowserP(login_client_id="brA", vqd_hash="MANUAL")
+    assert _run(mod.DuckAIChannel.perform_action(p, "refresh_headers", {}, {})) == {}
+    assert p.js_calls == []
+
+
+def test_perform_action_unknown_id_raises(mod):
+    p = _BrowserP(login_client_id="brA")
+    with pytest.raises(ValueError):
+        _run(mod.DuckAIChannel.perform_action(p, "checkin", {}, {}))
+
+
+def test_refresh_creds_now_bypasses_cache(mod):
+    """_refresh_creds_now 必收割（不看缓存是否还新）——定时取头与失效自愈用这条。"""
+    _clear_creds(mod)
+    mod._CREDS["brA"] = {"vqd": "OLD", "fe_signals": "S", "ua": "U", "journey": "J",
+                         "fe_version": "", "client_id": "brA",
+                         "expires_at": time.time() + 9999}
+    p = _BrowserP(login_client_id="brA")
+    ent = _run(mod._refresh_creds_now(p))
+    assert ent["vqd"] == "VQD-REAL"  # 覆盖掉 OLD
+    assert mod._CREDS["brA"]["vqd"] == "VQD-REAL"
+
+
+def test_get_creds_uses_only_bound_browser(mod):
+    """账号=浏览器：取头只用绑定的 brB，绝不落到别的在线浏览器（混浏览器必 418）。"""
+    _clear_creds(mod)
+    p = _BrowserP(login_client_id="brB")
+    ent = _run(mod._get_creds(p))
+    assert ent["client_id"] == "brB"
+    assert p.opened == ["brB"] and p.closed == ["brB"]
+
+
+def test_get_creds_unbound_browser_offline_raises_502(mod):
+    """绑的浏览器不在线 → 502 带原因，不静默换一台（换=换指纹）。"""
+    _clear_creds(mod)
+    p = _BrowserP(login_client_id="brZ")
+    with pytest.raises(Exception) as ei:
+        _run(mod._get_creds(p))
+    assert getattr(ei.value, "status_code", None) == 502
+    assert "不在线" in str(ei.value.detail)
+
+
+def test_reuses_existing_tab_without_closing(mod):
+    """复用用户自己开着的 duck.ai 页：只摘钩子，不关页。"""
+    _clear_creds(mod)
+    p = _BrowserP(login_client_id="brA")
+    p.found_tab = "sk-user"
+    _run(mod.DuckAIChannel.perform_action(p, "refresh_headers", {}, {}))
+    assert p.opened == [] and p.closed == []
+    assert p.default_set == ["brA:sk-user"]
 

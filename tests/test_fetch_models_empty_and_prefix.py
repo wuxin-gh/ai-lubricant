@@ -603,3 +603,135 @@ def test_fetch_upstream_models_all_disabled_reports_disabled_not_init_failure(mo
         asyncio.run(ModelClientPool.fetch_provider_upstream_models("prov"))
     assert exc.value.status_code == 400
     assert "已全部禁用" in exc.value.detail
+
+
+# ------------------- 需求 5：拉列表回报所用账号 + 「重新获取」锁定同一账号 -------------------
+
+
+def _pin_pool(provider_by_username):
+    """每个 username 对应一个可 fetch_upstream_model_list 的 provider 替身。"""
+    clients = []
+    for username, provider in provider_by_username.items():
+        clients.append(type("C", (), {
+            "username": username,
+            "disabled": False,
+            "provider": provider,
+        })())
+    return _real_pool(clients)
+
+
+def _patch_no_existing_models(monkeypatch):
+    async def list_provider_models(cls, provider=None):
+        return []
+
+    monkeypatch.setattr(rate_limiter.PostgresClient, "list_provider_models", classmethod(list_provider_models))
+
+
+def test_fetch_upstream_models_reports_account_used(monkeypatch):
+    """不锁账号时按池轮询挑号，响应必须回读实际用的 username（前端要显示是哪个账号拉的）。"""
+
+    class _Provider:
+        _last_fetch_models_error = ""
+
+        def __init__(self, name):
+            self.username = name
+            self.calls = 0
+
+        def is_init(self):
+            return True
+
+        async def fetch_upstream_model_list(self):
+            self.calls += 1
+            return [{"id": "openai/gpt-4o"}]
+
+    a = _Provider("a")
+    b = _Provider("b")
+    pool = _pin_pool({"a": a, "b": b})
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
+    _patch_no_existing_models(monkeypatch)
+
+    result = asyncio.run(ModelClientPool.fetch_provider_upstream_models("prov"))
+    # 轮询首个命中 a；username 随响应返回，前端据此显示 + 重新获取回传。
+    assert result["account"] == "a"
+    assert a.calls == 1 and b.calls == 0
+
+
+def test_fetch_upstream_models_pinned_account_is_used_not_rotated(monkeypatch):
+    """「重新获取」传 account → 必须只用这个账号，即使轮询本来会挑到别的号。"""
+
+    class _Provider:
+        _last_fetch_models_error = ""
+
+        def __init__(self, name):
+            self.username = name
+            self.calls = 0
+
+        def is_init(self):
+            return True
+
+        async def fetch_upstream_model_list(self):
+            self.calls += 1
+            return [{"id": "openai/gpt-4o"}]
+
+    a = _Provider("a")
+    b = _Provider("b")
+    pool = _pin_pool({"a": a, "b": b})
+    # 先把轮询指针推到 b 上，证明锁定生效不是「碰巧轮到」。
+    pool._current_index = 1
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
+    _patch_no_existing_models(monkeypatch)
+
+    result = asyncio.run(ModelClientPool.fetch_provider_upstream_models("prov", "a"))
+    assert result["account"] == "a"
+    assert a.calls == 1 and b.calls == 0
+
+
+def test_fetch_upstream_models_pinned_unknown_account_raises(monkeypatch):
+    """锁定的账号在渠道下不存在 → 直接报错，不静默换成别的号（否则显示的账号名与数据不符）。"""
+
+    class _Provider:
+        _last_fetch_models_error = ""
+
+        def is_init(self):
+            return True
+
+        async def fetch_upstream_model_list(self):
+            return [{"id": "m"}]
+
+    pool = _pin_pool({"a": _Provider()})
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(ModelClientPool.fetch_provider_upstream_models("prov", "ghost"))
+    assert exc.value.status_code == 400
+    assert "ghost" in exc.value.detail
+
+
+def test_fetch_upstream_models_pinned_uninit_failure_raises_503(monkeypatch):
+    """锁定的账号初始化不起来 → 503 点名该账号，不换号兜底。"""
+
+    class _Provider:
+        _last_fetch_models_error = ""
+
+        def __init__(self):
+            self.init_calls = 0
+
+        def is_init(self):
+            return False
+
+        async def init_auth(self, _force):
+            self.init_calls += 1
+            raise RuntimeError("登录失败")
+
+        async def fetch_upstream_model_list(self):
+            return [{"id": "m"}]
+
+    p = _Provider()
+    pool = _pin_pool({"a": p})
+    monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(ModelClientPool.fetch_provider_upstream_models("prov", "a"))
+    assert exc.value.status_code == 503
+    assert "a" in exc.value.detail
+    assert p.init_calls == 1

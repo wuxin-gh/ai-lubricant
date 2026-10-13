@@ -358,12 +358,13 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
 
     async def run_web(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
         await self._ensure_mcp()
-        operation = str(params.get("operation") or "scan").strip().lower()
+        operation = str(params.get("operation") or "read_page").strip().lower()
 
-        # scan without a tab: plain HTTP — no browser and no MCP needed. Every
-        # other operation (and scan with a tab) goes through the browser MCP.
-        if operation == "scan" and not str(params.get("tab") or "").strip():
-            return await self._http_scan(params)
+        # read_page (legacy op name: scan) without a tab: plain HTTP — no browser and
+        # no MCP needed. Every other operation (and read_page with a tab) goes through
+        # the browser MCP.
+        if operation in ("read_page", "scan") and not str(params.get("tab") or "").strip():
+            return await self._http_scan(params, operation=operation)
 
         entry = self._browser_entry
         if entry is None:
@@ -394,8 +395,8 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
             result.setdefault("operation", operation)
         return result
 
-    async def _http_scan(self, params: dict) -> Any:
-        """scan without a browser: aiohttp fetch + semantic text extraction."""
+    async def _http_scan(self, params: dict, *, operation: str = "read_page") -> Any:
+        """read_page without a browser: aiohttp fetch + semantic text extraction."""
         import html as html_mod
         import re
 
@@ -403,7 +404,7 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
 
         url = str(params.get("url") or "").strip()
         if not url.lower().startswith(("http://", "https://")):
-            raise RuntimeError(f"web step scan: bad URL {url!r}")
+            raise RuntimeError(f"web step read_page: bad URL {url!r}")
         max_chars = int(params.get("max_chars") or 8000)
         timeout = int(params.get("timeout") or 20)
         session_timeout = aiohttp.ClientTimeout(total=timeout)
@@ -425,7 +426,7 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\s*\n\s*", "\n", text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        return {"status": "ok", "operation": "scan", "url": url, "title": title[:200],
+        return {"status": "ok", "operation": operation, "url": url, "title": title[:200],
                 "content": text[:max_chars], "chars": min(len(text), max_chars),
                 "truncated": len(text) > max_chars}
 

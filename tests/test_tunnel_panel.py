@@ -345,3 +345,32 @@ def test_sdk_refresh_surfaces_panel_message_on_401(monkeypatch):
             assert "HTTP 401" in str(e)
 
     asyncio.run(run())
+
+
+# ── chmlfrp 隧道名(面板只允许字母/数字/下划线) ──────────────────────────────
+
+
+def test_chmlfrp_default_tunnel_name_has_no_hyphen():
+    """默认名不能带连字符,否则面板必拒「隧道名不符合规范」。"""
+    import re
+    import uuid as _uuid
+
+    bid = str(_uuid.UUID("b51e1f36-bd27-422b-86a9-b36f8044c6ae"))
+    name = f"mc_{bid.replace('-', '')}"
+    assert name == "mc_b51e1f36bd27422b86a9b36f8044c6ae"
+    assert re.match(r"^[A-Za-z0-9_]+$", name)
+
+
+def test_chmlfrp_tunnel_name_validation_matches_panel():
+    from user_platform.tunnel_service import (
+        TunnelServiceError, _validate_chmlfrp_tunnel_name,
+    )
+
+    assert _validate_chmlfrp_tunnel_name("aaaa") == "aaaa"
+    assert _validate_chmlfrp_tunnel_name("my_tunnel_1") == "my_tunnel_1"
+    with pytest.raises(TunnelServiceError):
+        _validate_chmlfrp_tunnel_name("my-tunnel")   # hyphen
+    with pytest.raises(TunnelServiceError):
+        _validate_chmlfrp_tunnel_name("a.b")         # dot
+    with pytest.raises(TunnelServiceError):
+        _validate_chmlfrp_tunnel_name("")

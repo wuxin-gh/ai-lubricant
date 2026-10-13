@@ -3658,6 +3658,18 @@ async def _validate_model_groups(groups: dict):
                 if metadata_model not in real_model_ids:
                     raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_model '{metadata_model}' 不是有效的真实模型")
             group["metadata_model"] = metadata_model
+        metadata_mode_raw = group.get("metadata_mode")
+        if metadata_mode_raw is not None:
+            if not isinstance(metadata_mode_raw, str):
+                raise HTTPException(status_code=400, detail=f"模型组 '{group_name}' metadata_mode 必须是字符串")
+            import model_catalog
+            mode = metadata_mode_raw.strip().lower()
+            if mode and mode not in model_catalog.GROUP_METADATA_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"模型组 '{group_name}' metadata_mode '{metadata_mode_raw}' 非法，只能是 {'/'.join(model_catalog.GROUP_METADATA_MODES)}",
+                )
+            group["metadata_mode"] = mode
         _sanitize_model_group_provider_filters(group, group_name)
         _validate_model_group_schemes(group, group_name)
 
@@ -3837,6 +3849,75 @@ async def delete_model_group(name: str, token: str = Header(None, alias="Authori
     return {"ok": True}
 
 
+@router.post("/model-groups/effective-metadata")
+async def preview_group_effective_metadata(data: dict, token: str = Header(None, alias="Authorization")):
+    """按「取值模式」计算自定义模型对外暴露的元数据（供管理端详情弹框预览/查看当前值）。
+
+    接受草稿片段：members（未给时按 name 回源已保存组的激活方案成员）、metadata_model、
+    metadata_mode。返回聚合后的 effective 元数据、参与计算的成员明细与基准成员 id，
+    使弹框在保存前也能看到「最大/最小/平均/指定模型」四种模式下的具体值。
+    """
+    await _require_admin(token)
+    import model_catalog
+
+    payload = data or {}
+    metadata_model = str(payload.get("metadata_model") or "").strip()
+    metadata_mode = payload.get("metadata_mode")
+    members = payload.get("models")
+    if not isinstance(members, list) or not [m for m in members if isinstance(m, str) and m.strip()]:
+        name = str(payload.get("name") or "").strip()
+        group = await PostgresClient.get_model_group(name) if name else None
+        if not group:
+            raise HTTPException(status_code=400, detail="缺少 members，且无法按 name 回源已保存组")
+        members = list(group.get("models") or [])
+        if metadata_mode is None:
+            metadata_mode = group.get("metadata_mode")
+        if not metadata_model:
+            metadata_model = str(group.get("metadata_model") or "").strip()
+    members = [m.strip() for m in members if isinstance(m, str) and m.strip()]
+
+    snapshot = model_catalog.current_snapshot()
+    metadata = {model_id: _mutable_metadata(record) for model_id, record in snapshot.metadata.items()}
+    default = dict(snapshot.default or {})
+    mode = model_catalog.normalize_group_metadata_mode(metadata_mode, metadata_model)
+    effective = model_catalog.compute_group_metadata(members, metadata_model, metadata_mode, metadata, default)
+
+    member_rows = []
+    for member in members:
+        record = metadata.get(member)
+        member_rows.append({
+            "model_id": member,
+            "has_metadata": record is not None,
+            "max_tokens": (record or {}).get("max_tokens"),
+            "max_context_tokens": (record or {}).get("max_context_tokens"),
+        })
+    base_id = None
+    # model 模式命中指定模型时基准即它；否则（含 model 未命中的回落）按 max_tokens 最小者。
+    if mode == "model" and metadata_model in metadata:
+        base_id = metadata_model
+    else:
+        candidates = [m for m in members if m in metadata]
+        if candidates:
+            base_id = min(candidates, key=lambda mid: model_catalog._effective_max_tokens(metadata[mid], default))
+        if mode == "model":
+            mode = "min"
+
+    return {
+        "name": str(payload.get("name") or "").strip(),
+        "metadata_mode": mode,
+        "metadata_model": metadata_model,
+        "base_model_id": base_id,
+        "members": member_rows,
+        "effective": effective or {},
+    }
+
+
+def _mutable_metadata(value):
+    """把 snapshot 里冻结的 mappingproxy 递归还原成可变 dict/list（供 JSON 序列化）。"""
+    from model_metadata import _mutable
+    return _mutable(value)
+
+
 @router.put("/model-routing")
 async def update_model_routing(data: dict, token: str = Header(None, alias="Authorization")):
     await _require_admin(token)
@@ -3869,6 +3950,7 @@ async def update_model_routing(data: dict, token: str = Header(None, alias="Auth
             "backup_model_group": backup_name,
             "response_model": (str(group.get("response_model")) if group.get("response_model") is not None else existing_group.get("response_model", "")).strip(),
             "metadata_model": (str(group.get("metadata_model")) if group.get("metadata_model") is not None else existing_group.get("metadata_model", "")).strip(),
+            "metadata_mode": (str(group.get("metadata_mode")) if group.get("metadata_mode") is not None else existing_group.get("metadata_mode", "")).strip().lower(),
             "schemes": group.get("schemes") if group.get("schemes") is not None else existing_group.get("schemes", []),
             "active_scheme": group.get("active_scheme") if group.get("active_scheme") is not None else existing_group.get("active_scheme", ""),
         }
@@ -6992,16 +7074,31 @@ async def refresh_provider_models(name: str, authorization: Optional[str] = Head
 
 
 @router.get("/providers/{name}/upstream-models")
-async def get_provider_upstream_models(name: str, authorization: Optional[str] = Header(None)):
+async def get_provider_upstream_models(name: str, account: Optional[str] = None, authorization: Optional[str] = Header(None)):
     """获取渠道上游全量模型列表，用于管理白名单。
 
     每行同时返回 model_id（套改写规则后的短名）与 raw_model_id（原始上游名），
     前端按开关在两者间切换显示，无需重新拉取上游。
+
+    ``account`` 非空 = 「重新获取」时复用上一次显示的那个账号，不轮换到别的号。
+    响应里的 ``account`` 是本次实际用的账号 username，``account_display`` 是其显示名
+    （备注 price_remark 优先，否则 username）。
     """
     await _require_admin(authorization)
     if not await _ensure_provider_runtime(name):
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
-    return {"ok": True, **await ModelClientPool.fetch_provider_upstream_models(name)}
+    data = await ModelClientPool.fetch_provider_upstream_models(name, account or "")
+    username = str(data.get("account") or "").strip()
+    if username:
+        try:
+            cfg = await _read_provider_config(name)
+            data["account_display"] = _account_display_name(next(
+                (a for a in (cfg.get("accounts") or []) if isinstance(a, dict) and str(a.get("username") or "").strip() == username),
+                None,
+            )) or username
+        except Exception:
+            data["account_display"] = username
+    return {"ok": True, **data}
 
 
 @router.post("/providers/{name}/health-check")

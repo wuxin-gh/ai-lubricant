@@ -739,3 +739,138 @@ def test_pg_result_writer_writes_step_rows():
     assert step_params[7] == "[201]"          # actual JSONB
     assert step_params[8] == "null"           # diff JSONB（全过）
     assert step_params[9] == 5                # duration_ms
+
+
+# ── 流程控制步骤（01 §4.2 扩展：if/else_if/else/end_if/break/end_scenario）──
+def _cf_scenario(steps, local_vars=None):
+    return {"id": "SCN-CF", "code": "SCN-CF", "local_vars": local_vars or {}, "steps": steps}
+
+
+CF_STEPS = [
+    {"step_key": "cond", "seq": 10, "type": "if", "params": {"condition": "{{local.flag}}"}},
+    {"step_key": "then_hit", "seq": 20, "type": "request",
+     "params": {"method": "GET", "url": "/then"},
+     "post_checks": [{"type": "status_code", "expected": 200}]},
+    {"step_key": "else_open", "seq": 30, "type": "else"},
+    {"step_key": "else_hit", "seq": 40, "type": "request",
+     "params": {"method": "GET", "url": "/else"},
+     "post_checks": [{"type": "status_code", "expected": 200}]},
+    {"step_key": "cond_end", "seq": 50, "type": "end_if"},
+    {"step_key": "tail", "seq": 60, "type": "request",
+     "params": {"method": "GET", "url": "/tail"},
+     "post_checks": [{"type": "status_code", "expected": 200}]},
+]
+
+
+def test_control_flow_if_true_runs_then_branch():
+    """if 命中 → then 分支执行、else 分支跳过、end_if 闭合后恢复正常。"""
+    fake = FakeHttp()
+    scenario = _cf_scenario(CF_STEPS, {"flag": True})
+    executor = make_executor(DictScenarioLoader({"SCN-CF": scenario}), fake)
+
+    result = run(executor.execute("SCN-CF", ExecutionContext()))
+
+    assert result.status == STATUS_PASS
+    by_key = {s.step_key: s.status for s in result.steps}
+    assert by_key["cond"] == STEP_PASS                       # if 自身：命中=pass
+    assert by_key["then_hit"] == STEP_PASS
+    assert by_key["else_open"] == STEP_SKIPPED               # else 帧：未接管
+    assert by_key["else_hit"] == STEP_SKIPPED
+    assert by_key["cond_end"] == STEP_PASS                   # end_if 结构闭合
+    assert by_key["tail"] == STEP_PASS                       # 块外步骤照常执行
+
+
+def test_control_flow_if_false_takes_else_branch():
+    """if 未命中 → then 跳过、else 分支执行。"""
+    fake = FakeHttp()
+    scenario = _cf_scenario(CF_STEPS, {"flag": False})
+    executor = make_executor(DictScenarioLoader({"SCN-CF": scenario}), fake)
+
+    result = run(executor.execute("SCN-CF", ExecutionContext()))
+
+    by_key = {s.step_key: s.status for s in result.steps}
+    assert by_key["cond"] == STEP_SKIPPED
+    assert by_key["then_hit"] == STEP_SKIPPED
+    assert by_key["else_hit"] == STEP_PASS
+    assert by_key["tail"] == STEP_PASS
+    assert result.status == STATUS_PASS
+
+
+def test_control_flow_else_if_fallthrough_and_break():
+    """else_if 链：前面命中则后续 else_if/else 全跳；break 跳到 end_if。"""
+    steps = [
+        {"step_key": "i", "seq": 10, "type": "if", "params": {"condition": "{{local.n}} == 1"}},
+        {"step_key": "b1", "seq": 20, "type": "request", "params": {"method": "GET", "url": "/one"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "ei", "seq": 30, "type": "else_if", "params": {"condition": "{{local.n}} == 2"}},
+        {"step_key": "b2", "seq": 40, "type": "request", "params": {"method": "GET", "url": "/two"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "brk", "seq": 50, "type": "break"},
+        {"step_key": "b3", "seq": 60, "type": "request", "params": {"method": "GET", "url": "/after-break"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "ei2", "seq": 70, "type": "else_if", "params": {"condition": "{{local.n}} == 2"}},
+        {"step_key": "b4", "seq": 80, "type": "request", "params": {"method": "GET", "url": "/skipped"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "en", "seq": 90, "type": "end_if"},
+        {"step_key": "tail", "seq": 100, "type": "request", "params": {"method": "GET", "url": "/tail"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+    ]
+    fake = FakeHttp()
+    scenario = _cf_scenario(steps, {"n": 2})
+    executor = make_executor(DictScenarioLoader({"SCN-CF": scenario}), fake)
+
+    result = run(executor.execute("SCN-CF", ExecutionContext()))
+
+    by_key = {s.step_key: s.status for s in result.steps}
+    assert by_key["b1"] == STEP_SKIPPED          # n==1 不成立
+    assert by_key["ei"] == STEP_PASS             # n==2 命中 else_if
+    assert by_key["b2"] == STEP_PASS
+    assert by_key["b3"] == STEP_SKIPPED          # break 跳过块内剩余
+    assert by_key["ei2"] == STEP_SKIPPED         # 已有命中分支
+    assert by_key["b4"] == STEP_SKIPPED
+    assert by_key["en"] == STEP_PASS
+    assert by_key["tail"] == STEP_PASS           # end_if 之后照常
+    assert result.status == STATUS_PASS
+
+
+def test_control_flow_end_scenario_stops_early():
+    """end_scenario：立即结束场景，后续步骤不执行，场景判 pass + early_exit。"""
+    steps = [
+        {"step_key": "a", "seq": 10, "type": "request", "params": {"method": "GET", "url": "/a"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "stop", "seq": 20, "type": "end_scenario", "params": {"reason": "提前收尾"}},
+        {"step_key": "b", "seq": 30, "type": "request", "params": {"method": "GET", "url": "/b"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+    ]
+    fake = FakeHttp()
+    scenario = _cf_scenario(steps)
+    executor = make_executor(DictScenarioLoader({"SCN-CF": scenario}), fake)
+
+    result = run(executor.execute("SCN-CF", ExecutionContext()))
+
+    assert [s.step_key for s in result.steps] == ["a", "stop"]
+    assert result.status == STATUS_PASS
+    assert result.early_exit and result.early_exit["after"] == "stop"
+
+
+def test_control_flow_condition_error_skips_branch_and_reports():
+    """if 条件引用未定义变量 → 分支未命中（不炸主循环），错误挂在控制步骤上。"""
+    steps = [
+        {"step_key": "i", "seq": 10, "type": "if", "params": {"condition": "{{local.ghost}} == 1"}},
+        {"step_key": "a", "seq": 20, "type": "request", "params": {"method": "GET", "url": "/a"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+        {"step_key": "e", "seq": 30, "type": "end_if"},
+        {"step_key": "t", "seq": 40, "type": "request", "params": {"method": "GET", "url": "/t"},
+         "post_checks": [{"type": "status_code", "expected": 200}]},
+    ]
+    fake = FakeHttp()
+    scenario = _cf_scenario(steps)
+    executor = make_executor(DictScenarioLoader({"SCN-CF": scenario}), fake)
+
+    result = run(executor.execute("SCN-CF", ExecutionContext()))
+
+    by_key = {s.step_key: s for s in result.steps}
+    assert by_key["i"].status == STEP_SKIPPED
+    assert by_key["i"].error is not None                     # 求值错误可见（不静默）
+    assert by_key["a"].status == STEP_SKIPPED
+    assert by_key["t"].status == STEP_PASS

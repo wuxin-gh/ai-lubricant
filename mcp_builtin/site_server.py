@@ -95,10 +95,21 @@ class SiteServer:
 
     @staticmethod
     async def default_tab(client_id: str) -> str:
-        """取该 client 的常驻 tab；没有就开一个（about:blank）。"""
+        """取该 client 的常驻 tab；没有/已死就开一个（about:blank）。
+
+        常驻 tab 可能被用户关掉或被 Chrome 回收，``_DEFAULT_TABS`` 里的记号就过期了。
+        必须校验它还活着（``list_tabs`` 只列活跃页）——否则 run_js 钉到一张死页上，
+        execute_js 会如实抛「未连接」（不再静默劫持别的 tab），没带 tab_id 的调用方
+        就会无端失败。死了就当没有，重开一个常驻页。
+        """
         sk = _DEFAULT_TABS.get(client_id)
         if sk:
-            return sk
+            try:
+                if sk in await SiteServer.list_tabs(client_id):
+                    return sk
+            except Exception as exc:  # noqa: BLE001 - 列举失败不挡，回落按「记号过期」重开
+                logger.debug(f"[site-server] default_tab 校验 {sk} 失败: {exc}")
+            _DEFAULT_TABS.pop(client_id, None)
         return await SiteServer.open_tab(client_id, "about:blank", as_default=True)
 
     @staticmethod

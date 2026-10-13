@@ -19,6 +19,8 @@ PostgresClient。归属模型一致（owner_user_id 由已鉴权调用方解析�
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import Any
 
 from browser_password_crypto import decrypt_password, encrypt_password
@@ -26,8 +28,8 @@ from totp_code import (
     DEFAULT_ALGORITHM,
     DEFAULT_DIGITS,
     DEFAULT_PERIOD,
+    expires_at,
     normalize_secret,
-    seconds_remaining,
     totp_code,
 )
 
@@ -84,6 +86,53 @@ def _norm_domains(value: Any) -> list[str]:
     return out[:MAX_DOMAINS]
 
 
+# 域名/主机名清洗：去端口、去路径、去 scheme（导入文件里可能整条 URI 误当域名）。
+_HOST_CLEAN_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?([^/?#]*)")
+
+
+def _clean_host(value: str) -> str:
+    """任意形态的「站点」→ 裸主机名（小写、去端口/路径/scheme/点前缀）。"""
+    text = _HOST_CLEAN_RE.match(str(value or "").strip().lower())
+    host = (text.group(1) if text else "").strip()
+    host = host.split(":", 1)[0].split("/", 1)[0].split("@")[-1]
+    return host.lstrip(".").strip()
+
+
+def host_matches_domains(host: str, domains: list[str]) -> bool:
+    """主机名与关联网站的**智能匹配**（本站页签 + agent 取码共用一条口径）。
+
+    ``domains`` 里既有真实域名（``github.com``），也有导入/扫码时以 issuer 兜底的
+    **站点名**（``google`` / ``dgn cloud``——含空格，显然不是域名）。精确等值对
+    ``accounts.google.com`` 永远 False，等于把数据藏起来。规则：
+      - 主机名或其父域与条目**精确相等**（``www.github.com`` 匹配 ``github.com``）；
+      - 条目是「合法域形状」（无空格、含点）且为主机名的**后缀**（``gitlab.com``
+        匹配 ``my.gitlab.com``，但 ``bad.example.com`` 不匹配 ``example.com``）；
+      - 条目是**单 token 站点名**（无空格无点）时按 token 匹配主机名的首段或任一
+        段（``accounts.google.com`` 匹配 ``google``）；
+      - 条目含空格（``dgn cloud``）：任一 token 命中主机名段即算（宽松兜底，
+        agent 取码宁可多回一条让用户选，也不能取不到）。
+    """
+    clean = _clean_host(host)
+    if not clean:
+        return False
+    host_parts = clean.split(".")
+    for raw in domains or []:
+        d = _clean_host(str(raw))
+        if not d:
+            continue
+        if d == clean or clean.endswith("." + d):
+            return True
+        has_space = " " in str(raw).strip()
+        looks_like_domain = "." in d and " " not in d
+        if looks_like_domain and clean.endswith(d) and clean.rsplit(d, 1)[0].endswith("."):
+            return True
+        tokens = d.split() if has_space else ([d] if "." not in d else [])
+        for tok in tokens:
+            if tok and tok in host_parts:
+                return True
+    return False
+
+
 def _row_to_meta(row: Any) -> dict:
     """行 → 列表/回执 meta。**恒不含** secret_enc（明文密钥无任何出口）。"""
     domains = row.get("domains")
@@ -134,25 +183,67 @@ async def count_credentials(owner_user_id: str) -> int:
 
 
 async def list_credentials(owner_user_id: str, domain: str | None = None) -> list[dict]:
-    """列 meta。``domain`` 非空时只回关联了该域名的条目（弹窗「本站」页签用）。"""
-    args: list[Any] = [str(owner_user_id)]
-    where = ["owner_user_id=$1"]
-    normalized = str(domain or "").strip().lower()
-    if normalized:
-        args.append(normalized)
-        where.append(f"${len(args)} = ANY(COALESCE(domains, ARRAY[]::text[]))")
+    """列 meta。``domain`` 非空时只回关联了该域名的条目（弹窗「本站」页签用）。
+
+    域名匹配不是简单等值：``domains`` 里既可能存真实域名（``github.com``），也可能
+    是导入/扫码时由 issuer 兜底的**站点名**（``google`` / ``dgn cloud``）——精确
+    ``= ANY()`` 会永远匹配不上 ``accounts.google.com`` 这种真实主机名。故按 owner
+    取全量（配额上限 300 行）后在 Python 侧用 :func:`host_matches_domains` 过滤。
+    """
+    normalized = _clean_host(domain)
     pool = _pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"SELECT {_META_COLUMNS} FROM totp_credentials "
-            f"WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT {LIST_LIMIT}",
-            *args,
+            f"WHERE owner_user_id=$1 ORDER BY updated_at DESC LIMIT {LIST_LIMIT}",
+            str(owner_user_id),
         )
-    return [_row_to_meta(dict(r)) for r in rows]
+    metas = [_row_to_meta(dict(r)) for r in rows]
+    if not normalized:
+        return metas
+    return [m for m in metas if host_matches_domains(normalized, m.get("domains") or [])]
+
+
+async def list_with_codes(owner_user_id: str, domain: str | None = None) -> list[dict]:
+    """列 meta + **当前码 + 绝对失效时刻**（一次取表、同一时刻算码）。
+
+    取代旧 ``list_credentials`` + 逐条 ``get_credential`` 的 N+1。这里回完整 meta
+    （站点/账号/备注/关联网站）+ ``code`` + ``expiresAt``（**epoch 秒**，本步的
+    绝对翻转时刻，非剩余秒数——见 :func:`totp_code.expires_at`）。
+
+    ``domain`` 非空时按 :func:`host_matches_domains` 过滤（「本站」页签）。
+    回帧永不含密钥。
+    """
+    normalized = _clean_host(domain)
+    pool = _pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT {_META_COLUMNS}, secret_enc FROM totp_credentials "
+            "WHERE owner_user_id=$1 "
+            f"ORDER BY updated_at DESC LIMIT {LIST_LIMIT}",
+            str(owner_user_id),
+        )
+    moment = time.time()  # 一次取好：全表多码共享同一 now，跨期不错位
+    out: list[dict] = []
+    for r in rows:
+        row = dict(r)
+        meta = _row_to_meta(row)
+        if normalized and not host_matches_domains(normalized, meta.get("domains") or []):
+            continue
+        period = int(row.get("period") or DEFAULT_PERIOD)
+        secret = decrypt_password(row["secret_enc"])
+        code = totp_code(
+            secret, at=moment,
+            digits=int(row.get("digits") or DEFAULT_DIGITS),
+            period=period,
+            algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
+        )
+        out.append({**meta, "code": code, "expiresAt": expires_at(at=moment, period=period)})
+    return out
 
 
 async def get_credential(owner_user_id: str, entry_id: int) -> dict | None:
-    """取单条 meta + **当前验证码**（不回密钥）。缺失/越权返回 None（无 oracle）。"""
+    """取单条 meta + **当前验证码 + 绝对失效时刻**（不回密钥）。缺失/越权返回 None。"""
     pool = _pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -164,44 +255,55 @@ async def get_credential(owner_user_id: str, entry_id: int) -> dict | None:
         return None
     row = dict(row)
     meta = _row_to_meta(row)
-    code, remaining = _current_code(row)
-    return {**meta, "code": code, "secondsRemaining": remaining}
+    code, expires = _current_code(row)
+    return {**meta, "code": code, "expiresAt": expires}
 
 
-def _current_code(row: dict) -> tuple[str, int]:
-    """解密（仅内存瞬时）→ 算当前码 + 剩余秒。密钥不外传。"""
+def _current_code(row: dict, at: float | None = None) -> tuple[str, int]:
+    """解密（仅内存瞬时）→ 算当前码 + 绝对失效时刻（epoch 秒）。密钥不外传。
+
+    ⚠ ``at`` 必须一次取好传给两边：码与失效时刻若各取一次 ``time.time()``，跨期瞬间
+    会出现「码是上一期的、时刻已是新一期」的错位——正是读秒看着不准的直接原因。
+    """
+    moment = at if at is not None else time.time()
+    period = int(row.get("period") or DEFAULT_PERIOD)
     secret = decrypt_password(row["secret_enc"])
     code = totp_code(
         secret,
+        at=moment,
         digits=int(row.get("digits") or DEFAULT_DIGITS),
-        period=int(row.get("period") or DEFAULT_PERIOD),
+        period=period,
         algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
     )
-    return code, seconds_remaining(period=int(row.get("period") or DEFAULT_PERIOD))
+    return code, expires_at(at=moment, period=period)
 
 
 async def find_by_domain(owner_user_id: str, domain: str) -> list[dict]:
     """按站点取全部验证码（agent 自动填 2FA 的入口）。回 meta + code。
 
-    域名归一小写；空域名直接回空列表（不猜、不兜底取第一条）。
+    域名归一小写；空域名直接回空列表（不猜、不兜底取第一条）。匹配口径与
+    ``list_credentials`` 一致（见 :func:`host_matches_domains`）——按 owner 取全量
+    再 Python 侧过滤，否则站点名兜底的条目永远匹配不上真实主机名。
     """
-    normalized = str(domain or "").strip().lower()
+    normalized = _clean_host(domain)
     if not normalized:
         return []
     pool = _pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"SELECT {_META_COLUMNS}, secret_enc FROM totp_credentials "
-            "WHERE owner_user_id=$1 AND $2 = ANY(COALESCE(domains, ARRAY[]::text[])) "
+            "WHERE owner_user_id=$1 "
             f"ORDER BY updated_at DESC LIMIT {LIST_LIMIT}",
-            str(owner_user_id), normalized,
+            str(owner_user_id),
         )
     out: list[dict] = []
     for r in rows:
         row = dict(r)
         meta = _row_to_meta(row)
-        code, remaining = _current_code(row)
-        out.append({**meta, "code": code, "secondsRemaining": remaining})
+        if not host_matches_domains(normalized, meta.get("domains") or []):
+            continue
+        code, expires = _current_code(row)
+        out.append({**meta, "code": code, "expiresAt": expires})
     return out
 
 

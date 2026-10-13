@@ -364,6 +364,58 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_test_env_var_env      ON mc_test_env_variable(env_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_project ON mc_test_custom_tool(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_ver_tool ON mc_test_custom_tool_version(tool_id)",
+    # ── 接口管理（Apifox 式一等实体；design §15.4 的接口侧）──────────
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_api_folder (
+        id         UUID PRIMARY KEY,
+        project_id UUID NOT NULL,
+        parent_id  UUID REFERENCES mc_test_api_folder(id) ON DELETE CASCADE,
+        name       VARCHAR(128) NOT NULL,
+        "order"    INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mc_test_api (
+        id             UUID PRIMARY KEY,
+        project_id     UUID NOT NULL,
+        code           VARCHAR(64),                 -- API-0001（可读句柄，非唯一标识；身份是 id）
+        folder_id      UUID REFERENCES mc_test_api_folder(id) ON DELETE SET NULL,  -- → 目录（删目录归根）
+        name           VARCHAR(256) NOT NULL,
+        method         VARCHAR(8)   NOT NULL,
+        path           VARCHAR(512) NOT NULL,
+        protocol       VARCHAR(8)   NOT NULL DEFAULT 'http',  -- http|ws|grpc
+        status         VARCHAR(32)  NOT NULL DEFAULT 'designing',
+        description    TEXT,
+        tags           JSONB NOT NULL DEFAULT '[]'::jsonb,
+        owner_id       UUID,
+        priority       VARCHAR(8),
+        "order"        INTEGER NOT NULL DEFAULT 0,
+        params         JSONB NOT NULL DEFAULT '[]'::jsonb,   -- 结构说明（非具体值）
+        headers        JSONB NOT NULL DEFAULT '[]'::jsonb,   -- 结构说明
+        body_type      VARCHAR(32)  NOT NULL DEFAULT 'none',
+        request_body   JSONB NOT NULL DEFAULT '{}'::jsonb,   -- 结构说明（schema 树 + 示例）
+        responses      JSONB NOT NULL DEFAULT '[]'::jsonb,   -- 多响应结构说明
+        requirement_id UUID,
+        version_id     UUID,                        -- → 发布版本（与生产环境一致；后续跟踪）
+        source         VARCHAR(32)  NOT NULL DEFAULT 'manual', -- manual|openapi|repo_scan|ai
+        source_ref     JSONB NOT NULL DEFAULT '{}'::jsonb,
+        version        INTEGER NOT NULL DEFAULT 1,
+        created_by     UUID,
+        created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+        updated_by     UUID,
+        updated_at     TIMESTAMPTZ  NOT NULL DEFAULT now()
+        -- 身份 = id（UUID），不用 code 做唯一键（用户定版：引用走接口 id）
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_test_api_project  ON mc_test_api(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_folder   ON mc_test_api(folder_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_method   ON mc_test_api(project_id, method)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_status   ON mc_test_api(project_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_ver      ON mc_test_api(version_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_folder_project ON mc_test_api_folder(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_api_folder_parent  ON mc_test_api_folder(parent_id)",
 ]
 
 #: ``mc_test_tag.category`` 枚举（§1 固定四类，design §15.3 决策 1）
@@ -426,7 +478,7 @@ SCENARIO_STATUSES: tuple[str, ...] = (
     "archived",
 )
 
-#: ``mc_test_scenario_step.type`` 步骤类型（§4.2）
+#: ``mc_test_scenario_step.type`` 步骤类型（§4.2 + 流程控制扩展）
 STEP_TYPES: tuple[str, ...] = (
     "request",
     "page",
@@ -442,6 +494,13 @@ STEP_TYPES: tuple[str, ...] = (
     "ai_judge",
     "agent_action",
     "agent_workflow",
+    # 流程控制（executor 区域栈解释：判断/跳出/结束场景，无工具、无 post_checks）。
+    "if",
+    "else_if",
+    "else",
+    "end_if",
+    "break",
+    "end_scenario",
 )
 
 #: ``mc_test_change_record.entity_type`` 枚举（design §15.12）
@@ -457,12 +516,51 @@ CHANGE_ENTITY_TYPES: tuple[str, ...] = (
     "requirement",
     "task",
     "transport",
+    "api",
     "dataset",
     "environment",
 )
 
 #: ``mc_test_transport.kind`` 枚举（design §15.4）
 TRANSPORT_KINDS: tuple[str, ...] = ("http", "ws")
+
+#: ``mc_test_api.status`` 状态机（对齐 Apifox「接口状态」；与场景/用例的 draft/active 区分）
+API_STATUSES: tuple[str, ...] = (
+    "designing",
+    "developing",
+    "testing",
+    "done",
+    "deprecated",
+)
+
+#: ``mc_test_api.method`` 枚举（HTTP 方法；OpenAPI 全集）
+API_METHODS: tuple[str, ...] = (
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "HEAD",
+    "OPTIONS",
+)
+
+#: ``mc_test_api.protocol`` 枚举
+API_PROTOCOLS: tuple[str, ...] = ("http", "ws", "grpc")
+
+#: ``mc_test_api.body_type`` 枚举（请求体类型）
+API_BODY_TYPES: tuple[str, ...] = (
+    "none",
+    "json",
+    "form-data",
+    "x-www-form-urlencoded",
+    "raw",
+    "xml",
+    "binary",
+    "graphql",
+)
+
+#: ``mc_test_api.source`` 枚举（接口从哪来）
+API_SOURCES: tuple[str, ...] = ("manual", "openapi", "repo_scan", "ai")
 
 #: ``mc_test_transport.status`` 状态机（design §15.4；沿用场景式生命周期）
 TRANSPORT_STATUSES: tuple[str, ...] = (
@@ -784,6 +882,108 @@ class TestTransport(Model):
         table = "mc_test_transport"
         unique_together = (("project_id", "code"),)
         indexes = (("project_id",), ("module",))
+
+
+class TestApiFolder(Model):
+    """接口目录树（mc_test_api_folder）——可嵌套分组（对齐 Apifox「目录」）。
+
+    ``parent_id`` 自引用（null = 根目录）；``order`` 是同级排序。
+    删除目录**级联删除子目录**，但接口（``mc_test_api.folder_id``）走
+    SET NULL 归根——目录只是视图组织，删目录不动接口本体。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    project_id = fields.UUIDField()
+    # 自引用父：Python 属性是 ``parent``（FK 关系对象），DB 列名经
+    # source_field 锁定为 ``parent_id`` —— 同 TestEnvironment.parent 的 idiom。
+    parent = fields.ForeignKeyField(
+        "testing_platform.TestApiFolder",
+        related_name="children",
+        null=True,
+        on_delete=fields.CASCADE,
+        source_field="parent_id",
+    )
+    name = fields.CharField(max_length=128)
+    order = fields.IntField(default=0)  # 同级排序（拖拽整理）
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_api_folder"
+        indexes = (("project_id",), ("parent_id",))
+
+
+class TestApi(Model):
+    """接口（mc_test_api）——Apifox 式一等实体：**一份完整接口文档**。
+
+    与 ``mc_test_transport`` 的分工（用户定版，2026-10-13）：
+
+    * **接口 = 文档实体**：method/path/params/headers/body/responses 全是
+      **结构说明**（schema：有哪些字段、类型、必填、说明、示例），**不是具体值**
+      ——具体数据属用例/场景的输入。
+    * **连接配置**（base_url/鉴权/公共头/路径替换）= 归**环境**管，接口不存。
+
+    **身份是 ``id``（UUID），不是 ``code``**——code（API-0001）只是可读句柄，
+    不做唯一键（版本关联后同一逻辑接口可跨版本出现多条）。所有引用
+    （场景/用例）一律指向 ``id``。
+
+    ``version_id`` 指向发布版本（与生产环境一致）；当前**不自动关联**
+    （哪个是线上版本未定），先落列，后续跟踪。
+    """
+
+    __test__ = False
+
+    id = fields.UUIDField(pk=True)
+    project_id = fields.UUIDField()
+    code = fields.CharField(max_length=64, null=True)  # API-0001（可读句柄，非唯一标识）
+    # Python 属性是 ``folder``（FK 关系对象），DB 列名经 source_field 锁定为 folder_id。
+    # 删目录 → 接口归根（SET NULL），不级联删接口。
+    folder = fields.ForeignKeyField(
+        "testing_platform.TestApiFolder",
+        related_name="apis",
+        null=True,
+        on_delete=fields.SET_NULL,
+        source_field="folder_id",
+    )
+    name = fields.CharField(max_length=256)
+    method = fields.CharField(max_length=8)  # GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS
+    path = fields.CharField(max_length=512)  # /api/v1/orders/{id}
+    protocol = fields.CharField(max_length=8, default="http")  # http|ws|grpc
+    status = fields.CharField(max_length=32, default="designing")  # API_STATUSES
+    description = fields.TextField(null=True)  # 说明/备注（同一字段，不分两栏）
+    tags = fields.JSONField(default=list)
+    owner_id = fields.UUIDField(null=True)  # 责任人/维护人
+    priority = fields.CharField(max_length=8, null=True)  # P0-P3
+    order = fields.IntField(default=0)  # 目录内排序
+    # ↓ 结构说明（非具体值）：字段名/类型/必填/说明/示例/default
+    params = fields.JSONField(default=list)  # [{name,in(query|path|cookie),type,required,...}]
+    headers = fields.JSONField(default=list)  # [{name,type,required,...}]
+    body_type = fields.CharField(max_length=32, default="none")  # API_BODY_TYPES
+    request_body = fields.JSONField(default=dict)  # schema 树 + 示例
+    responses = fields.JSONField(default=list)  # [{status_code,name,content_type,schema,example}]
+    requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（主脊）
+    version_id = fields.UUIDField(null=True)  # → 发布版本（暂不自动关联，后续跟踪）
+    source = fields.CharField(max_length=32, default="manual")  # API_SOURCES
+    source_ref = fields.JSONField(default=dict)  # {spec?, operationId?, file?, line?}
+    version = fields.IntField(default=1)  # 行版本（变更门 +1，走 change_record）
+    created_by = fields.UUIDField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_by = fields.UUIDField(null=True)  # 最后更新人
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        app = "testing_platform"
+        table = "mc_test_api"
+        # 身份 = id；code 不做唯一键（版本关联后同一接口可跨版本多条）
+        indexes = (
+            ("project_id",),
+            ("project_id", "method"),
+            ("project_id", "status"),
+            ("version_id",),
+        )
 
 
 class TestMethodModule(Model):

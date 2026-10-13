@@ -1527,7 +1527,11 @@ class BaseProvider(ABC):
                         idx = buffer.find(b'\n\n')
                         event = buffer[:idx + 2].decode('utf-8')
                         # 只有非纯注释事件才算「有进展」；keep-alive 注释不重置计时。
-                        if stall_timeout > 0 and not self.is_sse_comment_only(event):
+                        # 心跳类 SSE 事件（event: HEARTBEAT data: {} 等）同样不算——
+                        # 2026-10-12 实证：IMA 每 ~6s 发一次 HEARTBEAT（带 event 行，
+                        # is_sse_comment_only 认不出），把停滞看门狗无限重置，联网搜索/
+                        # 思考期 200s+ 客户端只能干等（渠道配置的 timeout 形同虚设）。
+                        if stall_timeout > 0 and not self._is_progress_event(event):
                             last_event_at = time.monotonic()
                         yield event
                         buffer = buffer[idx + 2:]
@@ -1559,6 +1563,30 @@ class BaseProvider(ABC):
             if not stripped.startswith(":"):
                 return False
         return has_line
+
+    # 心跳/保活类 SSE 事件名（各渠道通用；渠道可覆写 _heartbeat_event_names 扩充）。
+    _HEARTBEAT_EVENTS = ("HEARTBEAT", "HEART_BEAT", "PING", "KEEPALIVE", "KEEP_ALIVE")
+
+    @classmethod
+    def _heartbeat_event_names(cls) -> tuple:
+        return cls._HEARTBEAT_EVENTS
+
+    @classmethod
+    def _is_progress_event(cls, event_str: str) -> bool:
+        """该 SSE 事件是否代表「上游真的在产出」。
+
+        纯注释（``: ping``）与心跳事件（``event: HEARTBEAT data: {}``）都算无进展——
+        它们只能证明连接活着，不能证明模型在出内容。停滞看门狗按本方法计时，
+        这样渠道配置的 timeout 才能真正约束「搜索/思考期干等」（心跳刷不掉）。
+        """
+        if cls.is_sse_comment_only(event_str):
+            return False
+        for line in event_str.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("event:"):
+                name = stripped[6:].strip().upper()
+                return name not in cls._heartbeat_event_names()
+        return True  # 没有 event 行的非注释帧（裸 data）按有进展算
 
     @staticmethod
     def openai_sse_completed(event_str: str) -> bool:

@@ -57,6 +57,23 @@ _DNS_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 # plain TOML-safe identifiers, no quotes/whitespace/control characters.
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,128}$")
 
+# ChmlFrp tunnel names: the panel is stricter than frpc's TOML names — it
+# accepts ONLY letters, digits and underscore (实测报「隧道名不符合规范，仅允许
+# 字母、数字和下划线」). Validate here so the user gets the error before the
+# panel call, and so the default/generated name conforms too.
+_CHMLFRP_TUNNEL_NAME = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def _validate_chmlfrp_tunnel_name(value: str) -> str:
+    """Strip + validate a ChmlFrp tunnel name against the panel's rule."""
+    name = (value or "").strip()
+    if not _CHMLFRP_TUNNEL_NAME.match(name):
+        raise TunnelServiceError(
+            "invalid_argument",
+            "隧道名仅允许字母、数字和下划线(ChmlFrp 面板限制),最多 64 字符",
+        )
+    return name
+
 
 class TunnelServiceError(Exception):
     def __init__(self, code: str, message: str):
@@ -553,7 +570,9 @@ async def create_binding(
                 "invalid_argument", "请选择 ChmlFrp 服务节点(创建隧道的中继节点)"
             )
         if proxy_name:
-            clean_proxy_name = _validate_proxy_name(proxy_name)
+            # chmlfrp 的隧道名规则比 frpc 严格:只允许字母/数字/下划线。在后端
+            # 先校验,错误在保存时就抛,而不是等面板调用失败。
+            clean_proxy_name = _validate_chmlfrp_tunnel_name(proxy_name)
             if await _proxy_name_in_use(scheme.id, clean_proxy_name):
                 raise TunnelServiceError(
                     "in_use", f"隧道名 {clean_proxy_name!r} 已被本服务的其它代理使用"
@@ -739,7 +758,7 @@ async def update_binding(
             )
         new_name = row.proxy_name
         if proxy_name:
-            clean_name = _validate_proxy_name(proxy_name)
+            clean_name = _validate_chmlfrp_tunnel_name(proxy_name)
             if clean_name != (row.proxy_name or "") and await _proxy_name_in_use(
                 scheme.id, clean_name, exclude_binding_id=row.id
             ):

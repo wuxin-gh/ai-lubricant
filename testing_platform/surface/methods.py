@@ -2982,6 +2982,10 @@ async def case_scan(params: Mapping[str, Any]) -> dict:
                 "type": "object",
                 "description": "限定范围：{module?, transport_codes?, version_id?, source_id?}",
             },
+            "requirement_id": {
+                "type": "string",
+                "description": "关联需求 UUID —— 生成的每条用例都挂到它（case.create 带 requirement_id）",
+            },
             "instruction": {"type": "string", "description": "额外生成要求（自然语言，可空）"},
         },
         "required": ["project_id"],
@@ -3002,7 +3006,7 @@ async def case_generate(params: Mapping[str, Any]) -> dict:
     from ..agent_runtime import build_generation_config
     from ..knowledge.service import list_items as knowledge_list_items
     from ..prompts import load_prompt
-    from ..workflow import complete_run, start_run
+    from ..workflow import complete_run, fail_run, start_run
 
     project_id = params["project_id"]
     scope = dict(params.get("scope") or {})
@@ -3026,6 +3030,17 @@ async def case_generate(params: Mapping[str, Any]) -> dict:
     except Exception:  # noqa: BLE001
         context["transport_count"] = 0
 
+    # ── 关联需求（主脊）：生成的用例都挂到它，需求上下文喂给 Agent ──
+    requirement: Optional[Mapping[str, Any]] = None
+    if params.get("requirement_id"):
+        try:
+            requirement = _requirement_document(
+                await get_requirement(_uuid_of(params["requirement_id"], field_name="requirement_id"))
+            )
+            context["requirement"] = {"code": requirement["code"], "title": requirement["title"]}
+        except Exception as exc:  # noqa: BLE001 — 需求不存在要显式报错，不能静默生成孤儿用例
+            raise ValueError(f"requirement_id 无效：{exc}") from exc
+
     # ── 生成用网关配置（缺密钥显式报错）──
     gen_key: Optional[str] = None
     if params.get("api_key_id"):
@@ -3037,7 +3052,13 @@ async def case_generate(params: Mapping[str, Any]) -> dict:
     # ── 开 designer 工作流运行（契约门用）──
     run = await start_run(
         "designer",
-        {"project_id": project_id, "scope": scope, "instruction": params.get("instruction"), "context": context},
+        {
+            "project_id": project_id,
+            "scope": scope,
+            "instruction": params.get("instruction"),
+            "context": context,
+            "requirement_id": params.get("requirement_id"),
+        },
         agent_runtime="dsh",
     )
 
@@ -3047,6 +3068,7 @@ async def case_generate(params: Mapping[str, Any]) -> dict:
         scope=scope,
         context=context,
         instruction=params.get("instruction"),
+        requirement=requirement,
     )
 
     # ── 后台驱动 Agent（dsh 是重子进程，不阻塞请求）──
@@ -3056,8 +3078,9 @@ async def case_generate(params: Mapping[str, Any]) -> dict:
         try:
             await run_chat(prompt=prompt, config=config)
             await complete_run(run.id, {"design": {"scope": scope}, "cases": [], "note": "agent-driven"})
-        except Exception:  # noqa: BLE001 — 失败落 failed，不静默
+        except Exception as exc:  # noqa: BLE001 — 失败**必须**落 run，否则永远 pending
             logger.exception("[case.generate] agent run failed")
+            await fail_run(run.id, exc)
 
     asyncio.create_task(_drive())
     return {"run_id": str(run.id), "status": run.status, "context": context}
@@ -3070,6 +3093,7 @@ def _build_generation_prompt(
     scope: Mapping[str, Any],
     context: Mapping[str, Any],
     instruction: Optional[str],
+    requirement: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """把方法论 + 上下文拼成 Agent 的生成提示词。"""
     parts = [
@@ -3078,6 +3102,16 @@ def _build_generation_prompt(
         "---",
         f"## 本次任务\nproject_id = {project_id}",
     ]
+    if requirement:
+        ac = requirement.get("acceptance_criteria") or []
+        ac_text = "；".join(str(c.get("text") if isinstance(c, dict) else c) for c in ac) or "（未填）"
+        parts.append(
+            f"本次围绕**需求 {requirement.get('code')}：{requirement.get('title')}**\n"
+            f"  需求描述：{requirement.get('description') or '（无）'}\n"
+            f"  验收标准：{ac_text}\n"
+            f"  → 用例必须覆盖这些验收标准，且每条 case.create 都带 "
+            f"requirement_id={requirement.get('id')} 与 origin=from_requirement。"
+        )
     if scope:
         parts.append(f"限定范围：{json.dumps(scope, ensure_ascii=False)}")
     if context.get("knowledge_count"):
@@ -4199,76 +4233,85 @@ async def transport_import_from_repo(params: Mapping[str, Any]) -> dict:
     },
 )
 async def transport_generate_from_repo(params: Mapping[str, Any]) -> dict:
-    """组装上下文 → 后台驱动 Agent 读仓库生成接口 → 返回 run_id。"""
+    """AI 读仓库生成接口（**全部重活进后台**，请求只做预检 + 开 run）。
+
+    预检（同步、快）：版本有仓库、密钥可解析——任一失败**当场报错**（前端置灰/提示），
+    不再让用户等几分钟快照后才收到一个被吞掉的异常。
+    后台：逐仓 init_snapshot → build_generation_config(cwd=快照) → run_chat → 落库。
+    **任何异常都 fail_run 留档**——run 永远不会卡在 pending，前端轮询拿得到原因。
+    """
     import asyncio
 
-    from ..agent_runtime import build_generation_config
-    from ..projects.git_source import init_snapshot as _init_snapshot
-    from ..projects.service import get_version
+    from ..agent_runtime import build_generation_config, run_chat
     from ..prompts import load_prompt
-    from ..workflow import complete_run, start_run
+    from ..workflow import complete_run, fail_run, start_run
 
     project_id = params["project_id"]
     version_id = params.get("version_id")
     git_id = params.get("git_id")
 
-    # ── 先拉快照（拿到 Agent 要读的目录）──
-    snapshots: list[dict[str, Any]] = []
-    if version_id:
-        version = await get_version(_uuid_of(version_id, field_name="version_id"))
-        for repo in version.repos or []:
-            snap = await _init_snapshot(
-                repo.get("git_id"), ref_override=repo.get("ref"), version_id=str(version.id)
-            )
-            snapshots.append(snap)
-    elif git_id:
-        snapshots.append(await _init_snapshot(git_id))
-    else:
-        raise ValueError("必须提供 git_id 或 version_id")
-    if not snapshots:
-        raise ValueError("该版本没有仓库，无法生成接口")
-
-    # ── 已有接口（让 Agent 知道哪些已存在，幂等更新）──
-    existing: list[dict[str, Any]] = []
-    try:
-        for t in await list_transports(project_id):
-            existing.append({"code": t.code, "description": t.description, "module": t.module})
-    except Exception:  # noqa: BLE001 — 无既有接口不阻断
-        existing = []
-
-    # ── 生成用网关配置（缺密钥显式报错）──
+    # ── 预检 ①：密钥（没 key 不开 run，立刻报错）──
     gen_key: Optional[str] = None
     if params.get("api_key_id"):
         from .chat import _resolve_api_key
 
-        gen_key, _n = await _resolve_api_key(int(params["api_key_id"]), str(params.get("created_by") or ""))
+        gen_key, _n = await _resolve_api_key(
+            int(params["api_key_id"]), str(params.get("created_by") or "")
+        )
+    # 试构建（不落盘）；缺密钥抛 GenerationConfigError —— 前端据此置灰/提示配置不全
+    build_generation_config(api_key=gen_key, model=params.get("model"))
 
-    # ── 开 analyst 工作流运行（读仓库理解 → 产出接口）──
+    # ── 预检 ②：目标仓库存在（至少能定位到 git 配置）──
+    if version_id:
+        version = await get_version(_uuid_of(version_id, field_name="version_id"))
+        if not (version.repos or []):
+            raise ValueError("该版本没有配仓库，无法生成接口")
+    elif not git_id:
+        raise ValueError("必须提供 git_id 或 version_id")
+
+    # ── 开 run（秒回；快照/Agent 全在后台）──
     run = await start_run(
         "analyst",
         {
             "project_id": project_id,
             "version_id": version_id,
             "git_id": git_id,
-            "repos": [{"path": s["path"], "ref": s["ref"], "commit": s["commit"]} for s in snapshots],
             "instruction": params.get("instruction"),
         },
         agent_runtime="dsh",
     )
 
+    run_id = str(run.id)
     methodology = load_prompt("interface_generation")
     instruction = params.get("instruction")
+    model = params.get("model")
 
     async def _drive() -> None:
-        from ..agent_runtime import run_chat
-
-        created_total = 0
+        repo_reports: list[dict[str, Any]] = []
         try:
+            # 拉快照（后台做，几分钟也不阻塞 HTTP 请求）
+            snapshots: list[dict[str, Any]] = []
+            if version_id:
+                ver = await get_version(_uuid_of(version_id, field_name="version_id"))
+                for repo in ver.repos or []:
+                    snap = await init_snapshot(
+                        repo.get("git_id"), ref_override=repo.get("ref"), version_id=str(ver.id)
+                    )
+                    snapshots.append(snap)
+            else:
+                snapshots.append(await init_snapshot(git_id))
+
+            # 已有接口（幂等参考）
+            existing: list[dict[str, Any]] = []
+            try:
+                for t in await list_transports(project_id):
+                    existing.append({"code": t.code, "description": t.description, "module": t.module})
+            except Exception:  # noqa: BLE001
+                existing = []
+
             for snap in snapshots:
-                # 每个仓库一个 Agent 回合：cwd = 该仓快照目录（Agent 直接读代码）
-                config = build_generation_config(
-                    api_key=gen_key, model=params.get("model"), cwd=snap["path"]
-                )
+                # 每仓一个 Agent 回合：cwd = 该仓快照目录（Agent 直接读代码）
+                config = build_generation_config(api_key=gen_key, model=model, cwd=snap["path"])
                 prompt = _build_interface_prompt(
                     methodology=methodology,
                     project_id=project_id,
@@ -4279,19 +4322,23 @@ async def transport_generate_from_repo(params: Mapping[str, Any]) -> dict:
                     instruction=instruction,
                 )
                 result = await run_chat(prompt=prompt, config=config)
-                created_total += len(result.get("events") or [])
+                repo_reports.append({
+                    "path": snap["path"], "ref": snap.get("ref"),
+                    "events": len(result.get("events") or []),
+                })
             await complete_run(
-                run.id,
-                {"project_id": project_id, "repos": len(snapshots), "note": "agent-driven", "events": created_total},
+                run_id,
+                {"project_id": project_id, "repos": repo_reports, "note": "agent-driven"},
             )
-        except Exception:  # noqa: BLE001 — 失败落 failed，不静默
+        except Exception as exc:  # noqa: BLE001 — 失败**必须**落 run，不静默
             logger.exception("[transport.generate_from_repo] agent run failed")
+            await fail_run(run_id, exc)
 
     asyncio.create_task(_drive())
     return {
-        "run_id": str(run.id),
+        "run_id": run_id,
         "status": run.status,
-        "repos": [{"path": s["path"], "ref": s["ref"], "commit": s["commit"]} for s in snapshots],
+        "repos": [],
     }
 
 

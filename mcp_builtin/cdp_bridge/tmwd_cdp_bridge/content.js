@@ -1170,6 +1170,107 @@ async function handle(el) {
     if (!hide && !show) return;
     for (const el of [pwdCardHost, suggestHost]) if (el) el.style.display = hide ? 'none' : '';
   });
+
+  // --- agent 触发的凭据填充：值只进 DOM，绝不回给模型 ---
+  // 与「人点下拉」复用同一套 fill 逻辑（setInputValue / findLoginScope /
+  // fillLoginForm），只是入口由 web(fill_credential) 命令触发。密码明文由扩展
+  // 本地（pwd_cache 离线镜像或服务端 pwd_get）解析，服务端连明文都看不到；2FA 码
+  // 由服务端算好随命令下传。回执只含「填没填、填哪个字段、匹配到哪个条目」。
+  const OTP_HINT_RE = /(code|otp|totp|2fa|mfa|verify|verification|one[-\s]?time|auth|验证码|动态码|校验码|短信|手机验证)/i;
+  function findOtpField(selector) {
+    if (selector) {
+      const el = deepQuerySelector(document, selector);
+      if (el && el.tagName === 'INPUT' && isRendered(el)) return el;
+    }
+    const byAc = deepQuerySelector(document, 'input[autocomplete="one-time-code"]');
+    if (byAc && isRendered(byAc) && !byAc.disabled && !byAc.readOnly) return byAc;
+    const inputs = deepQueryAllInputs(document).filter((el) => isRendered(el) && !el.disabled && !el.readOnly);
+    const maxLen = (el) => { const n = parseInt(el.getAttribute('maxlength') || el.maxLength, 10); return Number.isFinite(n) ? n : 0; };
+    // ① 关键字命中（name/id/aria-label/placeholder）且是短数字框
+    for (const el of inputs) {
+      if (isPasswordInput(el)) continue;
+      const hay = [el.name, el.id, el.getAttribute('aria-label'), el.placeholder, el.getAttribute('data-testid')].join(' ');
+      if (!OTP_HINT_RE.test(hay)) continue;
+      const ml = maxLen(el);
+      if (ml >= 4 && ml <= 8) return el;
+    }
+    // ② 数字型 + 4~8 位上限（无关键字也认，很多站点只有 inputmode=numeric）
+    for (const el of inputs) {
+      if (isPasswordInput(el)) continue;
+      const type = String(el.type || '').toLowerCase();
+      const im = String(el.getAttribute('inputmode') || '').toLowerCase();
+      if (type === 'number' || im === 'numeric') {
+        const ml = maxLen(el);
+        if (ml >= 4 && ml <= 8) return el;
+      }
+    }
+    // ③ 登录作用域里唯一剩下的非用户/密码输入框
+    const scope = findLoginScope();
+    if (scope && scope.form) {
+      const cand = deepQueryAllInputs(scope.form).filter(
+        (el) => isRendered(el) && !isPasswordInput(el) && el !== scope.username && !isUsernameInput(el),
+      );
+      if (cand.length === 1) return cand[0];
+    }
+    return null;
+  }
+
+  function describeField(el) {
+    if (!el) return null;
+    return {
+      tag: 'input',
+      name: el.name || '',
+      id: el.id || '',
+      type: String(el.type || '').toLowerCase(),
+      autocomplete: el.getAttribute('autocomplete') || '',
+    };
+  }
+
+  async function handleFillCredential(msg) {
+    const kind = String(msg.kind || '').toLowerCase();
+    if (kind === 'otp') {
+      const field = findOtpField(String(msg.selector || ''));
+      if (!field) return { ok: false, filled: false, reason: 'otp_field_not_found' };
+      const value = String(msg.value || '');
+      if (!value) return { ok: false, filled: false, reason: 'empty_code' };
+      setInputValue(field, value);
+      const receipt = { ok: true, filled: true, field: describeField(field) };
+      if (msg.expiresAt !== undefined) receipt.expiresAt = msg.expiresAt;
+      return receipt; // 不含 code
+    }
+    if (kind === 'password') {
+      let password = '';
+      let username = String(msg.username || '');
+      if (msg.entryId !== undefined && msg.entryId !== null) {
+        const r = await sendPwdRequest('pwd_get', { id: msg.entryId });
+        if (r && r.ok && r.entry) { password = String(r.entry.password || ''); username = String(r.entry.username || username); }
+        else return { ok: false, filled: false, reason: (r && r.error) || 'password_unavailable' };
+      }
+      if (!password) return { ok: false, filled: false, reason: 'password_unavailable' };
+      const scope = findLoginScope();
+      if (!scope || !scope.password) return { ok: false, filled: false, reason: 'login_form_not_found' };
+      if (scope.username) setInputValue(scope.username, username);
+      setInputValue(scope.password, password);
+      return { ok: true, filled: true, field: describeField(scope.password), username }; // 不含 password
+    }
+    return { ok: false, filled: false, reason: 'unknown_kind' };
+  }
+
+  // content.js 在每个 frame 都注入，chrome.tabs.sendMessage 会广播给所有 frame。
+  // 因此**只有能真正填充的 frame 才回执**（同步判断，能填才 return true 挂起通道），
+  // 其余 frame 静默 opt-out——否则「找不到字段的 frame」会抢先把 ok:false 当结果，
+  // 而真正含表单的 iframe（SSO 常见）永远轮不上。全 frame 都无法填充时 sendMessage
+  // 以 undefined/异常收尾，由 background 归一为 field_not_found。
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || msg.cmd !== 'fill_credential') return;
+    const kind = String(msg.kind || '').toLowerCase();
+    const canFill = kind === 'otp'
+      ? !!findOtpField(String(msg.selector || ''))
+      : (kind === 'password' && (() => { const s = findLoginScope(); return !!(s && s.password); })());
+    if (!canFill) return; // 本 frame 无目标字段：不响应，让别的 frame 接
+    handleFillCredential(msg).then(sendResponse).catch((e) => sendResponse({ ok: false, filled: false, reason: String(e) }));
+    return true; // 异步回执
+  });
 })();
 })();
 
@@ -1802,16 +1903,33 @@ async function handle(el) {
         .q-cand{padding:4px 10px;font-size:12px;line-height:1.5;border:1px solid var(--tmwd-border-strong);border-radius:999px;background:var(--tmwd-bg);color:var(--tmwd-fg);cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:all .14s ease}
         .q-cand:hover{border-color:var(--tmwd-primary);color:var(--tmwd-primary);background:var(--tmwd-primary-soft)}
         .q-cand.active{border-color:var(--tmwd-primary);background:var(--tmwd-primary);color:var(--tmwd-primary-fg)}
-        /* ask_user 多题表单：每题一块，选项 chip + 自定义输入 + 底部统一提交 */
-        .q-form{display:flex;flex-direction:column;gap:10px;border:1px solid var(--tmwd-primary);border-radius:10px;background:var(--tmwd-primary-soft);padding:9px 10px}
+        /* ask_user 多题表单：tabs 卡片，每题一个 tab（题号 + 已答圆点）；
+           一切以勾选为准——自定义输入也须勾选「其他」才计入答案。 */
+        .q-form{display:flex;flex-direction:column;gap:8px;border:1px solid var(--tmwd-primary);border-radius:10px;background:var(--tmwd-primary-soft);padding:9px 10px}
+        .q-form .q-tabs{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
+        .q-form .q-tabs::-webkit-scrollbar{display:none}
+        .q-form .q-tab{flex:0 0 auto;height:24px;padding:0 10px;border:1px solid var(--tmwd-border-strong);border-radius:999px;background:var(--tmwd-bg);color:var(--tmwd-muted);font:600 11px/1 inherit;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:all .14s ease}
+        .q-form .q-tab:hover{border-color:var(--tmwd-primary);color:var(--tmwd-primary)}
+        .q-form .q-tab.active{border-color:var(--tmwd-primary);background:var(--tmwd-primary);color:var(--tmwd-primary-fg)}
+        .q-form .q-tab .qt-dot{width:6px;height:6px;border-radius:50%;border:1px solid currentColor;background:transparent;flex:0 0 auto}
+        .q-form .q-tab.answered .qt-dot{background:currentColor;border-color:currentColor}
         .q-form .q-block{display:flex;flex-direction:column;gap:6px}
         .q-form .q-title{font-size:12px;font-weight:600;color:var(--tmwd-fg);line-height:1.5;white-space:pre-wrap;word-break:break-word}
         .q-form .q-opt-desc{font-size:10.5px;color:var(--tmwd-muted);line-height:1.5;white-space:pre-wrap;word-break:break-word}
-        .q-form .q-custom{height:28px;padding:0 9px;font-size:12px;border:1px solid var(--tmwd-border-strong);border-radius:7px;background:var(--tmwd-bg);color:var(--tmwd-fg);outline:none}
+        .q-form .q-custom-row{display:flex;align-items:center;gap:6px}
+        .q-form .q-custom{flex:1;min-width:0;height:28px;padding:0 9px;font-size:12px;border:1px solid var(--tmwd-border-strong);border-radius:7px;background:var(--tmwd-bg);color:var(--tmwd-fg);outline:none}
         .q-form .q-custom:focus{border-color:var(--tmwd-primary)}
-        .q-form .q-submit{align-self:flex-end;height:28px;padding:0 16px;border:0;border-radius:8px;background:var(--tmwd-primary);color:var(--tmwd-primary-fg);font:600 12px/1 inherit;cursor:pointer}
+        .q-form .q-custom.dim{opacity:.6}
+        .q-form .q-hint{font-size:10.5px;color:#b45309;line-height:1.4}
+        .q-form .q-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+        .q-form .q-progress{font-size:11px;color:var(--tmwd-muted);margin-right:auto}
+        .q-form .q-nav{height:26px;padding:0 12px;border:1px solid var(--tmwd-border-strong);border-radius:7px;background:var(--tmwd-bg);color:var(--tmwd-fg);font:600 12px/1 inherit;cursor:pointer}
+        .q-form .q-nav:hover:not(:disabled){border-color:var(--tmwd-primary);color:var(--tmwd-primary)}
+        .q-form .q-nav:disabled{opacity:.5;cursor:not-allowed}
+        .q-form .q-submit{height:28px;padding:0 16px;border:0;border-radius:8px;background:var(--tmwd-primary);color:var(--tmwd-primary-fg);font:600 12px/1 inherit;cursor:pointer}
         .q-form .q-submit:hover:not(:disabled){background:var(--tmwd-primary-hover)}
         .q-form .q-submit:disabled{opacity:.55;cursor:not-allowed}
+        .q-cand:disabled{opacity:.55;cursor:not-allowed}
         /* ask_user 附件：图片内联大图（点击新标签页看原图），非图片/无法直链的降级为文件名 chip */
         .q-media{display:flex;flex-direction:column;gap:6px}
         .q-media img{max-width:100%;max-height:240px;border:1px solid var(--tmwd-border);border-radius:9px;display:block;cursor:pointer;background:var(--tmwd-body)}
@@ -3468,20 +3586,68 @@ async function handle(el) {
     return card;
   }
 
-  // ask_user 多题表单：每题选项（单选/多选）+ 自定义输入框 + 提交按钮。
+  // ask_user 多题表单：tabs 卡片，每题一个 tab（题号 + 已答圆点），一次只看一题。
+  // 一切以「勾选」为准：自定义文本输入后仍不算作答，须再勾选「其他」才计入该题
+  // 答案并随提交发出；单选题里选项与「其他」勾选互斥。
   // 提交时把各题答案按「题干：答案」逐行拼成一条文本，作为下一条消息发出（协议 A）。
   // questions 项形状：{question, options:[{label,description?}], multiSelect, allowCustom, recommended, reason}。
   function renderQuestionForm(questions) {
     const wrap = document.createElement('div');
     wrap.className = 'q-form';
-    const sel = new Map();      // qi -> Set<已选 label>
-    const custom = new Map();   // qi -> 自定义文本
+    const sel = new Map();          // qi -> Set<已勾选 label>：勾选是唯一事实源
+    const customOn = new Map();     // qi -> 自定义答案是否已勾选
+    const customText = new Map();   // qi -> 自定义文本（仅勾选后生效）
+    const blocks = [];
+    const tabs = [];
+    const optBtns = [];
+    const customInputs = [];
     let submitted = false;
-    const inputs = [];
+    let cur = 0;
+
+    const answered = (qi) => {
+      const s = sel.get(qi);
+      if (s && s.size > 0) return true;
+      return !!(customOn.get(qi) && (customText.get(qi) || '').trim());
+    };
+
+    // --- tabs 行（单题时整行隐藏，直接展示题目） ---
+    const tabBar = document.createElement('div');
+    tabBar.className = 'q-tabs';
+    if (questions.length <= 1) tabBar.style.display = 'none';
+    wrap.appendChild(tabBar);
+
+    let navPrev = null, navNext = null;
+    const show = (qi) => {
+      cur = qi;
+      blocks.forEach((b, i) => { b.style.display = (i === qi) ? '' : 'none'; });
+      tabs.forEach((t, i) => t.classList.toggle('active', i === qi));
+      refreshNav(); // 提交后仍可翻看（各题控件已禁用，只读）
+    };
+    const refreshNav = () => {
+      if (navPrev) navPrev.disabled = submitted || cur === 0;
+      if (navNext) navNext.disabled = submitted || cur === questions.length - 1;
+    };
 
     questions.forEach((q, qi) => {
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'q-tab';
+      const dot = document.createElement('i');
+      dot.className = 'qt-dot';
+      tab.appendChild(dot);
+      const num = document.createElement('span');
+      num.textContent = String(qi + 1);
+      tab.appendChild(num);
+      tab.title = q.question || '';
+      tab.addEventListener('click', () => show(qi));
+      tabs.push(tab);
+      tabBar.appendChild(tab);
+
       const block = document.createElement('div');
       block.className = 'q-block';
+      if (qi !== 0) block.style.display = 'none';
+      blocks.push(block);
+
       const title = document.createElement('div');
       title.className = 'q-title';
       title.textContent = q.question || '';
@@ -3490,16 +3656,19 @@ async function handle(el) {
       const chips = document.createElement('div');
       chips.className = 'q-cands';
       const pick = (label) => {
-        const cur = sel.get(qi) || new Set();
+        const s = sel.get(qi) || new Set();
         if (q.multiSelect) {
-          if (cur.has(label)) cur.delete(label); else cur.add(label);
+          if (s.has(label)) s.delete(label); else s.add(label);
         } else {
-          cur.clear(); cur.add(label);
+          s.clear(); s.add(label);
+          // 单选语义：换选项即收回自定义勾选，一题同时只有一个答案生效。
+          if (customOn.get(qi)) { customOn.set(qi, false); block._syncCustom && block._syncCustom(); }
         }
-        sel.set(qi, cur);
-        for (const el of chips.children) el.classList.toggle('active', cur.has(el.dataset.label));
-        refreshSubmit();
+        sel.set(qi, s);
+        for (const el of chips.children) el.classList.toggle('active', s.has(el.dataset.label));
+        refresh();
       };
+      const curBtns = [];
       (q.options || []).forEach((opt) => {
         const label = typeof opt === 'string' ? opt : String(opt.label || '');
         if (!label) return;
@@ -3511,7 +3680,9 @@ async function handle(el) {
         if (opt && opt.description) btn.title = opt.description;
         btn.addEventListener('click', () => { if (!submitted) pick(label); });
         chips.appendChild(btn);
+        curBtns.push(btn);
       });
+      optBtns.push(curBtns);
       block.appendChild(chips);
 
       if ((q.options || []).some((o) => o && o.description)) {
@@ -3534,52 +3705,116 @@ async function handle(el) {
       }
 
       if (q.allowCustom !== false) {
+        const row = document.createElement('div');
+        row.className = 'q-custom-row';
+        // 自定义答案也要勾选：输入本身不算作答，勾了「其他」这条才会提交。
+        const cchk = document.createElement('button');
+        cchk.type = 'button';
+        cchk.className = 'q-cand';
+        cchk.textContent = '其他';
+        cchk.title = '勾选后自定义答案才会提交';
         const ci = document.createElement('input');
         ci.type = 'text';
         ci.className = 'q-custom';
-        ci.placeholder = '或直接输入你的答案…';
-        ci.addEventListener('input', () => { custom.set(qi, ci.value.trim()); refreshSubmit(); });
-        block.appendChild(ci);
-        inputs.push(ci);
+        ci.placeholder = '输入自定义答案，勾选「其他」后才会提交';
+        const note = document.createElement('div');
+        note.className = 'q-hint';
+        const syncCustom = () => {
+          const on = !!customOn.get(qi);
+          cchk.classList.toggle('active', on);
+          ci.classList.toggle('dim', !on);
+          note.textContent = (!on && (customText.get(qi) || '').trim())
+            ? '已输入但未勾选，提交时不会包含这条答案'
+            : '';
+        };
+        cchk.addEventListener('click', () => {
+          if (submitted) return;
+          if (customOn.get(qi)) {
+            customOn.set(qi, false);
+          } else {
+            customOn.set(qi, true);
+            // 单选题勾选「其他」= 收回选项勾选（勾选互斥）。
+            if (!q.multiSelect) {
+              sel.set(qi, new Set());
+              for (const el of chips.children) el.classList.remove('active');
+            }
+          }
+          syncCustom();
+          refresh();
+        });
+        ci.addEventListener('input', () => {
+          customText.set(qi, ci.value.trim());
+          syncCustom();
+          refresh();
+        });
+        row.appendChild(cchk);
+        row.appendChild(ci);
+        block.appendChild(row);
+        block.appendChild(note);
+        customInputs.push(ci);
+        block._syncCustom = syncCustom;
       }
       wrap.appendChild(block);
     });
 
+    // --- 底部：进度 + 上一题/下一题 + 提交 ---
+    const foot = document.createElement('div');
+    foot.className = 'q-foot';
+    const prog = document.createElement('span');
+    prog.className = 'q-progress';
+    foot.appendChild(prog);
+    const multi = questions.length > 1;
+    if (multi) {
+      navPrev = document.createElement('button');
+      navPrev.type = 'button';
+      navPrev.className = 'q-nav';
+      navPrev.textContent = '上一题';
+      navPrev.addEventListener('click', () => { if (cur > 0) show(cur - 1); });
+      navNext = document.createElement('button');
+      navNext.type = 'button';
+      navNext.className = 'q-nav';
+      navNext.textContent = '下一题';
+      navNext.addEventListener('click', () => { if (cur < questions.length - 1) show(cur + 1); });
+      foot.appendChild(navPrev);
+      foot.appendChild(navNext);
+    }
     const submit = document.createElement('button');
     submit.type = 'button';
     submit.className = 'q-submit';
     submit.textContent = '提交';
-    wrap.appendChild(submit);
+    foot.appendChild(submit);
+    wrap.appendChild(foot);
 
-    function canSubmit() {
-      return questions.every((q, qi) => {
-        const s = sel.get(qi);
-        if (s && s.size > 0) return true;
-        if (q.allowCustom !== false && (custom.get(qi) || '').trim()) return true;
-        return false;
-      });
-    }
-    function refreshSubmit() {
-      submit.disabled = submitted || !canSubmit();
+    function refresh() {
+      const done = questions.reduce((n, _, qi) => n + (answered(qi) ? 1 : 0), 0);
+      prog.textContent = multi ? ('已答 ' + done + '/' + questions.length) : '';
+      tabs.forEach((t, i) => t.classList.toggle('answered', answered(i)));
+      const can = questions.every((_, qi) => answered(qi));
+      submit.disabled = submitted || !can;
+      submit.title = (submitted || can) ? '' : '还有 ' + (questions.length - done) + ' 题未勾选答案';
+      refreshNav();
     }
     submit.addEventListener('click', () => {
-      if (submitted || !canSubmit() || state.sending) return;
+      if (submitted || submit.disabled || state.sending) return;
       const lines = questions.map((q, qi) => {
         const picked = [...(sel.get(qi) || [])];
-        const cu = (custom.get(qi) || '').trim();
-        const parts = picked.slice();
-        if (cu && q.allowCustom !== false) parts.push(cu);
-        return (q.question || '') + '：' + parts.join('、');
+        if (q.allowCustom !== false && customOn.get(qi) && (customText.get(qi) || '').trim()) {
+          picked.push(customText.get(qi).trim());
+        }
+        return (q.question || '') + '：' + picked.join('、');
       });
       submitted = true;
       submit.disabled = true;
       submit.textContent = '已提交';
-      for (const ci of inputs) ci.disabled = true;
+      submit.title = '';
+      prog.textContent = '';
+      for (const btns of optBtns) for (const b of btns) b.disabled = true;
+      for (const ci of customInputs) ci.disabled = true;
       // 拼成一条用户消息直接发出（与 onSend 同路径：值守/选择守卫一致）。
       els.input.value = lines.join('\n');
       onSend();
     });
-    refreshSubmit();
+    refresh();
     return wrap;
   }
 

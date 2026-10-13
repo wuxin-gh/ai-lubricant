@@ -47,8 +47,8 @@ def test_key_order_swap_does_not_reset_chain() -> None:
 def test_detailed_reminder_names_tool_count_and_args() -> None:
     g = RepeatGuard()
     for _ in range(4):
-        g.observe("web", {"operation": "scan", "url": "http://x"})
-    msg = g.observe("web", {"url": "http://x", "operation": "scan"})  # 5th
+        g.observe("web", {"operation": "read_page", "url": "http://x"})
+    msg = g.observe("web", {"url": "http://x", "operation": "read_page"})  # 5th
     assert msg is not None and msg != GENTLE_REMINDER
     assert "tool: web" in msg
     assert "consecutive_calls: 5" in msg

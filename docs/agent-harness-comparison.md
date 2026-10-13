@@ -168,7 +168,7 @@
 15. **9 工具但 `web` schema 8775 字符**（`_WEB_SCHEMA`）。
     - 一个工具描述塞了 14 个 operation 的语义。每轮 system prompt 都带它。
     - dsh 把 web 拆成 `dsh-tool-web` + 各 operation；pi 有 `tool_search` 按需声明。
-    - **修法**：考虑把 web 的罕见 operation（batch/wait/watch_network）改成 `capability_call` 路由，主 schema 只留 scan/execute/tabs。
+    - **修法**：考虑把 web 的罕见 operation（batch/wait/watch_traffic）改成 `capability_call` 路由，主 schema 只留 read_page/execute/tabs。
 
 ---
 

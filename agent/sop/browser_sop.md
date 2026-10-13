@@ -4,11 +4,32 @@
 
 Use the least powerful web path that can finish the task. The single `web` tool aggregates public HTTP reading and live-browser operations.
 
+## Pick by sense
+
+| What you want to know | Operation |
+|---|---|
+| what the page **says** (clean text) | `read_page` |
+| what the page **sends** (HTTP requests / WS frames / SSE) | `watch_traffic` → `poll_traffic` → `unwatch_traffic` |
+| what the page **looks like** (image) | `screenshot` |
+| a login form asks for a **password** or **2FA code** | `fill_credential` |
+| one live DOM value, or an action (click/fill) | `execute` |
+
+`read_page` reads. It does **not** search by keyword, does **not** monitor traffic, does
+**not** navigate. Looking for one fact inside a big page is `execute` + a selector, not a
+bigger `read_page` — its text is truncated at `max_chars`, so a bigger page does not give
+you more, it just cuts off further from the top.
+
 ## Tool
 
 `web` takes `operation`:
 
-- `scan`: read a URL and return compressed semantic text. By default it uses plain HTTP and does not open a browser. If `tab` is supplied, it uses the browser-class MCP for rendered DOM/text.
+- `read_page`: take a page's readable text. Give a `url` (plain HTTP fetch, no browser at
+  all) or a `tab` (the rendered DOM of that open tab); HTML noise (scripts, styles,
+  comments, invisible elements) is stripped and anchors kept as `text (url)`. It never
+  opens or navigates anything; if you pass both `url` and `tab` it reads the **tab** and
+  ignores the url (and warns you). Output is truncated at `max_chars` (default 8000) —
+  `truncated: true` means there is more, so get the rest with `execute`, not by raising
+  `max_chars`.
 - `execute`: execute JavaScript in the active authorised browser tab through the browser-class MCP.
 - `tabs`: list available browser tabs through the browser-class MCP.
 - `screenshot`: capture a screenshot through the browser-class MCP.
@@ -20,19 +41,50 @@ Use the least powerful web path that can finish the task. The single `web` tool 
 - `focus_tab`: bring a tab to the foreground (user-visible).
 - `batch`: run several CDP commands in one attached session, so later commands can reference earlier results.
 - `wait`: poll until `condition_js` returns a truthy value (background tabs are throttled — prefer this over a `setTimeout` loop).
-- `watch_network` / `read_network` / `unwatch_network`: subscribe to everything the tab sends and receives — HTTP requests **and WebSocket frames and SSE messages** (URL, method, headers, status, timing, bodies). **This is how to see what a page actually sends.** Read it before theorising, and **do not hand-write JS in `execute` to hook `fetch`/`XMLHttpRequest`/`WebSocket`** — those hooks miss sockets that were already open and cross-origin traffic. (`network_start`/`network_get`/`network_stop` are accepted aliases of these three.)
-- `totp_code`: get the current 2FA (TOTP / Google Authenticator) verification code for a site the user has saved in their authenticator. Pass `url` (the login page — its host is matched against the entry's linked domains) or `domain`. Returns entries with `code` + `secondsRemaining`. **Use it the moment a form asks for a two-factor / verification / authenticator / SMS-style code you do not have** — fetch the code, then fill it with `execute`. An empty result means the user has not linked that site: tell them to add it in the extension popup (🛡 icon) or web console, and **never invent or guess a code**.
+- `watch_traffic` / `poll_traffic` / `unwatch_traffic`: subscribe to everything this tab sends and receives — HTTP requests **and WebSocket frames and SSE messages** (URL, method, headers, status, timing, bodies). `watch_traffic` attaches the debugger (keeps a banner on the page); `poll_traffic` reads what has arrived so far (summary first, then drill in with `search`/`request_id`/`frame_index`); `unwatch_traffic` detaches and returns everything. **This is how to see what a page actually sends.** Read it before theorising, and **do not hand-write JS in `execute` to hook `fetch`/`XMLHttpRequest`/`WebSocket`** — those hooks miss sockets that were already open and cross-origin traffic. (`watch_network`/`read_network`/`unwatch_network` and `network_start`/`network_get`/`network_stop` are all accepted aliases of the traffic trio; `scan` is an alias of `read_page`.)
+- `fill_credential`: type a saved credential — a **2FA code** (`kind="otp"`) or a **login password** (`kind="password"`) — **straight into the page**. Pass `url` (the login page) or `domain`, plus `account` when the site has several saved entries; optionally `selector` to pin the field. The value is resolved server-side and handed to the browser extension, which types it into the DOM — **the code/password is never returned to you**; the result is only a receipt (`status`, `filled`, `field`, `entry`, and for otp `expiresAt`). **Use this the moment a login form asks for a password or a two-factor / verification / authenticator code.** If the result lists several `entries`, retry with `account`. If it returns no entry, the site is not saved: tell the user to add it in the extension popup (🛡 icon) or web console — never invent a value.
+- `totp_code`: get the current 2FA (TOTP / Google Authenticator) verification code for a site the user has saved in their authenticator. Pass `url` (the login page — its host is matched against the entry's linked domains) or `domain`. Returns entries with `code` + `expiresAt` (absolute epoch seconds when the code rotates). **Use this only when you must *read* a code yourself** (e.g. to relay it into a non-DOM step); to fill a login form, prefer `fill_credential`, which keeps the code out of your context. An empty result means the user has not linked that site: tell them to add it in the extension popup (🛡 icon) or web console, and **never invent or guess a code**.
 
 `client_id` selects a browser within your authorised set when several are available; `clients` lists the ids you may pass. A scene-bound conversation is pinned to one browser, so you normally do not pass `client_id`. An id outside your authorised set is rejected.
 
-1. For public/static content, start with `web(operation="scan", url="...")`. Do not launch a browser merely to read text.
+1. For public/static content, start with `web(operation="read_page", url="...")`. Do not launch a browser merely to read text.
 2. Use `web(operation="execute", script="...")` only when the task needs a live session, JavaScript-rendered state, navigation, login state or page interaction.
 3. Use `web(operation="tabs")` to inspect tabs before selecting one when the browser session is ambiguous. **It is also the cheapest way to read the current page's URL and title** — its result carries every tab's `url` / `title` plus `active_tab`. Never write `return {url: location.href, title: document.title}` through `execute` just to learn what page you are on: that pays a whole-page HTML snapshot + diff you did not need. Use `execute` for live DOM state you must actually read (a field's value, a node's text, `document.readyState` on a page not yet registered), and pass `no_monitor=true` when you only want the returned value.
-4. Before changing a live page, observe its current URL/state (cheapest: `tabs` already returns the active tab's URL; if you need deeper state, `scan` or `execute` with `no_monitor=true`).
+4. Before changing a live page, observe its current URL/state (cheapest: `tabs` already returns the active tab's URL; if you need deeper state, `read_page` or `execute` with `no_monitor=true`).
 5. To go to another page within the same task/site, prefer clicking an in-page link / element (via `web(operation="execute")`) over directly opening a URL (`web(operation="navigate")`). Directly opening a new URL tears down the chat panel's page context; clicking keeps the page session and referrer intact. Use direct navigation only when no in-page link exists.
 6. Keep JavaScript small and reversible. After an action, inspect the returned result/page change before issuing the next action.
 7. Browser services are detected dynamically by their browser capability labels/primitives; do not assume a service name.
-8. `scan` with no `tab` remains usable without a browser MCP. Every other operation — and `scan` with a `tab` — requires a configured browser-class MCP. If unavailable, the tool returns `browser_mcp_not_configured`; ask the user to bind a CDP-capable MCP.
+8. `read_page` with no `tab` remains usable without a browser MCP. Every other operation — and `read_page` with a `tab` — requires a configured browser-class MCP. If unavailable, the tool returns `browser_mcp_not_configured`; ask the user to bind a CDP-capable MCP.
+
+## Login and credential fill
+
+When a login / auth form asks for a **password** or a **2FA / verification code**, use
+`web(operation="fill_credential", kind=..., url=..., account=...)`. It types the saved
+value **into the page** and returns a receipt only — the code or password **never enters
+your context** (not in the result, not in the conversation log, not in any upstream LLM).
+This is the intended way to log in; do not ask the user to paste a password into the chat.
+
+- `kind="password"` fills the username + password of a saved login entry.
+- `kind="otp"` fills a 2FA / TOTP code from the user's saved authenticator.
+- Pass `url` (the login page — its host selects the entry) or a bare `domain`; pass
+  `account` when the site has several saved entries. If the result lists several
+  `entries` and `filled: false`, retry with `account`. If it reports no entry, the site
+  is not saved — tell the user to add it in the extension popup (🛡 / 🔑 icon) or the web
+  console, and **never invent a value**.
+- Optional `selector` pins the target field when auto-detection would pick the wrong one.
+- After filling, submit the form with `execute` (click the submit button) — filling does
+  not submit.
+
+`totp_code` remains available but is the fallback: it **returns** the current code into
+your context, so use it only when you genuinely must read a code yourself (e.g. to relay
+it into a non-DOM step). For a login form, prefer `fill_credential`.
+
+## No keyword search
+
+There is **no keyword search in this tool.** `read_page` only reads a URL you already have.
+If you need to *find* a page you have no URL for, `open_tab` a search engine and
+`read_page`/`execute` its results — do not expect `read_page` to search, and do not ask it
+to monitor traffic (that is `watch_traffic`).
 
 ## New tab vs. in-page navigation
 
@@ -70,8 +122,8 @@ them is the usual cause of "the script ran but nothing happened".
 
 - **`await` needs an explicit `return`.** The script is wrapped in an async function; an
   awaited expression without `return` yields `null`, not the value.
-- `scan` pierces same-origin iframes automatically. Cross-origin iframes need the CDP
-  path (below) — `contentDocument` is unreachable.
+- `read_page` (on a `tab`) pierces same-origin iframes automatically. Cross-origin
+  iframes need the CDP path (below) — `contentDocument` is unreachable.
 - **Synthetic events carry `isTrusted=false`.** File inputs and some buttons reject them.
   When a plain JS click does nothing, escalate to CDP input events rather than retrying
   the same click.
@@ -82,35 +134,35 @@ them is the usual cause of "the script ran but nothing happened".
   `input.files = dt.files` → dispatch `input` and `change`. Check `input.accept` first,
   and disambiguate multiple inputs by `accept` or container semantics.
 
-### Network capture — watch_network / read_network / unwatch_network
+### Traffic capture — watch_traffic / poll_traffic / unwatch_traffic
 
 To learn what a page actually sends (endpoint, headers, body, WebSocket frames, SSE
-messages), subscribe with `watch_network` instead of writing JS hooks.
+messages), subscribe with `watch_traffic` instead of writing JS hooks.
 
 - **Why not `execute`:** a `fetch`/`XMLHttpRequest`/`WebSocket.prototype` hook you inject
   only sees sockets created *after* it runs, misses cross-origin traffic that never
   passes through `window`, and is transparent to page code that captures a reference to
-  the original function first. `watch_network` attaches the CDP debugger and observes
+  the original function first. `watch_traffic` attaches the CDP debugger and observes
   the network at the browser level — it sees everything, including connections opened
   before you attach.
-- **Summary first, details on demand.** `read_network` returns a **summary** by default:
+- **Summary first, details on demand.** `poll_traffic` returns a **summary** by default:
   one row per request (requestId, method, url, status, mimeType, size) and WS/SSE frame
   summaries (no payloads). Do NOT assume you got bodies. Drill in per need:
-  - `read_network(search="api/orders")` — only rows whose URL matches (filter before reading).
-  - `read_network(request_id="...")` — the ONE request's full record (headers + body).
-  - `read_network(frame_index=12)` — that one WS/SSE frame's payload.
-  This keeps tokens bounded: scan the summary to find the interesting request, then
+  - `poll_traffic(search="api/orders")` — only rows whose URL matches (filter before reading).
+  - `poll_traffic(request_id="...")` — the ONE request's full record (headers + body).
+  - `poll_traffic(frame_index=12)` — that one WS/SSE frame's payload.
+  This keeps tokens bounded: skim the summary to find the interesting request, then
   fetch only that one in full. Never pull every body.
-- **Three-step lifecycle:** `watch_network` (starts, keeps the debugger attached and a
-  banner on the page) → `read_network` (poll what has arrived) → `unwatch_network`
-  (detach and return everything). Always `unwatch_network` when done — an abandoned
+- **Three-step lifecycle:** `watch_traffic` (starts, keeps the debugger attached and a
+  banner on the page) → `poll_traffic` (read what has arrived) → `unwatch_traffic`
+  (detach and return everything). Always `unwatch_traffic` when done — an abandoned
   watch leaves the debugger attached and the banner visible to the user.
 - **Frame shape:** each summary row has `kind` (`websocket` | `sse`), `event`,
   `requestId`, `url`, `length`; use `frame_index` to fetch the payload of a specific
   frame. Use it to read a chat page's live traffic without touching page JS.
-- **Pattern filter:** pass `url_pattern` to `watch_network` to keep only traffic whose
+- **Pattern filter:** pass `url_pattern` to `watch_traffic` to keep only traffic whose
   URL contains that substring — cheap when the tab is chatty.
-- **Polling beats `setTimeout`:** background tabs are throttled; `read_network` runs
+- **Polling beats `setTimeout`:** background tabs are throttled; `poll_traffic` runs
   outside the page, so its timing is unaffected.
 
 ### Navigation
@@ -174,6 +226,7 @@ are one of the first three, and you can fix them yourself:
 ## Safety
 
 - Never enter secrets, passwords, payment data or tokens without explicit user direction and an authorised context.
+- To fill a saved password or 2FA code into a login form, use `fill_credential` — it keeps the value out of your context. Never ask the user to paste a password or code into the chat, and never echo one you have read.
 - Do not bypass authentication, anti-bot protections or access controls.
 - Do not browse unrelated pages.
 - Do not steal or expose cookies or session tokens; use the authorised browser session only for the requested task.
@@ -184,5 +237,5 @@ After a successful, reusable browser workflow has been verified, call `start_lon
 
 ## Limitations
 
-- All browser operations other than a plain HTTP `scan` are unavailable when no browser-class MCP is bound; the tool returns `browser_mcp_not_configured`.
-- Plain HTTP `scan` does not execute JavaScript or access authenticated browser state.
+- All browser operations other than a plain-HTTP `read_page` are unavailable when no browser-class MCP is bound; the tool returns `browser_mcp_not_configured`.
+- Plain-HTTP `read_page` does not execute JavaScript or access authenticated browser state.

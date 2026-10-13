@@ -16,6 +16,9 @@ SELECTION_STRATEGIES = ("sequential", "random_member", "model_random", "random_a
 DEFAULT_SELECTION_STRATEGY = "intelligent"
 EDITOR_PROVIDERS = {"claude", "codex", "opencode", "cursor"}
 
+# 元数据取值模式归一化（min/max/avg/model）与 model_catalog 同源，避免两处口径漂移。
+from model_catalog import normalize_group_metadata_mode as _normalize_metadata_mode
+
 
 def get_db_config() -> dict:
     return get_postgres_config()
@@ -745,6 +748,7 @@ class PostgresClient:
                     backup_group TEXT NOT NULL DEFAULT '',
                     response_model TEXT NOT NULL DEFAULT '',
                     metadata_model TEXT NOT NULL DEFAULT '',
+                    metadata_mode TEXT NOT NULL DEFAULT '',
                     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
                     schemes JSONB NOT NULL DEFAULT '[]'::jsonb,
                     active_scheme TEXT NOT NULL DEFAULT '',
@@ -766,6 +770,12 @@ class PostgresClient:
             )
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata_model TEXT NOT NULL DEFAULT ''"
+            )
+            # 模型元数据取值模式：min（默认，按成员逐字段取最小值）/ max / avg /
+            # model（采用 metadata_model 指定真实模型的原值）。空串按「有 metadata_model
+            # 即 model，否则 min」归一化，保持旧数据语义不变。
+            await conn.execute(
+                "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata_mode TEXT NOT NULL DEFAULT ''"
             )
             await conn.execute(
                 "ALTER TABLE model_groups ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb"
@@ -4262,6 +4272,7 @@ class PostgresClient:
                 "backup_model_group": "",
                 "response_model": "",
                 "metadata_model": "",
+                "metadata_mode": "",
                 # real 行的压缩模型列表（顶层列，同 custom 行）。
                 "compress_models": cls._clean_string_list(cls._loads_json(group.get("compress_models"), [])),
                 "metadata": metadata,
@@ -4309,6 +4320,9 @@ class PostgresClient:
             "backup_model_group": str(group.get("backup_model_group") or group.get("backup_group") or "").strip(),
             "response_model": str(group.get("response_model") or "").strip(),
             "metadata_model": str(group.get("metadata_model") or "").strip(),
+            # 元数据取值模式：min/max/avg/model；空串留给读取端按「有 metadata_model 即
+            # model，否则 min」归一化，保持旧数据语义不变。
+            "metadata_mode": _normalize_metadata_mode(group.get("metadata_mode"), group.get("metadata_model")),
             # 压缩模型候选（jsonb 顶层列）：命中上下文压缩时按序取第一个可用改路由。
             "compress_models": cls._clean_string_list(cls._loads_json(group.get("compress_models"), [])),
             "metadata": metadata,
@@ -4332,6 +4346,9 @@ class PostgresClient:
         d["backup_group"] = str(d.get("backup_group") or "").strip()
         d["response_model"] = str(d.get("response_model") or "").strip()
         d["metadata_model"] = str(d.get("metadata_model") or "").strip()
+        # real 行不参与元数据聚合（无 members），空串按「有 metadata_model 即 model，
+        # 否则 min」归一化，与 custom 行同口径。
+        d["metadata_mode"] = _normalize_metadata_mode(d.get("metadata_mode"), d.get("metadata_model"))
         d["kind"] = str(d.get("kind") or "custom").strip().lower()
         if d["kind"] not in {"custom", "real"}:
             d["kind"] = "custom"
@@ -4362,7 +4379,7 @@ class PostgresClient:
         d["active_scheme"] = active_scheme
         created = d.get("created_at")
         d["created_at"] = created.timestamp() if isinstance(created, datetime) else (created or 0)
-        return {k: d.get(k) for k in ("name", "kind", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "metadata_model", "compress_models", "metadata", "schemes", "active_scheme", "created_at")}
+        return {k: d.get(k) for k in ("name", "kind", "enabled", "remark", "models", "aliases", "provider_whitelist", "provider_blacklist", "selection_strategy", "backup_group", "response_model", "metadata_model", "metadata_mode", "compress_models", "metadata", "schemes", "active_scheme", "created_at")}
 
     @classmethod
     async def _refresh_model_routing_cache(cls):
@@ -4377,8 +4394,8 @@ class PostgresClient:
     async def _upsert_model_group_on_connection(cls, conn, normalized: dict):
         return await conn.fetchrow(
             """
-            INSERT INTO model_groups(name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, compress_models, metadata, schemes, active_scheme, created_at, updated_at)
-            VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15::jsonb, $16, clock_timestamp(), now())
+            INSERT INTO model_groups(name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata_mode, compress_models, metadata, schemes, active_scheme, created_at, updated_at)
+            VALUES($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, $16::jsonb, $17, clock_timestamp(), now())
             ON CONFLICT(name) DO UPDATE SET
                 kind=EXCLUDED.kind,
                 enabled=EXCLUDED.enabled,
@@ -4391,12 +4408,13 @@ class PostgresClient:
                 backup_group=EXCLUDED.backup_group,
                 response_model=EXCLUDED.response_model,
                 metadata_model=EXCLUDED.metadata_model,
+                metadata_mode=EXCLUDED.metadata_mode,
                 compress_models=EXCLUDED.compress_models,
                 metadata=EXCLUDED.metadata,
                 schemes=EXCLUDED.schemes,
                 active_scheme=EXCLUDED.active_scheme,
                 updated_at=now()
-            RETURNING name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, compress_models, metadata, schemes, active_scheme, created_at
+            RETURNING name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata_mode, compress_models, metadata, schemes, active_scheme, created_at
             """,
             normalized["name"],
             normalized["kind"],
@@ -4410,6 +4428,7 @@ class PostgresClient:
             normalized["backup_model_group"],
             normalized["response_model"],
             normalized["metadata_model"],
+            normalized.get("metadata_mode") or "",
             cls._dumps(normalized.get("compress_models") or []),
             cls._dumps(normalized["metadata"]),
             cls._dumps(normalized["schemes"]),
@@ -4419,13 +4438,13 @@ class PostgresClient:
     @classmethod
     async def list_model_groups(cls) -> dict[str, dict]:
         async with cls.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, compress_models, metadata, schemes, active_scheme, created_at FROM model_groups ORDER BY created_at ASC, name")
+            rows = await conn.fetch("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata_mode, compress_models, metadata, schemes, active_scheme, created_at FROM model_groups ORDER BY created_at ASC, name")
         return {row["name"]: cls._model_group_row(row) for row in rows}
 
     @classmethod
     async def get_model_group(cls, name: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, compress_models, metadata, schemes, active_scheme, created_at FROM model_groups WHERE name=$1", name)
+            row = await conn.fetchrow("SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata_mode, compress_models, metadata, schemes, active_scheme, created_at FROM model_groups WHERE name=$1", name)
         return cls._model_group_row(row)
 
     @classmethod
@@ -8423,7 +8442,7 @@ class PostgresClient:
                 readonly=True,
             ):
                 group_rows = await conn.fetch(
-                    "SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, compress_models, metadata, schemes, active_scheme, created_at "
+                    "SELECT name, kind, enabled, remark, models, aliases, provider_whitelist, provider_blacklist, selection_strategy, backup_group, response_model, metadata_model, metadata_mode, compress_models, metadata, schemes, active_scheme, created_at "
                     "FROM model_groups ORDER BY created_at ASC, name"
                 )
 
@@ -8579,6 +8598,7 @@ class PostgresClient:
             "backup_model_group": "",
             "response_model": "",
             "metadata_model": "",
+            "metadata_mode": "",
             # 压缩模型候选（顶层列，不进 metadata JSONB，避免污染 /v1/models 源数据）。
             "compress_models": cls._clean_string_list(source.get("compress_models", [])),
             "metadata": payload,

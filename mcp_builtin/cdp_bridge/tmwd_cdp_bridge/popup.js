@@ -1055,8 +1055,20 @@ function showLastGenBox(show) {
 // 身份验证器（TOTP / Google Authenticator）
 // ---------------------------------------------------------------------------
 // popup 经 name='totp' 长期 port 与 background 的 WS 通道通信。密钥永不下发到
-// 本机——列表/详情帧只回 meta + 当前码 + 剩余秒数，所以这里没有离线缓存：
-// 断连时读操作直接报错（background 8s 排队兜底）。验证码每 30s 翻转，到点重取。
+// 本机——列表/详情帧只回 meta + 当前码 + **绝对失效时刻 expiresAt**，所以本机算不出
+// 码，连不上服务端时读操作直接报错（background 8s 排队兜底）。
+//
+// **数据入口只有一个：服务端推送（totp_push）**。订阅（totp_subscribe）时服务端
+// 立刻把它**内存里**的列表（meta + code + expiresAt）推回来 → popup 收到即画（首屏
+// 不必再发一次 totp_list 等回帧，这也是「首次进入要等一段时间」的修法）；此后每次
+// 翻转，服务端先刷新内存、再推给该 owner 的全部订阅者。订阅回帧与推送是**同一份**
+// 内存 → 同一 expiresAt，客户端不再自己掐表回头拉。
+//
+// **只订阅一次（全量），「本站/全部」是纯客户端视图**：订阅恒带 domain=""（拿全量），
+// 切页签只按当前 URL 主机名在本地过滤，**不再重新订阅**。旧做法切页签就换 domain 重订
+// ——既与服务端推送竞争（旧订阅的回帧/推送可能把新页签的列表冲掉 → 数据「没了」），
+// 又让服务端刷新泵只覆盖该 domain 的子集（于是「只有第一个在刷新」）。全量订阅后所有
+// 条目一起刷新，页签只影响显示。
 // ⚠ 当前码是敏感瞬时值，不写 console；otpauth 输入框内容由用户掌控。
 const TOTP_PORT_NAME = 'totp';
 const TOTP_REQ_TIMEOUT_MS = 12000;
@@ -1064,18 +1076,20 @@ const TOTP_REQ_TIMEOUT_MS = 12000;
 let totpPort = null;
 let totpReqSeq = 0;
 let totpPending = new Map(); // reqId -> {resolve, timer}
-let totpEntries = [];        // 列表 meta + 当前码（来自 totp_list_result）
+let totpEntries = [];        // **全量** meta + 当前码（服务端推送而来，与页签无关）
 let totpTab = 'site';
 let totpSiteHost = '';
-let totpTicker = null;       // 每秒倒计时；任一条到 0 → 重取列表
+let totpTicker = null;       // 每秒倒计时；只递减环号，新码由服务端 totp_push 推来
 let totpConfirmingDelete = 0;
-let totpReloading = false;   // 重取进行中标记：码翻转瞬间多条目同时归零/请求慢时，避免连环重取
+let totpEditingId = 0;       // 非 0 = 表单处于「编辑」态（保存走 totp_update，不改密钥）
 
 function ensureTotpPort() {
   if (totpPort) return totpPort;
   totpPort = chrome.runtime.connect({ name: TOTP_PORT_NAME });
   totpPort.onMessage.addListener((msg) => {
     if (!msg || msg.cmd !== 'totp_frame' || !msg.data) return;
+    // 服务端翻转推送（无 reqId）：原地更新码值/环号，不走 reqId 派发。
+    if (msg.data.type === 'totp_push') { applyTotpPush(msg.data.entries); return; }
     resolveTotpFrame(msg.data);
   });
   totpPort.onDisconnect.addListener(() => {
@@ -1141,8 +1155,11 @@ async function initAuthenticator() {
 
   addToggle.addEventListener('click', async () => {
     const box = document.getElementById('totpAddBox');
+    const willShow = box && box.hidden; // 即将展开
     if (box) box.hidden = !box.hidden;
-    if (!document.getElementById('totpAddBox').hidden) {
+    if (willShow) {
+      // 「添加」永远是新增态：清掉可能残留的编辑态与表单。
+      if (totpEditingId) clearTotpForm();
       totpSiteHost = await resolveActiveHost();
       // 「关联网站」默认填本站：扫码后手动调也省得用户敲。用户可改。
       const domainsInput = document.getElementById('totpDomainsInput');
@@ -1202,10 +1219,12 @@ async function initAuthenticator() {
 
   totpSiteHost = await resolveActiveHost();
   await reloadTotpList();
-  // 每秒倒计时：任一条到 0 就重取（密钥在服务端，本地算不了码）。
+  // 每秒倒计时纯**显示**（按 expiresAt 画环），不发请求；到点的新码由服务端推来。
   totpTicker = setInterval(tickTotpCountdown, 1000);
   window.addEventListener('unload', () => {
     if (totpTicker) clearInterval(totpTicker);
+    // popup 关闭即退订：停掉服务端到点推送（否则它继续对死连接 fire-and-forget 推）。
+    void sendTotpRequest('totp_unsubscribe', {}).catch(() => {});
   }, { once: true });
 }
 
@@ -1213,31 +1232,71 @@ function switchTotpTab(tab) {
   totpTab = tab === 'all' ? 'all' : 'site';
   document.getElementById('totpTabSite').classList.toggle('on', totpTab === 'site');
   document.getElementById('totpTabAll').classList.toggle('on', totpTab === 'all');
-  reloadTotpList();
+  // **纯视图切换**：只重画本地已拿到的全量列表，不重新订阅（订阅恒为全量）。
+  renderTotpList();
 }
 
-async function reloadTotpList() {
-  totpReloading = true;
-  try {
-    const list = document.getElementById('totpList');
-    if (!list) return;
-    if (totpTab === 'site' && !totpSiteHost) {
-      totpEntries = [];
-      renderTotpMessage('当前页面不是普通网页，无法判断站点。请在「全部」里查看。');
-      return;
-    }
-    const payload = totpTab === 'site' ? { domain: totpSiteHost } : {};
-    const resp = await sendTotpRequest('totp_list', payload);
-    if (!resp.ok) {
-      totpEntries = [];
-      renderTotpMessage(resp.error || '读取失败');
-      return;
-    }
-    totpEntries = Array.isArray(resp.data.entries) ? resp.data.entries : [];
-    renderTotpList();
-  } finally {
-    totpReloading = false;
+// 「本站」视图的域名匹配：与 server/totp_store.py 的 host_matches_domains 逐条对齐
+// （服务端才是权威，这里只为本地过滤显示）。⚠ 改这里必须同步改服务端。
+const _TOTP_HOST_CLEAN_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)/;
+
+function _totpCleanHost(value) {
+  const text = String(value || '').trim().toLowerCase();
+  const m = _TOTP_HOST_CLEAN_RE.exec(text);
+  let host = (m ? m[1] : '').trim();
+  host = host.split(':')[0].split('/')[0].split('@').pop();
+  return host.replace(/^\.+/, '').trim();
+}
+
+function totpHostMatches(host, domains) {
+  const clean = _totpCleanHost(host);
+  if (!clean) return false;
+  const hostParts = clean.split('.');
+  for (const raw of (domains || [])) {
+    const d = _totpCleanHost(String(raw));
+    if (!d) continue;
+    if (d === clean || clean.endsWith('.' + d)) return true;
+    const hasSpace = String(raw).trim().indexOf(' ') !== -1;
+    const looksLikeDomain = d.indexOf('.') !== -1 && d.indexOf(' ') === -1;
+    if (looksLikeDomain && clean.endsWith(d)
+        && clean.slice(0, clean.length - d.length).endsWith('.')) return true;
+    const tokens = hasSpace
+      ? d.split(/\s+/).filter(Boolean)
+      : (d.indexOf('.') === -1 ? [d] : []);
+    for (const tok of tokens) { if (tok && hostParts.indexOf(tok) !== -1) return true; }
   }
+  return false;
+}
+
+// 当前页签该显示的条目：全部=全量；本站=按 URL 主机名本地过滤（不重订）。
+function visibleTotpEntries() {
+  if (totpTab !== 'site') return totpEntries;
+  if (!totpSiteHost) return [];
+  return totpEntries.filter((e) => totpHostMatches(totpSiteHost, e.domains || []));
+}
+
+// 订阅恒为**全量**（domain 空）：服务端按 owner 刷新一次、推给所有订阅者；「本站」
+// 只是本地视图。这样切页签不重订（不会与推送竞争丢数据），且所有条目一起翻转。
+async function subscribeTotpFull() {
+  if (totpEntries.length === 0) renderTotpMessage('正在获取验证码…');
+  const resp = await sendTotpRequest('totp_subscribe', {});
+  if (!resp.ok) {
+    totpEntries = [];
+    renderTotpMessage(resp.error || '读取失败');
+  }
+}
+
+// 增删改后重新拉全量：服务端 invalidate 会刷新内存并推来最新快照，这里只需再订阅一次
+// （拿内存最新；服务端内存热时不重复读库）。保持当前页签视图不变。
+async function reloadTotpList() {
+  await subscribeTotpFull();
+}
+
+function sameTotpIdSet(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const ids = new Set(a.map((e) => String(e.id)));
+  for (const e of b) { if (!ids.has(String(e.id))) return false; }
+  return true;
 }
 
 function renderTotpMessage(text) {
@@ -1251,8 +1310,11 @@ function renderTotpMessage(text) {
 }
 
 function totpEmptyText() {
-  if (!totpEntries.length && totpTab === 'site' && !totpSiteHost) {
+  if (totpTab === 'site' && !totpSiteHost) {
     return '当前页面不是普通网页，无法判断站点；验证器可在「全部」里查看。';
+  }
+  if (totpTab === 'site' && totpEntries.length && !visibleTotpEntries().length) {
+    return '本站没有关联的验证器。切到「全部」可查看全部，或在「添加」里把本站加入关联网站。';
   }
   if (!totpEntries.length) return '还没有验证器。点「添加验证器」扫码或粘贴 otpauth:// 链接新增。';
   return '';
@@ -1262,7 +1324,7 @@ function renderTotpList() {
   const list = document.getElementById('totpList');
   if (!list) return;
   const keyword = (document.getElementById('totpSearch').value || '').trim().toLowerCase();
-  const rows = totpEntries.filter((entry) => {
+  const rows = visibleTotpEntries().filter((entry) => {
     if (!keyword) return true;
     const issuer = String(entry.issuer || '').toLowerCase();
     const account = String(entry.account || '').toLowerCase();
@@ -1287,11 +1349,7 @@ function formatTotpCode(code, digits) {
   return c;
 }
 
-function buildTotpRow(entry) {
-  const row = document.createElement('div');
-  row.className = 'totp-row';
-  row.dataset.id = entry.id;
-
+function buildTotpMeta(entry) {
   const meta = document.createElement('div');
   meta.className = 'meta';
   const u = document.createElement('div'); u.className = 'u';
@@ -1310,14 +1368,25 @@ function buildTotpRow(entry) {
     n.textContent = entry.note;
     meta.appendChild(n);
   }
-  row.appendChild(meta);
+  return meta;
+}
+
+function buildTotpRow(entry) {
+  const row = document.createElement('div');
+  row.className = 'totp-row';
+  row.dataset.id = entry.id;
+
+  row.appendChild(buildTotpMeta(entry));
 
   const code = document.createElement('div'); code.className = 'code';
   code.textContent = entry.code ? formatTotpCode(entry.code, entry.digits) : '······';
   row.appendChild(code);
 
   const ring = document.createElement('div'); ring.className = 'ring';
-  const remaining = Math.max(0, Math.min(entry.period || 30, entry.secondsRemaining || 0));
+  const period = Number(entry.period) > 0 ? Number(entry.period) : 30;
+  const remaining = entry.expiresAtMs
+    ? Math.max(0, Math.min(period, Math.ceil((entry.expiresAtMs - Date.now()) / 1000)))
+    : 0;
   ring.textContent = remaining;
   ring.classList.add(remaining <= 5 ? 'low' : remaining <= 10 ? 'warn' : '');
   row.appendChild(ring);
@@ -1329,6 +1398,10 @@ function buildTotpRow(entry) {
     if (entry.code) copyText(formatTotpCode(entry.code, entry.digits).replace(/\s/g, ''), ev.currentTarget);
   });
   acts.appendChild(copyBtn);
+  const editBtn = document.createElement('button');
+  editBtn.textContent = '编辑';
+  editBtn.addEventListener('click', () => openTotpEdit(entry));
+  acts.appendChild(editBtn);
   const delBtn = document.createElement('button');
   delBtn.textContent = '删除';
   delBtn.className = 'danger';
@@ -1339,29 +1412,96 @@ function buildTotpRow(entry) {
   return row;
 }
 
+// 打开「编辑」：复用「添加」表单，回填展示字段；密钥不可见也不可改（换密钥走重新添加）。
+function openTotpEdit(entry) {
+  totpEditingId = entry.id;
+  hideTotpIoPanels('');
+  const box = document.getElementById('totpAddBox');
+  box.hidden = false;
+  const secretInput = document.getElementById('totpSecretInput');
+  secretInput.value = '';
+  secretInput.disabled = true;                 // 编辑态不改密钥
+  secretInput.placeholder = '编辑时不改密钥（换密钥请重新「添加」扫码）';
+  document.getElementById('totpIssuerInput').value = entry.issuer || '';
+  document.getElementById('totpAccountInput').value = entry.account || '';
+  document.getElementById('totpDomainsInput').value = (entry.domains || []).join(', ');
+  document.getElementById('totpNoteInput').value = entry.note || '';
+  document.getElementById('totpSaveBtn').textContent = '保存修改';
+  setTotpQrStatus('', '');
+  document.getElementById('totpIssuerInput').focus();
+}
+
+// 环号按**绝对失效时刻**算（服务端下发 expiresAt，epoch 秒），不做「每秒 -1」累加：
+// 后者会因 setInterval 被节流/休眠而越走越偏。服务端下发的就是绝对时刻，本地只把
+// 环上的数字平滑画下来；到 0 停在那等下一次推送（服务端在翻转点 +0.15s 必然推来新码）。
+function setTotpEntryExpiry(entry) {
+  // 服务端下发 expiresAt（epoch 秒）；转成毫秒绝对时刻。缺省时按整周期垫一次。
+  const expSec = Number(entry.expiresAt);
+  const period = Number(entry.period) > 0 ? Number(entry.period) : 30;
+  entry.expiresAtMs = Number.isFinite(expSec) && expSec > 0
+    ? expSec * 1000
+    : Date.now() + period * 1000;
+}
+
 function tickTotpCountdown() {
-  // 倒计时归零就重取（密钥在服务端，本机不能续算下一码）。在此之前只本地递减
-  // DOM 上的剩余秒数，不重渲染整列（避免按钮抖动 / 复制动作被打断）。
+  // 列表常驻：只画环，不发请求、不重建结构。到点的新码由服务端 totp_push 推来。
   const list = document.getElementById('totpList');
   if (!list) return;
-  let needReload = false;
-  for (const row of list.querySelectorAll('.totp-row')) {
-    const id = Number(row.dataset.id);
-    const entry = totpEntries.find((e) => e.id === id);
-    if (!entry) continue;
-    const remaining = Math.max(0, (entry.secondsRemaining || 0) - 1);
-    entry.secondsRemaining = remaining;
-    const ring = row.querySelector('.ring');
-    if (ring) {
-      ring.textContent = remaining;
-      ring.classList.remove('low', 'warn');
-      ring.classList.add(remaining <= 5 ? 'low' : remaining <= 10 ? 'warn' : '');
-    }
-    if (remaining <= 0) needReload = true;
+  const now = Date.now();
+  for (const entry of totpEntries) {
+    if (!entry.expiresAtMs) continue;
+    const period = Number(entry.period) > 0 ? Number(entry.period) : 30;
+    const remaining = Math.max(0, Math.min(period, Math.ceil((entry.expiresAtMs - now) / 1000)));
+    const row = list.querySelector(`.totp-row[data-id="${entry.id}"]`);
+    if (row) patchTotpRowRing(row, remaining);
   }
-  // 自动重取尊重在途闸门：请求慢时，secondsRemaining 仍是 0，下一 tick 会再次触发——
-  // 若不加这个判断就会 1s 一次连环重取。用户主动的重取（保存/删除/切页）不受此限。
-  if (needReload && !totpReloading) void reloadTotpList();
+}
+
+// 只 patch 一行环号（递减显示），不动结构。
+function patchTotpRowRing(row, remaining) {
+  const ring = row.querySelector('.ring');
+  if (!ring) return;
+  ring.textContent = remaining;
+  ring.classList.remove('low', 'warn');
+  ring.classList.add(remaining <= 5 ? 'low' : remaining <= 10 ? 'warn' : '');
+}
+
+// 只 patch 一行码值 + 环号（新码到手后），不动结构、不碰按钮状态。
+function patchTotpRowCode(row, entry) {
+  const code = row.querySelector('.code');
+  if (code) code.textContent = entry.code ? formatTotpCode(entry.code, entry.digits) : '······';
+  const period = Number(entry.period) > 0 ? Number(entry.period) : 30;
+  const remaining = entry.expiresAtMs
+    ? Math.max(0, Math.min(period, Math.ceil((entry.expiresAtMs - Date.now()) / 1000)))
+    : 0;
+  patchTotpRowRing(row, remaining);
+}
+
+// 服务端推送（totp_push.entries）：**这是唯一的数据入口**——订阅时服务端立即推一份
+// 内存快照（首帧，恒为**全量**），此后每次翻转推新码（同一批 id）。故：id 集合变化
+// （首帧 / 增删）→ 重建结构；不变 → 原地 patch 码值/环号（不闪）。「本站/全部」是
+// 本地视图（renderTotpList 里过滤），推送永远推全量。
+function applyTotpPush(entries) {
+  if (!Array.isArray(entries)) return;
+  const next = entries;
+  for (const e of next) setTotpEntryExpiry(e); // 校准绝对失效时刻
+  if (!next.length || !sameTotpIdSet(totpEntries, next)) {
+    // 空表也走重建：否则 sameTotpIdSet([], []) 恒真，占位文案会一直挂着。
+    totpEntries = next;
+    renderTotpList();
+    return;
+  }
+  // 同一批条目：原地 patch，不重建结构（避免闪烁）。
+  const list = document.getElementById('totpList');
+  for (const item of next) {
+    const entry = totpEntries.find((x) => String(x.id) === String(item.id));
+    if (!entry) continue;
+    Object.assign(entry, item);   // 码 / expiresAt / meta 一并更新
+    if (list) {
+      const row = list.querySelector(`.totp-row[data-id="${entry.id}"]`);
+      if (row) patchTotpRowCode(row, entry);
+    }
+  }
 }
 
 async function deleteTotpEntry(entry, btn) {
@@ -1382,7 +1522,12 @@ async function deleteTotpEntry(entry, btn) {
 }
 
 function clearTotpForm() {
-  document.getElementById('totpSecretInput').value = '';
+  totpEditingId = 0;
+  const secretInput = document.getElementById('totpSecretInput');
+  secretInput.value = '';
+  secretInput.disabled = false;
+  secretInput.placeholder = '粘贴 otpauth:// 链接 / base32 密钥';
+  document.getElementById('totpSaveBtn').textContent = '保存';
   document.getElementById('totpIssuerInput').value = '';
   document.getElementById('totpAccountInput').value = '';
   document.getElementById('totpDomainsInput').value = '';
@@ -1554,6 +1699,8 @@ function parseOtpauth(text) {
 }
 
 async function saveTotpEntry() {
+  // 编辑态：只改展示字段（站点/账号/关联网站/备注），走 totp_update，**不动密钥**。
+  if (totpEditingId) { await saveTotpEdit(); return; }
   const secret = document.getElementById('totpSecretInput').value.trim();
   const issuer = document.getElementById('totpIssuerInput').value.trim();
   const account = document.getElementById('totpAccountInput').value.trim();
@@ -1573,6 +1720,27 @@ async function saveTotpEntry() {
   const original = saveBtn.textContent;
   saveBtn.textContent = '保存中…'; saveBtn.disabled = true;
   const resp = await sendTotpRequest('totp_save', payload);
+  saveBtn.disabled = false; saveBtn.textContent = original;
+  if (!resp.ok) { setTotpQrStatus('err', resp.error || '保存失败'); return; }
+  document.getElementById('totpAddBox').hidden = true;
+  clearTotpForm();
+  await reloadTotpList();
+}
+
+// 编辑保存：只提交展示字段（无 secret），服务端 totp_update 按 id 定位、不新增行。
+async function saveTotpEdit() {
+  const issuer = document.getElementById('totpIssuerInput').value.trim();
+  const account = document.getElementById('totpAccountInput').value.trim();
+  const domainsRaw = document.getElementById('totpDomainsInput').value.trim();
+  const note = document.getElementById('totpNoteInput').value.trim();
+  setTotpQrStatus('', '');
+  if (!account || !issuer) { setTotpQrStatus('err', '站点和账号都要填。'); return; }
+  const domains = domainsRaw ? domainsRaw.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean) : [];
+  if (!domains.length) { setTotpQrStatus('err', '至少关联一个网站域名。'); return; }
+  const saveBtn = document.getElementById('totpSaveBtn');
+  const original = saveBtn.textContent;
+  saveBtn.textContent = '保存中…'; saveBtn.disabled = true;
+  const resp = await sendTotpRequest('totp_update', { id: totpEditingId, issuer, account, domains, note });
   saveBtn.disabled = false; saveBtn.textContent = original;
   if (!resp.ok) { setTotpQrStatus('err', resp.error || '保存失败'); return; }
   document.getElementById('totpAddBox').hidden = true;
@@ -1626,12 +1794,28 @@ async function runTotpImport(text) {
   const resp = await sendTotpRequest('totp_import', { content: trimmed });
   if (!resp.ok) { setTotpImportStatus('err', resp.error || '导入失败'); return; }
   const d = resp.data || {};
-  const okN = d.imported || 0;
-  const errN = (d.errors || []).length;
-  let msg = `导入完成：成功 ${okN} 条` + (errN ? `，失败 ${errN} 条` : '');
-  if (errN) msg += '（首个错误：第 ' + d.errors[0].line + ' 行 ' + d.errors[0].reason + '）';
-  setTotpImportStatus(errN ? 'err' : 'ok', msg);
-  if (okN > 0) await reloadTotpList();
+  const saved = (d.imported || 0) + (d.overwritten || 0);
+  const skipN = d.skipped_count || 0;
+  const errN = (d.error_count || 0) - skipN;
+  if (saved === 0) {
+    const first = (d.errors && d.errors[0]) || null;
+    setTotpImportStatus('err', first
+      ? `没导入成功。第 ${first.line} 行：${first.reason}`
+      : '没有可导入的内容：每行需一条 otpauth:// 链接。');
+    return;
+  }
+  // 关键：导入后自动切「全部」——数据按 issuer 站点名关联，「本站」页签按当前页
+  // 域名精确匹配，往往匹配不上，留在这页会让用户以为「导了个寂寞」。
+  totpTab = 'all';
+  document.getElementById('totpTabSite').classList.remove('on');
+  document.getElementById('totpTabAll').classList.add('on');
+  await reloadTotpList();
+  let msg = `已保存 ${saved} 条`;
+  if (d.overwritten) msg += `（其中 ${d.overwritten} 条是同站点同账号，已覆盖）`;
+  if (skipN) msg += `；${skipN} 行没带账号已跳过`;
+  if (errN > 0) msg += `；${errN} 行格式有误未导入`;
+  msg += '。下方「全部」里可见。';
+  setTotpImportStatus('ok', msg);
 }
 
 // 文本框 Ctrl+Enter 直接提交导入；选文件是主路径，粘贴是兜底。

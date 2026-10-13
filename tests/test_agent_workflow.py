@@ -251,6 +251,82 @@ def test_validate_def_inputs_table():
                           inputs=[{"key": "real", "note": "x"}]))
 
 
+def test_validate_def_inputs_types():
+    """入参类型声明：type 必须 ∈ INPUT_TYPES；缺省 = string；回写规范形状。"""
+    from agent.workflow import validate_inputs, INPUT_TYPES
+
+    defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
+    defn["inputs"] = [
+        {"key": "name", "type": "string", "note": "文本"},
+        {"key": "count", "type": "number"},
+        {"key": "flag", "type": "boolean"},
+        {"key": "blob", "type": "json"},
+        {"key": "list", "type": "array"},
+        {"key": "implicit"},  # 缺省 → string
+    ]
+    validate_def(defn)
+    table = validate_inputs(defn)
+    assert table["name"]["type"] == "string"
+    assert table["count"]["type"] == "number"
+    assert table["flag"]["type"] == "boolean"
+    assert table["blob"]["type"] == "json"
+    assert table["list"]["type"] == "array"
+    assert table["implicit"]["type"] == "string"  # 缺省回退
+    # 规范形状：每条只有 key/type/note 三键（不带用户塞进来的杂字段）
+    assert set(table["name"]) == {"key", "type", "note"}
+
+    # 未知 type → 拒（文案点明期望集）
+    bad = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
+    bad["inputs"] = [{"key": "k", "type": "wat"}]
+    with pytest.raises(WorkflowDefError, match="unknown type"):
+        validate_def(bad)
+    # 大小写不敏感（JSON 不规范时常见大写）
+    ok_ci = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
+    ok_ci["inputs"] = [{"key": "k", "type": "NUMBER"}]
+    validate_def(ok_ci)
+    # INPUT_TYPES 五元，和前端 WorkflowInputType 一致
+    assert INPUT_TYPES == ("string", "number", "boolean", "json", "array")
+
+
+def test_coerce_inputs_types():
+    """类型矫正：字符串数字/布尔按声明还原，array 必须真的是数组，未声明键透传。"""
+    from agent.workflow import coerce_inputs
+
+    defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}],
+            "edges": [],
+            "inputs": [
+                {"key": "n", "type": "number"},
+                {"key": "b", "type": "boolean"},
+                {"key": "s", "type": "string"},
+                {"key": "arr", "type": "array"},
+                {"key": "obj", "type": "json"},
+            ]}
+    out = coerce_inputs(defn, {
+        "n": "7",          # cron JSON / Agent 传字符串数字 → 还原成数
+        "b": "true",
+        "s": 42,           # 数字给了 string 槽 → 转字符串
+        "arr": '["a","b"]',
+        "obj": {"k": 1},
+        "extra": "未声明键原样透传",
+    })
+    assert out == {"n": 7, "b": True, "s": "42",
+                   "arr": ["a", "b"], "obj": {"k": 1}, "extra": "未声明键原样透传"}
+    # 显式 null 原样保留（丢掉会让 $input.n 变成 missing field）
+    assert coerce_inputs(defn, {"n": None, "b": True}) == {"n": None, "b": True}
+    # 数字槽收了非数字 → 报错
+    with pytest.raises(Exception, match="expected a number"):
+        coerce_inputs(defn, {"n": "abc"})
+    # boolean 槽收了乱串 → 报错
+    with pytest.raises(Exception, match="expected a boolean"):
+        coerce_inputs(defn, {"b": "maybe"})
+    # array 槽收了对象 JSON → 报错（必须真的是数组）
+    with pytest.raises(Exception, match="expected a JSON array"):
+        coerce_inputs(defn, {"arr": '{"a":1}'})
+    # bool 不是 number（Python bool 是 int 子类，须显式拦）
+    with pytest.raises(Exception, match="expected a number"):
+        coerce_inputs(defn, {"n": True})
+
+
 def test_validate_def_triggers_table():
     """启动方式：只有 cron 是声明式的（手动/Agent 隐式常显）；params 供值。"""
     from agent.workflow import validate_triggers
@@ -294,23 +370,36 @@ def test_validate_def_triggers_table():
 
 
 def test_validate_def_end_and_failure():
-    """结束/失败终端配置：通知渠道多选 + 失败三档操作。"""
+    """结束终端配置（合并后）：通知（模版/渠道/时机）+ 失败只配重试 Agent。"""
     base = [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}]
     d = _def(base)
     d["end"] = {"notify_template": "wf {$run.status}", "notify_channels": ["u1", "u2"],
-                "notify_params": {"env": "prod"}}
-    d["failure"] = {"action": "notify_retry_agent", "agent_id": 3}
+                "notify_when": "always", "notify_params": {"env": "prod"}}
+    d["failure"] = {"agent_id": 3}
     validate_def(d)
+    end, failure = __import__("agent.workflow", fromlist=["validate_end_failure"]).validate_end_failure(d)
+    assert end["notify_when"] == "always"
+    assert failure == {"agent_id": 3}
 
-    # retry 缺 agent_id → 拒
+    # notify_when 三值合法
+    for when in ("success", "failed", "always"):
+        validate_def({**d, "end": {**d["end"], "notify_when": when}})
+    # 未知 notify_when → 拒
     with pytest.raises(WorkflowDefError):
-        validate_def({**d, "failure": {"action": "notify_retry_agent"}})
-    # 未知 action → 拒
+        validate_def({**d, "end": {**d["end"], "notify_when": "wat"}})
+    # 旧 failure.action 字段已废弃 → 拒
     with pytest.raises(WorkflowDefError):
-        validate_def({**d, "failure": {"action": "wat"}})
+        validate_def({**d, "failure": {"action": "none"}})
+    with pytest.raises(WorkflowDefError):
+        validate_def({**d, "failure": {"action": "notify_retry_agent", "agent_id": 3}})
+    # agent_id 非数字 → 拒
+    with pytest.raises(WorkflowDefError):
+        validate_def({**d, "failure": {"agent_id": "x"}})
+    # agent_id 缺省 = 不重试，合法
+    validate_def({**d, "failure": {}})
     # 渠道必须是字符串数组 → 拒
     with pytest.raises(WorkflowDefError):
-        validate_def({**d, "end": {"notify_channels": [1, 2]}})
+        validate_def({**d, "end": {**d["end"], "notify_channels": [1, 2]}})
 
 
 def test_validate_def_kind_specific_required_fields():

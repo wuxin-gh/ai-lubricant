@@ -49,14 +49,26 @@ except Exception:  # pragma: no cover - 引擎未初始化时降级（解耦，�
 
 
 # ── 常量（对齐 07 / 01 §4.2）─────────────────────────────────────
-#: 07 §2.2 规则 7：步骤类型枚举（含 AI/agent 步骤，执行侧先占位）
+#: 07 §2.2 规则 7：步骤类型枚举（含 AI/agent 步骤 + 流程控制步骤，01 §4.2 扩展）
 STEP_TYPES: frozenset[str] = frozenset(
     {
         "request", "page", "android", "ios", "wait", "script", "check",
         "sql", "ws", "custom",
         "ai_judge", "agent_action", "agent_workflow",
+        # 流程控制（executor 区域栈解释，无工具、无 post_checks）。
+        "if", "else_if", "else", "end_if", "break", "end_scenario",
     }
 )
+
+#: 流程控制步骤（if/else_if/else/end_if/break/end_scenario）：结构性，豁免 R5
+#: 后置校验要求，并需成块平衡（R22）。
+CONTROL_FLOW_TYPES: frozenset[str] = frozenset(
+    {"if", "else_if", "else", "end_if", "break", "end_scenario"}
+)
+#: if 块边界类型：if 开块，end_if 闭块；else_if/else 是块内分支。
+BLOCK_OPENERS = frozenset({"if"})
+BLOCK_CLOSERS = frozenset({"end_if"})
+BLOCK_BRANCHES = frozenset({"else_if", "else"})
 
 #: 07 §4 A4 / §2.2 规则 9：自定义工具白名单前缀（custom:xxx 属框架自定义工具）
 CUSTOM_TOOL_PREFIX = "custom:"
@@ -341,7 +353,7 @@ def _check_scope_prefixes(obj: Any, path: str, res: ValidationResult) -> None:
 
 def _check_step_types(steps: Sequence[Mapping[str, Any]], res: ValidationResult,
                      unregistered_as_hallucination: bool = False) -> None:
-    """07 §2.2 规则 7：步骤类型合法（10 种枚举，01 §4.2）。
+    """07 §2.2 规则 7：步骤类型合法（01 §4.2 枚举，含流程控制扩展）。
 
     `type` 缺失（只有 tool 的交换格式）不判；工具名合法性交给规则 9 / A4。
     `unregistered_as_hallucination=True` 时对未注册类型追加 A4（07 §4 A4 加强）。
@@ -354,7 +366,7 @@ def _check_step_types(steps: Sequence[Mapping[str, Any]], res: ValidationResult,
             res.add(f"$.steps[{i}].type", "R7_step_type_valid",
                     f"步骤类型不合法：{stype!r}（07 §2.2 规则 7：合法类型 {sorted(STEP_TYPES)}）",
                     SEVERITY_ERROR,
-                    hint="type 必须是 request/page/android/ios/wait/script/check/sql/ws/custom 之一")
+                    hint="type 必须是 request/page/android/ios/wait/script/check/sql/ws/custom 之一，或流程控制 if/else_if/else/end_if/break/end_scenario")
             if unregistered_as_hallucination:
                 res.add(f"$.steps[{i}].type", "A4_fabricated_ref",
                         f"步骤类型 {stype!r} 未注册，疑似凭空构造（07 §4 A4）", SEVERITY_ERROR)
@@ -642,9 +654,13 @@ def _check_post_checks_required(step: Mapping[str, Any], res: ValidationResult) 
     """07 §2.2 规则 5：后置校验必填（每个 enabled 步骤 post_checks ≥ 1）。
 
     check 步骤的断言写在 params.checks / params.assertions（executor 兼容），
-    视为满足后置校验要求；disabled 步骤（enabled=false）跳过。
+    视为满足后置校验要求；disabled 步骤（enabled=false）跳过；
+    流程控制步骤（if/else_if/else/end_if/break/end_scenario）是结构性步骤，
+    不跑工具，豁免。
     """
     if step.get("enabled", True) is False:
+        return
+    if step.get("type") in CONTROL_FLOW_TYPES:
         return
     if step.get("post_checks") or step.get("assertions"):
         return
@@ -655,6 +671,39 @@ def _check_post_checks_required(step: Mapping[str, Any], res: ValidationResult) 
             f"步骤 {step.get('step_key')} 缺少后置校验（07 §2.2 规则 5：每个 enabled 步骤 post_checks ≥ 1）",
             SEVERITY_ERROR,
             hint="为该步骤添加至少一条 post_checks（如 status_code/json_path）")
+
+
+def _check_control_blocks(steps: Sequence[Mapping[str, Any]], res: ValidationResult) -> None:
+    """流程控制成块合法性（01 §4.2 扩展：executor 区域栈解释的结构前提）。
+
+    - if/else_if/else/end_if 配对平衡：end_if 比开块多 → error；扫完仍有开块 → error
+    - else_if / else 必须在 if 块内（栈空即 error）
+    - break 不做配对检查（执行期跳出当前块，栈空时等价结束场景）
+    """
+    stack: list[tuple[int, str]] = []  # (steps 索引, step_key)
+    for i, step in enumerate(steps):
+        stype = step.get("type")
+        if stype in BLOCK_OPENERS:
+            stack.append((i, str(step.get("step_key"))))
+        elif stype in BLOCK_BRANCHES:
+            if not stack:
+                res.add(f"$.steps[{i}].type", "R22_block_balance",
+                        f"{stype!r} 不在任何 if 块内（流程控制成块：else_if/else 必须跟在 if 分支后）",
+                        SEVERITY_ERROR,
+                        hint="else_if/else 前面需要一个 if 步骤，分支结束后用 end_if 闭合")
+        elif stype in BLOCK_CLOSERS:
+            if not stack:
+                res.add(f"$.steps[{i}].type", "R22_block_balance",
+                        f"end_if 没有对应的 if 块（多了一个闭合）",
+                        SEVERITY_ERROR,
+                        hint="删掉多余的 end_if，或在它前面补一个 if 步骤")
+            else:
+                stack.pop()
+    for i, key in stack:
+        res.add(f"$.steps[{i}].type", "R22_block_balance",
+                f"if 块未闭合：{key!r} 的 if 缺少 end_if",
+                SEVERITY_ERROR,
+                hint="每个 if 块用 end_if 闭合，分支内步骤才会被正确跳过")
 
 
 # ── 入口 ────────────────────────────────────────────────────────
@@ -686,6 +735,7 @@ def validate(
     _check_references(scenario, res)
     steps = _normalized_steps(scenario.get("steps"), res)
     _check_step_uniqueness(steps, res)
+    _check_control_blocks(steps, res)  # 流程控制成块平衡（R22，executor 区域栈结构前提）
     step_keys = {str(s.get("step_key")) for s in steps}
     _check_flow(scenario.get("flow"), step_keys, res)
 
@@ -708,6 +758,7 @@ def validate(
 
 __all__ = [
     "STEP_TYPES",
+    "CONTROL_FLOW_TYPES",
     "CUSTOM_TOOL_PREFIX",
     "EPHEMERAL_SCOPES",
     "KNOWN_SCOPES",

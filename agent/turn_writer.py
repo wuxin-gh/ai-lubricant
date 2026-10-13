@@ -109,6 +109,72 @@ def merge_question_into_content(content: str, event: dict) -> str:
     return f"{content}\n\n{question}".strip("\n")
 
 
+async def resolve_context_window(model_id: str) -> int:
+    """模型的有效上下文上限（token）。**PG 事实源优先**（model_groups 表）。
+
+    前端的 token 详情原先拿「会话选中的模型名」去浏览器侧拉的模型目录里 join
+    ``max_context_tokens``——模型列表请求失败退化成无上限的兜底项、自定义组名与
+    真实模型名对不上，都会 join 失败显示「上限未知」，哪怕 PG 里明明配了 1M。
+    服务端知道自己本轮用的是哪个模型（done.model），把上限随 usage 一起发下去，
+    前端不必再猜。
+
+    口径（server/db.load_model_catalog_source 同源）：``model_groups`` 是唯一真相
+    源——kind='real' 行的 metadata JSONB 承载真实模型元数据；kind='custom' 行是
+    自定义模型组，组名本身没有元数据，按成员取**最小**窗口（组能路由到的最小窗口
+    才是这轮真正安全的上限）。旧 ``model_metadata`` 表与内存目录只作兜底。
+    """
+    if not model_id:
+        return 0
+    try:
+        from db import PostgresClient
+
+        if PostgresClient.pool:
+            group = await PostgresClient.get_model_group(model_id)
+            if group is not None:
+                if str(group.get("kind") or "") == "real":
+                    try:
+                        window = int((group.get("metadata") or {}).get("max_context_tokens") or 0)
+                    except (TypeError, ValueError):
+                        window = 0
+                    if window > 0:
+                        return window
+                # 自定义组：组名没有元数据行，成员窗口取最小（组能路由到的最小窗口
+                # 才是这轮真正安全的上限）。一条 SQL 拉齐，不逐成员往返。
+                members = [m for m in (group.get("models") or []) if isinstance(m, str) and m]
+                if members:
+                    rows = await PostgresClient.pool.fetch(
+                        """
+                        SELECT name, metadata->>'max_context_tokens' AS ctx
+                        FROM model_groups
+                        WHERE name = ANY($1::text[])
+                        """,
+                        members,
+                    )
+                    windows: list[int] = []
+                    for row in rows:
+                        try:
+                            value = int(row["ctx"] or 0)
+                        except (TypeError, ValueError):
+                            value = 0
+                        if value > 0:
+                            windows.append(value)
+                    if windows:
+                        return min(windows)
+            # 无 model_groups 行（或 real 行没配窗口）→ 旧表兜底（存量数据仍在）。
+            direct = await PostgresClient.get_model_max_context_tokens(model_id)
+            if direct:
+                return int(direct)
+    except Exception:  # noqa: BLE001 — PG 读不到就退内存目录，绝不阻断回合收口
+        pass
+    try:
+        from rate_limiter import ModelClientPool
+
+        info = ModelClientPool.get_model_info(model_id) or {}
+        return int(info.get("max_context_tokens") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 class ConversationTurnWriter:
     """Accumulates one assistant turn's events and writes both stores.
 
@@ -194,6 +260,19 @@ class ConversationTurnWriter:
 
     async def handle(self, event: dict) -> dict:
         etype = str(event.get("type") or "")
+        # 必须在 apply_frame 之前补 context_window：done 事件的 usage 是本方法唯一
+        # 拿到它的地方，而 apply_frame 会把 usage 一并收进累积器（随后落库）——晚一步
+        # 补就只进了广播帧、没进消息行的 usage 列，刷新后 token 详情照样显示「上限未知」。
+        if etype == "done" and isinstance(event.get("usage"), dict) and not event["usage"].get("context_window"):
+            # done 帧附带本轮模型的有效上下文上限（见 resolve_context_window）。同一个
+            # usage dict 既随帧广播给前端、又随 caller 的终态 update_message 落库；
+            # 顶层 context_window 给不走 usage 的帧消费者兜底。
+            model_name = str(event.get("model") or "")
+            window = await resolve_context_window(model_name) if model_name else 0
+            if window > 0:
+                event["context_window"] = window
+                event["usage"]["context_window"] = window
+
         meta = self.apply_frame(event)
 
         if etype == "tool_call":

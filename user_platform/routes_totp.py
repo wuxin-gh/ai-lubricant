@@ -129,24 +129,17 @@ async def list_totp_credentials(user: User = Depends(get_current_user)) -> dict:
             label_by_owner = {}
             for oid in owner_ids:
                 label_by_owner[oid] = await _owner_label(conn, oid)
-        # 逐条取码（复用 list + get 的口径：meta + code）
+        # 逐条取码（复用 list + get 的口径：meta + code）；管理员分支按 owner 逐个取。
         entries = []
         for oid in owner_ids:
-            for meta in await totp_store.list_credentials(oid):
-                full = await totp_store.get_credential(oid, meta["id"])
-                if full:
-                    full["ownerLabel"] = label_by_owner.get(oid, oid)
-                    entries.append(full)
+            for full in await totp_store.list_with_codes(oid):
+                full["ownerLabel"] = label_by_owner.get(oid, oid)
+                entries.append(full)
         entries.sort(key=lambda e: e.get("updatedAt") or "", reverse=True)
         return {"ok": True, "entries": entries, "admin": True}
 
-    entries = await totp_store.list_credentials(str(user.id))
-    # 列表只回 meta；为让网页直接展示当前码，逐条补 code（同 owner，无越权）。
-    enriched = []
-    for meta in entries:
-        full = await totp_store.get_credential(str(user.id), meta["id"])
-        enriched.append(full or meta)
-    return {"ok": True, "entries": enriched, "admin": False}
+    # 一次取表、同一时刻算码（list_with_codes）——替代 list + 逐条 get 的 N+1。
+    return {"ok": True, "entries": await totp_store.list_with_codes(str(user.id)), "admin": False}
 
 
 async def _owner_label(conn, owner_user_id: str) -> str:
@@ -312,6 +305,7 @@ async def import_totp_credentials(
     imported = 0
     overwritten = 0
     skipped_blank = 0
+    skipped_account = 0
     errors: list[dict] = []
     error_count = 0
     owner = str(user.id)
@@ -347,11 +341,18 @@ async def import_totp_credentials(
             )
         except ValueError as exc:
             code = str(exc)
+            # 缺账号（该行 otpauth 本身没带）→ 归入「跳过」，不是格式错误。文案区分。
+            reason = _import_error_message(code)
+            skipped = code == "account_required"
+            if skipped:
+                skipped_account += 1
+                reason = "该行没有账号（otpauth 缺 account），已跳过"
             # 配额超限：一次导入里同码只记一次，避免几十行重复错误盖住真正问题。
-            error_count += 1
             if code != "totp_quota_exceeded" or not any(e.get("quota") for e in errors):
                 if len(errors) < _IMPORT_MAX_ERRORS:
-                    errors.append({"line": idx, "reason": _import_error_message(code), "quota": code == "totp_quota_exceeded"})
+                    errors.append({"line": idx, "reason": reason, "quota": code == "totp_quota_exceeded", "skipped": skipped})
+            if not skipped:
+                error_count += 1
             continue
         if existed:
             overwritten += 1
@@ -366,6 +367,8 @@ async def import_totp_credentials(
         "skipped_blank": skipped_blank,
         "errors": errors,
         "error_count": error_count,
+        # 缺账号的行是数据本身没带账号，不是出错——与 error_count 分开回，前端才好区分。
+        "skipped_account": skipped_account,
     }
 
 

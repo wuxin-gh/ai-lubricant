@@ -5,7 +5,7 @@ GenericAgent's L3 operating procedures. SOP bodies are real files under the Agen
 ## Core files
 
 - `memory_management_sop.md` — L1/L2/L3/L4 memory layers and `start_long_term_update`.
-- `browser_sop.md` — unified `web` tool (scan/execute/tabs/screenshot).
+- `browser_sop.md` — unified `web` tool (read_page/execute/tabs/screenshot/traffic).
 - `scheduled_task_sop.md` — scheduler via `capability_call(name="scheduler.*")`.
 - `mcp_usage_sop.md` — dynamic MCP services through `capability_call`.
 

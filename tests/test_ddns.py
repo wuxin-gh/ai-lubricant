@@ -434,6 +434,53 @@ def test_plan_leaves_families_without_an_ip_alone():
     assert not any(p["type"] == "AAAA" for p in plan), "AAAA untouched without an IPv6"
 
 
+def test_plan_adopts_identical_unmarked_record_instead_of_adding():
+    """Regression: aliyun/CF reject a duplicate (name,type,value) triple
+    (DomainRecordDuplicate). An unmarked record that already points at the
+    target IP must be adopted (marker stamped), never re-created."""
+    existing = [_row("1", "www", "A", "8.8.8.8", remark=None)]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6=None, comment="ddns",
+    )
+    assert [(p["action"], p["record"], p["type"], p["id"]) for p in plan] == [
+        ("adopted", "www", "A", "1")
+    ], plan
+
+
+def test_plan_adds_when_no_record_has_the_target_value():
+    # Same sub+type but a different value → a second (multi-value) record is a
+    # legitimate add; only an identical triple would be rejected.
+    existing = [_row("1", "www", "A", "9.9.9.9", remark=None)]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6=None, comment="ddns",
+    )
+    assert [(p["action"], p["record"]) for p in plan] == [("added", "www")]
+
+
+def test_plan_ignores_provider_record_case():
+    """A hand-created "WWW" record is the same RR as the configured "www" —
+    matching must be case-insensitive or the planner adds a duplicate."""
+    existing = [_row("1", "WWW", "A", "8.8.8.8", remark=None)]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6=None, comment="ddns",
+    )
+    assert [(p["action"], p["record"]) for p in plan] == [("adopted", "www")], plan
+
+
+def test_plan_takeover_never_emits_adopted():
+    # Takeover mode already manages every row in the list, so an exact-value
+    # record is updated-or-kept, never adopted.
+    existing = [_row("1", "www", "A", "8.8.8.8", remark=None)]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6=None, comment=None,
+    )
+    assert plan == [], plan
+
+
 def test_plan_noop_when_everything_matches():
     existing = [
         _row("1", "www", "A", "8.8.8.8", remark="ddns"),
@@ -497,6 +544,32 @@ async def test_cloudflare_adds_missing(monkeypatch):
         ("api.example.com", "A", "added"),
         ("api.example.com", "AAAA", "added"),
     }
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_adopts_instead_of_posting_duplicate(monkeypatch):
+    """Same regression for CF: an identical unmarked record is PUT (marker
+    stamped), never POSTed (which CF rejects as a duplicate)."""
+    prov = sync.CloudflareProvider(
+        {"domain": "example.com", "names": ["www"],
+         "api_token": "tok", "proxied": False, "comment": "ddns"}
+    )
+    dns = [{"id": "r1", "name": "www.example.com", "type": "A", "content": "8.8.8.8", "comment": ""}]
+    mutations: list[tuple[str, str]] = []
+
+    async def fake_request(session, method, path, **kw):
+        if method == "GET" and path == "/zones":
+            return [{"id": "z1", "name": "example.com"}]
+        if method == "GET":
+            return dns
+        mutations.append((method, path))
+        return {"id": "x"}
+
+    monkeypatch.setattr(prov, "_request", fake_request)
+    changes = await prov.sync(ipv4="8.8.8.8", ipv6=None)
+    assert changes == [], "adopting is not a resolution change"
+    # exactly one PUT (stamp marker), no POST.
+    assert mutations == [("PUT", "/zones/z1/dns_records/r1")], mutations
 
 
 # ── aliyun provider ───────────────────────────────────────────────────────
@@ -648,6 +721,36 @@ async def test_aliyun_takeover_adopts_user_records(monkeypatch):
     assert len(updates) == 1 and updates[0]["RecordId"] == "100" and updates[0]["Value"] == "8.8.8.8"
     assert not any("Remark" in c for c in calls), "takeover mode never calls remark"
     assert not any(c.get("RecordId") == "200" for c in calls), "outside the list untouched"
+
+
+@pytest.mark.asyncio
+async def test_aliyun_never_adds_when_identical_record_exists(monkeypatch):
+    """Regression for DomainRecordDuplicate: an unmarked record already pointing
+    at the target IP is adopted (remark stamped) — AddDomainRecord is never
+    called, so the provider can never answer 400 DomainRecordDuplicate."""
+    _install_fake_alidns(monkeypatch)
+    prov = sync.AliyunProvider(
+        {"domain": "example.com", "names": ["www"],
+         "access_key_id": "id", "access_key_secret": "sec", "region_id": "cn-hangzhou",
+         "comment": "ddns"}
+    )
+    describe = {"DomainRecords": {"Record": [
+        {"RecordId": "100", "RR": "www", "Type": "A", "Value": "8.8.8.8", "Remark": None},
+    ]}}
+    monkeypatch.setattr(prov, "_build_client", lambda cfg: object(), raising=False)
+    calls: list[dict] = []
+
+    def fake_do(client, request):
+        calls.append(request.fields)
+        return describe if len(calls) == 1 else {}
+    monkeypatch.setattr(prov, "_do", fake_do)
+
+    changes = await prov.sync(ipv4="8.8.8.8", ipv6=None)
+    assert changes == [], "adopting an identical record is not a DNS change"
+    # One Describe + one remark stamp; no Add, no Update, no Delete.
+    assert len(calls) == 2, calls
+    assert "Value" not in calls[1], "Add/Update must not be issued for an adopted record"
+    assert calls[1].get("RecordId") == "100" and calls[1].get("Remark") == "ddns"
 
 
 @pytest.mark.asyncio

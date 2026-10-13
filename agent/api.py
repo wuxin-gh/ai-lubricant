@@ -242,7 +242,7 @@ _AGENT_CONFIG = AgentConfig()
 _SUPERVISOR_HINT = (
     "\n\n[Supervisor Mode] You supervise; you do NOT do the work. Never perform the "
     "task yourself — no file_write/file_patch, no side-effect code_run, no browser "
-    "actions. Only read-only probing is allowed (file_read, web scan, read-only "
+    "actions. Only read-only probing is allowed (file_read, web read_page, read-only "
     "inspect). Your loop: decompose the user's goal → spawn_subagent (role: "
     "explore|verify|build, self-contained task brief) → verify its evidence → rework "
     "via a new spawn if it fails. Delegation is your default action, not a last "

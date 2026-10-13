@@ -43,6 +43,7 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
             browser_batch,
             browser_close_tab,
             browser_execute_js,
+            browser_fill_credential,
             browser_focus_tab,
             browser_get_tabs,
             browser_navigate,
@@ -77,6 +78,7 @@ def _load_cdp_bridge_tools() -> dict[str, Callable]:
         "browser_navigate": browser_navigate,
         "browser_screenshot": browser_screenshot,
         "browser_totp_code": browser_totp_code,
+        "browser_fill_credential": browser_fill_credential,
         "browser_network_start": browser_network_start,
         "browser_network_get": browser_network_get,
         "browser_network_stop": browser_network_stop,
@@ -497,15 +499,47 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
         {"type": "object", "properties": {"tab_id": {"type": "string", "default": ""}}},
     ),
     (
+        "browser_fill_credential",
+        "browser_fill_credential",
+        "Type a saved credential (2FA code or password) INTO the page — it is NEVER "
+        "returned to you. Pass `kind` ('otp' for a 2FA/verification code, 'password' for "
+        "a login password) plus the login page `url` (or bare `domain`) and, when several "
+        "entries exist, the `account`. The value is resolved server-side, handed to the "
+        "browser extension, and typed straight into the field — it never appears in this "
+        "result, the conversation, or any log. You get back a receipt only (status, "
+        "filled, field, entry, expiresAt for otp). Use this whenever a login form "
+        "asks for a password or a 2FA code. Do NOT use it to *read* a code — that is "
+        "browser_totp_code. Pass `selector` only if the field must be pinned explicitly.",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["otp", "password"],
+                         "description": "'otp' = 2FA/verification code; 'password' = login password."},
+                "url": {"type": "string", "default": "",
+                        "description": "Login page URL; its hostname(+port) selects the matching credential."},
+                "domain": {"type": "string", "default": "",
+                           "description": "Bare domain to match when no URL is at hand (e.g. github.com)."},
+                "account": {"type": "string", "default": "",
+                            "description": "Account/username to disambiguate when the site has several saved entries."},
+                "selector": {"type": "string", "default": "",
+                             "description": "Optional CSS selector to pin the target field explicitly."},
+                "tab_id": {"type": "string", "default": ""},
+            },
+            "required": ["kind"],
+        },
+    ),
+    (
         "browser_totp_code",
         "browser_totp_code",
         "Get the current two-factor (TOTP) verification code for a site the user has "
         "saved in their authenticator. Pass the login page `url` (its hostname is "
         "matched against the entry's linked domains) or a bare `domain`. Returns one or "
-        "more entries with `code` + `secondsRemaining`. Use it when a login form asks "
-        "for a 2FA / verification / authenticator code: fetch the code, then fill it. "
-        "If the result is empty, tell the user to add the site's QR in the extension "
-        "popup (🛡 icon) or the web console — do NOT invent a code.",
+        "more entries with `code` + `expiresAt` (absolute epoch seconds when the code "
+        "rotates). Use it only when you must *read* "
+        "a code yourself — to fill a login form, prefer browser_fill_credential, which "
+        "keeps the code out of your context. If the result is empty, tell the user to "
+        "add the site's QR in the extension popup (🛡 icon) or the web console — do NOT "
+        "invent a code.",
         {
             "type": "object",
             "properties": {

@@ -85,34 +85,56 @@ async def _resolve_inputs(definition: dict, trigger: dict | None, owner: str | N
 
     - ``custom`` → ``params.value`` (each key → ``$input.<key>``); a run-level
       ``args[key]`` overrides it key by key.
+    - ``agent`` → the launching agent supplies them: its ``args`` override
+      ``params.value`` key by key (``value`` is only the fallback for an
+      unattended cron fire of an agent-sourced trigger).
     - ``account_list`` → ``$input.accounts`` = the resolved account list. When a
       fan-out supplies ``single_account``, that one account becomes the value
       (the whole-graph-per-account mode).
+    - no trigger (manual / implicit agent) → the declared inputs are seeded
+      from ``args`` key by key, so the run panel's typed form populates
+      ``$input.*`` even without a launch method selected.
+
+    Everything the *caller* supplies (trigger value / args) is then coerced to
+    the declared input type, so a cron JSON or an Agent passing ``"7"`` for a
+    ``number`` input arrives as ``7``. The ``account_list`` branch is exempt —
+    ``$input.accounts`` is engine-produced (a list normally, a single account
+    object under fan-out) and is already the right shape.
     """
-    from agent.workflow import validate_triggers
+    from agent.workflow import validate_triggers, validate_inputs, coerce_inputs
 
     resolved: dict[str, Any] = {}
+    declared = validate_inputs(definition)
     trigger_id = trigger.get("id") if trigger else None
     spec = next((t for t in validate_triggers(definition) if t["id"] == trigger_id), None) if trigger_id else None
 
     if spec is None:
-        # 未选启动方式（手动/Agent 隐式启动）：只用显式 args。
-        return resolved
+        # 未选启动方式（手动/Agent 隐式启动）：声明入参直接由 args 按键填充，
+        # 这样运行面板按入参表填的值会落到 $input.*（而不只停在 $args）。
+        for k in declared:
+            if k in args:
+                resolved[k] = args[k]
+        return coerce_inputs(definition, resolved)
 
     params = spec.get("params") or {}
     source = params.get("source") or "custom"
-    if source == "custom":
+    if source in ("custom", "agent"):
+        # custom 与 agent 运行时同构（value 打底、args 逐键覆盖）；区别是语义——
+        # agent 来源时 args 来自启动方 Agent，value 只是定时触发的兜底。
         value = params.get("value") or {}
         if isinstance(value, dict):
-            for k, v in value.items():
-                resolved[k] = args[k] if k in args else v
-    else:  # account_list
-        if single_account is not None:
-            # 多组扇出的单跑：本次这一遍只放当前账号（$input.accounts = 单个账号对象）。
-            resolved["accounts"] = single_account
-        else:
-            resolved["accounts"] = await _resolve_accounts(owner, params.get("url") or "")
-    return resolved
+            resolved.update(value)
+        # 声明了的入参：显式 args 优先（args 里没带的 key 保持 value 的兜底值）。
+        for k in declared:
+            if k in args:
+                resolved[k] = args[k]
+        return coerce_inputs(definition, resolved)
+
+    # account_list（不矫正）：值由引擎给出，形状本就是对的。
+    if single_account is not None:
+        # 多组扇出的单跑：本次这一遍只放当前账号（$input.accounts = 单个账号对象）。
+        return {"accounts": single_account}
+    return {"accounts": await _resolve_accounts(owner, params.get("url") or "")}
 
 
 def _resolve_accounts_nowait(owner: str | None, url: str) -> list[dict]:
@@ -283,11 +305,12 @@ async def _execute(
 async def _fire_terminal(
     def_row: dict, definition: dict, run_id: int, result: dict, owner_str: str | None,
 ) -> None:
-    """End notification / failure action after a run reaches a terminal state.
+    """End notification / failure retry after a run reaches a terminal state.
 
-    Success-like (``ok``/``partial``) → the 结束 node's notification. Failed →
-    the 失败 node's ``action`` (none / notify / notify+agent-retry). Everything
-    here is best-effort: a dead webhook or a crashed agent must not surface.
+    The merged 结束 config decides both: ``notify_when`` (success/failed/always)
+    gates the notification, and ``failure.agent_id`` (when set) hands the failure
+    context to an agent on a failed run. Everything here is best-effort: a dead
+    webhook or a crashed agent must not surface.
     """
     from agent.workflow import validate_end_failure
 
@@ -296,22 +319,23 @@ async def _fire_terminal(
     failed_node, failed_error = _first_failure(result)
     template = end.get("notify_template") or ""
     is_failed = status == "failed"
-    is_success = status in ("ok", "partial")  # 只有真正跑完才报「成功」；cancelled/interrupted 不报。
+    is_success = status in ("ok", "partial")  # cancelled/interrupted 不是真正的完成/失败，任何时机都不报
 
-    # 失败且 action=none → 什么都不做。
-    if is_failed and failure.get("action") == "none":
-        return
-
-    # 通知：成功用 end 的渠道；失败（notify / notify_retry_agent）也用同一套渠道。
-    channels = end.get("notify_channels") or []
-    if (is_success or is_failed) and channels and template:
+    when = end.get("notify_when") or "always"
+    should_notify = bool(
+        template
+        and (end.get("notify_channels") or [])
+        and ((when == "success" and is_success) or (when == "failed" and is_failed) or when == "always")
+    )
+    if should_notify:
         text = _render_notify(template, def_row, run_id, status, failed_node, failed_error)
-        await _dispatch_notify(owner_str, channels, text, run_id,
-                               end.get("notify_params") or {}, status, failed_node, failed_error)
+        await _dispatch_notify(owner_str, end["notify_channels"], text, run_id,
+                               status, failed_node, failed_error,
+                               extra_params=end.get("notify_params") or {})
 
-    # Agent 重试：把失败上下文交给 Agent 自行判断是否重跑。
-    if is_failed and failure.get("action") == "notify_retry_agent":
-        await _retry_with_agent(failure.get("agent_id"), def_row, run_id, failed_node, failed_error)
+    # Agent 重试：失败 + 配了重试 Agent → 把失败上下文交给它自行判断是否重跑。
+    if is_failed and failure.get("agent_id"):
+        await _retry_with_agent(failure["agent_id"], def_row, run_id, failed_node, failed_error)
 
 
 def _first_failure(result: dict) -> tuple[str, str]:
@@ -348,14 +372,20 @@ def _render_notify(template: str, def_row: dict, run_id: int, status: str,
 
 async def _dispatch_notify(
     owner_str: str | None, channels: list[str], text: str, run_id: int,
-    extra_params: dict, status: str, failed_node: str, failed_error: str,
+    status: str, failed_node: str, failed_error: str,
+    extra_params: dict | None = None,
 ) -> None:
-    """Fan a terminal notification out to the workflow owner's selected channels."""
+    """Fan a terminal notification out to the workflow owner's selected channels.
+
+    The payload always carries run_id/status/failed_node/failed_error; a legacy
+    definition's ``notify_params`` is merged in when present (new definitions no
+    longer expose that field in the editor).
+    """
     if not owner_str:
         return  # 无归属（管理员建的流）→ 没有渠道可归属，跳过
     from user_platform.notify_dispatch import dispatch_to_channels
 
-    payload = dict(extra_params)
+    payload = dict(extra_params or {})
     payload.setdefault("run_id", run_id)
     payload.setdefault("status", status)
     if failed_node:
