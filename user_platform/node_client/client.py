@@ -545,6 +545,8 @@ class NodeClient:
         timeout_seconds: int = 0,
         artifact_name: str = "",
         artifact_version: str = "",
+        source_kind: str = "",
+        source_subdir: str = "",
     ) -> dict[str, Any]:
         """Dispatch a build job to a node that mounts the build runner.
 
@@ -567,6 +569,8 @@ class NodeClient:
                 "timeoutSeconds": int(timeout_seconds or 0),
                 "artifactName": artifact_name,
                 "artifactVersion": artifact_version,
+                "sourceKind": source_kind,
+                "sourceSubdir": source_subdir,
             },
         )
 
