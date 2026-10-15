@@ -547,6 +547,7 @@ class NodeClient:
         artifact_version: str = "",
         source_kind: str = "",
         source_subdir: str = "",
+        source_no_proxy: bool = False,
     ) -> dict[str, Any]:
         """Dispatch a build job to a node that mounts the build runner.
 
@@ -571,6 +572,7 @@ class NodeClient:
                 "artifactVersion": artifact_version,
                 "sourceKind": source_kind,
                 "sourceSubdir": source_subdir,
+                "sourceNoProxy": bool(source_no_proxy),
             },
         )
 
@@ -597,6 +599,11 @@ class NodeClient:
             "RuntimeUpgradeNode", {"nodeId": node_id, "target": target},
             timeout=NODE_LONG_RPC_TIMEOUT,
         )
+
+    async def get_node_upgrade_status(self, node_id: str) -> dict[str, Any]:
+        """升级进度快照（runtime + 节点程序两步）。纯内存读，默认超时即可；
+        节点重启窗口必须仍可查询，所以控制面侧不做在线检查。"""
+        return await self._rpc("GetNodeUpgradeStatus", {"nodeId": node_id})
 
     async def upgrade_node(
         self,

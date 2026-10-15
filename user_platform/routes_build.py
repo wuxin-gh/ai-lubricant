@@ -76,9 +76,14 @@ WDA_RECIPE = {
 # 所以换分支/换仓/换镜像不必改代码。
 DEVICE_PROXY_RECIPE = {
     "source_kind": "archive",
+    # 默认指 GitHub codeload（公开仓镜像）。内网部署改 recipe 的 source_url，或在
+    # 请求体用 source_url 覆盖——内网源（如 gitea 地址）务必同时开 source_no_proxy，
+    # 否则 url_prefix 型出口代理会把内网地址拼成畸形 URL（ghfast.top/http://10.31...）。
     "source_url": "https://codeload.github.com/wuxin-gh/ai-lubricant/tar.gz/refs/heads/main",
     "source_ref": "",
     "source_subdir": "ios-device-proxy",
+    # 内网源不走节点出口代理；GitHub 源被镜像代理改写是正路，故默认关。
+    "source_no_proxy": False,
     "artifact_name": "device-proxy-unsigned",
     "artifact_version": "0.1.0",
     "steps": [
@@ -105,9 +110,11 @@ class StartBuildReq(BaseModel):
     node_id: str
     # 可选覆盖（archive recipe 换源）：不填走 recipe 默认。source_kind 支持
     # "git"/"archive"；source_subdir 仅 archive 有意义（归档内子目录）。
+    # source_no_proxy=True = 内网源不走节点出口代理（镜像代理会改写坏内网地址）。
     source_url: str | None = None
     source_ref: str | None = None
     source_subdir: str | None = None
+    source_no_proxy: bool | None = None
 
 
 # 模块级 build_id -> owner + 产物元数据（上传端点回填 sha/路径）。与 registry
@@ -187,6 +194,10 @@ async def start_project_build(
     source_ref = (body.source_ref or "").strip() or recipe.get("source_ref", "")
     source_subdir = (body.source_subdir or "").strip() or recipe.get("source_subdir", "")
     source_kind = recipe.get("source_kind", "git")
+    # source_no_proxy：请求体显式给了就用它（None=没传，走 recipe 默认）。
+    source_no_proxy = (
+        recipe.get("source_no_proxy", False) if body.source_no_proxy is None else body.source_no_proxy
+    )
 
     from .node_client import get_node_client, NodeServerUnavailable, RPCError
 
@@ -207,6 +218,7 @@ async def start_project_build(
             artifact_version=recipe["artifact_version"],
             source_kind=source_kind,
             source_subdir=source_subdir,
+            source_no_proxy=source_no_proxy,
         )
     except NodeServerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
