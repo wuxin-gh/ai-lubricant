@@ -64,6 +64,7 @@ class PostgresClient:
         await cls.create_builtin_tool_tables()
         await cls.create_attachment_tables()
         await cls.create_browser_password_tables()
+        await cls.create_totp_credential_tables()
         if lightweight:
             logger.info("postgres 连接成功 (lightweight: 跳过回填/规范化/迁移)")
             return
@@ -2112,8 +2113,11 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_goal_states_agent ON agent_goal_states(agent_id)")
 
             # ── 工作流：定义（版本化）+ 运行记录（节点级日志）──
+            # 工作流是**用户资产**（user_id 归属），与 agent 完全解耦：agent 只能
+            # 启动一个 run，怎么执行由工作流自己的步骤决定（每步自带浏览器/MCP/
+            # 目标 Agent 的选择）。历史 agent_id 列已无消费方（遗留列，不迁移）。
             # workflow_defs: 每次保存插一个新版本行（旧版本保留）；运行记录指向
-            #   (def_id, version)，模板改动绝不改写历史。
+            #   (def_id, version)，模板改动绝不改写历史。name 唯一性按 (user_id, name)。
             # workflow_runs: 每次执行一行；nodes JSONB 按节点完成即合并写入
             #   （节点级日志：状态/输出/错误/命中决策/耗时），context JSONB 存
             #   运行期变量快照。大段原文（stdout/响应体/agent 轨迹）有
@@ -2124,26 +2128,35 @@ class PostgresClient:
                     name TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     user_id TEXT,
-                    agent_id INT,
                     version INT NOT NULL DEFAULT 1,
                     definition JSONB NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
+            # 旧的全局 (name, version) 唯一索引会被两个 owner 的同名工作流撞——
+            # 换成 per-owner 口径（user_id 可空，用 COALESCE 收进表达式索引）。
+            await conn.execute("DROP INDEX IF EXISTS uq_workflow_defs_name_version")
             await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_defs_name_version "
-                "ON workflow_defs(name, version)"
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_defs_owner_name_version "
+                "ON workflow_defs(COALESCE(user_id, ''), name, version)"
             )
             # 定时触发：cron 挂在**最新版本行**上（enabled + cron 才注册进调度器）。
-            # agent_id 决定 agent/judge 节点用哪个 Agent 的配置跑；cron 触发的运行
-            # 无人值守（gate fail closed、ask_user 问不到人）。
-            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS agent_id INT")
+            # cron 触发的运行以 def 的 owner 身份跑（run_session/web/MCP 全按 owner 解析）。
+            # 工作流中文名（必填，创建时收）。name 是机器标识（owner 内唯一），
+            # label 是给人看的；显示处一律 label || name。
+            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT ''")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS cron_expression TEXT")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS schedule_enabled BOOLEAN NOT NULL DEFAULT FALSE")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS next_run_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS last_run_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS last_run_status TEXT")
+            # 服务重启时在跑的 run：默认重跑一遍（retry_on_reboot=false 关掉）。
+            await conn.execute(
+                "ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS retry_on_reboot BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+            # agent_id 已无消费方（工作流与 agent 解耦）：新装库没有该列，存量库删掉。
+            await conn.execute("ALTER TABLE workflow_defs DROP COLUMN IF EXISTS agent_id")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS workflow_runs (
                     id BIGSERIAL PRIMARY KEY,
@@ -2287,6 +2300,11 @@ class PostgresClient:
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS main_model VARCHAR(200)")
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_api_key_id INTEGER")
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_model VARCHAR(200)")
+            # 子 Agent 岗位/难度 → 模型映射：{"roles":{...},"categories":{...}}，值是
+            # 网关模型 id 字符串。空 map = 未配 → 运行时逐层回落（subagent_model →
+            # 跟随主），旧行为逐字不变。与 *_api_key_id 分开存——key 一把、模型按岗
+            # 位查表（OMO 两张表思想）。
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_model_map JSONB NOT NULL DEFAULT '{}'::jsonb")
             # 定时任务默认模型：无人值守场景往往要跟交互态用不同的模型（省钱/长稳），
             # 且不该借用 subagent_* —— 那是「主 agent 派生的并行子任务」的语义。留空则
             # 回退主 Agent，行为与改动前一致。任务级 api_key_id/model 再覆盖这一层。
@@ -2948,6 +2966,49 @@ class PostgresClient:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_browser_passwords_owner_domain "
                 "ON browser_passwords(owner_user_id, domain)"
+            )
+
+    @classmethod
+    async def create_totp_credential_tables(cls):
+        """CDP 身份验证器（TOTP/Google Authenticator）表。
+
+        一行 = 一条 2FA 验证器（按 owner_user_id 归属，来源 = 已鉴权 CDP 客户端
+        token / 网页登录态 → 当前用户）。``secret_enc`` 恒为 AES-256-GCM 密文
+        （与 ``browser_password_crypto`` 同套密钥来源），**没有任何接口回明文
+        密钥**——扩展/网页只拿到「当前 6 位码 + 剩余秒数」。``domains`` 是
+        TEXT[]：一个验证器可关联多个域名（agent 按 ``= ANY(domains)`` 取码）。
+        ``UNIQUE(owner_user_id, issuer, account)`` 让扫码重录覆盖同一条而不是
+        产生重复行。幂等。
+        """
+        async with cls.pool.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS totp_credentials (
+                    id BIGSERIAL PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    issuer TEXT NOT NULL DEFAULT '',
+                    account TEXT NOT NULL,
+                    domains TEXT[] NOT NULL DEFAULT ARRAY[]::text[],
+                    note TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    secret_enc TEXT NOT NULL,
+                    digits INTEGER NOT NULL DEFAULT 6,
+                    period INTEGER NOT NULL DEFAULT 30,
+                    algorithm TEXT NOT NULL DEFAULT 'SHA1',
+                    source TEXT NOT NULL DEFAULT 'user',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    UNIQUE(owner_user_id, issuer, account)
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_totp_credentials_owner "
+                "ON totp_credentials(owner_user_id)"
+            )
+            # 按域名取码（agent 自动填 2FA）的主路径索引
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_totp_credentials_domains "
+                "ON totp_credentials USING GIN (domains)"
             )
 
     @classmethod
@@ -4087,7 +4148,12 @@ class PostgresClient:
             )
         result_rows = []
         for row in rows:
-            result_rows.append(dict(row))
+            item = dict(row)
+            # asyncpg 默认把 JSONB 读成 str：列表行也要解析成对象，与详情（_loads_json）
+            # 口径一致，否则前端 `routing_detail?.is_compaction` 打不出「压」标签。
+            item["routing_detail"] = cls._loads_json(item.get("routing_detail"), {})
+            item["proxy_info"] = cls._loads_json(item.get("proxy_info"), {})
+            result_rows.append(item)
         return {"total": total, "rows": result_rows}
 
     @classmethod
@@ -7015,6 +7081,52 @@ class PostgresClient:
         return dict(row) if row else None
 
     @classmethod
+    async def clear_task_provider_thread(cls, task_id: str) -> bool:
+        """Drop a Task's provider-thread binding so the next request re-binds.
+
+        Called when the runtime's provider state is deliberately wiped (a
+        "clear context" restart, i.e. ``load_session=False``). ``restartRuntime
+        (fresh=true)`` runs ``resetRuntimeState`` on the node, so the runtime
+        starts a brand-new provider thread; the platform MUST forget the old one
+        or the next request 403s ("Task API Key 与 provider 会话不匹配") against a
+        thread the runtime no longer has. Resetting the bootstrap flags too lets
+        ``bind_task_provider_thread`` re-arm its ``provider_thread_id IS NULL``
+        guard on the next dispatch. Returns True only when a binding was cleared.
+        """
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                """UPDATE mc_tasks
+                      SET provider_thread_id=NULL,
+                          first_request_seen=false,
+                          bootstrap_consumed=false,
+                          updated_at=now()
+                    WHERE id=$1::uuid AND deleted_at IS NULL
+                      AND provider_thread_id IS NOT NULL""",
+                str(task_id),
+            )
+        return result == "UPDATE 1"
+        """Disable the current ``scope='task'`` child key of an owned Task.
+
+        The key row is retained (disabled) so historical request-log lineage
+        remains resolvable; only ``Task.api_key_id`` is cleared.
+        """
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """UPDATE mc_tasks SET api_key_id=NULL, updated_at=now()
+                       WHERE id=$1::uuid AND user_id=$2::uuid AND deleted_at IS NULL
+                       RETURNING api_key_id""",
+                    str(task_id), str(owner_user_id),
+                )
+                if not row or not row["api_key_id"]:
+                    return None
+                await conn.execute(
+                    "UPDATE api_keys SET disabled=true WHERE id=$1",
+                    row["api_key_id"],
+                )
+        return {"task_id": str(task_id), "key_id": row["api_key_id"], "disabled": True}
+
+    @classmethod
     async def disable_task_api_key(cls, task_id: str, owner_user_id: str) -> dict | None:
         """Disable the current ``scope='task'`` child key of an owned Task.
 
@@ -8916,6 +9028,27 @@ class PostgresClient:
                 continue
             seen.add(upstream_id)
             payloads.append(payload)
+
+        # Check if there are actual changes before proceeding
+        existing_rows = await cls.list_provider_models(provider, lite=False)
+
+        def normalize_row(row):
+            extra_config = row.get('extra_config', {})
+            if not isinstance(extra_config, dict):
+                extra_config = {}
+            return (
+                row['upstream_model_id'],
+                row['model_id'],
+                tuple(sorted(extra_config.items())),
+                row.get('enabled', True)
+            )
+
+        existing_normalized = {normalize_row(row) for row in existing_rows}
+        new_normalized = {normalize_row(payload) for payload in payloads}
+
+        if existing_normalized == new_normalized:
+            return len(payloads)  # No changes, exit early
+
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute("DELETE FROM provider_models WHERE provider=$1", provider)
@@ -8935,6 +9068,20 @@ class PostgresClient:
                         cls._dumps(payload["extra_config"]),
                         payload.get("enabled", True),
                     )
+                # Bump models_updated_at timestamp since we made actual changes
+                await conn.execute(
+                    """
+                    UPDATE provider_configs
+                    SET config = jsonb_set(
+                            COALESCE(config, '{}'::jsonb),
+                            '{models_updated_at}',
+                            to_jsonb(EXTRACT(EPOCH FROM now())::double precision),
+                            true
+                        )
+                    WHERE name = $1
+                    """,
+                    provider,
+                )
         return len(payloads)
 
     @classmethod
@@ -8968,6 +9115,42 @@ class PostgresClient:
         cfg = json.loads(row) if isinstance(row, str) else dict(row)
         synced = cfg.get("synced_upstream_ids") or []
         return {s for s in synced if isinstance(s, str) and s}
+
+    @classmethod
+    async def touch_provider_models_synced_at(cls, provider: str) -> None:
+        """记录最近一次从上游成功拉取模型列表的时间戳 (Unix seconds)."""
+        await cls._update_provider_timestamp(provider, "models_synced_at")
+
+    @classmethod
+    async def touch_provider_models_updated_at(cls, provider: str) -> None:
+        """记录最近一次模型行集合确实被修改的时间戳 (Unix seconds)."""
+        await cls._update_provider_timestamp(provider, "models_updated_at")
+
+    @classmethod
+    async def _update_provider_timestamp(cls, provider: str, key: str) -> None:
+        """定向改 provider_configs.config 里的单个时间戳键（Unix 秒）。
+
+        用 jsonb_set 只动这一个键，不整覆盖 config——读-改-写会把并发写进 config 的
+        其他键（rate_limit 之外的账号动作配置等）带回复本，定时同步每轮都会踩。
+        不动外层 updated_at：那是渠道「编辑」时间，模型自动同步不该刷它。
+        key 走白名单，绝不来自外部输入。
+        """
+        if not cls.pool or key not in ("models_synced_at", "models_updated_at"):
+            return
+        async with cls.pool.acquire() as conn:
+            await conn.execute(
+                f"""
+                UPDATE provider_configs
+                SET config = jsonb_set(
+                        COALESCE(config, '{{}}'::jsonb),
+                        '{{{key}}}',
+                        to_jsonb(EXTRACT(EPOCH FROM now())::double precision),
+                        true
+                    )
+                WHERE name = $1
+                """,
+                provider,
+            )
 
     @classmethod
     async def set_provider_synced_upstream_ids(cls, provider: str, ids: set[str]) -> None:
