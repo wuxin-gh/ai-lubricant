@@ -64,7 +64,6 @@ class PostgresClient:
         await cls.create_builtin_tool_tables()
         await cls.create_attachment_tables()
         await cls.create_browser_password_tables()
-        await cls.create_totp_credential_tables()
         if lightweight:
             logger.info("postgres 连接成功 (lightweight: 跳过回填/规范化/迁移)")
             return
@@ -487,6 +486,22 @@ class PostgresClient:
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'intelligent'")
+            # 压缩模型（有序候选列表）：命中「上下文压缩」时按顺序取第一个可路由且放行的候选；
+            # 全不可用则回退原模型。JSONB 数组。与 selection_strategy 同族的路由策略，挂在 Key 上
+            # 而非模型元数据，避免污染 /v1/models。
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS compress_model JSONB NOT NULL DEFAULT '[]'::jsonb")
+            # 兼容本特性早期以 TEXT 单值形态存在过的开发库：空串→空数组，单值→单元素数组。
+            _col = await conn.fetchrow(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name='api_keys' AND column_name='compress_model'"
+            )
+            if _col and _col["data_type"] == "text":
+                await conn.execute(
+                    "ALTER TABLE api_keys ALTER COLUMN compress_model TYPE jsonb "
+                    "USING CASE WHEN compress_model IS NULL OR compress_model = '' "
+                    "THEN '[]'::jsonb ELSE jsonb_build_array(compress_model) END"
+                )
+                await conn.execute("ALTER TABLE api_keys ALTER COLUMN compress_model SET DEFAULT '[]'::jsonb")
             # upstream 平台归属（可空）：user_id 绑定 C 端用户；vm_id 绑定临时下发 key 的虚拟机。
             # 仅作归属/审计标记，不参与路由/限流/预占；未绑定的存量 key 全部为 NULL，行为不变。
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id TEXT")
@@ -805,10 +820,7 @@ class PostgresClient:
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS selection_strategy TEXT NOT NULL DEFAULT 'intelligent'")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_whitelist JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS model_blacklist JSONB NOT NULL DEFAULT '[]'::jsonb")
-            # 压缩模型曾一度挂在 api_key 上（compress_model），后定稿改挂 model_groups
-            # （compress_models，取决于被压缩的模型而非调用方 key）。清掉早期开发库遗留的
-            # 该列；新库从未创建过它，DROP IF EXISTS 幂等。
-            await conn.execute("ALTER TABLE api_keys DROP COLUMN IF EXISTS compress_model")
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS compress_model JSONB NOT NULL DEFAULT '[]'::jsonb")
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS provider_limit_policies (
@@ -1105,7 +1117,7 @@ class PostgresClient:
                     skill_auto_learn BOOLEAN DEFAULT TRUE,
                     scheduler_enabled BOOLEAN DEFAULT FALSE,
                     workspace_root VARCHAR(500) DEFAULT 'agent/workspace',
-                    allowed_roots TEXT[] DEFAULT '{agent/workspace}',
+                    allowed_roots TEXT[] DEFAULT '{agent/workspace,agent/temp}',
                     denied_patterns TEXT[] DEFAULT '{/etc/,/var/,.env,.git/,node_modules/}',
                     guardian_enabled BOOLEAN DEFAULT FALSE,
                     guardian_interval INT DEFAULT 300,
@@ -2100,11 +2112,8 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_goal_states_agent ON agent_goal_states(agent_id)")
 
             # ── 工作流：定义（版本化）+ 运行记录（节点级日志）──
-            # 工作流是**用户资产**（user_id 归属），与 agent 完全解耦：agent 只能
-            # 启动一个 run，怎么执行由工作流自己的步骤决定（每步自带浏览器/MCP/
-            # 目标 Agent 的选择）。历史 agent_id 列已无消费方（遗留列，不迁移）。
             # workflow_defs: 每次保存插一个新版本行（旧版本保留）；运行记录指向
-            #   (def_id, version)，模板改动绝不改写历史。name 唯一性按 (user_id, name)。
+            #   (def_id, version)，模板改动绝不改写历史。
             # workflow_runs: 每次执行一行；nodes JSONB 按节点完成即合并写入
             #   （节点级日志：状态/输出/错误/命中决策/耗时），context JSONB 存
             #   运行期变量快照。大段原文（stdout/响应体/agent 轨迹）有
@@ -2115,35 +2124,26 @@ class PostgresClient:
                     name TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
                     user_id TEXT,
+                    agent_id INT,
                     version INT NOT NULL DEFAULT 1,
                     definition JSONB NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
-            # 旧的全局 (name, version) 唯一索引会被两个 owner 的同名工作流撞——
-            # 换成 per-owner 口径（user_id 可空，用 COALESCE 收进表达式索引）。
-            await conn.execute("DROP INDEX IF EXISTS uq_workflow_defs_name_version")
             await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_defs_owner_name_version "
-                "ON workflow_defs(COALESCE(user_id, ''), name, version)"
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_workflow_defs_name_version "
+                "ON workflow_defs(name, version)"
             )
             # 定时触发：cron 挂在**最新版本行**上（enabled + cron 才注册进调度器）。
-            # cron 触发的运行以 def 的 owner 身份跑（run_session/web/MCP 全按 owner 解析）。
-            # 工作流中文名（必填，创建时收）。name 是机器标识（owner 内唯一），
-            # label 是给人看的；显示处一律 label || name。
-            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT ''")
+            # agent_id 决定 agent/judge 节点用哪个 Agent 的配置跑；cron 触发的运行
+            # 无人值守（gate fail closed、ask_user 问不到人）。
+            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS agent_id INT")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS cron_expression TEXT")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS schedule_enabled BOOLEAN NOT NULL DEFAULT FALSE")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS next_run_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS last_run_at TIMESTAMPTZ")
             await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS last_run_status TEXT")
-            # 服务重启时在跑的 run：默认重跑一遍（retry_on_reboot=false 关掉）。
-            await conn.execute(
-                "ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS retry_on_reboot BOOLEAN NOT NULL DEFAULT TRUE"
-            )
-            # agent_id 已无消费方（工作流与 agent 解耦）：新装库没有该列，存量库删掉。
-            await conn.execute("ALTER TABLE workflow_defs DROP COLUMN IF EXISTS agent_id")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS workflow_runs (
                     id BIGSERIAL PRIMARY KEY,
@@ -2287,11 +2287,6 @@ class PostgresClient:
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS main_model VARCHAR(200)")
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_api_key_id INTEGER")
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_model VARCHAR(200)")
-            # 子 Agent 岗位/难度 → 模型映射：{"roles":{...},"categories":{...}}，值是
-            # 网关模型 id 字符串。空 map = 未配 → 运行时逐层回落（subagent_model →
-            # 跟随主），旧行为逐字不变。与 *_api_key_id 分开存——key 一把、模型按岗
-            # 位查表（OMO 两张表思想）。
-            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS subagent_model_map JSONB NOT NULL DEFAULT '{}'::jsonb")
             # 定时任务默认模型：无人值守场景往往要跟交互态用不同的模型（省钱/长稳），
             # 且不该借用 subagent_* —— 那是「主 agent 派生的并行子任务」的语义。留空则
             # 回退主 Agent，行为与改动前一致。任务级 api_key_id/model 再覆盖这一层。
@@ -2686,11 +2681,10 @@ class PostgresClient:
                 END $$;
             """)
 
-            # ── site 形态迁移（历史遗留，幂等）────────────────────────
-            # 站点服务（site-runner）已整删，浏览器能力移植进代码渠道 spec。
-            # 此处仅保留：① resource_type CHECK 仍含 'site'（删枚举成员会让 --purge
-            # 之前的存量行违反约束）；② 这段旧声明式行归一化，确保未清库时旧行读出来
-            # 形状统一。新代码不再创建 site 行。
+            # ── site 形态迁移（code 形态硬切换，幂等）────────────────────────
+            # 旧声明式站点（browsers/init/methods/steps）无法转成 Python 类，停用待重写。
+            # 只处理仍带旧 shape、且没有 code 字段的行；停用后列表可见、加载不崩
+            # （runtime.load_site_class 对空 code 报错，start_all_enabled 逐个跳过）。
             # 保留 id → 已签发的站点 token / grant 不悬空。
             await conn.execute("""
                 UPDATE builtin_tool_resources
@@ -2954,49 +2948,6 @@ class PostgresClient:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_browser_passwords_owner_domain "
                 "ON browser_passwords(owner_user_id, domain)"
-            )
-
-    @classmethod
-    async def create_totp_credential_tables(cls):
-        """CDP 身份验证器（TOTP/Google Authenticator）表。
-
-        一行 = 一条 2FA 验证器（按 owner_user_id 归属，来源 = 已鉴权 CDP 客户端
-        token / 网页登录态 → 当前用户）。``secret_enc`` 恒为 AES-256-GCM 密文
-        （与 ``browser_password_crypto`` 同套密钥来源），**没有任何接口回明文
-        密钥**——扩展/网页只拿到「当前 6 位码 + 剩余秒数」。``domains`` 是
-        TEXT[]：一个验证器可关联多个域名（agent 按 ``= ANY(domains)`` 取码）。
-        ``UNIQUE(owner_user_id, issuer, account)`` 让扫码重录覆盖同一条而不是
-        产生重复行。幂等。
-        """
-        async with cls.pool.acquire() as conn:
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS totp_credentials (
-                    id BIGSERIAL PRIMARY KEY,
-                    owner_user_id TEXT NOT NULL,
-                    label TEXT NOT NULL DEFAULT '',
-                    issuer TEXT NOT NULL DEFAULT '',
-                    account TEXT NOT NULL,
-                    domains TEXT[] NOT NULL DEFAULT ARRAY[]::text[],
-                    note TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    secret_enc TEXT NOT NULL,
-                    digits INTEGER NOT NULL DEFAULT 6,
-                    period INTEGER NOT NULL DEFAULT 30,
-                    algorithm TEXT NOT NULL DEFAULT 'SHA1',
-                    source TEXT NOT NULL DEFAULT 'user',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    UNIQUE(owner_user_id, issuer, account)
-                )
-            """)
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_totp_credentials_owner "
-                "ON totp_credentials(owner_user_id)"
-            )
-            # 按域名取码（agent 自动填 2FA）的主路径索引
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_totp_credentials_domains "
-                "ON totp_credentials USING GIN (domains)"
             )
 
     @classmethod
@@ -4136,12 +4087,7 @@ class PostgresClient:
             )
         result_rows = []
         for row in rows:
-            item = dict(row)
-            # asyncpg 默认把 JSONB 读成 str：列表行也要解析成对象，与详情（_loads_json）
-            # 口径一致，否则前端 `routing_detail?.is_compaction` 打不出「压」标签。
-            item["routing_detail"] = cls._loads_json(item.get("routing_detail"), {})
-            item["proxy_info"] = cls._loads_json(item.get("proxy_info"), {})
-            result_rows.append(item)
+            result_rows.append(dict(row))
         return {"total": total, "rows": result_rows}
 
     @classmethod
@@ -4764,6 +4710,99 @@ class PostgresClient:
                 log_id,
                 editor_id,
                 str(owner_user_id),
+            )
+        if not row:
+            return None
+        data = dict(row)
+        for field in ("routing_detail", "proxy_info"):
+            data[field] = cls._loads_json(data.get(field), {})
+        from request_payload_store import fetch_payloads, hydrate
+
+        payloads, status = await fetch_payloads([str(data.get("attempt_key") or "")])
+        return hydrate(data, payloads.get(str(data.get("attempt_key") or "")), status)
+
+    @classmethod
+    async def query_task_request_logs(
+        cls, task_id: str, *, limit: int = 100, offset: int = 0
+    ) -> dict:
+        """List request history written against a Task. Ownership is verified by the
+        caller (the Task joins live on the user_platform connection, not here)."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        async with cls.pool.acquire() as conn:
+            total = await conn.fetchval(
+                "SELECT count(*) FROM request_logs l WHERE l.task_id=$1", task_id
+            )
+            rows = await conn.fetch(
+                """SELECT l.id, l.request_id, l.attempt_key, l.attempt_no,
+                    extract(epoch from l.created_at)::float AS time,
+                    l.api_key_name, l.provider_name, l.model, l.actual_model,
+                    l.endpoint, l.success, l.status, l.stream, l.duration_ms,
+                    l.first_token_ms, l.client_type, l.session_id,
+                    l.editor_id, l.editor_session_id, l.task_id, l.api_key_version,
+                    l.upstream_status, l.total_tokens, l.error IS NOT NULL
+                    AND l.error <> '' AS has_error,
+                    CASE WHEN l.error IS NULL THEN '' ELSE left(l.error, 300) END
+                    AS error_preview
+                FROM request_logs l
+                WHERE l.task_id=$1
+                ORDER BY l.created_at DESC, l.id DESC
+                LIMIT $2 OFFSET $3""",
+                task_id,
+                limit,
+                offset,
+            )
+        return {"total": int(total or 0), "rows": [dict(row) for row in rows]}
+
+    @classmethod
+    async def task_request_token_stats(cls, task_id: str) -> dict:
+        """Aggregate billing tokens across the request_logs attributed to a Task.
+
+        request_logs is where the model gateway actually persists per-request
+        usage (prompt/completion/total + model). The mc_task_usage_stats table
+        the stats endpoint used to read was an aggregate nobody ever wrote, so
+        totals were 0 forever; this reads the same source as the 请求日志 panel.
+        The per-model breakdown lets the header show which model burned what.
+        """
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT coalesce(sum(prompt_tokens), 0) AS input_tokens,
+                    coalesce(sum(completion_tokens), 0) AS output_tokens,
+                    coalesce(sum(total_tokens), 0) AS total_tokens
+                    FROM request_logs WHERE task_id=$1""",
+                task_id,
+            )
+            models = await conn.fetch(
+                """SELECT coalesce(nullif(model, ''), 'unknown') AS model,
+                    coalesce(sum(total_tokens), 0) AS total_tokens, count(*) AS requests
+                    FROM request_logs WHERE task_id=$1
+                    GROUP BY 1 ORDER BY 2 DESC""",
+                task_id,
+            )
+        return {
+            "input_tokens": int(row["input_tokens"] or 0),
+            "output_tokens": int(row["output_tokens"] or 0),
+            "total_tokens": int(row["total_tokens"] or 0),
+            "by_model": [
+                {
+                    "model": m["model"],
+                    "total_tokens": int(m["total_tokens"]),
+                    "requests": int(m["requests"]),
+                }
+                for m in models
+            ],
+        }
+
+    @classmethod
+    async def get_task_request_log_detail(
+        cls, log_id: int, task_id: str
+    ) -> dict | None:
+        """Return one full request log only when it belongs to the task."""
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT l.* FROM request_logs l WHERE l.id=$1 AND l.task_id=$2",
+                log_id,
+                task_id,
             )
         if not row:
             return None
@@ -5646,7 +5685,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             rows = await conn.fetch("""SELECT k.id, k.key, k.name, k.rate_limit, k.provider_whitelist,
                     k.provider_blacklist, k.editor_provider_whitelist, k.editor_provider_blacklist,
-                    k.model_whitelist, k.model_blacklist, k.selection_strategy,
+                    k.model_whitelist, k.model_blacklist, k.selection_strategy, k.compress_model,
                     k.thinking_config, k.disabled, k.user_id, k.vm_id, k.group_ids, k.parent_id,
                     extract(epoch from k.expires_at) AS expires_at, k.usage_limit, k.version,
                     k.label, k.scope, extract(epoch from k.created_at) AS created_at,
@@ -5686,6 +5725,7 @@ class PostgresClient:
             d["usage_limit"] = {}
             d["group_ids"] = []
             d["selection_strategy"] = DEFAULT_SELECTION_STRATEGY
+            d["compress_model"] = []
             out.append(d)
         return out
 
@@ -5711,7 +5751,7 @@ class PostgresClient:
         for fld in ("rate_limit", "thinking_config", "usage_limit"):
             value = decode_json(d.get(fld), {})
             d[fld] = dict(value) if isinstance(value, dict) else {}
-        for fld in ("provider_whitelist", "provider_blacklist", "model_whitelist", "model_blacklist", "editor_provider_whitelist", "editor_provider_blacklist"):
+        for fld in ("provider_whitelist", "provider_blacklist", "model_whitelist", "model_blacklist", "editor_provider_whitelist", "editor_provider_blacklist", "compress_model"):
             value = decode_json(d.get(fld), [])
             d[fld] = list(value) if isinstance(value, (list, tuple)) else []
         # group_ids 可能不在部分 SELECT 列里（老查询未取该列）；缺失时按空数组处理。
@@ -5920,7 +5960,7 @@ class PostgresClient:
     @classmethod
     async def get_api_key_by_key(cls, key: str) -> dict | None:
         async with cls.pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id, group_ids, parent_id, extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope FROM api_keys WHERE key=$1", key)
+            row = await conn.fetchrow("SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config, disabled, user_id, vm_id, group_ids, parent_id, extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope FROM api_keys WHERE key=$1", key)
         return cls._api_key_row(row) if row else None
 
     @classmethod
@@ -5929,7 +5969,7 @@ class PostgresClient:
             row = await conn.fetchrow(
                 """SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist,
                     editor_provider_whitelist, editor_provider_blacklist,
-                    model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                    model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config,
                     disabled, user_id, vm_id, group_ids, parent_id,
                     extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope
                 FROM api_keys WHERE id=$1""",
@@ -6462,6 +6502,7 @@ class PostgresClient:
         model_whitelist: list[str] | None = None,
         editor_provider_whitelist: list[str] | None = None,
         selection_strategy: str | None = None,
+        compress_model: str | None = None,
     ) -> dict:
         """Clone a parent key for a scoped child and return its plaintext once.
 
@@ -6477,7 +6518,7 @@ class PostgresClient:
         ``usage_limit``, which does roll up and is capped).
 
         ``model_whitelist`` / ``editor_provider_whitelist`` / ``selection_strategy``
-        override the inherited parent values when non-None
+        / ``compress_model`` override the inherited parent values when non-None
         (task-scope 收窄); None = inherit parent verbatim so editor-scope callers
         are unaffected. Whitelists are narrowed against the parent (subset; 父为空=不限则原样).
         """
@@ -6563,23 +6604,31 @@ class PostgresClient:
         if child_selection_strategy not in SELECTION_STRATEGIES:
             raise ValueError("不支持的选择策略")
 
+        # 压缩模型（有序列表）与选择策略同族：子 Key 默认继承父，显式提供则覆盖（与 selection_strategy 同口径）。
+        if compress_model is None:
+            child_compress_model = [str(m).strip() for m in (parent.get("compress_model") or []) if str(m).strip()]
+        else:
+            if isinstance(compress_model, str):
+                compress_model = [compress_model] if compress_model.strip() else []
+            child_compress_model = [str(m).strip() for m in (compress_model or []) if str(m).strip()]
+
         child = await conn.fetchrow(
             """INSERT INTO api_keys(
                 key, name, rate_limit, provider_whitelist, provider_blacklist,
                 editor_provider_whitelist, editor_provider_blacklist,
-                model_whitelist, model_blacklist, selection_strategy,
+                model_whitelist, model_blacklist, selection_strategy, compress_model,
                 thinking_config, user_id, parent_id, expires_at, usage_limit,
                 version, label, scope
-            ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12,$13,$14,$15::jsonb,1,$16,$17)
+            ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16::jsonb,1,$17,$18)
             RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
                 editor_provider_whitelist, editor_provider_blacklist,
-                model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config,
                 disabled, user_id, vm_id, group_ids, parent_id,
                 extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope""",
             key_value, name, cls._dumps(child_rate_limit), cls._dumps(parent["provider_whitelist"]),
             cls._dumps(parent["provider_blacklist"]), cls._dumps(child_editor_whitelist),
             cls._dumps(parent["editor_provider_blacklist"]),
-            cls._dumps(child_model_whitelist), cls._dumps(parent["model_blacklist"]), child_selection_strategy, cls._dumps(parent["thinking_config"]),
+            cls._dumps(child_model_whitelist), cls._dumps(parent["model_blacklist"]), child_selection_strategy, cls._dumps(child_compress_model), cls._dumps(parent["thinking_config"]),
             parent["user_id"], parent_key_id, child_expires_at, cls._dumps(child_usage_limit),
             name, scope,
         )
@@ -6966,32 +7015,6 @@ class PostgresClient:
         return dict(row) if row else None
 
     @classmethod
-    async def clear_task_provider_thread(cls, task_id: str) -> bool:
-        """Drop a Task's provider-thread binding so the next request re-binds.
-
-        Called when the runtime's provider state is deliberately wiped (a
-        "clear context" restart, i.e. ``load_session=False``). ``restartRuntime
-        (fresh=true)`` runs ``resetRuntimeState`` on the node, so the runtime
-        starts a brand-new provider thread; the platform MUST forget the old one
-        or the next request 403s ("Task API Key 与 provider 会话不匹配") against a
-        thread the runtime no longer has. Resetting the bootstrap flags too lets
-        ``bind_task_provider_thread`` re-arm its ``provider_thread_id IS NULL``
-        guard on the next dispatch. Returns True only when a binding was cleared.
-        """
-        async with cls.pool.acquire() as conn:
-            result = await conn.execute(
-                """UPDATE mc_tasks
-                      SET provider_thread_id=NULL,
-                          first_request_seen=false,
-                          bootstrap_consumed=false,
-                          updated_at=now()
-                    WHERE id=$1::uuid AND deleted_at IS NULL
-                      AND provider_thread_id IS NOT NULL""",
-                str(task_id),
-            )
-        return result == "UPDATE 1"
-
-    @classmethod
     async def disable_task_api_key(cls, task_id: str, owner_user_id: str) -> dict | None:
         """Disable the current ``scope='task'`` child key of an owned Task.
 
@@ -7219,13 +7242,13 @@ class PostgresClient:
             row = await conn.fetchrow(
                 """INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist,
                     editor_provider_whitelist, editor_provider_blacklist,
-                    model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                    model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config,
                     usage_limit, expires_at)
-                VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb,
-                    $12::jsonb, CASE WHEN $13::double precision IS NULL THEN NULL ELSE to_timestamp($13::double precision) END)
+                VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12::jsonb,
+                    $13::jsonb, CASE WHEN $14::double precision IS NULL THEN NULL ELSE to_timestamp($14::double precision) END)
                 RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
                     editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
-                    model_blacklist, selection_strategy, thinking_config, disabled, usage_limit,
+                    model_blacklist, selection_strategy, compress_model, thinking_config, disabled, usage_limit,
                     extract(epoch from expires_at) AS expires_at""",
                 f"sk-{secrets.token_urlsafe(32)}",
                 data.get("name", ""),
@@ -7237,6 +7260,7 @@ class PostgresClient:
                 cls._dumps(data.get("model_whitelist", [])),
                 cls._dumps(data.get("model_blacklist", [])),
                 strategy,
+                cls._dumps([str(m).strip() for m in (data.get("compress_model") or []) if str(m).strip()]),
                 cls._dumps(data.get("thinking_config", {})),
                 cls._dumps(cls._normalize_usage_limit(data.get("usage_limit"))),
                 expires_at,
@@ -7411,6 +7435,7 @@ class PostgresClient:
                         ("provider_whitelist", []), ("provider_blacklist", []),
                         ("editor_provider_whitelist", []), ("editor_provider_blacklist", []),
                         ("model_whitelist", []), ("model_blacklist", []),
+                        ("compress_model", []),
                     )
                 }
                 narrowed = cls._narrow_child_config(
@@ -7421,6 +7446,14 @@ class PostgresClient:
                 ).strip()
                 if strategy not in SELECTION_STRATEGIES:
                     strategy = DEFAULT_SELECTION_STRATEGY
+                # 压缩模型（有序列表）与选择策略同族：显式提供（含空数组=清除）则覆盖，缺省继承父。
+                if data.get("compress_model") is None:
+                    compress_model = parent_json["compress_model"]
+                else:
+                    raw = data["compress_model"]
+                    if isinstance(raw, str):
+                        raw = [raw] if raw.strip() else []
+                    compress_model = [str(m).strip() for m in (raw or []) if str(m).strip()]
                 # rate_limit 不受父子约束（Redis 按单 key 独立计数），子可自定义，缺省继承父。
                 rate_limit = data.get("rate_limit")
                 if not isinstance(rate_limit, dict):
@@ -7430,15 +7463,16 @@ class PostgresClient:
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
                         editor_provider_whitelist, editor_provider_blacklist,
-                        model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                        model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config,
                         user_id, vm_id, parent_id, expires_at, usage_limit, version, label, scope
                     ) VALUES($1,$2,$3::jsonb,$4::jsonb,$5::jsonb,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10,$11::jsonb,
-                        $12,$13,$14,
-                        CASE WHEN $15::double precision IS NULL THEN NULL ELSE to_timestamp($15::double precision) END,
-                        $16::jsonb,1,$17,'copy')
+                        $12::jsonb,
+                        $13,$14,$15,
+                        CASE WHEN $16::double precision IS NULL THEN NULL ELSE to_timestamp($16::double precision) END,
+                        $17::jsonb,1,$18,'copy')
                     RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
                         editor_provider_whitelist, editor_provider_blacklist,
-                        model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                        model_whitelist, model_blacklist, selection_strategy, compress_model, thinking_config,
                         disabled, user_id, vm_id, group_ids, parent_id,
                         extract(epoch from expires_at) AS expires_at, usage_limit, version, label, scope,
                         extract(epoch from created_at) AS created_at""",
@@ -7452,6 +7486,7 @@ class PostgresClient:
                     cls._dumps(narrowed["model_whitelist"]),
                     cls._dumps(narrowed["model_blacklist"]),
                     strategy,
+                    cls._dumps(compress_model),
                     cls._dumps(parent_json["thinking_config"]),
                     parent["user_id"],
                     parent["vm_id"],
@@ -7471,6 +7506,14 @@ class PostgresClient:
         strategy = str(data.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
         if strategy not in SELECTION_STRATEGIES:
             strategy = DEFAULT_SELECTION_STRATEGY
+        # 压缩模型（有序列表）：显式传（含空数组=清除）才覆盖；省略键=保留现值，避免编辑弹窗漏传把它清空。
+        compress_model = data.get("compress_model")
+        if compress_model is None:
+            compress_model = None  # sentinel：不更新
+        else:
+            if isinstance(compress_model, str):
+                compress_model = [compress_model] if compress_model.strip() else []
+            compress_model = [str(m).strip() for m in (compress_model or []) if str(m).strip()]
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
                 current = await conn.fetchrow("SELECT * FROM api_keys WHERE id=$1", int(key_id))
@@ -7529,12 +7572,13 @@ class PostgresClient:
                         provider_blacklist=$4::jsonb, editor_provider_whitelist=$5::jsonb,
                         editor_provider_blacklist=$6::jsonb, model_whitelist=$7::jsonb, model_blacklist=$8::jsonb,
                         selection_strategy=$9, thinking_config=$10::jsonb,
-                        usage_limit=$11::jsonb,
-                        expires_at=CASE WHEN $12::double precision IS NULL THEN NULL ELSE to_timestamp($12::double precision) END
-                    WHERE id=$13
+                        compress_model=COALESCE($11::jsonb, compress_model),
+                        usage_limit=$12::jsonb,
+                        expires_at=CASE WHEN $13::double precision IS NULL THEN NULL ELSE to_timestamp($13::double precision) END
+                    WHERE id=$14
                     RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
                         editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
-                        model_blacklist, selection_strategy, thinking_config, disabled, parent_id,
+                        model_blacklist, selection_strategy, compress_model, thinking_config, disabled, parent_id,
                         usage_limit, extract(epoch from expires_at) AS expires_at, scope""",
                     data.get("name", ""),
                     cls._dumps(data.get("rate_limit", {})),
@@ -7546,6 +7590,7 @@ class PostgresClient:
                     cls._dumps(model_blacklist),
                     strategy,
                     cls._dumps(data.get("thinking_config", {})),
+                    cls._dumps(compress_model) if compress_model is not None else None,
                     cls._dumps(usage_limit),
                     expires_at,
                     key_id,
@@ -7675,15 +7720,15 @@ class PostgresClient:
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
                         editor_provider_whitelist, editor_provider_blacklist,
-                        model_whitelist, model_blacklist, selection_strategy,
+                        model_whitelist, model_blacklist, selection_strategy, compress_model,
                         thinking_config, user_id, vm_id, parent_id,
                         expires_at, usage_limit, version, label, scope
-                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                     RETURNING id, key, name, disabled, parent_id, expires_at, usage_limit,
                         version, label, scope""",
                     key_value, old["name"], old["rate_limit"], old["provider_whitelist"],
                     old["provider_blacklist"], old["editor_provider_whitelist"], old["editor_provider_blacklist"],
-                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"],
+                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"], old["compress_model"],
                     old["thinking_config"], old["user_id"], old["vm_id"],
                     old["parent_id"], old["expires_at"], old["usage_limit"],
                     int(old["version"] or 1) + 1, old["label"], old["scope"],
@@ -7731,15 +7776,15 @@ class PostgresClient:
                     """INSERT INTO api_keys(
                         key, name, rate_limit, provider_whitelist, provider_blacklist,
                         editor_provider_whitelist, editor_provider_blacklist,
-                        model_whitelist, model_blacklist, selection_strategy,
+                        model_whitelist, model_blacklist, selection_strategy, compress_model,
                         thinking_config, user_id, vm_id, parent_id,
                         expires_at, usage_limit, version, label, scope
-                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                    ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                     RETURNING id, key, name, disabled, parent_id, expires_at, usage_limit,
                         version, label, scope""",
                     key_value, old["name"], old["rate_limit"], old["provider_whitelist"],
                     old["provider_blacklist"], old["editor_provider_whitelist"], old["editor_provider_blacklist"],
-                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"],
+                    old["model_whitelist"], old["model_blacklist"], old["selection_strategy"], old["compress_model"],
                     old["thinking_config"], old["user_id"], old["vm_id"],
                     old["parent_id"], old["expires_at"], old["usage_limit"],
                     int(old["version"] or 1) + 1, old["label"], old["scope"],
@@ -8730,9 +8775,9 @@ class PostgresClient:
                         continue
                     effective = dict(item)
                     if existing is not None:
-                        for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme", "compress_models"):
+                        for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme"):
                             if fld not in effective:
-                                effective[fld] = cls._loads_json(existing[fld], []) if fld in ("schemes", "compress_models") else existing[fld]
+                                effective[fld] = cls._loads_json(existing[fld], []) if fld == "schemes" else existing[fld]
                     normalized = cls._real_metadata_normalized(model_id, effective)
                     await cls._upsert_model_group_on_connection(conn, normalized)
                     written += 1
