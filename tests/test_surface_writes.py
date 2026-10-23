@@ -49,6 +49,10 @@ NEW_WRITE_METHODS: dict[str, str] = {
     "report.generate": "write",
     "bug.create": "write",
     "bug.root_cause": "write",
+    # 缺陷域禅道对齐（plans/23-defect-zentao-parity.md）：编辑 + 状态流转 + 删除
+    "bug.update": "write",
+    "bug.transition": "write",
+    "bug.delete": "write",
     "workflow.start": "write",
     "workflow.complete": "write",
 }
@@ -67,6 +71,21 @@ GAP_WRITE_METHODS: dict[str, str] = {
     "custom_tool.update": "write",
     "craft.create": "write",
     "case.unlink_scenario": "write",
+    # 接口管理（mc_test_api）+ 目录 + OpenAPI 导入 + 接口↔用例/场景直连（P2-P5）
+    "api.create": "write",
+    "api.update": "write",
+    "api.move": "write",
+    "api.delete": "write",
+    "api_folder.create": "write",
+    "api_folder.update": "write",
+    "api_folder.delete": "write",
+    "api.import_openapi": "write",
+    "api.source.sync": "write",
+    "api.source.delete": "write",
+    "api.case.link": "write",
+    "api.case.unlink": "write",
+    "api.scenario.link": "write",
+    "api.scenario.unlink": "write",
 }
 
 #: 测试项目域写方法（``test-project-definition.md`` §十；``project.code.*``
@@ -111,7 +130,42 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #:   + project.radial_graph）= 126。
 #: + 远端分支列举 1（project.git.branches，修 main/master 分支报错）= 127。
 #: + AI 读仓库生成接口 1（transport.generate_from_repo）= 128。
-EXPECTED_TOTAL = 128
+#: + 接口管理 10（api.list/get/create/update/move/delete +
+#:   api_folder.list/create/update/delete；mc_test_api 一等实体，身份=id）= 138。
+#: + OpenAPI 全字段导入 1（api.import_openapi，dry-run 支持）= 139。
+#: + 接口↔用例/场景直连 6（api.case.link/unlink + api.cases +
+#:   api.scenario.link/unlink + api.scenarios）= 145。
+#: + 方法库整类化 5（method_module.classes/get/parse/update/delete；create/list 已在
+#:   128 基线内——并发定版：AST 同步注册表 + kind 删列 + 变更门）= 150。
+#: + 测试设计 L1/L2 2（case.enumerate 机械枚举入口 + coverage.report 覆盖矩阵）= 152。
+#: + 接口反向引用 2（scenario.apis + case.apis——沿步骤 params.api_id 派生关联索引）= 154。
+#: + 需求附件 3（requirement.attachment.list/add/delete；需求 = 文档：附件走 OSS 存 URL）= 157。
+#: + 用例目录 4（catalog.list/create/update/delete；用例归属目录）= 161。
+#: + 接口导入任务 6（api.import_job.create/list/get/update/delete/run；spec_url/spec_text + 定时）= 167。
+#: + 方法库变更查询 1（method_module.changes）= 168。
+#: + 测试策略 10（strategy.create/list/get/update/delete + set_cases/assign_case/
+#:   record_result/remove_case/cases；冒烟/全量/回归/性能四类，用户定版 2026-10-14）= 178。
+#: + 项目/版本级角色成员 1（project.version.roles 读生效角色；角色字段
+#:   testers/developers/product_managers 进 project.create/update 与
+#:   project.version.create/update 的 params，不新增方法；测试/开发/产品三类，
+#:   用户定版 2026-10-15）= 179。
+#: + 并发批次 1（环境域等由其他会话持续新增；本行作护栏，每次落库顺手对账）= 180。
+#: + 接口变更历史 1（api.changes；entity_type=api 复用 change_record）= 181。
+#: + 接口来源 3（api.source.list/sync/delete；来源=绑定的导入方式，一接口多来源，
+#:   同步=重抓来源 URL 重导入，用户定版 2026-10-15）= 183。
+#: + 数据集删除 1（dataset.delete；删数据集时挂的用例 dataset_id 置空，用例本体不删）= 184。
+#: + 缺陷域禅道对齐 7（bug.update/bug.transition/bug.history/bug.enums/
+#:   bug.cycle_report/bug.delete/bug.available_actions；状态机 7 态 + 动作守卫表，
+#:   用户定版 2026-10-16，见 plans/23-defect-zentao-parity.md）= 191。
+#: + 策略统计报告 1（strategy.report；bug 数/P0-P1[priority 1-2]/平均·最长·最短
+#:   解决时长/用例数/自动化数/延期分析[计划 end_time vs actual_end_time]，
+#:   用户定版 2026-10-16，见 plans/22-test-strategy.md §8）= 192。
+#: + 缺陷链方法层 2（case.reject_sink 门② REJECT 原因回流 / case.mark_golden
+#:   风格锚标记；25 号文 v4.1 §环节9/§环节11，P2，落 surface/gen_methods.py 尾部）= 201。
+#: + 探索门/问题库/上线门/报告受众/生成任务列表/run 波次编排 7（explore.plan、
+#:   explore.record、question.sink、release.judge、report.view、genrun.list、
+#:   run.execute_waves；25 号文 §环节7/8/10/11 P2 接线）= 208。
+EXPECTED_TOTAL = 208
 
 
 @pytest_asyncio.fixture

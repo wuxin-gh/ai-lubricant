@@ -24,6 +24,10 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于把远程服务器的流量转发到本机 iOS 服务，以远程控制本设备</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remoted._tcp</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

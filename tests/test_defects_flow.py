@@ -234,7 +234,7 @@ async def test_defect_tables_registered_without_coding_coupling(tortoise_db):
     rows = await conn.execute_query_dict("SELECT name FROM sqlite_master WHERE type='table'")
     names = {r["name"] for r in rows}
 
-    expected = {"mc_test_bug", "mc_test_bug_root_cause", "mc_test_bug_pattern"}
+    expected = {"mc_test_bug", "mc_test_bug_root_cause", "mc_test_bug_pattern", "mc_test_bug_log"}
     assert expected <= names, f"缺表：{expected - names}"
     # 解耦证明：测试缺陷不落 coding 的 issue 表（此 fixture 根本没注册该表）。
     assert "mc_project_issues" not in names

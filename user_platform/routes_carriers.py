@@ -85,6 +85,7 @@ async def list_carrier_specs(_: object = Depends(_require_admin)) -> dict:
 
 @admin_router.get("/node-carriers/specs/{name}")
 async def get_carrier_spec(name: str, _: object = Depends(_require_admin)) -> dict:
+    """取单个载体 spec 源码（管理端编辑页用）。载体不存在 404。"""
     from .models_carrier import NodeCarrierSpec
 
     row = await NodeCarrierSpec.get_or_none(name=name)
@@ -288,6 +289,7 @@ async def create_node_manager(
 
 @admin_router.get("/node-managers/{manager_id}")
 async def get_node_manager(manager_id: str, _: object = Depends(_require_admin)) -> dict:
+    """查单个虚拟管理节点详情（spec/配置/保活策略/子节点）。"""
     try:
         return await carrier_service.get_node_manager(manager_id)
     except Exception as exc:  # noqa: BLE001

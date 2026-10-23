@@ -22,6 +22,7 @@ from .models import (
 )
 from .service import (
     PROJECT_CODE_PREFIX,
+    ROLE_FIELDS,
     ProjectNotFoundError,
     ProjectValidationError,
     archive_project,
@@ -48,6 +49,7 @@ from .service import (
     list_versions,
     mark_source_synced,
     resolve_coding_project_id,
+    resolve_version_roles,
     update_git,
     update_project,
     update_source,
@@ -64,6 +66,7 @@ __all__ = [
     "PROJECT_STATUSES",
     "ProjectNotFoundError",
     "ProjectValidationError",
+    "ROLE_FIELDS",
     "SOURCE_ADAPTERS",
     "SOURCE_KINDS",
     "SOURCE_STATUSES",
@@ -100,6 +103,7 @@ __all__ = [
     "list_versions",
     "mark_source_synced",
     "resolve_coding_project_id",
+    "resolve_version_roles",
     "snapshot_path",
     "sync_all",
     "update_git",

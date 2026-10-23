@@ -1,7 +1,9 @@
-"""WorkBuddy 国际版 v2 · 签到活动闸门 + 领取类（trial / gift / compensation / plan）。
+"""WorkBuddy intl 档案 · 签到活动闸门 + 领取类（trial / gift / compensation / plan）。
 
 2026-10-08 补：对齐社区 workbuddy（mmqz/cpa-multi-plugins）billing.go / checkin.go 实测形态。
-覆盖范围（spec/codebuddy_code_channel_intl_v2.py 新增部分）：
+2026-10-20 合并定版：原指向拆分版 intl_v2，现改指向统一版 codebuddy_code_channel.py 的
+intl 档案（加载时把顶部 DEPLOY_REGION 行替换为 "intl"；签到前置闸门/领取类仅 intl 档案开）。
+覆盖范围：
 1. 签到活动状态双端点 OR-merge（_fetch_checkin_status / _parse_checkin_status /
    _merge_checkin_status）：缺 today_checked_in 是「证据不足」不是「未签」、checkin_dates
    含今日覆盖已签、CST 记账。
@@ -12,30 +14,36 @@
 4. 套餐档位（_fetch_payment_type）。
 5. 当日完成判定（_today_checkin_done）接受 inactive，抑制「活动没开却每 30 分钟重试」。
 
-模式照抄 test_codebuddy_intl_v2_alignment.py：模块级独立 exec_module + 鸭子类型 stub，
-monkeypatch 对模块级 helper/静态钩子天然生效。不依赖 PG/Redis；specs/ 在 .gitignore 内、
-文件不存在时整模块跳过。
+模块级独立 exec + 鸭子类型 stub，monkeypatch 对模块级 helper/静态钩子天然生效。
+不依赖 PG/Redis；specs/ 在 .gitignore 内、文件不存在时整模块跳过。
 """
 from __future__ import annotations
 
 import asyncio
-import importlib.util
+import re
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel_intl_v2.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel.py"
 
 if not _SPEC_PATH.exists():
-    pytest.skip("specs/codebuddy_code_channel_intl_v2.py 不存在（使用者自持）", allow_module_level=True)
+    pytest.skip("specs/codebuddy_code_channel.py 不存在（使用者自持）", allow_module_level=True)
+
+# 统一版默认 DEPLOY_REGION="cn"；本文件锁 intl 档案（签到前置闸门+领取类），加载前拧开关。
+_RAW_SOURCE = _SPEC_PATH.read_text(encoding="utf-8")
+_SWITCH_RE = re.compile(r'^DEPLOY_REGION = "cn"$', re.M)
+assert _SWITCH_RE.search(_RAW_SOURCE), '统一版必须保留独立一行 DEPLOY_REGION = "cn"'
+_SOURCE = _SWITCH_RE.sub('DEPLOY_REGION = "intl"', _RAW_SOURCE, count=1)
 
 
 @pytest.fixture(scope="module")
 def mod():
-    spec = importlib.util.spec_from_file_location("codebuddy_intl_v2_billing_module", _SPEC_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("codebuddy_intl_v2_billing_module")
+    module.__file__ = str(_SPEC_PATH)
+    exec(compile(_SOURCE, "<codebuddy-intl>", "exec"), module.__dict__)
     return module
 
 

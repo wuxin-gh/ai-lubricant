@@ -261,6 +261,10 @@ def _build_tool_registry(agent_id: int | None = None, owner_user_id: str | None 
 
 @router.post("/task", response_model=AgentTaskResponse)
 async def create_task(request: AgentTaskRequest) -> AgentTaskResponse:
+    """创建一次性 Agent 任务：立即返回 task_id（status=queued），后台异步执行。
+
+    任务不经对话/事件流，结果只落在 GET /task/{task_id} 轮询的进程内任务表。
+    """
     task_id = uuid.uuid4().hex
     task_state = AgentTaskResponse(task_id=task_id, status="queued")
     _TASKS[task_id] = task_state
@@ -270,6 +274,7 @@ async def create_task(request: AgentTaskRequest) -> AgentTaskResponse:
 
 @router.get("/task/{task_id}", response_model=AgentTaskResponse)
 async def get_task(task_id: str) -> AgentTaskResponse:
+    """查询一次性任务状态；task_id 未找到 → 404。"""
     task_state = _TASKS.get(task_id)
     if task_state is None:
         raise HTTPException(status_code=404, detail="task not found")
@@ -278,6 +283,7 @@ async def get_task(task_id: str) -> AgentTaskResponse:
 
 @router.post("/task/{task_id}/abort", response_model=AgentTaskResponse)
 async def abort_task(task_id: str) -> AgentTaskResponse:
+    """中止一次性任务：cancel 后台协程，queued/running 翻成 aborted（已结束的不改）。"""
     task_state = _TASKS.get(task_id)
     if task_state is None:
         raise HTTPException(status_code=404, detail="task not found")
@@ -295,6 +301,7 @@ async def abort_task(task_id: str) -> AgentTaskResponse:
 
 @router.get("/status", response_model=AgentStatusResponse)
 async def get_status() -> AgentStatusResponse:
+    """汇总本进程内一次性任务的计数（total/queued/running/active/completed/failed/aborted）。"""
     counts = {status: 0 for status in ("queued", "running", "completed", "failed", "aborted")}
     for task in _TASKS.values():
         counts[task.status] += 1
@@ -314,11 +321,13 @@ async def get_status() -> AgentStatusResponse:
 
 @router.get("/tools/schema", response_model=ToolsSchemaResponse)
 async def get_tools_schema() -> ToolsSchemaResponse:
+    """返回 Agent 工具注册表全量 schema（GA 原子工具 + capability_call）。"""
     return ToolsSchemaResponse(tools=_build_tool_registry().get_schema())
 
 
 @router.get("/sops")
 async def list_sops(caller: str | None = Depends(get_agent_caller)) -> dict:
+    """列出 SOP 资源目录（含停用条目）并附每条正文；写操作仅管理员。"""
     from agent.sop_service import get_content, list_catalog
 
     rows = await list_catalog(include_disabled=True)
@@ -332,6 +341,7 @@ async def list_sops(caller: str | None = Depends(get_agent_caller)) -> dict:
 
 @router.post("/sops")
 async def create_sop(request: SopCreateRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """新建 SOP 资源。仅管理员可用（带 caller 的用户调用 → 403）。"""
     if caller is not None:
         raise HTTPException(403, "SOP 资源管理仅管理员可用")
     from agent.sop_service import create_sop as create
@@ -341,6 +351,7 @@ async def create_sop(request: SopCreateRequest, caller: str | None = Depends(get
 
 @router.patch("/sops/{sop_id}")
 async def update_sop(sop_id: str, request: SopUpdateRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """更新 SOP（revision 乐观锁，冲突 409；内容校验失败 400）。仅管理员可用。"""
     if caller is not None:
         raise HTTPException(403, "SOP 资源管理仅管理员可用")
     from agent.sop_service import update_sop as update
@@ -355,6 +366,7 @@ async def update_sop(sop_id: str, request: SopUpdateRequest, caller: str | None 
 
 @router.delete("/sops/{sop_id}")
 async def delete_sop(sop_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """删除 SOP 资源；仅管理员可用，未找到 → 404。"""
     if caller is not None:
         raise HTTPException(403, "SOP 资源管理仅管理员可用")
     from agent.sop_service import delete_sop as remove
@@ -390,11 +402,16 @@ async def get_memory(limit: int = 50) -> MemoryResponse:
 
 @router.get("/config")
 async def get_config() -> dict[str, Any]:
+    """读取 Agent 主配置快照（内存态 AgentConfig）。"""
     return _AGENT_CONFIG.to_dict()
 
 
 @router.post("/config")
 async def update_config(config_update: dict[str, Any]) -> dict[str, Any]:
+    """合并更新 Agent 主配置（仅覆盖传入键）。
+
+    调度总开关已下线：调度意图只来自 per-agent 开关与任务创建/启用。
+    """
     global _AGENT_CONFIG
     merged = _AGENT_CONFIG.to_dict()
     merged.update(config_update)
@@ -588,6 +605,16 @@ async def reconcile_agent_mcp_principals() -> dict[str, int]:
 
 @router.post("/agents")
 async def create_agent(request: CreateAgentRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """创建 Agent（敏感写操作，多重校验与副作用）。
+
+    - 必填网关 key + 模型（main_api_key_id/main_model），形成计费/限流/归属闭环；
+      子 Agent/定时 key 可选，写库前按 owner 校验 key 可用性。
+    - 自动创建 usage_type=agent 的 MCP principal 并绑定（失败 500）；落库失败回滚
+      该 principal 避免孤儿。
+    - owner 恒为真实 uid；团队共享由 is_team_shared+team_id 表达。
+    - 附带初始化 Agent 私有记忆文件，并签发 MCP 身份 token（明文只随本次响应返回，
+      token 表只存哈希）。
+    """
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -702,6 +729,7 @@ async def create_agent(request: CreateAgentRequest, caller: str | None = Depends
 
 @router.get("/agents")
 async def list_agents(caller: str | None = Depends(get_agent_caller)) -> list[dict]:
+    """列出当前调用者可见的 Agent：管理员看全部；用户看自己创建的 + 团队共享的。"""
     from db import PostgresClient
     if not PostgresClient.pool:
         return []
@@ -713,6 +741,10 @@ async def list_agents(caller: str | None = Depends(get_agent_caller)) -> list[di
 
 @router.get("/agents/{agent_id}")
 async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """查询单个 Agent 详情（含会话/技能/SOP 统计）。
+
+    可见性：自己创建的 + 团队共享；看不到别人的私有 Agent（404）。
+    """
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -929,6 +961,11 @@ async def get_agent_mcp_diagnostics(agent_id: int, caller: str | None = Depends(
 
 @router.patch("/agents/{agent_id}")
 async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """部分更新 Agent 配置（仅更新传入字段）。
+
+    权限：仅 owner 可改（管理员除外）。网关 key 绑定显式传入才更新（允许 null 解绑）；
+    subagent_model_map 非空时按生效子 key 校验模型可执行集合；mcp_user_id 不支持改绑。
+    """
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -1033,6 +1070,7 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
 
 @router.delete("/agents/{agent_id}")
 async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """删除 Agent（级联清理 SOP 绑定等派生数据）。用户模式只能删自己创建的。"""
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -1055,6 +1093,7 @@ async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
 
 @router.post("/agents/{agent_id}/toggle")
 async def toggle_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """切换 Agent 启用/停用。用户模式只能切换自己创建的 Agent。"""
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -1075,6 +1114,10 @@ async def toggle_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
 async def get_agent_memory(
     agent_id: int, limit: int = 50, caller: str | None = Depends(get_agent_caller)
 ) -> MemoryResponse:
+    """读取 Agent 私有记忆（L1 洞察 / L2 事实 / L4 归档）。
+
+    记忆是 Agent 私有数据：仅 owner 或同团队共享成员可读。
+    """
     from db import PostgresClient
     # 记忆是 Agent 私有数据：仅 owner（或同团队共享 agent 的成员）可读。
     if not PostgresClient.pool:
@@ -1301,10 +1344,19 @@ class WorkflowRunRequest(BaseModel):
 
     ``trigger_id`` 命名定义里声明的一个启动方式（triggers）：其 args 打底，
     这里显式给的 args 逐键覆盖。不传 = 默认 manual（无打底）。
+
+    ``single_account_only``（运行弹框「只跑一个账号测试」）：account_list 扇出
+    路径只跑**第一个**账号，$input.accounts = 单个账号对象（与定时逐账号扇出的
+    单跑格式一致）——给用户测试定时调用、不用真跑 N 遍。
+
+    ``pick_accounts``（运行弹框「选具体账号」）：account_list 按 username 白名单
+    过滤解析出的账号——扇出只跑选中的账号，整体一次 $input.accounts = 选中数组。
     """
     args: dict[str, Any] = Field(default_factory=dict)
     version: int | None = None
     trigger_id: str | None = None
+    single_account_only: bool = False
+    pick_accounts: list[str] | None = None
 
 
 def _stream_headers() -> dict[str, str]:
@@ -1348,6 +1400,13 @@ async def _provision_marketplace_mcp(agent_id: int, caller: str | None) -> None:
 
 @router.post("/conversations")
 async def create_conversation(request: CreateConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """创建 Agent 对话（落库 + 注册进会话注册表）。
+
+    - 节点对话必须选 Agent，且调用者须持有该节点绑定（403）。
+    - 用户模式只能用自己的/团队共享的 Agent 开对话；市场管理对话会预置市场 MCP。
+    - system_prompt/model 缺省跟随 Agent 主配置；场景预置（scene_context）一次性
+      写进 system_prompt 并持久化 chat_settings。
+    """
     _require_ch()
     from db import PostgresClient
 
@@ -1426,6 +1485,11 @@ async def list_conversations(
     paged: bool = False,
     caller: str | None = Depends(get_agent_caller),
 ) -> Any:
+    """列出当前调用者的 Agent 对话（kind='agent'）。
+
+    paged=false 简单列表；paged=true 游标分页，支持 agent_id/node_id/search 过滤
+    （游标非法 → 400）。
+    """
     _require_ch()
     if not paged:
         return await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="agent")
@@ -1440,6 +1504,11 @@ async def list_conversations(
 
 @router.get("/conversations/{conv_id}/meta")
 async def get_conversation_meta(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """读取对话元数据（刷新页面恢复会话用）。
+
+    顺手对账残留 streaming 占位（翻成 error），并归一 run_state 供前端恢复
+    「上次在重试/报错」的显示。
+    """
     _require_ch()
     conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
@@ -1460,6 +1529,7 @@ async def list_conversation_messages(
     cursor: int | None = None,
     caller: str | None = Depends(get_agent_caller),
 ) -> dict:
+    """按用户轮取对话消息分页（timeline 视图，游标翻页）。"""
     _require_ch()
     if await conversation_store.get_conversation_owned(caller, conv_id) is None:
         raise HTTPException(status_code=404, detail="conversation not found")
@@ -1468,6 +1538,7 @@ async def list_conversation_messages(
 
 @router.get("/conversations/{conv_id}")
 async def get_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """取一条对话的完整快照（元数据 + 全量消息历史）。"""
     _require_ch()
     conv = await conversation_store.get_conversation_owned(caller, conv_id)
     if not conv:
@@ -1478,6 +1549,10 @@ async def get_conversation(conv_id: str, caller: str | None = Depends(get_agent_
 
 @router.delete("/conversations/{conv_id}")
 async def delete_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """删除对话（破坏性操作）。
+
+    归属校验后删除；运行中的会话任务先协作式停止再 cancel；回收会话注册表实例。
+    """
     _require_ch()
     # 归属校验：用户只能删自己的对话
     if await conversation_store.get_conversation_owned(caller, conv_id) is None:
@@ -1530,12 +1605,19 @@ async def _batch_delete_conversations(conv_ids: list[str], caller: str | None) -
 async def batch_delete_conversations(
     request: BatchDeleteConversationsRequest, caller: str | None = Depends(get_agent_caller)
 ) -> dict:
+    """批量删除 Agent 对话：未找到/无权的 id 一律归入 not_found（不区分两者）。"""
     _require_ch()
     return await _batch_delete_conversations(request.ids, caller)
 
 
 @router.patch("/conversations/{conv_id}")
 async def update_conversation(conv_id: str, request: UpdateConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """部分更新对话。
+
+    title/system_prompt 等内容字段走 store；mode/reasoning_effort/model 等运行时
+    状态经会话注册表统一写（内存 → 写穿 → 广播，当轮立即生效）。切到 auto 会把
+    本会话在途 pending 审批一次性放行并广播 approval_resolved。
+    """
     _require_ch()
     current = await conversation_store.get_conversation_owned(caller, conv_id)
     if current is None:
@@ -1923,6 +2005,7 @@ async def _start_conversation_turn(
             tools.context.conversation_id = conv_id
             from agent.code_run_approval import CodeRunApprovalBatch
             from agent.file_write_approval import FileWriteApprovalBatch
+            from agent.workflow_approval import WorkflowApprovalBatch
 
             code_run_batch = CodeRunApprovalBatch(
                 conversation_id=conv_id,
@@ -1946,6 +2029,18 @@ async def _start_conversation_turn(
                 auto_approve=is_auto,
             )
             tools.set_file_write_approval(file_write_batch)
+            # 工作流定义写审批：create/update/delete 弹一张卡（图能执行 code_run/
+            # 写文件/驱动浏览器）。读与运行态（list/get/run/runs/run_status/cancel）
+            # 不进卡。无人值守入口不挂它 → fail closed。
+            workflow_batch = WorkflowApprovalBatch(
+                conversation_id=conv_id,
+                agent_id=int(agent_id or 0),
+                caller=caller,
+                emit=on_event,
+                timeout_seconds=approval_timeout,
+                auto_approve=is_auto,
+            )
+            tools.set_workflow_approval(workflow_batch)
             if resource_block:
                 effective_system_prompt = f"{effective_system_prompt}\n\n{resource_block}".strip()
             # The history was assembled before resource initialization. Refresh or
@@ -2049,6 +2144,7 @@ async def _start_conversation_turn(
             async def _prepare_tool_batch(tool_calls: list[dict]) -> None:
                 await code_run_batch.prepare(tool_calls)
                 await file_write_batch.prepare(tool_calls)
+                await workflow_batch.prepare(tool_calls)
                 if node_shell_batch is not None:
                     await node_shell_batch.prepare(tool_calls)
 
@@ -2365,6 +2461,12 @@ async def stream_conversation_events(
 
 @router.post("/conversations/{conv_id}/messages")
 async def send_message(conv_id: str, request: SendMessageRequest, caller: str | None = Depends(get_agent_caller)):
+    """发送一条用户消息并启动一轮 agent 运行（立即返回，事件走 SSE 订阅）。
+
+    落 user 消息 + streaming assistant 占位后异步执行；已有运行中任务 → 409；
+    对账残留 streaming 占位。mode/reasoning_effort 是会话状态，发送时落进会话
+    注册表，重试/后续轮沿用。首条消息自动用输入截断做标题。
+    """
     _require_ch()
     from db import PostgresClient
 
@@ -2585,6 +2687,12 @@ async def resolve_approval(
     body: ApprovalRequest,
     caller: str | None = Depends(get_agent_caller),
 ) -> dict:
+    """裁决一条一次性审批（allow/deny）。
+
+    会话归属 + command_hash 比对（防止批准到被改写的命令）双闸门；已裁决/过期 →
+    409。节点审批还需调用者仍持有节点绑定、节点在线且支持终端。裁决后广播给本
+    会话全部订阅者，让其他端挂着的同一张卡跟着翻状态。
+    """
     _require_ch()
     from user_platform.node_client.approvals import approval_registry
 
@@ -2653,6 +2761,10 @@ async def list_approvals(
 
 @router.post("/conversations/{conv_id}/abort")
 async def abort_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """中止对话正在运行的一轮 agent（协作式停止 + cancel 双保险）。
+
+    无活任务时对账残留 streaming 占位，返回 aborted=false。
+    """
     _require_ch()
     if await conversation_store.get_conversation_owned(caller, conv_id) is None:
         raise HTTPException(status_code=404, detail="conversation not found")
@@ -2709,6 +2821,7 @@ async def _get_chat_conversation_or_404(conv_id: str, caller: str | None) -> dic
 
 @router.post("/chat/conversations")
 async def create_chat_conversation(request: CreateChatConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """新建操练场/聊天对话（kind='chat'，与 Agent 会话隔离，仅持久化）。"""
     _require_ch()
     return await conversation_store.create_conversation(
         title=request.title,
@@ -2727,6 +2840,7 @@ async def list_chat_conversations(
     paged: bool = False,
     caller: str | None = Depends(get_agent_caller),
 ) -> Any:
+    """列出当前调用者的聊天对话（kind='chat'）。paged=true 时走游标分页。"""
     _require_ch()
     if not paged:
         return await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="chat")
@@ -2740,6 +2854,7 @@ async def list_chat_conversations(
 
 @router.get("/chat/conversations/{conv_id}/meta")
 async def get_chat_conversation_meta(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """读取聊天对话元数据（kind='chat'，归属只校验调用者）。"""
     _require_ch()
     return await _get_chat_conversation_or_404(conv_id, caller)
 
@@ -2751,6 +2866,7 @@ async def list_chat_conversation_messages(
     cursor: int | None = None,
     caller: str | None = Depends(get_agent_caller),
 ) -> dict:
+    """按用户轮取聊天对话消息分页（timeline 视图，游标翻页）。"""
     _require_ch()
     await _get_chat_conversation_or_404(conv_id, caller)
     return await conversation_store.get_messages_page_by_user_turns(conv_id, limit=limit, cursor=cursor, timeline=True)
@@ -2758,6 +2874,7 @@ async def list_chat_conversation_messages(
 
 @router.get("/chat/conversations/{conv_id}")
 async def get_chat_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """取一条聊天对话的完整快照（元数据 + 全量消息历史）。"""
     _require_ch()
     conv = await _get_chat_conversation_or_404(conv_id, caller)
     messages = await conversation_store.get_messages(conv_id, timeline=True)
@@ -2766,6 +2883,7 @@ async def get_chat_conversation(conv_id: str, caller: str | None = Depends(get_a
 
 @router.delete("/chat/conversations/{conv_id}")
 async def delete_chat_conversation(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """删除聊天对话并回收其会话注册表实例。"""
     _require_ch()
     await _get_chat_conversation_or_404(conv_id, caller)
     deleted = await conversation_store.delete_conversation(conv_id)
@@ -2779,12 +2897,14 @@ async def delete_chat_conversation(conv_id: str, caller: str | None = Depends(ge
 async def batch_delete_chat_conversations(
     request: BatchDeleteConversationsRequest, caller: str | None = Depends(get_agent_caller)
 ) -> dict:
+    """批量删除聊天对话：未找到/无权的 id 一律归入 not_found（不区分两者）。"""
     _require_ch()
     return await _batch_delete_conversations(request.ids, caller)
 
 
 @router.patch("/chat/conversations/{conv_id}")
 async def update_chat_conversation(conv_id: str, request: UpdateChatConversationRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """部分更新聊天对话（标题/系统提示词/模型/chat_settings）。"""
     _require_ch()
     await _get_chat_conversation_or_404(conv_id, caller)
     fields = {k: v for k, v in request.model_dump(exclude_none=True).items()}
@@ -2798,6 +2918,11 @@ async def update_chat_conversation(conv_id: str, request: UpdateChatConversation
 
 @router.post("/chat/conversations/{conv_id}/messages")
 async def append_chat_message(conv_id: str, request: AppendChatMessageRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """追加一条聊天消息（前端驱动发送的落库入口）。
+
+    首条用户消息自动取输入截断做标题；聊天会话无会话级流，实时信号就是
+    「消息变了」——广播 message_appended 让旁观端重拉历史。
+    """
     conv = await _get_chat_conversation_or_404(conv_id, caller)
     msg = await conversation_store.add_message(
         conv_id, request.role, request.content, status=request.status, error=request.error,
@@ -3450,12 +3575,46 @@ async def workflow_options(caller: str | None = Depends(get_agent_caller)) -> di
 
     from agent.workflow import CACHE_KEY_PREFIX, NODE_KINDS
 
+    # 模型库存（model 类入参的候选）：与 Agent 编辑器同源（脱敏、仅启用）。
+    models: list[dict] = []
+    if PostgresClient.pool:
+        try:
+            for r in await PostgresClient.list_agent_llm_models(enabled_only=True):
+                models.append({
+                    "id": r.get("id"),
+                    "model_name": r.get("model_name") or "",
+                    "display_name": r.get("display_name") or r.get("model_name") or "",
+                    "config_name": r.get("config_name") or "",
+                })
+        except Exception:  # noqa: BLE001 — 模型列表拉不到不该拦编辑器
+            logger.warning("[workflow] options models failed", exc_info=True)
+
+    # 代理池（http 步骤 / proxy 入参）：按归属过滤——非管理员只见到 owner_user_id
+    # 为自己的条目（url/凭据从不暴露，只回 id/name/mode）。拉不到就空列表，不拦编辑器。
+    proxies: list[dict] = []
+    try:
+        import admin as _admin
+
+        all_proxies = _admin._read_proxies()
+        for p in all_proxies:
+            if caller is not None and str(p.get("owner_user_id") or "") not in ("", caller):
+                continue
+            proxies.append({
+                "id": str(p.get("id") or ""),
+                "name": str(p.get("name") or ""),
+                "mode": str(p.get("mode") or "network"),
+            })
+    except Exception:  # noqa: BLE001 — 代理池读不到不该拦编辑器
+        logger.warning("[workflow] options proxies failed", exc_info=True)
+
     return {
         "node_kinds": list(NODE_KINDS),
         "cache_key_prefix": CACHE_KEY_PREFIX,
         "agents": agents,
         "mcp_services": services,
         "browsers": browsers,
+        "models": models,
+        "proxies": proxies,
     }
 
 
@@ -3501,6 +3660,7 @@ async def workflow_notify_channels(caller: str | None = Depends(get_agent_caller
 
 @router.get("/workflows/{def_id}")
 async def get_workflow(def_id: int, version: int | None = None, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """读取工作流定义；不传 version 取最新版，传了取指定历史版本。"""
     from agent import workflow_store
 
     await _resolve_workflow_access(def_id, caller)
@@ -3512,6 +3672,10 @@ async def get_workflow(def_id: int, version: int | None = None, caller: str | No
 
 @router.patch("/workflows/{def_id}")
 async def update_workflow(def_id: int, request: WorkflowUpdateRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """保存工作流定义（产生新版本）；启动方式（triggers，含定时）随定义一起保存。
+
+    保存后幂等重载该 def 的调度 job，避免「编辑完定时没生效」；重载失败不影响保存。
+    """
     from agent import workflow_store
 
     await _resolve_workflow_access(def_id, caller)
@@ -3537,10 +3701,20 @@ async def update_workflow(def_id: int, request: WorkflowUpdateRequest, caller: s
 
 @router.delete("/workflows/{def_id}")
 async def delete_workflow(def_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """删除工作流（破坏性操作）：删定义行并按家族口径清掉调度器里全部版本名的 cron job。"""
     from agent import workflow_store
 
     await _resolve_workflow_access(def_id, caller)
     ok = await workflow_store.delete_def(def_id)
+    # 行删了，调度器里注册着的 cron job 不会自己消失——不摘掉就是「删掉的工作流继续按
+    # 定时点火」（点火时定义已不存在，只剩错误日志）。remove 走家族口径，
+    # 同工作流所有版本行名下的 job 一起清。
+    try:
+        from agent.workflow_scheduler import get_workflow_scheduler
+
+        await get_workflow_scheduler().remove(def_id)
+    except Exception:  # noqa: BLE001 - 摘 job 失败不影响删除本身
+        pass
     return {"deleted": bool(ok)}
 
 
@@ -3563,6 +3737,8 @@ async def run_workflow_endpoint(def_id: int, request: WorkflowRunRequest, caller
             trigger="manual",
             caller=caller,
             trigger_id=request.trigger_id,
+            single_account_only=request.single_account_only,
+            pick_accounts=request.pick_accounts,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -3576,6 +3752,7 @@ async def run_workflow_endpoint(def_id: int, request: WorkflowRunRequest, caller
 
 @router.get("/workflows/{def_id}/runs")
 async def list_workflow_runs(def_id: int, limit: int = 50, caller: str | None = Depends(get_agent_caller)) -> list[dict]:
+    """列出该工作流的运行记录（最近在前，limit 上限截断）。"""
     from agent import workflow_store
 
     await _resolve_workflow_access(def_id, caller)
@@ -3589,8 +3766,8 @@ async def get_workflow_run(def_id: int, run_id: int, caller: str | None = Depend
     from agent import workflow_store
 
     await _resolve_workflow_access(def_id, caller)
-    run = await workflow_store.get_run(run_id)
-    if not run or int(run.get("def_id") or 0) != int(def_id):
+    run = await workflow_store.get_run(run_id, family_of=def_id)
+    if not run:
         raise HTTPException(status_code=404, detail="run not found")
     return run
 

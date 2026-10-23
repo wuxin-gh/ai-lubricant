@@ -369,6 +369,13 @@ async def _proxy_node_hosted(
 
 @router.get("/{service_name}/sse")
 async def open_sse(service_name: str, request: Request):
+    """打开 MCP-over-SSE 事件流，先下发 endpoint 事件告知 messages 地址。
+
+    服务必须已加载进 registry（否则 404）；按服务级鉴权开关校验 token
+    （Authorization: Bearer 或 ?token=，不通过 401/403）。校验通过的 token 存入
+    session，供后续 RPC 透传给插件 handler。每 20s 无数据发一条 keepalive，
+    客户端断连时清理 session。
+    """
     if not registry.get(service_name):
         raise HTTPException(404, f"MCP service not loaded: {service_name}")
     token = _extract_token(request)
@@ -400,6 +407,11 @@ async def open_sse(service_name: str, request: Request):
 
 @router.post("/{service_name}/messages")
 async def post_message(service_name: str, request: Request, session_id: str):
+    """接收外部 MCP 客户端发来的 JSON-RPC 请求，响应回写到该 session 的 SSE 流。
+
+    session_id 对应 open_sse 建立的事件流，不存在返回 404；鉴权沿用建流时的
+    token。纯通知（无 id）不回响应，只返回 {"ok": true}。
+    """
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(404, "SSE session not found")

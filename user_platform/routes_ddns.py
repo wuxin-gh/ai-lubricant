@@ -50,6 +50,7 @@ class ProviderUpdate(BaseModel):
 
 @router.get("/ddns-providers")
 async def list_providers(user: User = Depends(get_current_user)) -> list[dict]:
+    """获取当前用户的 DDNS 供应商配置列表（凭据已脱敏）。"""
     return await ddns_service.list_providers(str(user.id))
 
 
@@ -57,6 +58,11 @@ async def list_providers(user: User = Depends(get_current_user)) -> list[dict]:
 async def create_provider(
     body: ProviderReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """创建 DDNS 供应商配置（可复用的凭据档案）。
+
+    ``config`` 携带云厂商凭据（如阿里云 AK/SK、Cloudflare token），落库后不回显；
+    审计日志只记名称/类型，不记凭据。
+    """
     try:
         row = await ddns_service.create_provider(
             str(user.id),
@@ -77,6 +83,10 @@ async def create_provider(
 async def update_provider(
     provider_id: str, body: ProviderUpdate, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新 DDNS 供应商配置（名称/凭据/启用状态）。
+
+    目标不存在返回 404；凭据不进审计日志。
+    """
     try:
         row = await ddns_service.update_provider(
             str(user.id), provider_id,
@@ -104,6 +114,10 @@ async def list_provider_records(
 async def delete_provider(
     provider_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除 DDNS 供应商配置。
+
+    目标不存在返回 404；其下仍有 DDNS 记录时返回 409（须先删记录）。
+    """
     try:
         result = await ddns_service.delete_provider(str(user.id), provider_id)
     except DdnsServiceError as exc:
@@ -150,6 +164,11 @@ async def list_records(user: User = Depends(get_current_user)) -> list[dict]:
 async def create_record(
     body: RecordReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """创建一条 DDNS 记录（域名 + 子域 + IP 来源）。
+
+    凭据与厂商类型取自所属供应商配置；供应商不存在返回 404，已停用或
+    ``ip_source``/``config`` 形状不合法返回 400。
+    """
     try:
         row = await ddns_service.create_record(
             str(user.id),
@@ -170,6 +189,10 @@ async def create_record(
 async def update_record(
     record_id: str, body: RecordUpdate, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新一条 DDNS 记录（名称/IP 来源/代理/间隔等）。
+
+    目标不存在返回 404；IP 来源或 config 形状不合法返回 400。
+    """
     try:
         row = await ddns_service.update_record(
             str(user.id), record_id,
@@ -190,6 +213,10 @@ async def update_record(
 async def delete_record(
     record_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除一条 DDNS 记录。
+
+    目标不存在返回 404。
+    """
     try:
         result = await ddns_service.delete_record(str(user.id), record_id)
     except DdnsServiceError as exc:

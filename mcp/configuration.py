@@ -153,6 +153,9 @@ class MailAccountTypeHandler(ObjectTypeHandler):
         result["_secrets"] = states
         result["user_ids"] = _normalize_id_list(result.get("user_ids"))
         result["mailbox_type"] = str(result.get("mailbox_type") or "TempMail")
+        # 出站代理绑定：空串归一成 None（未绑），非空必须是字符串 id。
+        proxy_id = result.get("proxy_id")
+        result["proxy_id"] = str(proxy_id).strip() or None
         return result
 
 

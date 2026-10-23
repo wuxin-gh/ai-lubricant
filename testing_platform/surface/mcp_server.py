@@ -1,6 +1,6 @@
 """MCP Streamable HTTP server for the testing capability surface.
 
-Exposes the 107 testing methods as real MCP tools so any MCP-speaking agent
+Exposes the testing methods as real MCP tools so any MCP-speaking agent
 (dsh's ``@deepseek-ai/dsh-mcp-client``) can call them:
 ``mcp__testing__scenario.create`` / ``mcp__testing__run.execute`` / …
 
@@ -48,13 +48,17 @@ _ERR_PARSE = -32700
 _ERR_METHOD_NOT_FOUND = -32601
 _ERR_INVALID_REQUEST = -32600
 
+#: instructions 里的方法数**动态取数**——曾硬编码「107」过期成 184+，发给 agent
+#: 的自我介绍不能撒谎。import 时注册表已就绪（纯装饰器扫描）。
+_METHOD_COUNT = len(surface_mcp.list_tools())
+
 _SERVER_INFO = {
     "name": "testing-platform-mcp",
     "version": "0.1.0",
     "protocolVersion": surface_mcp.PROTOCOL_VERSION,
     "capabilities": {"tools": {"listChanged": False}},
     "instructions": (
-        "AI 测试平台能力面：107 个工具方法（knowledge.*/case.*/scenario.*/run.*/"
+        f"AI 测试平台能力面：{_METHOD_COUNT} 个工具方法（knowledge.*/case.*/scenario.*/run.*/"
         "bug.*/project.*/source.*/release.*/workflow.*…）。"
         "工具名即方法名（点号保留）。所有写类方法都会过平台门禁"
         "（确认门/变更门/校验门），失败会以 isError 返回原因。"

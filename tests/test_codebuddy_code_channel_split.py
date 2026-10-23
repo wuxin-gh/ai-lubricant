@@ -1,17 +1,22 @@
-"""CodeBuddy 代码渠道国内/国际版拆分契约（specs/codebuddy_code_channel_cn.py / _intl.py）。
+"""CodeBuddy 统一版代码渠道（specs/codebuddy_code_channel.py）· cn 档案深度契约。
 
-拆分自原 CN/Intl 双路由单文件 spec（2026-09-12）。本测试锁住拆分后的行为契约：
+2026-10-20 合并定版：本文件原锁「cn/_intl 两份拆分 spec」的拆分契约；拆分版已删除
+（备份 deleted_backups/codebuddy-specs-consolidated-20261020/），现改锁统一版 cn 档案
+（统一版默认 DEPLOY_REGION="cn"，直接加载即 cn 形态）。原 intl variant 测的是已废弃的
+旧非-v2 `_intl.py` 血统（字段/展示名/「只改一词」脱敏均与统一版不同），随合并删除；
+统一版 intl 档案的覆盖在 test_codebuddy_intl_v2_alignment.py / _billing.py（拧开关加载）。
 
-1. 两份 spec 都能被 code_loader 加载（普通类 + 可识别钩子）；
-2. 接入域名**不写死在代码里**——全部出站路径从渠道配置 p.base_url 拼派，
-   X-Domain 头默认取渠道地址 host，账号 domain 字段可覆盖（文档站
-   code-channel-ai.md 硬性规则 4：域名写死=骗用户，填了不生效）；
+保留的契约（对统一版 cn 档案逐条成立）：
+
+1. spec 能被 code_loader 加载（普通类 + 可识别钩子）；
+2. 接入域名**写死在代码常量里**（运营决策，2026-09-12）——渠道配置 base_url 与协议行
+   path 全不参与出站寻址，X-Domain 默认取写死常量，账号 domain 字段可覆盖；
 3. 设备码流返回形态符合框架扫描器契约：begin 必带 task_type="device_code"
    （admin._invoke_begin_device_flow 缺失直接 500），poll 只认
    {"status": "pending"/"authorized"/"expired"} + account_data；
 4. 11128 风控脱敏核心行为（workbuddy2api 逆向对齐，2026-09-12 实测修复）：
-   SDK 变体身份句（逗号续接）按核心片段改写、键值整段剥离、developer→system、
-   tool_choice any→required、幂等、不污染原对象。
+   SDK 变体身份句整词替换、键值整段剥离、developer→system、tool_choice any→required、
+   幂等、不污染原对象。
 
 specs/ 在 .gitignore 内、由使用者自持，文件不存在时整个模块跳过。
 """
@@ -27,12 +32,12 @@ import pytest
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
 _SPECS_DIR = Path(__file__).resolve().parent.parent / "specs"
+_SPEC_PATH = _SPECS_DIR / "codebuddy_code_channel.py"
 _VARIANTS = {
     "cn": {
-        "path": _SPECS_DIR / "codebuddy_code_channel_cn.py",
+        "path": _SPEC_PATH,
         "channel": "codebuddy-cn-test",
-        # 2026-09-30：CN 文件已对齐现网 codebuddy-tencent 实际在跑的源码（intl_v2 血统
-        # + CN 域名），类名/域名/UA 全部随之变化（旧独立 CodeBuddyCNChannel 血统弃用）。
+        # 统一版 cn 档案 = 现网 codebuddy-tencent 形态（类名沿用 CodeBuddyIntlChannel）。
         "cls_name": "CodeBuddyIntlChannel",
         "display_name": "CodeBuddy / WorkBuddy（国际版 v2）",
         # 写死常量期望（现网 CN 单域名全家桶）：
@@ -40,22 +45,13 @@ _VARIANTS = {
         "billing_base": "https://www.codebuddy.cn",
         "x_domain": "www.codebuddy.cn",
     },
-    "intl": {
-        "path": _SPECS_DIR / "codebuddy_code_channel_intl.py",
-        "channel": "codebuddy-intl-test",
-        "cls_name": "CodeBuddyIntlChannel",
-        "display_name": "CodeBuddy / WorkBuddy（国际版）",
-        # 写死常量期望（workbuddy.ai 全家桶单域名）：
-        "chat_base": "https://www.workbuddy.ai",
-        "billing_base": "https://www.workbuddy.ai",
-        "x_domain": "www.workbuddy.ai",
-    },
 }
 
 _missing = [v["channel"] for v in _VARIANTS.values() if not v["path"].exists()]
 if _missing:
-    pytest.skip(f"specs/codebuddy_code_channel_{{cn,intl}}.py 不存在（使用者自持）: {_missing}", allow_module_level=True)
+    pytest.skip(f"specs/codebuddy_code_channel.py 不存在（使用者自持）: {_missing}", allow_module_level=True)
 
+# 统一版默认 DEPLOY_REGION="cn"，split 锁的就是 cn 档案 → 源码原样加载。
 for _v in _VARIANTS.values():
     _v["source"] = _v["path"].read_text(encoding="utf-8")
 
@@ -652,21 +648,15 @@ def test_user_info_extraction(variant):
 
 
 def test_sanitize_rewrites_sdk_variant_identity(variant):
-    """身份句改写按核心片段（不带句读）——CLI 句号版与 Agent SDK 逗号续接版都要命中。"""
+    """身份句整词替换——CLI 句号版与 Agent SDK 逗号续接版都命中（09-14 定版策略）。"""
     mod = _module(variant)
     sdk = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
     out = mod._sanitize_outbound_body({"system": sdk})
-    if variant["channel"] == "codebuddy-cn-test":
-        # 现网 intl_v2 血统：09-14 整词替换。SDK 整句被第 1 条规则删空（只剩句读），
-        # CLI 句里 Claude Code/Claude 命中即替换成 workbuddy。
-        assert "Claude" not in out["system"] and "Claude Code" not in out["system"]
-        cli = "You are Claude Code, Anthropic's official CLI for Claude."
-        assert mod._sanitize_text(cli) == "You are workbuddy, Anthropic's official CLI for workbuddy."
-    else:
-        assert "official CLI tool for Claude" in out["system"]
-        assert "You are Claude Code" in out["system"]  # 只改黑名单核心片段，身份语义保留
-        cli = "You are Claude Code, Anthropic's official CLI for Claude."
-        assert "official CLI tool for Claude" in mod._sanitize_text(cli)
+    # 统一版（intl_v2 血统）：SDK 整句被第 1 条规则删空（只剩句读），
+    # CLI 句里 Claude Code/Claude 命中即替换成 workbuddy。
+    assert "Claude" not in out["system"] and "Claude Code" not in out["system"]
+    cli = "You are Claude Code, Anthropic's official CLI for Claude."
+    assert mod._sanitize_text(cli) == "You are workbuddy, Anthropic's official CLI for workbuddy."
 
 
 def test_sanitize_rewrites_are_idempotent(variant):
@@ -674,38 +664,21 @@ def test_sanitize_rewrites_are_idempotent(variant):
     mod = _module(variant)
     for old, new in mod._SANITIZE_REWRITES:
         assert old not in new, (old, new)
-    if variant["channel"] == "codebuddy-cn-test":
-        # 现网 intl_v2 血统：09-14 整词替换（Codex→workbuddy）。身份词命中即改，
-        # 二次过钩子幂等（workbuddy 不含 Codex，重入不滚雪球）。
-        for sent in ("You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
-                     "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. "
-                     "Codex CLI is an open source project led by OpenAI."):
-            once = mod._sanitize_text(sent)
-            assert once != sent and "workbuddy" in once, sent
-            assert "Codex" not in once, once
-            twice = mod._sanitize_text(once)
-            assert twice == once, (once, twice)
-        body = {"messages": [{"role": "user", "content": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."}]}
-        b1 = mod._sanitize_outbound_body(body)
-        b2 = mod._sanitize_outbound_body(b1)
-        b3 = mod._sanitize_outbound_body(b2)
-        assert b3["messages"][0]["content"] == b2["messages"][0]["content"] == b1["messages"][0]["content"]
-        return
-    # 旧 intl 版：模板句只改一词（保留身份词，改「inside the Codex CLI」等片段）。
+    # 统一版（intl_v2 血统）：09-14 整词替换（Codex→workbuddy）。身份词命中即改，
+    # 二次过钩子幂等（workbuddy 不含 Codex，重入不滚雪球）。
     for sent in ("You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
                  "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. "
                  "Codex CLI is an open source project led by OpenAI."):
         once = mod._sanitize_text(sent)
-        assert once != sent and "inside the Codex CLI" in once, sent
+        assert once != sent and "workbuddy" in once, sent
+        assert "Codex" not in once, once
         twice = mod._sanitize_text(once)
         assert twice == once, (once, twice)
-    # 三连过钩子也不长毛刺
     body = {"messages": [{"role": "user", "content": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."}]}
     b1 = mod._sanitize_outbound_body(body)
     b2 = mod._sanitize_outbound_body(b1)
     b3 = mod._sanitize_outbound_body(b2)
     assert b3["messages"][0]["content"] == b2["messages"][0]["content"] == b1["messages"][0]["content"]
-    assert "tool tool" not in b3["messages"][0]["content"] and "inside inside" not in b3["messages"][0]["content"]
 
 
 def test_sanitize_strips_kv_and_normalizes(variant):

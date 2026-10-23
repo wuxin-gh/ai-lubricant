@@ -57,6 +57,8 @@ STEP_TYPES: frozenset[str] = frozenset(
         "ai_judge", "agent_action", "agent_workflow",
         # 流程控制（executor 区域栈解释，无工具、无 post_checks）。
         "if", "else_if", "else", "end_if", "break", "end_scenario",
+        # 引用场景（递归跑子场景、共享 ctx）。
+        "scenario_ref",
     }
 )
 
@@ -65,6 +67,8 @@ STEP_TYPES: frozenset[str] = frozenset(
 CONTROL_FLOW_TYPES: frozenset[str] = frozenset(
     {"if", "else_if", "else", "end_if", "break", "end_scenario"}
 )
+#: 不要求后置校验（R5）的步骤类型：流程控制 + wait（无有意义产出）。
+NO_CHECK_STEP_TYPES: frozenset[str] = CONTROL_FLOW_TYPES | frozenset({"wait"})
 #: if 块边界类型：if 开块，end_if 闭块；else_if/else 是块内分支。
 BLOCK_OPENERS = frozenset({"if"})
 BLOCK_CLOSERS = frozenset({"end_if"})
@@ -76,9 +80,12 @@ CUSTOM_TOOL_PREFIX = "custom:"
 #: 07 §2.3 规则 21：单步骤临时作用域（{{response.*}} / {{result.*}}）
 EPHEMERAL_SCOPES = frozenset({"response", "result"})
 
-#: 07 §2.2 规则 12：凭据形似键的启发式正则（password/token/secret 等）
+#: 07 §2.2 规则 12：凭据形似键的启发式正则（password/token/secret 等）。
+#: 词边界防子串误报：`secretary`/`tokenizer`/`passwordless` 不许命中
+#: （与 generation/gates.py 同口径；`my_password` 带 `_` 分隔仍算命中）。
 _CREDENTIAL_KEY_RE = re.compile(
-    r"(password|passwd|pwd|token|secret|access_key|api_key|apikey|authorization|bearer|client_id|client_secret)",
+    r"(?<![A-Za-z0-9])(?:password|passwd|pwd|token|secret|access_key|api_key|apikey|"
+    r"authorization|bearer|client_id|client_secret)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -656,11 +663,11 @@ def _check_post_checks_required(step: Mapping[str, Any], res: ValidationResult) 
     check 步骤的断言写在 params.checks / params.assertions（executor 兼容），
     视为满足后置校验要求；disabled 步骤（enabled=false）跳过；
     流程控制步骤（if/else_if/else/end_if/break/end_scenario）是结构性步骤，
-    不跑工具，豁免。
+    不跑工具，豁免；wait 步骤无有意义产出，豁免。
     """
     if step.get("enabled", True) is False:
         return
-    if step.get("type") in CONTROL_FLOW_TYPES:
+    if step.get("type") in NO_CHECK_STEP_TYPES:
         return
     if step.get("post_checks") or step.get("assertions"):
         return
@@ -759,6 +766,7 @@ def validate(
 __all__ = [
     "STEP_TYPES",
     "CONTROL_FLOW_TYPES",
+    "NO_CHECK_STEP_TYPES",
     "CUSTOM_TOOL_PREFIX",
     "EPHEMERAL_SCOPES",
     "KNOWN_SCOPES",

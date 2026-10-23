@@ -50,6 +50,7 @@ async def tortoise_db():
                 "testing_platform.assets.models",
                 "testing_platform.tasks.models",
                 "testing_platform.reports.models",
+                "testing_platform.defects.models",   # _collect_bugs 真采（P2 接线）
             ]
         },
     )
@@ -323,3 +324,67 @@ async def test_report_tables_registered(tortoise_db):
     expected = {"mc_test_report", "mc_test_run", "mc_test_run_scenario", "mc_test_step_result", "mc_test_evidence"}
     assert expected <= names, f"缺表：{expected - names}"
     assert await TestReport.all().count() == 0
+
+
+# ── 9) P2 接线：快照真采 bugs / requirements（不再空数组）────────
+@pytest.mark.asyncio
+async def test_snapshot_collects_bugs_and_requirements(tortoise_db):
+    from testing_platform.assets.models import TestCase, TestRequirement
+
+    pid, me = _uuid.uuid4(), _uuid.uuid4()
+    req_a = await TestRequirement.create(project_id=pid, code="REQ-A01", title="下单主链", module="order")
+    req_b = await TestRequirement.create(project_id=pid, code="REQ-B01", title="退款异常", module="refund")
+
+    run, *_rest = await seed_run(pid, me)
+    # seed 的用例没挂需求——把两条已存在的分别挂到两个需求上
+    c_pass = await TestCase.get(project_id=pid, title="下单闭环")
+    c_fail = await TestCase.get(project_id=pid, title="退款闭环")
+    await TestCase.filter(id=c_pass.id).update(requirement_id=req_a.id)
+    await TestCase.filter(id=c_fail.id).update(requirement_id=req_b.id)
+
+    # 本 run 产生的缺陷（from_run_id 归集口径）+ 一条根因行
+    from testing_platform.defects.models import TestBug, TestBugRootCause
+
+    bug = await TestBug.create(
+        project_id=pid, code="BUG-0001", title="退款金额算错",
+        severity="critical", from_run_id=run.id,
+    )
+    await TestBugRootCause.create(
+        bug_id=bug.id, hypothesis="退款用了原价没扣券",
+        location="refund/service.py:88", classification="logic",
+    )
+
+    report = await generate_report(run.id)
+    snap = report.snapshot
+
+    # bugs 真采到，root_causes 形状对齐 developer 受众视图
+    assert len(snap["bugs"]) == 1
+    b = snap["bugs"][0]
+    assert b["code"] == "BUG-0001" and b["severity"] == "critical"
+    assert b["root_causes"][0]["hypothesis"] == "退款用了原价没扣券"
+    assert b["root_causes"][0]["location"] == "refund/service.py:88"
+
+    # requirements：全过的需求 covered，全挂的 not_covered
+    reqs = {r["requirement_id"]: r for r in snap["requirements"]}
+    assert reqs[str(req_a.id)]["coverage"] == "covered"
+    assert reqs[str(req_b.id)]["coverage"] == "not_covered"
+    assert reqs[str(req_b.id)]["module"] == "refund"
+
+    # cases 带 requirement_id（product 受众 risks 的映射键）
+    by_code = {c["case_code"]: c for c in snap["cases"]}
+    assert by_code["TC-0001"]["requirement_id"] == str(req_a.id)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_partial_coverage_when_mixed(tortoise_db):
+    """同需求两条用例一 pass 一 fail → partial。"""
+    from testing_platform.assets.models import TestCase, TestRequirement
+
+    pid, me = _uuid.uuid4(), _uuid.uuid4()
+    req = await TestRequirement.create(project_id=pid, code="REQ-P01", title="登录")
+    run, *_rest = await seed_run(pid, me)
+    await TestCase.filter(project_id=pid).update(requirement_id=req.id)
+
+    report = await generate_report(run.id)
+    reqs = {r["requirement_id"]: r for r in report.snapshot["requirements"]}
+    assert reqs[str(req.id)]["coverage"] == "partial"

@@ -62,6 +62,22 @@ def load_openapi_spec(spec: Any) -> dict:
 
     解析失败一律抛 :class:`OpenAPIImportError`（带原文片段，便于定位）。
     """
+    document = load_document(spec)
+
+    if "paths" not in document:
+        raise OpenAPIImportError("规格缺少 paths —— 不是合法的 OpenAPI 文档（v3）")
+    if not isinstance(document.get("paths"), Mapping):
+        raise OpenAPIImportError("paths 不是对象")
+    return document
+
+
+def load_document(spec: Any) -> dict:
+    """把入参归一成 ``dict``（**只解析、不校验 ``paths``**）。
+
+    与 :func:`load_openapi_spec` 的区别：本函数不做 OpenAPI 形态校验——供
+    :mod:`spec_normalizer` 判定格式（Swagger 2.0 / Postman / HAR 顶层也没有
+    ``paths``）后再各自归一。顶层非 map 一律抛 :class:`OpenAPIImportError`。
+    """
     if isinstance(spec, Mapping):
         document = dict(spec)
     elif isinstance(spec, (str, bytes)):
@@ -73,11 +89,7 @@ def load_openapi_spec(spec: Any) -> dict:
         )
 
     if not isinstance(document, dict):
-        raise OpenAPIImportError("规格顶层不是对象（OpenAPI 文档应为一个 map）")
-    if "paths" not in document:
-        raise OpenAPIImportError("规格缺少 paths —— 不是合法的 OpenAPI 文档（v3）")
-    if not isinstance(document.get("paths"), Mapping):
-        raise OpenAPIImportError("paths 不是对象")
+        raise OpenAPIImportError("规格顶层不是对象（应为 map）")
     return document
 
 
@@ -550,5 +562,6 @@ def _operation_summary(operation: Mapping[str, Any]) -> str:
 __all__ = [
     "OpenAPIImportError",
     "import_openapi",
+    "load_document",
     "load_openapi_spec",
 ]

@@ -44,6 +44,36 @@ def _loads(value: Any) -> Any:
     return value
 
 
+# ── 家族寻址（family addressing）──────────────────────────────────────────────
+#
+# ``workflow_defs.id`` 是**版本行**主键：每次保存 INSERT 一行新 version（新 id），
+# 同一个工作流 = (user_id, name) 的一串版本行。但 def_id 对外是「这个工作流」
+# 的稳定把手（列表给最新行 id，详情页保存后行 id 又变了）。所以所有按 def_id 的
+# 读写都先解析家族再取最新版本——否则 GET /workflows/{old_id} 读回旧版本行
+# = 用户看到的「一点保存又回去了」。显式传 version（导出/跑指定版本）才落某行。
+#
+# 锚点行若已被删除，子查询返回空集，对应读返回 None / 空列表（404）。
+
+def _family_ids_sql(anchor_ph: str) -> str:
+    """同家族（user_id + name 一致）所有版本行的 id 子查询；
+    ``anchor_ph`` 是取锚点行的占位符（如 ``$1``）。"""
+    return (
+        "SELECT d.id FROM workflow_defs d "
+        "JOIN (SELECT user_id, name FROM workflow_defs WHERE id=" + anchor_ph + ") f "
+        "ON d.user_id IS NOT DISTINCT FROM f.user_id AND d.name = f.name"
+    )
+
+
+def _latest_family_sql(anchor_ph: str) -> str:
+    """同家族里**最新版本**那一行的 id 子查询；anchor_ph 是占位符。"""
+    return (
+        "SELECT d.id FROM workflow_defs d "
+        "JOIN (SELECT user_id, name FROM workflow_defs WHERE id=" + anchor_ph + ") f "
+        "ON d.user_id IS NOT DISTINCT FROM f.user_id AND d.name = f.name "
+        "ORDER BY d.version DESC LIMIT 1"
+    )
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Definitions
 # ──────────────────────────────────────────────────────────────────────────────
@@ -102,16 +132,16 @@ async def update_def(
     if not PostgresClient.pool:
         raise RuntimeError("Database not available")
     payload = json.dumps(definition, ensure_ascii=False)
-    # 子查询里的 MAX(version) 按 (user_id, name) 分组——与唯一索引同一口径。
-    # 定时（triggers）随 definition 保存，不再是独立列；retry_on_reboot 从被编辑行
-    # 携带到新版本行（用户显式配的属性，版本推进必须延续，除非本次显式改）。
+    # 新版本基于**家族最新行**派生（不基于可能已过期的传入行）：取到的 name/label/
+    # description/user_id/retry_on_reboot 才是当前真相，历史版本行只留档不改。
     _SQL = (
         "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, retry_on_reboot) "
         "SELECT name, COALESCE($2, label), COALESCE($3, description), user_id, "
         "       (SELECT MAX(version) FROM workflow_defs WHERE name = t.name "
         "         AND user_id IS NOT DISTINCT FROM t.user_id) + 1, $4::jsonb, "
         "       COALESCE($5, t.retry_on_reboot) "
-        "FROM workflow_defs t WHERE t.id=$1 RETURNING *"
+        "FROM (SELECT * FROM workflow_defs WHERE id = (" + _latest_family_sql("$1") + ")) t "
+        "RETURNING *"
     )
     last_exc: Exception | None = None
     for _attempt in range(3):
@@ -132,15 +162,27 @@ async def update_def(
 
 
 async def get_def(def_id: int, version: Optional[int] = None) -> Optional[dict]:
+    """读一个工作流的定义——**家族寻址**。
+
+    默认（``version=None``）返回 def_id 所属工作流的**最新版本**行：保存会 INSERT
+    新行新 id，页面/调度器手里的旧 id 必须仍能读到刚存进去的定义，否则
+    「保存成功但界面回退到旧数据」。显式传 ``version`` 才落到那一个版本
+    （导出历史版本、跑指定版本）。
+    """
     if not PostgresClient.pool:
         return None
     async with PostgresClient.pool.acquire() as conn:
         if version is None:
             row = await conn.fetchrow(
-                "SELECT * FROM workflow_defs WHERE id=$1 ORDER BY version DESC LIMIT 1", def_id)
+                "SELECT * FROM workflow_defs WHERE id IN (" + _family_ids_sql("$1") + ") "
+                "ORDER BY version DESC LIMIT 1",
+                def_id,
+            )
         else:
             row = await conn.fetchrow(
-                "SELECT * FROM workflow_defs WHERE id=$1 AND version=$2", def_id, version)
+                "SELECT d.* FROM workflow_defs d WHERE d.id IN (" + _family_ids_sql("$1") + ") AND d.version = $2",
+                def_id, version,
+            )
     if not row:
         return None
     d = dict(row)
@@ -180,12 +222,18 @@ async def list_defs(user_id: Optional[str], limit: int = 100) -> list[dict]:
 
 
 async def delete_def(def_id: int) -> bool:
-    """Delete ALL versions of a workflow (runs cascade with it)."""
+    """Delete ALL versions of a workflow (runs cascade with it).
+
+    家族寻址：传任何一个版本行 id 都要删干净整串版本——旧实现只删 ``id=$1``
+    那一行，其余版本仍被 list_defs（按家族取最新）列出来，表现为「删了又回来」。
+    workflow_runs.def_id 是 FK ON DELETE CASCADE，整串版本行删掉即历史一起走。
+    """
     if not PostgresClient.pool:
         return False
     async with PostgresClient.pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM workflow_defs WHERE id=$1", def_id)
-    return result.endswith("1")
+        result = await conn.execute(
+            "DELETE FROM workflow_defs WHERE id IN (" + _family_ids_sql("$1") + ")", def_id)
+    return not result.endswith(" 0")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -240,11 +288,23 @@ async def finish_run(run_id: int, status: str, error: str = "") -> None:
         )
 
 
-async def get_run(run_id: int) -> Optional[dict]:
+async def get_run(run_id: int, family_of: Optional[int] = None) -> Optional[dict]:
+    """一条运行记录全字段。
+
+    ``family_of`` 给了 = 额外校验该 run 属于这个工作流——**家族口径**（run 落库
+    时记的是当时最新版本行的 id，而调用方手里的 def_id 可能是旧版本行，逐行
+    相等会误判 404）。
+    """
     if not PostgresClient.pool:
         return None
     async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM workflow_runs WHERE id=$1", run_id)
+        if family_of is None:
+            row = await conn.fetchrow("SELECT * FROM workflow_runs WHERE id=$1", run_id)
+        else:
+            row = await conn.fetchrow(
+                "SELECT r.* FROM workflow_runs r WHERE r.id=$1 AND r.def_id IN (" + _family_ids_sql("$2") + ")",
+                run_id, family_of,
+            )
     if not row:
         return None
     d = dict(row)
@@ -254,12 +314,18 @@ async def get_run(run_id: int) -> Optional[dict]:
 
 
 async def list_runs(def_id: int, limit: int = 50) -> list[dict]:
+    """一个工作流的运行历史——**家族寻址**。
+
+    保存会 INSERT 新版本行（新 id）；旧版本行的 id 也要能查到它这个工作流的
+    历史，否则详情页保存后运行历史「清零」。runs 按 (家族内所有版本行 id) 聚合。
+    """
     if not PostgresClient.pool:
         return []
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT id, def_id, version, trigger, status, error, started_at, finished_at "
-            "FROM workflow_runs WHERE def_id=$1 ORDER BY started_at DESC LIMIT $2",
+            "FROM workflow_runs WHERE def_id IN (" + _family_ids_sql("$1") + ") "
+            "ORDER BY started_at DESC LIMIT $2",
             def_id, limit,
         )
     return [dict(r) for r in rows]

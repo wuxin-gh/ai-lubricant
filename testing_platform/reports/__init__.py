@@ -24,6 +24,7 @@ from .models import (
     TestReport,
     create_tables_via_pg,
 )
+from .cycle import compute_cycle_report
 from .service import (
     REPORT_CODE_PREFIX,
     ReportNotFoundError,
@@ -39,6 +40,7 @@ __all__ = [
     "REPORT_STATUSES",
     "ReportNotFoundError",
     "TestReport",
+    "compute_cycle_report",
     "create_tables_via_pg",
     "generate_report",
     "get_report",

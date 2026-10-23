@@ -2272,6 +2272,28 @@ class CustomProvider(BaseProvider):
         payload = self._apply_protocol_defaults(payload, endpoint)
         return self._apply_client_body_defaults(payload, endpoint, client_type, override, request_kwargs)
 
+    def _body_marker_preset_explicit(self, override: str | None, request_kwargs: dict | None) -> bool:
+        """本次出站 body 是否处于「显式客户端模拟」。
+
+        身份首句（marker）只在显式模拟时注入。未配置 client_preset 时
+        `_effective_client_preset` 按协议兜到默认 preset（anthropic→claude-code、
+        responses→codex-cli…），那只是伪装默认值（metadata/thinking 等）的取数依据，
+        不代表要替客户端冒充那个身份——把兜底 preset 的身份句塞进 system/instructions，
+        会让普通流量在非模拟渠道上凭空多出 Claude Code/Codex 首句。需要伪装就在协议行
+        （或渠道）显式配 client_preset。
+
+        判定口径与 header 层（`_headers`）对齐：per-call override > 本次生效协议行 >
+        渠道派生视图（第一条 enabled 行）。
+        """
+        eff = override
+        if not eff:
+            active = self._active_chat_protocol(request_kwargs)
+            if isinstance(active, dict) and active.get("client_preset"):
+                eff = str(active.get("client_preset")).lower()
+        if not eff:
+            eff = self.client_preset
+        return bool(eff) and str(eff).lower() != "none"
+
     def _apply_client_preset_body(self, payload: dict, endpoint: str, client_type: str | None = None, apply_defaults: bool = True, client_preset_override: str | None = None, request_kwargs: dict | None = None) -> dict:
         """应用客户端 preset：headers + system message 标记注入。
 
@@ -2283,8 +2305,13 @@ class CustomProvider(BaseProvider):
             return payload
         preset_name = self._effective_client_preset(endpoint, client_preset_override)
         # marker 可能依赖出站 model（WorkBuddy 声明句），故在 payload 定型后按其 model 生成。
-        marker = self._client_marker(preset_name, payload.get("model"))
-        stale_prefix = self._client_marker_prefix(preset_name)
+        # 仅在显式模拟时注入：非模拟（client_preset=none / 协议默认兜底）不追加身份首句。
+        if self._body_marker_preset_explicit(client_preset_override, request_kwargs):
+            marker = self._client_marker(preset_name, payload.get("model"))
+            stale_prefix = self._client_marker_prefix(preset_name)
+        else:
+            marker = ""
+            stale_prefix = ""
         if apply_defaults:
             payload = self._apply_protocol_and_client_defaults(payload, endpoint, client_type, client_preset_override, request_kwargs)
         if endpoint == "responses" and "tools" in payload:

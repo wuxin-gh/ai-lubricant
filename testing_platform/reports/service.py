@@ -16,10 +16,11 @@
 
 ======  ==========================================================
 case    ``mc_test_run_scenario`` 经 ``case_refs`` 投影 → ``mc_test_case``
-bugs    测试域自持 ``mc_test_bug``（独立于 coding）
-        （v1 未接 → 空数组，见 :func:`_collect_bugs`）
-req     知识层 ``requirement`` 条目经 ``covered_by`` 边（03 §6 决策 3：
-        未接知识层时该区域留空，见 :func:`_collect_requirements`）
+bugs    测试域自持 ``mc_test_bug``——按 ``from_run_id``/``from_run_scenario_id``
+        归集本 run 产生的缺陷（含 root_causes，developer 受众用）
+req     **测试域** ``mc_test_requirement``（§20.1 用例 ``requirement_id`` 主脊列）：
+        本 run 触及的需求 + covered/partial/not_covered 覆盖度
+        （not_covered = 本 run 内该需求无一条通过的用例，不是"没测过"）
 ======  ==========================================================
 """
 from __future__ import annotations
@@ -254,7 +255,7 @@ async def _build_cases(
             continue
 
         for case_ref in case_refs:
-            code, case_title = await _resolve_case(case_ref)
+            code, case_title, requirement_id = await _resolve_case(case_ref)
             cases.append(
                 {
                     "case_code": code,
@@ -265,6 +266,8 @@ async def _build_cases(
                     "duration_ms": scenario_row.duration_ms,
                     "steps": steps,
                     "evidence": list(evidence),
+                    # 用例→需求映射（§20.1 主脊列；product 受众 risks/coverage 用）
+                    "requirement_id": requirement_id,
                 }
             )
     return cases
@@ -319,18 +322,23 @@ async def _resolve_scenario_code(scenario_id: Any) -> Optional[str]:
             return text
 
 
-async def _resolve_case(case_ref: Any) -> tuple[Optional[str], Optional[str]]:
-    """``case_ref``（UUID 或 TC code）→ (code, title)；解析不了回退 (原值, None)。"""
+async def _resolve_case(case_ref: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """``case_ref``（UUID 或 TC code）→ (code, title, requirement_id)；解析不了回退 (原值, None, None)。
+
+    requirement_id 由 ``TestCase.requirement_id`` 直接读（§20.1 用例挂需求的主脊列），
+    报告 cases 与 requirements_coverage 都依赖它做覆盖映射（之前漏了 → developer/
+    product 两受众视图拿不到 case↔需求映射）。
+    """
     try:
         case = await TestCase.get(id=_uuid.UUID(str(case_ref)))
-        return case.code, case.title
+        return case.code, case.title, str(case.requirement_id) if case.requirement_id else None
     except (DoesNotExist, ValueError, TypeError, AttributeError):
         pass
     try:
         case = await TestCase.get(code=str(case_ref))
-        return case.code, case.title
+        return case.code, case.title, str(case.requirement_id) if case.requirement_id else None
     except DoesNotExist:
-        return str(case_ref), None
+        return str(case_ref), None, None
 
 
 async def _default_title(run: TestRun, generated_at: datetime) -> str:
@@ -360,20 +368,110 @@ def _version_from_global_params(global_params: Any) -> Optional[str]:
 
 # ── bugs / requirements（03 §2：未接则空数组）───────────────────
 async def _collect_bugs(run: TestRun, scenario_rows: Sequence[TestRunScenario]) -> list[dict[str, Any]]:
-    """关联 Bug（03 §2）——测试域自持 ``mc_test_bug``（独立于 coding）。
+    """关联 Bug（03 §2）——按 ``from_run_id`` + ``from_run_scenario_id`` 归集本 run 产生的缺陷。
 
-    v1 报告该区域**留空**；接线后按 ``from_run_scenario_id`` 归集本 run 来源执行即可。
+    bug 文档形状复用 :func:`testing_platform.defects.service._bug_document`（含
+    root_causes，developer 受众视图直接读）。查询失败/无 bug → 空数组（不炸报告）。
     """
-    return []
+    from testing_platform.defects.models import TestBug, TestBugRootCause
+    from testing_platform.defects.service import _bug_document
+
+    scenario_ids = [row.id for row in scenario_rows if row.id is not None]
+    clauses = []
+    if run.id is not None:
+        clauses.append({"from_run_id": run.id})
+    for sid in scenario_ids:
+        clauses.append({"from_run_scenario_id": sid})
+    if not clauses:
+        return []
+
+    bugs: list[TestBug] = []
+    seen: set[str] = set()
+    try:
+        for cond in clauses:
+            for b in await TestBug.filter(**cond):
+                key = str(b.id)
+                if key not in seen:
+                    seen.add(key)
+                    bugs.append(b)
+    except Exception:  # noqa: BLE001 — 缺陷域表结构缺列/连接异常时报告不留空失败，退空
+        return []
+
+    if not bugs:
+        return []
+    ids = [b.id for b in bugs]
+    causes: dict[str, list] = {}
+    try:
+        for rc in await TestBugRootCause.filter(bug_id__in=ids):
+            causes.setdefault(str(rc.bug_id), []).append(rc)
+    except Exception:  # noqa: BLE001
+        pass
+    return [_bug_document(b, causes.get(str(b.id))) for b in bugs]
 
 
 async def _collect_requirements(run: TestRun, scenario_rows: Sequence[TestRunScenario]) -> list[dict[str, Any]]:
-    """关联需求（03 §6 决策 3）——知识层 ``requirement`` 经 ``covered_by`` 边。
+    """关联需求（03 §6 决策 3）——**本次运行触及**的需求 + 覆盖度。
 
-    未接知识层时**该区域留空**；接线后按用例→需求映射出 covered/partial/
-    not_covered 三种覆盖度。
+    归集口径（按 run 自己的结果，不拉全量需求当分母）：
+
+    - 需求全集 = 本 run 各场景 ``case_refs`` → ``TestCase.requirement_id`` 命中集；
+    - 每个需求取其下本 run 出现的用例结果，``covered``=全部 pass /
+      ``partial``=有 pass 有挂 / ``not_covered``=没有任何通过用例（全挂或无用例）。
+      ——「not_covered」这里指**本 run 内该需求没有一条通过的用例**（不是"没测过"，
+      没测过的需求本就不进报告集合）。
+    - 未挂需求的用例（requirement_id 为空）不进需求集合。
+
+    返回 ``[{requirement_id, code, title, module, coverage, cases:[{case_code,status}]}]``。
     """
-    return []
+    from testing_platform.assets.models import TestRequirement
+
+    case_refs: list[Any] = []
+    for row in scenario_rows:
+        case_refs.extend(list(row.case_refs or []))
+    if not case_refs:
+        return []
+
+    # 去重解析 case_ref → (requirement_id, case_code, status)
+    req_cases: dict[str, list[dict[str, Any]]] = {}
+    for row in scenario_rows:
+        for case_ref in (row.case_refs or []):
+            code, _title, req_id = await _resolve_case(case_ref)
+            if not req_id:
+                continue
+            req_cases.setdefault(req_id, []).append(
+                {"case_code": code, "status": row.status}
+            )
+    if not req_cases:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for req_id, cs in req_cases.items():
+        req = await TestRequirement.get_or_none(id=_safe_uuid(req_id))
+        statuses = [c["status"] for c in cs]
+        passed = sum(1 for s in statuses if s == "pass")
+        if passed == len(statuses):
+            coverage = "covered"
+        elif passed > 0:
+            coverage = "partial"
+        else:
+            coverage = "not_covered"
+        out.append({
+            "requirement_id": req_id,
+            "code": req.code if req else None,
+            "title": req.title if req else None,
+            "module": req.module if req else None,
+            "coverage": coverage,
+            "cases": cs,
+        })
+    return out
+
+
+def _safe_uuid(value: Any) -> Any:
+    """尽力把字符串转 UUID，失败原样回传（get_or_none 会因非法 id 抛，调用方兜底）。"""
+    try:
+        return _uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return value
 
 
 # ── 查询 ────────────────────────────────────────────────────────

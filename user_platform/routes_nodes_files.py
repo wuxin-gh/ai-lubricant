@@ -408,6 +408,10 @@ async def _do_host_file(node_id: str, req: HostFileRequest) -> dict[str, Any]:
 async def node_host_file(
     node_id: str, req: HostFileRequest, user: User = Depends(_require_admin)
 ) -> dict[str, Any]:
+    """管理端：在节点主机上执行一次文件操作（list/read/mkdir/write/rename/delete/home）。
+
+    权限由依赖把关，任意节点状态均可用（离线节点仅供排查，实际操作会 503）。
+    """
     del user  # 管理端不需要调用者身份，鉴权已由依赖完成
     return await _do_host_file(node_id, req)
 

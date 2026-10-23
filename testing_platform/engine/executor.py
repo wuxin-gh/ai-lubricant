@@ -38,6 +38,7 @@ from .errors import (
 )
 from .tools import (
     CONTROL_FLOW_TYPES,
+    NO_CHECK_STEP_TYPES,
     ToolRegistry,
     ToolResult,
     default_registry as default_tool_registry,
@@ -45,9 +46,10 @@ from .tools import (
 )
 from .variables import (
     ExecutionContext,
+    ainterpolate_params,
+    aapply_assignment,
     apply_assignment,
     eval_expression,
-    interpolate_params,
     merge_env_chain,
 )
 
@@ -480,6 +482,19 @@ class ScenarioExecutor:
         # 每帧对应一个打开的 if 块：``active``=当前分支是否执行、``matched``=本块是否已有命中分支。
         branch_stack: list[dict[str, bool]] = []
 
+        # scenario_ref 步骤通道：递归执行子场景（共享 ctx → local 变量父子直传，
+        # 与前置场景同机制）。每个非控制步骤执行前重新绑定，避免子场景跑完后父层
+        # 继续用子层闭包导致 depth/stack 错位。
+        async def _referenced_runner(ref: Any) -> "ScenarioResult":
+            guard = {str(x) for x in (*stack, scenario_id)}
+            if str(ref) in guard:
+                return ScenarioResult(
+                    scenario_id=ref,
+                    status=STATUS_ERROR,
+                    error={"kind": "pre_scenario_cycle", "message": f"引用场景成环：{ref}"},
+                )
+            return await self._execute_scenario(ref, ctx, depth=depth + 1, stack=[*stack, scenario_id])
+
         index = 0
         while index < len(steps):
             step = steps[index]
@@ -506,6 +521,9 @@ class ScenarioExecutor:
                 result.steps.append(self._skipped_result(step, reason="步骤前置条件不满足"))
                 continue
 
+            # scenario_ref 步骤通道：逐步骤绑定当前层的递归执行器（子场景跑完后
+            # 父循环下一行会重新绑定，保证 depth/stack 始终属于当前层）。
+            ctx.scenario_runner = _referenced_runner
             step_result = await self._run_step(step, ctx)
             result.steps.append(step_result)
 
@@ -576,14 +594,21 @@ class ScenarioExecutor:
             ctx.resolver.set_scope("result", {})
             try:
                 tool_name = resolve_tool_for_step(step, self.tools)
-                # 参数求值（06 §2.2）：变量解析在此发生
+                # 参数求值（06 §2.2）：变量解析在此发生；异步版支持 {{Class.method(...)}}
                 resolved_step = dict(step)
-                resolved_step["params"] = interpolate_params(step.get("params") or {}, ctx.resolver)
+                resolved_step["params"] = await ainterpolate_params(
+                    step.get("params") or {}, ctx.resolver
+                )
 
                 # 06 §4：每步骤至少一条后置校验（校验门强制）。
+                # 流程控制（执行器解释）与 wait（无有意义产出）豁免；
                 # `check` 步骤的断言在 params.checks 里（由 assert 工具带回），
                 # 因此不需要步骤级 post_checks。
-                if self.require_post_checks and not checks_spec:
+                if (
+                    self.require_post_checks
+                    and step.get("type") not in NO_CHECK_STEP_TYPES
+                    and not checks_spec
+                ):
                     has_param_checks = bool(
                         (step.get("params") or {}).get("checks")
                         or (step.get("params") or {}).get("assertions")
@@ -606,11 +631,11 @@ class ScenarioExecutor:
                     effective_checks, step, ctx, tool_result
                 )
 
-                # 后置校验全过 → 写局部变量（post_cond）
+                # 后置校验全过 → 写局部变量（post_cond；右侧可含 {{Class.method(...)}}）
                 for cond in self._post_conds(step):
                     statement = cond.get("set") if isinstance(cond, Mapping) else cond
                     if statement:
-                        apply_assignment(statement, ctx.resolver)
+                        await aapply_assignment(statement, ctx.resolver)
 
                 return StepResult(
                     step_key=step_key,
@@ -671,10 +696,10 @@ class ScenarioExecutor:
             if not check_type:
                 raise StepParamsError(f"后置校验缺少 type：{spec!r}")
             # 断言参数里的 {{}} 先求值（01 §4.4 示例 expected: "{{data.amount}}"）
-            params = interpolate_params(
+            params = await ainterpolate_params(
                 {k: v for k, v in spec.items() if k != "type"}, ctx.resolver
             )
-            actual = self._check_subject(check_type, spec, ctx, tool_result)
+            actual = await self._check_subject(check_type, spec, ctx, tool_result)
             result = await self.assertions.evaluate(check_type, actual, params)
             results.append(result)
 
@@ -682,12 +707,12 @@ class ScenarioExecutor:
             raise CheckError(results, step_key=step.get("step_key"))
         return [r.to_dict() for r in results]
 
-    def _check_subject(
+    async def _check_subject(
         self, check_type: str, spec: Mapping[str, Any], ctx: ExecutionContext, tool_result: ToolResult
     ) -> Any:
         """决定断言作用在什么「实际值」上。"""
         if "actual" in spec:
-            return interpolate_params(spec["actual"], ctx.resolver)
+            return await ainterpolate_params(spec["actual"], ctx.resolver)
         if check_type == "status_code":
             return ctx.response
         if check_type == "json_path":

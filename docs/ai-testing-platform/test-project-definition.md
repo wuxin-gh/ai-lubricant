@@ -158,8 +158,22 @@
 ### 数据模型
 
 **`mc_test_requirement`**（需求，主脊）
-`id, code(REQ-xxxx/项目内自增), project_id, version_id(→ mc_test_project_version 归属版本), title, description, acceptance_criteria(JSONB [{text}] 验收标准=可测判据), priority(P0-P3), module(分组), origin(manual|from_doc|from_import), source_ref(JSONB 溯源), status(draft|active|deprecated|archived), version, created_by, created_at, updated_at`
-UNIQUE(project_id, code)；indexes(project_id, version_id, module)。
+`id, code(REQ-xxxx/项目内自增), project_id, version_id(→ mc_test_project_version 归属版本), title, description, content(JSONB 富文本正文), mindmap(JSONB 思维导图树), acceptance_criteria(JSONB [{text}] 验收标准=可测判据), priority(P0-P3), module(业务标签), folder_id(→ mc_test_catalog type=requirement 归属目录，裸 UUID 无 FK，删目录 service 置 NULL 归根), origin(manual|from_doc|from_import), source_ref(JSONB 溯源), status(draft|active|deprecated|archived), version, created_by, created_at, updated_at`
+UNIQUE(project_id, code)；indexes(project_id, version_id, module, folder_id)。
+
+> **需求分组 = 目录树**（2026-10-15，用户要「分组同用例页」）：分组走真目录表
+> ``mc_test_catalog``(``type=requirement``)，`folder_id` 指向它；`module` 降为业务标签。
+> 前端需求文档页左树（可增删改嵌套，复用 `catalog-dialogs` + 同构于 `case-tree-model` 的
+> `requirement-tree-model`），选中目录过滤需求列表；列表页也按目录全路径分组。
+
+> **`description` = `content` 的纯文本投影**（2026-10-14 需求文档化）：需求正文改成富文本
+> （Tiptap/ProseMirror 文档 JSON 存 `content`，真相源）；写入时后端用 `doc_to_text` 派生
+> `description`（AI 生成提示词 / 列表预览 / 向后兼容读它）。老数据无 `content` 时回退 `description`。
+
+**`mc_test_requirement_attachment`**（需求附件，需求=文档：Word/导图/图片/文件）
+`id, requirement_id, project_id, name, url(OSS), mime_type, size_bytes, kind(file|image|docx|xmind), source_ref, uploaded_by, created_at`
+indexes(requirement_id, project_id)。文件本体在 OSS（浏览器直传拿 URL，服务端不碰字节）；
+删需求只解关联（`requirement_id` 置空），附件行与 OSS 对象不动。
 
 ### 挂接方式（各表加列，非关联表）
 
@@ -169,18 +183,34 @@ UNIQUE(project_id, code)；indexes(project_id, version_id, module)。
 
 ### 能力面
 
-* `requirement.create/list/get/update/delete`（update 走**变更门**：change_reason 必填）。
+* `requirement.create/list/get/update/delete`（update 走**变更门**：change_reason 必填；
+  create/update 支持 `content`/`mindmap`）。
 * **`requirement.trace`**（读）：给一个需求 → 返回它挂的全部产出（用例/场景/接口/缺陷）。
+* **`requirement.attachment.list/add/delete`**（读/写/写）：需求附件（URL 由浏览器直传 OSS）。
 * **`project.radial_graph`**（读）：一次拉全项目分层数据 → `{project, versions[], requirements[], leaves[]}`，
   供图谱页同心圆渲染。
+
+### 需求文档导入（multipart，2026-10-14）
+
+能力面新增收文件路由（挂在 `/api/v1/testing/requirement/import/*`，父 router 已 include，main.py 不动）：
+
+* `POST /requirement/import/docx`：`.docx` → **python-docx** 按文档顺序遍历段落/表格，
+  标题样式 → `<h1..h6>`，产出 **Tiptap 文档 JSON** + 纯文本（前端 `setContent` 进正文编辑器）。
+* `POST /requirement/import/xmind`：`.xmind` → 复用 `knowledge.source_fetch._parse_xmind`
+  （XMind Zen `content.json` / XMind 8 `content.xml`），转成 `{id,text,children}` 思维导图树。
+
+守卫：后缀白名单 + 20 MiB 上限；解析失败 422（与能力面错误口径一致）。
 
 ### 前端
 
 * **图谱页**：默认「需求图」（径向同心分层，`@xyflow/react` 手算极坐标：版本圈 r1 →
   需求圈 r2 → 产出圈 r3）；保留「代码图」（力导向）作为可选视图。
 * **用例页**：视图切换（列表 / 思维导图），思维导图复用同一径向组件（项目→版本→需求→用例）。
-* **需求页**（`/testing/requirements`）：列表（按 module 分组 + 版本过滤）+ 新建/编辑弹框 +
-  详情抽屉（`requirement.trace`）。
+* **需求列表页**（`/testing/requirements`）：只当**入口**（按 module 分组 + 版本过滤）；
+  点行/编辑 → 进需求文档页。
+* **需求文档页**（`/testing/requirements/:reqId`，`new`=新建）：**飞书文档式**全屏编辑——
+  左需求树 + 右侧文档体（大标题 + Tiptap 富文本正文 + 思维导图编辑器 + 附件面板 +
+  Word/XMind 导入）。富文本图片粘贴走 OSS 上传；思维导图复用 `@xyflow/react`（可编辑树）。
 * 用例/场景/接口/缺陷的编辑弹框加「关联需求」下拉。
 
 

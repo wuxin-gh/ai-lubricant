@@ -235,6 +235,12 @@ async def list_tasks(
     project_id: str | None = Query(None),
     status: str | None = Query(None),
 ) -> dict:
+    """分页查询当前用户的任务列表。
+
+    支持 ``project_id``（须为合法 UUID）与 ``status``（逗号分隔，取值
+    pending/processing/finished/error）过滤；``size`` 是 ``page_size`` 的别名，
+    同时传时以 ``size`` 为准。返回 total/page/page_size/rows。
+    """
     if project_id is not None:
         project_id = project_id.strip()
         if not project_id:
@@ -296,6 +302,7 @@ async def put_create_defaults(
 
 @router.get("/{task_id}")
 async def get_task(task_id: str, user: User = Depends(get_current_user)) -> dict:
+    """查询单个任务的详情（含运行态、模型映射、资源绑定）；不存在或无权限返回 404。"""
     task = await task_service.get_task(str(user.id), task_id, role=user.role)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -306,6 +313,13 @@ async def get_task(task_id: str, user: User = Depends(get_current_user)) -> dict
 async def create_task(
     body: CreateTaskReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """创建任务并返回持久化的任务记录（派发为异步，节点准备进度以「准备中」暴露）。
+
+    写入前会规范化 reasoning_effort 与分支策略、把资源引用解析为服务端可信的
+    绑定（未授权的资源 id 直接 403）、并把可选项目提示词前缀拼进 content。
+    错误经 ValueError 归一映射为 400/403/409。响应可能含一次性明文 api_key，
+    审计日志会脱敏。
+    """
     payload = body.model_dump(exclude_none=True)
     if "reasoning_effort" in payload:
         effort = str(payload["reasoning_effort"] or "").strip().lower()
@@ -400,6 +414,10 @@ async def create_task(
 async def stop_task(
     request: Request, task_id: str = Query(...), user: User = Depends(get_current_user)
 ) -> dict:
+    """停止指定任务（通过 query 参数 ``task_id`` 传入）。任务不存在返回 404。
+
+    注意：本路由必须声明在 ``PUT /{task_id}`` 之前，否则会被路径参数吞掉。
+    """
     ok = await task_service.stop_task(str(user.id), task_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -413,6 +431,10 @@ async def stop_task(
 async def batch_stop_tasks(
     body: TaskBatchReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """批量停止任务（一次最多 100 个，去重后非空）。
+
+    逐条处理，单条失败不影响其余：返回 ``{stopped, failed:[{id,error}]}``。
+    """
     if not body.task_ids:
         raise HTTPException(status_code=400, detail="至少选择一个任务")
     if len(body.task_ids) > 100:
@@ -441,6 +463,10 @@ async def batch_stop_tasks(
 async def batch_delete_tasks(
     body: TaskBatchReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """批量删除任务（软删除，一次最多 100 个，去重后非空）。
+
+    逐条处理，单条失败不影响其余：返回 ``{deleted, failed:[{id,error}]}``。
+    """
     if not body.task_ids:
         raise HTTPException(status_code=400, detail="至少选择一个任务")
     if len(body.task_ids) > 100:
@@ -469,6 +495,11 @@ async def batch_delete_tasks(
 async def update_task(
     task_id: str, body: UpdateTaskReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新任务的标题/摘要/模型映射/资源绑定等字段（仅覆盖传入的字段）。
+
+    reasoning_effort 与资源引用解析同创建流程；模型映射校验失败返回 400，
+    任务不存在返回 404。
+    """
     fields = body.model_dump(exclude_none=True)
     if "reasoning_effort" in fields:
         effort = str(fields["reasoning_effort"] or "").strip().lower()
@@ -507,6 +538,7 @@ async def update_task(
 async def delete_task(
     task_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除指定任务（软删除，不可恢复；仅限本人名下任务）。任务不存在返回 404。"""
     ok = await task_service.delete_task(str(user.id), task_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -523,6 +555,12 @@ async def send_task_message(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """向任务发送一条用户消息，必要时启动运行时并返回派发结果。
+
+    支持附件与 ``client_message_id``（端到端幂等，重复请求不会重复执行）。
+    ValueError 归一映射为 404/403/422/409/503；控制面 RPC 异常统一 503，
+    客户端可重发。审计记录消息长度与附件数。
+    """
     try:
         result = await task_service.send_task_message(
             str(user.id),
@@ -594,6 +632,7 @@ async def cancel_task_turn(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """取消任务当前正在进行的这一轮对话（不停止任务本身）。任务不存在返回 404。"""
     try:
         result = await task_service.cancel_task_turn(str(user.id), task_id, role=user.role)
     except ValueError as exc:
@@ -616,6 +655,10 @@ async def switch_task_model(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """切换任务的主模型（claude 档别名会被拦截并给出提示），下一条消息生效。
+
+    目标模型必须在所属 API Key 的可用范围内，否则返回 400；任务不存在返回 404。
+    """
     try:
         result = await task_service.switch_task_model(
             str(user.id), task_id, body.model_id, role=user.role
@@ -654,6 +697,10 @@ async def add_task_models(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """向任务的模型映射追加可用模型（须在该任务 API Key 的可用范围内）。
+
+    至少选择一个模型，模型超范围或被占用时返回 400；任务不存在返回 404。
+    """
     try:
         result = await task_service.add_task_models(
             str(user.id), task_id, body.models, role=user.role
@@ -687,6 +734,11 @@ async def start_task_runtime(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """启动任务运行时（在已绑定节点上派发并启动会话）。
+
+    未绑定节点、节点无权、节点控制面不可用、任务 Key 不可用、运行时冲突等
+    分别映射为 400/403/503/409；任务不存在返回 404。
+    """
     try:
         result = await task_service.start_task_runtime(
             str(user.id), task_id, role=user.role
@@ -724,6 +776,12 @@ async def restart_task_runtime(
     body: TaskRestartReq | None = None,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """重启任务运行时。
+
+    ``load_session=true``（默认）恢复 provider 会话继续对话；false 则丢弃运行
+    时上下文、保留任务工作区与已持久化的资源配置重新开始。任务不存在返回
+    404，无可用运行时返回 409。
+    """
     load_session = body.load_session if body is not None else True
     try:
         result = await task_service.restart_task_runtime(
@@ -751,6 +809,7 @@ async def disable_task_api_key(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """停用任务绑定的 API Key。任务不存在返回 404，任务没有可用 Key 返回 409。"""
     try:
         result = await task_service.disable_task_api_key(str(user.id), task_id, role=user.role)
     except ValueError as exc:
@@ -771,6 +830,11 @@ async def rotate_task_api_key(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> dict:
+    """轮换任务的 API Key：签发新 Key 作废旧 Key，需要任务当前有可用运行时。
+
+    任务不存在返回 404、无可用运行时返回 409。返回体含一次性明文 Key，
+    审计日志已脱敏。
+    """
     try:
         result = await task_service.rotate_task_api_key(str(user.id), task_id, role=user.role)
     except ValueError as exc:
@@ -816,6 +880,12 @@ async def list_task_events_history(
 
 @router.get("/{task_id}/events")
 async def stream_task_events(task_id: str, user: User = Depends(get_current_user)):
+    """订阅任务实时事件的 SSE 流（text/event-stream）。
+
+    打开响应前先校验任务归属与运行时（任务不存在返回 404、无可用运行时返回
+    409）。首帧补发持久化历史供回放，之后消费共享 follower 扇进的同一序列，
+    慢消费者被摘（事件积压）时发 error 帧让页面重连拉历史。
+    """
     import json as _json
     from fastapi.responses import StreamingResponse
 

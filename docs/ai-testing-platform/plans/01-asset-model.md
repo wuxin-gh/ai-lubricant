@@ -166,6 +166,22 @@ flow:
 | `ws` | WebSocket | send/receive |
 | `custom` | 自定义工具 | tool_ref + params |
 
+**流程控制步骤**（2026-10-13 扩展，用户定稿：判断/跳出/结束场景，含引擎真实执行）：
+
+| type | 用途 | 参数要点 |
+|---|---|---|
+| `if` | 判断（开块） | `params.condition`（表达式，复用 eval_expression） |
+| `else_if` | 否则如果 | `params.condition`；前面分支都没命中时才求值 |
+| `else` | 否则 | 前面都没命中时活跃 |
+| `end_if` | 结束条件（闭块） | 无参数；每个 if 块必需 |
+| `break` | 跳出 | 可选 `params.condition` 门；跳出当前块到其 end_if，顶层用则结束场景 |
+| `end_scenario` | 结束场景 | 可选 `params.reason`；立即结束整个场景（判定 pass + early_exit） |
+
+实现：平铺 seq 步骤 + **区域栈解释器**（`executor._apply_control_flow`）——`if` 开帧、
+`end_if` 闭帧，落在未命中分支里的普通步骤直接 skip；不引入嵌套数组，保持
+`mc_test_scenario_step` 现有形态。控制步骤不跑工具、无后置校验（R5 豁免），
+成块合法性由校验器 R22（`_check_control_blocks`）强制：配对平衡、else_if/else 必须在块内。
+
 ### 4.3 参数的灵活性（你的要求）
 
 **参数不限于"一个值"，允许：**

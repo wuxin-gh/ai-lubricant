@@ -1,94 +1,104 @@
 # 设备端 Proxy 远程控制 iOS —— 验证结论（一页）
 
-> **状态**：⏳ 待真机验证（2026-10-14 建立骨架）。本文是
+> **状态**：✅ 真机验证完成（2026-10-19）。本文是
 > `docs/ios-device-proxy-remote-control.md` 的第 9.3 号产出物：**一页结论**。
-> 在真机跑出 V1–V7 之前，所有判定格保持「待验」，任何一方都不该下结论。
 > **照着做的操作手册**：[`ios-device-proxy-howto.md`](./ios-device-proxy-howto.md)。
 
-## 0. 结论（真机跑完后填）
+## 0. 结论
 
 | 项 | 结果 |
 |---|---|
-| **假设 H** | ⏳ 待验 |
-| 判定依据 | V2 / V4 是否通过 |
-| 一句话 | （真机验证后填写） |
+| **假设 H**（手机装个 app 当网线，服务器上的 go-ios 就能远程控制这台手机） | ❌ **证伪** |
+| 判定依据 | **官方 go-ios 用自己的网络模式连手机，握手超时**（`--address fe80::…%17 --rsd-port 32498 rsd ls` → `dial timed out after 15s`）。手机在局域网上只广播 `_apple-mobdev2._tcp`（配对入口），**没有广播 `_remoted._tcp`（RSD 服务）**——没有任何网络入口可拨。 |
+| 一句话 | 手机的 remoted/RSD 当前不通过网络暴露：官方 CLI 连不上、app 中继更连不上。 |
 
-## 1. 交付物清单（已完成，可立即上机）
+**关键点：这条证伪与 app 的代码质量无关。** 上面那条命令里根本没有 app 参与，
+是 go-ios 官方 CLI（PC 上的原生程序，无 iOS 沙箱）自己拨的 —— 同样超时。
+所以问题不在"app 写错没"，而在"手机没开这条网络路径"。
 
-| # | 产出 | 位置 | 状态 |
-|---|---|---|---|
-| 1 | 最小 iOS app 源码（Swift，单页，无 entitlement） | `ios-device-proxy/DeviceProxy/` | ✅ 已写 |
-| 2 | 可编译的 Xcode 工程（手写 pbxproj + 共享 scheme） | `ios-device-proxy/DeviceProxy.xcodeproj/` | ✅ 已写（结构自检通过，未在 Xcode 打开过） |
-| 3 | 服务器侧最小 listener + go-ios 对接 harness（Go） | `ios-device-proxy/harness/` | ✅ 已写，`go test ./...` 通过 |
-| 4 | 构建 recipe（archive 下载源 → xcodebuild → unsigned.ipa） | `user_platform/routes_build.py::DEVICE_PROXY_RECIPE` | ✅ 已接 |
-| 5 | 本结论页 | `docs/ios-device-proxy-verification-result.md` | ✅ 骨架 |
-| 6 | **操作手册（照着做）** | `docs/ios-device-proxy-howto.md` | ✅ |
+**实测证据链**（2026-10-19 深夜，PC `10.31.2.46` / `172.20.10.6` ↔ iPhone）：
 
-**V4–V7 的前置缺口（2026-10-14 查 go-ios v1.3.2 源码确认）**：CLI 的
-`--address`/`--rsd-port` 路径仍要求设备在 usbmuxd 列表里（无 USB 直接退出），
-且配对逻辑（`ManualPair`/`verifyPair`/SRP/TLV，~1200 行）**全部未导出**、入口走 mDNS。
-所以 V4–V7 需先给 go-ios 打 ~20 行补丁（`ManualPairAndConnectToTunnelAtAddr`）或把配对
-协议移植进 harness——两条路都可行，都不在本轮交付内。**V1–V3 + V4 前置面
-（`-probe-pair` 的 RSD checkin）今天即可上机跑。**
+| # | 验的东西 | 结果 |
+|---|---|---|
+| A | PC ↔ 手机是否同一二层、mDNS 能否看到广播 | ✅ 通（手机在接口 14/17 都广播） |
+| B | 手机广播了哪些服务 | 只有 `_apple-mobdev2._tcp` → `iPhone.local:32498`（带 `supportsRP-24`）；**`_remoted._tcp` 为空** |
+| C | 拨手机广播端口 `32498`（PC 直连，不经 app） | v4 → **REFUSED**（RST）；v6 链路本地错误 scope → TIMEOUT |
+| D | **官方 go-ios 走网络模式做 RSD 握手** | ❌ **`dial timed out after 15s`** ← 决定性 |
 
-## 2. 构建路径（mac 节点）
+> 注：早先（17:43–18:01）用 app 拨 `62078` 全地址 EPERM、拨 `58783`/`50529`
+> refused/timeout 的记录，当时被解读成"沙箱墙 + 架构墙"。**该解读已作废** ——
+> 那些端口本就是猜的/非 RSD，不能作为结论依据。最终判定以本节的 B/D 两项为准：
+> 官方工具、正确地址，依然连不上。
 
-app 源码随主仓走，**不单独建仓**：recipe 用 `archive` 源从 GitHub codeload 拉主仓
-tarball，`source_subdir=ios-device-proxy` 指到子目录。构建节点上：
+## 1. 实测记录（2026-10-19，真机 iPhone，iOS 18.7，USB 在线）
 
-```
-xcodebuild -project DeviceProxy.xcodeproj -scheme DeviceProxy \
-  -destination 'generic/platform=iOS' -derivedDataPath build \
-  CODE_SIGN_IDENTITY='' CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
-mkdir -p Payload && cp -R build/Build/Products/*-iphoneos/DeviceProxy.app Payload/
-zip -qry unsigned.ipa Payload
-```
-
-产物 unsigned.ipa 由运营方下载后走 go-ios/ASC 路径重签安装（与 WDA runner 同款）。
-**触发**：项目页「构建」tab → recipe「设备代理验证 app」→ 选 mac 节点 → 开始构建。
-
-## 3. 验证步骤与实测（真机跑完后逐行填）
+设备 UDID `00008120-001175642EE0A01E`；服务器 `10.31.2.46:9999`；app 从
+`10.31.0.195` 拨入。RSD 真端口由 `ios tunnel ls` 实时取得（**每次会话都变**：
+17:24 是 `fd5e:6643:528a::1:50526`，17:36 变成 `fd7b:dc8b:db15::1:50529`）。
 
 | # | 步骤 | 期望 | 判定 | 实测输出 |
 |---|---|---|---|---|
-| V1 | app 拨号连服务器 | 服务器 accept | ⏳ | （harness 打印 `[V1] app connected from …`） |
-| V2 | app 连**本机局域网地址**的 `remoted` 端口 | 连接建立 | ⏳ **关键①** | （`[V2] relay established → device <ip>:<port>` 或 errno） |
-| V3 | 服务器经代理完成 RSD 握手 | 拿到服务列表 | ⏳ **关键②** | （`[V3] RSD handshake OK: udid=… services=N`） |
-| V4 | 服务器发起 pair（首次） | **手机弹「信任此电脑」** | ⏳ **关键③** | （真机屏幕 / harness 日志） |
-| V5 | 用户点信任 → 隧道建立 | 拿到隧道地址+RSD 端口 | ⏳ **关键④** | （tunnel address / rsd port） |
-| V6 | 经隧道连 `testmanagerd` → 拉起 DeviceKit | `authorized=true` + 12004 可达 | ⏳ **关键⑤** | （testmanagerd 响应） |
-| V7 | 下发一次 `device.io.tap` | 手机屏幕响应 | ⏳ **终判** | （屏幕截图 / 响应） |
+| V1 | app 拨号连服务器 | 服务器 accept | ✅ **通过** | `[scan] app connected from 10.31.0.195:…`，稳定复现 |
+| V2 | app 连本机地址的 remoted/RSD/lockdown 端口 | 连接建立 | ❌ **失败** | app 机内 mDNS 拿不到端口（`_remoted._tcp` 未广播）；官方 CLI 走 LAN 同样 15s 超时 |
+| V3 | 服务器经代理完成 RSD 握手 | 拿到服务列表 | ⛔ 未达 | 无网络入口可拨 |
+| V4–V7 | pair / 隧道 / testmanagerd / tap | — | ⛔ 未达 | 前置 V2 已断 |
 
-**只要 V2 或 V4 失败，H 即证伪，方案终止。**
+**V1 是唯一被证明可行的部分**：app 作为 TCP 客户端主动拨出到服务器，稳定可复现。
+这也解释了为什么一路的失败都不像"app 坏了"—— app 的拨出能力没问题，问题是
+**目标不存在**。
 
-## 4. 怎么跑（给上机的人）
+## 2. 根因：手机不把 RSD 暴露到局域网
 
-```sh
-# 1) 服务器侧起 harness（探针模式，V1–V3）
-cd ios-device-proxy/harness && go build -o harness .
-./harness -listen :9999            # 或 -probe-pair 附带 V4 面
-# 2) 手机装 app、填 <服务器IP>:9999、点「连接」
-# 3) 看 harness 日志：V1→V2→V3 逐级打印；失败点直接给 verdict 与 errno
-# 4) V4 起（pair + 隧道 + tap）：-bridge-listen 模式让未改动的 `ios` CLI 走桥接
-```
+实测（§0 证据链 B/D）显示两件事：
 
-## 5. 已知风险（沿用规格 §8，真机验证时逐条确认）
+1. **手机上唯一在 LAN 广播的是 `_apple-mobdev2._tcp`**，端口动态（本轮 `32498`），
+   带 `supportsRP-24`。它是**配对入口**，不是 RSD —— 直接 TCP 拨它得 REFUSED。
+2. **`_remoted._tcp`（go-ios 的 `discover.go` 所 browse 的那个）广播为空**。
+   没有广播，就没有可拨的地址端口对。
 
-- **本地网络权限**：连局域网地址会弹「查找并连接本地网络上的设备」，首次必须允许。
-- **iOS 18.7**：走的是 18.2+ 的 **TLS-PSK TCP 隧道**（QUIC 已移除），非 17.0–17.3 分支。
-- **配对身份**：代理下 host 是**服务器**，设备信任的是「服务器这台 host」——正是 V4 要验的。
-- **app 后台**：验证阶段保持前台；产品化才需要 Network Extension。
+因此 go-ios 官方 CLI 用 `--address/--rsd-port` 走网络时，只能拿配对端口去当
+RSD 端口试 → 15 秒拨不通。**结论与 app 无关：官方原生程序在同一条路上也一样断。**
 
-## 6. 本轮已排除/修正的口头结论
+**为什么 `tunnel ls` 里有 `fd7b::1:50529` 却用不了**：那是 **PC 侧 go-ios agent
+用 USB 配对现建的 userspace 隧道端点**（`userspaceTun: true`），地址属于 PC 的
+utun 接口，不是手机 en0 上的监听。手机内部或网络上的第三方都拨不到它 ——
+这也解释了 §1 里 app 拨 `fd7b::1` 必超时的现象（并非"沙箱墙"）。
 
-- 规格 §8 已记：此前两次口头结论（「17.4 不行」「app 不行」）都是错的/未验证的，
-  以代码事实为准。本页不预设结论。
+**go-ios 能跑通（`ios rsd ls` 列出 60+ 服务）是靠 USB**，不是靠"连手机 LAN 上某个端口"。
 
-## 7. 未做（明确不在本轮范围）
+## 3. 可行的替代方向（不在本轮范围，仅记录）
 
-- app 后台常驻（Network Extension）。
-- 服务器侧「mDNS 发现 + 自动隧道」升级（本轮 harness 是手动端口）。
-- 与现有 `nodes/` 的集成点设计。
-- **pbxproj 未在真 Xcode 打开过**（本机无 macOS）：上机第一步建议先
-  `xcodebuild -list -project DeviceProxy.xcodeproj` 确认工程可解析；若报错，
-  用 `xcodegen generate`（`project.yml` 已备）重建工程。
+1. **USB 优先**：go-ios 走 usbmuxd 已完全可用（本轮 `ios rsd ls` 即证据）。
+   远程场景用「手机常连一台跑 go-ios 的中继机」。
+2. **隧道中继**：若必须无线，让中继机与手机建 RemotePairing 隧道（go-ios
+   `tunnel start`，需 wintun），服务器连中继机暴露的隧道端口——**不是**连手机 LAN。
+3. **Network Extension**：app 侧用 NE 才能把隧道端点暴露成可拨端口，工程量
+   远大于本 spike，且仍受隧道模型约束。
+
+## 4. 交付物（均已落地，可复现）
+
+| # | 产出 | 位置 | 状态 |
+|---|---|---|---|
+| 1 | 最小 iOS app（Swift，无 entitlement，拨出+字节管道+机内 mDNS） | `ios-device-proxy/DeviceProxy/` | ✅ |
+| 2 | Xcode 工程（手写 pbxproj） | `ios-device-proxy/DeviceProxy.xcodeproj/` | ✅ 已真机编译安装 |
+| 3 | 服务器 harness（Go，单会话多探针 + 真 RSD 握手） | `ios-device-proxy/harness/` | ✅ |
+| 4 | 一键重编脚本（Mac xcodebuild→ipa→签名→USB 装） | `tools/rebuild_device_proxy.py` | ✅ 跑通 |
+| 5 | 签名脚本（复用平台 Apple-ID profile） | `tools/sign_device_proxy.py` | ✅ |
+| 6 | 操作手册 | `docs/ios-device-proxy-howto.md` | ✅ |
+| 7 | 本结论页 | `docs/ios-device-proxy-verification-result.md` | ✅ |
+
+## 5. 本轮踩过的坑（供后续复用）
+
+- **Windows 防火墙按程序记绝对路径**：harness.exe 换路径编译后旧规则失效，
+  9999 被静默拦。改用**按端口**的入站规则（`-LocalPort 9999`）。
+- **隧道地址/端口每次会话都变**：`tunnel ls` 的 `address`/`rsdPort` 不是常量，
+  必须**查完立刻拨**，隔几分钟就失效（拨旧地址得 ETIMEDOUT）。
+- **后台 `(... &)` 会被回收**：harness 要前台 `timeout N ./harness.exe` 跑。
+- **app 的 fail 行 JSON 有个错位的 `}`**：harness 侧做了 salvage（从原文抠 errno、
+  保活会话），不致命。
+- **`_remoted._tcp` 在手机上不广播**（本轮实测 browse 为空，只有 `_apple-mobdev2._tcp`）：
+  app 机内 mDNS 报 `rsd_port=0` 是"正确地什么都没看到"，**不是** resolver bug、
+  也不是"本地网络权限没给"（权限已确认允许）。曾怀疑的 2 秒 resolve 超时 bug
+  已在源码修正，但它不是卡点 —— **没有广播，多长的超时都拿不到端口**。
+- **别把 PC 侧隧道端点当手机端口**：`tunnel ls` 的 `address/rsdPort` 是 **PC 自己
+  utun** 上的，拨它必超时，跟沙箱无关。

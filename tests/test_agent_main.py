@@ -415,7 +415,7 @@ async def test_capability_heading_name_is_stable(monkeypatch):
     _tools, prefix = await agent._ensure_resources()
 
     assert "[Available Capabilities]" in prefix
-    assert "- workflow: list|get|run|create|update|delete" in prefix
+    assert "- workflow: list|get|run|runs|run_status|cancel|create|update|delete" in prefix
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,7 @@ from providers.base import (
     EmptyNonStreamResponseError,
     is_output_intercepted_error,
     normalize_upstream_error_message,
+    ChannelError,
 )
 from proxy_utils import runtime_accounts, to_manager_config
 from providers.proxy_manager import (
@@ -262,6 +263,14 @@ async def lifespan(_app: FastAPI):
         browser_password_crypto.ensure_password_key()
     except Exception:
         logger.exception("[browser-password] encryption key bootstrap failed; saved passwords will be unavailable")
+
+    # Apple ID 密码列加密密钥（自动重登用）：同款路径。缺密钥只是退回「token 过期
+    # 需人工重登」，已存的密码密文解不开时调用方按需重登，不静默降级。
+    try:
+        from user_platform.apple_signing import password_crypto
+        password_crypto.ensure_apple_password_key()
+    except Exception:
+        logger.exception("[apple-signing] password key bootstrap failed; auto-relogin will be unavailable")
 
     await init_shared_services()
     try:
@@ -1088,6 +1097,33 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# ── OpenAPI 规格加工：线上 GET /openapi.json 与离线导出共用 ───────────────────
+# FastAPI 默认吐出的 tag 是路由文件里声明的英文名（admin / agent / ...），粒度粗、
+# 对外读者不友好。这里覆盖 app.openapi()：走 server/openapi_tags.decorate_spec 把
+# tag 切成「一级域 / 二级模块」的中文两级目录，与 scripts/export_openapi.py 离线导出
+# 的 docs/openapi.json 走**同一份逻辑**，两处产物一致，不会漂移。
+# 失败时回退原始规格——文档加工失败绝不阻塞服务正常响应。
+_app_raw_openapi = app.openapi
+try:  # openapi_tags 在 server/ 下；运行时 sys.path 已含 server（见 bootstrap）
+    from openapi_tags import decorate_spec as _decorate_openapi_spec
+except Exception:  # 模块缺失/循环导入时退回原样，不阻塞服务启动
+    _decorate_openapi_spec = None
+    logger.warning("[openapi] server/openapi_tags 载入失败，/openapi.json 将使用原始英文 tag")
+
+
+def _openapi_with_cn_tags() -> dict:
+    spec = _app_raw_openapi()
+    if _decorate_openapi_spec is not None:
+        try:
+            return _decorate_openapi_spec(spec)
+        except Exception:
+            logger.exception("[openapi] tag 加工失败，回退原始规格")
+    return spec
+
+
+app.openapi = _openapi_with_cn_tags
+
+
 @app.middleware("http")
 async def _capture_user_session_cookie(request, call_next):
     """把当前请求的 C 端 session cookie 存入 contextvar，供 admin._require_admin
@@ -1412,6 +1448,37 @@ def _openai_error(message: str, error_type: str = "invalid_request_error", code:
     return {"error": error}
 
 
+# ── API 文档闸门（/docs /redoc /openapi.json）────────────────────────────────
+# FastAPI 默认把这三个端点挂在根路径且不带鉴权；公网部署时等于整份接口面公开。
+# 开关在管理端「系统设置 → 基础配置 → API 文档」（config.Config.api_docs_enabled），
+# 关闭时统一返回 OpenAI 错误信封（走全局 handler 同一形状，code=api_docs_disabled）。
+# 离线导出（scripts/export_openapi.py）走 app.openapi() 进程内生成，不受此闸门影响。
+_API_DOC_PATHS = ("/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect", "/redoc/standalone")
+
+
+def _is_api_doc_path(path: str) -> bool:
+    return path in _API_DOC_PATHS or any(path.startswith(p + "/") for p in _API_DOC_PATHS)
+
+
+@app.middleware("http")
+async def _api_docs_gate(request, call_next):
+    if _is_api_doc_path(request.url.path):
+        try:
+            enabled = config.Config.api_docs_enabled()
+        except Exception:
+            enabled = False  # 配置读取失败按关处理：不暴露文档比误暴露安全
+        if not enabled:
+            return JSONResponse(
+                _openai_error(
+                    "API 文档未开启：请在管理端「系统设置 → 基础配置 → API 文档」开启后访问。",
+                    "permission_error",
+                    "api_docs_disabled",
+                ),
+                status_code=404,
+            )
+    return await call_next(request)
+
+
 def _error_message_from_detail(detail) -> str:
     if isinstance(detail, dict):
         error = detail.get("error")
@@ -1467,12 +1534,16 @@ async def openai_http_exception_handler(request: Request, exc: HTTPException):
             # 是给第一方客户端（agent 面板/CDP）的机器可读信号：命中即触发/提示压缩。
             if request.url.path in ("/v1/messages", "/messages"):
                 body = {"type": "error", "error": {
-                    "type": canonical.type, "message": canonical.message, "code": canonical.code,
+                    "type": canonical.type, "message": canonical.display_message, "code": canonical.code,
                     "compact": True, "suggested_action": "compact",
                 }}
+                if canonical.window:
+                    body["error"]["context_window"] = canonical.window
                 return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
-            body = _openai_error(canonical.message, canonical.type, canonical.code)
+            body = _openai_error(canonical.display_message, canonical.type, canonical.code)
             body["error"].update({"compact": True, "suggested_action": "compact"})
+            if canonical.window:
+                body["error"]["context_window"] = canonical.window
             return JSONResponse(body, status_code=canonical.status_code, headers=exc.headers)
     if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
         normalized_detail = dict(detail)
@@ -1623,15 +1694,28 @@ def _validate_context_budget_for_parts(model: str, body: dict, model_info: dict,
         f"请求上下文超限: model={model}, endpoint={endpoint}, input≈{input_tokens}, "
         f"output={output_tokens}, limit={context_limit}, fields={largest_parts}"
     )
-    raise HTTPException(
-        status_code=400,
-        detail=_openai_error(
-            "Your input exceeds the context window of this model. Please adjust your input and try again.",
-            "invalid_request_error",
-            "context_too_large",
-            largest_parts,
-        ),
+    # 文案必须保留客户端压缩触发锚点（"context window"），并在其后回显具体窗口大小与本次
+    # 估算输入量——客户端据此知道该压到多少，而不是只知道「超了」。
+    message = "Your input exceeds the context window of this model. Please adjust your input and try again."
+    sizes = []
+    if context_limit > 0:
+        sizes.append(f"context window: {context_limit} tokens")
+    if input_tokens > 0:
+        sizes.append(f"estimated input: {input_tokens} tokens")
+    if sizes:
+        message = f"{message} ({'; '.join(sizes)})"
+    detail = _openai_error(
+        message,
+        "invalid_request_error",
+        "context_too_large",
+        largest_parts,
     )
+    # 结构化窗口字段（无歧义）——全局异常处理器会用 canonicalize_upstream_error 重新归一，
+    # 只靠文案正则抽窗口会被「estimated input: N tokens」这类相邻数字干扰；显式字段才是
+    # 稳健路径（retry_policy._explicit_context_window 优先读它）。
+    if context_limit > 0:
+        detail["error"]["context_window"] = context_limit
+    raise HTTPException(status_code=400, detail=detail)
 
 
 async def _record_api_key_usage(api_key: str | None, usage: dict) -> None:
@@ -2827,6 +2911,61 @@ def _should_inner_retry(
     ))
 
 
+def _record_attempt_failure_to_pool(
+    pool,
+    username: str | None,
+    error: Exception,
+    *,
+    error_text: str,
+    retryable_status: bool,
+    routed_model: str | None,
+    response_headers=None,
+) -> None:
+    """把一次候选失败按错误类型落进 ProviderPool 的账号状态（唯一收口点）。
+
+    分流优先级（docs/channel-error-semantics-design.md）：
+    1. 渠道语义异常（ChannelError 家族）→ ``apply_channel_error``：spec 明说这是什么错
+       （凭证失效/额度耗尽/临时冻结带时长），按 kind 写 category，不经状态码猜测。
+       已落到账号（返回 freeze/no_freeze）后**到此为止**——绝不能再走兜底：
+       ``mark_account_exception`` 按规则表/兜底冷却写入 category="" 的普通冻结，会把刚写的
+       credential/quota 覆盖掉——「凭证失效·需重新授权」变成「永久冻结/冷却」，且无到期
+       变成 300s 后又回可选（死 refresh_token 的账号每 5 分钟被重新选中再失败，
+       实测 2026-10-21 两个账号 7 小时被重打 40+ 次）。同理 no_freeze 声明
+       （UpstreamTransient/RateLimited/InvalidRequest）也会被兜底冷却违反。
+    2. 裸 HTTPException → 渠道 freeze_policy（状态码/响应头/错误码/模型都是匹配上下文，
+       如 403 当天不可用）。命中规则即冻结；未命中且可重试时才走 handle_response_error
+       的全局 cooldown 兜底；未命中且不可重试（普通参数错）不冻结。
+       语义异常但收口没落到账号（apply_channel_error 返回空，如账号不在池内）也回落
+       这里，行为不变。
+    3. 非 HTTP 异常（网络层等）→ mark_account_exception 按异常规则/兜底冷却。
+    """
+    from providers.base import ChannelError
+
+    channel_error_handled = False
+    if isinstance(error, ChannelError):
+        handled = pool.apply_channel_error(username, error, model_id=routed_model)
+        channel_error_handled = handled in ("freeze", "no_freeze")
+    if channel_error_handled:
+        return
+    if isinstance(error, HTTPException):
+        if not pool.apply_freeze_policy(
+            username,
+            status_code=error.status_code,
+            headers=response_headers,
+            model_id=routed_model,
+            reason=error_text,
+            error_code=getattr(error, "code", None),
+        ) and retryable_status:
+            pool.handle_response_error(username, error.status_code, error_text, model_id=routed_model)
+    elif not isinstance(error, EmptyNonStreamResponseError):
+        pool.mark_account_exception(
+            username,
+            reason=error_text,
+            error_code=getattr(error, "code", None),
+            model_id=routed_model,
+        )
+
+
 async def _handle_attempt_failure(
     *,
     error: Exception,
@@ -2919,27 +3058,13 @@ async def _handle_attempt_failure(
             tried_accounts.append((provider_name, username))
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool:
-                if isinstance(error, HTTPException):
-                    # 所有上游 HTTP 异常先走渠道 freeze_policy（状态码/响应头/错误码/模型都是匹配
-                    # 上下文，如 403 当天不可用）。命中规则即冻结；未命中且可重试时才走
-                    # handle_response_error 的全局 cooldown 兜底；未命中且不可重试（普通参数错）不冻结。
-                    if not pool.apply_freeze_policy(
-                        username,
-                        status_code=error.status_code,
-                        headers=route_info.get("response_headers"),
-                        model_id=route_info.get("routed_model") or model,
-                        reason=error_text,
-                        error_code=getattr(error, "code", None),
-                    ) and retryable_status:
-                        pool.handle_response_error(username, error.status_code, error_text, model_id=route_info.get("routed_model") or model)
-                else:
-                    if not isinstance(error, EmptyNonStreamResponseError):
-                        pool.mark_account_exception(
-                            username,
-                            reason=error_text,
-                            error_code=getattr(error, "code", None),
-                            model_id=route_info.get("routed_model") or model,
-                        )
+                _record_attempt_failure_to_pool(
+                    pool, username, error,
+                    error_text=error_text,
+                    retryable_status=retryable_status,
+                    routed_model=route_info.get("routed_model") or model,
+                    response_headers=route_info.get("response_headers"),
+                )
     else:
         route_info = {
             "provider": None,
@@ -3385,19 +3510,22 @@ def _stream_response_headers() -> dict:
     }
 
 
-def _openai_stream_error_chunk(message: str, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", status_code: int = 429) -> str:
+def _openai_stream_error_chunk(message: str, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", status_code: int = 429, context_window: int | None = None) -> str:
     payload = {"error": {"message": normalize_upstream_error_message(message) or message, "type": error_type, "code": code, "status_code": status_code}}
+    if context_window:
+        payload["error"]["context_window"] = context_window
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 class StreamStartedChannelError(Exception):
-    def __init__(self, message: str, status_code: int = 429, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", last_route_info: dict | None = None, upstream_status: int | None = None):
+    def __init__(self, message: str, status_code: int = 429, code: str = "rate_limit_exceeded", error_type: str = "rate_limit_error", last_route_info: dict | None = None, upstream_status: int | None = None, context_window: int | None = None):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.error_type = error_type
         self.last_route_info = last_route_info or {}
         self.upstream_status = upstream_status
+        self.context_window = context_window
 
 
 def _stream_error_from_exception(error: Exception, last_route_info: dict | None = None) -> StreamStartedChannelError:
@@ -3409,15 +3537,17 @@ def _stream_error_from_exception(error: Exception, last_route_info: dict | None 
     code = "rate_limit_exceeded"
     error_type = "rate_limit_error"
     status_code = 429
+    context_window = None
     if isinstance(error, HTTPException):
         # 唯一例外：上下文超限。零 IO 的硬编码超限识别先行，命中且开关开时才归一。
         canonical = retry_policy.canonicalize_upstream_error(upstream_status, error.detail)
         if canonical is not None and config.Config.context_overflow_not_retryable_enabled():
-            # 超限统一出口：message/code 由分类查表固定，不来自上游。
-            message = canonical.message
+            # 超限统一出口：message/code 由分类查表固定，不来自上游；窗口大小若上游原文带出则回显。
+            message = canonical.display_message
             code = canonical.code
             error_type = canonical.type
             status_code = canonical.status_code
+            context_window = canonical.window
     return StreamStartedChannelError(
         message,
         status_code=status_code,
@@ -3425,6 +3555,7 @@ def _stream_error_from_exception(error: Exception, last_route_info: dict | None 
         error_type=error_type,
         last_route_info=last_route_info or getattr(error, "_last_route_info", {}) or {},
         upstream_status=upstream_status,
+        context_window=context_window,
     )
 
 
@@ -4614,7 +4745,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 status = "error"
                 error = str(e)
                 last_route_info = e.last_route_info or last_route_info
-                yield _openai_stream_error_chunk(error, e.code, e.error_type, e.status_code)
+                yield _openai_stream_error_chunk(error, e.code, e.error_type, e.status_code, e.context_window)
                 yield "data: [DONE]\n\n"
             except IncompleteStreamError as e:
                 status = "error"
@@ -4631,7 +4762,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 status = "error"
                 error = str(e)
                 stream_error = _stream_error_from_exception(e, last_route_info)
-                yield _openai_stream_error_chunk(str(stream_error), stream_error.code, stream_error.error_type, stream_error.status_code)
+                yield _openai_stream_error_chunk(str(stream_error), stream_error.code, stream_error.error_type, stream_error.status_code, stream_error.context_window)
                 yield "data: [DONE]\n\n"
             finally:
                 if status == "ok":
@@ -4710,13 +4841,16 @@ def _canonical_context_overflow_exception(error: HTTPException) -> HTTPException
     canonical = retry_policy.canonicalize_upstream_error(status_code, detail)
     if canonical is None or not config.Config.context_overflow_not_retryable_enabled():
         return None
+    detail_body = _openai_error(
+        canonical.display_message,
+        canonical.type,
+        canonical.code,
+    )
+    if canonical.window:
+        detail_body["error"]["context_window"] = canonical.window
     return HTTPException(
         status_code=canonical.status_code,
-        detail=_openai_error(
-            canonical.message,
-            canonical.type,
-            canonical.code,
-        ),
+        detail=detail_body,
         headers=getattr(error, "headers", None),
     )
 
@@ -4853,6 +4987,24 @@ def _terminal_429_from_last_error(last_error: Exception | None, max_retries: int
     return "retry_exhausted", None
 
 
+def _overflow_window_from_last_error(last_error: Exception | None) -> int | None:
+    """从最后一次失败里抽出上游声称的上下文窗口大小（token），未知返回 None。
+
+    与 ``_terminal_429_from_last_error`` 同源取值：HTTPException 看 detail、原生异常看
+    str(e)、不完整流看挂载的上游原因。供终端把「具体窗口」回显给客户端（400 超限文案）。
+    """
+    if last_error is None:
+        return None
+    if isinstance(last_error, HTTPException):
+        detail_hint = last_error.detail
+    else:
+        detail_hint = str(last_error)
+    if isinstance(last_error, IncompleteStreamError) and getattr(last_error, "upstream_error", None):
+        upstream = last_error.upstream_error
+        detail_hint = upstream.detail if isinstance(upstream, HTTPException) else f"{detail_hint} {upstream}"
+    return retry_policy.extract_context_window(detail_hint)
+
+
 # 哪些业务码建议客户端短退避重试（挂 Retry-After: 1）。配额/失效类不挂——重试无意义。
 # no_available_account 不在此：账号/模型不可用，重试永不成功。
 # retry_exhausted 在此：上游 5xx/网络/超时/空响应等瞬时事件耗尽，短退避后再试有意义。
@@ -4868,13 +5020,16 @@ def _retry_after_for_code(code: str) -> int | None:
     return 1 if code in _RETRYABLE_CODES else None
 
 
-def _terminal_client_error(code: str, retries: int, upstream_status: int | None) -> HTTPException:
+def _terminal_client_error(code: str, retries: int, upstream_status: int | None, context_window: int | None = None) -> HTTPException:
     """重试耗尽后的终端 HTTPException：429（可重试，挂 Retry-After）或 400（请求不可继续）。
 
     超限类 code 一律转 400 + 压缩提示，绝不落进 429：429 会被 Claude Code / SDK 内部退避
     重试、并在耗尽后渲染成「API Error: Request rejected (429) · …」，客户端只会等不会压缩；
     而输入超限时重发必然再失败，唯一有用的动作是压缩。终端各调用点（对话/媒体/TTS）统一
     走本函数，避免「code 已归因成超限、状态码却还是 429」的分裂态。
+
+    ``context_window``：上游声称的上下文窗口大小（token），已知时附到文案后并把
+    ``context_window`` 字段一并回显，让客户端知道具体上限；未知则不显示。
 
     detail 用标准 error 信封（不是 429 的 kind/code 平铺形状）：400 由出口 handler 直接
     透传；超限开关开着时 handler 的 canonicalize 分支会把它再归一一次并补 compact 字段。
@@ -4889,6 +5044,9 @@ def _terminal_client_error(code: str, retries: int, upstream_status: int | None)
             "upstream_status": upstream_status,
             "retries": retries,
         })
+        if context_window:
+            detail["error"]["message"] = retry_policy.with_context_window(detail["error"]["message"], context_window)
+            detail["error"]["context_window"] = context_window
         return HTTPException(status_code=400, detail=detail)
     return HTTPException(
         status_code=429,
@@ -5777,7 +5935,10 @@ async def _chat_with_retry_for_model(model, messages, stream, api_key: str | Non
     # 对客户端统一 429 + 英文业务码（真实 upstream_status 仍在 attempt 日志）。超限归因
     # （context_too_large 等）由 _terminal_client_error 转 400 + 压缩提示。
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    raise _terminal_client_error(code, max_retries, upstream_status)
+    raise _terminal_client_error(
+        code, max_retries, upstream_status,
+        context_window=_overflow_window_from_last_error(last_error),
+    )
 
 
 async def _chat_with_retry(model, messages, stream, api_key: str | None = None, api_key_name: str | None = None, chat_method: str = "chat", **kwargs):
@@ -6084,13 +6245,16 @@ async def anthropic_messages(request: Request, authorization: Optional[str] = He
                 err_status = getattr(e, "status_code", None)
                 err_detail = getattr(e, "detail", None) if isinstance(e, HTTPException) else None
                 canonical = retry_policy.canonicalize_upstream_error(err_status, err_detail if err_detail is not None else str(e))
+                error_payload = {"type": error_type, "message": normalized_error_message, "code": error_code}
                 if canonical is not None and config.Config.context_overflow_not_retryable_enabled():
-                    normalized_error_message = canonical.message
-                    error_type = canonical.type
-                    error_code = canonical.code
+                    error_payload["message"] = canonical.display_message
+                    error_payload["type"] = canonical.type
+                    error_payload["code"] = canonical.code
+                    if canonical.window:
+                        error_payload["context_window"] = canonical.window
                 error_event = make_anthropic_sse_event("error", {
                     "type": "error",
-                    "error": {"type": error_type, "message": normalized_error_message, "code": error_code}
+                    "error": error_payload,
                 })
                 yield error_event
             finally:
@@ -6566,7 +6730,10 @@ async def _media_generation_with_retry(
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    raise _terminal_client_error(code, max_retries, upstream_status)
+    raise _terminal_client_error(
+        code, max_retries, upstream_status,
+        context_window=_overflow_window_from_last_error(last_error),
+    )
 
 
 async def _tts_generation_with_retry(
@@ -6843,7 +7010,10 @@ async def _tts_generation_with_retry(
                 await account_client.release()
 
     code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
-    raise _terminal_client_error(code, max_retries, upstream_status)
+    raise _terminal_client_error(
+        code, max_retries, upstream_status,
+        context_window=_overflow_window_from_last_error(last_error),
+    )
 
 
 async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
@@ -6936,18 +7106,33 @@ async def _tts_endpoint(request: Request, authorization: Optional[str]) -> Respo
 @app.post("/v1/images/generations")
 @app.post("/images/generations")
 async def images_generations(request: Request, authorization: Optional[str] = Header(None)):
+    """图像生成（OpenAI 兼容 /v1/images/generations）。
+
+    双路径注册：带 /v1 前缀与不带前缀等价，供不同客户端习惯调用。鉴权走
+    Authorization 头，实际调度在 _media_generation_endpoint("image", …)。
+    """
     return await _media_generation_endpoint("image", request, authorization)
 
 
 @app.post("/v1/videos/generations")
 @app.post("/videos/generations")
 async def videos_generations(request: Request, authorization: Optional[str] = Header(None)):
+    """视频生成（OpenAI 兼容 /v1/videos/generations）。
+
+    双路径注册：带 /v1 前缀与不带前缀等价。鉴权走 Authorization 头，
+    实际调度在 _media_generation_endpoint("video", …)。
+    """
     return await _media_generation_endpoint("video", request, authorization)
 
 
 @app.post("/v1/audio/speech")
 @app.post("/audio/speech")
 async def audio_speech(request: Request, authorization: Optional[str] = Header(None)):
+    """语音合成 TTS（OpenAI 兼容 /v1/audio/speech）。
+
+    双路径注册：带 /v1 前缀与不带前缀等价。鉴权走 Authorization 头，
+    实际调度在 _tts_endpoint。
+    """
     return await _tts_endpoint(request, authorization)
 
 

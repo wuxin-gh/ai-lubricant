@@ -60,11 +60,17 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
 (function(){
   if(window.self!==window.top)return;
   if(document.getElementById('ljq-ind'))return;
+  // 当前实际加载的扩展版本。unpacked 扩展改了磁盘代码不会自动生效，必须去
+  // chrome://extensions 点刷新；把版本挂在徽标 tooltip 上，任何页面悬停就能确认
+  // 「浏览器里跑的到底是不是最新那份」，不必再去翻 preferences 文件。
+  let EXT_VER='';
+  try { EXT_VER=(chrome.runtime.getManifest&&chrome.runtime.getManifest().version)||''; } catch(_){}
+  const verSuffix=EXT_VER?(' · v'+EXT_VER):'';
   const d=document.createElement('div');
   d.id='ljq-ind';
   d.setAttribute('role','button');
   d.setAttribute('aria-label','Ai Lubricant 正在检查连接状态');
-  d.title='Ai Lubricant 正在检查连接状态';
+  d.title='Ai Lubricant 正在检查连接状态'+verSuffix;
   d.dataset.state='authenticating';
   d.innerHTML='<span class="ljq-ind-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></span><span class="ljq-ind-dot"></span><span class="ljq-ind-label"><span class="ljq-ind-text">网页 Agent</span><span class="ljq-ind-status">正在连接</span></span>';
   const style=document.createElement('style');
@@ -92,7 +98,7 @@ document.querySelectorAll('meta[http-equiv="Content-Security-Policy"]').forEach(
     const labels={connected:'已连接',authenticating:'正在连接…',auth_error:'连接失败',unconfigured:'未配置',disabled:'已停用',disconnected:'未连接'};
     const label=labels[state]||labels.disconnected;
     d.dataset.state=state;
-    d.title='Ai Lubricant '+label;
+    d.title='Ai Lubricant '+label+verSuffix;
     d.setAttribute('aria-label','Ai Lubricant '+label);
     const statusEl=d.querySelector('.ljq-ind-status');
     if(statusEl)statusEl.textContent=label;
@@ -501,6 +507,12 @@ async function handle(el) {
     return false;
   }
   function inferLoginSuccess() {
+    // 内嵌 iframe 登录（阿里 Havana passport.* 的 mini_login 这类）：iframe 自身看不到
+    // 成功——成功信号是「顶层在 iframe 提交后整页 reload/跳转、iframe 随之销毁」。能在
+    // reload 后的新顶层文档里走到这里，且 pending 来自 iframe，就说明那次刷新发生过
+    // （失败只在 iframe 里报错、不动顶层）。跨域读不到 iframe 内的报错，交给 30min 同
+    // 凭据去重 + 用户取消兜底。modelscope.cn 的登录正是这条路径。
+    if (isTopFrame && pendingLogin && pendingLogin.fromIframe && !scopedErrorScan()) return true;
     const currentUrl = window.location.href;
     const referenceUrl = (pendingLogin && pendingLogin.url) || lastUrl;
     const old = safeUrl(referenceUrl);
@@ -602,7 +614,9 @@ async function handle(el) {
     pendingLogin = null;
     loginAttemptKey = null;
     loginPromptShown = false;
-    if (isTopFrame) setPendingSession(null);
+    // 任何一方清 pending 都要抹掉共享快照：iframe 弹卡失败/取消时顶层才不会凭旧
+    // pending 在无关的整页跳转后误弹一次（chrome.storage.session 跨 frame 共享）。
+    setPendingSession(null);
   }
   function capturePendingLogin(username, password, pwdEl) {
     if (!password) return; // password-only 也捕获（分步登录第二屏/改密码页），username 走自动关联
@@ -615,8 +629,8 @@ async function handle(el) {
     capturedAt = Date.now();
     startDomWatch();
     rememberUsername(username); // 有用户名就记住，供后续 password-only 屏带出
-    pendingLogin = { username, password, domain: currentSiteHost(), url: window.location.href, capturedAt };
-    if (isTopFrame) setPendingSession(pendingLogin);
+    pendingLogin = { username, password, domain: currentSiteHost(), url: window.location.href, capturedAt, fromIframe: !isTopFrame };
+    setPendingSession(pendingLogin);
     scheduleSuccessCheck(PWD_SUCCESS_CHECK_DELAY);
   }
   function scheduleSuccessCheck(delay) {

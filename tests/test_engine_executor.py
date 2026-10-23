@@ -239,6 +239,18 @@ def test_missing_post_checks_rejected():
     assert result.steps[0].error["kind"] == "step_params"
 
 
+def test_wait_step_needs_no_post_checks():
+    """wait 步骤豁免 R5：无 post_checks 也能执行（require_post_checks=True 默认）。"""
+    scenario = {
+        "id": "SCN-WAIT",
+        "steps": [{"step_key": "pause", "seq": 10, "type": "wait", "params": {"seconds": 0}}],
+    }
+    executor = make_executor(DictScenarioLoader({"SCN-WAIT": scenario}), FakeHttp())
+    result = run(executor.execute("SCN-WAIT", ExecutionContext()))
+    assert result.status == STATUS_PASS
+    assert result.steps[0].status == STEP_PASS
+
+
 # ── 7) check 独立断言步（assert 工具）─────────────────────────
 def test_standalone_check_step():
     scenario = {
@@ -401,6 +413,57 @@ def test_module_level_interpolate_accepts_ctx_or_dict():
     assert interpolate("{{env.base_url}}/api", ctx) == "https://x/api"
     assert interpolate("{{env.port}}", ctx) == 8080  # 类型保持
     assert interpolate("{{env.base_url}}/api", {"env": {"base_url": "https://y"}}) == "https://y/api"
+
+
+@pytest.mark.asyncio
+async def test_method_call_placeholder():
+    """{{Class.method(a: local.x, k: 3)}} 调用占位符：走 resolver.method_caller（kwargs 绑定）。"""
+    from testing_platform.engine.variables import VariableResolver, TemplateError
+
+    r = VariableResolver({"local": {"n": 5, "s": "hi"}, "env": {"base_url": "https://x"}})
+    calls: list[tuple[str, dict]] = []
+
+    async def caller(method_ref: str, args: dict):
+        calls.append((method_ref, args))
+        return f"{method_ref}->{args}"
+
+    r.method_caller = caller
+
+    # 键参（变量名 / 字面量）
+    assert await r.resolve_async("Crypto.sign(a: local.n, k: 3)") == "Crypto.sign->{'a': 5, 'k': 3}"
+    # 位置参 → arg0 兜底命名（真正的形参校验在 method_channel）
+    assert await r.resolve_async("Crypto.sign(local.s, k: 3)") == "Crypto.sign->{'k': 3, 'arg0': 'hi'}"
+    # 字面量类型保持
+    await r.resolve_async("add(a: 1, b: 2.5, t: true, n: null, s: \"x\")")
+    assert calls[-1][1] == {"a": 1, "b": 2.5, "t": True, "n": None, "s": "x"}
+    # 嵌套在字符串 / dict / list 里都能解
+    assert await r.interpolate_async("pre-{{Crypto.sign(a: local.n)}}-post") == "pre-Crypto.sign->{'a': 5}-post"
+    assert await r.interpolate_async({"u": "{{env.base_url}}", "l": ["{{local.n}}"]}) == {
+        "u": "https://x",
+        "l": [5],
+    }
+    # 作用域前缀不算调用（是取值路径）
+    assert r.parse_method_call("env.base_url") is None
+    # 未注入通道 → 可读错误（不静默）
+    r2 = VariableResolver()
+    with pytest.raises(TemplateError):
+        await r2.resolve_async("Crypto.sign(a: 1)")
+
+
+@pytest.mark.asyncio
+async def test_method_call_in_step_params_and_post_cond():
+    """端到端：步骤 params 与 post_cond 右侧都跑得动调用占位符。"""
+    from testing_platform.engine.variables import aapply_assignment
+
+    r = VariableResolver({"local": {"n": 5}})
+
+    async def caller(method_ref: str, args: dict):
+        return args["a"] * 2
+
+    r.method_caller = caller
+    assert await r.interpolate_async("{{Crypto.sign(a: local.n)}}") == 10
+    await aapply_assignment("{{local.doubled}} = {{Crypto.sign(a: local.n)}}", r)
+    assert r.resolve("local.doubled") == 10
 
 
 def test_scope_priority_local_wins():

@@ -1296,24 +1296,31 @@ class RedisLimitBackend:
             return None
 
     @classmethod
-    async def set_account_cooldown(cls, provider: str, username: str, seconds: int | None, reason: str = "") -> None:
-        """记账号冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。"""
+    async def set_account_cooldown(cls, provider: str, username: str, seconds: int | None, reason: str = "", category: str = "") -> None:
+        """记账号冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。
+
+        category（凭证失效 credential / 额度耗尽 quota / 临时 temporary / 普通 ""）随
+        冻结落 Redis JSON value，供跨重启回灌与跨实例广播还原账号状态类别；
+        value 无 category 时保持旧纯字符串格式（向后兼容）。
+        """
         redis = cls.redis()
         if redis is None:
             return
         if seconds is not None and seconds <= 0:
             return
+        value = json.dumps({"reason": reason or "", "category": category or ""},
+                           ensure_ascii=False) if category else (reason or "")
         try:
             if seconds is None:
                 # 永久冻结：无 TTL key，value 存原因（空串也合法）。
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}",
-                    reason or "",
+                    value,
                 )
             else:
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}",
-                    reason or "",
+                    value,
                     ex=seconds,
                 )
             await cls._index_mark(provider, username, None)
@@ -1352,7 +1359,13 @@ class RedisLimitBackend:
                         reason = ""
                     except (TypeError, ValueError):
                         pass
-                return {"until": None, "remaining": None, "reason": reason, "permanent": True}
+                category = ""
+                if value.strip().startswith("{"):
+                    try:
+                        category = str(json.loads(value).get("category") or "")
+                    except Exception:
+                        category = ""
+                return {"until": None, "remaining": None, "reason": reason, "category": category, "permanent": True}
             remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
             if remaining <= 0:
                 return None
@@ -1373,7 +1386,13 @@ class RedisLimitBackend:
                     reason = ""
                 except (TypeError, ValueError):
                     pass
-            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason, "permanent": False}
+            category = ""
+            if value.strip().startswith("{"):
+                try:
+                    category = str(json.loads(value).get("category") or "")
+                except Exception:
+                    category = ""
+            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason, "category": category, "permanent": False}
         except Exception:
             return None
 

@@ -22,6 +22,10 @@ the run's owner identity (a user), never from an agent binding:
   fail closed.
 - ``cache`` → :data:`JdbcClient.redis` (the platform Redis), keys forced under
   the fixed ``wf:`` prefix (before the global ``prefix_key`` the wrapper adds).
+- ``http`` → one outbound HTTP request through the shared proxy manager
+  (``get_proxy_manager().request``): ``proxy`` picks the outbound route (empty =
+  direct, a proxy-pool id = that entry, ``$input.<key>`` = a proxy-typed input's
+  value). Same routing the channel providers use — no new credentials.
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ from loguru import logger
 
 from agent.workflow import (
     CACHE_KEY_PREFIX,
+    MAX_NODE_OUTPUT_CHARS,
     NodeExecutors,
     WorkflowContext,
 )
@@ -390,6 +395,18 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
         tab = str(params.get("tab") or "").strip()
         if tab:
             forward[_WEB_TAB_ARGS.get(method.lower(), fallback_tab_arg) or "tab"] = tab
+        # fill_credential 的凭据类型在 MCP 那一侧就叫 `kind`，但这个名字是引擎的
+        # **节点类型字段**（node_params 已把它剔除，永远进不了参数包）。图上的写法
+        # 是 `credential_kind`，在这里映射回 MCP 的 `kind`。值本身从不经过工作流：
+        # password 由扩展按 entryId 自己取，otp 走「服务端→扩展→DOM」，回执无明文。
+        if operation == "fill_credential":
+            cred_kind = str(params.get("credential_kind") or "").strip().lower()
+            if cred_kind not in ("otp", "password"):
+                raise RuntimeError(
+                    "web step fill_credential: credential_kind must be 'otp' or 'password' "
+                    "(the field 'kind' names the step type and cannot carry the credential kind)"
+                )
+            forward["kind"] = cred_kind
         result = await self._call_mcp(entry["service"], method, forward)
         if isinstance(result, dict):
             result.setdefault("operation", operation)
@@ -464,6 +481,11 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
 
         ``agent_id`` picks the agent (a number, or ``"any"``/empty = first
         enabled agent of the run's owner); ``max_turns`` bounds the loop.
+        ``model`` (optional) overrides the run's model — usually written as
+        ``$input.<key>`` so the launch method picks it (a ``model``-typed input,
+        a fixed literal, or a per-parameter value). The bridge reuses the
+        agent's own key (``fork(model=...)``), exactly like the scheduled-task
+        path — no new credentials are introduced.
         Unattended by design: there is no conversation to answer an approval
         card, so code_run/file_write inside the session fail closed (denied) —
         same picture as an unattended scheduled run. The SOP text should stick
@@ -475,11 +497,21 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
         agent_want = str(params.get("agent_id") or "").strip()
         agent_id = await self._pick_agent(agent_want)
         max_turns = int(params.get("max_turns") or 0) or None
+        model_want = str(params.get("model") or "").strip()
 
         from agent.agent_main import GenericAgent
 
         agent = GenericAgent(agent_id=agent_id) if agent_id else GenericAgent()
-        outputs = await agent.run_task(sop, max_turns=max_turns)
+        llm = None
+        if model_want:
+            # 只换模型、复用该 Agent 自己的 key（fork 的既有语义），失败不让整步崩：
+            # 桥建不起来时回落 Agent 主模型继续跑，并在输出里记一句。
+            try:
+                bridge = await agent._ensure_llm()
+                llm = bridge.fork(model=model_want)
+            except Exception as exc:  # noqa: BLE001 — 模型解析失败不该静默吞
+                logger.warning("[workflow] run_session model=%s 解析失败，回落主模型: %s", model_want, exc)
+        outputs = await agent.run_task(sop, max_turns=max_turns, llm=llm)
         return _session_result(outputs, agent_id)
 
     async def _pick_agent(self, want: str) -> int | None:
@@ -544,6 +576,90 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
             deleted = await redis.delete(redis_key)
             return {"status": "ok", "key": key, "deleted": bool(deleted)}
         raise RuntimeError(f"cache step: unsupported action {action!r}")
+
+    # ── select（分支取值：按 $item/上游值选一组常量）─────────────────────────
+
+    async def run_select(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """Pick the first case whose ``when`` holds, output its ``set`` object.
+
+        ``when`` is evaluated against the *raw* node cases (same as an edge
+        predicate — it references ``$item`` / ``$node.field`` and must not be
+        interpolated first), while the chosen ``set`` comes from the already
+        interpolated ``params`` so its values may carry ``$ref``s. No case
+        matches → ``default`` (validate_def requires a default whenever there
+        are cases). Used inside a foreach body to map the current element
+        (e.g. an account) to a chosen proxy id / browser id for downstream steps.
+        """
+        from agent.workflow import eval_predicate
+
+        cases_raw = node.get("cases") or []
+        cases_val = params.get("cases") or []
+        for i, case in enumerate(cases_raw):
+            when = str((case or {}).get("when") or "").strip()
+            try:
+                hit = eval_predicate(when, ctx) if when else True
+            except Exception as exc:  # noqa: BLE001 - 条件不可判定 = 不命中（与边 when 同口径）
+                logger.warning("[workflow] select case %d when not evaluable: %s", i, exc)
+                hit = False
+            if hit and i < len(cases_val):
+                return cases_val[i].get("set")
+        return params.get("default") or node.get("default") or {}
+
+    # ── http（发送请求，走代理池）────────────────────────────────────────────
+
+    async def run_http(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """One outbound HTTP request through the shared proxy manager.
+
+        ``proxy`` is the outbound route (already interpolated by the engine):
+        ``""`` = direct, a proxy-pool id = that entry, ``$input.<key>`` resolved
+        to a proxy-typed input's value = that entry. Exactly the routing the
+        channel providers use — no new credentials.
+
+        The response body/headers land in the node output as-is (downstream
+        steps and the AI may need them); the log line deliberately carries no
+        headers/body — only status and size.
+        """
+        url = str(params.get("url") or "").strip()
+        if not url:
+            raise RuntimeError("http step: url is required")
+        method = str(params.get("method") or "GET").strip().upper()
+        headers = params.get("headers")
+        if not isinstance(headers, dict) or not headers:
+            headers = None
+        body = params.get("body")
+        body_text = str(body) if body is not None else ""
+        timeout_s = int(params.get("timeout") or 0) or 60
+        proxy_id = str(params.get("proxy") or "").strip()
+
+        import aiohttp
+
+        from providers.proxy_manager import get_proxy_manager
+
+        manager = get_proxy_manager()
+        try:
+            resp = await manager.request(
+                url=url,
+                method=method,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout_s),
+                proxy_config_id=proxy_id,
+                data=body_text if body_text else None,
+            )
+        except Exception as exc:
+            # 网络层失败是节点数据（引擎标 failed），日志只带 status 不带原文——
+            # 上游 URL/代理认证可能就在异常文案里。
+            logger.warning("[workflow] http step failed status=exception type=%s", type(exc).__name__)
+            raise
+        async with resp:
+            text = await resp.text()
+            truncated = len(text) > MAX_NODE_OUTPUT_CHARS
+            return {
+                "status": resp.status,
+                "headers": dict(resp.headers) if resp.headers else {},
+                "body": text[:MAX_NODE_OUTPUT_CHARS],
+                "truncated": truncated,
+                "proxy": proxy_id or "direct",
+            }
 
 
 def _redis_json(value: Any) -> Any:

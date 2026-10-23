@@ -165,6 +165,26 @@ python3 script/auto_apple_sign.py
 > app 日志区也会打印每一步，手机上能对照看。连局域网地址时手机会弹「查找并连接本地
 > 网络上的设备」，**必须点允许**，否则流量被静默丢弃。
 
+### 5.1 扫描模式（一条安装、一次连接，探完所有地址 × 真实端口）
+
+不想「一个组合重装一次 app」时用 `-scan`：它**接受一条 app 连接后一直留着**，依次把
+每个候选地址交给 app 去连，连上了就在同一条管道上跑**真实的 RSD 握手**，最后打一张
+判定表。**失败的探测不会掉线**（老版本 app「失败即断开」也兼容：harness 会自动等它
+重拨）。端口**不写死**——优先用 app 机内 mDNS 发现的 `_remoted._tcp` 端口。
+
+```sh
+./harness -scan -listen :9999                 # 探 app 上报的所有地址 + 127.0.0.1
+./harness -scan -listen :9999 -host 10.31.0.195   # 只探你选定的那一个地址
+./harness -scan -listen :9999 -rsd-port 58783     # 端口已知时直接指定，不等 mDNS
+```
+
+关键行为：
+
+- **端口来源优先级**：`-rsd-port`（已知）→ app 机内 mDNS 上报的 `rsd_port` → 回退 58783。
+- **一条连接多个探测**：app 侧 v4 在**失败后保持连接**；只有**成功建立管道**才消耗连接，
+  之后 app 自动重拨，harness 重新 accept 继续探。
+- `-host` 就是「**探所有 IP，让你挨个选**」里的「选」：不填=全探，填=只探那一个。
+
 ### 想顺便探一下 V4 面
 
 服务器 harness 加 `-probe-pair` 再跑：
@@ -262,8 +282,10 @@ harness 一个二进制全搞定。**代价**：代码量大，且**没有真机
 | 现象 | 原因 / 处理 |
 |---|---|
 | harness 起不来，`bind: address already in use` | 9999 被占，换 `-listen :其它端口`，手机填同一个 |
-| 手机点连接没反应 | 服务器防火墙没放通 9999；或手机填的 IP 连不到服务器 |
-| V2 报 errno=61 | app 连不上本机 58783——可能 RSD 端口不是这个，试其它端口（先看 V3 是否给出端口） |
+| **手机点连接没反应（实测踩过）** | ① 服务器防火墙没放通 9999；② **Windows 上按程序放行的规则记的是 exe 的旧路径** —— 重新 `go build` 换了 exe 位置后规则就失配了，入站被默认阻止。改用**按端口放行**的规则（与路径无关）：`New-NetFirewallRule -DisplayName 'ios-device-proxy-harness-9999' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9999 -Profile Private,Public`；③ 手机填的 IP 连不到服务器 |
+| 手机填哪个服务器地址 | 填**手机能路由到的 PC 地址**。App 上报的地址列表里，`127.x`/`172.20.10.x`（热点网关）/公网蜂窝地址都不行；要选和服务器同网段的那个（实测 PC=10.31.2.46/16、手机=10.31.0.195，互 ping 通） |
+| V2 报 errno=61 | app 连不上本机 58783——**端口不要写死**：iOS 的 `remoted` 端口是 mDNS `_remoted._tcp` 广播出来的（go-ios 的 `discover.go` 就是靠它），实测只在**手机自己**的网段可见，PC 侧看不见 → 所以端口发现必须在 app 内做，App 通过 `{"rsd_port":N}` 回传 |
+| App 没上报 rsd_port | 机内 mDNS 没解析：检查**本地网络权限**是否允许（首次 browse 会弹框，必须点允许），以及设备是否真在广播 `_remoted._tcp` |
 | V2 报 errno=1/13 | 沙箱/权限拦——**核心结论**，如实记录 |
 | 构建报缺「iOS 平台组件」 | 在 Mac 上 `xcodebuild -downloadPlatform iOS`，再点节点详情「刷新标签」 |
 | 构建 step_failed 提到 xcodebuild | pbxproj 有问题，`cd ios-device-proxy && xcodegen generate` 重建 |

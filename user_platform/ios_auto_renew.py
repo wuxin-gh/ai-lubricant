@@ -140,6 +140,78 @@ async def _dispatch_renew(
     return job_id
 
 
+#: 设备在线时允许「插上即续」的状态：到期窗口 + 已过期。过期后插线也该自动救
+#: 回来，不等 6h 扫描、更不该只发通知让用户手动点（用户的诉求就是「每次连接
+#: 自动签名」）。
+_CONNECT_RENEW_STATES = ("renewal_due", "expired")
+
+
+def _short_wda_state(value: object) -> str:
+    """proto 全名 "IOS_WDA_STATE_READY" / 短名 "ready" → 小写短名。"""
+    raw = str(value or "").strip()
+    if raw.startswith("IOS_WDA_STATE_"):
+        raw = raw[len("IOS_WDA_STATE_"):]
+    return raw.lower()
+
+
+async def renew_on_connect(
+    resource: dict, ios_info: dict, *, now: datetime | None = None
+) -> bool:
+    """设备在线且签名到期/已过期 → 立即派发续签。返回是否派发成功。
+
+    由对账循环（每 30s）在设备 present 时调用——手机一插上就把续签跑掉，不
+    等 6h 扫描器。与扫描器共享同一道 12h 防风暴闸（``last_auto_renew_at``），
+    两条路径不会重复派发。
+
+    **预占闸**：先写 ``last_auto_renew_at`` 再派发。派发失败（会话过期/网络抖动/
+    Apple 限流）时不会每 30s 重投——否则失败会变成对 Apple 的高频轰炸，正撞
+    风控（-80045）。失败留给下一轮 12h 后或 6h 扫描器兜底。
+    """
+    import builtin_tool_store
+
+    now = now or datetime.now(timezone.utc)
+    if ios_info.get("auto_renew") is False:
+        return False
+    signing_profile_id = ios_info.get("signing_profile_id")
+    if not signing_profile_id:
+        return False
+    if ios_info.get("present") is not True:
+        return False
+    if _short_wda_state(ios_info.get("wda_state")) not in _CONNECT_RENEW_STATES:
+        return False
+    last_at = _parse_iso(ios_info.get("last_auto_renew_at") or "")
+    if last_at is not None and (now - last_at).total_seconds() < RENEW_GUARD_SECONDS:
+        return False
+    try:
+        resource_id = int(resource.get("id") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not resource_id:
+        return False
+
+    payload = dict(ios_info)
+    payload["last_auto_renew_at"] = now.isoformat()
+    try:
+        await builtin_tool_store.update_resource(resource_id, {"ios": payload})
+    except Exception:  # noqa: BLE001 — 预占闸写失败就不派发（防风暴优先）
+        logger.warning(
+            "[ios-auto-renew] connect pre-claim write failed resource=%s",
+            resource_id,
+            exc_info=True,
+        )
+        return False
+
+    job_id = await _dispatch_renew(
+        resource, payload, signing_profile_id=int(signing_profile_id)
+    )
+    if job_id:
+        logger.info(
+            "[ios-auto-renew] connect-triggered renew job=%s resource=%s udid=%s state=%s",
+            job_id, resource_id, ios_info.get("udid"), _short_wda_state(ios_info.get("wda_state")),
+        )
+    return bool(job_id)
+
+
 async def _notify_failure(
     resource: dict, ios_info: dict, *, error_code: str, message: str, retryable: bool
 ) -> None:

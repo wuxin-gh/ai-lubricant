@@ -758,6 +758,12 @@ async def catalog(
     fresh: bool = Query(False, description="保留参数：读取恒为本地 store，不再绕过出网缓存"),
     _: User = Depends(_require_admin),
 ) -> dict:
+    """管理端条目目录：只读本地 store（PG 真相源），绝不在请求线程出网拉 GitHub。
+
+    支持 ``q`` 关键字与 ``kind`` 类型过滤；保留 hidden（可逆隐藏），只剔物理删除的
+    deleted。store 尚未 bootstrap 完成时返回空目录——管理员点「刷新」或显式 resync
+    才会从仓库回填。附带 publish 计数（镜像进度）。
+    """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     import marketplace_store as store
@@ -779,6 +785,7 @@ async def catalog(
 
 @admin_router.get("/admin/items/{module}/{item}")
 async def get_item(module: str, item: str, _: User = Depends(_require_admin)) -> dict:
+    """读取单条 manifest（管理端视图）。只读本地 store，缺失直接 404，不现拉 GitHub。"""
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     safe = safe_item_id(item)
@@ -800,6 +807,10 @@ async def export(
     fresh: bool = Query(False, description="保留参数：读取恒为本地 store，不再绕过出网缓存"),
     _: User = Depends(_require_admin),
 ) -> dict:
+    """导出全部（或指定模块）条目的 index + manifest 快照，可用于备份或迁移导入。
+
+    只读本地 store；store 尚未 bootstrap 完成时各模块为空，不现拉 GitHub。
+    """
     import marketplace_store as store
 
     # 导出只读本地 store；store 尚未 bootstrap 完成时各模块为空，不现拉 GitHub。
@@ -1036,6 +1047,10 @@ async def start_channel_import_job(
 
 @admin_router.get("/admin/channels/import-jobs/{job_id}")
 async def get_channel_import_job(job_id: str, _: User = Depends(_require_admin)) -> dict:
+    """轮询渠道模板后台导入任务的进度（phase / per-item 状态）。
+
+    job 是内存态：不存在、已过期或服务重启过都返回 404。
+    """
     from . import channel_import_jobs
     job = channel_import_jobs.get_job(job_id)
     if job is None:
@@ -2492,6 +2507,12 @@ async def retry_server_upload_job(job_id: str, _: User = Depends(_require_admin)
 async def upsert(
     body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
+    """新建/更新一条市场条目（module + manifest）。
+
+    落 PG 编辑真相源：保存即生效（本进程消费端立即可见），GitHub 镜像由后台
+    publisher 异步推送，请求零出网、毫秒级返回。manifest 先过 schema 校验，
+    字段级错误一次全返回。
+    """
     module = str(body.get("module") or "")
     manifest = body.get("manifest") if isinstance(body.get("manifest"), dict) else body
     if not _valid_module(module):
@@ -2520,6 +2541,12 @@ async def upsert(
 
 @admin_router.post("/admin/import")
 async def import_data(body: dict = Body(...), _: User = Depends(_require_admin)) -> dict:
+    """批量导入条目（merge 或 replace 两种模式）。
+
+    merge：逐条 upsert，不动现有条目；replace：未在导入包里的现有条目物理删除。
+    每条先过 schema 校验，任一无效不写入并记字段级错误，其余照常写入。
+    落 PG 即生效，GitHub 镜像由 publisher 异步推送。
+    """
     mode = str(body.get("mode") or "merge")
     if mode not in ("merge", "replace"):
         raise HTTPException(status_code=400, detail="mode 必须是 merge 或 replace")
@@ -2579,6 +2606,10 @@ async def import_data(body: dict = Body(...), _: User = Depends(_require_admin))
 
 @admin_router.post("/admin/rebuild-index")
 async def rebuild_index(body: dict = Body(default={}), _: User = Depends(_require_admin)) -> dict:
+    """以 manifest 为准重算指定模块的全部索引行（summary 投影修复用）。
+
+    index/marker/发行投影由 publisher 异步镜像到仓库。
+    """
     module = str(body.get("module") or "")
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
@@ -2594,6 +2625,12 @@ async def rebuild_index(body: dict = Body(default={}), _: User = Depends(_requir
 async def delete_item(
     module: str, item: str, hard: bool = False, _: User = Depends(_require_admin)
 ) -> dict:
+    """删除一条市场条目：``hard=true`` 物理删除，``hard=false`` 软隐藏（可恢复）。
+
+    硬删前 manifest 进 publisher job payload，据它清理入仓二进制与 release manifest
+    （Gitee 免费仓 1GB，残留会顶满配额）；仓库镜像由 publisher 异步完成，本地
+    消费侧事务提交后立即可见新状态。
+    """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     safe = safe_item_id(item)
@@ -2878,6 +2915,10 @@ async def list_leaderboard_items(
     offset: int = 0,
     _: User = Depends(_require_admin),
 ) -> dict:
+    """榜单候选池列表：按板/状态/来源/目标模块/可安装性等条件过滤，附计数汇总。
+
+    同步与 agent 补全都只写草稿字段，没有任何自动发布路径——发布要人手动确认。
+    """
     import marketplace_leaderboard_store as store
 
     items = await store.list_items(

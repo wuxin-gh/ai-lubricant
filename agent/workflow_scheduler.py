@@ -83,6 +83,23 @@ _singleton: "WorkflowScheduler | None" = None
 _WF_JOB_PREFIX = "wf-"
 
 
+def _job_def_id(job_id: str) -> int | None:
+    """``wf-<def_id>-<trigger_id>`` → def_id；解析不出返回 None。
+
+    def_id 是纯数字且在第一段，所以按前缀后**第一个**分隔符切（trigger_id 无
+    破折号，历史实现用 rsplit 只是为了配对前缀，这里取整数值必须用 partition）。
+    """
+    if not job_id.startswith(_WF_JOB_PREFIX):
+        return None
+    head, sep, _tid = job_id[len(_WF_JOB_PREFIX):].partition("-")
+    if not sep:
+        return None
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
 def get_workflow_scheduler() -> "WorkflowScheduler":
     global _singleton
     if _singleton is None:
@@ -257,34 +274,66 @@ class WorkflowScheduler:
                 )
 
     async def reload_def(self, def_id: int) -> None:
-        """Re-register one def's triggers (after a save). Cheap: full scan is fine,
-        but scoping to one def keeps the common path O(triggers of one def)."""
+        """Re-register one workflow's triggers (after a save).
+
+        **家族寻址**：保存 = INSERT 新版本行（新 id），而全量 ``reload()`` 用的是
+        「家族最新行 id」给 job 命名。若这里按传入的（可能已过期的）def_id 命名，
+        同一个 cron 会同时挂着 ``wf-<旧id>-trig`` 与 ``wf-<新id>-trig`` 两个 job
+        =**定时重复触发**。所以：定义读最新版本、job 用最新行 id 命名、并清掉
+        同家族所有版本行 id 的旧 job。
+        """
         if not self._scheduler.running:
             return
         pool = getattr(PostgresClient, "pool", None)
         if not pool:
             return
+        _FAMILY_IDS = (
+            "SELECT d.id FROM workflow_defs d "
+            "JOIN (SELECT user_id, name FROM workflow_defs WHERE id=$1) f "
+            "ON d.user_id IS NOT DISTINCT FROM f.user_id AND d.name = f.name"
+        )
         async with pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT definition FROM workflow_defs WHERE id=$1", def_id)
+            latest = await conn.fetchrow(
+                "SELECT id, definition FROM workflow_defs WHERE id IN (" + _FAMILY_IDS + ") "
+                "ORDER BY version DESC LIMIT 1",
+                def_id,
+            )
+            family_ids = {int(r["id"]) for r in await conn.fetch(_FAMILY_IDS, def_id)}
+        family_ids.add(int(def_id))  # 锚点行已被删时也要能清掉它的残留 job
         wanted: dict[str, tuple[int, str, str]] = {}
-        if row is not None:
-            for t in _cron_triggers_of(row["definition"]):
-                wanted[f"{_WF_JOB_PREFIX}{def_id}-{t['id']}"] = (def_id, t["id"], t["cron"])
+        if latest is not None:
+            lid = int(latest["id"])
+            for t in _cron_triggers_of(latest["definition"]):
+                wanted[f"{_WF_JOB_PREFIX}{lid}-{t['id']}"] = (lid, t["id"], t["cron"])
         for job in list(self._scheduler.get_jobs()):
             if not job.id.startswith(_WF_JOB_PREFIX):
                 continue
-            if job.id.rsplit("-", 1)[0] == f"{_WF_JOB_PREFIX}{def_id}" and job.id not in wanted:
+            # 清掉「本家族任一版本行」名下的旧 job（含改名/停用/删掉的触发器）。
+            owner = _job_def_id(job.id)
+            if owner in family_ids and job.id not in wanted:
                 self._scheduler.remove_job(job.id)
         for job_id, (d, tid, cron) in wanted.items():
             await self._upsert_job(job_id, d, tid, cron)
 
     async def remove(self, def_id: int) -> None:
-        """Remove every job of one def (workflow deleted / all triggers off)."""
+        """Remove every job of one workflow (deleted / all triggers off) — **家族寻址**：
+        传入任一版本行 id，同家族所有版本行名下的 job 都清掉。"""
         if not self._scheduler.running:
             return
-        prefix = f"{_WF_JOB_PREFIX}{def_id}-"
+        pool = getattr(PostgresClient, "pool", None)
+        family_ids = {int(def_id)}
+        if pool:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT d.id FROM workflow_defs d "
+                    "JOIN (SELECT user_id, name FROM workflow_defs WHERE id=$1) f "
+                    "ON d.user_id IS NOT DISTINCT FROM f.user_id AND d.name = f.name",
+                    def_id,
+                )
+            family_ids.update(int(r["id"]) for r in rows)
         for job in list(self._scheduler.get_jobs()):
-            if job.id.startswith(prefix):
+            owner = _job_def_id(job.id)
+            if owner is not None and owner in family_ids:
                 self._scheduler.remove_job(job.id)
 
 

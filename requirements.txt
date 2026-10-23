@@ -65,3 +65,5 @@ clickhouse-connect>=0.8
 bcrypt>=4.0
 # Team OIDC login verifies ID Tokens against the issuer's JWKS.
 PyJWT[crypto]>=2.8
+# 需求文档导入：.docx → 富文本正文（testing_platform/surface/requirement_import.py）。
+python-docx>=1.1.0

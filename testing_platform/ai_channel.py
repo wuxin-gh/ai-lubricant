@@ -24,6 +24,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .quality.evidence import normalize_evidence_class
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,12 +34,37 @@ class AICapabilityError(RuntimeError):
 
 
 #: AI 判断步骤的默认系统提示——要求模型只回 JSON，便于机械裁定。
+#: verdict 四态（24 号文 Skill6 / skill-library-research R9）：
+#:   passed/failed = 产品结论；inconclusive = 证据不足以裁定；blocked = 环境/凭据/工具不可用。
+#:   ★inconclusive/blocked 不许写成 failed——工具故障不是产品失败（防假红）。
+#: 输出禁裸百分数置信度；reasoning 走三段式（observation→implication→risk）。
 _JUDGE_SYSTEM = (
     "You are a test assertion judge. Given a prompt (the assertion/question) and an "
     "expected outcome, decide whether the observed context satisfies it. Reply with a "
-    'single JSON object: {"passed": true|false, "reason": "<short reason>"}. '
-    "No prose outside the JSON."
+    'single JSON object: {"verdict": "passed|failed|inconclusive|blocked", '
+    '"observation": "<what the evidence shows>", "implication": "<why that matters>", '
+    '"risk": "<what could still be wrong / unverified>", '
+    '"evidence_class": "executed|static|inferred|claimed"}. '
+    "Use inconclusive when evidence is insufficient to decide, blocked when the "
+    "environment/credentials/tooling prevented the check — never fake a failed. "
+    "No confidence percentages. No prose outside the JSON."
 )
+
+#: verdict 归一：模型常见变体 → 规范四态。
+_VERDICT_ALIASES: dict[str, str] = {
+    "pass": "passed", "true": "passed", "success": "passed",
+    "fail": "failed", "false": "failed", "failure": "failed",
+    "unknown": "inconclusive", "unclear": "inconclusive", "skip": "inconclusive",
+    "error": "blocked", "env": "blocked", "unavailable": "blocked",
+}
+
+
+def _normalize_verdict(raw: Any) -> str:
+    """verdict 归一到四态；不认识的值保守落 inconclusive（不假装 passed/failed）。"""
+    v = str(raw or "").strip().lower()
+    if v in ("passed", "failed", "inconclusive", "blocked"):
+        return v
+    return _VERDICT_ALIASES.get(v, "inconclusive")
 
 
 @dataclass
@@ -125,26 +152,51 @@ class AICapability:
 
 
 def _parse_judge(content: str) -> dict[str, Any]:
-    """从模型输出里抽 {passed, reason}；解析不出 → passed=False（保守，不假装通过）。"""
+    """从模型输出里抽 {verdict, observation, implication, risk, evidence_class}。
+
+    四态 verdict（24 号文 Skill6）：passed/failed/inconclusive/blocked——
+    解析不出 → inconclusive（保守，不假装通过也不假装失败：工具故障≠产品失败）。
+    兼容旧二态输出（{"passed": true|false}）。
+    """
     text = (content or "").strip()
     # 去掉可能的 ```json 围栏
     if text.startswith("```"):
         text = text.strip("`")
         if text.lower().startswith("json"):
             text = text[4:]
+    data: Any = None
     try:
         data = json.loads(text)
-        if isinstance(data, dict):
-            return {
-                "passed": bool(data.get("passed")),
-                "reason": str(data.get("reason") or ""),
-            }
     except (ValueError, TypeError):
         pass
-    # 兜底：在文本里找 true/false 关键词（保守）
+    if isinstance(data, dict):
+        if "verdict" in data:
+            verdict = _normalize_verdict(data.get("verdict"))
+        elif "passed" in data:
+            # 旧二态兼容
+            verdict = "passed" if bool(data.get("passed")) else "failed"
+        else:
+            verdict = "inconclusive"
+        return {
+            "verdict": verdict,
+            "passed": verdict == "passed",  # 旧消费者兼容位
+            "observation": str(data.get("observation") or ""),
+            "implication": str(data.get("implication") or ""),
+            "risk": str(data.get("risk") or ""),
+            "evidence_class": normalize_evidence_class(data.get("evidence_class")),
+            "reason": str(data.get("reason") or data.get("observation") or ""),  # 旧键兼容
+        }
+    # 兜底：在文本里找 true/false 关键词（保守——找不到= inconclusive 非 failed）
     low = text.lower()
-    passed = '"passed": true' in low or "'passed': true" in low
-    return {"passed": passed, "reason": text[:200]}
+    if '"verdict": "passed"' in low or '"passed": true' in low or "'passed': true" in low:
+        return {"verdict": "passed", "passed": True, "observation": text[:200],
+                "implication": "", "risk": "", "evidence_class": None, "reason": text[:200]}
+    if '"verdict": "failed"' in low or '"passed": false' in low or "'passed': false" in low:
+        return {"verdict": "failed", "passed": False, "observation": text[:200],
+                "implication": "", "risk": "", "evidence_class": None, "reason": text[:200]}
+    return {"verdict": "inconclusive", "passed": False, "observation": text[:200],
+            "implication": "", "risk": "解析不出结构化判定", "evidence_class": None,
+            "reason": text[:200]}
 
 
 def _last_assistant_text(events: Any) -> str:

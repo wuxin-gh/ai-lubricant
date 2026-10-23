@@ -20,6 +20,8 @@ agent 可插拔（design §6.2）：平台不绑定任何具体 agent，任何�
 from __future__ import annotations
 
 from . import api, mcp, methods
+from . import gen_methods  # noqa: F401 — 门①②/进度方法（testpoint.confirm/proposal.list/genrun.get）
+from . import taskflow_methods  # noqa: F401 — 任务层 + 评论域（taskrun.* / comment.*，26 号文）
 from .mcp import PROTOCOL_VERSION, call_tool, list_tools, server_info
 from .methods import (
     METHOD_KINDS,

@@ -146,6 +146,11 @@ async def client_list_agents(
     x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
     authorization: str | None = Header(None),
 ) -> dict:
+    """面板可选 Agent 列表：该 CDP 客户端（经 grants）可操作的启用 Agent。
+
+    仅 mcp_runtime 经 X-Internal-Token 调用；客户端不存在/停用 → 401，
+    未授权任何 agent → 403。
+    """
     _require_internal(authorization, x_internal_token)
     client_id = (x_cdp_client_id or "").strip()
     await _require_chat_client(client_id)
@@ -475,6 +480,21 @@ async def _run_cdp_conversation_turn(
             )
             tools.set_file_write_approval(file_write_batch)
 
+            # 工作流定义写审批：与用户端 agent/api.py 同口径——create/update/delete
+            # 弹一张卡（图能执行 code_run/写文件/驱动浏览器，改图=授权持久自动化）。
+            # 读与运行态不经过它；无人值守入口不挂协调器 → fail closed。
+            from agent.workflow_approval import WorkflowApprovalBatch
+
+            workflow_batch = WorkflowApprovalBatch(
+                conversation_id=conv_id,
+                agent_id=int(agent_id or 0),
+                caller=client_owner,
+                emit=on_event,
+                timeout_seconds=int(getattr(config, "approval_timeout_seconds", 0) or 0),
+                auto_approve=is_auto,
+            )
+            tools.set_workflow_approval(workflow_batch)
+
             # code_run 审批协调器：与用户端 agent/api.py send_message 同口径。
             # Agent 级开关（agents.browser_code_run_enabled，默认关）没开时不挂
             # 协调器，code_run 直接 denied 并在文案里提示开启配置——开关的语义是
@@ -505,6 +525,7 @@ async def _run_cdp_conversation_turn(
                 if code_run_batch is not None:
                     await code_run_batch.prepare(tool_calls)
                 await file_write_batch.prepare(tool_calls)
+                await workflow_batch.prepare(tool_calls)
 
             # 注入 GA 的 L1 memory index / [Available Capabilities] / SOP 指引，
             # 与用户端 agent/api.py send_message 同口径——CDP 路径此前漏了，
@@ -1181,6 +1202,10 @@ async def client_abort_conversation(
     x_cdp_client_id: str | None = Header(None, alias="X-Cdp-Client-Id"),
     authorization: str | None = Header(None),
 ) -> dict:
+    """中止本会话正在运行的一轮 agent（协作式停止 + cancel）。
+
+    无活任务时对账残留 streaming 占位，返回 aborted=false。归属只校验 client_id。
+    """
     _require_ch()
 
     _require_internal(authorization, x_internal_token)

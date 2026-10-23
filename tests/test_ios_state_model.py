@@ -1,14 +1,16 @@
-"""iOS 状态模型收敛：初始化 4 态 + 在线轴，以及下发的在线门禁。
+"""iOS 状态模型收敛：初始化 5 态（两轴分离）+ 在线轴，以及下发的在线门禁。
 
-用户定的模型是**两个正交轴**，不是一条 7 态的链：
+用户定的模型是**正交轴**，不是一条 7 态的链（2026-10 状态机拆分定版）：
 
-    初始化状态：待初始化 / 初始化中 / 已初始化 / 初始化异常
+    初始化状态：待初始化 / 初始化中 / 已初始化·待控制 / 控制就绪 / 初始化异常
     在线状态：  在线 / 离线
 
-proto 的 wda_state 有 7 个值，且 RENEWAL_DUE/EXPIRED 并不是「第五、第六种初始化
-状态」——前者只是「已初始化」上的到期角标，后者是初始化异常的一种原因。收敛在
-服务端做一次（_init_state_from_wda_state），前后端都读归一值，避免两边各写一套
-switch 各自漂移。
+proto 的 wda_state 有 8 个值。INSTALLED（已初始化·待控制）= runner 已装、
+lockdown 级可装 ipa，但控制链路未连；READY（控制就绪）= 控制链路已连（节点
+deviceControlOn）。RENEWAL_DUE/EXPIRED 是「已初始化」上的到期角标（runner 起不
+来的原因），**不是初始化异常**——INSTALLED 是初始化轴终点，探测/到期只动控制轴，
+绝不退回「未初始化」。收敛在服务端做一次（_init_state_from_wda_state），前后端
+都读归一值，避免两边各写一套 switch 各自漂移。
 
 在线轴的定义是「go-ios 扫得到」（proto NodeIosDevice.present），刻意**不是**
 device_control_online：守护 WS 要 WDA 装好之后才起来，拿它当门禁会让第一次
@@ -40,14 +42,16 @@ if _proj not in sys.path:
         ("IOS_WDA_STATE_MISSING", "uninitialized"),
         ("IOS_WDA_STATE_PREPARING", "initializing"),
         ("preparing", "initializing"),
-        ("ready", "initialized"),
-        ("IOS_WDA_STATE_READY", "initialized"),
-        # renewal_due 不是独立初始化状态，仍是「已初始化」
-        ("renewal_due", "initialized"),
-        ("IOS_WDA_STATE_RENEWAL_DUE", "initialized"),
-        # expired 也不是独立状态，是「初始化异常」的一种原因
-        ("expired", "failed"),
-        ("IOS_WDA_STATE_EXPIRED", "failed"),
+        ("installed", "installed"),
+        ("IOS_WDA_STATE_INSTALLED", "installed"),
+        ("ready", "control_ready"),
+        ("IOS_WDA_STATE_READY", "control_ready"),
+        # renewal_due / expired 是「已初始化」上的到期角标（runner 起不来的原因），
+        # 不是初始化异常——绝不退回 failed（那会退回初始化轴）。
+        ("renewal_due", "installed"),
+        ("IOS_WDA_STATE_RENEWAL_DUE", "installed"),
+        ("expired", "installed"),
+        ("IOS_WDA_STATE_EXPIRED", "installed"),
         ("failed", "failed"),
         # 未知/空 → 待初始化（宁可让用户看到「待初始化」，也不要显示一个假状态）
         ("", "uninitialized"),
@@ -61,21 +65,23 @@ def test_init_state_normalization(wda_state, expected):
     assert _init_state_from_wda_state(wda_state) == expected
 
 
-def test_init_state_is_exactly_four_values():
-    """收敛后只能有 4 个值——多一个就说明有人在往里塞第五种状态。"""
+def test_init_state_is_exactly_five_values():
+    """收敛后只能有 5 个值（installed/control_ready 是 2026-10 拆分新增）。"""
     from user_platform.routes_builtin_tools import _INIT_STATE_BY_WDA_STATE
 
     assert set(_INIT_STATE_BY_WDA_STATE.values()) == {
         "uninitialized",
         "initializing",
-        "initialized",
+        "installed",
+        "control_ready",
         "failed",
     }
-    # proto 的 7 个 wda_state 每个都要有映射，漏一个会静默落到默认值。
+    # proto 的 8 个 wda_state 每个都要有映射，漏一个会静默落到默认值。
     assert set(_INIT_STATE_BY_WDA_STATE) == {
         "unspecified",
         "missing",
         "preparing",
+        "installed",
         "ready",
         "renewal_due",
         "expired",
@@ -156,16 +162,18 @@ def test_init_state_and_renewal_flag_written(merge):
     merge(resources, {"node-a": {"devices": [{"udid": "UDID-1", "device_id": "dev_X", "wda_state": "renewal_due"}]}})
 
     ios = resources[0]["ios"]
-    assert ios["init_state"] == "initialized"
+    assert ios["init_state"] == "installed"
     assert ios["renewal_due"] is True
 
 
-def test_init_state_failed_for_expired(merge):
+def test_init_state_installed_for_expired(merge):
+    """expired 是「已初始化」上的 runner 起不来原因，不是初始化失败。"""
     resources = [_ios_resource(36, "dev_X", "node-a")]
     merge(resources, {"node-a": {"devices": [{"udid": "UDID-1", "device_id": "dev_X", "wda_state": "expired"}]}})
 
     ios = resources[0]["ios"]
-    assert ios["init_state"] == "failed"
+    assert ios["init_state"] == "installed"
+    assert ios["control_ready"] is False
     assert ios["renewal_due"] is False
 
 

@@ -28,8 +28,8 @@ _NON_SPECS = {
 # 设备码渠道：迁移后必须同时保留 begin_device_flow + poll_device_flow（扫描器要调）。
 _DEVICE_FLOW_SPECS = {
     "atomcode.py", "atomcode_daemon.py", "autoclaw.py", "autoclaw_proxy.py",
-    "codearts_code_channel.py", "codebuddy.py", "codebuddy_code_channel_cn.py",
-    "codebuddy_code_channel_intl.py", "codebuddy_code_channel_intl_v2.py",
+    "catpaw_code_channel.py",
+    "codearts_code_channel.py", "codebuddy_code_channel.py",
     "copilot.py", "device_auth_code_channel.py", "inscode_code_channel.py",
     "joycode.py", "qoderwork.py", "zcode.py",
 }

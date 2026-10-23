@@ -15,6 +15,7 @@ MCP（:mod:`testing_platform.surface.mcp`）与 HTTP 接口
   ``run.execute`` → :mod:`testing_platform.engine`（确定性执行）；
   ``report.*`` → :mod:`testing_platform.reports`；
   ``bug.create`` / ``bug.root_cause`` / ``bug.list`` → :mod:`testing_platform.defects`；
+  ``strategy.*`` → :mod:`testing_platform.strategy`（策略 CRUD + 勾选 + 分配 + 结果）；
   ``workflow.*`` → :mod:`testing_platform.workflow`（定义 + 运行记录 + 契约门）；
   ``tool.list`` → 引擎工具注册表。
 * **未实现的方法不注册**（下方 "待实现" 清单），调用方看到的就是真实能力边界。
@@ -68,6 +69,13 @@ from loguru import logger
 from ..assets import (
     AssetNotFoundError,
     AssetValidationError,
+    API_BODY_TYPES,
+    API_EDITABLE_FIELDS,
+    API_METHODS,
+    API_PROTOCOLS,
+    API_SOURCES,
+    API_SOURCE_FORMATS,
+    API_STATUSES,
     CASE_EDITABLE_FIELDS,
     CASE_STATUSES,
     CUSTOM_TOOL_SCOPES,
@@ -83,25 +91,61 @@ from ..assets import (
     TRANSPORT_EDITABLE_FIELDS,
     TRANSPORT_KINDS,
     TRANSPORT_STATUSES,
+    create_api,
+    create_folder,
+    create_import_job,
+    delete_api,
+    delete_folder,
+    delete_import_job,
+    get_api,
+    get_folder,
+    get_import_job,
+    link_api_case,
+    link_api_scenario,
+    list_apis,
+    list_api_cases,
+    list_api_scenarios,
+    list_case_apis,
+    list_scenario_apis,
+    list_folders,
+    list_import_jobs,
+    move_api,
+    unlink_api_case,
+    unlink_api_scenario,
+    update_api,
+    update_folder,
+    update_import_job,
+    # 统一目录（mc_test_catalog）
+    CATALOG_TYPES,
+    create_catalog,
+    delete_catalog,
+    get_catalog,
+    list_catalogs,
+    update_catalog,
     create_case,
     create_custom_tool,
     create_dataset,
+    delete_dataset,
     create_env_variable,
     create_environment,
     create_method,
     create_method_module,
     create_requirement,
+    add_requirement_attachment,
     create_scenario,
     create_steps,
     create_tag,
     create_transport,
     delete_env_variable,
     delete_environment,
+    delete_method_module,
     delete_requirement,
+    delete_requirement_attachment,
     delete_transport,
     get_case,
     get_env_chain_documents,
     get_environment,
+    get_method_module,
     get_requirement,
     get_scenario_full,
     get_transport,
@@ -109,17 +153,23 @@ from ..assets import (
     list_case_scenarios_full,
     list_case_tags,
     list_cases,
+    list_changes,
+    list_class_methods,
     list_custom_tools,
     list_datasets,
     list_env_variables,
     list_environments,
+    list_method_classes,
     list_method_modules,
     list_methods,
+    list_requirement_attachments,
     list_requirements,
     list_scenarios,
     list_tags,
     list_transports,
     resolve_environment_vars,
+    resolve_method_module,
+    sync_methods_from_source,
     tag_case,
     unlink_case_scenario,
     update_case,
@@ -127,18 +177,35 @@ from ..assets import (
     update_dataset,
     update_env_variable,
     update_environment,
+    update_method_module,
     update_requirement,
     update_scenario,
     update_transport,
 )
 from ..defects import (
+    BUG_ACTIONS,
+    BUG_BROWSER_LIST,
+    BUG_FOUND_INS,
+    BUG_OS_LIST,
+    BUG_PRIORITIES,
+    BUG_RESOLUTIONS,
+    BUG_SEVERITIES,
+    BUG_STATUSES,
+    BUG_STATUS_LABELS,
+    BUG_TYPES,
     FAILURE_KINDS,
+    BugFieldRequiredError,
+    BugTransitionNotAllowedError,
     DefectValidationError,
     RootCauseEvidenceRequiredError,
+    apply_bug_action,
     attach_root_cause,
     create_bug_from_failure,
+    delete_bug,
     get_bug,
+    list_bug_log,
     list_bugs,
+    update_bug,
 )
 from ..engine import (
     ExecutionContext,
@@ -222,6 +289,13 @@ from ..reports import (
     generate_report,
     get_report,
     list_reports,
+)
+from ..strategy import (
+    STRATEGY_CASE_RESULTS,
+    STRATEGY_EXEC_MODES,
+    STRATEGY_STATUSES,
+    STRATEGY_TYPES,
+    StrategyNotFoundError,
 )
 from ..tasks import (
     RUN_STATUSES,
@@ -389,6 +463,14 @@ def _translate_error(exc: BaseException) -> MethodError:
         return MethodError(str(exc), code=exc.code, details=exc.details)
     if isinstance(exc, QuestionBlockingError):
         # 阻塞门：实体被 open 疑问阻塞（自带 code=question_blocking + details）
+        return MethodError(str(exc), code=exc.code, details=exc.details)
+    if isinstance(exc, BugTransitionNotAllowedError):
+        # 动作守卫未过（自带 code + allowed_actions）——**须在通用 DefectValidationError
+        # 分支之前认领**，否则被塌缩成 invalid_request，前端拿不到可执行动作
+        return MethodError(str(exc), code=exc.code, details=exc.details)
+    if isinstance(exc, BugFieldRequiredError):
+        # 条件必填未满足（resolve 必填 resolution；fixed→resolved_build；
+        # duplicate→duplicate_bug_id）——同样须抢在通用分支之前
         return MethodError(str(exc), code=exc.code, details=exc.details)
     if isinstance(exc, DefectValidationError):  # ValueError 子类，缺陷入参不合法
         return MethodError(str(exc), code="invalid_request")
@@ -560,6 +642,16 @@ def _uuid_of(value: Any, *, field_name: str) -> _uuid.UUID:
         raise MethodParamError(
             f"{field_name} 不是合法 UUID：{value!r}", details={"field": field_name}
         ) from exc
+
+
+def _normalize_bug_status(value: Any) -> str:
+    """缺陷状态入参归一（``fixed`` 别名 → ``resolved``）；非法值抛 MethodParamError。"""
+    from ..defects.service import _normalize_status
+
+    try:
+        return _normalize_status(value) or "open"
+    except DefectValidationError as exc:
+        raise MethodParamError(str(exc)) from exc
 
 
 # ════════════════════════════════════════════════════════════════
@@ -758,14 +850,18 @@ async def script_validate(params: Mapping[str, Any]) -> ValidationResult:
         "properties": {
             "project_id": {"type": "string"},
             "title": {"type": "string"},
-            "description": {"type": "string"},
+            "description": {"type": "string", "description": "纯文本描述（content 非空时由后端派生覆盖）"},
+            "content": {"type": "object", "description": "富文本正文（Tiptap/ProseMirror 文档 JSON）"},
+            "mindmap": {"type": "object", "description": "思维导图树 {root:{id,text,children:[]}}"},
             "acceptance_criteria": {"type": "array", "description": "[{text}] 验收标准（可测判据）"},
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
-            "module": {"type": "string", "description": "功能模块（分组维度）"},
+            "module": {"type": "string", "description": "功能模块（业务标签，非分组）"},
+            "folder_id": {"type": "string", "description": "归属目录 UUID（mc_test_catalog type=requirement）"},
             "version_id": {"type": "string", "description": "归属版本 UUID"},
             "origin": {"type": "string", "enum": ["manual", "from_doc", "from_import"]},
             "source_ref": {"type": "object", "description": "溯源 {raw_id?, doc?, locator?}"},
             "status": {"type": "string", "enum": ["draft", "active", "deprecated", "archived"]},
+            "elements": {"type": "object", "description": "九要素结构化 {business_rules, background, related_conflicts, related_history, users, constraints, unknown_items[]}"},
             "created_by": {"type": "string"},
         },
         "required": ["project_id", "title"],
@@ -777,13 +873,17 @@ async def requirement_create(params: Mapping[str, Any]) -> dict:
         project_id=params["project_id"],
         title=params["title"],
         description=params.get("description"),
+        content=params.get("content"),
+        mindmap=params.get("mindmap"),
         acceptance_criteria=params.get("acceptance_criteria"),
         priority=params.get("priority"),
         module=params.get("module"),
+        folder_id=params.get("folder_id"),
         version_id=params.get("version_id"),
         origin=params.get("origin", "manual"),
         source_ref=params.get("source_ref"),
         status=params.get("status", "draft"),
+        elements=params.get("elements"),
         created_by=params.get("created_by"),
     )
     return _requirement_document(row)
@@ -838,13 +938,17 @@ async def requirement_get(params: Mapping[str, Any]) -> dict:
             "change_reason": {"type": "string"},
             "title": {"type": "string"},
             "description": {"type": "string"},
+            "content": {"type": "object", "description": "富文本正文（Tiptap/ProseMirror 文档 JSON）"},
+            "mindmap": {"type": "object", "description": "思维导图树 {root:{id,text,children:[]}}"},
             "acceptance_criteria": {"type": "array"},
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
             "module": {"type": "string"},
+            "folder_id": {"type": "string", "description": "归属目录 UUID（置空传 null 归根）"},
             "version_id": {"type": "string"},
             "origin": {"type": "string", "enum": ["manual", "from_doc", "from_import"]},
             "source_ref": {"type": "object"},
             "status": {"type": "string", "enum": ["draft", "active", "deprecated", "archived"]},
+            "elements": {"type": "object", "description": "九要素结构化（26 号文 §2.1）"},
         },
         "required": ["requirement_id"],
     },
@@ -928,6 +1032,75 @@ async def requirement_trace(params: Mapping[str, Any]) -> dict:
     }
 
 
+# ── requirement.attachment.* —— 需求附件（需求 = 文档：Word/导图/图片/文件）──
+@register_method(
+    "requirement.attachment.list",
+    kind="read",
+    description="列需求附件（按创建时间）。文件本体在 OSS，本表只存 URL 与元数据。",
+    params_schema={
+        "type": "object",
+        "properties": {"requirement_id": {"type": "string"}},
+        "required": ["requirement_id"],
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def requirement_attachment_list(params: Mapping[str, Any]) -> dict:
+    rows = await list_requirement_attachments(params["requirement_id"])
+    return {"items": [_attachment_document(r) for r in rows], "count": len(rows)}
+
+
+@register_method(
+    "requirement.attachment.add",
+    kind="write",
+    description="给需求挂附件（url 由浏览器直传 OSS 得到，本方法只落元数据）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "requirement_id": {"type": "string"},
+            "name": {"type": "string"},
+            "url": {"type": "string"},
+            "mime_type": {"type": "string"},
+            "size_bytes": {"type": "integer"},
+            "kind": {"type": "string", "enum": ["file", "image", "docx", "xmind"]},
+            "source_ref": {"type": "object"},
+            "uploaded_by": {"type": "string"},
+        },
+        "required": ["requirement_id", "name", "url"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def requirement_attachment_add(params: Mapping[str, Any]) -> dict:
+    row = await add_requirement_attachment(
+        requirement_id=params["requirement_id"],
+        name=params["name"],
+        url=params["url"],
+        mime_type=params.get("mime_type"),
+        size_bytes=params.get("size_bytes"),
+        kind=params.get("kind", "file"),
+        source_ref=params.get("source_ref"),
+        uploaded_by=params.get("uploaded_by"),
+    )
+    return {"item": _attachment_document(row)}
+
+
+@register_method(
+    "requirement.attachment.delete",
+    kind="write",
+    description="删需求附件（只删本表行，OSS 对象不动）。",
+    params_schema={
+        "type": "object",
+        "properties": {"attachment_id": {"type": "string"}},
+        "required": ["attachment_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def requirement_attachment_delete(params: Mapping[str, Any]) -> dict:
+    await delete_requirement_attachment(
+        _uuid_of(params["attachment_id"], field_name="attachment_id")
+    )
+    return {"deleted": True}
+
+
 # ── case.create —— 建用例（写，过确认门）────────────────────────
 @register_method(
     "case.create",
@@ -945,14 +1118,18 @@ async def requirement_trace(params: Mapping[str, Any]) -> dict:
             },
             "created_by": {"type": "string", "description": "设计者 UUID（= 责任人）"},
             "intent": {"type": "string", "description": "描述/意图：一句话测什么"},
-            "preconditions": {"type": "object"},
+            "preconditions": {
+                "type": ["array", "object"],
+                "description": "前置条件（字符串列表，一行一条；旧 dict 兼容，归一为 list）",
+                "items": {"type": "string"},
+            },
             "expected": {"type": "object", "description": "业务预期（断言判定依据）"},
             "steps": {
                 "type": "array",
                 "description": "测试步骤说明（业务视角，非可执行）：[{seq, action, expected}]",
                 "items": {"type": "object"},
             },
-            "dataset_id": {"type": "string"},
+            "dataset_id": {"type": "string", "description": "测试数据 → mc_test_dataset（可空，按场景实际需要）"},
             "confirm_ref": {"type": "object", "description": "确认依据（question_id/文档/调试记录）"},
             "origin": {
                 "type": "string",
@@ -962,6 +1139,7 @@ async def requirement_trace(params: Mapping[str, Any]) -> dict:
             "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
             "module": {"type": "string", "description": "所属模块（分组维度，design §20.1）"},
             "feature": {"type": "string", "description": "功能点"},
+            "folder_id": {"type": "string", "description": "归属目录 → mc_test_catalog(type=case)"},
             "version_id": {"type": "string", "description": "关联版本 UUID（用例按版本过滤）"},
             "requirement_id": {"type": "string", "description": "关联需求 UUID（挂到需求，主脊）"},
             "test_type": {
@@ -970,7 +1148,18 @@ async def requirement_trace(params: Mapping[str, Any]) -> dict:
                     "functional", "api", "ui", "ai", "performance", "exception", "security",
                     "smoke", "boundary", "permission", "compatibility",
                 ],
-                "description": "类型：功能/接口/UI/AI/性能/异常/安全（旧口径值保留兼容）",
+                "description": "类型（旧单值，保留兼容；新前端写 test_types）",
+            },
+            "test_types": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "functional", "api", "ui", "ai", "performance", "exception", "security",
+                        "smoke", "boundary", "permission", "compatibility",
+                    ],
+                },
+                "description": "类型（多值；逐项枚举校验）",
             },
             "automation_status": {
                 "type": "string",
@@ -1002,9 +1191,11 @@ async def case_create(params: Mapping[str, Any]) -> dict:
         priority=params.get("priority"),
         module=params.get("module"),
         feature=params.get("feature"),
+        folder_id=params.get("folder_id"),
         version_id=params.get("version_id"),
         requirement_id=params.get("requirement_id"),
         test_type=params.get("test_type"),
+        test_types=params.get("test_types"),
         automation_status=params.get("automation_status", "not_automated"),
         status=params.get("status", "draft"),
     )
@@ -1018,7 +1209,8 @@ def _case_document(case: Any) -> dict:
         "project_id": str(case.project_id),
         "title": case.title,
         "intent": case.intent,
-        "preconditions": dict(case.preconditions or {}),
+        # 前置条件存字符串列表（一行一条；旧 dict 行由归一层兜住 → 这里也吐 list）
+        "preconditions": _clean_case_preconditions(getattr(case, "preconditions", None)),
         "expected": dict(case.expected or {}),
         "steps": list(case.steps or []),
         "confirm_source": case.confirm_source,
@@ -1027,13 +1219,40 @@ def _case_document(case: Any) -> dict:
         "priority": case.priority,
         "module": case.module,
         "feature": case.feature,
+        # 测试数据（→ mc_test_dataset；数据区选中即回填，之前 document 漏了这一列）
+        "dataset_id": str(case.dataset_id) if getattr(case, "dataset_id", None) else None,
         "version_id": str(case.version_id) if case.version_id else None,
         "requirement_id": str(case.requirement_id) if case.requirement_id else None,
+        # 归属目录（→ mc_test_catalog type=case；裸 UUID）
+        "folder_id": str(case.folder_id) if getattr(case, "folder_id", None) else None,
         "test_type": case.test_type,
+        # 多值类型：读侧 coalesce（旧单值 test_type 补位）——前端也做同样兜底
+        "test_types": _coalesce_test_types(case),
+        "slot_key": getattr(case, "slot_key", None),
         "automation_status": case.automation_status,
         "status": case.status,
         "version": case.version,
+        # ── 生成环节三列（25 号文 v4.1 §2.1；P2 UI 徽章数据源）────────
+        "surface": getattr(case, "surface", None),
+        "testpoint_id": str(case.testpoint_id) if getattr(case, "testpoint_id", None) else None,
+        # 探索门状态（§环节7：未探索/已探索/探索失败；未过门不进波次）
+        "verified_by_run": getattr(case, "verified_by_run", None),
+        # 风格锚标记（§环节11：confirm_ref.golden，不新增列）
+        "golden": bool((dict(case.confirm_ref or {})).get("golden")),
     }
+
+
+def _coalesce_test_types(case: Any) -> list[str]:
+    """``test_types``（新多值列）与 ``test_type``（旧单值列）合并——空数组回退旧值。"""
+    types = getattr(case, "test_types", None) or []
+    if types:
+        return list(types)
+    legacy = getattr(case, "test_type", None)
+    return [legacy] if legacy else []
+
+
+# 前置条件归一（service 层私有 helper；供 document 兼容旧 dict 行）
+from ..assets.service import _clean_case_preconditions  # noqa: E402
 
 
 # ── case.update —— 改用例（写，变更门强制）──────────────────────
@@ -1050,10 +1269,14 @@ def _case_document(case: Any) -> dict:
             "rollback_ref": {"description": "可回滚依据"},
             "title": {"type": "string"},
             "intent": {"type": "string"},
-            "preconditions": {"type": "object"},
+            "preconditions": {
+                "type": ["array", "object"],
+                "description": "前置条件（字符串列表；旧 dict 兼容）",
+                "items": {"type": "string"},
+            },
             "expected": {"type": "object"},
             "steps": {"type": "array", "description": "测试步骤说明 [{seq, action, expected}]"},
-            "dataset_id": {"type": "string"},
+            "dataset_id": {"type": "string", "description": "测试数据 → mc_test_dataset（可空）"},
             "confirm_source": {"type": "string", "enum": ["debug", "doc", "user_confirm"]},
             "confirm_ref": {"type": "object"},
             "origin": {
@@ -1068,8 +1291,20 @@ def _case_document(case: Any) -> dict:
                     "smoke", "boundary", "permission", "compatibility",
                 ],
             },
+            "test_types": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "functional", "api", "ui", "ai", "performance", "exception", "security",
+                        "smoke", "boundary", "permission", "compatibility",
+                    ],
+                },
+                "description": "类型（多值；逐项枚举校验）",
+            },
             "module": {"type": "string"},
             "feature": {"type": "string"},
+            "folder_id": {"type": "string", "description": "归属目录 → mc_test_catalog(type=case)"},
             "version_id": {"type": "string", "description": "关联版本 UUID（用例按版本过滤）"},
             "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
             "automation_status": {
@@ -1118,6 +1353,7 @@ async def case_update(params: Mapping[str, Any]) -> dict:
             "env_id": {"type": "string"},
             "version_id": {"type": "string", "description": "关联版本 UUID"},
             "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
+            "folder_id": {"type": "string", "description": "归属目录 → mc_test_catalog(type=scenario)"},
             "local_vars": {"type": "object"},
             "flow": {"type": "object"},
             "exec_mode": {
@@ -1146,6 +1382,7 @@ async def scenario_create(params: Mapping[str, Any]) -> dict:
         env_id=params.get("env_id"),
         version_id=params.get("version_id"),
         requirement_id=params.get("requirement_id"),
+        folder_id=params.get("folder_id"),
         local_vars=params.get("local_vars"),
         flow=params.get("flow"),
         status=params.get("status", "draft"),
@@ -1206,10 +1443,13 @@ async def run_execute(params: Mapping[str, Any]) -> dict:
     """构造 ``ScenarioExecutor``（PG 场景加载器）执行并返回 ``ScenarioResult`` 文档。
 
     含 AI/agent 步骤时，用 ``api_key_id`` 解析出网关明文 key，构造
-    :class:`~testing_platform.engine.ai.AICapability` 注入 ``ctx.ai``。
+    :class:`~testing_platform.engine.ai.AICapability` 注入 ``ctx.ai``；
+    含 script 步骤时，注入方法脚本通道 ``ctx.methods``（加载方法库类源码，
+    同作用域全部类编译进同一命名空间支持类间互调）。
     """
     from ..assets import PgScenarioLoader
     from ..ai_channel import AICapability
+    from ..method_channel import MethodCapability
 
     executor = ScenarioExecutor(PgScenarioLoader(), envs=params.get("envs") or [])
     ctx = ExecutionContext()
@@ -1232,8 +1472,183 @@ async def run_execute(params: Mapping[str, Any]) -> dict:
             api_key_name=key_name,
         )
 
+    # 方法脚本通道：方法类总可以加载（空库只是调用时报可读错）——始终注入。
+    ctx.methods = MethodCapability(loader=_make_method_loader(params["scenario_id"]))
+    # 调用占位符 {{Class.method(a: local.x)}}：把同一通道挂到解析器（执行器/工具共用）。
+    ctx.resolver.method_caller = ctx.methods.call
+
     result = await executor.execute(params["scenario_id"], ctx)
     return result.to_dict()
+
+
+# ── run.execute_waves —— run 级波次编排执行（执行，§环节8）────────
+@register_method(
+    "run.execute_waves",
+    kind="execute",
+    description="**run 级执行编排**（§环节8「按策略跑，出可信结果」）：选例四闸"
+                "（探索门→A/B/C 波次→flaky 隔离区→并行准入）→ 逐波真跑（冒烟硬挂"
+                "停后波；env_flaky 退避重试×N，断言失败/product_bug 不重试）→ "
+                "结果四态（过/挂/判不了/没裁）+ run.summary。每场景真跑引擎并落"
+                " ``mc_test_run_scenario``/``mc_test_step_result``（PgResultWriter）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "run_id": {"type": "string", "description": "gen run UUID（run_task 产出；落结果挂它）"},
+            "cases": {
+                "type": "array",
+                "description": "候选用例行 [{case_id, scenario_id, batch_tier?, "
+                               "verified_by_run?, resource?, data_scope?}]；缺省由 "
+                               "run.scenario_ids 自动展开（全部视为已探索）",
+            },
+            "require_explored": {"type": "boolean", "default": False,
+                                 "description": "探索门闸（未过门不进波次；缺省关——"
+                                 "存量 run 的场景无 verified 概念）"},
+            "envs": {"type": "array"},
+            "exec_mode": {"type": "string", "enum": ["script_only", "hybrid", "ai_only"]},
+            "api_key_id": {"type": "integer"},
+            "model": {"type": "string"},
+            "caller": {"type": "string"},
+            "retry_attempt_cap": {"type": "integer",
+                                  "description": "单场景重试轮总闸（缺省 2）"},
+        },
+        "required": ["run_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"summary": {"type": "object"}, "wave_gates": {"type": "array"}},
+    },
+)
+async def run_execute_waves(params: Mapping[str, Any]) -> dict:
+    """run 级波次执行：select_runners 四闸 → run_waves 逐波 → run.summary 落库。"""
+    from ..engine import run_orchestrator as _ro
+    from ..engine.executor import ExecutionContext, PgResultWriter, ScenarioExecutor
+    from ..tasks import get_run
+    from ..tasks.models import TestRun
+    from ..tasks.service import list_run_scenarios
+
+    run = await get_run(_uuid_of(params["run_id"], field_name="run_id"))
+
+    # ── 候选集：显式 cases 优先；缺省从 run.scenario_ids 展开（不挂用例的老任务）──
+    cases = list(params.get("cases") or [])
+    if not cases:
+        cases = [
+            {"case_id": f"run:{run.id}:scn:{sid}", "scenario_id": str(sid),
+             "verified_by_run": "explored"}
+            for sid in (run.scenario_ids or [])
+        ]
+    if not cases:
+        raise MethodError("无候选场景（run.scenario_ids 空且未传 cases）",
+                          code="invalid_params")
+
+    # ── 选例四闸 ──
+    selection = _ro.select_runners(
+        cases, require_explored=bool(params.get("require_explored", False)),
+    )
+
+    # ── 单场景执行（真引擎 + PgResultWriter 落结果）──
+    from ..assets import PgScenarioLoader
+
+    exec_mode = str(params.get("exec_mode") or "script_only")
+    writer = PgResultWriter(run_id=run.id)
+    executor = ScenarioExecutor(PgScenarioLoader(), result_writer=writer,
+                                 envs=list(params.get("envs") or []))
+
+    api_key_id = params.get("api_key_id")
+    ai = None
+    api_key_name = None
+    if api_key_id:
+        api_key, api_key_name = await _resolve_run_ai_key(api_key_id, params.get("caller"))
+        from ..ai_channel import AICapability
+
+        ai = AICapability(
+            api_key=api_key,
+            model=str(params.get("model") or "claude-haiku-4-5-20251001"),
+            caller=params.get("caller"),
+            api_key_name=api_key_name,
+        )
+    from ..method_channel import MethodCapability
+
+    async def _execute(scenario_id: Any, _kwargs: Mapping[str, Any]) -> dict:
+        ctx = ExecutionContext()
+        ctx.exec_mode = exec_mode
+        if ai is not None:
+            ctx.ai = ai
+        ctx.methods = MethodCapability(loader=_make_method_loader(scenario_id))
+        ctx.resolver.method_caller = ctx.methods.call
+        result = await executor.execute(scenario_id, ctx)
+        return result.to_dict()
+
+    # ── 逐波执行 ──
+    out = await _ro.run_waves(
+        selection,
+        execute_fn=_execute,
+        exec_kwargs={"envs": params.get("envs") or []},
+        retry_attempt_cap=int(params.get("retry_attempt_cap") or 2),
+    )
+
+    # ── 波次派生 failure_kind 回写（引擎 writer 落 status 不落 kind——§环节8
+    # 失败四分类由编排层按重试/环境信号推导后补齐，四态徽章数据源）──
+    from ..tasks.models import TestRunScenario
+
+    kind_by_scenario = {
+        str(r.get("scenario_id")): r.get("failure_kind")
+        for r in out["results"] if r.get("failure_kind") and not r.get("retry_of")
+    }
+    if kind_by_scenario:
+        for row in await list_run_scenarios(run.id):
+            fk = kind_by_scenario.get(str(row.scenario_id))
+            if fk and row.failure_kind != fk:
+                await TestRunScenario.filter(id=row.id).update(failure_kind=fk)
+
+    # ── run 收尾：status=done + summary 落库（执行编排是 run 生命周期的生产者）。
+    # summary = 四态计数 + 波次闸门/拦截/隔离明细全量落库——执行页只读 run 行
+    # 就能渲染波次时间线，不再回查编排返回。──
+    run_summary = {
+        **out["summary"],
+        "wave_gates": out["wave_gates"],
+        "held_out": selection.get("held_out") or [],
+        "quarantined": selection.get("quarantined") or [],
+        "skipped_retry": out["skipped_retry"],
+    }
+    await TestRun.filter(id=run.id).update(status="done", summary=run_summary)
+    run_row = await get_run(run.id)
+    scenarios = await list_run_scenarios(run.id)
+    out["run"] = {"id": str(run_row.id), "status": run_row.status,
+                  "scenario_rows": len(scenarios)}
+    out["summary"] = run_summary
+    return {
+        "summary": out["summary"],
+        "wave_gates": out["wave_gates"],
+        "held_out": selection.get("held_out"),
+        "quarantined": selection.get("quarantined"),
+        "flaky_ledger": out["flaky_ledger"],
+        "skipped_retry": out["skipped_retry"],
+        "run": out["run"],
+    }
+
+
+def _make_method_loader(scenario_id: Any):
+    """构造方法类加载器：绑场景所属项目，拉该作用域全部 active/verified 类源码。
+
+    DB 只在这里访问（surface 层）；engine / method_channel 都不碰 DB。
+    """
+    from ..assets import list_method_modules
+    from ..assets.service import get_scenario
+
+    async def _load() -> list[tuple[str, str, int]]:
+        try:
+            scenario = await get_scenario(scenario_id)
+            pid = scenario.project_id
+        except Exception:  # 场景读不到 → 只兜底全局类（method_ref 指全局类仍可用）
+            pid = None
+        rows = await list_method_modules(pid)  # 给 pid → 本项目 + 全局；None → 只全局
+        return [
+            (row.code, row.source or "", int(row.version or 1))
+            for row in rows
+            if row.status in ("active", "verified")
+        ]
+
+    return _load
 
 
 async def _resolve_run_ai_key(api_key_id: Any, caller: Any) -> tuple[str, str]:
@@ -1305,6 +1720,7 @@ def _scenario_document(scenario: Any) -> dict:
         "version": scenario.version,
         "version_id": str(scenario.version_id) if scenario.version_id else None,
         "requirement_id": str(scenario.requirement_id) if scenario.requirement_id else None,
+        "folder_id": str(scenario.folder_id) if getattr(scenario, "folder_id", None) else None,
     }
 
 
@@ -1317,16 +1733,44 @@ def _requirement_document(row: Any) -> dict:
         "version_id": str(row.version_id) if row.version_id else None,
         "title": row.title,
         "description": row.description,
+        "content": dict(row.content or {}),
+        "mindmap": dict(row.mindmap or {}),
         "acceptance_criteria": list(row.acceptance_criteria or []),
         "priority": row.priority,
         "module": row.module,
+        "folder_id": str(row.folder_id) if row.folder_id else None,
         "origin": row.origin,
         "source_ref": dict(row.source_ref or {}),
         "status": row.status,
+        # 生成环节产物（26 号文 §2.1）：九步分析产物（含 register 未知项）+
+        # 门⓪评审报告 + 该需求在生成流程中的位置（需求节点徽章数据源）。
+        # 2026-10-22 补序列化——之前这三列后端有、前端拿不到（需求页未知项无法渲染）。
+        "analysis": dict(row.analysis or {}),
+        "review": dict(row.review or {}) if hasattr(row, "review") else {},
+        "gen_status": getattr(row, "gen_status", None),
+        # 九要素结构化（26 号文 §2.1；2026-10-22 加列）
+        "elements": dict(row.elements or {}),
         "version": row.version,
         "created_by": str(row.created_by) if row.created_by else None,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
+    }
+
+
+def _attachment_document(row: Any) -> dict:
+    """需求附件行 → JSON 文档（``mc_test_requirement_attachment``）。"""
+    return {
+        "id": str(row.id),
+        "requirement_id": str(row.requirement_id) if row.requirement_id else None,
+        "project_id": str(row.project_id) if row.project_id else None,
+        "name": row.name,
+        "url": row.url,
+        "mime_type": row.mime_type,
+        "size_bytes": row.size_bytes,
+        "kind": row.kind,
+        "source_ref": dict(row.source_ref or {}),
+        "uploaded_by": str(row.uploaded_by) if row.uploaded_by else None,
+        "created_at": _iso(row.created_at),
     }
 
 
@@ -1456,13 +1900,105 @@ def _transport_document(transport: Any) -> dict:
     }
 
 
-def _method_module_document(module: Any) -> dict:
-    """方法脚本模块行 → JSON 文档（``mc_test_method_module``，§5.1）。"""
+def _api_document(api: Any) -> dict:
+    """接口行 → JSON 文档（``mc_test_api``，Apifox 式一等实体）。
+
+    params/headers/request_body/responses 是**结构说明**（schema），原样透传；
+    身份是 ``id``，``code`` 只是可读句柄（可空、可重复）。
+    """
     return {
+        "id": str(api.id),
+        "code": api.code,
+        "project_id": str(api.project_id),
+        "folder_id": str(api.folder_id) if api.folder_id else None,
+        "name": api.name,
+        "method": api.method,
+        "path": api.path,
+        "protocol": api.protocol,
+        "status": api.status,
+        "description": api.description,
+        "tags": list(api.tags or []),
+        "owner_id": str(api.owner_id) if api.owner_id else None,
+        "priority": api.priority,
+        "order": api.order,
+        "params": list(api.params or []),
+        "headers": list(api.headers or []),
+        "cookies": list(getattr(api, "cookies", None) or []),
+        "body_type": api.body_type,
+        "request_body": dict(api.request_body or {}),
+        "responses": list(api.responses or []),
+        "requirement_id": str(api.requirement_id) if api.requirement_id else None,
+        "version_id": str(api.version_id) if api.version_id else None,
+        "source": api.source,
+        "source_ref": dict(api.source_ref or {}),
+        "version": api.version,
+        "created_by": str(api.created_by) if api.created_by else None,
+        "created_at": _iso(api.created_at),
+        "updated_by": str(api.updated_by) if api.updated_by else None,
+        "updated_at": _iso(api.updated_at),
+    }
+
+
+def _api_folder_document(folder: Any) -> dict:
+    """接口目录行 → JSON 文档（``mc_test_api_folder``）。"""
+    return {
+        "id": str(folder.id),
+        "project_id": str(folder.project_id),
+        "parent_id": str(folder.parent_id) if folder.parent_id else None,
+        "name": folder.name,
+        "order": folder.order,
+        "created_at": _iso(folder.created_at),
+        "updated_at": _iso(folder.updated_at),
+    }
+
+
+def _catalog_document(folder: Any) -> dict:
+    """统一目录行 → JSON 文档（``mc_test_catalog``，带 ``type``）。"""
+    return {
+        "id": str(folder.id),
+        "project_id": str(folder.project_id),
+        "type": folder.type,
+        "parent_id": str(folder.parent_id) if folder.parent_id else None,
+        "name": folder.name,
+        "order": folder.order,
+        "created_at": _iso(folder.created_at),
+        "updated_at": _iso(folder.updated_at),
+    }
+
+
+def _import_job_document(job: Any) -> dict:
+    """导入任务行 → JSON 文档（``mc_test_api_import_job``，不含 spec_text 全文）。"""
+    schedule = job.schedule if isinstance(job.schedule, dict) else {}
+    last_result = job.last_result if isinstance(job.last_result, dict) else {}
+    return {
+        "id": str(job.id),
+        "project_id": str(job.project_id),
+        "name": job.name,
+        "source_format": job.source_format,
+        "spec_url": job.spec_url,
+        "has_spec_text": bool(job.spec_text),
+        "schedule": schedule,
+        "enabled": bool(job.enabled),
+        "next_run_at": _iso(job.next_run_at),
+        "last_run_at": _iso(job.last_run_at),
+        "last_status": job.last_status,
+        "last_message": job.last_message,
+        "last_result": last_result,
+        "created_by": str(job.created_by) if job.created_by else None,
+        "created_at": _iso(job.created_at),
+        "updated_at": _iso(job.updated_at),
+    }
+
+
+def _method_module_document(module: Any, *, methods: Any = None) -> dict:
+    """方法类行 → JSON 文档（``mc_test_method_module``，§5.1 重构）。
+
+    ``methods`` 非 None 时附带展开方法清单（类目录检索用，避免再发一次请求）。
+    """
+    doc = {
         "id": str(module.id),
         "code": module.code,
         "project_id": str(module.project_id) if module.project_id else None,
-        "kind": module.kind,
         "name": module.name,
         "description": module.description,
         "source": module.source or "",
@@ -1472,6 +2008,9 @@ def _method_module_document(module: Any) -> dict:
         "created_at": _iso(module.created_at),
         "updated_at": _iso(module.updated_at),
     }
+    if methods is not None:
+        doc["methods"] = [_method_document(m) for m in methods]
+    return doc
 
 
 def _method_document(method: Any) -> dict:
@@ -1486,6 +2025,25 @@ def _method_document(method: Any) -> dict:
         "description": method.description,
         "created_at": _iso(method.created_at),
         "updated_at": _iso(method.updated_at),
+    }
+
+
+def _change_document(row: Any) -> dict:
+    """变更记录行 → JSON 文档（``mc_test_change_record``，design §15.12）。
+
+    ``field_changes`` 是字段级 diff（``{字段: {from, to}}``）——源码变更即
+    ``source.from`` / ``source.to`` 全量代码，供「变更历史」展示前后对比。
+    """
+    return {
+        "id": str(row.id),
+        "entity_type": row.entity_type,
+        "entity_id": str(row.entity_id),
+        "created_by": str(row.created_by) if row.created_by else None,
+        "change_reason": row.change_reason,
+        "field_changes": dict(row.field_changes or {}),
+        "propagation": dict(row.propagation or {}),
+        "rollback_ref": dict(row.rollback_ref) if row.rollback_ref else None,
+        "created_at": _iso(row.created_at),
     }
 
 
@@ -1576,6 +2134,90 @@ async def report_list(params: Mapping[str, Any]) -> dict:
 async def report_get(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.reports.get_report`（不存在 → not_found）。"""
     return _report_document(await get_report(params["report_id"]))
+
+
+# ── report.view —— 受众视图（读，§环节10 报告四类受众）────────────
+@register_method(
+    "report.view",
+    kind="read",
+    description="**报告受众视图**（25 号文 §环节10「四类受众视图」）：把已存报告快照"
+                "按受众裁剪——executor（执行者：步骤+证据）/ developer（研发：根因+"
+                "SQL+关联 bug）/ product（产品：覆盖+风险，零技术细节）/ manager"
+                "（管理者：结论先行 Go/No-Go+失败率+置信）。结论先行=返回 dict 第一"
+                "键恒为 conclusion。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "report_id": {"type": "string", "description": "报告 UUID"},
+            "audience": {"type": "string", "enum": ["executor", "developer", "product", "manager"],
+                         "description": "受众视角"},
+        },
+        "required": ["report_id", "audience"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"conclusion": {"type": "object"}, "audience": {"type": "string"}},
+    },
+)
+async def report_view(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.reports.audience_views.audience_view`（纯视图，不回查 run）。"""
+    from ..reports.audience_views import AUDIENCES as _AUD, audience_view as _view
+
+    audience = str(params.get("audience") or "").strip()
+    if audience not in _AUD:
+        raise MethodError(
+            f"受众非法：{audience!r}（合法：{list(_AUD)}）", code="bad_request")
+    report = await get_report(params["report_id"])
+    out = _view(report, audience)
+    return {**out, "audience": audience, "report_id": str(report.id)}
+
+
+# ── release.judge —— 上线判定双条件门（读，§环节10）────────────────
+@register_method(
+    "release.judge",
+    kind="read",
+    description="**上线判定双条件门**（25 号文 §环节10）：共识 go **且** 置信≥0.9 **且** "
+                "回滚触发器两栏（auto_rollback/manual_rollback）事前声明齐 → go；"
+                "任一不满足 → no_go + 聚合理由逐条。成功口径=没回滚且没事故"
+                "（success_criterion）。纯判定不落库——落库/触发由调用方处置。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "consensus": {"type": "string", "description": "go | no_go | abstain（仅 go 放行）"},
+            "confidence": {"type": "number", "description": "0.0~1.0，≥0.9 才过"},
+            "regression": {"type": "object", "description": "回归结果摘要（可选，仅回显不判定）"},
+            "rollback_plan": {
+                "type": "object",
+                "properties": {"auto_rollback": {"type": "string"},
+                               "manual_rollback": {"type": "string"}},
+                "description": "回滚触发器两栏声明（硬条件：两栏都非空）",
+            },
+        },
+        "required": ["consensus", "confidence"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"decision": {"type": "string"}, "passed": {"type": "boolean"},
+                       "reasons": {"type": "array"}},
+    },
+)
+async def release_judge(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.generation.waves.release_gate`（纯函数，输入非法抛错）。"""
+    from ..generation.waves import release_gate as _gate
+
+    confidence = params.get("confidence")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise MethodError(f"confidence 必须是数字（0.0~1.0），收到 {confidence!r}",
+                          code="bad_request")
+    try:
+        return _gate(
+            str(params.get("consensus") or ""),
+            float(confidence),
+            regression=params.get("regression"),
+            rollback_plan=params.get("rollback_plan"),
+        )
+    except ValueError as exc:
+        raise MethodError(str(exc), code="bad_request") from exc
 
 
 # ── run.list —— 列运行（读）─────────────────────────────────────
@@ -1673,24 +2315,41 @@ async def run_steps(params: Mapping[str, Any]) -> dict:
 @register_method(
     "case.list",
     kind="read",
-    description="按项目列用例（可按 status 收窄），code 升序。",
+    description="按项目列用例（可按 status 收窄），code 升序。**分页**：默认 50 条，"
+                "封闭上下文批次（17 号文 §6.3）靠 limit/offset 翻页，不全量 dump。"
+                "``testpoint_id`` 收窄到某个测试点下的用例（测试点详情页/覆盖导图用，"
+                "2026-10-22 加）。",
     params_schema={
         "type": "object",
         "properties": {
             "project_id": {"type": "string", "description": "项目 UUID"},
             "status": {"type": "string", "enum": list(CASE_STATUSES)},
+            "testpoint_id": {"type": "string", "description": "只看挂在该测试点下的用例"},
+            "limit": {"type": "integer", "description": "返回上限，默认 50"},
+            "offset": {"type": "integer", "description": "偏移，默认 0"},
         },
         "required": ["project_id"],
     },
     returns_schema={
         "type": "object",
-        "properties": {"cases": {"type": "array"}, "count": {"type": "integer"}},
+        "properties": {"cases": {"type": "array"}, "count": {"type": "integer"},
+                       "total": {"type": "integer"}},
     },
 )
 async def case_list(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.assets.list_cases`。"""
-    rows = await list_cases(params["project_id"], status=params.get("status"))
-    return {"cases": [_case_document(row) for row in rows], "count": len(rows)}
+    """包 :func:`testing_platform.assets.list_cases`（分页在方法面做——service 层签名不动）。"""
+    from ..assets.models import TestCase
+
+    limit = int(params.get("limit", 50))
+    offset = int(params.get("offset", 0))
+    qs = TestCase.filter(project_id=_uuid_of(params["project_id"], field_name="project_id"))
+    if params.get("status"):
+        qs = qs.filter(status=params["status"])
+    if params.get("testpoint_id"):
+        qs = qs.filter(testpoint_id=_uuid_of(params["testpoint_id"], field_name="testpoint_id"))
+    total = await qs.count()
+    rows = await qs.order_by("code").limit(limit).offset(offset)
+    return {"cases": [_case_document(row) for row in rows], "count": len(rows), "total": total}
 
 
 # ── case.get —— 取用例（读）─────────────────────────────────────
@@ -1717,24 +2376,40 @@ async def case_get(params: Mapping[str, Any]) -> dict:
 @register_method(
     "scenario.list",
     kind="read",
-    description="按项目列场景（可按 status 收窄），code 升序；全文走 scenario.get。",
+    description="按项目列场景（可按 status 收窄），code 升序；全文走 scenario.get。"
+                "**分页**：默认 50 条（17 号文 §4.2 封闭上下文批次）。",
     params_schema={
         "type": "object",
         "properties": {
             "project_id": {"type": "string", "description": "项目 UUID"},
             "status": {"type": "string", "enum": list(SCENARIO_STATUSES)},
+            "folder_id": {"type": "string", "description": "目录 UUID（收窄到某目录）"},
+            "limit": {"type": "integer", "description": "返回上限，默认 50"},
+            "offset": {"type": "integer", "description": "偏移，默认 0"},
         },
         "required": ["project_id"],
     },
     returns_schema={
         "type": "object",
-        "properties": {"scenarios": {"type": "array"}, "count": {"type": "integer"}},
+        "properties": {"scenarios": {"type": "array"}, "count": {"type": "integer"},
+                       "total": {"type": "integer"}},
     },
 )
 async def scenario_list(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.assets.list_scenarios`。"""
-    rows = await list_scenarios(params["project_id"], status=params.get("status"))
-    return {"scenarios": [_scenario_document(row) for row in rows], "count": len(rows)}
+    """包 :func:`testing_platform.assets.list_scenarios`（分页在方法面做）。"""
+    from ..assets.models import TestScenario
+
+    limit = int(params.get("limit", 50))
+    offset = int(params.get("offset", 0))
+    qs = TestScenario.filter(project_id=_uuid_of(params["project_id"], field_name="project_id"))
+    if params.get("status"):
+        qs = qs.filter(status=params["status"])
+    if params.get("folder_id"):
+        qs = qs.filter(folder_id=_uuid_of(params["folder_id"], field_name="folder_id"))
+    total = await qs.count()
+    rows = await qs.order_by("code").limit(limit).offset(offset)
+    return {"scenarios": [_scenario_document(row) for row in rows],
+            "count": len(rows), "total": total}
 
 
 # ── task.list —— 列任务（读）────────────────────────────────────
@@ -1761,14 +2436,37 @@ async def task_list(params: Mapping[str, Any]) -> dict:
     return {"tasks": [_task_document(row) for row in rows], "count": len(rows)}
 
 
-# ── bug.list —— 列缺陷（读）─────────────────────────────────────
+# ── bug.list —— 列缺陷（读，可按 版本×策略 两维度收窄）──────────
 @register_method(
     "bug.list",
     kind="read",
-    description="列测试项目下所有缺陷（测试域自持 mc_test_bug，独立于 coding）。",
+    description="列测试项目下缺陷（测试域自持 mc_test_bug，独立于 coding）；"
+                "可按 version_id / strategy_id 收窄——bug 归属 = 测试版本 × 测试策略。"
+                "禅道对齐补筛选维度：status（支持别名 fixed→resolved）/severity/priority/"
+                "bug_type/resolution/assignee/found_in/escaped/unconfirmed/overdue/longlife/"
+                "module/keyword。",
     params_schema={
         "type": "object",
-        "properties": {"project_id": {"type": "string", "description": "测试项目 UUID"}},
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "version_id": {"type": "string", "description": "按测试版本收窄"},
+            "strategy_id": {"type": "string", "description": "按测试策略收窄"},
+            "status": {"type": "string", "enum": list(BUG_STATUSES) + ["fixed"], "description": "按状态收窄（fixed 为别名→resolved）"},
+            "status_in": {"type": "array", "items": {"type": "string"}, "description": "按多状态收窄"},
+            "severity": {"type": "string", "enum": list(BUG_SEVERITIES)},
+            "priority": {"type": "integer", "enum": list(BUG_PRIORITIES)},
+            "bug_type": {"type": "string", "enum": list(BUG_TYPES)},
+            "resolution": {"type": "string", "enum": list(BUG_RESOLUTIONS)},
+            "assignee_id": {"type": "string", "description": "按指派人收窄"},
+            "found_in": {"type": "string", "enum": list(BUG_FOUND_INS)},
+            "escaped": {"type": "boolean", "description": "只看逃逸 bug"},
+            "unconfirmed": {"type": "boolean", "description": "只看未确认（禅道 needconfirm）"},
+            "overdue": {"type": "boolean", "description": "只看超期（deadline 已过且未关闭）"},
+            "longlife": {"type": "boolean", "description": "只看长期未决（≥ longlife_days 未解决）"},
+            "module": {"type": "string", "description": "按功能模块收窄"},
+            "keyword": {"type": "string", "description": "关键字搜索（title/symptom/code/keywords）"},
+            "folder_id": {"type": "string", "description": "按缺陷目录收窄（mc_test_catalog type=bug；精确匹配，子树过滤前端做）"},
+        },
         "required": ["project_id"],
     },
     returns_schema={
@@ -1778,7 +2476,26 @@ async def task_list(params: Mapping[str, Any]) -> dict:
 )
 async def bug_list(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.defects.list_bugs`（返回已是 JSON 文档列表）。"""
-    rows = await list_bugs(params["project_id"])
+    rows = await list_bugs(
+        params["project_id"],
+        version_id=params.get("version_id"),
+        strategy_id=params.get("strategy_id"),
+        status=params.get("status"),
+        status_in=params.get("status_in"),
+        severity=params.get("severity"),
+        priority=params.get("priority"),
+        bug_type=params.get("bug_type"),
+        resolution=params.get("resolution"),
+        assignee_id=params.get("assignee_id"),
+        found_in=params.get("found_in"),
+        escaped=params.get("escaped"),
+        unconfirmed=params.get("unconfirmed"),
+        overdue=params.get("overdue"),
+        longlife=params.get("longlife"),
+        module=params.get("module"),
+        keyword=params.get("keyword"),
+        folder_id=params.get("folder_id"),
+    )
     return {"bugs": rows, "count": len(rows)}
 
 
@@ -1818,7 +2535,8 @@ async def knowledge_list(params: Mapping[str, Any]) -> dict:
 @register_method(
     "project.create",
     kind="write",
-    description="建测试项目（整个项目维度的独立实体，与 coding 零重合）。code 自动 TP-xxxx。",
+    description="建测试项目（整个项目维度的独立实体，与 coding 零重合）。code 自动 TP-xxxx。"
+                "可带项目级角色成员 testers/developers/product_managers（平台用户 id 列表）。",
     params_schema={
         "type": "object",
         "properties": {
@@ -1831,6 +2549,9 @@ async def knowledge_list(params: Mapping[str, Any]) -> dict:
                 "type": "string",
                 "description": "关联的 coding 项目（桥，可选）——缺陷域 bug=ProjectIssue 经它解析",
             },
+            "testers": {"type": "array", "description": "项目测试人员（平台用户 id 列表）"},
+            "developers": {"type": "array", "description": "项目开发人员（平台用户 id 列表）"},
+            "product_managers": {"type": "array", "description": "产品人员（平台用户 id 列表）"},
         },
         "required": ["name"],
     },
@@ -1845,6 +2566,9 @@ async def project_create(params: Mapping[str, Any]) -> dict:
         status=params.get("status", "active"),
         code=params.get("code"),
         coding_project_id=params.get("coding_project_id"),
+        testers=params.get("testers"),
+        developers=params.get("developers"),
+        product_managers=params.get("product_managers"),
     )
     return _project_document(project)
 
@@ -1888,7 +2612,8 @@ async def project_get(params: Mapping[str, Any]) -> dict:
 @register_method(
     "project.update",
     kind="write",
-    description="改测试项目。status/version 结构性变更必须给 change_reason（变更门）。",
+    description="改测试项目。status/version 结构性变更必须给 change_reason（变更门）。"
+                "角色成员字段（testers/developers/product_managers）传数组即覆盖，传空数组清空，不传则不动。",
     params_schema={
         "type": "object",
         "properties": {
@@ -1901,6 +2626,9 @@ async def project_get(params: Mapping[str, Any]) -> dict:
                 "type": ["string", "null"],
                 "description": "关联的 coding 项目（桥）；传 null 解绑；不传则不动",
             },
+            "testers": {"type": "array", "description": "项目测试人员（平台用户 id 列表；覆盖）"},
+            "developers": {"type": "array", "description": "项目开发人员（平台用户 id 列表；覆盖）"},
+            "product_managers": {"type": "array", "description": "产品人员（平台用户 id 列表；覆盖）"},
             "change_reason": {"type": "string"},
         },
         "required": ["project_id"],
@@ -1917,6 +2645,10 @@ async def project_update(params: Mapping[str, Any]) -> dict:
     }
     if "coding_project_id" in params:
         kwargs["coding_project_id"] = params.get("coding_project_id")
+    # 角色成员：传了才动（含空数组=清空）；不传则 service 侧 ... 哨兵保持不动。
+    for field_name in ("testers", "developers", "product_managers"):
+        if field_name in params:
+            kwargs[field_name] = params.get(field_name)
     row = await update_project(params["project_id"], **kwargs)
     return {"item": _project_document(row)}
 
@@ -2299,7 +3031,8 @@ async def project_release_diff(params: Mapping[str, Any]) -> dict:
     kind="write",
     description="建测试项目版本（一等实体）。首个版本自动 is_initial=true。"
                 "repos=[{git_id, ref_type, ref, is_primary}]：每仓各自选分支/tag/commit，多仓多选；"
-                "is_primary=true 的仓是主分支（代表该版本的生成状态）。",
+                "is_primary=true 的仓是主分支（代表该版本的生成状态）。"
+                "可带版本级角色成员 testers/developers/product_managers。",
     params_schema={
         "type": "object",
         "properties": {
@@ -2309,6 +3042,9 @@ async def project_release_diff(params: Mapping[str, Any]) -> dict:
             "repos": {"type": "array", "description": "[{git_id, ref_type, ref, is_primary, resolved_commit}]"},
             "note": {"type": "string"},
             "created_by": {"type": "string"},
+            "testers": {"type": "array", "description": "版本测试人员（平台用户 id 列表；空=继承项目）"},
+            "developers": {"type": "array", "description": "版本开发人员（平台用户 id 列表；空=继承项目）"},
+            "product_managers": {"type": "array", "description": "版本产品人员（平台用户 id 列表；空=继承项目）"},
         },
         "required": ["project_id", "version_code", "repos"],
     },
@@ -2322,6 +3058,9 @@ async def project_version_create(params: Mapping[str, Any]) -> dict:
         repos=params["repos"],
         note=params.get("note"),
         created_by=params.get("created_by"),
+        testers=params.get("testers"),
+        developers=params.get("developers"),
+        product_managers=params.get("product_managers"),
     )
     return _version_document(row)
 
@@ -2364,7 +3103,8 @@ async def project_version_get(params: Mapping[str, Any]) -> dict:
 @register_method(
     "project.version.update",
     kind="write",
-    description="改版本。改了 repos（结构变更）走变更门（change_reason 必填）。",
+    description="改版本。改了 repos（结构变更）走变更门（change_reason 必填）。"
+                "角色成员字段传数组即覆盖（空数组清空），不传则不动。",
     params_schema={
         "type": "object",
         "properties": {
@@ -2372,6 +3112,9 @@ async def project_version_get(params: Mapping[str, Any]) -> dict:
             "name": {"type": "string"},
             "repos": {"type": "array", "description": "[{git_id, ref_type, ref, is_primary, resolved_commit}]"},
             "note": {"type": "string"},
+            "testers": {"type": "array", "description": "版本测试人员（覆盖）"},
+            "developers": {"type": "array", "description": "版本开发人员（覆盖）"},
+            "product_managers": {"type": "array", "description": "版本产品人员（覆盖）"},
             "change_reason": {"type": "string"},
         },
         "required": ["version_id"],
@@ -2379,14 +3122,55 @@ async def project_version_get(params: Mapping[str, Any]) -> dict:
     returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
 )
 async def project_version_update(params: Mapping[str, Any]) -> dict:
-    row = await update_version(
-        version_id=_uuid_of(params["version_id"], field_name="version_id"),
-        name=params.get("name"),
-        repos=params.get("repos"),
-        note=params.get("note"),
-        change_reason=params.get("change_reason"),
-    )
+    kwargs: dict[str, Any] = {
+        "version_id": _uuid_of(params["version_id"], field_name="version_id"),
+        "name": params.get("name"),
+        "repos": params.get("repos"),
+        "note": params.get("note"),
+        "change_reason": params.get("change_reason"),
+    }
+    for field_name in ("testers", "developers", "product_managers"):
+        if field_name in params:
+            kwargs[field_name] = params.get(field_name)
+    row = await update_version(**kwargs)
     return {"item": _version_document(row)}
+
+
+# ── project.version.roles —— 版本生效角色（读）──────────────────
+@register_method(
+    "project.version.roles",
+    kind="read",
+    description="取版本的**生效角色成员**：版本传值即覆盖，否则回退项目级（测试/开发/产品三类）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "version_id": {"type": "string", "description": "版本 UUID（可空=只取项目级）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "testers": {"type": "array"},
+            "developers": {"type": "array"},
+            "product_managers": {"type": "array"},
+        },
+    },
+)
+async def project_version_roles(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.projects.resolve_version_roles`。"""
+    from ..projects import resolve_version_roles as _resolve
+
+    version_id = params.get("version_id")
+    if not version_id:
+        project = await get_project(_uuid_of(params["project_id"], field_name="project_id"))
+        return {
+            "testers": list(project.testers or []),
+            "developers": list(project.developers or []),
+            "product_managers": list(project.product_managers or []),
+        }
+    return await _resolve(params["project_id"], version_id)
 
 
 # ── project.version.delete —— 删版本（写）───────────────────────────
@@ -2775,6 +3559,9 @@ def _project_document(row: Any) -> dict:
         "coding_project_id": str(row.coding_project_id) if row.coding_project_id else None,
         "status": row.status,
         "version": row.version,
+        "testers": list(row.testers or []),
+        "developers": list(row.developers or []),
+        "product_managers": list(row.product_managers or []),
         "created_by": str(row.created_by) if row.created_by else None,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
@@ -2838,6 +3625,9 @@ def _version_document(row: Any) -> dict:
         "repos": list(row.repos or []),
         "is_initial": bool(row.is_initial),
         "status": row.status,
+        "testers": list(row.testers or []),
+        "developers": list(row.developers or []),
+        "product_managers": list(row.product_managers or []),
         "note": row.note,
         "created_by": str(row.created_by) if row.created_by else None,
         "created_at": _iso(row.created_at),
@@ -2930,6 +3720,57 @@ async def source_fetch(params: Mapping[str, Any]) -> dict:
     )
 
 
+# ── case.enumerate —— 机械枚举骨架用例（execute，0 token）───────
+@register_method(
+    "case.enumerate",
+    kind="execute",
+    description="**L1 机械枚举（0 token，秒级）**：读 ``mc_test_api`` 的 params/request_body "
+                "结构说明 → 变换表（design/transform_table.py）产骨架 slot → 幂等落 "
+                "``mc_test_case``（``slot_key`` 冲突即跳过）。**重跑第二次 created=0 全 skip**。"
+                "不调 LLM——这是「几百接口零 token 出骨架」（17 号文 P0）的入口。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "api_ids": {
+                "type": "array", "items": {"type": "string"},
+                "description": "要枚举的接口 id 列表；空=该项目全部接口",
+            },
+            "created_by": {"type": "string", "description": "用例责任人 UUID"},
+        },
+        "required": ["project_id", "created_by"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"created": {"type": "integer"}, "skipped": {"type": "integer"},
+                       "axes": {"type": "object"}, "per_api": {"type": "array"}},
+    },
+)
+async def case_enumerate(params: Mapping[str, Any]) -> dict:
+    """L1 机械枚举入口（包 :func:`testing_platform.design.skeleton.enumerate_skeleton_cases`）。"""
+    from ..assets.models import TestApi
+    from ..design.skeleton import enumerate_skeleton_cases
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    qs = TestApi.filter(project_id=project_id)
+    if params.get("api_ids"):
+        qs = qs.filter(id__in=[_uuid_of(x, field_name="api_ids[]") for x in params["api_ids"]])
+    api_rows = [
+        {
+            "id": str(a.id), "method": a.method, "path": a.path, "name": a.name,
+            "params": a.params or [], "request_body": a.request_body or {},
+        }
+        for a in await qs
+    ]
+    if not api_rows:
+        return {"created": 0, "skipped": 0, "axes": {}, "per_api": [],
+                "note": "没有匹配的接口（先导入/建接口再枚举）"}
+    return await enumerate_skeleton_cases(
+        project_id=project_id, api_rows=api_rows,
+        created_by=_uuid_of(params["created_by"], field_name="created_by"),
+    )
+
+
 # ── case.scan —— 扫描用例源 → mc_test_case（写，确定性）──────────
 @register_method(
     "case.scan",
@@ -2968,9 +3809,10 @@ async def case_scan(params: Mapping[str, Any]) -> dict:
 @register_method(
     "case.generate",
     kind="execute",
-    description="**AI 一键生成用例**：组装上下文（图谱知识 + 接口 + 已有用例 + 方法论）→ "
-                "驱动 Agent（dsh 连平台网关推理，经 MCP 调 case.create 落库）→ 记录 designer 工作流运行。"
-                "**异步长任务**：立即返回 run_id，用例由 Agent 后台产出（轮询 workflow/run 状态）。",
+    description="**AI 生成用例（gen_run 编排器，25 号文 v4.1）**：建生成任务 → "
+                "逐需求分析（九步+四标准）→ 门⓪需求评审（建问题行）→ 提点（写暂存）→ 停门①。"
+                "**产物全部进暂存区（mc_test_proposal），正式用例表零写入**——门①确认后才建测试点。"
+                "**异步长任务**：立即返回 gen_run_id；进度看 gen_run.progress（前端唯一渲染源）。",
     params_schema={
         "type": "object",
         "properties": {
@@ -2978,14 +3820,17 @@ async def case_scan(params: Mapping[str, Any]) -> dict:
             "created_by": {"type": "string", "description": "发起者 UUID（用例责任人）"},
             "api_key_id": {"type": "integer", "description": "平台 API Key id（生成用；缺省按项目创建者解析）"},
             "model": {"type": "string", "description": "生成模型（缺省 TESTING_GEN_MODEL）"},
+            "run_type": {
+                "type": "string",
+                "enum": ["full", "plan", "exec", "pre_submit_edit", "incremental", "reopen"],
+                "description": "编排类型（缺省 full）",
+            },
+            "parent_run_id": {"type": "string", "description": "reopen 时的原 gen_run id"},
             "scope": {
                 "type": "object",
-                "description": "限定范围：{module?, transport_codes?, version_id?, source_id?}",
+                "description": "范围：{requirement_ids?（缺省=版本全部需求）, surfaces?}",
             },
-            "requirement_id": {
-                "type": "string",
-                "description": "关联需求 UUID —— 生成的每条用例都挂到它（case.create 带 requirement_id）",
-            },
+            "requirement_id": {"type": "string", "description": "关联需求（单需求模式，可空）"},
             "instruction": {"type": "string", "description": "额外生成要求（自然语言，可空）"},
         },
         "required": ["project_id"],
@@ -2993,135 +3838,169 @@ async def case_scan(params: Mapping[str, Any]) -> dict:
     returns_schema={
         "type": "object",
         "properties": {
-            "run_id": {"type": "string"},
+            "gen_run_id": {"type": "string"},
             "status": {"type": "string"},
-            "context": {"type": "object"},
+            "progress": {"type": "object"},
         },
     },
 )
 async def case_generate(params: Mapping[str, Any]) -> dict:
-    """组装上下文 → 后台驱动 Agent 生成用例 → 返回 run_id。"""
+    """gen_run 编排器薄壳（25 号文 §1.2）：预检 → 建 gen_run → 后台驱动（分析→门⓪→提点）。
+
+    同步秒回；产物进暂存区；正式用例表零写入（铁律）。
+    """
     import asyncio
+    import json as _json
 
     from ..agent_runtime import build_generation_config
-    from ..knowledge.service import list_items as knowledge_list_items
-    from ..prompts import load_prompt
-    from ..workflow import complete_run, fail_run, start_run
+    from ..assets.models import TestRequirement
+    from ..generation import orchestrator as gen_orch
+    from ..generation.models import TestGenRun
+    from ..generation.req_analysis import build_analysis_prompt
+    from ..generation.point_gen import build_point_prompt
+    from ..generation.req_review import build_review_prompt
 
     project_id = params["project_id"]
     scope = dict(params.get("scope") or {})
+    pid_uuid = _uuid_of(project_id, field_name="project_id")
 
-    # ── 组装上下文（确定性；Agent 也会自己查，这里给个起点）──
-    context: dict[str, Any] = {}
-    try:
-        items = await knowledge_list_items(_uuid_of(project_id, field_name="project_id"))
-        context["knowledge_count"] = len(items)
-        context["knowledge_sample"] = [
-            {"kind": it.kind, "key": it.key, "title": it.title} for it in items[:30]
-        ]
-    except Exception:  # noqa: BLE001 — 无知识不阻断
-        context["knowledge_count"] = 0
-    try:
-        trs = await list_transports(project_id)
-        context["transport_count"] = len(trs)
-        context["transport_sample"] = [
-            {"code": t.code, "description": t.description, "module": t.module} for t in trs[:40]
-        ]
-    except Exception:  # noqa: BLE001
-        context["transport_count"] = 0
-
-    # ── 关联需求（主脊）：生成的用例都挂到它，需求上下文喂给 Agent ──
-    requirement: Optional[Mapping[str, Any]] = None
+    # ── 预检先行（沿用生成预检契约：不合格当场抛，不留脏数据）──
+    requirement_ids = list(scope.get("requirement_ids") or [])
     if params.get("requirement_id"):
-        try:
-            requirement = _requirement_document(
-                await get_requirement(_uuid_of(params["requirement_id"], field_name="requirement_id"))
-            )
-            context["requirement"] = {"code": requirement["code"], "title": requirement["title"]}
-        except Exception as exc:  # noqa: BLE001 — 需求不存在要显式报错，不能静默生成孤儿用例
-            raise ValueError(f"requirement_id 无效：{exc}") from exc
+        requirement_ids.append(params["requirement_id"])
+    if requirement_ids:
+        rows = await TestRequirement.filter(
+            project_id=pid_uuid, id__in=[_uuid_of(x, field_name="requirement_ids[]") for x in requirement_ids]
+        ).values("id")
+        found = {str(r["id"]) for r in rows}
+        missing = [x for x in requirement_ids if x not in found]
+        if missing:
+            raise ValueError(f"requirement_id 无效（不存在）：{missing}")
 
-    # ── 生成用网关配置（缺密钥显式报错）──
+    # 生成用网关配置（缺密钥显式报错）
     gen_key: Optional[str] = None
     if params.get("api_key_id"):
         from .chat import _resolve_api_key
 
         gen_key, _n = await _resolve_api_key(int(params["api_key_id"]), str(params.get("created_by") or ""))
-    config = build_generation_config(api_key=gen_key, model=params.get("model"))
+    gen_config = build_generation_config(api_key=gen_key, model=params.get("model"))
 
-    # ── 开 designer 工作流运行（契约门用）──
-    run = await start_run(
-        "designer",
-        {
-            "project_id": project_id,
-            "scope": scope,
-            "instruction": params.get("instruction"),
-            "context": context,
-            "requirement_id": params.get("requirement_id"),
-        },
-        agent_runtime="dsh",
+    # ── 建 gen_run（pending）──
+    run = await gen_orch.start_run(
+        project_id=pid_uuid,
+        created_by=_uuid_of(params.get("created_by") or str(_uuid.uuid4()), field_name="created_by"),
+        version_id=scope.get("version_id"),
+        run_type=params.get("run_type") or "full",
+        scope={"requirement_ids": requirement_ids or None, **({"surfaces": scope["surfaces"]} if scope.get("surfaces") else {})},
+        parent_run_id=params.get("parent_run_id"),
+        config={"model": gen_config.model, "api_key_id": params.get("api_key_id"),
+                "instruction": params.get("instruction")},
     )
 
-    prompt = _build_generation_prompt(
-        methodology=load_prompt("case_generation"),
-        project_id=project_id,
-        scope=scope,
-        context=context,
-        instruction=params.get("instruction"),
-        requirement=requirement,
-    )
-
-    # ── 后台驱动 Agent（dsh 是重子进程，不阻塞请求）──
-    from ..agent_runtime import run_chat
-
+    # ── 后台驱动（分析→门⓪→提点；产物进暂存区；失败落 run）──
     async def _drive() -> None:
         try:
-            await run_chat(prompt=prompt, config=config)
-            await complete_run(run.id, {"design": {"scope": scope}, "cases": [], "note": "agent-driven"})
-        except Exception as exc:  # noqa: BLE001 — 失败**必须**落 run，否则永远 pending
-            logger.exception("[case.generate] agent run failed")
-            await fail_run(run.id, exc)
+            from ..agent_runtime import run_chat as _dsh_chat
+            from ..agent_runtime import GenerationConfigError
+
+            # LLM 调用器：走平台网关（dsh 单轮、cwd 封闭——每需求一次小调用）
+            async def llm_call(prompt: str) -> Any:
+                import json as _json
+
+                out = await _dsh_chat(prompt=prompt, config=gen_config)
+                text = str(out.get("final_response") or "")
+                # 抽 JSON（模型可能带 ```json 围栏）
+                text = text.strip()
+                if text.startswith("```"):
+                    text = text.strip("`")
+                    if text.lower().startswith("json"):
+                        text = text[4:]
+                return _json.loads(text)
+
+            # 环节1+2+3：分析 → 门⓪ → 提点（每需求独立，失败不连坐）
+            requirements = await TestRequirement.filter(
+                project_id=pid_uuid,
+                **({"id__in": [_uuid_of(x, field_name="requirement_ids[]") for x in requirement_ids]} if requirement_ids else {}),
+            ).values("id", "content", "description", "analysis", "acceptance_criteria")
+
+            await gen_orch.run_analysis(
+                run, llm_call=llm_call,
+                prompt_builder=lambda content: build_analysis_prompt(content),
+                requirements=[dict(r) for r in requirements],
+            )
+            run_fresh = await TestGenRun.get(id=run.id)
+            await gen_orch.run_requirement_review(
+                run_fresh, llm_call=llm_call,
+                prompt_builder=lambda a: build_review_prompt(_json.dumps(a, ensure_ascii=False, default=str)),
+                requirements=[dict(r) for r in requirements],
+            )
+            run_fresh = await TestGenRun.get(id=run.id)
+            if run_fresh.status == "req_reviewing":
+                await gen_orch.run_point_proposal(
+                    run_fresh, llm_call=llm_call,
+                    prompt_builder=lambda a, w: build_point_prompt(a, w),
+                    requirements=[dict(r) for r in requirements],
+                )
+        except Exception as exc:  # noqa: BLE001 — 失败必须落 run，否则永远 pending
+            logger.exception("[case.generate] gen_run drive failed")
+            from tortoise import Tortoise
+
+            await TestGenRun.filter(id=run.id).update(
+                status="failed",
+                decisions=(run.decisions or []) + [{"stage": "drive", "error": str(exc), "at": gen_orch._now().isoformat()}],
+            )
 
     asyncio.create_task(_drive())
-    return {"run_id": str(run.id), "status": run.status, "context": context}
+    return {
+        "gen_run_id": str(run.id),
+        "status": run.status,
+        "progress": dict(run.progress or {}),
+    }
 
 
-def _build_generation_prompt(
-    *,
-    methodology: str,
-    project_id: str,
-    scope: Mapping[str, Any],
-    context: Mapping[str, Any],
-    instruction: Optional[str],
-    requirement: Optional[Mapping[str, Any]] = None,
-) -> str:
-    """把方法论 + 上下文拼成 Agent 的生成提示词。"""
-    parts = [
-        methodology,
-        "",
-        "---",
-        f"## 本次任务\nproject_id = {project_id}",
+# ── coverage.report —— module × C01-C14 覆盖矩阵（读）────────────
+@register_method(
+    "coverage.report",
+    kind="read",
+    description="**覆盖矩阵（0 token）**：module × C01-C14 轴聚合，缺口清单（接口适用机械轴"
+                "计数为 0 的格）。数据源 = ``mc_test_case.confirm_ref.axis``（骨架枚举时写入）。"
+                "治 17 号文断点 5：漏没漏从此可度量，不再只能信 AI。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "modules": {
+                "type": "array", "items": {"type": "string"},
+                "description": "参与统计的模块全集（不传=仅从用例里出现的模块）",
+            },
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"matrix": {"type": "object"}, "gaps": {"type": "array"},
+                       "covered_rate": {"type": "number"}, "modules": {"type": "array"}},
+    },
+)
+async def coverage_report(params: Mapping[str, Any]) -> dict:
+    """覆盖矩阵入口（包 :func:`testing_platform.design.coverage.build_matrix`）。"""
+    from ..assets.models import TestCase
+    from ..design.coverage import build_matrix
+
+    project_id = _uuid_of(params["project_id"], field_name="project_id")
+    rows = await TestCase.filter(project_id=project_id).values("module", "confirm_ref")
+    axis_records = [
+        {"module": r.get("module"), "axis": (r.get("confirm_ref") or {}).get("axis")}
+        for r in rows
+        if (r.get("confirm_ref") or {}).get("axis")
     ]
-    if requirement:
-        ac = requirement.get("acceptance_criteria") or []
-        ac_text = "；".join(str(c.get("text") if isinstance(c, dict) else c) for c in ac) or "（未填）"
-        parts.append(
-            f"本次围绕**需求 {requirement.get('code')}：{requirement.get('title')}**\n"
-            f"  需求描述：{requirement.get('description') or '（无）'}\n"
-            f"  验收标准：{ac_text}\n"
-            f"  → 用例必须覆盖这些验收标准，且每条 case.create 都带 "
-            f"requirement_id={requirement.get('id')} 与 origin=from_requirement。"
-        )
-    if scope:
-        parts.append(f"限定范围：{json.dumps(scope, ensure_ascii=False)}")
-    if context.get("knowledge_count"):
-        parts.append(f"已有知识条目 {context['knowledge_count']} 条（用 knowledge.query 取详情）")
-    if context.get("transport_count"):
-        parts.append(f"已导入接口 {context['transport_count']} 条（用 transport.list 取详情）")
-    if instruction:
-        parts.append(f"额外要求：{instruction}")
-    parts.append("\n请先用 MCP 工具取上下文，再用方法论设计用例并逐条 case.create（每条带 confirm_source）。")
-    return "\n".join(parts)
+    if not axis_records:
+        return {
+            "matrix": {}, "gaps": [], "covered_rate": 1.0,
+            "modules": sorted({str(r.get("module")) for r in rows if r.get("module")}),
+            "note": "还没有带 coverage_axis 的用例（先跑 case.enumerate）",
+        }
+    return build_matrix(axis_records, modules=params.get("modules"))
 
 
 # ── source.list_raw —— 列 L1 原始快照（读）───────────────────────
@@ -3494,6 +4373,7 @@ async def task_run(params: Mapping[str, Any]) -> dict:
             "env_id": {"type": "string"},
             "version_id": {"type": "string"},
             "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
+            "folder_id": {"type": "string", "description": "归属目录 → mc_test_catalog(type=scenario)；null 或空串 = 归「未分组」"},
             "local_vars": {"type": "object"},
             "flow": {"type": "object"},
             "exec_mode": {
@@ -3738,17 +4618,38 @@ async def report_generate(params: Mapping[str, Any]) -> dict:
             "case_refs": {"type": "array", "description": "关联用例 id 列表"},
             "scenario_refs": {"type": "array", "description": "关联场景 id 列表"},
             "scenario_id": {"type": "string", "description": "关联场景 id"},
-            "severity": {"type": "string", "enum": ["blocker", "critical", "major", "minor", "trivial"]},
+            "severity": {"type": "string", "enum": list(BUG_SEVERITIES)},
             "user_id": {"type": "string", "description": "创建者（平台用户）"},
             "project_id": {"type": "string", "description": "测试项目 id"},
             "from_run_id": {"type": "string", "description": "来源运行（mc_test_run.id），可选"},
             "assignee_id": {"type": "string", "description": "指派给谁，可选"},
-            "priority": {"type": "integer", "enum": [1, 2, 3], "description": "1/2/3（默认 2）"},
+            "priority": {"type": "integer", "enum": list(BUG_PRIORITIES), "description": "1/2/3/4（默认 2）"},
             "tags": {"type": "array", "description": "追加标签（自动带 test_discovered 来源标记）"},
             "summary": {"type": "string"},
             "module": {"type": "string", "description": "所属功能模块（分组维度）"},
             "version_id": {"type": "string", "description": "关联版本 UUID（缺陷按版本过滤）"},
+            "strategy_id": {"type": "string", "description": "关联测试策略 UUID（缺陷第二维度：版本×策略）"},
             "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
+            # ── 禅道对齐新增入参 ──
+            "bug_type": {"type": "string", "enum": list(BUG_TYPES), "description": "缺陷类型"},
+            "resolution": {"type": "string", "enum": list(BUG_RESOLUTIONS), "description": "解决方案（建时一般留空，走 bug.transition）"},
+            "opened_build": {"type": "string", "description": "影响版本（发现时的构建/版本号）"},
+            "resolved_build": {"type": "string", "description": "解决版本"},
+            "duplicate_bug_id": {"type": "string", "description": "重复 bug id"},
+            "related_bug_ids": {"type": "array", "description": "相关 bug id 列表"},
+            "deadline": {"type": "string", "description": "处理期限（ISO 时间）"},
+            "found_in": {"type": "string", "enum": list(BUG_FOUND_INS), "description": "发现阶段"},
+            "escaped": {"type": "boolean", "description": "逃逸 bug（上线后才发现）"},
+            "os": {"type": "string", "enum": list(BUG_OS_LIST)},
+            "browser": {"type": "string", "enum": list(BUG_BROWSER_LIST)},
+            "hardware": {"type": "string", "description": "硬件环境"},
+            "keywords": {"type": "string", "description": "关键词"},
+            "mailto": {"type": "array", "description": "抄送（账号 id 列表）"},
+            "feedback_by": {"type": "string", "description": "反馈者"},
+            "sub_status": {"type": "string", "description": "子状态"},
+            "color": {"type": "string", "description": "标题色标"},
+            "confirmed": {"type": "boolean", "description": "人工录入且已认可时置真 → 状态直落 confirmed"},
+            "folder_id": {"type": "string", "description": "归属目录（mc_test_catalog type=bug 的目录 id，可空=未分组）"},
         },
         "required": ["title", "project_id"],
     },
@@ -3775,7 +4676,27 @@ async def bug_create(params: Mapping[str, Any]) -> dict:
         summary=params.get("summary"),
         module=params.get("module"),
         version_id=params.get("version_id"),
+        strategy_id=params.get("strategy_id"),
         requirement_id=params.get("requirement_id"),
+        bug_type=params.get("bug_type"),
+        resolution=params.get("resolution"),
+        opened_build=params.get("opened_build"),
+        resolved_build=params.get("resolved_build"),
+        duplicate_bug_id=params.get("duplicate_bug_id"),
+        related_bug_ids=params.get("related_bug_ids"),
+        deadline=params.get("deadline"),
+        found_in=params.get("found_in"),
+        escaped=params.get("escaped", False),
+        os=params.get("os"),
+        browser=params.get("browser"),
+        hardware=params.get("hardware"),
+        keywords=params.get("keywords"),
+        mailto=params.get("mailto"),
+        feedback_by=params.get("feedback_by"),
+        sub_status=params.get("sub_status"),
+        color=params.get("color"),
+        confirmed=params.get("confirmed", False),
+        folder_id=params.get("folder_id"),
     )
     return {"bug_id": str(bug_id)}
 
@@ -3825,6 +4746,239 @@ async def bug_root_cause(params: Mapping[str, Any]) -> dict:
 
     row = await attach_root_cause(params["bug_id"], params["root_cause"])
     return _root_cause_dict(row)
+
+
+# ── bug.update —— 改非状态字段（写，变更门 + closed 守卫）───────
+@register_method(
+    "bug.update",
+    kind="write",
+    description="改缺陷的非状态字段（禅道对齐）：**变更门**——change_reason 必填；"
+                "**status 不能直接改**（状态流转走 bug.transition，动作守卫表）；"
+                "closed 终态拒编辑。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "bug_id": {"type": "string", "description": "缺陷 UUID"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "title": {"type": "string"},
+            "symptom": {"type": "string", "description": "症状描述"},
+            "summary": {"type": "string"},
+            "resolution_note": {"type": "string", "description": "解决备注（自由文本，与 resolution 枚举互补）"},
+            "severity": {"type": "string", "enum": list(BUG_SEVERITIES)},
+            "priority": {"type": "integer", "enum": list(BUG_PRIORITIES)},
+            "module": {"type": "string", "description": "所属功能模块"},
+            "assignee_id": {"type": "string", "description": "指派给（平台用户）"},
+            "version_id": {"type": "string"},
+            "strategy_id": {"type": "string"},
+            "requirement_id": {"type": "string"},
+            "tags": {"type": "array"},
+            "repro": {"type": "object", "description": "复现维度 steps/env/data/rate"},
+            "case_refs": {"type": "array"},
+            "scenario_refs": {"type": "array"},
+            "scenario_id": {"type": "string"},
+            "bug_type": {"type": "string", "enum": list(BUG_TYPES)},
+            "opened_build": {"type": "string"},
+            "resolved_build": {"type": "string"},
+            "duplicate_bug_id": {"type": "string"},
+            "related_bug_ids": {"type": "array"},
+            "deadline": {"type": "string", "description": "处理期限（ISO 时间）"},
+            "found_in": {"type": "string", "enum": list(BUG_FOUND_INS)},
+            "escaped": {"type": "boolean"},
+            "os": {"type": "string", "enum": list(BUG_OS_LIST)},
+            "browser": {"type": "string", "enum": list(BUG_BROWSER_LIST)},
+            "hardware": {"type": "string"},
+            "keywords": {"type": "string"},
+            "mailto": {"type": "array"},
+            "feedback_by": {"type": "string"},
+            "sub_status": {"type": "string"},
+            "color": {"type": "string"},
+            "actor_id": {"type": "string", "description": "操作人（平台用户）"},
+        },
+        "required": ["bug_id", "change_reason"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def bug_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.update_bug`（变更门 + closed 守卫）。"""
+    return await update_bug(
+        params["bug_id"],
+        {k: v for k, v in params.items()
+         if k not in ("bug_id", "change_reason", "actor_id")},
+        change_reason=params["change_reason"],
+        actor_id=params.get("actor_id"),
+    )
+
+
+# ── bug.transition —— 动作流转（写，动作守卫表驱动）─────────────
+@register_method(
+    "bug.transition",
+    kind="write",
+    description="对缺陷执行状态流转动作（禅道对齐，动作守卫表驱动）："
+                "confirm 确认 / assign 指派 / triage 分流 / resolve 解决 / "
+                "verify 验证 / close 关闭 / reopen 重开。"
+                "守卫：from-status 不符抛 bug_transition_not_allowed（带 allowed_actions）；"
+                "resolve 必填 resolution（fixed→resolved_build、duplicate→duplicate_bug_id 条件必填，"
+                "willnotfix/bydesign → rejected 终态）；reopen 自增 activated_count 并清解决方案/时间戳。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "bug_id": {"type": "string", "description": "缺陷 UUID"},
+            "action": {
+                "type": "string",
+                "enum": list(BUG_ACTIONS),
+                "description": "流转动作（confirm/assign/triage/resolve/verify/close/reopen）",
+            },
+            "resolution": {"type": "string", "enum": list(BUG_RESOLUTIONS), "description": "解决方案（resolve 必填）"},
+            "resolved_build": {"type": "string", "description": "解决版本（resolution=fixed 必填）"},
+            "duplicate_bug_id": {"type": "string", "description": "重复 bug id（resolution=duplicate 必填）"},
+            "assignee_id": {"type": "string", "description": "指派给（assign 必填）"},
+            "comment": {"type": "string", "description": "操作备注（落活动流）"},
+            "actor_id": {"type": "string", "description": "操作人（平台用户）"},
+        },
+        "required": ["bug_id", "action"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def bug_transition(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.apply_bug_action`（返回动作后的完整文档）。"""
+    return await apply_bug_action(
+        params["bug_id"],
+        params["action"],
+        actor_id=params.get("actor_id"),
+        comment=params.get("comment"),
+        resolution=params.get("resolution"),
+        resolved_build=params.get("resolved_build"),
+        duplicate_bug_id=params.get("duplicate_bug_id"),
+        assignee_id=params.get("assignee_id"),
+    )
+
+
+# ── bug.history —— 活动流时间线（读）────────────────────────────
+@register_method(
+    "bug.history",
+    kind="read",
+    description="读单个缺陷的活动流（mc_test_bug_log，时间线）：每次动作/更新一行，"
+                "按发生时刻升序。供详情页时间线与周期复算。",
+    params_schema={
+        "type": "object",
+        "properties": {"bug_id": {"type": "string", "description": "缺陷 UUID"}},
+        "required": ["bug_id"],
+    },
+    returns_schema={"type": "object", "properties": {"entries": {"type": "array"}, "count": {"type": "integer"}}},
+)
+async def bug_history(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.list_bug_log`。"""
+    entries = await list_bug_log(params["bug_id"])
+    return {"entries": entries, "count": len(entries)}
+
+
+# ── bug.enums —— 全枚举 + 中文标签（读，单一真相）───────────────
+@register_method(
+    "bug.enums",
+    kind="read",
+    description="缺陷域全枚举 + 中文标签（单一真相）：状态机/解决方案/缺陷类型/严重度/"
+                "优先级/发现阶段/OS/浏览器 + 动作守卫表（action→from_statuses/required/"
+                "conditional）。前端与 Agent 据此自适应，不硬编码。",
+    params_schema={"type": "object", "properties": {}},
+    returns_schema={"type": "object", "properties": {"enums": {"type": "object"}, "actions": {"type": "object"}}},
+)
+async def bug_enums(params: Mapping[str, Any]) -> dict:
+    """包 defects 枚举常量 + 动作守卫表（纯读，无 DB）。"""
+    from ..defects.models import (
+        BUG_FOUND_IN_LABELS,
+        BUG_RESOLUTION_LABELS,
+        BUG_SEVERITY_LABELS,
+        BUG_STATUS_ALIASES,
+        BUG_TYPE_LABELS,
+        BUG_LONG_LIFE_DAYS,
+        TERMINAL_NOT_EDITABLE,
+    )
+
+    actions = {}
+    for name, spec in BUG_ACTIONS.items():
+        to = spec.to_status
+        actions[name] = {
+            "label": spec.label,
+            "from_statuses": sorted(spec.from_statuses),
+            "to_status": "runtime" if callable(to) else to,
+            "required": list(spec.required),
+            "conditional": [
+                {"field": cf, "equals": cv, "required": list(rf)}
+                for cf, cv, rf in spec.conditional
+            ],
+            "clears": list(spec.clears),
+            "bumps": spec.bumps,
+        }
+    return {
+        "enums": {
+            "statuses": list(BUG_STATUSES),
+            "status_labels": BUG_STATUS_LABELS,
+            "status_aliases": BUG_STATUS_ALIASES,
+            "resolutions": list(BUG_RESOLUTIONS),
+            "resolution_labels": BUG_RESOLUTION_LABELS,
+            "bug_types": list(BUG_TYPES),
+            "bug_type_labels": BUG_TYPE_LABELS,
+            "severities": list(BUG_SEVERITIES),
+            "severity_labels": BUG_SEVERITY_LABELS,
+            "priorities": list(BUG_PRIORITIES),
+            "found_ins": list(BUG_FOUND_INS),
+            "found_in_labels": BUG_FOUND_IN_LABELS,
+            "os_list": list(BUG_OS_LIST),
+            "browser_list": list(BUG_BROWSER_LIST),
+            "long_life_days": BUG_LONG_LIFE_DAYS,
+            "terminal_not_editable": sorted(TERMINAL_NOT_EDITABLE),
+        },
+        "actions": actions,
+    }
+
+
+# ── bug.cycle_report —— 周期报表（读）───────────────────────────
+@register_method(
+    "bug.cycle_report",
+    kind="read",
+    description="缺陷周期报表（20 号文 §4.5）：MTTR 平均修复时长/平均验证时长/总生命周期/"
+                "重开率/超期/长期未决/逃逸率 + 按 severity/type/resolution/status/module/"
+                "assignee/found_in 的分布（对标禅道 report->charts）。"
+                "可按 version_id / strategy_id 收窄。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "version_id": {"type": "string", "description": "按测试版本收窄"},
+            "strategy_id": {"type": "string", "description": "按测试策略收窄"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={"type": "object", "properties": {"total": {"type": "integer"}, "metrics": {"type": "object"}}},
+)
+async def bug_cycle_report(params: Mapping[str, Any]) -> dict:
+    """取数（list_bugs）→ compute_cycle_report 纯函数（reports/cycle.py）。"""
+    from ..reports import compute_cycle_report
+
+    bugs = await list_bugs(
+        params["project_id"],
+        version_id=params.get("version_id"),
+        strategy_id=params.get("strategy_id"),
+    )
+    return compute_cycle_report(bugs)
+
+
+# ── bug.delete —— 真删（写，主表+根因+活动流）───────────────────
+@register_method(
+    "bug.delete",
+    kind="write",
+    description="真删缺陷（主表 + 根因行 + 活动流行）。不可恢复。",
+    params_schema={
+        "type": "object",
+        "properties": {"bug_id": {"type": "string", "description": "缺陷 UUID"}},
+        "required": ["bug_id"],
+    },
+    returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+)
+async def bug_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.defects.delete_bug`。"""
+    ok = await delete_bug(params["bug_id"])
+    return {"ok": ok}
 
 
 # ── workflow.start —— 开工作流运行（写）─────────────────────────
@@ -3936,27 +5090,40 @@ async def tag_list(params: Mapping[str, Any]) -> dict:
 @register_method(
     "transport.list",
     kind="read",
-    description="按项目列传输层（接口管理，design §15.4；可按 kind/status 收窄）。",
+    description="按项目列传输层（接口管理，design §15.4；可按 kind/status 收窄）。"
+                "**分页**：默认 50 条——几百接口时不全量 dump（17 号文断点 4）。",
     params_schema={
         "type": "object",
         "properties": {
             "project_id": {"type": "string", "description": "项目 UUID"},
             "kind": {"type": "string", "enum": list(TRANSPORT_KINDS)},
             "status": {"type": "string", "enum": list(TRANSPORT_STATUSES)},
+            "limit": {"type": "integer", "description": "返回上限，默认 50"},
+            "offset": {"type": "integer", "description": "偏移，默认 0"},
         },
         "required": ["project_id"],
     },
     returns_schema={
         "type": "object",
-        "properties": {"transports": {"type": "array"}, "count": {"type": "integer"}},
+        "properties": {"transports": {"type": "array"}, "count": {"type": "integer"},
+                       "total": {"type": "integer"}},
     },
 )
 async def transport_list(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.assets.list_transports`。"""
-    rows = await list_transports(
-        params["project_id"], kind=params.get("kind"), status=params.get("status")
-    )
-    return {"transports": [_transport_document(row) for row in rows], "count": len(rows)}
+    """包 :func:`testing_platform.assets.list_transports`（分页在方法面做）。"""
+    from ..assets.models import TestTransport
+
+    limit = int(params.get("limit", 50))
+    offset = int(params.get("offset", 0))
+    qs = TestTransport.filter(project_id=_uuid_of(params["project_id"], field_name="project_id"))
+    if params.get("kind"):
+        qs = qs.filter(kind=params["kind"])
+    if params.get("status"):
+        qs = qs.filter(status=params["status"])
+    total = await qs.count()
+    rows = await qs.order_by("code").limit(limit).offset(offset)
+    return {"transports": [_transport_document(row) for row in rows],
+            "count": len(rows), "total": total}
 
 
 @register_method(
@@ -4377,38 +5544,32 @@ def _build_interface_prompt(
     return "\n".join(parts)
 
 
-# ── method_module.* / method.* —— 方法脚本库（01 §5.1）────────────
+# ── method_module.* / method.* —— 方法库（§5.1 重构：一个脚本 = 一个类）────
 @register_method(
     "method_module.create",
     kind="write",
-    description="建方法脚本模块（§5.1：kind=base 全局基础库 / kind=project 项目库，source 存 Python 源码）。",
+    description="建方法类（§5.1：一个脚本=一个 Python 类，source 必含恰好一个类；"
+    "code/名称取类名、备注取类 docstring，保存时 AST 解析静态方法自动登记）。",
     params_schema={
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "如 base.crypto / proj.payment"},
-            "kind": {"type": "string", "enum": ["base", "project"]},
-            "name": {"type": "string", "description": "缺省取 code"},
-            "project_id": {"type": "string", "description": "kind=project 必给；kind=base 必须为空（全局）"},
-            "description": {"type": "string"},
-            "source": {"type": "string", "description": "Python 源码（DB text，01 §8 决策 2）"},
+            "code": {"type": "string", "description": "类名标识；给了 source 时可省略（取源码里的类名）"},
+            "project_id": {"type": "string", "description": "项目 UUID；缺省为全局内置类"},
+            "source": {"type": "string", "description": "Python 源码（含且仅含一个 class，方法全 @staticmethod）"},
             "async_native": {"type": "boolean", "description": "是否异步原生（§5.2）"},
             "status": {
                 "type": "string",
                 "enum": ["draft", "verified", "active", "deprecated", "archived"],
             },
         },
-        "required": ["code", "kind"],
     },
     returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
 )
 async def method_module_create(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.assets.create_method_module`。"""
+    """包 :func:`testing_platform.assets.create_method_module`（source 走 AST 校验与同步）。"""
     module = await create_method_module(
-        code=params["code"],
-        kind=params["kind"],
-        name=params.get("name"),
+        code=params.get("code", ""),
         project_id=params.get("project_id"),
-        description=params.get("description"),
         source=params.get("source", ""),
         async_native=params.get("async_native", False),
         status=params.get("status", "draft"),
@@ -4417,14 +5578,104 @@ async def method_module_create(params: Mapping[str, Any]) -> dict:
 
 
 @register_method(
-    "method_module.list",
-    kind="read",
-    description="列方法脚本模块（给 project_id 则含全局 base + 本项目 project 库，§5.1）。",
+    "method_module.update",
+    kind="write",
+    description="改方法类（§5.1 / design §15.12 变更门：change_reason 必填）。"
+    "带 source 即重跑 AST：同步类名/类备注并重建静态方法注册表（full_ref/入参说明随之更新）。",
     params_schema={
         "type": "object",
         "properties": {
-            "project_id": {"type": "string", "description": "项目 UUID；缺省只列全局 base 模块"},
-            "kind": {"type": "string", "enum": ["base", "project"]},
+            "module_id": {"type": "string", "description": "类 UUID 或 code（=类名）"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "source": {"type": "string", "description": "新 Python 源码（一个类，全静态方法）"},
+            "status": {
+                "type": "string",
+                "enum": ["draft", "verified", "active", "deprecated", "archived"],
+            },
+            "async_native": {"type": "boolean"},
+            "created_by": {"type": "string", "description": "变更人 UUID（变更历史留痕）"},
+        },
+        "required": ["module_id", "change_reason"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def method_module_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_method_module`（变更门 + AST 重同步）。"""
+    module = await update_method_module(
+        params["module_id"],
+        change_reason=params["change_reason"],
+        source=params.get("source"),
+        created_by=params.get("created_by"),
+        **{k: v for k, v in params.items() if k in {"status", "async_native"}},
+    )
+    return _method_module_document(module)
+
+
+@register_method(
+    "method_module.changes",
+    kind="read",
+    description="方法类的变更历史（design §15.12）：每条含变更人 / 时间 / 变更理由 / "
+    "字段级前后 diff（``field_changes``，源码变更即 ``source.from`` / ``source.to`` 全量）。",
+    params_schema={
+        "type": "object",
+        "properties": {"module_id": {"type": "string", "description": "类 UUID 或 code"}},
+        "required": ["module_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"changes": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def method_module_changes(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_changes`（entity_type=method_module）。"""
+    module = await get_method_module(params["module_id"])
+    rows = await list_changes("method_module", module.id)
+    return {"changes": [_change_document(r) for r in rows], "count": len(rows)}
+
+
+@register_method(
+    "method_module.delete",
+    kind="write",
+    description="删方法类（级联删其方法注册行，§5.1）。",
+    params_schema={
+        "type": "object",
+        "properties": {"module_id": {"type": "string", "description": "类 UUID 或 code"}},
+        "required": ["module_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}}},
+)
+async def method_module_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_method_module`。"""
+    await delete_method_module(params["module_id"])
+    return {"deleted": True}
+
+
+@register_method(
+    "method_module.get",
+    kind="read",
+    description="取单个方法类（含源码 + 展开静态方法清单：full_ref/说明/入参说明，§5.1）。",
+    params_schema={
+        "type": "object",
+        "properties": {"module_id": {"type": "string", "description": "类 UUID 或 code"}},
+        "required": ["module_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def method_module_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_method_module` + 方法展开。"""
+    module = await get_method_module(params["module_id"])
+    methods = await list_class_methods(module.id)
+    return {"item": _method_module_document(module, methods=methods)}
+
+
+@register_method(
+    "method_module.list",
+    kind="read",
+    description="列方法类（给 project_id 则含全局内置类 + 本项目类，§5.1；不再分 base/project）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID；缺省只列全局类"},
         },
     },
     returns_schema={
@@ -4434,21 +5685,76 @@ async def method_module_create(params: Mapping[str, Any]) -> dict:
 )
 async def method_module_list(params: Mapping[str, Any]) -> dict:
     """包 :func:`testing_platform.assets.list_method_modules`。"""
-    rows = await list_method_modules(params.get("project_id"), kind=params.get("kind"))
+    rows = await list_method_modules(params.get("project_id"))
     return {"modules": [_method_module_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "method_module.classes",
+    kind="read",
+    description="**方法类目录**（对外检索查看）：每项含 类名/备注/code/状态 + 展开静态方法清单"
+    "（full_ref/方法说明/入参说明 signature），一次查齐（§5.1）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID；缺省只列全局类"},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"classes": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def method_module_classes(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_method_classes`。"""
+    rows = await list_method_classes(params.get("project_id"))
+    return {"classes": rows, "count": len(rows)}
+
+
+@register_method(
+    "method_module.parse",
+    kind="read",
+    description="预览源码解析结果（不落库）：类名/类备注/静态方法清单含入参说明——编辑器「保存前预检」用。",
+    params_schema={
+        "type": "object",
+        "properties": {"source": {"type": "string", "description": "Python 源码（一个类）"}},
+        "required": ["source"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def method_module_parse(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.method_source.parse_class_source`（只读预览）。"""
+    from ..method_source import parse_class_source
+
+    parsed = parse_class_source(params["source"])
+    return {
+        "item": {
+            "class_name": parsed.name,
+            "docstring": parsed.docstring,
+            "methods": [
+                {
+                    "name": m.name,
+                    "is_async": m.is_async,
+                    "docstring": m.docstring,
+                    "signature": m.signature,
+                }
+                for m in parsed.methods
+            ],
+        }
+    }
 
 
 @register_method(
     "method.create",
     kind="write",
-    description="在模块内注册方法（§5.1：full_ref 缺省取 <module.code>.<name>，signature 存参数/返回契约）。",
+    description="在类内手工登记方法（一般用不到：保存源码即 AST 自动登记；full_ref 缺省 <类名>.<name>）。",
     params_schema={
         "type": "object",
         "properties": {
-            "module_id": {"type": "string", "description": "模块 UUID 或 code（如 base.crypto）"},
+            "module_id": {"type": "string", "description": "类 UUID 或 code（=类名）"},
             "name": {"type": "string", "description": "方法名，如 sign"},
-            "full_ref": {"type": "string", "description": "缺省 <module.code>.<name>"},
-            "signature": {"type": "object", "description": "参数/返回契约（JSONB）"},
+            "full_ref": {"type": "string", "description": "缺省 <类名>.<name>"},
+            "signature": {"type": "object", "description": "入参说明 {params:[...], returns:{...}}（JSONB）"},
             "is_async": {"type": "boolean", "description": "同步/异步（§5.2）"},
             "description": {"type": "string"},
         },
@@ -4472,11 +5778,11 @@ async def method_create(params: Mapping[str, Any]) -> dict:
 @register_method(
     "method.list",
     kind="read",
-    description="列方法（可按 module_id 收窄；full_ref 升序，供步骤 method_ref 选方法，§5.1）。",
+    description="列方法（可按 module_id=类收窄；full_ref 升序；带 说明+入参说明，供场景 method_ref 下拉/检索，§5.1）。",
     params_schema={
         "type": "object",
         "properties": {
-            "module_id": {"type": "string", "description": "模块 UUID 或 code；缺省列全部"},
+            "module_id": {"type": "string", "description": "类 UUID 或 code；缺省列全部"},
         },
     },
     returns_schema={
@@ -4485,8 +5791,9 @@ async def method_create(params: Mapping[str, Any]) -> dict:
     },
 )
 async def method_list(params: Mapping[str, Any]) -> dict:
-    """包 :func:`testing_platform.assets.list_methods`。"""
-    rows = await list_methods(params.get("module_id"))
+    """包 :func:`testing_platform.assets.list_class_methods`（原 ``list_methods``，
+    在本模块被方法注册表投影 :func:`list_methods` 遮蔽，故用新名）。"""
+    rows = await list_class_methods(params.get("module_id"))
     return {"methods": [_method_document(row) for row in rows], "count": len(rows)}
 
 
@@ -4575,6 +5882,23 @@ async def dataset_update(params: Mapping[str, Any]) -> dict:
     return _dataset_document(dataset)
 
 
+@register_method(
+    "dataset.delete",
+    kind="write",
+    description="删数据集（返回删除行数，0=不存在不报错）。挂到它的用例 dataset_id 置空（用例本体不删）。",
+    params_schema={
+        "type": "object",
+        "properties": {"dataset_id": {"type": "string", "description": "UUID 主键或 code"}},
+        "required": ["dataset_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def dataset_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_dataset`。"""
+    deleted = await delete_dataset(params["dataset_id"])
+    return {"deleted": int(deleted)}
+
+
 # ════════════════════════════════════════════════════════════════
 # 环境管理（design §15.4 / 05：分层继承 + 7 类型变量 + 密钥脱敏）
 # ════════════════════════════════════════════════════════════════
@@ -4608,6 +5932,7 @@ def _env_var_document(var: Any) -> dict:
         "key": var.key,
         "value": var.value,
         "type": var.type,
+        "purpose": var.purpose,
         "is_secret": bool(var.is_secret),
         "version": var.version,
         "updated_at": _iso(var.updated_at),
@@ -4748,7 +6073,7 @@ async def env_delete(params: Mapping[str, Any]) -> dict:
 @register_method(
     "env.var.create",
     kind="write",
-    description="给环境建变量（05 §2.2）：type 7 类型之一（string/int/float/boolean/json/list/dict），is_secret 走脱敏。",
+    description="给环境建变量（05 §2.2）：type 7 类型之一（string/int/float/boolean/json/list/dict），is_secret 走脱敏，purpose 记用途说明。",
     params_schema={
         "type": "object",
         "properties": {
@@ -4756,6 +6081,7 @@ async def env_delete(params: Mapping[str, Any]) -> dict:
             "key": {"type": "string", "description": "变量名（环境内唯一）"},
             "value": {"description": "变量值（保持原生类型，05 §4）"},
             "type": {"type": "string", "enum": list(ENV_VARIABLE_TYPES)},
+            "purpose": {"type": "string", "description": "用途说明（可选，说明这个变量指向什么/单位是什么）"},
             "is_secret": {"type": "boolean", "description": "密钥变量（读取脱敏、执行注入）"},
         },
         "required": ["env_id", "key"],
@@ -4770,6 +6096,7 @@ async def env_var_create(params: Mapping[str, Any]) -> dict:
         value=params.get("value"),
         type=params.get("type", "string"),
         is_secret=bool(params.get("is_secret", False)),
+        purpose=params.get("purpose"),
     )
     # 回读以拿真值（service create 返回的实例 value 已是原生）
     return _env_var_document(var)
@@ -4779,7 +6106,7 @@ async def env_var_create(params: Mapping[str, Any]) -> dict:
 @register_method(
     "env.var.update",
     kind="write",
-    description="改环境变量（key/value/type/is_secret）；version 递增。",
+    description="改环境变量（key/value/type/is_secret/purpose）；version 递增。",
     params_schema={
         "type": "object",
         "properties": {
@@ -4788,6 +6115,7 @@ async def env_var_create(params: Mapping[str, Any]) -> dict:
             "key": {"type": "string"},
             "value": {"description": "新值（按 type 校验）"},
             "type": {"type": "string", "enum": list(ENV_VARIABLE_TYPES)},
+            "purpose": {"type": "string", "description": "用途说明（可选）"},
             "is_secret": {"type": "boolean"},
         },
         "required": ["var_id"],
@@ -4800,7 +6128,7 @@ async def env_var_update(params: Mapping[str, Any]) -> dict:
         params["var_id"],
         change_reason=params.get("change_reason"),
         **{key: value for key, value in params.items() if key in {
-            "key", "value", "type", "is_secret"
+            "key", "value", "type", "is_secret", "purpose"
         }},
     )
     return _env_var_document(var)
@@ -5260,7 +6588,6 @@ async def scenario_generate(params: Mapping[str, Any]) -> dict:
         purpose=scenario_doc.get("purpose"),
         local_vars=scenario_doc.get("local_vars"),
         flow=scenario_doc.get("flow"),
-        exec_mode=scenario_doc.get("exec_mode", "script_only"),
         status=scenario_doc.get("status", "draft"),
     )
     if steps:
@@ -5335,6 +6662,37 @@ async def bug_triage(params: Mapping[str, Any]) -> dict:
         result["created_bug"] = True
 
     return result
+
+
+# ── bug.available_actions —— 某状态下可执行动作（读，纯函数）────
+@register_method(
+    "bug.available_actions",
+    kind="read",
+    description="查某状态下可执行的流转动作（动作守卫表 BUG_ACTIONS 的纯函数查询，"
+                "无需 bug_id）。前端列表页批量渲染动作菜单、Agent 预判可执行动作时用。"
+                "传 bug_id 则读实际状态与 confirmed 位（更准）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": list(BUG_STATUSES) + ["fixed"], "description": "状态（fixed 别名→resolved）"},
+            "bug_id": {"type": "string", "description": "缺陷 UUID（传它则读实际状态，优先于 status 参数）"},
+            "confirmed": {"type": "boolean", "description": "确认位（影响 reopen 目标态；纯 status 查询时用）"},
+        },
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"status": {"type": "string"}, "actions": {"type": "array"}},
+    },
+)
+async def bug_available_actions(params: Mapping[str, Any]) -> dict:
+    """按 status（或 bug_id 实际状态）查可执行动作。"""
+    from ..defects import available_actions as _aa
+
+    if params.get("bug_id"):
+        doc = await get_bug(params["bug_id"])
+        return {"status": doc["status"], "actions": _aa(doc["status"], confirmed=bool(doc["confirmed"]))}
+    status = _normalize_bug_status(params.get("status", "open"))
+    return {"status": status, "actions": _aa(status, confirmed=bool(params.get("confirmed", False)))}
 
 
 # ── run.status —— 运行状态（读，薄包装）──────────────────────────
@@ -5940,3 +7298,1302 @@ __all__ = [
     "to_jsonable",
     "validate_params",
 ]
+
+
+# ── api.* —— 接口管理（mc_test_api，Apifox 式一等实体）──────────
+# 身份 = id（UUID），code 只是可读句柄（可重复，接口分版本后同一逻辑接口多条）。
+# params/headers/request_body/responses 是**结构说明**；连接配置归环境管，这里不碰。
+@register_method(
+    "api.list",
+    kind="read",
+    description="按项目列接口（可按目录/方法/状态/标签/关键字收窄）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "项目 UUID"},
+            "folder_id": {"type": "string", "description": "目录 UUID（收窄到某目录）"},
+            "method": {"type": "string", "enum": list(API_METHODS)},
+            "status": {"type": "string", "enum": list(API_STATUSES)},
+            "tag": {"type": "string", "description": "标签（精确匹配 tags 里任一项）"},
+            "keyword": {"type": "string", "description": "名称模糊匹配"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"apis": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_apis`。"""
+    rows = await list_apis(
+        params["project_id"],
+        folder_id=params.get("folder_id"),
+        method=params.get("method"),
+        status=params.get("status"),
+        tag=params.get("tag"),
+        keyword=params.get("keyword"),
+    )
+    return {"apis": [_api_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "api.get",
+    kind="read",
+    description="按 id 取单个接口（**只认 id**，code 不是键）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string", "description": "接口 UUID"}},
+        "required": ["api_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}},
+)
+async def api_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_api`。"""
+    return _api_document(await get_api(params["api_id"]))
+
+
+@register_method(
+    "api.changes",
+    kind="read",
+    description="接口的变更历史（design §15.12）：每条含变更人 / 时间 / 变更理由 / "
+    "字段级前后 diff（``field_changes``）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string", "description": "接口 UUID"}},
+        "required": ["api_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"changes": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_changes(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_changes`（entity_type=api）。"""
+    api = await get_api(params["api_id"])
+    rows = await list_changes("api", api.id)
+    return {"changes": [_change_document(r) for r in rows], "count": len(rows)}
+
+
+# ── api.source.* —— 接口来源（绑定的导入方式；一接口多来源；可同步）──
+@register_method(
+    "api.source.list",
+    kind="read",
+    description="一个接口的全部来源（绑定的导入任务/方式/URL/上次同步时间与状态）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}},
+        "required": ["api_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"sources": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_source_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_api_sources`。"""
+    from ..assets import _api_source_document
+
+    rows = await list_api_sources(params["api_id"])
+    return {"sources": [_api_source_document(r) for r in rows], "count": len(rows)}
+
+
+@register_method(
+    "api.source.sync",
+    kind="write",
+    description=(
+        "同步一条来源：重抓其绑定任务的文档 URL → 按该来源的方式重新导入 → "
+        "刷新该接口的内容与来源的 last_synced。spec_url 缺失时报错。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {"source_id": {"type": "string"}},
+        "required": ["source_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"created": {"type": "integer"}, "updated": {"type": "integer"}, "format": {"type": "string"}},
+    },
+)
+async def api_source_sync(params: Mapping[str, Any]) -> dict:
+    """同步一条来源（重抓 → 重导入 → 回写 last_synced）。"""
+    from ..assets import get_api_source, mark_api_source_synced
+    from ..importers import OpenAPIImportError, fetch_spec_url, import_openapi_to_apis
+
+    src = await get_api_source(params["source_id"])
+    if not src.spec_url:
+        raise OpenAPIImportError("该来源没有 spec_url（粘贴导入的来源无法同步）")
+    try:
+        spec = await fetch_spec_url(src.spec_url)
+        result = await import_openapi_to_apis(
+            spec,
+            src.project_id,
+            format=src.source_format,
+            job_id=src.job_id,
+            spec_url=src.spec_url,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 失败也要落到来源状态上
+        await mark_api_source_synced(src.id, status="error", message=f"{type(exc).__name__}: {exc}")
+        raise
+    await mark_api_source_synced(
+        src.id,
+        status="ok",
+        message=f"新建 {result.get('created', 0)} · 更新 {result.get('updated', 0)}",
+    )
+    return {
+        "created": result.get("created", 0),
+        "updated": result.get("updated", 0),
+        "format": result.get("format"),
+    }
+
+
+@register_method(
+    "api.source.delete",
+    kind="write",
+    description="删除一条来源（不再跟踪该导入方式；接口本体不动）。",
+    params_schema={
+        "type": "object",
+        "properties": {"source_id": {"type": "string"}},
+        "required": ["source_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def api_source_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_api_source`。"""
+    from ..assets import delete_api_source
+
+    deleted = await delete_api_source(params["source_id"])
+    return {"deleted": int(deleted)}
+
+
+@register_method(
+    "api.create",
+    kind="write",
+    description=(
+        "建接口（mc_test_api）：method/path + 结构说明（params/headers/body/responses）+ "
+        "目录/标签/责任人。code 缺省自增（API-xxxx，可读句柄非唯一键）；身份是 id。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string", "description": "接口名称（必填）"},
+            "method": {"type": "string", "enum": list(API_METHODS)},
+            "path": {"type": "string", "description": "/api/v1/orders/{id}"},
+            "code": {"type": "string", "description": "可读句柄（缺省自增 API-xxxx）"},
+            "folder_id": {"type": "string", "description": "目录 UUID"},
+            "protocol": {"type": "string", "enum": list(API_PROTOCOLS)},
+            "status": {"type": "string", "enum": list(API_STATUSES)},
+            "description": {"type": "string", "description": "说明/备注（同一字段）"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "owner_id": {"type": "string", "description": "责任人 UUID"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "order": {"type": "integer", "description": "目录内排序"},
+            "params": {"type": "array", "description": "参数说明 [{name,in,type,required,description,example,default}]"},
+            "headers": {"type": "array", "description": "请求头说明 [{name,type,required,description,example}]"},
+            "cookies": {"type": "array", "description": "Cookie 说明 [{name,value,description,required}]（独立于 params/headers）"},
+            "body_type": {"type": "string", "enum": list(API_BODY_TYPES)},
+            "request_body": {"type": "object", "description": "请求体结构说明（schema 树 + 示例）"},
+            "responses": {"type": "array", "description": "响应说明 [{status_code,name,content_type,schema,example}]"},
+            "requirement_id": {"type": "string", "description": "关联需求 UUID（主脊）"},
+            "version_id": {"type": "string", "description": "发布版本 UUID（与生产一致；暂不自动关联）"},
+            "source": {"type": "string", "enum": list(API_SOURCES)},
+            "source_ref": {"type": "object", "description": "溯源 {operationId?, file?, line?}"},
+            "created_by": {"type": "string", "description": "创建人 UUID"},
+        },
+        "required": ["project_id", "name", "method", "path"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def api_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_api`。"""
+    api = await create_api(
+        project_id=params["project_id"],
+        name=params["name"],
+        method=params["method"],
+        path=params["path"],
+        code=params.get("code"),
+        folder_id=params.get("folder_id"),
+        protocol=params.get("protocol", "http"),
+        status=params.get("status", "designing"),
+        description=params.get("description"),
+        tags=params.get("tags"),
+        owner_id=params.get("owner_id"),
+        priority=params.get("priority"),
+        order=params.get("order", 0),
+        params=params.get("params"),
+        headers=params.get("headers"),
+        body_type=params.get("body_type", "none"),
+        request_body=params.get("request_body"),
+        responses=params.get("responses"),
+        requirement_id=params.get("requirement_id"),
+        version_id=params.get("version_id"),
+        source=params.get("source", "manual"),
+        source_ref=params.get("source_ref"),
+        created_by=params.get("created_by"),
+    )
+    return _api_document(api)
+
+
+@register_method(
+    "api.update",
+    kind="write",
+    description="改接口：**必须**带 change_reason（变更门，design §15.12）；updated_by 记最后更新人。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "api_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "updated_by": {"type": "string", "description": "最后更新人 UUID"},
+            "propagation": {"type": "object"},
+            "rollback_ref": {"description": "可回滚依据"},
+            "code": {"type": "string"},
+            "name": {"type": "string"},
+            "method": {"type": "string", "enum": list(API_METHODS)},
+            "path": {"type": "string"},
+            "protocol": {"type": "string", "enum": list(API_PROTOCOLS)},
+            "status": {"type": "string", "enum": list(API_STATUSES)},
+            "description": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "owner_id": {"type": "string"},
+            "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "order": {"type": "integer"},
+            "params": {"type": "array"},
+            "headers": {"type": "array"},
+            "cookies": {"type": "array"},
+            "body_type": {"type": "string", "enum": list(API_BODY_TYPES)},
+            "request_body": {"type": "object"},
+            "responses": {"type": "array"},
+            "requirement_id": {"type": "string"},
+            "version_id": {"type": "string"},
+            "folder_id": {"type": "string"},
+        },
+        "required": ["api_id", "change_reason"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def api_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_api`；缺 ``change_reason`` 即变更门拦截。"""
+    change_reason = params.get("change_reason")
+    if not change_reason or not str(change_reason).strip():
+        raise ChangeReasonRequiredError(
+            "api.update 必须提供 change_reason（design §15.12 变更门：变更必有因）"
+        )
+    values = {key: value for key, value in params.items() if key in API_EDITABLE_FIELDS}
+    api = await update_api(
+        params["api_id"],
+        change_reason=str(change_reason).strip(),
+        propagation=params.get("propagation"),
+        rollback_ref=params.get("rollback_ref"),
+        updated_by=params.get("updated_by"),
+        **values,
+    )
+    return _api_document(api)
+
+
+@register_method(
+    "api.move",
+    kind="write",
+    description="移动接口到目标目录（排序语义，不走变更门——不改变接口文档内容）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "api_id": {"type": "string"},
+            "folder_id": {"type": ["string", "null"], "description": "目标目录 UUID（null = 归根）"},
+            "order": {"type": "integer"},
+        },
+        "required": ["api_id", "folder_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "folder_id": {"type": ["string", "null"]}}},
+)
+async def api_move(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.move_api`。"""
+    api = await move_api(
+        params["api_id"], folder_id=params.get("folder_id"), order=params.get("order", 0)
+    )
+    return _api_document(api)
+
+
+@register_method(
+    "api.delete",
+    kind="write",
+    description="删除接口（返回删除行数，0=不存在不报错）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}},
+        "required": ["api_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def api_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_api`。"""
+    deleted = await delete_api(params["api_id"])
+    return {"deleted": int(deleted)}
+
+
+# ── api_folder.* —— 接口目录树 ─────────────────────────────────
+@register_method(
+    "api_folder.list",
+    kind="read",
+    description="按项目列接口目录（parent_id/order/name 排序，前端组树）。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"folders": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_folder_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_folders`。"""
+    rows = await list_folders(params["project_id"])
+    return {"folders": [_api_folder_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "api_folder.create",
+    kind="write",
+    description="建接口目录（可嵌套；父目录必须同项目）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string"},
+            "parent_id": {"type": "string", "description": "父目录 UUID（空 = 根）"},
+            "order": {"type": "integer"},
+        },
+        "required": ["project_id", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}},
+)
+async def api_folder_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_folder`。"""
+    folder = await create_folder(
+        project_id=params["project_id"],
+        name=params["name"],
+        parent_id=params.get("parent_id"),
+        order=params.get("order", 0),
+    )
+    return _api_folder_document(folder)
+
+
+@register_method(
+    "api_folder.update",
+    kind="write",
+    description="改目录（改名/换父/排序）；换父做防循环校验。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "folder_id": {"type": "string"},
+            "name": {"type": "string"},
+            "parent_id": {"type": ["string", "null"], "description": "新父（null = 归根）"},
+            "order": {"type": "integer"},
+        },
+        "required": ["folder_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}},
+)
+async def api_folder_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_folder`。
+
+    ``parent_id`` 显式判键（区分「没传」与「传 null 归根」）。
+    """
+    kwargs: dict[str, Any] = {}
+    if "name" in params:
+        kwargs["name"] = params["name"]
+    if "parent_id" in params:
+        kwargs["parent_id"] = params["parent_id"]
+    if "order" in params:
+        kwargs["order"] = params["order"]
+    folder = await update_folder(params["folder_id"], **kwargs)
+    return _api_folder_document(folder)
+
+
+@register_method(
+    "api_folder.delete",
+    kind="write",
+    description="删目录（级联删子目录；挂其下的接口 folder_id 由 FK SET NULL 归根，接口不删）。",
+    params_schema={
+        "type": "object",
+        "properties": {"folder_id": {"type": "string"}},
+        "required": ["folder_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def api_folder_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_folder`。"""
+    deleted = await delete_folder(params["folder_id"])
+    return {"deleted": int(deleted)}
+
+
+# ── catalog.* —— 统一目录树（需求/用例/场景/接口共用一张表，type 区分）──
+# idiom 照 api_folder.*；差别：入参/行文档多 ``type``；list 按 project+type 过滤。
+@register_method(
+    "catalog.list",
+    kind="read",
+    description="按项目列统一目录（可按 type 收窄：requirement|case|scenario|api；"
+                "parent_id/order/name 排序，前端组树）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "type": {"type": "string", "enum": list(CATALOG_TYPES), "description": "目录类型（可省略=全部）"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"folders": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def catalog_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_catalogs`。"""
+    rows = await list_catalogs(params["project_id"], params.get("type"))
+    return {"folders": [_catalog_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "catalog.create",
+    kind="write",
+    description="建统一目录（可嵌套；父目录必须同项目**同 type**，跨类型挂靠拒绝）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "type": {"type": "string", "enum": list(CATALOG_TYPES), "description": "目录类型"},
+            "name": {"type": "string"},
+            "parent_id": {"type": "string", "description": "父目录 UUID（空 = 根）"},
+            "order": {"type": "integer"},
+        },
+        "required": ["project_id", "type", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}},
+)
+async def catalog_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_catalog`。"""
+    folder = await create_catalog(
+        project_id=params["project_id"],
+        type=params["type"],
+        name=params["name"],
+        parent_id=params.get("parent_id"),
+        order=params.get("order", 0),
+    )
+    return _catalog_document(folder)
+
+
+@register_method(
+    "catalog.update",
+    kind="write",
+    description="改目录（改名/换父/排序）；换父做防循环 + 同 type 校验。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "folder_id": {"type": "string"},
+            "name": {"type": "string"},
+            "parent_id": {"type": ["string", "null"], "description": "新父（null = 归根）"},
+            "order": {"type": "integer"},
+        },
+        "required": ["folder_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}}},
+)
+async def catalog_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_catalog`。
+
+    ``parent_id`` 显式判键（区分「没传」与「传 null 归根」）。
+    """
+    kwargs: dict[str, Any] = {}
+    if "name" in params:
+        kwargs["name"] = params["name"]
+    if "parent_id" in params:
+        kwargs["parent_id"] = params["parent_id"]
+    if "order" in params:
+        kwargs["order"] = params["order"]
+    folder = await update_catalog(params["folder_id"], **kwargs)
+    return _catalog_document(folder)
+
+
+@register_method(
+    "catalog.delete",
+    kind="write",
+    description="删目录（级联删子目录；挂其下的用例 folder_id 显式置 NULL 归根，用例不删）。",
+    params_schema={
+        "type": "object",
+        "properties": {"folder_id": {"type": "string"}},
+        "required": ["folder_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def catalog_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_catalog`。"""
+    deleted = await delete_catalog(params["folder_id"])
+    return {"deleted": int(deleted)}
+
+
+@register_method(
+    "api.import_openapi",
+    kind="write",
+    description=(
+        "导入接口文档 → **mc_test_api**（全字段：method/path/params/headers/body/"
+        "responses/tags；首个 tag 派生目录）。**支持五种方式**：auto 自动识别、"
+        "OpenAPI 3.x、Swagger 2.0、Postman Collection、**apifox**、HAR 抓包——"
+        "``format`` 显式指定（推荐，不猜）。幂等键 = project+method+path。"
+        "**dry_run=true 只预览不落库**。``offset/limit`` 分批导入（手动导入进度："
+        "前端按 total 分批调用并上报进度）。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "归属项目 UUID"},
+            "spec": {
+                "type": ["object", "string"],
+                "description": "接口文档：已解析 dict 或 JSON/YAML 文本",
+            },
+            "spec_url": {"type": "string", "description": "规格 URL（与 spec 二选一）"},
+            "format": {
+                "type": "string",
+                "enum": ["auto", "openapi3", "swagger2", "postman", "apifox", "har"],
+                "description": "导入方式：显式指定（不猜）或 auto 自动识别；默认 auto",
+            },
+            "dry_run": {"type": "boolean", "description": "只预览不落库（默认 false）"},
+            "offset": {"type": "integer", "description": "分批导入起始（配合 limit 做进度）"},
+            "limit": {"type": "integer", "description": "分批导入批量（配合 offset）"},
+            "created_by": {"type": "string", "description": "创建人 UUID"},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "created": {"type": "integer"},
+            "updated": {"type": "integer"},
+            "skipped": {"type": "integer"},
+            "folders": {"type": "array", "description": "一级目录名（兼容口径）"},
+            "folder_tree": {
+                "type": "array",
+                "description": "嵌套目录树（dry-run）：{name, path, count, total, children, endpoints}",
+            },
+            "ungrouped": {"type": "integer", "description": "无 tag 的接口数（dry-run）"},
+            "format": {"type": "string", "description": "实际使用的格式"},
+            "total": {"type": "integer", "description": "本次解析出的接口总数（进度分母）"},
+            "endpoints": {"type": "array"},
+        },
+    },
+)
+async def api_import_openapi(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.importers.import_openapi_to_apis`（spec 或 spec_url）。"""
+    from ..importers import OpenAPIImportError, fetch_spec_url, import_openapi_to_apis
+
+    spec = params.get("spec")
+    if spec is None and params.get("spec_url"):
+        spec = await fetch_spec_url(str(params["spec_url"]))
+    if spec is None:
+        raise OpenAPIImportError("必须提供 spec（dict 或 JSON/YAML 字符串）或 spec_url（远程抓取）")
+    offset = params.get("offset")
+    limit = params.get("limit")
+    return await import_openapi_to_apis(
+        spec,
+        params["project_id"],
+        format=params.get("format"),
+        dry_run=bool(params.get("dry_run")),
+        offset=int(offset) if offset is not None else None,
+        limit=int(limit) if limit is not None else None,
+        created_by=params.get("created_by"),
+    )
+
+
+# ── api.import_job.* —— 导入任务（可配置的定时导入）────────────
+@register_method(
+    "api.import_job.list",
+    kind="read",
+    description="按项目列接口导入任务（created_at 旧 → 新）。",
+    params_schema={
+        "type": "object",
+        "properties": {"project_id": {"type": "string"}},
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"jobs": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_import_job_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_import_jobs`。"""
+    rows = await list_import_jobs(params["project_id"])
+    return {"jobs": [_import_job_document(r) for r in rows], "count": len(rows)}
+
+
+@register_method(
+    "api.import_job.get",
+    kind="read",
+    description="取一条导入任务（前端轮询进度/状态用）。",
+    params_schema={
+        "type": "object",
+        "properties": {"job_id": {"type": "string"}},
+        "required": ["job_id"],
+    },
+    returns_schema={"type": "object"},
+)
+async def api_import_job_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.get_import_job`。"""
+    return _import_job_document(await get_import_job(params["job_id"]))
+
+
+@register_method(
+    "api.import_job.create",
+    kind="write",
+    description=(
+        "建导入任务：文档来源（spec_url 或 spec_text）+ 导入方式（source_format，"
+        "含 apifox）+ 节奏（schedule.kind=manual/hourly/daily/weekly）。定时任务"
+        "必须走 spec_url。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "name": {"type": "string"},
+            "source_format": {"type": "string", "enum": list(API_SOURCE_FORMATS)},
+            "spec_url": {"type": "string", "description": "文档 URL（定时任务必填）"},
+            "spec_text": {"type": "string", "description": "文档原文（粘贴/上传；仅手动）"},
+            "schedule": {
+                "type": "object",
+                "description": '{kind: manual|hourly|daily|weekly, time: "HH:MM", weekday: 0-6}',
+            },
+            "enabled": {"type": "boolean", "description": "默认 true；false = 暂停定时"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["project_id", "name"],
+    },
+    returns_schema={"type": "object"},
+)
+async def api_import_job_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.create_import_job`。"""
+    job = await create_import_job(
+        project_id=params["project_id"],
+        name=params["name"],
+        source_format=params.get("source_format") or "auto",
+        spec_url=params.get("spec_url"),
+        spec_text=params.get("spec_text"),
+        schedule=params.get("schedule") or {"kind": "manual"},
+        enabled=bool(params.get("enabled", True)),
+        created_by=params.get("created_by"),
+    )
+    return _import_job_document(job)
+
+
+@register_method(
+    "api.import_job.update",
+    kind="write",
+    description="改导入任务（名/方式/来源/节奏/启停）。schedule 变化后重算 next_run_at。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "job_id": {"type": "string"},
+            "name": {"type": "string"},
+            "source_format": {"type": "string", "enum": list(API_SOURCE_FORMATS)},
+            "spec_url": {"type": ["string", "null"]},
+            "spec_text": {"type": ["string", "null"]},
+            "schedule": {"type": "object"},
+            "enabled": {"type": "boolean"},
+        },
+        "required": ["job_id"],
+    },
+    returns_schema={"type": "object"},
+)
+async def api_import_job_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.update_import_job`。"""
+    values = {
+        key: params[key]
+        for key in ("name", "source_format", "spec_url", "spec_text", "schedule", "enabled")
+        if key in params
+    }
+    return _import_job_document(await update_import_job(params["job_id"], values))
+
+
+@register_method(
+    "api.import_job.delete",
+    kind="write",
+    description="删导入任务（物理删除；导入出的接口不受影响）。",
+    params_schema={
+        "type": "object",
+        "properties": {"job_id": {"type": "string"}},
+        "required": ["job_id"],
+    },
+    returns_schema={"type": "object", "properties": {"deleted": {"type": "integer"}}},
+)
+async def api_import_job_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.delete_import_job`。"""
+    deleted = await delete_import_job(params["job_id"])
+    return {"deleted": int(deleted)}
+
+
+@register_method(
+    "api.import_job.run",
+    kind="write",
+    description=(
+        "立即执行一条导入任务（服务端取文档 → 按 source_format 显式导入 → 记录 "
+        "last_run/last_result）。dry_run=true 只预览。手动导入的分批进度由前端循环 "
+        "api.import_openapi（offset/limit）驱动，本方法一次跑完。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "job_id": {"type": "string"},
+            "dry_run": {"type": "boolean"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["job_id"],
+    },
+    returns_schema={"type": "object"},
+)
+async def api_import_job_run(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.importers.run_import_job`。"""
+    from ..importers import run_import_job
+
+    return await run_import_job(
+        params["job_id"],
+        dry_run=bool(params.get("dry_run")),
+        created_by=params.get("created_by"),
+    )
+
+
+# ── api ↔ 用例 / 场景 直连（P5）────────────────────────────────
+@register_method(
+    "api.case.link",
+    kind="write",
+    description="接口↔用例关联（幂等：重复链接更新 order 返回既有行）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "api_id": {"type": "string"},
+            "case_id": {"type": "string"},
+            "order": {"type": "integer"},
+        },
+        "required": ["api_id", "case_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}, "case_id": {"type": "string"}, "order": {"type": "integer"}},
+    },
+)
+async def api_case_link(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.link_api_case`。"""
+    link = await link_api_case(params["api_id"], params["case_id"], order=params.get("order", 0))
+    return {
+        "api_id": str(link.api_id),
+        "case_id": str(link.case_id),
+        "order": link.order,
+    }
+
+
+@register_method(
+    "api.case.unlink",
+    kind="write",
+    description="解除接口↔用例关联（返回删除行数）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}, "case_id": {"type": "string"}},
+        "required": ["api_id", "case_id"],
+    },
+    returns_schema={"type": "object", "properties": {"unlinked": {"type": "integer"}}},
+)
+async def api_case_unlink(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.unlink_api_case`。"""
+    deleted = await unlink_api_case(params["api_id"], params["case_id"])
+    return {"unlinked": int(deleted)}
+
+
+@register_method(
+    "api.cases",
+    kind="read",
+    description="引用该接口的用例列表（接口详情「被哪些用例覆盖」面板）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}},
+        "required": ["api_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"cases": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_cases(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_api_cases`。"""
+    rows = await list_api_cases(params["api_id"])
+    return {"cases": [_case_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "api.scenario.link",
+    kind="write",
+    description="接口↔场景关联（幂等；场景步骤 params.api_id 之外再挂显式关联，供影响面反查）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "api_id": {"type": "string"},
+            "scenario_id": {"type": "string"},
+            "order": {"type": "integer"},
+        },
+        "required": ["api_id", "scenario_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}, "scenario_id": {"type": "string"}, "order": {"type": "integer"}},
+    },
+)
+async def api_scenario_link(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.link_api_scenario`。"""
+    link = await link_api_scenario(params["api_id"], params["scenario_id"], order=params.get("order", 0))
+    return {
+        "api_id": str(link.api_id),
+        "scenario_id": str(link.scenario_id),
+        "order": link.order,
+    }
+
+
+@register_method(
+    "api.scenario.unlink",
+    kind="write",
+    description="解除接口↔场景关联（返回删除行数）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}, "scenario_id": {"type": "string"}},
+        "required": ["api_id", "scenario_id"],
+    },
+    returns_schema={"type": "object", "properties": {"unlinked": {"type": "integer"}}},
+)
+async def api_scenario_unlink(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.unlink_api_scenario`。"""
+    deleted = await unlink_api_scenario(params["api_id"], params["scenario_id"])
+    return {"unlinked": int(deleted)}
+
+
+@register_method(
+    "api.scenarios",
+    kind="read",
+    description="引用该接口的场景列表（接口详情「被哪些场景引用」面板）。",
+    params_schema={
+        "type": "object",
+        "properties": {"api_id": {"type": "string"}},
+        "required": ["api_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"scenarios": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def api_scenarios(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_api_scenarios`。"""
+    rows = await list_api_scenarios(params["api_id"])
+    return {"scenarios": [_scenario_document(row) for row in rows], "count": len(rows)}
+
+
+# ── scenario.apis / case.apis —— 反向：我引用了哪些接口（读）──────
+@register_method(
+    "scenario.apis",
+    kind="read",
+    description=(
+        "该场景引用的接口列表（沿步骤 params.api_id 派生的关联索引；"
+        "供场景信息卡「引用接口」展示）。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {"scenario_id": {"type": "string", "description": "UUID 主键或 SCN-xxxx code"}},
+        "required": ["scenario_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"apis": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def scenario_apis(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_scenario_apis`。"""
+    rows = await list_scenario_apis(params["scenario_id"])
+    return {"apis": [_api_document(row) for row in rows], "count": len(rows)}
+
+
+@register_method(
+    "case.apis",
+    kind="read",
+    description=(
+        "该用例覆盖的接口列表（沿「用例→场景→步骤 params.api_id」派生的关联索引；"
+        "供用例详情「覆盖接口」展示）。"
+    ),
+    params_schema={
+        "type": "object",
+        "properties": {"case_id": {"type": "string"}},
+        "required": ["case_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"apis": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def case_apis(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.assets.list_case_apis`。"""
+    rows = await list_case_apis(params["case_id"])
+    return {"apis": [_api_document(row) for row in rows], "count": len(rows)}
+
+
+# ════════════════════════════════════════════════════════════════
+# 测试策略域（strategy，用户定版 2026-10-14：冒烟/全量/回归/性能四类；
+# 一轮 = 挂版本 + 勾选用例 + 分配人员 + 测试时间 + 测试结果）
+# ════════════════════════════════════════════════════════════════
+
+# ── strategy.create —— 建测试策略（写）──────────────────────────
+@register_method(
+    "strategy.create",
+    kind="write",
+    description="建测试策略（一轮测试：冒烟/全量/回归/性能四类，挂测试版本，"
+                "可带用例勾选、测试时间、本轮测试/开发人员名单）。code 自动 STRAT-xxxx。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "name": {"type": "string", "description": "策略名称（必填）"},
+            "strategy_type": {
+                "type": "string",
+                "enum": list(STRATEGY_TYPES),
+                "description": "冒烟 smoke / 全量 full / 回归 regression / 性能 performance",
+            },
+            "version_id": {"type": "string", "description": "测试版本 UUID（mc_test_project_version）"},
+            "description": {"type": "string"},
+            "status": {"type": "string", "enum": ["draft", "pending"], "description": "缺省 draft"},
+            "start_time": {"type": "string", "description": "计划开始时间（ISO）"},
+            "end_time": {"type": "string", "description": "计划结束时间（ISO）"},
+            "actual_end_time": {"type": "string", "description": "实际完成时间（ISO；报告延期分析用）"},
+            "delay_analysis": {"type": "string", "description": "延期原因分析（人工填）"},
+            "owner_id": {"type": "string", "description": "本轮负责人 UUID"},
+            "testers": {"type": "array", "description": "本轮测试人员（平台用户 id 列表）"},
+            "developers": {"type": "array", "description": "本轮开发人员（平台用户 id 列表）"},
+            "created_by": {"type": "string", "description": "创建者 UUID"},
+            "case_ids": {"type": "array", "description": "勾选用例 id 列表（可空，后配）"},
+        },
+        "required": ["project_id", "name"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "code": {"type": "string"}}},
+)
+async def strategy_create(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.create_strategy`（返回完整详情，同 strategy.get）。"""
+    from ..strategy import create_strategy, get_strategy
+
+    strategy = await create_strategy(
+        project_id=params["project_id"],
+        name=params["name"],
+        strategy_type=params.get("strategy_type", "smoke"),
+        version_id=params.get("version_id"),
+        description=params.get("description"),
+        status=params.get("status", "draft"),
+        start_time=params.get("start_time"),
+        end_time=params.get("end_time"),
+        actual_end_time=params.get("actual_end_time"),
+        delay_analysis=params.get("delay_analysis"),
+        owner_id=params.get("owner_id"),
+        testers=params.get("testers"),
+        developers=params.get("developers"),
+        created_by=params.get("created_by"),
+        case_ids=params.get("case_ids"),
+    )
+    return await get_strategy(strategy.id)
+
+
+# ── strategy.update —— 改策略（写，变更门强制）──────────────────
+@register_method(
+    "strategy.update",
+    kind="write",
+    description="改测试策略：**必须**带 change_reason（变更门），写 mc_test_change_record。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "change_reason": {"type": "string", "description": "变更理由（变更门必填）"},
+            "name": {"type": "string"},
+            "strategy_type": {"type": "string", "enum": list(STRATEGY_TYPES)},
+            "version_id": {"type": "string"},
+            "description": {"type": "string"},
+            "status": {"type": "string", "enum": list(STRATEGY_STATUSES)},
+            "start_time": {"type": "string"},
+            "end_time": {"type": "string"},
+            "actual_end_time": {"type": "string", "description": "实际完成时间（ISO；报告延期分析用）"},
+            "delay_analysis": {"type": "string", "description": "延期原因分析（人工填）"},
+            "owner_id": {"type": "string"},
+            "testers": {"type": "array", "description": "本轮测试人员（平台用户 id 列表；覆盖）"},
+            "developers": {"type": "array", "description": "本轮开发人员（平台用户 id 列表；覆盖）"},
+            "created_by": {"type": "string", "description": "变更人 UUID"},
+        },
+        "required": ["strategy_id", "change_reason"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "version": {"type": "integer"}}},
+)
+async def strategy_update(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.update_strategy`（返回完整详情，同 strategy.get）。"""
+    from ..strategy import get_strategy, update_strategy
+
+    values = {
+        key: params[key]
+        for key in ("name", "strategy_type", "version_id", "description", "status",
+                    "start_time", "end_time", "actual_end_time", "delay_analysis",
+                    "owner_id", "testers", "developers")
+        if key in params
+    }
+    await update_strategy(
+        params["strategy_id"],
+        change_reason=params["change_reason"],
+        values=values,
+        created_by=params.get("created_by"),
+    )
+    return await get_strategy(params["strategy_id"])
+
+
+# ── strategy.list —— 列测试策略（读）────────────────────────────
+@register_method(
+    "strategy.list",
+    kind="read",
+    description="列测试项目下测试策略（可按 version_id / strategy_type / status 收窄），带结果汇总。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "测试项目 UUID"},
+            "version_id": {"type": "string", "description": "按测试版本收窄"},
+            "strategy_type": {"type": "string", "enum": list(STRATEGY_TYPES)},
+            "status": {"type": "string", "enum": list(STRATEGY_STATUSES)},
+        },
+        "required": ["project_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"items": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def strategy_list(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.list_strategies`。"""
+    from ..strategy import list_strategies
+
+    rows = await list_strategies(
+        params["project_id"],
+        version_id=params.get("version_id"),
+        strategy_type=params.get("strategy_type"),
+        status=params.get("status"),
+    )
+    return {"items": rows, "count": len(rows)}
+
+
+# ── strategy.get —— 取策略详情（读，含勾选用例 + 汇总）──────────
+@register_method(
+    "strategy.get",
+    kind="read",
+    description="取单个测试策略详情（含勾选用例、每例分配与结果、结果汇总）。",
+    params_schema={
+        "type": "object",
+        "properties": {"strategy_id": {"type": "string", "description": "策略 UUID"}},
+        "required": ["strategy_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "cases": {"type": "array"}}},
+)
+async def strategy_get(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.get_strategy`。"""
+    from ..strategy import get_strategy
+
+    return await get_strategy(params["strategy_id"])
+
+
+# ── strategy.delete —— 删策略（写）──────────────────────────────
+@register_method(
+    "strategy.delete",
+    kind="write",
+    description="删测试策略（真删：主行 + 勾选行；历史 run/bug 不动）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["strategy_id"],
+    },
+    returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+)
+async def strategy_delete(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.delete_strategy`。"""
+    from ..strategy import delete_strategy
+
+    await delete_strategy(params["strategy_id"], created_by=params.get("created_by"))
+    return {"ok": True}
+
+
+# ── strategy.set_cases —— 勾选用例（写，全量差异同步）───────────
+@register_method(
+    "strategy.set_cases",
+    kind="write",
+    description="全量重设策略勾选的用例（差异同步）：新勾选建行、取消删行、"
+                "已有行保留结果；可带默认 assignee_id / exec_mode。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "case_ids": {"type": "array", "description": "勾选用例 id 全集（空=清空勾选）"},
+            "assignee_id": {"type": "string", "description": "新勾选行的默认执行人（可空）"},
+            "exec_mode": {"type": "string", "enum": list(STRATEGY_EXEC_MODES),
+                          "description": "新勾选行的执行方式（缺省 manual）"},
+            "created_by": {"type": "string"},
+        },
+        "required": ["strategy_id", "case_ids"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"added": {"type": "array"}, "removed": {"type": "array"}, "kept": {"type": "integer"}},
+    },
+)
+async def strategy_set_cases(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.set_strategy_cases`。"""
+    from ..strategy import set_strategy_cases
+
+    return await set_strategy_cases(
+        params["strategy_id"],
+        params["case_ids"],
+        assignee_id=params.get("assignee_id"),
+        exec_mode=params.get("exec_mode"),
+        created_by=params.get("created_by"),
+    )
+
+
+# ── strategy.assign_case —— 改派/改执行方式（写）────────────────
+@register_method(
+    "strategy.assign_case",
+    kind="write",
+    description="改策略内单条用例的执行人/执行方式（勾选行必须已存在）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "case_id": {"type": "string"},
+            "assignee_id": {"type": "string", "description": "分配给谁（可空=不改）"},
+            "exec_mode": {"type": "string", "enum": list(STRATEGY_EXEC_MODES)},
+        },
+        "required": ["strategy_id", "case_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}}},
+)
+async def strategy_assign_case(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.assign_case`。"""
+    from ..strategy import assign_case
+
+    row = await assign_case(
+        params["strategy_id"],
+        params["case_id"],
+        assignee_id=params.get("assignee_id"),
+        exec_mode=params.get("exec_mode"),
+    )
+    return {"id": str(row.id), "assignee_id": str(row.assignee_id) if row.assignee_id else None,
+            "exec_mode": row.exec_mode}
+
+
+# ── strategy.record_result —— 录测试结果（写）───────────────────
+@register_method(
+    "strategy.record_result",
+    kind="write",
+    description="录策略内单条用例的测试结果（人工执行录入 / 自动化回写同一落点）；"
+                "executed_at 服务端打点。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "case_id": {"type": "string"},
+            "result": {"type": "string", "enum": list(STRATEGY_CASE_RESULTS)},
+            "note": {"type": "string", "description": "结果备注（人工执行留痕）"},
+            "executed_by": {"type": "string", "description": "结果录入人 UUID"},
+        },
+        "required": ["strategy_id", "case_id", "result"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "result": {"type": "string"}}},
+)
+async def strategy_record_result(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.record_case_result`。"""
+    from ..strategy import record_case_result
+
+    row = await record_case_result(
+        params["strategy_id"],
+        params["case_id"],
+        result=params["result"],
+        note=params.get("note"),
+        executed_by=params.get("executed_by"),
+    )
+    return {"id": str(row.id), "result": row.result}
+
+
+# ── strategy.remove_case —— 取消勾选（写）───────────────────────
+@register_method(
+    "strategy.remove_case",
+    kind="write",
+    description="取消策略内单条用例的勾选（连同其分配与结果）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "strategy_id": {"type": "string"},
+            "case_id": {"type": "string"},
+        },
+        "required": ["strategy_id", "case_id"],
+    },
+    returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+)
+async def strategy_remove_case(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.remove_case`。"""
+    from ..strategy import remove_case
+
+    await remove_case(params["strategy_id"], params["case_id"])
+    return {"ok": True}
+
+
+# ── strategy.cases —— 列勾选用例（读，轻量）─────────────────────
+@register_method(
+    "strategy.cases",
+    kind="read",
+    description="列策略勾选的用例行（勾选 + 分配 + 结果），轻量不带策略主体。",
+    params_schema={
+        "type": "object",
+        "properties": {"strategy_id": {"type": "string"}},
+        "required": ["strategy_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"cases": {"type": "array"}, "count": {"type": "integer"}},
+    },
+)
+async def strategy_cases(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.get_strategy` 的用例段。"""
+    from ..strategy import get_strategy
+
+    doc = await get_strategy(params["strategy_id"])
+    cases = doc["cases"]
+    return {"cases": cases, "count": len(cases), "summary": doc["summary"]}
+
+
+# ── strategy.report —— 策略统计报告（读）────────────────────────
+@register_method(
+    "strategy.report",
+    kind="read",
+    description="一轮测试的统计报告（用户定版 2026-10-16）：用例段（勾选数/自动化数/"
+                "结果分布）+ 缺陷段（总数/P0-P1[priority 1-2]/平均·最长·最短解决时长）"
+                "+ 延时段（计划 end_time vs actual_end_time，未收尾按当前时间算已超期）。",
+    params_schema={
+        "type": "object",
+        "properties": {"strategy_id": {"type": "string", "description": "策略 UUID"}},
+        "required": ["strategy_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "strategy": {"type": "object"},
+            "cases": {"type": "object"},
+            "bugs": {"type": "object"},
+            "delay": {"type": "object"},
+        },
+    },
+)
+async def strategy_report(params: Mapping[str, Any]) -> dict:
+    """包 :func:`testing_platform.strategy.strategy_report`。"""
+    from ..strategy import strategy_report as _report
+
+    return await _report(params["strategy_id"])
+

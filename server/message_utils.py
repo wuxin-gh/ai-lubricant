@@ -299,20 +299,26 @@ def coerce_anthropic_system(system, system_type: str):
 
 
 def repack_tool_result_blocks(messages: list[dict]) -> list[dict]:
-    """把插在 assistant.tool_calls 与其 tool 结果之间的非 tool 消息挪到整组之后。
+    """把插在 assistant.tool_calls 与其 tool 结果之间的 system/developer 通知挪到整组之后。
 
     移植自上游参考实现 Sliverkiss/workbuddy2api ``internal/upstream/tool_pairing.go``
-    的 ``repackToolResultBlocks``。OpenAI 兼容协议要求同一批 tool_call 的结果在 wire
-    上连续：中间插任何消息都算配对断裂，上游判 400 code=11148
-    （tool_call_sequence_broken）并顶死整条会话。
+    的 ``repackToolResultBlocks``（2026-10-16 跟进其 68c08d13 修复）。OpenAI 兼容协议
+    要求同一批 tool_call 的结果在 wire 上连续：中间插任何消息都算配对断裂，上游判 400
+    code=11148（tool_call_sequence_broken）并顶死整条会话。
 
     Codex 的 image_resize_notice 等特性会把 developer/system 消息插在两份并行结果
-    中间；本函数只调顺序、不改内容：
+    中间，也可能插在**第一份结果之前**；本函数只调顺序、不改内容：
 
         assistant[tc c0,c1] | tool c0 | X | tool c1
         → assistant[tc c0,c1] | tool c0 | tool c1 | X
+        assistant[tc c0,c1] | X | tool c0 | tool c1
+        → assistant[tc c0,c1] | tool c0 | tool c1 | X
 
-    无插入消息时零改动（返回原列表对象）。
+    只收 system/developer 通知，**绝不跨越 user/assistant 轮边界**：user（及下一组
+    assistant.tool_calls 组头）后的结果不会被反向搬到前面，宁可留给
+    ``cleanup_orphan_tool_calls`` 兜底也不打乱对话轮序（对齐上游「never cross a user
+    or assistant turn」的取舍）。仅当通知确实先于某份结果出现（会真的改变顺序）时才
+    判定改动；尾部通知 / 无插入消息时零改动（返回原列表对象）。
     """
     if not isinstance(messages, list) or len(messages) < 3:
         return messages
@@ -337,8 +343,8 @@ def repack_tool_result_blocks(messages: list[dict]) -> list[dict]:
         out.append(msg)
         i += 1
         results: list[dict] = []
-        between: list[dict] = []
-        saw_non_tool = False
+        notices: list[dict] = []
+        notice_before_later_result = False
         while i < len(messages):
             nxt = messages[i]
             if not isinstance(nxt, dict):
@@ -347,22 +353,28 @@ def repack_tool_result_blocks(messages: list[dict]) -> list[dict]:
             if role == "tool":
                 if nxt.get("tool_call_id") not in want:
                     break
+                # 已收过通知 ⇒ 这份结果要被前移，通知须让位（= 本次重排真的发生）
+                if notices:
+                    notice_before_later_result = True
                 results.append(nxt)
-                if saw_non_tool:
-                    changed = True
                 i += 1
                 continue
-            if not results:
-                break  # assistant 后没有结果：交由 cleanup_orphan_tool_calls 处理
-            # 下一组 assistant.tool_calls 是新的组头，绝不能当插入物吞掉——
-            # 一旦收进 between 它就不再被外层当组头处理，它自己那批结果也永远得不到重排。
-            if role == "assistant" and nxt.get("tool_calls"):
-                break
-            between.append(nxt)
-            saw_non_tool = True
-            i += 1
+            # 通知可出现在首份结果之前、也可拆开并行结果；收进本块，随整组后移。
+            # user / assistant（含下一组 tool_calls 组头）是轮边界，立刻停手——
+            # 组头留在原位由外层重新当组头处理，user 绝不跨过结果前移。
+            if role in ("system", "developer"):
+                notices.append(nxt)
+                i += 1
+                continue
+            break
+        if not results:
+            # 整组没有结果：通知原样留在 assistant 之后，孤儿配对交由 cleanup 兜底
+            out.extend(notices)
+            continue
+        if notice_before_later_result:
+            changed = True
         out.extend(results)
-        out.extend(between)
+        out.extend(notices)
     return out if changed else messages
 
 
@@ -669,6 +681,7 @@ def sanitize_anthropic_tool_name(name: str) -> str:
         return text
     sanitized = _ANTHROPIC_TOOL_ID_ILLEGAL.sub("_", text)
     return sanitized[:_ANTHROPIC_TOOL_NAME_MAX] or "tool"
+
 
 
 def openai_tool_calls_to_anthropic_blocks(tool_calls: list | None) -> list[dict]:
@@ -1158,12 +1171,21 @@ def anthropic_to_openai_messages(body: dict) -> tuple[list[dict], dict]:
     if anthropic_tools:
         openai_tools = []
         for tool in anthropic_tools:
+            if not isinstance(tool, dict):
+                continue
+            # 有些工具条目不带 input_schema（如 Anthropic 的 web_search_20250305）。
+            # 直接取 tool.get("input_schema", {}) 会落成空对象 {}，而严格上游
+            # （WorkBuddy code=11129）要求 parameters 是合法 JSON Schema，空对象被判非法。
+            # 统一兜底成 {"type":"object","properties":{}}（合法空 schema）。
+            schema = tool.get("input_schema")
+            if not isinstance(schema, dict) or not schema:
+                schema = {"type": "object", "properties": {}}
             openai_tools.append({
                 "type": "function",
                 "function": {
                     "name": sanitize_anthropic_tool_name(tool.get("name")),
                     "description": tool.get("description", ""),
-                    "parameters": tool.get("input_schema", {})
+                    "parameters": schema,
                 }
             })
         kwargs["tools"] = openai_tools

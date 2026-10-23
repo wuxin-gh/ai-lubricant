@@ -349,6 +349,50 @@ async def assert_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
     )
 
 
+# ── 方法脚本工具（script 步骤 → ctx.methods 通道，06 §6.2）───────
+def _require_methods(ctx: ExecutionContext):
+    methods = getattr(ctx, "methods", None)
+    if methods is None:
+        raise ToolExecutionError(
+            "该步骤是方法脚本步骤（script），但本次执行未注入方法通道——"
+            "run.execute 需从方法库加载类源码并注入 ctx.methods。"
+        )
+    return methods
+
+
+@register_tool(
+    "script",
+    step_types=("script",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "method_ref": {"type": "string", "description": "方法引用 <类名>.<静态方法>（如 Crypto.sign）"},
+            "args": {"type": "object", "description": "与静态方法形参对齐的入参（{{变量}} 已解析）"},
+        },
+    },
+)
+async def script_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """执行方法脚本：``method_ref`` 定位类的静态方法 → 用 ``args`` 调用 → 返回值进 ``{{result.*}}``。
+
+    能力经 ``ctx.methods`` 注入（与 ``ctx.ai`` 同范式）——引擎不 import 方法库/DB，
+    只见鸭子协议。``method_ref`` 可在步骤顶层或 ``params`` 里；``args`` 未被执行器
+    插值（执行器只插 ``params``），这里补一次异步插值（args 里可再含调用占位符）。
+    """
+    from .variables import ainterpolate_params
+
+    params = step.get("params") or {}
+    method_ref = step.get("method_ref") or params.get("method_ref")
+    if not method_ref:
+        raise StepParamsError("script 步骤缺少 method_ref（06 §6.2：method_ref 指向方法脚本）")
+    methods = _require_methods(ctx)
+    raw_args = step.get("args") or params.get("args") or {}
+    args = await ainterpolate_params(dict(raw_args), ctx.resolver)
+    outcome = await methods.call(str(method_ref), args)
+    # 方法返回值是本步骤核心产物：同时进 {{response.*}}（json_path 断言默认作用面）
+    # 与 {{result.*}}（06 §6.2 约定），两边一致省得记差异。
+    return ToolResult(response=outcome, result=outcome)
+
+
 # ── 未实现步骤类型的 stub ───────────────────────────────────────
 #: 明确「不实现」的步骤类型 → 工具名（调用即报未注册，不静默降级）
 #: 流程控制步骤类型（01 §4.2 扩展：判断/跳出/结束场景）。
@@ -357,6 +401,10 @@ async def assert_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
 CONTROL_FLOW_TYPES: frozenset[str] = frozenset(
     {"if", "else_if", "else", "end_if", "break", "end_scenario"}
 )
+
+#: 不要求后置校验（R5）的步骤类型：流程控制（执行器解释，不跑工具）+ wait
+#: （只等时间/轮询，产出无意义，断言它没意义）。其余步骤一律要求 ≥1 断言。
+NO_CHECK_STEP_TYPES: frozenset[str] = CONTROL_FLOW_TYPES | frozenset({"wait"})
 
 UNIMPLEMENTED_STEP_TYPES: dict[str, str] = {
     "page": "browser",
@@ -377,7 +425,8 @@ def resolve_tool_for_step(step: dict, registry: Optional[ToolRegistry] = None) -
     2. 步骤 `type` 映射到工具（01 §4.2）
     3. 未实现/未注册的类型 → 返回其工具名，调用时统一报「未注册」
 
-    `custom` 类型取 `params.tool_ref`；`script` 类型需要方法注册表（骨架未接入）。
+    `custom` 类型取 `params.tool_ref`；`script` 类型分发到 ``script`` 工具
+    （方法脚本经 ``ctx.methods`` 通道执行，06 §6.2——执行期由 run.execute 注入能力）。
     """
     registry = registry or default_registry()
     # 流程控制步骤由执行器主循环直接解释，不分发工具（执行器已在调用前短路，
@@ -393,13 +442,6 @@ def resolve_tool_for_step(step: dict, registry: Optional[ToolRegistry] = None) -
         return str(explicit_tool)
 
     step_type = step.get("type")
-    if step_type == "script":
-        method_ref = step.get("method_ref") or (step.get("params") or {}).get("method_ref")
-        if method_ref:
-            from .errors import MethodNotRegisteredError
-
-            raise MethodNotRegisteredError(f"方法脚本未注册：{method_ref}（引擎 v1 未接入方法注册表）")
-        raise StepParamsError("script 步骤缺少 method_ref（06 §6.2：method_ref 指向方法脚本）")
     if step_type == "custom":
         tool_ref = (step.get("params") or {}).get("tool_ref") or step.get("tool_ref")
         if not tool_ref:
@@ -456,8 +498,16 @@ async def ai_judge_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
     return ToolResult(
         response=verdict,
         result=verdict,
-        evidence=[{"kind": "ai_judge", "meta": {"prompt": str(prompt)[:500], "passed": verdict.get("passed")}}],
-        meta={"ai_judge": True},
+        evidence=[{
+            "kind": "ai_judge",
+            "meta": {
+                "prompt": str(prompt)[:500],
+                "verdict": verdict.get("verdict"),   # 四态：passed/failed/inconclusive/blocked
+                "passed": verdict.get("passed"),     # 旧位兼容
+                "evidence_class": verdict.get("evidence_class"),
+            },
+        }],
+        meta={"ai_judge": True, "verdict": verdict.get("verdict")},
     )
 
 
@@ -522,6 +572,52 @@ async def agent_workflow_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
     )
 
 
+@register_tool(
+    "scenario_ref",
+    step_types=("scenario_ref",),
+    params_schema={
+        "type": "object",
+        "properties": {
+            "scenario_ref": {"type": "string", "description": "被引用场景的 UUID 或 code（SCN-xxxx）"},
+        },
+        "required": ["scenario_ref"],
+    },
+)
+async def scenario_ref_tool(step: dict, ctx: ExecutionContext) -> ToolResult:
+    """引用场景步骤：递归跑一个子场景、共享 ctx（local 直传），返回子场景结果摘要。
+
+    子场景与前置场景（``flow.pre_scenarios``）同机制——``ctx`` 全程共享，local 变量
+    在父/子之间直传；cycle guard 与 ``max_pre_scenario_depth`` 共用。执行通道
+    ``ctx.scenario_runner`` 由 ``ScenarioExecutor._execute_scenario`` 逐步骤绑定
+    （每个非控制步骤前刷新当前层的 depth/stack，避免子场景闭合后栈错位）。
+    子场景结果写进 ``{{response.status}}`` / ``{{response.summary}}`` 供后置校验
+    断言（如 ``json_path`` ``status`` == ``pass``）。
+    """
+    runner = getattr(ctx, "scenario_runner", None)
+    if runner is None:
+        raise ToolExecutionError(
+            "引用场景步骤需要执行器注入 scenario_runner 通道——"
+            "（顶层 run.execute 已注入；独立调试执行器须 ScenarioExecutor 自身触发）"
+        )
+    params = step.get("params") or {}
+    ref = params.get("scenario_ref")
+    if not ref:
+        raise StepParamsError("scenario_ref 步骤缺少 params.scenario_ref")
+    sub = await runner(ref)
+    summary = {
+        "status": getattr(sub, "status", None),
+        "summary": getattr(sub, "summary", None),
+        "scenario": str(ref),
+        "early_exit": getattr(sub, "early_exit", None),
+    }
+    return ToolResult(
+        response=summary,
+        result=summary,
+        evidence=[{"kind": "scenario_ref", "meta": summary}],
+        meta={"scenario_ref": True},
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     """内置工具注册表（http / wait / assert + AI/agent 三类）。"""
     registry = ToolRegistry()
@@ -579,6 +675,24 @@ def build_default_registry() -> ToolRegistry:
             step_types=("agent_workflow",),
         )
     )
+    registry.add(
+        Tool(
+            name="scenario_ref",
+            params_schema={},
+            run=scenario_ref_tool,
+            description="引用场景（递归跑子场景，共享 ctx，local 直传）",
+            step_types=("scenario_ref",),
+        )
+    )
+    registry.add(
+        Tool(
+            name="script",
+            params_schema={},
+            run=script_tool,
+            description="方法脚本（加载类的静态方法，经 ctx.methods 通道执行，06 §6.2）",
+            step_types=("script",),
+        )
+    )
     return registry
 
 
@@ -595,7 +709,9 @@ __all__ = [
     "ai_judge_tool",
     "agent_action_tool",
     "agent_workflow_tool",
+    "script_tool",
     "resolve_tool_for_step",
     "UNIMPLEMENTED_STEP_TYPES",
     "CONTROL_FLOW_TYPES",
+    "NO_CHECK_STEP_TYPES",
 ]

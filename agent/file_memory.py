@@ -112,6 +112,7 @@ _SOP_TRIGGERS: dict[str, str] = {
     "review_sop": "adversarial code review, false-positive gate",
     "supervisor_sop": "watch a subagent without doing its work",
     "site_service_sop": "封装网站成 API/站点定义",
+    "workflow_sop": "manage (writes need approval) / launch a user-owned automation graph",
 }
 
 # Always-on behavioural rules. GA ships these in the L1 template's [RULES] block and

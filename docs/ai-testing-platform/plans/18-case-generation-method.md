@@ -31,6 +31,16 @@
 
 ### 基准一：接口契约（覆盖 API 类用例，0 token）
 
+> **⚠ 地基变更（2026-10-13）**：本节原写「`mc_test_transport` + 17 号文新表 `transport_param`」。
+> 并发工作已落地 **`mc_test_api`**（接口一等实体，Apifox 式；`params`/`headers`/`request_body`
+> /`responses` 结构化 JSONB，身份=id）——**基准一的事实源改为读 `mc_test_api`**，不再建
+> transport_param（同一份参数结构存两处=新冗余）。
+> 实现已落地：`testing_platform/design/transform_table.py` 的 `param_variants` /
+> `enumerate_api`（读 `params[]` + `request_body.properties`，纯函数 0 token，测试
+> `tests/test_design_transform_table.py` 30 例全过）。slot_key 格式：
+> 参数轴 `api:{api_id}:{param}:{axis}:{variant}`，通用轴 `auth:{api_id}:{variant}` /
+> `idem:{api_id}:{variant}`。
+
 **基准实体**：`mc_test_transport`（已有）+ `mc_test_transport_param`（17 号文新表）。
 
 **生成单元**：**一个 (transport, param, 变体)** 三元组 = 一条用例。

@@ -78,6 +78,13 @@ L5（后续）用例→场景：骨架场景同样可枚举（request 步骤从 
 
 ### 3.1 新表 `mc_test_transport_param`（治断点 2）
 
+> **⚠ 地基变更（2026-10-13，随 interface-management-redesign 落地）**：本节方案**已被取代**。
+> 并发工作把接口建成一等实体 `mc_test_api`（Apifox 式）：`params`/`headers`/`request_body`
+> /`responses` 全部结构化落 JSONB（见 `docs/ai-testing-platform/interface-management-redesign.md`
+> §5.1），**不建 `mc_test_transport_param`**——否则同一份参数结构存两处（正是要根治的冗余）。
+> L1 枚举器（`testing_platform/design/transform_table.py`，已落地）直接读
+> `mc_test_api.params[]` + `request_body.properties` 产出骨架 slot。本节保留作历史记录。
+
 ```sql
 CREATE TABLE IF NOT EXISTS mc_test_transport_param (
     id           UUID PRIMARY KEY,

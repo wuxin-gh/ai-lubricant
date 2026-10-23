@@ -631,6 +631,25 @@ def test_config_js_generator_contract():
     assert "getRandomValues" in src
 
 
+def test_content_js_embedded_iframe_login_contract():
+    """跨域登录 iframe（阿里 Havana mini_login，modelscope.cn 即此类）。
+
+    iframe 自身看不到成功——成功信号是「宿主在 iframe 提交后整页 reload、iframe 随之
+    销毁」，所以：① iframe 捕获的 pending 也必须落 session 快照（原先是 iframe 不落，
+    reload 后新顶层文档读不到 → 弹卡永不出现）；② 顶层见到来自 iframe 的 pending 就
+    当成功（先过报错闸，防别的登录框误判）。
+    """
+    src = _ext("content.js")
+    # ① pending 带来源标记，且 iframe 也落快照（不再被 isTopFrame 挡住）
+    assert "fromIframe: !isTopFrame" in src
+    assert "if (isTopFrame) setPendingSession(pendingLogin);" not in src
+    # ② 顶层对 iframe 来源的 pending 直接判成功（报错闸在前）
+    assert "pendingLogin.fromIframe && !scopedErrorScan()" in src
+    # ③ 任何一方清 pending 都抹共享快照：iframe 取消/失败时顶层才不会拿旧 pending 误弹
+    assert "setPendingSession(null);" in src
+    assert "if (isTopFrame) setPendingSession(null);" not in src
+
+
 def test_popup_js_manager_contract():
     src = _ext("popup.js")
     assert "chrome.runtime.connect({ name: PWD_PORT_NAME })" in src

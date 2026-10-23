@@ -9,7 +9,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from fastapi import HTTPException
-from typing import AsyncGenerator, Union
+from typing import AsyncGenerator, ClassVar, Union
 
 import aiohttp
 from loguru import logger
@@ -338,6 +338,99 @@ class EmptyNonStreamResponseError(Exception):
     ):
         super().__init__(message)
         self.code = code
+
+
+# ==================== 渠道语义异常（错误 → 账号状态的统一入口） ====================
+# 渠道报错不再靠状态码猜「该不该冻号」：spec 抛这里定义的语义异常，网关收口时按
+# 类型分流——改账号状态（凭证失效/额度耗尽/临时冻结）或本请求特殊处理
+# （上游临时故障/限流/参数错）。
+#
+# 硬约束：全部继承 HTTPException。顶层只注册了 @app.exception_handler(HTTPException)
+# （main.py:1521），重试分类与失败收口也按 isinstance(HTTPException) 读 status_code
+# /detail；裸 Exception 会 500 且误走网络异常分支。继承它 = 客户端协议零变化。
+#
+# 这些类经 providers/code_loader._build_namespace() 注入 spec 命名空间，
+# spec 直接 raise 即可，不需要 import。完整语义见 docs/channel-error-semantics-design.md。
+
+
+class ChannelError(HTTPException):
+    """渠道语义异常基类。kind 供冻结策略按 error_kind 条件匹配与日志归类。"""
+
+    kind: ClassVar[str] = "channel_error"
+
+    def __init__(self, detail: str, *, status_code: int | None = None, freeze: "dict | bool | None" = None):
+        # freeze 参数（供应商显式指定冻结动作，见子类）：
+        #   None → 不指定，按 kind 查渠道冻结策略，策略也没配则用类默认；
+        #   False→ 明确声明「本异常不冻结账号」；
+        #   dict → {"seconds": int|None, "reason": str}，即终态：直接执行，
+        #          不经过渠道策略的时长判断（含 refresh_freeze_on_failure 覆盖逻辑）。
+        super().__init__(status_code=status_code if status_code is not None else 400, detail=detail)
+        self.freeze = freeze
+
+
+class CredentialInvalid(ChannelError):
+    """凭证失效：refresh_token 被消耗 / DPoP 私钥对不上 / token 被吊销——重试无用，
+    只有重新网页授权能救。账号进「凭证失效」态（无到期），授权成功后恢复。"""
+
+    kind = "credential_invalid"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        # 默认冻结时长 None = 无到期（永久冻结态）。兼容期状态码逐渠道对齐现状：
+        # 管理端刷新路径禁用 401/403（见 memory admin-refresh-no-401-403），故默认 400。
+        super().__init__(detail, status_code=status_code if status_code is not None else 400,
+                         freeze={"seconds": None})
+
+
+class QuotaExhausted(ChannelError):
+    """上游额度/积分耗尽：凭证是好的，重试恢复不了。账号进「额度耗尽」态（无到期），
+    每日签到成功（checkin status=ok）后恢复。"""
+
+    kind = "quota_exhausted"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 403,
+                         freeze={"seconds": None})
+
+
+class TemporaryFreeze(ChannelError):
+    """临时冻结：账号状态进「临时冻结」，时长取自参数（终态，不走渠道策略时长判断）；
+    不传 seconds 则按 kind 查渠道策略，策略没配默认 60 秒。
+    典型场景：上游 WAF/风控窗口（替代手工把 403 改判 502 再猜规则的旧做法）。"""
+
+    kind = "temporary_freeze"
+
+    def __init__(self, detail: str, *, seconds: "int | None" = None, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 429,
+                         freeze={"seconds": seconds} if seconds is not None else None)
+
+
+class UpstreamTransient(ChannelError):
+    """上游临时故障（超时/Backend timeout/网关抖动）：**不改账号状态**，本请求按
+    上游故障重试或换号。抛它即声明「这不是账号的问题」。"""
+
+    kind = "upstream_transient"
+    # freeze=False：显式声明不冻结——即使渠道策略按状态码命中了冻结规则也不冻
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 502, freeze=False)
+
+
+class RateLimited(ChannelError):
+    """限流（可带 retry_after）：**不改账号状态**，本请求退避重试。"""
+
+    kind = "rate_limited"
+
+    def __init__(self, detail: str, *, retry_after: "int | None" = None, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 429, freeze=False)
+        self.retry_after = retry_after
+
+
+class InvalidRequest(ChannelError):
+    """参数/上下文错误：账号是好的，**不改账号状态**，直接回客户端、不重试不冻。"""
+
+    kind = "invalid_request"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 400, freeze=False)
 
 
 def is_output_intercepted_error(error: Exception) -> bool:

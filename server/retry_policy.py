@@ -20,6 +20,7 @@ config store / DB / Redis —— 所有配置（可重试规则、rate-limit 状
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -166,11 +167,116 @@ OVERFLOW_CATEGORIES: frozenset[str] = frozenset({
     "max_tokens_exceeded",
 })
 
+
+# ── 上下文窗口大小的抽取与呈现 ───────────────────────────────────
+# 客户端只被告知「超限了」而没有具体窗口大小时无法判断该压到多少——把窗口大小附到
+# 文案里（N tokens），用户/客户端就能立刻知道目标。窗口来源有两处：上游错误原文里
+# 常自带真实上限（"maximum context length is 202752 tokens"），或本地模型元数据的
+# max_context_tokens。抽取失败一律退化为「不显示」，绝不编造数字。
+#
+# 优先级：显式结构化字段（我们自己构造的 error.context_window，见 extract_context_window）
+# 永远高于文案正则——正则无法区分「窗口上限」与「本次估算输入」这类相邻数字，只有
+# 显式字段才是无歧义的。正则仅用于上游原文（我们没有控制权的第三方文案）。
+_CONTEXT_WINDOW_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:maximum |max\.? )?context length[^0-9]{0,40}?(\d{4,})\s*tokens?", re.I),
+    re.compile(r"max(?:imum)?[^0-9]{0,12}?(\d{4,})[^0-9]{0,4}?tokens?", re.I),
+    re.compile(r"(\d{4,})\s*tokens?[^0-9]{0,4}?limit", re.I),
+    re.compile(r"context[_\s-]*window[^0-9;,(]{0,40}?(\d{4,})", re.I),
+    re.compile(r"(?:supports?|supports up to)\s+(\d{4,})\s+tokens?", re.I),
+    re.compile(r"(?:令牌|上下文|最大)[^\d]{0,18}?(\d{4,})", re.I),
+)
+# 小于此值不当作上下文窗口：避免把 HTTP 状态码（500）、重试秒数（30）这类小数字误认成窗口。
+_CONTEXT_WINDOW_MIN_TOKENS = 1024
+
+
+def _stringify_detail(detail: Any) -> str:
+    """把 dict/list/str 形态的错误体摊平成一段可做正则的文本。"""
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, (dict, list)):
+        try:
+            return json.dumps(detail, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(detail)
+    return str(detail or "")
+
+
+def _explicit_context_window(detail: Any) -> int | None:
+    """读取我们自己塞进错误体里的显式窗口字段（``error.context_window`` / 顶层同名）。
+
+    这是我们构造的错误体（入口预检 / 终端收口）才有的字段，无歧义、优先级最高。
+    """
+    if not isinstance(detail, dict):
+        return None
+    candidates = []
+    error = detail.get("error")
+    if isinstance(error, dict):
+        candidates.append(error.get("context_window"))
+    candidates.append(detail.get("context_window"))
+    for raw in candidates:
+        try:
+            value = int(raw or 0)
+        except (TypeError, ValueError):
+            continue
+        if value >= _CONTEXT_WINDOW_MIN_TOKENS:
+            return value
+    return None
+
+
+def extract_context_window(detail: Any) -> int | None:
+    """从上游错误文本/detail 里抽取声称的上下文窗口大小（token）；找不到返回 None。
+
+    纯函数、零 IO。优先读显式结构化字段（``error.context_window``，我们自造的错误体
+    才有）；没有时再从文本里用正则抽——识别常见服务商「超出上下文长度」报错里的具体
+    数字（OpenAI/vLLM 的 "maximum context length is N tokens"、Anthropic 的
+    "maximum context length of N"、中文「最大上下文长度 N」等），用于把窗口大小回显。
+    """
+    explicit = _explicit_context_window(detail)
+    if explicit is not None:
+        return explicit
+    text = _stringify_detail(detail)
+    if not text:
+        return None
+    for pattern in _CONTEXT_WINDOW_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        try:
+            value = int(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if value >= _CONTEXT_WINDOW_MIN_TOKENS:
+            return value
+    return None
+
+
+def with_context_window(message: str, window: int | None) -> str:
+    """把「具体窗口大小」附到超限文案上，**保留**客户端压缩触发锚点。
+
+    Claude Code / OpenAI 系客户端对 error.message 做大小写不敏感的子串匹配（认
+    "prompt is too long" / "context window" 等）才触发自动压缩后重发。因此窗口大小
+    只能**追加**在锚点文案之后，绝不能替换锚点词。窗口未知（None/<=0）时原样返回，
+    绝不硬塞 "unknown"。
+    """
+    try:
+        value = int(window or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return message
+    suffix = f" (context window: {value} tokens)"
+    if suffix in message:
+        return message
+    return f"{message}{suffix}"
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalError:
     """一条上游超限错误归一后的统一出口字段。
 
     message 由 code 查表得到，固定、跟上游解耦；不再拼上游原文、不再加英文锚点。
+    window 是从上游原文里抽出的窗口大小（可能为 None）；需要回显给客户端时用
+    ``display_message``（在固定锚点文案后追加窗口大小），不要直接改 ``message``。
     """
 
     category: str
@@ -178,6 +284,12 @@ class CanonicalError:
     code: str          # 统一小写 code
     status_code: int    # 统一 400
     message: str       # 固定文案
+    window: int | None = None  # 上游原文里声称的上下文窗口大小（token），未知为 None
+
+    @property
+    def display_message(self) -> str:
+        """面向客户端的文案：固定锚点文案 + 具体窗口大小（若已知）。"""
+        return with_context_window(self.message, self.window)
 
     @property
     def is_overflow(self) -> bool:
@@ -205,13 +317,14 @@ class _CanonicalRule:
     status_code: int
     message: str
 
-    def result(self) -> CanonicalError:
+    def result(self, window: int | None = None) -> CanonicalError:
         return CanonicalError(
             category=self.category,
             type=self.type,
             code=self.code,
             status_code=self.status_code,
             message=self.message,
+            window=window,
         )
 
 
@@ -395,20 +508,24 @@ def canonicalize_upstream_error(status_code: int | None, detail: Any) -> Canonic
     落回普通可重试分类，交由 classify_failure 切候选。
 
     非超限错误（鉴权/限流/普通参数错/5xx）一律返回 None，交回原透传/配置规则逻辑。
+
+    命中时若上游原文自带上下文窗口大小（如 "maximum context length is 202752 tokens"），
+    会一并抽出放进 ``CanonicalError.window``，供出口把「具体窗口」回显给客户端。
     """
     err_type, code, param, message = parse_error_detail(detail)
     haystack = f"{err_type} {code} {param} {message}"
+    window = extract_context_window(detail)
     if code:
         for rule in _ERROR_CANONICAL_RULES:
             if code in rule.codes:
-                return rule.result()
+                return rule.result(window)
     for rule in _ERROR_CANONICAL_RULES:
         if any(marker in haystack for marker in rule.markers):
-            return rule.result()
+            return rule.result(window)
     if status_code is not None and _is_structured_error_detail(detail):
         for rule in _ERROR_CANONICAL_RULES:
             if status_code in rule.trigger_status_codes:
-                return rule.result()
+                return rule.result(window)
     return None
 
 

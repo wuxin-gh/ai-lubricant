@@ -53,6 +53,11 @@ _PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 #: 占位符语法：scope.a.b[0].c  —— 允许下标
 _SEGMENT_RE = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
 
+#: 方法调用占位符：``{{Class.method(a, b, k: v)}}``（无作用域前缀、含调用括号）
+#:   - ref   = ``Class.method``（同 script 步骤的 method_ref）
+#:   - args  = 逗号分隔；支持位置参（``a``）与键参（``k: v``）
+_METHOD_CALL_RE = re.compile(r"^\s*(?P<ref>[A-Za-z_][\w.]*[A-Za-z_])\s*\((?P<args>[^()]*)\)\s*$")
+
 
 class _Missing:
     """哨兵：表示未取到值。"""
@@ -120,6 +125,9 @@ class VariableResolver:
                 self.set_scope(name, values)
         # 敏感变量登记：{"env.SECRET": "<真值>"}（脱敏用）
         self.secrets: dict[str, str] = {}
+        #: 方法调用占位符执行通道：``await caller(method_ref, args) -> Any``。
+        #: 由 ``run.execute`` 注入 ``ctx.methods.call``；未注入（None）即不支持调用占位符。
+        self.method_caller: Optional[Any] = None
 
     # -- 作用域管理 -------------------------------------------------
     @staticmethod
@@ -223,6 +231,87 @@ class VariableResolver:
                 out.append(_to_text(self.resolve(chunk)))
         return "".join(out)
 
+    # -- 异步内插（支持 {{Class.method(...)}} 调用占位符）-----------
+    def parse_method_call(self, path: str) -> Optional[tuple[str, list[str]]]:
+        """把 ``Class.method(a, b, k: v)`` 解析成 ``(ref, [原始参数串...])``；
+        非调用语法返回 None。参数串后续各自按「值/裸变量/键参」解析。"""
+        m = _METHOD_CALL_RE.match(path)
+        if not m:
+            return None
+        ref = m.group("ref")
+        # 作用域前缀（local/env/...）不算方法调用——那是取值路径不是 ref
+        head = ref.partition(".")[0]
+        if SCOPE_ALIASES.get(head, head) in SCOPE_PRIORITY + EPHEMERAL_SCOPES:
+            return None
+        raw_args = m.group("args").strip()
+        args = _split_args(raw_args) if raw_args else []
+        return ref, args
+
+    async def resolve_async(self, path: str) -> Any:
+        """异步求值单个占位符内容：先试方法调用，否则退回同步 `resolve`。"""
+        call = self.parse_method_call(path)
+        if call is None:
+            return self.resolve(path)
+        ref, arg_specs = call
+        if self.method_caller is None:
+            raise TemplateError(
+                f"占位符 {{ {{{ref}(...)}} }} 需要方法调用通道，但本次执行未注入"
+                "（run.execute 须加载方法库并注入 ctx.methods）",
+                details={"method_ref": ref},
+            )
+        args = await self._bind_call_args(arg_specs)
+        return await self.method_caller(ref, args)
+
+    async def _bind_call_args(self, arg_specs: list[str]) -> dict[str, Any]:
+        """把参数串解析成 kwargs：``k: v`` 显式命名；裸值按位置无法命名→要求方法用
+        形参名匹配（这里位置参回退到 ``arg{i}``，交由 _bind_args 校验）。"""
+        out: dict[str, Any] = {}
+        positional: list[Any] = []
+        for spec in arg_specs:
+            name, sep, val = _split_kwarg(spec)
+            if sep:
+                out[name.strip()] = await self._resolve_operand(val.strip())
+            else:
+                positional.append(await self._resolve_operand(spec))
+        # 位置参：方法脚本按形参名绑定，无名字则报缺参——这里按出现序补 argN 提示，
+        # 真正的友好错误来自 method_channel._bind_args。
+        for i, value in enumerate(positional):
+            out.setdefault(f"arg{i}", value)
+        return out
+
+    async def _resolve_operand(self, operand: str) -> Any:
+        """单个参数值：字面量（数字/布尔/null/带引号串）直接转；否则当变量/调用解析。"""
+        literal = _parse_literal(operand)
+        if literal is not MISSING:
+            return literal
+        return await self.resolve_async(operand)
+
+    async def interpolate_async(self, template: Any) -> Any:
+        """`interpolate` 的异步版：递归处理 dict/list，字符串里的占位符可含方法调用。"""
+        if isinstance(template, str):
+            return await self._interpolate_str_async(template)
+        if isinstance(template, dict):
+            return {k: await self.interpolate_async(v) for k, v in template.items()}
+        if isinstance(template, list):
+            return [await self.interpolate_async(v) for v in template]
+        if isinstance(template, tuple):
+            return tuple(await self.interpolate_async(v) for v in template)
+        return template
+
+    async def _interpolate_str_async(self, template: str) -> Any:
+        parts = split_template(template)
+        if not parts:
+            return template
+        if len(parts) == 1 and parts[0][0] == "var":
+            return await self.resolve_async(parts[0][1])  # 类型保持
+        out: list[str] = []
+        for kind, chunk in parts:
+            if kind == "text":
+                out.append(chunk)
+            else:
+                out.append(_to_text(await self.resolve_async(chunk)))
+        return "".join(out)
+
     # -- 敏感变量 ---------------------------------------------------
     def register_secret(self, path: str, value: Any) -> None:
         """登记敏感变量真值（用于日志/证据脱敏，06 §2.5）。"""
@@ -231,6 +320,88 @@ class VariableResolver:
 
     def redactor(self) -> "Redactor":
         return Redactor(self.secrets.values())
+
+
+def _split_args(raw: str) -> list[str]:
+    """按**顶层**逗号拆参数串（忽略引号/括号内的逗号）。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in raw:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_kwarg(spec: str) -> tuple[str, bool, str]:
+    """``k: v`` → ``(k, True, v)``；非键参 → ``("", False, spec)``（冒号必须在顶层）。"""
+    depth = 0
+    quote: str | None = None
+    for i, ch in enumerate(spec):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            name = spec[:i].strip()
+            if _NAME_RE.match(name):
+                return name, True, spec[i + 1 :]
+            return "", False, spec
+    return "", False, spec
+
+
+_NAME_RE = re.compile(r"^[A-Za-z_][\w]*$")
+
+
+def _parse_literal(text: str) -> Any:
+    """字面量：数字 / true|false / null / 带引号字符串 → 原生值；否则 MISSING。"""
+    t = text.strip()
+    if not t:
+        return MISSING
+    if (t[0] == t[-1]) and t[0] in ("'", '"') and len(t) >= 2:
+        return t[1:-1]
+    low = t.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "none"):
+        return None
+    try:
+        return int(t)
+    except ValueError:
+        pass
+    try:
+        return float(t)
+    except ValueError:
+        return MISSING
 
 
 def _dig(root: Any, rest: str) -> Any:
@@ -562,6 +733,16 @@ def apply_assignment(statement: str, resolver: VariableResolver) -> tuple[str, A
     return f"{asg.scope}.{asg.path}", value
 
 
+async def aapply_assignment(statement: str, resolver: VariableResolver) -> tuple[str, Any]:
+    """`apply_assignment` 的异步版——右侧支持 `{{Class.method(...)}}` 调用占位符。"""
+    asg = parse_assignment(statement)
+    if asg.scope not in ("local", "auth", "global"):
+        raise TemplateError(f"只允许写入 local / auth / global 作用域，收到 {asg.scope}")
+    value = await resolver.interpolate_async(asg.raw_value) if asg.raw_value != "" else None
+    _assign_nested(resolver.get_scope(asg.scope), asg.path, value)
+    return f"{asg.scope}.{asg.path}", value
+
+
 def _assign_nested(scope: dict[str, Any], path: str, value: Any) -> None:
     """支持 `order_id` 与 `order.id` 两种写入路径。"""
     parts = path.split(".")
@@ -602,6 +783,15 @@ def interpolate_params(params: Any, ctx: Any) -> Any:
     return _as_resolver(ctx).interpolate(params)
 
 
+async def ainterpolate_params(params: Any, ctx: Any) -> Any:
+    """`interpolate_params` 的异步版——支持 `{{Class.method(a: local.x)}}` 调用占位符。
+
+    执行器解析步骤 params / 断言参数时用它（方法通道由 ``run.execute`` 注入到
+    ``resolver.method_caller``；未注入时调用占位符报可读错误，普通取值照常）。
+    """
+    return await _as_resolver(ctx).interpolate_async(params)
+
+
 # ── 执行期上下文 ────────────────────────────────────────────────
 @dataclass
 class ExecutionContext:
@@ -626,6 +816,16 @@ class ExecutionContext:
     #: 引擎自身不耦合 LLM——通道由 ``run.execute`` 注入（与 ``result_writer`` 同模式）。
     #: 缺省 None：命中 AI 步骤时报可读错误，提示执行时必须带 api_key_id + model。
     ai: Any = None
+    #: 方法脚本通道（script 步骤用，``ctx.methods.call(ref, args)``）。
+    #: 与 ``ai`` 同款鸭子能力：引擎不 import method_channel，由 run.execute 注入。
+    #: 缺省 None：命中 script 步骤时报可读错误，提示执行时须能加载方法库。
+    methods: Any = None
+    #: 引用场景执行器（``scenario_ref`` 步骤用）——``await ctx.scenario_runner(ref_id)``
+    #: 递归跑子场景、共享 ctx（local 变量直传），返回 ScenarioResult。
+    #: 由 ``ScenarioExecutor._execute_scenario`` 在每个非控制步骤前绑定（深度+栈同前
+    #: 置场景机制，cycle guard 与 ``max_pre_scenario_depth`` 共用）。缺省 None：
+    #: 命中 scenario_ref 步骤时报可读错误。
+    scenario_runner: Any = None
 
     # -- 作用域快捷属性 --
     @property
@@ -689,7 +889,9 @@ __all__ = [
     "is_single_placeholder",
     "parse_assignment",
     "apply_assignment",
+    "aapply_assignment",
     "interpolate",
     "interpolate_params",
+    "ainterpolate_params",
     "scope_report",
 ]

@@ -8713,6 +8713,23 @@ class PostgresClient:
     # 下列方法是对这类行的读写入口；custom 路由组不得被这些入口改写——同名 custom 行受保护。
 
     @classmethod
+    def _merge_window_fields(cls, effective: dict, existing_metadata) -> dict:
+        """窗口字段（max_context_tokens / max_tokens）增量保护。
+
+        metadata JSONB 是整块替换（ON CONFLICT SET metadata=EXCLUDED.metadata）：
+        负载没带或为空的窗口字段会被抹成空。这里在替换前把库内旧值回填进负载——
+        负载显式带了有效值才更新，没带就沿用旧值，手填值永不被清空。
+        单条 upsert 与 bulk_upsert 共用（两处必须同一口径）。
+        """
+        old_meta = cls._loads_json(existing_metadata, {})
+        if not isinstance(old_meta, dict):
+            return effective
+        for fld in ("max_context_tokens", "max_tokens"):
+            if not effective.get(fld) and old_meta.get(fld):
+                effective[fld] = old_meta[fld]
+        return effective
+
+    @classmethod
     def _real_metadata_normalized(cls, model_id: str, metadata: dict) -> dict:
         # 渠道标签过滤与方案（schemes）是 real 行的路由配置（顶层列），不属于 metadata
         # JSONB——从负载里摘出来单存；未提供时由调用方决定是否从既有行回填（见
@@ -8776,7 +8793,7 @@ class PostgresClient:
         async with cls.pool.acquire() as conn:
             async with conn.transaction():
                 existing = await conn.fetchrow(
-                    "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme, compress_models FROM model_groups WHERE name=$1",
+                    "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme, compress_models, metadata FROM model_groups WHERE name=$1",
                     model_id,
                 )
                 if existing is not None and existing["kind"] != "real":
@@ -8788,6 +8805,7 @@ class PostgresClient:
                     for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme", "compress_models"):
                         if fld not in effective:
                             effective[fld] = cls._loads_json(existing[fld], []) if fld in ("schemes", "compress_models") else existing[fld]
+                    effective = cls._merge_window_fields(effective, existing["metadata"])
                 normalized = cls._real_metadata_normalized(model_id, effective)
                 row = await cls._upsert_model_group_on_connection(conn, normalized)
         return cls._model_group_row(row)
@@ -8880,16 +8898,20 @@ class PostgresClient:
                     if not model_id:
                         continue
                     existing = await conn.fetchrow(
-                        "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme FROM model_groups WHERE name=$1",
+                        "SELECT kind, provider_whitelist, provider_blacklist, schemes, active_scheme, compress_models, metadata FROM model_groups WHERE name=$1",
                         model_id,
                     )
                     if existing is not None and existing["kind"] != "real":
                         continue
                     effective = dict(item)
                     if existing is not None:
-                        for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme"):
+                        for fld in ("provider_whitelist", "provider_blacklist", "schemes", "active_scheme", "compress_models"):
                             if fld not in effective:
-                                effective[fld] = cls._loads_json(existing[fld], []) if fld == "schemes" else existing[fld]
+                                effective[fld] = cls._loads_json(existing[fld], []) if fld in ("schemes", "compress_models") else existing[fld]
+                        # 窗口字段增量保护：负载没带或为空时沿用库内值——批量导入的条目
+                        # 常常不含窗口（目录来源不提供），整块替换 metadata 会把管理员
+                        # 手填的 max_context_tokens / max_tokens 抹成空。
+                        effective = cls._merge_window_fields(effective, existing["metadata"])
                     normalized = cls._real_metadata_normalized(model_id, effective)
                     await cls._upsert_model_group_on_connection(conn, normalized)
                     written += 1

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import urlsplit
 
 
@@ -256,6 +257,164 @@ def _map_slots_to_schema(slots: dict[str, any], schema_fields: list[dict]) -> tu
             extras[slot] = value
 
     return fields, extras
+
+
+# 按密钥遮蔽展示的槽位（预览/回填时不给人看全值）
+_SECRET_SLOTS = frozenset({"access_token", "refresh_token", "cookie", "session_id", "csrf_token"})
+
+# username 槽位没被 schema 命中时，用来兜底当用户名的槽位（与 admin 授权回填同一条链）
+_USERNAME_FALLBACK_SLOTS = ("email", "account_id")
+
+# 保留原生类型的 schema 字段：number 留数字、checkbox 留布尔，其余一律转字符串。
+_NATIVE_TYPE_FIELDS = frozenset({"number", "checkbox"})
+
+
+def _normalize_import_key(key: str) -> str:
+    """导入键名归一：camelCase 折成 snake_case，再去分隔符、小写。
+
+    上游导出的 JSON 键名千奇百怪（``accessToken`` / ``Access_Token`` / ``user_ID``），
+    渠道 schema 声明的是 snake_case。两边折到同一口径才匹配得上，否则用户明明贴对了
+    却被判「缺字段」。
+    """
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key or ""))
+    return re.sub(r"[^0-9a-zA-Z]+", "_", text).strip("_").lower()
+
+
+def _coerce_field_value(value: any, field_type: str) -> any:
+    """按 schema 字段类型校正导入值。
+
+    spec 里 ``p.uin.strip()`` / ``p.user_id.startswith(...)`` 是常态写法，JSON 给的是
+    数字（``{"uin": 10001}``）就会 AttributeError；所以非 number/checkbox 字段一律转
+    字符串。checkbox 保留布尔，number 保留数字。
+    """
+    if isinstance(value, (dict, list)):
+        return value
+    if field_type in _NATIVE_TYPE_FIELDS:
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return value
+
+
+def is_secret_field(key: str, schema_fields: list[dict] | None = None) -> bool:
+    """账号字段是否属于凭据（该遮蔽展示）：命中密钥槽位，或 schema 标了 ``secret``。"""
+    if _slot_for_field_key(key) in _SECRET_SLOTS:
+        return True
+    for field in schema_fields or []:
+        if str((field or {}).get("key") or "").strip() == str(key).strip() and (field or {}).get("secret"):
+            return True
+    return False
+
+
+def map_account_entry(entry: dict, schema_fields: list[dict] | None = None) -> tuple[dict, dict]:
+    """把**一条**账号 JSON 条目映射成账号字段 → ``(fields, extras)``。
+
+    JSON 批量导入用：用户手里的导出文件是 ``[{...}, {...}]``，键名可能是上游原始叫法
+    （``access_token`` / ``accessToken`` / ``token`` / ``user_name``），也可能是本系统
+    账号字段名（``password`` / ``user_id`` / ``enterprise_id``）。两种都要落到渠道
+    ``account_schema()["fields"]`` 声明的 key 上——否则运行时按字段名取值会取空。
+
+    - 键名按 ``_normalize_import_key`` 归一后匹配（camelCase / 大小写 / 分隔符差异都吃下），
+      schema 字段的 key 与 label 都是匹配入口；
+    - 命中槽位的键走 ``_map_slots_to_schema``（凭据字段单写，同槽位只填第一个字段）；
+    - schema 声明但没有槽位的字段（user_id / domain / uin …）按同名键直取；
+    - 值按字段类型校正（见 ``_coerce_field_value``）：number/checkbox 留原值，其余转字符串
+      ——spec 里 ``p.uin.strip()`` / ``p.user_id.startswith(...)`` 是常态，JSON 给数字会炸；
+    - ``username`` 总会被填上：优先 username 槽位，其次条目里的同名键，再次
+      email / account_id 槽位兜底（与 admin 授权回填的兜底链一致）；
+    - 其余键进 extras（调用方决定怎么处理；admin 的 JSON 导入预览层会合并回账号行，
+      与单账号凭据导入把 extras 合并回表单同一口径）。
+
+    标量之外的键值（嵌套 dict / list）不参与槽位映射，直接进 extras——凭据字段填了个
+    对象是用户的数据问题，静默丢掉会让人以为导入了，预览里得能看见。
+    """
+    schema_fields = schema_fields or []
+    # 归一键名 → schema 字段（key 和 label 都进表，key 优先）
+    field_by_norm: dict[str, dict] = {}
+    for field in schema_fields:
+        key = str((field or {}).get("key") or "").strip()
+        if not key:
+            continue
+        field_by_norm.setdefault(_normalize_import_key(key), field)
+        label = str((field or {}).get("label") or "").strip()
+        if label:
+            field_by_norm.setdefault(_normalize_import_key(label), field)
+
+    fields: dict[str, any] = {}
+    extras: dict[str, any] = {}
+    slots: dict[str, any] = {}
+    used_item_keys: set = set()
+
+    # 第一遍：schema 字段命中（key/label 归一匹配）。槽位字段记槽位、非槽位直取。
+    for raw_key, value in (entry or {}).items():
+        key = str(raw_key or "").strip()
+        if not key or value is None:
+            continue
+        field = field_by_norm.get(_normalize_import_key(key))
+        if field is None:
+            continue
+        field_key = str(field.get("key")).strip()
+        slot = _slot_for_field_key(field_key)
+        if slot:
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                if str(value).strip():
+                    slots.setdefault(slot, _strip_bearer(str(value).strip()))
+                    used_item_keys.add(raw_key)
+                # 空串/0 的凭据值：跳过，别污染 extras（password:'' 会被当成额外字段）
+            elif isinstance(value, (dict, list)):
+                extras[field_key] = value
+                used_item_keys.add(raw_key)
+            # bool 凭据值：罕见且无意义，跳过
+        elif field_key not in fields:
+            fields[field_key] = _coerce_field_value(value, str(field.get("type") or "text"))
+            used_item_keys.add(raw_key)
+
+    # 第二遍：剩下的条目键按「上游原始键名 → 槽位 → schema 字段」兜底
+    #（用户贴 {"access_token": "..."} 而 schema 字段叫 password 的情况）。
+    for raw_key, value in (entry or {}).items():
+        if raw_key in used_item_keys:
+            continue
+        key = str(raw_key or "").strip()
+        if not key or value is None:
+            continue
+        slot = _slot_for_field_key(_normalize_import_key(key))
+        if slot:
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                slots.setdefault(slot, _strip_bearer(str(value).strip()))
+            else:
+                extras[key] = value
+        else:
+            extras[key] = value
+
+    mapped, unmapped = _map_slots_to_schema(slots, schema_fields)
+    for field_key, value in mapped.items():
+        if field_key in fields:
+            continue
+        field = next((f for f in schema_fields if str((f or {}).get("key") or "").strip() == field_key), None)
+        fields[field_key] = _coerce_field_value(value, str((field or {}).get("type") or "text"))
+    for slot, value in unmapped.items():
+        extras.setdefault(slot, value)
+
+    if not str(fields.get("username") or "").strip():
+        # 三个来源按序兜底：映射字段 → 条目原文 → 槽位（username 槽位第一，
+        # email/account_id 随后——User_Name 这类归一键只进槽位，不进 fields/entry）。
+        for candidate in ("username", "user_name", "user_email", "account_id", "user_id", "name"):
+            text = str(fields.get(candidate) or entry.get(candidate) or slots.get(candidate) or "").strip()
+            if text:
+                fields["username"] = text
+                break
+        else:
+            for slot in _USERNAME_FALLBACK_SLOTS:
+                if slots.get(slot):
+                    fields["username"] = slots[slot]
+                    break
+    # username 已落到账号主键字段上，别再以槽位名重复出现在 extras（预览会显示两遍）。
+    extras.pop("username", None)
+
+    return fields, extras
+
 
 
 def parse_credentials(content_bytes: bytes, fmt: str, schema_fields: list[dict] | None = None,

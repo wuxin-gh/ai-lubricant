@@ -947,6 +947,21 @@ class Config:
         return stream.get("incomplete_error_enabled", True) is not False
 
     @classmethod
+    def api_docs_enabled(cls) -> bool:
+        """Swagger / ReDoc / OpenAPI 文档端点是否放行（``/docs``、``/redoc``、
+        ``/openapi.json``）。
+
+        **默认关闭**：FastAPI 把这几个端点挂在根路径上且不带任何鉴权，公网部署
+        （创空间等）时等于把整份接口面——当前约 798 个路径、207 个 schema——
+        原样公开。开关在管理端「系统设置 → 基础配置 → API 文档」，打开才放行。
+
+        关掉不影响离线导出：``scripts/export_openapi.py`` 走 ``app.openapi()``
+        在进程内直接生成，不经过 HTTP 层。
+        """
+        docs = cls._load().get("api_docs", {}) or {}
+        return docs.get("enabled") is True
+
+    @classmethod
     def get_global_retry_count(cls) -> int:
         """返回外层换路重试次数；与渠道内层原地重试次数相互独立。"""
         try:

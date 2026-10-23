@@ -84,8 +84,10 @@ QUESTION_ORIGINS: tuple[str, ...] = ("product_uncertainty", "design_doubt")
 #: ``mc_test_question.status`` 疑问状态机（design §十六：open → resolved）
 QUESTION_STATUSES: tuple[str, ...] = ("open", "resolved")
 
-#: ``mc_test_question.resolution`` 收敛方式（design §15.2 / 十六）
-QUESTION_RESOLUTIONS: tuple[str, ...] = ("debug", "doc", "user_confirm")
+#: ``mc_test_question.resolution`` 收敛方式（design §15.2 / 十六）。
+#: ``risk_accepted`` 为生成流程死锁出口（25 号文 v4.1 门⓪）：拷问预算耗尽仍有未答
+#: 问题时按推荐答案假设放行，DB 列是 VARCHAR 无约束，枚举扩展零迁移。
+QUESTION_RESOLUTIONS: tuple[str, ...] = ("debug", "doc", "user_confirm", "risk_accepted")
 
 #: ``mc_test_craft_asset.type`` 沉淀四件套（design §15.6）
 CRAFT_TYPES: tuple[str, ...] = ("convention", "template", "sample", "validator")
@@ -164,6 +166,14 @@ class TestQuestion(Model):
     resolution_detail = fields.JSONField(default=dict)  # 收敛依据
     resolved_at = fields.DatetimeField(null=True)
     blocking_refs = fields.JSONField(default=list)  # 被阻塞的下游 case/scenario id
+    # ── 生成流程扩列（25 号文 v4.1 §2.4；DB 列由 generation/models.ensure_question_columns
+    #    补，此处声明让 Tortoise 真正持久化——不声明则 create 传这些 kwarg 会被静默吞）──
+    requirement_id = fields.UUIDField(null=True)  # 挂哪需求
+    testpoint_id = fields.UUIDField(null=True)  # 挂哪测试点
+    recommended_answer = fields.TextField(null=True)  # AI 推荐答案（拷问式带默认）
+    answer = fields.TextField(null=True)  # 人给的答案/处置说明
+    round_no = fields.IntField(null=True)  # 第几问（门⓪①各 10-15 预算计数）
+    gate = fields.CharField(max_length=16, null=True)  # req_review|point_confirm
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 

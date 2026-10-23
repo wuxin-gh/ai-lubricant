@@ -124,20 +124,12 @@ async def test_fail_run_records_error(tortoise_db):
 
 
 def test_generation_prompt_includes_requirement():
-    """_build_generation_prompt 带需求上下文（验收标准 + requirement_id 指令）。"""
-    from testing_platform.surface.methods import _build_generation_prompt
+    """分析提示词带需求正文与四标准（25 号文：提示词在 generation/req_analysis，
+    旧的 _build_generation_prompt 已随 case.generate 改造删除）。"""
+    from testing_platform.generation.req_analysis import build_analysis_prompt
 
-    req = {
-        "id": "req-uuid-1",
-        "code": "REQ-0007",
-        "title": "空库存下单返回 409",
-        "description": "库存为 0 应拒绝",
-        "acceptance_criteria": [{"text": "返回 HTTP 409"}, {"text": "含 OUT_OF_STOCK"}],
-    }
-    prompt = _build_generation_prompt(
-        methodology="（方法论）", project_id="p1", scope={}, context={}, instruction=None, requirement=req
-    )
-    assert "REQ-0007" in prompt
-    assert "返回 HTTP 409" in prompt
-    assert "requirement_id=req-uuid-1" in prompt
-    assert "from_requirement" in prompt
+    prompt = build_analysis_prompt("库存为 0 时下单应返回 409")
+    assert "库存为 0 时下单应返回 409" in prompt      # 需求正文带入
+    assert "register" in prompt                       # 唯一登记表
+    assert "condition" in prompt and "expected" in prompt  # 验收标准结构化
+    assert "HARD" in prompt.upper()                   # 四标准是硬规则段

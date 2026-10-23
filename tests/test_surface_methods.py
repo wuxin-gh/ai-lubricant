@@ -78,6 +78,14 @@ IMPLEMENTED = {
     "bug.get",
     "bug.root_cause",
     "bug.list",
+    # 缺陷域禅道对齐（plans/23-defect-zentao-parity.md）：状态机 + 附加字段 + 报表
+    "bug.update",
+    "bug.transition",
+    "bug.history",
+    "bug.enums",
+    "bug.cycle_report",
+    "bug.delete",
+    "bug.available_actions",
     "report.generate",
     "report.list",
     "report.get",
@@ -92,13 +100,67 @@ IMPLEMENTED = {
     "transport.get",
     "transport.update",
     "transport.delete",
+    # 接口管理（mc_test_api，Apifox 式一等实体；身份=id，连接配置归环境）
+    "api.list",
+    "api.get",
+    "api.changes",
+    "api.create",
+    "api.update",
+    "api.move",
+    "api.delete",
+    "api_folder.list",
+    "api_folder.create",
+    "api_folder.update",
+    "api_folder.delete",
+    # 统一目录（mc_test_catalog：需求/用例/场景/接口共用一张表，type 区分）
+    "catalog.list",
+    "catalog.create",
+    "catalog.update",
+    "catalog.delete",
+    "api.import_openapi",
+    # 接口来源（绑定的导入方式；一接口多来源；可同步）
+    "api.source.list",
+    "api.source.sync",
+    "api.source.delete",
+    # 接口↔用例/场景 直连（P5）
+    "api.case.link",
+    "api.case.unlink",
+    "api.cases",
+    "api.scenario.link",
+    "api.scenario.unlink",
+    "api.scenarios",
+    # 接口导入任务（mc_test_api_import_job：OpenAPI/Swagger/Postman/HAR 异步导入）
+    "api.import_job.create",
+    "api.import_job.get",
+    "api.import_job.list",
+    "api.import_job.run",
+    "api.import_job.update",
+    "api.import_job.delete",
+    # 测试策略（mc_test_strategy：按标签/用例集合组织执行计划）
+    "strategy.create",
+    "strategy.get",
+    "strategy.list",
+    "strategy.update",
+    "strategy.delete",
+    "strategy.set_cases",
+    "strategy.assign_case",
+    "strategy.remove_case",
+    "strategy.cases",
+    "strategy.record_result",
     "method_module.create",
+    "method_module.update",
+    "method_module.delete",
+    "method_module.get",
     "method_module.list",
+    "method_module.classes",
+    "method_module.parse",
+    "method_module.changes",
     "method.create",
     "method.list",
     "dataset.list",
     "dataset.create",
     "dataset.update",
+    "dataset.delete",
     # 环境管理（design §15.4 / 05：分层继承 + 7 类型变量 + 密钥脱敏）
     "env.list",
     "env.create",
@@ -149,6 +211,8 @@ IMPLEMENTED = {
     "project.version.delete",
     "project.version.build_graph",
     "project.version.diff",
+    # 版本级角色成员（testers/developers/product_managers，用户定版 2026-10-15）
+    "project.version.roles",
     # 阶段 2：双轨数据源 + 用例扫描（test-project-definition.md §八/§九）
     "project.code.graph",
     "source.fetch",
@@ -177,11 +241,43 @@ IMPLEMENTED = {
     "requirement.update",
     "requirement.delete",
     "requirement.trace",
+    # 需求附件（需求 = 文档：附件走 OSS 存 URL）
+    "requirement.attachment.list",
+    "requirement.attachment.add",
+    "requirement.attachment.delete",
     "project.radial_graph",
+    # 测试设计 L1/L2（机械枚举 + 覆盖矩阵）
+    "case.enumerate",
+    "coverage.report",
+    # 接口反向引用（沿步骤 params.api_id 派生关联索引）
+    "case.apis",
+    "scenario.apis",
     # 远端分支列举（版本表单分支下拉，修 main/master 报错）
     "project.git.branches",
     # AI 读仓库生成接口（替代确定性扫描）
     "transport.generate_from_repo",
+    # 策略统计报告（并发改动补账本：strategy.report 已注册于 tests/test_surface_writes.py EXPECTED_TOTAL）
+    "strategy.report",
+    # 生成环节门①②/进度（25 号文 v4.1；surface/gen_methods.py）
+    "testpoint.confirm",
+    "proposal.list",
+    "genrun.get",
+    # 用例细化/门②判决/入库/覆盖统计（25 号文 P1；surface/gen_methods.py）
+    "testpoint.list",
+    "case.verdict",
+    "case.import",
+    "coverage.summary",
+    # 缺陷链方法层（25 号文 v4.1 §环节9/§环节11；P2；surface/gen_methods.py 尾部）
+    "case.reject_sink",  # 门② REJECT 原因回流到 mc_test_question（统一 sink）
+    "case.mark_golden",  # 风格锚标记（confirm_ref.golden，不新增列）
+    "question.sink",     # 问题库回流通用沉淀（四写入者批量→mc_test_question）
+    # P2：探索门（§环节7）+ 风格锚召回 + 上线判定门 + 报告受众 + run 波次编排
+    "explore.plan",      # 探索门判定（按内容分，不按端）
+    "explore.record",    # verified_by_run 三态落列
+    "release.judge",     # 上线判定双条件门（共识∧置信≥0.9∧回滚两栏）
+    "report.view",       # 报告四受众视图（结论先行）
+    "genrun.list",       # 生成任务历史（独立列表页）
+    "run.execute_waves", # run 级波次编排执行（§环节8 waves 接线）
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
@@ -649,6 +745,7 @@ def test_api_router_shape_without_mounting():
     paths = {r.path for r in api.router.routes}
     # 方法调用入口 + 工具列表 + MCP server（POST JSON-RPC + GET 自述）
     # + 对话后端（send + health + sessions 列表/详情）+ 源同步触发（sync/webhook/sync-due）
+    # + 需求文档导入（multipart：docx/xmind）
     assert paths == {
         "/api/v1/testing/methods/{method_name}",
         "/api/v1/testing/tools",
@@ -660,6 +757,8 @@ def test_api_router_shape_without_mounting():
         "/api/v1/testing/source/sync-due",
         "/api/v1/testing/source/{source_id}/sync",
         "/api/v1/testing/source/{source_id}/webhook",
+        "/api/v1/testing/requirement/import/docx",
+        "/api/v1/testing/requirement/import/xmind",
     }
     by_path = {r.path: r for r in api.router.routes}
     assert by_path["/api/v1/testing/tools"].methods == {"GET"}
@@ -813,7 +912,7 @@ async def test_case_list_and_get(tortoise_db):
     pid, me = str(uuid.uuid4()), str(uuid.uuid4())
     empty = await mcp.call_tool("case.list", {"project_id": pid})
     assert empty["isError"] is False
-    assert empty["structuredContent"] == {"cases": [], "count": 0}
+    assert empty["structuredContent"] == {"cases": [], "count": 0, "total": 0}
 
     created = await mcp.call_tool(
         "case.create",
@@ -855,7 +954,7 @@ async def test_scenario_list(tortoise_db):
     pid = str(uuid.uuid4())
     empty = await mcp.call_tool("scenario.list", {"project_id": pid})
     assert empty["isError"] is False
-    assert empty["structuredContent"] == {"scenarios": [], "count": 0}
+    assert empty["structuredContent"] == {"scenarios": [], "count": 0, "total": 0}
 
     made = await mcp.call_tool(
         "scenario.create",
@@ -891,7 +990,7 @@ async def test_scenario_list(tortoise_db):
 
     # 状态过滤
     filtered = await mcp.call_tool("scenario.list", {"project_id": pid, "status": "archived"})
-    assert filtered["structuredContent"] == {"scenarios": [], "count": 0}
+    assert filtered["structuredContent"] == {"scenarios": [], "count": 0, "total": 0}
 
 
 @pytest.mark.asyncio
@@ -1206,12 +1305,19 @@ NEW_ASSET_METHODS: dict[str, str] = {
     "transport.update": "write",
     "transport.delete": "write",
     "method_module.create": "write",
+    "method_module.update": "write",
+    "method_module.delete": "write",
+    "method_module.get": "read",
     "method_module.list": "read",
+    "method_module.classes": "read",
+    "method_module.parse": "read",
+    "method_module.changes": "read",
     "method.create": "write",
     "method.list": "read",
     "dataset.list": "read",
     "dataset.create": "write",
     "dataset.update": "write",
+    "dataset.delete": "write",
     "tag.list": "read",
     # 需求主脊：需求实体 CRUD + 产出聚合 + 径向图数据源。
     "requirement.create": "write",
@@ -1220,9 +1326,40 @@ NEW_ASSET_METHODS: dict[str, str] = {
     "requirement.update": "write",
     "requirement.delete": "write",
     "requirement.trace": "read",
+    "requirement.attachment.list": "read",
+    "requirement.attachment.add": "write",
+    "requirement.attachment.delete": "write",
     "project.radial_graph": "read",
     "project.git.branches": "read",
     "transport.generate_from_repo": "execute",
+    # 接口管理（mc_test_api）：CRUD/移动 + 目录 + OpenAPI 全字段导入（dry-run 支持）。
+    "api.list": "read",
+    "api.get": "read",
+    "api.changes": "read",
+    "api.source.list": "read",
+    "api.source.sync": "write",
+    "api.source.delete": "write",
+    "api.create": "write",
+    "api.update": "write",
+    "api.move": "write",
+    "api.delete": "write",
+    "api_folder.list": "read",
+    "api_folder.create": "write",
+    "api_folder.update": "write",
+    "api_folder.delete": "write",
+    # 统一目录（mc_test_catalog：需求/用例/场景/接口共用一张表，type 区分）
+    "catalog.list": "read",
+    "catalog.create": "write",
+    "catalog.update": "write",
+    "catalog.delete": "write",
+    "api.import_openapi": "write",
+    # 接口↔用例/场景 直连（P5）
+    "api.case.link": "write",
+    "api.case.unlink": "write",
+    "api.cases": "read",
+    "api.scenario.link": "write",
+    "api.scenario.unlink": "write",
+    "api.scenarios": "read",
 }
 
 
@@ -1652,3 +1789,46 @@ async def test_project_graph_query(tortoise_db):
     # 只保留两端都在集合内的边
     assert [str(e1.id)] == [e["id"] for e in out["edges"]]
     assert out["meta"]["node_kinds"] == ["class", "function"]
+
+
+# ── run.execute_waves —— run 级波次编排（§环节8 接线）────────────
+@pytest.mark.asyncio
+async def test_run_execute_waves_end_to_end(tortoise_db):
+    """缺省 cases 展开（run.scenario_ids）→ 逐波真跑引擎 → 四态 summary + done。"""
+    from testing_platform.assets.service import create_scenario
+    from testing_platform.tasks.models import TestRun, TestRunScenario
+
+    pid = uuid.uuid4()
+    # 零步骤场景（steps 在 mc_test_step 表，flow 只是控制面 dict）→ 引擎判 pass
+    scn_pass = await create_scenario(project_id=pid, name="波次-通过场景")
+    run = await TestRun.create(
+        project_id=pid, code="RUN-W1",
+        scenario_ids=[str(scn_pass.id)], status="pending",
+    )
+
+    out = await mcp.call_tool("run.execute_waves", {"run_id": str(run.id)})
+    assert out["isError"] is False, out["structuredContent"]
+    body = out["structuredContent"]
+    assert body["run"]["status"] == "done"
+    assert body["summary"]["total"] >= 1
+    # 四态计数与 total 对账（states 是键固定「过/挂/判不了/没裁」的汇总）
+    assert sum(body["summary"]["states"].values()) == body["summary"]["total"]
+    assert body["wave_gates"], "至少跑完一波才有闸门记录"
+    # run.status 已收尾（summary 落库）
+    fresh = await TestRun.get(id=run.id)
+    assert fresh.status == "done"
+    assert (fresh.summary or {}).get("states") == body["summary"]["states"]
+
+
+@pytest.mark.asyncio
+async def test_run_execute_waves_empty_candidates_error(tortoise_db):
+    """run.scenario_ids 空且未传 cases → 结构化报错（不静默空跑）。"""
+    from testing_platform.tasks.models import TestRun
+
+    run = await TestRun.create(
+        project_id=uuid.uuid4(), code="RUN-EMPTY",
+        scenario_ids=[], status="pending",
+    )
+    out = await mcp.call_tool("run.execute_waves", {"run_id": str(run.id)})
+    assert out["isError"] is True
+    assert out["structuredContent"]["code"] == "invalid_params"

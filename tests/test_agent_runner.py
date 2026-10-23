@@ -65,6 +65,10 @@ class _FakeConn:
     async def fetchrow(self, sql, *args):
         return self._replies.pop(0) if self._replies else None
 
+    async def fetch(self, sql, *args):
+        # scheduler_wanted 走 fetch（一次拿全部最新版本定义的 definition）。
+        return self._replies.pop(0) if self._replies else []
+
 
 class _FakePool:
     def __init__(self, replies: list):
@@ -93,14 +97,21 @@ async def test_scheduler_wanted_false_without_pool(monkeypatch):
 @pytest.mark.asyncio
 async def test_scheduler_wanted_true_on_scheduled_workflow(monkeypatch):
     from db import PostgresClient
-    monkeypatch.setattr(PostgresClient, "pool", _FakePool([{"?": 1}]), raising=False)
+    rows = [{"definition": {"triggers": [
+        {"id": "daily", "kind": "cron", "cron": "0 9 * * *", "enabled": True},
+    ]}}]
+    monkeypatch.setattr(PostgresClient, "pool", _FakePool([rows]), raising=False)
     assert await scheduler_wanted() is True
 
 
 @pytest.mark.asyncio
 async def test_scheduler_wanted_false_when_no_signals(monkeypatch):
     from db import PostgresClient
-    monkeypatch.setattr(PostgresClient, "pool", _FakePool([None]), raising=False)
+    # 库里只有禁用了 cron 的定义 → 不启动调度器。
+    rows = [{"definition": {"triggers": [
+        {"id": "off", "kind": "cron", "cron": "0 9 * * *", "enabled": False},
+    ]}}]
+    monkeypatch.setattr(PostgresClient, "pool", _FakePool([rows]), raising=False)
     assert await scheduler_wanted() is False
 
 

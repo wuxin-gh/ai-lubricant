@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import mimetypes
 import os
@@ -259,6 +260,10 @@ class ToolRegistry:
         # denied_patterns 才用得上，工作区内写入不经过它）。
         self._file_write_approval = None
         self._file_write_denied_msg: str = ""
+        # 工作流定义写操作（create/update/delete）的一次性审批协调器（图能执行
+        # code_run / 写文件 / 驱动浏览器，改图=授权持久自动化）。list/get/run/runs/
+        # run_status/cancel 是读或运行态，不经过它。
+        self._workflow_approval = None
         self._mcp_runtime = None
         # Capability index produced by GenericAgent._attach_mcp_tools: each entry
         # describes one MCP service (name, methods, browser flag, sop_ref).
@@ -293,6 +298,14 @@ class ToolRegistry:
     def set_file_write_denial(self, msg: str) -> None:
         """设置越界写入的拒绝文案：不挂协调器时（无人值守）denied 里的提示。"""
         self._file_write_denied_msg = msg
+
+    def set_workflow_approval(self, approval) -> None:
+        """挂上工作流定义写操作（create/update/delete）的一次性审批协调器。
+
+        没挂时写操作 fail closed（与 code_run / 越界写入同口径）；读与运行态
+        （list/get/run/runs/run_status/cancel）不受影响。
+        """
+        self._workflow_approval = approval
 
     def set_mcp_runtime(
         self,
@@ -1452,8 +1465,10 @@ class ToolRegistry:
     async def _capability_call(self, args: dict) -> ToolResult:
         """Route a capability by dotted name.
 
-        - ``workflow.list|get|run`` → workflow store/service (launch only; a
-          workflow is a user-owned artifact, the model cannot create/edit it).
+        - ``workflow.list|get|run|runs|run_status|cancel`` → workflow store/service
+          (free to read and drive runs); ``workflow.create|update|delete`` manage
+          the graph itself but require a one-time approval card — a workflow is a
+          user-owned artifact that can run code, write files and drive browsers.
         - ``<service>.<method>`` → the Agent's bound MCP service (the service
           index is in the system prompt). On first use of an MCP service, a
           skeleton ``memory/sop/mcp/<service>_sop.md`` is generated and an L1
@@ -1517,18 +1532,20 @@ class ToolRegistry:
             result, path_hint=str(call_args.get("path") or ""), default_stem=method,
         )
     async def _workflow_dispatch(self, name: str, args: dict) -> ToolResult:
-        """workflow.list / get / run —— 模型对工作流**只能启动**。
+        """workflow.* —— 模型对工作流的**管理面**（读/运行态自由，写定义走审批）。
 
-        工作流是**用户资产**（不再属于某个 Agent）：怎么执行由工作流自己的步骤
-        决定（每步自带浏览器/MCP/目标 Agent 的选择），模型不参与编排。所以这里
-        只留发现与启动三个动作：
+        工作流是**用户资产**：怎么执行由图自己的步骤决定（每步自带浏览器/MCP/
+        目标 Agent 的选择），模型不参与编排。但建模可以交给模型——一条图的落库
+        要经过用户的一次性审批（图能执行 code_run / 写文件 / 驱动浏览器，改图
+        = 授权一段持久自动化）：
 
-        - ``list`` —— 当前用户可见的工作流（启动前找 def_id）；
-        - ``get`` —— 某条定义的图/入参/最近运行（决定怎么传 args）；
-        - ``run`` —— 启动一次运行（后台执行，返回 run_id）。
+        - 读 / 启动：``list`` / ``get`` / ``run``；
+        - 运行态：``runs``（历史）/ ``run_status``（单 run 全字段）/ ``cancel``；
+        - 写定义（走审批卡）：``create`` / ``update`` / ``delete``。
 
-        create/update/delete 已移除：授权一次人工动作的铁律不变——工作流能执行
-        code_run/写文件/驱动浏览器，建模它不能是模型自己的决定。
+        审批闸门：挂了协调器时 ``decision_for`` 命中 allow 才落库（一次性授权，
+        由 agent_loop 的 on_tool_batch 预扫弹卡裁决）；没挂（无人值守）或对不上
+        → denied，与 code_run / 越界 file_write 同口径 fail closed。
         """
         from agent import workflow_store
 
@@ -1565,6 +1582,13 @@ class ToolRegistry:
             # serializable"。这里先转成 JSON 安全的纯 dict。
             safe = json.loads(json.dumps(dict(row), ensure_ascii=False, default=str))
             return {"status": "ok", "workflow": safe}
+
+        if action in ("runs", "run_status", "cancel"):
+            return await self._workflow_run_state(action, args, _visible)
+
+        if action in ("create", "update", "delete"):
+            return await self._workflow_mutate(action, args, _visible)
+
         if action == "run":
             try:
                 def_id = int(args.get("def_id"))
@@ -1582,28 +1606,216 @@ class ToolRegistry:
                     version=args.get("version"),
                     trigger="agent",
                     caller=self.owner_user_id,
+                    # 命名一个 cron 启动方式：其 params（含 account_list 扇出）参与供值。
+                    # SOP 早就写了 trigger_id，这里漏传=按 agent 隐式跑（不扇出、不解析账号列表）。
+                    trigger_id=args.get("trigger_id"),
                 )
             except ValueError as exc:
                 return {"status": "error", "msg": str(exc)}
             return {
                 "status": "ok", "run_id": run_id,
                 "msg": (
-                    f"Workflow run {run_id} started in the background. Poll its "
-                    f"progress with workflow.get(run_id={run_id}) or wait for the "
-                    "completion message; do not re-run it."
-                ),
-            }
-        if action in ("create", "update", "delete"):
-            return {
-                "status": "error",
-                "code": "workflow_read_only_for_agent",
-                "msg": (
-                    f"workflow.{action} 不再对模型开放：工作流是用户资产，"
-                    "只能 workflow.list / get / run（启动一次已有工作流）。"
-                    "需要新建或改图，请让用户在工作流页面操作。"
+                    f"Workflow run {run_id} started in the background. Poll it with "
+                    f"workflow.run_status(run_id={run_id}) or wait for the completion "
+                    "message; do not re-run it."
                 ),
             }
         return {"status": "error", "msg": f"未知的 workflow 动作: {action}"}
+
+    async def _workflow_run_state(self, action: str, args: dict, _visible) -> ToolResult:
+        """运行态三动作：runs / run_status / cancel（读+控制，不进审批卡）。
+
+        cancel 类比 code_run 的进程管理操作（kill/output）：取消一个已经批准启动
+        的 run 不扩大授权面，故不弹卡。
+        """
+        from agent import workflow_store
+
+        if action == "runs":
+            try:
+                def_id = int(args.get("def_id"))
+            except (TypeError, ValueError):
+                return {"status": "error", "msg": "workflow.runs 需要 def_id"}
+            if not await _visible(await workflow_store.get_def(def_id)):
+                return {"status": "error", "msg": f"workflow {args.get('def_id')} not found"}
+            try:
+                limit = max(1, min(50, int(args.get("limit") or 10)))
+            except (TypeError, ValueError):
+                limit = 10
+            rows = await workflow_store.list_runs(def_id, limit=limit)
+            # datetime 字段 JSON-safe（与 workflow.get 同口径）。
+            safe = json.loads(json.dumps({"runs": rows}, ensure_ascii=False, default=str))["runs"]
+            return {"status": "ok", "def_id": def_id, "runs": safe}
+
+        try:
+            run_id = int(args.get("run_id"))
+        except (TypeError, ValueError):
+            return {"status": "error", "msg": f"workflow.{action} 需要 run_id"}
+        run = await workflow_store.get_run(run_id)
+        if not run:
+            return {"status": "error", "msg": f"workflow run {args.get('run_id')} not found"}
+        # 可见性按 run 所属的 def 判（家族口径 get_run 已给 def_id 版本行 id）。
+        if not await _visible(await workflow_store.get_def(int(run["def_id"]))):
+            return {"status": "error", "msg": f"workflow run {args.get('run_id')} not found"}
+
+        if action == "run_status":
+            safe = json.loads(json.dumps(dict(run), ensure_ascii=False, default=str))
+            return {"status": "ok", "run": safe}
+
+        # cancel：本进程在跑的 asyncio task；已结束/跨进程返回 cancelled=false。
+        from agent import workflow_service
+
+        cancelled = workflow_service.cancel_run(run_id)
+        return {"status": "ok", "run_id": run_id, "cancelled": bool(cancelled)}
+
+    async def _workflow_mutate(self, action: str, args: dict, _visible) -> ToolResult:
+        """create / update / delete —— 定义写操作：先验参，再过审批闸门落库。
+
+        参数畸形（缺 name / 空图 / 缺 def_id）直接回 error——模型能修，不该烧一
+        张审批卡；修好重发会生成新卡（digest 变了）。
+        """
+        from agent import workflow_store
+
+        def_id: int | None = None
+        if action in ("create", "update"):
+            definition = args.get("definition")
+            if not isinstance(definition, dict) or not (definition.get("nodes") or []):
+                return {"status": "error", "msg": f"workflow.{action} 的 definition 必须是非空图（含 nodes）"}
+            if action == "create":
+                if not str(args.get("name") or "").strip():
+                    return {"status": "error", "msg": "workflow.create 需要 name（机器名，ASCII，owner 内唯一）"}
+            else:
+                try:
+                    def_id = int(args.get("def_id"))
+                except (TypeError, ValueError):
+                    return {"status": "error", "msg": "workflow.update 需要 def_id"}
+        else:  # delete
+            try:
+                def_id = int(args.get("def_id"))
+            except (TypeError, ValueError):
+                return {"status": "error", "msg": "workflow.delete 需要 def_id"}
+
+        # 归属先于审批：别人的 def 直接 error（与 get/run 同口径，不弹卡）。
+        if def_id is not None and not await _visible(await workflow_store.get_def(def_id)):
+            return {"status": "error", "msg": f"workflow {def_id} not found"}
+
+        outcome, confirmation_id = self._check_workflow_approval(action, args)
+        if outcome is not None:
+            return outcome
+
+        try:
+            if action == "create":
+                # agent 建图不给空壳：空壳只服务 UI「先建壳、再填节点」的建表单流程。
+                row = await workflow_store.create_def(
+                    str(args.get("name")).strip(),
+                    str(args.get("description") or ""),
+                    args["definition"],
+                    user_id=self.owner_user_id,
+                    label=str(args.get("label") or ""),
+                    retry_on_reboot=bool(args.get("retry_on_reboot", True)),
+                )
+                self._schedule_workflow_audit(action, args, confirmation_id, "executed")
+                return {
+                    "status": "ok", "id": row["id"], "version": row["version"],
+                    "name": row["name"], "label": row.get("label", ""),
+                    "msg": "工作流已创建（用户已授权）。可继续用 workflow.update 改图。",
+                }
+
+            if action == "update":
+                row = await workflow_store.update_def(
+                    def_id, args["definition"],
+                    description=args.get("description"),
+                    label=args.get("label"),
+                    retry_on_reboot=args.get("retry_on_reboot"),
+                )
+                # 定时（triggers）随定义保存：幂等重载该 def 的 job，避免「编辑完
+                # 定时没生效」。重载失败不影响保存本身。
+                try:
+                    from agent.workflow_scheduler import get_workflow_scheduler
+
+                    sched = get_workflow_scheduler()
+                    sched.start()
+                    await sched.reload_def(def_id)
+                except Exception:  # noqa: BLE001 — 重载失败不影响保存
+                    pass
+                self._schedule_workflow_audit(action, args, confirmation_id, "executed")
+                return {
+                    "status": "ok", "id": row["id"], "version": row["version"],
+                    "name": row["name"], "label": row.get("label", ""),
+                    "msg": "工作流已保存为新版本。",
+                }
+
+            # delete：删整串版本行（运行历史级联走）。调度器里的 cron job 也要摘掉，
+            # 否则「删掉的工作流继续定时点火」。
+            ok = await workflow_store.delete_def(def_id)
+            try:
+                from agent.workflow_scheduler import get_workflow_scheduler
+
+                await get_workflow_scheduler().remove(def_id)
+            except Exception:  # noqa: BLE001 — 摘 job 失败不影响删除本身
+                pass
+            self._schedule_workflow_audit(action, args, confirmation_id, "executed")
+            return {"status": "ok", "def_id": def_id, "deleted": bool(ok)}
+        except ValueError as exc:
+            # 定义静态校验失败 / name 撞车：把原文回给模型，它能据此修图重交
+            # （重新提交会生成新的一次性审批卡）。
+            self._schedule_workflow_audit(action, args, confirmation_id, "error")
+            return {"status": "error", "msg": str(exc)}
+
+    def _check_workflow_approval(self, action: str, args: dict) -> tuple[ToolResult | None, str | None]:
+        """定义写操作的审批闸门（照 ``_check_write_approval``）。
+
+        返回 ``(拒绝结果, None)`` 表示直接回这个结果、不落库；``(None, cid)`` 表示
+        本次一次性授权放行（``cid`` 供执行后补审计）。
+        """
+        approval = self._workflow_approval
+        if approval is None:
+            return {
+                "status": "denied",
+                "code": "approval_required",
+                "msg": (
+                    f"workflow.{action} 需要交互式审批（无人值守时不可用）。"
+                    "工作流图能执行 code_run / 写文件 / 驱动浏览器，改图须由用户授权。"
+                ),
+            }, None
+        outcome, confirmation_id = approval.decision_for(action, args)
+        if outcome == "allow":
+            return None, confirmation_id
+        self._schedule_workflow_audit(action, args, confirmation_id, "denied")
+        return {
+            "status": "denied",
+            "code": "approval_required",
+            "confirmation_id": confirmation_id,
+            "msg": f"workflow.{action} 本次未获授权",
+        }, None
+
+    def _schedule_workflow_audit(
+        self, action: str, args: dict, confirmation_id: str | None, outcome: str,
+    ) -> None:
+        """记一条工作流写操作审计（executed / denied / error）。
+
+        只存摘要哈希（与审批卡回显一致，便于对账），definition 全文不入库。
+        """
+        try:
+            from agent.workflow_approval import mutation_digest
+            from agent.tool_audit import record_tool_audit
+
+            payload = {
+                "action": action,
+                "def_id": args.get("def_id"),
+                "name": str(args.get("name") or ""),
+                "digest": mutation_digest(action, args),
+            }
+            asyncio.get_running_loop().create_task(record_tool_audit(
+                agent_id=self.agent_id,
+                conversation_id=getattr(self._workflow_approval, "conversation_id", ""),
+                caller=getattr(self._workflow_approval, "caller", None),
+                tool_name=f"workflow.{action}",
+                payload=payload,
+                approval_id=confirmation_id,
+                outcome=outcome,
+            ))
+        except Exception:  # noqa: BLE001 — 审计失败绝不改工具结果
+            logger.debug("[agent] workflow audit skipped", exc_info=True)
 
 
     @staticmethod

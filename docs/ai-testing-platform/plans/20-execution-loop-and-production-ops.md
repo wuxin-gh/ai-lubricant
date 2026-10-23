@@ -304,7 +304,13 @@ regression_averse / reactive / consultative`。
 
 ### 4.3 我们照搬 + 改进
 
-**状态机**（保留我们更细的态 + 补禅道机制）：
+> **已落地（2026-10-16）**：本节设计已实现，终版见
+> [`plans/23-defect-zentao-parity.md`](./23-defect-zentao-parity.md)（状态机 7 态、动作守卫表、
+> 迁移策略）。落地差异：``steps``（重现步骤）**不新建列**（复用 ``symptom`` + ``repro.steps``）；
+> 新增活动流表 ``mc_test_bug_log``；``opened_build`` 保持可选（禅道必填，但我们手动录入的 bug
+> 无构建）。
+
+**状态机**（保留我们更细的态 + 补禅道机制；**实数 7 态**——本节曾误写「8 态」）：
 ```python
 BUG_STATUSES = (
     "open",        # 新建（Z: active）
@@ -656,7 +662,7 @@ CREATE TABLE IF NOT EXISTS mc_test_feedback (
 
 ### 8.3 枚举扩展（纯加字符串，零迁移）
 
-- `BUG_STATUSES`：6 → 8 态（补 confirmed/verified；**不设 reopened**——reopen 是动作）
+- `BUG_STATUSES`：6 → 7 态（补 confirmed/verified、``fixed``→``resolved``；**不设 reopened**——reopen 是动作；落地见 23 号文）
 - `BUG_RESOLUTIONS`（新，8 值）、`BUG_TYPES`（新，10 值）——照搬禅道
 - `ROUND_TYPES`（新）、`ENTRY_CRITERIA_KINDS`（新）、`EXIT_CRITERIA_KINDS`（新）
 - `STRATEGY_TYPES`（新，ISTQB 七型）、`TEST_LEVELS`（新，5 级）、`TEST_TYPES`（新，4 类）
@@ -718,7 +724,8 @@ closed 全链，reopen 计数正确；周期报表出 MTTR/DDP/逃逸率；复�
 
 ## 11. 待确认（需用户拍板）
 
-1. **bug 状态机：照搬禅道 3 态还是保留我们 8 态？** 我倾向**保留我们的更细态**
+1. **bug 状态机：照搬禅道 3 态还是保留我们 7 态？**（**已拍板**：保留更细的 7 态，
+   落地见 23 号文）我倾向**保留我们的更细态**
    （open/confirmed/triaged/resolved/verified/closed/rejected），但**补禅道的
    resolution/confirmed/activated_count/build/escaped 字段**——状态细、字段对齐。
    （注意：**不设 reopened 状态**——reopen 是动作，对齐禅道用 `activated_count` 记次数。）

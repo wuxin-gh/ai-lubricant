@@ -56,6 +56,7 @@ class SchemeUpdate(BaseModel):
 
 @router.get("/tunnel-schemes")
 async def list_schemes(user: User = Depends(get_current_user)) -> list[dict]:
+    """获取当前用户的隧道方案列表（凭据已脱敏）。"""
     return await tunnel_service.list_schemes(str(user.id))
 
 
@@ -63,6 +64,11 @@ async def list_schemes(user: User = Depends(get_current_user)) -> list[dict]:
 async def create_scheme(
     body: SchemeReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """创建隧道方案（可复用的通道配置）。
+
+    ``kind`` 决定 config 形状（frpc / cloudflared / chmlfrp 等）；config 不合法
+    返回 400，凭据落库后不回显。
+    """
     try:
         row = await tunnel_service.create_scheme(
             str(user.id),
@@ -82,6 +88,11 @@ async def create_scheme(
 async def update_scheme(
     scheme_id: str, body: SchemeUpdate, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新隧道方案（名称/config/启用状态，部分字段）。
+
+    目标不存在返回 404；config 字段如回传掩码占位会被还原为已存明文，不会覆盖。
+    config 或启用状态变更会提升正在运行的运行时 config_revision，触发客户端重载。
+    """
     try:
         row = await tunnel_service.update_scheme(
             str(user.id), scheme_id,
@@ -108,6 +119,10 @@ async def list_scheme_bindings(
 async def delete_scheme(
     scheme_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除隧道方案。
+
+    目标不存在返回 404；仍存在活跃绑定（pending/running）时返回 409，须先关闭它们。
+    """
     try:
         result = await tunnel_service.delete_scheme(str(user.id), scheme_id)
     except TunnelServiceError as exc:
@@ -261,6 +276,10 @@ async def _require_project_write(user: User, project_id: str) -> None:
 async def list_project_tunnels(
     project_id: str, user: User = Depends(get_current_user)
 ) -> list[dict]:
+    """获取某项目下的隧道绑定列表。
+
+    需项目 owner/read_write 权限；项目不存在或无权访问返回 404，无写权限返回 403。
+    """
     await _require_project_write(user, project_id)
     return await tunnel_service.list_bindings(str(user.id), project_id=project_id)
 
@@ -269,6 +288,11 @@ async def list_project_tunnels(
 async def create_project_tunnel(
     project_id: str, body: BindingReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """为项目创建一条隧道绑定。
+
+    需项目写权限；``node_id`` 指目标（执行节点 id、``__main__`` 主服务本机，或留空由
+    项目运行中任务解析）。方案/端口/节点参数不合法返回 400/409。
+    """
     await _require_project_write(user, project_id)
     try:
         row = await tunnel_service.create_binding(
@@ -293,6 +317,11 @@ async def create_project_tunnel(
 async def delete_project_tunnel(
     project_id: str, binding_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除项目下的一条隧道绑定。
+
+    需项目写权限；绑定会先标记为待删除，进程/网关与 DNS 的回收由后台异步完成。
+    目标不存在返回 404。
+    """
     await _require_project_write(user, project_id)
     try:
         result = await tunnel_service.delete_binding(str(user.id), binding_id)
@@ -457,6 +486,10 @@ async def create_node_tunnel(
 async def delete_node_tunnel(
     node_id: str, binding_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除节点页上的一条独立隧道绑定。
+
+    绑定先标记为待删除，进程/网关回收由后台异步完成；目标不存在返回 404。
+    """
     try:
         result = await tunnel_service.delete_binding(str(user.id), binding_id)
     except TunnelServiceError as exc:

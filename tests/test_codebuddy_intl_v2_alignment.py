@@ -1,24 +1,28 @@
-"""WorkBuddy 国际版 v2 spec 对齐 workbuddy2api-panel（2026-09-29）的出站整形契约。
+"""WorkBuddy intl 档案（specs/codebuddy_code_channel.py · DEPLOY_REGION="intl"）出站整形契约。
 
-覆盖 specs/codebuddy_code_channel_intl_v2.py 的四件套（治 14018 Credits exhausted）：
+2026-10-20 合并定版：CN/Intl 拆分版已删除（备份 deleted_backups/
+codebuddy-specs-consolidated-20261020/），本测试由原 intl_v2 专属契约改指向统一版的
+intl 档案（加载时把顶部 DEPLOY_REGION 行替换为 "intl"，锁的是 global/ch-28 形态）。
+
+覆盖四件套（治 14018 Credits exhausted）：
 1. prompt_cache_key 注入：按账号隔离、会话内稳定、已带不覆盖（治 14018 的根因——
    跨协议白名单 OPENAI_FROM_ANTHROPIC/RESPONSES_PAYLOAD_KEYS 不含该键，每请求全量
    计费烧 ~17 倍积分；注入后同会话命中上游前缀缓存 credit≈0.02 vs 0.34）。
 2. 设备稳定头 X-Machine-ID/X-Session-ID：按 uid 派生、跨重启恒定、账号间互异、uid 空不伪造。
-3. 会话头族 X-Conversation-*/X-Request-ID/X-Trace-ID/X-B3-*：message-id==request-id、
-   span=message[:16]、非标 b3/traceparent 不出现、入站透传优先。
+3. 会话头族 X-Conversation-*/X-Request-ID/X-Trace-ID/X-B3-*：三件套恒发（CPA 补丁实测：
+   Global 域缺一即 11128）、规范带连字符 v4 形态、入站同形态才透传。
 4. 可选 X-Device-Token（有值才发）+ payload 的 max_completion_tokens 翻译、image_url
    字符串→对象归一、reasoning_effort 补发不回归。
 
-模式照抄 tests/test_codebuddy_code_channel_split.py：模块级 helper + 原始 spec 类静态钩子
-走独立 exec_module（鸭子类型 stub，monkeypatch 对模块开关天然生效），真 loader
-（load_code_provider_class）只做 smoke：确保编辑后的 spec 仍能被框架 exec + 识别钩子。
-不依赖 PG/Redis。specs/ 在 .gitignore 内、由使用者自持，文件不存在时整个模块跳过。
+模块级 helper + 原始 spec 类静态钩子走独立 exec（鸭子类型 stub，monkeypatch 对模块
+开关天然生效），真 loader（load_code_provider_class）只做 smoke：确保编辑后的 spec
+仍能被框架 exec + 识别钩子。不依赖 PG/Redis。specs/ 在 .gitignore 内、由使用者自持，
+文件不存在时整个模块跳过。
 """
 from __future__ import annotations
 
 import hashlib
-import importlib.util
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,26 +30,33 @@ import pytest
 
 from providers.code_loader import invalidate_cache, load_code_provider_class
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel_intl_v2.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel.py"
 _CHANNEL = "codebuddy-intl-v2-align-test"
 
 if not _SPEC_PATH.exists():
-    pytest.skip("specs/codebuddy_code_channel_intl_v2.py 不存在（使用者自持）", allow_module_level=True)
+    pytest.skip(f"{_SPEC_PATH.name} 不存在（使用者自持）", allow_module_level=True)
 
-_SOURCE = _SPEC_PATH.read_text(encoding="utf-8")
+# 统一版默认 DEPLOY_REGION="cn"；本文件锁 intl 档案行为，加载前拧开关（行锚定替换）。
+import re as _re
+
+_RAW_SOURCE = _SPEC_PATH.read_text(encoding="utf-8")
+_SWITCH_RE = _re.compile(r'^DEPLOY_REGION = "cn"$', _re.M)
+assert _SWITCH_RE.search(_RAW_SOURCE), "统一版必须保留独立一行 DEPLOY_REGION = \"cn\""
+_SOURCE = _SWITCH_RE.sub('DEPLOY_REGION = "intl"', _RAW_SOURCE, count=1)
 
 
 @pytest.fixture(scope="module")
 def mod():
-    """独立 exec_module 加载 spec 模块本身（拿模块级 helper 与原始 CodeBuddyIntlChannel 类）。
+    """独立 exec 出模块对象（拿模块级 helper 与原始 CodeBuddyIntlChannel 类）。
 
     与 code_loader 的 exec 命名空间是同一套定义，但这里挂在真模块对象上——
     monkeypatch.setattr(mod, ...) 改模块级开关（如 INJECT_PROMPT_CACHE_KEY）对原始类
     静态钩子天然生效（钩子内 INJECT_PROMPT_CACHE_KEY 按调用时查本模块 globals）。
+    源码来自 _SOURCE（DEPLOY_REGION 已拧到 intl）。
     """
-    spec = importlib.util.spec_from_file_location("codebuddy_intl_v2_alignment_module", _SPEC_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("codebuddy_intl_v2_alignment_module")
+    module.__file__ = str(_SPEC_PATH)
+    exec(compile(_SOURCE, f"<codebuddy-intl>", "exec"), module.__dict__)
     return module
 
 
@@ -172,13 +183,23 @@ def test_headers_device_ids_absent_when_no_uid(mod):
 
 # ==================== 3. 会话头族（模块级 helper + 原始类 headers） ====================
 
+import re as _re
+
+_UUID_HYPHEN_RE = _re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
 def test_conversation_headers_family_shape(mod):
-    """helper：message-id==X-Request-ID；span=message[:16]；root/trace=conv-req；sampled=1。"""
+    """helper：三件套恒发且为带连字符 v4；message-id==X-Request-ID；span=hex[:16]；
+    root/trace=conv-req；sampled=1；X-B3-TraceId 恒 32 hex（无连字符，B3 合法）。"""
     h = mod._conversation_headers({}, {"client_request_id": "a" * 32})
+    for key in ("X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID"):
+        assert _UUID_HYPHEN_RE.match(h[key]), (key, h[key])  # 带连字符 UUID 形态
     assert h["X-Conversation-Message-ID"] == h["X-Request-ID"]
-    msg = h["X-Conversation-Message-ID"]
-    assert len(msg) == 32 and int(msg, 16) >= 0  # 32 hex
-    assert h["X-B3-SpanId"] == msg[:16]
+    msg_hex = h["X-Conversation-Message-ID"].replace("-", "")
+    assert len(msg_hex) == 32
+    assert h["X-B3-SpanId"] == msg_hex[:16]
+    assert len(h["X-B3-TraceId"]) == 32 and "-" not in h["X-B3-TraceId"]
     assert h["X-Root-Request-ID"] == h["X-Conversation-Request-ID"]
     assert h["X-Trace-ID"] == h["X-Conversation-Request-ID"]
     assert h["X-B3-Sampled"] == "1"
@@ -191,25 +212,32 @@ def test_conversation_headers_no_nonstandard_trace(mod):
         assert key not in h
 
 
-def test_conversation_headers_passthrough_client_session_id(mod):
-    """入站透传 client_session_id 优先：X-Conversation-ID / conv-req / root / trace 都用它。"""
-    h = mod._conversation_headers({}, {"client_session_id": "sess-abc"})
-    assert h["X-Conversation-ID"] == "sess-abc"
-    assert h["X-Conversation-Request-ID"] == "sess-abc"
-    assert h["X-Root-Request-ID"] == "sess-abc"
-    assert h["X-Trace-ID"] == "sess-abc"
+def test_conversation_headers_passthrough_uuid_session(mod):
+    """入站 client_session_id 是规范 UUID → X-Conversation-ID 透传它（真客户端会话沿用）。"""
+    sess = "01a0627a-3ef1-72f2-8900-38c31be2f087"
+    h = mod._conversation_headers({}, {"client_session_id": sess})
+    assert h["X-Conversation-ID"] == sess
+    assert h["X-Conversation-Request-ID"] == sess
+    assert h["X-Root-Request-ID"] == sess
+    assert h["X-Trace-ID"] == sess
 
 
-def test_conversation_headers_b3_traceid_fallback_on_non_hex(mod):
-    """入站 conv-req 非 16/32 hex → X-B3-TraceId 回落 messageID（恒 32 hex，上游合法）。"""
-    h = mod._conversation_headers({}, {"client_request_id": "not-hex!!"})
-    assert h["X-Conversation-Request-ID"] == "not-hex!!"
-    assert h["X-B3-TraceId"] == h["X-Request-ID"]
+def test_conversation_headers_always_sent_no_passthrough(mod):
+    """无入站透传 → 三件套仍恒发（CPA 补丁实测：Global 缺任一即 11128），且都是 v4 形态。"""
+    h = mod._conversation_headers({}, {})
+    for key in ("X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID"):
+        assert _UUID_HYPHEN_RE.match(h[key]), (key, h.get(key))
+    # 三者互不相同（每请求现造）
+    assert len({h["X-Conversation-ID"], h["X-Conversation-Request-ID"], h["X-Conversation-Message-ID"]}) == 3
 
 
-def test_conversation_headers_no_conversation_id_when_no_passthrough(mod):
-    """无入站透传 → 不伪造 X-Conversation-ID（客户端没给就不造，社区同语义）。"""
-    assert "X-Conversation-ID" not in mod._conversation_headers({}, {})
+def test_conversation_headers_non_uuid_session_not_passed_through(mod):
+    """入站 client_session_id 非 UUID（如 opencode ses_xxx）→ 不透传，现造 v4（防渠道校验
+    收到非 UUID 形态、也保证 X-B3-TraceId 派生合法）。"""
+    h = mod._conversation_headers({}, {"client_session_id": "ses_abc123"})
+    assert h["X-Conversation-ID"] != "ses_abc123"
+    assert _UUID_HYPHEN_RE.match(h["X-Conversation-ID"])
+    assert len(h["X-B3-TraceId"]) == 32 and "-" not in h["X-B3-TraceId"]
 
 
 def test_headers_attribution_present(mod):

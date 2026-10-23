@@ -235,6 +235,19 @@ def test_rule5_check_step_with_params_checks(tools, assertions):
     assert "R5_post_checks_required" not in _rules(result)
 
 
+def test_rule5_wait_step_exempt(tools, assertions):
+    """规则 5 正例：wait 步骤无有意义产出 → 豁免 post_checks。"""
+    scn = _valid_scenario()
+    scn["steps"][0] = {
+        "step_key": "pause",
+        "seq": 10,
+        "type": "wait",
+        "params": {"seconds": 1},
+    }
+    result = validate(scn, tools, assertions)
+    assert "R5_post_checks_required" not in _rules(result)
+
+
 # ── 07 §2.2 规则 6：校验类型已注册 ───────────────────────────────
 def test_rule6_unregistered_assertion(tools, assertions):
     """规则 6 反例：post_check.type 未注册。"""

@@ -568,16 +568,37 @@ def _spec_globals(cls):
     return cls.spec.fetch_models.__globals__
 
 
-def _three_way_session(*, seen, benefit_fail=False, builtin_payload=None, balance_payload=None):
+def _three_way_session(*, seen, benefit_fail=False, builtin_payload=None, balance_payload=None,
+                       benefit_gone=False, center_mixed_case=False):
     """三路发现的假 session：按 URL 分发 agent-center / builtin / 福利三组端点。"""
     builtin_payload = builtin_payload if builtin_payload is not None else {"builtinModels": []}
     balance_payload = balance_payload if balance_payload is not None else {
         "error_code": "0000", "result": {"total_tokens": 10000000, "used_tokens": 0}}
+    # agent-center 真机形态：model_name 是展示名、model_alias 才是聊天路由注册名，
+    # 两者对部分模型**不同形**（GLM-5.3 vs glm-5.3 / DeepSeek-V4.1-Flash vs deepseek-v4.1-flash）。
+    if center_mixed_case:
+        center_models = [
+            {"model_name": "GLM-5.2", "model_alias": "GLM-5.2",
+             "model_parameters": {"context_window": 128000}},
+            {"model_name": "GLM-5.3", "model_alias": "glm-5.3",
+             "model_parameters": {"context_window": 128000}},
+            {"model_name": "DeepSeek-V4.1-Flash", "model_alias": "deepseek-v4.1-flash",
+             "model_parameters": {"context_window": 128000}},
+            {"model_name": "GLM-5.2-ArkTS-SPARK", "model_alias": "glm-5.2-sft-harmony",
+             "model_parameters": {}},
+        ]
+    else:
+        center_models = [{"model_name": "GLM-5.2", "model_alias": "GLM-5.2",
+                         "model_parameters": {"context_window": 128000}}]
 
     class FakeSession:
         def post(self, url, headers=None, data=None, **_kw):
             seen.setdefault("posts", []).append(url)
             seen.setdefault("claim_bodies", []).append(data)
+            if benefit_gone:
+                return _IdentityResp({"error_code": "4000",
+                                      "error_msg": "invalid channel, group not found",
+                                      "result": None})
             return _IdentityResp({"error_code": "0000"})
 
         def request(self, method, url, headers=None, data=None, **_kw):
@@ -587,18 +608,25 @@ def _three_way_session(*, seen, benefit_fail=False, builtin_payload=None, balanc
                 # 断言 body 是字面量 {}（写成空体会被上游当非法请求）
                 seen.setdefault("claim_bodies", []).append(data)
                 seen.setdefault("claim_headers", []).append(dict(headers or {}))
+                if benefit_gone:
+                    return _IdentityResp({"error_code": "4000",
+                                          "error_msg": "invalid channel, group not found",
+                                          "result": None})
                 return _IdentityResp({"error_code": "0000"})
             if "useragents" in url:
                 return _IdentityResp({"agents": [{"agent_id": "ag1", "is_primary_agent": True}]})
             if "agents/detail" in url:
-                return _IdentityResp({"gpts": {"models": [
-                    {"model_name": "GLM-5.2", "model_alias": "GLM-5.2",
-                     "model_parameters": {"context_window": 128000}}]}})
+                return _IdentityResp({"gpts": {"models": center_models}})
             if "model/builtin" in url:
                 if isinstance(builtin_payload, Exception):
                     raise builtin_payload
                 return _IdentityResp(builtin_payload)
             if "gateway/config" in url:
+                if benefit_gone:
+                    # 实测 2026-10-21：三条 opengw 端点对所有账号都回这个体（HTTP 200）
+                    return _IdentityResp({"error_code": "4000",
+                                          "error_msg": "invalid channel, group not found",
+                                          "result": None})
                 if benefit_fail:
                     return _IdentityResp({"error_code": "E-BUSY"}, status=502)
                 return _IdentityResp({"error_code": "0000", "result": {"base_url": "", "models": [
@@ -607,6 +635,10 @@ def _three_way_session(*, seen, benefit_fail=False, builtin_payload=None, balanc
                     {"model_id": "deepseek-v4-flash-0731", "model_name": "DS4F",
                      "context_window": 64000, "max_tokens": 4096}]}})
             if "tokens/balance" in url:
+                if benefit_gone:
+                    return _IdentityResp({"error_code": "4000",
+                                          "error_msg": "invalid channel, group not found",
+                                          "result": None})
                 return _IdentityResp(balance_payload)
             return _IdentityResp({}, status=404)
 
@@ -751,8 +783,13 @@ def test_quota_429_and_401_not_remapped(channel_cls, monkeypatch):
     assert ei.value.status_code == 429, "429 必须原样保留（限流退避）"
 
 
-def test_stream_chat_seed_fallback_when_catalog_cold(channel_cls, monkeypatch):
-    """冷启动（目录空，重启/未发现过）→ 种子兜底带头，少带一次就是一次 404。"""
+def test_stream_chat_seed_cleared_after_benefit_retired(channel_cls, monkeypatch):
+    """免费套餐下线后种子清空：冷启动不再给任何模型猜着带 maas_type 头。
+
+    旧行为是「宁可多带一次头」——那时福利模型转正后仍可用。套餐整体下线后福利模型
+    一律 404/4004，再带头只会把死模型拖进聊天流程、还每请求白打一发 claim。
+    故 _SEED_BENEFIT_MODELS 置空，冷启动目录空时对 former-seed 模型也不带头。
+    """
     seen: dict = {}
     g = _spec_globals(channel_cls)
     g["_BENEFIT_CATALOG"].clear()
@@ -768,13 +805,89 @@ def test_stream_chat_seed_fallback_when_catalog_cold(channel_cls, monkeypatch):
         yield "data: [DONE]\n\n"
 
     monkeypatch.setattr(p, "send_sse_request", fake_sse)
+    # former-seed 模型：套餐在时该带头，套餐没了不该带
     _run_stream(p._do_stream_chat("glm-5.3-flash", [{"role": "user", "content": "hi"}]))
-    assert captured["headers"].get("maas_type") == "benefit"
-    # 顺手补了领取（模型发现可能还没跑过）
-    assert any("benefit/claim" in u for u in seen.get("posts", []))
-    # 种子外的未知模型不能乱带头（非福利模型带头行为未定义）
+    assert "maas_type" not in captured["headers"], "套餐下线后 former-seed 不该再带头"
+    # 也不再补 claim（POST 是纯噪声）
+    assert not any("benefit/claim" in u for u in seen.get("posts", [])), \
+        "former-seed 模型不该触发福利领取"
+    # 内置模型照旧不带头
     _run_stream(p._do_stream_chat("GLM-5.2", [{"role": "user", "content": "hi"}]))
     assert "maas_type" not in captured["headers"]
+
+
+def test_fetch_models_drops_benefit_when_gateway_retired(channel_cls, monkeypatch):
+    """opengw 回 invalid channel / group not found → 福利目录清空、不回退上一轮。
+
+    这是 2026-10 实测：三条福利端点对所有账号都回 {"error_code":"4000","error_msg":
+    "invalid channel, group not found"}。若仍按「网关瞬态故障」沿用上一轮福利目录，
+    框架对账会把已死的福利模型重新入库，用户选到就是 404/4004。下线 ≠ 故障，必须区分。
+    """
+    seen: dict = {}
+    g = _spec_globals(channel_cls)
+    g["_BENEFIT_CATALOG"].clear()
+    g["_BENEFIT_CLAIMED"].clear()
+    p = _acct(channel_cls, "acct-gone")
+    # 第一轮：福利网关正常（有模型）
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _three_way_session(seen=seen))
+    first = _run(p.fetch_upstream_model_list())
+    assert "glm-5.3-flash" in {m["id"] for m in first}
+
+    # 第二轮：福利网关回 invalid channel（下线）
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _three_way_session(seen=seen, benefit_gone=True))
+    second = _run(p.fetch_upstream_model_list())
+    ids = {m["id"] for m in second}
+    assert "glm-5.3-flash" not in ids, "套餐下线必须清空福利目录，不能沿用上一轮"
+    assert not any(m.get("benefit") for m in second)
+    # 目录里登记 benefit_gone，聊天据此不带头
+    entry = g["_BENEFIT_CATALOG"][g["_account_key"](p)]
+    assert entry.get("benefit_gone") is True
+
+
+def test_transport_error_not_misread_as_quota(channel_cls):
+    """分块流中断（ClientPayloadError ... Not enough data ...）不得判成额度耗尽。
+
+    实测踩过：上游把流式响应中途掐断 → aiohttp 抛 ClientPayloadError，detail 含
+    "Not enough data for satisfy transfer length header"。裸 "not enough" 关键词把它
+    误判成额度耗尽 → 改判 403 → 账号被当「额度耗尽」永久冻结。那是瞬态传输故障，
+    该走退避重试。_is_quota_exhausted 必须先否决传输层形态。
+    """
+    g = _spec_globals(channel_cls)
+    blip = ("https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions "
+            "HTTP client error: ClientPayloadError: Response payload is not completed: "
+            "<TransferEncodingError: 400, message='Not enough data for satisfy transfer length header.'>")
+    assert g["_is_transport_error"](blip) is True
+    assert g["_is_quota_exhausted"](blip) is False, "传输层中断绝不能判成额度耗尽"
+    # 真额度文案仍要命中
+    assert g["_is_quota_exhausted"]("insufficient quota") is True
+    assert g["_is_quota_exhausted"]("not enough quota") is True
+    assert g["_is_quota_exhausted"]("额度已用完") is True
+
+
+def test_agent_center_model_id_is_alias(channel_cls, monkeypatch):
+    """agent-center 用 model_alias 作 id（聊天路由注册名），不能用 model_name。
+
+    实测：model_name（GLM-5.3 / DeepSeek-V4.1-Flash / OpenPangu-2.0-Pro）打 v2 路由
+    一律 InferHub.002002009.404 not registered；model_alias（glm-5.3 / deepseek-v4.1-flash
+    / openpangu-2.0-pro，与内置那路 model_id 一致）才 200。早先用 model_name 是 52 次
+    not-registered 的来源。展示名仍取 model_name。
+    """
+    seen: dict = {}
+    g = _spec_globals(channel_cls)
+    g["_BENEFIT_CATALOG"].clear()
+    g["_BENEFIT_CLAIMED"].clear()
+    p = _acct(channel_cls, "acct-case")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _three_way_session(seen=seen, center_mixed_case=True))
+    models = _run(p.fetch_upstream_model_list())
+    by_id = {m["id"]: m for m in models}
+    # 路由 id 用 alias（小写），不是 name（大写）
+    assert "glm-5.3" in by_id, f"应收录 alias 名 glm-5.3，实得 {sorted(by_id)}"
+    assert "GLM-5.3" not in by_id
+    assert by_id["glm-5.3"]["name"] == "GLM-5.3"      # 展示名仍是 model_name
+    assert by_id["glm-5.3"]["upstream_id"] == "glm-5.3"
 
 
 def test_balance_queried_once_per_discovery(channel_cls, monkeypatch):
@@ -913,6 +1026,186 @@ def test_init_auth_gives_up_after_one_refresh_attempt(channel_cls, monkeypatch):
     assert _run(p.init_auth(True)) is False
     # 只试一次续期，不循环
     assert len(seen.get("posts", [])) == 1
+
+
+# ==================== 边缘 WAF 拦截 ≠ 凭证失效（防烧号） ====================
+# 上游边缘层（Cloudflare）的 403 是 HTML 页、请求根本没到达华为云业务网关；华为云真拒绝
+# 是 JSON（error_code: APIG.0301）。两者状态码相同但语义相反：前者要当瞬态故障，后者
+# 才是凭证失效。误判的代价是拿单次有效的 refresh_token 去"自愈"——白白烧号，
+# 下次刷新必报 the refresh token has been used，账号只能重新网页授权。
+
+_WAF_HTML = ("<html><head><title>403 Forbidden</title></head>"
+             "<body><center><h1>403 Forbidden</h1></center>"
+             "<hr><center>cloudflare</center></body></html>")
+
+
+def _waf_probe_session(*, status: int = 403, body: str = _WAF_HTML):
+    """agent-center 探测固定回边缘 403（HTML），且任何 POST 都要炸——续期一旦发生就
+    该被这个假 session 抓到（拿单次 refresh 救边缘拦截正是要防的事）。"""
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            raise AssertionError("边缘拦截不该触发凭证续期（会烧掉单次 refresh_token）")
+
+        def request(self, method, url, headers=None, data=None, **_kw):
+            return _IdentityResp({"message": body}, status=status)
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    return FakeSession()
+
+
+def test_check_auth_treats_edge_waf_403_as_valid(channel_cls, monkeypatch):
+    """check_auth 遇边缘 WAF 的 403 HTML → 回 True（凭证是好的，是边缘限流）。
+
+    回 False 会让框架把账号标「认证已过期」并冻结，且 call 侧 init_auth 会紧跟着
+    拿单次 refresh_token 强制刷新——拿账号唯一的刷新机会救一个边缘拦截，纯亏。
+    实测该形态下真实凭证仍能正常聊天，判失效纯属误伤。
+    """
+    p = channel_cls(username="acct-WAF", password="",
+                    access_key_id="AK", secret_access_key="SK",
+                    security_token="ST", refresh_token="rt",
+                    code_verifier="verifier",
+                    # 未来时间：非 force 的 _ensure_token 不提前刷新，逼出探测路径
+                    security_token_expires_at_ms=int(time.time() * 1000) + 3600_000)
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _waf_probe_session())
+    assert _run(p.check_auth()) is True
+
+
+def test_check_auth_still_reports_huawei_json_rejection(channel_cls, monkeypatch):
+    """对照：华为云真拒绝（APIG.0301 x-auth-token not found）→ 仍回 False 交上层续期。
+
+    这是与上一条的分界线：有 error_code/APIG 标志的是业务拒绝，不是边缘拦截。
+    上一条若误吞了真拒绝，账号就永远停在失效态没人救。
+    """
+    p = channel_cls(username="acct-DEAD", password="",
+                    access_key_id="AK", secret_access_key="SK",
+                    security_token="ST-BAD", refresh_token="rt",
+                    code_verifier="verifier",
+                    security_token_expires_at_ms=int(time.time() * 1000) + 3600_000)
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _waf_probe_session(status=401,
+                                           body='{"error_code":"APIG.0301",'
+                                                '"error_msg":"x-auth-token not found"}'))
+    assert _run(p.check_auth()) is False
+
+
+def test_init_auth_does_not_burn_token_on_edge_waf_403(channel_cls, monkeypatch):
+    """init_auth 探测遇边缘 403 → 回 True 且**零续期**。
+
+    假 session 的 post 一被调用就 AssertionError：只要实现仍走「探测失败即强制
+    刷新」，这条就会红。锁的是不烧号，比锁返回值更硬。
+    """
+    p = channel_cls(username="acct-WAF2", password="",
+                    access_key_id="AK", secret_access_key="SK",
+                    security_token="ST", refresh_token="rt",
+                    code_verifier="verifier",
+                    security_token_expires_at_ms=int(time.time() * 1000) + 3600_000)
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _waf_probe_session())
+    assert _run(p.init_auth(True)) is True
+
+
+def test_stream_chat_waf_403_does_not_refresh_or_retry(channel_cls, monkeypatch):
+    """聊天遇边缘 403（首帧前）→ 直接抛，不刷新不重试。
+
+    刷新一次 = 烧一个单次 refresh_token；重发一次 = 再撞一次 WAF。两者都纯亏。
+    """
+    from fastapi import HTTPException
+
+    g = _spec_globals(channel_cls)
+    g["_BENEFIT_CATALOG"].clear()
+    g["_BENEFIT_CLAIMED"].clear()
+    p = _acct(channel_cls, "acct-WAF-chat")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k:
+                        _three_way_session(seen={}))
+
+    force_calls: list = []
+
+    async def spy_ensure_token(_p, force: bool = False):
+        # 非 force 的常规保障放行（等价于原实现的无操作）；force 一出现即烧号，抓现行
+        if force:
+            force_calls.append(force)
+            raise AssertionError("边缘 403 不该触发凭证刷新（会烧掉单次 refresh_token）")
+
+    monkeypatch.setitem(g, "_ensure_token", spy_ensure_token)
+
+    async def fake_sse(method, url, headers, **kw):
+        # 生产形态：base.send_sse_request 对非 200 直接
+        # HTTPException(status=response.status, detail=响应体原文)，HTML 原样进 detail
+        raise HTTPException(status_code=403, detail=_WAF_HTML)
+        yield  # pragma: no cover - 使其成为 async generator
+
+    monkeypatch.setattr(p, "send_sse_request", fake_sse)
+    with pytest.raises(HTTPException) as ei:
+        _run_stream(p._do_stream_chat("GLM-5.2", [{"role": "user", "content": "hi"}]))
+    # v2：WAF 边缘 403 改判 502（上游故障语义），避免命中渠道规则「403→冻到今天」误伤好号。
+    assert ei.value.status_code == 502
+    assert force_calls == [], "边缘 403 绝不允许走到强制续期"
+
+
+def test_identity_lookup_timeout_does_not_drop_exchanged_credentials(
+        channel_cls, monkeypatch):
+    """身份查询单条限时：挂住的端点超时即放弃，**已换到的凭证照常返回**。
+
+    换码跑在回调路径上，框架只给 handle_loopback_callback 30s。没有限时，一个
+    挂住的身份端点把整轮回调拖过 30s → 框架 wait_for 判超时丢弃，用户看到 400，
+    实际换码早已成功、code 已被消耗——凭证凭空蒸发。锁：限时后走另一条/放弃，
+    account_data 照常带回凭证。
+    """
+    import asyncio as _asyncio
+
+    g = _spec_globals(channel_cls)
+    monkeypatch.setitem(g, "_IDENTITY_LOOKUP_TIMEOUT", 0.2)
+    seen: dict = {}
+
+    class _HangResp:
+        status = 200
+
+        async def __aenter__(self):
+            await _asyncio.sleep(30)   # 远超 0.2s 限时，模拟挂死的身份端点
+            return self
+
+        async def text(self):
+            return "{}"
+
+        async def __aexit__(self, *_a):
+            return False
+
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            seen.setdefault("posts", []).append(url)
+            return _IdentityResp(_EXCHANGE_NO_IDENTITY)
+
+        def request(self, method, url, headers=None, data=None, **_kw):
+            seen.setdefault("gets", []).append(url)
+            return _HangResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    p = channel_cls(username="u", password="")
+    monkeypatch.setattr(type(p), "_make_session", lambda self, *a, **k: FakeSession())
+
+    started = time.monotonic()
+    outcome = _run(p.handle_loopback_callback(
+        {"code": "c"}, {"code_verifier": "v", "port": 8001}))
+    elapsed = time.monotonic() - started
+
+    assert outcome["status"] == "authorized"
+    # 关键：换码出的凭证原样带回，没有因为身份查询挂死而整轮丢失
+    data = outcome["account_data"]
+    assert data["refresh_token"] == "rt"
+    assert data["security_token"] == "opaque-not-decodable"
+    # 身份没拿到（两条路都挂）不阻断，账号名留给后续补全/手改
+    assert not data.get("user_name")
+    # 两条身份路都试过（current/user + caller-identity），且总耗时被限时压住
+    assert len(seen["gets"]) == 2
+    assert elapsed < 5, f"身份查询未按限时放弃（耗时 {elapsed:.1f}s），回调会被框架 30s 掐掉"
 
 
 # ==================== DPoP 私钥持久化（refresh_token 绑 jkt 修复） ====================

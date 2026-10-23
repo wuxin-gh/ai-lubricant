@@ -125,6 +125,17 @@ except Exception:  # noqa: BLE001
 
     _logging.getLogger(__name__).exception("[testing-surface] source-sync router skipped")
 
+# 需求文档导入（multipart）：.docx → 富文本正文，.xmind → 思维导图树。
+# 能力面首次收文件——单独子路由（相对前缀 /requirement），模式同上。
+try:
+    from .requirement_import import router as _requirement_import_router
+
+    router.include_router(_requirement_import_router)
+except Exception:  # noqa: BLE001
+    import logging as _logging
+
+    _logging.getLogger(__name__).exception("[testing-surface] requirement-import router skipped")
+
 
 __all__ = [
     "SurfacePrincipal",

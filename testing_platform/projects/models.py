@@ -46,6 +46,9 @@ DDL = [
         coding_project_id UUID,
         status            VARCHAR(16)  NOT NULL DEFAULT 'active',
         version           INTEGER      NOT NULL DEFAULT 1,
+        testers           JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        developers        JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        product_managers  JSONB        NOT NULL DEFAULT '[]'::jsonb,
         created_by        UUID,
         created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
         updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
@@ -109,6 +112,9 @@ DDL = [
         repos        JSONB        NOT NULL DEFAULT '[]'::jsonb,
         is_initial   BOOLEAN      NOT NULL DEFAULT false,
         status       VARCHAR(16)  NOT NULL DEFAULT 'draft',
+        testers      JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        developers   JSONB        NOT NULL DEFAULT '[]'::jsonb,
+        product_managers JSONB    NOT NULL DEFAULT '[]'::jsonb,
         note         TEXT,
         created_by   UUID,
         created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
@@ -149,6 +155,11 @@ class TestProject(Model):
     ``coding_project_id`` 是「将来 coding 作为子集接入」的桥（design 二）：测试域
     发现的 bug 复用 ``ProjectIssue(issue_type=bug)``，挂在 coding 项目下，故测试项目
     指向一个 coding 项目做桥。空表示尚未关联（bug 域会拒建）。
+
+    ``testers`` / ``developers`` / ``product_managers`` 是**项目级角色成员**
+    （平台用户 UUID 列表，JSONB 不做 FK——前端按用户目录解析姓名）。三者对齐
+    禅道团队角色；与策略级执行人分配分工不同：**策略的人是「这一轮谁测」，
+    项目的人是「这个项目谁负责哪块」**（用户定版 2026-10-15）。
     """
 
     id = fields.UUIDField(pk=True)
@@ -158,6 +169,10 @@ class TestProject(Model):
     coding_project_id = fields.UUIDField(null=True)  # → mc_project（design 二：桥）
     status = fields.CharField(max_length=16, default="active")  # active|archived
     version = fields.IntField(default=1)
+    #: 项目级角色成员（平台用户 UUID 列表）：测试 / 开发 / 产品三类。
+    testers = fields.JSONField(default=list)
+    developers = fields.JSONField(default=list)
+    product_managers = fields.JSONField(default=list)
     created_by = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -262,6 +277,9 @@ class TestProjectVersion(Model):
     - ``is_initial`` 首个版本自动置 true（初始版本必然存在）。
     - 知识表 ``mc_knowledge_anchor/item/edge.version_id`` 指向本表——
       图谱查询按版本过滤，旧版本图谱保留可查。
+    - ``testers``/``developers``/``product_managers`` 是**版本级角色成员**
+      （平台用户 UUID 列表；可空，缺省继承/为空——版本可覆盖项目级角色，见
+      ``service.resolve_version_roles``）。
     """
 
     id = fields.UUIDField(pk=True)
@@ -271,6 +289,10 @@ class TestProjectVersion(Model):
     repos = fields.JSONField(default=list)  # 见 VERSION_REPO_FIELDS
     is_initial = fields.BooleanField(default=False)
     status = fields.CharField(max_length=16, default="draft")
+    #: 版本级角色成员（平台用户 UUID 列表）：测试 / 开发 / 产品三类（可空）。
+    testers = fields.JSONField(default=list)
+    developers = fields.JSONField(default=list)
+    product_managers = fields.JSONField(default=list)
     note = fields.TextField(null=True)
     created_by = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)

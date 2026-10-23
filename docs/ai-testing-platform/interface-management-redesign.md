@@ -206,6 +206,20 @@ mc_test_api_case     (api_id, case_id, "order")   -- 接口 ↔ 用例
 mc_test_api_scenario (api_id, scenario_id)         -- 接口 ↔ 场景（步骤引用）
 ```
 
+> **关联是派生的，不是手工维护的**（用户定版 2026-10-14）。
+> **真相源 = 场景步骤 `params.api_id`**；两张关联表降为**反查索引**，供接口详情
+> 「被哪些场景/用例引用」与影响面反查。
+>
+> 派生链：`用例 → 场景 → 步骤(params.api_id) → 接口`。
+> - 步骤落库（`create_steps`）→ `sync_scenario_api_links` 重建 场景↔接口 索引
+>   （去重、只留真实存在的接口），再 `sync_cases_of_scenario` 回灌关联用例。
+> - 用例绑/解绑场景（`link_case_scenario` / `unlink_case_scenario`）→
+>   `sync_case_api_links` 重建 用例↔接口 索引（沿场景↔接口取并集）。
+> - 删接口 → 连带清索引行（防悬空）。
+> - 索引可无损重算，故**无手工 link/unlink UI**：要解除关联，回到场景步骤去掉
+>   `api_id` 引用即可。`api.case.link` / `api.scenario.link` 等写方法仍保留
+>   （供脚本/兼容），但正常前端流程不再调用。
+
 ### 5.2 新增 `mc_test_api_folder`（目录树）
 
 ```sql
@@ -265,7 +279,20 @@ CREATE TABLE mc_test_api_folder (
 
 ## 七、导入器改造
 
-`openapi_importer.py` 重写映射：
+**多格式归一**（2026-10-14 补）：真实接口文档不止 OpenAPI 3 一种。新增
+`testing_platform/importers/spec_normalizer.py`，把 **Swagger 2.0 / Postman
+Collection v2.x / HAR 抓包** 归一成 OpenAPI 3.0，下游 `openapi_api_importer`
+一套解析逻辑通吃四种格式（框架规格：「支持 swagger/apifox 等框架」）。
+
+| 源格式 | 判定 | 归一要点 |
+|---|---|---|
+| OpenAPI 3.x | `openapi` / `paths` | 原样透传 |
+| Swagger 2.0 | `swagger` | `host/basePath/schemes→servers`、`definitions→components.schemas`、`in:body→requestBody`、`in:formData→form 请求体`、`$ref #/definitions→#/components/schemas`、裸 schema 字段包进 `schema` |
+| Postman v2.x | 顶层 `item` / `info.schema` 含 getpostman | 目录树→tag、`request→operation`、`url`→path+query 参数、`body.raw/formdata`→requestBody、`item.response[]`→responses |
+| HAR | `log.entries` | 每条 entry→endpoint（method+path 去重合并）、首个路径段派生 tag、`request.postData`→requestBody、`response.content`→响应示例 |
+| Apifox | 顶层 `apifox` / `apiCollection` | Apifox 导出的 OpenAPI 原样透传；原生格式 `apiCollection` 目录树→tag、`api.method/path/parameters/requestBody/responses`→operation（目录名作 tag） |
+
+`openapi_api_importer.py` 重写映射（对归一后的 OpenAPI 3）：
 
 | OpenAPI 字段 | 落到 |
 |---|---|
@@ -273,29 +300,69 @@ CREATE TABLE mc_test_api_folder (
 | path 字符串 | `mc_test_api.path` |
 | `operation.summary` | `name` |
 | `operation.description` | `description`（说明） |
-| `operation.tags` | `tags` + 建/挂对应目录（首个 tag） |
+| `operation.tags` | `tags` + 建/挂对应目录（首个 tag；tag 里的 `/` 分层 → 嵌套目录） |
 | `operation.parameters`（in=query/path/cookie） | `params` |
 | `operation.parameters`（in=header） | `headers`（接口自身请求头） |
 | `operation.requestBody.content.*.schema` | `request_body` + 推导 `body_type` |
 | `operation.responses` | `responses`（多状态码） |
 | `operation.deprecated` | `status='deprecated'` |
 | `operation.operationId` | `source_ref.operationId`（溯源） |
+| 源格式 | `source`（openapi/swagger/postman/har）+ `source_ref.imported_from` |
 
 > 责任人（`owner_id`）、优先级（`priority`）OpenAPI 无对应，导入后留空由人补。
 
-再加 **dry-run 预览**：导入前返回「将新建 X / 更新 Y / 跳过 Z + 目录结构树」，用户确认后落库。
+**格式判定（自动识别）**：`detect_format()` 按文档特征判定——HAR（`log.entries`）
+→ **Apifox**（顶层 `apifox` / `apiCollection`）→ Postman（`item` / `info.schema`
+含 getpostman）→ Swagger 2.0（`swagger`）→ OpenAPI 3（`openapi` / `paths` 兜底）。
+
+**显式导入方式（不猜，推荐）**：`normalize_spec(spec, format=...)` 与
+`api.import_openapi` 的 `format` 参数接受 `openapi3/swagger2/postman/apifox/har`，
+**按用户选择解析、不依赖特征判定**；省略 / `auto` 时才自动识别。显式指定但解析失败
+→ 报错里附「该文档看起来是 X，请改选该导入方式」，把「我不给协议」兜成人可操作的提示。
+
+**dry-run 预览**：导入前返回「将新建 X / 更新 Y / 跳过 Z + **嵌套目录树**（按首个 tag 的 ``/`` 分层，如 ``用户中心/账号`` → 两级）+ 实际使用的 `format` + `total`」；无 tag 接口归「未分组」。前端以树形展示（可展开/折叠），一眼看清「哪些接口落到哪个目录」。
+
+**手动导入进度**：`api.import_openapi` 支持 `offset/limit` 分批导入（返回 `total`
+作分母），前端按 25 条一批循环调用并渲染进度条（`已处理 done / total`）。
+
+**定时导入任务**（`mc_test_api_import_job`，用户定版 2026-10-15）：一条任务 =
+文档来源（`spec_url` / `spec_text`）+ 导入方式（`source_format`，含 apifox）+ 节奏
+（`schedule`，复用任务域 `next_fire` 的 `cron/interval/once`，`manual` 仅手动）。
+定时任务**只能走 `spec_url`**（服务端无会话拿不到粘贴内容，service 层拦住）。
+执行器 `importers/import_jobs.py`：`run_import_job` 取文档→按方式显式导入→写
+`last_*`；`start_import_scheduler` 后台 asyncio 循环周期扫 `due_import_jobs()`
+（enabled 且 `next_run_at` 到期）串行执行，启动挂 `user_platform.init()`，重启后继续。
+surface 6 方法：`api.import_job.list/get/create/update/delete/run`。
+
+**前端导入弹框（两步向导）**：点击「新建导入」→ **步骤一选导入方式**（6 张卡：
+自动识别 / OpenAPI 3 / Swagger 2.0 / Postman / Apifox / HAR，各带说明与适用文件后缀）
+→ **步骤二按方式填输入**（「粘贴/上传」与「URL 抓取」两通道切换）→ 预览（树形）。
+**主按钮按通道分流**（用户定版 2026-10-22）：能否存任务取决于**文档来源**——只有 URL
+服务端能重抓、存任务才有复用价值；粘贴/上传的原文在浏览器里，存不住也没意义：
+- **URL 通道**：可存任务。节奏=仅手动 → 主按钮「保存并导入」（建 `kind=manual` 任务 +
+  服务端跑一次 `api.import_job.run`，之后在列表「立即跑」重放）；节奏=定时 →
+  「保存为定时任务」（只建任务，到点由调度器跑）。副按钮「保存为导入任务」= 只存不跑。
+- **粘贴/上传通道**：不存任何任务。主按钮「立即导入」分批跑完（带进度条）；
+  节奏/任务名整块隐藏。
+
+选中的方式随请求带给后端，不靠自动识别。
+工具栏另有「导入任务」按钮 → 管理弹框（列表 + 启停 + 立即跑 + 删除 + 下次/上次状态）。
 
 ---
 
 ## 八、分期实施建议
 
-| 期 | 内容 | 依赖 | 估算 |
+| 期 | 内容 | 依赖 | 状态 |
 |---|---|---|---|
-| **P1** | 数据模型：`mc_test_api` + `mc_test_api_folder`；迁移脚本（解析 code → method/path） | 无 | 中 |
-| **P2** | 后端方法：`api.list/get/create/update/delete/move/import_openapi` | P1 | 中 |
-| **P3** | 前端：目录树 + 详情面板 + 结构化参数编辑 + 搜索筛选 | P2 | 大 |
-| **P4** | 导入器重写（OpenAPI 全字段 + dry-run）+ 仓库/AI 生成对齐 | P2 | 中 |
-| **P5** | 场景步骤引用 `api_id`；接口↔用例直连 | P3 | 中 |
+| **P1** | 数据模型：`mc_test_api` + `mc_test_api_folder`（Tortoise + DDL + 枚举；身份=id、version_id 先落） | 无 | ✅ 2026-10-13 |
+| **P2** | 后端方法：`api.list/get/create/update/move/delete` + `api_folder.*`（surface 注册 10 个） | P1 | ✅ 2026-10-13 |
+| **P3** | 前端：目录树 + 详情面板 + 结构化编辑器 + 搜索筛选（`apis-page.tsx`，路由 `/testing/apis`） | P2 | ✅ 2026-10-13 |
+| **P4** | 导入器重写：新模块 `openapi_api_importer.py`（**全字段** → `mc_test_api` + **dry-run 预览** + 首个 tag 派生目录 + method+path 幂等）+ surface `api.import_openapi` + 前端导入弹框（预览→确认落库） | P2 | ✅ 2026-10-13 |
+| **P5** | 接口↔用例/场景直连：`mc_test_api_case` + `mc_test_api_scenario` 两表 + service（幂等 link/unlink + 双向 list）+ surface 6 方法（`api.case.link/unlink`、`api.cases`、`api.scenario.link/unlink`、`api.scenarios`）；request 步骤「接口」Tab 加「引用接口」选择器（选中回填 method/URL + 记 `params.api_id`）；接口详情「关联」面板展示覆盖用例/引用场景并可解除 | P3 | ✅ 2026-10-13 |
+| **P6** | 关联**改为派生**（用户定版 2026-10-14）：真相源 = 场景步骤 `params.api_id`；`mc_test_api_scenario` / `mc_test_api_case` 降为**反查索引**（步骤落库时重建，用例侧沿「用例→场景→步骤」传递）。service 新增 `sync_scenario_api_links` / `sync_case_api_links` / `sync_cases_of_scenario`（幂等重建 + 去重 + 悬空过滤）；`create_steps` / `link_case_scenario` / `unlink_case_scenario` 落库后自动同步；`delete_api` 连带清索引。surface 新增反向读 `scenario.apis` / `case.apis`。前端：场景信息卡「引用接口」汇总、用例详情「覆盖接口」汇总、request 步骤「接口」Tab 展示接口结构说明（params/headers/body/responses）；接口详情「关联」面板改只读 | P3 | ✅ 2026-10-14 |
+| **P7** | 导入多格式 + 两步向导 + 弹框统一 + 进度 + 定时任务（用户定版 2026-10-15）：① 新增 `spec_normalizer.py`（Swagger 2.0 / Postman / **Apifox** / HAR → OpenAPI 3.0），导入器 `format` 参数显式指定（不猜）+ `auto`；② 导入弹框改**两步向导**（先选导入方式 → 再填输入：粘贴/上传 or URL 抓取）；③ 手动导入**分批进度**（`offset/limit` + `total` 分母 + 进度条）；④ 新增 `mc_test_api_import_job` 表 + service CRUD + 6 个 surface 方法（`api.import_job.list/get/create/update/delete/run`）+ `importers/import_jobs.py` 执行器与**定时调度器**（asyncio 后台循环，复用任务域 `next_fire` cron/interval/once，启动挂 `user_platform.init()`）+ 前端「导入任务」管理弹框；⑤ 接口管理页去掉页头标题/说明（用户要求），弹框统一走 `FormDialogShell`；⑥ `API_SOURCES` 扩为 `openapi/apifox/swagger/postman/har` | P2 | ✅ 2026-10-15 |
+
+> **旧导入器保留**：`openapi_importer.py`（→ `mc_test_transport`，每 endpoint 一条）原样不动——存量测试/`transport.import_openapi` 在用。新导入器只复用其解析层（`load_document` 含最小 YAML 子集），落到接口实体表。
 
 **兼容**：P1 迁移期间旧页面继续可用；新页面走 `mc_test_api`，稳定后下线旧页。
 

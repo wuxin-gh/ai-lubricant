@@ -39,6 +39,7 @@ async def list_notes(
 
 @router.post("")
 async def create_note(body: CreateNoteReq, user: User = Depends(get_current_user)) -> dict:
+    """新建一条笔记（可选挂到项目下）。内容为空时 422。"""
     try:
         return await note_service.create_note(str(user.id), body.model_dump())
     except ValueError as exc:
@@ -49,6 +50,7 @@ async def create_note(body: CreateNoteReq, user: User = Depends(get_current_user
 
 @router.patch("/{note_id}")
 async def update_note(note_id: str, body: UpdateNoteReq, user: User = Depends(get_current_user)) -> dict:
+    """更新笔记（仅改传入字段）。笔记不存在 404。"""
     updated = await note_service.update_note(
         str(user.id), note_id, body.model_dump(exclude_unset=True)
     )
@@ -59,6 +61,7 @@ async def update_note(note_id: str, body: UpdateNoteReq, user: User = Depends(ge
 
 @router.delete("/{note_id}")
 async def delete_note(note_id: str, user: User = Depends(get_current_user)) -> dict:
+    """删除笔记。笔记不存在 404。"""
     if not await note_service.delete_note(str(user.id), note_id):
         raise HTTPException(status_code=404, detail="笔记不存在")
     return {"deleted": True}

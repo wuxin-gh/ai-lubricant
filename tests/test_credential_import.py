@@ -298,3 +298,246 @@ def test_import_file_custom_hook_failure_falls_back(monkeypatch):
         "demo", _upload(content, "creds.json"), "Bearer t"))
     assert result["format"] == "json"
     assert result["fields"] == {"password": "sk-abc"}
+
+
+# ---- JSON 批量导入：单条映射（map_account_entry）----
+
+_CB_SCHEMA = [
+    {"key": "password", "label": "Access Token", "secret": True},
+    {"key": "user_id", "label": "User ID"},
+    {"key": "enterprise_id", "label": "Enterprise ID", "required": True},
+    {"key": "refresh_token", "label": "Refresh Token", "secret": True},
+]
+
+
+def test_map_account_entry_upstream_raw_keys():
+    """上游原始键名（access_token / user_name）落到 schema 声明的字段上。"""
+    fields, extras = ci.map_account_entry(
+        {"access_token": "sk-abc", "user_id": "u-1", "user_name": "alice", "region": "cn"},
+        _CB_SCHEMA)
+    assert fields["password"] == "sk-abc"
+    assert fields["user_id"] == "u-1"
+    assert fields["username"] == "alice"
+    assert extras == {"region": "cn"}
+
+
+def test_map_account_entry_direct_field_keys():
+    fields, extras = ci.map_account_entry(
+        {"username": "bob", "password": "sk-yyy", "enterprise_id": "ent-9"}, _CB_SCHEMA)
+    assert fields == {"password": "sk-yyy", "enterprise_id": "ent-9", "username": "bob"}
+    assert extras == {}
+
+
+def test_map_account_entry_strips_bearer_and_skips_empty():
+    fields, _ = ci.map_account_entry(
+        {"username": "c", "authorization": "Bearer sk-zzz", "password": "", "user_id": None},
+        _CB_SCHEMA)
+    assert fields["password"] == "sk-zzz"
+    assert "user_id" not in fields
+
+
+def test_map_account_entry_nested_values_go_to_extras():
+    fields, extras = ci.map_account_entry({"username": "y", "extra_info": {"a": 1}}, _CB_SCHEMA)
+    assert extras == {"extra_info": {"a": 1}}
+
+
+def test_map_account_entry_no_username_no_crash():
+    fields, _ = ci.map_account_entry({"access_token": "t"}, _CB_SCHEMA)
+    assert "username" not in fields
+
+
+def test_is_secret_field():
+    assert ci.is_secret_field("password", _CB_SCHEMA)
+    assert ci.is_secret_field("refresh_token", _CB_SCHEMA)
+    assert ci.is_secret_field("access_token", [])       # 槽位命中即算凭据
+    assert not ci.is_secret_field("user_id", _CB_SCHEMA)
+
+
+# ---- 键名归一 / 值类型校正 ----
+
+def test_map_account_entry_camel_case_keys():
+    """camelCase 上游键名归一后命中 schema 的 snake_case 字段。"""
+    fields, extras = ci.map_account_entry(
+        {"userName": "alice", "accessToken": "sk-abc", "userId": "u1", "enterpriseId": "e1"},
+        _CB_SCHEMA)
+    assert fields["username"] == "alice"
+    assert fields["password"] == "sk-abc"
+    assert fields["user_id"] == "u1"
+    assert fields["enterprise_id"] == "e1"
+    assert extras == {}
+
+
+def test_map_account_entry_case_and_separator_insensitive():
+    fields, _ = ci.map_account_entry(
+        {"User_Name": "alice", "ACCESS-TOKEN": "sk-abc", "Enterprise_Id": "e1"}, _CB_SCHEMA)
+    assert fields["username"] == "alice"
+    assert fields["password"] == "sk-abc"
+    assert fields["enterprise_id"] == "e1"
+
+
+def test_map_account_entry_matches_by_label():
+    """schema 字段 label 也能当导入键名（用户按界面字段名导出）。"""
+    schema = [{"key": "uin", "label": "UIN", "type": "text"}]
+    fields, _ = ci.map_account_entry({"UIN": "10001", "user_name": "a"}, schema)
+    assert fields["uin"] == "10001"
+
+
+def test_map_account_entry_numeric_value_becomes_string():
+    """数字/布尔按字段类型校正：number/checkbox 留原值，其余转字符串。
+
+    spec 里 ``p.uin.strip()`` / ``p.user_id.startswith(...)`` 是常态，JSON 给数字会炸。
+    """
+    schema = [
+        {"key": "uin", "label": "UIN", "type": "text"},
+        {"key": "user_id", "label": "User ID", "type": "text"},
+        {"key": "weight", "label": "权重", "type": "number"},
+        {"key": "switch", "label": "启用", "type": "checkbox"},
+    ]
+    fields, _ = ci.map_account_entry(
+        {"username": "a", "uin": 10001, "user_id": 12345, "weight": 3, "switch": True}, schema)
+    assert fields["uin"] == "10001" and isinstance(fields["uin"], str)
+    assert fields["user_id"] == "12345"
+    assert fields["weight"] == 3 and isinstance(fields["weight"], int)
+    assert fields["switch"] is True
+
+
+def test_map_account_entry_secret_number_stays_string():
+    schema = [{"key": "password", "label": "Token", "type": "password"}]
+    fields, _ = ci.map_account_entry({"username": "a", "password": 987654321}, schema)
+    assert fields["password"] == "987654321" and isinstance(fields["password"], str)
+
+
+def test_map_account_entry_upstream_key_over_label_prefers_password_field():
+    """access_token 命中 password 字段（schema 声明哪个就写哪个），不会留在 extras。"""
+    fields, extras = ci.map_account_entry(
+        {"user_name": "a", "access_token": "sk-1"}, _CB_SCHEMA)
+    assert fields["password"] == "sk-1"
+    assert "access_token" not in extras
+
+
+# ---- JSON 批量导入：管理端 /accounts/import-json 端点 ----
+
+def _install_json_import_deps(monkeypatch, *, schema_fields=None, accounts=None):
+    """装好 import-json 端点的桩：admin 鉴权、配置、schema、审计。"""
+    monkeypatch.setattr(admin, "_require_admin", _allow_admin)
+    cfg = {"accounts": accounts or [], "base_url": "https://api.example.com"}
+
+    async def read_config(_name):
+        return cfg
+
+    monkeypatch.setattr(admin, "_read_provider_config", read_config)
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda *_a, **_k: {"fields": schema_fields if schema_fields is not None else _CB_SCHEMA})
+
+    async def log_op(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(admin, "_log_operation", log_op)
+    return cfg
+
+
+def test_import_json_preview_maps_and_masks(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    payload = {"text": json.dumps([
+        {"username": "alice", "access_token": "sk-secretvalue", "user_id": "1", "enterprise_id": "e1"},
+        {"username": "bob", "password": "sk-othersecret", "user_id": "2", "enterprise_id": "e2"},
+    ])}
+
+    result = asyncio.run(admin.import_provider_accounts_json("demo", payload, "Bearer t"))
+    assert result["ok"] is True
+    assert result["total"] == 2 and result["importable"] == 2 and result["failed"] == 0
+    # 预览凭据脱敏（不落库的预览也不给全值）
+    assert result["rows"][0]["fields"]["password"] == "sk-s...alue"
+    assert result["rows"][1]["fields"]["password"] == "sk-o...cret"
+    # accounts 才是完整可落库行：上游键已归一到 schema 字段
+    assert result["accounts"][0] == {
+        "password": "sk-secretvalue", "user_id": "1", "enterprise_id": "e1",
+        "username": "alice", "switch": True,
+    }
+
+
+def test_import_json_wrapper_object(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    payload = {"text": json.dumps({"accounts": [{"username": "a", "password": "p", "enterprise_id": "e"}]})}
+    result = asyncio.run(admin.import_provider_accounts_json("demo", payload, "Bearer t"))
+    assert result["importable"] == 1
+
+
+def test_import_json_collects_unimportable_rows(monkeypatch):
+    """缺必填 / 与已有重复 / 批内重复 / 缺用户名 → 拦下并说明原因，好行仍可导入。"""
+    _install_json_import_deps(monkeypatch, accounts=[{"username": "dup"}])
+    payload = {"text": json.dumps([
+        {"username": "ok", "password": "p", "enterprise_id": "e"},
+        {"username": "miss-req", "password": "p"},                    # 缺必填 enterprise_id
+        {"username": "dup", "password": "p", "enterprise_id": "e"},   # 与已有账号重复
+        {"username": "ok", "password": "p", "enterprise_id": "e"},    # 批内重复
+        {"password": "p", "enterprise_id": "e"},                       # 缺用户名
+        "not-a-dict",                                                  # 条目不是对象
+    ])}
+
+    result = asyncio.run(admin.import_provider_accounts_json("demo", payload, "Bearer t"))
+    assert result["total"] == 6 and result["importable"] == 1 and result["failed"] == 5
+    assert [r["username"] for r in result["rows"]] == ["ok", "miss-req", "dup", "ok", "", ""]
+    assert result["rows"][1]["errors"] == ["缺少必填字段 Enterprise ID"]
+    assert result["rows"][2]["errors"] == ["用户名 'dup' 已存在"]
+    assert result["rows"][3]["errors"] == ["用户名 'ok' 重复"]
+    assert result["rows"][4]["errors"] == ["缺少用户名"]
+    assert result["rows"][5]["errors"] == ["条目必须是对象"]
+    # 错误行不进 accounts（确认导入只提交好行）
+    assert [a["username"] for a in result["accounts"]] == ["ok"]
+
+
+def test_import_json_invalid_json_400(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.import_provider_accounts_json("demo", {"text": "{not json"}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "无效的 JSON" in str(exc.value.detail)
+
+
+def test_import_json_empty_text_400(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.import_provider_accounts_json("demo", {"text": "  "}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "粘贴" in str(exc.value.detail)
+
+
+def test_import_json_no_account_array_400(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.import_provider_accounts_json(
+            "demo", {"text": json.dumps({"foo": "bar"})}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "账号数组" in str(exc.value.detail)
+
+
+def test_import_json_empty_array_400(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.import_provider_accounts_json("demo", {"text": "[]"}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "没有账号条目" in str(exc.value.detail)
+
+
+def test_import_json_oversized_400(monkeypatch):
+    _install_json_import_deps(monkeypatch)
+    monkeypatch.setattr(admin, "ACCOUNT_JSON_IMPORT_MAX_BYTES", 16)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.import_provider_accounts_json(
+            "demo", {"text": json.dumps([{"username": "x" * 100}])}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "过大" in str(exc.value.detail)
+
+
+def test_import_json_does_not_persist(monkeypatch):
+    """预览端点零写入：落库由确认后的 batch-add 负责。"""
+    _install_json_import_deps(monkeypatch)
+
+    def boom(*_a, **_k):
+        raise AssertionError("import-json 不该写库")
+
+    monkeypatch.setattr(admin, "_persist_account", boom)
+    result = asyncio.run(admin.import_provider_accounts_json(
+        "demo", {"text": json.dumps([{"username": "a", "password": "p", "enterprise_id": "e"}])}, "Bearer t"))
+    assert result["importable"] == 1

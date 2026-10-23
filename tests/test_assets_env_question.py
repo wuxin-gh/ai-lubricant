@@ -246,7 +246,8 @@ async def test_env_variable_types_and_secret_masking(tortoise_db):
     await create_env_variable(env_id=env.id, key="token", value="secret-abcd1234", type="string", is_secret=True)
     await create_env_variable(env_id=env.id, key="api_prefix", value="/v1", type="string")
     await create_env_variable(env_id=env.id, key="flags", value=["a", "b"], type="list")
-    await create_env_variable(env_id=env.id, key="feature", value={"k": "v"}, type="dict")
+    # dict 已并入 json（同一校验分支）：这里用 json 建对象型变量。
+    await create_env_variable(env_id=env.id, key="feature", value={"k": "v"}, type="json")
     await create_env_variable(env_id=env.id, key="cfg", value={"nested": {"n": 1}}, type="json")
 
     # 读取默认脱敏（05 §5）
@@ -275,6 +276,18 @@ async def test_env_variable_types_and_secret_masking(tortoise_db):
     updated = await update_env_variable(var.id, value="/v2")
     assert updated.version == 2
     assert updated.value == "/v2"
+
+    # 用途说明（purpose）：建时可带、读回一致、可改可清空（optional 自由文本）
+    pv = await create_env_variable(
+        env_id=env.id, key="base_url", value="https://api.x.com", type="string",
+        purpose="指向生产 SUT 网关",
+    )
+    assert pv.purpose == "指向生产 SUT 网关"
+    assert (await TestEnvVariable.get(id=pv.id)).purpose == "指向生产 SUT 网关"
+    pv2 = await update_env_variable(pv.id, purpose="改指向预发")
+    assert pv2.purpose == "改指向预发"
+    pv3 = await update_env_variable(pv.id, purpose=None)
+    assert pv3.purpose is None
 
     # 删
     assert await delete_env_variable(var.id) == 1

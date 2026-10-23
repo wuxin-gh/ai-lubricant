@@ -33,6 +33,10 @@ from .models import (
 
 PROJECT_CODE_PREFIX = "TP-"
 
+#: 项目/版本级角色成员字段（用户定版 2026-10-15：测试 / 开发 / 产品三类，
+#: 对齐禅道团队角色；存平台用户 UUID 列表，JSONB 不做 FK）。
+ROLE_FIELDS: tuple[str, ...] = ("testers", "developers", "product_managers")
+
 
 class ProjectNotFoundError(LookupError):
     """测试项目不存在。"""
@@ -74,6 +78,32 @@ async def _next_project_code() -> str:
                if isinstance(c, str) and c.startswith(PROJECT_CODE_PREFIX)
                and c[len(PROJECT_CODE_PREFIX):].isdigit()]
     return f"{PROJECT_CODE_PREFIX}{(max(numbers) + 1) if numbers else 1:04d}"
+
+
+def _normalize_role_list(value: Any) -> list[str]:
+    """角色成员归一：UUID/str → str(id) 去重保序的列表；``None`` → 空列表。
+
+    前端可能传单值（字符串）或数组；都归一成去重的 str UUID 列表。空值存为空列表
+    （不是 null）——与 ``JSONField(default=list)`` 一致，前端读取恒为数组。
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, _UUID)):
+        seq = [value]
+    elif isinstance(value, (list, tuple, set)):
+        seq = list(value)
+    else:
+        raise ProjectValidationError(f"角色成员列表不合法：{value!r}（应为 id 列表）")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in seq:
+        if raw is None or raw == "":
+            continue
+        sid = str(_as_uuid(raw, field="role_id"))
+        if sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
 
 
 #: 已确保过的「后加列」集合（进程内缓存，避免每次调用都查库）。
@@ -153,11 +183,16 @@ async def create_project(
     status: str = "active",
     code: Optional[str] = None,
     coding_project_id: Any = None,
+    testers: Any = None,
+    developers: Any = None,
+    product_managers: Any = None,
 ) -> TestProject:
     """建测试项目。``code`` 缺省取 ``TP-xxxx``（可显式给）。
 
     ``coding_project_id``：关联的 coding 项目（桥，可选——bug 域复用 ProjectIssue
     时经它解析 coding 项目 id；design「将来 coding 作为子集接入」的现期形态）。
+    ``testers``/``developers``/``product_managers``：项目级角色成员（平台用户
+    id 列表；测试/开发/产品三类，用户定版 2026-10-15）。
     """
     if not name:
         raise ProjectValidationError("测试项目 name 必填")
@@ -173,6 +208,9 @@ async def create_project(
         description=description,
         status=resolved_status,
         coding_project_id=_maybe_uuid(coding_project_id, field="coding_project_id"),
+        testers=_normalize_role_list(testers),
+        developers=_normalize_role_list(developers),
+        product_managers=_normalize_role_list(product_managers),
         created_by=_maybe_uuid(created_by, field="created_by"),
     )
 
@@ -219,12 +257,16 @@ async def update_project(
     status: Optional[str] = None,
     version: Optional[int] = None,
     coding_project_id: Any = ...,
+    testers: Any = ...,
+    developers: Any = ...,
+    product_managers: Any = ...,
     change_reason: Optional[str] = None,
 ) -> TestProject:
     """改测试项目。``status``/``version`` 变更走变更门（change_reason 必填）。
 
     ``coding_project_id``：显式传值则改桥（传 ``None`` 解绑）；不传则不动
-    （用 ``...`` 哨兵区分「没传」与「传 None 解绑」）。
+    （用 ``...`` 哨兵区分「没传」与「传 None 解绑」）。角色成员三个字段同款
+    哨兵语义：传列表即覆盖，传 ``None``/空列表即清空，不传则不动。
     """
     project = await get_project(project_id)
     updates: dict[str, Any] = {}
@@ -236,6 +278,10 @@ async def update_project(
         updates["description"] = description
     if coding_project_id is not ...:
         updates["coding_project_id"] = _maybe_uuid(coding_project_id, field="coding_project_id")
+    for field_name, value in (("testers", testers), ("developers", developers),
+                              ("product_managers", product_managers)):
+        if value is not ...:
+            updates[field_name] = _normalize_role_list(value)
     if status is not None:
         updates["status"] = _validate_enum(status, PROJECT_STATUSES, field="status", required=True)
     if version is not None:
@@ -496,7 +542,10 @@ async def _normalize_version_repos(
         ref = str(raw.get("ref") or "").strip()
         # ref 留空**不兜底 "main"**——硬编码 main 会在远端默认分支是 master 时
         # 让 ``git fetch origin main`` 报 128（couldn't find remote ref main）。
-        # 留空则 ``init_snapshot`` 探测远端默认分支（``_detect_default_branch``）。
+        # 留空先回落该仓配置的 ref_value（用户显式指定的默认分支），仍空才由
+        # ``init_snapshot`` 探测远端默认分支（``_detect_default_branch``）。
+        if not ref:
+            ref = str(getattr(git, "ref_value", "") or "").strip()
         out.append({
             "git_id": gid,
             "ref_type": ref_type,
@@ -520,8 +569,15 @@ async def create_version(
     repos: Optional[Sequence[Mapping[str, Any]]] = None,
     note: Optional[str] = None,
     created_by: Any = None,
+    testers: Any = None,
+    developers: Any = None,
+    product_managers: Any = None,
 ) -> TestProjectVersion:
-    """建版本（一等实体）。首个版本自动 ``is_initial=true``。"""
+    """建版本（一等实体）。首个版本自动 ``is_initial=true``。
+
+    ``testers``/``developers``/``product_managers``：版本级角色成员（平台用户
+    id 列表；可空——缺省看项目级，版本传值即覆盖）。
+    """
     if not version_code:
         raise ProjectValidationError("version_code 必填")
     pid = _as_uuid(project_id, field="project_id")
@@ -539,6 +595,9 @@ async def create_version(
         repos=normalized,
         is_initial=is_initial,
         status="draft",
+        testers=_normalize_role_list(testers),
+        developers=_normalize_role_list(developers),
+        product_managers=_normalize_role_list(product_managers),
         note=note,
         created_by=_maybe_uuid(created_by, field="created_by"),
     )
@@ -564,11 +623,15 @@ async def update_version(
     repos: Optional[Sequence[Mapping[str, Any]]] = None,
     note: Optional[str] = None,
     status: Optional[str] = None,
+    testers: Any = ...,
+    developers: Any = ...,
+    product_managers: Any = ...,
     change_reason: Optional[str] = None,
 ) -> TestProjectVersion:
     """改版本。改了 repos（结构变更）走变更门（change_reason 必填）。
 
     ``status`` 供图谱构建后回写（draft → graph_built），内部调用不强制理由。
+    角色成员三个字段：传列表即覆盖（含空列表清空），不传则不动。
     """
     version = await get_version(version_id)
     if name is not None:
@@ -577,6 +640,10 @@ async def update_version(
         version.note = note
     if status is not None:
         version.status = _validate_enum(status, VERSION_STATUSES, field="status", required=True)
+    for field_name, value in (("testers", testers), ("developers", developers),
+                              ("product_managers", product_managers)):
+        if value is not ...:
+            setattr(version, field_name, _normalize_role_list(value))
     if repos is not None:
         normalized = await _normalize_version_repos(repos, project_id=version.project_id)
         if normalized != version.repos and not change_reason:
@@ -584,6 +651,23 @@ async def update_version(
         version.repos = normalized
     await version.save()
     return version
+
+
+async def resolve_version_roles(project_id: Any, version_id: Any) -> dict[str, list[str]]:
+    """版本级角色成员（版本传值即覆盖，否则回退项目级）——「生效角色」。
+
+    返回 ``{"testers": [...], "developers": [...], "product_managers": [...]}``，
+    值是平台用户 id 列表（去重保序）。前端展示与策略默认分配都读这个。
+    """
+    project = await get_project(project_id)
+    version = await get_version(version_id)
+    if version.project_id != project.id:
+        raise ProjectValidationError("version 不属于该 project")
+    out: dict[str, list[str]] = {}
+    for field_name in ROLE_FIELDS:
+        version_value = _normalize_role_list(getattr(version, field_name))
+        out[field_name] = version_value or _normalize_role_list(getattr(project, field_name))
+    return out
 
 
 async def delete_version(version_id: Any) -> None:

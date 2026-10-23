@@ -24,7 +24,7 @@ from typing import Any, Optional
 from loguru import logger
 
 from agent import workflow_store
-from agent.workflow import WorkflowContext, WorkflowRunner, validate_def
+from agent.workflow import WorkflowContext, WorkflowRunner, validate_def, validate_inputs
 
 # run_id → running asyncio.Task (kept strongly referenced until done).
 _TASKS: dict[int, asyncio.Task] = {}
@@ -79,34 +79,70 @@ async def _resolve_accounts(owner: str | None, url: str) -> list[dict]:
              "username": r["username"], "url": r["url"] or ""} for r in rows]
 
 
+async def _resolve_accounts_for(owner: str | None, url: str) -> list[dict]:
+    """账号列表解析（唯一入口，供 _resolve_inputs 与扇出路径共用）。"""
+    return await _resolve_accounts(owner, url)
+
+
+def _account_site_url(declared_spec: dict, params: dict) -> str:
+    """账号入参的站点 url：优先入参声明（site_url），回落启动方式（旧 account_list）。"""
+    return str(declared_spec.get("site_url") or params.get("url") or "").strip()
+
+
 async def _resolve_inputs(definition: dict, trigger: dict | None, owner: str | None,
-                          caller: str | None, args: dict, single_account: dict | None = None) -> dict:
+                          caller: str | None, args: dict, single_account: dict | None = None,
+                          accounts_override: list | None = None) -> dict:
     """Build the run's ``$input.*`` scope from the launch method's params.
 
-    - ``custom`` → ``params.value`` (each key → ``$input.<key>``); a run-level
-      ``args[key]`` overrides it key by key.
-    - ``agent`` → the launching agent supplies them: its ``args`` override
-      ``params.value`` key by key (``value`` is only the fallback for an
-      unattended cron fire of an agent-sourced trigger).
-    - ``account_list`` → ``$input.accounts`` = the resolved account list. When a
-      fan-out supplies ``single_account``, that one account becomes the value
-      (the whole-graph-per-account mode).
-    - no trigger (manual / implicit agent) → the declared inputs are seeded
-      from ``args`` key by key, so the run panel's typed form populates
-      ``$input.*`` even without a launch method selected.
+    Iteration lives in the **graph** (a `foreach` node), not here. The launch
+    method only seeds static values:
 
-    Everything the *caller* supplies (trigger value / args) is then coerced to
-    the declared input type, so a cron JSON or an Agent passing ``"7"`` for a
-    ``number`` input arrives as ``7``. The ``account_list`` branch is exempt —
-    ``$input.accounts`` is engine-produced (a list normally, a single account
-    object under fan-out) and is already the right shape.
+    - no trigger (manual / implicit agent) → declared inputs seeded from
+      ``args`` key by key, so the run panel's typed form still populates
+      ``$input.*`` even without a launch method selected;
+    - a trigger with ``params.value`` (custom/agent) → that object as the
+      base, overridden key by key by explicit ``args``;
+    - a trigger with legacy ``params.source=account_list`` (+ ``url``/
+      ``multiple``) → the account list resolved into every ``account``-typed
+      input (``multiple=true`` fans out into N independent runs, one per
+      account; ``multiple=false`` supplies the whole list once). Legacy
+      shapes are kept for backward compatibility with saved graphs.
+
+    Engine-supplied account values are exempt from type coercion (they are
+    already the right shape); everything the caller supplies is coerced.
     """
-    from agent.workflow import validate_triggers, validate_inputs, coerce_inputs
+    from agent.workflow import (
+        validate_triggers, validate_inputs, coerce_inputs, apply_input_defaults,
+    )
 
     resolved: dict[str, Any] = {}
     declared = validate_inputs(definition)
     trigger_id = trigger.get("id") if trigger else None
     spec = next((t for t in validate_triggers(definition) if t["id"] == trigger_id), None) if trigger_id else None
+
+    # account 类入参的「显式白名单/单账号」（运行弹框）：调用方已解析好，直接用它。
+    accounts_override_list = list(accounts_override) if accounts_override is not None else None
+    # 只挑了一个（或扇出的当遍）= 单账号语义：username 标量，而不是单元素列表。
+    _single = single_account if single_account is not None else (
+        accounts_override_list[0] if accounts_override_list is not None and len(accounts_override_list) == 1 else None
+    )
+    # 引擎自己灌的键（account 类/旧复数 accounts）：跳过类型矫正——值已是引擎给的
+    # 正确形状（扇出单跑的 accounts 是单对象，声明成 array 会被 _coerce_one 误拒）。
+    engine_supplied: set[str] = set()
+
+    def _finish() -> dict:
+        # 扇出/弹框挑账号的当次运行：把当前账号（username 标量）灌进所有未被
+        # 显式供值的 account 类声明入参——图里声明 account 就能直接用，
+        # 不必为扇出再配一遍供值方式（用户口径：开始的入参是 account）。
+        if _single is not None:
+            for k, dspec in declared.items():
+                if dspec.get("type") == "account" and k not in resolved and k not in args:
+                    resolved[k] = str(_single.get("username") or "")
+                    engine_supplied.add(k)
+        coerced = {k: v for k, v in resolved.items() if k not in engine_supplied}
+        out = coerce_inputs(definition, coerced)
+        out.update({k: v for k, v in resolved.items() if k in engine_supplied})
+        return apply_input_defaults(definition, out)
 
     if spec is None:
         # 未选启动方式（手动/Agent 隐式启动）：声明入参直接由 args 按键填充，
@@ -114,9 +150,23 @@ async def _resolve_inputs(definition: dict, trigger: dict | None, owner: str | N
         for k in declared:
             if k in args:
                 resolved[k] = args[k]
-        return coerce_inputs(definition, resolved)
+        # account 类：args 没带且声明了 site_url 时按 all 解析兜底（定时扇出的
+        # 单跑形态由 single_account 给，走不到这里）。
+        for k, dspec in declared.items():
+            if k in resolved or dspec.get("type") != "account":
+                continue
+            if accounts_override_list is not None:
+                resolved[k] = _account_value_for(accounts_override_list, single=_single)
+                engine_supplied.add(k)
+            elif dspec.get("site_url"):
+                accounts = await _resolve_accounts(owner, dspec["site_url"])
+                if accounts:
+                    resolved[k] = _account_value_for(accounts, single=single_account)
+                    engine_supplied.add(k)
+        return _finish()
 
     params = spec.get("params") or {}
+
     source = params.get("source") or "custom"
     if source in ("custom", "agent"):
         # custom 与 agent 运行时同构（value 打底、args 逐键覆盖）；区别是语义——
@@ -124,17 +174,69 @@ async def _resolve_inputs(definition: dict, trigger: dict | None, owner: str | N
         value = params.get("value") or {}
         if isinstance(value, dict):
             resolved.update(value)
-        # 声明了的入参：显式 args 优先（args 里没带的 key 保持 value 的兜底值）。
         for k in declared:
             if k in args:
                 resolved[k] = args[k]
-        return coerce_inputs(definition, resolved)
+        return _finish()
 
-    # account_list（不矫正）：值由引擎给出，形状本就是对的。
-    if single_account is not None:
-        # 多组扇出的单跑：本次这一遍只放当前账号（$input.accounts = 单个账号对象）。
-        return {"accounts": single_account}
-    return {"accounts": await _resolve_accounts(owner, params.get("url") or "")}
+    # ── 旧 account_list 形状（兼容）─────────────────────────────────────────
+    # 站点优先取声明侧 site_url，回落 trigger 的 url（旧定义 url 在 trigger 上）。
+    # 旧形状按**声明的键名**灌值：声明成 ``accounts``（array）→ 原始账号对象/对象
+    # 数组（与重构前逐字一致，历史 fixture 依赖）；声明成 ``account`` 类型 → username
+    # 形态（新语义）。两者都由 mode 决定单跑 vs 整体。
+    def _site(dspec: dict) -> str:
+        return str(dspec.get("site_url") or params.get("url") or "").strip()
+
+    for k, dspec in declared.items():
+        if k in args:
+            resolved[k] = args[k]
+        vtype = dspec.get("type")
+        if vtype == "account":
+            if accounts_override_list is not None:
+                resolved[k] = _account_value_for(accounts_override_list, single=_single)
+            elif params.get("multiple"):
+                accounts = await _resolve_accounts(owner, _site(dspec))
+                resolved[k] = _account_value_for(accounts, single=single_account)
+            else:
+                accounts = await _resolve_accounts(owner, _site(dspec))
+                resolved[k] = _account_value_for(accounts)
+            engine_supplied.add(k)
+        elif k == "accounts":
+            # 引擎固定的复数键（旧 fixture 的写法）：值就是解析出的账号本身。
+            if accounts_override_list is not None:
+                resolved[k] = (accounts_override_list[0] if _single is not None
+                               else accounts_override_list)
+            else:
+                accounts = await _resolve_accounts(owner, _site(dspec))
+                resolved[k] = (single_account if single_account is not None else accounts)
+            engine_supplied.add(k)
+    # 旧形状的隐式契约：即便没声明 accounts，引擎也发一个 $input.accounts
+    # （重构前每条 account_list 触发都这么喂；历史图有直接引用它的）。
+    if "accounts" not in resolved:
+        if accounts_override_list is not None:
+            resolved["accounts"] = (accounts_override_list[0] if _single is not None
+                                    else accounts_override_list)
+        else:
+            accounts = await _resolve_accounts(owner, params.get("url") or "")
+            resolved["accounts"] = (single_account if single_account is not None else accounts)
+        engine_supplied.add("accounts")
+    return _finish()
+
+
+def _account_value_for(
+    accounts: list, *, single: dict | None = None,
+) -> Any:
+    """把解析出的账号列表转成 account 类入参的值（username 形态）。
+
+    - ``single``（扇出的当遍/调用方只挑了一个）→ 那个 username（标量）；
+    - 其余（整体一次）→ 全部 username 列表。
+    列表解析为空 → 返回 None（当作「没给值」，让 default/required 校验接手，
+    不假装有一个空选择）。
+    """
+    names = [str(a.get("username") or "") for a in accounts if isinstance(a, dict) and a.get("username")]
+    if single is not None:
+        return str(single.get("username") or "")
+    return names if names else None
 
 
 def _resolve_accounts_nowait(owner: str | None, url: str) -> list[dict]:
@@ -177,8 +279,19 @@ async def start_and_run_multi(
     caller: str | None = None,
     cron: str = "",
     trigger_id: str | None = None,
+    single_account_only: bool = False,
+    pick_accounts: Optional[list[str]] = None,
 ) -> list[int]:
-    """:func:`start_and_run` but returns **every** launched run id (fan-out aware)."""
+    """:func:`start_and_run` but returns **every** launched run id (fan-out aware).
+
+    ``single_account_only``（运行弹框「只跑一个账号测试」用）：account_list 扇出
+    路径只跑**第一个**账号——$input.accounts = 单个账号对象，与逐账号扇出单跑的
+    格式完全一致（测的就是定时实际会喂的形状）。
+
+    ``pick_accounts``（运行弹框「选具体账号」用）：按 username 白名单过滤解析出的
+    账号列表——扇出只跑选中的这几个（一个选中项 = 一条运行），整体一次则
+    $input.accounts = 选中账号的数组。与 ``single_account_only`` 同时给时先取
+    白名单再截首个。"""
     def_row = await workflow_store.get_def(def_id, version=version)
     if def_row is None:
         raise ValueError(f"workflow {def_id} (version={version}) not found")
@@ -208,12 +321,29 @@ async def start_and_run_multi(
             cron = spec.get("cron") or ""
 
     params = (spec or {}).get("params") or {}
+    want = {str(u).strip() for u in (pick_accounts or []) if str(u).strip()}
+    declared = validate_inputs(definition)
 
-    # 多组扇出：account_list + multiple=true → 整张图按账号跑 N 遍。
-    if params.get("source") == "account_list" and params.get("multiple"):
-        accounts = await _resolve_accounts(owner_str, params.get("url") or "")
+    # 扇出：source=account_list + multiple=true → 拆成 N 条独立运行，每条一个账号。
+    legacy_fanout = params.get("source") == "account_list" and params.get("multiple")
+
+    if legacy_fanout:
+        fanout_site = ""
+        for dspec in declared.values():
+            if dspec.get("type") == "account" and dspec.get("site_url"):
+                fanout_site = dspec["site_url"]
+                break
+        accounts = await _resolve_accounts(owner_str, fanout_site or params.get("url") or "")
         if not accounts:
             raise ValueError("密钥账号列表未解析到任何账号（站点 url 无匹配账号）")
+        if want:
+            # 弹框选了具体账号：只跑这些（白名单顺序按账号列表原序）。
+            accounts = [a for a in accounts if str(a.get("username") or "") in want]
+            if not accounts:
+                raise ValueError("所选账号不在该站点的账号列表里（可能已被删除）")
+        # 「只跑一个账号测试」：拿第一个，格式与扇出单跑一致（单账号对象）。
+        if single_account_only:
+            accounts = accounts[:1]
         run_ids: list[int] = []
         for account in accounts:
             rid = await _start_single(
@@ -222,6 +352,26 @@ async def start_and_run_multi(
             )
             run_ids.append(rid)
         return run_ids
+    # 运行弹框指定了账号白名单 / 「只跑一个」但非扇出：整体一次，只灌选中数组。
+    if want or single_account_only:
+        site = ""
+        for dspec in declared.values():
+            if dspec.get("type") == "account":
+                site = _account_site_url(dspec, params)
+                break
+        accounts = await _resolve_accounts(owner_str, site or params.get("url") or "")
+        if not accounts:
+            raise ValueError("密钥账号列表未解析到任何账号（站点 url 无匹配账号）")
+        if want:
+            accounts = [a for a in accounts if str(a.get("username") or "") in want]
+            if not accounts:
+                raise ValueError("所选账号不在该站点的账号列表里（可能已被删除）")
+        if single_account_only:
+            accounts = accounts[:1]
+        return [await _start_single(
+            def_row, definition, args, trigger=trigger, caller=caller, cron=cron,
+            trigger_id=trigger_id, single_account=None, accounts_override=accounts,
+        )]
 
     return [await _start_single(
         def_row, definition, args, trigger=trigger, caller=caller, cron=cron,
@@ -233,6 +383,7 @@ async def _start_single(
     def_row: dict, definition: dict, args: dict[str, Any], *,
     trigger: str, caller: str | None, cron: str,
     trigger_id: str | None, single_account: dict | None,
+    accounts_override: list | None = None,
 ) -> int:
     """Create one ``workflow_runs`` row and spawn its background DAG task."""
     run_id = await workflow_store.start_run(def_row["id"], int(def_row["version"]), trigger, args)
@@ -240,6 +391,7 @@ async def _start_single(
         _execute(
             def_row, definition, run_id, args, trigger=trigger, caller=caller,
             cron=cron, trigger_id=trigger_id, single_account=single_account,
+            accounts_override=accounts_override,
         ),
         name=f"workflow-run-{run_id}",
     )
@@ -259,13 +411,15 @@ async def _execute(
     cron: str,
     trigger_id: str | None = None,
     single_account: dict | None = None,
+    accounts_override: list | None = None,
 ) -> None:
     """Run the DAG, record everything, then fire the 结束/失败 终态钩子."""
     owner = def_row.get("user_id")
     owner_str = str(owner) if owner else (str(caller) if caller else None)
     executors = await _build_executors(def_row, caller)
     inputs = await _resolve_inputs(definition, {"id": trigger_id} if trigger_id else None,
-                                   owner_str, caller, args, single_account=single_account)
+                                   owner_str, caller, args, single_account=single_account,
+                                   accounts_override=accounts_override)
     ctx = WorkflowContext(inputs=inputs, args=args)
 
     async def on_node_done(res) -> None:

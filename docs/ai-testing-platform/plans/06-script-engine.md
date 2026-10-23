@@ -143,12 +143,16 @@ run_post_checks(step, ctx):
 
 ## 6. 方法脚本（Python 代码的家）
 
-### 6.1 分类
+### 6.1 组织形式：一个脚本 = 一个类
 
-| 分类 | 内容 |
+| 项 | 约定 |
 |---|---|
-| **基础脚本**（平台提供，`kind=base`） | 请求管理、缓存（登录 token 缓存）、网页操作、Android 操作、iOS 操作、时间、随机、加解密…… |
-| **项目脚本**（`kind=project`） | 项目特定封装 |
+| 脚本单位 | **一个脚本文件 = 恰好一个顶层 Python 类**（保存时 AST 硬校验，多类/顶层函数/实例方法一律拒绝） |
+| 方法 | 类内方法**全部 `@staticmethod`**（非静态、dunder 一律拒绝） |
+| 说明 | 类备注=**类 docstring**，方法说明=**方法 docstring**，入参说明=docstring `Args:` 段（Google 风格） |
+| 作用域 | `project_id` 为空=**全局内置类**，有值=**项目类**；列表按「全局 + 本项目」展示（不再有 `kind=base/project` 标签） |
+| 类间互调 | 同作用域（本项目 + 全局）所有类源码 `exec` 进**同一命名空间**，A 类方法体内可直接 `Http.fetch(...)`；类名同作用域唯一（保存期校验） |
+| 内置基础类 | 启动时全局播种 **Time / Random / Crypto / Codec** 四类（`project_id=NULL`，`status=active`，所有项目共享）；**幂等、只补不覆盖**（用户对全局类的编辑不被重启还原）。见 `testing_platform/assets/builtin_methods.py` |
 
 ### 6.2 调用
 
@@ -156,24 +160,26 @@ run_post_checks(step, ctx):
 - seq: 20
   type: script
   description: "生成请求签名"
-  method_ref: "base.crypto.sign"
+  method_ref: "Crypto.sign"
   args: { payload: "{{local.body}}", key: "{{env.secret}}" }
   post_cond:
     - set: "{{local.sign}} = {{result.sign}}"
 ```
 
-- `method_ref` 格式：`<module>.<method>`，如 `base.crypto.sign` / `proj.payment.build_order`
-- 框架按注册表解析 → 加载模块 → 调方法（`maybe_await` 适配同步/异步）
-- 返回写入 `{{result.*}}`
+- `method_ref` 格式：`<类名>.<方法名>`（`rpartition(".")` 解析，如 `Crypto.sign` / `Payment.build_order`）
+- 运行时按 `(类名, version)` 指纹编译并缓存命名空间 → 取该类静态方法 → `inspect.signature` 绑定 `args` → 同步走线程、异步直接 await（超时兜底）
+- 返回写入 `{{result.*}}`（同时写 `{{response.*}}`，便于 `json_path` 断言）
 
-### 6.3 沙箱与安全（已定）
+### 6.3 沙箱与安全（当前口径）
 
-| 项 | 决策 |
+| 项 | 现状 |
 |---|---|
-| 能 import 什么 | **白名单**：标准库 + 平台显式允许的三方（白名单可版本化维护） |
-| 能否联网 | **默认禁网**；需联网的方法显式声明并走审批 |
-| 超时 | **强制**（默认 30s，可配） |
-| 资源限制 | 内存上限 + CPU 配额 |
+| 隔离 | **进程内 `exec`**，无 import 白名单/禁网（暂缓）；类源码仅经 AST 结构校验，内容不审查 |
+| 超时 | **强制**（默认 30s，可配）；注：同步方法跑在线程里，`asyncio` 超时只放弃等待、不杀死线程 |
+| 异常 | 用户代码异常包成可读错误，**不回显 args 值**（可能含密钥明文） |
+| 资源限制 | 内存/CPU 限额**未做** |
+
+> 完整沙箱（白名单 import、默认禁网、子进程 + Job Object 资源限额）留后续里程碑；当前依赖「源码由平台内有权者编写 + 变更门留痕」控制风险。
 
 ## 7. 与 AI 的边界
 
@@ -193,5 +199,6 @@ run_post_checks(step, ctx):
 |---|---|---|---|
 | 1 | 内联代码（`code`）v1 | **不开放**（同 01 §8） | 纯声明式 + 方法脚本已够 |
 | 2 | 方法脚本源码存储 | **DB text**（同 01 §8） | 同库、事务一致、便于 diff |
-| 3 | 方法脚本沙箱边界 | 见 §6.3（白名单 + 默认禁网 + 强制超时 + 资源限额） | |
+| 3 | 方法脚本沙箱边界 | 见 §6.3 当前口径（进程内 exec + 强制超时；白名单/禁网/资源限额留后续） | |
 | 4 | 引擎运行位置 | **服务端进程内**（同 04 §6） | 结果同进程直接落库 |
+| 5 | 方法脚本组织 | **一个脚本 = 一个类**，全 `@staticmethod`，`method_ref = 类名.方法名` | 贴合用户心智模型；AST 保存期硬校验 + 自动登记注册表 |

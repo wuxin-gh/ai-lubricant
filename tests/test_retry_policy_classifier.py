@@ -197,6 +197,62 @@ def test_overflow_code_of_accepts_all_client_facing_overflow_codes():
         assert rp.overflow_code_of(code) is None, code
 
 
+# ── 上下文窗口大小的抽取与呈现 ─────────────────────────────────────────────
+
+def test_extract_context_window_from_common_dialects():
+    assert rp.extract_context_window("This model's maximum context length is 202752 tokens.") == 202752
+    assert rp.extract_context_window("maximum context length of 200000 tokens") == 200000
+    assert rp.extract_context_window("input exceeds the context window of 128000 tokens") == 128000
+    assert rp.extract_context_window("请求超过模型的最大上下文长度 200000 tokens") == 200000
+
+
+def test_extract_context_window_from_structured_detail():
+    detail = {"error": {"message": "context length of 131072 tokens exceeded", "code": 400}}
+    assert rp.extract_context_window(detail) == 131072
+
+
+def test_extract_context_window_ignores_small_numbers_and_absent():
+    # HTTP 状态码 500 / 重试秒数 30 这类小数字不能被当成窗口。
+    assert rp.extract_context_window("internal error, status 500, retry in 30 seconds") is None
+    assert rp.extract_context_window("prompt is too long") is None
+    assert rp.extract_context_window("") is None
+    assert rp.extract_context_window(None) is None
+
+
+def test_with_context_window_appends_and_preserves_anchor():
+    message = "Your input exceeds this model's maximum context window. Please reduce the length of the conversation."
+    out = rp.with_context_window(message, 200000)
+    # 锚点必须原样保留（客户端靠它触发压缩），窗口大小只能追加。
+    assert "maximum context window" in out.lower()
+    assert "200000 tokens" in out
+    assert out.startswith(message)
+
+
+def test_with_context_window_noop_when_unknown():
+    message = "Prompt is too long"
+    assert rp.with_context_window(message, None) == message
+    assert rp.with_context_window(message, 0) == message
+
+
+def test_canonical_error_display_message_includes_window():
+    canonical = rp.canonicalize_upstream_error(
+        502, "This model's maximum context length is 202752 tokens. Please reduce the length."
+    )
+    assert canonical is not None
+    # 原始 message 固定不变（不掺窗口），display_message 才带窗口。
+    assert "202752" not in canonical.message
+    assert canonical.window == 202752
+    assert "202752 tokens" in canonical.display_message
+    assert "context window" in canonical.display_message.lower()
+
+
+def test_canonical_error_display_message_without_window():
+    canonical = rp.canonicalize_upstream_error(400, "prompt is too long")
+    assert canonical is not None
+    assert canonical.window is None
+    assert canonical.display_message == canonical.message
+
+
 # ── 中继方言/降级回归：这些文案不归一就会一路落进 429 retry_exhausted ────────
 
 def test_relay_downgraded_overflow_message_still_classified():

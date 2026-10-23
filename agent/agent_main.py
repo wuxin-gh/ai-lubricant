@@ -674,7 +674,7 @@ class GenericAgent:
                 body = _drop_section(body, _NEW_TAB_SECTION)
                 scene_blocks.append(f"[Scene Capability: {cap}]\n{body}")
                 inlined.add(cap)
-            other_lines.append("- workflow: list|get|run (launch-only: a workflow is a user-owned artifact; you can start an existing workflow but not create/edit its graph)")
+            other_lines.append("- workflow: list|get|run|runs|run_status|cancel|create|update|delete (create/update/delete manage the graph and need a one-time approval card; runs/run_status/cancel drive an existing run)")
 
             head = ""
             if scene_lines:
@@ -1027,6 +1027,7 @@ class GenericAgent:
         """
         from agent.code_run_approval import CodeRunApprovalBatch
         from agent.file_write_approval import FileWriteApprovalBatch
+        from agent.workflow_approval import WorkflowApprovalBatch
 
         conv_id = self._conversation_id
         caller = self._run_as_caller
@@ -1066,10 +1067,22 @@ class GenericAgent:
         )
         tools.set_code_run_approval(code_batch)
         tools.set_file_write_approval(file_batch)
+        # 工作流定义写审批：子 agent 自批（对齐 dsh "child scope fresh-flat"）——
+        # create/update/delete 弹卡到父对话流，auto 模式下自动放行。读与运行态不进卡。
+        workflow_batch = WorkflowApprovalBatch(
+            conversation_id=conv_id,
+            agent_id=int(self.agent_id or 0),
+            caller=caller,
+            emit=self._event_sink,
+            timeout_seconds=timeout,
+            auto_approve=_auto_approve,
+        )
+        tools.set_workflow_approval(workflow_batch)
 
         async def _prepare(tool_calls: list[dict]) -> None:
             await code_batch.prepare(tool_calls)
             await file_batch.prepare(tool_calls)
+            await workflow_batch.prepare(tool_calls)
 
         return _prepare
 

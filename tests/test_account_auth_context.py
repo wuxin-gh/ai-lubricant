@@ -145,8 +145,10 @@ def _install_common(monkeypatch, states: dict):
     monkeypatch.setattr(admin, "_del_account_auth_state", del_state)
     monkeypatch.setattr(admin, "_log_operation", log_op)
     monkeypatch.setattr(admin, "_merge_saved_account_for_auth", lambda acc, _cfg: dict(acc))
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [])
     monkeypatch.setattr(admin, "_resolve_account_proxy", lambda *_a, **_k: None)
     monkeypatch.setattr(admin, "_resolve_account_url_prefix", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_resolve_account_proxy_config_id", lambda *_a, **_k: "")
     monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
 
 

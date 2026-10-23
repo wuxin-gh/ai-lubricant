@@ -364,3 +364,62 @@ def test_cleanup_preserves_valid_pairing():
     ]
 
     assert cleanup_orphan_tool_calls(messages) is messages
+
+
+# ── 2026-10-16 对齐上游 68c08d13：通知可前置于首份结果，但绝不跨越轮边界 ──
+
+
+def test_repack_moves_notice_before_first_result():
+    """通知插在 assistant 与首份结果之间：结果必须前移紧贴 assistant（旧版漏修）。"""
+    notice = {"role": "developer", "content": "URI guard"}
+    result = {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+    nxt = {"role": "user", "content": "next"}
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        notice, result, nxt,
+    ]
+
+    out = repack_tool_result_blocks(messages)
+
+    assert out is not messages
+    assert [m.get("role") for m in out] == ["assistant", "tool", "developer", "user"]
+    assert out[1] is result and out[2] is notice and out[3] is nxt
+    assert _pairing_breaks(out) == []
+
+
+def test_repack_keeps_notices_within_block_and_respects_turn_boundary():
+    """并行结果被通知拆开：通知整组后移到结果之后；user 之后的结果不被前移。"""
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        {"id": "c2", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+    ]}
+    dev = {"role": "developer", "content": "dev"}
+    sysm = {"role": "system", "content": "system"}
+    r1 = {"role": "tool", "tool_call_id": "c1", "content": "one"}
+    r2 = {"role": "tool", "tool_call_id": "c2", "content": "two"}
+    user = {"role": "user", "content": "boundary"}
+
+    out = repack_tool_result_blocks([call, dev, r1, sysm, r2, user])
+    assert out is not user  # 非退化断言：确保拿到的是新列表
+    assert [m.get("role") for m in out] == ["assistant", "tool", "tool", "developer", "system", "user"]
+    assert [m.get("tool_call_id") for m in out if m.get("role") == "tool"] == ["c1", "c2"]
+    assert _pairing_breaks(out) == []
+
+    # user 是轮边界：通知虽在，但 c1 结果已被 user 隔开——整段零改动，交给 cleanup 兜底
+    boundary = [call, dev, user, r1]
+    assert repack_tool_result_blocks(boundary) is boundary
+
+
+def test_repack_trailing_notice_is_noop():
+    """通知已在整组末尾：无需改动，返回原列表对象。"""
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "developer", "content": "notice"},
+    ]
+
+    assert repack_tool_result_blocks(messages) is messages

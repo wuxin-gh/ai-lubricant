@@ -209,6 +209,7 @@ async def delete_environment(env_id: str, user: User = Depends(get_current_user)
 
 @router.get("/environments/{env_id}/resources")
 async def list_environment_resources(env_id: str, user: User = Depends(get_current_user)) -> dict:
+    """列环境已配置的资源集合（skill/MCP/plugin）。"""
     return {
         "resources": await _guard(
             environment_service.list_environment_resources(str(user.id), env_id)

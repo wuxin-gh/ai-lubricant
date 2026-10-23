@@ -211,14 +211,17 @@ def test_api_key_thinking_all_scope_ignores_client_type(monkeypatch):
 
     detail = exc.value.detail
     assert exc.value.status_code == 400
-    assert detail == {
-        "error": {
-            "message": "Your input exceeds the context window of this model. Please adjust your input and try again.",
-            "type": "invalid_request_error",
-            "code": "context_too_large",
-            "param": "tools, messages",
-        }
-    }
+    assert detail["error"]["type"] == "invalid_request_error"
+    assert detail["error"]["code"] == "context_too_large"
+    assert detail["error"]["param"] == "tools, messages"
+    # 文案必须保留客户端压缩触发锚点，并回显具体窗口大小与本次估算输入量。
+    message = detail["error"]["message"]
+    assert "context window" in message.lower()
+    assert "context window: 20 tokens" in message
+    assert "estimated input:" in message
+    # 结构化窗口字段（无歧义）：异常处理器重新归一时靠它抽窗口，而不是撞文案正则
+    # （文案里 "estimated input: N tokens" 这类相邻数字会干扰正则）。
+    assert detail["error"]["context_window"] == 20
 
 
 def test_max_tokens_limit_rejects_text_model_over_limit(monkeypatch):

@@ -58,8 +58,10 @@ def _install_common(monkeypatch, states: dict):
     monkeypatch.setattr(admin, "_del_account_auth_state", del_state)
     monkeypatch.setattr(admin, "_log_operation", log_op)
     monkeypatch.setattr(admin, "_merge_saved_account_for_auth", lambda acc, _cfg: dict(acc))
+    monkeypatch.setattr(admin, "_read_proxies", lambda: [])
     monkeypatch.setattr(admin, "_resolve_account_proxy", lambda *_a, **_k: None)
     monkeypatch.setattr(admin, "_resolve_account_url_prefix", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_resolve_account_proxy_config_id", lambda *_a, **_k: "")
     monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
 
 
@@ -838,4 +840,128 @@ def test_start_no_auth_hooks_returns_exit(monkeypatch):
     assert result["mode"] == "steps"
     assert result["exit"] is True
     assert states == {}
+
+
+# ==================== 授权出站必须跟账号代理走 ====================
+# 出站收口到 ProxyManager 后，路由**只认 proxy_config_id**（facade 把调用点的 proxy=
+# 直接吞掉）。授权用的是 throwaway 实例，历史上只挂 p.proxy → 用户在账号表单/授权面板
+# 选了代理，begin_step_auth / submit_step_auth / 后台轮询照样直连——境外上游必死。
+
+def _stub_proxy_pool(monkeypatch):
+    pool = [{"id": "px-1", "name": "东京出口", "url": "http://1.2.3.4:8080",
+             "mode": "network", "username": "", "password": ""}]
+    monkeypatch.setattr(admin, "_read_proxies", lambda: pool)
+    monkeypatch.setattr(admin, "_resolve_account_proxy",
+                        lambda acc, *_a: "http://1.2.3.4:8080" if (acc.get("proxy_id") or acc.get("proxy")) == "px-1" else None)
+    monkeypatch.setattr(admin, "_resolve_account_url_prefix", lambda *_a, **_k: None)
+    monkeypatch.setattr(admin, "_resolve_account_proxy_config_id",
+                        lambda acc, *_a: "px-1" if (acc.get("proxy_id") or acc.get("proxy")) == "px-1" else "")
+    return pool
+
+
+def test_auth_runtime_instance_carries_proxy_config_id(monkeypatch):
+    """步骤认证的 throwaway 实例必须带 proxy_config_id，否则统一出站按直连路由。"""
+    _stub_proxy_pool(monkeypatch)
+    monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
+    seen: dict = {}
+
+    class Provider:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: Provider)
+    inst = admin._build_auth_runtime_instance("demo", {}, {"username": "u", "proxy": "px-1"})
+    assert seen["proxy_config_id"] == "px-1"
+    assert seen["proxy"] == "http://1.2.3.4:8080"
+    assert inst is not None
+
+
+def test_scanner_instance_carries_proxy_config_id(monkeypatch):
+    """后台轮询（异步步/设备码）造的实例同样要带代理——否则 begin 走代理、poll 直连。"""
+    _stub_proxy_pool(monkeypatch)
+    monkeypatch.setattr(admin, "_provider_extra", lambda *_a, **_k: {})
+    seen: dict = {}
+
+    class Provider:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+    monkeypatch.setattr(admin, "_get_provider_class", lambda *_a, **_k: Provider)
+    admin._auth_scanner_instances.clear()
+    try:
+        admin._build_scanner_instance("demo", {}, {"username": "u", "proxy_id": "px-1"}, cache_key="demo:st")
+        assert seen["proxy_config_id"] == "px-1"
+    finally:
+        admin._auth_scanner_instances.clear()
+
+
+def _seed_auth_session(states: dict, **overrides) -> str:
+    state = "proxy-state"
+    states[state] = {
+        "provider": "demo", "task_type": "steps", "status": "pending",
+        "account": {"username": "u"},
+        "step": {"id": "entry", "fields": []}, "step_state": {},
+        **overrides,
+    }
+    return state
+
+
+def test_auth_proxy_endpoint_updates_session_account(monkeypatch):
+    """授权途中换代理：会话账号快照必须被改写（后续每步/轮询都从它取代理）。"""
+    states: dict = {}
+    _install_common(monkeypatch, states)
+    _stub_proxy_pool(monkeypatch)
+    state = _seed_auth_session(states)
+    admin._auth_scanner_instances["demo:" + state] = object()
+
+    result = asyncio.run(admin.update_provider_account_auth_proxy(
+        "demo", {"state": state, "proxy": "px-1"}, "Bearer t"))
+    assert result["ok"] is True
+    assert result["proxy_config_id"] == "px-1"
+    # 换成规范字段 proxy_id（与账号持久化 _normalize_account_proxy_ref 同口径，不双写）
+    assert states[state]["account"]["proxy_id"] == "px-1"
+    assert "proxy" not in states[state]["account"]
+    # 按会话缓存的扫描器实例持旧代理 → 必须丢弃
+    assert f"demo:{state}" not in admin._auth_scanner_instances
+
+
+def test_auth_proxy_endpoint_can_clear_back_to_direct(monkeypatch):
+    """空代理 = 显式改回直连：两个引用字段都得清掉，别留脏 proxy_id。"""
+    states: dict = {}
+    _install_common(monkeypatch, states)
+    _stub_proxy_pool(monkeypatch)
+    state = _seed_auth_session(states, account={"username": "u", "proxy_id": "px-1"})
+
+    result = asyncio.run(admin.update_provider_account_auth_proxy(
+        "demo", {"state": state, "proxy": None}, "Bearer t"))
+    assert result["proxy_config_id"] == ""
+    assert "proxy_id" not in states[state]["account"]
+    assert "proxy" not in states[state]["account"]
+
+
+def test_auth_proxy_endpoint_rejects_proxy_outside_pool(monkeypatch):
+    """代理引用必须命中代理池：静默回退直连会让用户以为选了代理。"""
+    states: dict = {}
+    _install_common(monkeypatch, states)
+    _stub_proxy_pool(monkeypatch)
+    state = _seed_auth_session(states)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.update_provider_account_auth_proxy(
+            "demo", {"state": state, "proxy": "nope"}, "Bearer t"))
+    assert exc.value.status_code == 400
+    assert "代理池" in str(exc.value.detail)
+    # 校验失败不能半途改坏会话
+    assert states[state]["account"] == {"username": "u"}
+
+
+def test_auth_proxy_endpoint_rejects_missing_state(monkeypatch):
+    states: dict = {}
+    _install_common(monkeypatch, states)
+    _stub_proxy_pool(monkeypatch)
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(admin.update_provider_account_auth_proxy(
+            "demo", {"state": "ghost", "proxy": "px-1"}, "Bearer t"))
+    assert exc.value.status_code == 404
 

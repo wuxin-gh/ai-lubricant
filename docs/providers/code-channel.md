@@ -904,6 +904,27 @@ async def parse_credential_file(p, filename, content_bytes, cfg=None) -> dict
 
 > 这是 admin 侧**第一个** multipart 端点。前端 `importProviderAccountCredentials` 用 FormData + 显式 `Content-Type: undefined`——共享 axios 默认 JSON，axios 1.x 会把 FormData 静默转 JSON（坑见 `@admin-port/api/nodes.ts`）。
 
+### JSON 批量导入（一批账号一次贴）
+
+**什么时候用：** 手里有一批账号（上游批量注册导出、别的系统迁移），要一次全贴进来。渠道**什么都不用写**——`account_schema()["fields"]` 声明了哪些字段，导入就按那些字段名落，所以代码渠道天然支持。
+
+- `POST /admin/providers/{name}/accounts/import-json`，body `{"text": "<json>"}`，**同样不落库**
+- 接受的形态：顶层账号数组 `[ {...}, {...} ]`，或 `{"accounts": [...]}` / `data` / `list` / `items` / `result` 包裹
+- 每条 dict 的键走与单账号导入**同一套**映射（`credential_import.map_account_entry`）：
+  - 键名先归一（camelCase→snake_case、去分隔符、大小写不敏感），schema 的 **key 和 label 都是匹配入口**——`accessToken` / `Access_Token` / 界面上的 `UIN` 标签都认
+  - 上游原始叫法也认：`access_token`/`token`/`authorization`（自动去 `Bearer `）→ schema 的 `password`/`api_key`/`key`/`access_token` 任一；`user_name`/`user_email` → `username`。schema 声明但没有槽位的字段（`user_id`/`enterprise_id`/`uin`…）按同名键直取
+  - **同一凭据槽位只写一个字段**，避免 `api_key > key > password` 的 init 优先级把刚导入的凭据遮蔽掉
+  - 值按字段类型校正：`number`/`checkbox` 留原值，其余一律转字符串——spec 里 `p.uin.strip()` / `p.user_id.startswith(...)` 是常态，JSON 给数字会 `AttributeError`
+- 逐条校验并回报（不整批失败）：缺用户名 / 与已有账号重名 / 批内重名 / 缺 `required` 字段 / 条目不是对象 →
+  该行标红进不了 `accounts`，其余好行照常可导入；`username` 缺失时按
+  `username`→`user_name`→`user_email`→`account_id`→`user_id`→`name` 兜底
+- schema 没声明的键**不丢**：与单账号导入把 `extras` 合并回表单同一口径，一并写进账号行
+- 返回 `{ok, schema_fields, rows[], accounts[], total, importable, failed}`：`rows` 是预览行
+  （凭据已按 `_mask_secret` 脱敏，明文凭据只在顶层 `accounts` 出现一次），`accounts` 是确认后
+  原样发回 `POST /accounts/batch-add` 的完整账号行
+- 入口在账号 tab「批量添加」弹框的 **JSON 导入** 页签：粘贴 → 解析预览（表格 + 可导入/跳过计数）→
+  确认导入。大小护栏 5MB。
+
 ---
 
 ## 场景 P：账号动作（签到 / 同步额度等周期动作）

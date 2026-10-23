@@ -46,9 +46,13 @@ TESTING_MODEL_MODULES = [
     "testing_platform.reports.models",
     "testing_platform.workflow.models",
     "testing_platform.defects.models",
+    "testing_platform.strategy.models",
     "testing_platform.knowledge.models",
     "testing_platform.quality.models",
     "testing_platform.chat.models",
+    "testing_platform.generation.models",
+    "testing_platform.taskflow.models",
+    "testing_platform.comments.models",
 ]
 TESTING_APP_LABEL = "testing_platform"
 
@@ -98,6 +102,11 @@ async def init_database() -> None:
     # Retired mc_tasks columns (dead storage the ORM no longer declares). Runs
     # before generate_schemas like the table drops above.
     await _drop_retired_task_columns()
+    # §5.1 method-library reshape: mc_test_method_module.kind (base/project) was
+    # dropped — one script = one class now. The old column is NOT NULL, so an
+    # upgraded install rejects every INSERT until it is gone. Runs before
+    # generate_schemas (which never ALTERs existing tables).
+    await _drop_method_module_kind()
     # DDNS was reshaped from one table (credentials inside the record) into the
     # provider → record two-level split. Runs BEFORE the additive pass, or that
     # pass would add a nullable provider_id to the old table and the shape check
@@ -122,6 +131,9 @@ async def init_database() -> None:
     await _migrate_tunnel_runtime()
     await _migrate_environment_defaults()
     await _ensure_node_session_ledger_columns()
+    # 禅道对齐：mc_test_bug.status 的 fixed → resolved + 新增列默认值回填
+    # （须在 _ensure_additive_columns 之后——新列已存在才有回填对象）
+    await _migrate_bug_status_rename()
     # Knowledge tables: partial unique indexes for version scoping (version_id NULL-safe).
     # Runs after generate_schemas + additive columns, so version_id exists on both fresh
     # and existing DBs; ensure_version_indexes is idempotent (IF NOT EXISTS).
@@ -134,6 +146,32 @@ async def init_database() -> None:
             logger.info("[user-platform] knowledge version indexes migrated, dropped: {}", dropped)
     except Exception:
         logger.exception("[user-platform] knowledge version index migration skipped")
+    # 生成环节（25 号文 v4.1）：六张新表由 generate_schemas 建（模块已注册），
+    # 这里补 DDL 里的增量索引（PG 方言，全 IF NOT EXISTS 幂等）+ mc_test_question 扩列。
+    # 失败（如方言不匹配/存量库形态不同）只记日志不阻断 boot——表本体已由 ORM 建。
+    try:
+        from tortoise import Tortoise as _T
+
+        conn = _T.get_connection("user_platform")
+        from testing_platform.generation import models as _gen_models
+
+        for _stmt in getattr(_gen_models, "DDL", ()):
+            await conn.execute_script(_stmt)
+        await _gen_models.ensure_question_columns(conn)
+        logger.info("[user-platform] generation schema ready (DDL indexes + question columns)")
+    except Exception:
+        logger.exception("[user-platform] generation schema migration skipped")
+    # 任务层（26 号文 D-6）：正式表加「暂存标识」两列（task_run_id / staged），
+    # 全 IF NOT EXISTS 幂等、列可空带默认值→存量行零影响。表不存在时跳过
+    # （建表由 ORM 负责），失败不阻断 boot。
+    try:
+        from testing_platform.taskflow.staging import ensure_stage_columns
+
+        added = await ensure_stage_columns()
+        if added:
+            logger.info("[user-platform] task staging columns added: {}", added)
+    except Exception:
+        logger.exception("[user-platform] task staging column migration skipped")
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -252,6 +290,34 @@ async def _drop_retired_task_columns() -> None:
         if column in present:
             await conn.execute_script(f'ALTER TABLE "mc_tasks" DROP COLUMN IF EXISTS "{column}";')
     logger.info("[user-platform] dropped retired task columns: {}", ", ".join(sorted(present)))
+
+
+async def _drop_method_module_kind() -> None:
+    """Drop the retired ``mc_test_method_module.kind`` column (§5.1 reshape).
+
+    The method library was reshaped so that **one script = one class**; the
+    old ``kind`` (base/project) classifier is gone and the ORM no longer
+    declares it. ``generate_schemas`` never drops columns, so an upgraded
+    install keeps the old column — and because it was ``NOT NULL``, every
+    INSERT from the new code (which omits it) fails with an IntegrityError.
+    ``DROP COLUMN`` also removes the dependent ``(project_id, kind)`` index.
+    Existing rows survive; the old ``base`` rows already had ``project_id``
+    NULL, matching the new "NULL = global" semantics, so no data migration is
+    needed. Idempotent via the information_schema guard + IF EXISTS.
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'mc_test_method_module' AND column_name = 'kind'"
+    )
+    if not rows:
+        return
+    await conn.execute_script(
+        'ALTER TABLE "mc_test_method_module" DROP COLUMN IF EXISTS "kind";'
+    )
+    logger.info("[user-platform] dropped retired column mc_test_method_module.kind")
 
 
 async def _migrate_ddns_two_level() -> None:
@@ -443,6 +509,42 @@ async def _migrate_system_env_identity() -> None:
             "UNIQUE (node_id, kind, provider, name);"
         )
         logger.info("[user-platform] system-env snapshot key widened to include provider")
+
+
+async def _migrate_bug_status_rename() -> None:
+    """禅道对齐：``mc_test_bug.status`` 的 ``fixed`` → ``resolved``（2026-10-16）。
+
+    禅道 ``fixed`` 是 **resolution**（解决方案），不是 status；我们早期的
+    ``BUG_STATUSES`` 误把 ``fixed`` 当状态。新版状态机用 ``resolved``
+    （design plans/23-defect-zentao-parity.md），历史行在此归一。
+
+    幂等：无匹配行即 no-op（跑第二次 UPDATE 影响 0 行）。同时回填禅道对齐
+    新增的 NOT NULL 列默认值（``activated_count`` / ``confirmed`` / ``found_in``）
+    ——``_ensure_additive_columns`` 把它们加为 NULL，存量行必须补默认值，
+    否则 service 读侧与筛选用 ``or 0`` 兜底虽不崩，报表计数会漏。
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+    rows = await conn.execute_query_dict(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'mc_test_bug'"
+    )
+    if not rows:
+        return  # table absent → fresh database; generate_schemas builds the new shape
+    existing = {row["column_name"] for row in rows}
+    if "activated_count" not in existing:
+        return  # additive pass has not run yet — nothing to backfill or rename
+
+    await conn.execute_script(
+        "UPDATE mc_test_bug SET activated_count = 0 "
+        "WHERE activated_count IS NULL;"
+        "UPDATE mc_test_bug SET confirmed = false "
+        "WHERE confirmed IS NULL;"
+        "UPDATE mc_test_bug SET found_in = 'test' "
+        "WHERE found_in IS NULL AND status IN ('open','triaged','verified','closed','rejected','fixed');"
+        "UPDATE mc_test_bug SET status = 'resolved' WHERE status = 'fixed';"
+    )
+    logger.info("[user-platform] bug status normalized to zentao parity (fixed → resolved)")
 
 
 async def _ensure_task_event_seq_sequence() -> None:

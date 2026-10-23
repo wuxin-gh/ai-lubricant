@@ -137,6 +137,39 @@ def test_terminal_client_error_prompt_too_long_message_matches_claude_code_trigg
     assert "prompt is too long" in err["message"].lower()
 
 
+# ── 具体窗口大小回显：客户端据此知道该压到多少 ──────────────────────────────
+
+def test_terminal_client_error_echoes_context_window():
+    exc = main._terminal_client_error("context_length_exceeded", 3, 502, context_window=200000)
+    err = exc.detail["error"]
+    # 窗口大小附在锚点文案之后（锚点不能丢，否则客户端不触发压缩）
+    assert "context window" in err["message"].lower()
+    assert "200000 tokens" in err["message"]
+    assert err["context_window"] == 200000
+
+
+def test_terminal_client_error_without_window_keeps_message_clean():
+    err = main._terminal_client_error("context_too_large", 0, None).detail["error"]
+    assert "context_window" not in err
+    assert "tokens)" not in err["message"]
+
+
+def test_terminal_429_from_last_error_extracts_upstream_window():
+    # 中继把 400 降级成 502，但原文带真实上限——终端必须把它抽出来回显。
+    err = HTTPException(502, "This model's maximum context length is 202752 tokens. Please reduce.")
+    window = main._overflow_window_from_last_error(err)
+    assert window == 202752
+    code, status = main._terminal_429_from_last_error(err, 3)
+    exc = main._terminal_client_error(code, 3, status, context_window=window)
+    assert exc.status_code == 400
+    assert "202752 tokens" in exc.detail["error"]["message"]
+
+
+def test_terminal_429_from_last_error_window_none_when_absent():
+    assert main._overflow_window_from_last_error(HTTPException(500, "boom")) is None
+    assert main._overflow_window_from_last_error(None) is None
+
+
 def test_terminal_client_error_transient_stays_429_with_retry_after():
     exc = main._terminal_client_error("retry_exhausted", 3, 503)
     assert exc.status_code == 429

@@ -167,3 +167,124 @@ async def test_requirement_trace_and_radial_graph(tortoise_db):
     # 产出叶子都挂在需求上
     assert all(lf["requirement_id"] == str(req.id) for lf in radial["leaves"])
     assert {lf["type"] for lf in radial["leaves"]} == {"case", "transport"}
+
+
+# ── 富文本正文 / 思维导图 / 附件（需求 = 文档）──────────────────────
+
+def test_doc_to_text_extracts_plain_text():
+    """doc_to_text：ProseMirror 文档 → 纯文本（块级换行、行内拼接）。"""
+    doc = {
+        "type": "doc",
+        "content": [
+            {"type": "heading", "attrs": {"level": 1}, "content": [{"type": "text", "text": "库存下单"}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "空库存返回 "},
+                {"type": "text", "text": "409", "marks": [{"type": "bold"}]},
+            ]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "拒绝下单"}]}]}]},
+        ],
+    }
+    text = svc.doc_to_text(doc)
+    assert "库存下单" in text
+    assert "空库存返回 409" in text
+    assert "拒绝下单" in text
+    # 块级之间换行
+    assert text.splitlines()[0] == "库存下单"
+    # 空/非法输入回退空串
+    assert svc.doc_to_text(None) == ""
+    assert svc.doc_to_text({}) == ""
+
+
+@pytest.mark.asyncio
+async def test_requirement_content_derives_description(tortoise_db):
+    """写 content 时后端派生 description 纯文本投影（真相源=content）。"""
+    pid = _project()
+    doc = {"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "库存为 0 应拒绝下单"}]}]}
+    r = await svc.create_requirement(project_id=pid, title="下单", content=doc)
+    assert r.content["type"] == "doc"
+    assert "库存为 0 应拒绝下单" in (r.description or "")
+
+    # update 带 content：description 同步派生
+    doc2 = {"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "改为库存不足返回 409"}]}]}
+    r2 = await svc.update_requirement(
+        r.id, change_reason="细化判据", content=doc2, mindmap={"root": {"id": "n1", "text": "下单", "children": []}}
+    )
+    assert "改为库存不足返回 409" in (r2.description or "")
+    assert r2.mindmap["root"]["text"] == "下单"
+
+    # 不带 content 的更新不动 description
+    r3 = await svc.update_requirement(r.id, change_reason="改标题", title="下单-改")
+    assert "改为库存不足返回 409" in (r3.description or "")
+
+
+@pytest.mark.asyncio
+async def test_requirement_attachment_crud(tortoise_db):
+    """需求附件：add/list/delete（URL 由 OSS 直传得到，本层只存元数据）。"""
+    from testing_platform.surface import methods as m
+
+    pid = _project()
+    req = await svc.create_requirement(project_id=pid, title="带附件的需求")
+
+    added = await m.requirement_attachment_add({
+        "requirement_id": str(req.id),
+        "name": "PRD.docx",
+        "url": "https://oss.example.com/prd.docx",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "size_bytes": 12345,
+        "kind": "docx",
+    })
+    aid = added["item"]["id"]
+    assert added["item"]["kind"] == "docx"
+
+    listed = await m.requirement_attachment_list({"requirement_id": str(req.id)})
+    assert listed["count"] == 1
+    assert listed["items"][0]["name"] == "PRD.docx"
+
+    deleted = await m.requirement_attachment_delete({"attachment_id": aid})
+    assert deleted["deleted"] is True
+    after = await m.requirement_attachment_list({"requirement_id": str(req.id)})
+    assert after["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_requirement_folder_catalog(tortoise_db):
+    """需求目录：建/挂/删目录，删目录时需求 folder_id 归 NULL（同用例口径）。"""
+    pid = _project()
+    # 建一个需求目录（type=requirement）
+    folder = await svc.create_catalog(project_id=pid, type="requirement", name="登录")
+    sub = await svc.create_catalog(project_id=pid, type="requirement", name="密码", parent_id=folder.id)
+    assert str(sub.parent_id) == str(folder.id)
+
+    # 需求挂到子目录
+    r = await svc.create_requirement(project_id=pid, title="登录失败锁定", folder_id=sub.id)
+    assert str(r.folder_id) == str(sub.id)
+    # 目录收窄只列 requirement 类型
+    req_catalogs = await svc.list_catalogs(pid, "requirement")
+    assert {c.name for c in req_catalogs} == {"登录", "密码"}
+
+    # 删父目录（级联删子目录；挂的需求 folder_id 归 NULL）
+    deleted = await svc.delete_catalog(folder.id)
+    assert deleted >= 2
+    fresh = await svc.get_requirement(r.id)
+    assert fresh.folder_id is None
+    assert (await svc.list_catalogs(pid, "requirement")) == []
+
+
+def test_requirement_catalog_path_and_tree():
+    """buildRequirementTree / catalogPath 的等价 Python 端核对（数据形态）。"""
+    folders = [
+        {"id": "f1", "project_id": "p", "type": "requirement", "parent_id": None, "name": "登录", "order": 0},
+        {"id": "f2", "project_id": "p", "type": "requirement", "parent_id": "f1", "name": "密码", "order": 0},
+    ]
+    # catalogPath 等价逻辑：沿 parent_id 上溯拼路径
+    by_id = {f["id"]: f for f in folders}
+    segs: list[str] = []
+    cur = by_id["f2"]
+    while cur:
+        segs.insert(0, cur["name"])
+        cur = by_id[cur["parent_id"]] if cur["parent_id"] else None
+    assert "/".join(segs) == "登录/密码"

@@ -49,6 +49,25 @@ async def init() -> bool:
             await ensure_builtin_sops()
         except Exception:
             logger.exception("[user-platform] built-in SOP provisioning failed")
+        # AI 测试平台：播种内置基础方法类（时间/随机/密钥/编码，全局作用域，
+        # 幂等不覆盖）。失败只记日志——绝不阻断兼容层/主服务启动。
+        try:
+            from testing_platform.assets import ensure_builtin_method_classes
+
+            created = await ensure_builtin_method_classes()
+            if created:
+                logger.info("[testing-platform] seeded {} builtin method classes", created)
+        except Exception:
+            logger.exception("[testing-platform] built-in method class seeding failed")
+        # AI 测试平台：接口导入任务定时调度（扫 mc_test_api_import_job 到期任务，
+        # 抓取 URL 文档 → 按 source_format 显式导入）。表已由 init_database 建好。
+        # 失败只记日志——绝不阻断兼容层/主服务启动。
+        try:
+            from testing_platform.importers import start_import_scheduler
+
+            await start_import_scheduler()
+        except Exception:
+            logger.exception("[testing-platform] import scheduler start failed")
         from .webhook_review_worker import webhook_review_worker
 
         await webhook_review_worker.start()
@@ -69,6 +88,12 @@ async def close() -> None:
     if not _initialized:
         return
     try:
+        try:
+            from testing_platform.importers import stop_import_scheduler
+
+            await stop_import_scheduler()
+        except Exception:
+            logger.exception("[testing-platform] import scheduler stop failed")
         from .task_runtime_worker import task_runtime_worker
 
         await task_runtime_worker.stop()

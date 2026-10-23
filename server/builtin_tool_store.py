@@ -867,9 +867,20 @@ async def mail_query_for_resource(
         account.get("username") or "", account.get("password") or "",
         account.get("base_url") or "", account.get("secret_key") or "",
     )
-    session = aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=120), connector=make_insecure_connector(),
-    )
+    # 账户绑了代理池条目（proxy_id）就经共享 ProxyManager 路由（与 MCP 插件侧同口径，
+    # 五模式 + 热更新）；未绑保持直连原行为。mail 登录有 JWT 会话态，按账户 id 隔离。
+    proxy_id = str(account.get("proxy_id") or "").strip()
+    if proxy_id:
+        from providers.proxy_manager import get_proxy_manager
+        session = get_proxy_manager().session(
+            account_id=f"mail:{account.get('id') or resource_id}",
+            proxy_config_id=proxy_id,
+            default_timeout=aiohttp.ClientTimeout(total=120),
+        )
+    else:
+        session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=120), connector=make_insecure_connector(),
+        )
     try:
         messages = await client.list_mail(
             session, limit=limit, offset=offset,

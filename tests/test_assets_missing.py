@@ -37,10 +37,13 @@ from testing_platform.assets import (  # noqa: E402
     get_dataset,
     get_transport,
     list_datasets,
+    list_method_classes,
     list_method_modules,
     list_methods,
+    list_changes,
     list_transports,
     update_dataset,
+    update_method_module,
     update_transport,
 )
 from testing_platform.assets.models import (  # noqa: E402
@@ -178,43 +181,111 @@ async def test_transport_crud(tortoise_db):
     assert updated.status == "active"
 
 
-# ── 3) method_module / method CRUD（base 全局 vs project 绑项目）─
+# ── 3) method_module / method CRUD（§5.1 重构：一个脚本=一个类）──
+CRYPTO_SOURCE = '''
+class Crypto:
+    """加解密工具类。"""
+
+    @staticmethod
+    def md5(text: str) -> str:
+        """计算 MD5。
+
+        Args:
+            text: 被摘要的文本
+        """
+        return text
+
+    @staticmethod
+    async def sign(payload: dict, key: str = "k") -> dict:
+        """签名。"""
+        return payload
+'''
+
+PAYMENT_SOURCE = '''
+class Payment:
+    """支付封装。"""
+
+    @staticmethod
+    def build_order(amount: int) -> dict:
+        return {"amount": amount}
+'''
+
+
 @pytest.mark.asyncio
 async def test_method_module_and_method_crud(tortoise_db):
-    # base 模块：project_id 必须为空
-    base = await create_method_module(
-        code="base.crypto", kind="base", name="加解密基础库", source="async def sign(payload, key): ..."
-    )
+    # 建类：code/name 取类名、description 取类 docstring、方法由 AST 自动登记
+    base = await create_method_module(code="Crypto", source=CRYPTO_SOURCE)
     assert base.project_id is None
-    assert base.kind == "base"
-
-    # base 模块给 project_id 应拒绝（全局）
-    with pytest.raises(AssetValidationError):
-        await create_method_module(code="base.bad", kind="base", project_id=uuid.uuid4())
-
-    # project 模块：必须绑项目
-    pid = uuid.uuid4()
-    proj = await create_method_module(
-        code="proj.payment", kind="project", project_id=pid, name="支付项目库"
-    )
-    assert proj.project_id == pid
-    with pytest.raises(AssetValidationError):
-        await create_method_module(code="proj.bad", kind="project")  # 缺 project_id
-
-    # 方法注册：full_ref 缺省 = <module.code>.<name>
-    m1 = await create_method(module_id=base.id, name="sign", is_async=True, signature={"params": "dict", "returns": "dict"})
-    assert m1.full_ref == "base.crypto.sign"
-    m2 = await create_method(module_id=base.id, name="md5", is_async=False)
-    assert m2.full_ref == "base.crypto.md5"
-    assert m2.is_async is False
+    assert base.code == "Crypto" and base.name == "Crypto"
+    assert base.description == "加解密工具类。"
 
     methods = await list_methods(base.id)
-    assert [m.name for m in methods] == ["md5", "sign"]
+    assert [m.name for m in methods] == ["md5", "sign"]  # full_ref 升序
+    by_name = {m.name: m for m in methods}
+    assert by_name["md5"].is_async is False
+    assert by_name["md5"].full_ref == "Crypto.md5"
+    assert by_name["sign"].is_async is True
+    # 入参说明：类型注解 + 默认值 + docstring Args 逐参说明
+    md5_params = by_name["md5"].signature["params"]
+    assert md5_params == [
+        {"name": "text", "type": "str", "default": "", "description": "被摘要的文本"}
+    ]
+    sign_params = {p["name"]: p for p in by_name["sign"].signature["params"]}
+    assert sign_params["key"]["default"] == "'k'"
 
-    # 模块列表：給项目 → 全局 base + 本项目 project
+    # 同作用域类名唯一（重名让运行期命名空间互相覆盖，保存期就拦）
+    with pytest.raises(AssetValidationError):
+        await create_method_module(code="Crypto", source=CRYPTO_SOURCE)
+
+    # 违规源码：多个类 / 非静态方法都拒绝
+    with pytest.raises(AssetValidationError):
+        await create_method_module(code="Multi", source="class A:\n    pass\nclass B:\n    pass")
+    with pytest.raises(AssetValidationError):
+        await create_method_module(code="Bad", source="class Bad:\n    def normal(self): ...")
+
+    # 项目类：绑项目；update 走变更门
+    pid = uuid.uuid4()
+    proj = await create_method_module(code="Payment", project_id=pid, source=PAYMENT_SOURCE)
+    assert proj.project_id == pid
+    with pytest.raises(ChangeReasonRequiredError):
+        await update_method_module(proj.id, source=PAYMENT_SOURCE.replace("支付封装", "支付封装V2"))
+    updated = await update_method_module(
+        proj.id, change_reason="改说明", source=PAYMENT_SOURCE.replace("支付封装", "支付封装V2")
+    )
+    assert updated.version == 2 and updated.description == "支付封装V2。"
+
+    # 变更历史：list_changes 记变更人 + 前后 diff（§15.12 field_changes）
+    who = uuid.uuid4()
+    await update_method_module(
+        proj.id, change_reason="改回支付封装", created_by=who,
+        source=PAYMENT_SOURCE,
+    )
+    history = await list_changes("method_module", proj.id)
+    assert len(history) == 2, len(history)  # 「改说明」+「改回支付封装」
+    last = history[0]  # 倒序：最新在前
+    assert last.created_by == who
+    assert last.change_reason == "改回支付封装"
+    fc = last.field_changes
+    assert fc["source"]["from"] == PAYMENT_SOURCE.replace("支付封装", "支付封装V2")
+    assert fc["source"]["to"] == PAYMENT_SOURCE
+    # 不带 created_by 的历史行为 null（兼容旧记录）
+    assert history[1].created_by is None
+
+    # 列表：给项目 → 全局类 + 本项目类（不再分 base/project）
     modules = await list_method_modules(pid)
     codes = {m.code for m in modules}
-    assert codes == {"base.crypto", "proj.payment"}
+    assert codes == {"Crypto", "Payment"}
+    # 不给项目 → 只全局
+    globals_only = await list_method_modules()
+    assert {m.code for m in globals_only} == {"Crypto"}
+
+    # 类目录：展开方法含入参说明（对外检索）
+    classes = await list_method_classes(pid)
+    crypto = next(c for c in classes if c["code"] == "Crypto")
+    assert crypto["description"] == "加解密工具类。"
+    assert {m["full_ref"] for m in crypto["methods"]} == {"Crypto.md5", "Crypto.sign"}
+    assert crypto["methods"][0]["signature"]["params"]
+
 
 
 # ── 4) dataset CRUD ─────────────────────────────────────────────

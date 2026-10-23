@@ -154,7 +154,7 @@ async def _load_channel_indices(providers: list[str]) -> list[_Index]:
             item = _channel_metadata(merged, row)
             index.add(
                 item,
-                keys=[row.get("model_id"), row.get("raw_model_id"), row.get("upstream_model_id"), row.get("name")],
+                keys=[row.get("model_id"), row.get("upstream_model_id"), row.get("name")],
                 model_id=str(row.get("model_id") or row.get("upstream_model_id") or ""),
                 provider=provider,
             )

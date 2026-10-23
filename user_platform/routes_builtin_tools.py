@@ -34,6 +34,7 @@ class CreateMailAccountReq(BaseModel):
     password: str | None = None
     secret_key: str | None = None
     mail_suffix: str | None = None
+    proxy_id: str | None = None
     enabled: bool = True
 
 
@@ -95,16 +96,40 @@ async def _resync_resource(resource_type: str) -> None:
     )
 
 
+async def _validate_mail_proxy_id(value: dict) -> None:
+    """校验邮箱服务的出站代理绑定：proxy_id 非空必须命中代理池，否则 400。
+
+    与账号出站代理同一口径（不能把出站绑到一个不存在的条目上，查询时会静默降级
+    直连而无人察觉）。空/None = 直连，直接放行。直接读 CONFIG_FILE 的代理池全量
+    （管理端与用户端同源），不做归属过滤——绑定引用 id 而非凭据，不外泄地址。
+    """
+    proxy_id = str(value.get("proxy_id") or "").strip()
+    if not proxy_id:
+        return
+    import admin
+    from proxy_utils import find_proxy
+    proxies = admin._read_proxies()
+    if find_proxy(proxies, proxy_id) is None:
+        raise HTTPException(status_code=400, detail=f"代理 {proxy_id} 不存在，请先在代理池中添加")
+
+
 # ── 一级资源 CRUD ─────────────────────────────────────────────────────────────
 
 @router.get("/resources")
 async def list_resources(resource_type: str | None = None, user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户名下的工具资源，可用 ``resource_type`` 过滤（cdp_client/mail_account/mail_address/device）。"""
     import builtin_tool_store as store
     return {"resources": await store.list_resources(resource_type, owner_user_id=str(user.id))}
 
 
 @router.post("/resources")
 async def create_resource(body: UpdateResourceReq, user: User = Depends(get_current_user)) -> dict:
+    """新建一条工具资源。
+
+    ``data.resource_type``（或 detail_type）必须是 cdp_client / mail_account /
+    mail_address / device 之一，否则返回 400。创建后触发对应内置 MCP 服务的
+    重同步（失败只记日志，不影响落库结果）。
+    """
     resource_type = str(body.data.get("resource_type") or body.data.get("detail_type") or "")
     if resource_type not in {"cdp_client", "mail_account", "mail_address", "device"}:
         raise HTTPException(status_code=400, detail="不支持的资源类型")
@@ -119,6 +144,7 @@ async def create_resource(body: UpdateResourceReq, user: User = Depends(get_curr
 
 @router.get("/resources/cdp-clients")
 async def list_cdp_clients_resource(user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户的 CDP 浏览器客户端，并叠加内存里的实时连接状态与已打开页面数。"""
     import builtin_tool_store as store
     resources = await store.list_resources("cdp_client", owner_user_id=str(user.id))
     try:
@@ -140,6 +166,7 @@ async def list_cdp_clients_resource(user: User = Depends(get_current_user)) -> d
 
 @router.post("/resources/cdp-clients")
 async def create_cdp_client_resource(body: CreateCdpClientReq, user: User = Depends(get_current_user)) -> dict:
+    """新建一个 CDP 浏览器客户端，返回客户端记录与一次性连接 token（仅在此时明文返回）。"""
     import builtin_tool_store as store
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="客户端名称必填")
@@ -150,6 +177,7 @@ async def create_cdp_client_resource(body: CreateCdpClientReq, user: User = Depe
 
 @router.post("/resources/cdp-clients/{resource_id}/rotate-token")
 async def rotate_cdp_client_resource(resource_id: int, user: User = Depends(get_current_user)) -> dict:
+    """轮换 CDP 客户端连接 token（旧 token 立即失效），返回新 token。仅限本人的 cdp_client。"""
     await _owned_resource(resource_id, user, resource_type="cdp_client")
     import builtin_tool_store as store
     try:
@@ -162,6 +190,7 @@ async def rotate_cdp_client_resource(resource_id: int, user: User = Depends(get_
 
 @router.post("/resources/cdp-clients/{resource_id}/revoke-token")
 async def revoke_cdp_client_resource(resource_id: int, user: User = Depends(get_current_user)) -> dict:
+    """吊销 CDP 客户端连接 token（不再能建立连接），不删除客户端本身。"""
     await _owned_resource(resource_id, user, resource_type="cdp_client")
     import builtin_tool_store as store
     client = await store.revoke_cdp_token(resource_id)
@@ -214,21 +243,38 @@ async def set_cdp_client_agents(
 
 @router.get("/resources/mail-services")
 async def list_mail_services(user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户的邮箱服务（mail_account），并把同一账号下的所有地址挂到 ``addresses`` 字段。
+
+    绑定了出站代理的账户额外带 ``proxy_name``（代理池只暴露 id/name/mode，不含地址凭据，
+    与 /api/v1/teams/proxies 同口径），供列表直接显示人类可读名而非 hash id。
+    """
     import builtin_tool_store as store
     accounts = await store.list_resources("mail_account", owner_user_id=str(user.id))
     addresses = await store.list_resources("mail_address", owner_user_id=str(user.id))
+    pool: list[dict] | None = None  # 惰性读代理池（多数账户不绑代理，避免每次读盘）
     for account in accounts:
         account["resource_id"] = int(account["id"])
         account["addresses"] = addresses
+        proxy_id = str(account.get("proxy_id") or "").strip()
+        if not proxy_id:
+            continue
+        if pool is None:
+            import admin
+            pool = admin._read_proxies()
+        from proxy_utils import find_proxy
+        entry = find_proxy(pool, proxy_id)
+        account["proxy_name"] = (entry.get("name") or entry.get("id") or "") if entry else ""
     return {"services": accounts}
 
 
 @router.post("/resources/mail-services")
 async def create_mail_service(body: CreateMailAccountReq, user: User = Depends(get_current_user)) -> dict:
+    """新建一个邮箱服务账号（名称必填；可带 provider 类型、base_url、凭据等配置）。"""
     import builtin_tool_store as store
     if not body.display_name.strip():
         raise HTTPException(status_code=400, detail="邮箱服务名称必填")
     value = body.model_dump(exclude_none=True)
+    await _validate_mail_proxy_id(value)
     row = await store.create_resource(str(user.id), "mail_account", value)
     row["resource_id"] = int(row["id"])
     row["addresses"] = []
@@ -238,6 +284,7 @@ async def create_mail_service(body: CreateMailAccountReq, user: User = Depends(g
 
 @router.delete("/resources/mail-services/{resource_id}")
 async def delete_mail_service(resource_id: int, user: User = Depends(get_current_user)) -> dict:
+    """删除一个邮箱服务（不可恢复），仅限本人名下的 mail_account；随后重同步 mail 服务。"""
     import builtin_tool_store as store
     await _owned_resource(resource_id, user, resource_type="mail_account")
     deleted = await store.delete_resource(resource_id, owner_user_id=str(user.id))
@@ -247,6 +294,7 @@ async def delete_mail_service(resource_id: int, user: User = Depends(get_current
 
 @router.post("/resources/mail-services/{resource_id}/addresses")
 async def create_mail_service_address(resource_id: int, body: CreateMailAddressReq, user: User = Depends(get_current_user)) -> dict:
+    """为指定邮箱服务新增一个可用地址（可选记录来源地址）。"""
     account = await _owned_resource(resource_id, user, resource_type="mail_account")
     import builtin_tool_store as store
     value = body.model_dump(exclude_none=True)
@@ -259,6 +307,7 @@ async def create_mail_service_address(resource_id: int, body: CreateMailAddressR
 
 @router.post("/resources/mail-services/{resource_id}/query")
 async def query_mail_service(resource_id: int, body: MailQueryReq, user: User = Depends(get_current_user)) -> dict:
+    """查询指定邮箱服务收件箱的邮件（可按 address/keyword 过滤，支持 limit/offset 分页）。"""
     await _owned_resource(resource_id, user, resource_type="mail_account")
     import builtin_tool_store as store
     try:
@@ -274,6 +323,13 @@ async def query_mail_service(resource_id: int, body: MailQueryReq, user: User = 
 
 @router.get("/resources/devices")
 async def list_devices_resource(user: User = Depends(get_current_user)) -> dict:
+    """列出当前用户的设备资源，并叠加内存实时状态（在线、能力、最后在线）。
+
+    platform 三级推导：节点上报的 ``device_info.platform`` 最权威，其次看
+    ``ios`` 块（iOS 认领时补写的身份），最后按有无 node_id 兜底。在线设备的
+    ``last_seen_at`` 取内存心跳值，离线则用落库的断连时刻。iOS 设备还会合并
+    节点 inventory 的 WDA 状态（见 ``_merge_ios_inventory``）。
+    """
     import builtin_tool_store as store
     resources = await store.list_resources("device", owner_user_id=str(user.id))
     try:
@@ -324,18 +380,11 @@ async def list_devices_resource(user: User = Depends(get_current_user)) -> dict:
 from .ios_device_reconcile import (  # noqa: E402
     IOS_INVENTORY_FIELDS as _IOS_INVENTORY_FIELDS,
     apply_inventory_to_ios_block as _apply_inventory_to_ios_block,
+    control_ready_from_wda_state as _control_ready_from_wda_state,
     decide_reconcile as _decide_reconcile,
     init_state_from_wda_state as _init_state_from_wda_state,
+    _INIT_STATE_BY_WDA_STATE,
 )
-_INIT_STATE_BY_WDA_STATE = {
-    "unspecified": "uninitialized",
-    "missing": "uninitialized",
-    "preparing": "initializing",
-    "ready": "initialized",
-    "renewal_due": "initialized",
-    "expired": "failed",
-    "failed": "failed",
-}
 
 
 async def _merge_ios_inventory(resources: list[dict]) -> None:
@@ -389,6 +438,11 @@ async def _merge_ios_inventory(resources: list[dict]) -> None:
 
 @router.post("/resources/device-pairing-codes")
 async def create_device_pairing_resource(body: MintPairingCodeReq, user: User = Depends(get_current_user)) -> dict:
+    """签发一个设备配对码（一次性，绑定当前用户名下的设备资源）。
+
+    返回配对码与 TTL（秒）；配对码由 device-control 协议兑换一次后即建出
+    直连资源行。Redis 不可用返回 503，迁移未完成返回 501。
+    """
     # Pairing codes are scoped to the user's device resources in the store; the
     # device-control protocol accepts the code once and creates a direct resource.
     import mcp_builtin.device_control.store as dc_store
@@ -1011,18 +1065,86 @@ async def revoke_device_resource(resource_id: int, user: User = Depends(get_curr
     return {"device": device}
 
 
+# ── 设备远程控制命令（网页「查看设备」操作面板用）──────────────────────────────
+# Android 与 iOS 走**同一条** device-control WS（spec v0，同一 driver 注册表）：
+# Android 是 App 自己拨号，iOS 是宿主节点替配对的 iPhone 拨号，所以这里不分平台。
+# 鉴权走会话 cookie + 资源归属；MCP 工具面（device_control_plugin）按 MCP token
+# 反查设备是另一条独立路径，两者都汇到 driver.call。
+
+class DeviceCommandReq(BaseModel):
+    cmd: str
+    args: dict[str, Any] = {}
+    timeout_ms: int | None = None
+
+
+# 设备报错码（spec §12）→ 用户可读的引导语。code 本身仍拼在消息前，便于排障。
+_DEVICE_ERROR_HINTS = {
+    "unsupported": "设备不支持该操作",
+    "bad_args": "参数不合法",
+    "stale_node": "屏幕内容已变化，请刷新屏幕后重试",
+    "not_found": "目标不存在",
+    "timeout": "设备响应超时",
+    "cancelled": "已取消",
+    "duplicate_request": "重复请求",
+    "overloaded": "设备繁忙，请稍后重试",
+    "permission_denied": "设备端权限未开启（如无障碍服务）",
+    "not_ready": "设备端尚未就绪，请稍后重试",
+    "device_error": "设备执行失败",
+}
+
+
+@router.post("/resources/{resource_id}/device-command")
+async def device_command(resource_id: int, body: DeviceCommandReq, user: User = Depends(get_current_user)) -> dict:
+    """向一台已配对的设备下发一条 device-control 命令并等结果。
+
+    cmd 必须在协议词汇表（spec §8）内；能力集由设备 register 时声明，driver
+    自己 gate（未声明的命令设备端根本不会收到）。截图类结果（get_screen_state
+    的 screenshot.b64）base64 JPEG 原样透传，前端拼 data URL 显示。
+    """
+    from mcp_builtin.device_control import driver as dc_driver
+    from mcp_builtin.device_control import protocol as proto
+
+    resource = await _owned_resource(resource_id, user, resource_type="device")
+    device_id = str(resource.get("device_id") or "")
+    if not device_id:
+        raise HTTPException(status_code=409, detail="设备尚未完成配对，无法下发命令")
+    if body.cmd not in proto.COMMANDS:
+        raise HTTPException(status_code=400, detail=f"不支持的命令：{body.cmd}")
+    driver = dc_driver.get_driver()
+    ctx = driver.get(device_id) if driver is not None else None
+    if ctx is None or ctx.closed:
+        raise HTTPException(status_code=409, detail="设备离线，连上服务端后才能操作")
+    try:
+        data = await ctx.call(body.cmd, body.args or {}, body.timeout_ms)
+    except dc_driver.DeviceOffline:
+        raise HTTPException(status_code=409, detail="设备连接已断开，请稍后重试") from None
+    except proto.DeviceError as exc:
+        hint = _DEVICE_ERROR_HINTS.get(exc.code, "设备执行失败")
+        message = f"{hint}：{exc.message}" if exc.message else hint
+        raise HTTPException(status_code=502, detail=f"[{exc.code}] {message}") from exc
+    return {"cmd": body.cmd, "data": data}
+
+
 # ── 通用资源 CRUD（动态 {resource_id}）——必须注册在所有静态子路径之后，
 # 否则 FastAPI 会把 "cdp-clients"/"mail-services" 等当作 resource_id 解析而 422。
 @router.get("/resources/{resource_id}")
 async def get_resource(resource_id: int, user: User = Depends(get_current_user)) -> dict:
+    """按 id 取一条工具资源详情，仅限本人名下；不存在或越权返回 404。"""
     return await _owned_resource(resource_id, user)
 
 
 @router.patch("/resources/{resource_id}")
 @router.put("/resources/{resource_id}")
 async def update_resource(resource_id: int, body: UpdateResourceReq, user: User = Depends(get_current_user)) -> dict:
+    """整体覆盖资源的 ``data`` 配置（PATCH/PUT 同路径，行为一致）。
+
+    ``expected_revision`` 传入时做乐观锁：版本不匹配返回 409（说明配置已被他人改动）。
+    写成功后重同步对应的内置 MCP 服务；资源不存在返回 404。
+    """
     import builtin_tool_store as store
     existing = await _owned_resource(resource_id, user)
+    if str(existing.get("resource_type") or "") == "mail_account" and "proxy_id" in body.data:
+        await _validate_mail_proxy_id(body.data)
     try:
         row = await store.update_resource(
             resource_id, body.data, owner_user_id=str(user.id), expected_revision=body.expected_revision
@@ -1078,6 +1200,11 @@ _BUILTIN_MCP_SERVICE_NAMES = {"cdp": "cdp-bridge", "mail": "mail", "device": "de
 
 @router.get("/mcp-integration/{tool_kind}")
 async def mcp_integration_metadata(tool_kind: str, user: User = Depends(get_current_user)) -> dict:
+    """返回内置工具（cdp/mail/device）对应的 MCP 服务的接入说明。
+
+    包括服务名、显示名、SSE 地址（含带 token 的完整 URL）、暴露的工具列表与
+    运行状态；tool_kind 非法返回 400，内置服务不存在返回 404。
+    """
     import mcp_plugin_store
     from mcp_runtime.configuration import _manifest_for_service
     from mcp_runtime.sse_gateway import _tools_for_service
@@ -1112,6 +1239,7 @@ async def mcp_integration_metadata(tool_kind: str, user: User = Depends(get_curr
 
 @router.get("/cdp/connection-info")
 async def cdp_connection_info(user: User = Depends(get_current_user)) -> dict:
+    """返回 Chrome 扩展接入 CDP 桥所需的连接信息（WS 会话地址与扩展下载地址）。"""
     from mcp.api import _runtime_public_base
     base = _runtime_public_base()
     ws_base = base.replace("http://", "ws://", 1).replace("https://", "wss://", 1)

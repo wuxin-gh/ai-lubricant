@@ -52,25 +52,43 @@ IOS_INVENTORY_FIELDS = (
     "present",
 )
 
-# proto wda_state → 前端要的 4 态。用户的模型是**两个正交轴**：
-#   初始化状态：待初始化 / 初始化中 / 已初始化 / 初始化异常
+# proto wda_state → 前端要的 5 态。用户的模型是**两个正交轴**：
+#   初始化状态：待初始化 / 初始化中 / 已初始化·待控制 / 控制就绪 / 初始化异常
 #   在线状态：  在线 / 离线（present）
-# RENEWAL_DUE 不是第五种初始化状态，只是「已初始化」上的一个到期角标；EXPIRED 也
-# 不是独立状态，而是初始化异常的一种原因。在这里收敛一次，前后端都读归一值，
-# 避免两边各写一套 switch 各自漂移。
+# INSTALLED（已初始化·待控制）= runner 已装、lockdown 级可装 ipa，但控制链路还没起
+# （待信任/待起 runner）。READY（控制就绪）= 控制链路已连（节点 deviceControlOn）。
+# RENEWAL_DUE 不是独立态，是「已初始化」上的一个到期角标；EXPIRED 也不是独立态，
+# 而是 runner 起不来的原因之一（初始化轴不变，仍算已初始化）。在这里收敛一次，
+# 前后端都读归一值，避免两边各写一套 switch 各自漂移。
 _INIT_STATE_BY_WDA_STATE = {
     "unspecified": "uninitialized",
     "missing": "uninitialized",
     "preparing": "initializing",
-    "ready": "initialized",
-    "renewal_due": "initialized",
-    "expired": "failed",
+    "installed": "installed",          # 已初始化，待控制
+    "ready": "control_ready",          # 控制就绪
+    "renewal_due": "installed",        # 已初始化 + 待续签角标
+    "expired": "installed",            # 已初始化 + runner 起不来的原因（仍算已初始化）
     "failed": "failed",
 }
 
+# 「控制就绪」徽章只给真正 READY 的设备；renewal_due 虽也映射 installed，但它的
+# 续签角标由 renewal_due 布尔位单独透出，这里不复用。
+_CONTROL_READY_STATES = {"ready"}
+
+
+def control_ready_from_wda_state(wda_state: object) -> bool:
+    """控制轴是否就绪：仅 READY（设备控制链路已连）。
+
+    INITIALIZED 只表示装好了，不代表能控——这是两轴分离的核心。
+    """
+    raw = str(wda_state or "").strip().upper()
+    if raw.startswith("IOS_WDA_STATE_"):
+        raw = raw[len("IOS_WDA_STATE_"):]
+    return raw.lower() in _CONTROL_READY_STATES
+
 
 def init_state_from_wda_state(wda_state: object) -> str:
-    """把 proto 的 wda_state 归一成 4 态之一。未知值按「待初始化」处理。
+    """把 proto 的 wda_state 归一成 5 态之一。未知值按「待初始化」处理。
 
     节点可能回 "IOS_WDA_STATE_READY"（proto 全名）或 "ready"（短名），两种都吃。
     """
@@ -86,7 +104,8 @@ def apply_inventory_to_ios_block(ios_block: dict, entry: dict) -> dict:
     - 空值不覆盖：节点刚重连、清单还没填全时，别把已知状态抹掉。
     - ``present`` 是 bool，``False`` 是**有效值**（手机被拔了），必须落下去，
       所以它单独判 None 而不是判 falsy。
-    - 归一化 ``init_state`` + 到期角标，一次算好给前端直接用。
+    - 归一化 ``init_state`` + 到期角标 + ``control_ready``（控制轴），一次算好
+      给前端直接用。
     """
     for field in IOS_INVENTORY_FIELDS:
         if field not in entry:
@@ -102,6 +121,7 @@ def apply_inventory_to_ios_block(ios_block: dict, entry: dict) -> dict:
         ios_block["renewal_due"] = (
             str(ios_block.get("wda_state") or "").strip().upper().endswith("RENEWAL_DUE")
         )
+        ios_block["control_ready"] = control_ready_from_wda_state(ios_block.get("wda_state"))
     return ios_block
 
 
@@ -186,6 +206,21 @@ async def reconcile_once(client: NodeClient) -> dict[str, int]:
                     apply_inventory_to_ios_block(ios_block, entry)
                     await builtin_tool_store.update_resource(int(row_id), {"ios": ios_block})
                     stats["updated"] += 1
+                    # 插上手机自动续签：对账 30s 一轮，设备 present 且在到期窗口
+                    # （renewal_due / expired）里立即派发 renew，不等 6h 扫描器。
+                    # 12h 防风暴闸在 renew_on_connect 内，失败也不重投。
+                    if ios_block.get("present") is True:
+                        try:
+                            from .ios_auto_renew import renew_on_connect
+
+                            if await renew_on_connect(row, ios_block):
+                                stats["renew_triggered"] = stats.get("renew_triggered", 0) + 1
+                        except Exception:  # noqa: BLE001 — 续签派发失败不影响对账
+                            logger.debug(
+                                "[ios-reconcile] connect renew skipped row id=%s",
+                                row_id,
+                                exc_info=True,
+                            )
                 else:  # offline
                     if ios_block.get("present") is not False:
                         ios_block["present"] = False

@@ -58,13 +58,20 @@ from loguru import logger
 # Step kinds. Each kind maps to one executor; the engine only knows the
 # minimum required params (for static validation) and treats the rest as an
 # opaque, context-resolved param bag.
-NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache")
+NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select", "foreach")
 # The only cache keys a workflow may touch start with this prefix (the remark
 # in the editor states it; the store layer enforces it again at run time).
 CACHE_KEY_PREFIX = "wf:"
 # Input declaration types (入参类型): how the run panel renders the field and
-# how the typed value round-trips. ``account_list`` inputs are array-typed.
-INPUT_TYPES = ("string", "number", "boolean", "json", "array")
+# how the typed value round-trips. The last four carry **resource semantics** —
+# the value is not free-form data but a pick from a platform-managed list:
+# ``model`` = a gateway model name; ``account`` = credential username(s) for the
+# declared ``site_url``; ``cdp_client`` = a connected browser's client_id;
+# ``proxy`` = a proxy-pool entry id (outbound routing for an ``http`` step).
+INPUT_TYPES = ("string", "number", "boolean", "json", "array",
+               "model", "account", "cdp_client", "proxy")
+# Resource-typed inputs (type carries what the value selects, not its JSON shape).
+_RESOURCE_INPUT_TYPES = ("model", "account", "cdp_client", "proxy")
 # Launch-method kinds (启动方式): only ``cron`` is user-declared. ``manual``
 # (the UI run button) and ``agent`` (launched via workflow.run) are implicit —
 # always available, never stored, drawn as fixed nodes above「开始」.
@@ -77,8 +84,7 @@ TRIGGER_KINDS = ("cron",)
 TRIGGER_PARAM_SOURCES = ("agent", "custom", "account_list")
 # When the 结束 notification fires (通知时机). Failure retry is configured
 # separately (failure.agent_id), so notification timing lives only here now.
-NOTIFY_WHEN = ("success", "failed", "always")
-# Cap on a notification template (chars) — a runaway template is a bug, not data.
+NOTIFY_WHEN = ("success", "failed", "always")# Cap on a notification template (chars) — a runaway template is a bug, not data.
 MAX_NOTIFY_TEMPLATE_CHARS = 2000
 # Node fields the engine owns; everything else on a node is that kind's params.
 _ENGINE_FIELDS = frozenset({"id", "name", "kind", "foreach", "output_schema", "position", "note", "description"})
@@ -349,9 +355,20 @@ _KIND_MIN_PARAMS: dict[str, tuple[str, ...]] = {
     "run_mcp": ("service", "method"),
     "run_session": ("sop",),
     "cache": ("action", "key"),
+    "http": ("url",),
+    "select": (),
+    "foreach": ("items",),
 }
 
+# A web step driving `fill_credential` names its credential kind via
+# `credential_kind` — the natural field name `kind` is owned by the engine
+# (node type) and is stripped from the param bag, so it can never reach the
+# MCP call. Validated here so a misnamed step fails at save time, not mid-run.
+_CREDENTIAL_KIND_FIELD = "credential_kind"
+
 _CACHE_ACTIONS = ("get", "set", "delete")
+# http 步骤允许的方法（大写）。
+_HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 
 
 def _param_text(node: dict) -> str:
@@ -382,10 +399,19 @@ def validate_inputs(defn: dict) -> dict[str, dict]:
     """Validate the declared inputs table; return it keyed by input key.
 
     ``inputs`` is optional (absent/empty = no declared inputs, ``$input.*`` is
-    then illegal). Each entry is ``{key, type?, note?}`` — a **declaration** of
-    what the workflow expects (the 入参说明 the 开始 node edits). ``type`` drives
-    how the run panel renders the field and how the value round-trips (a string
-    the user typed stays a string, a number stays a number).
+    then illegal). Each entry is ``{key, type?, note?, options?, default?,
+    required?}`` — a **declaration** of what the workflow expects (the 入参说明
+    the 开始 node edits). ``type`` drives how the run panel renders the field and
+    how the value round-trips (a string the user typed stays a string, a number
+    stays a number).
+
+    The three **属性** fields shape the run panel and the run-time contract:
+    - ``options`` — a non-empty list of allowed scalar values; the run panel
+      renders a dropdown (「选择项」). The value must be one of them.
+    - ``default`` — the value the run panel pre-fills (user may override). Must
+      be compatible with ``type`` and, when ``options`` is set, one of them.
+    - ``required`` — the run must supply a value; a run that leaves it blank
+      (and has no default) fails up front.
 
     How an input is *supplied* lives on the trigger (``triggers[].params``),
     not here: the same workflow can take its accounts from a cron sweep or a
@@ -415,8 +441,143 @@ def validate_inputs(defn: dict) -> dict[str, dict]:
         type_ = str(spec.get("type") or "string").strip().lower()
         if type_ not in INPUT_TYPES:
             raise WorkflowDefError(f"input {key!r}: unknown type {type_!r} (expected one of {INPUT_TYPES})")
-        out[key] = {"key": key, "type": type_, "note": str(spec.get("note") or "")}
+
+        # options（可选项）：给了就必须是非空的标量列表（下拉用）。json/array
+        # 不适合做下拉，直接拒——避免把对象塞进 option value。
+        options = spec.get("options")
+        norm_options: list[Any] = []
+        if options is not None:
+            if not isinstance(options, list) or not options:
+                raise WorkflowDefError(f"input {key!r}: 'options' must be a non-empty array")
+            if type_ in ("json", "array"):
+                raise WorkflowDefError(f"input {key!r}: 'options' cannot be used with type {type_!r}")
+            for o in options:
+                if o is None or isinstance(o, (dict, list)):
+                    raise WorkflowDefError(f"input {key!r}: each option must be a scalar (string/number/boolean)")
+                norm_options.append(o)
+            # 去重（按字符串化口径，1 与 "1" 视为同一项）
+            seen: set[str] = set()
+            deduped: list[Any] = []
+            for o in norm_options:
+                k = str(o)
+                if k in seen:
+                    continue
+                seen.add(k)
+                deduped.append(o)
+            norm_options = deduped
+
+        entry: dict[str, Any] = {"key": key, "type": type_, "note": str(spec.get("note") or "")}
+
+        # account 类型绑站点：账号列表按这个 url 的域名解析（同一图两个账号入参可各指不同站点）。
+        if type_ == "account":
+            site = str(spec.get("site_url") or "").strip()
+            if site:
+                entry["site_url"] = site
+
+        # default（默认值）：按声明类型矫正；有 options 时必须命中其一。
+        # 资源型（model/account/cdp_client）的 options 由平台在运行时提供，声明里
+        # 一般不给；给了（人工钉选的子集）才做命中校验。
+        if "default" in spec and spec.get("default") is not None:
+            try:
+                dv = _coerce_one(key, type_, spec.get("default"))
+            except WorkflowDefError:
+                raise
+            if norm_options and type_ not in _RESOURCE_INPUT_TYPES \
+                    and not any(_same_scalar(dv, o) for o in norm_options):
+                raise WorkflowDefError(
+                    f"input {key!r}: default {spec.get('default')!r} is not one of options {norm_options}"
+                )
+            entry["default"] = dv
+
+        if norm_options:
+            entry["options"] = norm_options
+        if spec.get("required") is not None:
+            entry["required"] = bool(spec.get("required"))
+
+        out[key] = entry
     return out
+
+
+def _same_scalar(a: Any, b: Any) -> bool:
+    """两个标量是否同一项（1 == "1"、True == "true" 视为同一，供 options 比对）。"""
+    if a == b:
+        return True
+    if isinstance(a, bool) or isinstance(b, bool):
+        return str(a).strip().lower() == str(b).strip().lower()
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _coerce_one(key: str, type_: str, raw: Any) -> Any:
+    """按声明类型矫正单个值（default 校验与 coerce_inputs 共用同一套规则）。"""
+    if raw is None:
+        return None
+    if type_ == "string":
+        return raw if isinstance(raw, str) else str(raw)
+    if type_ == "number":
+        if isinstance(raw, bool):
+            raise WorkflowDefError(f"input {key!r}: expected a number, got a boolean")
+        if isinstance(raw, (int, float)):
+            return raw
+        try:
+            s = str(raw).strip()
+            return int(s) if re.fullmatch(r"[+-]?\d+", s) else float(s)
+        except ValueError:
+            raise WorkflowDefError(f"input {key!r}: expected a number, got {raw!r}") from None
+    if type_ == "boolean":
+        if isinstance(raw, bool):
+            return raw
+        low = str(raw).strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise WorkflowDefError(f"input {key!r}: expected a boolean, got {raw!r}")
+    if type_ == "json":
+        return raw
+    if type_ == "array":
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                raise WorkflowDefError(f"input {key!r}: expected a JSON array") from None
+            if not isinstance(parsed, list):
+                raise WorkflowDefError(f"input {key!r}: expected a JSON array")
+            return parsed
+        raise WorkflowDefError(f"input {key!r}: expected a JSON array, got {type(raw).__name__}")
+    # 资源型入参：值是「从平台列表里挑的东西」，落到标量/标量列表形态。
+    if type_ in ("model", "cdp_client", "proxy"):
+        # 模型名 / client_id / proxy_config_id 都是字符串；dict 形态（options 项）取其 id/name。
+        if isinstance(raw, dict):
+            return str(raw.get("id") or raw.get("model_name") or raw.get("client_id")
+                       or raw.get("name") or "")
+        return raw if isinstance(raw, str) else str(raw)
+    if type_ == "account":
+        # 单值（fixed/random/扇出每遍）= username 字符串；all = username 列表。
+        # 账号对象形态（{username,...}）就地取 username，与运行弹框传的结构兼容。
+        def _name_of(item: Any) -> str:
+            if isinstance(item, dict):
+                return str(item.get("username") or item.get("name") or "")
+            return item if isinstance(item, str) else str(item)
+        if isinstance(raw, list):
+            return [_name_of(x) for x in raw]
+        if isinstance(raw, str):
+            # 运行弹框可能把整张列表塞成一个 JSON 串——能解成数组就解。
+            stripped = raw.strip()
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    return raw
+                if isinstance(parsed, list):
+                    return [_name_of(x) for x in parsed]
+            return raw
+        return _name_of(raw)
+    return raw
 
 
 def coerce_inputs(defn: dict, values: dict) -> dict:
@@ -445,45 +606,40 @@ def coerce_inputs(defn: dict, values: dict) -> dict:
             # "missing field"，那是引用错误而不是意图）。
             out[key] = None
             continue
-        if t == "string":
-            out[key] = raw if isinstance(raw, str) else str(raw)
-        elif t == "number":
-            if isinstance(raw, bool):
-                raise WorkflowDefError(f"input {key!r}: expected a number, got a boolean")
-            if isinstance(raw, (int, float)):
-                out[key] = raw
-            else:
-                try:
-                    s = str(raw).strip()
-                    out[key] = int(s) if re.fullmatch(r"[+-]?\d+", s) else float(s)
-                except ValueError:
-                    raise WorkflowDefError(f"input {key!r}: expected a number, got {raw!r}") from None
-        elif t == "boolean":
-            if isinstance(raw, bool):
-                out[key] = raw
-            elif str(raw).strip().lower() in ("true", "1", "yes", "on"):
-                out[key] = True
-            elif str(raw).strip().lower() in ("false", "0", "no", "off"):
-                out[key] = False
-            else:
-                raise WorkflowDefError(f"input {key!r}: expected a boolean, got {raw!r}")
-        elif t == "json":
-            out[key] = raw
-        elif t == "array":
-            if isinstance(raw, list):
-                out[key] = raw
-            elif isinstance(raw, str):
-                try:
-                    parsed = json.loads(raw)
-                except ValueError:
-                    raise WorkflowDefError(f"input {key!r}: expected a JSON array") from None
-                if not isinstance(parsed, list):
-                    raise WorkflowDefError(f"input {key!r}: expected a JSON array")
-                out[key] = parsed
-            else:
-                raise WorkflowDefError(f"input {key!r}: expected a JSON array, got {type(raw).__name__}")
-        else:  # unreachable — validate_inputs already rejected the type
-            out[key] = raw
+        coerced = _coerce_one(key, t, raw)
+        opts = spec.get("options")
+        if opts and not any(_same_scalar(coerced, o) for o in opts):
+            raise WorkflowDefError(
+                f"input {key!r}: value {raw!r} is not one of options {opts}"
+            )
+        out[key] = coerced
+    return out
+
+
+def apply_input_defaults(defn: dict, values: dict) -> dict:
+    """Fill declared ``default`` values for keys the caller left out, then enforce
+    ``required``. Returns a new dict (the caller's ``values`` is not mutated).
+
+    Runs after :func:`coerce_inputs` at run-start: a blank optional input with a
+    default becomes that default; a blank ``required`` input with no default
+    raises so the run fails up front with a clear message (rather than an
+    in-graph "missing field" deep in the DAG). Explicitly-passed values — even
+    falsy ones like ``0``/``""``/``False`` — are left as the caller set them.
+    """
+    table = validate_inputs(defn)
+    out = dict(values)
+    missing_required: list[str] = []
+    for key, spec in table.items():
+        if key in out and out[key] is not None:
+            continue
+        if "default" in spec:
+            out[key] = spec["default"]
+        elif spec.get("required"):
+            missing_required.append(key)
+    if missing_required:
+        raise WorkflowDefError(
+            f"missing required input(s): {', '.join(missing_required)}"
+        )
     return out
 
 
@@ -739,6 +895,46 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
             agent = node.get("agent_id")
             if agent not in (None, "", "any") and not str(agent).strip().lstrip("-").isdigit():
                 raise WorkflowDefError(f"node {nid}: run_session agent_id must be a number, 'any', or empty")
+        if kind == "http":
+            method = str(node.get("method") or "GET").strip().upper()
+            if method not in _HTTP_METHODS:
+                raise WorkflowDefError(f"node {nid}: http method must be one of {list(_HTTP_METHODS)}")
+        if kind == "select":
+            cases = node.get("cases")
+            if cases is None:
+                cases = []
+            if not isinstance(cases, list):
+                raise WorkflowDefError(f"node {nid}: select 'cases' must be an array")
+            for i, case in enumerate(cases):
+                if not isinstance(case, dict):
+                    raise WorkflowDefError(f"node {nid}: select case #{i} must be an object")
+                when = case.get("when")
+                if when is not None and not isinstance(when, str):
+                    raise WorkflowDefError(f"node {nid}: select case #{i} 'when' must be a string")
+                if not isinstance(case.get("set"), dict) or not case.get("set"):
+                    raise WorkflowDefError(f"node {nid}: select case #{i} needs a non-empty 'set' object")
+            if cases and node.get("default") is None:
+                raise WorkflowDefError(
+                    f"node {nid}: select with cases needs a 'default' "
+                    "(no case matched would otherwise yield nothing downstream)"
+                )
+            if node.get("default") is not None and not isinstance(node.get("default"), dict):
+                raise WorkflowDefError(f"node {nid}: select 'default' must be an object")
+        if kind == "web":
+            op = str(node.get("operation") or "").strip().lower()
+            # `fill_credential` needs a credential kind, but its natural field
+            # name ``kind`` is the engine's own node-type field (stripped from
+            # the param bag), so a workflow uses ``credential_kind`` instead.
+            # Validate at save time — a misnamed step used to pass the UI and
+            # only fail at run time with a confusing MCP TypeError.
+            if op == "fill_credential":
+                ck = str(node.get(_CREDENTIAL_KIND_FIELD) or "").strip().lower()
+                if ck not in ("otp", "password"):
+                    raise WorkflowDefError(
+                        f"node {nid}: web operation {op!r} needs "
+                        f"{_CREDENTIAL_KIND_FIELD!r} = 'otp' | 'password' "
+                        "(the field name 'kind' is the node type and cannot carry it)"
+                    )
 
     # Reference validation: every ref must resolve to a declared input, an
     # ancestor node (or args/item).
@@ -746,7 +942,7 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
         anc = _ancestors(nid, incoming)
         for ref in find_refs(_param_text(node)):
             if ref.root == "item":
-                if not node.get("foreach") and not _in_foreach_scope(nid, incoming, by_id):
+                if not _in_foreach_scope(nid, incoming, by_id):
                     raise WorkflowDefError(f"node {nid}: uses $item but is not inside a foreach")
                 continue
             if ref.root == "args":
@@ -788,9 +984,9 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
 
 
 def _in_foreach_scope(node_id: str, incoming: dict[str, list[str]], by_id: dict[str, dict]) -> bool:
-    """True if any ancestor is a foreach node (so $item is meaningful)."""
+    """True if any ancestor is a foreach-node (so $item is meaningful)."""
     for anc in _ancestors(node_id, incoming):
-        if by_id[anc].get("foreach"):
+        if str(by_id[anc].get("kind") or "").lower() == "foreach" or by_id[anc].get("foreach"):
             return True
     return False
 
@@ -834,8 +1030,20 @@ def topo_layers(defn: dict) -> list[list[str]]:
 
 
 def node_params(node: dict) -> dict[str, Any]:
-    """A node's executor param bag: everything the engine does not own."""
-    return {k: v for k, v in node.items() if k not in _ENGINE_FIELDS}
+    """A node's executor param bag: everything the engine does not own.
+
+    ``select``'s ``when`` predicates are stripped here: they carry bare ``$item``
+    refs in *predicate* grammar (``$item.x == 'y'``), which ``resolve_value``
+    would try to resolve as a string template and choke on. ``run_select`` reads
+    them from the raw node instead; only the ``set``/``default`` values are
+    interpolated (so those may carry ``{$ref}`` slots).
+    """
+    params = {k: v for k, v in node.items() if k not in _ENGINE_FIELDS}
+    if str(node.get("kind") or "") == "select" and isinstance(params.get("cases"), list):
+        params["cases"] = [
+            {k: v for k, v in (c or {}).items() if k != "when"} for c in params["cases"]
+        ]
+    return params
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -854,6 +1062,8 @@ class NodeExecutors(Protocol):
     async def run_mcp(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_session(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_cache(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_http(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_select(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
 
 
 @dataclass
@@ -903,6 +1113,36 @@ class WorkflowRunner:
         self.max_parallel = max(1, int(max_parallel))
         self.on_node_done = on_node_done
         self.results: dict[str, NodeResult] = {}
+        # 出边邻接表：遍历（foreach）节点 = 它 + 它的全部下游，按元素各跑一遍。
+        self.outgoing: dict[str, list[str]] = {}
+        for e in self.edges:
+            self.outgoing.setdefault(e["source"], []).append(e["target"])
+
+    def _descendants(self, nid: str) -> set[str]:
+        """nid 的全部下游（沿出边可达，不含自身）。遍历体 = foreach 头 + 其后代。"""
+        seen: set[str] = set()
+        stack = list(self.outgoing.get(nid, []))
+        while stack:
+            child = stack.pop()
+            if child in seen:
+                continue
+            seen.add(child)
+            stack.extend(self.outgoing.get(child, []))
+        return seen
+
+    def _loop_body_nodes(self) -> set[str]:
+        """所有「在某个顶层 foreach 节点的下游里」的节点。
+
+        顶层调度跳过它们（由 foreach 节点自己逐元素驱动），避免无 $item 地跑第二遍。
+        顶层 = 不被其它 foreach 节点包含的 foreach 节点。
+        """
+        headers = [nid for nid, n in self.by_id.items()
+                   if str(n.get("kind") or "").lower() == "foreach"]
+        top = [h for h in headers if not any(h in self._descendants(o) for o in headers if o != h)]
+        body: set[str] = set()
+        for h in top:
+            body |= self._descendants(h)
+        return body
 
     async def run(self, ctx: WorkflowContext) -> dict[str, Any]:
         """Run every node; return ``{status, nodes, context}``.
@@ -910,18 +1150,24 @@ class WorkflowRunner:
         ``status`` is ``ok`` when all nodes succeeded, ``partial`` when at least
         one failed/was skipped but the run completed, ``failed`` when every
         reachable node failed.
+
+        Loop bodies (a foreach node's downstream) are NOT scheduled here — the
+        foreach node's run drives its whole subtree once per element.
         """
+        body_nodes = self._loop_body_nodes()
         for layer in topo_layers(self.defn):
             sem = asyncio.Semaphore(self.max_parallel)
 
             async def _one(nid: str) -> None:
+                if nid in body_nodes:
+                    return  # 由 foreach 节点逐元素驱动，不在此独立调度
                 async with sem:
                     res = await self._run_node(nid, ctx)
                 self.results[nid] = res
                 # Publish the node's output into the shared context so downstream
                 # nodes can resolve ``$nid...`` references. Written AFTER the node
                 # completes so a sibling never reads a half-built value; a foreach
-                # node writes its collected list, not the per-item value.
+                # node writes its per-item collected list.
                 ctx.nodes[nid] = {"status": res.status, "output": res.output}
                 if self.on_node_done:
                     try:
@@ -953,13 +1199,16 @@ class WorkflowRunner:
         # least one edge is active (source ok + predicate holds); a node with
         # no incoming edges is a root and always runs. A predicate that cannot
         # be evaluated is simply not taken (never fatal).
+        # 依赖状态读 ctx.nodes（循环体内它带本元素的产出），回落 self.results。
         incoming = self.incoming.get(nid) or []
         if incoming:
             active = False
             reasons: list[str] = []
             for e in incoming:
                 dep_res = self.results.get(e["source"])
-                if dep_res is None or dep_res.status != "ok":
+                dep_status = (ctx.nodes.get(e["source"]) or {}).get("status") or (
+                    dep_res.status if dep_res else None)
+                if dep_status != "ok":
                     reasons.append(f"{e['source']} not ok")
                     continue
                 if e["when"]:
@@ -978,12 +1227,12 @@ class WorkflowRunner:
                 return NodeResult(nid, "skipped", decision="; ".join(reasons) or "no active edge",
                                   duration_ms=_ms(started))
 
-        # foreach: expand over a referenced list, one element per child run.
-        if node.get("foreach"):
-            return await self._run_foreach(nid, node, ctx, started)
+        # 遍历节点：它 + 它的全部下游，按 items 各跑一遍。
+        if str(node.get("kind") or "").lower() == "foreach":
+            return await self._run_loop(nid, node, ctx, started)
 
         try:
-            output = await self._dispatch(node, ctx, item=None)
+            output = await self._dispatch(node, ctx, item=ctx.item)
         except Exception as exc:  # noqa: BLE001 - a node failure is data, not a crash
             logger.warning("[workflow] node %s failed: %s", nid, exc)
             return NodeResult(nid, "failed", error=f"{type(exc).__name__}: {exc}",
@@ -991,34 +1240,82 @@ class WorkflowRunner:
         return NodeResult(nid, "ok", output=_bound_output(output),
                           duration_ms=_ms(started))
 
-    async def _run_foreach(self, nid: str, node: dict, ctx: WorkflowContext, started: float) -> NodeResult:
-        """Run the node once per element of the ``foreach`` collection."""
+    async def _run_loop(self, nid: str, node: dict, ctx: WorkflowContext, started: float) -> NodeResult:
+        """遍历节点：把「它 + 全部下游」这个子图按 items 各跑一遍。
+
+        ``$item`` 绑定当前元素，对体内所有节点可见（不只 foreach 头本身）。
+        items 由节点的 ``items`` 表达式解析（``$fetch.list`` / ``$input.accounts``…）。
+        循环结束后，体内每个节点的输出 = 各元素产出的**列表**——循环外用
+        ``$bodynode`` 读到数组。嵌套遍历（体内再放一个 foreach 节点）自然递归。
+        """
         try:
-            items = ctx.resolve_str(str(node["foreach"]))
+            items = ctx.resolve_str(str(node["items"]))
         except WorkflowDefError as exc:
             return NodeResult(nid, "failed", error=f"foreach resolve: {exc}", duration_ms=_ms(started))
+        # 标量（只挑了一个账号的 account 入参 = username 字符串、单个对象）就当
+        # 单元素遍历——「遍历一个参数」本含此意，报「不是列表」只会让人以为坏了。
+        if items is None:
+            return NodeResult(nid, "failed", error="foreach target resolved to nothing",
+                              duration_ms=_ms(started))
         if not isinstance(items, list):
-            return NodeResult(nid, "failed", error="foreach target is not a list", duration_ms=_ms(started))
+            items = [items]
 
+        body_nodes = {nid} | self._descendants(nid)
+        sub = {"nodes": [self.by_id[n] for n in body_nodes],
+               "edges": [e for e in self.edges if e["source"] in body_nodes and e["target"] in body_nodes]}
+        body_layers = topo_layers(sub)
+
+        collected: dict[str, list[Any]] = {n: [] for n in body_nodes}
+        collected_status: dict[str, list[str]] = {n: [] for n in body_nodes}
+        # 体内节点的报错原文：折叠后只留第一条（+条数），否则循环里失败无从诊断。
+        collected_errors: dict[str, list[str]] = {n: [] for n in body_nodes}
         sem = asyncio.Semaphore(self.max_parallel)
-        outputs: list[Any] = [None] * len(items)
 
-        async def _item(i: int, element: Any) -> None:
-            async with sem:
+        async def _run_element(element: Any) -> None:
+            # 本元素作用域：复制 pre-loop 的节点产出，避免跨元素串味。
+            item_ctx = WorkflowContext(inputs=ctx.inputs, args=ctx.args,
+                                      nodes=dict(ctx.nodes), item=element)
+            for layer in body_layers:
+                async with sem:
+                    for ln in layer:
+                        if ln == nid:
+                            out, st = None, "ok"  # 头本身只解析 items，产出由循环汇总
+                        else:
+                            res = await self._run_node(ln, item_ctx)
+                            out, st = res.output, res.status
+                            if res.error:
+                                collected_errors[ln].append(f"[{element}] {res.error}")
+                        item_ctx.nodes[ln] = {"status": st, "output": out}
+                        collected[ln].append(out)
+                        collected_status[ln].append(st)
+
+        await asyncio.gather(*[_run_element(el) for el in items])
+
+        # 发布：体内节点（含头）输出 = 各元素列表；头由 run() 统一发布。
+        header_res: NodeResult | None = None
+        for n in body_nodes:
+            oks = sum(1 for s in collected_status[n] if s == "ok")
+            st = "ok" if oks == len(items) else ("failed" if oks == 0 else "ok")
+            errs = collected_errors[n]
+            res = NodeResult(
+                n, st, output=_bound_output(collected[n]),
+                error=(errs[0] + (f"（另有 {len(errs) - 1} 条同类错误）" if len(errs) > 1 else "")
+                       if errs else ""),
+                decision=f"foreach over {len(items)} items ({oks} ok)",
+                duration_ms=_ms(started),
+            )
+            if n == nid:
+                header_res = res
+                continue  # 头的发布/回调交给 run()
+            self.results[n] = res
+            ctx.nodes[n] = {"status": st, "output": res.output}
+            if self.on_node_done:
                 try:
-                    outputs[i] = await self._dispatch(node, ctx, item=element)
-                except Exception as exc:  # noqa: BLE001 - per-item failure → null
-                    logger.warning("[workflow] node %s item %d failed: %s", nid, i, exc)
-                    outputs[i] = None
-
-        await asyncio.gather(*[_item(i, el) for i, el in enumerate(items)])
-        ok_count = sum(1 for o in outputs if o is not None)
-        status = "ok" if ok_count == len(items) else ("failed" if ok_count == 0 else "ok")
-        return NodeResult(
-            nid, status, output=_bound_output(outputs),
-            decision=f"foreach over {len(items)} items ({ok_count} ok)",
-            duration_ms=_ms(started),
-        )
+                    await self.on_node_done(res)
+                except Exception:  # noqa: BLE001
+                    logger.debug("[workflow] on_node_done failed for %s", n, exc_info=True)
+        assert header_res is not None
+        return header_res
 
     async def _dispatch(self, node: dict, ctx: WorkflowContext, item: Any) -> Any:
         """Resolve a node's params against the context and run its executor."""
@@ -1041,6 +1338,10 @@ class WorkflowRunner:
             out = await ex.run_session(node, scoped, params)
         elif kind == "cache":
             out = await ex.run_cache(node, scoped, params)
+        elif kind == "http":
+            out = await ex.run_http(node, scoped, params)
+        elif kind == "select":
+            out = await ex.run_select(node, scoped, params)
         else:  # pragma: no cover - validate_def rejects unknown kinds
             raise WorkflowDefError(f"unhandled node kind: {kind}")
 
@@ -1144,6 +1445,7 @@ __all__ = [
     "eval_predicate",
     "validate_def",
     "validate_inputs",
+    "apply_input_defaults",
     "validate_triggers",
     "validate_end_failure",
     "validate_output",

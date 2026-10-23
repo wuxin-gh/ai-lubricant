@@ -29,7 +29,10 @@ import requests
 from .errors import AnisetteError
 
 _GS_LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
-_CLIENT_INFO = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+# 身份必须是 Windows（见 gsa.CLIENT_INFO_WINDOWS 注释）：Apple 自 2026-10-12 拒
+# Mac+Xcode 身份（-80045）。provisioning 打的 mid 端点也是 Apple 的，与登录保持
+# 同一 Windows 身份。
+from .gsa import CLIENT_INFO_WINDOWS as _CLIENT_INFO
 _UA = "akd/1.0 CFNetwork/808.1.4"
 _TIMEOUT = 30
 
