@@ -56,16 +56,16 @@ def test_name_multiplier_only_matches_parenthesized_marker():
 
 
 def test_model_entry_extracts_multiplier_from_upstream_name():
-    """在线 /models 的倍率在 raw.name 里，_model_entry 要把它提成行顶层 _cost_multiplier
+    """在线 /models 的倍率在 raw.name 里，_model_entry 要把它提成行顶层 cost_multiplier
     （管理端「其他信息」列渲染）；静态快照显示名无 xN 时不塞该键。"""
     class _P:
         PROVIDER_NAME = "loomy"
 
     entry = loomy._model_entry(_P(), "MiniMax-M3", {"id": "MiniMax-M3", "name": "MiniMax M3 （x4.0）"})
-    assert entry["_cost_multiplier"] == 4.0
+    assert entry["cost_multiplier"] == 4.0
     # 上游名无倍率、静态名也无 → 不塞键（列留空，不臆造 1.0）
     plain = loomy._model_entry(_P(), "plain", {"id": "plain", "name": "Plain Model"})
-    assert "_cost_multiplier" not in plain
+    assert "cost_multiplier" not in plain
 
 
 def test_model_entry_composes_description_from_real_fields():
@@ -88,7 +88,7 @@ def test_model_entry_composes_description_from_real_fields():
     assert "思考" in desc and "视觉" in desc and "视频输入" in desc
     assert "MiniMax M3" not in desc
     assert "x4.0" not in desc
-    assert entry["_cost_multiplier"] == 4.0
+    assert entry["cost_multiplier"] == 4.0
 
     # 限时免费：标记随名称原样保留（名称条目），说明里没有名字、无 xN 则不塞倍率
     free = loomy._model_entry(_P(), "spark-x",
@@ -98,7 +98,7 @@ def test_model_entry_composes_description_from_real_fields():
                                                 "input_modalities": ["text"]}})
     assert free["_model_name"] == "Spark X2.5（限时免费）"
     assert "限时免费" not in free["_model_desc"]
-    assert "_cost_multiplier" not in free
+    assert "cost_multiplier" not in free
 
 
 def test_model_entry_static_snapshot_still_describes():
@@ -127,4 +127,4 @@ def test_loomy_declares_model_info_columns():
     cols = schema.get("model_info_columns", [])
     keys = [c["key"] for c in cols]
     assert keys[0] == "_model_name"
-    assert "_model_desc" in keys and "_cost_multiplier" in keys
+    assert "_model_desc" in keys and "cost_multiplier" in keys

@@ -661,7 +661,7 @@ def test_model_display_fields_uses_real_cosy_fields():
     }
     max_ctx, _default = qoderwork._context_metadata(item)
     out = qoderwork._model_display_fields(item, item["display_name"], max_ctx)
-    assert out["_cost_multiplier"] == 2.0
+    assert out["cost_multiplier"] == 2.0
     assert out["_model_name"] == "Ultimate"
     # 上下文取最大档（不是默认档），能力位思考+视觉都在
     assert out["_model_desc"] == "上下文 1M 思考·视觉"
@@ -672,7 +672,7 @@ def test_model_display_fields_uses_real_cosy_fields():
     max_ctx2, _ = qoderwork._context_metadata(plain)
     out2 = qoderwork._model_display_fields(plain, "Efficient", max_ctx2)
     assert out2["_model_desc"] == "上下文 200K 视觉"
-    assert out2["_cost_multiplier"] == 0.3
+    assert out2["cost_multiplier"] == 0.3
 
     # 免费 + 新品标记（实测 Cantus/Sonus 带 is_free/is_new）
     free_new = {"key": "cmodel", "display_name": "Cantus", "is_free": True, "is_new": True,
@@ -681,16 +681,16 @@ def test_model_display_fields_uses_real_cosy_fields():
     out3 = qoderwork._model_display_fields(free_new, "Cantus", mc3)
     assert "免费" in out3["_model_desc"] and "新品" in out3["_model_desc"]
     # 0 是合法倍率（免费档），不能当 falsy 丢掉
-    assert out3["_cost_multiplier"] == 0.0
+    assert out3["cost_multiplier"] == 0.0
 
     # price_factor 缺失 → 不塞倍率键（列留空，不臆造 1.0）
     bare = qoderwork._model_display_fields({"display_name": "X"}, "X", 0)
-    assert "_cost_multiplier" not in bare
+    assert "cost_multiplier" not in bare
 
 
 def test_qoderwork_declares_model_info_columns():
     """account_schema 必须声明 名称+说明+倍率 三列，管理端模型 tab 才渲染「其他信息」。"""
     schema = qoderwork.QoderWorkChannel.account_schema()
     cols = {c["key"]: c for c in schema.get("model_info_columns", [])}
-    assert {"_model_name", "_model_desc", "_cost_multiplier"} <= set(cols)
-    assert cols["_cost_multiplier"]["format"] == "multiplier"
+    assert {"_model_name", "_model_desc", "cost_multiplier"} <= set(cols)
+    assert cols["cost_multiplier"]["format"] == "multiplier"

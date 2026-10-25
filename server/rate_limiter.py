@@ -2430,15 +2430,51 @@ class ModelClientPool:
 
     @staticmethod
     def _display_info_from_row(row: dict) -> dict:
-        """取上游模型行里 spec 声明的「其他信息」展示键（_ 前缀标量，如 _cost_multiplier）。
+        """取上游模型行里 spec 声明的「其他信息」展示键（_ 前缀标量，如 _model_desc）。
 
         下划线前缀 = 展示专用快照：落进 extra_config 后不会进 apply_extra_config_overrides
         的出站注入（出站侧跳过 _ 前缀），只给管理端「其他信息」列渲染。
+
+        **_cost_multiplier 不在这里返回**：倍率已提升为 provider_models.cost_multiplier
+        独立列（见 _cost_multiplier_from_row），落库走列不走 extra_config，避免重拉上游
+        时被 mergeUpstreamInfoIntoExtra 整组覆盖掉手填值。
         """
         return {
             k: v for k, v in row.items()
-            if isinstance(k, str) and k.startswith("_") and isinstance(v, (str, int, float, bool))
+            if isinstance(k, str) and k.startswith("_")
+            and k != "_cost_multiplier"
+            and isinstance(v, (str, int, float, bool))
         }
+
+    @staticmethod
+    def _cost_multiplier_from_row(row: dict) -> float | None:
+        """从上游模型行抽积分倍率（独立列 cost_multiplier 的取值口径）。
+
+        spec 先不改：仍在模型条目顶层带 ``_cost_multiplier`` 下划线键（loomy/codebuddy/
+        codearts 都是 spec 自己抠出来的数值）。这里把它提成为独立字段，落库进
+        provider_models.cost_multiplier 列，不再塞 extra_config。OpenAI 兼容渠道若在
+        raw 里带驼峰 costMultiplier 也兜底认一下。取值顺序：行顶层 _cost_multiplier →
+        行顶层 cost_multiplier → raw.costMultiplier。只认有限数值；bool 不算（True==1）。
+        """
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else None
+        for value in (
+            row.get("_cost_multiplier"),
+            row.get("cost_multiplier"),
+            raw.get("costMultiplier") if raw else None,
+        ):
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                return float(value)
+            if isinstance(value, str):
+                text = value.strip()
+                if not text:
+                    continue
+                try:
+                    return float(text)
+                except ValueError:
+                    continue
+        return None
 
     @staticmethod
     def _window_number(value) -> int | None:
@@ -2522,11 +2558,15 @@ class ModelClientPool:
                 model_id = strip_model_owner_prefix(public_model_id)
                 regex_model_id = cls._public_model_id(provider_name, public_model_id) if has_rules else model_id
             # 下划线前缀的展示键：spec 在模型条目顶层塞的、给管理端模型列表「其他信息」
-            # 列用的附加信息（如龙虾/loomy 的 _cost_multiplier、codebuddy/codearts 的
-            # _model_desc）。原样透传给前端，前端落库进 extra_config 快照；下划线前缀
-            # 避开 apply_extra_config_overrides 的出站注入（绝不污染发往上游的请求体）。
+            # 列用的附加信息（如 codebuddy/codearts 的 _model_desc）。原样透传给前端，
+            # 前端落库进 extra_config 快照；下划线前缀避开 apply_extra_config_overrides
+            # 的出站注入（绝不污染发往上游的请求体）。
             # 取值口径与定时同步落库共用 _display_info_from_row（两处必须是同一份定义）。
             extra_info = cls._display_info_from_row(model)
+            # 积分倍率是独立列：spec 顶层 _cost_multiplier → 行顶层 cost_multiplier
+            # （非下划线键，不会被收进 extra_config 展示快照）。上游没声明就不带这个键，
+            # 前端据此保留库内手填值，不臆造 1.0。
+            cost_multiplier = cls._cost_multiplier_from_row(model)
             rows.append({
                 "upstream_model_id": upstream_id,
                 "model_id": model_id,
@@ -2539,6 +2579,9 @@ class ModelClientPool:
                 **cls._window_info_from_model(model),
                 # 展示键（spec 声明、框架透传、前端落 extra_config 快照；取不到就不显示）。
                 **extra_info,
+                # 积分倍率（独立列，落 provider_models.cost_multiplier）。只有上游真声明
+                # 了才带键——前端按「有键才覆盖」处理手填值。
+                **({"cost_multiplier": cost_multiplier} if cost_multiplier is not None else {}),
                 # Provider implementations may expose the original upstream
                 # payload under raw; the base/custom provider path keeps it at
                 # the model root, so preserve that metadata instead of
@@ -3958,10 +4001,16 @@ class ModelClientPool:
                 # 「下线删除」两种写库动作，永远不会改已存在行的 model_id。
                 # 想按新规则洗已有行的名字，走管理端显式操作，不由定时同步偷偷做。
 
-                # 每行上游展示键（_cost_multiplier 等）：to_add 落库时带进 extra_config，
-                # 否则定时同步新增的行「其他信息」永远空（手动导入路径是前端带 extra_config）。
+                # 每行上游展示键：to_add 落库时带进 extra_config，否则定时同步新增的行
+                # 「其他信息」永远空（手动导入路径是前端带 extra_config）。
                 # 只作用于新增行：已入库行的 extra_config 归管理端所有，同步整行不碰。
+                # 倍率不在展示键里——它是独立列 cost_multiplier，单独写（见下）。
                 info_by_uid = {row["upstream_model_id"]: cls._display_info_from_row(row) for row in rows}
+                # 积分倍率独立列：上游本轮声明了的才带键（没声明 = 不覆盖、不臆造）。
+                mult_by_uid = {
+                    row["upstream_model_id"]: row["cost_multiplier"]
+                    for row in rows if "cost_multiplier" in row
+                }
                 # 纯新增行没有用户值要保护，落上游声明的窗口口径（行顶层已由
                 # _window_info_from_model 平铺）无害；真下线又回来的模型也借此补回上游窗口。
                 add_window_by_uid = {
@@ -3988,6 +4037,8 @@ class ModelClientPool:
                     }
                     await PostgresClient.upsert_provider_model(
                         provider_name, uid, restore_name, extra_config=extra,
+                        cost_multiplier=mult_by_uid.get(uid),
+                        cost_multiplier_set=uid in mult_by_uid,
                     )
                 for uid in to_remove:
                     # 删行前把手填配置（非下划线键）**和当前 model_id** 存进墓碑：模型若
@@ -4001,6 +4052,17 @@ class ModelClientPool:
                     tombstones = cls._model_sync_deleted_extra.setdefault(provider_name, {})
                     tombstones[uid] = (time.time(), user_cfg, existing_map.get(uid, ""))
                     await PostgresClient.delete_provider_model(provider_name, uid)
+
+                # 已入库行的倍率刷新（to_add 已在上一段落了独立列）：上游本轮声明了倍率
+                # 就覆盖库内值——倍率是会改动的（模型转限时免费再恢复、积分活动调档），
+                # 用户要看到最新值；上游没声明就留空/不动。与手填框的「上游覆盖」口径一致。
+                # 只刷本轮上游仍在列表里的已入库行（tracked + 本轮可见），不碰 to_remove。
+                for uid, mult in mult_by_uid.items():
+                    if uid not in existing_ids or uid in to_add:
+                        continue
+                    await PostgresClient.update_provider_model_cost_multiplier(
+                        provider_name, uid, mult,
+                    )
 
                 # 墓碑 TTL 清理：真·永久下线的模型删行后墓碑会一直留着，按 7 天到期清掉，
                 # 不让 dict 无限长。to_add 复活时已 pop，这里只兜底清过期的。
@@ -4087,6 +4149,9 @@ class ModelClientPool:
             "client_preset": extra.get("client_preset"),
             "enable_1m_context": bool(extra.get("enable_1m_context")),
             "enabled": r.get("enabled") is not False,
+            # 积分倍率独立列（provider_models.cost_multiplier）原样带上：展示/统计用，
+            # 运行时选路不读它。None = 上游没声明且没手填。
+            "cost_multiplier": r.get("cost_multiplier"),
         }
 
     @classmethod

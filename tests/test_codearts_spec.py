@@ -1994,7 +1994,7 @@ def test_parse_sse_event_forwards_native_tool_calls(channel_cls):
 
 def test_attach_display_fields_extracts_desc_and_multiplier(channel_cls):
     """_attach_display_fields：上游 model_desc / credit[].ratio_display → 行顶层
-    _model_desc / _cost_multiplier；credit 为空数组或无 ratio_display 不塞倍率键。"""
+    _model_desc / cost_multiplier；credit 为空数组或无 ratio_display 不塞倍率键。"""
     g = _spec_globals(channel_cls)
     rows = [
         {"id": "glm-5.2", "raw": {"model_desc": "基于GLM-5.2增训鸿蒙代码与开发知识",
@@ -2004,9 +2004,9 @@ def test_attach_display_fields_extracts_desc_and_multiplier(channel_cls):
     ]
     out = g["_attach_display_fields"](rows)
     assert out[0]["_model_desc"] == "基于GLM-5.2增训鸿蒙代码与开发知识"
-    assert out[0]["_cost_multiplier"] == 0.7
+    assert out[0]["cost_multiplier"] == 0.7
     assert out[1]["_model_desc"] == "多模态模型"
-    assert "_cost_multiplier" not in out[1]
+    assert "cost_multiplier" not in out[1]
     assert "_model_desc" not in out[2]
 
 
@@ -2020,7 +2020,7 @@ def test_merge_model_lists_fills_display_keys_across_sources(channel_cls):
     merged = g["_merge_model_lists"](center, builtin)
     assert len(merged) == 1
     assert merged[0]["_model_desc"] == "旗舰模型"
-    assert merged[0]["_cost_multiplier"] == 0.7
+    assert merged[0]["cost_multiplier"] == 0.7
 
 
 def test_codearts_declares_model_info_columns(channel_cls):
@@ -2028,4 +2028,4 @@ def test_codearts_declares_model_info_columns(channel_cls):
     schema = channel_cls.account_schema()
     cols = {c["key"]: c for c in schema.get("model_info_columns", [])}
     assert "_model_desc" in cols
-    assert cols["_cost_multiplier"]["format"] == "multiplier"
+    assert cols["cost_multiplier"]["format"] == "multiplier"

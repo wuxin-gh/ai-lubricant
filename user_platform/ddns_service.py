@@ -31,6 +31,14 @@ DDNS_PROVIDERS = ("aliyun", "cloudflare")
 # IP sources: where the public IP to publish comes from.
 IP_SOURCES = ("server", "node", "node_proxy")
 
+# DNS record types this DDNS manager maintains, in publish order. A record's
+# ``types`` selects which of these it manages; the sync engine keys its
+# reconcile plan on (sub-domain, type) — so the type is part of a record's
+# identity — and publishes at most one address per selected family. ``["A"]``
+# therefore never adds an AAAA just because an IPv6 probe happened to succeed.
+# This is the single whitelist to extend when a new (IP-valued) type is added.
+RECORD_TYPES = ("A", "AAAA")
+
 # Provider-config keys holding a secret: masked in responses, preserved when
 # the client echoes the masked form back on update. ``access_key_id`` is NOT a
 # secret — it is safe to display alongside the masked secret.
@@ -99,6 +107,35 @@ def _normalize_names(value: object) -> list[str]:
         seen.add(name)
         out.append(name)
     return out
+
+
+def _normalize_types(value: object) -> list[str]:
+    """Normalize the record's DNS-type list: upper-case, dedupe, whitelist.
+
+    Missing/unset → both families (``["A", "AAAA"]``), so records created before
+    ``types`` existed keep managing both — backward compatible. An explicit but
+    empty selection is rejected: a record that manages no type would never
+    publish anything. Output is ordered per :data:`RECORD_TYPES` (A before AAAA)
+    regardless of input order, and unknown values raise rather than be silently
+    dropped — the service layer is the strict gate, the sync engine is permissive.
+    """
+    if value is None:
+        return list(RECORD_TYPES)
+    if not isinstance(value, (list, tuple)):
+        raise DdnsServiceError("invalid_argument", "types must be a list of record types")
+    seen: set[str] = set()
+    for item in value:
+        t = str(item or "").strip().upper()
+        if not t or t in seen:
+            continue
+        if t not in RECORD_TYPES:
+            raise DdnsServiceError(
+                "invalid_argument", f"unsupported record type {item!r}; expected one of {RECORD_TYPES}"
+            )
+        seen.add(t)
+    if not seen:
+        raise DdnsServiceError("invalid_argument", "types must select at least one of A/AAAA")
+    return [t for t in RECORD_TYPES if t in seen]
 
 
 def _validate_proxy(value: str | None) -> str | None:
@@ -201,6 +238,8 @@ def validate_record_shape(
     if not names:
         raise DdnsServiceError("invalid_argument", "at least one sub-domain (name) is required")
     config["names"] = names
+
+    config["types"] = _normalize_types(config.get("types"))
 
     if provider == "cloudflare":
         config["proxied"] = bool(config.get("proxied", False))
@@ -484,7 +523,7 @@ async def effective_config(row: DdnsRecord) -> dict:
     """Credentials (from the provider profile) + targets (from the record).
 
     The sync engine consumes one flat config blob (``domain``/``names``/
-    ``proxied``/``comment`` + ``access_key_id``/``access_key_secret``/
+    ``types``/``proxied``/``comment`` + ``access_key_id``/``access_key_secret``/
     ``api_token``/``region_id``), so the two levels are spliced here. Raises if
     the owning profile vanished (a record should never outlive its provider —
     delete_provider guards this, but a hard DB delete would).

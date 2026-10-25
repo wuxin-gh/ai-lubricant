@@ -733,12 +733,27 @@ class PostgresClient:
                     account_tpm INTEGER,
                     extra_config JSONB NOT NULL DEFAULT '{}'::jsonb,
                     enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    cost_multiplier DOUBLE PRECISION,
                     PRIMARY KEY (provider, upstream_model_id)
                 )
             """)
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS account_tpm INTEGER")
             await conn.execute("ALTER TABLE provider_models ALTER COLUMN account_tpm DROP NOT NULL")
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS extra_config JSONB NOT NULL DEFAULT '{}'::jsonb")
+            # 积分倍率独立列：上游 spec 透传的展示键 _cost_multiplier 在写库边界提成本列，
+            # 不再塞在 extra_config 里（后者是展示快照，重拉上游会被整组覆盖；倍率需要
+            # 可手填、可查询、能被上游覆盖，所以单独存）。DOUBLE PRECISION 与前端 number 对齐
+            # （NUMERIC 经 asyncpg 会变 Decimal，JSON 化成字符串）。
+            await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS cost_multiplier DOUBLE PRECISION")
+            # 一次性回填：老行的倍率快照（extra_config._cost_multiplier）搬进独立列，并把
+            # 旧键从 JSONB 里摘掉（单一真相源）。只认能转成数字的值；脏值留在原处不动。
+            await conn.execute("""
+                UPDATE provider_models
+                   SET cost_multiplier = (extra_config->>'_cost_multiplier')::double precision,
+                       extra_config = extra_config - '_cost_multiplier'
+                 WHERE extra_config->>'_cost_multiplier'
+                       ~ '^-?[0-9]+(\\.[0-9]+)?([eE][-+]?[0-9]+)?$'
+            """)
             # 行级启用开关：False = 模型保留在表中但运行时不路由（渠道编辑弹框模型 tab 可切换）。
             await conn.execute("ALTER TABLE provider_models ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE")
             # 旧版渠道模型表上的 max_tokens / thinking_mode / thinking_max_tokens 字段已废弃：
@@ -8932,13 +8947,23 @@ class PostgresClient:
             upstream_id = (item.get("upstream_model_id") or item.get("upstream") or "").strip()
             model_id = (item.get("model_id") or item.get("model") or upstream_id).strip()
             extra_config = item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {}
+            # 拷贝一份再摘旧键：不要污染调用方传入的请求体 dict。
+            extra_config = dict(extra_config)
             # 行级开关：缺省/None 视为启用（旧客户端与定时同步的 to_add 都不带该字段）。
             enabled = item.get("enabled")
+            # 积分倍率：优先顶层 cost_multiplier（新客户端），回落旧快照键
+            # extra_config._cost_multiplier（旧客户端/旧模板）。两种来源都在此归一，
+            # 并保证旧键不再留在 extra_config 里——独立列是唯一真相源，不留双写副本。
+            multiplier = item.get("cost_multiplier")
+            legacy_multiplier = extra_config.pop("_cost_multiplier", None)
+            if multiplier is None:
+                multiplier = legacy_multiplier
             return {
                 "upstream_model_id": upstream_id,
                 "model_id": model_id or upstream_id,
                 "extra_config": extra_config,
                 "enabled": True if enabled is None else bool(enabled),
+                "cost_multiplier": cls._coerce_cost_multiplier(multiplier),
             }
         if isinstance(item, str):
             # 裸字符串是「上下游同名」的模型 id。必须单独判，否则会落进下面的序列分支：
@@ -8949,6 +8974,7 @@ class PostgresClient:
                 "model_id": model_id,
                 "extra_config": {},
                 "enabled": True,
+                "cost_multiplier": None,
             }
         upstream_id = str(item[0] if len(item) > 0 else "").strip()
         model_id = str(item[1] if len(item) > 1 else upstream_id).strip() or upstream_id
@@ -8957,7 +8983,30 @@ class PostgresClient:
             "model_id": model_id,
             "extra_config": {},
             "enabled": True,
+            "cost_multiplier": None,
         }
+
+    @staticmethod
+    def _coerce_cost_multiplier(value) -> float | None:
+        """倍率列取值：只认数字（含字符串数字）；其余一律写 NULL。
+
+        - None/空串/非数字字符串 → NULL（上游没给、或前端清空了手填框）。
+        - bool 不是倍率（True==1 会把开关误存成 1.0）。
+        - 负数允许落库（上游真给了负数不拦，前端展示时自然显形）。
+        """
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
 
     @staticmethod
     def _optional_int(value) -> int | None:
@@ -8973,7 +9022,7 @@ class PostgresClient:
     async def list_provider_models(cls, provider: str | None = None, lite: bool = False) -> list[dict]:
         if not cls.pool:
             return []
-        fields = "upstream_model_id, model_id" if lite else "provider, upstream_model_id, model_id, extra_config, enabled"
+        fields = "upstream_model_id, model_id" if lite else "provider, upstream_model_id, model_id, extra_config, enabled, cost_multiplier"
         async with cls.pool.acquire() as conn:
             if provider is None:
                 rows = await conn.fetch(
@@ -9004,25 +9053,34 @@ class PostgresClient:
         *,
         extra_config: dict | None = None,
         enabled: bool | None = None,
+        cost_multiplier: float | None = None,
+        cost_multiplier_set: bool = False,
     ) -> None:
         """新增或重命名单行。enabled=None 时不动开关：新行吃列默认（启用），
-        已有行在冲突时保留原 enabled（定时同步改名路径不该重置开关）。"""
+        已有行在冲突时保留原 enabled（定时同步改名路径不该重置开关）。
+
+        cost_multiplier 同理用 cost_multiplier_set 区分「没给」与「清空」：
+        False（缺省）= 不动已有行的倍率、新行落 NULL；True = 显式写入
+        cost_multiplier 的值（可为 None，即前端把手填框清空）。
+        """
         if not cls.pool:
             return
+        set_clause = "" if not cost_multiplier_set else ",\n                    cost_multiplier=EXCLUDED.cost_multiplier"
         async with cls.pool.acquire() as conn:
             await conn.execute(
-                """
-                INSERT INTO provider_models(provider, upstream_model_id, model_id, extra_config, enabled)
-                VALUES($1, $2, $3, $4::jsonb, $5)
+                f"""
+                INSERT INTO provider_models(provider, upstream_model_id, model_id, extra_config, enabled, cost_multiplier)
+                VALUES($1, $2, $3, $4::jsonb, $5, $6)
                 ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
                     model_id=EXCLUDED.model_id,
-                    extra_config=EXCLUDED.extra_config
+                    extra_config=EXCLUDED.extra_config{set_clause}
                 """,
                 provider,
                 upstream_model_id,
                 model_id,
                 cls._dumps(extra_config or {}),
                 True if enabled is None else bool(enabled),
+                cls._coerce_cost_multiplier(cost_multiplier),
             )
 
     @classmethod
@@ -9033,6 +9091,32 @@ class PostgresClient:
             result = await conn.execute(
                 "DELETE FROM provider_models WHERE provider=$1 AND upstream_model_id=$2",
                 provider, upstream_model_id,
+            )
+        return result.endswith("1")
+
+    @classmethod
+    async def update_provider_model_cost_multiplier(
+        cls,
+        provider: str,
+        upstream_model_id: str,
+        cost_multiplier: float | None,
+    ) -> bool:
+        """只更新单行的倍率列（定时同步刷新已入库行用，不碰 extra_config / model_id / enabled）。
+
+        返回是否真的命中一行。行不存在时静默返回 False——定时同步可能与手删竞态。
+        """
+        if not cls.pool:
+            return False
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE provider_models
+                   SET cost_multiplier = $3
+                 WHERE provider = $1 AND upstream_model_id = $2
+                """,
+                provider,
+                upstream_model_id,
+                cls._coerce_cost_multiplier(cost_multiplier),
             )
         return result.endswith("1")
 
@@ -9062,7 +9146,8 @@ class PostgresClient:
                 row['upstream_model_id'],
                 row['model_id'],
                 tuple(sorted(extra_config.items())),
-                row.get('enabled', True)
+                row.get('enabled', True),
+                row.get('cost_multiplier'),
             )
 
         existing_normalized = {normalize_row(row) for row in existing_rows}
@@ -9077,18 +9162,20 @@ class PostgresClient:
                 for payload in payloads:
                     await conn.execute(
                         """
-                        INSERT INTO provider_models(provider, upstream_model_id, model_id, extra_config, enabled)
-                        VALUES($1, $2, $3, $4::jsonb, $5)
+                        INSERT INTO provider_models(provider, upstream_model_id, model_id, extra_config, enabled, cost_multiplier)
+                        VALUES($1, $2, $3, $4::jsonb, $5, $6)
                         ON CONFLICT(provider, upstream_model_id) DO UPDATE SET
                             model_id=EXCLUDED.model_id,
                             extra_config=EXCLUDED.extra_config,
-                            enabled=EXCLUDED.enabled
+                            enabled=EXCLUDED.enabled,
+                            cost_multiplier=EXCLUDED.cost_multiplier
                         """,
                         provider,
                         payload["upstream_model_id"],
                         payload["model_id"],
                         cls._dumps(payload["extra_config"]),
                         payload.get("enabled", True),
+                        payload.get("cost_multiplier"),
                     )
                 # Bump models_updated_at timestamp since we made actual changes
                 await conn.execute(

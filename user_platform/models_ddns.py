@@ -81,7 +81,9 @@ class DdnsRecord(Model):
     proxy = fields.CharField(max_length=512, null=True)
 
     # Domain targets + provider write options (no secrets here):
-    #   {domain, names: [], proxied?, comment?}   (proxied/comment: cloudflare)
+    #   {domain, names: [], types?: ["A","AAAA"], proxied?, comment?}
+    #   types: which DNS families to publish (A=IPv4 / AAAA=IPv6); missing → both.
+    #   (proxied/comment: cloudflare / marker-only)
     config = fields.JSONField(default=dict)
 
     interval_seconds = fields.IntField(default=120)

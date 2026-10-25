@@ -51,29 +51,40 @@ def _make_pool(models, provider=None):
 
 def _patch_refresh(monkeypatch, pool, provider_rows):
     """挂假 PostgresClient 与池；返回 upserts/deletes 记录列表。"""
-    upserts, deletes = [], []
+    upserts, deletes, mult_updates = [], [], []
 
     async def list_provider_models(cls, provider=None):
         return list(provider_rows)
 
-    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, enabled=None):
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, enabled=None,
+                                    cost_multiplier=None, cost_multiplier_set=False):
         upserts.append({
             "provider": provider,
             "upstream_model_id": upstream_model_id,
             "model_id": model_id,
             "extra_config": extra_config,
+            "cost_multiplier": cost_multiplier if cost_multiplier_set else None,
         })
         provider_rows.append({
             "provider": provider,
             "upstream_model_id": upstream_model_id,
             "model_id": model_id,
             "extra_config": extra_config or {},
+            "cost_multiplier": cost_multiplier if cost_multiplier_set else None,
         })
 
     async def delete_provider_model(cls, provider, upstream_model_id):
         deletes.append((provider, upstream_model_id))
         provider_rows[:] = [r for r in provider_rows if r["upstream_model_id"] != upstream_model_id]
         return True
+
+    async def update_provider_model_cost_multiplier(cls, provider, upstream_model_id, cost_multiplier):
+        mult_updates.append((provider, upstream_model_id, cost_multiplier))
+        for r in provider_rows:
+            if r["upstream_model_id"] == upstream_model_id:
+                r["cost_multiplier"] = cost_multiplier
+                return True
+        return False
 
     async def rebuild_model_response_cache(cls):
         return None
@@ -84,6 +95,7 @@ def _patch_refresh(monkeypatch, pool, provider_rows):
     monkeypatch.setattr(rate_limiter.PostgresClient, "list_provider_models", classmethod(list_provider_models))
     monkeypatch.setattr(rate_limiter.PostgresClient, "upsert_provider_model", classmethod(upsert_provider_model))
     monkeypatch.setattr(rate_limiter.PostgresClient, "delete_provider_model", classmethod(delete_provider_model))
+    monkeypatch.setattr(rate_limiter.PostgresClient, "update_provider_model_cost_multiplier", classmethod(update_provider_model_cost_multiplier))
     monkeypatch.setattr(ModelClientPool, "rebuild_model_response_cache", classmethod(rebuild_model_response_cache))
     return upserts, deletes
 

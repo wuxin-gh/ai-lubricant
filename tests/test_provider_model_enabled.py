@@ -129,7 +129,7 @@ def test_refresh_models_update_preserves_extra_config(monkeypatch):
     async def list_provider_models(cls, provider=None):
         return list(provider_rows)
 
-    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None):
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, **kwargs):
         upserts.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id, "extra_config": extra_config})
         provider_rows.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id})
 

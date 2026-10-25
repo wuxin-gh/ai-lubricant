@@ -255,6 +255,15 @@ async def acquire_ip(record: Any) -> tuple[str | None, str | None]:
 # ── reconciliation plan (provider-agnostic, pure) ─────────────────────────
 
 
+# The DNS families the planner can publish, and the address each draws from.
+# Extend this map (and ``ddns_service.RECORD_TYPES``) to support a new
+# IP-valued record type; the reconcile key is (sub-domain, type) throughout, so
+# a record's identity already carries the type — adding one is a whitelist edit,
+# not a logic change.
+_FAMILY_ADDR = (("A", "ipv4"), ("AAAA", "ipv6"))
+_DEFAULT_TYPES = tuple(t for t, _ in _FAMILY_ADDR)
+
+
 def plan_reconcile(
     existing: list[dict],
     *,
@@ -263,10 +272,11 @@ def plan_reconcile(
     ipv4: str | None,
     ipv6: str | None,
     comment: str | None,
+    types: list[str] | None = None,
 ) -> list[dict]:
     """Compute the change list that makes the provider's records match this
     record's configuration exactly — the invariant is **(domain + comment) must
-    equal this record's config**.
+    equal this record's config**, and only for the **selected DNS types**.
 
     ``existing`` is the provider's raw A/AAAA records for ``domain``, each row a
     dict with **relative** keys: ``name`` (RR / sub-domain), ``type``, ``value``
@@ -285,6 +295,17 @@ def plan_reconcile(
       list are adopted and pointed at the current IP). Duplicates beyond the
       first per key are deleted; sub-domains outside ``names`` are never touched.
 
+    ``types`` is the record's DNS-type whitelist (subset of ``A``/``AAAA``;
+    ``None`` → both, so pre-``types`` records keep managing both families). It
+    is the fix for "added an A, next sync also added an AAAA": a family is only
+    *published* when it is selected **and** an address for it resolved this run.
+    A selected family whose address is missing this run is left completely
+    alone (a transient IPv6 probe failure must not delete the AAAA we made
+    earlier). A **deselected** family is out of scope: in marker mode its marked
+    records are deleted (turning AAAA off cleans up the AAAA we created), while
+    in takeover mode nothing outside the selected set is touched (consistent
+    with "sub-domains outside ``names`` are never touched").
+
     Returns ``{action, record, type, ip, id?}`` actions, action ∈ ``updated`` /
     ``added`` / ``deleted`` / ``adopted`` (``id`` present for every action except
     ``added``). ``adopted`` means the exact ``(sub, type, value)`` triple already
@@ -295,6 +316,8 @@ def plan_reconcile(
     without a provider.
     """
     names_set = set(names)
+    selected = {t for t in (types or _DEFAULT_TYPES)}
+    addrs = {"A": ipv4, "AAAA": ipv6}
 
     def _sub(row: dict) -> str:
         # DNS names are case-insensitive; providers may echo back a differently
@@ -315,7 +338,7 @@ def plan_reconcile(
     present: dict[tuple[str, str, str], dict] = {}
     for row in existing:
         ip_type = str(row.get("type") or "")
-        if ip_type not in ("A", "AAAA"):
+        if ip_type not in _DEFAULT_TYPES:
             continue
         present.setdefault((_sub(row), ip_type, _value(row)), row)
 
@@ -324,7 +347,7 @@ def plan_reconcile(
     groups: dict[tuple[str, str], list[dict]] = {}
     for row in existing:
         ip_type = str(row.get("type") or "")
-        if ip_type not in ("A", "AAAA"):
+        if ip_type not in _DEFAULT_TYPES:
             continue
         sub = _sub(row)
         if comment:
@@ -336,22 +359,30 @@ def plan_reconcile(
 
     desired: dict[tuple[str, str], str] = {}
     for sub in names:
-        if ipv4:
-            desired[(sub, "A")] = ipv4
-        if ipv6:
-            desired[(sub, "AAAA")] = ipv6
+        for ip_type, _ in _FAMILY_ADDR:
+            if ip_type in selected and addrs.get(ip_type):
+                desired[(sub, ip_type)] = addrs[ip_type]
 
-    # Families with no address this run are left completely alone: a transient
-    # IPv6 probe failure must not delete the marked AAAA records we made earlier.
+    # Families we should be publishing this run: selected AND an address
+    # resolved. A selected family with no address is left alone below.
     active_types = {t for (_, t) in desired}
 
     plan: list[dict] = []
-    # Delete: keys not desired (stale leftovers), plus every duplicate beyond the
-    # first per desired key (collapse to exactly one record).
+    # Delete: a deselected family (marker mode only — clean up what we made),
+    # keys not desired (stale leftovers / sub removed from the list), plus every
+    # duplicate beyond the first per desired key (collapse to exactly one).
     for key, rows in groups.items():
-        if key[1] not in active_types:
-            continue
         sub, ip_type = key
+        if ip_type not in selected:
+            # Deselected family. Marker mode: these are platform leftovers →
+            # delete. Takeover mode: out of scope → never touch.
+            if comment:
+                for row in rows:
+                    plan.append({"action": "deleted", "record": sub, "type": ip_type,
+                                 "ip": _value(row), "id": str(row.get("id") or "")})
+            continue
+        if ip_type not in active_types:
+            continue  # selected but no address this run → leave the family alone
         if key in desired:
             for extra in rows[1:]:
                 plan.append({"action": "deleted", "record": sub, "type": ip_type,
@@ -396,6 +427,8 @@ class CloudflareProvider:
         self.api_token = str(config.get("api_token") or "")
         self.domain = str(config.get("domain") or "")
         self.names = list(config.get("names") or [])
+        # Selected DNS types (A/AAAA). Missing → both (pre-types records).
+        self.types = list(config.get("types") or _DEFAULT_TYPES)
         self.proxied = bool(config.get("proxied", False))
         # The managed marker. Empty = takeover mode (adopt every A/AAAA under
         # the listed sub-domains); no implicit "ddns" default, or the marker and
@@ -461,7 +494,7 @@ class CloudflareProvider:
             ]
             plan = plan_reconcile(
                 existing, domain=self.domain, names=self.names,
-                ipv4=ipv4, ipv6=ipv6, comment=self.comment or None,
+                ipv4=ipv4, ipv6=ipv6, comment=self.comment or None, types=self.types,
             )
             changes: list[dict] = []
             for action in plan:
@@ -519,6 +552,8 @@ class AliyunProvider:
         self.config = config
         self.domain = str(config.get("domain") or "")
         self.names = list(config.get("names") or [])
+        # Selected DNS types (A/AAAA). Missing → both (pre-types records).
+        self.types = list(config.get("types") or _DEFAULT_TYPES)
         # Managed marker (== remark on the record). Empty = takeover mode.
         self.comment = str(config.get("comment") or "").strip()
 
@@ -596,7 +631,7 @@ class AliyunProvider:
         by_id = {r["id"]: r for r in existing}
         plan = plan_reconcile(
             existing, domain=self.domain, names=self.names,
-            ipv4=ipv4, ipv6=ipv6, comment=self.comment or None,
+            ipv4=ipv4, ipv6=ipv6, comment=self.comment or None, types=self.types,
         )
 
         changes: list[dict] = []
@@ -652,12 +687,13 @@ class AliyunProvider:
         # Marker maintenance sweep: platform records (marked) whose remark
         # drifted from the configured comment — e.g. the comment was edited —
         # are re-marked even when their value needed no change. Takeover mode
-        # (no comment) never marks.
+        # (no comment) never marks. Selected types only: a deselected family's
+        # records were deleted by the plan above, so re-marking them would
+        # target a record that no longer exists.
         if self.comment:
             names_set = set(self.names)
-            active_types = {"A"} if ipv4 else set()
-            if ipv6:
-                active_types.add("AAAA")
+            addrs = {"A": ipv4, "AAAA": ipv6}
+            active_types = {t for t in self.types if addrs.get(t)}
             for row in existing:
                 if row["type"] not in active_types or row["name"] not in names_set:
                     continue

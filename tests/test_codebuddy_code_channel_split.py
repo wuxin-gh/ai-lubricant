@@ -764,7 +764,7 @@ def test_ensure_head_system_injected_when_missing(variant):
 
 def test_cn_fetch_models_extracts_desc_and_multiplier(variant):
     """console 模型项的 descriptionZh/descriptionEn 与 credits（"x0.29"/"x0.00 credits"）
-    要提成行顶层 _model_desc/_cost_multiplier（管理端「其他信息」列）；
+    要提成行顶层 _model_desc/cost_multiplier（管理端「其他信息」列）；
     auto 这类无固定倍率的模型 credits 缺失 → 只塞说明。"""
     if variant["channel"] != "codebuddy-cn-test":
         pytest.skip("动态模型列表仅 CN 版（现网 intl_v2 血统）")
@@ -793,9 +793,9 @@ def test_cn_fetch_models_extracts_desc_and_multiplier(variant):
     models = asyncio.run(cls.fetch_models(p))
     by_id = {m["id"]: m for m in models}
     assert by_id["hy4-preview"]["_model_desc"] == "混元思考模型，具有增强的推理能力"
-    assert by_id["hy4-preview"]["_cost_multiplier"] == 0.29
+    assert by_id["hy4-preview"]["cost_multiplier"] == 0.29
     assert by_id["auto"]["_model_desc"] == "平衡效果与速度。自动为每个任务匹配最优模型"
-    assert "_cost_multiplier" not in by_id["auto"]
+    assert "cost_multiplier" not in by_id["auto"]
 
 
 def test_cn_declares_model_info_columns(variant):
@@ -807,4 +807,4 @@ def test_cn_declares_model_info_columns(variant):
     schema = cls.account_schema()
     cols = {c["key"]: c for c in schema.get("model_info_columns", [])}
     assert "_model_desc" in cols
-    assert cols["_cost_multiplier"]["format"] == "multiplier"
+    assert cols["cost_multiplier"]["format"] == "multiplier"

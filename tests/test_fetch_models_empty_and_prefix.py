@@ -277,7 +277,7 @@ def test_refresh_models_strips_prefix_only_on_add_not_update(monkeypatch):
     async def list_provider_models(cls, provider=None):
         return list(provider_rows)
 
-    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None):
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, **kwargs):
         upserts.append((provider, upstream_model_id, model_id))
         provider_rows.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id})
 
@@ -329,7 +329,7 @@ def _patch_refresh(monkeypatch, pool, provider_rows):
     async def list_provider_models(cls, provider=None):
         return list(provider_rows)
 
-    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None):
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, **kwargs):
         upserts.append((provider, upstream_model_id, model_id))
         provider_rows.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id})
 
@@ -493,7 +493,7 @@ def _patch_refresh_simple(monkeypatch, provider, provider_rows):
     async def list_provider_models(cls, provider=None):
         return list(provider_rows)
 
-    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None):
+    async def upsert_provider_model(cls, provider, upstream_model_id, model_id, extra_config=None, **kwargs):
         upserts.append((provider, upstream_model_id, model_id))
         provider_rows.append({"provider": provider, "upstream_model_id": upstream_model_id, "model_id": model_id})
 

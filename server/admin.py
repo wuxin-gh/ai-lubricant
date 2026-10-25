@@ -7074,11 +7074,15 @@ async def preview_custom_provider_upstream_models(data: dict, token: str = Heade
         upstream_id = (model.get("id") or "").strip()
         if not upstream_id:
             continue
-        upstream_models.append({
+        # 积分倍率独立列：spec 顶层 _cost_multiplier 提为行顶层 cost_multiplier
+        # （非下划线键），前端按「上游声明才覆盖」落 provider_models.cost_multiplier。
+        # 取值口径与 rate_limiter.ModelClientPool._cost_multiplier_from_row 同一份定义。
+        preview_multiplier = ModelClientPool._cost_multiplier_from_row(model)
+        row = {
             "upstream_model_id": upstream_id,
             "model_id": upstream_id,
             "name": model.get("name") or upstream_id,
-            # 展示键（spec 在模型条目顶层带的下划线键，如 _cost_multiplier/_model_desc）：
+            # 展示键（spec 在模型条目顶层带的下划线键，如 _model_desc/_cost_multiplier）：
             # 原样透传，前端落库写进 extra_config 快照，模型 tab「其他信息」列按
             # account_schema.model_info_columns 声明取用。只放标量，与
             # rate_limiter._build_upstream_model_rows 同一口径。
@@ -7086,7 +7090,10 @@ async def preview_custom_provider_upstream_models(data: dict, token: str = Heade
                if isinstance(k, str) and k.startswith("_")
                and isinstance(v, (str, int, float, bool))},
             "raw": model.get("raw"),
-        })
+        }
+        if preview_multiplier is not None:
+            row["cost_multiplier"] = preview_multiplier
+        upstream_models.append(row)
     return {"ok": True, "provider": data.get("name") or "custom-preview", "upstream_models": upstream_models, "models": upstream_models}
 
 
@@ -7399,11 +7406,15 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
         model_id = (item.get("model_id") or "").strip() or upstream_id
         # 行级启用开关：缺省视为启用（旧客户端不带该字段），显式 false 才停用。
         enabled = item.get("enabled")
+        # 积分倍率独立列：整覆盖语义，前端每行都带（没有 = 空 → 写 NULL）。
+        # 前端手填框清空同样走 null，不用 sentinel。
+        cost_multiplier = item.get("cost_multiplier")
         rows.append({
             "upstream_model_id": upstream_id,
             "model_id": model_id,
             "extra_config": item.get("extra_config") if isinstance(item.get("extra_config"), dict) else {},
             "enabled": True if enabled is None else bool(enabled),
+            "cost_multiplier": PostgresClient._coerce_cost_multiplier(cost_multiplier),
         })
     await PostgresClient.bulk_replace_provider_models(name, rows)
     await _reload_provider_models_local(name)
@@ -7414,9 +7425,10 @@ async def replace_provider_models_endpoint(name: str, data: dict, authorization:
 
 @router.post("/providers/{name}/models")
 async def upsert_provider_model_endpoint(name: str, data: dict, authorization: Optional[str] = Header(None)):
-    """新增或重命名单行。body: {upstream_model_id, model_id?, enabled?}
+    """新增或重命名单行。body: {upstream_model_id, model_id?, enabled?, extra_config?, cost_multiplier?}
 
     enabled 不传时沿用库内现状（新行默认启用）——定时同步/改名路径不该重置开关。
+    cost_multiplier 同理：不传 = 不动已有行的倍率；传 null = 显式清空（手填框清空）。
     """
     await _require_admin(authorization)
     upstream_id = (data.get("upstream_model_id") or "").strip()
@@ -7424,12 +7436,17 @@ async def upsert_provider_model_endpoint(name: str, data: dict, authorization: O
         raise HTTPException(status_code=400, detail="upstream_model_id 必填")
     model_id = (data.get("model_id") or "").strip() or upstream_id
     enabled = data.get("enabled")
+    kwargs = {}
+    if "cost_multiplier" in data:
+        kwargs["cost_multiplier"] = PostgresClient._coerce_cost_multiplier(data.get("cost_multiplier"))
+        kwargs["cost_multiplier_set"] = True
     await PostgresClient.upsert_provider_model(
         name,
         upstream_id,
         model_id,
         extra_config=data.get("extra_config") if isinstance(data.get("extra_config"), dict) else {},
         enabled=None if enabled is None else bool(enabled),
+        **kwargs,
     )
     await PostgresClient.touch_provider_models_updated_at(name)
     await _reload_provider_models_local(name)

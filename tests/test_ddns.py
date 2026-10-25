@@ -127,6 +127,36 @@ def test_validate_requires_names():
         )
 
 
+def test_validate_types_defaults_to_both():
+    # Records created before ``types`` existed keep managing both families.
+    _, _, config = svc.validate_record_shape(
+        provider="aliyun", ip_source="server", node_id=None, proxy=None,
+        config=_target("aliyun"),
+    )
+    assert config["types"] == ["A", "AAAA"]
+
+
+def test_validate_types_normalizes_upper_and_dedupes():
+    _, _, config = svc.validate_record_shape(
+        provider="aliyun", ip_source="server", node_id=None, proxy=None,
+        config=_target("aliyun", types=["aaaa", "A", "a", "AAAA", "A"]),
+    )
+    assert config["types"] == ["A", "AAAA"]
+
+
+def test_validate_types_rejects_unknown_and_empty():
+    with pytest.raises(svc.DdnsServiceError):
+        svc.validate_record_shape(
+            provider="aliyun", ip_source="server", node_id=None, proxy=None,
+            config=_target("aliyun", types=["CNAME"]),
+        )
+    with pytest.raises(svc.DdnsServiceError):
+        svc.validate_record_shape(
+            provider="aliyun", ip_source="server", node_id=None, proxy=None,
+            config=_target("aliyun", types=[]),
+        )
+
+
 def test_validate_proxy_url_shape():
     _, proxy, _ = svc.validate_record_shape(
         provider="cloudflare", ip_source="server", node_id=None,
@@ -493,6 +523,100 @@ def test_plan_noop_when_everything_matches():
     assert plan == [], plan
 
 
+# ── types (DNS family selection) ──────────────────────────────────────────
+
+
+def test_plan_types_a_only_never_adds_aaaa():
+    """Regression for "added an IPv4, next sync also added an IPv6": a record
+    limited to type A must not publish an AAAA even when an IPv6 resolved."""
+    existing = [_row("1", "www", "A", "9.9.9.9", remark="ddns")]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=["A"],
+    )
+    # The A is updated to the new IP; no AAAA action at all.
+    assert [(p["action"], p["record"], p["type"]) for p in plan] == [("updated", "www", "A")], plan
+
+
+def test_plan_types_aaaa_only_never_adds_a():
+    existing = []
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=["AAAA"],
+    )
+    assert [(p["action"], p["record"], p["type"]) for p in plan] == [("added", "www", "AAAA")], plan
+
+
+def test_plan_types_both_publishes_both():
+    plan = sync.plan_reconcile(
+        [], domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=["A", "AAAA"],
+    )
+    assert {(p["type"], p["action"]) for p in plan} == {("A", "added"), ("AAAA", "added")}
+
+
+def test_plan_types_missing_defaults_to_both():
+    # Pre-types records (no ``types`` key) keep managing both families.
+    plan = sync.plan_reconcile(
+        [], domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=None,
+    )
+    assert {(p["type"]) for p in plan} == {"A", "AAAA"}
+
+
+def test_plan_types_a_only_leaves_existing_aaaa_alone():
+    # types narrowed A-only AFTER an AAAA was created: the AAAA is out of scope.
+    # Marker mode → deleted (platform leftover cleanup); no add/update for it.
+    existing = [
+        _row("1", "www", "A", "8.8.8.8", remark="ddns"),
+        _row("2", "www", "AAAA", "::1", remark="ddns"),
+    ]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=["A"],
+    )
+    actions = [(p["action"], p["type"], p["id"]) for p in plan]
+    assert ("deleted", "AAAA", "2") in actions, plan
+    assert not any(t == "AAAA" and a != "deleted" for a, t, _ in actions)
+
+
+def test_plan_types_takeover_never_touches_deselected_family():
+    # Takeover mode treats a deselected family as out of scope (consistent with
+    # "sub-domains outside names are never touched") — user AAAA records stay.
+    existing = [
+        _row("1", "www", "A", "9.9.9.9"),
+        _row("2", "www", "AAAA", "::1"),
+    ]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment=None, types=["A"],
+    )
+    assert [(p["action"], p["record"], p["type"]) for p in plan] == [("updated", "www", "A")], plan
+
+
+def test_plan_types_deselected_family_not_adopted_even_if_identical():
+    # The AAAA matches what we'd publish, but the record is A-only: adopting
+    # (stamping the marker) would drag it back under management. The A is still
+    # added (it doesn't exist); the AAAA is neither adopted nor updated.
+    existing = [_row("1", "www", "AAAA", "::1", remark=None)]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4="8.8.8.8", ipv6="::1", comment="ddns", types=["A"],
+    )
+    assert [(p["action"], p["record"], p["type"]) for p in plan] == [("added", "www", "A")], plan
+
+
+def test_plan_types_a_only_transients_still_protected():
+    # A-only record whose IPv4 probe failed this run: nothing to publish, and
+    # the family protection (leave-alone) applies as before.
+    existing = [_row("1", "www", "A", "9.9.9.9", remark="ddns")]
+    plan = sync.plan_reconcile(
+        existing, domain="example.com", names=["www"],
+        ipv4=None, ipv6="::1", comment="ddns", types=["A"],
+    )
+    assert plan == [], plan
+
+
 # ── cloudflare provider ───────────────────────────────────────────────────
 
 
@@ -779,6 +903,34 @@ async def test_aliyun_refreshes_remark_when_comment_changed(monkeypatch):
     assert changes == []
     remarks = [c for c in calls if "Remark" in c]
     assert len(remarks) == 1 and remarks[0]["Remark"] == "newmark" and remarks[0]["RecordId"] == "100"
+
+
+@pytest.mark.asyncio
+async def test_aliyun_types_a_only_skips_aaaa_writes(monkeypatch):
+    """End-to-end through the aliyun provider: types=["A"] must publish no AAAA
+    even though an IPv6 was probed — the original bug at the provider level."""
+    _install_fake_alidns(monkeypatch)
+    prov = sync.AliyunProvider(
+        {"domain": "example.com", "names": ["www"],
+         "access_key_id": "id", "access_key_secret": "sec", "region_id": "cn-hangzhou",
+         "comment": "ddns", "types": ["A"]}
+    )
+    describe = {"DomainRecords": {"Record": [
+        {"RecordId": "100", "RR": "www", "Type": "A", "Value": "9.9.9.9", "Remark": "ddns"},
+    ]}}
+    monkeypatch.setattr(prov, "_build_client", lambda cfg: object(), raising=False)
+    calls: list[dict] = []
+
+    def fake_do(client, request):
+        calls.append(request.fields)
+        return describe if len(calls) == 1 else {}
+    monkeypatch.setattr(prov, "_do", fake_do)
+
+    changes = await prov.sync(ipv4="8.8.8.8", ipv6="::1")
+    assert [(c["action"], c["type"]) for c in changes] == [("updated", "A")]
+    writes = [c for c in calls if "Value" in c]
+    assert all(c.get("Type") == "A" for c in writes), calls
+    assert len(writes) == 1, "only the stale A is rewritten; no AAAA call at all"
 
 
 # ── scheduler + two-level service (sqlite) ───────────────────────────────
