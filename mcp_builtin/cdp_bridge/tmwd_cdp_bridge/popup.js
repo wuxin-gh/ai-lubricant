@@ -1334,7 +1334,13 @@ function renderTotpList() {
   });
   list.replaceChildren();
   if (!rows.length) {
-    renderTotpMessage(keyword ? '没有匹配的记录。' : totpEmptyText());
+    // 有坏行但被过滤掉 → 显示坏行提示
+    const badRows = totpEntries.filter(e => e.error === 'decryption_failed');
+    if (badRows.length && !keyword) {
+      renderTotpMessage(`有 ${badRows.length} 条记录密钥无法解密，请重新扫码`);
+    } else {
+      renderTotpMessage(keyword ? '没有匹配的记录。' : totpEmptyText());
+    }
     return;
   }
   for (const entry of rows) list.appendChild(buildTotpRow(entry));
@@ -1379,7 +1385,13 @@ function buildTotpRow(entry) {
   row.appendChild(buildTotpMeta(entry));
 
   const code = document.createElement('div'); code.className = 'code';
-  code.textContent = entry.code ? formatTotpCode(entry.code, entry.digits) : '······';
+  if (entry.error === 'decryption_failed') {
+    code.textContent = '无法解密';
+    code.title = '服务端密钥已变更或此条密文损坏，请删除后重新扫码添加';
+    code.classList.add('totp-code-bad');
+  } else {
+    code.textContent = entry.code ? formatTotpCode(entry.code, entry.digits) : '······';
+  }
   row.appendChild(code);
 
   const ring = document.createElement('div'); ring.className = 'ring';

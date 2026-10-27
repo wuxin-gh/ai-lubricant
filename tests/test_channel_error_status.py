@@ -55,8 +55,12 @@ def _pool_with(clients) -> ProviderPool:
 
 # ==================== 异常自身契约 ====================
 
-def test_credential_invalid_defaults_no_expiry_and_400():
-    """凭证失效默认：无到期冻结（seconds=None）+ 客户端可见 400（兼容现状）。"""
+def test_credential_invalid_defaults_condition_state():
+    """凭证失效默认：条件态（无到期）+ 客户端可见 400（兼容现状）。
+
+    2026-10-25 收敛：credential/quota 不再借冻结桶 until=None 表达，改写 _condition
+    ——只有重新授权/探测成功能清，聊天/请求成功不清。
+    """
     exc = CredentialInvalid("refresh_token 已被消耗")
     assert exc.status_code == 400
     assert exc.kind == "credential_invalid"
@@ -64,7 +68,7 @@ def test_credential_invalid_defaults_no_expiry_and_400():
     assert isinstance(exc, HTTPException)
 
 
-def test_quota_exhausted_defaults_no_expiry_and_403():
+def test_quota_exhausted_defaults_condition_state():
     exc = QuotaExhausted("每日 1000 万 token 已用完")
     assert exc.status_code == 403
     assert exc.freeze == {"seconds": None}
@@ -89,25 +93,28 @@ def test_transient_kinds_declare_no_freeze():
 
 # ==================== 异常 → 账号状态 ====================
 
-def test_credential_invalid_freezes_without_expiry():
+def test_credential_invalid_sets_condition_state():
+    """凭证失效 → 写条件态（_condition），不是冻结桶；选路剔除。"""
     c = _client()
     pool = _pool_with([c])
     result = pool.apply_channel_error(c.username, CredentialInvalid("已消耗"))
 
     assert result == "freeze"
-    assert c.is_frozen is True
-    assert c.freeze_category == "credential"
+    assert c.condition_kind == "credential"
     assert c.state() is AccountState.CREDENTIAL_INVALID
-    assert c.cooldown_remaining() == 0          # 永久冻结（无到期）
-    assert c.state() not in ROUTABLE_STATES     # 选路剔除
+    assert c.is_frozen is False                    # 条件态不是时间冻结
+    assert c.cooldown_remaining() == 0
+    assert c.state() not in ROUTABLE_STATES        # 选路剔除
+    assert c.is_blocked() is True                  # 消费类操作统一拦
 
 
-def test_quota_exhausted_freezes_without_expiry():
+def test_quota_exhausted_sets_condition_state():
     c = _client()
     pool = _pool_with([c])
     assert pool.apply_channel_error(c.username, QuotaExhausted("额度用完")) == "freeze"
-    assert c.freeze_category == "quota"
+    assert c.condition_kind == "quota"
     assert c.state() is AccountState.QUOTA_EXHAUSTED
+    assert c.is_frozen is False
     assert c.state() not in ROUTABLE_STATES
 
 
@@ -117,7 +124,7 @@ def test_temporary_freeze_uses_given_seconds_not_policy():
     pool = _pool_with([c])
     assert pool.apply_channel_error(c.username, TemporaryFreeze("风控", seconds=90)) == "freeze"
     assert c.freeze_category == "temporary"
-    assert c.state() is AccountState.COOLING
+    assert c.state() is AccountState.FROZEN
     assert 60 <= c.cooldown_remaining() <= 95    # 90s 上下（测试执行耗时）
     assert c.state() not in ROUTABLE_STATES
 
@@ -127,19 +134,33 @@ def test_temporary_freeze_without_seconds_falls_back_default():
     c = _client()
     pool = _pool_with([c])
     assert pool.apply_channel_error(c.username, TemporaryFreeze("风控")) == "freeze"
-    assert c.state() is AccountState.COOLING
+    assert c.state() is AccountState.FROZEN
     assert 0 < c.cooldown_remaining() <= 65
 
 
-def test_success_clears_credential_freeze():
-    """重新授权/请求成功后自动解冻回到可用——恢复闭环。"""
+def test_success_clears_quota_condition_not_credential():
+    """请求/签到成功清 quota 条件态与时间冻结，但**不清 credential**——
+    refresh_token 可能仍死（STS 窗口内聊天能成功不代表凭证复活）。"""
+    c = _client()
+    pool = _pool_with([c])
+    pool.apply_channel_error(c.username, QuotaExhausted("额度用完"))
+    assert c.state() is AccountState.QUOTA_EXHAUSTED
+    assert pool.clear_runtime_freeze_on_success(c.username) is True
+    assert c.state() in ROUTABLE_STATES
+
+
+def test_credential_cleared_only_by_reauth():
+    """credential 条件态只由重新授权/探测成功清（clear_credential_condition）。"""
     c = _client()
     pool = _pool_with([c])
     pool.apply_channel_error(c.username, CredentialInvalid("已消耗"))
     assert c.state() is AccountState.CREDENTIAL_INVALID
-    assert pool.clear_runtime_freeze_on_success(c.username) is True
+    # 请求成功不清 credential
+    assert pool.clear_runtime_freeze_on_success(c.username) is False
+    assert c.state() is AccountState.CREDENTIAL_INVALID
+    # 重新授权成功才清
+    assert pool.clear_credential_condition(c.username) is True
     assert c.state() in ROUTABLE_STATES
-    assert c.freeze_category == ""
 
 
 # ==================== 特殊处理不改状态 ====================
@@ -186,8 +207,9 @@ def test_explicit_model_scope_freezes_only_that_model():
     assert pool.apply_channel_error(c.username, exc) == "freeze"
     assert c.is_model_frozen("glm-5.2") is True
     assert c.is_frozen is False                    # 账号级未冻
-    assert c.state() is AccountState.MODEL_FROZEN  # 账号级仍可选，仅该模型被挡
+    assert c.state() is AccountState.AVAILABLE     # 账号级仍可选，仅该模型被挡
     assert c.state() in ROUTABLE_STATES
+    assert c.is_blocked("glm-5.2") is True
 
 
 # ==================== 回归：语义异常不得被兜底冷却二次收口 ====================
@@ -251,7 +273,7 @@ def test_credential_error_is_collected_exactly_once():
 
     kinds = [call[0] for call in pool.calls]
     assert kinds == ["apply_channel_error"], f"收口序列不该有第二次动作：{pool.calls}"
-    assert c.freeze_category == "credential"
+    assert c.condition_kind == "credential"
     assert c.state() is AccountState.CREDENTIAL_INVALID
     assert c.cooldown_remaining() == 0, "凭证失效应无到期，不该被改成兜底冷却"
     assert c.state() not in ROUTABLE_STATES
@@ -263,7 +285,7 @@ def test_quota_error_is_collected_exactly_once():
     _record(pool, QuotaExhausted("额度已用完"))
 
     assert [call[0] for call in pool.calls] == ["apply_channel_error"]
-    assert c.freeze_category == "quota"
+    assert c.condition_kind == "quota"
     assert c.state() is AccountState.QUOTA_EXHAUSTED
     assert c.cooldown_remaining() == 0
 

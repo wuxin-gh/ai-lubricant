@@ -22,6 +22,10 @@ from __future__ import annotations
 from . import api, mcp, methods
 from . import gen_methods  # noqa: F401 — 门①②/进度方法（testpoint.confirm/proposal.list/genrun.get）
 from . import taskflow_methods  # noqa: F401 — 任务层 + 评论域（taskrun.* / comment.*，26 号文）
+# 知识库维度（kb）：kb.* 方法，import 期注册。放在 api 之后与 gen/taskflow 同槽
+# （三者均晚于 mcp_server 的 _METHOD_COUNT 计算 → 文案数字少算，既有行为；
+# tools/list 实际返回不受影响）。不写"必须在 api 前"——那会与实际位置矛盾。
+from kb import methods as _kb_methods  # noqa: F401
 from .mcp import PROTOCOL_VERSION, call_tool, list_tools, server_info
 from .methods import (
     METHOD_KINDS,

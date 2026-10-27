@@ -368,8 +368,13 @@ class LimitManager:
         if not is_test:
             if account_client.disabled:
                 return LimitDecision(False, "account_disabled", details={"message": account_client.disable_reason or "account disabled"})
+            # 条件态（credential/quota）：无到期，等重新授权/签到，不带 retry_after。
+            condition = getattr(account_client, "condition_kind", "")
+            if condition:
+                return LimitDecision(False, "account_frozen",
+                                     details={"condition": condition, "message": getattr(account_client, "condition_reason", "") or condition})
             if account_client.is_frozen:
-                # 账号级冻结：临时冷却带 retry_after，永久冻结不带。
+                # 账号级时间冻结：临时冷却带 retry_after，无到期点（永久）不带。
                 remaining = account_client.cooldown_remaining(now)
                 if remaining > 0:
                     return LimitDecision(False, "account_cooldown", remaining)

@@ -67,3 +67,9 @@ bcrypt>=4.0
 PyJWT[crypto]>=2.8
 # 需求文档导入：.docx → 富文本正文（testing_platform/surface/requirement_import.py）。
 python-docx>=1.1.0
+# 知识库文档上传：.xlsx → 逐行文本（kb/upload.py）。CSV 走标准库。
+openpyxl>=3.1.2
+# LangGraph 工作流底座（Spike-B）：循环 / 断点续跑 / 人在环。
+# 与既有 agent/workflow.py（无环 DAG 引擎）并存，只给 graph_workflow.py 用。
+langgraph==1.2.17
+langgraph-checkpoint-postgres==3.2.0

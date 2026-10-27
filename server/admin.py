@@ -809,11 +809,33 @@ async def _run_account_action_once(name: str, action_id: str, account: dict,
                 cleared = pool.clear_runtime_freeze_on_success(username)
                 if cleared:
                     logger.info(f"[account-action] {name}/{username} 签到成功，已解除冻结")
+        # 刷新账号信息成功 = 重新换出新凭证：凭证失效条件态在此清除（唯一合法清点之一）。
+        # 签到/额度同步成功只清 quota（上面 clear_runtime_freeze_on_success 已含），
+        # 不在此误清 credential（refresh_token 可能仍死，只有真正换票成功才算复活）。
+        if action_id == "refresh_auth" and ok:
+            pool = ModelClientPool.get_provider_pool(name)
+            if pool is not None and hasattr(pool, "clear_credential_condition"):
+                if pool.clear_credential_condition(username):
+                    logger.info(f"[account-action] {name}/{username} 刷新账号信息成功，已清除凭证失效态")
     except HTTPException as exc:
         error, status = str(exc.detail), exc.status_code
         # 留痕：手动触发会把 error 回给前端，但**调度路径**没人看返回值——不打日志
         # 就等于静默失败（2026-09-30 排查 loomy 额度不显示时，整轮失败在日志里零痕迹）。
         logger.warning(f"[account-action] {name}/{username} {action_id} 失败：HTTP {status} {error[:300]}")
+        # 动作失败也写账号状态（与聊天请求同权）：spec 抛的语义异常按类型收口，
+        # 凭证失效/额度耗尽即落账号状态——否则「签到失败」只留一条日志，账号纹丝不动，
+        # 死号下一轮还被调度继续烧票（CodeArts 单次有效 refresh_token 的实网教训）。
+        from providers.base import ChannelError, normalize_upstream_http_error
+        pool = ModelClientPool.get_provider_pool(name)
+        if pool is not None:
+            if isinstance(exc, ChannelError):
+                pool.apply_channel_error(username, exc)
+        # 管理端状态码归一：**非语义异常**的 401/403 归一成 404（前端拦截器见 401 就
+        # 清 token 跳登录页，会把管理员踢出控制台）。ChannelError 不归一——它们有平台
+        # 自己的语义状态码，且 apply_channel_error 已按类型处理。
+        if not isinstance(exc, ChannelError) and status in (401, 403):
+            normalized = normalize_upstream_http_error(status, error)
+            error, status = str(normalized.detail), normalized.status_code
     except Exception as exc:  # noqa: BLE001 - 调度/手动都不该让一个账号的异常炸掉整轮
         error = f"{type(exc).__name__}: {exc}"
         logger.warning(f"[account-action] {name}/{username} {action_id} 异常：{error[:300]}")
@@ -957,6 +979,14 @@ async def _account_action_loop():
                         uname = (account.get("username") or "").strip()
                         if not uname or (scope and uname not in scope):
                             continue
+                        # 操作门控（自动调度路径）：消费类动作（签到/同步额度）在凭证失效态跳过——
+                        # refresh_token 已死，先换票必然失败、还烧号；唯一恢复出口是 refresh_auth。
+                        # quota_exhausted / frozen / cooling 都放行（凭证是好的，签到能成还能解冻）。
+                        if action_id != "refresh_auth":
+                            client = next((c for c in pool.clients if c.username == uname), None) if pool else None
+                            if client is not None and client.state() is AccountState.CREDENTIAL_INVALID:
+                                logger.info(f"[account-action] {name}/{uname} {action_id} 跳过：账号凭证失效")
+                                continue
                         key = (name, uname, action_id)
                         if key in _account_action_pending:
                             continue
@@ -1941,13 +1971,18 @@ async def _init_pool_and_refresh_models(pool):
     await ModelClientPool.refresh_models()
 
 
-async def _refresh_models_after_account_init(provider, client):
+async def _refresh_models_after_account_init(provider, client, pool=None):
     now = time.time()
     try:
-        await provider.init_auth(True)
-        client.auth_ok = True
-        client.auth_checked_at = now
-        client.auth_error = ""
+        # 保存后拉模型顺带 init：有池就走 recheck_auth 统一收口（成功清 credential 条件态、
+        # ChannelError 收口写状态），无池（测试桩/未挂渠道）退回裸 init_auth。
+        if pool is not None:
+            ok = await pool.recheck_auth(client)
+        else:
+            ok = bool(await provider.init_auth(True))
+            client.auth_ok = ok
+            client.auth_checked_at = now
+            client.auth_error = "" if ok else "初始化返回失败"
         await ModelClientPool.refresh_models()
     except Exception as e:
         client.auth_ok = False
@@ -2271,6 +2306,11 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
             provider.api_key = resolved
             creds_changed = True
 
+        # 凭证变化 = 新凭证已确认有效，清 credential 条件态（凭证失效翻回正常）。
+        # 只清 credential，不碰冻结/quota（冻结到期自动清，quota 需签到/请求成功才清）。
+        if creds_changed:
+            pool.clear_credential_condition(client.username)
+
     # ---- 账号级限额：改阈值，不动运行态窗口 ----
     # RPM/TPM/并发仍支持账号级覆盖；RPD 已收敛到渠道级策略 account_rpd。
     # 兜底链必须含 limit_policy（与建池同源），否则 60s 对账会把限流策略里的
@@ -2314,7 +2354,7 @@ def _apply_account_update_in_place(pool, client, runtime_acc: dict, rpm: int,
     # 凭据变了才重新认证；否则保留 auth 缓存/冷却/统计/in_flight。
     channel_enabled = getattr(pool.channel, "enabled", True) if pool.channel is not None else True
     if creds_changed and channel_enabled and not client.disabled:
-        asyncio.create_task(_refresh_models_after_account_init(provider, client))
+        asyncio.create_task(_refresh_models_after_account_init(provider, client, pool))
 
 
 def _reload_account_into_pool(provider_name: str, acc: dict, rpm: int, extra: dict,
@@ -3377,14 +3417,14 @@ async def update_system_config(debug: bool = False, token: str = Header(None, al
 def _clean_test_types(raw) -> list[dict]:
     """校验并归一账号测试类型列表。非法结构直接 400，避免脏配置写入。
 
-    每项：key（非空、唯一）、label、operation（None 或 image/video/tts_generation）、
+    每项：key（非空、唯一）、label、operation（None 或 image/video/tts_generation/embedding）、
     messages（数组）、body（对象）。空列表回退后端默认类型。
     """
     if raw is None:
         return [dict(t) for t in config.DEFAULT_TEST_TYPES]
     if not isinstance(raw, list):
         raise HTTPException(status_code=400, detail="account_test.types 必须是数组")
-    allowed_ops = {"image", "video", "tts_generation"}
+    allowed_ops = {"image", "video", "tts_generation", "embedding"}
     seen: set[str] = set()
     cleaned: list[dict] = []
     for idx, item in enumerate(raw):
@@ -3794,6 +3834,234 @@ async def _validate_model_groups(groups: dict):
         _validate_model_group_schemes(group, group_name)
 
 
+def _routing_scoring_criteria() -> list[dict]:
+    """构建选路评分标准清单：每条准则一组 (x=具体数据, y=得分/因子) 曲线 + 实时值。
+
+    曲线全部由 ModelClientPool 上的真实常量/纯函数推导（不复制公式数值），
+    后端调整常量后此接口自动跟随，前端图表无需改动。
+
+    返回条目结构：
+      key          准则键
+      name         展示名
+      group        additive（加性权重）| multiplicative（乘性因子）
+      weight       加性权重（仅 additive 有）
+      x_label/y_label  轴标签
+      points       [{x, y}]，x 为具体数据（如 ttft 毫秒 / 错误率 / 窗口 token）
+      current      实时值（跨渠道聚合，无数据为 null）
+      description  一句话说明
+    """
+    P = ModelClientPool
+
+    def series(xs, fn):
+        return [{"x": x, "y": round(float(fn(x)), 4)} for x in xs]
+
+    # —— 速度分（相对排名曲线：ttft_min/本渠道 ewma，最快=1.0，下限 0.1）——
+    speed_points = series(
+        [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0],
+        lambda ratio: min(1.0, max(0.1, 1.0 / ratio)),
+    )
+    # 实时值：各渠道 ttft ewma 相对候选集最快的分数均值
+    ewmas = [
+        float(s.get("ttft_ewma_ms"))
+        for s in P._channel_scores.values()
+        if s.get("ttft_ewma_ms") and float(s["ttft_ewma_ms"]) > 0
+    ]
+    speed_current = round(min(1.0, max(0.1, min(ewmas) / max(ewmas))), 4) if len(ewmas) >= 2 else None
+
+    # —— 错误率分（账号级：1-error_rate，窗口随全局水位缩短）——
+    error_points = series(
+        [0.0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0],
+        lambda rate: max(0.0, 1.0 - rate),
+    )
+    err_rates = [
+        1.0 - float(s.get("error_rate", 0.0) or 0.0)
+        for s in P._channel_scores.values()
+        if s.get("recent_requests")
+    ]
+    error_current = round(sum(err_rates) / len(err_rates), 4) if err_rates else None
+
+    # —— 余额分（balance/threshold → 1.0 封顶）——
+    balance_points = series(
+        [0, 0.25, 0.5, 1.0, 2.0, 4.0],
+        lambda ratio: min(1.0, max(0.0, ratio)),
+    )
+
+    # —— 优先级分 1/(1+priority) ——
+    priority_points = series(
+        [0, 1, 2, 3, 5, 10],
+        lambda p: 1.0 / (1 + max(0, p)),
+    )
+
+    # —— 权重分 weight/100 ——
+    weight_points = series(
+        [0, 25, 50, 75, 100, 150],
+        lambda w: min(1.0, max(0.0, w / 100)),
+    )
+
+    # —— 账号频率惩罚（线性滑窗：软上限后每多 1 次 -0.15，封底 0.3）——
+    soft_cap = P.PICK_SOFT_CAP
+    freq_xs = list(range(0, soft_cap + 6))
+    frequency_points = series(
+        freq_xs,
+        lambda n: 1.0 if n <= soft_cap else max(0.3, 1.0 - (n - soft_cap) * 0.15),
+    )
+    frequency_current = None
+
+    # —— 渠道频率惩罚（指数：(0.55)^(n-4)，封底 0.10）——
+    thr = P.PROVIDER_PICK_THRESHOLD
+    provider_freq_points = series(
+        list(range(0, thr + 5)),
+        lambda n: 1.0 if n < thr else max(P.PROVIDER_PICK_FLOOR, P.PROVIDER_PICK_DECAY_BASE ** (n - thr + 1)),
+    )
+
+    # —— 连续成功让权（streak 超过 grace 后 ×0.8，封底 0.3）——
+    grace = P.CONSECUTIVE_SUCCESS_GRACE
+    rotation_points = series(
+        list(range(0, grace + 8)),
+        lambda n: 1.0 if n <= grace else max(P.CONSECUTIVE_SUCCESS_FLOOR, P.CONSECUTIVE_SUCCESS_DECAY ** (n - grace)),
+    )
+
+    # —— 绝对慢兜底（阈值前 1.0，超阈值罚 0.5）——
+    slow_points = series(
+        [1000, 5000, 10000, 20000, P.ABSOLUTE_SLOW_THRESHOLD_MS, 60000, 120000],
+        lambda ms: P.ABSOLUTE_SLOW_PENALTY if ms > P.ABSOLUTE_SLOW_THRESHOLD_MS else 1.0,
+    )
+
+    # —— 短期成功率偏好（有失败样本时按成功率线性映射 [0.6, 1.2]）——
+    short_success_points = series(
+        [0.0, 0.25, 0.5, 0.75, 1.0],
+        lambda rate: P.SHORT_TERM_SUCCESS_FLOOR
+        + (P.SHORT_TERM_SUCCESS_BOOST - P.SHORT_TERM_SUCCESS_FLOOR) * rate,
+    )
+
+    # —— 输入窗口亲和（新）：小输入时窗口越小加成越高，1M 归零 ——
+    sample_input = 100  # 图示取样输入（tokens），小于 INPUT_WINDOW_SMALL_THRESHOLD
+    input_window_points = series(
+        [4096, 8192, 32768, 131072, 262144, 524288, P.INPUT_WINDOW_REFERENCE],
+        lambda win: P._input_window_factor(sample_input, win),
+    )
+    input_window_current = round(P._input_window_factor(sample_input, 8192), 4)
+
+    # —— 乘性中性参考（无明确曲线的因子只报阈值说明）——
+    def flat(points_y=1.0):
+        return [{"x": 0, "y": points_y}, {"x": 1, "y": points_y}]
+
+    return [
+        {
+            "key": "speed", "name": "速度分（TTFT 相对排名）", "group": "additive", "weight": 0.20,
+            "x_label": "本渠道 TTFT / 最快渠道 TTFT（倍数）", "y_label": "得分",
+            "points": speed_points, "current": speed_current,
+            "description": "首 token 越快得分越高（相对池内最快渠道），无数据给中性基线。",
+        },
+        {
+            "key": "error", "name": "错误率分", "group": "additive", "weight": 0.25,
+            "x_label": "账号近期错误率", "y_label": "得分",
+            "points": error_points, "current": error_current,
+            "description": "滑窗内失败占比越高得分越低；连续失败指数衰减（×0.8^n）；窗口随全局错误水位缩短。",
+        },
+        {
+            "key": "balance", "name": "余额分", "group": "additive", "weight": 0.15,
+            "x_label": "余额 / 余额阈值（倍数）", "y_label": "得分",
+            "points": balance_points, "current": None,
+            "description": "余额达到阈值即满分；低于阈值按比例衰减。",
+        },
+        {
+            "key": "priority", "name": "优先级分", "group": "additive", "weight": 0.25,
+            "x_label": "账号优先级（数字越大越靠后）", "y_label": "得分",
+            "points": priority_points, "current": None,
+            "description": "priority=0 满分，数字越大分数越低（1/(1+priority)）。",
+        },
+        {
+            "key": "weight", "name": "权重分", "group": "additive", "weight": 0.15,
+            "x_label": "账号权重", "y_label": "得分",
+            "points": weight_points, "current": None,
+            "description": "账号权重 / 100，封顶 1.0。",
+        },
+        {
+            "key": "quota", "name": "配额余量因子", "group": "multiplicative", "weight": None,
+            "x_label": "日剩余额度", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "按剩余日额度/模型日额度给 0.5~2.0 的乘性因子；额度耗尽直接 0 分（不可选）。",
+        },
+        {
+            "key": "headroom", "name": "并发余量因子", "group": "multiplicative", "weight": None,
+            "x_label": "RPM/TPM/并发剩余占比", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "RPM/TPM/并发任一触线直接 0 分；否则按剩余占比给 0.5~1.5 因子。",
+        },
+        {
+            "key": "frequency", "name": "账号频率惩罚", "group": "multiplicative", "weight": None,
+            "x_label": f"3 分钟窗口内被选中次数（软上限 {soft_cap}）", "y_label": "因子",
+            "points": frequency_points, "current": frequency_current,
+            "description": "短窗口内被选中过多线性降权（每多 1 次 -0.15，封底 0.3），打破单账号粘性。",
+        },
+        {
+            "key": "provider_frequency", "name": "渠道频率惩罚", "group": "multiplicative", "weight": None,
+            "x_label": f"3 分钟窗口内渠道命中次数（阈值 {thr}）", "y_label": "因子",
+            "points": provider_freq_points, "current": None,
+            "description": "渠道被高频命中后指数降权 (0.55)^n，封底 0.10，防多账号轮转绕过账号级惩罚。",
+        },
+        {
+            "key": "success_rotation", "name": "连续成功让权", "group": "multiplicative", "weight": None,
+            "x_label": f"连续成功次数（宽限 {grace}）", "y_label": "因子",
+            "points": rotation_points, "current": None,
+            "description": "成功 streak 超过宽限后每次 ×0.8（封底 0.3），主动把流量让给其它健康渠道；失败即清零。",
+        },
+        {
+            "key": "absolute_slow", "name": "绝对慢兜底", "group": "multiplicative", "weight": None,
+            "x_label": "渠道 TTFT / 账号中位耗时（毫秒）", "y_label": "因子",
+            "points": slow_points, "current": None,
+            "description": f"超过 {P.ABSOLUTE_SLOW_THRESHOLD_MS // 1000}s 即重罚 ×{P.ABSOLUTE_SLOW_PENALTY}，兜底极端慢渠道。",
+        },
+        {
+            "key": "short_term_success", "name": "短期成功率偏好", "group": "multiplicative", "weight": None,
+            "x_label": "4 分钟窗口成功率（有失败样本时）", "y_label": "因子",
+            "points": short_success_points, "current": None,
+            "description": "报错后短期内按窗口成功率在 0.6~1.2 间导向高成功率账号。",
+        },
+        {
+            "key": "input_window", "name": "输入窗口亲和", "group": "multiplicative", "weight": None,
+            "x_label": "模型/渠道输入窗口（tokens）", "y_label": "因子",
+            "points": input_window_points, "current": input_window_current,
+            "description": (
+                f"预估输入 < {P.INPUT_WINDOW_SMALL_THRESHOLD} tokens 时优先选输入窗口小的模型+渠道："
+                f"窗口越小加成越高（封顶 +{int(P.INPUT_WINDOW_BOOST_MAX * 100)}%），≥1M 无加成，窗口未知保持中性。"
+            ),
+        },
+        {
+            "key": "reuse", "name": "会话/模型亲和", "group": "multiplicative", "weight": None,
+            "x_label": "—", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "同一 session 或同上游模型 10 分钟内成功过 → ×1.3 升权（封顶 1.2），提升 prompt cache 命中。",
+        },
+        {
+            "key": "reliability", "name": "日级可靠性", "group": "multiplicative", "weight": None,
+            "x_label": "当天成功率（样本 ≥5）", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "Redis 日级成功/失败计数按成功率降权（封底 0.2），样本不足给中性 1.0。",
+        },
+        {
+            "key": "volume_error", "name": "高流量错误抑制", "group": "multiplicative", "weight": None,
+            "x_label": "Key RPM 阶梯 × 渠道/账号错误率", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "API Key 流量越高（30/120/300 RPM 阶梯），对近期报错的渠道/账号抑制越狠（封底 0.2）。",
+        },
+        {
+            "key": "global_stress", "name": "全平台避险", "group": "multiplicative", "weight": None,
+            "x_label": "全局连续失败次数", "y_label": "因子",
+            "points": flat(), "current": None,
+            "description": "全局连续报错达 2 次进入避险：按各渠道近期成功率拉开分数，导向成功率高的渠道。",
+        },
+    ]
+
+
+@router.get("/routing-scoring-criteria")
+async def get_routing_scoring_criteria(token: str = Header(None, alias="Authorization")):
+    """选路评分标准：每条准则的 (x=具体数据, y=得分) 曲线 + 实时值，供密钥页弹窗展示。"""
+    await _require_admin(token)
+    return {"criteria": _routing_scoring_criteria()}
+
+
 @router.get("/model-routing")
 async def get_model_routing(token: str = Header(None, alias="Authorization")):
     """获取模型路由页聚合数据：自定义模型组、渠道、可选模型与 API Key。"""
@@ -4170,12 +4438,10 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "image_path": cfg.get("image_path"),
         "video_path": cfg.get("video_path"),
         "speech_path": cfg.get("speech_path"),
+        "embeddings_path": cfg.get("embeddings_path"),
         "endpoint_configs": chat_protocols,
         "chat_protocols": chat_protocols,
         "chat_protocols_error": "" if chat_protocols else "未配置对话协议 chat_protocols",
-        "supports_image_generation": cfg.get("supports_image_generation", False),
-        "supports_video_generation": cfg.get("supports_video_generation", False),
-        "supports_tts": cfg.get("supports_tts", False),
         "account_priority": cfg.get("account_priority", 0),
         "account_weight": cfg.get("account_weight", 0),
         "auto_update_models": cfg.get("auto_update_models", False),
@@ -4498,7 +4764,11 @@ async def _provider_accounts_response(name: str, cfg: dict) -> list[dict]:
             "cooldown": account_cooldown or has_model_cooldown,
             "state": client.state().value,
             "is_frozen": bool(client.is_frozen),
-            "cooldown_reason": cooldown_reason or client.freeze_reason(),
+            # 条件态（credential/quota）：无到期，只有重新授权/签到成功能清。
+            # 与时间冻结（is_frozen/cooldown_remaining）分开暴露，前端据此置灰按钮与展示原因。
+            "condition_kind": client.condition_kind,
+            "condition_reason": client.condition_reason,
+            "cooldown_reason": cooldown_reason or client.freeze_reason() or client.condition_reason,
             "cooldown_remaining": cooldown_remaining if cooldown_remaining > 0 else 0,
             "cooldown_until": int(now + cooldown_remaining) if cooldown_remaining > 0 else 0,
             "cooldown_scope": cooldown_scope,
@@ -4560,7 +4830,8 @@ async def _provider_lite_accounts_response(name: str, cfg: dict) -> list[dict]:
         if client is None or not switch_on:
             state = AccountState.DISABLED.value
         elif memory_frozen:
-            state = AccountState.COOLING.value
+            # 冻结（含原 cooling）合并为 frozen；lite 视图按此判定。
+            state = AccountState.FROZEN.value
         else:
             state = client.state().value
         result.append({
@@ -6017,12 +6288,25 @@ async def _provider_declares_loopback(provider_class) -> bool:
 @loopback_router.get("/oauth/callback")
 @loopback_router.get("/auth/callback")
 @loopback_router.get("/authorize")
+@loopback_router.get("/callback")
+@loopback_router.post("/oauth/callback")
+@loopback_router.post("/auth/callback")
+@loopback_router.post("/authorize")
+@loopback_router.post("/callback")
 async def oauth_loopback_callback(request: Request):
     """根级本机回调：上游只回调 127.0.0.1:{port}/oauth/callback 的桌面客户端型 OAuth。
 
     ``/authorize`` 是 Trae（native_ide 授权流程）的固定回调路径——其授权页前端会校验
     ``auth_callback_url`` 必须为 ``http://127.0.0.1:<port>/authorize``，路径不符时
-    GetPCAuthCode 报「网络错误」，所以这里与 ``/oauth/callback`` 共用同一段处理。
+    GetPCAuthCode 报「网络错误」。
+    ``/callback`` 是华为 DevEco Code（deveco2api）的固定回调路径——其授权页硬编码
+    ``console/DevEcoIDE/apply?port=<port>&appid=1008&code=<clientSecret>``，回调到
+    ``http://127.0.0.1:<port>/callback?code=...&tempToken=...&siteId=1``，路径不符时
+    登录失败。这里与 ``/oauth/callback`` 共用同一段处理。
+
+    **同时注册 GET 与 POST**：部分桌面上游（DevEco 实测）用 POST 回调（参数在
+    form body 里；参考实现 deveco_login.py 的 CallbackHandler 也实现了 do_POST）。
+    只挂 GET 的话 POST 打过来是 405 ``Method Not Allowed``，回调永远认领不了。
 
     上游回调不带我们的 state（它带的是自己那套 secret/redirect/code），所以这里按
     「枚举 pending 会话 → 渠道钩子认领」处理：只遍历 device_code + pending 且声明了
@@ -6030,7 +6314,19 @@ async def oauth_loopback_callback(request: Request):
     里的票据比对决定，框架不猜。跨机部署回调打不进来时，扫描器 ticket 轮询照常兜底，
     管理端也可把浏览器地址栏里的整条回调地址粘回 auth/replay 手工补投。
     """
-    result = await _process_loopback_params(dict(request.query_params))
+    params = dict(request.query_params)
+    # POST 回调参数在 form body（DevEco 实测 form-urlencoded）；query 与 body 合并，
+    # body 优先（同名参数以 body 为准）。非表单 content-type（JSON 等）忽略 body，
+    # 交渠道钩子按 callback_url 原文自解析（replay 路径同款容错）。
+    if str(getattr(request, "method", "GET") or "GET").upper() == "POST":
+        try:
+            form = await request.form()
+            for key, value in form.items():
+                if isinstance(value, str):
+                    params[key] = value
+        except Exception as exc:  # noqa: BLE001 - body 解析失败不该让回调整体 500
+            logger.debug(f"[admin] loopback POST body 解析跳过: {type(exc).__name__}: {exc}")
+    result = await _process_loopback_params(params)
     kind = result["kind"]
     if kind == "redirect":
         return RedirectResponse(url=result["redirect_url"], status_code=307)
@@ -6892,9 +7188,7 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "image_path": data.get("image_path", "/v1/images/generations"),
         "video_path": data.get("video_path", "/v1/videos/generations"),
         "speech_path": data.get("speech_path", "/v1/audio/speech"),
-        "supports_image_generation": bool(data.get("supports_image_generation", False)),
-        "supports_video_generation": bool(data.get("supports_video_generation", False)),
-        "supports_tts": bool(data.get("supports_tts", False)),
+        "embeddings_path": data.get("embeddings_path", "/v1/embeddings"),
         "auto_update_models": data.get("auto_update_models", False),
         "model_id_rewrite_rules": _normalize_model_id_rewrite_rules(data.get("model_id_rewrite_rules")),
         "timeout": data.get("timeout", 120),
@@ -7623,8 +7917,7 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         # 供应商页只读展示 + 手动触发；旧配置里可能残留的 cfg.account_actions 一并忽略。
         data.pop("account_actions", None)
         for key in (
-            "remark", "tags", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path",
-            "supports_image_generation", "supports_video_generation", "supports_tts",
+            "remark", "tags", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path", "embeddings_path",
             "account_priority", "account_weight", "auto_update_models", "model_id_rewrite_rules",
             "timeout", "retry_count", "extra_retry_status_codes", "health_check", "scheduled_test", "chat_protocols", "rate_limit", "billing_mode", "balance",
             "website_url", "icon", "code", "clear_conversation",
@@ -8532,6 +8825,8 @@ def _build_test_dispatch_input(
         media_operation = "video"
     elif test_type in ("tts", "tts_generation", "speech"):
         media_operation = "tts_generation"
+    elif test_type in ("embedding", "embeddings"):
+        media_operation = "embedding"
 
     if media_operation:
         media_body: dict = {"model": model}
@@ -8547,6 +8842,12 @@ def _build_test_dispatch_input(
             })
         elif media_operation == "video":
             media_body["prompt"] = data.get("prompt") or "A short test video of ocean waves."
+        elif media_operation in ("embedding", "embeddings"):
+            # OpenAI 形状：input 支持 str 或 str 数组；默认与 DEFAULT_TEST_TYPES 对齐。
+            embed_input = data.get("input") or data.get("text")
+            if isinstance(embed_input, str):
+                embed_input = [embed_input]
+            media_body["input"] = embed_input or ["Hello, this is an embedding test."]
         else:  # tts_generation
             media_body.update({
                 "input": data.get("input") or data.get("text") or "Hello, this is an account test.",
@@ -8869,6 +9170,25 @@ async def _run_provider_test(name: str, pool, data: dict, *, is_probe: bool = Fa
     endpoint = f"/admin/providers/{name}/accounts/test"
     results = []
 
+    def _embedding_preview(value) -> str:
+        """向量测试摘要：只报维度 + usage tokens，绝不把整段浮点数组塞进 preview。"""
+        if isinstance(value, dict):
+            data_items = value.get("data")
+            first = data_items[0] if isinstance(data_items, list) and data_items else None
+            if isinstance(first, dict):
+                vec = first.get("embedding")
+                # 仅当是显式浮点数组时报告维度；base64 形态不猜测，报 ? 即可。
+                dim = len(vec) if isinstance(vec, (list, tuple)) else None
+                usage = value.get("usage") if isinstance(value.get("usage"), dict) else {}
+                parts = [f"dim={dim}" if dim is not None else "dim=?"]
+                if usage.get("prompt_tokens") is not None:
+                    parts.append(f"prompt_tokens={usage['prompt_tokens']}")
+                if usage.get("total_tokens") is not None:
+                    parts.append(f"total_tokens={usage['total_tokens']}")
+                return ", ".join(parts)
+        # 响应形状异常（上游返回非标准体）：退化到通用截断预览，不再尝试解析向量。
+        return _media_preview(value)
+
     def _media_preview(value) -> str:
         if isinstance(value, (bytes, bytearray)):
             return f"audio bytes: {len(value)} bytes"
@@ -8951,14 +9271,31 @@ async def _run_provider_test(name: str, pool, data: dict, *, is_probe: bool = Fa
                 result_payload = dispatch.get("result")
                 # 测试成功即证明账号可达：解除临时/永久冻结；账号禁用开关不受影响。
                 pool.clear_runtime_freeze_on_success(c.username, model)
-                results.append({
-                    "username": c.username,
-                    "ok": True,
-                    "preview": _media_preview(result_payload),
-                    "duration_ms": int((time.time() - start_time) * 1000),
-                    "protocol": built["request_protocol"],
-                    "test_type": test_type,
-                })
+                is_embedding = operation in ("embedding", "embeddings") or dispatch.get("kind") == "embedding"
+                if is_embedding:
+                    # 向量：摘要只含维度 + usage tokens，不让整段浮点数组进 preview。
+                    preview = _embedding_preview(result_payload)
+                    usage_payload = result_payload.get("usage") if isinstance(result_payload, dict) else None
+                    item = {
+                        "username": c.username,
+                        "ok": True,
+                        "preview": preview,
+                        "duration_ms": int((time.time() - start_time) * 1000),
+                        "protocol": built["request_protocol"],
+                        "test_type": test_type,
+                    }
+                    if isinstance(usage_payload, dict) and usage_payload:
+                        item["usage"] = usage_payload
+                    results.append(item)
+                else:
+                    results.append({
+                        "username": c.username,
+                        "ok": True,
+                        "preview": _media_preview(result_payload),
+                        "duration_ms": int((time.time() - start_time) * 1000),
+                        "protocol": built["request_protocol"],
+                        "test_type": test_type,
+                    })
                 continue
 
             chunks = []
@@ -9299,18 +9636,15 @@ async def init_account(name: str, username: str, authorization: Optional[str] = 
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
     for c in pool.clients:
         if c.username == username:
-            now = time.time()
             try:
-                ok = await c.provider.init_auth(True)
-                c.auth_ok = ok
-                c.auth_checked_at = now
-                c.auth_error = "" if ok else "初始化返回失败"
+                # 统一收口 recheck_auth：成功清 credential 条件态（凭证失效翻回正常），
+                # ChannelError 语义异常收口写账号状态。init_auth 抛异常直接透传给前端。
+                ok = await pool.recheck_auth(c)
                 await _log_operation(authorization, "init_account", "account", username, {"provider": name}, {"ok": ok})
                 return {"ok": ok, "username": username}
+            except HTTPException:
+                raise
             except Exception as e:
-                c.auth_ok = False
-                c.auth_checked_at = now
-                c.auth_error = f"初始化异常: {e}"
                 raise HTTPException(status_code=500, detail=f"初始化失败: {e}")
     raise HTTPException(status_code=404, detail=f"账号 '{username}' 未在运行池中")
 
@@ -10159,6 +10493,29 @@ async def clear_all_notifications(token: str = Header(None, alias="Authorization
     if deleted:
         await _log_operation(token, "clear_all_notification", "notification", None, {"deleted": deleted}, None)
     return {"ok": True, "deleted": deleted}
+
+
+@router.post("/notifications/batch-read")
+async def batch_mark_notifications_read(data: dict, token: str = Header(None, alias="Authorization")):
+    """按 id 数组批量把平台通知标记为已读（通知弹框「已查看」用）。
+
+    只标记传入的这几条（当前弹框展示的），不影响后续新到的通知。声明在
+    /{notification_id} 之前，保持静态子路由优先。
+    """
+    await _require_admin(token)
+    raw_ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="ids 必须为非空数组")
+    if len(raw_ids) > 500:
+        raise HTTPException(status_code=400, detail="一次最多标记 500 条通知")
+    try:
+        ids = [int(i) for i in raw_ids]
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="ids 必须为整数数组")
+    updated = await PostgresClient.mark_notifications_read_by_ids(ids)
+    if updated:
+        await _log_operation(token, "batch_read_notification", "notification", None, {"ids": ids}, None)
+    return {"ok": True, "updated": updated}
 
 
 @router.get("/notifications/{notification_id}")

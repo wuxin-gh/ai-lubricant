@@ -149,6 +149,8 @@ if [ -f "$UNITS_SRC/wait-health.sh" ]; then
   _do chmod 755 "$SHARED_DIR/wait-health.sh"
 fi
 _log "安装 systemd 单元：$UNITS_SRC → $UNITS_DST"
+# alb-node.service 现在是退役的空操作单元（控制面由 alb-main 子进程监管），
+# 仍随发布包分发：历史安装的机器上旧版单元会被本空操作版覆盖，不再抢 8003 端口。
 for u in alb-node.service alb-main.service alb-tunnel.service \
          alb-upgrade.service alb-upgrade.path alb-upgrade.timer; do
   if [ -f "$UNITS_SRC/$u" ]; then
@@ -158,10 +160,13 @@ for u in alb-node.service alb-main.service alb-tunnel.service \
   fi
 done
 _do systemctl daemon-reload
-_do systemctl enable --now alb-node.service alb-main.service alb-tunnel.service
+# 只 enable --now 真正跑活的两个单元；alb-node 是空操作，保留 enable 状态但不该 start
+# （这里列上只做 enable，不起进程）。
+_do systemctl enable alb-node.service alb-main.service alb-tunnel.service
+_do systemctl start alb-main.service alb-tunnel.service
 _do systemctl enable --now alb-upgrade.path alb-upgrade.timer
 
 _log "完成。核对："
-_log "  systemctl status alb-node alb-main alb-tunnel"
+_log "  systemctl status alb-main alb-tunnel"
 _log "  systemctl list-timers alb-upgrade.timer"
 _log "  curl -s http://127.0.0.1:8001/api/v1/server/config | grep current_version"

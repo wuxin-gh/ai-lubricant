@@ -1,7 +1,9 @@
 # docker-compose.yml — Ai Lubricant 私有化部署编排
 #
-# 五个服务：postgres / redis（数据依赖）、ai-lubricant（数据服务，
-# 含 Agent 运行时）、node-server（节点控制面）、tunnel-server（内网穿透运行时）。
+# 四个服务：postgres / redis（数据依赖）、ai-lubricant（数据服务，
+# 含 Agent 运行时 + 节点控制面子进程）、tunnel-server（内网穿透运行时）。
+# 节点控制面（`python -m node_server`，h2c）由 ai-lubricant 在自身生命周期内
+# 作为子进程拉起——不再单独成服务，故这里没有 node-server 服务。
 # ClickHouse 可选（profile: clickhouse）。主服务的 Agent 记忆、附件、SOP、资源镜像、
 # 日志等运行时状态均 bind mount 到宿主 ./data/ 下（已 gitignore），数据随目录保留。
 
@@ -13,15 +15,15 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
-# 三个 app 服务共享同一镜像（build 一次，image 复用），以及 restart/init/日志/网络。
+# 两个 app 服务共享同一镜像（build 一次，image 复用），以及 restart/init/日志/网络。
 #
-# 只由 ai-lubricant 服务持有 build:（产出 ai-lubricant:<TAG> 这个 tag）；node-server /
-# tunnel-server 只声明 image: 引用同一 tag。三个服务都带 build: 时 compose 会对同一
-# tag 并行构建三次，互相报 "image already exists"；两个纯引用服务在本地无该 tag 时
-# 会被当远程镜像去 pull（daemon 加速器回 403）。镜像存在后 compose 复用，不重复构建。
+# 只由 ai-lubricant 服务持有 build:（产出 ai-lubricant:<TAG> 这个 tag）；tunnel-server
+# 只声明 image: 引用同一 tag。多个服务都带 build: 时 compose 会对同一 tag 并行构建
+# 互相报 "image already exists"；纯引用服务在本地无该 tag 时会被当远程镜像去 pull
+# （daemon 加速器回 403）。镜像存在后 compose 复用，不重复构建。
 x-app-image: &app-image
-  # 镜像 tag 由 ai-lubricant 的 build 产出；另两个服务只引用（去掉 build: 避免同 tag
-  # 并行构建冲突与被误当远程镜像 pull）。
+  # 镜像 tag 由 ai-lubricant 的 build 产出；tunnel-server 只引用（去掉 build: 避免
+  # 同 tag 并行构建冲突与被误当远程镜像 pull）。
   image: ai-lubricant:${TAG:-local}
   restart: unless-stopped
   init: true
@@ -30,11 +32,11 @@ x-app-image: &app-image
   logging: *logging
   networks:
     - ai-lubricant-net
-  # 三个 app 服务统一挂载宿主 .env（单文件 bind mount）。node-server/tunnel-server
-  # 首启自动生成的 NODE_CONTROL_TOKEN / NODE_CREDENTIAL_ENCRYPTION_KEY 必须写回
-  # 宿主文件，main 才能读到——不挂载的话 node-server 只会写进自己容器层，main
-  # 永远读到空 token（节点页报「未配置控制面」）。单文件 bind mount 下写回的
-  # rename 会报 EBUSY，由 dotenv_loader 的原地重写 fallback 落盘。
+  # 两个 app 服务统一挂载宿主 .env（单文件 bind mount）。控制面子进程（随 ai-lubricant
+  # 拉起）/tunnel-server 首启自动生成的 NODE_CONTROL_TOKEN / NODE_CREDENTIAL_ENCRYPTION_KEY
+  # 必须写回宿主文件，main 才能读到——不挂载的话只会写进容器层，重启即丢（节点页报
+  # 「未配置控制面」）。单文件 bind mount 下写回的 rename 会报 EBUSY，由 dotenv_loader
+  # 的原地重写 fallback 落盘。
   volumes:
     - ./.env:/app/.env
 
@@ -147,6 +149,9 @@ services:
     container_name: ai-lubricant
     ports:
       - "${AI_LUBRICANT_HOST_PORT:-3006}:8001"
+      # 节点控制面（h2c，子进程）绑容器内 0.0.0.0:8003——外部节点拨宿主 8003 进来，
+      # 同网络其他容器走服务名 ai-lubricant:8003。原 node-server 服务的端口映射挪到这里。
+      - "${NODE_CONTROL_PUBLIC_PORT:-8003}:8003"
       # 局域网发现（UDP 广播应答，docs/lan-discovery.md）。注意：published UDP 端口
       # 下广播穿透在部分内核/网络栈不可靠（Windows Docker Desktop 必失效），生产
       # 环境建议裸跑或 network_mode: host。
@@ -156,8 +161,11 @@ services:
       DEBUG: "false"
       # 局域网发现通告的 HTTP 端口 = 宿主映射端口（手机从容器外连，不是容器内 8001）。
       LAN_DISCOVERY_HTTP_PORT: "${AI_LUBRICANT_HOST_PORT:-3006}"
-      # 主服务调用节点控制面（编辑器工作区、终端、任务下发等 user_platform 路由都走它）。
-      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://node-server:8003}"
+      # 主服务调节点控制面走容器内回环（控制面是本容器的子进程，127.0.0.1 直达）。
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://127.0.0.1:8003}"
+      # 控制面子进程的监听地址/端口（NODE_SERVER_SUPERVISE=true 时由本服务拉起）。
+      NODE_CONTROL_HOST: "0.0.0.0"
+      NODE_CONTROL_PORT: "8003"
       # ClickHouse 数据源（可选；未启用时主链路照常运行，仅跳过 payload 双写）。
       CLICKHOUSE_ADDR: clickhouse:8123
       CLICKHOUSE_DATABASE: "${CLICKHOUSE_DATABASE:-ai_lubricant_logs}"
@@ -186,9 +194,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      # 主服务的编辑器/终端/任务路由依赖 node-server，排在它之后启动。
-      node-server:
-        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/mcp/health',timeout=3).status==200 else 1)\""]
       interval: 10s
@@ -198,34 +203,10 @@ services:
     networks:
       - ai-lubricant-net
 
-  # 独立节点控制面：接收 execution/management 节点的 h2c NodeConnect，并提供
-  # tunnel-server 使用的 Start/Stop/ListActiveToolRuns 控制接口。
-  node-server:
-    <<: *app-image
-    container_name: ai-lubricant-node-server
-    # 镜像 tag 由 ai-lubricant 的 build 产出，永不远程拉取（避免 compose 在 build
-    # 完成前把它当远程引用去 HEAD，白等加速器 403）。
-    pull_policy: never
-    command: ["python", "-m", "node_server"]
-    environment:
-      <<: *db-env
-      NODE_CONTROL_HOST: 0.0.0.0
-      NODE_CONTROL_PORT: "8003"
-    ports:
-      - "${NODE_CONTROL_PUBLIC_PORT:-8003}:8003"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8003/health',timeout=3).status==200 else 1)\""]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
-    networks:
-      - ai-lubricant-net
+  # 节点控制面不再作为独立服务：h2c 进程由 ai-lubricant 在自身生命周期内拉起并监管
+  # （NODE_SERVER_SUPERVISE=true，见 main.py lifespan + node_server_supervisor.py）。
+  # 需要它独立运行的部署（过渡期 / 特殊拓扑）设 NODE_SERVER_SUPERVISE=false 后自行
+  # `python -m node_server`，并将 NODE_CONTROL_PUBLIC_PORT 映射到那个进程的机器。
 
   # 独立 Tunnel Runtime 服务：唯一负责 __main__ 本机穿透子进程 + 数据库 runtime
   # 对账的进程。主服务只写 desired state + NOTIFY，不启动子进程。与主服务共享
@@ -240,8 +221,9 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
-      # 节点穿透经独立 node-server 控制面下发。
-      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://node-server:8003}"
+      # 节点穿透经主容器内的节点控制面子进程（h2c）下发——不再是独立 node-server
+      # 服务，走 compose 服务名 ai-lubricant:8003。
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://ai-lubricant:8003}"
       TUNNEL_RUNTIME_HOST: 0.0.0.0
       TUNNEL_RUNTIME_PORT: "8004"
       TUNNEL_RUNTIME_ENABLED: "${TUNNEL_RUNTIME_ENABLED:-true}"
@@ -261,8 +243,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      # 隧道的启停都经 AGENT_COMPOSE_BASE_URL 调 node-server，排在它之后启动。
-      node-server:
+      # 隧道的启停都经 AGENT_COMPOSE_BASE_URL 调节点控制面（现在跑在 ai-lubricant
+      # 容器里），等主容器健康后再起。
+      ai-lubricant:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8004/ready',timeout=3).status==200 else 1)\""]

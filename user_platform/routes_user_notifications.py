@@ -196,6 +196,30 @@ async def mark_all_user_notifications_read(user: User = Depends(get_current_user
     return _ok({"updated": updated})
 
 
+@router.post("/batch-read")
+async def batch_mark_user_notifications_read(
+    body: dict,
+    user: User = Depends(get_current_user)
+) -> dict:
+    """Mark specified notifications as read by ID."""
+    from db import PostgresClient
+
+    raw_ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="ids 必须为非空数组")
+    if len(raw_ids) > 500:
+        raise HTTPException(status_code=400, detail="一次最多标记 500 条通知")
+    try:
+        ids = [int(i) for i in raw_ids]
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="ids 必须为整数数组")
+
+    updated = await PostgresClient.mark_notifications_read_by_ids_for_owner(
+        ids, "user", str(user.id)
+    )
+    return _ok({"updated": updated})
+
+
 @router.post("/batch-delete")
 async def batch_delete_user_notifications(
     body: dict, user: User = Depends(get_current_user)

@@ -672,8 +672,9 @@ def test_fetch_models_merges_three_sources_and_marks_benefit(channel_cls, monkey
     assert flag["glm-5.3-flash"] is True
     assert flag["deepseek-v4-flash-0731"] is True
     assert not flag["GLM-5.2"]                  # 内置模型不带福利标记
-    # 领取必须发字面量 {}（写成空体会被上游当非法请求）
-    assert seen["claim_bodies"] and seen["claim_bodies"][0] == b"{}"
+    # tokens 领取链路已整体移除（2026-10 免费套餐下线）：fetch_models 只做 GET gateway/config
+    # 检测套餐是否恢复，**不再 POST benefit/claim**——上面发任何 claim 都算回归。
+    assert not any("benefit/claim" in u for u in seen.get("posts", []))
 
 
 def test_fetch_models_keeps_benefit_models_when_gateway_fails(channel_cls, monkeypatch):
@@ -891,7 +892,8 @@ def test_agent_center_model_id_is_alias(channel_cls, monkeypatch):
 
 
 def test_balance_queried_once_per_discovery(channel_cls, monkeypatch):
-    """额度/余额只读查询随发现跑一次，便于核对免费套餐是否真在生效。"""
+    """tokens 余额查询已移除（2026-10 免费套餐整体下线，/user/tokens/balance 对所有账号回
+    4000 invalid channel，每轮白打是纯噪声）：发现流程**一次都不该打** tokens/balance。"""
     seen: dict = {}
     g = _spec_globals(channel_cls)
     g["_BENEFIT_CATALOG"].clear()
@@ -902,8 +904,8 @@ def test_balance_queried_once_per_discovery(channel_cls, monkeypatch):
                                            balance_payload={"error_code": "0000", "result": {
                                                "total_tokens": 10000000, "used_tokens": 123}}))
     _run(p.fetch_upstream_model_list())
-    balance_hits = [u for u in seen["gets"] if "tokens/balance" in u]
-    assert len(balance_hits) == 1
+    balance_hits = [u for u in seen.get("gets", []) if "tokens/balance" in u]
+    assert balance_hits == []
 
 
 
@@ -1721,36 +1723,37 @@ def test_credit_checkin_badge_fields_declared(channel_cls):
     assert actions["credit_checkin"]["default"] == {"enabled": False,
                                                     "frequency_unit": "daily",
                                                     "frequency_value": 1}
-    # sync_quota：额度动作（value 展示 quota_text，默认每 6 小时调度刷新展示）
-    assert actions["sync_quota"]["display"]["value_field"] == "quota_text"
+    # sync_quota：额度动作（value 展示 credit_text，默认每 6 小时调度刷新展示）
+    assert actions["sync_quota"]["display"]["value_field"] == "credit_text"
     assert actions["sync_quota"]["default"]["frequency_unit"] == "hours"
     assert actions["sync_quota"]["default"]["frequency_value"] == 6
-    assert "quota_text" in fields, "额度字段必须在 schema 里（整行替换会丢）"
-    assert "quota_text" in set(channel_cls.ACCOUNT_FIELDS)
-    assert "quota_text" in channel_cls.account_schema()["metadata_badges"]
+    assert "credit_text" in fields, "积分字段必须在 schema 里（整行替换会丢）"
+    assert "credit_text" in set(channel_cls.ACCOUNT_FIELDS)
+    assert "credit_text" in channel_cls.account_schema()["metadata_badges"]
     # 积分余额字段（snap-manager /v1/statistics/plugin 实时拉，token 用完时回退显示）
     assert "credit_text" in fields, "积分字段必须在 schema 里（整行替换会丢）"
     assert "credit_text" in set(channel_cls.ACCOUNT_FIELDS)
     assert "credit_text" in channel_cls.account_schema()["metadata_badges"]
 
 
-def test_sync_quota_writes_quota_text(channel_cls, monkeypatch):
-    """sync_quota 动作：换出新凭证后拉余额，quota_text 写回（账号列表第二行显示它）。"""
+def test_sync_quota_writes_credit_text(channel_cls, monkeypatch):
+    """sync_quota 动作：换出新凭证后拉可用积分，credit_text 写回（账号列表第二行显示它）。"""
     g = _credit_checkin_globals(channel_cls)
     p = _acct(channel_cls, "acct-A")
 
     async def fake_refresh(p_, rt, cv, dpk):
         return {"access_key_id": "AK", "secret_access_key": "SK", "security_token": "ST"}
 
-    async def fake_balance(p_, ak, sk, token):
+    async def fake_credit(p_, ak, sk, token):
         assert (ak, sk, token) == ("AK", "SK", "ST")
-        return {"balance": 1234567}
+        return {"metrics": [{"name": "usageTotalPackageCredit",
+                             "package_credit_amount": 5500.0,
+                             "package_credit_remain": 1234.0}],
+                "package": {"package_name_cn": "体验版"}}
 
-    saved = {n: g[n] for n in ("_refresh_credentials", "_fetch_benefit_balance", "_fetch_package_credit")}
+    saved = {n: g[n] for n in ("_refresh_credentials", "_fetch_package_credit")}
     g["_refresh_credentials"] = fake_refresh
-    g["_fetch_benefit_balance"] = fake_balance
-    # 积分套餐不参与这两条用例 → 桩成空 dict（真实实现会发签名请求，测试里绝不能真打）
-    g["_fetch_package_credit"] = lambda *a, **k: asyncio.sleep(0, result={})
+    g["_fetch_package_credit"] = fake_credit
     try:
         fields = _run(channel_cls.perform_account_action(
             p, "sync_quota",
@@ -1759,42 +1762,10 @@ def test_sync_quota_writes_quota_text(channel_cls, monkeypatch):
         for n, fn in saved.items():
             g[n] = fn
 
-    assert fields["quota_text"] == "1,234,567 tokens"
+    # tokens 余额查询已移除，账号列表第二行展示可用积分（credit_text）
+    assert "credit_text" in fields
+    assert "1,234" in fields["credit_text"]
 
-
-def test_format_benefit_quota_real_huawei_shape(channel_cls):
-    """锁住 2026-09-30 实测的华为云 opengw /user/tokens/balance 真实返回形态：
-    {create_time, daily_token_limit, daily_tokens_used, expire_time}。
-    显示必须是「今日 X / Y（剩 Z）」，且绝不把毫秒时间戳等噪声拼进去。"""
-    g = _credit_checkin_globals(channel_cls)
-    fmt = g["_format_benefit_quota"]
-    # 2026-09-30 真实返回（含 total_balance/total_quota）：优先显示「剩余 X / Y」
-    real_full = {"channel": "codearts", "create_time": 1788251747904,
-                 "daily_token_limit": 10000000, "daily_tokens_used": 10019652,
-                 "monthly_token_limit": 0, "monthly_tokens_used": 30215488,
-                 "total_balance": 2325571, "total_quota": 10000000, "expire_time": 0,
-                 "used_amount": 10019652, "user_id": "u"}
-    assert fmt(real_full) == "剩余 2,325,571 / 10,000,000 tokens"
-    # 余额为 0（额度耗尽）：也要如实显示 0，不能当空值吞掉
-    assert fmt({"total_balance": 0, "total_quota": 10000000}) == "剩余 0 / 10,000,000 tokens"
-    # 只有 total_balance（无总额度）
-    assert fmt({"total_balance": 4275394}) == "剩余 4,275,394 tokens"
-    # 无 total_* 时回退 daily 形态
-    real = {"create_time": 1788251747904, "daily_token_limit": 10000000,
-            "daily_tokens_used": 1956851, "expire_time": 0}
-    assert fmt(real) == "今日 1,956,851 / 10,000,000（剩 8,043,149）"
-    # 只有上限
-    assert fmt({"daily_token_limit": 10000000}) == "每日额度 10,000,000 tokens"
-    # 纯噪声键（时间戳/id）→ 空，绝不显示
-    assert fmt({"create_time": 1788251747904, "expire_time": 0}) == ""
-    # 兜底：像额度的单键
-    assert fmt({"balance": 1234567}) == "1,234,567 tokens"
-    # 嵌套 dict / list 兜底
-    assert fmt({"result": {"remaining": 5000, "total": 10000}}) == "remaining 5,000 · total 10,000"
-    assert fmt({"items": [{"used": 1}, {"left": 2}]}) == "used 1 · left 2"
-    # 无数值
-    assert fmt({"error_code": "0", "message": "ok"}) == ""
-    assert fmt(None) == "" and fmt({}) == ""
 
 def test_format_package_credit_real_huawei_shape(channel_cls):
     """锁住 2026-09-30 实测的 snap-manager /v1/statistics/plugin 真实返回形态
@@ -1878,21 +1849,19 @@ def test_credit_checkin_accumulates_credit_total(channel_cls, monkeypatch):
     assert "credit_total" not in fields2
 
 
-def test_sync_quota_balance_failure_keeps_credentials(channel_cls, monkeypatch):
+def test_sync_quota_credit_failure_keeps_credentials(channel_cls, monkeypatch):
     g = _credit_checkin_globals(channel_cls)
     p = _acct(channel_cls, "acct-A")
 
     async def fake_refresh(p_, rt, cv, dpk):
         return {"access_key_id": "AK", "secret_access_key": "SK", "security_token": "ST"}
 
-    async def fake_balance(p_, ak, sk, token):
-        return {}  # 上游字段名对不上 → _format_benefit_quota 返回空串
+    async def fake_credit(p_, ak, sk, token):
+        return {}  # 上游字段名对不上 → _format_package_credit 返回空串
 
-    saved = {n: g[n] for n in ("_refresh_credentials", "_fetch_benefit_balance", "_fetch_package_credit")}
+    saved = {n: g[n] for n in ("_refresh_credentials", "_fetch_package_credit")}
     g["_refresh_credentials"] = fake_refresh
-    g["_fetch_benefit_balance"] = fake_balance
-    # 积分套餐不参与这两条用例 → 桩成空 dict（真实实现会发签名请求，测试里绝不能真打）
-    g["_fetch_package_credit"] = lambda *a, **k: asyncio.sleep(0, result={})
+    g["_fetch_package_credit"] = fake_credit
     try:
         fields = _run(channel_cls.perform_account_action(
             p, "sync_quota",
@@ -1901,7 +1870,7 @@ def test_sync_quota_balance_failure_keeps_credentials(channel_cls, monkeypatch):
         for n, fn in saved.items():
             g[n] = fn
 
-    assert "quota_text" not in fields
+    assert "credit_text" not in fields
     assert fields["access_key_id"] == "AK"
 
 

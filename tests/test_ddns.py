@@ -393,8 +393,12 @@ def test_plan_marker_mode_updates_adds_and_ignores_unmarked():
     assert updated_ids == {"1", "3"}, "the unmarked user record is never updated"
 
 
-def test_plan_marker_mode_deletes_stale_marked_leftovers():
-    # A marked record outside the names list is a platform leftover → deleted.
+def test_plan_marker_mode_never_touches_outside_subdomains():
+    # A marked record outside the names list is NOT ours: a record only manages
+    # the sub-domains it configures. Never touched, even with the marker —
+    # this is what keeps two records sharing a marker from deleting each
+    # other's sub-domains, and makes "remove a sub from names" hand the DNS
+    # record back to the user instead of deleting it.
     existing = [
         _row("1", "old", "A", "5.5.5.5", remark="ddns"),
         _row("2", "user", "A", "6.6.6.6", remark=None),  # unmarked → untouched
@@ -403,8 +407,8 @@ def test_plan_marker_mode_deletes_stale_marked_leftovers():
         existing, domain="example.com", names=["home"],
         ipv4="8.8.8.8", ipv6=None, comment="ddns",
     )
-    deleted = [p for p in plan if p["action"] == "deleted"]
-    assert [(d["record"], d["type"], d["id"]) for d in deleted] == [("old", "A", "1")]
+    assert not any(p["action"] == "deleted" for p in plan), plan
+    assert not any(p["record"] in ("old", "user") for p in plan)
     added = [p for p in plan if p["action"] == "added"]
     assert [(a["record"], a["type"]) for a in added] == [("home", "A")]
 

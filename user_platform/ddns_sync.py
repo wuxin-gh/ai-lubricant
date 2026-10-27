@@ -275,25 +275,30 @@ def plan_reconcile(
     types: list[str] | None = None,
 ) -> list[dict]:
     """Compute the change list that makes the provider's records match this
-    record's configuration exactly — the invariant is **(domain + comment) must
-    equal this record's config**, and only for the **selected DNS types**.
+    record's configuration exactly, **within the sub-domains it configures**.
+
+    Hard scope rule: a record only ever touches A/AAAA records whose sub-domain
+    is in ``names`` — both modes, no exceptions. Sub-domains outside ``names``
+    are never adopted, never re-marked, never deleted, even if they carry the
+    marker. This is what keeps two records (or two accounts sharing a marker)
+    from deleting each other's records, and what makes "remove a sub-domain from
+    ``names``" hand that DNS record back to the user instead of deleting it.
 
     ``existing`` is the provider's raw A/AAAA records for ``domain``, each row a
     dict with **relative** keys: ``name`` (RR / sub-domain), ``type``, ``value``
     (or ``content``), the record ``id``, and the provider's remark field
     (``remark`` for aliyun, ``comment`` for cloudflare). ``comment`` is the
-    managed marker:
+    managed marker, applied **within** ``names``:
 
-    * **comment set** — the manageable universe is only records that carry a
-      remark ("备注了的", whatever the text). Unmarked user records are never
-      touched. Such records are then reconciled to exactly this config: value
-      pointed at the current IP, remark refreshed to ``comment`` when it differs
-      (so editing the comment re-marks old records instead of orphaning them),
-      sub-domains outside ``names`` deleted, duplicates collapsed.
-    * **comment empty (takeover)** — the universe is every A/AAAA whose
-      sub-domain is in ``names``, marked or not (user-created records inside the
-      list are adopted and pointed at the current IP). Duplicates beyond the
-      first per key are deleted; sub-domains outside ``names`` are never touched.
+    * **comment set (marker mode)** — within ``names``, the manageable universe
+      is only records that carry a remark ("备注了的", whatever the text);
+      unmarked user records are left alone. Those records are reconciled to this
+      config: value pointed at the current IP, remark refreshed to ``comment``
+      when it differs (so editing the comment re-marks old records instead of
+      orphaning them), duplicates collapsed.
+    * **comment empty (takeover mode)** — within ``names``, the universe is
+      every A/AAAA record, marked or not (user-created records inside the list
+      are adopted and pointed at the current IP); duplicates collapsed.
 
     ``types`` is the record's DNS-type whitelist (subset of ``A``/``AAAA``;
     ``None`` → both, so pre-``types`` records keep managing both families). It
@@ -302,9 +307,9 @@ def plan_reconcile(
     A selected family whose address is missing this run is left completely
     alone (a transient IPv6 probe failure must not delete the AAAA we made
     earlier). A **deselected** family is out of scope: in marker mode its marked
-    records are deleted (turning AAAA off cleans up the AAAA we created), while
-    in takeover mode nothing outside the selected set is touched (consistent
-    with "sub-domains outside ``names`` are never touched").
+    records **on configured sub-domains** are deleted (turning AAAA off cleans
+    up the AAAA we created), while in takeover mode nothing outside the selected
+    set is touched.
 
     Returns ``{action, record, type, ip, id?}`` actions, action ∈ ``updated`` /
     ``added`` / ``deleted`` / ``adopted`` (``id`` present for every action except
@@ -344,17 +349,25 @@ def plan_reconcile(
 
     # Group the manageable existing rows by (sub, type). Duplicates within a key
     # are preserved so the extras can be deleted.
+    #
+    # Scope is **always** limited to ``names`` — both modes. A record only ever
+    # touches the sub-domains it is configured to publish; sub-domains outside
+    # ``names`` are never adopted, never re-marked, never deleted, regardless of
+    # marker. This is the fix for "marker mode deleted records on sub-domains I
+    # didn't configure" (and the related "two records sharing a marker deleted
+    # each other's sub-domains"): the marker identifies *which* records within
+    # the configured names are ours to manage, not a license to sweep the whole
+    # zone.
     groups: dict[tuple[str, str], list[dict]] = {}
     for row in existing:
         ip_type = str(row.get("type") or "")
         if ip_type not in _DEFAULT_TYPES:
             continue
         sub = _sub(row)
-        if comment:
-            if not _marked(row):
-                continue  # unmarked = user-created; never touch
-        elif sub not in names_set:
-            continue  # takeover only adopts the listed sub-domains
+        if sub not in names_set:
+            continue  # outside the configured names → never touch, either mode
+        if comment and not _marked(row):
+            continue  # marker mode: within names, only manage marked records
         groups.setdefault((sub, ip_type), []).append(row)
 
     desired: dict[tuple[str, str], str] = {}
@@ -368,14 +381,21 @@ def plan_reconcile(
     active_types = {t for (_, t) in desired}
 
     plan: list[dict] = []
-    # Delete: a deselected family (marker mode only — clean up what we made),
-    # keys not desired (stale leftovers / sub removed from the list), plus every
-    # duplicate beyond the first per desired key (collapse to exactly one).
+    # Delete (always within ``names`` — see the scoping above): a deselected
+    # family (marker mode only — clean up what we made on OUR sub-domains), plus
+    # every duplicate beyond the first per desired key (collapse to exactly one).
+    #
+    # There is deliberately no "delete a sub-domain that left the names list"
+    # branch: a record only manages the sub-domains it currently configures, so
+    # removing one from ``names`` hands its DNS record back to the user rather
+    # than deleting it (and two records sharing a marker can never delete each
+    # other's sub-domains).
     for key, rows in groups.items():
         sub, ip_type = key
         if ip_type not in selected:
-            # Deselected family. Marker mode: these are platform leftovers →
-            # delete. Takeover mode: out of scope → never touch.
+            # Deselected family. Marker mode: these are platform leftovers on a
+            # configured sub-domain → delete. Takeover mode: out of scope → never
+            # touch.
             if comment:
                 for row in rows:
                     plan.append({"action": "deleted", "record": sub, "type": ip_type,
@@ -383,14 +403,11 @@ def plan_reconcile(
             continue
         if ip_type not in active_types:
             continue  # selected but no address this run → leave the family alone
-        if key in desired:
-            for extra in rows[1:]:
-                plan.append({"action": "deleted", "record": sub, "type": ip_type,
-                             "ip": _value(extra), "id": str(extra.get("id") or "")})
-        else:
-            for row in rows:
-                plan.append({"action": "deleted", "record": sub, "type": ip_type,
-                             "ip": _value(row), "id": str(row.get("id") or "")})
+        # key is in desired (groups is names-scoped, the type is selected and an
+        # address resolved), so the only deletion left is collapsing duplicates.
+        for extra in rows[1:]:
+            plan.append({"action": "deleted", "record": sub, "type": ip_type,
+                         "ip": _value(extra), "id": str(extra.get("id") or "")})
 
     # Update / add / adopt: every desired key converges to one record with the
     # current IP.

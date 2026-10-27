@@ -1,11 +1,12 @@
 # alb-main.service —— 数据服务（对外唯一入口）
 #
-# After=alb-node.service：控制面先行（切换铁律，避免主服务起来后控制面还在换）。
-# EnvironmentFile 与 alb-node 同一份 shared/alb.env（APP_VERSION 全局一致）。
+# 控制面（`python -m node_server`，h2c）已不单独成单元：main 在自身生命周期内
+# 把它作为子进程拉起并监管（node_server_supervisor.py）。因此本单元不再 After=
+# alb-node；重启本单元 = 重启主服务 + 控制面一起（子进程随父生死）。
+# EnvironmentFile 是 shared/alb.env（APP_VERSION + 运行时数据目录覆盖）。
 [Unit]
 Description=Ai Lubricant 数据服务
-After=network.target alb-node.service
-Wants=alb-node.service
+After=network.target
 
 [Service]
 Type=simple

@@ -198,6 +198,8 @@ async def create_totp_credential(
     except ValueError as exc:
         raise _err(exc)
     full = await totp_store.get_credential(str(user.id), meta["id"])
+    from mcp_runtime import totp_push
+    await totp_push.invalidate(str(user.id))
     return {"ok": True, "entry": full or meta}
 
 
@@ -221,6 +223,8 @@ async def update_totp_credential(
     if meta is None:
         raise HTTPException(status_code=404, detail="记录不存在")
     full = await totp_store.get_credential(str(user.id), meta["id"])
+    from mcp_runtime import totp_push
+    await totp_push.invalidate(str(user.id))
     return {"ok": True, "entry": full or meta}
 
 
@@ -268,6 +272,8 @@ async def delete_totp_credential(
         raise HTTPException(status_code=404, detail="记录不存在")
     if not await totp_store.delete_credential(owner, int(body.entry_id)):
         raise HTTPException(status_code=404, detail="记录不存在")
+    from mcp_runtime import totp_push
+    await totp_push.invalidate(owner)
     return {"ok": True, "deleted": True}
 
 
@@ -360,6 +366,8 @@ async def import_totp_credentials(
             imported += 1
 
     await _audit_import_export(user, kind="import", imported=imported, overwritten=overwritten, errors=error_count)
+    from mcp_runtime import totp_push
+    await totp_push.invalidate(str(user.id))
     return {
         "ok": True,
         "imported": imported,

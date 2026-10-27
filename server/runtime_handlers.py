@@ -221,7 +221,8 @@ async def _on_cooldown_event(name: str | None, payload: dict) -> None:
             return
         until = None if info.get("permanent") else float(info.get("until") or 0)
         ModelClientPool.apply_cooldown_event(
-            provider, username, None, until, str(info.get("reason") or "")
+            provider, username, None, until, str(info.get("reason") or ""),
+            str(info.get("category") or "")
         )
     except Exception as exc:
         logger.warning(f"[runtime_handlers] cooldown 事件 {name} 处理失败: {exc}")

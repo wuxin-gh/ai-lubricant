@@ -556,16 +556,8 @@ class CustomProvider(BaseProvider):
         return self._channel_get("speech_path", "/v1/audio/speech")
 
     @property
-    def supports_tts(self):
-        return bool(self._channel_get("supports_tts", False))
-
-    @property
-    def supports_image_generation(self):
-        return bool(self._channel_get("supports_image_generation", False))
-
-    @property
-    def supports_video_generation(self):
-        return bool(self._channel_get("supports_video_generation", False))
+    def embeddings_path(self):
+        return self._channel_get("embeddings_path", "/v1/embeddings")
 
     @property
     def upstream_stream(self):
@@ -3229,8 +3221,6 @@ class CustomProvider(BaseProvider):
         return await self._post_media(self._image_url(kwargs), payload, "image", kwargs)
 
     async def generate_video(self, model_id: str, prompt: str, **kwargs) -> dict:
-        if not self.supports_video_generation:
-            raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME} 不支持视频生成")
         payload = {
             "model": self._upstream_model_id(model_id),
             "prompt": prompt,
@@ -3242,8 +3232,6 @@ class CustomProvider(BaseProvider):
         return await self._post_media(self._video_url(kwargs), payload, "video", kwargs)
 
     async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
-        if not self.supports_tts:
-            raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME} 不支持语音合成")
         payload = {
             "model": self._upstream_model_id(model_id),
             "input": text,
@@ -3252,6 +3240,22 @@ class CustomProvider(BaseProvider):
             "voice", "response_format", "speed", "instructions", "user",
         ))
         return await self._post_media(self._speech_url(kwargs), payload, "tts", kwargs)
+
+    async def create_embedding(self, model_id: str, input: list[str] | str, **kwargs) -> dict:
+        payload = {
+            "model": self._upstream_model_id(model_id),
+            "input": input,
+        }
+        self._copy_present(kwargs, payload, (
+            "user",
+        ))
+        return await self._post_media(self._embeddings_url(kwargs), payload, "embeddings", kwargs)
+
+    def _embeddings_url(self, kwargs: dict | None = None) -> str:
+        channel = getattr(self, "_channel", None)
+        if channel is not None:
+            return self._url(channel.embeddings_path or "/v1/embeddings")
+        return self._url(self.embeddings_path or "/v1/embeddings")
 
     async def _post_media(self, url: str, payload: dict, endpoint: str, kwargs: dict) -> dict:
         headers = self._headers("openai", kwargs=kwargs)

@@ -6,12 +6,20 @@
 
 ## 架构概览
 
-服务由**两个独立 Python 进程**组成，共用同一份 `.env`、同一套 PostgreSQL / Redis：
+服务由**一个主进程 + 一个控制面子进程**组成，共用同一份 `.env`、同一套 PostgreSQL / Redis：
 
 | 进程 | 入口 | 服务器 | 协议 | 端口 | 可达性 |
 |---|---|---|---|---|---|
 | 数据服务 | `python main.py` | uvicorn | HTTP/1.1 + WebSocket + SSE | `8001` | 对外唯一入口 |
-| 控制服务 | `python -m node_server` | Hypercorn + h2c | 先验式 HTTP/2 明文 | `8003` | 仅节点与数据服务内部可达 |
+| 节点控制面 | `python -m node_server`（**由数据服务作为子进程拉起并监管**） | Hypercorn + h2c | 先验式 HTTP/2 明文 | `8003` | 仅节点与数据服务内部可达 |
+
+> **2026-10-27 变更**：节点控制面不再是独立部署单元。它是数据服务的子进程——
+> `main.py` 在 lifespan 里 spawn 并监管它（崩溃指数退避重启，见仓库根
+> `node_server_supervisor.py`），main 起则起、main 停则停。**它仍是一个独立进程**
+> 的原因不是"解耦"，而是协议分层：NodeConnect 走 HTTP/2 明文（h2c），uvicorn 不
+> 讲 h2c，控制面必须有自己的 Hypercorn。设 `NODE_SERVER_SUPERVISE=false` 可退回
+> 两进程手工部署（见 `docs/ENV_VARS.md`）。因此部署/重启时**只需处理 `main` 一个
+> 引擎**——控制面随它一起起落。
 
 **谁连谁**：
 
@@ -55,15 +63,15 @@ cp .env.example .env
 #                     openssl rand -base64 48  → AGENT_ATTACHMENT_SIGNING_KEY=
 #    c) 都没有：      浏览器搜「random hex generator」生成随机串填入
 
-# 3. 一键起依赖 + 两进程
-docker compose up -d --build          # postgres + redis + ai-lubricant + node-server
+# 3. 一键起依赖 + 主容器（控制面是其子进程，一起起）
+docker compose up -d --build          # postgres + redis + ai-lubricant (+ tunnel-server)
 #   改了 .env 必须 up 重建，restart 不重新解析 env_file（改密钥后无效）
 
 # 4.（可选）启用 ClickHouse
 docker compose --profile clickhouse up -d
 ```
 
-compose 内 `ai-lubricant` / `node-server` / `tunnel-server` 共用同一镜像 `ai-lubricant:<TAG>`：**只由 `ai-lubricant` 服务 `build:` 一次**，另两个服务仅 `image:` 引用（`pull_policy: never`）——避免同 tag 并行构建互踩、以及被当成远程镜像去 pull。三者分别 `CMD python main.py` / `python -m node_server` / `python -m tunnel_server`，PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（容器读同一文件）。
+compose 内 `ai-lubricant` / `tunnel-server` 共用同一镜像 `ai-lubricant:<TAG>`：**只由 `ai-lubricant` 服务 `build:` 一次**，`tunnel-server` 仅 `image:` 引用（`pull_policy: never`）——避免同 tag 并行构建互踩、以及被当成远程镜像去 pull。节点控制面（`python -m node_server`，h2c）**不再是独立 compose 服务**：它是 `ai-lubricant` 容器内 main 拉起的子进程，绑 `0.0.0.0:8003`，宿主端口映射（`${NODE_CONTROL_PUBLIC_PORT:-8003}:8003`）挂在 `ai-lubricant` 服务上；`tunnel-server` 经服务名 `ai-lubricant:8003` 调它。PG/Redis 通过环境变量指向容器服务名 `postgres`/`redis`，`node_control_token` 由 .env 传递（容器读同一文件）。
 
 端口映射：宿主 `3006 → 8001`（数据服务）、`8003 → 8003`（控制服务）、`15432 → 5432`（PG）、`6479 → 6379`（Redis）。
 
@@ -104,9 +112,10 @@ cp .env.example .env
 #   [postgres] host=10.x.x.x port=15432 ...
 #   [redis]    host=10.x.x.x port=6579 ...
 
-# 3. 两个终端各起一个进程
-python main.py            # 终端 1：数据服务 :8001
-python -m node_server     # 终端 2：控制服务 :8003
+# 3. 起数据服务（控制面是它的子进程，一起拉起）
+python main.py            # 数据服务 :8001；:8003 控制面由它监管，无需另开终端
+#   特殊情况需要分开跑时：NODE_SERVER_SUPERVISE=false python main.py，
+#   另开终端 python -m node_server（:8003）
 ```
 
 中间件也可本机用 compose 起、应用裸跑：`docker compose up -d postgres redis`，再让 `.env` 指向 `127.0.0.1`。
@@ -183,8 +192,8 @@ web 进程（数据服务）
        ↓
 server_updater.sh
   认领标记(mv) → 校验 tag → 预检关键文件 → venv + pip install
-  → 翻 current 指针 → 写 APP_VERSION → 重启 alb-node → 等 :8003 健康
-  → 重启 alb-main + alb-tunnel → 健康验证 → 失败回切旧版 → GC（保留 current + 最近 2 版）
+  → 翻 current 指针 → 写 APP_VERSION → 重启 alb-main（控制面子进程随它一起换新）
+  → 等 :8001/mcp/health + :8003/health（子进程）→ 重启 alb-tunnel → 健康验证 → 失败回切旧版 → GC（保留 current + 最近 2 版）
 ```
 
 **为什么执行在宿主侧而不是 web 进程**：systemd 停服务会按 cgroup 杀掉该单元的全部后代，web 进程 spawn 的升级脚本会被一起杀死（checkout 做一半）。且 bash 边读边执行，脚本原件被替换后会读到乱字节。宿主侧独立进程两者都规避。
@@ -205,7 +214,7 @@ server_updater.sh
 
 ```bash
 # 查看状态
-systemctl status alb-node alb-main alb-tunnel
+systemctl status alb-main alb-tunnel
 systemctl list-timers alb-upgrade.timer
 curl -s http://127.0.0.1:8001/api/v1/server/config | grep current_version
 
@@ -257,7 +266,7 @@ supervisord -c <生成的 conf 路径> -n
 
 ### 形态 G：托管平台单容器（创空间类）
 
-面向「推送 git 仓库触发构建、跑 Dockerfile、单容器、无 compose、无持久卷、应用须自己绑固定端口」的托管平台（如创空间）。用 [Dockerfile.codespace](Dockerfile.codespace) + [deploy/codespace/entrypoint.sh](deploy/codespace/entrypoint.sh)：一个容器内用 supervisord 拉起 PG + Redis + node-server + main + tunnel-server，**对外只监听 7860**（平台约定端口，`SERVER_PORT` 驱动 main）。
+面向「推送 git 仓库触发构建、跑 Dockerfile、单容器、无 compose、无持久卷、应用须自己绑固定端口」的托管平台（如创空间）。用 [Dockerfile.codespace](Dockerfile.codespace) + [deploy/codespace/entrypoint.sh](deploy/codespace/entrypoint.sh)：一个容器内用 supervisord 拉起 PG + Redis + main + tunnel-server（节点控制面 h2c 是 main 的子进程，由 main 监管），**对外只监听 7860**（平台约定端口，`SERVER_PORT` 驱动 main）。
 
 平台侧配置（对照 ModelScope `deploy_schema.json`）：
 
@@ -352,9 +361,13 @@ pnpm install && pnpm build    # 产物落到 user-frontend/dist
 ## 启动顺序与切换铁律
 
 1. 起 PG → Redis（或确认远端可达）。
-2. 起控制服务 `python -m node_server`（或 compose 的 `node-server`）。
-3. 起数据服务 `python main.py`（或 compose 的 `ai-lubricant`）。
-4. 切换控制服务版本：**先停旧进程，再启新进程**，禁止双 Registry 同时下发。
+2. 起数据服务 `python main.py`（或 compose 的 `ai-lubricant`）——节点控制面是它的
+   子进程，由它自动拉起，**无需先单独起控制面**。
+3. 切换版本 / 重启：直接重启数据服务即可（systemd 按 cgroup 杀整棵进程树，旧控制面
+   子进程随旧 main 一起停，新控制面随新 main 起），天然满足「绝不让两个 Registry
+   同时对同一批节点下发」——起落被串行化在同一父进程里。
+   - 仅当 `NODE_SERVER_SUPERVISE=false`（两进程手工部署）时，才需自行保证控制面
+     先停旧再起新。
 
 ## 验证
 

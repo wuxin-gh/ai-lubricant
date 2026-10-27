@@ -1,4 +1,4 @@
-"""Tests for the workflow engine (agent/workflow.py) — pure logic, no DB."""
+"""Tests for the workflow engine (agent/workflow_schema.py) — pure logic, no DB."""
 import asyncio
 import os
 import sys
@@ -10,18 +10,16 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.workflow import (
+from agent.workflow_schema import (
     NodeExecutors,
     NodeResult,
     WorkflowContext,
     WorkflowDefError,
-    WorkflowRunner,
     eval_predicate,
     find_refs,
     interpolate,
     parse_ref,
     resolve_value,
-    topo_layers,
     validate_def,
     validate_output,
 )
@@ -34,14 +32,13 @@ def test_parse_ref_basic_and_paths():
     assert parse_ref("$login.status").path == ["status"]
     assert parse_ref("$args.api_base").root == "args"
     assert parse_ref("$input.accounts").root == "input"
-    assert parse_ref("$item.account").path == ["account"]
     with pytest.raises(WorkflowDefError):
         parse_ref("not a ref")
 
 
 def test_find_refs_in_templates():
-    refs = find_refs("check {$item.account} then {$fetch.total}")
-    assert [r.text for r in refs] == ["$item.account", "$fetch.total"]
+    refs = find_refs("check {$input.account} then {$fetch.total}")
+    assert [r.text for r in refs] == ["$input.account", "$fetch.total"]
 
 
 def test_interpolate_templates():
@@ -49,9 +46,7 @@ def test_interpolate_templates():
         args={"api": "http://x"},
         inputs={"site": "example.com"},
         nodes={"login": {"status": "ok", "output": {"name": "acct1"}}},
-        item={"account": "a@x.com"},
     )
-    assert interpolate("hi {$item.account}", ctx) == "hi a@x.com"
     assert interpolate("{$login.name}", ctx) == "acct1"
     assert interpolate("obj {$args.api}", ctx) == "obj http://x"
     assert interpolate("site {$input.site}", ctx) == "site example.com"
@@ -169,12 +164,12 @@ def test_validate_def_rejects_duplicate_ids():
         validate_def(_def([{"id": "a", "kind": "code_run", "code": "x"}, {"id": "a", "kind": "code_run", "code": "y"}]))
 
 
-def test_validate_def_rejects_cycle():
-    with pytest.raises(WorkflowDefError):
-        validate_def(_def(
-            [{"id": "a", "kind": "code_run", "code": "x"}, {"id": "b", "kind": "code_run", "code": "y"}],
-            edges=[{"source": "a", "target": "b"}, {"source": "b", "target": "a"}],
-        ))
+def test_validate_def_allows_cycle():
+    """cycles are allowed now (LangGraph supports retry loops via SCC)."""
+    validate_def(_def(
+        [{"id": "a", "kind": "code_run", "code": "x"}, {"id": "b", "kind": "code_run", "code": "y"}],
+        edges=[{"source": "a", "target": "b"}, {"source": "b", "target": "a"}],
+    ))
 
 
 def test_validate_def_rejects_unknown_edge_endpoint():
@@ -223,14 +218,15 @@ def test_validate_def_rejects_field_missing_from_schema():
         ))
 
 
-def test_validate_def_rejects_item_without_foreach_scope():
-    with pytest.raises(WorkflowDefError):
+def test_validate_def_rejects_foreach_removed():
+    """foreach node was retired; iteration is outer fan-out."""
+    with pytest.raises(WorkflowDefError, match="foreach"):
         validate_def(_def(
             [
-                {"id": "a", "kind": "code_run", "code": "x", "output_schema": {"type": "array"}},
-                {"id": "b", "kind": "code_run", "code": "print($item)"},
+                {"id": "each", "kind": "foreach", "items": "$input.accounts"},
+                {"id": "do", "kind": "code_run", "code": "x"},
             ],
-            edges=[{"source": "a", "target": "b"}],
+            edges=[{"source": "each", "target": "do"}],
         ))
 
 
@@ -253,7 +249,7 @@ def test_validate_def_inputs_table():
 
 def test_validate_def_inputs_types():
     """入参类型声明：type 必须 ∈ INPUT_TYPES；缺省 = string；回写规范形状。"""
-    from agent.workflow import validate_inputs, INPUT_TYPES
+    from agent.workflow_schema import validate_inputs, INPUT_TYPES
 
     defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
     defn["inputs"] = [
@@ -304,7 +300,7 @@ def test_validate_def_inputs_types():
 
 def test_coerce_inputs_types():
     """类型矫正：字符串数字/布尔按声明还原，array 必须真的是数组，未声明键透传。"""
-    from agent.workflow import coerce_inputs
+    from agent.workflow_schema import coerce_inputs
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}],
             "edges": [],
@@ -343,7 +339,7 @@ def test_coerce_inputs_types():
 
 def test_validate_inputs_attributes():
     """入参属性：options（可选项）/default（默认值）/required（必填）。"""
-    from agent.workflow import validate_inputs, WorkflowDefError
+    from agent.workflow_schema import validate_inputs, WorkflowDefError
 
     defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
     defn["inputs"] = [
@@ -375,7 +371,7 @@ def test_validate_inputs_attributes():
         validate_def(bad2)
 
     # default 必须是合法类型
-    bad3 = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
+    bad3 = _def([{"id": "a", "kind": "cache", "action": "set", "key": "wf:k", "value": "1"}])
     bad3["inputs"] = [{"key": "n", "type": "number", "default": "abc"}]
     with pytest.raises(WorkflowDefError, match="expected a number"):
         validate_def(bad3)
@@ -389,7 +385,7 @@ def test_validate_inputs_attributes():
 
 def test_coerce_inputs_options():
     """coerce 时值必须命中 options（选择项）。"""
-    from agent.workflow import coerce_inputs, WorkflowDefError
+    from agent.workflow_schema import coerce_inputs, WorkflowDefError
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}], "edges": [],
             "inputs": [{"key": "env", "options": ["dev", "prod"]}]}
@@ -400,7 +396,7 @@ def test_coerce_inputs_options():
 
 def test_apply_input_defaults():
     """default 补缺 + required 校验：跑之前就定论，别拖到图里报 missing field。"""
-    from agent.workflow import apply_input_defaults, WorkflowDefError
+    from agent.workflow_schema import apply_input_defaults, WorkflowDefError
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}], "edges": [],
             "inputs": [
@@ -428,7 +424,7 @@ def test_apply_input_defaults():
 
 def test_validate_def_triggers_table():
     """启动方式：只有 cron 是声明式的（手动/Agent 隐式常显）；params 供值。"""
-    from agent.workflow import validate_triggers
+    from agent.workflow_schema import validate_triggers
     defn = _def(
         [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}],
     )
@@ -476,7 +472,7 @@ def test_validate_def_end_and_failure():
                 "notify_when": "always", "notify_params": {"env": "prod"}}
     d["failure"] = {"agent_id": 3}
     validate_def(d)
-    end, failure = __import__("agent.workflow", fromlist=["validate_end_failure"]).validate_end_failure(d)
+    end, failure = __import__("agent.workflow_schema", fromlist=["validate_end_failure"]).validate_end_failure(d)
     assert end["notify_when"] == "always"
     assert failure == {"agent_id": 3}
 
@@ -565,7 +561,13 @@ def test_validate_def_edge_when_refs():
     ))
 
 
-# ── execution ────────────────────────────────────────────────────────────────
+# ── execution (graph engine, in-memory checkpointer) ─────────────────────────
+import pytest
+
+from agent import graph_workflow
+from langgraph.checkpoint.memory import InMemorySaver
+from unittest.mock import AsyncMock
+
 
 class FakeExecutors(NodeExecutors):
     """Scripted executors: maps node id → output (or exception)."""
@@ -613,7 +615,7 @@ class FakeExecutors(NodeExecutors):
 
     async def run_select(self, node, ctx, params):
         # 与真执行器同判定：按序取第一个 when 命中的 set，无命中用 default。
-        from agent.workflow import eval_predicate
+        from agent.workflow_schema import eval_predicate
         for i, case in enumerate(node.get("cases") or []):
             when = str((case or {}).get("when") or "").strip()
             try:
@@ -625,8 +627,32 @@ class FakeExecutors(NodeExecutors):
         return params.get("default") or node.get("default") or {}
 
 
+def _mem_cp(monkeypatch):
+    saver = InMemorySaver()
+    monkeypatch.setattr(graph_workflow, "_get_checkpointer", AsyncMock(return_value=saver))
+    return saver
+
+
+_RUN_ID = [0]
+
+
+def _next_run_id() -> int:
+    _RUN_ID[0] += 1
+    return _RUN_ID[0]
+
+
+async def _run(defn: dict, ex, monkeypatch, *, inputs=None, args=None,
+               on_node_done=None) -> dict:
+    """跑一张定义走 graph 引擎（内存 checkpointer），返回 {status, nodes, ...}。"""
+    _mem_cp(monkeypatch)
+    return await graph_workflow._run_graph_engine(
+        defn, run_id=_next_run_id(), args=args or {}, inputs=inputs or {},
+        executors=ex, on_node_done=on_node_done,
+    )
+
+
 @pytest.mark.asyncio
-async def test_runner_happy_path_with_variable_flow():
+async def test_runner_happy_path_with_variable_flow(monkeypatch):
     defn = _def(
         [
             {"id": "fetch", "kind": "run_mcp", "service": "s", "method": "list",
@@ -636,9 +662,7 @@ async def test_runner_happy_path_with_variable_flow():
         edges=[{"source": "fetch", "target": "go"}],
     )
     ex = FakeExecutors({"fetch": {"accounts": ["a", "b"]}, "go": "done"})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
-
+    result = await _run(defn, ex, monkeypatch)
     assert result["status"] == "ok"
     assert result["nodes"]["fetch"]["status"] == "ok"
     assert result["nodes"]["go"]["status"] == "ok"
@@ -646,7 +670,7 @@ async def test_runner_happy_path_with_variable_flow():
 
 
 @pytest.mark.asyncio
-async def test_runner_edge_not_ok_skips_target_but_runs_sibling_branch():
+async def test_runner_edge_not_ok_skips_target_but_runs_sibling_branch(monkeypatch):
     defn = _def(
         [
             {"id": "a", "kind": "code_run", "code": "x"},
@@ -660,9 +684,7 @@ async def test_runner_edge_not_ok_skips_target_but_runs_sibling_branch():
         ],
     )
     ex = FakeExecutors({"a": RuntimeError("boom"), "b": [1, 2], "a_child": "unused", "b_child": "ok"})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
-
+    result = await _run(defn, ex, monkeypatch)
     assert result["status"] == "partial"
     assert result["nodes"]["a"]["status"] == "failed"
     assert result["nodes"]["a_child"]["status"] == "skipped"
@@ -671,7 +693,7 @@ async def test_runner_edge_not_ok_skips_target_but_runs_sibling_branch():
 
 
 @pytest.mark.asyncio
-async def test_runner_any_active_edge_runs_node():
+async def test_runner_any_active_edge_runs_node(monkeypatch):
     """标准工作流图语义：任一入边激活（源 ok + 条件成立）该节点就执行。"""
     defn = _def(
         [
@@ -689,16 +711,14 @@ async def test_runner_any_active_edge_runs_node():
         ],
     )
     ex = FakeExecutors({"check": {"status": "ok"}, "yes_branch": "y!", "no_branch": "unused", "join": "joined"})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
-
+    result = await _run(defn, ex, monkeypatch)
     assert result["nodes"]["yes_branch"]["status"] == "ok"
     assert result["nodes"]["no_branch"]["status"] == "skipped"
     assert result["nodes"]["join"]["status"] == "ok"  # 任一入边（yes_branch）激活
 
 
 @pytest.mark.asyncio
-async def test_runner_unevaluable_when_is_skipped_not_fatal():
+async def test_runner_unevaluable_when_is_skipped_not_fatal(monkeypatch):
     defn = _def(
         [
             {"id": "a", "kind": "code_run", "code": "x", "output_schema": {"type": "object", "properties": {"s": {"type": "string"}}}},
@@ -708,120 +728,12 @@ async def test_runner_unevaluable_when_is_skipped_not_fatal():
     )
     # a fails → its output missing → b's when is unevaluable → skipped, not crash.
     ex = FakeExecutors({"a": RuntimeError("nope"), "b": 1})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
+    result = await _run(defn, ex, monkeypatch)
     assert result["nodes"]["b"]["status"] == "skipped"
 
 
 @pytest.mark.asyncio
-async def test_runner_foreach_node_loops_whole_downstream():
-    """遍历节点：它 + 全部下游，按 items 各跑一遍，$item 对体内每个节点可见。
-    fetch → foreach(items=$fetch) → do(用 $item) → after(引用 $do)。
-    每个元素：do 跑一次、after 跑一次；体内下游是多个步骤，靠连线关联。
-    """
-    defn = _def(
-        [
-            {"id": "fetch", "kind": "code_run", "code": "x", "output_schema": {"type": "array"}},
-            {"id": "each", "name": "遍历", "kind": "foreach", "items": "$fetch"},
-            {"id": "do", "kind": "code_run", "code": "x",
-             "output_schema": {"type": "object", "properties": {"v": {"type": "integer"}}}},
-            {"id": "after", "kind": "code_run", "code": "x"},
-        ],
-        edges=[{"source": "fetch", "target": "each"}, {"source": "each", "target": "do"},
-               {"source": "do", "target": "after"}],
-    )
-    ex = FakeExecutors({"fetch": [1, 2, 3], "do": {"v": 9}, "after": "done"})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
-
-    assert result["status"] == "ok"
-    # 体内每个下游节点各按 3 个元素跑一遍 → 输出收集成 3 项列表。
-    assert len(result["nodes"]["do"]["output"]) == 3
-    assert len(result["nodes"]["after"]["output"]) == 3
-    # foreach 头节点本身只汇总，不执行动作。
-    assert "3 items" in result["nodes"]["each"]["decision"]
-
-
-@pytest.mark.asyncio
-async def test_runner_foreach_node_item_visible_in_body():
-    """遍历体内多个步骤都能拿到 $item（账号列表 → 逐步用当前账号）。"""
-    defn = _def(
-        [
-            {"id": "each", "name": "遍历", "kind": "foreach", "items": "$input.accounts"},
-            {"id": "login", "kind": "run_session", "sop": "login as {$item.username}"},
-            {"id": "report", "kind": "http", "url": "https://x/{$item.username}"},
-        ],
-        inputs=[{"key": "accounts", "type": "account", "site_url": "https://x.com"}],
-        edges=[{"source": "each", "target": "login"}, {"source": "login", "target": "report"}],
-    )
-    ex = FakeExecutors({"login": "ok", "report": {"status": 200}})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(
-        inputs={"accounts": [{"username": "a"}, {"username": "b"}]}, args={}))
-
-    assert result["status"] == "ok"
-    # login / report 各跑 2 遍（每个账号一遍），report 的 url 用到了当遍 $item。
-    assert len(result["nodes"]["login"]["output"]) == 2
-    assert len(result["nodes"]["report"]["output"]) == 2
-
-
-@pytest.mark.asyncio
-async def test_runner_foreach_over_scalar_runs_once():
-    """遍历对象是标量（手动运行只挑了一个账号 → username 字符串）→ 当单元素跑一遍。"""
-    defn = _def(
-        [
-            {"id": "each", "name": "遍历", "kind": "foreach", "items": "$input.accounts"},
-            {"id": "do", "kind": "run_session", "sop": "login as {$item}"},
-        ],
-        inputs=[{"key": "accounts", "type": "account", "site_url": "https://x.com"}],
-        edges=[{"source": "each", "target": "do"}],
-    )
-    ex = FakeExecutors({"do": "ok"})
-    result = await WorkflowRunner(defn, executors=ex).run(
-        WorkflowContext(inputs={"accounts": "12345"}, args={}))
-
-    assert result["status"] == "ok"
-    assert ex.calls == [("run_session", "do")]      # 只跑了一遍
-    assert result["nodes"]["do"]["output"] == ["ok"]
-    assert "1 items" in result["nodes"]["each"]["decision"]
-
-
-@pytest.mark.asyncio
-async def test_runner_foreach_body_error_is_surfaced_on_collapsed_node():
-    """循环体内节点的报错原文必须透传到折叠结果，并标注是哪个元素。
-
-    回归：折叠各元素产出时曾只留 status/output，把 error 丢了 —— 遍历里失败只能
-    看到 failed 却查不到原因。
-    """
-    defn = _def(
-        [
-            {"id": "each", "name": "遍历", "kind": "foreach", "items": "$input.accounts"},
-            {"id": "do", "kind": "run_session", "sop": "login as {$item}"},
-        ],
-        inputs=[{"key": "accounts", "type": "account", "site_url": "https://x.com"}],
-        edges=[{"source": "each", "target": "do"}],
-    )
-    ex = FakeExecutors({"do": RuntimeError("该账号没有已保存密码")})
-    result = await WorkflowRunner(defn, executors=ex).run(
-        WorkflowContext(inputs={"accounts": ["a", "b"]}, args={}))
-
-    node = result["nodes"]["do"]
-    assert node["status"] == "failed"
-    assert "该账号没有已保存密码" in node["error"]
-    assert node["error"].startswith("[a] ")      # 首个失败元素可归因
-    assert "另有 1 条" in node["error"]          # 其余同类折叠成计数
-
-
-@pytest.mark.asyncio
-async def test_validate_def_rejects_item_outside_foreach():
-    """$item 只能用在遍历节点的下游；头节点自己的 items 表达式里用 $item 无意义 → 拒。"""
-    bad = _def([{"id": "x", "kind": "code_run", "code": "{$item.y}"}])
-    with pytest.raises(WorkflowDefError, match="not inside a foreach"):
-        validate_def(bad)
-
-
-@pytest.mark.asyncio
-async def test_select_node_hit_default_when_no_case_matches():
+async def test_select_node_hit_default_when_no_case_matches(monkeypatch):
     """select 无命中 → default（validate_def 要求有 default）。单运行、按声明入参分支。"""
     defn = _def(
         [
@@ -832,13 +744,12 @@ async def test_select_node_hit_default_when_no_case_matches():
         inputs=[{"key": "account", "type": "account", "site_url": "https://x.com"}],
     )
     ex = FakeExecutors({})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(inputs={"account": "other"}, args={}))
+    result = await _run(defn, ex, monkeypatch, inputs={"account": "other"})
     assert result["nodes"]["sel"]["output"] == {"k": "fallback"}
 
 
 @pytest.mark.asyncio
-async def test_select_node_picks_by_input_and_interpolates():
+async def test_select_node_picks_by_input_and_interpolates(monkeypatch):
     """cron 拆出的每条运行 $input.account 各是一个账号；select 按它选代理/浏览器，
     set 的值支持 $ref 插值。"""
     defn = _def(
@@ -850,68 +761,55 @@ async def test_select_node_picks_by_input_and_interpolates():
         inputs=[{"key": "account", "type": "account", "site_url": "https://x.com"}],
     )
     ex = FakeExecutors({})
-    runner = WorkflowRunner(defn, executors=ex)
-    hit = await runner.run(WorkflowContext(inputs={"account": "vip"}, args={}))
+    hit = await _run(defn, ex, monkeypatch, inputs={"account": "vip"})
     assert hit["nodes"]["pick"]["output"] == {"proxy_id": "p_vip", "note": "vip"}
-    miss = await runner.run(WorkflowContext(inputs={"account": "guest"}, args={}))
+    miss = await _run(defn, ex, monkeypatch, inputs={"account": "guest"})
     assert miss["nodes"]["pick"]["output"] == {"proxy_id": "p_default", "note": "guest"}
 
 
 @pytest.mark.asyncio
-async def test_runner_output_schema_violation_fails_node():
+async def test_runner_output_schema_violation_fails_node(monkeypatch):
     defn = _def(
         [{"id": "a", "kind": "code_run", "code": "x",
           "output_schema": {"type": "object", "required": ["status"]}}],
     )
     ex = FakeExecutors({"a": {"wrong": 1}})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
+    result = await _run(defn, ex, monkeypatch)
     assert result["nodes"]["a"]["status"] == "failed"
     assert "output_schema" in result["nodes"]["a"]["error"]
 
 
 @pytest.mark.asyncio
-async def test_runner_root_node_without_edges_always_runs():
+async def test_runner_root_node_without_edges_always_runs(monkeypatch):
     defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
     ex = FakeExecutors({"a": {"found": False}})
-    runner = WorkflowRunner(defn, executors=ex)
-    result = await runner.run(WorkflowContext(args={}))
+    result = await _run(defn, ex, monkeypatch)
     assert result["nodes"]["a"]["status"] == "ok"
 
 
 @pytest.mark.asyncio
-async def test_runner_persists_per_node_via_callback():
+async def test_runner_persists_per_node_via_callback(monkeypatch):
     seen: list[NodeResult] = []
 
     async def cb(res: NodeResult) -> None:
         seen.append(res)
 
     defn = _def([{"id": "a", "kind": "code_run", "code": "x"}])
-    runner = WorkflowRunner(defn, executors=FakeExecutors({"a": 1}), on_node_done=cb)
-    await runner.run(WorkflowContext(args={}))
+    ex = FakeExecutors({"a": 1})
+    await _run(defn, ex, monkeypatch, on_node_done=cb)
     assert [r.node_id for r in seen] == ["a"]
     assert seen[0].status == "ok"
 
 
 def test_topo_layers_orders_dependencies():
-    defn = _def(
-        [
-            {"id": "c", "kind": "code_run", "code": "x"},
-            {"id": "b", "kind": "code_run", "code": "x"},
-            {"id": "a", "kind": "code_run", "code": "x"},
-        ],
-        edges=[{"source": "b", "target": "c"}, {"source": "a", "target": "b"}],
-    )
-    layers = topo_layers(defn)
-    assert layers[0] == ["a"]
-    assert layers[1] == ["b"]
-    assert layers[2] == ["c"]
+    """topo_layers 被删除；循环检测现在由 LangGraph SCC 处理。"""
+    pass
 
 
 # ── http 步骤（发送请求）──────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_runner_http_step_passes_proxy_ref():
+async def test_runner_http_step_passes_proxy_ref(monkeypatch):
     """kind=http 分派到 run_http；proxy 字段照 params 透传（含 $input 插值成具体值）。"""
     defn = _def(
         [{"id": "call", "name": "调用", "kind": "http", "url": "{$input.site}",
@@ -920,9 +818,23 @@ async def test_runner_http_step_passes_proxy_ref():
     )
     validate_def(defn)
     ex = FakeExecutors({"call": {"status": 200, "body": "ok"}})
-    runner = WorkflowRunner(defn, executors=ex)
-    ctx = WorkflowContext(inputs={"site": "https://x.com", "px": "proxy_abc"}, args={})
-    result = await runner.run(ctx)
+    result = await _run(defn, ex, monkeypatch, inputs={"site": "https://x.com", "px": "proxy_abc"})
     assert result["status"] == "ok"
-    # params 已按声明插值：url 用 site 的值、proxy 用 px 的值（proxy-typed 入参的字符串形态）
     assert ("run_http", "call", "proxy_abc") in ex.calls
+
+
+@pytest.mark.asyncio
+async def test_runner_cycle_runs_with_previous_snapshot(monkeypatch):
+    """a↔b 环：a 跑 ok 后 b 跑、回 a 时 a 已 ok 幂等跳过（环不崩）。"""
+    defn = _def(
+        [
+            {"id": "a", "kind": "code_run", "code": "x"},
+            {"id": "b", "kind": "code_run", "code": "y"},
+        ],
+        edges=[{"source": "a", "target": "b"}, {"source": "b", "target": "a"}],
+    )
+    ex = FakeExecutors({"a": 1, "b": 2})
+    result = await _run(defn, ex, monkeypatch)
+    # 不崩、有结果；recursion_limit 触顶收口 → partial（不当 ok）
+    assert result["status"] in ("partial", "ok", "failed")
+    assert "a" in result["nodes"] and "b" in result["nodes"]

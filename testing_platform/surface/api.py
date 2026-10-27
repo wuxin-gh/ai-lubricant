@@ -136,6 +136,17 @@ except Exception:  # noqa: BLE001
 
     _logging.getLogger(__name__).exception("[testing-surface] requirement-import router skipped")
 
+# 知识库维度（kb）：文档上传摄入（multipart）。复用 testing_platform.surface 的
+# 鉴权依赖（_resolve_caller）+ 错误信封解析；与 requirement_import 同路径风格。
+try:
+    from kb.upload import router as _kb_upload_router
+
+    router.include_router(_kb_upload_router)
+except Exception:  # noqa: BLE001 —— 依赖缺失/导入失败不阻断主服务
+    import logging as _logging
+
+    _logging.getLogger(__name__).exception("[testing-surface] kb-upload router skipped")
+
 
 __all__ = [
     "SurfacePrincipal",

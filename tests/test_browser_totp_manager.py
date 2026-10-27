@@ -1096,8 +1096,84 @@ def test_push_unsubscribe_stops_pump_and_clears_memory():
     asyncio.run(run())
 
 
+def test_push_subscribe_failure_raises_not_empty_push(monkeypatch):
+    """冷启动读库失败 → subscribe **向上抛**（网关回 totp_error），绝不推空列表。
+
+    旧 bug：失败只记日志，snapshot 取到空 _MEM → 推 [] → popup 把它当「真的一条
+    都没有」画出来，且不会重试——「有时候有有时候没有」的直接根因之一。
+    """
+    import importlib
+
+    import totp_store as ts
+
+    push = importlib.import_module("mcp_runtime.totp_push")
+    push._SUBS.clear(); push._MEM.clear(); push._PUMPS.clear()
+
+    async def boom(owner, domain=None):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ts, "list_with_codes", boom)
+
+    sent = []
+
+    class _Adapter:
+        def post_message(self, text):
+            sent.append(json.loads(text))
+
+    async def run():
+        adapter = _Adapter()
+        try:
+            await push.subscribe(adapter, "u1", "")
+        except RuntimeError:
+            return
+        raise AssertionError("subscribe 必须向上抛，不能静默返回空快照")
+
+    asyncio.run(run())
+    # 没推任何帧（尤其没有 totp_push 空表帧）；订阅也没登记
+    assert not any(m.get("type") == "totp_push" for m in sent)
+    assert push._SUBS == {}
+
+
+def test_rest_routes_invalidate_push_memory():
+    """网页端增删改/导入必须触发 totp_push.invalidate（旧漏：网页改了、开着的弹窗不更新）。"""
+    src = (Path(__file__).resolve().parent.parent / "user_platform" / "routes_totp.py").read_text(encoding="utf-8")
+    # create / update / delete / import 四处都要 invalidate
+    assert src.count("await totp_push.invalidate") >= 4
+
+
+def test_list_with_corrupted_secret_handles_gracefully(fake_pool):
+    """一条记录密钥损坏 → 只标错该行，其余条目照常回（不整表崩）。"""
+    from browser_password_crypto import encrypt_password
+
+    good = encrypt_password("JBSWY3DPEHPK3PXP")
+    fake_pool({"fetch_result": [
+        {"id": 1, "label": "", "issuer": "GitHub", "account": "a@b.c",
+         "domains": ["github.com"], "note": "", "digits": 6, "period": 30,
+         "algorithm": "SHA1", "source": "user", "url": "",
+         "created_at": None, "updated_at": None, "secret_enc": good},
+        {"id": 2, "label": "", "issuer": "Bad", "account": "x@y.z",
+         "domains": ["bad.com"], "note": "", "digits": 6, "period": 30,
+         "algorithm": "SHA1", "source": "user", "url": "",
+         "created_at": None, "updated_at": None, "secret_enc": "v1:zzz:zzz"},
+    ]})
+    entries = asyncio.run(totp_store.list_with_codes("u1"))
+    assert len(entries) == 2                       # 坏行不吞掉好行
+    by_id = {e["id"]: e for e in entries}
+    assert by_id[1]["code"] and by_id[1]["code"].isdigit()
+    assert by_id[2]["code"] is None and by_id[2]["error"] == "decryption_failed"
+    # 密钥永不出现在回帧里
+    assert "JBSWY3DPEHPK3PXP" not in json.dumps(entries)
+
+
 def test_web_console_refreshes_per_entry_not_whole_list():
     """网页端同样不得整表 refetch：只刷到期那几条（POST /code），结构变化才 reload。"""
+    base = Path(__file__).resolve().parent.parent
+    page = (base / "user-frontend" / "src" / "pages" / "console" / "user" / "resources.tsx").read_text(encoding="utf-8")
+    assert "refreshExpired" in page and "refreshTotpCode" in page
+    # 每秒 tick 的区间里不得出现 listTotpCredentials（整表重取 = 全表重绘）
+    start = page.index("setInterval(() => {")
+    tick_src = page[start:start + 700]
+    assert "listTotpCredentials" not in tick_src
     base = Path(__file__).resolve().parent.parent
     page = (base / "user-frontend" / "src" / "pages" / "console" / "user" / "resources.tsx").read_text(encoding="utf-8")
     assert "refreshExpired" in page and "refreshTotpCode" in page

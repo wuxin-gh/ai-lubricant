@@ -104,7 +104,7 @@ def resolve_isolated(workspace_mode: str) -> bool:
 # what decides which CLI actually runs and which config paths it reads.
 # 与节点 runner 集合一致（nodes/runtime/javascript/src/runners）与前端
 # SUPPORTED_EDITORS（nodes/types.ts）同口径——少一个就会让该编辑器的环境建不出来。
-ENV_PROVIDERS = ("claude", "codex", "gemini", "opencode", "cursor", "dsh")
+ENV_PROVIDERS = ("claude", "codex", "gemini", "opencode", "cursor", "dsh", "lubricant")
 
 
 class TaskEnvironment(Model):

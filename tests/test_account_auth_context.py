@@ -679,6 +679,64 @@ def test_loopback_claimed_merges_poll_params_and_redirects(monkeypatch):
     assert states["s1"]["poll_params"]["ticket_id"] == "t1"           # 原参数不被覆盖
 
 
+def _loopback_post_request(form_params: dict, query_params: dict | None = None):
+    """POST 回调桩：form body 参数 + 可选 query。modeling DevEco 的 form-urlencoded 回调。"""
+    form = {k: v for k, v in form_params.items()}
+
+    async def fake_form():
+        return form
+
+    return SimpleNamespace(method="POST", query_params=query_params or {}, form=fake_form)
+
+
+def test_loopback_post_form_callback_is_claimed(monkeypatch):
+    """POST 回调（DevEco 实测形态）不能 405：form body 里的 code/tempToken 要进认领流程。
+
+    只挂 GET 时 DevEco 授权页 POST /callback 直接打回 405 Method Not Allowed，
+    同机自动完成永远走不通——这个用例锁住 GET+POST 双注册。
+    """
+    seen: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            seen.update(params)
+            if params.get("code") == poll_params.get("client_secret"):
+                return {"status": "authorized", "account_data": {"username": "huawei-user"}}
+
+    _install_loopback(monkeypatch, [("s1", {"provider": "deveco", "poll_params": {
+        "client_secret": "cs-1"}})], provider=Provider(), provider_cls=Provider)
+
+    completed: dict = {}
+
+    async def set_state(state, data):
+        completed[state] = dict(data)
+
+    monkeypatch.setattr(admin, "_set_account_auth_state", set_state)
+
+    resp = asyncio.run(admin.oauth_loopback_callback(_loopback_post_request({
+        "code": "cs-1", "tempToken": "tt-9", "siteId": "1"})))
+    assert seen.get("tempToken") == "tt-9"      # form body 参数进了认领钩子
+    assert resp.status_code == 200
+    assert completed["s1"]["completed"] is True
+    assert completed["s1"]["account_data"]["username"] == "huawei-user"
+
+
+def test_loopback_post_body_overrides_query_on_conflict(monkeypatch):
+    """POST 回调 query 与 body 同名参数冲突时 body 优先（认领以票据原文为准）。"""
+    seen: dict = {}
+
+    class Provider:
+        async def handle_loopback_callback(self, params, poll_params):
+            seen.update(params)
+            return None
+
+    _install_loopback(monkeypatch, [("s1", {"provider": "demo", "poll_params": {}})],
+                      provider=Provider(), provider_cls=Provider)
+    asyncio.run(admin.oauth_loopback_callback(_loopback_post_request(
+        {"code": "from-body"}, query_params={"code": "from-query"})))
+    assert seen.get("code") == "from-body"
+
+
 def test_loopback_claimed_without_valid_redirect_gets_neutral_page(monkeypatch):
     """开放重定向防护：redirect 不是 http(s) 绝对 URL 就不给跳。"""
     class Provider:

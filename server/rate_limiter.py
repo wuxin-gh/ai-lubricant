@@ -32,7 +32,7 @@ from limits.manager import (
 )
 from limits.backend import RedisLimitBackend
 from model_metadata import apply_model_metadata, get_model_metadata, _mutable
-from providers.base import BaseProvider
+from providers.base import BaseProvider, normalize_upstream_http_error
 from providers.custom import CustomProvider
 from usage_utils import estimate_request_part_tokens
 
@@ -655,47 +655,40 @@ class AccountState(str, Enum):
     选路过滤同样读它（:data:`ROUTABLE_STATES` = 可参与选路的状态集合）。
 
     优先级（高→低）：
-      disabled > credential_invalid > quota_exhausted > frozen > cooling
-      > model_frozen > uninitialized > auth_failed > checking > available
+      disabled > credential_invalid > quota_exhausted > frozen > checking > available
 
     互斥：任一时刻账号只落一个状态，由 :meth:`AccountClient.state` 的 if-elif 链保证。
-    实时性：每次调用都拿 now 重算 until，账号级 TTL 到期后同一方法会立刻改判——
-    例如账号级冷却先到期、模型级仍在冻，则由 cooling 自动翻成 model_frozen，无需外部刷新。
+    实时性：每次调用都拿 now 重算 until，时间冻结 TTL 到期后同一方法会立刻改判回
+    available，无需外部刷新。
 
-    维度边界：
-    - model_frozen 表示「账号级未冻，但有部分模型在冻」——承载 per-model 冻结维度，
-      具体是哪些模型见结构化 freeze_items（scope=account_model）/ frozen_model_ids()。
-    - requesting（_in_flight>0）是瞬时活动标志，与静态状态正交，不并入本枚举。
-    - auth_failed / checking 是**诊断态**（体检结论，可能误判），不参与选路过滤——
-      「状态由冻结决定」：只有冻结类（credential_invalid/quota_exhausted/frozen/cooling）
-      和开关/未初始化才拦路。
+    两种「此刻不可用」的本质区别（改架构时最容易混的地方）：
+    - **条件态**（credential_invalid / quota_exhausted）：不会自己好，只能由特定动作
+      清掉（重新授权 / 探测成功 / 签到成功 / 请求成功）。存 ``_condition``，不进冻结桶。
+    - **时间态**（frozen）：到点自动清。存 ``_freeze_state``，until=None 表示无到期点，
+      ``cooldown_remaining()`` 读剩余秒数——永久/临时只是同一状态的时长差异，不再分两个枚举。
+    - 模型级冻结不是账号状态：由 ``is_model_frozen(model_id)`` / ``frozen_model_ids()``
+      二维判，账号级 state 不体现它（否则「部分模型在冻」会与账号级冻结互相吞并）。
+    - auth_ok 是纯诊断字段（体检结论，可能误判），不产状态、不拦路。
 
-    2026-10-20 扩展（docs/channel-error-semantics-design.md）：凭证失效 / 额度耗尽 /
-    未初始化 从「普通永久冻结 + 中文文案」中拆成独立状态；冻结条目带 category 维度
-    （credential/quota/temporary/""），由 spec 抛语义异常（ChannelError 家族）写入。
+    2026-10-25 收敛：原 cooling/model_frozen/uninitialized/auth_failed 四个状态并入
+    上述六态（凭证失效/额度耗尽改存 _condition，见 AccountClient 与 apply_channel_error）。
     """
 
     DISABLED = "disabled"                    # 账号开关关闭 / 未加载（是禁用，不是冻结）
-    CREDENTIAL_INVALID = "credential_invalid"  # 凭证失效：重试无用，只有重新授权能恢复
-    QUOTA_EXHAUSTED = "quota_exhausted"      # 额度耗尽：无到期，签到成功（或请求成功）恢复
-    FROZEN = "frozen"                        # 永久冻结（_freeze_state until=None，普通规则触发）
-    COOLING = "cooling"                      # 临时冷却（until>now，有剩余秒数）
-    MODEL_FROZEN = "model_frozen"            # 账号级未冻，但部分模型在冻（见 frozen_model_ids）
-    UNINITIALIZED = "uninitialized"          # 凭证字段不全（provider.is_init() False）
-    AUTH_FAILED = "auth_failed"              # 认证失败（auth_ok is False；仅诊断，不拦路）
+    CREDENTIAL_INVALID = "credential_invalid"  # 凭证不可用（字段不全或已失效）：条件态，只有重新授权/探测成功能清
+    QUOTA_EXHAUSTED = "quota_exhausted"      # 额度耗尽：条件态，签到成功（或请求成功）恢复
+    FROZEN = "frozen"                        # 时间态冻结（含原永久冻结与临时冷却）：until 到期自动清
     CHECKING = "checking"                    # 尚未体检（auth_ok is None；仅诊断，不拦路）
     AVAILABLE = "available"                  # 可用
 
 
 #: 可参与正常选路的账号状态。选路过滤唯一判据（非此集合即候选剔除）。
 #: - CHECKING 放行：auth_ok 纯内存、重启归 None，拦住 = 重启后全平台无号可选；
-#: - AUTH_FAILED 放行：体检结论可能误判（WAF/抖动），拦了会饿死好号；
-#: - MODEL_FROZEN 账号级放行：只冻了部分模型，具体模型由 is_model_frozen(m) 二维判。
+#: - 账号级未冻但部分模型在冻的账号，账号级 state 是 AVAILABLE（放行），
+#:   具体模型由 is_model_frozen(model_id) 二维判，不在此集合体现。
 ROUTABLE_STATES = frozenset({
     AccountState.AVAILABLE,
     AccountState.CHECKING,
-    AccountState.AUTH_FAILED,
-    AccountState.MODEL_FROZEN,
 })
 
 
@@ -833,6 +826,11 @@ class AccountClient:
         self._freeze_state: dict = {"account": {"until": 0, "reason": ""}, "models": {}}
         if is_frozen:
             self._freeze_state["account"]["until"] = None
+        # 条件态桶（credential / quota）：不会自己好，只能由特定动作清（重新授权/探测/
+        # 签到/请求成功）。与 _freeze_state（时间冻结）分离——credential_invalid 不再
+        # 借 until=None 表达「永久」，避免任何请求成功都把它当冻结清掉。
+        #   kind ∈ {"", "credential", "quota"}；reason/at 供展示与日志。
+        self._condition: dict = {"kind": "", "reason": "", "at": 0.0}
         # 滑动窗口统计件：被选中频率 / 成功失败计数 / 连续计数。纯统计供评分用。
         # 纯统计不触发冻结，调用方读结果再调 freeze。
         self._stats = FailureWindow()
@@ -1031,8 +1029,8 @@ class AccountClient:
     def is_frozen(self) -> bool:
         """账号级是否**处于冻结中**（永久(None)与未到期临时都算 True）。
 
-        注意命名陷阱：True 不等于「永久冻结」。要区分永久/临时用 state()：
-        永久 → AccountState.FROZEN；临时 → AccountState.COOLING（cooldown_remaining>0）。
+        注意命名陷阱：True 不等于「永久冻结」。永久/临时只是同一 frozen 状态的时长差异
+        （until=None → 永久，剩余秒数由 cooldown_remaining() 读）。
         模型级用 is_model_frozen(model_id)。
         """
         now = time.time()
@@ -1114,40 +1112,100 @@ class AccountClient:
             self._freeze_state["models"].pop(mid, None)
         return removed
 
+    # ── 条件态（credential / quota）：与时间冻结分离的「不会自己好」阻塞 ──
+    def set_condition(self, kind: str, reason: str = "") -> bool:
+        """写入条件态（credential / quota）。返回是否真的变更（同类同因幂等）。
+
+        只在内存落桶；Redis 兜底与跨实例广播由调用方（ProviderPool 层）完成，
+        复用账号级冷却的 key 与 pubsub 事件（category=kind），结构不变。
+        """
+        kind = str(kind or "").strip()
+        if kind not in ("credential", "quota"):
+            return False
+        if self._condition["kind"] == kind and self._condition["reason"] == (reason or ""):
+            return False
+        self._condition = {"kind": kind, "reason": reason or "", "at": time.time()}
+        return True
+
+    def set_condition_raw(self, *, kind: str, reason: str = "", at: float = 0.0) -> None:
+        """回灌专用：直接铺条件态（不做幂等判断），供 restore_cooldowns / 广播接收端用。"""
+        self._condition = {"kind": str(kind or ""), "reason": str(reason or ""), "at": float(at or 0)}
+
+    def clear_condition(self, kind: str | None = None) -> bool:
+        """清除条件态。kind=None 清任意；指定 kind 只清同类。返回是否真的清了。"""
+        if not self._condition["kind"]:
+            return False
+        if kind is not None and self._condition["kind"] != kind:
+            return False
+        self._condition = {"kind": "", "reason": "", "at": 0.0}
+        return True
+
+    @property
+    def condition_kind(self) -> str:
+        """当前生效的条件态类别（""=无）。"""
+        return str(self._condition.get("kind") or "")
+
+    @property
+    def condition_reason(self) -> str:
+        return str(self._condition.get("reason") or "")
+
+    def is_blocked(self, model_id: str | None = None) -> bool:
+        """账号此刻能否被**消费类操作**（聊天/拉模型/签到/刷新账号信息）选中。
+
+        选路/限流/评分统一读它，替代各自散读 is_init()/is_frozen——任何一处漏判
+        都会让凭证失效的账号反复撞墙。恢复类操作（重新授权/体检/测试）不走它。
+        """
+        if self.disabled:
+            return True
+        if self._condition["kind"]:
+            return True
+        if self.is_frozen:
+            return True
+        is_init = getattr(self.provider, "is_init", None)
+        if callable(is_init):
+            try:
+                if not is_init():
+                    return True
+            except Exception:  # noqa: BLE001 - is_init 抛错按不可用处理（保守拦路）
+                return True
+        if model_id and self.is_model_frozen(model_id):
+            return True
+        return False
+
     def state(self) -> AccountState:
         """账号此刻的规范状态（唯一判据，见 :class:`AccountState`）。
 
-        优先级与 :data:`ROUTABLE_STATES`/LimitManager.account_available_locked 对齐：
-        禁用先于冻结——账号开关关掉后即便还留着冻结态，它也不参与路由，展示也应说「已禁用」。
-        永久冻结 vs 临时冷却靠 cooldown_remaining 区分（永久 until=None → 剩余 0）。
-        冻结类别（credential/quota）先于普通 frozen 判定——spec 抛语义异常写入的类别
-        决定展示与恢复语义（凭证失效=等重新授权，额度耗尽=等签到/刷新）。
-        账号级冻结优先于模型级：账号级到期后同一次调用就会翻成 model_frozen。
+        判定链（高→低）：disabled > 条件态(credential/quota) > frozen > 字段不全 >
+        checking > available。
+
+        - 条件态先于时间冻结：spec 抛语义异常写入的 credential/quota 决定展示与
+          恢复语义（凭证失效=等重新授权，额度耗尽=等签到/刷新），不会被冻结时长概念盖掉。
+        - 时间态不再区分永久/临时（原 frozen+cooling 合一为 frozen），剩余秒数由
+          :meth:`cooldown_remaining` 读；模型级冻结不进账号状态（由 is_model_frozen 二维判）。
+        - is_init() False（凭证字段不全）= 凭证不可用，并入 credential_invalid。
+        - auth_ok=False 不再产状态：它只是体检诊断，可能误判，展示走 auth_error 字段。
         """
         if self.disabled:
             return AccountState.DISABLED
+        kind = str(self._condition.get("kind") or "")
+        if not kind and self.is_frozen:
+            # 兼容回灌/升级前的存量数据：category 还写在冻结桶里
+            legacy = self.freeze_category
+            kind = legacy if legacy in ("credential", "quota") else ""
+        if kind == "credential":
+            return AccountState.CREDENTIAL_INVALID
+        if kind == "quota":
+            return AccountState.QUOTA_EXHAUSTED
         if self.is_frozen:
-            category = self.freeze_category
-            if category == "credential":
-                return AccountState.CREDENTIAL_INVALID
-            if category == "quota":
-                return AccountState.QUOTA_EXHAUSTED
-            return AccountState.COOLING if self.cooldown_remaining() > 0 else AccountState.FROZEN
-        if self.frozen_model_ids():
-            return AccountState.MODEL_FROZEN
-        # 未初始化：凭证字段不全（provider.is_init() False）。放在冻结之后——冻结是
-        # 更强的「此刻不可用」结论；未初始化只在无冻结时拦路（与 reserve 现有
-        # provider_not_initialized 口径一致，选路候选阶段补上）。
+            return AccountState.FROZEN
         # 没有 is_init 方法（测试桩/第三方 provider）按「已初始化」处理，不误判。
         is_init = getattr(self.provider, "is_init", None)
         if callable(is_init):
             try:
                 if not is_init():
-                    return AccountState.UNINITIALIZED
-            except Exception:  # noqa: BLE001 - is_init 抛错按未初始化处理（保守拦路）
-                return AccountState.UNINITIALIZED
-        if self.auth_ok is False:
-            return AccountState.AUTH_FAILED
+                    return AccountState.CREDENTIAL_INVALID
+            except Exception:  # noqa: BLE001 - is_init 抛错按凭证不可用处理（保守拦路）
+                return AccountState.CREDENTIAL_INVALID
         if self.auth_ok is None:
             return AccountState.CHECKING
         return AccountState.AVAILABLE
@@ -1388,7 +1446,10 @@ class ProviderPool:
                     continue
                 reason = str(info.get("reason") or "")
                 category = str(info.get("category") or "")
-                if info.get("permanent"):
+                if category in ("credential", "quota"):
+                    # 条件态回灌进 _condition 桶（Redis key 结构不变，按 category 分流）。
+                    client.set_condition_raw(kind=category, reason=reason)
+                elif info.get("permanent"):
                     client.freeze(kind="account", seconds=None, reason=reason, category=category)
                 else:
                     until = float(info.get("until") or 0)
@@ -1464,6 +1525,12 @@ class ProviderPool:
                 client = self.clients[self._current_index]
                 self._current_index = (self._current_index + 1) % len(self.clients)
                 if client.disabled:
+                    continue
+                # 凭证失效态跳过：refresh_token 已死，拉模型列表会先换票撞墙（120s 超时）。
+                # 拉模型不消耗额度，frozen/quota 放行；只有 credential 不可恢复。
+                # getattr 兜底：选号路径上的 client 可能是鸭子类型桩（单测/第三方），
+                # 没有 condition_kind 时按「无条件态」放行，绝不因缺属性炸掉整轮。
+                if getattr(client, "condition_kind", "") == "credential":
                     continue
                 if client.provider.is_init():
                     return client.provider
@@ -1549,11 +1616,18 @@ class ProviderPool:
         now = time.time()
         account_frozen = bool(client.is_frozen)  # 账号级冻结（永久 + 临时）
         model_cooling = bool(model_id) and client.is_model_frozen(model_id)
-        if not (account_frozen or model_cooling):
+        # 签到/请求成功只清 quota 条件态，不清 credential（refresh_token 可能仍死）
+        quota_cond = getattr(client, "condition_kind", "") == "quota"
+        if not (account_frozen or model_cooling or quota_cond):
             return False
         # 清账号级冻结桶。连续失败/成功计数（评分信号）由 record_success 维护，不在此清。
         if account_frozen:
             client.unfreeze(kind="account")
+        # 条件态：quota 由「请求/签到成功」清（成功证明额度可用）；credential **不清**——
+        # refresh_token 可能已死，只是 STS 窗口内聊天仍能成功，成功不代表凭证复活，
+        # 只能由重新授权/探测成功另走 clear_credential_condition。
+        if quota_cond:
+            client.clear_condition("quota")
         # Redis 清除是 I/O，仅在有事件循环时调度（同步单测无 loop 时纯内存清除即可）。
         try:
             asyncio.get_running_loop()
@@ -1571,8 +1645,35 @@ class ProviderPool:
             if has_loop:
                 asyncio.create_task(RedisLimitBackend.clear_account_model_cooldown(self.provider_name, username, model_id))
                 self._broadcast_cooldown_cleared(username, model_id=model_id)
+        elif quota_cond:
+            # 只清了额度条件态：Redis 兜底键一并清（category 不同，走账号级键）。
+            if has_loop:
+                asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
+                self._broadcast_cooldown_cleared(username)
         suffix = f" 模型 {model_id}" if (model_cooling and not account_frozen) else ""
-        logger.info(f"[{self.provider_name}] 账号 {username}{suffix} 请求成功，自动解除冻结")
+        what = "解冻/撤销额度条件态" if quota_cond else "自动解除冻结"
+        logger.info(f"[{self.provider_name}] 账号 {username}{suffix} 请求成功，{what}")
+        return True
+
+    def clear_credential_condition(self, username: str) -> bool:
+        """重新授权 / 探测成功后清除凭证失效条件态（唯一合法清点）。
+
+        聊天/请求成功**不**走这里——refresh_token 死但 STS 窗口内聊天仍成功时，
+        误清会导致账号在「凭证失效」与「可用」之间反复横跳。只有显式的凭证刷新/
+        探测成功（重新网页授权、init_auth 自愈通过、check_auth 通过）才证明凭证真复活。
+        """
+        client = next((c for c in self.clients if c.username == username), None)
+        if client is None:
+            return False
+        if not client.clear_condition("credential"):
+            return False
+        try:
+            asyncio.get_running_loop()
+            asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
+            self._broadcast_cooldown_cleared(username)
+        except RuntimeError:
+            pass
+        logger.info(f"[{self.provider_name}] 账号 {username} 凭证失效条件态已清除（重新授权/探测成功）")
         return True
 
     def _broadcast_cooldown_cleared(self, username: str, model_id: str | None = None) -> None:
@@ -1673,22 +1774,92 @@ class ProviderPool:
 
     def _apply_account_state(self, username: str, seconds: int | None, reason: str,
                              category: str, *, respect_refresh: bool = True) -> str:
-        """把语义异常的冻结动作落到账号（内存桶 + Redis + 广播），类别带进去。
+        """把语义异常的动作落到账号（内存 + Redis + 广播），类别决定落点。
 
-        respect_refresh=False（供应商显式指定时长）→ 强制 refresh=True 覆盖既有到期时间，
-        即「终态，不被渠道失败刷新逻辑改」。"""
+        - ``credential`` / ``quota`` → **条件态**（``_condition`` 桶）：不会自己好，
+          只有特定动作成功才清，绝不与时间冻结混桶。
+        - 其它（``temporary`` / 规则表命中的时长）→ 时间冻结桶（``_freeze_account``）。
+
+        respect_refresh=False（供应商显式指定时长）→ 强制 refresh=True 覆盖既有状态，
+        即「终态，不被渠道失败刷新逻辑改」。
+        """
         client = next((c for c in self.clients if c.username == username), None)
         if client is None:
             return ""
+        if category in ("credential", "quota"):
+            return self._apply_condition_state(client, category, reason)
         self._freeze_account(client, seconds, reason, category=category,
                              refresh=True if not respect_refresh else None)
         logger.warning(f"[{self.provider_name}] 账号 {username} 语义冻结 "
                        f"category={category or 'normal'} seconds={seconds} 原因: {reason}")
         return "freeze"
 
+    def _apply_condition_state(self, client, kind: str, reason: str) -> str:
+        """写条件态（credential/quota）：内存桶 + Redis 兜底 + 跨实例广播。
+
+        Redis 沿用账号冷却 key（``category`` 字段承载条件类别），回灌端
+        restore_cooldowns 按 category 分流回 ``_condition``——key 结构不变。
+        """
+        if not client.set_condition(kind, reason):
+            return "freeze"   # 已同类同因：幂等，不重复广播
+        try:
+            asyncio.get_running_loop()
+            asyncio.create_task(RedisLimitBackend.set_account_cooldown(
+                self.provider_name, client.username, None, reason, kind))
+        except RuntimeError:
+            pass
+        self._broadcast_cooldown(client.username, model_id=None, seconds=None,
+                                 reason=reason, category=kind)
+        # 条件态真变更（凭证失效/额度耗尽）→ 通知事件。幂等保证只在状态翻转那一次发，
+        # 同类同因的反复请求不再重复通知。
+        self._notify_condition_state(client.username, kind, reason)
+        logger.warning(f"[{self.provider_name}] 账号 {client.username} 条件态 "
+                       f"kind={kind} 原因: {reason}")
+        return "freeze"
+
+    def _notify_condition_state(self, username: str, kind: str, reason: str) -> None:
+        """条件态（凭证失效/额度耗尽）→ 通知事件（best-effort，绝不影响主流程）。
+
+        只在 ``set_condition`` 真变更时由 ``_apply_condition_state`` 调用，幂等保证下不刷屏。
+        凭证失效=error（需人工重新授权）；额度耗尽=warning（等签到/刷新恢复）。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if kind == "credential":
+            event_type = "account.credential_invalid"
+            severity = "error"
+            title = f"供应商账号 {username} 凭证已失效"
+            message = f"渠道 {self.provider_name} 供应商账号 {username} 凭证失效，需重新授权，原因: {reason}"
+        elif kind == "quota":
+            event_type = "account.quota_exhausted"
+            severity = "warning"
+            title = f"供应商账号 {username} 额度已用尽"
+            message = f"渠道 {self.provider_name} 供应商账号 {username} 额度耗尽，等待签到/刷新恢复，原因: {reason}"
+        else:
+            return
+        from user_platform.notify_core import emit_supplier_event_background
+        emit_supplier_event_background(
+            event_type,
+            self.provider_name,
+            params={
+                "provider_name": self.provider_name,
+                "account_username": username,
+                "reason": reason,
+            },
+            severity=severity,
+            kind="account",
+            source="channel_error",
+            title=title,
+            message=message,
+            dedupe_key=f"condition:{kind}:{self.provider_name}:{username}",
+            dedupe_window_seconds=3600,
+        )
+
     @staticmethod
     def _category_for_kind(kind: str) -> str:
-        """异常 kind → 冻结类别（status 属性据此判账号状态）。"""
+        """异常 kind → 状态类别（credential/quota 为条件态，temporary 为时间冻结）。"""
         return {
             "credential_invalid": "credential",
             "quota_exhausted": "quota",
@@ -1880,11 +2051,11 @@ class ProviderPool:
             event_type = "account.frozen"
             severity = "warn"
             if model_id:
-                title = f"账号 {username} 模型 {model_id} 已被冻结"
-                message = f"账号 {username} 的模型 {model_id} 已冻结 {seconds} 秒，原因: {reason}"
+                title = f"供应商账号 {username} 模型 {model_id} 已被冻结"
+                message = f"供应商账号 {username} 的模型 {model_id} 已冻结 {seconds} 秒，原因: {reason}"
             else:
-                title = f"账号 {username} 已被冻结"
-                message = f"账号 {username} 已冻结 {seconds} 秒，原因: {reason}"
+                title = f"供应商账号 {username} 已被冻结"
+                message = f"供应商账号 {username} 已冻结 {seconds} 秒，原因: {reason}"
         params = {
             "provider_name": self.provider_name,
             # 渠道级冻结影响本渠道全部账号，不能归因到恰好触发它的那一个账号，
@@ -2044,14 +2215,13 @@ class ProviderPool:
             if c.disabled:
                 continue
             try:
-                ok = await asyncio.wait_for(c.provider.init_auth(True), timeout=30)
-                c.auth_ok = bool(ok)
-                c.auth_checked_at = time.time()
-                if ok:
-                    c.auth_error = ""
-                elif getattr(c.provider, "SUPPORTS_TOKEN_AUTO_REFRESH", False):
+                # 统一收口 recheck_auth：成功清 credential 条件态，ChannelError 收口写状态。
+                # 异常在此接住（含 recheck_auth 内已收口后重抛的语义异常），
+                # 只补通知与日志——账号状态改写在 recheck_auth 里已经做完。
+                ok = await asyncio.wait_for(self.recheck_auth(c), timeout=30)
+                if not ok and getattr(c.provider, "SUPPORTS_TOKEN_AUTO_REFRESH", False):
                     c.auth_error = "认证已过期，等待自动刷新"
-                else:
+                elif not ok:
                     c.auth_error = "认证已失效，需人工更新凭据"
             except asyncio.TimeoutError:
                 c.auth_ok = False
@@ -2062,9 +2232,8 @@ class ProviderPool:
                 c.auth_ok = False
                 c.auth_checked_at = time.time()
                 c.auth_error = "初始化失败"
-                # 探测与真请求同权：spec 抛语义异常（ChannelError）同样改账号状态，
-                # 不再「体检失败只写 auth_ok、账号照样被选中白撞」。
-                self._apply_channel_error_from_exception(c, exc)
+                # recheck_auth 内部已对 ChannelError 收口写状态，这里不再重复调；
+                # 非 ChannelError（网络/超时）只写 auth_ok，不改账号状态（防误冻）。
                 # 通知走统一事件域：是否进通知中心/webhook 由订阅配置决定，
                 # 这里只负责产生事件，绝不直接写 notifications 表。
                 from user_platform.notify_core import emit_notification_background
@@ -2079,8 +2248,8 @@ class ProviderPool:
                     severity="error",
                     kind="account",
                     source="account_init",
-                    title=f"{c.provider.PROVIDER_NAME}渠道 {self.provider_name} 账号初始化失败",
-                    message=f"账号 {c.username} 初始化失败",
+                    title=f"{c.provider.PROVIDER_NAME}渠道 {self.provider_name} 供应商账号初始化失败",
+                    message=f"供应商账号 {c.username} 初始化失败",
                     detail=traceback.format_exc(),
                     dedupe_key=f"account_init:{self.provider_name}:{c.username}",
                     dedupe_window_seconds=300,
@@ -2099,6 +2268,38 @@ class ProviderPool:
             self.apply_channel_error(client.username, exc)
         except Exception:  # noqa: BLE001 - 收口失败不能阻断体检循环
             logger.warning(f"[{self.provider_name}] 探测异常收口失败: {exc}")
+
+    async def recheck_auth(self, client, *, is_check: bool = True) -> bool:
+        """账号认证重跑的**唯一收口**：手动「重新认证账号」按钮 / 定时体检 / 选路按需
+        init / 保存后拉模型顺带 init，全部走这里，不再各自散调 ``init_auth``。
+
+        三件事一次做完（漏一件就是事故）：
+        1. **成功** → 写 auth_ok=True，并清 credential 条件态（「凭证失效」翻回正常）。
+           重新授权保存后点此按钮、定时自愈换出新 token，状态必须当场翻回来——之前
+           成功路径不清桶，账号卡在「凭证失效·需重新授权」翻不了身。
+           只清 credential，**不碰冻结桶 / quota 条件态**（冻结是时间问题，签到/请求成功才解）。
+        2. **ChannelError 语义异常**（CredentialInvalid 等）→ 写 auth_ok=False 并
+           ``apply_channel_error`` 收口写账号状态，不再「只记 auth_ok、死号照样被选中白撞」。
+        3. **非语义异常**（网络/5xx/超时）→ 只写 auth_ok=False，不改账号状态（防误冻）。
+        """
+        username = getattr(client, "username", "")
+        try:
+            ok = bool(await client.provider.init_auth(is_check))
+        except Exception as exc:  # noqa: BLE001 - 语义异常收口，其余只写 auth_ok
+            client.auth_ok = False
+            client.auth_checked_at = time.time()
+            client.auth_error = f"初始化失败: {type(exc).__name__}: {str(getattr(exc, 'detail', exc))[:200]}"
+            self._apply_channel_error_from_exception(client, exc)
+            raise
+        client.auth_ok = ok
+        client.auth_checked_at = time.time()
+        if ok:
+            client.auth_error = ""
+            # init_auth 成功 = 凭证真活了：清 credential 条件态（不清冻结/quota）。
+            self.clear_credential_condition(username)
+        else:
+            client.auth_error = "初始化返回失败"
+        return ok
 
     async def clean_message(self, max_age_hours):
         for c in self.clients:
@@ -2127,10 +2328,11 @@ class ProviderPool:
             try:
                 supports_auto_refresh = bool(getattr(c.provider, "SUPPORTS_TOKEN_AUTO_REFRESH", False))
                 if supports_auto_refresh:
-                    # 可自愈渠道定时体检时先走 init_auth(True)：它会在 access_token
-                    # 过期/缺失时用 refresh_token、账号密码或设备指纹主动刷新。
-                    # 只跑 health_check 会让 Atomcode/CodeBuddy/Codex 等永远停在过期态。
-                    is_auth = bool(await c.provider.init_auth(True))
+                    # 可自愈渠道定时体检走 recheck_auth（init_auth(True) 唯一收口）：
+                    # 成功清 credential 条件态，ChannelError 收口写状态。注释里说的
+                    # 「access_token 过期时用 refresh_token 主动刷新」语义不变，只是不再
+                    # 各自散调 init_auth——漏一处收口就是死号翻不回来。
+                    is_auth = await self.recheck_auth(c)
                 elif c.provider.is_init():
                     # jiekou/xiaomi/puter/cloudflare 等人工凭据渠道只验证，
                     # 不执行任何隐藏的重新登录或 cookie 获取动作。
@@ -2152,10 +2354,14 @@ class ProviderPool:
                 c.auth_checked_at = time.time()
                 c.auth_error = traceback.format_exc()
                 logger.error(f"{self.provider_name} 账号 {c.username} 校验过期报错: {traceback.format_exc()}")
+                # 探测与真请求同权：spec 抛语义异常（CredentialInvalid/QuotaExhausted/
+                # TemporaryFreeze）同样改账号状态，不再「体检失败只写 auth_ok、账号照样
+                # 被选中白撞」。init_all 早已收口，check_account 这条路径补齐。
+                self._apply_channel_error_from_exception(c, sys.exc_info()[1])
             await asyncio.sleep(random.uniform(2, 5))
         for provider_name, not_auth_user_list in is_not_auth_list.items():
             if len(not_auth_user_list) > 0:
-                message = f"渠道： {provider_name}, 这些账号({','.join(not_auth_user_list)})已经退登，请检查原因"
+                message = f"渠道： {provider_name}, 这些供应商账号({','.join(not_auth_user_list)})已经退登，请检查原因"
                 from user_platform.notify_core import emit_notification
                 await emit_notification(
                     "account.logged_out",
@@ -2205,13 +2411,10 @@ class ModelClientPool:
     # 模型 TPM 固定窗口触线镜像：model -> 到期时间戳。选路只读内存，Redis 仅在 token 回写时累加。
     _model_tpm_cooldowns: dict[str, float] = {}
     _model_rr_index: dict[str, int] = {}  # model_id -> 轮询索引
-    # 定时同步「连续两轮缺失才删行」的观察位：provider -> 上一轮不在上游列表的 upstream_model_id 集合。
-    # 见 refresh_models 内 to_remove 计算处的注释——单轮缺失可能是多账号轮询/上游抖动，删行会连带
-    # 抹掉管理员手填的 extra_config（max_context_tokens 等），故缺失要先观察一轮。
-    _model_sync_absent: dict[str, set[str]] = {}
     # 定时同步删行时的「手填配置墓碑」：provider -> {upstream_model_id: (删除时间戳, 用户非下划线 extra_config, 删除时的 model_id)}。
-    # 模型再回来走 to_add 时复活手填值**和手改名**（防 ≥3 账号轮询时仅部分账号可见的模型
-    # 连缺两轮被删后丢配置；防「规则改版后不再命中 → 删行 → 回来重建」把手填名冲回规则名）。
+    # 一轮即删（见 refresh_models）意味着一次瞬时下线/规则改版就会删行，手填配置只能靠墓碑
+    # 在模型回来走 to_add 时复活（防「账号轮询抖动 → 删行 → 回来重建」把管理员手填的
+    # max_context_tokens 等永久抹掉，也分手改名冲回规则名）。
     # 带 TTL：真·永久下线的墓碑到期清掉，不无限堆积。
     _model_sync_deleted_extra: dict[str, dict[str, tuple[float, dict, str]]] = {}
     MODEL_SYNC_TOMBSTONE_TTL_SECONDS = 7 * 24 * 3600  # 墓碑保留 7 天：模型 7 天内回来就复活配置
@@ -2310,6 +2513,14 @@ class ModelClientPool:
     # _upstream_model_affinity_factor）。fast 更倾向快速切换，intelligent 保留一定复用稳定性。
     FAST_AFFINITY_CAP = 1.1
     INTELLIGENT_AFFINITY_CAP = 1.2
+    # 输入窗口亲和（input_window_factor）：小输入请求优先选「输入窗口小」的模型+渠道，
+    # 把 1M 这类超大窗口留给真正需要长上下文的大请求，提升小请求侧的渠道周转。
+    # 仅当预估输入 < INPUT_WINDOW_SMALL_THRESHOLD 才生效；窗口越小加成越高，
+    # 达到 INPUT_WINDOW_REFERENCE（1M，视为超大窗口）时回到中性 1.0；加成封顶 INPUT_WINDOW_BOOST_MAX。
+    # 窗口未知（<=0，渠道行与模型元数据都没声明）→ 中性 1.0，绝不臆测。
+    INPUT_WINDOW_SMALL_THRESHOLD = 512
+    INPUT_WINDOW_REFERENCE = 1048576  # 1M：>= 此值视为超大窗口，不享受小窗口加成
+    INPUT_WINDOW_BOOST_MAX = 0.25
     # session_id -> {account_key, last_success_ts, model}
     _session_affinity: dict[str, dict] = {}
     # session_id -> {account_key -> {count, last_ts}}
@@ -2781,7 +2992,7 @@ class ModelClientPool:
 
         优先级：
           1) 用户显式配了 test_models/test_model → 尊重配置，原样用。
-          2) 未配 + 账号 model_frozen → 测被冻模型（与渠道模型表求交集，封顶 N，
+          2) 未配 + 有模型级冻结 → 测被冻模型（与渠道模型表求交集，封顶 N，
              最快到期的先测）；交集为空说明模型已删/改名，跳过该账号模型探测。
           3) 未配 + 其他状态 → 测该渠道自己的首个模型，绝不兜底全局目录第 0 个。
         """
@@ -2790,7 +3001,8 @@ class ModelClientPool:
             return list(configured)
         if cfg.get("test_model"):
             return [cfg.get("test_model")]
-        if client.state() is AccountState.MODEL_FROZEN:
+        # model_frozen 不再是账号状态：直接看模型级冻结条目（含惰性清过期）。
+        if client.frozen_model_ids():
             valid = set(channel_model_ids)
             frozen = [m for m in client.frozen_model_ids() if m in valid]
             if not frozen:
@@ -2803,13 +3015,23 @@ class ModelClientPool:
         return [channel_model_ids[0]] if channel_model_ids else [None]
 
     @classmethod
-    def _scheduled_test_is_unavailable(cls, state: "AccountState | None") -> bool:
+    def _scheduled_test_is_unavailable(cls, state: "AccountState | None", client=None) -> bool:
         """filter=unavailable 的「异常」判据；生产者与消费者共用，避免两处口径漂移。
 
         available 显然不算异常；checking 也不算——auth_ok=None 只表示「尚未体检出结果」，
         不是故障。把它算进异常会在启动后（体检未跑完）和新增账号后误发探测。
+
+        模型级冻结已退出账号状态（state=available），但**有被冻模型仍是异常**：
+        2026-10-25 收敛后靠 client.frozen_model_ids() 补判，否则 filter=unavailable
+        会漏掉「只冻了部分模型」的账号——那批模型永远等不到探测。
         """
-        return state is not None and state not in (AccountState.AVAILABLE, AccountState.CHECKING)
+        if state is None:
+            return False
+        if state in (AccountState.AVAILABLE, AccountState.CHECKING):
+            if client is not None and client.frozen_model_ids():
+                return True
+            return False
+        return True
 
     @classmethod
     def _scheduled_test_collect_tasks(cls, provider_name: str, pool, cfg: dict) -> list[dict]:
@@ -2846,7 +3068,8 @@ class ModelClientPool:
         if account_filter == "available":
             candidate = [u for u in candidate if state_map.get(u) is AccountState.AVAILABLE]
         elif account_filter == "unavailable":
-            candidate = [u for u in candidate if cls._scheduled_test_is_unavailable(state_map.get(u))]
+            candidate = [u for u in candidate if cls._scheduled_test_is_unavailable(
+                state_map.get(u), clients_by_name.get(u))]
         if not candidate:
             logger.info(
                 f"[scheduled_test] {provider_name} 到点但无候选账号 "
@@ -2901,7 +3124,7 @@ class ModelClientPool:
                 f"不再匹配 available，跳过"
             )
             return
-        if account_filter == "unavailable" and not cls._scheduled_test_is_unavailable(state):
+        if account_filter == "unavailable" and not cls._scheduled_test_is_unavailable(state, client):
             logger.info(
                 f"[scheduled_test] {provider_name} 账号 {username} 排队期间状态变为 "
                 f"{state.value}，不再匹配 unavailable，跳过本轮"
@@ -3060,7 +3283,9 @@ class ModelClientPool:
         try:
             while True:
                 try:
-                    await cls.refresh_models()
+                    # 只在这条自动循环里放行模型增删通知：手动刷新/保存账号等其它
+                    # refresh_models 调用都保持默认不通知。
+                    await cls.refresh_models(notify_model_changes=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -3838,6 +4063,16 @@ class ModelClientPool:
                     except asyncio.TimeoutError:
                         raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 初始化超时，请稍后重试")
                     except Exception as e:
+                        # 语义异常先收口写账号状态（凭证失效即落 _condition），
+                        # 再把状态码归一成 404 抛给管理端——上游 401/403 不外泄，
+                        # 否则前端拦截器见 401 就清 token 跳登录页，把管理员踢出控制台。
+                        from providers.base import ChannelError
+                        if isinstance(e, ChannelError):
+                            pool.apply_channel_error(wanted, e)
+                            raise normalize_upstream_http_error(
+                                getattr(e, "status_code", 400) or 400,
+                                str(getattr(e, "detail", e)) or "初始化失败",
+                            ) from e
                         raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 初始化失败: {e}")
                 if not c.provider.is_init():
                     raise HTTPException(status_code=503, detail=f"账号 '{wanted}' 未完成初始化，请重新登录后再试")
@@ -3860,6 +4095,9 @@ class ModelClientPool:
             last_init_error = ""
             for c in pool.clients:
                 if c.disabled:
+                    continue
+                # 凭证失效态跳过：init_auth 会拿死 refresh_token 换票，30s 超时才报错。
+                if getattr(c, "condition_kind", "") == "credential":
                     continue
                 try:
                     await asyncio.wait_for(c.provider.init_auth(False), timeout=30)
@@ -3926,13 +4164,17 @@ class ModelClientPool:
                 logger.error(f"获取 {provider_name} 模型列表失败: {traceback.format_exc()}")
 
     @classmethod
-    async def refresh_models(cls, sync_upstream: bool = True):
+    async def refresh_models(cls, sync_upstream: bool = True, *, notify_model_changes: bool = False):
         """刷新所有模型列表。
 
         语义：
         1. sync_upstream=True 时，每个 auto_update_models=True 的渠道：拉上游，信任渠道模型列表，将新 upstream 自动加入 provider_models。
         2. 从 provider_models 全表重建运行时 _model_routes。
         3. /v1/models 响应只从 routes 中返回有显式 model_metadata 的模型。
+
+        ``notify_model_changes``：只在自动拉取（定时循环 refresh_models_loop）时为 True，
+        拉到实际增删模型时落通知中心。手动「刷新模型」/保存账号/启动初始化都保持默认 False，
+        不打扰用户（需求：自动拉取的增删才通知，手动拉取不通知）。
         """
         if sync_upstream:
             for provider_name in cls.get_provider_names():
@@ -3955,7 +4197,15 @@ class ModelClientPool:
                     client._last_fetch_models_error = ""
                     cls._reset_models_fetch_proxy_decision()
                     upstream = await client.fetch_upstream_model_list()
-                except Exception:
+                except Exception as exc:
+                    # 语义异常收口写账号状态（凭证失效即落 _condition），与聊天/体检同权；
+                    # 非语义异常只记日志。fetch_models 本身普遍吞成静态表（设计如此），
+                    # 但真抛出来的语义异常不能丢——否则凭证死号拉模型时反复撞墙不进态。
+                    from providers.base import ChannelError
+                    if isinstance(exc, ChannelError):
+                        uname = getattr(client, "username", "") if client else ""
+                        if uname:
+                            pool.apply_channel_error(uname, exc)
                     logger.error(f"获取 {provider_name} 上游模型列表失败: {traceback.format_exc()}")
                     continue
 
@@ -3985,44 +4235,31 @@ class ModelClientPool:
                 rows = cls._build_upstream_model_rows(provider_name, upstream or [], existing_map)
                 upstream_ids = {row["upstream_model_id"] for row in rows}
                 # 定时任务不看任何「开关」（那是前端显示态），只看渠道配没配规则：
-                # 配了 → 新模型只保留 is_regex=true 的行，名字取 regex_model_id；
+                # 配了 → 只保留 is_regex=true 的行，名字取 regex_model_id；
                 # 没配 → 全量保留，名字取 model_id。
                 # 已入库行两个字段都=库内名 → 走哪个都不改名。
                 #
-                # 已入库行**永远保留**（哪怕规则改版后不再命中）：规则是「新模型要不要进库」
-                # 的准入条件，不是「已入库的模型要不要活着」的条件。早先按 is_regex 一刀切
-                # 会让「规则改版 → 行不再命中 → 连续两轮被删 → 又回来按规则重建」把管理员
-                # 手改的名字冲回规则算的结果（用户报「一重启模型就改回过滤后的名字」）。
+                # 删除口径（2026-10 改）：规则对已入库行同样生效——库里某行不再命中规则，
+                # 本轮直接删；上游本轮没有的行也本轮直接删。不再「已入库永远保留 / 连续两轮
+                # 确认」。手填配置靠墓碑在模型回来时复活，不靠「不删」来保护。
                 if cls._channel_has_rewrite_rules(provider_name):
                     targets = {
                         row["upstream_model_id"]: (
                             row["regex_model_id"] if row["is_regex"] else row["model_id"]
                         )
                         for row in rows
-                        # 新模型按规则命中准入；已入库行一律留下（名字取库内现名）。
-                        if row["is_regex"] or row["upstream_model_id"] in existing_ids
+                        if row["is_regex"]
                     }
                 else:
                     targets = {row["upstream_model_id"]: row["model_id"] for row in rows}
                 kept_ids = set(targets)
                 to_add = kept_ids - existing_ids
-                # to_remove 的确认口径：模型要**连续两轮**都不在上游列表里才判定真下线。
-                # 直接「本轮缺了就删」有两个现网杀伤点：其一，拉列表是轮询账号，不同账号
-                # 可见集合不同（一个号有、另一个号没有），同一模型会在「删→下轮又回来」里
-                # 反复横跳；其二，上游偶发只吐部分列表。删行是整行抹掉，管理员手填的
-                # max_context_tokens / max_tokens / thinking 等会一起丢，模型再出现时走
-                # to_add 重建——而 to_add 只落展示键（_display_info_from_row），用户值就
-                # 永久没了（2026-10 现网反馈「设置了过段时间自动被清掉」的根因）。
-                # 所以：本轮缺、上轮也缺 → 确认下线才删；本轮缺、上轮还在 → 记入观察位
-                # 不删（行原样保留），下轮若真还缺再删。上游列表拉取失败的那轮走上面的
-                # continue，不碰观察位——失败轮不算「确认缺失」。
-                missing_now = existing_ids - kept_ids
-                to_remove = missing_now & cls._model_sync_absent.get(provider_name, set())
-                cls._model_sync_absent[provider_name] = missing_now
-                # 已跟踪行不进任何改名路径：targets[uid] 对已入库行恒等于 existing_map[uid]
-                # （_resolve_target_model_id 直接返回库内现名），所以本函数只有「新增」和
-                # 「下线删除」两种写库动作，永远不会改已存在行的 model_id。
-                # 想按新规则洗已有行的名字，走管理端显式操作，不由定时同步偷偷做。
+                # to_remove = 库里有、本轮 targets 里没有的行。两种来源都算：
+                # 其一，上游本轮没返回（瞬时下线 / 账号轮询可见集合不同）；
+                # 其二，配了规则但已入库行不再命中（规则改版 / 倍率漂出阈值）。
+                # 删行前手填配置进墓碑，模型回来走 to_add 时复活——这是手填值保护的唯一
+                # 机制（不再靠「不删」保护）。拉取失败的那轮走上面的 continue，不碰库。
+                to_remove = existing_ids - kept_ids
 
                 # 每行上游展示键：to_add 落库时带进 extra_config，否则定时同步新增的行
                 # 「其他信息」永远空（手动导入路径是前端带 extra_config）。
@@ -4047,7 +4284,7 @@ class ModelClientPool:
                     # 优先级：上游窗口 < 上游展示键 < 墓碑里的手填配置（手填值复活，绝不被
                     # 上游值静默覆盖——这是本次修「设置过段时间被清掉」的最后一道兜底）。
                     # 名字同理：墓碑存了删行前的 model_id 就按它复活——手改名（如
-                    # custom-name）不能因为「规则改版 → 行连缺两轮被删 → 又回来重建」这条
+                    # custom-name）不能因为「规则改版 → 行被删 → 又回来重建」这条
                     # 链被冲回规则算出的名字。
                     tomb = (cls._model_sync_deleted_extra.get(provider_name) or {}).pop(uid, None)
                     tomb_cfg = tomb[1] if tomb else None
@@ -4065,9 +4302,8 @@ class ModelClientPool:
                     )
                 for uid in to_remove:
                     # 删行前把手填配置（非下划线键）**和当前 model_id** 存进墓碑：模型若
-                    # 再回来，to_add 时原值/原名复活。两轮确认挡掉了大部分抖动删行，但
-                    # 「规则改版后不再命中」的行必走这条路——不存名字，手改名就永久丢了。
-                    # 真·永久下线的墓碑由 TTL 清理，不无限堆积。
+                    # 再回来，to_add 时原值/原名复活。一轮即删意味着规则改版 / 瞬时下线都会
+                    # 走这条路——不存名字，手改名就永久丢了。真·永久下线的墓碑由 TTL 清理。
                     user_cfg = {
                         k: v for k, v in (existing_extra.get(uid) or {}).items()
                         if not str(k).startswith("_")
@@ -4079,9 +4315,9 @@ class ModelClientPool:
                 # 已入库行的倍率刷新（to_add 已在上一段落了独立列）：上游本轮声明了倍率
                 # 就覆盖库内值——倍率是会改动的（模型转限时免费再恢复、积分活动调档），
                 # 用户要看到最新值；上游没声明就留空/不动。与手填框的「上游覆盖」口径一致。
-                # 只刷本轮上游仍在列表里的已入库行（tracked + 本轮可见），不碰 to_remove。
+                # 只刷本轮保留的已入库行（tracked + 本轮可见 + 命中规则），不碰 to_remove。
                 for uid, mult in mult_by_uid.items():
-                    if uid not in existing_ids or uid in to_add:
+                    if uid not in existing_ids or uid in to_add or uid in to_remove:
                         continue
                     await PostgresClient.update_provider_model_cost_multiplier(
                         provider_name, uid, mult,
@@ -4102,38 +4338,46 @@ class ModelClientPool:
                     logger.debug(
                         f"{provider_name} 同步：上游 {len(upstream_ids)} 个，"
                         f"新增 {len(to_add)} 个，"
-                        f"删除 {len(to_remove)} 个（上游下线），表中原有 {len(existing_ids)} 个"
+                        f"删除 {len(to_remove)} 个（上游下线或不再命中规则），表中原有 {len(existing_ids)} 个"
                     )
                     # 实际增删改了模型行 → 记「最近一次修改模型」。定时/手动同步都算修改。
                     await PostgresClient.touch_provider_models_updated_at(provider_name)
-                    # 定时刷新拉到实际模型变更时落通知中心（best-effort，无变更不发，避免刷屏）。
-                    try:
-                        added = sorted(targets[uid] for uid in to_add)
-                        removed = sorted(existing_map[uid] for uid in to_remove)
-                        parts = []
-                        if added:
-                            parts.append(f"新增 {len(added)} 个")
-                        if removed:
-                            parts.append(f"下线 {len(removed)} 个")
-                        from user_platform.notify_core import emit_notification
-                        await emit_notification(
-                            "model.new",
-                            params={
-                                "provider_name": provider_name,
-                                "added": added,
-                                "removed": removed,
-                            },
-                            owner_type="platform",
-                            severity="info",
-                            kind="model",
-                            source="model_catalog",
-                            title=f"{provider_name} 模型列表已更新",
-                            message=f"渠道 {provider_name} 模型列表变更：{('，'.join(parts)) or '无'}",
-                            dedupe_key=f"model_catalog:{provider_name}",
-                            dedupe_window_seconds=3600,
-                        )
-                    except Exception as e:
-                        logger.warning(f"模型列表更新通知写入失败: {e}")
+                    # 模型增删通知只走自动拉取（notify_model_changes=True，仅定时循环传）：
+                    # 手动刷新/保存账号/启动初始化都不发，避免手动操作打扰。拆成
+                    # model.added / model.removed 两类，订阅时可只盯新增或只盯下线。
+                    if notify_model_changes:
+                        try:
+                            added = sorted(targets[uid] for uid in to_add)
+                            removed = sorted(existing_map[uid] for uid in to_remove)
+                            from user_platform.notify_core import emit_supplier_event
+                            if added:
+                                await emit_supplier_event(
+                                    "model.added",
+                                    provider_name,
+                                    params={"provider_name": provider_name, "models": added, "count": len(added)},
+                                    severity="info",
+                                    kind="model",
+                                    source="model_catalog",
+                                    title=f"{provider_name} 新增 {len(added)} 个模型",
+                                    message=f"渠道 {provider_name} 自动拉取新增模型：{'、'.join(added)[:200]}",
+                                    dedupe_key=f"model_added:{provider_name}",
+                                    dedupe_window_seconds=3600,
+                                )
+                            if removed:
+                                await emit_supplier_event(
+                                    "model.removed",
+                                    provider_name,
+                                    params={"provider_name": provider_name, "models": removed, "count": len(removed)},
+                                    severity="info",
+                                    kind="model",
+                                    source="model_catalog",
+                                    title=f"{provider_name} 下线 {len(removed)} 个模型",
+                                    message=f"渠道 {provider_name} 自动拉取下线模型：{'、'.join(removed)[:200]}",
+                                    dedupe_key=f"model_removed:{provider_name}",
+                                    dedupe_window_seconds=3600,
+                                )
+                        except Exception as e:
+                            logger.warning(f"模型列表更新通知写入失败: {e}")
 
         rows = await PostgresClient.list_provider_models(None)
         # 按渠道分组，灌入各 Channel.models（每渠道模型表 = 内存真相源）。
@@ -4252,10 +4496,14 @@ class ModelClientPool:
         """pubsub 冻结事件落到对应 AccountClient 的内存状态桶。
 
         until=None 表示永久冻结（Redis 无 TTL key）；float>0 表示临时到期点。
-        category 为冻结类别（credential/quota/temporary/""），供 status 属性判账号状态。
+        category 决定落点：credential/quota → 条件态桶（_condition）；其余 → 时间冻结桶。
         """
         client = cls._find_account_client(provider, username)
         if client is None:
+            return
+        if category in ("credential", "quota"):
+            # 条件态不随 TTL 到期清除，直接铺 _condition。
+            client.set_condition_raw(kind=category, reason=reason)
             return
         if until is None:
             # 永久冻结
@@ -4271,7 +4519,11 @@ class ModelClientPool:
 
     @classmethod
     def clear_cooldown_event(cls, provider: str, username: str, model_id: str | None = None) -> None:
-        """pubsub 解冻事件：模型级只清该模型，账号级清整账号及全部模型。"""
+        """pubsub 解冻事件：模型级只清该模型；账号级清整账号（含时间冻结 + 全部条件态）。
+
+        账号级解冻（如重新授权/探测成功）会同时清 credential 条件态——这是事件发起方
+        ``clear_credential_condition`` 的语义，广播到这里清镜像即可。
+        """
         client = cls._find_account_client(provider, username)
         if client is None:
             return
@@ -4279,6 +4531,7 @@ class ModelClientPool:
             client.unfreeze(kind="account_model", model_id=model_id)
         else:
             client.unfreeze(kind="account")
+            client.clear_condition()
 
     @classmethod
     async def clean_message(cls):
@@ -4969,6 +5222,25 @@ class ModelClientPool:
         return 1.0
 
     @classmethod
+    def _input_window_factor(cls, input_token_estimate: int, input_window_tokens: int) -> float:
+        """输入窗口亲和因子：小输入请求升权「输入窗口小」的候选（线性到参考窗口归零）。
+
+        - 输入 >= INPUT_WINDOW_SMALL_THRESHOLD（512）→ 1.0（本因子只服务小请求）。
+        - 窗口未知（<=0）→ 1.0：渠道行 extra_config.max_context_tokens 与模型元数据都没
+          声明时绝不臆测，保持中性，不能凭空惩罚「没报窗口」的渠道。
+        - 曲线：factor = 1 + BOOST_MAX × (1 - input/512) × (1 - window/131072)，
+          输入越小、窗口越小加成越高；窗口 >= 131072（128k）视为大窗口回到 1.0；
+          两个极端（input→0, window→0）正好封顶 1 + BOOST_MAX。
+        """
+        if input_token_estimate <= 0 or input_token_estimate >= cls.INPUT_WINDOW_SMALL_THRESHOLD:
+            return 1.0
+        if input_window_tokens <= 0 or input_window_tokens >= cls.INPUT_WINDOW_REFERENCE:
+            return 1.0
+        small_input = 1.0 - input_token_estimate / cls.INPUT_WINDOW_SMALL_THRESHOLD
+        small_window = 1.0 - input_window_tokens / cls.INPUT_WINDOW_REFERENCE
+        return 1.0 + cls.INPUT_WINDOW_BOOST_MAX * small_input * small_window
+
+    @classmethod
     def _quota_factor(cls, account_client: AccountClient, model_id: str, provider_name: str | None = None) -> float:
         factors = []
         daily_remaining = account_client.daily_requests_remaining
@@ -5340,13 +5612,14 @@ class ModelClientPool:
         return min(1.0, max(0.0, 1000 / ttft_ewma / 10))
 
     @classmethod
-    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None, volume_factor: float = 0.0) -> dict:
+    def _intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None, volume_factor: float = 0.0, input_token_estimate: int = 0, input_window_tokens: int = 0) -> dict:
         """智能评分：多维度加权（速度、错误率、余额、优先级、权重）× 长期可靠性。
 
         reliability_factor / ttft_min 由异步选择器传入（读 Redis 日级成功率 + 候选集最快 ttft）；
         缺省 1.0 / None 时退化为旧行为，供同步单测直接调用。"""
-        # Check frozen
-        if account_client.is_frozen:
+        # Check blocked（时间冻结 + credential/quota 条件态 + 禁用/未初始化/模型级冻结，is_blocked 统一判——
+        # 凭证失效/额度耗尽已不再表现为 is_frozen，散读会漏拦）
+        if account_client.is_blocked(model_id):
             return {"score": 0, "frozen": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
@@ -5387,6 +5660,8 @@ class ModelClientPool:
         absolute_slow_score = cls._absolute_slow_factor(provider_name, account_key)
         # 连续成功让权：成功 streak 超过 grace 后指数衰减，主动把流量让给其它健康渠道
         success_rotation_score = cls._success_rotation_factor(account_client)
+        # 输入窗口亲和：小输入请求优先选「输入窗口小」的候选，大窗口渠道留给大请求。
+        input_window_factor = cls._input_window_factor(input_token_estimate, input_window_tokens)
         # Total score — priority 提到 25%，用多了/接近限流的账号被乘性因子压低；
         # reliability_factor 把"当天长期失败率"作为乘性因子叠加（解冻 ≠ 回满血）
         total_score = (
@@ -5395,7 +5670,7 @@ class ModelClientPool:
             balance_score * 0.15 +
             priority_score * 0.25 +
             weight_score * 0.15
-        ) * quota_score * headroom_score * frequency_score * global_stress_score * reuse_score * reliability_factor * short_term_success_score * short_term_latency_score * success_rotation_score * volume_error_factor * absolute_slow_score
+        ) * quota_score * headroom_score * frequency_score * global_stress_score * reuse_score * reliability_factor * short_term_success_score * short_term_latency_score * success_rotation_score * volume_error_factor * absolute_slow_score * input_window_factor
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -5419,16 +5694,17 @@ class ModelClientPool:
             "short_term_latency_score": short_term_latency_score,
             "absolute_slow_score": absolute_slow_score,
             "success_rotation_score": success_rotation_score,
+            "input_window_factor": input_window_factor,
             "frozen": False,
         }
 
     @classmethod
-    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None, volume_factor: float = 0.0) -> dict:
+    def _fast_intelligent_score(cls, provider_name: str, account_client: AccountClient, model_id: str, session_id: str | None = None, reliability_factor: float = 1.0, ttft_min: float | None = None, upstream_model_id: str | None = None, volume_factor: float = 0.0, input_token_estimate: int = 0, input_window_tokens: int = 0) -> dict:
         """快速智能评分：速度 × 可靠性 乘性主导（快但 flaky 会被可靠性直接压下去），辅以少量加性微调。
 
         reliability_factor / ttft_min 由异步选择器传入；缺省退化为旧行为供同步单测直接调用。"""
-        # Check frozen
-        if account_client.is_frozen:
+        # Check blocked（同 _intelligent_score：条件态/未初始化/模型级冻结一并短路）
+        if account_client.is_blocked(model_id):
             return {"score": 0, "frozen": True}
         # Check balance
         if account_client.balance is not None and account_client.balance_threshold > 0:
@@ -5468,6 +5744,8 @@ class ModelClientPool:
         absolute_slow_score = cls._absolute_slow_factor(provider_name, account_key)
         # 连续成功让权：成功 streak 超过 grace 后指数衰减，主动把流量让给其它健康渠道
         success_rotation_score = cls._success_rotation_factor(account_client)
+        # 输入窗口亲和：小输入请求优先选「输入窗口小」的候选，大窗口渠道留给大请求。
+        input_window_factor = cls._input_window_factor(input_token_estimate, input_window_tokens)
         # Total score：速度 × 可靠性 乘性主导（快但 flaky 不再碾压稳定渠道）；
         # 其余维度降为小权重加性微调，避免完全忽略 priority/balance。
         base = (
@@ -5476,7 +5754,7 @@ class ModelClientPool:
             priority_score * 0.08 +
             weight_score * 0.05
         )
-        total_score = (speed_score * 0.67 + base) * reliability_factor * quota_score * headroom_score * frequency_score * global_stress_score * reuse_score * short_term_success_score * short_term_latency_score * success_rotation_score * volume_error_factor * absolute_slow_score
+        total_score = (speed_score * 0.67 + base) * reliability_factor * quota_score * headroom_score * frequency_score * global_stress_score * reuse_score * short_term_success_score * short_term_latency_score * success_rotation_score * volume_error_factor * absolute_slow_score * input_window_factor
         return {
             "score": total_score,
             "speed_score": speed_score,
@@ -5500,6 +5778,7 @@ class ModelClientPool:
             "short_term_latency_score": short_term_latency_score,
             "absolute_slow_score": absolute_slow_score,
             "success_rotation_score": success_rotation_score,
+            "input_window_factor": input_window_factor,
             "frozen": False,
         }
 
@@ -5850,10 +6129,13 @@ class ModelClientPool:
                     continue
                 upstream_model_id = model_route.get("upstream_model_id") or routed_model
 
-                # 输入窗口过滤：渠道模型在 extra_config 里声明的 max_context_tokens 是该
-                # 渠道模型的输入窗口上限（渠道声明优先）；未声明时按模型元数据的
-                # max_context_tokens 兜底。预估输入 token 超过该上限则跳过该候选（发过去
-                # 必然 context_too_large）。两处都取不到（<=0）表示未知，不过滤。
+                # 输入窗口过滤 + 窗口亲和数据点：渠道行 extra_config.max_context_tokens 优先，
+                # 未声明时按模型元数据 max_context_tokens 兜底。预估输入超过该上限跳过该候选
+                # （发过去必然 context_too_large）；两处都取不到（<=0）表示未知，不过滤、不亲和。
+                # input_window_tokens 把这里已解析出的窗口值透传到 route_info，
+                # 供 _intelligent_score / _fast_intelligent_score 的 input_window_factor 读取，
+                # 避免评分阶段再查一次元数据。
+                input_window_tokens = 0
                 if input_token_estimate > 0:
                     extra = model_route.get("extra_config") or {}
                     try:
@@ -5862,6 +6144,7 @@ class ModelClientPool:
                         ctx_limit = 0
                     if ctx_limit <= 0:
                         ctx_limit = metadata_ctx_limit
+                    input_window_tokens = ctx_limit
                     if ctx_limit > 0 and input_token_estimate > ctx_limit:
                         skip_reasons["context_window_exceeded"] += 1
                         continue
@@ -5953,13 +6236,9 @@ class ModelClientPool:
                             if st is AccountState.DISABLED:
                                 skip_reasons["account_disabled"] += 1
                             elif st is AccountState.CREDENTIAL_INVALID or st is AccountState.QUOTA_EXHAUSTED:
-                                skip_reasons["account_frozen"] += 1   # 语义冻结：无到期，等重新授权/签到
+                                skip_reasons["account_frozen"] += 1   # 条件态：等重新授权/签到
                             elif st is AccountState.FROZEN:
                                 skip_reasons["account_frozen"] += 1
-                            elif st is AccountState.COOLING:
-                                skip_reasons["account_cooldown"] += 1
-                            elif st is AccountState.UNINITIALIZED:
-                                skip_reasons["account_disabled"] += 1   # 凭证不全，等同不可用
                             continue
                         # 模型级冻结：该账号该模型是否被冻结（账号级未冻、只冻部分模型时不拦账号）
                         if account_client.is_model_frozen(routed_model):
@@ -5990,6 +6269,8 @@ class ModelClientPool:
                             "protocol": str(endpoint_protocol).lower(),
                             "same_protocol": bool(request_protocol and str(endpoint_protocol).lower() == str(request_protocol).lower()),
                             "endpoint_model_bound": endpoint_model_bound,
+                            "input_window_tokens": input_window_tokens,
+                            "input_token_estimate": input_token_estimate,
                             "score": 1.0,
                         }
                         if isinstance(endpoint_config, dict):
@@ -6232,7 +6513,7 @@ class ModelClientPool:
             est_tokens = cls._prompt_tokens_once(unscored, messages)
             for c in unscored:
                 rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
-                score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
+                score_info = cls._intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0), c["route_info"].get("input_token_estimate", 0), c["route_info"].get("input_window_tokens", 0))
                 billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"], estimated_tokens=est_tokens)
                 c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
                 c["_scored"] = True
@@ -6257,7 +6538,7 @@ class ModelClientPool:
             est_tokens = cls._prompt_tokens_once(unscored, messages)
             for c in unscored:
                 rel = reliability.get((c["provider_name"], c["account_client"].username), 1.0)
-                score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0))
+                score_info = cls._fast_intelligent_score(c["provider_name"], c["account_client"], c["routed_model"], session_id, rel, ttft_min, c.get("upstream_model_id"), c.get("volume_factor", 0.0), c["route_info"].get("input_token_estimate", 0), c["route_info"].get("input_window_tokens", 0))
                 billing_factor = cls._billing_preference(c["provider_name"], messages, c["routed_model"], estimated_tokens=est_tokens)
                 c["route_info"]["score"] = score_info.get("score", 0) * billing_factor
                 c["_scored"] = True

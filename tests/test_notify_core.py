@@ -112,7 +112,7 @@ async def test_filter_matches_provider_list():
 @pytest.mark.asyncio
 async def test_render_uses_event_title_and_drops_empty():
     text = notify_core._render("account.frozen", {"provider_name": "p", "reason": "403", "extra": ""})
-    assert text.startswith("账号已冻结")
+    assert text.startswith("供应商账号已冻结")
     assert "provider_name：p" in text
     assert "reason：403" in text
     assert "extra" not in text, "empty values must not render"
@@ -266,7 +266,7 @@ async def test_notify_center_channel_writes_the_bell_row(monkeypatch):
     """A bound ``notify_center`` channel is what puts the event in the center."""
     conn = _install(monkeypatch, _FakeConn())
     outbox_id = uuid.uuid4()
-    envelope = {"title": "账号已冻结", "message": "m", "severity": "error"}
+    envelope = {"title": "供应商账号已冻结", "message": "m", "severity": "error"}
     row = _outbox_row(outbox_id)
     row["envelope"] = envelope
     conn.fetchrow_returns = [row]
@@ -289,7 +289,7 @@ async def test_notify_center_channel_writes_the_bell_row(monkeypatch):
 
     assert sent == [], "notify_center must not POST anywhere"
     assert len(written) == 1, "the bell row is written by the channel, not by emit"
-    assert written[0]["title"] == "账号已冻结"
+    assert written[0]["title"] == "供应商账号已冻结"
     assert written[0]["severity"] == "error"
     assert written[0]["event_type"] == "account.frozen"
     logs = [p for s, p in conn.executes if "INSERT INTO mc_notify_send_logs" in s]

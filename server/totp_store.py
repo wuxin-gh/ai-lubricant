@@ -23,6 +23,8 @@ import re
 import time
 from typing import Any
 
+from loguru import logger
+
 from browser_password_crypto import decrypt_password, encrypt_password
 from totp_code import (
     DEFAULT_ALGORITHM,
@@ -231,14 +233,24 @@ async def list_with_codes(owner_user_id: str, domain: str | None = None) -> list
         if normalized and not host_matches_domains(normalized, meta.get("domains") or []):
             continue
         period = int(row.get("period") or DEFAULT_PERIOD)
-        secret = decrypt_password(row["secret_enc"])
-        code = totp_code(
-            secret, at=moment,
-            digits=int(row.get("digits") or DEFAULT_DIGITS),
-            period=period,
-            algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
-        )
-        out.append({**meta, "code": code, "expiresAt": expires_at(at=moment, period=period)})
+        try:
+            secret = decrypt_password(row["secret_enc"])
+            code = totp_code(
+                secret, at=moment,
+                digits=int(row.get("digits") or DEFAULT_DIGITS),
+                period=period,
+                algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
+            )
+            out.append({**meta, "code": code, "expiresAt": expires_at(at=moment, period=period)})
+        except Exception as exc:
+            # 坏行只标错，不中断整个列表（decrypt 可能抛 ValueError 或 InvalidTag）
+            out.append({
+                **meta,
+                "code": None,
+                "error": "decryption_failed",
+                "error_detail": str(exc),
+                "expiresAt": None,
+            })
     return out
 
 
@@ -267,15 +279,20 @@ def _current_code(row: dict, at: float | None = None) -> tuple[str, int]:
     """
     moment = at if at is not None else time.time()
     period = int(row.get("period") or DEFAULT_PERIOD)
-    secret = decrypt_password(row["secret_enc"])
-    code = totp_code(
-        secret,
-        at=moment,
-        digits=int(row.get("digits") or DEFAULT_DIGITS),
-        period=period,
-        algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
-    )
-    return code, expires_at(at=moment, period=period)
+    try:
+        secret = decrypt_password(row["secret_enc"])
+        code = totp_code(
+            secret,
+            at=moment,
+            digits=int(row.get("digits") or DEFAULT_DIGITS),
+            period=period,
+            algorithm=row.get("algorithm") or DEFAULT_ALGORITHM,
+        )
+        return code, expires_at(at=moment, period=period)
+    except Exception as exc:
+        # 坏行（密钥变更/密文损坏，decrypt 抛 ValueError 或 InvalidTag）视为缺失
+        logger.warning("totp_store: decryption failed for id=%s: %s", row.get("id"), exc)
+        return None, None
 
 
 async def find_by_domain(owner_user_id: str, domain: str) -> list[dict]:
@@ -302,7 +319,12 @@ async def find_by_domain(owner_user_id: str, domain: str) -> list[dict]:
         meta = _row_to_meta(row)
         if not host_matches_domains(normalized, meta.get("domains") or []):
             continue
-        code, expires = _current_code(row)
+        try:
+            code, expires = _current_code(row)
+        except Exception:
+            continue
+        if code is None:
+            continue  # 坏行跳过（不把 None 码给 agent）
         out.append({**meta, "code": code, "expiresAt": expires})
     return out
 

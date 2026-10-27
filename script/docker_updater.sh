@@ -8,9 +8,10 @@
 #   - 部署机/容器可能没有 git（镜像里只有 pip 依赖，无 git）
 #   - GitHub 的 tag 源码包不含子模块内容（gitlink 是空目录），解压后 build 必失败
 #
-# 三个 app 服务共用一个镜像（ai-lubricant:<TAG>），build 一次 up -d 一次全升；
-# compose 的 depends_on: service_healthy 保证 node-server 先健康再动主服务，
-# 切换铁律（绝不让两个 Registry 同时下发）天然满足。
+# 两个 app 服务共用一个镜像（ai-lubricant:<TAG>），build 一次 up -d 一次全升；
+# 节点控制面（h2c）是 ai-lubricant 容器内 main 的子进程，没有独立容器；
+# compose 的 depends_on: service_healthy 让 tunnel-server 等主容器健康再起，
+# 切换铁律（绝不让两个 Registry 同时下发）天然满足——控制面随主容器一起起落。
 #
 # 仅支持 Linux（systemd 触发 + docker compose v2 + curl + rsync）。
 #
@@ -94,13 +95,14 @@ _health_status() {  # $1 = 容器名
 }
 
 _verify_health() {
-  # 三个 app 容器都有 healthcheck（compose 定义），等它们全绿。
+  # 两个 app 容器都有 healthcheck（compose 定义），等它们全绿。
   # tunnel-server 的 8004 是 expose 不是 published，宿主 curl 不到——但容器健康
   # 检查跑在容器内，docker inspect 能拿到，所以统一走 inspect 而不是 curl 端口。
+  # 节点控制面无独立容器（ai-lubricant 内 main 的子进程），健康随主容器。
   if [ "$DRY_RUN" = "1" ]; then
-    _log "[dry-run] 将轮询三容器 healthcheck（${HEALTH_TIMEOUT}s）"; return 0
+    _log "[dry-run] 将轮询两容器 healthcheck（${HEALTH_TIMEOUT}s）"; return 0
   fi
-  local containers=("ai-lubricant-node-server" "ai-lubricant" "ai-lubricant-tunnel-server")
+  local containers=("ai-lubricant" "ai-lubricant-tunnel-server")
   local i=0
   sleep 3
   while [ "$i" -lt "$HEALTH_TIMEOUT" ]; do
@@ -113,7 +115,7 @@ _verify_health() {
       fi
     done
     if [ "$all_healthy" = "1" ]; then
-      _log "三服务全绿"
+      _log "两容器全绿"
       return 0
     fi
     i=$((i + 5))

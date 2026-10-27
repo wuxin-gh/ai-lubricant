@@ -933,6 +933,16 @@ class BaseProvider(ABC):
     async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
         raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持语音合成")
 
+    async def create_embedding(self, model_id: str, input: Union[str, list], **kwargs) -> dict:
+        """Embedding 生成（OpenAI 兼容 /v1/embeddings）。默认不支持，由具体渠道 override。
+
+        选路按模型元数据 ``output_modalities`` 含 ``embedding`` 筛（rate_limiter
+        ``_route_supports_operation``）、按 provider 是否 override 本方法筛
+        （``_provider_supports_operation``）。返回 OpenAI 形状 ``{object, data:
+        [{index, embedding}], model, usage}``。
+        """
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持 embedding")
+
     # ==================== 聊天接口 ====================
     async def chat(
         self,

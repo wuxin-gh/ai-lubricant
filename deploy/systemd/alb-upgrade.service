@@ -6,7 +6,7 @@
 # 本轮已成功的升级不受影响，下一轮退化（timer 兜底 + 人工 git checkout 修复）。
 [Unit]
 Description=Ai Lubricant 服务端升级执行器
-After=alb-node.service
+After=alb-main.service
 
 [Service]
 Type=oneshot

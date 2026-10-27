@@ -335,3 +335,243 @@ def test_fetch_models_upstream_path_keeps_virtual_image_model(mod, monkeypatch):
     assert "gpt-image-2" in ids
     # 上游真实模型原样保留
     assert {"gpt-6-luna", "gpt-5.4-mini", "claude-haiku-4-5"} <= set(ids)
+
+
+# ==================== 超长消息拆条（2026-10-25 用户实测：单条 ≤ 16000 字符，可多条） ====================
+
+
+def test_split_keeps_short_message_intact(mod):
+    """未超单条上限的消息原样保留，不拆。"""
+    msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    assert mod._split_long_messages(msgs) == msgs
+
+
+def test_split_long_single_message(mod):
+    """超过 16000 字符的一条 user 消息拆成多条，每条 ≤ 上限、拼回等价。"""
+    text = "x" * (mod._DUCK_MAX_MESSAGE_CHARS * 2 + 500)
+    out = mod._split_long_messages([{"role": "user", "content": text}])
+    assert len(out) >= 3
+    assert all(m["role"] == "user" for m in out)
+    assert all(len(m["content"]) <= mod._DUCK_MAX_MESSAGE_CHARS for m in out)
+    assert "".join(m["content"] for m in out) == text
+
+
+def test_split_preserves_role(mod):
+    """assistant 的超长历史也拆，且角色不变。"""
+    out = mod._split_long_messages(
+        [{"role": "assistant", "content": "y" * (mod._DUCK_MAX_MESSAGE_CHARS + 10)}])
+    assert all(m["role"] == "assistant" for m in out)
+    assert len(out) == 2
+
+
+def test_split_prefers_line_boundaries(mod):
+    """有换行时按行切，内容拼回等价（换行不丢）。"""
+    limit = mod._DUCK_MAX_MESSAGE_CHARS
+    # 每行 ~100 字符，凑够 >2 倍上限
+    text = "\n".join(f"line{i:05d}_" + "z" * 90 for i in range(limit // 40))
+    out = mod._split_long_messages([{"role": "user", "content": text}])
+    assert len(out) >= 2
+    assert all(len(m["content"]) <= limit for m in out)
+    assert "\n".join(m["content"] for m in out) == text
+
+
+def test_split_hard_cuts_one_giant_line(mod):
+    """整个消息只有一行且远超上限（无换行可依）→ 按上限硬切，仍每段合规、拼回等价。"""
+    limit = mod._DUCK_MAX_MESSAGE_CHARS
+    text = "a" * (limit * 3 + 7)
+    out = mod._split_long_messages([{"role": "user", "content": text}])
+    assert all(len(m["content"]) <= limit for m in out)
+    assert "".join(m["content"] for m in out) == text
+
+
+def test_build_payload_splits_oversized_input(mod):
+    """端到端：超长 user 输入进 _build_chat_payload，body.messages 每条 ≤ 上限。"""
+    text = "word " * 5000  # ~25000 字符 > 16000
+    body = mod._build_chat_payload(_P(), "gpt-6-luna",
+                                   [{"role": "user", "content": text}], {})
+    assert len(body["messages"]) >= 2
+    assert all(len(m["content"]) <= mod._DUCK_MAX_MESSAGE_CHARS for m in body["messages"])
+    assert all(m["role"] in ("user", "assistant") for m in body["messages"])
+
+
+def test_conversation_limit_message_mentions_chars(mod):
+    """错误文案按新口径：单条说 16000 字符、会话说 ~50000 字符（不再是 tokens）。"""
+    input_lim = mod._UPSTREAM_ERR_TYPES["ERR_INPUT_LIMIT"][1]
+    conv_lim = mod._UPSTREAM_ERR_TYPES["ERR_CONVERSATION_LIMIT"][1]
+    assert "字符" in input_lim and "tokens" not in input_lim
+    assert str(mod._DUCK_MAX_MESSAGE_CHARS) in input_lim
+    assert str(mod._DUCK_MAX_CONVERSATION_CHARS) in conv_lim
+
+
+# ==================== 选路预判钩子（2026-10-25：会话总量超 50000 字符在选路阶段拦掉） ====================
+
+
+def test_check_message_passes_under_limit(mod):
+    """总字符数 ≤ 上限 → 放行（返回 True，不是 tuple）。"""
+    msgs = [{"role": "user", "content": "x" * 1000},
+            {"role": "assistant", "content": "y" * 2000}]
+    assert asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", msgs)) is True
+
+
+def test_check_message_rejects_over_conversation_limit(mod):
+    """总字符数 > 50000 → 拒绝并带 context_window_exceeded reason。"""
+    msgs = [{"role": "user", "content": "x" * (mod._DUCK_MAX_CONVERSATION_CHARS + 1)}]
+    out = asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", msgs))
+    assert isinstance(out, tuple) and out == (False, "context_window_exceeded")
+
+
+def test_check_message_counts_all_roles(mod):
+    """system / assistant / tool 的 content 都计入总量（duck.ai 不收 system 但内容会拼进 user）。"""
+    n = mod._DUCK_MAX_CONVERSATION_CHARS // 3 + 100
+    msgs = [{"role": "system", "content": "s" * n},
+            {"role": "user", "content": "u" * n},
+            {"role": "assistant", "content": "a" * n}]
+    out = asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", msgs))
+    assert out == (False, "context_window_exceeded")
+
+
+def test_check_message_counts_list_content_parts(mod):
+    """content 是 list（多模态 parts）时按各 part 的 text 拼起来量。"""
+    n = mod._DUCK_MAX_CONVERSATION_CHARS + 10
+    msgs = [{"role": "user", "content": [
+        {"type": "text", "text": "a" * (n // 2)},
+        {"type": "text-pasted", "content": "b" * (n - n // 2)},
+    ]}]
+    out = asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", msgs))
+    assert out == (False, "context_window_exceeded")
+
+
+def test_check_message_empty_or_none_safe(mod):
+    """空 messages / None 不崩，放行。"""
+    assert asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", [])) is True
+    assert asyncio.run(mod.DuckAIChannel.check_message(_P(), "gpt-6-luna", None)) is True
+
+
+# ==================== 工具桥格式示例按 schema 渲染 + 判废可观测 ====================
+# 根因（2026-10-26，日志 686671）：原示例 {k:"value"} 平铺渲染，表达不了必填嵌套结构
+# （ask_user 的 questions: object[]）。模型照示例抄出平铺 arguments，被
+# _calls_missing_arguments 判废、围栏原样当正文下发且零日志，连续两轮后模型放弃围栏
+# 直接拒答。修复：示例按真实 schema 递归生成 + 判废出口打 warning。
+
+
+_ASK_USER = {"type": "function", "function": {"name": "ask_user", "description": "Ask the user a question",
+    "parameters": {"type": "object", "properties": {
+        "attachments": {"type": "array", "items": {"type": "string"}},
+        "questions": {"type": "array", "items": {"type": "object",
+            "properties": {"question": {"type": "string"},
+                           "options": {"type": "array", "items": {"type": "string"}}},
+            "required": ["question"]}}},
+        "required": ["questions"]}}}
+_CODE_RUN = {"type": "function", "function": {"name": "code_run", "description": "Run code",
+    "parameters": {"type": "object", "properties": {"operation": {"type": "string"},
+                                                    "code": {"type": "string"}},
+                   "required": ["operation", "code"]}}}
+
+
+def test_example_arguments_renders_nested_required(mod):
+    """示例 arguments 必须按 schema 渲染嵌套结构：questions 是 [{question:...}] 不是 "value"。"""
+    prompt = mod._build_duck_tools_prompt([_ASK_USER, _CODE_RUN])
+    ex_line = next(l for l in prompt.splitlines() if '"name"' in l)
+    ex = json.loads(ex_line)
+    assert ex["name"] == "ask_user"
+    args = ex["arguments"]
+    assert isinstance(args.get("questions"), list), args
+    assert isinstance(args["questions"][0], dict) and "question" in args["questions"][0], args
+
+
+def test_example_call_passes_required_validation(mod):
+    """提示词示例本身实例化后必须能过 _finalize_calls 必填校验（示例与 schema 自洽）。"""
+    prompt = mod._build_duck_tools_prompt([_ASK_USER, _CODE_RUN])
+    ex = json.loads(next(l for l in prompt.splitlines() if '"name"' in l))
+    idx = mod._tool_schema_index([_ASK_USER, _CODE_RUN])
+    names = mod._known_tool_names([_ASK_USER, _CODE_RUN])
+    calls = [{"type": "function",
+              "function": {"name": ex["name"], "arguments": json.dumps(ex["arguments"])}}]
+    assert mod._finalize_calls(calls, names, idx) is not None
+
+
+def test_tool_signature_marks_nested_types(mod):
+    """签名对 array/object 参数加 []/{} 标记，让模型从签名看出嵌套结构。"""
+    sig = mod._tool_signature(_ASK_USER)
+    assert "questions:array[]" in sig
+    assert "attachments:array[]?" in sig
+    plain = mod._tool_signature(_CODE_RUN)
+    assert "operation:string" in plain and "code:string" in plain
+
+
+def test_flat_arguments_still_rejected_and_logged(mod):
+    """686668 形态（平铺 {"question": ...}）仍判废不伪造 tool_calls，但必须打判废日志。"""
+    from loguru import logger as lg
+    captured = []
+    handler = lg.add(lambda msg: captured.append(str(msg.record["message"])), level="WARNING")
+    try:
+        idx = mod._tool_schema_index([_ASK_USER])
+        names = mod._known_tool_names([_ASK_USER])
+        calls = [{"type": "function",
+                  "function": {"name": "ask_user", "arguments": json.dumps({"question": "..."})}}]
+        assert mod._finalize_calls(calls, names, idx) is None
+    finally:
+        lg.remove(handler)
+    assert any("判废" in m and "ask_user" in m and "questions" in m for m in captured), captured
+
+
+def test_missing_scalar_required_gets_filled(mod):
+    """688432 根因：Agent 工具必填 description（标量），模型漏填 → 不再判废，补空串下发。
+
+    缺标量必填（string/integer/number/boolean）→ 按类型补空默认值照常发 tool_calls，
+    避免整轮围栏降级成正文导致客户端误读为代码块、模型下一轮放弃围栏的连锁反应。
+    """
+    from loguru import logger as lg
+    captured = []
+    handler = lg.add(lambda msg: captured.append(str(msg.record["message"])), level="DEBUG")
+    try:
+        AGENT = {"type": "function", "function": {
+            "name": "Agent", "description": "Delegate work",
+            "parameters": {"type": "object",
+                           "properties": {"description": {"type": "string"},
+                                          "prompt": {"type": "string"},
+                                          "subagent_type": {"type": "string"}},
+                           "required": ["description", "prompt"]}}}
+        idx = mod._tool_schema_index([AGENT])
+        names = mod._known_tool_names([AGENT])
+        # 模型给了 prompt/subagent_type，漏了 description（688432 实况）
+        calls = [{"type": "function", "function": {
+            "name": "Agent",
+            "arguments": json.dumps({"prompt": "do the thing", "subagent_type": "general-purpose"})}}]
+        out = mod._finalize_calls(calls, names, idx)
+    finally:
+        lg.remove(handler)
+    assert out is not None, "缺标量必填应补空串下发，不是判废"
+    args = json.loads(out[0]["function"]["arguments"])
+    assert args["description"] == "", args
+    assert args["prompt"] == "do the thing", args
+    assert any("补缺失必填" in m and "Agent" in m for m in captured), captured
+
+
+def test_missing_container_required_still_rejected(mod):
+    """缺容器型必填（array/object）不补空——补空容器语义可能坑客户端，仍判废打日志。"""
+    idx = mod._tool_schema_index([_ASK_USER])
+    names = mod._known_tool_names([_ASK_USER])
+    calls = [{"type": "function",
+              "function": {"name": "ask_user", "arguments": json.dumps({})}}]
+    assert mod._finalize_calls(calls, names, idx) is None
+
+
+def test_stream_emits_tool_call_from_schema_conformant_fence(mod):
+    """端到端：模型按新示例输出嵌套围栏 → 流式切出 1 条 tool_calls、围栏不泄漏进正文。"""
+    prompt = mod._build_duck_tools_prompt([_ASK_USER])
+    ex = json.loads(next(l for l in prompt.splitlines() if '"name"' in l))
+    idx = mod._tool_schema_index([_ASK_USER])
+    names = mod._known_tool_names([_ASK_USER])
+    fence = "```tool_function\n" + json.dumps(
+        {"name": ex["name"], "arguments": ex["arguments"]}, ensure_ascii=False) + "\n```"
+    state = {"enabled": True, "buf": "", "names": names, "schema": idx}
+    chunks = []
+    for ch in fence:
+        chunks.extend(mod._tool_stream_feed(state, ch))
+    chunks.extend(mod._tool_stream_flush(state))
+    calls = [c for c in chunks if c.get("tool_calls")]
+    content = "".join(c.get("content", "") for c in chunks)
+    assert len(calls) == 1
+    assert calls[0]["tool_calls"][0]["function"]["name"] == "ask_user"
+    assert "tool_function" not in content

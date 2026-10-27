@@ -92,7 +92,10 @@ async def _pump(owner: str) -> None:
         entries = _MEM.get(owner, {}).get("entries") or []
         nxt = _min_expires(entries)
         if nxt is None:
-            await asyncio.sleep(30.0)  # 空表：一个周期后再看（别 1s 空转）
+            # 空表：通常是 invalidate 刷新失败把内存 pop 了（DB 正不可用）。一个周期后
+            # 再试即可——正常订阅不会再产生空内存（subscribe 刷成功才登记），别对
+            # 0 条用户/故障库每 5s 打一次。
+            await asyncio.sleep(30.0)
         else:
             delay = max(1.0, nxt - time.time() + _TICK_LEAD)
             await asyncio.sleep(delay)
@@ -123,12 +126,11 @@ async def subscribe(adapter: Any, owner: str, domain: str = "") -> list[dict]:
     """
     unsubscribe(adapter)
     domain = domain or ""
-    _SUBS[adapter] = {"owner": owner, "domain": domain}
     if owner not in _MEM:
-        try:
-            await _refresh(owner)
-        except Exception:
-            logger.exception("[totp-push] initial refresh failed")
+        # 冷启动先刷内存；失败**向上抛**（网关用订阅帧自己的 reqId 回 totp_error），
+        # 绝不能推一份空列表——popup 会把它当「真的一条都没有」，且不会重试。
+        await _refresh(owner)
+    _SUBS[adapter] = {"owner": owner, "domain": domain}
     snapshot = _snapshot(owner, domain)
     _send(adapter, {"type": "totp_push", "entries": snapshot})
     _ensure_pump(owner)

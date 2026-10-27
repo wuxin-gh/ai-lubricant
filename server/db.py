@@ -3502,6 +3502,22 @@ class PostgresClient:
         return cls._merge_provider(base, accounts)
 
     @classmethod
+    async def get_provider_owner_user_id(cls, name: str) -> str | None:
+        """渠道归属用户（owner_user_id）；渠道不存在或管理员建（无归属）返回 None。
+
+        供应商事件双投递用：platform 一份给管理端，user 一份给渠道 owner。
+        只查一列，避免拖整份渠道配置。
+        """
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT owner_user_id FROM provider_configs WHERE name=$1", name,
+            )
+        owner = str((row or {}).get("owner_user_id") or "").strip()
+        return owner or None
+
+    @classmethod
     async def get_provider_base_config(cls, name: str) -> dict | None:
         """只读渠道基础配置，不查 provider_accounts，供基础配置接口使用。"""
         async with cls.pool.acquire() as conn:
@@ -8209,6 +8225,25 @@ class PostgresClient:
             return 0
 
     @classmethod
+    async def mark_notifications_read_by_ids_for_owner(
+        cls, notification_ids: list[int], owner_type: str, user_id: str
+    ) -> int:
+        """按 owner 域批量标记指定 id 的通知为已读，返回实际更新行数。"""
+        if not cls.pool or not notification_ids:
+            return 0
+        ids = [int(i) for i in notification_ids]
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE notifications SET status='read', read_at=COALESCE(read_at, now()) "
+                "WHERE status='unread' AND id = ANY($1::bigint[]) AND owner_type=$2 AND user_id=$3",
+                ids, owner_type, str(user_id),
+            )
+        try:
+            return int(result.split()[-1])
+        except (IndexError, ValueError):
+            return 0
+
+    @classmethod
     async def delete_notification_for_owner(cls, notification_id: int, owner_type: str, user_id: str) -> bool:
         if not cls.pool:
             return False
@@ -8333,6 +8368,27 @@ class PostgresClient:
             return 0
         async with cls.pool.acquire() as conn:
             result = await conn.execute("UPDATE notifications SET status='read', read_at=COALESCE(read_at, now()) WHERE status='unread'")
+        try:
+            return int(result.split()[-1])
+        except (IndexError, ValueError):
+            return 0
+
+    @classmethod
+    async def mark_notifications_read_by_ids(cls, notification_ids: list[int]) -> int:
+        """按 id 批量把平台通知标记为已读，返回实际更新行数。
+
+        只更新未读行（已读行不重复刷 read_at）。供通知弹框「已查看」用——
+        标记当前展示的那几条，不影响后续新到的通知。
+        """
+        if not cls.pool or not notification_ids:
+            return 0
+        ids = [int(i) for i in notification_ids]
+        async with cls.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE notifications SET status='read', read_at=COALESCE(read_at, now()) "
+                "WHERE status='unread' AND id = ANY($1::bigint[])",
+                ids,
+            )
         try:
             return int(result.split()[-1])
         except (IndexError, ValueError):

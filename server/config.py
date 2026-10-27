@@ -128,6 +128,9 @@ DEFAULT_TEST_TYPES = [
     {"key": "tts", "label": "语音合成", "operation": "tts_generation",
      "messages": [],
      "body": {"input": "Hello, this is an account test.", "voice": "alloy", "response_format": "mp3"}},
+    {"key": "embedding", "label": "向量", "operation": "embedding",
+     "messages": [],
+     "body": {"input": ["Hello, this is an embedding test."]}},
 ]
 
 

@@ -19,12 +19,10 @@ from rate_limiter import ModelClientPool
 
 
 @pytest.fixture(autouse=True)
-def _reset_absence_observation():
-    """观察位与墓碑是类级全局态，逐例清空，避免用例间互相污染。"""
-    ModelClientPool._model_sync_absent.clear()
+def _reset_tombstones():
+    """墓碑是类级全局态，逐例清空，避免用例间互相污染。"""
     ModelClientPool._model_sync_deleted_extra.clear()
     yield
-    ModelClientPool._model_sync_absent.clear()
     ModelClientPool._model_sync_deleted_extra.clear()
 
 

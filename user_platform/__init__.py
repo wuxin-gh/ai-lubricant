@@ -172,6 +172,12 @@ def mount_routes(app) -> bool:
         from .routes_shell_approval import router as shell_approval_router
         from .routes_tunnel import router as tunnel_router
         from .routes_ddns import router as ddns_router
+        # 任务层（Issue，mc_work_task）+ Squad（小队）：框架批次挂载。service 层
+        # 仍是骨架（调用即 501），路由先通，让前端页面有可达后端。
+        from .routes_squad import router as squad_router
+        from .routes_work_task import router as work_task_router
+        app.include_router(squad_router)
+        app.include_router(work_task_router)
         app.include_router(server_router)
         app.include_router(captcha_router)
         app.include_router(user_models_router)
@@ -226,6 +232,8 @@ def mount_routes(app) -> bool:
         app.include_router(shell_approval_router)
         app.include_router(tunnel_router)
         app.include_router(ddns_router)
+        app.include_router(squad_router)
+        app.include_router(work_task_router)
 
         # 市场。两组路由都常驻挂载：「看市场」与「管市场」的分界改在请求时判定——
         # - 公开 /status 一直可用，前端据此探测 enabled/writable（导航显隐靠它）。

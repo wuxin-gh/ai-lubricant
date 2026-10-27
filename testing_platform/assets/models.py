@@ -588,7 +588,9 @@ SCENARIO_EXEC_MODES: tuple[str, ...] = ("script_only", "hybrid", "ai_only")
 
 #: ``mc_test_catalog.type`` —— 统一目录表的**类型**（需求/用例/场景/接口共用一张表，
 #: 彼此无关系，只靠 type 区分各自的目录树）。本轮只有 case 有调用方，其余预留给后续迁移。
-CATALOG_TYPES: tuple[str, ...] = ("requirement", "case", "scenario", "api", "bug")
+#: ``kb`` 是知识库维度（``kb.folder.*``）复用同一张表：``project_id`` 存 ``mc_kb.id``
+#: （KB 不绑测试项目，该列只是"树的作用域"UUID，无 FK）。
+CATALOG_TYPES: tuple[str, ...] = ("requirement", "case", "scenario", "api", "bug", "kb")
 
 
 #: ``mc_test_scenario.status`` 状态机（§3 / design 十六「脚本」）

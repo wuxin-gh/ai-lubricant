@@ -118,7 +118,7 @@ async def _fire(def_id: int, trigger_id: str) -> None:
     """One scheduled fire: load the def's latest version + owner, kick a run
     with **that trigger's** args (启动方式各自带参)."""
     from agent import workflow_service, workflow_store
-    from agent.workflow import validate_triggers
+    from agent.workflow_schema import validate_triggers
 
     if not PostgresClient.pool:
         return
@@ -191,7 +191,7 @@ def _cron_triggers_of(definition: Any) -> list[dict]:
     if not isinstance(definition, dict):
         return []
     try:
-        from agent.workflow import validate_triggers
+        from agent.workflow_schema import validate_triggers
         return [t for t in validate_triggers(definition) if t["kind"] == "cron" and t["enabled"]]
     except Exception:  # noqa: BLE001 — 校验不过的定义不挂任何 job
         return []

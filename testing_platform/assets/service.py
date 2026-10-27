@@ -1672,7 +1672,8 @@ async def delete_catalog(folder_id: Any) -> int:
     """删目录（级联删子目录；挂的实体 ``folder_id`` 显式置 NULL 归根——无 FK 约束）。
 
     按 ``type`` 分支处理挂载实体（case→``mc_test_case`` / requirement→
-    ``mc_test_requirement`` / scenario→``mc_test_scenario`` / bug→``mc_test_bug``）。
+    ``mc_test_requirement`` / scenario→``mc_test_scenario`` / bug→``mc_test_bug`` /
+    kb→``mc_kb_doc``）。
     """
     folder = await get_catalog(folder_id)
     # 收集本目录 + 全部子孙 id（BFS）
@@ -1697,6 +1698,12 @@ async def delete_catalog(folder_id: Any) -> int:
         from ..defects.models import TestBug
 
         await TestBug.filter(folder_id__in=ids).update(folder_id=None)
+    elif folder.type == "kb":
+        # 知识库维度（kb 包与 testing_platform 平级，函数内导入零环）：
+        # 挂目录的文档归根「未分组」，文档本体不删。
+        from kb.models import KbDoc
+
+        await KbDoc.filter(folder_id__in=ids).update(folder_id=None)
     return await TestCatalog.filter(id__in=ids).delete()
 
 

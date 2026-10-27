@@ -787,7 +787,14 @@ async def _handle_totp_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAda
             # （同一 expiresAt）。domain 空串 = 全部（「全部」页签）。
             from mcp_runtime import totp_push
 
-            await totp_push.subscribe(adapter, owner, str(frame.get("domain") or ""))
+            try:
+                await totp_push.subscribe(adapter, owner, str(frame.get("domain") or ""))
+            except Exception:
+                # 冷启动读库失败：用本帧 reqId 回错误帧（popup 会显示错误并允许重试），
+                # 绝不推空列表。订阅表里没登记（subscribe 里先刷后登记），下次重试会再刷。
+                logger.exception("[totp] subscribe refresh failed")
+                await _send_totp_error(websocket, req_id, "读取验证器列表失败，请重试")
+                return
             await _send_totp_frame(websocket, {"type": "totp_subscribed", "reqId": req_id, "ok": True})
         elif kind == "totp_unsubscribe":
             from mcp_runtime import totp_push

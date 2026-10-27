@@ -9,11 +9,11 @@ from rate_limiter import ModelClientPool
 
 
 @pytest.fixture(autouse=True)
-def _reset_absence_observation():
-    """refresh_models 的「连续两轮缺失才删」观察位是类级全局态，逐例清空避免用例互染。"""
-    ModelClientPool._model_sync_absent.clear()
+def _reset_tombstones():
+    """refresh_models 的墓碑是类级全局态，逐例清空避免用例互染。"""
+    ModelClientPool._model_sync_deleted_extra.clear()
     yield
-    ModelClientPool._model_sync_absent.clear()
+    ModelClientPool._model_sync_deleted_extra.clear()
 
 
 # ----------------------------- 需求 1：空列表视为成功 -----------------------------
@@ -370,12 +370,11 @@ def test_refresh_keeps_only_regex_hit_models(monkeypatch):
 
 
 def test_refresh_keeps_existing_non_matching_models(monkeypatch):
-    """已入库但不满足规则的模型，同步**保留**——规则只是新模型的准入条件，
-    不是已入库模型的生死线。
+    """已入库但不满足规则的模型，同步**删除**——规则对已入库行同样生效（2026-10 改）。
 
-    规则改版后不再命中的行，若按 is_regex 一刀切会「删行 → 回来按规则重建」，
-    把管理员手改的名字冲回规则算的结果（现网反馈「一重启模型就改回过滤后的名字」
-    的根因）。已入库行留在 targets 里（名字取库内现名），上游真下线仍按两轮确认删。
+    旧语义「已入库永远保留」会让管理员手动加的模型（不命中过滤规则）永远删不掉，
+    也让规则改版后不再命中的行赖在库里。新语义：不命中 = 本轮直接删，手填配置
+    进墓碑，模型回来时复活。
     """
     pool = _refresh_pool_with_rules([{"pattern": r"[-:]free$", "replacement": ""}])
     # 库里已有 glm-5.2（不满足规则），上游也有 glm-5.2:free（满足）
@@ -383,11 +382,8 @@ def test_refresh_keeps_existing_non_matching_models(monkeypatch):
     upserts, deletes = _patch_refresh(monkeypatch, pool, rows)
 
     asyncio.run(ModelClientPool.refresh_models())
-    # 两轮都不删：行还活在上游列表里，只是不再命中规则 → 保留原样。
-    asyncio.run(ModelClientPool.refresh_models())
-    assert ("prov", "glm-5.2") not in deletes
-    # 不命中也不再被改名/重写：无任何 upsert 触及它。
-    assert "glm-5.2" not in {uid for _, uid, _ in upserts}
+    # 不命中规则的已入库行本轮直接删。
+    assert ("prov", "glm-5.2") in deletes
     # 上游新出现的命中模型照常进库。
     assert "glm-5.2:free" in {uid for _, uid, _ in upserts}
 
@@ -520,8 +516,7 @@ def test_refresh_empty_list_is_normal_and_removes_offline_models(monkeypatch):
     这是与「拉取失败」的对照面——两者都表现为「拿到 0 个模型」，
     但空列表必须清库，失败必须不动库。
 
-    删除是「连续两轮确认」才执行（防单轮抖动抹掉行内 extra_config），
-    故跑两轮：第一轮只记观察位，第二轮才下线。
+    删除是「本轮缺失即删」（2026-10 改，不再连续两轮），手填配置靠墓碑保护。
     """
     class _Provider:
         auto_update_models = True
@@ -534,11 +529,7 @@ def test_refresh_empty_list_is_normal_and_removes_offline_models(monkeypatch):
     upserts, deletes = _patch_refresh_simple(monkeypatch, _Provider(), rows)
 
     asyncio.run(ModelClientPool.refresh_models())
-    # 第一轮：记观察位，不删（保留行内配置）。
-    assert ("prov", "gone") not in deletes
-
-    asyncio.run(ModelClientPool.refresh_models())
-    # 第二轮仍为空 → 确认全量下线。
+    # 一轮即确认全量下线。
     assert upserts == []
     assert ("prov", "gone") in deletes
 

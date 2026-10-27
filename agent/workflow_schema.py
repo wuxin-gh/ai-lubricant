@@ -1,64 +1,58 @@
-"""Workflow engine: definition validation, variable resolution, DAG execution.
+"""Workflow definition schema: variables, predicates, static validation.
 
-A workflow is a **saved, versioned, agent-independent graph**: it belongs to a
-user (not an agent), declares its own inputs with typed sources, and draws a
-standard workflow graph — typed steps connected by edges, with conditional
-routing living on the **edges** (gateway semantics), not on the nodes.
+This module is the **only** home for a workflow definition's shape — everything
+that does not depend on *how* the graph is executed:
 
-Design commitments, each load-bearing:
+- step kinds / input types / trigger kinds (the enums the editor reads);
+- the reference grammar (``$args.x`` / ``$input.x`` / ``$node.field``) and its
+  deep resolver;
+- the edge predicate grammar (a small closed set, never ``eval``);
+- static validation (``validate_def`` + inputs/triggers/end/failure);
+- the executor protocol the engine delegates to.
+
+Execution lives in :mod:`agent.graph_workflow` (LangGraph). The old in-house
+DAG engine (``agent/workflow.py``) and its ``foreach`` node were retired: data
+iteration is now the **outer fan-out** (``triggers[].params.multiple = true``
+on an ``account_list`` source → one run per account), so a workflow graph no
+longer carries a per-element loop node and ``$item`` no longer exists.
+
+Design commitments retained from the old engine:
 
 - **Agent-independent.** A workflow is owned by ``user_id``; nothing is
-  inherited from an agent binding. Every step names its own resources: the
-  browser client_ids it may drive, the MCP service+method it calls, the agent
-  a ``run_session`` step launches. Executors resolve authorization from the
-  run's owner identity, not from any agent.
+  inherited from an agent binding. Every step names its own resources.
 - **Standard workflow graph.** ``nodes`` + ``edges``. An edge may carry a
-  ``when`` predicate; a node runs when **at least one** incoming edge is
-  active (its source succeeded and the predicate holds). Routing is a
-  property of the transition — the same node can be reached from a yes and a
-  no branch — which the old per-node ``when``/``depends_on`` model could not
-  express. Node-level ``when``/``depends_on`` are rejected at save time.
-- **Declarative, statically validated.** The whole graph is checked before a
-  run starts — unique ids, acyclic edges, declared inputs, and every ``$ref``
-  resolving to an *ancestor* node's declared ``output_schema`` field. A graph
-  that references a variable it cannot see is rejected at save time.
-- **Typed steps.** Seven step kinds — ``code_run`` / ``file_read`` /
-  ``file_write`` / ``web`` / ``run_mcp`` / ``run_session`` / ``cache``. The
-  engine treats each node's extra fields as opaque params (deep-resolved
-  against the context) and delegates to an executor; it only knows the kind's
-  *minimum* required params for static validation.
+  ``when`` predicate; a node runs when **at least one** incoming edge is active
+  (its source succeeded and the predicate holds).
+- **Declarative, statically validated.** Unique ids, declared inputs, and every
+  ``$ref`` resolving to a declared input or an ancestor node's declared
+  ``output_schema`` field. Cycles are allowed (the LangGraph engine supports
+  retry loops via SCC / previous-iteration snapshots).
+- **Typed steps.** ``code_run`` / ``file_read`` / ``file_write`` / ``web`` /
+  ``run_mcp`` / ``run_session`` / ``cache`` / ``http`` / ``select``. The engine
+  treats each node's extra fields as opaque params (deep-resolved against the
+  context) and delegates to an executor.
 - **Variables are validated outputs.** ``$node.field`` is legal only because
-  ``node`` declared ``output_schema`` containing ``field``, and the node's
-  actual output passed that schema at run time.
+  ``node`` declared ``output_schema`` containing ``field``.
 - **Failures localize.** A failed node deactivates its outgoing edges; an
-  unrelated branch keeps running. A ``when`` that cannot be evaluated is
-  simply not taken — it never throws and never takes down the graph.
+  unrelated branch keeps running; an unevaluable ``when`` is simply not taken.
 
-Inputs have **sources**: ``custom`` is a static value (overridable per run
-via ``args``), ``account_list`` resolves at run start to the credential
-account list matching a URL — account metadata only, never passwords.
-
-Launch methods (``triggers``) declare how a workflow is *started* — ``manual``
-(the UI run button), ``cron`` (scheduled; each trigger carries its own cron
-expression and args), ``agent`` (launched from ``workflow.run``). Each trigger's
-``args`` become the run's base ``$args.*``; an explicitly-passed args object
-overrides them key by key. The same graph thus behaves differently per launch
-method (a nightly full sweep vs an ad-hoc probe) without duplicating it.
+Inputs have **sources** configured on launch methods (``triggers[].params``):
+``custom`` is a static value (overridable per run via ``args``),
+``account_list`` resolves at run start to the credential account list matching
+a URL — metadata only, never passwords. ``multiple=true`` fans the whole graph
+out into one run per account.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional, Protocol
-
-from loguru import logger
+from typing import Any, Protocol
 
 # Step kinds. Each kind maps to one executor; the engine only knows the
 # minimum required params (for static validation) and treats the rest as an
 # opaque, context-resolved param bag.
-NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select", "foreach")
+NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select")
 # The only cache keys a workflow may touch start with this prefix (the remark
 # in the editor states it; the store layer enforces it again at run time).
 CACHE_KEY_PREFIX = "wf:"
@@ -82,14 +76,21 @@ TRIGGER_KINDS = ("cron",)
 # ``account_list`` = resolve the credential account list matching a URL
 # (metadata only, never passwords).
 TRIGGER_PARAM_SOURCES = ("agent", "custom", "account_list")
+# 数据准备（prepare）：跑图之前先造出 N 条数据，并选遍历方式。
+# ``fanout`` = 每条数据一次完整 run（独立 run_id / thread_id / checkpoint）；
+# ``iterate`` = 一次 run 内下游对每条各跑一遍，体内节点输出收集为数组。
+# ``source`` 是一次执行、产出**数组**的取数步骤；``as`` 是下游引用该元素的变量名
+# （缺省 ``item``，即 ``$item.xxx``）。
+PREPARE_MODES = ("fanout", "iterate")
+# prepare.source.kind 白名单：与 NODE_KINDS 取数子集 + account_list 一致。
+PREPARE_SOURCE_KINDS = ("code_run", "http", "run_mcp", "account_list")
 # When the 结束 notification fires (通知时机). Failure retry is configured
 # separately (failure.agent_id), so notification timing lives only here now.
-NOTIFY_WHEN = ("success", "failed", "always")# Cap on a notification template (chars) — a runaway template is a bug, not data.
+NOTIFY_WHEN = ("success", "failed", "always")
+# Cap on a notification template (chars) — a runaway template is a bug, not data.
 MAX_NOTIFY_TEMPLATE_CHARS = 2000
 # Node fields the engine owns; everything else on a node is that kind's params.
-_ENGINE_FIELDS = frozenset({"id", "name", "kind", "foreach", "output_schema", "position", "note", "description"})
-# Default cap on concurrent nodes in one topological layer.
-DEFAULT_MAX_PARALLEL = 8
+_ENGINE_FIELDS = frozenset({"id", "name", "kind", "output_schema", "position", "note", "description"})
 # Bounded output size per node stored in the run record (chars); large payloads
 # are the caller's job to spill, the engine only bounds what it persists.
 MAX_NODE_OUTPUT_CHARS = 20000
@@ -100,16 +101,19 @@ class WorkflowDefError(ValueError):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Reference grammar: $args.x | $input.x | $node.field | $item.field | $node
+# Reference grammar: $args.x | $input.x | $node.field | $node
 # ──────────────────────────────────────────────────────────────────────────────
 
 _REF_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z0-9_]+)*)")
 # Template interpolation: {...} where ... is a $ref (allows a bare ref in a
-# string, e.g. "account {$item.account}").
+# string, e.g. "account {$input.account}").
 _TEMPLATE_RE = re.compile(r"\{(\$[^{}]+)\}")
 
-# Reference roots that are not node ids.
-_VAR_ROOTS = ("args", "input", "item")
+# Reference roots that are not node ids. ``item`` is deliberately gone from the
+# fixed roots: the foreach node was retired, and the per-element name now comes
+# from ``prepare.as`` (any identifier), resolved through
+# :attr:`WorkflowContext.vars` instead of a hard-coded root.
+_VAR_ROOTS = ("args", "input")
 
 
 @dataclass
@@ -145,12 +149,18 @@ def find_refs(text: str) -> list[RefPath]:
 @dataclass
 class WorkflowContext:
     """Run-time variable scope: declared inputs, launch overrides, and each
-    finished node's output."""
+    finished node's output.
+
+    ``vars`` carries engine-injected named values — the data-preparation item
+    (``prepare.as``, default ``item``) and, in ``iterate`` mode, the per-element
+    collected body outputs (``$<node>.xxx`` → list). A ``vars`` root takes
+    precedence over a node id of the same name; the validator rejects that
+    collision up front.
+    """
     inputs: dict[str, Any] = field(default_factory=dict)
     args: dict[str, Any] = field(default_factory=dict)
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Current foreach element (set while expanding a foreach node).
-    item: Any = None
+    vars: dict[str, Any] = field(default_factory=dict)
 
     def resolve(self, ref: RefPath) -> Any:
         """Resolve a reference, raising :class:`WorkflowDefError` on a bad path."""
@@ -158,8 +168,8 @@ class WorkflowContext:
             cur: Any = self.args
         elif ref.root == "input":
             cur = self.inputs
-        elif ref.root == "item":
-            cur = self.item
+        elif ref.root in self.vars:
+            cur = self.vars[ref.root]
         else:
             entry = self.nodes.get(ref.root)
             if entry is None:
@@ -190,7 +200,7 @@ class WorkflowContext:
         return interpolate(expr, self)
 
     def snapshot(self) -> dict[str, Any]:
-        return {"inputs": self.inputs, "args": self.args, "nodes": self.nodes}
+        return {"inputs": self.inputs, "args": self.args, "nodes": self.nodes, "vars": self.vars}
 
 
 def interpolate(template: str, ctx: WorkflowContext) -> str:
@@ -357,7 +367,6 @@ _KIND_MIN_PARAMS: dict[str, tuple[str, ...]] = {
     "cache": ("action", "key"),
     "http": ("url",),
     "select": (),
-    "foreach": ("items",),
 }
 
 # A web step driving `fill_credential` names its credential kind via
@@ -402,16 +411,7 @@ def validate_inputs(defn: dict) -> dict[str, dict]:
     then illegal). Each entry is ``{key, type?, note?, options?, default?,
     required?}`` — a **declaration** of what the workflow expects (the 入参说明
     the 开始 node edits). ``type`` drives how the run panel renders the field and
-    how the value round-trips (a string the user typed stays a string, a number
-    stays a number).
-
-    The three **属性** fields shape the run panel and the run-time contract:
-    - ``options`` — a non-empty list of allowed scalar values; the run panel
-      renders a dropdown (「选择项」). The value must be one of them.
-    - ``default`` — the value the run panel pre-fills (user may override). Must
-      be compatible with ``type`` and, when ``options`` is set, one of them.
-    - ``required`` — the run must supply a value; a run that leaves it blank
-      (and has no default) fails up front.
+    how the value round-trips.
 
     How an input is *supplied* lives on the trigger (``triggers[].params``),
     not here: the same workflow can take its accounts from a cron sweep or a
@@ -622,9 +622,7 @@ def apply_input_defaults(defn: dict, values: dict) -> dict:
 
     Runs after :func:`coerce_inputs` at run-start: a blank optional input with a
     default becomes that default; a blank ``required`` input with no default
-    raises so the run fails up front with a clear message (rather than an
-    in-graph "missing field" deep in the DAG). Explicitly-passed values — even
-    falsy ones like ``0``/``""``/``False`` — are left as the caller set them.
+    raises so the run fails up front with a clear message.
     """
     table = validate_inputs(defn)
     out = dict(values)
@@ -655,10 +653,10 @@ def validate_triggers(defn: dict) -> list[dict]:
     - ``params``: ``{source: "agent"|"custom"|"account_list", ...}``
       - ``account_list`` → ``url`` (whose site's accounts are resolved at fire
         time; metadata only, never passwords) + ``multiple`` (true = 整张图按账号
-        扇出 N 遍，每条 run 的 ``$input.accounts`` = 单个账号；false = 一条 run，
-        ``$input.accounts`` = 数组)
+        扇出 N 遍，每条 run 的 ``$input.<account-key>`` = 单个 username；false =
+        一条 run，值是 username 列表)
       - ``custom`` → ``value`` (a JSON object merged into ``$args``; an
-        explicitly-passed args still overrides key by key)
+        explicitly-passed args still overrides them key by key)
     """
     raw = defn.get("triggers")
     if raw is None:
@@ -729,15 +727,11 @@ def validate_end_failure(defn: dict) -> tuple[dict, dict]:
     ``end`` — the notification: ``{notify_template?, notify_channels?,
     notify_when?, notify_params?}``. Notification reuses the platform's channels
     (``mc_notify_channels``); ``notify_when`` decides when it fires —
-    ``success`` (ok/partial only) | ``failed`` (failed only) | ``always``
-    (default: both). The template is the message body (supports the
-    ``{$workflow.*}``/``{$run.*}``/``{$failed.*}`` placeholders).
+    ``success`` (ok/partial only) | ``failed`` (failed only) | ``always``.
 
     ``failure`` — the failure handling, merged into the end panel: only
     ``{agent_id?}``. A non-null ``agent_id`` = hand the failure context to that
-    agent, which investigates and decides whether to re-run (the workflow does
-    not loop). Null/absent = no retry. The old ``action`` field is rejected —
-    notification timing lives in ``notify_when`` now.
+    agent, which investigates and decides whether to re-run.
     """
     end = defn.get("end")
     if end is None:
@@ -811,7 +805,12 @@ def _edges_of(defn: dict, by_id: dict[str, dict]) -> list[dict]:
 
 
 def _ancestors(node_id: str, incoming: dict[str, list[str]]) -> set[str]:
-    """Transitive source closure of ``node_id`` along incoming edges."""
+    """Transitive source closure of ``node_id`` along incoming edges.
+
+    Terminates on cycles (``seen``), and may include ``node_id`` itself when it
+    is part of a cycle — which is exactly what a retry loop needs: a node inside
+    an SCC may reference a peer's previous-iteration output.
+    """
     seen: set[str] = set()
     stack = list(incoming.get(node_id, []))
     while stack:
@@ -823,19 +822,88 @@ def _ancestors(node_id: str, incoming: dict[str, list[str]]) -> set[str]:
     return seen
 
 
+def validate_prepare(defn: dict) -> None:
+    """Validate the optional ``prepare`` (数据准备) section; normalize in place.
+
+    ``prepare`` = run the graph **after** first producing N data rows:
+    ``{mode, source, as}``:
+
+    - ``mode``: ``fanout`` (each row = one full independent run) | ``iterate``
+      (one run; the downstream body re-runs per row, body outputs collected as
+      lists).
+    - ``source``: one execution that produces the array — a node-shaped step
+      (``kind`` + that kind's params, ``code_run`` / ``http`` / ``run_mcp``) or
+      ``account_list`` (``{kind, url}`` = the credential account list for the
+      URL — same resolution the account_list trigger uses, metadata only).
+    - ``as``: the downstream variable name for the current element (default
+      ``item`` → ``$item.field``). Must be an identifier and must not collide
+      with a node id, a declared input, or the reserved roots.
+
+    Absent ``prepare`` → no-op (existing definitions behave exactly as before).
+    """
+    prepare = defn.get("prepare")
+    if prepare is None:
+        return
+    if not isinstance(prepare, dict):
+        raise WorkflowDefError("prepare must be an object")
+    mode = str(prepare.get("mode") or "").strip().lower()
+    if mode not in PREPARE_MODES:
+        raise WorkflowDefError(f"prepare.mode must be one of {PREPARE_MODES}, got {mode!r}")
+    source = prepare.get("source")
+    if not isinstance(source, dict):
+        raise WorkflowDefError("prepare.source must be an object")
+    kind = str(source.get("kind") or "").strip().lower()
+    if kind not in PREPARE_SOURCE_KINDS:
+        raise WorkflowDefError(
+            f"prepare.source.kind must be one of {PREPARE_SOURCE_KINDS}, got {kind!r}"
+        )
+    if kind == "code_run" and not str(source.get("code") or "").strip():
+        raise WorkflowDefError("prepare.source kind=code_run needs non-empty 'code'")
+    if kind == "http" and not str(source.get("url") or "").strip():
+        raise WorkflowDefError("prepare.source kind=http needs non-empty 'url'")
+    if kind == "run_mcp" and (not str(source.get("service") or "").strip()
+                              or not str(source.get("method") or "").strip()):
+        raise WorkflowDefError("prepare.source kind=run_mcp needs non-empty 'service' and 'method'")
+    if kind == "account_list" and not str(source.get("url") or "").strip():
+        raise WorkflowDefError("prepare.source kind=account_list needs non-empty 'url'")
+    as_name = str(prepare.get("as") or "item").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", as_name):
+        raise WorkflowDefError(f"prepare.as must be a valid identifier, got {as_name!r}")
+    if as_name in _VAR_ROOTS:
+        raise WorkflowDefError(f"prepare.as {as_name!r} collides with a reserved reference root")
+    # 与节点 id / 入参键的碰撞在这里拦下（运行时 vars 根优先于节点，撞了语义会反转）。
+    nodes_raw = defn.get("nodes")
+    if isinstance(nodes_raw, list):
+        for node in nodes_raw:
+            if isinstance(node, dict) and str(node.get("id") or "").strip() == as_name:
+                raise WorkflowDefError(f"prepare.as {as_name!r} collides with node id {as_name!r}")
+    inputs_raw = defn.get("inputs")
+    if isinstance(inputs_raw, list):
+        for spec in inputs_raw:
+            if isinstance(spec, dict) and str(spec.get("key") or "").strip() == as_name:
+                raise WorkflowDefError(f"prepare.as {as_name!r} collides with input key {as_name!r}")
+    # 归一化：kind 小写、as 缺省补 item —— 引擎与前端读到的都是规范形。
+    prepare["mode"] = mode
+    prepare["source"]["kind"] = kind
+    prepare["as"] = as_name
+    return
+
+
 def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
     """Full static validation of a workflow definition. Raises WorkflowDefError.
 
     ``allow_empty=True`` lets a node-less shell through — the create-form path
     ("先建壳、再进详情页填节点图") saves ``{nodes: []}`` before any node exists.
-    Update and run never pass it, so an empty graph can never be saved-as-real
-    or executed; only the initial draft shell is tolerated.
+
+    Cycles are **allowed**: the LangGraph engine supports retry loops (SCC
+    detection + previous-iteration snapshots). There is no acyclic check here.
     """
     if not isinstance(defn, dict):
         raise WorkflowDefError("definition must be an object")
     inputs = validate_inputs(defn)
     validate_triggers(defn)
     validate_end_failure(defn)
+    validate_prepare(defn)
 
     nodes = defn.get("nodes")
     if not isinstance(nodes, list):
@@ -860,6 +928,12 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
         if not str(node.get("name") or "").strip():
             raise WorkflowDefError(f"node {nid}: needs a non-empty 'name' (步骤中文名)")
         kind = str(node.get("kind") or "").strip().lower()
+        if kind == "foreach":
+            raise WorkflowDefError(
+                f"node {nid}: kind 'foreach' was removed — use the outer fan-out instead "
+                "(triggers[].params.source=account_list + multiple=true, or one run per "
+                "input array element)"
+            )
         if kind not in NODE_KINDS:
             raise WorkflowDefError(f"node {nid}: unknown kind {kind!r} (expected one of {NODE_KINDS})")
         # Routing moved to edges — a node carrying the old fields is a stale graph.
@@ -873,7 +947,6 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
     incoming: dict[str, list[str]] = {}
     for e in edges:
         incoming.setdefault(e["target"], []).append(e["source"])
-    _check_acyclic(incoming, set(by_id))
 
     # Kind-specific minimum params.
     for nid, node in by_id.items():
@@ -925,8 +998,6 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
             # `fill_credential` needs a credential kind, but its natural field
             # name ``kind`` is the engine's own node-type field (stripped from
             # the param bag), so a workflow uses ``credential_kind`` instead.
-            # Validate at save time — a misnamed step used to pass the UI and
-            # only fail at run time with a confusing MCP TypeError.
             if op == "fill_credential":
                 ck = str(node.get(_CREDENTIAL_KIND_FIELD) or "").strip().lower()
                 if ck not in ("otp", "password"):
@@ -936,20 +1007,23 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
                         "(the field name 'kind' is the node type and cannot carry it)"
                     )
 
+    # 数据准备元素根名（$<as>）：有 prepare 段时它是合法引用根——fanout/iterate
+    # 每遍把该名字绑到当前元素（engine 的 vars 通道），引用校验放行。
+    prepare = defn.get("prepare") or {}
+    item_root = str(prepare.get("as") or "item") if prepare else None
+
     # Reference validation: every ref must resolve to a declared input, an
-    # ancestor node (or args/item).
+    # ancestor node, or args.
     for nid, node in by_id.items():
         anc = _ancestors(nid, incoming)
         for ref in find_refs(_param_text(node)):
-            if ref.root == "item":
-                if not _in_foreach_scope(nid, incoming, by_id):
-                    raise WorkflowDefError(f"node {nid}: uses $item but is not inside a foreach")
-                continue
             if ref.root == "args":
                 continue
             if ref.root == "input":
                 if ref.path and ref.path[0] not in inputs:
                     raise WorkflowDefError(f"node {nid}: reference {ref.text} names an undeclared input")
+                continue
+            if item_root and ref.root == item_root:
                 continue
             if ref.root not in by_id:
                 raise WorkflowDefError(f"node {nid}: reference {ref.text} names unknown node {ref.root!r}")
@@ -971,9 +1045,11 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
             continue
         anc = _ancestors(e["source"], incoming) | {e["source"]}
         for ref in find_refs(e["when"]):
-            if ref.root in ("args", "item", "input"):
+            if ref.root in ("args", "input"):
                 if ref.root == "input" and ref.path and ref.path[0] not in inputs:
                     raise WorkflowDefError(f"edge #{i}: reference {ref.text} names an undeclared input")
+                continue
+            if item_root and ref.root == item_root:
                 continue
             if ref.root not in by_id:
                 raise WorkflowDefError(f"edge #{i}: reference {ref.text} names unknown node {ref.root!r}")
@@ -983,60 +1059,13 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
                 )
 
 
-def _in_foreach_scope(node_id: str, incoming: dict[str, list[str]], by_id: dict[str, dict]) -> bool:
-    """True if any ancestor is a foreach-node (so $item is meaningful)."""
-    for anc in _ancestors(node_id, incoming):
-        if str(by_id[anc].get("kind") or "").lower() == "foreach" or by_id[anc].get("foreach"):
-            return True
-    return False
-
-
-def _check_acyclic(incoming: dict[str, list[str]], node_ids: set[str]) -> None:
-    """DFS over the edge graph; a back edge to a visiting node is a cycle."""
-    state: dict[str, int] = {}  # 0=visiting, 1=done
-
-    def visit(nid: str) -> None:
-        s = state.get(nid)
-        if s == 1:
-            return
-        if s == 0:
-            raise WorkflowDefError(f"cycle detected involving node {nid!r}")
-        state[nid] = 0
-        for src in incoming.get(nid, []):
-            visit(src)
-        state[nid] = 1
-
-    for nid in node_ids:
-        visit(nid)
-
-
-def topo_layers(defn: dict) -> list[list[str]]:
-    """Node ids grouped into dependency layers (each layer may run in parallel)."""
-    by_id = {n["id"]: n for n in defn["nodes"]}
-    incoming: dict[str, list[str]] = {}
-    for e in _edges_of(defn, by_id):
-        incoming.setdefault(e["target"], []).append(e["source"])
-    done: set[str] = set()
-    layers: list[list[str]] = []
-    remaining = set(by_id)
-    while remaining:
-        layer = sorted(nid for nid in remaining if all(d in done for d in incoming.get(nid, [])))
-        if not layer:
-            raise WorkflowDefError("dependency cycle prevents scheduling")
-        layers.append(layer)
-        done.update(layer)
-        remaining.difference_update(layer)
-    return layers
-
-
 def node_params(node: dict) -> dict[str, Any]:
     """A node's executor param bag: everything the engine does not own.
 
-    ``select``'s ``when`` predicates are stripped here: they carry bare ``$item``
-    refs in *predicate* grammar (``$item.x == 'y'``), which ``resolve_value``
-    would try to resolve as a string template and choke on. ``run_select`` reads
-    them from the raw node instead; only the ``set``/``default`` values are
-    interpolated (so those may carry ``{$ref}`` slots).
+    ``select``'s ``when`` predicates are stripped here: they carry bare ``$ref``
+    refs in *predicate* grammar, which ``resolve_value`` would try to resolve as
+    a string template and choke on. ``run_select`` reads them from the raw node
+    instead; only the ``set``/``default`` values are interpolated.
     """
     params = {k: v for k, v in node.items() if k not in _ENGINE_FIELDS}
     if str(node.get("kind") or "") == "select" and isinstance(params.get("cases"), list):
@@ -1047,7 +1076,7 @@ def node_params(node: dict) -> dict[str, Any]:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Node executors (dependency-injected)
+# Executor protocol / per-node result shape
 # ──────────────────────────────────────────────────────────────────────────────
 
 class NodeExecutors(Protocol):
@@ -1072,11 +1101,11 @@ class NodeResult:
     status: str  # ok | failed | skipped
     output: Any = None
     error: str = ""
-    decision: str = ""  # which edge/foreach path was taken, for replay
+    decision: str = ""  # why the node ran/skipped, for replay
     duration_ms: int = 0
 
 
-def _bound_output(value: Any) -> Any:
+def bound_output(value: Any) -> Any:
     """Bound what a node persists: drop oversized blobs to a size note."""
     try:
         text = json.dumps(value, ensure_ascii=False, default=str)
@@ -1088,284 +1117,6 @@ def _bound_output(value: Any) -> Any:
         "_truncated": True,
         "_chars": len(text),
         "preview": text[:MAX_NODE_OUTPUT_CHARS],
-    }
-
-
-class WorkflowRunner:
-    """Executes a validated definition against a context, one layer at a time."""
-
-    def __init__(
-        self,
-        defn: dict,
-        *,
-        executors: NodeExecutors,
-        max_parallel: int = DEFAULT_MAX_PARALLEL,
-        on_node_done: Optional[Callable[[NodeResult], Awaitable[None]]] = None,
-    ) -> None:
-        validate_def(defn)
-        self.defn = defn
-        self.by_id = {n["id"]: n for n in defn["nodes"]}
-        self.edges = _edges_of(defn, self.by_id)
-        self.incoming: dict[str, list[dict]] = {}
-        for e in self.edges:
-            self.incoming.setdefault(e["target"], []).append(e)
-        self.executors = executors
-        self.max_parallel = max(1, int(max_parallel))
-        self.on_node_done = on_node_done
-        self.results: dict[str, NodeResult] = {}
-        # 出边邻接表：遍历（foreach）节点 = 它 + 它的全部下游，按元素各跑一遍。
-        self.outgoing: dict[str, list[str]] = {}
-        for e in self.edges:
-            self.outgoing.setdefault(e["source"], []).append(e["target"])
-
-    def _descendants(self, nid: str) -> set[str]:
-        """nid 的全部下游（沿出边可达，不含自身）。遍历体 = foreach 头 + 其后代。"""
-        seen: set[str] = set()
-        stack = list(self.outgoing.get(nid, []))
-        while stack:
-            child = stack.pop()
-            if child in seen:
-                continue
-            seen.add(child)
-            stack.extend(self.outgoing.get(child, []))
-        return seen
-
-    def _loop_body_nodes(self) -> set[str]:
-        """所有「在某个顶层 foreach 节点的下游里」的节点。
-
-        顶层调度跳过它们（由 foreach 节点自己逐元素驱动），避免无 $item 地跑第二遍。
-        顶层 = 不被其它 foreach 节点包含的 foreach 节点。
-        """
-        headers = [nid for nid, n in self.by_id.items()
-                   if str(n.get("kind") or "").lower() == "foreach"]
-        top = [h for h in headers if not any(h in self._descendants(o) for o in headers if o != h)]
-        body: set[str] = set()
-        for h in top:
-            body |= self._descendants(h)
-        return body
-
-    async def run(self, ctx: WorkflowContext) -> dict[str, Any]:
-        """Run every node; return ``{status, nodes, context}``.
-
-        ``status`` is ``ok`` when all nodes succeeded, ``partial`` when at least
-        one failed/was skipped but the run completed, ``failed`` when every
-        reachable node failed.
-
-        Loop bodies (a foreach node's downstream) are NOT scheduled here — the
-        foreach node's run drives its whole subtree once per element.
-        """
-        body_nodes = self._loop_body_nodes()
-        for layer in topo_layers(self.defn):
-            sem = asyncio.Semaphore(self.max_parallel)
-
-            async def _one(nid: str) -> None:
-                if nid in body_nodes:
-                    return  # 由 foreach 节点逐元素驱动，不在此独立调度
-                async with sem:
-                    res = await self._run_node(nid, ctx)
-                self.results[nid] = res
-                # Publish the node's output into the shared context so downstream
-                # nodes can resolve ``$nid...`` references. Written AFTER the node
-                # completes so a sibling never reads a half-built value; a foreach
-                # node writes its per-item collected list.
-                ctx.nodes[nid] = {"status": res.status, "output": res.output}
-                if self.on_node_done:
-                    try:
-                        await self.on_node_done(res)
-                    except Exception:  # noqa: BLE001 - logging must not break the run
-                        logger.debug("[workflow] on_node_done failed for %s", nid, exc_info=True)
-
-            await asyncio.gather(*[_one(nid) for nid in layer])
-
-        statuses = {r.status for r in self.results.values()}
-        if statuses <= {"ok"}:
-            overall = "ok"
-        elif statuses == {"failed", "skipped"}:
-            overall = "failed"
-        else:
-            overall = "partial"
-        return {
-            "status": overall,
-            "nodes": {nid: _result_dict(r) for nid, r in self.results.items()},
-            "context": ctx.snapshot(),
-        }
-
-    async def _run_node(self, nid: str, ctx: WorkflowContext) -> NodeResult:
-        import time
-        node = self.by_id[nid]
-        started = time.monotonic()
-
-        # Gate 1: edge activation. A node with incoming edges runs when at
-        # least one edge is active (source ok + predicate holds); a node with
-        # no incoming edges is a root and always runs. A predicate that cannot
-        # be evaluated is simply not taken (never fatal).
-        # 依赖状态读 ctx.nodes（循环体内它带本元素的产出），回落 self.results。
-        incoming = self.incoming.get(nid) or []
-        if incoming:
-            active = False
-            reasons: list[str] = []
-            for e in incoming:
-                dep_res = self.results.get(e["source"])
-                dep_status = (ctx.nodes.get(e["source"]) or {}).get("status") or (
-                    dep_res.status if dep_res else None)
-                if dep_status != "ok":
-                    reasons.append(f"{e['source']} not ok")
-                    continue
-                if e["when"]:
-                    try:
-                        taken = eval_predicate(e["when"], ctx)
-                    except WorkflowDefError as exc:
-                        logger.warning("[workflow] edge %s->%s when %r not evaluable: %s",
-                                       e["source"], nid, e["when"], exc)
-                        taken = False
-                    if not taken:
-                        reasons.append(f"when {e['when']!r} = false")
-                        continue
-                active = True
-                break
-            if not active:
-                return NodeResult(nid, "skipped", decision="; ".join(reasons) or "no active edge",
-                                  duration_ms=_ms(started))
-
-        # 遍历节点：它 + 它的全部下游，按 items 各跑一遍。
-        if str(node.get("kind") or "").lower() == "foreach":
-            return await self._run_loop(nid, node, ctx, started)
-
-        try:
-            output = await self._dispatch(node, ctx, item=ctx.item)
-        except Exception as exc:  # noqa: BLE001 - a node failure is data, not a crash
-            logger.warning("[workflow] node %s failed: %s", nid, exc)
-            return NodeResult(nid, "failed", error=f"{type(exc).__name__}: {exc}",
-                              duration_ms=_ms(started))
-        return NodeResult(nid, "ok", output=_bound_output(output),
-                          duration_ms=_ms(started))
-
-    async def _run_loop(self, nid: str, node: dict, ctx: WorkflowContext, started: float) -> NodeResult:
-        """遍历节点：把「它 + 全部下游」这个子图按 items 各跑一遍。
-
-        ``$item`` 绑定当前元素，对体内所有节点可见（不只 foreach 头本身）。
-        items 由节点的 ``items`` 表达式解析（``$fetch.list`` / ``$input.accounts``…）。
-        循环结束后，体内每个节点的输出 = 各元素产出的**列表**——循环外用
-        ``$bodynode`` 读到数组。嵌套遍历（体内再放一个 foreach 节点）自然递归。
-        """
-        try:
-            items = ctx.resolve_str(str(node["items"]))
-        except WorkflowDefError as exc:
-            return NodeResult(nid, "failed", error=f"foreach resolve: {exc}", duration_ms=_ms(started))
-        # 标量（只挑了一个账号的 account 入参 = username 字符串、单个对象）就当
-        # 单元素遍历——「遍历一个参数」本含此意，报「不是列表」只会让人以为坏了。
-        if items is None:
-            return NodeResult(nid, "failed", error="foreach target resolved to nothing",
-                              duration_ms=_ms(started))
-        if not isinstance(items, list):
-            items = [items]
-
-        body_nodes = {nid} | self._descendants(nid)
-        sub = {"nodes": [self.by_id[n] for n in body_nodes],
-               "edges": [e for e in self.edges if e["source"] in body_nodes and e["target"] in body_nodes]}
-        body_layers = topo_layers(sub)
-
-        collected: dict[str, list[Any]] = {n: [] for n in body_nodes}
-        collected_status: dict[str, list[str]] = {n: [] for n in body_nodes}
-        # 体内节点的报错原文：折叠后只留第一条（+条数），否则循环里失败无从诊断。
-        collected_errors: dict[str, list[str]] = {n: [] for n in body_nodes}
-        sem = asyncio.Semaphore(self.max_parallel)
-
-        async def _run_element(element: Any) -> None:
-            # 本元素作用域：复制 pre-loop 的节点产出，避免跨元素串味。
-            item_ctx = WorkflowContext(inputs=ctx.inputs, args=ctx.args,
-                                      nodes=dict(ctx.nodes), item=element)
-            for layer in body_layers:
-                async with sem:
-                    for ln in layer:
-                        if ln == nid:
-                            out, st = None, "ok"  # 头本身只解析 items，产出由循环汇总
-                        else:
-                            res = await self._run_node(ln, item_ctx)
-                            out, st = res.output, res.status
-                            if res.error:
-                                collected_errors[ln].append(f"[{element}] {res.error}")
-                        item_ctx.nodes[ln] = {"status": st, "output": out}
-                        collected[ln].append(out)
-                        collected_status[ln].append(st)
-
-        await asyncio.gather(*[_run_element(el) for el in items])
-
-        # 发布：体内节点（含头）输出 = 各元素列表；头由 run() 统一发布。
-        header_res: NodeResult | None = None
-        for n in body_nodes:
-            oks = sum(1 for s in collected_status[n] if s == "ok")
-            st = "ok" if oks == len(items) else ("failed" if oks == 0 else "ok")
-            errs = collected_errors[n]
-            res = NodeResult(
-                n, st, output=_bound_output(collected[n]),
-                error=(errs[0] + (f"（另有 {len(errs) - 1} 条同类错误）" if len(errs) > 1 else "")
-                       if errs else ""),
-                decision=f"foreach over {len(items)} items ({oks} ok)",
-                duration_ms=_ms(started),
-            )
-            if n == nid:
-                header_res = res
-                continue  # 头的发布/回调交给 run()
-            self.results[n] = res
-            ctx.nodes[n] = {"status": st, "output": res.output}
-            if self.on_node_done:
-                try:
-                    await self.on_node_done(res)
-                except Exception:  # noqa: BLE001
-                    logger.debug("[workflow] on_node_done failed for %s", n, exc_info=True)
-        assert header_res is not None
-        return header_res
-
-    async def _dispatch(self, node: dict, ctx: WorkflowContext, item: Any) -> Any:
-        """Resolve a node's params against the context and run its executor."""
-        kind = node["kind"].lower()
-        # A foreach element is scoped to this node only.
-        scoped = WorkflowContext(inputs=ctx.inputs, args=ctx.args, nodes=ctx.nodes, item=item)
-        params = resolve_value(node_params(node), scoped)
-        ex = self.executors
-        if kind == "code_run":
-            out = await ex.run_code_run(node, scoped, params)
-        elif kind == "file_read":
-            out = await ex.run_file_read(node, scoped, params)
-        elif kind == "file_write":
-            out = await ex.run_file_write(node, scoped, params)
-        elif kind == "web":
-            out = await ex.run_web(node, scoped, params)
-        elif kind == "run_mcp":
-            out = await ex.run_mcp(node, scoped, params)
-        elif kind == "run_session":
-            out = await ex.run_session(node, scoped, params)
-        elif kind == "cache":
-            out = await ex.run_cache(node, scoped, params)
-        elif kind == "http":
-            out = await ex.run_http(node, scoped, params)
-        elif kind == "select":
-            out = await ex.run_select(node, scoped, params)
-        else:  # pragma: no cover - validate_def rejects unknown kinds
-            raise WorkflowDefError(f"unhandled node kind: {kind}")
-
-        # Output schema validation (deterministic gate — the variable's birth check).
-        schema = node.get("output_schema")
-        if schema:
-            errs = validate_output(out, schema)
-            if errs:
-                raise WorkflowDefError(f"output_schema violated: {'; '.join(errs)}")
-        return out
-
-
-def _ms(started: float) -> int:
-    import time
-    return int((time.monotonic() - started) * 1000)
-
-
-def _result_dict(r: NodeResult) -> dict[str, Any]:
-    return {
-        "status": r.status,
-        "output": r.output,
-        "error": r.error,
-        "decision": r.decision,
-        "duration_ms": r.duration_ms,
     }
 
 
@@ -1428,13 +1179,14 @@ __all__ = [
     "NODE_KINDS",
     "CACHE_KEY_PREFIX",
     "INPUT_TYPES",
-    "coerce_inputs",
     "TRIGGER_KINDS",
     "TRIGGER_PARAM_SOURCES",
+    "PREPARE_MODES",
+    "PREPARE_SOURCE_KINDS",
     "NOTIFY_WHEN",
+    "MAX_NODE_OUTPUT_CHARS",
     "WorkflowDefError",
     "WorkflowContext",
-    "WorkflowRunner",
     "NodeExecutors",
     "NodeResult",
     "RefPath",
@@ -1445,10 +1197,12 @@ __all__ = [
     "eval_predicate",
     "validate_def",
     "validate_inputs",
+    "coerce_inputs",
     "apply_input_defaults",
     "validate_triggers",
     "validate_end_failure",
+    "validate_prepare",
     "validate_output",
-    "topo_layers",
     "node_params",
+    "bound_output",
 ]

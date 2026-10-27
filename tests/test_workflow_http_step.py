@@ -88,7 +88,7 @@ async def test_run_http_direct_when_proxy_empty(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_http_body_truncated(monkeypatch):
     """响应体截断到 MAX_NODE_OUTPUT_CHARS，truncated=True。"""
-    from agent.workflow import MAX_NODE_OUTPUT_CHARS
+    from agent.workflow_schema import MAX_NODE_OUTPUT_CHARS
 
     big = "x" * (MAX_NODE_OUTPUT_CHARS + 100)
     mgr = _FakeProxyManager(_FakeResponse(text=big))

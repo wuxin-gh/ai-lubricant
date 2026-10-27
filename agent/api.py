@@ -1317,7 +1317,8 @@ class SendMessageRequest(BaseModel):
 
 class WorkflowDefRequest(BaseModel):
     """Workflow definition create/update. ``definition`` is the declarative graph
-    (see agent/workflow.py); it is statically validated on save.
+    (schema in agent/workflow_schema.py, engine in agent/graph_workflow.py); it
+    is statically validated on save.
 
     ``name`` is the machine id (unique per owner); ``label`` is the Chinese
     display name the UI shows everywhere (required — the frontend gates it, and
@@ -1357,6 +1358,17 @@ class WorkflowRunRequest(BaseModel):
     trigger_id: str | None = None
     single_account_only: bool = False
     pick_accounts: list[str] | None = None
+
+
+class WorkflowPreparePreviewRequest(BaseModel):
+    """数据准备（prepare）预览请求：跑一次 prepare.source，返回条数与样例。
+
+    ``definition`` 给了 = 预览**草稿**（运行弹框里改完还没保存的也能预览）；
+    不给 = 预览**已保存版本**。``args`` 供 prepare.source 里的 ``$args.*`` 解析。
+    """
+    definition: dict | None = None
+    args: dict[str, Any] = Field(default_factory=dict)
+    version: int | None = None
 
 
 def _stream_headers() -> dict[str, str]:
@@ -3573,7 +3585,7 @@ async def workflow_options(caller: str | None = Depends(get_agent_caller)) -> di
         except Exception as exc:  # noqa: BLE001
             logger.warning("[workflow] options cdp clients failed: %s", exc)
 
-    from agent.workflow import CACHE_KEY_PREFIX, NODE_KINDS
+    from agent.workflow_schema import CACHE_KEY_PREFIX, NODE_KINDS
 
     # 模型库存（model 类入参的候选）：与 Agent 编辑器同源（脱敏、仅启用）。
     models: list[dict] = []
@@ -3716,6 +3728,50 @@ async def delete_workflow(def_id: int, caller: str | None = Depends(get_agent_ca
     except Exception:  # noqa: BLE001 - 摘 job 失败不影响删除本身
         pass
     return {"deleted": bool(ok)}
+
+
+@router.post("/workflows/{def_id}/prepare-preview")
+async def workflow_prepare_preview(
+    def_id: int, request: WorkflowPreparePreviewRequest,
+    caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """跑一次数据准备（prepare.source），返回**将要遍历的条数 + 前几条样例**。
+
+    不建 run、不动图——只执行那一个取数步骤，给运行弹框「将遍历出的 N 条数据」
+    一个真实数字。``definition`` 传了就用草稿（没保存的编辑也预览得到）。
+    没有 prepare 段 → ``enabled=false``（前端不显示这块）。取数失败 → 400 带原文。
+    """
+    from agent import workflow_store, workflow_service
+    from agent.workflow_schema import WorkflowDefError, validate_def
+
+    access = await _resolve_workflow_access(def_id, caller)
+    definition = request.definition or workflow_store._loads(access.get("definition"))
+    if not isinstance(definition, dict):
+        raise HTTPException(status_code=400, detail="definition 不是对象")
+    prepare = definition.get("prepare")
+    if not isinstance(prepare, dict):
+        return {"enabled": False, "count": 0, "items": [], "mode": "", "as": "item"}
+    try:
+        validate_def(definition)
+    except WorkflowDefError as exc:
+        raise HTTPException(status_code=400, detail=f"定义校验未通过：{exc}") from exc
+
+    owner = access.get("user_id")
+    owner_str = str(owner) if owner else caller
+    try:
+        items = await workflow_service._run_prepare(
+            access, definition, owner_str, caller, request.args or {},
+        )
+    except WorkflowDefError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "enabled": True,
+        "count": len(items),
+        # 样例只回前 5 条并截断单条体积——预览是给人看条数的，不是搬运整张表。
+        "items": items[:5],
+        "mode": prepare.get("mode") or "",
+        "as": prepare.get("as") or "item",
+    }
 
 
 @router.post("/workflows/{def_id}/run")

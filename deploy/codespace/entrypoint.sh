@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 创空间（托管 Dockerfile 平台）单容器入口。
 #
-# 一个容器里用 supervisord 拉起全套：PostgreSQL + Redis + node-server +
-# main（数据服务）+ tunnel-server。平台约束：
+# 一个容器里用 supervisord 拉起全套：PostgreSQL + Redis +
+# main（数据服务，自身再把节点控制面 h2c 作为子进程拉起）+ tunnel-server。平台约束：
 #   * 进程必须自己监听 7860（平台不做端口反向代理）—— 由 SERVER_PORT 驱动 main。
 #   * 无 compose、无独立中间件容器 —— PG/Redis 装在镜像里，由本容器直接跑。
 #   * 重启保留容器文件、重建清空 —— 本脚本与 native_deps 全程幂等：

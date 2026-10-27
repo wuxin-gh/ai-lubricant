@@ -14,14 +14,16 @@ Two tables:
   (status/output/error/decision/duration) written as each node finishes, so a
   crash never loses more than the in-flight node.
 
-Large payloads are bounded here (:data:`agent.workflow.MAX_NODE_OUTPUT_CHARS`)
+Large payloads are bounded here (:data:`agent.workflow_schema.MAX_NODE_OUTPUT_CHARS`)
 rather than trusted to callers.
 
 **Restart recovery.** A run whose process died mid-flight stays ``running``
 forever (no one writes its terminal state). On startup :func:`recover_interrupted_runs`
-marks every such run ``interrupted`` and — when the def opted in via
-``retry_on_reboot`` (default true) — re-launches it from the top with the same
-args as a fresh run.
+asks the LangGraph engine whether that run still has a checkpoint: if it does,
+the **same run id is resumed in place** (``thread_id = run_id`` keeps its
+variable state); only when there is no checkpoint does the run get marked
+``interrupted`` and — for defs opting in via ``retry_on_reboot`` (default true) —
+re-launched from the top with the same args as a fresh run.
 """
 from __future__ import annotations
 
@@ -92,9 +94,9 @@ async def create_def(
     named the same. ``label`` is the Chinese display name (required by callers;
     stored as given).
     """
-    from agent.workflow import validate_def
+    from agent.workflow_schema import validate_def
     # create 允许空壳（{nodes: []}）：新建表单只收名称，节点图进详情页再填。
-    # 保存新版本（update_def）与运行（Runner.__init__）仍全量校验，空壳跑不起来。
+    # 保存新版本（update_def）与运行仍全量校验，空壳跑不起来。
     validate_def(definition, allow_empty=True)
     if not PostgresClient.pool:
         raise RuntimeError("Database not available")
@@ -127,7 +129,7 @@ async def update_def(
     version+1」——每个版本是独立 id 的行，若前端拿着旧版本行的 id 连续点保存，会
     各自算出同一个 ``version`` 撞唯一索引。并发同理，冲突即重试一次。
     """
-    from agent.workflow import validate_def
+    from agent.workflow_schema import validate_def
     validate_def(definition)
     if not PostgresClient.pool:
         raise RuntimeError("Database not available")
@@ -336,15 +338,23 @@ async def list_runs(def_id: int, limit: int = 50) -> list[dict]:
 # ──────────────────────────────────────────────────────────────────────────────
 
 async def recover_interrupted_runs() -> int:
-    """Mark every still-``running`` run ``interrupted`` and re-run the opted-in ones.
+    """Resume or re-launch every run left ``running`` by a process restart.
 
-    Called once at startup. A run left ``running`` means the process died
-    mid-flight; nothing will ever finish it. We mark it terminal and, for defs
-    with ``retry_on_reboot`` (default true), relaunch from the top with the same
-    args as a fresh run. Returns the number of runs relaunched.
+    Called once at startup. A run still ``running`` means the process died
+    mid-flight; nothing will ever finish it. For each such run we ask the
+    LangGraph engine whether ``thread_id = run_id`` still has a checkpoint:
 
-    Best-effort: any failure is logged, never raised — startup must not be held
-    hostage by a wedged workflow row.
+    - **checkpoint present** → resume the same run in place (``thread_id`` keeps
+      its variable state; no new row, no lost history). The run's terminal state
+      is written by the resume path itself.
+    - **no checkpoint** → mark the run ``interrupted`` and, for defs opting in
+      via ``retry_on_reboot`` (default true), re-launch from the top with the
+      same args as a fresh run.
+
+    Returns the number of runs relaunched from scratch. Resumptions are logged
+    but not counted — they reuse the run id, so "relaunches" is what an operator
+    wants to see. Best-effort: any failure is logged, never raised — startup
+    must not be held hostage by a wedged workflow row.
     """
     if not PostgresClient.pool:
         return 0
@@ -363,10 +373,21 @@ async def recover_interrupted_runs() -> int:
         logger.warning("[workflow] recover: scan failed: %s", exc)
         return 0
 
+    from agent import graph_workflow, workflow_service
+
+    resumed = 0
     relaunched = 0
     for row in rows:
         run_id = int(row["id"])
         def_id = int(row["def_id"])
+        # 有 checkpoint → 原 run_id 续跑（thread 不断线）。后台 task，
+        # 不阻塞启动流程；返回 False = 已有在跑 task（幂等跳过）。
+        if await graph_workflow.has_checkpoint(run_id):
+            if workflow_service.schedule_resume(def_id, run_id):
+                resumed += 1
+                continue
+            logger.info("[workflow] recover: run %s already has an active task, skip", run_id)
+            continue
         try:
             await finish_run(run_id, "interrupted", error="process restarted mid-run")
         except Exception:  # noqa: BLE001
@@ -375,8 +396,6 @@ async def recover_interrupted_runs() -> int:
         if not row["retry_on_reboot"]:
             continue
         try:
-            from agent import workflow_service
-
             await workflow_service.start_and_run(
                 def_id,
                 args=_loads(row["args"]) or {},
@@ -387,7 +406,8 @@ async def recover_interrupted_runs() -> int:
         except Exception:  # noqa: BLE001 — one bad def must not stop recovery
             logger.warning("[workflow] recover: relaunch run for def %s failed", def_id, exc_info=True)
     if rows:
-        logger.info("[workflow] restart recovery: %d interrupted, %d relaunched", len(rows), relaunched)
+        logger.info("[workflow] restart recovery: %d resumed in place, %d relaunched",
+                    resumed, relaunched)
     return relaunched
 
 

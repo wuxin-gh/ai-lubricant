@@ -272,6 +272,16 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception("[apple-signing] password key bootstrap failed; auto-relogin will be unavailable")
 
+    # 节点控制面（``python -m node_server``，Hypercorn + h2c）：作为子进程由本服务
+    # 生命周期监管——main 起则起、main 停则停。它仍是一个独立进程，因为 NodeConnect
+    # 走 HTTP/2 明文（h2c）而 uvicorn 不讲 h2c；放子进程是协议分层的需要，不是为了解耦
+    # 部署。``NODE_SERVER_SUPERVISE=false`` 时 main 不拉起（特殊部署逃生门）。
+    try:
+        from node_server_supervisor import node_server_supervisor
+        await node_server_supervisor.start()
+    except Exception:
+        logger.exception("[node-server] supervisor startup failed; editor/terminal/task routes may fail until node_server is started separately")
+
     await init_shared_services()
     try:
         from db import PostgresClient
@@ -895,6 +905,13 @@ async def lifespan(_app: FastAPI):
         logger.exception("[lan-discovery] startup failed; main service continues")
 
     yield
+
+    # 节点控制面子进程：先停它，避免主服务退场时它还在服务节点连接。
+    try:
+        from node_server_supervisor import node_server_supervisor
+        await node_server_supervisor.stop()
+    except Exception:
+        logger.exception("[node-server] supervisor shutdown failed")
 
     try:
         from lan_discovery import stop_lan_discovery
@@ -4548,6 +4565,35 @@ async def dispatch_entry(
         )
         return {"kind": "tts_generation", "result": result, "model": model, "start_time": start_time}
 
+    if operation in ("embedding", "embeddings"):
+        model = body.get("model")
+        if not model:
+            raise HTTPException(status_code=400, detail="缺少 model 参数")
+        embed_input = body.get("input")
+        if not embed_input:
+            raise HTTPException(status_code=400, detail="缺少 input 参数")
+        # 元数据闸（与媒体分支同构）：模型 output_modalities 必须含 embedding。
+        output_modalities = await _model_output_modalities(model)
+        if "embedding" not in output_modalities:
+            raise HTTPException(status_code=400, detail=f"模型 {model} 不支持 embedding")
+        result = await _embedding_with_retry(
+            model=model,
+            input=embed_input,
+            body=body,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            request_headers=request_headers,
+            client_request_path=endpoint,
+            client_type=client_type,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            account_whitelist=account_whitelist,
+            is_test=is_test,
+            is_probe=is_probe,
+            is_save_log=is_save_log,
+        )
+        return {"kind": "embedding", "result": result, "model": model, "start_time": start_time}
+
     # ── 对话分支：chat / responses / anthropic ─────────────────
     proto = (request_protocol or "openai").lower()
     if proto == "responses":
@@ -7016,6 +7062,284 @@ async def _tts_generation_with_retry(
     )
 
 
+def _embedding_generation_kwargs(body: dict) -> dict:
+    keys = ["encoding_format", "dimensions", "user"]
+    kwargs = {key: body[key] for key in keys if body.get(key) is not None}
+    extra_body = body.get("extra_body")
+    if isinstance(extra_body, dict):
+        kwargs.update(extra_body)
+    return kwargs
+
+
+async def _embedding_with_retry(
+    *,
+    model: str,
+    input: list[str] | str,
+    body: dict,
+    api_key: str | None,
+    api_key_name: str | None,
+    request_headers: dict | None,
+    client_request_path: str,
+    client_type: str,
+    provider_whitelist: set[str] | None = None,
+    provider_blacklist: set[str] | None = None,
+    account_whitelist: set[str] | None = None,
+    is_test: bool = False,
+    is_probe: bool = False,
+    is_save_log: bool = True,
+) -> dict:
+    """Embedding 生成的两层重试（内层同账号原地重发 + 外层换候选），照 TTS 同构。
+
+    与 media/tts 的差异：出站方法 ``create_embedding``、入参 ``input``（str/list），
+    成功时从响应提取真实 usage（embedding 有 prompt_tokens），不记零。
+    """
+    operation = "embedding"
+    route = None
+    provider_whitelist = provider_whitelist or set()
+    provider_blacklist = provider_blacklist or set()
+    model_providers = ModelClientPool.get_model_providers(model)
+    max_retries = max(0, config.Config.get_global_retry_count())
+    total_attempts = 1 if (is_test or is_probe) else max_retries + 1
+    tried_accounts = []
+    last_error = None
+    request_id = _new_request_id()
+    embed_kwargs = _embedding_generation_kwargs(body)
+    session_id = _extract_client_session_context(request_headers).get("session_id")
+
+    reuse_candidate = False
+    outer_index = 0
+    inner_index = 0
+    inner_limit = 1
+    actual_attempt_no = 0
+    provider_name = None
+    username = None
+    client = None
+    account_client = None
+    candidate_reservation = None
+    while outer_index < total_attempts:
+        catalog_snapshot = model_catalog.current_snapshot()
+        if not reuse_candidate:
+            provider_name = None
+            username = None
+            client = None
+            account_client = None
+        route_info = {}
+        attempt_start = time.time()
+        retry_count = outer_index
+        reset_outbound_proxy()
+        key_error = await _recheck_api_key_state(api_key, is_test=(is_test or is_probe))
+        if key_error is not None:
+            raise key_error
+        try:
+            if not reuse_candidate:
+                client, provider_name, account_client = await ModelClientPool.acquire_client_with_provider(
+                    model,
+                    tried_accounts,
+                    None,
+                    route,
+                    api_key,
+                    operation=operation,
+                    session_id=session_id,
+                    provider_whitelist=provider_whitelist,
+                    provider_blacklist=provider_blacklist,
+                    account_whitelist=account_whitelist,
+                    is_test=is_test,
+                    is_probe=is_probe,
+                    snapshot=catalog_snapshot,
+                )
+                username = getattr(client, "username", None)
+                candidate_reservation = CandidateReservation(
+                    provider_name=provider_name,
+                    account_client=account_client,
+                    provider=client,
+                )
+                candidate_reservation._capture_lease()
+                inner_limit = _inner_retry_limit(provider_name, is_test=is_test, is_probe=is_probe)
+                inner_index = 0
+            is_inner_attempt = reuse_candidate
+            reuse_candidate = False
+            route_info = dict(getattr(account_client, "last_route_info", {}) or {})
+            route_info.setdefault("provider", provider_name)
+            route_info.setdefault("account", username)
+            route_info.setdefault("requested_model", model)
+            route_info.setdefault("routed_model", model)
+            route_info.setdefault("catalog_generation", catalog_snapshot.generation)
+            route_info["_is_save_log"] = is_save_log
+            route_info["client_type"] = client_type
+            route_info["retry"] = retry_count
+            actual_attempt_no += 1
+            route_info["attempt_no"] = actual_attempt_no
+            route_info["attempt_key"] = uuid.uuid4().hex
+            route_info["outer_retry_index"] = outer_index
+            route_info["inner_retry_index"] = inner_index
+            route_info["inner_retry_limit"] = inner_limit
+            public_model_id = route_info.get("routed_model") or model
+            upstream_model_id = route_info.get("upstream_model_id") or ModelClientPool.resolve_upstream_id(provider_name, public_model_id)
+            route_info["public_model_id"] = public_model_id
+            route_info["upstream_model_id"] = upstream_model_id
+
+            def response_headers_callback(headers):
+                sanitized = _sanitize_headers(headers)
+                status = sanitized.get(":status") or (headers or {}).get(":status")
+                if status:
+                    route_info["upstream_status"] = str(status)
+                route_info["response_headers"] = sanitized
+
+            def router_request_headers_callback(headers):
+                route_info["router_request_headers"] = _sanitize_headers(headers)
+
+            def router_request_body_callback(payload):
+                route_info["router_request_body"] = payload
+
+            def router_request_path_callback(path):
+                route_info["router_request_path"] = path
+
+            def router_response_body_callback(payload):
+                _append_limited_router_response(route_info, payload)
+
+            attempt_kwargs = dict(embed_kwargs)
+            attempt_kwargs["response_headers_callback"] = response_headers_callback
+            attempt_kwargs["router_request_headers_callback"] = router_request_headers_callback
+            attempt_kwargs["router_request_body_callback"] = router_request_body_callback
+            attempt_kwargs["router_request_path_callback"] = router_request_path_callback
+            attempt_kwargs["router_response_body_callback"] = router_response_body_callback
+            attempt_kwargs["client_type"] = client_type
+            attempt_kwargs["account_client"] = account_client
+
+            pending_log = _build_channel_attempt_log(
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                start_time=attempt_start,
+                duration_ms=0,
+                success=False,
+                status="requesting",
+                response_body=None,
+                error="",
+                client_request_path=client_request_path,
+                client_request_body=body,
+            )
+            _enqueue_started_log(
+                request_id=request_id,
+                route_info=route_info,
+                pending_log=pending_log,
+            )
+
+            result = await client.create_embedding(upstream_model_id, input, **attempt_kwargs)
+            if not isinstance(result, dict):
+                result = {"object": "list", "data": [], "model": model, "usage": {"prompt_tokens": 0, "total_tokens": 0}}
+            route_info["status"] = "success"
+            if not is_test:
+                ModelClientPool.record_account_success(provider_name, username, model, session_id=session_id)
+            usage = _extract_usage_payload(result) or _zero_usage()
+            await _finalize_channel_attempt_log(
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                client_request_path=client_request_path,
+                client_request_body=body,
+                attempt_start=attempt_start,
+                success=True,
+                status="ok",
+                response_body=result,
+                error="",
+                usage=usage,
+            )
+            if candidate_reservation is not None:
+                await candidate_reservation.commit(usage)
+            return result
+        except NoAvailableAccountError:
+            raise
+        except asyncio.CancelledError as e:
+            await _finalize_channel_attempt_log(
+                request_id=request_id,
+                route_info=route_info,
+                model=model,
+                messages=[],
+                stream=False,
+                api_key=api_key,
+                api_key_name=api_key_name,
+                request_headers=request_headers,
+                client_request_path=client_request_path,
+                client_request_body=body,
+                attempt_start=attempt_start,
+                success=False,
+                status="cancelled",
+                response_body=None,
+                error="request cancelled before completion",
+                usage=None,
+            )
+            raise
+        except Exception as e:
+            last_error = e
+            inner_retry_pending = _should_inner_retry(
+                error=e,
+                provider_name=provider_name,
+                stream=False,
+                downstream_started=False,
+                inner_index=inner_index,
+                inner_limit=inner_limit,
+            )
+            decision, last_route_info = await _handle_attempt_failure(
+                error=e, route_info=route_info, provider_name=provider_name, username=username,
+                model=model, retry_count=retry_count, total_attempts=total_attempts,
+                request_id=request_id, messages=[], stream=False,
+                downstream_started=False, api_key=api_key, api_key_name=api_key_name,
+                request_headers=request_headers, client_request_path=client_request_path,
+                client_request_body=body, attempt_start=attempt_start,
+                attempt_stream_summary=None, client=client,
+                session_id=session_id, is_test=is_test, is_probe=is_probe,
+                tried_accounts=tried_accounts,
+                inner_retry_pending=inner_retry_pending,
+            )
+            if isinstance(e, HTTPException):
+                setattr(e, "_last_route_info", last_route_info)
+            if decision.action == retry_policy.FailureAction.RETURN_CLIENT_ERROR:
+                client_error = e
+                if isinstance(e, HTTPException):
+                    client_error = _canonical_context_overflow_exception(e) or e
+                raise _attach_last_route(client_error, last_route_info)
+            if inner_retry_pending:
+                inner_index += 1
+                reuse_candidate = True
+                logger.info(
+                    f"[embedding] 渠道内层同账号重试 provider={provider_name}, account={username}, "
+                    f"第{inner_index + 1}/{inner_limit}次: {e}"
+                )
+                continue
+            if decision.action == retry_policy.FailureAction.RETRY:
+                outer_index += 1
+                reuse_candidate = False
+                continue
+            break
+        finally:
+            if candidate_reservation is not None and not reuse_candidate:
+                if candidate_reservation.settled:
+                    await candidate_reservation.release()
+                else:
+                    await candidate_reservation.rollback()
+                candidate_reservation = None
+                account_client = None
+            elif account_client is not None and not reuse_candidate:
+                await account_client.release()
+
+    code, upstream_status = _terminal_429_from_last_error(last_error, max_retries)
+    raise _terminal_client_error(
+        code, max_retries, upstream_status,
+        context_window=_overflow_window_from_last_error(last_error),
+    )
+
+
 async def _media_generation_endpoint(kind: str, request: Request, authorization: Optional[str]) -> JSONResponse:
     api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
     request_headers = _sanitize_headers(request.headers)
@@ -7136,6 +7460,63 @@ async def audio_speech(request: Request, authorization: Optional[str] = Header(N
     return await _tts_endpoint(request, authorization)
 
 
+@app.post("/v1/embeddings")
+@app.post("/embeddings")
+async def embeddings_endpoint(request: Request, authorization: Optional[str] = Header(None)):
+    """Embedding 生成（OpenAI 兼容 /v1/embeddings）。
+
+    双路径注册：带 /v1 前缀与不带前缀等价。鉴权走 Authorization 头，
+    实际调度在 _embeddings_endpoint。模型必须 ``output_modalities`` 含 ``embedding``。
+    """
+    return await _embeddings_endpoint(request, authorization)
+
+
+async def _embeddings_endpoint(request: Request, authorization: Optional[str]) -> JSONResponse:
+    api_key = await _extract_api_key(request, authorization, support_x_api_key=True)
+    request_headers = _sanitize_headers(request.headers)
+    body = await request.json()
+    body, client_type = await _prepare_client_request_body(body, api_key, request_headers, request.url.path)
+
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status_code=400, detail="缺少 model 参数")
+    embed_input = body.get("input")
+    if not embed_input:
+        raise HTTPException(status_code=400, detail="缺少 input 参数")
+
+    # 检查模型是否支持 embedding
+    output_modalities = await _model_output_modalities(model)
+    if "embedding" not in output_modalities:
+        raise HTTPException(status_code=400, detail=f"模型 {model} 不支持 embedding")
+
+    await _acquire_api_key_limit(request, api_key)
+    start_time = time.time()
+    api_key_name = await _api_key_name(api_key)
+    provider_whitelist, provider_blacklist = await config.Config.get_api_key_provider_filter(api_key)
+    try:
+        dispatch = await dispatch_entry(
+            endpoint=request.url.path,
+            body=body,
+            headers=request.headers,
+            api_key=api_key,
+            api_key_name=api_key_name,
+            provider_whitelist=provider_whitelist,
+            provider_blacklist=provider_blacklist,
+            operation="embedding",
+            client_type="embeddings",
+        )
+        result = dispatch["result"]
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "ok", duration_ms=_duration_ms(start_time))
+        return JSONResponse(result)
+    except Exception as e:
+        if api_key:
+            _add_recent_log(api_key, model, request.url.path, "error", duration_ms=_duration_ms(start_time), error=str(e))
+        raise
+    finally:
+        await _release_api_key_limit(request)
+
+
 from agent.api import router as agent_router
 
 app.include_router(agent_router)
@@ -7161,8 +7542,10 @@ from mcp.api import router as mcp_router
 app.include_router(mcp_router)
 
 # MCP Runtime 合并进主程序：SSE 网关（对外，token 鉴权）+ 管理 API（各路由自带
-# _require_admin）。原独立子进程（supervisor + 127.0.0.1:8003 回环）已退役，
-# 改为进程内挂载；插件在主 lifespan 里 restore_active_plugins() 注册进 registry 内存单例。
+# _require_admin）。原独立子进程（supervisor + 回环）已退役，改为进程内挂载；插件在
+# 主 lifespan 里 restore_active_plugins() 注册进 registry 内存单例。
+# （注：这里的「回环」是 mcp-runtime 当年自己的端口，与节点控制面 :8003 无关——
+#  控制面是独立 h2c 子进程，见 lifespan 里的 node_server_supervisor。）
 from fastapi import WebSocket as _FastApiWebSocket
 from mcp_runtime.sse_gateway import router as mcp_runtime_sse_router
 from mcp_runtime.sse_gateway import device_ws as _device_ws_handler
@@ -7225,8 +7608,9 @@ _ADMIN_INDEX_FILE = _ADMIN_DIST_DIR / "index.html"
 
 # API 前缀：这些路径交给后端路由处理，绝不回退到 SPA
 # /auth 是 LobsterAI 环回回调路径（127.0.0.1:{port}/auth/callback，portal 登录页硬校验），
+# /callback 是 DevEco Code 环回回调路径（127.0.0.1:{port}/callback，授权页硬编码），
 # 不进这里会被 SPA catch-all 当页面吞掉，回调就变成前端页而非认领接口。
-_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc", "/oauth", "/authorize", "/auth")
+_API_PREFIXES = ("/admin", "/agent", "/mcp", "/v1", "/api", "/static", "/docs", "/project-docs", "/openapi", "/redoc", "/oauth", "/authorize", "/auth", "/callback")
 
 if _ADMIN_DIST_DIR.exists():
     app.mount("/admin-static", StaticFiles(directory=_ADMIN_DIST_DIR), name="admin-static")
@@ -7248,8 +7632,10 @@ async def admin_spa_fallback(full_path: str):
 
 if __name__ == "__main__":
     # The data service speaks only HTTP/1.1 + WebSockets + SSE — no h2c. Node
-    # NodeConnect (prior-knowledge HTTP/2 cleartext) lives in the separate
-    # control service (``python -m node_server``, Hypercorn). uvicorn is the
+    # NodeConnect (prior-knowledge HTTP/2 cleartext) therefore still lives in a
+    # separate Hypercorn process (``python -m node_server``) — but that process
+    # is spawned and supervised BY this one (see node_server_supervisor.py, in
+    # lifespan), not started as a separate deployment unit. uvicorn is the
     # standard ASGI server for this surface and needs no h2 handling.
     import socket
     import uvicorn

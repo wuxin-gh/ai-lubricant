@@ -328,14 +328,14 @@ def _models_for(cfg, client, routes):
 
 def test_unavailable_filter_selects_model_frozen_account():
     """部分模型冻结的账号必须算「异常」，filter=unavailable 要能选中它（此前会漏）。"""
-    frozen = _FakeClient("u1", state="model_frozen", frozen_models=["m1"])
+    frozen = _FakeClient("u1", state="available", frozen_models=["m1"])
     ok = _FakeClient("u2", state="available")
     assert _collect({"account_filter": "unavailable"}, [frozen, ok]) == ["u1"]
 
 
 def test_channel_without_models_and_without_config_is_skipped():
     """渠道一个模型都没有且未配 test_models → 整轮跳过，不拿全局模型硬打。"""
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     assert _collect({"account_filter": "unavailable"}, [client], routes=[]) == []
 
 
@@ -362,35 +362,35 @@ def test_available_filter_excludes_checking_account():
 
 def test_model_frozen_account_probes_its_frozen_models():
     """未配 test_models + 账号 model_frozen → 探测的正是被冻模型，而不是随便找一个。"""
-    client = _FakeClient("u1", state="model_frozen", frozen_models=["mb", "mc"])
+    client = _FakeClient("u1", state="available", frozen_models=["mb", "mc"])
     routes = [{"model_id": "ma"}, {"model_id": "mb"}, {"model_id": "mc"}]
     assert _models_for({}, client, routes) == ["mb", "mc"]
 
 
 def test_cooling_account_probes_channel_first_model_not_global_catalog():
     """未配 test_models + 账号 cooling → 测该渠道自己的首个模型，不是全局目录第 0 个。"""
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     routes = [{"model_id": "channel-first"}, {"model_id": "channel-second"}]
     assert _models_for({}, client, routes) == ["channel-first"]
 
 
 def test_deleted_frozen_model_is_skipped_not_substituted():
     """被冻模型已不在渠道模型表 → 跳过该账号的模型探测，绝不改测别的无关模型。"""
-    client = _FakeClient("u1", state="model_frozen", frozen_models=["deleted-model"])
+    client = _FakeClient("u1", state="available", frozen_models=["deleted-model"])
     assert _models_for({}, client, [{"model_id": "alive"}]) == []
 
 
 def test_frozen_models_capped_at_probe_max():
     """被冻模型数超过封顶 N → 只测前 N 个（frozen_model_ids 已按最快到期升序）。"""
     many = [f"m{i}" for i in range(12)]
-    client = _FakeClient("u1", state="model_frozen", frozen_models=many)
+    client = _FakeClient("u1", state="available", frozen_models=many)
     got = _models_for({}, client, [{"model_id": m} for m in many])
     assert got == many[:ModelClientPool.PROBE_MAX_FROZEN_MODELS]
 
 
 def test_explicit_test_models_win_over_frozen_models():
     """显式配了 test_models 就尊重配置，不被「按被冻模型探测」覆盖用户意图。"""
-    client = _FakeClient("u1", state="model_frozen", frozen_models=["frozen-one"])
+    client = _FakeClient("u1", state="available", frozen_models=["frozen-one"])
     got = _models_for({"test_models": ["cfg-a", "cfg-b"]}, client, [{"model_id": "frozen-one"}])
     assert got == ["cfg-a", "cfg-b"]
 
@@ -425,7 +425,7 @@ def test_probe_skips_account_requested_recently(monkeypatch, _probe_env):
     """最近请求过的账号跳过本轮：刚被真实流量证明可达，无需再探。"""
     import time as _time
     monkeypatch.setattr(config.Config, "scheduled_test_skip_if_requested_within", classmethod(lambda cls: 120))
-    client = _FakeClient("u1", state="cooling", last_request=_time.time() - 10)
+    client = _FakeClient("u1", state="frozen", last_request=_time.time() - 10)
     task = _probe_task(client)
     asyncio.run(ModelClientPool._scheduled_test_probe_one(task))
     assert _probe_env == []
@@ -439,7 +439,7 @@ def test_probe_skips_account_requested_recently(monkeypatch, _probe_env):
 
 def test_probe_skips_account_disabled_at_dequeue(_probe_env):
     """入队后账号被禁用 → 发探测那一刻重判并跳过，不用陈旧状态白测。"""
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     client.disabled = True
     asyncio.run(ModelClientPool._scheduled_test_probe_one(_probe_task(client)))
     assert _probe_env == []
@@ -447,7 +447,7 @@ def test_probe_skips_account_disabled_at_dequeue(_probe_env):
 
 def test_probe_skips_account_deleted_while_queued(_probe_env):
     """账号在排队期间被删除 → pool.clients 已无此账号，绝不检测已删账号。"""
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     task = _probe_task(client)
     task["pool"].clients = []  # 模拟排队期间账号被删
     asyncio.run(ModelClientPool._scheduled_test_probe_one(task))
@@ -467,7 +467,7 @@ def test_probe_skips_account_turned_checking_while_queued(_probe_env):
 
     消费者与生产者共用 _scheduled_test_is_unavailable，两处口径不会漂移。
     """
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     task = _probe_task(client, cfg={"account_filter": "unavailable"})
     from rate_limiter import AccountState
     client._state = AccountState.CHECKING
@@ -476,16 +476,20 @@ def test_probe_skips_account_turned_checking_while_queued(_probe_env):
 
 
 def test_probe_reselects_frozen_models_at_dequeue_time(monkeypatch, _probe_env):
-    """状态在排队期间从 cooling 变为 model_frozen → 此刻改测被冻模型（用户第 2 点）。"""
+    """状态在排队期间从「账号级冻结」变为「仅模型级冻结」→ 此刻改测被冻模型。
+
+    收敛后账号级冻结到期、只剩模型级 → state 回到 available，但有被冻模型仍算
+    「异常」（filter=unavailable 靠 frozen_model_ids 补判），不会漏测。
+    """
     monkeypatch.setattr(
         ModelClientPool, "get_provider_routes",
         classmethod(lambda cls, name: [{"model_id": "m1"}, {"model_id": "frozen-b"}]),
     )
-    client = _FakeClient("u1", state="cooling")
+    client = _FakeClient("u1", state="frozen")
     task = _probe_task(client, cfg={"account_filter": "unavailable"})
-    # 入队时是 cooling；出队前账号级 TTL 到期，只剩模型级冻结。
+    # 入队时是账号级冻结；出队前账号级 TTL 到期，只剩模型级冻结。
     from rate_limiter import AccountState
-    client._state = AccountState.MODEL_FROZEN
+    client._state = AccountState.AVAILABLE
     client._frozen_models = ["frozen-b"]
     asyncio.run(ModelClientPool._scheduled_test_probe_one(task))
     assert [c["model"] for c in _probe_env] == ["frozen-b"]

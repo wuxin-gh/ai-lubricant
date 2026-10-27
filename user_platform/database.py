@@ -30,6 +30,8 @@ MODEL_MODULES = [
     "user_platform.models_environment",
     "user_platform.models_studio",
     "user_platform.models_carrier",
+    "user_platform.models_squad",
+    "user_platform.models_work_task",
     # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
     # separate node control service (``node_server.store``) and is deliberately
     # NOT registered here: the data process must not create or migrate it.
@@ -53,6 +55,9 @@ TESTING_MODEL_MODULES = [
     "testing_platform.generation.models",
     "testing_platform.taskflow.models",
     "testing_platform.comments.models",
+    # 知识库维度（kb）：mc_kb_* 四表。模型只声明常规列——embedding/tokens 两列
+    # 由 init_database 末尾的 ensure_kb_columns 补（Tortoise 不建非常规列类型）。
+    "kb.models",
 ]
 TESTING_APP_LABEL = "testing_platform"
 
@@ -161,6 +166,18 @@ async def init_database() -> None:
         logger.info("[user-platform] generation schema ready (DDL indexes + question columns)")
     except Exception:
         logger.exception("[user-platform] generation schema migration skipped")
+    # 知识库维度（kb）：mc_kb_chunk 的 embedding/tokens 两列 Tortoise 不建（非常规
+    # 列类型），generate_schemas 之后补。幂等、失败不阻断 boot（同 generation 样板）。
+    try:
+        from tortoise import Tortoise as _T
+
+        from kb.models import ensure_kb_columns
+
+        added = await ensure_kb_columns(_T.get_connection("user_platform"))
+        if added:
+            logger.info("[user-platform] kb schema ready ({} statements)", len(added))
+    except Exception:
+        logger.exception("[user-platform] kb schema migration skipped")
     # 任务层（26 号文 D-6）：正式表加「暂存标识」两列（task_run_id / staged），
     # 全 IF NOT EXISTS 幂等、列可空带默认值→存量行零影响。表不存在时跳过
     # （建表由 ORM 负责），失败不阻断 boot。

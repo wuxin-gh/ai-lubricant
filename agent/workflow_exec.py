@@ -37,7 +37,7 @@ from typing import Any
 
 from loguru import logger
 
-from agent.workflow import (
+from agent.workflow_schema import (
     CACHE_KEY_PREFIX,
     MAX_NODE_OUTPUT_CHARS,
     NodeExecutors,
@@ -587,10 +587,10 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
         interpolated first), while the chosen ``set`` comes from the already
         interpolated ``params`` so its values may carry ``$ref``s. No case
         matches → ``default`` (validate_def requires a default whenever there
-        are cases). Used inside a foreach body to map the current element
-        (e.g. an account) to a chosen proxy id / browser id for downstream steps.
+        are cases). Picks between branches for one run — per-element iteration is
+        the outer fan-out (one run per account), not a graph node.
         """
-        from agent.workflow import eval_predicate
+        from agent.workflow_schema import eval_predicate
 
         cases_raw = node.get("cases") or []
         cases_val = params.get("cases") or []

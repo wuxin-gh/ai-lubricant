@@ -52,38 +52,48 @@ from .notify_dispatch import (
 
 # Event type → human title. Drives both the in-app notification title and the
 # IM push body header. Kept here (not in notify_dispatch._EVENT_TITLES) so the
-# new typed catalogue is the single source for the core domain.
+# new typed catalogue is the single source for the core domain. 与
+# notify_service.NOTIFY_EVENT_TYPES 对齐：只收录真有发射点的事件。
 _EVENT_TITLES = {
-    # account
-    "account.frozen": "账号已冻结",
-    "account.unfrozen": "账号已解冻",
-    "account.created": "账号新增",
-    "account.init_failed": "账号初始化失败",
-    "account.logged_out": "账号已退登",
-    # channel
+    # ── 供应商账号 ──
+    "account.frozen": "供应商账号已冻结",
+    "account.credential_invalid": "供应商账号凭证已失效",
+    "account.quota_exhausted": "供应商账号额度已用尽",
+    "account.created": "供应商账号新增",
+    "account.init_failed": "供应商账号初始化失败",
+    "account.logged_out": "供应商账号已退登",
+    # ── 供应商 ──
     "channel.frozen": "渠道已冻结",
     "channel.created": "渠道已创建",
-    # api key
+    # ── 模型（自动拉取）──
+    "model.added": "模型已新增",
+    "model.removed": "模型已下线",
+    # ── 密钥 ──
     "api_key.created": "密钥已创建",
     "api_key.modified": "密钥已修改",
     "api_key.usage_threshold": "密钥用量已达阈值",
-    # model / node / security
-    "model.new": "发现新模型",
-    "node.new_version": "节点有新版本",
+    # ── 节点 ──
     "node.online": "节点已上线",
+    # ── 版本发布 ──
+    "node.new_version": "节点有新版本",
+    "server.new_version": "服务端有新版本",
+    "mobile.new_version": "移动端有新版本",
+    "device_control.new_version": "设备控制有新版本",
+    # ── iOS 设备与签名 ──
+    "ios.wda.auto_renew_failed": "iOS 签名自动续期失败",
+    "ios.wda.apple_session_expired": "Apple ID 会话已过期",
+    # ── 市场 ──
+    "marketplace.publish_failed": "市场发布失败",
+    # ── 安全 ──
     "security.warning": "安全告警",
-    # system
+    # ── 系统 ──
     "log.cleanup_done": "日志清理完成",
     "log.cleanup_failed": "日志清理失败",
-    # task (user-side)
+    # ── 任务（用户侧）──
     "task.created": "任务已创建",
     "task.ended": "任务已结束",
-    "task.failed": "任务失败",
-    "task.paused": "任务暂停",
-    "task.idle": "任务停留",
-    "task.deleted": "任务已删除",
-    "task.scheduled_failed": "定时任务异常",
-    # ddns
+    "task.paused": "任务已暂停",
+    # ── 域名解析 ──
     "ddns.changed": "DDNS 解析变更",
     "ddns.failed": "DDNS 同步失败",
 }
@@ -715,6 +725,36 @@ def emit_notification_background(*args: Any, **kwargs: Any) -> None:
     """Fire-and-forget :func:`emit_notification` for hook sites that must not block."""
     try:
         task = asyncio.ensure_future(emit_notification(*args, **kwargs))
+        _PENDING_BG.add(task)
+        task.add_done_callback(_PENDING_BG.discard)
+    except RuntimeError:
+        logger.debug("[notify] no running loop; skipped")
+
+
+async def emit_supplier_event(event_type: str, provider_name: str, **kwargs: Any) -> None:
+    """供应商事件双投递：平台一份（管理端铃铛）+ 渠道 owner 一份（用户控制台铃铛）。
+
+    这类事件（账号凭证失效/额度耗尽、模型增删）两端都要能配订阅（目录里
+    ``owner_scope='both'``），所以产生侧同时发两条 outbox：
+    - ``owner_type='platform'``：管理端通知中心 + webhook；
+    - ``owner_type='user', owner_id=渠道 owner_user_id``：用户控制台通知中心 + App 推送。
+    渠道无归属（管理员建/历史行 owner_user_id 为空）时只发平台那条，不报错。
+    """
+    await emit_notification(event_type, owner_type="platform", **kwargs)
+    try:
+        from db import PostgresClient
+
+        owner = await PostgresClient.get_provider_owner_user_id(provider_name)
+    except Exception:  # noqa: BLE001 — owner 查询失败不影响平台那条
+        owner = None
+    if owner:
+        await emit_notification(event_type, owner_type="user", owner_id=owner, **kwargs)
+
+
+def emit_supplier_event_background(event_type: str, provider_name: str, **kwargs: Any) -> None:
+    """Fire-and-forget :func:`emit_supplier_event`。无运行 loop 时静默跳过。"""
+    try:
+        task = asyncio.ensure_future(emit_supplier_event(event_type, provider_name, **kwargs))
         _PENDING_BG.add(task)
         task.add_done_callback(_PENDING_BG.discard)
     except RuntimeError:

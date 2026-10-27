@@ -66,6 +66,7 @@
 | `AGENT_COMPOSE_BASE_URL` | `agent_compose_base_url` | 数据 | 否 | `http://127.0.0.1:8003` | 数据面→控制面地址 |
 | `AGENT_COMPOSE_TIMEOUT` | `agent_compose_timeout` | 数据 | 否 | 30 | 控制面调用超时秒数 |
 | `AGENT_COMPOSE_NODE_SERVER_ENABLED` | `node_server_enabled` | 控制 | 否 | true | 控制服务开关 |
+| `NODE_SERVER_SUPERVISE` | — | 数据 | 否 | true | **控制面托管开关**。`true`（默认）= main 在自身 lifespan 里把 `python -m node_server` 作为子进程拉起并监管（崩溃指数退避重启，见仓库根 `node_server_supervisor.py`），部署/重启只需处理 main 一个引擎。`false` = main 不拉起，控制面由部署方自行启动（两进程手工部署的逃生门：systemd 过渡期 / 分离拓扑）。设 false 时请自行保证 `NODE_CONTROL_PORT` 与控制面实际监听一致 |
 | `NODE_CONTROL_HOST` | `node_control_host` | 控制 | 否 | `0.0.0.0` | 控制服务监听地址 |
 | `NODE_CONTROL_PORT` | `node_control_port` | 控制 | 否 | 8003 | 控制服务监听端口 |
 | `AGENT_COMPOSE_AGENT_IMAGE` | `agent_compose_agent_image` | 控制 | 否 | `ai-lubricant-node:local` | 节点 agent 镜像 |

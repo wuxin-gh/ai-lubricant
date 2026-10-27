@@ -98,3 +98,61 @@ graphify-out/
 .claude_chapter4.md
 .claude_async_call_scan.py
 .vite/
+
+# ── 2026-10-27 清理：scratch / 探针 / 误产物（可重建，不入库不上传）──
+.tmp_*
+.probe_*
+probe_*.py
+_run_wf.py
+_verify_*.py
+_pg_code_backup.py
+_headpkg/
+# 根目录散落 scratch（逆向/签名/UI 探针残骸）
+*.rs
+!nodes/**/*.rs
+s.html
+s.txt
+shot-*.png
+*-docs-check.png
+kb_e2e_result.txt
+tmp_refresh_probe.txt
+portal_bundle.js
+spike-src*.tgz
+spike-work/
+unamesim/
+# 其他项目混入的档案（非本仓产物）
+.agent.md
+.traecli.md
+.todo-state-reconcile.md
+.tsc*.txt
+# 第三方/外部大目录（本地参考用，不入库）
+opik/
+grai/
+poc-flow-editor/
+devimages/
+.venv-dsh/
+.dsh-home/
+.dsh-extract/
+.deveco_ref/
+workspace/
+# 含凭据/密钥，永不入库
+_creds.json
+backup/
+selfIdentity.plist
+# 根目录误跑的 npm 产物（前端在 user-frontend/ 子模块）
+/package.json
+/package-lock.json
+/node_modules/
+.run_wf.py
+_probe_result.json
+_repro.txt
+_tmp_find.py
+head_ns.py
+hns_tmp/
+rendered-install.sh
+docker-install.sh
+*.bak
+ios-device-proxy/harness/*.exe
+agent_service_v2/temp/
+agent_service_v2/attachments/
+agent_service_v2/data/

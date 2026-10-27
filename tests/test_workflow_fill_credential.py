@@ -21,7 +21,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.workflow import WorkflowContext, node_params
+from agent.workflow_schema import WorkflowContext, node_params
 from agent.workflow_exec import WorkflowStepExecutors
 
 

@@ -54,7 +54,7 @@ you more, it just cuts off further from the top.
 5. To go to another page within the same task/site, prefer clicking an in-page link / element (via `web(operation="execute")`) over directly opening a URL (`web(operation="navigate")`). Directly opening a new URL tears down the chat panel's page context; clicking keeps the page session and referrer intact. Use direct navigation only when no in-page link exists.
 6. Keep JavaScript small and reversible. After an action, inspect the returned result/page change before issuing the next action.
 7. Browser services are detected dynamically by their browser capability labels/primitives; do not assume a service name.
-8. `read_page` with no `tab` remains usable without a browser MCP. Every other operation — and `read_page` with a `tab` — requires a configured browser-class MCP. If unavailable, the tool returns `browser_mcp_not_configured`; ask the user to bind a CDP-capable MCP.
+8. `read_page` with no `tab` remains usable without a browser. The browser is already bound to this conversation — for everything else (`execute`/`tabs`/`navigate`/`screenshot`/`fill_credential` …) just call the `web` operation you need. If a call returns `browser_mcp_not_configured`, ask the user to bind a CDP-capable MCP and retry.
 
 ## Login and credential fill
 
@@ -237,5 +237,5 @@ After a successful, reusable browser workflow has been verified, call `start_lon
 
 ## Limitations
 
-- All browser operations other than a plain-HTTP `read_page` are unavailable when no browser-class MCP is bound; the tool returns `browser_mcp_not_configured`.
 - Plain-HTTP `read_page` does not execute JavaScript or access authenticated browser state.
+- All browser operations route through the browser bound to this conversation; a call only returns `browser_mcp_not_configured` when the conversation genuinely has no browser attached.
