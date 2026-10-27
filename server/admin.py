@@ -3834,232 +3834,34 @@ async def _validate_model_groups(groups: dict):
         _validate_model_group_schemes(group, group_name)
 
 
-def _routing_scoring_criteria() -> list[dict]:
-    """构建选路评分标准清单：每条准则一组 (x=具体数据, y=得分/因子) 曲线 + 实时值。
+@router.get("/routing-scoring-matrix")
+async def get_routing_scoring_matrix(
+    provider: str | None = None,
+    model: str | None = None,
+    strategy: str = "intelligent",
+    input_tokens: int = 200,
+    token: str = Header(None, alias="Authorization"),
+):
+    """选路评分矩阵：行=渠道+账号+模型候选，列=各评分项+实际评分+选中概率，供密钥页表格展示。
 
-    曲线全部由 ModelClientPool 上的真实常量/纯函数推导（不复制公式数值），
-    后端调整常量后此接口自动跟随，前端图表无需改动。
-
-    返回条目结构：
-      key          准则键
-      name         展示名
-      group        additive（加性权重）| multiplicative（乘性因子）
-      weight       加性权重（仅 additive 有）
-      x_label/y_label  轴标签
-      points       [{x, y}]，x 为具体数据（如 ttft 毫秒 / 错误率 / 窗口 token）
-      current      实时值（跨渠道聚合，无数据为 null）
-      description  一句话说明
+    - provider / model：按渠道 / 模型筛选（都为空则全量）。
+    - strategy：intelligent（默认）或 fast_intelligent，决定用哪套权重。
+    - input_tokens：模拟的输入 token 数，决定输入窗口亲和与窗口过滤口径。
     """
-    P = ModelClientPool
-
-    def series(xs, fn):
-        return [{"x": x, "y": round(float(fn(x)), 4)} for x in xs]
-
-    # —— 速度分（相对排名曲线：ttft_min/本渠道 ewma，最快=1.0，下限 0.1）——
-    speed_points = series(
-        [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0],
-        lambda ratio: min(1.0, max(0.1, 1.0 / ratio)),
-    )
-    # 实时值：各渠道 ttft ewma 相对候选集最快的分数均值
-    ewmas = [
-        float(s.get("ttft_ewma_ms"))
-        for s in P._channel_scores.values()
-        if s.get("ttft_ewma_ms") and float(s["ttft_ewma_ms"]) > 0
-    ]
-    speed_current = round(min(1.0, max(0.1, min(ewmas) / max(ewmas))), 4) if len(ewmas) >= 2 else None
-
-    # —— 错误率分（账号级：1-error_rate，窗口随全局水位缩短）——
-    error_points = series(
-        [0.0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0],
-        lambda rate: max(0.0, 1.0 - rate),
-    )
-    err_rates = [
-        1.0 - float(s.get("error_rate", 0.0) or 0.0)
-        for s in P._channel_scores.values()
-        if s.get("recent_requests")
-    ]
-    error_current = round(sum(err_rates) / len(err_rates), 4) if err_rates else None
-
-    # —— 余额分（balance/threshold → 1.0 封顶）——
-    balance_points = series(
-        [0, 0.25, 0.5, 1.0, 2.0, 4.0],
-        lambda ratio: min(1.0, max(0.0, ratio)),
-    )
-
-    # —— 优先级分 1/(1+priority) ——
-    priority_points = series(
-        [0, 1, 2, 3, 5, 10],
-        lambda p: 1.0 / (1 + max(0, p)),
-    )
-
-    # —— 权重分 weight/100 ——
-    weight_points = series(
-        [0, 25, 50, 75, 100, 150],
-        lambda w: min(1.0, max(0.0, w / 100)),
-    )
-
-    # —— 账号频率惩罚（线性滑窗：软上限后每多 1 次 -0.15，封底 0.3）——
-    soft_cap = P.PICK_SOFT_CAP
-    freq_xs = list(range(0, soft_cap + 6))
-    frequency_points = series(
-        freq_xs,
-        lambda n: 1.0 if n <= soft_cap else max(0.3, 1.0 - (n - soft_cap) * 0.15),
-    )
-    frequency_current = None
-
-    # —— 渠道频率惩罚（指数：(0.55)^(n-4)，封底 0.10）——
-    thr = P.PROVIDER_PICK_THRESHOLD
-    provider_freq_points = series(
-        list(range(0, thr + 5)),
-        lambda n: 1.0 if n < thr else max(P.PROVIDER_PICK_FLOOR, P.PROVIDER_PICK_DECAY_BASE ** (n - thr + 1)),
-    )
-
-    # —— 连续成功让权（streak 超过 grace 后 ×0.8，封底 0.3）——
-    grace = P.CONSECUTIVE_SUCCESS_GRACE
-    rotation_points = series(
-        list(range(0, grace + 8)),
-        lambda n: 1.0 if n <= grace else max(P.CONSECUTIVE_SUCCESS_FLOOR, P.CONSECUTIVE_SUCCESS_DECAY ** (n - grace)),
-    )
-
-    # —— 绝对慢兜底（阈值前 1.0，超阈值罚 0.5）——
-    slow_points = series(
-        [1000, 5000, 10000, 20000, P.ABSOLUTE_SLOW_THRESHOLD_MS, 60000, 120000],
-        lambda ms: P.ABSOLUTE_SLOW_PENALTY if ms > P.ABSOLUTE_SLOW_THRESHOLD_MS else 1.0,
-    )
-
-    # —— 短期成功率偏好（有失败样本时按成功率线性映射 [0.6, 1.2]）——
-    short_success_points = series(
-        [0.0, 0.25, 0.5, 0.75, 1.0],
-        lambda rate: P.SHORT_TERM_SUCCESS_FLOOR
-        + (P.SHORT_TERM_SUCCESS_BOOST - P.SHORT_TERM_SUCCESS_FLOOR) * rate,
-    )
-
-    # —— 输入窗口亲和（新）：小输入时窗口越小加成越高，1M 归零 ——
-    sample_input = 100  # 图示取样输入（tokens），小于 INPUT_WINDOW_SMALL_THRESHOLD
-    input_window_points = series(
-        [4096, 8192, 32768, 131072, 262144, 524288, P.INPUT_WINDOW_REFERENCE],
-        lambda win: P._input_window_factor(sample_input, win),
-    )
-    input_window_current = round(P._input_window_factor(sample_input, 8192), 4)
-
-    # —— 乘性中性参考（无明确曲线的因子只报阈值说明）——
-    def flat(points_y=1.0):
-        return [{"x": 0, "y": points_y}, {"x": 1, "y": points_y}]
-
-    return [
-        {
-            "key": "speed", "name": "速度分（TTFT 相对排名）", "group": "additive", "weight": 0.20,
-            "x_label": "本渠道 TTFT / 最快渠道 TTFT（倍数）", "y_label": "得分",
-            "points": speed_points, "current": speed_current,
-            "description": "首 token 越快得分越高（相对池内最快渠道），无数据给中性基线。",
-        },
-        {
-            "key": "error", "name": "错误率分", "group": "additive", "weight": 0.25,
-            "x_label": "账号近期错误率", "y_label": "得分",
-            "points": error_points, "current": error_current,
-            "description": "滑窗内失败占比越高得分越低；连续失败指数衰减（×0.8^n）；窗口随全局错误水位缩短。",
-        },
-        {
-            "key": "balance", "name": "余额分", "group": "additive", "weight": 0.15,
-            "x_label": "余额 / 余额阈值（倍数）", "y_label": "得分",
-            "points": balance_points, "current": None,
-            "description": "余额达到阈值即满分；低于阈值按比例衰减。",
-        },
-        {
-            "key": "priority", "name": "优先级分", "group": "additive", "weight": 0.25,
-            "x_label": "账号优先级（数字越大越靠后）", "y_label": "得分",
-            "points": priority_points, "current": None,
-            "description": "priority=0 满分，数字越大分数越低（1/(1+priority)）。",
-        },
-        {
-            "key": "weight", "name": "权重分", "group": "additive", "weight": 0.15,
-            "x_label": "账号权重", "y_label": "得分",
-            "points": weight_points, "current": None,
-            "description": "账号权重 / 100，封顶 1.0。",
-        },
-        {
-            "key": "quota", "name": "配额余量因子", "group": "multiplicative", "weight": None,
-            "x_label": "日剩余额度", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "按剩余日额度/模型日额度给 0.5~2.0 的乘性因子；额度耗尽直接 0 分（不可选）。",
-        },
-        {
-            "key": "headroom", "name": "并发余量因子", "group": "multiplicative", "weight": None,
-            "x_label": "RPM/TPM/并发剩余占比", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "RPM/TPM/并发任一触线直接 0 分；否则按剩余占比给 0.5~1.5 因子。",
-        },
-        {
-            "key": "frequency", "name": "账号频率惩罚", "group": "multiplicative", "weight": None,
-            "x_label": f"3 分钟窗口内被选中次数（软上限 {soft_cap}）", "y_label": "因子",
-            "points": frequency_points, "current": frequency_current,
-            "description": "短窗口内被选中过多线性降权（每多 1 次 -0.15，封底 0.3），打破单账号粘性。",
-        },
-        {
-            "key": "provider_frequency", "name": "渠道频率惩罚", "group": "multiplicative", "weight": None,
-            "x_label": f"3 分钟窗口内渠道命中次数（阈值 {thr}）", "y_label": "因子",
-            "points": provider_freq_points, "current": None,
-            "description": "渠道被高频命中后指数降权 (0.55)^n，封底 0.10，防多账号轮转绕过账号级惩罚。",
-        },
-        {
-            "key": "success_rotation", "name": "连续成功让权", "group": "multiplicative", "weight": None,
-            "x_label": f"连续成功次数（宽限 {grace}）", "y_label": "因子",
-            "points": rotation_points, "current": None,
-            "description": "成功 streak 超过宽限后每次 ×0.8（封底 0.3），主动把流量让给其它健康渠道；失败即清零。",
-        },
-        {
-            "key": "absolute_slow", "name": "绝对慢兜底", "group": "multiplicative", "weight": None,
-            "x_label": "渠道 TTFT / 账号中位耗时（毫秒）", "y_label": "因子",
-            "points": slow_points, "current": None,
-            "description": f"超过 {P.ABSOLUTE_SLOW_THRESHOLD_MS // 1000}s 即重罚 ×{P.ABSOLUTE_SLOW_PENALTY}，兜底极端慢渠道。",
-        },
-        {
-            "key": "short_term_success", "name": "短期成功率偏好", "group": "multiplicative", "weight": None,
-            "x_label": "4 分钟窗口成功率（有失败样本时）", "y_label": "因子",
-            "points": short_success_points, "current": None,
-            "description": "报错后短期内按窗口成功率在 0.6~1.2 间导向高成功率账号。",
-        },
-        {
-            "key": "input_window", "name": "输入窗口亲和", "group": "multiplicative", "weight": None,
-            "x_label": "模型/渠道输入窗口（tokens）", "y_label": "因子",
-            "points": input_window_points, "current": input_window_current,
-            "description": (
-                f"预估输入 < {P.INPUT_WINDOW_SMALL_THRESHOLD} tokens 时优先选输入窗口小的模型+渠道："
-                f"窗口越小加成越高（封顶 +{int(P.INPUT_WINDOW_BOOST_MAX * 100)}%），≥1M 无加成，窗口未知保持中性。"
-            ),
-        },
-        {
-            "key": "reuse", "name": "会话/模型亲和", "group": "multiplicative", "weight": None,
-            "x_label": "—", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "同一 session 或同上游模型 10 分钟内成功过 → ×1.3 升权（封顶 1.2），提升 prompt cache 命中。",
-        },
-        {
-            "key": "reliability", "name": "日级可靠性", "group": "multiplicative", "weight": None,
-            "x_label": "当天成功率（样本 ≥5）", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "Redis 日级成功/失败计数按成功率降权（封底 0.2），样本不足给中性 1.0。",
-        },
-        {
-            "key": "volume_error", "name": "高流量错误抑制", "group": "multiplicative", "weight": None,
-            "x_label": "Key RPM 阶梯 × 渠道/账号错误率", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "API Key 流量越高（30/120/300 RPM 阶梯），对近期报错的渠道/账号抑制越狠（封底 0.2）。",
-        },
-        {
-            "key": "global_stress", "name": "全平台避险", "group": "multiplicative", "weight": None,
-            "x_label": "全局连续失败次数", "y_label": "因子",
-            "points": flat(), "current": None,
-            "description": "全局连续报错达 2 次进入避险：按各渠道近期成功率拉开分数，导向成功率高的渠道。",
-        },
-    ]
-
-
-@router.get("/routing-scoring-criteria")
-async def get_routing_scoring_criteria(token: str = Header(None, alias="Authorization")):
-    """选路评分标准：每条准则的 (x=具体数据, y=得分) 曲线 + 实时值，供密钥页弹窗展示。"""
     await _require_admin(token)
-    return {"criteria": _routing_scoring_criteria()}
+    if strategy not in ("intelligent", "fast_intelligent"):
+        strategy = "intelligent"
+    try:
+        input_token_estimate = max(0, int(input_tokens))
+    except (TypeError, ValueError):
+        input_token_estimate = 200
+    data = await ModelClientPool.preview_scoring_matrix(
+        provider=provider or None,
+        model=model or None,
+        strategy=strategy,
+        input_token_estimate=input_token_estimate,
+    )
+    return data
 
 
 @router.get("/model-routing")

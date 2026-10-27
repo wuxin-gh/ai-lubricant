@@ -540,6 +540,111 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
             raise RuntimeError("run_session: no enabled agent available")
         return int(row["id"])
 
+    # ── task（WorkTask 操作节点，docs/refactor/03-workflow.md §3.4）────────────
+    # 连接点：工作流层 → 任务层。建任务 → 派会话 → 可选等状态（人工门=in_review）。
+    # 只调 user_platform/service_work_task.py 的公开接口，不改那个文件（A2 领地）。
+
+    async def run_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """Create a WorkTask, optionally dispatch it, and optionally wait for a
+        target status.
+
+        Params:
+        - ``type`` / ``title`` / ``description``: the task template (title may
+          carry ``{$ref}`` templates resolved by the engine).
+        - ``assignee_type``: member | agent | squad; ``assignee_id`` the
+          member/agent/squad id.
+        - ``dispatch``: whether to trigger the assignee (default: dispatch when
+          an assignee is present — ``member`` assignees just own the follow-up,
+          ``agent`` spawns a session, ``squad`` wakes the leader).
+        - ``wait_for``: optional status to wait for before the node completes
+          (``in_review`` = the human review gate; empty = fire-and-forget).
+        - ``wait_timeout_s``: cap on the wait (default 3600).
+        """
+        from user_platform.service_work_task import WorkTaskService, TaskError
+
+        title = str(params.get("title") or "").strip()
+        if not title:
+            raise RuntimeError("task node: title is required")
+        assignee_type = str(params.get("assignee_type") or "").strip().lower()
+        assignee_id = str(params.get("assignee_id") or "").strip()
+        wait_for = str(params.get("wait_for") or "").strip().lower()
+        dispatch = params.get("dispatch")
+        dispatch = True if dispatch is None else bool(dispatch)
+        wait_timeout_s = float(params.get("wait_timeout_s") or 3600)
+        poll_interval_s = float(params.get("poll_interval_s") or 5.0)
+
+        service = WorkTaskService()
+        owner = str(self._owner) if self._owner else ""
+        if not owner:
+            raise RuntimeError("task node: workflow run has no owner (user_id) to create the task under")
+        try:
+            task = await service.create(
+                user_id=owner,
+                title=title,
+                description=str(params.get("description") or "") or None,
+                project_id=str(params.get("project_id") or "") or None,
+                priority=int(params.get("priority") or 2),
+                assignee_type=assignee_type or None,
+                assignee_id=assignee_id or None,
+                labels=params.get("labels") if isinstance(params.get("labels"), list) else None,
+            )
+        except TaskError as exc:
+            raise RuntimeError(f"task node: create failed: {exc}") from exc
+
+        task_id = str(task.get("id") or "")
+        dispatch_note = ""
+        if dispatch and assignee_type:
+            # 派发语义：agent→起会话、squad→leader 路由、member→仅归属。
+            # create 已带 assignee；「派发已有任务」的 service 接口（dispatch_existing）
+            # 由任务层（A2）落地中——接口就绪则调，未就绪落 pending 不崩（任务本体
+            # 已创建，人可手动推进），不让缺接口炸掉整条工作流。
+            dispatch_fn = getattr(service, "dispatch_existing", None)
+            if dispatch_fn is None:
+                dispatch_note = "dispatch_pending (service_not_implemented)"
+            else:
+                try:
+                    sub = await dispatch_fn(user_id=owner, task_id=task_id)
+                    dispatch_note = sub.get("action") or ""
+                except NotImplementedError:
+                    dispatch_note = "dispatch_pending (service_not_implemented)"
+                except TaskError as exc:
+                    dispatch_note = f"dispatch_failed: {exc}"
+
+        waited = ""
+        if wait_for:
+            reached = await self._wait_task_status(service, owner, task_id, wait_for, wait_timeout_s, poll_interval_s)
+            waited = wait_for if reached else ""
+            if not reached:
+                raise RuntimeError(
+                    f"task node: task {task_id} did not reach {wait_for!r} within {wait_timeout_s}s"
+                )
+
+        return {
+            "task_id": task_id,
+            "code": task.get("code") or "",
+            "status": task.get("status") or "",
+            "dispatched": dispatch_note,
+            "waited_for": waited,
+        }
+
+    async def _wait_task_status(
+        self, service: Any, owner: str, task_id: str, target: str, timeout_s: float, poll_interval_s: float = 5.0
+    ) -> bool:
+        """Poll the task until it reaches ``target`` (人工门语义：轮询而非长连)。
+
+        5s 间隔轮询——工作流层的等待不需要实时性，轮询避免给任务层加事件订阅负担。
+        """
+        deadline = asyncio.get_event_loop().time() + timeout_s
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                task = await service.get(user_id=owner, task_id=task_id)
+            except Exception:  # noqa: BLE001 — 读失败按未达处理，下一轮再试
+                task = None
+            if task and str(task.get("status") or "").lower() == target:
+                return True
+            await asyncio.sleep(poll_interval_s)
+        return False
+
     # ── cache ─────────────────────────────────────────────────────────────────
 
     async def run_cache(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:

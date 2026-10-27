@@ -5782,6 +5782,210 @@ class ModelClientPool:
             "frozen": False,
         }
 
+    # 评分矩阵列定义（key → 标签/分组/权重），供 admin 预览端点与前端表格共用。
+    # additive 项加权求和成基分；multiplicative 因子连乘；最后 ×billing/reliability 得实际评分。
+    SCORING_MATRIX_COLUMNS = [
+        {"key": "weight_score", "label": "权重分", "group": "additive", "weight": 0.15,
+         "description": "账号权重 / 100，封顶 1.0。"},
+        {"key": "priority_score", "label": "优先级分", "group": "additive", "weight": 0.25,
+         "description": "priority=0 满分，数字越大分数越低（1/(1+priority)）。"},
+        {"key": "speed_score", "label": "速度分", "group": "additive", "weight": 0.20,
+         "description": "首 token 相对池内最快渠道的速度排名（最快=1.0，慢的按比例衰减，下限 0.1）。"},
+        {"key": "error_score", "label": "错误率分", "group": "additive", "weight": 0.25,
+         "description": "账号近期错误率：1-错误率，再乘连续失败指数衰减（×0.8^n）。"},
+        {"key": "balance_score", "label": "余额分", "group": "additive", "weight": 0.15,
+         "description": "余额 / 余额阈值，达阈值满分；无余额数据给 1.0。"},
+        {"key": "quota_score", "label": "配额因子", "group": "multiplicative", "weight": None,
+         "description": "按剩余日额度/模型日额度给 0.5~2.0 因子；额度耗尽直接 0 分。"},
+        {"key": "headroom_score", "label": "余量因子", "group": "multiplicative", "weight": None,
+         "description": "RPM/TPM/并发任一触线直接 0 分；否则按剩余占比给 0.5~1.5 因子。"},
+        {"key": "frequency_score", "label": "频率惩罚", "group": "multiplicative", "weight": None,
+         "description": "3 分钟内账号/渠道被选中过多降权（账号线性、渠道指数），打破粘性。"},
+        {"key": "success_rotation_score", "label": "连续成功让权", "group": "multiplicative", "weight": None,
+         "description": "成功 streak 超过宽限后每次 ×0.8（封底 0.3），主动把流量让给其它健康渠道。"},
+        {"key": "absolute_slow_score", "label": "绝对慢兜底", "group": "multiplicative", "weight": None,
+         "description": "渠道 TTFT / 账号中位耗时超 30s 即重罚 ×0.5，兜底极端慢渠道。"},
+        {"key": "short_term_success_score", "label": "短期成功率", "group": "multiplicative", "weight": None,
+         "description": "4 分钟窗口有失败样本时，按成功率在 0.6~1.2 间导向高成功率账号。"},
+        {"key": "short_term_latency_score", "label": "短期响应", "group": "multiplicative", "weight": None,
+         "description": "最近一次成功耗时远超自身中位（×1.8）或超 30s 时短期降权 ×0.6。"},
+        {"key": "reuse_score", "label": "亲和升权", "group": "multiplicative", "weight": None,
+         "description": "同一 session 或同上游模型近期成功过 → ×1.3 升权（封顶 1.2），提升 prompt cache 命中。"},
+        {"key": "upstream_model_score", "label": "上游模型亲和", "group": "multiplicative", "weight": None,
+         "description": "同上游模型 10 分钟内被本账号成功命中 → ×1.3（同账号同模型才有 cache 收益）。"},
+        {"key": "reliability_factor", "label": "日级可靠性", "group": "multiplicative", "weight": None,
+         "description": "Redis 日级成功/失败计数按成功率降权（封底 0.2），样本不足给中性 1.0。"},
+        {"key": "volume_error_factor", "label": "流量错误抑制", "group": "multiplicative", "weight": None,
+         "description": "API Key 流量越高（30/120/300 RPM 阶梯），对近期报错的渠道/账号抑制越狠（封底 0.2）。"},
+        {"key": "global_stress_score", "label": "全平台避险", "group": "multiplicative", "weight": None,
+         "description": "全局连续报错达 2 次进入避险：按各渠道近期成功率拉开分数，导向成功率高的渠道。"},
+        {"key": "input_window_factor", "label": "输入窗口亲和", "group": "multiplicative", "weight": None,
+         "description": f"输入 < {INPUT_WINDOW_SMALL_THRESHOLD} tokens 时窗口越小的模型+渠道加成越高（封顶 +{int(INPUT_WINDOW_BOOST_MAX * 100)}%），≥1M 无加成，窗口未知中性。"},
+    ]
+
+    @classmethod
+    async def preview_scoring_matrix(
+        cls,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        strategy: str = "intelligent",
+        input_token_estimate: int = 200,
+        max_rows: int = 2000,
+    ) -> dict:
+        """选路评分矩阵预览：行 = (渠道+账号+模型) 候选，列 = 各评分项 + 实际评分 + 选中概率。
+
+        直接复用真实评分器（_intelligent_score / _fast_intelligent_score）与实时统计
+        （_channel_scores / 账号 _stats / 日级可靠性），因此每行就是「此刻发这个请求时该
+        候选的真实得分」。会话亲和 / 上游模型亲和按无 session 口径（中性 1.0）；
+        计费偏好按无 messages 口径（中性 1.0）。input_token_estimate 决定输入窗口亲和与
+        窗口过滤口径；provider / model 传值时只预览该渠道 / 该模型。
+        """
+        snapshot = model_catalog.current_snapshot()
+        by_id = getattr(snapshot, "metadata", None) or {}
+        groups_by_id = getattr(snapshot, "group_metadata", None) or {}
+
+        # 1) 枚举候选（渠道 × 账号 × 模型）
+        raw_rows: list[dict] = []
+        truncated = False
+        for provider_name, pool in cls._provider_pools.items():
+            if provider and provider_name != provider:
+                continue
+            channel = getattr(pool, "channel", None)
+            if channel is None:
+                continue
+            for row in channel.models:
+                model_id = row.get("model_id")
+                if not model_id or (model and model_id != model):
+                    continue
+                # 输入窗口：渠道行 extra_config.max_context_tokens 优先，模型元数据兜底（两处都无 → 0，未知）
+                extra = row.get("extra_config") or {}
+                try:
+                    win = int(extra.get("max_context_tokens") or 0)
+                except (TypeError, ValueError):
+                    win = 0
+                if win <= 0:
+                    meta, _ = cls._metadata_for_model(model_id, by_id, groups_by_id)
+                    try:
+                        win = int(meta.get("max_context_tokens") or 0)
+                    except (TypeError, ValueError):
+                        win = 0
+                for account_client in pool.clients:
+                    if len(raw_rows) >= max_rows:
+                        truncated = True
+                        break
+                    raw_rows.append({
+                        "provider_name": provider_name,
+                        "account_client": account_client,
+                        "routed_model": model_id,
+                        "input_window_tokens": win,
+                    })
+                if truncated:
+                    break
+            if truncated:
+                break
+
+        if not raw_rows:
+            return {
+                "columns": cls.SCORING_MATRIX_COLUMNS,
+                "rows": [],
+                "channels": [],
+                "truncated": False,
+                "strategy": strategy,
+                "input_token_estimate": input_token_estimate,
+            }
+
+        # 2) 候选集级输入（相对速度基准 + 日级可靠性），与真实选路同口径
+        ttft_min = cls._candidate_ttft_min(raw_rows)
+        reliability = await cls._candidate_reliability(raw_rows)
+
+        # 3) 逐候选真实评分
+        score_fn = cls._fast_intelligent_score if strategy == "fast_intelligent" else cls._intelligent_score
+        out_rows: list[dict] = []
+        total = 0.0
+        for r in raw_rows:
+            provider_name = r["provider_name"]
+            account_client = r["account_client"]
+            model_id = r["routed_model"]
+            win = r["input_window_tokens"]
+            rel = reliability.get((provider_name, account_client.username), 1.0)
+            info = score_fn(
+                provider_name, account_client, model_id, None, rel, ttft_min,
+                None, 0.0, input_token_estimate, win,
+            )
+            blocked = bool(info.get("frozen"))
+            score = float(info.get("score", 0.0) or 0.0)
+            if not blocked:
+                total += max(0.0, score)
+            try:
+                state_val = account_client.state().value
+            except Exception:
+                state_val = ""
+            out_rows.append({
+                "provider": provider_name,
+                "account": account_client.username,
+                "model": model_id,
+                "input_window_tokens": win,
+                "state": state_val,
+                "blocked": blocked,
+                "factors": {c["key"]: info.get(c["key"]) for c in cls.SCORING_MATRIX_COLUMNS},
+                "final_score": round(score, 4),
+            })
+
+        for row in out_rows:
+            row["probability"] = (
+                round(max(0.0, row["final_score"]) / total, 4) if total > 0 else 0.0
+            )
+
+        # 4) 渠道级聚合：最高分（与选路 provider 聚合口径一致）+ 各因子均值 + 渠道概率
+        by_channel: dict[str, dict] = {}
+        for row in out_rows:
+            agg = by_channel.setdefault(row["provider"], {
+                "provider": row["provider"],
+                "accounts": set(),
+                "models": set(),
+                "candidates": 0,
+                "max_score": 0.0,
+                "factor_sum": {},
+                "factor_n": {},
+            })
+            agg["accounts"].add(row["account"])
+            agg["models"].add(row["model"])
+            agg["candidates"] += 1
+            if not row["blocked"]:
+                agg["max_score"] = max(agg["max_score"], max(0.0, row["final_score"]))
+                for key, val in row["factors"].items():
+                    if val is None:
+                        continue
+                    agg["factor_sum"][key] = agg["factor_sum"].get(key, 0.0) + float(val)
+                    agg["factor_n"][key] = agg["factor_n"].get(key, 0) + 1
+        ch_total = sum(a["max_score"] for a in by_channel.values())
+        channels = []
+        for agg in by_channel.values():
+            factors = {
+                key: round(agg["factor_sum"][key] / agg["factor_n"][key], 4)
+                for key in agg["factor_n"]
+            }
+            channels.append({
+                "provider": agg["provider"],
+                "accounts": len(agg["accounts"]),
+                "models": len(agg["models"]),
+                "candidates": agg["candidates"],
+                "final_score": round(agg["max_score"], 4),
+                "probability": round(agg["max_score"] / ch_total, 4) if ch_total > 0 else 0.0,
+                "factors": factors,
+            })
+        channels.sort(key=lambda x: -x["final_score"])
+
+        return {
+            "columns": cls.SCORING_MATRIX_COLUMNS,
+            "rows": out_rows,
+            "channels": channels,
+            "truncated": truncated,
+            "strategy": strategy,
+            "input_token_estimate": input_token_estimate,
+        }
+
     @classmethod
     def _close_score_random_pick(cls, candidates: list[dict]) -> dict:
         """评分相近时（差距 5% 内）随机选择。"""

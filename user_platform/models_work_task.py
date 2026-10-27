@@ -248,6 +248,7 @@ DDL: tuple[str, ...] = (
         custom_props    JSONB        NOT NULL DEFAULT '{}'::jsonb,
         session_ids     JSONB        NOT NULL DEFAULT '[]'::jsonb,
         duplicate_of_id UUID,
+        version_id      UUID,
         created_by      UUID         NOT NULL,
         confirmed_by    UUID,
         confirmed_at    TIMESTAMPTZ,
@@ -308,6 +309,9 @@ class WorkTask(Model):
     # 会话域建外键耦合，二是会话侧后续会加 issue_id 反查列，两向都有索引即可。
     session_ids = fields.JSONField(default=list)
     duplicate_of_id = fields.UUIDField(null=True)       # 标记为重复时指向原任务
+    # D8 版本容器：本任务所属的版本切片（发布单元）。裸 UUID 无 FK；NULL =
+    # 未挂版本（存量任务/无项目任务）。挂载语义见 service_version。
+    version_id = fields.UUIDField(null=True)
     created_by = fields.UUIDField()
     confirmed_by = fields.UUIDField(null=True)          # 审核通过（in_review → done）的人
     confirmed_at = fields.DatetimeField(null=True)
@@ -326,6 +330,7 @@ class WorkTask(Model):
             ("user_id", "status"),
             ("parent_task_id",),
             ("assignee_type", "assignee_id"),
+            ("version_id",),
         )
 
 

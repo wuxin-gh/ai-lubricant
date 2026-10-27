@@ -116,7 +116,13 @@ def _job_listener(event: JobExecutionEvent) -> None:
 
 async def _fire(def_id: int, trigger_id: str) -> None:
     """One scheduled fire: load the def's latest version + owner, kick a run
-    with **that trigger's** args (启动方式各自带参)."""
+    with **that trigger's** args (启动方式各自带参).
+
+    Autopilot mode decides *what* a fire produces (D14):
+    - ``run-only``（默认）：直接跑图，不建任务；失败不自动重试（APS 的
+      ``max_instances=1`` 已保证同一 trigger 不重叠，避免与下次抢跑）。
+    - ``create-issue``：按 ``autopilot.task`` 模板建一条 WorkTask，走正常任务流。
+    """
     from agent import workflow_service, workflow_store
     from agent.workflow_schema import validate_triggers
 
@@ -133,10 +139,29 @@ async def _fire(def_id: int, trigger_id: str) -> None:
         except ValueError:
             definition = {}
     trigger = next((t for t in validate_triggers(definition or {}) if t["id"] == trigger_id), None)
-    if trigger is None or not trigger["enabled"] or trigger["kind"] != "cron":
+    if trigger is None or not trigger["enabled"] or trigger["kind"] not in ("cron", "once", "event"):
         # Trigger deleted/disabled between fires; reload will unregister it.
         return
-    logger.info("[workflow-scheduler] firing workflow def=%s trigger=%s", def_id, trigger_id)
+    logger.info("[workflow-scheduler] firing workflow def=%s trigger=%s kind=%s",
+                def_id, trigger_id, trigger["kind"])
+
+    mode = _autopilot_mode(definition)
+    if mode == "create-issue":
+        # 建任务走正常流：任务层是独立域（user_platform.service_work_task）。
+        # TODO(A2): service 落地后，这里用 autopilot.task 模板调 create() 并把
+        # 任务的 version_id/assignee 从模板解析出来。当前 service 未实现时降级为
+        # 直接跑图，保证定时不空转（并在日志里明示降级）。
+        try:
+            from user_platform import service_work_task  # noqa: F401
+            created = await _create_issue_and_link(def_row, definition, trigger)
+            if created:
+                logger.info("[workflow-scheduler] create-issue def=%s → task=%s", def_id, created)
+                await _stamp_last_run(def_id)
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[workflow-scheduler] create-issue failed def=%s: %s (fallback to run-only)",
+                           def_id, exc)
+
     try:
         # 无人值守运行以 **def 的 owner** 身份跑（不是 admin）：run_session 挑该
         # owner 的 agent、web 驱动该 owner 的浏览器、MCP 走该 owner 的用户身份 token。
@@ -145,7 +170,7 @@ async def _fire(def_id: int, trigger_id: str) -> None:
             def_id,
             args={},
             version=int(def_row["version"]),
-            trigger=f"cron:{trigger_id}",
+            trigger=f"{trigger['kind']}:{trigger_id}",
             caller=(str(def_row["user_id"]) if def_row.get("user_id") else None),
             cron=str(trigger.get("cron") or ""),
             trigger_id=trigger_id,
@@ -158,6 +183,38 @@ async def _fire(def_id: int, trigger_id: str) -> None:
             await _stamp_last_run(def_id)
         except Exception:  # noqa: BLE001
             pass
+        # 一次性触发器：触发后摘掉 job，避免 APS 的 DateTrigger 残留被 reload 再次命中。
+        if trigger["kind"] == "once":
+            try:
+                _singleton and _singleton._scheduler.remove_job(f"{_WF_JOB_PREFIX}{def_id}-{trigger_id}")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _create_issue_and_link(def_row: dict, definition: dict, trigger: dict) -> int | None:
+    """按 ``autopilot.task`` 模板建 Task（D14 create-issue 模式）。
+
+    :returns: 新建任务的 id（int），或 None（模板缺失/service 未实现）。
+    """
+    block = definition.get("autopilot") if isinstance(definition, dict) else None
+    template = (block or {}).get("task") if isinstance(block, dict) else None
+    if not isinstance(template, dict) or not template:
+        return None
+    from user_platform import service_work_task
+
+    create = getattr(service_work_task, "create", None)
+    if create is None:
+        return None
+    # 模板里的字段原样透传；触发上下文（def/trigger/args）记在 note/refs 上。
+    kwargs = dict(template)
+    kwargs.setdefault("note", "")
+    result = create(**kwargs)
+    if hasattr(result, "__await__"):
+        result = await result
+    # 兼容返回对象 / dict / 裸 id 三种形状。
+    if isinstance(result, dict):
+        return result.get("id")
+    return getattr(result, "id", result)
 
 
 async def _stamp_last_run(def_id: int) -> None:
@@ -180,8 +237,12 @@ async def _compute_next_run(cron: str) -> Any:
         return None
 
 
-def _cron_triggers_of(definition: Any) -> list[dict]:
-    """A definition's enabled cron triggers (best-effort; bad defs schedule nothing)."""
+def _schedulable_triggers_of(definition: Any) -> list[dict]:
+    """A definition's enabled schedulable triggers (cron/once); best-effort.
+
+    ``event`` triggers are declared but never scheduled here — they fire when an
+    external event arrives (see ``fire_event``), so they get no APS job.
+    """
     if isinstance(definition, str):
         try:
             import json
@@ -192,9 +253,32 @@ def _cron_triggers_of(definition: Any) -> list[dict]:
         return []
     try:
         from agent.workflow_schema import validate_triggers
-        return [t for t in validate_triggers(definition) if t["kind"] == "cron" and t["enabled"]]
+        return [
+            t for t in validate_triggers(definition)
+            if t["kind"] in ("cron", "once") and t["enabled"]
+        ]
     except Exception:  # noqa: BLE001 — 校验不过的定义不挂任何 job
         return []
+
+
+#: 兼容旧名（历史上只认 cron）。
+_cron_triggers_of = _schedulable_triggers_of
+
+
+def _autopilot_mode(definition: Any) -> str:
+    """定义里的 autopilot.mode（缺省 run-only）。"""
+    if isinstance(definition, str):
+        try:
+            import json
+            definition = json.loads(definition)
+        except ValueError:
+            return "run-only"
+    if not isinstance(definition, dict):
+        return "run-only"
+    block = definition.get("autopilot")
+    if not isinstance(block, dict):
+        return "run-only"
+    return str(block.get("mode") or "run-only").strip().lower()
 
 
 class WorkflowScheduler:
@@ -240,26 +324,34 @@ class WorkflowScheduler:
                 """
             )
         # Remove jobs whose (def, trigger) no longer exists/enabled.
-        wanted: dict[str, tuple[int, str, str]] = {}
+        wanted: dict[str, tuple[int, str, str, str]] = {}
         for row in rows:
-            for t in _cron_triggers_of(row["definition"]):
+            for t in _schedulable_triggers_of(row["definition"]):
                 job_id = f"{_WF_JOB_PREFIX}{int(row['id'])}-{t['id']}"
-                wanted[job_id] = (int(row["id"]), t["id"], t["cron"])
+                wanted[job_id] = (int(row["id"]), t["id"], t["kind"], t["cron"])
         for job in list(self._scheduler.get_jobs()):
             if not job.id.startswith(_WF_JOB_PREFIX):
                 continue
             if job.id not in wanted:
                 self._scheduler.remove_job(job.id)
-        for job_id, (def_id, trigger_id, cron) in wanted.items():
-            await self._upsert_job(job_id, def_id, trigger_id, cron)
+        for job_id, (def_id, trigger_id, kind, cron) in wanted.items():
+            await self._upsert_job(job_id, def_id, trigger_id, kind, cron)
 
-    async def _upsert_job(self, job_id: str, def_id: int, trigger_id: str, cron: str) -> None:
-        try:
-            trig = build_trigger(cron)
-        except Exception:  # noqa: BLE001
-            logger.warning("[workflow-scheduler] bad cron for def %s trigger %s: %r", def_id, trigger_id, cron)
-            return
-        nxt = await _compute_next_run(cron)
+    async def _upsert_job(self, job_id: str, def_id: int, trigger_id: str,
+                          kind: str = "cron", cron: str = "") -> None:
+        if kind == "once":
+            # 一次性：挂 5 秒后的 DateTrigger（build_trigger 的 once 关键字同语义）；
+            # 触发后 _fire 里显式摘除 job。
+            from datetime import datetime, timedelta
+            trig = DateTrigger(run_date=datetime.now() + timedelta(seconds=5))
+            nxt = trig.run_date
+        else:
+            try:
+                trig = build_trigger(cron)
+            except Exception:  # noqa: BLE001
+                logger.warning("[workflow-scheduler] bad cron for def %s trigger %s: %r", def_id, trigger_id, cron)
+                return
+            nxt = await _compute_next_run(cron)
         self._scheduler.add_job(
             _fire, trigger=trig,
             id=job_id,
@@ -300,11 +392,11 @@ class WorkflowScheduler:
             )
             family_ids = {int(r["id"]) for r in await conn.fetch(_FAMILY_IDS, def_id)}
         family_ids.add(int(def_id))  # 锚点行已被删时也要能清掉它的残留 job
-        wanted: dict[str, tuple[int, str, str]] = {}
+        wanted: dict[str, tuple[int, str, str, str]] = {}
         if latest is not None:
             lid = int(latest["id"])
-            for t in _cron_triggers_of(latest["definition"]):
-                wanted[f"{_WF_JOB_PREFIX}{lid}-{t['id']}"] = (lid, t["id"], t["cron"])
+            for t in _schedulable_triggers_of(latest["definition"]):
+                wanted[f"{_WF_JOB_PREFIX}{lid}-{t['id']}"] = (lid, t["id"], t["kind"], t["cron"])
         for job in list(self._scheduler.get_jobs()):
             if not job.id.startswith(_WF_JOB_PREFIX):
                 continue
@@ -312,8 +404,8 @@ class WorkflowScheduler:
             owner = _job_def_id(job.id)
             if owner in family_ids and job.id not in wanted:
                 self._scheduler.remove_job(job.id)
-        for job_id, (d, tid, cron) in wanted.items():
-            await self._upsert_job(job_id, d, tid, cron)
+        for job_id, (d, tid, kind, cron) in wanted.items():
+            await self._upsert_job(job_id, d, tid, kind, cron)
 
     async def remove(self, def_id: int) -> None:
         """Remove every job of one workflow (deleted / all triggers off) — **家族寻址**：
@@ -337,4 +429,20 @@ class WorkflowScheduler:
                 self._scheduler.remove_job(job.id)
 
 
-__all__ = ["get_workflow_scheduler", "WorkflowScheduler", "build_trigger"]
+async def fire_event(def_id: int, trigger_id: str) -> None:
+    """以外部事件驱动一个 ``kind=event`` 触发器（D14）。
+
+    与 cron/once 共用同一条 :func:`_fire` 分流（run-only 跑图 / create-issue 建
+    任务），只是不经过 APS 调度——调用方（webhook 接收、队列消费者）在事件命中时
+    直接调此函数。`def_id` 取定义任一行 id（家族寻址由 _fire 内部 get_def 处理）。
+    """
+    from agent import workflow_store
+
+    def_row = await workflow_store.get_def(def_id)
+    if def_row is None:
+        return
+    # 拿最新家族 id（触发器校验/分流用定义即可，fire 用 def_id 已经 get_def）。
+    await _fire(int(def_row["id"]), trigger_id)
+
+
+__all__ = ["get_workflow_scheduler", "WorkflowScheduler", "build_trigger", "fire_event"]

@@ -74,6 +74,7 @@ _EXECUTOR_METHODS: dict[str, str] = {
     "cache": "run_cache",
     "http": "run_http",
     "select": "run_select",
+    "task": "run_task",
 }
 
 

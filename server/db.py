@@ -1168,6 +1168,17 @@ class PostgresClient:
             # 的授权 + params 推导（见 agent/mcp_client.resolve_effective_services）。
             # 幂等丢弃历史 mcp_servers 列（存量勾选数据一并作废）。
             await conn.execute("ALTER TABLE agents DROP COLUMN IF EXISTS mcp_servers")
+            # ── D6/D11：指令定义 + Access 三档（Multica 对齐）──
+            # instructions：每次 run 注入编辑器的系统提示词（职责/边界/交付方式），
+            # 与 description（给团队看的一句话，不进 prompt）分离。
+            # access：三档可见性/可用性——only_me（默认，仅 owner）/ entire_workspace
+            # （全工作区可用）/ specific_people（access_members 列出的成员可用）。
+            # owner 制：只有 owner（或系统管理员）可改 Access；跑 agent 受 Access 约束。
+            # 系统管理员（应急 admin Bearer）默认全项目权限，仅用于 /settings 管理。
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS instructions TEXT DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS access VARCHAR(32) DEFAULT 'only_me'")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS access_members JSONB DEFAULT '[]'::jsonb")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_access ON agents(access)")
 
             # ── mcp_services 表 ──
             await conn.execute("""

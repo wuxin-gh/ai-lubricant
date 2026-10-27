@@ -68,6 +68,26 @@ _DOC_VERSION_DDL = """
     )
     """
 
+#: ``mc_kb_review_flag`` 建表 DDL——下游产物溯源 + 失效传播（09-knowledge.md §3.5）。
+#: 下游产物（用例/需求/其它文档）基于某 KB 文档的某「已发布版本」生成时写一行溯源
+#: （target=下游产物，source=KB 文档版本，state=ok）。该 KB 文档发布新版
+#: （current_version_id 推进）时，旧版对应的溯源行被 UPDATE 成 ``review_needed``
+#: （「待复核」）——只标记，不自动改下游。来源记录仅作溯源，不参与检索读取。
+_REVIEW_FLAG_DDL = """
+    CREATE TABLE IF NOT EXISTS mc_kb_review_flag (
+        id                UUID PRIMARY KEY,
+        kb_id             UUID NOT NULL,
+        source_doc_id     UUID NOT NULL,
+        source_version_id UUID,
+        target_type       VARCHAR(64) NOT NULL,
+        target_id         VARCHAR(128) NOT NULL,
+        state             VARCHAR(32) NOT NULL DEFAULT 'ok',
+        reason            TEXT,
+        created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """
+
 DDL = [
     """
     CREATE TABLE IF NOT EXISTS mc_kb (
@@ -113,6 +133,7 @@ DDL = [
         text        TEXT,
         folder_id   UUID,
         status      VARCHAR(16) NOT NULL DEFAULT 'draft',
+        current_version_id UUID,
         version     INTEGER NOT NULL DEFAULT 1,
         created_by  UUID,
         created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -136,6 +157,7 @@ DDL = [
     )
     """,
     _DOC_VERSION_DDL,
+    _REVIEW_FLAG_DDL,
 ]
 
 #: 索引在 Tortoise Model 的 Meta.indexes 与建表后单独 execute 里给出（避免 DDL 里
@@ -146,6 +168,9 @@ _INDEX_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_kb_source_kb ON mc_kb_source (kb_id);",
     # 版本快照：按 doc 取最近版本（列表 + 恢复都走这条）。DESC 让「最新 N 条」免排序。
     "CREATE INDEX IF NOT EXISTS idx_kb_doc_version_doc ON mc_kb_doc_version (doc_id, version DESC);",
+    # 溯源/待复核：按源文档查下游产物（失效传播 UPDATE 走这条）；按 target 查来源（读取用）。
+    "CREATE INDEX IF NOT EXISTS idx_kb_review_flag_source ON mc_kb_review_flag (source_doc_id, state);",
+    "CREATE INDEX IF NOT EXISTS idx_kb_review_flag_target ON mc_kb_review_flag (target_type, target_id);",
 ]
 
 #: Tortoise ``generate_schemas(safe=True)`` 只建表不补列，而 ``embedding``/``tokens``
@@ -158,6 +183,9 @@ _ADD_COLUMN_SQL = [
     "ALTER TABLE mc_kb ADD COLUMN IF NOT EXISTS embedding_dim INTEGER;",
     "ALTER TABLE mc_kb ADD COLUMN IF NOT EXISTS embedding_api_key_id INTEGER;",
     "ALTER TABLE mc_kb DROP COLUMN IF EXISTS embedding_api_key;",  # 明文列废弃，改用 api_keys.id 引用
+    # 草稿→发布双态：current_version_id 指向当前「已发布」快照（mc_kb_doc_version.id）。
+    # NULL = 从未发布（草稿）。发布动作写它；失效传播按它判断旧版溯源行是否标待复核。
+    "ALTER TABLE mc_kb_doc ADD COLUMN IF NOT EXISTS current_version_id UUID;",
 ]
 
 
@@ -218,6 +246,7 @@ class KbDoc(Model):
     text = fields.TextField(null=True)
     folder_id = fields.UUIDField(null=True)
     status = fields.CharField(max_length=16, default="draft")
+    current_version_id = fields.UUIDField(null=True)
     version = fields.IntField(default=1)
     created_by = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
@@ -272,6 +301,31 @@ class KbDocVersion(Model):
         indexes = (("doc_id",),)
 
 
+class KbReviewFlag(Model):
+    """下游产物溯源行（09-knowledge.md §3.5 失效传播）。
+
+    下游产物（用例/需求/其它文档）基于某 KB 文档的「已发布版本」生成时落一行：
+    ``state='ok'`` + ``source_version_id`` = 当时的当前版本。该 KB 文档发布新版
+    （:func:`kb.service.publish_doc` 推进 ``current_version_id``）时，旧版对应的
+    行被 UPDATE 成 ``state='review_needed'``——只标记，不自动改下游。
+    """
+
+    id = fields.UUIDField(pk=True)
+    kb_id = fields.UUIDField()
+    source_doc_id = fields.UUIDField()
+    source_version_id = fields.UUIDField(null=True)
+    target_type = fields.CharField(max_length=64)
+    target_id = fields.CharField(max_length=128)
+    state = fields.CharField(max_length=32, default="ok")
+    reason = fields.TextField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_kb_review_flag"
+        indexes = (("source_doc_id",), ("target_type", "target_id"))
+
+
 # ---------------------------------------------------------------------------
 # asyncpg-only 部署建表（照 knowledge/models.py 的双轨）
 # ---------------------------------------------------------------------------
@@ -288,16 +342,17 @@ async def create_tables_via_pg(pool=None) -> None:
 
 
 async def ensure_kb_columns(conn) -> list[str]:
-    """补 Tortoise 建表缺的 ``mc_kb_chunk`` 两列 + 索引 + 版本快照表。幂等、失败不阻断 boot。
+    """补 Tortoise 建表缺的 ``mc_kb_chunk`` 两列 + 索引 + 版本快照表 + 溯源表。幂等、失败不阻断 boot。
 
     ``conn`` 是 Tortoise 连接（``Tortoise.get_connection("user_platform")``）。
     必须在 ``generate_schemas`` 之后调用（表已存在才能 ``ADD COLUMN``）；表不存在
     时的异常交给调用方 try/except 兜底（与 generation 域样板一致）。
 
     ``mc_kb_doc_version`` 在 wiki-design.md §4 定义；P0 只建不暴露，放这里随 kb 全量
-    迁移一起 IF NOT EXISTS 建，老库也会补上。
+    迁移一起 IF NOT EXISTS 建，老库也会补上。``mc_kb_review_flag``（失效传播溯源）
+    与 ``mc_kb_doc.current_version_id`` 列（草稿→发布双态）同批补，IF NOT EXISTS 幂等。
     """
-    executed: list[str] = [_DOC_VERSION_DDL] + _ADD_COLUMN_SQL + _INDEX_SQL
+    executed: list[str] = [_DOC_VERSION_DDL, _REVIEW_FLAG_DDL] + _ADD_COLUMN_SQL + _INDEX_SQL
     for stmt in executed:
         await conn.execute_script(stmt)
     return executed
@@ -309,6 +364,7 @@ __all__ = [
     "KbDoc",
     "KbChunk",
     "KbDocVersion",
+    "KbReviewFlag",
     "DDL",
     "KB_EMBEDDING_DIM",
     "SOURCE_KINDS",

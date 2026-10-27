@@ -32,11 +32,20 @@ MODEL_MODULES = [
     "user_platform.models_carrier",
     "user_platform.models_squad",
     "user_platform.models_work_task",
-    # The node ledger (mc_ac_nodes / mc_ac_node_sessions) is owned by the
-    # separate node control service (``node_server.store``) and is deliberately
-    # NOT registered here: the data process must not create or migrate it.
+    "user_platform.models_collab",
+    "user_platform.models_version",
+    # D1 并入：节点账本（mc_ac_nodes / mc_ac_node_sessions）原本由独立控制面进程
+    # （``python -m node_server``）自己 Tortoise.init 持有；控制面并入本进程后改为
+    # 同一次 init 注册——独立 app label（node_server）+ 独立连接别名，保持
+    # generate_schemas/additive-columns 的口径与独立进程时一致。
 ]
 APP_LABEL = "user_platform"
+
+# node_server 的 Tortoise app：仅注册其 store 模型；default_connection 复用
+# user_platform 的 PG 连接（同库），连接别名保持 node_server 以兼容其
+# store/service 里 get_connection("node_server") 的调用点。
+NODE_APP_LABEL = "node_server"
+NODE_MODEL_MODULES = ["node_server.store"]
 
 # AI 测试平台模型（design §14.1：测试是本服务内的独立能力域，共用 PG/Redis/通知
 # 基础设施，但模型独立 app label——FK 引用走 "testing_platform.X"，与 user_platform
@@ -73,6 +82,14 @@ _TORTOISE_CONFIG = {
         # （如 defects.issue_id 指 mc_project_issues 不做 FK 关联）。
         TESTING_APP_LABEL: {
             "models": TESTING_MODEL_MODULES,
+            "default_connection": "user_platform",
+        },
+        # D1：节点账本 app。控制面并入本进程后与主服务共用同一次 Tortoise.init；
+        # 独立 label + 独立连接别名（node_server）保持其 store/service 的
+        # get_connection("node_server") 调用不变。表由 node_server 自己的
+        # ensure-additive-columns + generate_schemas(safe) 在并入启动序列里建。
+        NODE_APP_LABEL: {
+            "models": NODE_MODEL_MODULES,
             "default_connection": "user_platform",
         },
     },
@@ -163,6 +180,7 @@ async def init_database() -> None:
         for _stmt in getattr(_gen_models, "DDL", ()):
             await conn.execute_script(_stmt)
         await _gen_models.ensure_question_columns(conn)
+        await _gen_models.ensure_testpoint_version_column(conn)
         logger.info("[user-platform] generation schema ready (DDL indexes + question columns)")
     except Exception:
         logger.exception("[user-platform] generation schema migration skipped")
@@ -189,6 +207,17 @@ async def init_database() -> None:
             logger.info("[user-platform] task staging columns added: {}", added)
     except Exception:
         logger.exception("[user-platform] task staging column migration skipped")
+    # 版本容器（D8）：mc_tasks/mc_work_task 的 version_id 列裸 PG 补列。
+    try:
+        from tortoise import Tortoise as _TV
+
+        from user_platform.models_version import ensure_version_columns
+
+        added = await ensure_version_columns(_TV.get_connection("user_platform"))
+        if added:
+            logger.info("[user-platform] version columns added: {}", added)
+    except Exception:
+        logger.exception("[user-platform] version columns migration skipped")
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -670,6 +699,16 @@ async def _migrate_task_bootstrap() -> None:
         """
     )
     logger.debug("[user-platform] task bootstrap migration ready")
+
+    # D5 会话合并：issue_id 索引（任务详情页反查执行记录）
+    await conn.execute_script(
+        """
+        CREATE INDEX IF NOT EXISTS idx_mc_tasks_issue_id
+            ON mc_tasks(issue_id)
+            WHERE issue_id IS NOT NULL;
+        """
+    )
+    logger.debug("[user-platform] added issue_id index on mc_tasks")
 
 
 async def _migrate_tunnel_runtime() -> None:

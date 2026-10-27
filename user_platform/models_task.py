@@ -115,10 +115,17 @@ class Task(Model):
     last_active_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
     completed_at = fields.DatetimeField(null=True)
+    # D5 会话合并：本会话（Run）所属的 WorkTask（mc_work_task）。裸 UUID 无 FK
+    # （与表内其他逻辑引用同口径）；NULL = 未挂任务的自由会话。任务详情页按
+    # issue_id 反查执行记录；WorkTask 侧的 session_ids 是它的反向镜像（由
+    # taskflow 在派发/回写时双写，读侧以各自列为准）。
+    issue_id = fields.UUIDField(null=True)
+    # D8 版本容器：本会话所属的版本切片（发布单元）。裸 UUID 无 FK；NULL = 未挂版本。
+    version_id = fields.UUIDField(null=True)
 
     class Meta:
         table = "mc_tasks"
-        indexes = (("user_id",), ("status",), ("created_at",))
+        indexes = (("user_id",), ("status",), ("created_at",), ("version_id",))
 
 
 class ProjectTask(Model):

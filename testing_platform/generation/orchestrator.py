@@ -359,6 +359,7 @@ async def confirm_testpoints(
             project_id=run.project_id,
             code=code,
             requirement_id=_as_uuid(payload.get("requirement_id")) if payload.get("requirement_id") else None,
+            version_id=_as_uuid(payload.get("version_id")) if payload.get("version_id") else None,
             title=str(payload.get("title") or "")[:512],
             trigger=payload.get("trigger"),
             sample_data=payload.get("sample_data"),

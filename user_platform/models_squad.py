@@ -14,8 +14,14 @@ Squad 语义：把任务 assign 给 squad 时，leader agent 收到并决定派�
 
 字段口径：
 * ``project_id``：squad 归属的项目（裸 UUID，无 FK，与本仓惯例一致）。
+* ``owner_user_id``：小队负责人（用户 UUID）。语义对齐 Multica 的 owner ——
+  有权改 leader / 成员 / 指引的人。默认取创建人（``created_by``），可迁移。
+* ``instructions``：leader 路由时注入的系统指引（Multica Squad 的「指引」）。
+  与 ``description``（给团队看的介绍，不进 prompt）分离：description 展示用，
+  instructions 在 assign 给 squad 时拼进 leader 的 run brief。
 * ``leader_agent_id``：指向 ``agents.id``（平台 agents 表，SERIAL int）。
-  leader 必须是 ``members`` 里 type=agent 的一员，校验在 service 层（TODO）。
+  **leader 必须是 ``members`` 里 type=agent 的一员**（见
+  :func:`validate_leader_in_members`，service 层硬校验）。
 * ``members``：``[{type: "member"|"agent", id: str}]``。member 的 id 是用户
   UUID 字符串；agent 的 id 是 agents 表整数 id 的字符串形式（JSONB 统一存
   string，避免两种类型混在一个列里）。
@@ -27,10 +33,12 @@ from tortoise.models import Model
 
 __all__ = [
     "DDL",
+    "ADDITIVE_COLUMNS",
     "SQUAD_MEMBER_TYPES",
     "SQUAD_MEMBER_TYPE_MEMBER",
     "SQUAD_MEMBER_TYPE_AGENT",
     "normalize_members",
+    "validate_leader_in_members",
     "Squad",
     "create_tables_via_pg",
 ]
@@ -63,6 +71,31 @@ def normalize_members(raw: object) -> list[dict[str, str]]:
     return out
 
 
+def validate_leader_in_members(members: list[dict[str, str]] | object, leader_agent_id: int) -> bool:
+    """leader 必须是 ``members`` 里 type=agent 的一员。
+
+    JSONB 里 agent 成员的 ``id`` 存成字符串，这里把字符串解析回 int 比对。
+    不允许 leader 不在组里 —— 否则 ``assign_to_squad`` 派不出路由，是死循环根因。
+    """
+    try:
+        lid = int(leader_agent_id)
+    except (TypeError, ValueError):
+        return False
+    if lid <= 0:
+        return False
+    for m in members if isinstance(members, list) else []:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("type") or "").strip().lower() != SQUAD_MEMBER_TYPE_AGENT:
+            continue
+        try:
+            if int(m.get("id") or 0) == lid:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 # --------------------------------------------------------------------------
 # Raw DDL（PostgresClient.pool 部署用；与模型列一一对应，全 IF NOT EXISTS 幂等）
 # --------------------------------------------------------------------------
@@ -74,6 +107,8 @@ DDL: tuple[str, ...] = (
         project_id       UUID         NOT NULL,
         name             VARCHAR(255) NOT NULL,
         description      TEXT,
+        instructions     TEXT,
+        owner_user_id    UUID,
         leader_agent_id  INTEGER      NOT NULL,
         members          JSONB        NOT NULL DEFAULT '[]'::jsonb,
         enabled          BOOLEAN      NOT NULL DEFAULT TRUE,
@@ -87,6 +122,13 @@ DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_squad_leader  ON mc_squad(leader_agent_id)",
 )
 
+#: 幂等补列（存量表已由本框架批次建过、缺 instructions/owner_user_id）。
+#: 与 ``user_platform/database.py::_ensure_additive_columns`` 同手法。
+ADDITIVE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("instructions", "TEXT"),
+    ("owner_user_id", "UUID"),
+)
+
 
 class Squad(Model):
     """小队 —— ``mc_squad``。一行 = 一个 agent+成员分组，leader 是其中一个 agent。"""
@@ -95,7 +137,9 @@ class Squad(Model):
     code = fields.CharField(max_length=32)          # SQD-xxxx（项目内发号）
     project_id = fields.UUIDField()                 # 归属项目（裸 UUID，无 FK）
     name = fields.CharField(max_length=255)
-    description = fields.TextField(null=True)
+    description = fields.TextField(null=True)       # 介绍（给团队看，不进 prompt）
+    instructions = fields.TextField(null=True)      # 指引（leader 路由时注入 run brief）
+    owner_user_id = fields.UUIDField(null=True)     # 负责人（默认= created_by）
     leader_agent_id = fields.IntField()             # → agents.id（SERIAL int）
     members = fields.JSONField(default=list)        # [{type: member|agent, id: str}]
     enabled = fields.BooleanField(default=True)     # 生命周期闸门（对齐环境 enabled 惯例）

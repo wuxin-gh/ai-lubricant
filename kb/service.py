@@ -34,8 +34,17 @@ DEFAULT_TOP_K = 8
 DEFAULT_CHUNK_CHARS = 800  # 结构感知分块的目标字符数；标题边界优先切。
 DEFAULT_CHUNK_OVERLAP = 120
 
-# mc_kb_doc.status —— 文档生命周期（人读面）。chunk 闸门 candidate|confirmed 在 models。
-DOC_STATUSES = ("draft", "active", "archived")
+# mc_kb_doc.status —— 文档生命周期（人读面）。
+# draft（草稿，未发布，对下游 agent 不可见，其 chunk 不进检索池）
+# published（已发布=产物，chunk 直进 confirmed，下游读当前已发布版本）
+# active 保留为兼容别名（≈ published 语义，旧数据迁移用）；archived 归档。
+# 发布 = 人审通过：草稿→快照落库→status=published→current_version_id 更新→
+# chunk 直进 confirmed（不再过 candidate 闸）。草稿绝不进 confirmed（硬约束）。
+DOC_STATUSES = ("draft", "published", "active", "archived")
+#: 发布态集合（检索池只读这些 status 的 doc 的 chunk）。active 算兼容发布态。
+PUBLISHED_STATUSES = ("published", "active")
+#: 「待复核」标记：当前版本推进 → 溯源旧版的下游产物被标此态（仅标记，不自动改下游）。
+REVIEW_NEEDED = "review_needed"
 
 
 # ── 分块 ────────────────────────────────────────────────────────
@@ -365,27 +374,35 @@ async def search(kb_id: str, q: str, *, top_k: int = DEFAULT_TOP_K) -> list[dict
         raise RuntimeError("embedding 返回空向量")
     q_vec = vecs[0]
     async with pool.acquire() as conn:
-        # FTS 路：ts_rank_cd 排序，取 top_k*2 候选。
+        # 只读「已发布文档」的 confirmed chunk——双保险：
+        # 1) chunk.status='confirmed'（发布动作升的）；
+        # 2) 所属 doc.status 属于发布态（防历史遗留的 draft doc 带 confirmed chunk）。
+        # 草稿文档的 chunk 恒 candidate（create/update 硬约束），本就不会命中。
+        _pub = PUBLISHED_STATUSES
         fts_rows = await conn.fetch(
-            """
-            SELECT id, doc_id, chunk_index, text,
-                   ts_rank_cd(tokens, plainto_tsquery('simple', $2)) AS score
-            FROM mc_kb_chunk
-            WHERE kb_id = $1 AND status = 'confirmed' AND tokens @@ plainto_tsquery('simple', $2)
+            f"""
+            SELECT c.id, c.doc_id, c.chunk_index, c.text,
+                   ts_rank_cd(c.tokens, plainto_tsquery('simple', $2)) AS score
+            FROM mc_kb_chunk c
+            JOIN mc_kb_doc d ON d.id = c.doc_id
+            WHERE c.kb_id = $1 AND c.status = 'confirmed' AND d.status = ANY($4::text[])
+              AND c.tokens @@ plainto_tsquery('simple', $2)
             ORDER BY score DESC LIMIT $3
             """,
-            kb_id, q, top_k * 2,
+            kb_id, q, top_k * 2, list(_pub),
         )
         # 向量路：float[] 无 pgvector 算子 → 拉回候选在 numpy 算余弦。
         # spike 量级（几百~几千 chunk）可接受；上 pgvector 后换内联 SQL（`<=>` /
         # HNSW 索引），此分支退场。
         vec_rows = await conn.fetch(
-            """
-            SELECT id, doc_id, chunk_index, text, embedding
-            FROM mc_kb_chunk
-            WHERE kb_id = $1 AND status = 'confirmed' AND embedding IS NOT NULL
+            f"""
+            SELECT c.id, c.doc_id, c.chunk_index, c.text, c.embedding
+            FROM mc_kb_chunk c
+            JOIN mc_kb_doc d ON d.id = c.doc_id
+            WHERE c.kb_id = $1 AND c.status = 'confirmed' AND d.status = ANY($2::text[])
+              AND c.embedding IS NOT NULL
             """,
-            kb_id,
+            kb_id, list(_pub),
         )
     scored_vec: list[tuple[float, Any]] = []
     if vec_rows:
@@ -493,6 +510,7 @@ def _doc_summary(r) -> dict:
         "title": r["title"],
         "folder_id": str(r["folder_id"]) if r.get("folder_id") else None,
         "status": r["status"],
+        "current_version_id": str(r["current_version_id"]) if r.get("current_version_id") else None,
         "text_length": r.get("text_length"),
         "chunk_count": int(r.get("chunk_count") or 0),
         "candidate_count": int(r.get("candidate_count") or 0),
@@ -547,7 +565,7 @@ def _doc_version_summary(r) -> dict:
 
 
 _DOC_LIST_SELECT = """
-    SELECT d.id, d.kb_id, d.source_id, d.title, d.folder_id, d.status, d.version,
+    SELECT d.id, d.kb_id, d.source_id, d.title, d.folder_id, d.status, d.current_version_id, d.version,
            d.created_at, d.updated_at,
            length(coalesce(d.text, '')) AS text_length,
            (SELECT count(*) FROM mc_kb_chunk c WHERE c.doc_id = d.id) AS chunk_count,
@@ -567,9 +585,14 @@ async def create_doc(
     folder_id: str | None = None,
     source_id: str | None = None,
     created_by: str | None = None,
-    chunk_status: str = "confirmed",
+    chunk_status: str = "candidate",
 ) -> dict:
-    """写 ``mc_kb_doc`` 一行；有文本则直接分块入库（人工入口默认 confirmed）。
+    """写 ``mc_kb_doc`` 一行；有文本则直接分块入库。
+
+    **草稿硬约束**：``status='draft'``（默认）时 chunk 一律 ``candidate``——
+    草稿对下游 agent 不可见、不进检索池，与调用方传的 ``chunk_status`` 无关。
+    只有发布态（published/active）才允许 chunk 直进 ``confirmed``。这让"写草稿页
+    → 检索不召回 → 发布 → 检索召回"成为可能（见 :func:`publish_doc`）。
 
     返回 ``{doc 字段..., chunks, ingest_error?}``。**embedding 未配置等摄入失败
     不回滚文档行**——文档是人读面（先落住），``ingest_error`` 带回给调用方提示，
@@ -577,8 +600,10 @@ async def create_doc(
     """
     if status not in DOC_STATUSES:
         status = "draft"
-    if chunk_status not in CHUNK_STATUSES:
-        chunk_status = "confirmed"
+    # 硬约束：草稿绝不进 confirmed。发布态才允许 confirmed。
+    eff_chunk_status = "candidate" if status == "draft" else chunk_status
+    if eff_chunk_status not in CHUNK_STATUSES:
+        eff_chunk_status = "candidate"
     if text is None and content is not None:
         # 建文档带了 Tiptap content 没带 text → 投影派生（与 update 同口径，
         # 建出来即可检索）；text 显式给了就尊重调用方（docx 解析的 text 更准）。
@@ -597,7 +622,7 @@ async def create_doc(
         )
         doc_id = str(row["id"])
     chunks, ingest_error = await _ingest_quiet(kb_id, doc_id, text or "", source_id=source_id,
-                                               status=chunk_status)
+                                               status=eff_chunk_status)
     doc = await get_doc(doc_id)
     doc["chunks"] = chunks
     if ingest_error:
@@ -628,7 +653,7 @@ async def get_doc(doc_id: str, *, with_text: bool = True) -> dict | None:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT d.id, d.kb_id, d.source_id, d.title, d.content, d.text, d.folder_id, d.status,"
-            "       d.version, d.created_at, d.updated_at,"
+            "       d.current_version_id, d.version, d.created_at, d.updated_at,"
             "       length(coalesce(d.text, '')) AS text_length,"
             "       (SELECT count(*) FROM mc_kb_chunk c WHERE c.doc_id = d.id) AS chunk_count,"
             "       (SELECT count(*) FROM mc_kb_chunk c WHERE c.doc_id = d.id AND c.status = 'candidate') AS candidate_count,"
@@ -690,7 +715,7 @@ async def update_doc(
     content: dict | None = None,
     status: str | None = None,
     folder_id: str | None = None,
-    chunk_status: str = "confirmed",
+    chunk_status: str = "candidate",
     created_by: str | None = None,
 ) -> dict:
     """改文档（wiki-design.md §4「保存→检索同步」核心链路）。
@@ -698,12 +723,15 @@ async def update_doc(
     * **content 权威、text 投影**：给了 ``content``（Tiptap JSON）就以
       :func:`tiptap_json_to_text` 派生 text（显式传的 ``text`` 被忽略——两路都收
       只是兼容旧纯文本入口）；只给 ``text`` 则按纯文本保存（content 不动）。
+    * **草稿硬约束**：``status='draft'`` 时 chunk 一律 ``candidate``（草稿不进
+      confirmed/不进检索池）；发布态才允许 chunk 直进 confirmed。这把旧默认
+      ``confirmed`` 改成 ``candidate``——草稿页面保存不再污染检索池，发布时
+      :func:`publish_doc` 把 chunk 升 confirmed。
     * **哈希不变不重嵌入**：``_text_hash(new) == _text_hash(old)`` 时只 UPDATE
       元数据（title/status/folder_id…），不碰 chunk、不 bump version、不落快照。
     * **哈希变了才重嵌入**：``_ingest_quiet(replace=True)`` 先删该 doc 旧 chunk
       再分块+嵌入+写新（embedding 失败在删之前抛出 → 旧 chunk 保留，页面可用性
-      优先于检索新鲜度）；同时 ``version`` +1 并落一条 ``mc_kb_doc_version`` 快照
-      （人工保存链路 chunk 默认 ``confirmed``，同 create 口径）。
+      优先于检索新鲜度）；同时 ``version`` +1 并落一条 ``mc_kb_doc_version`` 快照。
 
     返回更新后的文档（带 chunks/ingest_error）。
     """
@@ -719,12 +747,23 @@ async def update_doc(
 
     async with pool.acquire() as conn:
         old = await conn.fetchrow(
-            "SELECT id, kb_id, text, content, title, version FROM mc_kb_doc WHERE id = $1", doc_id
+            "SELECT id, kb_id, text, content, title, version, status FROM mc_kb_doc WHERE id = $1", doc_id
         )
         if old is None:
             raise LookupError(f"文档不存在: {doc_id}")
         kb_id = str(old["kb_id"])
+        # 草稿硬约束：当前是草稿（或要改成草稿）→ chunk 必须 candidate。
+        old_status = (old["status"] if "status" in old.keys() else None) or "draft"
+        final_status = status if status is not None else old_status
+        if final_status == "draft":
+            chunk_status = "candidate"
+        # 已发布文档一旦改内容 → 降回草稿（编辑使「当前已发布」失效）；
+        # current_version_id 留作「最近一次发布」指针，供 publish 做失效传播比对。
         text_changed = new_text is not None and _text_hash(new_text) != _text_hash(old["text"])
+        if text_changed and final_status == "published":
+            final_status = "draft"
+            chunk_status = "candidate"
+            status = "draft"
         sets: list[str] = ["updated_at = now()"]
         args: list[Any] = []
         if title is not None:
@@ -846,7 +885,7 @@ async def get_doc_version(doc_id: str, version: int) -> dict | None:
 
 
 async def restore_doc_version(
-    doc_id: str, version: int, *, chunk_status: str = "confirmed",
+    doc_id: str, version: int, *, chunk_status: str = "candidate",
     created_by: str | None = None,
 ) -> dict:
     """恢复到某版本 = 用该快照 content 走一遍保存链路（生成**新** version 快照）。
@@ -878,6 +917,183 @@ async def restore_doc_version(
         chunk_status=chunk_status,
         created_by=created_by,
     )
+
+
+# ── 发布：草稿→发布→产物（09-knowledge.md §3）──────────────────────
+async def publish_doc(doc_id: str, *, created_by: str | None = None) -> dict:
+    """发布文档 = 人审通过。
+
+    动作链：
+    1. 落一条「当前内容」的版本快照（若该 version 已有快照则复用，不重复建）。
+    2. ``status → published`` + ``current_version_id → 新快照 id``。
+    3. **chunk 直进 confirmed**（不再过 candidate 闸）——把该 doc 现有 candidate
+       chunk 升 confirmed；若有需要，也重嵌入确保 confirmed chunk 与当前 text 同步。
+    4. **失效传播**：旧 ``current_version_id``（若有）对应的溯源行（下游产物基于
+       旧版生成的）UPDATE 成 ``state='review_needed'``——只标记，不自动改下游。
+
+    返回更新后的文档（含 version/current_version_id/published_version）。
+    """
+    pool = _pool()
+    async with pool.acquire() as conn:
+        old = await conn.fetchrow(
+            "SELECT id, kb_id, title, content, text, version, status, current_version_id "
+            "FROM mc_kb_doc WHERE id = $1",
+            doc_id,
+        )
+        if old is None:
+            raise LookupError(f"文档不存在: {doc_id}")
+        kb_id = str(old["kb_id"])
+        cur_version = int(old["version"] or 1)
+        # 1. 复用或落当前版本快照
+        existing = await conn.fetchrow(
+            "SELECT id FROM mc_kb_doc_version WHERE doc_id = $1 AND version = $2",
+            doc_id, cur_version,
+        )
+        if existing is not None:
+            snap_id = existing["id"]
+        else:
+            row = await conn.fetchrow(
+                "INSERT INTO mc_kb_doc_version (id, doc_id, kb_id, version, title, content, text, created_by, created_at) "
+                "VALUES (gen_random_uuid(), $1, $2, $3, $4, $5::jsonb, $6, $7, now()) RETURNING id",
+                doc_id, kb_id, cur_version,
+                old["title"], _json_for_db(_json_obj(old["content"])),
+                old["text"], created_by,
+            )
+            snap_id = row["id"]
+        prev_version_id = old["current_version_id"]
+        # 2. status → published + current_version_id → 快照 id
+        await conn.execute(
+            "UPDATE mc_kb_doc SET status = 'published', current_version_id = $2, updated_at = now() "
+            "WHERE id = $1",
+            doc_id, snap_id,
+        )
+        # 3. chunk 升 confirmed（candidate → confirmed）。草稿→发布闸门：发布即人审。
+        #    不重新分块（chunk 内容与 text 同步由 update_doc 保证）；只升状态。
+        await conn.execute(
+            "UPDATE mc_kb_chunk SET status = 'confirmed', updated_at = now() "
+            "WHERE doc_id = $1",
+            doc_id,
+        )
+        # 4. 失效传播：旧版溯源行标待复核（仅当旧 current_version_id 与新不同）。
+        flagged = 0
+        if prev_version_id is not None and str(prev_version_id) != str(snap_id):
+            flagged = await conn.fetchval(
+                "WITH aff AS (UPDATE mc_kb_review_flag SET state = $3, updated_at = now() "
+                "WHERE source_doc_id = $1 AND source_version_id <> $2 AND state = 'ok' "
+                "RETURNING 1) SELECT count(*) FROM aff",
+                doc_id, snap_id, REVIEW_NEEDED,
+            )
+    doc = await get_doc(doc_id)
+    doc["current_version_id"] = str(snap_id) if snap_id else None
+    doc["published_version"] = cur_version
+    doc["review_flagged"] = int(flagged or 0)
+    return doc
+
+
+async def unpublish_doc(doc_id: str) -> dict:
+    """撤回发布：``status → draft`` + ``current_version_id`` 置空。
+
+    chunk 不动（保持 confirmed 直到下次编辑把 chunk 降回 candidate，见 update_doc 草稿硬约束）。
+    主要给"打回再改"流程用——草稿态对下游 agent 不可见（检索只读 published 的 confirmed chunk）。
+    """
+    pool = _pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE mc_kb_doc SET status = 'draft', current_version_id = NULL, updated_at = now() "
+            "WHERE id = $1 RETURNING id",
+            doc_id,
+        )
+        if row is None:
+            raise LookupError(f"文档不存在: {doc_id}")
+    return await get_doc(doc_id)
+
+
+# ── 下游溯源 + 失效传播（09-knowledge.md §3.5）────────────────────
+async def record_trace(
+    *, kb_id: str, source_doc_id: str, source_version_id: str | None,
+    target_type: str, target_id: str, reason: str | None = None,
+) -> dict:
+    """下游产物生成时记录溯源行（state='ok'）。
+
+    下游域（用例生成/需求分析/其它 wiki 引用等）在产物生成时调本方法落溯源，便于
+    KB 文档发布新版时被标"待复核"。``source_version_id`` 取当时的 ``current_version_id``
+    （发布态）；若源文档未发布（草稿，无 current_version_id），传 NULL——溯源仍记，
+    但不参与失效传播（草稿本就不该被下游消费，留 NULL 标识）。
+    """
+    pool = _pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO mc_kb_review_flag (id, kb_id, source_doc_id, source_version_id, "
+            "target_type, target_id, state, reason, created_at, updated_at) "
+            "VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'ok', $6, now(), now()) RETURNING id",
+            kb_id, source_doc_id, source_version_id, target_type, target_id, reason,
+        )
+    return {"id": str(row["id"]), "state": "ok"}
+
+
+async def list_review_needed(
+    *, kb_id: str | None = None, source_doc_id: str | None = None,
+    target_type: str | None = None, limit: int = 100, offset: int = 0,
+) -> dict:
+    """列「待复核」溯源行（state='review_needed'）——下游产物的"过时提醒"列表。
+
+    给下游域/UI 用：按 KB / 源文档 / 目标类型过滤，看哪些下游产物是基于旧版 KB 生成的、
+    需要人工复核。来源记录仅作溯源，``state`` 是失效传播的唯一标记。
+    """
+    pool = _pool()
+    where = ["f.state = 'review_needed'"]
+    args: list[Any] = []
+    if kb_id:
+        args.append(kb_id); where.append(f"f.kb_id = ${len(args)}")
+    if source_doc_id:
+        args.append(source_doc_id); where.append(f"f.source_doc_id = ${len(args)}")
+    if target_type:
+        args.append(target_type); where.append(f"f.target_type = ${len(args)}")
+    where_sql = " AND ".join(where)
+    limit = max(1, min(int(limit or 100), 500))
+    offset = max(0, int(offset or 0))
+    args.extend([limit, offset])
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT f.id, f.kb_id, f.source_doc_id, f.source_version_id, f.target_type, "
+            f"       f.target_id, f.state, f.reason, f.created_at, f.updated_at, "
+            f"       d.title AS source_doc_title "
+            f"FROM mc_kb_review_flag f LEFT JOIN mc_kb_doc d ON d.id = f.source_doc_id "
+            f"WHERE {where_sql} ORDER BY f.updated_at DESC LIMIT ${len(args) - 1} OFFSET ${len(args)}",
+            *args,
+        )
+        total = await conn.fetchval(
+            f"SELECT count(*) FROM mc_kb_review_flag f WHERE {where_sql}", *args[:-2]
+        )
+    items = [
+        {
+            "id": str(r["id"]), "kb_id": str(r["kb_id"]),
+            "source_doc_id": str(r["source_doc_id"]),
+            "source_version_id": str(r["source_version_id"]) if r["source_version_id"] else None,
+            "source_doc_title": r["source_doc_title"],
+            "target_type": r["target_type"], "target_id": r["target_id"],
+            "state": r["state"], "reason": r["reason"],
+            "created_at": r["created_at"], "updated_at": r["updated_at"],
+        }
+        for r in rows
+    ]
+    return {"items": items, "total": int(total or 0)}
+
+
+async def resolve_trace(trace_id: str, *, state: str = "ok", reason: str | None = None) -> dict:
+    """人工处置溯源行：复核完成回 ``ok``，或显式标记 ``review_needed``/``dismissed``。"""
+    if state not in ("ok", "review_needed", "dismissed"):
+        raise ValueError(f"state={state!r} 不在允许集合")
+    pool = _pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE mc_kb_review_flag SET state = $2, reason = $3, updated_at = now() "
+            "WHERE id = $1 RETURNING id, state",
+            trace_id, state, reason,
+        )
+    if row is None:
+        raise LookupError(f"溯源行不存在: {trace_id}")
+    return {"id": str(row["id"]), "state": row["state"]}
 
 
 # ── chunk 审核闸门（candidate → confirmed / 驳回删除）────────────
@@ -1051,7 +1267,10 @@ def _folder_document(folder: Any) -> dict:
 __all__ = ["chunk_text", "embed_for_kb", "ingest_doc", "search",
            "tiptap_json_to_text",
            "create_doc", "get_doc", "list_docs", "update_doc", "delete_doc",
+           "publish_doc", "unpublish_doc",
+           "record_trace", "list_review_needed", "resolve_trace",
            "list_doc_versions", "get_doc_version", "restore_doc_version",
            "list_chunks", "review_chunks", "list_folders", "create_folder",
            "update_folder", "delete_folder",
-           "DEFAULT_TOP_K", "DEFAULT_CHUNK_CHARS", "DEFAULT_CHUNK_OVERLAP"]
+           "DEFAULT_TOP_K", "DEFAULT_CHUNK_CHARS", "DEFAULT_CHUNK_OVERLAP",
+           "DOC_STATUSES", "PUBLISHED_STATUSES", "REVIEW_NEEDED"]

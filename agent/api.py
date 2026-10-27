@@ -1514,6 +1514,111 @@ async def list_conversations(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/chats")
+async def list_chats_unified(
+    caller: str | None = Depends(get_agent_caller),
+    limit: int = Query(60, ge=1, le=200),
+    provider: str | None = Query(None, description="按 provider 过滤：claude/codex/lubricant/agent"),
+    source: str | None = Query(None, description="按来源过滤：task=编程会话 | agent=Agent 会话"),
+    search: str | None = Query(None, description="按标题模糊匹配"),
+) -> dict:
+    """D5 会话合并：`/chats` 统一列表（编程会话 Run + Agent 会话混排）。
+
+    两类会话归一到同一行形状，前端一张表渲染：
+
+    * ``source="task"``   —— ``mc_tasks``（编程会话 = Run，provider 即编辑器）；
+    * ``source="agent"``  —— ``agent_conversations``（存量 Agent 会话，**只读**，
+      Q1 拍板保留可查；新会话一律走 mc_tasks，本来源不再增长新业务语义）。
+
+    过滤：``provider``（task 行取列值；agent 行恒 "agent"——存量 conversation
+    无 provider 列，lubricant 转正后新会话经 mc_tasks 才有真 provider）；
+    ``source``；``search``（标题子串）。两侧各取 ``limit`` 条后按 updated_at
+    归并排序再截断——不追求精确分页，列表页以「最近活跃」为主。
+    """
+    _require_ch()
+    search_needle = (search or "").strip().lower()
+
+    # ── 来源 1：mc_tasks（编程会话 Run）────────────────────────────────
+    task_rows: list[dict] = []
+    try:
+        from user_platform.models_task import ProjectTask, Task
+
+        query = Task.all()
+        if caller:  # None = 管理员模式看全量
+            query = query.filter(user_id=uuid.UUID(caller))
+        query = query.filter(deleted_at__isnull=True)
+        if provider and provider != "agent":
+            query = query.filter(provider=provider)
+        if source and source != "agent":
+            pass  # source=task 时不过滤（agent 行下面按 source 跳过）
+        rows = await query.order_by("-last_active_at").limit(limit)
+        project_by_task: dict[str, str] = {}
+        if rows:
+            bindings = await ProjectTask.filter(task_id__in=[r.id for r in rows]).order_by("created_at")
+            for b in bindings:
+                project_by_task.setdefault(str(b.task_id), str(b.project_id) if b.project_id else "")
+        for t in rows:
+            title = (t.title or t.content or "").strip()
+            if search_needle and search_needle not in title.lower():
+                continue
+            task_rows.append({
+                "id": str(t.id),
+                "source": "task",
+                "kind": "coding",
+                "title": title[:200] or "(未命名会话)",
+                "provider": t.provider or "",
+                "status": t.status,
+                "workspace_state": t.workspace_state,
+                "runtime_stage": t.runtime_stage,
+                "project_id": project_by_task.get(str(t.id)) or None,
+                "issue_id": str(t.issue_id) if t.issue_id else None,
+                "agent_id": None,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
+                "updated_at": t.last_active_at.isoformat() if t.last_active_at else None,
+                "detail_path": f"/coding/task/{t.id}",
+            })
+    except Exception as exc:  # noqa: BLE001 — 会话列表是聚合展示面，单侧故障不拖垮整页
+        logger.warning("[chats] mc_tasks 侧聚合失败: {}", exc)
+
+    # ── 来源 2：agent_conversations（存量 Agent 会话，只读）────────────
+    agent_rows: list[dict] = []
+    if (source or "") != "task" and (not provider or provider == "agent"):
+        try:
+            convs = await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="agent")
+            for c in convs:
+                title = str(c.get("title") or "").strip()
+                if search_needle and search_needle not in title.lower():
+                    continue
+                agent_id = c.get("agent_id")
+                agent_rows.append({
+                    "id": str(c.get("id") or ""),
+                    "source": "agent",
+                    "kind": "agent",
+                    "title": title[:200] or "(未命名对话)",
+                    "provider": "agent",
+                    "status": str(c.get("run_status") or c.get("status") or ""),
+                    "workspace_state": None,
+                    "runtime_stage": None,
+                    "project_id": None,
+                    "issue_id": None,
+                    "agent_id": agent_id,
+                    "created_at": c.get("created_at"),
+                    "updated_at": c.get("updated_at"),
+                    "detail_path": f"/agent-mode/chat?agentId={agent_id}&conversationId={c.get('id')}"
+                        if agent_id else "/agent-mode/conversations",
+                })
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[chats] agent_conversations 侧聚合失败: {}", exc)
+
+    merged = sorted(
+        (r for r in (*task_rows, *agent_rows)
+         if not source or r["source"] == source),
+        key=lambda r: r.get("updated_at") or "",
+        reverse=True,
+    )[:limit]
+    return {"rows": merged, "total": len(merged)}
+
+
 @router.get("/conversations/{conv_id}/meta")
 async def get_conversation_meta(conv_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
     """读取对话元数据（刷新页面恢复会话用）。

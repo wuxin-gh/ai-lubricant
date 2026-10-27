@@ -3099,6 +3099,37 @@ async def project_version_get(params: Mapping[str, Any]) -> dict:
     return {"item": _version_document(row)}
 
 
+# ── project.version.assets —— 版本资产只读聚合（读；D15 /versions 测试 tab）──
+@register_method(
+    "project.version.assets",
+    kind="read",
+    description="**版本资产只读聚合**（D15）：把该版本切片下的 需求/用例/场景/测试点/"
+                "缺陷 五类资产聚合成一个文档（各列表截断、counts 全量），供 "
+                "``/versions/:id`` 测试 tab 渲染。只读投影——数据归属不动。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "version_id": {"type": "string", "description": "版本 UUID（mc_test_project_version）"},
+            "limit": {"type": "integer", "description": "每类列表上限，默认 200，最大 500"},
+        },
+        "required": ["version_id"],
+    },
+    returns_schema={"type": "object", "properties": {"item": {"type": "object"}}},
+)
+async def project_version_assets(params: Mapping[str, Any]) -> dict:
+    from ..version_bridge import VersionNotFoundError, collect_version_assets
+
+    try:
+        doc = await collect_version_assets(
+            params["version_id"], limit=min(int(params.get("limit") or 200), 500)
+        )
+    except VersionNotFoundError:
+        raise MethodError(
+            f"version 不存在：{params['version_id']!r}", code="not_found"
+        ) from None
+    return {"item": doc}
+
+
 # ── project.version.update —— 改版本（写，变更门）────────────────────
 @register_method(
     "project.version.update",

@@ -443,6 +443,7 @@ def _proposal_doc(r: TestProposal) -> dict:
             "run_id": {"type": "string", "description": "gen_run UUID（与 project_id/requirement_ids 三选一）"},
             "requirement_ids": {"type": "array", "items": {"type": "string"},
                                 "description": "按需求过滤（可空=该 run 全部）"},
+            "version_id": {"type": "string", "description": "按版本切片过滤（D15；可空）"},
             "status": {"type": "string", "enum": ["confirmed", "generated"]},
             "limit": {"type": "integer", "description": "默认 200，最大 500"},
         },
@@ -491,6 +492,8 @@ async def testpoint_list(params: Mapping[str, Any]) -> dict:
     qs = TestTestpoint.filter(project_id=project_id)
     if req_ids:
         qs = qs.filter(requirement_id__in=[_uuid_of(x, field_name="requirement_ids[]") for x in req_ids])
+    if params.get("version_id"):
+        qs = qs.filter(version_id=_uuid_of(params["version_id"], field_name="version_id"))
     if params.get("status"):
         qs = qs.filter(status=params["status"])
     limit = min(int(params.get("limit") or 200), 500)
@@ -530,6 +533,7 @@ def _testpoint_doc(r: TestTestpoint) -> dict:
     return {
         "id": str(r.id), "code": r.code,
         "requirement_id": str(r.requirement_id) if r.requirement_id else None,
+        "version_id": str(r.version_id) if r.version_id else None,
         "title": r.title, "trigger": r.trigger,
         "sample_data": r.sample_data, "verify_result": r.verify_result,
         "impact": r.impact, "evidence": r.evidence,

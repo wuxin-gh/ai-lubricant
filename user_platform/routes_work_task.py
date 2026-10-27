@@ -1,21 +1,16 @@
-"""C-side work-task (Issue) routes — skeleton.
+"""C-side work-task (Issue) routes.
 
 前缀 ``/api/v1/users/work-tasks``。与现有 ``/api/v1/users/tasks``（会话域）
 **是两套东西**：那边是 agent 会话（Run），这边是任务（Issue）。
 
-**本路由暂未挂到主 app**。挂载点 TODO：``user_platform/__init__.py`` 的
-``register_routes``（与 ``from .routes_task import router as task_router`` 同处），
-加::
-
-    from .routes_work_task import router as work_task_router
-    app.include_router(work_task_router)
-
-依赖 ``service_work_task.work_task_service``（当前为骨架，调用会抛
-``NotImplementedError``——这是有意的，框架先立起来，业务后补）。
+挂载：``user_platform/__init__.py`` 的 include_router 段（与 task_router 同处）。
 """
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Query
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from .deps import get_current_user
@@ -30,7 +25,6 @@ from .models_work_task import (
 )
 from .service_work_task import TaskError, work_task_service
 
-# TODO(挂载): 见模块 docstring，尚未 include 到主 app。
 router = APIRouter(prefix="/api/v1/users/work-tasks", tags=["user-platform-work-tasks"])
 
 
@@ -80,6 +74,83 @@ class WorkTaskSubtaskReq(BaseModel):
 
 class WorkTaskDuplicateReq(BaseModel):
     original_task_id: str
+
+
+# --------------------------------------------------------------------------
+# 会话派发 hook（best-effort；transition 主路径永不因派发失败而失败）
+# --------------------------------------------------------------------------
+
+
+async def _resolve_env_id(user_id: str, project_id: str | None) -> str | None:
+    """为派发解析环境：优先 project 匹配，否则该用户最近的一个环境。
+
+    agent↔环境绑定（D6）落地前这是 best-effort——找不到就返回 None，
+    task_service 会建存储态草稿（无节点、不派发）。
+    """
+    try:
+        from .models_environment import TaskEnvironment
+
+        uid = uuid.UUID(user_id)
+        qs = TaskEnvironment.filter(user_id=uid, enabled=True)
+        if project_id:
+            try:
+                row = await qs.filter(project_id=uuid.UUID(project_id)).first()
+                if row:
+                    return str(row.id)
+            except Exception:  # noqa: BLE001
+                pass
+        row = await qs.order_by("-updated_at").first()
+        return str(row.id) if row else None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[work-task] env resolve failed: {}", exc)
+        return None
+
+
+async def _maybe_dispatch_session(
+    *,
+    user_id: str,
+    task: dict,
+    dispatch: dict | None,
+) -> dict | None:
+    """dispatch.action == start_session 时 best-effort 建会话（mc_tasks）。
+
+    - 经由 ``task_service.create_task``（会话域唯一入口）；会话建好后回写
+      ``work_task_service.attach_session``。
+    - env 解析不到（D6 未落地）时建存储态草稿，不派发节点。
+    - 任何异常只记日志，不影响 transition 主路径。
+    """
+    if not dispatch or dispatch.get("action") != "start_session":
+        return None
+    try:
+        from . import task_service
+
+        env_id = await _resolve_env_id(user_id, task.get("project_id"))
+        content = "\n\n".join(
+            part for part in (task.get("title"), task.get("description")) if part
+        )
+        session = await task_service.create_task(
+            user_id,
+            {
+                "task_type": "develop",
+                "content": content,
+                "env_id": env_id,
+            },
+            defer_dispatch=True,
+        )
+        session_id = str(session.get("id") or "")
+        if session_id:
+            await work_task_service.attach_session(task_id=task["id"], session_id=session_id)
+            logger.info(
+                "[work-task] {} 派发会话 {} (env={})",
+                task.get("code"), session_id, env_id or "<none>",
+            )
+            return {"session_id": session_id, "env_id": env_id}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[work-task] {} 派发会话失败（transition 不受影响）: {}",
+            task.get("code"), exc,
+        )
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -141,7 +212,7 @@ async def create_work_task(
 ) -> dict:
     req.validate_enums()
     try:
-        return await work_task_service.create(
+        task = await work_task_service.create(
             user_id=str(user.id),
             title=req.title,
             description=req.description,
@@ -155,9 +226,23 @@ async def create_work_task(
             labels=req.labels,
             custom_props=req.custom_props,
             created_by=str(user.id),
+            status=req.status,
         )
     except TaskError as exc:
         raise HTTPException(400, str(exc)) from exc
+    # 新建即 todo + assignee=agent → 立即派发（Multica 语义）
+    dispatch = await _maybe_dispatch_session(
+        user_id=str(user.id),
+        task=task,
+        dispatch=work_task_service.decide_dispatch(
+            assignee_type=req.assignee_type,
+            assignee_id=req.assignee_id,
+            status=req.status,
+        ).__dict__,
+    )
+    if dispatch:
+        task["dispatch_result"] = dispatch
+    return task
 
 
 @router.get("/{task_id}")
@@ -182,7 +267,7 @@ async def transition_work_task(
     if req.to_status not in BUILTIN_STATUSES:
         raise HTTPException(400, f"to_status 必须是内置状态之一：{BUILTIN_STATUSES}")
     try:
-        return await work_task_service.transition(
+        result = await work_task_service.transition(
             user_id=str(user.id),
             task_id=task_id,
             to_status=req.to_status,
@@ -191,6 +276,15 @@ async def transition_work_task(
         )
     except TaskError as exc:
         raise HTTPException(400, str(exc)) from exc
+    # in_progress + assignee=agent → best-effort 建会话
+    dispatch_result = await _maybe_dispatch_session(
+        user_id=str(user.id),
+        task=result,
+        dispatch=result.get("dispatch"),
+    )
+    if dispatch_result:
+        result["dispatch_result"] = dispatch_result
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -246,3 +340,11 @@ async def mark_duplicate(
         )
     except TaskError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/{task_id}/duplicates")
+async def list_duplicates(task_id: str, user: User = Depends(get_current_user)) -> dict:
+    items = await work_task_service.list_duplicates(
+        user_id=str(user.id), original_task_id=task_id
+    )
+    return {"items": items}

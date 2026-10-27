@@ -242,7 +242,7 @@ async def kb_get(params: Mapping[str, Any]) -> dict:
 @register_method(
     "kb.doc.create",
     kind="write",
-    description="创建文档（title+text/content+status）；有文本则直接分块入库（人工入口默认 confirmed）。",
+    description="创建文档（title+text/content+status）；有文本则直接分块入库（草稿恒 candidate；发布态才可 confirmed）。",
     params_schema={
         "type": "object",
         "properties": {
@@ -250,11 +250,11 @@ async def kb_get(params: Mapping[str, Any]) -> dict:
             "title": {"type": "string", "description": "标题（可选）"},
             "text": {"type": "string", "description": "纯文本（分块输入，可选）"},
             "content": {"type": "object", "description": "Tiptap JSON（可选）"},
-            "status": {"type": "string", "description": "draft|active|archived（默认 draft）"},
+            "status": {"type": "string", "description": "draft|published|active|archived（默认 draft）"},
             "folder_id": {"type": "string", "description": "归属目录 UUID（可选）"},
             "source_id": {"type": "string", "description": "来源 UUID（可选）"},
             "created_by": {"type": "string", "description": "创建人 UUID（可选）"},
-            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 confirmed）"},
+            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 candidate；草稿恒 candidate）"},
         },
         "required": ["kb_id"],
     },
@@ -275,7 +275,7 @@ async def kb_doc_create(params: Mapping[str, Any]) -> dict:
         folder_id=params.get("folder_id"),
         source_id=params.get("source_id"),
         created_by=params.get("created_by"),
-        chunk_status=str(params.get("chunk_status") or "confirmed"),
+        chunk_status=str(params.get("chunk_status") or "candidate"),
     )
 
 
@@ -288,7 +288,7 @@ async def kb_doc_create(params: Mapping[str, Any]) -> dict:
         "properties": {
             "kb_id": {"type": "string", "description": "知识库 UUID"},
             "folder_id": {"type": "string", "description": "归属目录 UUID（可选）"},
-            "status": {"type": "string", "description": "draft|active|archived（可选）"},
+            "status": {"type": "string", "description": "draft|published|active|archived（可选）"},
             "q": {"type": "string", "description": "标题模糊搜索（可选）"},
             "limit": {"type": "integer", "description": "分页大小（默认 50）"},
             "offset": {"type": "integer", "description": "分页偏移（默认 0）"},
@@ -347,9 +347,9 @@ async def kb_doc_get(params: Mapping[str, Any]) -> dict:
             "title": {"type": "string", "description": "新标题（可选）"},
             "text": {"type": "string", "description": "新文本（可选，空串=清空；给 content 时被忽略）"},
             "content": {"type": "object", "description": "新 Tiptap JSON（可选；给了就以 tiptap_json_to_text 派生 text）"},
-            "status": {"type": "string", "description": "draft|active|archived（可选）"},
+            "status": {"type": "string", "description": "draft|published|active|archived（可选）"},
             "folder_id": {"type": "string", "description": "新目录 UUID（可选）"},
-            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 confirmed）"},
+            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 candidate；草稿恒 candidate）"},
             "created_by": {"type": "string", "description": "操作人 UUID（落版本快照用，可选）"},
         },
         "required": ["doc_id"],
@@ -369,7 +369,7 @@ async def kb_doc_update(params: Mapping[str, Any]) -> dict:
         content=params.get("content"),
         status=params.get("status"),
         folder_id=params.get("folder_id"),
-        chunk_status=str(params.get("chunk_status") or "confirmed"),
+        chunk_status=str(params.get("chunk_status") or "candidate"),
         created_by=params.get("created_by"),
     )
 
@@ -411,7 +411,7 @@ async def kb_doc_version_list(params: Mapping[str, Any]) -> dict:
         "properties": {
             "doc_id": {"type": "string", "description": "文档 UUID"},
             "version": {"type": "integer", "description": "目标版本号（kb.doc.version.list 里取）"},
-            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 confirmed）"},
+            "chunk_status": {"type": "string", "description": "candidate|confirmed（默认 candidate；草稿恒 candidate）"},
             "created_by": {"type": "string", "description": "操作人 UUID（可选）"},
         },
         "required": ["doc_id", "version"],
@@ -426,7 +426,7 @@ async def kb_doc_restore(params: Mapping[str, Any]) -> dict:
     return await service.restore_doc_version(
         str(params["doc_id"]),
         int(params["version"]),
-        chunk_status=str(params.get("chunk_status") or "confirmed"),
+        chunk_status=str(params.get("chunk_status") or "candidate"),
         created_by=params.get("created_by"),
     )
 
@@ -448,6 +448,123 @@ async def kb_doc_restore(params: Mapping[str, Any]) -> dict:
 async def kb_doc_delete(params: Mapping[str, Any]) -> dict:
     deleted = await service.delete_doc(str(params["doc_id"]))
     return {"deleted": deleted}
+
+
+@register_method(
+    "kb.doc.publish",
+    kind="write",
+    description="发布文档 = 人审通过：落当前版本快照 + status→published + current_version_id 更新 "
+                "+ chunk 直进 confirmed（草稿 chunk 不进检索池，发布后进）。旧版下游产物标「待复核」。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "doc_id": {"type": "string", "description": "文档 UUID"},
+            "created_by": {"type": "string", "description": "操作人 UUID（落快照用，可选）"},
+        },
+        "required": ["doc_id"],
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "status": {"type": "string"},
+                       "current_version_id": {"type": "string"},
+                       "published_version": {"type": "integer"},
+                       "review_flagged": {"type": "integer"}},
+    },
+)
+async def kb_doc_publish(params: Mapping[str, Any]) -> dict:
+    return await service.publish_doc(str(params["doc_id"]), created_by=params.get("created_by"))
+
+
+@register_method(
+    "kb.doc.unpublish",
+    kind="write",
+    description="撤回发布：status→draft + current_version_id 置空（打回再改用）。",
+    params_schema={
+        "type": "object",
+        "properties": {"doc_id": {"type": "string", "description": "文档 UUID"}},
+        "required": ["doc_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}}},
+)
+async def kb_doc_unpublish(params: Mapping[str, Any]) -> dict:
+    return await service.unpublish_doc(str(params["doc_id"]))
+
+
+@register_method(
+    "kb.trace.record",
+    kind="write",
+    description="下游产物生成时记录溯源行（基于某 KB 文档的已发布版本生成）。KB 文档发布新版时，"
+                "该行被自动标 review_needed（待复核）——只标记，不自动改下游。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "kb_id": {"type": "string", "description": "知识库 UUID"},
+            "source_doc_id": {"type": "string", "description": "来源 KB 文档 UUID"},
+            "source_version_id": {"type": "string", "description": "来源版本快照 id（取当时 current_version_id，可选）"},
+            "target_type": {"type": "string", "description": "下游产物类型（如 case/requirement/doc）"},
+            "target_id": {"type": "string", "description": "下游产物 id"},
+            "reason": {"type": "string", "description": "说明（可选）"},
+        },
+        "required": ["kb_id", "source_doc_id", "target_type", "target_id"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "state": {"type": "string"}}},
+)
+async def kb_trace_record(params: Mapping[str, Any]) -> dict:
+    return await service.record_trace(
+        kb_id=str(params["kb_id"]),
+        source_doc_id=str(params["source_doc_id"]),
+        source_version_id=(str(params["source_version_id"]) if params.get("source_version_id") else None),
+        target_type=str(params["target_type"]),
+        target_id=str(params["target_id"]),
+        reason=params.get("reason"),
+    )
+
+
+@register_method(
+    "kb.review.list",
+    kind="read",
+    description="列「待复核」溯源行（下游产物基于旧版 KB 生成，需人工复核）。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "kb_id": {"type": "string", "description": "知识库 UUID（可选）"},
+            "source_doc_id": {"type": "string", "description": "来源文档 UUID（可选）"},
+            "target_type": {"type": "string", "description": "下游产物类型（可选）"},
+            "limit": {"type": "integer", "description": "分页大小（默认 100）"},
+            "offset": {"type": "integer", "description": "分页偏移（默认 0）"},
+        },
+    },
+    returns_schema={"type": "object", "properties": {"items": {"type": "array"}, "total": {"type": "integer"}}},
+)
+async def kb_review_list(params: Mapping[str, Any]) -> dict:
+    return await service.list_review_needed(
+        kb_id=params.get("kb_id"),
+        source_doc_id=params.get("source_doc_id"),
+        target_type=params.get("target_type"),
+        limit=int(params.get("limit") or 100),
+        offset=int(params.get("offset") or 0),
+    )
+
+
+@register_method(
+    "kb.review.resolve",
+    kind="write",
+    description="人工处置溯源行：复核完成回 ok，或标 review_needed/dismissed。",
+    params_schema={
+        "type": "object",
+        "properties": {
+            "trace_id": {"type": "string", "description": "溯源行 UUID"},
+            "state": {"type": "string", "description": "ok|review_needed|dismissed"},
+            "reason": {"type": "string", "description": "说明（可选）"},
+        },
+        "required": ["trace_id", "state"],
+    },
+    returns_schema={"type": "object", "properties": {"id": {"type": "string"}, "state": {"type": "string"}}},
+)
+async def kb_review_resolve(params: Mapping[str, Any]) -> dict:
+    return await service.resolve_trace(
+        str(params["trace_id"]), state=str(params["state"]), reason=params.get("reason")
+    )
 
 
 @register_method(
@@ -604,6 +721,8 @@ async def kb_folder_delete(params: Mapping[str, Any]) -> dict:
 __all__ = ["kb_search", "kb_doc_ingest", "kb_update_embedding_config",
            "kb_create", "kb_list", "kb_get",
            "kb_doc_create", "kb_doc_list", "kb_doc_get", "kb_doc_update", "kb_doc_delete",
+           "kb_doc_publish", "kb_doc_unpublish",
+           "kb_trace_record", "kb_review_list", "kb_review_resolve",
            "kb_doc_version_list", "kb_doc_restore",
            "kb_chunk_list", "kb_chunk_review",
            "kb_folder_list", "kb_folder_create", "kb_folder_update", "kb_folder_delete"]

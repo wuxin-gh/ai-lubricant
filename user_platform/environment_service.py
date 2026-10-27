@@ -2250,3 +2250,112 @@ async def adopt_environment_sessions(
             continue
         adopted.append({"session_id": session_key, **result})
     return {"adopted": adopted, "failed": failed}
+
+
+# ── D6 能力物化：环境资源集 → 润滑态（lubricant provider） ──────────────────
+
+
+async def resolve_lubricant_capabilities(
+    user_id: str,
+    team_id: str,
+    env_id: str,
+    *,
+    request_base_url: str = "",
+) -> dict:
+    """把环境的资源集解析成 lubricant 编辑器一次 run 所需的能力配置。
+
+    「能力在环境上勾选，编辑器只消费」的物化落点：节点编辑器（codex/claude）
+    走 HOME 文件同步（sync_environment 那条链），lubricant 是常驻进程、不读
+    节点 HOME，所以这里产出一份**进程可读**的能力 dict，由任务派发方放进
+    run spec（spec.skills / spec.mcp_config / spec.kb_ids），lubricant_service
+    在 _drive 里消费。
+
+    优先级：环境资源集（TaskEnvironmentResource）> agents 表回退列。存量
+    agent 没绑环境时回退读 agents.mcp_user_id（迁移期双读，见
+    docs/refactor/06-agent-environment.md §3.1；迁完后回退列废弃）。
+
+    MCP 只解析「挂哪些服务」，绝不落任何 token——凭据仍由任务 principal 在
+    派发时现签（模块头部「No credentials, ever」纪律）。
+    """
+    row = await get_environment(user_id, env_id)
+    entries = await TaskEnvironmentResource.filter(env_id=row.id)
+
+    skill_names: list[str] = []
+    mcp_resource_ids: list[str] = []
+    kb_ids: list[str] = []
+    for entry in entries:
+        if entry.kind == ENV_RESOURCE_SKILL:
+            # skill 引用解析成显示名即可：lubricant 的 SOP 物化按名字过滤目录
+            # （agent_service_v2.sop_service），不像节点那样落文件。
+            skill_names.append(str(entry.resource_id))
+        elif entry.kind == ENV_RESOURCE_MCP:
+            mcp_resource_ids.append(str(entry.resource_id))
+        # plugin 对 lubricant 无意义（节点专属工具链），忽略。
+
+    # 技能名：resource_id 是引用行 id，需要经 reference 解析回名字/触发词。
+    skills: list[dict] = []
+    if skill_names:
+        from .resource_reference_service import resolve_reference_specs
+
+        specs = await resolve_reference_specs(
+            user_id, team_id, ENV_RESOURCE_SKILL,
+            [{"resource_id": rid} for rid in skill_names],
+            request_base_url=request_base_url,
+        )
+        for s in specs:
+            name = str(s.get("name") or s.get("trigger") or "").strip()
+            if name:
+                skills.append({"name": name, "spec": s})
+
+    mcp_services: list[dict] = []
+    if mcp_resource_ids:
+        from .resource_reference_service import resolve_reference_specs
+
+        specs = await resolve_reference_specs(
+            user_id, team_id, ENV_RESOURCE_MCP,
+            [{"resource_id": rid} for rid in mcp_resource_ids],
+            request_base_url=request_base_url,
+        )
+        mcp_services = list(specs or [])
+
+    # agents 表回退（双读迁移期）：环境没勾 MCP 时看绑定 principal 的授权。
+    if not mcp_services:
+        mcp_services = await _lubricant_mcp_fallback_from_agent(row)
+
+    return {
+        "env_id": str(row.id),
+        "provider": row.provider or "lubricant",
+        "skills": skills,
+        "mcp_services": mcp_services,
+        "kb_ids": kb_ids,
+        "workspace_mode": row.workspace_mode,
+        "home_isolated": resolve_isolated(str(row.workspace_mode or "")),
+    }
+
+
+async def _lubricant_mcp_fallback_from_agent(env_row: TaskEnvironment) -> list[dict]:
+    """迁移期双读：环境没有 MCP 资源时，回退读 agents 表 mcp_user_id 的授权集。
+
+    只读、不写；agents 表 MCP 语义（resolve_effective_services）保留原样，
+    这里经能力面同源解析。查不到（agent 包不可用/无 principal）返回空。
+    """
+    try:
+        from db import PostgresClient
+
+        if not PostgresClient.pool:
+            return []
+        async with PostgresClient.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT mcp_user_id FROM agents WHERE user_id=$1 AND enabled=TRUE "
+                "AND mcp_user_id IS NOT NULL ORDER BY id ASC LIMIT 1",
+                uuid.UUID(str(env_row.user_id)),
+            )
+        if not rows:
+            return []
+        principal_id = int(rows[0]["mcp_user_id"])
+        from agent_service_v2.mcp_client import resolve_effective_services
+
+        return await resolve_effective_services(principal_id) or []
+    except Exception as exc:  # noqa: BLE001 — 回退路径必须 never-fatal
+        logger.debug("[env] lubricant mcp fallback failed env=: ", env_row.id, exc)
+        return []

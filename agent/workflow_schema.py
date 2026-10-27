@@ -28,9 +28,12 @@ Design commitments retained from the old engine:
   ``output_schema`` field. Cycles are allowed (the LangGraph engine supports
   retry loops via SCC / previous-iteration snapshots).
 - **Typed steps.** ``code_run`` / ``file_read`` / ``file_write`` / ``web`` /
-  ``run_mcp`` / ``run_session`` / ``cache`` / ``http`` / ``select``. The engine
-  treats each node's extra fields as opaque params (deep-resolved against the
-  context) and delegates to an executor.
+  ``run_mcp`` / ``run_session`` / ``cache`` / ``http`` / ``select`` / ``task``.
+  The engine treats each node's extra fields as opaque params (deep-resolved
+  against the context) and delegates to an executor. ``task`` creates and
+  dispatches a WorkTask (platform work unit) and can wait for it to reach a
+  target status — the connection point between the workflow layer and the
+  task layer (docs/refactor/04-task.md).
 - **Variables are validated outputs.** ``$node.field`` is legal only because
   ``node`` declared ``output_schema`` containing ``field``.
 - **Failures localize.** A failed node deactivates its outgoing edges; an
@@ -52,7 +55,7 @@ from typing import Any, Protocol
 # Step kinds. Each kind maps to one executor; the engine only knows the
 # minimum required params (for static validation) and treats the rest as an
 # opaque, context-resolved param bag.
-NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select")
+NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select", "task")
 # The only cache keys a workflow may touch start with this prefix (the remark
 # in the editor states it; the store layer enforces it again at run time).
 CACHE_KEY_PREFIX = "wf:"
@@ -66,10 +69,11 @@ INPUT_TYPES = ("string", "number", "boolean", "json", "array",
                "model", "account", "cdp_client", "proxy")
 # Resource-typed inputs (type carries what the value selects, not its JSON shape).
 _RESOURCE_INPUT_TYPES = ("model", "account", "cdp_client", "proxy")
-# Launch-method kinds (启动方式): only ``cron`` is user-declared. ``manual``
-# (the UI run button) and ``agent`` (launched via workflow.run) are implicit —
-# always available, never stored, drawn as fixed nodes above「开始」.
-TRIGGER_KINDS = ("cron",)
+# Launch-method kinds (启动方式): ``cron/once/event`` 是用户声明的定时触发器；
+# ``manual`` (UI 运行按钮) 和 ``agent`` (workflow.run) 是隐式的，始终可用。
+TRIGGER_KINDS = ("cron", "once", "event")
+# TRIGGER_KINDS 扩了 once/event，但 build_trigger 只认 cron——once 用 DateTrigger、
+# event 用无触发（手动/事件驱动）实现，校验层不再强制 cron 字段。
 # Trigger param sources: how a trigger supplies the run's inputs.
 # ``agent`` = the launching agent passes them (``value`` is a fallback for the
 # unattended cron fire); ``custom`` = a static JSON value merged into $args;
@@ -87,6 +91,9 @@ PREPARE_SOURCE_KINDS = ("code_run", "http", "run_mcp", "account_list")
 # When the 结束 notification fires (通知时机). Failure retry is configured
 # separately (failure.agent_id), so notification timing lives only here now.
 NOTIFY_WHEN = ("success", "failed", "always")
+# Autopilot mode: run-only（不建 issue，定时跑 standup/审计/报告，不自动重试）
+# vs create-issue（定时触发 → 建任务走正常流，走工作流重试规则）。
+AUTOPILOT_MODES = ("run-only", "create-issue")
 # Cap on a notification template (chars) — a runaway template is a bug, not data.
 MAX_NOTIFY_TEMPLATE_CHARS = 2000
 # Node fields the engine owns; everything else on a node is that kind's params.
@@ -367,6 +374,7 @@ _KIND_MIN_PARAMS: dict[str, tuple[str, ...]] = {
     "cache": ("action", "key"),
     "http": ("url",),
     "select": (),
+    "task": ("title", "assignee_type", "assignee_id"),  # WorkTask 建单三要素；type 列待任务层补齐后再入必填
 }
 
 # A web step driving `fill_credential` names its credential kind via
@@ -376,6 +384,9 @@ _KIND_MIN_PARAMS: dict[str, tuple[str, ...]] = {
 _CREDENTIAL_KIND_FIELD = "credential_kind"
 
 _CACHE_ACTIONS = ("get", "set", "delete")
+# task 节点取值域（docs/refactor/04-task.md 四类七态）。人工 gate = in_review。
+_TASK_ASSIGNEE_TYPES = ("member", "agent", "squad")
+_TASK_WAIT_STATUSES = ("in_progress", "in_review", "done", "cancelled")
 # http 步骤允许的方法（大写）。
 _HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 
@@ -677,11 +688,13 @@ def validate_triggers(defn: dict) -> list[dict]:
         kind = str(spec.get("kind") or "cron").strip().lower()
         if kind not in TRIGGER_KINDS:
             raise WorkflowDefError(
-                f"trigger {tid!r}: unknown kind {kind!r} (only {TRIGGER_KINDS} is declared — "
+                f"trigger {tid!r}: unknown kind {kind!r} (declared: {TRIGGER_KINDS} — "
                 f"manual/agent 启动是隐式的，不用配置)"
             )
+        # cron 表达式：kind=cron 必填；once/event 不需要（event 由外部事件驱动，
+        # once 在保存后由 scheduler 立即挂一次性 job）。
         cron = str(spec.get("cron") or "").strip()
-        if not cron:
+        if kind == "cron" and not cron:
             raise WorkflowDefError(f"trigger {tid!r}: needs a cron expression")
         # params：该启动方式怎么供入参。
         params = spec.get("params")
@@ -719,6 +732,35 @@ def validate_triggers(defn: dict) -> list[dict]:
             "params": norm_params,
         })
     return out
+
+
+def _validate_autopilot(defn: dict) -> None:
+    """Validate the optional ``autopilot`` block (D14).
+
+    Shape: ``{mode: "run-only"|"create-issue", task?: {...}}``.
+    - ``run-only``（默认）：定时只跑图，不建任务，失败不自动重试。
+    - ``create-issue``：定时触发时按 ``task`` 模板建一条 WorkTask（走正常任务流）。
+
+    Absent block = ``run-only`` (backwards compatible: existing workflows are
+    plain graph runs). ``task`` is required for create-issue — otherwise the
+    mode has nothing to create.
+    """
+    block = defn.get("autopilot")
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        raise WorkflowDefError("autopilot must be an object")
+    mode = str(block.get("mode") or "run-only").strip().lower()
+    if mode not in AUTOPILOT_MODES:
+        raise WorkflowDefError(
+            f"autopilot.mode must be one of {AUTOPILOT_MODES}, got {mode!r}"
+        )
+    if mode == "create-issue":
+        task = block.get("task")
+        if not isinstance(task, dict) or not task:
+            raise WorkflowDefError(
+                "autopilot.mode=create-issue requires a non-empty 'task' template"
+            )
 
 
 def validate_end_failure(defn: dict) -> tuple[dict, dict]:
@@ -904,6 +946,7 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
     validate_triggers(defn)
     validate_end_failure(defn)
     validate_prepare(defn)
+    _validate_autopilot(defn)
 
     nodes = defn.get("nodes")
     if not isinstance(nodes, list):
@@ -1006,6 +1049,19 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
                         f"{_CREDENTIAL_KIND_FIELD!r} = 'otp' | 'password' "
                         "(the field name 'kind' is the node type and cannot carry it)"
                     )
+        if kind == "task":
+            # WorkTask 节点（docs/refactor/04-task.md）：建任务 → 派会话 → 可选等状态 → 人工门。
+            assignee = str(node.get("assignee_type") or "").strip().lower()
+            if assignee not in _TASK_ASSIGNEE_TYPES:
+                raise WorkflowDefError(
+                    f"node {nid}: task assignee_type must be one of {list(_TASK_ASSIGNEE_TYPES)}"
+                )
+            # wait_for 可选；给了就必须是合法任务状态（人工 gate = in_review）。
+            wait_for = str(node.get("wait_for") or "").strip().lower()
+            if wait_for and wait_for not in _TASK_WAIT_STATUSES:
+                raise WorkflowDefError(
+                    f"node {nid}: task wait_for must be one of {list(_TASK_WAIT_STATUSES)} (or empty)"
+                )
 
     # 数据准备元素根名（$<as>）：有 prepare 段时它是合法引用根——fanout/iterate
     # 每遍把该名字绑到当前元素（engine 的 vars 通道），引用校验放行。
@@ -1093,6 +1149,7 @@ class NodeExecutors(Protocol):
     async def run_cache(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_http(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_select(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
 
 
 @dataclass
@@ -1184,6 +1241,7 @@ __all__ = [
     "PREPARE_MODES",
     "PREPARE_SOURCE_KINDS",
     "NOTIFY_WHEN",
+    "AUTOPILOT_MODES",
     "MAX_NODE_OUTPUT_CHARS",
     "WorkflowDefError",
     "WorkflowContext",

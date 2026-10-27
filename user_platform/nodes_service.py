@@ -2413,19 +2413,18 @@ class NodesService:
     ) -> dict:
         """Launch a new execution node owned by the group's management node.
 
-        Requires the group to be bound to at least one ``management`` node —
-        that is the derived permission. The new execution node is onboarded with
-        ``manager_node_id`` = the group's management node (the daemon pins
-        ownership and, if that manager is online+approved, tells it to launch
-        the node itself). The new node auto-binds back to this group.
+        D2 扁平化（docs/refactor/02-management-node.md）：分组未绑管理节点不再
+        拒建——group 归属（``_owned_group``）本身就是权限，管理节点从「必绑」
+        降为「有则自动拉起、无则扁平直连」：无 manager 时以 ``manager_node_id=""``
+        入驻，返回一次性凭证 + install 命令，用户在目标机贴命令即接入（自助安装
+        路径A）。绑了在线管理节点时仍走原自动拉起。新节点一律自动回绑本分组。
         """
         group = await self._owned_group(team_id, group_id)
         if group is None:
             raise NodesServiceError("group_not_found")
         managers = await self._group_manager_node_ids(group.id)
-        if not managers:
-            raise NodesServiceError("no_manage_rights", "该分组未绑定管理节点，无权新建执行节点")
-        manager_node_id = managers[0]
+        # 无管理节点 = 扁平直连节点（manager 可选，D2）；有则取第一个做自动拉起。
+        manager_node_id = managers[0] if managers else ""
 
         result = await self.onboard_node(
             role="execution",

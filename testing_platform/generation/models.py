@@ -220,6 +220,7 @@ DDL: tuple[str, ...] = (
         code                VARCHAR(32)  NOT NULL,
         project_id          UUID         NOT NULL,
         requirement_id      UUID,
+        version_id          UUID,
         title               VARCHAR(512) NOT NULL,
         "trigger"           TEXT,
         sample_data         TEXT,
@@ -241,6 +242,7 @@ DDL: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_test_testpoint_project     ON mc_test_testpoint(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_testpoint_requirement ON mc_test_testpoint(requirement_id)",
+    "CREATE INDEX IF NOT EXISTS idx_test_testpoint_version     ON mc_test_testpoint(version_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_testpoint_status      ON mc_test_testpoint(project_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_test_testpoint_review_state ON mc_test_testpoint(case_review_state)",
     # ── §2.3 暂存区 mc_test_proposal ──────────────────────────
@@ -402,6 +404,7 @@ class TestTestpoint(Model):
     code = fields.CharField(max_length=32)            # TP-0001（项目内发号）
     project_id = fields.UUIDField()
     requirement_id = fields.UUIDField(null=True)      # → mc_test_requirement（主脊）
+    version_id = fields.UUIDField(null=True)          # → mc_test_project_version（版本切片，D15）
     title = fields.CharField(max_length=512)
     trigger = fields.TextField(null=True)             # 触发条件
     sample_data = fields.TextField(null=True)         # 样例数据（数据集 schema 由此推导，§2.7）
@@ -624,6 +627,24 @@ async def ensure_question_columns(conn: Any) -> list[str]:
     return added
 
 
+async def ensure_testpoint_version_column(conn: Any) -> list[str]:
+    """存量库给 ``mc_test_testpoint`` 补 ``version_id`` 列（D15，幂等）。
+
+    只扩列、不动已有列：``mc_test_testpoint`` 由本模块 DDL/模型创建，但老库的
+    CREATE TABLE IF NOT EXISTS 不会加列，故这里用 ALTER 幂等补齐。表不存在时
+    ALTER 抛错（响亮失败，同 :func:`ensure_question_columns` 纪律）。
+
+    :returns: 真正补上的列名（二次调用返回 []）。
+    """
+    if await _column_exists(conn, "mc_test_testpoint", "version_id"):
+        return []
+    await conn.execute_script("ALTER TABLE mc_test_testpoint ADD COLUMN version_id UUID;")
+    await conn.execute_script(
+        "CREATE INDEX IF NOT EXISTS idx_test_testpoint_version ON mc_test_testpoint(version_id)"
+    )
+    return ["version_id"]
+
+
 __all__ = [
     # 枚举
     "GEN_RUN_TYPES",
@@ -660,4 +681,5 @@ __all__ = [
     "TestRule",
     # 存量表扩列
     "ensure_question_columns",
+    "ensure_testpoint_version_column",
 ]

@@ -151,8 +151,30 @@ class _FrameMapper:
                 },
             })
             return
-        # done / error / question / turn_start / compact_status / retry / turn_end
-        # 等非 item 帧由上层 _run 直接消费（见下面 mapper 之外的 on_event 收口）。
+        # 非 item 帧：claude.ts 的 out-of-band 帧同款映射（compact_status / llm_call_retry）。
+        # 用户最需要看到"卡住"的两种情况：SDK 在做上下文压缩、在重试被限流的调用。
+        # 缺这两帧时，外部看到的停顿与"挂死"不可区分（claude.ts 顶部注释同款理由）。
+        if t == "compact_status":
+            await self.out({
+                "type": "compact_status",
+                "status": str(event.get("status") or ""),
+                "trigger": str(event.get("trigger") or "auto"),
+                "pre_tokens": int(event.get("pre_tokens") or 0),
+                "post_tokens": int(event.get("post_tokens") or 0),
+            })
+            return
+        if t == "retry":
+            await self.out({
+                "type": "llm_call_retry",
+                "attempt": int(event.get("attempt") or 0),
+                "max_retries": int(event.get("max") or 0),
+                "retry_delay_ms": int(event.get("delay_ms") or 0),
+                "error_status": None,
+                "message": str(event.get("reason") or "模型调用失败"),
+            })
+            return
+        # done / error / question / turn_start / turn_end 等由上层 on_event 收口
+        # 直接消费（见下面 mapper 之外的 on_event 收口）。
 
 
 def _item(id_: str, type_: str, *, text: str = "", reason: str = "") -> dict:
@@ -167,6 +189,35 @@ def _item(id_: str, type_: str, *, text: str = "", reason: str = "") -> dict:
         item["event_kind"] = "message"
         item["text"] = text
     return {"type": "agent_event", "item": item}
+
+
+def _capability_index_from_spec(spec: dict) -> str:
+    """spec 里的环境能力清单 → system prompt 的能力索引段。
+
+    skills：SOP 名列表（节点 RunnerOptions.skills / 派发方按环境资源集物化）。
+    mcpConfig：MCP 服务映射（claude 系 runner 的 mcpServers 同形状，这里只播报名字）。
+    播报文本告知模型「本次 run 有哪些能力可用」；工具级真挂载（MCP 方法经
+    capability_call 调用）属 D1 协议改造范围，见模块尾 TODO。
+    """
+    lines: list[str] = []
+    skills = spec.get("skills")
+    if isinstance(skills, list) and skills:
+        names: list[str] = []
+        for s in skills:
+            if isinstance(s, dict):
+                name = str(s.get("name") or s.get("display_name") or "").strip()
+            else:
+                name = str(s or "").strip()
+            if name:
+                names.append(name)
+        if names:
+            lines.append("本次可用的技能（Skills）：" + "、".join(names))
+    mcp_cfg = spec.get("mcpConfig")
+    if isinstance(mcp_cfg, dict) and mcp_cfg:
+        svc_names = [str(k) for k in mcp_cfg.keys() if str(k).strip()]
+        if svc_names:
+            lines.append("本次可用的 MCP 服务：" + "、".join(sorted(svc_names)))
+    return "\n\n".join(lines)
 
 
 async def _drive(state: RunState, spec: dict) -> list[dict]:
@@ -190,6 +241,14 @@ async def _drive(state: RunState, spec: dict) -> list[dict]:
 
     system_prompt = str(spec.get("systemPrompt") or spec.get("systemContext") or "").strip()
     user_input = str(spec.get("prompt") or "").strip()
+
+    # 能力来自环境：spec.skills（SOP 名）/ spec.mcpConfig（MCP 服务）由派发方按环境的
+    # 资源集物化后放进 spec（user_platform.environment_service.resolve_lubricant_capabilities）。
+    # 编辑器只消费、不自持能力——关掉环境里某个 skill/mcp 的勾选，下一次 run 这段就
+    # 不含它，模型也就看不到（"能力=环境"的直接体现）。
+    capability_index = _capability_index_from_spec(spec)
+    if capability_index:
+        system_prompt = f"{system_prompt}\n\n{capability_index}".strip()
 
     frames: list[dict] = []
     done_usage: dict = {}
@@ -241,6 +300,12 @@ async def _drive(state: RunState, spec: dict) -> list[dict]:
         state.stop_reason = "failed"
     elif "question" in terminal:
         state.stop_reason = "question"
+
+    # usage_update：turn 收口的 token 总量（与 claude.ts 的 usage_update 同语义），
+    # 前端 context gauge / 成本条的数据源。usage 键名按 agent_loop 的 total_usage
+    # 归一（prompt/completion/total/cached/cache_creation/reasoning）。
+    if done_usage:
+        frames.append({"type": "usage_update", "usage": dict(done_usage)})
 
     # 累积 final_text：优先 agent_message 文本，其次 reasoning（模型只思考无正文时）。
     texts = [f["item"]["text"] for f in frames
@@ -319,3 +384,10 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(create_app(), host="127.0.0.1", port=int(_env("LUBRICANT_PORT") or 8877))
+
+# ── TODO（D1 协议改造后接） ────────────────────────────────────────────
+# MCP 工具级真挂载：当前 _drive 只把 spec.skills / spec.mcpConfig 播报进 system
+# prompt（能力索引段）；MCP 方法经 capability_call 的真调用需要 mcp_manager（
+# GenericAgent._attach_mcp_tools 那条链，依赖 agent_id 从 agents 表读 principal）。
+# D1 节点协议切 WS 后，这里按 spec.mcp_config 直接构造 MCPManager 挂载，不再绕
+# agents 表。能力清单的"关掉即不可见"已生效；"关掉即不可调"到 D1 收口。

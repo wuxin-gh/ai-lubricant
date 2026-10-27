@@ -174,8 +174,8 @@ async def upload_kb_doc(
     file: UploadFile = File(...),
     title: Optional[str] = Form(None, description="文档标题（缺省用文件名/解析出的标题）"),
     folder_id: Optional[str] = Form(None, description="归属目录 UUID（可选）"),
-    status: str = Form("active", description="文档状态 draft|active|archived"),
-    chunk_status: str = Form("confirmed", description="chunk 闸门 candidate|confirmed（人工上传默认 confirmed）"),
+    status: str = Form("published", description="文档状态 draft|published|archived（上传默认 published=人已审）"),
+    chunk_status: str = Form("confirmed", description="chunk 闸门 candidate|confirmed（上传默认 confirmed）"),
     authorization: Optional[str] = Header(None),
 ) -> dict[str, Any]:
     """上传一个文档 → 解析 → 写 ``mc_kb_doc`` + 分块入 ``mc_kb_chunk``。

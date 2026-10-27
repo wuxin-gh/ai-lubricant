@@ -277,8 +277,8 @@ async def lifespan(_app: FastAPI):
     # 走 HTTP/2 明文（h2c）而 uvicorn 不讲 h2c；放子进程是协议分层的需要，不是为了解耦
     # 部署。``NODE_SERVER_SUPERVISE=false`` 时 main 不拉起（特殊部署逃生门）。
     try:
-        from node_server_supervisor import node_server_supervisor
-        await node_server_supervisor.start()
+        from node_server.wiring import startup as node_server_startup
+        await node_server_startup(app)
     except Exception:
         logger.exception("[node-server] supervisor startup failed; editor/terminal/task routes may fail until node_server is started separately")
 
@@ -908,8 +908,8 @@ async def lifespan(_app: FastAPI):
 
     # 节点控制面子进程：先停它，避免主服务退场时它还在服务节点连接。
     try:
-        from node_server_supervisor import node_server_supervisor
-        await node_server_supervisor.stop()
+        from node_server.wiring import shutdown as node_server_shutdown
+        await node_server_shutdown()
     except Exception:
         logger.exception("[node-server] supervisor shutdown failed")
 
@@ -7544,8 +7544,9 @@ app.include_router(mcp_router)
 # MCP Runtime 合并进主程序：SSE 网关（对外，token 鉴权）+ 管理 API（各路由自带
 # _require_admin）。原独立子进程（supervisor + 回环）已退役，改为进程内挂载；插件在
 # 主 lifespan 里 restore_active_plugins() 注册进 registry 内存单例。
-# （注：这里的「回环」是 mcp-runtime 当年自己的端口，与节点控制面 :8003 无关——
-#  控制面是独立 h2c 子进程，见 lifespan 里的 node_server_supervisor。）
+# （注：这里的「回环」是 mcp-runtime 当年自己的端口，与节点控制面无关——
+#  控制面（D1 后）已并入本进程，WS /ws/node 由 uvicorn 承载，见 lifespan 的
+#  node_server.wiring.startup。）
 from fastapi import WebSocket as _FastApiWebSocket
 from mcp_runtime.sse_gateway import router as mcp_runtime_sse_router
 from mcp_runtime.sse_gateway import device_ws as _device_ws_handler
@@ -7631,12 +7632,11 @@ async def admin_spa_fallback(full_path: str):
 
 
 if __name__ == "__main__":
-    # The data service speaks only HTTP/1.1 + WebSockets + SSE — no h2c. Node
-    # NodeConnect (prior-knowledge HTTP/2 cleartext) therefore still lives in a
-    # separate Hypercorn process (``python -m node_server``) — but that process
-    # is spawned and supervised BY this one (see node_server_supervisor.py, in
-    # lifespan), not started as a separate deployment unit. uvicorn is the
-    # standard ASGI server for this surface and needs no h2 handling.
+    # The data service speaks HTTP/1.1 + WebSockets + SSE. Since D1 the node
+    # control plane (NodeConnect over WebSocket, /ws/node) is merged into THIS
+    # process: uvicorn natively serves the WS endpoint and the whole control
+    # surface mounts via node_server.wiring.startup(app) in lifespan. There is
+    # no separate node_server process (or supervisor child) anymore.
     import socket
     import uvicorn
 
