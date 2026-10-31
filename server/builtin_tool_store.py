@@ -379,6 +379,30 @@ def _token_is_valid(row) -> bool:
     return True
 
 
+async def get_token_by_target(target_type: str, target_id: str | None) -> int | None:
+    """按 (target_type, target_id) 查已存在的 token id（不返回明文）。
+
+    任务=会话后不再每派发一张 task token；调用方用 agent 的身份 token（一张/agent，
+    长期有效）。此函数找目标已发的、仍有效的 token id；无则返回 None，由调用方
+    决定是现签还是降级。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool or target_id is None:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id FROM builtin_tool_tokens
+            WHERE target_type=$1 AND target_id=$2 AND status='active'
+            ORDER BY id DESC LIMIT 1
+            """,
+            target_type,
+            str(target_id),
+        )
+    return int(row["id"]) if row else None
+
+
 async def resolve_token(token: str) -> dict | None:
     """统一鉴权入口：明文 token → principal、内置工具资源、外部服务或身份。
 

@@ -57,7 +57,7 @@ NEW_WRITE_METHODS: dict[str, str] = {
     "workflow.complete": "write",
 }
 
-#: 本轮补齐缺口表的写方法 → 期望 kind（环境/疑问/自定义工具/沉淀）。
+#: 本轮补齐缺口表的写方法 → 期望 kind（环境/疑问）。
 GAP_WRITE_METHODS: dict[str, str] = {
     "env.create": "write",
     "env.update": "write",
@@ -67,9 +67,6 @@ GAP_WRITE_METHODS: dict[str, str] = {
     "env.var.delete": "write",
     "question.raise": "write",
     "question.resolve": "write",
-    "custom_tool.create": "write",
-    "custom_tool.update": "write",
-    "craft.create": "write",
     "case.unlink_scenario": "write",
     # 接口管理（mc_test_api）+ 目录 + OpenAPI 导入 + 接口↔用例/场景直连（P2-P5）
     "api.create": "write",
@@ -105,11 +102,10 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
     "source.fetch": "write",
     "case.scan": "write",
     "knowledge.put": "write",
-    # 阶段 3/4/5：工作流断点 + 确认门 + 工具评审 + 版本捕获
+    # 阶段 3/4/5：工作流断点 + 确认门 + 版本捕获
     "scenario.generate": "write",
     "bug.triage": "write",
     "case.confirm": "write",
-    "tool.register": "write",
     "release.capture": "write",
     "analyst.commit": "write",
 }
@@ -119,8 +115,8 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #: + 测试项目域 19（project.* / git.* / source.* / code.* / release.* / graph.query）
 #: + 阶段 2 双轨数据源 6（project.code.graph / source.fetch / source.list_raw /
 #:   source.adapters / case.scan / knowledge.put）
-#: + 阶段 3/4/5 共 12（scenario.generate / bug.triage / run.status / run.result /
-#:   case.confirm / knowledge.profile / tool.register / analyst.prepare /
+#: + 阶段 3/4/5 共 11（scenario.generate / bug.triage / run.status / run.result /
+#:   case.confirm / knowledge.profile / analyst.prepare /
 #:   analyst.commit / release.capture / release.impact / reliability.report）
 #: = 109（能力面当前真实边界）。
 #: + 版本一等实体 7（project.version.create/list/get/update/delete/build_graph/diff）
@@ -165,7 +161,17 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #: + 探索门/问题库/上线门/报告受众/生成任务列表/run 波次编排 7（explore.plan、
 #:   explore.record、question.sink、release.judge、report.view、genrun.list、
 #:   run.execute_waves；25 号文 §环节7/8/10/11 P2 接线）= 208。
-EXPECTED_TOTAL = 208
+#: + 【补账】此前批次注册但本计数器漏记 45：kb.* 25（kb/methods.py）+ memory.* 3
+#:   （user_platform/memory_methods.py）+ taskrun.* 9 + comment.* 6（26 号文
+#:   taskflow_methods.py）+ testpoint.get/project.version.assets 2 = 253。
+#: + 平台七域方法面 33（2026-10）：squad 8（user_platform/squad_methods.py，含
+#:   接通 service_squad.register_squad_method 的 squad.assign_member）+ worktask 7
+#:   （编程任务 mc_work_task，区别于测试域 task.*）+ version 7（平台版本容器
+#:   mc_version，区别于测试域 project.version.*）+ automation 11（带触发器的
+#:   工作流：workflow_store/scheduler 薄包装）= 286。
+#: + 环境合并写入口 1（env.save：环境本体 + 变量一次写全、全量替换，
+#:   2026-10-30）→ 287。
+EXPECTED_TOTAL = 287
 
 
 @pytest_asyncio.fixture
@@ -518,15 +524,24 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
     me = uuid.uuid4()
     assignee = str(uuid.uuid4())
     run_sid = str(uuid.uuid4())
+    vid = str(uuid.uuid4())  # 版本 id（用户定版：缺陷必须关联版本）
 
     # 标题必填在 schema 层就拦
     no_title = await mcp.call_tool(
         "bug.create",
-        {"run_scenario_id": run_sid, "symptom": "500", "project_id": pid},
+        {"run_scenario_id": run_sid, "symptom": "500", "project_id": pid, "version_id": vid},
     )
     assert no_title["isError"] is True
     assert no_title["structuredContent"]["code"] == "invalid_params"
     assert "title" in no_title["structuredContent"]["details"]["missing"]
+
+    # 版本必填同样在 schema 层拦（缺陷必挂版本）
+    no_version = await mcp.call_tool(
+        "bug.create",
+        {"title": "没挂版本", "project_id": pid},
+    )
+    assert no_version["isError"] is True
+    assert "version_id" in no_version["structuredContent"]["details"]["missing"]
 
     created = await mcp.call_tool(
         "bug.create",
@@ -538,6 +553,7 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
             "repro": {"steps": ["POST /orders"], "env": "staging", "rate": 1},
             "user_id": str(me),
             "project_id": pid,
+            "version_id": vid,
             "assignee_id": assignee,
             "priority": 1,
         },
@@ -556,6 +572,7 @@ async def test_bug_create_and_root_cause_gate(tortoise_db):
             "fingerprint": "FP-" + "c" * 8,
             "user_id": str(me),
             "project_id": pid,
+            "version_id": vid,
             "assignee_id": assignee,
         },
     )

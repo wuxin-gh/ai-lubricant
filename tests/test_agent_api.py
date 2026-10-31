@@ -57,7 +57,7 @@ def test_get_returns_completed_result_after_background_run(monkeypatch):
 
     async def fake_run_task(self, prompt, system_prompt="", max_turns=None):
         seen["prompt"] = prompt
-        seen["model"] = self.config.model
+        seen["model"] = self.config.main_model
         seen["max_turns"] = max_turns
         return [{"result": "CURRENT_TASK_DONE", "data": "done"}]
 
@@ -162,26 +162,8 @@ def test_tools_schema_returns_registered_tool_schemas():
 
 
 def test_skills_and_memory_use_safe_empty_no_pool(monkeypatch):
-    calls = {"skills": 0, "insights": 0, "facts": 0, "archives": 0}
-
-    class FakeMemorySystem:
-        async def list_skills(self, category=None, limit=100):
-            calls["skills"] += 1
-            return []
-
-        async def get_l1_insights(self, category=None, limit=50):
-            calls["insights"] += 1
-            return []
-
-        async def get_l2_facts(self, source=None, limit=100):
-            calls["facts"] += 1
-            return []
-
-        async def get_l4_archive(self, limit=10):
-            calls["archives"] += 1
-            return []
-
-    monkeypatch.setattr(agent_api, "MemorySystem", FakeMemorySystem)
+    # 记忆系统（GA L1/L2/L4）随 D6 统一智能体收敛移除：/agent/memory 是兼容端点，
+    # 返回空三段；不再调用任何底层记忆查询。
     with make_client() as client:
         skills_response = client.get("/agent/skills")
         memory_response = client.get("/agent/memory")
@@ -189,10 +171,9 @@ def test_skills_and_memory_use_safe_empty_no_pool(monkeypatch):
         assert skills_response.status_code == 200
         assert skills_response.json() == {"skills": []}
         assert memory_response.status_code == 200
+        assert memory_response.json()["l1_insights"] == []
+        assert memory_response.json()["l2_facts"] == []
         assert memory_response.json()["l4_archive"] == []
-        assert memory_response.json()["l1_insights"]
-        assert memory_response.json()["l2_facts"]
-        assert calls == {"skills": 0, "insights": 0, "facts": 0, "archives": 1}
 
 
 def test_config_get_and_post_use_in_memory_config():
@@ -201,10 +182,11 @@ def test_config_get_and_post_use_in_memory_config():
         assert initial.status_code == 200
         assert initial.json()["enabled"] is False
 
-        updated = client.post("/agent/config", json={"enabled": True, "model": "phase-3", "unknown": "ignored"})
+        # D6 收敛后 AgentConfig 不再有 api_key/model 列；thinking 是新字段。
+        updated = client.post("/agent/config", json={"enabled": True, "thinking": "high", "unknown": "ignored"})
 
         assert updated.status_code == 200
         assert updated.json()["enabled"] is True
-        assert updated.json()["model"] == "phase-3"
+        assert updated.json()["thinking"] == "high"
         assert "unknown" not in updated.json()
-        assert client.get("/agent/config").json()["model"] == "phase-3"
+        assert client.get("/agent/config").json()["thinking"] == "high"

@@ -92,9 +92,9 @@ def generate(cfg: DepsConfig, *, root: Path | None = None) -> Path:
         )
         return shell + _shquote(body)
 
-    # 节点控制面（python -m node_server）不再单独成 program：main 在自身生命周期
-    # 内把它作为子进程拉起并监管（node_server_supervisor.py，NODE_SERVER_SUPERVISE
-    # 默认 true）。supervisord 只管 main / tunnel-server 两个应用进程。
+    # 节点控制面自 D1 起并入 main 进程（单端口 /ws/node + unary 全在主服务上），
+    # 不再是独立 program，也不是 main 的子进程——supervisord 只托管 main /
+    # tunnel-server 两个应用进程。
     add_program("main", _app_cmd("main.py"), 50, "main.log")
     add_program("tunnel-server", _app_cmd("-m tunnel_server"), 60, "tunnel_server.log")
 

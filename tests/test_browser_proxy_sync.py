@@ -12,7 +12,10 @@ import re
 import pytest
 
 import mcp_builtin.browser_proxy as bp
-from server import db
+# 与被测代码同口径：browser_proxy 运行时取平铺 `db`（pytest.ini pythonpath=server
+# 保证它在测试环境也可导入）。此前 `from server import db` 拿到的是命名空间包下的
+# 另一个模块对象，patch 它的 pool 对 browser_proxy 无效。
+import db
 
 
 class _FakeConn:

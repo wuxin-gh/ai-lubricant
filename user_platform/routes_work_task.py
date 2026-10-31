@@ -7,10 +7,7 @@
 """
 from __future__ import annotations
 
-import uuid
-
 from fastapi import APIRouter, Depends, HTTPException, Query
-from loguru import logger
 from pydantic import BaseModel, Field
 
 from .deps import get_current_user
@@ -23,7 +20,7 @@ from .models_work_task import (
     TASK_PRIORITIES,
     TASK_STATUS_CATEGORIES,
 )
-from .service_work_task import TaskError, work_task_service
+from .service_work_task import InvalidTransition, TaskError, VersionConflict, work_task_service
 
 router = APIRouter(prefix="/api/v1/users/work-tasks", tags=["user-platform-work-tasks"])
 
@@ -76,81 +73,22 @@ class WorkTaskDuplicateReq(BaseModel):
     original_task_id: str
 
 
-# --------------------------------------------------------------------------
-# 会话派发 hook（best-effort；transition 主路径永不因派发失败而失败）
-# --------------------------------------------------------------------------
+class WorkTaskUpdateReq(BaseModel):
+    """任务设置更新（PATCH 语义：只覆盖传入的字段）。
 
-
-async def _resolve_env_id(user_id: str, project_id: str | None) -> str | None:
-    """为派发解析环境：优先 project 匹配，否则该用户最近的一个环境。
-
-    agent↔环境绑定（D6）落地前这是 best-effort——找不到就返回 None，
-    task_service 会建存储态草稿（无节点、不派发）。
+    状态不在这里改——状态机流转走 ``/transition``。None 表示不改该字段；
+    清空指派请传 assignee_type=""，清空项目/版本请传对应字段为 ""。
     """
-    try:
-        from .models_environment import TaskEnvironment
 
-        uid = uuid.UUID(user_id)
-        qs = TaskEnvironment.filter(user_id=uid, enabled=True)
-        if project_id:
-            try:
-                row = await qs.filter(project_id=uuid.UUID(project_id)).first()
-                if row:
-                    return str(row.id)
-            except Exception:  # noqa: BLE001
-                pass
-        row = await qs.order_by("-updated_at").first()
-        return str(row.id) if row else None
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("[work-task] env resolve failed: {}", exc)
-        return None
-
-
-async def _maybe_dispatch_session(
-    *,
-    user_id: str,
-    task: dict,
-    dispatch: dict | None,
-) -> dict | None:
-    """dispatch.action == start_session 时 best-effort 建会话（mc_tasks）。
-
-    - 经由 ``task_service.create_task``（会话域唯一入口）；会话建好后回写
-      ``work_task_service.attach_session``。
-    - env 解析不到（D6 未落地）时建存储态草稿，不派发节点。
-    - 任何异常只记日志，不影响 transition 主路径。
-    """
-    if not dispatch or dispatch.get("action") != "start_session":
-        return None
-    try:
-        from . import task_service
-
-        env_id = await _resolve_env_id(user_id, task.get("project_id"))
-        content = "\n\n".join(
-            part for part in (task.get("title"), task.get("description")) if part
-        )
-        session = await task_service.create_task(
-            user_id,
-            {
-                "task_type": "develop",
-                "content": content,
-                "env_id": env_id,
-            },
-            defer_dispatch=True,
-        )
-        session_id = str(session.get("id") or "")
-        if session_id:
-            await work_task_service.attach_session(task_id=task["id"], session_id=session_id)
-            logger.info(
-                "[work-task] {} 派发会话 {} (env={})",
-                task.get("code"), session_id, env_id or "<none>",
-            )
-            return {"session_id": session_id, "env_id": env_id}
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "[work-task] {} 派发会话失败（transition 不受影响）: {}",
-            task.get("code"), exc,
-        )
-    return None
+    title: str | None = None
+    description: str | None = None
+    priority: int | None = None
+    assignee_type: str | None = None
+    assignee_id: str | None = None
+    stage: int | None = None
+    labels: list[str] | None = None
+    project_id: str | None = None
+    version_id: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -187,6 +125,10 @@ async def list_work_tasks(
     assignee_type: str | None = Query(None),
     assignee_id: str | None = Query(None),
     parent_task_id: str | None = Query(None),
+    created_by: str | None = Query(None),
+    version_id: str | None = Query(None),
+    priority: int | None = Query(None, ge=1, le=3),
+    assigned: bool | None = Query(None),
     include_subtasks: bool = Query(True),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -199,6 +141,10 @@ async def list_work_tasks(
         assignee_type=assignee_type,
         assignee_id=assignee_id,
         parent_task_id=parent_task_id,
+        created_by=created_by,
+        version_id=version_id,
+        priority=priority,
+        assigned=assigned,
         include_subtasks=include_subtasks,
         limit=limit,
         offset=offset,
@@ -230,18 +176,9 @@ async def create_work_task(
         )
     except TaskError as exc:
         raise HTTPException(400, str(exc)) from exc
-    # 新建即 todo + assignee=agent → 立即派发（Multica 语义）
-    dispatch = await _maybe_dispatch_session(
-        user_id=str(user.id),
-        task=task,
-        dispatch=work_task_service.decide_dispatch(
-            assignee_type=req.assignee_type,
-            assignee_id=req.assignee_id,
-            status=req.status,
-        ).__dict__,
-    )
-    if dispatch:
-        task["dispatch_result"] = dispatch
+    # 新建即 todo + assignee=agent → 立即派发（Multica 语义）。派发不再由本层手写
+    # 建会话（失败原因码被吞），统一走系统工作流 run：service.create 已 best-effort
+    # 起 `system:work-task-lifecycle` run，由 dispatch_task 节点分派/停车。
     return task
 
 
@@ -251,6 +188,27 @@ async def get_work_task(task_id: str, user: User = Depends(get_current_user)) ->
         return await work_task_service.get(user_id=str(user.id), task_id=task_id)
     except TaskError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@router.patch("/{task_id}")
+async def update_work_task(
+    task_id: str,
+    req: WorkTaskUpdateReq,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """更新任务设置（PATCH 语义：只覆盖传入的字段；状态流转走 /transition）。"""
+    # model_dump 会把「没传」和「传了 None」都变成 None：用 model_fields_set 区分——
+    # 只有显式传入的字段才进更新集合（这样 assignee_type="" 才能表达清空指派）。
+    fields = {k: getattr(req, k) for k in req.model_fields_set}
+    try:
+        return await work_task_service.update(
+            user_id=str(user.id), task_id=task_id, fields=fields
+        )
+    except VersionConflict as exc:
+        # 乐观锁冲突（并发修改）：409 Conflict，前端提示刷新重试。
+        raise HTTPException(409, str(exc)) from exc
+    except TaskError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 # --------------------------------------------------------------------------
@@ -274,16 +232,15 @@ async def transition_work_task(
             actor_id=str(user.id),
             reason=req.reason,
         )
+    except VersionConflict as exc:
+        # 乐观锁冲突（并发修改）：409 Conflict，前端提示刷新重试；非法状态边仍走 400。
+        raise HTTPException(409, str(exc)) from exc
+    except InvalidTransition as exc:
+        raise HTTPException(400, str(exc)) from exc
     except TaskError as exc:
         raise HTTPException(400, str(exc)) from exc
-    # in_progress + assignee=agent → best-effort 建会话
-    dispatch_result = await _maybe_dispatch_session(
-        user_id=str(user.id),
-        task=result,
-        dispatch=result.get("dispatch"),
-    )
-    if dispatch_result:
-        result["dispatch_result"] = dispatch_result
+    # 状态流转的派发/唤醒/收口统一由系统工作流负责（service.transition 已 best-effort
+    # 调 wake_runs_for_task / retire）。本层不再手写建会话。
     return result
 
 
@@ -348,3 +305,23 @@ async def list_duplicates(task_id: str, user: User = Depends(get_current_user)) 
         user_id=str(user.id), original_task_id=task_id
     )
     return {"items": items}
+
+
+# --------------------------------------------------------------------------
+# 删除
+# --------------------------------------------------------------------------
+
+
+@router.delete("/{task_id}")
+async def delete_work_task(
+    task_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """删除任务（硬删除，不可恢复；连同子任务一并删除）。
+
+    任务不存在 / 不属于当前用户 → 404。删除只动任务（Issue）行，名下会话
+    （mc_tasks）作为会话域的事实保留。
+    """
+    try:
+        return await work_task_service.delete(user_id=str(user.id), task_id=task_id)
+    except TaskError as exc:
+        raise HTTPException(404, str(exc)) from exc

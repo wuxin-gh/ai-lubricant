@@ -36,9 +36,9 @@ COPY . .
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
 
-# 暴露端口：8001 数据服务 / 8003 节点控制面 / 8004 Tunnel Runtime
-# （同一镜像承载三个入口，由 docker-compose 按服务分配 command）
-EXPOSE 8001 8003 8004
+# 暴露端口：8001 数据服务 + 节点控制面（D1 合并单端口） / 8004 Tunnel Runtime
+# （同一镜像承载多个入口，由 docker-compose 按服务分配 command）
+EXPOSE 8001 8004
 
 # 启动命令
 CMD ["python", "main.py"]

@@ -82,7 +82,7 @@ def _env_rows(*, enabled=True, project_id=PROJECT_ID, submodule_paths=None):
     return [
         ("FROM mc_tasks WHERE id", None),  # id is not a task → environment path
         (
-            "FROM mc_task_environments WHERE id",
+            "FROM agents WHERE env_id",
             {
                 "enabled": enabled,
                 "project_id": project_id,
@@ -124,7 +124,7 @@ async def test_disabled_environment_is_revoked(fake_pool):
 
 @pytest.mark.asyncio
 async def test_missing_environment_is_revoked(fake_pool):
-    fake_pool([("FROM mc_tasks WHERE id", None), ("FROM mc_task_environments WHERE id", None)])
+    fake_pool([("FROM mc_tasks WHERE id", None), ("FROM agents WHERE env_id", None)])
     with pytest.raises(git_proxy._GitProxyError) as exc:
         await git_proxy._resolve(str(ENV_ID), "main")
     assert exc.value.status == 403

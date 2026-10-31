@@ -1,13 +1,11 @@
-"""质量域服务（``design §15.2`` 疑问 + ``§15.6`` 沉淀）—— 流程一等公民的落库。
+"""质量域服务（``design §15.2`` 疑问）—— 流程一等公民的落库。
 
-两个"流程一等公民"域的 CRUD（全异步、纯函数、无类状态）：
+疑问域的 CRUD（全异步、纯函数、无类状态）：
 
 * **疑问（§15.2）** —— :func:`raise_question` / :func:`resolve_question` /
   :func:`list_questions` / :func:`get_question`。核心约束：**未解决疑问阻塞
   下游**——:func:`assert_not_blocked` 供用例/场景进下游前调用（带 open
   疑问即拒）。
-* **沉淀（§15.6）** —— :func:`create_craft` / :func:`load_craft`（按
-  type+target 读，供 AI 按需加载）/ :func:`list_craft` / :func:`update_craft`。
 
 枚举取值集中在 :mod:`testing_platform.quality.models`（``*_STATUSES`` 等），
 不在此重复硬编码。
@@ -21,33 +19,22 @@ from typing import Any, Mapping, Optional, Sequence
 from tortoise.exceptions import DoesNotExist
 
 from .models import (
-    CRAFT_SCOPES,
-    CRAFT_STATUSES,
-    CRAFT_TARGETS,
-    CRAFT_TYPES,
     QUESTION_ORIGINS,
     QUESTION_RESOLUTIONS,
     QUESTION_STATUSES,
-    CraftNotFoundError,
-    CraftValidationError,
     QuestionBlockingError,
     QuestionNotFoundError,
     QuestionValidationError,
-    TestCraftAsset,
     TestQuestion,
 )
 
 __all__ = [
     "assert_not_blocked",
-    "create_craft",
     "get_question",
-    "list_craft",
     "list_questions",
-    "load_craft",
     "open_questions_for",
     "raise_question",
     "resolve_question",
-    "update_craft",
 ]
 
 
@@ -196,111 +183,3 @@ async def assert_not_blocked(project_id: Any, ref_id: Any) -> None:
     blocking = await open_questions_for(project_id, ref_id)
     if blocking:
         raise QuestionBlockingError(ref_id, [q.id for q in blocking])
-
-
-# ── 沉淀四件套（§15.6）──────────────────────────────────────────
-async def create_craft(
-    *,
-    type: str,
-    target: str,
-    scope: str = "project",
-    content: Optional[Any] = None,
-    status: str = "active",
-) -> TestCraftAsset:
-    """建沉淀资产（design §15.6）。
-
-    ``type``（convention/template/sample/validator）+ ``target``
-    （scenario/case/tool）必填；``scope``（common/framework/project）
-    决定加载层。``content`` 结构化或文本（JSONB）。
-    """
-    craft_type = _validate_enum(type, CRAFT_TYPES, field="type", required=True)
-    craft_target = _validate_enum(target, CRAFT_TARGETS, field="target", required=True)
-    craft_scope = _validate_enum(scope, CRAFT_SCOPES, field="scope", required=False) or "project"
-    craft_status = _validate_enum(status, CRAFT_STATUSES, field="status", required=False) or "active"
-
-    payload = content if isinstance(content, Mapping) else {"text": content}
-    return await TestCraftAsset.create(
-        type=craft_type,
-        scope=craft_scope,
-        target=craft_target,
-        content=_jsonify(dict(payload or {})),
-        status=craft_status,
-    )
-
-
-async def get_craft(craft_id: Any) -> TestCraftAsset:
-    try:
-        return await TestCraftAsset.get(id=_as_uuid(craft_id, field="craft_id"))
-    except DoesNotExist:
-        raise CraftNotFoundError(f"沉淀资产不存在：{craft_id!r}") from None
-
-
-async def list_craft(
-    *,
-    type: Optional[str] = None,
-    scope: Optional[str] = None,
-    target: Optional[str] = None,
-    status: Optional[str] = None,
-) -> list[TestCraftAsset]:
-    """列沉淀资产（按 type/scope/target/status 任意收窄）。"""
-    qs = TestCraftAsset.all()
-    if type:
-        qs = qs.filter(type=_validate_enum(type, CRAFT_TYPES, field="type", required=True))
-    if scope:
-        qs = qs.filter(scope=_validate_enum(scope, CRAFT_SCOPES, field="scope", required=True))
-    if target:
-        qs = qs.filter(target=_validate_enum(target, CRAFT_TARGETS, field="target", required=True))
-    if status:
-        qs = qs.filter(status=status)
-    return await qs.order_by("scope", "type", "id")
-
-
-async def load_craft(
-    *,
-    type: Optional[str] = None,
-    target: Optional[str] = None,
-    scope: Optional[str] = None,
-) -> list[TestCraftAsset]:
-    """**按需加载**（design §15.6：``craft.load``）——AI 按当前上下文取相关层。
-
-    只返回 ``status=active`` 的资产（draft/deprecated/archived 不进加载面）；
-    可按 type+target（+scope）收窄，``common → framework → project`` 分层排序
-    （通用在前，项目特有在后，后加载的覆盖前层）。
-    """
-    qs = TestCraftAsset.filter(status="active")
-    if type:
-        qs = qs.filter(type=_validate_enum(type, CRAFT_TYPES, field="type", required=True))
-    if target:
-        qs = qs.filter(target=_validate_enum(target, CRAFT_TARGETS, field="target", required=True))
-    if scope:
-        qs = qs.filter(scope=_validate_enum(scope, CRAFT_SCOPES, field="scope", required=True))
-    rows = await qs
-    order = {name: idx for idx, name in enumerate(CRAFT_SCOPES)}
-    return sorted(rows, key=lambda r: (order.get(r.scope, 99), r.type, str(r.id)))
-
-
-async def update_craft(
-    craft_id: Any,
-    *,
-    content: Optional[Any] = None,
-    status: Optional[str] = None,
-    scope: Optional[str] = None,
-) -> TestCraftAsset:
-    """改沉淀资产（内容/状态/层）。改动即递增 version。"""
-    craft = await get_craft(craft_id)
-    changed = False
-    if content is not None:
-        payload = content if isinstance(content, Mapping) else {"text": content}
-        craft.content = _jsonify(dict(payload))
-        changed = True
-    if status is not None:
-        craft.status = _validate_enum(status, CRAFT_STATUSES, field="status", required=True)
-        changed = True
-    if scope is not None:
-        craft.scope = _validate_enum(scope, CRAFT_SCOPES, field="scope", required=True)
-        changed = True
-    if not changed:
-        raise CraftValidationError("craft.update 未提供任何字段")
-    craft.version = int(craft.version or 1) + 1
-    await craft.save()
-    return craft

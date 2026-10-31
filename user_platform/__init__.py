@@ -181,6 +181,8 @@ def mount_routes(app) -> bool:
         from .routes_collab import router as collab_router
         # 版本容器（D8，2026-10-28）
         from .routes_version import router as version_router
+        # 记忆管理面（人：预筛 + 终审 + 作用域列表，2026-10-28）
+        from .routes_memory import router as memory_router
         app.include_router(server_router)
         app.include_router(captcha_router)
         app.include_router(user_models_router)
@@ -239,6 +241,7 @@ def mount_routes(app) -> bool:
         app.include_router(work_task_router)
         app.include_router(collab_router)
         app.include_router(version_router)
+        app.include_router(memory_router)
 
         # 市场。两组路由都常驻挂载：「看市场」与「管市场」的分界改在请求时判定——
         # - 公开 /status 一直可用，前端据此探测 enabled/writable（导航显隐靠它）。

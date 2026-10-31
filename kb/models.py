@@ -1,82 +1,124 @@
-"""知识库维度（kb）数据模型 —— ``mc_kb_*``（平台级，不绑测试域）。
+"""Wiki 维度（kb 包，表前缀 ``mc_wiki_*``）—— 绑项目的知识库，pgvector 检索。
 
-定位（定案 2026-10-25）：团队知识库服务，自建 RAG + 自建 Wiki + agent 通过
-能力面/MCP 调用；对外走 API key + REST/MCP。语料四源：upload（内部/客户上传）、
-web（外部抓取）、api（外部推送）、agent（沉淀，过 candidate 闸）。
+设计定案（2026-10-31，一次到位重做）：
+
+* **砍掉「知识库容器」**：不再有 ``mc_kb``（库）/ ``mc_kb_source``（源）/
+  目录树。wiki 页面直接绑 ``project_id``（必填）——一个项目一份 wiki，
+  进项目即可写页面，不需要先建库、选库。
+* **状态机不变**：``mc_wiki_doc.status`` = draft/checking/generating/published/
+  archived（沿用旧 ``mc_kb_doc`` 语义，见 ``kb/service.py`` 的 DOC_STATUSES）。
+* **AI 属性拆独立列**：summary / tags / keywords / function_points / ownership
+  各自成列 + 各自索引 = 各自独立的检索维度；``ai_tsvector`` 是它们的加权合成列
+  （元数据层 FTS）；``summary_embedding`` 是 doc 级锚向量（两段式检索的 Stage A）。
+* **向量一次到位上 pgvector**：列类型 ``halfvec(2048)``（fp16，存储减半，HNSW 支持），
+  检索走 HNSW kNN，不再拉全量进 Python 算余弦。
 
 四张表：
 
 ======  ============================================================
 表       说明
 ======  ============================================================
-``mc_kb``            知识库（容器，owner + 可见性）
-``mc_kb_source``     源配置（四种 kind + 同步策略）
-``mc_kb_doc``        文档页（Tiptap JSON + 纯文本投影，人读 wiki 面）
-``mc_kb_chunk``      分块（向量 + tsvector，agent 读检索面）
+``mc_wiki_doc``          wiki 页面（Tiptap JSON + 纯文本投影 + AI 属性 + 锚向量）
+``mc_wiki_chunk``        分块（halfvec 向量 + tsvector，检索面）
+``mc_wiki_doc_version``  页面版本快照（每次内容实质变更落一条）
+``mc_wiki_review_flag``  下游产物溯源 + 失效传播
 ======  ============================================================
 
 约定照 ``testing_platform/knowledge/models.py``：``id`` UUID PK、``mc_`` 前缀、
-JSONB 走 ``JSONField``、pos 列 inline；同一张表的 DDL 裸字符串 + Tortoise Model
-双轨（``create_tables_via_pg()`` 供 asyncpg-only 部署建表）。
-
-向量存储：**float[] + numpy 余弦**（spike 定版，2026-10-25）。平台 PG 是
-`postgres:16-alpine` 官方裸镜像（`docker-compose.yml:65`）+ 现网那台
-`extension "vector" is not available`——pgvector 不可用。退路照
-``docs/knowledge-platform/research.md`` 定的"float[] 起步、pgvector 非硬依赖、
-接口不变"：列用 ``DOUBLE PRECISION[]``，检索 numpy 算余弦 + PG 内联内积；
-等运维把 compose 换成 ``pgvector/pgvector:pg16`` + ``CREATE EXTENSION`` 后，
-改列类型 + 加 HNSW/IVFFlat 索引即可，``kb.search`` 入参/出参签名不动。
-
-``tokens`` 用 tsvector（PG 内置，不需扩展）——jieba 预分词进 tsvector，
-spike 先以 ``plainto_tsquery('simple', q)`` 起步（中文切词后置调优）。
+JSONB 走 ``JSONField``；同一张表的 DDL 裸字符串 + Tortoise Model 双轨。
+``summary_embedding`` / ``embedding`` / ``ai_tsvector`` 三列不是 Tortoise 原生字段
+（halfvec/tsvector 无对应），不写进 Model——裸 DDL 建 + ``ensure_wiki_columns`` 补；
+检索全走内联 SQL。
 """
 from __future__ import annotations
 
 from tortoise import fields
 from tortoise.models import Model
 
-#: pgvector 建表用的向量维度（Qwen embedding 系列为 1024；实际写入按模型输出长度）。
-KB_EMBEDDING_DIM = 1024
+#: 向量维度（halfvec(2048)）——当前 embedding 模型 nemotron-3-embed-1b 的输出维度。
+#: 一个项目固定一种模型/维度；换模型规则见 ``docs``：#同维度全量重刷#、#异维度新列迁移#。
+WIKI_EMBEDDING_DIM = 2048
 
-# 同步策略（source.sync_policy）：manual / scheduled / webhook / on_demand。
-SYNC_POLICIES = ("manual", "scheduled", "webhook", "on_demand")
-# 源 kind（source.kind）：upload / web / api / agent。
-SOURCE_KINDS = ("upload", "web", "api", "agent")
-# chunk 状态：candidate（未审，不进检索池）/ confirmed（已审，可检索）。
-CHUNK_STATUSES = ("candidate", "confirmed")
+#: AI 属性生成状态（``mc_wiki_doc.ai_status``）。
+#: pending 待生成 / running 生成中 / ready 已成 / failed 失败可重试。
+AI_STATUSES = ("pending", "running", "ready", "failed")
+
+#: pgvector 扩展名（boot 期 ensure_wiki_extension 尝试 CREATE EXTENSION）。
+PGVECTOR_EXTENSION = "vector"
 
 
 # ---------------------------------------------------------------------------
 # 裸 DDL（供 PostgresClient.pool 部署建表；Tortoise 初始化走同表 Model）
 # ---------------------------------------------------------------------------
-#: ``mc_kb_doc_version`` 建表 DDL——wiki 页面版本快照（wiki-design.md §4）。
-#: 每次「内容有实质变更」的保存先落一条快照再 bump ``mc_kb_doc.version``；
-#: 恢复 = 用旧快照 content 走一遍保存链路（生成**新** version），不回滚指针。
-#: 单独抽成常量：``ensure_kb_columns``（Tortoise 路径）也要执行它，让已存在的
-#: 老库不经 generate_schemas 也能补出本表（IF NOT EXISTS 幂等）。
-_DOC_VERSION_DDL = """
-    CREATE TABLE IF NOT EXISTS mc_kb_doc_version (
-        id          UUID PRIMARY KEY,
-        doc_id      UUID NOT NULL,
-        kb_id       UUID,
-        version     INTEGER NOT NULL,
-        title       TEXT,
-        content     JSONB NOT NULL DEFAULT '{}'::jsonb,
-        text        TEXT,
-        created_by  UUID,
-        created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+#: ``mc_wiki_doc`` —— wiki 页面主表（替代旧 ``mc_kb_doc``；砍 kb_id/folder_id/source_id）。
+_DOC_DDL = f"""
+    CREATE TABLE IF NOT EXISTS mc_wiki_doc (
+        id                UUID PRIMARY KEY,
+        project_id        UUID NOT NULL,
+        version_id        UUID,
+        title             TEXT,
+        content           JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+        text              TEXT,
+        summary           TEXT,
+        tags              JSONB NOT NULL DEFAULT '[]'::jsonb,
+        keywords          JSONB NOT NULL DEFAULT '[]'::jsonb,
+        function_points   JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ownership         TEXT,
+        ai_status         VARCHAR(16) NOT NULL DEFAULT 'pending',
+        ai_text_hash      VARCHAR(64),
+        ai_error          TEXT,
+        ai_tsvector       tsvector,
+        status            VARCHAR(16) NOT NULL DEFAULT 'draft',
+        doc_version       INTEGER NOT NULL DEFAULT 1,
+        current_snap_id   UUID,
+        created_by        UUID,
+        created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """
 
-#: ``mc_kb_review_flag`` 建表 DDL——下游产物溯源 + 失效传播（09-knowledge.md §3.5）。
-#: 下游产物（用例/需求/其它文档）基于某 KB 文档的某「已发布版本」生成时写一行溯源
-#: （target=下游产物，source=KB 文档版本，state=ok）。该 KB 文档发布新版
-#: （current_version_id 推进）时，旧版对应的溯源行被 UPDATE 成 ``review_needed``
-#: （「待复核」）——只标记，不自动改下游。来源记录仅作溯源，不参与检索读取。
+#: ``mc_wiki_chunk`` —— 分块表（替代旧 ``mc_kb_chunk``；kb_id→project_id 冗余）。
+_CHUNK_DDL = f"""
+    CREATE TABLE IF NOT EXISTS mc_wiki_chunk (
+        id          UUID PRIMARY KEY,
+        doc_id      UUID NOT NULL,
+        project_id  UUID NOT NULL,
+        chunk_index INTEGER NOT NULL DEFAULT 0,
+        text        TEXT,
+        hash        VARCHAR(64),
+        tokens      tsvector,
+        model       VARCHAR(64),
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (doc_id, chunk_index)
+    )
+    """
+
+#: ``mc_wiki_doc_version`` —— 版本快照（连 AI 属性一起存，恢复时属性一起回）。
+_DOC_VERSION_DDL = """
+    CREATE TABLE IF NOT EXISTS mc_wiki_doc_version (
+        id              UUID PRIMARY KEY,
+        doc_id          UUID NOT NULL,
+        project_id      UUID,
+        version         INTEGER NOT NULL,
+        title           TEXT,
+        content         JSONB NOT NULL DEFAULT '{}'::jsonb,
+        text            TEXT,
+        summary         TEXT,
+        tags            JSONB NOT NULL DEFAULT '[]'::jsonb,
+        keywords        JSONB NOT NULL DEFAULT '[]'::jsonb,
+        function_points JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ownership       TEXT,
+        created_by      UUID,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """
+
+#: ``mc_wiki_review_flag`` —— 下游产物溯源 + 失效传播。
 _REVIEW_FLAG_DDL = """
-    CREATE TABLE IF NOT EXISTS mc_kb_review_flag (
+    CREATE TABLE IF NOT EXISTS mc_wiki_review_flag (
         id                UUID PRIMARY KEY,
-        kb_id             UUID NOT NULL,
+        project_id        UUID,
         source_doc_id     UUID NOT NULL,
         source_version_id UUID,
         target_type       VARCHAR(64) NOT NULL,
@@ -88,230 +130,129 @@ _REVIEW_FLAG_DDL = """
     )
     """
 
-DDL = [
-    """
-    CREATE TABLE IF NOT EXISTS mc_kb (
-        id          UUID PRIMARY KEY,
-        code        VARCHAR(32)  NOT NULL,
-        name        VARCHAR(256) NOT NULL,
-        description TEXT,
-        owner_user_id UUID,
-        visibility  VARCHAR(16)  NOT NULL DEFAULT 'private',
-        status      VARCHAR(16)  NOT NULL DEFAULT 'active',
-        embedding_model  VARCHAR(64),
-        embedding_dim    INTEGER,
-        embedding_api_key_id INTEGER,
-        version     INTEGER      NOT NULL DEFAULT 1,
-        created_by  UUID,
-        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS mc_kb_source (
-        id             UUID PRIMARY KEY,
-        kb_id          UUID NOT NULL,
-        kind           VARCHAR(16)  NOT NULL,
-        adapter_type   VARCHAR(32)  NOT NULL,
-        name           VARCHAR(256) NOT NULL,
-        config         JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        sync_policy    VARCHAR(16)  NOT NULL DEFAULT 'manual',
-        schedule       JSONB,
-        last_synced_at TIMESTAMPTZ,
-        status         VARCHAR(16)  NOT NULL DEFAULT 'active',
-        created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at     TIMESTAMPTZ  NOT NULL DEFAULT now()
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS mc_kb_doc (
-        id          UUID PRIMARY KEY,
-        kb_id       UUID NOT NULL,
-        source_id   UUID,
-        title       TEXT,
-        content     JSONB NOT NULL DEFAULT '{}'::jsonb,
-        text        TEXT,
-        folder_id   UUID,
-        status      VARCHAR(16) NOT NULL DEFAULT 'draft',
-        current_version_id UUID,
-        version     INTEGER NOT NULL DEFAULT 1,
-        created_by  UUID,
-        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-    """,
-    f"""
-    CREATE TABLE IF NOT EXISTS mc_kb_chunk (
-        id          UUID PRIMARY KEY,
-        kb_id       UUID NOT NULL,
-        doc_id      UUID,
-        source_id   UUID,
-        chunk_index INTEGER NOT NULL DEFAULT 0,
-        text        TEXT,
-        embedding   DOUBLE PRECISION[],
-        tokens      tsvector,
-        model       VARCHAR(64),
-        status      VARCHAR(16) NOT NULL DEFAULT 'candidate',
-        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-    """,
-    _DOC_VERSION_DDL,
-    _REVIEW_FLAG_DDL,
-]
+DDL = [_DOC_DDL, _CHUNK_DDL, _DOC_VERSION_DDL, _REVIEW_FLAG_DDL]
 
-#: 索引在 Tortoise Model 的 Meta.indexes 与建表后单独 execute 里给出（避免 DDL 里
-#: 显式 CREATE INDEX 与 Aerich 冲突）。裸 pgvector 检索走内联 SQL，不用 ORM。
+#: 索引（**不依赖 pgvector**）：作用域 / AI 属性 GIN / btree / 版本 / 溯源。
+#: 这些在裸 PG 上也能建，缺 pgvector 时仍要建（否则文字功能也退化）。
 _INDEX_SQL = [
-    "CREATE INDEX IF NOT EXISTS idx_kb_chunk_kb ON mc_kb_chunk (kb_id, status);",
-    "CREATE INDEX IF NOT EXISTS idx_kb_doc_kb ON mc_kb_doc (kb_id);",
-    "CREATE INDEX IF NOT EXISTS idx_kb_source_kb ON mc_kb_source (kb_id);",
-    # 版本快照：按 doc 取最近版本（列表 + 恢复都走这条）。DESC 让「最新 N 条」免排序。
-    "CREATE INDEX IF NOT EXISTS idx_kb_doc_version_doc ON mc_kb_doc_version (doc_id, version DESC);",
-    # 溯源/待复核：按源文档查下游产物（失效传播 UPDATE 走这条）；按 target 查来源（读取用）。
-    "CREATE INDEX IF NOT EXISTS idx_kb_review_flag_source ON mc_kb_review_flag (source_doc_id, state);",
-    "CREATE INDEX IF NOT EXISTS idx_kb_review_flag_target ON mc_kb_review_flag (target_type, target_id);",
+    # 作用域：按项目/版本/状态过滤（Stage A 硬过滤主路径）。
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_scope ON mc_wiki_doc (project_id, version_id, status);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_project ON mc_wiki_doc (project_id);",
+    # AI 属性：各自独立检索维度（GIN 包含查询 / btree 等值）。
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_tags ON mc_wiki_doc USING GIN (tags jsonb_path_ops);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_keywords ON mc_wiki_doc USING GIN (keywords jsonb_path_ops);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_fpoints ON mc_wiki_doc USING GIN (function_points jsonb_path_ops);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_ownership ON mc_wiki_doc (ownership);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_ai_fts ON mc_wiki_doc USING GIN (ai_tsvector);",
+    # chunk：doc 定位 + FTS（现状缺失）。
+    "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_doc ON mc_wiki_chunk (doc_id);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_project ON mc_wiki_chunk (project_id);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_fts ON mc_wiki_chunk USING GIN (tokens);",
+    # 版本快照 / 溯源（同旧表语义）。
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_version_doc ON mc_wiki_doc_version (doc_id, version DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_review_flag_source ON mc_wiki_review_flag (source_doc_id, state);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_review_flag_target ON mc_wiki_review_flag (target_type, target_id);",
 ]
 
-#: Tortoise ``generate_schemas(safe=True)`` 只建表不补列，而 ``embedding``/``tokens``
-#: 不是 Model 字段（pgvector/tsvector 无原生 Tortoise 字段）→ 走 Tortoise 路径建出
-#: 的 ``mc_kb_chunk`` 会缺这两列。这两条 ALTER 在 generate_schemas 之后跑、幂等。
-_ADD_COLUMN_SQL = [
-    "ALTER TABLE mc_kb_chunk ADD COLUMN IF NOT EXISTS embedding DOUBLE PRECISION[];",
-    "ALTER TABLE mc_kb_chunk ADD COLUMN IF NOT EXISTS tokens tsvector;",
-    "ALTER TABLE mc_kb ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(64);",
-    "ALTER TABLE mc_kb ADD COLUMN IF NOT EXISTS embedding_dim INTEGER;",
-    "ALTER TABLE mc_kb ADD COLUMN IF NOT EXISTS embedding_api_key_id INTEGER;",
-    "ALTER TABLE mc_kb DROP COLUMN IF EXISTS embedding_api_key;",  # 明文列废弃，改用 api_keys.id 引用
-    # 草稿→发布双态：current_version_id 指向当前「已发布」快照（mc_kb_doc_version.id）。
-    # NULL = 从未发布（草稿）。发布动作写它；失效传播按它判断旧版溯源行是否标待复核。
-    "ALTER TABLE mc_kb_doc ADD COLUMN IF NOT EXISTS current_version_id UUID;",
+#: 向量索引（**依赖 pgvector**）：HNSW kNN。缺扩展时跳过（向量列与检索都不可用）。
+_VECTOR_INDEX_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_wiki_doc_sem ON mc_wiki_doc "
+    "USING hnsw (summary_embedding halfvec_cosine_ops);",
+    "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_sem ON mc_wiki_chunk "
+    "USING hnsw (embedding halfvec_cosine_ops);",
+]
+
+#: 列补建（**不依赖 pgvector**）：tsvector 是 PG 内置；hash 普通列。裸 PG 也能建。
+_BASE_COLUMN_SQL = [
+    "ALTER TABLE mc_wiki_doc ADD COLUMN IF NOT EXISTS ai_tsvector tsvector;",
+    "ALTER TABLE mc_wiki_chunk ADD COLUMN IF NOT EXISTS tokens tsvector;",
+    "ALTER TABLE mc_wiki_chunk ADD COLUMN IF NOT EXISTS hash VARCHAR(64);",
+]
+
+#: 向量列补建（**依赖 pgvector**）：halfvec 列。缺扩展时跳过。
+_VECTOR_COLUMN_SQL = [
+    f"ALTER TABLE mc_wiki_doc ADD COLUMN IF NOT EXISTS summary_embedding halfvec({WIKI_EMBEDDING_DIM});",
+    f"ALTER TABLE mc_wiki_chunk ADD COLUMN IF NOT EXISTS embedding halfvec({WIKI_EMBEDDING_DIM});",
 ]
 
 
 # ---------------------------------------------------------------------------
 # Tortoise Models（Tortoise 初始化路径；与 DDL 同表）
 # ---------------------------------------------------------------------------
-class KB(Model):
-    """知识库容器。"""
+class WikiDoc(Model):
+    """wiki 页面（人读面：Tiptap content + AI 属性 + doc 级锚向量）。"""
 
     id = fields.UUIDField(pk=True)
-    code = fields.CharField(max_length=32, unique=True)
-    name = fields.CharField(max_length=256)
-    description = fields.TextField(null=True)
-    owner_user_id = fields.UUIDField(null=True)
-    visibility = fields.CharField(max_length=16, default="private")
-    status = fields.CharField(max_length=16, default="active")
-    # 项目级 embedding 配置：只存模型名 + 维度，key/base_url 在供应商区统一管。
-    embedding_model = fields.CharField(max_length=64, null=True)
-    embedding_dim = fields.IntField(null=True)
-    embedding_api_key_id = fields.IntField(null=True)  # 项目级 API key = api_keys.id 引用（明文不落 kb）
-    version = fields.IntField(default=1)
-    created_by = fields.UUIDField(null=True)
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    class Meta:
-        table = "mc_kb"
-
-
-class KbSource(Model):
-    """源配置（四种 kind）。"""
-
-    id = fields.UUIDField(pk=True)
-    kb_id = fields.UUIDField()
-    kind = fields.CharField(max_length=16)
-    adapter_type = fields.CharField(max_length=32)
-    name = fields.CharField(max_length=256)
-    config = fields.JSONField(default=dict)
-    sync_policy = fields.CharField(max_length=16, default="manual")
-    schedule = fields.JSONField(null=True)
-    last_synced_at = fields.DatetimeField(null=True)
-    status = fields.CharField(max_length=16, default="active")
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    class Meta:
-        table = "mc_kb_source"
-
-
-class KbDoc(Model):
-    """文档页（Tiptap JSON + 纯文本投影）。"""
-
-    id = fields.UUIDField(pk=True)
-    kb_id = fields.UUIDField()
-    source_id = fields.UUIDField(null=True)
+    project_id = fields.UUIDField()                       # 绑项目（必填）
+    version_id = fields.UUIDField(null=True)             # 绑 mc_version；NULL=全局
     title = fields.TextField(null=True)
     content = fields.JSONField(default=dict)
     text = fields.TextField(null=True)
-    folder_id = fields.UUIDField(null=True)
+    # ── AI 属性（独立列，各自检索维度）──
+    summary = fields.TextField(null=True)
+    tags = fields.JSONField(default=list)
+    keywords = fields.JSONField(default=list)
+    function_points = fields.JSONField(default=list)
+    ownership = fields.CharField(max_length=128, null=True)
+    ai_status = fields.CharField(max_length=16, default="pending")
+    ai_text_hash = fields.CharField(max_length=64, null=True)
+    ai_error = fields.TextField(null=True)
+    # summary_embedding（halfvec）/ ai_tsvector 走裸 DDL，不进 Model。
     status = fields.CharField(max_length=16, default="draft")
-    current_version_id = fields.UUIDField(null=True)
-    version = fields.IntField(default=1)
+    doc_version = fields.IntField(default=1)
+    current_snap_id = fields.UUIDField(null=True)
     created_by = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
-        table = "mc_kb_doc"
+        table = "mc_wiki_doc"
 
 
-class KbChunk(Model):
-    """分块（向量 + tsvector）。embedding/model/dim 记来源；换模型全量重建。"""
-
-    id = fields.UUIDField(pk=True)
-    kb_id = fields.UUIDField()
-    doc_id = fields.UUIDField(null=True)
-    source_id = fields.UUIDField(null=True)
-    chunk_index = fields.IntField(default=0)
-    text = fields.TextField(null=True)
-    model = fields.CharField(max_length=64, null=True)
-    status = fields.CharField(max_length=16, default="candidate")
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    # embedding / tokens 两列不进 Tortoise 字段（pgvector / tsvector 无原生字段），
-    # 裸 DDL 建表 + 检索全走内联 SQL。
-
-    class Meta:
-        table = "mc_kb_chunk"
-
-
-class KbDocVersion(Model):
-    """文档版本快照（wiki-design.md §4）。
-
-    每次「内容有实质变更」的保存落一条（version 与当时的 ``mc_kb_doc.version``
-    同值）；恢复 = 用旧快照 content 走一遍保存链路（生成**新** version 快照），
-    **不回滚 version 指针**——避免版本号回退打乱 chunk/检索口径。P0 不做清理，
-    后续按「每 doc 保留最近 N 条」定时清。
-    """
+class WikiChunk(Model):
+    """分块（向量 + tsvector）。embedding/tokens/hash 走裸 DDL + 内联 SQL。"""
 
     id = fields.UUIDField(pk=True)
     doc_id = fields.UUIDField()
-    kb_id = fields.UUIDField(null=True)
+    project_id = fields.UUIDField()
+    chunk_index = fields.IntField(default=0)
+    text = fields.TextField(null=True)
+    model = fields.CharField(max_length=64, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_wiki_chunk"
+
+
+class WikiDocVersion(Model):
+    """页面版本快照（含 AI 属性；恢复 = 走一遍保存链生成新 version，不回滚指针）。"""
+
+    id = fields.UUIDField(pk=True)
+    doc_id = fields.UUIDField()
+    project_id = fields.UUIDField(null=True)
     version = fields.IntField()
     title = fields.TextField(null=True)
     content = fields.JSONField(default=dict)
     text = fields.TextField(null=True)
+    summary = fields.TextField(null=True)
+    tags = fields.JSONField(default=list)
+    keywords = fields.JSONField(default=list)
+    function_points = fields.JSONField(default=list)
+    ownership = fields.CharField(max_length=128, null=True)
     created_by = fields.UUIDField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
-        table = "mc_kb_doc_version"
+        table = "mc_wiki_doc_version"
         indexes = (("doc_id",),)
 
 
-class KbReviewFlag(Model):
-    """下游产物溯源行（09-knowledge.md §3.5 失效传播）。
-
-    下游产物（用例/需求/其它文档）基于某 KB 文档的「已发布版本」生成时落一行：
-    ``state='ok'`` + ``source_version_id`` = 当时的当前版本。该 KB 文档发布新版
-    （:func:`kb.service.publish_doc` 推进 ``current_version_id``）时，旧版对应的
-    行被 UPDATE 成 ``state='review_needed'``——只标记，不自动改下游。
-    """
+class WikiReviewFlag(Model):
+    """下游产物溯源行（失效传播：源文档发新版 → 旧版溯源标 review_needed）。"""
 
     id = fields.UUIDField(pk=True)
-    kb_id = fields.UUIDField()
+    project_id = fields.UUIDField(null=True)
     source_doc_id = fields.UUIDField()
     source_version_id = fields.UUIDField(null=True)
     target_type = fields.CharField(max_length=64)
@@ -322,12 +263,12 @@ class KbReviewFlag(Model):
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
-        table = "mc_kb_review_flag"
+        table = "mc_wiki_review_flag"
         indexes = (("source_doc_id",), ("target_type", "target_id"))
 
 
 # ---------------------------------------------------------------------------
-# asyncpg-only 部署建表（照 knowledge/models.py 的双轨）
+# 建表 / 迁移 / 退役
 # ---------------------------------------------------------------------------
 async def create_tables_via_pg(pool=None) -> None:
     """裸 DDL + 索引建表（Tortoise 未初始化时按此建）。"""
@@ -341,35 +282,81 @@ async def create_tables_via_pg(pool=None) -> None:
             await conn.execute(stmt)
 
 
-async def ensure_kb_columns(conn) -> list[str]:
-    """补 Tortoise 建表缺的 ``mc_kb_chunk`` 两列 + 索引 + 版本快照表 + 溯源表。幂等、失败不阻断 boot。
+async def ensure_wiki_extension(conn) -> bool:
+    """确保 pgvector 扩展在位。已装返回 True（幂等）；装不上返回 False（不阻断 boot）。
 
-    ``conn`` 是 Tortoise 连接（``Tortoise.get_connection("user_platform")``）。
-    必须在 ``generate_schemas`` 之后调用（表已存在才能 ``ADD COLUMN``）；表不存在
-    时的异常交给调用方 try/except 兜底（与 generation 域样板一致）。
-
-    ``mc_kb_doc_version`` 在 wiki-design.md §4 定义；P0 只建不暴露，放这里随 kb 全量
-    迁移一起 IF NOT EXISTS 建，老库也会补上。``mc_kb_review_flag``（失效传播溯源）
-    与 ``mc_kb_doc.current_version_id`` 列（草稿→发布双态）同批补，IF NOT EXISTS 幂等。
+    依赖 PG 镜像带 pgvector（``pgvector/pgvector:pg16``）。裸 ``postgres:16-alpine``
+    没有 vector 二进制 → ``CREATE EXTENSION`` 报 "extension not found" → 返回 False，
+    调用方据此决定是否降级（记录告警，功能不可用但不崩）。幂等。
     """
-    executed: list[str] = [_DOC_VERSION_DDL, _REVIEW_FLAG_DDL] + _ADD_COLUMN_SQL + _INDEX_SQL
+    try:
+        await conn.execute_script(f"CREATE EXTENSION IF NOT EXISTS {PGVECTOR_EXTENSION};")
+        return True
+    except Exception as exc:  # noqa: BLE001 —— 扩展缺失/无权限都不阻断 boot
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "[wiki] pgvector 不可用（需 pgvector/pgvector:pg16 镜像）：%s", exc
+        )
+        return False
+
+
+async def ensure_wiki_columns(conn, *, vector_ready: bool) -> list[str]:
+    """补建 Tortoise 不建的非常规列 + 索引。幂等、失败不阻断 boot。
+
+    必须在 ``generate_schemas``（或裸 DDL 建表）之后调用。``conn`` 是 Tortoise
+    连接。``vector_ready`` = pgvector 是否可用（:func:`ensure_wiki_extension` 的结果）：
+
+    * **基础组永远建**：``ai_tsvector`` / ``tokens`` / ``hash`` 列 + 全部非向量索引。
+      这样即使没有 pgvector，页面 CRUD / AI 属性 / 文字检索也完全可用（不会 500）。
+    * **向量组仅 vector_ready 时建**：``summary_embedding`` / ``embedding`` halfvec 列 +
+      HNSW 索引。缺扩展时跳过——检索走文字路径（见 service.search 降级）。
+
+    返回执行的语句数。
+    """
+    executed: list[str] = list(DDL) + _BASE_COLUMN_SQL + _INDEX_SQL
+    if vector_ready:
+        executed += _VECTOR_COLUMN_SQL + _VECTOR_INDEX_SQL
     for stmt in executed:
         await conn.execute_script(stmt)
     return executed
 
 
+async def retire_kb_tables(conn) -> list[str]:
+    """删除被本包取代的旧表（mc_kb 容器 / mc_kb_source / mc_kb_doc* / mc_kb_chunk /
+    mc_kb_review_flag）。数据迁移由 service 层在重启时先做（见 migrate_kb_to_wiki）。
+
+    幂等（IF EXISTS）；只在本包接管后调用一次。返回被 DROP 的表名（按存在性）。
+    """
+    dropped: list[str] = []
+    for table in (
+        "mc_kb_doc_version",
+        "mc_kb_review_flag",
+        "mc_kb_chunk",
+        "mc_kb_doc",
+        "mc_kb_source",
+        "mc_kb",
+    ):
+        rows = await conn.execute_query_dict(
+            "SELECT to_regclass($1) AS reg", [f"public.{table}"]
+        )
+        if rows and rows[0].get("reg"):
+            await conn.execute_script(f"DROP TABLE IF EXISTS {table} CASCADE;")
+            dropped.append(table)
+    return dropped
+
+
 __all__ = [
-    "KB",
-    "KbSource",
-    "KbDoc",
-    "KbChunk",
-    "KbDocVersion",
-    "KbReviewFlag",
+    "WikiDoc",
+    "WikiChunk",
+    "WikiDocVersion",
+    "WikiReviewFlag",
     "DDL",
-    "KB_EMBEDDING_DIM",
-    "SOURCE_KINDS",
-    "SYNC_POLICIES",
-    "CHUNK_STATUSES",
+    "WIKI_EMBEDDING_DIM",
+    "AI_STATUSES",
+    "PGVECTOR_EXTENSION",
     "create_tables_via_pg",
-    "ensure_kb_columns",
+    "ensure_wiki_columns",
+    "ensure_wiki_extension",
+    "retire_kb_tables",
 ]

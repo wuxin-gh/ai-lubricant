@@ -127,6 +127,10 @@ class GroupNode(Model):
     time (``execution`` or ``management``). The daemon remains authoritative
     for live node status and ownership; this local row only grants the group's
     members access to the selected node.
+
+    DEPRECATED（节点归属迁移到 :class:`NodeOwner`）：分组不再承载节点可见性，
+    节点直接归创建者。仅保留给资源授权（``mc_resource_grants``）与旧的绑定
+    管理端页面；节点可见性判定全部改走 NodeOwner。
     """
 
     id = fields.UUIDField(pk=True)
@@ -140,6 +144,28 @@ class GroupNode(Model):
         table = "mc_group_nodes"
         unique_together = (("group_id", "node_id"),)
         indexes = (("group_id",), ("node_id",))
+
+
+class NodeOwner(Model):
+    """一台机器归哪个用户（节点直接归属创建者，不再经过分组）。
+
+    取代 ``GroupNode`` 的节点可见性职责：节点直连服务器，分组不复存在，机器
+    只有创建者能看到。一个节点一行（``node_id`` 唯一），不设「多创建者」——
+    「创建者」就是建它的人。管理节点也是普通节点，同样在此登记一行。
+
+    机器映射出的智能体（TaskEnvironment）可以由创建者授权给别人用，但**建
+    智能体只有机器创建者**能做；那条授权是智能体层面的资源授权，与这里的
+    机器归属是两件事。
+    """
+
+    node_id = fields.CharField(max_length=128, pk=True)
+    user_id = fields.UUIDField()
+    team_id = fields.UUIDField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "mc_node_owners"
+        indexes = (("user_id",),)
 
 
 class NodeShellApprovalPolicy(Model):

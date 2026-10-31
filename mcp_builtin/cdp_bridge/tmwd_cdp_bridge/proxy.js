@@ -5,7 +5,8 @@
 //
 // 为什么单独成文件：代理的 Profile 模型 + PAC 编译 + 租约/还原是一套自洽状态机，
 // 混进 background.js 会让本已 1700+ 行的桥接逻辑更难维护。这里只依赖
-// chrome.proxy / chrome.storage / chrome.alarms 三个扩展 API。
+// chrome.proxy / chrome.storage / chrome.alarms / chrome.webRequest 四个扩展 API
+// （webRequest 仅观测请求失败，供「添加条件」的数据源，见下方监控段）。
 //
 // 安全边界：本引擎改的是整台浏览器的全局出网路径，必须可归属、可还原。
 // appliedBy 只有 'user'（popup 手动）与 'admin'（管理端下发）两种——**没有 agent**：
@@ -165,7 +166,7 @@ function compileAutoPac(profile, profilesById, bypassHosts) {
     const pat = JSON.stringify(rule.condition.pattern);
     const directive = JSON.stringify(profileDirective(profilesById.get(rule.profileId)));
     let cond;
-    if (t === 'hostWildcard') cond = `shExpMatch(host, ${pat})`;
+    if (t === 'hostWildcard') cond = `hostWild(host, ${pat})`;
     else if (t === 'urlWildcard') cond = `shExpMatch(url, ${pat})`;
     else if (t === 'keyword') cond = `url.indexOf(${pat}) >= 0`;
     else if (t === 'hostRegex') cond = `safeRe(${pat}).test(host)`;
@@ -176,7 +177,19 @@ function compileAutoPac(profile, profilesById, bypassHosts) {
   lines.push('}');
   // safeRe：带 try/catch 的正则构造，非法 pattern 退化为永不匹配，避免整个 PAC
   // 抛异常导致所有请求 DIRECT。
-  const prelude = 'function safeRe(p) { try { return new RegExp(p); } catch (e) { return /$^/; } }';
+  // hostWild：域名通配。**关键**——SwitchyOmega/ZeroOmega 的 '*.example.com' 语义是
+  // 「example.com 及其所有子域」，而 PAC 的 shExpMatch 里 '*' 不会补点，故
+  // shExpMatch('github.com','*.github.com') === false，裸域会漏匹配、回落到默认直连
+  // （实测症状：导入备份后「选了模式却没走代理」）。这里对 '*.x' 形态显式补裸域等值。
+  const prelude = [
+    'function safeRe(p) { try { return new RegExp(p); } catch (e) { return /$^/; } }',
+    'function hostWild(h, p) {',
+    '  if (p.length > 2 && p.charCodeAt(0) === 42 && p.charCodeAt(1) === 46 && p.indexOf("*", 2) < 0) {',
+    '    return shExpMatch(h, p) || h === p.slice(2);',
+    '  }',
+    '  return shExpMatch(h, p);',
+    '}',
+  ].join('\n');
   return prelude + '\n' + lines.join('\n');
 }
 
@@ -315,8 +328,14 @@ async function getProxyStatus() {
   const active = proxyState.active;
   // 活跃项可能是内建（__direct/__system），不在 Profile 库里。
   const profile = active ? (findProfile(active.activeProfileId) || BUILTIN_PROFILES[active.activeProfileId] || null) : null;
+  const applied = Boolean(active && levelOfControl === 'controlled_by_this_extension');
+  // 冲突：本地记着活跃态但控制权不在本扩展手里——多为另一个代理扩展（原版
+  // SwitchyOmega/ZeroOmega）或系统/策略抢占。chrome.proxy 只有一个控制者，此时
+  // 我们设的值不生效；必须把 conflict 带给 UI 明示，否则看起来就是「选了没生效」。
+  const conflict = Boolean(active && !applied && levelOfControl && levelOfControl !== 'controllable_by_this_extension');
   return {
-    applied: Boolean(active && levelOfControl === 'controlled_by_this_extension'),
+    applied,
+    conflict,
     levelOfControl,
     activeProfileId: active ? active.activeProfileId : '',
     activeName: profile ? profile.name : '',
@@ -699,11 +718,32 @@ function handleProxyCancel(data) {
 
 // ── SwitchyOmega / ZeroOmega 备份导入 ──────────────────────────────────────
 // 只做「能读多少算多少」，不承诺完整映射（见 docs/browser-proxy-design.md §10.3）。
-// SO 备份形如：{ profiles: { name: {type:'FixedProfile'|'SwitchProfile'|...} } }，
-// 规则用 profileName 引用其它 profile（我们内部用 id，导入时建 name→id 映射）。
+//
+// 两种形状都要吃：
+//  A. 扁平格式（SwitchyOmega/ZeroOmega 实际导出的 .bak）：顶层键即 Profile，
+//     '+' 前缀的是配置（{ profileType:'FixedProfile'|'SwitchProfile'|..., name }），
+//     '-' 前缀的是设置项，schemaVersion 是数字——都不是 Profile，跳过。
+//     规则用 profileName 引用裸名（如 'proxy'），'direct'/'system' 是内建伪配置，
+//     备份里通常不存在 → 解析不到 id，编译时回落 DIRECT（正确语义）。
+//  B. 包装格式（我们的历史契约/测试夹具）：{ profiles: { name: {type: ...} } }。
+// 内部用 id，导入时按 name 建 name→id 映射。
+function extractOmegaProfiles(backup) {
+  if (backup && backup.profiles && typeof backup.profiles === 'object') return backup.profiles;
+  const out = {};
+  if (backup && typeof backup === 'object') {
+    for (const [k, v] of Object.entries(backup)) {
+      // 只认 '+' 前缀且带类型字段的对象；去掉前缀，用裸名作 key（与 profileName 引用一致）。
+      if (k.charCodeAt(0) === 43 /* '+' */ && v && typeof v === 'object' && (v.profileType || v.type)) {
+        out[k.slice(1)] = v;
+      }
+    }
+  }
+  return out;
+}
+
 function importSwitchyOmegaBackup(backup) {
-  const profiles = backup && backup.profiles;
-  if (!profiles || typeof profiles !== 'object') throw new Error('不是有效的 SwitchyOmega 备份（缺 profiles）');
+  const profiles = extractOmegaProfiles(backup);
+  if (!profiles || !Object.keys(profiles).length) throw new Error('不是有效的 SwitchyOmega 备份（缺 profiles）');
 
   const COND = {
     HostWildcardCondition: 'hostWildcard',
@@ -727,7 +767,7 @@ function importSwitchyOmegaBackup(backup) {
   for (const [name, p] of Object.entries(profiles)) {
     if (!p || typeof p !== 'object') continue;
     const id = nameToId.get(name);
-    const t = p.type;
+    const t = p.profileType || p.type;  // 扁平格式用 profileType，包装格式用 type
     const prof = { id, name: String(p.name || name).slice(0, 128), type: 'direct', scope: 'regular' };
     if (t === 'FixedProfile') {
       const fp = p.fallbackProxy || {};
@@ -761,6 +801,314 @@ function importSwitchyOmegaBackup(backup) {
     out.push(sanitizeProfile(prof));
   }
   return out;
+}
+
+// ── 请求失败监控（「添加条件」的数据源，ZeroOmega WebRequestMonitor 同款）────
+// 参考 ZeroOmega omega-target-chromium-extension/src/module/web_request_monitor.coffee：
+// 用 chrome.webRequest 观测（非 debugger、不刷新页面、无调试横幅），按 tab 记录
+// 当前页面视图里「网络不通」的请求，按域名通配聚合，供弹层勾选后一键写成规则。
+// 与 ZeroOmega 的两处差异（都是 MV3 SW 生存期所致）：
+//  1) 它靠 1s setInterval 把「5s 未收到响应头」的挂起请求标成 timeout；SW 挂起会
+//     杀掉 timer，这里定时器之外再在每个请求事件到达时惰性扫描一遍兜底。
+//  2) SW 被杀重启后内存账本全丢——而「站点挂了、页面静止」恰恰是 SW 必死的场景，
+//     所以账本镜像到 chrome.storage.session（浏览器关才清），重启后恢复。
+const PROXY_MON_TIMEOUT_MS = 5000;            // 5s 未收到响应头 = 挂起超时（ZeroOmega 同值）
+const PROXY_MON_MAX_REQUESTS = 1000;          // 每 tab 记账上限（ZeroOmega 同值）
+const PROXY_MON_MAX_DOMAINS = 200;            // 每 tab 失败域名上限
+const PROXY_MON_IDLE_MAX_MS = 30 * 60 * 1000; // 长连接（SSE/WS）在账时间上限，防 Map 泄漏
+const PROXY_MON_STORAGE_KEY = 'proxyReqMonitor';
+
+let _proxyMonStarted = false;
+let _proxyMonTimer = null;
+let _proxyMonPersistTimer = null;
+const _proxyMonTabs = new Map();     // tabId -> { pageUrl, count, domains: Map<pattern, item> }
+const _proxyMonInflight = new Map(); // requestId -> { tabId, host, pattern, url, path, startedAt, gotHeaders, timedOut, failureRecorded, failureCode }
+
+let _proxyMonNowFn = () => Date.now();
+function proxyMonNow() { return _proxyMonNowFn(); }
+
+// IP 判定（ZeroOmega utils.isIp 同思路）：含冒号视为 IPv6，结尾是数字视为 IPv4。
+function proxyMonIsIp(host) {
+  if (!host) return false;
+  if (host.indexOf(':') >= 0) return true;
+  const last = host.charCodeAt(host.length - 1);
+  return last >= 48 && last <= 57;
+}
+
+// 失败 host → hostWildcard 条件 pattern。域名给 `*.host`（PAC hostWild 同时命中
+// 裸域与子域，见 compileAutoPac 注释），IP 给精确值（`*.1.2.3.4` 无意义）。
+// 返回空串 = 不该生成条件：无点裸主机名在 PAC bypass 恒直连；loopback Chrome 永不
+// 代理；桥接 host 在 effectiveBypass 强制直连——记了也生成不了有效规则，还会误导。
+function proxyMonPatternForHost(host) {
+  const h = String(host || '').replace(/^\[|\]$/g, '');
+  if (!h) return '';
+  if (proxyMonIsIp(h)) return h;
+  if (h.indexOf('.') < 0) return '';
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || /^127\./.test(h)) return '';
+  const bridge = bridgeHostFromUrl(typeof bridgeWsUrl !== 'undefined' ? bridgeWsUrl : '');
+  if (bridge && h.toLowerCase() === String(bridge).toLowerCase()) return '';
+  return '*.' + h;
+}
+
+// 一条请求 URL → 监控键。非 http(s)/解析失败/不该生成条件 → null。
+function proxyMonKeyForUrl(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || '')); } catch (_) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  const pattern = proxyMonPatternForHost(u.hostname);
+  if (!pattern) return null;
+  return {
+    host: u.hostname.replace(/^\[|\]$/g, ''),
+    pattern,
+    url: u.href,
+    path: (u.pathname || '/') + (u.search || ''),
+  };
+}
+
+// 假阳性过滤（ZeroOmega _requestError 同款）：广告拦截（BLOCKED*）、分块编码收尾、
+// 本地文件/内部协议、Firefox 的 NS_ERROR_ABORT。ERR_ABORTED 不在这里——它可能是
+// 「挂起后被导航打断」（ZeroOmega timeoutAbort，算失败），在 onError 里区分。
+function proxyMonIgnoreError(code, rawUrl) {
+  const e = String(code || '');
+  if (!e) return true;
+  if (e === 'net::ERR_INCOMPLETE_CHUNKED_ENCODING') return true;
+  if (e.indexOf('BLOCKED') >= 0) return true;
+  if (e.indexOf('net::ERR_FILE_') === 0) return true;
+  if (e.indexOf('NS_ERROR_ABORT') === 0) return true;
+  if (/^(file|chrome|about|moz-extension|chrome-extension|devtools):/i.test(String(rawUrl || ''))) return true;
+  return false;
+}
+
+function proxyMonTab(tabId) {
+  let t = _proxyMonTabs.get(tabId);
+  if (!t) { t = { pageUrl: '', count: 0, domains: new Map() }; _proxyMonTabs.set(tabId, t); }
+  return t;
+}
+
+// 新 main_frame 导航：清掉该 tab 的在途请求与失败账本（只记当前页面视图，ZeroOmega
+// 同语义）。例外：chrome 错误页（chrome-error://）不重置——站点挂了浏览器会跳错误
+// 页，此时恰恰要保住「打不开」的证据，否则弹层一开就是空白。
+function proxyMonResetTab(tabId, pageUrl) {
+  if (String(pageUrl || '').startsWith('chrome-error://')) return;
+  for (const [rid, req] of _proxyMonInflight) {
+    if (req.tabId === tabId) _proxyMonInflight.delete(rid);
+  }
+  _proxyMonTabs.set(tabId, { pageUrl: String(pageUrl || ''), count: 0, domains: new Map() });
+  proxyMonSchedulePersist();
+}
+
+function proxyMonIncrement(req, code) {
+  const t = proxyMonTab(req.tabId);
+  if (t.count >= PROXY_MON_MAX_REQUESTS) return;
+  t.count++;
+  let item = t.domains.get(req.pattern);
+  if (!item) {
+    if (t.domains.size >= PROXY_MON_MAX_DOMAINS) return;
+    item = { host: req.host, pattern: req.pattern, errorCount: 0, codes: new Map(), sampleUrl: req.url, samplePath: req.path };
+    t.domains.set(req.pattern, item);
+  }
+  item.errorCount++;
+  item.codes.set(code, (item.codes.get(code) || 0) + 1);
+  proxyMonSchedulePersist();
+}
+
+// 挂起超时误报撤账：请求超时被记账后，响应头/完成事件到达 → 把这条减回去
+// （ZeroOmega 的 timeout → ongoing/done 降级）。
+function proxyMonRemoveFailure(req) {
+  const t = _proxyMonTabs.get(req.tabId);
+  if (!t) return;
+  const item = t.domains.get(req.pattern);
+  if (!item) return;
+  item.errorCount = Math.max(0, item.errorCount - 1);
+  const code = req.failureCode || 'timeout';
+  const c = item.codes.get(code);
+  if (c != null) { if (c <= 1) item.codes.delete(code); else item.codes.set(code, c - 1); }
+  if (item.errorCount <= 0) t.domains.delete(req.pattern);
+  t.count = Math.max(0, t.count - 1);
+  proxyMonSchedulePersist();
+}
+
+function proxyMonOnStart(d) {
+  if (d.tabId == null || d.tabId < 0) return;  // SW 自身发起的 fetch（如桥接数据面）tabId=-1，不入账
+  if (d.type === 'main_frame') proxyMonResetTab(d.tabId, d.url);
+  const t = _proxyMonTabs.get(d.tabId);
+  if (!t || t.count >= PROXY_MON_MAX_REQUESTS) return;
+  const key = proxyMonKeyForUrl(d.url);
+  if (!key) return;
+  _proxyMonInflight.set(String(d.requestId), {
+    tabId: d.tabId, requestId: String(d.requestId),
+    host: key.host, pattern: key.pattern, url: key.url, path: key.path,
+    startedAt: proxyMonNow(), gotHeaders: false, timedOut: false, failureRecorded: false, failureCode: '',
+  });
+  // 惰性超时扫描：SW 刚被本事件唤醒时，1s timer 未必已经跑过，先扫一遍不漏账。
+  proxyMonSweepInflight(proxyMonNow());
+}
+
+function proxyMonOnHeaders(d) {
+  const req = _proxyMonInflight.get(String(d.requestId));
+  if (!req) return;
+  req.gotHeaders = true;
+  // 挂起超时误报撤账（ZeroOmega 的 timeout → ongoing）。撤完必须清标记：
+  // 不清的话，随后 onDone 会对同一 pattern 再减一次，误删别的请求刚记的账。
+  if (req.failureRecorded) { proxyMonRemoveFailure(req); req.failureRecorded = false; }
+}
+
+function proxyMonOnDone(d) {
+  const req = _proxyMonInflight.get(String(d.requestId));
+  if (req && req.failureRecorded) { proxyMonRemoveFailure(req); req.failureRecorded = false; }
+  _proxyMonInflight.delete(String(d.requestId));
+}
+
+function proxyMonOnError(d) {
+  const req = _proxyMonInflight.get(String(d.requestId));
+  _proxyMonInflight.delete(String(d.requestId));
+  if (d.tabId == null || d.tabId < 0) return;
+  if (proxyMonIgnoreError(d.error, d.url)) return;
+  const key = proxyMonKeyForUrl(d.url);
+  if (!key) return;
+  // 用户取消/导航打断（ERR_ABORTED）：只有此前已被标过挂起超时才算失败，而那条
+  // 账在 tick 时已记，这里不重复记；无在途记录的（SW 重启丢账）也照记——错误本身
+  // 是真实证据，宁多勿漏。
+  if (String(d.error || '') === 'net::ERR_ABORTED') return;
+  if (req && req.failureRecorded) return;  // 超时已记过账，换真实错误码也不重复计数
+  proxyMonIncrement({ tabId: d.tabId, host: key.host, pattern: key.pattern, url: key.url, path: key.path }, String(d.error || 'net::ERR_FAILED'));
+}
+
+// 5s 无响应头 = 挂起超时，先行记账（真实网络错误可能 30s+ 才来，甚至永远不来——
+// 页面被用户关掉只剩 ERR_ABORTED）。ZeroOmega _tick 同逻辑。
+function proxyMonSweepInflight(now) {
+  for (const [rid, req] of _proxyMonInflight) {
+    if (!req.gotHeaders && !req.timedOut && now - req.startedAt >= PROXY_MON_TIMEOUT_MS) {
+      req.timedOut = true;
+      req.failureRecorded = true;
+      req.failureCode = 'timeout';
+      proxyMonIncrement(req, 'timeout');
+    } else if (req.gotHeaders && now - req.startedAt >= PROXY_MON_IDLE_MAX_MS) {
+      _proxyMonInflight.delete(rid);  // SSE/WS 长连接：已收到响应头就不会再失败，到期清账
+    }
+  }
+}
+function proxyMonTick() { proxyMonSweepInflight(proxyMonNow()); }
+
+// ── 账本镜像（chrome.storage.session，浏览器关闭才清）─────────────────────
+function proxyMonSerialize() {
+  const tabs = [];
+  for (const [tabId, t] of _proxyMonTabs) {
+    if (!t.domains.size && !t.pageUrl) continue;
+    const domains = {};
+    for (const [pattern, item] of t.domains) {
+      domains[pattern] = {
+        host: item.host, pattern: item.pattern, errorCount: item.errorCount,
+        codes: Object.fromEntries(item.codes), sampleUrl: item.sampleUrl, samplePath: item.samplePath,
+      };
+    }
+    tabs.push([tabId, { pageUrl: t.pageUrl, count: t.count, domains }]);
+  }
+  return { v: 1, tabs };
+}
+
+function proxyMonSchedulePersist() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return;
+  clearTimeout(_proxyMonPersistTimer);
+  _proxyMonPersistTimer = setTimeout(() => {
+    try {
+      chrome.storage.session.set({ [PROXY_MON_STORAGE_KEY]: proxyMonSerialize() }).catch(() => {});
+    } catch (_) { /* session 不可用：账本只在内存，下次 SW 重启重建 */ }
+  }, 500);
+}
+
+async function proxyMonRestore() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.session) return;
+  try {
+    const got = await chrome.storage.session.get([PROXY_MON_STORAGE_KEY]);
+    const saved = got && got[PROXY_MON_STORAGE_KEY];
+    if (!saved || saved.v !== 1 || !Array.isArray(saved.tabs)) return;
+    for (const [tabId, t] of saved.tabs) {
+      const live = _proxyMonTabs.get(Number(tabId));
+      if (live && live.count > 0) continue;  // 重启后已有新账的 tab 以新账为准
+      const domains = new Map();
+      for (const [pattern, item] of Object.entries(t.domains || {})) {
+        domains.set(pattern, {
+          host: item.host || pattern, pattern, errorCount: item.errorCount || 0,
+          codes: new Map(Object.entries(item.codes || {})),
+          sampleUrl: item.sampleUrl || '', samplePath: item.samplePath || '',
+        });
+      }
+      _proxyMonTabs.set(Number(tabId), { pageUrl: t.pageUrl || '', count: t.count || 0, domains });
+    }
+  } catch (_) { /* 恢复失败不致命：新请求会重建账本 */ }
+}
+
+// 弹层摘要：某 tab 当前页面视图的失败域名（失败次数降序）。requestCount 一并带回，
+// 让「0 条失败」有可信度（说明确实在记账，而不是根本没记）。
+function proxyMonTabSummary(tabId) {
+  const t = _proxyMonTabs.get(Number(tabId));
+  if (!t) return { pageUrl: '', requestCount: 0, errorCount: 0, domains: [] };
+  const domains = [];
+  for (const item of t.domains.values()) {
+    const errors = [];
+    for (const [code, n] of item.codes) errors.push({ code, count: n });
+    errors.sort((a, b) => b.count - a.count);
+    domains.push({
+      host: item.host, pattern: item.pattern, errorCount: item.errorCount,
+      errors, sampleUrl: item.sampleUrl, samplePath: item.samplePath,
+    });
+  }
+  domains.sort((a, b) => b.errorCount - a.errorCount || a.pattern.localeCompare(b.pattern));
+  let errorCount = 0;
+  for (const d of domains) errorCount += d.errorCount;
+  return { pageUrl: t.pageUrl, requestCount: t.count, errorCount, domains };
+}
+
+// 监听注册：MV3 要求 webRequest 监听在 SW 首轮同步注册（importScripts 即首轮），
+// 缺 webRequest 权限（旧版 manifest 未重载）时静默跳过，弹层会显示空账本。
+function startProxyRequestMonitor() {
+  if (_proxyMonStarted) return;
+  if (typeof chrome === 'undefined' || !chrome.webRequest || !chrome.webRequest.onBeforeRequest) return;
+  _proxyMonStarted = true;
+  const filter = { urls: ['<all_urls>'] };
+  try {
+    chrome.webRequest.onBeforeRequest.addListener(proxyMonOnStart, filter);
+    chrome.webRequest.onHeadersReceived.addListener(proxyMonOnHeaders, filter);
+    chrome.webRequest.onCompleted.addListener(proxyMonOnDone, filter);
+    chrome.webRequest.onErrorOccurred.addListener(proxyMonOnError, filter);
+  } catch (_) { _proxyMonStarted = false; return; }
+  try {
+    chrome.tabs.onRemoved.addListener((tabId) => { _proxyMonTabs.delete(tabId); proxyMonSchedulePersist(); });
+    if (chrome.tabs.onReplaced) chrome.tabs.onReplaced.addListener((_added, removed) => { _proxyMonTabs.delete(removed); });
+  } catch (_) { /* tabs 事件不可用：账本随 SW 生命周期 */ }
+  if (!_proxyMonTimer) _proxyMonTimer = setInterval(proxyMonTick, 1000);
+  void proxyMonRestore();
+}
+startProxyRequestMonitor();
+
+// 「添加条件」的规则落库（纯函数，Node 可测）。ZeroOmega addCondition 语义：同条件
+// 先移除再插到最上方（其 -addConditionsToBottom 默认 false）；同 pattern 同目标的
+// 幂等跳过，避免重复点击翻倍。
+function proxyConditionsUpsert(rules, patterns, targetProfileId) {
+  const out = (Array.isArray(rules) ? rules : []).map((r) => ({
+    condition: {
+      type: String((r && r.condition && r.condition.type) || 'hostWildcard'),
+      pattern: String((r && r.condition && r.condition.pattern) || ''),
+    },
+    profileId: String((r && r.profileId) || ''),
+  }));
+  let added = 0;
+  let updated = 0;
+  for (const raw of (Array.isArray(patterns) ? patterns : [])) {
+    const pattern = sanitizePattern(String(raw || '').trim());
+    if (!pattern) continue;
+    const idx = out.findIndex((r) => r.condition.type === 'hostWildcard' && r.condition.pattern === pattern);
+    if (idx >= 0) {
+      if (out[idx].profileId === targetProfileId) continue;  // 幂等：已在且目标没变
+      out.splice(idx, 1);
+      updated++;
+    } else {
+      added++;
+    }
+    out.unshift({ condition: { type: 'hostWildcard', pattern }, profileId: targetProfileId });
+  }
+  return { rules: out.slice(0, 500), added, updated };
 }
 
 // ── 命令入口（popup / 后续 WS 控制帧共用）─────────────────────────────────
@@ -845,8 +1193,75 @@ async function handleProxyCommand(msg) {
       const browsers = await requestProxySources();
       return { ok: true, data: { browsers } };
     }
+    // 打开/聚焦代理独立配置窗口（去重：已开就前置，不重复开）。
+    case 'proxy_open_window': {
+      try {
+        if (typeof _proxyWindowId === 'number') {
+          try {
+            await chrome.windows.get(_proxyWindowId);
+            await chrome.windows.update(_proxyWindowId, { focused: true });
+            return { ok: true, data: { reused: true } };
+          } catch (_) { _proxyWindowId = null; }  // 窗口已关：清掉重新开
+        }
+        const w = await chrome.windows.create({
+          url: chrome.runtime.getURL('proxy_window.html'),
+          type: 'popup', width: 880, height: 760,
+        });
+        _proxyWindowId = (w && typeof w.id === 'number') ? w.id : null;
+        return { ok: true, data: { reused: false } };
+      } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+    }
     case 'proxy_restore':
       return { ok: true, data: await restoreProxy('user') };
+    // 「添加条件」：当前标签页的失败请求账本（域名聚合，失败次数降序）。
+    case 'proxy_request_failures_get': {
+      const tabId = Number(msg.tabId);
+      if (!tabId || !Number.isFinite(tabId) || tabId < 0) return { ok: false, error: 'no tabId' };
+      return { ok: true, data: { tabId, ...proxyMonTabSummary(tabId) } };
+    }
+    // 「添加条件」：把用户勾选的域名通配写进指定 auto Profile 的规则表（去重、置顶，
+    // 同条件换目标=更新，ZeroOmega addCondition 语义）。改的正是当前生效的 Profile 时
+    // 重放 chrome.proxy（保留租约与 appliedBy 原样）——不重放的话新条件存了却不生效。
+    case 'proxy_conditions_add': {
+      await loadProxyState();
+      const autoProfileId = String(msg.profileId || '');
+      const profile = findProfile(autoProfileId);
+      if (!profile || profile.type !== 'auto') return { ok: false, error: '目标必须是自动切换 Profile: ' + autoProfileId };
+      let targetProfileId = String(msg.targetProfileId || '');
+      if (targetProfileId === profile.id) targetProfileId = '';
+      if (targetProfileId) {
+        const target = findProfile(targetProfileId);
+        if (!target) return { ok: false, error: '条件目标 Profile 不存在: ' + targetProfileId };
+        // auto 规则的目标在 PAC 里只有 fixed 是「可代理」的（profileDirective：其余类型
+        // 一律落回 DIRECT），直连用空 id 表达。给 pac/auto 当目标只会静默变直连，误导——拒掉。
+        if (target.type !== 'fixed') return { ok: false, error: '条件目标只能是固定代理或直连' };
+      }
+      const patterns = Array.isArray(msg.patterns) ? msg.patterns : [];
+      const up = proxyConditionsUpsert(profile.auto.rules, patterns, targetProfileId);
+      const before = (profile.auto.rules || []).length;
+      profile.auto.rules = up.rules;
+      const after = profile.auto.rules.length;
+      const skipped = patterns.length - (after - before) - up.updated;
+      const idx = proxyState.profiles.findIndex(x => x.id === profile.id);
+      if (idx >= 0) proxyState.profiles[idx] = sanitizeProfile(profile); else proxyState.profiles.push(sanitizeProfile(profile));
+      await saveProxyState();
+      void syncLocalToServer();
+      let reapplied = false;
+      const active = proxyState.active;
+      if (active && active.activeProfileId === profile.id) {
+        try {
+          const value = compileProfile(profile, proxyState.profiles);
+          await chrome.proxy.settings.set({ value, scope: active.scope || 'regular' });
+          reapplied = true;
+        } catch (e) {
+          return { ok: false, error: '条件已保存，但重新生效失败：' + String(e.message || e) };
+        }
+      }
+      return { ok: true, data: {
+        added: up.added, updated: up.updated, skipped: Math.max(0, skipped),
+        profileId: profile.id, rules: after, reapplied,
+      } };
+    }
     default:
       return { ok: false, error: 'Unknown proxy cmd: ' + msg.cmd };
   }

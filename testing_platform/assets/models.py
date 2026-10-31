@@ -19,8 +19,6 @@ Implements the tables defined in ``docs/ai-testing-platform/plans/01-asset-model
 ``mc_test_dataset``       数据集（§6 / design §15.4）
 ``mc_test_environment``   测试环境（design §15.4 / 05：分层继承）
 ``mc_test_env_variable``  环境变量（design §15.4 / 05：7 类型 + 密钥脱敏）
-``mc_test_custom_tool``   自定义工具（design §15.5：只拥有签名 + 指向）
-``mc_test_custom_tool_version`` 自定义工具版本快照（design §15.5）
 ``mc_test_change_record`` 变更记录（design §15.12，唯一版本机制）
 ======  ==========================================================
 
@@ -299,33 +297,6 @@ DDL = [
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS mc_test_custom_tool (
-        id          UUID PRIMARY KEY,
-        code        VARCHAR(128) NOT NULL,
-        project_id  UUID         NOT NULL,
-        scope       VARCHAR(16)  NOT NULL DEFAULT 'project',
-        purpose     TEXT,
-        signature   JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        impl_ref    JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        status      VARCHAR(32)  NOT NULL DEFAULT 'draft',
-        version     INTEGER      NOT NULL DEFAULT 1,
-        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        UNIQUE (project_id, code)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS mc_test_custom_tool_version (
-        id            UUID PRIMARY KEY,
-        tool_id       UUID         NOT NULL REFERENCES mc_test_custom_tool(id) ON DELETE CASCADE,
-        version       INTEGER      NOT NULL,
-        snapshot      JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        change_reason TEXT         NOT NULL,
-        created_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        UNIQUE (tool_id, version)
-    )
-    """,
-    """
     CREATE TABLE IF NOT EXISTS mc_test_requirement (
         id                  UUID PRIMARY KEY,
         code                VARCHAR(32)  NOT NULL,
@@ -397,8 +368,6 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_test_env_project      ON mc_test_environment(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_env_parent       ON mc_test_environment(parent_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_env_var_env      ON mc_test_env_variable(env_id)",
-    "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_project ON mc_test_custom_tool(project_id)",
-    "CREATE INDEX IF NOT EXISTS idx_test_custom_tool_ver_tool ON mc_test_custom_tool_version(tool_id)",
     # ── 接口管理（Apifox 式一等实体；design §15.4 的接口侧）──────────
     """
     CREATE TABLE IF NOT EXISTS mc_test_api_folder (
@@ -588,9 +557,8 @@ SCENARIO_EXEC_MODES: tuple[str, ...] = ("script_only", "hybrid", "ai_only")
 
 #: ``mc_test_catalog.type`` —— 统一目录表的**类型**（需求/用例/场景/接口共用一张表，
 #: 彼此无关系，只靠 type 区分各自的目录树）。本轮只有 case 有调用方，其余预留给后续迁移。
-#: ``kb`` 是知识库维度（``kb.folder.*``）复用同一张表：``project_id`` 存 ``mc_kb.id``
-#: （KB 不绑测试项目，该列只是"树的作用域"UUID，无 FK）。
-CATALOG_TYPES: tuple[str, ...] = ("requirement", "case", "scenario", "api", "bug", "kb")
+#: （``kb`` 分支已退役 2026-10-31：wiki 重做后不再有目录树。）
+CATALOG_TYPES: tuple[str, ...] = ("requirement", "case", "scenario", "api", "bug")
 
 
 #: ``mc_test_scenario.status`` 状态机（§3 / design 十六「脚本」）
@@ -637,7 +605,6 @@ CHANGE_ENTITY_TYPES: tuple[str, ...] = (
     "scenario",
     "method",
     "method_module",
-    "custom_tool",
     "knowledge_item",
     "requirement",
     "task",
@@ -745,12 +712,6 @@ ENV_VARIABLE_TYPES: tuple[str, ...] = (
     "json",
     "list",
 )
-
-#: ``mc_test_custom_tool.scope`` 枚举（design §15.5）
-CUSTOM_TOOL_SCOPES: tuple[str, ...] = ("project", "team")
-
-#: ``mc_test_custom_tool.status`` 状态机（design §15.5：draft|review|active|deprecated）
-CUSTOM_TOOL_STATUSES: tuple[str, ...] = ("draft", "review", "active", "deprecated")
 
 
 class TestRequirement(Model):
@@ -1068,7 +1029,7 @@ class TestChangeRecord(Model):
     __test__ = False
 
     id = fields.UUIDField(pk=True)
-    entity_type = fields.CharField(max_length=32)  # case|scenario|method|custom_tool|knowledge_item|task
+    entity_type = fields.CharField(max_length=32)  # case|scenario|method|knowledge_item|task
     entity_id = fields.UUIDField()
     created_by = fields.UUIDField(null=True)  # 变更人（操作者 UUID；历史留痕用）
     change_reason = fields.TextField()  # 必填（变更门）
@@ -1535,65 +1496,6 @@ class TestEnvVariable(Model):
         table = "mc_test_env_variable"
         unique_together = (("env_id", "key"),)
         indexes = (("env_id",),)
-
-
-class TestCustomTool(Model):
-    """自定义工具（design §15.5）——**只拥有签名 + 指向，不拥有实现**。
-
-    ``impl_ref`` 只能指向公共场景（``mc_test_scenario``）或方法
-    （``mc_test_method.full_ref``），杜绝两处实现。
-    ``status`` = draft/review/active/deprecated（评审流）。
-    版本与变更理由统一走 ``mc_test_change_record`` + 本表 ``version``；
-    每次升级同时落 :class:`TestCustomToolVersion` 快照（design §15.5）。
-    """
-
-    __test__ = False
-
-    id = fields.UUIDField(pk=True)
-    code = fields.CharField(max_length=128)
-    project_id = fields.UUIDField()
-    scope = fields.CharField(max_length=16, default="project")  # project|team
-    purpose = fields.TextField(null=True)  # 业务语义（这个工具解决什么问题）
-    signature = fields.JSONField(default=dict)  # 输入输出契约（JSONB）
-    impl_ref = fields.JSONField(default=dict)  # → scenario id 或 method.full_ref
-    status = fields.CharField(max_length=32, default="draft")  # draft|review|active|deprecated
-    version = fields.IntField(default=1)
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    class Meta:
-        app = "testing_platform"
-        table = "mc_test_custom_tool"
-        unique_together = (("project_id", "code"),)
-        indexes = (("project_id",), ("scope",))
-
-
-class TestCustomToolVersion(Model):
-    """自定义工具版本快照（design §15.5：``id, tool_id, version, snapshot, change_reason``）。
-
-    每次工具升级落一行 —— ``snapshot`` 是升级后的完整工具文档，
-    ``change_reason`` 即变更门理由，可据此回溯任意时刻的工具形态。
-    """
-
-    __test__ = False
-
-    id = fields.UUIDField(pk=True)
-    tool = fields.ForeignKeyField(
-        "testing_platform.TestCustomTool",
-        related_name="versions",
-        on_delete=fields.CASCADE,
-        source_field="tool_id",
-    )
-    version = fields.IntField()
-    snapshot = fields.JSONField(default=dict)
-    change_reason = fields.TextField()
-    created_at = fields.DatetimeField(auto_now_add=True)
-
-    class Meta:
-        app = "testing_platform"
-        table = "mc_test_custom_tool_version"
-        unique_together = (("tool_id", "version"),)
-        indexes = (("tool_id",),)
 
 
 async def create_tables_via_pg() -> None:

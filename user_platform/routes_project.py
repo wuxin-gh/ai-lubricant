@@ -11,6 +11,7 @@ import asyncio
 import base64
 import binascii
 import mimetypes
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
@@ -79,6 +80,10 @@ class UpdateProjectReq(BaseModel):
 class AddCollaboratorReq(BaseModel):
     user_id: str
     role: str | None = "read_only"
+
+
+class TransferOwnershipReq(BaseModel):
+    target_user_id: str
 
 
 class AddAssociationReq(BaseModel):
@@ -624,17 +629,19 @@ async def add_collaborator(
 ) -> dict:
     """为项目添加协作者。
 
-    仅项目所有者可加；用户 ID 非法抛 ValueError 映射为 400，非所有者返回 404。
-    role 缺省为只读；成功记 project.add_collaborator 审计。
+    创建者/管理者可加；用户 ID 非法或试图把成员设成 owner 抛 ValueError
+    映射为 400/403，无权限返回 404。role 缺省为只读；成功记 project.add_collaborator 审计。
     """
     try:
         collab = await project_service.add_collaborator(
             str(user.id), project_id, body.user_id, body.role or "read_only", role=user.role
         )
     except ValueError as exc:
+        if str(exc) == "cannot_assign_owner":
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         raise HTTPException(status_code=400, detail="无效的用户 ID") from exc
     if collab is None:
-        raise HTTPException(status_code=404, detail="项目不存在或非所有者")
+        raise HTTPException(status_code=404, detail="项目不存在或无成员管理权限")
     await audit_user_action(
         request, user, "project.add_collaborator",
         request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
@@ -938,3 +945,222 @@ async def add_comment(
         response=comment,
     )
     return comment
+
+
+# ── 项目设置（D8/F6）：git 绑定 + 成员与角色 ──────────────────────────────
+# 前端 projectClient 打这 6 个端点。项目级 git 绑定复用 Project.repo_url /
+# git_identity_id（绑定后环境 provision 自动 clone，链路见 environment_service）。
+# 成员复用 mc_project_collaborators，角色只两档：admin→read_write / member→read_only。
+
+
+class _ProjectGitBindingReq(BaseModel):
+    repo_url: str | None = None
+    branch: str | None = None
+    git_identity_id: str | None = None
+    description: str | None = None
+
+
+class _ProjectMemberReq(BaseModel):
+    email: str
+    role: str = "member"
+    # 新成员登录密码：邮箱未注册时以此创建平台账号（与 auth_service.create_user
+    # 同一口径：bcrypt + ≥6 位）；已注册邮箱直接加入项目，密码忽略不覆盖。
+    password: str | None = None
+
+
+class _ProjectMemberRoleReq(BaseModel):
+    role: str
+
+
+def _role_fe_to_be(role: str) -> str:
+    """前端三档 creator/admin/member → 后端 owner/read_write/read_only。"""
+    mapping = {"creator": "owner", "admin": "read_write", "member": "read_only"}
+    return mapping.get(role, "read_only")
+
+
+def _role_be_to_fe(role: str) -> str:
+    return "creator" if role == "owner" else ("admin" if role == "read_write" else "member")
+
+
+@router.get("/{project_id}/git")
+async def get_project_git(project_id: str, user: User = Depends(get_current_user)) -> dict:
+    project = await project_service.get_project(str(user.id), project_id, role=user.role)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在或无权限")
+    return {
+        "id": project_id,
+        "repo_url": project.get("repo_url"),
+        "branch": project.get("branch"),
+        "git_identity_id": project.get("git_identity_id"),
+        "description": project.get("description"),
+    }
+
+
+@router.put("/{project_id}/git")
+async def update_project_git(
+    project_id: str, body: _ProjectGitBindingReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    ok = await project_service.update_project(
+        str(user.id), project_id, body.model_dump(exclude_none=True), role=user.role
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="项目不存在或无写权限")
+    await audit_user_action(
+        request, user, "project.update_git",
+        request_body={"project_id": project_id, **body.model_dump(exclude_none=True)},
+        response={"ok": True},
+    )
+    return await get_project_git(project_id, user)
+
+
+@router.get("/{project_id}/members")
+async def list_project_members(project_id: str, user: User = Depends(get_current_user)) -> dict:
+    rows = await project_service.list_collaborators(str(user.id), project_id, role=user.role)
+    if rows is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无权限")
+    # 批量补全成员的 email/name（一次查询覆盖当前页，无 N+1）。
+    user_ids = [uuid.UUID(r["user_id"]) for r in rows if r.get("user_id")]
+    users: dict[str, User] = {}
+    if user_ids:
+        user_rows = await User.filter(id__in=user_ids, is_deleted=False)
+        users = {str(u.id): u for u in user_rows}
+    members = []
+    for r in rows:
+        target = users.get(r["user_id"])
+        members.append({
+            "user_id": r["user_id"],
+            "email": (target.email if target else None) or "",
+            "name": (target.name if target else None) or "",
+            "role": _role_be_to_fe(r.get("role", "")),
+        })
+    return {"members": members}
+
+
+@router.post("/{project_id}/members")
+async def add_project_member(
+    project_id: str, body: _ProjectMemberReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """添加项目成员。
+
+    email 已注册 → 直接加入；未注册 → 必须带 password（≥6 位），以此创建
+    平台账号（role=individual）后再加入——「添加成员即建号」一路打通，省掉
+    先注册再加人的两步。
+    """
+    from .auth_service import auth_service
+    from .validation import normalize_email
+
+    email = normalize_email(body.email)
+    target = await User.get_or_none(email=email, is_deleted=False)
+    created = False
+    if target is None:
+        # 未注册邮箱：密码必填；validate_new_credentials 校验邮箱格式 + 密码强度。
+        try:
+            target_user = await auth_service.create_user(
+                email=email, password=body.password or ""
+            )
+        except ValueError as exc:
+            reason = str(exc)
+            if reason == "email_taken":  # 并发竞态兜底：建号瞬间已被注册 → 复用
+                target = await User.get_or_none(email=email, is_deleted=False)
+                if target is None:
+                    raise HTTPException(status_code=409, detail="用户创建失败") from exc
+            elif reason == "weak_password":
+                raise HTTPException(status_code=400, detail="密码至少 6 位") from exc
+            elif reason == "invalid_email":
+                raise HTTPException(status_code=400, detail="邮箱格式不正确") from exc
+            else:
+                raise HTTPException(status_code=400, detail=reason) from exc
+        else:
+            target = await User.get(email=target_user.email, is_deleted=False)
+            created = True
+    try:
+        result = await project_service.add_collaborator(
+            str(user.id), project_id, str(target.id), _role_fe_to_be(body.role), role=user.role
+        )
+    except ValueError as exc:
+        if str(exc) == "cannot_assign_owner":
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail="无效的用户 ID") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无成员管理权限")
+    await audit_user_action(
+        request, user, "project.add_member",
+        request_body={"project_id": project_id, "email": email, "role": body.role,
+                      "created_user": created},
+        response=result,
+    )
+    return {
+        "user_id": str(target.id),
+        "email": target.email or "",
+        "name": target.name or "",
+        "role": _role_be_to_fe(result.get("role", "")),
+        "created": created,
+    }
+
+
+@router.put("/{project_id}/members/{target_user_id}/role")
+async def update_project_member_role(
+    project_id: str, target_user_id: str, body: _ProjectMemberRoleReq,
+    request: Request, user: User = Depends(get_current_user),
+) -> dict:
+    # add_collaborator 对已存在行做 upsert（改 role），复用即可。
+    # ValueError：cannot_modify_creator（创建者行不可改）/ cannot_assign_owner
+    # （owner 只能转嫁）→ 403；权限不足 → 404（与既有口径一致）。
+    try:
+        result = await project_service.add_collaborator(
+            str(user.id), project_id, target_user_id, _role_fe_to_be(body.role), role=user.role
+        )
+    except ValueError as exc:
+        if str(exc) in ("cannot_modify_creator", "cannot_assign_owner"):
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail="无效的用户 ID") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="项目不存在或无成员管理权限")
+    await audit_user_action(
+        request, user, "project.update_member_role",
+        request_body={"project_id": project_id, "target_user_id": target_user_id, "role": body.role},
+        response=result,
+    )
+    target = None
+    try:
+        target = await User.get_or_none(id=uuid.UUID(target_user_id), is_deleted=False)
+    except (ValueError, TypeError):
+        target = None
+    return {
+        "user_id": target_user_id,
+        "email": (target.email if target else None) or "",
+        "name": (target.name if target else None) or "",
+        "role": _role_be_to_fe(result.get("role", "")),
+    }
+
+
+@router.delete("/{project_id}/members/{target_user_id}")
+async def remove_project_member(
+    project_id: str, target_user_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    ok = await project_service.remove_collaborator(str(user.id), project_id, target_user_id, role=user.role)
+    if not ok:
+        raise HTTPException(
+            status_code=404,
+            detail="项目不存在、无成员管理权限、成员不存在或不可移除（创建者不可删除）",
+        )
+    return {"deleted": True}
+
+
+@router.post("/{project_id}/transfer-ownership")
+async def transfer_project_ownership(
+    project_id: str, body: TransferOwnershipReq,
+    request: Request, user: User = Depends(get_current_user),
+) -> dict:
+    """转嫁创建者身份给项目内已有成员。仅创建者可调，目标须是现有成员。"""
+    ok = await project_service.transfer_ownership(
+        str(user.id), project_id, body.target_user_id, role=user.role
+    )
+    if not ok:
+        raise HTTPException(status_code=403, detail="仅创建者可转嫁，且目标必须是项目成员")
+    await audit_user_action(
+        request, user, "project.transfer_ownership",
+        request_body={"project_id": project_id, "target_user_id": body.target_user_id},
+        response={"ok": True},
+    )
+    return {"ok": True}

@@ -170,19 +170,12 @@ IMPLEMENTED = {
     "env.var.update",
     "env.var.delete",
     "env.var.list",
+    "env.save",  # 2026-10-30 合并写入口（本体+变量全量替换），与 var.* 并存（var.* 供 HTTP 面）
     "env.vars.resolve",
     # 疑问（design §15.2：流程一等公民）
     "question.raise",
     "question.resolve",
     "question.list",
-    # 自定义工具（design §15.5：只拥有签名 + 指向）
-    "custom_tool.list",
-    "custom_tool.create",
-    "custom_tool.update",
-    # 沉淀四件套（design §15.6）
-    "craft.list",
-    "craft.create",
-    "craft.load",
     # 测试项目域（test-project-definition.md §十：项目/git/源/release/图谱）
     "project.create",
     "project.list",
@@ -228,7 +221,6 @@ IMPLEMENTED = {
     "run.result",
     "case.confirm",
     "knowledge.profile",
-    "tool.register",
     "analyst.prepare",
     "analyst.commit",
     "release.capture",
@@ -278,11 +270,93 @@ IMPLEMENTED = {
     "report.view",       # 报告四受众视图（结论先行）
     "genrun.list",       # 生成任务历史（独立列表页）
     "run.execute_waves", # run 级波次编排执行（§环节8 waves 接线）
+    # ── Wiki / 知识库维度（kb/methods.py；2026-10-31 重做后绑项目，无容器/目录）──
+    "kb.search",
+    "kb.stats",
+    "kb.trace.record",
+    "kb.update_embedding_config",
+    "kb.update_ai_config",
+    "kb.doc.create",
+    "kb.doc.update",
+    "kb.doc.delete",
+    "kb.doc.get",
+    "kb.doc.list",
+    "kb.doc.ingest",
+    "kb.doc.enrich",
+    "kb.doc.save_ai_fields",
+    "kb.doc.publish",
+    "kb.doc.unpublish",
+    "kb.doc.restore",
+    "kb.doc.generating_status",
+    "kb.doc.version.list",
+    "kb.chunk.list",
+    "kb.review.list",
+    "kb.review.resolve",
+    # ── 记忆子系统（user_platform/memory_methods.py）──
+    "memory.propose",
+    "memory.search",
+    "memory.index",
+    # ── 任务层 + 评论域（surface/taskflow_methods.py，26 号文）──
+    "taskrun.create",
+    "taskrun.get",
+    "taskrun.list",
+    "taskrun.transition",
+    "taskrun.plan.update",
+    "taskrun.plan.confirm",
+    "taskrun.progress",
+    "taskrun.outputs.apply",
+    "taskrun.outputs.revert",
+    "comment.create",
+    "comment.list",
+    "comment.reply",
+    "comment.react",
+    "comment.unreact",
+    "comment.resolve",
+    "project.version.assets",
+    "testpoint.get",
+    # ── 平台七域新方法面（2026-10）：小队/任务/版本/自动化 ──
+    # squad：user_platform/squad_methods.py（含 leader 落决策的 assign_member）
+    "squad.create",
+    "squad.get",
+    "squad.list",
+    "squad.update",
+    "squad.add_member",
+    "squad.remove_member",
+    "squad.assign_to_squad",
+    "squad.assign_member",
+    # worktask：编程任务 mc_work_task（区别于测试域 task.*）
+    "worktask.create",
+    "worktask.list",
+    "worktask.get",
+    "worktask.update",
+    "worktask.transition",
+    "worktask.allowed_transitions",
+    "worktask.dispatch",
+    # version：平台版本容器 mc_version（区别于测试域 project.version.*）
+    "version.create",
+    "version.list",
+    "version.get",
+    "version.update",
+    "version.default_for_project",
+    "version.collect",
+    "version.link_doc",
+    # automation：带触发器的工作流（workflow_store/scheduler 薄包装）
+    "automation.list",
+    "automation.get",
+    "automation.create",
+    "automation.update",
+    "automation.delete",
+    "automation.schedulable_triggers",
+    "automation.fire_event",
+    "automation.run",
+    "automation.runs",
+    "automation.run_status",
+    "automation.cancel",
 }
 
 #: design §17.1 列了但对应模块未建/未接线 —— 必须**不**注册。
 #: 阶段 3/4/5 已把 knowledge.profile / case.confirm / scenario.generate /
-#: tool.register / run.status / run.result / bug.triage 全部实现并注册，
+#: run.status / run.result / bug.triage 全部实现并注册，
 #: 只剩 scenario.validate（校验器以 script.validate 暴露，不另开名字）。
 NOT_IMPLEMENTED = {
     "scenario.validate",
@@ -759,6 +833,8 @@ def test_api_router_shape_without_mounting():
         "/api/v1/testing/source/{source_id}/webhook",
         "/api/v1/testing/requirement/import/docx",
         "/api/v1/testing/requirement/import/xmind",
+        # kb 文档上传（multipart；kb/methods.py 批次接入的子路由）
+        "/api/v1/testing/kb/upload",
     }
     by_path = {r.path: r for r in api.router.routes}
     assert by_path["/api/v1/testing/tools"].methods == {"GET"}

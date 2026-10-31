@@ -40,6 +40,22 @@ _BUILTIN_CAPABILITY_SOPS: dict[str, str] = {
     "web": "browser_sop.md",
 }
 
+# ── 平台业务域 MCP 服务：方法升为一级工具 ────────────────────────────────────
+# 这七个域是平台自己的业务面（小队/任务/版本/自动化/知识库/缺陷/测试），方法由
+# testing_platform 注册表投影（见 mcp_builtin.catalog + platform_service_plugin）。
+# 与 browser 类服务不同，它们**升为一级工具**：模型直接选 `<域>_<方法>` 调用，
+# 不再只靠 capability_call 中转——业务操作是 agent 的常规动作，多一层中转只是污染。
+# 其余服务（cdp-bridge / mail / device-control / marketplace-status / issue-workflow /
+# review-result）保持现状（文本索引 + capability_call），避免与聚合 web 工具重复拼法。
+# 只有被 principal 授权（resolve_effective_services）的域才会出现在这里——未绑零成本。
+_PLATFORM_DOMAIN_SERVICES: frozenset[str] = frozenset(
+    {"squad", "worktask", "version", "automation", "kb", "defect", "testing", "memory"}
+)
+# 一级工具名分隔符。MCP 工具名是点号（`testing` 服务保留完整点号名，如 `case.create`），
+# 点号在多数 provider 的 function-name 正则里非法——统一转下划线（`case.create` →
+# `testing_case_create`），description 里注明对应的 MCP 路径。
+_FIRST_CLASS_SEP = "_"
+
 # ── Sub-agent roles & categories (OMO 两张表思想，粒度自定) ──────────────────────
 # The parent picks WHO (role) and HOW HARD (category) for a delegated task; the
 # server maps each to a gateway model id via config.subagent_model_map, so the
@@ -70,6 +86,29 @@ _ROLE_PERSONAS: dict[str, str] = {
     ),
     "general": "",
 }
+
+
+def _jsonb_dict(raw: Any) -> dict:
+    """JSONB 列归一成 dict：asyncpg 无 codec 时返回 JSON 文本，也可能是 dict/None。
+    非法值回落空 dict。"""
+    import json
+
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _normalize_metadata(raw: Any) -> dict:
+    """``agents.metadata`` 归一（部分编辑器专属属性）。"""
+    return _jsonb_dict(raw)
+
+
+def _normalize_model_mapping(raw: Any) -> dict:
+    """``agents.model_mapping`` 归一：编辑器模型 → 平台模型映射 {main, slots}。"""
+    return _jsonb_dict(raw)
 
 
 def _normalize_subagent_model_map(raw: Any) -> dict:
@@ -360,52 +399,39 @@ class GenericAgent:
         return self.config
 
     def _apply_agent_row(self, d: dict) -> None:
-        """由 agents 行 dict 填充 config + owner + system_prompt（注入/DB 两路共用）。"""
-        # 记录 owner，供网关 key 归属校验用（NULL=平台 Agent，走管理员全量查找分支）。
+        """由 agents 行 dict 填充 config + owner + system_prompt（注入/DB 两路共用）。
+
+        统一智能体（D6 收敛）后只读新列：身份/大脑直接对应列；编辑器专属/可选旋钮
+        从 ``metadata`` JSONB 解析；工作目录按 ``data/agents/<id>/`` 派生（节点编辑器
+        走派发链路，运行时不在此处理）。``instructions`` 取代旧 ``system_prompt`` 列。
+        """
         self._agent_owner = d.get("user_id")
-        # system_prompt 不是 AgentConfig 字段（它属于 Agent 行/会话行）。这里留一份，
-        # 供 run_task 在调用方没传时兜底 —— 定时任务等无人值守入口没有会话可读。
-        self._agent_system_prompt = (d.get("system_prompt") or "").strip()
-        # GA-style real working directory: every Agent owns
-        # ``data/agents/<agent_id>/`` with ``memory/`` and ``workspace/`` as real
-        # subdirectories. Only honour an explicit non-legacy workspace_root from
-        # the DB (future node binding); otherwise default to the per-Agent dir so
-        # file_read reaches the Agent's real memory/ and workspace/ files.
-        workspace_root = (d.get("workspace_root") or "").strip()
-        legacy_default = workspace_root in {"", "agent/workspace"}
-        if legacy_default:
-            from agent_service_v2.file_memory import agent_root
-            workspace_root = str(agent_root(self.agent_id))
-            allowed_roots = [workspace_root]
-        else:
-            allowed_roots = d.get("allowed_roots") or [workspace_root]
+        # instructions = 每次 run 注入编辑器的指令（旧 system_prompt 已迁移并入）。
+        self._agent_system_prompt = (d.get("instructions") or d.get("system_prompt") or "").strip()
+        # 工作目录运行时派生：内置润滑态按 agent_id 算真实 data/agents/<id>/。
+        from agent_service_v2.file_memory import agent_root
+        workspace_root = str(agent_root(self.agent_id))
+        # metadata：asyncpg 无 codec 时 JSONB 返回 JSON 文本，归一成 dict。
+        meta = _normalize_metadata(d.get("metadata"))
         self.config = AgentConfig.from_dict({
-            "api_key": d.get("api_key", ""),
-            "model": d.get("model", ""),
-            "llm_config_id": d.get("llm_config_id"),
-            # 网关秘钥绑定（新链路）：主/子 Agent 各自的网关 key + 模型名。
             "main_api_key_id": d.get("main_api_key_id"),
-            "main_model": d.get("main_model", ""),
-            "subagent_api_key_id": d.get("subagent_api_key_id"),
-            "subagent_model": d.get("subagent_model", ""),
-            "subagent_model_map": _normalize_subagent_model_map(d.get("subagent_model_map")),
-            # 定时任务默认绑定（无人值守场景专用；空则回退主 Agent）。
-            "scheduled_api_key_id": d.get("scheduled_api_key_id"),
-            "scheduled_model": d.get("scheduled_model", ""),
-            # Agent 行没配（NULL）→ 固定默认（单一真相源，见 agent.config）。
-            "max_turns": d.get("max_turns") or DEFAULT_MAX_TURNS,
-            "memory_enabled": d.get("memory_enabled", True),
-            "skill_auto_learn": d.get("skill_auto_learn", True),
+            "main_model": d.get("main_model") or "",
+            "model_mapping": _normalize_model_mapping(d.get("model_mapping")),
+            "thinking": d.get("thinking") or "",
+            "subagent_api_key_id": None,
+            "subagent_model": "",
+            "subagent_model_map": _normalize_subagent_model_map(meta.get("subagent_model_map")),
+            "max_turns": meta.get("max_turns") or DEFAULT_MAX_TURNS,
             "workspace_root": workspace_root,
-            "allowed_roots": allowed_roots,
-            "denied_patterns": d.get("denied_patterns", ["/etc/", "/var/", ".env"]),
-            "thinking_enabled": d.get("thinking_enabled", False),
-            "reasoning_effort": d.get("reasoning_effort", ""),
-            "llm_retry_429": d.get("llm_retry_429", 2),
-            "approval_timeout_seconds": d.get("approval_timeout_seconds", 24 * 60 * 60),
-            "auto_compact": d.get("auto_compact", True),
-            "compact_threshold": d.get("compact_threshold", 0.8),
+            "allowed_roots": [workspace_root],
+            "denied_patterns": meta.get("denied_patterns") or ["/etc/", "/var/", ".env"],
+            "llm_retry_429": meta.get("llm_retry_429", 2),
+            "approval_timeout_seconds": meta.get("approval_timeout_seconds", 24 * 60 * 60),
+            "auto_compact": meta.get("auto_compact", True),
+            "compact_threshold": meta.get("compact_threshold", 0.8),
+            "browser_code_run_enabled": meta.get("browser_code_run_enabled", False),
             "mcp_user_id": d.get("mcp_user_id"),
+            "metadata": meta,
         })
         # API callers may provision a registry before lazy DB config is loaded
         # (node shell registration needs ``agent._tools`` early). Rebind that
@@ -461,14 +487,16 @@ class GenericAgent:
         api_key_name = key_row.get("name") or ""
         cfg = self.config or AgentConfig()
         provider_whitelist, provider_blacklist = await _config_mod.Config.get_api_key_provider_filter(api_key)
+        # 统一智能体：thinking 单列（''|low|medium/high/xhigh）→ bridge 的双字段形态。
+        _eff = (cfg.thinking or "").strip().lower()
         return GatewayLLMBridge(
             api_key=api_key,
             api_key_name=api_key_name,
             model=model,
             provider_whitelist=provider_whitelist,
             provider_blacklist=provider_blacklist,
-            thinking_enabled=cfg.thinking_enabled,
-            reasoning_effort=cfg.reasoning_effort,
+            thinking_enabled=bool(_eff),
+            reasoning_effort=_eff,
             # 会话血缘：主/子/定时三种桥都在这里构造，统一带上本 Agent 所属会话 id
             # → request_logs.session_id，请求日志页可据此串起一次对话的全部上游请求。
             session_id=self._conversation_id or None,
@@ -481,19 +509,14 @@ class GenericAgent:
     async def resolve_scheduled_llm(
         self, api_key_id: int | None = None, model: str = "",
     ) -> "GatewayLLMBridge":
-        """定时任务用的 LLM 桥。优先级：任务级 > Agent 的 scheduled_* > 主 Agent。
+        """定时任务用的 LLM 桥。优先级：任务级 > 主 Agent。
 
-        每一层各字段独立回退，而不是整层二选一：只给模型（不给 key）时复用上一层的
-        key 换模型，这是最常见的诉求（同一把 key 下换个便宜模型跑定时）。
-
-        与 _resolve_subagent_llm 分开：子 agent 是「主 agent 派生的并行子任务」，
-        定时任务是「无人值守的独立触发」，两者该配的模型往往不同，混用一个字段会
-        让其中一方被迫将就。
+        统一智能体后不再有「Agent 级 scheduled_* 默认」（定时任务走 workflow，任务行
+        自带 api_key_id/model，没有再一层 Agent 默认）。只保留任务级覆盖 + 主 Agent 回退。
         """
         config = self.config or await self._ensure_config()
-        # 任务级 > Agent 级；key 与模型各自回退，允许只覆盖其中一个。
-        eff_key = api_key_id or config.scheduled_api_key_id or config.main_api_key_id
-        eff_model = (model or "").strip() or config.scheduled_model or config.main_model
+        eff_key = api_key_id or config.main_api_key_id
+        eff_model = (model or "").strip() or config.main_model
         return await self._resolve_gateway_bridge(eff_key, eff_model, role="scheduled")
 
     async def _resolve_subagent_llm(self) -> "GatewayLLMBridge | None":
@@ -582,6 +605,16 @@ class GenericAgent:
             prefix = f"{prefix}\n\n{_runtime_environment_segment()}"
             if index:
                 prefix = f"{prefix}\n\n[L1 Memory Index]\n{index}"
+            # L2 项目记忆索引：confirmed fact 的标题行（记忆子系统 mc_memory，
+            # 与 wiki/KB 分离）。只有 fact 进常驻、procedure 不进——这是「不让
+            # 无关内容稀释注意力」那条线。作用域由 agent 反查其项目（缺环境/未
+            # 绑定项目时静默跳过，不阻断 run）。best-effort，失败只记日志。
+            try:
+                memory_segment = await self._project_memory_segment()
+                if memory_segment:
+                    prefix = f"{prefix}\n\n{memory_segment}"
+            except Exception as exc:  # noqa: BLE001 — best-effort injection
+                logger.debug("[memory] project memory index unavailable agent=%s: %s", self.agent_id, exc)
             # Self-improvement log (GA ch12.3.3): always-on cross-task lessons.
             try:
                 from agent_service_v2.self_improvement_log import system_prompt_segment
@@ -619,6 +652,12 @@ class GenericAgent:
                 # capability_call spelling of the same thing only teaches the
                 # model two inconsistent ways to do one job.
                 if entry.get("browser"):
+                    continue
+                # Platform business domains are promoted to first-class tools —
+                # every method already sits in the per-turn tool schema list
+                # (`squad_list`, `testing_case_create`, ...). Re-advertising them
+                # here would again teach two spellings for one job.
+                if entry.get("first_class"):
                     continue
                 # Method names alone are not enough to route on — the model cannot
                 # tell what ``browser_scan`` vs ``browser_execute_js`` want without a
@@ -715,6 +754,38 @@ class GenericAgent:
             logger.debug("[scene] read sop body failed ref=%s: %s", sop_ref, exc)
             return ""
 
+    async def _project_memory_segment(self) -> str:
+        """L2 项目记忆索引段：confirmed fact 的标题行（记忆子系统 ``mc_memory``）。
+
+        只有 ``fact`` 进常驻、``procedure`` 不进——记忆条目的注意力预算只留给
+        「世界是什么样」的一行断言，长流程按需 ``memory.search``。作用域 = agent
+        所属项目（反查唯一入口 ``memory_service.project_for_agent``）。
+
+        与 wiki/KB 完全分离：这里只读记忆表，不碰 ``mc_kb_*``。
+        """
+        if self.agent_id is None:
+            return ""
+        from user_platform import memory_service
+        from user_platform.models_memory import MEMORY_SCOPE_PROJECT
+
+        try:
+            project_id = await memory_service.project_for_agent(int(self.agent_id))
+            if not project_id:
+                return ""
+            rows = await memory_service.index_rows(MEMORY_SCOPE_PROJECT, project_id, limit=60)
+        except Exception as exc:  # noqa: BLE001 — 记忆注入绝不能阻断 run
+            logger.debug("[memory] project memory index failed agent=%s: %s", self.agent_id, exc)
+            return ""
+        if not rows:
+            return ""
+        lines = "\n".join(f"- {r['title']}" for r in rows if r.get("title"))
+        return (
+            "[Project Memory Index]\n"
+            "Confirmed facts for this project. They are one-line assertions, not procedures; "
+            "call memory.search for the full entry or the how-to steps.\n"
+            f"{lines}"
+        )
+
     async def _read_seeded_sop(self, filename: str) -> str:
         """Read a built-in capability SOP whole (not the generic 6000-cap).
 
@@ -770,6 +841,11 @@ class GenericAgent:
                 capability_index=self._capability_index,
                 browser_service=self._browser_service,
             )
+            # 父已提过一级工具；子的 registry 是新的，需按父的索引再提一遍
+            # （同一条 manager 通路，父能调的子都能调）。
+            self._promote_domain_tools(
+                self._tools, self._mcp_manager, self._capability_index or []
+            )
             return
 
         from agent_service_v2.mcp_client import MCPManager, resolve_effective_services
@@ -779,7 +855,10 @@ class GenericAgent:
             services = await resolve_effective_services(config.mcp_user_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[mcp] resolve_effective_services failed: %s", exc)
-            return
+            services = []
+        # 记忆是平台基础能力，**恒挂**（不受 principal grants 约束）：即使用户
+        # 一个 MCP 都没勾、甚至没绑 principal，也要有 memory.propose/search/index。
+        services = await self._with_mandatory_services(services)
         if not services:
             return
 
@@ -834,6 +913,8 @@ class GenericAgent:
                 "method_names": method_names,
                 "methods": method_meta,
                 "browser": is_browser,
+                # 平台业务域：方法会升为一级工具，提示词索引里不再重复列（见 _promote_domain_tools）。
+                "first_class": (not is_browser) and service_name in _PLATFORM_DOMAIN_SERVICES,
                 "sop_ref": f"memory/sop/mcp/{service_name}_sop.md" if method_names else "",
             })
 
@@ -845,6 +926,10 @@ class GenericAgent:
             capability_index=capability_index,
             browser_service=browser_service,
         )
+        # Platform business domains become first-class tools (not capability_call-only):
+        # the agent selects `<domain>_<method>` directly. Only bound domains are
+        # registered, so an agent that never mounts `squad` pays no prompt cost.
+        promoted = self._promote_domain_tools(tools, manager, capability_index)
         # Seed each service's usage SOP (with parameter schemas) before any call, so the
         # L1 pointer the prompt advertises resolves to an executable file immediately.
         try:
@@ -852,9 +937,88 @@ class GenericAgent:
         except Exception as exc:  # noqa: BLE001 — seeding must never block the Agent
             logger.warning("[mcp] seed mcp sops failed: %s", exc)
         logger.info(
-            "[mcp] indexed %d MCP service(s) (browser=%s); methods reachable via capability_call",
-            len(capability_index), browser_service,
+            "[mcp] indexed %d MCP service(s) (browser=%s), %d promoted to first-class tools",
+            len(capability_index), browser_service, promoted,
         )
+
+    def _promote_domain_tools(self, tools: ToolRegistry, manager, capability_index: list[dict]) -> int:
+        """把平台业务域的方法注册成一级工具，返回注册数。
+
+        与 browser 类服务不同（它们走聚合 ``web`` 工具，绝不双拼法），这七个业务域
+        的方法就是 agent 的常规动作，直接给一级工具最省事。handler 走
+        ``manager.call_tool("<service>__<tool>")``——与 capability_call 同一条网关
+        通路（鉴权、token 注入、方法级授权过滤全在同一处发生），不新建通道。
+
+        工具名 ``<service>_<tool>``，点号转下划线（``case.create`` →
+        ``testing_case_create``）：点号在多数 provider 的 function-name 正则里非法。
+        """
+        count = 0
+        for entry in capability_index:
+            service = str(entry.get("service") or "")
+            if service not in _PLATFORM_DOMAIN_SERVICES:
+                continue
+            if entry.get("browser"):
+                continue
+            for meta in entry.get("methods") or []:
+                tool_name = str(meta.get("name") or "")
+                if not tool_name:
+                    continue
+                flat = f"{service}{_FIRST_CLASS_SEP}{tool_name.replace('.', _FIRST_CLASS_SEP)}"
+                namespaced = f"{service}__{tool_name}"
+                desc = str(meta.get("description") or "").strip()
+                schema = {
+                    "type": "function",
+                    "function": {
+                        "name": flat,
+                        "description": (
+                            f"{desc}\n\n(MCP: {service}/{tool_name})" if desc
+                            else f"MCP tool {service}/{tool_name}"
+                        ),
+                        "parameters": meta.get("input_schema") or {"type": "object", "properties": {}},
+                    },
+                }
+                tools.register(
+                    flat,
+                    self._make_mcp_tool_handler(manager, namespaced, tool_name),
+                    schema,
+                )
+                count += 1
+        return count
+
+    @staticmethod
+    def _make_mcp_tool_handler(manager, namespaced: str, tool_name: str):
+        """一级工具 handler：转调网关，把 MCP content 信封解成模型可读结果。"""
+
+        async def _handler(args: dict) -> Any:
+            result = await manager.call_tool(namespaced, dict(args or {}))
+            if result.get("status") != "ok":
+                return result
+            content = result.get("content") or []
+            # content 是 MCP 内容块列表；单块纯文本直接返回文本，多块给列表。
+            if len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text":
+                return content[0].get("text")
+            return content
+
+        return _handler
+
+    async def _with_mandatory_services(self, services: list[dict]) -> list[dict]:
+        """确保必选平台能力（当前只有 memory）恒挂，不受 principal grants 约束。
+
+        实现口径：若 services 里没有 ``memory``，从 mcp_services 表查出该 builtin
+        服务补进去（catalog 里 persisted=True，seed 后必存在）。这保证内置 agent
+        即使零授权也能记忆（memory 是平台基础能力，不可取消）。其它必选项按需追加。
+        """
+        names = {str(s.get("name") or "") for s in services}
+        if "memory" in names:
+            return services
+        try:
+            import mcp_plugin_store
+            svc = await mcp_plugin_store.get_service_by_name("memory")
+            if svc and svc.get("enabled"):
+                services = [*services, svc]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[mcp] mandatory service 'memory' load failed: %s", exc)
+        return services
 
     async def _collect_service_tokens(self, services: list[dict]) -> dict[str, str]:
         """为开启鉴权的服务取一个可用 token（SSE ?token= / Bearer 用）。
@@ -1041,7 +1205,7 @@ class GenericAgent:
             peek 一定命中。
             """
             try:
-                from agent_service_v2 import conversation_state
+                from agent import conversation_state
                 st = conversation_state.peek(conv_id) if conv_id else None
                 return bool(st.auto_approve) if st is not None else False
             except Exception:  # noqa: BLE001 — 读不到会话状态按交互处理，安全侧
@@ -1355,7 +1519,7 @@ class GenericAgent:
             # 双投：父对话流（agent/<conv>，客户端零感知）+ 子 agent 频道
             # （subagent/<child_id>，单独订阅子流）。WS 订阅者是同一序列的两种视图。
             try:
-                from agent_service_v2 import realtime as _rt
+                from agent import realtime as _rt
 
                 await _rt.publish("subagent", handle_id, out)
             except Exception:  # noqa: BLE001
@@ -1378,7 +1542,7 @@ class GenericAgent:
             except Exception:  # noqa: BLE001
                 logger.debug("[subagent] failed to forward start event", exc_info=True)
         try:
-            from agent_service_v2 import realtime as _rt
+            from agent import realtime as _rt
 
             await _rt.publish("subagent", handle_id, {
                 "type": "subagent_start",
@@ -1393,7 +1557,7 @@ class GenericAgent:
         try:
             # 登记：WS kill 动作按 child_id 定位子任务；parent_conv 供 authorize 按
             # 父会话归属校验客户端只读订阅。
-            from agent_service_v2 import realtime as _rt
+            from agent import realtime as _rt
 
             _rt.register_subagent(handle_id, asyncio.current_task(), self._conversation_id or "")
             # role 人格经 run_task(system_prompt=) 注入；未指定 role（persona 空）时
@@ -1409,7 +1573,7 @@ class GenericAgent:
                 else:
                     outputs = await child.run_task(task)
         finally:
-            from agent_service_v2 import realtime as _rt
+            from agent import realtime as _rt
 
             _rt.unregister_subagent(handle_id)
             summary = ""

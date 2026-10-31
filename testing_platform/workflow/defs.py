@@ -13,13 +13,13 @@ executor 角色 ``nature='deterministic'``（不走 agent，引擎确定性执�
 ===========  ==================  ==========================  ============
 角色          输入 → 输出           可调工具                    性质
 ===========  ==================  ==========================  ============
-planner      目标+知识 → 测试计划    knowledge.query, craft.load  LLM
+planner      目标+知识 → 测试计划    knowledge.query             LLM
 analyst      原始知识 → 模型+缺口    knowledge.ingest, question.raise LLM
 designer     模型+缺口 → 设计+用例   case.create, question.raise LLM
-coder        设计 → 场景           scenario.generate, tool.list, craft.load LLM
+coder        设计 → 场景           scenario.generate, tool.list  LLM
 executor     场景 → 执行结果        run.execute                 确定性
 debugger     失败证据 → 分类+根因+自愈 bug.triage, bug.root_cause LLM
-reporter     全部产出 → 报告+沉淀    report.generate, craft.load LLM
+reporter     全部产出 → 报告         report.generate             LLM
 ===========  ==================  ==========================  ============
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ _BUILTIN: dict[str, dict[str, Any]] = {
     "planner": {
         "role": "planner",
         "nature": "llm",
-        "tool_refs": ["knowledge.query", "craft.load"],
+        "tool_refs": ["knowledge.query"],
         "input_schema": {
             "type": "object",
             "required": ["goal", "knowledge"],
@@ -161,7 +161,7 @@ _BUILTIN: dict[str, dict[str, Any]] = {
     "coder": {
         "role": "coder",
         "nature": "llm",
-        "tool_refs": ["scenario.generate", "tool.list", "craft.load"],
+        "tool_refs": ["scenario.generate", "tool.list"],
         "input_schema": {
             "type": "object",
             "required": ["design"],
@@ -255,7 +255,7 @@ _BUILTIN: dict[str, dict[str, Any]] = {
     "reporter": {
         "role": "reporter",
         "nature": "llm",
-        "tool_refs": ["report.generate", "craft.load"],
+        "tool_refs": ["report.generate"],
         "input_schema": {
             "type": "object",
             "required": ["all_outputs"],
@@ -267,12 +267,11 @@ _BUILTIN: dict[str, dict[str, Any]] = {
             "required": ["report"],
             "properties": {
                 "report": {"type": "object", "description": "报告主体"},
-                "craft": {"type": "array", "description": "沉淀资产（样例/约定）"},
             },
             "additionalProperties": True,
         },
         "contract": {
-            "requirement": "报告只汇总各角色真实产出，附带沉淀；不得覆盖未确认事实",
+            "requirement": "报告只汇总各角色真实产出；不得覆盖未确认事实",
         },
     },
 }

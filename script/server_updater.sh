@@ -36,7 +36,7 @@ NODE_SVC="${ALB_NODE_SERVICE:-alb-node}"
 MAIN_SVC="${ALB_MAIN_SERVICE:-alb-main}"
 TUNNEL_SVC="${ALB_TUNNEL_SERVICE:-alb-tunnel}"
 MAIN_PORT="${ALB_MAIN_PORT:-8001}"
-NODE_PORT="${ALB_NODE_PORT:-8003}"   # 控制面端口（现为 alb-main 子进程），健康验证用
+NODE_PORT="${ALB_NODE_PORT:-8001}"   # 控制面已并入主进程，健康验证复用主端口
 TUNNEL_PORT="${ALB_TUNNEL_PORT:-8004}"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 HEALTH_HOST="${SERVER_UPGRADE_HEALTH_HOST:-127.0.0.1}"
@@ -118,19 +118,18 @@ _refresh_app_version() {  # $1 = tag
 }
 
 _restart_services() {
-  # 控制面是主服务的子进程（node_server_supervisor），重启 alb-main 即一起换新；
+  # 控制面已并入主服务进程（D1，单端口 /ws/node），重启 alb-main 即一起换新；
   # tunnel 经控制面下发穿透启停，排在主服务健康之后。
-  _log "重启服务：$MAIN_SVC（含控制面子进程）→ $TUNNEL_SVC"
+  _log "重启服务：$MAIN_SVC（含控制面）→ $TUNNEL_SVC"
   if [ "$DRY_RUN" = "1" ]; then
-    _log "[dry-run] systemctl restart $MAIN_SVC; 等 :$MAIN_PORT/mcp/health 与 :$NODE_PORT/health（子进程）; systemctl restart $TUNNEL_SVC"
+    _log "[dry-run] systemctl restart $MAIN_SVC; 等 :$MAIN_PORT/mcp/health; systemctl restart $TUNNEL_SVC"
     return 0
   fi
   systemctl restart "$MAIN_SVC" || { _log "✗ $MAIN_SVC 重启失败"; return 1; }
-  # 等主服务 + 控制面子进程都健康（等价旧「切换铁律」：控制面先行可用），再动 tunnel。
+  # 等主服务健康（控制面随主服务一起起，健康端点即主服务端点），再动 tunnel。
   local i=0
-  until curl -sf "http://$HEALTH_HOST:$MAIN_PORT/mcp/health" >/dev/null 2>&1 \
-     && curl -sf "http://$HEALTH_HOST:$NODE_PORT/health" >/dev/null 2>&1; do
-    i=$((i+1)); [ "$i" -ge "$HEALTH_TIMEOUT" ] && { _log "✗ 主服务/控制面健康超时"; return 1; }
+  until curl -sf "http://$HEALTH_HOST:$MAIN_PORT/mcp/health" >/dev/null 2>&1; do
+    i=$((i+1)); [ "$i" -ge "$HEALTH_TIMEOUT" ] && { _log "✗ 主服务健康超时"; return 1; }
     sleep 2
   done
   systemctl restart "$TUNNEL_SVC" || { _log "✗ tunnel 重启失败"; return 1; }
@@ -141,7 +140,7 @@ _verify_health() {
     _log "[dry-run] 将轮询 :$TUNNEL_PORT/ready（${HEALTH_TIMEOUT}s）"
     return 0
   fi
-  # main + 控制面（子进程）已在 _restart_services 里轮询过；这里只兜 tunnel。
+  # main（含控制面）已在 _restart_services 里轮询过；这里只兜 tunnel。
   local url i
   for url in "http://$HEALTH_HOST:$TUNNEL_PORT/ready"; do
     i=0

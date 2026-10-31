@@ -320,6 +320,10 @@ class ToolRegistry:
             self._capability_index = capability_index
         if browser_service is not None:
             self._browser_service = browser_service
+        # web 改为可选工具：只有挂载了 browser 类 MCP 服务（cdp-bridge）才注册。
+        # 没勾浏览器能力的 agent 不出现 web，避免给模型一个必然失败的入口。
+        if self._browser_service and "web" not in self.tools:
+            self.register("web", self._web, _WEB_SCHEMA)
 
     def register(
         self,
@@ -396,23 +400,19 @@ class ToolRegistry:
         return [self._schemas[name] for name in self.tools]
 
     def _register_phase1(self) -> None:
-        # GA's atomic tools (names aligned with GA ch9). ``memory_read`` is gone:
-        # the Agent's memory/ subtree is real files, read with file_read.
-        # 子 agent（is_subagent=True）少注册 start_long_term_update：子只汇报、父蒸馏，
-        # 子不应直接写共享 agent memory。spawn_subagent 由主 agent 在 _ensure_tools
-        # 里注册（子也不注册）——子想委派只能写进结果上报父，父决定。
+        # 一级工具（执行基建）：code_run/file_* 恒有。web 改为「勾了 cdp-bridge
+        # 才注册」，由 _attach_mcp_tools 在探测到 browser 服务时动态注册（之前
+        # 在这里无条件 register 的 web 已移除）。
+        # 已删除的旧工具：ask_user（任务=会话，确认走会话回复）/
+        # update_working_checkpoint（上下文锚点由会话历史承担）/
+        # start_long_term_update（记忆写入口=memory.propose MCP 方法）。
+        # capability_call 保留，但**只服务外部/用户自装 MCP**：平台内置能力
+        # （memory/七域/cdp-bridge 等 mcp_builtin 目录服务）由 _attach_mcp_tools
+        # 把方法直接注册成一级工具（`<svc>_<method>`），不再走 capability_call。
         self.register("code_run", self._code_run, _CODE_RUN_SCHEMA)
         self.register("file_read", self._file_read, _FILE_READ_SCHEMA)
         self.register("file_write", self._file_write, _FILE_WRITE_SCHEMA)
         self.register("file_patch", self._file_patch, _FILE_PATCH_SCHEMA)
-        # web aggregates web_scan + web_execute_js (platform convergence; GA
-        # exposes them as two independent tools).
-        self.register("web", self._web, _WEB_SCHEMA)
-        self.register("update_working_checkpoint", self._update_working_checkpoint, _UPDATE_WORKING_CHECKPOINT_SCHEMA)
-        if not self._is_subagent:
-            self.register("start_long_term_update", self._start_long_term_update, _START_LONG_TERM_UPDATE_SCHEMA)
-        self.register("ask_user", self._ask_user, _ASK_USER_SCHEMA)
-        # Platform extension: one entry for dynamic MCP + scheduler.
         self.register("capability_call", self._capability_call, _CAPABILITY_CALL_SCHEMA)
         # NOTE: background-process management is NOT a separate tool — it is
         # code_run itself, operation=list/output/kill (same one-tool-plus-

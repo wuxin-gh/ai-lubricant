@@ -84,7 +84,7 @@ async def install_script(node_id: str, request: Request, method: str | None = No
         if resolved_method not in {"standalone", "docker", "docker-compose"}:
             return PlainTextResponse("# unsupported node install method\n", status_code=400)
         bootstrap = {**bootstrap, "startup_method": resolved_method}
-    install_assets = await _collect_install_assets()
+    install_assets = await _collect_install_assets(public_base_url=_public_base_url(request))
     execution_assets = install_assets["execution"]
     management_assets = install_assets["management"]
     ios_host_assets = install_assets["ios_host"]
@@ -144,7 +144,7 @@ async def install_bat(node_id: str, request: Request):
             "rem node bootstrap not found or expired; re-onboard the node to get a fresh install command\r\n",
             status_code=404,
         )
-    install_assets = await _collect_install_assets()
+    install_assets = await _collect_install_assets(public_base_url=_public_base_url(request))
     execution_assets = install_assets["execution"]
     management_assets = install_assets["management"]
     ios_host_assets = install_assets["ios_host"]

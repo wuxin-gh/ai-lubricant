@@ -2,13 +2,12 @@
 
 覆盖：
 1. schema 校验：缺 type/assignee_type/assignee_id → 报错；assignee_type 非法 → 报错；wait_for 非法 → 报错。
-2. run_task 正常：create 被调、dispatch_pending 兜底（service_not_implemented）、wait_for 到达。
+2. run_task 正常：create 被调、dispatch_existing 建会话、wait_for 到达；无 assignee 不派发。
 3. run_task 等待超时：wait_for=in_review 但任务状态不变化 → timeout 抛 RuntimeError。
 4. 图引擎端到端：task 节点在 graph 里跑通，output_schema 验证输出形状。
 
 Mock:
-- WorkTaskService.create/transition/get 全 mock（不连真 DB）。
-- dispatch_existing 未实现 → 返回 NotImplementedError，run_task 落 pending 不崩。
+- WorkTaskService.create/transition/get/dispatch_existing 全 mock（不连真 DB）。
 """
 from __future__ import annotations
 
@@ -45,6 +44,10 @@ class _StubWorkTaskService:
         self._created_tasks.append(task)
         self._tasks[task["id"]] = task
         return task
+
+    async def dispatch_existing(self, *, user_id: str, task_id: str) -> dict:
+        """Mirror the real service shape: start_session returns a session_id."""
+        return {"action": "start_session", "session_id": f"sess-for-{task_id}", "env_id": None}
 
     async def get(self, *, user_id: str, task_id: str) -> dict | None:
         return self._tasks.get(task_id)
@@ -101,8 +104,8 @@ def test_task_node_schema_validation():
 
 
 @pytest.mark.asyncio
-async def test_run_task_create_and_dispatch_pending():
-    """run_task creates task, dispatch_pending fallback (service not implemented yet)."""
+async def test_run_task_create_and_dispatch():
+    """run_task creates the task, then dispatch_existing builds a session."""
     from agent.workflow_exec import WorkflowStepExecutors
 
     service = _StubWorkTaskService()
@@ -110,7 +113,7 @@ async def test_run_task_create_and_dispatch_pending():
 
     execs = WorkflowStepExecutors(owner=owner, workspace_root="/tmp/wf-test")
 
-    # Mock WorkTaskService.create/transition/get
+    # Mock WorkTaskService.create/dispatch_existing/get
     with patch.object(execs, "_owner", owner), \
          patch("user_platform.service_work_task.WorkTaskService", return_value=service):
 
@@ -138,8 +141,61 @@ async def test_run_task_create_and_dispatch_pending():
         assert output["task_id"] == service._created_tasks[0]["id"]
         assert output["code"].startswith("WT-")
         assert output["status"] == "todo"
-        # Dispatch pending fallback
-        assert "pending" in output["dispatched"].lower() or "not_implemented" in output["dispatched"].lower()
+        # Dispatch went through dispatch_existing (action = start_session)
+        assert output["dispatched"] == "start_session"
+
+
+@pytest.mark.asyncio
+async def test_run_task_no_assignee_does_not_dispatch():
+    """No assignee → dispatch is skipped entirely (no dispatch_existing call)."""
+    from agent.workflow_exec import WorkflowStepExecutors
+
+    service = _StubWorkTaskService()
+    owner = "user-123"
+
+    async def boom(**kwargs):
+        raise AssertionError("dispatch_existing must not be called without an assignee")
+
+    execs = WorkflowStepExecutors(owner=owner, workspace_root="/tmp/wf-test")
+
+    with patch.object(execs, "_owner", owner), \
+         patch("user_platform.service_work_task.WorkTaskService", return_value=service), \
+         patch.object(service, "dispatch_existing", boom):
+
+        ctx = MagicMock()
+        params = {"title": "Solo task", "wait_for": ""}
+
+        output = await execs.run_task({"id": "t1", "kind": "task"}, ctx, params)
+
+        assert output["dispatched"] == ""
+        assert len(service._created_tasks) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_task_dispatch_failure_is_recorded_not_fatal():
+    """dispatch_existing raising TaskError → recorded as dispatch_failed, task kept."""
+    from agent.workflow_exec import WorkflowStepExecutors
+    from user_platform.service_work_task import TaskError
+
+    service = _StubWorkTaskService()
+    owner = "user-123"
+
+    async def fail(**kwargs):
+        raise TaskError("session creation exploded")
+
+    execs = WorkflowStepExecutors(owner=owner, workspace_root="/tmp/wf-test")
+
+    with patch.object(execs, "_owner", owner), \
+         patch("user_platform.service_work_task.WorkTaskService", return_value=service), \
+         patch.object(service, "dispatch_existing", fail):
+
+        ctx = MagicMock()
+        params = {"title": "Explore API", "assignee_type": "agent", "assignee_id": "1", "wait_for": ""}
+
+        output = await execs.run_task({"id": "t1", "kind": "task"}, ctx, params)
+
+        assert output["dispatched"].startswith("dispatch_failed")
+        assert len(service._created_tasks) == 1
 
 
 @pytest.mark.asyncio

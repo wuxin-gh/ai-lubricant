@@ -33,6 +33,7 @@ MODEL_MODULES = [
     "user_platform.models_squad",
     "user_platform.models_work_task",
     "user_platform.models_collab",
+    "user_platform.models_memory",
     "user_platform.models_version",
     # D1 并入：节点账本（mc_ac_nodes / mc_ac_node_sessions）原本由独立控制面进程
     # （``python -m node_server``）自己 Tortoise.init 持有；控制面并入本进程后改为
@@ -71,7 +72,10 @@ TESTING_MODEL_MODULES = [
 TESTING_APP_LABEL = "testing_platform"
 
 _TORTOISE_CONFIG = {
-    "connections": {"user_platform": settings.database_url},
+    "connections": {
+      "user_platform": settings.database_url,
+      "node_server": settings.database_url,
+    },
     "apps": {
         APP_LABEL: {
             "models": MODEL_MODULES,
@@ -101,7 +105,12 @@ async def init_database() -> None:
     from tortoise import Tortoise
 
     config = dict(_TORTOISE_CONFIG)
-    config["connections"] = {"user_platform": settings.database_url}
+    # 两个连接别名指向同一库：user_platform（主服务 app）+ node_server（D1 并入的
+    # 控制面 app，其 store/database 直接 Tortoise.get_connection("node_server")）。
+    config["connections"] = {
+        "user_platform": settings.database_url,
+        "node_server": settings.database_url,
+    }
     # _enable_global_fallback: FastAPI runs lifespan (where init() runs) in a
     # background task, but request handlers run in a different task with no
     # ContextVar link. The global fallback lets the compat layers' Tortoise
@@ -142,6 +151,11 @@ async def init_database() -> None:
     await _ensure_additive_columns()
     # Only creates tables that do not yet exist; safe to call repeatedly.
     await Tortoise.generate_schemas(safe=True)
+    # Backfill: columns the additive pass created with a UUIDField's cross-dialect
+    # default ``CHAR(36)`` instead of the postgres ``UUID`` override. Retypes them
+    # to native uuid so ``$n::uuid`` comparisons stop 500ing.
+    # Idempotent — already-uuid columns are skipped.
+    await _repair_uuid_column_types()
     # Must run AFTER generate_schemas too: on a fresh database the table did not
     # exist during additive reconciliation, so only now can the partial unique
     # index be created. Existing DBs are idempotent via IF NOT EXISTS.
@@ -184,18 +198,37 @@ async def init_database() -> None:
         logger.info("[user-platform] generation schema ready (DDL indexes + question columns)")
     except Exception:
         logger.exception("[user-platform] generation schema migration skipped")
-    # 知识库维度（kb）：mc_kb_chunk 的 embedding/tokens 两列 Tortoise 不建（非常规
-    # 列类型），generate_schemas 之后补。幂等、失败不阻断 boot（同 generation 样板）。
+    # Wiki 维度（kb 包）：mc_wiki_* 四表。基础列/索引（页面 CRUD、AI 属性、文字检索）
+    # 在裸 PG 上也能建；向量列（halfvec）+ HNSW 索引仅在 pgvector 可用时建。
+    # ensure_wiki_extension 尝试装扩展（官方 pgvector/pgvector:pg16 镜像自带；裸
+    # postgres:16-alpine 没有 → 记告警、跳过向量部分，但**不跳过整块**——否则
+    # Tortoise 建出的表缺 summary_embedding 等列，页面一查就 500）。
+    # 顺序：建/补基础列索引 → 迁移旧 mc_kb_* 数据 → 退役旧表 → 重启兜底 generating。
     try:
         from tortoise import Tortoise as _T
 
-        from kb.models import ensure_kb_columns
+        from kb.models import ensure_wiki_columns, ensure_wiki_extension, retire_kb_tables
+        from kb.service import migrate_kb_to_wiki, resume_generating
 
-        added = await ensure_kb_columns(_T.get_connection("user_platform"))
-        if added:
-            logger.info("[user-platform] kb schema ready ({} statements)", len(added))
+        _conn = _T.get_connection("user_platform")
+        vector_ready = await ensure_wiki_extension(_conn)
+        if not vector_ready:
+            logger.warning(
+                "[user-platform] pgvector 不可用：wiki 文字功能可用，语义检索降级。"
+                "启用向量需 pgvector/pgvector:pg16 镜像 + CREATE EXTENSION vector，然后重启。"
+            )
+        await ensure_wiki_columns(_conn, vector_ready=vector_ready)
+        _mig = await migrate_kb_to_wiki()
+        if _mig.get("migrated"):
+            logger.info("[user-platform] kb→wiki migrated: {}", _mig)
+        _dropped = await retire_kb_tables(_conn)
+        if _dropped:
+            logger.info("[user-platform] retired kb tables: {}", _dropped)
+        requeued = await resume_generating()
+        if requeued:
+            logger.info("[user-platform] wiki generating requeued: {} docs", requeued)
     except Exception:
-        logger.exception("[user-platform] kb schema migration skipped")
+        logger.exception("[user-platform] wiki schema migration skipped")
     # 任务层（26 号文 D-6）：正式表加「暂存标识」两列（task_run_id / staged），
     # 全 IF NOT EXISTS 幂等、列可空带默认值→存量行零影响。表不存在时跳过
     # （建表由 ORM 负责），失败不阻断 boot。
@@ -218,6 +251,34 @@ async def init_database() -> None:
             logger.info("[user-platform] version columns added: {}", added)
     except Exception:
         logger.exception("[user-platform] version columns migration skipped")
+    # 记忆子系统（mc_memory）：表由 generate_schemas 建（模型已注册），这里补
+    # DDL 里的自定义索引（常驻索引渲染按 use_count/verified_at 排序的复合索引，
+    # ORM 不建）。全 IF NOT EXISTS 幂等、失败不阻断 boot（同 generation 样板）。
+    try:
+        from tortoise import Tortoise as _TM
+
+        from user_platform.models_memory import DDL as _MEM_DDL
+
+        conn = _TM.get_connection("user_platform")
+        for _stmt in _MEM_DDL:
+            await conn.execute_script(_stmt)
+        logger.info("[user-platform] memory schema ready (DDL indexes)")
+    except Exception:
+        logger.exception("[user-platform] memory schema migration skipped")
+    # 任务（Issue）域：mc_work_task 的 (user_id, code) 唯一索引。新库由
+    # generate_schemas 按 unique_together 建约束；存量库（表先于约束落地）不会
+    # 自动补，这里幂等补一个同名唯一索引。IF NOT EXISTS + 已存在等效唯一约束
+    # 即跳过，失败不阻断 boot（同上面各 ensure_* 样板）。
+    try:
+        from tortoise import Tortoise as _TW
+
+        from user_platform.models_work_task import ensure_work_task_code_unique_index
+
+        created = await ensure_work_task_code_unique_index(_TW.get_connection("user_platform"))
+        if created:
+            logger.info("[user-platform] work_task unique index created: {}", created)
+    except Exception:
+        logger.exception("[user-platform] work_task unique index migration skipped")
     logger.debug("[user-platform] tortoise schemas ready")
 
 
@@ -467,6 +528,15 @@ async def _ensure_additive_columns() -> None:
             if not sql_type:
                 # Unknown/relational field with no direct column type — skip.
                 continue
+            # Resolve the dialect-specific SQL type instead of the field's
+            # cross-dialect default. For ``UUIDField`` the default is ``CHAR(36)``
+            # while the postgres override is ``UUID``; creating the column with the
+            # wrong type then a later ``ADD COLUMN IF NOT EXISTS ... UUID`` is a
+            # no-op (column already exists), leaving ``character(36)`` columns that
+            # 500 on ``$n::uuid`` comparisons (kb.list / kb.create). See
+            # ``_repair_uuid_column_types`` for the backfill of already-wrong rows.
+            dialect_type = field.get_for_dialect(conn.capabilities.dialect, "SQL_TYPE")
+            sql_type = dialect_type or sql_type
             await conn.execute_script(
                 f'ALTER TABLE "{table}" ADD COLUMN "{column}" {sql_type} NULL;'
             )
@@ -476,6 +546,83 @@ async def _ensure_additive_columns() -> None:
                 column,
                 sql_type,
             )
+
+
+async def _repair_uuid_column_types() -> None:
+    """Retype UUIDField columns that landed as ``character(36)`` to native uuid.
+
+    Why this exists: :func:`_ensure_additive_columns` used a field's cross-dialect
+    default ``SQL_TYPE`` (``CHAR(36)`` for ``UUIDField``) instead of the postgres
+    override (``UUID``). On a table that predated the model field, the new column
+    was therefore created as ``character(36)``; a later module ``ADD COLUMN IF NOT
+    EXISTS ... UUID`` was then a no-op (the column already existed). A ``character``
+    column cannot be compared against a uuid parameter (``$n::uuid``) —
+    ``operator does not exist: character = uuid`` — which is exactly what broke
+    ``kb.list`` / ``kb.create`` (the "加载失败" on creating a knowledge base).
+
+    This walks every ``UUIDField`` column in the registered apps and retypes any
+    that is still ``character``/``character varying`` to ``uuid``, casting the
+    existing values. Data is guarded: a column holding a non-null value that is not
+    a UUID literal is left untouched with a warning rather than aborting boot.
+    Idempotent — native ``uuid`` columns are skipped on every subsequent startup.
+    """
+    import re
+
+    from tortoise import Tortoise, fields
+
+    conn = Tortoise.get_connection("user_platform")
+    wanted_labels = {APP_LABEL, TESTING_APP_LABEL}
+    app_models: dict = {}
+    for label, model_map in Tortoise.apps.items():
+        if label in wanted_labels:
+            app_models.update(model_map)
+
+    uuid_pattern = (
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+        r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    repaired = 0
+    for model in app_models.values():
+        meta = model._meta
+        table = meta.db_table
+        rows = await conn.execute_query_dict(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = $1 AND table_schema = 'public'",
+            [table],
+        )
+        if not rows:
+            continue
+        types = {row["column_name"]: row["data_type"] for row in rows}
+        for field_name, column in meta.fields_db_projection.items():
+            field = meta.fields_map[field_name]
+            if not isinstance(field, fields.UUIDField):
+                continue
+            if types.get(column) not in ("character", "character varying"):
+                continue
+            # Guard: only retype when every stored value is a UUID literal (or NULL).
+            bad = await conn.execute_query_dict(
+                f'SELECT count(*) AS n FROM "{table}" '
+                f'WHERE "{column}" IS NOT NULL AND "{column}" !~ $1',
+                [uuid_pattern],
+            )
+            if bad and bad[0]["n"]:
+                logger.warning(
+                    "[user-platform] skip uuid retype {}.{}: {} non-UUID value(s)",
+                    table,
+                    column,
+                    bad[0]["n"],
+                )
+                continue
+            await conn.execute_script(
+                f'ALTER TABLE "{table}" ALTER COLUMN "{column}" '
+                f'TYPE uuid USING "{column}"::uuid;'
+            )
+            repaired += 1
+            logger.info(
+                "[user-platform] retyped {}.{} character -> uuid", table, column
+            )
+    if repaired:
+        logger.info("[user-platform] repaired {} uuid column type(s)", repaired)
 
 
 async def _ensure_task_event_message_index() -> None:

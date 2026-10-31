@@ -1,0 +1,1 @@
+import{b as e}from"./_castFunction-CGpmqkzu.js";import{b as i,a as m}from"./_baseExtremum-B2kHmuBT.js";import{i as o}from"./isEmpty-D5ZSUyGg.js";function u(t){var n=t==null?0:t.length;return n?e(t):[]}function a(t){return t&&t.length?i(t,o,m):void 0}export{u as f,a as m};

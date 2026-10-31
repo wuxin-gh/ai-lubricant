@@ -142,16 +142,16 @@ services:
     networks:
       - ai-lubricant-net
 
-  # 数据服务（含 Agent 运行时）：对外 API、管理接口、Agent 与 MCP runtime。
-  # 唯一持有 build: 的服务——产出共享镜像 tag，node-server/tunnel-server 复用。
+  # 数据服务（含 Agent 运行时 + 节点控制面）：对外 API、管理接口、Agent 与 MCP runtime。
+  # 唯一持有 build: 的服务——产出共享镜像 tag，tunnel-server 复用。
   ai-lubricant:
     <<: [*app-image, *app-build]
     container_name: ai-lubricant
     ports:
+      # 主服务端口承载一切：数据面 API + 节点控制面（WS /ws/node + NodeService
+      # unary，D1 并入主进程）。外部节点拨宿主这个端口进来，同网络其他容器走
+      # 服务名 ai-lubricant:8001。
       - "${AI_LUBRICANT_HOST_PORT:-3006}:8001"
-      # 节点控制面（h2c，子进程）绑容器内 0.0.0.0:8003——外部节点拨宿主 8003 进来，
-      # 同网络其他容器走服务名 ai-lubricant:8003。原 node-server 服务的端口映射挪到这里。
-      - "${NODE_CONTROL_PUBLIC_PORT:-8003}:8003"
       # 局域网发现（UDP 广播应答，docs/lan-discovery.md）。注意：published UDP 端口
       # 下广播穿透在部分内核/网络栈不可靠（Windows Docker Desktop 必失效），生产
       # 环境建议裸跑或 network_mode: host。
@@ -161,11 +161,8 @@ services:
       DEBUG: "false"
       # 局域网发现通告的 HTTP 端口 = 宿主映射端口（手机从容器外连，不是容器内 8001）。
       LAN_DISCOVERY_HTTP_PORT: "${AI_LUBRICANT_HOST_PORT:-3006}"
-      # 主服务调节点控制面走容器内回环（控制面是本容器的子进程，127.0.0.1 直达）。
-      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://127.0.0.1:8003}"
-      # 控制面子进程的监听地址/端口（NODE_SERVER_SUPERVISE=true 时由本服务拉起）。
-      NODE_CONTROL_HOST: "0.0.0.0"
-      NODE_CONTROL_PORT: "8003"
+      # 数据面→控制面走容器内回环（控制面就在本进程，127.0.0.1 直达）。
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://127.0.0.1:8001}"
       # ClickHouse 数据源（可选；未启用时主链路照常运行，仅跳过 payload 双写）。
       CLICKHOUSE_ADDR: clickhouse:8123
       CLICKHOUSE_DATABASE: "${CLICKHOUSE_DATABASE:-ai_lubricant_logs}"
@@ -203,10 +200,43 @@ services:
     networks:
       - ai-lubricant-net
 
-  # 节点控制面不再作为独立服务：h2c 进程由 ai-lubricant 在自身生命周期内拉起并监管
-  # （NODE_SERVER_SUPERVISE=true，见 main.py lifespan + node_server_supervisor.py）。
-  # 需要它独立运行的部署（过渡期 / 特殊拓扑）设 NODE_SERVER_SUPERVISE=false 后自行
-  # `python -m node_server`，并将 NODE_CONTROL_PUBLIC_PORT 映射到那个进程的机器。
+  # 节点控制面不再作为独立服务：D1 把它并入主进程（uvicorn 单端口 /ws/node + unary），
+  # 随 ai-lubricant 起落。需要它独立运行的部署（特殊拓扑）自行 fork，但官方不再支持。
+
+  # 独立工作流工作进程（可选扩容）：主容器默认内嵌工作循环（单进程即可跑全部
+  # run）；需要把工作流执行横向拆出去时 `docker compose --profile worker up -d`。
+  # 与内嵌循环跑同一段 claim 循环（FOR UPDATE SKIP LOCKED 保证不重不漏），
+  # 多副本安全。环境变量同主服务（共享 DB/Redis/配置）。
+  workflow-worker:
+    <<: *app-image
+    profiles: ["worker"]
+    container_name: ai-lubricant-workflow-worker
+    pull_policy: never
+    # 主容器内嵌循环默认开（WORKFLOW_WORKER_EMBEDDED=true）；用独立 worker 时在
+    # .env 设 WORKFLOW_WORKER_EMBEDDED=false 让主容器只入队，本进程专职执行。
+    command: ["python", "-m", "agent.workflow_worker"]
+    stop_grace_period: 60s
+    environment:
+      <<: *db-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # 无 HTTP 端口的纯执行进程：探活 = 进程活着 + python 可导入核心模块。
+      test: ["CMD-SHELL", "python -c \"import agent.workflow_service\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    volumes:
+      # 工作流 code_run / file_write 的 workspace（data/workflows/<def_id>/）与
+      # 主服务共享——同宿主路径，跨进程续跑/接管时文件状态不丢。
+      - ./data/ai_data:/app/data
+      - ./.env:/app/.env
+    networks:
+      - ai-lubricant-net
 
   # 独立 Tunnel Runtime 服务：唯一负责 __main__ 本机穿透子进程 + 数据库 runtime
   # 对账的进程。主服务只写 desired state + NOTIFY，不启动子进程。与主服务共享
@@ -221,9 +251,9 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
-      # 节点穿透经主容器内的节点控制面子进程（h2c）下发——不再是独立 node-server
-      # 服务，走 compose 服务名 ai-lubricant:8003。
-      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://ai-lubricant:8003}"
+      # 节点穿透经主容器内的控制面（并入主进程，单端口 8001）下发——走 compose
+      # 服务名 ai-lubricant:8001。
+      AGENT_COMPOSE_BASE_URL: "${AGENT_COMPOSE_BASE_URL:-http://ai-lubricant:8001}"
       TUNNEL_RUNTIME_HOST: 0.0.0.0
       TUNNEL_RUNTIME_PORT: "8004"
       TUNNEL_RUNTIME_ENABLED: "${TUNNEL_RUNTIME_ENABLED:-true}"

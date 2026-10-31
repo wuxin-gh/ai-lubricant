@@ -74,15 +74,19 @@ def test_windows_installer_uses_one_fixed_entry_and_migrates_legacy_tasks():
     assert 'set "RUNNER=%ROOT%\\start-node.cmd"' in body
     assert "agent-compose-node-node-" in body  # legacy task migration matcher
     assert 'run-node-*.bat' in body
-    # 桌面快捷方式经 PowerShell -EncodedCommand（UTF-16LE Base64）创建，中文名不进
-    # cmd 源码（OEM codepage 会乱码）。断言该编码命令存在即代表 shortcut 链路在。
+    # PATH 注册 + agent-compose-node.cmd shim 经 PowerShell -EncodedCommand（中文名
+    # 不再产生，桌面快捷方式已移除）。编码命令存在代表 PATH/shim 链路在。
     assert "-EncodedCommand" in body
-    assert "--install --install-only --yes" in body
     assert "schtasks.exe /Create /F /SC ONLOGON" in body
-    # 不再 PowerShell Stop-Process -Force 强杀旧节点：二进制 --install --yes 自带
-    # 优雅换绑（taskkill /PID 不带 /F + 等锁释放）。强杀会让 owner.json 残留死 PID，
-    # 新二进制 trustedOwner 校验失败报「节点被锁」。
+    # 不再 PowerShell Stop-Process -Force 强杀旧节点：二进制换绑自带优雅停止。
     assert "Stop-Process" not in body
+    # 现代一键：不再烘服务端地址/凭证，不再 --install 落配置（改 setup 交互录入）。
+    assert 'set "SERVER=' not in body
+    assert 'set "NODE_SECRET=' not in body
+    assert "--install --install-only" not in body
+    assert "agent-compose-node setup" in body  # 完成提示指向 setup
+    # 不再创建桌面快捷方式。
+    assert "CreateShortcut" not in body
     # 海外默认（不传 mirror_fields）不得烘焙任何国内镜像源。
     assert "NPM_CONFIG_REGISTRY" not in body
 
@@ -224,48 +228,48 @@ def test_unix_standalone_downloads_from_release_and_errors_without_platform():
     assert "/api/v1/public/nodes/binaries/" not in body
 
 
-def test_unix_standalone_persists_config_and_has_fixed_launcher():
+def test_unix_standalone_has_fixed_launcher_no_baked_credentials():
     body = render_install_script(
         BOOTSTRAP,
         public_base_url="https://model.example.test",
         agent_image="example/node:latest",
     )
-    assert "--install --install-only --yes" in body
+    # 现代一键：不再 --install 落配置/凭证；改由操作者随后跑 setup 交互录入。
+    assert "--install --install-only" not in body
+    assert "SERVER=" not in body
+    assert "NODE_SECRET=" not in body
+    assert "agent-compose-node setup" in body
     # 交互式安装目录提示：默认 ~/.agent-compose，回车=用默认，tty 才提示；
     # AGENT_COMPOSE_NODE_HOME env 绕过提示（自动化）。docker 形态不走这段。
     assert 'default_root="$HOME/.agent-compose"' in body
     assert "安装目录（回车用默认" in body
     assert 'read -r _answer </dev/tty' in body
-    assert "${AGENT_COMPOSE_NODE_HOME" in body    # work_root 落盘进持久化 config，重启不漂回 ~/.cache
-    assert '--work-root "$work_root"' in body
+    assert "${AGENT_COMPOSE_NODE_HOME" in body
     assert 'start-node.sh' in body
     assert "agent-compose-node.service" in body
-    # crontab @reboot 已移除：无 systemd 用户会话时不装 cron 行，节点二进制在下次
-    # 交互式启动时自行管理自启（launchd / crontab-free）。
+    # 不再 --now 启动（config.json 尚未存在，setup 后才 start）；只 enable 登录自启。
+    assert "systemctl --user enable agent-compose-node.service" in body
+    assert "systemctl --user enable --now" not in body
+    # crontab @reboot 已移除：无 systemd 用户会话时不装 cron 行。
     assert "@reboot" not in body
-    assert "未配置 — 首次交互式启动节点时会询问是否开启开机自启" in body
+    # 不再创建桌面入口。
+    assert ".command" not in body
+    assert "ai-lubricant-node.desktop" not in body
     # 海外默认（不传 mirror_fields）不得烘焙任何国内镜像源。
     assert "NPM_CONFIG_REGISTRY" not in body
-    # launcher 导出 AGENT_COMPOSE_NODE_STATE_DIR（state 目录不走持久化 config，
-    # Go 侧读环境变量，所以 launcher 必须导出），占位符 sed 注入实际路径。
+    # launcher 导出 AGENT_COMPOSE_NODE_STATE_DIR，占位符 sed 注入实际路径。
     assert 'export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"' in body
     assert 's#__STATE_DIR__#$state_dir#g' in body
-    # install 步骤必须带同一个 STATE_DIR，否则凭据写到默认目录、launcher 读不到，
-    # 节点启动即报「node is not installed on this machine」退出。
-    assert 'AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --yes' in body
-    # launcher 自愈：先 cd 到安装根再 exec（安装器替换/终端清理掉的 cwd 会让 bash
-    # 报 getcwd: cannot access parent directories），并显式打印 state/config 落点。
+    # launcher 自愈 + 缺 config 时的提示指向 setup。
     assert 'cd "$(dirname "$0")"' in body
     assert 'config=$AGENT_COMPOSE_NODE_STATE_DIR/config.json' in body
-    assert 'config missing: $AGENT_COMPOSE_NODE_STATE_DIR/config.json' in body
+    assert "agent-compose-node setup" in body
     assert 'exec "./bin/node-execution"' in body
-    # nohup 启动也固定从安装根起跑（后台任务继承的 cwd 可能已消失）。
-    assert '( cd "$root" && nohup ./start-node.sh >> ./node.log 2>&1 </dev/null & )' in body
     # 安装目录选择把 bin/state/work 都收到一个根下（默认 ~/.agent-compose）。
     assert 'state_dir="${AGENT_COMPOSE_NODE_STATE_DIR:-$root/state}"' in body
     assert 'work_root="${AGENT_COMPOSE_NODE_WORK_ROOT:-$root/work}"' in body
     # 末尾打印实际落点
-    assert "agent-compose node installed to: $root" in body
+    assert "agent-compose node program installed to: $root" in body
 
 
 def test_one_click_docker_uses_fixed_container_name():
@@ -349,14 +353,12 @@ def test_installers_show_download_progress_and_step_counter():
     assert "--progress-bar" in standalone
     assert "-fsSL" not in standalone
     # 整体入驻进度：固定总步数 + step 计数函数 + 每个阶段一条 step 调用。
-    assert "STEP_TOTAL=6" in standalone
+    # 现代流程 4 步：检测架构 / 下载节点程序 / runtime / 注册自启。
+    assert "STEP_TOTAL=4" in standalone
     assert "STEP_NO=$((STEP_NO + 1))" in standalone
-    assert standalone.count("step \"") >= 5
-    assert "入驻完成" in standalone
-    # 旧节点交给二进制的 --install --yes 优雅换绑（SIGTERM+等锁释放+清 owner.json），
-    # 安装脚本不再 pkill -f 强杀：强杀来不及清 owner.json，新二进制 trustedOwner
-    # 校验到 PID 已死会直接报「another node holds the host lock but its process
-    # could not be verified」，即用户看到的「节点被锁」。
+    assert standalone.count("step \"") >= 4
+    assert "install complete" in standalone
+    # 凭证换绑完全交给节点二进制（setup/rebind 自带优雅停止），脚本绝不 pkill。
     assert "pkill" not in standalone
     # 出口代理打印 + 凭据脱敏（渲染出的 bash 执行结果必须是 scheme://****@host）。
     assert "egress proxy:" in standalone
@@ -374,8 +376,8 @@ def test_installers_show_download_progress_and_step_counter():
     )
     assert "--progress-bar" in win
     # Windows 步骤前缀是纯 ASCII：cmd 用 OEM 码页解析 .bat，中文会乱码。
-    assert "[1/5] detect system arch" in win
-    assert "[5/5] install complete" in win
+    assert "[1/4] detect system arch" in win
+    assert "install complete" in win
     assert "egress proxy:" in win
     assert "download: %DL_URL%" in win
 
@@ -627,3 +629,62 @@ def test_overseas_default_omits_all_mirror_lines():
     bat = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
     for token in ("docker.1ms.run", "npmmirror", "mirrors.aliyun.com", "NPM_CONFIG_REGISTRY"):
         assert token not in bat, f"bat leaked {token}"
+
+
+def test_windows_bat_is_pure_ascii():
+    """cmd.exe 用 OEM 码页解析 .bat：UTF-8 中文/全角字符会让行边界错乱，把注释
+    尾巴当成命令执行（`'...不是内部或外部命令'`，用户实测复现）。中文用户可见
+    文案一律走 PowerShell -EncodedCommand（UTF-16LE Base64），.bat 源码必须
+    纯 ASCII——这是硬约束，任何后续改动引入一个非 ASCII 字节都算回归。
+    控制字符同样禁止：f-string 里 `\\agent` 会被 Python 吃成 BEL 静默写坏路径。"""
+    body = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
+    bad = [
+        (i, line)
+        for i, line in enumerate(body.splitlines(), 1)
+        if not line.isascii() or any(ord(ch) < 32 for ch in line)
+    ]
+    assert bad == [], f"non-ASCII/control lines leaked into the .bat: {bad[:5]}"
+
+
+def test_windows_installer_retries_transient_download_failures():
+    """GitHub 直连下载会抽风（curl 52 Empty reply / 55-56 reset，代理抖动同因）。
+    两个下载（节点程序 + runtime）各自都要有重试回路 + 放弃路径，半截 .new 文件
+    必须在重试前删掉，绝不能流进后续的 certutil 校验。"""
+    body = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
+    # 每个下载一段独立的 重试→间隔→放弃 标签回路。
+    for label in ("nx_bin_retry", "nx_bin_giveup", "nx_rt_retry", "nx_rt_giveup"):
+        assert f":{label}" in body, f"missing retry label {label}"
+    assert body.count("ping -n 4 127.0.0.1") == 2  # 每段下载一个 3s 重试间隔
+    assert "curl.exe -fL --progress-bar --connect-timeout 30 --max-time 1800" in body
+    # 每次重试先删半截文件；放弃路径也清掉，绝不流进后续 certutil 校验。
+    assert body.count('del /q "%BINARY%.new"') == 3  # 循环内 1 + 放弃 1 + 校验失败 1
+    assert body.count('del /q "%RT_ARCHIVE%"') >= 3  # 循环内 + 放弃 + 校验失败等
+
+
+def test_windows_installer_exposes_agent_compose_node_command():
+    """手动启动入口：BIN 目录写一个 agent-compose-node.cmd shim（转发角色二进制
+    并透传参数），BIN 目录加进用户 PATH。详情页离线提示展示的就是这条命令。"""
+    body = render_install_bat(BOOTSTRAP, public_base_url="https://model.example.test")
+    # shim + PATH 注册走 PowerShell -EncodedCommand（.bat 纯 ASCII；cmd 的
+    # %%* 写不进生成的 .cmd——实测会被再次执行）。桌面快捷方式已移除，只剩一个。
+    assert body.count("-EncodedCommand") == 1
+    # 注册失败只警告，不中断安装。
+    assert "warning: could not add the node bin dir to the user PATH" in body
+    # 安装完成摘要里报出这条命令与 setup 三步。
+    assert "command:  agent-compose-node" in body
+    assert "agent-compose-node setup" in body
+    assert "agent-compose-node start" in body
+
+    # 解出 PATH 注册那段 PowerShell，验证它真的：把 bin 目录前置到用户 PATH
+    # （幂等、大小写不敏感），并落一个转发角色二进制、透传参数的 .cmd shim。
+    import base64
+
+    payloads = [m.group(1) for m in re.finditer(r"-EncodedCommand ([A-Za-z0-9+/=]+)", body)]
+    ps = base64.b64decode(payloads[-1]).decode("utf-16-le")
+    assert "SetEnvironmentVariable('Path'" in ps
+    assert "'User'" in ps
+    assert "-ieq $bin" in ps  # 大小写不敏感去重
+    assert "agent-compose\\bin" in ps
+    assert "agent-compose-node.cmd" in ps
+    assert '"%~dp0node-execution.exe" %*' in ps
+    assert "-Encoding ASCII" in ps

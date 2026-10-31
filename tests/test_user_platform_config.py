@@ -62,14 +62,19 @@ def test_compat_explicit_false_still_disables(monkeypatch):
     assert cfg.settings.enabled is False
 
 
-def test_agent_compose_base_url_default_is_loopback(monkeypatch):
-    """未配置时兜底指向本机 node_server，避免节点页报「未配置控制面」。"""
+def test_agent_compose_base_url_default_follows_main_port(monkeypatch):
+    """未配置时兜底指向主服务自身端口（D1 后控制面在主进程内），避免节点页报「未配置控制面」。"""
     _isolate_from_real_env(monkeypatch)
     monkeypatch.delenv("AGENT_COMPOSE_BASE_URL", raising=False)
+    monkeypatch.delenv("SERVER_PORT", raising=False)
     import user_platform.config as cfg
 
     importlib.reload(cfg)
-    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:8003"
+    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:8001"
+
+    monkeypatch.setenv("SERVER_PORT", "7860")
+    importlib.reload(cfg)
+    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:7860"
 
 
 def test_system_user_id_is_deterministic(monkeypatch):

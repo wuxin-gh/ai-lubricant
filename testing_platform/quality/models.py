@@ -1,23 +1,12 @@
-"""Tortoise models for the testing-platform **question + craft domains**.
+"""Tortoise models for the testing-platform **question domain**.
 
-Two "process first-class citizen" domains from
-``docs/ai-testing-platform/design.md``:
-
-=====================  =================================================
-表                     说明
-=====================  =================================================
-``mc_test_question``   疑问（design §15.2，**一等公民**：未解决阻塞下游）
-``mc_test_craft_asset`` 沉淀四件套（design §15.6：约定/模板/样例/校验器）
-=====================  =================================================
+``mc_test_question`` 疑问（design §15.2，**一等公民**：未解决阻塞下游）——
+见 ``docs/ai-testing-platform/design.md``。
 
 **疑问（design §15.2 的核心约束）**：未解决疑问**阻塞下游**——用例带
 open 疑问不得进脚本生成；脚本带 open 疑问不得进执行。因此本表不是
 "随手记一条"：``raise`` 必须带 ``blocking_refs``（被阻塞的下游实体），
 ``resolve`` 必须带 ``resolution``（debug/doc/user_confirm）与依据。
-
-**沉淀（design §15.6）**：AI 按当前上下文**按需加载**相关层
-（common 通用 → framework 框架 → project 项目），故表带
-``scope`` / ``target`` 两个正交维度，``craft.load`` 按 type+target 读。
 
 Conventions follow ``testing_platform/assets/models.py``: UUID primary
 keys, ``mc_`` prefix, JSONB via ``JSONField``, raw ``DDL`` +
@@ -67,14 +56,6 @@ class QuestionBlockingError(QuestionError, ValueError):
         }
 
 
-class CraftValidationError(QuestionError, ValueError):
-    """沉淀资产入参不合法。"""
-
-
-class CraftNotFoundError(QuestionError, LookupError):
-    """沉淀资产不存在。"""
-
-
 # --------------------------------------------------------------------------
 # 枚举（design §15.2 / §15.6）
 # --------------------------------------------------------------------------
@@ -88,19 +69,6 @@ QUESTION_STATUSES: tuple[str, ...] = ("open", "resolved")
 #: ``risk_accepted`` 为生成流程死锁出口（25 号文 v4.1 门⓪）：拷问预算耗尽仍有未答
 #: 问题时按推荐答案假设放行，DB 列是 VARCHAR 无约束，枚举扩展零迁移。
 QUESTION_RESOLUTIONS: tuple[str, ...] = ("debug", "doc", "user_confirm", "risk_accepted")
-
-#: ``mc_test_craft_asset.type`` 沉淀四件套（design §15.6）
-CRAFT_TYPES: tuple[str, ...] = ("convention", "template", "sample", "validator")
-
-#: ``mc_test_craft_asset.scope`` 加载层（design §15.6：按需分层加载）
-CRAFT_SCOPES: tuple[str, ...] = ("common", "framework", "project")
-
-#: ``mc_test_craft_asset.target`` 作用目标（design §15.6）
-CRAFT_TARGETS: tuple[str, ...] = ("scenario", "case", "tool")
-
-#: ``mc_test_craft_asset.status`` 生命周期（同方法模块库风格）
-CRAFT_STATUSES: tuple[str, ...] = ("draft", "active", "deprecated", "archived")
-
 
 # --------------------------------------------------------------------------
 # Raw DDL mirroring the models below (for ``PostgresClient.pool`` deployments).
@@ -123,24 +91,8 @@ DDL = [
         updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS mc_test_craft_asset (
-        id          UUID PRIMARY KEY,
-        type        VARCHAR(16)  NOT NULL,
-        scope       VARCHAR(16)  NOT NULL DEFAULT 'project',
-        target      VARCHAR(16)  NOT NULL,
-        content     JSONB        NOT NULL DEFAULT '{}'::jsonb,
-        version     INTEGER      NOT NULL DEFAULT 1,
-        status      VARCHAR(32)  NOT NULL DEFAULT 'active',
-        created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
-        updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
-    )
-    """,
     "CREATE INDEX IF NOT EXISTS idx_test_question_project  ON mc_test_question(project_id)",
     "CREATE INDEX IF NOT EXISTS idx_test_question_status   ON mc_test_question(status)",
-    "CREATE INDEX IF NOT EXISTS idx_test_craft_type        ON mc_test_craft_asset(type)",
-    "CREATE INDEX IF NOT EXISTS idx_test_craft_scope       ON mc_test_craft_asset(scope)",
-    "CREATE INDEX IF NOT EXISTS idx_test_craft_target      ON mc_test_craft_asset(target)",
 ]
 
 
@@ -183,35 +135,8 @@ class TestQuestion(Model):
         indexes = (("project_id",), ("status",))
 
 
-class TestCraftAsset(Model):
-    """沉淀四件套（design §15.6）——约定 / 模板 / 样例 / 校验器。
-
-    ``type`` 决定资产形态（convention=约定、template=模板、sample=样例、
-    validator=校验器）；``scope`` 决定加载层（common 通用 / framework 框架 /
-    project 项目），AI 按当前上下文**按需加载**相关层；``target`` 是作用
-    目标（scenario/case/tool）。``content`` 存结构化或文本（JSONB）。
-    """
-
-    __test__ = False
-
-    id = fields.UUIDField(pk=True)
-    type = fields.CharField(max_length=16)  # convention|template|sample|validator
-    scope = fields.CharField(max_length=16, default="project")  # common|framework|project
-    target = fields.CharField(max_length=16)  # scenario|case|tool
-    content = fields.JSONField(default=dict)  # 结构化或文本（JSONB）
-    version = fields.IntField(default=1)
-    status = fields.CharField(max_length=32, default="active")
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    class Meta:
-        app = "testing_platform"
-        table = "mc_test_craft_asset"
-        indexes = (("type",), ("scope",), ("target",))
-
-
 async def create_tables_via_pg() -> None:
-    """Create question/craft tables through the platform raw PG client."""
+    """Create question tables through the platform raw PG client."""
     from db import PostgresClient
 
     if not PostgresClient.pool:

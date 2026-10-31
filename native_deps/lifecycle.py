@@ -111,14 +111,14 @@ def env_updates(cfg: DepsConfig) -> dict[str, str]:
             "CLICKHOUSE_PASSWORD": "",
             "CLICKHOUSE_REQUEST_PAYLOAD_ENABLED": "true",
         })
-    # Control-plane wiring for the native single-host shapes: the main service
-    # reaches node_server over loopback, and the shared token must be identical
-    # in both processes (node_server reads the same .env). Without these the
-    # node page reports "未配置控制面 agent_compose_base_url/token".
+    # Control-plane wiring for the native single-host shapes. D1 merged the node
+    # control plane into the main service (single port, /ws/node), so the data
+    # side's loopback is the main service's own port; the shared token must be
+    # identical wherever the control surface is reached (main in-process /
+    # tunnel-server over HTTP). Without these the node page reports
+    # "未配置控制面 agent_compose_base_url/token".
     updates.update({
-        "AGENT_COMPOSE_BASE_URL": "http://127.0.0.1:8003",
-        "NODE_CONTROL_HOST": "127.0.0.1",
-        "NODE_CONTROL_PORT": "8003",
+        "AGENT_COMPOSE_BASE_URL": "http://127.0.0.1:8001",
         "AGENT_COMPOSE_NODE_SERVER_ENABLED": "true",
         "TUNNEL_RUNTIME_ENABLED": "true",
         "AI_LUBRICANT_COMPAT_ENABLED": "true",

@@ -90,12 +90,18 @@ async def _noop_on_node_done(*_args, **_kwargs) -> None:
 
 
 def _stub_execute_deps(monkeypatch, *, executors=None):
-    """把 _execute 的 DB/落库/终态钩子全换成桩。"""
+    """把 _execute 的 DB/落库/终态钩子全换成桩。
+
+    队列化（方案 B）后 _start_single 只入队（enqueue_run），不再 spawn task；
+    start_run 仅存于 restart recovery 的旧路径。执行由 execute_run_from_row
+    驱动，测试自行调用它来复刻工作循环「声明→执行」这一步。
+    """
     monkeypatch.setattr(workflow_service, "_build_executors", AsyncMock(return_value=executors or _StubExecutors()))
     monkeypatch.setattr(workflow_service, "_resolve_inputs", AsyncMock(return_value={}))
     monkeypatch.setattr(workflow_service, "_fire_terminal", AsyncMock())
     monkeypatch.setattr(workflow_store, "record_node", AsyncMock())
     monkeypatch.setattr(workflow_store, "finish_run", AsyncMock())
+    monkeypatch.setattr(workflow_store, "enqueue_run", AsyncMock(return_value=0))
     monkeypatch.setattr(workflow_store, "start_run", AsyncMock(return_value=0))
 
 
@@ -259,9 +265,8 @@ def test_node_result_adapter_shape():
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_scheduler_chain_runs_graph(monkeypatch):
-    """直接调 start_and_run_multi（不起真 APScheduler）→ _execute 走 graph。"""
+    """入队后由执行侧（execute_run_from_row）跑图：复刻工作循环「声明→执行」一步。"""
     _stub_execute_deps(monkeypatch)
-    monkeypatch.setattr(workflow_store, "start_run", AsyncMock(return_value=42))
     graph_called = {}
 
     async def _spy_run_definition(defn, *, run_id, **kw):
@@ -274,11 +279,17 @@ async def test_scheduler_chain_runs_graph(monkeypatch):
         "definition": {"nodes": [_select_node("a")], "edges": []},
     }))
 
-    run_ids = await workflow_service.start_and_run_multi(
+    # 首跑：入队一条 run，dispatch 里带 caller。
+    await workflow_service.start_and_run_multi(
         7, args={}, trigger="cron:t1", caller="u1", cron="* * * * *",
     )
-    assert run_ids == [42]
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
+    assert workflow_store.enqueue_run.await_args.args[0] == 7  # def_id
+    # 声明后执行（不走 worker_id 打点：本测试没真 claim）。
+    ran = await workflow_service.execute_run_from_row({
+        "id": 42, "def_id": 7, "trigger": "cron:t1", "args": {},
+        "dispatch": {"caller": "u1", "trigger": "cron:t1", "cron": "* * * * *"},
+    })
+    assert ran is True
     assert graph_called.get("run_id") == 42
     workflow_store.finish_run.assert_awaited()
 
@@ -288,9 +299,9 @@ async def test_scheduler_chain_runs_graph(monkeypatch):
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_account_list_fanout_distinct_thread_ids(monkeypatch):
-    """扇出 2 账号 → run_definition 被调 2 次，run_id/thread_id 各不相同。"""
+    """扇出 2 账号 → 入队 2 条 run，各自 thread_id（run_id）不同；执行后图跑 2 次。"""
     _stub_execute_deps(monkeypatch)
-    monkeypatch.setattr(workflow_store, "start_run", AsyncMock(side_effect=[100, 101]))
+    monkeypatch.setattr(workflow_store, "enqueue_run", AsyncMock(side_effect=[100, 101]))
     monkeypatch.setattr(workflow_store, "get_def", AsyncMock(return_value={
         "id": 8, "version": 1, "user_id": "u1", "retry_on_reboot": False,
         "definition": {
@@ -318,7 +329,12 @@ async def test_account_list_fanout_distinct_thread_ids(monkeypatch):
         8, args={}, trigger="cron:t1", caller="u1", cron="* * * * *", trigger_id="t1",
     )
     assert run_ids == [100, 101]
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
+    # 每条 run 的执行侧 thread_id = run_id：声明两条各自跑，id 不撞。
+    for rid in run_ids:
+        await workflow_service.execute_run_from_row({
+            "id": rid, "def_id": 8, "args": {}, "trigger": "cron:t1",
+            "dispatch": {"caller": "u1", "trigger": "cron:t1", "trigger_id": "t1"},
+        })
     assert sorted(seen_run_ids) == [100, 101]
 
 
@@ -402,13 +418,13 @@ async def test_recover_resumes_in_place_when_checkpoint_exists(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_recover_reruns_when_no_checkpoint(monkeypatch):
-    """无 checkpoint → 标 interrupted，并按 retry_on_reboot 从头新跑。"""
+    """无 checkpoint 且 running → 标 interrupted，并按 retry_on_reboot 从头新跑。"""
     class _Row(dict):
         pass
 
     class _Conn:
         async def fetch(self, *a, **k):
-            return [_Row(id=89, def_id=10, args={"x": 1}, retry_on_reboot=True)]
+            return [_Row(id=89, def_id=10, args={"x": 1}, retry_on_reboot=True, status="running")]
         async def __aenter__(self):
             return self
         async def __aexit__(self, *a):
@@ -441,18 +457,22 @@ async def test_recover_reruns_when_no_checkpoint(monkeypatch):
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_cancel_marks_run_cancelled(monkeypatch):
+    """取消一条在执行的 run：execute_run_from_row 的 task 被 cancel_run 打断，
+    _execute 捕获 CancelledError 后把 run 落 cancelled。"""
     _mem_checkpointer(monkeypatch)
     _stub_execute_deps(monkeypatch, executors=_SlowExecutors(delay=30))
-    monkeypatch.setattr(workflow_store, "start_run", AsyncMock(return_value=123))
     defn = {"nodes": [_select_node("a")], "edges": []}
+    monkeypatch.setattr(workflow_store, "get_def", AsyncMock(return_value={
+        "id": 1, "version": 1, "user_id": None, "retry_on_reboot": False, "definition": defn,
+    }))
 
-    run_id = await workflow_service._start_single(
-        {"id": 1, "version": 1, "user_id": None}, defn, {},
-        trigger="manual", caller=None, cron="", trigger_id=None, single_account=None,
+    # execute_run_from_row 起 task；_start_single 只入队（不入队测试里无关）。
+    task = asyncio.create_task(
+        workflow_service.execute_run_from_row({
+            "id": 123, "def_id": 1, "args": {}, "trigger": "manual",
+            "dispatch": {"caller": None, "trigger": "manual"},
+        }),
     )
-    assert run_id == 123
-    task = workflow_service._TASKS.get(123)
-    assert task is not None
     await asyncio.sleep(0.05)  # 让 task 进入 graph.ainvoke / 执行器
 
     assert workflow_service.cancel_run(123) is True
@@ -461,5 +481,6 @@ async def test_cancel_marks_run_cancelled(monkeypatch):
     workflow_store.finish_run.assert_awaited()
     calls = [c.args for c in workflow_store.finish_run.await_args_list]
     assert any(a[0] == 123 and a[1] == "cancelled" for a in calls)
-    # 已结束再取消 → False
+    # 已结束再取消 → False（task 已 done，DB 取消走 request_cancel 但本测试未 mock 池）。
+    workflow_service._TASKS.pop(123, None)
     assert workflow_service.cancel_run(123) is False

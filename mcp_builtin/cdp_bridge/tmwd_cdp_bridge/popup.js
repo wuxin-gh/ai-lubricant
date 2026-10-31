@@ -26,6 +26,47 @@ const AUTH_ERROR_LABELS = {
 
 const WS_RE = /^wss?:\/\/.+/i;
 
+// ── 未捕获错误可视化 ──────────────────────────────────────────────────────
+// Chrome 扩展的未捕获异常默认只进 chrome://extensions 的「错误」列表 / DevTools，
+// 弹窗里看不到，用户无从判断「是不是真出错了」。这里把 error 与 unhandledrejection
+// 直接以红色横幅弹在弹窗顶部（去重、可关闭），一眼分辨是不是真问题。横幅显示的是
+// 真实错误信息 + 文件:行号，不是上一版那种只露一行源码的费解提示。
+(function installErrorBanner() {
+  let lastMsg = '';
+  function banner(text) {
+    if (!text || text === lastMsg) return;
+    lastMsg = text;
+    let box = document.getElementById('tmwdErrorBanner');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'tmwdErrorBanner';
+      box.className = 'tmwd-error-banner';
+      const msg = document.createElement('div');
+      msg.className = 'tmwd-error-msg';
+      const close = document.createElement('button');
+      close.className = 'tmwd-error-close';
+      close.textContent = '×';
+      close.title = '关闭';
+      close.addEventListener('click', () => { box.style.display = 'none'; });
+      box.appendChild(msg);
+      box.appendChild(close);
+      document.body.appendChild(box);
+    }
+    box.querySelector('.tmwd-error-msg').textContent = text;
+    box.style.display = 'flex';
+  }
+  window.addEventListener('error', (e) => {
+    const loc = e.filename ? `（${String(e.filename).split('/').pop()}:${e.lineno}）` : '';
+    const detail = (e.error && e.error.message) || e.message || '未知错误';
+    banner(`⚠ 插件出错${loc}\n${detail}`);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason;
+    const m = (r && (r.message || r.stack)) || (typeof r === 'string' ? r : (r ? JSON.stringify(r) : '未知错误'));
+    banner(`⚠ 插件异步操作失败\n${m}`);
+  });
+})();
+
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('saveBridge').addEventListener('click', saveBridgeConfig);
   document.getElementById('bridgeUrl').addEventListener('input', updatePreview);
@@ -37,7 +78,6 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('unload', () => clearInterval(timer), { once: true });
   initPasswordManager();
   initAuthenticator();
-  initProxySection();
 });
 
 // ── 菜单式视图路由 ──────────────────────────────────────────────────────────
@@ -46,6 +86,7 @@ document.addEventListener('DOMContentLoaded', () => {
 const VIEW_TITLES = {
   conn: '连接设置',
   proxy: '出网代理',
+  'proxy-condition': '添加条件',
   pwd: '密码管理',
   totp: '身份验证器',
 };
@@ -64,13 +105,40 @@ function showView(name) {
   if (!isMenu) document.getElementById('headerTitle').textContent = VIEW_TITLES[name] || '';
   // 在连接设置页时「查看详情」无意义：隐藏；其它页都显示，便于回到连接详情。
   document.getElementById('connDetailBtn').hidden = name === 'conn';
+  // 离开添加条件页：停轮询（面板开着时每 1.5s 拉一次失败账本）。
+  if (name !== 'proxy-condition' && _condPollTimer) {
+    clearInterval(_condPollTimer);
+    _condPollTimer = null;
+  }
   if (isMenu) void refreshMenu();
+  // 身份验证器：**进入页面才订阅**（服务端是纯缓存，订阅=一条客户端发起的活跃会话）。
+  // 打开 popup 停在菜单/密码页时不订阅任何数据，避免「一次性把所有东西都订上」。
+  if (name === 'totp') { ensureTotpSubscribed(); }
+}
+
+// 轻提示：右下/底部浮出，自动消失。用于导入成功等非阻断反馈。
+let _toastTimer = null;
+function toast(msg, ms = 2600) {
+  const t = document.getElementById('proxyToast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => t.classList.remove('on'), ms);
 }
 
 function initViews() {
   // 功能入口（配置代理 / 密码列表，都在状态栏 icon 按钮上）：进子页面。
   for (const item of document.querySelectorAll('[data-view]')) {
-    item.addEventListener('click', () => showView(item.dataset.view));
+    item.addEventListener('click', async (e) => {
+      const view = item.dataset.view;
+      if (view === 'proxy') {
+        e.preventDefault();
+        await chrome.runtime.sendMessage({ cmd: 'proxy_open_window' });
+      } else {
+        showView(view);
+      }
+    });
   }
   document.getElementById('btnBack').addEventListener('click', () => showView('menu'));
   // 状态栏「查看连接详情」：进入连接设置页。
@@ -78,10 +146,12 @@ function initViews() {
   // 内建项（直连 / 系统代理）：ZeroOmega 风格，置顶且不依赖 Profile 库。
   for (const item of document.querySelectorAll('.om-nav-item[data-builtin]')) {
     item.addEventListener('click', async () => {
-      await chrome.runtime.sendMessage({ cmd: 'proxy_apply_builtin', builtinType: item.dataset.builtin, appliedBy: 'user' });
+      const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_apply_builtin', builtinType: item.dataset.builtin, appliedBy: 'user' }).catch(() => null);
+      if (resp && resp.ok === false) toast('切换失败：' + (resp.error || '未知错误'));
       await refreshMenu();
     });
   }
+  initProxyConditions();
   void refreshMenu();
   const menuTimer = setInterval(() => {
     if (document.getElementById('view-menu').classList.contains('on')) void refreshMenu();
@@ -107,7 +177,8 @@ async function refreshMenu() {
   const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_list' }).catch(() => null);
   if (!resp || !resp.ok) return;
   const { profiles = [], status = {} } = resp.data || {};
-  _proxyProfiles = profiles;
+  _menuProxyProfiles = profiles;
+  _menuProxyStatus = status;
   const activeId = status.applied ? String(status.activeProfileId || '') : '';
 
   // 内建项 active 态
@@ -133,124 +204,20 @@ async function refreshMenu() {
     row.appendChild(ic);
     row.appendChild(name);
     row.addEventListener('click', async () => {
-      await chrome.runtime.sendMessage({ cmd: 'proxy_apply', profileId: p.id, appliedBy: 'user' });
+      const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_apply', profileId: p.id, appliedBy: 'user' }).catch(() => null);
+      if (resp && resp.ok === false) toast('切换失败：' + (resp.error || '未知错误'));
       await refreshMenu();
     });
     qs.appendChild(row);
   }
-}
-
-// ── 出网代理（Profile 切换 + 一键还原）──────────────────────────────────────
-// 只读状态 750ms 轮询同款节奏；操作经 runtime message 到 SW 的 handleProxyCommand。
-function initProxySection() {
-  document.getElementById('proxyRestore').addEventListener('click', async () => {
-    await chrome.runtime.sendMessage({ cmd: 'proxy_restore' });
-    await refreshProxySection();
-  });
-  document.getElementById('proxyNewBtn').addEventListener('click', () => openProxyEditor(null));
-  const fileInput = document.getElementById('proxyImportFile');
-  // 两步导入入口：弹来源选择（本地文件 / 另一个浏览器），不直接开文件框。
-  document.getElementById('proxyImportBtn').addEventListener('click', () => openImportWizard(null));
-  fileInput.addEventListener('change', async () => {
-    const file = fileInput.files && fileInput.files[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      // SwitchyOmega 备份是 .bak 扩展名、内容是 JSON（OmegaOptions.bak）；这里按 JSON 解析。
-      let data;
-      try {
-        data = JSON.parse(text);
-      } catch (_) {
-        alert('不是有效的配置备份：请选择 SwitchyOmega 的 OmegaOptions.bak，或本插件导出的 JSON。');
-        return;
-      }
-      // 第一步：解析为候选（不落地）
-      const parseResp = await chrome.runtime.sendMessage({ cmd: 'proxy_import_parse', kind: 'file', data });
-      if (!parseResp || !parseResp.ok) {
-        alert('解析失败：' + ((parseResp && parseResp.error) || '未知错误'));
-        return;
-      }
-      // 第二步：勾选要导入的数据
-      await openImportWizard(parseResp.data.candidates);
-    } catch (e) {
-      alert('导入失败：' + (e.message || e));
-    } finally {
-      fileInput.value = '';
-    }
-  });
-  refreshProxySection();
-  const proxyTimer = setInterval(refreshProxySection, 1500);
-  window.addEventListener('unload', () => clearInterval(proxyTimer), { once: true });
-}
-
-// 当前 Profile 列表缓存（供编辑器下拉选引用目标）。
-let _proxyProfiles = [];
-
-async function refreshProxySection() {
-  const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_list' }).catch(() => null);
-  if (!resp || !resp.ok) return;
-  _proxyProfiles = (resp.data && resp.data.profiles) || [];
-  renderProxySection(resp.data || {});
-}
-
-function renderProxySection({ profiles = [], status = {} }) {
-  const stateEl = document.getElementById('proxyState');
-  const textEl = document.getElementById('proxyStateText');
-  const whoEl = document.getElementById('proxyStateWho');
-  if (status.applied) {
-    stateEl.classList.add('on');
-    const lease = status.leaseRemainingMs > 0
-      ? ` · ${Math.ceil(status.leaseRemainingMs / 60000)} 分钟后还原`
-      : '';
-    textEl.textContent = `生效：${status.activeName || status.activeProfileId}（${status.activeType}）${lease}`;
-    whoEl.textContent = status.appliedBy === 'admin' ? '管理端下发' : '手动设置';
-  } else {
-    stateEl.classList.remove('on');
-    textEl.textContent = '未启用（跟随浏览器默认）';
-    whoEl.textContent = '';
-  }
-  const list = document.getElementById('proxyList');
-  list.innerHTML = '';
-  if (!profiles.length) {
-    const empty = document.createElement('div');
-    empty.className = 'proxy-empty';
-    empty.textContent = '暂无代理配置。点「新增」创建，或「导入」SwitchyOmega 备份。';
-    list.appendChild(empty);
-    return;
-  }
-  for (const p of profiles) {
-    const row = document.createElement('div');
-    row.className = 'proxy-row' + (status.applied && status.activeProfileId === p.id ? ' active' : '');
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    const name = document.createElement('div');
-    name.className = 'u';
-    name.textContent = p.name || p.id;
-    const desc = document.createElement('div');
-    desc.className = 'd';
-    desc.textContent = proxyProfileSummary(p);
-    meta.appendChild(name);
-    meta.appendChild(desc);
-    row.appendChild(meta);
-
-    const editBtn = document.createElement('button');
-    editBtn.textContent = '编辑';
-    editBtn.addEventListener('click', () => openProxyEditor(p));
-    row.appendChild(editBtn);
-
-    const applyBtn = document.createElement('button');
-    applyBtn.textContent = status.applied && status.activeProfileId === p.id ? '使用中' : '应用';
-    applyBtn.disabled = status.applied && status.activeProfileId === p.id;
-    applyBtn.addEventListener('click', async () => {
-      applyBtn.disabled = true;
-      await chrome.runtime.sendMessage({ cmd: 'proxy_apply', profileId: p.id, appliedBy: 'user' });
-      await refreshProxySection();
-    });
-    row.appendChild(applyBtn);
-    list.appendChild(row);
+  // 菜单停在 view-menu 时才更新入口徽标（离开菜单页没必要拉账本）。
+  if (document.getElementById('view-menu').classList.contains('on')) {
+    void refreshProxyConditionBadge();
   }
 }
 
+
+// 供菜单快速切换行的 tooltip 使用（完整管理在独立窗口 proxy_window）。
 function proxyProfileSummary(p) {
   if (p.type === 'fixed') return `${p.fixed?.scheme || 'http'}://${p.fixed?.host || ''}:${p.fixed?.port || ''}`;
   if (p.type === 'auto') return `自动切换（${(p.auto?.rules || []).length} 条规则）`;
@@ -258,278 +225,333 @@ function proxyProfileSummary(p) {
   return { direct: '直连', system: '系统代理' }[p.type] || p.type;
 }
 
-// ── Profile 编辑器 ──────────────────────────────────────────────────────────
-function openProxyEditor(profile) {
-  const box = document.getElementById('proxyEditor');
-  const isNew = !profile;
-  const p = profile ? JSON.parse(JSON.stringify(profile)) : {
-    id: '', name: '', type: 'fixed', scope: 'regular',
-    fixed: { scheme: 'http', host: '127.0.0.1', port: 7890, bypass: [] },
-    pac: { url: '', data: '' }, auto: { rules: [], defaultProfileId: '' },
-  };
-  box.hidden = false;
-  box.innerHTML = '';
-
-  const mk = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
-  const field = (labelText, node) => { const f = mk('div', 'f'); const l = mk('label'); l.textContent = labelText; f.appendChild(l); f.appendChild(node); return f; };
-
-  // 名称
-  const nameIn = mk('input'); nameIn.value = p.name || ''; nameIn.placeholder = '例如 Clash 7890';
-  box.appendChild(field('名称', nameIn));
-
-  // 类型
-  const typeSel = mk('select');
-  for (const [v, t] of [['direct', '直连'], ['system', '系统代理'], ['fixed', '固定代理'], ['pac', 'PAC 脚本'], ['auto', '自动切换']]) {
-    const o = mk('option'); o.value = v; o.textContent = t; typeSel.appendChild(o);
-  }
-  typeSel.value = p.type;
-  box.appendChild(field('类型', typeSel));
-
-  // 各类型的字段容器
-  const body = mk('div');
-  box.appendChild(body);
-
-  function renderBody() {
-    body.innerHTML = '';
-    const t = typeSel.value;
-    if (t === 'fixed') {
-      const scheme = mk('select');
-      for (const s of ['http', 'https', 'socks4', 'socks5']) { const o = mk('option'); o.value = s; o.textContent = s; scheme.appendChild(o); }
-      scheme.value = p.fixed?.scheme || 'http';
-      const host = mk('input'); host.value = p.fixed?.host || ''; host.placeholder = '127.0.0.1';
-      const port = mk('input'); port.value = p.fixed?.port || ''; port.placeholder = '7890';
-      const r2 = mk('div', 'row2');
-      r2.appendChild(field('协议', scheme)); r2.appendChild(field('端口', port));
-      body.appendChild(field('主机', host));
-      body.appendChild(r2);
-      const bypass = mk('input'); bypass.value = (p.fixed?.bypass || []).join(','); bypass.placeholder = '逗号分隔，如 *.internal,10.0.0.0/8';
-      body.appendChild(field('绕过列表（bypass）', bypass));
-      body._collect = () => ({
-        ...p, type: 'fixed', name: nameIn.value.trim(),
-        fixed: { scheme: scheme.value, host: host.value.trim(), port: Number(port.value) || 0,
-                 bypass: bypass.value.split(',').map(s => s.trim()).filter(Boolean) },
-      });
-    } else if (t === 'pac') {
-      const url = mk('input'); url.value = p.pac?.url || ''; url.placeholder = 'https://example.com/proxy.pac';
-      const data = mk('textarea'); data.value = p.pac?.data || ''; data.placeholder = 'function FindProxyForURL(url, host) { ... }';
-      body.appendChild(field('PAC URL', url));
-      body.appendChild(field('或 PAC 脚本内容', data));
-      body._collect = () => ({ ...p, type: 'pac', name: nameIn.value.trim(), pac: { url: url.value.trim(), data: data.value } });
-    } else if (t === 'auto') {
-      const rulesBox = mk('div');
-      const rules = (p.auto?.rules || []).map(r => ({ ...r }));
-      function renderRules() {
-        rulesBox.innerHTML = '';
-        rules.forEach((r, idx) => {
-          const row = mk('div', 'row3');
-          const ctype = mk('select');
-          for (const [v, tx] of [['hostWildcard', '域通配'], ['hostRegex', '域正则'], ['urlWildcard', 'URL通配'], ['urlRegex', 'URL正则'], ['keyword', '关键字']]) {
-            const o = mk('option'); o.value = v; o.textContent = tx; ctype.appendChild(o);
-          }
-          ctype.value = r.condition.type;
-          const pat = mk('input'); pat.value = r.condition.pattern; pat.placeholder = '*.example.com';
-          const tgt = mk('select');
-          for (const q of _proxyProfiles) { const o = mk('option'); o.value = q.id; o.textContent = q.name || q.id; tgt.appendChild(o); }
-          tgt.value = r.profileId || (p.auto?.defaultProfileId || '');
-          const del = mk('button'); del.className = 'rule-del'; del.textContent = '×';
-          del.addEventListener('click', () => { rules.splice(idx, 1); renderRules(); });
-          ctype.addEventListener('change', () => { r.condition.type = ctype.value; });
-          pat.addEventListener('input', () => { r.condition.pattern = pat.value; });
-          tgt.addEventListener('change', () => { r.profileId = tgt.value; });
-          row.appendChild(ctype); row.appendChild(pat); row.appendChild(tgt); row.appendChild(del);
-          rulesBox.appendChild(row);
-        });
-      }
-      renderRules();
-      const addRule = mk('button'); addRule.textContent = '+ 添加规则'; addRule.style.cssText = 'height:24px;font-size:11px;background:#eef1f5;color:#182033;';
-      addRule.addEventListener('click', () => { rules.push({ condition: { type: 'hostWildcard', pattern: '' }, profileId: '' }); renderRules(); });
-      const defSel = mk('select');
-      for (const q of _proxyProfiles) { const o = mk('option'); o.value = q.id; o.textContent = q.name || q.id; defSel.appendChild(o); }
-      defSel.value = p.auto?.defaultProfileId || '';
-      const directOpt = mk('option'); directOpt.value = ''; directOpt.textContent = '直连'; defSel.insertBefore(directOpt, defSel.firstChild);
-      defSel.value = p.auto?.defaultProfileId || '';
-      body.appendChild(field('规则（命中即用对应代理）', rulesBox));
-      body.appendChild(addRule);
-      body.appendChild(field('默认（无命中）', defSel));
-      const note = mk('div', 'note'); note.textContent = '规则引用的是其它 Profile；本面板只能选已存在的 Profile 作为目标。';
-      body.appendChild(note);
-      body._collect = () => ({
-        ...p, type: 'auto', name: nameIn.value.trim(),
-        auto: { rules: rules.filter(r => r.condition.pattern), defaultProfileId: defSel.value },
-      });
-    } else {
-      const note = mk('div', 'note');
-      note.textContent = t === 'direct' ? '直连：不使用任何代理。' : '系统代理：跟随操作系统的代理设置。';
-      body.appendChild(note);
-      body._collect = () => ({ ...p, type: t, name: nameIn.value.trim() });
-    }
-  }
-  typeSel.addEventListener('change', renderBody);
-  renderBody();
-
-  // 操作
-  const acts = mk('div', 'acts');
-  const save = mk('button'); save.className = 'primary'; save.textContent = '保存';
-  save.addEventListener('click', async () => {
-    const prof = body._collect();
-    if (!prof.name) { alert('请填写名称'); return; }
-    if (!prof.id) prof.id = 'pp_' + Math.random().toString(36).slice(2, 10);
-    const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_save', profile: prof });
-    if (resp && resp.ok) { closeProxyEditor(); await refreshProxySection(); }
-    else alert('保存失败：' + ((resp && resp.error) || '未知错误'));
-  });
-  const cancel = mk('button'); cancel.textContent = '取消';
-  cancel.addEventListener('click', closeProxyEditor);
-  acts.appendChild(save); acts.appendChild(cancel);
-  if (!isNew) {
-    const del = mk('button'); del.className = 'danger'; del.textContent = '删除';
-    del.addEventListener('click', async () => {
-      if (!confirm(`删除代理「${p.name || p.id}」？`)) return;
-      await chrome.runtime.sendMessage({ cmd: 'proxy_delete', profileId: p.id });
-      closeProxyEditor(); await refreshProxySection();
-    });
-    acts.appendChild(del);
-  }
-  box.appendChild(acts);
+// ── 添加条件：当前网站网络不通的 URL → 勾选 → 写入自动切换模式 ────────────────
+// 数据源是 background 的 chrome.webRequest 账本（proxy.js startProxyRequestMonitor，
+// ZeroOmega WebRequestMonitor 同款）：5s 无响应头即记为「网络不通」，排除广告拦截/
+// 用户取消等假阳性，按域名聚合。这里只做展示与勾选，确认后由 proxy_conditions_add
+// 落成 hostWildcard 规则（排最前，同条件换目标=更新）。
+const COND_ERROR_LABELS = {
+  timeout: '5 秒无响应（挂起）',
+  'net::ERR_CONNECTION_TIMED_OUT': '连接超时',
+  'net::ERR_NAME_NOT_RESOLVED': '域名无法解析',
+  'net::ERR_CONNECTION_REFUSED': '连接被拒绝',
+  'net::ERR_CONNECTION_RESET': '连接被重置',
+  'net::ERR_CONNECTION_CLOSED': '连接被关闭',
+  'net::ERR_PROXY_CONNECTION_FAILED': '代理连接失败',
+  'net::ERR_TUNNEL_CONNECTION_FAILED': '代理隧道失败',
+  'net::ERR_ADDRESS_UNREACHABLE': '地址不可达',
+  'net::ERR_INTERNET_DISCONNECTED': '本机网络已断开',
+  'net::ERR_SSL_PROTOCOL_ERROR': 'SSL 握手失败',
+  'net::ERR_CERT_AUTHORITY_INVALID': '证书不受信任',
+  'net::ERR_EMPTY_RESPONSE': '服务端空响应',
+  'net::ERR_FAILED': '请求失败',
+};
+function condErrorLabel(code) {
+  return COND_ERROR_LABELS[code] || String(code || '').replace(/^net::/, '');
 }
 
-function closeProxyEditor() {
-  const box = document.getElementById('proxyEditor');
-  box.hidden = true;
-  box.innerHTML = '';
+let _menuProxyProfiles = [];
+let _menuProxyStatus = {};
+let _condPollTimer = null;
+let _condTab = null;          // 发起「添加条件」时的活动标签页 {id,url,title}
+let _condData = null;         // 最近一次失败账本
+let _condSig = '';            // 账本指纹：无变化不重绘（轮询时避免闪烁/丢焦点）
+const _condSeen = new Set();  // 用户已见过（可能已交互过）的 pattern，轮询不覆盖其勾选
+let _condProfileId = '';      // 选中的 auto Profile
+let _condTargetId = '';       // 选中的条件目标（'' = 直连）
+const _condChosen = new Set(); // 勾选的 pattern
+
+// 扩展弹窗里的 currentWindow = 弹窗所属的浏览器窗口；活动标签页即用户正在看的网站。
+async function getActiveWebTab() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab && /^https?:/i.test(tab.url || '')) return tab;
+  } catch (_) {}
+  return null;
 }
 
-// ── 两步导入向导 ────────────────────────────────────────────────────────────
-// 第一步（candidates=null）：选来源 —— 本地文件 / 另一个浏览器。
-// 第二步（candidates 有值）：勾选要导入的数据 → proxy_import_apply 落地。
-// 复用 #proxyEditor 容器（与 Profile 编辑器互斥，一次只开一个）。
-async function openImportWizard(candidates) {
-  const box = document.getElementById('proxyEditor');
-  closeProxyEditor();
-  box.hidden = false;
-  box.innerHTML = '';
-  const mk = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
-  const head = mk('div'); head.style.cssText = 'font-weight:650;font-size:12px;margin-bottom:8px;';
-  box.appendChild(head);
+function autoProfiles() {
+  return (_menuProxyProfiles || []).filter(p => p.type === 'auto');
+}
 
-  if (!candidates) {
-    // ── 第一步：选来源 ──
-    head.textContent = '导入 · 第 1 步：选择来源';
-    const fileInput = document.getElementById('proxyImportFile');
-
-    const rowLocal = mk('div', 'proxy-row');
-    rowLocal.innerHTML = '<div class="meta"><div class="u">本地文件</div><div class="d">SwitchyOmega 备份 / 导出的 JSON</div></div>';
-    const btnLocal = mk('button'); btnLocal.textContent = '选择文件';
-    btnLocal.addEventListener('click', () => { closeImportWizard(); fileInput.click(); });
-    rowLocal.appendChild(btnLocal);
-
-    const rowBrowser = mk('div', 'proxy-row');
-    rowBrowser.innerHTML = '<div class="meta"><div class="u">另一个浏览器</div><div class="d">从你名下的其它 CDP 浏览器导入</div></div>';
-    const btnBrowser = mk('button'); btnBrowser.textContent = '加载…';
-    btnBrowser.addEventListener('click', async () => {
-      btnBrowser.disabled = true; btnBrowser.textContent = '加载中…';
-      const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_fetch_sources' }).catch(() => null);
-      const browsers = (resp && resp.ok && resp.data.browsers) || [];
-      btnBrowser.disabled = false; btnBrowser.textContent = '加载…';
-      const others = browsers.filter(b => !b.self && (b.profiles || []).length);
-      if (!others.length) { alert('没有其它浏览器可导入（需先在管理端给本浏览器连上同账号的另一台 CDP 浏览器）。'); return; }
-      // 进入第二步：先列浏览器，选中后勾选其 Profile。
-      openImportWizardSourcePicker(others);
-    });
-    rowBrowser.appendChild(btnBrowser);
-
-    box.appendChild(rowLocal);
-    box.appendChild(rowBrowser);
-
-    const cancel = mk('button'); cancel.textContent = '取消'; cancel.style.marginTop = '8px';
-    cancel.addEventListener('click', closeImportWizard);
-    box.appendChild(cancel);
+// 入口徽标：当前标签页失败条数（失败域名数），无失败/无 auto 模式时隐藏。
+async function refreshProxyConditionBadge() {
+  const entry = document.getElementById('proxyAddCondition');
+  const badge = document.getElementById('proxyCondBadge');
+  if (!entry || !badge) return;
+  const tab = await getActiveWebTab();
+  if (!tab || !autoProfiles().length) {
+    entry.classList.add('off');
+    entry.title = !autoProfiles().length
+      ? '还没有「自动切换」模式，先去出网代理里创建一个'
+      : '当前不是可探测的网页（http/https）';
+    badge.hidden = true;
     return;
   }
-
-  // ── 第二步：勾选数据 ──
-  head.textContent = '导入 · 第 2 步：选择要导入的数据';
-  if (!candidates.length) {
-    const empty = mk('div'); empty.className = 'proxy-empty';
-    empty.textContent = '没有可导入的配置。';
-    box.appendChild(empty);
-    const cancel0 = mk('button'); cancel0.textContent = '关闭'; cancel0.style.marginTop = '8px';
-    cancel0.addEventListener('click', closeImportWizard);
-    box.appendChild(cancel0);
-    return;
-  }
-  const list = mk('div'); list.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:8px;';
-  const chosen = new Set(candidates.map(c => c.id));
-  for (const c of candidates) {
-    const label = mk('label');
-    label.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:12px;';
-    const cb = mk('input'); cb.type = 'checkbox'; cb.checked = true;
-    cb.addEventListener('change', () => { cb.checked ? chosen.add(c.id) : chosen.delete(c.id); });
-    const txt = mk('span'); txt.textContent = `${c.name || c.id}（${c.type}）`;
-    label.appendChild(cb); label.appendChild(txt);
-    list.appendChild(label);
-  }
-  box.appendChild(list);
-
-  const selectAll = mk('button'); selectAll.textContent = '全选'; selectAll.style.marginBottom = '8px';
-  selectAll.addEventListener('click', () => {
-    chosen.clear(); for (const c of candidates) chosen.add(c.id);
-    for (const cb of list.querySelectorAll('input')) cb.checked = true;
-  });
-  box.appendChild(selectAll);
-
-  const acts = mk('div', 'acts');
-  const doImport = mk('button'); doImport.className = 'primary'; doImport.textContent = '导入选中';
-  doImport.addEventListener('click', async () => {
-    const picked = candidates.filter(c => chosen.has(c.id));
-    if (!picked.length) { alert('请至少勾选一条'); return; }
-    const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_import_apply', profiles: picked });
-    if (resp && resp.ok) {
-      const d = resp.data;
-      alert(`导入完成：新增 ${d.added} 条，更新 ${d.updated} 条（共 ${d.total} 条）`);
-      closeImportWizard();
-      await refreshProxySection();
-    } else {
-      alert('导入失败：' + ((resp && resp.error) || '未知错误'));
-    }
-  });
-  const cancel2 = mk('button'); cancel2.textContent = '取消';
-  cancel2.addEventListener('click', closeImportWizard);
-  acts.appendChild(doImport); acts.appendChild(cancel2);
-  box.appendChild(acts);
+  entry.classList.remove('off');
+  entry.title = '把当前网站访问不通的 URL 添加为代理条件';
+  const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_request_failures_get', tabId: tab.id }).catch(() => null);
+  const n = (resp && resp.ok && resp.data && resp.data.domains) ? resp.data.domains.length : 0;
+  badge.hidden = !n;
+  badge.textContent = String(n);
 }
 
-// 第一步选了「另一个浏览器」→ 列其 Profile → 进第二步勾选。
-function openImportWizardSourcePicker(browsers) {
-  const box = document.getElementById('proxyEditor');
-  closeProxyEditor();
-  box.hidden = false;
-  box.innerHTML = '';
-  const mk = (tag, cls) => { const el = document.createElement(tag); if (cls) el.className = cls; return el; };
-  const head = mk('div'); head.style.cssText = 'font-weight:650;font-size:12px;margin-bottom:8px;';
-  head.textContent = '导入 · 第 1 步：选择浏览器';
-  box.appendChild(head);
+function initProxyConditions() {
+  const entry = document.getElementById('proxyAddCondition');
+  entry.addEventListener('click', () => void openProxyConditions());
+  entry.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openProxyConditions(); }
+  });
+  document.getElementById('condCancel').addEventListener('click', () => showView('menu'));
+  document.getElementById('condRefresh').addEventListener('click', () => void loadProxyConditionData());
+  document.getElementById('condSelectAll').addEventListener('click', () => {
+    const all = _condData?.domains || [];
+    const available = all.filter(d => !condRuleExists(d.pattern));
+    const allChecked = available.every(d => _condChosen.has(d.pattern));
+    _condChosen.clear();
+    if (!allChecked) for (const d of available) _condChosen.add(d.pattern);
+    renderCondList();
+  });
+  document.getElementById('condProfile').addEventListener('change', (e) => {
+    _condProfileId = e.target.value;
+    _condTargetId = '';
+    // 换模式后「已存在」判定全变：清掉在新模式里已存在的勾选（否则该行显示
+    // 「已添加」却仍会被提交改目标，自相矛盾），并重置 seen 让新模式下重新默认勾选。
+    for (const p of [..._condChosen]) if (condRuleExists(p)) _condChosen.delete(p);
+    _condSeen.clear();
+    for (const p of _condChosen) _condSeen.add(p);
+    renderCondProfileSelect();
+    renderCondList();
+  });
+  document.getElementById('condTarget').addEventListener('change', (e) => {
+    _condTargetId = e.target.value;
+    renderCondList();
+  });
+  document.getElementById('condConfirm').addEventListener('click', () => void submitProxyConditions());
+}
 
-  const list = mk('div'); list.style.cssText = 'display:flex;flex-direction:column;gap:6px;';
-  for (const b of browsers) {
-    const row = mk('div', 'proxy-row');
-    row.innerHTML = `<div class="meta"><div class="u">${b.name || b.client_id}</div><div class="d">${(b.profiles || []).length} 条配置</div></div>`;
-    const btn = mk('button'); btn.textContent = '导入其配置';
-    btn.addEventListener('click', () => openImportWizard(b.profiles || []));
-    row.appendChild(btn);
+async function openProxyConditions() {
+  const tab = await getActiveWebTab();
+  if (!tab) { toast('当前标签页不是网页，无法探测网络请求'); return; }
+  // 点击时先刷一次 Profile 库：菜单打开后用户可能刚建过 auto 模式，_menuProxyProfiles 可能过期。
+  await refreshMenu();
+  const autos = autoProfiles();
+  if (!autos.length) {
+    toast('还没有「自动切换」模式，请先在出网代理里创建');
+    void chrome.runtime.sendMessage({ cmd: 'proxy_open_window' });
+    return;
+  }
+  _condTab = { id: tab.id, url: tab.url || '', title: tab.title || '' };
+  const active = _menuProxyStatus && _menuProxyStatus.applied ? String(_menuProxyStatus.activeProfileId || '') : '';
+  _condProfileId = autos.some(p => p.id === active) ? active : autos[0].id;
+  _condTargetId = '';
+  _condChosen.clear();
+  _condSeen.clear();
+  _condSig = '';
+  showView('proxy-condition');
+  document.getElementById('condSite').textContent = tab.title || tab.url || '当前网站';
+  document.getElementById('condSub').textContent = tab.url || '';
+  renderCondProfileSelect();
+  await loadProxyConditionData();
+  // 面板开着时持续刷新：页面自身还在加载/重试，失败列表会变。
+  if (_condPollTimer) clearInterval(_condPollTimer);
+  _condPollTimer = setInterval(() => {
+    if (document.getElementById('view-proxy-condition').classList.contains('on')) void loadProxyConditionData(true);
+  }, 1500);
+}
+
+function renderCondProfileSelect() {
+  const sel = document.getElementById('condProfile');
+  sel.replaceChildren();
+  const autos = autoProfiles();
+  for (const p of autos) {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = `${p.name || p.id}（${(p.auto?.rules || []).length} 条规则）`;
+    sel.appendChild(o);
+  }
+  if (!autos.some(p => p.id === _condProfileId)) _condProfileId = autos[0] ? autos[0].id : '';
+  sel.value = _condProfileId;
+  const help = document.getElementById('condProfileHelp');
+  const active = _menuProxyStatus && _menuProxyStatus.applied ? String(_menuProxyStatus.activeProfileId || '') : '';
+  help.textContent = _condProfileId && active === _condProfileId
+    ? '该模式当前正在生效，保存后会立即重放代理配置。'
+    : '条件写入该模式；如果不是当前生效模式，需切到它才会影响出网。';
+  renderCondTargets();
+}
+
+// 条件目标：直连 + 固定代理（profileDirective 里只有 fixed 能真正转发出网）。
+// 默认选当前规则里最常见的固定代理；没有就第一个固定代理；再没有就直连。
+function renderCondTargets() {
+  const sel = document.getElementById('condTarget');
+  sel.replaceChildren();
+  const fixed = (_menuProxyProfiles || []).filter(p => p.type === 'fixed' && p.id !== _condProfileId);
+  const optDirect = document.createElement('option');
+  optDirect.value = '';
+  optDirect.textContent = '直连（DIRECT）';
+  sel.appendChild(optDirect);
+  for (const p of fixed) {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = `${p.name || p.id}（固定代理）`;
+    sel.appendChild(o);
+  }
+  if (_condTargetId && !fixed.some(p => p.id === _condTargetId)) _condTargetId = '';
+  if (!_condTargetId) {
+    const profile = (_menuProxyProfiles || []).find(p => p.id === _condProfileId);
+    const counts = new Map();
+    for (const r of (profile?.auto?.rules || [])) {
+      if (r.profileId) counts.set(r.profileId, (counts.get(r.profileId) || 0) + 1);
+    }
+    const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const used = ranked.find(([id]) => fixed.some(p => p.id === id));
+    _condTargetId = used ? used[0] : (fixed[0] ? fixed[0].id : '');
+  }
+  sel.value = _condTargetId;
+}
+
+function condProfileRules() {
+  const p = (_menuProxyProfiles || []).find(x => x.id === _condProfileId);
+  return (p?.auto?.rules || []);
+}
+function condRuleExists(pattern) {
+  return condProfileRules().some(r => r.condition?.type === 'hostWildcard' && r.condition?.pattern === pattern);
+}
+
+async function loadProxyConditionData(isPoll) {
+  if (!_condTab) return;
+  const resp = await chrome.runtime.sendMessage({ cmd: 'proxy_request_failures_get', tabId: _condTab.id }).catch(() => null);
+  if (!resp || !resp.ok) {
+    if (!isPoll) document.getElementById('condStatus').textContent = '读取失败：' + ((resp && resp.error) || '未知错误');
+    return;
+  }
+  _condData = resp.data || { domains: [], requestCount: 0, errorCount: 0 };
+  const domains = _condData.domains || [];
+  // 勾选语义对齐 ZeroOmega（domainsForCondition[k] ?= true）：第一次见到的域名默认
+  // 勾上；用户交互过的（_condSeen）不覆盖，已消失的清掉。
+  if (!isPoll) {
+    _condChosen.clear();
+    _condSeen.clear();
+    for (const d of domains) {
+      _condSeen.add(d.pattern);
+      if (!condRuleExists(d.pattern)) _condChosen.add(d.pattern);
+    }
+  } else {
+    for (const p of [..._condChosen]) if (!domains.some(d => d.pattern === p)) _condChosen.delete(p);
+    for (const d of domains) {
+      if (_condSeen.has(d.pattern)) continue;
+      _condSeen.add(d.pattern);
+      if (!condRuleExists(d.pattern)) _condChosen.add(d.pattern);
+    }
+  }
+  // 无变化不重绘：轮询时保持 DOM 稳定（不打断滚动/焦点/勾选交互）。
+  const sig = JSON.stringify([domains.map(d => [d.pattern, d.errorCount, (d.errors || []).map(e => e.code)]), _condProfileId, _condTargetId]);
+  if (sig !== _condSig) {
+    _condSig = sig;
+    renderCondList();
+  } else {
+    updateCondFooter();
+  }
+}
+
+function renderCondList() {
+  const list = document.getElementById('condList');
+  const countEl = document.getElementById('condCount');
+  const selectAllBtn = document.getElementById('condSelectAll');
+  const domains = _condData?.domains || [];
+  const reqCount = _condData?.requestCount || 0;
+  countEl.textContent = domains.length
+    ? `发现 ${domains.length} 个网络不通的域名（共 ${reqCount} 条请求）`
+    : (reqCount ? `已观察 ${reqCount} 条请求，暂无失败` : '');
+  selectAllBtn.hidden = !domains.length;
+
+  list.replaceChildren();
+  if (!domains.length) {
+    const box = document.createElement('div');
+    box.className = 'cond-empty';
+    const big = document.createElement('div'); big.className = 'big'; big.textContent = reqCount ? '✓' : '…';
+    const text = document.createElement('div');
+    text.textContent = reqCount
+      ? '当前网站没有发现网络不通的 URL。'
+      : '还没有观察到请求。刷新页面或等页面加载完成后再试。';
+    box.appendChild(big); box.appendChild(text);
+    if (!reqCount) {
+      const link = document.createElement('button');
+      link.className = 'link';
+      link.textContent = '刷新页面重新探测';
+      link.addEventListener('click', () => { chrome.tabs.reload(_condTab.id).catch(() => {}); });
+      box.appendChild(link);
+    }
+    list.appendChild(box);
+  }
+  for (const d of domains) {
+    const exists = condRuleExists(d.pattern);
+    const row = document.createElement('label');
+    row.className = 'cond-item' + (_condChosen.has(d.pattern) ? ' on' : '');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = _condChosen.has(d.pattern);
+    cb.disabled = exists;
+    const meta = document.createElement('div'); meta.className = 'meta';
+    const u = document.createElement('div'); u.className = 'u'; u.textContent = d.pattern;
+    const top = (d.errors && d.errors[0]) ? condErrorLabel(d.errors[0].code) : '请求失败';
+    const det = document.createElement('div'); det.className = 'd';
+    det.textContent = `${top}${d.samplePath ? ' · ' + d.samplePath : ''}`;
+    meta.appendChild(u); meta.appendChild(det);
+    const badge = document.createElement('span');
+    badge.className = 'badge' + (exists ? ' ok' : '');
+    badge.textContent = exists ? '已添加' : `${d.errorCount} 次`;
+    row.appendChild(cb); row.appendChild(meta); row.appendChild(badge);
+    cb.addEventListener('change', () => {
+      cb.checked ? _condChosen.add(d.pattern) : _condChosen.delete(d.pattern);
+      row.classList.toggle('on', cb.checked);
+      updateCondFooter();
+    });
     list.appendChild(row);
   }
-  box.appendChild(list);
-  const cancel = mk('button'); cancel.textContent = '取消'; cancel.style.marginTop = '8px';
-  cancel.addEventListener('click', closeImportWizard);
-  box.appendChild(cancel);
+  updateCondFooter();
 }
 
-function closeImportWizard() {
-  const box = document.getElementById('proxyEditor');
-  box.hidden = true;
-  box.innerHTML = '';
+function updateCondFooter() {
+  const confirmBtn = document.getElementById('condConfirm');
+  const statusEl = document.getElementById('condStatus');
+  const n = _condChosen.size;
+  confirmBtn.disabled = !n || !_condProfileId;
+  confirmBtn.textContent = n ? `添加选中的 ${n} 条` : '添加条件';
+  if (!_condProfileId) statusEl.textContent = '请先创建自动切换模式';
+  else if (n) statusEl.textContent = '将写入规则最前（同域名条件会被更新）';
+  else statusEl.textContent = (_condData?.domains || []).length ? '请勾选要添加的域名' : '';
 }
+
+async function submitProxyConditions() {
+  const btn = document.getElementById('condConfirm');
+  const patterns = [..._condChosen];
+  if (!patterns.length || !_condProfileId) return;
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '保存中…';
+  const resp = await chrome.runtime.sendMessage({
+    cmd: 'proxy_conditions_add',
+    profileId: _condProfileId,
+    targetProfileId: _condTargetId,
+    patterns,
+  }).catch(() => null);
+  btn.textContent = old;
+  btn.disabled = false;
+  if (!resp || !resp.ok) {
+    document.getElementById('condStatus').textContent = '保存失败：' + ((resp && resp.error) || '未知错误');
+    return;
+  }
+  const d = resp.data || {};
+  const parts = [];
+  if (d.added) parts.push(`新增 ${d.added} 条`);
+  if (d.updated) parts.push(`更新 ${d.updated} 条`);
+  if (d.skipped) parts.push(`跳过 ${d.skipped} 条（已存在）`);
+  toast(`已${parts.join('，') || '保存'}${d.reapplied ? '，并已生效' : ''}`);
+  showView('menu');
+  await refreshMenu();  // 回菜单后再刷：入口徽标的账本查询依赖菜单页可见
+}
+
 
 async function loadBridgeConfig() {
   const resp = await chrome.runtime.sendMessage({ cmd: 'bridge_config_get' });
@@ -1095,6 +1117,13 @@ function ensureTotpPort() {
   totpPort.onDisconnect.addListener(() => {
     failAllTotpRequests('连接已断开，操作未完成；连上后重试即可');
     totpPort = null;
+    // SW 重启会杀掉 port：**验证器订阅跟着全没了**（服务端断连已清订阅+缓存；后台
+    // auth_ok 的补订依赖 _totpPorts 非空，而 SW 重启后它是空的）。这里重连 port
+    // 重新登记，并重发订阅——订阅是客户端发起的，重连就该重订。
+    if (totpSubscribedOnce) {
+      totpSubscribedOnce = false;
+      setTimeout(() => { ensureTotpSubscribed(); }, 400);
+    }
   });
   return totpPort;
 }
@@ -1218,14 +1247,23 @@ async function initAuthenticator() {
   });
 
   totpSiteHost = await resolveActiveHost();
-  await reloadTotpList();
+  // 订阅由 showView('totp') 触发（ensureTotpSubscribed）——进页面才订，不预订阅。
   // 每秒倒计时纯**显示**（按 expiresAt 画环），不发请求；到点的新码由服务端推来。
-  totpTicker = setInterval(tickTotpCountdown, 1000);
+  if (!totpTicker) totpTicker = setInterval(tickTotpCountdown, 1000);
   window.addEventListener('unload', () => {
     if (totpTicker) clearInterval(totpTicker);
     // popup 关闭即退订：停掉服务端到点推送（否则它继续对死连接 fire-and-forget 推）。
     void sendTotpRequest('totp_unsubscribe', {}).catch(() => {});
   }, { once: true });
+}
+
+// 进入验证器页面的订阅入口：订阅一次（全量），服务端立即推内存快照首帧。
+// 幂等——刷新视图/重进页面不会重复发（订阅在服务端是覆盖语义，但没必要多发）。
+let totpSubscribedOnce = false;
+function ensureTotpSubscribed() {
+  if (totpSubscribedOnce) return;
+  totpSubscribedOnce = true;
+  void reloadTotpList();
 }
 
 function switchTotpTab(tab) {

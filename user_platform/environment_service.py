@@ -288,7 +288,9 @@ async def list_environments(
 
     Both empty lists everything the caller owns.
     """
-    query = TaskEnvironment.filter(user_id=_uuid(user_id, field="user_id"))
+    # 合并后 user_id 是 agents 的 TEXT 列：CharField 过滤必须传 str（UUID 对象会
+    # 被 CharField str() 成 "UUID('...')" 查空）。
+    query = TaskEnvironment.filter(user_id=str(_uuid(user_id, field="user_id")))
     if str(node_id or "").strip():
         query = query.filter(node_id=str(node_id).strip())
     if str(project_id or "").strip():
@@ -299,7 +301,7 @@ async def list_environments(
 
 async def get_environment(user_id: str, env_id: str) -> TaskEnvironment:
     row = await TaskEnvironment.get_or_none(
-        id=_uuid(env_id, field="env_id"), user_id=_uuid(user_id, field="user_id")
+        id=_uuid(env_id, field="env_id"), user_id=str(_uuid(user_id, field="user_id"))
     )
     if row is None:
         raise EnvironmentError("not_found", "环境不存在")
@@ -587,7 +589,7 @@ async def provision_environment(user_id: str, env_id: str) -> dict:
     重新从环境行重建 clone 计划并跑一次——节点侧幂等，目录已在就是秒回。
     已在准备中（provisioning）不重复起，直接返回当前状态。
     """
-    row = await TaskEnvironment.get_or_none(id=_uuid(env_id, field="env_id"), user_id=_uuid(user_id))
+    row = await TaskEnvironment.get_or_none(id=_uuid(env_id, field="env_id"), user_id=str(_uuid(user_id)))
     if row is None:
         raise EnvironmentError("not_found", "环境不存在")
     if str(row.provision_state or PROVISION_READY) == PROVISION_PROVISIONING:

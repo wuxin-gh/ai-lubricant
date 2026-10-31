@@ -170,7 +170,7 @@ async def _resolve_server_url(
 
 
 def _normalize_server_url(raw: str) -> str:
-    """补协议、剥尾斜杠。用户可能填 ``192.168.1.5:8003`` 或裸域名。"""
+    """补协议、剥尾斜杠。用户可能填 ``192.168.1.5:8001`` 或裸域名。"""
     url = (raw or "").strip().rstrip("/")
     if url and not url.lower().startswith(("http://", "https://")):
         url = "http://" + url

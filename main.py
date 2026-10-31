@@ -7,7 +7,7 @@ import os
 import re
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -22,7 +22,7 @@ from dotenv_loader import load_project_env
 
 load_project_env()
 
-from typing import Optional
+from typing import Any, Optional
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
@@ -241,6 +241,12 @@ async def _migrate_deprecated_builtin_channels(provider_configs: dict) -> None:
             logger.error(f"渠道 {provider_name} 下架迁移写回失败: {exc}")
 
 
+# 工作流内嵌工作循环的把手（lifespan 起，shutdown 停）。用模块级 dict 而非
+# `main.xxx`：本文件被 `python main.py` 跑时模块名是 __main__，`main` 不是
+# 本作用域的全局名，直接引用会 NameError。
+_WORKFLOW_WORKER: dict[str, Any] = {}
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """应用生命周期"""
@@ -271,16 +277,6 @@ async def lifespan(_app: FastAPI):
         password_crypto.ensure_apple_password_key()
     except Exception:
         logger.exception("[apple-signing] password key bootstrap failed; auto-relogin will be unavailable")
-
-    # 节点控制面（``python -m node_server``，Hypercorn + h2c）：作为子进程由本服务
-    # 生命周期监管——main 起则起、main 停则停。它仍是一个独立进程，因为 NodeConnect
-    # 走 HTTP/2 明文（h2c）而 uvicorn 不讲 h2c；放子进程是协议分层的需要，不是为了解耦
-    # 部署。``NODE_SERVER_SUPERVISE=false`` 时 main 不拉起（特殊部署逃生门）。
-    try:
-        from node_server.wiring import startup as node_server_startup
-        await node_server_startup(app)
-    except Exception:
-        logger.exception("[node-server] supervisor startup failed; editor/terminal/task routes may fail until node_server is started separately")
 
     await init_shared_services()
     try:
@@ -380,6 +376,15 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception("[user-platform] init failed; main service continues")
 
+    # 节点控制面（D1 已并入本进程）：Tortoise.init 必须先于 node_server 的
+    # ensure-additive-columns（其 get_connection 依赖 Tortoise 已 init），故放
+    # 在 user_platform.init() 之后。失败不阻断主服务。
+    try:
+        from node_server.wiring import startup as node_server_startup
+        await node_server_startup(app)
+    except Exception:
+        logger.exception("[node-server] control plane startup failed; /ws/node unavailable")
+
     # 孤儿 agent/定时任务归属迁移：依赖兼容层的 mc_users 表，必须在 user_platform.init()
     # 建表之后执行（此前挂在 PostgresClient.init 的迁移链里，早于兼容层建表，全新部署
     # 会因 mc_users 不存在而启动失败）。兼容层关闭时 mc_users 永不建表，迁移内部按
@@ -463,6 +468,15 @@ async def lifespan(_app: FastAPI):
     await node_release_catalog.load_snapshot()
     node_release_task = asyncio.create_task(node_release_catalog.sync_loop(), name="node-release-sync")
 
+    # 节点发行包自动落地：catalog 发现新版本后，用「资源管理 → 市场拉取代理」把全部
+    # 平台二进制 + runtime 下到本地缓存 nodes/dist/<version>/，一键安装/升级都从本机
+    # 下载（节点不再直连 GitHub）。失败按退避间隔重试、绝不忙循环；下载中只有出现
+    # 更新的版本才切换目标；成功后清理「最新 + 在用」之外的旧版本目录。
+    import node_release_sync
+    node_release_download_task = asyncio.create_task(
+        node_release_sync.sync_loop(), name="node-release-auto-download"
+    )
+
     # 移动端（控制 App）发行版本快照：与节点同构，先加载 DB 上次快照，再后台预同步
     # GitHub mobile-releases/version.json；App「检查更新」据此判断是否需要升级。
     import mobile_release_catalog
@@ -483,6 +497,13 @@ async def lifespan(_app: FastAPI):
     from user_platform import ios_auto_renew
     ios_wda_renew_task = asyncio.create_task(
         ios_auto_renew.sync_loop(), name="ios-wda-auto-renew"
+    )
+
+    # 记忆衰减扫描器：每天一轮，把 90 天无复现/引用的 confirmed 记忆置 stale
+    # （掉出常驻索引，数据与检索仍在，再被引用自动复活）。
+    from user_platform import memory_service as _memory_service
+    memory_decay_task = asyncio.create_task(
+        _memory_service.decay_loop(), name="memory-decay"
     )
 
     # iOS 设备自动扫描对账：每 30s 一轮，把「节点清单」与「服务端资源行」收敛到一致
@@ -677,24 +698,76 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception("工作流调度器启动失败")
 
-    # 服务重启时在跑的工作流 run：标记 interrupted 并按 def 的 retry_on_reboot
-    # （默认 true）从头重跑一遍（用户口径：正在跑 → 重跑；不兼容旧数据）。
+    # 工作流队列（方案 B）：先补齐 workflow_runs 的队列列，再做重启恢复，最后起
+    # 内嵌工作循环。顺序敏感：恢复读 status 列，列必须在恢复前存在。
     try:
-        from agent import workflow_store
+        from agent import workflow_service, workflow_store
+
+        await workflow_store.ensure_queue_columns()
+        # 系统工作流（issue 生命周期）：幂等注入平台自持 def（user_platform 表已就绪），
+        # 必须在内嵌工作循环起来之前——恢复/收尾的 run 都可能要用它。
+        try:
+            from agent.system_workflows import ensure_system_def
+
+            _sys_def_id = await ensure_system_def()
+            if _sys_def_id:
+                logger.info("系统工作流 def 就绪 (id={})", _sys_def_id)
+        except Exception:
+            logger.exception("系统工作流 def 注入失败（issue 派发/收口退化为无系统 run）")
+        # 服务重启时在跑的工作流 run：有 checkpoint 的原地续跑；dispatched 未起跑
+        # 的退回队列（工作进程重声明）；running 无 checkpoint 的按 retry_on_reboot
+        # 从头重跑。recover 的「续跑」直接起本地 task（主进程自己是执行进程）。
         relaunched = await workflow_store.recover_interrupted_runs()
         if relaunched:
             logger.info("服务重启工作流恢复：%d 条在跑的 run 已重新启动", relaunched)
+        # 内嵌工作循环（默认开）：主进程同时承担入队与执行（单进程部署）。
+        # WORKFLOW_WORKER_EMBEDDED=false 时主进程只入队，须另行拉起
+        # `python -m agent.workflow_worker`，否则 run 永远 queued。
+        if (os.environ.get("WORKFLOW_WORKER_EMBEDDED") or "true").strip().lower() in ("1", "true", "yes"):
+            _worker_stop = asyncio.Event()
+            _WORKFLOW_WORKER["stop"] = _worker_stop
+            _WORKFLOW_WORKER["worker"] = asyncio.create_task(
+                workflow_service.run_worker_loop("embedded-main", stop_event=_worker_stop),
+                name="workflow-worker-embedded",
+            )
+            logger.info("内嵌工作流工作循环已启动（concurrency=%d）",
+                        workflow_service.WORKER_CONCURRENCY)
+            # 周期收割心跳停摆的 run（独立工作进程崩溃后由主服务接管）。
+            # 同时扫 waiting run（唤醒条件评估）——两个周期任务合并一个循环：
+            # reaper 按 STALE_SECONDS（默认 180s）跑，waker 按 WAKER_POLL_INTERVAL
+            # （默认 5s）跑；取较细的 5s 作循环节拍，reaper 用计数器降频。
+            async def _workflow_reaper_loop() -> None:
+                waker_interval = max(1.0, workflow_service.WAKER_POLL_INTERVAL)
+                stale = max(30.0, workflow_service.WORKER_STALE_SECONDS)
+                reap_every = max(1, int(stale / waker_interval))
+                tick = 0
+                while not _worker_stop.is_set():
+                    try:
+                        await asyncio.wait_for(_worker_stop.wait(), timeout=waker_interval)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                    tick += 1
+                    try:
+                        await workflow_service.wake_scan_once()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("[workflow-waker] periodic wake scan failed")
+                    if tick % reap_every == 0:
+                        try:
+                            await workflow_service.reap_stale_runs_once()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("[workflow-reaper] periodic reap failed")
+            _WORKFLOW_WORKER["reaper"] = asyncio.create_task(
+                _workflow_reaper_loop(), name="workflow-reaper")
+        else:
+            logger.info("内嵌工作循环已禁用（WORKFLOW_WORKER_EMBEDDED=false）——"
+                        "请确保有独立 `python -m agent.workflow_worker` 在跑")
     except Exception:
-        logger.exception("工作流重启恢复失败")
+        logger.exception("工作流队列/工作循环启动失败")
 
-    # GA chapter6.1/6.3 后台 worker：reflect 脚本热重载 + 自主 TODO 闲置触发。
-    # 每个 enabled Agent 一个 ReflectWorker（无脚本即空转），autonomous_enabled 的
-    # Agent 额外挂一个 AutonomousWorker。扫描周期 60s，dispatch 走新建 GenericAgent。
-    try:
-        from agent.background_workers import AgentBackgroundOrchestrator
-        await AgentBackgroundOrchestrator.start(poll_interval=60.0)
-    except Exception:
-        logger.exception("[agent-bg] orchestrator start failed; reflect/autonomous unavailable")
+    # GA 后台 worker（reflect/autonomous）已随 D6 统一智能体收敛移除：
+    # autonomous/reflect 概念不再需要——无人值守走工作流（workflow_worker），
+    # 交互态与 CDP 直接起 run。
 
     # 启动 device_code 授权中央扫描器
     from admin import start_auth_scanner, stop_auth_scanner, start_account_action_scheduler, stop_account_action_scheduler
@@ -968,6 +1041,12 @@ async def lifespan(_app: FastAPI):
             await node_release_task
         except asyncio.CancelledError:
             pass
+    if node_release_download_task:
+        node_release_download_task.cancel()
+        try:
+            await node_release_download_task
+        except asyncio.CancelledError:
+            pass
     if mobile_release_task:
         mobile_release_task.cancel()
         try:
@@ -1067,11 +1146,25 @@ async def lifespan(_app: FastAPI):
     await _shutdown_step("auth_scanner", stop_auth_scanner())
     await _shutdown_step("account_action_scheduler", stop_account_action_scheduler())
     await _shutdown_step("agent_task_runner", AgentTaskRunner.stop())
+
+    # 工作流工作循环：先置 stop（不再声明新 run），再等在跑的 run 收尾——
+    # run_worker_loop 的 finally 会 drain 在跑的 run（它们各自把状态写成终态）。
+    # 超时兜底：卡死的 run 也不许拖住进程退出，留给下次启动的 reaper 收割。
     try:
-        from agent.background_workers import AgentBackgroundOrchestrator
-        await _shutdown_step("agent_bg_orchestrator", AgentBackgroundOrchestrator.stop())
+        _wstop = _WORKFLOW_WORKER.get("stop")
+        _wtask = _WORKFLOW_WORKER.get("worker")
+        _rtask = _WORKFLOW_WORKER.get("reaper")
+        if _wstop is not None:
+            _wstop.set()
+        if _rtask is not None:
+            _rtask.cancel()
+            with suppress(asyncio.CancelledError):
+                await _rtask
+        if _wtask is not None:
+            await _shutdown_step("workflow_worker", _wtask, timeout=30.0)
     except Exception:
-        logger.exception("[agent-bg] orchestrator stop failed")
+        logger.exception("[workflow-worker] shutdown failed")
+
     await _shutdown_step("model_client_pool", ModelClientPool.stop())
     await _shutdown_step("request_log_writer", request_log_writer.stop(), timeout=10.0)
     try:

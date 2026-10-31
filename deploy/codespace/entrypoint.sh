@@ -17,12 +17,10 @@ set -euo pipefail
 export NATIVE_DEPS_ROOT="${NATIVE_DEPS_ROOT:-/opt/ailubricant/runtime}"
 export DESKTOP_ENV_FILE="${DESKTOP_ENV_FILE:-/app/.env}"
 export NATIVE_APP_ROOT="${NATIVE_APP_ROOT:-/app}"
-# 数据服务对外监听 7860（创空间约定端口）。
+# 数据服务对外监听 7860（创空间约定端口）。D1 后节点控制面并入主进程，
+# 数据面→控制面回环即主服务自身端口；穿透只监听容器内网，经穿透对外。
 export SERVER_PORT="${SERVER_PORT:-7860}"
-# 控制面 / 穿透只监听容器内网，经穿透对外，不需要宿主映射。
-export NODE_CONTROL_HOST="${NODE_CONTROL_HOST:-127.0.0.1}"
-export NODE_CONTROL_PORT="${NODE_CONTROL_PORT:-8003}"
-export AGENT_COMPOSE_BASE_URL="${AGENT_COMPOSE_BASE_URL:-http://127.0.0.1:8003}"
+export AGENT_COMPOSE_BASE_URL="${AGENT_COMPOSE_BASE_URL:-http://127.0.0.1:${SERVER_PORT}}"
 export TUNNEL_RUNTIME_ENABLED="${TUNNEL_RUNTIME_ENABLED:-true}"
 
 cd "${NATIVE_APP_ROOT}"

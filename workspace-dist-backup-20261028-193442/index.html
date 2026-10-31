@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/admin-static/ai-lubricant.svg" />
+    <script src="/admin-static/iconfont.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ai Lubricant 智能开发平台</title>
+    <!-- SEO 元标签 -->
+    <meta name="description" content="Ai Lubricant 是一个智能开发平台，通过 AI 驱动的编程助手、自动化工作流和智能开发工具，帮助开发者更快速地构建应用程序。" />
+    <meta name="keywords" content="AI代码生成, 智能编程, 开发者工具, 自动化编程, 代码助手, AI开发平台, Ai Lubricant, 人工智能编程" />
+    <meta name="author" content="Ai Lubricant" />
+    <meta name="robots" content="index, follow" />
+    <script>
+      (function () {
+        var theme = "system";
+
+        try {
+          theme = localStorage.getItem("ai-lubricant-theme") || localStorage.getItem("monkeycode-theme") || "system";
+          if (localStorage.getItem("monkeycode-theme")) {
+            localStorage.setItem("ai-lubricant-theme", localStorage.getItem("monkeycode-theme"));
+            localStorage.removeItem("monkeycode-theme");
+          }
+        } catch (error) {
+          theme = "system";
+        }
+
+        var systemTheme = "light";
+
+        try {
+          systemTheme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        } catch (error) {
+          systemTheme = "light";
+        }
+        var resolvedTheme = theme === "system" ? systemTheme : theme;
+
+        if (resolvedTheme !== "dark" && resolvedTheme !== "light") {
+          resolvedTheme = "light";
+        }
+
+        document.documentElement.classList.remove("light", "dark");
+        document.documentElement.classList.add(resolvedTheme);
+        document.documentElement.style.colorScheme = resolvedTheme;
+      })();
+    </script>
+    <!-- 必须在所有模块代码之前设置，确保 cap.js 使用本地 WASM 而非 CDN（jsdelivr.net 在国内不稳定） -->
+    <!-- /admin-static/ 由 Vite 在构建期替换成 base（dev 为 "/"，正式构建为 "/admin-static/"），
+         保证 WASM 与其余静态资源同前缀，不会被后端 SPA fallback 吞成 HTML。 -->
+    <script>window.CAP_CUSTOM_WASM_URL = location.origin + "/admin-static/captcha/cap_wasm.js";</script>
+    <script type="module" crossorigin src="/admin-static/assets/index-BdRELP8D.js"></script>
+    <link rel="modulepreload" crossorigin href="/admin-static/assets/vendor-react-BVf99a5S.js">
+    <link rel="modulepreload" crossorigin href="/admin-static/assets/vendor-charts-CCSJEsCM.js">
+    <link rel="modulepreload" crossorigin href="/admin-static/assets/vendor-icons-q-e_Nhbb.js">
+    <link rel="modulepreload" crossorigin href="/admin-static/assets/vendor-editor-D_O6l9Sb.js">
+    <link rel="modulepreload" crossorigin href="/admin-static/assets/vendor-i18n-DLtjfFSk.js">
+    <link rel="stylesheet" crossorigin href="/admin-static/assets/index-CYth3R9-.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    
+    <!-- Google tag (gtag.js) -->
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-RQQN0BK11M"></script>
+    <script>
+      window.dataLayer = window.dataLayer || [];
+      function gtag(){dataLayer.push(arguments);}
+      gtag('js', new Date());
+
+      gtag('config', 'G-RQQN0BK11M');
+    </script>
+  </body>
+</html>

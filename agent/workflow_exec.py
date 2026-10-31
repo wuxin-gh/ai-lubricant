@@ -587,6 +587,9 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
                 assignee_type=assignee_type or None,
                 assignee_id=assignee_id or None,
                 labels=params.get("labels") if isinstance(params.get("labels"), list) else None,
+                # 本节点自己负责派发（下面 dispatch_existing）——系统生命周期 run
+                # 会再派一次（双会话），这里关掉 created 触发。
+                start_lifecycle=False,
             )
         except TaskError as exc:
             raise RuntimeError(f"task node: create failed: {exc}") from exc
@@ -604,7 +607,10 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
             else:
                 try:
                     sub = await dispatch_fn(user_id=owner, task_id=task_id)
-                    dispatch_note = sub.get("action") or ""
+                    # 兼容「只返回 session_id」与「返回 action 信封」两种形状。
+                    dispatch_note = sub.get("action") or (
+                        "start_session" if sub.get("session_id") else ""
+                    )
                 except NotImplementedError:
                     dispatch_note = "dispatch_pending (service_not_implemented)"
                 except TaskError as exc:
@@ -644,6 +650,494 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
                 return True
             await asyncio.sleep(poll_interval_s)
         return False
+
+    # ── 平台级节点（docs/refactor/03-workflow.md）──────────────────────────────
+    # 让工作流能编排「人员 / agent / 平台」的完整链路，而不止基础操作。
+    # 统一复用 run_task 已建立的模式：从 run 的 owner 身份出发调 platform service，
+    # 不绑定 agent（工作流是 agent 无关的）。
+
+    async def run_assign_agent(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """选 agent/环境 + 建会话派活（assign_agent）。
+
+        Params:
+        - ``content``: 派给 agent 的任务内容（可含 ``$ref`` 模板）。
+        - ``env_id``: 环境 id（智能体=环境）；空则按 owner 解析默认环境。
+        - ``assignee_type``: agent|squad（空=按环境建普通会话）。
+        - ``assignee_id``: agent id / squad id。
+        - ``title``: 可选会话标题。
+        """
+        from user_platform import task_service
+
+        owner = str(self._owner) if self._owner else ""
+        if not owner:
+            raise RuntimeError("assign_agent node: workflow run has no owner (user_id)")
+        content = str(params.get("content") or "").strip()
+        if not content:
+            raise RuntimeError("assign_agent node: content is required")
+        env_id = str(params.get("env_id") or "").strip() or None
+        req: dict[str, Any] = {"content": content, "env_id": env_id}
+        title = str(params.get("title") or "").strip()
+        if title:
+            req["title"] = title
+        session = await task_service.create_task(owner, req, defer_dispatch=True)
+        session_id = str(session.get("id") or "")
+        return {"session_id": session_id, "env_id": env_id, "content": content}
+
+    async def run_publish_wiki(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """把上游产出发布成 wiki 页面（草稿→发布，进检索池）。
+
+        Params:
+        - ``project_id``: 目标项目 UUID（必填——wiki 直接绑项目，无「知识库」容器）。
+        - ``title``: 页面标题（必填，可模板）。
+        - ``text``: 页面纯文本（必填，可模板）。
+        """
+        from kb import service as kb_service
+
+        owner = str(self._owner) if self._owner else None
+        project_id = str(params.get("project_id") or "").strip()
+        if not project_id:
+            raise RuntimeError("publish_wiki node: project_id 必填（wiki 绑项目）")
+        title = str(params.get("title") or "").strip()
+        text = str(params.get("text") or "").strip()
+        if not title or not text:
+            raise RuntimeError("publish_wiki node: title 和 text 都必填")
+        doc = await kb_service.create_doc(
+            project_id, title=title, text=text, created_by=owner,
+        )
+        doc_id = str(doc.get("id") or "")
+        published = await kb_service.publish_doc(doc_id, created_by=owner) if doc_id else {}
+        # 发布后向量生成是异步的（status generating→published）；下游 search_kb 只读
+        # published 的 doc，所以这里等生成落地（轮询 + 超时兜底，生成失败不炸工作流）。
+        if doc_id:
+            for _ in range(60):  # ~30s 上限
+                await asyncio.sleep(0.5)
+                d = await kb_service.get_doc(doc_id, with_text=False)
+                if d and d.get("status") != "generating":
+                    break
+        return {
+            "project_id": project_id, "doc_id": doc_id,
+            "title": title, "published_version": published.get("published_version") or doc.get("doc_version"),
+        }
+
+    async def run_search_kb(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """检索项目 wiki，命中片段供下游节点用（search_kb）。
+
+        Params:
+        - ``project_id``: 项目 UUID（必填）。
+        - ``query``: 检索词（必填，可模板）。
+        - ``top_k``: 返回条数（默认 8）。
+        """
+        from kb import service as kb_service
+
+        project_id = str(params.get("project_id") or "").strip()
+        if not project_id:
+            raise RuntimeError("search_kb node: project_id 必填（wiki 绑项目）")
+        query = str(params.get("query") or "").strip()
+        if not query:
+            raise RuntimeError("search_kb node: query is required")
+        top_k = int(params.get("top_k") or 8)
+        hits = await kb_service.search(project_id, query, top_k=top_k)
+        return {
+            "project_id": project_id, "query": query,
+            "hits": [{"text": h.get("text"), "doc_id": h.get("doc_id"), "score": h.get("score")} for h in hits],
+            "count": len(hits),
+        }
+
+    async def run_notify(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """发通知 / 进收件箱（notify）。
+
+        Params:
+        - ``task_id``: 关联任务 id（收件箱订阅基于任务；空则不落收件箱，只记日志）。
+        - ``event_type``: 事件类型（默认 ``workflow.notify``）。
+        - ``title``: 通知标题（必填，可模板）。
+        - ``message``: 通知正文（可模板）。
+        """
+        from user_platform.service_collab import activity_notify
+
+        owner = str(self._owner) if self._owner else None
+        title = str(params.get("title") or "").strip()
+        if not title:
+            raise RuntimeError("notify node: title is required")
+        task_id = str(params.get("task_id") or "").strip()
+        if not task_id:
+            # 无关联任务：不落收件箱（订阅是以任务为锚的），只记一条日志。
+            logger.info("[workflow] notify node (no task): {}", title)
+            return {"notified": 0, "title": title}
+        count = await activity_notify(
+            task_id=task_id,
+            event_type=str(params.get("event_type") or "workflow.notify"),
+            title=title,
+            message=str(params.get("message") or ""),
+            actor_user_id=owner,
+        )
+        return {"notified": count, "task_id": task_id, "title": title}
+
+    async def run_create_subtask(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """在父任务下建子任务（fan-out）。配合 foreach/prepare 批量展开。
+
+        Params: ``parent_task_id``（必填）、``title``（必填）、``description``、
+        ``assignee_type``/``assignee_id``、``stage``、``priority``。
+        """
+        from user_platform.service_work_task import WorkTaskService, TaskError
+
+        owner = str(self._owner) if self._owner else ""
+        if not owner:
+            raise RuntimeError("create_subtask node: workflow run has no owner (user_id)")
+        parent_task_id = str(params.get("parent_task_id") or "").strip()
+        title = str(params.get("title") or "").strip()
+        if not parent_task_id or not title:
+            raise RuntimeError("create_subtask node: parent_task_id 和 title 都必填")
+        service = WorkTaskService()
+        try:
+            sub = await service.dispatch_subtask(
+                user_id=owner,
+                parent_task_id=parent_task_id,
+                title=title,
+                description=str(params.get("description") or "") or None,
+                assignee_type=str(params.get("assignee_type") or "") or None,
+                assignee_id=str(params.get("assignee_id") or "") or None,
+                stage=int(params["stage"]) if params.get("stage") is not None else None,
+                priority=int(params.get("priority") or 2),
+            )
+        except TaskError as exc:
+            raise RuntimeError(f"create_subtask node: {exc}") from exc
+        return {"subtask_id": str(sub.get("id") or ""), "parent_task_id": parent_task_id, "title": title}
+
+    async def run_transition_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """推进关联任务状态（transition_task）。人工门=in_review、完成=done。
+
+        Params: ``task_id``（必填）、``to_status``（必填）、``reason``（可选批注）。
+        """
+        from user_platform.service_work_task import WorkTaskService, TaskError
+
+        owner = str(self._owner) if self._owner else ""
+        if not owner:
+            raise RuntimeError("transition_task node: workflow run has no owner (user_id)")
+        task_id = str(params.get("task_id") or "").strip()
+        to_status = str(params.get("to_status") or "").strip().lower()
+        if not task_id or not to_status:
+            raise RuntimeError("transition_task node: task_id 和 to_status 都必填")
+        service = WorkTaskService()
+        try:
+            result = await service.transition(
+                user_id=owner, task_id=task_id, to_status=to_status,
+                actor_id=owner, reason=str(params.get("reason") or "") or None,
+            )
+        except TaskError as exc:
+            raise RuntimeError(f"transition_task node: {exc}") from exc
+        return {
+            "task_id": task_id,
+            "status": (result.get("task") or result).get("status") if isinstance(result, dict) else to_status,
+            "dispatch": result.get("dispatch") if isinstance(result, dict) else None,
+        }
+
+    async def run_dispatch_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """系统工作流专用：派发一个**已存在**的 WorkTask。
+
+        真逻辑收在 :mod:`agent.system_workflows`：executor 只做薄桥，保证普通用户图
+        没有机会把 run owner 当成任务 owner（系统 def 由 API owner 闸保护）。
+        """
+        from agent.system_workflows import dispatch_task_for_issue
+
+        task_id = str(params.get("task_id") or "").strip()
+        if not task_id:
+            raise RuntimeError("dispatch_task node: task_id is required")
+        return await dispatch_task_for_issue(
+            task_id=task_id,
+            event=str(params.get("event") or ""),
+        )
+
+    async def run_wait_condition(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """等条件满足（wait_condition）——**任务唤醒的底层**。
+
+        **默认走 LangGraph interrupt（唤醒）**：抛 ``interrupt(payload)`` 把图停在
+        检查点（run 落 ``waiting``，不占工作进程并发槽），由唤醒扫描器在条件达成时
+        用 ``Command(resume=…)`` 续跑——值从这里返回，节点继续。
+
+        ``mode="poll"``（显式轮询，兼容旧定义/短等待）：在本进程内 sleep 轮询。它
+        会**占住一个并发槽**直到条件满足，长等待请用默认 interrupt 模式。
+
+        四种条件：
+        - ``task_status`` + ``target_status``: 等某任务到某状态（终态/人工门）。
+        - ``all_subtasks_done`` + ``parent_task_id``: 等该父任务的所有子任务进终态。
+        - ``time`` + ``seconds``: 等固定时长（interrupt 模式 = 记唤醒时刻，扫描器到点
+          续跑；poll 模式 = sleep）。
+        - ``task_state_change`` + ``task_id``: 等任务**离开当前状态**（系统工作流的
+          多状态等待——扫描器只支持「离开某个状态」的判据，故「等任一状态」= 每次
+          按当下状态重新停车）。带 ``owner_id`` 时把真实归属写进停车载荷
+          （``__owner__``），让扫描器能用任务主人的身份读到状态——系统 def 的 run
+          owner 是平台哨兵，读不到任何人的任务。
+        """
+        cond = str(params.get("condition") or "").strip().lower()
+        mode = str(params.get("mode") or "interrupt").strip().lower()
+        timeout_s = float(params.get("timeout_s") or 86400)
+        poll_interval_s = float(params.get("poll_interval_s") or 5.0)
+        owner = str(self._owner) if self._owner else ""
+        terminal = ("done", "cancelled")
+        deadline = asyncio.get_event_loop().time() + timeout_s
+        from user_platform.service_work_task import WorkTaskService
+
+        # ── 唤醒模式（默认）：把「等什么」编码成 interrupt 载荷，交扫描器 ──────
+        if mode != "poll":
+            if cond == "task_state_change":
+                return await self._wait_state_change(params, timeout_s, owner)
+            spec = self._wait_spec(cond, params, timeout_s)
+            if spec is None:
+                raise RuntimeError(f"wait_condition node: 未知条件 {cond!r}")
+            from langgraph.types import interrupt
+
+            # interrupt() 首跑抛出（图暂停），续跑时返回 Command(resume=…) 的载荷。
+            resolved = interrupt(spec)
+            # 到这里 = 已被唤醒。把扫描器给的解析结果并进输出（含实际观测值）。
+            out = {"condition": cond, "waited": True, "wake": resolved}
+            out.update({k: v for k, v in (resolved or {}).items() if k in ("status", "task_id", "parent_task_id")})
+            return out
+
+        # ── 轮询模式（显式）────────────────────────────────────────────────
+        if cond == "time":
+            seconds = float(params.get("seconds") or 0)
+            # 睡眠不超过 deadline（timeout 只是上限护栏，time 条件自身就是 sleep）。
+            await asyncio.sleep(min(seconds, timeout_s))
+            return {"condition": "time", "waited_seconds": seconds}
+
+        if cond == "task_state_change":
+            # 轮询口径：等状态**变化**（不是变化到某个值）——与 interrupt 模式同语义，
+            # 只是占槽轮询。start_status 取建单时刻的状态。
+            task_id = str(params.get("task_id") or "").strip()
+            if not task_id:
+                raise RuntimeError("wait_condition node: task_state_change 需要 task_id")
+            start_status = str(params.get("pending_status") or "").strip().lower()
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    task = await self._read_lifecycle_task(task_id)
+                    if not start_status:
+                        start_status = str(task.get("status") or "").lower()
+                        continue
+                    st = str(task.get("status") or "").lower()
+                except Exception:  # noqa: BLE001 — 读失败按未变处理
+                    st = ""
+                if st and st != start_status:
+                    return {"condition": cond, "task_id": task_id, "to": st, "from": start_status}
+                await asyncio.sleep(poll_interval_s)
+            raise RuntimeError(f"wait_condition node: task {task_id} 未在 {timeout_s}s 内离开 {start_status!r}")
+
+        if cond == "task_status":
+            target = str(params.get("target_status") or "").strip().lower()
+            task_id = str(params.get("task_id") or "").strip()
+            if not task_id or not target:
+                raise RuntimeError("wait_condition node: task_status 需要 task_id 和 target_status")
+            service = WorkTaskService()
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    task = await service.get(user_id=owner, task_id=task_id)
+                except Exception:  # noqa: BLE001 — 读失败按未达处理
+                    task = None
+                if task and str(task.get("status") or "").lower() == target:
+                    return {"condition": "task_status", "task_id": task_id, "status": target}
+                await asyncio.sleep(poll_interval_s)
+            raise RuntimeError(f"wait_condition node: task {task_id} 未在 {timeout_s}s 内到 {target!r}")
+
+        if cond == "all_subtasks_done":
+            parent_task_id = str(params.get("parent_task_id") or "").strip()
+            if not parent_task_id:
+                raise RuntimeError("wait_condition node: all_subtasks_done 需要 parent_task_id")
+            service = WorkTaskService()
+            while asyncio.get_event_loop().time() < deadline:
+                try:
+                    listed = await service.list(user_id=owner, parent_task_id=parent_task_id, limit=500)
+                except Exception:  # noqa: BLE001
+                    listed = None
+                subs = (listed or {}).get("items") or []
+                if subs and all(str(s.get("status") or "").lower() in terminal for s in subs):
+                    return {"condition": "all_subtasks_done", "parent_task_id": parent_task_id, "count": len(subs)}
+                await asyncio.sleep(poll_interval_s)
+            raise RuntimeError(f"wait_condition node: {parent_task_id} 的子任务未在 {timeout_s}s 内全部完成")
+
+        raise RuntimeError(f"wait_condition node: 未知条件 {cond!r}")
+
+    @staticmethod
+    def _wait_spec(cond: str, params: dict, timeout_s: float) -> dict | None:
+        """把 wait_condition 的条件编码成 interrupt 载荷（扫描器据此判定何时唤醒）。
+
+        载荷是**纯数据**（JSON 可存），落进 run 的 ``wait_spec`` 列，与检查点解耦：
+        扫描器不必反序列化 LangGraph 状态就能判定条件。未知条件 → None（调用方报错）。
+
+        公共字段 ``deadline``（epoch 秒）= 建单时刻 + timeout_s：扫描器据此判超时
+        失败，不管哪种条件。``time`` 条件另有 ``wake_at`` = 唤醒时刻。
+        """
+        import time as _time
+
+        now = _time.time()
+        deadline = now + timeout_s
+        if cond == "time":
+            seconds = float(params.get("seconds") or 0)
+            return {
+                "kind": "time",
+                "wake_at": now + min(seconds, timeout_s),
+                "deadline": deadline,
+                "timeout_s": timeout_s,
+            }
+        if cond == "task_status":
+            task_id = str(params.get("task_id") or "").strip()
+            target = str(params.get("target_status") or "").strip().lower()
+            if not task_id or not target:
+                raise RuntimeError("wait_condition node: task_status 需要 task_id 和 target_status")
+            return {"kind": "task_status", "task_id": task_id,
+                    "target_status": target, "deadline": deadline, "timeout_s": timeout_s}
+        if cond == "all_subtasks_done":
+            parent_task_id = str(params.get("parent_task_id") or "").strip()
+            if not parent_task_id:
+                raise RuntimeError("wait_condition node: all_subtasks_done 需要 parent_task_id")
+            return {"kind": "all_subtasks_done", "parent_task_id": parent_task_id,
+                    "deadline": deadline, "timeout_s": timeout_s}
+        return None
+
+    async def _read_lifecycle_task(self, task_id: str) -> dict:
+        """按 run 归属读任务（**跨租户安全闸**）。
+
+        普通用户的图只能等**自己名下**的任务（走带归属校验的 ``get``）；系统 def 的
+        run owner 是平台哨兵（读不到任何人的任务），才用 ``get_unscoped`` 反查真实
+        主人——系统 def 由 API 的 owner 闸保护，普通用户建不出这种 def。
+        """
+        from user_platform.service_work_task import WorkTaskService
+
+        from agent.system_workflows import SYSTEM_OWNER
+
+        svc = WorkTaskService()
+        owner = str(self._owner or "")
+        if owner and owner != SYSTEM_OWNER:
+            return await svc.get(user_id=owner, task_id=task_id)
+        return await svc.get_unscoped(task_id)
+
+    async def _wait_state_change(self, params: dict, timeout_s: float, owner: str) -> dict:
+        """``task_state_change`` 的 interrupt 实现：等任务**离开当前状态**。
+
+        扫描器（workflow_service._eval_wait_spec，冻结）只为 ``task_review_leave``
+        提供了「任务非空且已离开 pending」的判据——这正好是「任意状态变化」：每次
+        重入按**当下**状态重建 ``pending_status``，唤醒载荷的 ``to`` 就是新状态，
+        图据此分流（终态→END / in_review、blocked→通知后再等 / 其余→重等）。
+
+        ``__owner__``：扫描器只在缺它时回填 def owner；系统 def 的 def owner 是哨兵，
+        所以这里把**任务真实主人**写进载荷，否则永远读不到状态、永不唤醒。
+        """
+        import time as _time
+
+        from langgraph.types import interrupt
+
+        task_id = str(params.get("task_id") or "").strip()
+        if not task_id:
+            raise RuntimeError("wait_condition node: task_state_change 需要 task_id")
+        try:
+            task = await self._read_lifecycle_task(task_id)
+        except Exception as exc:  # noqa: BLE001 — 任务读不到（被删/坏参数/非本人）按节点失败处理，
+            # 不许它挂一条 30 天才超时的 run（失败是数据，图上正常收口）。
+            raise RuntimeError(f"wait_condition node: task {task_id} unreadable: {exc}") from exc
+        if task and task.get("status") in ("done", "cancelled"):
+            # 已终态：不必停车（避免刚建就终态的任务挂一条永不被唤醒的 run）。
+            return {"condition": "task_state_change", "task_id": task_id,
+                    "waited": False, "to": task.get("status")}
+        start_status = str((task or {}).get("status") or "").lower()
+        spec = {
+            "kind": "task_review_leave",
+            "task_id": task_id,
+            "pending_status": start_status,
+            "deadline": _time.time() + timeout_s,
+            "timeout_s": timeout_s,
+        }
+        real_owner = str((task or {}).get("user_id") or "") or owner
+        if real_owner:
+            spec["__owner__"] = real_owner
+        resolved = interrupt(spec)
+        to_status = str((resolved or {}).get("to") or "").strip().lower()
+        if not to_status:
+            raise RuntimeError(f"wait_condition node: task {task_id} 的状态变化唤醒未携带新状态")
+        return {"condition": "task_state_change", "task_id": task_id,
+                "waited": True, "from": start_status, "to": to_status, "wake": resolved}
+
+    async def run_wait_review(self, node: dict, ctx: WorkflowContext, params: dict) -> Any:
+        """人工审批门（wait_review）：等人推进任务状态才继续。
+
+        **默认走 LangGraph interrupt（唤醒）**：把「等哪个任务的哪个状态门」编码成
+        interrupt 载荷，图停在检查点（run 落 ``waiting``）；扫描器观测到任务**进入
+        待审态后又离开**（= 人做了动作：批准→done / 打回→in_progress）时用
+        ``Command(resume=…)`` 续跑，人做的选择从这里返回——节点以**人做了什么**收口。
+
+        ``mode="poll"``（显式轮询，兼容旧定义）：本进程内两阶段轮询。
+
+        Params: ``task_id``（必填）、``pending_status``（默认 in_review）、
+        ``approved_status``（默认 done）、``timeout_s``、``mode``。
+        """
+        task_id = str(params.get("task_id") or "").strip()
+        if not task_id:
+            raise RuntimeError("wait_review node: task_id is required")
+        pending = str(params.get("pending_status") or "in_review").strip().lower()
+        approved = str(params.get("approved_status") or "done").strip().lower()
+        timeout_s = float(params.get("timeout_s") or 86400)
+        poll_interval_s = float(params.get("poll_interval_s") or 5.0)
+        mode = str(params.get("mode") or "interrupt").strip().lower()
+
+        # ── 唤醒模式（默认）────────────────────────────────────────────────
+        if mode != "poll":
+            from langgraph.types import interrupt
+
+            # 两个单一条件的 interrupt（LangGraph 多中断重放：第一个续跑后节点从头
+            # 重入，第一个 ``interrupt`` 从检查点回放其值不再暂停，第二个才暂停）。
+            # 拆成两段是为了让**扫描器每个条件只看一个判据**——否则「等离开 pending」
+            # 会在任务从未进过 pending（如还在 todo）时被误判为「已离开」而误唤醒。
+            import time as _time
+
+            deadline = _time.time() + timeout_s
+            interrupt({
+                "kind": "task_review_reach",
+                "task_id": task_id,
+                "pending_status": pending,
+                "deadline": deadline,
+                "timeout_s": timeout_s,
+            })
+            resolved = interrupt({
+                "kind": "task_review_leave",
+                "task_id": task_id,
+                "pending_status": pending,
+                "approved_status": approved,
+                "deadline": deadline,
+                "timeout_s": timeout_s,
+            })
+            to_status = str((resolved or {}).get("to") or "").strip().lower()
+            if not to_status:
+                # 唤醒了但没给出结论（扫描器异常）：按超时失败，不给下游暧昧信号。
+                raise RuntimeError(f"wait_review node: task {task_id} 的审批唤醒未携带结论")
+            return {"task_id": task_id, "from": pending, "to": to_status,
+                    "approved": to_status == approved}
+
+        # ── 轮询模式（显式）────────────────────────────────────────────────
+        from user_platform.service_work_task import WorkTaskService
+
+        owner = str(self._owner) if self._owner else ""
+        service = WorkTaskService()
+        deadline = asyncio.get_event_loop().time() + timeout_s
+
+        async def _status() -> str:
+            try:
+                task = await service.get(user_id=owner, task_id=task_id)
+            except Exception:  # noqa: BLE001
+                return ""
+            return str(task.get("status") or "").lower() if task else ""
+
+        # 阶段一：等进入待审（agent 交出）。
+        while asyncio.get_event_loop().time() < deadline:
+            if await _status() == pending:
+                break
+            await asyncio.sleep(poll_interval_s)
+        else:
+            raise RuntimeError(f"wait_review node: task {task_id} 未在 {timeout_s}s 内进入 {pending!r}")
+
+        # 阶段二：等人推进（批准→approved / 打回→其它）。
+        while asyncio.get_event_loop().time() < deadline:
+            st = await _status()
+            if st and st != pending:
+                return {"task_id": task_id, "from": pending, "to": st, "approved": st == approved}
+            await asyncio.sleep(poll_interval_s)
+        raise RuntimeError(f"wait_review node: task {task_id} 在 {pending!r} 停留超时（无人推进）")
 
     # ── cache ─────────────────────────────────────────────────────────────────
 

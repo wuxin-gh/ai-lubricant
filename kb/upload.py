@@ -170,21 +170,19 @@ _PARSERS = {
 
 @router.post("/upload")
 async def upload_kb_doc(
-    kb_id: str = Form(..., description="知识库 UUID"),
+    project_id: str = Form(..., description="项目 UUID"),
     file: UploadFile = File(...),
-    title: Optional[str] = Form(None, description="文档标题（缺省用文件名/解析出的标题）"),
-    folder_id: Optional[str] = Form(None, description="归属目录 UUID（可选）"),
-    status: str = Form("published", description="文档状态 draft|published|archived（上传默认 published=人已审）"),
-    chunk_status: str = Form("confirmed", description="chunk 闸门 candidate|confirmed（上传默认 confirmed）"),
+    title: Optional[str] = Form(None, description="页面标题（缺省用文件名/解析出的标题）"),
+    status: str = Form("published", description="页面状态 draft|checking|published|archived（上传默认 published=人已审，直接生效）"),
     authorization: Optional[str] = Header(None),
 ) -> dict[str, Any]:
-    """上传一个文档 → 解析 → 写 ``mc_kb_doc`` + 分块入 ``mc_kb_chunk``。
+    """上传一个文档 → 解析 → 写 ``mc_wiki_doc`` + 分块入 ``mc_wiki_chunk``。
 
     返回 ``{doc_id, title, chunks, ingest_error?}``。embedding 未配置等摄入失败
-    **不回滚文档行**（人读面先落住），``ingest_error`` 带原因，配好后 ``kb.doc.update``
+    **不回滚页面行**（人读面先落住），``ingest_error`` 带原因，配好后 ``kb.doc.update``
     同文本重摄入即可。
     """
-    from .chat import _resolve_caller
+    from testing_platform.surface.chat import _resolve_caller
 
     await _resolve_caller(authorization)
 
@@ -212,16 +210,14 @@ async def upload_kb_doc(
 
     try:
         doc = await service.create_doc(
-            kb_id,
+            project_id,
             title=(title or parsed_title or _title_from_filename(file.filename)),
             text=text,
             content=content,
             status=status,
-            folder_id=folder_id,
-            chunk_status=chunk_status,
         )
     except LookupError as exc:
-        raise HTTPException(status_code=404, detail={"code": "kb_not_found", "message": str(exc)}) from None
+        raise HTTPException(status_code=404, detail={"code": "project_not_found", "message": str(exc)}) from None
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 —— 与能力面 422 口径一致

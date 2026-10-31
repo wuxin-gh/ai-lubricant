@@ -81,6 +81,7 @@ __all__ = [
     "is_waiting_on_human",
     "WorkTask",
     "create_tables_via_pg",
+    "ensure_work_task_code_unique_index",
 ]
 
 # --------------------------------------------------------------------------
@@ -111,11 +112,11 @@ BUILTIN_STATUSES: tuple[str, ...] = (
 
 #: 内置状态 → 中文标签。
 STATUS_LABELS: dict[str, str] = {
-    "backlog": "搁置",
+    "backlog": "待规划",
     "todo": "待办",
     "in_progress": "进行中",
-    "in_review": "待审核",
-    "blocked": "受阻",
+    "in_review": "审核中",
+    "blocked": "已阻塞",
     "done": "已完成",
     "cancelled": "已取消",
 }
@@ -332,6 +333,7 @@ class WorkTask(Model):
             ("assignee_type", "assignee_id"),
             ("version_id",),
         )
+        unique_together = (("user_id", "code"),)
 
 
 async def create_tables_via_pg() -> None:
@@ -346,3 +348,101 @@ async def create_tables_via_pg() -> None:
     async with PostgresClient.pool.acquire() as conn:
         for stmt in DDL:
             await conn.execute(stmt)
+
+
+async def ensure_work_task_code_unique_index(conn) -> list[str]:
+    """幂等补 ``(user_id, code)`` 唯一索引（仅存量表需要）。
+
+    Tortoise 的 ``generate_schemas`` 不会给已存在的表补 ``unique_together``；
+    存量库（表先于本索引落地）因此缺这条唯一约束。本函数补一个与 DDL 元组里
+    同名（``uq_work_task_code``）的唯一索引，全 ``IF NOT EXISTS`` 幂等，返回
+    本次真正执行的语句（空列表 = 索引已存在）。先探测是否已有等效唯一约束
+    （避免与 Tortoise 在**新库**自动建的 ``uid_*`` 约束重复），PG / SQLite
+    双方言，失败不抛（由调用方决定是否阻断 boot，同 ``ensure_version_columns``
+    的纪律）。
+    """
+    created: list[str] = []
+
+    # 1) 表还不存在 / 连接不可用时：什么都不做（建表由 ORM 负责）。
+    try:
+        tables = await conn.execute_query_dict(
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'mc_work_task'"
+        )
+        if not tables:
+            return created
+    except Exception:  # noqa: BLE001 — SQLite 没有 information_schema
+        try:
+            tables = await conn.execute_query_dict(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mc_work_task'"
+            )
+            if not tables:
+                return created
+        except Exception:  # noqa: BLE001
+            return created
+
+    # 2) 已存在带 (user_id, code) 两列的唯一索引/约束 → 跳过（新库走 unique_together）。
+    if await _unique_code_constraint_exists(conn):
+        return created
+
+    stmt = (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_work_task_code "
+        "ON mc_work_task(user_id, code)"
+    )
+    await conn.execute_script(stmt)
+    created.append(stmt)
+    return created
+
+
+async def _unique_code_constraint_exists(conn) -> bool:
+    """是否存在覆盖 ``(user_id, code)`` 的唯一索引/约束（跨库探测）。"""
+    wanted = {"user_id", "code"}
+    try:
+        # PG：包住两列的唯一约束。
+        rows = await conn.execute_query_dict(
+            "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint "
+            "WHERE conrelid = to_regclass('mc_work_task') AND contype = 'u'"
+        )
+        for row in rows:
+            if _cols_covered((row.get("def") or "").lower(), wanted):
+                return True
+        # PG：裸唯一索引（DDL 路径）。
+        rows = await conn.execute_query_dict(
+            "SELECT indexdef AS def FROM pg_indexes "
+            "WHERE tablename = 'mc_work_task' AND indexdef ILIKE 'CREATE UNIQUE INDEX%'"
+        )
+        for row in rows:
+            if _cols_covered((row.get("def") or "").lower(), wanted):
+                return True
+        return False
+    except Exception:  # noqa: BLE001 — SQLite 没有 pg_* 目录
+        pass
+
+    # SQLite：走 PRAGMA index_list / index_info（auto-index 无 name，靠 PRAGMA 反查）。
+    try:
+        idx_rows = await conn.execute_query_dict(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='mc_work_task'"
+        )
+        index_names = [r["name"] for r in idx_rows if r.get("name")]
+        for name in index_names:
+            cols = await conn.execute_query_dict(f"PRAGMA index_info('{name}')")
+            colsnames = {c.get("name") for c in cols}
+            if wanted <= colsnames:
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _cols_covered(defn: str, wanted: set[str]) -> bool:
+    """从索引/约束定义文本里粗提取字段名，判断是否覆盖 ``wanted``。
+
+    只做保守判断：wanted 里的每个字段都出现在定义体里即视为覆盖（不精确解析
+    表达式，但足以识别 Tortoise / DDL 生成的这两种固定形状）。
+    """
+    if not defn:
+        return False
+    body = defn.split("(", 1)[-1]
+    missing = [c for c in wanted if c not in body]
+    # 排除那些只是字符子串（如 idx_work_task_user 含 user_id 但没 code）——
+    # 上面要求两列都出现，且定义里含有 UNIQUE 语义（由调用方已限定）。
+    return not missing

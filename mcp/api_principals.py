@@ -22,6 +22,30 @@ router = APIRouter(prefix="/mcp", tags=["mcp"])
 _RESERVED_SERVICE_NAMES = frozenset({"marketplace-status"})
 
 
+def _service_tools_for_grants(service_name: str) -> list[dict]:
+    """从运行期 registry 投影授权编辑器需要的方法目录（name/description/kind）。
+
+    未加载的服务返回空（runtime 尚未 restore 时 options 仍可列服务，只是暂不渲染
+    方法区）。不把 params schema 下发给授权界面——界面只需决定能不能调，不负责调用。
+    """
+    try:
+        from mcp_runtime.registry import registry
+
+        plugin = registry.get(service_name)
+    except Exception:  # noqa: BLE001 — registry 启动期不可用时退化为空目录
+        plugin = None
+    if plugin is None:
+        return []
+    return [
+        {
+            "name": t.name,
+            "description": t.description or "",
+            "kind": getattr(t, "kind", "read"),
+        }
+        for t in plugin.tools
+    ]
+
+
 async def _reject_reserved_grants(service_ids: list[int]) -> None:
     if not service_ids:
         return
@@ -225,6 +249,11 @@ async def list_user_authorization_options(authorization: str | None = Header(Non
             "description": item.get("description") or "",
             "tool_count": item.get("tool_count") or 0,
             "transport": item.get("transport") or "",
+            # 服务名 + 方法清单（含 kind）——授权编辑器的「方法区」据此按 read/write/
+            # execute 分组渲染单个方法授权。方法由插件运行期提供，DB 无目录，故从
+            # registry 取（未加载则空列表，前端不渲染方法区）。
+            "service_name": item.get("name"),
+            "tools": _service_tools_for_grants(item.get("name") or ""),
             "children": [],
         }
         for item in services if item.get("enabled", True)

@@ -55,7 +55,20 @@ from typing import Any, Protocol
 # Step kinds. Each kind maps to one executor; the engine only knows the
 # minimum required params (for static validation) and treats the rest as an
 # opaque, context-resolved param bag.
-NODE_KINDS = ("code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select", "task")
+NODE_KINDS = (
+    "code_run", "file_read", "file_write", "web", "run_mcp", "run_session", "cache", "http", "select",
+    # 基础操作（上） / 平台级节点（下，docs/refactor/03-workflow.md）：
+    "task",
+    "assign_agent",     # 选 agent/环境 + 建会话派活
+    "publish_wiki",     # 上游产出发布成知识库页面
+    "search_kb",        # 检索知识库，命中片段供下游用
+    "notify",           # 发通知 / 进收件箱
+    "create_subtask",   # 建子任务 fan-out
+    "transition_task",  # 推进关联任务状态
+    "wait_condition",   # 等条件（子任务全完成 / 任务到某状态 / 时间到）——唤醒底层
+    "wait_review",      # 人工审批门（等任务进 in_review 等人确认）
+    "dispatch_task",    # 系统工作流专用：为已存在的 WorkTask 分派（agent/squad/member）
+)
 # The only cache keys a workflow may touch start with this prefix (the remark
 # in the editor states it; the store layer enforces it again at run time).
 CACHE_KEY_PREFIX = "wf:"
@@ -375,6 +388,16 @@ _KIND_MIN_PARAMS: dict[str, tuple[str, ...]] = {
     "http": ("url",),
     "select": (),
     "task": ("title", "assignee_type", "assignee_id"),  # WorkTask 建单三要素；type 列待任务层补齐后再入必填
+    # 平台级节点（docs/refactor/03-workflow.md）：最小参数，其余可选。
+    "assign_agent": ("content",),
+    "publish_wiki": ("project_id", "title", "text"),
+    "search_kb": ("project_id", "query"),
+    "notify": ("title",),
+    "create_subtask": ("parent_task_id", "title"),
+    "transition_task": ("task_id", "to_status"),
+    "wait_condition": ("condition",),
+    "wait_review": ("task_id",),
+    "dispatch_task": ("task_id",),
 }
 
 # A web step driving `fill_credential` names its credential kind via
@@ -389,6 +412,12 @@ _TASK_ASSIGNEE_TYPES = ("member", "agent", "squad")
 _TASK_WAIT_STATUSES = ("in_progress", "in_review", "done", "cancelled")
 # http 步骤允许的方法（大写）。
 _HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+# 平台级节点（assign_agent / wait_condition 等）的取值域。
+_TASK_ALL_STATUSES = ("backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled")
+_WAIT_CONDITIONS = ("task_status", "all_subtasks_done", "time",
+                    # 等任务**离开当前状态**（system 工作流的「任意状态变化」等待；
+                    # interrupt 载荷用扫描器已支持的 task_review_leave 判据）
+                    "task_state_change")
 
 
 def _param_text(node: dict) -> str:
@@ -1062,6 +1091,38 @@ def validate_def(defn: dict, *, allow_empty: bool = False) -> None:
                 raise WorkflowDefError(
                     f"node {nid}: task wait_for must be one of {list(_TASK_WAIT_STATUSES)} (or empty)"
                 )
+        if kind == "assign_agent":
+            # 平台级：选 agent/环境建会话派活（assignee_type 同 task 口径）。
+            at = str(node.get("assignee_type") or "").strip().lower()
+            if at and at not in _TASK_ASSIGNEE_TYPES:
+                raise WorkflowDefError(
+                    f"node {nid}: assign_agent assignee_type must be one of {list(_TASK_ASSIGNEE_TYPES)} (or empty)"
+                )
+        if kind == "transition_task":
+            to_status = str(node.get("to_status") or "").strip().lower()
+            if to_status not in _TASK_ALL_STATUSES:
+                raise WorkflowDefError(
+                    f"node {nid}: transition_task to_status must be one of {list(_TASK_ALL_STATUSES)}"
+                )
+        if kind == "wait_condition":
+            cond = str(node.get("condition") or "").strip().lower()
+            if cond not in _WAIT_CONDITIONS:
+                raise WorkflowDefError(
+                    f"node {nid}: wait_condition condition must be one of {list(_WAIT_CONDITIONS)}"
+                )
+            # task_status 条件必须带目标状态；time 条件必须带 seconds。
+            if cond == "task_status":
+                target = str(node.get("target_status") or "").strip().lower()
+                if target not in _TASK_ALL_STATUSES:
+                    raise WorkflowDefError(
+                        f"node {nid}: wait_condition task_status needs target_status in {list(_TASK_ALL_STATUSES)}"
+                    )
+            if cond == "time" and not node.get("seconds"):
+                raise WorkflowDefError(f"node {nid}: wait_condition time needs seconds")
+            # task_state_change：等任务离开当前状态（系统工作流的通用等待），
+            # 必须带 task_id（与 task_status 同口径）。
+            if cond == "task_state_change" and not str(node.get("task_id") or "").strip():
+                raise WorkflowDefError(f"node {nid}: wait_condition task_state_change needs task_id")
 
     # 数据准备元素根名（$<as>）：有 prepare 段时它是合法引用根——fanout/iterate
     # 每遍把该名字绑到当前元素（engine 的 vars 通道），引用校验放行。
@@ -1150,6 +1211,16 @@ class NodeExecutors(Protocol):
     async def run_http(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_select(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
     async def run_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    # 平台级节点（docs/refactor/03-workflow.md）
+    async def run_assign_agent(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_publish_wiki(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_search_kb(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_notify(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_create_subtask(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_transition_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_wait_condition(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_wait_review(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
+    async def run_dispatch_task(self, node: dict, ctx: WorkflowContext, params: dict) -> Any: ...
 
 
 @dataclass

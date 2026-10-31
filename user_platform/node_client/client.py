@@ -1,17 +1,21 @@
-"""Remote-only node control client (data service side).
+"""Node control client (data service side).
 
-The data service never hosts the node control plane. Every call here dials the
-separate control process over the existing Connect unary-over-HTTP contract
-(``POST {base}/agentcompose.v2.NodeService/{Method}`` with camelCase JSON, proto
-enum names, ``Connect-Protocol-Version: 1``, and a Bearer token). Control-plane
-address / token / timeout come from ``agent_compose_base_url`` /
-``node_control_token`` / ``agent_compose_timeout``.
+Since D1 the node control plane runs **inside this process** (main's lifespan
+calls ``node_server.wiring.startup(app)``), so the default path is an
+**in-process direct call**: :meth:`NodeClient._rpc` dispatches straight to
+``node_server.unary_api.dispatch_unary`` — no socket, no port, no token, no
+``AGENT_COMPOSE_BASE_URL`` to configure. Same gateway, same event loop.
 
-Method names / args / return shapes are byte-compatible with the retired
-in-process ``LocalNodeClient`` so every data-side caller works unchanged. When
-the base url / token are unset, calls raise :class:`NodeServerUnavailable`
-rather than degrading silently — the data process must never host the control
-plane itself.
+Only when the control plane is NOT hosted here (split-process deployments,
+``node_server_enabled=false``) does it fall back to the Connect unary-over-HTTP
+contract (``POST {base}/agentcompose.v2.NodeService/{Method}`` with camelCase
+JSON, proto enum names, ``Connect-Protocol-Version: 1``, and a Bearer token),
+addressed by ``agent_compose_base_url`` / ``node_control_token``.
+
+Method names / args / return shapes are byte-compatible across both paths, so
+every data-side caller works unchanged. When neither an in-process service nor
+remote config is available, calls raise :class:`NodeServerUnavailable` rather
+than degrading silently.
 """
 from __future__ import annotations
 
@@ -48,7 +52,14 @@ NODE_HOST_EXEC_SLACK = 60.0
 
 
 class NodeClient:
-    """Async facade that dials the control process over Connect unary HTTP."""
+    """Async facade for the node control plane.
+
+    Default path: **in-process** — when the control plane is mounted in this
+    process (the normal D1 topology), calls dispatch straight to
+    ``node_server.unary_api.dispatch_unary`` with no network hop. Falls back to
+    Connect unary HTTP only when ``AGENT_COMPOSE_BASE_URL`` is explicitly set
+    (split-process / remote control plane).
+    """
 
     @property
     def _base_url(self) -> str:
@@ -68,18 +79,36 @@ class NodeClient:
 
         return max(1, settings.agent_compose_timeout)
 
+    def _in_process_service(self):
+        """Return the live in-process NodeService, or None if not mounted here.
+
+        D1 merged the control plane into main; ``node_server.wiring.get_service``
+        holds the singleton built in main's lifespan. When it is present we skip
+        the network entirely. A None here means either the control plane is
+        disabled (``node_server_enabled=false``) or this process is a pure data
+        deployment that dials a remote control plane over HTTP.
+        """
+        try:
+            from node_server.wiring import get_service
+        except Exception:  # noqa: BLE001 - node_server not importable in this context
+            return None
+        return get_service()
+
     @property
     def enabled(self) -> bool:
-        """True when a control base url + token are configured.
+        """True when control is reachable — in-process OR via configured remote.
 
-        Actual reachability of the control process is only checked on a call.
+        The in-process path is the normal D1 topology (no config needed). The
+        remote path requires an explicit ``AGENT_COMPOSE_BASE_URL`` + token; it
+        exists for split-process deployments where the control plane is not
+        mounted in this process.
         """
-        return bool(self._base_url and self._token)
+        return self._in_process_service() is not None or bool(self._base_url and self._token)
 
     def _require_remote(self) -> None:
         if not self._base_url or not self._token:
             raise NodeServerUnavailable(
-                "未配置控制面 agent_compose_base_url/token，无法连接节点控制服务"
+                "节点控制面未启用：本进程未挂载控制面，且未配置 agent_compose_base_url/token"
             )
 
     def _headers(self) -> dict[str, str]:
@@ -92,16 +121,34 @@ class NodeClient:
     async def _rpc(
         self, method: str, msg: dict | None = None, *, timeout: float | None = None
     ) -> dict[str, Any]:
-        """Call the control process using the Connect unary contract.
+        """Call one NodeService unary method.
 
-        Transport failures become ``NodeServerUnavailable`` so existing route
-        guards map them to a bounded 503 and node listings degrade safely.
-        Connect error envelopes preserve their domain code as ``RPCError``.
+        In-process (default): dispatch straight to the live NodeService — no
+        socket, no port, no token. The control plane's own ``asyncio.wait_for``
+        budgets own the timeout for every long op (host_exec / upgrade / install
+        ack windows), so no outer ``timeout`` is needed here.
 
-        ``timeout`` overrides the global ``agent_compose_timeout`` for calls
-        that legitimately run long (node-side installs wait for an ack that
-        only arrives after the node finishes downloading/extracting).
+        Remote fallback (split-process): dial the Connect unary HTTP contract
+        when an explicit ``AGENT_COMPOSE_BASE_URL`` is configured and the
+        in-process service is unavailable. Transport failures become
+        ``NodeServerUnavailable``; Connect error envelopes preserve their domain
+        code as ``RPCError``.
         """
+        # In-process fast path: same process, same loop, no network.
+        service = self._in_process_service()
+        if service is not None:
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.unary_api import dispatch_unary
+
+            try:
+                return await dispatch_unary(service, method, msg or {})
+            except _SvcRPCError as exc:
+                # node_server.service.RPCError carries the same (code, message)
+                # shape as the data-side RPCError; re-raise as the data-side
+                # type so callers catch one thing.
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+
+        # Remote fallback: explicit config points at a separate control process.
         self._require_remote()
         import aiohttp
 
@@ -238,6 +285,10 @@ class NodeClient:
 
     async def move_node(self, node_id: str, manager_node_id: str) -> dict[str, Any]:
         resp = await self._rpc("MoveNode", {"nodeId": node_id, "managerNodeId": manager_node_id})
+        return normalize_node_info(resp.get("node") or {})
+
+    async def rename_node(self, node_id: str, name: str) -> dict[str, Any]:
+        resp = await self._rpc("RenameNode", {"nodeId": node_id, "name": name})
         return normalize_node_info(resp.get("node") or {})
 
     async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
@@ -719,13 +770,24 @@ class NodeClient:
     async def follow_session_events(self, session_id: str):
         """Stream a session's live events as decoded JSON dicts.
 
-        Consumes the control plane's ``FollowNodeSessionJSON`` NDJSON stream
-        (one JSON object per line) and yields one dict per event so callers
-        (the browser SSE bridge) never see protobuf. Each dict has a ``kind``
-        of ``output`` / ``structured`` / ``result``. The generator ends after
-        a ``result`` event or when the upstream stream closes.
+        In-process (default): consumes the control plane's session sink directly
+        (``node_server.stream_follow_json._stream_node_session``) — no network.
+        Split-process fallback: the ``FollowNodeSessionJSON`` NDJSON stream over
+        HTTP. Each dict has a ``kind`` of ``output`` / ``structured`` / ``result``.
+        The generator ends after a ``result`` event or when the stream closes.
         """
-        self._require_remote()
+        service = self._in_process_service()
+        if service is not None:
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.stream_follow_json import _stream_node_session
+
+            try:
+                async for decoded in _stream_node_session(service, session_id):
+                    yield decoded
+            except _SvcRPCError as exc:
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+            return
+
         import aiohttp
 
         url = f"{self._base_url}/agentcompose.v2.NodeService/FollowNodeSessionJSON"
@@ -839,17 +901,31 @@ class NodeClient:
     async def follow_tool_run_events(self, node_id: str, run_id: str):
         """Stream a tool run's live events as decoded dicts.
 
-        Consumes the control plane's ``FollowToolRunJSON`` NDJSON stream (one
-        JSON object per line) and yields one dict per event:
-        ``{kind: "stdout"|"stderr"|"exited", data: bytes, exit_code: int,
-        error: str, revision: int, pid: int}``. ``data`` arrives base64-encoded
-        (JSON cannot carry raw bytes) and is decoded back here so consumers see
-        the same bytes the node produced. The generator ends after an
-        ``exited`` event or when the upstream stream closes. Used by the tunnel
-        manager to capture cloudflared's trycloudflare domain from the
-        client's stdout.
+        In-process (default): consumes the control plane's tool-run sink directly
+        (``node_server.stream_follow_json._stream_tool_run``) — no network.
+        Split-process fallback: the ``FollowToolRunJSON`` NDJSON stream over HTTP.
+        Each dict is ``{kind: "stdout"|"stderr"|"exited", data: bytes, exit_code:
+        int, error: str, revision: int, pid: int}``; ``data`` is base64 on the
+        wire and decoded back to bytes. The generator ends after an ``exited``
+        event or when the stream closes. Used by the tunnel manager to capture
+        cloudflared's trycloudflare domain from the client's stdout.
         """
-        self._require_remote()
+        service = self._in_process_service()
+        if service is not None:
+            import base64
+
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.stream_follow_json import _stream_tool_run
+
+            try:
+                async for decoded in _stream_tool_run(service, node_id, run_id):
+                    decoded = dict(decoded)
+                    decoded["data"] = base64.b64decode(decoded.get("data") or "")
+                    yield decoded
+            except _SvcRPCError as exc:
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+            return
+
         import base64
 
         import aiohttp

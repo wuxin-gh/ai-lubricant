@@ -370,7 +370,7 @@ async def _run_cdp_conversation_turn(
             from agent.agent_main import GenericAgent
             from agent.agent_loop import agent_runner_loop, BaseHandler as _BH
 
-            agent_system_prompt = agent.get("system_prompt") or ""
+            agent_system_prompt = agent.get("instructions") or ""
             # Agent LLM 只走网关。配置注入（Phase 2.1）：agent 行已由 _require_client_agent
             # 读过（SELECT *），传 agent_row 让 _ensure_config 直接派生 config（含
             # main_api_key_id/main_model），不再每轮重复 SELECT。owner/网关列齐全。
@@ -953,7 +953,7 @@ async def client_send_message(
             chat_settings["reasoning_effort"] = turn_effort
         conv = await conversation_store.create_conversation(
             title=f"CDP:{request.title or request.url or '网页对话'}"[:60],
-            system_prompt=scene_context.append_prompt(agent.get("system_prompt"), scene),
+            system_prompt=scene_context.append_prompt(agent.get("instructions"), scene),
             model=turn_model or agent.get("model") or "",
             agent_id=request.agent_id,
             chat_settings=chat_settings,
@@ -1472,7 +1472,7 @@ async def client_create_conversation(
     })
     conv = await conversation_store.create_conversation(
         title=f"CDP:{request.title or '新对话'}"[:60],
-        system_prompt=scene_context.append_prompt(agent.get("system_prompt"), scene),
+        system_prompt=scene_context.append_prompt(agent.get("instructions"), scene),
         model=agent.get("model") or "",
         agent_id=request.agent_id,
         chat_settings=scene_context.persist(scene),
@@ -1596,10 +1596,6 @@ async def client_upload_conversation_attachment(
         from db import PostgresClient
 
         workspace_root = str(agent_root(int(agent_id)))
-        agent_row = await PostgresClient.get_agent(agent_id)
-        explicit = str((agent_row or {}).get("workspace_root") or "").strip()
-        if explicit and explicit != "agent/workspace":
-            workspace_root = explicit
     else:
         workspace_root = "agent/workspace"
 

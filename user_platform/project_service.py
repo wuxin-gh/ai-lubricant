@@ -153,6 +153,9 @@ async def _enrich_project_rows(rows: list[dict]) -> list[dict]:
 
 _PRIVILEGED_ROLES = {"admin"}
 _WRITE_ROLES = {"read_write"}
+# 成员角色层级（三档）：owner（创建者）> read_write（管理者）> read_only（成员）。
+# 成员管理权限判定按 rank 严格比较——操作者必须高于目标。
+_ROLE_RANK = {"owner": 3, "read_write": 2, "read_only": 1}
 
 ISSUE_TYPES = ("requirement", "bug")
 
@@ -547,7 +550,12 @@ class ProjectService:
         return (role or "") in _PRIVILEGED_ROLES
 
     async def _access_role(self, project: Project, user_id: str, role: str | None) -> str | None:
-        """Return effective access: 'owner' | 'read_write' | 'read_only' | None."""
+        """Return effective access: 'owner' | 'read_write' | 'read_only' | None.
+
+        创建者（owner）由两处来源认定：``Project.user_id`` 直比（历史口径/防御），
+        以及成员表里 role == 'owner' 的行（新口径——创建者自动入成员表）。
+        这样即便转嫁后 user_id 与成员表 owner 行短暂不一致，任何一方都能拿到 owner。
+        """
         if self._is_privileged(role) or str(project.user_id) == str(user_id):
             return "owner"
         # 团队共享：同 team 成员视作 read_write（仍不可删除/管授权，那些仅 owner）。
@@ -1121,6 +1129,13 @@ class ProjectService:
             is_team_shared=bool(req.get("is_team_shared")),
             team_id=team_id,
         )
+        # 创建者自动成为成员（role=owner）——新项目补全协作者表。
+        await ProjectCollaborator.create(
+            id=uuid.uuid4(),
+            project_id=project.id,
+            user_id=uuid.UUID(user_id),
+            role="owner",
+        )
         return _project_dict(project)
 
     async def update_project(
@@ -1134,11 +1149,16 @@ class ProjectService:
             if field in req:
                 setattr(project, field, req[field])
                 changed.append(field)
+        # 项目级 git 身份绑定（D8/F6 项目设置页）：解绑传 None。
+        if "git_identity_id" in req:
+            project.git_identity_id = _maybe_uuid(req["git_identity_id"])
+            changed.append("git_identity_id")
         if "env_variables" in req:
             project.env_variables = req["env_variables"]
             changed.append("env_variables")
-        # 团队共享开关：仅 owner 可改（access 已校验为 owner/read_write；这里再收紧到 owner）
-        if "is_team_shared" in req and access == "owner":
+        # 团队共享开关：owner/admin 均可改（除成员管理外权限等价——is_team_shared
+        # 是项目配置不是成员管理）。
+        if "is_team_shared" in req:
             project.is_team_shared = bool(req["is_team_shared"])
             changed.append("is_team_shared")
         if not changed:
@@ -1176,15 +1196,32 @@ class ProjectService:
     async def add_collaborator(
         self, user_id: str, project_id: str, target_user_id: str, collab_role: str, *, role: str | None = None
     ) -> dict | None:
+        """添加成员或修改其角色（upsert）。
+
+        权限：操作者 rank ≥ read_write（创建者/管理者都可加人）；
+        修改已有成员角色时，操作者 rank 必须严格大于目标 rank——
+        故管理者不能降级创建者，创建者可降级管理者。
+        创建者（owner 行）的角色不可被任何人修改（转嫁走 transfer_ownership）。
+        """
         project, access = await self._get_accessible_project(project_id, user_id, role)
-        if project is None or access != "owner":
+        if project is None or access not in ("owner", "read_write"):
             return None
         target = _maybe_uuid(target_user_id)
         if target is None:
             raise ValueError("invalid_user_id")
-        collab_role = collab_role if collab_role in ("read_only", "read_write") else "read_only"
+        collab_role = collab_role if collab_role in ("read_only", "read_write", "owner") else "read_only"
+        # 成员管理不允许直接把人设成 owner——创建者身份只能经 transfer_ownership 转嫁。
+        if collab_role == "owner":
+            raise ValueError("cannot_assign_owner")
         existing = await ProjectCollaborator.get_or_none(project_id=project.id, user_id=target)
         if existing:
+            # 创建者行不可改角色（含不可被降级）。
+            if existing.role == "owner":
+                raise ValueError("cannot_modify_creator")
+            operator_rank = _ROLE_RANK.get(access, 0)
+            target_rank = _ROLE_RANK.get(existing.role, 0)
+            if operator_rank <= target_rank:
+                return None
             existing.role = collab_role
             await existing.save(update_fields=["role", "updated_at"])
             return _collaborator_dict(existing)
@@ -1196,14 +1233,64 @@ class ProjectService:
     async def remove_collaborator(
         self, user_id: str, project_id: str, target_user_id: str, *, role: str | None = None
     ) -> bool:
+        """移除成员。
+
+        权限：操作者 rank 必须严格大于目标 rank（创建者可踢管理者/成员，
+        管理者只能踢成员）；创建者行不可删除（须先转嫁身份）。
+        """
         project, access = await self._get_accessible_project(project_id, user_id, role)
-        if project is None or access != "owner":
+        if project is None or access not in ("owner", "read_write"):
             return False
         target = _maybe_uuid(target_user_id)
         if target is None:
             return False
-        deleted = await ProjectCollaborator.filter(project_id=project.id, user_id=target).delete()
-        return deleted > 0
+        row = await ProjectCollaborator.get_or_none(project_id=project.id, user_id=target)
+        if row is None:
+            return False
+        if row.role == "owner":
+            return False
+        operator_rank = _ROLE_RANK.get(access, 0)
+        target_rank = _ROLE_RANK.get(row.role, 0)
+        if operator_rank <= target_rank:
+            return False
+        await row.delete()
+        return True
+
+    async def transfer_ownership(
+        self, user_id: str, project_id: str, target_user_id: str, *, role: str | None = None
+    ) -> bool:
+        """把创建者身份转嫁给项目内已有成员。
+
+        仅当前创建者可调（或平台特权角色）。目标必须在成员表中，且不能是自己。
+        效果：``Project.user_id`` 改为目标；目标成员行 role → owner；
+        原创建者的成员行降为 read_write（保留管理者权限，可继续协作）。
+        """
+        project, access = await self._get_accessible_project(project_id, user_id, role)
+        if project is None or access != "owner":
+            return False
+        # 只有创建者本人（或平台特权）能转嫁——access == 'owner' 已含特权口径，
+        # 但团队共享不会给到 owner，故此处语义即创建者。
+        target = _maybe_uuid(target_user_id)
+        if target is None or str(target) == str(project.user_id):
+            return False
+        target_row = await ProjectCollaborator.get_or_none(
+            project_id=project.id, user_id=target
+        )
+        if target_row is None:
+            # 转嫁目标必须是已在项目内的成员。
+            return False
+        old_owner = project.user_id
+        project.user_id = target
+        await project.save(update_fields=["user_id", "updated_at"])
+        target_row.role = "owner"
+        await target_row.save(update_fields=["role", "updated_at"])
+        old_row = await ProjectCollaborator.get_or_none(
+            project_id=project.id, user_id=old_owner
+        )
+        if old_row is not None and str(old_owner) != str(target):
+            old_row.role = "read_write"
+            await old_row.save(update_fields=["role", "updated_at"])
+        return True
 
     # ---- Associations -------------------------------------------------------
     async def _resolve_repo_context_for(
@@ -1294,13 +1381,13 @@ class ProjectService:
         *,
         role: str | None = None,
     ) -> dict | None:
-        """Create the directed association A → B. Owner-only on A.
+        """Create the directed association A → B. Owner/admin on A.
 
         Self-association is rejected. A duplicate (same source+target) updates
         the relation/subdir rather than erroring (idempotent upsert).
         """
         project, access = await self._get_accessible_project(project_id, user_id, role)
-        if project is None or access != "owner":
+        if project is None or access not in ("owner", "read_write"):
             return None
         target_uuid = _maybe_uuid(target_project_id)
         if target_uuid is None:
@@ -1334,9 +1421,9 @@ class ProjectService:
     async def remove_association(
         self, user_id: str, project_id: str, target_project_id: str, *, role: str | None = None
     ) -> bool:
-        """Remove the association A → B. Owner-only on A."""
+        """Remove the association A → B. Owner/admin on A."""
         project, access = await self._get_accessible_project(project_id, user_id, role)
-        if project is None or access != "owner":
+        if project is None or access not in ("owner", "read_write"):
             return False
         target_uuid = _maybe_uuid(target_project_id)
         if target_uuid is None:

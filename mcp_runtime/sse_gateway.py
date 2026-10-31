@@ -255,18 +255,90 @@ async def _check_service_auth(service_name: str, token: str) -> None:
     raise HTTPException(403, "token 未被授权访问该 MCP 服务")
 
 
-def _tools_for_service(service_name: str) -> list[dict]:
+def _tools_for_service(service_name: str, allowed: "Callable[[str, str], bool] | None" = None) -> list[dict]:
     plugin = registry.get(service_name)
     if not plugin:
         raise KeyError(service_name)
-    return [
-        {
-            "name": t.name,
-            "description": t.description or f"MCP tool {t.name}",
-            "inputSchema": t.params or {"type": "object", "properties": {}},
-        }
-        for t in plugin.tools
-    ]
+    out: list[dict] = []
+    for t in plugin.tools:
+        # allowed=None → 不做方法级过滤（resource token / editor user token / session builtin）。
+        # 否则按 read/write/execute + principal 的 tool/tool_kind grant 收窄。
+        if allowed is not None and not allowed(t.name, getattr(t, "kind", "read")):
+            continue
+        out.append(
+            {
+                "name": t.name,
+                "description": t.description or f"MCP tool {t.name}",
+                "inputSchema": t.params or {"type": "object", "properties": {}},
+            }
+        )
+    return out
+
+
+async def _resolve_grant_principal_id(token: str) -> int | None:
+    """把 token 解析到 mcp_grants 主体的 principal id（方法级授权判权用）。
+
+    - principal kind：target.id 即 principal。
+    - identity kind：agent/task → 其绑定 principal（与 _check_service_auth 同源反查）。
+    - 其余（resource / editor user token / 无 principal 的 session builtin）→ None：
+      这些路径没有 mcp_grants 主体，方法级授权对它们无意义，不做过滤（放行全部工具，
+      对象级/实例级收窄由各插件 driver 负责）。
+    """
+    if not token:
+        return None
+    import builtin_tool_store
+    import mcp_plugin_store
+
+    resolved = await builtin_tool_store.resolve_token(token)
+    if not resolved:
+        return None
+    kind = resolved.get("kind")
+    if kind == "principal":
+        pid = (resolved.get("target") or {}).get("id")
+        return int(pid) if pid is not None else None
+    if kind == "identity":
+        meta = resolved.get("token") or {}
+        target_type = meta.get("target_type")
+        target_id = meta.get("target_id")
+        if target_type == "agent" and target_id and str(target_id).isdigit():
+            return await mcp_plugin_store.get_agent_mcp_principal_id(int(target_id))
+        if target_type == "task" and target_id:
+            from user_platform.task_service import Task
+            try:
+                task_row = await Task.filter(id=str(target_id)).first()
+            except Exception:  # noqa: BLE001
+                task_row = None
+            if task_row is not None:
+                pid = getattr(task_row, "mcp_user_id", None)
+                return int(pid) if pid is not None else None
+    return None
+
+
+async def _tool_grant_allowed(service_name: str, principal_id: int | None):
+    """返回 (tool_name, kind) -> bool 的授权谓词；principal_id 为 None → None（不过滤）。
+
+    语义（与 mcp_plugin_store 的 GRANT_TOOL_KEY/GRANT_TOOL_KIND_KEY 约定一致）：
+    - read：随服务授权放行（能连上服务即可读）。
+    - write/execute：需 '<service>:<tool>' 的 tool 行，或 '<service>:<kind>' 的 tool_kind 行。
+    """
+    if principal_id is None:
+        return None
+    import mcp_plugin_store
+
+    grants = await mcp_plugin_store.get_principal_tool_grants(principal_id)
+    tool_set = grants[mcp_plugin_store.GRANT_TOOL_KEY]
+    kind_set = grants[mcp_plugin_store.GRANT_TOOL_KIND_KEY]
+
+    def allowed(tool_name: str, kind: str) -> bool:
+        if kind == "read":
+            return True
+        if f"{service_name}:{tool_name}" in tool_set:
+            return True
+        if f"{service_name}:{kind}" in kind_set:
+            return True
+        return False
+
+    return allowed
 
 
 async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | None:
@@ -289,12 +361,27 @@ async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | No
         return _jsonrpc_result(req_id, {})
     if method == "tools/list":
         try:
-            return _jsonrpc_result(req_id, {"tools": _tools_for_service(service_name)})
+            # 方法级读写过滤：principal/identity token 才走授权谓词；其余放行全部。
+            pid = await _resolve_grant_principal_id(token)
+            allowed = await _tool_grant_allowed(service_name, pid)
+            return _jsonrpc_result(req_id, {"tools": _tools_for_service(service_name, allowed)})
         except KeyError:
             return _jsonrpc_error(req_id, -32004, f"service not loaded: {service_name}")
     if method == "tools/call":
         tool_name = params.get("name")
         args = params.get("arguments") or {}
+        # 不可绕过的一层：tools/list 过滤只是不让调用方看见，这里真正拦截。
+        pid = await _resolve_grant_principal_id(token)
+        allowed = await _tool_grant_allowed(service_name, pid)
+        if allowed is not None:
+            plugin = registry.get(service_name)
+            tool_def = plugin.find(tool_name) if plugin else None
+            if tool_def is not None and not allowed(tool_def.name, getattr(tool_def, "kind", "read")):
+                return _jsonrpc_error(
+                    req_id, -32603,
+                    f"permission_denied: 未授权调用 {service_name}/{tool_name}"
+                    f"（{getattr(tool_def, 'kind', 'read')} 类方法需 tool 或 tool_kind 授权）",
+                )
         # 把本次请求 token 注入 ContextVar，插件可读取用于隔离（cdp-bridge 会桥接）。
         tok = current_request_token.set(token)
         try:
@@ -305,9 +392,15 @@ async def _handle_rpc(service_name: str, payload: dict, token: str) -> dict | No
             current_request_token.reset(tok)
         if isinstance(result, dict) and "content" in result:
             content = result["content"]
+            call_result: dict[str, Any] = {"content": content}
+            if result.get("isError") is not None:
+                call_result["isError"] = bool(result.get("isError"))
+            if "structuredContent" in result:
+                call_result["structuredContent"] = result["structuredContent"]
         else:
             content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
-        return _jsonrpc_result(req_id, {"content": content})
+            call_result = {"content": content}
+        return _jsonrpc_result(req_id, call_result)
 
     return _jsonrpc_error(req_id, -32601, f"method not found: {method}")
 
@@ -1978,7 +2071,10 @@ async def _handle_proxy_frame(raw: str, websocket: WebSocket, adapter: "_ExtWsAd
             ids = await bp.list_owner_client_ids(owner) if owner else [client_id]
             grouped = await bp.list_profiles_for_client_ids(ids)
             # 附浏览器名（builtin_tool_resources.name），并标记哪台是本机。
-            name_by_id = await _cdp_client_names(ids)
+            # _cdp_client_names 是同步函数（读 driver 内存快照），不能 await——此前 await
+            # 一个返回的 dict 直接抛「object dict can't be used in 'await' expression」，
+            # 被下面 except 吞进 logger.debug，导致 browsers 恒为空 → 导入弹「没有其它浏览器」。
+            name_by_id = _cdp_client_names(ids)
             for cid in ids:
                 browsers.append({
                     "client_id": cid,

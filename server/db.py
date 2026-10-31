@@ -1124,8 +1124,8 @@ class PostgresClient:
                     name VARCHAR(100) NOT NULL UNIQUE,
                     display_name VARCHAR(200),
                     description TEXT DEFAULT '',
-                    api_key VARCHAR(500) NOT NULL,
-                    model VARCHAR(200) NOT NULL,
+                    api_key VARCHAR(500) NOT NULL DEFAULT '',
+                    model VARCHAR(200) NOT NULL DEFAULT '',
                     system_prompt TEXT DEFAULT '',
                     max_turns INT DEFAULT 200,
                     enabled BOOLEAN DEFAULT TRUE,
@@ -1144,6 +1144,11 @@ class PostgresClient:
                     updated_at TIMESTAMPTZ DEFAULT now()
                 )
             """)
+            # 收尾会删除旧字段；重复启动先补齐，兼容旧库并供本轮迁移使用。
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS api_key VARCHAR(500) NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS model VARCHAR(200) NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ALTER COLUMN api_key SET DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ALTER COLUMN model SET DEFAULT ''")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_enabled ON agents(enabled)")
             # mcp_user_id：把 agent 绑定到某个 MCP 用户（cdp-bridge 客户端）。
@@ -2183,6 +2188,8 @@ class PostgresClient:
             )
             # agent_id 已无消费方（工作流与 agent 解耦）：新装库没有该列，存量库删掉。
             await conn.execute("ALTER TABLE workflow_defs DROP COLUMN IF EXISTS agent_id")
+            # 工作流归属项目（用户拍板）：workflow 是项目下的资产，列表按项目筛。
+            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS project_id UUID")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS workflow_runs (
                     id BIGSERIAL PRIMARY KEY,
@@ -2312,11 +2319,8 @@ class PostgresClient:
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS compact_threshold REAL DEFAULT 0.8")
 
             # ── max_turns 默认收敛（80→200） ──
-            # 代码里默认值统一到 agent.config.DEFAULT_MAX_TURNS（200）。历史列默认是
-            # 80，CREATE TABLE IF NOT EXISTS 不会改已有库的列默认；这里把列默认提到
-            # 200，并把仍停在旧默认 80 的行迁到 200（用户显式配过其他值的行不动）。
-            await conn.execute("ALTER TABLE agents ALTER COLUMN max_turns SET DEFAULT 200")
-            await conn.execute("UPDATE agents SET max_turns = 200 WHERE max_turns = 80")
+            # 统一智能体后 max_turns 已移入 metadata（见下方阶段1 收敛），本列退役。
+            # 历史 80→200 的收敛在 metadata 回填里由默认值 DEFAULT_MAX_TURNS 承担。
 
             # ── Agent LLM 走网关秘钥（计费/限流/归属闭环） ──
             # 主/子 Agent 各自绑定一个网关 api_keys.id + 模型名，运行时经 dispatch_entry
@@ -2336,6 +2340,157 @@ class PostgresClient:
             # 回退主 Agent，行为与改动前一致。任务级 api_key_id/model 再覆盖这一层。
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS scheduled_api_key_id INTEGER")
             await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS scheduled_model VARCHAR(200)")
+
+            # ── 统一智能体（D6 收敛，阶段1：加法迁移，旧列暂留）────────────────
+            # 智能体 = 本体（node × provider/编辑器）+ 工作目录（派生，默认 worktree）
+            #          + 配置（身份/大脑/访问）+ metadata（部分编辑器专属属性）。
+            # 「内置 vs 自定义」不再是类型：provider='lubricant' 即内置（node_id=''）。
+            # env_id 仅保留为节点编辑器的运行时载体引用（任务派发链路仍按 env 走），
+            # 概念上环境已降为智能体的运行后端，不再是独立实体。
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS node_id VARCHAR(128) NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS provider VARCHAR(32) NOT NULL DEFAULT 'lubricant'")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS project_id UUID")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS env_id UUID")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS model_mapping JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS thinking VARCHAR(16) NOT NULL DEFAULT ''")
+            await conn.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_provider ON agents(provider)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_project ON agents(project_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_node ON agents(node_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_agents_env ON agents(env_id)")
+            # 存量 mc_task_environments → 每个非空 provider 环境生成一行 node 类型智能体
+            # （幂等：按 (user_id, node_id, provider, name) 去重）。lubricant 型环境回填到
+            # 该 owner 已存在的内置 agent 行的 env_id 上，不新增行。
+            # 旧环境表的 UUIDField 可能落为 CHAR(36)，两条回填均显式转 UUID。
+            # **整段包在「旧表存在」守卫里**：阶段2 合并结束时本迁移会 DROP 该表，
+            # 第二次启动起这些读旧表的语句必须整体跳过（否则 relation 不存在直接炸）。
+            _env_table_exists = await conn.fetchval(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema='public' AND table_name='mc_task_environments'"
+            )
+            if _env_table_exists:
+                await conn.execute("""
+                    UPDATE agents a
+                    SET env_id = e.id, node_id = e.node_id, project_id = e.project_id::text::uuid
+                    FROM mc_task_environments e
+                    WHERE a.provider = 'lubricant' AND a.env_id IS NULL
+                      AND e.provider = 'lubricant' AND e.user_id::text = a.user_id
+                """)
+                await conn.execute("""
+                    INSERT INTO agents (
+                        name, display_name, description, user_id, node_id, provider,
+                        project_id, env_id, instructions, enabled, metadata
+                    )
+                    SELECT e.name, e.name, COALESCE(e.description, ''), e.user_id::text,
+                           e.node_id, e.provider, e.project_id::text::uuid, e.id, '', e.enabled, '{}'::jsonb
+                    FROM mc_task_environments e
+                    WHERE COALESCE(e.provider, '') <> '' AND e.provider <> 'lubricant'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM agents a WHERE a.env_id = e.id
+                      )
+                """)
+
+            # ── 统一智能体（阶段1 收尾）：删除已被取代/废弃的旧列 ────────────
+            # instructions / thinking / metadata 已取代旧配置，不再从退役列回填。
+            # 旧列在此整体退役。subagent_*（key/model/map）由 runtime fallback 到主
+            # Agent；定时任务走 workflow（scheduled_* 无消费方）；team_id/is_team_shared
+            # 由 owner 的 mc_team_members 现算；workspace_root/allowed_roots 派生。
+            for _dropped in (
+                "api_key", "model", "llm_config_id",
+                "system_prompt", "max_turns",
+                "memory_enabled", "skill_auto_learn", "scheduler_enabled",
+                "workspace_root", "allowed_roots", "denied_patterns",
+                "guardian_enabled", "guardian_interval", "autonomous_enabled",
+                "thinking_enabled", "reasoning_effort",
+                "llm_retry_429", "approval_timeout_seconds",
+                "browser_code_run_enabled", "auto_compact", "compact_threshold",
+                "subagent_api_key_id", "subagent_model", "subagent_model_map",
+                "scheduled_api_key_id", "scheduled_model",
+                "team_id", "is_team_shared",
+            ):
+                await conn.execute(f"ALTER TABLE agents DROP COLUMN IF EXISTS {_dropped}")
+            await conn.execute("DROP INDEX IF EXISTS idx_agents_team")
+
+            # ── 统一智能体（阶段2 合并）：环境运行时列并入 agents ──────────────
+            # mc_task_environments 退役：环境 = 智能体的运行后端，不再是独立实体。
+            # **保留 env UUID 作为节点磁盘身份**（节点目录 envs/<uuid>/、任务
+            # config_snapshot.env_id 都按它寻址），所以 agents.env_id 列保留不解绑；
+            # 环境特有的运行时列一并搬进 agents（node_id/provider/project_id 已在阶段1
+            # 就位）。TaskEnvironment 模型随后改指 agents 表，读写环境即读写 agents 行。
+            for _env_col, _ddl in (
+                ("workspace_mode", "VARCHAR(16) DEFAULT 'shared'"),
+                ("external_path", "TEXT"),
+                ("isolated", "BOOLEAN DEFAULT TRUE"),
+                ("submodule_paths", "JSONB DEFAULT '[]'::jsonb"),
+                ("init_commands", "JSONB DEFAULT '[]'::jsonb"),
+                ("provision_state", "VARCHAR(16) DEFAULT 'ready'"),
+                ("provision_error", "TEXT"),
+                ("provisioned_at", "TIMESTAMPTZ"),
+                ("revision", "BIGINT DEFAULT 0"),
+                ("synced_revision", "BIGINT DEFAULT 0"),
+                ("last_synced_at", "TIMESTAMPTZ"),
+                ("last_sync_error", "TEXT"),
+                ("session_sync_interval", "INT"),
+            ):
+                await conn.execute(f"ALTER TABLE agents ADD COLUMN IF NOT EXISTS {_env_col} {_ddl}")
+            # 存量回填：agents.env_id → 环境行的运行时列（幂等：以环境行为准覆盖一次）。
+            # 类型对齐：环境的 submodule_paths/init_commands 落为 ``json``（Tortoise
+            # JSONField），agents 相列为 jsonb → 显式 ``::jsonb`` 转，否则
+            # ``COALESCE(json, jsonb)`` 报 "could not convert type jsonb to json"。
+            # 环境的 project_id 落为 CHAR（UUIDField），比较时两边都 ::text 归一。
+            # 同上一段：只在旧表存在时执行。
+            if _env_table_exists:
+                await conn.execute("""
+                    UPDATE agents a SET
+                        workspace_mode = COALESCE(e.workspace_mode, 'shared'),
+                        external_path = e.external_path,
+                        isolated = COALESCE(e.isolated, TRUE),
+                        submodule_paths = COALESCE(e.submodule_paths::jsonb, '[]'::jsonb),
+                        init_commands = COALESCE(e.init_commands::jsonb, '[]'::jsonb),
+                        provision_state = COALESCE(e.provision_state, 'ready'),
+                        provision_error = e.provision_error,
+                        provisioned_at = e.provisioned_at,
+                        revision = COALESCE(e.revision, 0),
+                        synced_revision = COALESCE(e.synced_revision, 0),
+                        last_synced_at = e.last_synced_at,
+                        last_sync_error = e.last_sync_error,
+                        session_sync_interval = e.session_sync_interval
+                    FROM mc_task_environments e
+                    WHERE a.env_id = e.id
+                """)
+                # 回填完毕，环境表退役：DROP。env UUID 已作为 agents.env_id 保留，
+                # 节点磁盘身份/git token/任务快照全部照旧（它们寻址的是 env UUID 值，
+                # 现在住在 agents 行上）。_migrate_environment_defaults 有 early-return，
+                # 表删后自动跳过。
+                await conn.execute("DROP TABLE IF EXISTS mc_task_environments")
+                logger.info("[agent] mc_task_environments 已并入 agents 并退役")
+            # agent_resource_bindings：阶段1 建的「智能体→资源」投影，已弃用
+            # （唯一读者改读真相源 mc_task_environment_resources）。无条件删。
+            await conn.execute("DROP TABLE IF EXISTS agent_resource_bindings")
+            # env_id = 节点运行时身份（节点目录 envs/<uuid>/、任务 config_snapshot.env_id、
+            # git 代理都按它寻址）。合并后它是 agents 的第二个身份：int id 给人看/UI 路由，
+            # env UUID 给节点用。给缺失行补 uuid，再设默认 + 非空 + 唯一。
+            await conn.execute(
+                "UPDATE agents SET env_id = gen_random_uuid() WHERE env_id IS NULL"
+            )
+            await conn.execute(
+                "ALTER TABLE agents ALTER COLUMN env_id SET DEFAULT gen_random_uuid()"
+            )
+            await conn.execute("ALTER TABLE agents ALTER COLUMN env_id SET NOT NULL")
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_env_unique ON agents(env_id)"
+            )
+            # 内置润滑态的新会话默认 worktree（用户口径：去掉 workspace_mode 选择，
+            # 新会话一律 worktree 跑）。
+            await conn.execute(
+                "ALTER TABLE agents ALTER COLUMN workspace_mode SET DEFAULT 'worktree'"
+            )
+            # 资源集真相源 = mc_task_environment_resources（按 env UUID 键，派发/同步
+            # 链路都吃它）。agent_resource_bindings 保留为「智能体 → 资源」的读投影
+            # （service_agent_unified 读它做能力 tab 聚合），从环境资源表按 env_id 对账
+            # 补齐（幂等）。
+            # 历史任务的 config_snapshot.env_id 存的就是环境 UUID（= agents.env_id），
+            # 派发反查路径不变；无需迁移快照。
 
             # ── agent_llm_role_mappings 表（Agent 场景/角色 -> LLM 模型库存） ──
             await conn.execute("""
@@ -2366,21 +2521,28 @@ class PostgresClient:
             """)
 
             # 从旧 agents.llm_config_id + agents.model 回填 main_agent 映射（幂等）
-            await conn.execute("""
-                INSERT INTO agent_llm_models(llm_config_id, model_name, display_name)
-                SELECT a.llm_config_id, a.model, a.model
-                FROM agents a
-                WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
-                ON CONFLICT (llm_config_id, model_name) DO NOTHING
-            """)
-            await conn.execute("""
-                INSERT INTO agent_llm_role_mappings(agent_id, role, llm_model_id)
-                SELECT a.id, 'main_agent', m.id
-                FROM agents a
-                JOIN agent_llm_models m ON m.llm_config_id = a.llm_config_id AND m.model_name = a.model
-                WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
-                ON CONFLICT (agent_id, role) DO NOTHING
-            """)
+            # 统一智能体后 llm_config_id/model 列已退役，且网关 Key 链路取代了
+            # agent_llm_* 体系；此回填只在旧库存在这些列时生效——用信息模式守卫。
+            _has_llm_cols = await conn.fetchval(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_name='agents' AND column_name IN ('llm_config_id','model')"
+            ) == 2
+            if _has_llm_cols:
+                await conn.execute("""
+                    INSERT INTO agent_llm_models(llm_config_id, model_name, display_name)
+                    SELECT a.llm_config_id, a.model, a.model
+                    FROM agents a
+                    WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
+                    ON CONFLICT (llm_config_id, model_name) DO NOTHING
+                """)
+                await conn.execute("""
+                    INSERT INTO agent_llm_role_mappings(agent_id, role, llm_model_id)
+                    SELECT a.id, 'main_agent', m.id
+                    FROM agents a
+                    JOIN agent_llm_models m ON m.llm_config_id = a.llm_config_id AND m.model_name = a.model
+                    WHERE a.llm_config_id IS NOT NULL AND COALESCE(a.model, '') <> ''
+                    ON CONFLICT (agent_id, role) DO NOTHING
+                """)
 
             # ── 现有表增加 agent_id 列（幂等迁移） ──
             # 使用 DO $$ 块确保只在列不存在时才添加
@@ -4151,14 +4313,24 @@ class PostgresClient:
             add("client_type ILIKE ${}", f"%{filters['client_type']}%")
         if filters.get("session_id"):
             add("session_id ILIKE ${}", f"%{filters['session_id']}%")
+        # 日志 ID 精确匹配；命中时跳过时间范围（按主键查单条不应被默认 24h 窗口挡住）。
+        log_id_val = None
+        if filters.get("log_id"):
+            try:
+                log_id_val = int(str(filters["log_id"]).strip())
+            except (TypeError, ValueError):
+                log_id_val = None
+        if log_id_val is not None:
+            add("id=${}", log_id_val)
+        else:
+            if filters.get("start_time"):
+                add("created_at >= to_timestamp(${})", filters["start_time"])
+            if filters.get("end_time"):
+                add("created_at <= to_timestamp(${})", filters["end_time"])
         if filters.get("editor_id"):
             add("editor_id=${}", filters["editor_id"])
         if filters.get("editor_session_id"):
             add("editor_session_id=${}", filters["editor_session_id"])
-        if filters.get("start_time"):
-            add("created_at >= to_timestamp(${})", filters["start_time"])
-        if filters.get("end_time"):
-            add("created_at <= to_timestamp(${})", filters["end_time"])
 
         where_sql = " WHERE " + " AND ".join(where) if where else ""
         count_args = args.copy()
@@ -9603,24 +9775,50 @@ class PostgresClient:
     async def list_agents_for_caller(
         cls, user_id: str | None, team_id: str | None = None, limit: int = 200
     ) -> list[dict]:
-        """列出调用者可见的 agent。
+        """列出调用者可见的 agent（统一智能体口径）。
 
         user_id=None 表示管理员（不过滤，看全部）；user_id 为字符串表示 C 端用户，
-        可见 = 自己创建的 + 团队共享（is_team_shared=true 且 team_id 匹配）。
-        不再有 user_id IS NULL 的「平台 Agent」隐式语义——每个 agent 都有 owner，
-        团队共享由显式 is_team_shared 表达。
+        可见 = 自己创建的 / entire_workspace / specific_people 命中 / 同团队（owner 的
+        团队经 mc_team_members 现算，agents 表不再存 team_id 快照）。
         """
         async with cls.pool.acquire() as conn:
             if user_id is None:
                 rows = await conn.fetch("SELECT * FROM agents ORDER BY id ASC LIMIT $1", limit)
             else:
                 rows = await conn.fetch(
-                    "SELECT * FROM agents WHERE user_id=$1 "
-                    "OR (is_team_shared=TRUE AND team_id=$2) "
-                    "ORDER BY id ASC LIMIT $3",
-                    user_id, team_id, limit,
+                    """
+                    SELECT * FROM agents
+                    WHERE user_id=$1
+                       OR access='entire_workspace'
+                       OR (access='specific_people' AND access_members @> $2::jsonb)
+                    ORDER BY id ASC LIMIT $3
+                    """,
+                    user_id, __import__("json").dumps([user_id]), limit,
                 )
-        return [dict(r) for r in rows]
+        out = [dict(r) for r in rows]
+        # 同团队可见性：owner 的团队 == 调用者团队（现算，收口在一个查询里）。
+        if user_id is not None and team_id:
+            seen = {r["id"] for r in out}
+            try:
+                async with cls.pool.acquire() as conn:
+                    owners = await conn.fetch(
+                        """
+                        SELECT DISTINCT a.id, a.user_id FROM agents a
+                        JOIN mc_team_members tm ON tm.team_id=$1 AND tm.user_id::text = a.user_id::text
+                        WHERE a.id <> ALL($2::int[])
+                        LIMIT $3
+                        """,
+                        team_id, list(seen) or [0], limit,
+                    )
+                for r in owners:
+                    if int(r["id"]) not in seen:
+                        row = await cls.get_agent(int(r["id"]))
+                        if row:
+                            out.append(row)
+                            seen.add(int(r["id"]))
+            except Exception:
+                pass
+        return out
 
     @classmethod
     async def get_agent_owned(cls, user_id: str, agent_id: int) -> dict | None:

@@ -191,10 +191,15 @@ async def _fire(def_id: int, trigger_id: str) -> None:
                 pass
 
 
-async def _create_issue_and_link(def_row: dict, definition: dict, trigger: dict) -> int | None:
+async def _create_issue_and_link(def_row: dict, definition: dict, trigger: dict) -> str | None:
     """按 ``autopilot.task`` 模板建 Task（D14 create-issue 模式）。
 
-    :returns: 新建任务的 id（int），或 None（模板缺失/service 未实现）。
+    任务归 **def 的 owner**（``def_row["user_id"]``）所有——与 run-only 路径的
+    ``caller=def_row["user_id"]`` 同一口径。owner 为空（管理员/无主定义）时
+    没有可归属的用户，跳过 create-issue（返回 None，调用方落 run-only）并告警，
+    不编造用户。
+
+    :returns: 新建任务的 id（UUID 字符串），或 None（模板缺失/无 owner/创建失败）。
     """
     block = definition.get("autopilot") if isinstance(definition, dict) else None
     template = (block or {}).get("task") if isinstance(block, dict) else None
@@ -202,19 +207,39 @@ async def _create_issue_and_link(def_row: dict, definition: dict, trigger: dict)
         return None
     from user_platform import service_work_task
 
-    create = getattr(service_work_task, "create", None)
-    if create is None:
+    owner = def_row.get("user_id")
+    if not owner:
+        logger.warning(
+            "[workflow-scheduler] create-issue skipped def=%s: def has no owner (user_id is None)",
+            def_row.get("id"),
+        )
         return None
-    # 模板里的字段原样透传；触发上下文（def/trigger/args）记在 note/refs 上。
-    kwargs = dict(template)
-    kwargs.setdefault("note", "")
-    result = create(**kwargs)
-    if hasattr(result, "__await__"):
-        result = await result
-    # 兼容返回对象 / dict / 裸 id 三种形状。
+
+    # 模板字段过滤到 service.create 的形参：模板里的展示性键（如 note）不能
+    # 直接透传（**kwargs 会 TypeError）。
+    allowed = {
+        "title", "description", "project_id", "team_id", "priority",
+        "assignee_type", "assignee_id", "parent_task_id", "stage", "labels",
+        "custom_props", "status", "version",
+    }
+    kwargs = {k: v for k, v in template.items() if k in allowed}
+    dropped = sorted(set(template) - allowed)
+    if dropped:
+        logger.debug("[workflow-scheduler] create-issue template keys ignored: %s", dropped)
+    if not str(kwargs.get("title") or "").strip():
+        logger.warning(
+            "[workflow-scheduler] create-issue skipped def=%s: autopilot.task.title is empty",
+            def_row.get("id"),
+        )
+        return None
+
+    # create 是 WorkTaskService 的实例方法（不是模块级函数）——必须实例化调用。
+    result = await service_work_task.WorkTaskService().create(
+        user_id=str(owner), **kwargs,
+    )
     if isinstance(result, dict):
-        return result.get("id")
-    return getattr(result, "id", result)
+        return str(result.get("id") or "") or None
+    return getattr(result, "id", None)
 
 
 async def _stamp_last_run(def_id: int) -> None:

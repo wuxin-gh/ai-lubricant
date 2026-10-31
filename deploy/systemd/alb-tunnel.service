@@ -1,7 +1,7 @@
 # alb-tunnel.service —— Tunnel Runtime（独立进程，唯一负责本机穿透子进程）
 #
-# 与主服务共享 mc_tunnel_* 表；穿透的启停经节点控制面（现在跑在 alb-main 的
-# 子进程里，:8003）下发，故本单元排在 alb-main 之后——不再有独立的 alb-node。
+# 与主服务共享 mc_tunnel_* 表；穿透的启停经节点控制面（D1 起跑在 alb-main 进程内，
+# 单端口 :8001）下发，故本单元排在 alb-main 之后——不再有独立的 alb-node。
 [Unit]
 Description=Ai Lubricant Tunnel Runtime
 After=network.target alb-main.service

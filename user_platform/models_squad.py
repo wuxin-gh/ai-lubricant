@@ -127,6 +127,7 @@ DDL: tuple[str, ...] = (
 ADDITIVE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("instructions", "TEXT"),
     ("owner_user_id", "UUID"),
+    ("icon", "TEXT"),
 )
 
 
@@ -140,6 +141,7 @@ class Squad(Model):
     description = fields.TextField(null=True)       # 介绍（给团队看，不进 prompt）
     instructions = fields.TextField(null=True)      # 指引（leader 路由时注入 run brief）
     owner_user_id = fields.UUIDField(null=True)     # 负责人（默认= created_by）
+    icon = fields.TextField(null=True)             # icon 名（lucide 预设）或图片 URL
     leader_agent_id = fields.IntField()             # → agents.id（SERIAL int）
     members = fields.JSONField(default=list)        # [{type: member|agent, id: str}]
     enabled = fields.BooleanField(default=True)     # 生命周期闸门（对齐环境 enabled 惯例）

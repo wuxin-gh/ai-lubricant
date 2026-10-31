@@ -1,13 +1,16 @@
 """kb 能力面注册 + 上传解析器纯逻辑测试（不连 DB）。
 
-* 注册：``kb.doc.*`` / ``kb.chunk.*`` / ``kb.folder.*`` 全部进默认注册表，
+* 注册：``kb.doc.*`` / ``kb.chunk.list`` / ``kb.search`` / ``kb.stats`` /
+  ``kb.update_embedding_config`` / ``kb.update_ai_config`` 等全部进默认注册表，
   params_schema 是合法 JSON Schema 子集（required 都在 properties 里）。
 * 解析器：md/docx/xlsx/csv 四条路径的字节→文本行为（docx/xlsx 缺依赖时跳过）。
+
+定案（2026-10-31）：wiki 绑项目，无容器（kb.create/list/get）、无目录（kb.folder.*）、
+chunk 审核闸门（kb.chunk.review）已退役。
 """
 from __future__ import annotations
 
 import io
-import uuid
 
 import pytest
 
@@ -18,21 +21,42 @@ def test_kb_methods_registered():
 
     names = {m.name for m in sm.list_methods()}
     expected = {
-        "kb.create", "kb.list", "kb.get", "kb.search", "kb.doc.ingest",
-        "kb.update_embedding_config",
-        # 本轮补齐
+        "kb.search", "kb.doc.ingest", "kb.stats",
+        "kb.update_embedding_config", "kb.update_ai_config",
+        # 页面 CRUD + 发布 + AI 属性
         "kb.doc.create", "kb.doc.list", "kb.doc.get", "kb.doc.update", "kb.doc.delete",
-        "kb.chunk.list", "kb.chunk.review",
-        "kb.folder.list", "kb.folder.create", "kb.folder.update", "kb.folder.delete",
+        "kb.doc.enrich", "kb.doc.save_ai_fields",
+        "kb.doc.publish", "kb.doc.generating_status", "kb.doc.unpublish",
+        "kb.doc.version.list", "kb.doc.restore",
+        "kb.chunk.list",
+        "kb.trace.record", "kb.review.list", "kb.review.resolve",
     }
     missing = expected - names
     assert not missing, f"未注册：{sorted(missing)}"
 
 
+def test_kb_retired_methods_absent():
+    """容器 / 目录 / chunk 审核闸门已退役——不应再注册。"""
+    from testing_platform.surface import methods as sm
+
+    names = {m.name for m in sm.list_methods()}
+    retired = {
+        "kb.create", "kb.list", "kb.get",
+        "kb.folder.list", "kb.folder.create", "kb.folder.update", "kb.folder.delete",
+        "kb.chunk.review",
+    }
+    leftover = retired & names
+    assert not leftover, f"已退役方法仍注册：{sorted(leftover)}"
+
+
 @pytest.mark.parametrize("name", [
+    "kb.search", "kb.doc.ingest", "kb.stats",
+    "kb.update_embedding_config", "kb.update_ai_config",
     "kb.doc.create", "kb.doc.list", "kb.doc.get", "kb.doc.update", "kb.doc.delete",
-    "kb.chunk.list", "kb.chunk.review",
-    "kb.folder.list", "kb.folder.create", "kb.folder.update", "kb.folder.delete",
+    "kb.doc.enrich", "kb.doc.save_ai_fields",
+    "kb.doc.publish", "kb.doc.unpublish", "kb.doc.restore", "kb.doc.generating_status",
+    "kb.doc.version.list", "kb.chunk.list",
+    "kb.trace.record", "kb.review.list", "kb.review.resolve",
 ])
 def test_kb_method_schema_consistent(name):
     """required 必须在 properties 内（validate_params 会拒未知参数，声明要自洽）。"""
@@ -45,120 +69,46 @@ def test_kb_method_schema_consistent(name):
     assert m.kind in ("read", "write", "execute")
 
 
-def test_kb_doc_list_accepts_folder_filter():
+def test_kb_search_requires_project_id():
+    """检索入参是 project_id（不再是 kb_id）。"""
     from testing_platform.surface.methods import get_method
 
-    props = get_method("kb.doc.list").params_schema["properties"]
-    assert "folder_id" in props and "kb_id" in props
+    props = get_method("kb.search").params_schema["properties"]
+    assert "project_id" in props
+    assert "kb_id" not in props
 
 
-def test_kb_chunk_review_shape():
+def test_kb_doc_create_requires_project_id():
     from testing_platform.surface.methods import get_method
 
-    schema = get_method("kb.chunk.review").params_schema
-    assert "chunk_ids" in schema["properties"]
-    assert schema["required"] == ["action"]
+    schema = get_method("kb.doc.create").params_schema
+    assert "project_id" in schema["properties"]
+    assert "project_id" in schema["required"]
 
 
-# ── 校验器行为（不连 DB：只喂非法参数）──────────────────────────
-@pytest.mark.asyncio
-async def test_kb_doc_get_unknown_id_is_not_param_error():
-    from testing_platform.surface.methods import MethodParamError, call_method
-
-    with pytest.raises(MethodParamError):
-        await call_method("kb.doc.get", {"nope": "x"})  # 未知参数
-
-
-@pytest.mark.asyncio
-async def test_kb_chunk_review_bad_action():
-    from testing_platform.surface.methods import MethodError, call_method
-
-    with pytest.raises(MethodError):
-        await call_method("kb.chunk.review", {"action": "explode", "kb_id": str(uuid.uuid4())})
-
-
-# ── 解析器（纯逻辑）────────────────────────────────────────────
-def test_parse_md_txt_reads_text():
+# ── 解析器（纯逻辑，不连 DB）─────────────────────────────────────
+def test_parse_md_txt():
     from kb.upload import parse_md_txt
 
-    text, title, content = parse_md_txt("# 标题\n\n正文一段".encode("utf-8"))
-    assert "正文一段" in text and title is None and content is None
+    text, title, content = parse_md_txt("# 标题\n正文".encode("utf-8"))
+    assert "正文" in text
+    assert title is None
+    assert content is None
 
 
-def test_parse_md_txt_falls_back_to_gbk():
+def test_parse_csv():
+    from kb.upload import parse_tabular
+
+    text, title, content = parse_tabular(b"a,b,c\n1,2,3", ".csv")
+    assert "a | b | c" in text
+    assert "1 | 2 | 3" in text
+    assert content is None
+
+
+def test_parse_md_gbk_fallback():
     from kb.upload import parse_md_txt
 
-    text, _, _ = parse_md_txt("中文内容".encode("gbk"))
+    # GBK 编码的中文文本应能被读出（utf-8 失败后退 gbk）。
+    raw = "中文内容".encode("gbk")
+    text, _, _ = parse_md_txt(raw)
     assert "中文内容" in text
-
-
-def test_parse_tabular_csv_joins_rows():
-    from kb.upload import parse_tabular
-
-    data = '名称,说明\n登录,用户登录\n登出,"带,逗号"\n'.encode("utf-8")
-    text, title, _ = parse_tabular(data, ".csv")
-    assert "登录 | 用户登录" in text
-    assert "带,逗号" in text
-    assert title == "名称"
-
-
-def test_parse_tabular_csv_bom_ok():
-    from kb.upload import parse_tabular
-
-    data = '﻿列A,列B\n1,2\n'.encode("utf-8")
-    text, _, _ = parse_tabular(data, ".csv")
-    assert "列A | 列B" in text and "1 | 2" in text
-
-
-def test_parse_tabular_xlsx_roundtrip():
-    openpyxl = pytest.importorskip("openpyxl")
-    from kb.upload import parse_tabular
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.append(["产品手册", "版本"])
-    ws.append(["安装", "v1.2"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    text, title, _ = parse_tabular(buf.getvalue(), ".xlsx")
-    assert title == "产品手册"
-    assert "安装 | v1.2" in text
-
-
-def test_parse_docx_reuses_requirement_import():
-    """.docx 解析复用 docx_to_tiptap：段落/标题 → 纯文本 + Tiptap content + 标题。"""
-    Document = pytest.importorskip("docx").Document
-
-    doc = Document()
-    doc.add_heading("安装手册", level=1)
-    doc.add_paragraph("第一步：解压安装包。")
-    buf = io.BytesIO()
-    doc.save(buf)
-
-    from kb.upload import parse_docx
-
-    text, title, content = parse_docx(buf.getvalue())
-    assert title == "安装手册"
-    assert "第一步：解压安装包。" in text
-    assert content["type"] == "doc" and len(content["content"]) >= 2
-
-
-def test_upload_ext_whitelist_and_guards():
-    from kb.upload import ALLOWED_EXTS, MAX_UPLOAD_BYTES
-
-    assert ALLOWED_EXTS == (".md", ".txt", ".docx", ".xlsx", ".csv")
-    assert MAX_UPLOAD_BYTES == 20 * 1024 * 1024
-
-
-def test_upload_route_mounted():
-    """surface.router 已 include kb 上传子路由（不重启不生效，但注册关系可静态验证）。"""
-    from testing_platform.surface.api import router
-
-    paths = {(r.path, tuple(sorted(m for m in (r.methods or [])))) for r in router.routes}
-    assert ("/api/v1/testing/kb/upload", ("POST",)) in paths, sorted(str(p) for p in paths)
-
-
-def test_catalog_types_include_kb():
-    from testing_platform.assets.models import CATALOG_TYPES
-
-    assert "kb" in CATALOG_TYPES

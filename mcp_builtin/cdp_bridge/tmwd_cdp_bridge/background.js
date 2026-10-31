@@ -1040,6 +1040,21 @@ function forwardTotpFrame(data) {
   deliverTotpFrame(target, data);
 }
 
+// 重连自愈：WS 断连时服务端 drop_adapter 已把该 owner 的订阅/缓存全清掉；重连后
+// 没有任何一方会再发起订阅（popup 只在打开时订过一次，是 fire-once）。于是码停在
+// 最后一次的值、环走到 0 不动——这就是「进去没推送」的根因。
+// 订阅是**客户端发起**的：这里在每次 auth_ok 后，若仍有验证器 popup 开着（_totpPorts
+// 非空），由后台补发一帧 totp_subscribe。服务端订阅即推内存快照 → broadcastTotpPush
+// 扇给所有 popup，翻转泵随之重启。_SUBS 以 WS 连接为键，重复订阅只是覆盖（幂等），
+// 与 popup 自己那次订阅不冲突。popup 没开时不订（按需）。
+function resubscribeTotpOnAuth() {
+  if (_totpPorts.size === 0) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !authenticated) return;
+  try {
+    ws.send(JSON.stringify({ type: 'totp_subscribe', reqId: 'bg_sub_' + Date.now(), domain: '' }));
+  } catch (_) { /* 发送失败由下次 auth_ok 或 popup 自身订阅兜底 */ }
+}
+
 // 在途 totp 请求断连收尾：无离线算码能力，只有错误帧一条路。
 function failPendingTotpRequests(message) {
   if (_totpReqs.size === 0 && _totpFrameQueue.length === 0) return;
@@ -1995,6 +2010,7 @@ async function connectWS() {
         flushChatFrameQueue(); // 握手期间排队的聊天帧现在续发（面板重试/首发不再被唤醒竞态吃掉）
         flushPwdFrameQueue(); // 密码保存帧同样续发（断连期间点保存的请求在此落地）
         flushTotpFrameQueue(); // 验证器帧续发（读码/保存，无离线镜像必须在线完成）
+        resubscribeTotpOnAuth(); // 重连自愈：popup 开着就补发订阅（服务端断连已清订阅+缓存）
         void syncPwdCache(); // 离线期间落本地的写在此补送服务端（幂等 upsert / delete）
         void broadcastBridgeStatus(); // 连上了：推给所有 tab，徽标变绿
         return;

@@ -42,8 +42,6 @@ from .models import (
     CASE_TEST_TYPES,
     CATALOG_TYPES,
     CHANGE_ENTITY_TYPES,
-    CUSTOM_TOOL_SCOPES,
-    CUSTOM_TOOL_STATUSES,
     ENV_VARIABLE_TYPES,
     ENVIRONMENT_STATUSES,
     METHOD_MODULE_STATUSES,
@@ -59,8 +57,6 @@ from .models import (
     TestCaseScenario,
     TestCaseTag,
     TestChangeRecord,
-    TestCustomTool,
-    TestCustomToolVersion,
     TestDataset,
     TestEnvVariable,
     TestEnvironment,
@@ -1698,12 +1694,6 @@ async def delete_catalog(folder_id: Any) -> int:
         from ..defects.models import TestBug
 
         await TestBug.filter(folder_id__in=ids).update(folder_id=None)
-    elif folder.type == "kb":
-        # 知识库维度（kb 包与 testing_platform 平级，函数内导入零环）：
-        # 挂目录的文档归根「未分组」，文档本体不删。
-        from kb.models import KbDoc
-
-        await KbDoc.filter(folder_id__in=ids).update(folder_id=None)
     return await TestCatalog.filter(id__in=ids).delete()
 
 
@@ -2610,6 +2600,64 @@ async def delete_env_variable(var_id: Any) -> int:
     return await TestEnvVariable.filter(id=var.id).delete()
 
 
+async def replace_env_variables(
+    env_id: Any,
+    vars: Sequence[Mapping[str, Any]],
+) -> list[TestEnvVariable]:
+    """环境变量的**全量替换**（一次写全，避免 env + var 来回多轮）。
+
+    给定 ``vars`` 列表后，按下标 key 对当前变量做 diff：
+      - 新清单里的 key，已存在 → 更新（value/type/purpose/is_secret）
+      - 新清单里的 key，不存在 → 新建
+      - 现有里 key 不在新清单 → 删除
+
+    ``is_secret`` 变量若调用方传 ``value`` 为 ``None`` 或省略 → **保留原值**
+    （密钥脱敏回读时是 ``***``，直接覆盖会把真实值抹成掩码——这是显式兜底）。
+    调用方想清空密钥，需显式传 ``value=None`` 且 ``type=string``（占位空串）。
+
+    返回替换后的变量列表（密钥已脱敏，调用方可直接序列化对外）。
+    """
+    env = await get_environment(env_id)
+    if vars is None:
+        vars = []
+    existing = {v.key: v for v in await TestEnvVariable.filter(env_id=env.id)}
+
+    seen_keys: set[str] = set()
+    for raw in vars:
+        key = str(raw.get("key") or "").strip()
+        if not key:
+            raise AssetValidationError("环境变量 key 必填")
+        seen_keys.add(key)
+        var_type = _validate_enum(raw.get("type") or "string", ENV_VARIABLE_TYPES, field="type", required=True)
+        existing_var = existing.get(key)
+        is_secret = bool(raw.get("is_secret", False))
+        # 密钥变量：value 省略时保留原值，避免脱敏回写抹掉真值
+        value = raw.get("value", None)
+        if is_secret and value is None and existing_var is not None and "value" not in raw:
+            value = existing_var.value
+        coerced = _coerce_env_value(value, var_type)
+        purpose = raw.get("purpose")
+        if existing_var is None:
+            await TestEnvVariable.create(
+                env=env, key=key, value=coerced, type=var_type,
+                purpose=purpose, is_secret=is_secret,
+            )
+        else:
+            existing_var.value = coerced
+            existing_var.type = var_type
+            existing_var.purpose = purpose
+            existing_var.is_secret = is_secret
+            existing_var.version = int(existing_var.version or 1) + 1
+            await existing_var.save()
+
+    # 删除新清单里没有的 key
+    to_delete = [v.id for v in existing.values() if v.key not in seen_keys]
+    if to_delete:
+        await TestEnvVariable.filter(id__in=to_delete).delete()
+
+    return await list_env_variables(env.id, mask_secrets=True)
+
+
 async def _environment_chain(env_id: Any) -> list[TestEnvironment]:
     """环境继承链（根 → 叶，含自身），沿 ``parent_id`` 向上回溯（05 §3）。
 
@@ -2673,172 +2721,6 @@ async def get_env_chain_documents(env_id: Any) -> list[dict[str, Any]]:
         }
         for env in chain
     ]
-
-
-# ── 自定义工具（design §15.5：只拥有签名 + 指向）────────────────
-CUSTOM_TOOL_EDITABLE_FIELDS: tuple[str, ...] = (
-    "code",
-    "scope",
-    "purpose",
-    "signature",
-    "impl_ref",
-    "status",
-)
-
-
-def _validate_custom_tool_impl_ref(impl_ref: Any) -> dict[str, Any]:
-    """impl_ref 归一化：只能指向 mc_test_scenario 或 mc_test_method.full_ref。
-
-    design §15.5「只拥有签名 + 指向，不拥有实现」——杜绝两处实现。
-    形态：``{"kind": "scenario", "id": "..."}`` 或
-    ``{"kind": "method", "full_ref": "base.crypto.sign"}``。
-    """
-    if not impl_ref:
-        raise AssetValidationError("custom_tool impl_ref 必填（指向 scenario 或 method.full_ref）")
-    ref = dict(impl_ref)
-    kind = ref.get("kind")
-    if kind not in ("scenario", "method"):
-        raise AssetValidationError(
-            f"impl_ref.kind 必须是 scenario 或 method，实际 {kind!r}（design §15.5）"
-        )
-    if kind == "scenario":
-        if not ref.get("id"):
-            raise AssetValidationError("impl_ref=scenario 必须带 id")
-    else:
-        if not ref.get("full_ref"):
-            raise AssetValidationError("impl_ref=method 必须带 full_ref")
-    return ref
-
-
-async def create_custom_tool(
-    *,
-    project_id: Any,
-    code: str,
-    purpose: Optional[str] = None,
-    signature: Optional[Mapping[str, Any]] = None,
-    impl_ref: Optional[Mapping[str, Any]] = None,
-    scope: str = "project",
-    status: str = "draft",
-) -> TestCustomTool:
-    """建自定义工具（design §15.5）。``impl_ref`` 指向场景或方法（二选一）。"""
-    if not code:
-        raise AssetValidationError("自定义工具 code 必填")
-    return await TestCustomTool.create(
-        project_id=_as_uuid(project_id, field="project_id"),
-        code=str(code),
-        scope=_validate_enum(scope, CUSTOM_TOOL_SCOPES, field="scope", required=True),
-        purpose=purpose,
-        signature=_jsonify(dict(signature or {})),
-        impl_ref=_jsonify(_validate_custom_tool_impl_ref(impl_ref)),
-        status=_validate_enum(status, CUSTOM_TOOL_STATUSES, field="status", required=False) or "draft",
-    )
-
-
-async def get_custom_tool(tool_id: Any) -> TestCustomTool:
-    """按 UUID 主键或 ``code`` 取自定义工具。"""
-    lookup: dict[str, Any]
-    try:
-        lookup = {"id": _as_uuid(tool_id, field="tool_id")}
-    except AssetValidationError:
-        lookup = {"code": str(tool_id)}
-    try:
-        return await TestCustomTool.get(**lookup)
-    except DoesNotExist:
-        raise AssetNotFoundError(f"自定义工具不存在：{tool_id!r}") from None
-
-
-async def list_custom_tools(
-    project_id: Any,
-    *,
-    scope: Optional[str] = None,
-    status: Optional[str] = None,
-) -> list[TestCustomTool]:
-    """按项目列自定义工具（可按 scope/status 收窄），code 升序。"""
-    pid = _as_uuid(project_id, field="project_id")
-    qs = TestCustomTool.filter(project_id=pid)
-    if scope:
-        qs = qs.filter(scope=scope)
-    if status:
-        qs = qs.filter(status=status)
-    return await qs.order_by("code")
-
-
-async def update_custom_tool(
-    tool_id: Any,
-    *,
-    change_reason: Optional[str] = None,
-    propagation: Optional[Mapping[str, Any]] = None,
-    rollback_ref: Optional[Any] = None,
-    **values: Any,
-) -> TestCustomTool:
-    """改自定义工具（design §15.5 / §15.12 变更门强制）。
-
-    每次升级落一行 :class:`TestCustomToolVersion` 快照（snapshot = 升级后的完整文档）。
-    """
-    tool = await get_custom_tool(tool_id)
-    if not change_reason or not str(change_reason).strip():
-        raise ChangeReasonRequiredError(
-            "custom_tool.update 必须提供 change_reason（design §15.12 变更门）"
-        )
-    allowed_set = set(CUSTOM_TOOL_EDITABLE_FIELDS)
-    unknown = [key for key in values if key not in allowed_set]
-    if unknown:
-        raise AssetValidationError(
-            f"自定义工具不允许修改字段：{unknown}（可改：{sorted(allowed_set)}）"
-        )
-
-    clean: dict[str, Any] = {}
-    for key, value in values.items():
-        if key == "scope":
-            value = _validate_enum(value, CUSTOM_TOOL_SCOPES, field=key, required=True)
-        elif key == "status":
-            value = _validate_enum(value, CUSTOM_TOOL_STATUSES, field=key, required=True)
-        elif key == "impl_ref":
-            value = _jsonify(_validate_custom_tool_impl_ref(value))
-        elif key in {"signature", "purpose"}:
-            value = _jsonify(dict(value)) if key == "signature" else value
-        clean[key] = value
-
-    if not clean:
-        raise AssetValidationError("custom_tool.update 未提供任何字段")
-
-    updated = await _apply_update(
-        tool,
-        entity_type="custom_tool",
-        allowed=CUSTOM_TOOL_EDITABLE_FIELDS,
-        values=clean,
-        change_reason=str(change_reason).strip(),
-        propagation=propagation,
-        rollback_ref=rollback_ref,
-    )
-    await TestCustomToolVersion.create(
-        tool=updated,
-        version=updated.version,
-        snapshot=_jsonify(_custom_tool_document(updated)),
-        change_reason=str(change_reason).strip(),
-    )
-    return updated
-
-
-def _custom_tool_document(tool: TestCustomTool) -> dict[str, Any]:
-    """自定义工具行 → JSON 文档（供版本快照/协议层返回）。"""
-    return {
-        "id": str(tool.id),
-        "code": tool.code,
-        "project_id": str(tool.project_id),
-        "scope": tool.scope,
-        "purpose": tool.purpose,
-        "signature": dict(tool.signature or {}),
-        "impl_ref": dict(tool.impl_ref or {}),
-        "status": tool.status,
-        "version": tool.version,
-    }
-
-
-async def list_custom_tool_versions(tool_id: Any) -> list[TestCustomToolVersion]:
-    """某工具的全部版本快照（旧 → 新）。"""
-    tool = await get_custom_tool(tool_id)
-    return await TestCustomToolVersion.filter(tool_id=tool.id).order_by("version")
 
 
 # ── 接口导入任务（mc_test_api_import_job：可配置的定时导入）────────
@@ -3172,9 +3054,6 @@ __all__ = [
     "AssetValidationError",
     "CASE_CODE_PREFIX",
     "CASE_EDITABLE_FIELDS",
-    "CUSTOM_TOOL_EDITABLE_FIELDS",
-    "CUSTOM_TOOL_SCOPES",
-    "CUSTOM_TOOL_STATUSES",
     "ChangeReasonRequiredError",
     "DATASET_EDITABLE_FIELDS",
     "ENV_VARIABLE_EDITABLE_FIELDS",
@@ -3190,7 +3069,6 @@ __all__ = [
     "SECRET_MASK",
     "TRANSPORT_EDITABLE_FIELDS",
     "create_case",
-    "create_custom_tool",
     "create_dataset",
     "create_env_variable",
     "create_environment",
@@ -3217,7 +3095,6 @@ __all__ = [
     "delete_transport",
     "get_api",
     "get_case",
-    "get_custom_tool",
     "get_dataset",
     "get_env_chain_documents",
     "get_environment",
@@ -3243,11 +3120,10 @@ __all__ = [
     "list_case_tags",
     "list_cases",
     "list_changes",
-    "list_custom_tool_versions",
-    "list_custom_tools",
     "list_datasets",
     "list_env_variables",
     "list_environments",
+    "replace_env_variables",
     "list_folders",
     "list_method_modules",
     "list_methods",
@@ -3268,7 +3144,6 @@ __all__ = [
     "untag_case",
     "update_api",
     "update_case",
-    "update_custom_tool",
     "update_dataset",
     "update_env_variable",
     "update_environment",

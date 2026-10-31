@@ -538,7 +538,7 @@ class TestBug(Model):
     assignee_id = fields.UUIDField(null=True)
     created_by = fields.UUIDField(null=True)
     module = fields.CharField(max_length=128, null=True)  # 所属功能模块（分组维度）
-    version_id = fields.UUIDField(null=True)  # → mc_test_project_version（缺陷关联版本）
+    version_id = fields.UUIDField(null=True)  # → mc_test_project_version（缺陷关联版本）  # → mc_test_project_version（缺陷关联版本）  # → mc_test_project_version（缺陷关联版本）
     strategy_id = fields.UUIDField(null=True)  # → mc_test_strategy（缺陷第二维度：版本×策略）
     requirement_id = fields.UUIDField(null=True)  # → mc_test_requirement（挂到需求，主脊）
     tags = fields.JSONField(default=list)

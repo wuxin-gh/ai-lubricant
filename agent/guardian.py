@@ -324,34 +324,12 @@ class Guardian:
             )
 
     async def set_autonomous_enabled(self, enabled: bool) -> dict[str, Any]:
-        """Enable/disable autonomous mode flag on the agent row."""
-        if not PostgresClient.pool:
-            raise RuntimeError("Database not available")
-        async with PostgresClient.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "UPDATE agents SET autonomous_enabled=$2, updated_at=now() WHERE id=$1 RETURNING id, autonomous_enabled",
-                self.agent_id, enabled,
-            )
-        if not row:
-            raise RuntimeError(f"Agent {self.agent_id} not found")
-        return {"agent_id": row["id"], "autonomous_enabled": row["autonomous_enabled"]}
+        """已废弃：autonomous 后台 worker 随 D6 统一智能体收敛移除。"""
+        raise RuntimeError("autonomous mode 已下线：无人值守请用工作流调度")
 
     async def get_autonomous_status(self) -> dict[str, Any]:
-        if not PostgresClient.pool:
-            return {"agent_id": self.agent_id, "autonomous_enabled": False}
-        async with PostgresClient.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, autonomous_enabled, guardian_enabled, guardian_interval FROM agents WHERE id=$1",
-                self.agent_id,
-            )
-        if not row:
-            return {"agent_id": self.agent_id, "autonomous_enabled": False}
-        return {
-            "agent_id": row["id"],
-            "autonomous_enabled": row["autonomous_enabled"],
-            "guardian_enabled": row["guardian_enabled"],
-            "guardian_interval": row["guardian_interval"],
-        }
+        """已废弃：autonomous/guardian 概念随 D6 收敛移除。"""
+        return {"agent_id": self.agent_id, "autonomous_enabled": False}
 
 
 def _goal_phase(turns_used: int) -> str:

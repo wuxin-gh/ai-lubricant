@@ -116,7 +116,7 @@ def test_tiptap_idempotent():
 
 # ── 2. update_doc 哈希闸门（monkeypatch 连接池）──────────────────
 class _FakeConn:
-    """记录 fetchrow/execute；SELECT 返回 old_row，UPDATE...RETURNING 返回 version。"""
+    """记录 fetchrow/execute；SELECT 返回 old_row，UPDATE...RETURNING 返回 doc_version。"""
 
     def __init__(self, old_row: dict):
         self.old_row = old_row
@@ -127,12 +127,12 @@ class _FakeConn:
         s = sql.upper()
         if s.lstrip().startswith("SELECT"):
             return {**self.old_row}
-        if "RETURNING VERSION" in s:
+        if "RETURNING DOC_VERSION" in s:
             self.updates.append(sql)
-            v = int(self.old_row.get("version") or 1)
-            if "VERSION = VERSION + 1" in s:
+            v = int(self.old_row.get("doc_version") or 1)
+            if "DOC_VERSION = DOC_VERSION + 1" in s:
                 v += 1
-            return {"version": v}
+            return {"doc_version": v}
         return None
 
     async def execute(self, sql: str, *args):
@@ -164,11 +164,12 @@ class _FakePool:
 
 OLD = {
     "id": "doc-1",
-    "kb_id": "kb-1",
+    "project_id": "proj-1",
     "text": "hello",
     "content": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}]},
     "title": "T",
-    "version": 3,
+    "doc_version": 3,
+    "status": "draft",
 }
 
 
@@ -176,16 +177,16 @@ def _patch_update_env(monkeypatch, text: str, version: int = 3):
     """准备 update_doc 的 mock：连接池 + ingest + get_doc，返回 (conn, ingest_calls)。"""
     from kb import service
 
-    conn = _FakeConn({**OLD, "text": text, "version": version})
+    conn = _FakeConn({**OLD, "text": text, "doc_version": version})
     monkeypatch.setattr(service, "_pool", lambda: _FakePool(conn))
     ingest_calls: list = []
 
-    async def fake_ingest(kb_id, doc_id, text_, *, source_id=None, status="candidate", replace=False):
+    async def fake_ingest(project_id, doc_id, text_, *, replace=False):
         ingest_calls.append((text_, replace))
         return (5, None)
 
     async def fake_get(doc_id, with_text=True):
-        return {"id": doc_id, "kb_id": "kb-1", "title": "T", "version": version, "chunks": 5}
+        return {"id": doc_id, "project_id": "proj-1", "title": "T", "doc_version": version, "chunks": 5}
 
     monkeypatch.setattr(service, "_ingest_quiet", fake_ingest)
     monkeypatch.setattr(service, "get_doc", fake_get)
@@ -204,9 +205,9 @@ async def test_update_hash_unchanged_no_reebed(monkeypatch):
     )
     assert res["version_changed"] is False
     assert ingest_calls == []  # 未重嵌入
-    snapshots = [s for s, _a in conn.executed if "mc_kb_doc_version" in s]
+    snapshots = [s for s, _a in conn.executed if "mc_wiki_doc_version" in s]
     assert snapshots == []  # 未落快照
-    assert all("VERSION = VERSION + 1" not in u.upper() for u in conn.updates)  # version 未 +1
+    assert all("DOC_VERSION = DOC_VERSION + 1" not in u.upper() for u in conn.updates)  # version 未 +1
 
 
 @pytest.mark.asyncio
@@ -223,11 +224,11 @@ async def test_update_hash_changed_delete_insert_and_snapshot(monkeypatch):
     # replace=True 是 ingest_doc 里「先删旧 chunk 再写新」的开关（见 _ingest_quiet 的语义）。
     assert ingest_calls == [("world", True)]
     # 落版本快照：新 version = 4，text = "world"。
-    snapshots = [args for s, args in conn.executed if "mc_kb_doc_version" in s]
+    snapshots = [args for s, args in conn.executed if "mc_wiki_doc_version" in s]
     assert len(snapshots) == 1
     assert snapshots[0][2] == 4  # version
     assert snapshots[0][5] == "world"  # text
-    assert any("VERSION = VERSION + 1" in u.upper() for u in conn.updates)
+    assert any("DOC_VERSION = DOC_VERSION + 1" in u.upper() for u in conn.updates)
 
 
 @pytest.mark.asyncio
@@ -243,7 +244,7 @@ async def test_update_text_channel_still_works(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_update_metadata_only_no_version_changed(monkeypatch):
-    """只改 title/folder、不动内容 → 不重嵌入、version 不变。"""
+    """只改 title、不动内容 → 不重嵌入、version 不变。"""
     from kb import service
 
     conn, ingest_calls = _patch_update_env(monkeypatch, "hello", version=3)
@@ -257,19 +258,28 @@ async def test_restore_text_only_snapshot_uses_text_channel(monkeypatch):
     """上传文档快照（content={} 仅 text）恢复必须走 text 通道——走 content 会派生空 text=清空。"""
     from kb import service
 
-    snap = {"content": {}, "text": "上传的原始文本", "title": "T"}
+    snap = {"content": {}, "text": "上传的原始文本", "title": "T", "summary": None,
+            "tags": [], "keywords": [], "function_points": [], "ownership": None}
     calls: list = []
 
     async def fake_snap(doc_id, version):
-        return {**snap, "id": "s1", "doc_id": doc_id, "kb_id": "kb-1", "version": version,
+        return {**snap, "id": "s1", "doc_id": doc_id, "project_id": "proj-1", "version": version,
                 "created_by": None, "created_at": None}
 
     async def fake_update(doc_id, **kw):
         calls.append(kw)
         return {"id": doc_id, **kw}
 
+    async def fake_save_ai(doc_id, **kw):
+        return {"id": doc_id}
+
+    async def fake_get(doc_id, with_text=True):
+        return {"id": doc_id, "title": "T"}
+
     monkeypatch.setattr(service, "get_doc_version", fake_snap)
     monkeypatch.setattr(service, "update_doc", fake_update)
+    monkeypatch.setattr(service, "save_ai_fields", fake_save_ai)
+    monkeypatch.setattr(service, "get_doc", fake_get)
     await service.restore_doc_version("doc-1", 2)
     assert calls and calls[0].get("text") == "上传的原始文本" and calls[0].get("content") is None
 
@@ -290,15 +300,15 @@ async def test_restore_missing_snapshot_raises(monkeypatch):
 def test_doc_version_table_ddl_and_model_importable():
     from kb.models import (
         DDL,
-        KbDocVersion,
+        WikiDocVersion,
         _DOC_VERSION_DDL,
         _INDEX_SQL,
     )
 
-    assert KbDocVersion._meta.db_table == "mc_kb_doc_version"
-    assert "mc_kb_doc_version" in _DOC_VERSION_DDL
-    assert any("mc_kb_doc_version" in d for d in DDL)  # asyncpg-only 建表路径也带它
-    assert any("idx_kb_doc_version_doc" in s for s in _INDEX_SQL)  # (doc_id, version DESC)
+    assert WikiDocVersion._meta.db_table == "mc_wiki_doc_version"
+    assert "mc_wiki_doc_version" in _DOC_VERSION_DDL
+    assert any("mc_wiki_doc_version" in d for d in DDL)  # asyncpg-only 建表路径也带它
+    assert any("idx_wiki_doc_version_doc" in s for s in _INDEX_SQL)  # (doc_id, version DESC)
 
 
 def test_version_methods_registered():

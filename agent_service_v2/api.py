@@ -388,16 +388,8 @@ async def get_skills(category: str | None = None, limit: int = 100) -> dict:
 
 @router.get("/memory", response_model=MemoryResponse)
 async def get_memory(limit: int = 50) -> MemoryResponse:
-    """Compatibility diagnostic view over GA files plus legacy L4 archive."""
-    from agent_service_v2 import file_memory as fm
-
-    memory = MemorySystem()
-    l4_archive = await memory.get_l4_archive(limit=min(limit, 50))
-    return MemoryResponse(
-        l1_insights=[{"content": ""}],
-        l2_facts=[{"content": ""}],
-        l4_archive=l4_archive,
-    )
+    """Deprecated legacy endpoint; GA memory subsystem removed in D6 unification."""
+    return MemoryResponse(l1_insights=[], l2_facts=[], l4_archive=[])
 
 
 @router.get("/config")
@@ -425,86 +417,101 @@ async def update_config(config_update: dict[str, Any]) -> dict[str, Any]:
 # Agent CRUD endpoints
 # ---------------------------------------------------------------------------
 
+# D11 Access 三档（Multica 对齐）。与前端 AgentAccessLevel 同口径。
+AGENT_ACCESS_LEVELS = ("only_me", "entire_workspace", "specific_people")
+
+
+def _jsonb_dict(raw: Any) -> dict:
+    """JSONB 列归一成 dict（asyncpg 无 codec 时返回 JSON 文本）。"""
+    import json as _json
+    if isinstance(raw, str):
+        try:
+            raw = _json.loads(raw)
+        except (_json.JSONDecodeError, TypeError):
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _jsonb_list(raw: Any) -> list:
+    """JSONB 列归一成 list（asyncpg 无 codec 时返回 JSON 文本）。"""
+    import json as _json
+    if isinstance(raw, str):
+        try:
+            raw = _json.loads(raw)
+        except (_json.JSONDecodeError, TypeError):
+            return []
+    return list(raw) if isinstance(raw, (list, tuple)) else []
+
+
+def _normalize_agent_access(access: str | None, members: list[str] | None) -> tuple[str, list[str]]:
+    """归一 Access 三档 + 成员表：非法档位回落 only_me；非 specific_people 档位恒存
+    空成员表（避免遗留成员 uuid 在切回私有后仍然生效）。成员去空、去重、保序。"""
+    level = str(access or "").strip() or "only_me"
+    if level not in AGENT_ACCESS_LEVELS:
+        level = "only_me"
+    if level != "specific_people":
+        return level, []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in members or []:
+        uid = str(raw or "").strip()
+        if uid and uid not in seen:
+            seen.add(uid)
+            cleaned.append(uid)
+    return level, cleaned
+
+
 class CreateAgentRequest(BaseModel):
+    """统一智能体创建入参（D6 收敛）。
+
+    智能体 = 本体（node × provider）+ 身份 + 大脑（网关 Key/模型/映射/thinking）
+    + 访问 + metadata（编辑器专属属性）。工作目录运行时派生，不入参。
+    """
     name: str = Field(..., min_length=1, max_length=100)
     display_name: str | None = None
     description: str = ""
-    system_prompt: str = ""
-    max_turns: int = DEFAULT_MAX_TURNS
     enabled: bool = True
-    memory_enabled: bool = True
-    skill_auto_learn: bool = True
-    scheduler_enabled: bool = False
-    # Empty/legacy default → runtime computes the GA-style per-Agent dir
-    # ``data/agents/<id>/``. Set explicitly only for node-bound workspaces.
-    workspace_root: str = ""
-    allowed_roots: list[str] = []
-    denied_patterns: list[str] = ["/etc/", "/var/", ".env", ".git/", "node_modules/"]
-    guardian_enabled: bool = False
-    guardian_interval: int = 300
-    autonomous_enabled: bool = False
-    thinking_enabled: bool = False
-    reasoning_effort: str = ""
-    # agent 层 429 自动重试次数（仅瞬时码；0=关闭）。见 AgentConfig.llm_retry_429。
-    llm_retry_429: int = 2
-    # 需确认工具挂起等人裁决的上限（秒）；0=不过期。见 AgentConfig.approval_timeout_seconds。
-    approval_timeout_seconds: int = 24 * 60 * 60
-    # 上下文压缩：auto_compact 开着则每轮自动压缩历史；compact_threshold 是前端
-    # token 卡占比达到该值时弹框提醒压缩的阈值（0~1）。见 AgentConfig.auto_compact。
-    auto_compact: bool = True
-    compact_threshold: float = 0.8
-    # 浏览器（CDP 网页对话）能否执行 code_run。默认关：CDP 路径不挂审批协调器，
-    # code_run 直接 denied 并提示开启本配置。用户端聊天页不受影响（照旧走审批）。
-    browser_code_run_enabled: bool = False
+    # D6 指令定义：每次 run 注入编辑器的指令（取代旧 system_prompt，后者已退役）。
+    instructions: str = ""
+    # D11 Access 三档：only_me（默认）/ entire_workspace / specific_people。
+    access: str = "only_me"
+    # access=specific_people 时列出的成员 uid；其他档位忽略入参、恒存 []。
+    access_members: list[str] = []
+    # 本体：哪台机器上的哪个编辑器。node_id='' = 服务端常驻（内置 lubricant）；
+    # 「内置 vs 自定义」不是类型，类型=provider。
+    node_id: str = ""
+    provider: str = "lubricant"
+    project_id: str | None = None
+    # 节点编辑器的运行时载体（任务派发链路仍按 env 走）；内置为 NULL。
+    env_id: str | None = None
     # 网关秘钥绑定：agent LLM 走网关 dispatch_entry（计费/限流/归属闭环）。
-    # 主 Agent 必须选（网关 api_keys.id + 模型名）；子 Agent 可空（跟随主）。
     main_api_key_id: int | None = None
     main_model: str = ""
-    subagent_api_key_id: int | None = None
-    subagent_model: str = ""
-    # 子 Agent 岗位/难度 → 模型映射（{"roles":{...},"categories":{...}}，值是网关
-    # 模型 id）。空 = 未配 → 运行时逐层回落，行为与改动前一致。
-    subagent_model_map: dict = {}
-    # 定时任务默认 key/模型：无人值守跑批常要换个更便宜/更稳的模型，且不该借用
-    # subagent_*（那是「主 agent 派生的并行子任务」）。留空则回退主 Agent。
-    scheduled_api_key_id: int | None = None
-    scheduled_model: str = ""
-    mcp_user_id: int | None = None
-    # 团队共享：true 时同 team 成员可见可用；false 仅 owner 可见。
-    is_team_shared: bool = False
+    # 编辑器模型 → 平台模型映射 {main, slots}（per-provider 形状）。
+    model_mapping: dict = {}
+    # 思考档位：''|low|medium|high|xhigh（部分编辑器不支持则忽略）。
+    thinking: str = ""
+    # 部分编辑器专属属性（auto_compact/max_turns/llm_retry_429/subagent_model_map…）。
+    metadata: dict = {}
 
 
 class UpdateAgentRequest(BaseModel):
+    """部分更新（仅更新显式传入字段）。"""
     display_name: str | None = None
     description: str | None = None
-    system_prompt: str | None = None
-    max_turns: int | None = None
     enabled: bool | None = None
-    memory_enabled: bool | None = None
-    skill_auto_learn: bool | None = None
-    scheduler_enabled: bool | None = None
-    workspace_root: str | None = None
-    allowed_roots: list[str] | None = None
-    denied_patterns: list[str] | None = None
-    guardian_enabled: bool | None = None
-    guardian_interval: int | None = None
-    autonomous_enabled: bool | None = None
-    thinking_enabled: bool | None = None
-    reasoning_effort: str | None = None
-    llm_retry_429: int | None = None
-    approval_timeout_seconds: int | None = None
-    auto_compact: bool | None = None
-    compact_threshold: float | None = None
-    browser_code_run_enabled: bool | None = None
+    instructions: str | None = None
+    access: str | None = None
+    access_members: list[str] | None = None
+    node_id: str | None = None
+    provider: str | None = None
+    project_id: str | None = None
+    env_id: str | None = None
     main_api_key_id: int | None = None
     main_model: str | None = None
-    subagent_api_key_id: int | None = None
-    subagent_model: str | None = None
-    subagent_model_map: dict | None = None
-    scheduled_api_key_id: int | None = None
-    scheduled_model: str | None = None
-    mcp_user_id: int | None = None
-    is_team_shared: bool | None = None
+    model_mapping: dict | None = None
+    thinking: str | None = None
+    metadata: dict | None = None
 
 
 async def _validate_agent_gateway_key(api_key_id: int, caller: str | None) -> None:
@@ -517,22 +524,27 @@ async def _validate_agent_gateway_key(api_key_id: int, caller: str | None) -> No
     await _resolve_caller_api_key(api_key_id, caller)
 
 
-async def _create_agent_principal_for(owner: str | None, name: str) -> int:
+async def _create_agent_principal_for(owner: str | None, agent_id: int) -> int:
     """按 Agent 归属建 usage_type=agent 的 principal：平台 Agent 建平台级（owner=NULL），
-    用户 Agent 建 user-owned。建 Agent 与启动对账共用这一条路径。"""
+    用户 Agent 建 user-owned。建 Agent 与启动对账共用这一条路径。
+
+    principal 名用 ``agent-<agent_id>`` 而不是 ``agent-<name>``：mcp_users 上有
+    (owner, name) 唯一索引，重名智能体会直接撞约束；agent id 是主键，天然唯一。
+    """
     import mcp_plugin_store
 
+    uname = f"agent-{int(agent_id)}"
     if owner is None:
         principal = await mcp_plugin_store.create_platform_mcp_principal(
-            f"agent-{name}",
-            description=f"agent principal for {name}",
+            uname,
+            description=f"agent principal for #{agent_id}",
             enabled=True,
             chat_enabled=False,
             usage_type="agent",
         )
         return int(principal["id"])
     return await mcp_plugin_store.create_agent_mcp_principal(
-        str(owner), f"agent-{name}", description=f"agent principal for {name}",
+        str(owner), uname, description=f"agent principal for #{agent_id}",
     )
 
 
@@ -567,7 +579,7 @@ async def reconcile_agent_mcp_principals() -> dict[str, int]:
         if ok:
             kept += 1
             continue
-        new_id = await _create_agent_principal_for(row["user_id"], str(row["name"]))
+        new_id = await _create_agent_principal_for(row["user_id"], agent_id)
         async with PostgresClient.pool.acquire() as conn:
             bound_id = await conn.fetchval(
                 """
@@ -605,116 +617,117 @@ async def reconcile_agent_mcp_principals() -> dict[str, int]:
 
 @router.post("/agents")
 async def create_agent(request: CreateAgentRequest, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """创建 Agent（敏感写操作，多重校验与副作用）。
+    """创建统一智能体（本体 + 身份 + 大脑 + 访问 + metadata）。
 
-    - 必填网关 key + 模型（main_api_key_id/main_model），形成计费/限流/归属闭环；
-      子 Agent/定时 key 可选，写库前按 owner 校验 key 可用性。
+    - 必填网关 key + 模型（main_api_key_id/main_model），形成计费/限流/归属闭环。
     - 自动创建 usage_type=agent 的 MCP principal 并绑定（失败 500）；落库失败回滚
       该 principal 避免孤儿。
-    - owner 恒为真实 uid；团队共享由 is_team_shared+team_id 表达。
-    - 附带初始化 Agent 私有记忆文件，并签发 MCP 身份 token（明文只随本次响应返回，
-      token 表只存哈希）。
+    - owner 恒为真实 uid；可见性按 access（owner 团队由 mc_team_members 现算）。
+    - metadata 里的 subagent_model_map 非空时校验模型可执行集合。
+    - 初始化工作目录（data/agents/<id>/）并签发 MCP 身份 token（只回明文一次）。
     """
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
-    # 主 Agent 必须绑定可用网关 key + 模型（LLM 走网关，形成计费/限流/归属闭环）。
-    if not request.main_api_key_id:
-        raise HTTPException(400, "请选择主 Agent 的网关 API Key")
-    if not (request.main_model or "").strip():
-        raise HTTPException(400, "请选择主 Agent 的模型")
-    await _validate_agent_gateway_key(request.main_api_key_id, caller)
-    if request.subagent_api_key_id:
-        await _validate_agent_gateway_key(request.subagent_api_key_id, caller)
-    if request.scheduled_api_key_id:
-        await _validate_agent_gateway_key(request.scheduled_api_key_id, caller)
-    _validate_approval_timeout(request.approval_timeout_seconds)
-    # 岗位/难度 → 模型映射归一 + 校验：空 map = 未配 → 存 '{}'（运行时逐层回落）。
-    # 非空时每个模型值必须落在被使用 key 的可执行集合内（子 key 已绑用子 key，否则
-    # 主 key——与运行时 fork/专用 key 分支同源）；非法值直接抛错，不静默丢。
+    metadata = dict(request.metadata or {})
+    # 编辑器自带凭据模式（仅非内置编辑器）：允许编辑器用它自带的 API Key / 模型
+    # 跑（metadata.use_editor_credentials）——平台不铸子 Key、任务派发走 keyless
+    # （见 task_service.create_task 的 _allow_keyless_dispatch）。此时网关 Key /
+    # 模型不再是必填；内置（lubricant）不走这条——它没有"自带凭据"一说。
+    provider = (request.provider or "lubricant").strip().lower() or "lubricant"
+    use_editor_credentials = bool(metadata.get("use_editor_credentials")) and provider != "lubricant"
+    if use_editor_credentials:
+        metadata["use_editor_credentials"] = True
+    else:
+        metadata.pop("use_editor_credentials", None)
+    if not use_editor_credentials:
+        if not request.main_api_key_id:
+            raise HTTPException(400, "请选择主 Agent 的网关 API Key")
+        if not (request.main_model or "").strip():
+            raise HTTPException(400, "请选择主 Agent 的模型")
+        await _validate_agent_gateway_key(request.main_api_key_id, caller)
+    # 子 Agent 岗位/难度 → 模型映射（metadata.subagent_model_map）：非空时校验模型集。
     from agent_service_v2.agent_main import _normalize_subagent_model_map
-    normalized_map = _normalize_subagent_model_map(request.subagent_model_map)
-    _map_values = [v for block in normalized_map.values() for v in block.values() if v]
-    if _map_values:
-        from user_platform.task_service import _validate_models_for_key
-        await _validate_models_for_key(
-            request.subagent_api_key_id or request.main_api_key_id,
-            _map_values,
-            active_model=_map_values[0],
-        )
-    subagent_model_map_json = json.dumps(normalized_map, ensure_ascii=False)
-    # mcp_user_id 创建时由后端自动建一个 usage_type=agent 的 principal 并绑定，
-    # 不再接受请求传入（用户在 Agent 详情页配置该 principal 的权限）。
-    # 平台 Agent（caller=None）建平台级 principal（owner=NULL）。
-    auto_principal_id: int | None = None
-    try:
-        auto_principal_id = await _create_agent_principal_for(caller, request.name)
-    except Exception as exc:  # noqa: BLE001
-        # MCP 配置主体是 Agent MCP 管理的必要组成，创建失败不能留下一个永远空白、
-        # 无法管理 MCP 的 Agent。
-        logger.exception("[agent] auto-create mcp principal failed for %s", request.name)
-        raise HTTPException(500, f"初始化 Agent MCP 配置失败: {exc}") from exc
-    # owner 永远是真实 uid（caller 为 uid 时用它；应急 Bearer 管理员解析真实 admin），
-    # 不再写 user_id NULL（NULL 曾被当作平台 Agent 全员共享，与多用户隔离冲突）。
-    # 团队共享由显式 is_team_shared + team_id 表达。
+    normalized_map = _normalize_subagent_model_map(metadata.get("subagent_model_map"))
+    if normalized_map.get("roles") or normalized_map.get("categories"):
+        metadata["subagent_model_map"] = normalized_map
+        _map_values = [v for block in normalized_map.values() for v in block.values() if v]
+        if _map_values:
+            from user_platform.task_service import _validate_models_for_key
+            await _validate_models_for_key(
+                request.main_api_key_id, _map_values, active_model=_map_values[0],
+            )
+    # 审批等待上限（metadata.approval_timeout_seconds，0 或 [60, 7 天]）。
+    if "approval_timeout_seconds" in metadata:
+        _validate_approval_timeout(int(metadata["approval_timeout_seconds"]))
+    # Access 三档归一：非 specific_people 档清空成员。
+    access_level, access_members_clean = _normalize_agent_access(
+        request.access, request.access_members,
+    )
+    access_members_json = json.dumps(access_members_clean, ensure_ascii=False)
+    # 本体/大脑归一。
+    provider = (request.provider or "lubricant").strip().lower() or "lubricant"
+    node_id = (request.node_id or "").strip()
+    project_id = request.project_id or None
+    env_id = request.env_id or None
+    model_mapping_json = json.dumps(request.model_mapping or {}, ensure_ascii=False)
+    thinking = (request.thinking or "").strip().lower()
+    if thinking not in ("", "low", "medium", "high", "xhigh"):
+        thinking = ""
+    metadata_json = json.dumps(metadata, ensure_ascii=False)
     owner_uid = await _resolve_agent_owner(caller)
-    team_id = await _resolve_team_id_safe(owner_uid)
+    # 先落 Agent 行拿到 int id，再按 id 建 principal 回填 mcp_user_id。
+    # 顺序刻意如此：principal 名用 agent-<id>（mcp_users 的 (owner,name) 唯一索引
+    # 不允许用 name——重名智能体会撞约束），而 id 只有 INSERT 后才有。
     async with PostgresClient.pool.acquire() as conn:
         try:
             row = await conn.fetchrow(
                 """
                 INSERT INTO agents(
-                    name, display_name, description, api_key, model, system_prompt, max_turns,
-                    enabled, memory_enabled, skill_auto_learn, scheduler_enabled,
-                    workspace_root, allowed_roots, denied_patterns,
-                    guardian_enabled, guardian_interval, autonomous_enabled,
-                    thinking_enabled, reasoning_effort, llm_retry_429, mcp_user_id, user_id,
-                    main_api_key_id, main_model, subagent_api_key_id, subagent_model,
-                    subagent_model_map,
-                    approval_timeout_seconds, team_id, is_team_shared,
-                    scheduled_api_key_id, scheduled_model, browser_code_run_enabled,
-                    auto_compact, compact_threshold
-                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26::jsonb,$27,$28,$29,$30,$31,$32,$33,$34,$35)
+                    name, display_name, description, instructions,
+                    enabled, user_id,
+                    main_api_key_id, main_model, model_mapping, thinking,
+                    access, access_members,
+                    node_id, provider, project_id, env_id, metadata
+                ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12::jsonb,$13,$14,$15,$16,$17::jsonb)
                 RETURNING *
                 """,
                 request.name, request.display_name or request.name, request.description,
-                "", request.main_model, request.system_prompt, request.max_turns,
-                request.enabled, request.memory_enabled, request.skill_auto_learn,
-                request.scheduler_enabled,
-                request.workspace_root, request.allowed_roots, request.denied_patterns,
-                request.guardian_enabled, request.guardian_interval, request.autonomous_enabled,
-                request.thinking_enabled, request.reasoning_effort, request.llm_retry_429,
-                auto_principal_id, owner_uid,
-                request.main_api_key_id, request.main_model,
-                request.subagent_api_key_id, request.subagent_model or "",
-                subagent_model_map_json,
-                request.approval_timeout_seconds,
-                team_id, request.is_team_shared,
-                request.scheduled_api_key_id, request.scheduled_model or "",
-                request.browser_code_run_enabled,
-                request.auto_compact, request.compact_threshold,
+                request.instructions or "",
+                request.enabled, owner_uid,
+                request.main_api_key_id, request.main_model, model_mapping_json, thinking,
+                access_level, access_members_json,
+                node_id, provider, project_id, env_id, metadata_json,
             )
         except Exception as e:
-            # Agent 落库失败：回滚刚建的 principal，避免孤儿 principal。
-            if auto_principal_id is not None:
-                try:
-                    import mcp_plugin_store as _store
-                    await _store.delete_mcp_principal(auto_principal_id)
-                except Exception:  # noqa: BLE001
-                    pass
             raise HTTPException(500, str(e))
     agent_id = row["id"]
-    result = await _agent_row_to_dict(row)
-    # GA memory is Agent-private and file-backed. Initialise it immediately so
-    # the first conversation has L1/L2 files and built-in SOP pointers even
-    # before SOP selection.
+    # 建 principal（usage_type=agent）并回填 mcp_user_id；平台 Agent（caller=None）
+    # 建平台级。失败则回滚刚落的 Agent 行，避免半成品。
+    auto_principal_id: int | None = None
     try:
-        from agent_service_v2.file_memory import ensure_agent_memory
-        ensure_agent_memory(agent_id)
+        auto_principal_id = await _create_agent_principal_for(owner_uid, int(agent_id))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[memory] initialize Agent files failed agent=%s: %s", agent_id, exc)
-    # 为 agent 签发一个身份 token，作为其启动时连内部 MCP runtime 的环境变量。
-    # 明文只此一次返回（token 表只存哈希）；失败不阻断建 agent。
+        logger.exception("[agent] auto-create mcp principal failed for agent=%s", agent_id)
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute("DELETE FROM agents WHERE id=$1", agent_id)
+        raise HTTPException(500, f"初始化 Agent MCP 配置失败: {exc}") from exc
+    async with PostgresClient.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE agents SET mcp_user_id=$2, updated_at=now() WHERE id=$1",
+            agent_id, auto_principal_id,
+        )
+    # 回填后重读，让返回体带上 mcp_user_id。
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
+    result = await _agent_row_to_dict(row)
+    # 初始化工作目录（data/agents/<id>/workspace），供 code_run 落地。
+    try:
+        from agent_service_v2.file_memory import agent_workspace_root
+        agent_workspace_root(agent_id).mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] init workspace dir failed agent=%s: %s", agent_id, exc)
+    # 签发 MCP 身份 token（明文只此一次返回；失败不阻断建 agent）。
     try:
         import builtin_tool_store
         _token_row, mcp_token = await builtin_tool_store.issue_token(
@@ -723,61 +736,87 @@ async def create_agent(request: CreateAgentRequest, caller: str | None = Depends
         result["mcp_token"] = mcp_token
     except Exception as exc:  # noqa: BLE001
         logger.warning("[mcp] issue agent token failed agent=%s: %s", agent_id, exc)
-    _ensure_scheduler_running(request.scheduler_enabled)
     return result
 
 
 @router.get("/agents")
-async def list_agents(caller: str | None = Depends(get_agent_caller)) -> list[dict]:
-    """列出当前调用者可见的 Agent：管理员看全部；用户看自己创建的 + 团队共享的。"""
-    from db import PostgresClient
-    if not PostgresClient.pool:
-        return []
-    # caller=None（管理员）看全部；caller=用户 看自己创建的 + 团队共享的 Agent。
-    team_id = await _resolve_team_id_safe(caller) if caller else None
-    rows = await PostgresClient.list_agents_for_caller(caller, team_id)
-    return [await _agent_row_to_dict(row) for row in rows]
+async def list_agents(
+    caller: str | None = Depends(get_agent_caller),
+    project_id: str | None = None,
+) -> list[dict]:
+    """列出调用者可见的**智能体**（= 环境，D6 语义）。
+
+    智能体一行 = 一个环境（mc_task_environments）；lubricant 型回查 agents 表补身份
+    （name/description/access/model）。旧的内置 agent 行若没有对应环境，也作为一行
+    （见 ``service_agent_unified``）。管理员看全部；用户看自己创建的。
+    ``project_id`` 非空时按环境所属项目过滤（智能体归属项目）。
+    """
+    from user_platform.service_agent_unified import list_agent_rows
+
+    return await list_agent_rows(caller, project_id=project_id)
+
+
+@router.get("/agents/{agent_id}/detail")
+async def get_agent_detail(agent_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """智能体详情四 tab 聚合（概览/工作/能力/设置）。
+
+    ``agent_id`` 可以是 lubrous 型的 agents.id、环境 UUID、或 ``env:<uuid>``。
+    返回结构对齐前端 ``AgentDetail``。
+    """
+    from user_platform.service_agent_unified import agent_detail
+
+    detail = await agent_detail(agent_id, caller)
+    if detail is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    return detail
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """查询单个 Agent 详情（含会话/技能/SOP 统计）。
+async def get_agent(agent_id: str, caller: str | None = Depends(get_agent_caller)) -> dict:
+    """查询单个智能体详情。
 
-    可见性：自己创建的 + 团队共享；看不到别人的私有 Agent（404）。
+    兼容两类：数字 id = 内置 agent（lubricant）；环境 UUID / ``env:<uuid>`` =
+    环境型智能体。环境型走 service_agent_unified.agent_detail 的聚合，回同样的结构。
     """
+    from user_platform.service_agent_unified import agent_detail
+
+    detail = await agent_detail(agent_id, caller)
+    if detail is not None:
+        # 环境型智能体：回 AgentInstance 形状的行（非四 tab 包装），兼容旧调用方。
+        return detail.get("agent", detail)
+
+    # 回落：内置 agent 的旧详情（含会话/技能/SOP 统计），仅数字 id。
+    if not str(agent_id).isdigit():
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    int_id = int(agent_id)
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
     async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
+        row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", int_id)
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
-    # 可见性：自己创建的 + 团队共享（is_team_shared 且 team_id 匹配调用者团队）；
-    # 看不到别人的私有 Agent。改/删权限在 update/delete 里按 owner 校验。
-    await _require_agent_access(agent_id, caller)
+    await _require_agent_access(int_id, caller)
     result = await _agent_row_to_dict(row)
     # Add stats
     async with PostgresClient.pool.acquire() as conn:
         result["stats"] = {
             "conversations": await conn.fetchval(
-                "SELECT COUNT(*) FROM agent_conversations WHERE agent_id=$1", agent_id
+                "SELECT COUNT(*) FROM agent_conversations WHERE agent_id=$1", int_id
             ) or 0,
             "insights": 0,
             "facts": 0,
             "sops": 0,
-            # L3 learned-skill text count (agent.memory legacy table), matching
-            # the "L3 技能" label in the agent manager UI.
             "skills": await conn.fetchval(
-                "SELECT COUNT(*) FROM agent_skills WHERE agent_id=$1", agent_id
+                "SELECT COUNT(*) FROM agent_skills WHERE agent_id=$1", int_id
             ) or 0,
-            # scheduled_tasks 计数已删（定时任务面下线，cron 统一走工作流）。
         }
     try:
         from agent_service_v2.sop_service import list_for_agent
 
-        result["stats"]["sops"] = len((await list_for_agent(agent_id)).get("selected_ids", []))
+        result["stats"]["sops"] = len((await list_for_agent(int_id)).get("selected_ids", []))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[agent] SOP stats unavailable agent=%s: %s", agent_id, exc)
+        logger.warning("[agent] SOP stats unavailable agent=%s: %s", int_id, exc)
     return result
 
 
@@ -813,15 +852,15 @@ async def get_agent_skills(agent_id: int, caller: str | None = Depends(get_agent
 
 @router.get("/agents/{agent_id}/sops")
 async def get_agent_sops(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """Read-only view of the SOPs in effect for one Agent.
+    """SOPs in effect for one Agent + the custom SOP ids explicitly bound to it.
 
     Effective SOPs = built-in catalog SOPs (auto-effective for every Agent) +
     custom catalog SOPs explicitly bound to this Agent + Agent-private distilled
-    SOPs under ``memory/sop/``. Per-Agent binding is a backend capability; the
-    resource page's install interaction is not wired yet.
+    SOPs under ``memory/sop/``. ``bound_ids`` lets the editor UI pre-check the
+    currently-bound custom SOPs.
     """
     from db import PostgresClient
-    from agent_service_v2.sop_service import list_for_agent
+    from agent_service_v2.sop_service import list_for_agent, list_bound_sop_ids
 
     row = await PostgresClient.get_agent(agent_id)
     if not row:
@@ -829,7 +868,63 @@ async def get_agent_sops(agent_id: int, caller: str | None = Depends(get_agent_c
     owner = row.get("user_id")
     if caller is not None and owner is not None and str(owner) != str(caller):
         raise HTTPException(404, f"Agent {agent_id} not found")
-    return await list_for_agent(agent_id)
+    result = await list_for_agent(agent_id)
+    result["bound_ids"] = await list_bound_sop_ids(agent_id)
+    return result
+
+
+class SetAgentSopsRequest(BaseModel):
+    # 要绑定到该 Agent 的自定义 SOP id 列表（全量替换：不在表内的旧绑定解绑）。
+    # 内置 SOP 自动生效、不进此表（bind_sop 会拒），传进来会被忽略。
+    sop_ids: list[str] = []
+
+
+@router.put("/agents/{agent_id}/sops")
+async def set_agent_sops(
+    agent_id: int, request: SetAgentSopsRequest, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """把 Agent 绑定的自定义 SOP 设为 ``sop_ids`` 全集（向导/详情能力页保存用）。
+
+    全量替换语义：现绑定的、不在目标集合里的 → 解绑；目标集合里新增的 → 绑定。
+    owner 校验后执行，内置 SOP（自动生效）跳过绑定。
+    """
+    from db import PostgresClient
+    from agent_service_v2.sop_service import (
+        bind_sop, list_bound_sop_ids, list_catalog, unbind_sop,
+    )
+
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    row = await PostgresClient.get_agent(agent_id)
+    if not row:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    owner = row.get("user_id")
+    if caller is not None and owner is not None and str(owner) != str(caller):
+        raise HTTPException(404, f"Agent {agent_id} not found")
+
+    target = {str(s).strip() for s in request.sop_ids if str(s).strip()}
+    current = {str(s) for s in await list_bound_sop_ids(agent_id)}
+    # 解绑：现在绑了但目标没有。
+    for sop_id in current - target:
+        try:
+            await unbind_sop(agent_id, sop_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort per-item
+            logger.warning("[agent] unbind sop %s from %s failed: %s", sop_id, agent_id, exc)
+    # 绑定：目标里有但现在没绑。
+    builtin_ids = {str(r.get("id")) for r in await list_catalog(include_disabled=False)
+                   if r.get("is_builtin")}
+    for sop_id in target - current:
+        if sop_id in builtin_ids:
+            continue  # 内置自动生效，忽略显式绑定请求
+        try:
+            await bind_sop(agent_id, sop_id)
+        except FileNotFoundError:
+            raise HTTPException(400, f"SOP 不存在：{sop_id}")
+        except ValueError:
+            continue  # bind_sop 对内置拒绑，这里跳过
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"绑定 SOP {sop_id} 失败：{exc}")
+    return {"ok": True, "bound_ids": await list_bound_sop_ids(agent_id)}
 
 
 @router.get("/agents/by-mcp-user/{principal_id}")
@@ -987,26 +1082,15 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
     owner = None if caller is None else caller
     if request.main_api_key_id is not None:
         await _validate_agent_gateway_key(request.main_api_key_id, owner)
-    if request.subagent_api_key_id is not None:
-        await _validate_agent_gateway_key(request.subagent_api_key_id, owner)
-    if request.scheduled_api_key_id is not None:
-        await _validate_agent_gateway_key(request.scheduled_api_key_id, owner)
-    # MCP 服务授权由绑定 principal 管理，Agent 本身不再保存服务清单。
-    # mcp_user_id 由建 Agent 时后端自动绑定，详情页不允许换绑——用户通过通用权限
-    # 编辑器配置该已绑定 principal 的权限，而非改绑别的 principal。
-    # （request.mcp_user_id 即使传入也忽略。）
-    _validate_approval_timeout(request.approval_timeout_seconds)
+    # MCP 服务授权由绑定 principal 管理，详情页不允许换绑 mcp_user_id。
+    # metadata 里的 approval_timeout_seconds 显式出现才校验。
+    if "metadata" in request.model_fields_set and isinstance(request.metadata, dict):
+        if "approval_timeout_seconds" in request.metadata:
+            _validate_approval_timeout(int(request.metadata["approval_timeout_seconds"]))
 
     field_map = {
         "display_name": str, "description": str,
-        "system_prompt": str, "max_turns": int, "enabled": bool, "memory_enabled": bool,
-        "skill_auto_learn": bool, "scheduler_enabled": bool, "workspace_root": str,
-        "allowed_roots": list, "denied_patterns": list, "guardian_enabled": bool,
-        "guardian_interval": int, "autonomous_enabled": bool,
-        "thinking_enabled": bool, "reasoning_effort": str, "llm_retry_429": int,
-        "approval_timeout_seconds": int, "browser_code_run_enabled": bool,
-        "auto_compact": bool, "compact_threshold": float,
-        "main_model": str, "subagent_model": str, "scheduled_model": str,
+        "enabled": bool, "main_model": str,
     }
     for field_name, field_type in field_map.items():
         value = getattr(request, field_name, None)
@@ -1015,40 +1099,78 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
             params.append(value)
             param_idx += 1
 
-    # 网关 key id：显式出现在请求里才更新（允许传 null 解绑，子 Agent 回退到跟随主）。
-    for key_field in ("main_api_key_id", "subagent_api_key_id", "scheduled_api_key_id"):
-        if key_field in request.model_fields_set:
-            updates.append(f"{key_field}=${param_idx}")
-            params.append(getattr(request, key_field))
-            param_idx += 1
-
-    # 岗位/难度 → 模型映射：显式出现才更新（允许传 {} 清空回退旧行为）。非空时校验
-    # 每个模型值落在「生效的子 key」可执行集合内——key 可能本次没改，故现读一行解析
-    # 生效 key（子 key 已绑用子 key，否则主 key），与运行时同源。
-    if "subagent_model_map" in request.model_fields_set:
-        from agent_service_v2.agent_main import _normalize_subagent_model_map
-        normalized_map = _normalize_subagent_model_map(request.subagent_model_map)
-        _map_values = [v for block in normalized_map.values() for v in block.values() if v]
-        if _map_values:
-            from user_platform.task_service import _validate_models_for_key
-            async with PostgresClient.pool.acquire() as conn:
-                cur = await conn.fetchrow(
-                    "SELECT main_api_key_id, subagent_api_key_id FROM agents WHERE id=$1",
-                    agent_id,
-                )
-            eff_sub = request.subagent_api_key_id if "subagent_api_key_id" in request.model_fields_set else (cur["subagent_api_key_id"] if cur else None)
-            eff_main = request.main_api_key_id if "main_api_key_id" in request.model_fields_set else (cur["main_api_key_id"] if cur else None)
-            await _validate_models_for_key(
-                eff_sub or eff_main, _map_values, active_model=_map_values[0],
-            )
-        updates.append(f"subagent_model_map=${param_idx}::jsonb")
-        params.append(json.dumps(normalized_map, ensure_ascii=False))
+    # 网关 key id：显式出现才更新（允许传 null 解绑）。
+    if "main_api_key_id" in request.model_fields_set:
+        updates.append(f"main_api_key_id=${param_idx}")
+        params.append(getattr(request, "main_api_key_id"))
         param_idx += 1
 
-    # 团队共享开关：仅 owner 可切换（owner 校验已在上面通过）。
-    if request.is_team_shared is not None:
-        updates.append(f"is_team_shared=${param_idx}")
-        params.append(bool(request.is_team_shared))
+    # D6 指令定义：显式出现才更新（空串 = 清空，允许）。
+    if "instructions" in request.model_fields_set and request.instructions is not None:
+        updates.append(f"instructions=${param_idx}")
+        params.append(str(request.instructions))
+        param_idx += 1
+
+    # D11 Access 三档：档位或成员任一显式出现就整体归一重写（成员表随档位走：
+    # 非 specific_people 恒存 []）。access_members 单独出现时按现档位归一。
+    if "access" in request.model_fields_set or "access_members" in request.model_fields_set:
+        async with PostgresClient.pool.acquire() as conn:
+            cur = await conn.fetchrow("SELECT access FROM agents WHERE id=$1", agent_id)
+        eff_access = (
+            request.access if "access" in request.model_fields_set and request.access is not None
+            else (cur["access"] if cur else None)
+        )
+        eff_members = (
+            request.access_members if "access_members" in request.model_fields_set and request.access_members is not None
+            else None
+        )
+        access_level, access_members_clean = _normalize_agent_access(eff_access, eff_members)
+        updates.append(f"access=${param_idx}")
+        params.append(access_level)
+        param_idx += 1
+        updates.append(f"access_members=${param_idx}::jsonb")
+        params.append(json.dumps(access_members_clean, ensure_ascii=False))
+        param_idx += 1
+
+    # 统一智能体本体/大脑字段。
+    for field_name in ("node_id", "provider", "thinking"):
+        value = getattr(request, field_name, None)
+        if value is not None:
+            if field_name == "thinking" and str(value).strip().lower() not in ("", "low", "medium", "high", "xhigh"):
+                raise HTTPException(400, "thinking 必须为 low/medium/high/xhigh 或空")
+            if field_name == "provider":
+                value = str(value).strip().lower() or "lubricant"
+            updates.append(f"{field_name}=${param_idx}")
+            params.append(value)
+            param_idx += 1
+    # project_id / env_id 允许显式置空（解绑项目/运行时载体）。
+    for field_name in ("project_id", "env_id"):
+        if field_name in request.model_fields_set:
+            updates.append(f"{field_name}=${param_idx}")
+            params.append(getattr(request, field_name) or None)
+            param_idx += 1
+    # model_mapping / metadata：显式出现才整体重写（jsonb）。metadata 非空时校验
+    # 内嵌的 subagent_model_map 模型集（key 可能本次没改，现读一行解析生效 key）。
+    if "model_mapping" in request.model_fields_set:
+        updates.append(f"model_mapping=${param_idx}::jsonb")
+        params.append(json.dumps(request.model_mapping or {}, ensure_ascii=False))
+        param_idx += 1
+    if "metadata" in request.model_fields_set:
+        _meta = dict(request.metadata or {})
+        _sub_map = _meta.get("subagent_model_map")
+        if _sub_map:
+            from agent_service_v2.agent_main import _normalize_subagent_model_map
+            _norm = _normalize_subagent_model_map(_sub_map)
+            _vals = [v for b in _norm.values() for v in b.values() if v]
+            if _vals:
+                async with PostgresClient.pool.acquire() as conn:
+                    cur = await conn.fetchrow("SELECT main_api_key_id FROM agents WHERE id=$1", agent_id)
+                _eff_main = request.main_api_key_id if "main_api_key_id" in request.model_fields_set else (cur["main_api_key_id"] if cur else None)
+                from user_platform.task_service import _validate_models_for_key
+                await _validate_models_for_key(_eff_main, _vals, active_model=_vals[0])
+            _meta["subagent_model_map"] = _norm
+        updates.append(f"metadata=${param_idx}::jsonb")
+        params.append(json.dumps(_meta, ensure_ascii=False))
         param_idx += 1
 
     # mcp_user_id 不再支持 update 改绑（建 Agent 时自动绑定，详情页只配权限）。
@@ -1064,7 +1186,6 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
         )
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
-    _ensure_scheduler_running(request.scheduler_enabled)
     return await _agent_row_to_dict(row)
 
 
@@ -1110,60 +1231,414 @@ async def toggle_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
     return {"id": row["id"], "enabled": row["enabled"]}
 
 
-@router.get("/agents/{agent_id}/memory")
-async def get_agent_memory(
-    agent_id: int, limit: int = 50, caller: str | None = Depends(get_agent_caller)
-) -> MemoryResponse:
-    """读取 Agent 私有记忆（L1 洞察 / L2 事实 / L4 归档）。
+class AgentAccessPatchRequest(BaseModel):
+    access: str | None = None
+    access_members: list[str] | None = None
+    access_squad_id: str | None = None
 
-    记忆是 Agent 私有数据：仅 owner 或同团队共享成员可读。
-    """
+
+@router.patch("/agents/{agent_id}/access")
+async def update_agent_access(
+    agent_id: int, request: AgentAccessPatchRequest, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """详情页「访问权限」子 tab 的写入口（owner 校验后按 access 三档归一重写）。"""
     from db import PostgresClient
-    # 记忆是 Agent 私有数据：仅 owner（或同团队共享 agent 的成员）可读。
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
-    await _require_agent_access(agent_id, caller)
-    from agent_service_v2 import file_memory as fm
+    if caller is not None and await PostgresClient.get_agent_owned(caller, agent_id) is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE agents
+            SET access=$2, access_members=$3::jsonb, updated_at=now()
+            WHERE id=$1
+            RETURNING access, access_members
+            """,
+            agent_id,
+            request.access or "only_me",
+            json.dumps(
+                _normalize_agent_access(request.access, request.access_members)[1],
+                ensure_ascii=False,
+            ),
+        )
+    if not row:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    return {
+        "access": row["access"],
+        "access_members": _jsonb_list(row.get("access_members")),
+        "access_squad_id": None,
+    }
 
-    fm.ensure_agent_memory(agent_id)
-    memory = MemorySystem(agent_id=agent_id)
-    l4 = await memory.get_l4_archive(limit=limit)
-    return MemoryResponse(
-        l1_insights=[{"content": fm.read_l1(agent_id)}],
-        l2_facts=[{"content": fm.read_l2(agent_id)}],
-        l4_archive=l4,
-    )
+
+class AgentEnvVarsPatchRequest(BaseModel):
+    main_model: str | None = None
+    model_mapping: dict | None = None
+    thinking: str | None = None
+    metadata: dict | None = None
+
+
+@router.patch("/agents/{agent_id}/env-vars")
+async def update_agent_env_vars(
+    agent_id: int, request: AgentEnvVarsPatchRequest, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """详情页「通用设置」的写入口：主模型 / 映射 / 思考档位 / metadata（局部覆盖）。"""
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    if caller is not None and await PostgresClient.get_agent_owned(caller, agent_id) is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    sets: list[str] = []
+    args: list[Any] = [agent_id]
+    idx = 2
+    if request.main_model is not None:
+        sets.append(f"main_model=${idx}")
+        args.append(request.main_model.strip())
+        idx += 1
+    if request.model_mapping is not None:
+        sets.append(f"model_mapping=${idx}::jsonb")
+        args.append(json.dumps(request.model_mapping, ensure_ascii=False))
+        idx += 1
+    if request.thinking is not None:
+        eff = str(request.thinking).strip().lower()
+        if eff not in ("", "low", "medium", "high", "xhigh"):
+            raise HTTPException(400, "thinking 必须为 low/medium/high/xhigh 或空")
+        sets.append(f"thinking=${idx}")
+        args.append(eff)
+        idx += 1
+    if request.metadata is not None:
+        # metadata 局部合并（已有键保留，传入键覆盖）。
+        sets.append(f"metadata=${idx}::jsonb")
+        async with PostgresClient.pool.acquire() as conn:
+            cur = await conn.fetchrow("SELECT metadata FROM agents WHERE id=$1", agent_id)
+        merged = _jsonb_dict(cur.get("metadata")) if cur else {}
+        merged.update(request.metadata)
+        args.append(json.dumps(merged, ensure_ascii=False))
+        idx += 1
+    if not sets:
+        raise HTTPException(400, "No fields to update")
+    sets.append("updated_at=now()")
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"UPDATE agents SET {', '.join(sets)} WHERE id=$1 RETURNING *", *args,
+        )
+    if not row:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    result = await _agent_row_to_dict(row)
+    return {
+        "main_model": result.get("main_model"),
+        "model_mapping": result.get("model_mapping"),
+        "thinking": result.get("thinking"),
+        "metadata": result.get("metadata"),
+    }
+
+
+class AgentCapabilitiesPatchRequest(BaseModel):
+    instructions: str | None = None
+    # 技能（SOP）绑定集（全量替换语义：不在表内的旧绑定解绑；内置跳过）。
+    skills: list[str] | None = None
+    # MCP / 平台能力：服务 id 全集（grant_key=service）。平台能力（内置服务）与
+    # 扩展 MCP 同一条 grants 通道——运行时 resolve_effective_services 只挂有
+    # grant 行的服务，所以「勾了才有」，两段在 UI 上分开只是分类，不是两套机制。
+    mcp_services: list[str] | None = None
+    # 插件：资源池引用 id 全集（写 mc_task_environment_resources(kind=plugin)，
+    # 按 agent 的 env_id 键——节点同步链路吃它）。
+    plugins: list[str] | None = None
+
+
+@router.get("/capability-catalog")
+async def get_capability_catalog(
+    agent_id: int | None = None, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """能力选择器的候选全集（向导创建 / 详情能力 tab 共用）。
+
+    四块（与 UI 的四段一一对应）：
+
+    * ``platform`` —— 平台能力：内置 MCP 服务（cdp-bridge / mail / device-control /
+      kb / defect / testing / squad / worktask / automation / version / attachment /
+      memory…）。**不是自动挂载**：运行时只挂 principal 有 grant 行的服务，所以
+      这里必须可勾选，勾了才生效。
+    * ``mcp`` —— 扩展 MCP：管理端配置与用户自配的非内置服务。
+    * ``skills`` —— 技能目录：SOP 目录全量（``is_builtin`` 标记内置，内置恒生效）。
+    * ``plugins`` —— 插件：资源池里调用者可见的 plugin 引用（节点侧安装）。
+
+    ``selected`` 给已选状态（编辑已有智能体时回填）：平台/MCP 来自 principal
+    的 service grants，技能来自 SOP 绑定表，插件来自 env 资源行。
+    """
+    import mcp_plugin_store
+
+    reserved_scene = {"marketplace-status", "issue-workflow", "review-result"}
+    memory_service_name = "memory"
+
+    async def _summary(svc: dict, source: str) -> dict:
+        tools_cache = svc.get("tools_cache") or []
+        return {
+            "id": int(svc["id"]),
+            "name": str(svc.get("name") or ""),
+            "display_name": svc.get("display_name") or svc.get("name") or "",
+            "description": svc.get("description") or "",
+            "source": source,
+            "kind": svc.get("kind") or ("builtin" if svc.get("builtin") else "custom"),
+            "tool_count": len(tools_cache) if isinstance(tools_cache, list) else 0,
+            "enabled": bool(svc.get("enabled")),
+            "required_param": svc.get("required_param") or "",
+            "category": svc.get("category") or "",
+        }
+
+    try:
+        all_services = await mcp_plugin_store.list_services()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] capability-catalog list_services failed: %s", exc)
+        all_services = []
+
+    platform_items: list[dict] = []
+    mcp_items: list[dict] = []
+    for svc in all_services:
+        name = str(svc.get("name") or "")
+        if name in reserved_scene:
+            continue
+        is_builtin = bool(svc.get("builtin")) or (svc.get("kind") or "stdio") == "builtin"
+        if is_builtin:
+            platform_items.append(await _summary(svc, "builtin"))
+            continue
+        owner = svc.get("user_id")
+        if owner is None:
+            mcp_items.append(await _summary(svc, "admin"))
+        elif caller is None or str(owner) == str(caller):
+            mcp_items.append(await _summary(svc, "upstream"))
+    # 记忆置顶：它是每个智能体的必选基础能力（内置恒挂、编辑器可选）。
+    platform_items.sort(key=lambda s: (s["name"] != memory_service_name, s["name"]))
+
+    # 技能目录：SOP 全量（内置标记保留，前端把内置渲染成不可取消的徽标/必选行）。
+    skills: list[dict] = []
+    try:
+        from agent_service_v2.sop_service import list_catalog
+
+        for row in await list_catalog(include_disabled=False):
+            skills.append({
+                "id": str(row.get("id")),
+                "name": row.get("name") or "",
+                "description": row.get("description") or "",
+                "filename": row.get("filename") or "",
+                "is_builtin": bool(row.get("is_builtin")),
+                "enabled": bool(row.get("enabled", True)),
+            })
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] capability-catalog sop catalog failed: %s", exc)
+
+    # 插件：资源池里调用者可见的 plugin 引用（节点侧安装，平台下发）。
+    plugins: list[dict] = []
+    if caller is not None:
+        try:
+            import resource_store
+            from user_platform.deps import resolve_team_id
+            from user_platform.resource_reference_service import _team_is_admin
+
+            team_id = await resolve_team_id(str(caller))
+            if team_id:
+                rows = await resource_store.visible_references(
+                    str(caller), team_id, resource_type="plugin",
+                    is_admin=await _team_is_admin(str(caller), team_id),
+                )
+                plugins = [
+                    {
+                        "id": str(r.get("id")),
+                        "name": r.get("display_name") or r.get("name") or "",
+                        "description": r.get("description") or "",
+                        "version": r.get("version") or "",
+                    }
+                    for r in rows
+                ]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[agent] capability-catalog plugins failed: %s", exc)
+
+    selected = {"platform": [], "mcp": [], "skills": [], "plugins": []}
+    if agent_id is not None:
+        try:
+            async with PostgresClient.pool.acquire() as conn:
+                arow = await conn.fetchrow(
+                    "SELECT mcp_user_id, env_id FROM agents WHERE id=$1", int(agent_id),
+                )
+            if arow:
+                if arow.get("mcp_user_id"):
+                    ids = await mcp_plugin_store.list_services_for_mcp_user(
+                        int(arow["mcp_user_id"])
+                    )
+                    builtin_ids = {s["id"] for s in platform_items}
+                    selected["platform"] = [i for i in ids if i in builtin_ids]
+                    selected["mcp"] = [i for i in ids if i not in builtin_ids]
+                if arow.get("env_id"):
+                    async with PostgresClient.pool.acquire() as conn:
+                        prows = await conn.fetch(
+                            "SELECT resource_id FROM mc_task_environment_resources "
+                            "WHERE env_id=$1 AND kind='plugin'",
+                            arow["env_id"],
+                        )
+                    selected["plugins"] = [str(r["resource_id"]) for r in prows]
+            from agent_service_v2.sop_service import list_bound_sop_ids
+
+            selected["skills"] = [str(s) for s in await list_bound_sop_ids(int(agent_id))]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[agent] capability-catalog selected failed: %s", exc)
+
+    return {
+        "platform": platform_items,
+        "mcp": mcp_items,
+        "skills": skills,
+        "plugins": plugins,
+        "selected": selected,
+    }
+
+
+@router.patch("/agents/{agent_id}/capabilities")
+async def update_agent_capabilities(
+    agent_id: int, request: AgentCapabilitiesPatchRequest, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """详情页/向导「能力」写入口：指令 + 技能 + 平台能力/MCP + 插件。
+
+    平台能力与扩展 MCP 共用 principal 的 service grants（运行时只挂有 grant 行的
+    服务）。记忆（memory）是必选基础能力：无论请求传什么，都保证它在 grants 里。
+    """
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    if caller is not None and await PostgresClient.get_agent_owned(caller, agent_id) is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    if request.instructions is not None:
+        async with PostgresClient.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE agents SET instructions=$2, updated_at=now() WHERE id=$1",
+                agent_id, str(request.instructions),
+            )
+        if not row:
+            raise HTTPException(404, f"Agent {agent_id} not found")
+    if request.skills is not None:
+        await set_agent_sops(agent_id, SetAgentSopsRequest(sop_ids=request.skills), caller)
+    if request.mcp_services is not None:
+        async with PostgresClient.pool.acquire() as conn:
+            mrow = await conn.fetchrow(
+                "SELECT mcp_user_id, user_id FROM agents WHERE id=$1", agent_id,
+            )
+        mcp_user_id = int(mrow["mcp_user_id"]) if mrow and mrow["mcp_user_id"] else None
+        if mcp_user_id:
+            import mcp_plugin_store
+            service_ids = [str(v) for v in request.mcp_services]
+            # 记忆必选：没勾也补上（与运行时 _with_mandatory_services 同口径）。
+            try:
+                mem = await mcp_plugin_store.get_service_by_name("memory")
+                if mem and str(mem["id"]) not in service_ids:
+                    service_ids.append(str(mem["id"]))
+            except Exception:  # noqa: BLE001
+                logger.warning("[agent] mandatory memory grant lookup failed agent=%s", agent_id)
+            payload = [{"grant_key": "service", "grant_value": v} for v in service_ids]
+            await mcp_plugin_store.set_principal_grants(
+                mcp_user_id, payload,
+                owner_user_id=str(mrow["user_id"]) if mrow and mrow["user_id"] else None,
+            )
+    if request.plugins is not None:
+        await _set_agent_plugins(agent_id, request.plugins)
+    # 回能力 tab 的最新聚合（指令 + 资源 + 大脑）。
+    from user_platform.service_agent_unified import agent_detail as _agent_detail
+    detail = await _agent_detail(str(agent_id), caller)
+    return (detail or {}).get("capabilities", {})
+
+
+async def _set_agent_plugins(agent_id: int, plugin_ref_ids: list[str]) -> None:
+    """全量替换智能体的插件集（写 mc_task_environment_resources kind='plugin'）。
+
+    插件归环境（D6 后智能体就是环境）：节点同步链路按 ``agents.env_id`` 读这张表，
+    所以这里按 env_id 落行；resource_id 存资源池引用 id（节点解析靠它）。删除行
+    只做平台侧解绑——节点上的文件由下次同步 prune。
+    """
+    import uuid as _uuid
+
+    from db import PostgresClient
+
+    async with PostgresClient.pool.acquire() as conn:
+        arow = await conn.fetchrow("SELECT env_id FROM agents WHERE id=$1", int(agent_id))
+        if not arow or not arow.get("env_id"):
+            return
+        env_id = arow["env_id"]
+        target: list[_uuid.UUID] = []
+        for raw in plugin_ref_ids:
+            try:
+                target.append(_uuid.UUID(str(raw)))
+            except (TypeError, ValueError):
+                continue
+        existing = await conn.fetch(
+            "SELECT resource_id FROM mc_task_environment_resources "
+            "WHERE env_id=$1 AND kind='plugin'",
+            env_id,
+        )
+        existing_ids = {r["resource_id"] for r in existing}
+        # 先删多余，再插新增（幂等；unique_together(env_id,kind,resource_id)）。
+        for rid in existing_ids - set(target):
+            await conn.execute(
+                "DELETE FROM mc_task_environment_resources "
+                "WHERE env_id=$1 AND kind='plugin' AND resource_id=$2",
+                env_id, rid,
+            )
+        added = [rid for rid in target if rid not in existing_ids]
+        if not added:
+            return
+        # 展示快照（名字/版本）从资源池引用取，页面不依赖二次解析。
+        names: dict[str, tuple[str, str]] = {}
+        try:
+            import resource_store
+            from user_platform.deps import resolve_team_id
+            from user_platform.resource_reference_service import _team_is_admin
+
+            owner = await conn.fetchval("SELECT user_id FROM agents WHERE id=$1", int(agent_id))
+            team_id = await resolve_team_id(str(owner)) if owner else None
+            if team_id:
+                rows = await resource_store.visible_references(
+                    str(owner), team_id, resource_type="plugin",
+                    is_admin=await _team_is_admin(str(owner), team_id),
+                )
+                names = {
+                    str(r.get("id")): (
+                        r.get("display_name") or r.get("name") or "",
+                        r.get("version") or "",
+                    )
+                    for r in rows
+                }
+        except Exception:  # noqa: BLE001 — 快照名只是展示，取不到不阻断落库
+            names = {}
+        for rid in added:
+            label, version = names.get(str(rid), ("", ""))
+            await conn.execute(
+                """
+                INSERT INTO mc_task_environment_resources(id, env_id, kind, resource_id, name, version, created_at)
+                VALUES(gen_random_uuid(), $1, 'plugin', $2, $3, $4, now())
+                ON CONFLICT (env_id, kind, resource_id) DO NOTHING
+                """,
+                env_id, rid, label, version,
+            )
+        await conn.execute(
+            "UPDATE agents SET revision=COALESCE(revision,0)+1, updated_at=now() WHERE id=$1",
+            int(agent_id),
+        )
 
 
 async def _agent_row_to_dict(row) -> dict:
-    """Convert an agent DB row to a JSON-serializable dict."""
+    """把 agents 行转成 JSON 可序列化 dict（统一智能体口径）。"""
     d = dict(row)
-    # Serialize datetime fields
     for key in ("created_at", "updated_at"):
         if key in d and d[key] is not None:
             d[key] = d[key].isoformat()
-    # Mask API key in responses
-    if "api_key" in d and d["api_key"]:
-        key = d["api_key"]
-        if len(key) > 8:
-            d["api_key_masked"] = key[:4] + "****" + key[-4:]
-        else:
-            d["api_key_masked"] = "****"
-        # 不向前端回传明文 key
-        d.pop("api_key", None)
-    # 网关秘钥绑定回显：主/子 Agent 各自的 api_key_id + 模型名（秘钥值不回传，
-    # 只回 id 供选择器回显，脱敏名由前端按 listUsableKeys 匹配展示）。
     d["main_api_key_id"] = d.get("main_api_key_id")
-    d["main_model"] = d.get("main_model") or d.get("model") or ""
-    d["subagent_api_key_id"] = d.get("subagent_api_key_id")
-    d["subagent_model"] = d.get("subagent_model") or ""
-    # 岗位/难度 → 模型映射回显：asyncpg 把 JSONB 返回为 JSON 文本，归一成 dict 防
-    # 前端拿到 str。空 map = 未配，前端按 {} 渲染。
-    from agent_service_v2.agent_main import _normalize_subagent_model_map as _norm_map
-    d["subagent_model_map"] = _norm_map(d.get("subagent_model_map"))
-    # 定时任务默认绑定回显（空 = 跟随主 Agent）。
-    d["scheduled_api_key_id"] = d.get("scheduled_api_key_id")
-    d["scheduled_model"] = d.get("scheduled_model") or ""
+    d["main_model"] = d.get("main_model") or ""
+    # JSONB 列：asyncpg 无 codec 时返回 JSON 文本，统一归一。
+    d["model_mapping"] = _jsonb_dict(d.get("model_mapping"))
+    d["metadata"] = _jsonb_dict(d.get("metadata"))
+    d["access_members"] = _jsonb_list(d.get("access_members"))
+    d["access"] = d.get("access") if d.get("access") in AGENT_ACCESS_LEVELS else "only_me"
+    # 本体列（旧行缺列时给默认值）。
+    d["node_id"] = d.get("node_id") or ""
+    d["provider"] = d.get("provider") or "lubricant"
+    d["project_id"] = d.get("project_id")
+    d["env_id"] = d.get("env_id")
+    d["thinking"] = d.get("thinking") or ""
     return d
 
 
@@ -1174,7 +1649,14 @@ async def _run_agent_task(task_id: str, request: AgentTaskRequest) -> None:
     task_state = _TASKS[task_id]
     task_state.status = "running"
     try:
-        config = AgentConfig.from_dict(request.model_dump(exclude_none=True, exclude={"prompt", "system_prompt", "max_turns"}))
+        # 旧 /task 诊断端点的 model/api_key 入参 → 统一 AgentConfig（model 映射到
+        # main_model；api_key 列已退役，走 main_api_key_id 由调用方显式给）。
+        dump = request.model_dump(exclude_none=True, exclude={"prompt", "system_prompt", "max_turns"})
+        if "model" in dump:
+            dump["main_model"] = dump.pop("model")
+        if "api_key" in dump:
+            dump.pop("api_key", None)
+        config = AgentConfig.from_dict(dump)
         result = await GenericAgent(config, tools=_build_tool_registry()).run_task(
             request.prompt,
             system_prompt=request.system_prompt,
@@ -1328,6 +1810,8 @@ class WorkflowDefRequest(BaseModel):
     label: str = Field(default="", max_length=200)
     description: str = ""
     definition: dict[str, Any]
+    # 归属项目（用户拍板：工作流是项目下的资产，列表按项目筛）。可空——旧调用方/后台建流不传。
+    project_id: str | None = None
     # 服务重启时在跑的 run：默认重跑一遍（新的 run 记录，旧记录标 interrupted）。
     # 非幂等工作流（重复写文件/调接口）可显式关掉。
     retry_on_reboot: bool = True
@@ -1454,7 +1938,7 @@ async def create_conversation(request: CreateConversationRequest, caller: str | 
     if request.agent_id and (not system_prompt or not model or not title):
         agent = await PostgresClient.get_agent(request.agent_id)
         if agent:
-            system_prompt = system_prompt or agent.get("system_prompt") or ""
+            system_prompt = system_prompt or agent.get("instructions") or ""
             model = model or agent.get("main_model") or ""
             title = title or agent.get("display_name") or agent.get("name") or "新对话"
 
@@ -1512,6 +1996,111 @@ async def list_conversations(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/chats")
+async def list_chats_unified(
+    caller: str | None = Depends(get_agent_caller),
+    limit: int = Query(60, ge=1, le=200),
+    provider: str | None = Query(None, description="按 provider 过滤：claude/codex/lubricant/agent"),
+    source: str | None = Query(None, description="按来源过滤：task=编程会话 | agent=Agent 会话"),
+    search: str | None = Query(None, description="按标题模糊匹配"),
+) -> dict:
+    """D5 会话合并：`/chats` 统一列表（编程会话 Run + Agent 会话混排）。
+
+    两类会话归一到同一行形状，前端一张表渲染：
+
+    * ``source="task"``   —— ``mc_tasks``（编程会话 = Run，provider 即编辑器）；
+    * ``source="agent"``  —— ``agent_conversations``（存量 Agent 会话，**只读**，
+      Q1 拍板保留可查；新会话一律走 mc_tasks，本来源不再增长新业务语义）。
+
+    过滤：``provider``（task 行取列值；agent 行恒 "agent"——存量 conversation
+    无 provider 列，lubricant 转正后新会话经 mc_tasks 才有真 provider）；
+    ``source``；``search``（标题子串）。两侧各取 ``limit`` 条后按 updated_at
+    归并排序再截断——不追求精确分页，列表页以「最近活跃」为主。
+    """
+    _require_ch()
+    search_needle = (search or "").strip().lower()
+
+    # ── 来源 1：mc_tasks（编程会话 Run）────────────────────────────────
+    task_rows: list[dict] = []
+    try:
+        from user_platform.models_task import ProjectTask, Task
+
+        query = Task.all()
+        if caller:  # None = 管理员模式看全量
+            query = query.filter(user_id=uuid.UUID(caller))
+        query = query.filter(deleted_at__isnull=True)
+        if provider and provider != "agent":
+            query = query.filter(provider=provider)
+        if source and source != "agent":
+            pass  # source=task 时不过滤（agent 行下面按 source 跳过）
+        rows = await query.order_by("-last_active_at").limit(limit)
+        project_by_task: dict[str, str] = {}
+        if rows:
+            bindings = await ProjectTask.filter(task_id__in=[r.id for r in rows]).order_by("created_at")
+            for b in bindings:
+                project_by_task.setdefault(str(b.task_id), str(b.project_id) if b.project_id else "")
+        for t in rows:
+            title = (t.title or t.content or "").strip()
+            if search_needle and search_needle not in title.lower():
+                continue
+            task_rows.append({
+                "id": str(t.id),
+                "source": "task",
+                "kind": "coding",
+                "title": title[:200] or "(未命名会话)",
+                "provider": t.provider or "",
+                "status": t.status,
+                "workspace_state": t.workspace_state,
+                "runtime_stage": t.runtime_stage,
+                "project_id": project_by_task.get(str(t.id)) or None,
+                "issue_id": str(t.issue_id) if t.issue_id else None,
+                "agent_id": None,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
+                "updated_at": t.last_active_at.isoformat() if t.last_active_at else None,
+                "detail_path": f"/coding/task/{t.id}",
+            })
+    except Exception as exc:  # noqa: BLE001 — 会话列表是聚合展示面，单侧故障不拖垮整页
+        logger.warning("[chats] mc_tasks 侧聚合失败: {}", exc)
+
+    # ── 来源 2：agent_conversations（存量 Agent 会话，只读）────────────
+    agent_rows: list[dict] = []
+    if (source or "") != "task" and (not provider or provider == "agent"):
+        try:
+            convs = await conversation_store.list_conversations_for_caller(caller, limit=limit, kind="agent")
+            for c in convs:
+                title = str(c.get("title") or "").strip()
+                if search_needle and search_needle not in title.lower():
+                    continue
+                agent_id = c.get("agent_id")
+                agent_rows.append({
+                    "id": str(c.get("id") or ""),
+                    "source": "agent",
+                    "kind": "agent",
+                    "title": title[:200] or "(未命名对话)",
+                    "provider": "agent",
+                    "status": str(c.get("run_status") or c.get("status") or ""),
+                    "workspace_state": None,
+                    "runtime_stage": None,
+                    "project_id": None,
+                    "issue_id": None,
+                    "agent_id": agent_id,
+                    "created_at": c.get("created_at"),
+                    "updated_at": c.get("updated_at"),
+                    "detail_path": f"/agent-mode/chat?agentId={agent_id}&conversationId={c.get('id')}"
+                        if agent_id else "/agent-mode/conversations",
+                })
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[chats] agent_conversations 侧聚合失败: {}", exc)
+
+    merged = sorted(
+        (r for r in (*task_rows, *agent_rows)
+         if not source or r["source"] == source),
+        key=lambda r: r.get("updated_at") or "",
+        reverse=True,
+    )[:limit]
+    return {"rows": merged, "total": len(merged)}
 
 
 @router.get("/conversations/{conv_id}/meta")
@@ -1730,10 +2319,6 @@ async def upload_agent_conversation_attachment(
         from db import PostgresClient
 
         workspace_root = str(agent_root(int(agent_id)))
-        agent_row = await PostgresClient.get_agent(agent_id)
-        explicit = str((agent_row or {}).get("workspace_root") or "").strip()
-        if explicit and explicit != "agent/workspace":
-            workspace_root = explicit
     else:
         # Non-Agent conversations retain the legacy shared fallback.
         workspace_root = "agent/workspace"
@@ -1866,7 +2451,7 @@ async def _start_conversation_turn(
             if agent_id:
                 agent_row = await PostgresClient.get_agent(agent_id)
                 if agent_row:
-                    agent_system_prompt = agent_row.get("system_prompt") or ""
+                    agent_system_prompt = agent_row.get("instructions") or ""
             # system_prompt：对话级覆盖优先，否则用 Agent 当前配置
             effective_system_prompt = conv.get("system_prompt") or agent_system_prompt or ""
 
@@ -3408,6 +3993,10 @@ async def _resolve_workflow_access(def_id: int, caller: str | None) -> dict:
     Ownership is the whole rule now (there is no owning agent to delegate to):
     the def is reachable by its ``user_id`` owner, and by an admin
     (caller=None). Someone else's workflow reads as 404 — no existence oracle.
+
+    系统 def（owner=哨兵 ``system:``）对任何调用方（含管理员）都 404：前端列表
+    与用户 API 永不 run/edit/delete 它——issue 生命周期那张图只由 service 层以
+    ``trigger='system'`` 直接入队。
     """
     from db import PostgresClient
 
@@ -3419,17 +4008,32 @@ async def _resolve_workflow_access(def_id: int, caller: str | None) -> dict:
         raise HTTPException(status_code=404, detail="workflow not found")
     d = dict(row)
     owner = d.get("user_id")
+    try:
+        from agent_service_v2.system_workflows import SYSTEM_OWNER
+
+        if owner == SYSTEM_OWNER:
+            raise HTTPException(status_code=404, detail="workflow not found")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 — 哨兵模块不可用时不额外拦截（仍按归属判）
+        pass
     if caller is not None and owner is not None and str(owner) != str(caller):
         raise HTTPException(status_code=404, detail="workflow not found")
     return d
 
 
 @router.get("/workflows")
-async def list_workflows(caller: str | None = Depends(get_agent_caller)) -> list[dict]:
-    """Workflows the caller owns (latest version each), with node counts."""
+async def list_workflows(
+    caller: str | None = Depends(get_agent_caller),
+    project_id: str | None = None,
+) -> list[dict]:
+    """Workflows the caller owns (latest version each), with node counts.
+
+    ``project_id`` 非空时只返回归属该项目的（工作流归项目，用户拍板）。
+    """
     from agent_service_v2 import workflow_store
 
-    rows = await workflow_store.list_defs(caller)
+    rows = await workflow_store.list_defs(caller, project_id=project_id or None)
     out = []
     for r in rows:
         item = dict(r)
@@ -3458,6 +4062,7 @@ async def create_workflow(request: WorkflowDefRequest, caller: str | None = Depe
             user_id=await _resolve_agent_owner(caller) if caller is not None else None,
             label=request.label,
             retry_on_reboot=request.retry_on_reboot,
+            project_id=request.project_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -3830,11 +4435,15 @@ async def get_workflow_run(def_id: int, run_id: int, caller: str | None = Depend
 
 @router.post("/workflows/{def_id}/runs/{run_id}/cancel")
 async def cancel_workflow_run(def_id: int, run_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """取消在跑的 run（本进程的 asyncio task）。跨进程/已结束的 run 返回 cancelled=false。"""
+    """取消 run：本地 task 打断 + 跨进程取消信号（工作进程心跳轮询到即打断）。
+
+    跨进程/排队中的 run 也能取消（置 DB ``cancel_requested``），不再像旧实现那样
+    只有本进程在跑的才有效。
+    """
     from agent_service_v2 import workflow_service
 
     await _resolve_workflow_access(def_id, caller)
-    return {"run_id": run_id, "cancelled": workflow_service.cancel_run(run_id)}
+    return {"run_id": run_id, "cancelled": await workflow_service.cancel_run_async(run_id)}
 
 
 class WorkflowScheduleRequest(BaseModel):
@@ -3887,9 +4496,10 @@ class AutonomousRequest(BaseModel):
 
 
 async def _require_agent_access(agent_id: int, caller: str | None) -> None:
-    """goal-mode / autonomous 等端点的归属校验：owner 或同团队共享成员可操作。
+    """goal-mode 等端点的归属校验：按统一智能体 access 三档判定。
 
-    管理员（caller=None）放行。非 owner 且非同团队共享 → 404。
+    管理员（caller=None）放行。否则 owner / entire_workspace / specific_people（命中
+    access_members）/ 同团队（owner 的团队 == 调用者团队，现算，不存 team_id 快照）。
     """
     if caller is None:
         return
@@ -3899,14 +4509,24 @@ async def _require_agent_access(agent_id: int, caller: str | None) -> None:
     row = await PostgresClient.get_agent(agent_id)
     if not row:
         raise HTTPException(404, f"Agent {agent_id} not found")
-    owner = row.get("user_id")
-    if owner is not None and str(owner) != str(caller):
-        is_shared = bool(row.get("is_team_shared"))
-        agent_team = row.get("team_id")
-        caller_team = await _resolve_team_id_safe(caller)
-        if not (is_shared and agent_team is not None and caller_team is not None
-                and str(agent_team) == str(caller_team)):
-            raise HTTPException(404, f"Agent {agent_id} not found")
+    owner = str(row.get("user_id") or "")
+    if owner == str(caller):
+        return
+    access = str(row.get("access") or "only_me")
+    if access == "entire_workspace":
+        return
+    if access == "specific_people":
+        import json as _json
+        _raw = row.get("access_members")
+        members = _json.loads(_raw) if isinstance(_raw, str) else (_raw or [])
+        if isinstance(members, list) and str(caller) in [str(x) for x in members]:
+            return
+    caller_team = await _resolve_team_id_safe(caller)
+    if caller_team and owner:
+        owner_team = await _resolve_team_id_safe(owner)
+        if owner_team and owner_team == caller_team:
+            return
+    raise HTTPException(404, f"Agent {agent_id} not found")
 
 
 @router.post("/agents/{agent_id}/goal-mode")
@@ -3951,31 +4571,8 @@ async def goal_mode_status(
     return status or {"agent_id": agent_id, "status": "idle"}
 
 
-@router.post("/agents/{agent_id}/autonomous")
-async def toggle_autonomous(
-    agent_id: int, request: AutonomousRequest, caller: str | None = Depends(get_agent_caller)
-) -> dict:
-    """Enable or disable autonomous mode for the agent."""
-    await _require_agent_access(agent_id, caller)
-    from agent_service_v2.guardian import Guardian
-    guardian = Guardian(agent_id=agent_id)
-    try:
-        return await guardian.set_autonomous_enabled(request.enabled)
-    except RuntimeError as e:
-        raise HTTPException(404, str(e))
-
-
-@router.get("/agents/{agent_id}/autonomous/status")
-async def autonomous_status(
-    agent_id: int, caller: str | None = Depends(get_agent_caller)
-) -> dict:
-    """Get autonomous mode status for the agent."""
-    await _require_agent_access(agent_id, caller)
-    from agent_service_v2.guardian import Guardian
-    guardian = Guardian(agent_id=agent_id)
-    return await guardian.get_autonomous_status()
-
-
+# autonomous 端点已随 D6 统一智能体收敛移除（autonomous/reflect 后台 worker 下线，
+# 无人值守统一走工作流调度）。
 # ── 附件资源访问（agent 产出文件的外部访问层）──────────────────────
 # show_file 工具产出 attachment_id（工作区文件）或 url（公网）；消息 media part
 # 只存 id/url；各端用登录态在这里解析成可下载/预览 URL。鉴权收口在 attachment_store

@@ -106,7 +106,7 @@ class VersionDocLink(Model):
 
     id = fields.UUIDField(pk=True)
     version_id = fields.UUIDField()                          # → mc_version.id
-    doc_id = fields.UUIDField()                             # → mc_kb_doc.id（裸 UUID）
+    doc_id = fields.UUIDField()                             # → mc_wiki_doc.id（裸 UUID）
     kind = fields.CharField(max_length=16, default="requirement")   # DOC_LINK_KINDS
     created_by = fields.UUIDField()
     created_at = fields.DatetimeField(auto_now_add=True)

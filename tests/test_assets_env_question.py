@@ -1,4 +1,4 @@
-"""补齐缺口表测试 —— 环境管理（05）+ 疑问（§15.2）+ 自定义工具（§15.5）+ 沉淀（§15.6）。
+"""补齐缺口表测试 —— 环境管理（05）+ 疑问（§15.2）。
 
 覆盖（sqlite::memory:，app label 统一 ``testing_platform``）：
 
@@ -10,10 +10,7 @@
 3. **env.update 变更门**：缺 change_reason → ChangeReasonRequiredError。
 4. **疑问 raise → resolve**：open 期间阻塞下游（:func:`assert_not_blocked`
    抛 QuestionBlockingError），resolve 后解除；已 resolved 重复 resolve 拒绝。
-5. **自定义工具 CRUD**：impl_ref 只能指向 scenario 或 method.full_ref；
-   update 走变更门并落版本快照（mc_test_custom_tool_version）。
-6. **沉淀 CRUD**：craft.create / list / load（只返 active，按 scope 分层排序）。
-7. **surface 方法真跑**：env.*/question.*/custom_tool.*/craft.* 经 MCP 面往返。
+5. **surface 方法真跑**：env.*/question.* 经 MCP 面往返。
 
 运行：``python -m pytest tests/test_assets_env_question.py -q``
 """
@@ -35,45 +32,34 @@ from testing_platform.assets import (  # noqa: E402
     ChangeReasonRequiredError,
     EnvironmentCycleError,
     EnvironmentNotFoundError,
-    create_custom_tool,
     create_env_variable,
     create_environment,
     delete_environment,
     delete_env_variable,
-    get_custom_tool,
     get_env_chain_documents,
     get_environment,
-    list_custom_tool_versions,
-    list_custom_tools,
     list_environments,
     list_env_variables,
     resolve_environment_vars,
-    update_custom_tool,
     update_environment,
     update_env_variable,
 )
 from testing_platform.assets.models import (  # noqa: E402
     TestChangeRecord,
-    TestCustomToolVersion,
     TestEnvironment,
     TestEnvVariable,
 )
 from testing_platform.quality import (  # noqa: E402
-    CraftValidationError,
     QuestionBlockingError,
     QuestionNotFoundError,
     QuestionValidationError,
     assert_not_blocked,
-    create_craft,
     get_question,
-    list_craft,
     list_questions,
-    load_craft,
     raise_question,
     resolve_question,
-    update_craft,
 )
-from testing_platform.quality.models import TestCraftAsset, TestQuestion  # noqa: E402
+from testing_platform.quality.models import TestQuestion  # noqa: E402
 
 
 @pytest_asyncio.fixture
@@ -98,7 +84,7 @@ async def tortoise_db():
         await Tortoise.close_connections()
 
 
-# ── 1) 7 张缺口表确实建出来 ─────────────────────────────────────
+# ── 1) 缺口表确实建出来 ─────────────────────────────────────────
 @pytest.mark.asyncio
 async def test_gap_tables_registered(tortoise_db):
     from tortoise import connections
@@ -110,9 +96,6 @@ async def test_gap_tables_registered(tortoise_db):
         "mc_test_environment",
         "mc_test_env_variable",
         "mc_test_question",
-        "mc_test_custom_tool",
-        "mc_test_custom_tool_version",
-        "mc_test_craft_asset",
         "mc_knowledge_source",
     }
     assert expected <= names, f"缺表：{expected - names}"
@@ -365,118 +348,7 @@ async def test_question_raise_blocks_then_resolve(tortoise_db):
         await get_question(uuid.uuid4())
 
 
-# ── 7) 自定义工具 CRUD（design §15.5）───────────────────────────
-@pytest.mark.asyncio
-async def test_custom_tool_crud(tortoise_db):
-    pid = uuid.uuid4()
-    tool = await create_custom_tool(
-        project_id=pid,
-        code="sign_order",
-        purpose="下单前生成签名（沉淀给多个场景复用）",
-        signature={"inputs": {"payload": "dict"}, "returns": "str"},
-        impl_ref={"kind": "method", "full_ref": "base.crypto.sign"},
-    )
-    assert tool.status == "draft"
-    assert tool.version == 1
-    assert tool.impl_ref == {"kind": "method", "full_ref": "base.crypto.sign"}
-
-    # impl_ref 只能指向 scenario 或 method —— 不拥有实现
-    with pytest.raises(AssetValidationError):
-        await create_custom_tool(
-            project_id=pid, code="bad", impl_ref={"kind": "python", "source": "def f(): ..."}
-        )
-    with pytest.raises(AssetValidationError):
-        await create_custom_tool(project_id=pid, code="bad2", impl_ref={"kind": "method"})
-    with pytest.raises(AssetValidationError):
-        await create_custom_tool(project_id=pid, code="bad3", impl_ref={"kind": "scenario"})
-
-    # 也支持指向公共场景
-    scn_tool = await create_custom_tool(
-        project_id=pid,
-        code="login_flow",
-        impl_ref={"kind": "scenario", "id": str(uuid.uuid4())},
-        scope="team",
-    )
-    assert scn_tool.scope == "team"
-
-    rows = await list_custom_tools(pid)
-    assert [r.code for r in rows] == ["login_flow", "sign_order"]
-    assert [r.code for r in await list_custom_tools(pid, scope="team")] == ["login_flow"]
-
-    # 变更门 + 版本快照
-    with pytest.raises(ChangeReasonRequiredError):
-        await update_custom_tool(tool.id, status="active")
-    updated = await update_custom_tool(
-        tool.id,
-        change_reason="评审通过，工具上线",
-        status="review",
-        signature={"inputs": {"payload": "dict", "key": "str"}, "returns": "str"},
-    )
-    assert updated.version == 2
-    assert updated.status == "review"
-    versions = await list_custom_tool_versions(tool.id)
-    assert len(versions) == 1
-    assert versions[0].version == 2
-    assert versions[0].snapshot["signature"]["inputs"]["key"] == "str"
-    assert versions[0].change_reason == "评审通过，工具上线"
-
-    # code 查询可用
-    assert (await get_custom_tool("sign_order")).id == tool.id
-
-
-# ── 8) 沉淀四件套（design §15.6）────────────────────────────────
-@pytest.mark.asyncio
-async def test_craft_crud_and_load(tortoise_db):
-    conv = await create_craft(
-        type="convention",
-        target="scenario",
-        scope="common",
-        content={"text": "步骤必须有后置校验；变量一律走 {{env.*}}"},
-    )
-    tpl = await create_craft(type="template", target="scenario", scope="framework", content={"steps": [{"type": "request"}]})
-    sample = await create_craft(type="sample", target="case", scope="project", content={"title": "下单主链路样例"})
-    validator = await create_craft(type="validator", target="tool", scope="project", content={"text": "签名工具校验器"})
-
-    # 枚举越界拒绝
-    with pytest.raises(QuestionValidationError):
-        await create_craft(type="recipe", target="scenario")
-    with pytest.raises(QuestionValidationError):
-        await create_craft(type="template", target="report")
-
-    # load：只返 active；按 type+target 读；scope 分层（common→framework→project）
-    loaded = await load_craft(type="template", target="scenario")
-    assert [a.id for a in loaded] == [tpl.id]
-
-    by_target = await load_craft(target="scenario")
-    assert [a.id for a in by_target] == [conv.id, tpl.id]  # common 在前，project 在后
-
-    # 非 active 不进加载面
-    await update_craft(validator.id, status="deprecated")
-    assert await load_craft(target="tool") == []
-    assert await list_craft(type="validator")  # list 仍可查（含非 active）
-
-    listed = await list_craft(target="scenario")
-    assert {a.id for a in listed} == {conv.id, tpl.id}
-    assert await list_craft(scope="common", type="convention")
-
-    # 空 update 拒绝
-    with pytest.raises(CraftValidationError):
-        await update_craft(sample.id)
-
-    # version 递增
-    bumped = await update_craft(conv.id, content={"text": "改：步骤必须有类型化后置校验"})
-    assert bumped.version == 2
-    assert bumped.content["text"].startswith("改：")
-    assert isinstance(bumped, TestCraftAsset)
-
-    # 表行数核对（sample/validator 仍在库里）
-    assert await TestCraftAsset.all().count() == 4
-
-    # 疑问/沉淀模型互不串表
-    assert await TestQuestion.all().count() == 0
-
-
-# ── 9) 环境删除级联 + 有子拒删（05 §6：归档不删是常规，删除需保证链完整）
+# ── 7) 环境删除级联 + 有子拒删（05 §6：归档不删是常规，删除需保证链完整）
 @pytest.mark.asyncio
 async def test_environment_delete_cascade(tortoise_db):
     pid = uuid.uuid4()
@@ -623,53 +495,3 @@ async def test_surface_question_methods(surface_db):
     assert again["structuredContent"]["code"] == "invalid_request"
 
 
-@pytest.mark.asyncio
-async def test_surface_custom_tool_and_craft_methods(surface_db):
-    from testing_platform.surface import mcp
-
-    pid = str(uuid.uuid4())
-    tool = await mcp.call_tool(
-        "custom_tool.create",
-        {
-            "project_id": pid,
-            "code": "sign_order",
-            "purpose": "下单签名",
-            "signature": {"inputs": {"payload": "dict"}, "returns": "str"},
-            "impl_ref": {"kind": "method", "full_ref": "base.crypto.sign"},
-        },
-    )
-    assert tool["isError"] is False, tool["structuredContent"]
-    assert tool["structuredContent"]["code"] == "sign_order"
-
-    impl_bad = await mcp.call_tool(
-        "custom_tool.create",
-        {"project_id": pid, "code": "bad", "impl_ref": {"kind": "inline", "code": "x"}},
-    )
-    assert impl_bad["isError"] is True
-    assert "scenario" in impl_bad["structuredContent"]["message"]
-
-    listed = await mcp.call_tool("custom_tool.list", {"project_id": pid})
-    assert listed["structuredContent"]["count"] == 1
-
-    upd = await mcp.call_tool(
-        "custom_tool.update",
-        {"tool_id": tool["structuredContent"]["id"], "change_reason": "评审通过", "status": "active"},
-    )
-    assert upd["isError"] is False
-    assert upd["structuredContent"]["version"] == 2
-
-    craft = await mcp.call_tool(
-        "craft.create",
-        {"type": "convention", "target": "scenario", "scope": "common", "content": {"text": "步骤必须有后置校验"}},
-    )
-    assert craft["isError"] is False, craft["structuredContent"]
-    craft_id = craft["structuredContent"]["id"]
-
-    load_out = await mcp.call_tool("craft.load", {"type": "convention", "target": "scenario"})
-    assert load_out["isError"] is False
-    assert load_out["structuredContent"]["count"] == 1
-    assert load_out["structuredContent"]["assets"][0]["id"] == craft_id
-    assert load_out["structuredContent"]["assets"][0]["content"] == {"text": "步骤必须有后置校验"}
-
-    list_out = await mcp.call_tool("craft.list", {"scope": "common"})
-    assert list_out["structuredContent"]["count"] == 1

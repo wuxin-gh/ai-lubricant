@@ -187,27 +187,36 @@ def _stub_execute_deps(monkeypatch, *, executors=None):
                         _AsyncReturn(executors or _StubExecutors()))
     monkeypatch.setattr(workflow_store, "record_node", _AsyncReturn(None))
     monkeypatch.setattr(workflow_store, "finish_run", _AsyncReturn(None))
-    monkeypatch.setattr(workflow_store, "start_run", _AsyncReturn(0))
+    # 队列化（方案 B）后 _start_single 只把 run 落成 queued 行，不在此进程跑图。
+    # fanout/iterate 这些测编排的用例改抓「入队载荷」（enqueue_run 的 dispatch/args）
+    # 与「执行侧入口」（execute_run_from_row / _run_graph_engine）来断言——等价于
+    # 旧断言「每元素一条 run、每 run 的 $item = 对应元素」，只是观测点从 task 换成队列。
+
+
+def _capture_enqueues(monkeypatch) -> list[dict]:
+    """抓 enqueue_run 的每次调用（返回递增 run_id 101/102/…，并记下 dispatch/args）。"""
+    calls: list[dict] = []
+
+    async def _enq(def_id, version, trigger, args, dispatch, *, runtime_target=None):
+        rid = 101 + len(calls)
+        calls.append({"run_id": rid, "def_id": def_id, "args": args, "dispatch": dispatch})
+        return rid
+
+    monkeypatch.setattr(workflow_store, "enqueue_run", _enq)
+    return calls
 
 
 @pytest.mark.asyncio
 async def test_fanout_three_items_three_runs(monkeypatch):
-    """prepare 返回 3 元素 → 3 条独立 run；每 run 的 $item/$input.<as> = 对应元素。"""
-    _mem_checkpointer(monkeypatch)
+    """prepare 返回 3 元素 → 3 条独立 run 入队；每条的 dispatch.prepare_item = 对应元素。
+
+    队列化后 _start_single 只入队；执行侧（execute_run_from_row）的 $item 注入
+    由 _execute 的 run_vars/inputs 逻辑负责——这里断言入队载荷（编排的正确性），
+    $item 绑定本身由 test_no_prepare / graph_engine_bridge 的执行路径覆盖。
+    """
     executors = _StubExecutors(code_result=[{"username": "a"}, {"username": "b"}, {"username": "c"}])
     _stub_execute_deps(monkeypatch, executors=executors)
-
-    seen_run_ids: list[int] = []
-    inputs_by_run: dict[int, dict] = {}
-
-    async def _spy_run_definition(defn, *, run_id, args=None, inputs=None, vars=None, **kw):
-        seen_run_ids.append(run_id)
-        inputs_by_run[run_id] = {"inputs": inputs, "vars": vars}
-        return {"nodes": {"a": {"status": "ok"}}}
-
-    monkeypatch.setattr(graph_workflow, "run_definition", _spy_run_definition)
-    monkeypatch.setattr(workflow_store, "start_run",
-                        _AsyncSeq([101, 102, 103]))
+    enqueues = _capture_enqueues(monkeypatch)
     monkeypatch.setattr(workflow_store, "get_def", _AsyncReturn({
         "id": 55, "version": 1, "user_id": "u1", "retry_on_reboot": False,
         "definition": {
@@ -221,13 +230,13 @@ async def test_fanout_three_items_three_runs(monkeypatch):
         55, args={}, trigger="manual", caller="u1",
     )
     assert run_ids == [101, 102, 103]
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
-    assert sorted(seen_run_ids) == [101, 102, 103]
-    # 每 run 的 vars['acct'] = 对应元素；inputs['acct'] 也注入（$input.acct 路径）。
-    got = [inputs_by_run[rid]["vars"].get("acct") for rid in (101, 102, 103)]
-    assert got == [{"username": "a"}, {"username": "b"}, {"username": "c"}]
-    got_in = [inputs_by_run[rid]["inputs"].get("acct") for rid in (101, 102, 103)]
-    assert got_in == [{"username": "a"}, {"username": "b"}, {"username": "c"}]
+    assert len(enqueues) == 3
+    # 每条 run 的 prepare_item = 对应元素（执行侧据此绑 $acct/$item）。
+    items = [c["dispatch"]["prepare_item"] for c in enqueues]
+    assert items == [{"username": "a"}, {"username": "b"}, {"username": "c"}]
+    # prepare_as 一致（$item 根名），trigger/caller 原样进 dispatch。
+    assert {c["dispatch"]["prepare_as"] for c in enqueues} == {"acct"}
+    assert {c["dispatch"]["caller"] for c in enqueues} == {"u1"}
 
 
 @pytest.mark.asyncio
@@ -289,14 +298,13 @@ async def test_run_prepare_account_list_empty_raises(monkeypatch):
 async def test_iterate_collects_body_outputs_as_list(monkeypatch):
     """iterate：一次 run 内下游对 3 元素各跑一遍；节点输出收成数组。
 
-    只起 **一条** run（run_ids == [200]），但 body 节点被执行 3 次、每遍 ``$n``
-    绑当前元素；落库的节点输出 = 各遍输出的**列表**（旧 foreach 的 $bodynode
-    → 数组语义）。
+    队列化后走「入队 → execute_run_from_row 执行」全链：body 节点被执行 3 次、
+    每遍 ``$n`` 绑当前元素；落库的节点输出 = 各遍输出的**列表**（旧 foreach 的
+    $bodynode → 数组语义）。
     """
     _mem_checkpointer(monkeypatch)
     executors = _StubExecutors(code_result=[10, 20, 30])
     _stub_execute_deps(monkeypatch, executors=executors)
-    monkeypatch.setattr(workflow_store, "start_run", _AsyncReturn(200))
 
     defn = {
         "prepare": {"mode": "iterate", "source": {"kind": "code_run", "code": "result = [...]"},
@@ -316,9 +324,14 @@ async def test_iterate_collects_body_outputs_as_list(monkeypatch):
 
     monkeypatch.setattr(workflow_store, "record_node", _rec)
 
+    enqueues = _capture_enqueues(monkeypatch)
     run_ids = await workflow_service.start_and_run_multi(77, args={}, trigger="manual", caller="u1")
-    assert run_ids == [200]
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
+    assert run_ids == [101]
+    # 复刻工作循环：声明到入队的行 → 执行。
+    await workflow_service.execute_run_from_row({
+        "id": 101, "def_id": 77, "args": {},
+        "dispatch": enqueues[0]["dispatch"],
+    })
 
     # body 节点被跑 3 遍（每个元素一遍），每遍 vars['n'] = 对应元素。
     assert executors.calls.count(("body", "code_run")) == 3
@@ -348,7 +361,6 @@ async def test_iterate_downstream_of_failing_element_is_partial(monkeypatch):
             return {"ok": self.n}
 
     _stub_execute_deps(monkeypatch, executors=_Flaky())
-    monkeypatch.setattr(workflow_store, "start_run", _AsyncReturn(201))
     defn = {
         "prepare": {"mode": "iterate", "source": {"kind": "code_run", "code": "result = [...]"}},
         "nodes": [{"id": "body", "name": "B", "kind": "code_run", "code": "result = 1"}],
@@ -368,8 +380,12 @@ async def test_iterate_downstream_of_failing_element_is_partial(monkeypatch):
         finish_args.append((run_id, status, error))
     monkeypatch.setattr(workflow_store, "finish_run", _fin)
 
+    enqueues = _capture_enqueues(monkeypatch)
     await workflow_service.start_and_run_multi(78, args={}, trigger="manual", caller="u1")
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
+    await workflow_service.execute_run_from_row({
+        "id": 101, "def_id": 78, "args": {},
+        "dispatch": enqueues[0]["dispatch"],
+    })
     assert recorded["body"]["status"] == "partial"
     assert finish_args and finish_args[0][1] == "partial"
 
@@ -379,11 +395,11 @@ async def test_iterate_downstream_of_failing_element_is_partial(monkeypatch):
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_no_prepare_single_run_unchanged(monkeypatch):
-    """无 prepare 定义：单条 run，graph 走普通 run_definition（非 iterate）。"""
+    """无 prepare 定义：单条 run 入队（非 iterate），执行侧走普通 run_definition。"""
     _mem_checkpointer(monkeypatch)
     ex = _StubExecutors()
     _stub_execute_deps(monkeypatch, executors=ex)
-    monkeypatch.setattr(workflow_store, "start_run", _AsyncReturn(300))
+    enqueues = _capture_enqueues(monkeypatch)
     monkeypatch.setattr(workflow_store, "get_def", _AsyncReturn({
         "id": 88, "version": 1, "user_id": "u1", "retry_on_reboot": False,
         "definition": {"nodes": [_select_node("a")], "edges": []},
@@ -396,8 +412,15 @@ async def test_no_prepare_single_run_unchanged(monkeypatch):
 
     monkeypatch.setattr(graph_workflow, "run_definition", _spy)
     run_ids = await workflow_service.start_and_run_multi(88, args={}, trigger="manual", caller="u1")
-    await asyncio.gather(*list(workflow_service._TASKS.values()), return_exceptions=True)
-    assert run_ids == [300]
+    assert run_ids == [101]
+    # 入队一条、dispatch 无 prepare_item（非扇出/遍历）。
+    assert len(enqueues) == 1
+    assert enqueues[0]["dispatch"].get("prepare_item") is None
+    # 执行侧：无 iterate 数据（prepare_items=None）。
+    await workflow_service.execute_run_from_row({
+        "id": 101, "def_id": 88, "args": {},
+        "dispatch": enqueues[0]["dispatch"],
+    })
     assert called["prepare_items"] is None  # 非 iterate
 
 

@@ -19,7 +19,6 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from urllib.parse import urlparse
 
 from .node_client import NodeServerUnavailable, RPCError
 from .deps import client_meta, get_current_team_id, get_current_user
@@ -38,10 +37,6 @@ from .node_client.tools import PRESET_APPROVAL_CATALOG
 from .routes_shell_approval import _normalize_shell, _validate_command_key
 
 from loguru import logger
-
-# 进程内一次性门闩：节点 dial-back URL 配成回环时只警告一次（每个 onboard 都会走这条路，
-# 但日志风暴无用），让"远程机器节点连不上"这类配置坑能被服务端日志直接定位。
-_LOOPBACK_DIALBACK_WARNED = False
 
 
 async def _group_team_id(group_id: str) -> str | None:
@@ -226,50 +221,37 @@ async def admin_list_nodes(status: str | None = None, _: User = Depends(_require
     return await _guard(nodes_service.list_nodes(status))
 
 
-def _node_server_url(request: Request, explicit: str = "") -> str:
-    """Public origin a remote node agent dials back to.
+@admin_router.get("/machines")
+async def admin_list_machines(_: User = Depends(_require_admin)) -> dict:
+    """设置页「运维 → 机器」：全平台机器扁平列表（跨项目/跨用户，含归属列）。
 
-    Priority: **per-node explicit** > configured ``node_server_public_url`` >
-    request origin.
-
-    The per-node value is authoritative because one global address cannot serve
-    every node: a node inside the LAN must dial the LAN address, while a node on
-    a public hosting platform (ModelScope Studio etc.) must dial a publicly
-    reachable one. The console prefills the current origin + control port so the
-    common case needs no typing.
-
-    Note this is the DIAL-BACK origin, not the control-plane address: the node
-    control process is separate (``python -m node_server``), and this data
-    service reaches it via ``agent_compose_base_url`` / ``node_control_token``
-    (see ``node_client/client.py``); when that is unreachable, node listings
-    surface HTTP 503.
+    与 ``GET /nodes``（控制面台账原样，节点管理页拿去画管理节点树）不同，
+    本接口是「一台机器一行」的扁平视图，另附 agent_count / creator_id /
+    editor_occupancy 三个归属列。
     """
-    from . import config
+    return await _guard(nodes_service.list_all_machines())
 
+
+def _node_server_url(request: Request, explicit: str = "") -> str:
+    """Origin a node agent dials back to (``scheme://host[:port]``).
+
+    D1 把节点控制面并进了主进程（``/ws/node`` + NodeService 都挂在 ``SERVER_PORT`` 上），
+    所以「节点该拨哪个地址」就等于「操作者此刻用哪个地址访问控制台」——直接取请求
+    origin 即可，不再需要一个单独的全局 ``node_server_public_url`` 配置（它只会从旧部署
+    残留一个退役端口，把每个新节点烘成拨死端口）。
+
+    仍保留 **per-node 显式地址** 优先：同一个服务端下不同节点网络位置不同——局域网节点
+    拨内网地址、公网托管平台节点拨公网地址——控制台入驻弹框已按当前 origin 预填这一栏，
+    反代后面的部署可手改成实际映射。空值时才回退到请求 origin。
+    """
     # 节点自带的地址优先。只补协议、剥尾斜杠，不做别的猜测——用户可能填
-    # ``192.168.1.5:8003`` 或 ``node.example.com:8003``。
+    # ``192.168.1.5:8001`` 或 ``node.example.com:8001``。
     node_specific = (explicit or "").strip().rstrip("/")
     if node_specific:
         if not node_specific.lower().startswith(("http://", "https://")):
             node_specific = "http://" + node_specific
         return node_specific
-
-    configured = (config.settings.node_server_public_url or "").strip().rstrip("/")
-    if configured:
-        # 远程节点用这个地址拨回控制面。配成 127.0.0.1/localhost 时，只有同机
-        # 节点能连（别的机器上 127.0.0.1 指向它自己）——远程节点会永远停在
-        # 「等待节点上线」。有显式配置就说明管理员在意这个值，回环几乎必是坑。
-        global _LOOPBACK_DIALBACK_WARNED
-        host = (urlparse(configured).hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1", "") and not _LOOPBACK_DIALBACK_WARNED:
-            _LOOPBACK_DIALBACK_WARNED = True
-            logger.warning(
-                "[nodes] AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL 配成了回环地址 {}，"
-                "远程机器上的节点将拨到自己机器而永远连不上；如需远程节点接入，"
-                "请改为本机局域网/公网可达地址", configured,
-            )
-        return configured
-    # Derive from the request: scheme://host (host already includes any port).
+    # D1 后控制面就在本进程，请求 origin 就是节点要拨的地址。
     return f"{request.url.scheme}://{request.url.netloc}"
 
 
@@ -698,6 +680,20 @@ async def admin_latest_node_release(_: User = Depends(_require_admin)) -> dict:
     }
 
 
+@admin_router.get("/nodes/release-cache")
+async def admin_node_release_cache(_: User = Depends(_require_admin)) -> dict:
+    """服务器本地节点包缓存状态。
+
+    节点安装已改为「从服务端本地缓存下载」（不再由节点直连 GitHub、也不再让
+    操作者给节点配下载代理）。当 ``ok=false``（本地没有任何已缓存版本）时，
+    说明服务器还没把节点包拉下来——应提示管理员到「资源管理 → 市场拉取代理」
+    配置代理，让服务器自动下载，而不是让节点去直连。
+    """
+    from server import node_release_sync
+
+    return node_release_sync.download_status()
+
+
 @admin_router.post("/nodes/{node_id}/upgrade")
 async def admin_upgrade_node(
     node_id: str, request: Request, _: User = Depends(_require_admin)
@@ -1025,6 +1021,66 @@ async def team_install_node_tool(
     return await _guard(nodes_service.manage_editor(node_id, "ocr", "install"))
 
 
+class CreateTeamMachineReq(BaseModel):
+    """用户侧「接入机器」：只说方式与名字，归属由服务端挂创建者。
+
+    mode：management=管理节点（建新机器用）；cloud=平台自定义机器（优先由自己
+    名下的管理节点自动拉起，或经 manager_id 指定父管理节点）；own=导入自己
+    的机器（standalone 贴命令）。manager_id 仅 cloud 用：管理 tab 建子机器。
+    """
+
+    mode: str = "own"
+    node_name: str | None = None
+    proxy_config_id: str = ""
+    manager_id: str = ""
+
+
+@team_router.get("/nodes/release-cache")
+async def team_node_release_cache(user: User = Depends(get_current_user)) -> dict:
+    """服务器本地节点包缓存状态（用户侧自助接入前检查）。
+
+    与 admin 同名端点同源：节点从服务端本地缓存下载，``ok=false`` 时向导应
+    提示用户联系管理员到「资源管理 → 市场拉取代理」配置代理，让服务器自动
+    下载节点包，而不是让节点直连 GitHub。
+    """
+    from server import node_release_sync
+
+    return node_release_sync.download_status()
+
+
+@team_router.post("/machines")
+async def team_create_machine(
+    body: CreateTeamMachineReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """接入一台机器（用户侧自助）。**不再有分组**——机器直接归创建者。
+
+    三种方式（见 ``nodes_service.create_machine``）：management=管理节点、
+    cloud=平台自定义机器、own=导入自己的机器。管理节点也是节点，出现在
+    机器列表里；它的详情页用「管理」tab 创建新机器。
+    """
+    mode = (body.mode or "own").strip()
+    if mode not in ("management", "cloud", "own"):
+        raise HTTPException(status_code=400, detail="mode 必须是 management / cloud / own")
+    # cloud 指定 manager_id 时，校验该管理节点归调用者（防止建到别人机器名下）。
+    if mode == "cloud" and body.manager_id:
+        if await nodes_service.user_can_use_node(str(user.id), body.manager_id) is None:
+            raise HTTPException(status_code=403, detail="无权在该管理节点下创建机器")
+    return await _guard(
+        nodes_service.create_machine(
+            team_id=team_id,
+            user_id=str(user.id),
+            mode=mode,
+            node_name=body.node_name,
+            proxy_config_id=body.proxy_config_id or "",
+            server_url=_node_server_url(request),
+            manager_id=body.manager_id or "",
+        )
+    )
+
+
 @team_router.post("/groups/{group_id}/management-nodes")
 async def team_create_management_node(
     group_id: str,
@@ -1214,16 +1270,60 @@ async def team_update_node_proxy_config(
     return result
 
 
+class RenameNodeReq(BaseModel):
+    node_name: str
+
+
+@team_router.put("/nodes/{node_id}")
+async def team_rename_node(
+    node_id: str, body: RenameNodeReq, user: User = Depends(get_current_user)
+) -> dict:
+    """改机器显示名（机器详情页顶部就地编辑用）。
+
+    权限走 ``_require_user_node``（无 execution_only——改名是对「这台机器」的
+    操作，不是运行时管理动作，任何该用户可见的节点都可改名）。
+    """
+    node_name = (body.node_name or "").strip()
+    if not node_name:
+        raise HTTPException(status_code=400, detail="机器名称不能为空")
+    await _require_user_node(user, node_id)
+    result = await _guard(nodes_service.rename_node(node_id, node_name))
+    await _audit_node_action(user, node_id, "node.rename", {"node_name": node_name}, result)
+    return result
+
+
+@team_router.get("/nodes/{node_id}/children")
+async def team_list_node_children(
+    node_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """管理节点详情页「管理」tab：列出该管理节点名下的执行机器。
+
+    仅管理节点可查；归属校验走 ``_require_user_node``（机器归创建者）。
+    """
+    await _require_user_node(user, node_id)
+    return await _guard(nodes_service.manager_child_nodes(node_id))
+
+
 @team_router.delete("/nodes/{node_id}")
 async def team_delete_node(
     node_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
-    """用户侧删除执行节点，与管理端同口径：
+    """删除机器（用户侧，**不区分节点类型**——执行节点和管理节点都能删）。
 
     pending（从未上线）→ 撤销入驻（未注册删记录）；其余状态 → 硬删除（记录从
-    台账消失，并清理全部分组绑定/任务占用/shell 授权）。管理节点不允许删除。
+    台账消失，并清理全部分组绑定/任务占用/shell 授权）。管理节点若名下还有执行
+    节点，底层会拒（要先把子机器删掉/挪走），这是防误删的真实约束，不是权限限制。
     """
-    row = await _require_user_node(user, node_id, execution_only=True)
+    row = await _require_user_node(user, node_id)
+    # 管理节点名下还有机器时先给中文可操作提示（底层是 412 英文拒删）。
+    role = str(row.get("role") or "").strip()
+    if role in ("management", "passive_management"):
+        children = await nodes_service.manager_child_nodes(node_id)
+        if children:
+            raise HTTPException(
+                status_code=412,
+                detail=f"该管理节点名下还有 {len(children)} 台机器，请先删除这些机器再删它",
+            )
     if str(row.get("status") or "") == "pending":
         result = await _guard(nodes_service.revoke_onboard_node(node_id))
     else:

@@ -226,11 +226,11 @@ class UserPlatformSettings:
     # is built from, so it must point at the gateway that serves ``/v1/*``.
     #
     # This is deliberately NOT ``node_server_public_url``: that one is the node
-    # CONTROL plane (a separate process, default :8003) which serves no ``/v1``
-    # LLM API at all. Reusing it made every task's runtime POST to
-    # ``http://…:8003/v1/messages`` and take a 404 on every turn — the agent then
-    # produced nothing and the task page spun forever with no request ever
-    # reaching the gateway. Keep the two origins separate.
+    # CONTROL plane (now in-process on the main port, default :8001) which
+    # serves no ``/v1`` LLM API at all. Reusing it made every task's runtime
+    # POST to ``http://…:8001/v1/messages`` and take a 404 on every turn — the
+    # agent then produced nothing and the task page spun forever with no
+    # request ever reaching the gateway. Keep the two origins separate.
     #
     # Empty → derived at call time from SERVER_HOST/SERVER_PORT (see
     # ``gateway_origin``), so a single-host deploy needs no extra config.
@@ -361,9 +361,11 @@ def load_settings() -> UserPlatformSettings:
         system_user_id=_resolve("AI_LUBRICANT_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001", legacy_name="MONKEYCODE_SYSTEM_USER_ID"),
         system_user_name=_resolve("AI_LUBRICANT_SYSTEM_USER_NAME", "system", legacy_name="MONKEYCODE_SYSTEM_USER_NAME"),
         system_user_email=_resolve("AI_LUBRICANT_SYSTEM_USER_EMAIL", "system@ai-lubricant.local", legacy_name="MONKEYCODE_SYSTEM_USER_EMAIL"),
-        # 单机兜底默认指向本机 node_server（:8003）；compose 部署由容器环境变量
-        # 硬编码 http://node-server:8003 覆盖。空值曾让节点页报「未配置控制面」。
-        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8003"),
+        # D1 后节点控制面已并入主进程（uvicorn 承载 /ws/node + NodeService unary），
+        # 数据面→控制面的回环就是主服务自身端口（SERVER_PORT，默认 8001），不再是
+        # 退役的独立 node_server（:8003）。compose 部署由容器环境变量覆盖为
+        # http://127.0.0.1:8001（本容器）或 http://ai-lubricant:8001（tunnel 容器）。
+        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", f"http://127.0.0.1:{_resolve_int('SERVER_PORT', 8001)}"),
         node_control_token=_resolve_first(("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"), ""),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),
         agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", ""),

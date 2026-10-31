@@ -110,11 +110,11 @@ ENV_PROVIDERS = ("claude", "codex", "gemini", "opencode", "cursor", "dsh", "lubr
 class TaskEnvironment(Model):
     """One user-owned environment: a project's landing on one node.
 
-    An environment is the durable half of the old "shared tier": it owns the
-    working tree, the resource set, and the git credential scope, while sessions
-    come and go on top of it. ``node_id`` pins it to the node whose disk holds
-    the checkout — the resource set is portable data, but an installed toolchain
-    and a cloned repo are not.
+    **D6 合并（智能体 = 环境）**：本模型改指 ``agents`` 表——环境不再是独立实体，
+    而是智能体的运行后端。模型 ``id``（UUID pk）映射 ``agents.env_id``，即节点磁盘
+    身份（节点目录 envs/<uuid>/、任务 config_snapshot.env_id、git 代理都按它寻址）；
+    agents 自己的 int ``id`` 是 UI 路由身份（/agents/:id）。两层身份由迁移统一写，
+    读写环境即读写 agents 行，环境表 mc_task_environments 退役。
 
     ``project_id`` is what the environment is *of*. It is nullable only so rows
     predating this field keep working; an environment without a project has no
@@ -126,8 +126,12 @@ class TaskEnvironment(Model):
     git access immediately and re-enabling restores it — no token reissue.
     """
 
-    id = fields.UUIDField(pk=True)
-    user_id = fields.UUIDField()
+    # pk → agents.env_id（节点运行时身份）。Tortoise pk 不必是 DB 主键，只要求
+    # 唯一非空——迁移已把 env_id 设为 NOT NULL + UNIQUE + 默认 gen_random_uuid()。
+    id = fields.UUIDField(pk=True, source_field="env_id")
+    # user_id：agents 列是 TEXT（list_agents_for_caller 等 raw SQL 按 text 比，未改 UUID）；
+    # 环境侧的 owner 比较用 str 即可——值都是 36 字符 UUID 串（迁移已校验无脏值）。
+    user_id = fields.CharField(max_length=64)
     node_id = fields.CharField(max_length=128)
     # The project this environment is a landing of. NULL = no repository bound
     # (legacy rows, and environments used only for their HOME/resources).
@@ -201,16 +205,17 @@ class TaskEnvironment(Model):
     # >0 = 本环境专用间隔（覆盖全局）。纯显示副本的对账节奏，改动立即生效，
     # 不影响节点、不影响手动「同步数据」按钮。
     session_sync_interval = fields.IntField(null=True)
+    # agents.metadata JSONB（合并后随行暴露）：部分编辑器专属属性 +
+    # 智能体身份级开关（use_editor_credentials 等）。环境读取方用得少但
+    # 派发路径（create_task 的 keyless 判定）要读，声明进模型免 raw SQL。
+    metadata = fields.JSONField(default=dict)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
     class Meta:
-        table = "mc_task_environments"
-        # 名字不再唯一：id 才是身份（节点目录按 id 派生），名字只是标签。曾经的
-        # (user_id, node_id, name) 唯一约束会跟「按项目过滤的列表」打架——用户会被
-        # 一个自己看不见的环境挡住（旧行的 project_id 为空，在任何项目页都不出现）。
-        # 历史索引由启动迁移删除（见 database._migrate_environment_defaults）。
-        indexes = (("user_id",), ("node_id",), ("project_id",))
+        table = "agents"
+        # 名字不再唯一：env_id 才是节点运行时身份。
+        indexes = (("node_id",), ("project_id",))
 
 
 class TaskEnvironmentResource(Model):

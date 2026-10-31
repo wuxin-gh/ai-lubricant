@@ -2131,6 +2131,11 @@ async def _load_provider_runtime(name: str, cfg: dict):
     if pool is None or pool.client_class is not provider_class:
         ModelClientPool.register_provider(name, provider_class)
         pool = ModelClientPool.get_provider_pool(name)
+        # 换池重建出的 Channel.models 是空的；全局 refresh_models 的 DB 重建段排在
+        # 全渠道上游同步之后（100+ 渠道、大量超时，实测十几分钟），空窗内该渠道
+        # 所有模型 404「模型不存在」。这里立即从 DB 重灌本渠道模型表（与 PUT /models
+        # 同一口径，含跨实例广播），把空窗从十几分钟缩到毫秒级。
+        await _reload_provider_models_local(name)
     pool.clients.clear()
     rpm = cfg.get("rate_limit", {}).get("rpm_per_account", cfg.get("rate_limit", {}).get("requests_per_minute_per_account", 0))
     provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "rate_limit")}
@@ -10523,6 +10528,7 @@ async def query_request_logs(
     stream: Optional[bool] = None,
     client_type: str = "",
     session_id: str = "",
+    log_id: str = "",
     editor_id: str = "",
     editor_session_id: str = "",
     start_time: Optional[float] = None,
@@ -10550,6 +10556,7 @@ async def query_request_logs(
         "stream": stream,
         "client_type": client_type,
         "session_id": session_id,
+        "log_id": log_id,
         "editor_id": editor_id,
         "editor_session_id": editor_session_id,
         "start_time": start_time,

@@ -1,7 +1,7 @@
 """Ad-hoc driver for the iOS device-proxy spike on the Mac node.
 
 Uses the node control plane (AGENT_COMPOSE_BASE_URL/NODE_CONTROL_TOKEN from .env,
-defaults http://127.0.0.1:8003 / tok) directly, so it works outside the app process.
+defaults http://127.0.0.1:8001 / tok) directly, so it works outside the app process.
 
 Subcommands:
   exec   "<shell command>" [timeout_ms]     run on the Mac, print stdout/stderr
@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 
 MAC_NODE_ID = os.environ.get("MAC_NODE_ID", "node-3405c7e3-57bb-4db8-9951-6287da6572a6")
-BASE = os.environ.get("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8003")
+BASE = os.environ.get("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8001")
 TOKEN = os.environ.get("NODE_CONTROL_TOKEN", "tok")
 CHUNK = 1 << 20  # 1 MiB, matches the node's maxUploadChunkBytes
 

@@ -30,7 +30,7 @@ from loguru import logger
 from .node_client import NodeServerUnavailable, RPCError, get_local_node_client
 from . import config
 from .models import TeamGroup, TeamGroupMember
-from .models_team_admin import GroupNode
+from .models_team_admin import GroupNode, NodeOwner
 
 
 # Filenames the node build ships in ``nodes/dist/`` (see ``nodes/build.sh``).
@@ -64,7 +64,7 @@ _DEFAULT_NODE_IMAGE = "ai-lubricant-node:local"
 # means touching all three; the route guards reject anything not listed here
 # before it ever reaches the node.
 SUPPORTED_EDITORS: frozenset[str] = frozenset(
-    {"claude", "codex", "gemini", "opencode", "cursor", "dsh"}
+    {"claude", "codex", "gemini", "opencode", "cursor", "dsh", "qoder", "qoderclicn", "qwen", "codebuddy", "pi"}
 )
 
 
@@ -351,7 +351,9 @@ def _sh_squote(value: str) -> str:
     return "'" + str(value).replace("'", "'\"'\"'") + "'"
 
 
-async def _collect_install_assets() -> dict[str, dict[tuple[str, str], dict]]:
+async def _collect_install_assets(
+    public_base_url: str = "",
+) -> dict[str, dict[tuple[str, str], dict]]:
     """Read the latest release and split assets into per-role maps.
 
     Each map is ``{(os, arch) -> {version, url, sha256}}``, keyed by the wire
@@ -367,6 +369,15 @@ async def _collect_install_assets() -> dict[str, dict[tuple[str, str], dict]]:
     failure or empty catalog degrades to empty maps — the rendered script then
     reports "no version for this platform" at install time.
 
+    URL selection: when ``public_base_url`` is supplied AND the server has
+    already cached this exact version under ``nodes/dist/<version>/`` (see
+    ``server/node_release_sync``), the download URL is rewritten to THIS host's
+    ``{public_base_url}/api/v1/public/nodes/binaries/<name>`` so the node pulls
+    from the local mirror (fast, no GitHub/proxy flakiness). When the cache
+    lacks the asset — or ``public_base_url`` is empty (no request context, e.g.
+    some tests) — the marketplace URL is used as before. The sha256 stays the
+    catalog digest either way.
+
     Returns a dict (not a tuple) so adding a role doesn't churn every caller.
     """
     import node_release_catalog
@@ -379,6 +390,32 @@ async def _collect_install_assets() -> dict[str, dict[tuple[str, str], dict]]:
         return empty
     top_version = str(latest.get("version") or "")
 
+    # 本机缓存目录（nodes/dist/<version>/）。服务器自动下载器把各平台二进制 +
+    # runtime 下到这里；命中即改走本机镜像 URL。public_base_url 为空时（无请求
+    # 上下文，如单测）退回市场直链，不拼相对路径（curl 拿不到 host）。
+    base = (public_base_url or "").rstrip("/")
+    local_dir = None
+    if top_version and base:
+        try:
+            from server.node_release_sync import _dist_root
+
+            candidate = _dist_root() / top_version
+            if candidate.is_dir():
+                local_dir = candidate
+        except Exception:  # noqa: BLE001 - 本地缓存探测是尽力而为
+            local_dir = None
+
+    def _local_url(name: str) -> str | None:
+        """本机缓存里有该文件 → 返回 {base}/api/v1/public/nodes/binaries/{name}。"""
+        if local_dir is None:
+            return None
+        try:
+            if (local_dir / name).is_file():
+                return f"{base}/api/v1/public/nodes/binaries/{name}"
+        except OSError:
+            return None
+        return None
+
     out: dict[str, dict[tuple[str, str], dict]] = {}
     for wanted_role in ("execution", "management", "ios_host", "runtime"):
         role_map: dict[tuple[str, str], dict] = {}
@@ -390,9 +427,21 @@ async def _collect_install_assets() -> dict[str, dict[tuple[str, str], dict]]:
             if not platform or not arch:
                 continue
             digest = str(asset.get("digest") or "")
+            url = str(asset.get("download_url") or "")
+            # 本地缓存命中：优先本机镜像 URL。文件名从市场 URL 末段推断，与
+            # node_release_sync._asset_filename 同口径（runtime 是通用包名）。
+            try:
+                from server.node_release_sync import _asset_filename
+
+                cache_name = _asset_filename(asset)
+                local = _local_url(cache_name)
+                if local:
+                    url = local
+            except Exception:  # noqa: BLE001
+                pass
             entry = {
                 "version": str(asset.get("version") or top_version),
-                "url": str(asset.get("download_url") or ""),
+                "url": url,
                 "sha256": digest.split(":", 1)[1] if ":" in digest else digest,
             }
             if wanted_role == "runtime" and (platform, arch) == ("any", "any"):
@@ -707,10 +756,11 @@ set -euo pipefail
 # inherit the same invalid cwd. Start installation from the user's home instead.
 cd "${{HOME:-/}}" 2>/dev/null || cd /
 
-SERVER={q_server}
-NODE_ID={q_node}
-NODE_SECRET={q_secret}
-NODE_ROLE={q_role}
+# 现代一键安装：脚本只负责「下载本机平台的节点程序 + runtime、落 PATH、写
+# 固定 launcher」，**不再烘服务端地址、也不再落节点凭证**。安装完由操作者在这台
+# 机器上运行 `agent-compose-node setup`（交互式录入 server URL / node id / secret）
+# 再 `agent-compose-node start` 拉起。这样一个二进制可连任意服务端、可换服务端，
+# 不绑定入驻那一刻的地址。
 PROXY_MODE={q_pmode}
 PROXY_URL={q_purl}
 PROXY_URL_PREFIX={q_pprefix}
@@ -724,7 +774,6 @@ case "$PROXY_URL" in
 esac
 echo "==> egress proxy: mode=${{PROXY_MODE:-direct}} url=$PROXY_URL_SHOW prefix=$PROXY_URL_PREFIX"
 
-# Proxy for GitHub downloads, baked from the server's global node egress proxy.
 # --progress-bar 给大文件（node 程序 ~15MB、runtime ~55MB）一条实时进度条；去掉
 # -s（-s 会连进度表一起静默），保留 -f（HTTP 错误即失败）/ -L（跟随重定向）。
 download() {{
@@ -742,7 +791,7 @@ download() {{
 
 # 入驻进度：每个阶段前打印 ``==> [n/总] 说明``，让 ``curl | bash`` 的用户一眼看到
 # 当前走到第几步、还剩几步。总步数固定（见下面 step 调用），失败即中止不影响计数。
-STEP_TOTAL=6
+STEP_TOTAL=4
 STEP_NO=0
 step() {{
   STEP_NO=$((STEP_NO + 1))
@@ -783,7 +832,7 @@ esac
 rt_url="$RT_URL"
 rt_sha="$RT_SHA"
 if [ -z "$url" ]; then
-  echo "error: 当前没有支持 $os/$arch 的节点发行版本，请在市场管理页上传该平台版本" >&2
+  echo "error: 当前没有支持 $os/$arch 的节点发行版本。请联系服务器管理员到「资源管理 → 市场拉取代理」配置代理，让服务器自动下载节点包" >&2
   exit 1
 fi
 
@@ -842,7 +891,7 @@ fi
 # runtime/dist/cli.js. stateDir 由 launcher 导出的 AGENT_COMPOSE_NODE_STATE_DIR
 # 指向 $root/state，与这里解压位置一致。
 if [ -z "$rt_url" ]; then
-  echo "error: 当前没有已发布的 agent-compose runtime（node-runtime.tar.gz），请在市场管理页上传该通用包" >&2
+  echo "error: 当前没有已发布的 agent-compose runtime（node-runtime.tar.gz）。请联系服务器管理员到「资源管理 → 市场拉取代理」配置代理，让服务器自动下载" >&2
   exit 1
 fi
 mkdir -p "$state_dir"
@@ -879,31 +928,17 @@ mv "$rt_stage/runtime" "$state_dir/runtime"
 rm -f "$rt_archive"
 rm -rf "$rt_stage"
 
-# 不在这里杀旧节点：node 二进制的 --install --yes 自带优雅换绑（AcquireInstance
+# 不在这里杀旧节点：node 二进制的 setup/rebind 自带优雅换绑（AcquireInstance
 # replace=true）——读 owner.json 校验后给旧进程发 SIGTERM，等它 drain 会话、清
 # owner.json 并释放 flock，最多等 10s。之前这里直接按名字杀进程，旧节点来不及清
 # owner.json，新二进制 trustedOwner 校验到 PID 已死直接报
 # 「another node holds the host lock but its process could not be verified」，
 # 表现为重新入驻提示「节点被锁」。残留锁的手工清理：rm state 目录下 owner.json。
 
-# Persist the single set of credentials and take the host-wide lock. --install-only
-# saves the config and exits; the launcher below owns staying in the foreground.
-# --work-root 一并落盘：work 目录由安装时的选择决定（默认 $root/work），重启后
-# 节点从持久化 config.WorkRoot 读回，不会漂回 ~/.cache。
-# AGENT_COMPOSE_NODE_STATE_DIR 必须与下面 launcher 导出的完全一致：凭据
-# config.json 写在 state 目录下（Go 侧 ConfigPath 与锁/owner 走同一个 stateDir
-# 解析）。不设时 install 写到默认 UserConfigDir（macOS 是
-# ~/Library/Application Support/agent-compose/node，Linux 是
-# ~/.config/agent-compose/node），而 launcher 拉起的进程读 $root/state —— 两边
-# 不一致时节点一启动就报「node is not installed on this machine」退出。
-echo "saving node configuration..."
-step "保存节点配置与凭据"
-AGENT_COMPOSE_NODE_STATE_DIR="$state_dir" "$binary" --install --install-only --yes --server "$SERVER" --node-id "$NODE_ID" --secret "$NODE_SECRET" --work-root "$work_root"
-
-# One secret-free launcher. Reinstalling with a different role overwrites it so the
-# single daemon entry always runs the current node. __STATE_DIR__ 占位符在安装时
-# sed 注入：state 目录不走持久化 config（Go 侧读 AGENT_COMPOSE_NODE_STATE_DIR 环境变量），
-# 所以 launcher 必须导出它，systemd/crontab 拉起的进程才有正确的 state 落点。
+# 节点凭证与身份（server/node_id/secret）由操作者随后在这台机器上用
+# `agent-compose-node setup` 交互式录入（脚本本身不携带任何地址/凭证）。这里只
+# 写固定 launcher：它读 AGENT_COMPOSE_NODE_STATE_DIR 指向的 config.json，setup
+# 写好之后 launcher 才有东西可读。
 step "写入启动脚本与开机自启"
 cat > "$root/start-node.sh" <<'LAUNCHER'
 #!/usr/bin/env bash
@@ -916,7 +951,7 @@ cd "$(dirname "$0")"
 export AGENT_COMPOSE_NODE_STATE_DIR="__STATE_DIR__"
 {standalone_npm_env}echo "[$(date '+%Y-%m-%d %H:%M:%S')] starting node: cwd=$PWD state=$AGENT_COMPOSE_NODE_STATE_DIR config=$AGENT_COMPOSE_NODE_STATE_DIR/config.json" >&2
 if [ ! -f "$AGENT_COMPOSE_NODE_STATE_DIR/config.json" ]; then
-  echo "node launcher: config missing: $AGENT_COMPOSE_NODE_STATE_DIR/config.json" >&2
+  echo "node launcher: config missing (run: agent-compose-node setup): $AGENT_COMPOSE_NODE_STATE_DIR/config.json" >&2
   exit 2
 fi
 exec "./bin/{binary_name}"
@@ -925,7 +960,7 @@ sed -i.bak "s#__STATE_DIR__#$state_dir#g" "$root/start-node.sh"
 rm -f "$root/start-node.sh.bak"
 chmod +x "$root/start-node.sh"
 
-step "启动节点服务"
+step "注册开机自启（节点尚未配置前不会真正拉起）"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show >/dev/null 2>&1; then
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$HOME/.config/systemd/user/agent-compose-node.service" <<'UNIT'
@@ -945,57 +980,30 @@ UNIT
   sed -i.bak "s#__ROOT__#$root#g" "$HOME/.config/systemd/user/agent-compose-node.service"
   rm -f "$HOME/.config/systemd/user/agent-compose-node.service.bak"
   systemctl --user daemon-reload
-  systemctl --user enable --now agent-compose-node.service
-  echo "installed and started the agent-compose-node systemd user service."
+  # 只 enable（登录自启），不 --now：此刻 config.json 还不存在（凭证由 setup 录入），
+  # 立即启动只会让 launcher 报「config missing」退出。setup 完成后再 start。
+  systemctl --user enable agent-compose-node.service >/dev/null 2>&1 || true
+  echo "installed the agent-compose-node systemd user service (enabled for login)."
   echo "  unit: $HOME/.config/systemd/user/agent-compose-node.service"
   echo "  logs: systemctl --user status agent-compose-node.service"
 else
-  # No usable systemd user session (macOS, or a systemd-less linux): do NOT
-  # install crontab autostart here. The node binary asks the operator once at
-  # its next interactive start (launchd on macOS / crontab-free) and manages
-  # the per-user entry itself; a silent root cron row would never match that
-  # choice. Start the fixed launcher now in the background so the installer
-  # can return instead of becoming the node process.
-  ( cd "$root" && nohup ./start-node.sh >> ./node.log 2>&1 </dev/null & )
-  echo "agent-compose node started (log: $root/node.log)."
-  echo "  launcher: $root/start-node.sh"
-  echo "  autostart: 未配置 — 首次交互式启动节点时会询问是否开启开机自启"
+  # No usable systemd user session (macOS, or a systemd-less linux): the node
+  # binary manages its own launchd/autostart entry on first interactive start.
+  # Do NOT start it here — config.json does not exist until `setup` runs.
+  echo "autostart: not configured yet — run `agent-compose-node setup` then `agent-compose-node start`"
 fi
 
-# Desktop entry "Ai Lubricant 节点" (macOS): a double-clickable .command that
-# pops the start/stop/restart dialog served by the node binary's `service`
-# subcommand. Finder runs .command files via Terminal; the dialog itself is
-# native (osascript). On linux the same content lands as a Desktop .desktop
-# file when a desktop dir exists.
-desktop_dir="$HOME/Desktop"
-if [ -d "$desktop_dir" ]; then
-  if [ "$(uname -s)" = "Darwin" ]; then
-    cat > "$desktop_dir/Ai Lubricant 节点.command" <<'ENTRY'
-#!/bin/bash
-# Ai Lubricant 节点 — 桌面服务入口：启动 / 关闭 / 重启节点服务。
-exec "{{root}}/bin/{binary_name}" service
-ENTRY
-    chmod +x "$desktop_dir/Ai Lubricant 节点.command"
-  else
-    cat > "$desktop_dir/ai-lubricant-node.desktop" <<'ENTRY'
-[Desktop Entry]
-Type=Application
-Name=Ai Lubricant 节点
-Comment=启动 / 关闭 / 重启节点服务
-Exec={{root}}/bin/{binary_name} service
-Terminal=true
-ENTRY
-    chmod +x "$desktop_dir/ai-lubricant-node.desktop"
-  fi
-  echo "desktop entry: $desktop_dir"
-fi
 echo ""
-echo "==> [$STEP_NO/$STEP_TOTAL] 入驻完成"
-echo "agent-compose node installed to: $root"
+echo "==> [$STEP_NO/$STEP_TOTAL] install complete"
+echo "agent-compose node program installed to: $root"
 echo "  binary : $bindir/{binary_name}"
-echo "  config : $state_dir/config.json"
 echo "  runtime: $state_dir/runtime/dist/cli.js"
-echo "  work   : $work_root (task workspaces)"
+echo ""
+echo "Next steps (no server address or credential is baked into this installer):"
+echo "  1. In the console, add a node to get its node id + secret."
+echo "  2. Run:  agent-compose-node setup    (paste server URL, node id, secret)"
+echo "  3. Run:  agent-compose-node start    (start the node in the background)"
+echo "Manage later with: agent-compose-node start|stop|restart|status"
 """
 
 
@@ -1069,42 +1077,53 @@ def render_install_bat(
 
     # Values are generated from UUID/base32/HTTP inputs. Keep them in `set "..."`
     # assignments so spaces in a deployment URL do not split the command.
-    # The desktop shortcut's display name is Chinese ("Ai Lubricant 节点"). The
-    # .bat is served as UTF-8, but cmd.exe parses .bat files with the OEM
-    # codepage, so Chinese embedded directly in the source would mangle. We ship
-    # the shortcut creation as a PowerShell UTF-16LE Base64 command (`-EncodedCommand`)
-    # — PowerShell decodes it itself, never touching cmd's codepage.
-    ps_script = (
-        "$ErrorActionPreference='Stop';"
-        "$w=New-Object -ComObject WScript.Shell;"
-        "$p=[Environment]::GetFolderPath('Desktop')+'\\Ai Lubricant 节点.lnk';"
-        "$s=$w.CreateShortcut($p);"
-        "$s.TargetPath='%LOCALAPPDATA%\\agent-compose\\bin\\{binary_name}.exe';"
-        "$s.Arguments='service';"
-        "$s.WorkingDirectory='%LOCALAPPDATA%\\agent-compose';"
-        "$s.WindowStyle=7;"
-        "$s.Description='Ai Lubricant 节点：启动 / 关闭 / 重启节点服务';"
-        "$s.Save();"
-        # Drop the legacy ASCII-named shortcuts after an upgrade install.
-        "$old1=[Environment]::GetFolderPath('Desktop')+'\\AiLubricantNode.lnk';"
-        "$old2=[Environment]::GetFolderPath('Desktop')+'\\Agent Compose Node.lnk';"
-        "foreach($o in @($old1,$old2)){ if(Test-Path $o){ Remove-Item $o -Force } }"
+
+    # Put %LOCALAPPDATA%\agent-compose\bin on the user PATH and write an
+    # agent-compose-node.cmd shim there, so the operator can run the node's
+    # command-line entry points (setup / start / stop / restart) by name instead
+    # of hunting for the .exe. The PATH update + shim write run as a PowerShell
+    # Base64 payload (UTF-16LE): PowerShell single-quoted strings take %* and
+    # %~dp0 literally, which is exactly what a generated .cmd needs. Doing the
+    # shim with `>>file echo ... %%*` instead fails under cmd (measured).
+    # Prepending to the *user* PATH (idempotent, case-insensitive) rather than
+    # `setx` avoids setx's 1024-char truncation and machine-PATH merge. Both
+    # steps are best-effort: they only matter for fresh shells and must never
+    # fail an otherwise-good install.
+    ps_path_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$bin=[Environment]::GetFolderPath('LocalApplicationData')+'\\agent-compose\\bin';"
+        "$cur=[Environment]::GetEnvironmentVariable('Path','User');"
+        "if($null -eq $cur){$cur=''};"
+        "$parts=@($cur -split ';' | Where-Object {$_ -ne ''});"
+        "$hit=$false; foreach($p in $parts){ if($p.TrimEnd('\\') -ieq $bin){ $hit=$true } };"
+        "if(-not $hit){"
+        "[Environment]::SetEnvironmentVariable('Path',((@($bin)+$parts) -join ';'),'User')"
+        "};"
+        # Shims are ASCII with CRLF (Set-Content array form) so cmd parses them
+        # cleanly. %~dp0 = the bin dir the shim lives in; %* forwards args.
+        "$shim=Join-Path $bin 'agent-compose-node.cmd';"
+        "$lines=@('@echo off',"
+        "'rem Agent Compose node entry point. Credentials come from the saved config.',"
+        f"'\"%~dp0{binary_name}.exe\" %*');"
+        "Set-Content -Path $shim -Value $lines -Encoding ASCII"
     )
-    ps_b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    ps_shortcut_cmd = (
-        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {ps_b64}"
+    ps_path_b64 = base64.b64encode(ps_path_script.encode("utf-16-le")).decode("ascii")
+    ps_path_cmd = (
+        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {ps_path_b64}"
         " >nul 2>&1\r\n"
-        "if errorlevel 1 echo warning: could not create desktop shortcut >&2"
+        "if errorlevel 1 echo warning: could not add the node bin dir to the user PATH >&2"
     )
+
     return f"""@echo off
 setlocal EnableExtensions DisableDelayedExpansion
 rem Agent Compose node Windows installer ({role}).
-rem Installs ONE host-wide node with one fixed startup task, one launcher and one
-rem desktop shortcut; migrates any older per-node tasks to the single fixed task.
-set "SERVER={server_url}"
-set "NODE_ID={node_id}"
-set "NODE_SECRET={secret}"
-set "NODE_ROLE={role}"
+rem Installs ONE host-wide node program + runtime, one launcher and one logon
+rem task. It bakes NO server address and NO credentials: after this finishes the
+rem operator runs `agent-compose-node setup` to paste the server URL, node id and
+rem secret from the console. Migrates any older per-node tasks to the fixed task.
+rem
+rem Progress markers are ASCII only: cmd.exe parses .bat with the OEM codepage,
+rem so Chinese in the source would mangle.
 set "BASE={base}"
 set "ROOT=%LOCALAPPDATA%\\agent-compose"
 set "BINDIR=%ROOT%\\bin"
@@ -1123,10 +1142,10 @@ set "TASK=agent-compose-node"
 set "CONFIG=%APPDATA%\\agent-compose\\node\\config.json"
 set "STATE_DIR=%APPDATA%\\agent-compose\\node"
 set "RT_DIR=%STATE_DIR%\\runtime"
-set "SHORTCUT=%USERPROFILE%\\Desktop\\AiLubricantNode.lnk"
 
-rem 入驻排障第一行：打印本次下载实际走的出口路由。proxy_url 本来就已明文写在本
-rem .bat 里（服务端烘焙进来的运营方自有代理），回显到操作者自己的控制台不额外泄露。
+rem First troubleshooting line: print the egress route the downloads below use.
+rem proxy_url is already in plain text in this .bat (the operator's own proxy,
+rem baked server-side); echoing it back to this operator's console leaks nothing.
 echo ==^> egress proxy: mode=%PROXY_MODE% url=%PROXY_URL% prefix=%PROXY_URL_PREFIX%
 
 if not exist "%ROOT%" mkdir "%ROOT%"
@@ -1143,15 +1162,12 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem Pick the download URL for this machine's arch from version.json (GitHub
-rem direct link, same source as upgrade). An empty URL means no published
-rem version covers that arch — fail loudly so the operator can upload it.
+rem Pick the download URL for this machine's arch from version.json (direct link
+rem or the local server mirror). An empty URL means no published version covers
+rem that arch - fail loudly so the operator can upload it.
 rem The runtime (node-runtime.tar.gz) is platform-independent: one URL for all.
-rem Progress markers are ASCII only: cmd.exe parses .bat with the OEM codepage,
-rem so Chinese in the source would mangle (the desktop shortcut name avoids this
-rem by going through a PowerShell Base64 command).
 echo.
-echo ==^> [1/5] detect system arch
+echo ==^> [1/4] detect system arch
 set "URL="
 set "SHA="
 if /I "%PROCESSOR_ARCHITECTURE%"=="AMD64" (
@@ -1166,17 +1182,20 @@ if not defined URL (
   exit /b 1
 )
 if "%URL%"=="" (
-  echo error: no published node release covers Windows %PROCESSOR_ARCHITECTURE%; upload that platform in the marketplace admin first >&2
+  echo error: no published node release covers Windows %PROCESSOR_ARCHITECTURE% >&2
+  echo Ask the server administrator to configure a marketplace pull proxy under >&2
+  echo "Resource Management -^> Marketplace pull proxy" so the server can download it. >&2
   exit /b 1
 )
 if "%RT_URL%"=="" (
-  echo error: no published agent-compose runtime archive; upload node-runtime.tar.gz in the marketplace admin first >&2
+  echo error: no published agent-compose runtime archive >&2
+  echo Ask the server administrator to configure a marketplace pull proxy under >&2
+  echo "Resource Management -^> Marketplace pull proxy" so the server can download it. >&2
   exit /b 1
 )
 
 echo.
-echo This installer keeps exactly one Agent Compose node on this computer.
-echo   new node: %NODE_ID% ^(%NODE_ROLE%^)
+echo This installer installs the Agent Compose node program on this computer.
 echo Old local node data, legacy scheduled tasks and node processes under
 echo %BINDIR% will be replaced. Server-side node records are NOT deleted.
 echo.
@@ -1186,26 +1205,26 @@ schtasks.exe /Query /TN "%TASK%" >nul 2>&1 && set "NEEDS_CONFIRM=1"
 schtasks.exe /Query /FO CSV /NH 2>nul | findstr /I /C:"agent-compose-node-node-" >nul 2>&1 && set "NEEDS_CONFIRM=1"
 if not "%NEEDS_CONFIRM%"=="1" goto :confirmed
 set "ANSWER=N"
-set /p "ANSWER=Clean old local node data and install this node? [y/N]: "
+set /p "ANSWER=Replace old local node data with a fresh install? [y/N]: "
 if /I "%ANSWER%"=="y" goto :confirmed
 if /I "%ANSWER%"=="yes" goto :confirmed
 echo Cancelled. Existing node data was not changed.
 exit /b 0
 :confirmed
 
-rem 不在这里强杀旧节点：二进制的 --install --yes 自带优雅换绑（AcquireInstance
-rem replace=true）——读 owner.json 校验后 taskkill /PID（不带 /F，WM_CLOSE），
-rem 等旧节点 drain 会话、清 owner.json 并释放锁，最多等 10s。之前这里用
-rem PowerShell 强杀，旧节点来不及清 owner.json，新二进制 trustedOwner
-rem 校验到 PID 已死会直接报「another node holds the host lock but its process
-rem could not be verified」，即重新入驻提示「节点被锁」。
+rem We do NOT force-kill the old node here: the node binary's own takeover
+rem (AcquireInstance replace=true) reads owner.json, verifies, then taskkill
+rem /PID (no /F, i.e. WM_CLOSE) and waits for the old node to drain sessions,
+rem clear owner.json and release its lock (10s max). A hard kill here left
+rem owner.json pointing at a dead PID, so the new binary's trustedOwner check
+rem failed with a spurious "node locked" on reinstall.
 
 echo migrating old startup tasks...
 schtasks.exe /Delete /F /TN "%TASK%" >nul 2>&1
 for /f "tokens=1 delims=," %%T in ('schtasks.exe /Query /FO CSV /NH 2^>nul ^| findstr /I /C:"agent-compose-node-node-"') do schtasks.exe /Delete /F /TN %%~T >nul 2>&1
 del /q "%ROOT%\\run-node-*.bat" >nul 2>&1
 
-echo ==^> [2/5] download node program
+echo ==^> [2/4] download node program
 echo downloading {binary_name}...
 set "DL_URL=%URL%"
 set "DL_PROXY="
@@ -1214,12 +1233,25 @@ if /I "%PROXY_MODE%"=="url_prefix" if not "%PROXY_URL_PREFIX%"=="" (
 )
 if /I "%PROXY_MODE%"=="network" if not "%PROXY_URL%"=="" set "DL_PROXY=--proxy %PROXY_URL%"
 echo     download: %DL_URL%
-curl.exe -fL --progress-bar %DL_PROXY% "%DL_URL%" -o "%BINARY%.new"
-if errorlevel 1 (
-  del /q "%BINARY%.new" >nul 2>&1
-  echo error: failed to download the node program >&2
-  exit /b 1
-)
+rem GitHub release downloads can fail transiently (curl exit 52 "Empty reply
+rem from server", 55/56 resets). Retry up to 3 times with a 3s gap before failing
+rem the whole install; each attempt rewrites the .new from scratch so a
+rem half-written file never reaches the checksum step.
+set "ATTEMPT=0"
+:nx_bin_retry
+set /a ATTEMPT+=1
+del /q "%BINARY%.new" >nul 2>&1
+curl.exe -fL --progress-bar --connect-timeout 30 --max-time 1800 %DL_PROXY% "%DL_URL%" -o "%BINARY%.new"
+if not errorlevel 1 goto :nx_bin_done
+echo warning: node program download failed, retry... >&2
+if %ATTEMPT% GEQ 3 goto :nx_bin_giveup
+ping -n 4 127.0.0.1 >nul
+goto :nx_bin_retry
+:nx_bin_giveup
+del /q "%BINARY%.new" >nul 2>&1
+echo error: failed to download the node program >&2
+exit /b 1
+:nx_bin_done
 if not "%SHA%"=="" (
   rem certutil prints line1=header, line2=hash, line3=completed message.
   rem The hash check runs inside a parenthesized block, so plain %ACTUAL%
@@ -1237,9 +1269,9 @@ if not "%SHA%"=="" (
 goto :bin_ok
 :bin_mismatch
 del /q "%BINARY%.new" >nul 2>&1
-echo error: 下载校验失败 >&2
-echo   期望 %SHA% >&2
-echo   实际 !ACTUAL! >&2
+echo error: node program checksum mismatch >&2
+echo   expected %SHA% >&2
+echo   actual !ACTUAL! >&2
 endlocal
 exit /b 1
 :bin_ok
@@ -1255,7 +1287,7 @@ rem "runtime/" - extract it into Go's stateDir so RuntimeDir sees
 rem runtime/dist/cli.js and the node reports runtime_version on its first
 rem register. Without this the approve gate deadlocks: runtime can only be
 rem pushed after approval, but approval requires runtime_version.
-echo ==^> [3/5] download + extract agent-compose runtime
+echo ==^> [3/4] download + extract agent-compose runtime
 echo downloading agent-compose runtime...
 set "RT_DL_URL=%RT_URL%"
 set "RT_ARCHIVE=%STATE_DIR%\\runtime.tar.gz.new"
@@ -1272,12 +1304,22 @@ rem the download when the outer condition is false).
 if /I "%PROXY_MODE%"=="url_prefix" if not "%PROXY_URL_PREFIX%"=="" set "RT_DL_URL=%PROXY_URL_PREFIX%/%RT_URL%"
 if /I "%PROXY_MODE%"=="network" if not "%PROXY_URL%"=="" set "RT_DL_PROXY=--proxy %PROXY_URL%"
 echo     download: %RT_DL_URL%
-curl.exe -fL --progress-bar %RT_DL_PROXY% "%RT_DL_URL%" -o "%RT_ARCHIVE%"
-if errorlevel 1 (
-  del /q "%RT_ARCHIVE%" >nul 2>&1
-  echo error: failed to download the agent-compose runtime >&2
-  exit /b 1
-)
+rem Same transient-failure retry as the node program download above.
+set "ATTEMPT=0"
+:nx_rt_retry
+set /a ATTEMPT+=1
+del /q "%RT_ARCHIVE%" >nul 2>&1
+curl.exe -fL --progress-bar --connect-timeout 30 --max-time 1800 %RT_DL_PROXY% "%RT_DL_URL%" -o "%RT_ARCHIVE%"
+if not errorlevel 1 goto :nx_rt_done
+echo warning: agent-compose runtime download failed, retry... >&2
+if %ATTEMPT% GEQ 3 goto :nx_rt_giveup
+ping -n 4 127.0.0.1 >nul
+goto :nx_rt_retry
+:nx_rt_giveup
+del /q "%RT_ARCHIVE%" >nul 2>&1
+echo error: failed to download the agent-compose runtime >&2
+exit /b 1
+:nx_rt_done
 if not "%RT_SHA%"=="" (
   rem certutil prints line1=header, line2=hash, line3=completed message.
   rem The hash check runs inside a parenthesized block, so plain %ACTUAL%
@@ -1326,21 +1368,15 @@ move /y "%RT_STAGE%\\runtime" "%RT_DIR%" >nul
 del /q "%RT_ARCHIVE%" >nul 2>&1
 rmdir /s /q "%RT_STAGE%" >nul 2>&1
 
-rem The Go node owns the persisted credential write + host-wide single-instance
-rem lock. --yes records the approval already collected above; --install-only saves
-rem the config and exits. The secret is never written into the runner, the
-rem scheduled task or the desktop shortcut.
-echo ==^> [4/5] save node configuration
-echo saving node configuration...
-"%BINARY%" --install --install-only --yes --server "%SERVER%" --node-id "%NODE_ID%" --secret "%NODE_SECRET%"
-if errorlevel 2 (
-  echo error: failed to install node configuration >&2
-  exit /b 1
-)
+rem The node binary owns the persisted credential write + host-wide single-
+rem instance lock, and reads them from the user's saved config. This installer
+rem deliberately bakes NEITHER a server address NOR a credential: the operator
+rem runs `agent-compose-node setup` after this finishes to enter them. The
+rem runtime was already extracted to the state dir above.
+echo ==^> [4/4] register autostart + put the command on PATH
 
 rem One fixed, secret-free launcher. Reinstalling with a different role overwrites
-rem it so the single desktop entry/task always starts the current node.
-echo ==^> [5/5] register autostart + start service
+rem it so the single logon task always starts the current node.
 >"%RUNNER%" echo @echo off
 >>"%RUNNER%" echo rem Fixed Agent Compose node launcher. Credentials are read from the saved config.
 {win_npm_runner_line}>>"%RUNNER%" echo "%BINARY%"
@@ -1352,27 +1388,25 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem One stable desktop entry. Reinstalling updates the same shortcut. It runs
-rem the node binary's `service` subcommand - a start/stop/restart dialog -
-rem instead of launching the node directly, so the desktop entry manages the
-rem service rather than being it. The visible name is Chinese; cmd reads .bat
-rem files with the OEM codepage, so the Chinese must never appear as cmd
-rem source. The .lnk creation runs as a PowerShell **Base64 command** decoded
-rem from UTF-16LE at runtime: the .bat stays pure ASCII on the wire.
-{ps_shortcut_cmd}
-
-rem Start it now. The host lock makes a second launch print "already running" and
-rem exit, so this never produces a duplicate process.
-start "Ai Lubricant node" /min cmd.exe /d /c call "%RUNNER%"
+rem A stable on-PATH command: the PowerShell step writes agent-compose-node.cmd
+rem into BINDIR (forwarding to the role binary with arg passthrough) and prepends
+rem BINDIR to the user PATH, so `agent-compose-node setup|start|stop|restart`
+rem works from any fresh shell. No desktop shortcut is created.
+{ps_path_cmd}
 
 echo.
-echo ==^> [5/5] install complete
-echo Agent Compose node installed.
+echo ==^> install complete
+echo Agent Compose node program installed.
 echo   task:     %TASK% ^(logon autostart^)
 echo   launcher: %RUNNER%
-echo   desktop:  %SHORTCUT% ^(start/stop/restart dialog^)
-echo   config:   %CONFIG%
-echo You can double-click the desktop shortcut to start, stop or restart the node service.
+echo   binary:   %BINARY%
+echo   command:  agent-compose-node ^(in a NEW terminal; %BINDIR% was added to the user PATH^)
+echo.
+echo Next steps (run in a NEW terminal):
+echo   1. Generate the node id + secret in the console (the "add node" dialog).
+echo   2. agent-compose-node setup    ^(paste the server URL, node id, secret^)
+echo   3. agent-compose-node start     ^(start the node in the background^)
+echo Manage later with: agent-compose-node start ^| stop ^| restart ^| status
 endlocal
 """
 
@@ -1404,6 +1438,20 @@ class NodesService:
         client = get_local_node_client()
         nodes = await client.list_nodes(status)
         return {"nodes": nodes}
+
+    async def list_all_machines(self) -> dict:
+        """设置页「运维 → 机器」：全平台机器的扁平列表（跨项目/跨用户）。
+
+        「机器」不是节点管理页那张管理节点树——它就是一台机器一行的扁平台账：
+        台账里有什么列什么，再补运营视角的归属列（agent_count=该机器上的环境数
+        即智能体数、creator_id=创建者、editor_occupancy=编辑器占用）。纯只读。
+        """
+        live_map, control_plane_online = await self._live_node_map_ex()
+        await self._attach_editor_occupancy(live_map)
+        machines = [dict(info) for info in live_map.values()]
+        await self._attach_agent_counts(machines)
+        machines.sort(key=lambda n: str(n.get("node_name") or n.get("node_id") or ""))
+        return {"machines": machines, "control_plane_online": control_plane_online}
 
     async def get_node_if_exists(self, node_id: str) -> dict | None:
         """Look up one node in the authoritative control-plane ledger."""
@@ -1518,6 +1566,11 @@ class NodesService:
         """把执行节点挪到另一个管理节点下。返回归一化节点信息。"""
         client = get_local_node_client()
         return await client.move_node(node_id, manager_node_id)
+
+    async def rename_node(self, node_id: str, node_name: str) -> dict:
+        """改机器显示名（node_server 台账权威值）。返回归一化节点信息。"""
+        client = get_local_node_client()
+        return await client.rename_node(node_id, node_name)
 
     async def get_public_ip_lookup_config(self) -> dict:
         client = get_local_node_client()
@@ -2150,27 +2203,31 @@ class NodesService:
         for node_id, row in live_map.items():
             row["editor_occupancy"] = int(counts.get(node_id, 0))
 
-    def _binding_dict(self, link: GroupNode, live: dict | None) -> dict:
-        """Join a local binding with live daemon state (live wins when present).
+    def _binding_dict(self, link: GroupNode | NodeOwner | None, live: dict | None) -> dict:
+        """Join a local binding/owner row with live daemon state (live wins).
 
-        ``is_passive``/``capabilities`` come only from live state (the local
-        binding row doesn't snapshot them); they let the C-side render the same
-        manager→execution tree the admin page shows (container vs. manageable
-        management node, machine specs, editors). Both degrade to a safe default
-        when the node server is unavailable.
+        ``link`` 可以是 ``NodeOwner``（C 端：机器归创建者）、``GroupNode``（管理端
+        分组绑定，遗留）或 ``None``（管理节点名下拉起的子节点：无独立归属行，按
+        管理节点归其创建者）。三者字段不同，这里一律 getattr 兜底，不让某个模型
+        缺字段就让整份列表挂掉。
         """
+        node_id = getattr(link, "node_id", None) or (live or {}).get("node_id") or ""
+        link_name = getattr(link, "node_name", None)
+        link_role = getattr(link, "node_role", None)
+        link_group = getattr(link, "group_id", None)
+        created_at = getattr(link, "created_at", None)
         return {
-            "group_id": str(link.group_id),
-            "node_id": link.node_id,
-            "node_name": (live or {}).get("node_name") or link.node_name or link.node_id,
+            "group_id": str(link_group) if link_group else "",
+            "node_id": node_id,
+            "node_name": (live or {}).get("node_name") or link_name or node_id,
             # ``name`` is the alias several C-side consumers read (the iOS host
             # pickers, the scan dialog's host labels). Without it they fall back
             # to the raw node_id and the UI renders a UUID instead of the name.
-            "name": (live or {}).get("node_name") or link.node_name or link.node_id,
+            "name": (live or {}).get("node_name") or link_name or node_id,
             # Keep the common live-node projection aligned with admin /nodes.
             # ``node_role`` remains as the C-side compatibility alias.
-            "role": (live or {}).get("role") or link.node_role,
-            "node_role": (live or {}).get("role") or link.node_role,
+            "role": (live or {}).get("role") or link_role or "execution",
+            "node_role": (live or {}).get("role") or link_role or "execution",
             "is_passive": bool((live or {}).get("is_passive")),
             # 节点自报的 startup_method capability（"autostart"/"standalone"，
             # 反映安装后真实的启动形态）优先；台账值（onboard 时管理员选的
@@ -2194,7 +2251,7 @@ class NodesService:
             "capacity": (live or {}).get("capacity") or {},
             "active_sessions": int((live or {}).get("active_sessions") or 0),
             "editor_occupancy": int((live or {}).get("editor_occupancy") or 0),
-            "bound_at": int(link.created_at.timestamp()) if link.created_at else 0,
+            "bound_at": int(created_at.timestamp()) if created_at else 0,
         }
 
     async def list_group_node_picker(self, team_id: str, group_id: str) -> dict:
@@ -2401,6 +2458,138 @@ class NodesService:
             raise NodesServiceError("group_not_found")
         return await self.list_group_nodes(group_id)
 
+    async def create_machine(
+        self,
+        team_id: str,
+        user_id: str,
+        mode: str = "own",
+        node_name: str | None = None,
+        proxy_config_id: str = "",
+        server_url: str = "",
+        manager_id: str = "",
+    ) -> dict:
+        """用户侧「接入机器」统一入口（归属直接挂创建者，分组已废除）。
+
+        mode：
+        - ``management`` —— 建一个管理节点（docker）。管理节点也是节点：出现在
+          机器列表、有自己的详情页，作用是创建新机器（它在自己宿主机上拉起
+          执行节点容器）。
+        - ``cloud``      —— 平台自定义机器：优先挂到该用户名下第一个**在线**管理
+          节点自动拉起（用户无需任何安装动作）；没有可用管理节点时退化为
+          standalone 直连节点（返回凭证+安装命令）。``manager_id`` 显式给出时
+          用它（管理节点详情页「管理」tab 建子机器走这条）。
+        - ``own``        —— 导入自己的机器：standalone 执行节点，返回一次性凭证 +
+          安装命令，用户在目标机贴命令即接入。
+
+        无论哪种，建完即 ``claim_node_for_user`` 登记归属；管理节点名下的云
+        机器由 ``list_my_nodes`` 按「manager 归我 → 子机器也归我」派生可见。
+        """
+        mode = (mode or "own").strip().lower()
+        if mode not in ("management", "cloud", "own"):
+            raise NodesServiceError("invalid_argument", f"未知接入方式: {mode}")
+
+        if mode == "management":
+            result = await self.onboard_node(
+                role="management",
+                startup_method="docker",
+                node_name=node_name,
+                proxy_config_id=proxy_config_id,
+            )
+            await self._post_create_machine(result, user_id, team_id, "management", "docker", server_url, proxy_config_id)
+            return result
+
+        if mode == "cloud":
+            manager_id = (manager_id or "").strip() or await self._first_online_manager_of_user(user_id)
+            result = await self.onboard_node(
+                role="execution",
+                # 有在线管理节点 → docker 子节点（由它拉起）；否则 standalone 直连。
+                startup_method="docker" if manager_id else "standalone",
+                node_name=node_name,
+                manager_node_id=manager_id or None,
+                proxy_config_id=proxy_config_id,
+            )
+            await self._post_create_machine(
+                result, user_id, team_id, "execution",
+                "docker" if manager_id else "standalone", server_url, proxy_config_id,
+            )
+            return result
+
+        # own：导入自己的机器（standalone 执行节点，贴命令接入）。
+        result = await self.onboard_node(
+            role="execution",
+            startup_method="standalone",
+            node_name=node_name,
+            proxy_config_id=proxy_config_id,
+        )
+        await self._post_create_machine(result, user_id, team_id, "execution", "standalone", server_url, proxy_config_id)
+        return result
+
+    async def _post_create_machine(
+        self,
+        result: dict,
+        user_id: str,
+        team_id: str,
+        role: str,
+        startup_method: str,
+        server_url: str,
+        proxy_config_id: str,
+    ) -> None:
+        """建机器后的公共收尾：登记归属 + 落 install bootstrap（尽力而为）。
+
+        归属登记失败必须报错（没有主人的机器=谁也管不了的孤儿），bootstrap 写
+        失败只告警——Redis 挂了不该让接入整单失败（同管理端 onboard 口径）。
+        """
+        new_node_id = result.get("node_id")
+        if not new_node_id:
+            return
+        await self.claim_node_for_user(new_node_id, user_id, team_id)
+        if result.get("secret"):
+            try:
+                await save_node_bootstrap(
+                    new_node_id,
+                    secret=result["secret"],
+                    server_url=server_url,
+                    role=role,
+                    startup_method=startup_method,
+                    proxy_config_id=proxy_config_id,
+                )
+            except Exception:
+                logger.warning("[nodes] failed to save machine bootstrap for {}", new_node_id, exc_info=True)
+
+    async def _first_online_manager_of_user(self, user_id: str) -> str:
+        """该用户名下第一个**在线可用**的管理节点 id（""=没有）。
+
+        「在线」按控制面台账口径（connected）；只认 approved 状态——pending 的
+        管理节点还没被审批，拉不起任何东西。
+        """
+        live_map, online = await self._live_node_map_ex()
+        if not online:
+            return ""
+        uid = _maybe_uuid(user_id)
+        owned = [] if uid is None else list(await NodeOwner.filter(user_id=uid))
+        for row in owned:
+            info = live_map.get(row.node_id)
+            if not info:
+                continue
+            if (info.get("role") or "") != "management":
+                continue
+            if (info.get("status") or "") != "approved":
+                continue
+            if not info.get("connected"):
+                continue
+            return row.node_id
+        return ""
+
+    async def manager_child_nodes(self, manager_id: str) -> list[dict]:
+        """管理节点名下当前存活的执行机器（管理 tab 的子机器列表用）。"""
+        live_map, _ = await self._live_node_map_ex()
+        manager_id = (manager_id or "").strip()
+        return [
+            self._binding_dict(None, dict(info, node_id=nid))
+            for nid, info in live_map.items()
+            if (info.get("manager_node_id") or "") == manager_id
+        ]
+
     async def create_group_execution_node(
         self,
         team_id: str,
@@ -2573,65 +2762,164 @@ class NodesService:
             return []
         return list(await TeamGroupMember.filter(user_id=uid).values_list("group_id", flat=True))
 
-    async def list_my_nodes(self, user_id: str) -> dict:
-        """Aggregate the nodes bound to every group the user belongs to.
+    async def ensure_user_default_group(self, team_id: str, user_id: str) -> TeamGroup:
+        """每个用户在本团队兜底一个「我的分组」，接入机器流程不再向用户追问分组名。
 
-        Read-only "use" view for the C-side console: a user sees the nodes their
-        groups were granted, deduplicated by ``node_id`` (a node may be bound to
-        more than one of the user's groups). Live daemon state is fetched once.
+        分组是节点可见性载体（``list_my_nodes`` 按 ``TeamGroupMember`` 过滤），
+        接入机器必须把节点挂到一个分组下；但让 C 端用户理解「分组」并起名毫无
+        必要。这里按 (team, user) 自动兜底：复用用户**独占**的分组（组内成员只有
+        本人），否则新建一个只含本人的「我的分组」。
 
-        Binding a *management* node also grants its execution children: any live
-        execution node whose ``manager_node_id`` is a bound management node is
-        surfaced here as a derived entry (the permission mirrors
-        ``user_can_use_node``), even when it was never bound individually.
-
-        The reverse case is covered too: when only an execution node is granted
-        and its parent management node is NOT bound, a *display-only* manager row
-        (see ``_context_manager_dicts``) is appended so the C-side can still draw
-        the manager→execution tree. That row carries no binding and grants no
-        management rights — it is grouping context only.
+        只复用独占分组是关键：用户可能被管理员加进共享分组，把新机器落进那种组
+        等于对其他成员可见——是越权。共享分组一律不复用，宁可新建一个私有的。
         """
+        tid = _maybe_uuid(team_id)
+        uid = _maybe_uuid(user_id)
+        if tid is None or uid is None:
+            raise NodesServiceError("invalid_team_or_user")
+        group_ids = list(
+            await TeamGroupMember.filter(user_id=uid).values_list("group_id", flat=True)
+        )
+        if group_ids:
+            # 成员数恰为 1 的分组=只有本人，安全复用（取最早建的一个，避免重复建）。
+            exclusive_ids: list[uuid.UUID] = []
+            for gid in group_ids:
+                if await TeamGroupMember.filter(group_id=gid).count() == 1:
+                    exclusive_ids.append(gid)
+            if exclusive_ids:
+                existing = await TeamGroup.filter(
+                    id__in=exclusive_ids, team_id=tid, is_deleted=False
+                ).order_by("created_at").first()
+                if existing is not None:
+                    return existing
+        group = await TeamGroup.create(
+            id=uuid.uuid4(), team_id=tid, name="我的分组"
+        )
+        await TeamGroupMember.get_or_create(group_id=group.id, user_id=uid)
+        return group
+
+    async def claim_node_for_user(self, node_id: str, user_id: str, team_id: str = "") -> None:
+        """登记机器归属（node → 创建者）。建机器/管理节点后调用，幂等。
+
+        重复认领不换主：第一次登记的创建者才是主人（幂等兜底防并发重复建行，
+        而不是授权口——归属判定只认这一行）。
+        """
+        nid = (node_id or "").strip()
+        uid = _maybe_uuid(user_id)
+        if not nid or uid is None:
+            return
+        existing = await NodeOwner.get_or_none(node_id=nid)
+        if existing is not None:
+            return
+        tid = _maybe_uuid(team_id) if team_id else None
+        await NodeOwner.create(node_id=nid, user_id=uid, team_id=tid)
+
+    async def _visible_node_ids_for_user(self, user_id: str) -> set[str]:
+        """该用户能看到的节点 id 集合（兼容期：新归属 ∪ 旧分组绑定）。
+
+        历史上节点可见性靠 `GroupNode → TeamGroupMember`；现在归属改挂
+        `NodeOwner(node → 创建者)`。迁移期两套并存，取并集，否则老机器（只有
+        分组绑定、还没写 NodeOwner）会整片消失。两者都查不到才算无权。
+        """
+        uid = _maybe_uuid(user_id)
+        if uid is None:
+            return set()
+        ids: set[str] = {row.node_id for row in await NodeOwner.filter(user_id=uid)}
         group_ids = await self._user_group_ids(user_id)
-        if not group_ids:
-            return {"nodes": [], "control_plane_online": True}
-        links = list(await GroupNode.filter(group_id__in=group_ids).order_by("created_at"))
-        if not links:
-            return {"nodes": [], "control_plane_online": True}
+        if group_ids:
+            ids |= {link.node_id for link in await GroupNode.filter(group_id__in=group_ids)}
+        return ids
+
+    async def list_my_nodes(self, user_id: str) -> dict:
+        """我名下的机器（创建者视角；迁移期兼容旧分组绑定）。
+
+        可见性 = 我建的机器（NodeOwner.user_id=me）∪ 我所属分组绑定的机器
+        （旧数据）∪ 我名下管理节点拉起的执行机器。三路取并集，逐台用台账
+        实况补齐；台账里已不存在的旧 owner 行直接跳过（不显示幽灵行）。
+        """
+        uid = _maybe_uuid(user_id)
+        visible_ids = await self._visible_node_ids_for_user(user_id)
         live_map, control_plane_online = await self._live_node_map_ex()
         await self._attach_editor_occupancy(live_map)
         seen: set[str] = set()
         nodes: list[dict] = []
-        for link in links:
-            if link.node_id in seen:
+        # 只列台账里真实存在的节点：owner/旧绑定行可能指向早已删除的 node_id
+        # （历史删除没清归属行），照单全收会造出「点进去 404」的幽灵行。
+        for nid in sorted(visible_ids):
+            info = live_map.get(nid)
+            if info is None:
                 continue
-            seen.add(link.node_id)
-            nodes.append(self._binding_dict(link, live_map.get(link.node_id)))
-        nodes.extend(self._derived_child_dicts(links, live_map, seen))
-        nodes.extend(self._context_manager_dicts(nodes, live_map))
+            seen.add(nid)
+            nodes.append(self._binding_dict(None, info))
+        # 管理节点名下的执行机器：跟随管理节点归其创建者。
+        manager_ids = {n["node_id"] for n in nodes if (n.get("node_role") or "") == "management"}
+        if manager_ids:
+            for nid, info in live_map.items():
+                if nid in seen:
+                    continue
+                if (info.get("role") or "") != "execution":
+                    continue
+                if (info.get("manager_node_id") or "") not in manager_ids:
+                    continue
+                seen.add(nid)
+                nodes.append(self._binding_dict(None, info))
+        await self._attach_agent_counts(nodes)
         return {"nodes": nodes, "control_plane_online": control_plane_online}
 
-    async def user_can_use_node(self, user_id: str, node_id: str) -> GroupNode | None:
-        """Return the binding if ``node_id`` is bound to any of the user's groups.
+    async def _attach_agent_counts(self, nodes: list[dict]) -> None:
+        """给每行注入 agent_count（该节点上的环境数=智能体数）与 creator_id。
 
-        This is the anti-horizontal-access gate for task node occupation: a user
-        may only occupy a node one of their groups was granted. Returns the
-        matching ``GroupNode`` (any group), or None when not permitted.
-
-        Derived management rights: if ``node_id`` is a live execution node whose
-        ``manager_node_id`` is a *management* node bound to one of the user's
-        groups, the management node's binding is returned — granting the child
-        without a per-node binding row.
+        环境（TaskEnvironment）是 Multica「agent」在我们这里的实体：一个环境=
+        编辑器×节点×能力勾选，挂在 node_id 上。故某节点的环境数即「挂在该节点
+        上的智能体数」；创建者取该节点环境的 owner_user_id（首个，环境由用户建）。
+        环境表不可用（DB 未就绪）时静默跳过——前端按 0/空兜底，不拖垮节点列表。
         """
+        if not nodes:
+            return
+        try:
+            from .models_environment import TaskEnvironment
+
+            rows = await TaskEnvironment.filter(enabled=True).values(
+                "node_id", "owner_user_id"
+            )
+        except Exception:
+            logger.debug("[nodes] attach_agent_counts skipped (env unavailable)")
+            return
+        counts: dict[str, int] = {}
+        creators: dict[str, str] = {}
+        for row in rows:
+            nid = str(row.get("node_id") or "")
+            if not nid:
+                continue
+            counts[nid] = counts.get(nid, 0) + 1
+            owner = row.get("owner_user_id")
+            if owner and nid not in creators:
+                creators[nid] = str(owner)
+        for node in nodes:
+            nid = str(node.get("node_id") or "")
+            node["agent_count"] = counts.get(nid, 0)
+            node["creator_id"] = creators.get(nid, "")
+
+    async def user_can_use_node(self, user_id: str, node_id: str) -> dict | None:
+        """这台机器是否可以由该用户使用/操作（归属判定，不再看分组）。
+
+        规则：机器归创建者（NodeOwner）——**只有创建者**能操作自己的机器。
+        管理节点名下拉起的执行机器：跟随管理节点归其创建者。返回一个满足
+        ``_binding_dict`` 的归属行（``NodeOwner`` 或合成 dict），None = 无权。
+
+        这是横向越权的唯一门禁：任务占节点、文件浏览、终端都走它。
+        """
+        uid = _maybe_uuid(user_id)
         node_id = (node_id or "").strip()
-        if not node_id:
+        if uid is None or not node_id:
             return None
-        group_ids = await self._user_group_ids(user_id)
-        if not group_ids:
-            return None
-        direct = await GroupNode.filter(group_id__in=group_ids, node_id=node_id).first()
-        if direct is not None:
-            return direct
-        # No direct binding — check if a bound management node owns this node.
+        owner = await NodeOwner.get_or_none(node_id=node_id)
+        if owner is not None and owner.user_id == uid:
+            return owner
+        # 迁移期兼容：旧分组绑定的机器仍可操作（与 list_my_nodes 的并集同口径）。
+        if node_id in await self._visible_node_ids_for_user(user_id):
+            return {"node_id": node_id, "legacy_group_grant": True}
+        # 我建的管理节点名下拉起的执行机器：我也能用。
         live_map = await self._live_node_map()
         info = live_map.get(node_id)
         if not info or (info.get("role") or "") != "execution":
@@ -2639,9 +2927,10 @@ class NodesService:
         manager_id = info.get("manager_node_id") or ""
         if not manager_id:
             return None
-        return await GroupNode.filter(
-            group_id__in=group_ids, node_id=manager_id, node_role="management"
-        ).first()
+        manager_owner = await NodeOwner.get_or_none(node_id=manager_id)
+        if manager_owner is not None and manager_owner.user_id == uid:
+            return manager_owner
+        return None
 
 
 nodes_service = NodesService()

@@ -60,6 +60,43 @@ button:active{transform:translateY(1px);box-shadow:none}
 button.ghost{height:22px;padding:0 8px;font-size:11px;font-weight:600;background:#eef1f5;color:#182033;box-shadow:none;border:0;}
 button.ghost:hover{background:#e2e7ee;box-shadow:none;}
 button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
+/* 添加条件入口（模式列表下方，ZeroOmega「addCondition」同位）+ 异常数徽标 */
+.om-add-condition{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:650;color:#168456;}
+.om-add-condition:hover{background:rgba(22,132,86,.08);}
+.om-add-condition .ic{font-size:15px;line-height:1;flex:0 0 auto;}
+.om-add-condition .om-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.om-add-condition .badge{flex:0 0 auto;min-width:17px;height:17px;padding:0 5px;border-radius:9px;background:#f59e0b;color:#fff;font:650 11px/17px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;text-align:center;}
+.om-add-condition.off{color:#9aa3af;font-weight:500;}
+
+/* 添加条件：当前网站网络不通的 URL → 勾选 → 写入自动切换模式（ZeroOmega request-info 同款） */
+.cond{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
+.cond-head{padding:11px 12px 9px;border-bottom:1px solid rgba(18,24,38,.06);}
+.cond-site{font-weight:650;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-sub{color:#6b7280;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;}
+.cond-toolbar .cnt{flex:1;font-size:11px;color:#6b7280;}
+.cond-toolbar button{height:24px;padding:0 9px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.cond-list{padding:0 12px 8px;display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;}
+.cond-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;cursor:pointer;transition:border-color .12s ease,background .12s ease;}
+.cond-item:hover{border-color:rgba(18,24,38,.18);}
+.cond-item.on{border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.05);}
+.cond-item input{flex:0 0 auto;width:15px;height:15px;margin:0;accent-color:#168456;}
+.cond-item .meta{flex:1;min-width:0;}
+.cond-item .u{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-item .d{font-size:11px;color:#6b7280;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-item .badge{flex:0 0 auto;font-size:11px;font-weight:650;padding:2px 7px;border-radius:20px;background:#fef3c7;color:#b45309;}
+.cond-item .badge.ok{background:#e0f2fe;color:#0369a1;}
+.cond-empty{color:#6b7280;font-size:12px;padding:22px 14px;text-align:center;line-height:1.7;}
+.cond-empty .big{font-size:20px;margin-bottom:6px;}
+.cond-empty .link{background:none;border:none;padding:0;margin-top:4px;color:#168456;font-weight:600;font-size:12px;cursor:pointer;box-shadow:none;text-decoration:underline;height:auto;}
+.cond-fields{padding:2px 12px 0;}
+.cond-fields .pf{margin-bottom:8px;}
+.cond-foot{display:flex;align-items:center;gap:8px;padding:11px 12px;border-top:1px solid rgba(18,24,38,.06);}
+.cond-foot .st{flex:1;min-width:0;font-size:11px;color:#6b7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-foot button{height:30px;font-size:12px;flex:0 0 auto;}
+.cond-foot button.primary{background:#168456;color:#fff;}
+.cond-foot button.primary:hover{background:#14754c;}
+.cond-foot button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none;}
 /* 密码管理 */
 .pwd{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
 .pwd-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
@@ -98,34 +135,99 @@ button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
 /* 代理（出网路径）：常显当前生效态，切换即应用 */
 .proxy{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
 .proxy-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
-.proxy-head .cap{font-weight:650;font-size:12px;color:#182033;}
-.proxy-state{display:flex;align-items:center;gap:7px;margin:0 12px 8px;padding:7px 9px;border-radius:9px;font-size:12px;border:1px solid rgba(18,24,38,.08);background:#fff;}
+.proxy-head .cap{font-weight:650;font-size:13px;color:#182033;}
+.proxy-head button{height:26px;padding:0 10px;font-size:12px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.proxy-state{display:flex;align-items:center;gap:7px;margin:0 12px 8px;padding:8px 10px;border-radius:9px;font-size:12px;border:1px solid rgba(18,24,38,.08);background:#fff;}
 .proxy-state.on{border-color:rgba(24,160,88,.3);background:rgba(24,160,88,.06);}
 .proxy-state .who{color:#6b7280;font-size:11px;}
-.proxy-list{padding:0 12px 8px;display:flex;flex-direction:column;gap:6px;}
-.proxy-row{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;}
+.proxy-list{padding:0 12px 8px;display:flex;flex-direction:column;gap:7px;}
+.proxy-row{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;transition:border-color .15s ease,box-shadow .15s ease;}
+.proxy-row:hover{border-color:rgba(18,24,38,.16);box-shadow:0 1px 3px rgba(0,0,0,.04);}
 .proxy-row .meta{flex:1;min-width:0;}
 .proxy-row .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .proxy-row .d{font-size:11px;color:#6b7280;}
 .proxy-row.active{border-color:rgba(24,160,88,.4);}
-.proxy-row button{height:24px;padding:0 8px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;}
+.proxy-row button{height:26px;padding:0 9px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.proxy-row button:hover{background:#e3e8ee;}
 .proxy-empty{color:#6b7280;font-size:12px;padding:4px 2px;}
 .proxy-hint{color:#9aa3af;font-size:11px;padding:0 12px 10px;line-height:1.4;}
-/* 代理编辑器（新增/编辑 Profile，含 auto 规则编辑） */
-.proxy-editor{margin:0 12px 10px;padding:10px;border:1px solid rgba(18,24,38,.12);border-radius:9px;background:#fff;}
-.proxy-editor .f{margin-bottom:7px;}
-.proxy-editor label{display:block;color:#5f6b7a;font-size:11px;margin-bottom:2px;}
-.proxy-editor input,.proxy-editor select,.proxy-editor textarea{width:100%;height:26px;border:1px solid rgba(18,24,38,.14);border-radius:6px;padding:0 6px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
-.proxy-editor textarea{height:44px;padding:4px 6px;resize:vertical;}
-.proxy-editor .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
-.proxy-editor .row3{display:grid;grid-template-columns:84px 1fr 92px 24px;gap:4px;align-items:center;margin-bottom:4px;}
-.proxy-editor .row3 select,.proxy-editor .row3 input{height:24px;font-size:11px;}
-.proxy-editor .rule-del{height:24px;padding:0 4px;background:#fdecec;color:#b3261e;box-shadow:none;}
-.proxy-editor .acts{display:flex;gap:6px;margin-top:9px;}
-.proxy-editor .acts button{flex:1;height:27px;font-size:12px;}
-.proxy-editor .acts button.primary{background:#168456;}
-.proxy-editor .acts button.danger{background:#fdecec;color:#b3261e;}
-.proxy-editor .note{color:#9aa3af;font-size:11px;line-height:1.4;margin-top:5px;}
+
+/* 代理编辑器：独立模态弹框（新增/编辑 Profile，含 auto 规则编辑） */
+.proxy-modal{position:fixed;inset:0;z-index:1000;display:flex;align-items:flex-end;justify-content:center;background:rgba(15,23,42,.38);backdrop-filter:blur(2px);}
+.proxy-modal[hidden]{display:none;}
+.proxy-sheet{width:100%;max-height:88vh;display:flex;flex-direction:column;background:#fff;border-radius:16px 16px 0 0;box-shadow:0 -8px 32px rgba(15,23,42,.18);animation:proxySheetIn .2s cubic-bezier(.16,1,.3,1);}
+@keyframes proxySheetIn{from{transform:translateY(24px);opacity:.4}to{transform:translateY(0);opacity:1}}
+.proxy-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px 10px;border-bottom:1px solid rgba(18,24,38,.07);}
+.proxy-sheet-head .t{font-weight:650;font-size:14px;color:#182033;}
+.proxy-sheet-head .x{width:28px;height:28px;padding:0;border-radius:50%;background:#f0f2f5;color:#5f6b7a;font-size:16px;line-height:1;box-shadow:none;}
+.proxy-sheet-body{flex:1;overflow-y:auto;padding:14px 16px 4px;}
+.proxy-sheet-foot{display:flex;gap:8px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));border-top:1px solid rgba(18,24,38,.07);background:#fff;}
+.proxy-sheet-foot button{flex:1;height:34px;font-size:13px;font-weight:500;border-radius:8px;}
+.proxy-sheet-foot button.primary{background:#168456;color:#fff;}
+.proxy-sheet-foot button.primary:hover{background:#14754c;}
+.proxy-sheet-foot button.danger{background:#fdecec;color:#b3261e;flex:0 0 auto;padding:0 16px;}
+
+.pf{margin-bottom:12px;}
+.pf>label{display:block;color:#5f6b7a;font-size:11px;font-weight:600;margin-bottom:5px;letter-spacing:.02em;text-transform:uppercase;}
+.pf input,.pf select,.pf textarea{width:100%;height:32px;border:1px solid rgba(18,24,38,.15);border-radius:8px;padding:0 10px;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#fff;box-sizing:border-box;transition:border-color .15s ease,box-shadow .15s ease;}
+.pf input:focus,.pf select:focus,.pf textarea:focus{border-color:#168456;outline:none;box-shadow:0 0 0 3px rgba(22,132,86,.12);}
+.pf textarea{height:64px;padding:8px 10px;resize:vertical;line-height:1.45;}
+.pf .help{color:#9aa3af;font-size:11px;line-height:1.4;margin-top:4px;}
+.pf-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.pf-3{display:grid;grid-template-columns:1fr 100px;gap:10px;}
+.pf-hint{color:#9aa3af;font-size:11px;line-height:1.4;margin-top:-6px;margin-bottom:12px;}
+
+/* 类型选择：分段控件，替代老式 select */
+.type-seg{display:flex;flex-wrap:wrap;gap:6px;}
+.type-seg button{flex:1 1 auto;min-width:64px;height:30px;font-size:12px;border-radius:8px;background:#f0f2f5;color:#5f6b7a;box-shadow:none;border:1px solid transparent;transition:all .12s ease;}
+.type-seg button:hover{background:#e6eaf0;}
+.type-seg button.on{background:#182033;color:#fff;border-color:#182033;}
+
+/* auto 规则编辑器 */
+.rule-list{display:flex;flex-direction:column;gap:6px;margin-bottom:8px;}
+.rule-card{border:1px solid rgba(18,24,38,.1);border-radius:9px;padding:8px;background:#fafbfc;}
+.rule-card .rc-top{display:flex;gap:6px;align-items:center;margin-bottom:6px;}
+.rule-card .rc-top .idx{font:11px ui-monospace,monospace;color:#9aa3af;min-width:16px;}
+.rule-card .rc-top select{flex:0 0 92px;height:28px;font-size:12px;}
+.rule-card .rc-top input{flex:1;height:28px;font-size:12px;border:1px solid rgba(18,24,38,.15);border-radius:7px;padding:0 8px;box-sizing:border-box;}
+.rule-card .rc-top input:focus{border-color:#168456;outline:none;box-shadow:0 0 0 3px rgba(22,132,86,.12);}
+.rule-card .rc-bot{display:flex;gap:6px;align-items:center;}
+.rule-card .rc-bot select{flex:1;height:28px;font-size:12px;}
+.rule-card .rc-del{flex:0 0 28px;height:28px;padding:0;background:#fef2f2;color:#b3261e;box-shadow:none;border-radius:7px;font-size:14px;line-height:1;}
+.rule-card .rc-del:hover{background:#fde8e8;}
+.rule-add{width:100%;height:32px;border:1px dashed rgba(18,24,38,.22);border-radius:8px;background:#fff;color:#5f6b7a;font-size:12px;box-shadow:none;}
+.rule-add:hover{border-color:#168456;color:#168456;background:rgba(22,132,86,.03);}
+.rule-empty{color:#9aa3af;font-size:12px;text-align:center;padding:10px;}
+
+/* 导入向导（复用模态） */
+.imp-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;cursor:pointer;transition:border-color .12s ease,background .12s ease;}
+.imp-item:hover{border-color:rgba(18,24,38,.18);}
+.imp-item.on{border-color:rgba(22,132,86,.35);background:rgba(22,132,86,.04);}
+.imp-item input{flex:0 0 auto;width:16px;height:16px;margin:0;accent-color:#168456;}
+.imp-item .meta{flex:1;min-width:0;}
+.imp-item .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.imp-item .d{font-size:11px;color:#6b7280;}
+.imp-badge{flex:0 0 auto;font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:#eef1f5;color:#5f6b7a;text-transform:uppercase;letter-spacing:.03em;}
+.imp-badge.fixed{background:#e0f2fe;color:#0369a1;}
+.imp-badge.auto{background:#ede9fe;color:#6d28d9;}
+.imp-badge.pac{background:#fef3c7;color:#b45309;}
+.imp-badge.direct{background:#f0fdf4;color:#15803d;}
+.imp-badge.system{background:#f1f5f9;color:#475569;}
+.imp-src{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid rgba(18,24,38,.1);border-radius:10px;background:#fff;cursor:pointer;margin-bottom:8px;transition:border-color .12s ease,box-shadow .12s ease;}
+.imp-src:hover{border-color:rgba(18,24,38,.2);box-shadow:0 1px 4px rgba(0,0,0,.05);}
+.imp-src .ic{flex:0 0 auto;width:34px;height:34px;border-radius:9px;background:#f0f2f5;display:flex;align-items:center;justify-content:center;font-size:16px;}
+.imp-src .meta{flex:1;min-width:0;}
+.imp-src .u{font-weight:600;font-size:12px;}
+.imp-src .d{font-size:11px;color:#6b7280;}
+
+/* 未捕获错误横幅（顶部红色，弹窗内即可见，不用去 chrome://extensions 翻） */
+.tmwd-error-banner{position:fixed;top:0;left:0;right:0;z-index:2000;display:none;align-items:flex-start;gap:8px;padding:10px 12px;background:#b3261e;color:#fff;font-size:12px;line-height:1.45;box-shadow:0 2px 10px rgba(0,0,0,.25);}
+.tmwd-error-msg{flex:1;min-width:0;white-space:pre-wrap;word-break:break-word;}
+.tmwd-error-close{flex:0 0 auto;width:22px;height:22px;padding:0;border:none;border-radius:50%;background:rgba(255,255,255,.22);color:#fff;font-size:14px;line-height:1;cursor:pointer;}
+.tmwd-error-close:hover{background:rgba(255,255,255,.34);}
+
+/* 轻提示 toast */.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);z-index:1100;background:#182033;color:#fff;font-size:12px;line-height:1.4;padding:9px 14px;border-radius:9px;box-shadow:0 6px 20px rgba(15,23,42,.28);opacity:0;transition:opacity .18s ease,transform .18s ease;pointer-events:none;max-width:80%;text-align:center;}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0);}
 /* 身份验证器（TOTP） */
 .totp{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
 .totp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
@@ -192,6 +294,11 @@ button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
       <div class="om-nav-item" data-builtin="__system" title="系统代理"><span class="ic">🖥</span><span class="om-name">系统代理</span></div>
       <div class="om-divider"></div>
       <div id="quickSwitch" class="om-group"></div>
+      <div class="om-divider"></div>
+      <!-- 添加条件：ZeroOmega popup 同位（模式列表下方）。点开列出当前网站网络不通的 URL。 -->
+      <div id="proxyAddCondition" class="om-add-condition" role="button" tabindex="0" title="把当前网站访问不通的 URL 添加为代理条件">
+        <span class="ic">＋</span><span class="om-name">添加条件</span><span class="badge" id="proxyCondBadge" hidden></span>
+      </div>
     </div>
   </div>
 
@@ -221,8 +328,39 @@ button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
       <input type="file" id="proxyImportFile" accept=".bak,.json,application/json" hidden>
       <div id="proxyState" class="proxy-state"><span id="proxyStateText">未启用</span><span class="who" id="proxyStateWho"></span></div>
       <div id="proxyList" class="proxy-list"></div>
-      <div id="proxyEditor" class="proxy-editor" hidden></div>
       <div id="proxyHint" class="proxy-hint">切换后本浏览器全部请求走所选代理。管理端下发的代理（租约）到期会自动还原；你手动切换的优先级最高。</div>
+    </div>
+  </div>
+
+  <div class="view" id="view-proxy-condition">
+    <div class="cond">
+      <div class="cond-head">
+        <div class="cond-site" id="condSite">当前网站</div>
+        <div class="cond-sub" id="condSub">正在读取网络请求…</div>
+      </div>
+      <div class="cond-toolbar">
+        <span class="cnt" id="condCount"></span>
+        <button id="condSelectAll">全选</button>
+        <button id="condRefresh">刷新</button>
+      </div>
+      <div class="cond-list" id="condList"></div>
+      <div class="cond-fields">
+        <div class="pf">
+          <label>添加到自动切换模式</label>
+          <select id="condProfile"></select>
+          <div class="help" id="condProfileHelp"></div>
+        </div>
+        <div class="pf">
+          <label>命中后使用</label>
+          <select id="condTarget"></select>
+          <div class="help">勾选的域名将被写成「域名通配」条件并排在最前；只有固定代理和直连能作为目标（其它类型在 PAC 里无法表达）。</div>
+        </div>
+      </div>
+      <div class="cond-foot">
+        <span class="st" id="condStatus"></span>
+        <button id="condCancel">取消</button>
+        <button id="condConfirm" class="primary" disabled>添加条件</button>
+      </div>
     </div>
   </div>
 
@@ -320,6 +458,20 @@ button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
   </div>
   </div>
 </div>
+
+<!-- 代理 Profile 编辑器 / 导入向导：独立模态（底部抽屉，全高滚动）。 -->
+<div id="proxyModal" class="proxy-modal" hidden>
+  <div class="proxy-sheet">
+    <div class="proxy-sheet-head">
+      <div class="t" id="proxySheetTitle">编辑代理配置</div>
+      <button class="x" id="proxySheetClose" title="关闭">×</button>
+    </div>
+    <div class="proxy-sheet-body" id="proxySheetBody"></div>
+    <div class="proxy-sheet-foot" id="proxySheetFoot"></div>
+  </div>
+</div>
+<div id="proxyToast" class="toast"></div>
+
 <script src="config.js"></script>
 <script src="vendor/jsqr.min.js"></script>
 <script src="popup.js"></script>

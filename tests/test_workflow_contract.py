@@ -66,13 +66,13 @@ def test_builtin_defs_complete(tortoise_db):
             assert spec["nature"] == "llm"
 
     # tool_refs 存在
-    assert set(builtin_workflow_def("planner")["tool_refs"]) == {"knowledge.query", "craft.load"}
+    assert set(builtin_workflow_def("planner")["tool_refs"]) == {"knowledge.query"}
     assert set(builtin_workflow_def("analyst")["tool_refs"]) == {"knowledge.ingest", "question.raise"}
     assert set(builtin_workflow_def("designer")["tool_refs"]) == {"case.create", "question.raise"}
-    assert set(builtin_workflow_def("coder")["tool_refs"]) == {"scenario.generate", "tool.list", "craft.load"}
+    assert set(builtin_workflow_def("coder")["tool_refs"]) == {"scenario.generate", "tool.list"}
     assert set(builtin_workflow_def("executor")["tool_refs"]) == {"run.execute"}
     assert set(builtin_workflow_def("debugger")["tool_refs"]) == {"bug.triage", "bug.root_cause"}
-    assert set(builtin_workflow_def("reporter")["tool_refs"]) == {"report.generate", "craft.load"}
+    assert set(builtin_workflow_def("reporter")["tool_refs"]) == {"report.generate"}
 
 
 # ── validate_output：结构校验 ─────────────────────────────────────

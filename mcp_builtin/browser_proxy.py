@@ -21,7 +21,16 @@ from typing import Any, AsyncIterator, Optional
 
 from loguru import logger
 
-from server import db
+# db 取平铺口径（main.py 启动时把 server/ 注入 sys.path，全部运行时模块共用同一个
+# `db` 模块对象，PostgresClient.pool 只在那里初始化）。此前这里写 `from server import db`，
+# server/ 没有 __init__.py，拿到的是 PEP 420 命名空间包下的**另一个**模块对象——
+# 它的 PostgresClient.pool 永远是 None，导致本模块所有 PG 路径静默空转：表建不出来、
+# 扩展 Profile 同步不落库、跨浏览器导入恒为空（2026-10-30 实锤）。测试环境没有平铺
+# `db`，回落命名空间包路径，测试仍 patch server.db。
+try:
+    import db
+except ImportError:  # pragma: no cover - 仅测试环境
+    from server import db
 
 # 单客户端 Profile 数量上限（防止无界膨胀）。
 MAX_PROFILES_PER_CLIENT = 200
@@ -72,8 +81,19 @@ def _profile_row_to_dict(row) -> dict:
     落库只存 id/name/type/scope 四列 + 一个 ``config`` JSONB（type 专属子树：
     fixed→代理参数、pac→脚本、auto→规则）。扩展侧 ``sanitizeProfile`` 读的是
     嵌套的 ``fixed``/``pac``/``auto``，故这里把子树展开回对应键，两端形状一致。
+
+    asyncpg 读 JSONB 默认回的是 **str**（本环境未注册 json codec），不是 dict——
+    必须先 parse。此前直接 isinstance(dict) 判空，导致所有从库里读出的 Profile
+    只剩 id/name/type（跨浏览器导入"只导名字、数据不过去"；管理端列表同样空）。
     """
-    cfg = row["config"] if isinstance(row["config"], dict) else {}
+    cfg = row["config"]
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except (TypeError, ValueError):
+            cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     p = {
         "id": row["id"],
         "client_id": row["client_id"],

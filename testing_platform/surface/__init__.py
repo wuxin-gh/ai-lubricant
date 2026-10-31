@@ -26,6 +26,17 @@ from . import taskflow_methods  # noqa: F401 — 任务层 + 评论域（taskrun
 # （三者均晚于 mcp_server 的 _METHOD_COUNT 计算 → 文案数字少算，既有行为；
 # tools/list 实际返回不受影响）。不写"必须在 api 前"——那会与实际位置矛盾。
 from kb import methods as _kb_methods  # noqa: F401
+# 记忆子系统（memory）：memory.propose/search/index，import 期注册。记忆≠知识库，
+# 与 kb.* 各走各的（docs/agent-memory/README.md）。
+from user_platform import memory_methods as _memory_methods  # noqa: F401
+# 平台七域（2026-10）：小队/任务/版本/自动化 —— 与测试域共享同一注册表（同 kb/memory
+# 的复用先例）。主 MCP 中心的 `<domain>_plugin` 按前缀把它们投影成内置服务；
+# agent 侧按绑定的域注册成一级工具。kb/testing/defect 三个域的方法已在上面的
+# kb.methods / surface.methods 注册，无需重复 import。
+from user_platform import squad_methods as _squad_methods  # noqa: F401
+from user_platform import worktask_methods as _worktask_methods  # noqa: F401
+from user_platform import version_methods as _version_methods  # noqa: F401
+from user_platform import automation_methods as _automation_methods  # noqa: F401
 from .mcp import PROTOCOL_VERSION, call_tool, list_tools, server_info
 from .methods import (
     METHOD_KINDS,

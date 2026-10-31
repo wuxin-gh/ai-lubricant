@@ -1661,10 +1661,11 @@ class ToolRegistry:
             safe = json.loads(json.dumps(dict(run), ensure_ascii=False, default=str))
             return {"status": "ok", "run": safe}
 
-        # cancel：本进程在跑的 asyncio task；已结束/跨进程返回 cancelled=false。
+        # cancel：本地 task 打断 + 跨进程取消信号（工作进程心跳轮询）。已终态
+        # 的 run 两头都不命中 → cancelled=false。
         from agent import workflow_service
 
-        cancelled = workflow_service.cancel_run(run_id)
+        cancelled = await workflow_service.cancel_run_async(run_id)
         return {"status": "ok", "run_id": run_id, "cancelled": bool(cancelled)}
 
     async def _workflow_mutate(self, action: str, args: dict, _visible) -> ToolResult:

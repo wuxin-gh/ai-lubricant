@@ -37,6 +37,13 @@ from . import task_message_store
 # cli_name → agent-compose session provider. The dispatch session REQUIRES a
 # provider (the node rejects an empty one); map the C-side CLI choice onto the
 # provider names the node understands, defaulting to claude.
+#
+# SYNC POINT: this must stay key-for-key aligned with the provider registry —
+# nodes/runtime/javascript/src/runners/registry.ts `DESCRIPTORS` (keys) and its
+# Go mirror nodes/common/agent/editorreg.go `editorRegistry` (Provider field).
+# Adding a CLI means one row in each of those two tables plus one entry here.
+# lubricant is deliberately absent: it is an HTTP-service provider, not a
+# C-side CLI the dispatch session offers as a start choice.
 _CLI_TO_PROVIDER = {
     "claude": "claude",
     "codex": "codex",
@@ -44,6 +51,11 @@ _CLI_TO_PROVIDER = {
     "opencode": "opencode",
     "cursor": "cursor",
     "dsh": "dsh",
+    "qwen": "qwen",
+    "codebuddy": "codebuddy",
+    "qoder": "qoder",
+    "qoderclicn": "qoderclicn",
+    "pi": "pi",
 }
 _DEFAULT_PROVIDER = "claude"
 
@@ -1105,7 +1117,7 @@ class TaskService:
 
             env_uuid = _maybe_uuid(env_ref)
             env_row = (
-                await TaskEnvironment.get_or_none(id=env_uuid, user_id=uuid.UUID(user_id))
+                await TaskEnvironment.get_or_none(id=env_uuid, user_id=str(uuid.UUID(user_id)))
                 if env_uuid is not None
                 else None
             )
@@ -1124,6 +1136,15 @@ class TaskService:
                 env_mode_override = (
                     "shared" if resolve_isolated(str(env_row.workspace_mode or "")) else "system"
                 )
+                # 智能体 metadata.use_editor_credentials：允许编辑器用它自带的
+                # API Key / 模型跑（平台不铸子 Key、不下发 llm 配置）。任务=会话，
+                # 派发走 keyless（同外部编辑器会话「同步为任务」的老口径）。
+                try:
+                    _meta = env_row.metadata if isinstance(env_row.metadata, dict) else {}
+                    if _meta.get("use_editor_credentials"):
+                        req["_allow_keyless_dispatch"] = True
+                except Exception:
+                    pass
 
         # A runnable Task must carry a parent key so it can mint its own child
         # key. No parent key ⇒ storage/draft only; node dispatch is refused.
@@ -1969,7 +1990,7 @@ class TaskService:
         from .environment_service import EnvironmentError, sync_environment
         from .models_environment import TaskEnvironment
 
-        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=task.user_id)
+        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=str(task.user_id))
         if env is None or not env.enabled:
             return
         if int(env.revision or 0) <= int(env.synced_revision or 0):
@@ -2090,7 +2111,7 @@ class TaskService:
         from .models_environment import WORKSPACE_MODE_EXTERNAL, WORKSPACE_MODE_WORKTREE, TaskEnvironment
         from .models_project import Project
 
-        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=task.user_id)
+        env = await TaskEnvironment.get_or_none(id=env_uuid, user_id=str(task.user_id))
         if env is None or not env.enabled:
             # A disabled environment must not silently fall back to a per-task
             # clone: that would look like the environment "worked" while quietly
@@ -2930,11 +2951,41 @@ class TaskService:
         吊销靠 principal 禁用（_disable_task_mcp_principal / _enable_task_mcp_principal
         生命周期闭环），不吊单个 token。Best-effort：单条服务推导失败只丢该条，
         不影响其余 MCP 与派发本身。
+
+        统一智能体（任务=会话）后：**任务不再有自己的 principal 与 token**——能力
+        勾选发生在智能体上，任务只是会话，直接复用所属 agent 的 principal（grants
+        真相源）与 agent 身份 token（一张/agent，长期有效，按 env_id 反查 agent）。
+        仅当任务不属于任何 agent（如采用外部编辑器会话的历史 task principal）时，
+        才退回 task principal + 现签 task token 的旧路径。
         """
-        principal_id = getattr(task, "mcp_user_id", None)
-        if not principal_id:
-            return []
         import mcp_plugin_store
+
+        cfg = task.config_snapshot if isinstance(task.config_snapshot, dict) else {}
+        env_uuid = _maybe_uuid(str(cfg.get("env_id") or "").strip())
+        agent_row: dict | None = None
+        if env_uuid is not None:
+            try:
+                from db import PostgresClient
+                if PostgresClient.pool:
+                    async with PostgresClient.pool.acquire() as conn:
+                        row = await conn.fetchrow(
+                            "SELECT id, mcp_user_id FROM agents WHERE env_id=$1 LIMIT 1", env_uuid,
+                        )
+                    if row and row.get("mcp_user_id"):
+                        agent_row = dict(row)
+            except Exception:
+                logger.exception(
+                    "[user-platform] task {} agent-by-env read failed", task.id
+                )
+
+        if agent_row is not None:
+            principal_id = int(agent_row["mcp_user_id"])
+            token_target = ("agent", str(agent_row["id"]))
+        else:
+            principal_id = getattr(task, "mcp_user_id", None)
+            token_target = ("task", str(task.id))
+            if not principal_id:
+                return []
 
         try:
             service_ids = await mcp_plugin_store.list_services_for_mcp_user(int(principal_id))
@@ -2943,6 +2994,14 @@ class TaskService:
                 "[user-platform] task {} principal service grants read failed", task.id
             )
             return []
+        # 记忆是平台基础能力，派发侧恒含（与内置 agent 的运行时强制注入同口径）：
+        # 即使 agent principal 没被勾 memory grant，也把 memory 服务补进下发集。
+        try:
+            mem_svc = await mcp_plugin_store.get_service_by_name("memory")
+            if mem_svc and mem_svc.get("enabled") and int(mem_svc["id"]) not in service_ids:
+                service_ids = [*service_ids, int(mem_svc["id"])]
+        except Exception:
+            logger.warning("[user-platform] mandatory memory service lookup failed task={}", task.id)
         if not service_ids:
             return []
         from . import config
@@ -2979,9 +3038,18 @@ class TaskService:
                 try:
                     import builtin_tool_store
 
-                    _row, identity_token = await builtin_tool_store.issue_token(
-                        "task", str(task.id), display_token=False,
+                    # 任务=会话：一张/agent 一个 token 行（agent 身份，不再按会话签
+                    # task token）；每次派发给这一行轮换出新鲜明文（旧明文即刻失效），
+                    # 既满足「一个 token 管一个 agent」的模型，又不落库存明文。
+                    token_id = await builtin_tool_store.get_token_by_target(
+                        token_target[0], token_target[1],
                     )
+                    if token_id is not None:
+                        _row, identity_token = await builtin_tool_store.rotate_token(token_id)
+                    else:
+                        _row, identity_token = await builtin_tool_store.issue_token(
+                            token_target[0], token_target[1], display_token=False,
+                        )
                 except Exception:
                     logger.exception(
                         "[user-platform] task {} identity token issuance failed", task.id

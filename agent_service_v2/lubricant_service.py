@@ -52,9 +52,14 @@ def _env(key: str, default: str = "") -> str:
 
 
 def _build_llm(config: AgentConfig):
-    """构造网关桥。测试用桩桥（不触网），否则走同进程网关 dispatch。"""
-    key = _env("LLM_API_KEY") or config.api_key
-    model = config.model or _env("LLM_MODEL") or _env("LLM_API_MODEL")
+    """构造网关桥。测试用桩桥（不触网），否则走同进程网关 dispatch。
+
+    统一智能体后 AgentConfig 不再有 api_key/model 列；节点（lubricant runner）
+    在 run 前经 plantLlmEnv 种入 LLM_API_KEY / LLM_MODEL，服务端桥只读这俩 env，
+    不依赖 agent 行的旧列（旧列已随 D6 收敛退役）。
+    """
+    key = _env("LLM_API_KEY")
+    model = _env("LLM_MODEL") or _env("LLM_API_MODEL")
     if _env("LUBRICANT_FAKE_LLM") == "1":
         return _FakeLLMBridge(model or "lubricant-fake")
     if not key or not model:
@@ -62,7 +67,10 @@ def _build_llm(config: AgentConfig):
             "lubricant service requires LLM_API_KEY and LLM_MODEL "
             "(node plants them via plantLlmEnv before run)"
         )
-    return GatewayLLMBridge(api_key=key, model=model, max_retries=config.llm_retry_429)
+    # llm_retry_429 收在 metadata（部分编辑器专属属性），缺失回落默认 2。
+    _meta = config.metadata or {}
+    retries = int(_meta.get("llm_retry_429") or 2)
+    return GatewayLLMBridge(api_key=key, model=model, max_retries=retries)
 
 
 class _FakeLLMBridge:

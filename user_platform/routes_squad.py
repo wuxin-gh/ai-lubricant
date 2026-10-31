@@ -38,6 +38,7 @@ class SquadCreateReq(BaseModel):
     instructions: str = ""
     members: list[MemberRef] | None = None
     owner_user_id: str | None = None
+    icon: str | None = None
 
 
 class SquadUpdateReq(BaseModel):
@@ -47,6 +48,7 @@ class SquadUpdateReq(BaseModel):
     leader_agent_id: int | None = None
     owner_user_id: str | None = None
     enabled: bool | None = None
+    icon: str | None = None
 
 
 class AddMemberReq(BaseModel):
@@ -87,6 +89,7 @@ async def create_squad(payload: SquadCreateReq, user: User = Depends(get_current
             instructions=payload.instructions,
             members=[m.model_dump() for m in payload.members] if payload.members else None,
             owner_user_id=uuid.UUID(str(payload.owner_user_id)) if payload.owner_user_id else None,
+            icon=payload.icon,
         )
     except service_squad.SquadError as e:
         raise _bad(e)
@@ -138,6 +141,7 @@ async def update_squad(squad_id: uuid.UUID, payload: SquadUpdateReq, user: User 
             leader_agent_id=payload.leader_agent_id,
             owner_user_id=uuid.UUID(str(payload.owner_user_id)) if payload.owner_user_id else None,
             enabled=payload.enabled,
+            icon=payload.icon,
         )
     except service_squad.SquadError as e:
         raise _bad(e)

@@ -1835,6 +1835,45 @@ async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, 
 
 GRANT_SERVICE_KEY = "service"
 
+# ── 方法级读写授权（mcp_grants 的两段新键，复用同一键值表，不改 DDL）──
+# grant_key='tool'      grant_value='<service_name>:<tool_name>' → 单个方法授权
+# grant_key='tool_kind' grant_value='<service_name>:write|execute' → 整类快捷授权
+# 语义：read 随 service 行放行；write/execute 需 tool 或 tool_kind 命中的行。
+# service_name 而非 service_id：外部客户端连 /mcp/{service}/sse 时手上只有服务名，
+# 网关判权不需再查一次 id；工具名同理按服务名命名空间。
+GRANT_TOOL_KEY = "tool"
+GRANT_TOOL_KIND_KEY = "tool_kind"
+#: tool_kind 允许的类别（read 随服务放行，不需单独授权行）。
+TOOL_GRANT_KINDS = ("write", "execute")
+
+
+def _parse_tool_grant_value(value: str) -> tuple[str, str]:
+    """'<service>:<tool>' → (service, tool)；无冒号则 (value, '') 交由校验报错。"""
+    if ":" not in value:
+        return value, ""
+    service, _, tool = value.partition(":")
+    return service.strip(), tool.strip()
+
+
+async def _validate_tool_grant(conn, key: str, value: str) -> None:
+    """校验一条 tool / tool_kind 授权行（service 必须存在）。
+
+    - ``tool``：<service>:<tool_name>，service 必须是已启用的 mcp_services 行
+      （工具名是否存在于该服务不在此处查——服务工具由插件运行期提供，DB 无目录）。
+    - ``tool_kind``：<service>:<write|execute>，类别必须是 TOOL_GRANT_KINDS。
+    """
+    service, target = _parse_tool_grant_value(value)
+    if not service or not target:
+        raise ValueError(f"非法的方法授权: grant_key={key} grant_value={value!r}（应形如 <service>:<tool>）")
+    row = await conn.fetchrow(
+        "SELECT 1 FROM mcp_services WHERE name=$1 AND enabled=TRUE",
+        service,
+    )
+    if not row:
+        raise ValueError(f"方法授权 {value} 指向的服务不存在或未启用")
+    if key == GRANT_TOOL_KIND_KEY and target not in TOOL_GRANT_KINDS:
+        raise ValueError(f"tool_kind 只接受 {TOOL_GRANT_KINDS}，得到 {target!r}")
+
 
 def _grant_row_to_dict(row) -> dict:
     d = dict(row)
@@ -1971,6 +2010,30 @@ async def principal_has_service_grant(principal_id: int, service_id: int) -> boo
         ) is not None
 
 
+async def get_principal_tool_grants(principal_id: int) -> dict[str, set[str]]:
+    """返回 principal 的方法级授权：{"tool": {..}, "tool_kind": {..}}（grant_value 集合）。
+
+    网关判权用（一次取齐，避免每工具一次点查）。service_name:tool / service_name:kind
+    原样收进集合，调用方按 '<service>:<tool>' 或 '<service>:<kind>' 命中。
+    """
+    from db import PostgresClient
+
+    out = {GRANT_TOOL_KEY: set(), GRANT_TOOL_KIND_KEY: set()}
+    if not PostgresClient.pool:
+        return out
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT grant_key, grant_value FROM mcp_grants "
+            "WHERE principal_id=$1 AND grant_key = ANY($2)",
+            int(principal_id), [GRANT_TOOL_KEY, GRANT_TOOL_KIND_KEY],
+        )
+    for r in rows:
+        bucket = out.get(r["grant_key"])
+        if bucket is not None:
+            bucket.add(r["grant_value"])
+    return out
+
+
 async def set_principal_grants(
     principal_id: int,
     grants: list[dict],
@@ -2028,6 +2091,11 @@ async def set_principal_grants(
                     continue
                 detail_type = _PARAM_DETAIL_TYPE.get(key)
                 if detail_type is None:
+                    # 方法级授权（tool / tool_kind）：不指向 builtin_tool_resources，
+                    # 单独校验形态——见 _validate_tool_grant。未通过抛 ValueError。
+                    if key in (GRANT_TOOL_KEY, GRANT_TOOL_KIND_KEY):
+                        await _validate_tool_grant(conn, key, value)
+                        continue
                     # 未知 param key：mcp_services.required_param 声明了它就放行
                     # （builtin 服务行的 required_param 是合法 key 的目录源），
                     # 否则拒绝，防手插任意 key。

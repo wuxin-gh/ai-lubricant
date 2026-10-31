@@ -79,6 +79,7 @@ def to_dict(squad: Squad, *, include_members: bool = True) -> dict[str, Any]:
         "description": squad.description or "",
         "instructions": squad.instructions or "",
         "owner_user_id": str(squad.owner_user_id) if squad.owner_user_id else None,
+        "icon": squad.icon or None,
         "leader_agent_id": squad.leader_agent_id,
         "members": normalize_members(squad.members) if include_members else None,
         "member_count": len(normalize_members(squad.members)),
@@ -132,6 +133,7 @@ async def create(
     instructions: str = "",
     members: list[dict[str, str]] | None = None,
     owner_user_id: Any | None = None,
+    icon: str | None = None,
 ) -> Squad:
     """新建小队。
 
@@ -161,6 +163,7 @@ async def create(
                 name=name,
                 description=description or None,
                 instructions=instructions or None,
+                icon=(icon or "").strip() or None,
                 owner_user_id=owner,
                 leader_agent_id=lid,
                 members=members_norm,
@@ -197,11 +200,12 @@ async def update(
     leader_agent_id: int | None = None,
     owner_user_id: Any | None = None,
     enabled: bool | None = None,
+    icon: str | None = None,
 ) -> Squad:
     """改小队属性。
 
     改 ``leader_agent_id`` 时同样校验新 leader 仍在 ``members`` 内 + agents 行可用。
-    字段为 None 表示不改。
+    字段为 None 表示不改；``icon=""`` 显式清空，``icon=None`` 表示不改。
     """
     squad = await get(squad_id)
     if not squad:
@@ -221,6 +225,8 @@ async def update(
         patch["owner_user_id"] = owner_user_id
     if enabled is not None:
         patch["enabled"] = bool(enabled)
+    if icon is not None:
+        patch["icon"] = icon.strip() or None
     if leader_agent_id is not None:
         try:
             lid = int(leader_agent_id)

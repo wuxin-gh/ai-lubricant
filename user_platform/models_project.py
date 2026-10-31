@@ -35,6 +35,15 @@ class Project(Model):
     # 团队共享：true 时同 team 成员可访问（read_write）；false 仅 owner + 显式协作者。
     is_team_shared = fields.BooleanField(default=False)
     team_id = fields.UUIDField(null=True)
+    # ── Wiki（知识库维度）项目级配置 ───────────────────────────────
+    # wiki 直接绑项目（无独立「知识库」容器）。embedding 用于页面/分块向量化；
+    # ai_* 用于「AI 分析」按钮生成页面属性（summary/tags/keywords/FP/ownership）。
+    # 均为模型名 + api_keys.id 引用（明文 key 不落项目行）；NULL = 未配置。
+    wiki_embedding_model = fields.CharField(max_length=64, null=True)
+    wiki_embedding_dim = fields.IntField(null=True)
+    wiki_embedding_api_key_id = fields.IntField(null=True)
+    wiki_ai_model = fields.CharField(max_length=64, null=True)
+    wiki_ai_api_key_id = fields.IntField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 

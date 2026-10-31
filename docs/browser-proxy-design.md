@@ -328,3 +328,28 @@ async def ext_proxy_session(websocket, service_name):
 - 本机：无 TUN 网卡（Clash 没开 TUN），系统代理关闭（`ProxyEnable=0`）→ `fixed_servers → 127.0.0.1:7890` 是干净的本地 HTTP 代理，**无回环**。
 - **意外发现**：Chrome 对 loopback 目标（127.0.0.1/localhost）**永不走代理**——假代理 9500 命中 0 次、4 个场景全 DIRECT。桥接在 127.0.0.1 时天然免疫自环；桥接是远程域名时必须显式进 `bypassList`。
 - 外网域名判别（`api.ipify.org`，直连被墙）：PAC 全走代理 → `172.96.160.168`；PAC 对目标域 `DIRECT` → `Failed to fetch`（真没走代理）；`fixed_servers` 无 bypass → 走代理；`bypassList` 含目标域 → `Failed to fetch`。**`bypassList` 与 PAC `DIRECT` 均实测生效，防自环机制可用。**
+
+## 12. 「添加条件」——当前网站网络不通的 URL → 一键成规则（2026-10-29）
+
+popup 菜单在模式列表下方新增「添加条件」入口（ZeroOmega `popup_addCondition` 同位）。点开列出**当前标签页**网络不通的 URL（域名聚合、失败次数降序、默认全勾选），用户勾选后写进指定 `auto` Profile 的规则表（`hostWildcard`，排最前；同条件换目标=更新）。
+
+**实现路线对齐 ZeroOmega（MV3，v3.2.1）**：`webRequest` 观测，**不是 debugger**（不 attach、不刷新页面、无「正在调试」横幅，也不与 Agent 的 `net watch` 抢 debugger 会话）。参照 `omega-target-chromium-extension/src/module/web_request_monitor.coffee` 的 `WebRequestMonitor`：
+
+| ZeroOmega 语义 | 本实现（`proxy.js` 请求失败监控段） |
+|---|---|
+| `onBeforeRequest/onHeadersReceived/onCompleted/onErrorOccurred` 四监听 | 同（`<all_urls>`，Observational，MV3 免 blocking） |
+| 5s 未收响应头 = `timeout`（1s `setInterval` 扫描） | 同值；**另**在每个请求事件到达时惰性扫一遍兜底（MV3 SW 挂起会杀 timer） |
+| 超时后响应头/完成到达 → 降级撤账（`timeout → ongoing/done`） | 同；撤账**清标记**，防随后的 done 二次误减同 pattern 的其它失败账（回归测试覆盖） |
+| 假阳性过滤：`BLOCKED*`/`ERR_INCOMPLETE_CHUNKED_ENCODING`/`ERR_FILE_*`/`NS_ERROR_ABORT`/file·chrome·about | 同 |
+| `ERR_ABORTED` 仅 `timedOut` 在先才计（`timeoutAbort`） | 同（未超时在先的 `ERR_ABORTED` 不算） |
+| `main_frame` 导航重置 tab 账本 | 同；**例外** `chrome-error://` 不重置——站点挂了浏览器跳错误页，此时恰恰要保住「打不开」的证据 |
+| 按域名聚合（`wildcardForUrl`：IP 精确、余 `*.` + eTLD+1，靠 tldjs/PSL） | 按**精确 host** 聚合（`*.host` 域名 / 精确 IP）；无 PSL 依赖，粒度更细（不做 eTLD+1 归并） |
+| 目标 Profile 选中/默认 `direct` | 直连 + 固定代理二选（`profileDirective` 里只有 `fixed` 能真正转发出网）；默认取当前规则最常见的固定代理，无则直连 |
+
+**与 ZeroOmega 的两处必要差异（MV3 SW 生存期所致）**：① 如上「惰性扫描」兜底；② ZeroOmega 账本纯内存，SW 被杀即丢——而「站点挂了、页面静止」恰是 SW 必死的场景，故账本镜像到 `chrome.storage.session`（浏览器关才清），SW 重启后 `proxyMonRestore()` 恢复。
+
+**接口**：`proxy_request_failures_get{tabId}` → `{pageUrl,requestCount,errorCount,domains[]}`；`proxy_conditions_add{profileId,targetProfileId,patterns[]}` → `{added,updated,skipped,reapplied}`。改的正是当前生效 Profile 时**重放 `chrome.proxy`**（保留租约与 `appliedBy` 原样），否则新条件存了却不生效。
+
+**权限**：`manifest.json` 新增 `webRequest`（`host_permissions` 已有 `<all_urls>`）。**注意**：扩展更新时新增必要权限项，Chrome 可能提示重新授权（ZeroOmega 自身也吃这口）。
+
+**测试**：`tests/test_browser_proxy_conditions.py`（Node 打桩驱动事件序列，11 例）——URL→pattern 映射、假阳性过滤、超时记账/撤账一次、`ERR_ABORTED` 分流、`main_frame` 重置与 `chrome-error` 例外、`proxyConditionsUpsert` 去重/置顶/换目标/幂等/上限 500。

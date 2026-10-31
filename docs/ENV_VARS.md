@@ -62,13 +62,12 @@
 | `AI_LUBRICANT_SYSTEM_USER_EMAIL` | `system_user_email` | 数据 | 否 | system@ai-lubricant.local | 系统用户邮箱 |
 | `NODE_CONTROL_TOKEN`（legacy `AGENT_COMPOSE_NODE_API_TOKEN`） | `node_control_token` | **两** | 是 | — | 数据服务→控制服务内部 Bearer；**两进程必须同值**。生成：`openssl rand -base64 32`（或任意 32 字节随机串）。必须在容器创建前写进 `.env` |
 | `NODE_CREDENTIAL_ENCRYPTION_KEY` | `node_credential_encryption_key` | 控制 | 是 | — | 节点 TOTP 凭据 AES-256 密钥，**生成后不可轮换**，否则已加密节点凭据全部失效。生成：`openssl rand -hex 32` |
-| `AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL` | `node_server_public_url` | 控制 | 否 | — | 节点拨号地址（含端口），如 `http://<控制服务地址>:8003` |
-| `AGENT_COMPOSE_BASE_URL` | `agent_compose_base_url` | 数据 | 否 | `http://127.0.0.1:8003` | 数据面→控制面地址 |
+| `AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL` | `node_server_public_url` | 控制 | 否 | — | 节点拨号地址（含端口），如 `http://<控制服务地址>:8001`。D1 后控制面并入主进程，拨的就是主服务端口 |
+| `AGENT_COMPOSE_BASE_URL` | `agent_compose_base_url` | 数据 | 否 | `http://127.0.0.1:8001`（跟随 `SERVER_PORT`） | 数据面→控制面地址。控制面在主进程内，回环即主服务自身端口 |
 | `AGENT_COMPOSE_TIMEOUT` | `agent_compose_timeout` | 数据 | 否 | 30 | 控制面调用超时秒数 |
-| `AGENT_COMPOSE_NODE_SERVER_ENABLED` | `node_server_enabled` | 控制 | 否 | true | 控制服务开关 |
-| `NODE_SERVER_SUPERVISE` | — | 数据 | 否 | true | **控制面托管开关**。`true`（默认）= main 在自身 lifespan 里把 `python -m node_server` 作为子进程拉起并监管（崩溃指数退避重启，见仓库根 `node_server_supervisor.py`），部署/重启只需处理 main 一个引擎。`false` = main 不拉起，控制面由部署方自行启动（两进程手工部署的逃生门：systemd 过渡期 / 分离拓扑）。设 false 时请自行保证 `NODE_CONTROL_PORT` 与控制面实际监听一致 |
-| `NODE_CONTROL_HOST` | `node_control_host` | 控制 | 否 | `0.0.0.0` | 控制服务监听地址 |
-| `NODE_CONTROL_PORT` | `node_control_port` | 控制 | 否 | 8003 | 控制服务监听端口 |
+| `AGENT_COMPOSE_NODE_SERVER_ENABLED` | `node_server_enabled` | 控制 | 否 | true | 控制服务开关（false 时不挂载控制面路由，节点全部不可用） |
+| `NODE_CONTROL_HOST` | `node_control_host` | 控制 | 否 | `0.0.0.0` | **遗留键**：D1 后控制面随主服务监听，此键不再生效（仅退役的独立进程读取） |
+| `NODE_CONTROL_PORT` | `node_control_port` | 控制 | 否 | 8001 | **遗留键**：D1 后控制面端口即 `SERVER_PORT`，此键不再生效 |
 | `AGENT_COMPOSE_AGENT_IMAGE` | `agent_compose_agent_image` | 控制 | 否 | `ai-lubricant-node:local` | 节点 agent 镜像 |
 | `AGENT_COMPOSE_NODE_BIN_DIR` | `agent_compose_node_bin_dir` | 控制 | 否 | — | 节点二进制目录 |
 | `AGENT_ATTACHMENT_SIGNING_KEY` | — | 数据 | 是 | — | Agent 附件签名临时 URL 的 HMAC 密钥；**多实例必须同值**。附件 `content`/`thumbnail` 端点接受 `exp`+`sig` 免登录访问，消息 serve 时为每个 media part 注入 2h 短时签名 URL。生成：`openssl rand -base64 48` |

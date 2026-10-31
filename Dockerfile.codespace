@@ -70,9 +70,7 @@ ENV NATIVE_DEPS_ROOT=/opt/ailubricant/runtime \
     NATIVE_APP_ROOT=/app \
     DESKTOP_ENV_FILE=/app/.env \
     SERVER_PORT=7860 \
-    NODE_CONTROL_HOST=127.0.0.1 \
-    NODE_CONTROL_PORT=8003 \
-    AGENT_COMPOSE_BASE_URL=http://127.0.0.1:8003 \
+    AGENT_COMPOSE_BASE_URL=http://127.0.0.1:7860 \
     AGENT_COMPOSE_NODE_SERVER_ENABLED=true \
     TUNNEL_RUNTIME_ENABLED=true \
     NATIVE_POSTGRES_PORT=15432 \
@@ -94,7 +92,7 @@ RUN mkdir -p "${NATIVE_DEPS_ROOT}" && chown -R app:app "${NATIVE_DEPS_ROOT}" \
 # 入口脚本可执行（deploy/ 未被 .dockerignore 排除；script/ 被排除，不能引用它）。
 RUN chmod +x /app/deploy/codespace/entrypoint.sh
 
-# 对外只暴露 7860（数据服务）。8003/8004 仅容器内网。
+# 对外只暴露 7860（数据服务 + 节点控制面，D1 合并单端口）。8004（穿透 runtime）仅容器内网。
 EXPOSE 7860
 
 USER app
